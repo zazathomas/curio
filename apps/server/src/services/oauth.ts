@@ -17,7 +17,7 @@ import type { OAuthClient, OAuthDeviceCode, OAuthRefreshToken, User } from '../d
 import type { Repo } from '../db/repo.js';
 import type { Logger } from '../logger.js';
 import { recordAudit } from './audit.js';
-import { hashToken, randomToken, uuid } from './crypto.js';
+import { hashToken, randomHex, randomToken, uuid } from './crypto.js';
 import type { EmailService } from './email.js';
 
 export const OAUTH_SCOPES: readonly Scope[] = [
@@ -245,13 +245,15 @@ export class OAuthService {
     await repo.query.run(
       sql`DELETE FROM api_tokens WHERE user_id = ${user.id} AND kind = 'oauth' AND expires_at IS NOT NULL AND expires_at <= ${now}`,
     );
-    const accessToken = `curio_${randomToken(4).slice(0, 8)}_${randomToken(32)}`;
+    // Match static tokens: hex keeps the prefix free of the underscore separator.
+    const prefix = randomHex(4);
+    const accessToken = `curio_${prefix}_${randomToken(32)}`;
     await repo.insertToken({
       id: uuid(),
       userId: user.id,
       kind: 'oauth',
       name: `oauth:${client.clientName}`.slice(0, 100),
-      prefix: accessToken.slice(6, 14),
+      prefix,
       tokenHash: hashToken(accessToken),
       scopes,
       artifactScopeJson: artifactScope ? JSON.stringify(artifactScope) : null,

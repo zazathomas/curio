@@ -25,7 +25,7 @@ describe('database foundation', () => {
       harness.db.dialect === 'sqlite'
         ? await harness.db.all<{ name: string }>(sql`SELECT name FROM sqlite_master WHERE type = 'table'`)
         : await harness.db.all<{ name: string }>(
-            sql`SELECT table_name AS name FROM information_schema.tables WHERE table_schema = 'public'`,
+            sql`SELECT table_name AS name FROM information_schema.tables WHERE table_schema = current_schema()`,
           );
     const names = tables.map((t) => t.name);
     for (const table of [

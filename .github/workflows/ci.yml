@@ -65,6 +65,8 @@ jobs:
           node-version: 22
           cache: pnpm
       - run: pnpm install --frozen-lockfile
+      # Export subprocesses resolve the built workspace package outside Vitest.
+      - run: pnpm --filter @curio/shared build
       # PDF exports render in headless Chromium.
       - run: pnpm exec playwright install --with-deps chromium
       - run: pnpm test
@@ -95,6 +97,7 @@ jobs:
           node-version: 22
           cache: pnpm
       - run: pnpm install --frozen-lockfile
+      - run: pnpm --filter @curio/shared build
       - run: pnpm exec playwright install --with-deps chromium
       - run: >-
           pnpm exec vitest run apps/server apps/export-worker
@@ -145,8 +148,8 @@ jobs:
       - uses: azure/setup-helm@v4
         with:
           version: v3.16.3
-      # Asserts hardened security contexts, probes, dual-host ingress paths, and the
-      # no-egress export-worker NetworkPolicy on both the default and full renders.
+      # Checks security contexts, probes, dual-host ingress, and worker egress
+      # restrictions on both the default and full renders.
       - run: ./scripts/helm-verify.sh
 
   docker-smoke:

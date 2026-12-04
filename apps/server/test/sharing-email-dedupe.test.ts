@@ -97,8 +97,10 @@ describe('SharingService.invite email de-duplication', () => {
     ]);
 
     const grants = await harness.repo.listGrants(artifact.id);
-    expect(grants.map((g) => g.principal)).toEqual(['probe.tag+x@example.invalid', 'probe@example.invalid']);
-    expect(grants[0]).toMatchObject({ principalKind: 'email', role: 'viewer', status: 'pending' });
+    expect(grants.map((g) => g.principal).sort()).toEqual(['probe.tag+x@example.invalid', 'probe@example.invalid'].sort());
+    expect(grants.find((g) => g.principal === 'probe.tag+x@example.invalid')).toMatchObject({
+      principalKind: 'email', role: 'viewer', status: 'pending',
+    });
     expect(invitationRecipients(lines)).toEqual(['probe.tag+x@example.invalid', 'probe@example.invalid']);
 
     // The Share dialog sees the same two grants.

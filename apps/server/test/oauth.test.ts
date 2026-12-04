@@ -170,6 +170,7 @@ describe('authorization code + PKCE (AI-1, AI-3)', () => {
     const tokens = await exchangeCode(harness, { clientId, code, verifier });
     expect(tokens.expires_in).toBe(900);
     expect(tokens.token_type).toBe('Bearer');
+    expect(/^curio_[0-9a-f]{8}_[A-Za-z0-9_-]{43}$/.test(tokens.access_token)).toBe(true);
     expect(tokens.scope).toContain('curio:read');
 
     // The access token behaves like any other agent credential.
@@ -196,6 +197,12 @@ describe('authorization code + PKCE (AI-1, AI-3)', () => {
     const second = rotated.body as TokenResponse;
     expect(second.refresh_token).not.toBe(tokens.refresh_token);
     expect(second.expires_in).toBe(900);
+    expect(/^curio_[0-9a-f]{8}_[A-Za-z0-9_-]{43}$/.test(second.access_token)).toBe(true);
+    const refreshedMe = await jsonRequest(harness.app, '/api/v1/me', {
+      headers: { authorization: `Bearer ${second.access_token}` },
+    });
+    expect(refreshedMe.status).toBe(200);
+    expect(refreshedMe.body).toMatchObject({ authenticated: true });
   });
 
   it('revokes the entire family and blocks the newest refresh token on replay', async () => {
