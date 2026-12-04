@@ -1,0 +1,24 @@
+{
+  "extends": "../../tsconfig.base.json",
+  "compilerOptions": {
+    "outDir": "dist",
+    "rootDir": "src",
+    "types": [
+      "node"
+    ],
+    "moduleResolution": "Bundler",
+    "module": "ESNext",
+    "baseUrl": "../..",
+    "paths": {
+      "@curio/shared": [
+        "packages/shared/dist/index.d.ts"
+      ],
+      "@curio/shared/*": [
+        "packages/shared/dist/*.d.ts"
+      ]
+    }
+  },
+  "include": [
+    "src/**/*.ts"
+  ]
+}

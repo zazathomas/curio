@@ -1,0 +1,1314 @@
+/**
+ * Comments (CO-1..CO-4): anchored threads, agent attribution, and the review-loop cap.
+ *
+ * Phase 2 adds structured anchors (Markdown ranges, code lines, CSV cells, slides, Excalidraw
+ * elements), wraps agent replies in a hard hourly budget, and emits MCP resource
+ * notifications when a human writes `@agent`, clicks "Send to agent", or files an edit
+ * request. Public-link artifacts never expose comments, and anonymous visitors never post.
+ */
+
+import {
+  hasRole,
+  MIME,
+  splitSlides,
+  type AgentProgressInput,
+  type CommentAnchor,
+  type ReactionEmoji,
+  type Role,
+} from '@curio/shared';
+import type { Actor } from '../context.js';
+import type { ArtifactVersion, Comment, User } from '../db/types.js';
+import type { Repo } from '../db/repo.js';
+import type { Logger } from '../logger.js';
+import type { CurioIdentityPlugin } from '../auth/plugins/types.js';
+import type { AgentRegistry } from './agentRegistry.js';
+import type { Broker, UserInboxEvent } from './broker.js';
+import { assertValidText } from './artifacts.js';
+import { ServiceError, accessDenied, invalidRequest, notFound } from './errors.js';
+import type { EmailService } from './email.js';
+import type { PolicyService, PolicyValues } from './policy.js';
+import { assertCan, loadVersion, resolveAccess } from './sharing.js';
+import { recordAudit } from './audit.js';
+import { uuid } from './crypto.js';
+import { extractMentions, mentionTargets, resolveMentions } from './mentions.js';
+import { aggregateReactions, type ReactionView } from './reactions.js';
+import { describeFindings, scanText, type SecretScanMode } from './secretScan.js';
+
+export type { ReactionView };
+
+export interface CommentServiceDeps {
+  repo: Repo;
+  policy: PolicyService;
+  broker: Broker;
+  /** Optional connected-agent registry so named `@<handle>` mentions set `sent_to_agent`. */
+  agents?: AgentRegistry | undefined;
+  /** EM-2 opt-in comment notifications (metadata only). */
+  email?: EmailService | undefined;
+  /** Zero-SMTP deployments forward the same notice through the identity plugin. */
+  identityPlugin?: CurioIdentityPlugin | null | undefined;
+  logger?: Logger | undefined;
+  /** Public origin used to build artifact links. */
+  baseUrl?: string | undefined;
+  /** AGENT_COMMENT_HOURLY_CAP (default 60). */
+  agentCommentHourlyCap: number;
+  /** Injectable clock for cap tests. */
+  now?: () => number;
+  /** Optional secret-scan mode override; defaults to policy/config SECRET_SCAN_MODE. */
+  secretScan?: { mode: SecretScanMode } | undefined;
+}
+
+export interface MentionView {
+  principal_kind: 'email' | 'group';
+  principal: string;
+}
+
+/** A resolved `@mention` principal, before it is bound to a comment row. */
+type MentionPrincipal = { principalKind: 'email' | 'group'; principal: string };
+
+function sameMention(a: MentionPrincipal, b: MentionPrincipal): boolean {
+  return a.principalKind === b.principalKind && a.principal === b.principal;
+}
+
+export interface CommentView {
+  id: string;
+  author_email: string | null;
+  /** Human-readable attribution: agents render as `agent via <email>` (CO-4). */
+  author_label: string | null;
+  author_via: string;
+  /** Structured named-agent handle when authored by an agent (null for humans). */
+  agent_name: string | null;
+  body: string;
+  parent_id: string | null;
+  version: number;
+  sent_to_agent: boolean;
+  created_at: number;
+  resolved_at: number | null;
+  anchor_kind: string | null;
+  anchor: CommentAnchor | null;
+  /** M25: allowlisted emoji reactions, aggregated per emoji. */
+  reactions: ReactionView[];
+  /** M25: resolved `@mention` principals (metadata only). */
+  mentions: MentionView[];
+}
+
+const AGENT_MENTION = /(^|[\s(])@(agent|pi)(?=$|[^a-zA-Z0-9._@-])/i;
+const HANDLE_MENTION = /(?:^|[\s(])@([a-zA-Z0-9._-]+)(?=$|[^a-zA-Z0-9._@-])/g;
+/** Legacy agent replies carry their handle as a `[@handle]` body prefix (see `formatReply`). */
+const AGENT_REPLY_PREFIX = /^\[@([a-zA-Z0-9._-]+)\]/;
+
+function extractHandleMentions(body: string): string[] {
+  const handles: string[] = [];
+  for (const match of body.matchAll(HANDLE_MENTION)) {
+    if (match[1]) handles.push(match[1].toLowerCase());
+  }
+  return handles;
+}
+
+/** Uniform `access_denied` for an agent handle the comment does not address (no existence hints). */
+function agentNotTargeted(message: string): ServiceError {
+  return new ServiceError(403, 'access_denied', message);
+}
+
+function parseAnchor(json: string | null): CommentAnchor | null {
+  if (!json) return null;
+  try {
+    return JSON.parse(json) as CommentAnchor;
+  } catch {
+    return null;
+  }
+}
+
+export function allowedKindsForType(type: string): readonly CommentAnchor['kind'][] {
+  switch (type) {
+    case MIME.MARKDOWN:
+      return ['markdown_range'];
+    case MIME.SLIDES:
+      return ['slide'];
+    case MIME.CSV:
+      return ['csv_cell'];
+    case MIME.EXCALIDRAW:
+      return ['excalidraw_element'];
+    case MIME.BOARD:
+      return ['board_card'];
+    case MIME.CODE:
+    case MIME.HTML:
+    case MIME.REACT:
+    case MIME.JSON:
+    case MIME.PLAIN:
+    case MIME.SVG:
+    case MIME.MERMAID:
+      return ['code_line'];
+    default:
+      return ['code_line'];
+  }
+}
+
+function validateCommentAnchor(type: string, currentVersion: ArtifactVersion, anchor: CommentAnchor): void {
+  const allowedKinds = allowedKindsForType(type);
+  if (!allowedKinds.includes(anchor.kind)) {
+    throw new ServiceError(
+      400,
+      'anchor_type_mismatch',
+      `Anchor kind "${anchor.kind}" is not valid for artifact type "${type}". Allowed anchor kind(s): ${allowedKinds.join(', ')}.`,
+      {
+        artifact_type: type,
+        anchor_kind: anchor.kind,
+        allowed_kinds: allowedKinds,
+      },
+    );
+  }
+
+  switch (anchor.kind) {
+    case 'markdown_range': {
+      const lineCount = (currentVersion.content ?? '').split('\n').length;
+      if (anchor.start !== undefined && anchor.start < 1) {
+        throw new ServiceError(
+          400,
+          'anchor_out_of_range',
+          `Markdown anchor start (${anchor.start}) must be >= 1 (valid lines: 1..${lineCount}).`,
+          { start: anchor.start, min: 1, max: lineCount },
+        );
+      }
+      if (anchor.end !== undefined && anchor.end < 1) {
+        throw new ServiceError(
+          400,
+          'anchor_out_of_range',
+          `Markdown anchor end (${anchor.end}) must be >= 1 (valid lines: 1..${lineCount}).`,
+          { end: anchor.end, min: 1, max: lineCount },
+        );
+      }
+      if (anchor.start !== undefined && anchor.end !== undefined && anchor.start > anchor.end) {
+        throw new ServiceError(
+          400,
+          'anchor_out_of_range',
+          `Markdown anchor start (${anchor.start}) must be <= end (${anchor.end}) (valid lines: 1..${lineCount}).`,
+          { start: anchor.start, end: anchor.end, min: 1, max: lineCount },
+        );
+      }
+      if (anchor.start !== undefined && anchor.start > lineCount) {
+        throw new ServiceError(
+          400,
+          'anchor_out_of_range',
+          `Markdown anchor start (${anchor.start}) exceeds line count (${lineCount}).`,
+          { start: anchor.start, min: 1, max: lineCount },
+        );
+      }
+      if (anchor.end !== undefined && anchor.end > lineCount) {
+        throw new ServiceError(
+          400,
+          'anchor_out_of_range',
+          `Markdown anchor end (${anchor.end}) exceeds line count (${lineCount}).`,
+          { end: anchor.end, min: 1, max: lineCount },
+        );
+      }
+      break;
+    }
+    case 'code_line': {
+      let targetText = currentVersion.content ?? '';
+      if (currentVersion.files !== null) {
+        const availableFiles = Object.keys(currentVersion.files);
+        if (!anchor.file) {
+          throw new ServiceError(
+            400,
+            'anchor_out_of_range',
+            `Bundle code_line anchors require "file". Available files: ${availableFiles.join(', ')}.`,
+            { available_files: availableFiles },
+          );
+        }
+        if (!Object.prototype.hasOwnProperty.call(currentVersion.files, anchor.file)) {
+          throw new ServiceError(
+            400,
+            'anchor_out_of_range',
+            `File "${anchor.file}" does not exist in this bundle. Available files: ${availableFiles.join(', ')}.`,
+            { file: anchor.file, available_files: availableFiles },
+          );
+        }
+        targetText = currentVersion.files[anchor.file]!;
+      }
+      const lineCount = targetText.split('\n').length;
+      if (anchor.startLine < 1) {
+        throw new ServiceError(
+          400,
+          'anchor_out_of_range',
+          `code_line startLine (${anchor.startLine}) must be >= 1 (valid lines: 1..${lineCount}).`,
+          { startLine: anchor.startLine, min: 1, max: lineCount },
+        );
+      }
+      if (anchor.endLine !== undefined && anchor.endLine < anchor.startLine) {
+        throw new ServiceError(
+          400,
+          'anchor_out_of_range',
+          `code_line endLine (${anchor.endLine}) must be >= startLine (${anchor.startLine}) (valid lines: 1..${lineCount}).`,
+          { startLine: anchor.startLine, endLine: anchor.endLine, min: 1, max: lineCount },
+        );
+      }
+      if (anchor.startLine > lineCount) {
+        throw new ServiceError(
+          400,
+          'anchor_out_of_range',
+          `code_line startLine (${anchor.startLine}) exceeds line count (${lineCount}).`,
+          { startLine: anchor.startLine, min: 1, max: lineCount },
+        );
+      }
+      if (anchor.endLine !== undefined && anchor.endLine > lineCount) {
+        throw new ServiceError(
+          400,
+          'anchor_out_of_range',
+          `code_line endLine (${anchor.endLine}) exceeds line count (${lineCount}).`,
+          { endLine: anchor.endLine, min: 1, max: lineCount },
+        );
+      }
+      break;
+    }
+    case 'slide': {
+      const slideCount = splitSlides(currentVersion.content ?? '').length;
+      if (anchor.index < 1 || anchor.index > slideCount) {
+        throw new ServiceError(
+          400,
+          'anchor_out_of_range',
+          `Slide index ${anchor.index} is out of range (valid slides: 1..${slideCount}).`,
+          { index: anchor.index, slide_count: slideCount, min: 1, max: slideCount },
+        );
+      }
+      break;
+    }
+    case 'board_card': {
+      if (currentVersion.content) {
+        let parsed: unknown;
+        try {
+          parsed = JSON.parse(currentVersion.content);
+        } catch {
+          parsed = null;
+        }
+        if (
+          typeof parsed === 'object' &&
+          parsed !== null &&
+          Array.isArray((parsed as { cards?: unknown }).cards)
+        ) {
+          const cards = (parsed as { cards: unknown[] }).cards;
+          const found = cards.some(
+            (card) => typeof card === 'object' && card !== null && (card as { id?: unknown }).id === anchor.cardId,
+          );
+          if (!found) {
+            throw new ServiceError(
+              400,
+              'anchor_out_of_range',
+              `Board card "${anchor.cardId}" does not exist in the current version (${cards.length} card(s)).`,
+              { card_id: anchor.cardId, card_count: cards.length },
+            );
+          }
+        }
+      }
+      break;
+    }
+    case 'csv_cell': {
+      const raw = (currentVersion.content ?? '').replace(/\r\n/g, '\n').replace(/\r/g, '\n');
+      const rows = raw.split('\n').filter((line, idx, arr) => !(idx === arr.length - 1 && line === ''));
+      const rowCount = rows.length;
+      if (anchor.row < 0 || anchor.row >= rowCount) {
+        throw new ServiceError(
+          400,
+          'anchor_out_of_range',
+          `CSV anchor row (${anchor.row}) is out of range (valid rows: 0..${Math.max(0, rowCount - 1)}).`,
+          { row: anchor.row, row_count: rowCount },
+        );
+      }
+      const targetRow = rows[anchor.row] ?? '';
+      const colCount = targetRow.split(',').length;
+      if (anchor.col < 0 || anchor.col >= colCount) {
+        throw new ServiceError(
+          400,
+          'anchor_out_of_range',
+          `CSV anchor col (${anchor.col}) is out of range for row ${anchor.row} (valid cols: 0..${Math.max(0, colCount - 1)}).`,
+          { row: anchor.row, col: anchor.col, col_count: colCount },
+        );
+      }
+      break;
+    }
+    case 'excalidraw_element': {
+      if (currentVersion.content) {
+        let parsed: unknown;
+        try {
+          parsed = JSON.parse(currentVersion.content);
+        } catch {
+          parsed = null;
+        }
+        if (
+          typeof parsed === 'object' &&
+          parsed !== null &&
+          Array.isArray((parsed as { elements?: unknown }).elements)
+        ) {
+          const elements = (parsed as { elements: unknown[] }).elements;
+          const found = elements.some(
+            (el) => typeof el === 'object' && el !== null && (el as { id?: unknown }).id === anchor.elementId,
+          );
+          if (!found) {
+            throw new ServiceError(
+              400,
+              'anchor_out_of_range',
+              `Excalidraw element "${anchor.elementId}" does not exist in the current version (${elements.length} element(s)).`,
+              { element_id: anchor.elementId, element_count: elements.length },
+            );
+          }
+        }
+      }
+      break;
+    }
+  }
+}
+
+export class CommentService {
+  constructor(private readonly deps: CommentServiceDeps) {}
+
+  private clock(): number {
+    return this.deps.now?.() ?? Date.now();
+  }
+
+  private async mentionsRegisteredAgent(body: string, userIds: string[]): Promise<boolean> {
+    const registry = this.deps.agents;
+    if (!registry) return false;
+    const mentioned = extractHandleMentions(body);
+    if (mentioned.length === 0) return false;
+    const registered = new Set<string>();
+    for (const userId of new Set(userIds)) {
+      for (const agent of await registry.listForUser(userId)) {
+        registered.add(agent.handle.toLowerCase());
+      }
+    }
+    return mentioned.some((handle) => registered.has(handle));
+  }
+
+  private async view(comment: Comment, viewerId: string | null = null): Promise<CommentView> {
+    const author = await this.deps.repo.findUserById(comment.authorId);
+    const email = author?.email ?? null;
+    const [reactions, mentions] = await Promise.all([
+      this.deps.repo.listReactions([comment.id]),
+      this.deps.repo.listMentions(comment.id),
+    ]);
+    return {
+      id: comment.id,
+      author_email: email,
+      author_label: email ? (comment.authorVia === 'agent' ? `agent via ${email}` : email) : comment.authorVia,
+      author_via: comment.authorVia,
+      agent_name: comment.agentName,
+      body: comment.body,
+      parent_id: comment.parentId,
+      version: comment.version,
+      sent_to_agent: comment.sentToAgent,
+      created_at: comment.createdAt,
+      resolved_at: comment.resolvedAt,
+      anchor_kind: comment.anchorKind,
+      anchor: parseAnchor(comment.anchorJson),
+      reactions: aggregateReactions(reactions, viewerId),
+      mentions: await this.mentionViews(comment.artifactId, mentions),
+    };
+  }
+
+  /** Group mentions store group ids; surface the human name. */
+  private async mentionViews(
+    artifactId: string,
+    mentions: { principalKind: 'email' | 'group'; principal: string }[],
+  ): Promise<MentionView[]> {
+    void artifactId;
+    const views: MentionView[] = [];
+    for (const mention of mentions) {
+      if (mention.principalKind === 'group') {
+        const group = await this.deps.repo.findGroupById(mention.principal);
+        views.push({ principal_kind: 'group', principal: group?.name ?? mention.principal });
+      } else {
+        views.push({ principal_kind: 'email', principal: mention.principal });
+      }
+    }
+    return views;
+  }
+
+  async list(
+    actor: Actor,
+    slug: string,
+    options: { includeResolved?: boolean } = {},
+  ): Promise<CommentView[]> {
+    const policy = await this.deps.policy.get();
+    const access = await resolveAccess(this.deps.repo, actor, slug, { policy });
+    if (access.artifact.public) throw accessDenied();
+    assertCan(access, 'read_comments', policy);
+    const comments = await this.deps.repo.listComments(access.artifact.id);
+    const visible = options.includeResolved === false ? comments.filter((c) => c.resolvedAt === null) : comments;
+    const reactions = await this.deps.repo.listReactions(visible.map((comment) => comment.id));
+    return Promise.all(
+      visible.map(async (comment) => {
+        const view = await this.view(comment, actor.userId);
+        view.reactions = aggregateReactions(
+          reactions.filter((reaction) => reaction.commentId === comment.id),
+          actor.userId,
+        );
+        return view;
+      }),
+    );
+  }
+
+  private resolveSecretScanMode(policy: PolicyValues): SecretScanMode {
+    if (this.deps.secretScan?.mode) return this.deps.secretScan.mode;
+    const policyObj: object = policy;
+    if ('SECRET_SCAN_MODE' in policyObj) {
+      const mode = policyObj.SECRET_SCAN_MODE;
+      if (mode === 'block' || mode === 'warn' || mode === 'off') return mode;
+    }
+    const holder: object = this.deps.policy;
+    if ('config' in holder && holder.config && typeof holder.config === 'object' && 'SECRET_SCAN_MODE' in holder.config) {
+      const mode = holder.config.SECRET_SCAN_MODE;
+      if (mode === 'block' || mode === 'warn' || mode === 'off') return mode;
+    }
+    return 'block';
+  }
+
+  /**
+   * CM-8: scan comment text before persisting so raw secrets never enter the comments table
+   * or logs/audit rows. Mirrors `ArtifactService.scanSecrets`.
+   */
+  private async scanCommentSecrets(
+    actor: Actor,
+    artifactId: string,
+    slug: string,
+    body: string,
+    policy: PolicyValues,
+  ): Promise<void> {
+    const mode = this.resolveSecretScanMode(policy);
+    if (mode === 'off') return;
+    const findings = scanText(body, null);
+    if (findings.length === 0) return;
+    await recordAudit(this.deps.repo, {
+      ts: this.clock(),
+      actorType: actor.via === 'agent' ? 'agent' : 'human',
+      actorId: actor.userId,
+      action: mode === 'block' ? 'secret.blocked' : 'secret.detected',
+      artifactId,
+      ip: actor.ip,
+      userAgent: actor.userAgent,
+      sessionId: actor.sessionId,
+      details: {
+        mode,
+        surface: 'comment',
+        slug,
+        count: findings.length,
+        findings: findings.slice(0, 10).map((finding) => ({
+          rule: finding.rule,
+          file: finding.file,
+          line: finding.line,
+          column: finding.column,
+          redacted_match: finding.redacted_match,
+        })),
+      },
+    });
+    if (mode === 'block') {
+      throw new ServiceError(422, 'secret_detected', describeFindings(findings, 'Comment submission'), {
+        findings,
+      });
+    }
+    this.deps.logger?.warn('secret_detected_comment', { slug, rule: findings[0]?.rule, count: findings.length });
+  }
+
+  /** CO-4: hard server-side cap on agent replies per artifact per hour. */
+  private async enforceAgentCap(actor: Actor, artifactId: string, slug: string): Promise<void> {
+    const cap = this.deps.agentCommentHourlyCap;
+    const since = this.clock() - 60 * 60 * 1000;
+    const used = await this.deps.repo.countAgentCommentsSince(artifactId, since);
+    if (used < cap) return;
+    await recordAudit(this.deps.repo, {
+      ts: this.clock(),
+      actorType: 'agent',
+      actorId: actor.userId,
+      action: 'comment.rate_limited',
+      artifactId,
+      ip: actor.ip,
+      details: { slug, limit: cap, used, window: '1h' },
+    });
+    throw new ServiceError(
+      429,
+      'agent_comment_cap',
+      `Agent comment cap reached: this artifact already has ${used} agent replies in the last hour (limit ${cap} per AGENT_COMMENT_HOURLY_CAP). Stop the loop or wait for the window to roll over.`,
+      { limit: cap, used, window_seconds: 3600 },
+    );
+  }
+
+  async add(
+    actor: Actor,
+    slug: string,
+    input: {
+      body: string;
+      parent_id?: string | undefined;
+      anchor?: CommentAnchor | undefined;
+      sendToAgent?: boolean | undefined;
+    },
+  ): Promise<CommentView> {
+    const policy = await this.deps.policy.get();
+    const access = await resolveAccess(this.deps.repo, actor, slug, { policy });
+    if (access.artifact.public) {
+      throw invalidRequest('Comments are disabled while an artifact has a public link.');
+    }
+    assertCan(access, 'comment', policy);
+    if (!actor.userId) throw accessDenied();
+    // CM-5/REST-8: same encoding gate as artifact bodies, run on the caller's exact text so the
+    // reported line/column are not shifted by trimming. Covers REST POST and curio_comment_add.
+    assertValidText(input.body, 'Comment body');
+    const body = input.body.trim();
+    if (body.length === 0) throw invalidRequest('Comment body is required.');
+    if (body.length > 10_000) throw invalidRequest('Comment body exceeds 10000 characters.');
+    if (input.anchor) {
+      const currentVersion = await loadVersion(this.deps.repo, access.artifact, access.artifact.currentVersion, policy);
+      validateCommentAnchor(access.artifact.type, currentVersion, input.anchor);
+    }
+    await this.scanCommentSecrets(actor, access.artifact.id, slug, body, policy);
+    if (actor.via === 'agent') await this.enforceAgentCap(actor, access.artifact.id, slug);
+
+    let parentId: string | null = null;
+    let parentAuthorVia: string | null = null;
+    let inheritedAnchorKind: string | null = null;
+    let inheritedAnchorJson: string | null = null;
+    if (input.parent_id) {
+      const parent = await this.deps.repo.findComment(input.parent_id);
+      if (!parent || parent.artifactId !== access.artifact.id) throw notFound('Comment not found.');
+      parentAuthorVia = parent.authorVia;
+      if (!input.anchor && parent.anchorKind === 'board_card' && parent.anchorJson) {
+        inheritedAnchorKind = parent.anchorKind;
+        inheritedAnchorJson = parent.anchorJson;
+      }
+      // Preserve true nested parent_id so replies to replies form a hierarchy (bounded depth).
+      let depth = 1;
+      let cursor: string | null = parent.parentId;
+      while (cursor && depth < 16) {
+        const ancestor = await this.deps.repo.findComment(cursor);
+        cursor = ancestor?.parentId ?? null;
+        depth += 1;
+      }
+      parentId = parent.id;
+    }
+
+    const now = this.clock();
+    const replyToAgent = parentAuthorVia === 'agent';
+    const mentionsRegistered = await this.mentionsRegisteredAgent(body, [actor.userId, access.artifact.ownerId]);
+    const sentToAgent =
+      actor.via === 'web' &&
+      (input.sendToAgent === true || AGENT_MENTION.test(body) || replyToAgent || mentionsRegistered);
+    const comment: Comment = {
+      id: uuid(),
+      artifactId: access.artifact.id,
+      anchorKind: input.anchor?.kind ?? inheritedAnchorKind,
+      anchorJson: input.anchor ? JSON.stringify(input.anchor) : inheritedAnchorJson,
+      version: access.artifact.currentVersion,
+      authorId: actor.userId,
+      authorVia: actor.via === 'agent' ? 'agent' : 'web',
+      agentName: actor.via === 'agent' ? actor.clientName : null,
+      parentId,
+      body,
+      sentToAgent,
+      createdAt: now,
+      resolvedAt: null,
+    };
+    await this.deps.repo.insertComment(comment);
+    await recordAudit(this.deps.repo, {
+      ts: now,
+      actorType: actor.via === 'agent' ? 'agent' : 'human',
+      actorId: actor.userId,
+      action: 'comment.created',
+      artifactId: access.artifact.id,
+      ip: actor.ip,
+      userAgent: actor.userAgent,
+      sessionId: actor.sessionId,
+      details: {
+        slug,
+        version: comment.version,
+        reply: parentId !== null,
+        anchor_kind: comment.anchorKind,
+        client: actor.clientName,
+      },
+    });
+    this.deps.broker.publish(access.artifact.id, {
+      type: 'version_updated',
+      version: access.artifact.currentVersion,
+      updated_at: now,
+      author_via: comment.authorVia,
+    });
+    // CO-4: wake subscribed MCP clients when a human starts an agent turn.
+    if (sentToAgent) {
+      this.deps.broker.publish(access.artifact.id, { type: 'resource_updated', reason: 'comment' });
+    }
+    const inboxEvent: UserInboxEvent = {
+      type: 'agent_inbox',
+      event_id: `comment:${comment.id}`,
+      kind: 'comment_created',
+      artifact_slug: access.artifact.slug,
+      artifact_id: access.artifact.id,
+      comment_id: comment.id,
+      author_email: actor.email ?? actor.user?.email ?? null,
+      author_via: comment.authorVia,
+      parent_id: comment.parentId,
+      sent_to_agent: comment.sentToAgent,
+      ts: now,
+    };
+    for (const recipientId of new Set<string>([access.artifact.ownerId, actor.userId])) {
+      this.deps.broker.publishUser(recipientId, inboxEvent);
+    }
+    const mentions = await this.resolveCommentMentions(actor, access.artifact, comment.body);
+    await this.storeMentions(actor, access.artifact, comment.id, mentions);
+    await this.notifyOptedIn(actor, access.artifact, comment);
+    await this.notifyMentioned(actor, access.artifact, comment, mentions);
+    return this.view(comment, actor.userId);
+  }
+
+  /**
+   * Emails that genuinely have active access to this artifact (owner, direct active email
+   * grants, folder grants, and members of active group grants). Never leaks outsiders (AC-8).
+   */
+  private async authorizedArtifactEmails(
+    artifact: { id: string; ownerId: string; folderId: string | null },
+    now: number,
+  ): Promise<Set<string>> {
+    const targets = await mentionTargets(this.deps.repo, artifact, now);
+    const emails = new Set<string>(targets.emails);
+
+    const addGroupMembers = async (groupId: string): Promise<void> => {
+      for (const member of await this.deps.repo.listGroupMembers(groupId)) {
+        const user = await this.deps.repo.findUserById(member.userId);
+        if (user) {
+          for (const email of await this.deps.repo.allEmailsForUser(user.id)) {
+            emails.add(email.toLowerCase());
+          }
+        }
+      }
+    };
+
+    for (const group of targets.groups.values()) {
+      await addGroupMembers(group.id);
+    }
+
+    if (artifact.folderId) {
+      for (const grant of await this.deps.repo.listFolderGrants(artifact.folderId)) {
+        if (grant.status !== 'active') continue;
+        if (grant.expiresAt !== null && grant.expiresAt <= now) continue;
+        if (grant.principalKind === 'group') {
+          await addGroupMembers(grant.principal);
+        } else {
+          emails.add(grant.principal.toLowerCase());
+        }
+      }
+    }
+
+    return emails;
+  }
+
+  private async connectedAgentHandles(
+    userIds: (string | null)[],
+    now: number,
+  ): Promise<Map<string, string>> {
+    const handles = new Map<string, string>();
+    if (!this.deps.agents) return handles;
+    for (const userId of new Set(userIds.filter((id): id is string => Boolean(id)))) {
+      for (const agent of await this.deps.agents.listForUser(userId, now)) {
+        const lower = agent.handle.toLowerCase();
+        if (!handles.has(lower)) handles.set(lower, agent.handle);
+      }
+    }
+    return handles;
+  }
+
+  private async resolveSingleEmailByLocalPart(candidates: string[]): Promise<string | null> {
+    if (candidates.length === 1) return candidates[0]!;
+    const ownerIds = new Set<string>();
+    let primaryEmail: string | null = null;
+    for (const candidate of candidates) {
+      const user = await this.deps.repo.findUserByAnyEmail(candidate);
+      if (user) {
+        ownerIds.add(user.id);
+        primaryEmail = user.email;
+      }
+    }
+    return ownerIds.size === 1 ? primaryEmail : null;
+  }
+
+  /**
+   * M25: resolve `@mentions` in `body` to principals that can reach this artifact. Shared by
+   * `add` and `edit` so human and agent-authored comments resolve identically. Only the owner,
+   * active email/group/folder grantees, and connected agent handles are addressable (AC-8).
+   */
+  private async resolveCommentMentions(
+    actor: Actor,
+    artifact: { id: string; ownerId: string; folderId: string | null },
+    body: string,
+  ): Promise<MentionPrincipal[]> {
+    const now = this.clock();
+    const resolved = await resolveMentions(this.deps.repo, artifact, body, now);
+    const deduped = new Map<string, MentionPrincipal>();
+    const addResolved = (entry: MentionPrincipal): void => {
+      const key = `${entry.principalKind}:${entry.principal.toLowerCase()}`;
+      if (!deduped.has(key)) {
+        deduped.set(key, entry);
+      }
+    };
+
+    for (const mention of resolved) {
+      addResolved({ principalKind: mention.principalKind, principal: mention.principal });
+    }
+
+    const matchedGroupNames = new Set<string>();
+    for (const m of resolved) {
+      if (m.principalKind !== 'group') continue;
+      const group = await this.deps.repo.findGroupById(m.principal);
+      if (group) matchedGroupNames.add(group.name.toLowerCase());
+    }
+
+    const handles = extractHandleMentions(body);
+    const emailTokens = extractMentions(body).filter((token) => token.kind === 'email');
+
+    if (handles.length > 0 || emailTokens.length > 0) {
+      const authorizedEmails = await this.authorizedArtifactEmails(artifact, now);
+
+      for (const token of emailTokens) {
+        if (authorizedEmails.has(token.value)) {
+          addResolved({ principalKind: 'email', principal: token.value });
+        }
+      }
+
+      if (handles.length > 0) {
+        const connectedAgents = await this.connectedAgentHandles([actor.userId, artifact.ownerId], now);
+        const emailsByLocalPart = new Map<string, string[]>();
+        for (const email of authorizedEmails) {
+          const at = email.indexOf('@');
+          if (at <= 0) continue;
+          const local = email.slice(0, at).toLowerCase();
+          const bucket = emailsByLocalPart.get(local);
+          if (bucket) bucket.push(email);
+          else emailsByLocalPart.set(local, [email]);
+        }
+
+        for (const handle of handles) {
+          if (matchedGroupNames.has(handle)) continue;
+          const agentHandle = connectedAgents.get(handle);
+          if (agentHandle) {
+            addResolved({ principalKind: 'email', principal: agentHandle });
+            continue;
+          }
+          const matchingEmails = emailsByLocalPart.get(handle);
+          if (!matchingEmails || matchingEmails.length === 0) continue;
+          const resolvedEmail = await this.resolveSingleEmailByLocalPart(matchingEmails);
+          if (resolvedEmail) addResolved({ principalKind: 'email', principal: resolvedEmail });
+        }
+      }
+    }
+
+    return [...deduped.values()];
+  }
+
+  /** Insert freshly resolved mention rows and audit who was addressed. */
+  private async storeMentions(
+    actor: Actor,
+    artifact: { id: string; slug: string },
+    commentId: string,
+    mentions: MentionPrincipal[],
+  ): Promise<void> {
+    for (const mention of mentions) {
+      await this.deps.repo.insertMention({ commentId, ...mention });
+    }
+    await this.auditMentions(actor, artifact, commentId, mentions, false);
+  }
+
+  /** `comment.mentioned` audit entry; the comment body never enters the audit log (AC-8). */
+  private async auditMentions(
+    actor: Actor,
+    artifact: { id: string; slug: string },
+    commentId: string,
+    mentions: MentionPrincipal[],
+    edited: boolean,
+  ): Promise<void> {
+    if (mentions.length === 0) return;
+    await recordAudit(this.deps.repo, {
+      ts: this.clock(),
+      actorType: actor.via === 'agent' ? 'agent' : 'human',
+      actorId: actor.userId,
+      action: 'comment.mentioned',
+      artifactId: artifact.id,
+      ip: actor.ip,
+      // Who was mentioned is metadata; the comment body never enters the audit log.
+      details: {
+        slug: artifact.slug,
+        comment_id: commentId,
+        count: mentions.length,
+        groups: mentions.filter((mention) => mention.principalKind === 'group').length,
+        ...(edited ? { edited: true } : {}),
+      },
+    });
+  }
+
+  /**
+   * M25 `@mention` delivery: metadata only (mentioner, artifact title, role, canonical link).
+   * The comment body is never included (EM-3).
+   */
+  private async notifyMentioned(
+    actor: Actor,
+    artifact: { id: string; ownerId: string; slug: string; title: string },
+    comment: Comment,
+    mentions: { principalKind: 'email' | 'group'; principal: string }[],
+  ): Promise<void> {
+    const email = this.deps.email;
+    if (!email || mentions.length === 0) return;
+    const recipients = new Map<string, User>();
+    for (const mention of mentions) {
+      if (mention.principalKind === 'group') {
+        for (const member of await this.deps.repo.listGroupMembers(mention.principal)) {
+          const user = await this.deps.repo.findUserById(member.userId);
+          if (user) recipients.set(user.id, user);
+        }
+      } else if (mention.principal.includes('@')) {
+        const user = await this.deps.repo.findUserByAnyEmail(mention.principal);
+        if (user) recipients.set(user.id, user);
+      }
+    }
+    const baseUrl = this.deps.baseUrl ?? '';
+    const artifactUrl = `${baseUrl}/a/${artifact.slug}`;
+    const role = await this.roleLabel(artifact, comment.authorId);
+    for (const [userId, user] of recipients) {
+      if (userId === comment.authorId) continue;
+      if (!user.commentNotifications) continue;
+      this.deps.logger?.info('mention_notification', {
+        to: user.email,
+        slug: artifact.slug,
+        mentioner: actor.email ?? null,
+        transport: email.enabled ? 'smtp' : 'stdout',
+      });
+      try {
+        await email.send(
+          email.mentionNotification({
+            to: user.email,
+            title: artifact.title,
+            slug: artifact.slug,
+            mentionerEmail: actor.email ?? 'A teammate',
+            role,
+            artifactUrl,
+          }),
+        );
+      } catch (error) {
+        this.deps.logger?.warn('mention_notification_failed', { message: (error as Error).message });
+      }
+      if (!email.enabled && this.deps.identityPlugin?.notify) {
+        try {
+          await this.deps.identityPlugin.notify({
+            kind: 'sharing_changed',
+            toEmail: user.email,
+            subject: `${actor.email ?? 'A teammate'} mentioned you in "${artifact.title}"`,
+            summary: `You were mentioned in a comment on "${artifact.title}". Open Curio to read it.`,
+            url: artifactUrl,
+          });
+        } catch (error) {
+          this.deps.logger?.warn('mention_notification_failed', { message: (error as Error).message });
+        }
+      }
+    }
+  }
+
+  /** Role label used in mention metadata (owner/editor/...), or null for non-grantees. */
+  private async roleLabel(
+    artifact: { id: string; ownerId: string },
+    userId: string,
+  ): Promise<string | null> {
+    if (artifact.ownerId === userId) return 'owner';
+    const emails = await this.deps.repo.allEmailsForUser(userId);
+    let best: string | null = null;
+    const rank: Record<string, number> = { viewer: 1, contributor: 2, editor: 3, owner: 4 };
+    for (const grant of await this.deps.repo.listGrants(artifact.id)) {
+      if (grant.principalKind !== 'email' || !emails.includes(grant.principal)) continue;
+      if ((rank[grant.role] ?? 0) > (rank[best ?? ''] ?? 0)) best = grant.role;
+    }
+    return best;
+  }
+
+  /**
+   * EM-2: opt-in comment notification email to the artifact owner and the parent comment's
+   * author. Metadata only — the body never leaves Curio (EM-3).
+   */
+  private async notifyOptedIn(
+    actor: Actor,
+    artifact: { id: string; slug: string; title: string; ownerId: string },
+    comment: Comment,
+  ): Promise<void> {
+    const email = this.deps.email;
+    if (!email) return;
+    const recipients = new Map<string, User>();
+    const owner = await this.deps.repo.findUserById(artifact.ownerId);
+    if (owner) recipients.set(owner.id, owner);
+    if (comment.parentId) {
+      const parent = await this.deps.repo.findComment(comment.parentId);
+      const author = parent ? await this.deps.repo.findUserById(parent.authorId) : undefined;
+      if (author) recipients.set(author.id, author);
+    }
+    const baseUrl = this.deps.baseUrl ?? '';
+    const artifactUrl = `${baseUrl}/a/${artifact.slug}`;
+    for (const [userId, user] of recipients) {
+      // Never notify the author about their own comment, and only when they opted in.
+      if (userId === comment.authorId || !user.commentNotifications) continue;
+      const address = user.email;
+      this.deps.logger?.info('comment_notification', {
+        to: address,
+        slug: artifact.slug,
+        version: comment.version,
+        transport: email.enabled ? 'smtp' : 'stdout',
+      });
+      try {
+        await email.send(
+          email.commentNotification({
+            to: address,
+            title: artifact.title,
+            slug: artifact.slug,
+            authorEmail: actor.email ?? 'A teammate',
+            version: comment.version,
+            reply: comment.parentId !== null,
+            anchorKind: comment.anchorKind,
+            artifactUrl,
+          }),
+        );
+      } catch (error) {
+        this.deps.logger?.warn('comment_notification_failed', { message: (error as Error).message });
+      }
+      if (!email.enabled && this.deps.identityPlugin?.notify) {
+        try {
+          await this.deps.identityPlugin.notify({
+            kind: 'sharing_changed',
+            toEmail: address,
+            subject: `New comment on "${artifact.title}"`,
+            summary: `${actor.email ?? 'A teammate'} commented on version ${comment.version}. Open Curio to read it.`,
+            url: artifactUrl,
+          });
+        } catch (error) {
+          this.deps.logger?.warn('comment_notification_failed', { message: (error as Error).message });
+        }
+      }
+    }
+  }
+
+  /* ------------------------------ edit & delete ------------------------- */
+
+  /** Edit a comment's body. Only the original author may edit their own comment. */
+  async edit(
+    actor: Actor,
+    slug: string,
+    commentId: string,
+    rawBody: string,
+  ): Promise<CommentView> {
+    const policy = await this.deps.policy.get();
+    const access = await resolveAccess(this.deps.repo, actor, slug, { policy });
+    if (access.artifact.public) {
+      throw invalidRequest('Comments are disabled while an artifact has a public link.');
+    }
+    assertCan(access, 'read', policy);
+    if (!actor.userId) throw accessDenied();
+    assertValidText(rawBody, 'Comment body');
+    const body = rawBody.trim();
+    if (body.length === 0) throw invalidRequest('Comment body is required.');
+    if (body.length > 10_000) throw invalidRequest('Comment body exceeds 10000 characters.');
+    const comment = await this.deps.repo.findComment(commentId);
+    if (!comment || comment.artifactId !== access.artifact.id) throw notFound('Comment not found.');
+    if (comment.authorId !== actor.userId) {
+      throw accessDenied();
+    }
+    await this.scanCommentSecrets(actor, access.artifact.id, slug, body, policy);
+    await this.deps.repo.updateCommentBody(access.artifact.id, comment.id, body);
+    // Re-resolve `@mentions` against the edited body so the view never lists stale principals,
+    // and only people newly addressed by the edit receive a notification.
+    const previous = await this.deps.repo.listMentions(comment.id);
+    const resolved = await this.resolveCommentMentions(actor, access.artifact, body);
+    const added = resolved.filter((mention) => !previous.some((row) => sameMention(row, mention)));
+    // Same principals as before: leave the rows alone. Anything else swaps the whole set.
+    if (added.length > 0 || previous.length !== resolved.length) {
+      await this.deps.repo.replaceMentions(
+        comment.id,
+        resolved.map((mention) => ({ commentId: comment.id, ...mention })),
+      );
+    }
+    if (added.length > 0) {
+      await this.auditMentions(actor, access.artifact, comment.id, added, true);
+      await this.notifyMentioned(actor, access.artifact, { ...comment, body }, added);
+    }
+    const now = this.clock();
+    await recordAudit(this.deps.repo, {
+      ts: now,
+      actorType: actor.via === 'agent' ? 'agent' : 'human',
+      actorId: actor.userId,
+      action: 'comment.updated',
+      artifactId: access.artifact.id,
+      ip: actor.ip,
+      userAgent: actor.userAgent,
+      sessionId: actor.sessionId,
+      details: { slug, comment_id: comment.id },
+    });
+    this.deps.broker.publish(access.artifact.id, {
+      type: 'version_updated',
+      version: access.artifact.currentVersion,
+      updated_at: now,
+      author_via: actor.via === 'agent' ? 'agent' : 'web',
+    });
+    return this.view({ ...comment, body }, actor.userId);
+  }
+
+  /** Delete a comment (and its nested replies). Allowed for the author or artifact owner. */
+  async remove(
+    actor: Actor,
+    slug: string,
+    commentId: string,
+  ): Promise<{ deleted: true; deleted_count: number }> {
+    const policy = await this.deps.policy.get();
+    const access = await resolveAccess(this.deps.repo, actor, slug, { policy });
+    if (access.artifact.public) {
+      throw invalidRequest('Comments are disabled while an artifact has a public link.');
+    }
+    assertCan(access, 'read', policy);
+    if (!actor.userId) throw accessDenied();
+    const comment = await this.deps.repo.findComment(commentId);
+    if (!comment || comment.artifactId !== access.artifact.id) throw notFound('Comment not found.');
+    if (comment.authorId !== actor.userId && !hasRole(access.role, 'owner')) {
+      throw accessDenied();
+    }
+    const deletedCount = await this.deps.repo.deleteCommentTree(access.artifact.id, comment.id);
+    const now = this.clock();
+    await recordAudit(this.deps.repo, {
+      ts: now,
+      actorType: actor.via === 'agent' ? 'agent' : 'human',
+      actorId: actor.userId,
+      action: 'comment.deleted',
+      artifactId: access.artifact.id,
+      ip: actor.ip,
+      userAgent: actor.userAgent,
+      sessionId: actor.sessionId,
+      details: { slug, comment_id: comment.id, deleted_count: deletedCount },
+    });
+    this.deps.broker.publish(access.artifact.id, {
+      type: 'version_updated',
+      version: access.artifact.currentVersion,
+      updated_at: now,
+      author_via: actor.via === 'agent' ? 'agent' : 'web',
+    });
+    return { deleted: true, deleted_count: deletedCount };
+  }
+
+  /* ------------------------------ reactions ------------------------------ */
+
+  /** M25: add an allowlisted reaction; repeating it is idempotent. */
+  async react(
+    actor: Actor,
+    slug: string,
+    commentId: string,
+    emoji: ReactionEmoji,
+  ): Promise<{ comment_id: string; reactions: ReactionView[] }> {
+    const { access, comment } = await this.reactionTarget(actor, slug, commentId);
+    if (!actor.userId) throw accessDenied();
+    const now = this.clock();
+    const added = await this.deps.repo.addReaction(comment.id, actor.userId, emoji, now);
+    if (added) {
+      this.deps.broker.publish(access.artifact.id, {
+        type: 'comment_activity',
+        comment_id: comment.id,
+        updated_at: now,
+      });
+      await recordAudit(this.deps.repo, {
+        ts: now,
+        actorType: actor.via === 'agent' ? 'agent' : 'human',
+        actorId: actor.userId,
+        action: 'comment.reaction_added',
+        artifactId: access.artifact.id,
+        ip: actor.ip,
+        details: { slug, comment_id: comment.id, emoji },
+      });
+      if (emoji === '🚫' || emoji === '❌') {
+        const inboxEvent: UserInboxEvent = {
+          type: 'agent_inbox',
+          event_id: `reaction:${comment.id}:${emoji}:${now}`,
+          kind: 'reaction_added',
+          artifact_slug: access.artifact.slug,
+          artifact_id: access.artifact.id,
+          comment_id: comment.id,
+          emoji,
+          author_email: actor.email ?? actor.user?.email ?? null,
+          author_via: actor.via === 'agent' ? 'agent' : 'web',
+          ts: now,
+        };
+        for (const recipientId of new Set<string>([access.artifact.ownerId, actor.userId, comment.authorId])) {
+          this.deps.broker.publishUser(recipientId, inboxEvent);
+        }
+      }
+    }
+    const reactions = await this.deps.repo.listReactions([comment.id]);
+    return { comment_id: comment.id, reactions: aggregateReactions(reactions, actor.userId) };
+  }
+
+  /** M25: remove your own reaction; missing rows are a no-op. */
+  async unreact(
+    actor: Actor,
+    slug: string,
+    commentId: string,
+    emoji: ReactionEmoji,
+  ): Promise<{ comment_id: string; reactions: ReactionView[] }> {
+    const { access, comment } = await this.reactionTarget(actor, slug, commentId);
+    if (!actor.userId) throw accessDenied();
+    const removed = await this.deps.repo.removeReaction(comment.id, actor.userId, emoji);
+    if (removed) {
+      this.deps.broker.publish(access.artifact.id, {
+        type: 'comment_activity',
+        comment_id: comment.id,
+        updated_at: this.clock(),
+      });
+      await recordAudit(this.deps.repo, {
+        ts: this.clock(),
+        actorType: actor.via === 'agent' ? 'agent' : 'human',
+        actorId: actor.userId,
+        action: 'comment.reaction_removed',
+        artifactId: access.artifact.id,
+        ip: actor.ip,
+        details: { slug, comment_id: comment.id, emoji },
+      });
+    }
+    const reactions = await this.deps.repo.listReactions([comment.id]);
+    return { comment_id: comment.id, reactions: aggregateReactions(reactions, actor.userId) };
+  }
+
+  /** Reactions share the comment authorization rules; public links never get them (CO-3). */
+  private async reactionTarget(
+    actor: Actor,
+    slug: string,
+    commentId: string,
+  ): Promise<{ access: Awaited<ReturnType<typeof resolveAccess>>; comment: Comment }> {
+    const policy = await this.deps.policy.get();
+    const access = await resolveAccess(this.deps.repo, actor, slug, { policy });
+    if (access.artifact.public) {
+      throw invalidRequest('Reactions are disabled while an artifact has a public link.');
+    }
+    assertCan(access, 'read_comments', policy);
+    const comment = await this.deps.repo.findComment(commentId);
+    if (!comment || comment.artifactId !== access.artifact.id) throw notFound('Comment not found.');
+    return { access, comment };
+  }
+
+  /** M25 `@` autocomplete: principals a viewer may mention on this artifact. */
+  async mentionables(actor: Actor, slug: string): Promise<{ emails: string[]; groups: string[] }> {
+    const policy = await this.deps.policy.get();
+    const access = await resolveAccess(this.deps.repo, actor, slug, { policy });
+    if (access.anonymous) throw accessDenied();
+    assertCan(access, 'read_comments', policy);
+    const targets = await mentionTargets(this.deps.repo, access.artifact, this.clock());
+    return {
+      emails: [...targets.emails].sort(),
+      groups: [...targets.groups.values()].map((group) => group.name).sort(),
+    };
+  }
+
+  async resolve(actor: Actor, slug: string, commentId: string): Promise<{ ok: true }> {
+    const policy = await this.deps.policy.get();
+    const access = await resolveAccess(this.deps.repo, actor, slug, { policy });
+    if (access.artifact.public) throw accessDenied();
+    assertCan(access, 'comment', policy);
+    const comment = await this.deps.repo.findComment(commentId);
+    if (!comment || comment.artifactId !== access.artifact.id) throw notFound('Comment not found.');
+    const resolved = await this.deps.repo.resolveComment(commentId, this.clock());
+    if (!resolved) return { ok: true };
+    await recordAudit(this.deps.repo, {
+      ts: this.clock(),
+      actorType: actor.via === 'agent' ? 'agent' : 'human',
+      actorId: actor.userId,
+      action: 'comment.resolved',
+      artifactId: access.artifact.id,
+      ip: actor.ip,
+    });
+    return { ok: true };
+  }
+
+  /** Role the caller holds, used by the UI to enable the composer. */
+  async roleFor(actor: Actor, slug: string): Promise<Role | null> {
+    const policy = await this.deps.policy.get();
+    const access = await resolveAccess(this.deps.repo, actor, slug, { policy });
+    return access.role;
+  }
+
+  /* ------------------------------ agent progress ------------------------- */
+
+  /**
+   * Ephemeral `agent_progress` fanout for an always-on agent working on a comment. Nothing is
+   * persisted and the broker only delivers to signed-in subscribers, but the comment must exist
+   * on `slug` and actually address this agent, so a scoped token cannot paint arbitrary progress
+   * indicators onto other agents' threads.
+   */
+  async publishAgentProgress(actor: Actor, input: AgentProgressInput): Promise<{ ok: true; ts: number }> {
+    const policy = await this.deps.policy.get();
+    const access = await resolveAccess(this.deps.repo, actor, input.slug, { policy });
+    assertCan(access, 'comment', policy);
+
+    const comment = await this.deps.repo.findComment(input.comment_id);
+    if (!comment || comment.artifactId !== access.artifact.id) throw notFound('Comment not found.');
+    await this.assertAgentTargeted(actor, access.artifact, comment, input.handle);
+
+    const ts = this.clock();
+    this.deps.broker.publish(access.artifact.id, {
+      type: 'agent_progress',
+      comment_id: comment.id,
+      handle: input.handle,
+      phase: input.phase,
+      detail: input.detail ?? null,
+      ts,
+    });
+    return { ok: true, ts };
+  }
+
+  /**
+   * Supervisor-equivalent targeting (`shouldAgentHandleComment` in `curio-mcp`): the handle must
+   * be directly mentioned, be the agent whose comment is being replied to, or be a registered
+   * `catch_all` agent responding to a generic trigger, and another specific agent must not have
+   * been addressed instead.
+   */
+  private async assertAgentTargeted(
+    actor: Actor,
+    artifact: { id: string; ownerId: string },
+    comment: Comment,
+    rawHandle: string,
+  ): Promise<void> {
+    const handleLower = rawHandle.trim().toLowerCase();
+    const body = comment.body ?? '';
+    const mentionedHandles = extractHandleMentions(body);
+
+    // 1. Direct `@handle` mention (case-insensitive).
+    if (mentionedHandles.includes(handleLower)) return;
+
+    // 2. Another specific agent was addressed, so this handle stays out of the thread.
+    const isCatchAll = await this.registeredCatchAll([actor.userId, artifact.ownerId], handleLower);
+    const hasOtherSpecificMention = mentionedHandles.some(
+      (mention) => mention !== handleLower && mention !== 'agent' && mention !== 'pi',
+    );
+    if (hasOtherSpecificMention) throw agentNotTargeted('Agent handle is not targeted by this comment.');
+
+    // 3. Replying to an agent's comment: only that agent continues the thread. When the parent
+    //    carries no specific handle, a registered `catch_all` agent may pick it up instead.
+    if (comment.parentId) {
+      const parent = await this.deps.repo.findComment(comment.parentId);
+      if (parent && parent.artifactId === artifact.id && parent.authorVia === 'agent') {
+        const parentHandle =
+          parent.agentName?.trim().toLowerCase() ||
+          AGENT_REPLY_PREFIX.exec(parent.body.trim())?.[1]?.toLowerCase() ||
+          null;
+        const allowed = parentHandle ? parentHandle === handleLower : isCatchAll;
+        if (!allowed) throw agentNotTargeted('Agent handle is not targeted by this comment.');
+        return;
+      }
+    }
+
+    // 4. Registered `catch_all` agents also pick up "Send to agent" and generic `@agent`/`@pi`.
+    if (isCatchAll && (comment.sentToAgent || AGENT_MENTION.test(body))) return;
+    throw agentNotTargeted('Agent handle was not mentioned or targeted by this comment.');
+  }
+
+  /** True when `handleLower` is a connected agent registered with `catch_all` by the caller or the artifact owner. */
+  private async registeredCatchAll(userIds: (string | null)[], handleLower: string): Promise<boolean> {
+    const registry = this.deps.agents;
+    if (!registry) return false;
+    const now = this.clock();
+    for (const userId of new Set(userIds.filter((id): id is string => Boolean(id)))) {
+      for (const agent of await registry.listForUser(userId, now)) {
+        if (agent.handle.toLowerCase() === handleLower && agent.catch_all === true) return true;
+      }
+    }
+    return false;
+  }
+}

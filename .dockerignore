@@ -1,0 +1,34 @@
+# Git metadata and local configuration
+.git
+**/.env
+**/.env.*
+**/.npmrc
+**/.DS_Store
+
+# Runtime state and logs
+**/.data
+**/data
+**/local
+**/tmp
+**/*.db
+**/*.db-*
+**/*.sqlite
+**/*.sqlite-*
+**/*.sqlite3
+**/*.sqlite3-*
+**/*.log
+
+# Dependencies, build output, and test artifacts
+**/node_modules
+**/dist
+**/*.tsbuildinfo
+apps/server/vendor
+**/coverage
+**/test-results
+**/playwright-report
+**/.playwright-cli
+
+# Local debug scripts
+**/hono-test.mjs
+**/dbg*.mjs
+**/pwcheck.mjs

@@ -1,0 +1,532 @@
+/**
+ * Human confirmation of agent actions (HL-2, HL-3, HL-4).
+ *
+ * An agent call that is policy-gated does not execute immediately: it records a
+ * `pending_actions` row (24h TTL, human-readable code), notifies the acting user, and
+ * returns a confirmation URL. Approving executes the queued action through the same service
+ * layer as a human request would.
+ */
+
+import { AsyncLocalStorage } from 'node:async_hooks';
+import { generateConfirmationCode, type Role } from '@curio/shared';
+import type { Actor } from '../context.js';
+import type { Artifact, PendingAction, PendingActionKind } from '../db/types.js';
+import type { Repo } from '../db/repo.js';
+import type { Logger } from '../logger.js';
+import { recordAudit } from './audit.js';
+import { uuid } from './crypto.js';
+import type { EmailService } from './email.js';
+import { ServiceError, accessDenied, invalidRequest, notFound } from './errors.js';
+import { checkRateLimit, RATE_LIMITS, type RateLimiter } from '../middleware/rateLimit.js';
+import type { PolicyService } from './policy.js';
+import type { CurioIdentityPlugin } from '../auth/plugins/types.js';
+import { safeEqualHex } from './crypto.js';
+
+export const PENDING_TTL_MS = 24 * 3600 * 1000;
+
+export interface PendingDecision {
+  id: string;
+  confirmation_url: string;
+  code: string;
+  expires_at: number;
+}
+
+export interface PendingRequest {
+  actor: Actor;
+  kind: PendingActionKind;
+  artifact: Artifact;
+  summary: string;
+  payload: Record<string, unknown>;
+}
+
+/**
+ * Called by services before a gated action. Returns a pending decision when confirmation is
+ * required (action not executed), or null when policy permits immediate execution.
+ */
+export type PendingGate = (request: PendingRequest) => Promise<PendingDecision | null>;
+
+export interface ConfirmationServiceDeps {
+  repo: Repo;
+  policy: PolicyService;
+  email: EmailService;
+  limiter: RateLimiter;
+  logger: Logger;
+  baseUrl: string;
+  /** Active identity plugin; delivers HL-2 notices when SMTP is disabled (AUTH-6). */
+  identityPlugin?: CurioIdentityPlugin | null;
+}
+
+/** Inline confirmation through MCP elicitation (AI-9). */
+export interface ElicitationRequest {
+  message: string;
+  requestedSchema: {
+    type: 'object';
+    properties: Record<string, unknown>;
+    required?: string[];
+  };
+}
+
+export interface ElicitationResult {
+  action: 'accept' | 'decline' | 'cancel';
+  content?: Record<string, unknown>;
+}
+
+export type Elicitor = (request: ElicitationRequest) => Promise<ElicitationResult>;
+
+export interface PendingActionView {
+  id: string;
+  kind: string;
+  artifact_id: string | null;
+  artifact_slug: string | null;
+  artifact_title: string | null;
+  code: string;
+  requested_by: string | null;
+  requester_email: string | null;
+  token_name: string | null;
+  summary: string;
+  payload: Record<string, unknown>;
+  expires_at: number;
+  resolved_at: number | null;
+  resolution: string | null;
+}
+
+export type Executor = (action: PendingAction) => Promise<{ summary: string; details?: Record<string, unknown> }>;
+
+/** Request metadata the approve and deny routes must forward for passwordless (plugin) actors. */
+export interface DecisionContext {
+  /** `Sec-Fetch-Site` request header (`same-origin` for a browser fetch from the SPA). */
+  secFetchSite?: string | null;
+  /** Human-readable `pending_actions.code`, required under cookie-less plugin auth. */
+  code?: string | null;
+}
+
+export class ConfirmationService {
+  /** Executors registered by the owning services (share, public link, delete, capability). */
+  private readonly executors = new Map<PendingActionKind, Executor>();
+
+  /** Request-scoped elicitor, set by the MCP tool handler when the client supports it. */
+  private readonly elicitorStorage = new AsyncLocalStorage<Elicitor>();
+
+  /** Run one MCP tool call with inline elicitation available to the HL-2 gate. */
+  runWithElicitor<T>(elicitor: Elicitor, fn: () => Promise<T>): Promise<T> {
+    return this.elicitorStorage.run(elicitor, fn);
+  }
+
+  constructor(private readonly deps: ConfirmationServiceDeps) {}
+
+  setIdentityPlugin(plugin: CurioIdentityPlugin | null): void {
+    this.deps.identityPlugin = plugin;
+  }
+
+  registerExecutor(kind: PendingActionKind, executor: Executor): void {
+    this.executors.set(kind, executor);
+  }
+
+  /**
+   * Decide whether an agent action needs confirmation.
+   *
+   * Share: `POLICY_AGENT_SHARE_CONFIRMATION=all` → always; `external` → only when a target
+   * domain differs from the actor's; `off` → only when `agent_share_lock` is set.
+   * Public links always confirm; delete confirms when other grantees exist; privileged
+   * capabilities on a shared artifact confirm (HL-2, RT-5).
+   */
+  gate: PendingGate = async (request) => {
+    if (request.actor.via !== 'agent') return null;
+    if (!(await this.confirmationRequired(request))) return null;
+
+    // AI-9: ask inline first when the MCP client supports elicitation. The queued action is
+    // still recorded (and audited), then resolved with the inline decision.
+    const elicitor = this.elicitorStorage.getStore();
+    if (elicitor) {
+      const pending = await this.create(request, { notify: false });
+      const outcome = await this.elicit(elicitor, request, pending);
+      if (outcome === 'approved') {
+        await this.deps.repo.resolvePendingAction(pending.id, 'approved', request.actor.userId as string, Date.now());
+        await recordAudit(this.deps.repo, {
+          ts: Date.now(),
+          actorType: 'agent',
+          actorId: request.actor.userId,
+          action: 'confirmation.elicited_approved',
+          artifactId: request.artifact.id,
+          details: { kind: request.kind, code: pending.code, summary: request.summary, channel: 'mcp_elicitation' },
+        });
+        // Returning null means "policy permits immediate execution" — the caller runs the
+        // action once; the executor must not also run for an inline approval.
+        return null;
+      }
+      if (outcome === 'denied') {
+        await this.deps.repo.resolvePendingAction(pending.id, 'denied', request.actor.userId as string, Date.now());
+        await recordAudit(this.deps.repo, {
+          ts: Date.now(),
+          actorType: 'agent',
+          actorId: request.actor.userId,
+          action: 'confirmation.elicited_denied',
+          artifactId: request.artifact.id,
+          details: { kind: request.kind, code: pending.code, summary: request.summary, channel: 'mcp_elicitation' },
+        });
+        throw new ServiceError(
+          403,
+          'confirmation_denied',
+          `The user declined: ${request.summary}. Nothing was changed.`,
+          { confirmation_id: pending.id, kind: request.kind },
+        );
+      }
+      // Elicitation failed, timed out, or was cancelled as unsupported → email/web fallback.
+      return pending;
+    }
+    return this.create(request);
+  };
+
+  /** Whether policy requires human confirmation for this request (HL-2, HL-3). */
+  private async confirmationRequired(request: PendingRequest): Promise<boolean> {
+    const policy = await this.deps.policy.get();
+    const { kind, artifact, actor } = request;
+    if (kind === 'share') {
+      const emails = Array.isArray(request.payload.emails) ? (request.payload.emails as string[]) : [];
+      const groups = Array.isArray(request.payload.groups) ? (request.payload.groups as string[]) : [];
+      const actorDomain = actor.email?.split('@')[1]?.toLowerCase() ?? '';
+      const hasExternal = emails.some((email) => (email.split('@')[1]?.toLowerCase() ?? '') !== actorDomain);
+      const mode = policy.POLICY_AGENT_SHARE_CONFIRMATION;
+      if (mode === 'all') return true;
+      if (mode === 'external') {
+        if (hasExternal) return true;
+        for (const groupName of groups) {
+          if (await this.groupNeedsExternalConfirmation(groupName, actorDomain)) return true;
+        }
+        return false;
+      }
+      return artifact.agentShareLock;
+    }
+    if (kind === 'public_link') return true;
+    if (kind === 'delete' || kind === 'capability') {
+      const grantees = await this.deps.repo.countGrants(artifact.id, ['active', 'pending']);
+      return grantees > 0;
+    }
+    return false;
+  }
+
+  private async groupNeedsExternalConfirmation(groupName: string, actorDomain: string): Promise<boolean> {
+    const group = await this.deps.repo.findGroupByName(groupName);
+    if (!group) return true;
+    const members = await this.deps.repo.listGroupMembers(group.id);
+    if (members.length === 0) return true;
+    for (const member of members) {
+      const user = await this.deps.repo.findUserById(member.userId);
+      if (!user || (user.email.split('@')[1]?.toLowerCase() ?? '') !== actorDomain) return true;
+    }
+    return false;
+  }
+
+  /** Ask the connected MCP host; null means "fall back to the email/web confirmation". */
+  private async elicit(
+    elicitor: Elicitor,
+    request: PendingRequest,
+    pending: PendingDecision,
+  ): Promise<'approved' | 'denied' | null> {
+    try {
+      const result = await elicitor({
+        message: `${request.summary}
+
+Approve this action? Code: ${pending.code}`,
+        requestedSchema: {
+          type: 'object',
+          properties: {
+            decision: {
+              type: 'string',
+              enum: ['allow', 'deny'],
+              description: 'allow executes the action once; deny cancels it.',
+            },
+          },
+          required: ['decision'],
+        },
+      });
+      if (result.action === 'cancel') return 'denied';
+      const decision =
+        typeof result.content?.decision === 'string'
+          ? result.content.decision
+          : result.action === 'accept'
+            ? 'allow'
+            : 'deny';
+      return decision === 'allow' ? 'approved' : 'denied';
+    } catch {
+      return null;
+    }
+  }
+
+  private async create(request: PendingRequest, options: { notify?: boolean } = {}): Promise<PendingDecision> {
+    const actor = request.actor;
+    if (!actor.userId) throw accessDenied();
+    await this.enforceRateLimits(actor, request.artifact);
+
+    const now = Date.now();
+    const action: PendingAction = {
+      id: uuid(),
+      kind: request.kind,
+      artifactId: request.artifact.id,
+      payload: { ...request.payload, summary: request.summary },
+      code: generateConfirmationCode(),
+      requestedBy: actor.userId,
+      tokenId: actor.tokenId,
+      expiresAt: now + PENDING_TTL_MS,
+      resolvedAt: null,
+      resolvedBy: null,
+      resolution: null,
+    };
+    await this.deps.repo.insertPendingAction(action);
+
+    const confirmationUrl = `${this.deps.baseUrl}/confirm/${action.id}`;
+    await recordAudit(this.deps.repo, {
+      ts: now,
+      actorType: 'agent',
+      actorId: actor.userId,
+      action: 'confirmation.requested',
+      artifactId: request.artifact.id,
+      ip: actor.ip,
+      details: {
+        kind: request.kind,
+        code: action.code,
+        summary: request.summary,
+        token: actor.tokenName,
+      },
+    });
+
+    if ((options.notify ?? true) && actor.user && this.deps.email.enabled) {
+      try {
+        await this.deps.email.send(
+          this.deps.email.pendingConfirmation({
+            to: actor.user.email,
+            confirmationUrl,
+            code: action.code,
+            summary: request.summary,
+            expiresAt: action.expiresAt,
+          }),
+        );
+      } catch (error) {
+        this.deps.logger.warn('confirmation_email_failed', { message: (error as Error).message });
+      }
+    }
+
+    if ((options.notify ?? true) && actor.user && !this.deps.email.enabled && this.deps.identityPlugin?.notify) {
+      try {
+        await this.deps.identityPlugin.notify({
+          kind: 'confirmation',
+          toEmail: actor.user.email,
+          subject: 'Approve a Curio agent action',
+          summary: request.summary,
+          url: confirmationUrl,
+          code: action.code,
+        });
+      } catch (error) {
+        this.deps.logger.warn('confirmation_plugin_notify_failed', { message: (error as Error).message });
+      }
+    }
+
+    return {
+      id: action.id,
+      confirmation_url: confirmationUrl,
+      code: action.code,
+      expires_at: action.expiresAt,
+    };
+  }
+
+  /**
+   * HL-4: rate-limit pending-action creation per credential and per artifact. A tripped
+   * limit throws `429` — returning "no decision" would let the caller fall through to
+   * immediate execution, which is exactly the bypass this gate exists to prevent.
+   */
+  private async enforceRateLimits(actor: Actor, artifact: Artifact): Promise<void> {
+    const tokenDenied = checkRateLimit(
+      this.deps.limiter,
+      RATE_LIMITS.pendingActionToken,
+      actor.tokenId ?? actor.userId ?? 'anonymous',
+    );
+    const artifactDenied = checkRateLimit(
+      this.deps.limiter,
+      RATE_LIMITS.pendingActionArtifact,
+      artifact.id,
+    );
+    const denial = tokenDenied ?? artifactDenied;
+    if (!denial) return;
+    await recordAudit(this.deps.repo, {
+      ts: Date.now(),
+      actorType: 'agent',
+      actorId: actor.userId,
+      action: 'confirmation.rate_limited',
+      artifactId: artifact.id,
+      ip: actor.ip,
+      details: { rule: denial.rule, limit: denial.limit },
+    });
+    const subject = denial.rule === RATE_LIMITS.pendingActionArtifact.namespace ? 'artifact' : 'token';
+    throw new ServiceError(
+      429,
+      'rate_limited',
+      `Too many confirmation requests for this ${subject} (limit ${denial.limit} per hour). Nothing was executed; retry in ${denial.retryAfterSeconds}s, or ask the owner to review the pending actions first.`,
+      { retry_after: denial.retryAfterSeconds, rule: denial.rule, limit: denial.limit },
+    );
+  }
+
+  private async toView(action: PendingAction): Promise<PendingActionView> {
+    const artifact = action.artifactId ? await this.deps.repo.findArtifactById(action.artifactId, { includeDeleted: true }) : undefined;
+    const requester = await this.deps.repo.findUserById(action.requestedBy);
+    const token = action.tokenId ? await this.deps.repo.findTokenById(action.tokenId) : undefined;
+    return {
+      id: action.id,
+      kind: action.kind,
+      artifact_id: action.artifactId,
+      artifact_slug: artifact?.slug ?? null,
+      artifact_title: artifact?.title ?? null,
+      code: action.code,
+      requested_by: action.requestedBy,
+      requester_email: requester?.email ?? null,
+      token_name: token?.name ?? null,
+      summary: typeof action.payload.summary === 'string' ? action.payload.summary : `${action.kind} request`,
+      payload: action.payload,
+      expires_at: action.expiresAt,
+      resolved_at: action.resolvedAt,
+      resolution: action.resolution,
+    };
+  }
+
+  /** Only the acting user may read their own confirmation (HL-2). */
+  async get(actor: Actor, id: string): Promise<PendingActionView> {
+    if (!actor.userId) throw accessDenied();
+    const action = await this.deps.repo.findPendingActionById(id);
+    if (!action) throw notFound('Confirmation not found.');
+    if (action.requestedBy !== actor.userId) throw accessDenied();
+    return this.toView(action);
+  }
+
+  async list(actor: Actor): Promise<PendingActionView[]> {
+    if (!actor.userId) throw accessDenied();
+    const actions = await this.deps.repo.listPendingActionsForUser(actor.userId);
+    return Promise.all(actions.map((action) => this.toView(action)));
+  }
+
+  /**
+   * Approve or deny atomically; the queued action runs only for the winner (HL-2). Both
+   * decisions require the confirmation code under cookie-less plugin auth so a local agent
+   * sharing the gateway identity can neither approve nor deny the queue.
+   */
+  async decide(
+    actor: Actor,
+    id: string,
+    decision: 'approve' | 'deny',
+    context: DecisionContext = {},
+  ): Promise<{ ok: true; resolution: string; summary: string; details?: Record<string, unknown> }> {
+    if (!actor.userId) throw accessDenied();
+    // HL-2 is a human decision: an agent credential must never approve its own queue.
+    if (actor.via !== 'web') {
+      throw new ServiceError(
+        403,
+        'access_denied',
+        'Confirmations can only be approved or denied from a signed-in browser session.',
+      );
+    }
+    const action = await this.deps.repo.findPendingActionById(id);
+    if (!action) throw notFound('Confirmation not found.');
+    if (action.requestedBy !== actor.userId) throw accessDenied();
+    this.assertPasswordlessDecision(actor, action, context);
+    if (action.resolvedAt !== null) {
+      throw invalidRequest(`This confirmation was already ${action.resolution ?? 'resolved'}.`);
+    }
+    if (action.expiresAt <= Date.now()) {
+      await this.deps.repo.resolvePendingAction(id, 'expired', actor.userId, Date.now());
+      throw invalidRequest('This confirmation expired. Ask the agent to request it again.');
+    }
+
+    const now = Date.now();
+    const claimed = await this.deps.repo.resolvePendingAction(
+      id,
+      decision === 'approve' ? 'approved' : 'denied',
+      actor.userId,
+      now,
+    );
+    if (!claimed) throw invalidRequest('This confirmation was already resolved.');
+
+    let summary = decision === 'approve' ? 'Action approved.' : 'Action denied. Nothing was changed.';
+    let details: Record<string, unknown> | undefined;
+    if (decision === 'approve') {
+      const executor = this.executors.get(action.kind);
+      if (!executor) throw invalidRequest(`No executor is registered for "${action.kind}" actions.`);
+      const result = await executor(action);
+      summary = result.summary;
+      details = result.details;
+    }
+
+    await recordAudit(this.deps.repo, {
+      ts: now,
+      actorType: 'human',
+      actorId: actor.userId,
+      action: decision === 'approve' ? 'confirmation.approved' : 'confirmation.denied',
+      artifactId: action.artifactId,
+      ip: actor.ip,
+      userAgent: actor.userAgent,
+      sessionId: actor.sessionId,
+      details: { kind: action.kind, code: action.code },
+    });
+
+    return { ok: true, resolution: decision === 'approve' ? 'approved' : 'denied', summary, ...(details ? { details } : {}) };
+  }
+
+  /**
+   * Passwordless anti-self-approval (AUTH-6, HL-2): a cookie-less plugin actor shares its
+   * tailnet/gateway identity with local agents, so approve and deny both require a same-origin
+   * browser context *and* the human-readable code from the pending action. Constant-time compare.
+   */
+  private assertPasswordlessDecision(actor: Actor, action: PendingAction, context: DecisionContext): void {
+    const supplied = (context.code ?? '').trim();
+    const matches = supplied.length > 0 && safeEqualHex(supplied.toUpperCase(), action.code.toUpperCase());
+    // If a confirmation code is explicitly supplied on any auth mode, reject a wrong code.
+    if (supplied.length > 0 && !matches) {
+      throw new ServiceError(
+        403,
+        'invalid_confirmation_code',
+        'The supplied confirmation code does not match this pending action.',
+        { confirmation_id: action.id },
+      );
+    }
+    if (actor.authSource !== 'plugin') return;
+    const sameOrigin = (context.secFetchSite ?? '').trim().toLowerCase() === 'same-origin';
+    if (sameOrigin && matches) return;
+    throw new ServiceError(
+      403,
+      'confirmation_code_required',
+      'Approving or denying a confirmation under gateway/plugin sign-in requires a same-origin browser request plus the confirmation code shown on the confirmation page. ' +
+        'Open the confirmation URL in this browser (do not decide it from an agent) and enter the code.',
+      {
+        requires: ['Sec-Fetch-Site: same-origin', 'code'],
+        confirmation_id: action.id,
+        code_present: supplied.length > 0,
+        same_origin: sameOrigin,
+      },
+    );
+  }
+
+  /** Sweep expired confirmations so they cannot be approved later. */
+  async expireStale(): Promise<number> {
+    return this.deps.repo.expirePendingActions(Date.now());
+  }
+}
+
+/** Convenience for tests and MCP: typed share payload accessors. */
+export function sharePayload(action: PendingAction): {
+  emails: string[];
+  groups: string[];
+  role: Role;
+  expires_in_hours?: number;
+  expires_at?: string;
+} {
+  const emails = Array.isArray(action.payload.emails) ? (action.payload.emails as string[]) : [];
+  const groups = Array.isArray(action.payload.groups) ? (action.payload.groups as string[]) : [];
+  const role = typeof action.payload.role === 'string' ? (action.payload.role as Role) : 'viewer';
+  const expires_in_hours =
+    typeof action.payload.expires_in_hours === 'number' ? action.payload.expires_in_hours : undefined;
+  const expires_at = typeof action.payload.expires_at === 'string' ? action.payload.expires_at : undefined;
+  return {
+    emails,
+    groups,
+    role,
+    ...(expires_in_hours !== undefined ? { expires_in_hours } : {}),
+    ...(expires_at !== undefined ? { expires_at } : {}),
+  };
+}

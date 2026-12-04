@@ -1,0 +1,24 @@
+{{- if and .Values.exportWorker.enabled .Values.exportWorker.networkPolicy.enabled }}
+{{- /*
+  EX-2: the export worker renders untrusted content in headless Chromium, so it must never
+  reach the network. Both directions are denied outright (`egress: []`, `ingress: []`):
+  no DNS, no metadata service, no exfiltration path.
+*/}}
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "curio.fullname" . }}-export-worker-deny-all
+  labels:
+    {{- include "curio.labels" . | nindent 4 }}
+    app.kubernetes.io/component: export-worker
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "curio.selectorLabels" . | nindent 6 }}
+      app.kubernetes.io/component: export-worker
+  policyTypes:
+    - Ingress
+    - Egress
+  ingress: []
+  egress: []
+{{- end }}

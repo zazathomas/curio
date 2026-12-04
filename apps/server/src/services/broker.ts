@@ -1,0 +1,704 @@
+/**
+ * Pub/sub for SSE live updates (RD-7), with an optional Postgres LISTEN/NOTIFY cross-pod
+ * bus so multi-replica deployments fan out artifact events and revocations across pods.
+ */
+
+import { randomUUID } from 'node:crypto';
+import pg from 'pg';
+import type { Role } from '@curio/shared';
+import type { Logger } from '../logger.js';
+
+export const BROKER_CHANNEL = 'curio_events';
+/** Postgres NOTIFY caps payloads at 8000 bytes; guard strictly below that ceiling. */
+export const MAX_BUS_PAYLOAD_BYTES = 7500;
+
+export type BrokerEvent =
+  | { type: 'version_updated'; version: number; updated_at: number; author_via: string }
+  | { type: 'artifact_deleted'; updated_at: number }
+  | { type: 'access_revoked' }
+  /** Role changed (downgrade) for one user; `null` means access was removed. */
+  | { type: 'access_changed'; role: Role | null }
+  /** Comment or edit request activity for MCP resource subscriptions (CO-4). */
+  | { type: 'resource_updated'; reason: 'comment' | 'pending_edit' | 'version' }
+  /** M24: a staged edit proposal appeared or was resolved. */
+  | { type: 'proposal_created'; proposal_id: string; base_version: number; updated_at: number }
+  | {
+      type: 'proposal_resolved';
+      proposal_id: string;
+      status: 'merged' | 'rejected' | 'superseded';
+      updated_at: number;
+    }
+  /** M25: a reaction or mention landed on a comment. */
+  | { type: 'comment_activity'; comment_id: string; updated_at: number }
+  /** M28: shared storage updated (metadata only, never values). */
+  | { type: 'storage_updated'; namespace: 'shared'; key: string; updated_at: number }
+  /** M28: living dashboard refresh schedule status update. */
+  | { type: 'refresh_status'; status: 'ok' | 'error' | 'paused_error'; last_run_at: number; error?: string | null }
+  /** Ephemeral live progress indicator for an always-on agent working on a comment. */
+  | { type: 'agent_progress'; comment_id: string; handle: string; phase: string; detail?: string | null; ts: number }
+  | { type: 'keepalive' };
+
+/** User-scoped inbox event pushed to always-on agent daemons over `GET /api/v1/agents/events`. */
+export interface UserInboxEvent {
+  type: 'agent_inbox';
+  event_id: string;
+  kind: 'comment_created' | 'pending_edit_created' | 'reaction_added';
+  artifact_slug: string;
+  artifact_id: string;
+  comment_id?: string;
+  request_id?: string;
+  emoji?: string;
+  author_email?: string | null;
+  author_via?: string;
+  parent_id?: string | null;
+  sent_to_agent?: boolean;
+  ts: number;
+}
+
+export type BrokerBusKind = 'event' | 'revoke' | 'user_event' | 'user_access' | 'collab_update';
+
+export type BrokerBusMessage =
+  | {
+      origin: string;
+      kind: 'event' | 'revoke';
+      artifactId: string;
+      event: BrokerEvent;
+    }
+  | {
+      origin: string;
+      kind: 'user_event';
+      userId: string;
+      event: UserInboxEvent;
+    }
+  | {
+      origin: string;
+      kind: 'user_access';
+      userId: string;
+      artifactId: string;
+      mode: 'revoke' | 'change';
+      role: Role | null;
+    }
+  | {
+      origin: string;
+      kind: 'collab_update';
+      artifactId: string;
+      updateBase64: string;
+    };
+
+export interface BrokerBus {
+  notify(payload: string): Promise<void>;
+  subscribe(handler: (payload: string) => void): Promise<void> | void;
+  close(): Promise<void>;
+}
+
+/** Minimal `pg.Client` surface used by `PostgresBrokerBus` (also a seam for unit tests). */
+export interface PgListenClient {
+  connect(): Promise<void>;
+  query(text: string, values?: readonly string[]): Promise<void>;
+  end(): Promise<void>;
+  onNotification(listener: (msg: { channel: string; payload?: string | undefined }) => void): void;
+  onError(listener: (err: Error) => void): void;
+  onEnd(listener: () => void): void;
+  removeAllListeners(): void;
+}
+
+function createPgListenClient(connectionString: string): PgListenClient {
+  const client = new pg.Client({ connectionString });
+  return {
+    connect: async () => {
+      await client.connect();
+    },
+    query: async (text, values) => {
+      await client.query(text, values ? [...values] : undefined);
+    },
+    end: async () => {
+      await client.end();
+    },
+    onNotification: (listener) => {
+      client.on('notification', listener);
+    },
+    onError: (listener) => {
+      client.on('error', listener);
+    },
+    onEnd: (listener) => {
+      client.on('end', listener);
+    },
+    removeAllListeners: () => {
+      client.removeAllListeners();
+    },
+  };
+}
+
+export interface PostgresBrokerBusOptions {
+  logger?: Logger | undefined;
+  reconnectBaseDelayMs?: number | undefined;
+  clientFactory?: ((connectionString: string) => PgListenClient) | undefined;
+}
+
+function detachAndEnd(client: PgListenClient): Promise<void> {
+  client.removeAllListeners();
+  // Keep a no-op error listener while draining so closing a broken socket cannot throw uncaught.
+  client.onError(() => undefined);
+  return client.end().catch(() => undefined);
+}
+
+export class PostgresBrokerBus implements BrokerBus {
+  private readonly connectionString: string;
+  private readonly logger: Logger | undefined;
+  private readonly reconnectBaseDelayMs: number;
+  private readonly clientFactory: (connectionString: string) => PgListenClient;
+  private readonly notifyPool: pg.Pool | null;
+  private readonly pendingPayloads: string[] = [];
+  private client: PgListenClient | null = null;
+  private handler: ((payload: string) => void) | null = null;
+  private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+  private reconnectAttempt = 0;
+  private closed = false;
+
+  constructor(connectionString: string, options: PostgresBrokerBusOptions = {}) {
+    this.connectionString = connectionString;
+    this.logger = options.logger;
+    this.reconnectBaseDelayMs = options.reconnectBaseDelayMs ?? 1000;
+    this.clientFactory = options.clientFactory ?? createPgListenClient;
+    // Route pg_notify through a resilient pool in production so notifications still succeed
+    // while the dedicated LISTEN client is reconnecting. Custom clientFactory tests keep using
+    // the injected PgListenClient (with a bounded pending queue during disconnects).
+    if (options.clientFactory) {
+      this.notifyPool = null;
+    } else {
+      this.notifyPool = new pg.Pool({
+        connectionString,
+        max: 4,
+        connectionTimeoutMillis: 5_000,
+        idleTimeoutMillis: 30_000,
+      });
+      this.notifyPool.on('error', (err) => {
+        this.logger?.warn('broker_postgres_pool_error', { message: err.message });
+      });
+    }
+  }
+
+  async subscribe(handler: (payload: string) => void): Promise<void> {
+    this.handler = handler;
+    if (!this.client && !this.closed) {
+      await this.connect();
+    }
+  }
+
+  async notify(payload: string): Promise<void> {
+    if (this.closed) return;
+    if (this.notifyPool) {
+      await this.notifyPool.query('SELECT pg_notify($1, $2)', [BROKER_CHANNEL, payload]);
+      return;
+    }
+    if (!this.client) {
+      if (this.pendingPayloads.length < 100) {
+        this.pendingPayloads.push(payload);
+      }
+      return;
+    }
+    await this.client.query('SELECT pg_notify($1, $2)', [BROKER_CHANNEL, payload]);
+  }
+
+  async close(): Promise<void> {
+    if (this.closed) return;
+    this.closed = true;
+    if (this.reconnectTimer !== null) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
+    this.pendingPayloads.length = 0;
+    this.handler = null;
+    const active = this.client;
+    this.client = null;
+    if (active) {
+      await detachAndEnd(active);
+    }
+    if (this.notifyPool) {
+      await this.notifyPool.end().catch(() => undefined);
+    }
+  }
+
+  private async connect(): Promise<void> {
+    const client = this.clientFactory(this.connectionString);
+    client.onNotification((msg) => {
+      if (msg.channel === BROKER_CHANNEL && typeof msg.payload === 'string') {
+        this.handler?.(msg.payload);
+      }
+    });
+    client.onError((err) => {
+      if (this.closed) return;
+      this.logger?.warn('broker_postgres_error', { message: err.message });
+      this.handleDisconnect(client);
+    });
+    client.onEnd(() => {
+      if (this.closed) return;
+      this.logger?.warn('broker_postgres_ended', {});
+      this.handleDisconnect(client);
+    });
+
+    try {
+      await client.connect();
+      await client.query(`LISTEN ${BROKER_CHANNEL}`);
+    } catch (error) {
+      void detachAndEnd(client);
+      throw error;
+    }
+
+    if (this.closed) {
+      await detachAndEnd(client);
+      return;
+    }
+    this.client = client;
+    this.reconnectAttempt = 0;
+  }
+
+  private handleDisconnect(failedClient: PgListenClient): void {
+    if (this.closed) return;
+    if (this.client !== null && this.client !== failedClient) return;
+    this.client = null;
+    void detachAndEnd(failedClient);
+    this.scheduleReconnect();
+  }
+
+  private scheduleReconnect(): void {
+    if (this.closed || this.reconnectTimer !== null) return;
+    const delay = Math.min(this.reconnectBaseDelayMs * 2 ** this.reconnectAttempt, 30_000);
+    this.reconnectAttempt += 1;
+    this.reconnectTimer = setTimeout(() => {
+      this.reconnectTimer = null;
+      void this.reconnect();
+    }, delay);
+    this.reconnectTimer.unref?.();
+  }
+
+  private async reconnect(): Promise<void> {
+    if (this.closed) return;
+    try {
+      await this.connect();
+      if (this.client && this.pendingPayloads.length > 0) {
+        const queued = this.pendingPayloads.splice(0, this.pendingPayloads.length);
+        for (const payload of queued) {
+          await this.client.query('SELECT pg_notify($1, $2)', [BROKER_CHANNEL, payload]);
+        }
+      }
+      this.logger?.info('broker_postgres_reconnected', {});
+    } catch (error) {
+      this.logger?.warn('broker_postgres_reconnect_failed', {
+        message: error instanceof Error ? error.message : String(error),
+      });
+      this.scheduleReconnect();
+    }
+  }
+}
+
+function isValidUserInboxEvent(value: unknown): value is UserInboxEvent {
+  if (!value || typeof value !== 'object') return false;
+  const candidate = value as Record<string, unknown>;
+  if (candidate.type !== 'agent_inbox') return false;
+  if (typeof candidate.event_id !== 'string' || candidate.event_id.length === 0) return false;
+  if (
+    candidate.kind !== 'comment_created' &&
+    candidate.kind !== 'pending_edit_created' &&
+    candidate.kind !== 'reaction_added'
+  ) {
+    return false;
+  }
+  if (typeof candidate.artifact_slug !== 'string' || candidate.artifact_slug.length === 0) return false;
+  if (typeof candidate.artifact_id !== 'string' || candidate.artifact_id.length === 0) return false;
+  if (typeof candidate.ts !== 'number' || !Number.isFinite(candidate.ts)) return false;
+  return true;
+}
+
+const VALID_ROLES = new Set<string>(['viewer', 'contributor', 'editor', 'co_owner', 'owner']);
+
+function parseBusMessage(payload: string): BrokerBusMessage | null {
+  let raw: unknown;
+  try {
+    raw = JSON.parse(payload);
+  } catch {
+    return null;
+  }
+  if (!raw || typeof raw !== 'object') return null;
+  const candidate = raw as Record<string, unknown>;
+  if (typeof candidate.origin !== 'string' || candidate.origin.length === 0) return null;
+  if (candidate.kind === 'user_event') {
+    if (typeof candidate.userId !== 'string' || candidate.userId.length === 0) return null;
+    if (!isValidUserInboxEvent(candidate.event)) return null;
+    return {
+      origin: candidate.origin,
+      kind: 'user_event',
+      userId: candidate.userId,
+      event: candidate.event,
+    };
+  }
+  if (candidate.kind === 'user_access') {
+    if (typeof candidate.userId !== 'string' || candidate.userId.length === 0) return null;
+    if (typeof candidate.artifactId !== 'string' || candidate.artifactId.length === 0) return null;
+    if (candidate.mode !== 'revoke' && candidate.mode !== 'change') return null;
+    if (candidate.role !== null && (typeof candidate.role !== 'string' || !VALID_ROLES.has(candidate.role))) {
+      return null;
+    }
+    return {
+      origin: candidate.origin,
+      kind: 'user_access',
+      userId: candidate.userId,
+      artifactId: candidate.artifactId,
+      mode: candidate.mode,
+      role: candidate.role as Role | null,
+    };
+  }
+  if (candidate.kind === 'collab_update') {
+    if (typeof candidate.artifactId !== 'string' || candidate.artifactId.length === 0) return null;
+    if (typeof candidate.updateBase64 !== 'string' || candidate.updateBase64.length === 0) return null;
+    return {
+      origin: candidate.origin,
+      kind: 'collab_update',
+      artifactId: candidate.artifactId,
+      updateBase64: candidate.updateBase64,
+    };
+  }
+  if (candidate.kind !== 'event' && candidate.kind !== 'revoke') return null;
+  if (typeof candidate.artifactId !== 'string' || candidate.artifactId.length === 0) return null;
+  if (!candidate.event || typeof candidate.event !== 'object') return null;
+  const event = candidate.event as Record<string, unknown>;
+  if (typeof event.type !== 'string' || event.type.length === 0) return null;
+  return {
+    origin: candidate.origin,
+    kind: candidate.kind,
+    artifactId: candidate.artifactId,
+    event: candidate.event as BrokerEvent,
+  };
+}
+
+export interface Subscriber {
+  id: string;
+  artifactId: string;
+  userId: string | null;
+  publicLink: boolean;
+  deliver: (event: BrokerEvent) => void;
+}
+
+export interface SubscribeInput {
+  artifactId: string;
+  userId: string | null;
+  publicLink: boolean;
+  deliver: (event: BrokerEvent) => void;
+}
+
+export interface UserSubscriber {
+  id: string;
+  userId: string;
+  deliver: (event: UserInboxEvent) => void;
+}
+
+export interface CollabRoomListener {
+  onRemoteUpdate: (update: Uint8Array) => void;
+  onRemoteVersion: (version: number, authorVia: string) => void;
+}
+
+export class Broker {
+  readonly instanceId: string = randomUUID();
+  private readonly subscribers = new Map<string, Subscriber>();
+  private readonly userSubscribers = new Map<string, UserSubscriber>();
+  private readonly collabListeners = new Map<string, Set<CollabRoomListener>>();
+  private counter = 0;
+  private bus: BrokerBus | null = null;
+  private logger: Logger | undefined;
+
+  async attachBus(bus: BrokerBus, logger?: Logger): Promise<void> {
+    if (this.bus) await this.close();
+    this.logger = logger;
+    this.bus = bus;
+    try {
+      await bus.subscribe((payload) => {
+        this.handleBusMessage(payload);
+      });
+    } catch (error) {
+      this.bus = null;
+      await bus.close().catch(() => undefined);
+      throw error;
+    }
+  }
+
+  async attachPostgresBus(
+    connectionString: string,
+    logger?: Logger,
+    options?: Omit<PostgresBrokerBusOptions, 'logger'>,
+  ): Promise<void> {
+    const bus = new PostgresBrokerBus(connectionString, { ...options, logger });
+    await this.attachBus(bus, logger);
+  }
+
+  async close(): Promise<void> {
+    const active = this.bus;
+    this.bus = null;
+    if (active) {
+      await active.close();
+    }
+  }
+
+  subscribe(input: SubscribeInput): { id: string; unsubscribe: () => void } {
+    this.counter += 1;
+    const id = `sub-${this.counter}`;
+    const subscriber: Subscriber = { id, ...input };
+    this.subscribers.set(id, subscriber);
+    return {
+      id,
+      unsubscribe: () => {
+        this.subscribers.delete(id);
+      },
+    };
+  }
+
+  publish(artifactId: string, event: BrokerEvent): void {
+    this.dispatchLocal(artifactId, event);
+    if (event.type !== 'keepalive') {
+      this.broadcast('event', artifactId, event);
+    }
+  }
+
+  /** Subscribe to user-scoped agent inbox events (`GET /api/v1/agents/events`). */
+  subscribeUser(
+    userId: string,
+    deliver: (event: UserInboxEvent) => void,
+  ): { id: string; unsubscribe: () => void } {
+    this.counter += 1;
+    const id = `usub-${this.counter}`;
+    this.userSubscribers.set(id, { id, userId, deliver });
+    return {
+      id,
+      unsubscribe: () => {
+        this.userSubscribers.delete(id);
+      },
+    };
+  }
+
+  /** Publish a user-scoped agent inbox event locally and across the cross-pod bus. */
+  publishUser(userId: string, event: UserInboxEvent): void {
+    this.dispatchUserLocal(userId, event);
+    this.broadcastUser(userId, event);
+  }
+
+  /** Notify one user's live connections that their effective role changed (AC-6, ED-2). */
+  accessChanged(userId: string, artifactId: string, role: Role | null): void {
+    this.accessChangedLocal(userId, artifactId, role);
+    this.broadcastUserAccess(userId, artifactId, 'change', role);
+  }
+
+  /** Close every open stream for a user on an artifact (AC-6 immediate revocation). */
+  revokeAccess(userId: string, artifactId: string): void {
+    this.revokeAccessLocal(userId, artifactId);
+    this.broadcastUserAccess(userId, artifactId, 'revoke', null);
+  }
+
+  /** Subscribe an active CollabService room to remote Yjs updates and version commits. */
+  subscribeCollab(artifactId: string, listener: CollabRoomListener): { unsubscribe: () => void } {
+    let bucket = this.collabListeners.get(artifactId);
+    if (!bucket) {
+      bucket = new Set();
+      this.collabListeners.set(artifactId, bucket);
+    }
+    bucket.add(listener);
+    return {
+      unsubscribe: () => {
+        const current = this.collabListeners.get(artifactId);
+        if (!current) return;
+        current.delete(listener);
+        if (current.size === 0) this.collabListeners.delete(artifactId);
+      },
+    };
+  }
+
+  /** Broadcast a Yjs incremental update across pods when it fits within the bus ceiling. */
+  publishCollabUpdate(artifactId: string, update: Uint8Array): void {
+    const bus = this.bus;
+    if (!bus) return;
+    const envelope: BrokerBusMessage = {
+      origin: this.instanceId,
+      kind: 'collab_update',
+      artifactId,
+      updateBase64: Buffer.from(update).toString('base64'),
+    };
+    this.sendBusEnvelope(bus, envelope, { kind: 'collab_update', artifact_id: artifactId });
+  }
+
+  /** Close every open stream for an artifact (public link disabled, artifact deleted). */
+  revokeArtifact(artifactId: string, event: BrokerEvent = { type: 'access_revoked' }): void {
+    this.revokeArtifactLocal(artifactId, event);
+    this.broadcast('revoke', artifactId, event);
+  }
+
+  count(artifactId?: string): number {
+    if (!artifactId) return this.subscribers.size;
+    let total = 0;
+    for (const subscriber of this.subscribers.values()) {
+      if (subscriber.artifactId === artifactId) total += 1;
+    }
+    return total;
+  }
+
+  private dispatchLocal(artifactId: string, event: BrokerEvent): void {
+    for (const subscriber of this.subscribers.values()) {
+      if (subscriber.artifactId !== artifactId) continue;
+      if (subscriber.publicLink) {
+        // Anonymous public viewers only ever receive version bumps, never access/storage/refresh/agent events.
+        if (
+          event.type === 'access_revoked' ||
+          event.type === 'storage_updated' ||
+          event.type === 'refresh_status' ||
+          event.type === 'agent_progress'
+        ) {
+          continue;
+        }
+      }
+      subscriber.deliver(event);
+    }
+  }
+
+  private revokeArtifactLocal(artifactId: string, event: BrokerEvent): void {
+    for (const subscriber of this.subscribers.values()) {
+      if (subscriber.artifactId === artifactId) {
+        subscriber.deliver(event);
+        this.subscribers.delete(subscriber.id);
+      }
+    }
+  }
+
+  private dispatchUserLocal(userId: string, event: UserInboxEvent): void {
+    for (const subscriber of this.userSubscribers.values()) {
+      if (subscriber.userId !== userId) continue;
+      subscriber.deliver(event);
+    }
+  }
+
+  private broadcast(kind: 'event' | 'revoke', artifactId: string, event: BrokerEvent): void {
+    const bus = this.bus;
+    if (!bus) return;
+    const envelope: BrokerBusMessage = {
+      origin: this.instanceId,
+      kind,
+      artifactId,
+      event,
+    };
+    this.sendBusEnvelope(bus, envelope, { kind, artifact_id: artifactId, event_type: event.type });
+  }
+
+  private broadcastUser(userId: string, event: UserInboxEvent): void {
+    const bus = this.bus;
+    if (!bus) return;
+    const envelope: BrokerBusMessage = {
+      origin: this.instanceId,
+      kind: 'user_event',
+      userId,
+      event,
+    };
+    this.sendBusEnvelope(bus, envelope, {
+      kind: 'user_event',
+      user_id: userId,
+      event_type: event.kind,
+    });
+  }
+
+  private sendBusEnvelope(
+    bus: BrokerBus,
+    envelope: BrokerBusMessage,
+    meta: Record<string, string>,
+  ): void {
+    const payload = JSON.stringify(envelope);
+    const bytes = Buffer.byteLength(payload, 'utf8');
+    if (bytes > MAX_BUS_PAYLOAD_BYTES) {
+      this.logger?.warn('broker_bus_payload_too_large', {
+        bytes,
+        limit: MAX_BUS_PAYLOAD_BYTES,
+        ...meta,
+      });
+      return;
+    }
+    void bus.notify(payload).catch((error: unknown) => {
+      this.logger?.warn('broker_bus_notify_failed', {
+        message: error instanceof Error ? error.message : String(error),
+        ...meta,
+      });
+    });
+  }
+
+  private accessChangedLocal(userId: string, artifactId: string, role: Role | null): void {
+    for (const subscriber of this.subscribers.values()) {
+      if (subscriber.artifactId === artifactId && subscriber.userId === userId) {
+        subscriber.deliver({ type: 'access_changed', role });
+      }
+    }
+  }
+
+  private revokeAccessLocal(userId: string, artifactId: string): void {
+    for (const subscriber of this.subscribers.values()) {
+      if (subscriber.artifactId === artifactId && subscriber.userId === userId) {
+        subscriber.deliver({ type: 'access_revoked' });
+        this.subscribers.delete(subscriber.id);
+      }
+    }
+  }
+
+  private broadcastUserAccess(
+    userId: string,
+    artifactId: string,
+    mode: 'revoke' | 'change',
+    role: Role | null,
+  ): void {
+    const bus = this.bus;
+    if (!bus) return;
+    const envelope: BrokerBusMessage = {
+      origin: this.instanceId,
+      kind: 'user_access',
+      userId,
+      artifactId,
+      mode,
+      role,
+    };
+    this.sendBusEnvelope(bus, envelope, {
+      kind: 'user_access',
+      user_id: userId,
+      artifact_id: artifactId,
+      mode,
+    });
+  }
+
+  private handleBusMessage(payload: string): void {
+    const message = parseBusMessage(payload);
+    if (!message) {
+      this.logger?.warn('broker_bus_invalid_message', { bytes: Buffer.byteLength(payload, 'utf8') });
+      return;
+    }
+    if (message.origin === this.instanceId) return;
+    if (message.kind === 'user_event') {
+      this.dispatchUserLocal(message.userId, message.event);
+    } else if (message.kind === 'user_access') {
+      if (message.mode === 'revoke') {
+        this.revokeAccessLocal(message.userId, message.artifactId);
+      } else {
+        this.accessChangedLocal(message.userId, message.artifactId, message.role);
+      }
+    } else if (message.kind === 'collab_update') {
+      const listeners = this.collabListeners.get(message.artifactId);
+      if (listeners && listeners.size > 0) {
+        const update = new Uint8Array(Buffer.from(message.updateBase64, 'base64'));
+        for (const listener of listeners) {
+          listener.onRemoteUpdate(update);
+        }
+      }
+    } else if (message.kind === 'revoke') {
+      this.revokeArtifactLocal(message.artifactId, message.event);
+    } else {
+      this.dispatchLocal(message.artifactId, message.event);
+      if (message.event.type === 'version_updated') {
+        const listeners = this.collabListeners.get(message.artifactId);
+        if (listeners && listeners.size > 0) {
+          for (const listener of listeners) {
+            listener.onRemoteVersion(message.event.version, message.event.author_via);
+          }
+        }
+      }
+    }
+  }
+}

@@ -1,0 +1,110 @@
+# Team deployment: Curio + Postgres 16 behind your TLS proxy.
+# Terminate TLS for BASE_URL (and RENDER_ORIGIN) and proxy both to :3000.
+services:
+  app:
+    image: ${CURIO_IMAGE:-ghcr.io/zazathomas/curio:latest}
+    restart: unless-stopped
+    ports:
+      - "3000:3000"
+    environment:
+      NODE_ENV: production
+      BASE_URL: ${BASE_URL:-http://localhost:3000}
+      RENDER_ORIGIN: ${RENDER_ORIGIN:-}
+      # AD-3: app connects as the least-privilege role (audit_log:
+      # INSERT/SELECT only); migrations use the owner connection below.
+      DATABASE_URL: >-
+        postgres://curio_app:${POSTGRES_APP_PASSWORD:?required}@db:5432/curio
+      DATABASE_MIGRATE_URL: >-
+        postgres://curio:${POSTGRES_PASSWORD:?required}@db:5432/curio
+      # Generate with: openssl rand -base64 32
+      SESSION_SECRET: ${SESSION_SECRET:?set SESSION_SECRET (32+ bytes)}
+      AUTH_MODE: ${AUTH_MODE:-magic_link}
+      SMTP_HOST: ${SMTP_HOST:-}
+      SMTP_PORT: ${SMTP_PORT:-587}
+      SMTP_USER: ${SMTP_USER:-}
+      SMTP_PASSWORD: ${SMTP_PASSWORD:-}
+      SMTP_FROM: ${SMTP_FROM:-}
+      SMTP_FROM_NAME: ${SMTP_FROM_NAME:-Curio}
+      SMTP_TLS: ${SMTP_TLS:-true}
+      OPERATOR_EMAILS: ${OPERATOR_EMAILS:-}
+      POLICY_PUBLIC_LINKS: ${POLICY_PUBLIC_LINKS:-false}
+      POLICY_EMAIL_DOMAINS: ${POLICY_EMAIL_DOMAINS:-}
+      POLICY_AGENT_SHARE_CONFIRMATION: ${POLICY_AGENT_SHARE_CONFIRMATION:-all}
+      # Exports go through the no-network worker container below.
+      EXPORT_WORKER_MODE: queue
+      EXPORT_QUEUE_DIR: /data/export-queue
+    volumes:
+      - curio-data:/data
+      - curio-export-queue:/data/export-queue
+    depends_on:
+      db:
+        condition: service_healthy
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 2g
+    healthcheck:
+      test: ["CMD", "node", "/app/docker/healthcheck.mjs"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+
+  # Sandboxed export worker (EX-2): no network, read-only root, hard limits.
+  # Jobs arrive as files under /data/export-queue/inbox and results leave via
+  # /data/export-queue/outbox, so the worker never opens a socket.
+  export-worker:
+    image: ${CURIO_IMAGE:-ghcr.io/zazathomas/curio:latest}
+    restart: unless-stopped
+    command:
+      - node
+      - /app/export-worker/dist/index.js
+      - --queue
+      - /data/export-queue
+    environment:
+      NODE_ENV: production
+      EXPORT_NO_NETWORK: "1"
+      EXPORT_QUEUE_DIR: /data/export-queue
+      CHROMIUM_PATH: /usr/bin/chromium
+      HOME: /tmp
+      XDG_CONFIG_HOME: /tmp
+      XDG_CACHE_HOME: /tmp
+    volumes:
+      - curio-export-queue:/data/export-queue
+    network_mode: none
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 1g
+    cpus: 1.0
+
+  db:
+    image: postgres:16
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: curio
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD}
+      POSTGRES_DB: curio
+      # Read by docker/postgres/init/05-curio-app-role.sh at first init.
+      CURIO_APP_PASSWORD: ${POSTGRES_APP_PASSWORD:?set POSTGRES_APP_PASSWORD}
+    volumes:
+      - curio-db:/var/lib/postgresql/data
+      # Least-privilege runtime role (AD-3); the owner keeps DDL.
+      - ./docker/postgres/init:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U curio -d curio"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+
+volumes:
+  curio-data:
+  curio-export-queue:
+  curio-db:

@@ -1,0 +1,422 @@
+import { useEffect, useRef, useState } from 'react';
+import * as Dialog from '@radix-ui/react-dialog';
+import type { RenderDoc } from '../lib/api';
+import {
+  connectBridge,
+  type AiConsentDecision,
+  type BridgeErrorInfo,
+  type BridgeHandle,
+  type CspViolationInfo,
+} from '../lib/bridge';
+import { copyErrorPrompt, copyToClipboard } from '../lib/handoff';
+
+export interface SandboxFrameProps {
+  doc: RenderDoc;
+  url: string;
+  maxDownloadBytes: number;
+  /** `shared` or `personal`, surfaced in the storage consent prompt (ST-1, RT-4). */
+  storageMode?: 'shared' | 'personal' | null;
+  /** Reveal the passive sandbox security status bar (hidden by default). */
+  showStatusBar?: boolean | undefined;
+  /** Called whenever the user selects text inside the sandboxed iframe. */
+  onSelectionQuote?: ((quote: string) => void) | undefined;
+  onVersionHint?: (version: number) => void;
+}
+
+function statusClass(ready: boolean): string {
+  return ready ? 'border-[var(--color-success)] bg-[var(--color-success-soft)] text-[var(--color-success)]' : 'border-[var(--color-line)]';
+}
+
+function dotClass(ready: boolean): string {
+  return ready ? 'bg-[var(--color-success)]' : 'bg-[var(--color-line-strong)]';
+}
+
+function statusLabel(ready: boolean): string {
+  return ready ? 'Sandbox bridge connected' : 'Connecting sandbox…';
+}
+
+/**
+ * Sandboxed artifact frame (RD-2, RD-6).
+ *
+ * `sandbox="allow-scripts"` only — never `allow-same-origin`, `allow-top-navigation`, or
+ * `allow-popups-to-escape-sandbox`. The MessageChannel bridge is connected on load.
+ */
+export function SandboxFrame({
+  doc,
+  url,
+  maxDownloadBytes,
+  storageMode = null,
+  showStatusBar = false,
+  onSelectionQuote,
+}: SandboxFrameProps) {
+  const iframeRef = useRef<HTMLIFrameElement | null>(null);
+  const bridgeRef = useRef<BridgeHandle | null>(null);
+  const onSelectionRef = useRef(onSelectionQuote);
+  useEffect(() => {
+    onSelectionRef.current = onSelectionQuote;
+  }, [onSelectionQuote]);
+  const [error, setError] = useState<BridgeErrorInfo | null>(null);
+  const [csp, setCsp] = useState<CspViolationInfo | null>(null);
+  const [copyState, setCopyState] = useState<'idle' | 'copied' | 'failed'>('idle');
+  const [ready, setReady] = useState(false);
+  // Per-viewer consent for the storage capability (RT-4): paused promise + modal.
+  const [consent, setConsent] = useState<{ resolve: (allowed: boolean) => void } | null>(null);
+  // RT-6 consent (plus optional BYOK key) and RT-7 per-action connector consent.
+  const [aiConsent, setAiConsent] = useState<{ resolve: (decision: AiConsentDecision) => void } | null>(null);
+  const [byokInput, setByokInput] = useState('');
+  const [connectorConsent, setConnectorConsent] = useState<{
+    tool: string;
+    args: Record<string, unknown>;
+    resolve: (allowed: boolean) => void;
+  } | null>(null);
+  const consentRef = useRef(consent);
+  const aiConsentRef = useRef(aiConsent);
+  const connectorConsentRef = useRef(connectorConsent);
+  consentRef.current = consent;
+  aiConsentRef.current = aiConsent;
+  connectorConsentRef.current = connectorConsent;
+
+  useEffect(() => {
+    const iframe = iframeRef.current;
+    if (!iframe) return;
+    setError(null);
+    setCsp(null);
+    setReady(false);
+    const handle = connectBridge(iframe, {
+      capabilities: doc.capabilities as never,
+      maxDownloadBytes,
+      slug: doc.slug,
+      version: doc.version,
+      storageMode,
+      requestStorageConsent: () =>
+        new Promise<boolean>((resolve) => setConsent({ resolve })),
+      requestAiConsent: () =>
+        new Promise<AiConsentDecision>((resolve) => {
+          setByokInput('');
+          setAiConsent({ resolve });
+        }),
+      requestConnectorConsent: (request) =>
+        new Promise<boolean>((resolve) => setConnectorConsent({ ...request, resolve })),
+      byokAllowed: doc.byok_allowed === true,
+      onError: (info) => setError(info),
+      onCspViolation: (info) => setCsp(info),
+      onReady: () => setReady(true),
+      onSelection: (quote) => onSelectionRef.current?.(quote),
+    });
+    bridgeRef.current = handle;
+    const onJump = (event: Event): void => {
+      const quote = (event as CustomEvent<{ quote?: string }>).detail?.quote;
+      if (typeof quote === 'string' && quote.length > 0) {
+        bridgeRef.current?.jumpToText(quote);
+      }
+    };
+    const onStorageUpdated = (event: Event): void => {
+      const detail = (event as CustomEvent<{ slug?: string; key?: string; updated_at?: number }>).detail;
+      if (!detail || typeof detail.key !== 'string' || detail.key.length === 0) return;
+      if (detail.slug && detail.slug !== doc.slug) return;
+      bridgeRef.current?.notifyStorageUpdated({
+        key: detail.key,
+        updated_at: typeof detail.updated_at === 'number' ? detail.updated_at : Date.now(),
+      });
+    };
+    window.addEventListener('curio:jump-sandbox', onJump);
+    window.addEventListener('curio:storage-updated', onStorageUpdated);
+    return () => {
+      window.removeEventListener('curio:jump-sandbox', onJump);
+      window.removeEventListener('curio:storage-updated', onStorageUpdated);
+      if (consentRef.current) {
+        consentRef.current.resolve(false);
+        setConsent(null);
+      }
+      if (aiConsentRef.current) {
+        aiConsentRef.current.resolve({ allow: false });
+        setAiConsent(null);
+      }
+      if (connectorConsentRef.current) {
+        connectorConsentRef.current.resolve(false);
+        setConnectorConsent(null);
+      }
+      handle.dispose();
+      bridgeRef.current = null;
+    };
+  }, [doc.html, doc.src, doc.capabilities, doc.slug, doc.version, maxDownloadBytes, storageMode, doc.byok_allowed]);
+
+  const copyForAgent = async (): Promise<void> => {
+    if (!error) return;
+    const text = copyErrorPrompt({
+      slug: doc.slug,
+      url,
+      version: doc.version,
+      message: error.message,
+      stack: error.stack,
+      source: error.source,
+      line: error.line,
+      column: error.column,
+    });
+    setCopyState((await copyToClipboard(text)) ? 'copied' : 'failed');
+  };
+
+  return (
+    <div className="flex min-h-0 flex-col">
+      {showStatusBar ? (
+        <div
+          className="flex flex-wrap items-center gap-2 border-b border-[var(--color-line)] bg-[var(--color-surface)] px-4 py-2 text-xs text-[var(--color-muted)]"
+          data-testid="sandbox-status-bar"
+          data-print-hide
+        >
+          <span className={`inline-flex items-center gap-1.5 border px-2 py-1 font-mono ${statusClass(ready)}`}>
+            <span aria-hidden="true" className={`h-1.5 w-1.5 ${dotClass(ready)}`} />
+            {statusLabel(ready)}
+          </span>
+          <span className="border border-[var(--color-line)] px-2 py-1 font-mono">
+            {doc.mode === 'origin' ? 'RENDER_ORIGIN isolation' : 'srcdoc opaque origin'}
+          </span>
+          <span className="border border-[var(--color-line)] px-2 py-1 font-mono">
+            sandbox=&quot;allow-scripts&quot;
+          </span>
+          <span className="border border-[var(--color-line)] px-2 py-1 font-mono">
+            capabilities: {doc.capabilities.length > 0 ? doc.capabilities.join(', ') : 'none'}
+          </span>
+        </div>
+      ) : null}
+
+      {csp ? (
+        <div
+          role="status"
+          className="border border-[var(--color-warning)] bg-[var(--color-warning-soft)] p-3 text-sm text-[var(--color-warning)]"
+          data-testid="csp-hint"
+        >
+          <p className="font-medium">External request blocked by the sandbox</p>
+          <p className="mt-1">{csp.hint}</p>
+          <p className="mt-1 text-xs opacity-80">
+            directive: {csp.directive} · blocked: {csp.blockedUri}
+          </p>
+        </div>
+      ) : null}
+
+      {error ? (
+        <div role="alert" className="border border-[var(--color-danger)] bg-[var(--color-danger-soft)] p-3 text-sm text-[var(--color-danger)]" data-testid="runtime-error">
+          <p className="font-medium">Runtime error in artifact</p>
+          <p className="mt-1 font-mono text-xs">{error.message}</p>
+          {error.stack ? (
+            <pre className="mt-2 max-h-40 overflow-auto whitespace-pre-wrap font-mono text-xs opacity-80">{error.stack}</pre>
+          ) : null}
+          <div className="mt-2 flex items-center gap-2">
+            <button
+              type="button"
+              onClick={() => void copyForAgent()}
+              className="bg-[var(--color-danger)] px-3 py-1.5 text-xs font-medium text-[var(--color-danger-ink)]"
+            >
+              Copy error for your agent
+            </button>
+            {copyState === 'copied' ? <span className="text-xs">Copied to clipboard</span> : null}
+            {copyState === 'failed' ? <span className="text-xs">Copy failed — select the text above</span> : null}
+          </div>
+        </div>
+      ) : null}
+
+      <Dialog.Root
+        open={consent !== null}
+        onOpenChange={(next) => {
+          if (!next && consent) {
+            consent.resolve(false);
+            setConsent(null);
+          }
+        }}
+      >
+        <Dialog.Portal>
+          <Dialog.Overlay className="fixed inset-0 z-50 bg-black/30" />
+          <Dialog.Content
+            aria-describedby={undefined}
+            className="curio-overlay-shadow fixed left-1/2 top-1/2 z-50 w-[min(28rem,calc(100vw-2rem))] -translate-x-1/2 -translate-y-1/2 border border-[var(--color-line-strong)] bg-[var(--color-surface)] p-6 outline-none"
+            data-testid="storage-consent"
+          >
+            <Dialog.Title className="font-mono text-lg text-[var(--color-ink)]">
+              Allow this artifact to store data?
+            </Dialog.Title>
+            <p className="mt-2 text-sm text-[var(--color-muted)]">
+              This artifact declares the <code>storage</code> capability in{' '}
+              <strong>{storageMode === 'personal' ? 'personal' : 'shared'}</strong> mode.
+            </p>
+            <p className="mt-2 text-sm">
+              {storageMode === 'personal'
+                ? 'It will be able to read and write a private dataset tied to your account for this version of the artifact.'
+                : 'It will be able to read and write a dataset shared with everyone who has access to this version of the artifact.'}
+            </p>
+            <p className="mt-2 text-xs text-[var(--color-muted)]">
+              Approval is remembered for this browser, artifact, and version. You can revoke approvals in Settings.
+            </p>
+            <div className="mt-4 flex items-center gap-2">
+              <button
+                type="button"
+                data-testid="storage-consent-allow"
+                onClick={() => {
+                  consent?.resolve(true);
+                  setConsent(null);
+                }}
+                className="border border-[var(--color-ink)] bg-[var(--color-ink)] px-4 py-2 text-sm font-medium text-[var(--color-ink-inverted)] hover:bg-[var(--color-ink-soft)]"
+              >
+                Allow storage
+              </button>
+              <button
+                type="button"
+                data-testid="storage-consent-deny"
+                onClick={() => {
+                  consent?.resolve(false);
+                  setConsent(null);
+                }}
+                className="border border-[var(--color-line)] px-4 py-2 text-sm text-[var(--color-ink)] hover:bg-[var(--color-surface-hover)]"
+              >
+                Deny
+              </button>
+            </div>
+          </Dialog.Content>
+        </Dialog.Portal>
+      </Dialog.Root>
+
+      <Dialog.Root
+        open={aiConsent !== null}
+        onOpenChange={(next) => {
+          if (!next && aiConsent) {
+            aiConsent.resolve({ allow: false });
+            setAiConsent(null);
+          }
+        }}
+      >
+        <Dialog.Portal>
+          <Dialog.Overlay className="fixed inset-0 z-50 bg-black/30" />
+          <Dialog.Content
+            aria-describedby={undefined}
+            className="curio-overlay-shadow fixed left-1/2 top-1/2 z-50 w-[min(28rem,calc(100vw-2rem))] -translate-x-1/2 -translate-y-1/2 border border-[var(--color-line-strong)] bg-[var(--color-surface)] p-6 outline-none"
+            data-testid="ai-consent"
+          >
+            <Dialog.Title className="font-mono text-lg text-[var(--color-ink)]">
+              Allow this artifact to call an AI model?
+            </Dialog.Title>
+            <p className="mt-2 text-sm">
+              This artifact declares the <code>ai.complete</code> capability. Prompts you type in it are sent
+              through Curio to the configured model endpoint. Curio does not log prompts or completions.
+            </p>
+            <p className="mt-2 text-xs text-[var(--color-muted)]">
+              Costs count against your daily token budget. Approval is remembered for this browser, artifact,
+              and version; you can revoke it in Settings.
+            </p>
+            {doc.byok_allowed ? (
+              <label className="mt-3 block text-sm font-medium" htmlFor="ai-byok-key">
+                Your own model key (optional)
+                <input
+                  id="ai-byok-key"
+                  data-testid="ai-byok-input"
+                  type="password"
+                  value={byokInput}
+                  onChange={(event) => setByokInput(event.target.value)}
+                  autoComplete="off"
+                  placeholder="sk-…"
+                  className="mt-1 w-full border border-[var(--color-line-strong)] bg-[var(--color-surface)] px-3 py-2 font-mono text-sm text-[var(--color-ink)]"
+                />
+              </label>
+            ) : null}
+            {doc.byok_allowed ? (
+              <p className="mt-1 text-xs text-[var(--color-muted)]">
+                Kept in this tab only. It is sent straight to the model endpoint and never stored or logged.
+              </p>
+            ) : null}
+            <div className="mt-4 flex items-center gap-2">
+              <button
+                type="button"
+                data-testid="ai-consent-allow"
+                onClick={() => {
+                  aiConsent?.resolve({ allow: true, byokKey: byokInput.trim() || null });
+                  setAiConsent(null);
+                }}
+                className="border border-[var(--color-ink)] bg-[var(--color-ink)] px-4 py-2 text-sm font-medium text-[var(--color-ink-inverted)] hover:bg-[var(--color-ink-soft)]"
+              >
+                Allow AI calls
+              </button>
+              <button
+                type="button"
+                data-testid="ai-consent-deny"
+                onClick={() => {
+                  aiConsent?.resolve({ allow: false });
+                  setAiConsent(null);
+                }}
+                className="border border-[var(--color-line)] px-4 py-2 text-sm text-[var(--color-ink)] hover:bg-[var(--color-surface-hover)]"
+              >
+                Deny
+              </button>
+            </div>
+          </Dialog.Content>
+        </Dialog.Portal>
+      </Dialog.Root>
+
+      <Dialog.Root
+        open={connectorConsent !== null}
+        onOpenChange={(next) => {
+          if (!next && connectorConsent) {
+            connectorConsent.resolve(false);
+            setConnectorConsent(null);
+          }
+        }}
+      >
+        <Dialog.Portal>
+          <Dialog.Overlay className="fixed inset-0 z-50 bg-black/30" />
+          <Dialog.Content
+            aria-describedby={undefined}
+            className="curio-overlay-shadow fixed left-1/2 top-1/2 z-50 w-[min(28rem,calc(100vw-2rem))] -translate-x-1/2 -translate-y-1/2 border border-[var(--color-line-strong)] bg-[var(--color-surface)] p-6 outline-none"
+            data-testid="connector-consent"
+          >
+            <Dialog.Title className="font-mono text-lg text-[var(--color-ink)]">
+              Run this connector tool?
+            </Dialog.Title>
+            <p className="mt-2 text-sm">
+              The artifact wants to call <code data-testid="connector-consent-tool">{connectorConsent?.tool}</code>{' '}
+              with your identity and permissions. Nothing runs unless you allow it.
+            </p>
+            <pre className="mt-2 max-h-40 overflow-auto bg-[var(--color-surface-weak)] p-2 font-mono text-xs text-[var(--color-ink)]">
+              {JSON.stringify(connectorConsent?.args ?? {}, null, 2)}
+            </pre>
+            <div className="mt-4 flex items-center gap-2">
+              <button
+                type="button"
+                data-testid="connector-consent-allow"
+                onClick={() => {
+                  connectorConsent?.resolve(true);
+                  setConnectorConsent(null);
+                }}
+                className="border border-[var(--color-ink)] bg-[var(--color-ink)] px-4 py-2 text-sm font-medium text-[var(--color-ink-inverted)] hover:bg-[var(--color-ink-soft)]"
+              >
+                Allow once
+              </button>
+              <button
+                type="button"
+                data-testid="connector-consent-deny"
+                onClick={() => {
+                  connectorConsent?.resolve(false);
+                  setConnectorConsent(null);
+                }}
+                className="border border-[var(--color-line)] px-4 py-2 text-sm text-[var(--color-ink)] hover:bg-[var(--color-surface-hover)]"
+              >
+                Deny
+              </button>
+            </div>
+          </Dialog.Content>
+        </Dialog.Portal>
+      </Dialog.Root>
+
+      <div className="print-surface overflow-hidden bg-[var(--color-surface)]">
+        <iframe
+          ref={iframeRef}
+          title={`Artifact: ${doc.title}`}
+          data-testid="artifact-frame"
+          // Never add allow-same-origin / allow-top-navigation / allow-popups-to-escape-sandbox.
+          sandbox="allow-scripts"
+          referrerPolicy="no-referrer"
+          {...(doc.mode === 'origin' && doc.src ? { src: doc.src } : { srcDoc: doc.html ?? '' })}
+          className={`block w-full border-0 ${
+            showStatusBar ? 'h-[calc(100dvh-6rem)]' : 'h-[calc(100dvh-3rem)]'
+          } min-h-[520px]`}
+        />
+      </div>
+    </div>
+  );
+}

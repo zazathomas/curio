@@ -1,0 +1,749 @@
+/**
+ * Curio server entrypoint: Host-based origin routing (BASE_URL vs RENDER_ORIGIN),
+ * app wiring, and graceful shutdown.
+ */
+
+import { Hono } from 'hono';
+import { serveStatic } from '@hono/node-server/serve-static';
+import { fileURLToPath } from 'node:url';
+import { readFile } from 'node:fs/promises';
+import path from 'node:path';
+import { patchArtifactSchema, updateArtifactSchema, type Capability } from '@curio/shared';
+import { loadConfig, type AppConfig } from './config.js';
+import { createDatabase, runMigrations, type Db } from './db/index.js';
+import { Repo } from './db/repo.js';
+import { createLogger, type Logger } from './logger.js';
+import { hostGuard, buildAppCsp } from './middleware/security.js';
+import { ANONYMOUS as ANONYMOUS_ACTOR, type AppEnv } from './context.js';
+import { healthRoutes, Metrics } from './routes/health.js';
+import { PolicyService } from './services/policy.js';
+import { EmailService } from './services/email.js';
+import { AuthService } from './services/auth.js';
+import { RateLimiter } from './middleware/rateLimit.js';
+import { resolveActorMiddleware } from './middleware/auth.js';
+import { authRoutes } from './routes/auth.js';
+import { apiRoutes } from './routes/api.js';
+import { eventsRoutes } from './routes/events.js';
+import { renderRoutes, signedRenderRoutes } from './routes/render.js';
+import { renderOriginOnly } from './middleware/security.js';
+import { ArtifactService } from './services/artifacts.js';
+import { Broker } from './services/broker.js';
+import { ServiceError } from './services/errors.js';
+import { SharingService } from './services/sharing.js';
+import { CommentService } from './services/comments.js';
+import { ConfirmationService, sharePayload } from './services/confirmations.js';
+import { AdminService } from './services/admin.js';
+import { TokenService } from './services/tokens.js';
+import { FolderService } from './services/folders.js';
+import { StorageService } from './services/storage.js';
+import { CollabService } from './services/collab.js';
+import { PendingEditService } from './services/pendingEdits.js';
+import { AssetService } from './services/assets.js';
+import { OAuthService } from './services/oauth.js';
+import { ExportService } from './services/export.js';
+import { oauthRoutes } from './routes/oauth.js';
+import { adminRoutes } from './routes/admin.js';
+import { mcpRoutes } from './routes/mcp.js';
+import { AiCompleteService } from './services/aiComplete.js';
+import { ConnectorService } from './services/connectors.js';
+import { GroupService } from './services/groups.js';
+import { ProposalService } from './services/proposals.js';
+import { ActivityService } from './services/activity.js';
+import { BacklinkService } from './services/backlinks.js';
+import { RefreshService } from './services/refresh.js';
+import { RetentionService } from './services/retention.js';
+import { AgentRegistry } from './services/agentRegistry.js';
+import { createAssetStore } from './services/assetStore.js';
+import { scimRoutes } from './routes/scim.js';
+import { loadIdentityPlugin } from './auth/plugins/loader.js';
+import type { CurioIdentityPlugin } from './auth/plugins/types.js';
+import { IdentityService } from './services/identity.js';
+import type { PeerInfo } from './auth/plugins/peer.js';
+
+export interface AppDeps {
+  config: AppConfig;
+  db: Db;
+  repo: Repo;
+  policy: PolicyService;
+  email: EmailService;
+  auth: AuthService;
+  identityPlugin: CurioIdentityPlugin | null;
+  identity: IdentityService | null;
+  artifacts: ArtifactService;
+  sharing: SharingService;
+  comments: CommentService;
+  confirmations: ConfirmationService;
+  tokens: TokenService;
+  folders: FolderService;
+  storage: StorageService;
+  collab: CollabService;
+  pendingEdits: PendingEditService;
+  assets: AssetService;
+  oauth: OAuthService;
+  exports: ExportService;
+  admin: AdminService;
+  /** M28 living dashboard refresh scheduler (exposed so tests can drive a single tick). */
+  refresh: RefreshService;
+  retention: RetentionService;
+  agents: AgentRegistry;
+  broker: Broker;
+  limiter: RateLimiter;
+  logger: Logger;
+  metrics: Metrics;
+  startedAt: number;
+  ownsDb: boolean;
+}
+
+export interface CurioApp {
+  app: Hono<AppEnv>;
+  deps: AppDeps;
+  close: () => Promise<void>;
+}
+
+/**
+ * Static asset roots. Defaults match the monorepo layout (works in dev and in the tsc
+ * build); container images set WEB_DIST_PATH / VENDOR_DIR because pnpm's deploy layout
+ * does not mirror the workspace tree.
+ */
+const defaultWebDist = fileURLToPath(new URL('../../web/dist', import.meta.url));
+const vendorDir = process.env.VENDOR_DIR ?? fileURLToPath(new URL('../vendor', import.meta.url));
+
+/**
+ * App-origin paths that resolve to the SPA shell even though they sit under a JSON-only
+ * prefix. The sign-in page is a React route, so `GET /auth/signin` has to serve the app
+ * bundle on direct loads and on `303` redirects from `/auth/verify` and the OIDC callback
+ * (UI-2); answering it with a JSON 404 broke both. `/auth/verify` is rendered server-side
+ * before the fallback runs, and the RENDER_ORIGIN guard still answers every `/auth/*`
+ * request on the render host with a JSON 404.
+ */
+const SPA_SHELL_PATHS = new Set(['/auth/signin', '/auth/signin/']);
+
+/**
+ * Prefixes that never fall through to the SPA shell: an unknown API, auth, or SCIM route
+ * must stay a JSON `404` rather than return the app's HTML.
+ */
+const JSON_ONLY_PREFIXES = ['/api/', '/auth/', '/scim/'];
+
+/** True when `pathname` should be served the SPA `index.html` by the catch-all route. */
+function servesSpaShell(pathname: string): boolean {
+  if (SPA_SHELL_PATHS.has(pathname)) return true;
+  return !JSON_ONLY_PREFIXES.some((prefix) => pathname.startsWith(prefix)) && pathname !== '/mcp';
+}
+
+/**
+ * Human-readable summary for the HL-2 capability gate: capability additions and/or
+ * connector-tool expansions (RT-5, RT-7).
+ */
+function describeCapabilityChange(request: {
+  added: Capability[];
+  artifact: { title: string };
+  connectorTools?: string[] | undefined;
+}): string {
+  const capabilities = request.added.map((capability) => `"${capability}"`).join(', ');
+  const tools = (request.connectorTools ?? []).join(', ');
+  const what = [capabilities, tools ? `connector tool(s) ${tools}` : ''].filter(Boolean).join(' and ');
+  return `Add ${what || 'privileged capabilities'} to "${request.artifact.title}" (it is already shared with other people)`;
+}
+
+export interface CreateAppOptions {
+  config: AppConfig;
+  db?: Db | undefined;
+  logger?: Logger;
+  /** Test seam: synthesize the socket peer when no real socket exists (AUTH-6). */
+  peerResolver?: ((c: unknown) => PeerInfo) | undefined;
+}
+
+export async function createApp(options: CreateAppOptions): Promise<CurioApp> {
+  const config = options.config;
+  const logger = options.logger ?? createLogger(config.LOG_LEVEL);
+  const ownsDb = options.db === undefined;
+  // Resolved per app (not at import time) so tests can point WEB_DIST_PATH at a fixture.
+  const webDist = process.env.WEB_DIST_PATH ?? defaultWebDist;
+  const db =
+    options.db ??
+    (await createDatabase({
+      sqlitePath: config.SQLITE_PATH ?? undefined,
+      databaseUrl: config.DATABASE_URL ?? undefined,
+    }));
+  // AD-3: when a dedicated migration role is configured, DDL runs on an owner connection so
+  // the runtime role can stay INSERT/SELECT-only on `audit_log`.
+  if (config.databaseMigrateUrl) {
+    const migrateDb = await createDatabase({ databaseUrl: config.databaseMigrateUrl });
+    try {
+      await runMigrations(migrateDb);
+    } finally {
+      await migrateDb.close();
+    }
+  } else {
+    await runMigrations(db);
+  }
+  const repo = new Repo(db, db.dialect, db);
+  // AUTH-6: built-in or external ESM identity plugin (validated at startup).
+  const identityPlugin = await loadIdentityPlugin(config, logger);
+  const identity = identityPlugin ? new IdentityService({ repo, config, logger }) : null;
+
+  const metrics = new Metrics();
+  const email = new EmailService(config, logger);
+  // AD-2: reconciliation notifies affected owners (SMTP, or the plugin when SMTP is off).
+  const policy = new PolicyService(repo, config, {
+    email,
+    identityPlugin,
+    logger,
+    baseUrl: config.baseUrl,
+  });
+  await policy.seedDefaults();
+  const auth = new AuthService(repo, config, email, logger);
+  const limiter = new RateLimiter();
+  const broker = new Broker();
+  const agents = new AgentRegistry(repo);
+  const artifacts = new ArtifactService({
+    repo,
+    policy,
+    broker,
+    logger,
+    baseUrl: config.baseUrl,
+    // CM-8: publish-time secret scanning (block by default).
+    secretScan: { mode: config.SECRET_SCAN_MODE },
+  });
+  const sharing = new SharingService({
+    repo,
+    policy,
+    broker,
+    email,
+    auth,
+    logger,
+    baseUrl: config.baseUrl,
+    config,
+  });
+  const comments = new CommentService({
+    repo,
+    policy,
+    broker,
+    agents,
+    email,
+    identityPlugin,
+    logger,
+    baseUrl: config.baseUrl,
+    agentCommentHourlyCap: config.AGENT_COMMENT_HOURLY_CAP,
+  });
+  const pendingEdits = new PendingEditService({ repo, policy, broker, logger });
+  // M24: staged edit proposals. The artifact service routes locked agent writes here.
+  const proposals = new ProposalService({
+    repo,
+    policy,
+    broker,
+    artifacts,
+    logger,
+    baseUrl: config.baseUrl,
+  });
+  const activity = new ActivityService({ repo, policy });
+  // M27: every publish re-indexes the artifact's outgoing `curio://` references.
+  const backlinks = new BacklinkService({ repo, policy });
+  artifacts.setBacklinkSyncer((source, content, files) => backlinks.sync(source, content, files));
+  artifacts.setProposalRouter(async (actor, artifact, candidate) => {
+    const result = await proposals.create(actor, artifact.slug, {
+      base_version: candidate.baseVersion,
+      ...(candidate.title ? { title: candidate.title } : {}),
+      content: candidate.content ?? undefined,
+      ...(candidate.files ? { files: candidate.files } : {}),
+      ...(candidate.change_note ? { change_note: candidate.change_note } : {}),
+    });
+    return { proposalId: result.proposal.id, baseVersion: result.proposal.base_version };
+  });
+  const assetStore = await createAssetStore(config);
+  const assets = new AssetService({ repo, policy, config, logger, assetStore });
+  // AUTH-3: OAuth/CLI logins send the same new-session security alert as browser sessions.
+  const oauth = new OAuthService({ repo, config, logger, email });
+  const exports = new ExportService({ repo, policy, config, logger, artifacts });
+  const confirmations = new ConfirmationService({
+    repo,
+    policy,
+    email,
+    limiter,
+    logger,
+    baseUrl: config.baseUrl,
+  });
+  const tokens = new TokenService({ repo, email, logger });
+  const folders = new FolderService({ repo, policy, logger, broker });
+  const storage = new StorageService({ repo, policy, logger });
+  const collab = new CollabService({ repo, policy, broker, logger, config });
+  const groups = new GroupService({ repo, broker, policy, logger });
+  const admin = new AdminService({
+    repo,
+    policy,
+    broker,
+    email,
+    logger,
+    baseUrl: config.baseUrl,
+    groups,
+  });
+  const aiComplete = new AiCompleteService({ repo, policy, config, logger });
+  const connectors = new ConnectorService({ repo, policy, config, logger });
+  const retention = new RetentionService({
+    repo,
+    broker,
+    email,
+    logger,
+    baseUrl: config.baseUrl,
+    retentionDays: config.retentionDays,
+    purgeGraceDays: config.RETENTION_PURGE_GRACE_DAYS,
+    policy,
+    identityPlugin,
+  });
+  // Background sweeps only run when RETENTION_DAYS is configured (CM-8).
+  retention.start();
+
+  // M28: living dashboards refresh through the same read-only connector guard as view time.
+  const refresh = new RefreshService({
+    repo,
+    policy,
+    config,
+    logger,
+    artifacts,
+    connectors,
+    storage,
+    broker,
+    baseUrl: config.baseUrl,
+  });
+  refresh.start();
+  artifacts.setConnectorToolsValidator((tools) => connectors.validateDeclaredTools(tools));
+
+  // M23: time-bounded (JIT) grants expire on a timer, closing SSE/Yjs streams within 1 s of
+  // the sweep that finds them (AC-6). The sweep interval is operator-configurable.
+  const jitSweep = setInterval(() => {
+    void sharing.expireActiveGrants().catch((error: unknown) => {
+      logger.warn('jit_grant_sweep_failed', { message: (error as Error).message });
+    });
+    void retention.sweepExpiredArtifacts().catch((error: unknown) => {
+      logger.warn('artifact_expiry_sweep_failed', { message: (error as Error).message });
+    });
+  }, config.JIT_GRANT_SWEEP_INTERVAL_MS);
+  jitSweep.unref?.();
+
+  // HL-2 gates (policy-gated agent shares, public links, delete-with-grantees,
+  // privileged capabilities on a shared artifact).
+  sharing.setGate(confirmations.gate);
+  // Zero-SMTP delivery: route invites and HL-2 notices through the plugin when SMTP is off.
+  sharing.setIdentityPlugin(identityPlugin);
+  confirmations.setIdentityPlugin(identityPlugin);
+  artifacts.setCapabilityGate(async (actor, request) => {
+    const decision = await confirmations.gate({
+      actor,
+      kind: 'capability',
+      artifact: request.artifact,
+      summary: describeCapabilityChange(request),
+      payload: {
+        action: request.action,
+        added: request.added,
+        capabilities: request.capabilities,
+        connector_tools: request.connectorTools ?? null,
+        ...request.payload,
+      },
+    });
+    if (!decision) return null;
+    return {
+      id: decision.id,
+      confirmation_url: decision.confirmation_url,
+      code: decision.code,
+      expires_at: decision.expires_at,
+    };
+  });
+  artifacts.setDeleteGate(async (actor, artifact) => {
+    const decision = await confirmations.gate({
+      actor,
+      kind: 'delete',
+      artifact,
+      summary: `Delete "${artifact.title}" (it still has other grantees)`,
+      payload: { action: 'delete', slug: artifact.slug },
+    });
+    if (!decision) return null;
+    return {
+      id: decision.id,
+      confirmation_url: decision.confirmation_url,
+      code: decision.code,
+      expires_at: decision.expires_at,
+    };
+  });
+
+  // Executors run the real action once a human approves.
+  confirmations.registerExecutor('share', async (action) => {
+    const { emails, groups, role, expires_in_hours, expires_at } = sharePayload(action);
+    const owner = await repo.findUserById(action.requestedBy);
+    if (!owner || !action.artifactId) throw new ServiceError(400, 'invalid_request', 'Cannot resolve the share request.');
+    const artifact = await repo.findArtifactById(action.artifactId);
+    if (!artifact) throw new ServiceError(404, 'not_found', 'Artifact no longer exists.');
+    const agentActor = {
+      ...ANONYMOUS_ACTOR,
+      kind: 'agent' as const,
+      via: 'agent' as const,
+      userId: action.requestedBy,
+      email: owner.email,
+      user: owner,
+      tokenId: action.tokenId,
+      clientName: 'agent',
+    };
+    // Execute as the requesting user; `skipGate` marks the approval as the gate.
+    const result = await sharing.invite(
+      agentActor,
+      artifact.slug,
+      {
+        emails,
+        ...(groups.length > 0 ? { groups } : {}),
+        role,
+        ...(expires_in_hours !== undefined ? { expires_in_hours } : {}),
+        ...(expires_at !== undefined ? { expires_at } : {}),
+      },
+      { skipGate: true },
+    );
+    return {
+      summary: `Shared "${artifact.title}" with ${emails.join(', ')} as ${role}.`,
+      details: { results: result.results },
+    };
+  });
+
+  confirmations.registerExecutor('public_link', async (action) => {
+    const owner = await repo.findUserById(action.requestedBy);
+    const artifact = action.artifactId ? await repo.findArtifactById(action.artifactId) : undefined;
+    if (!owner || !artifact) throw new ServiceError(404, 'not_found', 'Artifact no longer exists.');
+    const agentActor = {
+      ...ANONYMOUS_ACTOR,
+      kind: 'agent' as const,
+      via: 'agent' as const,
+      userId: owner.id,
+      email: owner.email,
+      user: owner,
+      tokenId: action.tokenId,
+      clientName: 'agent',
+    };
+    await sharing.setPublic(agentActor, artifact.slug, true, { skipGate: true });
+    return { summary: `Public link enabled for "${artifact.title}".` };
+  });
+
+  confirmations.registerExecutor('delete', async (action) => {
+    const owner = await repo.findUserById(action.requestedBy);
+    const artifact = action.artifactId ? await repo.findArtifactById(action.artifactId) : undefined;
+    if (!owner || !artifact) throw new ServiceError(404, 'not_found', 'Artifact no longer exists.');
+    const now = Date.now();
+    await repo.softDeleteArtifact(artifact.id, now, now + 30 * 24 * 3600 * 1000);
+    broker.revokeArtifact(artifact.id, { type: 'artifact_deleted', updated_at: now });
+    return { summary: `Deleted "${artifact.title}". It can be purged after 30 days.` };
+  });
+
+  /** RT-5: replay the queued version write (with the new capability) after approval. */
+  confirmations.registerExecutor('capability', async (action) => {
+    const owner = await repo.findUserById(action.requestedBy);
+    const artifact = action.artifactId ? await repo.findArtifactById(action.artifactId) : undefined;
+    if (!owner || !artifact) throw new ServiceError(404, 'not_found', 'Artifact no longer exists.');
+    const agentActor = {
+      ...ANONYMOUS_ACTOR,
+      kind: 'agent' as const,
+      via: 'agent' as const,
+      userId: owner.id,
+      email: owner.email,
+      user: owner,
+      tokenId: action.tokenId,
+      clientName: 'agent',
+    };
+    const payload = action.payload;
+    const added = Array.isArray(payload.added) ? (payload.added as Capability[]) : [];
+    let version: number;
+    if (payload.action === 'patch') {
+      const input = patchArtifactSchema.parse({
+        patches: payload.patches,
+        parent_version: payload.parent_version,
+        change_note: payload.change_note ?? undefined,
+        ...(payload.capabilities ? { capabilities: payload.capabilities } : {}),
+        ...(payload.connector_tools ? { connector_tools: payload.connector_tools } : {}),
+      });
+      const result = await artifacts.patch(agentActor, artifact.slug, input, { skipCapabilityGate: true });
+      version = result.version;
+    } else {
+      const input = updateArtifactSchema.parse({
+        ...(payload.title ? { title: payload.title } : {}),
+        ...(payload.content ? { content: payload.content } : {}),
+        ...(payload.files ? { files: payload.files } : {}),
+        capabilities: payload.capabilities,
+        ...(payload.connector_tools ? { connector_tools: payload.connector_tools } : {}),
+        parent_version: payload.parent_version,
+        change_note: payload.change_note ?? undefined,
+      });
+      const result = await artifacts.update(agentActor, artifact.slug, input, { skipCapabilityGate: true });
+      version = result.version;
+    }
+    return {
+      summary: `Added ${added.map((capability) => `"${capability}"`).join(', ') || 'the requested capability'} to "${artifact.title}" as v${version}.`,
+      details: { slug: artifact.slug, version, capabilities: payload.capabilities },
+    };
+  });
+
+  // VS-5 snapshots and ED-3 agent interop: the collab room materializes immutable versions
+  // through the same artifact service, and every committed version is mirrored into an
+  // active room so open browsers see agent/human writes live.
+  collab.setSnapshotWriter(async (artifact, snapshot) => artifacts.commitCollabSnapshot(artifact, snapshot));
+  artifacts.setVersionObserver(async (artifact, version) => {
+    await collab.applyAgentVersion(artifact, version);
+  });
+
+  const deps: AppDeps = {
+    config,
+    db,
+    repo,
+    policy,
+    email,
+    auth,
+    identityPlugin,
+    identity,
+    artifacts,
+    sharing,
+    comments,
+    confirmations,
+    tokens,
+    folders,
+    storage,
+    collab,
+    pendingEdits,
+    assets,
+    oauth,
+    exports,
+    admin,
+    refresh,
+    retention,
+    agents,
+    broker,
+    limiter,
+    logger,
+    metrics,
+    startedAt: Date.now(),
+    ownsDb,
+  };
+
+  const app = new Hono<AppEnv>();
+  app.use('*', hostGuard(config));
+
+  /**
+   * Origin isolation (RD-2): RENDER_ORIGIN may only reach render and vendor routes.
+   * `/api/*`, `/auth/*`, and `/mcp` are never exposed there.
+   */
+  app.use('*', async (c, next) => {
+    if (c.get('isRenderHost')) {
+      const path = c.req.path;
+      const allowed = path.startsWith('/r/') || path.startsWith('/vendor/') || path.startsWith('/assets/');
+      if (!allowed) return c.json({ error: 'not_found' }, 404);
+    }
+    await next();
+  });
+
+  app.use('*', resolveActorMiddleware({
+    config,
+    repo,
+    auth,
+    tokens,
+    identityPlugin,
+    identity,
+    peerResolver: options.peerResolver,
+  }));
+
+  app.use('*', async (c, next) => {
+    const start = Date.now();
+    await next();
+    metrics.increment('http_requests');
+    if (c.res.status >= 500) metrics.increment('http_5xx');
+    logger.debug('request', {
+      method: c.req.method,
+      path: c.req.path,
+      status: c.res.status,
+      duration_ms: Date.now() - start,
+      render_host: c.get('isRenderHost'),
+    });
+  });
+
+  // Security headers for app-origin HTML responses (never for artifact content routes).
+  app.use('*', async (c, next) => {
+    await next();
+    if (c.get('isRenderHost')) return;
+    // Asset responses set their own locked-down CSP (`default-src 'none'`); keep it.
+    if (!c.res.headers.has('content-security-policy')) {
+      c.header('Content-Security-Policy', buildAppCsp(config));
+    }
+    c.header('X-Content-Type-Options', 'nosniff');
+    // Preserve explicit route-level Referrer-Policy (e.g. no-referrer on /auth/verify & /r/*).
+    // Default to same-origin on the app shell so Safari/WebKit does not strip Origin to "null"
+    // on same-origin HTML <form method="POST"> submissions (/oauth/authorize, /device), while
+    // still sending zero Referer cross-origin.
+    if (!c.res.headers.has('referrer-policy')) {
+      c.header('Referrer-Policy', 'same-origin');
+    }
+    c.header('X-Frame-Options', 'DENY');
+  });
+
+  app.route('/', healthRoutes({ repo, config, startedAt: deps.startedAt, metrics: () => metrics.snapshot(), admin }));
+  app.route('/', authRoutes({ config, repo, auth, email, policy, limiter, logger, identityPlugin }));
+  app.route('/', apiRoutes({
+    config,
+    repo,
+    auth,
+    email,
+    artifacts,
+    sharing,
+    comments,
+    confirmations,
+    tokens,
+    folders,
+    storage,
+    collab,
+    pendingEdits,
+    assets,
+    exports,
+    policy,
+    limiter,
+    logger,
+    agents,
+    broker,
+    aiComplete,
+    connectors,
+    proposals,
+    activity,
+    backlinks,
+    refresh,
+  }));
+  app.route('/', adminRoutes({ admin, assets, connectors, groups, repo, retention }));
+  app.route(
+    '/',
+    scimRoutes({ repo, auth, admin, groups, logger, baseUrl: config.baseUrl }),
+  );
+  app.route('/', oauthRoutes({ config, oauth }));
+  app.route('/', mcpRoutes({
+    config,
+    repo,
+    policy,
+    artifacts,
+    sharing,
+    comments,
+    confirmations,
+    broker,
+    storage,
+    pendingEdits,
+    exports,
+    proposals,
+    logger,
+  }));
+  app.route('/', eventsRoutes({ repo, policy, broker }));
+  app.route('/', signedRenderRoutes({ config, repo, policy, assets }));
+  app.use('/r/*', renderOriginOnly(config));
+  app.route('/', renderRoutes({ config, repo, policy, assets }));
+
+  // Vendor libraries are always served locally (works in srcdoc fallback too) (RD-4).
+  app.use(
+    '/vendor/*',
+    serveStatic({
+      root: vendorDir,
+      rewriteRequestPath: (path) => path.replace(/^\/vendor/, ''),
+      onFound: (path, c) => {
+        if (path.endsWith('.woff2')) c.header('Content-Type', 'font/woff2');
+        else if (path.endsWith('.woff')) c.header('Content-Type', 'font/woff');
+        else if (path.endsWith('.ttf')) c.header('Content-Type', 'font/ttf');
+        if (path.endsWith('.js') || path.endsWith('.css')) {
+          c.header('Cache-Control', 'public, max-age=31536000, immutable');
+        }
+        c.header('Cross-Origin-Resource-Policy', 'cross-origin');
+        // SAFETY: /vendor/* serves only public, pinned library assets (no user content, no
+        // cookies, no credentials). Sandboxed iframes have an opaque origin, so their ES
+        // module fetches are cross-origin and require CORS. No Allow-Credentials header is
+        // emitted, so a wildcard cannot expose per-user data to another site. Echoing a
+        // fixed origin instead would break `sandbox="allow-scripts"` frames (Origin: null).
+        // pi-lens-ignore: cors-wildcard -- static public vendor bundle, never credentialed
+        c.header('Access-Control-Allow-Origin', '*');
+        c.header('X-Content-Type-Options', 'nosniff');
+      },
+    }),
+  );
+
+  // Web application (WEB-1..WEB-8): static assets + SPA deep-link fallback.
+  // Only our own bundle is ever served as text/html from BASE_URL.
+  app.use('/*', serveStatic({ root: webDist }));
+  app.get('*', async (c) => {
+    if (!servesSpaShell(c.req.path)) {
+      return c.json({ error: 'not_found' }, 404);
+    }
+    try {
+      const html = await readFile(path.join(webDist, 'index.html'), 'utf8');
+      c.header('Content-Type', 'text/html; charset=utf-8');
+      c.header('Cache-Control', 'no-store');
+      return c.body(html);
+    } catch {
+      return c.json(
+        {
+          error: 'web_build_missing',
+          message: 'The web app has not been built. Run `pnpm --filter @curio/web build` (or `pnpm build`).',
+        },
+        503,
+      );
+    }
+  });
+
+  app.notFound((c) => c.json({ error: 'not_found' }, 404));
+  app.onError((err, c) => {
+    if (err instanceof ServiceError) {
+      // Rate limits (HL-4, AUTH-4) and retryable 503/504s answer with Retry-After alongside the JSON payload.
+      const retryAfter = err.details?.retry_after;
+      if ((err.status === 429 || err.status === 503 || err.status === 504) && typeof retryAfter === 'number') {
+        c.header('Retry-After', String(retryAfter));
+      }
+      return c.json({ error: err.code, message: err.message, ...(err.details ?? {}) }, err.status as 400);
+    }
+    logger.error('unhandled_error', { message: err.message, path: c.req.path });
+    return c.json({ error: 'internal_error' }, 500);
+  });
+
+  if (db.dialect === 'postgres' && config.databaseUrl) {
+    await broker.attachPostgresBus(config.databaseUrl, logger);
+  }
+
+  return {
+    app,
+    deps,
+    close: async () => {
+      retention.stop();
+      refresh.stop();
+      clearInterval(jitSweep);
+      await broker.close();
+      if (ownsDb) await db.close();
+    },
+  };
+}
+
+const isMain = process.argv[1] !== undefined && import.meta.url === `file://${process.argv[1]}`;
+
+if (isMain) {
+  const config = loadConfig();
+  const logger = createLogger(config.LOG_LEVEL);
+  const curio = await createApp({ config, logger });
+  // Imported lazily so tests that only build the Hono app never open a socket.
+  const { createCurioServer } = await import('./server.js');
+  const server = createCurioServer(curio);
+  server.listen(config.PORT, config.host, () => {
+    logger.info('server_started', {
+      url: config.baseUrl,
+      port: config.PORT,
+      host: config.host,
+      render_origin: config.renderOrigin ?? null,
+      dialect: curio.deps.db.dialect,
+      auth_mode: config.AUTH_MODE,
+    });
+    if (config.sessionSecretEphemeral) {
+      logger.warn('ephemeral_session_secret', {
+        detail: 'SESSION_SECRET was auto-generated; sessions will not survive restarts.',
+      });
+    }
+  });
+
+  const shutdown = async (signal: string): Promise<void> => {
+    logger.info('shutdown_started', { signal });
+    server.close();
+    await curio.deps.collab.close();
+    await curio.close();
+    process.exit(0);
+  };
+  process.on('SIGINT', () => void shutdown('SIGINT'));
+  process.on('SIGTERM', () => void shutdown('SIGTERM'));
+}

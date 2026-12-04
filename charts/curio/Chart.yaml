@@ -1,0 +1,17 @@
+apiVersion: v2
+name: curio
+description: Curio — self-hostable multi-agent artifacts platform
+type: application
+version: 1.0.0
+appVersion: "1.0.0"
+keywords:
+  - artifacts
+  - mcp
+  - self-hosted
+home: https://github.com/your-org/curio
+sources:
+  - https://github.com/your-org/curio
+maintainers:
+  - name: Curio maintainers
+annotations:
+  category: Productivity

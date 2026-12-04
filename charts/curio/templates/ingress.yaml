@@ -1,0 +1,81 @@
+{{- if .Values.ingress.enabled }}
+{{- /*
+  Two ingresses, two hostnames:
+    - BASE_URL host: app, REST API, /mcp, /auth, /scim
+    - RENDER_ORIGIN host: /r/* and /vendor/* only. RENDER_ORIGIN requests can never reach
+      /api, /auth, /mcp, or /scim — the server enforces it and the ingress paths mirror it.
+*/}}
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: {{ include "curio.fullname" . }}
+  labels:
+    {{- include "curio.labels" . | nindent 4 }}
+    app.kubernetes.io/component: server
+  {{- with .Values.ingress.annotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  ingressClassName: {{ .Values.ingress.className }}
+  {{- with .Values.ingress.base.tls }}
+  tls:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+  rules:
+    - host: {{ .Values.ingress.base.host }}
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: {{ include "curio.fullname" . }}
+                port:
+                  name: http
+{{- if .Values.ingress.renderOrigin.enabled }}
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: {{ include "curio.fullname" . }}-render
+  labels:
+    {{- include "curio.labels" . | nindent 4 }}
+    app.kubernetes.io/component: render
+  {{- with .Values.ingress.renderOrigin.annotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  ingressClassName: {{ .Values.ingress.className }}
+  {{- with .Values.ingress.renderOrigin.tls }}
+  tls:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+  rules:
+    - host: {{ .Values.ingress.renderOrigin.host }}
+      http:
+        paths:
+          - path: /r
+            pathType: Prefix
+            backend:
+              service:
+                name: {{ include "curio.fullname" . }}
+                port:
+                  name: http
+          - path: /vendor
+            pathType: Prefix
+            backend:
+              service:
+                name: {{ include "curio.fullname" . }}
+                port:
+                  name: http
+          - path: /assets
+            pathType: Prefix
+            backend:
+              service:
+                name: {{ include "curio.fullname" . }}
+                port:
+                  name: http
+{{- end }}
+{{- end }}

@@ -1,0 +1,69 @@
+{{- if .Values.exportWorker.enabled }}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "curio.fullname" . }}-export-worker
+  labels:
+    {{- include "curio.labels" . | nindent 4 }}
+    app.kubernetes.io/component: export-worker
+spec:
+  replicas: {{ .Values.exportWorker.replicaCount }}
+  selector:
+    matchLabels:
+      {{- include "curio.selectorLabels" . | nindent 6 }}
+      app.kubernetes.io/component: export-worker
+  template:
+    metadata:
+      labels:
+        {{- include "curio.selectorLabels" . | nindent 8 }}
+        app.kubernetes.io/component: export-worker
+    spec:
+      serviceAccountName: {{ include "curio.serviceAccountName" . }}
+      automountServiceAccountToken: false
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      securityContext:
+        {{- include "curio.podSecurityContext" . | nindent 8 }}
+      containers:
+        - name: export-worker
+          image: {{ include "curio.image" . }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          # Queue mode only: the worker reads job files and writes results, never a socket.
+          command:
+            - node
+            - /app/export-worker/dist/index.js
+            - --queue
+            - {{ .Values.exportWorker.queueDir }}
+          securityContext:
+            {{- include "curio.containerSecurityContext" . | nindent 12 }}
+          resources:
+            {{- toYaml .Values.exportWorker.resources | nindent 12 }}
+          volumeMounts:
+            - name: data
+              mountPath: {{ .Values.exportWorker.queueDir }}
+              subPath: export-queue
+            - name: tmp
+              mountPath: /tmp
+      {{- if and .Values.persistence.enabled (has "ReadWriteOnce" .Values.persistence.accessModes) }}
+      affinity:
+        podAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            - labelSelector:
+                matchLabels:
+                  {{- include "curio.selectorLabels" . | nindent 18 }}
+                  app.kubernetes.io/component: server
+              topologyKey: kubernetes.io/hostname
+      {{- end }}
+      volumes:
+        - name: data
+          {{- if .Values.persistence.enabled }}
+          persistentVolumeClaim:
+            claimName: {{ include "curio.fullname" . }}-data
+          {{- else }}
+          emptyDir: {}
+          {{- end }}
+        - name: tmp
+          emptyDir: {}
+{{- end }}

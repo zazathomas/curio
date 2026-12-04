@@ -1,0 +1,646 @@
+# Curio: agent artifacts platform product requirements
+
+- Status: unified specification, revision 5
+- Date: 2026-11-27
+- Product name: **Curio**
+- Revision history:
+  - Revision 1: initial specification for rendered artifacts over MCP with magic-link sharing.
+  - Revision 2: scoped credentials, CLI login, server-side human confirmation, host permission research, expanded security model.
+  - Revision 3: live viewer updates, remote MCP OAuth, elicitation, agent skill, binary assets, quotas, operator tools, address aliases.
+  - Revision 4: folded in Claude's late-2026 canvas suite (seven custom editors, custom JSON document schemas, desktop app wrapper, compliance API).
+  - Revision 5 (this document): unifies the PRD around portability, open standards, and multi-agent MCP collaboration. Replaces proprietary canvas schemas with open-format editors (Markdown, Marp/Reveal slides, Excalidraw, CSV/JSON), unifies the MCP tool surface with patch and diff operations, simplifies RBAC to three monotonic roles, adds pluggable auth (magic link, OIDC, local dev) and vendored sandbox libraries, cuts the OS-level desktop wrapper and enterprise compliance bloat, and fixes four security/protocol bugs found in revision 4.
+
+## 1. Summary
+
+Coding agents produce work that does not belong in terminal scrollback: interactive dashboards, HTML prototypes, annotated diff walkthroughs, architecture diagrams, design docs, slide decks, and lightweight trackers. Claude Artifacts solves this inside Anthropic's closed ecosystem, leaving teams that use multiple agents (Claude Code, pi, opencode, Codex, IDE assistants, web UIs) or that need data inside their own perimeter without a shared place to render, edit, version, and share agent output.
+
+This document specifies a self-hosted, agent-agnostic artifacts platform built on open web standards and the Model Context Protocol (MCP). Any MCP-capable client (CLI, IDE, desktop app, or web chat UI) can create, patch, diff, read, comment on, and share artifacts without per-agent plugins. Humans open a browser to view rendered pages live, edit open-format documents directly, leave comments, and hand work back to any agent.
+
+Design principles:
+
+- Open standards over proprietary schemas. Artifacts are standard files (`.html`, `.md`, `.svg`, `.mmd`, `.excalidraw`, `.csv`, `.json`, `.tsx`, or multi-file web bundles). Every LLM already writes these formats well, and nothing locks content into a custom AST.
+- One MCP surface for every client. Streamable HTTP (`/mcp`) and a stdio connector (`curio-mcp`) expose the same unified tools, plus MCP resources for clients that support inline reading or subscriptions.
+- Safe by construction. Sandboxed rendering runs on a separate origin with `default-src 'none'`, vendored local libraries (zero required external egress), a `MessageChannel` capability bridge, scoped credentials that hide unauthorized tools, and server-side human confirmation for external shares or destructive actions.
+- Zero-friction deployment spectrum. Runs locally in 60 seconds with SQLite and no SMTP, or scales to a team self-host with Docker Compose, Postgres, SMTP/OIDC, and a dedicated render origin.
+
+## 2. Research and parity diff against Claude Artifacts
+
+### 2.1 How Claude Artifacts works
+
+Claude's artifact surface evolved across two generations (sourced in section 11):
+
+1. Rendered pages (2024 legacy chat artifacts and 2026 Claude Code artifacts): self-contained HTML, Markdown, SVG, Mermaid, code, CSV, and JSON rendered in a sandboxed `*.claudeusercontent.com` iframe with strict CSP, named CDN allowlists, live updates at a stable URL, anchor deep-links (`#overview`), session grouping (`/artifacts`), and publish-time capability declarations (`downloads`, `storage`, `connectors`, and in-artifact Claude calls).
+2. Canvas productivity suite (September 2026): seven proprietary editors (Docs, Slides, Design, Data, Sheets, Whiteboards, Motion) with live co-editing, presence cursors, selection-bound "Edit with Claude," anchored comments with a 60/hour agent auto-reply cap, Office exports, org-wide design systems, enterprise compliance APIs, and a macOS/Windows desktop wrapper with OS-level permission tiers.
+
+### 2.2 Host MCP permission landscape
+
+Each target agent gates MCP tools differently, so the server cannot rely on client-side enforcement:
+
+- Claude Code: permission modes (`manual`, `acceptEdits`, `plan`, `auto`, `dontAsk`, `bypassPermissions`) plus allow/ask/deny rules (`deny` wins even in `bypassPermissions`).
+- opencode: ordered permission rules (`allow`, `deny`, `ask`) matching `mcp__server__tool`; unmatched calls default to `ask`.
+- Codex: per-server approval modes (`auto`, `prompt`, `writes`, `approve`) and tool allow/deny lists in `config.toml`.
+- pi: tool pipeline extensions that gate on MCP annotations (`readOnlyHint`, `destructiveHint`, `idempotentHint`, `openWorldHint`) and exposure settings.
+
+MCP annotations are hints with pessimistic defaults, and hosts treat them as untrusted. Because an agent with read access, untrusted content exposure, and external sharing forms the lethal trifecta for data exfiltration, this server enforces scopes, hides ungranted tools from `tools/list`, and requires out-of-band human confirmation for high-risk actions regardless of what the host allowed.
+
+### 2.3 Parity and scope diff
+
+Revision 4 attempted to mirror Anthropic's entire late-2026 canvas suite. The table below records what we keep, what we redesign for portability and MCP ergonomics, what we cut, and what we add beyond Claude.
+
+| Decision | Capability | Claude behavior | This product | Phase |
+|---|---|---|---|---|
+| Keep | Sandboxed pages (HTML, MD, SVG, Mermaid, Code, CSV, JSON) | Single-file pages in sandboxed iframe | Same types plus multi-file bundles; vendored local libs | 1 |
+| Keep | Live viewer updates at stable URL | Page updates in place while session runs | SSE push on every version publish | 1 |
+| Keep | Versioning, diff, restore | Removed from canvas; page republish only | Immutable versions, side-by-side diff, additive restore | 1 (diff), 2 (restore) |
+| Keep | Anchors and session grouping | `#overview` fragments, `/artifacts` session list | Validated view anchors and `session` list scope | 1 |
+| Keep | Capability declarations and download gate | Publish-time checks, blocked `data:`/`blob:` saves | Declared per version, `MessageChannel` bridge download gate | 1 |
+| Keep | Per-artifact KV storage | Personal and shared namespaces, 20 MB cap | Same two namespaces over bridge, signed-in only, 5 MiB default cap | 2 |
+| Keep | Comments and agent reply loop | Anchored threads, `@claude`, 60/hr cap | Artifact comments (P1); anchored threads + MCP subscriptions (P2) | 1, 2 |
+| Keep | Scoped credentials and human confirmations | Host permission prompts | Scoped tokens, hidden tools, server-side `HL-2` confirmations | 1 (confirm/static), 2 (PKCE/elicitation) |
+| Redesign | Direct editing and co-editing | 7 custom canvas editors on proprietary JSON ASTs | Open-format editors: Markdown WYSIWYG (`.md`), Marp/Reveal slides (`.md`), Excalidraw (`.excalidraw`), CSV grid | 1 (MD/CSV), 2 (Yjs collab, slides, boards) |
+| Redesign | Agent iteration on pages | Whole-file replacement on every publish | Unified `create`, `update`, and `patch` (search-and-replace blocks) with `parent_version` | 1 |
+| Redesign | Access roles | 4 non-hierarchical roles (viewer, contributor, commenter, editor) | 3 monotonic roles: `viewer` < `contributor` < `editor`, plus `owner` | 1 |
+| Redesign | Human authentication | Anthropic account only (Rev 4: magic link only) | Pluggable: Magic link (POST-redeemed) + optional OIDC + zero-config local dev | 1 |
+| Redesign | In-artifact AI calls | Claude-only, billed to viewer's Claude plan | Provider-agnostic OpenAI-compatible / BYOK proxy, opt-in | 3 |
+| Cut | Custom Design, Motion, Data editors and MP4/Google Slides handoff | Proprietary canvas apps | Removed; HTML/SVG/Canvas covers prototypes and animations | Cut |
+| Cut | Desktop app wrapper with OS "full access" | Native macOS/Windows wrapper with RCE tier | Removed; standard PWA manifest provides standalone windows safely | Cut |
+| Cut | Org Design Systems CRUD, Compliance API, SCIM custom RBAC | Enterprise SaaS governance | Replaced by CSS-variable/theme files and JSONL audit export; SCIM deferred | Cut / P3 |
+| Add | Multi-file web bundles | Single HTML file with base64 data URIs | Virtual file bundle (`index.html`, `app.js`, `data.json`) served on render origin | 1 |
+| Add | Vendored local library bundle + import map | External CDN allowlist | Vendored Tailwind, React, Lucide, Recharts, Chart.js, D3, Mermaid, KaTeX, Highlight.js | 1 |
+| Add | `curio_diff` and cross-agent handoff | Single-vendor session | `curio_diff(from, to)` + "Continue in any agent" copyable handoff snippet | 1 |
+| Add | MCP Resources and inline UI metadata | CLI URL output only | `curio://{slug}` resources + optional MCP App/UI preview metadata for GUI hosts | 1, 2 |
+
+## 3. Product definition
+
+### 3.1 Problem statement
+
+Teams now work across heterogeneous coding agents (Claude Code, pi, opencode, Codex, Cursor, web UIs). When an agent generates a dashboard, spec, diagram, or prototype, that output gets trapped in one user's terminal or chat history. There is no neutral, self-hosted place where Agent A can publish an artifact, a teammate can edit it in a browser, and Agent B can pick up the exact diff on the next turn under enforceable access control.
+
+### 3.2 Goals
+
+1. Any MCP-capable host (CLI, IDE, desktop, or web UI) can create, patch, diff, read, comment on, and share artifacts with zero host-specific plugins.
+2. Open standards everywhere: every artifact is stored and editable in standard web or text formats (`.html`, `.md`, `.svg`, `.mmd`, `.excalidraw`, `.csv`, `.json`, `.tsx`), never a proprietary AST.
+3. Humans edit Markdown docs, slide decks, tables, and boards directly in the browser and see agent updates arrive live without reloading.
+4. Every artifact is private until shared. External sharing works via single-use magic links without requiring pre-existing accounts; internal teams can also sign in with OIDC.
+5. Versions are immutable and diffable; agents iterate via targeted patches instead of burning tokens on full-file rewrites.
+6. The sandbox never holds credentials, never makes unapproved external network requests, and works out of the box with vendored libraries.
+7. Agent credentials are scoped, labeled, and revocable; destructive or external actions require server-side human confirmation.
+8. One OCI container runs locally with SQLite in under a minute or scales to a team deployment on Postgres.
+
+### 3.3 Non-goals
+
+- Cloning Figma, Miro, Excel, PowerPoint, or After Effects. Interactive HTML/Canvas pages and open-format editors (Markdown, Excalidraw, CSV) cover the engineering and team collaboration use cases without multi-year editor maintenance.
+- Native desktop wrappers with OS-level file or command execution (`PA-1` to `PA-8` from revision 4). A standard PWA provides standalone windows without turning web artifacts into an RCE surface.
+- Proprietary binary or JSON document schemas. If a human cannot open the exported source in a text editor or open-source tool, it does not belong in this format model.
+- Multi-organization SaaS tenancy, HIPAA/CMEK compliance APIs, or an internal plugin marketplace. One deployment serves one team or organization.
+- Model hosting. Optional Phase 3 in-artifact AI calls proxy to an operator-configured or viewer-supplied OpenAI-compatible endpoint.
+- Presence analytics or attention tracking. The audit log records access and mutations, not time-in-view.
+
+### 3.4 Personas
+
+- Builder: uses Claude Code, pi, opencode, Codex, or an IDE/web MCP client to publish and iterate on artifacts and share them with teammates.
+- Collaborator: opens an invite link in a browser, edits a Markdown doc or board directly, uses a stateful tracker, leaves comments, or exports to PDF/Markdown/CSV.
+- Reviewer: reads a shared artifact, checks version diffs, leaves comments, and optionally hands an artifact back to their own agent.
+- Operator: deploys the container, sets policy and auth mode (local, magic link, or OIDC), manages quotas and offboarding, and inspects the audit log.
+
+### 3.5 Core flows
+
+Flow A, live dashboard iteration. A developer asks Claude Code to visualize last week's deploy failures. The agent calls `curio_create` with `text/html` using the vendored Tailwind and Recharts import map. The tool returns a URL and the developer opens it. When the developer asks for a per-region filter, the agent calls `curio_patch` with a small search-and-replace block and `parent_version: 1`. Open viewers receive version 2 over SSE automatically.
+
+Flow B, cross-agent and human handoff. A developer creates a design doc (`text/markdown`) in pi and shares it with a teammate by email. The teammate clicks the magic link, edits two sections directly in the Markdown WYSIWYG editor (creating version 2), and leaves a comment on the rollout plan. Later, the developer switches to Codex, clicks "Continue in any agent" or gives Codex the URL; Codex calls `curio_diff(from: 1, to: 2)` and `curio_get(include_comments: true)`, sees the exact human edits and comment, and patches version 3.
+
+Flow C, multi-file prototype. An agent creates an interactive architecture explorer as a bundle (`index.html`, `app.js`, `graph.json`). When the underlying topology changes, the agent patches only `graph.json` instead of re-sending the entire UI.
+
+Flow D, shared tracker (Phase 2). An agent publishes an HTML service-ownership tracker declaring `capabilities: ["storage"]` in `shared` mode. Teammates with `contributor` access add rows through the `MessageChannel` bridge. Anonymous visitors are blocked from storage and see a custom sign-in notice.
+
+## 4. Requirements
+
+Requirement groups: CM content model, LC lifecycle, ED direct editing and collaboration, VS versioning, RD rendering and sandbox, ST storage, RT runtime capabilities, AI agent interface (MCP), AC access control, AU_AUTH authentication, EM email, WEB web app, CO comments, EX exports, AD administration and audit, HL human confirmation.
+
+### 4.1 Content model
+
+- CM-1 An artifact record stores: opaque random URL-safe `slug`, `owner_id`, `type` (MIME type), `title`, optional `icon` (emoji or bundled glyph name), `description`, `current_version`, `capabilities` list, `storage_mode` (`shared` or `personal`, when applicable), `public` flag, `agent_share_lock` flag, `session_id`, `forked_from`, timestamps, and soft-delete state.
+- CM-2 Supported open-standard types:
+  - Phase 1: `text/html` (single file or multi-file bundle), `application/vnd.curio.react` (JSX/TSX transpiled server-side on publish to plain JS and rendered with vendored React + import map), `text/markdown` (GFM with Mermaid/KaTeX and direct WYSIWYG editing), `image/svg+xml`, `application/vnd.curio.mermaid`, `application/vnd.curio.code` (with `language`), `text/csv` (searchable/editable table), `application/json` (collapsible tree), `text/plain`.
+  - Phase 2: `application/vnd.curio.slides` (Markdown slides using Marp/Reveal `---` syntax with speaker notes and present mode), `application/vnd.excalidraw+json` (open-standard whiteboard/diagram format).
+- CM-3 Multi-file bundles: `text/html` and `application/vnd.curio.react` artifacts may contain a single `content` string or a `files` map (`Record<string, string>`, e.g., `index.html`, `styles.css`, `app.js`, `data.json`) with a required entrypoint (`index.html` or `App.tsx`). Paths are validated against traversal (`..`, leading `/`, null bytes).
+- CM-4 Size limits (configurable): version payload 10 MB (`MAX_CONTENT_BYTES`), rendered bundle 16 MiB (`MAX_RENDERED_BYTES`), asset upload 20 MB per file (`MAX_ASSET_BYTES`), max 50 files per bundle. Exceeding a limit returns an error naming the limit and observed size.
+- CM-5 Source validation: text payloads must decode as valid UTF-8 (or BOM-marked UTF-16 LE) without U+FFFD replacement characters. Errors report line and column. File paths referencing network hosts are rejected unread.
+- CM-6 Anchors: HTML, Markdown, and Slide artifacts expose named view/section anchors (`#overview`, `#slide-3`). Navigating to an unknown anchor falls back to the top of the artifact with a non-blocking notice.
+- CM-7 Assets (Phase 2): uploaded images (`png`, `jpeg`, `webp`, `gif`, sanitized `svg`) are stored as content-addressed objects with sniffed MIME validation, image re-encoding to strip metadata/polyglots, byte quotas, and a scan state (`pending`, `clean`, `failed`). Artifacts with non-clean assets cannot be shared externally.
+- CM-8 Storage and retention quotas: optional per-user byte quota, optional max versions per artifact (default unlimited), and optional time-based retention (Phase 3). No automatic deletion occurs without an audit record and owner notification.
+
+### 4.2 Lifecycle
+
+- LC-1 Create: assigns ownership to the authenticated user (human session or agent token principal) and writes version 1.
+- LC-2 Update and patch: `update` writes a new version with full content; `patch` applies targeted search-and-replace blocks (or per-file updates in a bundle) and writes a new version. Both accept `parent_version` for optimistic concurrency control.
+- LC-3 Delete: owner only (or operator with reason). Soft delete with a 30-day grace window; all links and grants stop working immediately. Operators can un-delete a soft-deleted artifact inside its grace window with `POST /api/v1/admin/artifacts/:slug/restore` (audited as `admin.artifact_restored`; `409` once the window has elapsed).
+- LC-4 List scopes: `mine`, `shared`, `public` (if policy allows), `session` (matching calling client's session id), `folder` (Phase 2). Supports full-text search over title and text content, filter by `type`, sort by `updated_at`, and cursor pagination.
+- LC-5 Read and diff: read metadata and content for any version (subject to grants), or request a unified diff between any two versions (`curio_diff`).
+- LC-6 Session association: MCP calls record the client name (`clientInfo.name`) and a stable session id so users can filter by "this session" in both MCP and the web gallery.
+- LC-7 Fork and duplicate: any user with read access can fork an artifact (unless the owner disabled forking) into a new artifact they own with `forked_from` lineage recorded. Duplicate copies an owned artifact along with its assets.
+
+### 4.3 Direct editing and real-time collaboration
+
+- ED-1 Phase 1 direct editing (single-writer / optimistic lock):
+  - `text/markdown` opens in a keyboard-friendly TipTap WYSIWYG/block editor (ProseMirror ecosystem, ready for Phase 2 Yjs co-editing) that serializes cleanly back to standard CommonMark/GFM Markdown. Saving writes a new immutable version attributed to the human.
+  - `text/csv` opens in an editable grid that serializes back to standard RFC 4180 CSV.
+  - Code, SVG, Mermaid, JSON, and HTML offer an optional raw source editor tab for editors, with live preview.
+- ED-2 Phase 2 real-time co-editing (CRDT):
+  - Markdown docs, Markdown slides, and Excalidraw boards gain WebSocket-backed Yjs rooms with live presence cursors, selection awareness, and autosave within 500 ms.
+  - Every WebSocket connection checks `Origin`, authorizes against the artifact grant on connect, and re-checks authorization on inbound operation batches (max 60 s grant cache). Revoked users disconnect immediately; downgraded editors switch to read-only within 1 second.
+  - Presence is visible only to authenticated grant holders, never to anonymous public-link visitors.
+  - Participant cap: 50 concurrent users per room by default (`MAX_ROOM_PARTICIPANTS`); overflow connections join read-only.
+- ED-3 Agent interoperability with live docs (Phase 2): when an agent calls `curio_patch` or `curio_update` on an active collaborative room, the server computes the text/element diff, applies it as an attributed Yjs transaction, broadcasts it live to open browsers, and records a snapshot at the agent turn boundary.
+- ED-4 Selection-bound edit requests (Phase 2): a human highlights text, a slide, or an Excalidraw element and files a pending edit request. Pending requests are exposed via `curio_get(include_pending: true)` and MCP resource subscriptions so any connected agent can resolve them in one pass.
+
+### 4.4 Versioning
+
+- VS-1 Every publish, human save (Phase 1), or snapshot (Phase 2) creates an immutable version record at the same artifact URL (`/a/{slug}`), also addressable at `/a/{slug}/v/{n}`.
+- VS-2 Each version records: `version` number, `author_id`, `author_client` (`web`, `claude-code`, `pi`, `opencode`, `codex`, or token label), `session_id`, `change_note`, `content_sha256`, `byte_size`, `capabilities`, and `created_at`.
+- VS-3 Optimistic locking: `curio_update` and `curio_patch` accept `parent_version`. If stale, the server returns `409 Conflict` with the current version number and a diff from `parent_version` to current so the agent can merge cleanly without guessing.
+- VS-4 History UI: lists versions with author, client, session, timestamp, change note, and size; supports unified and side-by-side diffs for all text/bundle types; supports additive restore (Phase 2, creating version `N+1` equal to version `K`).
+- VS-5 Collaborative snapshots (Phase 2): active Yjs rooms automatically persist a materialized version snapshot every 5 minutes of active editing, on every agent turn boundary, and whenever a human creates a named version.
+
+### 4.5 Rendering, sandbox, and capability bridge
+
+- RD-1 Type renderers:
+  - `text/html` and `application/vnd.curio.react`: sandboxed iframe on `RENDER_ORIGIN`. React JSX/TSX is transpiled server-side on publish so the browser executes plain JS only and syntax errors fail fast during the agent tool call.
+  - `text/markdown`: sanitized GFM with syntax-highlighted code blocks, Mermaid diagrams, and KaTeX math.
+  - `image/svg+xml`: server-sanitized SVG (strips `<script>`, event handlers, `foreignObject`, external `xlink:href`/`href`).
+  - `application/vnd.curio.mermaid`, `code`, `csv`, `json`, `plain`: rendered in dedicated viewer components.
+- RD-2 Origin isolation and sandbox:
+  - Production default serves rendered HTML/React from a separate `RENDER_ORIGIN` domain inside `<iframe sandbox="allow-scripts">` (never `allow-same-origin`, never `allow-top-navigation`, never `allow-popups-to-escape-sandbox`).
+  - Safe single-hostname fallback (for local dev or environments without a second domain): the app origin never serves executable `text/html` directly on a navigable route. Instead, the viewer injects content via `<iframe sandbox="allow-scripts" srcdoc="...">` (opaque origin) and any direct navigation to a raw download route serves `Content-Disposition: attachment; filename="..."` with `X-Content-Type-Options: nosniff`. This prevents top-level same-origin XSS.
+- RD-3 Strict CSP on `RENDER_ORIGIN`:
+  - Default header: `Content-Security-Policy: default-src 'none'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'none'; frame-ancestors <BASE_URL>; base-uri 'none'; form-action 'none'`.
+  - Paired with `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`, `Cross-Origin-Opener-Policy: same-origin`, and `Cross-Origin-Resource-Policy: cross-origin` (for `/vendor/*` and frame load).
+- RD-4 Vendored local library bundle and import map (solves the empty-CDN problem):
+  - The container bundles and serves pinned, SRI-verified versions of common artifact libraries under `RENDER_ORIGIN/vendor/`: Tailwind runtime, React 19, ReactDOM, Lucide icons, Recharts, Chart.js, D3, Mermaid, KaTeX, and Highlight.js.
+  - The sandbox shell injects an `<script type="importmap">` mapping standard package names (`react`, `react-dom/client`, `lucide-react`, `recharts`, `d3`, `chart.js`) to `/vendor/...`, so LLM-generated pages work offline and air-gapped with zero third-party network egress.
+  - Optional `CDN_ALLOWLIST` (empty by default) lets operators explicitly allow external hosts (Google Fonts, cdnjs, unpkg, jsDelivr) if desired. When a page attempts to load a blocked external CDN, the viewer shell detects the CSP violation and shows a hint naming the vendored alternative.
+- RD-5 Placeholder image endpoint: `/vendor/placeholder/{W}/{H}` returns a neutral local SVG so prototypes stay self-contained.
+- RD-6 `MessageChannel` capability bridge (fixes revision 4's opaque-origin bug):
+  - Because `sandbox="allow-scripts"` without `allow-same-origin` gives the iframe an opaque `"null"` origin, checking `event.origin === RENDER_ORIGIN` will fail.
+  - Instead, on iframe `load`, the parent viewer shell creates a `MessageChannel`, transfers `port2` to `iframe.contentWindow` via `postMessage({ type: "curio:init" }, "*", [port2])` after verifying `iframe.contentWindow`, and communicates exclusively over `port1`/`port2`.
+  - A thin injected runtime (`window.curio`) inside the sandbox exposes only the declared capabilities (`window.curio.download(...)`, and in Phase 2/3 `window.curio.storage.*`, `window.curio.ai.complete(...)`).
+  - The parent frame validates message schemas, checks the version's declared capabilities, checks viewer consent, and calls `BASE_URL` using the viewer's session. The sandbox never holds cookies, tokens, or API keys.
+- RD-7 Live viewer updates (Phase 1): an SSE stream per artifact (`/api/artifacts/{slug}/events`) pushes version updates so open viewers refresh automatically without losing scroll/anchor context where possible.
+- RD-8 Error round-trip and cross-agent handoff:
+  - Runtime/render errors captured from the iframe surface a "Copy error for your agent" button producing a concise prompt with artifact slug, URL, version, and stack trace.
+  - Every artifact header includes a "Continue in any agent" button that copies a tool-agnostic handoff prompt (`Fetch artifact <slug> (<url>) at version <n> using curio_get / curio_diff and ...`).
+- RD-9 Cache headers: authorized artifact responses carry `Cache-Control: private, max-age=0, must-revalidate` and an ETag of `content_sha256`.
+
+### 4.6 Per-artifact storage (Phase 2)
+
+- ST-1 Artifacts may declare `capabilities: ["storage"]` with `storage_mode: "shared"` (one dataset for all grant holders) or `"personal"` (isolated per signed-in user id). The mode is displayed in the Share dialog and create response.
+- ST-2 Key-value store keyed by `(artifact_id, namespace, owner_id?, key) -> JSON`: 64 KB max value, 10,000 keys per namespace, 5 MiB default per namespace (`MAX_STORAGE_BYTES`).
+- ST-3 Accessible through `window.curio.storage` (`get`, `set`, `delete`, `list(prefix)`, `clear` for owner) over the `MessageChannel` bridge (and opt-in MCP tools in ST-6). No cross-artifact access is possible from the sandbox because the bridge omits `artifact_id` from the sandbox API.
+- ST-4 Authorization: in `shared` mode, `viewer` reads and `contributor`/`editor`/`owner` writes. In `personal` mode, any signed-in grant holder reads and writes their own namespace (keyed by `user_id`, surviving email alias changes). Anonymous public-link visitors receive no storage access and see a configurable sign-in notice.
+- ST-5 Concurrency: last-write-wins per key with optional optimistic `if_updated_at` precondition. No multi-key transactions.
+- ST-6 Agent storage access: `curio_storage_read` (scope `curio:read`) returns records wrapped in untrusted-content delimiters to mitigate prompt injection from user-entered tracker data. Opt-in `curio_storage_write` (scope `curio:storage_write`) supports `set` and `delete` with optional `if_updated_at` preconditions, enforces the same role rules as ST-4, and writes audit log entries.
+
+### 4.7 Runtime capabilities
+
+- RT-1 Declared capability set per version: `downloads` (Phase 1), `storage` (Phase 2), `ai.complete` and `connectors` (Phase 3). Undeclared capabilities are rejected by the parent bridge.
+- RT-2 Publish-time verification: the server checks declared capabilities against deployment policy and refuses capabilities that are disabled or unconfigured (e.g., `ai.complete` when no model endpoint is set).
+- RT-3 Downloads (`downloads`, Phase 1): the sandbox calls `window.curio.download(filename, data, mime)`. The parent sanitizes the filename, enforces `MAX_DOWNLOAD_BYTES` (25 MB default), and triggers the browser save. Unmediated `data:`/`blob:` download navigations are blocked by the sandbox.
+- RT-4 Per-viewer consent: first use of `storage`, `ai.complete`, or `connectors` for a given artifact version prompts the viewer with Allow / Deny. Approval binds to `(browser, artifact, version)`; denial lasts for the current page load.
+- RT-5 Adding a privileged capability (`storage`, `ai.complete`, `connectors`) to an already-shared artifact requires server-side owner confirmation (`HL-2`).
+- RT-6 In-artifact AI calls (`ai.complete`, Phase 3, opt-in): proxies through `POST /api/v1/artifacts/{slug}/complete` to an operator-configured OpenAI-compatible endpoint or viewer BYOK key, with per-viewer daily token budgets (`USER_DAILY_TOKENS`), streaming over the bridge, tool use disabled, and zero prompt logging by default. Anonymous visitors never get `ai.complete`.
+- RT-7 View-time MCP connectors (`connectors`, Phase 3, opt-in): page declares required MCP tool names, validated at publish against available connectors, executed server-side as the viewing user after per-action consent.
+
+### 4.8 Agent interface (MCP)
+
+- AI-1 Dual transport:
+  - Streamable HTTP MCP server at `POST/GET /mcp` with Bearer token auth (and OAuth 2.1 discovery in Phase 2).
+  - Stdio connector (`npx curio-mcp`) forwarding to the same HTTP API for any host that prefers local stdio MCP servers.
+- AI-2 Unified tool surface:
+  - Phase 1 (12 tools): `curio_create`, `curio_update`, `curio_patch`, `curio_get`, `curio_diff`, `curio_list`, `curio_versions`, `curio_delete`, `curio_share`, `curio_revoke`, `curio_sharing`, `curio_whoami`.
+  - Phase 2 (7 tools): `curio_comments_list`, `curio_comment_add`, `curio_restore`, `curio_fork`, `curio_storage_read`, `curio_storage_write`, `curio_export`.
+  - Phase 4 (4 tools): `curio_propose` (stage a reviewable edit proposal; `curio:write`, `destructiveHint: false`), `curio_proposals_list` (`curio:read`, `readOnlyHint: true`, fenced as `<untrusted_edit_proposals>`; paged by `limit`/`offset` with an exact `total` and `has_more`), and `curio_proposal_merge` / `curio_proposal_reject` (`curio:write`, `destructiveHint: true`). Merge and reject apply the same checks as the REST routes: the caller needs `owner`, `co_owner`, or `review_proposal` rights, and while `agent_proposal_lock` is on an agent merge returns `403 access_denined`. With `agent_proposal_lock`, `curio_patch`/`curio_update` return `status: "proposal_created"` instead of committing a version.
+  - `curio_set_governance` (`curio:share`): agent access to `public`, `agent_share_lock`, `forking_disabled`, and `max_versions`. `agent_proposal_lock` is browser-only and is deliberately absent from the agent input schema.
+- AI-3 Scoped credentials:
+  - Scopes: `curio:read`, `curio:write`, `curio:comment`, `curio:share`, `curio:delete`, `curio:storage_write`, `curio:export`, `admin`.
+  - Default new credential scopes: `read`, `write`, `export`. `comment`, `share`, `delete`, `storage_write`, and `admin` are opt-in.
+  - `tools/list` omits any tool whose required scope is absent from the calling credential. The server also enforces scopes on every `tools/call`.
+  - Credential types: static tokens (Phase 1, hashed with SHA-256, prefixed for identification, optional expiry), CLI PKCE / device-flow tokens via `curio login` (Phase 2, 15-minute access tokens + rotating refresh tokens with reuse family revocation, paired with human CLI subcommands `curio list`, `curio get`, and `curio share`), and artifact-scoped sub-tokens (Phase 2).
+- AI-4 MCP tool annotations:
+  - `readOnlyHint: true` on `get`, `diff`, `list`, `versions`, `sharing`, `whoami`, `comments_list`, `storage_read`, `export`, `proposals_list`.
+  - `destructiveHint: false` on `create`, `update`, `patch`, `comment_add`, `propose` (all additive).
+  - `destructiveHint: true` on `share`, `revoke`, `delete`, `restore`, `fork`, `storage_write`, `set_governance`, `proposal_merge`, `proposal_reject`.
+  - `openWorldHint: false` on all tools.
+- AI-5 MCP Resources and GUI host compatibility:
+  - Exposes `curio://{slug}` and `curio://{slug}/v/{n}` as readable MCP resources (and `curio://{slug}/files/{path}` for bundles).
+  - Tool responses include both the canonical browser URL (`url`) for CLI hosts and structured resource/preview metadata so GUI MCP hosts (desktop apps, IDEs, web chats) can render inline previews or open webviews.
+  - Phase 2 supports MCP resource subscriptions (`notifications/resources/updated`) to push comment and edit-request notifications to subscribed hosts.
+- AI-6 Server instructions and `SKILL.md`:
+  - The MCP `initialize` instructions embed creation criteria (substantial, self-contained, iterative/reusable), available vendored libraries, size limits, and guidance to prefer `curio_patch` over `curio_update` for incremental edits.
+  - The `curio-mcp` package ships a portable `SKILL.md` usable in Claude Code, pi, opencode, and Codex.
+- AI-7 Actionable errors: every error names the exact cause (missing scope, stale `parent_version` with diff, patch hunk mismatch with surrounding lines, size cap exceeded, blocked capability).
+- AI-8 OpenAPI parity: the MCP server sits directly on top of the documented REST API (`/api/v1/*`) so scripts, CI pipelines, and custom UIs share the same contract and credentials.
+- AI-9 Elicitation (Phase 2): when a connected MCP client supports elicitation, `HL-2` confirmations are requested inline in the host before falling back to email/web confirmation.
+
+### 4.9 Sharing and access control
+
+- AC-1 Private by default. Only the owner has access until grants are added or a policy-permitted public link is enabled.
+- AC-2 Monotonic roles (`viewer` < `contributor` < `editor` < `co_owner` == `owner`), replacing revision 4's non-hierarchical 4-role split:
+
+| Capability | viewer | contributor | editor | co_owner / owner |
+|---|---|---|---|---|
+| Read artifact, history, diffs, comments | yes | yes | yes | yes |
+| Read shared storage | yes | yes | yes | yes |
+| Write personal storage (own namespace) | yes | yes | yes | yes |
+| Comment, download, export, write shared storage | | yes | yes | yes |
+| Edit artifact / publish new versions | | | yes† | yes |
+| Invite or change grants (up to `editor`; `co_owner` requires owner/co-owner) | | | yes* | yes |
+| Delete, public link, capability changes, share/proposal lock, max versions | | | | yes |
+
+  †Editors (human and agent) edit directly by default unless the artifact has `agent_proposal_lock` enabled, in which case edits are staged as proposals for owner/co-owner review.
+
+  *When `POLICY_EDITORS_CAN_INVITE=true` (default). Owner is emailed whenever an editor changes grants.
+
+- AC-3 Email invitations: target an email address with a role. Pending invites expire in 30 days (configurable) and cap at 50 grants per artifact by default. Inviters are never told whether an account exists. Accepting activates the grant and provisions the account if new.
+- AC-4 Public links: disabled by default (`POLICY_PUBLIC_LINKS=false`). When enabled by policy and toggled on by the owner, anonymous visitors see the current version only, receive an "unverified user-generated content" banner, cannot view or post comments, cannot access storage or AI calls, and are rate-limited per IP and per artifact.
+- AC-5 Grant propagation to agents: an invitee's agents use the invitee's own credentials. Effective permissions are the intersection of the user's artifact role and the credential's scopes.
+- AC-6 Immediate revocation: revoking a grant or downgrading a role takes effect on the next HTTP/MCP request and within 1 second on open WebSocket rooms.
+- AC-7 Folders (Phase 2) and Groups (Phase 3): folders act as optional ACL containers where effective role is `max(direct_grant, folder_grant)`. Local and SCIM groups attach to grants as a `principal_kind: "group"` target.
+- AC-8 No enumeration: signed-out requests redirect to sign-in; unauthorized signed-in requests return a uniform 403/no-access screen that does not leak artifact titles or existence.
+
+### 4.10 Authentication (pluggable)
+
+- AUTH-1 Three supported human authentication modes, sharing one internal `users` table keyed by stable `user_id`:
+  1. Magic links (default, always available for external email invites): 32-byte CSPRNG token stored as SHA-256 hash, 15-minute TTL, single use, newest link invalidates prior unexpired links for the same `(email, purpose, artifact)`.
+  2. OIDC / SSO (optional in Phase 1 via standard OIDC discovery: Google, GitHub, Okta, Authentik, Tailscale): maps verified email claim to `users` so internal teams sign in without waiting for email.
+  3. Local dev mode (`AUTH_MODE=local`): zero-SMTP setup for single-user or localhost evaluation; prints magic links to stdout (or auto-signs in as a configured local dev email on loopback only, refused if bound to a non-loopback interface without explicit override).
+- AUTH-2 Scanner-safe magic link redemption (fixes revision 4 `ML-4`):
+  - `GET /auth/verify?token=...` **never** mutates state or consumes the token. It renders a minimal HTML confirmation page with a `<form method="POST" action="/auth/verify">` (auto-submitted by JS with a "Continue to sign in" fallback button).
+  - `POST /auth/verify` atomically marks the token used, provisions the account if new, activates any pending invite grant, rotates the session id, and redirects to the target artifact. This prevents Microsoft Safe Links, Proofpoint, and Gmail prefetchers from burning single-use links and satisfies CSRF rules.
+- AUTH-3 Sessions: server-side records behind an opaque `HttpOnly`, `Secure`, `SameSite=Lax` cookie (30-day default TTL). Users can list and revoke active sessions. New sessions (including CLI logins) send a security alert email when SMTP is configured.
+- AUTH-4 Rate limits: magic-link generation is capped per IP (10/hr), per target email (5/hr), and per artifact (20/day). Limit trips are audited.
+- AUTH-5 Address aliases: users can verify additional email addresses via magic link; grants match any verified alias, and personal storage stays attached to `user_id`.
+- AUTH-6 External identity & gateway auth plugins (Phase 3): pluggable `CurioIdentityPlugin` interface (`AUTH_MODE=plugin` or hybrid) allowing Curio to delegate authentication to an upstream identity-aware proxy, tailnet, or AI gateway (such as Tailscale `WhoIs` / `tailscale serve`, Tailscale Aperture, Cloudflare Access, Pomerium, or custom ESM plugins) while retaining Curio's RBAC, grants, audit log, and `HL-2` safety model:
+  - Built-in `tailscale` adapter: resolves identity directly via `tailscaled` LocalAPI `WhoIs` (zero header trust) or via `tailscale serve` headers strictly on loopback/Unix socket, mapping Tailscale `LoginName` (email) and `UserProfile.ID` to `users` + `external_identities`.
+  - Built-in `gateway-assertion` adapter: verifies signed JWT assertions (JWKS/HMAC) or Tailscale-peer-verified gateway headers (e.g. `TRUSTED_GATEWAY_TAGS=tag:aperture-gateway`) when an AI gateway/WebUI proxies `/mcp` or web requests on behalf of a user.
+  - Dual MCP auth: `Authorization: Bearer curio_...` always takes precedence with its explicit scopes; when absent on `/mcp`, plugin-authenticated requests are **forced to `via: "agent"`** with a configurable scope ceiling (`GATEWAY_MCP_DEFAULT_SCOPES`, overridable by Tailscale `CapMap` or JWT `scp` claim).
+  - Zero-SMTP sharing: pending email grants auto-activate on the grantee's first authenticated plugin request without requiring a magic-link email.
+  - Passwordless `HL-2` anti-self-approval: under cookie-less plugin auth, `POST /api/v1/confirmations/:id/approve` requires `Sec-Fetch-Site: same-origin` plus the human-readable confirmation `code` (preventing a local agent on the same tailnet node from silently approving its own pending action).
+  - `RENDER_ORIGIN` remains completely uncoupled from gateway auth and continues using short-lived HMAC render tokens.
+
+### 4.11 Email
+
+- EM-1 Transactional email via SMTP (`SMTP_HOST`, `PORT`, `USER`, `PASSWORD`, `TLS`, `FROM`, `FROM_NAME`). Optional when running in `AUTH_MODE=local` or OIDC-only internal mode without external invites.
+- EM-2 Message types: sign-in magic link, artifact invitation (stating inviter, title, type, role, expiry, and report link), sharing-change alert to owner, token created/revoked receipt, pending confirmation link (`HL-2`), and opt-in comment notifications.
+- EM-3 Emails never contain artifact content, raw API tokens, or tracking pixels. Dev compose includes Mailpit for local testing.
+
+### 4.12 Web application
+
+- WEB-1 Gallery: tabs for Owned, Shared with me, Public (if enabled), and This Session; search over title and text; filter by type; sort by updated. Folders, starring, and tags arrive in Phase 2.
+- WEB-2 Artifact viewer: renders the artifact, version selector, live-update indicator, "Copy error for your agent" (on runtime error), "Continue in any agent" handoff button, raw/bundle download, Share dialog, History/Diff link, and Comment rail.
+- WEB-3 Direct editors: Markdown WYSIWYG editor and CSV grid in Phase 1; Marp/Reveal slide editor + present mode and Excalidraw canvas in Phase 2. Read-only viewers see the same layout in read-only mode.
+- WEB-4 Share dialog: invite by email with role (`viewer`, `contributor`, `editor`, `co_owner`), list/revoke grants, toggle public link (when policy allows), toggle agent share lock and require-proposals lock, and display declared capabilities + storage mode warnings.
+- WEB-5 New artifact UI: humans can create a Markdown doc, CSV table, or paste/upload HTML/SVG/Mermaid directly without an agent.
+- WEB-6 Settings: manage API tokens (create with label, scopes, optional expiry; value shown once; view last-used; revoke), active sessions, verified email aliases, notification preferences, and capability approvals.
+- WEB-7 Operator panel: runtime policy toggles, user offboarding / ownership transfer, artifact takedown and restore, storage usage, and searchable audit log with chain verification and JSONL export.
+- WEB-8 Accessibility and PWA: WCAG 2.1 AA for the shell, gallery, dialogs, and editors (keyboard region cycling via `F6` / `Shift+F6`, focus restoration, screen-reader labels). Ships a standard Web App Manifest so users can install the web app or an artifact shortcut as a standalone PWA window on macOS, Windows, Linux, or mobile without native binaries.
+
+### 4.13 Comments and agent review loop
+
+- CO-1 Phase 1: artifact-level comment threads (multi-level nested replies, inline author edit, author/owner delete with cascade, resolve, filter resolved, searchable emoji reactions). Contributors and above may comment; viewers read only.
+- CO-2 Phase 2: anchored comments bound to Markdown headings/text ranges, sandboxed HTML/React text selections (via `MessageChannel`), code line numbers, CSV cells, slide numbers, or Excalidraw element ids.
+- CO-3 Anonymous public-link visitors never see or post comments, and enabling a public link disables comments on that artifact while public.
+- CO-4 Agent review loop (Phase 2): agents read comments (`curio_comments_list`) and reply (`curio_comment_add`), attributed as `agent via <user>`. Threads activated via "Send to agent" or `@agent` emit MCP resource update notifications (`notifications/resources/updated`) and enforce a hard server-side cap of 60 agent replies per artifact per hour to prevent runaway loops.
+
+### 4.14 Exports and downloads
+
+- EX-1 Phase 1: raw source download (or `.zip` for multi-file bundles), Markdown/HTML/CSV/JSON direct export, and print-to-PDF stylesheet from the browser.
+- EX-2 Phase 2: sandboxed export worker (no network, CPU/memory/wall-clock caps) generating PDF (headless Chromium), DOCX (from Markdown), PPTX (from Markdown slides), XLSX (from CSV with formula-injection neutralization for leading `=`, `+`, `-`, `@`), PNG (from Excalidraw/SVG; documents rasterize at a 1280x800 viewport and SVG at its native size, capped at 1600 px wide), and full per-artifact/bulk user zip archives with fixed safe paths.
+- EX-3 All exports are audited. Public-link visitors may download only when the artifact declares `downloads`.
+
+### 4.15 Policy, administration, and audit
+
+- AD-1 Policy switches (set via env, overridable in operator UI): `POLICY_PUBLIC_LINKS` (default `false`), `POLICY_EMAIL_DOMAINS` (default empty = any), `POLICY_AGENT_SHARE_CONFIRMATION` (`all` | `external` | `off`, default `all`), `POLICY_EDITORS_CAN_INVITE` (default `true`), `CDN_ALLOWLIST` (default empty), capability toggles (`CAP_DOWNLOADS=true`, `CAP_STORAGE=false`, `CAP_AI_COMPLETE=false`, `CAP_CONNECTORS=false`), size and rate caps.
+- AD-2 Tightening a policy reconciles existing state (disables public links, expires disallowed pending invites, disables disallowed capabilities) with audit entries and owner notifications.
+- AD-3 Append-only hash-chained audit log: every row carries `prev_hash = SHA-256(previous_row)`. On Postgres, the application role holds `INSERT` and `SELECT` only on `audit_log`. Logs store metadata only (never artifact bodies, tokens, magic links, storage values, or prompts). Exportable as JSONL with daily chain-head verification.
+- AD-4 Operator tools: ownership transfer, user offboarding (revoke sessions/tokens, transfer or soft-delete artifacts, expire invites), artifact takedown and un-delete (restore inside the purge grace window), and `/healthz` + `/readyz` + optional Prometheus `/metrics`. `/metrics` is served only to loopback socket peers or authenticated operators (session cookie, or a token with the `admin` scope); everyone else receives `404`.
+
+### 4.16 Human confirmation of agent actions
+
+- HL-1 Destructive MCP tools carry `destructiveHint: true` and ship copy-paste host rule blocks (section 5.3).
+- HL-2 Server-side confirmation (host-independent): an agent call that triggers a policy-gated share (`all` or `external`), enables a public link, deletes an artifact with other grantees, or adds a privileged capability to a shared artifact does not execute immediately. It creates a `pending_action` (24-hour TTL), returns a confirmation URL and code to the agent, and notifies the acting user via web UI, email, or MCP elicitation (Phase 2).
+- HL-3 Agent share lock: owners can force confirmation on every agent-initiated share for a specific artifact regardless of global policy.
+- HL-4 Confirmation requests are rate-limited per credential and per artifact to prevent notification spam.
+
+## 5. MCP tool specification and client setup guides
+
+### 5.1 Tool contract
+
+| Tool | Phase | Parameters | Returns | Scope | Annotations |
+|---|---|---|---|---|---|
+| `curio_create` | 1 | `title`, `type`, `content?`, `files?`, `language?`, `capabilities?`, `storage_mode?`, `description?`, `icon?`, `change_note?` | `slug`, `url`, `version: 1`, `capabilities`, `resource_uri` | `curio:write` | `destructiveHint: false` |
+| `curio_update` | 1 | `artifact`, `content?`, `files?`, `title?`, `capabilities?`, `parent_version?`, `change_note?` | `slug`, `url`, `version`, `capabilities` (or 409 + diff) | `curio:write` | `destructiveHint: false` |
+| `curio_patch` | 1 | `artifact`, `patches[]` (`file?`, `search`, `replace`), `parent_version`, `change_note?` | `slug`, `url`, `version`, `applied_hunks` (or 409 + diff) | `curio:write` | `destructiveHint: false` |
+| `curio_get` | 1 | `artifact`, `version?`, `include_content?`, `include_comments?`, `include_pending?` | metadata, content/files, optional comments/pending | `curio:read` | `readOnlyHint: true` |
+| `curio_diff` | 1 | `artifact`, `from_version`, `to_version?` (default current) | unified diff per file + version metadata | `curio:read` | `readOnlyHint: true` |
+| `curio_list` | 1 | `scope` (`mine`, `shared`, `public`, `session`, `folder`, `templates`), `query?`, `type?`, `category?`, `limit?`, `cursor?` | paginated artifact summaries | `curio:read` | `readOnlyHint: true` |
+| `curio_versions` | 1 | `artifact` | list of versions (number, author, client, session, time, note, sha256) | `curio:read` | `readOnlyHint: true` |
+| `curio_delete` | 1 | `artifact` | deleted confirmation or pending confirmation URL | `curio:delete` | `destructiveHint: true` |
+| `curio_share` | 1 | `artifact`, `emails[]`, `groups[]?`, `role` (`viewer`, `contributor`, `editor`, `co_owner`), `expires_in_hours?` (1-8760) or `expires_at?` | per-principal status (`invited`, `updated`, `pending_confirmation`, `blocked`) + `expires_at` | `curio:share` | `destructiveHint: true` |
+| `curio_revoke` | 1 | `artifact`, `emails[]` | per-email revocation status | `curio:share` | `destructiveHint: true` |
+| `curio_sharing` | 1 | `artifact` | current grants, public link state, share lock | `curio:read` | `readOnlyHint: true` |
+| `curio_whoami` | 1 | none | user email, token label/scopes, server URL, enabled capabilities, vendored libs | `curio:read` | `readOnlyHint: true` |
+| `curio_comments_list` | 2 | `artifact`, `resolved?`, `anchor?` | comment threads with anchors | `curio:read` | `readOnlyHint: true` |
+| `curio_comment_add` | 2 | `artifact`, `body`, `anchor?`, `parent_id?` | created comment | `curio:comment` | `destructiveHint: false` |
+| `curio_restore` | 2 | `artifact`, `version` | new version equal to target | `curio:write` | `destructiveHint: true` |
+| `curio_fork` | 2 | `artifact`, `title?` | new artifact summary | `curio:write` | `destructiveHint: true` |
+| `curio_storage_read` | 2 | `artifact`, `namespace?`, `prefix?`, `limit?` | fenced untrusted KV records | `curio:read` | `readOnlyHint: true` |
+| `curio_storage_write` | 2 | `artifact`, `namespace?`, `op` (`set` \| `delete`), `key`, `value?`, `if_updated_at?` | updated key metadata + `updated_at` | `curio:storage_write` | `destructiveHint: true` |
+| `curio_export` | 2 | `artifact`, `format`, `version?` | download URL or inline text (PNG rasterizes documents at a 1280x800 viewport and SVG at its native size) | `curio:export` | `readOnlyHint: true` |
+| `curio_propose` | 4 | `artifact`, `base_version?`, `title?`, `summary?`, `content?`/`files?` or `patches[]` | `status: "proposal_created"` with `proposal_id`, `proposal_url`, `base_version` | `curio:write` | `destructiveHint: false` |
+| `curio_proposals_list` | 4 | `artifact`, `status?` (`open`, `merged`, `rejected`, `superseded`, `all`), `limit?`, `offset?` | proposals with bounded diffs and stale flags, plus exact `total` and `has_more`; fenced as `<untrusted_edit_proposals>` | `curio:read` | `readOnlyHint: true` |
+| `curio_proposal_merge` | 4 | `artifact`, `proposal_id`, `force?` | `status: "merged"` with the new version (or `409 version_conflict` with the base-to-current diff) | `curio:write` | `destructiveHint: true` |
+| `curio_proposal_reject` | 4 | `artifact`, `proposal_id`, `reason?` | `status: "rejected"` (or `409 proposal_not_open`) | `curio:write` | `destructiveHint: true` |
+| `curio_set_governance` | — | `artifact`, `public?`, `agent_share_lock?`, `forking_disabled?`, `max_versions?`, `truncate?` (no `agent_proposal_lock`) | updated governance flags, or a pending `HL-2` confirmation for `public: true` | `curio:share` | `destructiveHint: true` |
+
+All tools set `openWorldHint: false`. Any tool whose scope is missing from the token is omitted from `tools/list`.
+
+### 5.2 Patch example (`curio_patch`)
+
+```json
+{
+  "artifact": "quiet-harbor-4f2a",
+  "parent_version": 3,
+  "change_note": "Add eu-west region to deploy failure chart",
+  "patches": [
+    {
+      "file": "data.json",
+      "search": "  { \"region\": \"us-east\", \"failures\": 14 }\n]",
+      "replace": "  { \"region\": \"us-east\", \"failures\": 14 },\n  { \"region\": \"eu-west\", \"failures\": 6 }\n]"
+    }
+  ]
+}
+```
+
+If `parent_version` is stale, the server returns HTTP 409 / MCP tool error containing `current_version` and the unified diff from version 3 to current so the agent can rebase immediately.
+
+### 5.3 Client setup and permission guides
+
+Every client works with either the remote Streamable HTTP endpoint (`/mcp`) or the stdio connector (`npx -y curio-mcp`).
+
+Claude Code (`.mcp.json` or `claude mcp add`):
+
+```json
+{
+  "mcpServers": {
+    "curio": {
+      "command": "npx",
+      "args": ["-y", "curio-mcp"],
+      "env": {
+        "CURIO_URL": "https://curio.example.com",
+        "CURIO_TOKEN": "${CURIO_TOKEN}"
+      }
+    }
+  }
+}
+```
+
+Recommended Claude Code `.claude/settings.json` permission rules:
+
+```json
+{
+  "permissions": {
+    "allow": ["mcp__curio__curio_get", "mcp__curio__curio_diff", "mcp__curio__curio_list", "mcp__curio__curio_versions", "mcp__curio__curio_whoami"],
+    "ask": ["mcp__curio__curio_share", "mcp__curio__curio_revoke", "mcp__curio__curio_delete"]
+  }
+}
+```
+
+pi (Streamable HTTP or stdio):
+
+```bash
+# Streamable HTTP (no local wrapper needed)
+pi mcp add curio \
+  --url https://curio.example.com/mcp \
+  --bearer-token-env-var CURIO_TOKEN
+
+# Or stdio connector
+pi mcp add curio \
+  --env CURIO_URL=https://curio.example.com \
+  --env CURIO_TOKEN=$CURIO_TOKEN \
+  -- npx -y curio-mcp
+```
+
+opencode (`opencode.jsonc`):
+
+```jsonc
+{
+  "mcp": {
+    "servers": {
+      "curio": {
+        "type": "local",
+        "command": ["npx", "-y", "curio-mcp"],
+        "environment": {
+          "CURIO_URL": "https://curio.example.com",
+          "CURIO_TOKEN": "{env:CURIO_TOKEN}"
+        }
+      }
+    }
+  }
+}
+```
+
+Codex (`~/.codex/config.toml`):
+
+```toml
+[mcp_servers.curio]
+command = "npx"
+args = ["-y", "curio-mcp"]
+env_vars = ["CURIO_URL", "CURIO_TOKEN"]
+```
+
+Web and desktop MCP hosts (Cursor, Windsurf, Goose, open web UIs): connect directly to `https://curio.example.com/mcp` with `Authorization: Bearer <CURIO_TOKEN>` (or OAuth 2.1 discovery in Phase 2).
+
+## 6. Architecture, deployment, and operator guides
+
+### 6.1 System components
+
+```
+MCP clients (Claude Code, pi, opencode, Codex, IDEs, Web UIs)
+    |  stdio (curio-mcp)            Streamable HTTP (/mcp)
+    v                                             |
+curio-mcp -------------------> App container (single OCI image)
+                                   /     |        |          \
+                            Web UI +   /mcp     SSE / WS    Render origin
+                            REST API  endpoint  live sync   (/vendor/* + sandbox)
+                               |                   |             |
+                               +---------+---------+             | (MessageChannel)
+                                         |                       v
+                              SQLite (local/single) or     Parent frame bridge
+                              Postgres 16 (team)          (downloads, storage, AI)
+                                         |
+                              Export worker (Phase 2, no-net sandbox)
+```
+
+- One stateless TypeScript/Node application container (Hono) serves the web UI (React + Vite + Tailwind + Radix), REST API (`/api/v1/*`), MCP endpoint (`/mcp`), SSE live updates (Phase 1) / Yjs WebSocket rooms (Phase 2), and the `RENDER_ORIGIN` host (routed by `Host` header in the reverse proxy). React JSX/TSX artifacts are transpiled server-side on publish with `esbuild`.
+- Database layer uses Drizzle ORM with portable SQLite and Postgres 16 dialects and standard JSON text columns so both backends share the same logical schema and migrations.
+- Monorepo layout (`pnpm` workspaces): `apps/server` (Hono API, MCP server, render origin), `apps/web` (React + Vite + Tailwind + Radix + TipTap SPA), `packages/curio-mcp` (stdio connector + Phase 2 CLI), and `packages/shared` (schemas, types, patch engine, validation).
+- Real-time pub/sub uses an in-memory broker by default, behind a clean interface swappable for Redis or Postgres `LISTEN/NOTIFY` if scaled horizontally.
+
+### 6.2 Deployment guide (three modes)
+
+1. Local / evaluation (zero SMTP, 60 seconds):
+
+```bash
+docker run --rm -p 3000:3000 \
+  -e BASE_URL=http://localhost:3000 \
+  -e AUTH_MODE=local \
+  -e SQLITE_PATH=/data/curio.db \
+  -v curio-data:/data \
+  ghcr.io/your-org/curio:latest
+```
+
+   Magic links print to stdout, and HTML artifacts render safely via `srcdoc` sandboxed iframes with vendored libraries.
+
+2. Single-node self-host (SQLite + SMTP + separate render domain):
+   One container behind Caddy/Traefik/Nginx terminating TLS for `curio.example.com` (`BASE_URL`) and `render.curio.example.com` (`RENDER_ORIGIN`), both proxying to port 3000.
+
+3. Team production (Docker Compose + Postgres 16 + OIDC/SMTP):
+   App container + `postgres:16` + persistent asset volume + TLS proxy with WebSocket upgrade support. Dev compose profile adds `axllent/mailpit` for local email testing.
+
+### 6.3 Configuration reference
+
+| Variable | Purpose | Default |
+|---|---|---|
+| `BASE_URL` | External app origin used in links and emails | required |
+| `RENDER_ORIGIN` | Separate origin serving sandboxed artifacts and `/vendor/*` | unset (uses `srcdoc` fallback) |
+| `DATABASE_URL` / `SQLITE_PATH` | Postgres connection string or SQLite file path | required (one of) |
+| `SESSION_SECRET` | Cookie signing secret (32+ bytes) | required |
+| `AUTH_MODE` | `magic_link`, `oidc`, `hybrid` (both), or `local` | `magic_link` |
+| `OIDC_ISSUER` / `OIDC_CLIENT_ID` / `OIDC_CLIENT_SECRET` | Optional OIDC provider settings | unset |
+| `SMTP_HOST/PORT/USER/PASSWORD/FROM/FROM_NAME/TLS` | Outbound mail for magic links and alerts | required unless `AUTH_MODE=local` |
+| `MAGIC_LINK_TTL_MINUTES` | Magic link lifetime | `15` |
+| `SESSION_TTL_DAYS` | Browser session lifetime | `30` |
+| `POLICY_PUBLIC_LINKS` | Allow per-artifact anonymous public links | `false` |
+| `POLICY_EMAIL_DOMAINS` | Restrict email invites to comma-separated domains | empty (any) |
+| `POLICY_AGENT_SHARE_CONFIRMATION` | `all`, `external`, or `off` | `all` |
+| `POLICY_EDITORS_CAN_INVITE` | Allow editors to add or modify grants | `true` |
+| `CDN_ALLOWLIST` | Additional external origins for render CSP | empty |
+| `CAP_DOWNLOADS` / `CAP_STORAGE` / `CAP_AI_COMPLETE` / `CAP_CONNECTORS` | Capability toggles | `downloads=true`, others `false` |
+| `MAX_CONTENT_BYTES` / `MAX_RENDERED_BYTES` / `MAX_ASSET_BYTES` | Payload limits | `10 MiB` / `16 MiB` / `20 MiB` |
+| `MAX_STORAGE_BYTES` / `MAX_DOWNLOAD_BYTES` | Bridge storage and download caps | `5 MiB` / `25 MiB` |
+| `OPERATOR_EMAILS` | Accounts allowed into operator routes and `/metrics` | empty |
+| `LOCAL_TEST_USER_EMAIL` | Non-operator account for probes against `AUTH_MODE=local` (must not be in `OPERATOR_EMAILS`) | `tester@localhost` |
+| `MODEL_BASE_URL` / `MODEL_API_KEY` / `MODEL_MODEL` / `USER_DAILY_TOKENS` | Phase 3 OpenAI-compatible proxy settings | unset / `200000` |
+
+### 6.4 Portable data model (SQLite and Postgres)
+
+```sql
+users(id, email UNIQUE, display_name, created_at, last_seen_at, is_operator)
+user_aliases(user_id, email UNIQUE, verified_at)
+sessions(id, user_id, token_hash, created_at, last_seen_at, expires_at, revoked_at, user_agent, ip)
+magic_links(id, email, purpose, artifact_id, role, token_hash, expires_at, used_at, created_by, created_at)
+api_tokens(id, user_id, kind, name, prefix, token_hash, scopes_json, artifact_scope_json, created_at, last_used_at, expires_at, revoked_at)
+pending_actions(id, kind, artifact_id, payload_json, requested_by, token_id, expires_at, resolved_at, resolved_by, resolution)
+
+artifacts(id, slug UNIQUE, owner_id, type, title, icon, description, capabilities_json, storage_mode, public, agent_share_lock, session_id, forked_from, current_version, created_at, updated_at, deleted_at, purge_after)
+artifact_versions(id, artifact_id, version, title, type, content, files_json, content_sha256, byte_size, capabilities_json, change_note, created_by, created_via, session_id, created_at, UNIQUE(artifact_id, version))
+collab_state(artifact_id PRIMARY KEY, yjs_state_blob, updated_at)   -- Phase 2
+
+comments(id, artifact_id, anchor_kind, anchor_json, version, author_id, author_via, parent_id, body, created_at, resolved_at)
+pending_edit_requests(id, artifact_id, anchor_json, excerpt, instruction, created_by, status, created_at, resolved_version) -- Phase 2
+artifact_storage(artifact_id, namespace, owner_id, key, value_json, updated_at, UNIQUE(artifact_id, namespace, owner_id, key)) -- Phase 2
+artifact_assets(id, artifact_id, sha256, mime, bytes, filename, scan_state, created_by, created_at) -- Phase 2
+
+grants(id, artifact_id, folder_id, principal_kind, principal, role, status, invited_by, invited_at, accepted_at, expires_at)
+folders(id, name, parent_id, owner_id, created_at) -- Phase 2
+audit_log(id, ts, actor_type, actor_id, action, artifact_id, target_email, ip, user_agent, session_id, details_json, prev_hash)
+settings(key PRIMARY KEY, value_json, updated_by, updated_at)
+```
+
+## 7. Security model and hardening guide
+
+| Threat | Mitigation | Reference |
+|---|---|---|
+| Malicious HTML/JS artifact (XSS, cookie theft, egress) | Separate `RENDER_ORIGIN`, `sandbox="allow-scripts"` (no `allow-same-origin`), `default-src 'none'`, vendored local libs, no cookies on render origin | RD-2 to RD-4 |
+| Direct top-level navigation to `/render` on single-host fallback | Never serve executable `text/html` on `BASE_URL`; use `srcdoc` iframe in fallback mode and `Content-Disposition: attachment` on raw download routes | RD-2 |
+| Spoofed `postMessage` on opaque `"null"` sandbox origin | Transfer a dedicated `MessageChannel` port to `iframe.contentWindow` on load; validate schemas and capabilities on every bridge call | RD-6 |
+| Email scanner burning single-use magic links / GET CSRF | `GET /auth/verify` renders a form only; `POST /auth/verify` atomically redeems the token | AUTH-2 |
+| Prompt injection driving external share or delete (lethal trifecta) | `share`/`delete` scopes opt-in and hidden from `tools/list` when absent; `destructiveHint: true`; server-side `HL-2` confirmation | AI-3, AI-4, HL-2 |
+| Prompt injection via shared storage or comments | `curio_storage_read` and comments returned to agents wrapped in untrusted-content delimiters | ST-6 |
+| Stolen magic link or link pileup | 15-minute TTL, CSPRNG 32 bytes, SHA-256 at rest, single use, newest link invalidates older ones, rate limits | AUTH-1, AUTH-4 |
+| Stolen API or refresh token | SHA-256 hashed at rest, prefix + label tracking, optional expiry, 15-min OAuth access tokens with rotating refresh family revocation | AI-3 |
+| WebSocket CSRF / grant revocation lag (Phase 2) | Strict `Origin` check on upgrade, session cookie auth (no query tokens), 60 s max grant cache, per-batch re-check, 1 s disconnect on revoke | ED-2, AC-6 |
+| Asset polyglots and malicious SVGs | MIME sniffing, image re-encoding, server-side SVG sanitization, scan-state gating before sharing | CM-7, RD-1 |
+| Export worker SSRF or formula injection (Phase 2) | No-network sandboxed worker with CPU/memory caps; prefix/quote CSV/XLSX cells starting with `=`, `+`, `-`, `@`; fixed zip paths | EX-2 |
+| Audit tampering | Hash-chained `prev_hash`, `INSERT`/`SELECT`-only Postgres role on `audit_log`, JSONL chain-head export | AD-3 |
+| Account or artifact enumeration | Uniform sign-in/error pages, no existence signals, no content in emails | AC-8, EM-3 |
+
+Container hardening: non-root user, read-only root filesystem (writable `/data` only), dropped Linux capabilities, parameterized SQL queries everywhere, dependency scanning and SBOM/cosign in CI, and `/.well-known/security.txt`.
+
+## 8. Non-functional requirements and success metrics
+
+### 8.1 Non-functional requirements
+
+- API and render latency: p95 API latency under 200 ms (excluding SMTP); page first paint under 1 s for payloads under 1 MB; auth and scope checks under 5 ms.
+- Collaboration (Phase 2): WebSocket op round trip under 150 ms in-region; 25 concurrent editors per room at 20 ops/s without queueing over 200 ms.
+- Exports (Phase 2): 20-page Markdown to PDF under 5 s p95; 5,000-row CSV to XLSX under 4 s.
+- Capacity: 100k artifacts, 500k versions, and 100 GB assets on Postgres with no schema changes.
+- Compatibility: verified in CI against current Claude Code, pi, opencode, and Codex; Node 18+ for `curio-mcp`; current and previous major versions of Chrome, Safari, Firefox, and Edge.
+- Privacy: zero third-party network calls at runtime by default; no telemetry; no artifact bodies, tokens, or prompts in logs.
+- Observability: structured JSON logs, `/healthz`, `/readyz`, and optional Prometheus `/metrics`.
+
+### 8.2 Success metrics
+
+- Setup: clone or `docker run` to first published artifact via MCP in under 5 minutes in local mode, under 15 minutes in team mode.
+- Multi-agent adoption: at least 30% of active teams publish or iterate on artifacts from two or more different MCP hosts within 30 days.
+- Collaboration: at least 40% of artifacts receive a grant within a week; median invite-to-view under 15 minutes; at least 30% of Markdown/CSV artifacts receive a direct human edit.
+- Token efficiency: `curio_patch` accounts for over 60% of version 2+ agent updates on pages over 100 lines.
+- Security: zero unauthorized content reads in audit review; 100% of external agent shares gated by `HL-2` when enabled.
+
+## 9. Phased implementation plan
+
+### Phase 1: Portable core and multi-agent collaboration (6 to 8 weeks)
+
+Goal: ship a secure, self-hostable v1 that any team can use immediately across Claude Code, pi, opencode, Codex, and web browsers.
+
+- Weeks 1 to 2 (Foundation and auth): repo scaffold, portable SQLite/Postgres data layer and migrations, pluggable auth (`local`, POST-redeemed `magic_link`, optional `oidc`), session management, hash-chained audit log, Docker + Mailpit dev setup.
+- Weeks 3 to 4 (Content, sandbox, and vendored libs): artifact CRUD, multi-file bundles, `curio_patch` + `curio_diff` + optimistic locking, `RENDER_ORIGIN` + `srcdoc` safe fallback, CSP, vendored library bundle + import map, `MessageChannel` bridge with `downloads` capability, SSE live updates.
+- Weeks 5 to 6 (MCP server and security): Streamable HTTP `/mcp` + `curio-mcp` stdio connector, all 12 Phase 1 tools, MCP resources (`curio://{slug}`), scoped tokens hiding unauthorized tools, tool annotations, `HL-2` server-side confirmations, `SKILL.md` and host rule docs.
+- Weeks 7 to 8 (Web UI, direct editing, and polish): gallery with session scope, artifact viewer with "Copy error" and "Continue in any agent" handoff, Markdown WYSIWYG editor and CSV grid saving new versions, version history + side-by-side diff, 3-role Share dialog, artifact-level comments, PWA manifest, CI verification across all four target agents.
+
+Phase 1 exit criteria: local mode runs in under 5 minutes; all four target agents pass an end-to-end create/patch/diff/share test suite; security checklist (sandbox isolation, POST magic link, `MessageChannel`, `HL-2` confirmation) verified by automated tests.
+
+### Phase 2: Real-time co-editing, stateful apps, and agent review loops (6 to 8 weeks)
+
+- Real-time co-editing: Yjs WebSocket rooms with presence and periodic snapshots for Markdown docs, Marp/Reveal slide decks (with present mode), and Excalidraw boards.
+- Stateful storage: `storage` capability (`shared` and `personal` KV namespaces, 5 MiB default cap) over the `MessageChannel` bridge, quotas, signed-in enforcement, fenced `curio_storage_read`, and opt-in `curio_storage_write`.
+- Anchored comments and agent loop: anchored threads, selection-bound pending edit request queue, MCP resource subscriptions (`notifications/resources/updated`), and rate-capped (60/hr) agent auto-reply.
+- Auth and ergonomics: `curio login` (PKCE + device flow) plus human CLI subcommands (`curio list`, `get`, `share`) in `curio-mcp`, remote MCP OAuth 2.1 discovery, MCP elicitation for inline `HL-2` confirmations, `curio_restore`, `curio_fork`, folders/starring/tags, uploaded image assets with re-encoding/scanning, and the no-network export worker (PDF, DOCX, PPTX, XLSX, PNG, bulk zip).
+
+### Phase 3: Extensibility and enterprise (demand-driven)
+
+- External identity & gateway auth plugin system (`AUTH-6`): `CurioIdentityPlugin` interface with built-in `tailscale` (`WhoIs` / `tailscale serve`) and `gateway-assertion` (Aperture / JWKS JWT / tagged gateway peer) adapters, external ESM plugin loader, dual MCP auth (`curio_token` + gateway), and zero-SMTP grant auto-activation.
+- Provider-agnostic `ai.complete` bridge (OpenAI-compatible / BYOK, per-viewer token budgets).
+- View-time MCP `connectors` bridge with publish-time verification and per-action viewer consent.
+- Local and SCIM groups, time-based retention automation with legal hold, embeddable public artifacts (`frame-ancestors` allowlist), S3 asset offload, Helm chart, and publish-time secret scanning.
+
+## 10. Resolved decisions
+
+1. Markdown WYSIWYG library: **TipTap** (ProseMirror ecosystem with mature Yjs bindings for Phase 2 co-editing).
+2. React JSX transpilation path: **Server-side on publish** so the browser only executes plain JS and syntax errors are caught immediately during the agent tool call.
+3. Patch format preference: **Search-and-replace blocks only** in `curio_patch` for higher first-try LLM accuracy and a simpler parser/error surface.
+4. Default storage cap: **5 MiB per namespace** (`MAX_STORAGE_BYTES`) as a safer default for self-hosted SQLite/Postgres installs.
+5. Agent write access to storage: **Include opt-in `curio_storage_write` in Phase 2** (scope `curio:storage_write`, `destructiveHint: true`, enforcing ST-4 role checks and audit logging) alongside `curio_storage_read`.
+6. Human CLI: **Include `curio list`, `curio get`, and `curio share` subcommands** in `curio-mcp` in Phase 2 alongside `curio login` for scriptable terminal workflows outside an agent.
+7. Backend runtime & framework: **TypeScript + Node + Hono**, with `esbuild` for server-side JSX/TSX transpilation on publish.
+8. Database layer: **Drizzle ORM** supporting both SQLite and Postgres 16.
+9. Frontend stack: **React + Vite + Tailwind CSS + Radix primitives** (with TipTap for Markdown editing).
+10. Repository layout: **`pnpm` monorepo** (`apps/server`, `apps/web`, `packages/curio-mcp`, `packages/shared`).
+
+## 11. Sources
+
+- Claude Help Center: "What are artifacts and how do I use them?" (`support.claude.com/en/articles/17153992`), "Share artifacts" (`9547008`), "Artifacts admin guide for Team and Enterprise plans" (`16994751`), "Install an artifact as an app" (`18516354`), "Use artifacts with a keyboard or screen reader" (`17457950`).
+- Claude Code docs: "Share session output as artifacts" (`code.claude.com/docs/en/artifacts`), "Choose a permission mode", "Configure permissions".
+- Anthropic product posts: `claude.com/features/artifacts`, `claude.com/resources/articles/claude-powered-artifacts`, `claude.com/resources/articles/artifacts-in-claude-code`, `anthropics/skills` (`web-artifacts-builder`).
+- Community analysis: Reid Barber ("Reverse engineering Claude Artifacts", June 2024), Simon Willison ("Claude: You can now publish, share, and remix artifacts", July 2024; "How Anthropic built Artifacts", August 2024; lethal trifecta framing).
+- Protocols and hosts: MCP Specification (2025-06-18 Authorization and Elicitation, Tool Annotations blog March 2026), RFC 7636 (PKCE), RFC 8628 (Device Flow), RFC 9728 / RFC 8414, pi (`docs/mcp.md`), opencode (`opencode.ai/docs/mcp-servers`), Codex (`codex mcp add`).

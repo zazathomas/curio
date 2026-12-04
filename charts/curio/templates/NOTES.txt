@@ -1,0 +1,22 @@
+Curio is installed as {{ include "curio.fullname" . }}.
+
+  Base URL:      {{ .Values.urls.base }}
+  Render origin: {{ default "(srcdoc fallback: single hostname)" (include "curio.renderOrigin" .) }}
+
+Next steps
+  1. Confirm the Secret "{{ include "curio.secretName" . }}" holds SESSION_SECRET (32+ bytes)
+     and, for the postgres driver, DATABASE_URL.
+  2. Point DNS + TLS at the ingress hosts and verify:
+       curl -fsS {{ .Values.urls.base }}/healthz
+       curl -fsS {{ .Values.urls.base }}/readyz
+  3. Sign in, create an operator account (OPERATOR_EMAILS={{ .Values.urls.operatorEmails }}),
+     then mint an agent token in Settings for MCP hosts.
+{{- if .Values.exportWorker.enabled }}
+  4. Exports run in "{{ include "curio.fullname" . }}-export-worker", which has a deny-all
+     NetworkPolicy (no ingress, no egress). Keep it that way.
+{{- end }}
+{{- if .Values.config.authPlugin }}
+  5. AUTH_PLUGIN={{ .Values.config.authPlugin }} is enabled: run requests through the
+     gateway/tailnet so the plugin can verify identity. Tailscale serve-header mode refuses
+     to start on a non-loopback bind by design.
+{{- end }}

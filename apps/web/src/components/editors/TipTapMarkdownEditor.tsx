@@ -1,0 +1,207 @@
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { EditorContent, useEditor } from '@tiptap/react';
+import StarterKit from '@tiptap/starter-kit';
+import Image from '@tiptap/extension-image';
+import { Markdown } from '@tiptap/markdown';
+import { api, ApiError, type CommentAnchorView } from '../../lib/api';
+import { CalloutDecorations } from '../../lib/callouts';
+import { deriveAnchor } from '../../lib/anchors';
+import { SlashCommandMenu, useSlashCommands } from './SlashCommandMenu';
+import { SelectionToolbar } from './SelectionToolbar';
+
+export interface TipTapMarkdownEditorProps {
+  content: string;
+  onChange: (next: string) => void;
+  readOnly?: boolean;
+  /** When set, images can be uploaded into this artifact (CM-7). */
+  slug?: string | undefined;
+}
+
+/**
+ * Markdown WYSIWYG editor (ED-1, WEB-3).
+ *
+ * TipTap/ProseMirror with the Markdown extension round-trips to clean CommonMark/GFM, and
+ * the same extension set is CRDT-ready for Phase 2 co-editing.
+ */
+export function TipTapMarkdownEditor({ content, onChange, readOnly = false, slug }: TipTapMarkdownEditorProps) {
+  const [mode, setMode] = useState<'wysiwyg' | 'source'>('wysiwyg');
+  const [uploadNotice, setUploadNotice] = useState<string | null>(null);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const editor = useEditor({
+    extensions: [
+      StarterKit,
+      Image.configure({ inline: false, allowBase64: false }),
+      Markdown,
+      // M26: `> [!NOTE]` callouts render inline while editing.
+      CalloutDecorations,
+    ],
+    content,
+    contentType: 'markdown',
+    editable: !readOnly,
+    editorProps: {
+      attributes: {
+        class:
+          'prose prose-slate max-w-none min-h-[320px] p-6 outline-none [&_pre]:bg-[var(--color-code-bg)] [&_pre]:p-3 [&_pre]:text-sm [&_pre]:text-[var(--color-code-ink)] [&_h1]:text-2xl [&_h1]:font-semibold [&_h2]:text-xl [&_h2]:font-semibold [&_h3]:text-lg [&_h3]:font-semibold',
+        'aria-label': 'Markdown editor',
+        role: 'textbox',
+        'aria-multiline': 'true',
+      },
+    },
+    onUpdate: ({ editor: instance }) => {
+      onChange(instance.getMarkdown());
+    },
+  });
+
+  const openImagePicker = useCallback(() => fileInputRef.current?.click(), []);
+  const slash = useSlashCommands(editor, openImagePicker);
+
+  // M26: `/` menu keys are consumed before ProseMirror handles Enter/arrows.
+  useEffect(() => {
+    if (!editor) return;
+    const dom = editor.view.dom;
+    const onKeyDown = (event: KeyboardEvent): void => {
+      if (slash.onKeyDown(event)) event.stopPropagation();
+    };
+    dom.addEventListener('keydown', onKeyDown);
+    return () => dom.removeEventListener('keydown', onKeyDown);
+  }, [editor, slash]);
+
+  const getAnchor = useCallback((): CommentAnchorView | null => {
+    if (!editor) return null;
+    return deriveAnchor(editor.view.dom as HTMLElement, { type: 'text/markdown' });
+  }, [editor]);
+
+  // Reload content when the version changes (skip while the user is typing).
+  useEffect(() => {
+    if (!editor) return;
+    const current = editor.getMarkdown().trim();
+    if (content.trim() !== current) {
+      editor.commands.setContent(content, { contentType: 'markdown' });
+    }
+  }, [content, editor]);
+
+  if (!editor) {
+    return <div className="border border-[var(--color-line)] bg-[var(--color-surface)] p-6 text-sm">Loading editor…</div>;
+  }
+
+
+  const button = (label: string, action: () => void, active = false): React.ReactElement => (
+    <button
+      type="button"
+      onClick={action}
+      disabled={readOnly}
+      aria-pressed={active}
+      className={`px-2 py-1 text-sm ${active ? 'bg-[var(--color-ink)] text-[var(--color-ink-inverted)]' : 'border border-[var(--color-line)]'} disabled:opacity-50`}
+    >
+      {label}
+    </button>
+  );
+
+  return (
+    <div className="border border-[var(--color-line)] bg-[var(--color-surface)]">
+      <div className="flex flex-wrap items-center gap-1 border-b border-[var(--color-line)] p-2" data-print-hide>
+        {mode === 'wysiwyg' ? (
+          <>
+            {button('B', () => editor.chain().focus().toggleBold().run(), editor.isActive('bold'))}
+            {button('I', () => editor.chain().focus().toggleItalic().run(), editor.isActive('italic'))}
+            {button('H2', () => editor.chain().focus().toggleHeading({ level: 2 }).run(), editor.isActive('heading', { level: 2 }))}
+            {button('•', () => editor.chain().focus().toggleBulletList().run(), editor.isActive('bulletList'))}
+            {button('1.', () => editor.chain().focus().toggleOrderedList().run(), editor.isActive('orderedList'))}
+            {button('“', () => editor.chain().focus().toggleBlockquote().run(), editor.isActive('blockquote'))}
+            {button('</>', () => editor.chain().focus().toggleCodeBlock().run(), editor.isActive('codeBlock'))}
+            {button('↶', () => editor.chain().focus().undo().run())}
+            {button('↷', () => editor.chain().focus().redo().run())}
+          </>
+        ) : null}
+        {slug && !readOnly ? (
+          <label className="border border-[var(--color-line)] px-2 py-1 text-xs">
+            Insert image
+            <input
+              type="file"
+              accept="image/png,image/jpeg,image/webp,image/gif,image/svg+xml"
+              className="sr-only"
+              onChange={(event) => {
+                const file = event.target.files?.[0];
+                event.target.value = '';
+                if (!file) return;
+                void (async () => {
+                  try {
+                    const { asset } = await api.uploadAsset(slug, file);
+                    editor.chain().focus().setImage({ src: asset.url, alt: asset.filename }).run();
+                    onChange(editor.getMarkdown());
+                    setUploadNotice(`Inserted ${asset.filename}.`);
+                  } catch (err) {
+                    setUploadNotice(err instanceof ApiError ? err.message : 'Could not upload that image.');
+                  }
+                })();
+              }}
+            />
+          </label>
+        ) : null}
+        {uploadNotice ? <span className="text-xs text-[var(--color-muted)]">{uploadNotice}</span> : null}
+        <fieldset className="ml-auto flex gap-1 border-0 p-0">
+          <legend className="sr-only">Editor mode</legend>
+          <button
+            type="button"
+            onClick={() => setMode('wysiwyg')}
+            aria-pressed={mode === 'wysiwyg'}
+            className={`px-2 py-1 text-xs ${mode === 'wysiwyg' ? 'bg-[var(--color-ink)] text-[var(--color-ink-inverted)]' : 'border border-[var(--color-line)]'}`}
+          >
+            WYSIWYG
+          </button>
+          <button
+            type="button"
+            onClick={() => setMode('source')}
+            aria-pressed={mode === 'source'}
+            className={`px-2 py-1 text-xs ${mode === 'source' ? 'bg-[var(--color-ink)] text-[var(--color-ink-inverted)]' : 'border border-[var(--color-line)]'}`}
+          >
+            Markdown
+          </button>
+        </fieldset>
+      </div>
+
+      {mode === 'wysiwyg' ? (
+        <EditorContent editor={editor} />
+      ) : (
+        <textarea
+          aria-label="Markdown source"
+          className="min-h-[320px] w-full resize-y  bg-[var(--color-code-bg)] p-4 font-mono text-xs text-[var(--color-code-ink)] outline-none"
+          value={editor.getMarkdown()}
+          readOnly={readOnly}
+          onChange={(event) => {
+            editor.commands.setContent(event.target.value, { contentType: 'markdown' });
+            onChange(event.target.value);
+          }}
+        />
+      )}
+      {slug && !readOnly ? (
+        <input
+          ref={fileInputRef}
+          type="file"
+          accept="image/png,image/jpeg,image/webp,image/gif,image/svg+xml"
+          className="sr-only"
+          data-testid="slash-image-input"
+          onChange={(event) => {
+            const file = event.target.files?.[0];
+            event.target.value = '';
+            if (!file) return;
+            void (async () => {
+              try {
+                const { asset } = await api.uploadAsset(slug, file);
+                editor.chain().focus().setImage({ src: asset.url, alt: asset.filename }).run();
+                onChange(editor.getMarkdown());
+                setUploadNotice(`Inserted ${asset.filename}.`);
+              } catch (err) {
+                setUploadNotice(err instanceof ApiError ? err.message : 'Could not upload that image.');
+              }
+            })();
+          }}
+        />
+      ) : null}
+      <SlashCommandMenu state={slash.state} onSelect={slash.select} onHover={slash.setIndex} />
+      {slug && !readOnly ? (
+        <SelectionToolbar slug={slug} editor={editor} getAnchor={getAnchor} />
+      ) : null}
+    </div>
+  );
+}

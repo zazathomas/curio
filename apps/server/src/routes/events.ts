@@ -1,0 +1,245 @@
+/**
+ * SSE live updates per artifact (RD-7). Authorization happens on connect; the stream is
+ * closed as soon as access is revoked or the artifact is deleted (AC-6).
+ */
+
+import { Hono } from 'hono';
+import { streamSSE } from 'hono/streaming';
+import { SCOPE, hasScope } from '@curio/shared';
+import type { AppEnv } from '../context.js';
+import type { Repo } from '../db/repo.js';
+import type { Broker, BrokerEvent } from '../services/broker.js';
+import type { PolicyService } from '../services/policy.js';
+import { assertCan, resolveAccess } from '../services/sharing.js';
+import { ServiceError } from '../services/errors.js';
+
+export interface EventsDeps {
+  repo: Repo;
+  policy: PolicyService;
+  broker: Broker;
+}
+
+export function eventsRoutes(deps: EventsDeps): Hono<AppEnv> {
+  const app = new Hono<AppEnv>();
+
+  app.get('/api/artifacts/:slug/events', async (c) => {
+    const actor = c.get('actor');
+    const policy = await deps.policy.get();
+    let access;
+    try {
+      const slug = c.req.param('slug');
+      if (actor.via === 'agent') {
+        if (!hasScope(actor.scopes, SCOPE.READ)) {
+          throw new ServiceError(
+            403,
+            'missing_scope',
+            `This token lacks the "${SCOPE.READ}" scope required for GET ${c.req.path}.`,
+            { required_scope: SCOPE.READ },
+          );
+        }
+        if (actor.artifactScope && !actor.artifactScope.includes(slug)) {
+          throw new ServiceError(
+            403,
+            'artifact_scope_violation',
+            `This token is scoped to ${actor.artifactScope.join(', ')} and cannot access "${slug}".`,
+            { allowed: actor.artifactScope },
+          );
+        }
+      }
+      if (!actor.userId && !policy.POLICY_PUBLIC_LINKS) {
+        throw new ServiceError(403, 'access_denied', 'You do not have access to this artifact.');
+      }
+      access = await resolveAccess(deps.repo, actor, slug, { policy });
+      assertCan(access, 'read', policy);
+    } catch (error) {
+      if (error instanceof ServiceError) {
+        return c.json({ error: error.code, message: error.message }, error.status as 403);
+      }
+      throw error;
+    }
+
+    const artifactId = access.artifact.id;
+    const userId = actor.userId;
+    const publicLink = access.viaPublicLink;
+    const initialVersion = access.artifact.currentVersion;
+
+    const response = streamSSE(c, async (stream) => {
+      let closed = false;
+      const queue: BrokerEvent[] = [];
+      let wake: (() => void) | null = null;
+      let timer: ReturnType<typeof setTimeout> | null = null;
+      const clearHeartbeat = (): void => {
+        if (timer !== null) {
+          clearTimeout(timer);
+          timer = null;
+        }
+      };
+      const notify = (): void => {
+        const resolver = wake;
+        wake = null;
+        resolver?.();
+      };
+
+      const subscription = deps.broker.subscribe({
+        artifactId,
+        userId,
+        publicLink,
+        deliver: (event) => {
+          if (closed) return;
+          queue.push(event);
+          notify();
+        },
+      });
+
+      const closeStream = (): void => {
+        closed = true;
+        clearHeartbeat();
+        subscription.unsubscribe();
+        notify();
+      };
+
+      stream.onAbort(closeStream);
+      const signal = c.req.raw?.signal;
+      if (signal) {
+        if (signal.aborted) {
+          closeStream();
+        } else {
+          signal.addEventListener('abort', closeStream, { once: true });
+        }
+      }
+
+      const safeWriteSSE = async (
+        message: Parameters<typeof stream.writeSSE>[0],
+      ): Promise<boolean> => {
+        if (closed || stream.aborted || stream.closed) return false;
+        try {
+          await stream.writeSSE(message);
+          return true;
+        } catch {
+          closed = true;
+          return false;
+        }
+      };
+
+      try {
+        const readyOk = await safeWriteSSE({
+          event: 'ready',
+          data: JSON.stringify({ version: initialVersion, artifact: access.artifact.slug }),
+        });
+        if (!readyOk) return;
+
+        while (!closed && !stream.aborted && !stream.closed) {
+          let keepaliveDue = false;
+          if (queue.length === 0) {
+            await new Promise<void>((resolve) => {
+              wake = resolve;
+              timer = setTimeout(() => {
+                timer = null;
+                keepaliveDue = true;
+                notify();
+              }, 25_000);
+              timer.unref?.();
+            });
+            clearHeartbeat();
+          }
+          if (closed || stream.aborted || stream.closed) break;
+
+          const pending = queue.splice(0, queue.length);
+          for (const event of pending) {
+            if (closed || stream.aborted || stream.closed) break;
+            if (event.type === 'keepalive') {
+              if (!(await safeWriteSSE({ event: 'ping', data: '{}' }))) break;
+              continue;
+            }
+            if (event.type === 'access_revoked') {
+              await safeWriteSSE({ event: 'access_revoked', data: '{}' });
+              closed = true;
+              break;
+            }
+            if (event.type === 'artifact_deleted') {
+              await safeWriteSSE({ event: 'artifact_deleted', data: JSON.stringify(event) });
+              closed = true;
+              break;
+            }
+            if (event.type === 'version_updated') {
+              if (!(await safeWriteSSE({ event: 'version_updated', data: JSON.stringify(event) }))) break;
+            }
+            // M24/M25: proposals and reactions refresh the open browser without a reload.
+            if (event.type === 'proposal_created' || event.type === 'proposal_resolved') {
+              if (!(await safeWriteSSE({ event: event.type, data: JSON.stringify(event) }))) break;
+            }
+            if (event.type === 'comment_activity') {
+              if (!(await safeWriteSSE({ event: 'comment_activity', data: JSON.stringify(event) }))) break;
+            }
+            // M28: living dashboard updates for signed-in viewers (metadata only, never values).
+            if (event.type === 'storage_updated' && userId && !publicLink) {
+              const ok = await safeWriteSSE({
+                event: 'storage_updated',
+                data: JSON.stringify({
+                  type: event.type,
+                  namespace: event.namespace,
+                  key: event.key,
+                  updated_at: event.updated_at,
+                }),
+              });
+              if (!ok) break;
+            }
+            if (event.type === 'refresh_status' && userId && !publicLink) {
+              const ok = await safeWriteSSE({
+                event: 'refresh_status',
+                data: JSON.stringify({
+                  type: event.type,
+                  status: event.status,
+                  last_run_at: event.last_run_at,
+                  error: event.error ?? null,
+                }),
+              });
+              if (!ok) break;
+            }
+            if (event.type === 'agent_progress' && userId && !publicLink) {
+              const ok = await safeWriteSSE({
+                event: 'agent_progress',
+                data: JSON.stringify({
+                  type: event.type,
+                  comment_id: event.comment_id,
+                  handle: event.handle,
+                  phase: event.phase,
+                  detail: event.detail ?? null,
+                  ts: event.ts,
+                }),
+              });
+              if (!ok) break;
+            }
+          }
+
+          if (keepaliveDue && pending.length === 0 && !closed && !stream.aborted && !stream.closed) {
+            await safeWriteSSE({ event: 'ping', data: '{}' });
+          }
+        }
+      } catch {
+        closed = true;
+      } finally {
+        closed = true;
+        clearHeartbeat();
+        signal?.removeEventListener('abort', closeStream);
+        subscription.unsubscribe();
+        notify();
+        if (!stream.closed) {
+          try {
+            await stream.close();
+          } catch {
+            // Stream may already be closed/aborted by the peer.
+          }
+        }
+      }
+    });
+
+    // Apply after streamSSE() because Hono's streamSSE sets `Cache-Control: no-cache`,
+    // overwriting `no-transform` if set beforehand.
+    response.headers.set('Cache-Control', 'no-cache, no-transform');
+    response.headers.set('X-Accel-Buffering', 'no');
+    return response;
+  });
+
+  return app;
+}

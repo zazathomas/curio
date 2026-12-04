@@ -1,0 +1,91 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "curio.configMapName" . }}
+  labels:
+    {{- include "curio.labels" . | nindent 4 }}
+data:
+  NODE_ENV: {{ .Values.config.nodeEnv | quote }}
+  PORT: {{ .Values.server.port | quote }}
+  HOST: "0.0.0.0"
+  BASE_URL: {{ .Values.urls.base | quote }}
+  {{- with include "curio.renderOrigin" . }}
+  RENDER_ORIGIN: {{ . | quote }}
+  {{- end }}
+  {{- if eq .Values.database.driver "sqlite" }}
+  SQLITE_PATH: {{ .Values.database.sqlitePath | quote }}
+  {{- end }}
+  AUTH_MODE: {{ .Values.config.authMode | quote }}
+  LOG_LEVEL: {{ .Values.config.logLevel | quote }}
+  OPERATOR_EMAILS: {{ .Values.urls.operatorEmails | quote }}
+  POLICY_PUBLIC_LINKS: {{ .Values.config.policyPublicLinks | quote }}
+  POLICY_EMAIL_DOMAINS: {{ .Values.config.policyEmailDomains | quote }}
+  POLICY_AGENT_SHARE_CONFIRMATION: {{ .Values.config.policyAgentShareConfirmation | quote }}
+  POLICY_EDITORS_CAN_INVITE: {{ .Values.config.policyEditorsCanInvite | quote }}
+  CDN_ALLOWLIST: {{ .Values.config.cdnAllowlist | quote }}
+  CAP_DOWNLOADS: {{ .Values.config.capDownloads | quote }}
+  CAP_STORAGE: {{ .Values.config.capStorage | quote }}
+  CAP_AI_COMPLETE: {{ .Values.config.capAiComplete | quote }}
+  CAP_CONNECTORS: {{ .Values.config.capConnectors | quote }}
+  MAX_CONTENT_BYTES: {{ .Values.config.maxContentBytes | quote }}
+  MAX_RENDERED_BYTES: {{ .Values.config.maxRenderedBytes | quote }}
+  MAX_ASSET_BYTES: {{ .Values.config.maxAssetBytes | quote }}
+  MAX_STORAGE_BYTES: {{ .Values.config.maxStorageBytes | quote }}
+  MAX_STORAGE_VALUE_BYTES: {{ .Values.config.maxStorageValueBytes | quote }}
+  MAX_DOWNLOAD_BYTES: {{ .Values.config.maxDownloadBytes | quote }}
+  EXPORT_WORKER_MODE: {{ .Values.config.exportWorkerMode | quote }}
+  EXPORT_QUEUE_DIR: {{ .Values.config.exportQueueDir | quote }}
+  USER_DAILY_TOKENS: {{ .Values.config.userDailyTokens | quote }}
+  ALLOW_VIEWER_BYOK: {{ .Values.config.allowViewerByok | quote }}
+  RETENTION_DAYS: {{ .Values.config.retentionDays | quote }}
+  RETENTION_PURGE_GRACE_DAYS: {{ .Values.config.retentionPurgeGraceDays | quote }}
+  SECRET_SCAN_MODE: {{ .Values.config.secretScanMode | quote }}
+  EMBED_FRAME_ANCESTORS: {{ .Values.config.embedFrameAncestors | quote }}
+  ASSET_STORE: {{ .Values.config.assetStore | quote }}
+  S3_PREFIX: {{ .Values.config.s3Prefix | quote }}
+  S3_FORCE_PATH_STYLE: {{ .Values.config.s3ForcePathStyle | quote }}
+  {{- with .Values.config.modelBaseUrl }}
+  MODEL_BASE_URL: {{ . | quote }}
+  {{- end }}
+  {{- with .Values.config.modelModel }}
+  MODEL_MODEL: {{ . | quote }}
+  {{- end }}
+  {{- with .Values.config.s3Bucket }}
+  S3_BUCKET: {{ . | quote }}
+  {{- end }}
+  {{- with .Values.config.s3Region }}
+  S3_REGION: {{ . | quote }}
+  {{- end }}
+  {{- with .Values.config.s3Endpoint }}
+  S3_ENDPOINT: {{ . | quote }}
+  {{- end }}
+  {{- if .Values.config.authPlugin }}
+  AUTH_PLUGIN: {{ .Values.config.authPlugin | quote }}
+  AUTH_PLUGIN_HYBRID: {{ .Values.config.authPluginHybrid | quote }}
+  TAILSCALE_SOCKET_PATH: {{ .Values.config.tailscaleSocketPath | quote }}
+  TAILSCALE_SERVE_HEADERS: {{ .Values.config.tailscaleServeHeaders | quote }}
+  GATEWAY_MCP_DEFAULT_SCOPES: {{ .Values.config.gatewayMcpDefaultScopes | quote }}
+  {{- with .Values.config.gatewayJwksUrl }}
+  GATEWAY_JWKS_URL: {{ . | quote }}
+  {{- end }}
+  {{- with .Values.config.gatewayJwtIssuer }}
+  GATEWAY_JWT_ISSUER: {{ . | quote }}
+  {{- end }}
+  {{- with .Values.config.gatewayJwtAudience }}
+  GATEWAY_JWT_AUDIENCE: {{ . | quote }}
+  {{- end }}
+  {{- with .Values.config.trustedProxyCidrs }}
+  TRUSTED_PROXY_CIDRS: {{ . | quote }}
+  {{- end }}
+  {{- with .Values.config.trustedGatewayTags }}
+  TRUSTED_GATEWAY_TAGS: {{ . | quote }}
+  {{- end }}
+  {{- end }}
+  {{- with .Values.smtp.host }}
+  SMTP_HOST: {{ . | quote }}
+  SMTP_PORT: {{ $.Values.smtp.port | quote }}
+  SMTP_USER: {{ $.Values.smtp.user | quote }}
+  SMTP_FROM: {{ $.Values.smtp.from | quote }}
+  SMTP_FROM_NAME: {{ $.Values.smtp.fromName | quote }}
+  SMTP_TLS: {{ $.Values.smtp.tls | quote }}
+  {{- end }}

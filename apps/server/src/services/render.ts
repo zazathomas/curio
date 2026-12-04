@@ -1,0 +1,799 @@
+/**
+ * Render documents for the sandbox (RD-1..RD-6).
+ *
+ * Two delivery modes:
+ *  - `render-origin`: RENDER_ORIGIN serves `/r/:slug/v/:n/` so relative bundle URLs resolve
+ *    naturally inside a `sandbox="allow-scripts"` iframe.
+ *  - `srcdoc`: single-hostname fallback. The API returns the assembled document, and any
+ *    bundle asset is addressed through a short-lived HMAC-signed path
+ *    (`/api/v1/render/:slug/v/:n/:token/<file>`), so relative imports keep working while
+ *    nothing executable is ever navigable on BASE_URL.
+ */
+
+import { createHmac, timingSafeEqual } from 'node:crypto';
+import { readFileSync } from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import type { AppConfig } from '../config.js';
+import type { ArtifactVersion } from '../db/types.js';
+import type { Capability } from '@curio/shared';
+import { MIME } from '@curio/shared';
+import type { PolicyValues } from './policy.js';
+import { cdnSources } from '../middleware/security.js';
+
+export const VENDOR_IMPORT_MAP: Record<string, string> = {
+  // All React specifiers resolve to one module so hooks/refs/portals share one instance.
+  react: '/vendor/react-stack.js',
+  'react-dom': '/vendor/react-stack.js',
+  'react-dom/client': '/vendor/react-stack.js',
+  'react/jsx-runtime': '/vendor/react-stack.js',
+  'react/jsx-dev-runtime': '/vendor/react-stack.js',
+  'lucide-react': '/vendor/lucide-react.js',
+  recharts: '/vendor/recharts.js',
+  'chart.js': '/vendor/chart.js.js',
+  d3: '/vendor/d3.js',
+  mermaid: '/vendor/mermaid.js',
+  katex: '/vendor/katex.js',
+  'highlight.js': '/vendor/highlight.js.js',
+  'highlight.js/lib/common': '/vendor/highlight.js.js',
+  '@curio/ui': '/vendor/curio-ui.js',
+  '@tanstack/react-table': '/vendor/tanstack-react-table.js',
+  marked: '/vendor/marked.js',
+  dompurify: '/vendor/dompurify.js',
+  '@xyflow/react': '/vendor/xyflow-react.js',
+  reactflow: '/vendor/xyflow-react.js',
+  '@xyflow/react/dist/style.css': '/vendor/noop-css.js',
+  'reactflow/dist/style.css': '/vendor/noop-css.js',
+  clsx: '/vendor/clsx.js',
+  'tailwind-merge': '/vendor/tailwind-merge.js',
+  'date-fns': '/vendor/date-fns.js',
+  papaparse: '/vendor/papaparse.js',
+  'motion/react': '/vendor/motion-react.js',
+  motion: '/vendor/motion-react.js',
+  'framer-motion': '/vendor/motion-react.js',
+};
+
+export const RENDER_TOKEN_TTL_MS = 10 * 60 * 1000;
+
+/* ------------------------- vendored library SRI (RD-4) ------------------------- */
+
+export interface VendorManifestFile {
+  path: string;
+  sri: string;
+  bytes: number;
+}
+
+/** Shape written by `scripts/build-vendor.ts`. */
+export interface VendorManifest {
+  importmap?: { imports: Record<string, string> };
+  tailwind?: { path: string; sri?: string };
+  katexCss?: { path: string; sri?: string };
+  libraries?: { spec: string; path: string; sri?: string }[];
+  files?: Record<string, VendorManifestFile>;
+}
+
+/** Directory the vendor bundle is served from (`VENDOR_DIR`, mirroring index.ts). */
+function vendorManifestDir(): string {
+  return process.env.VENDOR_DIR ?? fileURLToPath(new URL('../../vendor', import.meta.url));
+}
+
+const vendorManifestCache = new Map<string, VendorManifest | null>();
+
+/**
+ * Read `vendor/manifest.json` once per directory. The bundle is optional (unit tests and
+ * source checkouts without `pnpm build:vendor`), so a missing or unparseable manifest just
+ * means no `integrity` attributes rather than a failed render.
+ */
+export function loadVendorManifest(dir: string = vendorManifestDir()): VendorManifest | null {
+  const cached = vendorManifestCache.get(dir);
+  if (cached !== undefined) return cached;
+  let manifest: VendorManifest | null = null;
+  try {
+    const parsed: unknown = JSON.parse(readFileSync(path.join(dir, 'manifest.json'), 'utf8'));
+    if (parsed && typeof parsed === 'object') manifest = parsed as VendorManifest;
+  } catch {
+    manifest = null;
+  }
+  vendorManifestCache.set(dir, manifest);
+  return manifest;
+}
+
+/** Test seam: forget cached manifests after changing `VENDOR_DIR` in-process. */
+export function resetVendorManifestCache(): void {
+  vendorManifestCache.clear();
+}
+
+function hmac(secret: string, payload: string): string {
+  return createHmac('sha256', secret).update(payload).digest('base64url').slice(0, 43);
+}
+
+export function signRenderToken(
+  secret: string,
+  input: { slug: string; version: number; expiresAt: number },
+): string {
+  return hmac(secret, `render:${input.slug}:${input.version}:${input.expiresAt}`);
+}
+
+export function verifyRenderToken(
+  secret: string,
+  input: { slug: string; version: number; token: string; now?: number },
+): boolean {
+  const now = input.now ?? Date.now();
+  const parts = input.token.split('.');
+  if (parts.length !== 2) return false;
+  const [expiresRaw, mac] = parts as [string, string];
+  const expiresAt = Number(expiresRaw);
+  if (!Number.isInteger(expiresAt) || expiresAt <= now) return false;
+  const expected = hmac(secret, `render:${input.slug}:${input.version}:${expiresAt}`);
+  const a = Buffer.from(mac, 'utf8');
+  const b = Buffer.from(expected, 'utf8');
+  if (a.length !== b.length) return false;
+  return timingSafeEqual(a, b);
+}
+
+/** Signed asset path for RENDER_ORIGIN (short-lived; no cookies on the render host). */
+export function issueAssetToken(secret: string, assetId: string, now = Date.now()): string {
+  const expiresAt = now + RENDER_TOKEN_TTL_MS;
+  return `${expiresAt}.${hmac(secret, `asset:${assetId}:${expiresAt}`)}`;
+}
+
+export function verifyAssetToken(
+  secret: string,
+  input: { assetId: string; token: string; now?: number },
+): boolean {
+  const now = input.now ?? Date.now();
+  const parts = input.token.split('.');
+  if (parts.length !== 2) return false;
+  const [expiresRaw, mac] = parts as [string, string];
+  const expiresAt = Number(expiresRaw);
+  if (!Number.isInteger(expiresAt) || expiresAt <= now) return false;
+  const expected = hmac(secret, `asset:${input.assetId}:${expiresAt}`);
+  const a = Buffer.from(mac, 'utf8');
+  const b = Buffer.from(expected, 'utf8');
+  if (a.length !== b.length) return false;
+  return timingSafeEqual(a, b);
+}
+
+export function issueRenderToken(
+  secret: string,
+  input: { slug: string; version: number; now?: number },
+): string {
+  const expiresAt = (input.now ?? Date.now()) + RENDER_TOKEN_TTL_MS;
+  return `${expiresAt}.${signRenderToken(secret, { ...input, expiresAt })}`;
+}
+
+/**
+ * Capabilities active under the current operator policy (AD-2 reconciliation, RT-1).
+ * Disabling a capability must stop already-published artifacts from using it, so the
+ * filter runs at render time rather than only at publish time.
+ */
+export function effectiveCapabilities(
+  capabilities: readonly Capability[],
+  policy: Pick<
+    PolicyValues,
+    'CAP_DOWNLOADS' | 'CAP_STORAGE' | 'CAP_AI_COMPLETE' | 'CAP_CONNECTORS' | 'AI_COMPLETE_AVAILABLE'
+  >,
+): Capability[] {
+  const enabled: Record<Capability, boolean> = {
+    downloads: policy.CAP_DOWNLOADS,
+    storage: policy.CAP_STORAGE,
+    'ai.complete': policy.CAP_AI_COMPLETE && policy.AI_COMPLETE_AVAILABLE,
+    connectors: policy.CAP_CONNECTORS,
+  };
+  return capabilities.filter((capability) => enabled[capability] !== false);
+}
+
+/**
+ * CSP for `srcdoc` documents. An opaque origin cannot use `'self'`, so vendor and compiled
+ * assets are allowed by explicit origin instead (RD-2 fallback).
+ */
+export function buildSrcdocCsp(config: AppConfig, policy: Pick<PolicyValues, 'CDN_ALLOWLIST'>): string {
+  const base = new URL(config.baseUrl).origin;
+  const cdn = cdnSources(policy.CDN_ALLOWLIST);
+  const extra = cdn.length > 0 ? ` ${cdn.join(' ')}` : '';
+  return [
+    `default-src 'none'`,
+    `script-src 'unsafe-inline' ${base}${extra}`,
+    `style-src 'unsafe-inline' ${base}${extra}`,
+    `img-src data: blob: ${base}${extra}`,
+    `font-src data: ${base}${extra}`,
+    `connect-src 'none'`,
+    `base-uri 'none'`,
+    `form-action 'none'`,
+  ].join('; ');
+}
+
+/** The in-sandbox `window.curio` runtime plus error/CSP forwarding (RD-6). */
+export function buildCurioBootstrap(capabilities: Capability[]): string {
+  // Phase 2: `window.curio.storage` only exists when the version declares `storage`
+  // (ST-3). The sandbox never receives an artifact id; the parent resolves it from the URL.
+  const storageApi = capabilities.includes('storage')
+    ? `  function storageCall(op, extra) {
+    return new Promise(function (resolve, reject) {
+      if (!port) { reject(new Error("Curio bridge is not connected yet")); return; }
+      seq += 1;
+      var request_id = "st-" + seq + "-" + Date.now();
+      pending.set(request_id, { resolve: resolve, reject: reject });
+      var message = { type: "curio:storage", request_id: request_id, op: op };
+      for (var key in extra) { if (Object.prototype.hasOwnProperty.call(extra, key)) message[key] = extra[key]; }
+      port.postMessage(message);
+    });
+  }
+  api.storage = {
+    get: function (key) { return storageCall("get", { key: String(key) }); },
+    set: function (key, value) { return storageCall("set", { key: String(key), value: value }); },
+    delete: function (key) { return storageCall("delete", { key: String(key) }); },
+    list: function (prefix) { return storageCall("list", prefix ? { prefix: String(prefix) } : {}); },
+    clear: function () { return storageCall("clear", {}); },
+    onChange: function (cb) {
+      if (typeof cb !== "function") return function () {};
+      storageListeners.add(cb);
+      return function () { storageListeners.delete(cb); };
+    }
+  };`
+    : '';
+  // Phase 3: `window.curio.ai.complete(request, onChunk)` (RT-6). Chunks arrive over the
+  // same MessageChannel port; the parent performs the authorized server call.
+  const aiApi = capabilities.includes('ai.complete')
+    ? `  api.ai = {
+    complete: function (request, onChunk) {
+      return new Promise(function (resolve, reject) {
+        if (!port) { reject(new Error("Curio bridge is not connected yet")); return; }
+        if (!request || !Array.isArray(request.messages) || request.messages.length === 0) {
+          reject(new Error("ai.complete requires a non-empty messages array")); return;
+        }
+        seq += 1;
+        var request_id = "ai-" + seq + "-" + Date.now();
+        pending.set(request_id, { resolve: resolve, reject: reject, onChunk: typeof onChunk === "function" ? onChunk : null });
+        var message = { type: "curio:ai", request_id: request_id, messages: request.messages };
+        if (typeof request.system === "string") message.system = request.system;
+        if (typeof request.temperature === "number") message.temperature = request.temperature;
+        if (typeof request.max_tokens === "number") message.max_tokens = request.max_tokens;
+        port.postMessage(message);
+      });
+    }
+  };`
+    : '';
+  // Phase 3: `window.curio.connectors.call(tool, args)` (RT-7). The parent always asks the
+  // viewer for per-action consent before the server executes anything.
+  const connectorsApi = capabilities.includes('connectors')
+    ? `  api.connectors = {
+    call: function (tool, args) {
+      return new Promise(function (resolve, reject) {
+        if (!port) { reject(new Error("Curio bridge is not connected yet")); return; }
+        if (typeof tool !== "string" || tool.length === 0) { reject(new Error("connectors.call requires a tool name")); return; }
+        seq += 1;
+        var request_id = "cn-" + seq + "-" + Date.now();
+        pending.set(request_id, { resolve: resolve, reject: reject });
+        port.postMessage({ type: "curio:connector", request_id: request_id, tool: tool, args: args || {} });
+      });
+    }
+  };`
+    : '';
+  const caps = JSON.stringify(capabilities);
+  // Only grant what policy allows: no `downloads` capability, no `window.curio.download`
+  // in the document at all (the parent bridge enforces the same list independently).
+  const downloadApi = capabilities.includes('downloads')
+    ? `  api.download = function (filename, data, mime) {
+    return new Promise(function (resolve, reject) {
+      if (!port) { reject(new Error("Curio bridge is not connected yet")); return; }
+      seq += 1;
+      var request_id = "dl-" + seq + "-" + Date.now();
+      pending.set(request_id, { resolve: resolve, reject: reject });
+      var encoding = typeof data === "string" ? "utf8" : "base64";
+      port.postMessage({
+        type: "curio:download",
+        request_id: request_id,
+        filename: String(filename || "download.txt"),
+        mime: mime ? String(mime) : undefined,
+        encoding: encoding,
+        data: typeof data === "string" ? data : data
+      });
+    });
+  };`
+    : '  // No capabilities granted on this version: window.curio stays empty.';
+  return `<script>
+(function () {
+  "use strict";
+  var CAPS = ${caps};
+  var port = null;
+  var pending = new Map();
+  var storageListeners = new Set();
+  var outbox = [];
+  var seq = 0;
+  function send(message) {
+    // CSP violations and early errors fire before the parent transfers the port, so they
+    // are buffered and flushed once the channel is connected.
+    if (!port) { outbox.push(message); return; }
+    try { port.postMessage(message); } catch (err) { /* bridge unavailable */ }
+  }
+  function flush() {
+    while (outbox.length > 0) {
+      var queued = outbox.shift();
+      try { port.postMessage(queued); } catch (err) { /* bridge unavailable */ }
+    }
+  }
+  function handleInit(event) {
+    var data = event && event.data;
+    if (!data || data.type !== "curio:init") return;
+    var transferred = event.ports && event.ports[0];
+    if (!transferred) return;
+    port = transferred;
+    port.onmessage = function (msg) {
+      var payload = msg && msg.data;
+      if (!payload) return;
+      if (payload.type === "curio:jump" && typeof payload.quote === "string" && payload.quote.length > 0) {
+        jumpToQuote(payload.quote);
+        return;
+      }
+      if (payload.type === "curio:storage:updated" && typeof payload.key === "string") {
+        var detail = {
+          key: payload.key,
+          updated_at: typeof payload.updated_at === "number" ? payload.updated_at : Date.now()
+        };
+        storageListeners.forEach(function (listener) {
+          try { listener(detail); } catch (err) { /* listener threw */ }
+        });
+        window.dispatchEvent(new CustomEvent("curio:storage:updated", { detail: detail }));
+        return;
+      }
+      if (!payload.request_id) return;
+      if (payload.type === "curio:ai:chunk") {
+        var live = pending.get(payload.request_id);
+        if (live && live.onChunk) {
+          try { live.onChunk(String(payload.delta || "")); } catch (err) { /* stream consumer threw */ }
+        }
+        return;
+      }
+      var entry = pending.get(payload.request_id);
+      if (!entry) return;
+      pending.delete(payload.request_id);
+      if (payload.ok) {
+        entry.resolve(payload.result !== undefined ? payload.result : { ok: true, bytes: payload.bytes || 0 });
+      } else {
+        entry.reject(new Error(payload.error || "Request failed"));
+      }
+    };
+    if (port.start) port.start();
+    flush();
+    // Tell the parent the channel is live so its status badge stops saying "connecting".
+    try { port.postMessage({ type: "curio:ready" }); } catch (err) { /* bridge unavailable */ }
+    window.dispatchEvent(new CustomEvent("curio:ready"));
+  }
+  function jumpToQuote(quote) {
+    if (!document.body) return;
+    var walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+    var segs = [];
+    var full = "";
+    var cur = walker.nextNode();
+    while (cur) {
+      var txt = cur.textContent || "";
+      if (txt.length > 0) {
+        segs.push({ node: cur, start: full.length, end: full.length + txt.length });
+        full += txt;
+      }
+      cur = walker.nextNode();
+    }
+    var idx = full.indexOf(quote);
+    var endIdx = idx >= 0 ? idx + quote.length : -1;
+    if (idx < 0) {
+      var normQ = quote.replace(/\\s+/g, " ").trim();
+      var normT = "";
+      var map = [];
+      var inSp = false;
+      for (var i = 0; i < full.length; i += 1) {
+        if (/\\s/.test(full[i])) {
+          if (!inSp && normT.length > 0) { normT += " "; map.push(i); inSp = true; }
+        } else { normT += full[i]; map.push(i); inSp = false; }
+      }
+      var ni = normT.indexOf(normQ);
+      if (ni >= 0) { idx = map[ni]; endIdx = map[ni + normQ.length - 1] + 1; }
+    }
+    if (idx < 0 || endIdx <= idx) return;
+    var sSeg = null, eSeg = null;
+    for (var j = 0; j < segs.length; j += 1) {
+      if (!sSeg && idx >= segs[j].start && idx < segs[j].end) sSeg = segs[j];
+      if (!eSeg && endIdx > segs[j].start && endIdx <= segs[j].end) eSeg = segs[j];
+    }
+    if (!sSeg || !eSeg) return;
+    try {
+      var range = document.createRange();
+      range.setStart(sSeg.node, idx - sSeg.start);
+      range.setEnd(eSeg.node, endIdx - eSeg.start);
+      var sel = window.getSelection();
+      if (sel) { sel.removeAllRanges(); sel.addRange(range); }
+      var el = sSeg.node.parentElement;
+      if (el) {
+        el.scrollIntoView({ block: "center", behavior: "smooth" });
+        var prevOutline = el.style.outline;
+        el.style.outline = "2px solid #CEEB13";
+        setTimeout(function () { el.style.outline = prevOutline; }, 1600);
+      }
+    } catch (err) { /* selection range failed */ }
+  }
+  var selTimer = null;
+  var lastQuote = "";
+  document.addEventListener("selectionchange", function () {
+    if (selTimer) clearTimeout(selTimer);
+    selTimer = setTimeout(function () {
+      var sel = window.getSelection();
+      var quote = sel && !sel.isCollapsed ? sel.toString().trim().slice(0, 2000) : "";
+      if (quote === lastQuote) return;
+      lastQuote = quote;
+      send({ type: "curio:selection", quote: quote });
+    }, 100);
+  });
+  window.addEventListener("message", handleInit);
+  window.addEventListener("error", function (event) {
+    send({
+      type: "curio:error",
+      message: String(event.message || "Unknown error"),
+      stack: event.error && event.error.stack ? String(event.error.stack) : undefined,
+      source: event.filename ? String(event.filename) : undefined,
+      line: typeof event.lineno === "number" ? event.lineno : undefined,
+      column: typeof event.colno === "number" ? event.colno : undefined
+    });
+  });
+  window.addEventListener("unhandledrejection", function (event) {
+    var reason = event.reason;
+    send({
+      type: "curio:error",
+      message: reason && reason.message ? String(reason.message) : String(reason || "Unhandled rejection"),
+      stack: reason && reason.stack ? String(reason.stack) : undefined
+    });
+  });
+  document.addEventListener("securitypolicyviolation", function (event) {
+    send({
+      type: "curio:csp-violation",
+      blocked_uri: String(event.blockedURI || ""),
+      directive: String(event.violatedDirective || ""),
+      disposition: String(event.disposition || "")
+    });
+  });
+  var api = {};
+${downloadApi}
+${storageApi}
+${aiApi}
+${connectorsApi}
+  Object.freeze(api);
+  Object.defineProperty(window, "curio", { value: api, writable: false, configurable: false, enumerable: true });
+})();
+</script>`;
+}
+
+function escapeHtmlAttribute(value: string): string {
+  return value.replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+}
+
+function escapeHtmlText(value: string): string {
+  return value.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+}
+
+export interface ShellOptions {
+  title: string;
+  capabilities: Capability[];
+  /** Base URL prepended to /vendor/* (render origin, or BASE_URL in srcdoc mode). */
+  assetBase: string;
+  /** Absolute URL of the compiled React module. */
+  appUrl: string;
+  /** Include a meta CSP (srcdoc documents only; render origin uses the response header). */
+  cspMeta?: string | undefined;
+  cdnAllowlist: string[];
+}
+
+function headCommon(options: ShellOptions): string {
+  // RD-4: emit subresource-integrity hashes from the vendor manifest (when built) for both
+  // the Tailwind runtime script and the import map's integrity dictionary, so a tampered
+  // vendored bundle is rejected by the browser instead of executing.
+  const manifest = loadVendorManifest();
+  const imports = Object.fromEntries(
+    Object.entries(VENDOR_IMPORT_MAP).map(([spec, vendorPath]) => [spec, `${options.assetBase}${vendorPath}`]),
+  );
+  const integrityFor = (vendorPath: string): string | undefined => {
+    const file = manifest?.files?.[vendorPath.replace(/^\/vendor\//, '')];
+    return file?.sri;
+  };
+  const importIntegrity: Record<string, string> = {};
+  for (const vendorPath of new Set(Object.values(VENDOR_IMPORT_MAP))) {
+    const sri = integrityFor(vendorPath);
+    if (sri) importIntegrity[`${options.assetBase}${vendorPath}`] = sri;
+  }
+  const importMap = JSON.stringify({
+    imports,
+    ...(Object.keys(importIntegrity).length > 0 ? { integrity: importIntegrity } : {}),
+  });
+  const tailwindPath = '/vendor/tailwind-browser.js';
+  const tailwindSri = integrityFor(tailwindPath);
+  const tailwindAttributes = tailwindSri ? ` integrity="${tailwindSri}" crossorigin="anonymous"` : '';
+  const xyflowCssPath = '/vendor/xyflow.css';
+  const xyflowCssSri = integrityFor(xyflowCssPath);
+  const xyflowCssLink = xyflowCssSri
+    ? `<link rel="stylesheet" href="${escapeHtmlAttribute(`${options.assetBase}${xyflowCssPath}`)}" integrity="${xyflowCssSri}" crossorigin="anonymous">`
+    : '';
+  return [
+    '<meta charset="utf-8">',
+    '<meta name="viewport" content="width=device-width, initial-scale=1">',
+    options.cspMeta ? `<meta http-equiv="Content-Security-Policy" content="${escapeHtmlAttribute(options.cspMeta)}">` : '',
+    '<meta name="referrer" content="no-referrer">',
+    `<title>${escapeHtmlText(options.title)}</title>`,
+    `<script type="importmap">${importMap}</script>`,
+    // Single React instance shared by the artifact and every vendored library (RD-4).
+    `<script type="module">
+  import * as __reactNs from 'react';
+  import * as __reactDomNs from 'react-dom';
+  import * as __reactDomClientNs from 'react-dom/client';
+  import * as __reactJsxNs from 'react/jsx-runtime';
+  globalThis.__curioReact = __reactNs;
+  globalThis.__curioReactDOM = __reactDomNs;
+  globalThis.__curioReactDOMClient = __reactDomClientNs;
+  globalThis.__curioReactJsx = __reactJsxNs;
+</script>`,
+    xyflowCssLink,
+    `<script src="${escapeHtmlAttribute(`${options.assetBase}${tailwindPath}`)}"${tailwindAttributes}></script>`,
+    options.cdnAllowlist.length > 0
+      ? `<!-- CDN_ALLOWLIST: ${escapeHtmlText(options.cdnAllowlist.join(', '))} -->`
+      : '<!-- offline: vendored libraries only (no external CDN requests) -->',
+    buildCurioBootstrap(options.capabilities),
+  ]
+    .filter(Boolean)
+    .join('\n');
+}
+
+/** Wrap compiled React output in a minimal HTML shell (RD-1). */
+export function buildReactDocument(options: ShellOptions): string {
+  return `<!doctype html>
+<html lang="en">
+<head>
+${headCommon(options)}
+<style>
+  html, body { height: 100%; }
+  body { margin: 0; font-family: ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif; }
+  #root { min-height: 100%; }
+</style>
+</head>
+<body>
+<div id="root"></div>
+<script type="module">
+  import React from 'react';
+  import { createRoot } from 'react-dom/client';
+  import App from ${JSON.stringify(options.appUrl)};
+  const container = document.getElementById('root');
+  const element = typeof App === 'function' || (App && typeof App === 'object') ? React.createElement(App) : null;
+  createRoot(container).render(
+    element ?? React.createElement('pre', null, 'This React artifact does not export a default component.')
+  );
+</script>
+</body>
+</html>`;
+}
+
+const RAW_HTML_CONTAINERS = new Set([
+  'script',
+  'style',
+  'textarea',
+  'title',
+  'template',
+  'noscript',
+  'xmp',
+  'iframe',
+  'noembed',
+  'noframes',
+]);
+
+function findRealOpenTag(html: string, target: 'head' | 'html'): { start: number; end: number } | null {
+  const lower = html.toLowerCase();
+  let i = 0;
+  while (i < html.length) {
+    const lt = html.indexOf('<', i);
+    if (lt === -1) return null;
+    if (lower.startsWith('<!--', lt)) {
+      const end = lower.indexOf('-->', lt + 4);
+      i = end === -1 ? html.length : end + 3;
+      continue;
+    }
+    if (lower.startsWith('<!', lt) || lower.startsWith('<?', lt)) {
+      const end = html.indexOf('>', lt);
+      i = end === -1 ? html.length : end + 1;
+      continue;
+    }
+    let quote: string | null = null;
+    let end = -1;
+    for (let j = lt + 1; j < html.length; j++) {
+      const ch = html[j];
+      if (quote) {
+        if (ch === quote) quote = null;
+        continue;
+      }
+      if (ch === '"' || ch === "'") {
+        quote = ch;
+        continue;
+      }
+      if (ch === '>') {
+        end = j;
+        break;
+      }
+    }
+    if (end === -1) return null;
+    const raw = html.slice(lt, end + 1);
+    const match = raw.match(/^<\s*(\/)?\s*([a-zA-Z][a-zA-Z0-9:-]*)/);
+    if (!match) {
+      i = end + 1;
+      continue;
+    }
+    const closing = Boolean(match[1]);
+    const name = (match[2] ?? '').toLowerCase();
+    if (!closing && RAW_HTML_CONTAINERS.has(name)) {
+      const closeRe = new RegExp(`</\\s*${name}\\s*>`, 'i');
+      const closeMatch = closeRe.exec(html.slice(end + 1));
+      i = closeMatch ? end + 1 + closeMatch.index + closeMatch[0].length : html.length;
+      continue;
+    }
+    if (!closing && name === target) {
+      return { start: lt, end: end + 1 };
+    }
+    i = end + 1;
+  }
+  return null;
+}
+
+function hasOnlyPrologueBefore(prefix: string): boolean {
+  const stripped = prefix
+    .replace(/<!--[\s\S]*?-->/g, '')
+    .replace(/<!doctype[^>]*>/gi, '')
+    .replace(/<html\b[^>]*>/gi, '')
+    .trim();
+  return stripped.length === 0;
+}
+
+/**
+ * Inject the import map, Tailwind runtime and bridge bootstrap into user HTML while
+ * preserving their markup, CSS and scripts.
+ */
+export function buildHtmlDocument(options: ShellOptions, userHtml: string): string {
+  const head = headCommon(options);
+  const html = userHtml.slice();
+  const headTag = findRealOpenTag(html, 'head');
+  if (headTag && hasOnlyPrologueBefore(html.slice(0, headTag.start))) {
+    return `${html.slice(0, headTag.end)}\n${head}\n${html.slice(headTag.end)}`;
+  }
+  const htmlTag = findRealOpenTag(html, 'html');
+  if (htmlTag && hasOnlyPrologueBefore(html.slice(0, htmlTag.start))) {
+    return `${html.slice(0, htmlTag.end)}\n<head>\n${head}\n</head>\n${html.slice(htmlTag.end)}`;
+  }
+  return `<!doctype html>\n<html lang="en">\n<head>\n${head}\n</head>\n<body>\n${html}\n</body>\n</html>`;
+}
+
+/** Rewrite relative references in a bundle entry document to signed absolute URLs. */
+export function rewriteBundleHtmlUrls(
+  html: string,
+  files: Record<string, string>,
+  assetUrlFor: (path: string) => string,
+): string {
+  return html.replace(/\b(src|href)\s*=\s*("([^"]*)"|'([^']*)')/gi, (match, attribute: string, _raw, dq?: string, sq?: string) => {
+    const value = (dq ?? sq ?? '').trim();
+    if (value.length === 0) return match;
+    if (/^(?:[a-z][a-z0-9+.-]*:|\/\/|#|\/)/i.test(value)) return match;
+    const normalized = value.replace(/^\.\//, '');
+    const resolved = Object.hasOwn(files, normalized) ? normalized : undefined;
+    if (!resolved) return match;
+    return `${attribute}="${escapeHtmlAttribute(assetUrlFor(resolved))}"`;
+  });
+}
+
+/** Neutral placeholder SVG for prototypes (RD-5). */
+export function placeholderSvg(width: number, height: number): string {
+  const label = `${width}×${height}`;
+  return `<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="${height}" viewBox="0 0 ${width} ${height}" role="img" aria-label="Placeholder ${label}">
+<rect width="100%" height="100%" fill="#eef0f3"/>
+<rect x="0.5" y="0.5" width="${width - 1}" height="${height - 1}" fill="none" stroke="#c9cdd4"/>
+<text x="50%" y="50%" fill="#6b7280" font-family="ui-sans-serif, system-ui, sans-serif" font-size="${Math.max(
+    10,
+    Math.min(width, height) / 6,
+  )}" text-anchor="middle" dominant-baseline="middle">${label}</text>
+</svg>`;
+}
+
+export interface RenderDocumentInput {
+  config: AppConfig;
+  policy: PolicyValues;
+  artifact: { slug: string; title: string; type: string };
+  version: ArtifactVersion;
+  /** Path token authorizing `/r/*` fetches; minted here when absent (origin mode only). */
+  token?: string;
+}
+
+export interface RenderDocumentResult {
+  mode: 'origin' | 'srcdoc';
+  src?: string;
+  html?: string;
+  version: number;
+  capabilities: Capability[];
+  type: string;
+  /** RT-6: the viewer may supply their own model key for `ai.complete`. */
+  byok_allowed: boolean;
+}
+
+function absoluteAssetBase(config: AppConfig): string {
+  return new URL(config.baseUrl).origin;
+}
+
+/** Build the render document for an artifact version in whichever mode is configured. */
+export function buildRenderDocument(input: RenderDocumentInput): RenderDocumentResult {
+  const { config, policy, artifact, version } = input;
+  const capabilities = effectiveCapabilities(version.capabilities, policy);
+  const cdnAllowlist = cdnSources(policy.CDN_ALLOWLIST);
+
+  if (config.renderOrigin) {
+    // RD-5 hardening: `/r/*` is reachable by anyone who learns a slug, so the document is
+    // only addressable through a short-lived HMAC token issued by the authenticated
+    // `render-doc` endpoint. The token sits in the path so relative bundle requests inherit
+    // it without cookies on the render origin.
+    const token = issueRenderToken(config.sessionSecret, { slug: artifact.slug, version: version.version });
+    return {
+      mode: 'origin',
+      src: `${config.renderOrigin}/r/${artifact.slug}/v/${version.version}/${token}/`,
+      version: version.version,
+      capabilities,
+      type: version.type,
+      byok_allowed: config.ALLOW_VIEWER_BYOK && capabilities.includes('ai.complete'),
+    };
+  }
+
+  const assetBase = absoluteAssetBase(config);
+  const token = issueRenderToken(config.sessionSecret, { slug: artifact.slug, version: version.version });
+  const assetUrlFor = (file: string): string =>
+    `${assetBase}/api/v1/render/${artifact.slug}/v/${version.version}/${token}/${file}`;
+
+  const cspMeta = buildSrcdocCsp(config, policy);
+  const options: ShellOptions = {
+    title: version.title || artifact.title,
+    capabilities,
+    assetBase,
+    appUrl: assetUrlFor('app.js'),
+    cspMeta,
+    cdnAllowlist,
+  };
+
+  if (version.type === MIME.REACT) {
+    return {
+      mode: 'srcdoc',
+      html: buildReactDocument(options),
+      version: version.version,
+      capabilities,
+      type: version.type,
+      byok_allowed: config.ALLOW_VIEWER_BYOK && capabilities.includes('ai.complete'),
+    };
+  }
+
+  const entry = version.files?.['index.html'] ?? version.content ?? '';
+  const html = version.files ? rewriteBundleHtmlUrls(entry, version.files, assetUrlFor) : entry;
+  return {
+    mode: 'srcdoc',
+    html: buildHtmlDocument(options, html),
+    version: version.version,
+    capabilities,
+    type: version.type,
+    byok_allowed: config.ALLOW_VIEWER_BYOK && capabilities.includes('ai.complete'),
+  };
+}
+
+/** Shell document served from RENDER_ORIGIN (`/r/:slug/v/:n/:token/`). */
+export function buildOriginDocument(input: RenderDocumentInput): string {
+  const { config, policy, artifact, version } = input;
+  const renderOrigin = config.renderOrigin;
+  if (!renderOrigin) throw new Error('RENDER_ORIGIN is not configured.');
+  const token =
+    input.token ?? issueRenderToken(config.sessionSecret, { slug: artifact.slug, version: version.version });
+  const base = `${renderOrigin}/r/${artifact.slug}/v/${version.version}/${token}`;
+  const options: ShellOptions = {
+    title: version.title || artifact.title,
+    capabilities: effectiveCapabilities(version.capabilities, policy),
+    assetBase: renderOrigin,
+    appUrl: `${base}/app.js`,
+    cspMeta: undefined,
+    cdnAllowlist: cdnSources(policy.CDN_ALLOWLIST),
+  };
+  if (version.type === MIME.REACT) return buildReactDocument(options);
+  const entry = version.files?.['index.html'] ?? version.content ?? '';
+  return buildHtmlDocument(options, entry);
+}

@@ -1,0 +1,879 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import * as Dialog from '@radix-ui/react-dialog';
+import { SmilePlus } from 'lucide-react';
+import {
+  REACTION_EMOJI_CATALOG,
+  REACTION_EMOJI_CATEGORIES,
+  type ReactionEmojiCategory,
+} from '@curio/shared/schemas';
+import {
+  api,
+  ApiError,
+  type AgentProgressView,
+  type CommentAnchorView,
+  type CommentView,
+  type ConnectedAgentView,
+} from '../lib/api';
+import { describeAnchor } from '../lib/anchors';
+
+export interface CommentRailProps {
+  slug: string;
+  comments: CommentView[];
+  canComment: boolean;
+  onChange: () => void;
+  /** Current signed-in user email so own messages align right (iMessage style). */
+  currentUserEmail?: string | null | undefined;
+  /** Artifact owners may delete any comment on their artifact. */
+  isArtifactOwner?: boolean | undefined;
+  /** Anchor derived from the viewer's current selection (CO-2). */
+  getAnchor?: (() => CommentAnchorView | null) | undefined;
+  /** Jump to and highlight an anchored target. */
+  onJump?: ((anchor: CommentAnchorView) => void) | undefined;
+  /** Reactions are disabled on public artifacts (CO-3). */
+  canReact?: boolean;
+  /** Ephemeral live progress updates for always-on agents working on comments. */
+  agentProgress?: AgentProgressView[] | undefined;
+}
+
+interface MentionCandidate {
+  kind: 'email' | 'group' | 'agent';
+  value: string;
+  online?: boolean;
+}
+
+/** The `@token` immediately before the caret, if any (M25 autocomplete). */
+export function activeMentionToken(text: string, caret: number): { start: number; query: string } | null {
+  const before = text.slice(0, caret);
+  const match = /(^|[\s(])@([A-Za-z0-9._%+-]*)$/.exec(before);
+  if (!match) return null;
+  const query = match[2] ?? '';
+  return { start: before.length - query.length - 1, query };
+}
+
+/**
+ * Anchored comment threads (CO-1..CO-4) with `@mention` autocomplete and allowlisted emoji
+ * reactions (M25). Every chip is `0px` with a `1px` hairline; the mention popover is keyboard
+ * driven (ArrowUp/ArrowDown/Enter/Tab/Escape) and announces the active option.
+ */
+export function CommentRail({
+  slug,
+  comments,
+  canComment,
+  onChange,
+  currentUserEmail,
+  isArtifactOwner = false,
+  getAnchor,
+  onJump,
+  canReact = true,
+  agentProgress = [],
+}: CommentRailProps) {
+  const [body, setBody] = useState('');
+  const [replyTo, setReplyTo] = useState<string | null>(null);
+  const [reactionPickerFor, setReactionPickerFor] = useState<string | null>(null);
+  const [emojiSearch, setEmojiSearch] = useState('');
+  const [emojiCategory, setEmojiCategory] = useState<'All' | ReactionEmojiCategory>('All');
+  const [pendingDelete, setPendingDelete] = useState<CommentView | null>(null);
+  const [deleting, setDeleting] = useState(false);
+  const [editingId, setEditingId] = useState<string | null>(null);
+  const [editDraft, setEditDraft] = useState('');
+  const [savingEdit, setSavingEdit] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [showResolved, setShowResolved] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [anchorSelection, setAnchorSelection] = useState(true);
+  // Captured before focus moves to the buttons, so the selection survives posting (CO-2).
+  const [composerAnchor, setComposerAnchor] = useState<CommentAnchorView | null>(null);
+  const [mentionables, setMentionables] = useState<{
+    emails: string[];
+    groups: string[];
+    agents: ConnectedAgentView[];
+  }>({
+    emails: [],
+    groups: [],
+    agents: [],
+  });
+  const [mention, setMention] = useState<{ start: number; query: string } | null>(null);
+  const [mentionIndex, setMentionIndex] = useState(0);
+  const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+
+  const captureAnchor = (): void => {
+    if (composerAnchor) return;
+    const anchor = getAnchor?.();
+    if (anchor) setComposerAnchor(anchor);
+  };
+
+  const loadMentionables = useCallback(async (): Promise<void> => {
+    try {
+      const result = await api.mentionables(slug);
+      setMentionables({ emails: result.emails, groups: result.groups, agents: result.agents ?? [] });
+    } catch {
+      setMentionables({ emails: [], groups: [], agents: [] });
+    }
+  }, [slug]);
+
+  useEffect(() => {
+    if (!canComment) return;
+    void loadMentionables();
+  }, [canComment, loadMentionables]);
+
+  const candidates = useMemo<MentionCandidate[]>(() => {
+    const query = (mention?.query ?? '').toLowerCase();
+    const all: MentionCandidate[] = [
+      ...mentionables.agents.map((agent) => ({
+        kind: 'agent' as const,
+        value: agent.handle,
+        online: agent.online,
+      })),
+      ...mentionables.groups.map((value) => ({ kind: 'group' as const, value })),
+      ...mentionables.emails.map((value) => ({ kind: 'email' as const, value })),
+    ];
+    if (query.length === 0) return all.slice(0, 8);
+    return all.filter((candidate) => candidate.value.toLowerCase().includes(query)).slice(0, 8);
+  }, [mention, mentionables]);
+
+  const childrenByParent = useMemo(() => {
+    const byId = new Set(comments.map((comment) => comment.id));
+    const map = new Map<string | null, CommentView[]>();
+    for (const comment of comments) {
+      const key = comment.parent_id && byId.has(comment.parent_id) ? comment.parent_id : null;
+      const list = map.get(key) ?? [];
+      list.push(comment);
+      map.set(key, list);
+    }
+    return map;
+  }, [comments]);
+
+  const threads = childrenByParent.get(null) ?? [];
+  const replies = (parentId: string): CommentView[] => childrenByParent.get(parentId) ?? [];
+
+  const countDescendants = (commentId: string, seen = new Set<string>()): number => {
+    if (seen.has(commentId)) return 0;
+    seen.add(commentId);
+    let total = 0;
+    for (const child of replies(commentId)) {
+      total += 1 + countDescendants(child.id, seen);
+    }
+    return total;
+  };
+
+  const insertMention = (candidate: MentionCandidate): void => {
+    if (!mention) return;
+    const caret = textareaRef.current?.selectionStart ?? body.length;
+    const next = `${body.slice(0, mention.start)}@${candidate.value} ${body.slice(caret)}`;
+    setBody(next);
+    setMention(null);
+    setMentionIndex(0);
+    requestAnimationFrame(() => {
+      const position = mention.start + candidate.value.length + 2;
+      textareaRef.current?.focus();
+      textareaRef.current?.setSelectionRange(position, position);
+    });
+  };
+
+  const syncMention = (value: string, caret: number): void => {
+    if (!canComment) return;
+    const active = activeMentionToken(value, caret);
+    setMention(active);
+    setMentionIndex(0);
+  };
+
+  const toggleReaction = async (comment: CommentView, emoji: string): Promise<void> => {
+    const existing = (comment.reactions ?? []).find((reaction) => reaction.emoji === emoji);
+    try {
+      if (existing?.mine) await api.unreact(slug, comment.id, emoji);
+      else await api.react(slug, comment.id, emoji);
+      onChange();
+    } catch (err) {
+      setError(err instanceof ApiError ? err.message : 'Could not update the reaction.');
+    }
+  };
+
+  const submit = async (parentId: string | null, sendToAgent = false): Promise<void> => {
+    if (body.trim().length === 0) return;
+    setBusy(true);
+    setError(null);
+    try {
+      const captured = composerAnchor ?? getAnchor?.() ?? null;
+      const anchor = parentId === null && anchorSelection ? captured ?? undefined : undefined;
+      await api.addComment(slug, body.trim(), parentId ?? undefined, {
+        ...(anchor ? { anchor } : {}),
+        ...(sendToAgent ? { send_to_agent: true } : {}),
+      });
+      setBody('');
+      setReplyTo(null);
+      setComposerAnchor(null);
+      onChange();
+    } catch (err) {
+      setError(err instanceof ApiError ? err.message : 'Could not post the comment.');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const resolve = async (id: string): Promise<void> => {
+    try {
+      await api.resolveComment(slug, id);
+      onChange();
+    } catch {
+      setError('Could not resolve the thread.');
+    }
+  };
+
+  const saveEdit = async (commentId: string): Promise<void> => {
+    const trimmed = editDraft.trim();
+    if (!trimmed || savingEdit) return;
+    setSavingEdit(true);
+    setError(null);
+    try {
+      await api.editComment(slug, commentId, trimmed);
+      setEditingId(null);
+      setEditDraft('');
+      onChange();
+    } catch (err) {
+      setError(err instanceof ApiError ? err.message : 'Could not update the comment.');
+    } finally {
+      setSavingEdit(false);
+    }
+  };
+
+  const confirmDelete = async (): Promise<void> => {
+    if (!pendingDelete || deleting) return;
+    setDeleting(true);
+    setError(null);
+    try {
+      await api.deleteComment(slug, pendingDelete.id);
+      if (replyTo === pendingDelete.id) setReplyTo(null);
+      setPendingDelete(null);
+      onChange();
+    } catch (err) {
+      setError(err instanceof ApiError ? err.message : 'Could not delete the comment.');
+    } finally {
+      setDeleting(false);
+    }
+  };
+
+  const filteredEmojis = useMemo(() => {
+    const q = emojiSearch.trim().toLowerCase();
+    return REACTION_EMOJI_CATALOG.filter((entry) => {
+      if (emojiCategory !== 'All' && entry.category !== emojiCategory) return false;
+      if (!q) return true;
+      return (
+        entry.name.toLowerCase().includes(q) ||
+        entry.keywords.toLowerCase().includes(q) ||
+        entry.emoji === q
+      );
+    });
+  }, [emojiCategory, emojiSearch]);
+
+  const togglePickerFor = (commentId: string): void => {
+    setReactionPickerFor((current) => {
+      if (current === commentId) return null;
+      setEmojiSearch('');
+      setEmojiCategory('All');
+      return commentId;
+    });
+  };
+
+  useEffect(() => {
+    if (reactionPickerFor === null) return;
+    const onPointerDown = (event: PointerEvent): void => {
+      const target = event.target;
+      if (
+        target instanceof Element &&
+        (target.closest('[data-testid="reaction-picker"]') ||
+          target.closest('[data-testid="add-reaction-trigger"]'))
+      ) {
+        return;
+      }
+      setReactionPickerFor(null);
+    };
+    document.addEventListener('pointerdown', onPointerDown);
+    return () => document.removeEventListener('pointerdown', onPointerDown);
+  }, [reactionPickerFor]);
+
+  const reactionRow = (comment: CommentView, mineAlignment: boolean): React.ReactElement | null => {
+    const active = (comment.reactions ?? []).filter((entry) => entry.count > 0);
+    const pickerOpen = reactionPickerFor === comment.id;
+    if (active.length === 0 && !pickerOpen) return null;
+    return (
+      <div
+        className={`mt-1.5 flex w-full flex-col gap-1.5 ${mineAlignment ? 'items-end' : 'items-start'}`}
+        data-testid="comment-reactions"
+      >
+        {active.length > 0 ? (
+          <div className={`flex flex-wrap items-center gap-1 ${mineAlignment ? 'justify-end' : 'justify-start'}`}>
+            {active.map((reaction) => (
+              <button
+                key={reaction.emoji}
+                type="button"
+                disabled={!canReact}
+                onClick={() => void toggleReaction(comment, reaction.emoji)}
+                aria-pressed={reaction.mine}
+                aria-label={`${reaction.emoji} ${reaction.count} reaction(s)`}
+                className={`curio-chat-pill flex h-6 min-w-6 items-center justify-center gap-1 border px-1.5 font-mono text-[11px] ${
+                  reaction.mine
+                    ? 'border-[var(--color-accent)] bg-[var(--color-accent-soft)] font-medium text-[var(--color-ink)]'
+                    : 'border-[var(--color-line-strong)] bg-[var(--color-surface)] text-[var(--color-ink)]'
+                }`}
+                data-testid={`reaction-${reaction.emoji}`}
+                data-touch-target
+              >
+                <span aria-hidden="true">{reaction.emoji}</span>
+                <span>{reaction.count}</span>
+              </button>
+            ))}
+          </div>
+        ) : null}
+        {pickerOpen && canReact ? (
+          <div
+            data-testid="reaction-picker"
+            onKeyDown={(event) => {
+              if (event.key === 'Escape') setReactionPickerFor(null);
+            }}
+            className="curio-overlay-shadow w-64 border border-[var(--color-line-strong)] bg-[var(--color-surface)] p-2 text-xs"
+          >
+            <input
+              autoFocus
+              type="search"
+              value={emojiSearch}
+              onChange={(event) => setEmojiSearch(event.target.value)}
+              placeholder="Search emojis…"
+              aria-label="Search emojis"
+              data-testid="emoji-search-input"
+              className="w-full border border-[var(--color-line)] bg-[var(--color-surface)] px-2 py-1 text-xs text-[var(--color-ink)]"
+            />
+            <div className="mt-1.5 flex flex-wrap gap-1 border-b border-[var(--color-line)] pb-1.5" role="tablist" aria-label="Emoji categories">
+              {(['All', ...REACTION_EMOJI_CATEGORIES] as const).map((cat) => (
+                <button
+                  key={cat}
+                  type="button"
+                  role="tab"
+                  aria-selected={emojiCategory === cat}
+                  onClick={() => setEmojiCategory(cat)}
+                  className={`px-1.5 py-0.5 font-mono text-[10px] ${
+                    emojiCategory === cat
+                      ? 'bg-[var(--color-ink)] text-[var(--color-ink-inverted)]'
+                      : 'text-[var(--color-muted)] hover:bg-[var(--color-surface-hover)] hover:text-[var(--color-ink)]'
+                  }`}
+                >
+                  {cat}
+                </button>
+              ))}
+            </div>
+            <div className="mt-1.5 grid max-h-40 grid-cols-7 gap-0.5 overflow-y-auto">
+              {filteredEmojis.map((entry) => (
+                <button
+                  key={entry.emoji}
+                  type="button"
+                  title={entry.name}
+                  aria-label={`React with ${entry.name}`}
+                  data-testid={`reaction-${entry.emoji}`}
+                  onClick={() => {
+                    setReactionPickerFor(null);
+                    void toggleReaction(comment, entry.emoji);
+                  }}
+                  className="grid h-7 w-7 place-items-center text-base hover:bg-[var(--color-surface-hover)]"
+                >
+                  <span aria-hidden="true">{entry.emoji}</span>
+                </button>
+              ))}
+              {filteredEmojis.length === 0 ? (
+                <p className="col-span-7 py-2 text-center text-[11px] text-[var(--color-muted)]">No matching emojis</p>
+              ) : null}
+            </div>
+          </div>
+        ) : null}
+      </div>
+    );
+  };
+
+  const mentionChipList = (comment: CommentView): React.ReactElement | null => {
+    const mentions = comment.mentions ?? [];
+    if (mentions.length === 0) return null;
+    return (
+      <p className="mt-1 flex flex-wrap gap-1 text-[11px] text-[var(--color-muted)]">
+        {mentions.map((entry) => (
+          <span
+            key={`${entry.principal_kind}:${entry.principal}`}
+            className="border border-[var(--color-line)] bg-[var(--color-surface-weak)] px-1.5 py-0.5 font-mono"
+          >
+            {entry.principal_kind === 'group' ? `group:${entry.principal}` : `@${entry.principal}`}
+          </span>
+        ))}
+      </p>
+    );
+  };
+
+  const isOwnComment = (comment: CommentView): boolean =>
+    Boolean(
+      currentUserEmail &&
+        comment.author_email &&
+        comment.author_email.toLowerCase() === currentUserEmail.toLowerCase(),
+    );
+
+  const replyingToThread = replyTo ? comments.find((comment) => comment.id === replyTo) ?? null : null;
+
+  const renderCardEntry = (comment: CommentView, depth = 0): React.ReactElement => {
+    const mine = isOwnComment(comment);
+    const author = comment.author_label ?? comment.author_email ?? 'unknown';
+    const bandClass =
+      depth === 0
+        ? 'curio-chat-item px-3.5 py-2.5'
+        : depth === 1
+          ? 'curio-chat-item-nested-1 py-2.5 pl-6 pr-3.5'
+          : 'curio-chat-item-nested-2 py-2.5 pl-9 pr-3.5';
+
+    return (
+      <div
+        className={`${bandClass} text-sm`}
+        data-testid={depth > 0 ? 'comment-reply-bubble' : 'comment-bubble'}
+        data-comment-id={comment.id}
+        data-depth={depth}
+        data-own={mine ? 'true' : 'false'}
+      >
+        <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-[var(--color-muted)]">
+          <span className="font-semibold text-[var(--color-ink)]">{author}</span>
+          {comment.author_via === 'agent' ? (
+            <span
+              data-testid={comment.agent_name ? 'comment-agent-name-pill' : 'comment-agent-badge'}
+              className={`curio-chat-pill border border-[var(--color-info)] bg-[var(--color-info-soft)] px-1.5 py-0.5 font-mono text-[10px] tracking-wide text-[var(--color-info)] ${
+                comment.agent_name ? '' : 'uppercase'
+              }`}
+            >
+              {comment.agent_name ? `@${comment.agent_name}` : 'agent'}
+            </span>
+          ) : null}
+          {comment.author_via !== 'agent' &&
+          (comment.sent_to_agent || /(^|\s)@(agent|pi)\b/i.test(comment.body)) ? (
+            <span
+              data-testid="comment-sent-to-agent-badge"
+              title="Sent to connected agent"
+              className="curio-chat-pill border border-[var(--color-warning)] bg-[var(--color-warning-soft)] px-1.5 py-0.5 font-mono text-[10px] uppercase tracking-wide text-[var(--color-warning)]"
+            >
+              sent to agent
+            </span>
+          ) : null}
+          <time dateTime={new Date(comment.created_at).toISOString()}>
+            {new Date(comment.created_at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
+          </time>
+        </div>
+
+        {editingId === comment.id ? (
+          <form
+            onSubmit={(event) => {
+              event.preventDefault();
+              void saveEdit(comment.id);
+            }}
+            className="mt-1.5 space-y-1.5"
+          >
+            <textarea
+              autoFocus
+              rows={3}
+              value={editDraft}
+              onChange={(event) => setEditDraft(event.target.value)}
+              onKeyDown={(event) => {
+                if (event.key === 'Escape') {
+                  setEditingId(null);
+                  setEditDraft('');
+                } else if (event.key === 'Enter' && (event.metaKey || event.ctrlKey)) {
+                  event.preventDefault();
+                  void saveEdit(comment.id);
+                }
+              }}
+              aria-label="Edit comment"
+              data-testid="edit-comment-input"
+              className="w-full border border-[var(--color-line-strong)] bg-[var(--color-surface)] px-2 py-1 text-sm text-[var(--color-ink)]"
+            />
+            <div className="flex items-center justify-end gap-1.5">
+              <button
+                type="button"
+                disabled={savingEdit}
+                data-testid="edit-comment-cancel"
+                onClick={() => {
+                  setEditingId(null);
+                  setEditDraft('');
+                }}
+                className="border border-[var(--color-line)] bg-[var(--color-surface)] px-2 py-0.5 text-xs text-[var(--color-ink-soft)] hover:bg-[var(--color-surface-hover)]"
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                disabled={savingEdit || editDraft.trim().length === 0}
+                data-testid="edit-comment-save"
+                className="border border-[var(--color-ink)] bg-[var(--color-ink)] px-2 py-0.5 text-xs font-medium text-[var(--color-ink-inverted)] hover:bg-[var(--color-ink-soft)] disabled:opacity-50"
+              >
+                {savingEdit ? 'Saving…' : 'Save'}
+              </button>
+            </div>
+          </form>
+        ) : (
+          <p className="mt-1 whitespace-pre-wrap break-words text-[var(--color-ink-soft)] leading-relaxed">
+            {comment.body}
+          </p>
+        )}
+
+        {mentionChipList(comment)}
+        {reactionRow(comment, false)}
+
+        {(() => {
+          const active = agentProgress.filter((entry) => entry.comment_id === comment.id);
+          if (active.length === 0) return null;
+          return (
+            <div className="mt-1.5 space-y-1" role="status" aria-live="polite" data-testid="agent-progress-indicator">
+              {active.map((entry) => (
+                <p
+                  key={`${entry.comment_id}:${entry.handle}`}
+                  className="flex items-center gap-1.5 border border-[var(--color-info)] bg-[var(--color-info-soft)] px-2 py-1 font-mono text-[11px] text-[var(--color-info)]"
+                >
+                  <span
+                    className="inline-block h-1.5 w-1.5 shrink-0 animate-pulse bg-[var(--color-info)]"
+                    aria-hidden="true"
+                  />
+                  <span className="min-w-0 flex-1 truncate">
+                    @{entry.handle} is {entry.phase}…{entry.detail ? ` (${entry.detail})` : ''} · react 🚫 to cancel
+                  </span>
+                </p>
+              ))}
+            </div>
+          );
+        })()}
+
+        <div className="mt-1.5 flex items-center gap-2.5 text-xs">
+          {canReact ? (
+            <button
+              type="button"
+              aria-label="Add reaction"
+              title="Add reaction"
+              data-testid="add-reaction-trigger"
+              onClick={() => togglePickerFor(comment.id)}
+              className="grid h-5 w-5 place-items-center text-[var(--color-muted)] hover:text-[var(--color-ink)]"
+            >
+              <SmilePlus className="h-3.5 w-3.5" aria-hidden="true" />
+            </button>
+          ) : null}
+          {canComment ? (
+            <button
+              type="button"
+              data-testid={`reply-to-${comment.id}`}
+              className="text-[var(--color-muted)] hover:text-[var(--color-ink)] hover:underline"
+              onClick={() => {
+                setReplyTo(comment.id);
+                textareaRef.current?.focus();
+              }}
+            >
+              Reply
+            </button>
+          ) : null}
+          {mine && editingId !== comment.id ? (
+            <button
+              type="button"
+              data-testid={`edit-comment-${comment.id}`}
+              className="text-[var(--color-muted)] hover:text-[var(--color-ink)] hover:underline"
+              onClick={() => {
+                setEditingId(comment.id);
+                setEditDraft(comment.body);
+              }}
+            >
+              Edit
+            </button>
+          ) : null}
+          {mine || isArtifactOwner ? (
+            <button
+              type="button"
+              data-testid={`delete-comment-${comment.id}`}
+              className="text-[var(--color-danger)] hover:underline"
+              onClick={() => setPendingDelete(comment)}
+            >
+              Delete
+            </button>
+          ) : null}
+        </div>
+      </div>
+    );
+  };
+
+  const renderNestedList = (parentId: string, depth: number, visited: Set<string>): React.ReactElement | null => {
+    const childReplies = replies(parentId);
+    if (childReplies.length === 0) return null;
+    return (
+      <ul data-testid="comment-replies" data-depth={depth} className="m-0 list-none p-0">
+        {childReplies.map((child) => {
+          if (visited.has(child.id)) return null;
+          const nextVisited = new Set(visited);
+          nextVisited.add(child.id);
+          return (
+            <li key={child.id}>
+              {renderCardEntry(child, depth)}
+              {renderNestedList(child.id, depth + 1, nextVisited)}
+            </li>
+          );
+        })}
+      </ul>
+    );
+  };
+
+  const renderThreadCard = (thread: CommentView): React.ReactElement => {
+    const visited = new Set<string>([thread.id]);
+    return (
+      <li key={thread.id} className="curio-chat-card text-sm">
+        <div className="curio-chat-card-header flex items-center justify-between gap-2 px-3 py-2 text-xs">
+          {thread.anchor ? (
+            <button
+              type="button"
+              onClick={() => onJump?.(thread.anchor as CommentAnchorView)}
+              className="min-w-0 flex-1 truncate text-left font-mono text-[11px] text-[var(--color-ink-soft)] underline decoration-dotted hover:text-[var(--color-ink)]"
+              data-testid="comment-anchor"
+            >
+              ↳ {describeAnchor(thread.anchor)}
+            </button>
+          ) : (
+            <span className="font-mono text-[11px] text-[var(--color-muted)]">v{thread.version}</span>
+          )}
+          {thread.resolved_at ? (
+            <span className="curio-chat-pill shrink-0 border border-[var(--color-success)] bg-[var(--color-success-soft)] px-1.5 py-0.5 font-mono text-[10px] uppercase tracking-wide text-[var(--color-success)]">
+              resolved
+            </span>
+          ) : canComment ? (
+            <button
+              type="button"
+              className="shrink-0 font-medium text-[var(--color-muted)] hover:text-[var(--color-ink)]"
+              onClick={() => void resolve(thread.id)}
+            >
+              ✓ Resolve
+            </button>
+          ) : null}
+        </div>
+
+        {renderCardEntry(thread, 0)}
+        {renderNestedList(thread.id, 1, visited)}
+
+        {canComment ? (
+          <button
+            type="button"
+            onClick={() => {
+              setReplyTo(thread.id);
+              textareaRef.current?.focus();
+            }}
+            className="block w-full bg-[var(--color-surface)] px-3.5 py-2 text-left text-xs text-[var(--color-muted)] hover:bg-[var(--color-surface-hover)] hover:text-[var(--color-ink)]"
+          >
+            Reply to thread…
+          </button>
+        ) : null}
+      </li>
+    );
+  };
+
+  return (
+    <section aria-label="Comments" className="border border-[var(--color-line)] bg-[var(--color-surface)]">
+      <div className="flex items-center gap-2 border-b border-[var(--color-line)] p-3">
+        <h2 className="font-mono text-[11px] uppercase tracking-[0.12em] text-[var(--color-muted)]">Comments</h2>
+        <label className="ml-auto flex items-center gap-1 text-xs text-[var(--color-muted)]">
+          <input type="checkbox" checked={showResolved} onChange={(event) => setShowResolved(event.target.checked)} />
+          show resolved
+        </label>
+      </div>
+
+      <ul className="max-h-[28rem] space-y-3 overflow-auto p-3">
+        {threads
+          .filter((thread) => showResolved || thread.resolved_at === null)
+          .map((thread) => renderThreadCard(thread))}
+        {threads.length === 0 ? <li className="p-2 text-sm text-[var(--color-muted)]">No comments yet.</li> : null}
+      </ul>
+
+      {canComment ? (
+        <form
+          className="border-t border-[var(--color-line)] p-3"
+          onSubmit={(event) => {
+            event.preventDefault();
+            void submit(replyTo);
+          }}
+        >
+          {replyingToThread ? (
+            <p className="mb-1.5 flex items-center justify-between border border-[var(--color-line)] bg-[var(--color-surface-weak)] px-2 py-1 text-xs text-[var(--color-muted)]">
+              <span className="truncate">
+                Replying to <strong className="text-[var(--color-ink)]">{replyingToThread.author_label ?? replyingToThread.author_email ?? 'thread'}</strong>
+              </span>
+              <button type="button" onClick={() => setReplyTo(null)} className="ml-2 underline">
+                Cancel
+              </button>
+            </p>
+          ) : null}
+          {replyTo === null && getAnchor ? (
+            <div className="mb-1 flex flex-wrap items-center gap-2 text-xs text-[var(--color-muted)]">
+              <label className="flex items-center gap-1">
+                <input
+                  type="checkbox"
+                  checked={anchorSelection}
+                  onChange={(event) => setAnchorSelection(event.target.checked)}
+                />
+                Anchor to my current selection
+              </label>
+              {composerAnchor ? (
+                <span className="border border-[var(--color-line)] bg-[var(--color-surface-weak)] px-2 py-0.5 font-mono text-[var(--color-ink-soft)]" data-testid="composer-anchor">
+                  ↳ {describeAnchor(composerAnchor)}
+                  <button
+                    type="button"
+                    onClick={() => setComposerAnchor(null)}
+                    className="ml-1 underline"
+                    aria-label="Clear anchor"
+                  >
+                    ×
+                  </button>
+                </span>
+              ) : null}
+            </div>
+          ) : null}
+          <label className="sr-only" htmlFor="comment-body">
+            Comment
+          </label>
+          <div className="relative">
+            <textarea
+              id="comment-body"
+              ref={textareaRef}
+              value={body}
+              onFocus={captureAnchor}
+              onKeyDown={(event) => {
+                if (!mention || candidates.length === 0) return;
+                if (event.key === 'ArrowDown') {
+                  event.preventDefault();
+                  setMentionIndex((current) => (current + 1) % candidates.length);
+                } else if (event.key === 'ArrowUp') {
+                  event.preventDefault();
+                  setMentionIndex((current) => (current - 1 + candidates.length) % candidates.length);
+                } else if (event.key === 'Enter' || event.key === 'Tab') {
+                  event.preventDefault();
+                  const candidate = candidates[mentionIndex];
+                  if (candidate) insertMention(candidate);
+                } else if (event.key === 'Escape') {
+                  event.preventDefault();
+                  setMention(null);
+                }
+              }}
+              onChange={(event) => {
+                captureAnchor();
+                setBody(event.target.value);
+                syncMention(event.target.value, event.target.selectionStart ?? event.target.value.length);
+              }}
+              rows={3}
+              className="w-full border border-[var(--color-line-strong)] bg-[var(--color-surface)] px-2 py-1.5 text-sm text-[var(--color-ink)]"
+              placeholder="Leave a comment for the team or the next agent… Type @ to mention someone."
+              aria-autocomplete="list"
+              aria-expanded={mention !== null && candidates.length > 0}
+            />
+            {mention && candidates.length > 0 ? (
+              <ul
+                role="listbox"
+                aria-label="Mention a teammate or group"
+                data-testid="mention-popover"
+                className="curio-overlay-shadow absolute left-0 top-full z-30 mt-1 max-h-52 w-full overflow-auto border border-[var(--color-line-strong)] bg-[var(--color-surface)] p-1 text-sm"
+              >
+                {candidates.map((candidate, index) => (
+                  <li key={`${candidate.kind}:${candidate.value}`}>
+                    <button
+                      type="button"
+                      role="option"
+                      aria-selected={index === mentionIndex}
+                      data-touch-target
+                      onMouseDown={(event) => {
+                        event.preventDefault();
+                        insertMention(candidate);
+                      }}
+                      className={`flex w-full items-center gap-2 px-2 py-1 text-left ${
+                        index === mentionIndex ? 'bg-[var(--color-surface-hover)]' : ''
+                      }`}
+                    >
+                      <span
+                        className={`border px-1.5 py-0.5 font-mono text-[10px] uppercase tracking-wide ${
+                          candidate.kind === 'agent'
+                            ? 'border-[var(--color-info)] bg-[var(--color-info-soft)] text-[var(--color-info)]'
+                            : 'border-[var(--color-line)] text-[var(--color-muted)]'
+                        }`}
+                      >
+                        {candidate.kind === 'agent' ? (candidate.online ? 'agent · on' : 'agent') : candidate.kind}
+                      </span>
+                      <span className="min-w-0 flex-1 truncate">{candidate.value}</span>
+                    </button>
+                  </li>
+                ))}
+              </ul>
+            ) : null}
+          </div>
+          <div className="mt-2 flex items-center gap-2">
+            <button type="submit" disabled={busy} className="border border-[var(--color-ink)] bg-[var(--color-ink)] px-3 py-1.5 text-sm font-medium text-[var(--color-ink-inverted)] hover:bg-[var(--color-ink-soft)] disabled:opacity-60">
+              {busy ? 'Posting…' : 'Post comment'}
+            </button>
+            <button
+              type="button"
+              disabled={busy}
+              onClick={() => void submit(replyTo, true)}
+              className="border border-[var(--color-line)] px-3 py-1.5 text-sm text-[var(--color-ink)] hover:bg-[var(--color-surface-hover)] disabled:opacity-60"
+              data-testid="send-to-agent"
+            >
+              Send to agent
+            </button>
+            {replyTo ? (
+              <button type="button" onClick={() => setReplyTo(null)} className="text-xs text-[var(--color-muted)] underline">
+                Cancel reply
+              </button>
+            ) : null}
+          </div>
+          {error ? (
+            <p className="mt-2 text-xs text-[var(--color-danger)]" role="alert">
+              {error}
+            </p>
+          ) : null}
+        </form>
+      ) : (
+        <p className="border-t border-[var(--color-line)] p-3 text-xs text-[var(--color-muted)]">
+          Comments are disabled here. Contributors and above can comment on private artifacts.
+        </p>
+      )}
+
+      <Dialog.Root
+        open={pendingDelete !== null}
+        onOpenChange={(next) => {
+          if (!next && !deleting) setPendingDelete(null);
+        }}
+      >
+        <Dialog.Portal>
+          <Dialog.Overlay className="fixed inset-0 z-40 bg-black/40" />
+          <Dialog.Content
+            data-testid="delete-comment-dialog"
+            className="curio-overlay-shadow fixed left-1/2 top-1/2 z-50 w-[min(26rem,calc(100vw-2rem))] -translate-x-1/2 -translate-y-1/2 border border-[var(--color-line-strong)] bg-[var(--color-surface)] p-5 text-sm text-[var(--color-ink)] outline-none"
+          >
+            <Dialog.Title className="font-mono text-base font-medium text-[var(--color-ink)]">
+              Delete comment
+            </Dialog.Title>
+            <Dialog.Description className="mt-2 text-sm text-[var(--color-muted)]">
+              {pendingDelete && countDescendants(pendingDelete.id) > 0
+                ? `Delete this comment and its ${countDescendants(pendingDelete.id)} nested ${countDescendants(pendingDelete.id) === 1 ? 'reply' : 'replies'}? This cannot be undone.`
+                : 'Delete this comment? This cannot be undone.'}
+            </Dialog.Description>
+            <div className="mt-5 flex items-center justify-end gap-2">
+              <Dialog.Close asChild>
+                <button
+                  type="button"
+                  disabled={deleting}
+                  data-testid="delete-comment-cancel"
+                  className="border border-[var(--color-line)] bg-[var(--color-surface)] px-3 py-1.5 text-sm text-[var(--color-ink-soft)] hover:bg-[var(--color-surface-hover)] disabled:opacity-50"
+                >
+                  Cancel
+                </button>
+              </Dialog.Close>
+              <button
+                type="button"
+                disabled={deleting}
+                onClick={() => void confirmDelete()}
+                data-testid="delete-comment-confirm"
+                className="border border-[var(--color-danger)] bg-[var(--color-danger)] px-3 py-1.5 text-sm font-medium text-[var(--color-danger-ink)] hover:opacity-90 disabled:opacity-50"
+              >
+                {deleting ? 'Deleting…' : 'Delete comment'}
+              </button>
+            </div>
+          </Dialog.Content>
+        </Dialog.Portal>
+      </Dialog.Root>
+    </section>
+  );
+}

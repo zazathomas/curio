@@ -1,0 +1,20 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "curio.fullname" . }}
+  labels:
+    {{- include "curio.labels" . | nindent 4 }}
+    app.kubernetes.io/component: server
+spec:
+  type: ClusterIP
+  {{- if or (gt (int .Values.server.replicaCount) 1) .Values.autoscaling.enabled }}
+  sessionAffinity: ClientIP
+  {{- end }}
+  selector:
+    {{- include "curio.selectorLabels" . | nindent 4 }}
+    app.kubernetes.io/component: server
+  ports:
+    - name: http
+      port: {{ .Values.server.port }}
+      targetPort: http
+      protocol: TCP

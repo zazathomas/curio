@@ -1,0 +1,76 @@
+# Local development: SQLite, no SMTP required, Mailpit for inspecting email.
+#   docker compose -f docker-compose.dev.yml up --build
+services:
+  app:
+    build: .
+    ports:
+      # Loopback-only: this file runs AUTH_MODE=local.
+      - "127.0.0.1:3000:3000"
+    environment:
+      NODE_ENV: production
+      BASE_URL: http://localhost:3000
+      RENDER_ORIGIN: ${RENDER_ORIGIN:-}
+      SQLITE_PATH: /data/curio.db
+      SESSION_SECRET: ${SESSION_SECRET:-dev-only-session-secret-dev-only-32}
+      AUTH_MODE: local
+      # A container's socket peer is the bridge gateway, not
+      # 127.0.0.1, so local sign-in needs this opt-in. Off by
+      # default: container bridge connections require an explicit
+      # per-deployment opt-in (ALLOW_NON_LOOPBACK_LOCAL_AUTH=true).
+      # Enable it only while the published port stays bound to
+      # loopback (as above).
+      ALLOW_NON_LOOPBACK_LOCAL_AUTH: ${ALLOW_NON_LOOPBACK_LOCAL_AUTH:-false}
+      LOCAL_DEV_AUTO_LOGIN: ${LOCAL_DEV_AUTO_LOGIN:-false}
+      # Non-operator account for probes and smoke tests, so automated checks never
+      # run as OPERATOR_EMAILS. Sign in with:
+      #   curl -s -X POST http://localhost:3000/auth/local-login \
+      #     -H 'content-type: application/json' -d '{"email":"tester@localhost"}'
+      # Must not be listed in OPERATOR_EMAILS (the server refuses to start if it is).
+      LOCAL_TEST_USER_EMAIL: ${LOCAL_TEST_USER_EMAIL:-tester@localhost}
+      SMTP_HOST: mailpit
+      SMTP_PORT: "1025"
+      SMTP_FROM: curio@localhost
+      SMTP_TLS: "false"
+      POLICY_PUBLIC_LINKS: "true"
+      OPERATOR_EMAILS: ${OPERATOR_EMAILS:-operator@localhost}
+      LOG_LEVEL: info
+      EXPORT_WORKER_MODE: queue
+      EXPORT_QUEUE_DIR: /data/export-queue
+    volumes:
+      - curio-data:/data
+    depends_on:
+      - mailpit
+      - export-worker
+
+  export-worker:
+    build: .
+    command:
+      - node
+      - /app/export-worker/dist/index.js
+      - --queue
+      - /data/export-queue
+    environment:
+      NODE_ENV: production
+      EXPORT_NO_NETWORK: "1"
+      EXPORT_QUEUE_DIR: /data/export-queue
+      CHROMIUM_PATH: /usr/bin/chromium
+    volumes:
+      - curio-data:/data
+    network_mode: none
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 512m
+
+  mailpit:
+    image: axllent/mailpit:latest
+    ports:
+      - "8025:8025"
+      - "1025:1025"
+
+volumes:
+  curio-data:

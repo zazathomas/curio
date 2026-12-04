@@ -1,0 +1,804 @@
+@import 'tailwindcss';
+
+/*
+ * OpenCode design language tokens (OPENCODE-DESIGN-PLAN.md §1).
+ *
+ * Pure achromatic 11-step neutral ramp — never cool slate/blue-gray tints. Primary
+ * actions use monochrome inverted ink; blue is reserved strictly for inline links and
+ * `:focus-visible` rings. Light is the default theme; `theme-boot.js` sets
+ * `data-theme="dark"` / `"high-contrast"` on <html> before first paint and `useTheme()`
+ * keeps it in sync. Every color in the app references these custom properties.
+ *
+ * Typography is local-only (zero external font CDN requests — Curio stays air-gap safe):
+ * monospace display/technical chrome + a sans body stack.
+ *
+ * Contrast is verified by apps/web/test/theme-contrast.test.ts and
+ * apps/web/test/opencode-design.test.ts:
+ *   - muted/faint/body/status text >= 4.5:1 against surface and canvas in Light & Dark
+ *   - high-contrast theme: >= 7:1 text with pure black/white borders
+ */
+@theme {
+  --font-sans: Inter, ui-sans-serif, system-ui, -apple-system, 'Segoe UI', sans-serif;
+  --font-mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'Liberation Mono', 'Courier New', monospace;
+}
+
+:root {
+  color-scheme: light;
+
+  /* Type stacks (local/system only — no font CDN). */
+  --font-sans: Inter, ui-sans-serif, system-ui, -apple-system, 'Segoe UI', sans-serif;
+  --font-mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'Liberation Mono', 'Courier New', monospace;
+
+  /* Surfaces — grey-1 … grey-4 */
+  --color-canvas: #fbfbfb; /* grey-1 */
+  --color-surface: #ffffff; /* grey-2 */
+  --color-surface-weak: #f5f5f5; /* grey-3 */
+  --color-surface-hover: #eeeeee; /* grey-4 */
+  --color-surface-elevated: #f5f5f5; /* alias: quiet bands, table headers */
+
+  /* Lines — grey-5 / grey-6 */
+  --color-line: #e0e0e0;
+  --color-line-strong: #d2d2d2;
+
+  /* Text — grey-7 … grey-11 */
+  --color-faint: #666666; /* nav indices [1], metadata (tuned to AA on hover fills) */
+  --color-muted: #5c5c5c; /* secondary labels, timestamps */
+  --color-ink-soft: #3a3a3a; /* body prose */
+  --color-ink: #161616; /* primary ink + primary button fill */
+  --color-ink-inverted: #ffffff; /* text on inverted ink */
+
+  /* Links + focus ring only (never a primary fill). */
+  --color-accent: #3b5cf6;
+  --color-accent-ink: #ffffff;
+  --color-accent-soft: #eef1fe;
+
+  /* Status */
+  --color-danger: #c92a2a;
+  --color-danger-ink: #ffffff;
+  --color-danger-soft: #fdf0f0;
+  --color-success: #157a3c;
+  --color-success-soft: #eef7f1;
+  --color-warning: #9a5b00;
+  --color-warning-soft: #fdf6ea;
+  --color-info: #1c4ed8;
+  --color-info-soft: #eef4ff;
+
+  /* Terminal-style code surfaces stay dark in every theme (monochrome ink block). */
+  --color-code-bg: #161616;
+  --color-code-ink: #fafafa;
+
+  /* Error stage dot-grid canvas */
+  --grid-dot: rgba(0, 0, 0, 0.07);
+}
+
+:root[data-theme='dark'] {
+  color-scheme: dark;
+
+  --color-canvas: #0c0c0c;
+  --color-surface: #161616;
+  --color-surface-weak: #1a1a1a;
+  --color-surface-hover: #242424;
+  --color-surface-elevated: #1a1a1a;
+
+  --color-line: #2e2e2e;
+  --color-line-strong: #4b4b4b;
+
+  --color-faint: #8f8f8f;
+  --color-muted: #9e9e9e;
+  --color-ink-soft: #c7c7cc;
+  --color-ink: #fafafa;
+  --color-ink-inverted: #0c0c0c;
+
+  --color-accent: #4f8bff;
+  --color-accent-ink: #0c0c0c;
+  --color-accent-soft: #1d2440;
+
+  --color-danger: #ff453a;
+  --color-danger-ink: #0c0c0c;
+  --color-danger-soft: #331513;
+  --color-success: #30d158;
+  --color-success-soft: #12291e;
+  --color-warning: #ff9f0a;
+  --color-warning-soft: #33290f;
+  --color-info: #8ab6ff;
+  --color-info-soft: #17284a;
+
+  --color-code-bg: #050505;
+  --color-code-ink: #f5f5f5;
+  --grid-dot: rgba(255, 255, 255, 0.06);
+}
+
+:root[data-theme='high-contrast'] {
+  color-scheme: light;
+
+  --color-canvas: #ffffff;
+  --color-surface: #ffffff;
+  --color-surface-weak: #f2f2f2;
+  --color-surface-hover: #e5e5e5;
+  --color-surface-elevated: #f2f2f2;
+
+  /* Pure black/white borders and >= 7:1 text contrast (verified by unit test). */
+  --color-line: #000000;
+  --color-line-strong: #000000;
+
+  --color-faint: #000000;
+  --color-muted: #000000;
+  --color-ink-soft: #000000;
+  --color-ink: #000000;
+  --color-ink-inverted: #ffffff;
+
+  --color-accent: #0000ee;
+  --color-accent-ink: #ffffff;
+  --color-accent-soft: #ffffff;
+
+  --color-danger: #b00000;
+  --color-danger-ink: #ffffff;
+  --color-danger-soft: #ffffff;
+  --color-success: #006400;
+  --color-success-soft: #ffffff;
+  --color-warning: #7a4200;
+  --color-warning-soft: #ffffff;
+  --color-info: #0000ee;
+  --color-info-soft: #ffffff;
+
+  --color-code-bg: #000000;
+  --color-code-ink: #ffffff;
+  --grid-dot: transparent;
+}
+
+html,
+body,
+#root {
+  height: 100%;
+}
+
+body {
+  margin: 0;
+  background: var(--color-canvas);
+  color: var(--color-ink);
+  font-family: var(--font-sans);
+  -webkit-font-smoothing: antialiased;
+}
+
+/*
+ * OpenCode geometry: razor-sharp 0px corners everywhere — no bubbly cards or pills.
+ * Declared unlayered so no utility class can reintroduce a radius; Tailwind's
+ * `rounded-*` utilities are intentionally absent from the source as well
+ * (enforced by apps/web/test/opencode-design.test.ts).
+ */
+*,
+*::before,
+*::after {
+  border-radius: 0;
+}
+
+/*
+ * OpenCode typography: light monospace display headings (weight 400, tight tracking)
+ * over clean sans body copy. Unlayered so heading weight stays 400 even where a
+ * component carries a `font-semibold` utility.
+ */
+/* `.prose` is artifact-authored content: it keeps its own document typography so the
+   in-app editor/preview still matches what the sandboxed render publishes. */
+:is(h1, h2, h3):not(.prose h1, .prose h2, .prose h3) {
+  font-family: var(--font-mono);
+  font-weight: 400;
+}
+
+.prose p {
+  margin: 0.65rem 0;
+  line-height: 1.65;
+}
+
+.prose p:first-child {
+  margin-top: 0;
+}
+
+.prose h1 {
+  margin: 0 0 0.75rem;
+  font-size: 1.75rem;
+  font-weight: 600;
+  line-height: 1.25;
+}
+
+.prose h2 {
+  margin: 1.5rem 0 0.6rem;
+  font-size: 1.35rem;
+  font-weight: 600;
+  line-height: 1.3;
+}
+
+.prose h3 {
+  margin: 1.25rem 0 0.5rem;
+  font-size: 1.125rem;
+  font-weight: 600;
+  line-height: 1.35;
+}
+
+.prose h4 {
+  margin: 1rem 0 0.4rem;
+  font-size: 1rem;
+  font-weight: 600;
+  line-height: 1.4;
+}
+
+.prose a {
+  color: var(--color-accent);
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
+.prose :not(pre) > code {
+  background: var(--color-surface-weak);
+  border: 1px solid var(--color-line);
+  padding: 0.1rem 0.35rem;
+  font-size: 0.875em;
+  color: var(--color-ink);
+}
+
+.prose pre {
+  margin: 0.85rem 0;
+  overflow-x: auto;
+}
+
+.prose blockquote:not([data-callout]) {
+  margin: 0.85rem 0;
+  padding: 0.25rem 0 0.25rem 1rem;
+  border-left: 3px solid var(--color-line-strong);
+  color: var(--color-muted);
+  font-style: italic;
+}
+
+.prose blockquote:not([data-callout]) p {
+  margin: 0.25rem 0;
+}
+
+.prose img {
+  max-width: 100%;
+  height: auto;
+  margin: 0.75rem 0;
+  border: 1px solid var(--color-line);
+}
+
+.prose ul {
+  list-style-type: disc;
+  padding-left: 1.5rem;
+  margin: 0.5rem 0;
+}
+
+.prose ol {
+  list-style-type: decimal;
+  padding-left: 1.5rem;
+  margin: 0.5rem 0;
+}
+
+.prose ul ul {
+  list-style-type: circle;
+  margin: 0.25rem 0;
+}
+
+.prose ol ol {
+  list-style-type: lower-alpha;
+  margin: 0.25rem 0;
+}
+
+.prose li {
+  margin: 0.2rem 0;
+}
+
+.prose li > p {
+  margin: 0.2rem 0;
+}
+
+.prose li:has(> input[type='checkbox']),
+.prose li:has(> p > input[type='checkbox']) {
+  list-style-type: none;
+  margin-left: -1.25rem;
+}
+
+.prose input[type='checkbox'] {
+  margin-right: 0.5rem;
+  accent-color: var(--color-ink);
+  vertical-align: middle;
+}
+
+.prose hr {
+  border: 0;
+  border-top: 1px solid var(--color-line);
+  margin: 1rem 0;
+}
+
+h1:not(.prose h1) {
+  letter-spacing: -0.03em;
+  line-height: 1.1;
+}
+
+h2:not(.prose h2) {
+  letter-spacing: -0.01em;
+}
+
+kbd,
+code,
+pre,
+samp {
+  font-family: var(--font-mono);
+}
+
+*:focus-visible {
+  outline: 2px solid var(--color-accent);
+  outline-offset: 2px;
+}
+
+/*
+ * Floating overlays only (command palette, dialogs, toast stack, dropdowns): a crisp
+ * 1px frame plus minimal elevation. Cards, tables, and headers stay flat.
+ */
+.curio-overlay-shadow {
+  box-shadow: 0 4px 12px rgba(0, 0, 0, 0.08);
+}
+
+:root[data-theme='dark'] .curio-overlay-shadow {
+  box-shadow: 0 4px 12px rgba(0, 0, 0, 0.32);
+}
+
+:root[data-theme='high-contrast'] .curio-overlay-shadow {
+  box-shadow: 0 0 0 1px var(--color-line);
+}
+
+/*
+ * Disabled checkboxes (UI checklist): a bare `disabled` attribute left the Public link
+ * and Allow embedding toggles looking enabled. Native rendering is kept; the dimmed
+ * opacity plus a not-allowed cursor reads as inactive in every theme.
+ */
+input[type='checkbox']:disabled {
+  cursor: not-allowed;
+  opacity: 0.45;
+}
+
+/*
+ * Scroll affordances: a thin, always-visible, sharp-cornered scrollbar for any
+ * overflow container (`overflow-y-auto curio-scrollbar`). The standard properties cover
+ * Firefox and Chromium 121+; the WebKit pseudo-elements only apply where
+ * `scrollbar-color` is unsupported, so the two never fight. Thumb = line-strong,
+ * track = surface-weak, which is pure black on paper-white under high-contrast.
+ */
+.curio-scrollbar {
+  scrollbar-width: thin;
+  scrollbar-color: var(--color-line-strong) var(--color-surface-weak);
+}
+
+/* Visitors who asked for more contrast get an ink thumb instead of a hairline one. */
+@media (prefers-contrast: more) {
+  .curio-scrollbar {
+    scrollbar-color: var(--color-ink) var(--color-surface-weak);
+  }
+}
+
+@supports not (scrollbar-color: auto) {
+  /* A non-auto scrollbar-width would switch the pseudo-elements below off. */
+  .curio-scrollbar {
+    scrollbar-width: auto;
+  }
+
+  .curio-scrollbar::-webkit-scrollbar {
+    width: 10px;
+    height: 10px;
+    border-radius: 0;
+  }
+
+  .curio-scrollbar::-webkit-scrollbar-track {
+    background: var(--color-surface-weak);
+    border-radius: 0;
+  }
+
+  .curio-scrollbar::-webkit-scrollbar-thumb {
+    background: var(--color-line-strong);
+    border-radius: 0;
+  }
+}
+
+/*
+ * Horizontal-scroll edge fades (HorizontalScrollContainer). Each is painted on a
+ * `pointer-events: none` overlay pinned to the left or right edge of a scroll
+ * container, fading from transparent to the surface colour so clipped columns read
+ * as "more this way". A gradient rather than a drop shadow keeps tables flat.
+ */
+.curio-scroll-fade-left {
+  pointer-events: none;
+  background: linear-gradient(to left, transparent, var(--color-surface));
+}
+
+.curio-scroll-fade-right {
+  pointer-events: none;
+  background: linear-gradient(to right, transparent, var(--color-surface));
+}
+
+/* High-contrast theme: thicken the focus ring so it is unmistakable. */
+:root[data-theme='high-contrast'] *:focus-visible {
+  outline-width: 3px;
+}
+
+.skip-link {
+  position: absolute;
+  left: -999px;
+  top: 0;
+  background: var(--color-ink);
+  color: var(--color-ink-inverted);
+  padding: 0.5rem 1rem;
+  z-index: 100;
+}
+
+.skip-link:focus {
+  left: 0;
+}
+
+[data-region-focused='true'] {
+  box-shadow: inset 0 0 0 2px var(--color-ink);
+}
+
+/*
+ * Mobile safe areas (UI-UX U1): notch/home-indicator padding for standalone PWA use.
+ * Layered in `@layer base` so Tailwind `px-*` / `py-*` utilities still win on desktop
+ * instead of being zeroed out by `env(safe-area-inset-*, 0px)`.
+ */
+@layer base {
+  .safe-top {
+    padding-top: env(safe-area-inset-top, 0px);
+  }
+  .safe-x {
+    padding-left: env(safe-area-inset-left, 0px);
+    padding-right: env(safe-area-inset-right, 0px);
+  }
+  .safe-bottom {
+    padding-bottom: env(safe-area-inset-bottom, 0px);
+  }
+}
+
+/*
+ * Loading skeletons (UI-UX U1): subtle pulse; the global reduced-motion rule below
+ * stops the animation for people who ask for less motion.
+ */
+@keyframes curio-skeleton-pulse {
+  0%,
+  100% {
+    opacity: 1;
+  }
+  50% {
+    opacity: 0.55;
+  }
+}
+
+.skeleton {
+  background: var(--color-line);
+  animation: curio-skeleton-pulse 1.6s ease-in-out infinite;
+}
+
+/* Toast entrance (UI-UX U1). */
+@keyframes curio-toast-in {
+  from {
+    opacity: 0;
+    transform: translateY(8px);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+.toast-in {
+  animation: curio-toast-in 160ms ease-out;
+}
+
+/* Drawer entrances (UI-UX U2): mobile nav from the left, side rail from the right. */
+@keyframes curio-overlay-in {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+@keyframes curio-drawer-in-left {
+  from {
+    transform: translateX(-100%);
+  }
+  to {
+    transform: none;
+  }
+}
+
+@keyframes curio-drawer-in-right {
+  from {
+    transform: translateX(100%);
+  }
+  to {
+    transform: none;
+  }
+}
+
+.curio-overlay-in {
+  animation: curio-overlay-in 150ms ease-out;
+}
+
+.curio-drawer-in-left {
+  animation: curio-drawer-in-left 200ms ease-out;
+}
+
+.curio-drawer-in-right {
+  animation: curio-drawer-in-right 200ms ease-out;
+}
+
+/*
+ * Focus / full-screen mode (UI-UX U5): hide the app chrome so the artifact canvas
+ * fills the viewport. Toggled as a class on <html> by ArtifactPage.
+ */
+html.curio-focus [data-app-header],
+html.curio-focus [data-app-footer],
+html.curio-focus [data-branding-banner],
+html.curio-focus [data-breadcrumbs],
+html.curio-focus aside[data-comment-rail],
+html.curio-focus [data-artifact-toolbar] {
+  display: none !important;
+}
+
+html.curio-focus [data-app-content] {
+  max-width: none !important;
+  padding: 0 !important;
+  gap: 0 !important;
+}
+
+html.curio-focus [data-artifact-canvas] {
+  min-height: 100dvh;
+}
+
+html.curio-focus [data-testid='artifact-frame'] {
+  height: 100dvh;
+}
+
+/*
+ * Respect prefers-reduced-motion everywhere (UI-UX U1, WCAG 2.1 AA): no animations,
+ * transitions, smooth scrolling, or skeleton shimmer when the visitor asks for it.
+ */
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    transition-delay: 0ms !important;
+    scroll-behavior: auto !important;
+  }
+}
+
+/* Print-to-PDF stylesheet (EX-1) */
+@media print {
+  header[data-app-header],
+  nav[data-app-nav],
+  aside[data-comment-rail],
+  [data-print-hide] {
+    display: none !important;
+  }
+
+  body {
+    background: #fff;
+  }
+
+  main {
+    padding: 0 !important;
+  }
+
+  article,
+  .print-surface {
+    border: 0 !important;
+    box-shadow: none !important;
+  }
+}
+
+/* Flash applied when jumping to an anchored comment or edit request (CO-2). */
+.curio-anchor-flash {
+  outline: 2px solid var(--color-ink);
+  outline-offset: 1px;
+  background-color: rgba(250, 204, 21, 0.25);
+  transition: background-color 160ms ease-out;
+}
+
+/* ------------------------------------------------------------------------- */
+/* M26: GFM callouts, <details> toggles, and the sticky document outline.     */
+/* ------------------------------------------------------------------------- */
+
+/* Callouts: `0px` corners, a `2px` semantic left bar, quiet achromatic surface. */
+blockquote[data-callout] {
+  margin: 1rem 0;
+  padding: 0.5rem 0.75rem;
+  border-radius: 0;
+  border-top: 1px solid var(--color-line);
+  border-right: 1px solid var(--color-line);
+  border-bottom: 1px solid var(--color-line);
+  font-style: normal;
+}
+
+blockquote[data-callout]::before {
+  content: attr(data-callout);
+  display: block;
+  margin-bottom: 0.25rem;
+  font-family: var(--font-mono);
+  font-size: 10px;
+  letter-spacing: 0.12em;
+  text-transform: uppercase;
+  color: var(--color-muted);
+}
+
+/* Collapsible toggles authored as <details><summary>. */
+.curio-toggle {
+  margin: 1rem 0;
+  padding: 0;
+  border: 1px solid var(--color-line);
+  border-left-width: 2px;
+  border-left-color: var(--color-line-strong);
+  border-radius: 0;
+  background: var(--color-surface);
+}
+
+.curio-toggle-summary {
+  cursor: pointer;
+  padding: 0.5rem 0.75rem;
+  font-family: var(--font-mono);
+  font-size: 12px;
+  color: var(--color-ink);
+  list-style-position: inside;
+}
+
+.curio-toggle[open] > .curio-toggle-summary {
+  border-bottom: 1px solid var(--color-line);
+}
+
+.curio-toggle > *:not(summary) {
+  padding: 0 0.75rem;
+}
+
+/* Mermaid fences become diagrams in the sanitized viewer. */
+code.language-mermaid {
+  display: block;
+}
+
+/* Sticky document outline: quiet monospace rail on xl+, drawer below. */
+[data-testid='document-outline'] {
+  border-radius: 0;
+}
+
+/* M29: Phase 4 controls meet the 44x44 touch-target floor on phones. */
+@media (max-width: 640px) {
+  [data-touch-target] {
+    min-height: 44px;
+    min-width: 44px;
+  }
+}
+
+/* Syntax highlighting tokens for highlight.js (always rendered on dark --color-code-bg). */
+.hljs {
+  background: transparent;
+  color: var(--color-code-ink);
+}
+.hljs-comment,
+.hljs-quote {
+  color: #8b949e;
+  font-style: italic;
+}
+.hljs-keyword,
+.hljs-selector-tag,
+.hljs-subst,
+.hljs-meta .hljs-keyword {
+  color: #ff7b72;
+}
+.hljs-string,
+.hljs-doctag,
+.hljs-regexp,
+.hljs-attribute,
+.hljs-meta .hljs-string {
+  color: #a5d6ff;
+}
+.hljs-number,
+.hljs-literal,
+.hljs-variable,
+.hljs-template-variable,
+.hljs-tag .hljs-attr {
+  color: #79c0ff;
+}
+.hljs-title,
+.hljs-section,
+.hljs-selector-id,
+.hljs-title.function_,
+.hljs-title.class_ {
+  color: #d2a8ff;
+}
+.hljs-type,
+.hljs-built_in,
+.hljs-builtin-name,
+.hljs-class .hljs-title {
+  color: #ffa657;
+}
+.hljs-tag,
+.hljs-name,
+.hljs-selector-class {
+  color: #7ee787;
+}
+.hljs-symbol,
+.hljs-bullet,
+.hljs-link {
+  color: #79c0ff;
+}
+.hljs-addition {
+  color: #aff5b4;
+  background-color: rgba(46, 160, 67, 0.2);
+}
+.hljs-deletion {
+  color: #ffdcd7;
+  background-color: rgba(248, 81, 73, 0.2);
+}
+.hljs-emphasis {
+  font-style: italic;
+}
+.hljs-strong {
+  font-weight: 600;
+}
+
+/* Figma / Notion cohesive thread cards (CommentRail). */
+.curio-chat-card {
+  border-radius: 10px;
+  border: 1px solid var(--color-line-strong);
+  background: var(--color-surface);
+  overflow: hidden;
+}
+
+.curio-chat-card-header {
+  background: var(--color-surface-weak);
+  border-bottom: 1px solid var(--color-line);
+}
+
+.curio-chat-item {
+  border-bottom: 1px solid var(--color-line);
+  background: var(--color-surface);
+}
+
+.curio-chat-item-nested-1 {
+  border-bottom: 1px solid var(--color-line);
+  background: color-mix(in srgb, var(--color-surface-weak) 45%, var(--color-surface));
+}
+
+.curio-chat-item-nested-2 {
+  border-bottom: 1px solid var(--color-line);
+  background: color-mix(in srgb, var(--color-surface-weak) 80%, var(--color-surface));
+}
+
+.curio-chat-pill {
+  border-radius: 999px;
+}
+
+/* Error page architectural dot-grid stage. */
+.curio-error-stage {
+  background-color: var(--color-canvas);
+  background-image: radial-gradient(var(--grid-dot) 1px, transparent 1px);
+  background-size: 20px 20px;
+}
+
+/*
+ * Full-width error stage in the shell. When <main> hosts the stage directly, stretch
+ * the layout flex chain so the dot-grid fills the remaining height below the header.
+ * Pages that centre their own `mx-auto max-w-*` containers never match these
+ * selectors, so their layout (and the sticky left rail) is untouched.
+ */
+[data-app-content]:has(> main > .curio-error-stage) {
+  align-items: stretch;
+}
+
+main:has(> .curio-error-stage) {
+  display: flex;
+  flex-direction: column;
+}
+
+/* Full-bleed /a/:slug views already frame the stage with the sticky header and the
+   viewport edges: drop the outer hairline so it is never doubled. */
+[data-app-content][data-artifact-full-content] > main > .curio-error-stage {
+  border: 0;
+}

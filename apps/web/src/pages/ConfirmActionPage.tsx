@@ -1,0 +1,184 @@
+import { useEffect, useState } from 'react';
+import { Link, useParams } from 'react-router-dom';
+import { api, ApiError, type MeResponse, type PendingConfirmation } from '../lib/api';
+import { ErrorPage } from '../components/ErrorPage';
+import { SkeletonConfirmationCard } from '../components/Skeleton';
+
+export interface ConfirmActionPageProps {
+  me: MeResponse | null;
+}
+
+/** Server-side confirmation page (HL-2): approve or deny a queued agent action. */
+export function ConfirmActionPage({ me }: ConfirmActionPageProps) {
+  const params = useParams<{ id: string }>();
+  const id = params.id ?? '';
+  const [confirmation, setConfirmation] = useState<PendingConfirmation | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [errorStatus, setErrorStatus] = useState<number | null>(null);
+  const [result, setResult] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+  // AUTH-6/HL-2: under cookie-less gateway/plugin sign-in the browser must echo the
+  // human-readable code, so a local agent cannot approve its own queued action.
+  const [code, setCode] = useState('');
+  const needsCode = (me?.via === 'web' && me?.auth_source === 'plugin') || me?.auth_source === 'plugin';
+
+  useEffect(() => {
+    if (!id || !me?.authenticated) return;
+    setError(null);
+    setErrorStatus(null);
+    api
+      .confirmation(id)
+      .then(setConfirmation)
+      .catch((err: unknown) => {
+        setError(err instanceof ApiError ? err.message : 'Could not load the confirmation.');
+        setErrorStatus(err instanceof ApiError ? err.status : 403);
+      });
+  }, [id, me?.authenticated]);
+
+  const decide = async (decision: 'approve' | 'deny'): Promise<void> => {
+    setBusy(true);
+    setError(null);
+    setErrorStatus(null);
+    try {
+      const response = await api.decideConfirmation(id, decision, code.trim() || undefined);
+      setResult(
+        decision === 'approve'
+          ? `Approved. ${typeof response.summary === 'string' ? response.summary : 'The action was executed.'}`
+          : 'Denied. Nothing was changed.',
+      );
+      setConfirmation(await api.confirmation(id));
+    } catch (err) {
+      setError(err instanceof ApiError ? err.message : 'Could not record your decision.');
+      setErrorStatus(err instanceof ApiError ? err.status : 403);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  if (!me?.authenticated) {
+    return <ErrorPage status={401} authenticated={false} />;
+  }
+
+  if (error) {
+    const status =
+      errorStatus === 404
+        ? 404
+        : errorStatus === 429
+          ? 429
+          : errorStatus !== null && (errorStatus >= 500 || errorStatus === 0)
+            ? 500
+            : 403;
+    return (
+      <ErrorPage
+        status={status}
+        authenticated={Boolean(me?.authenticated)}
+        detail={error}
+        onRetry={status === 429 || status === 500 ? () => window.location.reload() : undefined}
+      />
+    );
+  }
+
+  if (!confirmation) {
+    return <SkeletonConfirmationCard />;
+  }
+
+  const expired = confirmation.expires_at < Date.now();
+  const resolved = confirmation.resolved_at !== null;
+
+  return (
+    <div className="mx-auto max-w-xl space-y-4">
+      <h1 className="font-mono text-2xl text-[var(--color-ink)]">Confirm agent action</h1>
+      <div className="border border-[var(--color-line)] bg-[var(--color-surface)] p-5 text-sm">
+        <dl className="grid grid-cols-[auto_1fr] gap-x-4 gap-y-2">
+          <dt className="text-[var(--color-muted)]">Action</dt>
+          <dd className="font-medium">{confirmation.summary}</dd>
+          <dt className="text-[var(--color-muted)]">Kind</dt>
+          <dd>
+            <code>{confirmation.kind}</code>
+          </dd>
+          {confirmation.artifact_slug ? (
+            <>
+              <dt className="text-[var(--color-muted)]">Artifact</dt>
+              <dd>
+                <Link className="underline" to={`/a/${confirmation.artifact_slug}`}>
+                  {confirmation.artifact_title ?? confirmation.artifact_slug}
+                </Link>
+              </dd>
+            </>
+          ) : null}
+          <dt className="text-[var(--color-muted)]">Requested by</dt>
+          <dd>
+            {confirmation.requester_email ?? 'unknown'}
+            {confirmation.token_name ? ` via token “${confirmation.token_name}”` : ''}
+          </dd>
+          <dt className="text-[var(--color-muted)]">Code</dt>
+          <dd>
+            <code className="border border-[var(--color-line)] bg-[var(--color-surface-weak)] px-1.5 py-0.5 font-mono" data-testid="confirmation-code">{confirmation.code}</code>
+          </dd>
+          <dt className="text-[var(--color-muted)]">Expires</dt>
+          <dd>{new Date(confirmation.expires_at).toLocaleString()}</dd>
+          <dt className="text-[var(--color-muted)]">Payload</dt>
+          <dd className="min-w-0">
+            <pre className="max-h-48 overflow-auto whitespace-pre-wrap break-words [overflow-wrap:anywhere] border border-[var(--color-line)] bg-[var(--color-surface-weak)] p-2 font-mono text-xs text-[var(--color-ink)]">
+              {JSON.stringify(confirmation.payload, null, 2)}
+            </pre>
+          </dd>
+        </dl>
+      </div>
+
+      {result ? (
+        <p className="border border-[var(--color-success)] bg-[var(--color-success-soft)] px-3 py-2 text-sm text-[var(--color-success)]" role="status">
+          {result}
+        </p>
+      ) : null}
+
+      {resolved ? (
+        <p className="border border-[var(--color-line)] bg-[var(--color-surface)] px-3 py-2 text-sm">
+          This request was already {confirmation.resolution}.
+        </p>
+      ) : expired ? (
+        <p className="border border-[var(--color-warning)] bg-[var(--color-warning-soft)] px-3 py-2 text-sm text-[var(--color-warning)]">
+          This request expired. The agent must ask again.
+        </p>
+      ) : (
+        <div className="space-y-3">
+          <label className="block text-sm font-medium" htmlFor="confirmation-code-input">
+            Confirmation code
+            <input
+              id="confirmation-code-input"
+              data-testid="confirmation-code-input"
+              value={code}
+              onChange={(event) => setCode(event.target.value.toUpperCase())}
+              placeholder={confirmation.code}
+              autoComplete="off"
+              className="mt-1 w-full border border-[var(--color-line-strong)] bg-[var(--color-surface)] px-3 py-2 font-mono text-sm text-[var(--color-ink)]"
+            />
+          </label>
+          <p className="text-xs text-[var(--color-muted)]">
+            {needsCode
+              ? 'Required for gateway/plugin sign-in: type the code above to prove a human is approving in this browser.'
+              : 'Optional for browser sessions. Enter the code shown above to approve.'}
+          </p>
+          <div className="flex gap-2">
+          <button
+            type="button"
+            disabled={busy}
+            onClick={() => void decide('approve')}
+            className="border border-[var(--color-ink)] bg-[var(--color-ink)] px-4 py-2 text-sm font-medium text-[var(--color-ink-inverted)] hover:bg-[var(--color-ink-soft)] disabled:opacity-60"
+          >
+            Approve
+          </button>
+          <button
+            type="button"
+            disabled={busy}
+            onClick={() => void decide('deny')}
+            className="border border-[var(--color-line)] px-4 py-2 text-sm font-medium text-[var(--color-ink)] hover:bg-[var(--color-surface-hover)] disabled:opacity-60"
+          >
+            Deny
+          </button>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}

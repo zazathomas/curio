@@ -1,0 +1,19 @@
+{{- if .Values.exportWorker.enabled }}
+{{- /*
+  The export worker has no listening port (queue mode only). This headless Service exists
+  so operators can target the worker for logs/metrics tooling and so the NetworkPolicy
+  selector has a stable identity.
+*/}}
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "curio.fullname" . }}-export-worker
+  labels:
+    {{- include "curio.labels" . | nindent 4 }}
+    app.kubernetes.io/component: export-worker
+spec:
+  clusterIP: None
+  selector:
+    {{- include "curio.selectorLabels" . | nindent 4 }}
+    app.kubernetes.io/component: export-worker
+{{- end }}

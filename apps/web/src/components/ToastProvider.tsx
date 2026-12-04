@@ -1,0 +1,165 @@
+import {
+  createContext,
+  useCallback,
+  useContext,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type ReactNode,
+} from 'react';
+
+export type ToastTone = 'info' | 'success' | 'warning' | 'danger';
+
+export interface ToastAction {
+  label: string;
+  onClick: () => void;
+}
+
+export interface ToastOptions {
+  title: string;
+  description?: string;
+  tone?: ToastTone;
+  action?: ToastAction;
+  /** Auto-dismiss delay; <= 0 keeps the toast until dismissed. Default 6000. */
+  durationMs?: number;
+}
+
+interface ToastItem extends Required<Pick<ToastOptions, 'title'>> {
+  id: number;
+  description?: string;
+  tone: ToastTone;
+  action?: ToastAction;
+  durationMs: number;
+}
+
+type PushToast = (options: ToastOptions) => void;
+
+const ToastContext = createContext<PushToast>(() => undefined);
+
+/** Dismissable, stacked toast notifications (UI-UX U1). */
+export function useToast(): PushToast {
+  return useContext(ToastContext);
+}
+
+const TONE_STYLES: Record<ToastTone, string> = {
+  info: 'var(--color-ink)',
+  success: 'var(--color-success)',
+  warning: 'var(--color-warning)',
+  danger: 'var(--color-danger)',
+};
+
+const TONE_ICON: Record<ToastTone, string> = {
+  info: 'ℹ',
+  success: '✓',
+  warning: '⚠',
+  danger: '✕',
+};
+
+const DEFAULT_DURATION_MS = 6000;
+
+export function ToastProvider({ children }: { children: ReactNode }) {
+  const [toasts, setToasts] = useState<ToastItem[]>([]);
+  const nextId = useRef(1);
+
+  const push = useCallback<PushToast>((options) => {
+    const item: ToastItem = {
+      id: nextId.current++,
+      title: options.title,
+      description: options.description,
+      tone: options.tone ?? 'info',
+      action: options.action,
+      durationMs: options.durationMs ?? DEFAULT_DURATION_MS,
+    };
+    setToasts((current) => [...current, item]);
+  }, []);
+
+  const dismiss = useCallback((id: number) => {
+    setToasts((current) => current.filter((toast) => toast.id !== id));
+  }, []);
+
+  const value = useMemo(() => push, [push]);
+
+  return (
+    <ToastContext.Provider value={value}>
+      {children}
+      <div
+        role="region"
+        aria-label="Notifications"
+        className="pointer-events-none fixed inset-x-0 bottom-0 z-50 flex flex-col items-center gap-2 px-3 pb-[calc(env(safe-area-inset-bottom,0px)+0.75rem)] sm:items-end sm:px-4"
+      >
+        {toasts.map((toast) => (
+          <ToastRow key={toast.id} toast={toast} onDismiss={dismiss} />
+        ))}
+      </div>
+    </ToastContext.Provider>
+  );
+}
+
+function ToastRow({ toast, onDismiss }: { toast: ToastItem; onDismiss: (id: number) => void }) {
+  const [paused, setPaused] = useState(false);
+  // Auto-dismiss pauses on hover/focus and resumes with the remaining time.
+  const remainingRef = useRef(toast.durationMs);
+  const startedAtRef = useRef(0);
+
+  useEffect(() => {
+    if (toast.durationMs <= 0) return;
+    if (paused) {
+      remainingRef.current = Math.max(0, remainingRef.current - (Date.now() - startedAtRef.current));
+      return;
+    }
+    startedAtRef.current = Date.now();
+    const timer = window.setTimeout(() => onDismiss(toast.id), remainingRef.current);
+    return () => window.clearTimeout(timer);
+  }, [paused, toast.id, toast.durationMs, onDismiss]);
+
+  const tone = toast.tone;
+  const isAlert = tone === 'danger' || tone === 'warning';
+
+  return (
+    <div
+      role={isAlert ? 'alert' : 'status'}
+      data-testid="toast"
+      data-tone={tone}
+      className="toast-in curio-overlay-shadow pointer-events-auto relative w-full max-w-sm border border-[var(--color-line-strong)] bg-[var(--color-surface)] p-3"
+      onMouseEnter={() => setPaused(true)}
+      onMouseLeave={() => setPaused(false)}
+      onFocusCapture={() => setPaused(true)}
+      onBlurCapture={() => setPaused(false)}
+    >
+      {/* 2px semantic accent stripe on the leading edge (OpenCode D3). */}
+      <span aria-hidden="true" className="absolute inset-y-0 left-0 w-0.5" style={{ background: TONE_STYLES[tone] }} />
+      <div className="flex items-start gap-2 pl-1.5">
+        <span aria-hidden="true" className="mt-0.5 font-mono text-sm">
+          {TONE_ICON[tone]}
+        </span>
+        <div className="min-w-0 flex-1">
+          <p className="font-mono text-sm text-[var(--color-ink)]">{toast.title}</p>
+          {toast.description ? (
+            <p className="mt-0.5 text-xs text-[var(--color-muted)]">{toast.description}</p>
+          ) : null}
+        </div>
+        {toast.action ? (
+          <button
+            type="button"
+            className="border border-[var(--color-line)] px-2 py-1 text-xs font-medium text-[var(--color-ink)] hover:bg-[var(--color-surface-hover)]"
+            onClick={() => {
+              toast.action?.onClick();
+              onDismiss(toast.id);
+            }}
+          >
+            {toast.action.label}
+          </button>
+        ) : null}
+        <button
+          type="button"
+          aria-label="Hide notification"
+          className="grid h-6 w-6 shrink-0 place-items-center text-[var(--color-muted)] hover:bg-[var(--color-surface-hover)]"
+          onClick={() => onDismiss(toast.id)}
+        >
+          <span aria-hidden="true">✕</span>
+        </button>
+      </div>
+    </div>
+  );
+}

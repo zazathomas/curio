@@ -1,0 +1,699 @@
+/**
+ * Milestone 14: OAuth 2.1 discovery, PKCE, device flow, refresh reuse revocation,
+ * artifact-scoped sub-tokens, and MCP elicitation (AI-1, AI-3, AI-9).
+ */
+
+import { createHash, randomBytes } from 'node:crypto';
+import { afterEach, describe, expect, it } from 'vitest';
+import { createHarness, jsonRequest, type Harness } from './helpers.js';
+import { createArtifact, signIn, type Session } from './support.js';
+import type { Logger } from '../src/logger.js';
+
+let harness: Harness | undefined;
+afterEach(async () => {
+  if (harness) await harness.close();
+  harness = undefined;
+});
+
+function capturingLogger(): { logger: Logger; lines: string[] } {
+  const lines: string[] = [];
+  const make = (): Logger => ({
+    debug: (message, fields) => lines.push(`${message} ${JSON.stringify(fields ?? {})}`),
+    info: (message, fields) => lines.push(`${message} ${JSON.stringify(fields ?? {})}`),
+    warn: (message, fields) => lines.push(`${message} ${JSON.stringify(fields ?? {})}`),
+    error: (message, fields) => lines.push(`${message} ${JSON.stringify(fields ?? {})}`),
+    child: () => make(),
+  });
+  return { logger: make(), lines };
+}
+
+/** `email_stdout` frames for the new-session alert (SMTP is off in tests). */
+function sessionAlerts(lines: string[]): string[] {
+  return lines.filter((line) => line.startsWith('email_stdout ') && line.includes('new_session'));
+}
+
+function pkce(): { verifier: string; challenge: string } {
+  const verifier = randomBytes(48).toString('base64url');
+  const challenge = createHash('sha256').update(verifier).digest('base64url');
+  return { verifier, challenge };
+}
+
+async function registerClient(h: Harness, redirectUri = 'http://127.0.0.1:43210/callback'): Promise<string> {
+  const response = await jsonRequest(h.app, '/oauth/register', {
+    method: 'POST',
+    body: JSON.stringify({ client_name: 'Vitest CLI', redirect_uris: [redirectUri] }),
+  });
+  expect(response.status, JSON.stringify(response.body)).toBe(201);
+  return String((response.body as { client_id: string }).client_id);
+}
+
+interface TokenResponse {
+  access_token: string;
+  refresh_token: string;
+  expires_in: number;
+  scope: string;
+  token_type: string;
+  artifact_scope?: string[];
+}
+
+async function authorizeCode(
+  h: Harness,
+  session: Session,
+  input: { clientId: string; challenge: string; redirectUri?: string; scope?: string; artifactScope?: string },
+): Promise<string> {
+  const redirectUri = input.redirectUri ?? 'http://127.0.0.1:43210/callback';
+  const query = new URLSearchParams({
+    response_type: 'code',
+    client_id: input.clientId,
+    redirect_uri: redirectUri,
+    code_challenge: input.challenge,
+    code_challenge_method: 'S256',
+    scope: input.scope ?? 'curio:read curio:write',
+    state: 'xyz',
+    ...(input.artifactScope ? { artifact_scope: input.artifactScope } : {}),
+  });
+  const consent = await jsonRequest(h.app, `/oauth/authorize?${query.toString()}`, {
+    headers: { cookie: `curio_session=${session.cookie}` },
+  });
+  expect(consent.status).toBe(200);
+  expect(consent.text).toContain('Authorize Vitest CLI');
+
+  const approved = await jsonRequest(h.app, '/oauth/authorize', {
+    method: 'POST',
+    headers: { cookie: `curio_session=${session.cookie}`, origin: h.config.baseUrl },
+    body: JSON.stringify({
+      response_type: 'code',
+      client_id: input.clientId,
+      redirect_uri: redirectUri,
+      code_challenge: input.challenge,
+      code_challenge_method: 'S256',
+      state: 'xyz',
+      scope: input.scope ?? 'curio:read curio:write',
+      artifact_scope: input.artifactScope ?? '',
+      decision: 'approve',
+    }),
+  });
+  expect(approved.status).toBe(303);
+  const location = approved.headers.get('location') ?? '';
+  const code = new URL(location).searchParams.get('code');
+  expect(code).toBeTruthy();
+  expect(new URL(location).searchParams.get('state')).toBe('xyz');
+  return code as string;
+}
+
+async function exchangeCode(
+  h: Harness,
+  input: { clientId: string; code: string; verifier: string; redirectUri?: string },
+): Promise<TokenResponse> {
+  const response = await jsonRequest(h.app, '/oauth/token', {
+    method: 'POST',
+    body: JSON.stringify({
+      grant_type: 'authorization_code',
+      client_id: input.clientId,
+      code: input.code,
+      redirect_uri: input.redirectUri ?? 'http://127.0.0.1:43210/callback',
+      code_verifier: input.verifier,
+    }),
+  });
+  expect(response.status, JSON.stringify(response.body)).toBe(200);
+  return response.body as TokenResponse;
+}
+
+describe('OAuth discovery and registration (RFC 9728 / RFC 8414)', () => {
+  it('publishes protected-resource and authorization-server metadata', async () => {
+    harness = await createHarness();
+    const resource = await jsonRequest(harness.app, '/.well-known/oauth-protected-resource');
+    expect(resource.status).toBe(200);
+    expect(resource.body).toMatchObject({
+      resource: harness.config.baseUrl,
+      authorization_servers: [harness.config.baseUrl],
+      bearer_methods_supported: ['header'],
+    });
+
+    const metadata = await jsonRequest(harness.app, '/.well-known/oauth-authorization-server');
+    expect(metadata.status).toBe(200);
+    expect(metadata.body).toMatchObject({
+      issuer: harness.config.baseUrl,
+      authorization_endpoint: `${harness.config.baseUrl}/oauth/authorize`,
+      token_endpoint: `${harness.config.baseUrl}/oauth/token`,
+      device_authorization_endpoint: `${harness.config.baseUrl}/oauth/device`,
+      code_challenge_methods_supported: ['S256'],
+      token_endpoint_auth_methods_supported: ['none'],
+    });
+    const grants = (metadata.body as { grant_types_supported: string[] }).grant_types_supported;
+    expect(grants).toContain('authorization_code');
+    expect(grants).toContain('refresh_token');
+    expect(grants).toContain('urn:ietf:params:oauth:grant-type:device_code');
+  });
+
+  it('registers public clients and rejects non-loopback http redirect URIs', async () => {
+    harness = await createHarness();
+    const clientId = await registerClient(harness);
+    expect(clientId).toBeTruthy();
+    const insecure = await jsonRequest(harness.app, '/oauth/register', {
+      method: 'POST',
+      body: JSON.stringify({ client_name: 'Bad', redirect_uris: ['http://example.com/callback'] }),
+    });
+    expect(insecure.status).toBe(400);
+    expect(insecure.body).toMatchObject({ error: 'invalid_redirect_uri' });
+  });
+});
+
+describe('authorization code + PKCE (AI-1, AI-3)', () => {
+  it('issues 15-minute access tokens and rotates refresh tokens', async () => {
+    harness = await createHarness();
+    const owner = await signIn(harness, 'oauth-owner@example.com');
+    const artifact = await createArtifact(harness, owner, { content: '# OAuth\n' });
+    const clientId = await registerClient(harness);
+    const { verifier, challenge } = pkce();
+    const code = await authorizeCode(harness, owner, { clientId, challenge });
+    const tokens = await exchangeCode(harness, { clientId, code, verifier });
+    expect(tokens.expires_in).toBe(900);
+    expect(tokens.token_type).toBe('Bearer');
+    expect(tokens.scope).toContain('curio:read');
+
+    // The access token behaves like any other agent credential.
+    const me = await jsonRequest(harness.app, '/api/v1/me', {
+      headers: { authorization: `Bearer ${tokens.access_token}` },
+    });
+    expect(me.status).toBe(200);
+    expect(me.body).toMatchObject({ authenticated: true });
+    const read = await jsonRequest(harness.app, `/api/v1/artifacts/${artifact.slug}`, {
+      headers: { authorization: `Bearer ${tokens.access_token}` },
+    });
+    expect(read.status).toBe(200);
+
+    // Rotate: the old refresh token is now single-use and a new pair is issued.
+    const rotated = await jsonRequest(harness.app, '/oauth/token', {
+      method: 'POST',
+      body: JSON.stringify({
+        grant_type: 'refresh_token',
+        client_id: clientId,
+        refresh_token: tokens.refresh_token,
+      }),
+    });
+    expect(rotated.status).toBe(200);
+    const second = rotated.body as TokenResponse;
+    expect(second.refresh_token).not.toBe(tokens.refresh_token);
+    expect(second.expires_in).toBe(900);
+  });
+
+  it('revokes the entire family and blocks the newest refresh token on replay', async () => {
+    harness = await createHarness();
+    const owner = await signIn(harness, 'oauth-reuse@example.com');
+    const clientId = await registerClient(harness);
+    const { verifier, challenge } = pkce();
+    const code = await authorizeCode(harness, owner, { clientId, challenge });
+    const first = await exchangeCode(harness, { clientId, code, verifier });
+
+    const rotated = await jsonRequest(harness.app, '/oauth/token', {
+      method: 'POST',
+      body: JSON.stringify({ grant_type: 'refresh_token', client_id: clientId, refresh_token: first.refresh_token }),
+    });
+    const second = rotated.body as TokenResponse;
+
+    // Replaying the rotated token is treated as theft.
+    const replay = await jsonRequest(harness.app, '/oauth/token', {
+      method: 'POST',
+      body: JSON.stringify({ grant_type: 'refresh_token', client_id: clientId, refresh_token: first.refresh_token }),
+    });
+    expect(replay.status).toBe(400);
+    expect(replay.body).toMatchObject({ error: 'invalid_grant' });
+    expect(String((replay.body as { error_description: string }).error_description)).toContain('family was revoked');
+
+    // The newest refresh token is dead too, and the old access token is revoked.
+    const newest = await jsonRequest(harness.app, '/oauth/token', {
+      method: 'POST',
+      body: JSON.stringify({ grant_type: 'refresh_token', client_id: clientId, refresh_token: second.refresh_token }),
+    });
+    expect(newest.status).toBe(400);
+    expect(newest.body).toMatchObject({ error: 'invalid_grant' });
+    const staleAccess = await jsonRequest(harness.app, '/api/v1/me', {
+      headers: { authorization: `Bearer ${second.access_token}` },
+    });
+    expect(staleAccess.body).toMatchObject({ authenticated: false });
+
+    const audits = await harness.repo.listAudit({ action: 'oauth.refresh_reuse' });
+    expect(audits).toHaveLength(1);
+    expect(audits[0]?.details).toMatchObject({ severity: 'high', client_id: clientId });
+  });
+
+  it('rejects PKCE mismatches, code reuse, and unsupported grants', async () => {
+    harness = await createHarness();
+    const owner = await signIn(harness, 'oauth-pkce@example.com');
+    const clientId = await registerClient(harness);
+    const { verifier, challenge } = pkce();
+    const code = await authorizeCode(harness, owner, { clientId, challenge });
+
+    const bad = await jsonRequest(harness.app, '/oauth/token', {
+      method: 'POST',
+      body: JSON.stringify({
+        grant_type: 'authorization_code',
+        client_id: clientId,
+        code,
+        redirect_uri: 'http://127.0.0.1:43210/callback',
+        code_verifier: pkce().verifier,
+      }),
+    });
+    expect(bad.status).toBe(400);
+    expect(bad.body).toMatchObject({ error: 'invalid_grant' });
+
+    const good = await exchangeCode(harness, { clientId, code, verifier });
+    expect(good.access_token).toMatch(/^curio_/);
+    const reused = await jsonRequest(harness.app, '/oauth/token', {
+      method: 'POST',
+      body: JSON.stringify({
+        grant_type: 'authorization_code',
+        client_id: clientId,
+        code,
+        redirect_uri: 'http://127.0.0.1:43210/callback',
+        code_verifier: verifier,
+      }),
+    });
+    expect(reused.status).toBe(400);
+
+    const unsupported = await jsonRequest(harness.app, '/oauth/token', {
+      method: 'POST',
+      body: JSON.stringify({ grant_type: 'password', client_id: clientId }),
+    });
+    expect(unsupported.status).toBe(400);
+    expect(unsupported.body).toMatchObject({ error: 'unsupported_grant_type' });
+  });
+});
+
+describe('consent POST never redirects to an unvalidated redirect_uri (RFC 6749 §4.1.2.1)', () => {
+  it('returns 400 instead of a redirect when deny arrives with an unregistered redirect_uri', async () => {
+    harness = await createHarness();
+    const owner = await signIn(harness, 'oauth-open-redirect@example.com');
+    const clientId = await registerClient(harness);
+    const { challenge } = pkce();
+
+    const denied = await jsonRequest(harness.app, '/oauth/authorize', {
+      method: 'POST',
+      headers: { cookie: `curio_session=${owner.cookie}`, origin: harness.config.baseUrl },
+      body: JSON.stringify({
+        response_type: 'code',
+        client_id: clientId,
+        redirect_uri: 'https://attacker.example/steal',
+        code_challenge: challenge,
+        code_challenge_method: 'S256',
+        state: 'xyz',
+        scope: 'curio:read',
+        decision: 'deny',
+      }),
+    });
+    expect(denied.status).toBe(400);
+    expect(denied.headers.get('location')).toBeNull();
+    expect(denied.text).toContain('Invalid authorization request');
+  });
+
+  it('returns 400 instead of a redirect for an unknown client_id', async () => {
+    harness = await createHarness();
+    const owner = await signIn(harness, 'oauth-unknown-client@example.com');
+    const { challenge } = pkce();
+
+    for (const decision of ['approve', 'deny']) {
+      const res = await jsonRequest(harness.app, '/oauth/authorize', {
+        method: 'POST',
+        headers: { cookie: `curio_session=${owner.cookie}`, origin: harness.config.baseUrl },
+        body: JSON.stringify({
+          response_type: 'code',
+          client_id: 'not-a-registered-client',
+          redirect_uri: 'https://attacker.example/steal',
+          code_challenge: challenge,
+          code_challenge_method: 'S256',
+          decision,
+        }),
+      });
+      expect(res.status, decision).toBe(400);
+      expect(res.headers.get('location'), decision).toBeNull();
+    }
+  });
+
+  it('still redirects with access_denied once the redirect_uri is registered', async () => {
+    harness = await createHarness();
+    const owner = await signIn(harness, 'oauth-deny@example.com');
+    const clientId = await registerClient(harness);
+    const { challenge } = pkce();
+
+    const denied = await jsonRequest(harness.app, '/oauth/authorize', {
+      method: 'POST',
+      headers: { cookie: `curio_session=${owner.cookie}`, origin: harness.config.baseUrl },
+      body: JSON.stringify({
+        response_type: 'code',
+        client_id: clientId,
+        redirect_uri: 'http://127.0.0.1:43210/callback',
+        code_challenge: challenge,
+        code_challenge_method: 'S256',
+        state: 'xyz',
+        scope: 'curio:read',
+        decision: 'deny',
+      }),
+    });
+    expect(denied.status).toBe(303);
+    const location = new URL(denied.headers.get('location') ?? '');
+    expect(location.origin).toBe('http://127.0.0.1:43210');
+    expect(location.searchParams.get('error')).toBe('access_denied');
+    expect(location.searchParams.get('state')).toBe('xyz');
+  });
+
+  it('rejects cross-origin consent submissions on /oauth/authorize and /device', async () => {
+    harness = await createHarness();
+    const owner = await signIn(harness, 'oauth-cross-origin@example.com');
+    const clientId = await registerClient(harness);
+    const { challenge } = pkce();
+
+    const authorize = await jsonRequest(harness.app, '/oauth/authorize', {
+      method: 'POST',
+      headers: { cookie: `curio_session=${owner.cookie}`, origin: 'https://attacker.example' },
+      body: JSON.stringify({
+        response_type: 'code',
+        client_id: clientId,
+        redirect_uri: 'http://127.0.0.1:43210/callback',
+        code_challenge: challenge,
+        code_challenge_method: 'S256',
+        scope: 'curio:read',
+        decision: 'approve',
+      }),
+    });
+    expect(authorize.status).toBe(403);
+    expect(authorize.body).toMatchObject({ error: 'invalid_origin' });
+    expect(authorize.headers.get('location')).toBeNull();
+
+    const device = await jsonRequest(harness.app, '/device', {
+      method: 'POST',
+      headers: { cookie: `curio_session=${owner.cookie}`, origin: 'https://attacker.example' },
+      body: JSON.stringify({ user_code: 'ABCD-EFGH', decision: 'approve' }),
+    });
+    expect(device.status).toBe(403);
+    expect(device.body).toMatchObject({ error: 'invalid_origin' });
+
+    // The route's own guard, not only the app-wide cookie-CSRF middleware: an anonymous
+    // cross-origin consent POST is refused before the sign-in challenge is raised.
+    const anonymous = await jsonRequest(harness.app, '/oauth/authorize', {
+      method: 'POST',
+      headers: { origin: 'https://attacker.example' },
+      body: JSON.stringify({
+        response_type: 'code',
+        client_id: clientId,
+        redirect_uri: 'http://127.0.0.1:43210/callback',
+        code_challenge: challenge,
+        code_challenge_method: 'S256',
+        scope: 'curio:read',
+        decision: 'approve',
+      }),
+    });
+    expect(anonymous.status).toBe(403);
+    expect(anonymous.body).toMatchObject({ error: 'invalid_origin' });
+
+    const anonymousDevice = await jsonRequest(harness.app, '/device', {
+      method: 'POST',
+      headers: { origin: 'https://attacker.example' },
+      body: JSON.stringify({ user_code: 'ABCD-EFGH', decision: 'approve' }),
+    });
+    expect(anonymousDevice.status).toBe(403);
+    expect(anonymousDevice.body).toMatchObject({ error: 'invalid_origin' });
+
+    // Same-origin consent POSTs still work.
+    const { challenge: fresh } = pkce();
+    const approved = await jsonRequest(harness.app, '/oauth/authorize', {
+      method: 'POST',
+      headers: { cookie: `curio_session=${owner.cookie}`, origin: harness.config.baseUrl },
+      body: JSON.stringify({
+        response_type: 'code',
+        client_id: clientId,
+        redirect_uri: 'http://127.0.0.1:43210/callback',
+        code_challenge: fresh,
+        code_challenge_method: 'S256',
+        state: 'xyz',
+        scope: 'curio:read',
+        decision: 'approve',
+      }),
+    });
+    expect(approved.status).toBe(303);
+    expect(new URL(approved.headers.get('location') ?? '').searchParams.get('code')).toBeTruthy();
+  });
+});
+
+describe('device authorization grant (RFC 8628)', () => {
+  it('polls until the user approves, then issues tokens', async () => {
+    harness = await createHarness();
+    const owner = await signIn(harness, 'oauth-device@example.com');
+    const clientId = await registerClient(harness);
+
+    const start = await jsonRequest(harness.app, '/oauth/device/code', {
+      method: 'POST',
+      body: JSON.stringify({ client_id: clientId, scope: 'curio:read curio:write' }),
+    });
+    expect(start.status, JSON.stringify(start.body)).toBe(200);
+    const device = start.body as {
+      device_code: string;
+      user_code: string;
+      verification_uri: string;
+      verification_uri_complete: string;
+      interval: number;
+      expires_in: number;
+    };
+    expect(device.user_code).toMatch(/^[A-Z2-9]{4}-[A-Z2-9]{4}$/);
+    expect(device.verification_uri).toBe(`${harness.config.baseUrl}/device`);
+    expect(device.verification_uri_complete).toContain(device.user_code);
+
+    const pending = await jsonRequest(harness.app, '/oauth/token', {
+      method: 'POST',
+      body: JSON.stringify({
+        grant_type: 'urn:ietf:params:oauth:grant-type:device_code',
+        client_id: clientId,
+        device_code: device.device_code,
+      }),
+    });
+    expect(pending.status).toBe(400);
+    expect(pending.body).toMatchObject({ error: 'authorization_pending' });
+
+    const page = await jsonRequest(harness.app, `/device?user_code=${device.user_code}`, {
+      headers: { cookie: `curio_session=${owner.cookie}` },
+    });
+    expect(page.status).toBe(200);
+    expect(page.text).toContain('Connect a device');
+
+    const approved = await jsonRequest(harness.app, '/device', {
+      method: 'POST',
+      headers: { cookie: `curio_session=${owner.cookie}`, origin: harness.config.baseUrl },
+      body: JSON.stringify({ user_code: device.user_code, decision: 'approve' }),
+    });
+    expect(approved.status).toBe(200);
+    expect(approved.text).toContain('Device approved');
+
+    const tokens = await jsonRequest(harness.app, '/oauth/token', {
+      method: 'POST',
+      body: JSON.stringify({
+        grant_type: 'urn:ietf:params:oauth:grant-type:device_code',
+        client_id: clientId,
+        device_code: device.device_code,
+      }),
+    });
+    expect(tokens.status).toBe(200);
+    expect((tokens.body as TokenResponse).expires_in).toBe(900);
+
+    const consumed = await jsonRequest(harness.app, '/oauth/token', {
+      method: 'POST',
+      body: JSON.stringify({
+        grant_type: 'urn:ietf:params:oauth:grant-type:device_code',
+        client_id: clientId,
+        device_code: device.device_code,
+      }),
+    });
+    expect(consumed.status).toBe(400);
+  });
+
+  it('reports access_denied when the user denies the device', async () => {
+    harness = await createHarness();
+    const owner = await signIn(harness, 'oauth-device-deny@example.com');
+    const clientId = await registerClient(harness);
+    const start = await jsonRequest(harness.app, '/oauth/device/code', {
+      method: 'POST',
+      body: JSON.stringify({ client_id: clientId }),
+    });
+    const device = start.body as { device_code: string; user_code: string };
+    await jsonRequest(harness.app, '/device', {
+      method: 'POST',
+      headers: { cookie: `curio_session=${owner.cookie}`, origin: harness.config.baseUrl },
+      body: JSON.stringify({ user_code: device.user_code, decision: 'deny' }),
+    });
+    const denied = await jsonRequest(harness.app, '/oauth/token', {
+      method: 'POST',
+      body: JSON.stringify({
+        grant_type: 'urn:ietf:params:oauth:grant-type:device_code',
+        client_id: clientId,
+        device_code: device.device_code,
+      }),
+    });
+    expect(denied.status).toBe(400);
+    expect(denied.body).toMatchObject({ error: 'access_denied' });
+  });
+});
+
+describe('artifact-scoped sub-tokens (AI-3)', () => {
+  it('mints artifact-scoped static tokens through the token API', async () => {
+    harness = await createHarness();
+    const owner = await signIn(harness, 'scoped-static@example.com');
+    const allowed = await createArtifact(harness, owner, { title: 'Allowed', content: '# A\n' });
+    const other = await createArtifact(harness, owner, { title: 'Other', content: '# B\n' });
+    const created = await jsonRequest(harness.app, '/api/v1/tokens', {
+      method: 'POST',
+      headers: { cookie: `curio_session=${owner.cookie}`, origin: harness.config.baseUrl },
+      body: JSON.stringify({
+        name: 'narrow',
+        scopes: ['curio:read', 'curio:write'],
+        artifact_scope: [allowed.slug],
+      }),
+    });
+    expect(created.status, JSON.stringify(created.body)).toBe(201);
+    const token = (created.body as { token: string }).token;
+    expect(
+      (created.body as { token_record: { artifact_scope: string[] } }).token_record.artifact_scope,
+    ).toEqual([allowed.slug]);
+
+    expect(
+      (await jsonRequest(harness.app, `/api/v1/artifacts/${allowed.slug}`, {
+        headers: { authorization: `Bearer ${token}` },
+      })).status,
+    ).toBe(200);
+    const denied = await jsonRequest(harness.app, `/api/v1/artifacts/${other.slug}`, {
+      headers: { authorization: `Bearer ${token}` },
+    });
+    expect(denied.status).toBe(403);
+    expect(denied.body).toMatchObject({ error: 'artifact_scope_violation' });
+  });
+
+  it('restricts REST and MCP access to the allowlisted artifacts', async () => {
+    harness = await createHarness();
+    const owner = await signIn(harness, 'scoped-owner@example.com');
+    const allowed = await createArtifact(harness, owner, { title: 'Allowed', content: '# Allowed\n' });
+    const other = await createArtifact(harness, owner, { title: 'Other', content: '# Other\n' });
+    const clientId = await registerClient(harness);
+    const { verifier, challenge } = pkce();
+    const code = await authorizeCode(harness, owner, {
+      clientId,
+      challenge,
+      scope: 'curio:read curio:write',
+      artifactScope: allowed.slug,
+    });
+    const tokens = await exchangeCode(harness, { clientId, code, verifier });
+    expect(tokens.artifact_scope).toEqual([allowed.slug]);
+
+    const ok = await jsonRequest(harness.app, `/api/v1/artifacts/${allowed.slug}`, {
+      headers: { authorization: `Bearer ${tokens.access_token}` },
+    });
+    expect(ok.status).toBe(200);
+    const denied = await jsonRequest(harness.app, `/api/v1/artifacts/${other.slug}`, {
+      headers: { authorization: `Bearer ${tokens.access_token}` },
+    });
+    expect(denied.status).toBe(403);
+    expect(denied.body).toMatchObject({ error: 'artifact_scope_violation', allowed: [allowed.slug] });
+
+    const list = await jsonRequest(harness.app, '/api/v1/artifacts?scope=mine', {
+      headers: { authorization: `Bearer ${tokens.access_token}` },
+    });
+    expect((list.body as { artifacts: { slug: string }[] }).artifacts.map((item) => item.slug)).toEqual([
+      allowed.slug,
+    ]);
+
+    const create = await jsonRequest(harness.app, '/api/v1/artifacts', {
+      method: 'POST',
+      headers: { authorization: `Bearer ${tokens.access_token}` },
+      body: JSON.stringify({ title: 'New', type: 'text/markdown', content: '# New\n' }),
+    });
+    expect(create.status).toBe(403);
+
+    const mcpDenied = await jsonRequest(harness.app, '/mcp', {
+      method: 'POST',
+      headers: {
+        authorization: `Bearer ${tokens.access_token}`,
+        'content-type': 'application/json',
+        accept: 'application/json, text/event-stream',
+      },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 1,
+        method: 'initialize',
+        params: { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'vitest', version: '1' } },
+      }),
+    });
+    const sessionId = mcpDenied.headers.get('mcp-session-id');
+    expect(sessionId).toBeTruthy();
+    const call = await jsonRequest(harness.app, '/mcp', {
+      method: 'POST',
+      headers: {
+        authorization: `Bearer ${tokens.access_token}`,
+        'content-type': 'application/json',
+        accept: 'application/json, text/event-stream',
+        'mcp-session-id': sessionId ?? '',
+      },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 2,
+        method: 'tools/call',
+        params: { name: 'curio_get', arguments: { artifact: other.slug } },
+      }),
+    });
+    const result = (call.body as { result: { isError?: boolean; structuredContent: { error: string } } }).result;
+    expect(result.isError).toBe(true);
+    expect(result.structuredContent.error).toBe('artifact_scope_violation');
+  });
+});
+
+describe('new-session security alert for CLI/OAuth logins (AUTH-3)', () => {
+  it('alerts once per new token family and never on refresh rotation', async () => {
+    const { logger, lines } = capturingLogger();
+    harness = await createHarness({ logger });
+    const owner = await signIn(harness, 'oauth-alert@example.com');
+    const clientId = await registerClient(harness);
+    const { verifier, challenge } = pkce();
+    const code = await authorizeCode(harness, owner, { clientId, challenge });
+
+    const tokens = await exchangeCode(harness, { clientId, code, verifier });
+    expect(sessionAlerts(lines)).toHaveLength(1);
+    expect(sessionAlerts(lines)[0]).toContain('oauth-alert@example.com');
+
+    // Refresh rotation reuses the family: no second alert.
+    const rotated = await jsonRequest(harness.app, '/oauth/token', {
+      method: 'POST',
+      body: JSON.stringify({ grant_type: 'refresh_token', client_id: clientId, refresh_token: tokens.refresh_token }),
+    });
+    expect(rotated.status, JSON.stringify(rotated.body)).toBe(200);
+    expect(sessionAlerts(lines)).toHaveLength(1);
+
+    // The alert is audited as a session-scoped event, not tied to artifact content.
+    const audit = await harness.repo.listAudit({ action: 'oauth.token_issued' });
+    expect(audit).toHaveLength(1);
+    expect(JSON.stringify(audit[0]?.details)).not.toContain(tokens.access_token);
+  });
+
+  it('alerts on device-code login too', async () => {
+    const { logger, lines } = capturingLogger();
+    harness = await createHarness({ logger });
+    const owner = await signIn(harness, 'oauth-device-alert@example.com');
+    const clientId = await registerClient(harness);
+    const start = await jsonRequest(harness.app, '/oauth/device/code', {
+      method: 'POST',
+      body: JSON.stringify({ client_id: clientId, scope: 'curio:read' }),
+    });
+    const device = start.body as { device_code: string; user_code: string };
+    await jsonRequest(harness.app, '/device', {
+      method: 'POST',
+      headers: { cookie: `curio_session=${owner.cookie}`, origin: harness.config.baseUrl },
+      body: JSON.stringify({ user_code: device.user_code, decision: 'approve' }),
+    });
+    const tokens = await jsonRequest(harness.app, '/oauth/token', {
+      method: 'POST',
+      body: JSON.stringify({
+        grant_type: 'urn:ietf:params:oauth:grant-type:device_code',
+        client_id: clientId,
+        device_code: device.device_code,
+      }),
+    });
+    expect(tokens.status, JSON.stringify(tokens.body)).toBe(200);
+    expect(sessionAlerts(lines)).toHaveLength(1);
+    expect(sessionAlerts(lines)[0]).toContain('oauth-device-alert@example.com');
+  });
+});

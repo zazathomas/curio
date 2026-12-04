@@ -1,0 +1,14 @@
+{{- if and .Values.podDisruptionBudget.enabled (or (gt (int .Values.server.replicaCount) 1) .Values.autoscaling.enabled) }}
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: {{ include "curio.fullname" . }}
+  labels:
+    {{- include "curio.labels" . | nindent 4 }}
+spec:
+  minAvailable: {{ .Values.podDisruptionBudget.minAvailable }}
+  selector:
+    matchLabels:
+      {{- include "curio.selectorLabels" . | nindent 6 }}
+      app.kubernetes.io/component: server
+{{- end }}

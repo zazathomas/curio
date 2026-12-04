@@ -1,0 +1,173 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+# Least privilege: CI only reads the repository.
+permissions:
+  contents: read
+
+jobs:
+  static:
+    name: Lint & typecheck
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm lint
+      - run: pnpm typecheck
+
+  # PRD Section 7: dependency advisories and a software bill of materials.
+  # No repository secrets are needed; the SBOM is attached to the workflow run.
+  supply-chain:
+    name: Dependency audit & SBOM
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      # Advisory gate: report high/critical advisories without failing PRs.
+      - name: pnpm audit (high and above)
+        continue-on-error: true
+        run: pnpm audit --audit-level=high
+      - name: Generate SBOM (SPDX JSON)
+        uses: anchore/sbom-action@v0
+        with:
+          path: .
+          format: spdx-json
+          artifact-name: curio-sbom.spdx.json
+          upload-artifact: true
+          upload-release-assets: false
+
+  test-sqlite:
+    name: Unit & API tests (SQLite)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      # PDF exports render in headless Chromium.
+      - run: pnpm exec playwright install --with-deps chromium
+      - run: pnpm test
+
+  test-postgres:
+    name: Unit & API tests (Postgres 16)
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: curio
+          POSTGRES_PASSWORD: curio
+          POSTGRES_DB: curio_test
+        ports: ['5432:5432']
+        options: >-
+          --health-cmd "pg_isready -U curio"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      TEST_DATABASE_URL: postgres://curio:curio@localhost:5432/curio_test
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm exec playwright install --with-deps chromium
+      - run: >-
+          pnpm exec vitest run apps/server apps/export-worker
+          packages/shared packages/curio-mcp
+
+  e2e:
+    name: Playwright E2E & sandbox security
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm --filter @curio/shared build
+      - run: pnpm build:vendor
+      - run: pnpm --filter @curio/web build
+      - run: pnpm --filter @curio/export-worker build
+      - run: pnpm exec playwright install --with-deps chromium
+      - run: pnpm test:e2e
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: playwright-report
+          path: test-results/
+          retention-days: 7
+
+  curio-mcp-smoke:
+    name: curio-mcp stdio smoke
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm exec vitest run packages/curio-mcp
+
+  helm:
+    name: Helm lint & template (Phase 3 chart)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: azure/setup-helm@v4
+        with:
+          version: v3.16.3
+      # Asserts hardened security contexts, probes, dual-host ingress paths, and the
+      # no-egress export-worker NetworkPolicy on both the default and full renders.
+      - run: ./scripts/helm-verify.sh
+
+  docker-smoke:
+    name: Docker build & local-mode smoke
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Validate Docker Compose stacks
+        env:
+          SESSION_SECRET: ci-session-secret-ci-session-secret-32
+          POSTGRES_PASSWORD: ci-postgres-password
+          POSTGRES_APP_PASSWORD: ci-postgres-app-password
+          RUSTFS_ACCESS_KEY: ciadmin
+          RUSTFS_SECRET_KEY: cisecretkey123456
+        run: |
+          docker compose -f docker-compose.yml config -q
+          docker compose -f docker-compose.sqlite.yml config -q
+          docker compose -f docker-compose.yml \
+            -f docker-compose.s3-rustfs.yml config -q
+          docker compose -f docker-compose.sqlite.yml \
+            -f docker-compose.s3-rustfs.yml config -q
+      - run: docker build -t curio:ci .
+      - name: Boot container and exercise health + MCP
+        run: ./scripts/docker-smoke.sh curio:ci

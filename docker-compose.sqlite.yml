@@ -1,0 +1,82 @@
+# Single-node deployment: Curio (SQLite) + no-network export worker.
+# Terminate TLS for BASE_URL (and RENDER_ORIGIN) in front of :3000.
+services:
+  app:
+    image: ${CURIO_IMAGE:-ghcr.io/zazathomas/curio:latest}
+    restart: unless-stopped
+    ports:
+      - "3000:3000"
+    environment:
+      NODE_ENV: production
+      BASE_URL: ${BASE_URL:-http://localhost:3000}
+      RENDER_ORIGIN: ${RENDER_ORIGIN:-}
+      SQLITE_PATH: /data/curio.db
+      # Generate with: openssl rand -base64 32
+      SESSION_SECRET: ${SESSION_SECRET:?set SESSION_SECRET (32+ bytes)}
+      AUTH_MODE: ${AUTH_MODE:-magic_link}
+      OIDC_ISSUER: ${OIDC_ISSUER:-}
+      OIDC_CLIENT_ID: ${OIDC_CLIENT_ID:-}
+      OIDC_CLIENT_SECRET: ${OIDC_CLIENT_SECRET:-}
+      SMTP_HOST: ${SMTP_HOST:-}
+      SMTP_PORT: ${SMTP_PORT:-587}
+      SMTP_USER: ${SMTP_USER:-}
+      SMTP_PASSWORD: ${SMTP_PASSWORD:-}
+      SMTP_FROM: ${SMTP_FROM:-}
+      SMTP_FROM_NAME: ${SMTP_FROM_NAME:-Curio}
+      SMTP_TLS: ${SMTP_TLS:-true}
+      OPERATOR_EMAILS: ${OPERATOR_EMAILS:-}
+      POLICY_PUBLIC_LINKS: ${POLICY_PUBLIC_LINKS:-false}
+      POLICY_EMAIL_DOMAINS: ${POLICY_EMAIL_DOMAINS:-}
+      POLICY_AGENT_SHARE_CONFIRMATION: ${POLICY_AGENT_SHARE_CONFIRMATION:-all}
+      # Exports go through the no-network worker container below.
+      EXPORT_WORKER_MODE: queue
+      EXPORT_QUEUE_DIR: /data/export-queue
+    volumes:
+      - curio-data:/data
+      - curio-export-queue:/data/export-queue
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    healthcheck:
+      test: ["CMD", "node", "/app/docker/healthcheck.mjs"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+
+  # Sandboxed export worker (EX-2): no network, read-only root, hard limits.
+  export-worker:
+    image: ${CURIO_IMAGE:-ghcr.io/zazathomas/curio:latest}
+    restart: unless-stopped
+    command:
+      - node
+      - /app/export-worker/dist/index.js
+      - --queue
+      - /data/export-queue
+    environment:
+      NODE_ENV: production
+      EXPORT_NO_NETWORK: "1"
+      EXPORT_QUEUE_DIR: /data/export-queue
+      CHROMIUM_PATH: /usr/bin/chromium
+      HOME: /tmp
+      XDG_CONFIG_HOME: /tmp
+      XDG_CACHE_HOME: /tmp
+    volumes:
+      - curio-export-queue:/data/export-queue
+    network_mode: none
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 1g
+    cpus: 1.0
+
+volumes:
+  curio-data:
+  curio-export-queue:

@@ -1,0 +1,53 @@
+# Optional S3 asset-offload overlay using RustFS.
+# Combine with either the Postgres or SQLite stack:
+#   docker compose -f docker-compose.yml -f docker-compose.s3-rustfs.yml up -d
+#   docker compose -f docker-compose.sqlite.yml \
+#     -f docker-compose.s3-rustfs.yml up -d
+services:
+  app:
+    environment:
+      ASSET_STORE: s3
+      S3_BUCKET: ${S3_BUCKET:-curio-assets}
+      S3_REGION: ${S3_REGION:-us-east-1}
+      S3_ENDPOINT: http://rustfs:9000
+      S3_PREFIX: ${S3_PREFIX:-curio/assets}
+      S3_FORCE_PATH_STYLE: "true"
+      AWS_ACCESS_KEY_ID: ${RUSTFS_ACCESS_KEY:?set RUSTFS_ACCESS_KEY}
+      AWS_SECRET_ACCESS_KEY: ${RUSTFS_SECRET_KEY:?set RUSTFS_SECRET_KEY}
+    depends_on:
+      rustfs:
+        condition: service_healthy
+
+  rustfs:
+    # Pin RUSTFS_IMAGE to a digest or release tag in production.
+    image: ${RUSTFS_IMAGE:-rustfs/rustfs:latest}
+    restart: unless-stopped
+    ports:
+      # Console on loopback only; S3 API stays internal on the Compose network.
+      - "127.0.0.1:9001:9001"
+    environment:
+      RUSTFS_ADDRESS: ":9000"
+      RUSTFS_CONSOLE_ADDRESS: ":9001"
+      RUSTFS_CONSOLE_ENABLE: "true"
+      RUSTFS_VOLUMES: /data
+      RUSTFS_ACCESS_KEY: ${RUSTFS_ACCESS_KEY:?set RUSTFS_ACCESS_KEY}
+      RUSTFS_SECRET_KEY: ${RUSTFS_SECRET_KEY:?set RUSTFS_SECRET_KEY}
+    volumes:
+      - rustfs-data:/data
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - >-
+          curl -fsS http://127.0.0.1:9000/health ||
+          wget -qO- http://127.0.0.1:9000/health || exit 1
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+
+volumes:
+  rustfs-data:

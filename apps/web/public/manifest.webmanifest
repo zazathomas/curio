@@ -1,0 +1,22 @@
+{
+  "name": "Curio",
+  "short_name": "Curio",
+  "description": "Self-hosted artifacts platform for multi-agent work.",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "background_color": "#fbfbfb",
+  "theme_color": "#161616",
+  "icons": [
+    {
+      "src": "/icons/curio.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any"
+    }
+  ],
+  "shortcuts": [
+    { "name": "New artifact", "url": "/?new=1" },
+    { "name": "Settings", "url": "/settings" }
+  ]
+}

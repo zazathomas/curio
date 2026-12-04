@@ -1,0 +1,209 @@
+# Default values for the Curio Helm chart.
+#
+# Secrets are never baked into values.yaml. Reference an existing Secret
+# (recommended), or let the chart create one with `secrets.create=true` for
+# evaluation installs only.
+
+image:
+  repository: ghcr.io/zazathomas/curio
+  tag: ""            # defaults to .Chart.AppVersion
+  pullPolicy: IfNotPresent
+
+imagePullSecrets: []
+nameOverride: ""
+fullnameOverride: ""
+
+serviceAccount:
+  create: true
+  annotations: {}
+  name: ""
+
+# Two hosts: BASE_URL serves the app/API/MCP, RENDER_ORIGIN serves sandboxed
+# artifacts and /vendor/* only. Setting RENDER_ORIGIN enables cookies-free
+# iframe isolation; leaving it empty uses the srcdoc fallback.
+urls:
+  base: https://curio.example.com
+  renderOrigin: ""   # e.g. https://render.curio.example.com
+  operatorEmails: ""
+
+# Non-secret runtime configuration (rendered into a ConfigMap).
+config:
+  nodeEnv: production
+  authMode: magic_link
+  logLevel: info
+  policyPublicLinks: false
+  policyEmailDomains: ""
+  policyAgentShareConfirmation: all
+  policyEditorsCanInvite: true
+  cdnAllowlist: ""
+  capDownloads: true
+  capStorage: false
+  capAiComplete: false
+  capConnectors: false
+  maxContentBytes: 10485760
+  maxRenderedBytes: 16777216
+  maxAssetBytes: 20971520
+  maxStorageBytes: 5242880
+  maxStorageValueBytes: 262144
+  maxDownloadBytes: 26214400
+  exportWorkerMode: queue
+  exportQueueDir: /data/export-queue
+  # Phase 3 knobs (all optional).
+  modelBaseUrl: ""            # OpenAI-compatible endpoint for ai.complete
+  modelModel: ""
+  userDailyTokens: 200000
+  allowViewerByok: false
+  retentionDays: 0
+  retentionPurgeGraceDays: 7
+  secretScanMode: block
+  embedFrameAncestors: ""
+  assetStore: local
+  s3Bucket: ""
+  s3Region: ""
+  s3Endpoint: ""
+  s3Prefix: curio/assets
+  s3ForcePathStyle: true
+  # Auth plugin system (AUTH-6).
+  authPlugin: ""
+  authPluginHybrid: false
+  tailscaleSocketPath: /var/run/tailscale/tailscaled.sock
+  tailscaleServeHeaders: false
+  gatewayJwksUrl: ""
+  gatewayJwtIssuer: ""
+  gatewayJwtAudience: ""
+  gatewayMcpDefaultScopes: curio:read,curio:write,curio:export
+  trustedProxyCidrs: ""
+  trustedGatewayTags: ""
+
+# Secret material: point at an existing Secret, or create one for evaluation.
+secrets:
+  existingSecret: ""            # name of a Secret with the keys below
+  create: false                 # evaluation only; prefer existingSecret
+  sessionSecret: ""
+  databaseUrl: ""
+  databaseMigrateUrl: ""        # AD-3 owner role for DDL migrations
+  smtpPassword: ""
+  modelApiKey: ""
+  gatewayJwtSecret: ""
+  s3AccessKeyId: ""
+  s3SecretAccessKey: ""
+
+smtp:
+  host: ""
+  port: 587
+  user: ""
+  from: ""
+  fromName: Curio
+  tls: true
+
+database:
+  # SQLite lives on the data volume; Postgres is recommended for teams.
+  driver: postgres
+  sqlitePath: /data/curio.db
+
+persistence:
+  enabled: true
+  size: 10Gi
+  storageClass: ""
+  accessModes:
+    - ReadWriteOnce
+
+podSecurityContext:
+  runAsNonRoot: true
+  runAsUser: 1000
+  runAsGroup: 1000
+  fsGroup: 1000
+  seccompProfile:
+    type: RuntimeDefault
+
+securityContext:
+  allowPrivilegeEscalation: false
+  readOnlyRootFilesystem: true
+  privileged: false
+  capabilities:
+    drop:
+      - ALL
+
+server:
+  # Default 1 for ReadWriteOnce PVCs and in-memory MCP/Yjs state; scaling > 1
+  # requires ReadWriteMany (or S3 assetStore) and sticky sessions.
+  replicaCount: 1
+  port: 3000
+  resources:
+    requests:
+      cpu: 250m
+      memory: 512Mi
+    limits:
+      cpu: "2"
+      memory: 2Gi
+  livenessProbe:
+    path: /healthz
+    initialDelaySeconds: 15
+    periodSeconds: 30
+  readinessProbe:
+    path: /readyz
+    initialDelaySeconds: 5
+    periodSeconds: 10
+  nodeSelector: {}
+  tolerations: []
+  affinity: {}
+
+autoscaling:
+  enabled: false
+  minReplicas: 2
+  maxReplicas: 10
+  targetCPUUtilizationPercentage: 70
+
+podDisruptionBudget:
+  enabled: true
+  minAvailable: 1
+
+# Exports render in a sandboxed worker with zero outbound network access.
+exportWorker:
+  enabled: true
+  replicaCount: 1
+  resources:
+    requests:
+      cpu: 100m
+      memory: 512Mi
+    limits:
+      cpu: "2"
+      memory: 2Gi
+  queueDir: /data/export-queue
+  # Strict deny-all egress: the worker never opens a socket.
+  networkPolicy:
+    enabled: true
+
+ingress:
+  enabled: true
+  className: nginx
+  annotations: {}
+  # BASE_URL host → app, API, MCP, SCIM.
+  base:
+    host: curio.example.com
+    tls:
+      - secretName: curio-base-tls
+        hosts:
+          - curio.example.com
+  # RENDER_ORIGIN host → /r/* and /vendor/* only (no /api, /auth, /mcp).
+  renderOrigin:
+    enabled: false
+    host: render.curio.example.com
+    annotations: {}
+    tls:
+      - secretName: curio-render-tls
+        hosts:
+          - render.curio.example.com
+
+# Optional Tailscale sidecar for AUTH_MODE=plugin deployments on a tailnet.
+# Keep server.replicaCount: 1 when enabled.
+tailscale:
+  enabled: false
+  image: tailscale/tailscale:stable
+  userspace: true
+  authKeySecret: ""     # Secret name holding `TS_AUTHKEY`
+  hostname: curio
+  extraArgs: []
+
+# Extra env vars for the server (advanced).
+extraEnv: []

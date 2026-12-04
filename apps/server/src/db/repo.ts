@@ -1,0 +1,3165 @@
+/**
+ * Portable repository layer (AGENTS.md §3): every SQL statement for both SQLite and
+ * Postgres lives here. Services and routes never build SQL.
+ *
+ * Queries are written with Drizzle's `sql` template so parameters are bound safely and
+ * column/identifier escaping stays dialect-correct; execution goes through the Db adapter.
+ */
+
+import { sql, type SQL } from 'drizzle-orm';
+import type { Capability } from '@curio/shared';
+import type { Db, Queryable } from './index.js';
+import type {
+  ApiToken,
+  Artifact,
+  ArtifactAsset,
+  Connector,
+  EditProposal,
+  ExternalIdentity,
+  ArtifactTagRow,
+  ArtifactVersion,
+  AuditEntry,
+  AuditInput,
+  ArtifactLink,
+  ArtifactRefreshSchedule,
+  Comment,
+  CommentMention,
+  CommentReaction,
+  ConnectedAgent,
+  Folder,
+  FolderGrant,
+  Grant,
+  Group,
+  GroupMember,
+  ScimToken,
+  GrantStatus,
+  MagicLink,
+  MagicLinkPurpose,
+  OAuthAuthCode,
+  OAuthClient,
+  OAuthDeviceCode,
+  OAuthRefreshToken,
+  PendingAction,
+  PendingActionKind,
+  PendingActionResolution,
+  PendingEditRequest,
+  PendingEditStatus,
+  Session,
+  SettingRow,
+  StorageNamespace,
+  StorageRecord,
+  User,
+  UserAlias,
+} from './types.js';
+
+const bool = (v: unknown): boolean => v === true || v === 1 || v === '1' || v === 't' || v === 'true';
+const num = (v: unknown): number => (typeof v === 'number' ? v : Number(v));
+const numOrNull = (v: unknown): number | null => (v === null || v === undefined ? null : num(v));
+const strOrNull = (v: unknown): string | null => (v === null || v === undefined ? null : String(v));
+
+function parseJson<T>(value: unknown, fallback: T): T {
+  if (typeof value !== 'string' || value.length === 0) return fallback;
+  try {
+    return JSON.parse(value) as T;
+  } catch {
+    return fallback;
+  }
+}
+
+export interface ArtifactListFilter {
+  scope: 'mine' | 'shared' | 'public' | 'session' | 'folder' | 'templates';
+  userId?: string | null;
+  emails?: string[];
+  sessionId?: string | null;
+  query?: string | undefined;
+  type?: string | undefined;
+  limit?: number;
+  cursor?: string | undefined;
+  /** `scope: "folder"` target, or an additional folder restriction. */
+  folderId?: string | undefined;
+  /** Folders the caller reaches through folder grants (drives `shared` inheritance). */
+  folderIds?: string[] | undefined;
+  /** Only artifacts the caller starred. */
+  starredBy?: string | undefined;
+  /** Only artifacts carrying this tag. */
+  tag?: string | undefined;
+  /** Artifact-scoped sub-token allowlist (slugs). */
+  slugs?: string[] | undefined;
+  /** Group principals the caller belongs to (AC-7 group grants). */
+  groupIds?: string[] | undefined;
+  /** `scope: "templates"` category filter (M27). */
+  category?: string | undefined;
+  /** False when POLICY_PUBLIC_LINKS is off, so public templates are not discoverable. */
+  publicAllowed?: boolean | undefined;
+}
+
+export interface ArtifactSummaryRow extends Artifact {
+  ownerEmail: string;
+  role: string;
+  /** Attached by the artifact service for gallery rendering (WEB-1). */
+  tags?: string[];
+  starred?: boolean;
+}
+
+export interface AuditFilter {
+  artifactId?: string | undefined;
+  actorId?: string | undefined;
+  action?: string | undefined;
+  from?: number | undefined;
+  to?: number | undefined;
+  limit?: number | undefined;
+  beforeId?: number | undefined;
+}
+
+export interface NewArtifactInput {
+  id: string;
+  slug: string;
+  ownerId: string;
+  type: string;
+  title: string;
+  icon?: string | null;
+  description?: string | null;
+  capabilities: Capability[];
+  connectorTools?: string[];
+  storageMode?: 'shared' | 'personal' | null;
+  sessionId?: string | null;
+  forkedFrom?: string | null;
+  isTemplate?: boolean;
+  templateCategory?: string | null;
+  templateVisibility?: 'workspace' | 'shared';
+  maxVersions?: number | null;
+  expiresAt?: number | null;
+  createdAt: number;
+}
+
+export interface NewVersionInput {
+  id: string;
+  artifactId: string;
+  version: number;
+  title: string;
+  type: string;
+  language?: string | null;
+  content?: string | null;
+  files?: Record<string, string> | null;
+  compiledJs?: string | null;
+  contentSha256: string;
+  byteSize: number;
+  capabilities: Capability[];
+  changeNote?: string | null;
+  createdBy?: string | null;
+  createdVia: string;
+  sessionId?: string | null;
+  createdAt: number;
+}
+
+function mapUser(row: Record<string, unknown>): User {
+  return {
+    id: String(row.id),
+    email: String(row.email),
+    displayName: strOrNull(row.display_name),
+    createdAt: num(row.created_at),
+    lastSeenAt: numOrNull(row.last_seen_at),
+    isOperator: bool(row.is_operator),
+    commentNotifications: bool(row.comment_notifications),
+  };
+}
+
+function mapSession(row: Record<string, unknown>): Session {
+  return {
+    id: String(row.id),
+    userId: String(row.user_id),
+    tokenHash: String(row.token_hash),
+    createdAt: num(row.created_at),
+    lastSeenAt: num(row.last_seen_at),
+    expiresAt: num(row.expires_at),
+    revokedAt: numOrNull(row.revoked_at),
+    userAgent: strOrNull(row.user_agent),
+    ip: strOrNull(row.ip),
+  };
+}
+
+function mapMagicLink(row: Record<string, unknown>): MagicLink {
+  return {
+    id: String(row.id),
+    email: String(row.email),
+    purpose: String(row.purpose) as MagicLinkPurpose,
+    artifactId: strOrNull(row.artifact_id),
+    role: strOrNull(row.role),
+    tokenHash: String(row.token_hash),
+    expiresAt: num(row.expires_at),
+    usedAt: numOrNull(row.used_at),
+    createdBy: strOrNull(row.created_by),
+    createdAt: num(row.created_at),
+  };
+}
+
+function mapToken(row: Record<string, unknown>): ApiToken {
+  return {
+    id: String(row.id),
+    userId: String(row.user_id),
+    kind: row.kind === 'oauth' ? 'oauth' : 'static',
+    name: String(row.name),
+    prefix: String(row.prefix),
+    tokenHash: String(row.token_hash),
+    scopes: parseJson<string[]>(row.scopes_json, []),
+    artifactScopeJson: strOrNull(row.artifact_scope_json),
+    oauthClientId: strOrNull(row.oauth_client_id),
+    createdAt: num(row.created_at),
+    lastUsedAt: numOrNull(row.last_used_at),
+    expiresAt: numOrNull(row.expires_at),
+    revokedAt: numOrNull(row.revoked_at),
+  };
+}
+
+function mapPendingAction(row: Record<string, unknown>): PendingAction {
+  return {
+    id: String(row.id),
+    kind: String(row.kind) as PendingActionKind,
+    artifactId: strOrNull(row.artifact_id),
+    payload: parseJson<Record<string, unknown>>(row.payload_json, {}),
+    code: String(row.code),
+    requestedBy: String(row.requested_by),
+    tokenId: strOrNull(row.token_id),
+    expiresAt: num(row.expires_at),
+    resolvedAt: numOrNull(row.resolved_at),
+    resolvedBy: strOrNull(row.resolved_by),
+    resolution: strOrNull(row.resolution) as PendingActionResolution | null,
+  };
+}
+
+function mapArtifact(row: Record<string, unknown>): Artifact {
+  return {
+    id: String(row.id),
+    slug: String(row.slug),
+    ownerId: String(row.owner_id),
+    type: String(row.type),
+    title: String(row.title),
+    icon: strOrNull(row.icon),
+    description: strOrNull(row.description),
+    capabilities: parseJson<Capability[]>(row.capabilities_json, []),
+    storageMode: strOrNull(row.storage_mode) as 'shared' | 'personal' | null,
+    connectorTools: parseJson<string[]>(row.connector_tools_json, []),
+    public: bool(row.public),
+    agentShareLock: bool(row.agent_share_lock),
+    sessionId: strOrNull(row.session_id),
+    forkedFrom: strOrNull(row.forked_from),
+    folderId: strOrNull(row.folder_id),
+    forkingDisabled: bool(row.forking_disabled),
+    legalHold: bool(row.legal_hold),
+    legalHoldReason: strOrNull(row.legal_hold_reason),
+    embedEnabled: bool(row.embed_enabled),
+    agentProposalLock: bool(row.agent_proposal_lock),
+    isTemplate: bool(row.is_template),
+    templateCategory: strOrNull(row.template_category),
+    templateVisibility: row.template_visibility === 'workspace' ? 'workspace' : 'shared',
+    maxVersions: numOrNull(row.max_versions),
+    currentVersion: num(row.current_version),
+    createdAt: num(row.created_at),
+    updatedAt: num(row.updated_at),
+    expiresAt: numOrNull(row.expires_at),
+    deletedAt: numOrNull(row.deleted_at),
+    purgeAfter: numOrNull(row.purge_after),
+  };
+}
+
+function mapExternalIdentity(row: Record<string, unknown>): ExternalIdentity {
+  return {
+    provider: String(row.provider),
+    externalId: String(row.external_id),
+    userId: String(row.user_id),
+    email: String(row.email),
+    updatedAt: num(row.updated_at),
+  };
+}
+
+function mapConnector(row: Record<string, unknown>): Connector {
+  return {
+    id: String(row.id),
+    name: String(row.name),
+    url: String(row.url),
+    authKind: String(row.auth_kind) as Connector['authKind'],
+    authSecretRef: strOrNull(row.auth_secret_ref),
+    allowedTools: parseJson<string[]>(row.allowed_tools_json, []),
+    enabled: bool(row.enabled),
+    createdAt: num(row.created_at),
+    updatedAt: num(row.updated_at),
+  };
+}
+
+function mapGroup(row: Record<string, unknown>): Group {
+  return {
+    id: String(row.id),
+    name: String(row.name),
+    externalId: strOrNull(row.external_id),
+    source: String(row.source) as Group['source'],
+    createdAt: num(row.created_at),
+    updatedAt: num(row.updated_at),
+  };
+}
+
+function mapScimToken(row: Record<string, unknown>): ScimToken {
+  return {
+    id: String(row.id),
+    name: String(row.name),
+    prefix: String(row.prefix),
+    tokenHash: String(row.token_hash),
+    createdBy: strOrNull(row.created_by),
+    createdAt: num(row.created_at),
+    lastUsedAt: numOrNull(row.last_used_at),
+    revokedAt: numOrNull(row.revoked_at),
+  };
+}
+
+function mapFolder(row: Record<string, unknown>): Folder {
+  return {
+    id: String(row.id),
+    name: String(row.name),
+    parentId: strOrNull(row.parent_id),
+    ownerId: String(row.owner_id),
+    createdAt: num(row.created_at),
+  };
+}
+
+function mapFolderGrant(row: Record<string, unknown>): FolderGrant {
+  return {
+    id: String(row.id),
+    folderId: String(row.folder_id),
+    principalKind: String(row.principal_kind),
+    principal: String(row.principal),
+    role: String(row.role),
+    status: String(row.status) as GrantStatus,
+    invitedBy: strOrNull(row.invited_by),
+    invitedAt: num(row.invited_at),
+    expiresAt: numOrNull(row.expires_at),
+  };
+}
+
+function mapVersion(row: Record<string, unknown>): ArtifactVersion {
+  return {
+    id: String(row.id),
+    artifactId: String(row.artifact_id),
+    version: num(row.version),
+    title: String(row.title),
+    type: String(row.type),
+    language: strOrNull(row.language),
+    content: strOrNull(row.content),
+    files: row.files_json === null || row.files_json === undefined ? null : parseJson<Record<string, string>>(row.files_json, {}),
+    compiledJs: strOrNull(row.compiled_js),
+    contentSha256: String(row.content_sha256),
+    byteSize: num(row.byte_size),
+    capabilities: parseJson<Capability[]>(row.capabilities_json, []),
+    changeNote: strOrNull(row.change_note),
+    createdBy: strOrNull(row.created_by),
+    createdVia: String(row.created_via),
+    sessionId: strOrNull(row.session_id),
+    createdAt: num(row.created_at),
+  };
+}
+
+function mapComment(row: Record<string, unknown>): Comment {
+  return {
+    id: String(row.id),
+    artifactId: String(row.artifact_id),
+    anchorKind: strOrNull(row.anchor_kind),
+    anchorJson: strOrNull(row.anchor_json),
+    version: num(row.version),
+    authorId: String(row.author_id),
+    authorVia: String(row.author_via) as 'web' | 'agent',
+    agentName: strOrNull(row.agent_name),
+    parentId: strOrNull(row.parent_id),
+    body: String(row.body),
+    sentToAgent: bool(row.sent_to_agent),
+    createdAt: num(row.created_at),
+    resolvedAt: numOrNull(row.resolved_at),
+  };
+}
+
+function mapGrant(row: Record<string, unknown>): Grant {  return {
+    id: String(row.id),
+    artifactId: String(row.artifact_id),
+    folderId: strOrNull(row.folder_id),
+    principalKind: String(row.principal_kind),
+    principal: String(row.principal),
+    role: String(row.role),
+    status: String(row.status) as GrantStatus,
+    invitedBy: strOrNull(row.invited_by),
+    invitedAt: num(row.invited_at),
+    acceptedAt: numOrNull(row.accepted_at),
+    expiresAt: numOrNull(row.expires_at),
+  };
+}
+
+function mapProposal(row: Record<string, unknown>): EditProposal {
+  return {
+    id: String(row.id),
+    artifactId: String(row.artifact_id),
+    baseVersion: num(row.base_version),
+    title: String(row.title),
+    summary: strOrNull(row.summary),
+    content: strOrNull(row.content),
+    files:
+      row.files_json === null || row.files_json === undefined
+        ? null
+        : parseJson<Record<string, string>>(row.files_json, {}),
+    compiledJs: strOrNull(row.compiled_js),
+    contentSha256: String(row.content_sha256),
+    byteSize: num(row.byte_size),
+    status: String(row.status) as EditProposal['status'],
+    authorId: String(row.author_id),
+    authorVia: String(row.author_via),
+    createdAt: num(row.created_at),
+    resolvedBy: strOrNull(row.resolved_by),
+    resolvedAt: numOrNull(row.resolved_at),
+    rejectionReason: strOrNull(row.rejection_reason),
+    mergedVersion: numOrNull(row.merged_version),
+  };
+}
+
+function mapAudit(row: Record<string, unknown>): AuditEntry {
+  return {
+    id: num(row.id),
+    ts: num(row.ts),
+    actorType: String(row.actor_type) as AuditEntry['actorType'],
+    actorId: strOrNull(row.actor_id),
+    action: String(row.action),
+    artifactId: strOrNull(row.artifact_id),
+    targetEmail: strOrNull(row.target_email),
+    ip: strOrNull(row.ip),
+    userAgent: strOrNull(row.user_agent),
+    sessionId: strOrNull(row.session_id),
+    details: row.details_json === null || row.details_json === undefined ? null : parseJson<Record<string, unknown>>(row.details_json, {}),
+    prevHash: String(row.prev_hash),
+  };
+}
+
+export function encodeCursor(updatedAt: number, id: string): string {
+  return Buffer.from(JSON.stringify({ u: updatedAt, i: id }), 'utf8').toString('base64url');
+}
+
+export function decodeCursor(cursor: string): { updatedAt: number; id: string } | null {
+  try {
+    const parsed: unknown = JSON.parse(Buffer.from(cursor, 'base64url').toString('utf8'));
+    if (
+      typeof parsed === 'object' &&
+      parsed !== null &&
+      typeof (parsed as { u: unknown }).u === 'number' &&
+      typeof (parsed as { i: unknown }).i === 'string'
+    ) {
+      return { updatedAt: (parsed as { u: number }).u, id: (parsed as { i: string }).i };
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+export class Repo {
+  constructor(
+    readonly query: Queryable,
+    readonly dialect: 'sqlite' | 'postgres',
+    private readonly dbHandle?: Db,
+  ) {}
+
+  /** Run work in a serialized transaction (SQLite uses BEGIN IMMEDIATE). */
+  transaction<T>(fn: (tx: Repo) => Promise<T>, options?: { immediate?: boolean }): Promise<T> {
+    const handle = this.dbHandle;
+    if (!handle) {
+      throw new Error('Nested transactions are not supported; reuse the active transaction handle.');
+    }
+    return handle.transaction((tx) => fn(new Repo(tx, this.dialect)), options);
+  }
+
+  /* ------------------------------- users ------------------------------- */
+
+  async insertUser(user: User): Promise<void> {
+    await this.query.run(sql`INSERT INTO users (id, email, display_name, created_at, last_seen_at, is_operator, comment_notifications)
+      VALUES (${user.id}, ${user.email}, ${user.displayName}, ${user.createdAt}, ${user.lastSeenAt}, ${user.isOperator}, ${user.commentNotifications})`);
+  }
+
+  /** EM-2/WEB-6: the user's notification preferences. */
+  async userPreferences(userId: string): Promise<{ comment_notifications: boolean } | undefined> {
+    const row = await this.query.get<Record<string, unknown>>(
+      sql`SELECT comment_notifications FROM users WHERE id = ${userId}`,
+    );
+    if (!row) return undefined;
+    return { comment_notifications: bool(row.comment_notifications) };
+  }
+
+  async setUserPreferences(
+    userId: string,
+    prefs: { comment_notifications?: boolean | undefined },
+  ): Promise<{ comment_notifications: boolean } | undefined> {
+    if (prefs.comment_notifications !== undefined) {
+      await this.query.run(
+        sql`UPDATE users SET comment_notifications = ${prefs.comment_notifications} WHERE id = ${userId}`,
+      );
+    }
+    return this.userPreferences(userId);
+  }
+
+  /** Batch user lookup by IDs (avoids N+1 queries). */
+  async findUsersByIds(ids: string[]): Promise<User[]> {
+    const unique = [...new Set(ids)];
+    if (unique.length === 0) return [];
+    const idList = sql.join(
+      unique.map((id) => sql`${id}`),
+      sql`, `,
+    );
+    const rows = await this.query.all<Record<string, unknown>>(
+      sql`SELECT * FROM users WHERE id IN (${idList})`,
+    );
+    return rows.map(mapUser);
+  }
+
+  async findUserById(id: string): Promise<User | undefined> {
+    const row = await this.query.get<Record<string, unknown>>(sql`SELECT * FROM users WHERE id = ${id}`);
+    return row ? mapUser(row) : undefined;
+  }
+
+  async findUserByEmail(email: string): Promise<User | undefined> {
+    const row = await this.query.get<Record<string, unknown>>(sql`SELECT * FROM users WHERE email = ${email}`);
+    return row ? mapUser(row) : undefined;
+  }
+
+  /** Resolve a user by primary email or any verified alias (AUTH-5). */
+  async findUserByAnyEmail(email: string): Promise<User | undefined> {
+    const direct = await this.findUserByEmail(email);
+    if (direct) return direct;
+    const alias = await this.query.get<Record<string, unknown>>(
+      sql`SELECT u.* FROM users u JOIN user_aliases a ON a.user_id = u.id WHERE a.email = ${email}`,
+    );
+    return alias ? mapUser(alias) : undefined;
+  }
+
+  async updateUserLastSeen(id: string, ts: number): Promise<void> {
+    await this.query.run(sql`UPDATE users SET last_seen_at = ${ts} WHERE id = ${id}`);
+  }
+
+  async updateUserEmail(id: string, email: string): Promise<void> {
+    await this.query.run(sql`UPDATE users SET email = ${email.trim().toLowerCase()} WHERE id = ${id}`);
+  }
+
+  async updateUserDisplayName(id: string, displayName: string | null): Promise<void> {
+    await this.query.run(sql`UPDATE users SET display_name = ${displayName} WHERE id = ${id}`);
+  }
+
+  async setUserOperator(id: string, isOperator: boolean): Promise<void> {
+    await this.query.run(sql`UPDATE users SET is_operator = ${isOperator} WHERE id = ${id}`);
+  }
+
+  /* -------------------------- external identities -------------------------- */
+
+  async findExternalIdentity(provider: string, externalId: string): Promise<ExternalIdentity | undefined> {
+    const row = await this.query.get<Record<string, unknown>>(
+      sql`SELECT * FROM external_identities WHERE provider = ${provider} AND external_id = ${externalId}`,
+    );
+    return row ? mapExternalIdentity(row) : undefined;
+  }
+
+  async listExternalIdentitiesForUser(userId: string): Promise<ExternalIdentity[]> {
+    const rows = await this.query.all<Record<string, unknown>>(
+      sql`SELECT * FROM external_identities WHERE user_id = ${userId} ORDER BY provider ASC`,
+    );
+    return rows.map(mapExternalIdentity);
+  }
+
+  /** Bind (or refresh) a provider subject to a Curio user; PK is (provider, external_id). */
+  async upsertExternalIdentity(identity: ExternalIdentity): Promise<void> {
+    await this.query.run(
+      sql`INSERT INTO external_identities (provider, external_id, user_id, email, updated_at)
+        VALUES (${identity.provider}, ${identity.externalId}, ${identity.userId}, ${identity.email}, ${identity.updatedAt})
+        ON CONFLICT (provider, external_id) DO UPDATE SET user_id = ${identity.userId}, email = ${identity.email}, updated_at = ${identity.updatedAt}`,
+    );
+  }
+
+/**
+   * `limit: null` omits the clause entirely (SCIM needs every user for an accurate
+   * `totalResults` and `startIndex` paging). `id` breaks `created_at` ties so pages are stable.
+   */
+  async listUsers(limit: number | null = 100): Promise<User[]> {
+    const limitClause = limit === null ? sql`` : sql` LIMIT ${limit}`;
+    const rows = await this.query.all<Record<string, unknown>>(
+      sql`SELECT * FROM users ORDER BY created_at ASC, id ASC${limitClause}`,
+    );
+    return rows.map(mapUser);
+  }
+
+  async insertAlias(alias: UserAlias): Promise<void> {
+    await this.query.run(sql`INSERT INTO user_aliases (email, user_id, verified_at)
+      VALUES (${alias.email}, ${alias.userId}, ${alias.verifiedAt})
+      ON CONFLICT (email) DO UPDATE SET user_id = ${alias.userId}, verified_at = ${alias.verifiedAt}`);
+  }
+
+  async listAliases(userId: string): Promise<UserAlias[]> {
+    const rows = await this.query.all<Record<string, unknown>>(
+      sql`SELECT * FROM user_aliases WHERE user_id = ${userId} ORDER BY verified_at ASC`,
+    );
+    return rows.map((row) => ({
+      email: String(row.email),
+      userId: String(row.user_id),
+      verifiedAt: num(row.verified_at),
+    }));
+  }
+
+  async deleteAlias(userId: string, email: string): Promise<number> {
+    const { changes } = await this.query.run(
+      sql`DELETE FROM user_aliases WHERE user_id = ${userId} AND email = ${email}`,
+    );
+    return changes;
+  }
+
+  /** All emails (primary + verified aliases) owned by a user, lowercased. */
+  async allEmailsForUser(userId: string): Promise<string[]> {
+    const user = await this.findUserById(userId);
+    const aliases = await this.listAliases(userId);
+    const emails = new Set<string>();
+    if (user) emails.add(user.email);
+    for (const alias of aliases) emails.add(alias.email);
+    return [...emails];
+  }
+
+  /* ------------------------------ sessions ----------------------------- */
+
+  async insertSession(session: Session): Promise<void> {
+    await this.query.run(sql`INSERT INTO sessions (id, user_id, token_hash, created_at, last_seen_at, expires_at, revoked_at, user_agent, ip)
+      VALUES (${session.id}, ${session.userId}, ${session.tokenHash}, ${session.createdAt}, ${session.lastSeenAt}, ${session.expiresAt}, ${session.revokedAt}, ${session.userAgent}, ${session.ip})`);
+  }
+
+  async findSessionByTokenHash(tokenHash: string): Promise<Session | undefined> {
+    const row = await this.query.get<Record<string, unknown>>(
+      sql`SELECT * FROM sessions WHERE token_hash = ${tokenHash}`,
+    );
+    return row ? mapSession(row) : undefined;
+  }
+
+  async findSessionById(id: string): Promise<Session | undefined> {
+    const row = await this.query.get<Record<string, unknown>>(sql`SELECT * FROM sessions WHERE id = ${id}`);
+    return row ? mapSession(row) : undefined;
+  }
+
+  async touchSession(id: string, ts: number): Promise<void> {
+    await this.query.run(sql`UPDATE sessions SET last_seen_at = ${ts} WHERE id = ${id}`);
+  }
+
+  async revokeSession(userId: string, id: string, ts: number): Promise<number> {
+    const { changes } = await this.query.run(
+      sql`UPDATE sessions SET revoked_at = ${ts} WHERE id = ${id} AND user_id = ${userId} AND revoked_at IS NULL`,
+    );
+    return changes;
+  }
+
+  async revokeAllSessions(userId: string, ts: number): Promise<number> {
+    const { changes } = await this.query.run(
+      sql`UPDATE sessions SET revoked_at = ${ts} WHERE user_id = ${userId} AND revoked_at IS NULL`,
+    );
+    return changes;
+  }
+
+  async listSessions(userId: string): Promise<Session[]> {
+    const rows = await this.query.all<Record<string, unknown>>(
+      sql`SELECT * FROM sessions WHERE user_id = ${userId} ORDER BY last_seen_at DESC LIMIT 100`,
+    );
+    return rows.map(mapSession);
+  }
+
+  /* ---------------------------- magic links ---------------------------- */
+
+  async insertMagicLink(link: MagicLink): Promise<void> {
+    await this.query.run(sql`INSERT INTO magic_links (id, email, purpose, artifact_id, role, token_hash, expires_at, used_at, created_by, created_at)
+      VALUES (${link.id}, ${link.email}, ${link.purpose}, ${link.artifactId}, ${link.role}, ${link.tokenHash}, ${link.expiresAt}, ${link.usedAt}, ${link.createdBy}, ${link.createdAt})`);
+  }
+
+  async findMagicLinkByTokenHash(tokenHash: string): Promise<MagicLink | undefined> {
+    const row = await this.query.get<Record<string, unknown>>(
+      sql`SELECT * FROM magic_links WHERE token_hash = ${tokenHash}`,
+    );
+    return row ? mapMagicLink(row) : undefined;
+  }
+
+  async findMagicLinkById(id: string): Promise<MagicLink | undefined> {
+    const row = await this.query.get<Record<string, unknown>>(sql`SELECT * FROM magic_links WHERE id = ${id}`);
+    return row ? mapMagicLink(row) : undefined;
+  }
+
+  /** Newest link invalidates older unexpired links for the same (email, purpose, artifact). */
+  async invalidateMagicLinks(email: string, purpose: string, artifactId: string | null, ts: number): Promise<void> {
+    if (artifactId === null) {
+      await this.query.run(sql`UPDATE magic_links SET used_at = ${ts}
+        WHERE email = ${email} AND purpose = ${purpose} AND used_at IS NULL AND artifact_id IS NULL`);
+      return;
+    }
+    await this.query.run(sql`UPDATE magic_links SET used_at = ${ts}
+      WHERE email = ${email} AND purpose = ${purpose} AND used_at IS NULL AND artifact_id = ${artifactId}`);
+  }
+
+  /** Atomic single-use redemption; returns true only for the winner. */
+  async redeemMagicLink(tokenHash: string, now: number): Promise<boolean> {
+    const { changes } = await this.query.run(sql`UPDATE magic_links SET used_at = ${now}
+      WHERE token_hash = ${tokenHash} AND used_at IS NULL AND expires_at > ${now}`);
+    return changes === 1;
+  }
+
+  async countMagicLinksSince(email: string, purpose: string, since: number): Promise<number> {
+    const row = await this.query.get<Record<string, unknown>>(
+      sql`SELECT COUNT(*) AS count FROM magic_links WHERE email = ${email} AND purpose = ${purpose} AND created_at >= ${since}`,
+    );
+    return row ? num(row.count) : 0;
+  }
+
+  async countMagicLinksForArtifactSince(artifactId: string, since: number): Promise<number> {
+    const row = await this.query.get<Record<string, unknown>>(
+      sql`SELECT COUNT(*) AS count FROM magic_links WHERE artifact_id = ${artifactId} AND created_at >= ${since}`,
+    );
+    return row ? num(row.count) : 0;
+  }
+
+  /* ----------------------------- API tokens ---------------------------- */
+
+  async insertToken(token: ApiToken): Promise<void> {
+    await this.query.run(sql`INSERT INTO api_tokens (id, user_id, kind, name, prefix, token_hash, scopes_json, artifact_scope_json, oauth_client_id, created_at, last_used_at, expires_at, revoked_at)
+      VALUES (${token.id}, ${token.userId}, ${token.kind}, ${token.name}, ${token.prefix}, ${token.tokenHash}, ${JSON.stringify(token.scopes)}, ${token.artifactScopeJson}, ${token.oauthClientId}, ${token.createdAt}, ${token.lastUsedAt}, ${token.expiresAt}, ${token.revokedAt})`);
+  }
+
+  async findTokenByHash(tokenHash: string): Promise<ApiToken | undefined> {
+    const row = await this.query.get<Record<string, unknown>>(
+      sql`SELECT * FROM api_tokens WHERE token_hash = ${tokenHash}`,
+    );
+    return row ? mapToken(row) : undefined;
+  }
+
+  async findTokenById(id: string): Promise<ApiToken | undefined> {
+    const row = await this.query.get<Record<string, unknown>>(sql`SELECT * FROM api_tokens WHERE id = ${id}`);
+    return row ? mapToken(row) : undefined;
+  }
+
+  async touchToken(id: string, ts: number): Promise<void> {
+    await this.query.run(sql`UPDATE api_tokens SET last_used_at = ${ts} WHERE id = ${id}`);
+  }
+
+  async listTokens(userId: string): Promise<ApiToken[]> {
+    const rows = await this.query.all<Record<string, unknown>>(
+      sql`SELECT * FROM api_tokens WHERE user_id = ${userId} ORDER BY created_at DESC LIMIT 100`,
+    );
+    return rows.map(mapToken);
+  }
+
+  async revokeToken(userId: string, id: string, ts: number): Promise<ApiToken | undefined> {
+    const token = await this.findTokenById(id);
+    if (!token || token.userId !== userId) return undefined;
+    await this.query.run(
+      sql`UPDATE api_tokens SET revoked_at = ${ts} WHERE id = ${id} AND user_id = ${userId} AND revoked_at IS NULL`,
+    );
+    return token;
+  }
+
+  async revokeAllTokens(userId: string, ts: number): Promise<number> {
+    const { changes } = await this.query.run(
+      sql`UPDATE api_tokens SET revoked_at = ${ts} WHERE user_id = ${userId} AND revoked_at IS NULL`,
+    );
+    return changes;
+  }
+
+  /* ------------------------------ oauth -------------------------------- */
+
+  private static mapOAuthClient(row: Record<string, unknown>): OAuthClient {
+    return {
+      id: String(row.id),
+      clientName: String(row.client_name),
+      redirectUris: parseJson<string[]>(row.redirect_uris_json, []),
+      grantTypes: parseJson<string[]>(row.grant_types_json, []),
+      createdAt: num(row.created_at),
+    };
+  }
+
+  private static mapAuthCode(row: Record<string, unknown>): OAuthAuthCode {
+    return {
+      id: String(row.id),
+      clientId: String(row.client_id),
+      userId: String(row.user_id),
+      redirectUri: String(row.redirect_uri),
+      scopes: parseJson<string[]>(row.scopes_json, []),
+      artifactScope: parseJson<string[] | null>(row.artifact_scope_json, null),
+      codeChallenge: String(row.code_challenge),
+      codeChallengeMethod: String(row.code_challenge_method),
+      expiresAt: num(row.expires_at),
+      usedAt: numOrNull(row.used_at),
+      createdAt: num(row.created_at),
+    };
+  }
+
+  private static mapDeviceCode(row: Record<string, unknown>): OAuthDeviceCode {
+    return {
+      id: String(row.id),
+      deviceCodeHash: String(row.device_code_hash),
+      userCode: String(row.user_code),
+      clientId: String(row.client_id),
+      scopes: parseJson<string[]>(row.scopes_json, []),
+      artifactScope: parseJson<string[] | null>(row.artifact_scope_json, null),
+      status: String(row.status) as OAuthDeviceCode['status'],
+      userId: strOrNull(row.user_id),
+      intervalSeconds: num(row.interval_seconds),
+      expiresAt: num(row.expires_at),
+      approvedAt: numOrNull(row.approved_at),
+      consumedAt: numOrNull(row.consumed_at),
+      createdAt: num(row.created_at),
+    };
+  }
+
+  private static mapRefreshToken(row: Record<string, unknown>): OAuthRefreshToken {
+    return {
+      id: String(row.id),
+      familyId: String(row.family_id),
+      userId: String(row.user_id),
+      clientId: String(row.client_id),
+      tokenHash: String(row.token_hash),
+      scopes: parseJson<string[]>(row.scopes_json, []),
+      artifactScope: parseJson<string[] | null>(row.artifact_scope_json, null),
+      replacedById: strOrNull(row.replaced_by_id),
+      expiresAt: num(row.expires_at),
+      revokedAt: numOrNull(row.revoked_at),
+      createdAt: num(row.created_at),
+    };
+  }
+
+  async insertOAuthClient(client: OAuthClient): Promise<void> {
+    await this.query.run(sql`INSERT INTO oauth_clients (id, client_name, redirect_uris_json, grant_types_json, created_at)
+      VALUES (${client.id}, ${client.clientName}, ${JSON.stringify(client.redirectUris)}, ${JSON.stringify(client.grantTypes)}, ${client.createdAt})`);
+  }
+
+  async findOAuthClient(id: string): Promise<OAuthClient | undefined> {
+    const row = await this.query.get<Record<string, unknown>>(sql`SELECT * FROM oauth_clients WHERE id = ${id}`);
+    return row ? Repo.mapOAuthClient(row) : undefined;
+  }
+
+  async insertAuthCode(code: OAuthAuthCode): Promise<void> {
+    await this.query.run(sql`INSERT INTO oauth_auth_codes
+      (id, client_id, user_id, redirect_uri, scopes_json, artifact_scope_json, code_challenge, code_challenge_method, expires_at, used_at, created_at)
+      VALUES (${code.id}, ${code.clientId}, ${code.userId}, ${code.redirectUri}, ${JSON.stringify(code.scopes)}, ${code.artifactScope ? JSON.stringify(code.artifactScope) : null}, ${code.codeChallenge}, ${code.codeChallengeMethod}, ${code.expiresAt}, ${code.usedAt}, ${code.createdAt})`);
+  }
+
+  async findAuthCode(id: string): Promise<OAuthAuthCode | undefined> {
+    const row = await this.query.get<Record<string, unknown>>(sql`SELECT * FROM oauth_auth_codes WHERE id = ${id}`);
+    return row ? Repo.mapAuthCode(row) : undefined;
+  }
+
+  /** Atomic single-use redemption of an authorization code. */
+  async consumeAuthCode(id: string, now: number): Promise<boolean> {
+    const { changes } = await this.query.run(sql`UPDATE oauth_auth_codes SET used_at = ${now}
+      WHERE id = ${id} AND used_at IS NULL AND expires_at > ${now}`);
+    return changes === 1;
+  }
+
+  async insertDeviceCode(code: OAuthDeviceCode): Promise<void> {
+    await this.query.run(sql`INSERT INTO oauth_device_codes
+      (id, device_code_hash, user_code, client_id, scopes_json, artifact_scope_json, status, user_id, interval_seconds, expires_at, approved_at, consumed_at, created_at)
+      VALUES (${code.id}, ${code.deviceCodeHash}, ${code.userCode}, ${code.clientId}, ${JSON.stringify(code.scopes)}, ${code.artifactScope ? JSON.stringify(code.artifactScope) : null}, ${code.status}, ${code.userId}, ${code.intervalSeconds}, ${code.expiresAt}, ${code.approvedAt}, ${code.consumedAt}, ${code.createdAt})`);
+  }
+
+  async findDeviceCodeByHash(hash: string): Promise<OAuthDeviceCode | undefined> {
+    const row = await this.query.get<Record<string, unknown>>(
+      sql`SELECT * FROM oauth_device_codes WHERE device_code_hash = ${hash}`,
+    );
+    return row ? Repo.mapDeviceCode(row) : undefined;
+  }
+
+  async findDeviceCodeByUserCode(userCode: string): Promise<OAuthDeviceCode | undefined> {
+    const row = await this.query.get<Record<string, unknown>>(
+      sql`SELECT * FROM oauth_device_codes WHERE user_code = ${userCode}`,
+    );
+    return row ? Repo.mapDeviceCode(row) : undefined;
+  }
+
+  async decideDeviceCode(
+    id: string,
+    status: 'approved' | 'denied',
+    userId: string,
+    now: number,
+  ): Promise<boolean> {
+    const { changes } = await this.query.run(sql`UPDATE oauth_device_codes
+      SET status = ${status}, user_id = ${userId}, approved_at = ${now}
+      WHERE id = ${id} AND status = 'pending' AND expires_at > ${now}`);
+    return changes === 1;
+  }
+
+  async consumeDeviceCode(id: string, now: number): Promise<boolean> {
+    const { changes } = await this.query.run(sql`UPDATE oauth_device_codes
+      SET status = 'consumed', consumed_at = ${now}
+      WHERE id = ${id} AND status = 'approved' AND consumed_at IS NULL`);
+    return changes === 1;
+  }
+
+  async insertRefreshToken(token: OAuthRefreshToken): Promise<void> {
+    await this.query.run(sql`INSERT INTO oauth_refresh_tokens
+      (id, family_id, user_id, client_id, token_hash, scopes_json, artifact_scope_json, replaced_by_id, expires_at, revoked_at, created_at)
+      VALUES (${token.id}, ${token.familyId}, ${token.userId}, ${token.clientId}, ${token.tokenHash}, ${JSON.stringify(token.scopes)}, ${token.artifactScope ? JSON.stringify(token.artifactScope) : null}, ${token.replacedById}, ${token.expiresAt}, ${token.revokedAt}, ${token.createdAt})`);
+  }
+
+  async findRefreshTokenByHash(hash: string): Promise<OAuthRefreshToken | undefined> {
+    const row = await this.query.get<Record<string, unknown>>(
+      sql`SELECT * FROM oauth_refresh_tokens WHERE token_hash = ${hash}`,
+    );
+    return row ? Repo.mapRefreshToken(row) : undefined;
+  }
+
+  async markRefreshTokenReplaced(id: string, replacedById: string, now: number): Promise<void> {
+    await this.query.run(sql`UPDATE oauth_refresh_tokens SET replaced_by_id = ${replacedById}, revoked_at = ${now}
+      WHERE id = ${id} AND replaced_by_id IS NULL`);
+  }
+
+  /** Reuse detection: revoke every refresh token in a family. */
+  async revokeRefreshFamily(familyId: string, now: number): Promise<number> {
+    const { changes } = await this.query.run(sql`UPDATE oauth_refresh_tokens SET revoked_at = ${now}
+      WHERE family_id = ${familyId} AND revoked_at IS NULL`);
+    return changes;
+  }
+
+  /** Revoke access tokens minted for one OAuth client (family reuse response). */
+  async revokeOAuthAccessTokens(userId: string, clientId: string, now: number): Promise<number> {
+    const { changes } = await this.query.run(sql`UPDATE api_tokens SET revoked_at = ${now}
+      WHERE user_id = ${userId} AND oauth_client_id = ${clientId} AND revoked_at IS NULL`);
+    return changes;
+  }
+
+  /* --------------------------- pending actions -------------------------- */
+
+  async insertPendingAction(action: PendingAction): Promise<void> {
+    await this.query.run(sql`INSERT INTO pending_actions (id, kind, artifact_id, payload_json, code, requested_by, token_id, expires_at, resolved_at, resolved_by, resolution)
+      VALUES (${action.id}, ${action.kind}, ${action.artifactId}, ${JSON.stringify(action.payload)}, ${action.code}, ${action.requestedBy}, ${action.tokenId}, ${action.expiresAt}, ${action.resolvedAt}, ${action.resolvedBy}, ${action.resolution})`);
+  }
+
+  async findPendingActionById(id: string): Promise<PendingAction | undefined> {
+    const row = await this.query.get<Record<string, unknown>>(
+      sql`SELECT * FROM pending_actions WHERE id = ${id}`,
+    );
+    return row ? mapPendingAction(row) : undefined;
+  }
+
+  async listPendingActionsForUser(userId: string, includeResolved = false): Promise<PendingAction[]> {
+    const rows = includeResolved
+      ? await this.query.all<Record<string, unknown>>(
+          sql`SELECT * FROM pending_actions WHERE requested_by = ${userId} ORDER BY expires_at DESC LIMIT 100`,
+        )
+      : await this.query.all<Record<string, unknown>>(
+          sql`SELECT * FROM pending_actions WHERE requested_by = ${userId} AND resolved_at IS NULL ORDER BY expires_at DESC LIMIT 100`,
+        );
+    return rows.map(mapPendingAction);
+  }
+
+  async countOpenPendingActions(filter: { requestedBy?: string; artifactId?: string; kind?: string; since?: number }): Promise<number> {
+    const clauses = [sql`resolved_at IS NULL`];
+    if (filter.requestedBy) clauses.push(sql`requested_by = ${filter.requestedBy}`);
+    if (filter.artifactId) clauses.push(sql`artifact_id = ${filter.artifactId}`);
+    if (filter.kind) clauses.push(sql`kind = ${filter.kind}`);
+    if (filter.since !== undefined) clauses.push(sql`expires_at >= ${filter.since}`);
+    const row = await this.query.get<Record<string, unknown>>(
+      sql`SELECT COUNT(*) AS count FROM pending_actions WHERE ${sql.join(clauses, sql` AND `)}`,
+    );
+    return row ? num(row.count) : 0;
+  }
+
+  /** Atomic resolution; only the first caller wins. */
+  async resolvePendingAction(
+    id: string,
+    resolution: PendingActionResolution,
+    resolvedBy: string,
+    ts: number,
+  ): Promise<boolean> {
+    const { changes } = await this.query.run(sql`UPDATE pending_actions
+      SET resolved_at = ${ts}, resolved_by = ${resolvedBy}, resolution = ${resolution}
+      WHERE id = ${id} AND resolved_at IS NULL`);
+    return changes === 1;
+  }
+
+  async expirePendingActions(now: number): Promise<number> {
+    const { changes } = await this.query.run(sql`UPDATE pending_actions
+      SET resolved_at = ${now}, resolution = 'expired'
+      WHERE resolved_at IS NULL AND expires_at <= ${now}`);
+    return changes;
+  }
+
+  /* ----------------------------- artifacts ----------------------------- */
+
+  async insertArtifact(input: NewArtifactInput): Promise<void> {
+    const isTemplate = input.isTemplate === true;
+    const templateCategory = isTemplate ? (input.templateCategory ?? null) : null;
+    const templateVisibility = isTemplate ? (input.templateVisibility ?? 'shared') : 'shared';
+    await this.query.run(sql`INSERT INTO artifacts (id, slug, owner_id, type, title, icon, description, capabilities_json, connector_tools_json, storage_mode, public, agent_share_lock, session_id, forked_from, is_template, template_category, template_visibility, max_versions, current_version, created_at, updated_at, expires_at, deleted_at, purge_after)
+      VALUES (${input.id}, ${input.slug}, ${input.ownerId}, ${input.type}, ${input.title}, ${input.icon ?? null}, ${input.description ?? null}, ${JSON.stringify(input.capabilities)}, ${JSON.stringify(input.connectorTools ?? [])}, ${input.storageMode ?? null}, ${false}, ${false}, ${input.sessionId ?? null}, ${input.forkedFrom ?? null}, ${isTemplate}, ${templateCategory}, ${templateVisibility}, ${input.maxVersions ?? null}, ${1}, ${input.createdAt}, ${input.createdAt}, ${input.expiresAt ?? null}, ${null}, ${null})`);
+  }
+
+  async findArtifactBySlug(slug: string, options: { includeDeleted?: boolean } = {}): Promise<Artifact | undefined> {
+    const row = options.includeDeleted
+      ? await this.query.get<Record<string, unknown>>(sql`SELECT * FROM artifacts WHERE slug = ${slug}`)
+      : await this.query.get<Record<string, unknown>>(
+          sql`SELECT * FROM artifacts WHERE slug = ${slug} AND deleted_at IS NULL`,
+        );
+    return row ? mapArtifact(row) : undefined;
+  }
+
+  async findArtifactById(id: string, options: { includeDeleted?: boolean } = {}): Promise<Artifact | undefined> {
+    const row = options.includeDeleted
+      ? await this.query.get<Record<string, unknown>>(sql`SELECT * FROM artifacts WHERE id = ${id}`)
+      : await this.query.get<Record<string, unknown>>(
+          sql`SELECT * FROM artifacts WHERE id = ${id} AND deleted_at IS NULL`,
+        );
+    return row ? mapArtifact(row) : undefined;
+  }
+
+  async findArtifactBySlugAnyState(slug: string): Promise<Artifact | undefined> {
+    return this.findArtifactBySlug(slug, { includeDeleted: true });
+  }
+
+  async updateArtifactMeta(
+    id: string,
+    patch: { title?: string; icon?: string | null; description?: string | null; capabilities?: Capability[]; updatedAt: number },
+  ): Promise<void> {
+    if (patch.title !== undefined) await this.query.run(sql`UPDATE artifacts SET title = ${patch.title} WHERE id = ${id}`);
+    if (patch.icon !== undefined) await this.query.run(sql`UPDATE artifacts SET icon = ${patch.icon} WHERE id = ${id}`);
+    if (patch.description !== undefined) {
+      await this.query.run(sql`UPDATE artifacts SET description = ${patch.description} WHERE id = ${id}`);
+    }
+    if (patch.capabilities !== undefined) {
+      await this.query.run(
+        sql`UPDATE artifacts SET capabilities_json = ${JSON.stringify(patch.capabilities)} WHERE id = ${id}`,
+      );
+    }
+    await this.query.run(sql`UPDATE artifacts SET updated_at = ${patch.updatedAt} WHERE id = ${id}`);
+  }
+
+  /** Publish a new version atomically with optimistic locking (VS-3). */
+  async commitVersion(
+    artifactId: string,
+    expectedParent: number | null,
+    version: NewVersionInput,
+  ): Promise<boolean> {
+    return this.transaction(async (tx) => {
+      const lockClause = this.dialect === 'postgres' ? sql` FOR UPDATE` : sql``;
+      const current = await tx.query.get<Record<string, unknown>>(
+        sql`SELECT current_version FROM artifacts WHERE id = ${artifactId} AND deleted_at IS NULL${lockClause}`,
+      );
+      if (!current) return false;
+      const currentVersion = num(current.current_version);
+      if (expectedParent !== null && expectedParent !== currentVersion) return false;
+      await tx.insertVersion(version);
+      await tx.query.run(
+        sql`UPDATE artifacts SET current_version = ${version.version}, updated_at = ${version.createdAt}, title = ${version.title}, capabilities_json = ${JSON.stringify(version.capabilities)} WHERE id = ${artifactId}`,
+      );
+      return true;
+    });
+  }
+
+  async setArtifactStorageMode(
+    id: string,
+    storageMode: 'shared' | 'personal' | null,
+    updatedAt: number,
+  ): Promise<void> {
+    await this.query.run(
+      sql`UPDATE artifacts SET storage_mode = ${storageMode}, updated_at = ${updatedAt} WHERE id = ${id}`,
+    );
+  }
+
+  async softDeleteArtifact(id: string, deletedAt: number, purgeAfter: number): Promise<boolean> {
+    const { changes } = await this.query.run(
+      sql`UPDATE artifacts SET deleted_at = ${deletedAt}, purge_after = ${purgeAfter}, updated_at = ${deletedAt} WHERE id = ${id} AND deleted_at IS NULL`,
+    );
+    return changes === 1;
+  }
+
+  async restoreArtifact(id: string, updatedAt: number): Promise<void> {
+    await this.query.run(
+      sql`UPDATE artifacts SET deleted_at = ${null}, purge_after = ${null}, updated_at = ${updatedAt} WHERE id = ${id}`,
+    );
+  }
+
+  /** CM-8 legal hold: blocks retention soft-delete/purge and manual deletion. */
+  async setArtifactLegalHold(id: string, held: boolean, reason: string | null, updatedAt: number): Promise<void> {
+    await this.query.run(
+      sql`UPDATE artifacts SET legal_hold = ${held}, legal_hold_reason = ${reason}, updated_at = ${updatedAt} WHERE id = ${id}`,
+    );
+  }
+
+  /** Artifacts past the retention window that are still live and not held (CM-8). */
+  async listRetentionCandidates(cutoff: number, limit = 200): Promise<Artifact[]> {
+    const rows = await this.query.all<Record<string, unknown>>(
+      sql`SELECT * FROM artifacts WHERE deleted_at IS NULL AND legal_hold = ${false}
+        AND updated_at < ${cutoff} ORDER BY updated_at ASC LIMIT ${limit}`,
+    );
+    return rows.map(mapArtifact);
+  }
+
+  /** Soft-deleted artifacts whose purge grace expired (held rows are excluded). */
+  async listPurgeCandidates(now: number, limit = 200): Promise<Artifact[]> {
+    const rows = await this.query.all<Record<string, unknown>>(
+      sql`SELECT * FROM artifacts WHERE deleted_at IS NOT NULL AND legal_hold = ${false}
+        AND purge_after IS NOT NULL AND purge_after <= ${now} ORDER BY deleted_at ASC LIMIT ${limit}`,
+    );
+    return rows.map(mapArtifact);
+  }
+
+  /**
+   * Hard-delete one artifact and everything that hangs off it. Child rows go first so the
+   * operation is safe on dialects without ON DELETE CASCADE on every FK.
+   * Returns `true` only if this caller claimed and deleted the row (`changes === 1`).
+   */
+  async purgeArtifact(id: string): Promise<boolean> {
+    return this.transaction(async (tx) => {
+      const lockClause = this.dialect === 'postgres' ? sql` FOR UPDATE` : sql``;
+      const existing = await tx.query.get<Record<string, unknown>>(
+        sql`SELECT id FROM artifacts WHERE id = ${id}${lockClause}`,
+      );
+      if (!existing) return false;
+      await tx.query.run(sql`DELETE FROM artifact_storage WHERE artifact_id = ${id}`);
+      await tx.query.run(sql`DELETE FROM artifact_assets WHERE artifact_id = ${id}`);
+      await tx.query.run(
+        sql`DELETE FROM comment_reactions WHERE comment_id IN (SELECT id FROM comments WHERE artifact_id = ${id})`,
+      );
+      await tx.query.run(
+        sql`DELETE FROM comment_mentions WHERE comment_id IN (SELECT id FROM comments WHERE artifact_id = ${id})`,
+      );
+      await tx.query.run(sql`DELETE FROM comments WHERE artifact_id = ${id}`);
+      await tx.query.run(sql`DELETE FROM pending_edit_requests WHERE artifact_id = ${id}`);
+      await tx.query.run(sql`DELETE FROM collab_state WHERE artifact_id = ${id}`);
+      await tx.query.run(sql`DELETE FROM artifact_stars WHERE artifact_id = ${id}`);
+      await tx.query.run(sql`DELETE FROM artifact_tags WHERE artifact_id = ${id}`);
+      await tx.query.run(sql`DELETE FROM grants WHERE artifact_id = ${id}`);
+      await tx.query.run(sql`DELETE FROM artifact_refresh_schedules WHERE artifact_id = ${id}`);
+      await tx.query.run(sql`DELETE FROM edit_proposals WHERE artifact_id = ${id}`);
+      await tx.query.run(sql`DELETE FROM artifact_links WHERE source_artifact_id = ${id}`);
+      await tx.query.run(sql`DELETE FROM artifact_versions WHERE artifact_id = ${id}`);
+      const { changes } = await tx.query.run(sql`DELETE FROM artifacts WHERE id = ${id}`);
+      return changes === 1;
+    });
+  }
+
+  async listHeldArtifacts(limit = 200): Promise<Artifact[]> {
+    const rows = await this.query.all<Record<string, unknown>>(
+      sql`SELECT * FROM artifacts WHERE legal_hold = ${true} ORDER BY updated_at DESC LIMIT ${limit}`,
+    );
+    return rows.map(mapArtifact);
+  }
+
+  async listDeletedArtifacts(limit = 200): Promise<Artifact[]> {
+    const rows = await this.query.all<Record<string, unknown>>(
+      sql`SELECT * FROM artifacts WHERE deleted_at IS NOT NULL ORDER BY deleted_at ASC LIMIT ${limit}`,
+    );
+    return rows.map(mapArtifact);
+  }
+
+  /** RD-3 embed toggle; cleared together with the public link (AD-2). */
+  async setArtifactEmbedEnabled(id: string, enabled: boolean, updatedAt: number): Promise<void> {
+    await this.query.run(
+      sql`UPDATE artifacts SET embed_enabled = ${enabled}, updated_at = ${updatedAt} WHERE id = ${id}`,
+    );
+  }
+
+  async setArtifactPublic(id: string, isPublic: boolean, updatedAt: number): Promise<void> {
+    await this.query.run(
+      sql`UPDATE artifacts SET public = ${isPublic}, updated_at = ${updatedAt} WHERE id = ${id}`,
+    );
+  }
+
+  async setArtifactShareLock(id: string, locked: boolean, updatedAt: number): Promise<void> {
+    await this.query.run(
+      sql`UPDATE artifacts SET agent_share_lock = ${locked}, updated_at = ${updatedAt} WHERE id = ${id}`,
+    );
+  }
+
+  async transferArtifact(id: string, ownerId: string, updatedAt: number): Promise<void> {
+    await this.query.run(
+      sql`UPDATE artifacts SET owner_id = ${ownerId}, updated_at = ${updatedAt} WHERE id = ${id}`,
+    );
+  }
+
+  async listPublicArtifacts(): Promise<Artifact[]> {
+    const rows = await this.query.all<Record<string, unknown>>(
+      sql`SELECT * FROM artifacts WHERE public = ${true} AND deleted_at IS NULL ORDER BY updated_at DESC`,
+    );
+    return rows.map(mapArtifact);
+  }
+
+  async listArtifactsForOwner(ownerId: string): Promise<Artifact[]> {
+    const rows = await this.query.all<Record<string, unknown>>(
+      sql`SELECT * FROM artifacts WHERE owner_id = ${ownerId} AND deleted_at IS NULL ORDER BY updated_at DESC`,
+    );
+    return rows.map(mapArtifact);
+  }
+
+  async listAllNonDeletedSlugs(): Promise<{ id: string; slug: string }[]> {
+    const rows = await this.query.all<Record<string, unknown>>(
+      sql`SELECT id, slug FROM artifacts WHERE deleted_at IS NULL`,
+    );
+    return rows.map((row) => ({ id: String(row.id), slug: String(row.slug) }));
+  }
+
+  /**
+   * Gallery listing with scope, full-text-ish search, type filter, and keyset pagination (LC-4).
+   * Joins the current version so search covers text content and bundle file contents.
+   */
+  /**
+   * Gallery listing with scope, full-text-ish search, type/folder/star/tag filters, and
+   * keyset pagination (LC-4, AC-7, WEB-1). Joins the current version so search covers text
+   * content and bundle file contents.
+   */
+  async listArtifacts(filter: ArtifactListFilter): Promise<{ items: ArtifactSummaryRow[]; nextCursor: string | null }> {
+    const limit = Math.min(Math.max(filter.limit ?? 20, 1), 100);
+    const now = Date.now();
+    const hasQuery = Boolean(filter.query && filter.query.trim().length > 0);
+    const clauses = [
+      sql`a.deleted_at IS NULL`,
+      sql`(a.expires_at IS NULL OR a.expires_at > ${now} OR a.legal_hold = ${true})`,
+    ];
+    const joins = hasQuery
+      ? sql`LEFT JOIN artifact_versions v ON v.artifact_id = a.id AND v.version = a.current_version JOIN users u ON u.id = a.owner_id`
+      : sql`JOIN users u ON u.id = a.owner_id`;
+    let grantRank = sql`NULL`;
+
+    if (filter.scope === 'mine') {
+      if (!filter.userId) return { items: [], nextCursor: null };
+      clauses.push(sql`a.owner_id = ${filter.userId}`);
+    } else if (filter.scope === 'public') {
+      clauses.push(sql`a.public = ${true}`);
+    } else if (filter.scope === 'session') {
+      if (!filter.sessionId) return { items: [], nextCursor: null };
+      clauses.push(sql`a.session_id = ${filter.sessionId}`);
+      if (filter.userId) clauses.push(sql`a.owner_id = ${filter.userId}`);
+    } else if (filter.scope === 'folder') {
+      if (!filter.folderId) return { items: [], nextCursor: null };
+      clauses.push(sql`a.folder_id = ${filter.folderId}`);
+    } else if (filter.scope === 'templates') {
+      // M27: templates the caller can read — owned, shared with them, or public.
+      clauses.push(sql`a.is_template = ${true}`);
+      const visible: SQL[] = [];
+      if (filter.publicAllowed !== false) visible.push(sql`a.public = ${true}`);
+      if (filter.userId) {
+        visible.push(sql`a.owner_id = ${filter.userId}`);
+        visible.push(sql`a.template_visibility = ${'workspace'}`);
+        const emails = filter.emails ?? [];
+        const groupIds = filter.groupIds ?? [];
+        if (emails.length > 0 || groupIds.length > 0) {
+          const principalClauses = sql.join(
+            [
+              ...emails.map((email) => sql`(g.principal = ${email} AND g.principal_kind = 'email')`),
+              ...groupIds.map((id) => sql`(g.principal = ${id} AND g.principal_kind = 'group')`),
+            ],
+            sql` OR `,
+          );
+          visible.push(
+            sql`EXISTS (SELECT 1 FROM grants g WHERE g.artifact_id = a.id AND g.status = 'active' AND (g.expires_at IS NULL OR g.expires_at > ${now}) AND (${principalClauses}))`,
+          );
+        }
+        const folderIds = filter.folderIds ?? [];
+        if (folderIds.length > 0) {
+          const idClauses = sql.join(
+            folderIds.map((id) => sql`${id}`),
+            sql`, `,
+          );
+          visible.push(sql`a.folder_id IN (${idClauses})`);
+        }
+      }
+      if (visible.length === 0) return { items: [], nextCursor: null };
+      clauses.push(sql`(${sql.join(visible, sql` OR `)})`);
+      if (filter.category) clauses.push(sql`a.template_category = ${filter.category}`);
+    } else {
+      const emails = filter.emails ?? [];
+      if (!filter.userId) return { items: [], nextCursor: null };
+      const folderIds = filter.folderIds ?? [];
+      const groupIds = filter.groupIds ?? [];
+      const accessClauses: SQL[] = [];
+      if (emails.length > 0 || groupIds.length > 0) {
+        const emailClauses = sql.join(
+          [
+            ...emails.map((email) => sql`(g.principal = ${email} AND g.principal_kind = 'email')`),
+            ...groupIds.map((id) => sql`(g.principal = ${id} AND g.principal_kind = 'group')`),
+          ],
+          sql` OR `,
+        );
+        accessClauses.push(
+          sql`EXISTS (SELECT 1 FROM grants g WHERE g.artifact_id = a.id AND g.status = 'active' AND (g.expires_at IS NULL OR g.expires_at > ${now}) AND (${emailClauses}))`,
+        );
+      }
+      if (folderIds.length > 0) {
+        const idClauses = sql.join(
+          folderIds.map((id) => sql`${id}`),
+          sql`, `,
+        );
+        accessClauses.push(sql`a.folder_id IN (${idClauses})`);
+      }
+      if (accessClauses.length === 0) return { items: [], nextCursor: null };
+      clauses.push(sql`(${sql.join(accessClauses, sql` OR `)})`);
+      clauses.push(sql`a.owner_id <> ${filter.userId}`);
+    }
+
+    if (
+      filter.userId &&
+      (filter.scope === 'shared' || filter.scope === 'folder' || filter.scope === 'templates')
+    ) {
+      const emails = filter.emails ?? [];
+      const groupIds = filter.groupIds ?? [];
+      if (emails.length > 0 || groupIds.length > 0) {
+        const roleClauses = sql.join(
+          [
+            ...emails.map(
+              (email) => sql`(g2.principal = ${email} AND g2.principal_kind = 'email' AND g2.status = 'active' AND (g2.expires_at IS NULL OR g2.expires_at > ${now}))`,
+            ),
+            ...groupIds.map(
+              (id) => sql`(g2.principal = ${id} AND g2.principal_kind = 'group' AND g2.status = 'active' AND (g2.expires_at IS NULL OR g2.expires_at > ${now}))`,
+            ),
+          ],
+          sql` OR `,
+        );
+        grantRank = sql`(SELECT MAX(CASE g2.role WHEN 'owner' THEN 5 WHEN 'co_owner' THEN 4 WHEN 'editor' THEN 3 WHEN 'contributor' THEN 2 ELSE 1 END)
+          FROM grants g2 WHERE g2.artifact_id = a.id AND (${roleClauses}))`;
+      }
+    }
+
+    if (filter.type) clauses.push(sql`a.type = ${filter.type}`);
+    if (filter.slugs) {
+      if (filter.slugs.length === 0) return { items: [], nextCursor: null };
+      const slugClauses = sql.join(
+        filter.slugs.map((slug) => sql`${slug}`),
+        sql`, `,
+      );
+      clauses.push(sql`a.slug IN (${slugClauses})`);
+    }
+    if (filter.folderId && filter.scope !== 'folder') clauses.push(sql`a.folder_id = ${filter.folderId}`);
+    if (filter.tag) {
+      clauses.push(
+        sql`EXISTS (SELECT 1 FROM artifact_tags t WHERE t.artifact_id = a.id AND t.tag = ${filter.tag})`,
+      );
+    }
+    if (filter.starredBy) {
+      clauses.push(
+        sql`EXISTS (SELECT 1 FROM artifact_stars s WHERE s.artifact_id = a.id AND s.user_id = ${filter.starredBy})`,
+      );
+    }
+
+    if (hasQuery) {
+      const like = `%${filter.query!.trim().toLowerCase()}%`;
+      clauses.push(
+        sql`(LOWER(a.title) LIKE ${like} OR LOWER(COALESCE(v.content, '')) LIKE ${like} OR LOWER(COALESCE(v.files_json, '')) LIKE ${like})`,
+      );
+    }
+
+    const cursor = filter.cursor ? decodeCursor(filter.cursor) : null;
+    if (cursor) {
+      clauses.push(
+        sql`(a.updated_at < ${cursor.updatedAt} OR (a.updated_at = ${cursor.updatedAt} AND a.id < ${cursor.id}))`,
+      );
+    }
+
+    const rows = await this.query.all<Record<string, unknown>>(
+      sql`SELECT a.*, u.email AS owner_email, ${grantRank} AS grant_rank FROM artifacts a ${joins}
+        WHERE ${sql.join(clauses, sql` AND `)}
+        ORDER BY a.updated_at DESC, a.id DESC
+        LIMIT ${limit + 1}`,
+    );
+
+    const hasMore = rows.length > limit;
+    const page = hasMore ? rows.slice(0, limit) : rows;
+    const rankToRole = (rank: number | null): string =>
+      rank === 5
+        ? 'owner'
+        : rank === 4
+          ? 'co_owner'
+          : rank === 3
+            ? 'editor'
+            : rank === 2
+              ? 'contributor'
+              : 'viewer';
+    const items = page.map((row) => {
+      let role = 'owner';
+      if (filter.userId && String(row.owner_id) !== filter.userId) {
+        const rank = row.grant_rank === null || row.grant_rank === undefined ? null : num(row.grant_rank);
+        role = rank === null ? 'viewer' : rankToRole(rank);
+      }
+      return { ...mapArtifact(row), ownerEmail: String(row.owner_email), role };
+    });
+    const last = page[page.length - 1];
+    return {
+      items,
+      nextCursor: hasMore && last ? encodeCursor(num(last.updated_at), String(last.id)) : null,
+    };
+  }
+
+  /* ------------------------------ folders ------------------------------ */
+
+  async insertFolder(folder: Folder): Promise<void> {
+    await this.query.run(sql`INSERT INTO folders (id, name, parent_id, owner_id, created_at)
+      VALUES (${folder.id}, ${folder.name}, ${folder.parentId}, ${folder.ownerId}, ${folder.createdAt})`);
+  }
+
+  async findFolderById(id: string): Promise<Folder | undefined> {
+    const row = await this.query.get<Record<string, unknown>>(sql`SELECT * FROM folders WHERE id = ${id}`);
+    return row ? mapFolder(row) : undefined;
+  }
+
+  async findFoldersByIds(ids: string[]): Promise<Folder[]> {
+    const unique = [...new Set(ids)];
+    if (unique.length === 0) return [];
+    const idList = sql.join(
+      unique.map((id) => sql`${id}`),
+      sql`, `,
+    );
+    const rows = await this.query.all<Record<string, unknown>>(
+      sql`SELECT * FROM folders WHERE id IN (${idList}) ORDER BY created_at ASC`,
+    );
+    return rows.map(mapFolder);
+  }
+
+  /**
+   * Resolve the transitive subtree (self + descendants) for a set of seed folder IDs using a
+   * recursive CTE so folder ACL checks never load unrelated users' folders.
+   */
+  async listDescendantFolders(seedIds: string[]): Promise<Folder[]> {
+    const unique = [...new Set(seedIds)];
+    if (unique.length === 0) return [];
+    const idList = sql.join(
+      unique.map((id) => sql`${id}`),
+      sql`, `,
+    );
+    const rows = await this.query.all<Record<string, unknown>>(
+      sql`WITH RECURSIVE tree(id, name, parent_id, owner_id, created_at, depth) AS (
+        SELECT id, name, parent_id, owner_id, created_at, 0 FROM folders WHERE id IN (${idList})
+        UNION ALL
+        SELECT f.id, f.name, f.parent_id, f.owner_id, f.created_at, t.depth + 1
+        FROM folders f JOIN tree t ON f.parent_id = t.id
+        WHERE t.depth < 64
+      )
+      SELECT DISTINCT id, name, parent_id, owner_id, created_at FROM tree ORDER BY created_at ASC`,
+    );
+    return rows.map(mapFolder);
+  }
+
+  async countArtifactsByFolderIds(folderIds: string[]): Promise<Map<string, number>> {
+    const counts = new Map<string, number>();
+    const unique = [...new Set(folderIds)];
+    if (unique.length === 0) return counts;
+    const idList = sql.join(
+      unique.map((id) => sql`${id}`),
+      sql`, `,
+    );
+    const rows = await this.query.all<Record<string, unknown>>(
+      sql`SELECT folder_id, COUNT(*) AS count FROM artifacts
+        WHERE folder_id IN (${idList}) AND deleted_at IS NULL
+        GROUP BY folder_id`,
+    );
+    for (const row of rows) {
+      counts.set(String(row.folder_id), num(row.count));
+    }
+    return counts;
+  }
+
+  async listFolderGrantsByFolderIds(folderIds: string[]): Promise<Map<string, FolderGrant[]>> {
+    const map = new Map<string, FolderGrant[]>();
+    const unique = [...new Set(folderIds)];
+    if (unique.length === 0) return map;
+    const idList = sql.join(
+      unique.map((id) => sql`${id}`),
+      sql`, `,
+    );
+    const rows = await this.query.all<Record<string, unknown>>(
+      sql`SELECT * FROM folder_grants WHERE folder_id IN (${idList}) ORDER BY invited_at ASC`,
+    );
+    for (const row of rows) {
+      const grant = mapFolderGrant(row);
+      const list = map.get(grant.folderId);
+      if (list) list.push(grant);
+      else map.set(grant.folderId, [grant]);
+    }
+    return map;
+  }
+
+  async listFolders(): Promise<Folder[]> {
+    const rows = await this.query.all<Record<string, unknown>>(sql`SELECT * FROM folders ORDER BY created_at ASC`);
+    return rows.map(mapFolder);
+  }
+
+  async listFoldersForOwner(ownerId: string): Promise<Folder[]> {
+    const rows = await this.query.all<Record<string, unknown>>(
+      sql`SELECT * FROM folders WHERE owner_id = ${ownerId} ORDER BY created_at ASC`,
+    );
+    return rows.map(mapFolder);
+  }
+
+  async renameFolder(id: string, name: string): Promise<void> {
+    await this.query.run(sql`UPDATE folders SET name = ${name} WHERE id = ${id}`);
+  }
+
+  async moveFolder(id: string, parentId: string | null): Promise<void> {
+    await this.query.run(sql`UPDATE folders SET parent_id = ${parentId} WHERE id = ${id}`);
+  }
+
+  /** Delete a folder; artifacts inside fall back to the root library (ON DELETE SET NULL). */
+  async deleteFolder(id: string): Promise<void> {
+    await this.query.run(sql`UPDATE artifacts SET folder_id = ${null} WHERE folder_id = ${id}`);
+    await this.query.run(sql`DELETE FROM folders WHERE id = ${id}`);
+  }
+
+  async countFolderArtifacts(folderId: string): Promise<number> {
+    const row = await this.query.get<Record<string, unknown>>(
+      sql`SELECT COUNT(*) AS count FROM artifacts WHERE folder_id = ${folderId} AND deleted_at IS NULL`,
+    );
+    return row ? num(row.count) : 0;
+  }
+
+  async setArtifactFolder(id: string, folderId: string | null, updatedAt: number): Promise<void> {
+    await this.query.run(
+      sql`UPDATE artifacts SET folder_id = ${folderId}, updated_at = ${updatedAt} WHERE id = ${id}`,
+    );
+  }
+
+  async setArtifactForkingDisabled(id: string, disabled: boolean, updatedAt: number): Promise<void> {
+    await this.query.run(
+      sql`UPDATE artifacts SET forking_disabled = ${disabled}, updated_at = ${updatedAt} WHERE id = ${id}`,
+    );
+  }
+
+  async upsertFolderGrant(grant: FolderGrant): Promise<void> {
+    await this.query.run(sql`INSERT INTO folder_grants (id, folder_id, principal_kind, principal, role, status, invited_by, invited_at, expires_at)
+      VALUES (${grant.id}, ${grant.folderId}, ${grant.principalKind}, ${grant.principal}, ${grant.role}, ${grant.status}, ${grant.invitedBy}, ${grant.invitedAt}, ${grant.expiresAt})
+      ON CONFLICT (folder_id, principal_kind, principal) DO UPDATE SET
+        role = ${grant.role},
+        status = ${grant.status},
+        invited_by = ${grant.invitedBy},
+        invited_at = ${grant.invitedAt},
+        expires_at = ${grant.expiresAt}`);
+  }
+
+  async listFolderGrants(folderId: string): Promise<FolderGrant[]> {
+    const rows = await this.query.all<Record<string, unknown>>(
+      sql`SELECT * FROM folder_grants WHERE folder_id = ${folderId} ORDER BY invited_at ASC`,
+    );
+    return rows.map(mapFolderGrant);
+  }
+
+  /** Every active folder grant matching one of the user's emails (AC-7, AUTH-5). */
+  /** Folder grants held by any of these principals (emails and/or group ids). */
+  async listFolderGrantsForPrincipals(
+    emails: string[],
+    groupIds: string[],
+    now: number,
+  ): Promise<FolderGrant[]> {
+    if (emails.length === 0 && groupIds.length === 0) return [];
+    const clauses = [
+      ...emails.map((email) => sql`(g.principal_kind = 'email' AND g.principal = ${email})`),
+      ...groupIds.map((id) => sql`(g.principal_kind = 'group' AND g.principal = ${id})`),
+    ];
+    const rows = await this.query.all<Record<string, unknown>>(
+      sql`SELECT g.* FROM folder_grants g WHERE g.status IN ('active', 'pending')
+        AND (g.expires_at IS NULL OR g.expires_at > ${now}) AND (${sql.join(clauses, sql` OR `)})`,
+    );
+    return rows.map(mapFolderGrant);
+  }
+
+  async listFolderGrantsForEmails(emails: string[], now: number): Promise<FolderGrant[]> {
+    if (emails.length === 0) return [];
+    const emailClauses = sql.join(
+      emails.map((email) => sql`principal = ${email}`),
+      sql` OR `,
+    );
+    const rows = await this.query.all<Record<string, unknown>>(
+      sql`SELECT * FROM folder_grants WHERE status = 'active' AND (${emailClauses}) AND (expires_at IS NULL OR expires_at > ${now})`,
+    );
+    return rows.map(mapFolderGrant);
+  }
+
+  async revokeFolderGrant(
+    folderId: string,
+    principal: string,
+    principalKind: 'email' | 'group' = 'email',
+  ): Promise<boolean> {
+    const { changes } = await this.query.run(
+      sql`DELETE FROM folder_grants WHERE folder_id = ${folderId} AND principal_kind = ${principalKind} AND principal = ${principal}`,
+    );
+    return changes > 0;
+  }
+
+  /** Activate every pending folder grant addressed to one of the user's emails (AUTH-5). */
+  async activateFolderGrantsForEmails(emails: string[], ts: number): Promise<FolderGrant[]> {
+    if (emails.length === 0) return [];
+    const emailClauses = sql.join(
+      emails.map((email) => sql`principal = ${email}`),
+      sql` OR `,
+    );
+    const pending = await this.query.all<Record<string, unknown>>(
+      sql`SELECT * FROM folder_grants WHERE status = 'pending' AND (${emailClauses}) AND (expires_at IS NULL OR expires_at > ${ts})`,
+    );
+    const activated = pending.map(mapFolderGrant);
+    if (activated.length === 0) return [];
+    await this.query.run(sql`UPDATE folder_grants SET status = 'active'
+      WHERE status = 'pending' AND (${emailClauses}) AND (expires_at IS NULL OR expires_at > ${ts})`);
+    return activated;
+  }
+
+  /* --------------------------- stars & tags ---------------------------- */
+
+  async addStar(userId: string, artifactId: string, ts: number): Promise<void> {
+    await this.query.run(
+      sql`INSERT INTO artifact_stars (user_id, artifact_id, created_at) VALUES (${userId}, ${artifactId}, ${ts})
+        ON CONFLICT (user_id, artifact_id) DO NOTHING`,
+    );
+  }
+
+  async removeStar(userId: string, artifactId: string): Promise<boolean> {
+    const { changes } = await this.query.run(
+      sql`DELETE FROM artifact_stars WHERE user_id = ${userId} AND artifact_id = ${artifactId}`,
+    );
+    return changes > 0;
+  }
+
+  async isStarred(userId: string, artifactId: string): Promise<boolean> {
+    const row = await this.query.get<Record<string, unknown>>(
+      sql`SELECT 1 AS ok FROM artifact_stars WHERE user_id = ${userId} AND artifact_id = ${artifactId}`,
+    );
+    return row !== undefined;
+  }
+
+  async listTags(artifactId: string): Promise<string[]> {
+    const rows = await this.query.all<Record<string, unknown>>(
+      sql`SELECT tag FROM artifact_tags WHERE artifact_id = ${artifactId} ORDER BY tag ASC`,
+    );
+    return rows.map((row) => String(row.tag));
+  }
+
+  async listTagRows(artifactIds: string[]): Promise<ArtifactTagRow[]> {
+    if (artifactIds.length === 0) return [];
+    const idClauses = sql.join(
+      artifactIds.map((id) => sql`${id}`),
+      sql`, `,
+    );
+    const rows = await this.query.all<Record<string, unknown>>(
+      sql`SELECT * FROM artifact_tags WHERE artifact_id IN (${idClauses}) ORDER BY tag ASC`,
+    );
+    return rows.map((row) => ({
+      artifactId: String(row.artifact_id),
+      tag: String(row.tag),
+      createdAt: num(row.created_at),
+    }));
+  }
+
+  /** Replace the tag set for one artifact (deduplicated, sorted, already validated). */
+  async replaceTags(artifactId: string, tags: string[], ts: number): Promise<void> {
+    await this.transaction(async (tx) => {
+      await tx.query.run(sql`DELETE FROM artifact_tags WHERE artifact_id = ${artifactId}`);
+      for (const tag of tags) {
+        await tx.query.run(
+          sql`INSERT INTO artifact_tags (artifact_id, tag, created_at) VALUES (${artifactId}, ${tag}, ${ts})
+            ON CONFLICT (artifact_id, tag) DO NOTHING`,
+        );
+      }
+    });
+  }
+
+  async listDistinctTags(): Promise<string[]> {
+    const rows = await this.query.all<Record<string, unknown>>(
+      sql`SELECT DISTINCT tag FROM artifact_tags ORDER BY tag ASC`,
+    );
+    return rows.map((row) => String(row.tag));
+  }
+
+  async listStarredArtifactIds(userId: string): Promise<string[]> {
+    const rows = await this.query.all<Record<string, unknown>>(
+      sql`SELECT artifact_id FROM artifact_stars WHERE user_id = ${userId} ORDER BY created_at DESC`,
+    );
+    return rows.map((row) => String(row.artifact_id));
+  }
+
+  /* ------------------------------ versions ----------------------------- */
+
+  async insertVersion(version: NewVersionInput): Promise<void> {
+    await this.query.run(sql`INSERT INTO artifact_versions (id, artifact_id, version, title, type, language, content, files_json, compiled_js, content_sha256, byte_size, capabilities_json, change_note, created_by, created_via, session_id, created_at)
+      VALUES (${version.id}, ${version.artifactId}, ${version.version}, ${version.title}, ${version.type}, ${version.language ?? null}, ${version.content ?? null}, ${version.files ? JSON.stringify(version.files) : null}, ${version.compiledJs ?? null}, ${version.contentSha256}, ${version.byteSize}, ${JSON.stringify(version.capabilities)}, ${version.changeNote ?? null}, ${version.createdBy ?? null}, ${version.createdVia}, ${version.sessionId ?? null}, ${version.createdAt})`);
+  }
+
+  async findVersion(artifactId: string, version: number): Promise<ArtifactVersion | undefined> {
+    const row = await this.query.get<Record<string, unknown>>(
+      sql`SELECT * FROM artifact_versions WHERE artifact_id = ${artifactId} AND version = ${version}`,
+    );
+    return row ? mapVersion(row) : undefined;
+  }
+
+  async findVersionById(id: string): Promise<ArtifactVersion | undefined> {
+    const row = await this.query.get<Record<string, unknown>>(
+      sql`SELECT * FROM artifact_versions WHERE id = ${id}`,
+    );
+    return row ? mapVersion(row) : undefined;
+  }
+
+  async listVersions(artifactId: string): Promise<ArtifactVersion[]> {
+    const rows = await this.query.all<Record<string, unknown>>(
+      sql`SELECT * FROM artifact_versions WHERE artifact_id = ${artifactId} ORDER BY version DESC`,
+    );
+    return rows.map(mapVersion);
+  }
+
+  async countVersions(artifactId: string): Promise<number> {
+    const row = await this.query.get<Record<string, unknown>>(
+      sql`SELECT COUNT(*) AS count FROM artifact_versions WHERE artifact_id = ${artifactId}`,
+    );
+    return num(row?.count);
+  }
+
+  /** Delete a single historical version row. Returns true if a row was removed. */
+  async deleteVersion(artifactId: string, version: number): Promise<boolean> {
+    const { changes } = await this.query.run(
+      sql`DELETE FROM artifact_versions WHERE artifact_id = ${artifactId} AND version = ${version}`,
+    );
+    return changes > 0;
+  }
+
+  /** Delete oldest versions beyond `keepCount` (preserving newest versions). Returns deleted version numbers. */
+  async truncateOldestVersions(artifactId: string, keepCount: number): Promise<number[]> {
+    const all = await this.listVersionMetadata(artifactId);
+    if (all.length <= keepCount) return [];
+    const toRemove = all.slice(keepCount).map((v) => v.version).sort((a, b) => a - b);
+    for (const version of toRemove) {
+      await this.query.run(
+        sql`DELETE FROM artifact_versions WHERE artifact_id = ${artifactId} AND version = ${version}`,
+      );
+    }
+    return toRemove;
+  }
+
+  async listVersionMetadata(artifactId: string): Promise<Omit<ArtifactVersion, 'content' | 'files' | 'compiledJs'>[]> {
+    const rows = await this.query.all<Record<string, unknown>>(
+      sql`SELECT id, artifact_id, version, title, type, language, content_sha256, byte_size, capabilities_json, change_note, created_by, created_via, session_id, created_at
+        FROM artifact_versions WHERE artifact_id = ${artifactId} ORDER BY version DESC`,
+    );
+    return rows.map((row) => ({
+      id: String(row.id),
+      artifactId: String(row.artifact_id),
+      version: num(row.version),
+      title: String(row.title),
+      type: String(row.type),
+      language: strOrNull(row.language),
+      content: null,
+      files: null,
+      compiledJs: null,
+      contentSha256: String(row.content_sha256),
+      byteSize: num(row.byte_size),
+      capabilities: parseJson<Capability[]>(row.capabilities_json, []),
+      changeNote: strOrNull(row.change_note),
+      createdBy: strOrNull(row.created_by),
+      createdVia: String(row.created_via),
+      sessionId: strOrNull(row.session_id),
+      createdAt: num(row.created_at),
+    }));
+  }
+
+  /* ------------------------------ comments ----------------------------- */
+
+  async insertComment(comment: Comment): Promise<void> {
+    await this.query.run(sql`INSERT INTO comments (id, artifact_id, anchor_kind, anchor_json, version, author_id, author_via, agent_name, parent_id, body, sent_to_agent, created_at, resolved_at)
+      VALUES (${comment.id}, ${comment.artifactId}, ${comment.anchorKind}, ${comment.anchorJson}, ${comment.version}, ${comment.authorId}, ${comment.authorVia}, ${comment.agentName}, ${comment.parentId}, ${comment.body}, ${comment.sentToAgent}, ${comment.createdAt}, ${comment.resolvedAt})`);
+  }
+
+  async listComments(artifactId: string): Promise<Comment[]> {
+    const rows = await this.query.all<Record<string, unknown>>(
+      sql`SELECT * FROM comments WHERE artifact_id = ${artifactId} ORDER BY created_at ASC`,
+    );
+    return rows.map(mapComment);
+  }
+
+  /** Replay recent human comments across a user's accessible non-public artifacts (capped at `limit`). */
+  async listRecentHumanCommentsForArtifacts(
+    artifactIds: string[],
+    since: number,
+    limit = 100,
+  ): Promise<{ comment: Comment; authorEmail: string | null }[]> {
+    if (artifactIds.length === 0) return [];
+    const cap = Math.min(Math.max(limit, 1), 100);
+    const idClauses = sql.join(
+      artifactIds.map((id) => sql`${id}`),
+      sql`, `,
+    );
+    const rows = await this.query.all<Record<string, unknown>>(
+      sql`SELECT c.*, u.email AS author_email
+        FROM comments c
+        LEFT JOIN users u ON u.id = c.author_id
+        WHERE c.artifact_id IN (${idClauses})
+          AND c.author_via <> 'agent'
+          AND c.created_at >= ${since}
+        ORDER BY c.created_at DESC, c.id DESC
+        LIMIT ${cap}`,
+    );
+    return rows
+      .reverse()
+      .map((row) => ({
+        comment: mapComment(row),
+        authorEmail: row.author_email === null || row.author_email === undefined ? null : String(row.author_email),
+      }));
+  }
+
+  async findComment(id: string): Promise<Comment | undefined> {
+    const row = await this.query.get<Record<string, unknown>>(sql`SELECT * FROM comments WHERE id = ${id}`);
+    return row ? mapComment(row) : undefined;
+  }
+
+  async updateCommentBody(artifactId: string, commentId: string, body: string): Promise<boolean> {
+    const { changes } = await this.query.run(
+      sql`UPDATE comments SET body = ${body} WHERE id = ${commentId} AND artifact_id = ${artifactId}`,
+    );
+    return changes > 0;
+  }
+
+  /** Delete a comment and all of its nested replies (cascades reactions/mentions). */
+  async deleteCommentTree(artifactId: string, commentId: string): Promise<number> {
+    const all = await this.listComments(artifactId);
+    const childrenByParent = new Map<string, string[]>();
+    for (const entry of all) {
+      if (!entry.parentId) continue;
+      const list = childrenByParent.get(entry.parentId) ?? [];
+      list.push(entry.id);
+      childrenByParent.set(entry.parentId, list);
+    }
+    // Collect in BFS order (root -> children -> grandchildren), then delete in reverse
+    // (leaves first, root last) so self-referencing comments(parent_id) FKs never fail.
+    const ids: string[] = [];
+    const queue = [commentId];
+    const seen = new Set<string>();
+    while (queue.length > 0) {
+      const current = queue.shift()!;
+      if (seen.has(current)) continue;
+      seen.add(current);
+      ids.push(current);
+      for (const childId of childrenByParent.get(current) ?? []) queue.push(childId);
+    }
+    const bottomUp = ids.reverse();
+    return this.transaction(async (tx) => {
+      let deleted = 0;
+      for (const id of bottomUp) {
+        await tx.query.run(sql`DELETE FROM comment_reactions WHERE comment_id = ${id}`);
+        await tx.query.run(sql`DELETE FROM comment_mentions WHERE comment_id = ${id}`);
+        const { changes } = await tx.query.run(
+          sql`DELETE FROM comments WHERE id = ${id} AND artifact_id = ${artifactId}`,
+        );
+        deleted += changes;
+      }
+      return deleted;
+    });
+  }
+
+  /* ------------------------- pending edit requests -------------------- */
+
+  private static mapPendingEdit(row: Record<string, unknown>): PendingEditRequest {
+    return {
+      id: String(row.id),
+      artifactId: String(row.artifact_id),
+      anchorJson: String(row.anchor_json),
+      excerpt: String(row.excerpt),
+      instruction: String(row.instruction),
+      createdBy: String(row.created_by),
+      status: String(row.status) as PendingEditStatus,
+      createdAt: num(row.created_at),
+      resolvedVersion: numOrNull(row.resolved_version),
+      resolvedAt: numOrNull(row.resolved_at),
+    };
+  }
+
+  async insertPendingEdit(request: PendingEditRequest): Promise<void> {
+    await this.query.run(sql`INSERT INTO pending_edit_requests
+      (id, artifact_id, anchor_json, excerpt, instruction, created_by, status, created_at, resolved_version, resolved_at)
+      VALUES (${request.id}, ${request.artifactId}, ${request.anchorJson}, ${request.excerpt}, ${request.instruction}, ${request.createdBy}, ${request.status}, ${request.createdAt}, ${request.resolvedVersion}, ${request.resolvedAt})`);
+  }
+
+  async findPendingEdit(id: string): Promise<PendingEditRequest | undefined> {
+    const row = await this.query.get<Record<string, unknown>>(
+      sql`SELECT * FROM pending_edit_requests WHERE id = ${id}`,
+    );
+    return row ? Repo.mapPendingEdit(row) : undefined;
+  }
+
+  async listPendingEdits(
+    artifactId: string,
+    status?: PendingEditStatus | undefined,
+    limit = 100,
+  ): Promise<PendingEditRequest[]> {
+    const rows =
+      status === undefined
+        ? await this.query.all<Record<string, unknown>>(
+            sql`SELECT * FROM pending_edit_requests WHERE artifact_id = ${artifactId} ORDER BY created_at ASC LIMIT ${limit}`,
+          )
+        : await this.query.all<Record<string, unknown>>(
+            sql`SELECT * FROM pending_edit_requests WHERE artifact_id = ${artifactId} AND status = ${status} ORDER BY created_at ASC LIMIT ${limit}`,
+          );
+    return rows.map(Repo.mapPendingEdit);
+  }
+
+  /** Replay open pending edit requests across a user's accessible non-public artifacts. */
+  async listOpenPendingEditsForArtifacts(
+    artifactIds: string[],
+    since: number,
+    limit = 100,
+  ): Promise<{ request: PendingEditRequest; authorEmail: string | null }[]> {
+    if (artifactIds.length === 0) return [];
+    const cap = Math.min(Math.max(limit, 1), 100);
+    const idClauses = sql.join(
+      artifactIds.map((id) => sql`${id}`),
+      sql`, `,
+    );
+    const rows = await this.query.all<Record<string, unknown>>(
+      sql`SELECT p.*, u.email AS author_email
+        FROM pending_edit_requests p
+        LEFT JOIN users u ON u.id = p.created_by
+        WHERE p.artifact_id IN (${idClauses})
+          AND p.status = 'open'
+          AND p.created_at >= ${since}
+        ORDER BY p.created_at DESC, p.id DESC
+        LIMIT ${cap}`,
+    );
+    return rows
+      .reverse()
+      .map((row) => ({
+        request: Repo.mapPendingEdit(row),
+        authorEmail: row.author_email === null || row.author_email === undefined ? null : String(row.author_email),
+      }));
+  }
+
+  async resolvePendingEdit(
+    id: string,
+    status: PendingEditStatus,
+    resolvedVersion: number | null,
+    ts: number,
+  ): Promise<boolean> {
+    const { changes } = await this.query.run(sql`UPDATE pending_edit_requests
+      SET status = ${status}, resolved_version = ${resolvedVersion}, resolved_at = ${ts}
+      WHERE id = ${id} AND status = 'open'`);
+    return changes === 1;
+  }
+
+  /** Close every open request once a new version lands (ED-4 one-pass resolution). */
+  async resolveOpenPendingEdits(artifactId: string, version: number, ts: number): Promise<number> {
+    const { changes } = await this.query.run(sql`UPDATE pending_edit_requests
+      SET status = 'resolved', resolved_version = ${version}, resolved_at = ${ts}
+      WHERE artifact_id = ${artifactId} AND status = 'open'`);
+    return changes;
+  }
+
+  /** Agent comment budget per artifact per hour (CO-4). */
+  async countAgentCommentsSince(artifactId: string, since: number): Promise<number> {
+    const row = await this.query.get<Record<string, unknown>>(
+      sql`SELECT COUNT(*) AS count FROM comments WHERE artifact_id = ${artifactId} AND author_via = 'agent' AND created_at >= ${since}`,
+    );
+    return row ? num(row.count) : 0;
+  }
+
+  async resolveComment(id: string, ts: number): Promise<boolean> {
+    const { changes } = await this.query.run(
+      sql`UPDATE comments SET resolved_at = ${ts} WHERE id = ${id} AND resolved_at IS NULL`,
+    );
+    return changes === 1;
+  }
+
+  /* ------------------------------- grants ------------------------------ */
+
+  async upsertGrant(grant: Grant): Promise<void> {
+    await this.query.run(sql`INSERT INTO grants (id, artifact_id, folder_id, principal_kind, principal, role, status, invited_by, invited_at, accepted_at, expires_at)
+      VALUES (${grant.id}, ${grant.artifactId}, ${grant.folderId}, ${grant.principalKind}, ${grant.principal}, ${grant.role}, ${grant.status}, ${grant.invitedBy}, ${grant.invitedAt}, ${grant.acceptedAt}, ${grant.expiresAt})
+      ON CONFLICT (artifact_id, principal_kind, principal) DO UPDATE SET
+        role = ${grant.role},
+        status = ${grant.status},
+        invited_by = ${grant.invitedBy},
+        invited_at = ${grant.invitedAt},
+        accepted_at = ${grant.acceptedAt},
+        expires_at = ${grant.expiresAt}`);
+  }
+
+  async findGrant(
+    artifactId: string,
+    principal: string,
+    principalKind: 'email' | 'group' = 'email',
+  ): Promise<Grant | undefined> {
+    const row = await this.query.get<Record<string, unknown>>(
+      sql`SELECT * FROM grants WHERE artifact_id = ${artifactId} AND principal_kind = ${principalKind} AND principal = ${principal}`,
+    );
+    return row ? mapGrant(row) : undefined;
+  }
+
+  async listGrants(artifactId: string): Promise<Grant[]> {
+    const rows = await this.query.all<Record<string, unknown>>(
+      sql`SELECT * FROM grants WHERE artifact_id = ${artifactId} ORDER BY invited_at ASC`,
+    );
+    return rows.map(mapGrant);
+  }
+
+  async countGrants(artifactId: string, statuses: GrantStatus[] = ['active', 'pending']): Promise<number> {
+    const statusClauses = sql.join(
+      statuses.map((status) => sql`${status}`),
+      sql`, `,
+    );
+    const row = await this.query.get<Record<string, unknown>>(
+      sql`SELECT COUNT(*) AS count FROM grants WHERE artifact_id = ${artifactId} AND status IN (${statusClauses})`,
+    );
+    return row ? num(row.count) : 0;
+  }
+
+  async revokeGrant(
+    artifactId: string,
+    principal: string,
+    ts: number,
+    principalKind: 'email' | 'group' = 'email',
+  ): Promise<boolean> {
+    const { changes } = await this.query.run(sql`UPDATE grants SET status = 'revoked', expires_at = ${ts}
+      WHERE artifact_id = ${artifactId} AND principal_kind = ${principalKind} AND principal = ${principal} AND status <> 'revoked'`);
+    return changes > 0;
+  }
+
+  async updateGrantRole(artifactId: string, principal: string, role: string, ts: number): Promise<boolean> {
+    const { changes } = await this.query.run(sql`UPDATE grants SET role = ${role}, invited_at = ${ts}
+      WHERE artifact_id = ${artifactId} AND principal_kind = 'email' AND principal = ${principal} AND status <> 'revoked'`);
+    return changes > 0;
+  }
+
+  /** Activate every pending grant addressed to any of the user's emails (AC-3, AUTH-5). */
+  async activateGrantsForEmails(emails: string[], ts: number): Promise<Grant[]> {
+    if (emails.length === 0) return [];
+    const emailClauses = sql.join(
+      emails.map((email) => sql`principal = ${email}`),
+      sql` OR `,
+    );
+    const pending = await this.query.all<Record<string, unknown>>(
+      sql`SELECT * FROM grants WHERE status = 'pending' AND (${emailClauses}) AND (expires_at IS NULL OR expires_at > ${ts})`,
+    );
+    const activated = pending.map(mapGrant);
+    if (activated.length === 0) return [];
+    await this.query.run(sql`UPDATE grants SET status = 'active', accepted_at = ${ts}
+      WHERE status = 'pending' AND (${emailClauses}) AND (expires_at IS NULL OR expires_at > ${ts})`);
+    return activated;
+  }
+
+  async expireGrantsForEmails(emails: string[], ts: number): Promise<number> {
+    if (emails.length === 0) return 0;
+    const emailClauses = sql.join(
+      emails.map((email) => sql`principal = ${email}`),
+      sql` OR `,
+    );
+    const { changes } = await this.query.run(
+      sql`UPDATE grants SET status = 'expired' WHERE status = 'pending' AND (${emailClauses})`,
+    );
+    void ts;
+    return changes;
+  }
+
+  /** Expire pending invites whose domain is no longer allowed (AD-2). */
+  async expireGrantsOutsideDomains(allowedDomains: string[], ts: number): Promise<Grant[]> {
+    const pending = await this.query.all<Record<string, unknown>>(
+      sql`SELECT * FROM grants WHERE status = 'pending'`,
+    );
+    const expired = pending
+      .map(mapGrant)
+      .filter((grant) => !allowedDomains.some((domain) => grant.principal.endsWith(`@${domain}`)));
+    for (const grant of expired) {
+      await this.query.run(sql`UPDATE grants SET status = 'expired', expires_at = ${ts} WHERE id = ${grant.id}`);
+    }
+    return expired;
+  }
+
+  async expireStaleGrants(now: number): Promise<number> {
+    const { changes } = await this.query.run(sql`UPDATE grants SET status = 'expired'
+      WHERE status = 'pending' AND expires_at IS NOT NULL AND expires_at <= ${now}`);
+    return changes;
+  }
+
+  /** M23: active/pending grants whose JIT window elapsed (drives the expiry sweeper). */
+  async listDueGrants(now: number, limit = 500): Promise<Grant[]> {
+    const rows = await this.query.all<Record<string, unknown>>(
+      sql`SELECT * FROM grants
+        WHERE status IN ('active', 'pending') AND expires_at IS NOT NULL AND expires_at <= ${now}
+        ORDER BY expires_at ASC LIMIT ${limit}`,
+    );
+    return rows.map(mapGrant);
+  }
+
+  /** M23: flip one due grant to `expired`; false when another sweep won the race. */
+  async markGrantExpired(id: string, ts: number): Promise<boolean> {
+    const { changes } = await this.query.run(sql`UPDATE grants SET status = 'expired'
+      WHERE id = ${id} AND status IN ('active', 'pending') AND expires_at IS NOT NULL AND expires_at <= ${ts}`);
+    return changes > 0;
+  }
+
+  /* ---------------- comment reactions & mentions (M25) ---------------- */
+
+  /** Idempotent reaction add: repeating the same emoji is a no-op, not an error. */
+  async addReaction(commentId: string, userId: string, emoji: string, ts: number): Promise<boolean> {
+    const { changes } = await this.query.run(sql`INSERT INTO comment_reactions (comment_id, user_id, emoji, created_at)
+      VALUES (${commentId}, ${userId}, ${emoji}, ${ts})
+      ON CONFLICT (comment_id, user_id, emoji) DO NOTHING`);
+    return changes > 0;
+  }
+
+  async removeReaction(commentId: string, userId: string, emoji: string): Promise<boolean> {
+    const { changes } = await this.query.run(sql`DELETE FROM comment_reactions
+      WHERE comment_id = ${commentId} AND user_id = ${userId} AND emoji = ${emoji}`);
+    return changes > 0;
+  }
+
+  async listReactions(commentIds: string[]): Promise<CommentReaction[]> {
+    if (commentIds.length === 0) return [];
+    const idList = sql.join(
+      commentIds.map((id) => sql`${id}`),
+      sql`, `,
+    );
+    const rows = await this.query.all<Record<string, unknown>>(
+      sql`SELECT * FROM comment_reactions WHERE comment_id IN (${idList}) ORDER BY created_at ASC`,
+    );
+    return rows.map((row) => ({
+      commentId: String(row.comment_id),
+      userId: String(row.user_id),
+      emoji: String(row.emoji),
+      createdAt: num(row.created_at),
+    }));
+  }
+
+  async insertMention(mention: CommentMention): Promise<void> {
+    await this.query.run(sql`INSERT INTO comment_mentions (comment_id, principal_kind, principal)
+      VALUES (${mention.commentId}, ${mention.principalKind}, ${mention.principal})
+      ON CONFLICT (comment_id, principal_kind, principal) DO NOTHING`);
+  }
+
+  /** Atomically swap a comment's mention rows after its body is edited. */
+  async replaceMentions(commentId: string, mentions: CommentMention[]): Promise<void> {
+    await this.transaction(async (tx) => {
+      await tx.query.run(sql`DELETE FROM comment_mentions WHERE comment_id = ${commentId}`);
+      for (const mention of mentions) {
+        await tx.query.run(sql`INSERT INTO comment_mentions (comment_id, principal_kind, principal)
+          VALUES (${mention.commentId}, ${mention.principalKind}, ${mention.principal})`);
+      }
+    });
+  }
+
+  async listMentions(commentId: string): Promise<CommentMention[]> {
+    const rows = await this.query.all<Record<string, unknown>>(
+      sql`SELECT * FROM comment_mentions WHERE comment_id = ${commentId} ORDER BY principal ASC`,
+    );
+    return rows.map((row) => ({
+      commentId: String(row.comment_id),
+      principalKind: String(row.principal_kind) as CommentMention['principalKind'],
+      principal: String(row.principal),
+    }));
+  }
+
+  async listMentionsForComments(commentIds: string[]): Promise<CommentMention[]> {
+    const unique = [...new Set(commentIds)];
+    if (unique.length === 0) return [];
+    const idList = sql.join(
+      unique.map((id) => sql`${id}`),
+      sql`, `,
+    );
+    const rows = await this.query.all<Record<string, unknown>>(
+      sql`SELECT * FROM comment_mentions WHERE comment_id IN (${idList}) ORDER BY principal ASC`,
+    );
+    return rows.map((row) => ({
+      commentId: String(row.comment_id),
+      principalKind: String(row.principal_kind) as CommentMention['principalKind'],
+      principal: String(row.principal),
+    }));
+  }
+
+  /* --------------- living dashboard refresh schedules (M28) --------------- */
+
+  private static mapRefreshSchedule(row: Record<string, unknown>): ArtifactRefreshSchedule {
+    return {
+      artifactId: String(row.artifact_id),
+      connectorTool: String(row.connector_tool),
+      args: parseJson<Record<string, unknown>>(row.args_json, {}),
+      targetKind: String(row.target_kind) as ArtifactRefreshSchedule['targetKind'],
+      targetKey: String(row.target_key),
+      intervalSeconds: num(row.interval_seconds),
+      enabled: bool(row.enabled),
+      lastRunAt: numOrNull(row.last_run_at),
+      lastStatus: strOrNull(row.last_status),
+      lastError: strOrNull(row.last_error),
+      nextRunAt: numOrNull(row.next_run_at),
+      consecutiveFailures:
+        row.consecutive_failures !== undefined && row.consecutive_failures !== null
+          ? num(row.consecutive_failures)
+          : 0,
+      createdBy: strOrNull(row.created_by),
+      updatedAt: num(row.updated_at),
+    };
+  }
+
+  async upsertRefreshSchedule(
+    schedule: Omit<ArtifactRefreshSchedule, 'nextRunAt' | 'consecutiveFailures'> & {
+      nextRunAt?: number | null | undefined;
+      consecutiveFailures?: number | undefined;
+    },
+  ): Promise<void> {
+    const nextRunAt =
+      schedule.nextRunAt !== undefined
+        ? schedule.nextRunAt
+        : schedule.intervalSeconds > 0
+          ? schedule.updatedAt + schedule.intervalSeconds * 1000
+          : null;
+    const consecutiveFailures = schedule.consecutiveFailures ?? 0;
+    await this.query.run(sql`INSERT INTO artifact_refresh_schedules (artifact_id, connector_tool, args_json, target_kind, target_key, interval_seconds, enabled, last_run_at, last_status, last_error, next_run_at, consecutive_failures, created_by, updated_at)
+      VALUES (${schedule.artifactId}, ${schedule.connectorTool}, ${JSON.stringify(schedule.args)}, ${schedule.targetKind}, ${schedule.targetKey}, ${schedule.intervalSeconds}, ${schedule.enabled}, ${schedule.lastRunAt}, ${schedule.lastStatus}, ${schedule.lastError}, ${nextRunAt}, ${consecutiveFailures}, ${schedule.createdBy}, ${schedule.updatedAt})
+      ON CONFLICT (artifact_id) DO UPDATE SET
+        connector_tool = ${schedule.connectorTool},
+        args_json = ${JSON.stringify(schedule.args)},
+        target_kind = ${schedule.targetKind},
+        target_key = ${schedule.targetKey},
+        interval_seconds = ${schedule.intervalSeconds},
+        enabled = ${schedule.enabled},
+        last_run_at = ${schedule.lastRunAt},
+        last_status = ${schedule.lastStatus},
+        last_error = ${schedule.lastError},
+        next_run_at = ${nextRunAt},
+        consecutive_failures = ${consecutiveFailures},
+        created_by = ${schedule.createdBy},
+        updated_at = ${schedule.updatedAt}`);
+  }
+
+  async findRefreshSchedule(artifactId: string): Promise<ArtifactRefreshSchedule | undefined> {
+    const row = await this.query.get<Record<string, unknown>>(
+      sql`SELECT * FROM artifact_refresh_schedules WHERE artifact_id = ${artifactId}`,
+    );
+    return row ? Repo.mapRefreshSchedule(row) : undefined;
+  }
+
+  async listRefreshSchedules(): Promise<ArtifactRefreshSchedule[]> {
+    const rows = await this.query.all<Record<string, unknown>>(
+      sql`SELECT * FROM artifact_refresh_schedules ORDER BY updated_at ASC`,
+    );
+    return rows.map(Repo.mapRefreshSchedule);
+  }
+
+  /**
+   * Atomically claim up to `limit` due refresh schedules and advance their `next_run_at`
+   * lease (`now + interval_seconds * 1000`) so concurrent replicas never double-run the
+   * same schedule. Postgres uses `FOR UPDATE SKIP LOCKED`; SQLite uses `BEGIN IMMEDIATE`.
+   */
+  async claimDueRefreshSchedules(now: number, limit = 20): Promise<ArtifactRefreshSchedule[]> {
+    if (limit <= 0) return [];
+    return this.transaction(
+      async (tx) => {
+        const lockClause = this.dialect === 'postgres' ? sql` FOR UPDATE SKIP LOCKED` : sql``;
+        const rows = await tx.query.all<Record<string, unknown>>(
+          sql`SELECT * FROM artifact_refresh_schedules
+            WHERE enabled = ${true}
+              AND interval_seconds > 0
+              AND (next_run_at IS NULL OR next_run_at <= ${now})
+            ORDER BY COALESCE(next_run_at, 0) ASC
+            LIMIT ${limit}${lockClause}`,
+        );
+        const claimed = rows.map(Repo.mapRefreshSchedule);
+        for (const schedule of claimed) {
+          const leaseUntil = now + Math.max(schedule.intervalSeconds * 1000, 60_000);
+          await tx.query.run(
+            sql`UPDATE artifact_refresh_schedules
+              SET next_run_at = ${leaseUntil}
+              WHERE artifact_id = ${schedule.artifactId}`,
+          );
+          schedule.nextRunAt = leaseUntil;
+        }
+        return claimed;
+      },
+      { immediate: true },
+    );
+  }
+
+  async recordRefreshRun(
+    artifactId: string,
+    run: {
+      lastRunAt: number;
+      status: string;
+      error: string | null;
+      updatedAt: number;
+      consecutiveFailures?: number | undefined;
+      nextRunAt?: number | null | undefined;
+      enabled?: boolean | undefined;
+    },
+  ): Promise<void> {
+    const sets: SQL[] = [
+      sql`last_run_at = ${run.lastRunAt}`,
+      sql`last_status = ${run.status}`,
+      sql`last_error = ${run.error}`,
+      sql`updated_at = ${run.updatedAt}`,
+    ];
+    if (run.consecutiveFailures !== undefined) {
+      sets.push(sql`consecutive_failures = ${run.consecutiveFailures}`);
+    }
+    if (run.nextRunAt !== undefined) {
+      sets.push(sql`next_run_at = ${run.nextRunAt}`);
+    }
+    if (run.enabled !== undefined) {
+      sets.push(sql`enabled = ${run.enabled}`);
+    }
+    await this.query.run(sql`UPDATE artifact_refresh_schedules
+      SET ${sql.join(sets, sql`, `)}
+      WHERE artifact_id = ${artifactId}`);
+  }
+
+  async deleteRefreshSchedule(artifactId: string): Promise<boolean> {
+    const { changes } = await this.query.run(
+      sql`DELETE FROM artifact_refresh_schedules WHERE artifact_id = ${artifactId}`,
+    );
+    return changes > 0;
+  }
+
+  /* ------------------ templates & backlinks (M27) ------------------ */
+
+  /** Update or clear an artifact's optional auto-expiry timestamp. */
+  async setArtifactExpiry(id: string, expiresAt: number | null, updatedAt: number): Promise<void> {
+    await this.query.run(sql`UPDATE artifacts
+      SET expires_at = ${expiresAt}, updated_at = ${updatedAt}
+      WHERE id = ${id}`);
+  }
+
+  /** Non-deleted artifacts whose TTL has elapsed (excluding those under legal hold). */
+  async listExpiredArtifacts(now: number): Promise<Artifact[]> {
+    const rows = await this.query.all<Record<string, unknown>>(
+      sql`SELECT * FROM artifacts
+        WHERE deleted_at IS NULL
+          AND legal_hold = ${false}
+          AND expires_at IS NOT NULL
+          AND expires_at <= ${now}
+        ORDER BY expires_at ASC
+        LIMIT 200`,
+    );
+    return rows.map(mapArtifact);
+  }
+
+  /** M27: publish or unpublish an artifact as an organization template. */
+  async setArtifactTemplate(
+    id: string,
+    isTemplate: boolean,
+    category: string | null,
+    updatedAt: number,
+    visibility: 'workspace' | 'shared' = 'shared',
+  ): Promise<void> {
+    const effectiveVisibility = isTemplate ? visibility : 'shared';
+    await this.query.run(sql`UPDATE artifacts
+      SET is_template = ${isTemplate},
+          template_category = ${isTemplate ? category : null},
+          template_visibility = ${effectiveVisibility},
+          updated_at = ${updatedAt}
+      WHERE id = ${id}`);
+  }
+
+  /** Replace the outgoing `curio://` references of one artifact (M27). */
+  async replaceArtifactLinks(sourceArtifactId: string, targetSlugs: string[], ts: number): Promise<void> {
+    await this.transaction(async (tx) => {
+      await tx.query.run(sql`DELETE FROM artifact_links WHERE source_artifact_id = ${sourceArtifactId}`);
+      for (const slug of [...new Set(targetSlugs)]) {
+        await tx.query.run(sql`INSERT INTO artifact_links (source_artifact_id, target_slug, created_at)
+          VALUES (${sourceArtifactId}, ${slug}, ${ts})
+          ON CONFLICT (source_artifact_id, target_slug) DO NOTHING`);
+      }
+    });
+  }
+
+  /** Source artifact ids that reference `targetSlug` (M27 backlinks). */
+  async listBacklinkSources(targetSlug: string, limit = 200): Promise<ArtifactLink[]> {
+    const rows = await this.query.all<Record<string, unknown>>(
+      sql`SELECT * FROM artifact_links WHERE target_slug = ${targetSlug} ORDER BY created_at DESC LIMIT ${limit}`,
+    );
+    return rows.map((row) => ({
+      sourceArtifactId: String(row.source_artifact_id),
+      targetSlug: String(row.target_slug),
+      createdAt: num(row.created_at),
+    }));
+  }
+
+  async listOutgoingLinks(sourceArtifactId: string): Promise<ArtifactLink[]> {
+    const rows = await this.query.all<Record<string, unknown>>(
+      sql`SELECT * FROM artifact_links WHERE source_artifact_id = ${sourceArtifactId} ORDER BY target_slug ASC`,
+    );
+    return rows.map((row) => ({
+      sourceArtifactId: String(row.source_artifact_id),
+      targetSlug: String(row.target_slug),
+      createdAt: num(row.created_at),
+    }));
+  }
+
+  /* ------------------- edit proposals (M24, edit_proposals) ------------------- */
+
+  async insertProposal(proposal: EditProposal): Promise<void> {
+    await this.query.run(sql`INSERT INTO edit_proposals (id, artifact_id, base_version, title, summary, content, files_json, compiled_js, content_sha256, byte_size, status, author_id, author_via, created_at, resolved_by, resolved_at, rejection_reason, merged_version)
+      VALUES (${proposal.id}, ${proposal.artifactId}, ${proposal.baseVersion}, ${proposal.title}, ${proposal.summary}, ${proposal.content}, ${proposal.files ? JSON.stringify(proposal.files) : null}, ${proposal.compiledJs}, ${proposal.contentSha256}, ${proposal.byteSize}, ${proposal.status}, ${proposal.authorId}, ${proposal.authorVia}, ${proposal.createdAt}, ${proposal.resolvedBy}, ${proposal.resolvedAt}, ${proposal.rejectionReason}, ${proposal.mergedVersion})`);
+  }
+
+  async findProposal(id: string): Promise<EditProposal | undefined> {
+    const row = await this.query.get<Record<string, unknown>>(
+      sql`SELECT * FROM edit_proposals WHERE id = ${id}`,
+    );
+    return row ? mapProposal(row) : undefined;
+  }
+
+  async listProposals(
+    artifactId: string,
+    options: { statuses?: string[]; limit?: number; offset?: number } = {},
+  ): Promise<EditProposal[]> {
+    const limit = Math.min(Math.max(options.limit ?? 100, 1), 500);
+    const offset = Math.max(options.offset ?? 0, 0);
+    const statuses = options.statuses ?? [];
+    const filter = this.proposalStatusFilter(statuses);
+    const rows = await this.query.all<Record<string, unknown>>(
+      sql`SELECT * FROM edit_proposals WHERE artifact_id = ${artifactId}${filter}
+        ORDER BY created_at DESC LIMIT ${limit} OFFSET ${offset}`,
+    );
+    return rows.map(mapProposal);
+  }
+
+  /** Exact proposal count for a status filter (never capped, unlike `listProposals`). */
+  async countProposals(artifactId: string, options: { statuses?: string[] } = {}): Promise<number> {
+    const filter = this.proposalStatusFilter(options.statuses ?? []);
+    const row = await this.query.get<Record<string, unknown>>(
+      sql`SELECT COUNT(*) AS count FROM edit_proposals WHERE artifact_id = ${artifactId}${filter}`,
+    );
+    return row ? num(row.count) : 0;
+  }
+
+  private proposalStatusFilter(statuses: string[]): SQL {
+    if (statuses.length === 0) return sql``;
+    return sql` AND status IN (${sql.join(
+      statuses.map((status) => sql`${status}`),
+      sql`, `,
+    )})`;
+  }
+
+  /** Resolve an open proposal exactly once (merge, reject, or supersede). */
+  async resolveProposal(
+    id: string,
+    resolution: {
+      status: 'merged' | 'rejected' | 'superseded';
+      resolvedBy: string | null;
+      resolvedAt: number;
+      rejectionReason?: string | null;
+      mergedVersion?: number | null;
+    },
+  ): Promise<boolean> {
+    const { changes } = await this.query.run(sql`UPDATE edit_proposals
+      SET status = ${resolution.status},
+          resolved_by = ${resolution.resolvedBy},
+          resolved_at = ${resolution.resolvedAt},
+          rejection_reason = ${resolution.rejectionReason ?? null},
+          merged_version = ${resolution.mergedVersion ?? null}
+      WHERE id = ${id} AND status = 'open'`);
+    return changes === 1;
+  }
+
+  /** Every other open proposal becomes stale once one is merged (M24). */
+  async supersedeOpenProposals(artifactId: string, exceptId: string, ts: number): Promise<number> {
+    const { changes } = await this.query.run(sql`UPDATE edit_proposals
+      SET status = 'superseded', resolved_at = ${ts}
+      WHERE artifact_id = ${artifactId} AND status = 'open' AND id <> ${exceptId}`);
+    return changes;
+  }
+
+  /** M24: route every non-owner/agent edit into a staged proposal while the lock is on. */
+  async setArtifactProposalLock(id: string, locked: boolean, updatedAt: number): Promise<void> {
+    await this.query.run(
+      sql`UPDATE artifacts SET agent_proposal_lock = ${locked}, updated_at = ${updatedAt} WHERE id = ${id}`,
+    );
+  }
+
+  /** Set (or clear to default 10) the per-artifact max version cap (1..20). */
+  async setArtifactMaxVersions(id: string, maxVersions: number | null, updatedAt: number): Promise<void> {
+    await this.query.run(
+      sql`UPDATE artifacts SET max_versions = ${maxVersions}, updated_at = ${updatedAt} WHERE id = ${id}`,
+    );
+  }
+
+  /* ------------------------------- audit ------------------------------- */
+
+  async latestAudit(): Promise<AuditEntry | undefined> {
+    const row = await this.query.get<Record<string, unknown>>(
+      sql`SELECT * FROM audit_log ORDER BY id DESC LIMIT 1`,
+    );
+    return row ? mapAudit(row) : undefined;
+  }
+
+  async insertAuditRaw(entry: AuditInput & { prevHash: string }): Promise<number> {
+    const inserted = await this.query.get<Record<string, unknown>>(
+      sql`INSERT INTO audit_log (ts, actor_type, actor_id, action, artifact_id, target_email, ip, user_agent, session_id, details_json, prev_hash)
+        VALUES (${entry.ts}, ${entry.actorType}, ${entry.actorId ?? null}, ${entry.action}, ${entry.artifactId ?? null}, ${entry.targetEmail ?? null}, ${entry.ip ?? null}, ${entry.userAgent ?? null}, ${entry.sessionId ?? null}, ${entry.details ? JSON.stringify(entry.details) : null}, ${entry.prevHash})
+        RETURNING id`,
+    );
+    return inserted ? num(inserted.id) : 0;
+  }
+
+  async findAuditById(id: number): Promise<AuditEntry | undefined> {
+    const row = await this.query.get<Record<string, unknown>>(sql`SELECT * FROM audit_log WHERE id = ${id}`);
+    return row ? mapAudit(row) : undefined;
+  }
+
+  async listAudit(filter: AuditFilter = {}): Promise<AuditEntry[]> {
+    const clauses = [sql`1 = 1`];
+    if (filter.artifactId) clauses.push(sql`artifact_id = ${filter.artifactId}`);
+    if (filter.actorId) clauses.push(sql`actor_id = ${filter.actorId}`);
+    if (filter.action) clauses.push(sql`action = ${filter.action}`);
+    if (filter.from !== undefined) clauses.push(sql`ts >= ${filter.from}`);
+    if (filter.to !== undefined) clauses.push(sql`ts <= ${filter.to}`);
+    if (filter.beforeId !== undefined) clauses.push(sql`id < ${filter.beforeId}`);
+    const limit = Math.min(Math.max(filter.limit ?? 100, 1), 1000);
+    const rows = await this.query.all<Record<string, unknown>>(
+      sql`SELECT * FROM audit_log WHERE ${sql.join(clauses, sql` AND `)} ORDER BY id DESC LIMIT ${limit}`,
+    );
+    return rows.map(mapAudit);
+  }
+
+  async countAudit(): Promise<number> {
+    const row = await this.query.get<Record<string, unknown>>(sql`SELECT COUNT(*) AS count FROM audit_log`);
+    return row ? num(row.count) : 0;
+  }
+
+  async listAuditChain(): Promise<AuditEntry[]> {
+    const rows = await this.query.all<Record<string, unknown>>(sql`SELECT * FROM audit_log ORDER BY id ASC`);
+    return rows.map(mapAudit);
+  }
+
+  async listAuditAfterId(afterId: number, limit = 500): Promise<AuditEntry[]> {
+    const rows = await this.query.all<Record<string, unknown>>(
+      sql`SELECT * FROM audit_log WHERE id > ${afterId} ORDER BY id ASC LIMIT ${limit}`,
+    );
+    return rows.map(mapAudit);
+  }
+
+  /* ------------------------------ assets ------------------------------- */
+
+  private static mapAsset(row: Record<string, unknown>): ArtifactAsset {
+    return {
+      id: String(row.id),
+      artifactId: String(row.artifact_id),
+      sha256: String(row.sha256),
+      mime: String(row.mime),
+      bytes: num(row.bytes),
+      filename: String(row.filename),
+      scanState: String(row.scan_state) as ArtifactAsset['scanState'],
+      createdBy: strOrNull(row.created_by),
+      createdAt: num(row.created_at),
+    };
+  }
+
+  async insertAsset(asset: ArtifactAsset): Promise<void> {
+    await this.query.run(sql`INSERT INTO artifact_assets (id, artifact_id, sha256, mime, bytes, filename, scan_state, created_by, created_at)
+      VALUES (${asset.id}, ${asset.artifactId}, ${asset.sha256}, ${asset.mime}, ${asset.bytes}, ${asset.filename}, ${asset.scanState}, ${asset.createdBy}, ${asset.createdAt})`);
+  }
+
+  async findAssetById(id: string): Promise<ArtifactAsset | undefined> {
+    const row = await this.query.get<Record<string, unknown>>(sql`SELECT * FROM artifact_assets WHERE id = ${id}`);
+    return row ? Repo.mapAsset(row) : undefined;
+  }
+
+  async findAssetBySha(artifactId: string, sha256: string): Promise<ArtifactAsset | undefined> {
+    const row = await this.query.get<Record<string, unknown>>(
+      sql`SELECT * FROM artifact_assets WHERE artifact_id = ${artifactId} AND sha256 = ${sha256}`,
+    );
+    return row ? Repo.mapAsset(row) : undefined;
+  }
+
+  async listAssets(artifactId: string): Promise<ArtifactAsset[]> {
+    const rows = await this.query.all<Record<string, unknown>>(
+      sql`SELECT * FROM artifact_assets WHERE artifact_id = ${artifactId} ORDER BY created_at ASC`,
+    );
+    return rows.map(Repo.mapAsset);
+  }
+
+  async setAssetScanState(id: string, state: ArtifactAsset['scanState']): Promise<void> {
+    await this.query.run(sql`UPDATE artifact_assets SET scan_state = ${state} WHERE id = ${id}`);
+  }
+
+  async deleteAsset(id: string): Promise<void> {
+    await this.query.run(sql`DELETE FROM artifact_assets WHERE id = ${id}`);
+  }
+
+  /** Assets blocking external sharing (CM-7): anything that is not `clean`. */
+  async countNonCleanAssets(artifactId: string): Promise<number> {
+    const row = await this.query.get<Record<string, unknown>>(
+      sql`SELECT COUNT(*) AS count FROM artifact_assets WHERE artifact_id = ${artifactId} AND scan_state <> 'clean'`,
+    );
+    return row ? num(row.count) : 0;
+  }
+
+  async countAssetsBySha(sha256: string): Promise<number> {
+    const row = await this.query.get<Record<string, unknown>>(
+      sql`SELECT COUNT(*) AS count FROM artifact_assets WHERE sha256 = ${sha256}`,
+    );
+    return row ? num(row.count) : 0;
+  }
+
+  /** Bytes uploaded by one user, for the optional per-user quota (CM-8). */
+  async userAssetBytes(userId: string): Promise<number> {
+    const row = await this.query.get<Record<string, unknown>>(
+      sql`SELECT COALESCE(SUM(bytes), 0) AS bytes FROM artifact_assets WHERE created_by = ${userId}`,
+    );
+    return row ? num(row.bytes) : 0;
+  }
+
+  /** Operator storage metrics (WEB-7): total assets/bytes plus the largest uploaders. */
+  async assetUsageSummary(): Promise<{
+    total_assets: number;
+    total_bytes: number;
+    non_clean: number;
+    by_user: { user_id: string | null; email: string | null; assets: number; bytes: number }[];
+  }> {
+    const totals = await this.query.get<Record<string, unknown>>(
+      sql`SELECT COUNT(*) AS total_assets, COALESCE(SUM(bytes), 0) AS total_bytes,
+        COALESCE(SUM(CASE WHEN scan_state <> 'clean' THEN 1 ELSE 0 END), 0) AS non_clean
+        FROM artifact_assets`,
+    );
+    const rows = await this.query.all<Record<string, unknown>>(
+      sql`SELECT a.created_by AS user_id, u.email AS email, COUNT(*) AS assets, COALESCE(SUM(a.bytes), 0) AS bytes
+        FROM artifact_assets a LEFT JOIN users u ON u.id = a.created_by
+        GROUP BY a.created_by, u.email ORDER BY bytes DESC LIMIT 10`,
+    );
+    return {
+      total_assets: totals ? num(totals.total_assets) : 0,
+      total_bytes: totals ? num(totals.total_bytes) : 0,
+      non_clean: totals ? num(totals.non_clean) : 0,
+      by_user: rows.map((row) => ({
+        user_id: strOrNull(row.user_id),
+        email: strOrNull(row.email),
+        assets: num(row.assets),
+        bytes: num(row.bytes),
+      })),
+    };
+  }
+
+  /* --------------------------- collab state ---------------------------- */
+
+  async getCollabState(artifactId: string): Promise<Uint8Array | undefined> {
+    const row = await this.query.get<Record<string, unknown>>(
+      sql`SELECT yjs_state_blob FROM collab_state WHERE artifact_id = ${artifactId}`,
+    );
+    if (!row) return undefined;
+    const blob = row.yjs_state_blob;
+    if (blob instanceof Uint8Array) return blob;
+    if (typeof blob === 'string') return new Uint8Array(Buffer.from(blob, 'base64'));
+    return undefined;
+  }
+
+  async upsertCollabState(artifactId: string, blob: Uint8Array, ts: number): Promise<void> {
+    const buffer = Buffer.from(blob);
+    await this.query.run(sql`INSERT INTO collab_state (artifact_id, yjs_state_blob, updated_at)
+      VALUES (${artifactId}, ${buffer}, ${ts})
+      ON CONFLICT (artifact_id) DO UPDATE SET yjs_state_blob = ${buffer}, updated_at = ${ts}`);
+  }
+
+  async deleteCollabState(artifactId: string): Promise<void> {
+    await this.query.run(sql`DELETE FROM collab_state WHERE artifact_id = ${artifactId}`);
+  }
+
+  /** Artifact ids filed directly in a folder (folder ACL propagation, AC-7). */
+  async listArtifactIdsInFolder(folderId: string): Promise<string[]> {
+    const rows = await this.query.all<Record<string, unknown>>(
+      sql`SELECT id FROM artifacts WHERE folder_id = ${folderId} AND deleted_at IS NULL`,
+    );
+    return rows.map((row) => String(row.id));
+  }
+
+  /* ------------------------------ storage ------------------------------ */
+
+  private static mapStorage(row: Record<string, unknown>): StorageRecord {
+    return {
+      artifactId: String(row.artifact_id),
+      namespace: String(row.namespace) as StorageNamespace,
+      ownerId: String(row.owner_id),
+      key: String(row.key),
+      valueJson: String(row.value_json),
+      byteSize: num(row.byte_size),
+      updatedAt: num(row.updated_at),
+    };
+  }
+
+  async readStorage(
+    artifactId: string,
+    namespace: StorageNamespace,
+    ownerId: string,
+    key: string,
+  ): Promise<StorageRecord | undefined> {
+    const row = await this.query.get<Record<string, unknown>>(
+      sql`SELECT * FROM artifact_storage WHERE artifact_id = ${artifactId} AND namespace = ${namespace} AND owner_id = ${ownerId} AND key = ${key}`,
+    );
+    return row ? Repo.mapStorage(row) : undefined;
+  }
+
+  async listStorage(
+    artifactId: string,
+    namespace: StorageNamespace,
+    ownerId: string,
+    options: { prefix?: string | undefined; limit?: number } = {},
+  ): Promise<StorageRecord[]> {
+    const limit = Math.min(Math.max(options.limit ?? 100, 1), 1000);
+    const prefix = options.prefix ?? '';
+    const rows = await this.query.all<Record<string, unknown>>(
+      sql`SELECT * FROM artifact_storage
+        WHERE artifact_id = ${artifactId} AND namespace = ${namespace} AND owner_id = ${ownerId}
+          AND key LIKE ${`${prefix}%`}
+        ORDER BY key ASC LIMIT ${limit}`,
+    );
+    return rows.map(Repo.mapStorage);
+  }
+
+  async storageUsage(
+    artifactId: string,
+    namespace: StorageNamespace,
+    ownerId: string,
+  ): Promise<{ keys: number; bytes: number }> {
+    const row = await this.query.get<Record<string, unknown>>(
+      sql`SELECT COUNT(*) AS keys, COALESCE(SUM(byte_size), 0) AS bytes FROM artifact_storage
+        WHERE artifact_id = ${artifactId} AND namespace = ${namespace} AND owner_id = ${ownerId}`,
+    );
+    return { keys: row ? num(row.keys) : 0, bytes: row ? num(row.bytes) : 0 };
+  }
+
+  /**
+   * Upsert one record with ST-5 optimistic concurrency and ST-2 quota checks inside a
+   * transaction so concurrent writers cannot blow past the namespace cap.
+   */
+  async writeStorage(
+    record: StorageRecord,
+    options: { ifUpdatedAt?: number | null; maxKeys: number; maxBytes: number },
+  ): Promise<
+    | { ok: true; record: StorageRecord; created: boolean }
+    | { ok: false; reason: 'conflict'; current: StorageRecord | undefined }
+    | { ok: false; reason: 'limit_keys' | 'limit_bytes'; usage: { keys: number; bytes: number }; limit: number }
+  > {
+    return this.transaction(async (tx) => {
+      if (this.dialect === 'postgres') {
+        // Lock the parent artifact row to serialize per-artifact quota & CAS checks under READ COMMITTED.
+        await tx.query.get(sql`SELECT id FROM artifacts WHERE id = ${record.artifactId} FOR UPDATE`);
+      }
+      const existing = await tx.readStorage(record.artifactId, record.namespace, record.ownerId, record.key);
+      if (options.ifUpdatedAt !== undefined && options.ifUpdatedAt !== null) {
+        if (!existing || existing.updatedAt !== options.ifUpdatedAt) {
+          return { ok: false as const, reason: 'conflict' as const, current: existing };
+        }
+      }
+      const usage = await tx.storageUsage(record.artifactId, record.namespace, record.ownerId);
+      const nextBytes = usage.bytes - (existing?.byteSize ?? 0) + record.byteSize;
+      if (!existing && usage.keys + 1 > options.maxKeys) {
+        return {
+          ok: false as const,
+          reason: 'limit_keys' as const,
+          usage,
+          limit: options.maxKeys,
+        };
+      }
+      if (nextBytes > options.maxBytes) {
+        return {
+          ok: false as const,
+          reason: 'limit_bytes' as const,
+          usage: { keys: usage.keys, bytes: nextBytes },
+          limit: options.maxBytes,
+        };
+      }
+      await tx.query.run(sql`INSERT INTO artifact_storage (artifact_id, namespace, owner_id, key, value_json, byte_size, updated_at)
+        VALUES (${record.artifactId}, ${record.namespace}, ${record.ownerId}, ${record.key}, ${record.valueJson}, ${record.byteSize}, ${record.updatedAt})
+        ON CONFLICT (artifact_id, namespace, owner_id, key) DO UPDATE SET
+          value_json = ${record.valueJson},
+          byte_size = ${record.byteSize},
+          updated_at = ${record.updatedAt}`);
+      return { ok: true as const, record, created: !existing };
+    });
+  }
+
+  async deleteStorage(
+    artifactId: string,
+    namespace: StorageNamespace,
+    ownerId: string,
+    key: string,
+  ): Promise<boolean> {
+    const { changes } = await this.query.run(
+      sql`DELETE FROM artifact_storage WHERE artifact_id = ${artifactId} AND namespace = ${namespace} AND owner_id = ${ownerId} AND key = ${key}`,
+    );
+    return changes > 0;
+  }
+
+  async clearStorage(artifactId: string, namespace: StorageNamespace, ownerId: string): Promise<number> {
+    const { changes } = await this.query.run(
+      sql`DELETE FROM artifact_storage WHERE artifact_id = ${artifactId} AND namespace = ${namespace} AND owner_id = ${ownerId}`,
+    );
+    return changes;
+  }
+
+  /* ------------------------------ groups ------------------------------- */
+
+  async insertGroup(group: Group): Promise<void> {
+    await this.query.run(sql`INSERT INTO groups (id, name, external_id, source, created_at, updated_at)
+      VALUES (${group.id}, ${group.name}, ${group.externalId}, ${group.source}, ${group.createdAt}, ${group.updatedAt})`);
+  }
+
+  async findGroupById(id: string): Promise<Group | undefined> {
+    const row = await this.query.get<Record<string, unknown>>(sql`SELECT * FROM groups WHERE id = ${id}`);
+    return row ? mapGroup(row) : undefined;
+  }
+
+  async findGroupsByIds(ids: string[]): Promise<Group[]> {
+    const unique = [...new Set(ids)];
+    if (unique.length === 0) return [];
+    const idList = sql.join(
+      unique.map((id) => sql`${id}`),
+      sql`, `,
+    );
+    const rows = await this.query.all<Record<string, unknown>>(
+      sql`SELECT * FROM groups WHERE id IN (${idList})`,
+    );
+    return rows.map(mapGroup);
+  }
+
+  async findGroupByName(name: string): Promise<Group | undefined> {
+    const row = await this.query.get<Record<string, unknown>>(
+      sql`SELECT * FROM groups WHERE lower(name) = ${name.trim().toLowerCase()}`,
+    );
+    return row ? mapGroup(row) : undefined;
+  }
+
+  async findGroupByExternalId(externalId: string): Promise<Group | undefined> {
+    const row = await this.query.get<Record<string, unknown>>(
+      sql`SELECT * FROM groups WHERE external_id = ${externalId}`,
+    );
+    return row ? mapGroup(row) : undefined;
+  }
+
+  async listGroups(): Promise<Group[]> {
+    const rows = await this.query.all<Record<string, unknown>>(sql`SELECT * FROM groups ORDER BY name ASC`);
+    return rows.map(mapGroup);
+  }
+
+  async renameGroup(id: string, name: string, now: number): Promise<void> {
+    await this.query.run(sql`UPDATE groups SET name = ${name}, updated_at = ${now} WHERE id = ${id}`);
+  }
+
+  async renameGroupExternalId(id: string, externalId: string | null, now: number): Promise<void> {
+    await this.query.run(sql`UPDATE groups SET external_id = ${externalId}, updated_at = ${now} WHERE id = ${id}`);
+  }
+
+  async deleteGroup(id: string): Promise<boolean> {
+    const { changes } = await this.query.run(sql`DELETE FROM groups WHERE id = ${id}`);
+    return changes > 0;
+  }
+
+  async addGroupMember(member: GroupMember): Promise<void> {
+    await this.query.run(sql`INSERT INTO group_members (group_id, user_id, added_at)
+      VALUES (${member.groupId}, ${member.userId}, ${member.addedAt})
+      ON CONFLICT (group_id, user_id) DO NOTHING`);
+  }
+
+  async removeGroupMember(groupId: string, userId: string): Promise<boolean> {
+    const { changes } = await this.query.run(
+      sql`DELETE FROM group_members WHERE group_id = ${groupId} AND user_id = ${userId}`,
+    );
+    return changes > 0;
+  }
+
+  async listGroupMembers(groupId: string): Promise<GroupMember[]> {
+    const rows = await this.query.all<Record<string, unknown>>(
+      sql`SELECT * FROM group_members WHERE group_id = ${groupId} ORDER BY added_at ASC`,
+    );
+    return rows.map((row) => ({
+      groupId: String(row.group_id),
+      userId: String(row.user_id),
+      addedAt: num(row.added_at),
+    }));
+  }
+
+  /** Groups a user belongs to (drives group grant resolution). */
+  async listGroupsForUser(userId: string): Promise<Group[]> {
+    const rows = await this.query.all<Record<string, unknown>>(
+      sql`SELECT g.* FROM groups g JOIN group_members m ON m.group_id = g.id WHERE m.user_id = ${userId} ORDER BY g.name ASC`,
+    );
+    return rows.map(mapGroup);
+  }
+
+  /** Remove a user from every group (offboarding / SCIM deactivation). */
+  async removeAllGroupMemberships(userId: string): Promise<number> {
+    const { changes } = await this.query.run(sql`DELETE FROM group_members WHERE user_id = ${userId}`);
+    return changes;
+  }
+
+  /** Active artifact + folder grants held by one group principal. */
+  async listActiveGroupGrants(groupId: string, now: number): Promise<Grant[]> {
+    const rows = await this.query.all<Record<string, unknown>>(
+      sql`SELECT * FROM grants WHERE principal_kind = 'group' AND principal = ${groupId}
+        AND status = 'active' AND (expires_at IS NULL OR expires_at > ${now})`,
+    );
+    return rows.map(mapGrant);
+  }
+
+  async listActiveGroupFolderGrants(groupId: string, now: number): Promise<FolderGrant[]> {
+    const rows = await this.query.all<Record<string, unknown>>(
+      sql`SELECT * FROM folder_grants WHERE principal_kind = 'group' AND principal = ${groupId}
+        AND status = 'active' AND (expires_at IS NULL OR expires_at > ${now})`,
+    );
+    return rows.map(mapFolderGrant);
+  }
+
+  /* --------------------------- SCIM credentials --------------------------- */
+
+  async insertScimToken(token: ScimToken): Promise<void> {
+    await this.query.run(sql`INSERT INTO scim_tokens (id, name, prefix, token_hash, created_by, created_at, last_used_at, revoked_at)
+      VALUES (${token.id}, ${token.name}, ${token.prefix}, ${token.tokenHash}, ${token.createdBy}, ${token.createdAt}, ${token.lastUsedAt}, ${token.revokedAt})`);
+  }
+
+  async findScimTokenByHash(tokenHash: string): Promise<ScimToken | undefined> {
+    const row = await this.query.get<Record<string, unknown>>(
+      sql`SELECT * FROM scim_tokens WHERE token_hash = ${tokenHash}`,
+    );
+    return row ? mapScimToken(row) : undefined;
+  }
+
+  async listScimTokens(): Promise<ScimToken[]> {
+    const rows = await this.query.all<Record<string, unknown>>(
+      sql`SELECT * FROM scim_tokens ORDER BY created_at DESC`,
+    );
+    return rows.map(mapScimToken);
+  }
+
+  async touchScimToken(id: string, ts: number): Promise<void> {
+    await this.query.run(sql`UPDATE scim_tokens SET last_used_at = ${ts} WHERE id = ${id}`);
+  }
+
+  async revokeScimToken(id: string, ts: number): Promise<boolean> {
+    const { changes } = await this.query.run(
+      sql`UPDATE scim_tokens SET revoked_at = ${ts} WHERE id = ${id} AND revoked_at IS NULL`,
+    );
+    return changes > 0;
+  }
+
+  /* ---------------------------- connectors ----------------------------- */
+
+  async insertConnector(connector: Connector): Promise<void> {
+    await this.query.run(sql`INSERT INTO connectors (id, name, url, auth_kind, auth_secret_ref, allowed_tools_json, enabled, created_at, updated_at)
+      VALUES (${connector.id}, ${connector.name}, ${connector.url}, ${connector.authKind}, ${connector.authSecretRef}, ${JSON.stringify(connector.allowedTools)}, ${connector.enabled}, ${connector.createdAt}, ${connector.updatedAt})`);
+  }
+
+  async findConnectorById(id: string): Promise<Connector | undefined> {
+    const row = await this.query.get<Record<string, unknown>>(sql`SELECT * FROM connectors WHERE id = ${id}`);
+    return row ? mapConnector(row) : undefined;
+  }
+
+  async findConnectorByName(name: string): Promise<Connector | undefined> {
+    const row = await this.query.get<Record<string, unknown>>(sql`SELECT * FROM connectors WHERE name = ${name}`);
+    return row ? mapConnector(row) : undefined;
+  }
+
+  async listConnectors(): Promise<Connector[]> {
+    const rows = await this.query.all<Record<string, unknown>>(sql`SELECT * FROM connectors ORDER BY name ASC`);
+    return rows.map(mapConnector);
+  }
+
+  async updateConnector(
+    id: string,
+    patch: Partial<Pick<Connector, 'url' | 'authKind' | 'authSecretRef' | 'allowedTools' | 'enabled'>>,
+    now: number,
+  ): Promise<Connector | undefined> {
+    const current = await this.findConnectorById(id);
+    if (!current) return undefined;
+    const next: Connector = {
+      ...current,
+      url: patch.url ?? current.url,
+      authKind: patch.authKind ?? current.authKind,
+      authSecretRef: patch.authSecretRef !== undefined ? patch.authSecretRef : current.authSecretRef,
+      allowedTools: patch.allowedTools ?? current.allowedTools,
+      enabled: patch.enabled ?? current.enabled,
+      updatedAt: now,
+    };
+    await this.query.run(sql`UPDATE connectors SET url = ${next.url}, auth_kind = ${next.authKind},
+      auth_secret_ref = ${next.authSecretRef}, allowed_tools_json = ${JSON.stringify(next.allowedTools)},
+      enabled = ${next.enabled}, updated_at = ${now} WHERE id = ${id}`);
+    return next;
+  }
+
+  async deleteConnector(id: string): Promise<boolean> {
+    const { changes } = await this.query.run(sql`DELETE FROM connectors WHERE id = ${id}`);
+    return changes > 0;
+  }
+
+  /** Replace the declared view-time connector tools on an artifact (RT-7). */
+  async setArtifactConnectorTools(id: string, tools: string[], updatedAt: number): Promise<void> {
+    await this.query.run(
+      sql`UPDATE artifacts SET connector_tools_json = ${JSON.stringify(tools)}, updated_at = ${updatedAt} WHERE id = ${id}`,
+    );
+  }
+
+  /* ---------------------------- AI budget ------------------------------ */
+
+  async getAiUsage(userId: string, dayUtc: string): Promise<number> {
+    const row = await this.query.get<Record<string, unknown>>(
+      sql`SELECT tokens_used FROM ai_usage_daily WHERE user_id = ${userId} AND day_utc = ${dayUtc}`,
+    );
+    return row ? num(row.tokens_used) : 0;
+  }
+
+  /**
+   * Atomically reserve `tokens` against `(user_id, dayUtc)` with a hard daily cap.
+   *
+   * Reserving before the upstream call makes the budget a real ceiling: two concurrent
+   * viewer requests can never both slip under the limit (RT-6). The caller refunds the
+   * unused part once the upstream reports actual usage.
+   */
+  async reserveAiTokens(
+    userId: string,
+    dayUtc: string,
+    tokens: number,
+    limit: number,
+    now = Date.now(),
+  ): Promise<{ ok: boolean; used: number; remaining: number }> {
+    return this.transaction(async (tx) => {
+      await tx.query.run(
+        sql`INSERT INTO ai_usage_daily (user_id, day_utc, tokens_used, updated_at)
+          VALUES (${userId}, ${dayUtc}, 0, ${now}) ON CONFLICT (user_id, day_utc) DO NOTHING`,
+      );
+      const { changes } = await tx.query.run(
+        sql`UPDATE ai_usage_daily SET tokens_used = tokens_used + ${tokens}, updated_at = ${now}
+          WHERE user_id = ${userId} AND day_utc = ${dayUtc} AND tokens_used + ${tokens} <= ${limit}`,
+      );
+      const used = await tx.getAiUsage(userId, dayUtc);
+      return { ok: changes > 0, used, remaining: Math.max(0, limit - used) };
+    });
+  }
+
+  /** Add (or refund, with a negative delta) already-metered tokens. */
+  async addAiTokens(userId: string, dayUtc: string, delta: number, now = Date.now()): Promise<number> {
+    // SQLite's scalar MAX(a,b) is Postgres' GREATEST(a,b).
+    const clamped = this.dialect === 'postgres'
+      ? sql`GREATEST(0, tokens_used + ${delta})`
+      : sql`MAX(0, tokens_used + ${delta})`;
+    const { changes } = await this.query.run(
+      sql`UPDATE ai_usage_daily SET tokens_used = ${clamped}, updated_at = ${now}
+        WHERE user_id = ${userId} AND day_utc = ${dayUtc}`,
+    );
+    if (changes === 0) return 0;
+    return this.getAiUsage(userId, dayUtc);
+  }
+
+  /* ------------------------------ settings ----------------------------- */
+
+  async getSetting(key: string): Promise<SettingRow | undefined> {
+    const row = await this.query.get<Record<string, unknown>>(sql`SELECT * FROM settings WHERE key = ${key}`);
+    if (!row) return undefined;
+    return {
+      key: String(row.key),
+      value: parseJson<unknown>(row.value_json, null),
+      updatedBy: strOrNull(row.updated_by),
+      updatedAt: num(row.updated_at),
+    };
+  }
+
+  async setSetting(key: string, value: unknown, updatedBy: string | null, ts: number): Promise<void> {
+    await this.query.run(sql`INSERT INTO settings (key, value_json, updated_by, updated_at)
+      VALUES (${key}, ${JSON.stringify(value)}, ${updatedBy}, ${ts})
+      ON CONFLICT (key) DO UPDATE SET value_json = ${JSON.stringify(value)}, updated_by = ${updatedBy}, updated_at = ${ts}`);
+  }
+
+  async listSettings(): Promise<SettingRow[]> {
+    const rows = await this.query.all<Record<string, unknown>>(sql`SELECT * FROM settings ORDER BY key ASC`);
+    return rows.map((row) => ({
+      key: String(row.key),
+      value: parseJson<unknown>(row.value_json, null),
+      updatedBy: strOrNull(row.updated_by),
+      updatedAt: num(row.updated_at),
+    }));
+  }
+
+  /* ------------------ connected always-on agents ----------------------- */
+
+  private static mapConnectedAgent(row: Record<string, unknown>): ConnectedAgent {
+    return {
+      userId: String(row.user_id),
+      handleLower: String(row.handle_lower),
+      handle: String(row.handle),
+      runner: String(row.runner),
+      description: strOrNull(row.description),
+      catchAll: bool(row.catch_all),
+      tokenId: strOrNull(row.token_id),
+      tokenName: strOrNull(row.token_name),
+      instanceId: strOrNull(row.instance_id),
+      firstSeenAt: num(row.first_seen_at),
+      lastSeenAt: num(row.last_seen_at),
+    };
+  }
+
+  async findConnectedAgent(
+    userId: string,
+    handleLower: string,
+    options: { forUpdate?: boolean } = {},
+  ): Promise<ConnectedAgent | undefined> {
+    const lockClause = this.dialect === 'postgres' && options.forUpdate ? sql` FOR UPDATE` : sql``;
+    const row = await this.query.get<Record<string, unknown>>(
+      sql`SELECT * FROM connected_agents WHERE user_id = ${userId} AND handle_lower = ${handleLower}${lockClause}`,
+    );
+    return row ? Repo.mapConnectedAgent(row) : undefined;
+  }
+
+  async upsertConnectedAgent(
+    agent: ConnectedAgent,
+    lease?: { onlineCutoff: number; instanceId: string },
+  ): Promise<boolean> {
+    const whereClause = lease
+      ? sql` WHERE connected_agents.last_seen_at < ${lease.onlineCutoff} OR connected_agents.instance_id IS NULL OR connected_agents.instance_id = '' OR connected_agents.instance_id = ${lease.instanceId}`
+      : sql``;
+    const { changes } = await this.query.run(
+      sql`INSERT INTO connected_agents (user_id, handle_lower, handle, runner, description, catch_all, token_id, token_name, instance_id, first_seen_at, last_seen_at)
+        VALUES (${agent.userId}, ${agent.handleLower}, ${agent.handle}, ${agent.runner}, ${agent.description}, ${agent.catchAll}, ${agent.tokenId}, ${agent.tokenName}, ${agent.instanceId}, ${agent.firstSeenAt}, ${agent.lastSeenAt})
+        ON CONFLICT (user_id, handle_lower) DO UPDATE SET
+          handle = ${agent.handle},
+          runner = ${agent.runner},
+          description = ${agent.description},
+          catch_all = ${agent.catchAll},
+          token_id = ${agent.tokenId},
+          token_name = ${agent.tokenName},
+          instance_id = ${agent.instanceId},
+          first_seen_at = ${agent.firstSeenAt},
+          last_seen_at = ${agent.lastSeenAt}${whereClause}`,
+    );
+    return changes > 0;
+  }
+
+  async deleteConnectedAgent(
+    userId: string,
+    handleLower: string,
+    instanceId?: string | null,
+  ): Promise<boolean> {
+    const { changes } = instanceId
+      ? await this.query.run(
+          sql`DELETE FROM connected_agents
+            WHERE user_id = ${userId}
+              AND handle_lower = ${handleLower}
+              AND (instance_id IS NULL OR instance_id = '' OR instance_id = ${instanceId})`,
+        )
+      : await this.query.run(
+          sql`DELETE FROM connected_agents
+            WHERE user_id = ${userId}
+              AND handle_lower = ${handleLower}`,
+        );
+    return changes > 0;
+  }
+
+  async listConnectedAgentsForUser(userId: string): Promise<ConnectedAgent[]> {
+    const rows = await this.query.all<Record<string, unknown>>(
+      sql`SELECT * FROM connected_agents WHERE user_id = ${userId} ORDER BY last_seen_at DESC`,
+    );
+    return rows.map(Repo.mapConnectedAgent);
+  }
+
+  async pruneConnectedAgents(cutoffMs: number): Promise<number> {
+    const { changes } = await this.query.run(
+      sql`DELETE FROM connected_agents WHERE last_seen_at < ${cutoffMs}`,
+    );
+    return changes;
+  }
+
+  /* --------------------------- maintenance ----------------------------- */
+
+  async ping(): Promise<boolean> {
+    if (this.dbHandle) return this.dbHandle.ping();
+    try {
+      await this.query.get(sql`SELECT 1 AS ok`);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  /** Postgres advisory lock used by the audit writer to serialize chain reads (AD-3). */
+  async acquireChainLock(tx: Repo): Promise<void> {
+    if (this.dialect === 'postgres') {
+      await tx.query.exec('SELECT pg_advisory_xact_lock(917327)');
+    }
+  }
+}
+
+export type { Queryable };

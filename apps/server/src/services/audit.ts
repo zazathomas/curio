@@ -1,0 +1,132 @@
+/**
+ * Hash-chained, append-only audit log (AD-3).
+ *
+ * Every row stores `prev_hash = SHA-256(canonical JSON of the previous row)`; the genesis
+ * row uses 64 zeros. Writes are serialized (SQLite BEGIN IMMEDIATE / Postgres advisory
+ * xact lock) so concurrent requests cannot fork the chain.
+ */
+
+import { createHash } from 'node:crypto';
+import type { Repo, AuditFilter } from '../db/repo.js';
+import type { AuditEntry, AuditInput } from '../db/types.js';
+
+export const GENESIS_HASH = '0'.repeat(64);
+
+/** Deterministic serialization of an audit row (stable key order, no timestamps formatting). */
+export function canonicalRow(entry: AuditEntry): string {
+  return JSON.stringify([
+    entry.id,
+    entry.ts,
+    entry.actorType,
+    entry.actorId ?? null,
+    entry.action,
+    entry.artifactId ?? null,
+    entry.targetEmail ?? null,
+    entry.ip ?? null,
+    entry.userAgent ?? null,
+    entry.sessionId ?? null,
+    entry.details ?? null,
+    entry.prevHash,
+  ]);
+}
+
+export function sha256Hex(value: string): string {
+  return createHash('sha256').update(value, 'utf8').digest('hex');
+}
+
+export function hashRow(entry: AuditEntry): string {
+  return sha256Hex(canonicalRow(entry));
+}
+
+/** Compute the `prev_hash` a new row must carry, given the current chain head. */
+export function nextPrevHash(head: AuditEntry | undefined): string {
+  return head ? hashRow(head) : GENESIS_HASH;
+}
+
+export interface AuditContext {
+  ip?: string | null;
+  userAgent?: string | null;
+  sessionId?: string | null;
+}
+
+/** Append one audit entry inside a serialized transaction. */
+export async function recordAudit(repo: Repo, input: AuditInput): Promise<number> {
+  return repo.transaction(async (tx) => {
+    await tx.acquireChainLock(tx);
+    const head = await tx.latestAudit();
+    return tx.insertAuditRaw({ ...input, prevHash: nextPrevHash(head) });
+  });
+}
+
+/** Fire-and-forget variant for paths that must not fail on audit errors (never used for security events). */
+export async function recordAuditSafely(repo: Repo, input: AuditInput): Promise<void> {
+  try {
+    await recordAudit(repo, input);
+  } catch {
+    // Auditing failures must be visible to operators, but must not break read paths.
+    // The failing action itself is already observable through /metrics and logs.
+  }
+}
+
+export interface ChainVerification {
+  ok: boolean;
+  rows: number;
+  firstBadId: number | null;
+  expectedPrevHash: string | null;
+  actualPrevHash: string | null;
+  chainHead: string;
+}
+
+/** Walk the whole chain in bounded pages and confirm every link (tamper detection). */
+export async function verifyAuditChain(repo: Repo, batchSize = 1000): Promise<ChainVerification> {
+  const pageSize = Math.min(Math.max(batchSize, 1), 5000);
+  let expected = GENESIS_HASH;
+  let head = GENESIS_HASH;
+  let afterId = 0;
+  let checkedRows = 0;
+  while (true) {
+    const rows = await repo.listAuditAfterId(afterId, pageSize);
+    if (rows.length === 0) break;
+    for (const row of rows) {
+      checkedRows += 1;
+      if (row.prevHash !== expected) {
+        const totalRows = await repo.countAudit();
+        return {
+          ok: false,
+          rows: totalRows,
+          firstBadId: row.id,
+          expectedPrevHash: expected,
+          actualPrevHash: row.prevHash,
+          chainHead: head,
+        };
+      }
+      expected = hashRow(row);
+      head = expected;
+      afterId = row.id;
+    }
+    if (rows.length < pageSize) break;
+  }
+  return {
+    ok: true,
+    rows: checkedRows,
+    firstBadId: null,
+    expectedPrevHash: null,
+    actualPrevHash: null,
+    chainHead: head,
+  };
+}
+
+export interface AuditExport {
+  jsonl: string;
+  chainHead: string;
+  rows: number;
+}
+
+/** JSONL export with the chain head hash for offline verification (AD-3). */
+export async function exportAuditJsonl(repo: Repo, filter: AuditFilter = {}): Promise<AuditExport> {
+  const rows = await repo.listAudit(filter);
+  const ordered = rows.toReversed();
+  const jsonl = ordered.map((row) => JSON.stringify(row)).join('\n');
+  const head = ordered.length > 0 ? hashRow(ordered.at(-1) as AuditEntry) : GENESIS_HASH;
+  return { jsonl, chainHead: head, rows: ordered.length };
+}

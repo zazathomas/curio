@@ -1,0 +1,346 @@
+# Deployment & Operations Guide
+
+## Table of Contents
+
+- [1. Local Evaluation (`pnpm` or `docker run`)](#1-local-evaluation-pnpm-or-docker-run)
+- [2. Single-Container Production (`docker run`)](#2-single-container-production-docker-run)
+- [3. Reverse Proxy & `RENDER_ORIGIN` Requirements](#3-reverse-proxy--render_origin-requirements)
+- [4. Docker Compose — SQLite (`docker-compose.sqlite.yml`)](#4-docker-compose--sqlite-docker-composesqliteyml)
+- [5. Docker Compose — Postgres 16 (`docker-compose.yml`)](#5-docker-compose--postgres-16-docker-composeyml)
+- [6. Docker Compose — Optional S3 Storage with RustFS (`docker-compose.s3-rustfs.yml`)](#6-docker-compose--optional-s3-storage-with-rustfs-docker-composes3-rustfsyml)
+- [7. Kubernetes (Helm Chart)](#7-kubernetes-helm-chart)
+  - [7.1 Create the Secret](#71-create-the-secret)
+  - [7.2 Install or Upgrade with `values-prod.yaml`](#72-install-or-upgrade-with-values-prodyaml)
+  - [7.3 Optional Native Tailscale Sidecar (Kubernetes 1.29+)](#73-optional-native-tailscale-sidecar-kubernetes-129)
+- [8. Optional Enterprise Features & Monitoring](#8-optional-enterprise-features--monitoring)
+- [9. Operator Runbook](#9-operator-runbook)
+  - [9.1 Un-delete a soft-deleted artifact](#91-un-delete-a-soft-deleted-artifact)
+  - [9.2 The audit chain reports `ok: false`](#92-the-audit-chain-reports-ok-false)
+
+---
+
+## 1. Local Evaluation (`pnpm` or `docker run`)
+
+Run from source with SQLite:
+
+```bash
+pnpm install && pnpm build
+BASE_URL=http://localhost:3000 \
+AUTH_MODE=local \
+SQLITE_PATH=.data/curio.db \
+SESSION_SECRET=$(openssl rand -base64 32) \
+OPERATOR_EMAILS=you@localhost \
+pnpm start
+```
+
+Or run locally via Docker (loopback-only):
+
+```bash
+docker run --rm -p 127.0.0.1:3000:3000 \
+  -e BASE_URL=http://localhost:3000 \
+  -e AUTH_MODE=local \
+  -e ALLOW_NON_LOOPBACK_LOCAL_AUTH=true \
+  -e SQLITE_PATH=/data/curio.db \
+  -e SESSION_SECRET=$(openssl rand -base64 32) \
+  -e OPERATOR_EMAILS=you@localhost \
+  -v curio-data:/data \
+  ghcr.io/zazathomas/curio:latest
+```
+
+Any `AUTH_MODE=local` server (including `docker-compose.dev.yml`) also has a non-operator test account, `LOCAL_TEST_USER_EMAIL` (default `tester@localhost`), for probes and smoke tests:
+
+```bash
+curl -s -X POST http://localhost:3000/auth/local-login \
+  -H 'content-type: application/json' -d '{"email":"tester@localhost"}' -c /tmp/tester.jar
+curl -s -b /tmp/tester.jar http://localhost:3000/api/v1/me
+```
+
+That session is refused by every operator route, so a probe cannot exercise operator-only paths by accident. The address must not appear in `OPERATOR_EMAILS`; the server refuses to start if it does. See [Authentication, section 1](authentication.md#1-local-dev-mode-auth_modelocal).
+
+---
+
+## 2. Single-Container Production (`docker run`)
+
+For a single-node server with external Postgres 16 (or SQLite on `/data/curio.db`) behind a TLS reverse proxy:
+
+```bash
+docker run -d --name curio --restart unless-stopped \
+  -p 127.0.0.1:3000:3000 \
+  --read-only --tmpfs /tmp --cap-drop ALL --security-opt no-new-privileges:true \
+  -e BASE_URL=https://curio.example.com \
+  -e RENDER_ORIGIN=https://render.curio.example.com \
+  -e DATABASE_URL="postgres://curio_app:<app-password>@db-host:5432/curio" \
+  -e DATABASE_MIGRATE_URL="postgres://curio:<owner-password>@db-host:5432/curio" \
+  -e SESSION_SECRET="$(openssl rand -base64 32)" \
+  -e AUTH_MODE=oidc \
+  -e OIDC_ISSUER=https://your-org.okta.com/oauth2/default \
+  -e OIDC_CLIENT_ID=your-client-id \
+  -e OIDC_CLIENT_SECRET=your-client-secret \
+  -e OPERATOR_EMAILS=you@example.com \
+  -v curio-data:/data \
+  ghcr.io/zazathomas/curio:latest
+```
+
+> Use `--env-file /etc/curio/curio.env` instead of inline `-e` flags for secrets on shared hosts. If you omit `DATABASE_URL` and set `SQLITE_PATH=/data/curio.db`, Curio runs against SQLite on the `/data` volume.
+
+---
+
+## 3. Reverse Proxy & `RENDER_ORIGIN` Requirements
+
+Terminate TLS in Caddy, Traefik, Nginx, or Envoy Gateway for **two distinct hostnames** pointing at port `3000`:
+- `BASE_URL=https://curio.example.com` (app UI, REST API, `/mcp`, `/oauth/*`, WebSockets)
+- `RENDER_ORIGIN=https://render.curio.example.com` (sandboxed HTML/React frames, `/vendor/*`, `/assets/*` only — `/api`, `/auth`, and `/mcp` return 404 there and no cookies are ever set)
+
+Make sure your reverse proxy:
+- Forwards WebSocket upgrades (`Upgrade` / `Connection`) for `/ws/collab/:slug` while preserving the browser's `Origin` header.
+- Disables response buffering for SSE (`/api/artifacts/:slug/events`).
+
+---
+
+## 4. Docker Compose — SQLite (`docker-compose.sqlite.yml`)
+
+Best for single-node teams that want the isolated no-network `export-worker` without managing a separate database server.
+
+Create a `.env` file (never commit `.env`):
+
+```bash
+cat > .env <<EOF
+BASE_URL=https://curio.example.com
+RENDER_ORIGIN=https://render.curio.example.com
+AUTH_MODE=magic_link
+SESSION_SECRET=$(openssl rand -base64 32)
+SMTP_HOST=smtp.example.com
+SMTP_PORT=587
+SMTP_USER=curio
+SMTP_PASSWORD=replace-me
+SMTP_FROM=curio@example.com
+OPERATOR_EMAILS=you@example.com
+EOF
+chmod 600 .env
+```
+
+Start the stack and verify readiness:
+
+```bash
+docker compose -f docker-compose.sqlite.yml up -d
+docker compose -f docker-compose.sqlite.yml ps
+curl -sf http://127.0.0.1:3000/readyz
+```
+
+Useful commands:
+- **Logs**: `docker compose -f docker-compose.sqlite.yml logs -f app export-worker`
+- **Upgrade**: `docker compose -f docker-compose.sqlite.yml pull && docker compose -f docker-compose.sqlite.yml up -d`
+
+---
+
+## 5. Docker Compose — Postgres 16 (`docker-compose.yml`)
+
+Recommended for multi-user team deployments. Runs `app`, `postgres:16`, and the no-network `export-worker`.
+
+Create a `.env` file alongside `docker-compose.yml`:
+
+```bash
+cat > .env <<EOF
+BASE_URL=https://curio.example.com
+RENDER_ORIGIN=https://render.curio.example.com
+AUTH_MODE=magic_link
+SESSION_SECRET=$(openssl rand -base64 32)
+POSTGRES_PASSWORD=$(openssl rand -base64 24)
+POSTGRES_APP_PASSWORD=$(openssl rand -base64 24)
+SMTP_HOST=smtp.example.com
+SMTP_PORT=587
+SMTP_USER=curio
+SMTP_PASSWORD=replace-me
+SMTP_FROM=curio@example.com
+OPERATOR_EMAILS=you@example.com
+EOF
+chmod 600 .env
+```
+
+Start the stack (both `app` and `export-worker` pull `ghcr.io/zazathomas/curio:latest`) and verify health:
+
+```bash
+docker compose up -d
+docker compose ps
+curl -sf http://127.0.0.1:3000/readyz
+```
+
+Useful day-2 commands:
+- **Logs**: `docker compose logs -f app export-worker`
+- **Upgrade**: `docker compose pull && docker compose up -d` (migrations run automatically via `DATABASE_MIGRATE_URL`)
+- **Local dev with Mailpit**: `docker compose -f docker-compose.dev.yml up --build` (Mailpit UI at `http://localhost:8025`)
+
+Key production hardening built into `docker-compose.yml`:
+- **Least-privilege Postgres roles (`AD-3`)**: `DATABASE_MIGRATE_URL` connects as the schema owner (`curio`) for DDL; `DATABASE_URL` connects as `curio_app`, which holds `INSERT` and `SELECT` only on `audit_log`.
+- **Isolated export worker (`EX-2`)**: `export-worker` runs with `network_mode: none`, `read_only: true`, `cap_drop: [ALL]`, `mem_limit: 512m`, communicating via `/data/export-queue`.
+
+---
+
+## 6. Docker Compose — Optional S3 Storage with RustFS (`docker-compose.s3-rustfs.yml`)
+
+`docker-compose.s3-rustfs.yml` is an overlay that adds **RustFS** (`rustfs/rustfs:latest`, S3-compatible object storage) and configures Curio with `ASSET_STORE=s3`, `S3_ENDPOINT=http://rustfs:9000`, and `S3_FORCE_PATH_STYLE=true`. It works with either the Postgres or SQLite stack.
+
+Add RustFS credentials to `.env` (avoid `/` in `RUSTFS_ACCESS_KEY`):
+
+```bash
+cat >> .env <<EOF
+RUSTFS_ACCESS_KEY=curioadmin
+RUSTFS_SECRET_KEY=$(openssl rand -hex 24)
+S3_BUCKET=curio-assets
+EOF
+```
+
+Start with **Postgres + RustFS**:
+
+```bash
+docker compose -f docker-compose.yml -f docker-compose.s3-rustfs.yml up -d
+```
+
+Or with **SQLite + RustFS**:
+
+```bash
+docker compose -f docker-compose.sqlite.yml -f docker-compose.s3-rustfs.yml up -d
+```
+
+First-time setup:
+1. Open the RustFS Console at `http://127.0.0.1:9001` (bound to loopback only; S3 API on `:9000` stays internal to the Compose network).
+2. Sign in with `RUSTFS_ACCESS_KEY` / `RUSTFS_SECRET_KEY` and create the bucket matching `S3_BUCKET` (default `curio-assets`).
+
+---
+
+## 7. Kubernetes (Helm Chart)
+
+### 7.1 Create the Secret
+
+The chart injects `secrets.existingSecret` via `envFrom`. Create it in your target namespace (or via External Secrets / Sealed Secrets):
+
+```bash
+kubectl create namespace curio
+
+kubectl -n curio create secret generic curio-secrets \
+  --from-literal=SESSION_SECRET="$(openssl rand -base64 32)" \
+  --from-literal=DATABASE_URL="postgres://curio_app:<app-password>@pg.internal:5432/curio" \
+  --from-literal=DATABASE_MIGRATE_URL="postgres://curio:<owner-password>@pg.internal:5432/curio" \
+  --from-literal=OIDC_CLIENT_SECRET="<oidc-secret>" \
+  --from-literal=SMTP_PASSWORD="<smtp-password>"
+```
+
+### 7.2 Install or Upgrade with `values-prod.yaml`
+
+Create a `values-prod.yaml` overriding image, URLs, auth mode, and ingress:
+
+```yaml
+image:
+  repository: ghcr.io/zazathomas/curio
+  tag: "latest"
+
+urls:
+  base: https://curio.example.com
+  renderOrigin: https://render.curio.example.com
+  operatorEmails: "ops@example.com"
+
+config:
+  authMode: oidc
+  assetStore: s3
+  s3Bucket: curio-assets
+  s3Region: us-east-1
+
+extraEnv:
+  - name: OIDC_ISSUER
+    value: https://your-org.okta.com/oauth2/default
+  - name: OIDC_CLIENT_ID
+    value: your-client-id
+
+secrets:
+  existingSecret: curio-secrets
+
+ingress:
+  base:
+    enabled: true
+    host: curio.example.com
+  renderOrigin:
+    enabled: true
+    host: render.curio.example.com
+```
+
+Deploy and verify the rollout:
+
+```bash
+helm upgrade --install curio charts/curio \
+  --namespace curio \
+  -f values-prod.yaml
+
+kubectl -n curio rollout status deploy/curio
+kubectl -n curio rollout status deploy/curio-export-worker
+```
+
+### 7.3 Optional Native Tailscale Sidecar (Kubernetes 1.29+)
+
+To enable the Kubernetes 1.29+ native **Tailscale sidecar** for `AUTH_MODE=plugin` + `AUTH_PLUGIN=tailscale`:
+
+```bash
+kubectl -n curio create secret generic tailscale-auth \
+  --from-literal=TS_AUTHKEY="tskey-auth-..."
+
+helm upgrade --install curio charts/curio \
+  --namespace curio \
+  -f values-prod.yaml \
+  --set tailscale.enabled=true \
+  --set tailscale.authKeySecret=tailscale-auth \
+  --set config.authMode=plugin \
+  --set config.authPlugin=tailscale
+```
+
+Validate chart templates and security assertions locally anytime with `./scripts/helm-verify.sh`.
+
+---
+
+## 8. Optional Enterprise Features & Monitoring
+
+- **In-artifact AI (`ai.complete`)**: `CAP_AI_COMPLETE=true`, `MODEL_BASE_URL`, `MODEL_API_KEY`, `MODEL_MODEL`, `USER_DAILY_TOKENS=200000`, `ALLOW_VIEWER_BYOK=false`.
+- **View-time MCP connectors & Living Dashboards**: `CAP_CONNECTORS=true`, `REFRESH_MIN_INTERVAL_SECONDS=60`, `REFRESH_SCHEDULER_ENABLED=true`. Register upstream connectors in **Operator → MCP connectors**.
+- **S3 asset offload**: `ASSET_STORE=s3`, `S3_BUCKET`, `S3_REGION`, `S3_ENDPOINT`, `S3_PREFIX`, `S3_FORCE_PATH_STYLE`.
+- **Retention, Legal Hold & Secret Scanning**: `RETENTION_DAYS`, `RETENTION_PURGE_GRACE_DAYS=7` (live-configurable in **Operator → Policies**; owners can also permanently delete immediately), `SECRET_SCAN_MODE=block|warn|off`, `MAX_VERSIONS_PER_ARTIFACT` (default `5`; per-artifact override `1–20`, ceiling `20`), `MAX_STORAGE_VALUE_BYTES=262144` (256 KiB default, ceiling 1 MiB).
+- **Workspace Branding**: `BRAND_NAME`, `BRAND_BANNER_TEXT`, `BRAND_BANNER_TONE=neutral|info|warning`, `BRAND_LOGO_URL`, `BRAND_FAVICON_URL` (defaults to the Layered Artifacts `/favicon.svg`).
+- **Health & Metrics**: `/healthz`, `/readyz`, and `/.well-known/security.txt` are unauthenticated. `GET /metrics` (Prometheus) is served only when the request arrives over a loopback socket or from an authenticated operator; see [Metrics access](#metrics-access) below.
+
+### Metrics access
+
+`GET /metrics` answers two kinds of callers and returns `404 {"error":"not_found"}` to everyone else, so the endpoint is not disclosed to anonymous or regular users:
+
+- A request whose TCP socket peer is loopback (`127.0.0.0/8`, `::1`). This covers a scrape agent on the same host. The peer address comes from the socket itself; `X-Forwarded-For` and `Host` are never consulted, so a remote client cannot claim to be local.
+- An authenticated operator: a browser session for an account in `OPERATOR_EMAILS`, or an API token that belongs to such an account and carries the `admin` scope. An operator's default token (`curio:read`, `curio:write`, `curio:export`) is refused like any other token.
+
+A Prometheus that reaches Curio through a reverse proxy, a Kubernetes Service, or any other non-loopback path is not a loopback peer. Run the scraper on the server host, or give it an operator token with the `admin` scope and configure `authorization` in the scrape config.
+
+---
+
+## 9. Operator Runbook
+
+### 9.1 Un-delete a soft-deleted artifact
+
+Deleting an artifact is a soft delete. Links and grants stop working immediately, but the row, its versions, comments, grants, and assets stay in place until the retention sweep purges it once `purge_after` passes (`RETENTION_PURGE_GRACE_DAYS`, default 7 days; 30 days after an operator takedown). Until then an operator can bring it back:
+
+```bash
+curl -sf -X POST -H "Authorization: Bearer ${CURIO_ADMIN_TOKEN}" \
+  https://curio.example.com/api/v1/admin/artifacts/<slug>/restore
+# {"slug":"<slug>","restored":true,"owner_id":"...","deleted_at":1733097600000,"purge_after":1733702400000}
+```
+
+The call clears `deleted_at` and `purge_after`; the slug, owner, versions, and grants are unchanged, so existing links work again. It requires an operator account and, for an API token, the `admin` scope, and it writes an `admin.artifact_restored` audit entry. Responses: `404 not_found` for an unknown or already-purged slug, `409 not_deleted` for an artifact that is live, and `409 grace_window_expired` once the window has elapsed even if the sweep has not run yet. Once the sweep has purged the artifact there is no restore path; recover it from a database backup.
+
+### 9.2 The audit chain reports `ok: false`
+
+`GET /api/v1/admin/audit/verify` (or **Verify chain** in `/admin`) walks the `audit_log` table and checks every row's `prev_hash` against the SHA-256 of the row before it. A `true` result means the chain is intact. A `false` result means at least one row does not match the hash of the row before it: a row was modified or deleted after the fact, inserted outside the serialized writer, or hashed under a different serialization.
+
+```json
+{"ok":false,"rows":1420,"first_bad_id":1311,"expected_prev_hash":"…","actual_prev_hash":"…","chain_head":"…"}
+```
+
+When this happens:
+
+1. **Identify the first bad row.** `first_bad_id` is the first row whose `prev_hash` does not match; `expected_prev_hash` is what it should have been and `actual_prev_hash` is what it holds. `chain_head` is the hash of the last good row. Keep the whole response.
+2. **Pull the surrounding rows.** Open **Operator → Audit log** around that id, or call `GET /api/v1/admin/audit?before_id=<first_bad_id + 1>&limit=50`. Export the log with `GET /api/v1/admin/audit/export` and store the file together with its `X-Curio-Chain-Head` header.
+3. **Determine whether the break predates a restore.** Find the most recent `admin.artifact_restored` entry, if any. If its id is above `first_bad_id`, the chain was already broken before that un-delete ran, so the un-delete did not cause it. If it is below `first_bad_id`, the break happened after a restore and the rows between the two ids show what else ran in that window. If there is no such entry, an un-delete is not involved. Make the same comparison against any database restore from backup in your database logs.
+4. **Never edit audit rows.** Do not correct `prev_hash`, delete the bad rows, or re-insert the JSONL export. On Postgres the application role holds only `INSERT` and `SELECT` on `audit_log` for this reason, and any in-place change destroys the evidence and breaks the chain again. New rows keep being appended after the bad row, so verification keeps reporting the same `first_bad_id`; that is expected and is not a second break.
+5. **Record an incident.** Open an incident record with the verification response, the exported file and its chain head, the ids and timestamps of the rows around the break, and what step 3 established. Treat the span from `first_bad_id` onward as unverified evidence until the cause is found, and review the rows in that span against application logs before relying on them.
