@@ -23,6 +23,7 @@ import {
   RendererFailedError,
   UnsupportedExportError,
   classifyRenderError,
+  convert,
   convertDocx,
   convertPdf,
   convertPng,
@@ -32,9 +33,13 @@ import {
   describeError,
   excalidrawToSvg,
   exportHtml,
+  inlineExportAssets,
   isRendererCrash,
   isRendererFailure,
+  pdfFidelityCss,
+  resolvePdfLayout,
   sanitizeSvgForExport,
+  stripExecutableMarkup,
   toExportFailure,
 } from '../src/converters.js';
 
@@ -359,42 +364,406 @@ const PNG_MAGIC = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
 
 interface FakePage extends Page {
   screenshotCalls: unknown[];
+  pdfCalls: unknown[];
+  mediaCalls: unknown[];
+  setContentCalls: string[];
 }
 
 /** Minimal Page stand-in: records screenshots and lets each test script Chromium's behaviour. */
 function fakePage(behaviour: Partial<Page> = {}): FakePage {
   const page = new EventEmitter() as unknown as FakePage;
   page.screenshotCalls = [];
-  Object.assign(page, {
-    setDefaultTimeout: () => undefined,
-    setContent: async () => undefined,
-    evaluate: async () => undefined,
-    emulateMedia: async () => undefined,
-    isClosed: () => false,
-    screenshot: async (options: unknown) => {
-      page.screenshotCalls.push(options);
-      return PNG_MAGIC;
+  page.pdfCalls = [];
+  page.mediaCalls = [];
+  page.setContentCalls = [];
+  Object.assign(
+    page,
+    {
+      setDefaultTimeout: () => undefined,
+      setContent: async (html: string) => {
+        page.setContentCalls.push(html);
+      },
+      evaluate: async () => undefined,
+      emulateMedia: async (options: unknown) => {
+        page.mediaCalls.push(options);
+      },
+      isClosed: () => false,
+      screenshot: async (options: unknown) => {
+        page.screenshotCalls.push(options);
+        return PNG_MAGIC;
+      },
+      pdf: async (options: unknown) => {
+        page.pdfCalls.push(options);
+        return Buffer.from('%PDF-1.4');
+      },
     },
-    pdf: async () => Buffer.from('%PDF-1.4'),
-  }, behaviour);
+    behaviour,
+  );
   return page;
 }
 
-/** Swap Chromium for a fake browser serving `page`, tracking browser closes. */
-async function withFakeBrowser<T>(page: Page, run: () => Promise<T>): Promise<{ result: T; browserClosed: boolean }> {
+interface FakeRoute {
+  request: () => { url: () => string };
+  abort: ReturnType<typeof vi.fn>;
+  continue: ReturnType<typeof vi.fn>;
+}
+
+function fakeRoute(url: string): FakeRoute {
+  return { request: () => ({ url: () => url }), abort: vi.fn(), continue: vi.fn() };
+}
+
+interface FakeBrowser {
+  launchOptions: { args?: string[] } | undefined;
+  contextOptions: Record<string, unknown> | undefined;
+  routeHandler: ((route: FakeRoute) => Promise<void>) | undefined;
+}
+
+/** Swap Chromium for a fake browser serving `page`, tracking browser closes and the isolation settings. */
+async function withFakeBrowser<T>(
+  page: Page,
+  run: () => Promise<T>,
+): Promise<{ result: T; browserClosed: boolean } & FakeBrowser> {
   let browserClosed = false;
+  const fake: FakeBrowser = { launchOptions: undefined, contextOptions: undefined, routeHandler: undefined };
   const browser = {
-    newContext: async () => ({ route: async () => undefined, newPage: async () => page }),
+    newContext: async (options: Record<string, unknown>) => {
+      fake.contextOptions = options;
+      return {
+        route: async (_pattern: string, handler: (route: FakeRoute) => Promise<void>) => {
+          fake.routeHandler = handler;
+        },
+        newPage: async () => page,
+      };
+    },
     close: async () => {
       browserClosed = true;
     },
   };
-  const launch = vi.spyOn(chromium, 'launch').mockResolvedValue(browser as never);
+  const launch = vi.spyOn(chromium, 'launch').mockImplementation(async (options) => {
+    fake.launchOptions = options;
+    return browser as never;
+  });
   try {
-    return { result: await run(), browserClosed };
+    return { result: await run(), browserClosed, ...fake };
   } finally {
     launch.mockRestore();
   }
+}
+
+describe('snapshot sanitization and clean-asset inlining (EX-2)', () => {
+  const png = { mime: 'image/png', data_base64: 'iVBORw0KGgo=' };
+  const dataUri = 'data:image/png;base64,iVBORw0KGgo=';
+
+  it('strips executable markup from rendered snapshots while preserving the rest byte for byte', () => {
+    const dirty = [
+      '<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width">',
+      '<title>Dashboard</title><meta http-equiv="refresh" content="0;url=https://evil.invalid/">',
+      '<script type="module">window.__ran = true;</script>',
+      '<link rel="stylesheet" href="https://evil.invalid/x.css"></head>',
+      '<body onload="boot()" class="page">',
+      '<img src="x.png" onerror="alert(1)" alt="keep" />',
+      '<svg onload="run()"><rect width="4" height="4" onclick="x()" fill="#000"/></svg>',
+      '<iframe srcdoc="<script>alert(1)</script>">fallback</iframe>',
+      '<object data="a.swf"><param name="x" value="y"></object>',
+      '<embed src="a.swf" type="application/x-shockwave-flash">',
+      '<div data-on-click="keep" onmouseover="drop()" ONCLICK="drop()">text</div>',
+      '<!-- <script>in a comment</script> -->',
+      '<pre>onclick="looks like a handler"</pre>',
+      '<textarea rows="2">&lt;script&gt;escaped&lt;/script&gt;</textarea>',
+      '<script>var a = "<div>";</script><p>after script</p>',
+      '</script><p>after orphan</p>',
+      '</body></html>',
+    ].join('');
+    const clean = stripExecutableMarkup(dirty);
+    // Scripts, frames, plugins, meta refresh and every on* handler are gone; all other bytes survive.
+    expect(clean).toBe(
+      '<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width">' +
+        '<title>Dashboard</title><link rel="stylesheet" href="https://evil.invalid/x.css"></head>' +
+        '<body class="page"><img src="x.png" alt="keep" /><svg><rect width="4" height="4" fill="#000" /></svg>' +
+        '<div data-on-click="keep">text</div><!-- <script>in a comment</script> -->' +
+        '<pre>onclick="looks like a handler"</pre><textarea rows="2">&lt;script&gt;escaped&lt;/script&gt;</textarea>' +
+        '<p>after script</p><p>after orphan</p></body></html>',
+    );
+    expect(clean).not.toMatch(/<iframe|<object|<embed|srcdoc|fallback|param/i);
+    expect(clean).not.toContain('http-equiv');
+    expect(clean).not.toMatch(/\son[a-z]+\s*=/i);
+  });
+
+  it('inlines only this artifact\'s clean assets in src, href, and CSS url() references', () => {
+    const assets = {
+      'asset-1': png,
+      'style-9': { mime: 'text/css', data_base64: 'Ym9keXt9' },
+      'bad-mime': { mime: 'text/css" onload="alert(1)', data_base64: 'Yg==' },
+      'bad-data': { mime: 'image/png', data_base64: 'not base64!' },
+    };
+    const html = [
+      '<img src="/api/v1/artifacts/quiet-harbor-4f2a/assets/asset-1">',
+      '<img src="https://curio.example/api/v1/artifacts/quiet-harbor-4f2a/assets/asset-1?v=2">',
+      '<img src="/api/v1/artifacts/other-slug/assets/asset-1">',
+      '<img src="/assets/asset-1/t0ken">',
+      '<link rel="stylesheet" href="/assets/style-9/tok">',
+      '<div style="background: url(&quot;/assets/asset-1/tok&quot;); color: red">',
+      '<style>.hero { background-image: url(/assets/asset-1/tok); } .b { background: url(\'https://curio.example/assets/asset-1/tok#x\') }</style>',
+      '<img src=/assets/asset-1/tok>',
+      '<img src="/assets/unknown/tok">',
+      '<img src="/assets/bad-mime/tok"><img src="/assets/bad-data/tok">',
+      '<p>See /api/v1/artifacts/quiet-harbor-4f2a/assets/asset-1 in text</p>',
+    ].join('');
+    const inlined = inlineExportAssets(html, assets, 'quiet-harbor-4f2a');
+    // REST route (relative or origin-prefixed), signed render route, and a bare unquoted value (quoted for `=`).
+    expect(inlined.match(/<img src="data:image\/png;base64,iVBORw0KGgo=">/g)).toHaveLength(4);
+    expect(inlined).toContain(`background: url(&quot;${dataUri}&quot;)`);
+    expect(inlined).toContain(`background-image: url(${dataUri})`);
+    expect(inlined).toContain(`background: url('${dataUri}')`);
+    expect(inlined).toContain('<link rel="stylesheet" href="data:text/css;base64,Ym9keXt9">');
+    // Other slugs, unknown ids, and assets with unsafe payloads are left for the renderer to block.
+    expect(inlined).toContain('<img src="/api/v1/artifacts/other-slug/assets/asset-1">');
+    expect(inlined).toContain('<img src="/assets/unknown/tok">');
+    expect(inlined).toContain('<img src="/assets/bad-mime/tok"><img src="/assets/bad-data/tok">');
+    // Bare URLs in text content are not touched.
+    expect(inlined).toContain('See /api/v1/artifacts/quiet-harbor-4f2a/assets/asset-1 in text');
+    expect(inlined.match(/data:image\/png/g)).toHaveLength(7);
+    expect(inlineExportAssets(html, null, 'quiet-harbor-4f2a')).toBe(html);
+    // The REST route is slug-scoped; the signed render route is not.
+    const otherSlug = inlineExportAssets(html, assets, 'another-slug');
+    expect(otherSlug).toContain('<img src="/api/v1/artifacts/quiet-harbor-4f2a/assets/asset-1">');
+    expect(otherSlug).toContain(`<img src="${dataUri}">`);
+    expect(otherSlug.match(/data:image\/png/g)).toHaveLength(5);
+  });
+
+  it('exportHtml renders a sanitized snapshot with inlined assets, or the source document when there is none', () => {
+    const snapshot =
+      '<html><head><title>App</title><style>body{background:#0f172a}</style></head><body><img src="/assets/asset-1/tok" onerror="x()"><script>boot()</script><iframe src="/x"></iframe></body></html>';
+    const html = exportHtml(
+      artifact({
+        type: 'application/vnd.curio.react',
+        content: 'export default function App() {}',
+        rendered_html: snapshot,
+        assets: { 'asset-1': png },
+      }),
+    );
+    expect(html).toContain('<meta charset="utf-8">');
+    expect(html).not.toContain('<script');
+    expect(html).not.toContain('<iframe');
+    expect(html).not.toContain('onerror');
+    expect(html).not.toContain('export default function App');
+    expect(html).toContain(`src="${dataUri}"`);
+    expect(html).toContain('body{background:#0f172a}');
+
+    // A whitespace-only snapshot is ignored and the source fallback is used.
+    const fallback = exportHtml(
+      artifact({
+        type: 'application/vnd.curio.react',
+        content: 'export default function App() {}',
+        rendered_html: ' \n ',
+        assets: { 'asset-1': png },
+      }),
+    );
+    expect(fallback).toContain('export default function App');
+    expect(fallback).not.toContain(dataUri);
+
+    // Markdown keeps its print stylesheet, but uploaded clean images still render offline.
+    const markdown = exportHtml(
+      artifact({ content: '![logo](/api/v1/artifacts/quiet-harbor-4f2a/assets/asset-1)', assets: { 'asset-1': png } }),
+    );
+    expect(markdown).toContain('@page { size: A4; margin: 18mm 16mm; }');
+    expect(markdown).toContain(`src="${dataUri}"`);
+  });
+});
+
+describe('PDF layout resolution', () => {
+  it('defaults visual artifacts to screen media on a continuous page and documents to A4 print', () => {
+    const snapshot = artifact({
+      type: 'application/vnd.curio.react',
+      rendered_html: '<html><body><p>App</p></body></html>',
+    });
+    expect(resolvePdfLayout(snapshot)).toEqual({
+      isVisual: true,
+      media: 'screen',
+      layout: 'continuous',
+      pageSize: 'A4',
+      landscape: false,
+    });
+    expect(resolvePdfLayout(artifact({ type: 'text/html', content: '<p>x</p>' }))).toMatchObject({
+      isVisual: true,
+      media: 'screen',
+      layout: 'continuous',
+    });
+    expect(resolvePdfLayout(artifact({ type: 'application/vnd.curio.react' }))).toMatchObject({
+      isVisual: true,
+      layout: 'continuous',
+    });
+    expect(resolvePdfLayout(artifact())).toEqual({
+      isVisual: false,
+      media: 'print',
+      layout: 'paginated',
+      pageSize: 'A4',
+      landscape: false,
+    });
+    expect(resolvePdfLayout(artifact({ type: 'application/vnd.curio.slides' }))).toMatchObject({
+      isVisual: false,
+      media: 'print',
+      layout: 'paginated',
+    });
+
+    expect(
+      resolvePdfLayout(snapshot, { layout: 'paginated', page_size: 'Letter', orientation: 'landscape', media: 'print' }),
+    ).toEqual({ isVisual: true, media: 'print', layout: 'paginated', pageSize: 'Letter', landscape: true });
+    expect(resolvePdfLayout(artifact(), { layout: 'continuous', page_size: 'Letter' })).toMatchObject({
+      media: 'print',
+      layout: 'continuous',
+      pageSize: 'Letter',
+    });
+    expect(resolvePdfLayout(snapshot, { layout: 'auto', media: 'auto' })).toMatchObject({
+      media: 'screen',
+      layout: 'continuous',
+    });
+  });
+
+  it('builds the fidelity stylesheet for each layout', () => {
+    const colors =
+      '*, *::before, *::after { -webkit-print-color-adjust: exact !important; print-color-adjust: exact !important; ' +
+      'animation-duration: 0s !important; animation-delay: 0s !important; transition-duration: 0s !important; }';
+    const continuous =
+      '@page { margin: 0; }\nhtml, body { height: auto !important; min-height: 0 !important; overflow: visible !important; }';
+    expect(
+      pdfFidelityCss({ isVisual: true, media: 'screen', layout: 'continuous', pageSize: 'A4', landscape: false }),
+    ).toBe(`${colors}\n${continuous}`);
+    expect(pdfFidelityCss({ isVisual: true, media: 'screen', layout: 'paginated', pageSize: 'Letter', landscape: true })).toBe(
+      [
+        colors,
+        '@page { size: Letter landscape; margin: 8mm; }',
+        'figure, table, pre, blockquote { break-inside: avoid; }',
+        'h1, h2, h3, h4 { break-after: avoid; }',
+      ].join('\n'),
+    );
+    // Documents on A4 print media get no fidelity overrides beyond their own stylesheet.
+    expect(pdfFidelityCss({ isVisual: false, media: 'print', layout: 'paginated', pageSize: 'A4', landscape: false })).toBe('');
+    // A document forced onto a continuous page or screen media still gets those rules.
+    expect(pdfFidelityCss({ isVisual: false, media: 'screen', layout: 'paginated', pageSize: 'A4', landscape: false })).toBe(colors);
+    expect(pdfFidelityCss({ isVisual: false, media: 'print', layout: 'continuous', pageSize: 'A4', landscape: false })).toBe(continuous);
+  });
+
+  it('keeps javaScriptEnabled: false, the no-network launch flags, and the route allow-list', async () => {
+    const { contextOptions, launchOptions, routeHandler } = await withFakeBrowser(fakePage(), () => convertPdf(artifact()));
+    expect(contextOptions).toMatchObject({ javaScriptEnabled: false, viewport: { width: 1280, height: 800 } });
+    expect(launchOptions?.args).toEqual(
+      expect.arrayContaining(['--host-resolver-rules=MAP * ~NOTFOUND', '--proxy-server=127.0.0.1:9']),
+    );
+    expect(routeHandler).toBeDefined();
+    for (const url of ['data:image/png;base64,iVBORw0KGgo=', 'about:blank', 'blob:https://curio.example/1234']) {
+      const route = fakeRoute(url);
+      await routeHandler?.(route);
+      expect(route.continue).toHaveBeenCalledTimes(1);
+      expect(route.abort).not.toHaveBeenCalled();
+    }
+    for (const url of [
+      'https://evil.invalid/x.css',
+      'http://127.0.0.1:3000/api/v1/artifacts/x',
+      'file:///etc/passwd',
+      'https://curio.example/assets/a/b',
+    ]) {
+      const route = fakeRoute(url);
+      await routeHandler?.(route);
+      expect(route.abort).toHaveBeenCalledTimes(1);
+      expect(route.continue).not.toHaveBeenCalled();
+    }
+  });
+
+  it('prints a visual snapshot with screen media on a continuous desktop-width page', async () => {
+    const page = fakePage();
+    const { result } = await withFakeBrowser(page, () => convertPdf(snapshotArtifact()));
+    expect(result.data.toString()).toBe('%PDF-1.4');
+    expect(page.mediaCalls).toEqual([{ media: 'screen' }]);
+    expect(page.pdfCalls).toEqual([
+      {
+        width: '1280px',
+        height: '800px',
+        printBackground: true,
+        margin: { top: '0px', right: '0px', bottom: '0px', left: '0px' },
+        preferCSSPageSize: false,
+      },
+    ]);
+    const html = page.setContentCalls[0] ?? '';
+    // The fidelity block closes <head> so its @page rules win over any document stylesheet.
+    expect(html).toMatch(/<style data-curio-pdf-fidelity>[^<]*<\/style><\/head>/);
+    expect(html.indexOf('<meta charset="utf-8">')).toBeLessThan(html.indexOf('data-curio-pdf-fidelity'));
+    expect(html).toContain('print-color-adjust: exact !important');
+    expect(html).toContain('@page { margin: 0; }');
+    expect(html).toContain(
+      'html, body { height: auto !important; min-height: 0 !important; overflow: visible !important; }',
+    );
+    expect(html).not.toContain('@page { size:');
+    expect(html).not.toContain('<script');
+  });
+
+  it('scales a paginated visual snapshot onto the requested paper size with 8mm margins', async () => {
+    const cases = [
+      [{ layout: 'continuous' as const }, { width: '1280px', height: '800px' }],
+      [{ layout: 'paginated' as const }, { format: 'A4', landscape: false, scale: 0.5828125 }],
+      [{ layout: 'paginated' as const, orientation: 'landscape' as const }, { format: 'A4', landscape: true, scale: 0.83984375 }],
+      [{ layout: 'paginated' as const, page_size: 'Letter' as const }, { format: 'Letter', landscape: false, scale: 0.6 }],
+      [
+        { layout: 'paginated' as const, page_size: 'Letter' as const, orientation: 'landscape' as const },
+        { format: 'Letter', landscape: true, scale: 0.7875 },
+      ],
+    ];
+    for (const [pdf, expected] of cases) {
+      const page = fakePage();
+      await withFakeBrowser(page, () => convertPdf(snapshotArtifact(), { pdf }));
+      expect(page.mediaCalls).toEqual([{ media: 'screen' }]);
+      if ('width' in expected) {
+        expect(page.pdfCalls).toEqual([
+          {
+            ...expected,
+            printBackground: true,
+            margin: { top: '0px', right: '0px', bottom: '0px', left: '0px' },
+            preferCSSPageSize: false,
+          },
+        ]);
+      } else {
+        expect(page.pdfCalls).toEqual([
+          { ...expected, printBackground: true, margin: { top: '8mm', right: '8mm', bottom: '8mm', left: '8mm' } },
+        ]);
+        expect(page.setContentCalls[0]).toContain(
+          `@page { size: ${expected.format} ${expected.landscape ? 'landscape' : 'portrait'}; margin: 8mm; }`,
+        );
+      }
+    }
+  });
+
+  it('keeps A4 print pagination for documents and honours explicit page size and orientation', async () => {
+    const page = fakePage();
+    const { result } = await withFakeBrowser(page, () =>
+      convertPdf(artifact(), { pdf: { media: 'auto', layout: 'auto', page_size: 'Letter', orientation: 'landscape' } }),
+    );
+    expect(result.data.toString()).toBe('%PDF-1.4');
+    expect(page.mediaCalls).toEqual([{ media: 'print' }]);
+    expect(page.pdfCalls).toEqual([{ format: 'Letter', landscape: true, printBackground: true }]);
+    // Documents get an empty fidelity block: their own PRINT_CSS keeps the A4 margins.
+    expect(page.setContentCalls[0]).toContain('<style data-curio-pdf-fidelity></style>');
+
+    const throughJob = fakePage();
+    await withFakeBrowser(throughJob, () =>
+      convert({
+        job_id: '00000000-0000-4000-8000-00000000000a',
+        format: 'pdf',
+        artifacts: [artifact()],
+        options: { pdf: { page_size: 'A4', orientation: 'portrait' } },
+      }),
+    );
+    expect(throughJob.pdfCalls).toEqual([{ format: 'A4', landscape: false, printBackground: true }]);
+  });
+});
+
+function snapshotArtifact(overrides: Partial<ExportArtifactPayload> = {}): ExportArtifactPayload {
+  return artifact({
+    type: 'application/vnd.curio.react',
+    content: 'export default function App() { return <p>source</p>; }',
+    rendered_html:
+      '<!doctype html><html><head><meta charset="utf-8"><style>body{background:linear-gradient(#0ea5e9,#a855f7)}</style></head><body><h1 class="accent">Snapshot</h1><script>run()</script></body></html>',
+    ...overrides,
+  });
 }
 
 describe('export worker error classification (PERF-1, PERF-2, REST-1)', () => {
