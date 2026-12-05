@@ -71,7 +71,7 @@ When a matching comment arrives:
 - It invokes your configured agent CLI (**pi**, **Claude Code**, **Codex**, **opencode**, or **ACP**) with recent thread context and per-artifact session memory.
 - You can cancel an in-flight run at any time by reacting to the triggering comment with **🚫**; the daemon aborts the runner cleanly (`abort` in Pi RPC, `session/cancel` in ACP, or process signal) and clears the live indicator.
 - The agent can read and patch the artifact directly via Curio MCP (`curio_get`, `curio_patch`, `curio_propose`) and reply in the comment thread via `curio_comment` — or simply output its answer and let the daemon post it as a threaded reply. Agent replies persist structured `comments.agent_name` attribution so the UI renders a clean `@<agent_name>` pill on every agent comment.
-- When finished, the daemon adds **✅** and removes **👀** (or adds **❌** if the run failed).
+- When finished, the daemon adds **✅** and removes **👀** (or adds **❌** if the run failed) and records a short run summary (duration, step count, status, and a sanitized failure reason) on the comment; see [Live Step Feed & Run Summaries](#live-step-feed--run-summaries).
 
 ---
 
@@ -125,7 +125,53 @@ When a matching comment arrives:
 | **👀** | Agent acknowledged the comment and is currently working on it. Signed-in viewers also see a live `@<handle> is thinking… · react 🚫 to cancel` indicator under the comment (auto-clears on completion or after 2 minutes). |
 | **🚫** | Human-initiated cancel. Reacting with **🚫** aborts the in-flight agent run (sending `abort` to Pi RPC, `session/cancel` to ACP, or terminating the CLI process) and publishes a `cancelled` progress event to clear the live indicator. |
 | **✅** | Agent finished and replied (or patched the artifact). **👀** is removed automatically. |
-| **❌** | Agent CLI exited with a non-zero status. Check daemon logs for details. |
+| **❌** | Agent CLI exited with a non-zero status or could not be started. The comment shows the recorded reason (exit code, signal, timeout, or the last failed tool); full diagnostics are in the daemon log. |
+
+### Live Step Feed & Run Summaries
+
+The standalone daemon (`scripts/curio-agent-daemon.mjs`) reports progress in two layers: an ephemeral step feed while the agent works, and a persisted summary once it finishes.
+
+#### Live step feed (`POST /api/v1/agents/progress`)
+
+With the `pi` runner the daemon starts `pi --mode json`, which writes one JSON event per line to stdout while the run proceeds. Each `tool_execution_start` event becomes one step and is forwarded as soon as it happens:
+
+```http
+POST /api/v1/agents/progress
+Authorization: Bearer curio_...
+Content-Type: application/json
+
+{"slug":"design-doc","comment_id":"<comment uuid>","handle":"pi-sec","phase":"working","detail":"bash: pnpm exec playwright test e2e/…"}
+```
+
+| Field | Meaning |
+|---|---|
+| `slug`, `comment_id` | The comment the agent is working on. The comment must address `handle` (same targeting rules as reply routing). |
+| `handle` | The daemon's `@<handle>`. |
+| `phase` | `thinking` (run started, a new turn, or an automatic retry), `working` (a tool call started), or a terminal `done`, `cancelled`, or `error`. |
+| `detail` | Optional, at most 160 characters. Only the tool name and one well-known argument (`command`, `path`, `file_path`, `pattern`, `query`, `url`, `prompt`) are surfaced; any other arguments are summarized as compact JSON. |
+
+Nothing from the feed is written to the database. The server relays each frame over the artifact's SSE channel as an `agent_progress` event, and signed-in viewers see `@pi-sec is thinking…` followed by the step list under the comment. The feed clears when a terminal phase arrives or after two minutes without updates. Frames are queued per comment, at most 25 steps wait on the network at once, and every request times out after 15 seconds, so a slow or unreachable Curio server never stalls the agent. Other runners publish only a `thinking` phase and the terminal frame.
+
+#### Run summary (`POST /api/v1/agents/run`)
+
+When the run ends, the daemon persists the outcome so the ✅/❌ reaction stays explainable after the live feed is gone:
+
+```http
+POST /api/v1/agents/run
+Authorization: Bearer curio_...
+Content-Type: application/json
+
+{"slug":"design-doc","comment_id":"<comment uuid>","handle":"pi-sec","status":"error","started_at":1733234400000,"ended_at":1733234463250,"duration_ms":63250,"step_count":7,"error":"Runner exited with code 1. Last failed tool: bash."}
+```
+
+| Field | Meaning |
+|---|---|
+| `status` | `done`, `error`, or `cancelled`. A run the agent aborted is recorded as `cancelled` even when the CLI exits with code 0. |
+| `started_at`, `ended_at`, `duration_ms` | Wall-clock timing in milliseconds; `ended_at` is never earlier than `started_at`. |
+| `step_count` | Number of tool calls the agent made, including retried attempts. |
+| `error` | Optional, at most 500 characters, present only for `error` runs. A short reason assembled from the exit code, signal, timeout, spawn failure code, or name of the last failed tool. Raw stderr and transcript text are never sent. |
+
+Both endpoints require the `curio:comment` scope on the agent's API token and comment access to the artifact. One summary is kept per comment and handle; the newest run replaces the previous one, and the comment thread shows it as `@pi-sec failed in 1m 03s · 7 steps` with the reason underneath.
 
 ---
 
