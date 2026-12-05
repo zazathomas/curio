@@ -417,6 +417,34 @@ input[type='checkbox']:disabled {
   outline-width: 3px;
 }
 
+/*
+ * Sticky bottom nav (Layout.tsx): its link list is an `overflow-x-auto` row, which also
+ * clips on the y axis (overflow-y computes to auto), so the global ring above would be cut
+ * off at the list edge. Horizontal links draw theirs inset instead, over the 2px border band
+ * (3px in high-contrast). This must stay unlayered: Tailwind utilities live in
+ * `@layer utilities`, which loses to the unlayered `*:focus-visible` rule regardless of
+ * specificity, so a `focus-visible:-outline-offset-2` class would have no effect.
+ */
+#primary-nav-list a:focus-visible {
+  outline-offset: -2px;
+}
+
+:root[data-theme='high-contrast'] #primary-nav-list a:focus-visible {
+  outline-offset: -3px;
+}
+
+/*
+ * The expanded bottom bar (1px hairline + 44px links + 2 x 4px list padding) docks over
+ * the bottom of the viewport on lg+, so a keyboard-focused target the browser scrolls into
+ * view would otherwise stop underneath it. Inset the viewport's scrollport by the bar plus
+ * the 4px outset focus ring; below `lg` there is no bar to clear.
+ */
+@media (min-width: 1024px) {
+  html {
+    scroll-padding-bottom: 4rem;
+  }
+}
+
 .skip-link {
   position: absolute;
   left: -999px;
@@ -786,7 +814,7 @@ code.language-mermaid {
  * Full-width error stage in the shell. When <main> hosts the stage directly, stretch
  * the layout flex chain so the dot-grid fills the remaining height below the header.
  * Pages that centre their own `mx-auto max-w-*` containers never match these
- * selectors, so their layout (and the sticky left rail) is untouched.
+ * selectors, so their layout (and the sticky bottom bar) is untouched.
  */
 [data-app-content]:has(> main > .curio-error-stage) {
   align-items: stretch;
