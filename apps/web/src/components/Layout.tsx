@@ -154,12 +154,13 @@ function writeNavCollapsed(collapsed: boolean): void {
 /** Collapsed state of the desktop index rail, persisted across page loads. */
 function useNavCollapsed(): [boolean, () => void] {
   const [collapsed, setCollapsed] = useState(readNavCollapsed);
-  const toggle = useCallback(() => {
-    setCollapsed((current) => {
-      writeNavCollapsed(!current);
-      return !current;
-    });
-  }, []);
+  // Persist in an effect, never inside the state updater: StrictMode double-invokes
+  // updaters, so a side effect there would write twice and could store the wrong value.
+  // The mount-time write merely echoes what `readNavCollapsed` just returned.
+  useEffect(() => {
+    writeNavCollapsed(collapsed);
+  }, [collapsed]);
+  const toggle = useCallback(() => setCollapsed((current) => !current), []);
   return [collapsed, toggle];
 }
 
@@ -501,7 +502,7 @@ export function Layout({
             </ul>
             {/* Collapse toggle (desktop only) sits below the links: shrinks the rail to bare
                 index markers, and expands it again from the same spot. */}
-            <div className="mt-1 flex justify-end data-collapsed:justify-center">
+            <div className="mt-1 flex justify-end group-data-collapsed:justify-center">
               <button
                 type="button"
                 data-testid="nav-collapse-toggle"

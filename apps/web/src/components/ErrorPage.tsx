@@ -33,6 +33,11 @@ export interface ErrorPageProps {
   authenticated?: boolean;
   detail?: string;
   onRetry?: () => void;
+  /**
+   * Whether a 403 explains the missing-vs-forbidden ambiguity (AC-8). On by default for
+   * artifact routes; turn it off where the 403 concerns a page or role, not an artifact.
+   */
+  showArtifactHint?: boolean;
 }
 
 const VARIANTS_BY_CATEGORY: Record<ErrorCategory, readonly ErrorVariant[]> = {
@@ -630,7 +635,13 @@ function ErrorIllustration({ id }: { id: ErrorVariantId }) {
   }
 }
 
-export function ErrorPage({ status, authenticated = false, detail, onRetry }: ErrorPageProps) {
+export function ErrorPage({
+  status,
+  authenticated = false,
+  detail,
+  onRetry,
+  showArtifactHint = true,
+}: ErrorPageProps) {
   const [selection, setSelection] = useState<{ status: ErrorCategory; variant: ErrorVariant }>(() => ({
     status,
     variant: pickNextErrorVariant(status),
@@ -701,7 +712,7 @@ export function ErrorPage({ status, authenticated = false, detail, onRetry }: Er
           {detail ? <p className="mt-3 font-mono text-xs text-[var(--color-faint)]">{detail}</p> : null}
           {/* AC-8: a missing artifact answers 403 exactly like a forbidden one, so the copy must
               cover both without implying the caller can tell them apart. */}
-          {status === 403 ? (
+          {status === 403 && showArtifactHint ? (
             <p className="mt-3 text-xs leading-relaxed text-[var(--color-faint)]" data-testid="error-403-hint">
               The link may be wrong, or the artifact may have been removed or not shared with you.
               Curio gives the same answer for both so private artifacts stay private.
