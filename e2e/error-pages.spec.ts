@@ -1,4 +1,4 @@
-import { expect, test, type BrowserContext, type Page } from '@playwright/test';
+import { expect, test, type BrowserContext, type Page, type Route } from '@playwright/test';
 import { signIn } from './helpers';
 
 /**
@@ -101,7 +101,7 @@ function expectNoHorizontalOverflow({ scrollWidth, clientWidth }: ViewportMetric
 interface WebScenario {
   label: string;
   /** Value expected in the stage's `data-error-status` attribute. */
-  status: '404' | '401' | '403' | '500';
+  status: '404' | '401' | '403' | '429' | '500';
   open: (page: Page, context: BrowserContext) => Promise<void>;
   /** Status-specific checks that run after the geometry assertions. */
   alsoExpect?: ((page: Page) => Promise<void>) | undefined;
@@ -143,6 +143,29 @@ const WEB_SCENARIOS: readonly WebScenario[] = [
     open: async (page, context) => {
       await signIn(context, 'error-layout-member@example.com');
       await page.goto('/admin');
+    },
+    alsoExpect: async (page) => {
+      // This 403 is about the operator role, not a missing artifact (AC-8): the artifact hint
+      // must stay off the page, and the copy names the fix instead of implying a bad link.
+      await expect(page.getByTestId('error-403-hint')).toHaveCount(0);
+      await expect(page.getByTestId('curio-error-page')).toContainText('OPERATOR_EMAILS');
+    },
+  },
+  {
+    label: '429 when the artifact fetch is rate limited',
+    status: '429',
+    open: async (page) => {
+      await page.route(/\/api\/v1\/artifacts\/error-429-layout-check(?:\?|$)/, (route) =>
+        route.fulfill({
+          status: 429,
+          contentType: 'application/json',
+          body: JSON.stringify({ error: 'rate_limited', message: 'Layout check rate limit.' }),
+        }),
+      );
+      await page.goto('/a/error-429-layout-check');
+    },
+    alsoExpect: async (page) => {
+      await expect(page.getByRole('button', { name: 'Try again' })).toBeVisible();
     },
   },
   {
@@ -245,19 +268,21 @@ test.describe('full-width error pages', () => {
     const matrix: Array<[status: string, path: string, variants: number]> = [
       ['404', '/no-such-route-label-check', 5],
       ['403', '/a/missing-forbidden-label-check', 4],
+      ['429', '/a/error-429-label-check', 2],
       ['500', '/a/error-500-layout-check', 3],
     ];
     const context = await browser.newContext();
     await signIn(context, 'label-check@example.com');
     const page = await context.newPage();
-    // The 500 scenario is a mocked artifact fetch (same as the scenario table above).
-    await page.route(/\/api\/v1\/artifacts\/error-500-layout-check(?:\?|$)/, (route) =>
+    // The 429 and 500 scenarios are mocked artifact fetches (same as the scenario table above).
+    const serviceError = (status: number, error: string, message: string) => async (route: Route) =>
       route.fulfill({
-        status: 500,
+        status,
         contentType: 'application/json',
-        body: JSON.stringify({ error: 'internal_error', message: 'Layout check failure.' }),
-      }),
-    );
+        body: JSON.stringify({ error, message }),
+      });
+    await page.route(/\/api\/v1\/artifacts\/error-500-layout-check(?:\?|$)/, serviceError(500, 'internal_error', 'Layout check failure.'));
+    await page.route(/\/api\/v1\/artifacts\/error-429-label-check(?:\?|$)/, serviceError(429, 'rate_limited', 'Layout check rate limit.'));
     for (const [status, path, variants] of matrix) {
       for (let index = 0; index < variants; index += 1) {
         await page.addInitScript(([key, value]) => localStorage.setItem(key, String(value)), [`curio:error-variant:${status}`, index]);
@@ -266,19 +291,25 @@ test.describe('full-width error pages', () => {
           await page.goto(path);
           const stage = page.getByTestId('curio-error-page');
           await expect(stage).toHaveAttribute('data-error-status', status, { timeout: 8000 });
-          const spills = await page.evaluate(() => {
+          const { spills, labels } = await page.evaluate(() => {
             const svg = document.querySelector('[data-testid="curio-error-page"] svg[viewBox="0 0 280 150"]');
             const box = svg?.parentElement?.getBoundingClientRect();
-            const found: string[] = [];
+            const spills: string[] = [];
+            const labels: string[] = [];
             svg?.querySelectorAll('text').forEach((label) => {
+              labels.push(label.textContent ?? '');
               const rect = label.getBoundingClientRect();
               if (box && (rect.right > box.right + 1 || rect.left < box.left - 1)) {
-                found.push(`${label.textContent} [${Math.round(rect.left)},${Math.round(rect.right)}] vs box ${Math.round(box.left)},${Math.round(box.right)}`);
+                spills.push(`${label.textContent} [${Math.round(rect.left)},${Math.round(rect.right)}] vs box ${Math.round(box.left)},${Math.round(box.right)}`);
               }
             });
-            return found;
+            return { spills, labels };
           });
-          expect(spills, `${status} variant ${index} @ ${width}px`).toEqual([]);
+          const at = `${status} variant ${index} @ ${width}px`;
+          expect(spills, at).toEqual([]);
+          // The rate-limit caption is the label most at risk of running past the right edge on a
+          // 320px viewport; make sure it was actually among the labels that were measured.
+          if (status === '429' && index === 0) expect(labels, at).toContain('429 · WAIT');
           expectNoHorizontalOverflow(await measureRects(page, WEB_SELECTORS));
         }
       }

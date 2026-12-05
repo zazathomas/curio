@@ -269,31 +269,57 @@ test.describe('Task board artifact (application/vnd.curio.board+json)', () => {
     await page.goto(`/a/${board.slug}`);
     await expect(page.getByTestId('board-kanban-view')).toBeVisible();
     await expect(page).not.toHaveURL(/card=/);
+    const drawer = page.getByTestId('board-card-drawer');
+    const title = page.getByTestId('board-card-title-button');
 
     // Opening a card writes ?card=<id> to the address bar (pushed, so Back closes it).
-    await page.getByTestId('board-card-card-ui').click();
-    await expect(page.getByTestId('board-card-drawer')).toBeVisible();
-    await expect(page).toHaveURL(new RegExp(`/a/${board.slug}\\?card=card-ui$`));
+    await page.getByTestId('board-card-card-epic').click();
+    await expect(drawer).toBeVisible();
+    await expect(title).toHaveText('Security Hardening Q3');
+    await expect(page).toHaveURL(new RegExp(`/a/${board.slug}\\?card=card-epic$`));
 
     // Refresh keeps the same card open instead of resetting the view.
     await page.reload();
-    await expect(page.getByTestId('board-card-drawer')).toBeVisible();
-    await expect(page.getByTestId('board-card-drawer')).toContainText('Polish mobile nav');
+    await expect(drawer).toBeVisible();
+    await expect(title).toHaveText('Security Hardening Q3');
+    await expect(page).toHaveURL(new RegExp(`/a/${board.slug}\\?card=card-epic$`));
 
-    // Navigating to another card from inside the drawer updates the URL too.
+    // The copy button puts the card's own URL on the clipboard.
     await page.getByTestId('board-card-copy-link').click();
     await expect(page.getByTestId('board-card-copy-link')).toHaveAttribute('aria-label', 'Link copied');
+    expect(await page.evaluate(() => navigator.clipboard.readText())).toBe(
+      `${APP_ORIGIN}/a/${board.slug}?card=card-epic`,
+    );
 
-    // Back closes the drawer (history), and closing clears the parameter.
+    // Moving to another card from inside the drawer pushes a second history entry: the URL and
+    // the drawer contents both switch to card B.
+    await page.getByTestId('board-child-item-card-sec').click();
+    await expect(page).toHaveURL(new RegExp(`/a/${board.slug}\\?card=card-sec$`));
+    await expect(title).toHaveText('Audit render CSP');
+
+    // Back returns to card A (its drawer reopens from the URL alone), and Back again leaves the
+    // artifact with no card selected, which closes the drawer. Forward re-enters card A.
     await page.goBack();
-    await expect(page.getByTestId('board-card-drawer')).toHaveCount(0);
+    await expect(page).toHaveURL(new RegExp(`/a/${board.slug}\\?card=card-epic$`));
+    await expect(drawer).toBeVisible();
+    await expect(title).toHaveText('Security Hardening Q3');
+    await page.goBack();
+    await expect(page).toHaveURL(new RegExp(`/a/${board.slug}$`));
+    await expect(drawer).toHaveCount(0);
+    await page.goForward();
+    await expect(page).toHaveURL(new RegExp(`/a/${board.slug}\\?card=card-epic$`));
+    await expect(title).toHaveText('Security Hardening Q3');
+
+    // Closing clears the parameter in place of the current entry.
+    await page.getByRole('button', { name: 'Close card' }).click();
+    await expect(drawer).toHaveCount(0);
     await expect(page).not.toHaveURL(/card=/);
 
     // A pasted link opens the card directly; an unknown id closes gracefully with no param left.
     await page.goto(`/a/${board.slug}?card=card-sec`);
-    await expect(page.getByTestId('board-card-drawer')).toContainText('Audit render CSP');
+    await expect(drawer).toContainText('Audit render CSP');
     await page.getByRole('button', { name: 'Close card' }).click();
-    await expect(page.getByTestId('board-card-drawer')).toHaveCount(0);
+    await expect(drawer).toHaveCount(0);
     await expect(page).not.toHaveURL(/card=/);
 
     await page.goto(`/a/${board.slug}?card=does-not-exist`);

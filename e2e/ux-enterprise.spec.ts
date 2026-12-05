@@ -182,11 +182,28 @@ test.describe('responsive shell (UI-UX U2)', () => {
     const nav = page.getByRole('navigation', { name: 'Primary' });
     const toggle = nav.getByRole('button', { name: 'Collapse navigation' });
 
-    // Expanded by default: full-width rail with visible labels.
+    // Expanded by default: full-width rail with visible labels, toggle flush with its right edge.
     await expect(toggle).toHaveAttribute('aria-expanded', 'true');
     const expandedWidth = (await nav.boundingBox())?.width ?? 0;
     expect(expandedWidth).toBeGreaterThanOrEqual(200);
     await expect(nav.getByRole('link', { name: 'Settings' })).toBeVisible();
+    /** Horizontal distance between the toggle's centre and the rail's centre. */
+    const centreOffset = async (): Promise<number> => {
+      const [navBox, toggleBox] = await Promise.all([
+        nav.boundingBox(),
+        nav.getByTestId('nav-collapse-toggle').boundingBox(),
+      ]);
+      if (!navBox || !toggleBox) return Number.POSITIVE_INFINITY;
+      return Math.abs(toggleBox.x + toggleBox.width / 2 - (navBox.x + navBox.width / 2));
+    };
+    /** Horizontal distance between the toggle's right edge and the rail's right edge. */
+    const rightEdgeOffset = async (): Promise<number> => {
+      // `boundingBox()` exposes x/y/width/height only; the right edge is derived.
+      const [navBox, toggleBox] = await Promise.all([nav.boundingBox(), toggle.boundingBox()]);
+      if (!navBox || !toggleBox) return Number.POSITIVE_INFINITY;
+      return Math.abs(navBox.x + navBox.width - (toggleBox.x + toggleBox.width));
+    };
+    await expect.poll(rightEdgeOffset).toBeLessThanOrEqual(1);
 
     // Collapsed: narrower rail, labels leave the layout but keep their accessible names.
     await toggle.click();
@@ -201,6 +218,11 @@ test.describe('responsive shell (UI-UX U2)', () => {
     await expect(nav.getByRole('link', { name: 'Settings' })).toBeVisible();
     await expect(nav.getByRole('link', { name: 'Settings' })).toHaveAttribute('aria-current', 'page');
     await expectNoHorizontalOverflow(page);
+    // In the collapsed rail the toggle is centred under the index markers: a dead
+    // `data-collapsed:` variant on the inner wrapper used to leave it flush right.
+    await expect
+      .poll(centreOffset, { message: 'collapsed toggle should be centred in the rail' })
+      .toBeLessThanOrEqual(1);
     // The toggle lives at the bottom of the rail in both states (below the last link).
     const lastLink = nav.getByRole('link').last();
     const toggleBelowLastLink = async (): Promise<void> => {
@@ -213,11 +235,15 @@ test.describe('responsive shell (UI-UX U2)', () => {
     // The choice persists across reloads and toggling back restores the full rail.
     await page.reload();
     await expect(nav).toHaveAttribute('data-collapsed', 'true');
+    await expect
+      .poll(centreOffset, { message: 'collapsed toggle should stay centred after reload' })
+      .toBeLessThanOrEqual(1);
     await nav.getByRole('button', { name: 'Expand navigation' }).click();
     await expect(nav).not.toHaveAttribute('data-collapsed', 'true');
     await expect
       .poll(async () => ((await nav.boundingBox())?.width ?? 0))
       .toBe(expandedWidth);
+    await expect.poll(rightEdgeOffset).toBeLessThanOrEqual(1);
     await toggleBelowLastLink();
   });
 
@@ -228,7 +254,22 @@ test.describe('responsive shell (UI-UX U2)', () => {
     await page.goto('/settings');
     await expect(page.getByRole('navigation', { name: 'Primary' })).toHaveCount(0);
     await expect(page.getByRole('button', { name: 'Open navigation menu' })).toHaveCount(0);
-    await expect(page.getByRole('link', { name: 'Sign in' })).toBeVisible();
+    // Two "Sign in" links live on this page: the header action, and the 401 ErrorPage CTA once
+    // the lazy SettingsPage chunk lands. Scope to the header so the assertion cannot hit a
+    // strict-mode collision when the CTA appears between retries.
+    const headerSignIn = page.locator('header').getByRole('link', { name: 'Sign in' });
+    await expect(headerSignIn).toBeVisible();
+    await expect(headerSignIn).toHaveAttribute('href', '/auth/signin');
+    await expect(page.getByTestId('curio-error-page')).toHaveAttribute('data-error-status', '401');
+    await expect(page.getByTestId('curio-error-page').getByRole('link', { name: 'Sign in' })).toBeVisible();
+
+    // An unknown route stays gated too: the 404 page renders with no rail, no hamburger, and
+    // only the header Sign in action to move forward.
+    await page.goto('/no-such-page-signed-out');
+    await expect(page.getByTestId('curio-error-page')).toHaveAttribute('data-error-status', '404');
+    await expect(page.getByRole('navigation', { name: 'Primary' })).toHaveCount(0);
+    await expect(page.getByRole('button', { name: 'Open navigation menu' })).toHaveCount(0);
+    await expect(headerSignIn).toBeVisible();
 
     // Mobile, fresh context: the hamburger is gated too (no dead-end drawer).
     const mobile = await browser.newContext({ viewport: MOBILE_VIEWPORT });
@@ -819,16 +860,28 @@ test.describe('themes + operator console (UI-UX U6)', () => {
     await expect(list).toContainText(/scim_[A-Za-z0-9_-]{7}…/);
     await expect(list).not.toContainText(/scim_[A-Za-z0-9_-]{20,}/);
 
-    // Revoke is a two-step confirmation; the row disappears once confirmed.
-    const first = list.getByTestId('scim-token-row').first();
+    // Revoke is a two-step inline confirmation: focus lands on Confirm, and Cancel keeps the
+    // credential without touching the server.
+    const rows = list.getByTestId('scim-token-row');
+    const first = rows.first();
+    await first.getByTestId('scim-token-revoke').click();
+    await expect(first).toContainText('Revoke this token?');
+    await expect(first.getByTestId('scim-token-revoke-confirm')).toBeFocused();
+    await first.getByRole('button', { name: 'Cancel' }).click();
+    await expect(first).not.toContainText('Revoke this token?');
+    await expect(first.getByTestId('scim-token-revoke')).toBeVisible();
+    await expect(rows).toHaveCount(2);
+    await expect(page.getByText(/Revoked SCIM token/)).toHaveCount(0);
+
+    // Confirmed, the row disappears and the outcome is announced.
     await first.getByTestId('scim-token-revoke').click();
     await first.getByTestId('scim-token-revoke-confirm').click();
-    await expect(list.getByTestId('scim-token-row')).toHaveCount(1);
+    await expect(rows).toHaveCount(1);
     await expect(page.getByText(/Revoked SCIM token/)).toBeVisible();
 
     // Survives a reload (server-side filter, not just client state).
     await page.reload();
-    await expect(list.getByTestId('scim-token-row')).toHaveCount(1);
+    await expect(rows).toHaveCount(1);
   });
 
   test('operator console: KPI strip, audit chips, expandable details, branding', async ({ page }) => {
