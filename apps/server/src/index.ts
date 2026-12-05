@@ -254,7 +254,16 @@ export async function createApp(options: CreateAppOptions): Promise<CurioApp> {
   const assets = new AssetService({ repo, policy, config, logger, assetStore });
   // AUTH-3: OAuth/CLI logins send the same new-session security alert as browser sessions.
   const oauth = new OAuthService({ repo, config, logger, email });
-  const exports = new ExportService({ repo, policy, config, logger, artifacts });
+  const exports = new ExportService({
+    repo,
+    policy,
+    config,
+    logger,
+    artifacts,
+    assetStore,
+    // Read per export so VENDOR_DIR changes apply without a restart in tests.
+    vendorDir: () => process.env.VENDOR_DIR ?? vendorDir,
+  });
   const confirmations = new ConfirmationService({
     repo,
     policy,

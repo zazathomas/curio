@@ -9,12 +9,17 @@
 import { spawn } from 'node:child_process';
 import { mkdir, readdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import {
   EXPORT_MIME_TYPES,
+  MIME,
+  pdfExportOptionsSchema,
   type ExportArtifactPayload,
+  type ExportAssetPayload,
   type ExportFormat,
   type ExportJob,
   type ExportResultMessage,
+  type PdfExportOptions,
 } from '@curio/shared';
 import type { AppConfig } from '../config.js';
 import type { Actor } from '../context.js';
@@ -22,14 +27,18 @@ import type { ArtifactVersion } from '../db/types.js';
 import type { Repo } from '../db/repo.js';
 import type { Logger } from '../logger.js';
 import { recordAudit } from './audit.js';
+import type { AssetStore } from './assetStore.js';
 import { uuid } from './crypto.js';
 import { ServiceError, invalidRequest, payloadTooLarge } from './errors.js';
 import type { PolicyService } from './policy.js';
 import { assertCan, loadVersion, resolveAccess } from './sharing.js';
 import type { ArtifactService } from './artifacts.js';
+import { buildStandaloneHtml, sanitizeRenderedHtmlSnapshot } from './standaloneHtml.js';
 
 export const MAX_BULK_ARTIFACTS = 200;
 export const MAX_BULK_RAW_BYTES = 64 * 1024 * 1024;
+/** Total bytes of clean uploaded assets inlined into one export; larger blobs are skipped, never fatal. */
+export const MAX_EXPORT_ASSET_BYTES = 16 * 1024 * 1024;
 const MAX_STDIO_BYTES = 512 * 1024 * 1024;
 const MAX_STDERR_LOG_CHARS = 1_000;
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -149,6 +158,19 @@ export interface ExportServiceDeps {
   config: AppConfig;
   logger: Logger;
   artifacts: ArtifactService;
+  /** Blob backend for the clean uploaded assets inlined into exports (defaults to `ASSETS_DIR`). */
+  assetStore?: AssetStore;
+  /** Vendor bundle directory for standalone HTML exports; resolved per export so tests can swap it. */
+  vendorDir?: () => string;
+}
+
+export interface ExportArtifactOptions {
+  format: ExportFormat;
+  version?: number | undefined;
+  /** Visual-fidelity layout options forwarded to the worker for `pdf`. */
+  pdf?: PdfExportOptions | undefined;
+  /** Script-stripped DOM snapshot from the web viewer, required for headless React PDF/PNG exports. */
+  renderedHtml?: string | undefined;
 }
 
 export interface ExportOutput {
@@ -171,11 +193,92 @@ function payloadFor(version: ArtifactVersion, slug: string): ExportArtifactPaylo
   };
 }
 
+/** Default vendor bundle directory (`apps/server/vendor`, or `VENDOR_DIR` in container images). */
+function defaultVendorDir(): string {
+  return process.env.VENDOR_DIR ?? fileURLToPath(new URL('../../vendor', import.meta.url));
+}
+
+/** The service boundary re-validates layout options so REST and MCP cannot drift (AI-8). */
+function parsePdfOptions(value: PdfExportOptions | undefined): PdfExportOptions | undefined {
+  if (value === undefined) return undefined;
+  const parsed = pdfExportOptionsSchema.safeParse(value);
+  if (!parsed.success) {
+    throw invalidRequest(
+      'Invalid pdf export options. Allowed: layout (auto, continuous, paginated), page_size (A4, Letter), orientation (portrait, landscape), media (auto, screen, print).',
+      { issues: parsed.error.issues.map((issue) => ({ path: issue.path.join('.'), message: issue.message })) },
+    );
+  }
+  return parsed.data;
+}
+
 export class ExportService {
-  constructor(private readonly deps: ExportServiceDeps) {}
+  private readonly assetStore: AssetStore | undefined;
+
+  constructor(private readonly deps: ExportServiceDeps) {
+    this.assetStore = deps.assetStore;
+  }
 
   private get config(): AppConfig {
     return this.deps.config;
+  }
+
+  private vendorDir(): string {
+    return this.deps.vendorDir?.() ?? defaultVendorDir();
+  }
+
+  /**
+   * Uploaded assets that may leave the server with an export (CM-7): only rows whose scan
+   * state is `clean`, keyed by asset id. Missing or oversized blobs are skipped so one bad
+   * asset never fails an export; non-clean assets are never read from the store at all.
+   */
+  async loadCleanAssets(artifactId: string): Promise<Record<string, ExportAssetPayload>> {
+    const assets: Record<string, ExportAssetPayload> = {};
+    if (!this.assetStore) return assets;
+    let total = 0;
+    for (const asset of await this.deps.repo.listAssets(artifactId)) {
+      if (asset.scanState !== 'clean') continue;
+      if (asset.bytes > MAX_EXPORT_ASSET_BYTES) continue;
+      try {
+        const bytes = await this.assetStore.get(asset.sha256);
+        if (total + bytes.byteLength > MAX_EXPORT_ASSET_BYTES) continue;
+        total += bytes.byteLength;
+        assets[asset.id] = { mime: asset.mime, data_base64: Buffer.from(bytes).toString('base64') };
+      } catch {
+        this.deps.logger.warn('export.asset_skipped', { asset_id: asset.id, reason: 'unreadable' });
+      }
+    }
+    return assets;
+  }
+
+  /** One `artifact.exported` audit row per download, naming the format, size and snapshot use. */
+  private async recordExport(
+    access: Awaited<ReturnType<typeof resolveAccess>>,
+    actor: Actor,
+    slug: string,
+    version: number,
+    format: ExportFormat,
+    bytes: number,
+    extra: Record<string, unknown>,
+  ): Promise<void> {
+    await recordAudit(this.deps.repo, {
+      ts: Date.now(),
+      actorType: access.anonymous ? 'anonymous' : actor.via === 'agent' ? 'agent' : 'human',
+      actorId: actor.userId,
+      action: 'artifact.exported',
+      artifactId: access.artifact.id,
+      ip: actor.ip,
+      userAgent: actor.userAgent,
+      sessionId: actor.sessionId,
+      details: {
+        slug,
+        format,
+        version,
+        bytes,
+        public_link: access.viaPublicLink,
+        client: actor.clientName,
+        ...extra,
+      },
+    });
   }
 
   /** Where the worker entry lives (workspace source in dev, deployed dist in containers). */
@@ -405,12 +508,8 @@ export class ExportService {
     return { filename: result.filename, mime: result.mime, data };
   }
 
-  /** Authorize and export one artifact version (EX-3). */
-  async exportArtifact(
-    actor: Actor,
-    slug: string,
-    options: { format: ExportFormat; version?: number | undefined },
-  ): Promise<ExportOutput> {
+  /** Authorize and export one artifact version (EX-2, EX-3). */
+  async exportArtifact(actor: Actor, slug: string, options: ExportArtifactOptions): Promise<ExportOutput> {
     const policy = await this.deps.policy.get();
     const access = await resolveAccess(this.deps.repo, actor, slug, { policy });
 
@@ -456,6 +555,29 @@ export class ExportService {
         ? access.artifact.currentVersion
         : (options.version ?? access.artifact.currentVersion);
     const version = await loadVersion(this.deps.repo, access.artifact, versionNumber);
+
+    if (options.format === 'html') {
+      // Built on the server from the stored version: no worker, no JS execution, same gates.
+      const body = await buildStandaloneHtml(version, slug, {
+        vendorDir: this.vendorDir(),
+        assets: await this.loadCleanAssets(access.artifact.id),
+      });
+      if (body.byteLength > policy.MAX_DOWNLOAD_BYTES) {
+        throw payloadTooLarge(
+          `Export is ${body.byteLength} bytes, exceeding the configured limit of ${policy.MAX_DOWNLOAD_BYTES} bytes (MAX_DOWNLOAD_BYTES).`,
+          { limit: policy.MAX_DOWNLOAD_BYTES, observed: body.byteLength },
+        );
+      }
+      await this.recordExport(access, actor, slug, versionNumber, 'html', body.byteLength, {});
+      return {
+        filename: `${slug}-v${versionNumber}.html`,
+        contentType: EXPORT_MIME_TYPES.html,
+        body,
+        format: 'html',
+        version: versionNumber,
+      };
+    }
+
     const supported: ExportFormat[] = [
       'pdf',
       'docx',
@@ -467,11 +589,28 @@ export class ExportService {
     if (!supported.includes(options.format)) {
       throw invalidRequest(`Export format "${options.format}" is not supported for this artifact.`);
     }
+    const pdf = parsePdfOptions(options.pdf);
+    const visual = options.format === 'pdf' || options.format === 'png';
+    // Only pdf/png render markup, so a snapshot is ignored (rather than rejected) for the rest.
+    const snapshot = visual && options.renderedHtml?.trim() ? sanitizeRenderedHtmlSnapshot(options.renderedHtml) : undefined;
+    if (visual && version.type === MIME.REACT && !snapshot) {
+      throw invalidRequest(
+        'Direct server-side PDF/PNG export is not available for React artifacts because the export worker runs with JavaScript disabled for security. Use format "html" for a self-contained offline HTML export, or export PDF/PNG from the Curio web viewer.',
+        { format: options.format, type: version.type, alternatives: ['html'] },
+      );
+    }
 
     const job: ExportJob = {
       job_id: uuid(),
-      format: options.format as Exclude<ExportFormat, 'raw'>,
-      artifacts: [payloadFor(version, slug)],
+      format: options.format as Exclude<ExportFormat, 'raw' | 'html'>,
+      artifacts: [
+        {
+          ...payloadFor(version, slug),
+          ...(snapshot ? { rendered_html: snapshot } : {}),
+          ...(visual ? { assets: await this.loadCleanAssets(access.artifact.id) } : {}),
+        },
+      ],
+      ...(pdf ? { options: { pdf } } : {}),
     };
     const result = await this.runWorker(job);
     if (result.data.byteLength > policy.MAX_DOWNLOAD_BYTES) {
@@ -480,23 +619,10 @@ export class ExportService {
         { limit: policy.MAX_DOWNLOAD_BYTES, observed: result.data.byteLength },
       );
     }
-    await recordAudit(this.deps.repo, {
-      ts: Date.now(),
-      actorType: access.anonymous ? 'anonymous' : actor.via === 'agent' ? 'agent' : 'human',
-      actorId: actor.userId,
-      action: 'artifact.exported',
-      artifactId: access.artifact.id,
-      ip: actor.ip,
-      userAgent: actor.userAgent,
-      sessionId: actor.sessionId,
-      details: {
-        slug,
-        format: options.format,
-        version: versionNumber,
-        bytes: result.data.byteLength,
-        public_link: access.viaPublicLink,
-        client: actor.clientName,
-      },
+    await this.recordExport(access, actor, slug, versionNumber, options.format, result.data.byteLength, {
+      snapshot: Boolean(snapshot),
+      assets: job.artifacts[0]?.assets ? Object.keys(job.artifacts[0].assets).length : 0,
+      ...(pdf ? { pdf } : {}),
     });
     return {
       filename: result.filename,
