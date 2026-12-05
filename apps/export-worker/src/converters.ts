@@ -25,8 +25,13 @@ import {
   safeExportPath,
   splitSlides,
   type ExportArtifactPayload,
+  type ExportAssetPayload,
   type ExportJob,
   type ExportResultMessage,
+  type PdfExportOptions,
+  type PdfLayout,
+  type PdfMediaMode,
+  type PdfPageSize,
 } from '@curio/shared';
 
 export interface ConversionOutput {
@@ -288,16 +293,158 @@ function inlineBundleCss(html: string, files: Record<string, string> | null): st
 function renderHtmlArtifact(artifact: ExportArtifactPayload): string {
   const raw = inlineBundleCss(pickHtmlEntry(artifact), artifact.files);
   if (/^\s*(?:<!doctype\s+html|<html[\s>])/i.test(raw) || /<html[\s>]/i.test(raw)) {
-    if (/<head[\s>]/i.test(raw) && !/<meta[^>]+charset/i.test(raw)) {
-      return raw.replace(/<head([^>]*)>/i, '<head$1><meta charset="utf-8">');
-    }
-    return raw;
+    return ensureCharsetMeta(raw);
   }
   return `<!doctype html><html><head><meta charset="utf-8"><title>${escapeHtml(artifact.title)}</title><style>${PRINT_CSS}</style></head><body>${raw}</body></html>`;
 }
 
+/** Put head-only markup (a `<meta>` or `<style>`) inside `<head>`, creating one when missing. */
+function insertInHead(html: string, snippet: string, position: 'start' | 'end' = 'start'): string {
+  if (position === 'end' && /<\/head\s*>/i.test(html)) return html.replace(/<\/head\s*>/i, `${snippet}</head>`);
+  if (/<head[^>]*>/i.test(html)) return html.replace(/<head[^>]*>/i, (tag) => `${tag}${snippet}`);
+  if (/<html[^>]*>/i.test(html)) return html.replace(/<html[^>]*>/i, (tag) => `${tag}<head>${snippet}</head>`);
+  return `${snippet}${html}`;
+}
+
+/** Chromium must decode the document as UTF-8 even when the snapshot carries no charset declaration. */
+function ensureCharsetMeta(html: string): string {
+  return /<meta[^>]+charset/i.test(html) ? html : insertInHead(html, '<meta charset="utf-8">');
+}
+
+/** Elements dropped with their children: each can execute script or load a nested document. */
+const EXECUTABLE_ELEMENTS = new Set(['script', 'iframe', 'object']);
+
+/**
+ * Defense in depth for `javaScriptEnabled: false`: remove `<script>`, `<iframe>`, `<object>`,
+ * `<embed>`, `<meta http-equiv="refresh">` and inline `on*` handlers from a rendered snapshot.
+ * Comments, doctypes and text pass through untouched, and so does any tag without an `on*`
+ * attribute (its original bytes are preserved).
+ */
+export function stripExecutableMarkup(html: string): string {
+  const output: string[] = [];
+  let index = 0;
+  let skipDepth = 0;
+  let skipName: string | null = null;
+  while (index < html.length) {
+    const open = html.indexOf('<', index);
+    if (open === -1) {
+      if (skipDepth === 0) output.push(html.slice(index));
+      break;
+    }
+    if (open > index && skipDepth === 0) output.push(html.slice(index, open));
+    // A script body is raw text, so `<!--` inside one hides nothing; elsewhere a comment may
+    // legitimately contain markup-looking text that must not be treated as tags.
+    const commentsAreMarkup = skipDepth === 0 || skipName !== 'script';
+    if (commentsAreMarkup && html.startsWith('<!--', open)) {
+      const close = html.indexOf('-->', open + 4);
+      if (skipDepth === 0) output.push(html.slice(open, close === -1 ? html.length : close + 3));
+      index = close === -1 ? html.length : close + 3;
+      continue;
+    }
+    if (commentsAreMarkup && (html[open + 1] === '!' || html[open + 1] === '?')) {
+      const close = html.indexOf('>', open);
+      if (skipDepth === 0) output.push(html.slice(open, close === -1 ? html.length : close + 1));
+      index = close === -1 ? html.length : close + 1;
+      continue;
+    }
+    const close = findTagEnd(html, open);
+    if (close === -1) {
+      if (skipDepth === 0) output.push(html.slice(open));
+      break;
+    }
+    const rawTag = html.slice(open, close + 1);
+    index = close + 1;
+    const match = rawTag.match(TAG_BODY_RE);
+    if (!match) {
+      if (skipDepth === 0) output.push(rawTag);
+      continue;
+    }
+    const closing = Boolean(match[1]);
+    const name = (match[2] ?? '').toLowerCase();
+    const attributes = parseAttributes(match[3] ?? '');
+    const selfClosing = Boolean(match[4]);
+
+    if (skipDepth > 0) {
+      if (name === skipName) {
+        if (closing) skipDepth -= 1;
+        else if (!selfClosing) skipDepth += 1;
+        if (skipDepth === 0) skipName = null;
+      }
+      continue;
+    }
+    if (EXECUTABLE_ELEMENTS.has(name)) {
+      if (!closing && !selfClosing) {
+        skipDepth = 1;
+        skipName = name;
+      }
+      continue;
+    }
+    if (name === 'embed') continue;
+    if (
+      name === 'meta' &&
+      attributes.some((attribute) => attribute.name === 'http-equiv' && attribute.value.trim().toLowerCase() === 'refresh')
+    ) {
+      continue;
+    }
+    const kept = attributes.filter((attribute) => !attribute.name.startsWith('on'));
+    if (kept.length === attributes.length) {
+      output.push(rawTag);
+    } else {
+      output.push(
+        `<${closing ? '/' : ''}${name}${kept.map((attribute) => ` ${attribute.raw}`).join('')}${selfClosing ? ' /' : ''}>`,
+      );
+    }
+  }
+  return output.join('');
+}
+
+const ASSET_MIME_RE = /^[\w.+-]+\/[\w.+-]+$/;
+const BASE64_RE = /^[A-Za-z0-9+/]+={0,2}$/;
+
+function escapeRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+/**
+ * Replace this artifact's clean uploaded assets with data URIs so exports render offline: the
+ * REST asset route (`/api/v1/artifacts/<slug>/assets/<id>`) and the signed render route
+ * (`/assets/<id>/<token>`), each with or without an origin, inside `src`/`href` attributes and
+ * CSS `url(...)`. References missing from `assets` (pending or infected uploads, other
+ * artifacts) are left alone and the no-network renderer blocks them.
+ */
+export function inlineExportAssets(
+  html: string,
+  assets: Record<string, ExportAssetPayload> | null | undefined,
+  slug: string,
+): string {
+  if (!assets) return html;
+  const assetUrl =
+    String.raw`(?:https?:\/\/[^/\s"'<>()#?]+)?(?:\/api\/v1\/artifacts\/${escapeRegExp(slug)}\/assets\/([^/\s"'<>&;()#?]+)|\/assets\/([^/\s"'<>&;()#?]+)\/([^/\s"'<>&;()#?]+))(?:[?#][^\s"'<>()]*)?`;
+  // Serialized DOM escapes quotes inside attributes as `&quot;`/`&#39;`, so accept those too.
+  const reference = new RegExp(
+    String.raw`(\b(?:src|href)\s*=\s*|\burl\(\s*)(["']|&(?:quot|#0?34|#0?39);)?(?:${assetUrl})`,
+    'gi',
+  );
+  return html.replace(reference, (full, lead: string, quote: string | undefined, restId: string, renderId: string) => {
+    const asset = assets[(restId ?? renderId ?? '').trim()];
+    if (!asset || !ASSET_MIME_RE.test(asset.mime) || !BASE64_RE.test(asset.data_base64)) return full;
+    const dataUri = `data:${asset.mime.toLowerCase()};base64,${asset.data_base64}`;
+    const quoteToken = quote ?? '';
+    if (/\(\s*$/.test(lead)) return `${lead}${quoteToken}${dataUri}`;
+    // An unquoted attribute value cannot carry the `=` of base64 padding, so quote the data URI.
+    return quoteToken ? `${lead}${quoteToken}${dataUri}` : `${lead}"${dataUri}"`;
+  });
+}
+
 /** Build the HTML document Chromium prints for `format: "pdf"` and screenshots for `format: "png"`. */
 export function exportHtml(artifact: ExportArtifactPayload): string {
+  const rendered = artifact.rendered_html;
+  const html = rendered?.trim() ? ensureCharsetMeta(stripExecutableMarkup(rendered)) : buildArtifactHtml(artifact);
+  return inlineExportAssets(html, artifact.assets, artifact.slug);
+}
+
+/** Source-derived HTML for artifacts without a rendered snapshot (Markdown, slides, HTML bundles, code). */
+function buildArtifactHtml(artifact: ExportArtifactPayload): string {
   if (artifact.type === 'text/html') return renderHtmlArtifact(artifact);
   if (artifact.type === 'text/markdown' || artifact.type === 'application/vnd.curio.slides') {
     const body =
@@ -320,9 +467,23 @@ export function exportHtml(artifact: ExportArtifactPayload): string {
   return `<!doctype html><html><head><meta charset="utf-8"><title>${escapeHtml(artifact.title)}</title><style>${PRINT_CSS}</style></head><body><h1>${escapeHtml(artifact.title)}</h1>${body}</body></html>`;
 }
 
+/**
+ * Give inlined images time to decode before the page is measured or captured: an `<img>` without
+ * intrinsic dimensions only takes its space once decoded, which would otherwise truncate a
+ * continuous PDF or a full-page PNG.
+ */
+async function settleImages(page: Page): Promise<void> {
+  await page.evaluate(async () => {
+    const pending = Array.from(document.images)
+      .filter((image) => !image.complete)
+      .map((image) => image.decode().catch(() => undefined));
+    await Promise.race([Promise.all(pending), new Promise((resolve) => setTimeout(resolve, 5_000))]);
+  });
+}
+
 async function renderWithChromium<T>(
   artifact: ExportArtifactPayload,
-  options: { timeoutMs?: number; signal?: AbortSignal; label: 'PDF' | 'PNG' },
+  options: { timeoutMs?: number; signal?: AbortSignal; label: 'PDF' | 'PNG'; headHtml?: string },
   renderPage: (page: Page) => Promise<T>,
 ): Promise<T> {
   const rawTimeout = options.timeoutMs ?? Number(process.env.EXPORT_WORKER_TIMEOUT_MS ?? 30_000);
@@ -367,10 +528,12 @@ async function renderWithChromium<T>(
         if (page) crashedPages.add(page);
       });
       page.setDefaultTimeout(timeoutMs);
-      await page.setContent(exportHtml(artifact), {
+      const html = exportHtml(artifact);
+      await page.setContent(options.headHtml ? insertInHead(html, options.headHtml, 'end') : html, {
         waitUntil: 'domcontentloaded',
         timeout: Math.min(timeoutMs, 10_000),
       });
+      await settleImages(page);
       return await renderPage(page);
     })().catch((error: unknown): never => {
       throw classifyRenderError(error, page, format);
@@ -407,15 +570,126 @@ async function renderWithChromium<T>(
   }
 }
 
-/** Markdown/HTML → PDF in headless Chromium with external requests aborted (EX-2). */
+/** Desktop viewport width the worker renders at; visual pages are scaled down from it. */
+const DESKTOP_WIDTH_PX = 1280;
+
+/** Continuous page bounds in CSS pixels: the viewport size up to the PDF 200-inch height cap. */
+const CONTINUOUS_MIN = { width: 1280, height: 800 } as const;
+const CONTINUOUS_MAX = { width: 1920, height: 14_400 } as const;
+
+/** Page width in CSS pixels for each paper size and orientation. */
+const PAGE_WIDTH_PX: Record<PdfPageSize, { portrait: number; landscape: number }> = {
+  A4: { portrait: 794, landscape: 1123 },
+  Letter: { portrait: 816, landscape: 1056 },
+};
+
+export interface PdfLayoutPlan {
+  /** React/HTML output (a rendered snapshot, or the HTML/React source fallback) that keeps its screen design. */
+  isVisual: boolean;
+  media: Exclude<PdfMediaMode, 'auto'>;
+  layout: Exclude<PdfLayout, 'auto'>;
+  pageSize: PdfPageSize;
+  landscape: boolean;
+}
+
+/**
+ * Resolve the effective layout. Explicit options win; otherwise visual artifacts get screen media
+ * on a continuous desktop-width page and documents (Markdown, slides, code) get A4 print pagination.
+ */
+export function resolvePdfLayout(artifact: ExportArtifactPayload, pdf?: PdfExportOptions): PdfLayoutPlan {
+  const isVisual =
+    Boolean(artifact.rendered_html?.trim()) ||
+    artifact.type === 'text/html' ||
+    artifact.type === 'application/vnd.curio.react';
+  return {
+    isVisual,
+    media: pdf?.media && pdf.media !== 'auto' ? pdf.media : isVisual ? 'screen' : 'print',
+    layout: pdf?.layout && pdf.layout !== 'auto' ? pdf.layout : isVisual ? 'continuous' : 'paginated',
+    pageSize: pdf?.page_size ?? 'A4',
+    landscape: pdf?.orientation === 'landscape',
+  };
+}
+
+/** CSS injected before printing: exact colours for visual output, then either one tall page or gentle page breaks. */
+export function pdfFidelityCss(plan: PdfLayoutPlan): string {
+  const rules: string[] = [];
+  if (plan.media === 'screen' || plan.isVisual) {
+    rules.push(
+      '*, *::before, *::after { -webkit-print-color-adjust: exact !important; print-color-adjust: exact !important; ' +
+        'animation-duration: 0s !important; animation-delay: 0s !important; transition-duration: 0s !important; }',
+    );
+  }
+  if (plan.layout === 'continuous') {
+    rules.push('@page { margin: 0; }');
+    rules.push('html, body { height: auto !important; min-height: 0 !important; overflow: visible !important; }');
+  } else if (plan.isVisual) {
+    rules.push(`@page { size: ${plan.pageSize} ${plan.landscape ? 'landscape' : 'portrait'}; margin: 8mm; }`);
+    rules.push('figure, table, pre, blockquote { break-inside: avoid; }');
+    rules.push('h1, h2, h3, h4 { break-after: avoid; }');
+  }
+  return rules.join('\n');
+}
+
+/** Laid-out document size in CSS pixels, clamped to the continuous page bounds. */
+async function measureDocument(page: Page): Promise<{ width: number; height: number }> {
+  // A mocked page may answer `evaluate` with nothing; the viewport size is then the best guess.
+  const measured = (await page.evaluate(() => {
+    const root = document.documentElement;
+    const body = document.body;
+    return {
+      width: Math.max(root?.scrollWidth ?? 0, root?.clientWidth ?? 0, body?.scrollWidth ?? 0),
+      height: Math.max(root?.scrollHeight ?? 0, root?.offsetHeight ?? 0, body?.scrollHeight ?? 0),
+    };
+  })) as { width: number; height: number } | undefined;
+  const rawWidth = measured?.width;
+  const rawHeight = measured?.height;
+  const width = typeof rawWidth === 'number' && Number.isFinite(rawWidth) ? Math.ceil(rawWidth) : CONTINUOUS_MIN.width;
+  const height = typeof rawHeight === 'number' && Number.isFinite(rawHeight) ? Math.ceil(rawHeight) : CONTINUOUS_MIN.height;
+  return {
+    width: Math.min(CONTINUOUS_MAX.width, Math.max(CONTINUOUS_MIN.width, width)),
+    height: Math.min(CONTINUOUS_MAX.height, Math.max(CONTINUOUS_MIN.height, height)),
+  };
+}
+
+/**
+ * Markdown, HTML or a rendered snapshot → PDF in headless Chromium with external requests
+ * aborted (EX-2). Visual output defaults to screen media on a continuous desktop-width page;
+ * `layout: "paginated"` scales it onto A4/Letter instead.
+ */
 export async function convertPdf(
   artifact: ExportArtifactPayload,
-  options: { timeoutMs?: number; signal?: AbortSignal } = {},
+  options: { timeoutMs?: number; signal?: AbortSignal; pdf?: PdfExportOptions } = {},
 ): Promise<ConversionOutput> {
-  const buffer = await renderWithChromium(artifact, { ...options, label: 'PDF' }, async (page) => {
-    await page.emulateMedia({ media: 'print' });
-    return await page.pdf({ format: 'A4', printBackground: true });
-  });
+  const plan = resolvePdfLayout(artifact, options.pdf);
+  const buffer = await renderWithChromium(
+    artifact,
+    { ...options, label: 'PDF', headHtml: `<style data-curio-pdf-fidelity>${pdfFidelityCss(plan)}</style>` },
+    async (page) => {
+      await page.emulateMedia({ media: plan.media });
+      if (plan.layout === 'continuous') {
+        const size = await measureDocument(page);
+        return await page.pdf({
+          width: `${size.width}px`,
+          height: `${size.height}px`,
+          printBackground: true,
+          margin: { top: '0px', right: '0px', bottom: '0px', left: '0px' },
+          preferCSSPageSize: false,
+        });
+      }
+      if (plan.isVisual) {
+        const pageWidth = PAGE_WIDTH_PX[plan.pageSize][plan.landscape ? 'landscape' : 'portrait'];
+        const scale = Math.min(1, Math.max(0.1, (pageWidth - 48) / DESKTOP_WIDTH_PX));
+        return await page.pdf({
+          format: plan.pageSize,
+          landscape: plan.landscape,
+          scale,
+          printBackground: true,
+          margin: { top: '8mm', right: '8mm', bottom: '8mm', left: '8mm' },
+        });
+      }
+      return await page.pdf({ format: plan.pageSize, landscape: plan.landscape, printBackground: true });
+    },
+  );
   return {
     filename: `${artifact.slug}-v${artifact.version}.pdf`,
     mime: EXPORT_MIME_TYPES.pdf,
@@ -861,23 +1135,6 @@ const SVG_URL_ATTRIBUTES = new Set([
   'codebase',
 ]);
 
-function findSvgTagEnd(svg: string, start: number): number {
-  let quote: string | null = null;
-  for (let i = start + 1; i < svg.length; i += 1) {
-    const ch = svg[i];
-    if (quote) {
-      if (ch === quote) quote = null;
-      continue;
-    }
-    if (ch === '"' || ch === "'") {
-      quote = ch;
-      continue;
-    }
-    if (ch === '>') return i;
-  }
-  return -1;
-}
-
 function isDangerousSvgAttr(name: string, value: string): boolean {
   if (name.startsWith('on')) return true;
   if (/url\s*\(\s*['"]?\s*(javascript|vbscript|data)\s*:/i.test(value)) return true;
@@ -902,17 +1159,11 @@ function isZeroSvgDimension(raw: string): boolean {
   return /^0+(?:\.0+)?(?:px|%)?$/i.test(raw.trim());
 }
 
-interface SvgAttr {
-  name: string;
-  value: string;
-  raw: string;
-}
-
 function safeSvgDimension(candidate: number | null | undefined, fallback: number): number {
   return candidate && candidate > 0 ? Math.min(MAX_SVG_DIMENSION, Math.round(candidate)) : fallback;
 }
 
-function normalizeSvgRootAttrs(attrs: SvgAttr[]): void {
+function normalizeSvgRootAttrs(attrs: HtmlAttribute[]): void {
   const widthIdx = attrs.findIndex((a) => a.name === 'width');
   const heightIdx = attrs.findIndex((a) => a.name === 'height');
   const viewBoxIdx = attrs.findIndex((a) => a.name === 'viewbox');
@@ -959,6 +1210,49 @@ function parseSvgViewBox(raw: string): { width: number; height: number } | null 
   return { width: parts[2]!, height: parts[3]! };
 }
 
+/** One attribute of a start tag: lowercased name, decoded value, and the exact source text. */
+interface HtmlAttribute {
+  name: string;
+  value: string;
+  raw: string;
+}
+
+const TAG_BODY_RE = /^<\s*(\/)?\s*([A-Za-z][A-Za-z0-9:._-]*)([\s\S]*?)(\/)?>$/;
+const ATTRIBUTE_RE = /([A-Za-z_:][-A-Za-z0-9_:.]*)\s*(?:=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'>]+)))?/g;
+
+/** Find the `>` that closes the tag opened at `start`, ignoring `>` inside quoted attribute values. */
+function findTagEnd(source: string, start: number): number {
+  let quote: string | null = null;
+  for (let i = start + 1; i < source.length; i += 1) {
+    const ch = source[i];
+    if (quote) {
+      if (ch === quote) quote = null;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      continue;
+    }
+    if (ch === '>') return i;
+  }
+  return -1;
+}
+
+/** Split a start tag's attribute text into name/value pairs (double-quoted, single-quoted, or bare). */
+function parseAttributes(raw: string): HtmlAttribute[] {
+  const attributes: HtmlAttribute[] = [];
+  let match = ATTRIBUTE_RE.exec(raw);
+  while (match) {
+    attributes.push({
+      name: (match[1] ?? '').toLowerCase(),
+      value: match[2] ?? match[3] ?? match[4] ?? '',
+      raw: match[0],
+    });
+    match = ATTRIBUTE_RE.exec(raw);
+  }
+  return attributes;
+}
+
 /** Sanitize SVG input and cap root dimensions before handing to sharp/librsvg (EX-2). */
 export function sanitizeSvgForExport(input: string): string {
   const output: string[] = [];
@@ -990,14 +1284,14 @@ export function sanitizeSvgForExport(input: string): string {
       i = end === -1 ? input.length : end + 1;
       continue;
     }
-    const end = findSvgTagEnd(input, lt);
+    const end = findTagEnd(input, lt);
     if (end === -1) {
       if (skipDepth === 0) output.push(input.slice(lt));
       break;
     }
     const rawTag = input.slice(lt, end + 1);
     i = end + 1;
-    const match = rawTag.match(/^<\s*(\/)?\s*([A-Za-z][A-Za-z0-9:._-]*)([\s\S]*?)(\/)?>$/);
+    const match = rawTag.match(TAG_BODY_RE);
     if (!match) continue;
     const closing = Boolean(match[1]);
     const name = (match[2] ?? '').toLowerCase();
@@ -1022,16 +1316,11 @@ export function sanitizeSvgForExport(input: string): string {
       continue;
     }
 
-    const attrs: SvgAttr[] = [];
-    const attrRe = /([A-Za-z_:][-A-Za-z0-9_:.]*)\s*(?:=\s*("([^"]*)"|'([^']*)'|([^\s"'>]+)))?/g;
-    let attrMatch: RegExpExecArray | null = attrRe.exec(attrsRaw);
-    while (attrMatch) {
-      const attrName = (attrMatch[1] ?? '').toLowerCase();
-      const attrValue = attrMatch[3] ?? attrMatch[4] ?? attrMatch[5] ?? '';
-      if (!isDangerousSvgAttr(attrName, attrValue)) {
-        attrs.push({ name: attrName, value: attrValue, raw: attrMatch[0] });
+    const attrs: HtmlAttribute[] = [];
+    for (const attribute of parseAttributes(attrsRaw)) {
+      if (!isDangerousSvgAttr(attribute.name, attribute.value)) {
+        attrs.push(attribute);
       }
-      attrMatch = attrRe.exec(attrsRaw);
     }
 
     if (name === 'svg') {
@@ -1293,7 +1582,7 @@ export async function convert(
   switch (job.format) {
     case 'pdf':
       if (!artifact) throw new Error('pdf export needs an artifact');
-      return convertPdf(artifact, options);
+      return convertPdf(artifact, { ...options, pdf: job.options?.pdf });
     case 'docx':
       if (!artifact) throw new Error('docx export needs an artifact');
       return convertDocx(artifact);
