@@ -140,12 +140,23 @@ async function runOnce(): Promise<void> {
   try {
     job = JSON.parse(input) as ExportJob;
   } catch {
-    process.stdout.write(
+    await writeStdout(
       JSON.stringify({ ok: false, job_id: 'unknown', error: 'invalid_job', message: 'stdin was not JSON' }),
     );
     return;
   }
-  process.stdout.write(JSON.stringify(await handle(job)));
+  await writeStdout(JSON.stringify(await handle(job)));
+}
+
+/**
+ * Write the job result and resolve only once it has left Node's write queue. The result pipe
+ * is asynchronous on macOS, so `process.exit()` straight after a large write truncates the output
+ * at the OS pipe buffer (64 KiB) and the server rejects the job as an unreadable result.
+ */
+function writeStdout(text: string): Promise<void> {
+  return new Promise((resolve, reject) => {
+    process.stdout.write(text, (error) => (error ? reject(error) : resolve()));
+  });
 }
 
 async function sweepStaleDir(dir: string, maxAgeMs: number): Promise<void> {
