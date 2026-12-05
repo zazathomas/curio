@@ -371,9 +371,11 @@ export function authRoutes(deps: AuthRouteDeps): Hono<AppEnv> {
     if (config.AUTH_MODE !== 'oidc' && config.AUTH_MODE !== 'hybrid') {
       return c.json({ error: 'not_enabled' }, 404);
     }
-    const url = new URL(c.req.url);
+    // Match the redirect URI sent at login, even when TLS terminates at the proxy.
+    const callbackUrl = new URL(`${config.baseUrl}/auth/oidc/callback`);
+    callbackUrl.search = new URL(c.req.url).search;
     const result = await auth.oidcCallback(
-      url.toString(),
+      callbackUrl.href,
       getCookie(c, 'curio_oidc'),
       { ip: clientIp(c), userAgent: c.req.header('user-agent') ?? null },
     );

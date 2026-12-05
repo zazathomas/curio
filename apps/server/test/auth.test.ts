@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -45,6 +45,34 @@ async function seedArtifact(h: Harness, ownerId: string, title = 'Test artifact'
   });
   return artifact;
 }
+
+describe('OIDC behind a TLS-terminating proxy', () => {
+  it('uses the public callback URL and preserves the authorization response query', async () => {
+    harness = await createHarness({
+      env: {
+        AUTH_MODE: 'oidc',
+        BASE_URL: 'https://curio.example.com',
+        OIDC_ISSUER: 'https://issuer.example.com',
+        OIDC_CLIENT_ID: 'curio',
+      },
+    });
+    const callback = vi.spyOn(harness.curio.deps.auth, 'oidcCallback').mockResolvedValue({
+      ok: false,
+      reason: 'invalid_grant',
+    });
+
+    const query = '?code=example%2Bcode&state=state&iss=https%3A%2F%2Fissuer.example.com';
+    await jsonRequest(harness.app, `/auth/oidc/callback${query}`, {
+      headers: { cookie: 'curio_oidc=state-cookie' },
+    });
+
+    expect(callback).toHaveBeenCalledExactlyOnceWith(
+      `https://curio.example.com/auth/oidc/callback${query}`,
+      'state-cookie',
+      expect.any(Object),
+    );
+  });
+});
 
 describe('magic links (AUTH-1, AUTH-2)', () => {
   it('never consumes a token on GET and redeems exactly once on POST', async () => {
