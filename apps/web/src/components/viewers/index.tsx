@@ -6,6 +6,7 @@ import { api, type AgentRunLiveView, type ArtifactView, type CommentView, type V
 import { ANCHOR_EVENTS } from '../../lib/anchors';
 import { renderSanitizedInto, sanitizedSvgNode } from '../../lib/safeDom';
 import { SandboxFrame } from '../SandboxFrame';
+import type { SandboxSnapshot } from '../../lib/bridge';
 import { CsvGridEditor } from '../editors/CsvGridEditor';
 import { DocumentOutline } from '../DocumentOutline';
 import { parseCsv } from '../../lib/csv';
@@ -527,6 +528,8 @@ export interface ViewerSwitchProps {
   canCancelAnyRun?: boolean | undefined;
   /** Signed-in user's email, used to tell the viewer's own comments apart in the board drawer. */
   currentUserEmail?: string | null | undefined;
+  /** EX-2: receives the sandboxed frame's snapshot capturer while an HTML/React preview is connected. */
+  onRegisterSnapshot?: ((capture: (() => Promise<SandboxSnapshot>) | null) => void) | undefined;
 }
 
 const loadMarkdownCollab = () =>
@@ -773,6 +776,7 @@ function SandboxViewerSurface({
   storageMode,
   showSandboxStatus,
   onSandboxSelection,
+  onRegisterSnapshot,
 }: {
   slug: string;
   version: number;
@@ -781,6 +785,7 @@ function SandboxViewerSurface({
   storageMode: 'shared' | 'personal' | null;
   showSandboxStatus: boolean;
   onSandboxSelection?: ((quote: string) => void) | undefined;
+  onRegisterSnapshot?: ((capture: (() => Promise<SandboxSnapshot>) | null) => void) | undefined;
 }) {
   const { doc, error } = useRenderDoc(slug, version);
   if (error) return <div className="border border-[var(--color-danger)] bg-[var(--color-danger-soft)] p-4 text-sm text-[var(--color-danger)]">{error}</div>;
@@ -793,6 +798,7 @@ function SandboxViewerSurface({
       storageMode={storageMode}
       showStatusBar={showSandboxStatus}
       onSelectionQuote={onSandboxSelection}
+      onRegisterSnapshot={onRegisterSnapshot}
     />
   );
 }
@@ -816,6 +822,7 @@ export function ViewerSwitch({
   canReact = false,
   canCancelAnyRun = false,
   currentUserEmail,
+  onRegisterSnapshot,
 }: ViewerSwitchProps) {
   if (collab && version.type === 'text/markdown') {
     return <MarkdownCollabSurface slug={artifact.slug} {...collab} />;
@@ -863,6 +870,7 @@ export function ViewerSwitch({
         storageMode={artifact.storage_mode}
         showSandboxStatus={showSandboxStatus}
         onSandboxSelection={onSandboxSelection}
+        onRegisterSnapshot={onRegisterSnapshot}
       />
     );
   }

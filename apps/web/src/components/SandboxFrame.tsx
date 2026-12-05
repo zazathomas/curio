@@ -7,6 +7,7 @@ import {
   type BridgeErrorInfo,
   type BridgeHandle,
   type CspViolationInfo,
+  type SandboxSnapshot,
 } from '../lib/bridge';
 import { copyErrorPrompt, copyToClipboard } from '../lib/handoff';
 
@@ -21,6 +22,12 @@ export interface SandboxFrameProps {
   /** Called whenever the user selects text inside the sandboxed iframe. */
   onSelectionQuote?: ((quote: string) => void) | undefined;
   onVersionHint?: (version: number) => void;
+  /**
+   * EX-2: receives `() => bridge.captureSnapshot()` once the sandbox bridge is connected and
+   * `null` when this frame unmounts, so the page can capture a static DOM snapshot for PDF/PNG
+   * exports while a React/HTML preview is on screen.
+   */
+  onRegisterSnapshot?: ((capture: (() => Promise<SandboxSnapshot>) | null) => void) | undefined;
 }
 
 function statusClass(ready: boolean): string {
@@ -48,6 +55,7 @@ export function SandboxFrame({
   storageMode = null,
   showStatusBar = false,
   onSelectionQuote,
+  onRegisterSnapshot,
 }: SandboxFrameProps) {
   const iframeRef = useRef<HTMLIFrameElement | null>(null);
   const bridgeRef = useRef<BridgeHandle | null>(null);
@@ -55,6 +63,10 @@ export function SandboxFrame({
   useEffect(() => {
     onSelectionRef.current = onSelectionQuote;
   }, [onSelectionQuote]);
+  const onRegisterSnapshotRef = useRef(onRegisterSnapshot);
+  useEffect(() => {
+    onRegisterSnapshotRef.current = onRegisterSnapshot;
+  }, [onRegisterSnapshot]);
   const [error, setError] = useState<BridgeErrorInfo | null>(null);
   const [csp, setCsp] = useState<CspViolationInfo | null>(null);
   const [copyState, setCopyState] = useState<'idle' | 'copied' | 'failed'>('idle');
@@ -100,10 +112,19 @@ export function SandboxFrame({
       byokAllowed: doc.byok_allowed === true,
       onError: (info) => setError(info),
       onCspViolation: (info) => setCsp(info),
-      onReady: () => setReady(true),
+      onReady: () => {
+        setReady(true);
+        onRegisterSnapshotRef.current?.(capture);
+      },
       onSelection: (quote) => onSelectionRef.current?.(quote),
     });
     bridgeRef.current = handle;
+    // The registered closure reads the ref lazily so a bridge re-created by a later effect run
+    // is still the one captured from.
+    const capture = (): Promise<SandboxSnapshot> =>
+      bridgeRef.current
+        ? bridgeRef.current.captureSnapshot()
+        : Promise.reject(new Error('The artifact preview is still connecting.'));
     const onJump = (event: Event): void => {
       const quote = (event as CustomEvent<{ quote?: string }>).detail?.quote;
       if (typeof quote === 'string' && quote.length > 0) {
@@ -136,6 +157,7 @@ export function SandboxFrame({
         connectorConsentRef.current.resolve(false);
         setConnectorConsent(null);
       }
+      onRegisterSnapshotRef.current?.(null);
       handle.dispose();
       bridgeRef.current = null;
     };

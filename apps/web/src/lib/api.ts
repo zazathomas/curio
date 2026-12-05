@@ -2,6 +2,8 @@
  * Typed client for `/api/v1/*`. Every request is same-origin; cookies are sent by the browser.
  */
 
+import type { PdfExportOptions } from '@curio/shared/export';
+
 export interface ProblemPayload {
   error: string;
   message?: string;
@@ -787,12 +789,15 @@ export const api = {
 
   exportArtifact: (
     slug: string,
-    format: 'pdf' | 'docx' | 'pptx' | 'xlsx' | 'png' | 'zip' | 'raw',
+    format: ExportFormat,
     version?: number,
+    options: ExportArtifactOptions = {},
   ): Promise<{ blob: Blob; filename: string }> =>
     requestFile(`/api/v1/artifacts/${encodeURIComponent(slug)}/export`, {
       format,
       ...(version === undefined ? {} : { version }),
+      ...(options.pdf ? { pdf: options.pdf } : {}),
+      ...(options.renderedHtml ? { rendered_html: options.renderedHtml } : {}),
     }),
   exportBulk: (scope: 'mine' | 'shared' = 'mine'): Promise<{ blob: Blob; filename: string }> =>
     requestFile('/api/v1/exports/bulk', { scope }),
@@ -1014,6 +1019,16 @@ export const api = {
       body: JSON.stringify(transferTo ? { transfer_to: transferTo } : {}),
     }),
 };
+
+/** `POST /api/v1/artifacts/:slug/export` formats. `html` is a self-contained offline page (EX-2). */
+export type ExportFormat = 'pdf' | 'html' | 'docx' | 'pptx' | 'xlsx' | 'png' | 'zip' | 'raw';
+
+export interface ExportArtifactOptions {
+  /** Visual-fidelity PDF layout; ignored by every other format. */
+  pdf?: PdfExportOptions;
+  /** Script-stripped DOM snapshot from the sandboxed viewer for React/HTML PDF and PNG exports. */
+  renderedHtml?: string;
+}
 
 export interface PendingConfirmation {
   id: string;
