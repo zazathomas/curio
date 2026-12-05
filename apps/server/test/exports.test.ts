@@ -3,18 +3,24 @@
  */
 
 import { spawn, type ChildProcess } from 'node:child_process';
-import { mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
+import sharp from 'sharp';
 import { afterEach, describe, expect, it } from 'vitest';
+import { VENDOR_IMPORT_MAP } from '@curio/shared';
 import type { Logger } from '../src/logger.js';
-import { MAX_BULK_RAW_BYTES } from '../src/services/export.js';
+import { MAX_BULK_RAW_BYTES, MAX_EXPORT_ASSET_BYTES } from '../src/services/export.js';
+import { buildCurioBootstrap } from '../src/services/render.js';
+import { STANDALONE_APP_SPECIFIER, STANDALONE_HTML_CSP } from '../src/services/standaloneHtml.js';
 import { createHarness, jsonRequest, type Harness } from './helpers.js';
 import { agentRequest, createArtifact, mintToken, signIn, webRequest, type Session } from './support.js';
 
 let harness: Harness | undefined;
 let child: ChildProcess | undefined;
 let tempDir = '';
+let vendorTempDir = '';
+let assetsTempDir = '';
 const workerEntry = path.resolve(process.cwd(), 'apps/export-worker/src/index.ts');
 
 afterEach(async () => {
@@ -22,8 +28,12 @@ afterEach(async () => {
     child.kill('SIGKILL');
     child = undefined;
   }
-  if (tempDir) await rm(tempDir, { recursive: true, force: true });
+  for (const dir of [tempDir, vendorTempDir, assetsTempDir]) {
+    if (dir) await rm(dir, { recursive: true, force: true });
+  }
   tempDir = '';
+  vendorTempDir = '';
+  assetsTempDir = '';
   if (harness) await harness.close();
   harness = undefined;
 });
@@ -66,6 +76,144 @@ async function fakeWorker(body: string): Promise<string> {
 async function create(h: Harness, session: Session, content = '# Export\n\nBody text.\n'): Promise<string> {
   const artifact = await createArtifact(h, session, { content });
   return artifact.slug;
+}
+
+/** Isolated asset store per test so blob deletions never touch other suites' files. */
+async function freshAssetsDir(): Promise<string> {
+  assetsTempDir = await mkdtemp(path.join(tmpdir(), 'curio-export-assets-'));
+  return assetsTempDir;
+}
+
+/**
+ * Marker vendor bundle: each file is identifiable in the export, so "only referenced
+ * libraries" is assertable without the real (large) vendored build.
+ */
+async function withVendorDir<T>(run: () => Promise<T>): Promise<T> {
+  vendorTempDir = await mkdtemp(path.join(tmpdir(), 'curio-export-vendor-'));
+  const files: Record<string, string> = {
+    'react-stack.js': '/* vendor react-stack */',
+    'tailwind-browser.js': '/* vendor tailwind */',
+    'lucide-react.js': '/* vendor lucide-react */',
+    'xyflow.css': '/* vendor xyflow css */',
+    'katex.min.css':
+      '@font-face{font-family:KaTeX_Main;src:url(fonts/KaTeX_Main-Regular.woff2) format("woff2"),url(fonts/KaTeX_Main-Regular.woff) format("woff"),url(fonts/KaTeX_Main-Regular.ttf) format("truetype")}',
+    'clsx.js': '/* vendor clsx */',
+    'mermaid.js': '/* vendor mermaid (never referenced) */',
+  };
+  for (const [name, content] of Object.entries(files)) {
+    await writeFile(path.join(vendorTempDir, name), content, 'utf8');
+  }
+  await mkdir(path.join(vendorTempDir, 'fonts'));
+  await writeFile(path.join(vendorTempDir, 'fonts', 'KaTeX_Main-Regular.woff2'), 'woff2-font-bytes', 'utf8');
+  const previous = process.env.VENDOR_DIR;
+  process.env.VENDOR_DIR = vendorTempDir;
+  try {
+    return await run();
+  } finally {
+    if (previous === undefined) delete process.env.VENDOR_DIR;
+    else process.env.VENDOR_DIR = previous;
+  }
+}
+
+const JS_DATA_URL = 'data:text/javascript;base64,';
+
+function decodeJsDataUrl(url: string): string {
+  expect(url.startsWith(JS_DATA_URL)).toBe(true);
+  return Buffer.from(url.slice(JS_DATA_URL.length), 'base64').toString('utf8');
+}
+
+function importMapOf(html: string): Record<string, string> {
+  const match = /<script type="importmap">([\s\S]*?)<\/script>/.exec(html);
+  expect(match, 'standalone document carries an import map').toBeTruthy();
+  return (JSON.parse(match![1] ?? '{}') as { imports: Record<string, string> }).imports;
+}
+
+interface UploadedAsset {
+  id: string;
+  sha256: string;
+  base64: string;
+}
+
+async function uploadPng(h: Harness, session: Session, slug: string, filename: string, color: string): Promise<UploadedAsset> {
+  const bytes = await sharp({ create: { width: 12, height: 12, channels: 3, background: color } })
+    .png()
+    .toBuffer();
+  const form = new FormData();
+  form.append('file', new Blob([bytes as unknown as BlobPart], { type: 'image/png' }), filename);
+  const response = await h.app.fetch(
+    new Request(`http://localhost:3000/api/v1/artifacts/${slug}/assets`, {
+      method: 'POST',
+      headers: { cookie: `curio_session=${session.cookie}`, origin: h.config.baseUrl },
+      body: form,
+    }),
+  );
+  const uploaded = await response.text();
+  expect(response.status, uploaded).toBe(201);
+  const asset = (JSON.parse(uploaded) as { asset: { id: string; sha256: string; scan_state: string } }).asset;
+  expect(asset.scan_state).toBe('clean');
+  // The stored bytes are the re-encoded image; read them back so the data URI can be matched exactly.
+  const stored = await h.app.fetch(
+    new Request(`http://localhost:3000/api/v1/artifacts/${slug}/assets/${asset.id}`, {
+      headers: { cookie: `curio_session=${session.cookie}` },
+    }),
+  );
+  return { id: asset.id, sha256: asset.sha256, base64: Buffer.from(await stored.arrayBuffer()).toString('base64') };
+}
+
+function assetUrl(slug: string, assetId: string): string {
+  return `/api/v1/artifacts/${slug}/assets/${assetId}`;
+}
+
+function expectDownloadHeaders(response: Response, filename: string, contentType: string): void {
+  expect(response.headers.get('content-disposition')).toBe(`attachment; filename="${filename}"`);
+  expect(response.headers.get('x-content-type-options')).toBe('nosniff');
+  expect(response.headers.get('cache-control')).toBe('no-store');
+  expect(response.headers.get('content-type')).toBe(contentType);
+}
+
+const MCP_HEADERS = {
+  'content-type': 'application/json',
+  accept: 'application/json, text/event-stream',
+};
+
+async function openMcpSession(h: Harness, token: string): Promise<string> {
+  const init = await jsonRequest(h.app, '/mcp', {
+    method: 'POST',
+    headers: { authorization: `Bearer ${token}`, ...MCP_HEADERS },
+    body: JSON.stringify({
+      jsonrpc: '2.0',
+      id: 1,
+      method: 'initialize',
+      params: { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'vitest', version: '1' } },
+    }),
+  });
+  return init.headers.get('mcp-session-id') ?? '';
+}
+
+interface McpCall {
+  isError: boolean;
+  data: Record<string, unknown>;
+  blob: string | undefined;
+}
+
+async function callExport(h: Harness, token: string, sessionId: string, args: Record<string, unknown>): Promise<McpCall> {
+  const call = await jsonRequest(h.app, '/mcp', {
+    method: 'POST',
+    headers: { authorization: `Bearer ${token}`, 'mcp-session-id': sessionId, ...MCP_HEADERS },
+    body: JSON.stringify({ jsonrpc: '2.0', id: 4, method: 'tools/call', params: { name: 'curio_export', arguments: args } }),
+  });
+  const result = (call.body as {
+    result: {
+      isError?: boolean;
+      structuredContent?: Record<string, unknown>;
+      content: { type: string; resource?: { blob?: string } }[];
+    };
+  }).result;
+  return {
+    isError: result.isError === true,
+    data: result.structuredContent ?? {},
+    blob: result.content.find((entry) => entry.type === 'resource')?.resource?.blob,
+  };
 }
 
 async function exportArtifact(
@@ -598,8 +746,7 @@ describe('export API (EX-2, EX-3)', () => {
   });
 
   it('enforces the 64 MiB cumulative raw input cap on exportBulk', async () => {
-    harness = await createHarness({ env: exportEnv({ MAX_CONTENT_BYTES: String(20 * 1024 * 1024) }) });
-    const owner = await signIn(harness, 'export-bulk-cap@example.com');
+    harness = await createHarness({ env: exportEnv({ MAX_CONTENT_BYTES: String(20 * 1024 * 1024) }) });    const owner = await signIn(harness, 'export-bulk-cap@example.com');
     const chunk = 'A'.repeat(9 * 1024 * 1024);
     for (let i = 0; i < 8; i += 1) {
       await create(harness, owner, chunk);
@@ -646,5 +793,479 @@ describe('export API (EX-2, EX-3)', () => {
     expect(gcPid).toBeGreaterThan(0);
     await new Promise((resolve) => setTimeout(resolve, 100));
     expect(() => process.kill(gcPid, 0)).toThrow();
+  });
+});
+
+describe('standalone offline HTML export and snapshot PDF/PNG (EX-2)', () => {
+  it('exports a React artifact as self-contained HTML with only the referenced vendor libraries and clean assets', async () => {
+    await withVendorDir(async () => {
+      harness = await createHarness({ env: { ...exportEnv(), ASSETS_DIR: await freshAssetsDir() } });
+      const owner = await signIn(harness, 'standalone-react@example.com');
+      const created = await createArtifact(harness, owner, {
+        type: 'application/vnd.curio.react',
+        capabilities: ['downloads'],
+        content: 'export default function App() { return <p>v1</p>; }',
+      });
+      const slug = created.slug;
+      const clean = await uploadPng(harness, owner, slug, 'clean.png', '#3366ff');
+      const pending = await uploadPng(harness, owner, slug, 'pending.png', '#aa3366');
+      const failed = await uploadPng(harness, owner, slug, 'failed.png', '#66aa33');
+      await harness.repo.setAssetScanState(pending.id, 'pending');
+      await harness.repo.setAssetScanState(failed.id, 'failed');
+      const cleanUrl = assetUrl(slug, clean.id);
+      const pendingUrl = assetUrl(slug, pending.id);
+      const published = await webRequest(harness, owner, `/api/v1/artifacts/${slug}`, {
+        method: 'PUT',
+        body: {
+          parent_version: 1,
+          content: [
+            "import { Sparkles } from 'lucide-react';",
+            `const clean = ${JSON.stringify(cleanUrl)};`,
+            `const pending = ${JSON.stringify(pendingUrl)};`,
+            'export default function App() { return <><span className="badge"><Sparkles />ok</span><img src={clean} alt="" /><img src={pending} alt="" /></>; }',
+          ].join('\n'),
+        },
+      });
+      expect(published.status, JSON.stringify(published.body)).toBe(200);
+
+      const response = await exportArtifact(harness, owner, slug, 'html');
+      expect(response.status).toBe(200);
+      expectDownloadHeaders(response, `${slug}-v2.html`, 'text/html; charset=utf-8');
+      const html = await response.text();
+      expect(html.startsWith('<!doctype html>')).toBe(true);
+      expect(html).toContain(`<!-- Curio standalone export: ${slug} v2 -->`);
+      expect(html).toContain(`<meta http-equiv="Content-Security-Policy" content="${STANDALONE_HTML_CSP}">`);
+      expect(html).not.toContain('https://');
+
+      // Import map: the compiled module plus exactly the vendored libraries it imports.
+      const imports = importMapOf(html);
+      expect(Object.keys(imports).sort()).toEqual([
+        STANDALONE_APP_SPECIFIER,
+        'lucide-react',
+        'react',
+        'react-dom',
+        'react-dom/client',
+        'react/jsx-runtime',
+      ]);
+      const entry = (specifier: string): string => {
+        expect(imports, `import map has ${specifier}`).toHaveProperty(specifier);
+        return imports[specifier] ?? '';
+      };
+      expect(decodeJsDataUrl(entry('react'))).toBe('/* vendor react-stack */');
+      // Every React specifier shares one module instance, exactly like the live sandbox shell.
+      expect(new Set(['react', 'react-dom', 'react-dom/client', 'react/jsx-runtime'].map(entry)).size).toBe(1);
+      expect(decodeJsDataUrl(entry('lucide-react'))).toBe('/* vendor lucide-react */');
+      expect(decodeJsDataUrl(entry(STANDALONE_APP_SPECIFIER))).toContain('from "lucide-react"');
+      expect(html).toContain('/* vendor tailwind */');
+      expect(html).toContain('globalThis.__curioReact = __reactNs;');
+      for (const unreferenced of ['mermaid', 'xyflow css', 'vendor clsx']) {
+        expect(html).not.toContain(unreferenced);
+      }
+      // Inert offline bridge: declared capabilities exist but reject instead of reaching a server.
+      expect(html).toContain('window.curio.download is not available in a standalone offline export.');
+      expect(html).not.toContain('api.storage');
+
+      // Clean assets are inlined, including inside the compiled module; non-clean ones never are.
+      const app = decodeJsDataUrl(entry(STANDALONE_APP_SPECIFIER));
+      expect(app).toContain(`data:image/png;base64,${clean.base64}`);
+      expect(app).not.toContain(cleanUrl);
+      expect(app).toContain(pendingUrl);
+      expect(html).not.toContain(`data:image/png;base64,${pending.base64}`);
+      expect(html).not.toContain(`data:image/png;base64,${failed.base64}`);
+
+      // Deterministic: the same version exports byte-identical markup.
+      const again = await exportArtifact(harness, owner, slug, 'html');
+      expect(Buffer.from(await again.arrayBuffer()).equals(Buffer.from(html, 'utf8'))).toBe(true);
+
+      const audits = await harness.repo.listAudit({ action: 'artifact.exported', artifactId: created.id });
+      expect(audits.map((entry) => entry.details?.format)).toContain('html');
+      expect(audits.find((entry) => entry.details?.format === 'html')?.details).toMatchObject({
+        version: 2,
+        public_link: false,
+      });
+    });
+  });
+
+  it('inlines bundle CSS, scripts, vendor import maps and clean assets for HTML artifacts', async () => {
+    await withVendorDir(async () => {
+      harness = await createHarness({ env: { ...exportEnv(), ASSETS_DIR: await freshAssetsDir() } });
+      const owner = await signIn(harness, 'standalone-html@example.com');
+      const created = await createArtifact(harness, owner, { type: 'text/html', content: '<p>v1</p>' });
+      const slug = created.slug;
+      const clean = await uploadPng(harness, owner, slug, 'clean.png', '#3366ff');
+      const pending = await uploadPng(harness, owner, slug, 'pending.png', '#aa3366');
+      await harness.repo.setAssetScanState(pending.id, 'pending');
+      const appJs = "document.body.dataset.app = 'ran';";
+      const published = await webRequest(harness, owner, `/api/v1/artifacts/${slug}`, {
+        method: 'PUT',
+        body: {
+          parent_version: 1,
+          files: {
+            'index.html': [
+              '<!doctype html><html><head><title>Bundle</title>',
+              '<link rel="stylesheet" href="./styles.css">',
+              '<script type="importmap">{"imports":{"clsx":"/vendor/clsx.js"}}</script>',
+              `</head><body><p class="styled">hi</p><img src="${assetUrl(slug, clean.id)}" alt="clean">`,
+              `<img src="${assetUrl(slug, pending.id)}" alt="pending"><script src="./app.js"></script></body></html>`,
+            ].join(''),
+            'styles.css': '.styled { color: #123456; }',
+            'app.js': appJs,
+          },
+        },
+      });
+      expect(published.status, JSON.stringify(published.body)).toBe(200);
+
+      const response = await exportArtifact(harness, owner, slug, 'html');
+      expect(response.status).toBe(200);
+      expectDownloadHeaders(response, `${slug}-v2.html`, 'text/html; charset=utf-8');
+      const html = await response.text();
+      expect(html.startsWith('<!doctype html>')).toBe(true);
+      expect(html).toContain(`<meta http-equiv="Content-Security-Policy" content="${STANDALONE_HTML_CSP}">`);
+      // Bundle stylesheets become inline <style>, bundle scripts load from data: URLs.
+      expect(html).toContain('<style>.styled { color: #123456; }</style>');
+      expect(html).not.toContain('./styles.css');
+      expect(html).not.toContain('./app.js');
+      expect(html).toContain(`<script src="${JS_DATA_URL}${Buffer.from(appJs).toString('base64')}"></script>`);
+      // A user import map pointing at /vendor/* is rewritten to embedded modules; nothing vendor-ish remains.
+      expect(importMapOf(html)).toEqual({ clsx: `${JS_DATA_URL}${Buffer.from('/* vendor clsx */').toString('base64')}` });
+      expect(html).not.toContain('/vendor/');
+      expect(html).toContain('/* vendor tailwind */');
+      // Clean assets resolve offline; a pending asset is never inlined.
+      expect(html).toContain(`src="data:image/png;base64,${clean.base64}" alt="clean"`);
+      expect(html).toContain(`src="${assetUrl(slug, pending.id)}" alt="pending"`);
+      expect(html).not.toContain(`data:image/png;base64,${pending.base64}`);
+    });
+  });
+
+  it('exposes curio_export html and pdf options over MCP with REST parity', async () => {
+    await withVendorDir(async () => {
+      harness = await createHarness({ env: { ...exportEnv(), ASSETS_DIR: await freshAssetsDir() } });
+      const owner = await signIn(harness, 'standalone-mcp@example.com');
+      const slug = await create(harness, owner, '# Offline\n\n**bold**\n');
+      const token = await mintToken(harness, owner.userId, ['curio:read', 'curio:export']);
+      const sessionId = await openMcpSession(harness, token);
+
+      const list = await jsonRequest(harness.app, '/mcp', {
+        method: 'POST',
+        headers: { authorization: `Bearer ${token}`, 'mcp-session-id': sessionId, ...MCP_HEADERS },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/list', params: {} }),
+      });
+      const tool = ((list.body as { result: { tools: { name: string; description: string; inputSchema: Record<string, unknown> }[] } }).result.tools).find(
+        (entry) => entry.name === 'curio_export',
+      );
+      expect(tool?.inputSchema).toMatchObject({
+        type: 'object',
+        required: ['artifact', 'format'],
+        properties: {
+          format: { type: 'string', enum: expect.arrayContaining(['pdf', 'png', 'html', 'raw']) },
+          pdf: {
+            type: 'object',
+            additionalProperties: false,
+            properties: {
+              layout: { type: 'string', enum: ['auto', 'continuous', 'paginated'] },
+              page_size: { type: 'string', enum: ['A4', 'Letter'] },
+              orientation: { type: 'string', enum: ['portrait', 'landscape'] },
+              media: { type: 'string', enum: ['auto', 'screen', 'print'] },
+            },
+          },
+        },
+      });
+      // The rasterization geometry text agents rely on survives the new options.
+      expect(tool?.description).toContain('1280x800');
+      expect(tool?.description).toContain('SVG');
+      expect(tool?.description).toContain('native size');
+      expect(tool?.description).toContain('html');
+
+      const exported = await callExport(harness, token, sessionId, { artifact: slug, format: 'html' });
+      expect(exported.isError, JSON.stringify(exported.data)).toBe(false);
+      expect(exported.data).toMatchObject({
+        slug,
+        filename: `${slug}-v1.html`,
+        mime: 'text/html; charset=utf-8',
+        format: 'html',
+        version: 1,
+      });
+      expect(exported.data.bytes as number).toBeGreaterThan(500);
+      const html = Buffer.from(exported.blob ?? '', 'base64').toString('utf8');
+      expect(html.startsWith('<!doctype html>')).toBe(true);
+      expect(html).toContain(STANDALONE_HTML_CSP);
+      expect(html).toContain('<strong>bold</strong>');
+
+      // REST returns the identical document for the same version.
+      const rest = await exportArtifact(harness, owner, slug, 'html');
+      expect(rest.status).toBe(200);
+      expectDownloadHeaders(rest, `${slug}-v1.html`, 'text/html; charset=utf-8');
+      expect(await rest.text()).toBe(html);
+    });
+  });
+
+  it('rejects headless pdf/png for React artifacts without a rendered_html snapshot and points at html or the web viewer', async () => {
+    harness = await createHarness({ env: exportEnv() });
+    const owner = await signIn(harness, 'standalone-react-headless@example.com');
+    const created = await createArtifact(harness, owner, {
+      type: 'application/vnd.curio.react',
+      content: 'export default function App() { return <p>react</p>; }',
+    });
+    const slug = created.slug;
+
+    for (const format of ['pdf', 'png']) {
+      const response = await exportArtifact(harness, owner, slug, format);
+      expect(response.status).toBe(400);
+      const body = (await response.json()) as Record<string, unknown>;
+      expect(body).toMatchObject({ error: 'invalid_request', format, alternatives: ['html'] });
+      expect(String(body.message)).toContain('JavaScript disabled');
+      expect(String(body.message)).toContain('format "html"');
+      expect(String(body.message)).toContain('web viewer');
+    }
+
+    const token = await mintToken(harness, owner.userId, ['curio:read', 'curio:export']);
+    const sessionId = await openMcpSession(harness, token);
+    const denied = await callExport(harness, token, sessionId, { artifact: slug, format: 'pdf' });
+    expect(denied.isError).toBe(true);
+    expect(denied.data).toMatchObject({ error: 'invalid_request', alternatives: ['html'] });
+    expect(String(denied.data.message)).toContain('format "html"');
+
+    // Nothing reached the worker, so nothing was audited as exported.
+    expect(await harness.repo.listAudit({ action: 'artifact.exported', artifactId: created.id })).toHaveLength(0);
+    // The standalone HTML export remains available for the same artifact.
+    const h = harness;
+    await withVendorDir(async () => {
+      const html = await exportArtifact(h, owner, slug, 'html');
+      expect(html.status).toBe(200);
+      expectDownloadHeaders(html, `${slug}-v1.html`, 'text/html; charset=utf-8');
+    });
+  });
+
+  it('sanitizes rendered_html, forwards pdf options and clean assets to the worker, and audits the snapshot', async () => {
+    // A stand-in worker that records the exact job it received and returns a fixed result.
+    tempDir = await mkdtemp(path.join(tmpdir(), 'curio-snapshot-worker-'));
+    const jobDump = path.join(tempDir, 'job.json');
+    const entry = path.join(tempDir, 'worker.mjs');
+    await writeFile(
+      entry,
+      [
+        "let input = '';",
+        'for await (const chunk of process.stdin) input += chunk;',
+        'const job = JSON.parse(input);',
+        "import { writeFileSync } from 'node:fs';",
+        `writeFileSync(${JSON.stringify(jobDump)}, JSON.stringify(job));`,
+        'process.stdout.write(JSON.stringify({',
+        '  ok: true,',
+        '  job_id: job.job_id,',
+        "  filename: job.artifacts[0].slug + '-v' + job.artifacts[0].version + '.' + job.format,",
+        "  mime: 'application/octet-stream',",
+        "  data_base64: Buffer.from('RESULT').toString('base64')",
+        '}));',
+        '',
+      ].join('\n'),
+      'utf8',
+    );
+    harness = await createHarness({ env: { EXPORT_WORKER_ENTRY: entry, ASSETS_DIR: await freshAssetsDir() } });
+    const owner = await signIn(harness, 'export-snapshot@example.com');
+    const created = await createArtifact(harness, owner, { content: '# Snapshot\n' });
+    const slug = created.slug;
+    const clean = await uploadPng(harness, owner, slug, 'clean.png', '#3366ff');
+    const pending = await uploadPng(harness, owner, slug, 'pending.png', '#aa3366');
+    await harness.repo.setAssetScanState(pending.id, 'pending');
+    const snapshot = [
+      '<!doctype html><html><head><style>p { color: red }</style></head>',
+      '<body onload="alert(1)"><p>snapshot</p><script>alert(2)</script><iframe src="x"></iframe>',
+      `<img src="${assetUrl(slug, clean.id)}" alt="clean"></body></html>`,
+    ].join('');
+    const pdf = { layout: 'paginated', page_size: 'A4', orientation: 'landscape', media: 'screen' } as const;
+
+    const response = await harness.app.fetch(
+      new Request(`http://localhost:3000/api/v1/artifacts/${slug}/export`, {
+        method: 'POST',
+        headers: { cookie: `curio_session=${owner.cookie}`, origin: harness.config.baseUrl },
+        body: JSON.stringify({ format: 'pdf', rendered_html: snapshot, pdf }),
+      }),
+    );
+    expect(response.status, await response.text()).toBe(200);
+    expectDownloadHeaders(response, `${slug}-v1.pdf`, 'application/octet-stream');
+    const job = JSON.parse(await readFile(jobDump, 'utf8')) as {
+      format: string;
+      options?: { pdf?: unknown };
+      artifacts: { rendered_html?: string; assets?: Record<string, { mime: string; data_base64: string }> }[];
+    };
+    expect(job.format).toBe('pdf');
+    expect(job.options).toEqual({ pdf });
+    // Executable markup never reaches the worker; the rest of the DOM is untouched.
+    expect(job.artifacts[0]?.rendered_html).not.toMatch(/<script|onload=|<iframe/i);
+    expect(job.artifacts[0]?.rendered_html).toContain('<style>p { color: red }</style>');
+    expect(job.artifacts[0]?.rendered_html).toContain('<p>snapshot</p>');
+    // Only clean assets travel with the job.
+    expect(job.artifacts[0]?.assets).toEqual({ [clean.id]: { mime: 'image/png', data_base64: clean.base64 } });
+
+    const audits = await harness.repo.listAudit({ action: 'artifact.exported', artifactId: created.id });
+    expect(audits[0]?.details).toMatchObject({ format: 'pdf', snapshot: true, assets: 1, pdf });
+
+    // PNG accepts a snapshot with partial options; absent options are simply not forwarded.
+    const png = await harness.app.fetch(
+      new Request(`http://localhost:3000/api/v1/artifacts/${slug}/export`, {
+        method: 'POST',
+        headers: { cookie: `curio_session=${owner.cookie}`, origin: harness.config.baseUrl },
+        body: JSON.stringify({ format: 'png', rendered_html: snapshot, pdf: { media: 'print' } }),
+      }),
+    );
+    expect(png.status).toBe(200);
+    const pngJob = JSON.parse(await readFile(jobDump, 'utf8')) as { format: string; options?: { pdf?: unknown }; artifacts: { rendered_html?: string }[] };
+    expect(pngJob.format).toBe('png');
+    expect(pngJob.options).toEqual({ pdf: { media: 'print' } });
+    expect(pngJob.artifacts[0]?.rendered_html).not.toContain('<script');
+
+    // A Markdown document still exports headlessly (no snapshot needed) with its clean assets.
+    const plain = await exportArtifact(harness, owner, slug, 'pdf');
+    expect(plain.status).toBe(200);
+    const plainJob = JSON.parse(await readFile(jobDump, 'utf8')) as { options?: unknown; artifacts: { rendered_html?: string; assets?: Record<string, unknown> }[] };
+    expect(plainJob.options).toBeUndefined();
+    expect(plainJob.artifacts[0]?.rendered_html).toBeUndefined();
+    expect(Object.keys(plainJob.artifacts[0]?.assets ?? {})).toEqual([clean.id]);
+
+    // Invalid layout options are refused before the worker runs.
+    for (const pdfOptions of [{ page_size: 'A3' }, { layout: 'continuous', extra: true }]) {
+      const invalid = await harness.app.fetch(
+        new Request(`http://localhost:3000/api/v1/artifacts/${slug}/export`, {
+          method: 'POST',
+          headers: { cookie: `curio_session=${owner.cookie}`, origin: harness.config.baseUrl },
+          body: JSON.stringify({ format: 'pdf', pdf: pdfOptions }),
+        }),
+      );
+      expect(invalid.status).toBe(400);
+      expect(((await invalid.json()) as { error: string }).error).toBe('invalid_request');
+    }
+    const invalidMcp = await mintToken(harness, owner.userId, ['curio:read', 'curio:export']);
+    const rejected = await callExport(harness, invalidMcp, await openMcpSession(harness, invalidMcp), {
+      artifact: slug,
+      format: 'pdf',
+      pdf: { orientation: 'sideways' },
+    });
+    expect(rejected.isError).toBe(true);
+    expect(rejected.data.error).toBe('validation_error');
+  });
+
+  it('gates standalone HTML behind the downloads capability for public links and skips unreadable or oversized assets', async () => {
+    harness = await createHarness({
+      env: { ...exportEnv(), POLICY_PUBLIC_LINKS: 'true', ASSETS_DIR: await freshAssetsDir() },
+    });
+    const owner = await signIn(harness, 'export-html-public@example.com');
+    const plain = await create(harness, owner, '# Private\n');
+    await webRequest(harness, owner, `/api/v1/artifacts/${plain}/public`, { method: 'POST', body: { public: true } });
+    const denied = await jsonRequest(harness.app, `/api/v1/artifacts/${plain}/export`, {
+      method: 'POST',
+      body: JSON.stringify({ format: 'html' }),
+    });
+    expect(denied.status).toBe(403);
+    expect(denied.body).toMatchObject({ error: 'downloads_required' });
+
+    const shared = await createArtifact(harness, owner, { content: '# Public\n', capabilities: ['downloads'] });
+    const slug = shared.slug;
+    const clean = await uploadPng(harness, owner, slug, 'clean.png', '#3366ff');
+    await webRequest(harness, owner, `/api/v1/artifacts/${slug}/public`, { method: 'POST', body: { public: true } });
+    const allowed = await jsonRequest(harness.app, `/api/v1/artifacts/${slug}/export`, {
+      method: 'POST',
+      body: JSON.stringify({ format: 'html' }),
+    });
+    expect(allowed.status).toBe(200);
+    expect(allowed.headers.get('content-disposition')).toBe(`attachment; filename="${slug}-v1.html"`);
+    expect(allowed.text).toContain(`<!-- Curio standalone export: ${slug} v1 -->`);
+    const publicAudit = (await harness.repo.listAudit({ action: 'artifact.exported', artifactId: shared.id })).find(
+      (entry) => entry.details?.format === 'html',
+    );
+    expect(publicAudit).toMatchObject({ actorType: 'anonymous' });
+    expect(publicAudit?.details).toMatchObject({ public_link: true });
+
+    // A clean row whose blob vanished from the store is skipped rather than failing the export.
+    await harness.repo.setAssetScanState(clean.id, 'pending');
+    const pending = await jsonRequest(harness.app, `/api/v1/artifacts/${slug}/export`, {
+      method: 'POST',
+      body: JSON.stringify({ format: 'html' }),
+    });
+    expect(pending.status).toBe(200);
+    expect(pending.text).not.toContain(clean.base64);
+    await harness.repo.setAssetScanState(clean.id, 'clean');
+    await rm(path.join(assetsTempDir, clean.sha256.slice(0, 2), clean.sha256), { force: true });
+    const missing = await jsonRequest(harness.app, `/api/v1/artifacts/${slug}/export`, {
+      method: 'POST',
+      body: JSON.stringify({ format: 'html' }),
+    });
+    expect(missing.status).toBe(200);
+
+    // Oversized rows are excluded by their recorded size without reading the blob.
+    await harness.repo.insertAsset({
+      id: 'b1e2c3d4-0000-4000-8000-000000000001',
+      artifactId: shared.id,
+      sha256: 'f'.repeat(64),
+      mime: 'image/png',
+      bytes: MAX_EXPORT_ASSET_BYTES + 1,
+      filename: 'huge.png',
+      scanState: 'clean',
+      createdBy: owner.userId,
+      createdAt: Date.now(),
+    });
+    const oversized = await jsonRequest(harness.app, `/api/v1/artifacts/${slug}/export`, {
+      method: 'POST',
+      body: JSON.stringify({ format: 'html' }),
+    });
+    expect(oversized.status).toBe(200);
+  });
+
+  it('fails with an actionable error when the vendor bundle lacks a library the export needs', async () => {
+    const entry = await fakeWorker("process.stdout.write(JSON.stringify({ ok: true, job_id: job.job_id, filename: 'x', mime: 'application/octet-stream', data_base64: '' }));");
+    harness = await createHarness({ env: { EXPORT_WORKER_ENTRY: entry, ASSETS_DIR: await freshAssetsDir() } });
+    const owner = await signIn(harness, 'export-vendor-missing@example.com');
+    const created = await createArtifact(harness, owner, {
+      type: 'application/vnd.curio.react',
+      content: "import { ArrowRight } from 'lucide-react';\nexport default function App() { return <ArrowRight />; }",
+    });
+    vendorTempDir = await mkdtemp(path.join(tmpdir(), 'curio-export-vendor-empty-'));
+    await writeFile(path.join(vendorTempDir, 'react-stack.js'), '/* react only */', 'utf8');
+    await writeFile(path.join(vendorTempDir, 'tailwind-browser.js'), '/* tailwind */', 'utf8');
+    const previous = process.env.VENDOR_DIR;
+    process.env.VENDOR_DIR = vendorTempDir;
+    try {
+      const response = await exportArtifact(harness, owner, created.slug, 'html');
+      expect(response.status).toBe(503);
+      const body = (await response.json()) as Record<string, unknown>;
+      expect(body).toMatchObject({ error: 'vendor_unavailable', file: 'lucide-react.js' });
+      expect(String(body.message)).toContain('VENDOR_DIR');
+      expect(String(body.message)).toContain('pnpm build:vendor');
+      expect(await harness.repo.listAudit({ action: 'artifact.exported', artifactId: created.id })).toHaveLength(0);
+    } finally {
+      if (previous === undefined) delete process.env.VENDOR_DIR;
+      else process.env.VENDOR_DIR = previous;
+    }
+  });
+
+  it('answers curio:capture-snapshot over the MessageChannel port with a static DOM snapshot', () => {
+    const bootstrap = buildCurioBootstrap(['downloads']);
+    // The handler is wired into the same port that carries capability calls, before the
+    // request/reply matching so a capture request id never collides with a pending call.
+    expect(bootstrap).toContain('if (payload.type === "curio:capture-snapshot" && typeof payload.request_id === "string") {');
+    expect(bootstrap.indexOf('curio:capture-snapshot')).toBeLessThan(bootstrap.indexOf('if (!payload.request_id) return;'));
+    expect(bootstrap).toContain('captureSnapshot(payload.request_id)');
+    expect(bootstrap).toContain('type: "curio:snapshot-result"');
+    expect(bootstrap).toContain('document.fonts.ready');
+    expect(bootstrap).toContain('setTimeout(resolve, 500)');
+    // Active CSS rules are collected into one marked <style>; canvases become PNG <img>s.
+    expect(bootstrap).toContain('data-curio-snapshot-styles');
+    expect(bootstrap).toContain('sheet.cssRules');
+    expect(bootstrap).toContain('owner.textContent');
+    expect(bootstrap).toContain('liveCanvas.toDataURL("image/png")');
+    // Live form state is mirrored onto the clone, executable and network-bound markup is dropped.
+    for (const fragment of [
+      'cloneField.setAttribute("value", liveField.value)',
+      'cloneField.textContent = liveField.value',
+      'cloneField.options[o].setAttribute("selected", "")',
+      '"script, noscript, iframe, object, embed"',
+      'rel === "modulepreload" || rel === "stylesheet"',
+      '/^on/i.test(attributes[n].name)',
+    ]) {
+      expect(bootstrap).toContain(fragment);
+    }
+    expect(bootstrap).toContain('html: "<!doctype html>" + clone.outerHTML');
+    expect(bootstrap).toContain('width: Math.max(document.documentElement.scrollWidth, window.innerWidth)');
+    // The import map is the shared contract, not a server-side copy.
+    expect(VENDOR_IMPORT_MAP.react).toBe('/vendor/react-stack.js');
   });
 });

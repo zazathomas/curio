@@ -158,6 +158,8 @@ export function inlineAssetUrls(html: string, assets: Record<string, ExportAsset
 /* ------------------- rendered snapshot sanitization ------------------- */
 
 const STRIPPED_ELEMENTS = new Set(['script', 'iframe', 'object', 'embed']);
+/** Stripped elements that are void: they never have a closing tag, so only the tag itself goes. */
+const VOID_ELEMENTS = new Set(['embed']);
 const RAW_TEXT_ELEMENTS = new Set(['style', 'textarea', 'title', 'xmp', 'noembed', 'noframes', 'noscript']);
 const URL_ATTRIBUTES = new Set(['href', 'src', 'action', 'formaction', 'xlink:href', 'poster', 'background', 'data']);
 const SCRIPT_URL = /^\s*(?:javascript|vbscript)\s*:/i;
@@ -272,7 +274,8 @@ export function sanitizeRenderedHtmlSnapshot(html: string): string {
     if (!tag) break;
     i = tag.end;
     if (STRIPPED_ELEMENTS.has(tag.name)) {
-      if (tag.closing || tag.selfClosing) continue;
+      // An unclosed <script>/<iframe>/<object> would swallow the rest of the document in a browser too.
+      if (tag.closing || tag.selfClosing || VOID_ELEMENTS.has(tag.name)) continue;
       const close = closingTag(tag.name).exec(html.slice(i));
       i = close ? i + close.index + close[0].length : html.length;
       continue;
@@ -433,6 +436,7 @@ async function tailwindScript(vendor: VendorReader): Promise<string | null> {
 async function buildReactStandalone(
   version: ArtifactVersion,
   slug: string,
+  assets: Record<string, ExportAssetPayload>,
   vendor: VendorReader,
 ): Promise<string> {
   const compiledJs = version.compiledJs ?? '';
@@ -445,7 +449,8 @@ async function buildReactStandalone(
   for (const specifier of [...needed].sort()) {
     imports[specifier] = dataUri('text/javascript', await vendor.require(VENDOR_IMPORT_MAP[specifier] ?? ''));
   }
-  imports[STANDALONE_APP_SPECIFIER] = scriptDataUri(compiledJs);
+  // Asset URLs in the compiled module (e.g. an <img src> constant) resolve offline too.
+  imports[STANDALONE_APP_SPECIFIER] = scriptDataUri(inlineAssetUrls(compiledJs, assets));
 
   const stylesheets: string[] = [];
   if (needed.has('@xyflow/react') || needed.has('reactflow')) stylesheets.push(await vendorStylesheet(vendor, XYFLOW_CSS_FILE));
@@ -600,8 +605,11 @@ async function buildHtmlStandalone(
   // Tailwind is best effort for HTML bundles: the page is complete without it, unlike a React app.
   const head = [baseHead(), (await tailwindScript(vendor)) ?? ''].filter(Boolean).join('\n');
   html = injectIntoHead(html, head);
-  const doctype = /^\s*(?:<!--[\s\S]*?-->\s*)*<!doctype\s+html/i.test(html) ? '' : '<!doctype html>\n';
-  return `${doctype}${generatorComment(slug, version)}\n${html.trimStart()}`;
+  // Doctype first (before any comment) so browsers never enter quirks mode.
+  const doctype = /^\s*(?:<!--[\s\S]*?-->\s*)*<!doctype\s+html[^>]*>/i.exec(html);
+  const comment = generatorComment(slug, version);
+  if (doctype) return html.replace(doctype[0], (match) => `${match}\n${comment}`);
+  return `<!doctype html>\n${comment}\n${html.trimStart()}`;
 }
 
 /* ----------------------------- documents ----------------------------- */
@@ -655,7 +663,7 @@ export async function buildStandaloneHtml(
 ): Promise<Uint8Array> {
   const vendor = new VendorReader(options.vendorDir);
   let html: string;
-  if (version.type === MIME.REACT) html = await buildReactStandalone(version, slug, vendor);
+  if (version.type === MIME.REACT) html = await buildReactStandalone(version, slug, options.assets, vendor);
   else if (version.type === MIME.HTML) html = await buildHtmlStandalone(version, slug, options.assets, vendor);
   else html = buildDocumentStandalone(version, slug, options.assets);
   return Buffer.from(html, 'utf8');
