@@ -123,6 +123,12 @@ const WEB_SCENARIOS: readonly WebScenario[] = [
     open: async (page) => {
       await page.goto('/a/nonexistent-artifact-layout-check');
     },
+    alsoExpect: async (page) => {
+      // The copy explains the uniform answer without revealing which case applies.
+      await expect(page.getByTestId('error-403-hint')).toContainText(
+        'The link may be wrong, or the artifact may have been removed or not shared with you.',
+      );
+    },
   },
   {
     label: '401 on the operator panel when signed out',
@@ -230,5 +236,53 @@ test.describe('full-width error pages', () => {
       Math.abs(center(desktop.copy) - center(desktop.stage)),
       'copy should be centred in the stage rather than stretched edge to edge',
     ).toBeLessThanOrEqual(EDGE_TOLERANCE_PX);
+  });
+
+  test('every illustration label stays inside its box regardless of monospace fallback font', async ({
+    browser,
+  }) => {
+    // Error illustrations rotate through variants (index kept in localStorage); check them all.
+    const matrix: Array<[status: string, path: string, variants: number]> = [
+      ['404', '/no-such-route-label-check', 5],
+      ['403', '/a/missing-forbidden-label-check', 4],
+      ['500', '/a/error-500-layout-check', 3],
+    ];
+    const context = await browser.newContext();
+    await signIn(context, 'label-check@example.com');
+    const page = await context.newPage();
+    // The 500 scenario is a mocked artifact fetch (same as the scenario table above).
+    await page.route(/\/api\/v1\/artifacts\/error-500-layout-check(?:\?|$)/, (route) =>
+      route.fulfill({
+        status: 500,
+        contentType: 'application/json',
+        body: JSON.stringify({ error: 'internal_error', message: 'Layout check failure.' }),
+      }),
+    );
+    for (const [status, path, variants] of matrix) {
+      for (let index = 0; index < variants; index += 1) {
+        await page.addInitScript(([key, value]) => localStorage.setItem(key, String(value)), [`curio:error-variant:${status}`, index]);
+        for (const width of [320, 375, 1440]) {
+          await page.setViewportSize({ width, height: 800 });
+          await page.goto(path);
+          const stage = page.getByTestId('curio-error-page');
+          await expect(stage).toHaveAttribute('data-error-status', status, { timeout: 8000 });
+          const spills = await page.evaluate(() => {
+            const svg = document.querySelector('[data-testid="curio-error-page"] svg[viewBox="0 0 280 150"]');
+            const box = svg?.parentElement?.getBoundingClientRect();
+            const found: string[] = [];
+            svg?.querySelectorAll('text').forEach((label) => {
+              const rect = label.getBoundingClientRect();
+              if (box && (rect.right > box.right + 1 || rect.left < box.left - 1)) {
+                found.push(`${label.textContent} [${Math.round(rect.left)},${Math.round(rect.right)}] vs box ${Math.round(box.left)},${Math.round(box.right)}`);
+              }
+            });
+            return found;
+          });
+          expect(spills, `${status} variant ${index} @ ${width}px`).toEqual([]);
+          expectNoHorizontalOverflow(await measureRects(page, WEB_SELECTORS));
+        }
+      }
+    }
+    await context.close();
   });
 });

@@ -12,12 +12,13 @@ import {
   MIME,
   splitSlides,
   type AgentProgressInput,
+  type AgentRunInput,
   type CommentAnchor,
   type ReactionEmoji,
   type Role,
 } from '@curio/shared';
 import type { Actor } from '../context.js';
-import type { ArtifactVersion, Comment, User } from '../db/types.js';
+import type { AgentRun, ArtifactVersion, Comment, User } from '../db/types.js';
 import type { Repo } from '../db/repo.js';
 import type { Logger } from '../logger.js';
 import type { CurioIdentityPlugin } from '../auth/plugins/types.js';
@@ -89,6 +90,18 @@ export interface CommentView {
   reactions: ReactionView[];
   /** M25: resolved `@mention` principals (metadata only). */
   mentions: MentionView[];
+  /** Latest persisted run summary per agent handle that worked on this comment. */
+  agent_runs: AgentRunView[];
+}
+
+export interface AgentRunView {
+  handle: string;
+  status: 'done' | 'error' | 'cancelled';
+  started_at: number;
+  ended_at: number;
+  duration_ms: number;
+  step_count: number;
+  error: string | null;
 }
 
 const AGENT_MENTION = /(^|[\s(])@(agent|pi)(?=$|[^a-zA-Z0-9._@-])/i;
@@ -105,6 +118,19 @@ function extractHandleMentions(body: string): string[] {
 }
 
 /** Uniform `access_denied` for an agent handle the comment does not address (no existence hints). */
+/** Wire shape of a persisted run summary (no ids beyond the handle; the transcript is never stored). */
+function toAgentRunView(run: AgentRun): AgentRunView {
+  return {
+    handle: run.handle,
+    status: run.status,
+    started_at: run.startedAt,
+    ended_at: run.endedAt,
+    duration_ms: run.durationMs,
+    step_count: run.stepCount,
+    error: run.error,
+  };
+}
+
 function agentNotTargeted(message: string): ServiceError {
   return new ServiceError(403, 'access_denied', message);
 }
@@ -381,9 +407,10 @@ export class CommentService {
   private async view(comment: Comment, viewerId: string | null = null): Promise<CommentView> {
     const author = await this.deps.repo.findUserById(comment.authorId);
     const email = author?.email ?? null;
-    const [reactions, mentions] = await Promise.all([
+    const [reactions, mentions, agentRuns] = await Promise.all([
       this.deps.repo.listReactions([comment.id]),
       this.deps.repo.listMentions(comment.id),
+      this.deps.repo.listAgentRuns([comment.id]),
     ]);
     return {
       id: comment.id,
@@ -401,6 +428,7 @@ export class CommentService {
       anchor: parseAnchor(comment.anchorJson),
       reactions: aggregateReactions(reactions, viewerId),
       mentions: await this.mentionViews(comment.artifactId, mentions),
+      agent_runs: agentRuns.map(toAgentRunView),
     };
   }
 
@@ -434,6 +462,7 @@ export class CommentService {
     const comments = await this.deps.repo.listComments(access.artifact.id);
     const visible = options.includeResolved === false ? comments.filter((c) => c.resolvedAt === null) : comments;
     const reactions = await this.deps.repo.listReactions(visible.map((comment) => comment.id));
+    const agentRuns = await this.deps.repo.listAgentRuns(visible.map((comment) => comment.id));
     return Promise.all(
       visible.map(async (comment) => {
         const view = await this.view(comment, actor.userId);
@@ -441,6 +470,7 @@ export class CommentService {
           reactions.filter((reaction) => reaction.commentId === comment.id),
           actor.userId,
         );
+        view.agent_runs = agentRuns.filter((run) => run.commentId === comment.id).map(toAgentRunView);
         return view;
       }),
     );
@@ -1251,6 +1281,38 @@ export class CommentService {
       ts,
     });
     return { ok: true, ts };
+  }
+
+  /**
+   * Persist the outcome of a daemon run on a comment (duration, step count, status, error) so the
+   * ✅/❌ reaction stays explainable after the ephemeral step feed is gone. Same targeting rules as
+   * `publishAgentProgress`; one summary per (comment, handle), the latest run wins.
+   */
+  async recordAgentRun(actor: Actor, input: AgentRunInput): Promise<{ ok: true; ts: number }> {
+    const policy = await this.deps.policy.get();
+    const access = await resolveAccess(this.deps.repo, actor, input.slug, { policy });
+    assertCan(access, 'comment', policy);
+
+    const comment = await this.deps.repo.findComment(input.comment_id);
+    if (!comment || comment.artifactId !== access.artifact.id) throw notFound('Comment not found.');
+    await this.assertAgentTargeted(actor, access.artifact, comment, input.handle);
+
+    const endedAt = input.ended_at;
+    const startedAt = Math.min(input.started_at, endedAt);
+    await this.deps.repo.upsertAgentRun({
+      id: uuid(),
+      artifactId: access.artifact.id,
+      commentId: comment.id,
+      handle: input.handle,
+      status: input.status,
+      startedAt,
+      endedAt,
+      durationMs: Math.min(input.duration_ms, Math.max(0, endedAt - startedAt) || input.duration_ms),
+      stepCount: input.step_count,
+      // Never store a failure reason for a successful run; keep the raw transcript out either way.
+      error: input.status === 'error' ? (input.error?.trim() || 'Run failed.') : null,
+    });
+    return { ok: true, ts: this.clock() };
   }
 
   /**

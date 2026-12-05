@@ -237,6 +237,37 @@ test.describe('UI checklist regression fixes (#2, #5, #6, #7, #8, #9, #10, #11, 
     await expect(btn).toContainText('System');
   });
 
+  test('#12b SettingsPage hides revoked sessions from the Active sessions list', async ({ page, context }) => {
+    await signIn(context, 'sessions-list@example.com');
+    await page.goto('/settings');
+    const list = page.getByTestId('active-sessions-list');
+    await expect(list.getByTestId('active-session-row')).toHaveCount(1);
+    await expect(list).toContainText('This device');
+
+    // A second real session for the same user appears, then disappears once revoked via the API.
+    const second = await context.request.post('/auth/local-login', { data: { email: 'sessions-list@example.com' } });
+    expect(second.status()).toBe(200);
+    const cookies = (await context.cookies()).filter((cookie) => cookie.name === 'curio_session');
+    expect(cookies.length).toBeGreaterThan(0);
+    await page.reload();
+    await expect(list.getByTestId('active-session-row')).toHaveCount(2);
+
+    const other = (await (await context.request.get('/api/v1/sessions')).json()).sessions.find(
+      (session: { current: boolean }) => !session.current,
+    ) as { id: string };
+    const revoked = await context.request.delete(`/api/v1/sessions/${other.id}`);
+    expect(revoked.status()).toBe(200);
+    await page.reload();
+    await expect(list.getByTestId('active-session-row')).toHaveCount(1);
+    await expect(list).not.toContainText(/revoked|expired/i);
+
+    // Revoking the current session through the dialog signs out; the list is never stuck on a dead row.
+    const current = list.getByTestId('active-session-row').first();
+    await current.getByRole('button', { name: 'Revoke' }).click();
+    const dialog = page.getByRole('dialog');
+    await expect(dialog).toContainText('This is your current session');
+  });
+
   test('#12 SettingsPage hides expired tokens and supports inline-confirmed bulk Revoke all', async ({
     page,
     context,

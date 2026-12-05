@@ -758,6 +758,39 @@ export const agentProgressSchema = z
 
 export type AgentProgressInput = z.infer<typeof agentProgressSchema>;
 
+/** Terminal status of a daemon run, persisted as an explainable summary on the comment. */
+export const agentRunStatusSchema = z.enum(['done', 'error', 'cancelled']);
+export type AgentRunStatus = z.infer<typeof agentRunStatusSchema>;
+
+const AGENT_RUN_MAX_DURATION_MS = 7 * 24 * 60 * 60 * 1000;
+
+/**
+ * `POST /api/v1/agents/run`: a daemon records how its run on a comment ended (duration, step
+ * count, status, error). Same targeting rules as `agentProgressSchema`; the summary is the only
+ * part of a run that is persisted (the live step feed stays ephemeral).
+ */
+export const agentRunSchema = z
+  .object({
+    slug: z.string().trim().min(1, 'Artifact slug is required.').max(128),
+    comment_id: z.string().trim().min(1, 'Comment id is required.').max(128),
+    handle: z
+      .string()
+      .trim()
+      .min(1, 'Agent handle is required.')
+      .max(64)
+      .regex(/^[a-zA-Z0-9._-]+$/, 'Agent handle may only contain letters, numbers, ., _, and -.'),
+    status: agentRunStatusSchema,
+    started_at: z.number().int().nonnegative(),
+    ended_at: z.number().int().nonnegative(),
+    duration_ms: z.number().int().min(0).max(AGENT_RUN_MAX_DURATION_MS),
+    step_count: z.number().int().min(0).max(100_000),
+    /** Failure reason, shown next to the ❌ reaction. Never includes the raw transcript. */
+    error: z.string().trim().max(500).optional(),
+  })
+  .strict();
+
+export type AgentRunInput = z.infer<typeof agentRunSchema>;
+
 export type CommentAnchor = z.infer<typeof commentAnchorSchema>;
 
 export const createCommentSchema = z

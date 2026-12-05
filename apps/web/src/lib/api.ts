@@ -198,6 +198,28 @@ export interface AgentProgressView {
   ts: number;
 }
 
+/** Live run attached to a comment: latest phases/steps, ephemeral (never persisted). */
+export interface AgentRunLiveView {
+  comment_id: string;
+  handle: string;
+  phase: AgentProgressPhase;
+  /** Latest steps (tool calls), oldest first, capped client-side. Untrusted agent output. */
+  steps: string[];
+  started_at: number;
+  ts: number;
+}
+
+/** Persisted outcome of the latest daemon run on a comment (shown next to the ✅/❌ reaction). */
+export interface AgentRunSummaryView {
+  handle: string;
+  status: 'done' | 'error' | 'cancelled';
+  started_at: number;
+  ended_at: number;
+  duration_ms: number;
+  step_count: number;
+  error: string | null;
+}
+
 export interface CommentView {
   id: string;
   author_email: string | null;
@@ -216,6 +238,8 @@ export interface CommentView {
   reactions?: ReactionView[];
   /** M25: resolved `@mention` principals. */
   mentions?: CommentMentionView[];
+  /** Latest run summary per agent handle that worked on this comment (may be absent on old servers). */
+  agent_runs?: AgentRunSummaryView[];
 }
 
 export interface ArtifactView {
@@ -279,6 +303,16 @@ export interface GroupSummary {
   created_at: number;
   updated_at: number;
   member_count: number;
+}
+
+/** Live SCIM bearer token row from the operator console (revoked tokens are never listed). */
+export interface ScimTokenSummary {
+  id: string;
+  name: string;
+  prefix: string;
+  created_at: number;
+  last_used_at: number | null;
+  revoked_at: number | null;
 }
 
 export interface ConnectorSummary {
@@ -915,10 +949,11 @@ export const api = {
       body: JSON.stringify({ dry_run: dryRun }),
     }),
 
-  scimTokens: (): Promise<{ tokens: { id: string; name: string; prefix: string; revoked_at: number | null }[] }> =>
-    request('/api/v1/admin/scim-tokens'),
+  scimTokens: (): Promise<{ tokens: ScimTokenSummary[] }> => request('/api/v1/admin/scim-tokens'),
   createScimToken: (name: string): Promise<{ token: string }> =>
     request('/api/v1/admin/scim-tokens', { method: 'POST', body: JSON.stringify({ name }) }),
+  revokeScimToken: (id: string): Promise<{ ok: true }> =>
+    request(`/api/v1/admin/scim-tokens/${encodeURIComponent(id)}`, { method: 'DELETE' }),
 
   connectors: (): Promise<{ connectors: ConnectorSummary[] }> => request('/api/v1/admin/connectors'),
   createConnector: (input: {

@@ -35,7 +35,7 @@ import {
   api,
   ApiError,
   type AgentProgressPhase,
-  type AgentProgressView,
+  type AgentRunLiveView,
   type ArtifactView,
   type CommentAnchorView,
   type CommentView,
@@ -70,6 +70,8 @@ export interface ArtifactPageProps {
 }
 
 const MAX_DOWNLOAD_BYTES = 25 * 1024 * 1024;
+/** Live agent step feed: newest steps kept per active run (the feed is ephemeral). */
+const AGENT_STEP_FEED_MAX = 50;
 
 /** Types that open a live Yjs room (ED-2). */
 const COLLAB_TYPES = new Set([
@@ -133,13 +135,18 @@ export function ArtifactPage({ me }: ArtifactPageProps) {
   /* UI-UX U4: the gallery row menu deep-links with ?share=1 to open the share dialog. */
   useEffect(() => {
     if (searchParams.get('share') !== '1') return;
-    setSearchParams({}, { replace: true });
+    // Drop only this flag: other deep-link params (e.g. a board's ?card=) must survive.
+    const next = new URLSearchParams(searchParams);
+    next.delete('share');
+    setSearchParams(next, { replace: true });
     setShareOpen(true);
   }, [searchParams, setSearchParams]);
   /* M24: agent tool results link to `?proposals=1` so the reviewer lands on the diff. */
   useEffect(() => {
     if (searchParams.get('proposals') !== '1') return;
-    setSearchParams({}, { replace: true });
+    const next = new URLSearchParams(searchParams);
+    next.delete('proposals');
+    setSearchParams(next, { replace: true });
     setProposalsOpen(true);
   }, [searchParams, setSearchParams]);
   const [error, setError] = useState<{ status: number; message: string } | null>(null);
@@ -198,7 +205,7 @@ export function ArtifactPage({ me }: ArtifactPageProps) {
     }
   }, []);
   const eventSourceRef = useRef<EventSource | null>(null);
-  const [agentProgress, setAgentProgress] = useState<Record<string, AgentProgressView>>({});
+  const [agentProgress, setAgentProgress] = useState<Record<string, AgentRunLiveView>>({});
   const agentProgressTimersRef = useRef<Map<string, ReturnType<typeof setTimeout>>>(new Map());
 
   // Editors can edit directly by default unless the artifact requires proposals (owner & co-owner always edit directly).
@@ -576,6 +583,17 @@ export function ArtifactPage({ me }: ArtifactPageProps) {
     source.addEventListener('proposal_resolved', () => {
       void loadProposalCount();
     });
+    // Reactions (👀/✅/❌ from agents, or anyone else) arrive as comment_activity; without this
+    // listener they only showed up after a manual reload.
+    source.addEventListener('comment_activity', (event) => {
+      try {
+        const data = JSON.parse((event as MessageEvent<string>).data) as { comment_id?: unknown };
+        if (typeof data.comment_id !== 'string') return;
+        void refreshCommentsOnly(slug);
+      } catch {
+        /* ignore malformed frames */
+      }
+    });
     source.addEventListener('agent_progress', (event) => {
       try {
         const data = JSON.parse((event as MessageEvent<string>).data) as {
@@ -599,22 +617,36 @@ export function ArtifactPage({ me }: ArtifactPageProps) {
           agentProgressTimersRef.current.delete(key);
         }
         if (data.phase === 'done' || data.phase === 'cancelled' || data.phase === 'error') {
+          // The live feed is over; the persisted run summary takes over on the next comment refresh.
           setAgentProgress((current) => {
             if (!(key in current)) return current;
             const next = { ...current };
             delete next[key];
             return next;
           });
+          void refreshCommentsOnly(slug);
           return;
         }
-        const entry: AgentProgressView = {
-          comment_id: data.comment_id,
-          handle: data.handle,
-          phase: data.phase,
-          detail: typeof data.detail === 'string' ? data.detail : null,
-          ts: typeof data.ts === 'number' ? data.ts : Date.now(),
-        };
-        setAgentProgress((current) => ({ ...current, [key]: entry }));
+        const detail = typeof data.detail === 'string' ? data.detail.trim() : '';
+        setAgentProgress((current) => {
+          const previous = current[key];
+          // Only tool calls (`working` frames with a detail) become steps; phase notices like
+          // "starting" stay in the header line. Repeated identical steps are collapsed.
+          const steps = previous ? [...previous.steps] : [];
+          if (data.phase === 'working' && detail && steps[steps.length - 1] !== detail) {
+            steps.push(detail);
+            if (steps.length > AGENT_STEP_FEED_MAX) steps.splice(0, steps.length - AGENT_STEP_FEED_MAX);
+          }
+          const entry: AgentRunLiveView = {
+            comment_id: data.comment_id as string,
+            handle: data.handle as string,
+            phase: data.phase as AgentProgressPhase,
+            steps,
+            started_at: previous?.started_at ?? (typeof data.ts === 'number' ? data.ts : Date.now()),
+            ts: typeof data.ts === 'number' ? data.ts : Date.now(),
+          };
+          return { ...current, [key]: entry };
+        });
         const timer = setTimeout(() => {
           agentProgressTimersRef.current.delete(key);
           setAgentProgress((current) => {

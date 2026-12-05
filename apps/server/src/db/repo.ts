@@ -26,6 +26,7 @@ import type {
   CommentMention,
   CommentReaction,
   ConnectedAgent,
+  AgentRun,
   Folder,
   FolderGrant,
   Grant,
@@ -2900,9 +2901,10 @@ export class Repo {
     return row ? mapScimToken(row) : undefined;
   }
 
+  /** Live SCIM bearer tokens only (AC-7): revoked credentials never reappear in the operator list. */
   async listScimTokens(): Promise<ScimToken[]> {
     const rows = await this.query.all<Record<string, unknown>>(
-      sql`SELECT * FROM scim_tokens ORDER BY created_at DESC`,
+      sql`SELECT * FROM scim_tokens WHERE revoked_at IS NULL ORDER BY created_at DESC`,
     );
     return rows.map(mapScimToken);
   }
@@ -3070,6 +3072,47 @@ export class Repo {
       firstSeenAt: num(row.first_seen_at),
       lastSeenAt: num(row.last_seen_at),
     };
+  }
+
+  /* ------------------------- agent run summaries ------------------------- */
+
+  private static mapAgentRun(row: Record<string, unknown>): AgentRun {
+    return {
+      id: String(row.id),
+      artifactId: String(row.artifact_id),
+      commentId: String(row.comment_id),
+      handle: String(row.handle),
+      status: row.status === 'error' || row.status === 'cancelled' ? row.status : 'done',
+      startedAt: num(row.started_at),
+      endedAt: num(row.ended_at),
+      durationMs: num(row.duration_ms),
+      stepCount: num(row.step_count),
+      error: strOrNull(row.error),
+    };
+  }
+
+  /** Keep only the latest run per (comment, handle); the live step feed is never stored. */
+  async upsertAgentRun(run: AgentRun): Promise<void> {
+    await this.query.run(
+      sql`INSERT INTO agent_runs (id, artifact_id, comment_id, handle, status, started_at, ended_at, duration_ms, step_count, error)
+        VALUES (${run.id}, ${run.artifactId}, ${run.commentId}, ${run.handle}, ${run.status}, ${run.startedAt}, ${run.endedAt}, ${run.durationMs}, ${run.stepCount}, ${run.error})
+        ON CONFLICT (comment_id, handle) DO UPDATE SET
+          artifact_id = ${run.artifactId},
+          status = ${run.status},
+          started_at = ${run.startedAt},
+          ended_at = ${run.endedAt},
+          duration_ms = ${run.durationMs},
+          step_count = ${run.stepCount},
+          error = ${run.error}`,
+    );
+  }
+
+  async listAgentRuns(commentIds: string[]): Promise<AgentRun[]> {
+    if (commentIds.length === 0) return [];
+    const rows = await this.query.all<Record<string, unknown>>(
+      sql`SELECT * FROM agent_runs WHERE comment_id IN (${sql.join(commentIds.map((id) => sql`${id}`), sql`, `)}) ORDER BY ended_at DESC`,
+    );
+    return rows.map(Repo.mapAgentRun);
   }
 
   async findConnectedAgent(

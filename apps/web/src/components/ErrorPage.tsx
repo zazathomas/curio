@@ -419,7 +419,17 @@ function ErrorIllustration({ id }: { id: ErrorVariantId }) {
           <polyline points="110,82 140,97 170,82" stroke="var(--color-line)" strokeWidth="1.5" />
           <line x1="86" y1="108" x2="194" y2="108" stroke="var(--color-line)" strokeWidth="1" />
           <circle cx="100" cy="118" r="3" fill="var(--color-danger)" />
-          <text x="110" y="121" fill="var(--color-faint)" fontFamily="var(--font-mono)" fontSize="8.5">
+          {/* textLength pins the label to the base line's width so a wider monospace fallback
+              (Consolas, Courier New) can never push it past the illustration box. */}
+          <text
+            x="86"
+            y="121"
+            fill="var(--color-faint)"
+            fontFamily="var(--font-mono)"
+            fontSize="8.5"
+            textLength="108"
+            lengthAdjust="spacingAndGlyphs"
+          >
             LOCKED · SCOPE_DENIED
           </text>
         </svg>
@@ -528,7 +538,15 @@ function ErrorIllustration({ id }: { id: ErrorVariantId }) {
           <polygon points="116,38 164,38 140,66" fill="var(--color-surface-weak)" stroke="var(--color-line)" strokeWidth="1" />
           <line x1="140" y1="75" x2="140" y2="112" stroke="var(--color-warning)" strokeWidth="1.5" strokeDasharray="3 3" />
           <circle cx="140" cy="75" r="3.5" fill="var(--color-warning)" />
-          <text x="198" y="78" fill="var(--color-faint)" fontFamily="var(--font-mono)" fontSize="8.5">
+          <text
+            x="198"
+            y="78"
+            fill="var(--color-faint)"
+            fontFamily="var(--font-mono)"
+            fontSize="8.5"
+            textLength="60"
+            lengthAdjust="spacingAndGlyphs"
+          >
             429 · WAIT
           </text>
         </svg>
@@ -681,6 +699,14 @@ export function ErrorPage({ status, authenticated = false, detail, onRetry }: Er
             {variant.subtext}
           </p>
           {detail ? <p className="mt-3 font-mono text-xs text-[var(--color-faint)]">{detail}</p> : null}
+          {/* AC-8: a missing artifact answers 403 exactly like a forbidden one, so the copy must
+              cover both without implying the caller can tell them apart. */}
+          {status === 403 ? (
+            <p className="mt-3 text-xs leading-relaxed text-[var(--color-faint)]" data-testid="error-403-hint">
+              The link may be wrong, or the artifact may have been removed or not shared with you.
+              Curio gives the same answer for both so private artifacts stay private.
+            </p>
+          ) : null}
         </div>
 
         <div className="flex flex-wrap items-center justify-center gap-2">

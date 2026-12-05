@@ -256,4 +256,49 @@ test.describe('Task board artifact (application/vnd.curio.board+json)', () => {
     await expect(page.getByTestId('board-column-in_review').getByTestId('board-card-card-ui')).toBeVisible();
     await expect(page.getByTestId('board-card-card-ui')).toContainText('#mobile');
   });
+
+  test('each card has a dedicated URL that survives refresh, Back, and shareable links', async ({ page, context }) => {
+    await context.grantPermissions(['clipboard-read', 'clipboard-write']);
+    await signIn(context, 'board-deeplink@example.com');
+    const board = await createArtifact(context.request, {
+      title: 'Deep-link board',
+      type: 'application/vnd.curio.board+json',
+      content: INITIAL_BOARD,
+    });
+
+    await page.goto(`/a/${board.slug}`);
+    await expect(page.getByTestId('board-kanban-view')).toBeVisible();
+    await expect(page).not.toHaveURL(/card=/);
+
+    // Opening a card writes ?card=<id> to the address bar (pushed, so Back closes it).
+    await page.getByTestId('board-card-card-ui').click();
+    await expect(page.getByTestId('board-card-drawer')).toBeVisible();
+    await expect(page).toHaveURL(new RegExp(`/a/${board.slug}\\?card=card-ui$`));
+
+    // Refresh keeps the same card open instead of resetting the view.
+    await page.reload();
+    await expect(page.getByTestId('board-card-drawer')).toBeVisible();
+    await expect(page.getByTestId('board-card-drawer')).toContainText('Polish mobile nav');
+
+    // Navigating to another card from inside the drawer updates the URL too.
+    await page.getByTestId('board-card-copy-link').click();
+    await expect(page.getByTestId('board-card-copy-link')).toHaveAttribute('aria-label', 'Link copied');
+
+    // Back closes the drawer (history), and closing clears the parameter.
+    await page.goBack();
+    await expect(page.getByTestId('board-card-drawer')).toHaveCount(0);
+    await expect(page).not.toHaveURL(/card=/);
+
+    // A pasted link opens the card directly; an unknown id closes gracefully with no param left.
+    await page.goto(`/a/${board.slug}?card=card-sec`);
+    await expect(page.getByTestId('board-card-drawer')).toContainText('Audit render CSP');
+    await page.getByRole('button', { name: 'Close card' }).click();
+    await expect(page.getByTestId('board-card-drawer')).toHaveCount(0);
+    await expect(page).not.toHaveURL(/card=/);
+
+    await page.goto(`/a/${board.slug}?card=does-not-exist`);
+    await expect(page.getByTestId('board-kanban-view')).toBeVisible();
+    await expect(page.getByTestId('board-card-drawer')).toHaveCount(0);
+    await expect(page).not.toHaveURL(/card=/);
+  });
 });

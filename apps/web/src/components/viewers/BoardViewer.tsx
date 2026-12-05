@@ -1,6 +1,6 @@
 import { memo, useCallback, useEffect, useMemo, useRef, useState, type ReactElement } from 'react';
 import { CurioSelect } from '../CurioSelect';
-import { Link } from 'react-router-dom';
+import { Link, useSearchParams } from 'react-router-dom';
 import * as Dialog from '@radix-ui/react-dialog';
 import {
   ArrowLeft,
@@ -11,6 +11,7 @@ import {
   CornerDownRight,
   ExternalLink,
   GripVertical,
+  Link2,
   List,
   MessageSquare,
   Plus,
@@ -83,6 +84,8 @@ const DEFAULT_BOARD: BoardDocument = {
 };
 
 const MAX_CARDS = 500;
+/** Query-string key holding the open card id (`/a/<slug>?card=<id>`); exported for tests. */
+export const BOARD_CARD_PARAM = 'card';
 const MAX_LINKS = 20;
 const MAX_TAGS = 12;
 const MAX_TITLE_LENGTH = 200;
@@ -305,7 +308,30 @@ export function BoardViewer({
   const [assigneeFilter, setAssigneeFilter] = useState<'all' | 'agents' | 'people' | string>('all');
   const [priorityFilter, setPriorityFilter] = useState<'all' | BoardPriority>('all');
   const [typeFilter, setTypeFilter] = useState<'all' | BoardCardType>('all');
-  const [selectedCardId, setSelectedCardId] = useState<string | null>(null);
+  /* Deep-linkable cards: `?card=<id>` is the single source of truth for "which card is open",
+     so the drawer survives reloads, follows Back/Forward, and every card has a clickable URL.
+     Selection writes go through `setSelectedCardId` below (push on open, replace on close). */
+  const [searchParams, setSearchParams] = useSearchParams();
+  const selectedCardId = searchParams.get(BOARD_CARD_PARAM);
+  const setSelectedCardId = useCallback(
+    (update: string | null | ((current: string | null) => string | null)) => {
+      const closing = typeof update === 'function' ? null : update === null;
+      setSearchParams(
+        (prev) => {
+          const current = prev.get(BOARD_CARD_PARAM);
+          const next = typeof update === 'function' ? update(current) : update;
+          if (next === current) return prev;
+          const params = new URLSearchParams(prev);
+          if (next) params.set(BOARD_CARD_PARAM, next);
+          else params.delete(BOARD_CARD_PARAM);
+          return params;
+        },
+        // Closing replaces history so Back from a closed drawer leaves the artifact, not the card.
+        { replace: closing ?? true },
+      );
+    },
+    [setSearchParams],
+  );
   const [addingColumnId, setAddingColumnId] = useState<string | null>(null);
   const [newCardTitle, setNewCardTitle] = useState('');
   const [newCardAssignee, setNewCardAssignee] = useState('');
@@ -369,6 +395,16 @@ export function BoardViewer({
     window.addEventListener(ANCHOR_EVENTS.openBoardCard, onOpenBoardCard);
     return () => window.removeEventListener(ANCHOR_EVENTS.openBoardCard, onOpenBoardCard);
   }, []);
+
+  // A stale link (deleted card, unknown id) is cleaned up instead of leaving a dead ?card= behind.
+  useEffect(() => {
+    const id = searchParams.get(BOARD_CARD_PARAM);
+    if (id === null) return;
+    if (boardRef.current.cards.some((c) => c.id === id)) return;
+    const next = new URLSearchParams(searchParams);
+    next.delete(BOARD_CARD_PARAM);
+    setSearchParams(next, { replace: true });
+  }, [searchParams, setSearchParams]);
 
   const clearDragState = useCallback(() => {
     draggingCardIdRef.current = null;
@@ -1539,6 +1575,20 @@ function CardDetailDrawer({
 }) {
   // Local buffered text fields prevent per-keystroke full-board serialization (PERF-1, FUNC-12).
   const [titleDraft, setTitleDraft] = useState(card.title);
+  const [linkCopied, setLinkCopied] = useState(false);
+
+  // Every card has a stable URL (`?card=<id>`); copy it so the card can be linked from elsewhere.
+  const copyCardLink = async (): Promise<void> => {
+    const url = new URL(window.location.href);
+    url.searchParams.set(BOARD_CARD_PARAM, card.id);
+    try {
+      await navigator.clipboard.writeText(url.toString());
+      setLinkCopied(true);
+      window.setTimeout(() => setLinkCopied(false), 1500);
+    } catch {
+      /* Clipboard unavailable (permissions): the address bar already shows the link. */
+    }
+  };
   const [descriptionDraft, setDescriptionDraft] = useState(card.description ?? '');
   const [assigneeDraft, setAssigneeDraft] = useState(card.assignee ?? '');
   const [titleError, setTitleError] = useState<string | null>(null);
@@ -1949,6 +1999,17 @@ function CardDetailDrawer({
                 {card.id}
               </Dialog.Description>
             </div>
+            <button
+              type="button"
+              onClick={() => void copyCardLink()}
+              data-testid="board-card-copy-link"
+              aria-label={linkCopied ? 'Link copied' : 'Copy link to this card'}
+              title="Copy link to this card"
+              className="grid h-8 min-w-8 place-items-center gap-1 border border-[var(--color-line)] px-2 font-mono text-[11px] text-[var(--color-muted)] hover:text-[var(--color-ink)]"
+            >
+              <Link2 className="h-3.5 w-3.5" aria-hidden="true" />
+              {linkCopied ? <span aria-hidden="true">Copied</span> : null}
+            </button>
             <Dialog.Close asChild>
               <button
                 type="button"

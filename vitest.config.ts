@@ -21,6 +21,8 @@ export default defineConfig({
       'apps/server/test/**/*.test.ts',
       'apps/export-worker/test/**/*.test.ts',
       'apps/web/test/**/*.test.ts',
+      // Pure ESM helpers shared with the agent daemon script (scripts/lib/*.mjs).
+      'scripts/lib/**/*.test.mjs',
     ],
     environment: 'node',
     hookTimeout: 60_000,

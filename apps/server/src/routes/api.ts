@@ -42,6 +42,7 @@ import {
   artifactExpirySchema,
   agentHeartbeatSchema,
   agentProgressSchema,
+  agentRunSchema,
   reactionSchema,
   activityQuerySchema,
   templateToggleSchema,
@@ -359,8 +360,11 @@ export function apiRoutes(deps: ApiDeps): Hono<AppEnv> {
 
   app.get('/api/v1/sessions', async (c) => {
     const actor = requireActor(c);
-    const sessions = await deps.repo.listSessions(actor.userId);
     const now = Date.now();
+    // Live sessions only (WEB-6): revoked or expired sessions never reappear in the list.
+    const sessions = (await deps.repo.listSessions(actor.userId)).filter(
+      (session) => session.revokedAt === null && session.expiresAt > now,
+    );
     const mapped = sessions.map((session) => ({
       id: session.id,
       created_at: session.createdAt,
@@ -1214,6 +1218,13 @@ export function apiRoutes(deps: ApiDeps): Hono<AppEnv> {
     const actor = requireActor(c);
     const body = parseOrThrow(agentProgressSchema.safeParse(await c.req.json().catch(() => ({}))));
     return c.json(await deps.comments.publishAgentProgress(actor, body));
+  });
+
+  // Terminal run summary (duration, step count, status, error) persisted on the comment.
+  app.post('/api/v1/agents/run', async (c) => {
+    const actor = requireActor(c);
+    const body = parseOrThrow(agentRunSchema.safeParse(await c.req.json().catch(() => ({}))));
+    return c.json(await deps.comments.recordAgentRun(actor, body));
   });
 
   app.get('/api/v1/agents', async (c) => {

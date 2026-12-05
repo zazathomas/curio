@@ -608,3 +608,136 @@ describe('agent progress targeting (POST /api/v1/agents/progress)', () => {
     sub.unsubscribe();
   });
 });
+
+describe('run summaries (POST /api/v1/agents/run)', () => {
+  const runRequest = (h: Harness, token: string, body: Record<string, unknown>) =>
+    jsonRequest(h.app, '/api/v1/agents/run', {
+      method: 'POST',
+      headers: { authorization: `Bearer ${token}` },
+      body: JSON.stringify(body),
+    });
+  const baseRun = (slug: string, commentId: string) => ({
+    slug,
+    comment_id: commentId,
+    handle: 'pi-sec',
+    started_at: 1_700_000_000_000,
+    ended_at: 1_700_000_042_000,
+    duration_ms: 42_000,
+    step_count: 12,
+  });
+
+  it('persists the latest run per (comment, handle) and exposes it on the comment', async () => {
+    harness = await createHarness();
+    const owner = await signIn(harness, 'run-owner@example.com');
+    const artifact = await createArtifact(harness, owner, { content: '# Live doc\n' });
+    const token = await mintToken(harness, owner.userId, SCOPES, 'pi-sec');
+    const created = await webRequest(harness, owner, `/api/v1/artifacts/${artifact.slug}/comments`, {
+      method: 'POST',
+      body: { body: '@pi-sec check this' },
+    });
+    const commentId = (created.body as { comment: { id: string } }).comment.id;
+
+    // Done: no error is stored, even if one is sent.
+    const done = await runRequest(harness, token, { ...baseRun(artifact.slug, commentId), status: 'done', error: 'ignored' });
+    expect(done.status, JSON.stringify(done.body)).toBe(200);
+
+    const listed = await webRequest(harness, owner, `/api/v1/artifacts/${artifact.slug}/comments`);
+    const comment = (listed.body as { comments: { id: string; agent_runs: Record<string, unknown>[] }[] }).comments.find(
+      (c) => c.id === commentId,
+    );
+    expect(comment?.agent_runs).toHaveLength(1);
+    expect(comment?.agent_runs[0]).toMatchObject({
+      handle: 'pi-sec',
+      status: 'done',
+      duration_ms: 42_000,
+      step_count: 12,
+      error: null,
+    });
+    expect(comment?.agent_runs[0]).not.toHaveProperty('id');
+    expect(comment?.agent_runs[0]).not.toHaveProperty('artifactId');
+
+    // The artifact page's initial load (include_comments=true) carries the same summaries.
+    const withComments = await webRequest(harness, owner, `/api/v1/artifacts/${artifact.slug}?include_comments=true`);
+    const inline = (withComments.body as { comments: { id: string; agent_runs: { status: string }[] }[] }).comments.find(
+      (c) => c.id === commentId,
+    );
+    expect(inline?.agent_runs.map((run) => run.status)).toEqual(['done']);
+
+    // A failed re-run replaces the summary (one row per comment + handle) and keeps its reason.
+    const failed = await runRequest(harness, token, {
+      ...baseRun(artifact.slug, commentId),
+      status: 'error',
+      step_count: 3,
+      error: 'pi exited with code 1: tests failed',
+    });
+    expect(failed.status).toBe(200);
+    const rows = await harness.repo.listAgentRuns([commentId]);
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toMatchObject({ status: 'error', stepCount: 3, error: 'pi exited with code 1: tests failed' });
+
+    // Cancelled runs default to a neutral reason when none is supplied.
+    const cancelled = await runRequest(harness, token, { ...baseRun(artifact.slug, commentId), status: 'cancelled' });
+    expect(cancelled.status).toBe(200);
+    expect((await harness.repo.listAgentRuns([commentId]))[0]).toMatchObject({ status: 'cancelled', error: null });
+  });
+
+  it('applies the same targeting and access rules as the progress channel', async () => {
+    harness = await createHarness();
+    const owner = await signIn(harness, 'run-auth-owner@example.com');
+    const artifact = await createArtifact(harness, owner, { content: '# Live doc\n' });
+    const token = await mintToken(harness, owner.userId, SCOPES, 'pi-sec');
+    const other = await signIn(harness, 'run-stranger@example.com');
+    const created = await webRequest(harness, owner, `/api/v1/artifacts/${artifact.slug}/comments`, {
+      method: 'POST',
+      body: { body: 'nobody mentioned' },
+    });
+    const commentId = (created.body as { comment: { id: string } }).comment.id;
+
+    // Unauthenticated -> 401.
+    expect((await jsonRequest(harness.app, '/api/v1/agents/run', { method: 'POST', body: '{}' })).status).toBe(401);
+    // Stranger without a grant -> 403 access_denied.
+    const denied = await runRequest(harness, await mintToken(harness, other.userId, SCOPES, 'snooper'), {
+      ...baseRun(artifact.slug, commentId),
+      status: 'done',
+      handle: 'snooper',
+    });
+    expect(denied.status).toBe(403);
+    // Mentioned nowhere: the agent is not targeted.
+    const notTargeted = await runRequest(harness, token, { ...baseRun(artifact.slug, commentId), status: 'done' });
+    expect(notTargeted.status).toBe(403);
+    // Unknown comment -> 404.
+    const missing = await runRequest(harness, token, { ...baseRun(artifact.slug, 'does-not-exist'), status: 'done' });
+    expect(missing.status).toBe(404);
+    // Nothing was written.
+    expect(await harness.repo.listAgentRuns([commentId])).toEqual([]);
+  });
+
+  it('rejects malformed summaries with the limit and observed value', async () => {
+    harness = await createHarness();
+    const owner = await signIn(harness, 'run-validation@example.com');
+    const bad = await runRequest(harness, await mintToken(harness, owner.userId, SCOPES), {
+      slug: 'x',
+      comment_id: 'c',
+      handle: 'pi-sec',
+      status: 'finished',
+      started_at: 0,
+      ended_at: 10,
+      duration_ms: 10,
+      step_count: 1,
+    });
+    expect(bad.status).toBe(400);
+    const tooLong = await runRequest(harness, await mintToken(harness, owner.userId, SCOPES, 'pi-b'), {
+      slug: 'x',
+      comment_id: 'c',
+      handle: 'pi-b',
+      status: 'error',
+      started_at: 0,
+      ended_at: 10,
+      duration_ms: 10,
+      step_count: 1,
+      error: 'e'.repeat(501),
+    });
+    expect(tooLong.status).toBe(400);
+    expect(JSON.stringify(tooLong.body)).toMatch(/500/);
+  });
+});

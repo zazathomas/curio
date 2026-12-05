@@ -176,6 +176,77 @@ test.describe('responsive shell (UI-UX U2)', () => {
     await expect(settingsLink).not.toHaveAttribute('aria-current', 'page');
   });
 
+  test('desktop nav rail collapses to index markers and remembers the state', async ({ page }) => {
+    await signIn(page.context(), 'nav-collapse@example.com');
+    await page.goto('/settings');
+    const nav = page.getByRole('navigation', { name: 'Primary' });
+    const toggle = nav.getByRole('button', { name: 'Collapse navigation' });
+
+    // Expanded by default: full-width rail with visible labels.
+    await expect(toggle).toHaveAttribute('aria-expanded', 'true');
+    const expandedWidth = (await nav.boundingBox())?.width ?? 0;
+    expect(expandedWidth).toBeGreaterThanOrEqual(200);
+    await expect(nav.getByRole('link', { name: 'Settings' })).toBeVisible();
+
+    // Collapsed: narrower rail, labels leave the layout but keep their accessible names.
+    await toggle.click();
+    await expect(nav).toHaveAttribute('data-collapsed', 'true');
+    await expect(nav.getByRole('button', { name: 'Expand navigation' })).toHaveAttribute(
+      'aria-expanded',
+      'false',
+    );
+    await expect
+      .poll(async () => ((await nav.boundingBox())?.width ?? 0))
+      .toBeLessThan(80);
+    await expect(nav.getByRole('link', { name: 'Settings' })).toBeVisible();
+    await expect(nav.getByRole('link', { name: 'Settings' })).toHaveAttribute('aria-current', 'page');
+    await expectNoHorizontalOverflow(page);
+    // The toggle lives at the bottom of the rail in both states (below the last link).
+    const lastLink = nav.getByRole('link').last();
+    const toggleBelowLastLink = async (): Promise<void> => {
+      const toggleBox = await nav.getByTestId('nav-collapse-toggle').boundingBox();
+      const lastBox = await lastLink.boundingBox();
+      expect(toggleBox && lastBox && toggleBox.y >= lastBox.y + lastBox.height - 1).toBe(true);
+    };
+    await toggleBelowLastLink();
+
+    // The choice persists across reloads and toggling back restores the full rail.
+    await page.reload();
+    await expect(nav).toHaveAttribute('data-collapsed', 'true');
+    await nav.getByRole('button', { name: 'Expand navigation' }).click();
+    await expect(nav).not.toHaveAttribute('data-collapsed', 'true');
+    await expect
+      .poll(async () => ((await nav.boundingBox())?.width ?? 0))
+      .toBe(expandedWidth);
+    await toggleBelowLastLink();
+  });
+
+  test('signed-out visitors get no primary nav; it appears once signed in', async ({ browser }) => {
+    // Desktop, fresh context: no index rail and no hamburger, only brand + Sign in.
+    const desktop = await browser.newContext({ viewport: { width: 1280, height: 800 } });
+    const page = await desktop.newPage();
+    await page.goto('/settings');
+    await expect(page.getByRole('navigation', { name: 'Primary' })).toHaveCount(0);
+    await expect(page.getByRole('button', { name: 'Open navigation menu' })).toHaveCount(0);
+    await expect(page.getByRole('link', { name: 'Sign in' })).toBeVisible();
+
+    // Mobile, fresh context: the hamburger is gated too (no dead-end drawer).
+    const mobile = await browser.newContext({ viewport: MOBILE_VIEWPORT });
+    const mobilePage = await mobile.newPage();
+    await mobilePage.goto('/');
+    await expect(mobilePage.getByRole('button', { name: 'Open navigation menu' })).toHaveCount(0);
+    await expect(mobilePage.getByRole('navigation', { name: 'Primary' })).toHaveCount(0);
+    await mobile.close();
+
+    // Signing in restores the rail with the numbered links.
+    await signIn(desktop, 'nav-gated@example.com');
+    await page.goto('/settings');
+    const nav = page.getByRole('navigation', { name: 'Primary' });
+    await expect(nav).toBeVisible();
+    await expect(nav.getByRole('link', { name: 'Settings' })).toHaveAttribute('aria-current', 'page');
+    await desktop.close();
+  });
+
   test('header confirmations badge appears and increments when an agent queues HL-2 shares', async ({
     page,
   }) => {
@@ -728,6 +799,36 @@ test.describe('themes + operator console (UI-UX U6)', () => {
     );
     expect(early).toBe('dark');
     await expect(page.getByTestId('appearance-section').getByRole('radio', { name: 'Dark' })).toBeChecked();
+  });
+
+  test('operator console: SCIM token list drops revoked tokens', async ({ page }) => {
+    const context = page.context();
+    await signIn(context, 'operator@example.com');
+    await page.goto('/admin');
+
+    const list = page.getByTestId('scim-token-list');
+    await expect(list).toBeVisible();
+    await expect(list.getByTestId('scim-token-list-empty')).toBeVisible();
+
+    // Mint twice: each new credential appears in the list (secret shown once, never in the list).
+    await page.getByRole('button', { name: 'Mint SCIM token' }).click();
+    await expect(page.getByTestId('scim-token')).toBeVisible();
+    await page.getByRole('button', { name: 'Mint SCIM token' }).click();
+    await expect(list.getByTestId('scim-token-row')).toHaveCount(2);
+    // Only the 12-char prefix is listed; the 24-char secret is never rendered in the list.
+    await expect(list).toContainText(/scim_[A-Za-z0-9_-]{7}…/);
+    await expect(list).not.toContainText(/scim_[A-Za-z0-9_-]{20,}/);
+
+    // Revoke is a two-step confirmation; the row disappears once confirmed.
+    const first = list.getByTestId('scim-token-row').first();
+    await first.getByTestId('scim-token-revoke').click();
+    await first.getByTestId('scim-token-revoke-confirm').click();
+    await expect(list.getByTestId('scim-token-row')).toHaveCount(1);
+    await expect(page.getByText(/Revoked SCIM token/)).toBeVisible();
+
+    // Survives a reload (server-side filter, not just client state).
+    await page.reload();
+    await expect(list.getByTestId('scim-token-row')).toHaveCount(1);
   });
 
   test('operator console: KPI strip, audit chips, expandable details, branding', async ({ page }) => {

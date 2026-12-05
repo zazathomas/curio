@@ -10,6 +10,7 @@ import {
   type ConnectorSummary,
   type GroupSummary,
   type MeResponse,
+  type ScimTokenSummary,
 } from '../lib/api';
 import { ErrorPage } from '../components/ErrorPage';
 
@@ -117,6 +118,9 @@ export function AdminPage({ me }: AdminPageProps) {
   const [newGroupName, setNewGroupName] = useState('');
   const [groupMemberEmail, setGroupMemberEmail] = useState<Record<string, string>>({});
   const [scimToken, setScimToken] = useState<string | null>(null);
+  const [scimTokens, setScimTokens] = useState<ScimTokenSummary[]>([]);
+  // Two-step revoke (HL-2 pattern): the row shows Confirm/Cancel until resolved.
+  const [pendingRevokeScim, setPendingRevokeScim] = useState<ScimTokenSummary | null>(null);
   const [holdSlug, setHoldSlug] = useState('');
   const [holdReason, setHoldReason] = useState('');
   const [retentionReport, setRetentionReport] = useState<string | null>(null);
@@ -135,6 +139,7 @@ export function AdminPage({ me }: AdminPageProps) {
       setStorage(storageResult);
       setConnectors((await api.connectors().catch(() => ({ connectors: [] }))).connectors);
       setGroups((await api.groups().catch(() => ({ groups: [] }))).groups);
+      setScimTokens((await api.scimTokens().catch(() => ({ tokens: [] }))).tokens);
       // UI-UX U6: seed the branding editor with the live values.
       setBrandNameDraft(String(policyResult.policy.BRAND_NAME ?? 'Curio'));
       setBrandBannerTextDraft(String(policyResult.policy.BRAND_BANNER_TEXT ?? ''));
@@ -376,8 +381,25 @@ export function AdminPage({ me }: AdminPageProps) {
     try {
       const result = await api.createScimToken('idp');
       setScimToken(result.token);
+      // The new credential joins the list immediately (without its secret).
+      setScimTokens((await api.scimTokens()).tokens);
     } catch (err) {
       setError(err instanceof ApiError ? err.message : 'Could not mint a SCIM token.');
+    }
+  };
+
+  const revokeScimToken = async (): Promise<void> => {
+    if (!pendingRevokeScim) return;
+    setError(null);
+    setNotice(null);
+    try {
+      await api.revokeScimToken(pendingRevokeScim.id);
+      setPendingRevokeScim(null);
+      // Revoked credentials disappear from the operator list; the audit row keeps the history.
+      setScimTokens((await api.scimTokens()).tokens);
+      setNotice(`Revoked SCIM token "${pendingRevokeScim.name}".`);
+    } catch (err) {
+      setError(err instanceof ApiError ? err.message : 'Could not revoke the SCIM token.');
     }
   };
 
@@ -936,6 +958,59 @@ export function AdminPage({ me }: AdminPageProps) {
               {scimToken}
             </p>
           ) : null}
+          {/* Live SCIM tokens (AC-7): revoked credentials are never listed. */}
+          <ul
+            className="mt-3 divide-y divide-[var(--color-line)] border border-[var(--color-line)] text-xs"
+            aria-label="SCIM tokens"
+            data-testid="scim-token-list"
+          >
+            {scimTokens.map((token) => (
+              <li key={token.id} className="flex flex-wrap items-center gap-2 p-2" data-testid="scim-token-row">
+                <span className="font-medium text-[var(--color-ink)]">{token.name}</span>
+                <code className="font-mono text-[var(--color-muted)]">{token.prefix}…</code>
+                <span className="text-[var(--color-muted)]">
+                  minted {new Date(token.created_at).toLocaleDateString()}
+                </span>
+                <span className="text-[var(--color-muted)]">
+                  {token.last_used_at ? `last used ${new Date(token.last_used_at).toLocaleString()}` : 'never used'}
+                </span>
+                {pendingRevokeScim?.id === token.id ? (
+                  <span className="ml-auto flex items-center gap-2">
+                    <span className="text-[var(--color-danger)]">Revoke this token?</span>
+                    <button
+                      type="button"
+                      onClick={() => void revokeScimToken()}
+                      data-testid="scim-token-revoke-confirm"
+                      className="border border-[var(--color-danger)] bg-[var(--color-danger)] px-2 py-0.5 text-[var(--color-ink-inverted)]"
+                    >
+                      Revoke
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setPendingRevokeScim(null)}
+                      className="border border-[var(--color-line)] px-2 py-0.5 text-[var(--color-ink)]"
+                    >
+                      Cancel
+                    </button>
+                  </span>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() => setPendingRevokeScim(token)}
+                    data-testid="scim-token-revoke"
+                    className="ml-auto text-[var(--color-danger)] underline"
+                  >
+                    Revoke
+                  </button>
+                )}
+              </li>
+            ))}
+            {scimTokens.length === 0 ? (
+              <li className="p-2 text-[var(--color-muted)]" data-testid="scim-token-list-empty">
+                No active SCIM tokens.
+              </li>
+            ) : null}
+          </ul>
         </div>
       </section>
 

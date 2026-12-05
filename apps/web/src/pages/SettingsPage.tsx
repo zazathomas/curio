@@ -209,6 +209,10 @@ export function SettingsPage({ me }: SettingsPageProps) {
   const activeTokens = tokens.filter(
     (token) => !token.revoked_at && !(token.expires_at && token.expires_at <= now),
   );
+  // Live sessions only (WEB-6): the server already filters, this guards stale responses.
+  const activeSessions = sessions.filter(
+    (session) => !session.revoked_at && session.expires_at > now,
+  );
 
   const confirmRevokeSession = async (): Promise<void> => {
     if (!pendingRevokeSession) return;
@@ -496,24 +500,21 @@ export function SettingsPage({ me }: SettingsPageProps) {
         <h2 id="sessions-heading" className="font-mono text-base text-[var(--color-ink)]">
           Active sessions
         </h2>
-        <ul className="mt-3 divide-y divide-[var(--color-line)] border border-[var(--color-line)] text-sm">
-          {sessions.map((session) => (
-            <li key={session.id} className="flex flex-wrap items-center gap-2 p-3">
+        <ul className="mt-3 divide-y divide-[var(--color-line)] border border-[var(--color-line)] text-sm" data-testid="active-sessions-list">
+          {activeSessions.map((session) => (
+            <li key={session.id} className="flex flex-wrap items-center gap-2 p-3" data-testid="active-session-row">
               <span>{session.current ? 'This device' : (session.user_agent ?? 'Unknown device')}</span>
               <span className="text-xs text-[var(--color-muted)]">
                 {new Date(session.last_seen_at).toLocaleString()} · {session.ip ?? 'no ip'}
               </span>
-              {session.active ? (
-                <button type="button" onClick={() => setPendingRevokeSession(session)} className="ml-auto text-xs text-[var(--color-danger)] underline">
-                  Revoke
-                </button>
-              ) : (
-                <span className="ml-auto border border-[var(--color-line)] bg-[var(--color-surface-weak)] px-2 font-mono text-[11px] uppercase tracking-wide text-[var(--color-muted)]">
-                  {session.revoked_at ? 'revoked' : 'expired'}
-                </span>
-              )}
+              <button type="button" onClick={() => setPendingRevokeSession(session)} className="ml-auto text-xs text-[var(--color-danger)] underline">
+                Revoke
+              </button>
             </li>
           ))}
+          {activeSessions.length === 0 ? (
+            <li className="p-3 text-[var(--color-muted)]" data-testid="active-sessions-empty">No active sessions.</li>
+          ) : null}
         </ul>
       </section>
 

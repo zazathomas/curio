@@ -454,3 +454,26 @@ export const connectedAgents = pgTable(
     index('idx_connected_agents_last_seen').on(table.lastSeenAt),
   ],
 );
+
+/* ---------------- Agent run summaries (Live agent step feed) ------------ */
+
+/** Latest run summary per (comment, agent handle); the live step feed itself is ephemeral. */
+export const agentRuns = pgTable(
+  'agent_runs',
+  {
+    id: text('id').primaryKey(),
+    artifactId: text('artifact_id').notNull(),
+    commentId: text('comment_id').notNull(),
+    handle: text('handle').notNull(),
+    status: text('status').notNull(),
+    startedAt: bigint('started_at', { mode: 'number' }).notNull(),
+    endedAt: bigint('ended_at', { mode: 'number' }).notNull(),
+    durationMs: bigint('duration_ms', { mode: 'number' }).notNull(),
+    stepCount: integer('step_count').notNull().default(0),
+    error: text('error'),
+  },
+  (table) => [
+    uniqueIndex('idx_agent_runs_comment_handle').on(table.commentId, table.handle),
+    index('idx_agent_runs_artifact').on(table.artifactId),
+  ],
+);

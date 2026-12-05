@@ -483,3 +483,17 @@ export interface ConnectedAgent {
   firstSeenAt: number;
   lastSeenAt: number;
 }
+
+/** Persisted summary of the latest daemon run on a comment (Live agent step feed). */
+export interface AgentRun {
+  id: string;
+  artifactId: string;
+  commentId: string;
+  handle: string;
+  status: 'done' | 'error' | 'cancelled';
+  startedAt: number;
+  endedAt: number;
+  durationMs: number;
+  stepCount: number;
+  error: string | null;
+}

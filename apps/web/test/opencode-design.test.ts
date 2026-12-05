@@ -143,8 +143,10 @@ describe('OpenCode shell', () => {
     // Bracketed index markers rendered as `[n]` from the item position.
     expect(layout).toMatch(/\[\{index\}\]/);
     expect(layout).toMatch(/text-\[var\(--color-faint\)\]/);
-    // Desktop rail: sticky, quiet width, aria-current on the active route.
-    expect(layout).toMatch(/aria-label="Primary"[\s\S]{0,200}sticky top-24 hidden w-52 shrink-0 lg:block/);
+    // Desktop rail: sticky, collapsible (w-52 → w-14 via data-collapsed), aria-current on the active route.
+    expect(layout).toMatch(/aria-label="Primary"[\s\S]{0,200}sticky top-24 hidden w-52 shrink-0[^"]*lg:block/);
+    expect(layout).toMatch(/data-collapsed=\{navCollapsed \? 'true' : undefined\}/);
+    expect(layout).toMatch(/\bdata-collapsed:w-14\b/);
     expect(layout).toMatch(/aria-current=\{active \? 'page' : undefined\}/);
     // Same component powers the mobile drawer (single source of numbered links).
     const usages = layout.match(/<IndexNavLink/g) ?? [];
@@ -162,6 +164,37 @@ describe('OpenCode shell', () => {
     expect(layout).toMatch(/data-testid=\{showTestId \? 'confirmations-badge' : undefined\}/);
     // No pill radius on the badge (geometry is enforced globally, but keep the intent local).
     expect(layout).toMatch(/bg-\[var\(--color-warning\)\][^"`]*text-\[var\(--color-ink-inverted\)\]/);
+  });
+
+  it('makes the desktop index rail collapsible without losing accessible names or the pending badge', () => {
+    // State persists in localStorage and survives reloads; storage failures degrade to in-memory.
+    expect(layout).toMatch(/const NAV_COLLAPSED_KEY = 'curio\.nav\.collapsed'/);
+    expect(layout).toMatch(/localStorage\.getItem\(NAV_COLLAPSED_KEY\) === '1'/);
+    expect(layout).toMatch(/localStorage\.setItem\(NAV_COLLAPSED_KEY, collapsed \? '1' : '0'\)/);
+    // Toggle exposes expanded state and controls the list; labels flip with the state.
+    expect(layout).toMatch(/aria-expanded=\{!navCollapsed\}/);
+    expect(layout).toMatch(/aria-controls="primary-nav-list"/);
+    expect(layout).toMatch(/ul id="primary-nav-list"/);
+    expect(layout).toMatch(/aria-label=\{navCollapsed \? 'Expand navigation' : 'Collapse navigation'\}/);
+    // Collapsed links keep their accessible name (sr-only label) and a non-text pending indicator.
+    expect(layout).toMatch(/collapsed \? 'sr-only' : ''/);
+    expect(layout).toMatch(/\(\$\{pendingCount\} pending\)/);
+    expect(layout).toMatch(/collapsed=\{navCollapsed\}/);
+    // The mobile drawer shares the link component but never collapses.
+    const drawerCall = layout.match(/<MobileNavDrawer[\s\S]{0,200}\/>/)?.[0] ?? '';
+    expect(drawerCall).not.toMatch(/collapsed=/);
+    // Width transitions respect reduced-motion.
+    expect(layout).toMatch(/motion-reduce:transition-none/);
+  });
+
+  it('shows the primary nav rail and hamburger only to signed-in users', () => {
+    expect(layout).toMatch(/const showPrimaryNav = me !== null;/);
+    // Both the desktop rail and the mobile hamburger/drawer are gated on the same flag.
+    expect(layout).toMatch(/\{!isArtifactFullView && showPrimaryNav \? \(/);
+    expect(layout).toMatch(/\{showPrimaryNav \? \(\s*<button[\s\S]{0,400}aria-label="Open navigation menu"/);
+    expect(layout).toMatch(/\{showPrimaryNav \? \(\s*<MobileNavDrawer/);
+    // Anonymous visitors keep the Sign in action in the header.
+    expect(layout).toMatch(/<Link[\s\S]{0,400}to="\/auth\/signin"[\s\S]{0,200}Sign in/);
   });
 
   it('keeps the branding banner as a monospace architectural bar', () => {

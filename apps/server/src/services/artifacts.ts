@@ -1256,10 +1256,11 @@ export class ArtifactService {
     if (comments.length === 0) return [];
     const commentIds = comments.map((comment) => comment.id);
     const uniqueAuthorIds = [...new Set(comments.map((comment) => comment.authorId))];
-    const [reactions, allMentions, authorUsers] = await Promise.all([
+    const [reactions, allMentions, authorUsers, agentRuns] = await Promise.all([
       this.repo.listReactions(commentIds),
       this.repo.listMentionsForComments(commentIds),
       this.repo.findUsersByIds(uniqueAuthorIds),
+      this.repo.listAgentRuns(commentIds),
     ]);
     const reactionsByComment = new Map<string, typeof reactions>();
     for (const reaction of reactions) {
@@ -1311,6 +1312,18 @@ export class ArtifactService {
         anchor,
         reactions: aggregateReactions(reactionsByComment.get(comment.id) ?? [], viewerId),
         mentions: mentionsByComment.get(comment.id) ?? [],
+        // Latest persisted daemon run per handle (Live agent step feed); the step feed itself is ephemeral.
+        agent_runs: agentRuns
+          .filter((run) => run.commentId === comment.id)
+          .map((run) => ({
+            handle: run.handle,
+            status: run.status,
+            started_at: run.startedAt,
+            ended_at: run.endedAt,
+            duration_ms: run.durationMs,
+            step_count: run.stepCount,
+            error: run.error,
+          })),
       };
     });
   }

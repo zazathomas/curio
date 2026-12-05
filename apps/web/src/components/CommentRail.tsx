@@ -9,7 +9,8 @@ import {
 import {
   api,
   ApiError,
-  type AgentProgressView,
+  type AgentRunLiveView,
+  type AgentRunSummaryView,
   type CommentAnchorView,
   type CommentView,
   type ConnectedAgentView,
@@ -31,8 +32,8 @@ export interface CommentRailProps {
   onJump?: ((anchor: CommentAnchorView) => void) | undefined;
   /** Reactions are disabled on public artifacts (CO-3). */
   canReact?: boolean;
-  /** Ephemeral live progress updates for always-on agents working on comments. */
-  agentProgress?: AgentProgressView[] | undefined;
+  /** Ephemeral live runs (latest steps) for always-on agents working on comments. */
+  agentProgress?: AgentRunLiveView[] | undefined;
 }
 
 interface MentionCandidate {
@@ -42,6 +43,26 @@ interface MentionCandidate {
 }
 
 /** The `@token` immediately before the caret, if any (M25 autocomplete). */
+/** Human-readable duration for run summaries and the live feed (e.g. `42s`, `12m 05s`). */
+export function formatRunDuration(ms: number): string {
+  const totalSeconds = Math.max(0, Math.round(ms / 1000));
+  if (totalSeconds < 60) return `${totalSeconds}s`;
+  const minutes = Math.floor(totalSeconds / 60);
+  const seconds = totalSeconds % 60;
+  return `${minutes}m ${String(seconds).padStart(2, '0')}s`;
+}
+
+function runStatusLabel(status: AgentRunSummaryView['status']): string {
+  if (status === 'error') return 'failed';
+  if (status === 'cancelled') return 'was cancelled';
+  return 'completed';
+}
+
+/** Elapsed time of a live run; re-renders on every progress frame, so it stays roughly current. */
+function elapsedLabel(entry: AgentRunLiveView): string {
+  return `${formatRunDuration(Math.max(0, entry.ts - entry.started_at))} elapsed`;
+}
+
 export function activeMentionToken(text: string, caret: number): { start: number; query: string } | null {
   const before = text.slice(0, caret);
   const match = /(^|[\s(])@([A-Za-z0-9._%+-]*)$/.exec(before);
@@ -291,6 +312,33 @@ export function CommentRail({
     return () => document.removeEventListener('pointerdown', onPointerDown);
   }, [reactionPickerFor]);
 
+  const runSummaryList = (comment: CommentView): React.ReactElement | null => {
+    const runs = comment.agent_runs ?? [];
+    if (runs.length === 0) return null;
+    return (
+      <ul className="mt-1.5 space-y-1" data-testid="agent-run-summaries">
+        {runs.map((run) => (
+          <li
+            key={run.handle}
+            className="border border-[var(--color-line)] bg-[var(--color-surface-weak)] px-2 py-1 font-mono text-[11px] text-[var(--color-ink-soft)]"
+            data-testid="agent-run-summary"
+            data-run-status={run.status}
+          >
+            <span aria-hidden="true">{run.status === 'done' ? '✅' : run.status === 'error' ? '❌' : '🚫'}</span>{' '}
+            <span className="text-[var(--color-ink)]">@{run.handle}</span> {runStatusLabel(run.status)} in{' '}
+            {formatRunDuration(run.duration_ms)} · {run.step_count} step{run.step_count === 1 ? '' : 's'}
+            {/* Error text comes from the agent process; rendered as text only. */}
+            {run.status === 'error' && run.error ? (
+              <span className="mt-0.5 block break-words text-[var(--color-danger)]" data-testid="agent-run-error">
+                {run.error}
+              </span>
+            ) : null}
+          </li>
+        ))}
+      </ul>
+    );
+  };
+
   const reactionRow = (comment: CommentView, mineAlignment: boolean): React.ReactElement | null => {
     const active = (comment.reactions ?? []).filter((entry) => entry.count > 0);
     const pickerOpen = reactionPickerFor === comment.id;
@@ -515,25 +563,42 @@ export function CommentRail({
 
         {mentionChipList(comment)}
         {reactionRow(comment, false)}
+        {runSummaryList(comment)}
 
         {(() => {
           const active = agentProgress.filter((entry) => entry.comment_id === comment.id);
           if (active.length === 0) return null;
           return (
-            <div className="mt-1.5 space-y-1" role="status" aria-live="polite" data-testid="agent-progress-indicator">
+            <div className="mt-1.5 space-y-2" role="status" aria-live="polite" data-testid="agent-progress-indicator">
               {active.map((entry) => (
-                <p
+                <div
                   key={`${entry.comment_id}:${entry.handle}`}
-                  className="flex items-center gap-1.5 border border-[var(--color-info)] bg-[var(--color-info-soft)] px-2 py-1 font-mono text-[11px] text-[var(--color-info)]"
+                  className="border border-[var(--color-info)] bg-[var(--color-info-soft)] px-2 py-1.5 font-mono text-[11px] text-[var(--color-info)]"
+                  data-testid="agent-step-feed"
                 >
-                  <span
-                    className="inline-block h-1.5 w-1.5 shrink-0 animate-pulse bg-[var(--color-info)]"
-                    aria-hidden="true"
-                  />
-                  <span className="min-w-0 flex-1 truncate">
-                    @{entry.handle} is {entry.phase}…{entry.detail ? ` (${entry.detail})` : ''} · react 🚫 to cancel
-                  </span>
-                </p>
+                  <p className="flex items-center gap-1.5">
+                    <span
+                      className="inline-block h-1.5 w-1.5 shrink-0 animate-pulse bg-[var(--color-info)]"
+                      aria-hidden="true"
+                    />
+                    <span className="min-w-0 flex-1 truncate">
+                      @{entry.handle} is {entry.phase}… · {elapsedLabel(entry)} · react 🚫 to cancel
+                    </span>
+                  </p>
+                  {/* Step text is untrusted tool output: rendered as text only, never as markup. */}
+                  {entry.steps.length > 0 ? (
+                    <ol className="mt-1 max-h-48 space-y-0.5 overflow-y-auto" aria-label="Steps" data-testid="agent-step-list">
+                      {entry.steps.map((step, index) => (
+                        <li key={`${index}:${step}`} className="flex gap-1.5 text-[var(--color-ink)]" data-testid="agent-step">
+                          <span aria-hidden="true" className="shrink-0 text-[var(--color-muted)]">
+                            {String(index + 1).padStart(2, '0')}
+                          </span>
+                          <span className="min-w-0 flex-1 break-words">{step}</span>
+                        </li>
+                      ))}
+                    </ol>
+                  ) : null}
+                </div>
               ))}
             </div>
           );

@@ -591,3 +591,32 @@ describe('#13: GET /api/v1/sessions synthetic current session for local_dev and 
     expect(sessions[0]?.current).toBe(true);
   });
 });
+
+describe('#13b: GET /api/v1/sessions hides revoked sessions (WEB-6)', () => {
+  it('lists only live sessions after another session is revoked', async () => {
+    harness = await createHarness();
+    const first = await signIn(harness, 'sessions-live@example.com');
+    // A second, independent session for the same user.
+    const secondLogin = await jsonRequest(harness.app, '/auth/local-login', {
+      method: 'POST',
+      body: JSON.stringify({ email: 'sessions-live@example.com' }),
+    });
+    expect(secondLogin.status).toBe(200);
+
+    type Row = { id: string; current: boolean; active: boolean; revoked_at: number | null };
+    const before = (await webRequest(harness, first, '/api/v1/sessions')).body as { sessions: Row[] };
+    expect(before.sessions).toHaveLength(2);
+    expect(before.sessions.every((session) => session.active && session.revoked_at === null)).toBe(true);
+    const other = before.sessions.find((session) => !session.current);
+    expect(other).toBeTruthy();
+
+    const revoked = await webRequest(harness, first, `/api/v1/sessions/${other!.id}`, { method: 'DELETE' });
+    expect(revoked.status).toBe(200);
+
+    const after = (await webRequest(harness, first, '/api/v1/sessions')).body as { sessions: Row[] };
+    expect(after.sessions.map((session) => session.id)).not.toContain(other!.id);
+    expect(after.sessions).toHaveLength(1);
+    expect(after.sessions[0]?.current).toBe(true);
+    expect(after.sessions[0]?.revoked_at).toBeNull();
+  });
+});

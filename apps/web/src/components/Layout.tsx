@@ -1,7 +1,19 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { Link, useLocation } from 'react-router-dom';
 import * as Dialog from '@radix-ui/react-dialog';
-import { Command, Contrast, HelpCircle, Home, LogOut, Menu, Monitor, Moon, Sun } from 'lucide-react';
+import {
+  Command,
+  Contrast,
+  HelpCircle,
+  Home,
+  LogOut,
+  Menu,
+  Monitor,
+  Moon,
+  PanelLeftClose,
+  PanelLeftOpen,
+  Sun,
+} from 'lucide-react';
 import { api } from '../lib/api';
 import { cycleTheme, THEME_LABELS, useTheme } from '../lib/theme';
 import { useAnnounce } from './LiveAnnouncer';
@@ -114,6 +126,41 @@ function useNavItems(isOperator: boolean): NavItem[] {
 function isNavActive(pathname: string, to: string): boolean {
   if (to === '/') return pathname === '/';
   return pathname === to || pathname.startsWith(`${to}/`);
+}
+
+/* ------------------------------------------------------------------ */
+/* Collapsible desktop nav rail                                        */
+/* ------------------------------------------------------------------ */
+
+/** localStorage key for the desktop index rail's collapsed state. */
+const NAV_COLLAPSED_KEY = 'curio.nav.collapsed';
+
+function readNavCollapsed(): boolean {
+  try {
+    return window.localStorage.getItem(NAV_COLLAPSED_KEY) === '1';
+  } catch {
+    return false;
+  }
+}
+
+function writeNavCollapsed(collapsed: boolean): void {
+  try {
+    window.localStorage.setItem(NAV_COLLAPSED_KEY, collapsed ? '1' : '0');
+  } catch {
+    /* Storage unavailable: the toggle still works for this page load. */
+  }
+}
+
+/** Collapsed state of the desktop index rail, persisted across page loads. */
+function useNavCollapsed(): [boolean, () => void] {
+  const [collapsed, setCollapsed] = useState(readNavCollapsed);
+  const toggle = useCallback(() => {
+    setCollapsed((current) => {
+      writeNavCollapsed(!current);
+      return !current;
+    });
+  }, []);
+  return [collapsed, toggle];
 }
 
 const BANNER_TONE_CLASS: Record<Branding['banner_tone'], string> = {
@@ -284,6 +331,10 @@ export function Layout({
   }, [location.pathname]);
 
   const navItems = useNavItems(Boolean(me?.is_operator));
+  const [navCollapsed, toggleNavCollapsed] = useNavCollapsed();
+  /* Primary nav is a signed-in surface (WEB-8): anonymous visitors only get the
+     brand mark and the Sign in action, never the index rail or the hamburger. */
+  const showPrimaryNav = me !== null;
   const brandName = branding?.name?.trim() || 'Curio';
   const bannerText = branding?.banner_text?.trim() ?? '';
   const bannerTone = branding?.banner_tone ?? 'neutral';
@@ -333,15 +384,17 @@ export function Layout({
             </div>
           ) : (
           <div className="safe-x mx-auto flex h-14 w-full max-w-[110rem] items-center gap-3 px-4 lg:h-16">
-            <button
-              type="button"
-              className="grid min-h-[44px] min-w-[44px] place-items-center border border-[var(--color-line)] text-[var(--color-ink)] hover:bg-[var(--color-surface-hover)] lg:hidden"
-              aria-label="Open navigation menu"
-              aria-expanded={navOpen}
-              onClick={() => setNavOpen(true)}
-            >
-              <Menu className="h-4 w-4" aria-hidden="true" />
-            </button>
+            {showPrimaryNav ? (
+              <button
+                type="button"
+                className="grid min-h-[44px] min-w-[44px] place-items-center border border-[var(--color-line)] text-[var(--color-ink)] hover:bg-[var(--color-surface-hover)] lg:hidden"
+                aria-label="Open navigation menu"
+                aria-expanded={navOpen}
+                onClick={() => setNavOpen(true)}
+              >
+                <Menu className="h-4 w-4" aria-hidden="true" />
+              </button>
+            ) : null}
             <BrandMark name={brandName} logoUrl={branding?.logo_url} />
             <div className="ml-auto flex items-center gap-2 text-sm">
               {headerActions}
@@ -401,15 +454,17 @@ export function Layout({
         </header>
 
         {/* Mobile navigation drawer (UI-UX U2, < lg): same numbered monospace links. */}
-        <MobileNavDrawer
-          open={navOpen}
-          onOpenChange={setNavOpen}
-          pathname={location.pathname}
-          navItems={navItems}
-          pendingCount={pendingCount}
-          me={me}
-          onSignOut={onSignOut}
-        />
+        {showPrimaryNav ? (
+          <MobileNavDrawer
+            open={navOpen}
+            onOpenChange={setNavOpen}
+            pathname={location.pathname}
+            navItems={navItems}
+            pendingCount={pendingCount}
+            me={me}
+            onSignOut={onSignOut}
+          />
+        ) : null}
 
         <div
           data-app-content
@@ -420,14 +475,16 @@ export function Layout({
               : 'mx-auto flex w-full max-w-[110rem] flex-1 items-start gap-8 px-4 py-6'
           }
         >
-          {/* Editorial left index rail (desktop lg+): hidden on full-mode artifact views. */}
-          {!isArtifactFullView ? (
+          {/* Editorial left index rail (desktop lg+): hidden on full-mode artifact views
+              and for anonymous visitors. */}
+          {!isArtifactFullView && showPrimaryNav ? (
           <nav
             aria-label="Primary"
             data-app-nav
-            className="sticky top-24 hidden w-52 shrink-0 lg:block self-start"
+            data-collapsed={navCollapsed ? 'true' : undefined}
+            className="group sticky top-24 hidden w-52 shrink-0 self-start transition-[width] duration-150 lg:block data-collapsed:w-14 motion-reduce:transition-none"
           >
-            <ul className="flex flex-col">
+            <ul id="primary-nav-list" className="flex flex-col">
               {navItems.map((item, index) => (
                 <li key={item.to}>
                   <IndexNavLink
@@ -436,11 +493,32 @@ export function Layout({
                     index={index + 1}
                     active={isNavActive(location.pathname, item.to)}
                     pendingCount={item.to === '/confirmations' ? pendingCount : 0}
+                    collapsed={navCollapsed}
                     showTestId
                   />
                 </li>
               ))}
             </ul>
+            {/* Collapse toggle (desktop only) sits below the links: shrinks the rail to bare
+                index markers, and expands it again from the same spot. */}
+            <div className="mt-1 flex justify-end data-collapsed:justify-center">
+              <button
+                type="button"
+                data-testid="nav-collapse-toggle"
+                className="grid min-h-[36px] min-w-[36px] place-items-center border border-transparent text-[var(--color-muted)] hover:bg-[var(--color-surface-hover)] hover:text-[var(--color-ink)] focus-visible:border-[var(--color-line)]"
+                aria-expanded={!navCollapsed}
+                aria-controls="primary-nav-list"
+                aria-label={navCollapsed ? 'Expand navigation' : 'Collapse navigation'}
+                title={navCollapsed ? 'Expand navigation' : 'Collapse navigation'}
+                onClick={toggleNavCollapsed}
+              >
+                {navCollapsed ? (
+                  <PanelLeftOpen className="h-4 w-4" aria-hidden="true" />
+                ) : (
+                  <PanelLeftClose className="h-4 w-4" aria-hidden="true" />
+                )}
+              </button>
+            </div>
           </nav>
           ) : null}
 
@@ -561,7 +639,10 @@ function BrandMark({ name, logoUrl }: { name: string; logoUrl?: string | undefin
 /**
  * Numbered monospace index link (OpenCode design language §1.4): muted bracketed
  * index marker, ink text on the active route, and a 2px left ink bar for the active
- * section. 44px minimum touch target in the mobile drawer.
+ * section. 44px minimum touch target in the mobile drawer. When `collapsed`
+ * (desktop rail), only the index marker stays visible: the label becomes
+ * screen-reader-only and the pending badge shrinks to a corner dot, so the
+ * accessible name and the live count survive the narrower rail.
  */
 function IndexNavLink({
   to,
@@ -571,6 +652,7 @@ function IndexNavLink({
   pendingCount,
   onNavigate,
   showTestId = false,
+  collapsed = false,
 }: {
   to: string;
   label: string;
@@ -579,13 +661,18 @@ function IndexNavLink({
   pendingCount?: number;
   onNavigate?: () => void;
   showTestId?: boolean;
+  collapsed?: boolean;
 }) {
+  const showPending = Boolean(pendingCount && pendingCount > 0);
   return (
     <Link
       to={to}
       aria-current={active ? 'page' : undefined}
       onClick={onNavigate}
-      className={`flex min-h-[44px] items-center gap-2 border-l-2 py-1.5 pl-2.5 pr-2 font-mono text-sm ${
+      title={collapsed ? label : undefined}
+      className={`relative flex min-h-[44px] items-center border-l-2 py-1.5 font-mono text-sm ${
+        collapsed ? 'justify-center px-0' : 'gap-2 pl-2.5 pr-2'
+      } ${
         active
           ? 'border-[var(--color-ink)] bg-[var(--color-surface-hover)] font-medium text-[var(--color-ink)]'
           : 'border-transparent text-[var(--color-ink-soft)] hover:bg-[var(--color-surface-hover)] hover:text-[var(--color-ink)] focus-visible:bg-[var(--color-surface-hover)]'
@@ -594,14 +681,25 @@ function IndexNavLink({
       <span aria-hidden="true" className="text-[var(--color-faint)]">
         [{index}]
       </span>
-      <span className="min-w-0 flex-1 truncate text-[var(--font-sans)]">{label}</span>
-      {pendingCount && pendingCount > 0 ? (
-        <span
-          className="grid min-w-5 place-items-center bg-[var(--color-warning)] px-1.5 py-0.5 font-mono text-xs font-medium text-[var(--color-ink-inverted)]"
-          data-testid={showTestId ? 'confirmations-badge' : undefined}
-        >
-          {pendingCount}
-        </span>
+      <span className={`min-w-0 flex-1 truncate text-[var(--font-sans)] ${collapsed ? 'sr-only' : ''}`}>
+        {label}
+        {collapsed && showPending ? ` (${pendingCount} pending)` : ''}
+      </span>
+      {showPending ? (
+        collapsed ? (
+          <span
+            aria-hidden="true"
+            className="absolute right-1 top-1 h-2 w-2 bg-[var(--color-warning)]"
+            data-testid={showTestId ? 'confirmations-badge' : undefined}
+          />
+        ) : (
+          <span
+            className="grid min-w-5 place-items-center bg-[var(--color-warning)] px-1.5 py-0.5 font-mono text-xs font-medium text-[var(--color-ink-inverted)]"
+            data-testid={showTestId ? 'confirmations-badge' : undefined}
+          >
+            {pendingCount}
+          </span>
+        )
       ) : null}
     </Link>
   );
