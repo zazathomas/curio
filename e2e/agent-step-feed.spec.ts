@@ -1,4 +1,4 @@
-import { expect, test } from '@playwright/test';
+import { expect, test, type Page } from '@playwright/test';
 import { APP_ORIGIN, createAgentToken, createArtifact, signIn } from './helpers';
 
 /**
@@ -7,6 +7,33 @@ import { APP_ORIGIN, createAgentToken, createArtifact, signIn } from './helpers'
  * The daemon itself is exercised by scripts/lib/agent-run-events.test.mjs; here we drive the same
  * wire protocol a daemon would.
  */
+
+/**
+ * Navigate to an artifact and resolve once its SSE stream has answered. The server subscribes to
+ * the broker before writing the first frame, so progress published after this resolves is delivered
+ * instead of racing the subscription and being dropped.
+ */
+async function openWithLiveStream(page: Page, slug: string, url = `/a/${slug}`): Promise<void> {
+  const stream = page.waitForResponse((response) =>
+    response.url().endsWith(`/api/artifacts/${slug}/events`),
+  );
+  await page.goto(url);
+  expect((await stream).status(), 'artifact event stream should open').toBe(200);
+}
+
+/** Minimal board whose first card carries the agent-anchored comment. */
+const STEP_FEED_BOARD = JSON.stringify(
+  {
+    version: 1,
+    columns: [{ id: 'todo', title: 'To Do' }],
+    cards: [
+      { id: 'card-csp', column_id: 'todo', type: 'task', title: 'Audit render CSP', assignee: '@zee' },
+      { id: 'card-docs', column_id: 'todo', type: 'task', title: 'Write deployment runbook', assignee: '@zee' },
+    ],
+  },
+  null,
+  2,
+);
 
 test.describe('live agent step feed', () => {
   test('tool calls stream under the comment and the run summary replaces them when done', async ({ page }) => {
@@ -23,7 +50,7 @@ test.describe('live agent step feed', () => {
     expect(created.status(), await created.text()).toBe(201);
     const commentId = (await created.json()).comment.id as string;
 
-    await page.goto(`/a/${slug}`);
+    await openWithLiveStream(page, slug);
     await page.getByRole('button', { name: /Comments/ }).click();
     const rail = page.getByRole('region', { name: 'Comments' });
     await expect(rail).toContainText('@zee please check this');
@@ -130,5 +157,116 @@ test.describe('live agent step feed', () => {
     expect((await react('👀', 'DELETE')).status()).toBe(200);
     await expect(row.getByTestId('reaction-👀')).toHaveCount(0);
     await expect(row.getByTestId('reaction-✅')).toBeVisible();
+  });
+
+  test('a board card drawer shows the live step feed and then the persisted run summary without a reload', async ({
+    page,
+  }) => {
+    const context = page.context();
+    await signIn(context, 'step-feed-board-owner@example.com');
+    const token = await createAgentToken(context.request, ['curio:read', 'curio:comment']);
+    const { slug } = await createArtifact(context.request, {
+      title: 'Step feed board',
+      type: 'application/vnd.curio.board+json',
+      content: STEP_FEED_BOARD,
+    });
+
+    // A comment anchored to the card that addresses the agent (the progress channel refuses
+    // untargeted handles). The drawer finds it through the `board_card` anchor, not the side rail.
+    const created = await context.request.post(`/api/v1/artifacts/${slug}/comments`, {
+      data: {
+        body: '@zee please audit this card',
+        anchor: { kind: 'board_card', cardId: 'card-csp', cardTitle: 'Audit render CSP' },
+      },
+      headers: { origin: APP_ORIGIN },
+    });
+    expect(created.status(), await created.text()).toBe(201);
+    const commentId = (await created.json()).comment.id as string;
+
+    // Open the card through its deep link; the drawer lists the comment with no run attached yet.
+    await openWithLiveStream(page, slug, `/a/${slug}?card=card-csp`);
+    const drawer = page.getByTestId('board-card-drawer');
+    await expect(drawer).toContainText('@zee please audit this card');
+    await expect(drawer.getByTestId('agent-step-feed')).toHaveCount(0);
+    await expect(drawer.getByTestId('agent-run-summary')).toHaveCount(0);
+    // A reload recreates <body>, so this attribute surviving proves every update below was live.
+    await page.evaluate(() => {
+      document.body.dataset.e2eDocument = 'original';
+    });
+
+    const progress = async (phase: string, detail?: string): Promise<void> => {
+      const response = await context.request.post('/api/v1/agents/progress', {
+        data: { slug, comment_id: commentId, handle: 'zee', phase, ...(detail ? { detail } : {}) },
+        headers: { authorization: `Bearer ${token}` },
+      });
+      expect(response.status(), await response.text()).toBe(200);
+    };
+
+    // The run opens with a phase notice, which stays in the header line and is not a step.
+    await progress('thinking', 'starting');
+    const feed = drawer.getByTestId('agent-step-feed');
+    await expect(feed).toBeVisible();
+    await expect(feed).toContainText('@zee is thinking');
+    await expect(drawer.getByTestId('agent-step')).toHaveCount(0);
+
+    // Tool calls become numbered steps inside the drawer; step text is untrusted and renders as text.
+    await progress('working', 'read: apps/web/src/components/viewers/BoardViewer.tsx');
+    await progress('working', 'bash: pnpm exec playwright test e2e/board-artifact.spec.ts');
+    await progress('working', '<img src=x onerror=alert(1)>');
+    const steps = drawer.getByTestId('agent-step');
+    await expect(steps).toHaveCount(3);
+    await expect(steps.nth(0)).toContainText('read: apps/web/src/components/viewers/BoardViewer.tsx');
+    await expect(steps.nth(1)).toContainText('bash: pnpm exec playwright test e2e/board-artifact.spec.ts');
+    await expect(steps.nth(2)).toContainText('<img src=x onerror=alert(1)>');
+    await expect(drawer.locator('img')).toHaveCount(0);
+    await expect(feed).toContainText('react 🚫 to cancel');
+
+    // The feed belongs to the card its comment is anchored to: another card's drawer stays clean,
+    // and reopening the first card shows the same live run (it never left ArtifactPage state).
+    await page.getByRole('button', { name: 'Close card' }).click();
+    await expect(drawer).toHaveCount(0);
+    await page.getByTestId('board-card-card-docs').click();
+    await expect(page.getByTestId('board-card-title-button')).toHaveText('Write deployment runbook');
+    await expect(drawer).not.toContainText('@zee please audit this card');
+    await expect(drawer.getByTestId('agent-step-feed')).toHaveCount(0);
+    await page.getByRole('button', { name: 'Close card' }).click();
+    await page.getByTestId('board-card-card-csp').click();
+    await expect(page.getByTestId('board-card-title-button')).toHaveText('Audit render CSP');
+    await expect(drawer.getByTestId('agent-step')).toHaveCount(3);
+
+    // The run completes: the daemon records the outcome, then posts the terminal frame. The
+    // comment refetch replaces the live feed with the persisted summary in the same drawer.
+    const recorded = await context.request.post('/api/v1/agents/run', {
+      data: {
+        slug,
+        comment_id: commentId,
+        handle: 'zee',
+        status: 'done',
+        started_at: Date.now() - 5_000,
+        ended_at: Date.now(),
+        duration_ms: 5_000,
+        step_count: 3,
+      },
+      headers: { authorization: `Bearer ${token}` },
+    });
+    expect(recorded.status(), await recorded.text()).toBe(200);
+    await progress('done');
+
+    await expect(drawer.getByTestId('agent-step-feed')).toHaveCount(0);
+    const summary = drawer.getByTestId('agent-run-summary');
+    await expect(summary).toBeVisible();
+    await expect(summary).toHaveAttribute('data-run-status', 'done');
+    await expect(summary).toContainText('@zee completed in 5s · 3 steps');
+    await expect(summary.getByTestId('agent-run-error')).toHaveCount(0);
+
+    // Both views rendered on the original document: no reload, and the deep link is intact.
+    expect(await page.evaluate(() => document.body.dataset.e2eDocument)).toBe('original');
+    await expect(page).toHaveURL(new RegExp(`/a/${slug}\\?card=card-csp$`));
+
+    // The summary survives a reload on the card deep link; the steps never do.
+    await page.reload();
+    await expect(drawer.getByTestId('board-card-title-button')).toHaveText('Audit render CSP');
+    await expect(drawer.getByTestId('agent-run-summary')).toContainText('completed in 5s · 3 steps');
+    await expect(drawer.getByTestId('agent-step-feed')).toHaveCount(0);
   });
 });

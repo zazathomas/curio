@@ -241,7 +241,8 @@ test.describe('UI checklist regression fixes (#2, #5, #6, #7, #8, #9, #10, #11, 
     await signIn(context, 'sessions-list@example.com');
     await page.goto('/settings');
     const list = page.getByTestId('active-sessions-list');
-    await expect(list.getByTestId('active-session-row')).toHaveCount(1);
+    const rows = list.getByTestId('active-session-row');
+    await expect(rows).toHaveCount(1);
     await expect(list).toContainText('This device');
 
     // A second real session for the same user appears, then disappears once revoked via the API.
@@ -250,19 +251,32 @@ test.describe('UI checklist regression fixes (#2, #5, #6, #7, #8, #9, #10, #11, 
     const cookies = (await context.cookies()).filter((cookie) => cookie.name === 'curio_session');
     expect(cookies.length).toBeGreaterThan(0);
     await page.reload();
-    await expect(list.getByTestId('active-session-row')).toHaveCount(2);
+    await expect(rows).toHaveCount(2);
 
+    // Identify each row by its own text rather than by position: the browser's session is the one
+    // marked "This device", the API-created session carries its own user agent.
+    const current = rows.filter({ hasText: 'This device' });
+    await expect(current).toHaveCount(1);
     const other = (await (await context.request.get('/api/v1/sessions')).json()).sessions.find(
       (session: { current: boolean }) => !session.current,
-    ) as { id: string };
+    ) as { id: string; user_agent: string | null };
+    const otherLabel = other.user_agent ?? 'Unknown device';
+    const otherRow = rows.filter({ hasText: otherLabel });
+    await expect(otherRow).toHaveCount(1);
+    await expect(otherRow).not.toContainText('This device');
+
     const revoked = await context.request.delete(`/api/v1/sessions/${other.id}`);
     expect(revoked.status()).toBe(200);
     await page.reload();
-    await expect(list.getByTestId('active-session-row')).toHaveCount(1);
+    // Exactly the current session survives: the row with the current-session indicator is still
+    // listed and the revoked one is gone, whatever order the server returns them in.
+    await expect(rows).toHaveCount(1);
+    await expect(current).toHaveCount(1);
+    await expect(current).toContainText('This device');
+    await expect(list).not.toContainText(otherLabel);
     await expect(list).not.toContainText(/revoked|expired/i);
 
     // Revoking the current session through the dialog signs out; the list is never stuck on a dead row.
-    const current = list.getByTestId('active-session-row').first();
     await current.getByRole('button', { name: 'Revoke' }).click();
     const dialog = page.getByRole('dialog');
     await expect(dialog).toContainText('This is your current session');
