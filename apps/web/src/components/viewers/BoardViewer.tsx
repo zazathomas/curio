@@ -31,7 +31,15 @@ import {
 } from '../../lib/api';
 import { ANCHOR_EVENTS } from '../../lib/anchors';
 import { useAnnounce } from '../LiveAnnouncer';
-import { AgentRunSummaries, AgentStepFeed, useAgentRunNow } from '../CommentRail';
+import {
+  AgentRunSummaries,
+  AgentStepFeed,
+  CANCEL_RUN_EMOJI,
+  canCancelRun,
+  isCommentAuthor,
+  isCancelRequested,
+  useAgentRunNow,
+} from '../CommentRail';
 
 export interface BoardColumn {
   id: string;
@@ -71,6 +79,12 @@ export interface BoardViewerProps {
   saveState?: 'idle' | 'saving' | 'saved';
   /** Live SSE agent runs (latest steps + elapsed time) for the card drawer's comment threads. */
   agentProgress?: AgentRunLiveView[];
+  /** Reactions are disabled on public artifacts (CO-3). */
+  canReact?: boolean;
+  /** Artifact owners/editors may cancel any agent run; otherwise only a comment's author may. */
+  canCancelAnyRun?: boolean;
+  /** Signed-in user's email, used to tell the viewer's own comments apart. */
+  currentUserEmail?: string | null | undefined;
 }
 
 const DEFAULT_BOARD: BoardDocument = {
@@ -286,6 +300,9 @@ export function BoardViewer({
   canComment = false,
   saveState = 'idle',
   agentProgress = EMPTY_PROGRESS,
+  canReact = false,
+  canCancelAnyRun = false,
+  currentUserEmail,
 }: BoardViewerProps) {
   const announce = useAnnounce();
   const lastEmittedRef = useRef<string | null>(null);
@@ -430,6 +447,10 @@ export function BoardViewer({
       const serialized = JSON.stringify(next, null, 2);
       if (serialized === lastEmittedRef.current) return;
       lastEmittedRef.current = serialized;
+      // Published synchronously: handlers that chain two edits (save text drafts, then add a
+      // subtask) must read the first edit from `boardRef` before React re-renders, or the second
+      // commit would be built from the stale board and silently drop the first.
+      boardRef.current = next;
       setParsedState({ board: next, error: null });
       onChange?.(serialized);
     },
@@ -1396,6 +1417,9 @@ export function BoardViewer({
           atCardLimit={atCardLimit}
           editable={editable}
           canComment={canComment}
+          canReact={canReact}
+          canCancelAnyRun={canCancelAnyRun}
+          currentUserEmail={currentUserEmail}
           cardComments={commentsByCard.get(selectedCard.id) ?? EMPTY_COMMENTS}
           onSelectCard={(id) => setSelectedCardId(id)}
           onAddChild={(title, assignee) => addChildCard(selectedCard, title, assignee)}
@@ -1553,6 +1577,9 @@ function CardDetailDrawer({
   atCardLimit,
   editable,
   canComment,
+  canReact,
+  canCancelAnyRun,
+  currentUserEmail,
   cardComments,
   onSelectCard,
   onAddChild,
@@ -1574,6 +1601,9 @@ function CardDetailDrawer({
   atCardLimit: boolean;
   editable: boolean;
   canComment: boolean;
+  canReact: boolean;
+  canCancelAnyRun: boolean;
+  currentUserEmail?: string | null | undefined;
   cardComments: CommentView[];
   onSelectCard: (cardId: string) => void;
   onAddChild: (title: string, assignee?: string) => void;
@@ -1638,7 +1668,20 @@ function CardDetailDrawer({
   cardRef.current = card;
   const draftsRef = useRef({ title: titleDraft, description: descriptionDraft, assignee: assigneeDraft });
   draftsRef.current = { title: titleDraft, description: descriptionDraft, assignee: assigneeDraft };
-  const dirtyTextRef = useRef(false);
+  const [editing, setEditing] = useState(false);
+  // True while the title/assignee/description drafts differ from the saved card. Derived from
+  // the drafts rather than set on every keystroke, so reverting a field clears it and a metadata
+  // edit that carries the drafts along (type, status, tags…) settles it on the next render.
+  const dirty = useMemo(
+    () =>
+      titleDraft.trim() !== card.title ||
+      descriptionDraft !== (card.description ?? '') ||
+      assigneeDraft.trim() !== (card.assignee ?? ''),
+    [titleDraft, descriptionDraft, assigneeDraft, card.title, card.description, card.assignee],
+  );
+  // Mirrored for the event handlers and the prop-sync effect below, which run between renders.
+  const dirtyTextRef = useRef(dirty);
+  dirtyTextRef.current = dirty;
   const deletedRef = useRef(false);
 
   // Sync external prop updates into buffered inputs only when the user isn't actively editing.
@@ -1652,8 +1695,11 @@ function CardDetailDrawer({
 
   // Text edits (title, assignee, description) are explicit: they live in drafts while the
   // card is in Edit mode and are committed by Save (one artifact version), never per keystroke.
+  // Returns false only when a pending draft fails validation (empty title). Nothing pending is
+  // "nothing to save" and returns true, so closing, switching cards, or pressing Enter in an
+  // unchanged title all go through.
   const saveTextDrafts = useCallback((): boolean => {
-    if (!editable || deletedRef.current || !dirtyTextRef.current) return false;
+    if (!editable || deletedRef.current || !dirtyTextRef.current) return true;
     const current = cardRef.current;
     const drafts = draftsRef.current;
     const trimmedTitle = drafts.title.trim();
@@ -1672,7 +1718,6 @@ function CardDetailDrawer({
       nextAssignee !== (current.assignee ?? null);
 
     dirtyTextRef.current = false;
-    setDirty(false);
     if (changed) {
       onUpdate({
         ...current,
@@ -1684,11 +1729,6 @@ function CardDetailDrawer({
     return true;
   }, [editable, onUpdate]);
 
-  const markTextDirty = useCallback(() => {
-    dirtyTextRef.current = true;
-    setDirty(true);
-  }, []);
-
   const beginEdit = useCallback(() => {
     if (!editable) return;
     const current = cardRef.current;
@@ -1696,8 +1736,6 @@ function CardDetailDrawer({
     setDescriptionDraft(current.description ?? '');
     setAssigneeDraft(current.assignee ?? '');
     setTitleError(null);
-    dirtyTextRef.current = false;
-    setDirty(false);
     setEditing(true);
   }, [editable]);
 
@@ -1708,7 +1746,6 @@ function CardDetailDrawer({
     setAssigneeDraft(current.assignee ?? '');
     setTitleError(null);
     dirtyTextRef.current = false;
-    setDirty(false);
     setEditing(false);
   }, []);
 
@@ -1730,22 +1767,22 @@ function CardDetailDrawer({
       }
       // Metadata edits commit immediately and carry any in-progress text drafts along in the
       // same version, so nothing typed so far is lost.
-      dirtyTextRef.current = !trimmedTitle;
-      setDirty(!trimmedTitle);
       onUpdate(merged);
     },
     [onUpdate],
   );
 
-  // Closing or switching cards with unsaved text commits it once rather than dropping it.
+  // Closing or switching cards with unsaved text commits it once rather than dropping it. A
+  // draft that fails validation (empty title) keeps the drawer open on this card with the inline
+  // error instead of silently discarding the edit.
   const handleClose = useCallback(() => {
-    saveTextDrafts();
+    if (!saveTextDrafts()) return;
     onClose();
   }, [saveTextDrafts, onClose]);
 
   const handleSelectCard = useCallback(
     (cardId: string) => {
-      saveTextDrafts();
+      if (!saveTextDrafts()) return;
       onSelectCard(cardId);
     },
     [saveTextDrafts, onSelectCard],
@@ -1755,6 +1792,37 @@ function CardDetailDrawer({
     deletedRef.current = true;
     onDelete();
   }, [onDelete]);
+
+  // Cancelling an agent run is the 🚫 reaction (HL-2), allowed for the artifact's owners/editors
+  // or the author of the comment that started it. It is add-only with a per-comment in-flight
+  // guard: a double click can neither toggle the reaction back off nor send a second request.
+  const [cancellingComments, setCancellingComments] = useState<ReadonlySet<string>>(() => new Set());
+  const canCancelComment = useCallback(
+    (comment: CommentView): boolean =>
+      canCancelRun({
+        canReact,
+        canCancelAnyRun,
+        isOwnComment: isCommentAuthor(comment, currentUserEmail),
+      }),
+    [canReact, canCancelAnyRun, currentUserEmail],
+  );
+  const cancelRun = async (comment: CommentView): Promise<void> => {
+    if (!slug || cancellingComments.has(comment.id)) return;
+    setCancellingComments((current) => new Set(current).add(comment.id));
+    setCommentError(null);
+    try {
+      await api.react(slug, comment.id, CANCEL_RUN_EMOJI);
+      onCommentPosted?.();
+    } catch (err) {
+      setCommentError(err instanceof ApiError ? err.message : 'Could not cancel the run.');
+    } finally {
+      setCancellingComments((current) => {
+        const next = new Set(current);
+        next.delete(comment.id);
+        return next;
+      });
+    }
+  };
 
   const cType = cardTypeOf(card);
   const parentCard = card.parent_id ? cardById.get(card.parent_id) : undefined;
@@ -1945,9 +2013,6 @@ function CardDetailDrawer({
     commitWithDrafts({ type: nextType, parent_id: nextParentId });
   };
 
-  const [editing, setEditing] = useState(false);
-  // True while title/assignee/description differ from the saved card.
-  const [dirty, setDirty] = useState(false);
   const drawerContentRef = useRef<HTMLDivElement | null>(null);
   const activeAssignee = assigneeDraft.trim() || card.assignee;
 
@@ -1966,6 +2031,14 @@ function CardDetailDrawer({
           onOpenAutoFocus={(e) => {
             e.preventDefault();
             drawerContentRef.current?.focus();
+          }}
+          onEscapeKeyDown={(e) => {
+            // Escape while editing discards the drafts; it must never save them or close the
+            // drawer. Radix only dismisses when the event is left un-prevented.
+            if (editing) {
+              e.preventDefault();
+              cancelEdit();
+            }
           }}
           data-testid="board-card-drawer"
           className="curio-overlay-shadow fixed right-0 top-0 z-50 flex h-full w-[min(32rem,100vw)] flex-col border-l border-[var(--color-line-strong)] bg-[var(--color-surface)] text-sm text-[var(--color-ink)] outline-none"
@@ -1989,15 +2062,12 @@ function CardDetailDrawer({
                       } else {
                         setTitleError(null);
                       }
-                      markTextDirty();
                     }}
                     onKeyDown={(e) => {
+                      // Enter saves and leaves Edit mode; an unchanged title simply leaves it too.
                       if (e.key === 'Enter') {
                         e.preventDefault();
                         if (saveTextDrafts()) setEditing(false);
-                      } else if (e.key === 'Escape') {
-                        e.stopPropagation();
-                        cancelEdit();
                       }
                     }}
                     data-testid="board-card-title-input"
@@ -2198,7 +2268,6 @@ function CardDetailDrawer({
                   value={assigneeDraft}
                   onChange={(e) => {
                     setAssigneeDraft(e.target.value);
-                    markTextDirty();
                   }}
                   placeholder="@pi-sec or teammate@company.com"
                   className="mt-1 w-full border border-[var(--color-line-strong)] bg-[var(--color-surface)] px-2 py-1.5 font-mono text-xs disabled:opacity-70"
@@ -2230,9 +2299,14 @@ function CardDetailDrawer({
 
             {/* Description */}
             <div>
-              <label htmlFor="board-card-description" className="block text-xs font-medium text-[var(--color-muted)]">
-                Description
-              </label>
+              {editable && editing ? (
+                <label htmlFor="board-card-description" className="block text-xs font-medium text-[var(--color-muted)]">
+                  Description
+                </label>
+              ) : (
+                // In view mode the text is a <p>, which cannot be a label's target.
+                <span className="block text-xs font-medium text-[var(--color-muted)]">Description</span>
+              )}
               {editable && editing ? (
                 <textarea
                   id="board-card-description"
@@ -2241,7 +2315,6 @@ function CardDetailDrawer({
                   value={descriptionDraft}
                   onChange={(e) => {
                     setDescriptionDraft(e.target.value);
-                    markTextDirty();
                   }}
                   rows={4}
                   placeholder="Describe the task, acceptance criteria, or links…"
@@ -2249,7 +2322,6 @@ function CardDetailDrawer({
                 />
               ) : (
                 <p
-                  id="board-card-description"
                   data-testid="board-card-description"
                   className="mt-1 whitespace-pre-wrap border border-[var(--color-line)] bg-[var(--color-surface-weak)] p-3 text-xs text-[var(--color-ink-soft)]"
                 >
@@ -2363,7 +2435,9 @@ function CardDetailDrawer({
                     onSubmit={(e) => {
                       e.preventDefault();
                       if (atCardLimit || !newChildTitle.trim()) return;
-                      saveTextDrafts();
+                      // Text drafts go first so the subtask is added on top of them, never instead
+                      // of them; an invalid draft (empty title) keeps the form from submitting.
+                      if (!saveTextDrafts()) return;
                       onAddChild(newChildTitle, activeAssignee ?? undefined);
                       setNewChildTitle('');
                     }}
@@ -2513,7 +2587,14 @@ function CardDetailDrawer({
                       data-testid={`board-comment-thread-${root.id}`}
                       className="border border-[var(--color-line)] bg-[var(--color-surface-weak)] p-2.5 text-xs"
                     >
-                      <CommentEntry comment={root} progress={rootProgress} now={nowFor} />
+                      <CommentEntry
+                        comment={root}
+                        progress={rootProgress}
+                        now={nowFor}
+                        canCancel={canCancelComment(root)}
+                        cancelRequested={isCancelRequested(root, cancellingComments.has(root.id))}
+                        onCancel={(target) => void cancelRun(target)}
+                      />
 
                       {threadReplies.length > 0 ? (
                         <div className="mt-2 space-y-2 border-l-2 border-[var(--color-line-strong)] pl-2.5">
@@ -2523,6 +2604,9 @@ function CardDetailDrawer({
                                 comment={reply}
                                 progress={progressByCommentId.get(reply.id) ?? EMPTY_PROGRESS}
                                 now={nowFor}
+                                canCancel={canCancelComment(reply)}
+                                cancelRequested={isCancelRequested(reply, cancellingComments.has(reply.id))}
+                                onCancel={(target) => void cancelRun(target)}
                               />
                             </div>
                           ))}
@@ -2619,11 +2703,6 @@ function CardDetailDrawer({
                     data-testid="board-card-comment-input"
                     className="w-full border border-[var(--color-line-strong)] bg-[var(--color-surface)] px-2.5 py-1.5 text-xs"
                   />
-                  {commentError ? (
-                    <p className="text-xs text-[var(--color-danger)]" role="alert">
-                      {commentError}
-                    </p>
-                  ) : null}
                   <div className="flex items-center gap-2">
                     <button
                       type="submit"
@@ -2642,6 +2721,13 @@ function CardDetailDrawer({
                     </button>
                   </div>
                 </form>
+              ) : null}
+              {/* Comment, reaction and cancel failures show for everyone who can act here, not
+                  only for people who may comment on the card. */}
+              {commentError ? (
+                <p className="mt-2 text-xs text-[var(--color-danger)]" role="alert" data-testid="board-card-comment-error">
+                  {commentError}
+                </p>
               ) : null}
             </div>
           </div>
@@ -2741,11 +2827,18 @@ function CommentEntry({
   comment,
   progress,
   now,
+  canCancel,
+  cancelRequested,
+  onCancel,
 }: {
   comment: CommentView;
   progress: AgentRunLiveView[];
   /** Server-clock time for a live run's elapsed label (see `useAgentRunNow`). */
   now: (entry: AgentRunLiveView) => number;
+  /** Whether the viewer may cancel runs on this comment (owner/editor or its author). */
+  canCancel: boolean;
+  cancelRequested: boolean;
+  onCancel: (comment: CommentView) => void;
 }) {
   return (
     <div>
@@ -2813,6 +2906,8 @@ function CommentEntry({
               key={`${entry.comment_id}:${entry.handle}`}
               entry={entry}
               now={now(entry)}
+              cancelRequested={cancelRequested}
+              onCancel={canCancel ? () => onCancel(comment) : undefined}
             />
           ))}
         </div>

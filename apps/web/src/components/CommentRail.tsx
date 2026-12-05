@@ -32,6 +32,8 @@ export interface CommentRailProps {
   onJump?: ((anchor: CommentAnchorView) => void) | undefined;
   /** Reactions are disabled on public artifacts (CO-3). */
   canReact?: boolean;
+  /** Artifact owners/editors may cancel any agent run; otherwise only a comment's author may. */
+  canCancelAnyRun?: boolean;
   /** Ephemeral live runs (latest steps) for always-on agents working on comments. */
   agentProgress?: AgentRunLiveView[] | undefined;
 }
@@ -105,7 +107,7 @@ export function useAgentRunNow(entries: AgentRunLiveView[]): (entry: AgentRunLiv
   };
 }
 
-/** One live run: phase header with the ticking elapsed time and the numbered step list. */
+/** One live run: phase header with the ticking elapsed time and the newest step. */
 export function AgentStepFeed({
   entry,
   now,
@@ -114,10 +116,12 @@ export function AgentStepFeed({
 }: {
   entry: AgentRunLiveView;
   now: number;
-  /** Applies the 🚫 reaction the daemon treats as "cancel"; omit where reactions are not allowed. */
+  /** Applies the 🚫 reaction the daemon treats as "cancel"; omit wherever cancelling is not allowed. */
   onCancel?: (() => void) | undefined;
   cancelRequested?: boolean;
 }): React.ReactElement {
+  // `step_count` is the run's true progress and keeps counting once `steps` reaches its cap.
+  const stepCount = entry.step_count ?? entry.steps.length;
   return (
     <div
       className="border border-[var(--color-info)] bg-[var(--color-info-soft)] px-2 py-1.5 font-mono text-[11px] text-[var(--color-info)]"
@@ -146,17 +150,17 @@ export function AgentStepFeed({
           >
             {cancelRequested ? 'Cancelling…' : 'Cancel run'}
           </button>
-        ) : (
-          <span className="shrink-0 text-[var(--color-muted)]">· react 🚫 to cancel</span>
-        )}
+        ) : null}
       </p>
       {/* Only the command that is running right now is shown; it is replaced when the next one
-          starts (the run summary keeps the total step count). Step text is untrusted tool output
-          and is rendered as text only, never as markup. */}
+          starts (the counter and the run summary keep the totals). Step text is untrusted tool
+          output and is rendered as text only, never as markup. The surrounding feed is already a
+          live region, so this line must not declare one of its own (nested live regions are
+          announced unreliably). */}
       {entry.steps.length > 0 ? (
-        <p className="mt-1 flex gap-1.5 text-[var(--color-ink)]" data-testid="agent-step" aria-live="polite">
+        <p className="mt-1 flex gap-1.5 text-[var(--color-ink)]" data-testid="agent-step">
           <span aria-hidden="true" className="shrink-0 text-[var(--color-muted)]">
-            {String(entry.steps.length).padStart(2, '0')}
+            {String(stepCount).padStart(2, '0')}
           </span>
           <span className="min-w-0 flex-1 break-words">{entry.steps[entry.steps.length - 1]}</span>
         </p>
@@ -196,22 +200,63 @@ export function AgentRunSummaries({
   );
 }
 
+/** The reaction the agent daemon treats as "cancel this run". */
+export const CANCEL_RUN_EMOJI = '🚫';
+
+/** True when the signed-in user authored the comment (emails compare case-insensitively). */
+export function isCommentAuthor(
+  comment: CommentView,
+  currentUserEmail: string | null | undefined,
+): boolean {
+  return Boolean(
+    currentUserEmail &&
+      comment.author_email &&
+      comment.author_email.toLowerCase() === currentUserEmail.toLowerCase(),
+  );
+}
+
+/**
+ * Who may cancel a run: whoever may react at all and is an artifact owner/editor or the author
+ * of the comment that started the run. Read-only viewers and non-author contributors may still
+ * use every other reaction.
+ */
+export function canCancelRun(input: {
+  canReact: boolean;
+  canCancelAnyRun: boolean;
+  isOwnComment: boolean;
+}): boolean {
+  return input.canReact && (input.canCancelAnyRun || input.isOwnComment);
+}
+
+/**
+ * True once a cancel is in flight for the comment or a 🚫 from anyone is already on it. The
+ * reaction is checked without regard to who added it, so a run cancelled from another session or
+ * by another authorized person still shows as requested here.
+ */
+export function isCancelRequested(comment: CommentView, cancelling: boolean): boolean {
+  return (
+    cancelling || (comment.reactions ?? []).some((r) => r.emoji === CANCEL_RUN_EMOJI && r.count > 0)
+  );
+}
+
 /** Live runs attached to one comment: the shared step feeds plus their 1s elapsed tick. */
 function LiveAgentRuns({
   entries,
   comment,
-  canReact,
-  onReact,
+  canCancel,
+  cancelling,
+  onCancel,
 }: {
   entries: AgentRunLiveView[];
   comment: CommentView;
-  canReact: boolean;
-  onReact: (comment: CommentView, emoji: string) => void;
+  canCancel: boolean;
+  cancelling: boolean;
+  onCancel: (comment: CommentView) => void;
 }) {
   const nowFor = useAgentRunNow(entries);
   // The daemon cancels a run when it sees a 🚫 reaction on the comment, so "Cancel run" is that
-  // reaction applied for the viewer; once it is theirs the control shows the pending state.
-  const cancelRequested = (comment.reactions ?? []).some((r) => r.emoji === '🚫' && r.mine && r.count > 0);
+  // reaction applied for the viewer; once it is requested the control shows the pending state.
+  const cancelRequested = isCancelRequested(comment, cancelling);
   return (
     <div className="mt-1.5 space-y-2" role="status" aria-live="polite" data-testid="agent-progress-indicator">
       {entries.map((entry) => (
@@ -220,7 +265,7 @@ function LiveAgentRuns({
           entry={entry}
           now={nowFor(entry)}
           cancelRequested={cancelRequested}
-          onCancel={canReact ? () => onReact(comment, '🚫') : undefined}
+          onCancel={canCancel ? () => onCancel(comment) : undefined}
         />
       ))}
     </div>
@@ -250,6 +295,7 @@ export function CommentRail({
   getAnchor,
   onJump,
   canReact = true,
+  canCancelAnyRun = false,
   agentProgress = [],
 }: CommentRailProps) {
   const [body, setBody] = useState('');
@@ -265,6 +311,9 @@ export function CommentRail({
   const [error, setError] = useState<string | null>(null);
   const [showResolved, setShowResolved] = useState(false);
   const [busy, setBusy] = useState(false);
+  // Comment ids with a 🚫 cancel request in flight; a second click on one of them is ignored so
+  // the reaction is only ever added, never toggled back off, and never sent twice.
+  const [cancellingComments, setCancellingComments] = useState<ReadonlySet<string>>(() => new Set());
   const [anchorSelection, setAnchorSelection] = useState(true);
   // Captured before focus moves to the buttons, so the selection survives posting (CO-2).
   const [composerAnchor, setComposerAnchor] = useState<CommentAnchorView | null>(null);
@@ -331,6 +380,16 @@ export function CommentRail({
   const threads = childrenByParent.get(null) ?? [];
   const replies = (parentId: string): CommentView[] => childrenByParent.get(parentId) ?? [];
 
+  const isOwnComment = useCallback(
+    (comment: CommentView): boolean => isCommentAuthor(comment, currentUserEmail),
+    [currentUserEmail],
+  );
+  const canCancelComment = useCallback(
+    (comment: CommentView): boolean =>
+      canCancelRun({ canReact, canCancelAnyRun, isOwnComment: isOwnComment(comment) }),
+    [canReact, canCancelAnyRun, isOwnComment],
+  );
+
   const countDescendants = (commentId: string, seen = new Set<string>()): number => {
     if (seen.has(commentId)) return 0;
     seen.add(commentId);
@@ -362,11 +421,37 @@ export function CommentRail({
     setMentionIndex(0);
   };
 
+  const cancelRun = async (comment: CommentView): Promise<void> => {
+    if (cancellingComments.has(comment.id)) return;
+    setCancellingComments((current) => new Set(current).add(comment.id));
+    setError(null);
+    try {
+      // Add-only on purpose: removing the reaction again would tell a still-running daemon to
+      // carry on, which is never what "Cancel run" means.
+      await api.react(slug, comment.id, CANCEL_RUN_EMOJI);
+      onChange();
+    } catch (err) {
+      setError(err instanceof ApiError ? err.message : 'Could not cancel the run.');
+    } finally {
+      setCancellingComments((current) => {
+        const next = new Set(current);
+        next.delete(comment.id);
+        return next;
+      });
+    }
+  };
+
   const toggleReaction = async (comment: CommentView, emoji: string): Promise<void> => {
+    // 🚫 is the cancel control, so it goes through the guarded add-only path instead of toggling.
+    if (emoji === CANCEL_RUN_EMOJI) {
+      await cancelRun(comment);
+      return;
+    }
     const existing = (comment.reactions ?? []).find((reaction) => reaction.emoji === emoji);
     try {
       if (existing?.mine) await api.unreact(slug, comment.id, emoji);
       else await api.react(slug, comment.id, emoji);
+      setError(null);
       onChange();
     } catch (err) {
       setError(err instanceof ApiError ? err.message : 'Could not update the reaction.');
@@ -439,7 +524,12 @@ export function CommentRail({
 
   const filteredEmojis = useMemo(() => {
     const q = emojiSearch.trim().toLowerCase();
+    const pickerComment =
+      reactionPickerFor === null ? undefined : comments.find((comment) => comment.id === reactionPickerFor);
+    const pickerCanCancel = pickerComment !== undefined && canCancelComment(pickerComment);
     return REACTION_EMOJI_CATALOG.filter((entry) => {
+      // 🚫 cancels the agent run, so it is only offered where cancelling is allowed.
+      if (entry.emoji === CANCEL_RUN_EMOJI && !pickerCanCancel) return false;
       if (emojiCategory !== 'All' && entry.category !== emojiCategory) return false;
       if (!q) return true;
       return (
@@ -448,7 +538,7 @@ export function CommentRail({
         entry.emoji === q
       );
     });
-  }, [emojiCategory, emojiSearch]);
+  }, [emojiCategory, emojiSearch, reactionPickerFor, comments, canCancelComment]);
 
   const togglePickerFor = (commentId: string): void => {
     setReactionPickerFor((current) => {
@@ -491,7 +581,8 @@ export function CommentRail({
               <button
                 key={reaction.emoji}
                 type="button"
-                disabled={!canReact}
+                // 🚫 is the cancel control: it stays disabled wherever cancelling is not allowed.
+                disabled={!canReact || (reaction.emoji === CANCEL_RUN_EMOJI && !canCancelComment(comment))}
                 onClick={() => void toggleReaction(comment, reaction.emoji)}
                 aria-pressed={reaction.mine}
                 aria-label={`${reaction.emoji} ${reaction.count} reaction(s)`}
@@ -588,13 +679,6 @@ export function CommentRail({
       </p>
     );
   };
-
-  const isOwnComment = (comment: CommentView): boolean =>
-    Boolean(
-      currentUserEmail &&
-        comment.author_email &&
-        comment.author_email.toLowerCase() === currentUserEmail.toLowerCase(),
-    );
 
   const replyingToThread = replyTo ? comments.find((comment) => comment.id === replyTo) ?? null : null;
 
@@ -705,7 +789,15 @@ export function CommentRail({
         {(() => {
           const active = agentProgress.filter((entry) => entry.comment_id === comment.id);
           if (active.length === 0) return null;
-          return <LiveAgentRuns entries={active} comment={comment} canReact={canReact} onReact={(c, e) => void toggleReaction(c, e)} />;
+          return (
+            <LiveAgentRuns
+              entries={active}
+              comment={comment}
+              canCancel={canCancelComment(comment)}
+              cancelling={cancellingComments.has(comment.id)}
+              onCancel={(target) => void cancelRun(target)}
+            />
+          );
         })()}
 
         <div className="mt-1.5 flex items-center gap-2.5 text-xs">
@@ -987,17 +1079,23 @@ export function CommentRail({
               </button>
             ) : null}
           </div>
-          {error ? (
-            <p className="mt-2 text-xs text-[var(--color-danger)]" role="alert">
-              {error}
-            </p>
-          ) : null}
         </form>
       ) : (
         <p className="border-t border-[var(--color-line)] p-3 text-xs text-[var(--color-muted)]">
           Comments are disabled here. Contributors and above can comment on private artifacts.
         </p>
       )}
+
+      {/* Reaction and cancel failures are shown to everyone who can react, not only commenters. */}
+      {error ? (
+        <p
+          role="alert"
+          data-testid="comment-rail-error"
+          className={`text-xs text-[var(--color-danger)] ${canComment ? 'px-3 pb-3' : 'border-t border-[var(--color-line)] p-3'}`}
+        >
+          {error}
+        </p>
+      ) : null}
 
       <Dialog.Root
         open={pendingDelete !== null}

@@ -243,6 +243,14 @@ export function ArtifactPage({ me }: ArtifactPageProps) {
         artifact?.role === 'owner'),
     [artifact?.public, artifact?.role],
   );
+  // Cancelling an agent run is the 🚫 reaction (HL-2): the server only accepts it from the
+  // artifact's owners/editors or from the author of the comment that started the run, so the
+  // UI offers it to the same people. Read-only viewers and non-author contributors never see it.
+  const canCancelAnyRun = Boolean(
+    artifact &&
+      !artifact.public &&
+      (artifact.owned || artifact.role === 'owner' || artifact.role === 'editor'),
+  );
 
   const loadProposalCount = useCallback(async (): Promise<void> => {
     if (!slug) return;
@@ -655,8 +663,12 @@ export function ArtifactPage({ me }: ArtifactPageProps) {
           // Only tool calls (`working` frames with a detail) become steps; phase notices like
           // "starting" stay in the header line. Repeated identical steps are collapsed.
           const steps = previous ? [...previous.steps] : [];
+          // The feed keeps the newest AGENT_STEP_FEED_MAX lines, but the counter shows every step
+          // the run accepted, so it keeps rising after the visible list stops growing.
+          let step_count = previous?.step_count ?? steps.length;
           if (data.phase === 'working' && detail && steps[steps.length - 1] !== detail) {
             steps.push(detail);
+            step_count += 1;
             if (steps.length > AGENT_STEP_FEED_MAX) steps.splice(0, steps.length - AGENT_STEP_FEED_MAX);
           }
           const entry: AgentRunLiveView = {
@@ -664,8 +676,11 @@ export function ArtifactPage({ me }: ArtifactPageProps) {
             handle: data.handle as string,
             phase: data.phase as AgentProgressPhase,
             steps,
+            step_count,
             started_at: previous?.started_at ?? frameTs,
-            ts: frameTs,
+            // Frames can arrive out of order; the run clock must never rewind (it would restart
+            // the elapsed anchor and misreport how long the run has been going).
+            ts: Math.max(previous?.ts ?? frameTs, frameTs),
           };
           return { ...current, [key]: entry };
         });
@@ -2027,6 +2042,9 @@ export function ArtifactPage({ me }: ArtifactPageProps) {
                 onCommentPosted={isBoard ? () => void refreshCommentsOnly(artifact.slug) : () => void load()}
                 saveState={saveState}
                 agentProgress={Object.values(agentProgress)}
+                canReact={!artifact.public}
+                canCancelAnyRun={canCancelAnyRun}
+                currentUserEmail={me?.user?.email}
                 showSandboxStatus={showDetailsBar}
                 onSandboxSelection={handleSandboxSelection}
                 onEditContent={isBoard ? saveBoardInstant : (next) => setDraft(next)}
@@ -2063,6 +2081,9 @@ export function ArtifactPage({ me }: ArtifactPageProps) {
             onCommentPosted={isBoard ? () => void refreshCommentsOnly(artifact.slug) : () => void load()}
             saveState={saveState}
             agentProgress={Object.values(agentProgress)}
+            canReact={!artifact.public}
+            canCancelAnyRun={canCancelAnyRun}
+            currentUserEmail={me?.user?.email}
             showSandboxStatus={showDetailsBar}
             onSandboxSelection={handleSandboxSelection}
             onEditContent={isBoard ? saveBoardInstant : (next) => setDraft(next)}
@@ -2093,6 +2114,7 @@ export function ArtifactPage({ me }: ArtifactPageProps) {
               comments={comments}
               canComment={Boolean(canComment)}
               canReact={!artifact.public}
+              canCancelAnyRun={canCancelAnyRun}
               currentUserEmail={me?.user?.email}
               isArtifactOwner={Boolean(artifact.owned)}
               agentProgress={Object.values(agentProgress)}

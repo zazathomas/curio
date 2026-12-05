@@ -521,6 +521,12 @@ export interface ViewerSwitchProps {
   saveState?: 'idle' | 'saving' | 'saved' | undefined;
   /** Live SSE agent runs (latest steps + elapsed time) for card thread indicators (Task Board). */
   agentProgress?: AgentRunLiveView[] | undefined;
+  /** Reactions are disabled on public artifacts (CO-3); forwarded to the board drawer. */
+  canReact?: boolean | undefined;
+  /** Owners/editors may cancel any run with 🚫; otherwise only the comment's author may. */
+  canCancelAnyRun?: boolean | undefined;
+  /** Signed-in user's email, used to tell the viewer's own comments apart in the board drawer. */
+  currentUserEmail?: string | null | undefined;
 }
 
 const loadMarkdownCollab = () =>
@@ -807,6 +813,9 @@ export function ViewerSwitch({
   onCommentPosted,
   saveState,
   agentProgress,
+  canReact = false,
+  canCancelAnyRun = false,
+  currentUserEmail,
 }: ViewerSwitchProps) {
   if (collab && version.type === 'text/markdown') {
     return <MarkdownCollabSurface slug={artifact.slug} {...collab} />;
@@ -879,6 +888,9 @@ export function ViewerSwitch({
           {...(onEditContent ? { onChange: onEditContent } : {})}
           comments={comments ?? []}
           canComment={Boolean(canComment)}
+          canReact={Boolean(canReact)}
+          canCancelAnyRun={Boolean(canCancelAnyRun)}
+          {...(currentUserEmail !== undefined ? { currentUserEmail } : {})}
           {...(onCommentPosted ? { onCommentPosted } : {})}
           {...(saveState ? { saveState } : {})}
           {...(agentProgress ? { agentProgress } : {})}
