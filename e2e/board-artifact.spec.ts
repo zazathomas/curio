@@ -579,7 +579,6 @@ test.describe('Task board artifact (application/vnd.curio.board+json)', () => {
   });
 
   test('a read-only viewer gets no Edit button and no draft state in the card drawer', async ({
-    page,
     context,
     browser,
   }) => {
