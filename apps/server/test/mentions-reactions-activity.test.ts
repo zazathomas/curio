@@ -8,7 +8,7 @@
 
 import { afterEach, describe, expect, it } from 'vitest';
 import { createHarness, testConfig, type Harness } from './helpers.js';
-import { createArtifact, grant, signIn, webRequest, type Session } from './support.js';
+import { agentRequest, createArtifact, grant, mintToken, signIn, webRequest, type Session } from './support.js';
 import { EmailService } from '../src/services/email.js';
 import type { Logger } from '../src/logger.js';
 import { aggregateReactions } from '../src/services/reactions.js';
@@ -271,6 +271,100 @@ describe('M25 reactions', () => {
     );
     expect(denied.status).toBe(400);
     expect(String((denied.body as { message: string }).message)).toContain('public link');
+  });
+
+  it('restricts 🚫 to human owners, editors, and the author of the triggering comment', async () => {
+    harness = await createHarness();
+    const owner = await signIn(harness, 'cancel-owner@example.com');
+    const artifact = await createArtifact(harness, owner);
+    await grant(harness, artifact.id, 'cancel-editor@example.com', 'editor');
+    await grant(harness, artifact.id, 'cancel-author@example.com', 'contributor');
+    await grant(harness, artifact.id, 'cancel-bystander@example.com', 'contributor');
+    await grant(harness, artifact.id, 'cancel-viewer@example.com', 'viewer');
+    const editor = await signIn(harness, 'cancel-editor@example.com');
+    const author = await signIn(harness, 'cancel-author@example.com');
+    const bystander = await signIn(harness, 'cancel-bystander@example.com');
+    const viewer = await signIn(harness, 'cancel-viewer@example.com');
+    // Minted for the artifact owner, so the token itself holds the owner role.
+    const agentToken = await mintToken(harness, owner.userId, ['curio:read', 'curio:comment']);
+
+    // A typical trigger: a contributor asks the agent for a change.
+    const posted = await addComment(harness, author, artifact.slug, '@agent please tidy this up');
+    const commentId = (posted.body as { comment: { id: string } }).comment.id;
+    const reactions = `/api/v1/artifacts/${artifact.slug}/comments/${commentId}/reactions`;
+    const h = harness;
+    const cancel = (session: Session) =>
+      webRequest(h, session, reactions, { method: 'POST', body: { emoji: '🚫' } });
+
+    for (const [label, session] of [
+      ['owner', owner],
+      ['editor', editor],
+      ['author', author],
+    ] as const) {
+      const allowed = await cancel(session);
+      expect(allowed.status, `${label}: ${JSON.stringify(allowed.body)}`).toBe(200);
+    }
+    for (const [label, session] of [
+      ['non-author contributor', bystander],
+      ['read-only viewer', viewer],
+    ] as const) {
+      const denied = await cancel(session);
+      expect(denied.status, label).toBe(403);
+      expect((denied.body as { error: string }).error).toBe('access_denied');
+    }
+    const agentDenied = await agentRequest(harness, agentToken, reactions, { method: 'POST', body: { emoji: '🚫' } });
+    expect(agentDenied.status).toBe(403);
+    expect((agentDenied.body as { error: string }).error).toBe('access_denied');
+
+    // Only the three permitted humans have a 🚫 row.
+    const rows = await harness.repo.listReactions([commentId]);
+    expect(rows.filter((row) => row.emoji === '🚫').map((row) => row.userId).sort()).toEqual(
+      [owner.userId, editor.userId, author.userId].sort(),
+    );
+
+    // General reactions stay open to anyone who can read comments...
+    const thumbsUp = await webRequest(harness, viewer, reactions, { method: 'POST', body: { emoji: '👍' } });
+    expect(thumbsUp.status).toBe(200);
+    // ...and the daemon's status markers still work through an agent token.
+    for (const emoji of ['👀', '✅', '❌']) {
+      const status = await agentRequest(harness, agentToken, reactions, { method: 'POST', body: { emoji } });
+      expect(status.status, emoji).toBe(200);
+    }
+
+    // Whoever placed a 🚫 can still take their own one back.
+    const removed = await webRequest(harness, editor, `${reactions}/${encodeURIComponent('🚫')}`, {
+      method: 'DELETE',
+    });
+    expect(removed.status).toBe(200);
+    expect((removed.body as { reactions: { emoji: string; count: number; mine: boolean }[] }).reactions).toEqual(
+      expect.arrayContaining([expect.objectContaining({ emoji: '🚫', count: 2, mine: false })]),
+    );
+  });
+
+  it('answers 400, never a URIError 500, to a malformed percent-encoded emoji on DELETE', async () => {
+    harness = await createHarness();
+    const owner = await signIn(harness, 'malformed-emoji-owner@example.com');
+    const artifact = await createArtifact(harness, owner);
+    const posted = await addComment(harness, owner, artifact.slug, 'hello');
+    const commentId = (posted.body as { comment: { id: string } }).comment.id;
+    const reactions = `/api/v1/artifacts/${artifact.slug}/comments/${commentId}/reactions`;
+    const added = await webRequest(harness, owner, reactions, { method: 'POST', body: { emoji: '👍' } });
+    expect(added.status).toBe(200);
+
+    // Hono leaves malformed sequences undecoded; none of them can name an allowlisted emoji.
+    const malformed = ['%', '%ZZ', '%E0%A4%A', '%F0%9F%91%8D%', encodeURIComponent(encodeURIComponent('👍'))];
+    for (const suffix of malformed) {
+      const response = await webRequest(harness, owner, `${reactions}/${suffix}`, { method: 'DELETE' });
+      expect(response.status, suffix).toBe(400);
+      expect((response.body as { error: string }).error, suffix).toBe('invalid_request');
+    }
+
+    // The well-formed route still removes the caller's reaction.
+    const removed = await webRequest(harness, owner, `${reactions}/${encodeURIComponent('👍')}`, {
+      method: 'DELETE',
+    });
+    expect(removed.status).toBe(200);
+    expect((removed.body as { reactions: unknown[] }).reactions).toEqual([]);
   });
 
   it('aggregates reaction rows into chips deterministically', () => {

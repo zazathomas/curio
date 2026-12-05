@@ -1213,7 +1213,10 @@ export function apiRoutes(deps: ApiDeps): Hono<AppEnv> {
 
   app.delete('/api/v1/artifacts/:slug/comments/:id/reactions/:emoji', async (c) => {
     const actor = requireActor(c);
-    const parsed = parseOrThrow(reactionSchema.safeParse({ emoji: decodeURIComponent(c.req.param('emoji')) }));
+    // Hono percent-decodes path params once and leaves malformed sequences (a lone `%`, `%E0%A4%A`)
+    // undecoded instead of throwing. Decoding a second time here turned those inputs into an
+    // uncaught `URIError` (500); the allowlist below rejects them with a 400.
+    const parsed = parseOrThrow(reactionSchema.safeParse({ emoji: c.req.param('emoji') }));
     return c.json(
       await deps.comments.unreact(actor, c.req.param('slug'), c.req.param('id'), parsed.emoji as never),
     );

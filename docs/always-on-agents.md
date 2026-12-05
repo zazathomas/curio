@@ -25,7 +25,7 @@ The packaged **`curio-mcp agent`** supervisor (or standalone `scripts/curio-agen
 
 1. **Human comments** mentioning `@<agent-name>` (or, on a catch-all agent, `@agent`, `@pi`, or comments posted via **Send to agent**).
 2. **Open pending edit requests** (**Request edit**) on a catch-all agent.
-3. **`🚫` reactions** on in-flight comments for immediate cancellation.
+3. **`🚫` reactions** on in-flight comments for immediate cancellation. The **Cancel run** button in the comment's live feed adds this reaction; see [Status Reactions & Cancellation Lifecycle](#status-reactions--cancellation-lifecycle) for who may use it.
 
 On startup (and every 45 seconds), each agent sends a heartbeat to `POST /api/v1/agents/heartbeat` (persisted in `connected_agents` across restarts and multi-pod Postgres deployments) so connected agents appear automatically with live online/offline status in **Settings → Connected agents**, comment `@` autocomplete, and the **Task Board** assignee picker.
 
@@ -67,9 +67,9 @@ Example `~/.config/curio/agents.json`:
 ```
 
 When a matching comment arrives:
-- The daemon immediately adds a **👀** reaction to your comment to acknowledge pickup and publishes ephemeral live progress updates (`POST /api/v1/agents/progress`) so viewers see `@<handle> is thinking… · react 🚫 to cancel` under the active comment without writing noise to the database.
+- The daemon immediately adds a **👀** reaction to your comment to acknowledge pickup and publishes ephemeral live progress updates (`POST /api/v1/agents/progress`). Signed-in viewers see these as a one-line step feed under the active comment (`@<handle> is thinking…` with a ticking elapsed time and the step that is running right now). Nothing from the feed is written to the database.
 - It invokes your configured agent CLI (**pi**, **Claude Code**, **Codex**, **opencode**, or **ACP**) with recent thread context and per-artifact session memory.
-- You can cancel an in-flight run at any time by reacting to the triggering comment with **🚫**; the daemon aborts the runner cleanly (`abort` in Pi RPC, `session/cancel` in ACP, or process signal) and clears the live indicator.
+- You can cancel an in-flight run with the **Cancel run** button at the right end of that feed. Clicking it adds the **🚫** reaction to the triggering comment and the button shows `Cancelling…` until the run stops. The button appears only for the artifact owner, editors and co-owners, and the author of the triggering comment; other viewers see the feed without it. The daemon aborts the runner cleanly (`abort` in Pi RPC, `session/cancel` in ACP, or process signal) and clears the live indicator.
 - The agent can read and patch the artifact directly via Curio MCP (`curio_get`, `curio_patch`, `curio_propose`) and reply in the comment thread via `curio_comment` — or simply output its answer and let the daemon post it as a threaded reply. Agent replies persist structured `comments.agent_name` attribution so the UI renders a clean `@<agent_name>` pill on every agent comment.
 - When finished, the daemon adds **✅** and removes **👀** (or adds **❌** if the run failed) and records a short run summary (duration, step count, status, and a sanitized failure reason) on the comment; see [Live Step Feed & Run Summaries](#live-step-feed--run-summaries).
 
@@ -122,8 +122,8 @@ When a matching comment arrives:
 
 | Reaction | Meaning |
 |---|---|
-| **👀** | Agent acknowledged the comment and is currently working on it. Signed-in viewers also see a live `@<handle> is thinking… · react 🚫 to cancel` indicator under the comment (auto-clears on completion or after 2 minutes). |
-| **🚫** | Human-initiated cancel. Reacting with **🚫** aborts the in-flight agent run (sending `abort` to Pi RPC, `session/cancel` to ACP, or terminating the CLI process) and publishes a `cancelled` progress event to clear the live indicator. |
+| **👀** | Agent acknowledged the comment and is currently working on it. Signed-in viewers also see the live step feed under the comment (`@<handle> is thinking…` with a ticking elapsed time and the step currently running). It clears when a terminal phase arrives or after two minutes without updates. |
+| **🚫** | Human-initiated cancel, added by the **Cancel run** button or the emoji picker. The server accepts it only from a signed-in human who is the artifact owner, an editor or co-owner, or the author of the triggering comment; agent tokens, read-only viewers, and other contributors receive `403 access_denied`. Adding it twice changes nothing. The daemon aborts the in-flight agent run (sending `abort` to Pi RPC, `session/cancel` to ACP, or terminating the CLI process) and publishes a `cancelled` progress event to clear the live indicator. |
 | **✅** | Agent finished and replied (or patched the artifact). **👀** is removed automatically. |
 | **❌** | Agent CLI exited with a non-zero status or could not be started. The comment shows the recorded reason (exit code, signal, timeout, or the last failed tool); full diagnostics are in the daemon log. |
 
@@ -150,7 +150,7 @@ Content-Type: application/json
 | `phase` | `thinking` (run started, a new turn, or an automatic retry), `working` (a tool call started), or a terminal `done`, `cancelled`, or `error`. |
 | `detail` | Optional, at most 160 characters. Only the tool name and one well-known argument (`command`, `path`, `file_path`, `pattern`, `query`, `url`, `prompt`) are surfaced; any other arguments are summarized as compact JSON. |
 
-Nothing from the feed is written to the database. The server relays each frame over the artifact's SSE channel as an `agent_progress` event, and signed-in viewers see `@pi-sec is thinking…` followed by the step list under the comment. The feed clears when a terminal phase arrives or after two minutes without updates. Frames are queued per comment, at most 25 steps wait on the network at once, and every request times out after 15 seconds, so a slow or unreachable Curio server never stalls the agent. Other runners publish only a `thinking` phase and the terminal frame.
+Nothing from the feed is written to the database. The server relays each frame over the artifact's SSE channel as an `agent_progress` event, and signed-in viewers see a single line under the comment: `@pi-sec is thinking…` with a ticking elapsed time, the **Cancel run** button, and the step that is running right now. Each new step replaces the previous one, and the run summary keeps the total count. The feed clears when a terminal phase arrives or after two minutes without updates. Frames are queued per comment, at most 25 steps wait on the network at once, and every request times out after 15 seconds, so a slow or unreachable Curio server never stalls the agent. Other runners publish only a `thinking` phase and the terminal frame.
 
 #### Run summary (`POST /api/v1/agents/run`)
 
@@ -375,4 +375,4 @@ Save as `~/Library/LaunchAgents/dev.curio.agent-daemon.plist` (fill in your path
 - **Loop prevention**: All agent-authored comments (`author_via === 'agent'`) are ignored.
 - **No historical spam**: On first boot, existing comments and open edit requests are seeded into `local/agent-daemon/<name>/state.json` so the daemon only answers new messages going forward (set `CURIO_DAEMON_REPLAY=1` to override).
 - **Prompt-injection fencing**: Both `curio-mcp agent` (`AgentSupervisor`) and `scripts/curio-agent-daemon.mjs` fence artifact titles, board card titles, comments, and thread context inside `<untrusted_*>` delimiters and sanitize `cardId` to `[a-zA-Z0-9_-]` before building prompts.
-- **Curio server guardrails stay active**: Every agent action still enforces Curio token scopes, `HL-2` confirmations, `agent_proposal_lock`, and the 60-reply/hour per-artifact cap.
+- **Curio server guardrails stay active**: Every agent action still enforces Curio token scopes, `HL-2` confirmations, `agent_proposal_lock`, and the 60-reply/hour per-artifact cap. Agent tokens cannot add the 🚫 cancel reaction; only a human owner, editor, or the comment's author can.

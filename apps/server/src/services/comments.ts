@@ -1133,7 +1133,11 @@ export class CommentService {
 
   /* ------------------------------ reactions ------------------------------ */
 
-  /** M25: add an allowlisted reaction; repeating it is idempotent. */
+  /**
+   * M25: add an allowlisted reaction; repeating it is idempotent. 🚫 doubles as the "Cancel run"
+   * control for the agent working on `comment`, so only the humans who may stop that run can
+   * add it (`assertMayCancel`).
+   */
   async react(
     actor: Actor,
     slug: string,
@@ -1142,6 +1146,7 @@ export class CommentService {
   ): Promise<{ comment_id: string; reactions: ReactionView[] }> {
     const { access, comment } = await this.reactionTarget(actor, slug, commentId);
     if (!actor.userId) throw accessDenied();
+    this.assertMayCancel(actor, access, comment, emoji);
     const now = this.clock();
     const added = await this.deps.repo.addReaction(comment.id, actor.userId, emoji, now);
     if (added) {
@@ -1209,6 +1214,25 @@ export class CommentService {
     }
     const reactions = await this.deps.repo.listReactions([comment.id]);
     return { comment_id: comment.id, reactions: aggregateReactions(reactions, actor.userId) };
+  }
+
+  /**
+   * 🚫 cancels the agent run working on `comment`, so it carries the authority to stop that run:
+   * a signed-in human who is the artifact owner, an editor (or co-owner), or the author of the
+   * triggering comment. Agent tokens are refused even when the token belongs to the owner, because
+   * cancelling a run is a person's decision and no agent can post cancel signals. Everyone else
+   * keeps the general reactions (👍 and the rest of the allowlist), and the daemon's 👀/✅/❌
+   * status markers are untouched.
+   */
+  private assertMayCancel(
+    actor: Actor,
+    access: { role: Role | null },
+    comment: Comment,
+    emoji: ReactionEmoji,
+  ): void {
+    if (emoji !== '🚫') return;
+    if (actor.via === 'agent') throw accessDenied();
+    if (comment.authorId !== actor.userId && !hasRole(access.role, 'editor')) throw accessDenied();
   }
 
   /** Reactions share the comment authorization rules; public links never get them (CO-3). */
