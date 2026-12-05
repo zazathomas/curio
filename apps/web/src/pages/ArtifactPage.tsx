@@ -135,18 +135,28 @@ export function ArtifactPage({ me }: ArtifactPageProps) {
   /* UI-UX U4: the gallery row menu deep-links with ?share=1 to open the share dialog. */
   useEffect(() => {
     if (searchParams.get('share') !== '1') return;
-    // Drop only this flag: other deep-link params (e.g. a board's ?card=) must survive.
-    const next = new URLSearchParams(searchParams);
-    next.delete('share');
-    setSearchParams(next, { replace: true });
+    // Drop only this flag, reading the latest params so a concurrent ?card= update is never lost.
+    setSearchParams(
+      (prev) => {
+        const next = new URLSearchParams(prev);
+        next.delete('share');
+        return next;
+      },
+      { replace: true },
+    );
     setShareOpen(true);
   }, [searchParams, setSearchParams]);
   /* M24: agent tool results link to `?proposals=1` so the reviewer lands on the diff. */
   useEffect(() => {
     if (searchParams.get('proposals') !== '1') return;
-    const next = new URLSearchParams(searchParams);
-    next.delete('proposals');
-    setSearchParams(next, { replace: true });
+    setSearchParams(
+      (prev) => {
+        const next = new URLSearchParams(prev);
+        next.delete('proposals');
+        return next;
+      },
+      { replace: true },
+    );
     setProposalsOpen(true);
   }, [searchParams, setSearchParams]);
   const [error, setError] = useState<{ status: number; message: string } | null>(null);
@@ -255,13 +265,18 @@ export function ArtifactPage({ me }: ArtifactPageProps) {
   isBoardRef.current = isBoard;
   isHistoricalVersionRef.current = isHistoricalVersion;
 
+  /* Monotonic sequence for comment fetches: responses apply only if they are still the newest
+     request for this slug, so an older in-flight `api.comments` result can never clobber fresher
+     reactions, replies, or run summaries. */
+  const commentsRequestSeqRef = useRef(0);
+
   const refreshCommentsOnly = useCallback(async (targetSlug: string): Promise<void> => {
     if (!targetSlug) return;
+    const seq = ++commentsRequestSeqRef.current;
     try {
       const result = await api.comments(targetSlug);
-      if (activeSlugRef.current === targetSlug) {
-        setComments(result.comments);
-      }
+      if (activeSlugRef.current !== targetSlug || seq !== commentsRequestSeqRef.current) return;
+      setComments(result.comments);
     } catch {
       /* ignore transient comment refresh errors */
     }
@@ -270,6 +285,8 @@ export function ArtifactPage({ me }: ArtifactPageProps) {
   const load = useCallback(async () => {
     if (!slug) return;
     const targetSlug = slug;
+    // A full load supersedes any comment refresh already in flight.
+    const seq = ++commentsRequestSeqRef.current;
     setError(null);
     setSaveState('idle');
     try {
@@ -282,7 +299,7 @@ export function ArtifactPage({ me }: ArtifactPageProps) {
       setArtifact(view);
       setVersion(view.version);
       setDraft(view.version?.content ?? '');
-      setComments(view.comments ?? []);
+      if (seq === commentsRequestSeqRef.current) setComments(view.comments ?? []);
       setTagDraft((view.tags ?? []).join(', '));
       const versionList = await loadVersionList(targetSlug, view);
       if (activeSlugRef.current !== targetSlug) return;
@@ -296,7 +313,6 @@ export function ArtifactPage({ me }: ArtifactPageProps) {
         .catch(() => {
           if (activeSlugRef.current === targetSlug) setRefreshSchedule(null);
         });
-      if (view.public && !view.comments) setComments([]);
       if (view.role && view.role !== null) {
         const owned = await api.folders().catch(() => ({ folders: [] as FolderView[] }));
         if (activeSlugRef.current === targetSlug) {
@@ -628,8 +644,14 @@ export function ArtifactPage({ me }: ArtifactPageProps) {
           return;
         }
         const detail = typeof data.detail === 'string' ? data.detail.trim() : '';
+        const frameTs = typeof data.ts === 'number' ? data.ts : Date.now();
         setAgentProgress((current) => {
-          const previous = current[key];
+          // The daemon opens every run with `thinking` / "starting"; later `thinking` frames are
+          // per-turn notices. A new run starts from scratch so a restarted run (no terminal frame
+          // for the previous attempt inside the 120s window) inherits neither its steps nor its
+          // start time.
+          const continuesRun = current[key] !== undefined && !(data.phase === 'thinking' && detail === 'starting');
+          const previous = continuesRun ? current[key] : undefined;
           // Only tool calls (`working` frames with a detail) become steps; phase notices like
           // "starting" stay in the header line. Repeated identical steps are collapsed.
           const steps = previous ? [...previous.steps] : [];
@@ -642,8 +664,8 @@ export function ArtifactPage({ me }: ArtifactPageProps) {
             handle: data.handle as string,
             phase: data.phase as AgentProgressPhase,
             steps,
-            started_at: previous?.started_at ?? (typeof data.ts === 'number' ? data.ts : Date.now()),
-            ts: typeof data.ts === 'number' ? data.ts : Date.now(),
+            started_at: previous?.started_at ?? frameTs,
+            ts: frameTs,
           };
           return { ...current, [key]: entry };
         });
@@ -682,6 +704,8 @@ export function ArtifactPage({ me }: ArtifactPageProps) {
     const targetSlug = slug;
     if (!targetSlug) return;
     setLiveVersion(null);
+    // The full fetch supersedes any comment refresh already in flight.
+    const seq = ++commentsRequestSeqRef.current;
     const view = await api.getArtifact(targetSlug, { include_comments: true });
     if (activeSlugRef.current !== targetSlug) return;
     if (
@@ -694,7 +718,7 @@ export function ArtifactPage({ me }: ArtifactPageProps) {
     setArtifact(view);
     setVersion(view.version);
     setDraft(view.version?.content ?? '');
-    setComments(view.comments ?? []);
+    if (seq === commentsRequestSeqRef.current) setComments(view.comments ?? []);
     const versionList = await loadVersionList(targetSlug, view);
     if (activeSlugRef.current !== targetSlug) return;
     setVersions(versionList);

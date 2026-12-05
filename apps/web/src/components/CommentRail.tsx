@@ -52,15 +52,135 @@ export function formatRunDuration(ms: number): string {
   return `${minutes}m ${String(seconds).padStart(2, '0')}s`;
 }
 
-function runStatusLabel(status: AgentRunSummaryView['status']): string {
+/** Past-tense outcome for a persisted run summary. */
+export function runStatusLabel(status: AgentRunSummaryView['status']): string {
   if (status === 'error') return 'failed';
   if (status === 'cancelled') return 'was cancelled';
   return 'completed';
 }
 
-/** Elapsed time of a live run; re-renders on every progress frame, so it stays roughly current. */
-function elapsedLabel(entry: AgentRunLiveView): string {
-  return `${formatRunDuration(Math.max(0, entry.ts - entry.started_at))} elapsed`;
+/**
+ * Elapsed time of a live run. `now` is the run's server-clock time (see `useAgentRunNow`), so the
+ * label keeps ticking while a run waits between tool calls instead of only on progress frames.
+ */
+export function elapsedLabel(entry: AgentRunLiveView, now: number): string {
+  return `${formatRunDuration(Math.max(0, now - entry.started_at))} elapsed`;
+}
+
+function runKey(entry: AgentRunLiveView): string {
+  return `${entry.comment_id}:${entry.handle}`;
+}
+
+/**
+ * Server-clock "now" for live run headers, refreshed once a second while any run is active.
+ * The interval is cleared as soon as no run is live or the caller unmounts. Each run's clock is
+ * projected from its newest frame (`ts` plus the client time elapsed since that frame arrived), so
+ * a skewed browser clock can neither flatten nor inflate the counter.
+ */
+export function useAgentRunNow(entries: AgentRunLiveView[]): (entry: AgentRunLiveView) => number {
+  const active = entries.length > 0;
+  const [, setTick] = useState(0);
+  useEffect(() => {
+    if (!active) return;
+    const timer = window.setInterval(() => setTick((tick) => tick + 1), 1_000);
+    return () => window.clearInterval(timer);
+  }, [active]);
+
+  const anchorsRef = useRef(new Map<string, { ts: number; receivedAt: number }>());
+  const receivedAt = Date.now();
+  const liveKeys = new Set<string>();
+  for (const entry of entries) {
+    const key = runKey(entry);
+    liveKeys.add(key);
+    const anchor = anchorsRef.current.get(key);
+    if (!anchor || anchor.ts !== entry.ts) anchorsRef.current.set(key, { ts: entry.ts, receivedAt });
+  }
+  for (const key of anchorsRef.current.keys()) {
+    if (!liveKeys.has(key)) anchorsRef.current.delete(key);
+  }
+
+  return (entry) => {
+    const anchor = anchorsRef.current.get(runKey(entry));
+    return anchor ? anchor.ts + Math.max(0, Date.now() - anchor.receivedAt) : entry.ts;
+  };
+}
+
+/** One live run: phase header with the ticking elapsed time and the numbered step list. */
+export function AgentStepFeed({ entry, now }: { entry: AgentRunLiveView; now: number }): React.ReactElement {
+  return (
+    <div
+      className="border border-[var(--color-info)] bg-[var(--color-info-soft)] px-2 py-1.5 font-mono text-[11px] text-[var(--color-info)]"
+      data-testid="agent-step-feed"
+    >
+      <p className="flex items-center gap-1.5">
+        <span
+          className="inline-block h-1.5 w-1.5 shrink-0 animate-pulse bg-[var(--color-info)]"
+          aria-hidden="true"
+        />
+        <span className="min-w-0 flex-1 truncate">
+          @{entry.handle} is {entry.phase}… ·{' '}
+          {/* `role="timer"` is a silent live region: the ticking counter must not be re-announced every second. */}
+          <span role="timer">{elapsedLabel(entry, now)}</span> · react 🚫 to cancel
+        </span>
+      </p>
+      {/* Step text is untrusted tool output: rendered as text only, never as markup. */}
+      {entry.steps.length > 0 ? (
+        <ol className="mt-1 max-h-48 space-y-0.5 overflow-y-auto" aria-label="Steps" data-testid="agent-step-list">
+          {entry.steps.map((step, index) => (
+            <li key={`${index}:${step}`} className="flex gap-1.5 text-[var(--color-ink)]" data-testid="agent-step">
+              <span aria-hidden="true" className="shrink-0 text-[var(--color-muted)]">
+                {String(index + 1).padStart(2, '0')}
+              </span>
+              <span className="min-w-0 flex-1 break-words">{step}</span>
+            </li>
+          ))}
+        </ol>
+      ) : null}
+    </div>
+  );
+}
+
+/** Persisted outcomes of the latest run per agent handle on a comment, next to the ✅/❌ reaction. */
+export function AgentRunSummaries({
+  runs,
+}: {
+  runs: AgentRunSummaryView[] | undefined;
+}): React.ReactElement | null {
+  if (!runs || runs.length === 0) return null;
+  return (
+    <ul className="mt-1.5 space-y-1" data-testid="agent-run-summaries">
+      {runs.map((run) => (
+        <li
+          key={run.handle}
+          className="border border-[var(--color-line)] bg-[var(--color-surface-weak)] px-2 py-1 font-mono text-[11px] text-[var(--color-ink-soft)]"
+          data-testid="agent-run-summary"
+          data-run-status={run.status}
+        >
+          <span aria-hidden="true">{run.status === 'done' ? '✅' : run.status === 'error' ? '❌' : '🚫'}</span>{' '}
+          <span className="text-[var(--color-ink)]">@{run.handle}</span> {runStatusLabel(run.status)} in{' '}
+          {formatRunDuration(run.duration_ms)} · {run.step_count} step{run.step_count === 1 ? '' : 's'}
+          {/* Error text comes from the agent process; rendered as text only. */}
+          {run.status === 'error' && run.error ? (
+            <span className="mt-0.5 block break-words text-[var(--color-danger)]" data-testid="agent-run-error">
+              {run.error}
+            </span>
+          ) : null}
+        </li>
+      ))}
+    </ul>
+  );
+}
+
+/** Live runs attached to one comment: the shared step feeds plus their 1s elapsed tick. */
+function LiveAgentRuns({ entries }: { entries: AgentRunLiveView[] }) {
+  const nowFor = useAgentRunNow(entries);
+  return (
+    <div className="mt-1.5 space-y-2" role="status" aria-live="polite" data-testid="agent-progress-indicator">
+      {entries.map((entry) => (
+        <AgentStepFeed key={runKey(entry)} entry={entry} now={nowFor(entry)} />
+      ))}
+    </div>
+  );
 }
 
 export function activeMentionToken(text: string, caret: number): { start: number; query: string } | null {
@@ -312,33 +432,6 @@ export function CommentRail({
     return () => document.removeEventListener('pointerdown', onPointerDown);
   }, [reactionPickerFor]);
 
-  const runSummaryList = (comment: CommentView): React.ReactElement | null => {
-    const runs = comment.agent_runs ?? [];
-    if (runs.length === 0) return null;
-    return (
-      <ul className="mt-1.5 space-y-1" data-testid="agent-run-summaries">
-        {runs.map((run) => (
-          <li
-            key={run.handle}
-            className="border border-[var(--color-line)] bg-[var(--color-surface-weak)] px-2 py-1 font-mono text-[11px] text-[var(--color-ink-soft)]"
-            data-testid="agent-run-summary"
-            data-run-status={run.status}
-          >
-            <span aria-hidden="true">{run.status === 'done' ? '✅' : run.status === 'error' ? '❌' : '🚫'}</span>{' '}
-            <span className="text-[var(--color-ink)]">@{run.handle}</span> {runStatusLabel(run.status)} in{' '}
-            {formatRunDuration(run.duration_ms)} · {run.step_count} step{run.step_count === 1 ? '' : 's'}
-            {/* Error text comes from the agent process; rendered as text only. */}
-            {run.status === 'error' && run.error ? (
-              <span className="mt-0.5 block break-words text-[var(--color-danger)]" data-testid="agent-run-error">
-                {run.error}
-              </span>
-            ) : null}
-          </li>
-        ))}
-      </ul>
-    );
-  };
-
   const reactionRow = (comment: CommentView, mineAlignment: boolean): React.ReactElement | null => {
     const active = (comment.reactions ?? []).filter((entry) => entry.count > 0);
     const pickerOpen = reactionPickerFor === comment.id;
@@ -563,45 +656,12 @@ export function CommentRail({
 
         {mentionChipList(comment)}
         {reactionRow(comment, false)}
-        {runSummaryList(comment)}
+        <AgentRunSummaries runs={comment.agent_runs} />
 
         {(() => {
           const active = agentProgress.filter((entry) => entry.comment_id === comment.id);
           if (active.length === 0) return null;
-          return (
-            <div className="mt-1.5 space-y-2" role="status" aria-live="polite" data-testid="agent-progress-indicator">
-              {active.map((entry) => (
-                <div
-                  key={`${entry.comment_id}:${entry.handle}`}
-                  className="border border-[var(--color-info)] bg-[var(--color-info-soft)] px-2 py-1.5 font-mono text-[11px] text-[var(--color-info)]"
-                  data-testid="agent-step-feed"
-                >
-                  <p className="flex items-center gap-1.5">
-                    <span
-                      className="inline-block h-1.5 w-1.5 shrink-0 animate-pulse bg-[var(--color-info)]"
-                      aria-hidden="true"
-                    />
-                    <span className="min-w-0 flex-1 truncate">
-                      @{entry.handle} is {entry.phase}… · {elapsedLabel(entry)} · react 🚫 to cancel
-                    </span>
-                  </p>
-                  {/* Step text is untrusted tool output: rendered as text only, never as markup. */}
-                  {entry.steps.length > 0 ? (
-                    <ol className="mt-1 max-h-48 space-y-0.5 overflow-y-auto" aria-label="Steps" data-testid="agent-step-list">
-                      {entry.steps.map((step, index) => (
-                        <li key={`${index}:${step}`} className="flex gap-1.5 text-[var(--color-ink)]" data-testid="agent-step">
-                          <span aria-hidden="true" className="shrink-0 text-[var(--color-muted)]">
-                            {String(index + 1).padStart(2, '0')}
-                          </span>
-                          <span className="min-w-0 flex-1 break-words">{step}</span>
-                        </li>
-                      ))}
-                    </ol>
-                  ) : null}
-                </div>
-              ))}
-            </div>
-          );
+          return <LiveAgentRuns entries={active} />;
         })()}
 
         <div className="mt-1.5 flex items-center gap-2.5 text-xs">

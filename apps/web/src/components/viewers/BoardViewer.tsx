@@ -25,12 +25,13 @@ import { z } from 'zod';
 import {
   api,
   ApiError,
-  type AgentProgressView,
+  type AgentRunLiveView,
   type CommentView,
   type ConnectedAgentView,
 } from '../../lib/api';
 import { ANCHOR_EVENTS } from '../../lib/anchors';
 import { useAnnounce } from '../LiveAnnouncer';
+import { AgentRunSummaries, AgentStepFeed, useAgentRunNow } from '../CommentRail';
 
 export interface BoardColumn {
   id: string;
@@ -68,7 +69,8 @@ export interface BoardViewerProps {
   onCommentPosted?: () => void;
   canComment?: boolean;
   saveState?: 'idle' | 'saving' | 'saved';
-  agentProgress?: AgentProgressView[];
+  /** Live SSE agent runs (latest steps + elapsed time) for the card drawer's comment threads. */
+  agentProgress?: AgentRunLiveView[];
 }
 
 const DEFAULT_BOARD: BoardDocument = {
@@ -96,7 +98,7 @@ const MAX_TAG_LENGTH = 32;
 const MAX_COMMENT_LENGTH = 10_000;
 const EMPTY_CARDS: BoardCard[] = [];
 const EMPTY_COMMENTS: CommentView[] = [];
-const EMPTY_PROGRESS: AgentProgressView[] = [];
+const EMPTY_PROGRESS: AgentRunLiveView[] = [];
 
 const CANONICAL_SLUG_RE = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
 
@@ -300,6 +302,9 @@ export function BoardViewer({
   }, [content]);
 
   const { board, error } = parsedState;
+  /* `error` is only set when `parseBoard` fell back to the empty default, so a board that parsed
+     cleanly (even an empty one) is safe to reconcile `?card=` against. */
+  const boardValid = error === null;
   const boardRef = useRef(board);
   boardRef.current = board;
 
@@ -315,22 +320,23 @@ export function BoardViewer({
   const selectedCardId = searchParams.get(BOARD_CARD_PARAM);
   const setSelectedCardId = useCallback(
     (update: string | null | ((current: string | null) => string | null)) => {
-      const closing = typeof update === 'function' ? null : update === null;
+      const nextId = typeof update === 'function' ? update(selectedCardId) : update;
+      // `setSearchParams` always navigates, even to the URL it was given: re-selecting the card that
+      // is already open must bail out here or it pushes a duplicate history entry.
+      if (nextId === selectedCardId) return;
+      const closing = nextId === null;
       setSearchParams(
         (prev) => {
-          const current = prev.get(BOARD_CARD_PARAM);
-          const next = typeof update === 'function' ? update(current) : update;
-          if (next === current) return prev;
           const params = new URLSearchParams(prev);
-          if (next) params.set(BOARD_CARD_PARAM, next);
+          if (nextId) params.set(BOARD_CARD_PARAM, nextId);
           else params.delete(BOARD_CARD_PARAM);
           return params;
         },
         // Closing replaces history so Back from a closed drawer leaves the artifact, not the card.
-        { replace: closing ?? true },
+        { replace: closing },
       );
     },
-    [setSearchParams],
+    [selectedCardId, setSearchParams],
   );
   const [addingColumnId, setAddingColumnId] = useState<string | null>(null);
   const [newCardTitle, setNewCardTitle] = useState('');
@@ -397,14 +403,17 @@ export function BoardViewer({
   }, []);
 
   // A stale link (deleted card, unknown id) is cleaned up instead of leaving a dead ?card= behind.
+  // Only a board that parsed cleanly may do this: an unparsable payload falls back to the empty
+  // default, which must not strip a valid deep link while the document is being repaired.
   useEffect(() => {
+    if (!boardValid) return;
     const id = searchParams.get(BOARD_CARD_PARAM);
     if (id === null) return;
-    if (boardRef.current.cards.some((c) => c.id === id)) return;
+    if (board.cards.some((c) => c.id === id)) return;
     const next = new URLSearchParams(searchParams);
     next.delete(BOARD_CARD_PARAM);
     setSearchParams(next, { replace: true });
-  }, [searchParams, setSearchParams]);
+  }, [searchParams, setSearchParams, board.cards, boardValid]);
 
   const clearDragState = useCallback(() => {
     draggingCardIdRef.current = null;
@@ -1561,7 +1570,7 @@ function CardDetailDrawer({
   columns: BoardColumn[];
   columnById: Map<string, BoardColumn>;
   connectedAgents: ConnectedAgentView[];
-  agentProgress: AgentProgressView[];
+  agentProgress: AgentRunLiveView[];
   atCardLimit: boolean;
   editable: boolean;
   canComment: boolean;
@@ -1576,6 +1585,7 @@ function CardDetailDrawer({
   // Local buffered text fields prevent per-keystroke full-board serialization (PERF-1, FUNC-12).
   const [titleDraft, setTitleDraft] = useState(card.title);
   const [linkCopied, setLinkCopied] = useState(false);
+  const linkCopiedTimerRef = useRef<number | null>(null);
 
   // Every card has a stable URL (`?card=<id>`); copy it so the card can be linked from elsewhere.
   const copyCardLink = async (): Promise<void> => {
@@ -1583,12 +1593,24 @@ function CardDetailDrawer({
     url.searchParams.set(BOARD_CARD_PARAM, card.id);
     try {
       await navigator.clipboard.writeText(url.toString());
+      // A re-click restarts the "Copied" window; the previous timer is cleared so it cannot
+      // hide the newer confirmation early.
+      if (linkCopiedTimerRef.current !== null) window.clearTimeout(linkCopiedTimerRef.current);
       setLinkCopied(true);
-      window.setTimeout(() => setLinkCopied(false), 1500);
+      linkCopiedTimerRef.current = window.setTimeout(() => {
+        linkCopiedTimerRef.current = null;
+        setLinkCopied(false);
+      }, 1500);
     } catch {
       /* Clipboard unavailable (permissions): the address bar already shows the link. */
     }
   };
+  useEffect(
+    () => () => {
+      if (linkCopiedTimerRef.current !== null) window.clearTimeout(linkCopiedTimerRef.current);
+    },
+    [],
+  );
   const [descriptionDraft, setDescriptionDraft] = useState(card.description ?? '');
   const [assigneeDraft, setAssigneeDraft] = useState(card.assignee ?? '');
   const [titleError, setTitleError] = useState<string | null>(null);
@@ -1758,7 +1780,7 @@ function CardDetailDrawer({
   }, [allCards, card.id, cType, descendantIds]);
 
   const progressByCommentId = useMemo(() => {
-    const map = new Map<string, AgentProgressView[]>();
+    const map = new Map<string, AgentRunLiveView[]>();
     for (const entry of agentProgress) {
       const list = map.get(entry.comment_id) ?? [];
       list.push(entry);
@@ -1766,6 +1788,14 @@ function CardDetailDrawer({
     }
     return map;
   }, [agentProgress]);
+
+  // Only runs attached to this card's comments drive the elapsed tick, so the drawer's 1s
+  // interval is active while any card comment has live progress and idle otherwise.
+  const cardProgress = useMemo(
+    () => agentProgress.filter((entry) => cardComments.some((comment) => comment.id === entry.comment_id)),
+    [agentProgress, cardComments],
+  );
+  const nowFor = useAgentRunNow(cardProgress);
 
   // Group card comments into root threads + nested replies for true back-and-forth with agents.
   const commentThreads = useMemo(() => {
@@ -2445,7 +2475,7 @@ function CardDetailDrawer({
                       data-testid={`board-comment-thread-${root.id}`}
                       className="border border-[var(--color-line)] bg-[var(--color-surface-weak)] p-2.5 text-xs"
                     >
-                      <CommentEntry comment={root} progress={rootProgress} />
+                      <CommentEntry comment={root} progress={rootProgress} now={nowFor} />
 
                       {threadReplies.length > 0 ? (
                         <div className="mt-2 space-y-2 border-l-2 border-[var(--color-line-strong)] pl-2.5">
@@ -2454,6 +2484,7 @@ function CardDetailDrawer({
                               <CommentEntry
                                 comment={reply}
                                 progress={progressByCommentId.get(reply.id) ?? EMPTY_PROGRESS}
+                                now={nowFor}
                               />
                             </div>
                           ))}
@@ -2671,9 +2702,12 @@ function renderCommentBodyWithMentions(body: string): (string | ReactElement)[] 
 function CommentEntry({
   comment,
   progress,
+  now,
 }: {
   comment: CommentView;
-  progress: AgentProgressView[];
+  progress: AgentRunLiveView[];
+  /** Server-clock time for a live run's elapsed label (see `useAgentRunNow`). */
+  now: (entry: AgentRunLiveView) => number;
 }) {
   return (
     <div>
@@ -2732,21 +2766,16 @@ function CommentEntry({
           ))}
         </div>
       ) : null}
+      {/* Persisted run outcomes sit next to the reactions; error text is agent output, text only. */}
+      <AgentRunSummaries runs={comment.agent_runs} />
       {progress.length > 0 ? (
         <div className="mt-1.5 space-y-1" role="status" aria-live="polite" data-testid="board-agent-progress">
           {progress.map((entry) => (
-            <p
+            <AgentStepFeed
               key={`${entry.comment_id}:${entry.handle}`}
-              className="flex items-center gap-1.5 border border-[var(--color-info)] bg-[var(--color-info-soft)] px-2 py-1 font-mono text-[11px] text-[var(--color-info)]"
-            >
-              <span
-                className="inline-block h-1.5 w-1.5 shrink-0 animate-pulse bg-[var(--color-info)]"
-                aria-hidden="true"
-              />
-              <span className="min-w-0 flex-1 truncate">
-                @{entry.handle} is {entry.phase}…{entry.detail ? ` (${entry.detail})` : ''}
-              </span>
-            </p>
+              entry={entry}
+              now={now(entry)}
+            />
           ))}
         </div>
       ) : null}
