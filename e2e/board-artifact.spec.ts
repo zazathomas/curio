@@ -1,6 +1,9 @@
 import { expect, test } from '@playwright/test';
 import { APP_ORIGIN, createArtifact, signIn } from './helpers';
 
+/** Description of `card-sec` in `INITIAL_BOARD`; several drafts below revert to it. */
+const CARD_SEC_DESCRIPTION = 'Verify connect-src none and SRI hashes.';
+
 const INITIAL_BOARD = JSON.stringify(
   {
     version: 1,
@@ -24,7 +27,7 @@ const INITIAL_BOARD = JSON.stringify(
         type: 'task',
         parent_id: 'card-epic',
         title: 'Audit render CSP',
-        description: 'Verify connect-src none and SRI hashes.',
+        description: CARD_SEC_DESCRIPTION,
         assignee: '@pi-sec',
         priority: 'high',
         tags: ['security'],
@@ -349,15 +352,18 @@ test.describe('Task board artifact (application/vnd.curio.board+json)', () => {
     await page.getByTestId('board-card-card-sec').click();
     const drawer = page.getByTestId('board-card-drawer');
     await expect(drawer).toBeVisible();
-    // Read-only until Edit: no description textarea, assignee input disabled.
-    await expect(drawer.getByTestId('board-card-description')).toHaveText('Verify connect-src none and SRI hashes.');
+    // Read-only until Edit: no description textarea, assignee input disabled. In view mode the
+    // description is a <p>, so no label may point at it.
+    await expect(drawer.getByTestId('board-card-description')).toHaveText(CARD_SEC_DESCRIPTION);
+    await expect(drawer.getByLabel('Description')).toHaveCount(0);
     await expect(drawer.getByLabel(/Assignee/)).toBeDisabled();
     await expect(drawer.getByTestId('board-card-save')).toHaveCount(0);
 
-    // Edit mode enables the fields; typing (with pauses longer than the old 600ms debounce) and
-    // blurring never writes a version.
+    // Edit mode enables the fields (the description textarea is properly labelled); typing (with
+    // pauses longer than the old 600ms debounce) and blurring never writes a version.
     await drawer.getByTestId('board-card-edit').click();
     const description = drawer.getByTestId('board-card-description');
+    await expect(drawer.getByLabel('Description')).toHaveValue(CARD_SEC_DESCRIPTION);
     await description.fill('');
     await description.pressSequentially('Verify ', { delay: 120 });
     await page.waitForTimeout(900);
@@ -387,5 +393,230 @@ test.describe('Task board artifact (application/vnd.curio.board+json)', () => {
     await drawer.getByTestId('board-card-cancel').click();
     await expect(drawer.getByTestId('board-card-description')).toHaveText('Verify connect-src');
     expect(await versionOf()).toBe(initialVersion + 1);
+  });
+
+  test('Escape in a draft field leaves Edit mode without saving or closing; an empty title blocks Close', async ({
+    page,
+    context,
+  }) => {
+    await signIn(context, 'board-escape-edit@example.com');
+    const board = await createArtifact(context.request, {
+      title: 'Escape and close guard board',
+      type: 'application/vnd.curio.board+json',
+      content: INITIAL_BOARD,
+    });
+    const versionOf = async (): Promise<number> =>
+      (await (await context.request.get(`/api/v1/artifacts/${board.slug}`)).json()).current_version as number;
+    const initialVersion = await versionOf();
+
+    await page.goto(`/a/${board.slug}`);
+    await page.keyboard.press('e');
+    await page.getByTestId('board-card-card-sec').click();
+    const drawer = page.getByTestId('board-card-drawer');
+    const cardUrl = new RegExp(`/a/${board.slug}\\?card=card-sec$`);
+    await expect(drawer).toBeVisible();
+
+    // Escape inside the description discards the draft. It used to save it and close the drawer.
+    await drawer.getByTestId('board-card-edit').click();
+    const description = drawer.getByTestId('board-card-description');
+    await description.fill('Draft that Escape must throw away');
+    await expect(drawer.getByTestId('board-card-unsaved')).toHaveText('Unsaved changes');
+    await description.press('Escape');
+    await expect(drawer).toBeVisible();
+    await expect(page).toHaveURL(cardUrl);
+    await expect(drawer.getByTestId('board-card-description')).toHaveText(CARD_SEC_DESCRIPTION);
+    await expect(drawer.getByTestId('board-card-unsaved')).toHaveCount(0);
+    await expect(drawer.getByTestId('board-card-edit')).toBeVisible();
+
+    // The same holds for the assignee field, and for a changed title.
+    await drawer.getByTestId('board-card-edit').click();
+    const assignee = drawer.getByLabel(/Assignee/);
+    await assignee.fill('@someone-else');
+    await assignee.press('Escape');
+    await expect(drawer).toBeVisible();
+    await expect(assignee).toBeDisabled();
+    await expect(assignee).toHaveValue('@pi-sec');
+    await drawer.getByTestId('board-card-edit').click();
+    const title = drawer.getByTestId('board-card-title-input');
+    await title.fill('Renamed by Escape');
+    await title.press('Escape');
+    await expect(drawer).toBeVisible();
+    await expect(drawer.getByTestId('board-card-title-button')).toHaveText('Audit render CSP');
+    expect(await versionOf()).toBe(initialVersion);
+
+    // Clearing the title and closing is refused: both close controls keep the drawer open on this
+    // card with the inline error, instead of silently dropping the edit.
+    await drawer.getByTestId('board-card-edit').click();
+    await title.fill('');
+    const titleError = drawer.getByRole('alert').filter({ hasText: 'Title cannot be empty.' });
+    await expect(titleError).toBeVisible();
+    await expect(drawer.getByTestId('board-card-save')).toBeDisabled();
+    await drawer.getByRole('button', { name: 'Close', exact: true }).click();
+    await expect(drawer).toBeVisible();
+    await expect(titleError).toHaveText('Title cannot be empty.');
+    await page.getByRole('button', { name: 'Close card' }).click();
+    await expect(drawer).toBeVisible();
+    await expect(page).toHaveURL(cardUrl);
+    await expect(titleError).toHaveText('Title cannot be empty.');
+    expect(await versionOf()).toBe(initialVersion);
+
+    // A valid title clears the error; Save commits it as the one new version, and Close works again.
+    await title.fill('Audit render CSP and SRI');
+    await expect(titleError).toHaveCount(0);
+    await drawer.getByTestId('board-card-save').click();
+    await expect(drawer.getByTestId('board-card-edit')).toBeVisible();
+    await expect.poll(versionOf).toBe(initialVersion + 1);
+    await expect(drawer.getByTestId('board-card-title-button')).toHaveText('Audit render CSP and SRI');
+    await drawer.getByRole('button', { name: 'Close', exact: true }).click();
+    await expect(drawer).toHaveCount(0);
+  });
+
+  test('adding a subtask while the title and description drafts are unsaved keeps all of it', async ({
+    page,
+    context,
+  }) => {
+    await signIn(context, 'board-draft-subtask@example.com');
+    const board = await createArtifact(context.request, {
+      title: 'Draft plus subtask board',
+      type: 'application/vnd.curio.board+json',
+      content: INITIAL_BOARD,
+    });
+    const versionOf = async (): Promise<number> =>
+      (await (await context.request.get(`/api/v1/artifacts/${board.slug}`)).json()).current_version as number;
+    const latestContent = async (): Promise<string> =>
+      (await (await context.request.get(`/api/v1/artifacts/${board.slug}`)).json()).version.content as string;
+    const initialVersion = await versionOf();
+
+    await page.goto(`/a/${board.slug}`);
+    await page.keyboard.press('e');
+    await page.getByTestId('board-card-card-sec').click();
+    const drawer = page.getByTestId('board-card-drawer');
+    await drawer.getByTestId('board-card-edit').click();
+    const nextDescription = 'Verify connect-src none, and the SRI hash on every script tag.';
+    const nextTitle = 'Audit render CSP and SRI';
+    await drawer.getByTestId('board-card-description').fill(nextDescription);
+    await drawer.getByTestId('board-card-title-input').fill(nextTitle);
+    await expect(drawer.getByTestId('board-card-unsaved')).toHaveText('Unsaved changes');
+
+    // Adding a subtask from the same drawer flushes the pending drafts first, so the new card is
+    // added on top of the text edits rather than instead of them.
+    await drawer.getByTestId('board-add-child-input').fill('Check script-src hashes');
+    await drawer.getByTestId('board-add-child-submit').click();
+    const subtask = drawer.getByRole('button', { name: /Check script-src hashes/ });
+    await expect(subtask).toBeVisible();
+    await expect(subtask).toContainText('SUBTASK');
+    await expect(drawer.getByTestId('board-card-unsaved')).toHaveCount(0);
+    await expect(drawer.getByTestId('board-card-title-input')).toHaveValue(nextTitle);
+    await expect(drawer.getByTestId('board-card-description')).toHaveValue(nextDescription);
+
+    // One version carries both edits, and it survives a reload.
+    await expect(page.getByTestId('board-save-status')).toHaveText('Saved');
+    expect(await versionOf()).toBe(initialVersion + 1);
+    const saved = JSON.parse(await latestContent()) as {
+      cards: { id: string; parent_id?: string | null; title: string; description?: string; type?: string }[];
+    };
+    expect(saved.cards.find((c) => c.id === 'card-sec')).toMatchObject({
+      title: nextTitle,
+      description: nextDescription,
+    });
+    expect(saved.cards.find((c) => c.parent_id === 'card-sec' && c.title === 'Check script-src hashes')).toMatchObject({
+      type: 'subtask',
+      column_id: 'todo',
+    });
+    // The open card is a deep link, so the reload reopens its drawer with the saved card.
+    await page.reload();
+    await expect(drawer).toBeVisible();
+    await expect(drawer.getByTestId('board-card-title-button')).toHaveText(nextTitle);
+    await expect(drawer.getByTestId('board-card-description')).toHaveText(nextDescription);
+    await expect(drawer.getByRole('button', { name: /Check script-src hashes/ })).toBeVisible();
+  });
+
+  test('reverting a draft clears "Unsaved changes", disables Save, and Enter on an unchanged title just leaves Edit mode', async ({
+    page,
+    context,
+  }) => {
+    await signIn(context, 'board-revert-draft@example.com');
+    const board = await createArtifact(context.request, {
+      title: 'Revert draft board',
+      type: 'application/vnd.curio.board+json',
+      content: INITIAL_BOARD,
+    });
+    const versionOf = async (): Promise<number> =>
+      (await (await context.request.get(`/api/v1/artifacts/${board.slug}`)).json()).current_version as number;
+    const initialVersion = await versionOf();
+
+    await page.goto(`/a/${board.slug}`);
+    await page.keyboard.press('e');
+    await page.getByTestId('board-card-card-sec').click();
+    const drawer = page.getByTestId('board-card-drawer');
+    await drawer.getByTestId('board-card-edit').click();
+    const save = drawer.getByTestId('board-card-save');
+    const unsaved = drawer.getByTestId('board-card-unsaved');
+    const description = drawer.getByTestId('board-card-description');
+    // Nothing typed yet: no marker, Save disabled.
+    await expect(unsaved).toHaveCount(0);
+    await expect(save).toBeDisabled();
+
+    // Typing marks the card dirty; reverting to the saved text clears it again.
+    await description.fill('Temporary edit');
+    await expect(unsaved).toHaveText('Unsaved changes');
+    await expect(save).toBeEnabled();
+    await description.fill(CARD_SEC_DESCRIPTION);
+    await expect(unsaved).toHaveCount(0);
+    await expect(save).toBeDisabled();
+
+    // Surrounding whitespace is not a change either.
+    await drawer.getByTestId('board-card-title-input').fill('  Audit render CSP  ');
+    await expect(unsaved).toHaveCount(0);
+    await expect(save).toBeDisabled();
+
+    // Enter on the unchanged title leaves Edit mode without writing a version.
+    await drawer.getByTestId('board-card-title-input').press('Enter');
+    await expect(drawer.getByTestId('board-card-edit')).toBeVisible();
+    await expect(drawer.getByTestId('board-card-save')).toHaveCount(0);
+    await expect(drawer.getByTestId('board-card-title-button')).toHaveText('Audit render CSP');
+    expect(await versionOf()).toBe(initialVersion);
+  });
+
+  test('a read-only viewer gets no Edit button and no draft state in the card drawer', async ({
+    context,
+    browser,
+  }) => {
+    await signIn(context, 'board-viewer-owner@example.com');
+    const board = await createArtifact(context.request, {
+      title: 'Viewer board',
+      type: 'application/vnd.curio.board+json',
+      content: INITIAL_BOARD,
+    });
+    const shared = await context.request.post(`/api/v1/artifacts/${board.slug}/share`, {
+      data: { emails: ['board-viewer@example.com'], role: 'viewer' },
+      headers: { origin: APP_ORIGIN },
+    });
+    expect(shared.ok(), await shared.text()).toBeTruthy();
+
+    const viewerContext = await browser.newContext();
+    const viewerPage = await viewerContext.newPage();
+    await signIn(viewerContext, 'board-viewer@example.com');
+    await viewerPage.goto(`/a/${board.slug}`);
+    // The page's Edit shortcut does nothing for a viewer.
+    await viewerPage.keyboard.press('e');
+    await viewerPage.getByTestId('board-card-card-sec').click();
+    const drawer = viewerPage.getByTestId('board-card-drawer');
+    await expect(drawer).toBeVisible();
+    await expect(drawer.getByTestId('board-card-title-button')).toHaveCount(0);
+    await expect(drawer.getByTestId('board-card-edit')).toHaveCount(0);
+    await expect(drawer.getByTestId('board-card-title-input')).toHaveCount(0);
+    await expect(drawer.getByTestId('board-card-save')).toHaveCount(0);
+    await expect(drawer.getByTestId('board-card-unsaved')).toHaveCount(0);
+    await expect(drawer.getByTestId('board-card-description')).toHaveText(CARD_SEC_DESCRIPTION);
+    await expect(drawer.getByLabel(/Assignee/)).toBeDisabled();
+    await expect(drawer.getByTestId('board-add-child-input')).toHaveCount(0);
+    await expect(drawer.getByTestId('board-delete-card-trigger')).toHaveCount(0);
+    await expect(drawer.getByRole('button', { name: 'Close', exact: true })).toHaveCount(0);
+    // The title reads as plain text, and the viewer can still close the card.
+    await expect(drawer.getByRole('heading', { name: 'Audit render CSP' })).toBeVisible();
+    await viewerPage.getByRole('button', { name: 'Close card' }).click();
+    await expect(drawer).toHaveCount(0);
+    await viewerContext.close();
   });
 });
