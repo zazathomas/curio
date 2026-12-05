@@ -59,6 +59,7 @@ import { recordAudit } from './audit.js';
 import { uuid } from './crypto.js';
 import { aggregateReactions, type ReactionView } from './reactions.js';
 import type { AssetStore } from './assetStore.js';
+import { toAgentRunView } from './comments.js';
 
 export interface ArtifactServiceDeps {
   repo: Repo;
@@ -1313,17 +1314,7 @@ export class ArtifactService {
         reactions: aggregateReactions(reactionsByComment.get(comment.id) ?? [], viewerId),
         mentions: mentionsByComment.get(comment.id) ?? [],
         // Latest persisted daemon run per handle (Live agent step feed); the step feed itself is ephemeral.
-        agent_runs: agentRuns
-          .filter((run) => run.commentId === comment.id)
-          .map((run) => ({
-            handle: run.handle,
-            status: run.status,
-            started_at: run.startedAt,
-            ended_at: run.endedAt,
-            duration_ms: run.durationMs,
-            step_count: run.stepCount,
-            error: run.error,
-          })),
+        agent_runs: agentRuns.filter((run) => run.commentId === comment.id).map(toAgentRunView),
       };
     });
   }

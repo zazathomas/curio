@@ -195,13 +195,26 @@ export function agentRouteRule(method: string, path: string): AgentRouteRule {
   if (HUMAN_ONLY_PREFIXES.some((prefix) => path === prefix || path.startsWith(`${prefix}/`))) return 'human';
 
   // `/api/v1/folders[/:id][/grants]` (AC-7): reading is a read, managing needs write.
-  const [resource, , action] = path.slice('/api/v1/'.length).split('/').filter((segment) => segment.length > 0);
+  const segments = path.slice('/api/v1/'.length).split('/').filter((segment) => segment.length > 0);
+  // Artifact routes are `/artifacts/:slug/:action`; everywhere else the action sits at index 1.
+  const [resource, , action] = segments;
   if (resource === 'folders') {
     if (method === 'GET' || method === 'HEAD') return SCOPE.READ;
     return SCOPE.WRITE;
   }
   if (resource === 'exports') return SCOPE.EXPORT;
-  if (resource === 'agents') return SCOPE.READ;
+  if (resource === 'agents') {
+    // Run summaries and live progress are written onto a comment thread, so they carry the same
+    // authority as posting a comment (AI-3). Presence, listing, the SSE inbox, and the
+    // `/agents/:name` disconnect route stay plain reads.
+    const agentAction = segments[1];
+    const writesCommentThread =
+    method !== 'GET' &&
+    method !== 'HEAD' &&
+    method !== 'DELETE' &&
+    (agentAction === 'run' || agentAction === 'progress');
+    return writesCommentThread ? SCOPE.COMMENT : SCOPE.READ;
+  }
   if (resource !== 'artifacts') return null;
   if (method === 'GET' || method === 'HEAD') {
     return action === 'download' ? SCOPE.EXPORT : SCOPE.READ;
@@ -361,10 +374,9 @@ export function apiRoutes(deps: ApiDeps): Hono<AppEnv> {
   app.get('/api/v1/sessions', async (c) => {
     const actor = requireActor(c);
     const now = Date.now();
-    // Live sessions only (WEB-6): revoked or expired sessions never reappear in the list.
-    const sessions = (await deps.repo.listSessions(actor.userId)).filter(
-      (session) => session.revokedAt === null && session.expiresAt > now,
-    );
+    // Live sessions only (WEB-6): revoked or expired sessions are excluded in SQL, before the
+    // LIMIT, so a long-dead session can never push a live one off the page.
+    const sessions = await deps.repo.listActiveSessions(actor.userId, now);
     const mapped = sessions.map((session) => ({
       id: session.id,
       created_at: session.createdAt,
@@ -385,7 +397,9 @@ export function apiRoutes(deps: ApiDeps): Hono<AppEnv> {
         id: 'current-local',
         created_at: now,
         last_seen_at: now,
-        expires_at: now,
+        // Cookie-less modes have no session row; report a one-day horizon so `active` and
+        // `expires_at` agree instead of an already-expired timestamp next to `active: true`.
+        expires_at: now + 24 * 60 * 60 * 1000,
         revoked_at: null,
         user_agent: actor.userAgent ?? null,
         ip: actor.ip ?? null,
