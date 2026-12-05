@@ -1,4 +1,4 @@
-import { expect, test, type BrowserContext, type Page } from '@playwright/test';
+import { expect, test, type BrowserContext, type Locator, type Page } from '@playwright/test';
 import { APP_ORIGIN, blockExternal, signIn } from './helpers';
 
 /**
@@ -89,6 +89,70 @@ async function expectNoHorizontalOverflow(page: Page): Promise<void> {
     () => document.documentElement.scrollWidth - document.documentElement.clientWidth,
   );
   expect(overflow).toBeLessThanOrEqual(0);
+}
+
+/**
+ * Keyboard-focus a link in the sticky bottom bar and measure its focus ring. The bar's collapse
+ * toggle is its last tab stop, so Shift+Tab from the toggle walks back through the links.
+ */
+async function focusBottomBarLink(page: Page, nav: Locator, name: string): Promise<FocusRing> {
+  const link = nav.getByRole('link', { name });
+  await nav.getByTestId('nav-collapse-toggle').focus();
+  for (let attempt = 0; attempt < 8; attempt += 1) {
+    await page.keyboard.press('Shift+Tab');
+    if (await link.evaluate((element) => element === document.activeElement)) break;
+  }
+  await expect(link).toBeFocused();
+  return link.evaluate((element) => {
+    const style = getComputedStyle(element);
+    const list = element.closest('ul');
+    if (!list) throw new Error('Bottom bar link is not inside its list');
+    const linkRect = element.getBoundingClientRect();
+    const listRect = list.getBoundingClientRect();
+    const offset = parseFloat(style.outlineOffset);
+    // Outer edge of the ring: the link's border box grown by the (signed) outline offset.
+    const outer = {
+      left: linkRect.left - offset,
+      right: linkRect.right + offset,
+      top: linkRect.top - offset,
+      bottom: linkRect.bottom + offset,
+    };
+    return {
+      focusVisible: element.matches(':focus-visible'),
+      outlineStyle: style.outlineStyle,
+      outlineWidth: parseFloat(style.outlineWidth),
+      outer,
+      // The list is an overflow-x-auto row, which also clips on the y axis.
+      listOverflowY: getComputedStyle(list).overflowY,
+      list: { left: listRect.left, right: listRect.right, top: listRect.top, bottom: listRect.bottom },
+    };
+  });
+}
+
+interface FocusRing {
+  focusVisible: boolean;
+  outlineStyle: string;
+  outlineWidth: number;
+  outer: { left: number; right: number; top: number; bottom: number };
+  listOverflowY: string;
+  list: { left: number; right: number; top: number; bottom: number };
+}
+
+/**
+ * The ring is painted (a solid outline at least 2px wide, on a keyboard-focused link) and lies
+ * entirely inside the clipping list, so the bar's scroll container cannot cut it off.
+ */
+function expectVisibleFocusRing(ring: FocusRing): void {
+  expect(ring.focusVisible).toBe(true);
+  expect(ring.outlineStyle).toBe('solid');
+  expect(ring.outlineWidth).toBeGreaterThanOrEqual(2);
+  expect(ring.listOverflowY).toBe('auto');
+  // Sub-pixel layout may leave fractions of a pixel between the two boxes.
+  const tolerance = 0.5;
+  expect(ring.outer.left).toBeGreaterThanOrEqual(ring.list.left - tolerance);
+  expect(ring.outer.right).toBeLessThanOrEqual(ring.list.right + tolerance);
+  expect(ring.outer.top).toBeGreaterThanOrEqual(ring.list.top - tolerance);
+  expect(ring.outer.bottom).toBeLessThanOrEqual(ring.list.bottom + tolerance);
 }
 
 test.describe('responsive shell (UI-UX U2)', () => {
@@ -214,6 +278,12 @@ test.describe('responsive shell (UI-UX U2)', () => {
       expect(toggleBox && lastBox && toggleBox.x >= lastBox.x + lastBox.width - 1).toBe(true);
     };
     await toggleAfterLastLink();
+    // The toggle shows a bottom-panel glyph, not a left-panel one.
+    await expect(toggle.locator('svg')).toHaveClass(/lucide-panel-bottom-close/);
+
+    // Keyboard focus paints a ring that is not clipped: the link list is a scroll container on
+    // both axes, so the ring is drawn inset and its outer edge stays inside the list's box.
+    expectVisibleFocusRing(await focusBottomBarLink(page, nav, 'Settings'));
 
     // Collapsed: a compact strip. Labels leave the layout but keep their accessible names.
     await toggle.click();
@@ -232,8 +302,16 @@ test.describe('responsive shell (UI-UX U2)', () => {
       .poll(async () => (await nav.getByRole('link', { name: 'Settings' }).getByText('Settings').boundingBox())?.width ?? 0)
       .toBeLessThan(2);
     await expectNoHorizontalOverflow(page);
+    // Focusing a control inside the bar scrolls the page (the bar sits in the scrollport's bottom
+    // padding), so return to the top before checking where the bar is docked.
+    await page.evaluate(() => window.scrollTo(0, 0));
     await dockedToBottom();
     await toggleAfterLastLink();
+    await expect(nav.getByRole('button', { name: 'Expand navigation' }).locator('svg')).toHaveClass(
+      /lucide-panel-bottom-open/,
+    );
+    // The compact strip keeps an unclipped focus ring of its own.
+    expectVisibleFocusRing(await focusBottomBarLink(page, nav, 'Settings'));
 
     // The choice persists across reloads and toggling back restores the full bar.
     await page.reload();
@@ -247,10 +325,44 @@ test.describe('responsive shell (UI-UX U2)', () => {
       .poll(async () => (await nav.getByRole('link', { name: 'Settings' }).getByText('Settings').boundingBox())?.width ?? 0)
       .toBeGreaterThan(20);
     await toggleAfterLastLink();
+
+    // The desktop scrollport is padded by the bar's height, so a target scrolled to the bottom
+    // edge of the page (anchor jumps, scrollIntoView) stops above the bar instead of under it.
+    // The last control of the page content still has the footer below it, so the scroll is not
+    // clamped and the padding is what keeps it clear.
+    await page.setViewportSize({ width: 1280, height: 560 });
+    await page.evaluate(() => window.scrollTo(0, 0));
+    await expect
+      .poll(async () => page.evaluate(() => document.documentElement.scrollHeight - window.innerHeight))
+      .toBeGreaterThan(400);
+    const target = await page.evaluate(() => {
+      const focusables = document.querySelectorAll<HTMLElement>(
+        'main a[href], main button, main input, main select, main textarea, main [tabindex]:not([tabindex="-1"])',
+      );
+      const element = focusables.item(focusables.length - 1);
+      if (!element) throw new Error('The page content has no focusable controls');
+      element.scrollIntoView({ block: 'end' });
+      const style = getComputedStyle(element);
+      const rect = element.getBoundingClientRect();
+      const navTop = document.querySelector('[data-app-nav]')?.getBoundingClientRect().top ?? 0;
+      return {
+        scrolled: window.scrollY,
+        // Bottom edge of the control's own focus ring.
+        ringBottom: rect.bottom + parseFloat(style.outlineOffset) + parseFloat(style.outlineWidth),
+        navTop,
+        viewportHeight: window.innerHeight,
+        scrollPaddingBottom: getComputedStyle(document.documentElement).scrollPaddingBottom,
+      };
+    });
+    expect(target.scrolled).toBeGreaterThan(0);
+    expect(target.scrollPaddingBottom).toBe('64px');
+    // Clear of the docked bar, with the 4rem padding to thank (a bare viewport edge would sit under it).
+    expect(target.ringBottom).toBeLessThanOrEqual(target.navTop);
+    expect(target.ringBottom).toBeLessThan(target.viewportHeight - 40);
   });
 
   test('signed-out visitors get no primary nav; it appears once signed in', async ({ browser }) => {
-    // Desktop, fresh context: no index rail and no hamburger, only brand + Sign in.
+    // Desktop, fresh context: no bottom nav and no hamburger, only brand + Sign in.
     const desktop = await browser.newContext({ viewport: { width: 1280, height: 800 } });
     const page = await desktop.newPage();
     await page.goto('/settings');
@@ -265,7 +377,7 @@ test.describe('responsive shell (UI-UX U2)', () => {
     await expect(page.getByTestId('curio-error-page')).toHaveAttribute('data-error-status', '401');
     await expect(page.getByTestId('curio-error-page').getByRole('link', { name: 'Sign in' })).toBeVisible();
 
-    // An unknown route stays gated too: the 404 page renders with no rail, no hamburger, and
+    // An unknown route stays gated too: the 404 page renders with no bottom nav, no hamburger, and
     // only the header Sign in action to move forward.
     await page.goto('/no-such-page-signed-out');
     await expect(page.getByTestId('curio-error-page')).toHaveAttribute('data-error-status', '404');
@@ -281,7 +393,7 @@ test.describe('responsive shell (UI-UX U2)', () => {
     await expect(mobilePage.getByRole('navigation', { name: 'Primary' })).toHaveCount(0);
     await mobile.close();
 
-    // Signing in restores the rail with the numbered links.
+    // Signing in restores the bottom bar with the numbered links.
     await signIn(desktop, 'nav-gated@example.com');
     await page.goto('/settings');
     const nav = page.getByRole('navigation', { name: 'Primary' });
