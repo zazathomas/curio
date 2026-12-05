@@ -2,7 +2,7 @@ import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState, type
 import { marked } from 'marked';
 import { slideAnchor, splitSlides } from '@curio/shared/slides';
 import type { ExcalidrawProps } from '@excalidraw/excalidraw/types';
-import { api, type AgentProgressView, type ArtifactView, type CommentView, type VersionView, type RenderDoc } from '../../lib/api';
+import { api, type AgentRunLiveView, type ArtifactView, type CommentView, type VersionView, type RenderDoc } from '../../lib/api';
 import { ANCHOR_EVENTS } from '../../lib/anchors';
 import { renderSanitizedInto, sanitizedSvgNode } from '../../lib/safeDom';
 import { SandboxFrame } from '../SandboxFrame';
@@ -519,8 +519,8 @@ export interface ViewerSwitchProps {
   onCommentPosted?: (() => void) | undefined;
   /** Live save indicator state for instant-save viewers (Task Board). */
   saveState?: 'idle' | 'saving' | 'saved' | undefined;
-  /** Active SSE agent progress events for card thread indicators (Task Board). */
-  agentProgress?: AgentProgressView[] | undefined;
+  /** Live SSE agent runs (latest steps + elapsed time) for card thread indicators (Task Board). */
+  agentProgress?: AgentRunLiveView[] | undefined;
 }
 
 const loadMarkdownCollab = () =>
