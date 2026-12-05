@@ -210,8 +210,11 @@ export function SettingsPage({ me }: SettingsPageProps) {
     (token) => !token.revoked_at && !(token.expires_at && token.expires_at <= now),
   );
   // Live sessions only (WEB-6): the server already filters, this guards stale responses.
+  // Local and plugin auth have no session row, so the server synthesizes `current-local`
+  // with `expires_at === now`; honouring `active` keeps the current browser listed instead
+  // of hiding it behind an expiry comparison that loses to clock skew by a few milliseconds.
   const activeSessions = sessions.filter(
-    (session) => !session.revoked_at && session.expires_at > now,
+    (session) => !session.revoked_at && (session.active || session.expires_at > now),
   );
 
   const confirmRevokeSession = async (): Promise<void> => {
@@ -500,7 +503,11 @@ export function SettingsPage({ me }: SettingsPageProps) {
         <h2 id="sessions-heading" className="font-mono text-base text-[var(--color-ink)]">
           Active sessions
         </h2>
-        <ul className="mt-3 divide-y divide-[var(--color-line)] border border-[var(--color-line)] text-sm" data-testid="active-sessions-list">
+        <ul
+          className="mt-3 divide-y divide-[var(--color-line)] border border-[var(--color-line)] text-sm"
+          aria-labelledby="sessions-heading"
+          data-testid="active-sessions-list"
+        >
           {activeSessions.map((session) => (
             <li key={session.id} className="flex flex-wrap items-center gap-2 p-3" data-testid="active-session-row">
               <span>{session.current ? 'This device' : (session.user_agent ?? 'Unknown device')}</span>

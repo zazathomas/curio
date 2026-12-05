@@ -185,6 +185,14 @@ describe('OpenCode shell', () => {
     expect(drawerCall).not.toMatch(/collapsed=/);
     // Width transitions respect reduced-motion.
     expect(layout).toMatch(/motion-reduce:transition-none/);
+    // The toggle wrapper centres under the collapsed rail through the parent <nav>'s
+    // data attribute; a bare `data-collapsed:` variant on the wrapper itself never matches.
+    expect(layout).toMatch(/group-data-collapsed:justify-center/);
+    expect(layout).not.toMatch(/(?<!group-)data-collapsed:justify-center/);
+    // Persistence runs in an effect keyed on the state, never inside the updater:
+    // StrictMode double-invokes updaters, so a side effect there would write twice.
+    expect(layout).toMatch(/useEffect\(\(\) => \{\s*writeNavCollapsed\(collapsed\);\s*\}, \[collapsed\]\)/);
+    expect(layout).not.toMatch(/setCollapsed\(\(current\) => \{[^}]*writeNavCollapsed/);
   });
 
   it('shows the primary nav rail and hamburger only to signed-in users', () => {
@@ -207,6 +215,47 @@ describe('OpenCode shell', () => {
     expect(layout).toMatch(/data-region="header"/);
     expect(layout).toMatch(/data-region="main"/);
     expect(layout).toMatch(/data-region="rail"/);
+  });
+});
+
+describe('Review fixes: 403 hint, local sessions, SCIM revoke', () => {
+  it('lets callers suppress the 403 artifact-removal hint and does so on the operator panel', () => {
+    const errorPage = read('src/components/ErrorPage.tsx');
+    // The hint defaults on (artifact routes rely on it for AC-8) and is gated on both conditions.
+    expect(errorPage).toMatch(/showArtifactHint\?: boolean/);
+    expect(errorPage).toMatch(/showArtifactHint = true/);
+    expect(errorPage).toMatch(/status === 403 && showArtifactHint \? \(/);
+    // The non-operator 403 is about a role, not a missing artifact.
+    const admin = read('src/pages/AdminPage.tsx');
+    expect(admin).toMatch(/<ErrorPage[\s\S]{0,400}showArtifactHint=\{false\}/);
+  });
+
+  it('keeps the synthetic current-local session listed and names the sessions list by its heading', () => {
+    const settings = read('src/pages/SettingsPage.tsx');
+    // `current-local` carries expires_at === now, so an expiry-only comparison drops it.
+    expect(settings).toMatch(
+      /!session\.revoked_at && \(session\.active \|\| session\.expires_at > now\)/,
+    );
+    expect(settings).toMatch(/<ul[^>]*aria-labelledby="sessions-heading"[^>]*data-testid="active-sessions-list"/);
+  });
+
+  it('guards the two-step SCIM revoke and reports list failures separately from mutations', () => {
+    const admin = read('src/pages/AdminPage.tsx');
+    // In-flight guard disables Confirm, Cancel, and the other Revoke triggers.
+    expect(admin).toMatch(/revokingScimId !== null\) return;/);
+    expect(admin).toMatch(/data-testid="scim-token-revoke-confirm"/);
+    expect(admin.match(/disabled=\{revokingScimId !== null\}/g)?.length).toBeGreaterThanOrEqual(3);
+    // Focus moves to Confirm when the inline prompt appears.
+    expect(admin).toMatch(/if \(pendingRevokeScim\) scimRevokeConfirmRef\.current\?\.focus\(\)/);
+    // Each row's Revoke button names its token.
+    expect(admin).toMatch(/aria-label=\{`Revoke SCIM token \$\{token\.name\}`\}/);
+    // The list refresh has its own error path and the full refresh clears the prompt.
+    expect(admin).toMatch(/setScimTokensError\(/);
+    expect(admin).toMatch(/data-testid="scim-token-list-error"/);
+    expect(admin).toMatch(/const refresh = async \(\): Promise<void> => \{\s*\/\/[^\n]*\n\s*setPendingRevokeScim\(null\);/);
+    expect(admin).not.toMatch(/api\.scimTokens\(\)\.catch/);
+    // The subsection is a real heading.
+    expect(admin).toMatch(/<h3 className="text-\[var\(--color-ink\)\]">SCIM 2\.0 provisioning<\/h3>/);
   });
 });
 
