@@ -7,8 +7,8 @@ import { describe, expect, it } from 'vitest';
  *
  * These are source-level invariants for the restyle, complementing the WCAG contrast
  * checks in `theme-contrast.test.ts`. They fail if a future change reintroduces rounded
- * geometry, blue primary fills, an external font/icon CDN, or drops the numbered index
- * rail — i.e. the exact regressions a visual review would otherwise have to catch.
+ * geometry, blue primary fills, an external font/icon CDN, or drops the numbered bottom
+ * nav — i.e. the exact regressions a visual review would otherwise have to catch.
  */
 
 const webRoot = fileURLToPath(new URL('..', import.meta.url));
@@ -139,7 +139,7 @@ describe('OpenCode typography', () => {
 describe('OpenCode shell', () => {
   const layout = read('src/components/Layout.tsx');
 
-  it('renders a numbered monospace index rail on desktop and in the mobile drawer', () => {
+  it('renders a numbered monospace bottom bar on desktop and a numbered list in the mobile drawer', () => {
     // Bracketed index markers rendered as `[n]` from the item position.
     expect(layout).toMatch(/\[\{index\}\]/);
     expect(layout).toMatch(/text-\[var\(--color-faint\)\]/);
@@ -168,7 +168,29 @@ describe('OpenCode shell', () => {
     expect(layout).toMatch(/bg-\[var\(--color-warning\)\][^"`]*text-\[var\(--color-ink-inverted\)\]/);
   });
 
-  it('makes the desktop index rail collapsible without losing accessible names or the pending badge', () => {
+  it('draws the bottom bar focus rings inset so the scrolling link list never clips them', () => {
+    // `overflow-x-auto` makes the list a scroll container on both axes (overflow-y computes to
+    // auto), and a scroll container clips anything painted outside it — including the global
+    // 2px outset ring. The 4px padding keeps the inset ring off that clip edge.
+    expect(layout).toMatch(/ul id="primary-nav-list" className="[^"]*\boverflow-x-auto\b[^"]*\bp-1\b"/);
+    const styles = read('src/styles.css');
+    // The override has to be unlayered: Tailwind utilities sit in `@layer utilities`, which
+    // loses to the unlayered `*:focus-visible` rule whatever the specificity, so a
+    // `focus-visible:-outline-offset-2` class on the links would silently do nothing.
+    const unlayered = styles.replace(/@layer\s+\w+\s*\{[^{}]*\}/g, '');
+    expect(unlayered).toMatch(/#primary-nav-list a:focus-visible\s*\{[^}]*outline-offset:\s*-2px;/);
+    // The 3px high-contrast ring stays inside the border band too.
+    expect(unlayered).toMatch(
+      /:root\[data-theme='high-contrast'\] #primary-nav-list a:focus-visible\s*\{[^}]*outline-offset:\s*-3px;/,
+    );
+    expect(layout).not.toMatch(/focus-visible:-outline-offset-2/);
+    // The collapse toggle lives outside the list, so it keeps the global outset ring.
+    const list = layout.match(/<ul id="primary-nav-list"[\s\S]*?<\/ul>/)?.[0] ?? '';
+    expect(list).not.toContain('nav-collapse-toggle');
+    expect(layout).toMatch(/<\/ul>[\s\S]{0,600}data-testid="nav-collapse-toggle"/);
+  });
+
+  it('makes the desktop bottom bar collapsible without losing accessible names or the pending badge', () => {
     // State persists in localStorage and survives reloads; storage failures degrade to in-memory.
     expect(layout).toMatch(/const NAV_COLLAPSED_KEY = 'curio\.nav\.collapsed'/);
     expect(layout).toMatch(/localStorage\.getItem\(NAV_COLLAPSED_KEY\) === '1'/);
@@ -185,8 +207,15 @@ describe('OpenCode shell', () => {
     // The mobile drawer shares the link component but never collapses.
     const drawerCall = layout.match(/<MobileNavDrawer[\s\S]{0,200}\/>/)?.[0] ?? '';
     expect(drawerCall).not.toMatch(/collapsed=/);
-    // Width transitions respect reduced-motion.
-    expect(layout).toMatch(/motion-reduce:transition-none/);
+    // Collapsing swaps the bar's height, so only colour transitions (theme, hover fills) are
+    // real; they respect reduced motion, and nothing inert is left on the element.
+    const navTag = layout.match(/<nav\b[^>]*?>/)?.[0] ?? '';
+    expect(navTag).toContain('transition-colors duration-150 lg:block motion-reduce:transition-none');
+    expect(navTag).not.toMatch(/\bgroup\b/);
+    expect(navTag).not.toContain('transition-[height]');
+    // The toggle reads as a bottom panel, not a left one, and names the action it performs.
+    expect(layout).toMatch(/navCollapsed \? \(\s*<PanelBottomOpen[\s\S]{0,120}?\) : \(\s*<PanelBottomClose/);
+    expect(layout).not.toMatch(/PanelLeft(Open|Close)/);
     // The toggle sits at the right end of the bar in both states.
     expect(layout).toMatch(/className="ml-auto flex shrink-0 justify-end py-0\.5"/);
     // Persistence runs in an effect keyed on the state, never inside the updater:
@@ -195,9 +224,17 @@ describe('OpenCode shell', () => {
     expect(layout).not.toMatch(/setCollapsed\(\(current\) => \{[^}]*writeNavCollapsed/);
   });
 
-  it('shows the primary nav rail and hamburger only to signed-in users', () => {
+  it('pads the desktop scrollport so keyboard-focused targets clear the sticky bottom bar', () => {
+    const styles = read('src/styles.css');
+    // The bar only exists from Tailwind's `lg` breakpoint up and docks over the bottom of the
+    // viewport (the root scroller), so the inset belongs on `html` inside that media query.
+    expect(styles).toMatch(/@media \(min-width: 1024px\)\s*\{\s*html\s*\{[^}]*scroll-padding-bottom:\s*4rem;/);
+    expect(styles.match(/scroll-padding-bottom/g)).toHaveLength(1);
+  });
+
+  it('shows the primary bottom nav and hamburger only to signed-in users', () => {
     expect(layout).toMatch(/const showPrimaryNav = me !== null;/);
-    // Both the desktop rail and the mobile hamburger/drawer are gated on the same flag.
+    // Both the desktop bottom bar and the mobile hamburger/drawer are gated on the same flag.
     expect(layout).toMatch(/\{!isArtifactFullView && showPrimaryNav \? \(/);
     expect(layout).toMatch(/\{showPrimaryNav \? \(\s*<button[\s\S]{0,400}aria-label="Open navigation menu"/);
     expect(layout).toMatch(/\{showPrimaryNav \? \(\s*<MobileNavDrawer/);

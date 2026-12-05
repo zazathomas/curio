@@ -10,8 +10,8 @@ import {
   Menu,
   Monitor,
   Moon,
-  PanelLeftClose,
-  PanelLeftOpen,
+  PanelBottomClose,
+  PanelBottomOpen,
   Sun,
 } from 'lucide-react';
 import { api } from '../lib/api';
@@ -129,10 +129,10 @@ function isNavActive(pathname: string, to: string): boolean {
 }
 
 /* ------------------------------------------------------------------ */
-/* Collapsible desktop nav rail                                        */
+/* Collapsible desktop bottom nav                                     */
 /* ------------------------------------------------------------------ */
 
-/** localStorage key for the desktop index rail's collapsed state. */
+/** localStorage key for the desktop bottom nav's collapsed state. */
 const NAV_COLLAPSED_KEY = 'curio.nav.collapsed';
 
 function readNavCollapsed(): boolean {
@@ -151,7 +151,7 @@ function writeNavCollapsed(collapsed: boolean): void {
   }
 }
 
-/** Collapsed state of the desktop index rail, persisted across page loads. */
+/** Collapsed state of the desktop bottom nav, persisted across page loads. */
 function useNavCollapsed(): [boolean, () => void] {
   const [collapsed, setCollapsed] = useState(readNavCollapsed);
   // Persist in an effect, never inside the state updater: StrictMode double-invokes
@@ -173,7 +173,8 @@ const BANNER_TONE_CLASS: Record<Branding['banner_tone'], string> = {
 /**
  * OpenCode-style shell (WEB-8 + UI-UX U2 + OPENCODE-DESIGN-PLAN.md §1.4):
  * minimal 1px-hairline top bar with a geometric brand mark, a quiet numbered
- * monospace index rail on desktop, an accessible Radix hamburger drawer below `lg`,
+ * primary nav docked as a sticky bottom bar on desktop, an accessible Radix hamburger
+ * drawer below `lg`,
  * skip link, ARIA landmarks, F6 / Shift+F6 region cycling across
  * header → main → side rail, `aria-current="page"` nav, and a live
  * pending-confirmation badge.
@@ -334,7 +335,7 @@ export function Layout({
   const navItems = useNavItems(Boolean(me?.is_operator));
   const [navCollapsed, toggleNavCollapsed] = useNavCollapsed();
   /* Primary nav is a signed-in surface (WEB-8): anonymous visitors only get the
-     brand mark and the Sign in action, never the index rail or the hamburger. */
+     brand mark and the Sign in action, never the bottom nav or the hamburger. */
   const showPrimaryNav = me !== null;
   const brandName = branding?.name?.trim() || 'Curio';
   const bannerText = branding?.banner_text?.trim() ?? '';
@@ -530,10 +531,13 @@ export function Layout({
           aria-label="Primary"
           data-app-nav
           data-collapsed={navCollapsed ? 'true' : undefined}
-          className="group sticky bottom-0 z-20 hidden border-t border-[var(--color-line)] bg-[var(--color-surface)] transition-[height] duration-150 lg:block motion-reduce:transition-none"
+          className="sticky bottom-0 z-20 hidden border-t border-[var(--color-line)] bg-[var(--color-surface)] transition-colors duration-150 lg:block motion-reduce:transition-none"
         >
           <div className="mx-auto flex w-full max-w-[110rem] items-center gap-2 px-4 lg:px-6">
-            <ul id="primary-nav-list" className="flex min-w-0 flex-1 items-center gap-1 overflow-x-auto">
+            {/* `overflow-x-auto` also makes the list clip on the y axis (overflow-y computes to
+                auto), so anything painted outside it is cut off: these links draw their focus
+                ring inset (styles.css) and the padding keeps that ring off the clip edge. */}
+            <ul id="primary-nav-list" className="flex min-w-0 flex-1 items-center gap-1 overflow-x-auto p-1">
               {navItems.map((item, index) => (
                 <li key={item.to} className="shrink-0">
                   <IndexNavLink
@@ -563,9 +567,9 @@ export function Layout({
                 onClick={toggleNavCollapsed}
               >
                 {navCollapsed ? (
-                  <PanelLeftOpen className="h-4 w-4" aria-hidden="true" />
+                  <PanelBottomOpen className="h-4 w-4" aria-hidden="true" />
                 ) : (
-                  <PanelLeftClose className="h-4 w-4" aria-hidden="true" />
+                  <PanelBottomClose className="h-4 w-4" aria-hidden="true" />
                 )}
               </button>
             </div>
@@ -645,8 +649,9 @@ function BrandMark({ name, logoUrl }: { name: string; logoUrl?: string | undefin
 
 /**
  * Numbered monospace index link (OpenCode design language §1.4): muted bracketed
- * index marker, ink text on the active route, and a 2px left ink bar for the active
- * section. 44px minimum touch target in the mobile drawer. When `collapsed`
+ * index marker, ink text on the active route, and a 2px ink bar marking the active
+ * route (left edge in the mobile drawer, bottom edge in the desktop bottom bar). 44px
+ * minimum touch target in the mobile drawer. When `collapsed`
  * (desktop bar), only the index marker stays visible: the label becomes
  * screen-reader-only and the pending badge shrinks to a corner dot, so the
  * accessible name and the live count survive the compact strip.
