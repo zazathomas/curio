@@ -205,7 +205,10 @@ export interface AgentRunLiveView {
   phase: AgentProgressPhase;
   /** Latest steps (tool calls), oldest first, capped client-side. Untrusted agent output. */
   steps: string[];
+  /** Total accepted steps in this run; keeps counting after `steps` reaches its cap. */
+  step_count?: number;
   started_at: number;
+  /** Server time of the newest frame; never moves backwards within a run. */
   ts: number;
 }
 
