@@ -4,6 +4,14 @@
  */
 
 import { z } from 'zod';
+import {
+  EXPORT_FORMATS,
+  MAX_RENDERED_HTML_BYTES,
+  PDF_LAYOUTS,
+  PDF_MEDIA_MODES,
+  PDF_ORIENTATIONS,
+  PDF_PAGE_SIZES,
+} from './export.js';
 import { CODE_LANGUAGES, SUPPORTED_MIME_TYPES } from './mime.js';
 import { GRANTABLE_ROLES } from './roles.js';
 import { ALL_SCOPES } from './scopes.js';
@@ -821,10 +829,22 @@ export const pendingEditStatusSchema = z.enum(['open', 'resolved', 'dismissed'])
 
 /* ------------------------- Phase 2: exports (M15) ------------------------ */
 
+export const pdfExportOptionsSchema = z
+  .object({
+    layout: z.enum(PDF_LAYOUTS).optional(),
+    page_size: z.enum(PDF_PAGE_SIZES).optional(),
+    orientation: z.enum(PDF_ORIENTATIONS).optional(),
+    media: z.enum(PDF_MEDIA_MODES).optional(),
+  })
+  .strict();
+
 export const exportRequestSchema = z
   .object({
-    format: z.enum(['pdf', 'docx', 'pptx', 'xlsx', 'png', 'zip', 'raw']),
+    format: z.enum(EXPORT_FORMATS),
     version: z.number().int().positive().optional(),
+    pdf: pdfExportOptionsSchema.optional(),
+    /** Script-stripped DOM snapshot from the web viewer for React/HTML PDF and PNG exports. */
+    rendered_html: z.string().min(1).max(MAX_RENDERED_HTML_BYTES).optional(),
   })
   .strict();
 
@@ -1390,12 +1410,29 @@ export const bridgeSelectionSchema = z
   })
   .strict();
 
+/**
+ * Reply to a `curio:snapshot` request: the frame's script-stripped DOM with its active
+ * stylesheets inlined. `width` and `height` are the captured viewport in CSS pixels.
+ */
+export const bridgeSnapshotResultSchema = z
+  .object({
+    type: z.literal('curio:snapshot-result'),
+    request_id: z.string().min(1).max(64),
+    ok: z.boolean(),
+    html: z.string().max(MAX_RENDERED_HTML_BYTES).optional(),
+    width: z.number().int().positive().max(16384).optional(),
+    height: z.number().int().positive().max(65536).optional(),
+    error: z.string().max(1000).optional(),
+  })
+  .strict();
+
 export const bridgeMessageSchema = z.discriminatedUnion('type', [
   bridgeReadySchema,
   bridgeDownloadSchema,
   bridgeStorageSchema,
   bridgeAiSchema,
   bridgeConnectorSchema,
+  bridgeSnapshotResultSchema,
   bridgeErrorSchema,
   bridgeCspSchema,
   bridgeSelectionSchema,
@@ -1406,6 +1443,7 @@ export type BridgeDownload = z.infer<typeof bridgeDownloadSchema>;
 export type BridgeStorage = z.infer<typeof bridgeStorageSchema>;
 export type BridgeAi = z.infer<typeof bridgeAiSchema>;
 export type BridgeConnector = z.infer<typeof bridgeConnectorSchema>;
+export type BridgeSnapshotResult = z.infer<typeof bridgeSnapshotResultSchema>;
 
 export type CreateArtifactInput = z.infer<typeof createArtifactSchema>;
 export type UpdateArtifactInput = z.infer<typeof updateArtifactSchema>;
