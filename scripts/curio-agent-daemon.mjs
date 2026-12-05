@@ -12,8 +12,9 @@
  *       ❌ added (and 👀 removed) if the agent run fails
  *   - Live step feed: with the pi runner the daemon runs `pi --mode json` and forwards each
  *     tool call to POST /api/v1/agents/progress (ephemeral, shown under the comment). When the
- *     run ends it records duration, step count, status and error via POST /api/v1/agents/run so
- *     the ✅/❌ stays explainable. Other runners report coarse phases and a summary only.
+ *     run ends it records duration, step count, status and a sanitized failure reason (exit code,
+ *     signal, timeout or failed tool; never raw stderr) via POST /api/v1/agents/run so the ✅/❌
+ *     stays explainable. Other runners report coarse phases and a summary only.
  *   - Persistent per-artifact conversation state under local/agent-daemon/<name>/.
  *   - Author allowlist (CURIO_DAEMON_ALLOWED_AUTHORS, defaults to token owner's email).
  *
@@ -26,7 +27,16 @@ import { createHash, randomUUID } from 'node:crypto';
 import { chmod, mkdir, readFile, rename, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import { clampDetail, createJsonlParser, createRunTracker } from './lib/agent-run-events.mjs';
+import {
+  clampDetail,
+  createJsonlParser,
+  createRunTracker,
+  formatDuration,
+  formatSafeRunError,
+  isTerminalPhase,
+  RUN_ERROR_MAX,
+  STEP_DETAIL_MAX,
+} from './lib/agent-run-events.mjs';
 
 function parseCliArgs(argv) {
   const opts = {};
@@ -113,6 +123,8 @@ const PASSTHROUGH_ENV = (cli.passthroughEnv ?? process.env.CURIO_DAEMON_PASSTHRO
   .filter(Boolean);
 const HEARTBEAT_MS = 45_000;
 const KILL_GRACE_MS = 5_000;
+/** Upper bound for any single Curio API request; a hung server must never stall a run or the poll loop. */
+const API_TIMEOUT_MS = 15_000;
 const INSTANCE_ID = randomUUID();
 const ROOT_STATE_DIR = path.resolve(process.env.CURIO_DAEMON_STATE_DIR ?? 'local/agent-daemon');
 let STATE_DIR = path.join(ROOT_STATE_DIR, AGENT_NAME);
@@ -193,12 +205,14 @@ async function resolveToken() {
   );
 }
 
-async function apiFetch(token, reqPath, init = {}) {
+async function apiFetch(token, reqPath, init = {}, { timeoutMs = API_TIMEOUT_MS } = {}) {
   const headers = new Headers(init.headers ?? {});
   headers.set('authorization', `Bearer ${token}`);
   headers.set('x-curio-client', AGENT_NAME);
   if (init.body && !headers.has('content-type')) headers.set('content-type', 'application/json');
-  const res = await fetch(`${BASE_URL}${reqPath}`, { ...init, headers });
+  const timeout = AbortSignal.timeout(timeoutMs);
+  const signal = init.signal ? AbortSignal.any([init.signal, timeout]) : timeout;
+  const res = await fetch(`${BASE_URL}${reqPath}`, { ...init, headers, signal });
   const text = await res.text();
   let json = null;
   try {
@@ -237,31 +251,59 @@ const progressQueues = new Map();
 /** Steps still waiting on the network per comment; beyond PROGRESS_BACKLOG_MAX the oldest are dropped. */
 const progressBacklog = new Map();
 const PROGRESS_BACKLOG_MAX = 25;
+/** How long a finished run waits for its queued steps to go out before posting the terminal frame. */
+const PROGRESS_DRAIN_MS = 5_000;
+
+/**
+ * One live feed per run. Once closed, `publishProgress` drops its remaining live frames, so a
+ * `working` frame still queued when `drainProgress` gave up waiting can never land after the
+ * terminal frame and resurrect a finished feed on the client.
+ */
+function openProgressFeed() {
+  return { closed: false, controller: new AbortController() };
+}
+
+function closeProgressFeed(feed) {
+  feed.closed = true;
+  // Also cancels requests already on the wire for this feed.
+  feed.controller.abort(new Error('progress_feed_closed'));
+}
 
 /**
  * Publish one ephemeral progress frame (phase + short detail). Fire-and-forget: a slow or down
  * server must never stall the agent run. If the agent outpaces the network, steps are dropped
  * rather than queued without bound (the final run summary still carries the true step count).
+ * Live frames must carry the run's `feed`; the terminal frame is posted after the feed is closed.
  */
-function publishProgress(token, slug, commentId, phase, detail = null) {
+function publishProgress(token, slug, commentId, phase, detail = null, feed = null) {
+  const terminal = isTerminalPhase(phase);
+  const stale = () => !terminal && (feed === null || feed.closed);
+  if (stale()) return Promise.resolve();
   const backlog = progressBacklog.get(commentId) ?? 0;
   if (phase === 'working' && backlog >= PROGRESS_BACKLOG_MAX) return Promise.resolve();
   progressBacklog.set(commentId, backlog + 1);
   const previous = progressQueues.get(commentId) ?? Promise.resolve();
   const next = previous
     .catch(() => {})
-    .then(() =>
-      apiFetch(token, '/api/v1/agents/progress', {
-        method: 'POST',
-        body: JSON.stringify({
-          slug,
-          comment_id: commentId,
-          handle: AGENT_NAME,
-          phase,
-          ...(detail ? { detail: clampDetail(detail) } : {}),
-        }),
-      }),
-    )
+    .then(() => {
+      // Re-checked after waiting behind earlier frames: the feed may have been closed meanwhile.
+      if (stale()) return null;
+      return apiFetch(
+        token,
+        '/api/v1/agents/progress',
+        {
+          method: 'POST',
+          body: JSON.stringify({
+            slug,
+            comment_id: commentId,
+            handle: AGENT_NAME,
+            phase,
+            ...(detail ? { detail: clampDetail(detail) } : {}),
+          }),
+          ...(feed ? { signal: feed.controller.signal } : {}),
+        },
+      );
+    })
     .catch((err) => {
       log('debug', 'progress_publish_failed', { slug, commentId, phase, message: err.message });
     })
@@ -269,36 +311,43 @@ function publishProgress(token, slug, commentId, phase, detail = null) {
       const remaining = (progressBacklog.get(commentId) ?? 1) - 1;
       if (remaining <= 0) progressBacklog.delete(commentId);
       else progressBacklog.set(commentId, remaining);
+      // A terminal frame ends the feed; drop the per-comment queue instead of keeping it around.
+      if (terminal && progressQueues.get(commentId) === next) progressQueues.delete(commentId);
     });
   progressQueues.set(commentId, next);
   return next;
 }
 
-/** Wait for queued steps to drain (bounded) before posting the terminal frame. */
-async function drainProgress(commentId) {
+/** Wait (bounded) for queued steps to go out, then close the feed before the terminal frame. */
+async function drainProgress(commentId, feed) {
   const queue = progressQueues.get(commentId);
-  if (!queue) return;
-  await Promise.race([queue.catch(() => {}), new Promise((resolve) => setTimeout(resolve, 5_000))]);
+  if (queue) {
+    await Promise.race([queue.catch(() => {}), new Promise((resolve) => setTimeout(resolve, PROGRESS_DRAIN_MS))]);
+  }
+  // Frames still queued are skipped and frames in flight are aborted from here on, so nothing from
+  // this run can reach subscribers after the terminal frame posted next.
+  closeProgressFeed(feed);
   progressQueues.delete(commentId);
 }
 
 /** Persist the run outcome so the ✅/❌ reaction stays explainable after the live feed is gone. */
-async function recordRun(token, slug, commentId, run, status, error = null) {
+async function recordRun(token, slug, commentId, run) {
   await apiFetch(token, '/api/v1/agents/run', {
     method: 'POST',
     body: JSON.stringify({
       slug,
       comment_id: commentId,
       handle: AGENT_NAME,
-      status,
+      status: run.status,
       started_at: run.startedAt,
       ended_at: run.endedAt,
       duration_ms: run.durationMs,
       step_count: run.stepCount,
-      ...(error ? { error: clampDetail(error, 500) } : {}),
+      // Already a sanitized summary from `formatSafeRunError`; never stderr or transcript text.
+      ...(run.error ? { error: clampDetail(run.error, RUN_ERROR_MAX) } : {}),
     }),
   }).catch((err) => {
-    log('warn', 'run_record_failed', { slug, commentId, status, message: err.message });
+    log('warn', 'run_record_failed', { slug, commentId, status: run.status, message: err.message });
   });
 }
 
@@ -472,8 +521,11 @@ function cancelCommentRuns(commentId) {
 
 /**
  * Run one agent prompt. `hooks` (optional) receives the live step feed while the run is in
- * progress and the final outcome; it is only passed for comment runs, where a comment exists to
- * attach progress to.
+ * progress; it is only passed for comment runs, where a comment exists to attach progress to.
+ *
+ * Resolves with `{ stdout, stderr, run }` when the runner completed successfully. Otherwise rejects
+ * with an error that carries `err.run` (`status`, sanitized `error`, timing, step count) and
+ * `err.cancelled` when the run was cancelled or aborted, so callers never need raw stderr.
  */
 function runAgentPrompt(slug, prompt, state, commentId, hooks = null) {
   const args = buildRunnerArgs(slug, prompt, state);
@@ -495,7 +547,9 @@ function runAgentPrompt(slug, prompt, state, commentId, hooks = null) {
     onPhase: (phase, detail) => hooks?.onPhase?.(phase, detail),
   }) : null;
   const stdoutParser = tracker ? createJsonlParser((record) => tracker.handle(record)) : null;
-  hooks?.onPhase?.('thinking', 'starting');
+  // pi's own `agent_start` event opens the feed; runners without an event stream get the frame here
+  // instead, so exactly one `thinking/starting` frame is published either way.
+  if (!tracker) hooks?.onPhase?.('thinking', 'starting');
 
   return new Promise((resolve, reject) => {
     const child = spawn(RUNNER_BIN, args, {
@@ -568,17 +622,26 @@ function runAgentPrompt(slug, prompt, state, commentId, hooks = null) {
       stderrBytes = appendBounded(chunk, stderrChunks, stderrBytes);
     });
 
-    const finishRun = (status, error = null) => {
-      const endedAt = Date.now();
-      const summary = tracker?.summary() ?? { stepCount: 0 };
+    const finishRun = (status) => {
+      // `ended_at` never precedes `started_at`, so the server's `duration_ms <= ended_at - started_at`
+      // check holds even if the wall clock moves during the run.
+      const endedAt = Math.max(Date.now(), startedAt);
       return {
         status,
-        error,
+        error: null,
         startedAt,
         endedAt,
-        durationMs: Math.max(0, endedAt - startedAt),
-        stepCount: summary.stepCount,
+        durationMs: endedAt - startedAt,
+        stepCount: (tracker?.summary() ?? { stepCount: 0 }).stepCount,
       };
+    };
+
+    /** Reject with a sanitized reason; the raw stderr stays in the daemon log only. */
+    const failRun = (run, reason, { cancelled = false } = {}) => {
+      const err = new Error(`${RUNNER_BIN}: ${reason}`);
+      if (cancelled) err.cancelled = true;
+      err.run = { ...run, error: reason };
+      reject(err);
     };
 
     const finalizeTrackers = () => {
@@ -596,46 +659,51 @@ function runAgentPrompt(slug, prompt, state, commentId, hooks = null) {
       settled = true;
       cleanupTimers(true);
       finalizeTrackers();
-      reject(err);
+      if (stdoutParser) stdoutParser.flush();
+      // Spawn failures (e.g. ENOENT) never reach `close` with a usable status; record the real
+      // elapsed time and a sanitized reason (the error code) instead of leaving the run unreported.
+      failRun(finishRun('error'), formatSafeRunError({ spawnError: err, failedTool: tracker?.summary().failedTool }));
     });
 
-    child.on('close', (code) => {
+    child.on('close', (code, signal) => {
       if (settled) return;
       settled = true;
       cleanupTimers(terminationReason === null);
       finalizeTrackers();
       if (stdoutParser) stdoutParser.flush();
+      const summary = tracker?.summary() ?? { stepCount: 0 };
       const rawStdout = Buffer.concat(stdoutChunks).toString('utf8').trim();
       const stderr = Buffer.concat(stderrChunks).toString('utf8').trim();
       // In JSON mode stdout is the event stream, so the reply is the last assistant message; the
       // raw stream is never posted as a comment.
-      const stdout = tracker ? (tracker.summary().finalText || '') : rawStdout;
+      const stdout = tracker ? (summary.finalText || '') : rawStdout;
       if (terminationReason === 'timeout') {
-        const err = new Error(`${RUNNER_BIN} timed out after ${TIMEOUT_MS}ms`);
-        err.run = finishRun('error', err.message);
-        hooks?.onEnd?.(err.run);
-        reject(err);
+        const run = finishRun('error');
+        failRun(run, formatSafeRunError({ timedOut: true, durationMs: run.durationMs, failedTool: summary.failedTool }));
         return;
       }
       if (terminationReason === 'cancelled') {
-        const err = new Error(`${RUNNER_BIN} run was cancelled`);
-        err.cancelled = true;
-        err.run = finishRun('cancelled', err.message);
-        hooks?.onEnd?.(err.run);
-        reject(err);
+        failRun(finishRun('cancelled'), formatSafeRunError({ cancelled: true }), { cancelled: true });
+        return;
+      }
+      if (code === 0 && summary.aborted) {
+        // pi exits 0 even when its agent loop was aborted; that is a cancellation, not a reply.
+        failRun(finishRun('cancelled'), formatSafeRunError({ aborted: true }), { cancelled: true });
         return;
       }
       if (code === 0) {
         state.startedSessions.add(slug);
-        const run = finishRun('done');
-        hooks?.onEnd?.(run);
-        resolve({ stdout, stderr, run });
-      } else {
-        const err = new Error(`${RUNNER_BIN} exited with code ${code}: ${stderr.slice(0, 400)}`);
-        err.run = finishRun('error', err.message);
-        hooks?.onEnd?.(err.run);
-        reject(err);
+        resolve({ stdout, stderr, run: finishRun('done') });
+        return;
       }
+      if (stderr) {
+        // Diagnostics stay in the daemon log; only the sanitized summary reaches Curio.
+        log('debug', 'runner_stderr', { slug, commentId, stderr: clampDetail(stderr, 400) });
+      }
+      failRun(
+        finishRun('error'),
+        formatSafeRunError({ exitCode: code, signal, failedTool: summary.failedTool }),
+      );
     });
   });
 }
@@ -919,6 +987,9 @@ async function handleComment({ token, artifact, comment, allComments, state, own
   log('info', 'handling_comment', { slug: artifact.slug, commentId: comment.id, author: comment.author_email });
   // Acknowledge immediately with 👀 so the user sees the agent picked up the comment.
   await addReaction(token, artifact.slug, comment.id, '👀');
+  const feed = openProgressFeed();
+  let run = null;
+  let runRecorded = false;
 
   try {
     const beforeAgentIds = new Set(
@@ -927,13 +998,15 @@ async function handleComment({ token, artifact, comment, allComments, state, own
     const prompt = buildCommentPrompt({ artifact, comment, thread: allComments, ownerEmail, allowedAuthors });
     // Live step feed: each tool call is pushed to the comment while the run is in progress.
     const hooks = {
-      onStep: (detail) => void publishProgress(token, artifact.slug, comment.id, 'working', detail),
-      onPhase: (phase, detail) => void publishProgress(token, artifact.slug, comment.id, phase, detail),
+      onStep: (detail) => void publishProgress(token, artifact.slug, comment.id, 'working', detail, feed),
+      onPhase: (phase, detail) => void publishProgress(token, artifact.slug, comment.id, phase, detail, feed),
     };
-    const { stdout, run } = await runAgentPrompt(artifact.slug, prompt, state, comment.id, hooks);
+    const result = await runAgentPrompt(artifact.slug, prompt, state, comment.id, hooks);
+    run = result.run;
     await saveState(state);
-    await drainProgress(comment.id);
-    await recordRun(token, artifact.slug, comment.id, run, 'done');
+    await drainProgress(comment.id, feed);
+    await recordRun(token, artifact.slug, comment.id, run);
+    runRecorded = true;
     await publishProgress(token, artifact.slug, comment.id, 'done', `${run.stepCount} steps in ${formatDuration(run.durationMs)}`);
 
     const refreshed = await apiFetch(token, `/api/v1/artifacts/${encodeURIComponent(artifact.slug)}/comments`);
@@ -941,11 +1014,11 @@ async function handleComment({ token, artifact, comment, allComments, state, own
     const alreadyReplied = afterComments.some(
       (c) => c.author_via === 'agent' && c.parent_id === comment.id && !beforeAgentIds.has(c.id),
     );
-    if (!alreadyReplied && stdout) {
+    if (!alreadyReplied && result.stdout) {
       await apiFetch(token, `/api/v1/artifacts/${encodeURIComponent(artifact.slug)}/comments`, {
         method: 'POST',
         body: JSON.stringify({
-          body: formatReply(stdout),
+          body: formatReply(result.stdout),
           parent_id: comment.id,
           ...(comment.anchor ? { anchor: comment.anchor } : {}),
         }),
@@ -959,31 +1032,31 @@ async function handleComment({ token, artifact, comment, allComments, state, own
     await addReaction(token, artifact.slug, comment.id, '✅');
     await removeReaction(token, artifact.slug, comment.id, '👀');
   } catch (err) {
-    const run = err?.run ?? { startedAt: Date.now(), endedAt: Date.now(), durationMs: 0, stepCount: 0 };
-    if (err && err.cancelled) {
-      await drainProgress(comment.id);
-      await recordRun(token, artifact.slug, comment.id, run, 'cancelled', err.message);
+    // `err.run` comes from the runner; `run` is set when the run finished but a later step failed.
+    run = err?.run ?? run ?? {
+      status: 'error',
+      error: formatSafeRunError(),
+      startedAt: Date.now(),
+      endedAt: Date.now(),
+      durationMs: 0,
+      stepCount: 0,
+    };
+    await drainProgress(comment.id, feed);
+    // The summary of a completed run stays as recorded; a failed follow-up must not overwrite it
+    // with a zero-duration error.
+    if (!runRecorded) await recordRun(token, artifact.slug, comment.id, run);
+    if (run.status === 'cancelled') {
       await publishProgress(token, artifact.slug, comment.id, 'cancelled');
       await removeReaction(token, artifact.slug, comment.id, '👀');
       log('info', 'run_cancelled', { slug: artifact.slug, commentId: comment.id });
       return;
     }
-    await drainProgress(comment.id);
-    await recordRun(token, artifact.slug, comment.id, run, 'error', err?.message ?? String(err));
-    await publishProgress(token, artifact.slug, comment.id, 'error', clampDetail(err?.message ?? String(err), 160));
+    const reason = run.status === 'error' ? run.error : 'Posting the reply failed after the run completed.';
+    await publishProgress(token, artifact.slug, comment.id, 'error', clampDetail(reason, STEP_DETAIL_MAX));
     await addReaction(token, artifact.slug, comment.id, '❌');
     await removeReaction(token, artifact.slug, comment.id, '👀');
     throw err;
   }
-}
-
-/** Human-readable duration for progress frames and logs (e.g. `42s`, `12m 05s`). */
-function formatDuration(ms) {
-  const totalSeconds = Math.max(0, Math.round(ms / 1000));
-  if (totalSeconds < 60) return `${totalSeconds}s`;
-  const minutes = Math.floor(totalSeconds / 60);
-  const seconds = totalSeconds % 60;
-  return `${minutes}m ${String(seconds).padStart(2, '0')}s`;
 }
 
 async function handleEditRequest({ token, artifact, req, state, ownerEmail, allowedAuthors }) {
