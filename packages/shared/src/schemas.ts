@@ -764,6 +764,9 @@ export type AgentRunStatus = z.infer<typeof agentRunStatusSchema>;
 
 const AGENT_RUN_MAX_DURATION_MS = 7 * 24 * 60 * 60 * 1000;
 
+/** Epoch-millisecond timestamps: integers in [0, Number.MAX_SAFE_INTEGER] (no NaN/Infinity). */
+const epochMs = z.number().finite().int().nonnegative().max(Number.MAX_SAFE_INTEGER);
+
 /**
  * `POST /api/v1/agents/run`: a daemon records how its run on a comment ended (duration, step
  * count, status, error). Same targeting rules as `agentProgressSchema`; the summary is the only
@@ -780,14 +783,19 @@ export const agentRunSchema = z
       .max(64)
       .regex(/^[a-zA-Z0-9._-]+$/, 'Agent handle may only contain letters, numbers, ., _, and -.'),
     status: agentRunStatusSchema,
-    started_at: z.number().int().nonnegative(),
-    ended_at: z.number().int().nonnegative(),
-    duration_ms: z.number().int().min(0).max(AGENT_RUN_MAX_DURATION_MS),
-    step_count: z.number().int().min(0).max(100_000),
+    started_at: epochMs,
+    ended_at: epochMs,
+    duration_ms: z.number().finite().int().min(0).max(AGENT_RUN_MAX_DURATION_MS),
+    step_count: z.number().finite().int().min(0).max(100_000),
     /** Failure reason, shown next to the ❌ reaction. Never includes the raw transcript. */
     error: z.string().trim().max(500).optional(),
   })
-  .strict();
+  .strict()
+  // A run cannot end before it starts; the server clamps the stored span defensively as well.
+  .refine((run) => run.ended_at >= run.started_at, {
+    message: 'ended_at must be greater than or equal to started_at.',
+    path: ['ended_at'],
+  });
 
 export type AgentRunInput = z.infer<typeof agentRunSchema>;
 

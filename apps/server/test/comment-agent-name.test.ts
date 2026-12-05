@@ -1,10 +1,17 @@
 /**
  * Structured `comments.agent_name` persistence and ephemeral `POST /api/v1/agents/progress`
  * SSE fanout (P1 Always-On Agent Daemon upgrades), including supervisor-equivalent targeting.
+ *
+ * The final section covers the agent_runs hardening: body-slug `artifactScope` enforcement on
+ * the run/progress channels, the `agent.run.recorded` audit row, server-side duration clamping,
+ * fail-closed status mapping, orphan cleanup, and the batched (non-N+1) run lookup.
  */
 
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { sql } from 'drizzle-orm';
 import type { BrokerEvent } from '../src/services/broker.js';
+import { hashToken } from '../src/services/crypto.js';
+import type { ApiToken } from '../src/db/types.js';
 import { createHarness, jsonRequest, type Harness } from './helpers.js';
 import { createArtifact, grant, mintToken, signIn, webRequest, type Session } from './support.js';
 
@@ -739,5 +746,308 @@ describe('run summaries (POST /api/v1/agents/run)', () => {
     });
     expect(tooLong.status).toBe(400);
     expect(JSON.stringify(tooLong.body)).toMatch(/500/);
+  });
+});
+
+/* ---------------- agent_runs hardening: scope, audit, duration, cleanup, N+1 ---------------- */
+
+/** AI-3 artifact-scoped sub-token: the same scopes as `SCOPES`, limited to `artifactScope` slugs. */
+async function mintArtifactScopedToken(
+  h: Harness,
+  userId: string,
+  artifactScope: string[],
+  name: string,
+): Promise<string> {
+  const token = `curio_${Math.random().toString(16).slice(2, 10)}_${Math.random().toString(36).slice(2, 20)}`;
+  const record: ApiToken = {
+    id: crypto.randomUUID(),
+    userId,
+    kind: 'static',
+    name,
+    prefix: token.slice(6, 14),
+    tokenHash: hashToken(token),
+    scopes: [...SCOPES],
+    artifactScopeJson: JSON.stringify(artifactScope),
+    oauthClientId: null,
+    createdAt: Date.now(),
+    lastUsedAt: null,
+    expiresAt: null,
+    revokedAt: null,
+  };
+  await h.repo.insertToken(record);
+  return token;
+}
+
+function runRequest(h: Harness, token: string, body: Record<string, unknown>) {
+  return jsonRequest(h.app, '/api/v1/agents/run', {
+    method: 'POST',
+    headers: { authorization: `Bearer ${token}` },
+    body: JSON.stringify(body),
+  });
+}
+
+/** Run body whose timestamps are `spanMs` long; `duration_ms` is whatever the client claims. */
+function runBody(slug: string, commentId: string, spanMs: number, durationMs: number, status: 'done' | 'error' | 'cancelled' = 'done') {
+  const startedAt = 1_700_000_000_000;
+  return {
+    slug,
+    comment_id: commentId,
+    handle: 'pi-sec',
+    status,
+    started_at: startedAt,
+    ended_at: startedAt + spanMs,
+    duration_ms: durationMs,
+    step_count: 7,
+    ...(status === 'error' ? { error: 'pi exited with code 1: tests failed' } : {}),
+  };
+}
+
+async function mentionedComment(h: Harness, session: Session, slug: string, body: string): Promise<string> {
+  const res = await webRequest(h, session, `/api/v1/artifacts/${slug}/comments`, { method: 'POST', body: { body } });
+  expect(res.status, JSON.stringify(res.body)).toBe(201);
+  return (res.body as { comment: { id: string } }).comment.id;
+}
+
+type RunRow = { commentId: string; status: string; durationMs: number; stepCount: number; error: string | null };
+
+async function runsFor(h: Harness, commentIds: string[]): Promise<RunRow[]> {
+  const rows = await h.repo.listAgentRuns(commentIds);
+  return rows.map((row) => ({
+    commentId: row.commentId,
+    status: row.status,
+    durationMs: row.durationMs,
+    stepCount: row.stepCount,
+    error: row.error,
+  }));
+}
+
+/** agent_runs rows whose comment (or artifact) no longer exists. */
+async function orphanRuns(h: Harness): Promise<number> {
+  const rows = await h.db.all<{ n: number }>(
+    sql`SELECT COUNT(*) AS n FROM agent_runs WHERE comment_id NOT IN (SELECT id FROM comments) OR artifact_id NOT IN (SELECT id FROM artifacts)`,
+  );
+  return Number(rows[0]?.n ?? 0);
+}
+
+describe('agent_runs hardening (POST /api/v1/agents/run and /progress)', () => {
+  it('records an agent.run.recorded audit row with run metadata only (never the failure reason)', async () => {
+    harness = await createHarness();
+    const owner = await signIn(harness, 'run-audit-owner@example.com');
+    const artifact = await createArtifact(harness, owner, { content: '# Audited doc\n' });
+    const token = await mintToken(harness, owner.userId, SCOPES, 'pi-sec');
+    const commentId = await mentionedComment(harness, owner, artifact.slug, '@pi-sec check this');
+
+    const failed = await runRequest(harness, token, runBody(artifact.slug, commentId, 42_000, 42_000, 'error'));
+    expect(failed.status, JSON.stringify(failed.body)).toBe(200);
+    const rerun = await runRequest(harness, token, { ...runBody(artifact.slug, commentId, 5_000, 5_000), step_count: 2 });
+    expect(rerun.status, JSON.stringify(rerun.body)).toBe(200);
+
+    const audits = await harness.repo.listAudit({ action: 'agent.run.recorded', artifactId: artifact.id });
+    expect(audits).toHaveLength(2);
+    expect(audits[1]).toMatchObject({
+      actorType: 'agent',
+      actorId: owner.userId,
+      artifactId: artifact.id,
+      sessionId: null,
+    });
+    expect(audits[1]?.details).toEqual({
+      slug: artifact.slug,
+      comment_id: commentId,
+      handle: 'pi-sec',
+      status: 'error',
+      duration_ms: 42_000,
+      step_count: 7,
+    });
+    expect(audits[0]?.details).toMatchObject({ status: 'done', duration_ms: 5_000, step_count: 2 });
+    // AC-8: the failure reason is persisted on the run row for humans, never in the audit log.
+    expect(JSON.stringify(audits)).not.toContain('tests failed');
+    expect((await runsFor(harness, [commentId]))[0]?.error).toBeNull();
+  });
+
+  it('derives duration_ms from the server-side span: 0 for a zero-length run, clamped when overclaimed', async () => {
+    harness = await createHarness();
+    const owner = await signIn(harness, 'run-span-owner@example.com');
+    const artifact = await createArtifact(harness, owner, { content: '# Span doc\n' });
+    const token = await mintToken(harness, owner.userId, SCOPES, 'pi-sec');
+    const commentId = await mentionedComment(harness, owner, artifact.slug, '@pi-sec check this');
+
+    // Zero-length run: the client still claims 42 s, but the stored duration is 0 (never the raw claim).
+    const instant = await runRequest(harness, token, runBody(artifact.slug, commentId, 0, 42_000));
+    expect(instant.status, JSON.stringify(instant.body)).toBe(200);
+    expect(await runsFor(harness, [commentId])).toEqual([
+      { commentId, status: 'done', durationMs: 0, stepCount: 7, error: null },
+    ]);
+
+    // A 5 s run claimed as 60 s is clamped to the real span; an under-claim is kept as reported.
+    const over = await runRequest(harness, token, runBody(artifact.slug, commentId, 5_000, 60_000));
+    expect(over.status).toBe(200);
+    expect((await runsFor(harness, [commentId]))[0]?.durationMs).toBe(5_000);
+    const under = await runRequest(harness, token, runBody(artifact.slug, commentId, 5_000, 1_500));
+    expect(under.status).toBe(200);
+    expect((await runsFor(harness, [commentId]))[0]?.durationMs).toBe(1_500);
+
+    // The audit row carries the clamped value, and the comment view the same.
+    const audits = await harness.repo.listAudit({ action: 'agent.run.recorded', artifactId: artifact.id });
+    expect(audits.map((row) => row.details?.duration_ms)).toEqual([1_500, 5_000, 0]);
+    const listed = await webRequest(harness, owner, `/api/v1/artifacts/${artifact.slug}/comments`);
+    expect((listed.body as { comments: { agent_runs: { duration_ms: number }[] }[] }).comments[0]?.agent_runs).toEqual([
+      expect.objectContaining({ duration_ms: 1_500 }),
+    ]);
+  });
+
+  it('rejects ended_at before started_at, negative, and fractional timestamps before anything is written', async () => {
+    harness = await createHarness();
+    const owner = await signIn(harness, 'run-order-owner@example.com');
+    const artifact = await createArtifact(harness, owner, { content: '# Order doc\n' });
+    const token = await mintToken(harness, owner.userId, SCOPES, 'pi-sec');
+    const commentId = await mentionedComment(harness, owner, artifact.slug, '@pi-sec check this');
+
+    const reversed = await runRequest(harness, token, {
+      ...runBody(artifact.slug, commentId, 1_000, 1_000),
+      started_at: 1_700_000_005_000,
+      ended_at: 1_700_000_000_000,
+    });
+    expect(reversed.status).toBe(400);
+    expect(JSON.stringify(reversed.body)).toMatch(/ended_at/);
+
+    const negative = await runRequest(harness, token, { ...runBody(artifact.slug, commentId, 1_000, 1_000), started_at: -1 });
+    expect(negative.status).toBe(400);
+    const fractional = await runRequest(harness, token, { ...runBody(artifact.slug, commentId, 1_000, 1_000), ended_at: 1_700_000_000_000.5 });
+    expect(fractional.status).toBe(400);
+
+    expect(await runsFor(harness, [commentId])).toEqual([]);
+    expect(await harness.repo.listAudit({ action: 'agent.run.recorded' })).toHaveLength(0);
+  });
+
+  it('fails closed to error for a stored status this build does not recognize', async () => {
+    harness = await createHarness();
+    const owner = await signIn(harness, 'run-unknown-status@example.com');
+    const artifact = await createArtifact(harness, owner, { content: '# Status doc\n' });
+    const token = await mintToken(harness, owner.userId, SCOPES, 'pi-sec');
+    const commentId = await mentionedComment(harness, owner, artifact.slug, '@pi-sec check this');
+    expect((await runRequest(harness, token, runBody(artifact.slug, commentId, 1_000, 1_000))).status).toBe(200);
+
+    // Known statuses round-trip; anything else reads as a failure, never as success.
+    for (const [stored, expected] of [
+      ['done', 'done'],
+      ['cancelled', 'cancelled'],
+      ['finished', 'error'],
+      ['OK', 'error'],
+    ] as const) {
+      await harness.db.run(sql`UPDATE agent_runs SET status = ${stored} WHERE comment_id = ${commentId}`);
+      expect((await runsFor(harness, [commentId]))[0]?.status, stored).toBe(expected);
+    }
+    const listed = await webRequest(harness, owner, `/api/v1/artifacts/${artifact.slug}/comments`);
+    expect((listed.body as { comments: { agent_runs: { status: string }[] }[] }).comments[0]?.agent_runs[0]?.status).toBe('error');
+  });
+
+  it('enforces artifactScope from the body slug on both run and progress', async () => {
+    harness = await createHarness();
+    const owner = await signIn(harness, 'run-scope-owner@example.com');
+    const allowed = await createArtifact(harness, owner, { content: '# Allowed\n' });
+    const other = await createArtifact(harness, owner, { content: '# Other\n' });
+    const allowedComment = await mentionedComment(harness, owner, allowed.slug, '@pi-sec check this');
+    const otherComment = await mentionedComment(harness, owner, other.slug, '@pi-sec check this');
+    const token = await mintArtifactScopedToken(harness, owner.userId, [allowed.slug], 'scoped-run');
+
+    // Valid bodies for each channel, so only the scope gate can reject them.
+    const bodies: { path: string; body: Record<string, unknown> }[] = [
+      {
+        path: '/api/v1/agents/progress',
+        body: { slug: other.slug, comment_id: otherComment, handle: 'pi-sec', phase: 'working' },
+      },
+      { path: '/api/v1/agents/run', body: runBody(other.slug, otherComment, 1_000, 1_000) },
+    ];
+    for (const { path, body } of bodies) {
+      const res = await jsonRequest(harness.app, path, {
+        method: 'POST',
+        headers: { authorization: `Bearer ${token}` },
+        body: JSON.stringify(body),
+      });
+      expect(res.status, path).toBe(403);
+      expect(res.body, path).toMatchObject({ error: 'artifact_scope_violation', allowed: [allowed.slug] });
+    }
+    expect(await runsFor(harness, [otherComment, allowedComment])).toEqual([]);
+    expect(await harness.repo.listAudit({ action: 'agent.run.recorded' })).toHaveLength(0);
+
+    // The allowlisted slug passes the scope gate (targeting then applies as usual).
+    const progress = await progressRequest(harness, token, {
+      slug: allowed.slug,
+      comment_id: allowedComment,
+      handle: 'pi-sec',
+      phase: 'working',
+    });
+    expect(progress.status, JSON.stringify(progress.body)).toBe(200);
+    const run = await runRequest(harness, token, runBody(allowed.slug, allowedComment, 1_000, 1_000));
+    expect(run.status, JSON.stringify(run.body)).toBe(200);
+    expect((await runsFor(harness, [allowedComment]))[0]?.commentId).toBe(allowedComment);
+  });
+
+  it('removes agent_runs rows with the comment tree and with the artifact so no orphans remain', async () => {
+    harness = await createHarness();
+    const owner = await signIn(harness, 'run-cleanup-owner@example.com');
+    const artifact = await createArtifact(harness, owner, { content: '# Cleanup doc\n' });
+    const token = await mintToken(harness, owner.userId, SCOPES, 'pi-sec');
+    const root = await mentionedComment(harness, owner, artifact.slug, '@pi-sec root');
+    const child = await mentionedComment(harness, owner, artifact.slug, '@pi-sec child');
+    const unrelated = await mentionedComment(harness, owner, artifact.slug, '@pi-sec stays');
+    await harness.db.run(sql`UPDATE comments SET parent_id = ${root} WHERE id = ${child}`);
+    for (const commentId of [root, child, unrelated]) {
+      expect((await runRequest(harness, token, runBody(artifact.slug, commentId, 1_000, 1_000))).status).toBe(200);
+    }
+    expect(await runsFor(harness, [root, child, unrelated])).toHaveLength(3);
+
+    // Deleting the root takes the whole tree's run summaries with it, and nothing else.
+    const removed = await webRequest(harness, owner, `/api/v1/artifacts/${artifact.slug}/comments/${root}`, {
+      method: 'DELETE',
+    });
+    expect(removed.status, JSON.stringify(removed.body)).toBe(200);
+    expect((await runsFor(harness, [root, child, unrelated])).map((row) => row.commentId)).toEqual([unrelated]);
+    expect(await orphanRuns(harness)).toBe(0);
+
+    // Purging the artifact clears the rest.
+    expect(await harness.repo.purgeArtifact(artifact.id)).toBe(true);
+    expect(await runsFor(harness, [unrelated])).toEqual([]);
+    expect(await orphanRuns(harness)).toBe(0);
+  });
+
+  it('fetches agent runs once per comments page (no N+1) and shares one view mapping with the artifact page', async () => {
+    harness = await createHarness();
+    const owner = await signIn(harness, 'run-batch-owner@example.com');
+    const artifact = await createArtifact(harness, owner, { content: '# Batch doc\n' });
+    const token = await mintToken(harness, owner.userId, SCOPES, 'pi-sec');
+    const first = await mentionedComment(harness, owner, artifact.slug, '@pi-sec first');
+    const second = await mentionedComment(harness, owner, artifact.slug, '@pi-sec second');
+    const third = await mentionedComment(harness, owner, artifact.slug, 'no agent here');
+    expect((await runRequest(harness, token, runBody(artifact.slug, first, 1_000, 1_000))).status).toBe(200);
+    expect((await runRequest(harness, token, runBody(artifact.slug, second, 3_000, 3_000))).status).toBe(200);
+
+    const spy = vi.spyOn(harness.repo, 'listAgentRuns');
+    try {
+      const listed = await webRequest(harness, owner, `/api/v1/artifacts/${artifact.slug}/comments`);
+      expect(listed.status).toBe(200);
+      // Exactly one batched lookup for the page, covering every visible comment id.
+      expect(spy).toHaveBeenCalledTimes(1);
+      expect(new Set(spy.mock.calls[0]?.[0])).toEqual(new Set([first, second, third]));
+    } finally {
+      spy.mockRestore();
+    }
+
+    type RunView = { handle: string; duration_ms: number; step_count: number };
+    const byComment = (body: unknown) =>
+      new Map(
+        ((body as { comments: { id: string; agent_runs: RunView[] }[] }).comments ?? []).map((c) => [c.id, c.agent_runs]),
+      );
+    const fromComments = byComment(
+      (await webRequest(harness, owner, `/api/v1/artifacts/${artifact.slug}/comments`)).body,
+    );
+    const fromArtifact = byComment(
+      (await webRequest(harness, owner, `/api/v1/artifacts/${artifact.slug}?include_comments=true`)).body,
+    );
+    expect(fromComments.get(first)).toEqual([expect.objectContaining({ handle: 'pi-sec', duration_ms: 1_000 })]);
+    expect(fromComments.get(second)).toEqual([expect.objectContaining({ handle: 'pi-sec', duration_ms: 3_000 })]);
+    expect(fromComments.get(third)).toEqual([]);
+    // Both surfaces render runs through the same `toAgentRunView` mapping.
+    expect(fromArtifact).toEqual(fromComments);
   });
 });

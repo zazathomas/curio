@@ -9,6 +9,7 @@
 import { afterEach, describe, expect, it } from 'vitest';
 import { createHarness, type Harness } from './helpers.js';
 import { agentRouteRule } from '../src/routes/api.js';
+import { hashToken } from '../src/services/crypto.js';
 import { agentRequest, createArtifact, grant, mintToken, signIn, webRequest } from './support.js';
 
 let harness: Harness | undefined;
@@ -16,6 +17,33 @@ afterEach(async () => {
   if (harness) await harness.close();
   harness = undefined;
 });
+
+/** AI-3 artifact-scoped sub-token with `curio:read` + the given scopes, limited to `artifactScope`. */
+async function mintArtifactScopedToken(
+  h: Harness,
+  userId: string,
+  scopes: string[],
+  artifactScope: string[],
+  name: string,
+): Promise<string> {
+  const token = `curio_${Math.random().toString(16).slice(2, 10)}_${Math.random().toString(36).slice(2, 20)}`;
+  await h.repo.insertToken({
+    id: crypto.randomUUID(),
+    userId,
+    kind: 'static',
+    name,
+    prefix: token.slice(6, 14),
+    tokenHash: hashToken(token),
+    scopes,
+    artifactScopeJson: JSON.stringify(artifactScope),
+    oauthClientId: null,
+    createdAt: Date.now(),
+    lastUsedAt: null,
+    expiresAt: null,
+    revokedAt: null,
+  });
+  return token;
+}
 
 describe('operator scope is not self-service (AD-1)', () => {
   it('refuses an admin-scoped token for a non-operator account', async () => {
@@ -171,6 +199,17 @@ describe('REST enforces token scopes for agent credentials (AI-3, AC-5)', () => 
     for (const action of ['share', 'revoke', 'public', 'share-lock']) {
       expect(agentRouteRule('POST', `/api/v1/artifacts/s/${action}`), action).toBe('curio:share');
     }
+    // Always-on agent routes: presence, listing, SSE inbox, and disconnect are reads, while the
+    // run summary and live progress write onto a comment thread and so need curio:comment.
+    expect(agentRouteRule('GET', '/api/v1/agents')).toBe('curio:read');
+    expect(agentRouteRule('GET', '/api/v1/agents/events')).toBe('curio:read');
+    expect(agentRouteRule('POST', '/api/v1/agents/heartbeat')).toBe('curio:read');
+    expect(agentRouteRule('DELETE', '/api/v1/agents/pi')).toBe('curio:read');
+    // `/agents/:name` is the disconnect route even when the agent is literally named `run`.
+    expect(agentRouteRule('DELETE', '/api/v1/agents/run')).toBe('curio:read');
+    expect(agentRouteRule('POST', '/api/v1/agents/run')).toBe('curio:comment');
+    expect(agentRouteRule('POST', '/api/v1/agents/progress')).toBe('curio:comment');
+    expect(agentRouteRule('PUT', '/api/v1/agents/run')).toBe('curio:comment');
   });
 
   it('maps every artifact route to the scope in the matrix', async () => {
@@ -268,6 +307,67 @@ describe('REST enforces token scopes for agent credentials (AI-3, AC-5)', () => 
     const unstarred = await agentRequest(harness, writer, `/api/v1/artifacts/${artifact.slug}/star`, { method: 'DELETE' });
     expect(unstarred.status).toBe(200);
     expect(await harness.repo.isStarred(owner.userId, artifact.id)).toBe(false);
+  });
+
+  it('requires curio:comment for agent run summaries and live progress, and honors artifactScope', async () => {
+    harness = await createHarness();
+    const owner = await signIn(harness, 'agent-run-scope@example.com');
+    const artifact = await createArtifact(harness, owner);
+    const other = await createArtifact(harness, owner);
+    const created = await webRequest(harness, owner, `/api/v1/artifacts/${artifact.slug}/comments`, {
+      method: 'POST',
+      body: { body: '@pi-sec check this' },
+    });
+    expect(created.status).toBe(201);
+    const commentId = (created.body as { comment: { id: string } }).comment.id;
+
+    const progressBody = { slug: artifact.slug, comment_id: commentId, handle: 'pi-sec', phase: 'working' };
+    const runBody = {
+      slug: artifact.slug,
+      comment_id: commentId,
+      handle: 'pi-sec',
+      status: 'done',
+      started_at: 1_700_000_000_000,
+      ended_at: 1_700_000_001_000,
+      duration_ms: 1_000,
+      step_count: 1,
+    };
+    const routes: { path: string; body: unknown }[] = [
+      { path: '/api/v1/agents/progress', body: progressBody },
+      { path: '/api/v1/agents/run', body: runBody },
+    ];
+
+    // 1. A read-only token is refused at the scope gate before any handler runs.
+    const readOnly = await mintToken(harness, owner.userId, ['curio:read'], 'read-only');
+    for (const route of routes) {
+      const res = await agentRequest(harness, readOnly, route.path, { method: 'POST', body: route.body });
+      expect(res.status, route.path).toBe(403);
+      expect(res.body, route.path).toMatchObject({ error: 'missing_scope', required_scope: 'curio:comment' });
+    }
+    // Presence and listing stay readable with the same token.
+    expect((await agentRequest(harness, readOnly, '/api/v1/agents')).status).toBe(200);
+
+    // 2. A curio:comment token scoped to another artifact is refused by the body slug (the REST
+    //    middleware can only check slugs in the path, so the service enforces this one).
+    const commentScope = ['curio:read', 'curio:comment'];
+    const scopedToken = await mintArtifactScopedToken(harness, owner.userId, commentScope, [other.slug], 'other-artifact-only');
+    for (const route of routes) {
+      const res = await agentRequest(harness, scopedToken, route.path, { method: 'POST', body: route.body });
+      expect(res.status, route.path).toBe(403);
+      expect(res.body, route.path).toMatchObject({ error: 'artifact_scope_violation', allowed: [other.slug] });
+    }
+
+    // Nothing was written by either refusal: no run row and no audit claim.
+    expect(await harness.repo.listAgentRuns([commentId])).toEqual([]);
+    expect(await harness.repo.listAudit({ action: 'agent.run.recorded' })).toHaveLength(0);
+
+    // 3. A curio:comment token scoped to this artifact passes both gates.
+    const allowedToken = await mintArtifactScopedToken(harness, owner.userId, commentScope, [artifact.slug], 'this-artifact-only');
+    for (const route of routes) {
+      const res = await agentRequest(harness, allowedToken, route.path, { method: 'POST', body: route.body });
+      expect(res.status, route.path).toBe(200);
+    }
+    expect(await harness.repo.listAgentRuns([commentId])).toHaveLength(1);
   });
 });
 

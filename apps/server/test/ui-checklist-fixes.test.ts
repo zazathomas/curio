@@ -620,3 +620,73 @@ describe('#13b: GET /api/v1/sessions hides revoked sessions (WEB-6)', () => {
     expect(after.sessions[0]?.revoked_at).toBeNull();
   });
 });
+
+describe('#13c: GET /api/v1/sessions filters live sessions in SQL before LIMIT 100', () => {
+  const DAY_MS = 24 * 60 * 60 * 1000;
+
+  /** A session that is dead at `now`: either revoked, or past its expiry. */
+  async function insertDeadSession(
+    h: Harness,
+    userId: string,
+    id: string,
+    kind: 'revoked' | 'expired',
+    now: number,
+    lastSeenAt: number,
+  ): Promise<void> {
+    await h.repo.insertSession({
+      id,
+      userId,
+      tokenHash: `dead-${id}`,
+      createdAt: lastSeenAt,
+      lastSeenAt,
+      // Expired rows lapsed a second ago; revoked rows were still live when they were revoked.
+      expiresAt: kind === 'expired' ? now - 1_000 : now + DAY_MS,
+      revokedAt: kind === 'revoked' ? now : null,
+      userAgent: `dead-${kind}`,
+      ip: null,
+    });
+  }
+
+  it('keeps the live session listed when 100 revoked or expired sessions were seen more recently', async () => {
+    harness = await createHarness();
+    const owner = await signIn(harness, 'sessions-limit@example.com');
+    const live = (await harness.repo.listSessions(owner.userId))[0]!;
+    expect(live.revokedAt).toBeNull();
+
+    // 60 revoked + 40 expired rows, every one touched after the real session. Filtering after the
+    // LIMIT would let these fill the whole page and hide the live session.
+    const now = Date.now();
+    for (let i = 0; i < 100; i++) {
+      await insertDeadSession(harness, owner.userId, `dead-${i}`, i < 60 ? 'revoked' : 'expired', now, now + 10_000 + i);
+    }
+
+    // The unfiltered listing is indeed crowded out; the SQL-level filter is not.
+    expect((await harness.repo.listSessions(owner.userId)).map((session) => session.id)).not.toContain(live.id);
+    expect((await harness.repo.listActiveSessions(owner.userId, now)).map((session) => session.id)).toEqual([live.id]);
+
+    const res = await webRequest(harness, owner, '/api/v1/sessions');
+    expect(res.status).toBe(200);
+    const sessions = (res.body as { sessions: Record<string, unknown>[] }).sessions;
+    expect(sessions).toHaveLength(1);
+    expect(sessions[0]).toMatchObject({
+      id: live.id,
+      current: true,
+      active: true,
+      revoked_at: null,
+      expires_at: live.expiresAt,
+    });
+  });
+
+  it('gives the synthetic current-local session a future expires_at consistent with active: true', async () => {
+    harness = await createHarness({ env: { LOCAL_DEV_AUTO_LOGIN: 'true' } });
+    const before = Date.now();
+    const res = await jsonRequest(harness.app, '/api/v1/sessions');
+    expect(res.status).toBe(200);
+    const [session] = (res.body as { sessions: { id: string; expires_at: number; active: boolean }[] }).sessions;
+    expect(session?.id).toBe('current-local');
+    expect(session?.active).toBe(true);
+    // One day from the request, not the request instant itself (which would read as already expired).
+    expect(session?.expires_at).toBeGreaterThanOrEqual(before + DAY_MS);
+    expect(session?.expires_at).toBeLessThanOrEqual(Date.now() + DAY_MS);
+  });
+});

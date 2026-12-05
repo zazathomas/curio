@@ -119,7 +119,7 @@ function extractHandleMentions(body: string): string[] {
 
 /** Uniform `access_denied` for an agent handle the comment does not address (no existence hints). */
 /** Wire shape of a persisted run summary (no ids beyond the handle; the transcript is never stored). */
-function toAgentRunView(run: AgentRun): AgentRunView {
+export function toAgentRunView(run: AgentRun): AgentRunView {
   return {
     handle: run.handle,
     status: run.status,
@@ -404,13 +404,21 @@ export class CommentService {
     return mentioned.some((handle) => registered.has(handle));
   }
 
-  private async view(comment: Comment, viewerId: string | null = null): Promise<CommentView> {
+  /**
+   * `agentRuns` may be supplied by `list()`, which already fetched every run for the page in
+   * one query; callers that pass none (single-comment paths) get one query of their own.
+   */
+  private async view(
+    comment: Comment,
+    viewerId: string | null = null,
+    agentRuns?: AgentRun[] | undefined,
+  ): Promise<CommentView> {
     const author = await this.deps.repo.findUserById(comment.authorId);
     const email = author?.email ?? null;
-    const [reactions, mentions, agentRuns] = await Promise.all([
+    const [reactions, mentions, commentAgentRuns] = await Promise.all([
       this.deps.repo.listReactions([comment.id]),
       this.deps.repo.listMentions(comment.id),
-      this.deps.repo.listAgentRuns([comment.id]),
+      agentRuns ?? this.deps.repo.listAgentRuns([comment.id]),
     ]);
     return {
       id: comment.id,
@@ -428,7 +436,7 @@ export class CommentService {
       anchor: parseAnchor(comment.anchorJson),
       reactions: aggregateReactions(reactions, viewerId),
       mentions: await this.mentionViews(comment.artifactId, mentions),
-      agent_runs: agentRuns.map(toAgentRunView),
+      agent_runs: commentAgentRuns.map(toAgentRunView),
     };
   }
 
@@ -462,15 +470,21 @@ export class CommentService {
     const comments = await this.deps.repo.listComments(access.artifact.id);
     const visible = options.includeResolved === false ? comments.filter((c) => c.resolvedAt === null) : comments;
     const reactions = await this.deps.repo.listReactions(visible.map((comment) => comment.id));
+    // One batched query for the whole page; `view()` must not re-query runs per comment (N+1).
     const agentRuns = await this.deps.repo.listAgentRuns(visible.map((comment) => comment.id));
+    const agentRunsByComment = new Map<string, AgentRun[]>();
+    for (const run of agentRuns) {
+      const bucket = agentRunsByComment.get(run.commentId);
+      if (bucket) bucket.push(run);
+      else agentRunsByComment.set(run.commentId, [run]);
+    }
     return Promise.all(
       visible.map(async (comment) => {
-        const view = await this.view(comment, actor.userId);
+        const view = await this.view(comment, actor.userId, agentRunsByComment.get(comment.id) ?? []);
         view.reactions = aggregateReactions(
           reactions.filter((reaction) => reaction.commentId === comment.id),
           actor.userId,
         );
-        view.agent_runs = agentRuns.filter((run) => run.commentId === comment.id).map(toAgentRunView);
         return view;
       }),
     );
@@ -1263,6 +1277,7 @@ export class CommentService {
    * indicators onto other agents' threads.
    */
   async publishAgentProgress(actor: Actor, input: AgentProgressInput): Promise<{ ok: true; ts: number }> {
+    this.assertArtifactScope(actor, input.slug);
     const policy = await this.deps.policy.get();
     const access = await resolveAccess(this.deps.repo, actor, input.slug, { policy });
     assertCan(access, 'comment', policy);
@@ -1289,6 +1304,7 @@ export class CommentService {
    * `publishAgentProgress`; one summary per (comment, handle), the latest run wins.
    */
   async recordAgentRun(actor: Actor, input: AgentRunInput): Promise<{ ok: true; ts: number }> {
+    this.assertArtifactScope(actor, input.slug);
     const policy = await this.deps.policy.get();
     const access = await resolveAccess(this.deps.repo, actor, input.slug, { policy });
     assertCan(access, 'comment', policy);
@@ -1297,8 +1313,12 @@ export class CommentService {
     if (!comment || comment.artifactId !== access.artifact.id) throw notFound('Comment not found.');
     await this.assertAgentTargeted(actor, access.artifact, comment, input.handle);
 
+    // The stored span comes from the server-side timestamps, never the client's `duration_ms`
+    // alone: a zero-length run is a 0 ms run, and a longer claim is clamped to the real span.
     const endedAt = input.ended_at;
     const startedAt = Math.min(input.started_at, endedAt);
+    const span = Math.max(0, endedAt - startedAt);
+    const durationMs = span === 0 ? 0 : Math.min(input.duration_ms, span);
     await this.deps.repo.upsertAgentRun({
       id: uuid(),
       artifactId: access.artifact.id,
@@ -1307,12 +1327,47 @@ export class CommentService {
       status: input.status,
       startedAt,
       endedAt,
-      durationMs: Math.min(input.duration_ms, Math.max(0, endedAt - startedAt) || input.duration_ms),
+      durationMs,
       stepCount: input.step_count,
       // Never store a failure reason for a successful run; keep the raw transcript out either way.
       error: input.status === 'error' ? (input.error?.trim() || 'Run failed.') : null,
     });
-    return { ok: true, ts: this.clock() };
+    const now = this.clock();
+    await recordAudit(this.deps.repo, {
+      ts: now,
+      actorType: actor.via === 'agent' ? 'agent' : 'human',
+      actorId: actor.userId,
+      action: 'agent.run.recorded',
+      artifactId: access.artifact.id,
+      ip: actor.ip,
+      userAgent: actor.userAgent,
+      sessionId: actor.sessionId,
+      // Metadata only: the failure reason and the transcript never enter the audit log (AC-8).
+      details: {
+        slug: access.artifact.slug,
+        comment_id: comment.id,
+        handle: input.handle,
+        status: input.status,
+        duration_ms: durationMs,
+        step_count: input.step_count,
+      },
+    });
+    return { ok: true, ts: now };
+  }
+
+  /**
+   * AI-3 artifact-scoped sub-tokens: the REST middleware can only check slugs in the path, so a
+   * slug carried in the body (`/api/v1/agents/*`) is checked here against the token allowlist.
+   */
+  private assertArtifactScope(actor: Actor, slug: string): void {
+    if (actor.artifactScope && !actor.artifactScope.includes(slug)) {
+      throw new ServiceError(
+        403,
+        'artifact_scope_violation',
+        `This token is scoped to ${actor.artifactScope.join(', ')} and cannot access "${slug}".`,
+        { allowed: actor.artifactScope },
+      );
+    }
   }
 
   /**

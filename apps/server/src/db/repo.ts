@@ -656,6 +656,17 @@ export class Repo {
     return changes;
   }
 
+  /**
+   * Live sessions only (WEB-6): revoked or already-expired rows are filtered in SQL, before the
+   * `LIMIT`, so the page is never filled with dead sessions that the caller would drop.
+   */
+  async listActiveSessions(userId: string, now: number): Promise<Session[]> {
+    const rows = await this.query.all<Record<string, unknown>>(
+      sql`SELECT * FROM sessions WHERE user_id = ${userId} AND revoked_at IS NULL AND expires_at > ${now} ORDER BY last_seen_at DESC LIMIT 100`,
+    );
+    return rows.map(mapSession);
+  }
+
   async listSessions(userId: string): Promise<Session[]> {
     const rows = await this.query.all<Record<string, unknown>>(
       sql`SELECT * FROM sessions WHERE user_id = ${userId} ORDER BY last_seen_at DESC LIMIT 100`,
@@ -1117,6 +1128,8 @@ export class Repo {
       await tx.query.run(
         sql`DELETE FROM comment_mentions WHERE comment_id IN (SELECT id FROM comments WHERE artifact_id = ${id})`,
       );
+      // Run summaries reference both the artifact and its comments; remove them before either row.
+      await tx.query.run(sql`DELETE FROM agent_runs WHERE artifact_id = ${id}`);
       await tx.query.run(sql`DELETE FROM comments WHERE artifact_id = ${id}`);
       await tx.query.run(sql`DELETE FROM pending_edit_requests WHERE artifact_id = ${id}`);
       await tx.query.run(sql`DELETE FROM collab_state WHERE artifact_id = ${id}`);
@@ -1828,6 +1841,10 @@ export class Repo {
     const bottomUp = ids.reverse();
     return this.transaction(async (tx) => {
       let deleted = 0;
+      // Run summaries hang off every comment in the tree, not only the root.
+      await tx.query.run(
+        sql`DELETE FROM agent_runs WHERE comment_id IN (${sql.join(ids.map((id) => sql`${id}`), sql`, `)})`,
+      );
       for (const id of bottomUp) {
         await tx.query.run(sql`DELETE FROM comment_reactions WHERE comment_id = ${id}`);
         await tx.query.run(sql`DELETE FROM comment_mentions WHERE comment_id = ${id}`);
@@ -3082,7 +3099,8 @@ export class Repo {
       artifactId: String(row.artifact_id),
       commentId: String(row.comment_id),
       handle: String(row.handle),
-      status: row.status === 'error' || row.status === 'cancelled' ? row.status : 'done',
+      // Fail closed: a status this build does not recognize must read as a failure, never as success.
+      status: row.status === 'done' ? 'done' : row.status === 'cancelled' ? 'cancelled' : 'error',
       startedAt: num(row.started_at),
       endedAt: num(row.ended_at),
       durationMs: num(row.duration_ms),
