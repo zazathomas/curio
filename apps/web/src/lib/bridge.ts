@@ -11,6 +11,7 @@ import {
   bridgeMessageSchema,
   type BridgeAi,
   type BridgeConnector,
+  type BridgeMessage,
   type BridgeStorage,
   type Capability,
 } from '@curio/shared/schemas';
@@ -172,11 +173,36 @@ export function listStorageConsents(): { slug: string; version: number }[] {
   return out.sort((a, b) => a.slug.localeCompare(b.slug) || a.version - b.version);
 }
 
+/** Static, script-stripped DOM plus its active stylesheets, captured from the sandboxed frame (EX-2). */
+export interface SandboxSnapshot {
+  html: string;
+  /** Captured viewport in CSS pixels. */
+  width: number;
+  height: number;
+}
+
 export interface BridgeHandle {
   dispose: () => void;
   isConnected: () => boolean;
   jumpToText: (quote: string) => void;
   notifyStorageUpdated: (detail: { key: string; updated_at: number }) => void;
+  /**
+   * EX-2: ask the frame for a static DOM+CSS snapshot over the dedicated port. Rejects when the
+   * bridge is not connected, the frame answers with an error, the timeout elapses, or the bridge
+   * is disposed or reloaded before the reply arrives.
+   */
+  captureSnapshot: (timeoutMs?: number) => Promise<SandboxSnapshot>;
+}
+
+const DEFAULT_SNAPSHOT_TIMEOUT_MS = 5000;
+/** Viewport used when the frame reports a snapshot without its own size. */
+const FALLBACK_SNAPSHOT_WIDTH = 1280;
+const FALLBACK_SNAPSHOT_HEIGHT = 800;
+
+interface PendingSnapshot {
+  resolve: (snapshot: SandboxSnapshot) => void;
+  reject: (error: Error) => void;
+  timer: number;
 }
 
 const MAX_FILENAME = 200;
@@ -343,6 +369,34 @@ export function connectBridge(iframe: HTMLIFrameElement, options: BridgeOptions)
   const activeControllers = new Set<AbortController>();
   // BYOK key lives in memory for this page only: never stored, logged, or sent elsewhere.
   let byokKey: string | null = null;
+  // EX-2: in-flight snapshot requests keyed by request_id, each answered by one snapshot-result.
+  const pendingSnapshots = new Map<string, PendingSnapshot>();
+  let nextSnapshotId = 0;
+
+  const rejectPendingSnapshots = (message: string): void => {
+    const pending = Array.from(pendingSnapshots.values());
+    pendingSnapshots.clear();
+    for (const entry of pending) {
+      window.clearTimeout(entry.timer);
+      entry.reject(new Error(message));
+    }
+  };
+
+  const settleSnapshot = (message: Extract<BridgeMessage, { type: 'curio:snapshot-result' }>): void => {
+    const pending = pendingSnapshots.get(message.request_id);
+    if (!pending) return;
+    pendingSnapshots.delete(message.request_id);
+    window.clearTimeout(pending.timer);
+    if (message.ok && typeof message.html === 'string') {
+      pending.resolve({
+        html: message.html,
+        width: message.width || Math.round(iframe.clientWidth) || FALLBACK_SNAPSHOT_WIDTH,
+        height: message.height || Math.round(iframe.clientHeight) || FALLBACK_SNAPSHOT_HEIGHT,
+      });
+      return;
+    }
+    pending.reject(new Error(message.error || 'The artifact preview could not be captured.'));
+  };
 
   const requestConnectorConsentSerialized = (request: {
     tool: string;
@@ -565,6 +619,8 @@ export function connectBridge(iframe: HTMLIFrameElement, options: BridgeOptions)
 
   const init = (): void => {
     if (!iframe.contentWindow) return;
+    // A reload replaces the port, so snapshots awaiting the old frame can never be answered.
+    rejectPendingSnapshots('The artifact preview reloaded before the snapshot completed.');
     channel?.port1.close();
     channel = new MessageChannel();
     channel.port1.onmessage = (event: MessageEvent) => {
@@ -635,6 +691,11 @@ export function connectBridge(iframe: HTMLIFrameElement, options: BridgeOptions)
         void handleConnector(message);
         return;
       }
+      // EX-2: the frame's reply to `curio:capture-snapshot`; it only ever reaches its requester.
+      if (message.type === 'curio:snapshot-result') {
+        settleSnapshot(message);
+        return;
+      }
       // Download requests are capability-gated (RT-1, RT-3).
       if (!options.capabilities.includes('downloads')) {
         channel?.port1.postMessage({
@@ -686,6 +747,7 @@ export function connectBridge(iframe: HTMLIFrameElement, options: BridgeOptions)
       for (const controller of activeControllers) controller.abort();
       activeControllers.clear();
       iframe.removeEventListener('load', onLoad);
+      rejectPendingSnapshots('The sandbox bridge was closed before the snapshot completed.');
       channel?.port1.close();
       channel = null;
       connected = false;
@@ -707,5 +769,27 @@ export function connectBridge(iframe: HTMLIFrameElement, options: BridgeOptions)
         /* port closed */
       }
     },
+    captureSnapshot: (timeoutMs = DEFAULT_SNAPSHOT_TIMEOUT_MS) =>
+      new Promise<SandboxSnapshot>((resolve, reject) => {
+        if (disposed || !channel || !connected) {
+          reject(new Error('The artifact preview is still connecting.'));
+          return;
+        }
+        nextSnapshotId += 1;
+        const requestId = `snapshot-${Date.now().toString(36)}-${nextSnapshotId}`;
+        const timer = window.setTimeout(() => {
+          pendingSnapshots.delete(requestId);
+          reject(new Error(`The preview snapshot timed out after ${timeoutMs} ms.`));
+        }, timeoutMs);
+        pendingSnapshots.set(requestId, { resolve, reject, timer });
+        try {
+          // Snapshots travel over the dedicated port only; the opaque origin is never consulted.
+          channel.port1.postMessage({ type: 'curio:capture-snapshot', request_id: requestId });
+        } catch (error) {
+          pendingSnapshots.delete(requestId);
+          window.clearTimeout(timer);
+          reject(error instanceof Error ? error : new Error('The preview snapshot request failed.'));
+        }
+      }),
   };
 }

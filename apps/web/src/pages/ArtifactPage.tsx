@@ -39,12 +39,15 @@ import {
   type ArtifactView,
   type CommentAnchorView,
   type CommentView,
+  type ExportFormat,
   type FolderView,
   type MeResponse,
   type PendingEditRequestView,
   type RefreshScheduleSummary,
   type VersionView,
 } from '../lib/api';
+import type { PdfExportOptions } from '@curio/shared/export';
+import type { SandboxSnapshot } from '../lib/bridge';
 import { refreshPill } from '../lib/refresh';
 import { deriveAnchor, describeAnchor, jumpToAnchor } from '../lib/anchors';
 import { ViewerSwitch } from '../components/viewers';
@@ -61,7 +64,7 @@ import { SaveAsTemplateDialog } from '../components/SaveAsTemplateDialog';
 import { ProposalsDrawer } from '../components/ProposalsDrawer';
 import { ActivityDrawer } from '../components/ActivityDrawer';
 import { ErrorPage } from '../components/ErrorPage';
-import { CurioSelect } from '../components/CurioSelect';
+import { CurioSelect, type CurioSelectOption } from '../components/CurioSelect';
 import { isTypingTarget } from '../lib/keyboard';
 import { continueInAgentPrompt, copyToClipboard } from '../lib/handoff';
 
@@ -79,6 +82,46 @@ const COLLAB_TYPES = new Set([
   'application/vnd.curio.slides',
   'application/vnd.excalidraw+json',
 ]);
+
+/** Types whose PDF/PNG exports are captured from the live sandboxed preview (EX-2). */
+const SNAPSHOT_EXPORT_TYPES = new Set(['application/vnd.curio.react', 'text/html']);
+
+/** Export menu presets for the visual-fidelity PDF layout (EX-2). */
+type PdfPreset = 'auto' | 'continuous' | 'a4-portrait' | 'a4-landscape' | 'letter-portrait' | 'letter-landscape';
+
+/** Map a menu preset onto the worker's `pdf` options. `auto` lets the worker pick screen media
+ * plus a continuous desktop-width page for React/HTML snapshots and A4 print pagination otherwise. */
+function presetToPdfOptions(preset: PdfPreset): PdfExportOptions {
+  switch (preset) {
+    case 'continuous':
+      return { layout: 'continuous' };
+    case 'a4-portrait':
+      return { layout: 'paginated', page_size: 'A4', orientation: 'portrait' };
+    case 'a4-landscape':
+      return { layout: 'paginated', page_size: 'A4', orientation: 'landscape' };
+    case 'letter-portrait':
+      return { layout: 'paginated', page_size: 'Letter', orientation: 'portrait' };
+    case 'letter-landscape':
+      return { layout: 'paginated', page_size: 'Letter', orientation: 'landscape' };
+    default:
+      return { layout: 'auto' };
+  }
+}
+
+/** `auto` means something different for a captured React/HTML page than for a document. */
+function pdfPresetOptions(version: VersionView): CurioSelectOption[] {
+  const autoLabel = SNAPSHOT_EXPORT_TYPES.has(version.type)
+    ? 'Auto (Full design)'
+    : 'Auto (A4 paginated)';
+  return [
+    { value: 'auto', label: autoLabel },
+    { value: 'continuous', label: 'Continuous (desktop width)' },
+    { value: 'a4-portrait', label: 'A4 portrait' },
+    { value: 'a4-landscape', label: 'A4 landscape' },
+    { value: 'letter-portrait', label: 'Letter portrait' },
+    { value: 'letter-landscape', label: 'Letter landscape' },
+  ];
+}
 
 /** Stable per-user cursor color for presence (ED-2). */
 function presenceColor(name: string): string {
@@ -201,8 +244,14 @@ export function ArtifactPage({ me }: ArtifactPageProps) {
   const [pendingAnchor, setPendingAnchor] = useState<CommentAnchorView | null>(null);
   const [pendingTargetFile, setPendingTargetFile] = useState<string>('');
   const [pendingInstruction, setPendingInstruction] = useState('');
-  const [exportFormat, setExportFormat] = useState<'pdf' | 'docx' | 'pptx' | 'xlsx' | 'png' | 'zip' | 'raw'>('pdf');
+  const [exportFormat, setExportFormat] = useState<ExportFormat>('pdf');
+  const [pdfPreset, setPdfPreset] = useState<PdfPreset>('auto');
   const [exportState, setExportState] = useState<'idle' | 'running'>('idle');
+  // EX-2: the sandboxed HTML/React frame registers its snapshot capturer here once connected.
+  const snapshotCapturerRef = useRef<(() => Promise<SandboxSnapshot>) | null>(null);
+  const handleRegisterSnapshot = useCallback((capture: (() => Promise<SandboxSnapshot>) | null) => {
+    snapshotCapturerRef.current = capture;
+  }, []);
   const viewerRef = useRef<HTMLDivElement | null>(null);
   // Selections collapse when focus moves to a composer button or textarea, so the last
   // live selection is remembered and reused as the comment anchor (CO-2).
@@ -1093,14 +1142,38 @@ export function ArtifactPage({ me }: ArtifactPageProps) {
     }
   };
 
-  /** EX-2/EX-3: exports run in the sandboxed worker; the API returns the file. */
-  const runExport = async (
-    format: 'pdf' | 'docx' | 'pptx' | 'xlsx' | 'png' | 'zip' | 'raw' = exportFormat,
-  ): Promise<void> => {
+  /** EX-2/EX-3: exports run in the JS-free sandboxed worker; the API returns the file.
+   * React/HTML PDF and PNG exports first capture a static DOM+CSS snapshot of the live preview,
+   * since the worker never executes artifact scripts. */
+  const runExport = async (format: ExportFormat = exportFormat): Promise<void> => {
     if (!artifact || !version) return;
+    const isReact = version.type === 'application/vnd.curio.react';
+    const needsSnapshot = (format === 'pdf' || format === 'png') && SNAPSHOT_EXPORT_TYPES.has(version.type);
     setExportState('running');
     try {
-      const { blob, filename } = await api.exportArtifact(artifact.slug, format, version.version);
+      let renderedHtml: string | undefined;
+      if (needsSnapshot) {
+        try {
+          const capture = snapshotCapturerRef.current;
+          if (!capture) throw new Error('The preview has not finished loading.');
+          renderedHtml = (await capture()).html;
+        } catch (err) {
+          // React has no JS-free fallback; static HTML degrades to the server-side render.
+          if (isReact) {
+            const reason = err instanceof Error ? err.message : 'The preview could not be captured.';
+            toast({
+              title: `${reason} Wait for the preview to finish loading and export again, or choose Standalone HTML (.html).`,
+              tone: 'danger',
+            });
+            return;
+          }
+          renderedHtml = undefined;
+        }
+      }
+      const { blob, filename } = await api.exportArtifact(artifact.slug, format, version.version, {
+        ...(format === 'pdf' ? { pdf: presetToPdfOptions(pdfPreset) } : {}),
+        ...(renderedHtml ? { renderedHtml } : {}),
+      });
       const url = URL.createObjectURL(blob);
       const anchor = document.createElement('a');
       anchor.href = url;
@@ -1192,10 +1265,10 @@ export function ArtifactPage({ me }: ArtifactPageProps) {
         keywords: 'handoff agent prompt copy continue',
         run: () => void copyHandoff(),
       });
-      for (const format of ['pdf', 'docx', 'zip'] as const) {
+      for (const format of ['pdf', 'html', 'docx', 'zip'] as const) {
         actions.push({
           id: `export-${format}`,
-          label: `Export as ${format.toUpperCase()}`,
+          label: format === 'html' ? 'Export as Standalone HTML' : `Export as ${format.toUpperCase()}`,
           keywords: `export download ${format}`,
           run: () => {
             setExportFormat(format);
@@ -1207,7 +1280,7 @@ export function ArtifactPage({ me }: ArtifactPageProps) {
     return actions;
     // `copyHandoff` and `runExport` read only the state listed below, so the memo
     // always captures fresh closures whenever any of their inputs change.
-  }, [artifact, version, commentsOpen, sideRail, canEdit, editing, focusMode, exitEditMode]);
+  }, [artifact, version, commentsOpen, sideRail, canEdit, editing, focusMode, exitEditMode, pdfPreset]);
   useCommands(commandActions);
 
   if (error) {
@@ -1365,11 +1438,10 @@ export function ArtifactPage({ me }: ArtifactPageProps) {
                     id="export-format"
                     aria-label="Export format"
                     value={exportFormat}
-                    onChange={(val) =>
-                      setExportFormat(val as 'pdf' | 'docx' | 'pptx' | 'xlsx' | 'png' | 'zip' | 'raw')
-                    }
+                    onChange={(val) => setExportFormat(val as ExportFormat)}
                     options={[
                       { value: 'pdf', label: 'PDF' },
+                      { value: 'html', label: 'Standalone HTML (.html)' },
                       { value: 'docx', label: 'Word (.docx)' },
                       { value: 'pptx', label: 'PowerPoint' },
                       { value: 'xlsx', label: 'Excel (.xlsx)' },
@@ -1394,6 +1466,29 @@ export function ArtifactPage({ me }: ArtifactPageProps) {
                   </button>
                 </span>
               </div>
+              {/* EX-2: the PDF layout only matters for the PDF format, so it appears just for it. */}
+              {exportFormat === 'pdf' && version ? (
+                <div
+                  className="flex items-center gap-2 px-2.5 py-1.5"
+                  onClick={(event) => event.stopPropagation()}
+                  onKeyDown={(event) => event.stopPropagation()}
+                >
+                  {/* Spacer matches the row above so both selects start at the same edge. */}
+                  <span className="h-4 w-4 shrink-0" aria-hidden="true" />
+                  <label className="sr-only" htmlFor="export-pdf-layout">
+                    PDF layout
+                  </label>
+                  <CurioSelect
+                    id="export-pdf-layout"
+                    aria-label="PDF layout"
+                    value={pdfPreset}
+                    onChange={(val) => setPdfPreset(val as PdfPreset)}
+                    options={pdfPresetOptions(version)}
+                    className="min-w-0 flex-1 font-mono"
+                    data-testid="export-pdf-layout"
+                  />
+                </div>
+              ) : null}
               <DropdownMenu.Item asChild>
                 <a
                   href={`/api/v1/artifacts/${artifact.slug}/download`}
@@ -2047,6 +2142,7 @@ export function ArtifactPage({ me }: ArtifactPageProps) {
                 currentUserEmail={me?.user?.email}
                 showSandboxStatus={showDetailsBar}
                 onSandboxSelection={handleSandboxSelection}
+                onRegisterSnapshot={handleRegisterSnapshot}
                 onEditContent={isBoard ? saveBoardInstant : (next) => setDraft(next)}
                 collab={
                   isCollab && editing && me?.authenticated
@@ -2086,6 +2182,7 @@ export function ArtifactPage({ me }: ArtifactPageProps) {
             currentUserEmail={me?.user?.email}
             showSandboxStatus={showDetailsBar}
             onSandboxSelection={handleSandboxSelection}
+            onRegisterSnapshot={handleRegisterSnapshot}
             onEditContent={isBoard ? saveBoardInstant : (next) => setDraft(next)}
             collab={
               isCollab && editing && me?.authenticated

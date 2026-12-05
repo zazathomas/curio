@@ -114,7 +114,7 @@ appear in `tools/list` at all.
 | `curio_fork` | `curio:write` | Fork a readable artifact into your own library with lineage |
 | `curio_storage_read` | `curio:read` | Read per-artifact KV storage records (fenced as untrusted content) |
 | `curio_storage_write` | `curio:storage_write` | Set or delete a KV storage key (opt-in scope, optional `if_updated_at`) |
-| `curio_export` | `curio:export` | Export an artifact as `pdf`, `docx`, `pptx`, `xlsx`, `png`, `zip`, or `raw`; `png` renders documents at a 1280x800 viewport and SVG at its native size |
+| `curio_export` | `curio:export` | Export an artifact as `pdf`, `html` (self-contained offline page: compiled React bundle, referenced vendored libraries, Tailwind, and clean uploaded assets inlined), `docx`, `pptx`, `xlsx`, `png`, `zip`, or `raw`; `pdf` takes optional `layout` (`auto` \| `continuous` \| `paginated`), `page_size` (`A4` \| `Letter`), `orientation` (`portrait` \| `landscape`), and `media` (`auto` \| `screen` \| `print`); `png` renders documents at a 1280x800 viewport and SVG at its native size |
 | `curio_propose` | `curio:write` | Stage a reviewable edit proposal (full content/files or `patches` against `base_version`) instead of publishing |
 | `curio_proposals_list` | `curio:read` | List staged proposals (open by default, paginated) with exact `total` / `has_more`; fenced as untrusted content |
 | `curio_proposal_merge` | `curio:write` | Merge an open proposal into the next version (same checks as the REST merge; `force` overrides a stale base) |
@@ -160,6 +160,10 @@ All 6 structured `anchor` shapes accepted on root comments:
   not configure or trigger refreshes over MCP; ask the owner to use *Refresh now* in the app.
 - **Backlinks.** Publishing `curio://<slug>` or `/a/<slug>` text indexes a backlink. The target's
   Inspect drawer shows "Referenced by" only for sources the viewer can read.
+- **Exporting React and HTML.** The export worker never runs artifact scripts, so a `pdf` or
+  `png` requested over MCP renders the static source (React is refused with an actionable error).
+  For the full rendered design, use `format: "html"` for an offline copy, or ask the owner to
+  export from the web viewer, which captures the live preview as a script-stripped snapshot.
 
 ## Types and limits
 
