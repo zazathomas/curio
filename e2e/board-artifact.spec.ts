@@ -327,4 +327,65 @@ test.describe('Task board artifact (application/vnd.curio.board+json)', () => {
     await expect(page.getByTestId('board-card-drawer')).toHaveCount(0);
     await expect(page).not.toHaveURL(/card=/);
   });
+
+  test('card text edits are explicit: typing never bumps the version, Save commits exactly one, Cancel discards', async ({
+    page,
+    context,
+  }) => {
+    await signIn(context, 'board-explicit-edit@example.com');
+    const board = await createArtifact(context.request, {
+      title: 'Explicit edit board',
+      type: 'application/vnd.curio.board+json',
+      content: INITIAL_BOARD,
+    });
+    const versionOf = async (): Promise<number> =>
+      (await (await context.request.get(`/api/v1/artifacts/${board.slug}`)).json()).current_version as number;
+    const initialVersion = await versionOf();
+
+    // Card editing requires the artifact page's Edit mode (same as every other board edit).
+    await page.goto(`/a/${board.slug}`);
+    await expect(page.getByTestId('board-kanban-view')).toBeVisible();
+    await page.keyboard.press('e');
+    await page.getByTestId('board-card-card-sec').click();
+    const drawer = page.getByTestId('board-card-drawer');
+    await expect(drawer).toBeVisible();
+    // Read-only until Edit: no description textarea, assignee input disabled.
+    await expect(drawer.getByTestId('board-card-description')).toHaveText('Verify connect-src none and SRI hashes.');
+    await expect(drawer.getByLabel(/Assignee/)).toBeDisabled();
+    await expect(drawer.getByTestId('board-card-save')).toHaveCount(0);
+
+    // Edit mode enables the fields; typing (with pauses longer than the old 600ms debounce) and
+    // blurring never writes a version.
+    await drawer.getByTestId('board-card-edit').click();
+    const description = drawer.getByTestId('board-card-description');
+    await description.fill('');
+    await description.pressSequentially('Verify ', { delay: 120 });
+    await page.waitForTimeout(900);
+    await description.pressSequentially('connect-src', { delay: 120 });
+    await drawer.getByLabel(/Assignee/).click(); // blur the textarea
+    await page.waitForTimeout(900);
+    expect(await versionOf()).toBe(initialVersion);
+    await expect(drawer.getByTestId('board-card-unsaved')).toHaveText('Unsaved changes');
+
+    // Save commits all three fields in a single new version.
+    await drawer.getByLabel(/Assignee/).fill('@pi-sec');
+    await drawer.getByTestId('board-card-save').click();
+    await expect(drawer.getByTestId('board-card-unsaved')).toHaveCount(0);
+    await expect(drawer.getByTestId('board-card-edit')).toBeVisible();
+    await expect.poll(versionOf).toBe(initialVersion + 1);
+    const saved = JSON.parse(
+      (await (await context.request.get(`/api/v1/artifacts/${board.slug}`)).json()).version.content as string,
+    ) as { cards: { id: string; description: string; assignee: string | null }[] };
+    expect(saved.cards.find((c) => c.id === 'card-sec')).toMatchObject({
+      description: 'Verify connect-src',
+      assignee: '@pi-sec',
+    });
+
+    // Cancel discards the draft without a version.
+    await drawer.getByTestId('board-card-edit').click();
+    await drawer.getByTestId('board-card-description').fill('throwaway text');
+    await drawer.getByTestId('board-card-cancel').click();
+    await expect(drawer.getByTestId('board-card-description')).toHaveText('Verify connect-src');
+    expect(await versionOf()).toBe(initialVersion + 1);
+  });
 });

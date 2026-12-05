@@ -176,36 +176,46 @@ test.describe('responsive shell (UI-UX U2)', () => {
     await expect(settingsLink).not.toHaveAttribute('aria-current', 'page');
   });
 
-  test('desktop nav rail collapses to index markers and remembers the state', async ({ page }) => {
+  test('desktop nav is a sticky bottom bar that collapses to index markers and remembers the state', async ({
+    page,
+  }) => {
     await signIn(page.context(), 'nav-collapse@example.com');
     await page.goto('/settings');
     const nav = page.getByRole('navigation', { name: 'Primary' });
     const toggle = nav.getByRole('button', { name: 'Collapse navigation' });
+    const viewport = page.viewportSize();
 
-    // Expanded by default: full-width rail with visible labels, toggle flush with its right edge.
+    // Expanded by default: a full-width bar docked to the bottom of the viewport, with
+    // visible labels and the toggle at the right end.
     await expect(toggle).toHaveAttribute('aria-expanded', 'true');
-    const expandedWidth = (await nav.boundingBox())?.width ?? 0;
-    expect(expandedWidth).toBeGreaterThanOrEqual(200);
+    const expanded = await nav.boundingBox();
+    expect(expanded).not.toBeNull();
+    expect(viewport && expanded ? expanded.width : 0).toBeGreaterThanOrEqual(viewport?.width ? viewport.width - 1 : 0);
     await expect(nav.getByRole('link', { name: 'Settings' })).toBeVisible();
-    /** Horizontal distance between the toggle's centre and the rail's centre. */
-    const centreOffset = async (): Promise<number> => {
-      const [navBox, toggleBox] = await Promise.all([
-        nav.boundingBox(),
+    await expect(nav.getByRole('link', { name: 'Settings' })).toHaveAttribute('aria-current', 'page');
+    /** The bar hugs the bottom edge of the viewport while the page is scrollable. */
+    const dockedToBottom = async (): Promise<void> => {
+      await expect
+        .poll(async () => {
+          const box = await nav.boundingBox();
+          const height = page.viewportSize()?.height ?? 0;
+          return box ? Math.abs(box.y + box.height - height) : Number.POSITIVE_INFINITY;
+        })
+        .toBeLessThanOrEqual(1);
+    };
+    await page.evaluate(() => window.scrollTo(0, 0));
+    await dockedToBottom();
+    /** The toggle sits to the right of the last link (same row). */
+    const toggleAfterLastLink = async (): Promise<void> => {
+      const [toggleBox, lastBox] = await Promise.all([
         nav.getByTestId('nav-collapse-toggle').boundingBox(),
+        nav.getByRole('link').last().boundingBox(),
       ]);
-      if (!navBox || !toggleBox) return Number.POSITIVE_INFINITY;
-      return Math.abs(toggleBox.x + toggleBox.width / 2 - (navBox.x + navBox.width / 2));
+      expect(toggleBox && lastBox && toggleBox.x >= lastBox.x + lastBox.width - 1).toBe(true);
     };
-    /** Horizontal distance between the toggle's right edge and the rail's right edge. */
-    const rightEdgeOffset = async (): Promise<number> => {
-      // `boundingBox()` exposes x/y/width/height only; the right edge is derived.
-      const [navBox, toggleBox] = await Promise.all([nav.boundingBox(), toggle.boundingBox()]);
-      if (!navBox || !toggleBox) return Number.POSITIVE_INFINITY;
-      return Math.abs(navBox.x + navBox.width - (toggleBox.x + toggleBox.width));
-    };
-    await expect.poll(rightEdgeOffset).toBeLessThanOrEqual(1);
+    await toggleAfterLastLink();
 
-    // Collapsed: narrower rail, labels leave the layout but keep their accessible names.
+    // Collapsed: a compact strip. Labels leave the layout but keep their accessible names.
     await toggle.click();
     await expect(nav).toHaveAttribute('data-collapsed', 'true');
     await expect(nav.getByRole('button', { name: 'Expand navigation' })).toHaveAttribute(
@@ -213,38 +223,30 @@ test.describe('responsive shell (UI-UX U2)', () => {
       'false',
     );
     await expect
-      .poll(async () => ((await nav.boundingBox())?.width ?? 0))
-      .toBeLessThan(80);
+      .poll(async () => ((await nav.boundingBox())?.height ?? Number.POSITIVE_INFINITY))
+      .toBeLessThan((expanded?.height ?? 0) - 1);
     await expect(nav.getByRole('link', { name: 'Settings' })).toBeVisible();
     await expect(nav.getByRole('link', { name: 'Settings' })).toHaveAttribute('aria-current', 'page');
-    await expectNoHorizontalOverflow(page);
-    // In the collapsed rail the toggle is centred under the index markers: a dead
-    // `data-collapsed:` variant on the inner wrapper used to leave it flush right.
+    // The label is screen-reader-only (a ~1px clipped box) rather than gone.
     await expect
-      .poll(centreOffset, { message: 'collapsed toggle should be centred in the rail' })
-      .toBeLessThanOrEqual(1);
-    // The toggle lives at the bottom of the rail in both states (below the last link).
-    const lastLink = nav.getByRole('link').last();
-    const toggleBelowLastLink = async (): Promise<void> => {
-      const toggleBox = await nav.getByTestId('nav-collapse-toggle').boundingBox();
-      const lastBox = await lastLink.boundingBox();
-      expect(toggleBox && lastBox && toggleBox.y >= lastBox.y + lastBox.height - 1).toBe(true);
-    };
-    await toggleBelowLastLink();
+      .poll(async () => (await nav.getByRole('link', { name: 'Settings' }).getByText('Settings').boundingBox())?.width ?? 0)
+      .toBeLessThan(2);
+    await expectNoHorizontalOverflow(page);
+    await dockedToBottom();
+    await toggleAfterLastLink();
 
-    // The choice persists across reloads and toggling back restores the full rail.
+    // The choice persists across reloads and toggling back restores the full bar.
     await page.reload();
     await expect(nav).toHaveAttribute('data-collapsed', 'true');
-    await expect
-      .poll(centreOffset, { message: 'collapsed toggle should stay centred after reload' })
-      .toBeLessThanOrEqual(1);
     await nav.getByRole('button', { name: 'Expand navigation' }).click();
     await expect(nav).not.toHaveAttribute('data-collapsed', 'true');
     await expect
-      .poll(async () => ((await nav.boundingBox())?.width ?? 0))
-      .toBe(expandedWidth);
-    await expect.poll(rightEdgeOffset).toBeLessThanOrEqual(1);
-    await toggleBelowLastLink();
+      .poll(async () => ((await nav.boundingBox())?.height ?? 0))
+      .toBe(expanded?.height ?? 0);
+    await expect
+      .poll(async () => (await nav.getByRole('link', { name: 'Settings' }).getByText('Settings').boundingBox())?.width ?? 0)
+      .toBeGreaterThan(20);
+    await toggleAfterLastLink();
   });
 
   test('signed-out visitors get no primary nav; it appears once signed in', async ({ browser }) => {

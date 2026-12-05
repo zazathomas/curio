@@ -75,14 +75,25 @@ test.describe('live agent step feed', () => {
     await progress('working', 'read: apps/web/src/components/CommentRail.tsx');
     await progress('working', 'read: apps/web/src/components/CommentRail.tsx');
     await progress('working', hostile);
+    // Only the command running now is shown; each new command replaces the previous line.
     const steps = rail.getByTestId('agent-step');
-    await expect(steps).toHaveCount(3);
-    await expect(steps.nth(0)).toContainText('bash: pnpm exec playwright test e2e/ux-enterprise.spec.ts --grep nav');
-    await expect(steps.nth(1)).toContainText('read: apps/web/src/components/CommentRail.tsx');
-    await expect(steps.nth(2)).toContainText('<img src=x onerror=alert(1)>');
+    await expect(steps).toHaveCount(1);
+    await expect(steps).toContainText('<img src=x onerror=alert(1)>');
+    await expect(steps).not.toContainText('playwright test');
+    await expect(rail.getByTestId('agent-step-list')).toHaveCount(0);
     // Step text is untrusted: it is rendered as text, never interpreted as markup or instructions.
     await expect(rail.locator('img')).toHaveCount(0);
-    await expect(feed).toContainText('react 🚫 to cancel');
+
+    // The owner can cancel their own run straight from the feed: the button applies the 🚫
+    // reaction the daemon watches for, then shows the pending state.
+    const row = rail.locator('li', { hasText: '@zee please check this' });
+    const cancelButton = feed.getByTestId('agent-run-cancel');
+    await expect(cancelButton).toHaveAttribute('aria-label', 'Cancel the @zee run');
+    await cancelButton.click();
+    await expect(row.getByTestId('reaction-🚫')).toBeVisible();
+    await expect(feed.getByTestId('agent-run-cancel')).toHaveAttribute('data-cancel-requested', 'true');
+    await expect(feed.getByTestId('agent-run-cancel')).toBeDisabled();
+    await expect(feed.getByTestId('agent-run-cancel')).toHaveText('Cancelling…');
 
     // Nothing from the live feed is written to the database: comments are unchanged.
     const beforeDone = await (await context.request.get(`/api/v1/artifacts/${slug}/comments`)).json();
@@ -214,10 +225,9 @@ test.describe('live agent step feed', () => {
     await progress('working', 'bash: pnpm exec playwright test e2e/board-artifact.spec.ts');
     await progress('working', '<img src=x onerror=alert(1)>');
     const steps = drawer.getByTestId('agent-step');
-    await expect(steps).toHaveCount(3);
-    await expect(steps.nth(0)).toContainText('read: apps/web/src/components/viewers/BoardViewer.tsx');
-    await expect(steps.nth(1)).toContainText('bash: pnpm exec playwright test e2e/board-artifact.spec.ts');
-    await expect(steps.nth(2)).toContainText('<img src=x onerror=alert(1)>');
+    await expect(steps).toHaveCount(1);
+    await expect(steps).toContainText('<img src=x onerror=alert(1)>');
+    await expect(steps).not.toContainText('BoardViewer.tsx');
     await expect(drawer.locator('img')).toHaveCount(0);
     await expect(feed).toContainText('react 🚫 to cancel');
 
@@ -232,7 +242,7 @@ test.describe('live agent step feed', () => {
     await page.getByRole('button', { name: 'Close card' }).click();
     await page.getByTestId('board-card-card-csp').click();
     await expect(page.getByTestId('board-card-title-button')).toHaveText('Audit render CSP');
-    await expect(drawer.getByTestId('agent-step')).toHaveCount(3);
+    await expect(drawer.getByTestId('agent-step')).toHaveCount(1);
 
     // The run completes: the daemon records the outcome, then posts the terminal frame. The
     // comment refetch replaces the live feed with the persisted summary in the same drawer.

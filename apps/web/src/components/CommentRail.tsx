@@ -106,7 +106,18 @@ export function useAgentRunNow(entries: AgentRunLiveView[]): (entry: AgentRunLiv
 }
 
 /** One live run: phase header with the ticking elapsed time and the numbered step list. */
-export function AgentStepFeed({ entry, now }: { entry: AgentRunLiveView; now: number }): React.ReactElement {
+export function AgentStepFeed({
+  entry,
+  now,
+  onCancel,
+  cancelRequested = false,
+}: {
+  entry: AgentRunLiveView;
+  now: number;
+  /** Applies the 🚫 reaction the daemon treats as "cancel"; omit where reactions are not allowed. */
+  onCancel?: (() => void) | undefined;
+  cancelRequested?: boolean;
+}): React.ReactElement {
   return (
     <div
       className="border border-[var(--color-info)] bg-[var(--color-info-soft)] px-2 py-1.5 font-mono text-[11px] text-[var(--color-info)]"
@@ -120,21 +131,35 @@ export function AgentStepFeed({ entry, now }: { entry: AgentRunLiveView; now: nu
         <span className="min-w-0 flex-1 truncate">
           @{entry.handle} is {entry.phase}… ·{' '}
           {/* `role="timer"` is a silent live region: the ticking counter must not be re-announced every second. */}
-          <span role="timer">{elapsedLabel(entry, now)}</span> · react 🚫 to cancel
+          <span role="timer">{elapsedLabel(entry, now)}</span>
         </span>
+        {onCancel ? (
+          <button
+            type="button"
+            onClick={onCancel}
+            disabled={cancelRequested}
+            aria-label={cancelRequested ? 'Cancel requested' : `Cancel the @${entry.handle} run`}
+            title={cancelRequested ? 'Cancel requested: the agent stops at its next step' : 'Stop this run (adds the 🚫 reaction)'}
+            data-testid="agent-run-cancel"
+            data-cancel-requested={cancelRequested ? 'true' : undefined}
+            className="shrink-0 border border-[var(--color-danger)] px-2 py-0.5 font-mono text-[11px] text-[var(--color-danger)] hover:bg-[var(--color-danger-soft)] disabled:cursor-default disabled:border-[var(--color-line)] disabled:text-[var(--color-muted)]"
+          >
+            {cancelRequested ? 'Cancelling…' : 'Cancel run'}
+          </button>
+        ) : (
+          <span className="shrink-0 text-[var(--color-muted)]">· react 🚫 to cancel</span>
+        )}
       </p>
-      {/* Step text is untrusted tool output: rendered as text only, never as markup. */}
+      {/* Only the command that is running right now is shown; it is replaced when the next one
+          starts (the run summary keeps the total step count). Step text is untrusted tool output
+          and is rendered as text only, never as markup. */}
       {entry.steps.length > 0 ? (
-        <ol className="mt-1 max-h-48 space-y-0.5 overflow-y-auto" aria-label="Steps" data-testid="agent-step-list">
-          {entry.steps.map((step, index) => (
-            <li key={`${index}:${step}`} className="flex gap-1.5 text-[var(--color-ink)]" data-testid="agent-step">
-              <span aria-hidden="true" className="shrink-0 text-[var(--color-muted)]">
-                {String(index + 1).padStart(2, '0')}
-              </span>
-              <span className="min-w-0 flex-1 break-words">{step}</span>
-            </li>
-          ))}
-        </ol>
+        <p className="mt-1 flex gap-1.5 text-[var(--color-ink)]" data-testid="agent-step" aria-live="polite">
+          <span aria-hidden="true" className="shrink-0 text-[var(--color-muted)]">
+            {String(entry.steps.length).padStart(2, '0')}
+          </span>
+          <span className="min-w-0 flex-1 break-words">{entry.steps[entry.steps.length - 1]}</span>
+        </p>
       ) : null}
     </div>
   );
@@ -172,12 +197,31 @@ export function AgentRunSummaries({
 }
 
 /** Live runs attached to one comment: the shared step feeds plus their 1s elapsed tick. */
-function LiveAgentRuns({ entries }: { entries: AgentRunLiveView[] }) {
+function LiveAgentRuns({
+  entries,
+  comment,
+  canReact,
+  onReact,
+}: {
+  entries: AgentRunLiveView[];
+  comment: CommentView;
+  canReact: boolean;
+  onReact: (comment: CommentView, emoji: string) => void;
+}) {
   const nowFor = useAgentRunNow(entries);
+  // The daemon cancels a run when it sees a 🚫 reaction on the comment, so "Cancel run" is that
+  // reaction applied for the viewer; once it is theirs the control shows the pending state.
+  const cancelRequested = (comment.reactions ?? []).some((r) => r.emoji === '🚫' && r.mine && r.count > 0);
   return (
     <div className="mt-1.5 space-y-2" role="status" aria-live="polite" data-testid="agent-progress-indicator">
       {entries.map((entry) => (
-        <AgentStepFeed key={runKey(entry)} entry={entry} now={nowFor(entry)} />
+        <AgentStepFeed
+          key={runKey(entry)}
+          entry={entry}
+          now={nowFor(entry)}
+          cancelRequested={cancelRequested}
+          onCancel={canReact ? () => onReact(comment, '🚫') : undefined}
+        />
       ))}
     </div>
   );
@@ -661,7 +705,7 @@ export function CommentRail({
         {(() => {
           const active = agentProgress.filter((entry) => entry.comment_id === comment.id);
           if (active.length === 0) return null;
-          return <LiveAgentRuns entries={active} />;
+          return <LiveAgentRuns entries={active} comment={comment} canReact={canReact} onReact={(c, e) => void toggleReaction(c, e)} />;
         })()}
 
         <div className="mt-1.5 flex items-center gap-2.5 text-xs">

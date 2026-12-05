@@ -143,10 +143,12 @@ describe('OpenCode shell', () => {
     // Bracketed index markers rendered as `[n]` from the item position.
     expect(layout).toMatch(/\[\{index\}\]/);
     expect(layout).toMatch(/text-\[var\(--color-faint\)\]/);
-    // Desktop rail: sticky, collapsible (w-52 → w-14 via data-collapsed), aria-current on the active route.
-    expect(layout).toMatch(/aria-label="Primary"[\s\S]{0,200}sticky top-24 hidden w-52 shrink-0[^"]*lg:block/);
+    // Desktop nav is a sticky bottom bar (not a left rail) that collapses to index markers.
+    expect(layout).toMatch(/aria-label="Primary"[\s\S]{0,300}sticky bottom-0[^"]*hidden[^"]*lg:block/);
+    expect(layout).not.toMatch(/sticky top-24|data-collapsed:w-14/);
     expect(layout).toMatch(/data-collapsed=\{navCollapsed \? 'true' : undefined\}/);
-    expect(layout).toMatch(/\bdata-collapsed:w-14\b/);
+    // Horizontal links underline the active route; the mobile drawer keeps the left ink bar.
+    expect(layout).toMatch(/orientation === 'horizontal' \? 'flex-row border-b-2' : 'border-l-2'/);
     expect(layout).toMatch(/aria-current=\{active \? 'page' : undefined\}/);
     // Same component powers the mobile drawer (single source of numbered links).
     const usages = layout.match(/<IndexNavLink/g) ?? [];
@@ -185,10 +187,8 @@ describe('OpenCode shell', () => {
     expect(drawerCall).not.toMatch(/collapsed=/);
     // Width transitions respect reduced-motion.
     expect(layout).toMatch(/motion-reduce:transition-none/);
-    // The toggle wrapper centres under the collapsed rail through the parent <nav>'s
-    // data attribute; a bare `data-collapsed:` variant on the wrapper itself never matches.
-    expect(layout).toMatch(/group-data-collapsed:justify-center/);
-    expect(layout).not.toMatch(/(?<!group-)data-collapsed:justify-center/);
+    // The toggle sits at the right end of the bar in both states.
+    expect(layout).toMatch(/className="ml-auto flex shrink-0 justify-end py-0\.5"/);
     // Persistence runs in an effect keyed on the state, never inside the updater:
     // StrictMode double-invokes updaters, so a side effect there would write twice.
     expect(layout).toMatch(/useEffect\(\(\) => \{\s*writeNavCollapsed\(collapsed\);\s*\}, \[collapsed\]\)/);

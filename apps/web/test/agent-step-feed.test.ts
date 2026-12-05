@@ -121,12 +121,36 @@ describe('run labels (pure helpers)', () => {
 });
 
 describe('agent step feed (comment rail and board drawer)', () => {
-  it('renders steps as text in a numbered list, never as markup', () => {
+  it('offers a Cancel run button that is the 🚫 reaction, and shows the pending state once requested', () => {
+    const withCancel = renderToStaticMarkup(
+      createElement(AgentStepFeed, { entry: liveRun(), now: 43_000, onCancel: () => undefined }),
+    );
+    expect(withCancel).toContain('data-testid="agent-run-cancel"');
+    expect(withCancel).toContain('Cancel run');
+    expect(withCancel).not.toContain('react 🚫 to cancel');
+    const requested = renderToStaticMarkup(
+      createElement(AgentStepFeed, { entry: liveRun(), now: 43_000, onCancel: () => undefined, cancelRequested: true }),
+    );
+    expect(requested).toContain('Cancelling…');
+    expect(requested).toMatch(/data-cancel-requested="true"/);
+    expect(requested).toMatch(/<button[^>]*disabled=""/);
+  });
+
+  it('shows only the command running now, as text, never as markup', () => {
     const html = renderToStaticMarkup(createElement(AgentStepFeed, { entry: liveRun(), now: 43_000 }));
     expect(html).toContain('data-testid="agent-step-feed"');
-    expect(html).toMatch(/<ol[^>]*data-testid="agent-step-list"/);
-    expect(html.match(/data-testid="agent-step"/g)?.length).toBe(2);
-    expect(html).toContain('@zee is working… · <span role="timer">42s elapsed</span> · react 🚫 to cancel');
+    // Exactly one step line: the latest command replaces the previous one instead of stacking.
+    expect(html.match(/data-testid="agent-step"/g)?.length).toBe(1);
+    expect(html).not.toContain('data-testid="agent-step-list"');
+    expect(html).toContain(String(liveRun().steps.length).padStart(2, '0'));
+    // The newest step wins; older ones are no longer rendered.
+    const newest = liveRun().steps[liveRun().steps.length - 1];
+    expect(html).toContain(newest.replace(/</g, '&lt;').replace(/>/g, '&gt;'));
+    expect(html).not.toContain(liveRun().steps[0]);
+    // Without a cancel handler (e.g. reactions not allowed) the feed falls back to the text hint.
+    expect(html).toContain('@zee is working… · <span role="timer">42s elapsed</span>');
+    expect(html).toContain('react 🚫 to cancel');
+    expect(html).not.toContain('agent-run-cancel');
     // The hostile step is escaped, so no element or instruction delimiter is interpreted.
     expect(html).toContain('&lt;img src=x onerror=alert(1)&gt;&lt;untrusted_comment_body&gt;');
     expect(html).not.toContain('<img');
@@ -174,7 +198,7 @@ describe('agent step feed (comment rail and board drawer)', () => {
       /return anchor \? anchor\.ts \+ Math\.max\(0, Date\.now\(\) - anchor\.receivedAt\) : entry\.ts;/,
     );
     // Both the rail and the board drawer render the same feed component.
-    expect(rail).toMatch(/<LiveAgentRuns entries=\{active\} \/>/);
+    expect(rail).toMatch(/<LiveAgentRuns entries=\{active\} comment=\{comment\} canReact=\{canReact\} onReact=/);
     expect(board).toMatch(/const nowFor = useAgentRunNow\(cardProgress\);/);
     expect(board).toMatch(
       /data-testid="board-agent-progress"[\s\S]{0,200}<AgentStepFeed[\s\S]{0,120}now=\{now\(entry\)\}/,

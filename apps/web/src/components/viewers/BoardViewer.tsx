@@ -1640,7 +1640,6 @@ function CardDetailDrawer({
   draftsRef.current = { title: titleDraft, description: descriptionDraft, assignee: assigneeDraft };
   const dirtyTextRef = useRef(false);
   const deletedRef = useRef(false);
-  const textTimerRef = useRef<number | null>(null);
 
   // Sync external prop updates into buffered inputs only when the user isn't actively editing.
   useEffect(() => {
@@ -1651,66 +1650,71 @@ function CardDetailDrawer({
     setTitleError(null);
   }, [card.title, card.description, card.assignee]);
 
-  const flushTextDrafts = useCallback(() => {
-    if (textTimerRef.current !== null) {
-      window.clearTimeout(textTimerRef.current);
-      textTimerRef.current = null;
-    }
-    if (!editable || deletedRef.current || !dirtyTextRef.current) return;
+  // Text edits (title, assignee, description) are explicit: they live in drafts while the
+  // card is in Edit mode and are committed by Save (one artifact version), never per keystroke.
+  const saveTextDrafts = useCallback((): boolean => {
+    if (!editable || deletedRef.current || !dirtyTextRef.current) return false;
     const current = cardRef.current;
     const drafts = draftsRef.current;
     const trimmedTitle = drafts.title.trim();
-    const nextTitle = trimmedTitle || current.title;
     const nextDescription = drafts.description;
     const nextAssignee = drafts.assignee.trim() || null;
 
     if (!trimmedTitle) {
       setTitleError('Title cannot be empty.');
-    } else {
-      setTitleError(null);
+      return false;
     }
+    setTitleError(null);
 
     const changed =
-      nextTitle !== current.title ||
+      trimmedTitle !== current.title ||
       nextDescription !== (current.description ?? '') ||
       nextAssignee !== (current.assignee ?? null);
 
-    dirtyTextRef.current = !trimmedTitle;
+    dirtyTextRef.current = false;
+    setDirty(false);
     if (changed) {
       onUpdate({
         ...current,
-        title: nextTitle,
+        title: trimmedTitle,
         description: nextDescription,
         assignee: nextAssignee,
       });
     }
+    return true;
   }, [editable, onUpdate]);
 
-  const scheduleTextFlush = useCallback(() => {
+  const markTextDirty = useCallback(() => {
     dirtyTextRef.current = true;
-    if (textTimerRef.current !== null) window.clearTimeout(textTimerRef.current);
-    textTimerRef.current = window.setTimeout(() => {
-      textTimerRef.current = null;
-      flushTextDrafts();
-    }, 600);
-  }, [flushTextDrafts]);
+    setDirty(true);
+  }, []);
 
-  useEffect(() => {
-    return () => {
-      if (textTimerRef.current !== null) {
-        window.clearTimeout(textTimerRef.current);
-        textTimerRef.current = null;
-      }
-    };
+  const beginEdit = useCallback(() => {
+    if (!editable) return;
+    const current = cardRef.current;
+    setTitleDraft(current.title);
+    setDescriptionDraft(current.description ?? '');
+    setAssigneeDraft(current.assignee ?? '');
+    setTitleError(null);
+    dirtyTextRef.current = false;
+    setDirty(false);
+    setEditing(true);
+  }, [editable]);
+
+  const cancelEdit = useCallback(() => {
+    const current = cardRef.current;
+    setTitleDraft(current.title);
+    setDescriptionDraft(current.description ?? '');
+    setAssigneeDraft(current.assignee ?? '');
+    setTitleError(null);
+    dirtyTextRef.current = false;
+    setDirty(false);
+    setEditing(false);
   }, []);
 
   // Merge any pending local text drafts before committing non-text metadata edits.
   const commitWithDrafts = useCallback(
     (patch: Partial<BoardCard>) => {
-      if (textTimerRef.current !== null) {
-        window.clearTimeout(textTimerRef.current);
-        textTimerRef.current = null;
-      }
       const current = cardRef.current;
       const drafts = draftsRef.current;
       const trimmedTitle = drafts.title.trim();
@@ -1724,31 +1728,31 @@ function CardDetailDrawer({
       if (patch.assignee !== undefined) {
         setAssigneeDraft(patch.assignee ?? '');
       }
+      // Metadata edits commit immediately and carry any in-progress text drafts along in the
+      // same version, so nothing typed so far is lost.
       dirtyTextRef.current = !trimmedTitle;
+      setDirty(!trimmedTitle);
       onUpdate(merged);
     },
     [onUpdate],
   );
 
+  // Closing or switching cards with unsaved text commits it once rather than dropping it.
   const handleClose = useCallback(() => {
-    flushTextDrafts();
+    saveTextDrafts();
     onClose();
-  }, [flushTextDrafts, onClose]);
+  }, [saveTextDrafts, onClose]);
 
   const handleSelectCard = useCallback(
     (cardId: string) => {
-      flushTextDrafts();
+      saveTextDrafts();
       onSelectCard(cardId);
     },
-    [flushTextDrafts, onSelectCard],
+    [saveTextDrafts, onSelectCard],
   );
 
   const handleDelete = useCallback(() => {
     deletedRef.current = true;
-    if (textTimerRef.current !== null) {
-      window.clearTimeout(textTimerRef.current);
-      textTimerRef.current = null;
-    }
     onDelete();
   }, [onDelete]);
 
@@ -1851,7 +1855,7 @@ function CardDetailDrawer({
   };
 
   const sendCardToAgent = () => {
-    flushTextDrafts();
+    saveTextDrafts();
     const activeAssignee = draftsRef.current.assignee.trim() || card.assignee;
     const handle = isAgentAssignee(activeAssignee) ? activeAssignee!.trim() : '@agent';
     const activeTitle = draftsRef.current.title.trim() || card.title;
@@ -1941,7 +1945,9 @@ function CardDetailDrawer({
     commitWithDrafts({ type: nextType, parent_id: nextParentId });
   };
 
-  const [editingTitle, setEditingTitle] = useState(false);
+  const [editing, setEditing] = useState(false);
+  // True while title/assignee/description differ from the saved card.
+  const [dirty, setDirty] = useState(false);
   const drawerContentRef = useRef<HTMLDivElement | null>(null);
   const activeAssignee = assigneeDraft.trim() || card.assignee;
 
@@ -1966,7 +1972,7 @@ function CardDetailDrawer({
         >
           <div className="flex items-start justify-between gap-3 border-b border-[var(--color-line)] p-4">
             <div className="min-w-0 flex-1">
-              {editable && editingTitle ? (
+              {editable && editing ? (
                 <>
                   <Dialog.Title className="sr-only">{titleDraft.trim() || card.title || 'Card details'}</Dialog.Title>
                   <input
@@ -1983,23 +1989,16 @@ function CardDetailDrawer({
                       } else {
                         setTitleError(null);
                       }
-                      scheduleTextFlush();
+                      markTextDirty();
                     }}
                     onKeyDown={(e) => {
                       if (e.key === 'Enter') {
                         e.preventDefault();
-                        flushTextDrafts();
-                        if (titleDraft.trim().length > 0) setEditingTitle(false);
+                        if (saveTextDrafts()) setEditing(false);
                       } else if (e.key === 'Escape') {
                         e.stopPropagation();
-                        setTitleDraft(card.title);
-                        setTitleError(null);
-                        setEditingTitle(false);
+                        cancelEdit();
                       }
-                    }}
-                    onBlur={() => {
-                      flushTextDrafts();
-                      if (titleDraft.trim().length > 0) setEditingTitle(false);
                     }}
                     data-testid="board-card-title-input"
                     className="w-full border border-[var(--color-line-strong)] bg-[var(--color-surface)] px-2 py-1 text-base font-semibold"
@@ -2014,8 +2013,8 @@ function CardDetailDrawer({
                 <Dialog.Title asChild>
                   <button
                     type="button"
-                    onClick={() => setEditingTitle(true)}
-                    title="Click to edit title"
+                    onClick={beginEdit}
+                    title="Edit this card (title, assignee, description)"
                     data-testid="board-card-title-button"
                     className="block w-full truncate border border-transparent px-1 py-0.5 text-left text-base font-semibold text-[var(--color-ink)] hover:border-[var(--color-line-strong)] hover:bg-[var(--color-surface-weak)]"
                   >
@@ -2029,6 +2028,45 @@ function CardDetailDrawer({
                 {card.id}
               </Dialog.Description>
             </div>
+            {editable ? (
+              editing ? (
+                <div className="flex items-center gap-1" data-testid="board-card-edit-actions">
+                  {dirty ? (
+                    <span className="font-mono text-[11px] text-[var(--color-warning)]" data-testid="board-card-unsaved">
+                      Unsaved changes
+                    </span>
+                  ) : null}
+                  <button
+                    type="button"
+                    onClick={cancelEdit}
+                    data-testid="board-card-cancel"
+                    className="h-8 border border-[var(--color-line)] px-2 font-mono text-[11px] text-[var(--color-ink)] hover:bg-[var(--color-surface-hover)]"
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      if (saveTextDrafts()) setEditing(false);
+                    }}
+                    disabled={!dirty || titleDraft.trim().length === 0}
+                    data-testid="board-card-save"
+                    className="h-8 border border-[var(--color-ink)] bg-[var(--color-ink)] px-2 font-mono text-[11px] text-[var(--color-ink-inverted)] hover:bg-[var(--color-ink-soft)] disabled:cursor-default disabled:border-[var(--color-line)] disabled:bg-[var(--color-surface-weak)] disabled:text-[var(--color-muted)]"
+                  >
+                    Save
+                  </button>
+                </div>
+              ) : (
+                <button
+                  type="button"
+                  onClick={beginEdit}
+                  data-testid="board-card-edit"
+                  className="grid h-8 place-items-center border border-[var(--color-line)] px-2 font-mono text-[11px] text-[var(--color-ink)] hover:bg-[var(--color-surface-hover)]"
+                >
+                  Edit
+                </button>
+              )
+            ) : null}
             <button
               type="button"
               onClick={() => void copyCardLink()}
@@ -2156,13 +2194,12 @@ function CardDetailDrawer({
                   type="text"
                   list="curio-connected-agents"
                   maxLength={MAX_ASSIGNEE_LENGTH}
-                  disabled={!editable}
+                  disabled={!editable || !editing}
                   value={assigneeDraft}
                   onChange={(e) => {
                     setAssigneeDraft(e.target.value);
-                    scheduleTextFlush();
+                    markTextDirty();
                   }}
-                  onBlur={flushTextDrafts}
                   placeholder="@pi-sec or teammate@company.com"
                   className="mt-1 w-full border border-[var(--color-line-strong)] bg-[var(--color-surface)] px-2 py-1.5 font-mono text-xs disabled:opacity-70"
                 />
@@ -2196,16 +2233,16 @@ function CardDetailDrawer({
               <label htmlFor="board-card-description" className="block text-xs font-medium text-[var(--color-muted)]">
                 Description
               </label>
-              {editable ? (
+              {editable && editing ? (
                 <textarea
                   id="board-card-description"
+                  data-testid="board-card-description"
                   maxLength={MAX_DESCRIPTION_LENGTH}
                   value={descriptionDraft}
                   onChange={(e) => {
                     setDescriptionDraft(e.target.value);
-                    scheduleTextFlush();
+                    markTextDirty();
                   }}
-                  onBlur={flushTextDrafts}
                   rows={4}
                   placeholder="Describe the task, acceptance criteria, or links…"
                   className="mt-1 w-full border border-[var(--color-line-strong)] bg-[var(--color-surface)] px-2.5 py-2 text-xs"
@@ -2213,6 +2250,7 @@ function CardDetailDrawer({
               ) : (
                 <p
                   id="board-card-description"
+                  data-testid="board-card-description"
                   className="mt-1 whitespace-pre-wrap border border-[var(--color-line)] bg-[var(--color-surface-weak)] p-3 text-xs text-[var(--color-ink-soft)]"
                 >
                   {card.description || 'No description.'}
@@ -2325,7 +2363,7 @@ function CardDetailDrawer({
                     onSubmit={(e) => {
                       e.preventDefault();
                       if (atCardLimit || !newChildTitle.trim()) return;
-                      flushTextDrafts();
+                      saveTextDrafts();
                       onAddChild(newChildTitle, activeAssignee ?? undefined);
                       setNewChildTitle('');
                     }}
@@ -2367,7 +2405,7 @@ function CardDetailDrawer({
                       className="inline-flex items-center gap-1 border border-[var(--color-line-strong)] bg-[var(--color-surface-weak)] px-2 py-0.5 font-mono text-xs"
                     >
                       {link.to ? (
-                        <Link to={link.to} onClick={flushTextDrafts} className="inline-flex items-center gap-1 underline">
+                        <Link to={link.to} onClick={saveTextDrafts} className="inline-flex items-center gap-1 underline">
                           {link.label}
                           <ExternalLink className="h-3 w-3" aria-hidden="true" />
                         </Link>
