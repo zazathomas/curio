@@ -17,41 +17,12 @@ import { fileURLToPath } from 'node:url';
 import type { AppConfig } from '../config.js';
 import type { ArtifactVersion } from '../db/types.js';
 import type { Capability } from '@curio/shared';
-import { MIME } from '@curio/shared';
+import { MIME, VENDOR_IMPORT_MAP } from '@curio/shared';
 import type { PolicyValues } from './policy.js';
 import { cdnSources } from '../middleware/security.js';
 
-export const VENDOR_IMPORT_MAP: Record<string, string> = {
-  // All React specifiers resolve to one module so hooks/refs/portals share one instance.
-  react: '/vendor/react-stack.js',
-  'react-dom': '/vendor/react-stack.js',
-  'react-dom/client': '/vendor/react-stack.js',
-  'react/jsx-runtime': '/vendor/react-stack.js',
-  'react/jsx-dev-runtime': '/vendor/react-stack.js',
-  'lucide-react': '/vendor/lucide-react.js',
-  recharts: '/vendor/recharts.js',
-  'chart.js': '/vendor/chart.js.js',
-  d3: '/vendor/d3.js',
-  mermaid: '/vendor/mermaid.js',
-  katex: '/vendor/katex.js',
-  'highlight.js': '/vendor/highlight.js.js',
-  'highlight.js/lib/common': '/vendor/highlight.js.js',
-  '@curio/ui': '/vendor/curio-ui.js',
-  '@tanstack/react-table': '/vendor/tanstack-react-table.js',
-  marked: '/vendor/marked.js',
-  dompurify: '/vendor/dompurify.js',
-  '@xyflow/react': '/vendor/xyflow-react.js',
-  reactflow: '/vendor/xyflow-react.js',
-  '@xyflow/react/dist/style.css': '/vendor/noop-css.js',
-  'reactflow/dist/style.css': '/vendor/noop-css.js',
-  clsx: '/vendor/clsx.js',
-  'tailwind-merge': '/vendor/tailwind-merge.js',
-  'date-fns': '/vendor/date-fns.js',
-  papaparse: '/vendor/papaparse.js',
-  'motion/react': '/vendor/motion-react.js',
-  motion: '/vendor/motion-react.js',
-  'framer-motion': '/vendor/motion-react.js',
-};
+// Single source of truth (packages/shared): the standalone HTML export embeds the same map.
+export { VENDOR_IMPORT_MAP };
 
 export const RENDER_TOKEN_TTL_MS = 10 * 60 * 1000;
 
@@ -271,6 +242,138 @@ export function buildCurioBootstrap(capabilities: Capability[]): string {
   };`
     : '';
   const caps = JSON.stringify(capabilities);
+  // EX-2: static DOM snapshot for the JS-free export worker. The parent asks over the port;
+  // the frame answers with its script-stripped markup, active styles and measured size.
+  const snapshotApi = `  function snapshotStyles() {
+    var css = [];
+    var sheets = document.styleSheets;
+    for (var i = 0; i < sheets.length; i += 1) {
+      var sheet = sheets[i];
+      var owner = sheet && sheet.ownerNode;
+      var isInlineStyle = owner && owner.tagName === "STYLE";
+      var rules = null;
+      try { rules = sheet.cssRules; } catch (err) { rules = null; }
+      if (rules && rules.length > 0) {
+        for (var j = 0; j < rules.length; j += 1) {
+          try { css.push(rules[j].cssText); } catch (err) { /* unreadable rule */ }
+        }
+        continue;
+      }
+      // Cross-origin or empty sheets: fall back to the literal text of inline <style> elements.
+      if (isInlineStyle && owner.textContent) css.push(owner.textContent);
+    }
+    return css.join("\\n");
+  }
+  function copyAttributes(source, target, skip) {
+    for (var i = 0; i < source.attributes.length; i += 1) {
+      var attribute = source.attributes[i];
+      if (skip.test(attribute.name)) continue;
+      target.setAttribute(attribute.name, attribute.value);
+    }
+  }
+  function snapshotClone() {
+    var live = document.documentElement;
+    var clone = live.cloneNode(true);
+    // Canvases hold pixels, not markup: freeze each one as a PNG of the same size and class.
+    var liveCanvases = live.querySelectorAll("canvas");
+    var cloneCanvases = clone.querySelectorAll("canvas");
+    for (var i = 0; i < cloneCanvases.length; i += 1) {
+      var liveCanvas = liveCanvases[i];
+      var cloneCanvas = cloneCanvases[i];
+      if (!liveCanvas || !cloneCanvas || !cloneCanvas.parentNode) continue;
+      var image = document.createElement("img");
+      var width = liveCanvas.width || 0;
+      var height = liveCanvas.height || 0;
+      try {
+        if (width > 0 && height > 0) image.setAttribute("src", liveCanvas.toDataURL("image/png"));
+      } catch (err) { /* tainted canvas: keep a sized placeholder */ }
+      image.setAttribute("width", String(width));
+      image.setAttribute("height", String(height));
+      copyAttributes(liveCanvas, image, /^(width|height)$/i);
+      cloneCanvas.parentNode.replaceChild(image, cloneCanvas);
+    }
+    // Form state lives in properties, not attributes: mirror the live values onto the clone.
+    var liveFields = live.querySelectorAll("input, textarea, select");
+    var cloneFields = clone.querySelectorAll("input, textarea, select");
+    for (var f = 0; f < cloneFields.length; f += 1) {
+      var liveField = liveFields[f];
+      var cloneField = cloneFields[f];
+      if (!liveField || !cloneField) continue;
+      var tag = liveField.tagName.toLowerCase();
+      if (tag === "input") {
+        var type = (liveField.getAttribute("type") || "text").toLowerCase();
+        if (type === "checkbox" || type === "radio") {
+          if (liveField.checked) cloneField.setAttribute("checked", "");
+          else cloneField.removeAttribute("checked");
+        } else if (type !== "file") {
+          cloneField.setAttribute("value", liveField.value);
+        }
+      } else if (tag === "textarea") {
+        cloneField.textContent = liveField.value;
+      } else if (cloneField.options) {
+        for (var o = 0; o < cloneField.options.length && o < liveField.options.length; o += 1) {
+          if (liveField.options[o].selected) cloneField.options[o].setAttribute("selected", "");
+          else cloneField.options[o].removeAttribute("selected");
+        }
+      }
+    }
+    // Nothing executable or network-bound survives into a static snapshot.
+    var removable = clone.querySelectorAll("script, noscript, iframe, object, embed");
+    for (var r = removable.length - 1; r >= 0; r -= 1) {
+      if (removable[r].parentNode) removable[r].parentNode.removeChild(removable[r]);
+    }
+    var links = clone.querySelectorAll("link");
+    for (var l = links.length - 1; l >= 0; l -= 1) {
+      var rel = (links[l].getAttribute("rel") || "").toLowerCase();
+      if (rel === "modulepreload" || rel === "stylesheet") {
+        if (links[l].parentNode) links[l].parentNode.removeChild(links[l]);
+      }
+    }
+    var all = [clone].concat(Array.prototype.slice.call(clone.querySelectorAll("*")));
+    for (var a = 0; a < all.length; a += 1) {
+      var attributes = all[a].attributes;
+      for (var n = attributes.length - 1; n >= 0; n -= 1) {
+        if (/^on/i.test(attributes[n].name)) all[a].removeAttribute(attributes[n].name);
+      }
+    }
+    return clone;
+  }
+  function buildSnapshot() {
+    var clone = snapshotClone();
+    var head = clone.querySelector("head");
+    if (!head) {
+      head = document.createElement("head");
+      clone.insertBefore(head, clone.firstChild);
+    }
+    var style = document.createElement("style");
+    style.setAttribute("data-curio-snapshot-styles", "");
+    style.textContent = snapshotStyles();
+    head.appendChild(style);
+    var body = document.body;
+    return {
+      html: "<!doctype html>" + clone.outerHTML,
+      width: Math.max(document.documentElement.scrollWidth, window.innerWidth),
+      height: Math.max(document.documentElement.scrollHeight, body ? body.scrollHeight : 0, window.innerHeight)
+    };
+  }
+  function captureSnapshot(requestId) {
+    var reply = function (result) {
+      try { port.postMessage(result); } catch (err) { /* bridge unavailable */ }
+    };
+    var fontsReady = document.fonts && document.fonts.ready ? document.fonts.ready : null;
+    var timeout = new Promise(function (resolve) { setTimeout(resolve, 500); });
+    var settled = fontsReady ? Promise.race([fontsReady, timeout]) : timeout;
+    settled.then(function () {
+      try {
+        var snapshot = buildSnapshot();
+        reply({ type: "curio:snapshot-result", request_id: requestId, ok: true, html: snapshot.html, width: snapshot.width, height: snapshot.height });
+      } catch (err) {
+        reply({ type: "curio:snapshot-result", request_id: requestId, ok: false, error: String(err && err.message ? err.message : err) });
+      }
+    }, function () {
+      reply({ type: "curio:snapshot-result", request_id: requestId, ok: false, error: "Snapshot capture failed." });
+    });
+  }`;
   // Only grant what policy allows: no `downloads` capability, no `window.curio.download`
   // in the document at all (the parent bridge enforces the same list independently).
   const downloadApi = capabilities.includes('downloads')
@@ -335,6 +438,10 @@ export function buildCurioBootstrap(capabilities: Capability[]): string {
           try { listener(detail); } catch (err) { /* listener threw */ }
         });
         window.dispatchEvent(new CustomEvent("curio:storage:updated", { detail: detail }));
+        return;
+      }
+      if (payload.type === "curio:capture-snapshot" && typeof payload.request_id === "string") {
+        captureSnapshot(payload.request_id);
         return;
       }
       if (!payload.request_id) return;
@@ -411,6 +518,7 @@ export function buildCurioBootstrap(capabilities: Capability[]): string {
       }
     } catch (err) { /* selection range failed */ }
   }
+${snapshotApi}
   var selTimer = null;
   var lastQuote = "";
   document.addEventListener("selectionchange", function () {

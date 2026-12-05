@@ -26,6 +26,10 @@ import {
   MAX_GRANT_EXPIRY_HOURS,
   mcpSetGovernanceSchema,
   mcpUpdateArtifactSchema,
+  PDF_LAYOUTS,
+  PDF_MEDIA_MODES,
+  PDF_ORIENTATIONS,
+  PDF_PAGE_SIZES,
   PHASE1_TOOLS,
   PHASE4_TOOLS,
   SCOPE,
@@ -33,6 +37,7 @@ import {
   TOOL_ANNOTATIONS,
   TOOL_SCOPES,
   hasScope,
+  pdfExportOptionsSchema,
   type CurioTool,
   type Scope,
   type ToolAnnotations,
@@ -644,14 +649,25 @@ const TOOL_SCHEMAS: Partial<Record<McpToolName, { description: string; inputSche
   },
   curio_export: {
     description:
-      'Export an artifact version to a file: pdf, docx, pptx, xlsx (formula-injection safe), png, zip, or raw. PNG rasterizes documents at a 1280x800 viewport and SVG at its native size (capped at 1600 px wide, never enlarged). Runs in the sandboxed no-network export worker; every export is audited.',
+      'Export an artifact version to a file: pdf, docx, pptx, xlsx (formula-injection safe), png, zip, raw, or html (a self-contained offline HTML page with vendored libraries and clean uploaded assets inlined). PNG rasterizes documents at a 1280x800 viewport and SVG at its native size (capped at 1600 px wide, never enlarged). Runs in the sandboxed no-network export worker; every export is audited. Headless pdf/png is not available for React artifacts because the worker runs with JavaScript disabled: use format "html" or export from the web viewer. Optional pdf options set layout (auto, continuous, paginated), page_size (A4 or Letter), orientation (portrait or landscape) and media (auto, screen, print).',
     inputSchema: {
       type: 'object',
       required: ['artifact', 'format'],
       properties: {
         artifact: ARTIFACT_PROP,
-        format: { type: 'string', enum: ['pdf', 'docx', 'pptx', 'xlsx', 'png', 'zip', 'raw'] },
+        format: { type: 'string', enum: ['pdf', 'docx', 'pptx', 'xlsx', 'png', 'zip', 'html', 'raw'] },
         version: { type: 'integer', description: 'Version to export (defaults to the current version).' },
+        pdf: {
+          type: 'object',
+          additionalProperties: false,
+          description: 'PDF layout options; ignored for other formats.',
+          properties: {
+            layout: { type: 'string', enum: [...PDF_LAYOUTS] },
+            page_size: { type: 'string', enum: [...PDF_PAGE_SIZES] },
+            orientation: { type: 'string', enum: [...PDF_ORIENTATIONS] },
+            media: { type: 'string', enum: [...PDF_MEDIA_MODES] },
+          },
+        },
       },
     },
   },
@@ -1352,14 +1368,16 @@ function buildServer(deps: McpDeps, actor: Actor): BuiltServer {
           const input = z
             .object({
               artifact: z.string(),
-              format: z.enum(['pdf', 'docx', 'pptx', 'xlsx', 'png', 'zip', 'raw']),
+              format: z.enum(['pdf', 'docx', 'pptx', 'xlsx', 'png', 'zip', 'html', 'raw']),
               version: z.number().int().positive().optional(),
+              pdf: pdfExportOptionsSchema.optional(),
             })
             .parse(args);
           const slug = slugFrom(input.artifact);
           const result = await deps.exports.exportArtifact(current, slug, {
             format: input.format,
             ...(input.version === undefined ? {} : { version: input.version }),
+            ...(input.pdf === undefined ? {} : { pdf: input.pdf }),
           });
           if (result.body.byteLength > 8 * 1024 * 1024) {
             return failure(

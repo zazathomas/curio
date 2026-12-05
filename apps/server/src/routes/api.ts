@@ -930,6 +930,8 @@ export function apiRoutes(deps: ApiDeps): Hono<AppEnv> {
     const result = await deps.exports.exportArtifact(actor, c.req.param('slug'), {
       format: body.format,
       ...(body.version === undefined ? {} : { version: body.version }),
+      ...(body.pdf === undefined ? {} : { pdf: body.pdf }),
+      ...(body.rendered_html === undefined ? {} : { renderedHtml: body.rendered_html }),
     });
     return c.body(new Uint8Array(result.body), 200, {
       'Content-Type': result.contentType,
