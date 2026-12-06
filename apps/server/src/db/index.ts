@@ -9,7 +9,7 @@
 import { readdir, readFile } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
 import path from 'node:path';
-import type { SQL } from 'drizzle-orm';
+import { sql, type SQL } from 'drizzle-orm';
 import { PgDialect } from 'drizzle-orm/pg-core';
 import { SQLiteSyncDialect } from 'drizzle-orm/sqlite-core';
 import Database from 'better-sqlite3';
@@ -288,9 +288,35 @@ export async function createDatabase(options: DatabaseOptions): Promise<Db> {
 
 const migrationsDir = fileURLToPath(new URL('./migrations', import.meta.url));
 
+/** Single-line `ALTER TABLE t ADD COLUMN c ...;`: the one statement form that is not idempotent. */
+const ADD_COLUMN_PATTERN = /^[ \t]*ALTER\s+TABLE\s+"?(\w+)"?\s+ADD\s+COLUMN\s+"?(\w+)"?[^;\n]*;/gim;
+
 /**
- * Apply pending SQL migrations for the active dialect. Migrations are idempotent
- * (`CREATE TABLE IF NOT EXISTS`) and recorded by filename.
+ * SQLite has no `ADD COLUMN IF NOT EXISTS`, so a database left between a file's DDL and its
+ * `_migrations` row would otherwise fail every restart with `duplicate column name`. Comment
+ * out the `ADD COLUMN` statements whose column is already present.
+ */
+async function withoutExistingColumns(db: Db, text: string): Promise<string> {
+  const referenced = new Set<string>();
+  for (const match of text.matchAll(ADD_COLUMN_PATTERN)) referenced.add(match[1] ?? '');
+  const present = new Map<string, Set<string>>();
+  for (const table of referenced) {
+    const rows = await db.all<{ name: string }>(sql`SELECT name FROM pragma_table_info(${table})`);
+    present.set(table, new Set(rows.map((row) => String(row.name).toLowerCase())));
+  }
+  return text.replace(ADD_COLUMN_PATTERN, (statement: string, table: string, column: string) =>
+    present.get(table)?.has(column.toLowerCase())
+      ? `-- skipped: ${table}.${column} already exists`
+      : statement,
+  );
+}
+
+/**
+ * Apply pending SQL migrations for the active dialect. Each file is applied together with
+ * its `_migrations` row in one transaction, so a crash mid-file can never leave the schema
+ * and the bookkeeping out of step. Files are otherwise idempotent; on SQLite, `ADD COLUMN`
+ * statements whose column already exists are skipped so a database interrupted by the
+ * older runner still starts.
  */
 export async function runMigrations(db: Db): Promise<void> {
   const dialectDir = db.dialect === 'sqlite' ? 'sqlite' : 'pg';
@@ -300,16 +326,16 @@ export async function runMigrations(db: Db): Promise<void> {
   await db.exec(
     'CREATE TABLE IF NOT EXISTS _migrations (name TEXT PRIMARY KEY, applied_at BIGINT NOT NULL)',
   );
-  const applied = await db.all<{ name: string }>(
-    (await import('drizzle-orm')).sql`SELECT name FROM _migrations`,
-  );
+  const applied = await db.all<{ name: string }>(sql`SELECT name FROM _migrations`);
   const done = new Set(applied.map((row) => row.name));
-  const { sql } = await import('drizzle-orm');
 
   for (const file of files) {
     if (done.has(file)) continue;
-    const text = await readFile(path.join(dir, file), 'utf8');
-    await db.exec(text);
-    await db.run(sql`INSERT INTO _migrations (name, applied_at) VALUES (${file}, ${Date.now()})`);
+    const raw = await readFile(path.join(dir, file), 'utf8');
+    const text = db.dialect === 'sqlite' ? await withoutExistingColumns(db, raw) : raw;
+    await db.transaction(async (tx) => {
+      await tx.exec(text);
+      await tx.run(sql`INSERT INTO _migrations (name, applied_at) VALUES (${file}, ${Date.now()})`);
+    });
   }
 }

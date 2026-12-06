@@ -408,86 +408,104 @@ export class CommentService {
    * `agentRuns` may be supplied by `list()`, which already fetched every run for the page in
    * one query; callers that pass none (single-comment paths) get one query of their own.
    */
-  private async view(
-    comment: Comment,
-    viewerId: string | null = null,
-    agentRuns?: AgentRun[] | undefined,
-  ): Promise<CommentView> {
-    const author = await this.deps.repo.findUserById(comment.authorId);
-    const email = author?.email ?? null;
-    const [reactions, mentions, commentAgentRuns] = await Promise.all([
-      this.deps.repo.listReactions([comment.id]),
-      this.deps.repo.listMentions(comment.id),
-      agentRuns ?? this.deps.repo.listAgentRuns([comment.id]),
+  /** Single-comment view (add/edit/react paths); shares the batched hydration of `list`. */
+  private async view(comment: Comment, viewerId: string | null = null): Promise<CommentView> {
+    const [first] = await this.views([comment], viewerId);
+    return first!;
+  }
+
+  /**
+   * Hydrate a page of comments with one query per related table (authors, reactions,
+   * mentions + their group names, agent runs) instead of one round trip per comment.
+   */
+  private async views(comments: Comment[], viewerId: string | null): Promise<CommentView[]> {
+    if (comments.length === 0) return [];
+    const commentIds = comments.map((comment) => comment.id);
+    const [authors, reactions, mentions, agentRuns] = await Promise.all([
+      this.deps.repo.findUsersByIds([...new Set(comments.map((comment) => comment.authorId))]),
+      this.deps.repo.listReactions(commentIds),
+      this.deps.repo.listMentionsForComments(commentIds),
+      this.deps.repo.listAgentRuns(commentIds),
     ]);
-    return {
-      id: comment.id,
-      author_email: email,
-      author_label: email ? (comment.authorVia === 'agent' ? `agent via ${email}` : email) : comment.authorVia,
-      author_via: comment.authorVia,
-      agent_name: comment.agentName,
-      body: comment.body,
-      parent_id: comment.parentId,
-      version: comment.version,
-      sent_to_agent: comment.sentToAgent,
-      created_at: comment.createdAt,
-      resolved_at: comment.resolvedAt,
-      anchor_kind: comment.anchorKind,
-      anchor: parseAnchor(comment.anchorJson),
-      reactions: aggregateReactions(reactions, viewerId),
-      mentions: await this.mentionViews(comment.artifactId, mentions),
-      agent_runs: commentAgentRuns.map(toAgentRunView),
-    };
-  }
-
-  /** Group mentions store group ids; surface the human name. */
-  private async mentionViews(
-    artifactId: string,
-    mentions: { principalKind: 'email' | 'group'; principal: string }[],
-  ): Promise<MentionView[]> {
-    void artifactId;
-    const views: MentionView[] = [];
-    for (const mention of mentions) {
-      if (mention.principalKind === 'group') {
-        const group = await this.deps.repo.findGroupById(mention.principal);
-        views.push({ principal_kind: 'group', principal: group?.name ?? mention.principal });
-      } else {
-        views.push({ principal_kind: 'email', principal: mention.principal });
-      }
+    // Group mentions store group ids; surface the human name.
+    const groupIds = [...new Set(mentions.flatMap((m) => (m.principalKind === 'group' ? [m.principal] : [])))];
+    const groupNames = new Map(
+      (await this.deps.repo.findGroupsByIds(groupIds)).map((group) => [group.id, group.name]),
+    );
+    const authorEmails = new Map(authors.map((user) => [user.id, user.email]));
+    const reactionsByComment = new Map<string, typeof reactions>();
+    for (const reaction of reactions) {
+      const bucket = reactionsByComment.get(reaction.commentId);
+      if (bucket) bucket.push(reaction);
+      else reactionsByComment.set(reaction.commentId, [reaction]);
     }
-    return views;
+    const mentionsByComment = new Map<string, MentionView[]>();
+    for (const mention of mentions) {
+      const view: MentionView =
+        mention.principalKind === 'group'
+          ? { principal_kind: 'group', principal: groupNames.get(mention.principal) ?? mention.principal }
+          : { principal_kind: 'email', principal: mention.principal };
+      const bucket = mentionsByComment.get(mention.commentId);
+      if (bucket) bucket.push(view);
+      else mentionsByComment.set(mention.commentId, [view]);
+    }
+    const runsByComment = new Map<string, AgentRun[]>();
+    for (const run of agentRuns) {
+      const bucket = runsByComment.get(run.commentId);
+      if (bucket) bucket.push(run);
+      else runsByComment.set(run.commentId, [run]);
+    }
+    return comments.map((comment) => {
+      const email = authorEmails.get(comment.authorId) ?? null;
+      return {
+        id: comment.id,
+        author_email: email,
+        author_label: email ? (comment.authorVia === 'agent' ? `agent via ${email}` : email) : comment.authorVia,
+        author_via: comment.authorVia,
+        agent_name: comment.agentName,
+        body: comment.body,
+        parent_id: comment.parentId,
+        version: comment.version,
+        sent_to_agent: comment.sentToAgent,
+        created_at: comment.createdAt,
+        resolved_at: comment.resolvedAt,
+        anchor_kind: comment.anchorKind,
+        anchor: parseAnchor(comment.anchorJson),
+        reactions: aggregateReactions(reactionsByComment.get(comment.id) ?? [], viewerId),
+        mentions: mentionsByComment.get(comment.id) ?? [],
+        agent_runs: (runsByComment.get(comment.id) ?? []).map(toAgentRunView),
+      };
+    });
   }
 
+  /** First page (or the page at `options.cursor`) of an artifact's comments. */
   async list(
     actor: Actor,
     slug: string,
-    options: { includeResolved?: boolean } = {},
+    options: { includeResolved?: boolean; limit?: number | undefined; cursor?: string | undefined } = {},
   ): Promise<CommentView[]> {
+    return (await this.listPage(actor, slug, options)).comments;
+  }
+
+  /**
+   * Bounded, cursor-paginated comment listing: at most `limit` rows (default 500, max 2000)
+   * and the cursor of the following page. Public-link artifacts never expose comments (CO-3).
+   */
+  async listPage(
+    actor: Actor,
+    slug: string,
+    options: { includeResolved?: boolean; limit?: number | undefined; cursor?: string | undefined } = {},
+  ): Promise<{ comments: CommentView[]; next_cursor: string | null }> {
     const policy = await this.deps.policy.get();
     const access = await resolveAccess(this.deps.repo, actor, slug, { policy });
     if (access.artifact.public) throw accessDenied();
     assertCan(access, 'read_comments', policy);
-    const comments = await this.deps.repo.listComments(access.artifact.id);
-    const visible = options.includeResolved === false ? comments.filter((c) => c.resolvedAt === null) : comments;
-    const reactions = await this.deps.repo.listReactions(visible.map((comment) => comment.id));
-    // One batched query for the whole page; `view()` must not re-query runs per comment (N+1).
-    const agentRuns = await this.deps.repo.listAgentRuns(visible.map((comment) => comment.id));
-    const agentRunsByComment = new Map<string, AgentRun[]>();
-    for (const run of agentRuns) {
-      const bucket = agentRunsByComment.get(run.commentId);
-      if (bucket) bucket.push(run);
-      else agentRunsByComment.set(run.commentId, [run]);
-    }
-    return Promise.all(
-      visible.map(async (comment) => {
-        const view = await this.view(comment, actor.userId, agentRunsByComment.get(comment.id) ?? []);
-        view.reactions = aggregateReactions(
-          reactions.filter((reaction) => reaction.commentId === comment.id),
-          actor.userId,
-        );
-        return view;
-      }),
-    );
+    const page = await this.deps.repo.listCommentsPage(access.artifact.id, {
+      includeResolved: options.includeResolved !== false,
+      limit: options.limit,
+      cursor: options.cursor,
+    });
+    return { comments: await this.views(page.items, actor.userId), next_cursor: page.nextCursor };
   }
 
   private resolveSecretScanMode(policy: PolicyValues): SecretScanMode {
@@ -709,34 +727,33 @@ export class CommentService {
   ): Promise<Set<string>> {
     const targets = await mentionTargets(this.deps.repo, artifact, now);
     const emails = new Set<string>(targets.emails);
-
-    const addGroupMembers = async (groupId: string): Promise<void> => {
-      for (const member of await this.deps.repo.listGroupMembers(groupId)) {
-        const user = await this.deps.repo.findUserById(member.userId);
-        if (user) {
-          for (const email of await this.deps.repo.allEmailsForUser(user.id)) {
-            emails.add(email.toLowerCase());
-          }
-        }
-      }
-    };
-
-    for (const group of targets.groups.values()) {
-      await addGroupMembers(group.id);
-    }
+    const groupIds = new Set([...targets.groups.values()].map((group) => group.id));
 
     if (artifact.folderId) {
       for (const grant of await this.deps.repo.listFolderGrants(artifact.folderId)) {
         if (grant.status !== 'active') continue;
         if (grant.expiresAt !== null && grant.expiresAt <= now) continue;
-        if (grant.principalKind === 'group') {
-          await addGroupMembers(grant.principal);
-        } else {
-          emails.add(grant.principal.toLowerCase());
-        }
+        if (grant.principalKind === 'group') groupIds.add(grant.principal);
+        else emails.add(grant.principal.toLowerCase());
       }
     }
 
+    for (const email of await this.groupMemberEmails([...groupIds])) emails.add(email);
+    return emails;
+  }
+
+  /** Every address (primary + verified aliases, lowercased) of every member of `groupIds`. */
+  private async groupMemberEmails(groupIds: string[]): Promise<Set<string>> {
+    const userIds = [
+      ...new Set((await this.deps.repo.listGroupMembersForGroups(groupIds)).map((member) => member.userId)),
+    ];
+    const [users, aliases] = await Promise.all([
+      this.deps.repo.findUsersByIds(userIds),
+      this.deps.repo.listAliasesForUsers(userIds),
+    ]);
+    const emails = new Set<string>();
+    for (const user of users) emails.add(user.email.toLowerCase());
+    for (const alias of aliases) emails.add(alias.email.toLowerCase());
     return emails;
   }
 
@@ -793,12 +810,10 @@ export class CommentService {
       addResolved({ principalKind: mention.principalKind, principal: mention.principal });
     }
 
-    const matchedGroupNames = new Set<string>();
-    for (const m of resolved) {
-      if (m.principalKind !== 'group') continue;
-      const group = await this.deps.repo.findGroupById(m.principal);
-      if (group) matchedGroupNames.add(group.name.toLowerCase());
-    }
+    const groupIds = [...new Set(resolved.flatMap((m) => (m.principalKind === 'group' ? [m.principal] : [])))];
+    const matchedGroupNames = new Set(
+      (await this.deps.repo.findGroupsByIds(groupIds)).map((group) => group.name.toLowerCase()),
+    );
 
     const handles = extractHandleMentions(body);
     const emailTokens = extractMentions(body).filter((token) => token.kind === 'email');
@@ -894,17 +909,18 @@ export class CommentService {
   ): Promise<void> {
     const email = this.deps.email;
     if (!email || mentions.length === 0) return;
-    const recipients = new Map<string, User>();
-    for (const mention of mentions) {
-      if (mention.principalKind === 'group') {
-        for (const member of await this.deps.repo.listGroupMembers(mention.principal)) {
-          const user = await this.deps.repo.findUserById(member.userId);
-          if (user) recipients.set(user.id, user);
-        }
-      } else if (mention.principal.includes('@')) {
-        const user = await this.deps.repo.findUserByAnyEmail(mention.principal);
-        if (user) recipients.set(user.id, user);
-      }
+    // One query per mention kind (group rosters, email grantees), then one for the rosters' users.
+    const [members, mentionedByEmail] = await Promise.all([
+      this.deps.repo.listGroupMembersForGroups(
+        mentions.flatMap((m) => (m.principalKind === 'group' ? [m.principal] : [])),
+      ),
+      this.deps.repo.findUsersByAnyEmails(
+        mentions.flatMap((m) => (m.principalKind === 'email' && m.principal.includes('@') ? [m.principal] : [])),
+      ),
+    ]);
+    const recipients = new Map<string, User>(mentionedByEmail.map((user) => [user.id, user]));
+    for (const user of await this.deps.repo.findUsersByIds(members.map((member) => member.userId))) {
+      recipients.set(user.id, user);
     }
     const baseUrl = this.deps.baseUrl ?? '';
     const artifactUrl = `${baseUrl}/a/${artifact.slug}`;

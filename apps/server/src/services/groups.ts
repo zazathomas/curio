@@ -70,21 +70,29 @@ export class GroupService {
 
   async list(): Promise<GroupView[]> {
     const groups = await this.deps.repo.listGroups();
-    return Promise.all(
-      groups.map(async (group) => view(group, (await this.deps.repo.listGroupMembers(group.id)).length)),
-    );
+    // One members query for every group, counted per group id.
+    const memberCounts = new Map<string, number>();
+    for (const member of await this.deps.repo.listGroupMembersForGroups(groups.map((group) => group.id))) {
+      memberCounts.set(member.groupId, (memberCounts.get(member.groupId) ?? 0) + 1);
+    }
+    return groups.map((group) => view(group, memberCounts.get(group.id) ?? 0));
   }
 
   async get(id: string): Promise<{ group: GroupView; members: GroupMemberView[] }> {
     const group = await this.deps.repo.findGroupById(id);
     if (!group) throw notFound('Group not found.');
-    const members = await this.deps.repo.listGroupMembers(group.id);
-    const emails: GroupMemberView[] = [];
-    for (const member of members) {
-      const user = await this.deps.repo.findUserById(member.userId);
-      emails.push({ user_id: member.userId, email: user?.email ?? '(deleted user)', added_at: member.addedAt });
-    }
-    return { group: view(group, members.length), members: emails };
+    const members = await this.deps.repo.listGroupMembers(id);
+    const usersById = new Map(
+      (await this.deps.repo.findUsersByIds(members.map((member) => member.userId))).map((user) => [user.id, user]),
+    );
+    return {
+      group: view(group, members.length),
+      members: members.map((member) => ({
+        user_id: member.userId,
+        email: usersById.get(member.userId)?.email ?? '(deleted user)',
+        added_at: member.addedAt,
+      })),
+    };
   }
 
   async create(
@@ -140,7 +148,7 @@ export class GroupService {
     const user = target.userId
       ? await this.deps.repo.findUserById(target.userId)
       : target.email
-        ? await this.deps.repo.findUserByAnyEmail(target.email.trim().toLowerCase())
+        ? await this.deps.repo.findUserByAnyEmail(target.email)
         : undefined;
     if (!user) throw notFound('User not found.');
     await this.deps.repo.addGroupMember({ groupId, userId: user.id, addedAt: Date.now() });
@@ -155,6 +163,7 @@ export class GroupService {
   async removeMember(actor: Actor, groupId: string, target: { userId?: string; email?: string }): Promise<{ removed: boolean; revoked_streams: number }> {
     const group = await this.deps.repo.findGroupById(groupId);
     if (!group) throw notFound('Group not found.');
+    // Same address normalization as addMember, so `Dana@Example.com` removes `dana@example.com`.
     const user = target.userId
       ? await this.deps.repo.findUserById(target.userId)
       : target.email
@@ -180,6 +189,9 @@ export class GroupService {
   async revokeGroupAccess(groupId: string, userIds: string[]): Promise<number> {
     if (userIds.length === 0) return 0;
     const now = Date.now();
+    const usersById = new Map(
+      (await this.deps.repo.findUsersByIds(userIds)).map((user) => [user.id, user]),
+    );
     const artifactIds = new Set<string>();
     for (const grant of await this.deps.repo.listActiveGroupGrants(groupId, now)) {
       artifactIds.add(grant.artifactId);
@@ -209,9 +221,7 @@ export class GroupService {
     for (const artifactId of artifactIds) {
       const artifact = await this.deps.repo.findArtifactById(artifactId);
       if (!artifact) continue;
-      for (const userId of userIds) {
-        const user = await this.deps.repo.findUserById(userId);
-        if (!user) continue;
+      for (const user of usersById.values()) {
         const stillAllowed = await resolveAccess(
           this.deps.repo,
           {
