@@ -386,6 +386,35 @@ export interface SubscribeInput {
   deliver: (event: BrokerEvent) => void;
 }
 
+/**
+ * Concurrent-subscriber ceilings a caller asks the broker to enforce on its behalf (SSE
+ * streams). Counts cover every live subscriber of that artifact or user, whatever the
+ * transport (collab rooms and MCP resource subscriptions included), so the ceilings bound
+ * total live interest in an artifact rather than SSE streams alone.
+ */
+export interface SubscribeLimits {
+  /** Max live subscribers for `artifactId`. */
+  perArtifact: number;
+  /** Max live subscribers for `userId` across every artifact. */
+  perUser: number;
+}
+
+/** Thrown by `subscribe()` before anything is registered when a limit is already met. */
+export class SubscriberLimitError extends Error {
+  constructor(
+    readonly scope: 'artifact' | 'user',
+    readonly limit: number,
+  ) {
+    super(`Too many concurrent subscribers for this ${scope} (limit ${limit}).`);
+    this.name = 'SubscriberLimitError';
+  }
+}
+
+export interface SubscriptionHandle {
+  id: string;
+  unsubscribe: () => void;
+}
+
 export interface UserSubscriber {
   id: string;
   userId: string;
@@ -397,9 +426,31 @@ export interface CollabRoomListener {
   onRemoteVersion: (version: number, authorVia: string) => void;
 }
 
+/**
+ * Subscriber indexes keyed by artifact and by user so fan-out, revocation and counting
+ * touch only the subscribers of that key instead of scanning every stream on the instance.
+ */
+function removeFromIndex(index: Map<string, Set<Subscriber>>, key: string, subscriber: Subscriber): void {
+  const bucket = index.get(key);
+  if (!bucket) return;
+  bucket.delete(subscriber);
+  if (bucket.size === 0) index.delete(key);
+}
+
+function addToIndex(index: Map<string, Set<Subscriber>>, key: string, subscriber: Subscriber): void {
+  let bucket = index.get(key);
+  if (!bucket) {
+    bucket = new Set();
+    index.set(key, bucket);
+  }
+  bucket.add(subscriber);
+}
+
 export class Broker {
   readonly instanceId: string = randomUUID();
   private readonly subscribers = new Map<string, Subscriber>();
+  private readonly byArtifact = new Map<string, Set<Subscriber>>();
+  private readonly byUser = new Map<string, Set<Subscriber>>();
   private readonly userSubscribers = new Map<string, UserSubscriber>();
   private readonly collabListeners = new Map<string, Set<CollabRoomListener>>();
   private counter = 0;
@@ -438,15 +489,19 @@ export class Broker {
     }
   }
 
-  subscribe(input: SubscribeInput): { id: string; unsubscribe: () => void } {
+  subscribe(input: SubscribeInput, limits?: SubscribeLimits): SubscriptionHandle {
+    if (limits) this.assertSubscriberCapacity(input, limits);
     this.counter += 1;
     const id = `sub-${this.counter}`;
     const subscriber: Subscriber = { id, ...input };
     this.subscribers.set(id, subscriber);
+    addToIndex(this.byArtifact, subscriber.artifactId, subscriber);
+    if (subscriber.userId !== null) addToIndex(this.byUser, subscriber.userId, subscriber);
     return {
       id,
       unsubscribe: () => {
-        this.subscribers.delete(id);
+        const current = this.subscribers.get(id);
+        if (current) this.removeSubscriber(current);
       },
     };
   }
@@ -462,7 +517,7 @@ export class Broker {
   subscribeUser(
     userId: string,
     deliver: (event: UserInboxEvent) => void,
-  ): { id: string; unsubscribe: () => void } {
+  ): SubscriptionHandle {
     this.counter += 1;
     const id = `usub-${this.counter}`;
     this.userSubscribers.set(id, { id, userId, deliver });
@@ -529,18 +584,29 @@ export class Broker {
     this.broadcast('revoke', artifactId, event);
   }
 
+  /** Live subscribers on this instance; with `artifactId`, only that artifact's (indexed). */
   count(artifactId?: string): number {
     if (!artifactId) return this.subscribers.size;
-    let total = 0;
-    for (const subscriber of this.subscribers.values()) {
-      if (subscriber.artifactId === artifactId) total += 1;
+    return this.byArtifact.get(artifactId)?.size ?? 0;
+  }
+
+  private assertSubscriberCapacity(input: SubscribeInput, limits: SubscribeLimits): void {
+    if ((this.byArtifact.get(input.artifactId)?.size ?? 0) >= limits.perArtifact) {
+      throw new SubscriberLimitError('artifact', limits.perArtifact);
     }
-    return total;
+    if (input.userId !== null && (this.byUser.get(input.userId)?.size ?? 0) >= limits.perUser) {
+      throw new SubscriberLimitError('user', limits.perUser);
+    }
+  }
+
+  private removeSubscriber(subscriber: Subscriber): void {
+    this.subscribers.delete(subscriber.id);
+    removeFromIndex(this.byArtifact, subscriber.artifactId, subscriber);
+    if (subscriber.userId !== null) removeFromIndex(this.byUser, subscriber.userId, subscriber);
   }
 
   private dispatchLocal(artifactId: string, event: BrokerEvent): void {
-    for (const subscriber of this.subscribers.values()) {
-      if (subscriber.artifactId !== artifactId) continue;
+    for (const subscriber of this.byArtifact.get(artifactId) ?? []) {
       if (subscriber.publicLink) {
         // Anonymous public viewers only ever receive version bumps, never access/storage/refresh/agent events.
         if (
@@ -557,11 +623,9 @@ export class Broker {
   }
 
   private revokeArtifactLocal(artifactId: string, event: BrokerEvent): void {
-    for (const subscriber of this.subscribers.values()) {
-      if (subscriber.artifactId === artifactId) {
-        subscriber.deliver(event);
-        this.subscribers.delete(subscriber.id);
-      }
+    for (const subscriber of this.byArtifact.get(artifactId) ?? []) {
+      subscriber.deliver(event);
+      this.removeSubscriber(subscriber);
     }
   }
 
@@ -624,18 +688,16 @@ export class Broker {
   }
 
   private accessChangedLocal(userId: string, artifactId: string, role: Role | null): void {
-    for (const subscriber of this.subscribers.values()) {
-      if (subscriber.artifactId === artifactId && subscriber.userId === userId) {
-        subscriber.deliver({ type: 'access_changed', role });
-      }
+    for (const subscriber of this.byArtifact.get(artifactId) ?? []) {
+      if (subscriber.userId === userId) subscriber.deliver({ type: 'access_changed', role });
     }
   }
 
   private revokeAccessLocal(userId: string, artifactId: string): void {
-    for (const subscriber of this.subscribers.values()) {
-      if (subscriber.artifactId === artifactId && subscriber.userId === userId) {
+    for (const subscriber of this.byArtifact.get(artifactId) ?? []) {
+      if (subscriber.userId === userId) {
         subscriber.deliver({ type: 'access_revoked' });
-        this.subscribers.delete(subscriber.id);
+        this.removeSubscriber(subscriber);
       }
     }
   }
