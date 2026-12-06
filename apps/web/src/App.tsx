@@ -8,10 +8,11 @@ import { CommandPaletteProvider } from './components/CommandPalette';
 import { ShortcutsModal } from './components/ShortcutsModal';
 import { ErrorPage } from './components/ErrorPage';
 import { SkeletonPage } from './components/Skeleton';
+import { GalleryPage } from './pages/GalleryPage';
 
-// Every route is lazy so the entry chunk stays limited to the app shell; the Suspense
-// skeleton below covers the (brief) chunk fetch for the gallery and sign-in pages too.
-const GalleryPage = lazy(() => import('./pages/GalleryPage').then((m) => ({ default: m.GalleryPage })));
+// The gallery is the landing route and stays in the entry chunk so its own loading
+// skeletons render synchronously on first paint; every other route is lazy and the
+// Suspense skeleton below covers the (brief) chunk fetch.
 const SignInPage = lazy(() => import('./pages/SignInPage').then((m) => ({ default: m.SignInPage })));
 const ArtifactPage = lazy(() => import('./pages/ArtifactPage').then((m) => ({ default: m.ArtifactPage })));
 const HistoryPage = lazy(() => import('./pages/HistoryPage').then((m) => ({ default: m.HistoryPage })));
