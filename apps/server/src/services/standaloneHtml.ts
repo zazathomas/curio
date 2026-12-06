@@ -141,15 +141,19 @@ export function scanImportedSpecifiers(js: string): string[] {
   return [...found];
 }
 
-/** Asset URLs as the web editor writes them (`/api/v1/artifacts/<slug>/assets/<id>`) and as RENDER_ORIGIN serves them. */
+/**
+ * Asset URLs as the web editor writes them (`/api/v1/artifacts/<slug>/assets/<id>`) and as
+ * the sandbox receives them signed (`/assets/<id>/<token>` on RENDER_ORIGIN,
+ * `/api/v1/render/assets/<id>/<token>` on BASE_URL). Each form may carry an origin.
+ */
 const ASSET_URL =
-  /\/api\/v1\/artifacts\/[^/"'\s)\\]+\/assets\/([A-Za-z0-9_-]+)(?:\/[^"'\s)\\]*)?|\/assets\/([A-Za-z0-9_-]+)\/[A-Za-z0-9_.-]+(?:\/[^"'\s)\\]*)?/g;
+  /(?:https?:\/\/[A-Za-z0-9.-]+(?::\d+)?)?\/api\/v1\/artifacts\/[^/"'\s)\\]+\/assets\/([A-Za-z0-9_-]+)(?:\/[^"'\s)\\]*)?|(?:https?:\/\/[A-Za-z0-9.-]+(?::\d+)?)?\/(?:api\/v1\/render\/)?assets\/([A-Za-z0-9_-]+)\/[A-Za-z0-9_.-]+(?:\/[^"'\s)\\]*)?/g;
 
 /** Replace clean asset URLs (HTML attributes and CSS `url()`) with `data:` URIs; unknown ids are left untouched. */
 export function inlineAssetUrls(html: string, assets: Record<string, ExportAssetPayload> | null | undefined): string {
   if (!assets || Object.keys(assets).length === 0) return html;
-  return html.replace(ASSET_URL, (match, restId: string | undefined, renderId: string | undefined) => {
-    const id = restId ?? renderId;
+  return html.replace(ASSET_URL, (match, restId: string | undefined, signedId: string | undefined) => {
+    const id = restId ?? signedId;
     const asset = id && Object.hasOwn(assets, id) ? assets[id] : undefined;
     return asset ? dataUri(asset.mime, Buffer.from(asset.data_base64, 'base64')) : match;
   });

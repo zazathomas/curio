@@ -8,6 +8,10 @@
  *    bundle asset is addressed through a short-lived HMAC-signed path
  *    (`/api/v1/render/:slug/v/:n/:token/<file>`), so relative imports keep working while
  *    nothing executable is ever navigable on BASE_URL.
+ *
+ * Uploaded images (CM-7) are rewritten to signed, cookie-less URLs in both modes
+ * (`/assets/:id/:token` on RENDER_ORIGIN, `/api/v1/render/assets/:id/:token` on BASE_URL)
+ * because an opaque-origin frame cannot use the session-authenticated asset route.
  */
 
 import { createHmac, timingSafeEqual } from 'node:crypto';
@@ -15,6 +19,7 @@ import { readFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { AppConfig } from '../config.js';
+import type { Repo } from '../db/repo.js';
 import type { ArtifactVersion } from '../db/types.js';
 import type { Capability } from '@curio/shared';
 import { MIME, VENDOR_IMPORT_MAP } from '@curio/shared';
@@ -131,6 +136,61 @@ export function issueRenderToken(
 ): string {
   const expiresAt = (input.now ?? Date.now()) + RENDER_TOKEN_TTL_MS;
   return `${expiresAt}.${signRenderToken(secret, { ...input, expiresAt })}`;
+}
+
+/* --------------------------- uploaded assets (CM-7) --------------------------- */
+
+/** Signed asset path on RENDER_ORIGIN: one of the three prefixes that host may serve. */
+export const RENDER_ASSET_PREFIX = '/assets';
+/** Signed asset path on BASE_URL for the srcdoc fallback (sibling of the bundle route). */
+export const SIGNED_ASSET_PREFIX = '/api/v1/render/assets';
+
+/**
+ * Asset URL exactly as the upload API and web editor write it
+ * (`/api/v1/artifacts/<slug>/assets/<id>`), optionally followed by a sub-path.
+ */
+const ASSET_URL = /\/api\/v1\/artifacts\/[^/"'\s)\\]+\/assets\/([A-Za-z0-9_-]+)(\/[^"'\s)\\]*)?/g;
+
+export interface SignedAssetUrls {
+  /** Absolute origin the signed path is rooted at (RENDER_ORIGIN, or BASE_URL in srcdoc mode). */
+  base: string;
+  /** `RENDER_ASSET_PREFIX` on RENDER_ORIGIN, `SIGNED_ASSET_PREFIX` on BASE_URL. */
+  prefix: string;
+}
+
+/** Ids of an artifact's `clean` assets: the only ones a render document may sign. */
+export async function cleanAssetIds(repo: Pick<Repo, 'listAssets'>, artifactId: string): Promise<ReadonlySet<string>> {
+  const assets = await repo.listAssets(artifactId);
+  return new Set(assets.filter((asset) => asset.scanState === 'clean').map((asset) => asset.id));
+}
+
+/** Signed-URL target for the srcdoc fallback: absolute BASE_URL origin (allowed by `img-src`). */
+export function signedAssetTarget(config: AppConfig): SignedAssetUrls {
+  return { base: new URL(config.baseUrl).origin, prefix: SIGNED_ASSET_PREFIX };
+}
+
+/** Signed-URL target for RENDER_ORIGIN (`'self'` under the render CSP). */
+export function renderAssetTarget(renderOrigin: string): SignedAssetUrls {
+  return { base: renderOrigin, prefix: RENDER_ASSET_PREFIX };
+}
+
+/**
+ * Replace this artifact's uploaded-asset URLs with short-lived signed URLs that the
+ * sandboxed frame can fetch without cookies. Only ids in `assetIds` (the artifact's own
+ * clean assets, resolved by artifact id) are rewritten, so no artifact can mint a URL for
+ * another artifact's asset; everything else is left exactly as written.
+ */
+export function rewriteAssetUrls(
+  text: string,
+  assetIds: ReadonlySet<string>,
+  secret: string,
+  target: SignedAssetUrls,
+  now = Date.now(),
+): string {
+  if (assetIds.size === 0) return text;
+  return text.replace(ASSET_URL, (match, assetId: string) =>
+    assetIds.has(assetId) ? `${target.base}${target.prefix}/${assetId}/${issueAssetToken(secret, assetId, now)}` : match,
+  );
 }
 
 /**
@@ -808,6 +868,8 @@ export interface RenderDocumentInput {
   version: ArtifactVersion;
   /** Path token authorizing `/r/*` fetches; minted here when absent (origin mode only). */
   token?: string;
+  /** The artifact's clean asset ids (`cleanAssetIds`); only these get signed URLs. */
+  assetIds?: ReadonlySet<string>;
 }
 
 export interface RenderDocumentResult {
@@ -873,11 +935,12 @@ export function buildRenderDocument(input: RenderDocumentInput): RenderDocumentR
     };
   }
 
+  const assetIds = input.assetIds ?? new Set<string>();
   const entry = version.files?.['index.html'] ?? version.content ?? '';
   const html = version.files ? rewriteBundleHtmlUrls(entry, version.files, assetUrlFor) : entry;
   return {
     mode: 'srcdoc',
-    html: buildHtmlDocument(options, html),
+    html: buildHtmlDocument(options, rewriteAssetUrls(html, assetIds, config.sessionSecret, signedAssetTarget(config))),
     version: version.version,
     capabilities,
     type: version.type,
@@ -903,5 +966,8 @@ export function buildOriginDocument(input: RenderDocumentInput): string {
   };
   if (version.type === MIME.REACT) return buildReactDocument(options);
   const entry = version.files?.['index.html'] ?? version.content ?? '';
-  return buildHtmlDocument(options, entry);
+  return buildHtmlDocument(
+    options,
+    rewriteAssetUrls(entry, input.assetIds ?? new Set<string>(), config.sessionSecret, renderAssetTarget(renderOrigin)),
+  );
 }

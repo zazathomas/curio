@@ -75,7 +75,7 @@ import { clientIp } from '../middleware/auth.js';
 import type { ArtifactService } from '../services/artifacts.js';
 import { ServiceError, authenticationRequired, invalidRequest } from '../services/errors.js';
 import { cacheHeaders, attachmentHeaders } from '../middleware/security.js';
-import { buildRenderDocument } from '../services/render.js';
+import { buildRenderDocument, cleanAssetIds } from '../services/render.js';
 import type { SharingService } from '../services/sharing.js';
 import type { CommentService } from '../services/comments.js';
 import type { ConfirmationService } from '../services/confirmations.js';
@@ -631,6 +631,8 @@ export function apiRoutes(deps: ApiDeps): Hono<AppEnv> {
       policy,
       artifact: loaded.artifact,
       version: loaded.version,
+      // Uploaded images become signed, cookie-less URLs; only this artifact's own clean assets.
+      assetIds: await cleanAssetIds(deps.repo, loaded.artifact.id),
     });
     c.header('Cache-Control', 'no-store');
     c.header('X-Content-Type-Options', 'nosniff');
