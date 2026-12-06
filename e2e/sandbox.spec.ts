@@ -1,4 +1,5 @@
 import { expect, test } from '@playwright/test';
+import { buildDocsBundle } from '../scripts/sync-docs-artifact.mjs';
 import {
   APP_ORIGIN,
   RENDER_ORIGIN,
@@ -70,6 +71,56 @@ test.describe('sandbox isolation (RD-2, RD-3, RD-4, RD-6)', () => {
     await page.getByTestId('artifact-actions-menu').click();
     await page.getByTestId('toggle-details-bar').click();
     await expect(page.getByText('Sandbox bridge connected')).toBeVisible();
+  });
+
+  test('preserves a sandbox section permalink across reloads without granting navigation', async ({ page, context }) => {
+    await signIn(context, 'permalink-owner@example.com');
+    const artifact = await createArtifact(context.request, {
+      title: 'Section links',
+      type: 'text/html',
+      content: `<button id="section">Section</button><button id="invalid">Invalid section</button>
+        <p id="route"></p><script>
+          const route = document.querySelector('#route');
+          curio.fragment.subscribe((value) => { route.textContent = value || 'home'; });
+          document.querySelector('#section').onclick = () => curio.fragment.set('deployment/docker');
+          document.querySelector('#invalid').onclick = () => curio.fragment.set('not a section');
+        </script>`,
+    });
+    await openArtifact(page, artifact.slug);
+    const frame = page.frameLocator('[data-testid="artifact-frame"]');
+    await expect(frame.locator('#route')).toHaveText('home');
+    const url = page.url();
+    await frame.locator('#section').click();
+    await expect(page).toHaveURL(`${url}#artifact=deployment/docker`);
+    await frame.locator('#invalid').click();
+    await expect(page).toHaveURL(`${url}#artifact=deployment/docker`);
+    await page.reload();
+    await expect(frame.locator('#route')).toHaveText('deployment/docker');
+    expect(await frameCanReachParent(page)).toBe(false);
+  });
+
+  test('renders the repo docs bundle offline and reopens its section links', async ({ page, context }) => {
+    await signIn(context, 'docs-owner@example.com');
+    const artifact = await createArtifact(context.request, {
+      title: 'Docs mirror',
+      type: 'application/vnd.curio.react',
+      files: await buildDocsBundle('0'.repeat(40)),
+    });
+    const blocked: string[] = [];
+    await blockExternal(page, blocked);
+    await openArtifact(page, artifact.slug);
+    const frame = page.frameLocator('[data-testid="artifact-frame"]');
+    await frame.getByRole('link', { name: /Deploy Curio/ }).click();
+    const link = frame.getByRole('link', { name: /Permalink to 4\. Docker Compose/ });
+    const fragment = (await link.getAttribute('href'))?.slice(1);
+    expect(fragment).toMatch(/^deployment\/.+sqlite/);
+    await link.click();
+    await expect(page).toHaveURL(`${APP_ORIGIN}/a/${artifact.slug}#artifact=${fragment}`);
+    await page.reload();
+    const heading = frame.getByRole('heading', { name: /^4\. Docker Compose/ });
+    // Chromium can refuse focus from an opaque iframe until the viewer interacts with it.
+    await expect.poll(() => heading.evaluate((el) => Math.abs(el.getBoundingClientRect().top))).toBeLessThan(80);
+    expect(blocked).toEqual([]);
   });
 
   test('download capability is enforced by the parent bridge', async ({ page, context }) => {

@@ -454,7 +454,7 @@ export function buildCurioBootstrap(capabilities: Capability[]): string {
       });
     });
   };`
-    : '  // No capabilities granted on this version: window.curio stays empty.';
+    : '';
   return `<script>
 (function () {
   "use strict";
@@ -462,6 +462,7 @@ export function buildCurioBootstrap(capabilities: Capability[]): string {
   var port = null;
   var pending = new Map();
   var storageListeners = new Set();
+  var fragmentListeners = new Set();
   var outbox = [];
   var seq = 0;
   function send(message) {
@@ -485,6 +486,12 @@ export function buildCurioBootstrap(capabilities: Capability[]): string {
     port.onmessage = function (msg) {
       var payload = msg && msg.data;
       if (!payload) return;
+      if (payload.type === "curio:fragment" && typeof payload.fragment === "string") {
+        fragmentListeners.forEach(function (listener) {
+          try { listener(payload.fragment); } catch (err) { /* listener threw */ }
+        });
+        return;
+      }
       if (payload.type === "curio:jump" && typeof payload.quote === "string" && payload.quote.length > 0) {
         jumpToQuote(payload.quote);
         return;
@@ -619,6 +626,17 @@ ${snapshotApi}
     });
   });
   var api = {};
+  api.fragment = Object.freeze({
+    subscribe: function (listener) {
+      if (typeof listener !== "function") throw new TypeError("Expected a fragment listener");
+      fragmentListeners.add(listener);
+      send({ type: "curio:fragment:subscribe" });
+      return function () { fragmentListeners.delete(listener); };
+    },
+    set: function (fragment) {
+      if (typeof fragment === "string") send({ type: "curio:fragment:set", fragment: fragment });
+    }
+  });
 ${downloadApi}
 ${storageApi}
 ${aiApi}

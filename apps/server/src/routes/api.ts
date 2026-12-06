@@ -16,6 +16,8 @@ import {
   aiCompleteSchema,
   connectorCallSchema,
   embedToggleSchema,
+  publicNoticeToggleSchema,
+  focusModeDefaultSchema,
   bulkExportSchema,
   createFolderSchema,
   createPendingEditSchema,
@@ -536,9 +538,9 @@ export function apiRoutes(deps: ApiDeps): Hono<AppEnv> {
       includeContent: query.include_content !== false,
       includeComments: query.include_comments === true,
     });
-    // The ETag covers the version number too: restoring an old body under a new version
-    // must not let a conditional request reuse the previous representation (RD-9).
-    const entityTag = `${view.version?.content_sha256 ?? ''}-v${view.version?.version ?? ''}`;
+    // Include the version and the mutable Focus mode default in the validator (RD-9).
+    // Restoring an old body or changing the default must invalidate the cached representation.
+    const entityTag = `${view.version?.content_sha256 ?? ''}-v${view.version?.version ?? ''}-f${Number(view.focus_mode_default)}`;
     // The view carries mutable comments when include_comments=true, so it must not be
     // revalidated against a content-hash ETag (a 304 would replay a comment-less body).
     if (query.include_comments === true) {
@@ -569,7 +571,7 @@ export function apiRoutes(deps: ApiDeps): Hono<AppEnv> {
     return c.json(
       { ...view, url: absoluteUrl(deps.config, view.slug) },
       200,
-      cacheHeaders(`${view.version?.content_sha256 ?? ''}-v${view.version?.version ?? ''}`),
+      cacheHeaders(`${view.version?.content_sha256 ?? ''}-v${view.version?.version ?? ''}-f${Number(view.focus_mode_default)}`),
     );
   });
 
@@ -745,6 +747,18 @@ export function apiRoutes(deps: ApiDeps): Hono<AppEnv> {
   });
 
   /* ----------------------------- sharing ----------------------------- */
+
+  app.post('/api/v1/artifacts/:slug/public-notice', async (c) => {
+    const actor = requireActor(c);
+    const body = parseOrThrow(publicNoticeToggleSchema.safeParse(await c.req.json().catch(() => ({}))));
+    return c.json(await deps.sharing.setPublicNotice(actor, c.req.param('slug'), body.public_notice_enabled));
+  });
+
+  app.put('/api/v1/artifacts/:slug/focus-mode-default', async (c) => {
+    const actor = requireActor(c);
+    const body = parseOrThrow(focusModeDefaultSchema.safeParse(await c.req.json().catch(() => ({}))));
+    return c.json(await deps.artifacts.setFocusModeDefault(actor, c.req.param('slug'), body.focus_mode_default));
+  });
 
   app.get('/api/v1/artifacts/:slug/sharing', async (c) => {
     const view = await deps.sharing.view(c.get('actor'), c.req.param('slug'));

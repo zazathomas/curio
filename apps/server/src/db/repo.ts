@@ -284,6 +284,8 @@ function mapArtifact(row: Record<string, unknown>): Artifact {
     legalHold: bool(row.legal_hold),
     legalHoldReason: strOrNull(row.legal_hold_reason),
     embedEnabled: bool(row.embed_enabled),
+    publicNoticeEnabled: bool(row.public_notice_enabled ?? true),
+    focusModeDefault: bool(row.focus_mode_default),
     agentProposalLock: bool(row.agent_proposal_lock),
     isTemplate: bool(row.is_template),
     templateCategory: strOrNull(row.template_category),
@@ -1253,6 +1255,18 @@ export class Repo {
   async setArtifactEmbedEnabled(id: string, enabled: boolean, updatedAt: number): Promise<void> {
     await this.query.run(
       sql`UPDATE artifacts SET embed_enabled = ${enabled}, updated_at = ${updatedAt} WHERE id = ${id}`,
+    );
+  }
+
+  async setArtifactPublicNoticeEnabled(id: string, enabled: boolean, updatedAt: number): Promise<void> {
+    await this.query.run(
+      sql`UPDATE artifacts SET public_notice_enabled = ${enabled}, updated_at = ${updatedAt} WHERE id = ${id}`,
+    );
+  }
+
+  async setArtifactFocusModeDefault(id: string, enabled: boolean, updatedAt: number): Promise<void> {
+    await this.query.run(
+      sql`UPDATE artifacts SET focus_mode_default = ${enabled}, updated_at = ${updatedAt} WHERE id = ${id}`,
     );
   }
 

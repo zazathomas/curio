@@ -299,6 +299,23 @@ kubectl -n curio rollout status deploy/curio
 kubectl -n curio rollout status deploy/curio-export-worker
 ```
 
+The chart is also published to GHCR as an OCI artifact at
+`oci://ghcr.io/zazathomas/charts/curio`. On each `main` push, its chart version is
+`<Chart.yaml version>-main.<run-number>` and its `appVersion` is `main`. The image is
+published with a `main` tag as well as `latest` and `sha-*` tags. A `vX.Y.Z` release
+publishes chart version `X.Y.Z` and uses the same image tag. Helm OCI chart versions
+must be SemVer, so the chart version includes the branch name and a unique run number.
+
+Install a published version by replacing the example version with the desired chart
+version:
+
+```bash
+helm upgrade --install curio oci://ghcr.io/zazathomas/charts/curio \
+  --version 1.0.0-main.42 \
+  --namespace curio \
+  -f values-prod.yaml
+```
+
 ### 7.3 Optional Native Tailscale Sidecar (Kubernetes 1.29+)
 
 To enable the Kubernetes 1.29+ native **Tailscale sidecar** for `AUTH_MODE=plugin` + `AUTH_PLUGIN=tailscale`:

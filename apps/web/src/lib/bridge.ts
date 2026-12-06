@@ -8,6 +8,7 @@
  */
 
 import {
+  artifactFragmentSchema,
   bridgeMessageSchema,
   type BridgeAi,
   type BridgeConnector,
@@ -617,8 +618,24 @@ export function connectBridge(iframe: HTMLIFrameElement, options: BridgeOptions)
     reply(message.request_id, { ok: true, result: payload });
   };
 
+  const fragmentPrefix = '#artifact=';
+  let fragmentSubscribed = false;
+  const isArtifactPage = (): boolean => {
+    if (!options.slug) return false;
+    const path = `/a/${encodeURIComponent(options.slug)}`;
+    return window.location.pathname === path ||
+      (options.version !== undefined && window.location.pathname === `${path}/v/${options.version}`);
+  };
+  const sendFragment = (): void => {
+    if (!fragmentSubscribed || !isArtifactPage()) return;
+    const { hash } = window.location;
+    const parsed = artifactFragmentSchema.safeParse(hash.startsWith(fragmentPrefix) ? hash.slice(fragmentPrefix.length) : '');
+    channel?.port1.postMessage({ type: 'curio:fragment', fragment: parsed.success ? parsed.data : '' });
+  };
+
   const init = (): void => {
     if (!iframe.contentWindow) return;
+    fragmentSubscribed = false;
     // A reload replaces the port, so snapshots awaiting the old frame can never be answered.
     rejectPendingSnapshots('The artifact preview reloaded before the snapshot completed.');
     channel?.port1.close();
@@ -630,6 +647,22 @@ export function connectBridge(iframe: HTMLIFrameElement, options: BridgeOptions)
       if (message.type === 'curio:ready') {
         connected = true;
         options.onReady?.();
+        return;
+      }
+      if (message.type === 'curio:fragment:subscribe') {
+        fragmentSubscribed = true;
+        sendFragment();
+        return;
+      }
+      if (message.type === 'curio:fragment:set') {
+        if (!fragmentSubscribed || !isArtifactPage() || document.activeElement !== iframe ||
+          !navigator.userActivation?.isActive) return;
+        const url = new URL(window.location.href);
+        if (url.hash && !url.hash.startsWith(fragmentPrefix)) return;
+        url.hash = message.fragment ? fragmentPrefix + message.fragment : '';
+        if (url.hash === window.location.hash) return;
+        // Replace only our fragment; do not navigate or add entries to the host router's history.
+        try { window.history.replaceState(window.history.state, '', url); } catch { /* browser rate limit */ }
         return;
       }
       if (message.type === 'curio:selection') {
@@ -740,6 +773,7 @@ export function connectBridge(iframe: HTMLIFrameElement, options: BridgeOptions)
   };
 
   iframe.addEventListener('load', onLoad);
+  window.addEventListener('hashchange', sendFragment);
 
   return {
     dispose: () => {
@@ -747,6 +781,7 @@ export function connectBridge(iframe: HTMLIFrameElement, options: BridgeOptions)
       for (const controller of activeControllers) controller.abort();
       activeControllers.clear();
       iframe.removeEventListener('load', onLoad);
+      window.removeEventListener('hashchange', sendFragment);
       rejectPendingSnapshots('The sandbox bridge was closed before the snapshot completed.');
       channel?.port1.close();
       channel = null;

@@ -211,7 +211,11 @@ export function ArtifactPage({ me }: ArtifactPageProps) {
   const [rawOpen, setRawOpen] = useState(false);
   const [unsavedDialogOpen, setUnsavedDialogOpen] = useState(false);
   /* UI-UX U5: Focus / full-screen mode and the Inspect drawer. */
-  const [focusMode, setFocusMode] = useState(false);
+  const [focusOverride, setFocusMode] = useState<boolean | null>(null);
+  const [savingFocusDefault, setSavingFocusDefault] = useState(false);
+  const focusMode = focusOverride ?? (artifact?.focus_mode_default === true);
+  // The viewer's override lasts only for this open artifact version, not for the next visit.
+  useEffect(() => setFocusMode(null), [slug, requestedVersion]);
   const [inspectOpen, setInspectOpen] = useState(false);
   const [maxVersionsOpen, setMaxVersionsOpen] = useState(false);
   const [saveAsTemplateOpen, setSaveAsTemplateOpen] = useState(false);
@@ -970,6 +974,21 @@ export function ArtifactPage({ me }: ArtifactPageProps) {
     }
   };
 
+  const changeFocusDefault = async (enabled: boolean): Promise<void> => {
+    setSavingFocusDefault(true);
+    try {
+      const result = await api.setFocusModeDefault(slug, enabled);
+      // Saving the default must not hide the controls on the owner's current visit.
+      setFocusMode((current) => current ?? focusMode);
+      setArtifact((current) => current ? { ...current, ...result } : current);
+      toast({ title: enabled ? 'Artifact now opens in Focus mode.' : 'Artifact now opens in the standard view.' });
+    } catch (err) {
+      toast({ title: err instanceof ApiError ? err.message : 'Could not change the default view.', tone: 'danger' });
+    } finally {
+      setSavingFocusDefault(false);
+    }
+  };
+
   const toggleStar = async (): Promise<void> => {
     if (!artifact) return;
     try {
@@ -1217,7 +1236,7 @@ export function ArtifactPage({ me }: ArtifactPageProps) {
       label: focusMode ? 'Exit focus mode' : 'Enter focus mode',
       hint: 'f',
       keywords: 'focus fullscreen immersive distraction',
-      run: () => setFocusMode((current) => !current),
+      run: () => (focusMode ? exitFocusMode() : setFocusMode(true)),
     });
     if (version) {
       actions.push({
@@ -1280,7 +1299,7 @@ export function ArtifactPage({ me }: ArtifactPageProps) {
     return actions;
     // `copyHandoff` and `runExport` read only the state listed below, so the memo
     // always captures fresh closures whenever any of their inputs change.
-  }, [artifact, version, commentsOpen, sideRail, canEdit, editing, focusMode, exitEditMode, pdfPreset]);
+  }, [artifact, version, commentsOpen, sideRail, canEdit, editing, focusMode, exitFocusMode, exitEditMode, pdfPreset]);
   useCommands(commandActions);
 
   if (error) {
@@ -1669,6 +1688,17 @@ export function ArtifactPage({ me }: ArtifactPageProps) {
                 </span>
                 <kbd className="font-mono text-[11px] text-[var(--color-muted)]">f</kbd>
               </DropdownMenu.Item>
+              {(artifact.role === 'owner' || artifact.role === 'co_owner') && (
+                <DropdownMenu.CheckboxItem
+                  checked={artifact.focus_mode_default}
+                  disabled={savingFocusDefault}
+                  onCheckedChange={(checked) => void changeFocusDefault(checked === true)}
+                  className="relative flex cursor-pointer items-center py-1.5 pl-9 pr-2.5 text-[var(--color-ink)] outline-none data-[disabled]:opacity-50 data-[highlighted]:bg-[var(--color-surface-hover)]"
+                >
+                  <DropdownMenu.ItemIndicator className="absolute left-2.5" aria-hidden="true">✓</DropdownMenu.ItemIndicator>
+                  Open in Focus mode by default
+                </DropdownMenu.CheckboxItem>
+              )}
               {!artifact.public && canComment ? (
                 <DropdownMenu.Item
                   onSelect={() => (pendingOpen ? setPendingOpen(false) : openPendingComposer())}
@@ -1974,7 +2004,7 @@ export function ArtifactPage({ me }: ArtifactPageProps) {
         </div>
       ) : null}
 
-      {artifact.public ? (
+      {artifact.public && artifact.public_notice_enabled ? (
         <div className="border border-[var(--color-warning)] bg-[var(--color-warning-soft)] p-3 text-sm text-[var(--color-warning)]" role="note">
           <strong>Unverified user-generated content.</strong> This page was published through a public link. It runs in a
           sandboxed frame with no access to your session, cookies, or network.

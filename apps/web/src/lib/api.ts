@@ -259,6 +259,8 @@ export interface ArtifactView {
   capabilities: string[];
   storage_mode: 'shared' | 'personal' | null;
   public: boolean;
+  public_notice_enabled: boolean;
+  focus_mode_default: boolean;
   agent_share_lock: boolean;
   /** M24: agent edits are staged as proposals while this is on. */
   agent_proposal_lock?: boolean;
@@ -829,6 +831,7 @@ export const api = {
     grants: GrantSummary[];
     public: boolean;
     embed_enabled: boolean;
+    public_notice_enabled: boolean;
     embed_allowed_origins: string[];
     agent_share_lock: boolean;
     agent_proposal_lock: boolean;
@@ -861,6 +864,16 @@ export const api = {
     request(`/api/v1/artifacts/${encodeURIComponent(slug)}/revoke`, {
       method: 'POST',
       body: JSON.stringify({ emails, ...(groups.length > 0 ? { groups } : {}) }),
+    }),
+  setFocusModeDefault: (slug: string, enabled: boolean): Promise<{ focus_mode_default: boolean }> =>
+    request(`/api/v1/artifacts/${encodeURIComponent(slug)}/focus-mode-default`, {
+      method: 'PUT',
+      body: JSON.stringify({ focus_mode_default: enabled }),
+    }),
+  setPublicNotice: (slug: string, enabled: boolean): Promise<{ public_notice_enabled: boolean }> =>
+    request(`/api/v1/artifacts/${encodeURIComponent(slug)}/public-notice`, {
+      method: 'POST',
+      body: JSON.stringify({ public_notice_enabled: enabled }),
     }),
   setEmbed: (slug: string, embedEnabled: boolean): Promise<{ embed_enabled: boolean; allowed_origins: string[] }> =>
     request(`/api/v1/artifacts/${encodeURIComponent(slug)}/embed`, {

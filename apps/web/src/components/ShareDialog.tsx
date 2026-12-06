@@ -33,6 +33,7 @@ export function ShareDialog({ slug, onClose }: ShareDialogProps) {
   const [grants, setGrants] = useState<GrantSummary[]>([]);
   const [publicLink, setPublicLink] = useState(false);
   const [embedEnabled, setEmbedEnabled] = useState(false);
+  const [publicNoticeEnabled, setPublicNoticeEnabled] = useState(true);
   const [embedAncestors, setEmbedAncestors] = useState<string[]>([]);
   const [embedSnippet, setEmbedSnippet] = useState<string | null>(null);
   const [shareLock, setShareLock] = useState(false);
@@ -64,6 +65,7 @@ export function ShareDialog({ slug, onClose }: ShareDialogProps) {
       setGrants(result.grants);
       setPublicLink(result.public);
       setEmbedEnabled(result.embed_enabled);
+      setPublicNoticeEnabled(result.public_notice_enabled);
       setEmbedAncestors(result.embed_allowed_origins);
       setShareLock(result.agent_share_lock);
       setProposalLock(result.agent_proposal_lock);
@@ -466,6 +468,33 @@ export function ShareDialog({ slug, onClose }: ShareDialogProps) {
         </ul>
 
         <div className="mt-4 space-y-3 text-sm">
+          <label className={`flex items-start gap-2 ${publicLink ? 'cursor-pointer' : 'cursor-not-allowed opacity-60'}`}>
+            <input
+              type="checkbox"
+              checked={publicNoticeEnabled}
+              disabled={!publicLink || busy}
+              data-testid="public-notice-toggle"
+              onChange={async (event) => {
+                const next = event.target.checked;
+                const previous = publicNoticeEnabled;
+                setPublicNoticeEnabled(next);
+                setError(null);
+                try {
+                  await api.setPublicNotice(slug, next);
+                } catch (err) {
+                  setPublicNoticeEnabled(previous);
+                  setError(err instanceof ApiError ? err.message : 'Could not update the public safety notice.');
+                }
+              }}
+              className="disabled:cursor-not-allowed"
+            />
+            <span>
+              <span className="font-medium">Show public safety notice</span>
+              <span className="block text-xs text-[var(--color-muted)]">
+                Display the unverified-content and sandbox notice to visitors of this public artifact.
+              </span>
+            </span>
+          </label>
           <label
             className={`flex items-start gap-2 ${
               publicLinkDisabled ? 'cursor-not-allowed opacity-60' : 'cursor-pointer'

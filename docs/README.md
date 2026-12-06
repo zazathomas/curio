@@ -2,6 +2,8 @@
 
 Guides for connecting coding agents, configuring authentication, and deploying Curio. See the [product specification](PRD.md) for API, MCP, and security contracts.
 
+- **[Curio use cases (`use-cases.md`)](./use-cases.md)** — Examples for documents, dashboards, prototypes, project boards, diagrams, data reviews, and agent handoffs.
+- **[ChatGPT & Claude Web (`web-connectors.md`)](./web-connectors.md)** — Add a custom MCP connection and install the Curio skill in either web app.
 - **[Agent & MCP Setup (`agents.md`)](./agents.md)** — Connect **pi**, **Claude Code**, **Codex**, **opencode**, **Tailscale Aperture**, and the `curio-mcp` OAuth 2.1 CLI.
 - **[Always-On Multi-Agent Daemon (`always-on-agents.md`)](./always-on-agents.md)** — Keep named **pi**, **Claude Code**, **Codex**, and **opencode** daemons connected to Curio comments & edit requests with status reactions.
 - **[Building Live Artifacts & Living Dashboards (`live-artifacts.md`)](./live-artifacts.md)** — Zero-reload live dashboards with `window.curio.storage.onChange`, scheduled MCP connectors, agent push updates, backoff/circuit breaking, and multi-replica Postgres fanout.

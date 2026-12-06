@@ -1,0 +1,130 @@
+[
+  {
+    "id": "quickstart",
+    "group": "Start",
+    "nav": "Quickstart",
+    "title": "Get started with Curio",
+    "path": "",
+    "summary": "Create a small artifact, review a change, and hand the work off."
+  },
+  {
+    "id": "overview",
+    "group": "Start",
+    "nav": "Overview",
+    "title": "Curio overview",
+    "path": "README.md",
+    "summary": "Product overview, supported formats, quick start, and key capabilities."
+  },
+  {
+    "id": "docs-index",
+    "group": "Start",
+    "nav": "Repository index",
+    "title": "Curio Documentation",
+    "path": "docs/README.md",
+    "summary": "The repository’s guide map and source links."
+  },
+  {
+    "id": "agents",
+    "group": "Build",
+    "nav": "Agent & MCP setup",
+    "title": "Connecting Agents & MCP Hosts",
+    "path": "docs/agents.md",
+    "summary": "Configure pi, Claude Code, Codex, opencode, or the Curio connector."
+  },
+  {
+    "id": "live-artifacts",
+    "group": "Build",
+    "nav": "Live artifacts",
+    "title": "Building Live Artifacts & Living Dashboards",
+    "path": "docs/live-artifacts.md",
+    "summary": "Build dashboards using shared storage, connectors, or refreshed bundles."
+  },
+  {
+    "id": "always-on",
+    "group": "Build",
+    "nav": "Always-on agents",
+    "title": "Always-On Multi-Agent Daemon Guide",
+    "path": "docs/always-on-agents.md",
+    "summary": "Set up named agents that respond to comments and edit requests."
+  },
+  {
+    "id": "deployment",
+    "group": "Operate",
+    "nav": "Deployment",
+    "title": "Deployment & Operations Guide",
+    "path": "docs/deployment.md",
+    "summary": "Deploy with Docker, Compose, or Helm; configure storage and the render origin."
+  },
+  {
+    "id": "authentication",
+    "group": "Operate",
+    "nav": "Authentication",
+    "title": "Authentication & Identity Modes",
+    "path": "docs/authentication.md",
+    "summary": "Choose local, magic-link, OIDC, or plugin authentication; configure identity provisioning."
+  },
+  {
+    "id": "production",
+    "group": "Operate",
+    "nav": "Production readiness",
+    "title": "Production Readiness Guide",
+    "path": "docs/production-readiness.md",
+    "summary": "Check isolation, database roles, governance, and readiness before launch."
+  },
+  {
+    "id": "monitoring",
+    "group": "Operate",
+    "nav": "Monitoring",
+    "title": "Monitoring, Logging & Audit Guide",
+    "path": "docs/monitoring.md",
+    "summary": "Set up probes, metrics, logging, and audit exports."
+  },
+  {
+    "id": "mcp-reference",
+    "group": "Reference",
+    "nav": "MCP tool reference",
+    "title": "MCP tool & agent skill reference",
+    "path": "packages/curio-mcp/SKILL.md",
+    "summary": "Look up MCP tools, credential scopes, formats, limits, and workflow examples."
+  },
+  {
+    "id": "spec",
+    "group": "Reference",
+    "nav": "Product specification",
+    "title": "Curio: agent artifacts platform product requirements",
+    "path": "docs/PRD.md",
+    "summary": "Read the detailed product, API, MCP, rendering, and security contracts."
+  },
+  {
+    "id": "audit",
+    "group": "Reference",
+    "nav": "Historical audit",
+    "title": "Engineering audit (historical)",
+    "path": "docs/AUDIT.md",
+    "summary": "Review earlier findings and follow-up notes in their original context."
+  },
+  {
+    "id": "contributing",
+    "group": "Reference",
+    "nav": "Contributing",
+    "title": "Contributing to Curio",
+    "path": "CONTRIBUTING.md",
+    "summary": "Development and contribution guidance for the Curio repository."
+  },
+  {
+    "id": "security",
+    "group": "Reference",
+    "nav": "Security policy",
+    "title": "Reporting a vulnerability",
+    "path": "SECURITY.md",
+    "summary": "Find supported releases and vulnerability reporting information."
+  },
+  {
+    "id": "use-cases",
+    "group": "Explore",
+    "nav": "Use cases",
+    "title": "What can you build with Curio?",
+    "path": "docs/use-cases.md",
+    "summary": "Examples of documents, dashboards, prototypes, project trackers, and cross-agent work."
+  }
+]

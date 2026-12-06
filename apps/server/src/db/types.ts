@@ -132,6 +132,8 @@ export interface Artifact {
   legalHoldReason: string | null;
   /** RD-3: public artifact may be framed by EMBED_FRAME_ANCESTORS origins. */
   embedEnabled: boolean;
+  publicNoticeEnabled: boolean;
+  focusModeDefault: boolean;
   /** M24: agent curio_patch/curio_update calls become staged proposals. */
   agentProposalLock: boolean;
   /** M27: discoverable as an organization template (`scope: "templates"`). */

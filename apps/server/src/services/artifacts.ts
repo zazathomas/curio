@@ -246,6 +246,8 @@ export interface ArtifactView {
   connector_tools: string[];
   storage_mode: 'shared' | 'personal' | null;
   public: boolean;
+  public_notice_enabled: boolean;
+  focus_mode_default: boolean;
   agent_share_lock: boolean;
   /** M24: agent edits are staged as proposals while this is on. */
   agent_proposal_lock: boolean;
@@ -1201,6 +1203,8 @@ export class ArtifactService {
       connector_tools: artifact.connectorTools,
       storage_mode: artifact.storageMode,
       public: artifact.public,
+      public_notice_enabled: artifact.publicNoticeEnabled,
+      focus_mode_default: artifact.focusModeDefault,
       agent_share_lock: artifact.agentShareLock,
       agent_proposal_lock: artifact.agentProposalLock,
       is_template: artifact.isTemplate,
@@ -1799,6 +1803,26 @@ export class ArtifactService {
       details: { slug, expires_at: expiresAt, operator },
     });
     return { slug, expires_at: expiresAt };
+  }
+
+  async setFocusModeDefault(actor: Actor, slug: string, enabled: boolean): Promise<{ focus_mode_default: boolean }> {
+    const policy = await this.policy.get();
+    const access = await resolveAccess(this.repo, actor, slug, { policy });
+    if (!hasRole(access.role, 'owner')) throw accessDenied();
+    const now = Date.now();
+    await this.repo.setArtifactFocusModeDefault(access.artifact.id, enabled, now);
+    await recordAudit(this.repo, {
+      ts: now,
+      actorType: actor.via === 'agent' ? 'agent' : 'human',
+      actorId: actor.userId,
+      action: 'artifact.focus_mode_default_updated',
+      artifactId: access.artifact.id,
+      ip: actor.ip,
+      userAgent: actor.userAgent,
+      sessionId: actor.sessionId,
+      details: { focus_mode_default: enabled },
+    });
+    return { focus_mode_default: enabled };
   }
 
   async setMaxVersions(

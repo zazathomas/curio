@@ -1040,6 +1040,8 @@ export const groupMemberSchema = z
   });
 
 export const embedToggleSchema = z.object({ embed_enabled: z.boolean() }).strict();
+export const publicNoticeToggleSchema = z.object({ public_notice_enabled: z.boolean() }).strict();
+export const focusModeDefaultSchema = z.object({ focus_mode_default: z.boolean() }).strict();
 
 export const legalHoldSchema = z
   .object({
@@ -1326,6 +1328,14 @@ export const bridgeDownloadSchema = z
 
 export const bridgeReadySchema = z.object({ type: z.literal('curio:ready') }).strict();
 
+// Artifact-local URL state, not a navigation target or other page state.
+export const artifactFragmentSchema = z.string().max(512).regex(/^(?:[\w/-]|%[\da-fA-F]{2})*$/);
+const bridgeFragmentSubscribeSchema = z.object({ type: z.literal('curio:fragment:subscribe') }).strict();
+const bridgeFragmentSetSchema = z.object({
+  type: z.literal('curio:fragment:set'),
+  fragment: artifactFragmentSchema,
+}).strict();
+
 export const bridgeErrorSchema = z
   .object({
     type: z.literal('curio:error'),
@@ -1434,6 +1444,8 @@ export const bridgeSnapshotResultSchema = z
 
 export const bridgeMessageSchema = z.discriminatedUnion('type', [
   bridgeReadySchema,
+  bridgeFragmentSubscribeSchema,
+  bridgeFragmentSetSchema,
   bridgeDownloadSchema,
   bridgeStorageSchema,
   bridgeAiSchema,

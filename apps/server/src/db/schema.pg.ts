@@ -114,6 +114,8 @@ export const artifacts = pgTable(
     legalHold: boolean('legal_hold').notNull().default(false),
     legalHoldReason: text('legal_hold_reason'),
     embedEnabled: boolean('embed_enabled').notNull().default(false),
+    publicNoticeEnabled: boolean('public_notice_enabled').notNull().default(true),
+    focusModeDefault: boolean('focus_mode_default').notNull().default(false),
     public: boolean('public').notNull().default(false),
     agentShareLock: boolean('agent_share_lock').notNull().default(false),
     sessionId: text('session_id'),

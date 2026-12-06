@@ -1,0 +1,44 @@
+---
+name: Sync Curio docs
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - 'docs/**'
+      - 'README.md'
+      - 'CONTRIBUTING.md'
+      - 'SECURITY.md'
+      - 'packages/curio-mcp/SKILL.md'
+      - 'scripts/docs-artifact/**'
+      - 'scripts/sync-docs-artifact.mjs'
+      - '.github/workflows/sync-docs.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: curio-docs-artifact
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    if: >-
+      github.repository == 'zazathomas/curio' &&
+      github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # Always publish current main, including when rerunning an old job.
+          ref: main
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Publish documentation to Curio
+        env:
+          CURIO_DOCS_TOKEN: ${{ secrets.CURIO_DOCS_TOKEN }}
+        run: node scripts/sync-docs-artifact.mjs "$(git rev-parse HEAD)"

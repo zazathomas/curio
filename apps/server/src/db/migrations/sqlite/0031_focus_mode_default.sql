@@ -1,0 +1,1 @@
+ALTER TABLE artifacts ADD COLUMN focus_mode_default INTEGER NOT NULL DEFAULT 0;

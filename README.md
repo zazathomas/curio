@@ -1,18 +1,18 @@
 <div align="center">
   <img src="apps/web/public/icons/curio.svg" alt="Curio logo" width="84" height="84" />
   <h1>Curio</h1>
-  <p><strong>Self-hostable, agent-agnostic artifacts platform.</strong></p>
+  <p><strong>A self-hosted home for work you create with AI agents.</strong></p>
   <p>
-    Any MCP-capable client (Claude Code, pi, opencode, Codex, IDEs, web chats) can create, patch,
-    diff, read, comment on, and share artifacts.<br />
-    Humans open a browser to view them rendered, co-edit in real time, and hand work back to any agent.
+    Agents connect through the Model Context Protocol (MCP) to publish reports, dashboards, diagrams,
+    and prototypes as versioned artifacts. You can open them in a browser to edit, comment, or share
+    them, then hand them back to any connected agent for another pass.
   </p>
   <p>
     <a href="#quick-start">Quick Start</a> &middot;
     <a href="#connect-an-agent">Connect an Agent</a> &middot;
     <a href="#deployment">Deployment</a> &middot;
     <a href="#security-model">Security Model</a> &middot;
-    <a href="docs/README.md">Documentation</a>
+    <a href="https://curio.z3cyber.dev/a/noble-ridge-4b0185">Documentation</a>
   </p>
 </div>
 
@@ -34,6 +34,8 @@
 
 ## Overview
 
+Owners and co-owners can choose **Open in Focus mode by default** from an artifact’s actions menu. Everyone who opens it starts with the app controls hidden. Viewers can exit Focus mode for that visit without changing the default for anyone else.
+
 | Pillar | What Curio Provides |
 |---|---|
 | **Open artifact formats** | `text/html` (single file or multi-file bundle), `application/vnd.curio.react` (server-side TSX + offline `@curio/ui`, `@tanstack/react-table`, `@xyflow/react`, `motion/react`), `text/markdown`, `application/vnd.curio.slides`, `application/vnd.excalidraw+json`, `application/vnd.curio.board+json` (instant-edit Kanban/List task boards with `{ version: 1, columns: [{ id, title }], cards }`, `epic`/`task`/`subtask` hierarchy, positional DnD, 3-way merge, rolling versions, and threaded agent card comments), `image/svg+xml`, Mermaid, code/plain snippets, CSV, and JSON. |
@@ -46,8 +48,12 @@
 
 ## Documentation
 
+The [Curio docs](https://curio.z3cyber.dev/a/noble-ridge-4b0185) are themselves a Curio artifact. You can also browse the [docs in this repository](docs/README.md).
+
 | Guide | Topics Covered |
 |---|---|
+| **[Use Cases](docs/use-cases.md)** | Examples for documents, dashboards, prototypes, project boards, diagrams, data reviews, and agent handoffs |
+| **[ChatGPT & Claude Web](docs/web-connectors.md)** | Add Curio as a custom MCP connection and install the skill in either web app |
 | **[Agent & MCP Setup](docs/agents.md)** | `pi`, Claude Code, Codex, opencode, Tailscale Aperture, OAuth 2.1 & `local`/`magic_link` auth, `curio-mcp` CLI |
 | **[Always-On Multi-Agent Daemon](docs/always-on-agents.md)** | Run multiple named `pi`, Claude Code, Codex, and opencode agents against Curio comments with status reactions |
 | **[Building Live Artifacts](docs/live-artifacts.md)** | Zero-reload live dashboards via `window.curio.storage.onChange`, scheduled connectors, and agent push updates |
@@ -112,6 +118,8 @@ pnpm start
 ---
 
 ## Connect an Agent
+
+Using a browser chat? See [Use Curio in ChatGPT and Claude on the web](docs/web-connectors.md) for connector setup, skill uploads, and OAuth compatibility notes.
 
 Authenticate via **OAuth 2.1** (`npx -y curio-mcp login --url https://curio.example.com`) or mint a scoped token in **Settings → API tokens** (default scopes: `curio:read`, `curio:write`, `curio:export`).
 

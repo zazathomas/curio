@@ -2,6 +2,8 @@
 
 Curio exposes a **Streamable HTTP MCP endpoint** at `${BASE_URL}/mcp` (with built-in **OAuth 2.1** discovery + dynamic client registration) plus a Node 18+ **stdio connector & human CLI** (`npx -y curio-mcp`). Every MCP host shares the same tools, `curio://` resources, resource subscriptions, and scoped credentials.
 
+Using ChatGPT or Claude in a browser? Follow the [web connector and skill setup guide](web-connectors.md).
+
 ## Table of Contents
 
 - [1. Scopes Reference](#1-scopes-reference)

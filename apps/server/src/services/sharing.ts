@@ -333,6 +333,7 @@ export interface SharingView {
   pending_invites: PendingInviteView[];
   public: boolean;
   embed_enabled: boolean;
+  public_notice_enabled: boolean;
   embed_allowed_origins: string[];
   agent_share_lock: boolean;
   /** M24: every agent edit becomes a staged proposal until an editor merges it. */
@@ -410,6 +411,7 @@ export class SharingService {
       pending_invites: pendingInvites,
       public: access.artifact.public,
       embed_enabled: access.artifact.embedEnabled,
+      public_notice_enabled: access.artifact.publicNoticeEnabled,
       embed_allowed_origins: this.deps.config?.EMBED_FRAME_ANCESTORS ?? [],
       agent_share_lock: access.artifact.agentShareLock,
       agent_proposal_lock: access.artifact.agentProposalLock,
@@ -1140,6 +1142,19 @@ export class SharingService {
    * artifact stays public, the operator keeps public links enabled, and an allowlist is
    * configured. Clearing any of those drops the widening on the next render (AD-2).
    */
+  async setPublicNotice(actor: Actor, slug: string, enabled: boolean): Promise<{ public_notice_enabled: boolean }> {
+    const policy = await this.deps.policy.get();
+    const access = await resolveAccess(this.deps.repo, actor, slug, { policy });
+    assertCan(access, 'public_link', policy);
+    await this.deps.repo.setArtifactPublicNoticeEnabled(access.artifact.id, enabled, Date.now());
+    await recordAudit(this.deps.repo, {
+      ts: Date.now(), actorType: actor.via === 'agent' ? 'agent' : 'human', actorId: actor.userId,
+      action: enabled ? 'share.public_notice_enabled' : 'share.public_notice_disabled', artifactId: access.artifact.id,
+      ip: actor.ip, sessionId: actor.sessionId, details: { slug },
+    });
+    return { public_notice_enabled: enabled };
+  }
+
   async setEmbed(
     actor: Actor,
     slug: string,

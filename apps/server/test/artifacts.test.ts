@@ -34,6 +34,46 @@ async function createArtifact(
   return { status: res.status, body: res.body as Record<string, unknown> };
 }
 
+describe('artifact Focus mode default', () => {
+  it('is owner-managed, applies to public and historical reads, and does not create a version', async () => {
+    const h = await createHarness({ env: { POLICY_PUBLIC_LINKS: 'true' } });
+    harness = h;
+    const owner = await signIn(h);
+    const created = await createArtifact(h, owner, {
+      title: 'Focus default', type: 'text/plain', content: 'Version one',
+    });
+    expect(created.status).toBe(201);
+    const url = `/api/v1/artifacts/${created.body.slug}`;
+    const mutate = (suffix: string, method: string, body: unknown, cookie = owner) =>
+      jsonRequest(h.app, url + suffix, {
+        method, body: JSON.stringify(body),
+        headers: { cookie: `curio_session=${cookie}`, origin: h.config.baseUrl },
+      });
+    const setFocus = (enabled: unknown, cookie = owner) =>
+      mutate('/focus-mode-default', 'PUT', { focus_mode_default: enabled }, cookie);
+
+    expect((await mutate('/share', 'POST', { emails: ['editor@example.com'], role: 'editor' })).status).toBe(200);
+    const editor = await signIn(h, 'editor@example.com');
+    expect((await mutate('/public', 'POST', { public: true })).status).toBe(200);
+    expect((await mutate('', 'PUT', { content: 'Version two', parent_version: 1 })).status).toBe(200);
+    const initial = await jsonRequest(h.app, url);
+    expect(initial.body).toMatchObject({ focus_mode_default: false, current_version: 2 });
+    expect((await setFocus(true, editor)).status).toBe(403);
+    expect((await setFocus('true')).status).toBe(400);
+    expect((await setFocus(true)).body).toEqual({ focus_mode_default: true });
+
+    const live = await jsonRequest(h.app, url, { headers: { 'if-none-match': initial.headers.get('etag') ?? '' } });
+    expect(live.status).toBe(200);
+    expect(live.body).toMatchObject({ focus_mode_default: true, current_version: 2 });
+    expect((await jsonRequest(h.app, `${url}?version=1`, { headers: { cookie: `curio_session=${editor}` } })).body)
+      .toMatchObject({ role: 'editor', focus_mode_default: true, version: { version: 1 } });
+    expect((await jsonRequest(h.app, `${url}?version=1`)).body)
+      .toMatchObject({ role: null, focus_mode_default: true, version: { version: 2 } });
+    expect((await setFocus(false)).body).toEqual({ focus_mode_default: false });
+    expect(await h.repo.listAudit({ action: 'artifact.focus_mode_default_updated' })).toHaveLength(2);
+  });
+});
+
 describe('artifact create (LC-1, CM-1..CM-5)', () => {
   it('creates a markdown artifact with version 1 and canonical URLs', async () => {
     harness = await createHarness();
@@ -61,7 +101,7 @@ describe('artifact create (LC-1, CM-1..CM-5)', () => {
     expect(view.version.version).toBe(1);
     // RD-9: private, revalidating cache headers + content-sha256/version ETag.
     expect(fetched.headers.get('cache-control')).toBe('private, max-age=0, must-revalidate');
-    expect(fetched.headers.get('etag')).toMatch(/^"[0-9a-f]{64}-v1"$/);
+    expect(fetched.headers.get('etag')).toMatch(/^"[0-9a-f]{64}-v1-f0"$/);
 
     const revalidated = await jsonRequest(harness.app, `/api/v1/artifacts/${created.body.slug}`, {
       headers: { cookie: `curio_session=${cookie}`, 'if-none-match': fetched.headers.get('etag') ?? '' },

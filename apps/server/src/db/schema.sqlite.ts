@@ -114,6 +114,8 @@ export const artifacts = sqliteTable(
     legalHold: integer('legal_hold').notNull().default(0),
     legalHoldReason: text('legal_hold_reason'),
     embedEnabled: integer('embed_enabled').notNull().default(0),
+    publicNoticeEnabled: integer('public_notice_enabled').notNull().default(1),
+    focusModeDefault: integer('focus_mode_default').notNull().default(0),
     public: integer('public').notNull().default(0),
     agentShareLock: integer('agent_share_lock').notNull().default(0),
     sessionId: text('session_id'),

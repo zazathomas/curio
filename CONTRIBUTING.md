@@ -6,6 +6,14 @@ Keep pull requests focused and include regression tests for behavior changes. Fo
 
 The [CI workflow](.github/workflows/ci.yml) runs lint, type checks, SQLite and PostgreSQL tests, browser tests, and Docker and Helm checks. Check it on your pull request before merging. Do not commit `.env` files, local databases, artifact uploads, or test output.
 
+## Publishing the Curio docs
+
+The [hosted docs](https://curio.z3cyber.dev/a/noble-ridge-4b0185) mirror the Markdown under `docs/`. Edit the repository rather than the live artifact. The **Sync Curio docs** workflow publishes changes from `main`; to sync on demand, use **Actions → Sync Curio docs → Run workflow** on `main`.
+
+For initial setup, add a GitHub Actions secret called `CURIO_DOCS_TOKEN`. Use a Curio token with only `curio:read` and `curio:write`, scoped to `noble-ridge-4b0185`, from an account that can edit the artifact. The workflow updates the existing artifact, so its URL and access settings stay the same.
+
+Click `#` next to a heading and copy the browser address to share that section. Keep existing page IDs in `scripts/docs-artifact/pages.json` and published heading text stable to avoid breaking links. The Curio deployment must be running a build that supports artifact section links for these URLs to work.
+
 ## First publication (maintainers)
 
 - Review the files for the first commit with `git status --short` and `git diff --cached --stat`. Check that they contain no local configuration or user data.

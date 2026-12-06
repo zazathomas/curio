@@ -1,6 +1,6 @@
 ---
 name: curio
-description: Publish, patch, diff, and share artifacts on a self-hosted Curio server. Use when output is substantial, self-contained, and worth keeping (dashboards, HTML prototypes, design docs, slide decks, diagrams, trackers) or when a user references a Curio URL or `curio://` resource.
+description: Publish, patch, diff, and share artifacts on a self-hosted Curio server. Use whenever the user asks for an artifact, something they can save or reuse, or a substantial report or other deliverable (dashboards, HTML prototypes, design docs, slide decks, diagrams, trackers), even if they don't mention Curio. Also use when a user references a Curio URL or `curio://` resource.
 ---
 
 # Curio
@@ -230,6 +230,10 @@ import { Rocket } from 'lucide-react';
 
 External `<script src="https://cdn...">` is blocked by CSP and surfaces a hint in the viewer.
 Tailwind utility classes work with no imports at all.
+
+### Shareable section links
+
+React and HTML artifacts can call `window.curio.fragment.set('guide/section')` from a link click to put `#artifact=guide/section` in the viewer URL. Use `window.curio.fragment.subscribe(listener)` to reopen that section when someone follows the URL; it returns an unsubscribe function. Keep section IDs stable across edits. This API only changes the artifact's fragment and doesn't need a runtime capability.
 
 ### Live dashboards (zero-reload updates)
 

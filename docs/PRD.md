@@ -183,14 +183,16 @@ Requirement groups: CM content model, LC lifecycle, ED direct editing and collab
 - RD-6 `MessageChannel` capability bridge (fixes revision 4's opaque-origin bug):
   - Because `sandbox="allow-scripts"` without `allow-same-origin` gives the iframe an opaque `"null"` origin, checking `event.origin === RENDER_ORIGIN` will fail.
   - Instead, on iframe `load`, the parent viewer shell creates a `MessageChannel`, transfers `port2` to `iframe.contentWindow` via `postMessage({ type: "curio:init" }, "*", [port2])` after verifying `iframe.contentWindow`, and communicates exclusively over `port1`/`port2`.
-  - A thin injected runtime (`window.curio`) inside the sandbox exposes only the declared capabilities (`window.curio.download(...)`, and in Phase 2/3 `window.curio.storage.*`, `window.curio.ai.complete(...)`).
+  - A thin injected runtime (`window.curio`) inside the sandbox exposes privileged APIs only for declared capabilities (`window.curio.download(...)`, and in Phase 2/3 `window.curio.storage.*`, `window.curio.ai.complete(...)`).
   - The parent frame validates message schemas, checks the version's declared capabilities, checks viewer consent, and calls `BASE_URL` using the viewer's session. The sandbox never holds cookies, tokens, or API keys.
+  - Artifact section links use `window.curio.fragment.subscribe(listener)` and `window.curio.fragment.set(fragment)` over the same port. The viewer reads and writes only the current artifact URL's `#artifact=` fragment, with schema validation and a focused-iframe user activation requirement for writes. This UI state cannot change the viewer's path, query, or origin and does not grant API access.
   - Exports reuse the same port: on `curio:capture-snapshot` the frame replies with `curio:snapshot-result`, a script-stripped copy of its rendered DOM with active stylesheets inlined and `<canvas>` contents rasterized to PNG. The parent validates the reply and size-caps it (`MAX_RENDERED_HTML_BYTES`, 16 MB) before handing it to the export worker, which never executes artifact scripts.
 - RD-7 Live viewer updates (Phase 1): an SSE stream per artifact (`/api/artifacts/{slug}/events`) pushes version updates so open viewers refresh automatically without losing scroll/anchor context where possible.
 - RD-8 Error round-trip and cross-agent handoff:
   - Runtime/render errors captured from the iframe surface a "Copy error for your agent" button producing a concise prompt with artifact slug, URL, version, and stack trace.
   - Every artifact header includes a "Continue in any agent" button that copies a tool-agnostic handoff prompt (`Fetch artifact <slug> (<url>) at version <n> using curio_get / curio_diff and ...`).
-- RD-9 Cache headers: authorized artifact responses carry `Cache-Control: private, max-age=0, must-revalidate` and an ETag of `content_sha256`.
+- RD-9 Cache headers: authorized artifact responses carry `Cache-Control: private, max-age=0, must-revalidate`. The ETag includes the content hash, version number, and Focus mode default.
+- Artifact view preference: owners and co-owners set `focus_mode_default` via `PUT /api/v1/artifacts/:slug/focus-mode-default` (agent REST credentials also need `curio:write`). It defaults to `false` and applies to all authorized viewers, including public-link visitors and viewers of retained versions. Changing it does not create a content version. Viewers may exit Focus mode until they reopen the artifact; this does not change access rules or the saved default.
 
 ### 4.6 Per-artifact storage (Phase 2)
 
