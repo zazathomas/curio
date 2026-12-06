@@ -2,8 +2,8 @@
  * Regression suite for PHASE-1-VALIDATION items 6 and 7.
  *
  * 6. HL-2 executors must not swap the shared confirmation gate (TOCTOU).
- * 7. Adding a privileged capability to a shared artifact needs a human confirmation,
- *    and approval commits the queued version.
+ * 7. Adding a privileged capability (`storage`, `ai.complete`, `connectors` — RT-5) to a shared
+ *    artifact needs a human confirmation, and approval commits the queued version.
  */
 
 import { afterEach, describe, expect, it } from 'vitest';
@@ -26,8 +26,11 @@ interface PendingBody {
 }
 
 describe('RT-5 privileged capability confirmation (HL-2)', () => {
+  // `storage` is a privileged capability (RT-5) and needs operator policy to be enabled.
+  const privileged = { env: { CAP_STORAGE: 'true' } };
+
   it('queues an agent capability addition on a shared artifact and applies it on approval', async () => {
-    harness = await createHarness();
+    harness = await createHarness(privileged);
     const owner = await signIn(harness, 'rt5-owner@example.com');
     const artifact = await createArtifact(harness, owner);
     await grant(harness, artifact.id, 'teammate@example.com', 'viewer');
@@ -35,7 +38,7 @@ describe('RT-5 privileged capability confirmation (HL-2)', () => {
 
     const res = await agentRequest(harness, token, `/api/v1/artifacts/${artifact.slug}`, {
       method: 'PUT',
-      body: { capabilities: ['downloads'], parent_version: 1 },
+      body: { capabilities: ['storage'], parent_version: 1 },
     });
     expect(res.status).toBe(200);
     const body = res.body as PendingBody;
@@ -57,9 +60,9 @@ describe('RT-5 privileged capability confirmation (HL-2)', () => {
     expect(approved.status).toBe(200);
     const after = await harness.repo.findArtifactBySlug(artifact.slug);
     expect(after?.currentVersion).toBe(2);
-    expect(after?.capabilities).toEqual(['downloads']);
+    expect(after?.capabilities).toEqual(['storage']);
     const version = await harness.repo.findVersion(artifact.id, 2);
-    expect(version?.capabilities).toEqual(['downloads']);
+    expect(version?.capabilities).toEqual(['storage']);
     expect(version?.content).toBe('# v1\n');
 
     // The approval is audited as a human decision, and the queued write as an agent one.
@@ -70,32 +73,32 @@ describe('RT-5 privileged capability confirmation (HL-2)', () => {
   });
 
   it('does not queue when nobody else can reach the artifact', async () => {
-    harness = await createHarness();
+    harness = await createHarness(privileged);
     const owner = await signIn(harness, 'rt5-unshared@example.com');
     const artifact = await createArtifact(harness, owner);
     const token = await mintToken(harness, owner.userId, ['curio:read', 'curio:write']);
 
     const res = await agentRequest(harness, token, `/api/v1/artifacts/${artifact.slug}`, {
       method: 'PUT',
-      body: { capabilities: ['downloads'], parent_version: 1 },
+      body: { capabilities: ['storage'], parent_version: 1 },
     });
     expect(res.status).toBe(200);
     expect((res.body as PendingBody).pending_confirmation).toBeUndefined();
     expect((res.body as PendingBody).version).toBe(2);
-    expect((await harness.repo.findArtifactBySlug(artifact.slug))?.capabilities).toEqual(['downloads']);
+    expect((await harness.repo.findArtifactBySlug(artifact.slug))?.capabilities).toEqual(['storage']);
     expect(await harness.repo.listPendingActionsForUser(owner.userId)).toHaveLength(0);
   });
 
   it('does not queue a capability the artifact already declares', async () => {
-    harness = await createHarness();
+    harness = await createHarness(privileged);
     const owner = await signIn(harness, 'rt5-existing@example.com');
-    const artifact = await createArtifact(harness, owner, { capabilities: ['downloads'] });
+    const artifact = await createArtifact(harness, owner, { capabilities: ['storage'] });
     await grant(harness, artifact.id, 'reader@example.com', 'viewer');
     const token = await mintToken(harness, owner.userId, ['curio:read', 'curio:write']);
 
     const res = await agentRequest(harness, token, `/api/v1/artifacts/${artifact.slug}`, {
       method: 'PUT',
-      body: { capabilities: ['downloads'], content: '# v2\n', parent_version: 1 },
+      body: { capabilities: ['storage'], content: '# v2\n', parent_version: 1 },
     });
     expect(res.status).toBe(200);
     expect((res.body as PendingBody).pending_confirmation).toBeUndefined();
@@ -104,7 +107,7 @@ describe('RT-5 privileged capability confirmation (HL-2)', () => {
   });
 
   it('queues a capability added through curio_patch and applies it on approval', async () => {
-    harness = await createHarness();
+    harness = await createHarness(privileged);
     const owner = await signIn(harness, 'rt5-patch@example.com');
     const artifact = await createArtifact(harness, owner);
     await grant(harness, artifact.id, 'reviewer@example.com', 'contributor');
@@ -114,7 +117,7 @@ describe('RT-5 privileged capability confirmation (HL-2)', () => {
       method: 'PATCH',
       body: {
         parent_version: 1,
-        capabilities: ['downloads'],
+        capabilities: ['storage'],
         patches: [{ search: '# v1', replace: '# v2 patched' }],
       },
     });
@@ -130,12 +133,12 @@ describe('RT-5 privileged capability confirmation (HL-2)', () => {
     expect(approved.status).toBe(200);
     const after = await harness.repo.findArtifactBySlug(artifact.slug);
     expect(after?.currentVersion).toBe(2);
-    expect(after?.capabilities).toEqual(['downloads']);
+    expect(after?.capabilities).toEqual(['storage']);
     expect((await harness.repo.findVersion(artifact.id, 2))?.content).toBe('# v2 patched\n');
   });
 
   it('still enforces the artifact role before queueing anything', async () => {
-    harness = await createHarness();
+    harness = await createHarness(privileged);
     const owner = await signIn(harness, 'rt5-role-owner@example.com');
     const artifact = await createArtifact(harness, owner);
     await grant(harness, artifact.id, 'viewer-agent@example.com', 'viewer');
@@ -144,7 +147,7 @@ describe('RT-5 privileged capability confirmation (HL-2)', () => {
 
     const res = await agentRequest(harness, token, `/api/v1/artifacts/${artifact.slug}`, {
       method: 'PUT',
-      body: { capabilities: ['downloads'], parent_version: 1 },
+      body: { capabilities: ['storage'], parent_version: 1 },
     });
     expect(res.status).toBe(403);
     expect(res.body).toMatchObject({ error: 'access_denied' });

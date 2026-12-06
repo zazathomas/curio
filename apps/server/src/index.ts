@@ -432,10 +432,37 @@ export async function createApp(options: CreateAppOptions): Promise<CurioApp> {
     const owner = await repo.findUserById(action.requestedBy);
     const artifact = action.artifactId ? await repo.findArtifactById(action.artifactId) : undefined;
     if (!owner || !artifact) throw new ServiceError(404, 'not_found', 'Artifact no longer exists.');
-    const now = Date.now();
-    await repo.softDeleteArtifact(artifact.id, now, now + 30 * 24 * 3600 * 1000);
-    broker.revokeArtifact(artifact.id, { type: 'artifact_deleted', updated_at: now });
-    return { summary: `Deleted "${artifact.title}". It can be purged after 30 days.` };
+    const agentActor = {
+      ...ANONYMOUS_ACTOR,
+      kind: 'agent' as const,
+      via: 'agent' as const,
+      userId: owner.id,
+      email: owner.email,
+      user: owner,
+      tokenId: action.tokenId,
+      clientName: 'agent',
+    };
+    // Replay through the artifact service so the approved delete re-checks legal hold and
+    // the requester's role, writes the `artifact.deleted` audit row, revokes broker access,
+    // and applies the live RETENTION_PURGE_GRACE_DAYS. `skipDeleteGate` marks this approval
+    // as the gate (the executor must not queue a second confirmation).
+    const result = await artifacts.remove(agentActor, artifact.slug, { skipDeleteGate: true });
+    if (!result.deleted) {
+      throw new ServiceError(409, 'confirmation_required', 'This delete still requires human confirmation.');
+    }
+    const purgeNote =
+      result.grace_days > 0
+        ? `It can be purged after ${result.grace_days} day${result.grace_days === 1 ? '' : 's'}.`
+        : 'It is eligible for purge on the next retention sweep.';
+    return {
+      summary: `Deleted "${artifact.title}". ${result.permanent ? '' : purgeNote}`.trim(),
+      details: {
+        slug: artifact.slug,
+        permanent: result.permanent,
+        purge_after: result.purge_after,
+        grace_days: result.grace_days,
+      },
+    };
   });
 
   /** RT-5: replay the queued version write (with the new capability) after approval. */
