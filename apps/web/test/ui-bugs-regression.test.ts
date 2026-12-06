@@ -334,6 +334,105 @@ describe('confirm-action and confirmations pages', () => {
     );
   });
 
+  /* Decision outcome vs. already-resolved notice: the bug stacked both banners. */
+  it('renders the decision banner, the already-resolved notice, the expiry notice, and the form as mutually exclusive branches', () => {
+    // One ternary chain in a fixed order: a decision taken in this view wins over the resolved
+    // state the refetch reports, so the "already" notice can never render beside it.
+    expect(confirmAction).toMatch(
+      /\{result \? \(\s*<p className="[^"]*" role="status">\s*\{result\}\s*<\/p>\s*\) : resolved \? \(/,
+    );
+    expect(confirmAction).toMatch(
+      /\) : resolved \? \(\s*<p className="[^"]*">\s*This request was already \{confirmation\.resolution\}\.\s*<\/p>\s*\) : expired \? \(/,
+    );
+    expect(confirmAction).toMatch(
+      /\) : expired \? \(\s*<p className="[^"]*">\s*This request expired\. The agent must ask again\.\s*<\/p>\s*\) : \(\s*<div className="space-y-3">/,
+    );
+    // The old layout closed the result branch with `: null` and rendered `resolved` separately.
+    expect(confirmAction).not.toMatch(/\{result\}\s*<\/p>\s*\) : null\}/);
+    expect(confirmAction.match(/This request was already \{confirmation\.resolution\}\./g)).toHaveLength(1);
+    expect(confirmAction.match(/role="status"/g)).toHaveLength(1);
+  });
+
+  it('records a decision locally, refreshes best-effort, and never reports a failed refetch as an error', () => {
+    const decide = handlerBody(confirmAction, 'const decide = async');
+    expect(decide).toContain('setActionError(null);');
+    expect(decide).toContain('await api.decideConfirmation(id, decision, code.trim() || undefined)');
+    expect(decide).toContain("'Denied. Nothing was changed.'");
+    expect(decide).toMatch(
+      /setConfirmation\(\(current\) =>\s*current\s*\? \{ \.\.\.current, resolved_at: Date\.now\(\), resolution: decision === 'approve' \? 'approved' : 'denied' \}\s*: current,?\s*\);/,
+    );
+    // The optimistic update precedes the refetch, which is wrapped in its own try/catch.
+    expect(decide.indexOf('resolved_at: Date.now()')).toBeLessThan(decide.indexOf('await api.confirmation(id)'));
+    expect(decide).toMatch(
+      /try \{\s*setConfirmation\(await api\.confirmation\(id\)\);\s*\} catch \{[^}]*\}/,
+    );
+    // The nested catch only swallows the refetch; it must not touch the result or raise an error.
+    const refreshCatch = decide.match(/try \{\s*setConfirmation\(await api\.confirmation\(id\)\);\s*\} catch \{([^}]*)\}/)?.[1] ?? '';
+    expect(refreshCatch.replace(/\/\/[^\n]*/g, '').trim()).toBe('');
+  });
+
+  it('shows a failed decision as an inline alert and keeps the card and code input usable', () => {
+    const decide = handlerBody(confirmAction, 'const decide = async');
+    const catchBlock = decide.match(/\} catch \(err\) \{([^}]*)\}/)?.[1] ?? '';
+    expect(catchBlock).toContain(
+      "setActionError(err instanceof ApiError ? err.message : 'Could not record your decision.');",
+    );
+    // A rejected decide() never escalates to the full-page ErrorPage (that is for load failures).
+    expect(decide).not.toContain('setError(');
+    expect(catchBlock).not.toContain('setErrorStatus(');
+    expect(confirmAction).toContain('const [actionError, setActionError] = useState<string | null>(null);');
+
+    // The alert is styled like the other inline danger notices and lives inside the form branch,
+    // after the code input and helper copy, so a mistyped code can be corrected in place.
+    const form = between(confirmAction, '<div className="space-y-3">', null);
+    expect(form).toMatch(
+      /<p\s+className="border border-\[var\(--color-danger\)\] bg-\[var\(--color-danger-soft\)\] px-3 py-2 text-sm text-\[var\(--color-danger\)\]"\s+role="alert"\s+data-testid="confirmation-action-error"\s*>\s*\{actionError\}\s*<\/p>/,
+    );
+    expect(form).toContain('data-testid="confirmation-code-input"');
+    expect(form).toContain("void decide('approve')");
+    expect(form).toContain("void decide('deny')");
+    expect(form.indexOf('confirmation-code-input')).toBeLessThan(form.indexOf('role="alert"'));
+    expect(form.indexOf('role="alert"')).toBeLessThan(form.indexOf("void decide('approve')"));
+    expect(form).not.toMatch(/(?<![\w-])rounded(-[a-z0-9[\]-]+)?(?![\w-])/);
+
+    // Only the initial GET still owns the full-page error state.
+    expect(confirmAction).toMatch(/if \(error\) \{[\s\S]*?<ErrorPage\s+status=\{status\}/);
+    expect(confirmAction).not.toMatch(/if \(actionError\)/);
+  });
+
+  it('resets every piece of confirmation state when the route id changes, with a cancellation guard on the load', () => {
+    const effect =
+      confirmAction.match(/useEffect\(\(\) => \{([\s\S]*?)\n {2}\}, \[id, me\?\.authenticated\]\);/)?.[1] ?? '';
+    expect(effect, 'load effect keyed on id and authentication').not.toBe('');
+    for (const reset of [
+      'setConfirmation(null);',
+      'setResult(null);',
+      'setActionError(null);',
+      'setError(null);',
+      'setErrorStatus(null);',
+      "setCode('');",
+    ]) {
+      expect(effect, reset).toContain(reset);
+    }
+    // Resets run before the early return, so an unauthenticated visitor also starts clean.
+    expect(effect.indexOf("setCode('');")).toBeLessThan(effect.indexOf('if (!id || !me?.authenticated) return;'));
+    expect(effect).toContain('let cancelled = false;');
+    expect(effect).toContain('if (!cancelled) setConfirmation(loaded);');
+    expect(effect).toContain('if (cancelled) return;');
+    expect(effect).toMatch(/return \(\) => \{\s*cancelled = true;\s*\};/);
+    // A decision that settles after navigating to another confirmation is dropped, not shown there.
+    expect(effect).toContain('activeIdRef.current = id;');
+    const decide = handlerBody(confirmAction, 'const decide = async');
+    expect(decide.match(/if \(activeIdRef\.current !== id\) return;/g)).toHaveLength(2);
+  });
+
+  it('describes the confirmation code as applying to both approve and deny', () => {
+    expect(confirmAction).toContain('prove a human is approving or denying in this browser.');
+    expect(confirmAction).toContain('Enter the code shown above to approve or deny.');
+    expect(confirmAction).not.toContain('is approving in this browser.');
+    expect(confirmAction).not.toContain('above to approve.');
+  });
+
   it('replaces the bare Loading… flashes with structured skeletons', () => {
     expect(confirmAction).toContain("import { SkeletonConfirmationCard } from '../components/Skeleton';");
     expect(confirmAction).toMatch(/if \(!confirmation\) \{\s*return <SkeletonConfirmationCard \/>;\s*\}/);
