@@ -2,13 +2,20 @@
  * CLI handlers for `curio-mcp agent init|start|doctor`.
  */
 
-import { access, constants, mkdir, stat, writeFile } from 'node:fs/promises';
+import { execFile } from 'node:child_process';
+import { access, constants, mkdir, readFile, stat, writeFile } from 'node:fs/promises';
 import path from 'node:path';
+import { promisify } from 'node:util';
 import { readCredentials } from '../credentials.js';
 import {
   AGENT_RUNNERS,
+  DEFAULT_MAX_AGENT_HOPS,
+  DEFAULT_MAX_CONCURRENT_RUNS,
   DEFAULT_MAX_OUTPUT_BYTES,
+  DEFAULT_SESSION_MAX_TURNS,
   DEFAULT_TIMEOUT_MS,
+  agentConfigSchema,
+  agentsConfigSchema,
   defaultAgentsConfigPath,
   loadAgentsConfig,
   parseAgentsConfig,
@@ -22,7 +29,7 @@ const AGENT_HELP = `curio-mcp agent — always-on Curio multi-agent supervisor
 
 Usage:
   curio-mcp agent init [--config <path>] [--url <url>] [--name <handle>] [--runner pi|claude|codex|opencode] [--cwd <dir>] [--force]
-  curio-mcp agent start [--config <path>] [--name <handle>] [--runner pi|claude|codex|opencode] [--url <url>] [--bin <path>] [--cwd <dir>] [--model <id>] [--system <text>] [--catch-all] [--timeout-ms <ms>] [--no-keep-awake]
+  curio-mcp agent start [--config <path>] [--name <handle>] [--runner pi|claude|codex|opencode|acp] [--url <url>] [--bin <path>] [--cwd <dir>] [--model <id>] [--system <text>] [--catch-all] [--timeout-ms <ms>] [--max-concurrent-runs <n>] [--no-keep-awake]
   curio-mcp agent doctor [--config <path>] [--url <url>] [--json]
 
 Config:
@@ -106,6 +113,45 @@ async function findExecutable(bin: string): Promise<string | null> {
   return null;
 }
 
+const execFileAsync = promisify(execFile);
+
+async function isGitRepository(dir: string): Promise<boolean> {
+  try {
+    const { stdout } = await execFileAsync('git', ['-C', dir, 'rev-parse', '--is-inside-work-tree']);
+    return stdout.trim() === 'true';
+  } catch {
+    return false;
+  }
+}
+
+/** Keys present in the raw JSON that the schema does not know (top level and per agent). */
+async function unknownConfigKeys(filePath: string): Promise<string[]> {
+  let raw: unknown;
+  try {
+    raw = JSON.parse(await readFile(filePath, 'utf8'));
+  } catch {
+    return [];
+  }
+  if (!raw || typeof raw !== 'object') return [];
+  const topKnown = new Set(Object.keys(agentsConfigSchema.innerType().shape));
+  const agentKnown = new Set(Object.keys(agentConfigSchema.shape));
+  const unknown: string[] = [];
+  for (const key of Object.keys(raw as Record<string, unknown>)) {
+    if (!topKnown.has(key)) unknown.push(key);
+  }
+  const agents = (raw as { agents?: unknown }).agents;
+  if (Array.isArray(agents)) {
+    agents.forEach((agent, index) => {
+      if (!agent || typeof agent !== 'object') return;
+      const label = typeof (agent as { name?: unknown }).name === 'string' ? `@${(agent as { name: string }).name}` : `agents[${index}]`;
+      for (const key of Object.keys(agent as Record<string, unknown>)) {
+        if (!agentKnown.has(key)) unknown.push(`${label}.${key}`);
+      }
+    });
+  }
+  return unknown;
+}
+
 export interface AgentCliDeps {
   fetchFn?: FetchLike | undefined;
   stdout?: (text: string) => void;
@@ -133,9 +179,12 @@ export async function runAgentInit(args: ParsedAgentArgs, deps: AgentCliDeps = {
   const stored = await readCredentials();
   const url = stringFlag(args, 'url') ?? process.env.CURIO_URL?.trim() ?? stored?.base_url;
 
+  // Every tunable is written out with its default so the file documents itself.
   const config = parseAgentsConfig({
     ...(url ? { url } : {}),
     keep_awake: true,
+    max_concurrent_runs: DEFAULT_MAX_CONCURRENT_RUNS,
+    max_agent_hops: DEFAULT_MAX_AGENT_HOPS,
     agents: [
       {
         name,
@@ -144,6 +193,8 @@ export async function runAgentInit(args: ParsedAgentArgs, deps: AgentCliDeps = {
         catch_all: true,
         timeout_ms: DEFAULT_TIMEOUT_MS,
         max_output_bytes: DEFAULT_MAX_OUTPUT_BYTES,
+        session_max_turns: DEFAULT_SESSION_MAX_TURNS,
+        worktree: false,
       },
     ],
   });
@@ -183,6 +234,15 @@ export async function runAgentDoctor(args: ParsedAgentArgs, deps: AgentCliDeps =
       level: 'ok',
       detail: `Valid config at ${loaded.path} (${config.agents.length} agent${config.agents.length === 1 ? '' : 's'}: ${config.agents.map((a) => `@${a.name}`).join(', ')})`,
     });
+    // Zod strips unknown keys silently; a typo such as "session_max_turn" would just be ignored.
+    const unknown = await unknownConfigKeys(loaded.path);
+    if (unknown.length > 0) {
+      checks.push({
+        name: 'config_keys',
+        level: 'warn',
+        detail: `Unknown keys are ignored: ${unknown.join(', ')}`,
+      });
+    }
   } catch (error) {
     const exists = await fileExists(configPath);
     checks.push({
@@ -300,12 +360,14 @@ export async function runAgentDoctor(args: ParsedAgentArgs, deps: AgentCliDeps =
         detail: found ? `${bin} -> ${found}` : `Executable "${bin}" not found in PATH`,
       });
       const cwd = path.resolve(agent.cwd ?? process.cwd());
+      let cwdOk = false;
       try {
         const info = await stat(cwd);
+        cwdOk = info.isDirectory();
         checks.push({
           name: `cwd:${agent.name}`,
-          level: info.isDirectory() ? 'ok' : 'error',
-          detail: info.isDirectory() ? cwd : `${cwd} is not a directory`,
+          level: cwdOk ? 'ok' : 'error',
+          detail: cwdOk ? cwd : `${cwd} is not a directory`,
         });
       } catch {
         checks.push({
@@ -314,6 +376,40 @@ export async function runAgentDoctor(args: ParsedAgentArgs, deps: AgentCliDeps =
           detail: `Working directory does not exist: ${cwd}`,
         });
       }
+      if (agent.worktree === true && cwdOk) {
+        const repo = await isGitRepository(cwd);
+        checks.push({
+          name: `worktree:${agent.name}`,
+          level: repo ? 'ok' : 'error',
+          detail: repo
+            ? `will run in a git worktree of ${cwd} (branch curio-agent/${agent.name})`
+            : `worktree: true but ${cwd} is not a git repository`,
+        });
+      }
+    }
+    // Two agents editing the same checkout step on each other's working tree.
+    const byCwd = new Map<string, string[]>();
+    for (const agent of config.agents) {
+      if (agent.worktree === true) continue;
+      const cwd = path.resolve(agent.cwd ?? process.cwd());
+      byCwd.set(cwd, [...(byCwd.get(cwd) ?? []), agent.name]);
+    }
+    for (const [cwd, names] of byCwd) {
+      if (names.length < 2) continue;
+      checks.push({
+        name: 'shared_cwd',
+        level: 'warn',
+        detail: `${names.map((n) => `@${n}`).join(', ')} share ${cwd}; set "worktree": true on code-editing agents so they get separate git worktrees`,
+      });
+    }
+    if (config.max_agent_hops === 0) {
+      checks.push({ name: 'handoffs', level: 'ok', detail: 'agent-to-agent hand-offs disabled (max_agent_hops: 0)' });
+    } else if (config.agents.length > 1) {
+      checks.push({
+        name: 'handoffs',
+        level: 'ok',
+        detail: `agent-to-agent hand-offs enabled, ${config.max_agent_hops ?? DEFAULT_MAX_AGENT_HOPS} hops per card/thread between human comments`,
+      });
     }
   }
 
@@ -347,6 +443,7 @@ export async function resolveStartConfig(args: ParsedAgentArgs): Promise<AgentsC
   const flagPollMs = numberFlag(args, 'poll-ms');
   const flagTimeoutMs = numberFlag(args, 'timeout-ms');
   const flagMaxOutputBytes = numberFlag(args, 'max-output-bytes');
+  const flagMaxConcurrent = numberFlag(args, 'max-concurrent-runs');
   const flagKeepAwake = args.flags.get('no-keep-awake') === true ? false : args.flags.get('keep-awake') === true ? true : undefined;
 
   let config: AgentsConfig;
@@ -372,6 +469,7 @@ export async function resolveStartConfig(args: ParsedAgentArgs): Promise<AgentsC
       ...(flagUrl ? { url: flagUrl } : {}),
       ...(flagPollMs !== undefined ? { poll_ms: flagPollMs } : {}),
       ...(flagKeepAwake !== undefined ? { keep_awake: flagKeepAwake } : {}),
+      ...(flagMaxConcurrent !== undefined ? { max_concurrent_runs: flagMaxConcurrent } : {}),
       agents: [
         {
           name,
@@ -396,6 +494,7 @@ export async function resolveStartConfig(args: ParsedAgentArgs): Promise<AgentsC
     ...(flagUrl ? { url: flagUrl } : {}),
     ...(flagPollMs !== undefined ? { poll_ms: flagPollMs } : {}),
     ...(flagKeepAwake !== undefined ? { keep_awake: flagKeepAwake } : {}),
+    ...(flagMaxConcurrent !== undefined ? { max_concurrent_runs: flagMaxConcurrent } : {}),
     agents: config.agents.map((agent) => ({
       ...agent,
       ...(flagTimeoutMs !== undefined ? { timeout_ms: flagTimeoutMs } : {}),
@@ -417,17 +516,17 @@ export async function runAgentStart(args: ParsedAgentArgs, deps: AgentCliDeps = 
   });
   await supervisor.start();
 
-  await new Promise<void>((resolve) => {
-    let shuttingDown = false;
-    const shutdown = (): void => {
-      if (shuttingDown) return;
-      shuttingDown = true;
-      void supervisor.stop().finally(resolve);
-    };
-    process.once('SIGINT', shutdown);
-    process.once('SIGTERM', shutdown);
-  });
-  return 0;
+  let shuttingDown = false;
+  const shutdown = (): void => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    void supervisor.stop();
+  };
+  process.once('SIGINT', shutdown);
+  process.once('SIGTERM', shutdown);
+  // Resolves 0 after a clean stop, 1 when a fatal condition (e.g. every handle lease lost to
+  // another daemon) stopped the supervisor so a service manager restarts it cleanly.
+  return supervisor.waitForExit();
 }
 
 export async function runAgentCommand(argv: string[], deps: AgentCliDeps = {}): Promise<number> {

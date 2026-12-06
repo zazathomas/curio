@@ -233,7 +233,7 @@ function runProxyMode(): never {
   }
   process.on('SIGTERM', () => process.exit(0));
   process.on('SIGINT', () => process.exit(0));
-  const proxy = runProxy({ url, token });
+  const proxy = runProxy({ url, token, clientName: process.env.CURIO_CLIENT_NAME });
   void proxy.done.then(() => process.exit(0));
   // `runProxy` keeps the process alive on stdio; return type is never for the type checker.
   return undefined as never;

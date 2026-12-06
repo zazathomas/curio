@@ -4,8 +4,8 @@ import { APP_ORIGIN, createAgentToken, createArtifact, signIn } from './helpers'
 /**
  * Live agent step feed: an always-on agent daemon pushes tool calls to POST /api/v1/agents/progress
  * while it runs (ephemeral, SSE) and records the outcome with POST /api/v1/agents/run when done.
- * The daemon itself is exercised by scripts/lib/agent-run-events.test.mjs; here we drive the same
- * wire protocol a daemon would.
+ * The daemon itself is exercised by packages/curio-mcp/test/agent-supervisor.test.ts; here we drive
+ * the same wire protocol a daemon would.
  */
 
 /** The 🚫 reaction the daemon treats as "cancel this run". */

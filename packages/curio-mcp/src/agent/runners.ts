@@ -12,6 +12,7 @@
 import { spawn, type ChildProcess } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import path from 'node:path';
+import { stepDetail } from './run-events.js';
 
 export const RUNNER_KINDS = ['pi', 'claude', 'codex', 'opencode', 'acp'] as const;
 export type RunnerKind = (typeof RUNNER_KINDS)[number];
@@ -43,6 +44,10 @@ export interface RunnerRunOptions {
   extraArgs?: string[] | undefined;
   /** Directory storing per-artifact session files (used by `pi`). */
   sessionDir?: string | undefined;
+  /** Explicit session file for `pi` (overrides `sessionDir/<slug>.jsonl`; lets the supervisor rotate sessions). */
+  sessionFile?: string | undefined;
+  /** Seed appended to the deterministic Claude session UUID so a rotated session gets a fresh id. */
+  sessionSeed?: string | undefined;
   /** Optional server URL for `opencode run --attach <url>`. */
   attachUrl?: string | undefined;
   /** Mutable session state map read/updated across turns. */
@@ -62,6 +67,12 @@ export interface RunnerRunOptions {
 export interface RunnerResult {
   replyText: string;
   sessionId?: string | undefined;
+  /** Tool calls observed during the run (0 when the runner exposes no event stream). */
+  stepCount: number;
+  /** Name of the last tool that reported an error, when the runner exposes one. */
+  failedTool?: string | undefined;
+  /** True when the runner reported its own agent loop as aborted even though it exited 0. */
+  aborted?: boolean | undefined;
 }
 
 export interface RunnerAdapter {
@@ -88,6 +99,40 @@ export class RunnerTimeoutError extends Error {
     super(`Agent run timed out after ${timeoutMs}ms.`);
     this.name = 'RunnerTimeoutError';
   }
+}
+
+/** The runner process ended without a usable reply (non-zero exit, signal, or protocol error). */
+export class RunnerExitError extends Error {
+  constructor(
+    bin: string,
+    readonly exitCode: number | null,
+    readonly signal: NodeJS.Signals | null,
+    /** Short diagnostic (stderr / protocol error), for logs only — never persisted. */
+    readonly detail: string,
+    readonly failedTool?: string | undefined,
+  ) {
+    super(
+      `${bin} exited with ${signal ? `signal ${signal}` : `code ${String(exitCode)}`}${detail ? `: ${detail.slice(0, 400)}` : ''}`,
+    );
+    this.name = 'RunnerExitError';
+  }
+}
+
+/** The runner binary could not be started (ENOENT, EACCES, ...). */
+export class RunnerSpawnError extends Error {
+  constructor(
+    bin: string,
+    readonly code: string | undefined,
+    cause: Error,
+  ) {
+    super(`Failed to spawn ${bin}${code ? ` (${code})` : ''}: ${cause.message}`);
+    this.name = 'RunnerSpawnError';
+  }
+}
+
+function asSpawnError(bin: string, err: Error): RunnerSpawnError {
+  const code = (err as NodeJS.ErrnoException).code;
+  return new RunnerSpawnError(bin, typeof code === 'string' ? code : undefined, err);
 }
 
 /**
@@ -160,8 +205,9 @@ class BoundedText {
 }
 
 /** Deterministic RFC 4122 v4-formatted UUID for per-artifact sessions. */
-export function sessionUuidFor(agentName: string, slug: string): string {
-  const hex = createHash('sha256').update(`curio-daemon:${agentName}:${slug}`).digest('hex');
+export function sessionUuidFor(agentName: string, slug: string, seed?: string): string {
+  const material = seed ? `curio-daemon:${agentName}:${slug}#${seed}` : `curio-daemon:${agentName}:${slug}`;
+  const hex = createHash('sha256').update(material).digest('hex');
   return [
     hex.slice(0, 8),
     hex.slice(8, 12),
@@ -205,6 +251,41 @@ function truncateDetail(value: string | undefined): string | undefined {
   const trimmed = value.trim();
   if (!trimmed) return undefined;
   return trimmed.length > 120 ? `${trimmed.slice(0, 117)}...` : trimmed;
+}
+
+/** Tool names come from the runner's registry (incl. `server__tool` MCP names); anything else is dropped. */
+function safeToolName(value: unknown): string | undefined {
+  const name = String(value ?? '').trim();
+  return /^[A-Za-z0-9_.:-]{1,64}$/.test(name) ? name : undefined;
+}
+
+/** Per-run tool-call accounting shared by the streaming adapters. */
+class RunStats {
+  stepCount = 0;
+  failedTool: string | undefined;
+  aborted = false;
+  private lastDetail: string | undefined;
+  private readonly toolNames = new Map<string, string>();
+
+  /** Returns false when the step duplicates the previous one (retry loops do not flood the feed). */
+  start(toolCallId: unknown, toolName: unknown, detail: string | undefined): boolean {
+    this.stepCount += 1;
+    if (typeof toolCallId === 'string' && typeof toolName === 'string') this.toolNames.set(toolCallId, toolName);
+    if (detail !== undefined && detail === this.lastDetail) return false;
+    this.lastDetail = detail;
+    return true;
+  }
+
+  fail(toolCallId: unknown, toolName: unknown): void {
+    const resolved = safeToolName(toolName) ?? (typeof toolCallId === 'string' ? safeToolName(this.toolNames.get(toolCallId)) : undefined);
+    this.failedTool = resolved ?? 'tool';
+  }
+}
+
+function pathForPiSession(options: Pick<RunnerRunOptions, 'slug' | 'sessionDir' | 'sessionFile'>): string | undefined {
+  if (options.sessionFile) return options.sessionFile;
+  if (options.sessionDir) return path.join(options.sessionDir, `${options.slug}.jsonl`);
+  return undefined;
 }
 
 function asRecord(value: unknown): Record<string, unknown> | null {
@@ -298,11 +379,12 @@ function writeJsonLine(child: ChildProcess, payload: unknown): boolean {
  * 1. Pi runner (`pi --mode rpc` with `--session <slug>.jsonl -p` fallback)
  * ========================================================================== */
 
-export function buildPiRpcArgs(options: Pick<RunnerRunOptions, 'slug' | 'model' | 'system' | 'extraArgs' | 'sessionDir'>): string[] {
+export function buildPiRpcArgs(
+  options: Pick<RunnerRunOptions, 'slug' | 'model' | 'system' | 'extraArgs' | 'sessionDir' | 'sessionFile'>,
+): string[] {
   const args = ['--mode', 'rpc'];
-  if (options.sessionDir) {
-    args.push('--session', path.join(options.sessionDir, `${options.slug}.jsonl`));
-  }
+  const sessionFile = pathForPiSession(options);
+  if (sessionFile) args.push('--session', sessionFile);
   if (options.model?.trim()) args.push('--model', options.model.trim());
   if (options.system?.trim()) args.push('--append-system-prompt', options.system.trim());
   if (options.extraArgs?.length) args.push(...options.extraArgs);
@@ -310,12 +392,11 @@ export function buildPiRpcArgs(options: Pick<RunnerRunOptions, 'slug' | 'model' 
 }
 
 export function buildPiPrintArgs(
-  options: Pick<RunnerRunOptions, 'slug' | 'prompt' | 'model' | 'system' | 'extraArgs' | 'sessionDir'>,
+  options: Pick<RunnerRunOptions, 'slug' | 'prompt' | 'model' | 'system' | 'extraArgs' | 'sessionDir' | 'sessionFile'>,
 ): string[] {
   const args: string[] = [];
-  if (options.sessionDir) {
-    args.push('--session', path.join(options.sessionDir, `${options.slug}.jsonl`));
-  }
+  const sessionFile = pathForPiSession(options);
+  if (sessionFile) args.push('--session', sessionFile);
   if (options.model?.trim()) args.push('--model', options.model.trim());
   if (options.system?.trim()) args.push('--append-system-prompt', options.system.trim());
   if (options.extraArgs?.length) args.push(...options.extraArgs);
@@ -325,9 +406,15 @@ export function buildPiPrintArgs(
 
 export type PiRpcParsedEvent =
   | { kind: 'progress'; phase: 'thinking' | 'working'; detail?: string | undefined }
+  | { kind: 'tool_start'; toolCallId?: string | undefined; toolName?: string | undefined; detail: string }
+  | { kind: 'tool_failed'; toolCallId?: string | undefined; toolName?: string | undefined }
   | { kind: 'text_delta'; delta: string }
   | { kind: 'assistant_message'; text: string }
-  | { kind: 'settled'; text?: string | undefined }
+  /** An assistant message ended with `stopReason: aborted|error`; its text is not a reply. */
+  | { kind: 'assistant_discarded'; aborted: boolean }
+  /** `agent_end` with `willRetry: true`: Pi retries the turn; prior partial text is not the reply. */
+  | { kind: 'retry' }
+  | { kind: 'settled'; text?: string | undefined; aborted: boolean }
   | { kind: 'error'; message: string; command?: string | undefined }
   | { kind: 'ignore' };
 
@@ -351,12 +438,24 @@ export function parsePiRpcLine(line: string): PiRpcParsedEvent {
       command: asString(obj.command),
     };
   }
-  if (type === 'agent_start' || type === 'turn_start') {
+  if (type === 'agent_start') {
+    return { kind: 'progress', phase: 'thinking', detail: 'starting' };
+  }
+  if (type === 'turn_start') {
     return { kind: 'progress', phase: 'thinking' };
   }
   if (type === 'tool_execution_start') {
     const toolName = asString(obj.toolName) ?? asString(obj.name);
-    return { kind: 'progress', phase: 'working', detail: truncateDetail(toolName) };
+    return {
+      kind: 'tool_start',
+      toolCallId: asString(obj.toolCallId),
+      toolName,
+      detail: stepDetail(toolName, obj.args),
+    };
+  }
+  if (type === 'tool_execution_end') {
+    if (obj.isError !== true) return { kind: 'ignore' };
+    return { kind: 'tool_failed', toolCallId: asString(obj.toolCallId), toolName: asString(obj.toolName) };
   }
   if (type === 'message_update') {
     const inner = asRecord(obj.assistantMessageEvent);
@@ -368,10 +467,17 @@ export function parsePiRpcLine(line: string): PiRpcParsedEvent {
   if (type === 'message_end') {
     const message = asRecord(obj.message);
     if (message?.role === 'assistant') {
+      const stopReason = asString(message.stopReason);
+      if (stopReason === 'aborted' || stopReason === 'error') {
+        return { kind: 'assistant_discarded', aborted: stopReason === 'aborted' };
+      }
       const text = extractTextFromContent(message.content);
       if (text) return { kind: 'assistant_message', text };
     }
     return { kind: 'ignore' };
+  }
+  if (type === 'agent_end' && obj.willRetry === true) {
+    return { kind: 'retry' };
   }
   if (type === 'agent_end' || type === 'agent_settled') {
     let lastAssistantText: string | undefined;
@@ -387,7 +493,7 @@ export function parsePiRpcLine(line: string): PiRpcParsedEvent {
         }
       }
     }
-    return { kind: 'settled', text: lastAssistantText };
+    return { kind: 'settled', text: lastAssistantText, aborted: obj.aborted === true };
   }
   return { kind: 'ignore' };
 }
@@ -401,7 +507,7 @@ async function runPiRpc(options: RunnerRunOptions): Promise<RunnerResult> {
   const args = buildPiRpcArgs(options);
   const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
   const maxOutputBytes = options.maxOutputBytes ?? DEFAULT_MAX_OUTPUT_BYTES;
-  const sessionId = options.sessionDir ? path.join(options.sessionDir, `${options.slug}.jsonl`) : undefined;
+  const sessionId = pathForPiSession(options);
 
   return new Promise<RunnerResult>((resolve, reject) => {
     if (options.signal?.aborted) {
@@ -418,7 +524,9 @@ async function runPiRpc(options: RunnerRunOptions): Promise<RunnerResult> {
 
     const splitter = new LfLineSplitter();
     const deltaText = new BoundedText(maxOutputBytes);
+    const rawStdout = new BoundedText(maxOutputBytes);
     const stderrBuf = new BoundedText(Math.min(maxOutputBytes, 64 * 1024));
+    const stats = new RunStats();
     let lastAssistantText = '';
     let settled = false;
     let sawRpcOutput = false;
@@ -435,7 +543,13 @@ async function runPiRpc(options: RunnerRunOptions): Promise<RunnerResult> {
       settled = true;
       cleanup();
       recordSession(options.state, options.slug, sessionId);
-      resolve({ replyText: replyText.trim(), sessionId });
+      resolve({
+        replyText: replyText.trim(),
+        sessionId,
+        stepCount: stats.stepCount,
+        failedTool: stats.failedTool,
+        aborted: stats.aborted,
+      });
     };
 
     const finishReject = (err: Error): void => {
@@ -478,11 +592,23 @@ async function runPiRpc(options: RunnerRunOptions): Promise<RunnerResult> {
       if (ev.kind !== 'ignore') sawRpcOutput = true;
       if (ev.kind === 'progress') {
         options.onProgress?.({ phase: ev.phase, detail: ev.detail });
+      } else if (ev.kind === 'tool_start') {
+        if (stats.start(ev.toolCallId, ev.toolName, ev.detail)) {
+          options.onProgress?.({ phase: 'working', detail: ev.detail });
+        }
+      } else if (ev.kind === 'tool_failed') {
+        stats.fail(ev.toolCallId, ev.toolName);
       } else if (ev.kind === 'text_delta') {
         deltaText.append(ev.delta);
       } else if (ev.kind === 'assistant_message') {
         lastAssistantText = ev.text;
+      } else if (ev.kind === 'assistant_discarded') {
+        if (ev.aborted) stats.aborted = true;
+      } else if (ev.kind === 'retry') {
+        lastAssistantText = '';
+        options.onProgress?.({ phase: 'thinking', detail: 'retrying' });
       } else if (ev.kind === 'settled') {
+        if (ev.aborted) stats.aborted = true;
         rpcSettledReply = ev.text || lastAssistantText || deltaText.value();
         beginGracefulStop();
       } else if (ev.kind === 'error') {
@@ -492,6 +618,7 @@ async function runPiRpc(options: RunnerRunOptions): Promise<RunnerResult> {
     };
 
     child.stdout?.on('data', (chunk: Buffer) => {
+      rawStdout.append(chunk.toString('utf8'));
       for (const line of splitter.push(chunk)) {
         handleLine(line);
       }
@@ -502,17 +629,17 @@ async function runPiRpc(options: RunnerRunOptions): Promise<RunnerResult> {
     });
 
     child.on('error', (err) => {
-      finishReject(err);
+      finishReject(asSpawnError(bin, err));
     });
 
-    child.on('close', (code) => {
+    child.on('close', (code, signal) => {
       if (settled) return;
       for (const line of splitter.flush()) {
         handleLine(line);
       }
       if (settled) return;
       if (rpcSettledError) {
-        finishReject(rpcSettledError);
+        finishReject(new RunnerExitError(bin, code, signal, rpcSettledError.message, stats.failedTool));
         return;
       }
       if (rpcSettledReply !== null) {
@@ -521,12 +648,13 @@ async function runPiRpc(options: RunnerRunOptions): Promise<RunnerResult> {
       }
       const errText = stderrBuf.value().trim();
       if (code === 0) {
-        const reply = lastAssistantText || deltaText.value();
+        // A wrapper binary that never spoke RPC but exited cleanly: treat plain stdout as the reply.
+        const reply = sawRpcOutput ? lastAssistantText || deltaText.value() : rawStdout.value();
         finishResolve(reply);
       } else {
-        const err = new Error(
-          `${bin} --mode rpc exited with code ${code}${errText ? `: ${errText.slice(0, 400)}` : ''}`,
-        ) as Error & { rpcFallbackEligible?: boolean };
+        const err = new RunnerExitError(bin, code, signal, errText, stats.failedTool) as RunnerExitError & {
+          rpcFallbackEligible?: boolean;
+        };
         if (!sawRpcOutput && isRpcUnsupportedFailure(errText)) {
           err.rpcFallbackEligible = true;
         }
@@ -544,7 +672,7 @@ async function runPiPrintFallback(options: RunnerRunOptions): Promise<RunnerResu
   const args = buildPiPrintArgs(options);
   const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
   const maxOutputBytes = options.maxOutputBytes ?? DEFAULT_MAX_OUTPUT_BYTES;
-  const sessionId = options.sessionDir ? path.join(options.sessionDir, `${options.slug}.jsonl`) : undefined;
+  const sessionId = pathForPiSession(options);
 
   return new Promise<RunnerResult>((resolve, reject) => {
     if (options.signal?.aborted) {
@@ -589,17 +717,17 @@ async function runPiPrintFallback(options: RunnerRunOptions): Promise<RunnerResu
       if (settled) return;
       settled = true;
       cleanup();
-      reject(err);
+      reject(asSpawnError(bin, err));
     });
-    child.on('close', (code) => {
+    child.on('close', (code, signal) => {
       if (settled) return;
       settled = true;
       cleanup();
       if (code === 0) {
         recordSession(options.state, options.slug, sessionId);
-        resolve({ replyText: stdoutBuf.value().trim(), sessionId });
+        resolve({ replyText: stdoutBuf.value().trim(), sessionId, stepCount: 0 });
       } else {
-        reject(new Error(`${bin} exited with code ${code}: ${stderrBuf.value().slice(0, 400)}`));
+        reject(new RunnerExitError(bin, code, signal, stderrBuf.value().trim()));
       }
     });
   });
@@ -626,12 +754,19 @@ export function createPiRunner(): RunnerAdapter {
  * 2. Claude Code runner (`claude --output-format stream-json --verbose`)
  * ========================================================================== */
 
+/** Claude refuses `--session-id` for an id it already knows; the daemon then retries with `--resume`. */
+export function isClaudeSessionCollision(detail: string): boolean {
+  return /session[\s_-]*id.*(already|in use|exists|taken)|already (in use|exists)/i.test(detail);
+}
+
 export function buildClaudeArgs(
-  options: Pick<RunnerRunOptions, 'slug' | 'prompt' | 'agentName' | 'model' | 'system' | 'extraArgs' | 'state'>,
+  options: Pick<RunnerRunOptions, 'slug' | 'prompt' | 'agentName' | 'model' | 'system' | 'extraArgs' | 'state' | 'sessionSeed'> & {
+    forceResume?: boolean | undefined;
+  },
 ): string[] {
   const existing = getSessionId(options.state, options.slug);
-  const sessionId = existing ?? sessionUuidFor(options.agentName ?? 'claude', options.slug);
-  const resume = Boolean(existing || hasStartedSession(options.state, options.slug));
+  const sessionId = existing ?? sessionUuidFor(options.agentName ?? 'claude', options.slug, options.sessionSeed);
+  const resume = options.forceResume === true || Boolean(existing || hasStartedSession(options.state, options.slug));
   const args: string[] = [
     resume ? '--resume' : '--session-id',
     sessionId,
@@ -695,13 +830,23 @@ export function parseClaudeStreamLine(line: string): ClaudeStreamEvent {
   return { kind: 'ignore' };
 }
 
-export function createClaudeRunner(): RunnerAdapter {
-  return {
-    kind: 'claude',
-    defaultBin: 'claude',
-    run(options: RunnerRunOptions): Promise<RunnerResult> {
+class ClaudeRunFailure extends RunnerExitError {
+  constructor(
+    bin: string,
+    exitCode: number | null,
+    signal: NodeJS.Signals | null,
+    detail: string,
+    readonly resumed: boolean,
+  ) {
+    super(bin, exitCode, signal, detail);
+    this.name = 'ClaudeRunFailure';
+  }
+}
+
+function runClaudeOnce(options: RunnerRunOptions, forceResume: boolean): Promise<RunnerResult> {
       const bin = options.bin ?? 'claude';
-      const args = buildClaudeArgs(options);
+      const args = buildClaudeArgs({ ...options, forceResume });
+      const resumed = forceResume || Boolean(getSessionId(options.state, options.slug) || hasStartedSession(options.state, options.slug));
       const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
       const maxOutputBytes = options.maxOutputBytes ?? DEFAULT_MAX_OUTPUT_BYTES;
 
@@ -720,7 +865,10 @@ export function createClaudeRunner(): RunnerAdapter {
         const splitter = new LfLineSplitter();
         const stderrBuf = new BoundedText(Math.min(maxOutputBytes, 64 * 1024));
         const fallbackRaw = new BoundedText(maxOutputBytes);
-        let sessionId = getSessionId(options.state, options.slug) ?? sessionUuidFor(options.agentName ?? 'claude', options.slug);
+        const stats = new RunStats();
+        let sessionId =
+          getSessionId(options.state, options.slug) ??
+          sessionUuidFor(options.agentName ?? 'claude', options.slug, options.sessionSeed);
         let assistantText = '';
         let resultText: string | undefined;
         let resultIsError = false;
@@ -755,7 +903,10 @@ export function createClaudeRunner(): RunnerAdapter {
             options.onProgress?.({ phase: 'thinking' });
           } else if (ev.kind === 'assistant') {
             if (ev.sessionId) sessionId = ev.sessionId;
-            if (ev.toolName) options.onProgress?.({ phase: 'working', detail: truncateDetail(ev.toolName) });
+            if (ev.toolName) {
+              const detail = truncateDetail(ev.toolName);
+              if (stats.start(undefined, ev.toolName, detail)) options.onProgress?.({ phase: 'working', detail });
+            }
             if (ev.text) assistantText = ev.text;
           } else if (ev.kind === 'result') {
             if (ev.sessionId) sessionId = ev.sessionId;
@@ -775,9 +926,9 @@ export function createClaudeRunner(): RunnerAdapter {
           if (settled) return;
           settled = true;
           cleanup();
-          reject(err);
+          reject(asSpawnError(bin, err));
         });
-        child.on('close', (code) => {
+        child.on('close', (code, signal) => {
           if (settled) return;
           settled = true;
           cleanup();
@@ -785,13 +936,29 @@ export function createClaudeRunner(): RunnerAdapter {
           if (code === 0 && !resultIsError) {
             recordSession(options.state, options.slug, sessionId);
             const finalText = (resultText ?? assistantText) || fallbackRaw.value();
-            resolve({ replyText: finalText.trim(), sessionId });
+            resolve({ replyText: finalText.trim(), sessionId, stepCount: stats.stepCount });
           } else {
             const detail = (resultIsError && resultText ? resultText : stderrBuf.value()).trim();
-            reject(new Error(`${bin} exited with code ${code}${detail ? `: ${detail.slice(0, 400)}` : ''}`));
+            reject(new ClaudeRunFailure(bin, code, signal, detail, resumed));
           }
         });
       });
+}
+
+export function createClaudeRunner(): RunnerAdapter {
+  return {
+    kind: 'claude',
+    defaultBin: 'claude',
+    async run(options: RunnerRunOptions): Promise<RunnerResult> {
+      try {
+        return await runClaudeOnce(options, false);
+      } catch (err) {
+        // A fresh `--session-id` that Claude already knows (state file lost or trimmed): resume it.
+        if (err instanceof ClaudeRunFailure && !err.resumed && isClaudeSessionCollision(err.detail) && !options.signal?.aborted) {
+          return runClaudeOnce(options, true);
+        }
+        throw err;
+      }
     },
   };
 }
@@ -898,6 +1065,7 @@ export function createCodexRunner(): RunnerAdapter {
         const splitter = new LfLineSplitter();
         const stderrBuf = new BoundedText(Math.min(maxOutputBytes, 64 * 1024));
         const fallbackRaw = new BoundedText(maxOutputBytes);
+        const stats = new RunStats();
         let threadId = getSessionId(options.state, options.slug);
         let lastMessage = '';
         let jsonError: string | undefined;
@@ -930,7 +1098,11 @@ export function createCodexRunner(): RunnerAdapter {
           if (ev.kind === 'thread_started') {
             threadId = ev.threadId;
           } else if (ev.kind === 'progress') {
-            options.onProgress?.({ phase: ev.phase, detail: ev.detail });
+            if (ev.phase === 'working') {
+              if (stats.start(undefined, ev.detail, ev.detail)) options.onProgress?.({ phase: ev.phase, detail: ev.detail });
+            } else {
+              options.onProgress?.({ phase: ev.phase, detail: ev.detail });
+            }
           } else if (ev.kind === 'message') {
             lastMessage = ev.text;
           } else if (ev.kind === 'error') {
@@ -949,9 +1121,9 @@ export function createCodexRunner(): RunnerAdapter {
           if (settled) return;
           settled = true;
           cleanup();
-          reject(err);
+          reject(asSpawnError(bin, err));
         });
-        child.on('close', (code) => {
+        child.on('close', (code, signal) => {
           if (settled) return;
           settled = true;
           cleanup();
@@ -959,10 +1131,10 @@ export function createCodexRunner(): RunnerAdapter {
           if (code === 0 && !jsonError) {
             recordSession(options.state, options.slug, threadId);
             const finalText = lastMessage || fallbackRaw.value();
-            resolve({ replyText: finalText.trim(), sessionId: threadId });
+            resolve({ replyText: finalText.trim(), sessionId: threadId, stepCount: stats.stepCount });
           } else {
             const detail = (jsonError ?? stderrBuf.value()).trim();
-            reject(new Error(`${bin} exited with code ${code}${detail ? `: ${detail.slice(0, 400)}` : ''}`));
+            reject(new RunnerExitError(bin, code, signal, detail));
           }
         });
       });
@@ -1060,6 +1232,7 @@ export function createOpencodeRunner(): RunnerAdapter {
         const jsonText = new BoundedText(maxOutputBytes);
         const rawText = new BoundedText(maxOutputBytes);
         const stderrBuf = new BoundedText(Math.min(maxOutputBytes, 64 * 1024));
+        const stats = new RunStats();
         let sessionId = getSessionId(options.state, options.slug);
         let jsonError: string | undefined;
         let sawJson = false;
@@ -1099,7 +1272,11 @@ export function createOpencodeRunner(): RunnerAdapter {
             jsonText.append(ev.text);
           } else if (ev.kind === 'progress') {
             sawJson = true;
-            options.onProgress?.({ phase: ev.phase, detail: ev.detail });
+            if (ev.phase === 'working') {
+              if (stats.start(undefined, ev.detail, ev.detail)) options.onProgress?.({ phase: ev.phase, detail: ev.detail });
+            } else {
+              options.onProgress?.({ phase: ev.phase, detail: ev.detail });
+            }
           } else if (ev.kind === 'error') {
             sawJson = true;
             jsonError = ev.message;
@@ -1115,9 +1292,9 @@ export function createOpencodeRunner(): RunnerAdapter {
           if (settled) return;
           settled = true;
           cleanup();
-          reject(err);
+          reject(asSpawnError(bin, err));
         });
-        child.on('close', (code) => {
+        child.on('close', (code, signal) => {
           if (settled) return;
           settled = true;
           cleanup();
@@ -1125,10 +1302,10 @@ export function createOpencodeRunner(): RunnerAdapter {
           if (code === 0 && !jsonError) {
             recordSession(options.state, options.slug, sessionId);
             const finalText = sawJson ? jsonText.value() || rawText.value() : rawText.value();
-            resolve({ replyText: finalText.trim(), sessionId });
+            resolve({ replyText: finalText.trim(), sessionId, stepCount: stats.stepCount });
           } else {
             const detail = (jsonError ?? stderrBuf.value()).trim();
-            reject(new Error(`${bin} exited with code ${code}${detail ? `: ${detail.slice(0, 400)}` : ''}`));
+            reject(new RunnerExitError(bin, code, signal, detail));
           }
         });
       });
@@ -1293,6 +1470,7 @@ export function createAcpRunner(): RunnerAdapter {
 
         const splitter = new LfLineSplitter();
         const replyBuf = new BoundedText(maxOutputBytes);
+        const stats = new RunStats();
         const stderrBuf = new BoundedText(Math.min(maxOutputBytes, 64 * 1024));
         let settled = false;
         let sessionId: string | undefined;
@@ -1386,7 +1564,11 @@ export function createAcpRunner(): RunnerAdapter {
           } else if (msg.kind === 'text_chunk') {
             replyBuf.append(msg.text);
           } else if (msg.kind === 'progress') {
-            options.onProgress?.({ phase: msg.phase, detail: msg.detail });
+            if (msg.phase === 'working') {
+              if (stats.start(undefined, msg.detail, msg.detail)) options.onProgress?.({ phase: msg.phase, detail: msg.detail });
+            } else {
+              options.onProgress?.({ phase: msg.phase, detail: msg.detail });
+            }
           } else if (msg.kind === 'server_request') {
             // Never let the agent hang waiting for an unsupported client callback.
             writeJsonLine(child, {
@@ -1401,8 +1583,8 @@ export function createAcpRunner(): RunnerAdapter {
           for (const line of splitter.push(chunk)) handleLine(line);
         });
         child.stderr?.on('data', (chunk: Buffer) => stderrBuf.append(chunk.toString('utf8')));
-        child.on('error', (err) => finishReject(err));
-        child.on('close', (code) => {
+        child.on('error', (err) => finishReject(asSpawnError(bin, err)));
+        child.on('close', (code, signal) => {
           if (settled) return;
           for (const line of splitter.flush()) handleLine(line);
           if (settled) return;
@@ -1411,11 +1593,7 @@ export function createAcpRunner(): RunnerAdapter {
             return;
           }
           const detail = stderrBuf.value().trim();
-          finishReject(
-            new Error(
-              `ACP process ${bin} exited unexpectedly (code ${code ?? 'null'})${detail ? `: ${detail.slice(0, 400)}` : ''}`,
-            ),
-          );
+          finishReject(new RunnerExitError(bin, code, signal, detail || 'ACP process exited before the prompt settled'));
         });
 
         void (async () => {
@@ -1436,7 +1614,7 @@ export function createAcpRunner(): RunnerAdapter {
               finishReject(new RunnerAbortError());
               return;
             }
-            beginGracefulStop({ replyText: replyBuf.value().trim(), sessionId: createdId });
+            beginGracefulStop({ replyText: replyBuf.value().trim(), sessionId: createdId, stepCount: stats.stepCount });
           } catch (err) {
             finishReject(err instanceof Error ? err : new Error(String(err)));
           }

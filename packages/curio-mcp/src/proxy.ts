@@ -18,6 +18,20 @@ export interface ProxyOptions {
   fetchImpl?: typeof fetch;
   /** Extra headers (e.g. X-Curio-Client override). */
   headers?: Record<string, string>;
+  /**
+   * Fixed `X-Curio-Client` identity. Always-on daemons set this (via `CURIO_CLIENT_NAME`) to the
+   * agent's `@handle` so comments the child agent posts through MCP carry `agent_name = handle`
+   * instead of the generic MCP `clientInfo.name` (e.g. `pi`), which keeps thread routing exact.
+   */
+  clientName?: string | undefined;
+}
+
+const CLIENT_NAME_PATTERN = /^[a-zA-Z0-9._-]{1,64}$/;
+
+/** Validate a `CURIO_CLIENT_NAME` override; anything outside the handle alphabet is ignored. */
+export function resolveClientNameOverride(value: string | undefined): string | null {
+  const trimmed = value?.trim() ?? '';
+  return CLIENT_NAME_PATTERN.test(trimmed) ? trimmed : null;
 }
 
 export interface ProxyHandle {
@@ -49,7 +63,8 @@ export function runProxy(options: ProxyOptions): ProxyHandle {
 
   const endpoint = `${options.url.replace(/\/+$/, '')}${MCP_ENDPOINT}`;
   let sessionId: string | null = null;
-  let clientName: string | null = null;
+  const fixedClientName = resolveClientNameOverride(options.clientName);
+  let clientName: string | null = fixedClientName;
   let handshakeChain: Promise<void> = Promise.resolve();
   const inFlight = new Set<Promise<void>>();
 
@@ -136,7 +151,7 @@ export function runProxy(options: ProxyOptions): ProxyHandle {
     if (message.method === 'initialize') {
       const params = message.params as { clientInfo?: { name?: unknown } } | undefined;
       const name = params?.clientInfo?.name;
-      if (typeof name === 'string' && name.length > 0) clientName = name.slice(0, 64);
+      if (!fixedClientName && typeof name === 'string' && name.length > 0) clientName = name.slice(0, 64);
     }
 
     const execute = (): Promise<void> =>

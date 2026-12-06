@@ -358,7 +358,7 @@ export function SettingsPage({ me }: SettingsPageProps) {
           ))}
           {connectedAgents.length === 0 ? (
             <li className="p-3 text-xs text-[var(--color-muted)]">
-              No always-on agents connected yet. Start one with <code>node scripts/curio-agent-daemon.mjs</code>.
+              No always-on agents connected yet. Start one with <code>npx -y curio-mcp agent start</code>.
             </li>
           ) : null}
         </ul>

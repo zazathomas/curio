@@ -11,6 +11,9 @@ import { afterEach, describe, expect, it } from 'vitest';
 import {
   LfLineSplitter,
   RunnerAbortError,
+  RunnerExitError,
+  RunnerSpawnError,
+  isClaudeSessionCollision,
   buildAcpInitializeRequest,
   buildAcpSessionCancelNotification,
   buildAcpSessionNewRequest,
@@ -242,12 +245,27 @@ describe('runner registry & arg builders', () => {
 
 describe('JSONL & protocol line parsers', () => {
   it('parses pi RPC events', () => {
-    expect(parsePiRpcLine('{"type":"agent_start"}')).toEqual({ kind: 'progress', phase: 'thinking' });
-    expect(parsePiRpcLine('{"type":"tool_execution_start","toolName":"curio_patch"}')).toEqual({
-      kind: 'progress',
-      phase: 'working',
-      detail: 'curio_patch',
+    expect(parsePiRpcLine('{"type":"agent_start"}')).toEqual({ kind: 'progress', phase: 'thinking', detail: 'starting' });
+    expect(parsePiRpcLine('{"type":"turn_start"}')).toEqual({ kind: 'progress', phase: 'thinking' });
+    expect(
+      parsePiRpcLine('{"type":"tool_execution_start","toolCallId":"tc1","toolName":"curio_patch","args":{"slug":"doc"}}'),
+    ).toEqual({ kind: 'tool_start', toolCallId: 'tc1', toolName: 'curio_patch', detail: 'curio_patch: {"slug":"doc"}' });
+    expect(parsePiRpcLine('{"type":"tool_execution_start","toolName":"bash","args":{"command":"pnpm test"}}')).toEqual({
+      kind: 'tool_start',
+      toolCallId: undefined,
+      toolName: 'bash',
+      detail: 'bash: pnpm test',
     });
+    expect(parsePiRpcLine('{"type":"tool_execution_end","toolCallId":"tc1","isError":true}')).toEqual({
+      kind: 'tool_failed',
+      toolCallId: 'tc1',
+      toolName: undefined,
+    });
+    expect(parsePiRpcLine('{"type":"tool_execution_end","toolCallId":"tc1","isError":false}')).toEqual({ kind: 'ignore' });
+    expect(parsePiRpcLine('{"type":"agent_end","willRetry":true}')).toEqual({ kind: 'retry' });
+    expect(
+      parsePiRpcLine('{"type":"message_end","message":{"role":"assistant","stopReason":"aborted","content":[{"type":"text","text":"partial"}]}}'),
+    ).toEqual({ kind: 'assistant_discarded', aborted: true });
     expect(
       parsePiRpcLine('{"type":"message_update","assistantMessageEvent":{"type":"text_delta","delta":"Hello "}}'),
     ).toEqual({ kind: 'text_delta', delta: 'Hello ' });
@@ -258,8 +276,9 @@ describe('JSONL & protocol line parsers', () => {
           messages: [{ role: 'assistant', content: [{ type: 'text', text: 'All done.' }] }],
         }),
       ),
-    ).toEqual({ kind: 'settled', text: 'All done.' });
-    expect(parsePiRpcLine('{"type":"agent_settled"}')).toEqual({ kind: 'settled', text: undefined });
+    ).toEqual({ kind: 'settled', text: 'All done.', aborted: false });
+    expect(parsePiRpcLine('{"type":"agent_settled"}')).toEqual({ kind: 'settled', text: undefined, aborted: false });
+    expect(parsePiRpcLine('{"type":"agent_settled","aborted":true}')).toEqual({ kind: 'settled', text: undefined, aborted: true });
     expect(parsePiRpcLine('{"type":"response","success":false,"error":"bad prompt"}')).toEqual({
       kind: 'error',
       message: 'bad prompt',
@@ -462,9 +481,9 @@ describe('live mock-process adapter execution', () => {
     const claudeState: RunnerSessionState = { sessions: {}, startedSessions: new Set() };
     const claude = getRunnerAdapter('claude');
     const c1 = await claude.run({ slug: 'art-1', prompt: 'hi', cwd: claudeMock.dir, bin: claudeMock.bin, state: claudeState });
-    expect(c1).toEqual({ replyText: 'First ok', sessionId: 'cl-sess-1' });
+    expect(c1).toEqual({ replyText: 'First ok', sessionId: 'cl-sess-1', stepCount: 1 });
     const c2 = await claude.run({ slug: 'art-1', prompt: 'again', cwd: claudeMock.dir, bin: claudeMock.bin, state: claudeState });
-    expect(c2).toEqual({ replyText: 'Resumed ok', sessionId: 'cl-sess-1' });
+    expect(c2).toEqual({ replyText: 'Resumed ok', sessionId: 'cl-sess-1', stepCount: 1 });
 
     // Codex exec --json / exec resume mock.
     const codexMock = await createMockBin(
@@ -479,9 +498,9 @@ describe('live mock-process adapter execution', () => {
     const codexState: RunnerSessionState = { sessions: {} };
     const codex = getRunnerAdapter('codex');
     const x1 = await codex.run({ slug: 'art-2', prompt: 't1', cwd: codexMock.dir, bin: codexMock.bin, state: codexState });
-    expect(x1).toEqual({ replyText: 'Started thr_live_42', sessionId: 'thr_live_42' });
+    expect(x1).toMatchObject({ replyText: 'Started thr_live_42', sessionId: 'thr_live_42' });
     const x2 = await codex.run({ slug: 'art-2', prompt: 't2', cwd: codexMock.dir, bin: codexMock.bin, state: codexState });
-    expect(x2).toEqual({ replyText: 'Resumed thr_live_42', sessionId: 'thr_live_42' });
+    expect(x2).toMatchObject({ replyText: 'Resumed thr_live_42', sessionId: 'thr_live_42' });
 
     // opencode mock.
     const opencodeMock = await createMockBin(
@@ -495,7 +514,7 @@ describe('live mock-process adapter execution', () => {
     const ocState: RunnerSessionState = { sessions: {} };
     const opencode = getRunnerAdapter('opencode');
     const o1 = await opencode.run({ slug: 'art-3', prompt: 'go', cwd: opencodeMock.dir, bin: opencodeMock.bin, state: ocState });
-    expect(o1).toEqual({ replyText: 'OC:ses_oc_9', sessionId: 'ses_oc_9' });
+    expect(o1).toMatchObject({ replyText: 'OC:ses_oc_9', sessionId: 'ses_oc_9' });
     expect(ocState.sessions?.['art-3']).toBe('ses_oc_9');
 
     // ACP v1 handshake + cancel mock.
@@ -534,7 +553,7 @@ describe('live mock-process adapter execution', () => {
     const acpState: RunnerSessionState = { sessions: {} };
     const acp = getRunnerAdapter('acp');
     const a1 = await acp.run({ slug: 'art-4', prompt: 'hello', cwd: acpMock.dir, bin: acpMock.bin, state: acpState });
-    expect(a1).toEqual({ replyText: 'Hello from ACP', sessionId: 'acp_sess_7' });
+    expect(a1).toMatchObject({ replyText: 'Hello from ACP', sessionId: 'acp_sess_7' });
 
     const acpAc = new AbortController();
     const aCancel = acp.run({
@@ -548,6 +567,49 @@ describe('live mock-process adapter execution', () => {
       },
     });
     await expect(aCancel).rejects.toBeInstanceOf(RunnerAbortError);
+  });
+
+  it('retries claude with --resume when a fresh --session-id collides, and surfaces structured exit/spawn errors', async () => {
+    expect(isClaudeSessionCollision('Error: Session ID abc is already in use')).toBe(true);
+    expect(isClaudeSessionCollision('session id already exists')).toBe(true);
+    expect(isClaudeSessionCollision('rate limited')).toBe(false);
+
+    const claudeMock = await createMockBin(
+      'claude-collide',
+      `
+      if (process.argv.includes('--session-id')) {
+        process.stderr.write('Error: Session ID ' + process.argv[3] + ' is already in use\\n');
+        process.exit(1);
+      }
+      process.stdout.write(JSON.stringify({ type: 'system', subtype: 'init', session_id: process.argv[3] }) + '\\n');
+      process.stdout.write(JSON.stringify({ type: 'result', session_id: process.argv[3], result: 'Resumed after collision', is_error: false }) + '\\n');
+      `,
+    );
+    const state: RunnerSessionState = { sessions: {}, startedSessions: new Set() };
+    const claude = getRunnerAdapter('claude');
+    const res = await claude.run({ slug: 'art-c', agentName: 'claude-docs', prompt: 'hi', cwd: claudeMock.dir, bin: claudeMock.bin, state });
+    expect(res.replyText).toBe('Resumed after collision');
+    expect(res.sessionId).toBe(sessionUuidFor('claude-docs', 'art-c'));
+    expect(state.sessions?.['art-c']).toBe(res.sessionId);
+    // A rotated generation derives a different deterministic UUID.
+    expect(sessionUuidFor('claude-docs', 'art-c', 'g1')).not.toBe(sessionUuidFor('claude-docs', 'art-c'));
+
+    // A genuine failure is a RunnerExitError with the exit code preserved (no retry loop).
+    const failing = await createMockBin('claude-fail', `process.stderr.write('boom\\n'); process.exit(3);`);
+    await expect(claude.run({ slug: 'art-f', prompt: 'hi', cwd: failing.dir, bin: failing.bin })).rejects.toMatchObject({
+      name: 'ClaudeRunFailure',
+      exitCode: 3,
+      detail: 'boom',
+    });
+    await expect(claude.run({ slug: 'art-f', prompt: 'hi', cwd: failing.dir, bin: failing.bin })).rejects.toBeInstanceOf(RunnerExitError);
+
+    // A missing binary is a RunnerSpawnError carrying the errno code.
+    await expect(
+      getRunnerAdapter('codex').run({ slug: 'x', prompt: 'hi', cwd: failing.dir, bin: path.join(failing.dir, 'missing-bin') }),
+    ).rejects.toMatchObject({ name: 'RunnerSpawnError', code: 'ENOENT' });
+    await expect(
+      getRunnerAdapter('codex').run({ slug: 'x', prompt: 'hi', cwd: failing.dir, bin: path.join(failing.dir, 'missing-bin') }),
+    ).rejects.toBeInstanceOf(RunnerSpawnError);
   });
 
   it('terminates detached process groups on timeout and drains trailing stdout before close', async () => {

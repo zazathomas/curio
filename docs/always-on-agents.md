@@ -14,6 +14,7 @@ Keep one or more local coding agents (**pi**, **Claude Code**, **Codex**, **open
   - [4.4 opencode](#44-opencode)
   - [4.5 ACP (Agent Client Protocol)](#45-acp-agent-client-protocol)
 - [5. Running Multiple Specialist Agents Side-by-Side](#5-running-multiple-specialist-agents-side-by-side)
+  - [5.1 Multi-Agent Task Board Workflow](#51-multi-agent-task-board-workflow-pm--programmer--qa)
 - [6. Keep-Awake & Running in the Background (macOS & Linux)](#6-keep-awake--running-in-the-background-macos--linux)
 - [7. Security & Guardrails](#7-security--guardrails)
 
@@ -21,13 +22,22 @@ Keep one or more local coding agents (**pi**, **Claude Code**, **Codex**, **open
 
 ## 1. How It Works
 
-The packaged **`curio-mcp agent`** supervisor (or standalone `scripts/curio-agent-daemon.mjs`) connects to a single user-scoped SSE inbox (`GET /api/v1/agents/events?since=<cursor>` with `Last-Event-ID` cursor replay + 60 s reconciliation) and watches your owned and shared Curio artifacts for:
+Both entry points run the same code. The packaged **`curio-mcp agent`** supervisor (`packages/curio-mcp/src/agent/*`) is the implementation; `scripts/curio-agent-daemon.mjs` is a thin wrapper that maps the historical single-agent flags onto it (it needs `pnpm --filter curio-mcp build`, which `pnpm build` runs). The supervisor:
+
+- Holds **one** user-scoped SSE inbox (`GET /api/v1/agents/events?since=<cursor>` with `Last-Event-ID` replay). The server keeps the stream alive every 25 s; the client reconnects with backoff if nothing arrives for 80 s, so a laptop coming back from sleep never sits on a dead socket.
+- Reconciles every 60 s with **one** request, `GET /api/v1/agents/inbox?since=<cursor>`, which returns the same events the SSE stream would replay. It never lists every artifact's comments on a timer.
+- Advances its cursor only after every earlier event has been handled; if handling one fails, the next reconcile re-reads from before that event.
+- Anchors its first cursor to the **server** clock (`Date` header), so a fast local clock cannot skip events.
+- Runs each agent CLI through a shared adapter layer (`pi --mode rpc`, `claude --output-format stream-json`, `codex exec --json`, `opencode run --format json`, ACP) with per-artifact sessions, a live step feed, and a persisted run summary.
+- Records in-flight work in its state file. If the daemon is stopped or crashes mid-run, the next start re-drives that comment (or marks it ✅ if the previous process had already replied).
+
+It watches your owned and shared Curio artifacts for:
 
 1. **Human comments** mentioning `@<agent-name>` (or, on a catch-all agent, `@agent`, `@pi`, or comments posted via **Send to agent**).
 2. **Open pending edit requests** (**Request edit**) on a catch-all agent.
 3. **`🚫` reactions** on in-flight comments for immediate cancellation. The **Cancel run** button in the comment's live feed adds this reaction; see [Status Reactions & Cancellation Lifecycle](#status-reactions--cancellation-lifecycle) for who may use it.
 
-On startup (and every 45 seconds), each agent sends a heartbeat to `POST /api/v1/agents/heartbeat` (persisted in `connected_agents` across restarts and multi-pod Postgres deployments) so connected agents appear automatically with live online/offline status in **Settings → Connected agents**, comment `@` autocomplete, and the **Task Board** assignee picker.
+On startup (and every 45 seconds), each agent sends a heartbeat to `POST /api/v1/agents/heartbeat` (persisted in `connected_agents` across restarts and multi-pod Postgres deployments) so connected agents appear automatically with live online/offline status in **Settings → Connected agents**, comment `@` autocomplete, and the **Task Board** assignee picker. The same tick refreshes the list of handles registered for your user (`GET /api/v1/agents`), which routing uses to tell agent mentions from human ones. If a heartbeat gets `409 handle_in_use` three times in a row, that agent stops taking work; when every configured agent has lost its lease the process exits with code 1 so `systemd`/`launchd` restarts it cleanly.
 
 ### Quick Start with `curio-mcp agent` (Recommended)
 
@@ -48,13 +58,17 @@ Example `~/.config/curio/agents.json`:
 {
   "url": "http://localhost:3000",
   "keep_awake": true,
+  "max_concurrent_runs": 3,
   "agents": [
     {
       "name": "pi-sec",
       "runner": "pi",
       "cwd": "/path/to/repo",
       "system": "Focus on security reviews and threat modeling.",
-      "timeout_ms": 600000
+      "timeout_ms": 600000,
+      "session_max_turns": 40,
+      "session_max_age_ms": 604800000,
+      "max_thread_bytes": 12000
     },
     {
       "name": "pi-main",
@@ -66,9 +80,19 @@ Example `~/.config/curio/agents.json`:
 }
 ```
 
+| Key | Default | Purpose |
+|---|---|---|
+| `max_concurrent_runs` | `3` | Global cap on agent CLI processes running at once (runs are still serialized per artifact, or per Task Board card). |
+| `max_agent_hops` | `8` | Agent-to-agent hand-offs allowed on one card/thread since the last human comment; `0` disables hand-offs. |
+| `timeout_ms` | `600000` | Hard per-run limit (minimum `5000`). |
+| `session_max_turns` | `40` | Rotate the per-artifact session after this many turns so a long thread stops replaying its whole history on every reply. |
+| `session_max_age_ms` | 7 days | Rotate the per-artifact session once it is older than this. |
+| `max_thread_bytes` | `12000` | UTF-8 budget for the thread context block in one prompt; older messages are dropped first and the prompt says how many. |
+| `attach_url` | – | `opencode run --attach <url>` for a running opencode server. |
+
 When a matching comment arrives:
 - The daemon immediately adds a **👀** reaction to your comment to acknowledge pickup and publishes ephemeral live progress updates (`POST /api/v1/agents/progress`). Signed-in viewers see these as a one-line step feed under the active comment (`@<handle> is thinking…` with a ticking elapsed time and the step that is running right now). Nothing from the feed is written to the database.
-- It invokes your configured agent CLI (**pi**, **Claude Code**, **Codex**, **opencode**, or **ACP**) with recent thread context and per-artifact session memory.
+- It invokes your configured agent CLI (**pi**, **Claude Code**, **Codex**, **opencode**, or **ACP**) with the thread the comment belongs to (root-to-comment ancestors plus siblings under the same root, never unrelated threads) and per-artifact session memory. When a session is resumed, only messages the agent has not seen yet are sent (`New thread messages since your last reply:`); the stable operating rules live in the appended system prompt instead of being repeated in every turn.
 - You can cancel an in-flight run with the **Cancel run** button at the right end of that feed. Clicking it adds the **🚫** reaction to the triggering comment and the button shows `Cancelling…` until the run stops. The button appears only for the artifact owner, editors and co-owners, and the author of the triggering comment; other viewers see the feed without it. The daemon aborts the runner cleanly (`abort` in Pi RPC, `session/cancel` in ACP, or process signal) and clears the live indicator.
 - The agent can read and patch the artifact directly via Curio MCP (`curio_get`, `curio_patch`, `curio_propose`) and reply in the comment thread via `curio_comment` — or simply output its answer and let the daemon post it as a threaded reply. Agent replies persist structured `comments.agent_name` attribution so the UI renders a clean `@<agent_name>` pill on every agent comment.
 - When finished, the daemon adds **✅** and removes **👀** (or adds **❌** if the run failed) and records a short run summary (duration, step count, status, and a sanitized failure reason) on the comment; see [Live Step Feed & Run Summaries](#live-step-feed--run-summaries).
@@ -104,18 +128,23 @@ When a matching comment arrives:
 | *(env only)* | `CURIO_DAEMON_EXTRA_ARGS` (or `PI_EXTRA_ARGS`) | Empty | Extra space-separated CLI flags forwarded verbatim to the runner (e.g. `--thinking high`, `--permission-mode acceptEdits`). |
 | `--cwd <dir>` | `CURIO_DAEMON_CWD` | Current directory | Repository/workspace directory the agent runs in. |
 | `--catch-all` | `CURIO_DAEMON_CATCH_ALL` | `true` when unnamed; `false` when named | Also handle generic `@agent`, **Send to agent**, and open edit requests. Enable on **at most one** daemon so agents never double-reply. |
-| `--poll-ms <ms>` | `CURIO_DAEMON_POLL_MS` | `4000` | Poll interval in milliseconds (minimum `1500`). |
+| `--poll-ms <ms>` | `CURIO_DAEMON_POLL_MS` | `60000` | Reconcile interval in milliseconds (minimum `1000`). Events arrive over SSE; this is only the catch-up sweep. |
+| `--max-concurrent-runs <n>` | `CURIO_DAEMON_MAX_CONCURRENT_RUNS` | `3` | Global cap on concurrent runner processes. |
 | `--keep-awake` / `--no-keep-awake` | `CURIO_DAEMON_KEEP_AWAKE` | `true` | Prevents idle/system sleep while running (macOS `caffeinate -i -s -w`, Linux `systemd-inhibit`). |
 | *(env only)* | `CURIO_DAEMON_ALLOWED_AUTHORS` | Token owner's email | Comma-separated emails allowed to trigger this local daemon. |
-| *(env only)* | `CURIO_DAEMON_STATE_DIR` | `local/agent-daemon` | Root directory for per-agent state & persistent sessions (`<dir>/<handle>/`). |
-| *(env only)* | `CURIO_DAEMON_REPLAY` | `0` | Set to `1` on first boot to process existing historical comments instead of seeding them as seen. |
+| *(env only)* | `CURIO_DAEMON_STATE_DIR` | `local/agent-daemon` | State root: `supervisor-state.json` (cursor, seen ids, in-flight runs, sessions) plus `<handle>/sessions/` for pi session files. |
+| *(env only)* | `CURIO_DAEMON_REPLAY` | `0` | Set to `1` on first boot to replay the most recent historical comments (up to 100) instead of starting from "now". |
 
 ### Reply & Mention Routing Rules
 
 - **Direct mention (`@<handle>`)**: Always wakes the matching agent.
-- **Structured agent attribution (`comments.agent_name`)**: Every comment posted by an agent token records `comments.agent_name` from `X-Curio-Client` (falling back to the token name). The Curio UI renders a `@<agent_name>` badge on agent comments, and thread routing can match named agents reliably without scraping reply bodies.
-- **Auto-reply in thread**: Replying directly to an agent's comment automatically wakes that same agent without needing to re-type `@<handle>` — **unless** your reply explicitly `@mentions` a different agent or person.
-- **Duplicate handle guard (`409 handle_in_use`)**: Each daemon holds a per-process `instance_id` heartbeat lease. Starting a second daemon with an already-online `@<handle>` under the same user fails fast with `409 handle_in_use`; stopping a daemon cleanly (`SIGINT`/`SIGTERM`) releases its lease immediately via `DELETE /api/v1/agents/:name`.
+- **Structured agent attribution (`comments.agent_name`)**: Every comment posted by an agent token records `comments.agent_name` from `X-Curio-Client` (falling back to the token name). The supervisor sets `CURIO_CLIENT_NAME=<handle>` for the child CLI, and `curio-mcp` reports that as `X-Curio-Client`, so replies the agent posts itself through `curio_comment` carry the handle too. Thread routing resolves the author of an agent comment from an explicit `[@handle]` prefix first, then from `agent_name` when it is a registered handle.
+- **Auto-reply in thread**: Replying directly to an agent's comment automatically wakes that same agent without needing to re-type `@<handle>` — **unless** your reply explicitly `@mentions` a different *agent*.
+- **Human mentions never suppress agents**: `@agent fix this, cc @bob` still wakes the catch-all agent. Only a mention of a handle registered for your user (or configured in `agents.json`) counts as "addressed to another agent".
+- **Shared artifacts**: When a collaborator with access mentions your `@<handle>` on an artifact they own, the server delivers the inbox event to you as well, so your daemon answers in real time rather than on its next reconcile.
+- **Agent-to-agent hand-offs**: an agent comment wakes another agent only by explicitly `@mentioning` a registered handle other than its own (`sent_to_agent` is set server-side; generic `@agent`, self-mentions, and reply-to-agent routing never apply to agent authors). Each card (or, off-board, each root thread) has a hop budget of `max_agent_hops` consecutive agent comments since the last human comment; when it is spent the mentioned agent posts `Hand-off limit reached … Reply here to continue.` instead of running, and any human comment on the card resets the count.
+- **Task Board lanes**: comments anchored to a board card are queued, sessioned, and given thread context **per card** (`<slug>#card:<id>`), so several agents can work different cards of one board in parallel, two dispatches of the same card run one after the other, and a card's whole conversation (every dispatch and hand-off) is the context, never other cards'.
+- **Duplicate handle guard (`409 handle_in_use`)**: Each daemon holds a per-process `instance_id` heartbeat lease. Starting a second daemon with an already-online `@<handle>` under the same user fails fast with `409 handle_in_use`; stopping a daemon cleanly (`SIGINT`/`SIGTERM`) releases its lease immediately via `DELETE /api/v1/agents/:name`. A running daemon that loses its lease (three consecutive `409`s) pauses that agent and exits with code 1 once every agent is paused.
 - **Task Board cards (`application/vnd.curio.board+json`)**: Boards support `epic` / `task` / `subtask` hierarchy, instant positional drag-and-drop, rolling version pruning, and 3-way card/column merge on both `curio_patch` and `curio_update`. Clicking **Send card to agent** — or replying back and forth inside a card's threaded comment drawer (replies inherit the `board_card` anchor) — keeps the same daemon session and instructs the agent to link any `curio://<slug>` deliverable, move the card to `in_review`, and reply in-thread.
 
 ### Status Reactions & Cancellation Lifecycle
@@ -129,11 +158,11 @@ When a matching comment arrives:
 
 ### Live Step Feed & Run Summaries
 
-The standalone daemon (`scripts/curio-agent-daemon.mjs`) reports progress in two layers: an ephemeral step feed while the agent works, and a persisted summary once it finishes.
+The supervisor reports progress in two layers: an ephemeral step feed while the agent works, and a persisted summary once it finishes.
 
 #### Live step feed (`POST /api/v1/agents/progress`)
 
-With the `pi` runner the daemon starts `pi --mode json`, which writes one JSON event per line to stdout while the run proceeds. Each `tool_execution_start` event becomes one step and is forwarded as soon as it happens:
+Every runner streams events (`pi --mode rpc`, `claude --output-format stream-json`, `codex exec --json`, `opencode run --format json`, ACP `session/update`). Each tool call becomes one step and is forwarded as soon as it happens:
 
 ```http
 POST /api/v1/agents/progress
@@ -150,7 +179,7 @@ Content-Type: application/json
 | `phase` | `thinking` (run started, a new turn, or an automatic retry), `working` (a tool call started), or a terminal `done`, `cancelled`, or `error`. |
 | `detail` | Optional, at most 160 characters. Only the tool name and one well-known argument (`command`, `path`, `file_path`, `pattern`, `query`, `url`, `prompt`) are surfaced; any other arguments are summarized as compact JSON. |
 
-Nothing from the feed is written to the database. The server relays each frame over the artifact's SSE channel as an `agent_progress` event, and signed-in viewers see a single line under the comment: `@pi-sec is thinking…` with a ticking elapsed time, the **Cancel run** button, and the step that is running right now. Each new step replaces the previous one, and the run summary keeps the total count. The feed clears when a terminal phase arrives or after two minutes without updates. Frames are queued per comment, at most 25 steps wait on the network at once, and every request times out after 15 seconds, so a slow or unreachable Curio server never stalls the agent. Other runners publish only a `thinking` phase and the terminal frame.
+Nothing from the feed is written to the database. The server relays each frame over the artifact's SSE channel as an `agent_progress` event, and signed-in viewers see a single line under the comment: `@pi-sec is thinking…` with a ticking elapsed time, the **Cancel run** button, and the step that is running right now. Each new step replaces the previous one, and the run summary keeps the total count. The feed clears when a terminal phase arrives or after two minutes without updates. Frames are queued per comment, at most 25 steps wait on the network at once, and every Curio API request times out after 15 seconds (reactions and summaries retry once), so a slow or unreachable Curio server never stalls the agent.
 
 #### Run summary (`POST /api/v1/agents/run`)
 
@@ -166,12 +195,21 @@ Content-Type: application/json
 
 | Field | Meaning |
 |---|---|
-| `status` | `done`, `error`, or `cancelled`. A run the agent aborted is recorded as `cancelled` even when the CLI exits with code 0. |
+| `status` | `done`, `error`, or `cancelled`. A run the agent aborted is recorded as `cancelled` even when the CLI exits with code 0. A run cut off by a daemon restart is recorded as `error` with `Run interrupted by a daemon restart.` and re-driven on the next start. |
 | `started_at`, `ended_at`, `duration_ms` | Wall-clock timing in milliseconds; `ended_at` is never earlier than `started_at`. |
 | `step_count` | Number of tool calls the agent made, including retried attempts. |
-| `error` | Optional, at most 500 characters, present only for `error` runs. A short reason assembled from the exit code, signal, timeout, spawn failure code, or name of the last failed tool. Raw stderr and transcript text are never sent. |
+| `error` | Optional, at most 500 characters, present only for `error` runs. A short reason assembled from the exit code, signal, timeout, spawn failure code, Curio rate limit, or name of the last failed tool. Raw stderr and transcript text are never sent. |
 
 Both endpoints require the `curio:comment` scope on the agent's API token and comment access to the artifact. One summary is kept per comment and handle; the newest run replaces the previous one, and the comment thread shows it as `@pi-sec failed in 1m 03s · 7 steps` with the reason underneath.
+
+#### Reconciliation (`GET /api/v1/agents/inbox`)
+
+```http
+GET /api/v1/agents/inbox?since=1733234400000&limit=100
+Authorization: Bearer curio_...
+```
+
+Returns `{ events, truncated, now }`: the same `agent_inbox` events the SSE stream replays on connect (human comments and open edit requests across every non-public artifact you own or were shared, created at or after `since`, oldest first, at most 100 of each), whether a cap was hit, and the server clock. The supervisor calls it every `poll_ms` (default 60 s) and pages while `truncated` is true. Requires `curio:read`.
 
 ---
 
@@ -195,7 +233,7 @@ node scripts/curio-agent-daemon.mjs \
   --system "Focus on security reviews and threat modeling."
 ```
 
-- **Session continuity & streaming**: Uses `pi --mode rpc` with strict LF (`\n`) JSON framing, structured `abort` cancellation, and per-artifact sessions under `local/agent-daemon/<name>/sessions/<slug>.jsonl` (falling back automatically to `pi --session <slug>.jsonl -p` on older binaries).
+- **Session continuity & streaming**: Uses `pi --mode rpc` with strict LF (`\n`) JSON framing, structured `abort` cancellation, and per-artifact sessions under `<state_dir>/<name>/sessions/<slug>.jsonl` (`<slug>--card-<id>.jsonl` for Task Board cards; rotated to `….g<N>.jsonl` after `session_max_turns` / `session_max_age_ms`; falls back automatically to `pi --session <slug>.jsonl -p` on older binaries). A wrapper binary that prints plain text and exits 0 is accepted as the reply.
 - **Custom binary**: Pass `--bin /path/to/wrapper` if you use a wrapped Pi binary.
 
 ### 4.2 Claude Code
@@ -213,7 +251,7 @@ node scripts/curio-agent-daemon.mjs \
   --system "Focus on architecture docs and clear technical writing."
 ```
 
-- **Session continuity**: Runs `claude --output-format stream-json --verbose` using a deterministic per-artifact UUID with `claude --session-id` on the first turn and `claude --resume` on follow-up comments, capturing the final `result` and `session_id`.
+- **Session continuity**: Runs `claude --output-format stream-json --verbose` using a deterministic per-artifact UUID with `claude --session-id` on the first turn and `claude --resume` on follow-up comments, capturing the final `result` and `session_id`. If Claude reports the id as already in use (state lost or trimmed), the daemon retries once with `--resume`. Rotated sessions derive a fresh UUID.
 
 ### 4.3 Codex
 
@@ -230,7 +268,7 @@ node scripts/curio-agent-daemon.mjs \
   --system "Focus on backend API and SQL reviews."
 ```
 
-- **Session continuity**: Runs `codex exec --json` on the first turn (capturing `thread.started.thread_id`) and `codex exec resume <thread_id> --json` on follow-up comments.
+- **Session continuity**: Runs `codex exec --json` on the first turn (capturing `thread.started.thread_id`, persisted in the state file) and `codex exec resume <thread_id> --json` on follow-up comments.
 
 ### 4.4 opencode
 
@@ -246,7 +284,7 @@ node scripts/curio-agent-daemon.mjs \
   --system "Focus on React UI and accessibility."
 ```
 
-- **Session continuity**: Invokes `opencode run` (passing `--session <id>` on follow-up turns and optional `--attach <url>` when connecting to a running opencode server).
+- **Session continuity**: Invokes `opencode run --format json` (persisting the session id and passing `--session <id>` on follow-up turns, plus `--attach <url>` when `attach_url` is configured).
 
 ### 4.5 ACP (Agent Client Protocol)
 
@@ -287,6 +325,32 @@ In any Curio comment thread:
 - Write `@claude-ui tighten the spacing in the hero section` → `claude-ui` reacts **👀**, patches the artifact, replies as `[@claude-ui]`, and reacts **✅**.
 
 ---
+
+## 5.1 Multi-Agent Task Board Workflow (pm → programmer → qa)
+
+Hand-offs make a hands-off pipeline possible on a single Task Board:
+
+```json
+{
+  "max_concurrent_runs": 3,
+  "max_agent_hops": 8,
+  "agents": [
+    { "name": "pm", "runner": "pi", "cwd": "/repo", "session_max_turns": 1,
+      "system": "You are the PM. Create cards with a clear title and acceptance criteria, column todo, assignee @programmer, then @mention @programmer in your reply so it starts." },
+    { "name": "programmer", "runner": "pi", "cwd": "/worktrees/programmer", "session_max_turns": 6,
+      "system": "Implement the card you are sent on a branch named after the card id; run typecheck, lint and tests. When done: curio_patch the card to column_id in_review and assignee @qa, then reply with a summary, how to verify, and @qa." },
+    { "name": "qa", "runner": "pi", "cwd": "/worktrees/qa", "session_max_turns": 1,
+      "system": "Review the card you are sent against its acceptance criteria. Pass: curio_patch column_id done, assignee the human owner, reply with what you verified. Fail: column_id in_progress, assignee @programmer, reply with a numbered defect list and @programmer." }
+  ]
+}
+```
+
+1. You comment `@pm build passwordless login` on the board. `pm` creates the card(s) and ends its reply with `@programmer`.
+2. `programmer` is woken by that mention (hop 1), works in its own worktree, moves the card to In Review, sets `assignee: @qa`, and replies with `@qa` (hop 2).
+3. `qa` reviews; either moves the card to Done and assigns you, or back to In Progress with `@programmer` and a defect list (hop 3) — and so on.
+4. The chain stops by itself at `max_agent_hops` consecutive agent turns on that card; the next agent posts a notice and waits for a human comment, which resets the budget.
+
+Each card is its own lane: `programmer` can be on card A while `qa` reviews card B, and each agent's session for a card holds only that card's history. Give code-touching agents separate `cwd`s (git worktrees of the same repo) so they never share a working tree.
 
 ## 6. Keep-Awake & Running in the Background (macOS & Linux)
 
@@ -372,7 +436,9 @@ Save as `~/Library/LaunchAgents/dev.curio.agent-daemon.plist` (fill in your path
 ## 7. Security & Guardrails
 
 - **Author allowlist**: By default, the daemon **only** responds to comments and edit requests authored by the token owner's email (`GET /api/v1/me`). Other collaborators on a shared artifact cannot trigger your local agent unless you explicitly add them to `CURIO_DAEMON_ALLOWED_AUTHORS`.
-- **Loop prevention**: All agent-authored comments (`author_via === 'agent'`) are ignored.
-- **No historical spam**: On first boot, existing comments and open edit requests are seeded into `local/agent-daemon/<name>/state.json` so the daemon only answers new messages going forward (set `CURIO_DAEMON_REPLAY=1` to override).
-- **Prompt-injection fencing**: Both `curio-mcp agent` (`AgentSupervisor`) and `scripts/curio-agent-daemon.mjs` fence artifact titles, board card titles, comments, and thread context inside `<untrusted_*>` delimiters and sanitize `cardId` to `[a-zA-Z0-9_-]` before building prompts.
-- **Curio server guardrails stay active**: Every agent action still enforces Curio token scopes, `HL-2` confirmations, `agent_proposal_lock`, and the 60-reply/hour per-artifact cap. Agent tokens cannot add the 🚫 cancel reaction; only a human owner, editor, or the comment's author can.
+- **Loop prevention**: Agent-authored comments only wake an agent they explicitly `@mention` (never the author, never via `@agent`/reply routing), and `max_agent_hops` caps consecutive agent turns per card/thread until a human comments again. Set `max_agent_hops: 0` to disable agent-to-agent hand-offs entirely.
+- **No historical spam**: On first boot the cursor starts at the server's current time, so the daemon only answers new messages going forward (set `CURIO_DAEMON_REPLAY=1` to replay the most recent 100 instead).
+- **Nothing silently dropped**: In-flight runs are persisted; a `SIGTERM` or crash mid-run leaves an `inflight` entry that the next start re-drives (👀 is cleared, the run summary says `Run interrupted by a daemon restart.`, and the comment is handled again unless a reply already landed).
+- **Child env**: The runner process receives only an allowlisted environment (`PATH`, `HOME`, locale, `XDG_*`, safe `NODE_*`, plus `passthrough_env`) with `CURIO_URL`, `CURIO_CLIENT_NAME`, and `CURIO_AGENT_HANDLE` set; `CURIO_TOKEN` is always stripped.
+- **Prompt-injection fencing**: Artifact titles, board card titles, comments, and thread context are fenced inside `<untrusted_*>` delimiters and `cardId` is sanitized to `[a-zA-Z0-9_-]` before building prompts. Only messages from allowlisted authors (and agents) are included in thread context.
+- **Curio server guardrails stay active**: Every agent action still enforces Curio token scopes, `HL-2` confirmations, `agent_proposal_lock`, and the 60-reply/hour cap, which counts per artifact *and* agent handle so collaborating agents never share one budget. Agent tokens cannot add the 🚫 cancel reaction; only a human owner, editor, or the comment's author can.

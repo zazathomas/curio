@@ -13,6 +13,19 @@ export type AgentRunner = (typeof AGENT_RUNNERS)[number];
 export const DEFAULT_TIMEOUT_MS = 600_000;
 export const DEFAULT_MAX_OUTPUT_BYTES = 262_144;
 export const DEFAULT_RECONCILE_MS = 60_000;
+/** Runs allowed in flight across all agents/artifacts (each run is one CLI process). */
+export const DEFAULT_MAX_CONCURRENT_RUNS = 3;
+/** Rotate a per-artifact session after this many turns so long threads do not replay forever. */
+export const DEFAULT_SESSION_MAX_TURNS = 40;
+/** Rotate a per-artifact session once it is older than this (7 days). */
+export const DEFAULT_SESSION_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000;
+/** UTF-8 budget for the thread context block inside one prompt. */
+export const DEFAULT_MAX_THREAD_BYTES = 12_000;
+/**
+ * Agent-to-agent hand-offs allowed on one card/thread since the last human comment. When the
+ * budget is spent the mentioned agent posts a notice instead of running; a human reply resets it.
+ */
+export const DEFAULT_MAX_AGENT_HOPS = 8;
 
 export const agentConfigSchema = z.object({
   name: z
@@ -27,11 +40,29 @@ export const agentConfigSchema = z.object({
   model: z.string().trim().min(1).optional(),
   system: z.string().max(8_000).optional(),
   catch_all: z.boolean().optional(),
-  timeout_ms: z.number().int().min(50).max(3_600_000).optional(),
+  timeout_ms: z.number().int().min(5_000).max(3_600_000).optional(),
   max_output_bytes: z.number().int().min(256).max(10_485_760).optional(),
   extra_args: z.array(z.string()).optional(),
   allowed_authors: z.array(z.string().trim().min(1)).optional(),
   passthrough_env: z.array(z.string().trim().min(1)).optional(),
+  /** `opencode run --attach <url>` when connecting to a running opencode server. */
+  attach_url: z.string().trim().url().optional(),
+  /** Rotate the per-artifact session after this many turns (default 40). */
+  session_max_turns: z.number().int().min(1).max(10_000).optional(),
+  /** Rotate the per-artifact session once older than this (default 7 days). */
+  session_max_age_ms: z.number().int().min(60_000).max(365 * 24 * 60 * 60 * 1000).optional(),
+  /** UTF-8 budget for thread context in one prompt (default 12000). */
+  max_thread_bytes: z.number().int().min(1_000).max(200_000).optional(),
+  /**
+   * Run this agent in its own git worktree of `cwd` (a git repository) instead of `cwd` itself:
+   * `<worktree_dir>/<name>` on branch `curio-agent/<name>` (or `worktree_ref` detached). Several
+   * code-touching agents on one repository then never share a working tree or index.
+   */
+  worktree: z.boolean().optional(),
+  /** Parent directory for per-agent worktrees (default: `<state_dir>/worktrees/<repo hash>`). */
+  worktree_dir: z.string().trim().min(1).optional(),
+  /** Starting ref for a newly created worktree (default `HEAD`). */
+  worktree_ref: z.string().trim().min(1).optional(),
 });
 
 export type AgentEntryConfig = z.infer<typeof agentConfigSchema>;
@@ -47,6 +78,10 @@ export const agentsConfigSchema = z
     poll_ms: z.number().int().min(1_000).max(600_000).optional(),
     keep_awake: z.boolean().optional(),
     state_dir: z.string().trim().min(1).optional(),
+    /** Global cap on concurrently running agent CLI processes (default 3). */
+    max_concurrent_runs: z.number().int().min(1).max(64).optional(),
+    /** Agent-to-agent hand-offs per card/thread since the last human comment (default 8; 0 disables hand-offs). */
+    max_agent_hops: z.number().int().min(0).max(1_000).optional(),
     agents: z.array(agentConfigSchema).min(1, 'At least one agent must be configured.'),
   })
   .superRefine((config, ctx) => {
