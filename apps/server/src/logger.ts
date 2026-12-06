@@ -1,6 +1,10 @@
 /**
  * Minimal structured logger. Never logs artifact bodies, tokens, magic links, cookies,
- * or user prompts (AGENTS.md §2.6); callers pass metadata only.
+ * or user prompts (AGENTS.md §2.8); callers pass metadata only.
+ *
+ * Secret-bearing keys are redacted in both log fields and logger bindings. Keys are
+ * matched after normalization (lower-cased, `_` and `-` removed), so `refresh_token`,
+ * `refreshToken` and `Refresh-Token` are all treated alike.
  */
 
 export type LogLevel = 'debug' | 'info' | 'warn' | 'error' | 'silent';
@@ -15,23 +19,54 @@ export interface Logger {
   child(bindings: Record<string, unknown>): Logger;
 }
 
+/**
+ * Keys whose values are never written to the log, in normalized form (see `normalizeKey`).
+ * Matching is by exact normalized name rather than substring so that identifiers such as
+ * `token_id`, `token_name` or `next_token` remain visible.
+ */
 const REDACT_KEYS = new Set([
+  // Credentials and request/authentication material
   'token',
-  'curio_token',
+  'curiotoken',
   'authorization',
+  'proxyauthorization',
+  'bearer',
+  'bearertoken',
+  'accesstoken',
+  'refreshtoken',
+  'idtoken',
+  'apikey',
+  'xapikey',
+  'privatekey',
+  'hmac',
+  'signature',
+  // OAuth, PKCE and confirmation flows
+  'clientsecret',
+  'codeverifier',
+  'code',
+  // Sessions and cookies
   'cookie',
-  'set-cookie',
+  'setcookie',
+  'sessionsecret',
+  'sessioncookie',
+  'curiosession',
   'password',
   'secret',
-  'session_secret',
+  // Artifact bodies and user content
   'content',
   'body',
   'files',
   'prompt',
-  'token_hash',
-  'magic_link',
-  'url_token',
+  // Magic-link material
+  'tokenhash',
+  'magiclink',
+  'magiclinktoken',
+  'urltoken',
 ]);
+
+function normalizeKey(key: string): string {
+  return key.toLowerCase().replace(/[_-]/g, '');
+}
 
 export type JsonValue = string | number | boolean | null | JsonValue[] | { [key: string]: JsonValue };
 
@@ -39,11 +74,12 @@ export type JsonValue = string | number | boolean | null | JsonValue[] | { [key:
 function redact(value: unknown, depth = 0): JsonValue {
   if (depth > 4) return '[truncated]';
   if (value === null || value === undefined) return null;
+  if (value instanceof Date) return value.toISOString();
   if (Array.isArray(value)) return value.slice(0, 20).map((item) => redact(item, depth + 1));
   if (typeof value === 'object') {
     const out: { [key: string]: JsonValue } = {};
     for (const [key, inner] of Object.entries(value as Record<string, unknown>)) {
-      out[key] = REDACT_KEYS.has(key.toLowerCase()) ? '[redacted]' : redact(inner, depth + 1);
+      out[key] = REDACT_KEYS.has(normalizeKey(key)) ? '[redacted]' : redact(inner, depth + 1);
     }
     return out;
   }
@@ -60,7 +96,7 @@ export function createLogger(level: LogLevel = 'info', bindings: Record<string, 
       ts: new Date().toISOString(),
       level: lvl,
       msg: message,
-      ...bindings,
+      ...(redact(bindings) as { [key: string]: JsonValue }),
       ...(fields ? (redact(fields) as { [key: string]: JsonValue }) : {}),
     };
     const line = JSON.stringify(record);
