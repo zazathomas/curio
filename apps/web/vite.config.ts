@@ -1,6 +1,5 @@
 import { fileURLToPath } from 'node:url';
-import type { GetManualChunk } from 'rollup';
-import { defineConfig } from 'vite';
+import { defineConfig, type Rollup } from 'vite';
 import react from '@vitejs/plugin-react';
 import tailwindcss from '@tailwindcss/vite';
 
@@ -44,24 +43,32 @@ interface VendorChunkGroup {
 const VENDOR_CHUNKS: readonly VendorChunkGroup[] = [
   {
     name: 'vendor-react',
-    packages: ['react', 'react-dom', 'react-router', 'react-router-dom', '@remix-run/router', 'scheduler'],
+    // `use-sync-external-store` is shared by TipTap and Excalidraw, so it lives with React
+    // rather than being inlined into whichever editor chunk claimed it first.
+    packages: ['react', 'react-dom', 'react-router', 'react-router-dom', 'scheduler', 'use-sync-external-store'],
   },
   {
     name: 'vendor-yjs',
     packages: ['yjs', 'y-protocols', 'lib0', '@tiptap/y-tiptap', '@tiptap/extension-collaboration', '@tiptap/extension-collaboration-caret'],
   },
   {
+    // Only what every artifact view already loads through `lib/headingAnchors` and
+    // `lib/callouts` (`Extension` + the ProseMirror core). Editor-only packages such as
+    // `@tiptap/starter-kit` or `@tiptap/markdown` are deliberately unpinned: Rollup inlines a
+    // manual chunk's remaining dependencies into it, so listing them would load the editors'
+    // extensions on every read-only view.
     name: 'vendor-tiptap',
-    packages: ['@tiptap/', 'prosemirror-', 'orderedmap', 'rope-sequence', 'w3c-keyname', 'linkifyjs', 'fast-equals'],
+    packages: ['@tiptap/react', '@tiptap/core', '@tiptap/pm', 'prosemirror-', 'orderedmap', 'rope-sequence', 'w3c-keyname'],
   },
   {
     name: 'vendor-radix',
-    // Dialog and dropdown-menu primitives pulled in by the app shell, plus their shared
-    // floating-ui / react-remove-scroll / aria-hidden / tslib closure.
+    // Dialog and dropdown-menu primitives used by the app shell and route chunks, plus their
+    // shared floating-ui / react-remove-scroll / aria-hidden / tslib closure.
     packages: ['@radix-ui/', '@floating-ui/', 'react-remove-scroll', 'react-remove-scroll-bar', 'aria-hidden', 'use-sidecar', 'tslib'],
     // Excalidraw-only widgets: keep them on the whiteboard's lazy path.
     exclude: ['@radix-ui/react-popover', '@radix-ui/react-tabs'],
   },
+  // Not imported by the SPA today; pinned so it could never land in a route chunk.
   { name: 'vendor-tanstack-table', packages: ['@tanstack/react-table', '@tanstack/table-core'] },
   {
     // Loaded together with `mermaid.core`; the diagram engines (cytoscape, the langium
@@ -88,8 +95,8 @@ function packageOf(modulePath: string): string | null {
   return pkg;
 }
 
-const manualChunks: GetManualChunk = (id) => {
-  const modulePath = id.replaceAll('\\', '/').split('?')[0];
+const manualChunks: Rollup.GetManualChunk = (id) => {
+  const modulePath = id.replaceAll('\\', '/').replace(/\?.*$/, '');
   // Stylesheets stay under Vite's CSS handling so `import('katex/dist/katex.min.css')` and the
   // Excalidraw stylesheet keep being emitted exactly as before.
   if (!/\.[cm]?js$/.test(modulePath)) return undefined;

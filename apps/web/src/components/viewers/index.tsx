@@ -1,5 +1,4 @@
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState, type ComponentType, type ReactElement } from 'react';
-import { marked } from 'marked';
 import { slideAnchor, splitSlides } from '@curio/shared/slides';
 import type { ExcalidrawProps } from '@excalidraw/excalidraw/types';
 import { api, type AgentRunLiveView, type ArtifactView, type CommentView, type VersionView, type RenderDoc } from '../../lib/api';
@@ -59,13 +58,29 @@ export interface MarkdownViewerProps {
 
 /** Sanitized GFM with syntax highlighting, KaTeX math and Mermaid diagrams (RD-1). */
 export function MarkdownViewer({ content }: MarkdownViewerProps) {
-  const ref = useRef<HTMLDivElement | null>(null);
-  // UI-1/SEC-8: `marked` output is raw HTML; it goes straight to `safeDom.ts`, the single
-  // sanitizer that strips styles, utility classes and form controls. No second, weaker pass.
-  const html = useMemo(
-    () => marked.parse(content, { gfm: true, async: false, breaks: false }) as string,
-    [content],
+  // `marked` is fetched on demand like highlight.js, KaTeX and Mermaid below, so its cost is
+  // only paid by Markdown views. The body mounts once the HTML exists, which keeps the
+  // heading-id and anchor-jump effects running against rendered content exactly as before.
+  const [html, setHtml] = useState<string | null>(null);
+  useEffect(() => {
+    let cancelled = false;
+    void import('marked').then(({ marked }) => {
+      if (!cancelled) setHtml(marked.parse(content, { gfm: true, async: false, breaks: false }) as string);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [content]);
+
+  return (
+    <div className="print-surface min-h-[calc(100dvh-3rem)] bg-[var(--color-surface)] px-6 py-8 sm:px-10">
+      {html === null ? null : <MarkdownBody html={html} />}
+    </div>
   );
+}
+
+function MarkdownBody({ html }: { html: string }) {
+  const ref = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
     const node = ref.current;
@@ -158,16 +173,18 @@ export function MarkdownViewer({ content }: MarkdownViewerProps) {
   const missingAnchor = useAnchorJump(() => ref.current, { deps: [html], attempts: 2 });
 
   return (
-    <div className="print-surface min-h-[calc(100dvh-3rem)] bg-[var(--color-surface)] px-6 py-8 sm:px-10">
+    <>
       {missingAnchor ? <AnchorNotice anchor={missingAnchor} /> : null}
-      {/* UI-1/SEC-8: stacking isolation plus layout/style containment keeps authored content
-          inside this box and below app chrome, even if a redressing style ever slipped past
+      {/* UI-1/SEC-8: `marked` output is raw HTML; it went straight to `safeDom.ts`, the single
+          sanitizer that strips styles, utility classes and form controls (no second, weaker
+          pass). Stacking isolation plus layout/style containment keeps authored content inside
+          this box and below app chrome, even if a redressing style ever slipped past
           sanitization (layout containment is the containing block for fixed descendants). */}
       <div
         ref={ref}
         className="prose prose-slate relative z-0 isolate max-w-none [contain:layout_style] [&_pre]:overflow-auto  [&_pre]:bg-[var(--color-code-bg)] [&_pre]:p-4 [&_pre]:text-sm [&_pre]:text-[var(--color-code-ink)] [&_table]:w-full [&_table]:border-collapse [&_td]:border [&_td]:border-[var(--color-line)] [&_td]:p-2 [&_th]:border [&_th]:border-[var(--color-line)] [&_th]:bg-[var(--color-surface-weak)] [&_th]:p-2 [&_h1]:text-2xl [&_h1]:font-semibold [&_h2]:mt-6 [&_h2]:text-xl [&_h2]:font-semibold [&_h3]:mt-4 [&_h3]:text-lg [&_h3]:font-semibold [&_a]:text-[var(--color-accent)] [&_a]:underline"
       />
-    </div>
+    </>
   );
 }
 
