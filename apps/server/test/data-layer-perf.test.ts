@@ -23,9 +23,8 @@ import {
   createEmptyPostgresDb,
   jsonRequest,
   type Harness,
-  type Session,
 } from './helpers.js';
-import { createArtifact, grant, signIn, webRequest } from './support.js';
+import { createArtifact, grant, signIn, webRequest, type Session } from './support.js';
 
 const migrationsDir = fileURLToPath(new URL('../src/db/migrations', import.meta.url));
 
@@ -505,7 +504,10 @@ describe('cursor-paginated comments', () => {
     expect(first.comments.map((comment) => comment.id)).toEqual(['comment-0', 'comment-1', 'comment-2', 'comment-3']);
     expect(first.next_cursor).not.toBeNull();
 
-    const rest = await comments.listPage(actor, artifact.slug, { limit: 4, cursor: first.next_cursor });
+    const rest = await comments.listPage(actor, artifact.slug, {
+      limit: 4,
+      cursor: first.next_cursor ?? undefined,
+    });
     expect(rest.comments.map((comment) => comment.id)).toEqual(['comment-4', 'comment-5', 'comment-6', 'comment-7']);
     expect(rest.next_cursor).not.toBeNull();
 
