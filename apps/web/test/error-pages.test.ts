@@ -236,10 +236,10 @@ describe('ErrorPage full-width stage layout', () => {
       /\[data-app-content\]\[data-artifact-full-content\] > main > \.curio-error-stage\s*\{[^}]*border:\s*0;/,
     );
     expect(layoutSource).toContain("data-artifact-full-content={isArtifactFullView ? 'true' : undefined}");
-    // The primary nav is a sticky bottom bar outside the content row, so it never affects the
-    // stretched error chain.
-    expect(layoutSource).toMatch(/data-app-nav[\s\S]{0,120}className="[^"]*\bsticky bottom-0\b[^"]*"/);
-    expect(layoutSource).not.toMatch(/data-app-nav[\s\S]{0,120}className="[^"]*\bself-start\b/);
+    // The primary nav is a sticky left rail inside the content row. It opts out of the stretched
+    // flex chain with `self-start`, so the error stage still fills the height beside it.
+    expect(layoutSource).toMatch(/data-app-nav[\s\S]{0,160}className="[^"]*\bself-start\b[^"]*"/);
+    expect(layoutSource).not.toMatch(/data-app-nav[\s\S]{0,160}className="[^"]*\bsticky bottom-0\b/);
     // Non-error pages keep their centred `mx-auto max-w-*` containers untouched.
     for (const page of ['src/pages/SignInPage.tsx', 'src/pages/ConfirmActionPage.tsx']) {
       expect(readFileSync(`${webRoot}${page}`, 'utf8'), page).toMatch(/mx-auto[^"]*max-w-/);

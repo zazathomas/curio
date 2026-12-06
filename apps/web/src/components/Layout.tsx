@@ -10,8 +10,8 @@ import {
   Menu,
   Monitor,
   Moon,
-  PanelBottomClose,
-  PanelBottomOpen,
+  PanelLeftClose,
+  PanelLeftOpen,
   Sun,
 } from 'lucide-react';
 import { api } from '../lib/api';
@@ -129,10 +129,10 @@ function isNavActive(pathname: string, to: string): boolean {
 }
 
 /* ------------------------------------------------------------------ */
-/* Collapsible desktop bottom nav                                     */
+/* Collapsible desktop nav rail                                       */
 /* ------------------------------------------------------------------ */
 
-/** localStorage key for the desktop bottom nav's collapsed state. */
+/** localStorage key for the desktop nav rail's collapsed state. */
 const NAV_COLLAPSED_KEY = 'curio.nav.collapsed';
 
 function readNavCollapsed(): boolean {
@@ -151,7 +151,7 @@ function writeNavCollapsed(collapsed: boolean): void {
   }
 }
 
-/** Collapsed state of the desktop bottom nav, persisted across page loads. */
+/** Collapsed state of the desktop nav rail, persisted across page loads. */
 function useNavCollapsed(): [boolean, () => void] {
   const [collapsed, setCollapsed] = useState(readNavCollapsed);
   // Persist in an effect, never inside the state updater: StrictMode double-invokes
@@ -173,7 +173,7 @@ const BANNER_TONE_CLASS: Record<Branding['banner_tone'], string> = {
 /**
  * OpenCode-style shell (WEB-8 + UI-UX U2 + OPENCODE-DESIGN-PLAN.md §1.4):
  * minimal 1px-hairline top bar with a geometric brand mark, a quiet numbered
- * primary nav docked as a sticky bottom bar on desktop, an accessible Radix hamburger
+ * primary nav docked as a sticky left rail on desktop, an accessible Radix hamburger
  * drawer below `lg`,
  * skip link, ARIA landmarks, F6 / Shift+F6 region cycling across
  * header → main → side rail, `aria-current="page"` nav, and a live
@@ -335,7 +335,7 @@ export function Layout({
   const navItems = useNavItems(Boolean(me?.is_operator));
   const [navCollapsed, toggleNavCollapsed] = useNavCollapsed();
   /* Primary nav is a signed-in surface (WEB-8): anonymous visitors only get the
-     brand mark and the Sign in action, never the bottom nav or the hamburger. */
+     brand mark and the Sign in action, never the nav rail or the hamburger. */
   const showPrimaryNav = me !== null;
   const brandName = branding?.name?.trim() || 'Curio';
   const bannerText = branding?.banner_text?.trim() ?? '';
@@ -400,8 +400,7 @@ export function Layout({
             <BrandMark name={brandName} logoUrl={branding?.logo_url} />
             <div className="ml-auto flex items-center gap-2 text-sm">
               {headerActions}
-              {/* Header utilities (UI-UX U2): palette, theme, shortcuts, then the desktop
-                  bottom nav's collapse toggle. */}
+              {/* Header utilities (UI-UX U2): palette, theme, shortcuts. */}
               <button
                 type="button"
                 className="hidden min-h-[44px] items-center gap-1.5 border border-[var(--color-line)] px-2.5 font-mono text-xs text-[var(--color-muted)] hover:bg-[var(--color-surface-hover)] sm:inline-flex"
@@ -419,28 +418,6 @@ export function Layout({
               >
                 <HelpCircle className="h-4 w-4" aria-hidden="true" />
               </button>
-              {/* Collapses the desktop bottom nav (below) to a strip of index markers. It lives here so
-                  the bar itself is only the link list. Both this button and the bar are gated on
-                  `showPrimaryNav` and only shown from `lg` up, so `aria-controls` always names a
-                  list that is on the page. */}
-              {showPrimaryNav ? (
-                <button
-                  type="button"
-                  data-testid="nav-collapse-toggle"
-                  className="hidden min-h-[44px] min-w-[44px] place-items-center border border-[var(--color-line)] font-mono text-xs text-[var(--color-muted)] hover:bg-[var(--color-surface-hover)] hover:text-[var(--color-ink)] lg:grid"
-                  aria-expanded={!navCollapsed}
-                  aria-controls="primary-nav-list"
-                  aria-label={navCollapsed ? 'Expand navigation' : 'Collapse navigation'}
-                  title={navCollapsed ? 'Expand navigation' : 'Collapse navigation'}
-                  onClick={toggleNavCollapsed}
-                >
-                  {navCollapsed ? (
-                    <PanelBottomOpen className="h-4 w-4" aria-hidden="true" />
-                  ) : (
-                    <PanelBottomClose className="h-4 w-4" aria-hidden="true" />
-                  )}
-                </button>
-              ) : null}
               {me ? (
                 <>
                   {authSource === 'plugin' ? (
@@ -500,7 +477,56 @@ export function Layout({
               : 'mx-auto flex w-full max-w-[110rem] flex-1 items-start gap-8 px-4 py-6'
           }
         >
-          {/* The primary nav is a bottom bar rendered after the content row (see below). */}
+          {/* Primary navigation as a sticky left rail (desktop lg+): the first item in the content
+              row, so it sits to the left of <main> and stays in view while the page scrolls. The
+              collapse toggle is the rail's first child, above the links, so the rail owns its own
+              control and `aria-controls` always names a list on the page. Collapsed, the rail is a
+              narrow strip of index markers. Hidden on full-mode artifact views and for anonymous
+              visitors (who only get the header's Sign in). */}
+          {!isArtifactFullView && showPrimaryNav ? (
+          <nav
+            aria-label="Primary"
+            data-app-nav
+            data-collapsed={navCollapsed ? 'true' : undefined}
+            className="group sticky top-24 hidden w-52 shrink-0 self-start transition-[width] duration-150 lg:block data-collapsed:w-14 motion-reduce:transition-none"
+          >
+            {/* Right-aligned while the rail is wide; `group-data-collapsed:` reads the nav's own
+                `data-collapsed` attribute to recentre it in the narrow strip. */}
+            <div className="mb-1 flex justify-end group-data-collapsed:justify-center">
+              <button
+                type="button"
+                data-testid="nav-collapse-toggle"
+                className="grid min-h-[36px] min-w-[36px] place-items-center border border-transparent text-[var(--color-muted)] hover:bg-[var(--color-surface-hover)] hover:text-[var(--color-ink)] focus-visible:border-[var(--color-line)]"
+                aria-expanded={!navCollapsed}
+                aria-controls="primary-nav-list"
+                aria-label={navCollapsed ? 'Expand navigation' : 'Collapse navigation'}
+                title={navCollapsed ? 'Expand navigation' : 'Collapse navigation'}
+                onClick={toggleNavCollapsed}
+              >
+                {navCollapsed ? (
+                  <PanelLeftOpen className="h-4 w-4" aria-hidden="true" />
+                ) : (
+                  <PanelLeftClose className="h-4 w-4" aria-hidden="true" />
+                )}
+              </button>
+            </div>
+            <ul id="primary-nav-list" className="flex flex-col">
+              {navItems.map((item, index) => (
+                <li key={item.to}>
+                  <IndexNavLink
+                    to={item.to}
+                    label={item.label}
+                    index={index + 1}
+                    active={isNavActive(location.pathname, item.to)}
+                    pendingCount={item.to === '/confirmations' ? pendingCount : 0}
+                    collapsed={navCollapsed}
+                    showTestId
+                  />
+                </li>
+              ))}
+            </ul>
+          </nav>
+          ) : null}
 
           <main
             id="main-canvas"
@@ -544,41 +570,6 @@ export function Layout({
             }}
             setPortalTarget={setRailTarget}
           />
-        ) : null}
-
-        {/* Primary navigation as a bottom bar (desktop lg+): sticky above the footer while the
-            page scrolls, collapsible to a compact strip of index markers from the header's
-            `nav-collapse-toggle` (the bar holds nothing but its links). Hidden on full-mode
-            artifact views and for anonymous visitors (who only get the header's Sign in). */}
-        {!isArtifactFullView && showPrimaryNav ? (
-        <nav
-          aria-label="Primary"
-          data-app-nav
-          data-collapsed={navCollapsed ? 'true' : undefined}
-          className="sticky bottom-0 z-20 hidden border-t border-[var(--color-line)] bg-[var(--color-surface)] transition-colors duration-150 lg:block motion-reduce:transition-none"
-        >
-          <div className="mx-auto flex w-full max-w-[110rem] items-center gap-2 px-4 lg:px-6">
-            {/* `overflow-x-auto` also makes the list clip on the y axis (overflow-y computes to
-                auto), so anything painted outside it is cut off: these links draw their focus
-                ring inset (styles.css) and the padding keeps that ring off the clip edge. */}
-            <ul id="primary-nav-list" className="flex min-w-0 flex-1 items-center gap-1 overflow-x-auto p-1">
-              {navItems.map((item, index) => (
-                <li key={item.to} className="shrink-0">
-                  <IndexNavLink
-                    to={item.to}
-                    label={item.label}
-                    index={index + 1}
-                    active={isNavActive(location.pathname, item.to)}
-                    pendingCount={item.to === '/confirmations' ? pendingCount : 0}
-                    collapsed={navCollapsed}
-                    orientation="horizontal"
-                    showTestId
-                  />
-                </li>
-              ))}
-            </ul>
-          </div>
-        </nav>
         ) : null}
 
         {!isArtifactFullView ? (
@@ -653,12 +644,11 @@ function BrandMark({ name, logoUrl }: { name: string; logoUrl?: string | undefin
 
 /**
  * Numbered monospace index link (OpenCode design language §1.4): muted bracketed
- * index marker, ink text on the active route, and a 2px ink bar marking the active
- * route (left edge in the mobile drawer, bottom edge in the desktop bottom bar). 44px
- * minimum touch target in the mobile drawer. When `collapsed`
- * (desktop bar), only the index marker stays visible: the label becomes
- * screen-reader-only and the pending badge shrinks to a corner dot, so the
- * accessible name and the live count survive the compact strip.
+ * index marker, ink text on the active route, and a 2px ink bar on the left edge marking
+ * the active route (shared by the desktop rail and the mobile drawer). 44px minimum
+ * touch target. When `collapsed` (desktop rail), only the index marker stays visible: the
+ * label becomes screen-reader-only and the pending badge shrinks to a corner dot, so the
+ * accessible name and the live count survive the narrow strip.
  */
 function IndexNavLink({
   to,
@@ -669,7 +659,6 @@ function IndexNavLink({
   onNavigate,
   showTestId = false,
   collapsed = false,
-  orientation = 'vertical',
 }: {
   to: string;
   label: string;
@@ -679,8 +668,6 @@ function IndexNavLink({
   onNavigate?: () => void;
   showTestId?: boolean;
   collapsed?: boolean;
-  /** `vertical` marks the active route with a left ink bar (mobile drawer); `horizontal` uses a bottom bar. */
-  orientation?: 'vertical' | 'horizontal';
 }) {
   const showPending = Boolean(pendingCount && pendingCount > 0);
   return (
@@ -689,9 +676,9 @@ function IndexNavLink({
       aria-current={active ? 'page' : undefined}
       onClick={onNavigate}
       title={collapsed ? label : undefined}
-      className={`relative flex items-center ${
-        orientation === 'horizontal' ? 'flex-row border-b-2' : 'border-l-2'
-      } font-mono text-sm ${collapsed ? 'min-h-[32px] justify-center px-2 py-0.5' : 'min-h-[44px] gap-2 py-1.5 pl-2.5 pr-2'} ${
+      className={`relative flex min-h-[44px] items-center border-l-2 py-1.5 font-mono text-sm ${
+        collapsed ? 'justify-center px-0' : 'gap-2 pl-2.5 pr-2'
+      } ${
         active
           ? 'border-[var(--color-ink)] bg-[var(--color-surface-hover)] font-medium text-[var(--color-ink)]'
           : 'border-transparent text-[var(--color-ink-soft)] hover:bg-[var(--color-surface-hover)] hover:text-[var(--color-ink)] focus-visible:bg-[var(--color-surface-hover)]'

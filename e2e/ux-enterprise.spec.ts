@@ -1,4 +1,4 @@
-import { expect, test, type BrowserContext, type Locator, type Page } from '@playwright/test';
+import { expect, test, type BrowserContext, type Page } from '@playwright/test';
 import { APP_ORIGIN, blockExternal, signIn } from './helpers';
 
 /**
@@ -91,73 +91,12 @@ async function expectNoHorizontalOverflow(page: Page): Promise<void> {
   expect(overflow).toBeLessThanOrEqual(0);
 }
 
-/**
- * Keyboard-focus a link in the sticky bottom bar and measure its focus ring. The bar holds
- * nothing but its links (the collapse toggle lives in the header), so reach the target from the
- * far end of the list: Tab forwards from the first link, or Shift+Tab backwards from the last
- * link when the target is the first one.
- */
-async function focusBottomBarLink(page: Page, nav: Locator, name: string): Promise<FocusRing> {
-  const links = nav.getByRole('link');
-  const link = nav.getByRole('link', { name });
-  const isFirst = await link.evaluate((element) => element === element.closest('ul')?.querySelector('a'));
-  await (isFirst ? links.last() : links.first()).focus();
-  const key = isFirst ? 'Shift+Tab' : 'Tab';
-  for (let attempt = 0; attempt < 8; attempt += 1) {
-    await page.keyboard.press(key);
-    if (await link.evaluate((element) => element === document.activeElement)) break;
-  }
-  await expect(link).toBeFocused();
-  return link.evaluate((element) => {
-    const style = getComputedStyle(element);
-    const list = element.closest('ul');
-    if (!list) throw new Error('Bottom bar link is not inside its list');
-    const linkRect = element.getBoundingClientRect();
-    const listRect = list.getBoundingClientRect();
-    const offset = parseFloat(style.outlineOffset);
-    // Outer edge of the ring: the link's border box grown by the (signed) outline offset.
-    const outer = {
-      left: linkRect.left - offset,
-      right: linkRect.right + offset,
-      top: linkRect.top - offset,
-      bottom: linkRect.bottom + offset,
-    };
-    return {
-      focusVisible: element.matches(':focus-visible'),
-      outlineStyle: style.outlineStyle,
-      outlineWidth: parseFloat(style.outlineWidth),
-      outer,
-      // The list is an overflow-x-auto row, which also clips on the y axis.
-      listOverflowY: getComputedStyle(list).overflowY,
-      list: { left: listRect.left, right: listRect.right, top: listRect.top, bottom: listRect.bottom },
-    };
-  });
-}
-
-interface FocusRing {
-  focusVisible: boolean;
-  outlineStyle: string;
-  outlineWidth: number;
-  outer: { left: number; right: number; top: number; bottom: number };
-  listOverflowY: string;
-  list: { left: number; right: number; top: number; bottom: number };
-}
-
-/**
- * The ring is painted (a solid outline at least 2px wide, on a keyboard-focused link) and lies
- * entirely inside the clipping list, so the bar's scroll container cannot cut it off.
- */
-function expectVisibleFocusRing(ring: FocusRing): void {
-  expect(ring.focusVisible).toBe(true);
-  expect(ring.outlineStyle).toBe('solid');
-  expect(ring.outlineWidth).toBeGreaterThanOrEqual(2);
-  expect(ring.listOverflowY).toBe('auto');
-  // Sub-pixel layout may leave fractions of a pixel between the two boxes.
-  const tolerance = 0.5;
-  expect(ring.outer.left).toBeGreaterThanOrEqual(ring.list.left - tolerance);
-  expect(ring.outer.right).toBeLessThanOrEqual(ring.list.right + tolerance);
-  expect(ring.outer.top).toBeGreaterThanOrEqual(ring.list.top - tolerance);
-  expect(ring.outer.bottom).toBeLessThanOrEqual(ring.list.bottom + tolerance);
+/** Axis-aligned box as reported by Locator.boundingBox(). */
+interface Box {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
 }
 
 test.describe('responsive shell (UI-UX U2)', () => {
@@ -169,8 +108,8 @@ test.describe('responsive shell (UI-UX U2)', () => {
     await signIn(context, 'mobile-nav@example.com');
     await page.goto('/');
 
-    // The primary nav is collapsed behind the hamburger on small screens, and the header's
-    // collapse toggle (desktop-only) is not shown either.
+    // The primary nav rail and its collapse toggle are desktop-only: on small screens the links
+    // sit behind the hamburger instead.
     await expect(page.getByRole('navigation', { name: 'Primary' })).toHaveCount(0);
     await expect(page.getByTestId('nav-collapse-toggle')).toBeHidden();
     const hamburger = page.getByRole('button', { name: 'Open navigation menu' });
@@ -247,158 +186,138 @@ test.describe('responsive shell (UI-UX U2)', () => {
     await expect(settingsLink).not.toHaveAttribute('aria-current', 'page');
   });
 
-  test('desktop nav is a sticky bottom bar that collapses to index markers and remembers the state', async ({
+  test('desktop nav is a sticky left rail that collapses to index markers and remembers the state', async ({
     page,
   }) => {
     await signIn(page.context(), 'nav-collapse@example.com');
     await page.goto('/settings');
     const nav = page.getByRole('navigation', { name: 'Primary' });
     const header = page.locator('header[data-app-header]');
-    // The collapse toggle lives in the header's utility cluster, never inside the bar, and
-    // controls the bar's list. (Anchor it by test id: its accessible name flips with the state.)
-    const toggle = header.getByTestId('nav-collapse-toggle');
-    const shortcuts = header.getByRole('button', { name: 'Keyboard shortcuts (press question mark)' });
-    const viewport = page.viewportSize();
-    await expect(nav.getByTestId('nav-collapse-toggle')).toHaveCount(0);
-    await expect(nav.getByRole('button')).toHaveCount(0);
+    const main = page.locator('#main-canvas');
+    // The collapse toggle is the first thing in the rail, above its link list, and never in the
+    // header. (Anchor it by test id: its accessible name flips with the state.)
+    const toggle = nav.getByTestId('nav-collapse-toggle');
+    const firstLink = nav.getByRole('link').first();
     await expect(toggle).toHaveAttribute('aria-controls', 'primary-nav-list');
+    await expect(header.getByTestId('nav-collapse-toggle')).toHaveCount(0);
     await expect(nav.locator('#primary-nav-list')).toBeVisible();
 
-    // Expanded by default: a full-width bar docked to the bottom of the viewport with visible
-    // labels, and an "expanded" toggle in the header.
-    await expect(toggle).toHaveAttribute('aria-expanded', 'true');
-    await expect(toggle).toHaveAttribute('aria-label', 'Collapse navigation');
-    const expanded = await nav.boundingBox();
-    expect(expanded).not.toBeNull();
-    expect(viewport && expanded ? expanded.width : 0).toBeGreaterThanOrEqual(viewport?.width ? viewport.width - 1 : 0);
-    await expect(nav.getByRole('link', { name: 'Settings' })).toBeVisible();
-    await expect(nav.getByRole('link', { name: 'Settings' })).toHaveAttribute('aria-current', 'page');
-    /** The bar hugs the bottom edge of the viewport while the page is scrollable. */
-    const dockedToBottom = async (): Promise<void> => {
-      await expect
-        .poll(async () => {
-          const box = await nav.boundingBox();
-          const height = page.viewportSize()?.height ?? 0;
-          return box ? Math.abs(box.y + box.height - height) : Number.POSITIVE_INFINITY;
-        })
-        .toBeLessThanOrEqual(1);
-    };
-    await page.evaluate(() => window.scrollTo(0, 0));
-    await dockedToBottom();
-    /** The toggle sits in the header's right-hand utility row: inside the header box, on the
-        shortcuts button's line and to its right, with the brand at the other end of the row. */
-    const toggleInHeaderUtilities = async (): Promise<void> => {
-      const [headerBox, toggleBox, shortcutsBox, brandBox] = await Promise.all([
-        header.boundingBox(),
+    /** Boxes of the rail, <main>, the toggle, and the first link; null until all are laid out. */
+    async function railBoxes(): Promise<{ nav: Box; main: Box; toggle: Box; firstLink: Box } | null> {
+      const [navBox, mainBox, toggleBox, firstLinkBox] = await Promise.all([
+        nav.boundingBox(),
+        main.boundingBox(),
         toggle.boundingBox(),
-        shortcuts.boundingBox(),
-        header.locator('a').first().boundingBox(),
+        firstLink.boundingBox(),
       ]);
-      if (!headerBox || !toggleBox || !shortcutsBox || !brandBox) {
-        throw new Error('Header layout is not measurable');
-      }
-      expect(toggleBox.height).toBeGreaterThanOrEqual(44);
-      expect(toggleBox.width).toBeGreaterThanOrEqual(44);
-      expect(toggleBox.y).toBeGreaterThanOrEqual(headerBox.y);
-      expect(toggleBox.y + toggleBox.height).toBeLessThanOrEqual(headerBox.y + headerBox.height);
-      const middle = (box: { y: number; height: number }): number => box.y + box.height / 2;
-      expect(Math.abs(middle(toggleBox) - middle(shortcutsBox))).toBeLessThanOrEqual(1);
-      expect(toggleBox.x).toBeGreaterThanOrEqual(shortcutsBox.x + shortcutsBox.width - 1);
-      expect(shortcutsBox.x).toBeGreaterThanOrEqual(brandBox.x + brandBox.width);
+      return navBox && mainBox && toggleBox && firstLinkBox
+        ? { nav: navBox, main: mainBox, toggle: toggleBox, firstLink: firstLinkBox }
+        : null;
+    }
+    /** Gap from the rail's right edge to <main>'s left edge (negative: the rail overlaps main). */
+    const gapToMain = async (): Promise<number> => {
+      const boxes = await railBoxes();
+      return boxes ? boxes.main.x - (boxes.nav.x + boxes.nav.width) : Number.NEGATIVE_INFINITY;
     };
-    await toggleInHeaderUtilities();
-    // The toggle shows a bottom-panel glyph, not a left-panel one.
-    await expect(toggle.locator('svg')).toHaveClass(/lucide-panel-bottom-close/);
+    /** Gap from the toggle's bottom edge to the first link's top edge. */
+    const gapToggleToFirstLink = async (): Promise<number> => {
+      const boxes = await railBoxes();
+      return boxes ? boxes.firstLink.y - (boxes.toggle.y + boxes.toggle.height) : Number.NEGATIVE_INFINITY;
+    };
+    /** Distance from the toggle's centre line to the rail's centre line. */
+    const toggleCentreOffset = async (): Promise<number> => {
+      const boxes = await railBoxes();
+      return boxes
+        ? Math.abs(boxes.toggle.x + boxes.toggle.width / 2 - (boxes.nav.x + boxes.nav.width / 2))
+        : Number.POSITIVE_INFINITY;
+    };
+    /** Distance from the toggle's right edge to the rail's right edge. */
+    const toggleRightEdgeOffset = async (): Promise<number> => {
+      const boxes = await railBoxes();
+      return boxes
+        ? Math.abs(boxes.nav.x + boxes.nav.width - (boxes.toggle.x + boxes.toggle.width))
+        : Number.POSITIVE_INFINITY;
+    };
+    const railWidth = async (): Promise<number> => (await nav.boundingBox())?.width ?? 0;
+    /** Width of the Settings label: ~1px while screen-reader-only, wider once shown. */
+    const settingsLabelWidth = async (): Promise<number> =>
+      (await nav.getByRole('link', { name: 'Settings' }).getByText('Settings').boundingBox())?.width ?? 0;
 
-    // Keyboard focus paints a ring that is not clipped: the link list is a scroll container on
-    // both axes, so the ring is drawn inset and its outer edge stays inside the list's box.
-    expectVisibleFocusRing(await focusBottomBarLink(page, nav, 'Settings'));
-
-    // Collapsed: a compact strip. Labels leave the layout but keep their accessible names, and
-    // the header toggle flips to "expand".
-    await toggle.click();
-    await expect(nav).toHaveAttribute('data-collapsed', 'true');
-    const expandToggle = header.getByRole('button', { name: 'Expand navigation' });
-    await expect(expandToggle).toHaveAttribute('aria-expanded', 'false');
-    await expect(expandToggle).toHaveAttribute('aria-controls', 'primary-nav-list');
-    await expect
-      .poll(async () => ((await nav.boundingBox())?.height ?? Number.POSITIVE_INFINITY))
-      .toBeLessThan((expanded?.height ?? 0) - 1);
-    await expect(nav.getByRole('link', { name: 'Settings' })).toBeVisible();
-    await expect(nav.getByRole('link', { name: 'Settings' })).toHaveAttribute('aria-current', 'page');
-    // The label is screen-reader-only (a ~1px clipped box) rather than gone.
-    await expect
-      .poll(async () => (await nav.getByRole('link', { name: 'Settings' }).getByText('Settings').boundingBox())?.width ?? 0)
-      .toBeLessThan(2);
-    await expectNoHorizontalOverflow(page);
-    // Focusing a link inside the bar scrolls the page (the bar sits in the scrollport's bottom
-    // padding), so return to the top before checking where the bar is docked.
-    await page.evaluate(() => window.scrollTo(0, 0));
-    await dockedToBottom();
-    // Collapsing the bar leaves the header alone: the toggle stays in the utility row.
-    await toggleInHeaderUtilities();
-    await expect(expandToggle.locator('svg')).toHaveClass(/lucide-panel-bottom-open/);
-    // The compact strip keeps an unclipped focus ring of its own.
-    expectVisibleFocusRing(await focusBottomBarLink(page, nav, 'Settings'));
-
-    // The choice persists across reloads and toggling back restores the full bar.
-    await page.reload();
-    await expect(nav).toHaveAttribute('data-collapsed', 'true');
-    await header.getByRole('button', { name: 'Expand navigation' }).click();
-    await expect(nav).not.toHaveAttribute('data-collapsed', 'true');
-    await expect
-      .poll(async () => ((await nav.boundingBox())?.height ?? 0))
-      .toBe(expanded?.height ?? 0);
-    await expect
-      .poll(async () => (await nav.getByRole('link', { name: 'Settings' }).getByText('Settings').boundingBox())?.width ?? 0)
-      .toBeGreaterThan(20);
-    await toggleInHeaderUtilities();
+    // Expanded by default: a 13rem rail in the content row to the left of <main>, with visible
+    // labels and a "collapse" toggle showing a left-panel glyph, flush with the rail's right
+    // edge and above the links.
     await expect(toggle).toHaveAttribute('aria-expanded', 'true');
     await expect(toggle).toHaveAttribute('aria-label', 'Collapse navigation');
+    await expect.poll(railWidth).toBeGreaterThanOrEqual(200);
+    expect(await gapToMain()).toBeGreaterThanOrEqual(-1);
+    await expect(nav.getByRole('link', { name: 'Settings' })).toBeVisible();
+    await expect(nav.getByRole('link', { name: 'Settings' })).toHaveAttribute('aria-current', 'page');
+    expect(await gapToggleToFirstLink()).toBeGreaterThanOrEqual(-1);
+    expect(await toggleRightEdgeOffset()).toBeLessThanOrEqual(1);
+    await expect(toggle.locator('svg')).toHaveClass(/lucide-panel-left-close/);
 
-    // The desktop scrollport is padded by the bar's height, so a target scrolled to the bottom
-    // edge of the page (anchor jumps, scrollIntoView) stops above the bar instead of under it.
-    // The last control of the page content still has the footer below it, so the scroll is not
-    // clamped and the padding is what keeps it clear.
+    // Sticky: the rail keeps its top edge 6rem below the viewport top while the page scrolls
+    // under it (a short viewport makes the settings page scrollable).
+    const stickyTop = 96;
     await page.setViewportSize({ width: 1280, height: 560 });
-    await page.evaluate(() => window.scrollTo(0, 0));
     await expect
       .poll(async () => page.evaluate(() => document.documentElement.scrollHeight - window.innerHeight))
       .toBeGreaterThan(400);
-    const target = await page.evaluate(() => {
-      const focusables = document.querySelectorAll<HTMLElement>(
-        'main a[href], main button, main input, main select, main textarea, main [tabindex]:not([tabindex="-1"])',
-      );
-      const element = focusables.item(focusables.length - 1);
-      if (!element) throw new Error('The page content has no focusable controls');
-      element.scrollIntoView({ block: 'end' });
-      const style = getComputedStyle(element);
-      const rect = element.getBoundingClientRect();
-      const navTop = document.querySelector('[data-app-nav]')?.getBoundingClientRect().top ?? 0;
-      return {
-        scrolled: window.scrollY,
-        // Bottom edge of the control's own focus ring.
-        ringBottom: rect.bottom + parseFloat(style.outlineOffset) + parseFloat(style.outlineWidth),
-        navTop,
-        viewportHeight: window.innerHeight,
-        scrollPaddingBottom: getComputedStyle(document.documentElement).scrollPaddingBottom,
-      };
-    });
-    expect(target.scrolled).toBeGreaterThan(0);
-    expect(target.scrollPaddingBottom).toBe('64px');
-    // Clear of the docked bar, with the 4rem padding to thank (a bare viewport edge would sit under it).
-    expect(target.ringBottom).toBeLessThanOrEqual(target.navTop);
-    expect(target.ringBottom).toBeLessThan(target.viewportHeight - 40);
+    await page.evaluate(() => window.scrollTo(0, 300));
+    await expect
+      .poll(async () => Math.abs(((await nav.boundingBox())?.y ?? 0) - stickyTop))
+      .toBeLessThanOrEqual(1);
+    await page.evaluate(() => window.scrollTo(0, 0));
+    await page.setViewportSize({ width: 1280, height: 720 });
+
+    // Collapsed: a compact strip. Labels leave the layout but keep their accessible names, and
+    // the toggle flips to "expand", shows the other left-panel glyph, and recentres in the narrow
+    // rail while staying above the links.
+    await toggle.click();
+    await expect(nav).toHaveAttribute('data-collapsed', 'true');
+    const expandToggle = nav.getByRole('button', { name: 'Expand navigation' });
+    await expect(expandToggle).toHaveAttribute('aria-expanded', 'false');
+    await expect(expandToggle).toHaveAttribute('aria-controls', 'primary-nav-list');
+    await expect.poll(railWidth).toBeLessThan(80);
+    expect(await gapToMain()).toBeGreaterThanOrEqual(-1);
+    await expect(nav.getByRole('link', { name: 'Settings' })).toBeVisible();
+    await expect(nav.getByRole('link', { name: 'Settings' })).toHaveAttribute('aria-current', 'page');
+    // The label is screen-reader-only (a ~1px clipped box) rather than gone.
+    await expect.poll(settingsLabelWidth).toBeLessThan(2);
+    expect(await gapToggleToFirstLink()).toBeGreaterThanOrEqual(-1);
+    expect(await toggleCentreOffset()).toBeLessThanOrEqual(1);
+    await expectNoHorizontalOverflow(page);
+    await expect(expandToggle.locator('svg')).toHaveClass(/lucide-panel-left-open/);
+
+    // The choice persists across reloads, and toggling back restores the full rail with its
+    // toggle right-aligned again.
+    await page.reload();
+    await expect(nav).toHaveAttribute('data-collapsed', 'true');
+    await expect(nav.getByRole('button', { name: 'Expand navigation' })).toHaveAttribute(
+      'aria-expanded',
+      'false',
+    );
+    await expect.poll(railWidth).toBeLessThan(80);
+    await nav.getByRole('button', { name: 'Expand navigation' }).click();
+    await expect(nav).not.toHaveAttribute('data-collapsed', 'true');
+    await expect.poll(railWidth).toBeGreaterThanOrEqual(200);
+    expect(await toggleRightEdgeOffset()).toBeLessThanOrEqual(1);
+    expect(await gapToggleToFirstLink()).toBeGreaterThanOrEqual(-1);
+    await expect.poll(settingsLabelWidth).toBeGreaterThan(20);
+    await expect(toggle).toHaveAttribute('aria-expanded', 'true');
+    await expect(toggle).toHaveAttribute('aria-label', 'Collapse navigation');
+    await expect(toggle.locator('svg')).toHaveClass(/lucide-panel-left-close/);
   });
 
   test('signed-out visitors get no primary nav; it appears once signed in', async ({ browser }) => {
-    // Desktop, fresh context: no bottom nav and no hamburger, only brand + Sign in.
+    // Desktop, fresh context: no nav rail and no hamburger, only brand + Sign in.
     const desktop = await browser.newContext({ viewport: { width: 1280, height: 800 } });
     const page = await desktop.newPage();
     await page.goto('/settings');
     await expect(page.getByRole('navigation', { name: 'Primary' })).toHaveCount(0);
     await expect(page.getByRole('button', { name: 'Open navigation menu' })).toHaveCount(0);
-    // The header's collapse toggle is gated too: it would control a bar that is not rendered.
+    // The collapse toggle lives inside the rail, so it is gated with it: it would otherwise
+    // control a list that is not rendered.
     await expect(page.getByTestId('nav-collapse-toggle')).toHaveCount(0);
     await expect(page.getByRole('button', { name: 'Collapse navigation' })).toHaveCount(0);
     // Two "Sign in" links live on this page: the header action, and the 401 ErrorPage CTA once
@@ -410,7 +329,7 @@ test.describe('responsive shell (UI-UX U2)', () => {
     await expect(page.getByTestId('curio-error-page')).toHaveAttribute('data-error-status', '401');
     await expect(page.getByTestId('curio-error-page').getByRole('link', { name: 'Sign in' })).toBeVisible();
 
-    // An unknown route stays gated too: the 404 page renders with no bottom nav, no hamburger, and
+    // An unknown route stays gated too: the 404 page renders with no nav rail, no hamburger, and
     // only the header Sign in action to move forward.
     await page.goto('/no-such-page-signed-out');
     await expect(page.getByTestId('curio-error-page')).toHaveAttribute('data-error-status', '404');
@@ -419,7 +338,8 @@ test.describe('responsive shell (UI-UX U2)', () => {
     await expect(page.getByTestId('nav-collapse-toggle')).toHaveCount(0);
     await expect(headerSignIn).toBeVisible();
 
-    // Mobile, fresh context: the hamburger is gated too (no dead-end drawer).
+    // Mobile, fresh context: the hamburger is gated too (no dead-end drawer), and the desktop
+    // rail's toggle is not rendered.
     const mobile = await browser.newContext({ viewport: MOBILE_VIEWPORT });
     const mobilePage = await mobile.newPage();
     await mobilePage.goto('/');
@@ -428,18 +348,18 @@ test.describe('responsive shell (UI-UX U2)', () => {
     await expect(mobilePage.getByTestId('nav-collapse-toggle')).toHaveCount(0);
     await mobile.close();
 
-    // Signing in restores the bottom bar with the numbered links, and puts the collapse toggle in
-    // the header's utility row (never inside the bar).
+    // Signing in restores the rail with the numbered links, and puts the collapse toggle at the
+    // top of the rail (never in the header).
     await signIn(desktop, 'nav-gated@example.com');
     await page.goto('/settings');
     const nav = page.getByRole('navigation', { name: 'Primary' });
     await expect(nav).toBeVisible();
     await expect(nav.getByRole('link', { name: 'Settings' })).toHaveAttribute('aria-current', 'page');
-    const toggle = page.locator('header[data-app-header]').getByTestId('nav-collapse-toggle');
+    const toggle = nav.getByTestId('nav-collapse-toggle');
     await expect(toggle).toBeVisible();
     await expect(toggle).toHaveAttribute('aria-controls', 'primary-nav-list');
     await expect(nav.locator('#primary-nav-list')).toBeVisible();
-    await expect(nav.getByTestId('nav-collapse-toggle')).toHaveCount(0);
+    await expect(page.locator('header[data-app-header]').getByTestId('nav-collapse-toggle')).toHaveCount(0);
     await desktop.close();
   });
 
