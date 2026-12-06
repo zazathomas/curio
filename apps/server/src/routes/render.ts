@@ -14,7 +14,19 @@ import type { AppConfig } from '../config.js';
 import type { Repo } from '../db/repo.js';
 import type { ArtifactVersion } from '../db/types.js';
 import type { PolicyService, PolicyValues } from '../services/policy.js';
-import { buildOriginDocument, placeholderSvg, verifyAssetToken, verifyRenderToken } from '../services/render.js';
+import {
+  buildOriginDocument,
+  cleanAssetIds,
+  placeholderSvg,
+  renderAssetTarget,
+  rewriteAssetUrls,
+  signedAssetTarget,
+  verifyAssetToken,
+  verifyRenderToken,
+  RENDER_ASSET_PREFIX,
+  SIGNED_ASSET_PREFIX,
+  type SignedAssetUrls,
+} from '../services/render.js';
 import { applyRenderHeaders } from '../middleware/security.js';
 import { sanitizeSvg } from '../services/sanitize.js';
 import type { AssetService } from '../services/assets.js';
@@ -76,12 +88,17 @@ export async function loadArtifactVersion(
 /**
  * Send a bundle file or compiled module. `signed` responses are served from BASE_URL, so
  * HTML/SVG must never be returned as executable/navigable content there (RD-2).
+ *
+ * `assets` (when the artifact has clean uploads) rewrites the asset URLs inside text formats
+ * the frame executes or renders, so `<img src>` in compiled React or CSS `url()` in a bundle
+ * resolve to signed, cookie-less URLs just like the entry document's do.
  */
 function sendAsset(
   c: Context<AppEnv>,
   loaded: LoadedVersion,
   filePath: string,
   signed: boolean,
+  assets: { assetIds: ReadonlySet<string>; target: SignedAssetUrls; secret: string } | null,
 ): Response {
   // The sandbox runs with an opaque origin, so even same-host module fetches are CORS
   // requests. These responses carry artifact bytes only (no cookies, no credentials).
@@ -89,10 +106,12 @@ function sendAsset(
   c.header('Access-Control-Allow-Origin', '*');
   c.header('Cross-Origin-Resource-Policy', 'cross-origin');
   c.header('X-Content-Type-Options', 'nosniff');
+  const rewrite = (text: string): string =>
+    assets ? rewriteAssetUrls(text, assets.assetIds, assets.secret, assets.target) : text;
   const { version } = loaded;
   if (version.type === MIME.REACT && (filePath === 'app.js' || filePath === '')) {
     c.header('Content-Type', CONTENT_TYPES.js as string);
-    return c.body(version.compiledJs ?? '');
+    return c.body(rewrite(version.compiledJs ?? ''));
   }
   if (version.files) {
     const key = filePath === '' ? 'index.html' : filePath;
@@ -100,13 +119,14 @@ function sendAsset(
     const file = version.files[key];
     if (file === undefined) return c.json({ error: 'not_found' }, 404);
     const ext = extensionOf(key);
+    const text = needsAssetRewrite(ext, signed) ? rewrite(file) : file;
     if (ext === 'html' || ext === 'htm') {
       if (signed) {
         c.header('Content-Type', 'text/plain; charset=utf-8');
         return c.body(file);
       }
       c.header('Content-Type', CONTENT_TYPES.html as string);
-      return c.body(file);
+      return c.body(text);
     }
     if (ext === 'svg') {
       if (signed) c.header('Content-Security-Policy', "default-src 'none'");
@@ -115,7 +135,7 @@ function sendAsset(
       return c.body(cleaned.svg);
     }
     c.header('Content-Type', contentTypeFor(key));
-    return c.body(file);
+    return c.body(text);
   }
   if (filePath !== '' && filePath !== 'index.html' && filePath !== 'app.js') {
     return c.json({ error: 'not_found' }, 404);
@@ -126,7 +146,27 @@ function sendAsset(
     return c.body(content);
   }
   c.header('Content-Type', contentTypeFor(`file.${extensionOf(filePath) || 'txt'}`));
-  return c.body(content);
+  return c.body(needsAssetRewrite(extensionOf(filePath) || 'txt', signed) ? rewrite(content) : content);
+}
+
+/**
+ * Text formats whose asset URLs must resolve from inside the sandbox: scripts, stylesheets,
+ * and (on RENDER_ORIGIN only, where bundle HTML is a live document) HTML. Signed BASE_URL
+ * responses for HTML are `text/plain` and never executed, so they are left byte-identical.
+ */
+function needsAssetRewrite(ext: string, signed: boolean): boolean {
+  if (ext === 'js' || ext === 'mjs' || ext === 'css') return true;
+  return !signed && (ext === 'html' || ext === 'htm');
+}
+
+/** Resolve the artifact's clean asset ids and the signed-URL target for one request. */
+async function assetRewriteFor(
+  deps: RenderDeps,
+  artifactId: string,
+  target: SignedAssetUrls,
+): Promise<{ assetIds: ReadonlySet<string>; target: SignedAssetUrls; secret: string } | null> {
+  const assetIds = await cleanAssetIds(deps.repo, artifactId);
+  return assetIds.size === 0 ? null : { assetIds, target, secret: deps.config.sessionSecret };
 }
 
 /** Render-origin routes: /r/* and /vendor/placeholder/* (never served on BASE_URL). */
@@ -153,30 +193,64 @@ export function frameAncestorsFor(
   return config.EMBED_FRAME_ANCESTORS;
 }
 
+/**
+ * Serve one uploaded asset behind a short-lived HMAC token (CM-7). The token in the path is
+ * the only credential: no cookies are read, so the opaque-origin frame can fetch the bytes
+ * with a plain `<img>` or stylesheet `url()`.
+ *
+ * `deniedStatus` keeps each host's convention: the signed BASE_URL route answers 403 like
+ * its bundle sibling, while RENDER_ORIGIN collapses every miss to a plain 404. A token that
+ * verifies but names a missing or not-yet-clean asset is a uniform 404 either way, so the
+ * response never reveals whether the id exists.
+ */
+async function sendSignedAsset(
+  c: Context<AppEnv>,
+  deps: RenderDeps,
+  assetId: string,
+  token: string,
+  deniedStatus: 403 | 404,
+): Promise<Response> {
+  // SAFETY: the asset route is fetched by a sandboxed iframe that has no cookies, no
+  // credentials and no session; access is gated solely by the HMAC token (10-minute TTL,
+  // bound to the asset id, minted only for the rendering artifact's own clean assets). No
+  // `Allow-Credentials` header is emitted, so the wildcard cannot expose per-user data.
+  // pi-lens-ignore: cors-wildcard -- signed short-lived asset bytes, no credentials
+  c.header('Access-Control-Allow-Origin', '*');
+  c.header('Cross-Origin-Resource-Policy', 'cross-origin');
+  c.header('X-Content-Type-Options', 'nosniff');
+  if (!verifyAssetToken(deps.config.sessionSecret, { assetId, token })) {
+    c.header('Cache-Control', 'no-store');
+    return c.json({ error: deniedStatus === 403 ? 'forbidden' : 'not_found' }, deniedStatus);
+  }
+  let file: Awaited<ReturnType<AssetService['readForRender']>>;
+  try {
+    file = await deps.assets.readForRender(assetId);
+  } catch {
+    c.header('Cache-Control', 'no-store');
+    return c.json({ error: 'not_found' }, 404);
+  }
+  c.header('Content-Type', file.asset.mime);
+  c.header('X-Content-Type-Options', 'nosniff');
+  c.header('Content-Security-Policy', "default-src 'none'");
+  c.header('Cache-Control', 'private, max-age=300');
+  // SVG is the one asset type that executes when navigated to: opening a signed URL on the
+  // app origin downloads it instead of rendering it there. Subresource loads such as `<img>`
+  // ignore Content-Disposition, so the frame still displays it.
+  if (file.asset.mime === 'image/svg+xml') c.header('Content-Disposition', 'attachment');
+  return c.body(new Uint8Array(file.bytes), 200, { 'Content-Length': String(file.bytes.byteLength) });
+}
+
 export function renderRoutes(deps: RenderDeps): Hono<AppEnv> {
   const app = new Hono<AppEnv>();
 
   /**
    * Signed asset reads for sandboxed artifacts (CM-7): HMAC token in the path, no cookies,
    * only `clean` assets, and a locked-down response (nosniff + `default-src 'none'`).
+   * This is the only route RENDER_ORIGIN serves besides `/r/*` and `/vendor/*` (RD-3).
    */
-  app.get('/assets/:id/:token', async (c) => {
-    const assetId = c.req.param('id');
-    if (!verifyAssetToken(deps.config.sessionSecret, { assetId, token: c.req.param('token') })) {
-      return c.json({ error: 'not_found' }, 404);
-    }
-    try {
-      const file = await deps.assets.readForRender(assetId);
-      c.header('Content-Type', file.asset.mime);
-      c.header('X-Content-Type-Options', 'nosniff');
-      c.header('Content-Security-Policy', "default-src 'none'");
-      c.header('Cache-Control', 'private, max-age=300');
-      c.header('Cross-Origin-Resource-Policy', 'cross-origin');
-      return c.body(new Uint8Array(file.bytes), 200, { 'Content-Length': String(file.bytes.byteLength) });
-    } catch {
-      return c.json({ error: 'not_found' }, 404);
-    }
-  });
+  app.get(`${RENDER_ASSET_PREFIX}/:id/:token`, async (c) =>
+    sendSignedAsset(c, deps, c.req.param('id'), c.req.param('token'), 404),
+  );
 
   app.get('/vendor/placeholder/:w/:h', (c) => {
     const width = clampDimension(Number(c.req.param('w')));
@@ -227,6 +301,7 @@ export function renderRoutes(deps: RenderDeps): Hono<AppEnv> {
       artifact: found.artifact,
       version: embedSafeVersion(found.version, embed.length > 0),
       token,
+      assetIds: await cleanAssetIds(deps.repo, found.artifact.id),
     });
     c.header('Content-Type', 'text/html; charset=utf-8');
     c.header('Cache-Control', 'no-store');
@@ -252,7 +327,10 @@ export function renderRoutes(deps: RenderDeps): Hono<AppEnv> {
     } catch {
       return c.json({ error: 'bad_request' }, 400);
     }
-    return sendAsset(c, found, filePath, false);
+    const assets = deps.config.renderOrigin
+      ? await assetRewriteFor(deps, found.artifact.id, renderAssetTarget(deps.config.renderOrigin))
+      : null;
+    return sendAsset(c, found, filePath, false, assets);
   });
 
   // Every other /r/* URL must stop here: falling through would serve the SPA bundle as
@@ -262,9 +340,18 @@ export function renderRoutes(deps: RenderDeps): Hono<AppEnv> {
   return app;
 }
 
-/** Signed asset route served on BASE_URL for the srcdoc fallback (never navigable HTML). */
+/** Signed routes served on BASE_URL for the srcdoc fallback (never navigable HTML). */
 export function signedRenderRoutes(deps: RenderDeps): Hono<AppEnv> {
   const app = new Hono<AppEnv>();
+
+  /**
+   * Signed uploaded-asset reads for the srcdoc fallback (CM-7). Mirrors the bundle route
+   * below: the HMAC token in the path is the only credential, so the opaque-origin frame can
+   * embed the artifact's own clean images without cookies.
+   */
+  app.get(`${SIGNED_ASSET_PREFIX}/:id/:token`, async (c) =>
+    sendSignedAsset(c, deps, c.req.param('id'), c.req.param('token'), 403),
+  );
 
   app.get('/api/v1/render/:slug/v/:n/:token/*', async (c) => {
     const slug = c.req.param('slug');
@@ -295,7 +382,13 @@ export function signedRenderRoutes(deps: RenderDeps): Hono<AppEnv> {
     } catch {
       return c.json({ error: 'bad_request' }, 400);
     }
-    return sendAsset(c, found, filePath, true);
+    return sendAsset(
+      c,
+      found,
+      filePath,
+      true,
+      await assetRewriteFor(deps, found.artifact.id, signedAssetTarget(deps.config)),
+    );
   });
 
   return app;
