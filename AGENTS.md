@@ -6,7 +6,7 @@ This file guides coding agents working in this repository. Read `docs/PRD.md` fo
 
 ## 1. Repository Orientation
 
-- **Product**: **Curio** — a self-hostable, multi-agent artifacts platform (`curio-mcp`, 19 `curio_*` MCP tools, `curio://` resources & subscriptions, `window.curio` sandbox bridge, `application/vnd.curio.*` MIME types).
+- **Product**: **Curio** — a self-hostable, multi-agent artifacts platform (`curio-mcp`, 24 `curio_*` MCP tools, `curio://` resources & subscriptions, `window.curio` sandbox bridge, `application/vnd.curio.*` MIME types).
 - **Stack**: `pnpm` TypeScript monorepo (strict ESM):
   - `apps/server` — Node 22 + Hono (REST `/api/v1/*`, Streamable HTTP `/mcp`, OAuth 2.1 `/oauth/*`, SCIM 2.0 `/scim/v2/*`, SSE, Yjs WebSocket rooms `/ws/collab/:slug`, `RENDER_ORIGIN` host, `AUTH-6` identity plugins, Drizzle ORM for SQLite & Postgres 16, `esbuild` server-side TSX transpiler).
   - `apps/web` — React 19 + Vite + Tailwind CSS + Radix UI + TipTap (Yjs collaborative Markdown) + Marp/Reveal slides + Excalidraw + CSV grid.
