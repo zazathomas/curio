@@ -8,7 +8,6 @@
  */
 
 import type { Actor } from '../context.js';
-import type { AuditEntry } from '../db/types.js';
 import type { Repo } from '../db/repo.js';
 import type { PolicyService } from './policy.js';
 import { assertCan, resolveAccess } from './sharing.js';
@@ -176,8 +175,6 @@ export class ActivityService {
     assertCan(access, 'read', policy);
     const limit = Math.min(Math.max(options.limit ?? 50, 1), 200);
     const rows = await this.deps.repo.listAudit({ artifactId: access.artifact.id, limit: 400 });
-    const emails = new Map<string, string | null>();
-    const entries: ActivityEntryView[] = [];
     const counts: Record<ActivityKind, number> = {
       version: 0,
       proposal: 0,
@@ -187,30 +184,26 @@ export class ActivityService {
       governance: 0,
       refresh: 0,
     };
-    for (const row of rows as AuditEntry[]) {
+    // Only surfaced actions become entries, but every row feeds the per-kind counts.
+    const surfaced = rows.filter((row) => {
       const kind = ACTION_KINDS[row.action];
-      if (!kind) continue;
+      if (!kind) return false;
       counts[kind] += 1;
-      if (entries.length >= limit) continue;
-      let email: string | null = null;
-      if (row.actorId) {
-        if (!emails.has(row.actorId)) {
-          const user = await this.deps.repo.findUserById(row.actorId);
-          emails.set(row.actorId, user?.email ?? null);
-        }
-        email = emails.get(row.actorId) ?? null;
-      }
-      entries.push({
-        id: row.id,
-        kind,
-        action: row.action,
-        at: row.ts,
-        actor_email: email,
-        actor_type: row.actorType,
-        summary: summarize(kind, row.action, row.details),
-        detail: this.safeDetail(row.details),
-      });
-    }
+      return true;
+    }).slice(0, limit);
+    // One batched lookup for every actor on the page instead of one query per actor.
+    const actorIds = [...new Set(surfaced.flatMap((row) => (row.actorId ? [row.actorId] : [])))];
+    const emails = new Map((await this.deps.repo.findUsersByIds(actorIds)).map((user) => [user.id, user.email]));
+    const entries: ActivityEntryView[] = surfaced.map((row) => ({
+      id: row.id,
+      kind: ACTION_KINDS[row.action]!,
+      action: row.action,
+      at: row.ts,
+      actor_email: (row.actorId && emails.get(row.actorId)) || null,
+      actor_type: row.actorType,
+      summary: summarize(ACTION_KINDS[row.action]!, row.action, row.details),
+      detail: this.safeDetail(row.details),
+    }));
     return { slug, entries, counts };
   }
 

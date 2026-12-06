@@ -314,19 +314,12 @@ export class AdminService {
   ): Promise<{ entries: (AuditEntry & { actor_email: string | null })[]; next_before_id: number | null }> {
     this.requireOperator(actor);
     const entries = await this.deps.repo.listAudit(filter);
-    const emailCache = new Map<string, string | null>();
-    const enriched: (AuditEntry & { actor_email: string | null })[] = [];
-    for (const entry of entries) {
-      let actorEmail: string | null = null;
-      if (entry.actorId) {
-        if (!emailCache.has(entry.actorId)) {
-          const user = await this.deps.repo.findUserById(entry.actorId);
-          emailCache.set(entry.actorId, user?.email ?? null);
-        }
-        actorEmail = emailCache.get(entry.actorId) ?? null;
-      }
-      enriched.push({ ...entry, actor_email: actorEmail });
-    }
+    const actorIds = [...new Set(entries.flatMap((entry) => (entry.actorId ? [entry.actorId] : [])))];
+    const emailsById = new Map((await this.deps.repo.findUsersByIds(actorIds)).map((user) => [user.id, user.email]));
+    const enriched = entries.map((entry) => ({
+      ...entry,
+      actor_email: (entry.actorId && emailsById.get(entry.actorId)) || null,
+    }));
     const last = entries.at(-1);
     return { entries: enriched, next_before_id: last ? last.id : null };
   }

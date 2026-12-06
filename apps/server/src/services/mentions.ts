@@ -57,11 +57,16 @@ export async function mentionTargets(
   if (owner) {
     for (const email of await repo.allEmailsForUser(owner.id)) emails.add(email);
   }
-  for (const grant of await repo.listGrants(artifact.id)) {
-    if (grant.status !== 'active') continue;
-    if (grant.expiresAt !== null && grant.expiresAt <= now) continue;
+  const grants = await repo.listGrants(artifact.id);
+  const active = grants.filter(
+    (grant) => grant.status === 'active' && (grant.expiresAt === null || grant.expiresAt > now),
+  );
+  // One query for every group principal on the artifact instead of one per grant.
+  const groupIds = [...new Set(active.filter((grant) => grant.principalKind === 'group').map((grant) => grant.principal))];
+  const groupsById = new Map((await repo.findGroupsByIds(groupIds)).map((group) => [group.id, group]));
+  for (const grant of active) {
     if (grant.principalKind === 'group') {
-      const group = await repo.findGroupById(grant.principal);
+      const group = groupsById.get(grant.principal);
       if (group) groups.set(group.name.toLowerCase(), { id: group.id, name: group.name });
     } else {
       emails.add(grant.principal.toLowerCase());

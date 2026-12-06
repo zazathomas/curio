@@ -122,11 +122,25 @@ export interface AuditExport {
   rows: number;
 }
 
-/** JSONL export with the chain head hash for offline verification (AD-3). */
-export async function exportAuditJsonl(repo: Repo, filter: AuditFilter = {}): Promise<AuditExport> {
-  const rows = await repo.listAudit(filter);
-  const ordered = rows.toReversed();
-  const jsonl = ordered.map((row) => JSON.stringify(row)).join('\n');
-  const head = ordered.length > 0 ? hashRow(ordered.at(-1) as AuditEntry) : GENESIS_HASH;
-  return { jsonl, chainHead: head, rows: ordered.length };
+/**
+ * JSONL export with the chain head hash for offline verification (AD-3). Rows are written
+ * oldest first and the whole filtered range is walked in ascending keyset pages, so the
+ * export, its row count, and `chainHead` (the hash of the last exported row) always agree.
+ * `filter.limit` is deliberately ignored: an export is the complete range or nothing.
+ */
+export async function exportAuditJsonl(repo: Repo, filter: AuditFilter = {}, pageSize = 1000): Promise<AuditExport> {
+  const size = Math.min(Math.max(pageSize, 1), 1000);
+  const lines: string[] = [];
+  let afterId = 0;
+  let chainHead = GENESIS_HASH;
+  while (true) {
+    const page = await repo.listAuditAfterId(afterId, size, filter);
+    for (const row of page) {
+      lines.push(JSON.stringify(row));
+      chainHead = hashRow(row);
+      afterId = row.id;
+    }
+    if (page.length < size) break;
+  }
+  return { jsonl: lines.join('\n'), chainHead, rows: lines.length };
 }

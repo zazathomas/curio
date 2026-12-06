@@ -67,6 +67,27 @@ function parseJson<T>(value: unknown, fallback: T): T {
   }
 }
 
+/** Emails are stored and compared lowercased and trimmed (AGENTS.md §4). */
+function normalizeEmail(email: string): string {
+  return email.trim().toLowerCase();
+}
+
+function mapAlias(row: Record<string, unknown>): UserAlias {
+  return {
+    email: String(row.email),
+    userId: String(row.user_id),
+    verifiedAt: num(row.verified_at),
+  };
+}
+
+function mapGroupMember(row: Record<string, unknown>): GroupMember {
+  return {
+    groupId: String(row.group_id),
+    userId: String(row.user_id),
+    addedAt: num(row.added_at),
+  };
+}
+
 export interface ArtifactListFilter {
   scope: 'mine' | 'shared' | 'public' | 'session' | 'folder' | 'templates';
   userId?: string | null;
@@ -110,6 +131,20 @@ export interface AuditFilter {
   to?: number | undefined;
   limit?: number | undefined;
   beforeId?: number | undefined;
+}
+
+export interface CommentListOptions {
+  /** Page size (default 500, maximum 2000). */
+  limit?: number | undefined;
+  /** Opaque cursor returned as `nextCursor` by the previous page. */
+  cursor?: string | undefined;
+  /** `false` hides resolved comments (default `true`). */
+  includeResolved?: boolean | undefined;
+}
+
+export interface CommentPage {
+  items: Comment[];
+  nextCursor: string | null;
 }
 
 export interface NewArtifactInput {
@@ -454,6 +489,18 @@ export function decodeCursor(cursor: string): { updatedAt: number; id: string } 
   }
 }
 
+/** `WHERE` body shared by every audit_log read path so filters behave identically. */
+function auditClauses(filter: AuditFilter): SQL {
+  const clauses = [sql`1 = 1`];
+  if (filter.artifactId) clauses.push(sql`artifact_id = ${filter.artifactId}`);
+  if (filter.actorId) clauses.push(sql`actor_id = ${filter.actorId}`);
+  if (filter.action) clauses.push(sql`action = ${filter.action}`);
+  if (filter.from !== undefined) clauses.push(sql`ts >= ${filter.from}`);
+  if (filter.to !== undefined) clauses.push(sql`ts <= ${filter.to}`);
+  if (filter.beforeId !== undefined) clauses.push(sql`id < ${filter.beforeId}`);
+  return sql.join(clauses, sql` AND `);
+}
+
 export class Repo {
   constructor(
     readonly query: Queryable,
@@ -517,19 +564,52 @@ export class Repo {
     return row ? mapUser(row) : undefined;
   }
 
+  /** Primary-email lookup. Addresses are stored lowercased, so input is normalized the same way. */
   async findUserByEmail(email: string): Promise<User | undefined> {
-    const row = await this.query.get<Record<string, unknown>>(sql`SELECT * FROM users WHERE email = ${email}`);
+    const row = await this.query.get<Record<string, unknown>>(
+      sql`SELECT * FROM users WHERE email = ${normalizeEmail(email)}`,
+    );
     return row ? mapUser(row) : undefined;
   }
 
   /** Resolve a user by primary email or any verified alias (AUTH-5). */
   async findUserByAnyEmail(email: string): Promise<User | undefined> {
-    const direct = await this.findUserByEmail(email);
-    if (direct) return direct;
-    const alias = await this.query.get<Record<string, unknown>>(
-      sql`SELECT u.* FROM users u JOIN user_aliases a ON a.user_id = u.id WHERE a.email = ${email}`,
+    return this.findUsersByAnyEmails([email]).then((users) => users[0]);
+  }
+
+  /** Batched `findUserByAnyEmail`: primary matches win, verified aliases fill the gaps. */
+  async findUsersByAnyEmails(emails: string[]): Promise<User[]> {
+    const unique = [...new Set(emails.map(normalizeEmail))];
+    if (unique.length === 0) return [];
+    const emailList = sql.join(
+      unique.map((email) => sql`${email}`),
+      sql`, `,
     );
-    return alias ? mapUser(alias) : undefined;
+    const found = new Map<string, User>();
+    const seenIds = new Set<string>();
+    for (const row of await this.query.all<Record<string, unknown>>(
+      sql`SELECT * FROM users WHERE email IN (${emailList})`,
+    )) {
+      const user = mapUser(row);
+      found.set(user.email, user);
+      seenIds.add(user.id);
+    }
+    const missing = unique.filter((email) => !found.has(email));
+    if (missing.length > 0) {
+      const missingList = sql.join(
+        missing.map((email) => sql`${email}`),
+        sql`, `,
+      );
+      for (const row of await this.query.all<Record<string, unknown>>(
+        sql`SELECT u.*, a.email AS alias_email FROM users u JOIN user_aliases a ON a.user_id = u.id WHERE a.email IN (${missingList})`,
+      )) {
+        const user = mapUser(row);
+        if (seenIds.has(user.id)) continue;
+        seenIds.add(user.id);
+        found.set(String(row.alias_email), user);
+      }
+    }
+    return unique.flatMap((email) => found.get(email) ?? []);
   }
 
   async updateUserLastSeen(id: string, ts: number): Promise<void> {
@@ -595,16 +675,26 @@ export class Repo {
     const rows = await this.query.all<Record<string, unknown>>(
       sql`SELECT * FROM user_aliases WHERE user_id = ${userId} ORDER BY verified_at ASC`,
     );
-    return rows.map((row) => ({
-      email: String(row.email),
-      userId: String(row.user_id),
-      verifiedAt: num(row.verified_at),
-    }));
+    return rows.map(mapAlias);
+  }
+
+  /** Verified aliases for several users at once (email fanout to group members). */
+  async listAliasesForUsers(userIds: string[]): Promise<UserAlias[]> {
+    const unique = [...new Set(userIds)];
+    if (unique.length === 0) return [];
+    const idList = sql.join(
+      unique.map((id) => sql`${id}`),
+      sql`, `,
+    );
+    const rows = await this.query.all<Record<string, unknown>>(
+      sql`SELECT * FROM user_aliases WHERE user_id IN (${idList}) ORDER BY user_id ASC, verified_at ASC`,
+    );
+    return rows.map(mapAlias);
   }
 
   async deleteAlias(userId: string, email: string): Promise<number> {
     const { changes } = await this.query.run(
-      sql`DELETE FROM user_aliases WHERE user_id = ${userId} AND email = ${email}`,
+      sql`DELETE FROM user_aliases WHERE user_id = ${userId} AND email = ${normalizeEmail(email)}`,
     );
     return changes;
   }
@@ -1767,11 +1857,40 @@ export class Repo {
       VALUES (${comment.id}, ${comment.artifactId}, ${comment.anchorKind}, ${comment.anchorJson}, ${comment.version}, ${comment.authorId}, ${comment.authorVia}, ${comment.agentName}, ${comment.parentId}, ${comment.body}, ${comment.sentToAgent}, ${comment.createdAt}, ${comment.resolvedAt})`);
   }
 
-  async listComments(artifactId: string): Promise<Comment[]> {
+  /**
+   * One page of an artifact's comments in chronological order (`created_at`, then `id`).
+   * `limit` defaults to 500 and is capped at 2000; `nextCursor` is null on the last page.
+   */
+  async listCommentsPage(
+    artifactId: string,
+    options: CommentListOptions = {},
+  ): Promise<CommentPage> {
+    const limit = Math.min(Math.max(options.limit ?? 500, 1), 2000);
+    const clauses = [sql`artifact_id = ${artifactId}`];
+    if (options.includeResolved === false) clauses.push(sql`resolved_at IS NULL`);
+    const after = options.cursor ? decodeCursor(options.cursor) : null;
+    if (after) {
+      clauses.push(
+        sql`(created_at > ${after.updatedAt} OR (created_at = ${after.updatedAt} AND id > ${after.id}))`,
+      );
+    }
+    // Fetch one extra row to learn whether another page follows without a second query.
     const rows = await this.query.all<Record<string, unknown>>(
-      sql`SELECT * FROM comments WHERE artifact_id = ${artifactId} ORDER BY created_at ASC`,
+      sql`SELECT * FROM comments WHERE ${sql.join(clauses, sql` AND `)}
+        ORDER BY created_at ASC, id ASC LIMIT ${limit + 1}`,
     );
-    return rows.map(mapComment);
+    const hasMore = rows.length > limit;
+    const page = hasMore ? rows.slice(0, limit) : rows;
+    const last = page[page.length - 1];
+    return {
+      items: page.map(mapComment),
+      nextCursor: hasMore && last ? encodeCursor(num(last.created_at), String(last.id)) : null,
+    };
+  }
+
+  /** Rows of one comments page (see `listCommentsPage`); the first page when no cursor is given. */
+  async listComments(artifactId: string, options: CommentListOptions = {}): Promise<Comment[]> {
+    return (await this.listCommentsPage(artifactId, options)).items;
   }
 
   /** Replay recent human comments across a user's accessible non-public artifacts (capped at `limit`). */
@@ -1818,14 +1937,19 @@ export class Repo {
 
   /** Delete a comment and all of its nested replies (cascades reactions/mentions). */
   async deleteCommentTree(artifactId: string, commentId: string): Promise<number> {
-    const all = await this.listComments(artifactId);
+    // The tree walk needs every comment, so page through the artifact with the largest page size.
     const childrenByParent = new Map<string, string[]>();
-    for (const entry of all) {
-      if (!entry.parentId) continue;
-      const list = childrenByParent.get(entry.parentId) ?? [];
-      list.push(entry.id);
-      childrenByParent.set(entry.parentId, list);
-    }
+    let cursor: string | undefined;
+    do {
+      const page = await this.listCommentsPage(artifactId, { limit: 2000, cursor });
+      for (const entry of page.items) {
+        if (!entry.parentId) continue;
+        const list = childrenByParent.get(entry.parentId) ?? [];
+        list.push(entry.id);
+        childrenByParent.set(entry.parentId, list);
+      }
+      cursor = page.nextCursor ?? undefined;
+    } while (cursor);
     // Collect in BFS order (root -> children -> grandchildren), then delete in reverse
     // (leaves first, root last) so self-referencing comments(parent_id) FKs never fail.
     const ids: string[] = [];
@@ -2503,16 +2627,9 @@ export class Repo {
   }
 
   async listAudit(filter: AuditFilter = {}): Promise<AuditEntry[]> {
-    const clauses = [sql`1 = 1`];
-    if (filter.artifactId) clauses.push(sql`artifact_id = ${filter.artifactId}`);
-    if (filter.actorId) clauses.push(sql`actor_id = ${filter.actorId}`);
-    if (filter.action) clauses.push(sql`action = ${filter.action}`);
-    if (filter.from !== undefined) clauses.push(sql`ts >= ${filter.from}`);
-    if (filter.to !== undefined) clauses.push(sql`ts <= ${filter.to}`);
-    if (filter.beforeId !== undefined) clauses.push(sql`id < ${filter.beforeId}`);
     const limit = Math.min(Math.max(filter.limit ?? 100, 1), 1000);
     const rows = await this.query.all<Record<string, unknown>>(
-      sql`SELECT * FROM audit_log WHERE ${sql.join(clauses, sql` AND `)} ORDER BY id DESC LIMIT ${limit}`,
+      sql`SELECT * FROM audit_log WHERE ${auditClauses(filter)} ORDER BY id DESC LIMIT ${limit}`,
     );
     return rows.map(mapAudit);
   }
@@ -2527,9 +2644,11 @@ export class Repo {
     return rows.map(mapAudit);
   }
 
-  async listAuditAfterId(afterId: number, limit = 500): Promise<AuditEntry[]> {
+  /** Ascending page after `afterId`, for chain walks and full-range exports (same filters as `listAudit`). */
+  async listAuditAfterId(afterId: number, limit = 500, filter: AuditFilter = {}): Promise<AuditEntry[]> {
     const rows = await this.query.all<Record<string, unknown>>(
-      sql`SELECT * FROM audit_log WHERE id > ${afterId} ORDER BY id ASC LIMIT ${limit}`,
+      sql`SELECT * FROM audit_log WHERE ${auditClauses(filter)} AND id > ${afterId}
+        ORDER BY id ASC LIMIT ${limit}`,
     );
     return rows.map(mapAudit);
   }
@@ -2866,11 +2985,21 @@ export class Repo {
     const rows = await this.query.all<Record<string, unknown>>(
       sql`SELECT * FROM group_members WHERE group_id = ${groupId} ORDER BY added_at ASC`,
     );
-    return rows.map((row) => ({
-      groupId: String(row.group_id),
-      userId: String(row.user_id),
-      addedAt: num(row.added_at),
-    }));
+    return rows.map(mapGroupMember);
+  }
+
+  /** Members of several groups in one query (member counts and email fanout). */
+  async listGroupMembersForGroups(groupIds: string[]): Promise<GroupMember[]> {
+    const unique = [...new Set(groupIds)];
+    if (unique.length === 0) return [];
+    const idList = sql.join(
+      unique.map((id) => sql`${id}`),
+      sql`, `,
+    );
+    const rows = await this.query.all<Record<string, unknown>>(
+      sql`SELECT * FROM group_members WHERE group_id IN (${idList}) ORDER BY group_id ASC, added_at ASC`,
+    );
+    return rows.map(mapGroupMember);
   }
 
   /** Groups a user belongs to (drives group grant resolution). */
