@@ -4,6 +4,11 @@
   "description": "Curio MCP stdio connector — forwards stdio MCP to a Curio server over Streamable HTTP",
   "type": "module",
   "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/zazathomas/curio.git",
+    "directory": "packages/curio-mcp"
+  },
   "bin": {
     "curio-mcp": "./dist/cli.js"
   },

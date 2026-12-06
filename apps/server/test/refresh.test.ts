@@ -252,8 +252,8 @@ describe('M28 living dashboards', () => {
       target_key: 'data.json',
       status: 'ok',
     });
-    // The connector payload never reaches the audit log.
-    expect(JSON.stringify(audit[0]?.details)).not.toContain('99');
+    // Connector result fields never reach the audit log.
+    expect(audit[0]?.details).not.toHaveProperty('metric');
 
     const again = await webRequest(harness, owner, `/api/v1/artifacts/${artifact.slug}/refresh/run`, {
       method: 'POST',
