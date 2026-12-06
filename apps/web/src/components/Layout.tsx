@@ -400,7 +400,8 @@ export function Layout({
             <BrandMark name={brandName} logoUrl={branding?.logo_url} />
             <div className="ml-auto flex items-center gap-2 text-sm">
               {headerActions}
-              {/* Header utilities (UI-UX U2): palette, theme, shortcuts. */}
+              {/* Header utilities (UI-UX U2): palette, theme, shortcuts, then the desktop
+                  bottom nav's collapse toggle. */}
               <button
                 type="button"
                 className="hidden min-h-[44px] items-center gap-1.5 border border-[var(--color-line)] px-2.5 font-mono text-xs text-[var(--color-muted)] hover:bg-[var(--color-surface-hover)] sm:inline-flex"
@@ -418,6 +419,28 @@ export function Layout({
               >
                 <HelpCircle className="h-4 w-4" aria-hidden="true" />
               </button>
+              {/* Collapses the desktop bottom nav (below) to a strip of index markers. It lives here so
+                  the bar itself is only the link list. Both this button and the bar are gated on
+                  `showPrimaryNav` and only shown from `lg` up, so `aria-controls` always names a
+                  list that is on the page. */}
+              {showPrimaryNav ? (
+                <button
+                  type="button"
+                  data-testid="nav-collapse-toggle"
+                  className="hidden min-h-[44px] min-w-[44px] place-items-center border border-[var(--color-line)] font-mono text-xs text-[var(--color-muted)] hover:bg-[var(--color-surface-hover)] hover:text-[var(--color-ink)] lg:grid"
+                  aria-expanded={!navCollapsed}
+                  aria-controls="primary-nav-list"
+                  aria-label={navCollapsed ? 'Expand navigation' : 'Collapse navigation'}
+                  title={navCollapsed ? 'Expand navigation' : 'Collapse navigation'}
+                  onClick={toggleNavCollapsed}
+                >
+                  {navCollapsed ? (
+                    <PanelBottomOpen className="h-4 w-4" aria-hidden="true" />
+                  ) : (
+                    <PanelBottomClose className="h-4 w-4" aria-hidden="true" />
+                  )}
+                </button>
+              ) : null}
               {me ? (
                 <>
                   {authSource === 'plugin' ? (
@@ -524,7 +547,8 @@ export function Layout({
         ) : null}
 
         {/* Primary navigation as a bottom bar (desktop lg+): sticky above the footer while the
-            page scrolls, collapsible to a compact strip of index markers. Hidden on full-mode
+            page scrolls, collapsible to a compact strip of index markers from the header's
+            `nav-collapse-toggle` (the bar holds nothing but its links). Hidden on full-mode
             artifact views and for anonymous visitors (who only get the header's Sign in). */}
         {!isArtifactFullView && showPrimaryNav ? (
         <nav
@@ -553,26 +577,6 @@ export function Layout({
                 </li>
               ))}
             </ul>
-            {/* Collapse toggle at the right end: shrinks the bar to bare index markers and
-                expands it again from the same spot. */}
-            <div className="ml-auto flex shrink-0 justify-end py-0.5">
-              <button
-                type="button"
-                data-testid="nav-collapse-toggle"
-                className="grid min-h-[32px] min-w-[36px] place-items-center border border-transparent text-[var(--color-muted)] hover:bg-[var(--color-surface-hover)] hover:text-[var(--color-ink)] focus-visible:border-[var(--color-line)]"
-                aria-expanded={!navCollapsed}
-                aria-controls="primary-nav-list"
-                aria-label={navCollapsed ? 'Expand navigation' : 'Collapse navigation'}
-                title={navCollapsed ? 'Expand navigation' : 'Collapse navigation'}
-                onClick={toggleNavCollapsed}
-              >
-                {navCollapsed ? (
-                  <PanelBottomOpen className="h-4 w-4" aria-hidden="true" />
-                ) : (
-                  <PanelBottomClose className="h-4 w-4" aria-hidden="true" />
-                )}
-              </button>
-            </div>
           </div>
         </nav>
         ) : null}
