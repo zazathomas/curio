@@ -138,6 +138,12 @@ describe('OpenCode typography', () => {
 
 describe('OpenCode shell', () => {
   const layout = read('src/components/Layout.tsx');
+  /** The app header element (brand + right-hand utility cluster). */
+  const header = layout.match(/<header\b[^>]*\bdata-app-header\b[^>]*>[\s\S]*?<\/header>/)?.[0] ?? '';
+  /** The desktop bottom bar (`data-app-nav`), not the mobile drawer's `<nav>`. */
+  const bottomNav = layout.match(/<nav\b[^>]*\bdata-app-nav\b[^>]*>[\s\S]*?<\/nav>/)?.[0] ?? '';
+  /** The bottom nav's collapse/expand toggle button element. */
+  const navToggle = layout.match(/<button\b[^>]*\bdata-testid="nav-collapse-toggle"[^>]*>[\s\S]*?<\/button>/)?.[0] ?? '';
 
   it('renders a numbered monospace bottom bar on desktop and a numbered list in the mobile drawer', () => {
     // Bracketed index markers rendered as `[n]` from the item position.
@@ -184,10 +190,16 @@ describe('OpenCode shell', () => {
       /:root\[data-theme='high-contrast'\] #primary-nav-list a:focus-visible\s*\{[^}]*outline-offset:\s*-3px;/,
     );
     expect(layout).not.toMatch(/focus-visible:-outline-offset-2/);
-    // The collapse toggle lives outside the list, so it keeps the global outset ring.
+    // The collapse toggle lives in the header's utility cluster, right after the shortcuts button
+    // and before the account block, so it is outside the list and keeps the global outset ring.
     const list = layout.match(/<ul id="primary-nav-list"[\s\S]*?<\/ul>/)?.[0] ?? '';
     expect(list).not.toContain('nav-collapse-toggle');
-    expect(layout).toMatch(/<\/ul>[\s\S]{0,600}data-testid="nav-collapse-toggle"/);
+    expect(bottomNav).toContain('ul id="primary-nav-list"');
+    expect(bottomNav).not.toContain('nav-collapse-toggle');
+    expect(header).toMatch(
+      /ml-auto flex items-center gap-2 text-sm[\s\S]*?aria-label="Keyboard shortcuts \(press question mark\)"[\s\S]{0,900}data-testid="nav-collapse-toggle"[\s\S]{0,1200}\{me \? \(/,
+    );
+    expect(navToggle).toContain('type="button"');
   });
 
   it('makes the desktop bottom bar collapsible without losing accessible names or the pending badge', () => {
@@ -196,10 +208,12 @@ describe('OpenCode shell', () => {
     expect(layout).toMatch(/localStorage\.getItem\(NAV_COLLAPSED_KEY\) === '1'/);
     expect(layout).toMatch(/localStorage\.setItem\(NAV_COLLAPSED_KEY, collapsed \? '1' : '0'\)/);
     // Toggle exposes expanded state and controls the list; labels flip with the state.
-    expect(layout).toMatch(/aria-expanded=\{!navCollapsed\}/);
-    expect(layout).toMatch(/aria-controls="primary-nav-list"/);
+    expect(navToggle).toContain('aria-expanded={!navCollapsed}');
+    expect(navToggle).toContain('aria-controls="primary-nav-list"');
+    expect(navToggle).toContain("aria-label={navCollapsed ? 'Expand navigation' : 'Collapse navigation'}");
+    expect(navToggle).toContain("title={navCollapsed ? 'Expand navigation' : 'Collapse navigation'}");
+    expect(navToggle).toContain('onClick={toggleNavCollapsed}');
     expect(layout).toMatch(/ul id="primary-nav-list"/);
-    expect(layout).toMatch(/aria-label=\{navCollapsed \? 'Expand navigation' : 'Collapse navigation'\}/);
     // Collapsed links keep their accessible name (sr-only label) and a non-text pending indicator.
     expect(layout).toMatch(/collapsed \? 'sr-only' : ''/);
     expect(layout).toMatch(/\(\$\{pendingCount\} pending\)/);
@@ -214,10 +228,19 @@ describe('OpenCode shell', () => {
     expect(navTag).not.toMatch(/\bgroup\b/);
     expect(navTag).not.toContain('transition-[height]');
     // The toggle reads as a bottom panel, not a left one, and names the action it performs.
-    expect(layout).toMatch(/navCollapsed \? \(\s*<PanelBottomOpen[\s\S]{0,120}?\) : \(\s*<PanelBottomClose/);
+    expect(navToggle).toMatch(
+      /navCollapsed \? \(\s*<PanelBottomOpen className="h-4 w-4"[\s\S]*?\) : \(\s*<PanelBottomClose className="h-4 w-4"/,
+    );
     expect(layout).not.toMatch(/PanelLeft(Open|Close)/);
-    // The toggle sits at the right end of the bar in both states.
-    expect(layout).toMatch(/className="ml-auto flex shrink-0 justify-end py-0\.5"/);
+    // The toggle is a 44x44 bordered header utility button shown from `lg` up only, i.e. exactly
+    // where the bar is docked, so `aria-controls` never names a list that is not on the page.
+    expect(navToggle).toContain(
+      'hidden min-h-[44px] min-w-[44px] place-items-center border border-[var(--color-line)] font-mono text-xs text-[var(--color-muted)] hover:bg-[var(--color-surface-hover)] hover:text-[var(--color-ink)] lg:grid',
+    );
+    // The bar itself is only the link list: no toggle, and no right-end wrapper left behind.
+    expect(bottomNav).not.toContain('nav-collapse-toggle');
+    expect(bottomNav).not.toContain('justify-end');
+    expect(layout).not.toMatch(/ml-auto flex shrink-0 justify-end/);
     // Persistence runs in an effect keyed on the state, never inside the updater:
     // StrictMode double-invokes updaters, so a side effect there would write twice.
     expect(layout).toMatch(/useEffect\(\(\) => \{\s*writeNavCollapsed\(collapsed\);\s*\}, \[collapsed\]\)/);
@@ -238,6 +261,10 @@ describe('OpenCode shell', () => {
     expect(layout).toMatch(/\{!isArtifactFullView && showPrimaryNav \? \(/);
     expect(layout).toMatch(/\{showPrimaryNav \? \(\s*<button[\s\S]{0,400}aria-label="Open navigation menu"/);
     expect(layout).toMatch(/\{showPrimaryNav \? \(\s*<MobileNavDrawer/);
+    // The header's collapse toggle is gated on the same flag, so it can never point at a bar
+    // that is not rendered.
+    expect(header).toMatch(/\{showPrimaryNav \? \(\s*<button\b[^>]*\bdata-testid="nav-collapse-toggle"/);
+    expect(navToggle).toContain('aria-controls="primary-nav-list"');
     // Anonymous visitors keep the Sign in action in the header.
     expect(layout).toMatch(/<Link[\s\S]{0,400}to="\/auth\/signin"[\s\S]{0,200}Sign in/);
   });
