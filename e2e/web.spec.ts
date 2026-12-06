@@ -55,6 +55,26 @@ function mcpClient(baseUrl: string, token: string) {
   };
 }
 
+/**
+ * Click Approve or Deny on an open /confirm/:id page and wait for the confirmation refetch
+ * the page performs right after recording the decision. Only once that response has arrived
+ * and the browser has painted again is it meaningful to assert that the page shows the
+ * decision banner *alone* (HL-2): a negative assertion made earlier could pass by landing
+ * before a stacked "This request was already …" notice had rendered.
+ */
+async function submitDecision(page: Page, confirmationId: string, decision: 'Approve' | 'Deny'): Promise<void> {
+  const refetched = page.waitForResponse(
+    (response) =>
+      response.request().method() === 'GET' &&
+      response.url().endsWith(`/api/v1/confirmations/${confirmationId}`),
+  );
+  await page.getByRole('button', { name: decision, exact: true }).click();
+  await (await refetched).finished();
+  await page.evaluate(
+    () => new Promise<void>((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))),
+  );
+}
+
 test.describe('web flows (WEB-1..WEB-8, ED-1, VS-4, RD-7, HL-2)', () => {
   test('sign in, create Markdown in the UI, edit live in the collaborative editor, save v2, inspect diff', async ({ page, context }) => {
     await signIn(context, 'editor-web@example.com');
@@ -175,8 +195,11 @@ test.describe('web flows (WEB-1..WEB-8, ED-1, VS-4, RD-7, HL-2)', () => {
     const confirmationPath = new URL(String(structured.confirmation_url)).pathname;
     await page.goto(confirmationPath);
     await expect(page.getByTestId('confirmation-code')).toHaveText(String(structured.code));
-    await page.getByRole('button', { name: 'Approve' }).click();
+    await submitDecision(page, confirmationPath.split('/').pop() ?? '', 'Approve');
     await expect(page.getByRole('status')).toContainText(/Shared/i);
+    // The decision banner is the single outcome: the "already approved" notice never stacks on it.
+    await expect(page.getByText('This request was already approved.')).toHaveCount(0);
+    await expect(page.getByRole('button', { name: 'Approve' })).toHaveCount(0);
 
     // Invitee signs in through the POST-only magic link redemption.
     const inviteeContext = await browser.newContext();
@@ -204,6 +227,60 @@ test.describe('web flows (WEB-1..WEB-8, ED-1, VS-4, RD-7, HL-2)', () => {
     await inviteePage.getByRole('button', { name: 'Post comment' }).click();
     await expect(inviteePage.getByText('Reviewed — looks good to me.')).toBeVisible();
     await inviteeContext.close();
+  });
+
+  test('denying a queued agent action shows only the decision banner, applies nothing, and reads as already denied on reload', async ({ page, context }) => {
+    await signIn(context, 'owner-deny@example.com');
+    await page.goto('/');
+    await page.getByRole('button', { name: 'New artifact' }).click();
+    await page.getByLabel('Title').fill('Do not share');
+    await page.getByLabel('Content').fill('# Do not share\n\nowner only');
+    await page.getByRole('button', { name: 'Create artifact' }).click();
+    await expect(page).toHaveURL(/\/a\//);
+    const slug = new URL(page.url()).pathname.split('/')[2] ?? '';
+
+    // An agent share is policy-gated (HL-2), so it queues a confirmation instead of executing.
+    const token = await tokenFor(page, ['curio:read', 'curio:write', 'curio:share']);
+    const mcp = mcpClient(APP_ORIGIN, token);
+    await mcp.init();
+    const queued = await mcp.call('tools/call', {
+      name: 'curio_share',
+      arguments: { artifact: slug, emails: ['deny-invitee@example.com'], role: 'viewer' },
+    });
+    const structured = queued.structuredContent as { status?: string; confirmation_url?: string };
+    expect(structured.status).toBe('pending_confirmation');
+    expect(structured.confirmation_url).toContain('/confirm/');
+
+    const confirmationPath = new URL(String(structured.confirmation_url)).pathname;
+    const alreadyDenied = page.getByText('This request was already denied.');
+    const decision = page.getByRole('status');
+    await page.goto(confirmationPath);
+    await expect(page.getByRole('button', { name: 'Deny' })).toBeEnabled();
+    await expect(alreadyDenied).toHaveCount(0);
+
+    await submitDecision(page, confirmationPath.split('/').pop() ?? '', 'Deny');
+    await expect(decision).toContainText('Denied. Nothing was changed.');
+    // Exactly one outcome is shown: no stacked "already denied" notice and no decision controls.
+    await expect(alreadyDenied).toHaveCount(0);
+    await expect(page.getByRole('button', { name: 'Approve' })).toHaveCount(0);
+    await expect(page.getByRole('button', { name: 'Deny' })).toHaveCount(0);
+
+    // The queued share was never executed: no grant and no open pending invite.
+    const sharing = await context.request.get(`/api/v1/artifacts/${slug}/sharing`);
+    expect(sharing.ok()).toBeTruthy();
+    const view = (await sharing.json()) as {
+      grants: Array<{ principal: string }>;
+      pending_invites: unknown[];
+    };
+    expect(view.grants.map((grant) => grant.principal)).not.toContain('deny-invitee@example.com');
+    expect(view.pending_invites).toHaveLength(0);
+
+    // A fresh visit reports the recorded resolution instead of this browser session's decision.
+    await page.reload();
+    await expect(alreadyDenied).toBeVisible();
+    await expect(page.getByText('Denied. Nothing was changed.')).toHaveCount(0);
+    await expect(page.getByRole('button', { name: 'Approve' })).toHaveCount(0);
+    await expect(page.getByRole('button', { name: 'Deny' })).toHaveCount(0);
   });
 
   test('operator disables public links and the public artifact is reconciled with a verified audit chain', async ({ page, context }) => {

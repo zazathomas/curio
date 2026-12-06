@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { Link, useParams } from 'react-router-dom';
 import { api, ApiError, type MeResponse, type PendingConfirmation } from '../lib/api';
 import { ErrorPage } from '../components/ErrorPage';
@@ -8,48 +8,88 @@ export interface ConfirmActionPageProps {
   me: MeResponse | null;
 }
 
-/** Server-side confirmation page (HL-2): approve or deny a queued agent action. */
+/**
+ * Server-side confirmation page (HL-2): approve or deny a queued agent action.
+ *
+ * The decision banner, the already-resolved notice, the expired notice, and the decision form
+ * are mutually exclusive. A decision taken in this view is the outcome and wins over the
+ * resolved state the refetch reports, so "Denied. Nothing was changed." never stacks on top of
+ * "This request was already denied." Only a visit that finds the confirmation already resolved
+ * (a reload, or a link opened later) shows the "already" notice and hides the controls.
+ */
 export function ConfirmActionPage({ me }: ConfirmActionPageProps) {
   const params = useParams<{ id: string }>();
   const id = params.id ?? '';
   const [confirmation, setConfirmation] = useState<PendingConfirmation | null>(null);
+  // Initial load failures only; these render the full-page ErrorPage.
   const [error, setError] = useState<string | null>(null);
   const [errorStatus, setErrorStatus] = useState<number | null>(null);
+  // The decision just submitted in this view ("Denied. Nothing was changed." / "Approved. …").
   const [result, setResult] = useState<string | null>(null);
+  // A failed decide() request, shown inline so the card and the code input stay usable.
+  const [actionError, setActionError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   // AUTH-6/HL-2: under cookie-less gateway/plugin sign-in the browser must echo the
   // human-readable code, so a local agent cannot approve its own queued action.
   const [code, setCode] = useState('');
   const needsCode = (me?.via === 'web' && me?.auth_source === 'plugin') || me?.auth_source === 'plugin';
+  // The confirmation currently on screen. A decision that settles after the route has moved on
+  // to another confirmation is dropped instead of being reported against the wrong one.
+  const activeIdRef = useRef(id);
 
   useEffect(() => {
-    if (!id || !me?.authenticated) return;
+    // Another confirmation (or a changed session) starts from a clean slate: no decision
+    // result, typed code, or error carries over from the previous /confirm/:id.
+    setConfirmation(null);
+    setResult(null);
+    setActionError(null);
     setError(null);
     setErrorStatus(null);
+    setCode('');
+    activeIdRef.current = id;
+    if (!id || !me?.authenticated) return;
+    let cancelled = false;
     api
       .confirmation(id)
-      .then(setConfirmation)
+      .then((loaded) => {
+        if (!cancelled) setConfirmation(loaded);
+      })
       .catch((err: unknown) => {
+        if (cancelled) return;
         setError(err instanceof ApiError ? err.message : 'Could not load the confirmation.');
         setErrorStatus(err instanceof ApiError ? err.status : 403);
       });
+    return () => {
+      cancelled = true;
+    };
   }, [id, me?.authenticated]);
 
   const decide = async (decision: 'approve' | 'deny'): Promise<void> => {
     setBusy(true);
-    setError(null);
-    setErrorStatus(null);
+    setActionError(null);
     try {
       const response = await api.decideConfirmation(id, decision, code.trim() || undefined);
+      if (activeIdRef.current !== id) return;
       setResult(
         decision === 'approve'
           ? `Approved. ${typeof response.summary === 'string' ? response.summary : 'The action was executed.'}`
           : 'Denied. Nothing was changed.',
       );
-      setConfirmation(await api.confirmation(id));
+      setConfirmation((current) =>
+        current
+          ? { ...current, resolved_at: Date.now(), resolution: decision === 'approve' ? 'approved' : 'denied' }
+          : current,
+      );
+      // Best-effort refresh: a transient refetch failure must never turn a recorded decision
+      // into an error, so the local state updated above is kept when this request fails.
+      try {
+        setConfirmation(await api.confirmation(id));
+      } catch {
+        // Keep the locally recorded resolution.
+      }
     } catch (err) {
-      setError(err instanceof ApiError ? err.message : 'Could not record your decision.');
-      setErrorStatus(err instanceof ApiError ? err.status : 403);
+      if (activeIdRef.current !== id) return;
+      setActionError(err instanceof ApiError ? err.message : 'Could not record your decision.');
     } finally {
       setBusy(false);
     }
@@ -126,13 +166,13 @@ export function ConfirmActionPage({ me }: ConfirmActionPageProps) {
         </dl>
       </div>
 
+      {/* Exactly one of these branches renders: a decision just taken here is the outcome, so
+          the "already resolved" notice the refetch would justify never appears beside it. */}
       {result ? (
         <p className="border border-[var(--color-success)] bg-[var(--color-success-soft)] px-3 py-2 text-sm text-[var(--color-success)]" role="status">
           {result}
         </p>
-      ) : null}
-
-      {resolved ? (
+      ) : resolved ? (
         <p className="border border-[var(--color-line)] bg-[var(--color-surface)] px-3 py-2 text-sm">
           This request was already {confirmation.resolution}.
         </p>
@@ -156,26 +196,35 @@ export function ConfirmActionPage({ me }: ConfirmActionPageProps) {
           </label>
           <p className="text-xs text-[var(--color-muted)]">
             {needsCode
-              ? 'Required for gateway/plugin sign-in: type the code above to prove a human is approving in this browser.'
-              : 'Optional for browser sessions. Enter the code shown above to approve.'}
+              ? 'Required for gateway/plugin sign-in: type the code above to prove a human is approving or denying in this browser.'
+              : 'Optional for browser sessions. Enter the code shown above to approve or deny.'}
           </p>
+          {actionError ? (
+            <p
+              className="border border-[var(--color-danger)] bg-[var(--color-danger-soft)] px-3 py-2 text-sm text-[var(--color-danger)]"
+              role="alert"
+              data-testid="confirmation-action-error"
+            >
+              {actionError}
+            </p>
+          ) : null}
           <div className="flex gap-2">
-          <button
-            type="button"
-            disabled={busy}
-            onClick={() => void decide('approve')}
-            className="border border-[var(--color-ink)] bg-[var(--color-ink)] px-4 py-2 text-sm font-medium text-[var(--color-ink-inverted)] hover:bg-[var(--color-ink-soft)] disabled:opacity-60"
-          >
-            Approve
-          </button>
-          <button
-            type="button"
-            disabled={busy}
-            onClick={() => void decide('deny')}
-            className="border border-[var(--color-line)] px-4 py-2 text-sm font-medium text-[var(--color-ink)] hover:bg-[var(--color-surface-hover)] disabled:opacity-60"
-          >
-            Deny
-          </button>
+            <button
+              type="button"
+              disabled={busy}
+              onClick={() => void decide('approve')}
+              className="border border-[var(--color-ink)] bg-[var(--color-ink)] px-4 py-2 text-sm font-medium text-[var(--color-ink-inverted)] hover:bg-[var(--color-ink-soft)] disabled:opacity-60"
+            >
+              Approve
+            </button>
+            <button
+              type="button"
+              disabled={busy}
+              onClick={() => void decide('deny')}
+              className="border border-[var(--color-line)] px-4 py-2 text-sm font-medium text-[var(--color-ink)] hover:bg-[var(--color-surface-hover)] disabled:opacity-60"
+            >
+              Deny
+            </button>
           </div>
         </div>
       )}
