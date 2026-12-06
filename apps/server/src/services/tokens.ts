@@ -3,7 +3,7 @@
  * Only the prefix and a SHA-256 hash are stored; scopes drive `tools/list` filtering.
  */
 
-import { DEFAULT_TOKEN_SCOPES, normalizeScopes, SCOPE, type Scope } from '@curio/shared';
+import { DEFAULT_TOKEN_SCOPES, isValidSlug, normalizeScopes, SCOPE, type Scope } from '@curio/shared';
 import type { Actor } from '../context.js';
 import type { ApiToken, User } from '../db/types.js';
 import type { Repo } from '../db/repo.js';
@@ -48,6 +48,26 @@ export function parseToken(raw: string): { prefix: string; secret: string } | nu
   return { prefix: rest.slice(0, separator), secret: rest.slice(separator + 1) };
 }
 
+/**
+ * AI-3: the artifact allowlist is compared literally with the slugs parsed out of every
+ * request, so each entry must be a canonical slug (the grammar `OAuthService.parseArtifactScope`
+ * and the REST `slugSchema` already enforce). Invalid entries are refused with a 400 before any
+ * token is minted, so a mistyped or crafted entry can never widen the credential's reach.
+ */
+export function normalizeArtifactScope(raw: string[] | undefined): string[] | null {
+  if (!raw || raw.length === 0) return null;
+  const slugs = [...new Set(raw)];
+  const invalid = slugs.find((slug) => !isValidSlug(slug));
+  if (invalid !== undefined) {
+    const shown = invalid.slice(0, 128);
+    throw invalidRequest(
+      `artifact_scope entries must be artifact slugs like "quiet-harbor-4f2a" (lowercase letters, digits, and single hyphens, at most 128 characters); "${shown}" is not valid.`,
+      { invalid_slug: shown },
+    );
+  }
+  return slugs;
+}
+
 export class TokenService {
   constructor(private readonly deps: TokenServiceDeps) {}
 
@@ -82,7 +102,7 @@ export class TokenService {
       expiresAt = parsed;
     }
 
-    const artifactScope = input.artifactScope && input.artifactScope.length > 0 ? [...new Set(input.artifactScope)] : null;
+    const artifactScope = normalizeArtifactScope(input.artifactScope);
     // Hex keeps the prefix free of "_" so `curio_<prefix>_<secret>` parses unambiguously.
     const prefix = randomHex(4);
     const secret = randomToken(32);

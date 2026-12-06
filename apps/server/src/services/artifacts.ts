@@ -167,6 +167,13 @@ export interface CapabilityGateRequest {
   payload: Record<string, unknown>;
 }
 
+/** RT-5: capabilities whose addition to an already-shared artifact needs a human confirmation. */
+const PRIVILEGED_CAPABILITIES: ReadonlySet<Capability> = new Set<Capability>([
+  'storage',
+  'ai.complete',
+  'connectors',
+]);
+
 export type CapabilityGate = (
   actor: Actor,
   request: CapabilityGateRequest,
@@ -1572,16 +1579,29 @@ export class ArtifactService {
   ): Promise<void> {
     if (parentVersion === undefined) return;
     if (parentVersion === artifact.currentVersion) return;
-    const parent = await this.repo.findVersion(artifact.id, parentVersion);
-    const current = await this.repo.findVersion(artifact.id, artifact.currentVersion);
-    let diff = '';
-    if (parent && current) diff = this.buildDiff(parent, current).unified;
-    throw versionConflict(artifact.currentVersion, parentVersion, diff);
+    throw await this.lostRace(artifact, parentVersion);
   }
 
   /**
-   * RT-5: queue the write when an agent would grant a capability the artifact does not
-   * have yet. Returns the pending fields, or null when nothing needs confirmation.
+   * VS-3: another writer committed between the staleness check and `commitVersion`. The 409
+   * names the version that won and carries the unified diff from the caller's base version to
+   * it, exactly like the stale-parent path (AI-7), so the caller can rebase in one step.
+   */
+  private async lostRace(artifact: Artifact, basedOn: number): Promise<ServiceError> {
+    const fresh = await this.repo.findArtifactById(artifact.id);
+    // `commitVersion` also reports a lost race when the row was soft-deleted meanwhile; that
+    // is answered like any other request for a deleted artifact (uniform, non-enumerating).
+    if (!fresh) throw accessDenied();
+    const base = await this.repo.findVersion(artifact.id, basedOn);
+    const current = await this.repo.findVersion(artifact.id, fresh.currentVersion);
+    const diff = base && current ? this.buildDiff(base, current).unified : '';
+    return versionConflict(fresh.currentVersion, basedOn, diff);
+  }
+
+  /**
+   * RT-5: queue the write when an agent would grant a privileged capability the artifact does
+   * not have yet. `downloads` is not privileged, so adding it never queues. Returns the pending
+   * fields, or null when nothing needs confirmation.
    */
   private async gateCapabilityChange(
     actor: Actor,
@@ -1590,8 +1610,11 @@ export class ArtifactService {
     connectorToolsExpanded = false,
   ): Promise<Required<Omit<PendingCapabilityFields, 'pending_confirmation'>> | null> {
     if (options.skipCapabilityGate || actor.via !== 'agent' || !this.pendingCapabilityGate) return null;
-    if (request.added.length === 0 && !connectorToolsExpanded) return null;
-    const pending = await this.pendingCapabilityGate(actor, request);
+    // The confirmation summary, the queued payload, and the executor summary all list the
+    // gated additions only.
+    const added = request.added.filter((capability) => PRIVILEGED_CAPABILITIES.has(capability));
+    if (added.length === 0 && !connectorToolsExpanded) return null;
+    const pending = await this.pendingCapabilityGate(actor, { ...request, added });
     if (!pending) return null;
     return {
       confirmation_id: pending.id,
@@ -2014,8 +2037,7 @@ export class ArtifactService {
       createdAt: now,
     });
     if (!committed) {
-      const fresh = await this.repo.findArtifactById(artifact.id);
-      throw versionConflict(fresh?.currentVersion ?? artifact.currentVersion, input.parent_version, '');
+      throw await this.lostRace(artifact, input.parent_version);
     }
 
     if (rollingPrune) {
@@ -2265,12 +2287,7 @@ export class ArtifactService {
       createdAt: now,
     });
     if (!committed) {
-      const fresh = await this.repo.findArtifactById(artifact.id);
-      throw versionConflict(
-        fresh?.currentVersion ?? artifact.currentVersion,
-        input.parent_version,
-        '',
-      );
+      throw await this.lostRace(artifact, input.parent_version);
     }
 
     if (rollingPatchPrune) {
@@ -2514,8 +2531,8 @@ export class ArtifactService {
       createdAt: now,
     });
     if (!committed) {
-      const fresh = await this.repo.findArtifactById(artifact.id);
-      throw versionConflict(artifact.currentVersion, fresh?.currentVersion ?? artifact.currentVersion, '');
+      // A restore is authored against the version that was current when it was requested.
+      throw await this.lostRace(artifact, artifact.currentVersion);
     }
 
     if (rollingPrune) {
@@ -3285,7 +3302,7 @@ export class ArtifactService {
   async remove(
     actor: Actor,
     slug: string,
-    options: { permanent?: boolean } = {},
+    options: { permanent?: boolean; skipDeleteGate?: boolean } = {},
   ): Promise<
     | { deleted: true; slug: string; permanent: boolean; purge_after: number | null; grace_days: number }
     | { deleted: false; pending_confirmation: true; confirmation_id: string; confirmation_url: string; code: string; expires_at: number }
@@ -3305,7 +3322,8 @@ export class ArtifactService {
       );
     }
 
-    if (actor.via === 'agent' && this.pendingDeleteGate) {
+    // `skipDeleteGate` is set only by the HL-2 executor replaying an approved confirmation.
+    if (actor.via === 'agent' && this.pendingDeleteGate && !options.skipDeleteGate) {
       const pending = await this.pendingDeleteGate(actor, artifact);
       if (pending) {
         return {

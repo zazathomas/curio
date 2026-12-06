@@ -453,7 +453,7 @@ describe('MCP server (AI-1..AI-8)', () => {
   });
 
   it('queues a privileged capability added through MCP and applies it after approval (RT-5)', async () => {
-    harness = await createHarness();
+    harness = await createHarness({ env: { CAP_STORAGE: 'true' } });
     const owner = await signIn(harness, 'mcp-capability@example.com');
     const token = await issueToken(harness, owner.userId, ['curio:read', 'curio:write']);
     const sessionId = await openSession(harness, token);
@@ -482,7 +482,7 @@ describe('MCP server (AI-1..AI-8)', () => {
     const patched = await call(harness, token, sessionId, 'curio_update', {
       artifact: slug,
       parent_version: 1,
-      capabilities: ['downloads'],
+      capabilities: ['storage'],
       content: '# v2 from agent\n',
     });
     expect(patched.isError).toBe(false);
@@ -501,7 +501,7 @@ describe('MCP server (AI-1..AI-8)', () => {
     expect(approved.status, JSON.stringify(approved.body)).toBe(200);
     const after = await harness.repo.findArtifactBySlug(slug);
     expect(after?.currentVersion).toBe(2);
-    expect(after?.capabilities).toEqual(['downloads']);
+    expect(after?.capabilities).toEqual(['storage']);
     expect((await harness.repo.findVersion(artifact!.id, 2))?.content).toBe('# v2 from agent\n');
   });
 

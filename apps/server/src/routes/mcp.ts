@@ -185,6 +185,68 @@ const IMPLEMENTED_TOOLS: readonly McpToolName[] = [
   'curio_set_governance',
 ];
 
+/** Tools that mint a brand-new artifact; an artifact-scoped credential can never call them. */
+const ARTIFACT_MINTING_TOOLS: ReadonlySet<McpToolName> = new Set<McpToolName>(['curio_create', 'curio_fork']);
+
+/**
+ * AI-3: the arguments of each tool that name an artifact (a slug, `curio://` URI, or URL).
+ * An artifact-scoped credential may only reach its allowlisted slugs, so every entry here is
+ * resolved with `slugFrom` and checked against the allowlist before the tool runs. Tools that
+ * later gain another slug-bearing argument (`source`, `slug`, ...) must be listed here too;
+ * `assertSlugArgsCovered` (below the schemas) fails at startup when a tool takes `artifact`
+ * but is missing.
+ */
+const TOOL_SLUG_ARGS: Partial<Record<McpToolName, readonly string[]>> = {
+  curio_update: ['artifact'],
+  curio_patch: ['artifact'],
+  curio_get: ['artifact'],
+  curio_diff: ['artifact'],
+  curio_versions: ['artifact'],
+  curio_delete: ['artifact'],
+  curio_share: ['artifact'],
+  curio_revoke: ['artifact'],
+  curio_sharing: ['artifact'],
+  curio_restore: ['artifact'],
+  curio_fork: ['artifact'],
+  curio_storage_read: ['artifact'],
+  curio_storage_write: ['artifact'],
+  curio_comments_list: ['artifact'],
+  curio_comment_add: ['artifact'],
+  curio_export: ['artifact'],
+  curio_propose: ['artifact'],
+  curio_proposals_list: ['artifact'],
+  curio_proposal_merge: ['artifact'],
+  curio_proposal_reject: ['artifact'],
+  curio_set_governance: ['artifact'],
+};
+
+/**
+ * AI-3: artifact-scoped sub-tokens may only touch their allowlisted artifacts. Returns the
+ * failure for a call that would create a new artifact or name an out-of-scope one through any
+ * slug-bearing argument, or null when the call may proceed.
+ */
+function artifactScopeFailure(actor: Actor, name: McpToolName, args: Record<string, unknown>): McpToolResult | null {
+  const allowed = actor.artifactScope;
+  if (!allowed) return null;
+  const violation = (message: string): McpToolResult =>
+    failure(new ServiceError(403, 'artifact_scope_violation', message, { allowed }));
+  if (ARTIFACT_MINTING_TOOLS.has(name)) {
+    return violation('This token is limited to specific artifacts and cannot create new ones.');
+  }
+  for (const argName of TOOL_SLUG_ARGS[name] ?? []) {
+    const raw = args[argName];
+    if (raw === undefined || raw === null) continue;
+    const target = typeof raw === 'string' ? slugFrom(raw) : '';
+    if (allowed.includes(target)) continue;
+    return violation(
+      target
+        ? `This token is scoped to ${allowed.join(', ')} and cannot access "${target}".`
+        : `Argument "${argName}" of ${name} must be an artifact slug, curio:// URI, or URL within this token's scope (${allowed.join(', ')}).`,
+    );
+  }
+  return null;
+}
+
 function toolSchemaFor(tool: McpToolName): { description: string; inputSchema: Record<string, unknown> } {
   const schema = TOOL_SCHEMAS[tool];
   if (!schema) throw new Error(`Missing MCP tool schema for "${tool}".`);
@@ -811,6 +873,17 @@ const TOOL_SCHEMAS: Partial<Record<McpToolName, { description: string; inputSche
   },
 };
 
+/** Every advertised tool whose schema names an artifact must be covered by `TOOL_SLUG_ARGS`. */
+function assertSlugArgsCovered(): void {
+  for (const tool of IMPLEMENTED_TOOLS) {
+    const properties = TOOL_SCHEMAS[tool]?.inputSchema.properties as Record<string, unknown> | undefined;
+    if (properties && 'artifact' in properties && !TOOL_SLUG_ARGS[tool]) {
+      throw new Error(`MCP tool "${tool}" takes an artifact argument but is missing from TOOL_SLUG_ARGS.`);
+    }
+  }
+}
+assertSlugArgsCovered();
+
 const VENDORED_LIBRARIES = [
   'react',
   'react-dom',
@@ -931,30 +1004,10 @@ function buildServer(deps: McpDeps, actor: Actor): BuiltServer {
     const current = sessionActor();
     const runTool = async (): Promise<McpToolResult> => {
     try {
-      // AI-3: artifact-scoped sub-tokens may only touch their allowlisted artifacts.
-      if (actor.artifactScope) {
-        const target = typeof args.artifact === 'string' ? slugFrom(args.artifact) : null;
-        if (name === 'curio_create') {
-          return failure(
-            new ServiceError(
-              403,
-              'artifact_scope_violation',
-              'This token is limited to specific artifacts and cannot create new ones.',
-              { allowed: actor.artifactScope },
-            ),
-          );
-        }
-        if (target && !actor.artifactScope.includes(target)) {
-          return failure(
-            new ServiceError(
-              403,
-              'artifact_scope_violation',
-              `This token is scoped to ${actor.artifactScope.join(', ')} and cannot access "${target}".`,
-              { allowed: actor.artifactScope },
-            ),
-          );
-        }
-      }
+      // AI-3: artifact-scoped sub-tokens may only touch their allowlisted artifacts, through
+      // every argument that names one, and can never mint a new artifact.
+      const scopeFailure = artifactScopeFailure(actor, name, args);
+      if (scopeFailure) return scopeFailure;
       switch (name) {
         case 'curio_create': {
           const input = createArtifactSchema.parse(args);
