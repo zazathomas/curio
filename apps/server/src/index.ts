@@ -15,7 +15,7 @@ import { Repo } from './db/repo.js';
 import { createLogger, type Logger } from './logger.js';
 import { hostGuard, buildAppCsp } from './middleware/security.js';
 import { ANONYMOUS as ANONYMOUS_ACTOR, type AppEnv } from './context.js';
-import { healthRoutes, Metrics } from './routes/health.js';
+import { healthRoutes, Metrics, ReadinessGate } from './routes/health.js';
 import { PolicyService } from './services/policy.js';
 import { EmailService } from './services/email.js';
 import { AuthService } from './services/auth.js';
@@ -59,6 +59,8 @@ import { loadIdentityPlugin } from './auth/plugins/loader.js';
 import type { CurioIdentityPlugin } from './auth/plugins/types.js';
 import { IdentityService } from './services/identity.js';
 import type { PeerInfo } from './auth/plugins/peer.js';
+import type { ShutdownResult } from './server.js';
+import type { Server } from 'node:http';
 
 export interface AppDeps {
   config: AppConfig;
@@ -92,12 +94,42 @@ export interface AppDeps {
   metrics: Metrics;
   startedAt: number;
   ownsDb: boolean;
+  /** Flipped by graceful shutdown: fails `/readyz` and ends live SSE streams. */
+  readiness: ReadinessGate;
 }
 
 export interface CurioApp {
   app: Hono<AppEnv>;
   deps: AppDeps;
   close: () => Promise<void>;
+}
+
+export interface ShutdownOptions {
+  /** Drain budget for in-flight requests before sockets are force-closed (default 10 s). */
+  drainTimeoutMs?: number;
+  logger?: Logger | undefined;
+}
+
+/**
+ * Graceful shutdown order: readiness fails first so load balancers stop routing here, live
+ * SSE streams end themselves with a retry hint, the HTTP server drains within the budget
+ * (WebSocket clients get a 1001 close), rooms flush, then services stop and the DB closes.
+ */
+export async function shutdownCurio(
+  curio: CurioApp,
+  server: Server,
+  options: ShutdownOptions = {},
+): Promise<ShutdownResult> {
+  curio.deps.readiness.setDraining(true);
+  // Same lazy boundary as the entrypoint below: building the Hono app never loads `ws`.
+  const { shutdownServer } = await import('./server.js');
+  const result = await shutdownServer(server, {
+    timeoutMs: options.drainTimeoutMs,
+    logger: options.logger,
+  });
+  await curio.deps.collab.close();
+  await curio.close();
+  return result;
 }
 
 /**
@@ -551,6 +583,7 @@ export async function createApp(options: CreateAppOptions): Promise<CurioApp> {
     metrics,
     startedAt: Date.now(),
     ownsDb,
+    readiness: new ReadinessGate(),
   };
 
   const app = new Hono<AppEnv>();
@@ -612,7 +645,14 @@ export async function createApp(options: CreateAppOptions): Promise<CurioApp> {
     c.header('X-Frame-Options', 'DENY');
   });
 
-  app.route('/', healthRoutes({ repo, config, startedAt: deps.startedAt, metrics: () => metrics.snapshot(), admin }));
+  app.route('/', healthRoutes({
+    repo,
+    config,
+    startedAt: deps.startedAt,
+    metrics: () => metrics.snapshot(),
+    admin,
+    readiness: deps.readiness,
+  }));
   app.route('/', authRoutes({ config, repo, auth, email, policy, limiter, logger, identityPlugin }));
   app.route('/', apiRoutes({
     config,
@@ -663,7 +703,7 @@ export async function createApp(options: CreateAppOptions): Promise<CurioApp> {
     proposals,
     logger,
   }));
-  app.route('/', eventsRoutes({ repo, policy, broker }));
+  app.route('/', eventsRoutes({ repo, policy, broker, readiness: deps.readiness }));
   app.route('/', signedRenderRoutes({ config, repo, policy, assets }));
   app.use('/r/*', renderOriginOnly(config));
   app.route('/', renderRoutes({ config, repo, policy, assets }));
@@ -775,10 +815,14 @@ if (isMain) {
 
   const shutdown = async (signal: string): Promise<void> => {
     logger.info('shutdown_started', { signal });
-    server.close();
-    await curio.deps.collab.close();
-    await curio.close();
-    process.exit(0);
+    try {
+      const result = await shutdownCurio(curio, server, { logger });
+      logger.info('shutdown_complete', { signal, ...result });
+      process.exit(0);
+    } catch (error) {
+      logger.error('shutdown_failed', { signal, message: (error as Error).message });
+      process.exit(1);
+    }
   };
   process.on('SIGINT', () => void shutdown('SIGINT'));
   process.on('SIGTERM', () => void shutdown('SIGTERM'));

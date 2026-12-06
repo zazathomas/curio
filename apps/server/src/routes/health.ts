@@ -11,6 +11,43 @@ import { isLoopbackAddress } from '../auth/plugins/peer.js';
 import type { Repo } from '../db/repo.js';
 import type { AdminService } from '../services/admin.js';
 
+/**
+ * Cooperative shutdown flag shared by `/readyz` and long-lived streams. Flipping to
+ * draining makes readiness fail (so load balancers stop routing here) and notifies every
+ * drain listener, which lets SSE streams end with a retry hint instead of being torn down
+ * when the HTTP server's drain budget expires.
+ */
+export class ReadinessGate {
+  private draining = false;
+  private readonly drainListeners = new Set<() => void>();
+
+  get isDraining(): boolean {
+    return this.draining;
+  }
+
+  setDraining(value: boolean): void {
+    if (this.draining === value) return;
+    this.draining = value;
+    if (!value) return;
+    for (const listener of [...this.drainListeners]) listener();
+  }
+
+  /**
+   * Run `listener` once the server starts draining. A listener registered while already
+   * draining runs immediately. Returns a function that cancels the registration.
+   */
+  onDrain(listener: () => void): () => void {
+    if (this.draining) {
+      listener();
+      return () => undefined;
+    }
+    this.drainListeners.add(listener);
+    return () => {
+      this.drainListeners.delete(listener);
+    };
+  }
+}
+
 export interface HealthDeps {
   repo: Repo;
   config: AppConfig;
@@ -18,6 +55,8 @@ export interface HealthDeps {
   metrics: () => { counters: Record<string, number>; gauges: Record<string, number> };
   /** Decides whether a non-loopback caller may scrape `/metrics` (operator session or admin-scoped token). */
   admin: Pick<AdminService, 'isOperator'>;
+  /** Reports draining (shutdown in progress) as not ready. */
+  readiness: ReadinessGate;
 }
 
 /**
@@ -47,6 +86,11 @@ export function healthRoutes(deps: HealthDeps): Hono<AppEnv> {
   );
 
   app.get('/readyz', async (c) => {
+    // Drain first: a pod that is shutting down must stop receiving traffic even if its
+    // database still answers, and the database may be closing underneath us.
+    if (deps.readiness.isDraining) {
+      return c.json({ status: 'draining', checks: { lifecycle: 'draining' } }, 503);
+    }
     const ok = await deps.repo.ping();
     if (!ok) return c.json({ status: 'unavailable', checks: { database: 'fail' } }, 503);
     return c.json({ status: 'ok', checks: { database: 'ok', dialect: deps.repo.dialect } });
