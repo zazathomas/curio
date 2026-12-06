@@ -7,8 +7,8 @@ import { describe, expect, it } from 'vitest';
  *
  * These are source-level invariants for the restyle, complementing the WCAG contrast
  * checks in `theme-contrast.test.ts`. They fail if a future change reintroduces rounded
- * geometry, blue primary fills, an external font/icon CDN, or drops the numbered bottom
- * nav — i.e. the exact regressions a visual review would otherwise have to catch.
+ * geometry, blue primary fills, an external font/icon CDN, or drops the numbered nav
+ * rail — i.e. the exact regressions a visual review would otherwise have to catch.
  */
 
 const webRoot = fileURLToPath(new URL('..', import.meta.url));
@@ -140,21 +140,36 @@ describe('OpenCode shell', () => {
   const layout = read('src/components/Layout.tsx');
   /** The app header element (brand + right-hand utility cluster). */
   const header = layout.match(/<header\b[^>]*\bdata-app-header\b[^>]*>[\s\S]*?<\/header>/)?.[0] ?? '';
-  /** The desktop bottom bar (`data-app-nav`), not the mobile drawer's `<nav>`. */
-  const bottomNav = layout.match(/<nav\b[^>]*\bdata-app-nav\b[^>]*>[\s\S]*?<\/nav>/)?.[0] ?? '';
-  /** The bottom nav's collapse/expand toggle button element. */
+  /** The desktop left rail's opening tag (`data-app-nav`), not the mobile drawer's `<nav>`. */
+  const navTag = layout.match(/<nav\b[^>]*\bdata-app-nav\b[^>]*>/)?.[0] ?? '';
+  /** The whole desktop left rail element. */
+  const navRail = layout.match(/<nav\b[^>]*\bdata-app-nav\b[^>]*>[\s\S]*?<\/nav>/)?.[0] ?? '';
+  /** The rail's numbered link list. */
+  const navList = layout.match(/<ul id="primary-nav-list"[\s\S]*?<\/ul>/)?.[0] ?? '';
+  /** The rail's collapse/expand toggle button element. */
   const navToggle = layout.match(/<button\b[^>]*\bdata-testid="nav-collapse-toggle"[^>]*>[\s\S]*?<\/button>/)?.[0] ?? '';
 
-  it('renders a numbered monospace bottom bar on desktop and a numbered list in the mobile drawer', () => {
+  it('renders a numbered monospace left rail on desktop and a numbered list in the mobile drawer', () => {
     // Bracketed index markers rendered as `[n]` from the item position.
     expect(layout).toMatch(/\[\{index\}\]/);
     expect(layout).toMatch(/text-\[var\(--color-faint\)\]/);
-    // Desktop nav is a sticky bottom bar (not a left rail) that collapses to index markers.
-    expect(layout).toMatch(/aria-label="Primary"[\s\S]{0,300}sticky bottom-0[^"]*hidden[^"]*lg:block/);
-    expect(layout).not.toMatch(/sticky top-24|data-collapsed:w-14/);
-    expect(layout).toMatch(/data-collapsed=\{navCollapsed \? 'true' : undefined\}/);
-    // Horizontal links underline the active route; the mobile drawer keeps the left ink bar.
-    expect(layout).toMatch(/orientation === 'horizontal' \? 'flex-row border-b-2' : 'border-l-2'/);
+    // The desktop nav is a sticky left rail: the first item in the content row, ahead of <main>,
+    // and never a bottom bar.
+    const contentRow = layout.indexOf('data-app-content');
+    const rail = layout.indexOf('data-app-nav');
+    const main = layout.indexOf('id="main-canvas"');
+    expect(contentRow).toBeGreaterThan(-1);
+    expect(rail).toBeGreaterThan(contentRow);
+    expect(main).toBeGreaterThan(rail);
+    expect(layout).toMatch(/\{!isArtifactFullView && showPrimaryNav \? \(\s*<nav\b[^>]*aria-label="Primary"/);
+    expect(navTag).toContain(
+      'className="group sticky top-24 hidden w-52 shrink-0 self-start transition-[width] duration-150 lg:block data-collapsed:w-14 motion-reduce:transition-none"',
+    );
+    expect(navTag).toContain("data-collapsed={navCollapsed ? 'true' : undefined}");
+    expect(layout).not.toMatch(/sticky bottom-0/);
+    // Links mark the active route with a 2px left ink bar (no horizontal variant remains).
+    expect(layout).toMatch(/relative flex min-h-\[44px\] items-center border-l-2 py-1\.5 font-mono text-sm/);
+    expect(layout).not.toMatch(/border-b-2|orientation/);
     expect(layout).toMatch(/aria-current=\{active \? 'page' : undefined\}/);
     // Same component powers the mobile drawer (single source of numbered links).
     const usages = layout.match(/<IndexNavLink/g) ?? [];
@@ -174,35 +189,43 @@ describe('OpenCode shell', () => {
     expect(layout).toMatch(/bg-\[var\(--color-warning\)\][^"`]*text-\[var\(--color-ink-inverted\)\]/);
   });
 
-  it('draws the bottom bar focus rings inset so the scrolling link list never clips them', () => {
-    // `overflow-x-auto` makes the list a scroll container on both axes (overflow-y computes to
-    // auto), and a scroll container clips anything painted outside it — including the global
-    // 2px outset ring. The 4px padding keeps the inset ring off that clip edge.
-    expect(layout).toMatch(/ul id="primary-nav-list" className="[^"]*\boverflow-x-auto\b[^"]*\bp-1\b"/);
+  it('leaves rail link focus rings to the global outset rule (the list no longer scrolls)', () => {
+    // The bottom bar's link list was a horizontal scroll container that clipped outset rings,
+    // which needed an inset override here plus a padded scrollport. The vertical rail list needs
+    // neither, so no bottom-bar-only rule is left behind.
     const styles = read('src/styles.css');
-    // The override has to be unlayered: Tailwind utilities sit in `@layer utilities`, which
-    // loses to the unlayered `*:focus-visible` rule whatever the specificity, so a
-    // `focus-visible:-outline-offset-2` class on the links would silently do nothing.
-    const unlayered = styles.replace(/@layer\s+\w+\s*\{[^{}]*\}/g, '');
-    expect(unlayered).toMatch(/#primary-nav-list a:focus-visible\s*\{[^}]*outline-offset:\s*-2px;/);
-    // The 3px high-contrast ring stays inside the border band too.
-    expect(unlayered).toMatch(
-      /:root\[data-theme='high-contrast'\] #primary-nav-list a:focus-visible\s*\{[^}]*outline-offset:\s*-3px;/,
+    expect(styles).not.toContain('#primary-nav-list');
+    expect(styles).not.toMatch(/scroll-padding/);
+    expect(navList).not.toMatch(/overflow-[xy]-auto/);
+    expect(layout).not.toMatch(/focus-visible:-outline-offset/);
+  });
+
+  it('puts the collapse toggle at the top of the rail, above the links, and never in the header', () => {
+    // The toggle is the rail's first child and precedes the link list, so the rail is the single
+    // owner of its own control; the header's utility cluster no longer carries it.
+    const toggleAt = navRail.indexOf('data-testid="nav-collapse-toggle"');
+    const listAt = navRail.indexOf('<ul id="primary-nav-list"');
+    expect(toggleAt).toBeGreaterThan(-1);
+    expect(listAt).toBeGreaterThan(toggleAt);
+    expect(navList).not.toContain('nav-collapse-toggle');
+    expect(header).not.toContain('nav-collapse-toggle');
+    // Right-aligned while expanded. Centred once collapsed via the `group-data-collapsed:` variant,
+    // which reads the rail's own `data-collapsed` attribute; a bare `data-collapsed:` on the
+    // wrapper would never match, since the wrapper carries no such attribute.
+    expect(navRail).toMatch(
+      /<div className="mb-1 flex justify-end group-data-collapsed:justify-center">\s*<button\b[^>]*\bdata-testid="nav-collapse-toggle"/,
     );
-    expect(layout).not.toMatch(/focus-visible:-outline-offset-2/);
-    // The collapse toggle lives in the header's utility cluster, right after the shortcuts button
-    // and before the account block, so it is outside the list and keeps the global outset ring.
-    const list = layout.match(/<ul id="primary-nav-list"[\s\S]*?<\/ul>/)?.[0] ?? '';
-    expect(list).not.toContain('nav-collapse-toggle');
-    expect(bottomNav).toContain('ul id="primary-nav-list"');
-    expect(bottomNav).not.toContain('nav-collapse-toggle');
-    expect(header).toMatch(
-      /ml-auto flex items-center gap-2 text-sm[\s\S]*?aria-label="Keyboard shortcuts \(press question mark\)"[\s\S]{0,900}data-testid="nav-collapse-toggle"[\s\S]{0,1200}\{me \? \(/,
+    expect(navRail.match(/data-collapsed:justify-center/g)).toHaveLength(1);
+    // `group-data-collapsed:` resolves against an ancestor carrying the `group` class: the rail.
+    expect(navTag).toMatch(/\bclassName="group sticky top-24 /);
+    // A quiet 36px icon button that only shows its frame on keyboard focus.
+    expect(navToggle).toContain(
+      'className="grid min-h-[36px] min-w-[36px] place-items-center border border-transparent text-[var(--color-muted)] hover:bg-[var(--color-surface-hover)] hover:text-[var(--color-ink)] focus-visible:border-[var(--color-line)]"',
     );
     expect(navToggle).toContain('type="button"');
   });
 
-  it('makes the desktop bottom bar collapsible without losing accessible names or the pending badge', () => {
+  it('makes the desktop rail collapsible without losing accessible names or the pending badge', () => {
     // State persists in localStorage and survives reloads; storage failures degrade to in-memory.
     expect(layout).toMatch(/const NAV_COLLAPSED_KEY = 'curio\.nav\.collapsed'/);
     expect(layout).toMatch(/localStorage\.getItem\(NAV_COLLAPSED_KEY\) === '1'/);
@@ -214,56 +237,43 @@ describe('OpenCode shell', () => {
     expect(navToggle).toContain("title={navCollapsed ? 'Expand navigation' : 'Collapse navigation'}");
     expect(navToggle).toContain('onClick={toggleNavCollapsed}');
     expect(layout).toMatch(/ul id="primary-nav-list"/);
-    // Collapsed links keep their accessible name (sr-only label) and a non-text pending indicator.
+    // Collapsed links keep their accessible name (sr-only label) and a non-text pending indicator,
+    // and centre their index marker in the narrow strip.
     expect(layout).toMatch(/collapsed \? 'sr-only' : ''/);
     expect(layout).toMatch(/\(\$\{pendingCount\} pending\)/);
     expect(layout).toMatch(/collapsed=\{navCollapsed\}/);
+    expect(layout).toMatch(/collapsed \? 'justify-center px-0' : 'gap-2 pl-2\.5 pr-2'/);
     // The mobile drawer shares the link component but never collapses.
     const drawerCall = layout.match(/<MobileNavDrawer[\s\S]{0,200}\/>/)?.[0] ?? '';
     expect(drawerCall).not.toMatch(/collapsed=/);
-    // Collapsing swaps the bar's height, so only colour transitions (theme, hover fills) are
-    // real; they respect reduced motion, and nothing inert is left on the element.
-    const navTag = layout.match(/<nav\b[^>]*?>/)?.[0] ?? '';
-    expect(navTag).toContain('transition-colors duration-150 lg:block motion-reduce:transition-none');
-    expect(navTag).not.toMatch(/\bgroup\b/);
+    // Only the rail's width animates (w-52 ↔ w-14); it respects reduced motion and nothing inert
+    // is left on the element.
+    expect(navTag).toContain(
+      'transition-[width] duration-150 lg:block data-collapsed:w-14 motion-reduce:transition-none',
+    );
+    expect(navTag).not.toContain('transition-colors');
     expect(navTag).not.toContain('transition-[height]');
-    // The toggle reads as a bottom panel, not a left one, and names the action it performs.
+    // The toggle reads as a left panel, not a bottom one, and names the action it performs.
     expect(navToggle).toMatch(
-      /navCollapsed \? \(\s*<PanelBottomOpen className="h-4 w-4"[\s\S]*?\) : \(\s*<PanelBottomClose className="h-4 w-4"/,
+      /navCollapsed \? \(\s*<PanelLeftOpen className="h-4 w-4"[\s\S]*?\) : \(\s*<PanelLeftClose className="h-4 w-4"/,
     );
-    expect(layout).not.toMatch(/PanelLeft(Open|Close)/);
-    // The toggle is a 44x44 bordered header utility button shown from `lg` up only, i.e. exactly
-    // where the bar is docked, so `aria-controls` never names a list that is not on the page.
-    expect(navToggle).toContain(
-      'hidden min-h-[44px] min-w-[44px] place-items-center border border-[var(--color-line)] font-mono text-xs text-[var(--color-muted)] hover:bg-[var(--color-surface-hover)] hover:text-[var(--color-ink)] lg:grid',
-    );
-    // The bar itself is only the link list: no toggle, and no right-end wrapper left behind.
-    expect(bottomNav).not.toContain('nav-collapse-toggle');
-    expect(bottomNav).not.toContain('justify-end');
-    expect(layout).not.toMatch(/ml-auto flex shrink-0 justify-end/);
+    expect(layout).not.toMatch(/PanelBottom(Open|Close)/);
     // Persistence runs in an effect keyed on the state, never inside the updater:
     // StrictMode double-invokes updaters, so a side effect there would write twice.
     expect(layout).toMatch(/useEffect\(\(\) => \{\s*writeNavCollapsed\(collapsed\);\s*\}, \[collapsed\]\)/);
     expect(layout).not.toMatch(/setCollapsed\(\(current\) => \{[^}]*writeNavCollapsed/);
   });
 
-  it('pads the desktop scrollport so keyboard-focused targets clear the sticky bottom bar', () => {
-    const styles = read('src/styles.css');
-    // The bar only exists from Tailwind's `lg` breakpoint up and docks over the bottom of the
-    // viewport (the root scroller), so the inset belongs on `html` inside that media query.
-    expect(styles).toMatch(/@media \(min-width: 1024px\)\s*\{\s*html\s*\{[^}]*scroll-padding-bottom:\s*4rem;/);
-    expect(styles.match(/scroll-padding-bottom/g)).toHaveLength(1);
-  });
-
-  it('shows the primary bottom nav and hamburger only to signed-in users', () => {
+  it('shows the primary nav rail and hamburger only to signed-in users', () => {
     expect(layout).toMatch(/const showPrimaryNav = me !== null;/);
-    // Both the desktop bottom bar and the mobile hamburger/drawer are gated on the same flag.
-    expect(layout).toMatch(/\{!isArtifactFullView && showPrimaryNav \? \(/);
+    // Both the desktop rail and the mobile hamburger/drawer are gated on the same flag.
+    expect(layout).toMatch(/\{!isArtifactFullView && showPrimaryNav \? \(\s*<nav\b/);
     expect(layout).toMatch(/\{showPrimaryNav \? \(\s*<button[\s\S]{0,400}aria-label="Open navigation menu"/);
     expect(layout).toMatch(/\{showPrimaryNav \? \(\s*<MobileNavDrawer/);
-    // The header's collapse toggle is gated on the same flag, so it can never point at a bar
-    // that is not rendered.
-    expect(header).toMatch(/\{showPrimaryNav \? \(\s*<button\b[^>]*\bdata-testid="nav-collapse-toggle"/);
+    // The collapse toggle lives inside the rail, so the rail's guard gates it too: it can never
+    // point at a list that is not rendered, and the header never carries it.
+    expect(header).not.toContain('nav-collapse-toggle');
+    expect(navRail).toContain('data-testid="nav-collapse-toggle"');
     expect(navToggle).toContain('aria-controls="primary-nav-list"');
     // Anonymous visitors keep the Sign in action in the header.
     expect(layout).toMatch(/<Link[\s\S]{0,400}to="\/auth\/signin"[\s\S]{0,200}Sign in/);
