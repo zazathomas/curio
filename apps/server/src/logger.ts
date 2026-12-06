@@ -7,6 +7,8 @@
  * `refreshToken` and `Refresh-Token` are all treated alike.
  */
 
+import { getRequestId } from './requestContext.js';
+
 export type LogLevel = 'debug' | 'info' | 'warn' | 'error' | 'silent';
 
 const LEVELS: Record<LogLevel, number> = { debug: 10, info: 20, warn: 30, error: 40, silent: 100 };
@@ -92,10 +94,13 @@ function redact(value: unknown, depth = 0): JsonValue {
 export function createLogger(level: LogLevel = 'info', bindings: Record<string, unknown> = {}): Logger {
   const write = (lvl: Exclude<LogLevel, 'silent'>, message: string, fields?: Record<string, unknown>): void => {
     if (LEVELS[lvl] < LEVELS[level]) return;
+    const requestId = getRequestId();
     const record = {
       ts: new Date().toISOString(),
       level: lvl,
       msg: message,
+      // Correlates with the X-Request-Id response header and audit `details.request_id`.
+      ...(requestId ? { request_id: requestId } : {}),
       ...(redact(bindings) as { [key: string]: JsonValue }),
       ...(fields ? (redact(fields) as { [key: string]: JsonValue }) : {}),
     };

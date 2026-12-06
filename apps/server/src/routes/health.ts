@@ -93,6 +93,15 @@ export function healthRoutes(deps: HealthDeps): Hono<AppEnv> {
     }
     const ok = await deps.repo.ping();
     if (!ok) return c.json({ status: 'unavailable', checks: { database: 'fail' } }, 503);
+    // Corruption surfaces on specific tables only; a `SELECT 1` ping keeps succeeding while every
+    // request touching the damaged page fails. Report the remembered state so the pod is pulled.
+    const health = deps.repo.dbHealth();
+    if (!health.ok) {
+      return c.json(
+        { status: 'unavailable', checks: { database: health.reason ?? 'fail', dialect: deps.repo.dialect } },
+        503,
+      );
+    }
     return c.json({ status: 'ok', checks: { database: 'ok', dialect: deps.repo.dialect } });
   });
 

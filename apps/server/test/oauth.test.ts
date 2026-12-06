@@ -288,6 +288,78 @@ describe('authorization code + PKCE (AI-1, AI-3)', () => {
   });
 });
 
+describe('consent POST hardening (audit O-10, O-11)', () => {
+  const consentBody = (clientId: string, challenge: string, extra: Record<string, string> = {}) =>
+    JSON.stringify({
+      response_type: 'code',
+      client_id: clientId,
+      redirect_uri: 'http://127.0.0.1:43210/callback',
+      code_challenge: challenge,
+      code_challenge_method: 'S256',
+      state: 'xyz',
+      scope: 'curio:read',
+      ...extra,
+    });
+
+  it('requires a browser-shaped request: Origin or Sec-Fetch-Site must be present and same-origin', async () => {
+    harness = await createHarness();
+    const owner = await signIn(harness, 'oauth-origin@example.com');
+    const clientId = await registerClient(harness);
+    const { challenge } = pkce();
+    const post = (headers: Record<string, string>, body = consentBody(clientId, challenge)) =>
+      jsonRequest(harness!.app, '/oauth/authorize', {
+        method: 'POST',
+        headers: { cookie: `curio_session=${owner.cookie}`, ...headers },
+        body,
+      });
+
+    // No Origin and no Sec-Fetch-Site: not a browser form submission; refused.
+    expect((await post({})).status).toBe(403);
+    // Cross-site fetch metadata is refused even when Origin matches.
+    expect((await post({ origin: harness.config.baseUrl, 'sec-fetch-site': 'cross-site' })).status).toBe(403);
+    expect((await post({ origin: 'https://evil.example' })).status).toBe(403);
+    // Same-origin fetch metadata without Origin is accepted (older proxies strip Origin).
+    const noOrigin = await post({ 'sec-fetch-site': 'same-origin' });
+    expect(noOrigin.status).toBe(303);
+    expect(noOrigin.headers.get('location')).toContain('code=');
+    // The normal browser case.
+    const normal = await post({ origin: harness.config.baseUrl, 'sec-fetch-site': 'same-origin' });
+    expect(normal.status).toBe(303);
+    // Device consent shares the guard.
+    const device = await jsonRequest(harness.app, '/device', {
+      method: 'POST',
+      headers: { cookie: `curio_session=${owner.cookie}` },
+      body: JSON.stringify({ user_code: 'ABCD-EFGH', decision: 'approve' }),
+    });
+    expect(device.status).toBe(403);
+  });
+
+  it('re-checks response_type on the consent POST', async () => {
+    harness = await createHarness();
+    const owner = await signIn(harness, 'oauth-rt@example.com');
+    const clientId = await registerClient(harness);
+    const { challenge } = pkce();
+    const res = await jsonRequest(harness.app, '/oauth/authorize', {
+      method: 'POST',
+      headers: { cookie: `curio_session=${owner.cookie}`, origin: harness.config.baseUrl },
+      body: consentBody(clientId, challenge, { response_type: 'token' }),
+    });
+    expect(res.status).toBe(400);
+    expect(res.headers.get('location')).toBeNull();
+    expect(res.text).toContain('response_type must be &quot;code&quot;');
+  });
+
+  it('verifies PKCE with a constant-time compare and still rejects wrong or malformed verifiers', async () => {
+    const { verifyPkce } = await import('../src/services/oauth.js');
+    const { verifier, challenge } = pkce();
+    expect(verifyPkce(verifier, challenge)).toBe(true);
+    expect(verifyPkce(`${verifier.slice(0, -1)}x`, challenge)).toBe(false);
+    expect(verifyPkce(verifier, `${challenge.slice(0, -1)}x`)).toBe(false);
+    expect(verifyPkce(verifier, challenge.slice(0, 10))).toBe(false);
+    expect(verifyPkce('short', challenge)).toBe(false);
+  });
+});
+
 describe('consent POST never redirects to an unvalidated redirect_uri (RFC 6749 §4.1.2.1)', () => {
   it('returns 400 instead of a redirect when deny arrives with an unregistered redirect_uri', async () => {
     harness = await createHarness();

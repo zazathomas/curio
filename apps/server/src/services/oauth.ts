@@ -4,7 +4,7 @@
  * revokes the whole family with a high-severity audit record.
  */
 
-import { createHash } from 'node:crypto';
+import { timingSafeEqual, createHash } from 'node:crypto';
 import { sql } from 'drizzle-orm';
 import {
   DEFAULT_TOKEN_SCOPES,
@@ -88,10 +88,12 @@ function base64url(bytes: Buffer | string): string {
   return Buffer.from(bytes).toString('base64url');
 }
 
-/** RFC 7636 S256 verification. */
+/** RFC 7636 S256 verification (constant-time compare of the digests). */
 export function verifyPkce(verifier: string, challenge: string): boolean {
   if (verifier.length < 43 || verifier.length > 128) return false;
-  return base64url(createHash('sha256').update(verifier).digest()) === challenge;
+  const expected = Buffer.from(base64url(createHash('sha256').update(verifier).digest()), 'utf8');
+  const actual = Buffer.from(challenge, 'utf8');
+  return expected.length === actual.length && timingSafeEqual(expected, actual);
 }
 
 function userCode(): string {

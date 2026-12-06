@@ -8,7 +8,7 @@
 
 import { sql, type SQL } from 'drizzle-orm';
 import type { Capability } from '@curio/shared';
-import type { Db, Queryable } from './index.js';
+import type { Db, DbBackupResult, DbHealth, Queryable } from './index.js';
 import type {
   ApiToken,
   Artifact,
@@ -2078,9 +2078,15 @@ export class Repo {
   }
 
   /** Agent comment budget per artifact per hour (CO-4). */
-  async countAgentCommentsSince(artifactId: string, since: number): Promise<number> {
+  /**
+   * Agent replies on an artifact since `since`, optionally only those attributed to one handle
+   * (`agent_name`). The per-handle count is what the hourly cap applies to, so several agents
+   * collaborating on one board do not share a single budget.
+   */
+  async countAgentCommentsSince(artifactId: string, since: number, agentName?: string | null): Promise<number> {
+    const handleClause = agentName ? sql` AND agent_name = ${agentName}` : sql``;
     const row = await this.query.get<Record<string, unknown>>(
-      sql`SELECT COUNT(*) AS count FROM comments WHERE artifact_id = ${artifactId} AND author_via = 'agent' AND created_at >= ${since}`,
+      sql`SELECT COUNT(*) AS count FROM comments WHERE artifact_id = ${artifactId} AND author_via = 'agent' AND created_at >= ${since}${handleClause}`,
     );
     return row ? num(row.count) : 0;
   }
@@ -3325,6 +3331,16 @@ export class Repo {
     return rows.map(Repo.mapConnectedAgent);
   }
 
+  /** Every user's registration for any of `handlesLower` (used to fan inbox events out to mentioned agents' owners). */
+  async listConnectedAgentsByHandles(handlesLower: string[]): Promise<ConnectedAgent[]> {
+    const unique = [...new Set(handlesLower.map((handle) => handle.trim().toLowerCase()).filter(Boolean))];
+    if (unique.length === 0) return [];
+    const rows = await this.query.all<Record<string, unknown>>(
+      sql`SELECT * FROM connected_agents WHERE handle_lower IN (${sql.join(unique.map((handle) => sql`${handle}`), sql`, `)}) ORDER BY last_seen_at DESC`,
+    );
+    return rows.map(Repo.mapConnectedAgent);
+  }
+
   async pruneConnectedAgents(cutoffMs: number): Promise<number> {
     const { changes } = await this.query.run(
       sql`DELETE FROM connected_agents WHERE last_seen_at < ${cutoffMs}`,
@@ -3342,6 +3358,22 @@ export class Repo {
     } catch {
       return false;
     }
+  }
+
+  /** Last known structural state of the database (see `Db.health`). */
+  dbHealth(): DbHealth {
+    return this.dbHandle?.health() ?? { ok: true };
+  }
+
+  /** `PRAGMA quick_check` on SQLite; a no-op success on Postgres. */
+  async integrityCheck(): Promise<DbHealth> {
+    return this.dbHandle?.integrityCheck() ?? { ok: true };
+  }
+
+  /** Consistent online copy of the database file (SQLite only). */
+  async backupDatabase(destPath: string): Promise<DbBackupResult> {
+    if (!this.dbHandle) throw new Error('Backups require the root database handle.');
+    return this.dbHandle.backup(destPath);
   }
 
   /** Postgres advisory lock used by the audit writer to serialize chain reads (AD-3). */

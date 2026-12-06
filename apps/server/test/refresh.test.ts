@@ -204,7 +204,8 @@ describe('M28 living dashboards', () => {
   });
 
   it('refreshes on demand into a new bundle version, audits metadata only, and rate-limits', async () => {
-    harness = await createHarness({ env: { CAP_CONNECTORS: 'true', CAP_STORAGE: 'true' } });
+    // Scheduler off: this test asserts exact version numbers and audit counts, so nothing else may run a refresh.
+    harness = await createHarness({ env: { CAP_CONNECTORS: 'true', CAP_STORAGE: 'true', REFRESH_SCHEDULER_ENABLED: 'false' } });
     await setupConnector(harness, [{ name: 'read_metric', annotations: { readOnlyHint: true } }], { metric: 99 });
     const owner = await signIn(harness, 'refresh-run@example.com');
     const artifact = await bundleArtifact(harness, owner, 'metrics/read_metric');

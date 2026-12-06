@@ -230,6 +230,12 @@ Recommendations only; none of these changes were made in this run. Effort is for
 | DLP and classification labels with export watermarking | No classification concept exists. Labels on artifacts, enforced at share time and stamped into PDF and PNG exports, are a common procurement requirement. | L |
 | Organization or tenant model (per-tenant policy, branding, data residency) | PRD §3.3 lists multi-organization tenancy as a non-goal and the schema has no tenant column. Revisit only if a hosted multi-tenant offering is planned; the migration touches every table. | XL |
 
+## 5.1 Status after the audit (2026-12-06, same day)
+
+Addressed in the tree that follows this report: O-01 (monotonic comment timestamps per process; the cross-replica `seq` column remains open), O-06 (per-route body limits, `middleware/limits.ts`), O-07 (response compression), O-08 partially (`/readyz` reports SQLite corruption and the startup `quick_check`; asset store, bus and export worker checks remain open), O-09 (verify-page script allowed by hash, no `'unsafe-inline'` in app `script-src`), O-10 (consent POST requires same-origin `Origin`/`Sec-Fetch-Site`, re-checks `response_type`), O-11 (`timingSafeEqual` PKCE), D-02, D-04, D-05, and the P1 request-id recommendation (`requestContext.ts`: `X-Request-Id` on responses, `request_id` on log lines and audit `details`). Also added: an operator SQLite backup endpoint (`POST /api/v1/admin/db/backup`), WAL checkpoint on close, and the agent reply cap counted per `(artifact, handle)`.
+
+Second pass, same day: O-12 (`expireStale` runs on the sweep interval), O-13 (`appOriginOnly` deleted; the inline render-host allowlist is the guard), O-15 (takedown and offboard refuse `legal_hold` with `409 legal_hold` unless `force_legal_hold`, audited; takedown uses `RETENTION_PURGE_GRACE_DAYS`), O-16 (live policy in WebSocket `reauthorize`), O-17 (elicitation audit rows carry `client`, `client_session_id`, `response_ms`; `ELICITATION_CLIENT_ALLOWLIST`), O-18 (`curio_set_governance` in the shared tables, 24 tools). Still open: O-02, O-03, O-04, O-05, O-08 (asset store / bus / export worker probes), O-14, and the cross-replica half of O-01.
+
 ## 6. Suggested next-run tasks
 
 Ordered by risk. Each line is a disjoint file group so the tasks can run in parallel.

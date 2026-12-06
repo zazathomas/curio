@@ -24,11 +24,36 @@ export interface Queryable {
   exec(sqlText: string): Promise<void>;
 }
 
+export interface DbHealth {
+  ok: boolean;
+  /** `corrupt` once any statement returned SQLITE_CORRUPT or a check failed; `unsupported` for Postgres checks. */
+  reason?: 'corrupt' | 'closed' | undefined;
+  detail?: string | undefined;
+}
+
+export interface DbBackupResult {
+  path: string;
+  bytes: number;
+  durationMs: number;
+}
+
 export interface Db extends Queryable {
   readonly dialect: Dialect;
   transaction<T>(fn: (tx: Queryable) => Promise<T>, options?: { immediate?: boolean }): Promise<T>;
   ping(): Promise<boolean>;
   close(): Promise<void>;
+  /**
+   * Structural check. SQLite runs `PRAGMA quick_check` (page/btree structure, not index content)
+   * and remembers a failure so `/readyz` reports it; Postgres has no equivalent and returns ok.
+   */
+  integrityCheck(): Promise<DbHealth>;
+  /** Cheap, no-I/O view of the last known state (corruption seen on any statement, or closed). */
+  health(): DbHealth;
+  /**
+   * Consistent online copy of the database to `destPath` (SQLite: the backup API, safe while
+   * writes continue). Postgres deployments use `pg_dump`; the method rejects there.
+   */
+  backup(destPath: string): Promise<DbBackupResult>;
 }
 
 function toQuery(dialect: PgDialect | SQLiteSyncDialect, query: SQL): { sql: string; params: unknown[] } {
@@ -42,12 +67,21 @@ class SqliteDb implements Db {
   private readonly client: Database.Database;
   private mutexChain: Promise<unknown> = Promise.resolve();
   private closed = false;
+  private corruptDetail: string | null = null;
 
   constructor(filename: string) {
     this.client = new Database(filename);
     this.client.pragma('journal_mode = WAL');
     this.client.pragma('foreign_keys = ON');
     this.client.pragma('busy_timeout = 5000');
+  }
+
+  /** Remember the first SQLITE_CORRUPT/NOTADB error so readiness can report it without rescanning. */
+  private noteError(error: unknown): void {
+    const code = (error as { code?: unknown } | null)?.code;
+    if (code === 'SQLITE_CORRUPT' || code === 'SQLITE_NOTADB' || code === 'SQLITE_CORRUPT_INDEX') {
+      this.corruptDetail ??= error instanceof Error ? error.message : String(error);
+    }
   }
 
   private static encode(params: unknown[]): unknown[] {
@@ -61,7 +95,10 @@ class SqliteDb implements Db {
   private enqueue<T>(fn: () => Promise<T> | T): Promise<T> {
     const next = this.mutexChain.then(fn, fn);
     this.mutexChain = next.catch(() => undefined);
-    return next;
+    return next.catch((error: unknown) => {
+      this.noteError(error);
+      throw error;
+    });
   }
 
   private rawAll<T>(query: SQL): T[] {
@@ -138,10 +175,50 @@ class SqliteDb implements Db {
     }
   }
 
+  async integrityCheck(): Promise<DbHealth> {
+    if (this.closed) return { ok: false, reason: 'closed' };
+    try {
+      const rows = await this.enqueue(() => this.client.pragma('quick_check') as Array<Record<string, unknown>>);
+      const messages = rows.map((row) => String(Object.values(row)[0] ?? '')).filter((m) => m && m !== 'ok');
+      if (messages.length === 0) return { ok: true };
+      this.corruptDetail ??= messages.slice(0, 5).join('; ');
+      return { ok: false, reason: 'corrupt', detail: this.corruptDetail };
+    } catch (error) {
+      this.noteError(error);
+      const detail = error instanceof Error ? error.message : String(error);
+      this.corruptDetail ??= detail;
+      return { ok: false, reason: 'corrupt', detail };
+    }
+  }
+
+  health(): DbHealth {
+    if (this.closed) return { ok: false, reason: 'closed' };
+    if (this.corruptDetail !== null) return { ok: false, reason: 'corrupt', detail: this.corruptDetail };
+    return { ok: true };
+  }
+
+  async backup(destPath: string): Promise<DbBackupResult> {
+    if (this.closed) throw new Error('Database is closed.');
+    const startedAt = Date.now();
+    // better-sqlite3's backup API copies pages with the online backup mechanism: consistent, and
+    // writers keep going (the copy restarts if the source changes mid-way).
+    await this.client.backup(destPath);
+    const { stat } = await import('node:fs/promises');
+    const info = await stat(destPath);
+    return { path: destPath, bytes: info.size, durationMs: Date.now() - startedAt };
+  }
+
   async close(): Promise<void> {
     if (this.closed) return;
     this.closed = true;
     await this.mutexChain.catch(() => undefined);
+    // Fold the WAL back into the main file so a stopped container leaves one self-contained
+    // database on the volume (a WAL straddling an image swap or a bind mount is how pages go missing).
+    try {
+      this.client.pragma('wal_checkpoint(TRUNCATE)');
+    } catch {
+      // Best effort: a checkpoint failure must not block shutdown.
+    }
     this.client.close();
   }
 }
@@ -160,6 +237,19 @@ class PostgresDb implements Db {
   readonly dialect = 'postgres' as const;
   private readonly dialectImpl = new PgDialect();
   private readonly pool: pg.Pool;
+  private closedFlag = false;
+
+  async integrityCheck(): Promise<DbHealth> {
+    return this.health();
+  }
+
+  health(): DbHealth {
+    return this.closedFlag ? { ok: false, reason: 'closed' } : { ok: true };
+  }
+
+  async backup(): Promise<DbBackupResult> {
+    throw new Error('Online backups are only built in for SQLite; use pg_dump or your provider\'s PITR for Postgres.');
+  }
 
   constructor(connectionString: string, options: PostgresPoolOptions = {}) {
     this.pool = new pg.Pool({
@@ -247,6 +337,7 @@ class PostgresDb implements Db {
   }
 
   async close(): Promise<void> {
+    this.closedFlag = true;
     await this.pool.end();
   }
 }

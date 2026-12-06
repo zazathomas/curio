@@ -96,6 +96,7 @@ import type { ActivityService } from '../services/activity.js';
 import type { BacklinkService } from '../services/backlinks.js';
 import type { RefreshService } from '../services/refresh.js';
 import type { AgentRegistry } from '../services/agentRegistry.js';
+import type { AgentInboxService } from '../services/agentInbox.js';
 import type { Broker, UserInboxEvent } from '../services/broker.js';
 import { streamSSE } from 'hono/streaming';
 
@@ -132,6 +133,8 @@ export interface ApiDeps {
   refresh: RefreshService;
   /** Lightweight per-user connected agent presence registry. */
   agents: AgentRegistry;
+  /** Inbox replay shared by the SSE stream and the one-shot reconcile endpoint. */
+  agentInbox: AgentInboxService;
   /** Pub/sub broker for user-scoped agent inbox SSE streams and ephemeral live events. */
   broker: Broker;
 }
@@ -1253,6 +1256,26 @@ export function apiRoutes(deps: ApiDeps): Hono<AppEnv> {
     return c.json({ agents: actor.userId ? await deps.agents.listForUser(actor.userId) : [] });
   });
 
+  /**
+   * One-shot inbox replay for daemon reconciliation: the same events the SSE stream would
+   * replay on connect, without holding a stream open. `since` is a server epoch-ms timestamp.
+   */
+  app.get('/api/v1/agents/inbox', async (c) => {
+    const actor = requireActor(c);
+    const sinceParam = c.req.query('since')?.trim();
+    const limitParam = c.req.query('limit')?.trim();
+    const since = sinceParam ? Number(sinceParam) : Date.now();
+    if (!Number.isFinite(since) || since < 0) {
+      throw invalidRequest('since must be a non-negative epoch millisecond timestamp.');
+    }
+    const limit = limitParam ? Number(limitParam) : 100;
+    if (!Number.isFinite(limit) || limit < 1) {
+      throw invalidRequest('limit must be a positive integer.');
+    }
+    const result = await deps.agentInbox.replay(actor, Math.floor(since), Math.floor(limit));
+    return c.json({ events: result.events, truncated: result.truncated, now: result.now });
+  });
+
   app.get('/api/v1/agents/events', async (c) => {
     const actor = requireActor(c);
     const lastEventId = c.req.header('last-event-id')?.trim();
@@ -1317,58 +1340,10 @@ export function apiRoutes(deps: ApiDeps): Hono<AppEnv> {
       if (skipEventId) deliveredIds.add(skipEventId);
 
       // Replay recent human comments (capped at 100) + open pending edit requests across
-      // owned and shared non-public artifacts accessible to this actor.
-      const [mine, shared] = await Promise.all([
-        deps.artifacts.list(actor, { scope: 'mine', limit: 100 }),
-        deps.artifacts.list(actor, { scope: 'shared', limit: 100 }),
-      ]);
-      const slugByArtifactId = new Map<string, string>();
-      for (const item of [...mine.items, ...shared.items]) {
-        if (item.public) continue;
-        slugByArtifactId.set(item.id, item.slug);
-      }
-
-      const artifactIds = [...slugByArtifactId.keys()];
-      if (artifactIds.length > 0 && !closed && !stream.aborted) {
-        const [recentComments, openEdits] = await Promise.all([
-          deps.repo.listRecentHumanCommentsForArtifacts(artifactIds, since, 100),
-          deps.repo.listOpenPendingEditsForArtifacts(artifactIds, since, 100),
-        ]);
-        const replay: UserInboxEvent[] = [];
-        for (const { comment, authorEmail } of recentComments) {
-          const slug = slugByArtifactId.get(comment.artifactId);
-          if (!slug) continue;
-          replay.push({
-            type: 'agent_inbox',
-            event_id: `comment:${comment.id}`,
-            kind: 'comment_created',
-            artifact_slug: slug,
-            artifact_id: comment.artifactId,
-            comment_id: comment.id,
-            author_email: authorEmail,
-            author_via: comment.authorVia,
-            parent_id: comment.parentId,
-            sent_to_agent: comment.sentToAgent,
-            ts: comment.createdAt,
-          });
-        }
-        for (const { request, authorEmail } of openEdits) {
-          const slug = slugByArtifactId.get(request.artifactId);
-          if (!slug) continue;
-          replay.push({
-            type: 'agent_inbox',
-            event_id: `pending_edit:${request.id}`,
-            kind: 'pending_edit_created',
-            artifact_slug: slug,
-            artifact_id: request.artifactId,
-            request_id: request.id,
-            author_email: authorEmail,
-            author_via: 'web',
-            ts: request.createdAt,
-          });
-        }
-        replay.sort((a, b) => a.ts - b.ts);
-        for (const event of replay) {
+      // every owned and shared non-public artifact accessible to this actor (paginated).
+      if (!closed && !stream.aborted) {
+        const replay = await deps.agentInbox.replay(actor, since, 100);
+        for (const event of replay.events) {
           if (closed || stream.aborted) break;
           if (deliveredIds.has(event.event_id)) continue;
           deliveredIds.add(event.event_id);

@@ -291,7 +291,7 @@ pnpm test:e2e           # Playwright browser E2E & sandbox security suite
 | Path | Description |
 |---|---|
 | `apps/server` | Node 22 + Hono API, Streamable HTTP `/mcp`, OAuth 2.1, SCIM 2.0, Yjs `/ws/collab/:slug`, `RENDER_ORIGIN`, Drizzle ORM (SQLite & Postgres 16) |
-| `apps/web` | React 19 + Vite + Tailwind CSS + Radix UI + TipTap + Marp/Reveal + Excalidraw |
+| `apps/web` | React 19 + Vite + Tailwind CSS + Radix UI + TipTap + Markdown slides (Marp-compatible syntax) + Excalidraw |
 | `apps/export-worker` | No-network export worker (headless Chromium PDF, DOCX, PPTX, XLSX, PNG, ZIP) |
 | `packages/curio-mcp` | Node 18+ stdio MCP connector, OAuth 2.1 CLI, and portable `SKILL.md` |
 | `packages/shared` | Zod schemas, MIME constants, role/scope matrices, patch engine, diff & anchor helpers |
@@ -299,8 +299,9 @@ pnpm test:e2e           # Playwright browser E2E & sandbox security suite
 
 ### Additional Runtime Knobs
 
-- **Collaboration & Assets**: `MAX_ROOM_PARTICIPANTS`, `COLLAB_SNAPSHOT_INTERVAL_MS`, `AGENT_COMMENT_HOURLY_CAP`, `ASSETS_DIR`, `MAX_ASSET_BYTES`, `MAX_USER_ASSET_BYTES`, `MAX_VERSIONS_PER_ARTIFACT`
+- **Database (SQLite)**: `SQLITE_STARTUP_CHECK` (default `true`: `PRAGMA quick_check` at boot), `BACKUP_DIR` (target for `POST /api/v1/admin/db/backup`, default `<SQLITE_PATH dir>/backups`)
+- **Collaboration & Assets**: `MAX_ROOM_PARTICIPANTS`, `COLLAB_SNAPSHOT_INTERVAL_MS`, `AGENT_COMMENT_HOURLY_CAP` (per artifact *and* agent handle), `ASSETS_DIR`, `MAX_ASSET_BYTES`, `MAX_USER_ASSET_BYTES`, `MAX_VERSIONS_PER_ARTIFACT`
 - **Exports & OAuth**: `EXPORT_WORKER_TIMEOUT_MS`, `EXPORT_WORKER_MAX_MEMORY_MB`, `EXPORT_WORKER_MODE`, `EXPORT_QUEUE_DIR`, `CHROMIUM_PATH`, `OAUTH_ACCESS_TOKEN_TTL_SECONDS`, `OAUTH_REFRESH_TOKEN_TTL_DAYS`
-- **Auth Plugins & Enterprise**: `AUTH_PLUGIN`, `AUTH_PLUGIN_HYBRID`, `TAILSCALE_SOCKET_PATH`, `TAILSCALE_SERVE_HEADERS`, `TAILSCALE_CAP_KEY`, `GATEWAY_JWKS_URL`, `GATEWAY_JWT_SECRET`, `GATEWAY_JWT_ISSUER`, `GATEWAY_JWT_AUDIENCE`, `GATEWAY_JWT_HEADER`, `TRUSTED_PROXY_CIDRS`, `TRUSTED_GATEWAY_TAGS`, `GATEWAY_MCP_DEFAULT_SCOPES`, `MODEL_BASE_URL`, `MODEL_API_KEY`, `MODEL_MODEL`, `USER_DAILY_TOKENS`, `ALLOW_VIEWER_BYOK`, `RETENTION_DAYS`, `RETENTION_PURGE_GRACE_DAYS`, `SECRET_SCAN_MODE`, `EMBED_FRAME_ANCESTORS`, `ASSET_STORE`, `S3_BUCKET`, `S3_REGION`, `S3_ENDPOINT`, `S3_PREFIX`, `S3_FORCE_PATH_STYLE`, `JIT_GRANT_SWEEP_INTERVAL_MS`, `REFRESH_MIN_INTERVAL_SECONDS`, `REFRESH_SCHEDULER_ENABLED`
+- **Auth Plugins & Enterprise**: `AUTH_PLUGIN`, `AUTH_PLUGIN_HYBRID`, `TAILSCALE_SOCKET_PATH`, `TAILSCALE_SERVE_HEADERS`, `TAILSCALE_CAP_KEY`, `GATEWAY_JWKS_URL`, `GATEWAY_JWT_SECRET`, `GATEWAY_JWT_ISSUER`, `GATEWAY_JWT_AUDIENCE`, `GATEWAY_JWT_HEADER`, `TRUSTED_PROXY_CIDRS`, `TRUSTED_GATEWAY_TAGS`, `GATEWAY_MCP_DEFAULT_SCOPES`, `ELICITATION_CLIENT_ALLOWLIST`, `MODEL_BASE_URL`, `MODEL_API_KEY`, `MODEL_MODEL`, `USER_DAILY_TOKENS`, `ALLOW_VIEWER_BYOK`, `RETENTION_DAYS`, `RETENTION_PURGE_GRACE_DAYS`, `SECRET_SCAN_MODE`, `EMBED_FRAME_ANCESTORS`, `ASSET_STORE`, `S3_BUCKET`, `S3_REGION`, `S3_ENDPOINT`, `S3_PREFIX`, `S3_FORCE_PATH_STYLE`, `JIT_GRANT_SWEEP_INTERVAL_MS`, `REFRESH_MIN_INTERVAL_SECONDS`, `REFRESH_SCHEDULER_ENABLED`
 
 </details>

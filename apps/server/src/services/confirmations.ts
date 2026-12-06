@@ -54,6 +54,8 @@ export interface ConfirmationServiceDeps {
   baseUrl: string;
   /** Active identity plugin; delivers HL-2 notices when SMTP is disabled (AUTH-6). */
   identityPlugin?: CurioIdentityPlugin | null;
+  /** Lower-cased MCP host names allowed to approve inline; null = any host with the capability. */
+  elicitationClientAllowlist?: string[] | null;
 }
 
 /** Inline confirmation through MCP elicitation (AI-9). */
@@ -137,9 +139,25 @@ export class ConfirmationService {
     // AI-9: ask inline first when the MCP client supports elicitation. The queued action is
     // still recorded (and audited), then resolved with the inline decision.
     const elicitor = this.elicitorStorage.getStore();
-    if (elicitor) {
+    const hostName = request.actor.clientName?.trim().toLowerCase() ?? '';
+    const allowlist = this.deps.elicitationClientAllowlist ?? null;
+    const hostMayElicit = allowlist === null || (hostName.length > 0 && allowlist.includes(hostName));
+    if (elicitor && !hostMayElicit) {
+      // O-17: this host is not trusted to answer inline; queue for the web/email path instead.
+      this.deps.logger.info('confirmation_elicitation_skipped', { client: request.actor.clientName, kind: request.kind });
+    }
+    if (elicitor && hostMayElicit) {
       const pending = await this.create(request, { notify: false });
+      const askedAt = Date.now();
       const outcome = await this.elicit(elicitor, request, pending);
+      // Who answered and how fast: an auto-accepting host shows up as a sub-second approval
+      // from the same client name, which operators can alert on or allowlist away.
+      const approvalPath = {
+        channel: 'mcp_elicitation',
+        client: request.actor.clientName,
+        client_session_id: request.actor.clientSessionId,
+        response_ms: Date.now() - askedAt,
+      };
       if (outcome === 'approved') {
         await this.deps.repo.resolvePendingAction(pending.id, 'approved', request.actor.userId as string, Date.now());
         await recordAudit(this.deps.repo, {
@@ -148,7 +166,7 @@ export class ConfirmationService {
           actorId: request.actor.userId,
           action: 'confirmation.elicited_approved',
           artifactId: request.artifact.id,
-          details: { kind: request.kind, code: pending.code, summary: request.summary, channel: 'mcp_elicitation' },
+          details: { kind: request.kind, code: pending.code, summary: request.summary, ...approvalPath },
         });
         // Returning null means "policy permits immediate execution" — the caller runs the
         // action once; the executor must not also run for an inline approval.
@@ -162,7 +180,7 @@ export class ConfirmationService {
           actorId: request.actor.userId,
           action: 'confirmation.elicited_denied',
           artifactId: request.artifact.id,
-          details: { kind: request.kind, code: pending.code, summary: request.summary, channel: 'mcp_elicitation' },
+          details: { kind: request.kind, code: pending.code, summary: request.summary, ...approvalPath },
         });
         throw new ServiceError(
           403,

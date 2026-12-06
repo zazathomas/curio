@@ -104,8 +104,19 @@ ${buttons}
  * property if the cookie policy ever loosens.
  */
 function crossOriginRejection(c: Context<AppEnv>, baseUrl: string): Response | null {
+  const reject = (): Response =>
+    c.json(
+      { error: 'invalid_origin', message: 'Cross-origin consent submissions are rejected.' },
+      403,
+      { 'Cache-Control': 'no-store' },
+    );
   const origin = c.req.header('origin');
-  if (!origin) return null;
+  const secFetchSite = c.req.header('sec-fetch-site')?.trim().toLowerCase();
+  // Every browser sends Origin on a POST and modern ones send Sec-Fetch-Site; a request with
+  // neither did not come from a browser form and must not be allowed to consent on a cookie.
+  if (!origin) {
+    return secFetchSite === 'same-origin' || secFetchSite === 'none' ? null : reject();
+  }
   // BASE_URL is validated at startup, so parsing cannot fail in practice; fall back to the raw
   // value rather than throwing out of a security check.
   let expected: string;
@@ -114,12 +125,9 @@ function crossOriginRejection(c: Context<AppEnv>, baseUrl: string): Response | n
   } catch {
     expected = baseUrl;
   }
-  if (origin === expected) return null;
-  return c.json(
-    { error: 'invalid_origin', message: 'Cross-origin consent submissions are rejected.' },
-    403,
-    { 'Cache-Control': 'no-store' },
-  );
+  if (origin !== expected) return reject();
+  if (secFetchSite && secFetchSite !== 'same-origin' && secFetchSite !== 'none') return reject();
+  return null;
 }
 
 /** Inline 400 for an authorization request that must not be redirected anywhere. */
@@ -323,6 +331,11 @@ export function oauthRoutes(deps: OAuthRouteDeps): Hono<AppEnv> {
     } catch (error) {
       if (error instanceof OAuthError) return authorizeErrorPage(c, error.message);
       throw error;
+    }
+    // The consent form echoes the GET's response_type; re-check it here so a tampered POST
+    // cannot mint a code for a flow the GET already refused.
+    if (params.response_type !== 'code') {
+      return authorizeErrorPage(c, 'response_type must be "code".');
     }
     let redirectTarget: URL;
     try {

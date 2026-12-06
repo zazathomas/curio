@@ -56,5 +56,7 @@ export interface AppEnv {
     isRenderHost: boolean;
     renderConfig: AppConfig;
     actor: Actor;
+    /** Correlation id for this request (echoed as `X-Request-Id`, present on log lines and audit rows). */
+    requestId: string;
   };
 }

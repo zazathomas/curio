@@ -57,7 +57,7 @@ Revision 4 attempted to mirror Anthropic's entire late-2026 canvas suite. The ta
 | Keep | Per-artifact KV storage | Personal and shared namespaces, 20 MB cap | Same two namespaces over bridge, signed-in only, 5 MiB default cap | 2 |
 | Keep | Comments and agent reply loop | Anchored threads, `@claude`, 60/hr cap | Artifact comments (P1); anchored threads + MCP subscriptions (P2) | 1, 2 |
 | Keep | Scoped credentials and human confirmations | Host permission prompts | Scoped tokens, hidden tools, server-side `HL-2` confirmations | 1 (confirm/static), 2 (PKCE/elicitation) |
-| Redesign | Direct editing and co-editing | 7 custom canvas editors on proprietary JSON ASTs | Open-format editors: Markdown WYSIWYG (`.md`), Marp/Reveal slides (`.md`), Excalidraw (`.excalidraw`), CSV grid | 1 (MD/CSV), 2 (Yjs collab, slides, boards) |
+| Redesign | Direct editing and co-editing | 7 custom canvas editors on proprietary JSON ASTs | Open-format editors: Markdown WYSIWYG (`.md`), Markdown slides (`.md`, Marp-compatible `---` syntax), Excalidraw (`.excalidraw`), CSV grid | 1 (MD/CSV), 2 (Yjs collab, slides, boards) |
 | Redesign | Agent iteration on pages | Whole-file replacement on every publish | Unified `create`, `update`, and `patch` (search-and-replace blocks) with `parent_version` | 1 |
 | Redesign | Access roles | 4 non-hierarchical roles (viewer, contributor, commenter, editor) | 3 monotonic roles: `viewer` < `contributor` < `editor`, plus `owner` | 1 |
 | Redesign | Human authentication | Anthropic account only (Rev 4: magic link only) | Pluggable: Magic link (POST-redeemed) + optional OIDC + zero-config local dev | 1 |
@@ -122,19 +122,19 @@ Requirement groups: CM content model, LC lifecycle, ED direct editing and collab
 - CM-1 An artifact record stores: opaque random URL-safe `slug`, `owner_id`, `type` (MIME type), `title`, optional `icon` (emoji or bundled glyph name), `description`, `current_version`, `capabilities` list, `storage_mode` (`shared` or `personal`, when applicable), `public` flag, `agent_share_lock` flag, `session_id`, `forked_from`, timestamps, and soft-delete state.
 - CM-2 Supported open-standard types:
   - Phase 1: `text/html` (single file or multi-file bundle), `application/vnd.curio.react` (JSX/TSX transpiled server-side on publish to plain JS and rendered with vendored React + import map), `text/markdown` (GFM with Mermaid/KaTeX and direct WYSIWYG editing), `image/svg+xml`, `application/vnd.curio.mermaid`, `application/vnd.curio.code` (with `language`), `text/csv` (searchable/editable table), `application/json` (collapsible tree), `text/plain`.
-  - Phase 2: `application/vnd.curio.slides` (Markdown slides using Marp/Reveal `---` syntax with speaker notes and present mode), `application/vnd.excalidraw+json` (open-standard whiteboard/diagram format).
+  - Phase 2: `application/vnd.curio.slides` (Markdown slides using the Marp-compatible `---` separator syntax with speaker notes and present mode; rendered by the in-app Markdown viewer, no Marp or Reveal dependency), `application/vnd.excalidraw+json` (open-standard whiteboard/diagram format).
 - CM-3 Multi-file bundles: `text/html` and `application/vnd.curio.react` artifacts may contain a single `content` string or a `files` map (`Record<string, string>`, e.g., `index.html`, `styles.css`, `app.js`, `data.json`) with a required entrypoint (`index.html` or `App.tsx`). Paths are validated against traversal (`..`, leading `/`, null bytes).
 - CM-4 Size limits (configurable): version payload 10 MB (`MAX_CONTENT_BYTES`), rendered bundle 16 MiB (`MAX_RENDERED_BYTES`), asset upload 20 MB per file (`MAX_ASSET_BYTES`), max 50 files per bundle. Exceeding a limit returns an error naming the limit and observed size.
 - CM-5 Source validation: text payloads must decode as valid UTF-8 (or BOM-marked UTF-16 LE) without U+FFFD replacement characters. Errors report line and column. File paths referencing network hosts are rejected unread.
 - CM-6 Anchors: HTML, Markdown, and Slide artifacts expose named view/section anchors (`#overview`, `#slide-3`). Navigating to an unknown anchor falls back to the top of the artifact with a non-blocking notice.
 - CM-7 Assets (Phase 2): uploaded images (`png`, `jpeg`, `webp`, `gif`, sanitized `svg`) are stored as content-addressed objects with sniffed MIME validation, image re-encoding to strip metadata/polyglots, byte quotas, and a scan state (`pending`, `clean`, `failed`). Artifacts with non-clean assets cannot be shared externally.
-- CM-8 Storage and retention quotas: optional per-user byte quota, optional max versions per artifact (default unlimited), and optional time-based retention (Phase 3). No automatic deletion occurs without an audit record and owner notification.
+- CM-8 Storage and retention quotas: optional per-user byte quota, max versions per artifact (default 5 when `MAX_VERSIONS_PER_ARTIFACT` is unset/0; per-artifact `max_versions` override 1–20, absolute ceiling 20), and optional time-based retention (Phase 3). No automatic deletion occurs without an audit record and owner notification.
 
 ### 4.2 Lifecycle
 
 - LC-1 Create: assigns ownership to the authenticated user (human session or agent token principal) and writes version 1.
 - LC-2 Update and patch: `update` writes a new version with full content; `patch` applies targeted search-and-replace blocks (or per-file updates in a bundle) and writes a new version. Both accept `parent_version` for optimistic concurrency control.
-- LC-3 Delete: owner only (or operator with reason). Soft delete with a 30-day grace window; all links and grants stop working immediately. Operators can un-delete a soft-deleted artifact inside its grace window with `POST /api/v1/admin/artifacts/:slug/restore` (audited as `admin.artifact_restored`; `409` once the window has elapsed).
+- LC-3 Delete: owner only (or operator with reason). Soft delete with a grace window of `RETENTION_PURGE_GRACE_DAYS` (default 7, live-configurable); all links and grants stop working immediately. Operators can un-delete a soft-deleted artifact inside its grace window with `POST /api/v1/admin/artifacts/:slug/restore` (audited as `admin.artifact_restored`; `409` once the window has elapsed).
 - LC-4 List scopes: `mine`, `shared`, `public` (if policy allows), `session` (matching calling client's session id), `folder` (Phase 2). Supports full-text search over title and text content, filter by `type`, sort by `updated_at`, and cursor pagination.
 - LC-5 Read and diff: read metadata and content for any version (subject to grants), or request a unified diff between any two versions (`curio_diff`).
 - LC-6 Session association: MCP calls record the client name (`clientInfo.name`) and a stable session id so users can filter by "this session" in both MCP and the web gallery.
@@ -195,7 +195,7 @@ Requirement groups: CM content model, LC lifecycle, ED direct editing and collab
 ### 4.6 Per-artifact storage (Phase 2)
 
 - ST-1 Artifacts may declare `capabilities: ["storage"]` with `storage_mode: "shared"` (one dataset for all grant holders) or `"personal"` (isolated per signed-in user id). The mode is displayed in the Share dialog and create response.
-- ST-2 Key-value store keyed by `(artifact_id, namespace, owner_id?, key) -> JSON`: 64 KB max value, 10,000 keys per namespace, 5 MiB default per namespace (`MAX_STORAGE_BYTES`).
+- ST-2 Key-value store keyed by `(artifact_id, namespace, owner_id?, key) -> JSON`: 256 KiB max value (`MAX_STORAGE_VALUE_BYTES`), 10,000 keys per namespace, 5 MiB default per namespace (`MAX_STORAGE_BYTES`).
 - ST-3 Accessible through `window.curio.storage` (`get`, `set`, `delete`, `list(prefix)`, `clear` for owner) over the `MessageChannel` bridge (and opt-in MCP tools in ST-6). No cross-artifact access is possible from the sandbox because the bridge omits `artifact_id` from the sandbox API.
 - ST-4 Authorization: in `shared` mode, `viewer` reads and `contributor`/`editor`/`owner` writes. In `personal` mode, any signed-in grant holder reads and writes their own namespace (keyed by `user_id`, surviving email alias changes). Anonymous public-link visitors receive no storage access and see a configurable sign-in notice.
 - ST-5 Concurrency: last-write-wins per key with optional optimistic `if_updated_at` precondition. No multi-key transactions.
@@ -240,7 +240,7 @@ Requirement groups: CM content model, LC lifecycle, ED direct editing and collab
   - The `curio-mcp` package ships a portable `SKILL.md` usable in Claude Code, pi, opencode, and Codex.
 - AI-7 Actionable errors: every error names the exact cause (missing scope, stale `parent_version` with diff, patch hunk mismatch with surrounding lines, size cap exceeded, blocked capability).
 - AI-8 OpenAPI parity: the MCP server sits directly on top of the documented REST API (`/api/v1/*`) so scripts, CI pipelines, and custom UIs share the same contract and credentials.
-- AI-9 Elicitation (Phase 2): when a connected MCP client supports elicitation, `HL-2` confirmations are requested inline in the host before falling back to email/web confirmation.
+- AI-9 Elicitation (Phase 2): when a connected MCP client supports elicitation, `HL-2` confirmations are requested inline in the host before falling back to email/web confirmation. The audit row (`confirmation.elicited_approved` / `_denied`) records the host's `clientInfo.name`, session id, and response time so an auto-accepting host is detectable; `ELICITATION_CLIENT_ALLOWLIST` restricts inline approval to named hosts (others queue for the web/email path).
 
 ### 4.9 Sharing and access control
 
@@ -298,7 +298,7 @@ Requirement groups: CM content model, LC lifecycle, ED direct editing and collab
 
 - WEB-1 Gallery: tabs for Owned, Shared with me, Public (if enabled), and This Session; search over title and text; filter by type; sort by updated. Folders, starring, and tags arrive in Phase 2.
 - WEB-2 Artifact viewer: renders the artifact, version selector, live-update indicator, "Copy error for your agent" (on runtime error), "Continue in any agent" handoff button, raw/bundle download, Share dialog, History/Diff link, and Comment rail.
-- WEB-3 Direct editors: Markdown WYSIWYG editor and CSV grid in Phase 1; Marp/Reveal slide editor + present mode and Excalidraw canvas in Phase 2. Read-only viewers see the same layout in read-only mode.
+- WEB-3 Direct editors: Markdown WYSIWYG editor and CSV grid in Phase 1; Markdown slide editor (Marp-compatible syntax) + present mode and Excalidraw canvas in Phase 2. Read-only viewers see the same layout in read-only mode.
 - WEB-4 Share dialog: invite by email with role (`viewer`, `contributor`, `editor`, `co_owner`), list/revoke grants, toggle public link (when policy allows), toggle agent share lock and require-proposals lock, and display declared capabilities + storage mode warnings.
 - WEB-5 New artifact UI: humans can create a Markdown doc, CSV table, or paste/upload HTML/SVG/Mermaid directly without an agent.
 - WEB-6 Settings: manage API tokens (create with label, scopes, optional expiry; value shown once; view last-used; revoke), active sessions, verified email aliases, notification preferences, and capability approvals.
@@ -310,7 +310,7 @@ Requirement groups: CM content model, LC lifecycle, ED direct editing and collab
 - CO-1 Phase 1: artifact-level comment threads (multi-level nested replies, inline author edit, author/owner delete with cascade, resolve, filter resolved, searchable emoji reactions). Contributors and above may comment; viewers read only.
 - CO-2 Phase 2: anchored comments bound to Markdown headings/text ranges, sandboxed HTML/React text selections (via `MessageChannel`), code line numbers, CSV cells, slide numbers, or Excalidraw element ids.
 - CO-3 Anonymous public-link visitors never see or post comments, and enabling a public link disables comments on that artifact while public.
-- CO-4 Agent review loop (Phase 2): agents read comments (`curio_comments_list`) and reply (`curio_comment_add`), attributed as `agent via <user>`. Threads activated via "Send to agent" or `@agent` emit MCP resource update notifications (`notifications/resources/updated`) and enforce a hard server-side cap of 60 agent replies per artifact per hour to prevent runaway loops.
+- CO-4 Agent review loop (Phase 2): agents read comments (`curio_comments_list`) and reply (`curio_comment_add`), attributed as `agent via <user>`. Threads activated via "Send to agent" or `@agent` emit MCP resource update notifications (`notifications/resources/updated`) and enforce a hard server-side cap of 60 agent replies per artifact per agent handle per hour (`AGENT_COMMENT_HOURLY_CAP`) to prevent runaway loops.
 
 ### 4.14 Exports and downloads
 
@@ -323,7 +323,7 @@ Requirement groups: CM content model, LC lifecycle, ED direct editing and collab
 - AD-1 Policy switches (set via env, overridable in operator UI): `POLICY_PUBLIC_LINKS` (default `false`), `POLICY_EMAIL_DOMAINS` (default empty = any), `POLICY_AGENT_SHARE_CONFIRMATION` (`all` | `external` | `off`, default `all`), `POLICY_EDITORS_CAN_INVITE` (default `true`), `CDN_ALLOWLIST` (default empty), capability toggles (`CAP_DOWNLOADS=true`, `CAP_STORAGE=false`, `CAP_AI_COMPLETE=false`, `CAP_CONNECTORS=false`), size and rate caps.
 - AD-2 Tightening a policy reconciles existing state (disables public links, expires disallowed pending invites, disables disallowed capabilities) with audit entries and owner notifications.
 - AD-3 Append-only hash-chained audit log: every row carries `prev_hash = SHA-256(previous_row)`. On Postgres, the application role holds `INSERT` and `SELECT` only on `audit_log`. Logs store metadata only (never artifact bodies, tokens, magic links, storage values, or prompts). Exportable as JSONL with daily chain-head verification.
-- AD-4 Operator tools: ownership transfer, user offboarding (revoke sessions/tokens, transfer or soft-delete artifacts, expire invites), artifact takedown and un-delete (restore inside the purge grace window), and `/healthz` + `/readyz` + optional Prometheus `/metrics`. `/metrics` is served only to loopback socket peers or authenticated operators (session cookie, or a token with the `admin` scope); everyone else receives `404`.
+- AD-4 Operator tools: ownership transfer, user offboarding (revoke sessions/tokens, transfer or soft-delete artifacts, expire invites), artifact takedown and un-delete (restore inside the purge grace window; takedown and offboarding never soft-delete an artifact under `legal_hold` unless the request carries `force_legal_hold: true`, which is written to the audit row), and `/healthz` + `/readyz` + optional Prometheus `/metrics`. `/metrics` is served only to loopback socket peers or authenticated operators (session cookie, or a token with the `admin` scope); everyone else receives `404`.
 
 ### 4.16 Human confirmation of agent actions
 
@@ -613,7 +613,7 @@ Phase 1 exit criteria: local mode runs in under 5 minutes; all four target agent
 
 ### Phase 2: Real-time co-editing, stateful apps, and agent review loops (6 to 8 weeks)
 
-- Real-time co-editing: Yjs WebSocket rooms with presence and periodic snapshots for Markdown docs, Marp/Reveal slide decks (with present mode), and Excalidraw boards.
+- Real-time co-editing: Yjs WebSocket rooms with presence and periodic snapshots for Markdown docs, Markdown slide decks (with present mode), and Excalidraw boards.
 - Stateful storage: `storage` capability (`shared` and `personal` KV namespaces, 5 MiB default cap) over the `MessageChannel` bridge, quotas, signed-in enforcement, fenced `curio_storage_read`, and opt-in `curio_storage_write`.
 - Anchored comments and agent loop: anchored threads, selection-bound pending edit request queue, MCP resource subscriptions (`notifications/resources/updated`), and rate-capped (60/hr) agent auto-reply.
 - Auth and ergonomics: `curio login` (PKCE + device flow) plus human CLI subcommands (`curio list`, `get`, `share`) in `curio-mcp`, remote MCP OAuth 2.1 discovery, MCP elicitation for inline `HL-2` confirmations, `curio_restore`, `curio_fork`, folders/starring/tags, uploaded image assets with re-encoding/scanning, and the no-network export worker (PDF, DOCX, PPTX, XLSX, PNG, bulk zip).

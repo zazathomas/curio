@@ -47,7 +47,8 @@ async function freshDb(): Promise<{ dialect: 'sqlite' | 'postgres'; db: Db }> {
 }
 
 function migrationFiles(dialect: 'sqlite' | 'postgres'): string[] {
-  return readdirSync(path.join(migrationsDir, dialect))
+  // Migration folders are named after the driver prefix (`sqlite/`, `pg/`), not the dialect.
+  return readdirSync(path.join(migrationsDir, dialect === 'postgres' ? 'pg' : 'sqlite'))
     .filter((file) => file.endsWith('.sql'))
     .sort();
 }
@@ -72,7 +73,12 @@ async function indexNames(db: Db): Promise<Set<string>> {
 
 /** Count every statement the adapter executes, standalone or inside a transaction. */
 function queryCounter(db: Db): { count: () => number; reset: () => void } {
-  const spies = [vi.spyOn(db, 'all'), vi.spyOn(db, 'get'), vi.spyOn(db, 'run')];
+  // The Postgres adapter implements `get()` on top of `all()`, so counting both would double
+  // count single-row reads there; SQLite's `get()` is its own statement.
+  const spies =
+    db.dialect === 'postgres'
+      ? [vi.spyOn(db, 'all'), vi.spyOn(db, 'run')]
+      : [vi.spyOn(db, 'all'), vi.spyOn(db, 'get'), vi.spyOn(db, 'run')];
   return {
     count: () => spies.reduce((total, spy) => total + spy.mock.calls.length, 0),
     reset: () => spies.forEach((spy) => spy.mockClear()),

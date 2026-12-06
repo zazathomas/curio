@@ -3,6 +3,8 @@
  * artifact takedown/transfer, and audit search/verification/export.
  */
 
+import { chmod, mkdir } from 'node:fs/promises';
+import path from 'node:path';
 import type { Actor } from '../context.js';
 import type { AuditFilter, Repo } from '../db/repo.js';
 import type { AuditEntry } from '../db/types.js';
@@ -23,6 +25,15 @@ export interface AdminDeps {
   baseUrl: string;
   /** AC-7: group memberships are cleared on deactivation/offboarding. */
   groups?: GroupService | null;
+  /** Directory for SQLite backups written by `backupDatabase` (unset on Postgres). */
+  backupDir?: string | null;
+}
+
+export interface DatabaseBackupView {
+  path: string;
+  bytes: number;
+  duration_ms: number;
+  created_at: number;
 }
 
 /** snake_case aliases of `ChainVerification` returned by `GET /api/v1/admin/audit/verify`. */
@@ -40,7 +51,25 @@ export interface OffboardResult {
   invitesExpired: number;
   artifactsTransferred: number;
   artifactsDeleted: number;
+  /** Artifacts left untouched because they are under legal hold (no `force_legal_hold`). */
+  artifactsHeld: number;
   ownedArtifactSlugs: string[];
+  heldArtifactSlugs: string[];
+}
+
+export interface LegalHoldOverride {
+  /** Proceed against artifacts under legal hold; the override is written to the audit row. */
+  forceLegalHold?: boolean;
+}
+
+function legalHoldRefusal(artifact: { slug: string; title: string; legalHoldReason: string | null }): ServiceError {
+  return new ServiceError(
+    409,
+    'legal_hold',
+    `"${artifact.title}" is under legal hold (${artifact.legalHoldReason ?? 'no reason recorded'}), so it cannot be taken down. ` +
+      'Release the hold first, or pass force_legal_hold: true to override (the override is audited).',
+    { slug: artifact.slug, legal_hold_reason: artifact.legalHoldReason },
+  );
 }
 
 export class AdminService {
@@ -136,8 +165,12 @@ export class AdminService {
     return { sessions, tokens, invites, groups: memberships.groups, revoked_streams: memberships.revoked_streams };
   }
 
-  /** Offboard a user: revoke sessions/tokens, expire invites, transfer or delete artifacts (AD-4). */
-  async offboard(actor: Actor, userId: string, transferTo?: string): Promise<OffboardResult> {
+  /**
+   * Offboard a user: revoke sessions/tokens, expire invites, transfer or delete artifacts (AD-4).
+   * Artifacts under legal hold are transferred like any other but are never deleted unless
+   * `forceLegalHold` is set, in which case the audit row records the override.
+   */
+  async offboard(actor: Actor, userId: string, transferTo?: string, override: LegalHoldOverride = {}): Promise<OffboardResult> {
     this.requireOperator(actor);
     if (actor.userId && actor.userId === userId) {
       throw new ServiceError(
@@ -166,10 +199,25 @@ export class AdminService {
 
     let artifactsTransferred = 0;
     let artifactsDeleted = 0;
+    const heldArtifactSlugs: string[] = [];
     for (const artifact of artifacts) {
       if (transferTo) {
         await this.deps.repo.transferArtifact(artifact.id, transferTo, now);
         artifactsTransferred += 1;
+      } else if (artifact.legalHold && !override.forceLegalHold) {
+        // AGENTS.md §2.7: nothing under legal hold is deleted without an explicit, audited override.
+        heldArtifactSlugs.push(artifact.slug);
+        await recordAudit(this.deps.repo, {
+          ts: now,
+          actorType: 'human',
+          actorId: actor.userId,
+          action: 'admin.artifact_delete_refused',
+          artifactId: artifact.id,
+          targetEmail: user.email,
+          ip: actor.ip,
+          details: { reason: 'offboarding', legal_hold: true, legal_hold_reason: artifact.legalHoldReason },
+        });
+        continue;
       } else {
         await this.deps.repo.softDeleteArtifact(artifact.id, now, now + graceDays * 24 * 3600 * 1000);
         this.deps.broker.revokeArtifact(artifact.id);
@@ -183,7 +231,11 @@ export class AdminService {
         artifactId: artifact.id,
         targetEmail: user.email,
         ip: actor.ip,
-        details: { reason: 'offboarding', to: transferTo ?? null },
+        details: {
+          reason: 'offboarding',
+          to: transferTo ?? null,
+          ...(artifact.legalHold && !transferTo ? { legal_hold_override: true, legal_hold_reason: artifact.legalHoldReason } : {}),
+        },
       });
     }
 
@@ -201,6 +253,8 @@ export class AdminService {
         invites_expired: invitesExpired,
         artifacts_transferred: artifactsTransferred,
         artifacts_deleted: artifactsDeleted,
+        artifacts_held: heldArtifactSlugs.length,
+        ...(override.forceLegalHold ? { legal_hold_override: true } : {}),
       },
     });
 
@@ -211,17 +265,25 @@ export class AdminService {
       invitesExpired,
       artifactsTransferred,
       artifactsDeleted,
+      artifactsHeld: heldArtifactSlugs.length,
       ownedArtifactSlugs: artifacts.map((artifact) => artifact.slug),
+      heldArtifactSlugs,
     };
   }
 
-  /** Operator takedown: soft delete with a recorded reason (AD-4). */
-  async takedown(actor: Actor, slug: string, reason: string): Promise<{ slug: string }> {
+  /**
+   * Operator takedown: soft delete with a recorded reason (AD-4), using the live purge grace.
+   * Refuses artifacts under legal hold with `409 legal_hold` unless `forceLegalHold` is set.
+   */
+  async takedown(actor: Actor, slug: string, reason: string, override: LegalHoldOverride = {}): Promise<{ slug: string }> {
     this.requireOperator(actor);
     const artifact = await this.deps.repo.findArtifactBySlug(slug);
     if (!artifact) throw notFound();
+    if (artifact.legalHold && !override.forceLegalHold) throw legalHoldRefusal(artifact);
     const now = Date.now();
-    await this.deps.repo.softDeleteArtifact(artifact.id, now, now + 30 * 24 * 3600 * 1000);
+    const policy = await this.deps.policy.get();
+    const graceDays = Math.max(1, policy.RETENTION_PURGE_GRACE_DAYS);
+    await this.deps.repo.softDeleteArtifact(artifact.id, now, now + graceDays * 24 * 3600 * 1000);
     this.deps.broker.revokeArtifact(artifact.id);
     await recordAudit(this.deps.repo, {
       ts: now,
@@ -231,7 +293,12 @@ export class AdminService {
       artifactId: artifact.id,
       ip: actor.ip,
       userAgent: actor.userAgent,
-      details: { slug, reason: reason.slice(0, 500) },
+      details: {
+        slug,
+        reason: reason.slice(0, 500),
+        purge_grace_days: graceDays,
+        ...(artifact.legalHold ? { legal_hold_override: true, legal_hold_reason: artifact.legalHoldReason } : {}),
+      },
     });
     return { slug };
   }
@@ -339,6 +406,49 @@ export class AdminService {
       expected_prev_hash: verification.expectedPrevHash,
       actual_prev_hash: verification.actualPrevHash,
     };
+  }
+
+  /**
+   * Operator-triggered consistent online copy of the SQLite database into `backupDir`
+   * (`curio-<ISO timestamp>.db`, server-generated so callers never choose a path). Audited.
+   */
+  async backupDatabase(actor: Actor): Promise<DatabaseBackupView> {
+    this.requireOperator(actor);
+    if (this.deps.repo.dialect !== 'sqlite') {
+      throw new ServiceError(
+        400,
+        'unsupported_dialect',
+        'Built-in backups cover SQLite only. Use pg_dump or your provider\'s point-in-time recovery for Postgres.',
+      );
+    }
+    const dir = this.deps.backupDir?.trim();
+    if (!dir) {
+      throw new ServiceError(400, 'backup_dir_unset', 'Set BACKUP_DIR to enable database backups.');
+    }
+    const now = Date.now();
+    const fileName = `curio-${new Date(now).toISOString().replace(/[:.]/g, '-')}.db`;
+    const dest = path.join(dir, fileName);
+    await mkdir(dir, { recursive: true, mode: 0o700 });
+    const result = await this.deps.repo.backupDatabase(dest);
+    await chmod(dest, 0o600).catch(() => undefined);
+    await recordAudit(this.deps.repo, {
+      ts: now,
+      actorType: actor.via === 'agent' ? 'agent' : 'human',
+      actorId: actor.userId,
+      action: 'admin.database_backup',
+      ip: actor.ip,
+      userAgent: actor.userAgent,
+      details: { file: fileName, bytes: result.bytes, duration_ms: result.durationMs, client: actor.clientName },
+    });
+    this.deps.logger.info('database_backup_written', { file: fileName, bytes: result.bytes, duration_ms: result.durationMs });
+    return { path: result.path, bytes: result.bytes, duration_ms: result.durationMs, created_at: now };
+  }
+
+  /** Operator view of the database's structural health plus a fresh `quick_check` on SQLite. */
+  async databaseHealth(actor: Actor): Promise<{ dialect: string; ok: boolean; reason: string | null; detail: string | null }> {
+    this.requireOperator(actor);
+    const health = await this.deps.repo.integrityCheck();
+    return { dialect: this.deps.repo.dialect, ok: health.ok, reason: health.reason ?? null, detail: health.detail ?? null };
   }
 
   async exportAudit(actor: Actor, filter: AuditFilter): Promise<{ jsonl: string; chain_head: string; rows: number }> {

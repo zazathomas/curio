@@ -1,6 +1,6 @@
 /**
- * Scoped agent credentials (AI-3) and the tool→scope map covering the 23 tools
- * (12 Phase 1 + 7 Phase 2 + 4 Phase 4).
+ * Scoped agent credentials (AI-3) and the tool→scope map covering all 24 tools
+ * (12 Phase 1 + 7 Phase 2 + 4 Phase 4 + 1 governance).
  */
 
 export const SCOPE = {
@@ -79,7 +79,12 @@ export const PHASE4_TOOLS = [
 
 export type Phase4Tool = (typeof PHASE4_TOOLS)[number];
 
-export const ALL_TOOLS = [...PHASE1_TOOLS, ...PHASE2_TOOLS, ...PHASE4_TOOLS] as const;
+/** Owner-only governance switches (fork lock, proposal lock, share lock) on one artifact. */
+export const GOVERNANCE_TOOLS = ['curio_set_governance'] as const;
+
+export type GovernanceTool = (typeof GOVERNANCE_TOOLS)[number];
+
+export const ALL_TOOLS = [...PHASE1_TOOLS, ...PHASE2_TOOLS, ...PHASE4_TOOLS, ...GOVERNANCE_TOOLS] as const;
 export type CurioTool = (typeof ALL_TOOLS)[number];
 
 /** Required scope per MCP tool (AI-3, PRD 5.1). */
@@ -107,6 +112,7 @@ export const TOOL_SCOPES: Record<CurioTool, Scope> = {
   curio_proposals_list: SCOPE.READ,
   curio_proposal_merge: SCOPE.WRITE,
   curio_proposal_reject: SCOPE.WRITE,
+  curio_set_governance: SCOPE.SHARE,
 };
 
 /** MCP annotation hints per tool (AI-4). */
@@ -144,6 +150,8 @@ export const TOOL_ANNOTATIONS: Record<CurioTool, ToolAnnotations> = {
   // rejecting closes a proposal for good (it can never be reopened).
   curio_proposal_merge: { destructiveHint: true, openWorldHint: false },
   curio_proposal_reject: { destructiveHint: true, openWorldHint: false },
+  // Toggling a lock changes who may edit, fork or share; treated as destructive.
+  curio_set_governance: { destructiveHint: true, openWorldHint: false },
 };
 
 export function isScope(value: unknown): value is Scope {

@@ -85,6 +85,12 @@ docker run -d --name curio --restart unless-stopped \
 
 ---
 
+## 2.1 Request limits & compression
+
+Every JSON/form route is body-limited before anything is parsed (`413 payload_too_large` with the limit and the observed `Content-Length`; chunked uploads are cut off at the limit): artifact create/update/patch/fork/proposal bodies get `MAX_CONTENT_BYTES` + 2 MiB, asset uploads `MAX_ASSET_BYTES` + 1 MiB, storage writes `MAX_STORAGE_VALUE_BYTES` + 256 KiB, and everything else under `/api`, `/auth`, `/oauth`, `/scim` and `/admin` 1 MiB. `/mcp` has its own 12 MiB JSON-RPC cap. Set the same or larger limits at the proxy (`client_max_body_size` in nginx) so the proxy's error does not mask Curio's.
+
+Responses over 1 KiB with a compressible content type (JSON, HTML, JS, CSS, SVG, NDJSON) are gzip/deflate compressed when the client sends `Accept-Encoding`; event streams and `Cache-Control: no-transform` responses never are. If your proxy already compresses, leave it on — Curio's `Content-Encoding` header makes the proxy skip double compression.
+
 ## 3. Reverse Proxy & `RENDER_ORIGIN` Requirements
 
 Terminate TLS in Caddy, Traefik, Nginx, or Envoy Gateway for **two distinct hostnames** pointing at port `3000`:
@@ -130,6 +136,25 @@ curl -sf http://127.0.0.1:3000/readyz
 Useful commands:
 - **Logs**: `docker compose -f docker-compose.sqlite.yml logs -f app export-worker`
 - **Upgrade**: `docker compose -f docker-compose.sqlite.yml pull && docker compose -f docker-compose.sqlite.yml up -d`
+
+### 4.1 SQLite durability
+
+SQLite runs in WAL mode with a 5 s busy timeout. The server also:
+
+- Folds the WAL back into the main file (`wal_checkpoint(TRUNCATE)`) on graceful shutdown, so a stopped container leaves one self-contained `curio.db` on the volume. Always stop the stack with `docker compose down` (or `SIGTERM`), not `kill -9`, before copying or swapping the file.
+- Runs `PRAGMA quick_check` at startup and refuses to start on a structurally damaged file, printing the repair steps. `SQLITE_STARTUP_CHECK=false` bypasses this for emergencies.
+- Remembers any `SQLITE_CORRUPT` error from a live query and reports `{"checks":{"database":"corrupt"}}` with `503` on `/readyz` from then on, so an orchestrator pulls the instance instead of serving errors on the affected tables. `GET /api/v1/admin/db/health` (operator) runs a fresh `quick_check` on demand.
+
+**Keep the database on a Docker named volume, not a bind mount.** Bind mounts through Docker Desktop's file sharing on macOS and Windows do not implement the POSIX locking and `fsync` guarantees SQLite's WAL relies on; a restart while a write is in flight can leave a torn page. `docker-compose.sqlite.yml` uses a named volume for this reason. If you must bind-mount (for example a Linux host path), keep it on a local filesystem, never NFS/SMB.
+
+**Backups.** `POST /api/v1/admin/db/backup` (operator session or `admin`-scoped token) writes a consistent online copy with SQLite's backup API into `BACKUP_DIR` (default `<SQLITE_PATH dir>/backups`) as `curio-<timestamp>.db`, `0600`, while the server keeps serving; the response carries the path and size, and an `admin.database_backup` audit row is written. Copy that file off the host; it is a normal SQLite database you can open directly. Assets live outside the database (`ASSETS_DIR` or S3) and need their own copy.
+
+```bash
+curl -sf -X POST -H "Authorization: Bearer $ADMIN_TOKEN" http://127.0.0.1:3000/api/v1/admin/db/backup
+# {"path":"/data/backups/curio-2026-12-06T10-11-12-345Z.db","bytes":29138944,"duration_ms":212,"created_at":...}
+```
+
+**Repairing a damaged file** (what the startup error tells you to do): stop every writer, keep a copy of the original, rebuild with `sqlite3 curio.db ".recover" | sqlite3 curio.recovered.db`, compare per-table row counts between the two, inspect any `lost_and_found*` tables (rows from pages no live table references, typically already-deleted data), then swap the rebuilt file in and delete stale `-wal`/`-shm` files before starting.
 
 ---
 

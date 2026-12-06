@@ -857,6 +857,7 @@ describe('agent_runs hardening (POST /api/v1/agents/run and /progress)', () => {
       status: 'error',
       duration_ms: 42_000,
       step_count: 7,
+      request_id: expect.any(String),
     });
     expect(audits[0]?.details).toMatchObject({ status: 'done', duration_ms: 5_000, step_count: 2 });
     // AC-8: the failure reason is persisted on the run row for humans, never in the audit log.

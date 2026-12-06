@@ -429,6 +429,16 @@ describe('SPA sign-in fallback (UI-2)', () => {
     expect(valid.text).toContain('<form method="POST" action="/auth/verify">');
     expect(valid.text).not.toContain(SHELL_MARKER);
 
+    // O-09: the app CSP allows the auto-submit by hash only; no 'unsafe-inline' in script-src.
+    const { createHash } = await import('node:crypto');
+    const csp = valid.headers.get('content-security-policy') ?? '';
+    const scriptSrc = csp.split(';').map((d) => d.trim()).find((d) => d.startsWith('script-src')) ?? '';
+    expect(scriptSrc).not.toContain("'unsafe-inline'");
+    const inline = /<script>([\s\S]*?)<\/script>/.exec(valid.text)?.[1] ?? '';
+    expect(inline.length).toBeGreaterThan(0);
+    const hash = `'sha256-${createHash('sha256').update(inline, 'utf8').digest('base64')}'`;
+    expect(scriptSrc).toBe(`script-src 'self' ${hash}`);
+
     // The invalid-link page links to /auth/signin, which must now load the SPA.
     const invalid = await jsonRequest(harness.app, '/auth/verify?token=bogus');
     expect(invalid.status).toBe(400);

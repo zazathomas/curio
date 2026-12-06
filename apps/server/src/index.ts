@@ -13,6 +13,8 @@ import { loadConfig, type AppConfig } from './config.js';
 import { createDatabase, runMigrations, type Db } from './db/index.js';
 import { Repo } from './db/repo.js';
 import { createLogger, type Logger } from './logger.js';
+import { REQUEST_ID_HEADER, resolveRequestId, runWithRequestContext } from './requestContext.js';
+import { requestBodyLimits, responseCompression } from './middleware/limits.js';
 import { hostGuard, buildAppCsp } from './middleware/security.js';
 import { ANONYMOUS as ANONYMOUS_ACTOR, type AppEnv } from './context.js';
 import { healthRoutes, Metrics, ReadinessGate } from './routes/health.js';
@@ -53,6 +55,7 @@ import { BacklinkService } from './services/backlinks.js';
 import { RefreshService } from './services/refresh.js';
 import { RetentionService } from './services/retention.js';
 import { AgentRegistry } from './services/agentRegistry.js';
+import { AgentInboxService } from './services/agentInbox.js';
 import { createAssetStore } from './services/assetStore.js';
 import { scimRoutes } from './routes/scim.js';
 import { loadIdentityPlugin } from './auth/plugins/loader.js';
@@ -209,6 +212,21 @@ export async function createApp(options: CreateAppOptions): Promise<CurioApp> {
   } else {
     await runMigrations(db);
   }
+  if (db.dialect === 'sqlite' && config.SQLITE_STARTUP_CHECK) {
+    // A structurally damaged file would otherwise serve 500s on the affected tables while
+    // /readyz keeps saying ok. Fail fast with the repair path instead.
+    const checkStartedAt = Date.now();
+    const integrity = await db.integrityCheck();
+    if (!integrity.ok) {
+      await db.close().catch(() => undefined);
+      throw new Error(
+        `SQLite database failed PRAGMA quick_check (${integrity.detail ?? integrity.reason}). ` +
+          'Stop all writers, keep a copy of the file, then rebuild it with `sqlite3 <db> ".recover" | sqlite3 <new.db>` ' +
+          'and compare row counts before swapping it in. Set SQLITE_STARTUP_CHECK=false to bypass this check.',
+      );
+    }
+    logger.info('sqlite_quick_check_ok', { duration_ms: Date.now() - checkStartedAt });
+  }
   const repo = new Repo(db, db.dialect, db);
   // AUTH-6: built-in or external ESM identity plugin (validated at startup).
   const identityPlugin = await loadIdentityPlugin(config, logger);
@@ -237,6 +255,7 @@ export async function createApp(options: CreateAppOptions): Promise<CurioApp> {
     // CM-8: publish-time secret scanning (block by default).
     secretScan: { mode: config.SECRET_SCAN_MODE },
   });
+  const agentInbox = new AgentInboxService({ repo, artifacts });
   const sharing = new SharingService({
     repo,
     policy,
@@ -303,6 +322,7 @@ export async function createApp(options: CreateAppOptions): Promise<CurioApp> {
     limiter,
     logger,
     baseUrl: config.baseUrl,
+    elicitationClientAllowlist: config.elicitationClientAllowlist,
   });
   const tokens = new TokenService({ repo, email, logger });
   const folders = new FolderService({ repo, policy, logger, broker });
@@ -317,6 +337,9 @@ export async function createApp(options: CreateAppOptions): Promise<CurioApp> {
     logger,
     baseUrl: config.baseUrl,
     groups,
+    backupDir:
+      config.BACKUP_DIR ??
+      (config.SQLITE_PATH && config.SQLITE_PATH !== ':memory:' ? path.join(path.dirname(config.SQLITE_PATH), 'backups') : null),
   });
   const aiComplete = new AiCompleteService({ repo, policy, config, logger });
   const connectors = new ConnectorService({ repo, policy, config, logger });
@@ -357,6 +380,11 @@ export async function createApp(options: CreateAppOptions): Promise<CurioApp> {
     });
     void retention.sweepExpiredArtifacts().catch((error: unknown) => {
       logger.warn('artifact_expiry_sweep_failed', { message: (error as Error).message });
+    });
+    // HL-2: pending actions past their 24 h TTL are marked expired so they stop appearing as
+    // approvable (approval re-checks expiry anyway; this keeps the operator view honest).
+    void confirmations.expireStale().catch((error: unknown) => {
+      logger.warn('pending_action_expiry_sweep_failed', { message: (error as Error).message });
     });
   }, config.JIT_GRANT_SWEEP_INTERVAL_MS);
   jitSweep.unref?.();
@@ -587,7 +615,17 @@ export async function createApp(options: CreateAppOptions): Promise<CurioApp> {
   };
 
   const app = new Hono<AppEnv>();
+  // Request id first so every later middleware, service, log line and audit row sees it.
+  app.use('*', async (c, next) => {
+    const requestId = resolveRequestId(c.req.header(REQUEST_ID_HEADER));
+    c.set('requestId', requestId);
+    await runWithRequestContext({ requestId }, () => next());
+    c.header('X-Request-Id', requestId);
+  });
   app.use('*', hostGuard(config));
+  // O-06/O-07: bounded request bodies on every JSON/form route, compressed responses.
+  app.use('*', requestBodyLimits(() => policy.get()));
+  app.use('*', responseCompression());
 
   /**
    * Origin isolation (RD-2): RENDER_ORIGIN may only reach render and vendor routes.
@@ -674,6 +712,7 @@ export async function createApp(options: CreateAppOptions): Promise<CurioApp> {
     limiter,
     logger,
     agents,
+    agentInbox,
     broker,
     aiComplete,
     connectors,
@@ -768,7 +807,8 @@ export async function createApp(options: CreateAppOptions): Promise<CurioApp> {
       return c.json({ error: err.code, message: err.message, ...(err.details ?? {}) }, err.status as 400);
     }
     logger.error('unhandled_error', { message: err.message, path: c.req.path });
-    return c.json({ error: 'internal_error' }, 500);
+    // The id lets a user quote something an operator can grep for without exposing the stack.
+    return c.json({ error: 'internal_error', request_id: c.get('requestId') }, 500);
   });
 
   if (db.dialect === 'postgres' && config.databaseUrl) {

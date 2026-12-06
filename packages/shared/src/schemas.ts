@@ -919,11 +919,17 @@ export const offboardSchema = z
   .object({
     transfer_to: z.string().uuid().optional(),
     reason: z.string().trim().max(500).optional(),
+    /** Delete artifacts under legal hold too (audited as an override). Without it, held artifacts are left in place. */
+    force_legal_hold: z.boolean().optional(),
   })
   .strict();
 
 export const takedownSchema = z
-  .object({ reason: z.string().trim().min(1).max(500) })
+  .object({
+    reason: z.string().trim().min(1).max(500),
+    /** Take down even if the artifact is under legal hold (audited as an override). */
+    force_legal_hold: z.boolean().optional(),
+  })
   .strict();
 
 export const transferSchema = z.object({ to_user_id: z.string().uuid() }).strict();

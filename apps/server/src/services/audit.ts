@@ -9,6 +9,7 @@
 import { createHash } from 'node:crypto';
 import type { Repo, AuditFilter } from '../db/repo.js';
 import type { AuditEntry, AuditInput } from '../db/types.js';
+import { getRequestId } from '../requestContext.js';
 
 export const GENESIS_HASH = '0'.repeat(64);
 
@@ -51,10 +52,16 @@ export interface AuditContext {
 
 /** Append one audit entry inside a serialized transaction. */
 export async function recordAudit(repo: Repo, input: AuditInput): Promise<number> {
+  // Stamp the HTTP request id into details so an audit row can be matched to its log lines.
+  const requestId = getRequestId();
+  const details =
+    requestId && (input.details === undefined || input.details === null || !('request_id' in input.details))
+      ? { ...(input.details ?? {}), request_id: requestId }
+      : input.details;
   return repo.transaction(async (tx) => {
     await tx.acquireChainLock(tx);
     const head = await tx.latestAudit();
-    return tx.insertAuditRaw({ ...input, prevHash: nextPrevHash(head) });
+    return tx.insertAuditRaw({ ...input, details, prevHash: nextPrevHash(head) });
   });
 }
 

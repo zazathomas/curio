@@ -327,6 +327,154 @@ describe('user-scoped SSE agent inbox & named @handle sent_to_agent', () => {
     }
   });
 
+  it('GET /api/v1/agents/inbox replays the same events as the SSE catch-up in one request, with the server clock', async () => {
+    harness = await createHarness();
+    const alice = await signIn(harness, 'alice-inbox@example.com');
+    const artifact = await createArtifact(harness, alice, { title: 'Inbox Doc', content: '# Hello\n\nWorld\n' });
+    const token = await mintToken(harness, alice.userId, ['curio:read', 'curio:comment']);
+    const beforeTs = Date.now() - 1_000;
+
+    const c1 = await webRequest(harness, alice, `/api/v1/artifacts/${artifact.slug}/comments`, {
+      method: 'POST',
+      body: { body: '@agent summarize this' },
+    });
+    expect(c1.status).toBe(201);
+    const commentId = (c1.body as { comment: { id: string } }).comment.id;
+    const agentReply = await agentRequest(harness, token, `/api/v1/artifacts/${artifact.slug}/comments`, {
+      method: 'POST',
+      body: { body: '[@pi] done', parent_id: commentId },
+    });
+    expect(agentReply.status).toBe(201);
+    const editReq = await webRequest(harness, alice, `/api/v1/artifacts/${artifact.slug}/pending-edits`, {
+      method: 'POST',
+      body: { anchor: { kind: 'markdown_range', quote: 'World' }, excerpt: 'World', instruction: 'Rename' },
+    });
+    expect(editReq.status).toBe(201);
+
+    const res = await jsonRequest(harness.app, `/api/v1/agents/inbox?since=${beforeTs}`, {
+      headers: { authorization: `Bearer ${token}` },
+    });
+    expect(res.status).toBe(200);
+    const body = res.body as { events: UserInboxEvent[]; truncated: boolean; now: number };
+    expect(body.truncated).toBe(false);
+    expect(typeof body.now).toBe('number');
+    expect(body.events.map((e) => e.kind)).toEqual(['comment_created', 'pending_edit_created']);
+    expect(body.events[0]).toMatchObject({ comment_id: commentId, artifact_slug: artifact.slug, author_via: 'web' });
+    // Agent-authored comments never replay.
+    expect(body.events.some((e) => e.comment_id === (agentReply.body as { comment: { id: string } }).comment.id)).toBe(false);
+
+    // A cursor at "now" returns nothing; bad cursors are rejected; auth is required.
+    const empty = await jsonRequest(harness.app, `/api/v1/agents/inbox?since=${Date.now() + 60_000}`, {
+      headers: { authorization: `Bearer ${token}` },
+    });
+    expect((empty.body as { events: unknown[] }).events).toEqual([]);
+    const bad = await jsonRequest(harness.app, '/api/v1/agents/inbox?since=-5', {
+      headers: { authorization: `Bearer ${token}` },
+    });
+    expect(bad.status).toBe(400);
+    const anon = await jsonRequest(harness.app, '/api/v1/agents/inbox');
+    expect(anon.status).toBe(401);
+  });
+
+  it('fans comment_created out to a shared collaborator whose registered agent is @mentioned, never to outsiders', async () => {
+    harness = await createHarness();
+    const owner = await signIn(harness, 'owner-fanout@example.com');
+    const collaborator = await signIn(harness, 'collab-fanout@example.com');
+    const outsider = await signIn(harness, 'outsider-fanout@example.com');
+    const artifact = await createArtifact(harness, owner, { title: 'Fanout Doc', content: '# Doc\n' });
+    // An accepted (active) grant; invitations stay pending until the magic link is redeemed.
+    await harness.repo.upsertGrant({
+      id: crypto.randomUUID(),
+      artifactId: artifact.id,
+      folderId: null,
+      principalKind: 'email',
+      principal: collaborator.email,
+      role: 'editor',
+      status: 'active',
+      invitedBy: owner.userId,
+      invitedAt: Date.now(),
+      acceptedAt: Date.now(),
+      expiresAt: null,
+    });
+
+    // Both the collaborator and an outsider register an agent called @reviewer.
+    for (const [session, label] of [
+      [collaborator, 'collab'],
+      [outsider, 'outsider'],
+    ] as const) {
+      const token = await mintToken(harness, session.userId, ['curio:read', 'curio:comment'], label);
+      const hb = await jsonRequest(harness.app, '/api/v1/agents/heartbeat', {
+        method: 'POST',
+        headers: { authorization: `Bearer ${token}` },
+        body: JSON.stringify({ name: 'reviewer', runner: 'pi', catch_all: false, instance_id: `inst-${label}` }),
+      });
+      expect(hb.status).toBe(200);
+    }
+
+    const received = new Map<string, UserInboxEvent[]>();
+    const subs = [owner, collaborator, outsider].map((session) =>
+      harness!.curio.deps.broker.subscribeUser(session.userId, (ev) => {
+        const bucket = received.get(session.userId) ?? [];
+        bucket.push(ev);
+        received.set(session.userId, bucket);
+      }),
+    );
+    try {
+      const res = await webRequest(harness, owner, `/api/v1/artifacts/${artifact.slug}/comments`, {
+        method: 'POST',
+        body: { body: '@reviewer please take a look' },
+      });
+      expect(res.status).toBe(201);
+      expect((res.body as { comment: { sent_to_agent: boolean } }).comment.sent_to_agent).toBe(true);
+      expect(received.get(owner.userId)?.map((e) => e.kind)).toEqual(['comment_created']);
+      expect(received.get(collaborator.userId)?.map((e) => e.kind)).toEqual(['comment_created']);
+      expect(received.get(outsider.userId)).toBeUndefined();
+    } finally {
+      for (const sub of subs) sub.unsubscribe();
+    }
+  });
+
+  it('treats an agent comment that @mentions another registered handle as a hand-off (sent_to_agent), never a self-mention', async () => {
+    harness = await createHarness();
+    const alice = await signIn(harness, 'alice-handoff@example.com');
+    const artifact = await createArtifact(harness, alice, { title: 'Handoff Doc', content: '# Doc\n' });
+    const token = await mintToken(harness, alice.userId, ['curio:read', 'curio:comment'], 'programmer');
+    for (const [name, inst] of [
+      ['programmer', 'p1'],
+      ['qa', 'q1'],
+    ] as const) {
+      const hb = await jsonRequest(harness.app, '/api/v1/agents/heartbeat', {
+        method: 'POST',
+        headers: { authorization: `Bearer ${token}` },
+        body: JSON.stringify({ name, runner: 'pi', instance_id: inst }),
+      });
+      expect(hb.status).toBe(200);
+    }
+    const inbox: UserInboxEvent[] = [];
+    const sub = harness.curio.deps.broker.subscribeUser(alice.userId, (ev) => inbox.push(ev));
+    try {
+      const post = (body: string) =>
+        jsonRequest(harness!.app, `/api/v1/artifacts/${artifact.slug}/comments`, {
+          method: 'POST',
+          headers: { authorization: `Bearer ${token}`, 'x-curio-client': 'programmer' },
+          body: JSON.stringify({ body }),
+        });
+      const handoff = await post('[@programmer] Implemented. @qa please review.');
+      expect(handoff.status).toBe(201);
+      expect((handoff.body as { comment: { sent_to_agent: boolean; agent_name: string } }).comment).toMatchObject({
+        sent_to_agent: true,
+        agent_name: 'programmer',
+      });
+      const selfOnly = await post('[@programmer] Note to self: @programmer remember this.');
+      expect((selfOnly.body as { comment: { sent_to_agent: boolean } }).comment.sent_to_agent).toBe(false);
+      const generic = await post('[@programmer] @agent anyone?');
+      expect((generic.body as { comment: { sent_to_agent: boolean } }).comment.sent_to_agent).toBe(false);
+      expect(inbox.filter((e) => e.kind === 'comment_created').map((e) => e.sent_to_agent)).toEqual([true, false, false]);
+    } finally {
+      sub.unsubscribe();
+    }
+  });
+
   it('fans out publishUser events across Broker instances via BrokerBus kind=user_event', async () => {
     const listeners = new Set<(payload: string) => void>();
     const makeBus = (): BrokerBus => {

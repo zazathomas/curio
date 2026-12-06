@@ -19,7 +19,7 @@ Curio exposes two unauthenticated probe endpoints on `BASE_URL` (never on `RENDE
 | Endpoint | Purpose | Healthy response | Unhealthy response |
 |---|---|---|---|
 | `GET /healthz` | Process liveness | `200` `{"status":"ok","uptime_seconds":...}` | Process unreachable |
-| `GET /readyz` | Database connectivity | `200` `{"status":"ok","checks":{"database":"ok","dialect":"postgres"}}` | `503` `{"status":"unavailable","checks":{"database":"fail"}}` |
+| `GET /readyz` | Database connectivity and structural health | `200` `{"status":"ok","checks":{"database":"ok","dialect":"postgres"}}` | `503` `{"status":"unavailable","checks":{"database":"fail"}}` (unreachable), `{"database":"corrupt"}` (SQLite reported `SQLITE_CORRUPT` or failed `quick_check`), or `{"status":"draining"}` during shutdown |
 
 - **Docker / Compose**: The container image includes `docker/healthcheck.mjs` polling `/healthz` every 30 s.
 - **Kubernetes (`charts/curio`)**: `livenessProbe` targets `/healthz` and `readinessProbe` targets `/readyz` by default.
@@ -113,8 +113,9 @@ Curio writes one JSON object per line to `stdout` (`debug`, `info`) and `stderr`
 {"ts":"2026-12-02T06:38:31.243Z","level":"info","msg":"server_started","url":"https://curio.example.com","port":3000,"host":"0.0.0.0","render_origin":"https://render.curio.example.com","dialect":"postgres","auth_mode":"oidc"}
 ```
 
+- **Request ids**: every HTTP request gets a correlation id — the incoming `X-Request-Id` when it is 1–128 characters of `[A-Za-z0-9._:-]`, otherwise a generated UUID. It is echoed as the `X-Request-Id` response header, added as `request_id` to every log line written while handling the request, stamped into `details.request_id` of every audit row the request writes, and returned in the body of `500 internal_error` responses so a user can quote it. Rows written outside a request (sweeps, schedulers) carry none.
 - **Log level**: Set `LOG_LEVEL=debug|info|warn|error|silent` (default `info`).
-- **Built-in redaction (`apps/server/src/logger.ts`)**: Keys such as `token`, `curio_token`, `authorization`, `cookie`, `set-cookie`, `password`, `secret`, `session_secret`, `content`, `body`, `files`, `prompt`, `token_hash`, `magic_link`, and `url_token` are recursively replaced with `[redacted]`. Values deeper than 4 levels or strings longer than 500 chars are truncated.
+- **Built-in redaction (`apps/server/src/logger.ts`)**: Field keys are matched by normalized name (lower-cased, `_`/`-` removed) against a fixed list and replaced with `[redacted]`, recursively, in log fields *and* in `logger.child()` bindings: credentials (`token`, `curio_token`, `authorization`, `proxy_authorization`, `bearer`, `bearer_token`, `access_token`, `refresh_token`, `id_token`, `api_key`, `x_api_key`, `private_key`, `hmac`, `signature`), OAuth/PKCE/confirmation material (`client_secret`, `code_verifier`, `code`), sessions (`cookie`, `set_cookie`, `session_secret`, `session_cookie`, `curio_session`, `password`, `secret`), user content (`content`, `body`, `files`, `prompt`), and magic-link material (`token_hash`, `magic_link`, `magic_link_token`, `url_token`). Matching is exact, so `token_id`, `token_name`, and `next_token` stay visible. Values deeper than 4 levels are replaced with `[truncated]`, arrays are cut to 20 items, and strings longer than 500 chars are truncated.
 - **Collection**:
   - Docker Compose: `docker compose logs -f app export-worker` (or ship container stdout via Fluent Bit / Vector / Promtail).
   - Kubernetes: standard container stdout/stderr log collectors parse JSON lines directly without multiline rules.

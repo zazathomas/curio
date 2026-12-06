@@ -91,6 +91,13 @@ const envSchema = z.object({
    */
   DATABASE_MIGRATE_URL: optionalNonEmptyString,
   SQLITE_PATH: optionalNonEmptyString,
+  /**
+   * Directory for operator-triggered SQLite backups (`POST /api/v1/admin/db/backup`).
+   * Defaults to `<SQLITE_PATH dir>/backups`. Ignored on Postgres (use pg_dump / PITR).
+   */
+  BACKUP_DIR: optionalNonEmptyString,
+  /** Run `PRAGMA quick_check` on SQLite at startup and refuse to serve a corrupt file (default on). */
+  SQLITE_STARTUP_CHECK: boolFromEnv(true),
   SESSION_SECRET: z.string().optional(),
   AUTH_MODE: authModeSchema.default('magic_link'),
   // Phase 3 auth plugins (AUTH-6): built-in adapters or a path to an ESM module.
@@ -109,6 +116,12 @@ const envSchema = z.object({
   GATEWAY_USER_EMAIL_HEADER: nonEmptyOrDefault('x-forwarded-email'),
   GATEWAY_USER_NAME_HEADER: nonEmptyOrDefault('x-forwarded-user'),
   GATEWAY_MCP_DEFAULT_SCOPES: nonEmptyOrDefault('curio:read,curio:write,curio:export'),
+  /**
+   * AI-9 / audit O-17: MCP hosts (`clientInfo.name`, comma-separated) allowed to answer HL-2
+   * confirmations inline through elicitation. Unset = every host that advertises the
+   * capability; other hosts fall back to the queued web/email approval path.
+   */
+  ELICITATION_CLIENT_ALLOWLIST: optionalNonEmptyString,
   LOCAL_DEV_AUTO_LOGIN: boolFromEnv(false),
   /** Dev identity for auto-login and the local sign-in fallback; validated and normalised. */
   LOCAL_DEV_EMAIL: optionalNonEmptyString.pipe(localEmailSchema.optional()),
@@ -240,6 +253,8 @@ export interface AppConfig extends Omit<Env, 'HOST' | 'SESSION_SECRET'> {
   authPluginHybrid: boolean;
   /** Scope ceiling for plugin-authenticated `/mcp` requests (AUTH-6). */
   gatewayMcpDefaultScopes: string[];
+  /** Lower-cased MCP `clientInfo.name`s allowed to answer HL-2 elicitation; null = any host. */
+  elicitationClientAllowlist: string[] | null;
   /** `MODEL_BASE_URL` (or viewer BYOK) makes `ai.complete` publishable (RT-2, RT-6). */
   modelBaseUrl: string | undefined;
   modelModel: string;
@@ -374,6 +389,11 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     gatewayMcpDefaultScopes: values.GATEWAY_MCP_DEFAULT_SCOPES.split(',')
       .map((scope) => scope.trim().toLowerCase())
       .filter((scope) => scope.length > 0),
+    elicitationClientAllowlist: values.ELICITATION_CLIENT_ALLOWLIST
+      ? values.ELICITATION_CLIENT_ALLOWLIST.split(',')
+          .map((name) => name.trim().toLowerCase())
+          .filter((name) => name.length > 0)
+      : null,
   };
 }
 

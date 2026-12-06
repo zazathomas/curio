@@ -31,8 +31,8 @@ import {
   PDF_ORIENTATIONS,
   PDF_PAGE_SIZES,
   PHASE1_TOOLS,
+  GOVERNANCE_TOOLS,
   PHASE4_TOOLS,
-  SCOPE,
   SUPPORTED_MIME_TYPES,
   TOOL_ANNOTATIONS,
   TOOL_SCOPES,
@@ -159,17 +159,11 @@ export interface McpDeps {
 /** Text + structured payload; structurally a `CallToolResult` from the MCP SDK. */
 export type McpToolResult = CallToolResult & { content: { type: 'text'; text: string }[] };
 
-export type McpToolName = CurioTool | 'curio_set_governance';
+export type McpToolName = CurioTool;
 
-const MCP_TOOL_SCOPES: Record<McpToolName, Scope> = {
-  ...TOOL_SCOPES,
-  curio_set_governance: SCOPE.SHARE,
-};
-
-const MCP_TOOL_ANNOTATIONS: Record<McpToolName, ToolAnnotations> = {
-  ...TOOL_ANNOTATIONS,
-  curio_set_governance: { destructiveHint: true, openWorldHint: false },
-};
+/** Scope and annotation tables come from `@curio/shared` so every consumer sees the same 24 tools. */
+const MCP_TOOL_SCOPES: Record<McpToolName, Scope> = TOOL_SCOPES;
+const MCP_TOOL_ANNOTATIONS: Record<McpToolName, ToolAnnotations> = TOOL_ANNOTATIONS;
 
 /** Tools this release implements; anything else is never advertised in `tools/list`. */
 const IMPLEMENTED_TOOLS: readonly McpToolName[] = [
@@ -182,7 +176,7 @@ const IMPLEMENTED_TOOLS: readonly McpToolName[] = [
   'curio_comment_add',
   'curio_export',
   ...PHASE4_TOOLS,
-  'curio_set_governance',
+  ...GOVERNANCE_TOOLS,
 ];
 
 /** Tools that mint a brand-new artifact; an artifact-scoped credential can never call them. */

@@ -248,14 +248,18 @@ export function adminRoutes(deps: AdminRouteDeps): Hono<AppEnv> {
   app.post('/api/v1/admin/users/:id/offboard', async (c) => {
     const actor = requireActor(c);
     const body = parse(offboardSchema.safeParse(await c.req.json().catch(() => ({}))));
-    const result = await deps.admin.offboard(actor, c.req.param('id'), body.transfer_to);
+    const result = await deps.admin.offboard(actor, c.req.param('id'), body.transfer_to, {
+      forceLegalHold: body.force_legal_hold === true,
+    });
     return c.json(result);
   });
 
   app.post('/api/v1/admin/artifacts/:slug/takedown', async (c) => {
     const actor = requireActor(c);
     const body = parse(takedownSchema.safeParse(await c.req.json().catch(() => ({}))));
-    return c.json(await deps.admin.takedown(actor, c.req.param('slug'), body.reason));
+    return c.json(
+      await deps.admin.takedown(actor, c.req.param('slug'), body.reason, { forceLegalHold: body.force_legal_hold === true }),
+    );
   });
 
   app.post('/api/v1/admin/artifacts/:slug/transfer', async (c) => {
@@ -287,6 +291,16 @@ export function adminRoutes(deps: AdminRouteDeps): Hono<AppEnv> {
       ...(to ? { to: Number(to) } : {}),
     });
     return c.json(result);
+  });
+
+  /* ----------------------- database health & backups ----------------------- */
+
+  app.get('/api/v1/admin/db/health', async (c) => {
+    return c.json(await deps.admin.databaseHealth(c.get('actor')));
+  });
+
+  app.post('/api/v1/admin/db/backup', async (c) => {
+    return c.json(await deps.admin.backupDatabase(c.get('actor')));
   });
 
   app.get('/api/v1/admin/audit/verify', async (c) => {

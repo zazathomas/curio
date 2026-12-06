@@ -386,22 +386,66 @@ function validateCommentAnchor(type: string, currentVersion: ArtifactVersion, an
 export class CommentService {
   constructor(private readonly deps: CommentServiceDeps) {}
 
+  private lastCommentTs = 0;
+
   private clock(): number {
     return this.deps.now?.() ?? Date.now();
   }
 
-  private async mentionsRegisteredAgent(body: string, userIds: string[]): Promise<boolean> {
+  /**
+   * Comment lists order by `(created_at, id)`; two comments created in the same millisecond would
+   * otherwise sort by random UUID. Keep timestamps strictly increasing within a process (an
+   * injected test clock is left untouched).
+   */
+  private nextCommentTimestamp(): number {
+    const now = this.clock();
+    if (this.deps.now) return now;
+    const next = Math.max(now, this.lastCommentTs + 1);
+    this.lastCommentTs = next;
+    return next;
+  }
+
+  /**
+   * Users whose registered always-on agent is `@mentioned` in `body` and who can actually reach
+   * this artifact (owner, active email/folder/group grantees). The comment author and artifact
+   * owner are always eligible; any other registrant must appear in the authorized email set so a
+   * handle collision never leaks an inbox event to an outsider (AC-8).
+   */
+  private async mentionedAgentOwners(
+    body: string,
+    artifact: { id: string; ownerId: string; folderId: string | null },
+    alwaysEligible: string[],
+    now: number,
+    /** Handle to ignore (an agent mentioning itself is never a hand-off). */
+    excludeHandle?: string | null,
+  ): Promise<Set<string>> {
+    const owners = new Set<string>();
     const registry = this.deps.agents;
-    if (!registry) return false;
-    const mentioned = extractHandleMentions(body);
-    if (mentioned.length === 0) return false;
-    const registered = new Set<string>();
-    for (const userId of new Set(userIds)) {
-      for (const agent of await registry.listForUser(userId)) {
-        registered.add(agent.handle.toLowerCase());
+    if (!registry) return owners;
+    const self = excludeHandle?.trim().toLowerCase() ?? '';
+    const mentioned = extractHandleMentions(body).filter((handle) => handle !== self);
+    if (mentioned.length === 0) return owners;
+    const byUser = await registry.ownersForHandles(mentioned, now);
+    if (byUser.size === 0) return owners;
+    const eligible = new Set(alwaysEligible);
+    const candidates = [...byUser.keys()].filter((userId) => !eligible.has(userId));
+    if (candidates.length > 0) {
+      const authorizedEmails = await this.authorizedArtifactEmails(artifact, now);
+      const [users, aliases] = await Promise.all([
+        this.deps.repo.findUsersByIds(candidates),
+        this.deps.repo.listAliasesForUsers(candidates),
+      ]);
+      for (const user of users) {
+        if (authorizedEmails.has(user.email.toLowerCase())) eligible.add(user.id);
+      }
+      for (const alias of aliases) {
+        if (authorizedEmails.has(alias.email.toLowerCase())) eligible.add(alias.userId);
       }
     }
-    return mentioned.some((handle) => registered.has(handle));
+    for (const userId of byUser.keys()) {
+      if (eligible.has(userId)) owners.add(userId);
+    }
+    return owners;
   }
 
   /**
@@ -570,10 +614,16 @@ export class CommentService {
   }
 
   /** CO-4: hard server-side cap on agent replies per artifact per hour. */
+  /**
+   * `AGENT_COMMENT_HOURLY_CAP` applies per artifact *and* agent handle (`X-Curio-Client`, falling
+   * back to the token name), so a board worked by several agents gives each its own budget. An
+   * agent with no identifiable handle shares the artifact-wide count as before.
+   */
   private async enforceAgentCap(actor: Actor, artifactId: string, slug: string): Promise<void> {
     const cap = this.deps.agentCommentHourlyCap;
     const since = this.clock() - 60 * 60 * 1000;
-    const used = await this.deps.repo.countAgentCommentsSince(artifactId, since);
+    const handle = actor.clientName?.trim() || null;
+    const used = await this.deps.repo.countAgentCommentsSince(artifactId, since, handle);
     if (used < cap) return;
     await recordAudit(this.deps.repo, {
       ts: this.clock(),
@@ -582,13 +632,14 @@ export class CommentService {
       action: 'comment.rate_limited',
       artifactId,
       ip: actor.ip,
-      details: { slug, limit: cap, used, window: '1h' },
+      details: { slug, limit: cap, used, window: '1h', handle },
     });
+    const who = handle ? `@${handle} already has` : 'this artifact already has';
     throw new ServiceError(
       429,
       'agent_comment_cap',
-      `Agent comment cap reached: this artifact already has ${used} agent replies in the last hour (limit ${cap} per AGENT_COMMENT_HOURLY_CAP). Stop the loop or wait for the window to roll over.`,
-      { limit: cap, used, window_seconds: 3600 },
+      `Agent comment cap reached: ${who} ${used} agent replies on this artifact in the last hour (limit ${cap} per AGENT_COMMENT_HOURLY_CAP, per agent handle). Stop the loop or wait for the window to roll over.`,
+      { limit: cap, used, window_seconds: 3600, ...(handle ? { handle } : {}) },
     );
   }
 
@@ -645,12 +696,22 @@ export class CommentService {
       parentId = parent.id;
     }
 
-    const now = this.clock();
+    const now = this.nextCommentTimestamp();
     const replyToAgent = parentAuthorVia === 'agent';
-    const mentionsRegistered = await this.mentionsRegisteredAgent(body, [actor.userId, access.artifact.ownerId]);
+    const agentOwners = await this.mentionedAgentOwners(
+      body,
+      access.artifact,
+      [actor.userId, access.artifact.ownerId],
+      now,
+      actor.via === 'agent' ? actor.clientName : null,
+    );
+    // Humans trigger agents by mention, reply-to-agent, generic @agent, or Send to agent. An agent
+    // triggers another agent only by explicitly @mentioning a registered handle other than its own
+    // (hand-off); daemons enforce a hop budget so two agents can never ping-pong forever.
     const sentToAgent =
-      actor.via === 'web' &&
-      (input.sendToAgent === true || AGENT_MENTION.test(body) || replyToAgent || mentionsRegistered);
+      actor.via === 'web'
+        ? input.sendToAgent === true || AGENT_MENTION.test(body) || replyToAgent || agentOwners.size > 0
+        : agentOwners.size > 0;
     const comment: Comment = {
       id: uuid(),
       artifactId: access.artifact.id,
@@ -707,7 +768,9 @@ export class CommentService {
       sent_to_agent: comment.sentToAgent,
       ts: now,
     };
-    for (const recipientId of new Set<string>([access.artifact.ownerId, actor.userId])) {
+    // Owner + author always; plus any collaborator whose registered agent was @mentioned, so a
+    // shared-on user's daemon wakes in real time instead of waiting for its reconcile sweep.
+    for (const recipientId of new Set<string>([access.artifact.ownerId, actor.userId, ...agentOwners])) {
       this.deps.broker.publishUser(recipientId, inboxEvent);
     }
     const mentions = await this.resolveCommentMentions(actor, access.artifact, comment.body);

@@ -5,6 +5,7 @@
  * user-authored executable HTML, and no cookies are ever set on the render origin.
  */
 
+import { createHash } from 'node:crypto';
 import type { MiddlewareHandler } from 'hono';
 import type { AppConfig } from '../config.js';
 import type { PolicyValues } from '../services/policy.js';
@@ -82,12 +83,21 @@ export function buildRenderCsp(
   ].join('; ');
 }
 
+/**
+ * The one inline script the app origin serves: the magic-link verify page auto-submits its
+ * POST form (`routes/auth.ts`). It is allowed by hash so `script-src` needs no `'unsafe-inline'`.
+ */
+export const VERIFY_AUTOSUBMIT_SCRIPT = "document.querySelector('form')?.requestSubmit?.();";
+export const VERIFY_AUTOSUBMIT_SCRIPT_HASH = `'sha256-${createHash('sha256').update(VERIFY_AUTOSUBMIT_SCRIPT, 'utf8').digest('base64')}'`;
+
 /** CSP for the app origin (never executes user HTML; frames only render origin). */
 export function buildAppCsp(config: AppConfig): string {
   const frameSrc = config.renderOrigin ? `${config.baseUrl} ${config.renderOrigin}` : `${config.baseUrl}`;
   return [
     `default-src 'self'`,
-    `script-src 'self' 'unsafe-inline'`,
+    // The SPA ships no inline scripts (theme boot is a same-origin file); only the verify page's
+    // hashed auto-submit is allowed. Styles keep 'unsafe-inline' for Radix/Tailwind runtime styles.
+    `script-src 'self' ${VERIFY_AUTOSUBMIT_SCRIPT_HASH}`,
     `style-src 'self' 'unsafe-inline'`,
     `img-src 'self' data: blob:`,
     `font-src 'self' data:`,
@@ -156,14 +166,6 @@ export function hostGuard(config: AppConfig): MiddlewareHandler<AppEnv> {
     }
     c.set('isRenderHost', isRenderHost);
     c.set('renderConfig', config);
-    await next();
-  };
-}
-
-/** Guard for app-only route groups (/api/*, /auth/*, /mcp): 404 on the render origin. */
-export function appOriginOnly(): MiddlewareHandler<AppEnv> {
-  return async (c, next) => {
-    if (c.get('isRenderHost')) return c.json({ error: 'not_found' }, 404);
     await next();
   };
 }

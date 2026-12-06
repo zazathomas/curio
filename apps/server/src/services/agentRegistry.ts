@@ -14,6 +14,8 @@ import { ServiceError, accessDenied } from './errors.js';
 
 export const AGENT_ONLINE_TTL_MS = 2 * 60 * 1000;
 const AGENT_PRUNE_TTL_MS = 24 * 60 * 60 * 1000;
+/** Stale-row pruning runs at most this often per process, outside the heartbeat write lock. */
+const AGENT_PRUNE_INTERVAL_MS = 10 * 60 * 1000;
 
 export type ConnectedAgentRecord = ConnectedAgent;
 
@@ -37,7 +39,19 @@ export interface AgentHeartbeatInput {
 }
 
 export class AgentRegistry {
+  private lastPruneAt = 0;
+
   constructor(private readonly repo: Repo) {}
+
+  /**
+   * Prune rows older than 24 h at most every 10 minutes. Runs outside the heartbeat
+   * transaction so many agents heartbeating every 45 s do not serialize on a DELETE.
+   */
+  private async maybePrune(now: number): Promise<void> {
+    if (now - this.lastPruneAt < AGENT_PRUNE_INTERVAL_MS) return;
+    this.lastPruneAt = now;
+    await this.repo.pruneConnectedAgents(now - AGENT_PRUNE_TTL_MS).catch(() => undefined);
+  }
 
   async heartbeat(
     actor: Actor,
@@ -50,9 +64,9 @@ export class AgentRegistry {
     const handleLower = handle.toLowerCase();
     const incomingInstance = input.instance_id?.trim() || null;
 
+    await this.maybePrune(now);
     const record = await this.repo.transaction(
       async (tx) => {
-        await tx.pruneConnectedAgents(now - AGENT_PRUNE_TTL_MS);
         const existing = await tx.findConnectedAgent(userId, handleLower, { forUpdate: true });
         const existingOnline =
           existing !== undefined && now - existing.lastSeenAt <= AGENT_ONLINE_TTL_MS;
@@ -111,6 +125,25 @@ export class AgentRegistry {
     const handleLower = handle.trim().toLowerCase();
     const trimmedInstance = instanceId?.trim() || null;
     return this.repo.deleteConnectedAgent(actor.userId, handleLower, trimmedInstance);
+  }
+
+  /**
+   * User ids that currently register any of `handlesLower` (online or recently seen, within the
+   * 24 h prune window). Callers must still intersect with artifact access before fanning out.
+   */
+  async ownersForHandles(handlesLower: string[], now = Date.now()): Promise<Map<string, Set<string>>> {
+    const byUser = new Map<string, Set<string>>();
+    if (handlesLower.length === 0) return byUser;
+    for (const entry of await this.repo.listConnectedAgentsByHandles(handlesLower)) {
+      if (now - entry.lastSeenAt > AGENT_PRUNE_TTL_MS) continue;
+      let bucket = byUser.get(entry.userId);
+      if (!bucket) {
+        bucket = new Set();
+        byUser.set(entry.userId, bucket);
+      }
+      bucket.add(entry.handleLower);
+    }
+    return byUser;
   }
 
   async listForUser(userId: string, now = Date.now()): Promise<ConnectedAgentView[]> {

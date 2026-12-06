@@ -232,10 +232,11 @@ export function attachCollabWebSocket(server: Server, deps: CollabWsDeps): WebSo
 
       const reauthorize = async (): Promise<typeof role> => {
         try {
-          const access = await resolveAccess(deps.repo, actor, slug, {
-            policy: await deps.policy.get(),
-          });
-          assertCan(access, 'read', policy);
+          // Live policy for both steps: a policy tightened after connect (e.g. a capability or
+          // sharing toggle) must apply on the next re-check, not only after a reconnect (ED-2).
+          const livePolicy = await deps.policy.get();
+          const access = await resolveAccess(deps.repo, actor, slug, { policy: livePolicy });
+          assertCan(access, 'read', livePolicy);
           return access.artifact.agentProposalLock && access.role === 'editor' ? 'viewer' : access.role;
         } catch {
           return null;

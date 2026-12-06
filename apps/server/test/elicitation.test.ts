@@ -193,9 +193,31 @@ describe('MCP elicitation for HL-2 (AI-9)', () => {
     expect(grant?.status).toBe('pending');
     const pending = await (harness as Harness).repo.listPendingActionsForUser(owner.userId, true);
     expect(pending[0]?.resolution).toBe('approved');
-    const audits = (await (harness as Harness).repo.listAudit({ artifactId: artifact!.id })).map((row) => row.action);
-    expect(audits).toContain('confirmation.elicited_approved');
+    const audits = await (harness as Harness).repo.listAudit({ artifactId: artifact!.id });
+    expect(audits.map((row) => row.action)).toContain('confirmation.elicited_approved');
+    // O-17: the audit row names the host that answered and how fast, so an auto-accepting host is visible.
+    const approved = audits.find((row) => row.action === 'confirmation.elicited_approved')!;
+    expect(approved.details).toMatchObject({ channel: 'mcp_elicitation', client: 'vitest', response_ms: expect.any(Number) });
+    expect((approved.details as { response_ms: number }).response_ms).toBeGreaterThanOrEqual(0);
     await sse.close();
+  });
+
+  it('queues for the web/email path when the host is not on ELICITATION_CLIENT_ALLOWLIST', async () => {
+    const { owner, slug, token } = await setup({ ELICITATION_CLIENT_ALLOWLIST: 'claude-code, Cursor' });
+    const sessionId = await initialize(harness as Harness, token, { elicitation: {} });
+    const response = await callTool(harness as Harness, token, sessionId, 'curio_share', {
+      artifact: slug,
+      emails: ['not-allowlisted@example.com'],
+      role: 'viewer',
+    });
+    const body = (JSON.parse(await response.text()) as { result: { isError?: boolean; structuredContent: Record<string, unknown> } }).result;
+    // No elicitation/create was ever sent (the call returned without waiting on the host).
+    expect(JSON.stringify(body.structuredContent)).toContain('confirmation');
+    const pending = await (harness as Harness).repo.listPendingActionsForUser(owner.userId, true);
+    expect(pending).toHaveLength(1);
+    expect(pending[0]?.resolution ?? null).toBeNull();
+    const artifact = await (harness as Harness).repo.findArtifactBySlug(slug);
+    expect(await (harness as Harness).repo.findGrant(artifact!.id, 'not-allowlisted@example.com')).toBeUndefined();
   });
 
   it('aborts the action when the host denies inline', async () => {

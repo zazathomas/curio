@@ -59,7 +59,7 @@ describe('notification preferences (EM-2, WEB-6)', () => {
 
     const audit = await harness.repo.listAudit({ action: 'user.preferences_updated' });
     expect(audit).toHaveLength(1);
-    expect(audit[0]?.details).toEqual({ comment_notifications: true });
+    expect(audit[0]?.details).toEqual({ comment_notifications: true, request_id: expect.any(String) });
   });
 
   it('notifies opted-in owners with metadata only and skips opted-out owners', async () => {

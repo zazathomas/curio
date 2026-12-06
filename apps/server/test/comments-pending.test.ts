@@ -314,6 +314,15 @@ describe('agent review loop (CO-4, AI-5)', () => {
     const audits = await harness.repo.listAudit({ artifactId: artifact.id, action: 'comment.rate_limited' });
     expect(audits).toHaveLength(1);
     expect(audits[0]?.details).toMatchObject({ limit: 60, window: '1h' });
+
+    // The cap is per agent handle: a second agent on the same artifact has its own budget, so a
+    // pm/programmer/qa board never shares one hourly allowance.
+    const other = await jsonRequest(harness.app, `/api/v1/artifacts/${artifact.slug}/comments`, {
+      method: 'POST',
+      headers: { authorization: `Bearer ${token}`, 'x-curio-client': 'qa' },
+      body: JSON.stringify({ body: 'review from a different handle' }),
+    });
+    expect(other.status, JSON.stringify(other.body)).toBe(201);
   });
 
   it('deletes a comment tree with multi-level nested replies and reactions cleanly (no FK error)', async () => {

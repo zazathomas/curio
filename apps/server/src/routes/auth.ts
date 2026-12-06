@@ -18,6 +18,7 @@ import type { AuthService } from '../services/auth.js';
 import type { EmailService } from '../services/email.js';
 import { checkRateLimit, RATE_LIMITS, type RateLimiter } from '../middleware/rateLimit.js';
 import { clientIp } from '../middleware/auth.js';
+import { VERIFY_AUTOSUBMIT_SCRIPT } from '../middleware/security.js';
 import { localLoginRequestSchema, magicLinkRequestSchema } from '@curio/shared';
 import type { PolicyService } from '../services/policy.js';
 import { renderServerErrorHtml } from './errorHtml.js';
@@ -87,7 +88,7 @@ export function verifyPage(token: string, valid: boolean, message?: string): str
     <input type="hidden" name="token" value="${safeToken}">
     <button type="submit">Continue to sign in</button>
   </form>
-  <script>document.querySelector('form')?.requestSubmit?.();</script>`
+  <script>${VERIFY_AUTOSUBMIT_SCRIPT}</script>`
       : `<p class="error">${escapeHtml(message ?? 'This sign-in link is invalid or has already been used.')}</p>
   <p><a href="/auth/signin">Request a new link</a></p>`
   }
