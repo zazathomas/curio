@@ -28,7 +28,14 @@ export default defineConfig({
     hookTimeout: 60_000,
     testTimeout: 60_000,
     pool: 'forks',
-    // Postgres tests share one database; keep file-level parallelism off.
-    fileParallelism: false,
+    // SQLite uses :memory: and Postgres isolates every harness in its own schema
+    // (apps/server/test/helpers.ts). Cap at 2 forks so latency-sensitive tests
+    // (e.g. collab.test.ts p95 < 150ms) are not starved of CPU on CI runners.
+    fileParallelism: true,
+    poolOptions: {
+      forks: {
+        maxForks: 2,
+      },
+    },
   },
 });

@@ -32,8 +32,9 @@ export function testEnv(extra: Record<string, string | undefined> = {}): NodeJS.
     SESSION_SECRET: 'test-session-secret-test-session-secret-32',
     AUTH_MODE: 'local',
     LOG_LEVEL: 'silent',
-    // Content-addressed asset writes need a writable directory in tests.
-    ASSETS_DIR: new URL('../../../.data/test-assets', import.meta.url).pathname,
+    // Content-addressed asset writes need a writable directory in tests; isolate per fork
+    // so parallel test files never delete each other's shared blobs.
+    ASSETS_DIR: new URL(`../../../.data/test-assets-${process.pid}`, import.meta.url).pathname,
   };
   const merged: Record<string, string | undefined> = { ...base, ...extra };
   // Postgres harnesses opt out of the default SQLite path.

@@ -1,13 +1,18 @@
 name: CI
 
 on:
-  push:
-    branches: [main]
   pull_request:
+    paths-ignore:
+      - 'docs/**'
+      - 'README.md'
+      - 'CONTRIBUTING.md'
+      - 'SECURITY.md'
+      - 'AGENTS.md'
+  workflow_call:
 
 concurrency:
-  group: ci-${{ github.ref }}
-  cancel-in-progress: true
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 # Least privilege: CI only reads the repository.
 permissions:
@@ -19,6 +24,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: pnpm/action-setup@v4
       - uses: actions/setup-node@v4
         with:
@@ -35,6 +42,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: pnpm/action-setup@v4
       - uses: actions/setup-node@v4
         with:
@@ -59,6 +68,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: pnpm/action-setup@v4
       - uses: actions/setup-node@v4
         with:
@@ -68,7 +79,18 @@ jobs:
       # Export subprocesses resolve the built workspace package outside Vitest.
       - run: pnpm --filter @curio/shared build
       # PDF exports render in headless Chromium.
-      - run: pnpm exec playwright install --with-deps chromium
+      - name: Cache Playwright Chromium
+        id: playwright-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/ms-playwright
+          key: playwright-${{ runner.os }}-${{ hashFiles('pnpm-lock.yaml') }}
+      - name: Install Playwright Chromium
+        if: steps.playwright-cache.outputs.cache-hit != 'true'
+        run: pnpm exec playwright install --with-deps chromium
+      - name: Install Playwright OS dependencies
+        if: steps.playwright-cache.outputs.cache-hit == 'true'
+        run: pnpm exec playwright install-deps chromium
       - run: pnpm test
 
   test-postgres:
@@ -89,8 +111,11 @@ jobs:
           --health-retries 10
     env:
       TEST_DATABASE_URL: postgres://curio:curio@localhost:5432/curio_test
+      PG_POOL_MAX: '5'
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: pnpm/action-setup@v4
       - uses: actions/setup-node@v4
         with:
@@ -98,16 +123,20 @@ jobs:
           cache: pnpm
       - run: pnpm install --frozen-lockfile
       - run: pnpm --filter @curio/shared build
-      - run: pnpm exec playwright install --with-deps chromium
-      - run: >-
-          pnpm exec vitest run apps/server apps/export-worker
-          packages/shared packages/curio-mcp
+      # Only apps/server uses TEST_DATABASE_URL (fake workers for PDF/PNG).
+      - run: pnpm exec vitest run apps/server
 
   e2e:
-    name: Playwright E2E & sandbox security
+    name: Playwright E2E & sandbox security (${{ matrix.shard }}/2)
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2]
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: pnpm/action-setup@v4
       - uses: actions/setup-node@v4
         with:
@@ -118,33 +147,33 @@ jobs:
       - run: pnpm build:vendor
       - run: pnpm --filter @curio/web build
       - run: pnpm --filter @curio/export-worker build
-      - run: pnpm exec playwright install --with-deps chromium
-      - run: pnpm test:e2e
+      - name: Cache Playwright Chromium
+        id: playwright-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/ms-playwright
+          key: playwright-${{ runner.os }}-${{ hashFiles('pnpm-lock.yaml') }}
+      - name: Install Playwright Chromium
+        if: steps.playwright-cache.outputs.cache-hit != 'true'
+        run: pnpm exec playwright install --with-deps chromium
+      - name: Install Playwright OS dependencies
+        if: steps.playwright-cache.outputs.cache-hit == 'true'
+        run: pnpm exec playwright install-deps chromium
+      - run: pnpm exec playwright test --shard=${{ matrix.shard }}/2
       - uses: actions/upload-artifact@v4
         if: failure()
         with:
-          name: playwright-report
+          name: playwright-report-shard-${{ matrix.shard }}
           path: test-results/
           retention-days: 7
-
-  curio-mcp-smoke:
-    name: curio-mcp stdio smoke
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: pnpm/action-setup@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 22
-          cache: pnpm
-      - run: pnpm install --frozen-lockfile
-      - run: pnpm exec vitest run packages/curio-mcp
 
   helm:
     name: Helm lint & template (Phase 3 chart)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: azure/setup-helm@v4
         with:
           version: v3.16.3
@@ -157,6 +186,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - name: Validate Docker Compose stacks
         env:
           SESSION_SECRET: ci-session-secret-ci-session-secret-32
@@ -171,6 +202,21 @@ jobs:
             -f docker-compose.s3-rustfs.yml config -q
           docker compose -f docker-compose.sqlite.yml \
             -f docker-compose.s3-rustfs.yml config -q
-      - run: docker build -t curio:ci .
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+      - name: Build linux/amd64 image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/amd64
+          load: true
+          tags: curio:ci
+          cache-from: type=gha,scope=amd64
+          cache-to: >-
+            ${{
+              github.event_name != 'pull_request' &&
+              github.ref == 'refs/heads/main' &&
+              'type=gha,mode=max,scope=amd64' || ''
+            }}
       - name: Boot container and exercise health + MCP
         run: ./scripts/docker-smoke.sh curio:ci

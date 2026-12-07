@@ -10,45 +10,156 @@ concurrency:
   group: publish-${{ github.ref }}
   cancel-in-progress: false
 
+# Least privilege by default; each publish job requests only what it needs.
 permissions:
   contents: read
-  packages: write
-  id-token: write
-  attestations: write
 
 env:
   REGISTRY: ghcr.io
   IMAGE_NAME: ghcr.io/zazathomas/curio
+  REPO_URL: https://github.com/${{ github.repository }}
 
 jobs:
-  verify:
-    name: Verify (typecheck, lint, test)
+  plan:
+    name: Plan release
     runs-on: ubuntu-latest
     permissions:
       contents: read
+      packages: read
+    outputs:
+      skip: ${{ steps.plan.outputs.skip }}
+      is_main: ${{ steps.plan.outputs.is_main }}
+      is_tag: ${{ steps.plan.outputs.is_tag }}
+      tag_name: ${{ steps.plan.outputs.tag_name }}
+      needs_verify: ${{ steps.plan.outputs.needs_verify }}
+      needs_build: ${{ steps.plan.outputs.needs_build }}
+      source_digest: ${{ steps.plan.outputs.source_digest }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: pnpm/action-setup@v4
-      - uses: actions/setup-node@v4
+      - name: Check out history for docs-only detection
+        if: >-
+          github.event_name == 'push' &&
+          github.ref == 'refs/heads/main'
+        uses: actions/checkout@v4
         with:
-          node-version: 22
-          cache: pnpm
-      - run: pnpm install --frozen-lockfile
-      - run: pnpm typecheck
-      - run: pnpm lint
-      - run: pnpm --filter @curio/shared build
-      - run: pnpm exec playwright install --with-deps chromium
-      - run: pnpm test
+          fetch-depth: 0
+          persist-credentials: false
 
-  build-and-push:
-    name: Build & push ghcr.io/zazathomas/curio
-    needs: [verify]
-    runs-on: ubuntu-latest
+      - name: Log in to GHCR
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Resolve verification and image reuse
+        id: plan
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BEFORE_SHA: ${{ github.event.before }}
+          CURRENT_SHA: ${{ github.sha }}
+          CURRENT_REF: ${{ github.ref }}
+          CURRENT_REF_NAME: ${{ github.ref_name }}
+        run: |
+          SKIP="false"
+          IS_MAIN="false"
+          IS_TAG="false"
+          TAG_NAME=""
+          NEEDS_VERIFY="true"
+          NEEDS_BUILD="true"
+          SOURCE_DIGEST=""
+
+          if [[ "$CURRENT_REF" == refs/tags/v* ]]; then
+            IS_TAG="true"
+            TAG_NAME="$CURRENT_REF_NAME"
+            # :sha-<full> is only pushed after full CI passes; promote the
+            # existing multi-arch manifest instead of re-testing and rebuilding.
+            REF="${IMAGE_NAME}:sha-${CURRENT_SHA}"
+            EXISTING="$(
+              docker buildx imagetools inspect "$REF" \
+                --format '{{json .Manifest.Digest}}' 2>/dev/null \
+                | tr -d '"' || true
+            )"
+            if [[ -n "$EXISTING" ]]; then
+              NEEDS_VERIFY="false"
+              NEEDS_BUILD="false"
+              SOURCE_DIGEST="$EXISTING"
+            fi
+          elif [[ "$CURRENT_REF" == "refs/heads/main" ]]; then
+            IS_MAIN="true"
+            ZERO_SHA="0000000000000000000000000000000000000000"
+            if [[ "$EVENT_NAME" == "push" ]] &&
+               [[ -n "$BEFORE_SHA" ]] &&
+               [[ "$BEFORE_SHA" != "$ZERO_SHA" ]]; then
+              CHANGED="$(
+                git diff --name-only "$BEFORE_SHA" "$CURRENT_SHA" \
+                  2>/dev/null || true
+              )"
+              if [[ -n "$CHANGED" ]]; then
+                DOC_RE='^(docs/|README\.md$|CONTRIBUTING\.md$'
+                DOC_RE="${DOC_RE}|SECURITY\.md$|AGENTS\.md$)"
+                NON_DOC="$(
+                  printf '%s\n' "$CHANGED" | grep -Ev "$DOC_RE" || true
+                )"
+                if [[ -z "$NON_DOC" ]]; then
+                  SKIP="true"
+                  NEEDS_VERIFY="false"
+                  NEEDS_BUILD="false"
+                fi
+              fi
+            fi
+          fi
+
+          {
+            echo "skip=${SKIP}"
+            echo "is_main=${IS_MAIN}"
+            echo "is_tag=${IS_TAG}"
+            echo "tag_name=${TAG_NAME}"
+            echo "needs_verify=${NEEDS_VERIFY}"
+            echo "needs_build=${NEEDS_BUILD}"
+            echo "source_digest=${SOURCE_DIGEST}"
+          } >> "$GITHUB_OUTPUT"
+
+  # Full CI gate: runs on main pushes, workflow_dispatch, and unbuilt tags.
+  # Skipped when promoting a verified :sha-<full> image on a release tag.
+  verify:
+    name: Verify (full CI)
+    needs: [plan]
+    if: >-
+      needs.plan.outputs.skip != 'true' &&
+      needs.plan.outputs.needs_verify == 'true'
+    uses: ./.github/workflows/ci.yml
+
+  # Native per-architecture builds (no QEMU emulation).
+  build-image:
+    name: Build image (${{ matrix.arch }})
+    needs: [plan, verify]
+    if: >-
+      always() &&
+      needs.plan.result == 'success' &&
+      needs.plan.outputs.skip != 'true' &&
+      needs.plan.outputs.needs_build == 'true' &&
+      contains(fromJSON('["success","skipped"]'), needs.verify.result)
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - platform: linux/amd64
+            arch: amd64
+            runner: ubuntu-latest
+          - platform: linux/arm64
+            arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    env:
+      IMAGE_VERSION: ${{ needs.plan.outputs.tag_name || 'main' }}
+    permissions:
+      contents: read
+      packages: write
     steps:
       - uses: actions/checkout@v4
-
-      - name: Set up QEMU
-        uses: docker/setup-qemu-action@v3
+        with:
+          persist-credentials: false
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
@@ -60,50 +171,158 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Extract Docker metadata
-        id: meta
-        uses: docker/metadata-action@v5
-        with:
-          images: ${{ env.IMAGE_NAME }}
-          tags: |
-            type=raw,value=latest,enable={{is_default_branch}}
-            type=raw,value=main,enable={{is_default_branch}}
-            type=semver,pattern={{version}}
-            type=semver,pattern={{major}}.{{minor}}
-            type=semver,pattern={{major}}
-            type=sha,prefix=sha-
-
-      - name: Build and push multi-arch image
-        id: push
+      - name: Build and push ${{ matrix.platform }} by digest
+        id: build
         uses: docker/build-push-action@v6
         with:
           context: .
-          platforms: linux/amd64,linux/arm64
-          push: true
-          tags: ${{ steps.meta.outputs.tags }}
-          labels: ${{ steps.meta.outputs.labels }}
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+          platforms: ${{ matrix.platform }}
+          labels: |
+            org.opencontainers.image.source=${{ env.REPO_URL }}
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.version=${{ env.IMAGE_VERSION }}
+          outputs: "\
+            type=image,name=${{ env.IMAGE_NAME }},\
+            push-by-digest=true,name-canonical=true,push=true"
+          cache-from: type=gha,scope=${{ matrix.arch }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.arch }}
+
+      - name: Export image digest
+        env:
+          BUILD_DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          mkdir -p /tmp/digests
+          touch "/tmp/digests/${BUILD_DIGEST#sha256:}"
+
+      - name: Upload digest artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: image-digest-${{ matrix.arch }}
+          path: /tmp/digests/*
+          if-no-files-found: error
+          retention-days: 1
+
+  publish-image:
+    name: Publish multi-arch manifest & provenance
+    needs: [plan, verify, build-image]
+    if: >-
+      always() &&
+      needs.plan.result == 'success' &&
+      needs.plan.outputs.skip != 'true' &&
+      contains(fromJSON('["success","skipped"]'), needs.verify.result) &&
+      (
+        (
+          needs.plan.outputs.needs_build == 'true' &&
+          needs.build-image.result == 'success'
+        ) ||
+        (
+          needs.plan.outputs.needs_build == 'false' &&
+          needs.build-image.result == 'skipped'
+        )
+      )
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+    steps:
+      - name: Download built digests
+        if: needs.plan.outputs.needs_build == 'true'
+        uses: actions/download-artifact@v4
+        with:
+          pattern: image-digest-*
+          path: /tmp/digests
+          merge-multiple: true
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Merge or promote multi-arch image
+        id: publish
+        env:
+          TARGET_SHA: ${{ github.sha }}
+          IS_MAIN: ${{ needs.plan.outputs.is_main }}
+          IS_TAG: ${{ needs.plan.outputs.is_tag }}
+          TAG_NAME: ${{ needs.plan.outputs.tag_name }}
+          NEEDS_BUILD: ${{ needs.plan.outputs.needs_build }}
+          SOURCE_DIGEST: ${{ needs.plan.outputs.source_digest }}
+        run: |
+          SHORT_SHA="${TARGET_SHA:0:7}"
+          TAGS=()
+
+          if [[ "$IS_TAG" == "true" ]]; then
+            VERSION="${TAG_NAME#v}"
+            PRIMARY_TAG="${IMAGE_NAME}:${VERSION}"
+            TAGS+=("-t" "$PRIMARY_TAG")
+            if [[ "$VERSION" =~ ^([0-9]+)\.([0-9]+)\.[0-9]+$ ]]; then
+              TAGS+=("-t" "${IMAGE_NAME}:${BASH_REMATCH[1]}.${BASH_REMATCH[2]}")
+              TAGS+=("-t" "${IMAGE_NAME}:${BASH_REMATCH[1]}")
+            fi
+            TAGS+=("-t" "${IMAGE_NAME}:sha-${SHORT_SHA}")
+            if [[ "$NEEDS_BUILD" == "true" ]]; then
+              TAGS+=("-t" "${IMAGE_NAME}:sha-${TARGET_SHA}")
+            fi
+          else
+            PRIMARY_TAG="${IMAGE_NAME}:sha-${TARGET_SHA}"
+            if [[ "$IS_MAIN" == "true" ]]; then
+              TAGS+=("-t" "${IMAGE_NAME}:latest" "-t" "${IMAGE_NAME}:main")
+            fi
+            TAGS+=("-t" "${IMAGE_NAME}:sha-${SHORT_SHA}" "-t" "$PRIMARY_TAG")
+          fi
+
+          SOURCES=()
+          if [[ "$NEEDS_BUILD" == "true" ]]; then
+            for f in /tmp/digests/*; do
+              SOURCES+=("${IMAGE_NAME}@sha256:$(basename "$f")")
+            done
+          else
+            SOURCES+=("${IMAGE_NAME}@${SOURCE_DIGEST}")
+          fi
+
+          docker buildx imagetools create "${TAGS[@]}" "${SOURCES[@]}"
+          DIGEST="$(
+            docker buildx imagetools inspect "$PRIMARY_TAG" \
+              --format '{{json .Manifest.Digest}}' | tr -d '"'
+          )"
+          echo "digest=${DIGEST}" >> "$GITHUB_OUTPUT"
 
       - name: Attest build provenance
         uses: actions/attest-build-provenance@v2
         with:
           subject-name: ${{ env.IMAGE_NAME }}
-          subject-digest: ${{ steps.push.outputs.digest }}
+          subject-digest: ${{ steps.publish.outputs.digest }}
           push-to-registry: true
 
   publish-helm-chart:
     name: Publish Helm chart to GHCR
-    needs: [build-and-push]
-    if: github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')
+    needs: [plan, publish-image]
+    if: >-
+      needs.plan.outputs.skip != 'true' &&
+      needs.publish-image.result == 'success' &&
+      (
+        needs.plan.outputs.is_main == 'true' ||
+        needs.plan.outputs.is_tag == 'true'
+      )
     runs-on: ubuntu-latest
     permissions:
       contents: read
       packages: write
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - uses: azure/setup-helm@v4
+        with:
+          version: v3.16.3
 
       - name: Log in to GHCR
         env:
@@ -115,19 +334,22 @@ jobs:
               --password-stdin
 
       - name: Package and push chart
+        env:
+          IS_MAIN: ${{ needs.plan.outputs.is_main }}
+          TAG_NAME: ${{ needs.plan.outputs.tag_name }}
         run: |
           BASE_VERSION="$(
             awk '$1 == "version:" { print $2; exit }' \
               charts/curio/Chart.yaml
           )"
-          if [[ "$GITHUB_REF" == "refs/heads/main" ]]; then
+          if [[ "$IS_MAIN" == "true" ]]; then
             # OCI chart tags require SemVer. Include the branch and unique run
             # number; appVersion tracks the image's main branch tag.
             CHART_VERSION="${BASE_VERSION}-main.${GITHUB_RUN_NUMBER}"
             APP_VERSION="main"
           else
             # Release image tags use the version without the leading v.
-            CHART_VERSION="${GITHUB_REF_NAME#v}"
+            CHART_VERSION="${TAG_NAME#v}"
             APP_VERSION="$CHART_VERSION"
           fi
 
@@ -141,27 +363,35 @@ jobs:
 
   publish-npm:
     name: Publish curio-mcp to npm
-    needs: [verify]
-    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [plan, verify]
+    if: >-
+      always() &&
+      needs.plan.result == 'success' &&
+      needs.plan.outputs.skip != 'true' &&
+      needs.plan.outputs.is_tag == 'true' &&
+      contains(fromJSON('["success","skipped"]'), needs.verify.result)
     runs-on: ubuntu-latest
     permissions:
       contents: read
       id-token: write
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: pnpm/action-setup@v4
       - uses: actions/setup-node@v6
         with:
           node-version: 24
-          cache: pnpm
           registry-url: https://registry.npmjs.org
       - run: pnpm install --frozen-lockfile
       - run: pnpm --filter curio-mcp build
       - run: pnpm exec vitest run packages/curio-mcp
       - name: Set package version from git tag
         working-directory: packages/curio-mcp
+        env:
+          TAG_NAME: ${{ needs.plan.outputs.tag_name }}
         run: |
-          VERSION="${GITHUB_REF_NAME#v}"
+          VERSION="${TAG_NAME#v}"
           npm version "$VERSION" --no-git-tag-version --allow-same-version
       - name: Publish curio-mcp with provenance
         working-directory: packages/curio-mcp
