@@ -37,6 +37,8 @@ export const sessions = sqliteTable(
     revokedAt: integer('revoked_at'),
     userAgent: text('user_agent'),
     ip: text('ip'),
+    /** AUTH-3: how the session was established (`magic_link`, `oidc`, `local`); null before 0032. */
+    authMethod: text('auth_method'),
   },
   (table) => [index('idx_sessions_user').on(table.userId)],
 );

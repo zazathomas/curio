@@ -6,15 +6,17 @@
  */
 
 import { createHmac, randomBytes } from 'node:crypto';
-import type { AppConfig } from '../config.js';
+import { authModeSupportsMagicLink, type AppConfig } from '../config.js';
 import type { Repo } from '../db/repo.js';
-import type { MagicLink, Session, User } from '../db/types.js';
+import type { MagicLink, Session, SessionAuthMethod, User } from '../db/types.js';
 import { generateSlug, localEmailSchema } from '@curio/shared';
 import type { Logger } from '../logger.js';
 import { recordAudit } from './audit.js';
-import { invalidRequest } from './errors.js';
+import { invalidRequest, ServiceError } from './errors.js';
 import { hashToken, randomToken, safeEqualHex, uuid } from './crypto.js';
 import type { EmailService } from './email.js';
+import { emailRequiresSso, type PolicyService } from './policy.js';
+import type { Broker } from './broker.js';
 
 export type MagicLinkPurpose = 'signin' | 'invite' | 'alias';
 
@@ -60,7 +62,7 @@ export type RedeemResult =
       activatedGrants: number;
       purpose: MagicLinkPurpose;
     }
-  | { ok: false; reason: 'invalid' | 'used' | 'expired' };
+  | { ok: false; reason: 'invalid' | 'used' | 'expired' | 'sso_required' };
 
 export interface RequestMeta {
   ip?: string | null;
@@ -70,13 +72,28 @@ export interface RequestMeta {
 export class AuthService {
   /** Memoized identity for LOCAL_DEV_AUTO_LOGIN (avoids a user lookup per request). */
   private localDevUser: User | null = null;
+  /** Wired after construction (the broker is built later in createApp); closes live streams on revocation. */
+  private broker: Broker | null = null;
 
   constructor(
     private readonly repo: Repo,
     private readonly config: AppConfig,
     private readonly email: EmailService,
     private readonly logger: Logger,
+    /** AUTH-7: live `POLICY_SSO_DOMAINS`; absent only in narrow unit tests. */
+    private readonly policy?: PolicyService,
   ) {}
+
+  setBroker(broker: Broker): void {
+    this.broker = broker;
+  }
+
+  /** AUTH-7: a magic link may never stand in for SSO on an SSO-only domain. */
+  private async requiresSso(email: string): Promise<boolean> {
+    if (!this.policy) return false;
+    const policy = await this.policy.get();
+    return emailRequiresSso(email, policy.POLICY_SSO_DOMAINS);
+  }
 
   get sessionTtlMs(): number {
     return this.config.SESSION_TTL_DAYS * 24 * 3600 * 1000;
@@ -98,6 +115,25 @@ export class AuthService {
   async issueMagicLink(input: IssueMagicLinkInput): Promise<IssuedMagicLink> {
     const now = Date.now();
     const email = input.email.trim().toLowerCase();
+    // AUTH-7: sign-in and invite tokens exist only in modes that redeem them; alias
+    // verification stays available because it proves inbox ownership for an account that
+    // already signed in through the configured mode.
+    if (input.purpose !== 'alias' && !authModeSupportsMagicLink(this.config.AUTH_MODE)) {
+      throw new ServiceError(
+        400,
+        'invite_delivery_unavailable',
+        `Magic links are not issued under AUTH_MODE=${this.config.AUTH_MODE}; recipients sign in through SSO.`,
+        { purpose: input.purpose },
+      );
+    }
+    if (await this.requiresSso(email)) {
+      throw new ServiceError(
+        400,
+        'sso_required',
+        `${email} belongs to an SSO-only domain (POLICY_SSO_DOMAINS) and cannot receive a magic link.`,
+        { email, purpose: input.purpose },
+      );
+    }
     await this.repo.invalidateMagicLinks(email, input.purpose, input.artifactId ?? null, now);
     const token = randomToken(32);
     const link: MagicLink = {
@@ -149,6 +185,13 @@ export class AuthService {
     if (!found) return { ok: false, reason: 'invalid' };
     if (found.usedAt !== null) return { ok: false, reason: 'used' };
     if (found.expiresAt <= now) return { ok: false, reason: 'expired' };
+    // AUTH-7 defense in depth: a token minted before the mode or the SSO-domain policy
+    // changed must not become a session now. The token is left unconsumed; it simply
+    // cannot be redeemed while the policy stands.
+    if (found.purpose !== 'alias' && !authModeSupportsMagicLink(this.config.AUTH_MODE)) {
+      return { ok: false, reason: 'sso_required' };
+    }
+    if (await this.requiresSso(found.email)) return { ok: false, reason: 'sso_required' };
 
     const redeemed = await this.repo.redeemMagicLink(tokenHash, now);
     if (!redeemed) return { ok: false, reason: 'used' };
@@ -172,7 +215,7 @@ export class AuthService {
         ip: meta.ip ?? null,
         userAgent: meta.userAgent ?? null,
       });
-      const session = await this.createSession(user, meta, existingSessionId ?? null);
+      const session = await this.createSession(user, meta, existingSessionId ?? null, 'magic_link');
       await this.repo.updateUserLastSeen(user.id, now);
       return {
         ok: true,
@@ -196,7 +239,7 @@ export class AuthService {
       if (artifact && artifact.deletedAt === null) redirectTo = `/a/${artifact.slug}`;
     }
 
-    const session = await this.createSession(user, meta, existingSessionId ?? null);
+    const session = await this.createSession(user, meta, existingSessionId ?? null, 'magic_link');
     await this.repo.updateUserLastSeen(user.id, now);
     await recordAudit(this.repo, {
       ts: now,
@@ -253,6 +296,8 @@ export class AuthService {
     user: User,
     meta: RequestMeta,
     rotateExistingSessionId: string | null,
+    /** AUTH-3: which sign-in path established this session; shown in Settings → Sessions. */
+    authMethod: SessionAuthMethod,
   ): Promise<{ session: Session; token: string }> {
     const now = Date.now();
     if (rotateExistingSessionId) {
@@ -269,6 +314,7 @@ export class AuthService {
       revokedAt: null,
       userAgent: meta.userAgent ?? null,
       ip: meta.ip ?? null,
+      authMethod,
     };
     await this.repo.insertSession(session);
     if (this.email.enabled) {
@@ -302,6 +348,8 @@ export class AuthService {
   async revokeSessionById(user: User, sessionId: string): Promise<boolean> {
     const revoked = await this.repo.revokeSession(user.id, sessionId, Date.now());
     if (revoked > 0) {
+      // AUTH-3: the revoked cookie's SSE, collab, and inbox streams close now, on every pod.
+      this.broker?.sessionRevoked(user.id, sessionId);
       await recordAudit(this.repo, {
         ts: Date.now(),
         actorType: 'human',
@@ -414,7 +462,7 @@ export class AuthService {
     const emails = await this.repo.allEmailsForUser(user.id);
     await this.repo.activateGrantsForEmails(emails, Date.now());
     await this.repo.activateFolderGrantsForEmails(emails, Date.now());
-    const session = await this.createSession(user, meta, null);
+    const session = await this.createSession(user, meta, null, 'oidc');
     await recordAudit(this.repo, {
       ts: Date.now(),
       actorType: 'human',
@@ -442,7 +490,7 @@ export class AuthService {
     const emails = await this.repo.allEmailsForUser(user.id);
     await this.repo.activateGrantsForEmails(emails, Date.now());
     await this.repo.activateFolderGrantsForEmails(emails, Date.now());
-    const session = await this.createSession(user, meta, null);
+    const session = await this.createSession(user, meta, null, 'local');
     await recordAudit(this.repo, {
       ts: Date.now(),
       actorType: 'human',

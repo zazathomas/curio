@@ -37,6 +37,8 @@ Operators can set a server-wide retention sweep (`RETENTION_DAYS`) and a restore
 
 Roles, from least to most privileged: **viewer**, **contributor** (can comment and submit proposals), **editor**, **co-owner**, **owner**. Grants are made to emails, verified aliases, folders, or groups, optionally time-bounded (`expires_in_hours` / `expires_at`); expired grants stop at read time and their live streams are closed by the sweeper.
 
+An email invite creates a **pending grant** and tells the recipient one of two ways. In `magic_link` deployments they get a single-use sign-in link; in `oidc` and `plugin` deployments they get a link-less notice and the grant activates on their first SSO sign-in; `hybrid` deployments pick per domain (`POLICY_SSO_DOMAINS`). Agents always send the policy default. Each session records which path signed it in, visible under **Settings → Active sessions**, and pinning a domain to SSO signs out its existing magic-link sessions and drops verified aliases in it. Revoking a session also closes the live streams it opened. See [Invite Delivery](authentication.md#invite-delivery-magic-link-or-sso-notice).
+
 A **public link** lets anonymous visitors see the current version only. Enabling one hides comments, and anonymous visitors never get storage, `ai.complete`, or connectors. Public links can be disabled server-wide (`POLICY_PUBLIC_LINKS`), and `EMBED_FRAME_ANCESTORS` controls which origins may embed them. Unauthorized requests return uniform denials that do not reveal whether an artifact exists.
 
 See [Human Confirmations & Proposal Lock](agents.md#human-confirmations-hl-2--proposal-lock) for how agent-initiated sharing is gated.

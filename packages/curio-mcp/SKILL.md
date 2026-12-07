@@ -105,7 +105,7 @@ appear in `tools/list` at all.
 | `curio_versions` | `curio:read` | Version history metadata |
 | `curio_sharing` | `curio:read` | Grants, public link, share lock, capabilities |
 | `curio_whoami` | `curio:read` | Token scopes, limits, enabled capabilities, vendored libraries |
-| `curio_share` | `curio:share` | Invite emails or `groups` at `viewer` / `contributor` / `editor` / `co_owner`; optional `expires_in_hours` (1-8760) or `expires_at` for a time-bounded grant |
+| `curio_share` | `curio:share` | Invite emails or `groups` at `viewer` / `contributor` / `editor` / `co_owner`; optional `expires_in_hours` (1-8760) or `expires_at` for a time-bounded grant. Each result reports `delivery`: `magic_link` (sign-in link emailed) or `sso` (link-less notice; recipient signs in through OIDC/plugin). Omit `delivery`: agents always send the policy default |
 | `curio_revoke` | `curio:share` | Revoke access for emails or `groups` |
 | `curio_delete` | `curio:delete` | Soft delete (7-day default grace, configurable; blocked if under legal hold) |
 | `curio_comments_list` | `curio:read` | Read comment threads with anchors (fenced as untrusted content) |
@@ -152,6 +152,12 @@ All 6 structured `anchor` shapes accepted on root comments:
 - **Time-bounded grants.** `curio_share` accepts `expires_in_hours` or `expires_at`. Expired
   grants stop working at read time and their live streams are closed by the sweeper, so a JIT
   invite room drops without anyone revoking it.
+- **Invite delivery.** The auth mode decides how invitees are told: `magic_link` modes email a
+  sign-in link, `oidc`/`plugin` modes email a link-less notice (`sso`) and the grant activates on
+  the recipient's first SSO sign-in, `hybrid` picks per domain (`POLICY_SSO_DOMAINS`). Agents
+  cannot override the default; a `delivery` that differs from it returns
+  `403 invite_delivery_override_denied`, and `sso_required` means that address can only ever
+  sign in through SSO.
 - **Templates.** `curio_list(scope: "templates")` (optionally with `category`) lists org
   templates you can read. A human instantiates one from Gallery → Templates or the New artifact
   modal; the copy records `forked_from`.

@@ -46,6 +46,7 @@ import type {
   PendingEditRequest,
   PendingEditStatus,
   Session,
+  SessionAuthMethod,
   SettingRow,
   StorageNamespace,
   StorageRecord,
@@ -211,7 +212,13 @@ function mapSession(row: Record<string, unknown>): Session {
     revokedAt: numOrNull(row.revoked_at),
     userAgent: strOrNull(row.user_agent),
     ip: strOrNull(row.ip),
+    authMethod: sessionAuthMethod(row.auth_method),
   };
+}
+
+/** Only the three known values map through; anything else (or NULL) reads as unknown. */
+function sessionAuthMethod(value: unknown): SessionAuthMethod | null {
+  return value === 'magic_link' || value === 'oidc' || value === 'local' ? value : null;
 }
 
 function mapMagicLink(row: Record<string, unknown>): MagicLink {
@@ -701,6 +708,32 @@ export class Repo {
     return changes;
   }
 
+  /**
+   * AUTH-7: drop verified aliases whose domain became SSO-only, so a non-SSO primary
+   * identity can no longer reach grants addressed to that domain. Returns one entry per
+   * removed alias with the artifacts that had an active grant on it (for stream revocation).
+   */
+  async deleteAliasesForDomains(domains: string[]): Promise<{ userId: string; email: string; artifactIds: string[] }[]> {
+    if (domains.length === 0) return [];
+    const wanted = new Set(domains.map((domain) => domain.toLowerCase()));
+    const rows = await this.query.all<Record<string, unknown>>(sql`SELECT * FROM user_aliases`);
+    const removed: { userId: string; email: string; artifactIds: string[] }[] = [];
+    for (const alias of rows.map(mapAlias)) {
+      const domain = alias.email.split('@')[1] ?? '';
+      if (!wanted.has(domain)) continue;
+      const grants = await this.query.all<{ artifact_id: string }>(
+        sql`SELECT artifact_id FROM grants WHERE principal_kind = 'email' AND principal = ${alias.email} AND status = 'active'`,
+      );
+      const { changes } = await this.query.run(
+        sql`DELETE FROM user_aliases WHERE user_id = ${alias.userId} AND email = ${alias.email}`,
+      );
+      if (changes > 0) {
+        removed.push({ userId: alias.userId, email: alias.email, artifactIds: grants.map((row) => String(row.artifact_id)) });
+      }
+    }
+    return removed;
+  }
+
   /** All emails (primary + verified aliases) owned by a user, lowercased. */
   async allEmailsForUser(userId: string): Promise<string[]> {
     const user = await this.findUserById(userId);
@@ -714,8 +747,8 @@ export class Repo {
   /* ------------------------------ sessions ----------------------------- */
 
   async insertSession(session: Session): Promise<void> {
-    await this.query.run(sql`INSERT INTO sessions (id, user_id, token_hash, created_at, last_seen_at, expires_at, revoked_at, user_agent, ip)
-      VALUES (${session.id}, ${session.userId}, ${session.tokenHash}, ${session.createdAt}, ${session.lastSeenAt}, ${session.expiresAt}, ${session.revokedAt}, ${session.userAgent}, ${session.ip})`);
+    await this.query.run(sql`INSERT INTO sessions (id, user_id, token_hash, created_at, last_seen_at, expires_at, revoked_at, user_agent, ip, auth_method)
+      VALUES (${session.id}, ${session.userId}, ${session.tokenHash}, ${session.createdAt}, ${session.lastSeenAt}, ${session.expiresAt}, ${session.revokedAt}, ${session.userAgent}, ${session.ip}, ${session.authMethod})`);
   }
 
   async findSessionByTokenHash(tokenHash: string): Promise<Session | undefined> {
@@ -746,6 +779,46 @@ export class Repo {
       sql`UPDATE sessions SET revoked_at = ${ts} WHERE user_id = ${userId} AND revoked_at IS NULL`,
     );
     return changes;
+  }
+
+  /**
+   * AUTH-7: revoke every live magic-link session belonging to a user whose primary email is
+   * in one of `domains`. Domain matching happens in JS (like `expireGrantsOutsideDomains`)
+   * so the query stays dialect-neutral; the candidate set is only live magic-link rows.
+   */
+  async revokeMagicLinkSessionsForDomains(
+    domains: string[],
+    ts: number,
+  ): Promise<{ userId: string; email: string; sessions: number; sessionIds: string[] }[]> {
+    if (domains.length === 0) return [];
+    const rows = await this.query.all<{ id: string; user_id: string; email: string }>(
+      sql`SELECT s.id, s.user_id, u.email FROM sessions s JOIN users u ON u.id = s.user_id
+        WHERE s.auth_method = 'magic_link' AND s.revoked_at IS NULL AND s.expires_at > ${ts}`,
+    );
+    const wanted = new Set(domains.map((domain) => domain.toLowerCase()));
+    const byUser = new Map<string, { userId: string; email: string; ids: string[] }>();
+    for (const row of rows) {
+      const email = String(row.email).toLowerCase();
+      const domain = email.split('@')[1] ?? '';
+      if (!wanted.has(domain)) continue;
+      const entry = byUser.get(String(row.user_id)) ?? { userId: String(row.user_id), email, ids: [] };
+      entry.ids.push(String(row.id));
+      byUser.set(entry.userId, entry);
+    }
+    const revoked: { userId: string; email: string; sessions: number; sessionIds: string[] }[] = [];
+    for (const entry of byUser.values()) {
+      const sessionIds: string[] = [];
+      for (const id of entry.ids) {
+        const { changes } = await this.query.run(
+          sql`UPDATE sessions SET revoked_at = ${ts} WHERE id = ${id} AND revoked_at IS NULL`,
+        );
+        if (changes > 0) sessionIds.push(id);
+      }
+      if (sessionIds.length > 0) {
+        revoked.push({ userId: entry.userId, email: entry.email, sessions: sessionIds.length, sessionIds });
+      }
+    }
+    return revoked;
   }
 
   /**

@@ -235,16 +235,18 @@ export async function createApp(options: CreateAppOptions): Promise<CurioApp> {
   const metrics = new Metrics();
   const email = new EmailService(config, logger);
   // AD-2: reconciliation notifies affected owners (SMTP, or the plugin when SMTP is off).
+  const broker = new Broker();
   const policy = new PolicyService(repo, config, {
     email,
     identityPlugin,
     logger,
     baseUrl: config.baseUrl,
+    broker,
   });
   await policy.seedDefaults();
-  const auth = new AuthService(repo, config, email, logger);
+  const auth = new AuthService(repo, config, email, logger, policy);
   const limiter = new RateLimiter();
-  const broker = new Broker();
+  auth.setBroker(broker);
   const agents = new AgentRegistry(repo);
   const artifacts = new ArtifactService({
     repo,
@@ -436,7 +438,7 @@ export async function createApp(options: CreateAppOptions): Promise<CurioApp> {
 
   // Executors run the real action once a human approves.
   confirmations.registerExecutor('share', async (action) => {
-    const { emails, groups, role, expires_in_hours, expires_at } = sharePayload(action);
+    const { emails, groups, role, expires_in_hours, expires_at, delivery } = sharePayload(action);
     const owner = await repo.findUserById(action.requestedBy);
     if (!owner || !action.artifactId) throw new ServiceError(400, 'invalid_request', 'Cannot resolve the share request.');
     const artifact = await repo.findArtifactById(action.artifactId);
@@ -461,6 +463,7 @@ export async function createApp(options: CreateAppOptions): Promise<CurioApp> {
         role,
         ...(expires_in_hours !== undefined ? { expires_in_hours } : {}),
         ...(expires_at !== undefined ? { expires_at } : {}),
+        ...(delivery !== undefined ? { delivery } : {}),
       },
       { skipGate: true },
     );

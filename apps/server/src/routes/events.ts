@@ -128,7 +128,8 @@ export function eventsRoutes(deps: EventsDeps): Hono<AppEnv> {
     let subscription;
     try {
       subscription = deps.broker.subscribe(
-        { artifactId, userId, publicLink, deliver: enqueue },
+        // AUTH-3: a session-backed stream closes when that session is revoked.
+        { artifactId, userId, sessionId: actor.sessionId ?? null, publicLink, deliver: enqueue },
         subscriberLimits,
       );
     } catch (error) {

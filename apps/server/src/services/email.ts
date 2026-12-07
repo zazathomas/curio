@@ -13,6 +13,7 @@ import { artifactKindLabel } from '@curio/shared';
 export type EmailKind =
   | 'magic_link'
   | 'invitation'
+  | 'invitation_sso'
   | 'sharing_changed'
   | 'token_created'
   | 'token_revoked'
@@ -171,6 +172,42 @@ export class EmailService {
       'Curio — agent artifacts platform',
     );
     return { to: input.to, subject, text, html, kind: 'invitation' };
+  }
+
+  /**
+   * AUTH-7 link-less invite for SSO-only recipients: the artifact URL only, never a
+   * sign-in token. The recipient signs in through OIDC or the identity plugin.
+   */
+  invitationSso(input: {
+    to: string;
+    inviterEmail: string;
+    title: string;
+    type: string;
+    role: string;
+    expiresAt: number;
+    artifactUrl: string;
+    reportUrl: string;
+  }): EmailMessage {
+    const subject = `${input.inviterEmail} shared "${input.title}" with you on Curio`;
+    const expiry = new Date(input.expiresAt).toISOString().slice(0, 10);
+    const text = [
+      `${input.inviterEmail} invited you to collaborate on a Curio artifact.`,
+      '',
+      `Title: ${input.title}`,
+      `Type: ${artifactKindLabel(input.type)}`,
+      `Role: ${input.role}`,
+      `Invitation expires: ${expiry}`,
+      '',
+      `Open it with your organization sign-in: ${input.artifactUrl}`,
+      '',
+      `Report abuse: ${input.reportUrl}`,
+    ].join('\n');
+    const html = layout(
+      `You have been invited to "${input.title}"`,
+      `<p style="margin:0 0 8px">${escapeHtml(input.inviterEmail)} invited you to collaborate on a Curio artifact.</p><ul style="margin:8px 0 16px;padding-left:20px"><li>Title: ${escapeHtml(input.title)}</li><li>Type: ${escapeHtml(artifactKindLabel(input.type))}</li><li>Role: ${escapeHtml(input.role)}</li><li>Expires: ${escapeHtml(expiry)}</li></ul>${button(input.artifactUrl, 'Open artifact')}<p style="margin:8px 0 0;color:#6b7280">Sign in with your organization account when prompted.</p><p style="margin:8px 0 0;color:#6b7280">Report abuse: <a href="${escapeHtml(input.reportUrl)}">${escapeHtml(input.reportUrl)}</a></p>`,
+      'Curio — agent artifacts platform',
+    );
+    return { to: input.to, subject, text, html, kind: 'invitation_sso' };
   }
 
   sharingChanged(input: {

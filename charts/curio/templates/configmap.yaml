@@ -22,6 +22,8 @@ data:
   POLICY_EMAIL_DOMAINS: {{ .Values.config.policyEmailDomains | quote }}
   POLICY_AGENT_SHARE_CONFIRMATION: {{ .Values.config.policyAgentShareConfirmation | quote }}
   POLICY_EDITORS_CAN_INVITE: {{ .Values.config.policyEditorsCanInvite | quote }}
+  POLICY_SSO_DOMAINS: {{ .Values.config.policySsoDomains | quote }}
+  POLICY_INVITE_DELIVERY_OVERRIDE: {{ .Values.config.policyInviteDeliveryOverride | quote }}
   CDN_ALLOWLIST: {{ .Values.config.cdnAllowlist | quote }}
   CAP_DOWNLOADS: {{ .Values.config.capDownloads | quote }}
   CAP_STORAGE: {{ .Values.config.capStorage | quote }}

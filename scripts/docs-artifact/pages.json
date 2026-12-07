@@ -85,7 +85,7 @@
     "nav": "Authentication",
     "title": "Authentication & Identity Modes",
     "path": "docs/authentication.md",
-    "summary": "Choose local, magic-link, OIDC, or plugin authentication; configure identity provisioning."
+    "summary": "Choose local, magic-link, OIDC, or plugin authentication; decide how invites reach people; configure identity provisioning."
   },
   {
     "id": "configuration",

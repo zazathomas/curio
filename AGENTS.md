@@ -40,8 +40,11 @@ Never weaken, bypass, or defer these controls—not even temporarily for dev con
    - Transfer a dedicated `MessageChannel` `port2` on iframe `load` via `postMessage({ type: "curio:init" }, "*", [port2])` and send all capability calls exclusively over that port.
    - Validate every bridge message with Zod in the parent frame, enforce the version's declared `capabilities` and live deployment policy, require per-viewer consent (`RT-4`) for `storage`/`ai.complete` and per-action consent for `connectors`, and never expose `artifact_id` to iframe JS.
 
-3. **Scanner-Safe Magic Links & OAuth 2.1 (`AUTH-2`, `AI-3`)**
+3. **Scanner-Safe Magic Links, SSO-Only Invites & OAuth 2.1 (`AUTH-2`, `AUTH-7`, `AI-3`)**
    - `GET /auth/verify?token=...` must **never** mutate database state or consume the token. Only `POST /auth/verify` atomically redeems it, rotates the session ID, and redirects.
+   - A magic link must never stand in for the IdP. In `oidc`/`plugin` modes `issueMagicLink` refuses `signin`/`invite` purposes and invites go out as link-less `sso` notices; addresses in `POLICY_SSO_DOMAINS` never receive a magic link in any mode. `POST /auth/verify` must re-check both rules at redeem time and refuse with `sso_required` **without consuming the token**. Only `alias` verification stays available in SSO-only modes (never for SSO-only domains).
+   - Invite `delivery` is resolved once, in `SharingService.invite`, from the auth-mode ceiling (`inviteDeliveryCeiling`) and `POLICY_SSO_DOMAINS`. Agents may never request a non-default delivery (`403 invite_delivery_override_denied`, raised **before** any `HL-2` row is queued); humans only under `POLICY_INVITE_DELIVERY_OVERRIDE=true`. `identityPlugin.notify` must receive the artifact URL, never a sign-in token.
+   - Adding a domain to `POLICY_SSO_DOMAINS` must reconcile existing state: revoke live `auth_method = 'magic_link'` sessions whose primary email is in the domain, drop verified `user_aliases` in the domain, audit each (`policy.sso_sessions_revoked`, `policy.sso_alias_removed`), and close the affected live streams. Never sweep sessions with a NULL (pre-`0032`) `auth_method`.
    - `POST /oauth/authorize` must validate `client_id` and `redirect_uri` before emitting any redirect (including `deny` and error paths) and reject cross-origin `Origin` headers.
    - Replaying any rotated OAuth refresh token must immediately revoke the entire `family_id` and write a high-severity audit entry.
 
@@ -57,6 +60,7 @@ Never weaken, bypass, or defer these controls—not even temporarily for dev con
 
 6. **WebSocket Co-Editing, Assets, Exports & Prompt-Injection Fencing (`ED-2`, `CM-7`, `EX-2`, `ST-6`, `CO-4`)**
    - WebSocket upgrades on `/ws/collab/:slug` must strictly check `Origin === BASE_URL`, authenticate via `HttpOnly` session cookie only (ignore query tokens), cache grants for at most 60 s, re-check per batch, and disconnect/downgrade within 1 second on revocation.
+   - Every session-backed live stream (SSE `/api/artifacts/:slug/events`, Yjs collab, `/api/v1/agents/events`) must subscribe with its `sessionId`, and every path that revokes a session (Settings, `POLICY_SSO_DOMAINS` sweep, SCIM/operator deactivation) must call `broker.sessionRevoked(userId, sessionId | null)` so those streams close on every replica. Token-, plugin-, and anonymous streams carry `sessionId: null` and must never be matched.
    - Wrap user-entered data returned to agents (`curio_storage_read`, `curio_comments_list`, `include_pending`) in explicit `<untrusted_*>` delimiters.
    - Sniff uploaded image MIME types by magic bytes, re-encode with `sharp` (or sanitize SVG), and block external sharing/public links while any asset has `scan_state !== "clean"`.
    - Run exports in the no-network worker with hard timeout/memory caps, neutralize spreadsheet formula prefixes (`=`, `+`, `-`, `@`, `\t`, `\r`), and enforce fixed safe ZIP paths.
@@ -98,6 +102,9 @@ Never weaken, bypass, or defer these controls—not even temporarily for dev con
 - **Offline Vendored Libs Drift**: Always verify rendered artifacts in Playwright with all non-localhost network requests aborted.
 - **Ambiguous `curio_patch` Replacements**: Never use `String.prototype.replace` blindly; always count occurrences and require **exactly one** match per search block.
 - **Email Normalization & Aliases**: Always `.trim().toLowerCase()` emails on ingest and lookup, and match grants against `users.email`, verified `user_aliases.email`, folders, and groups.
+- **Session Provenance (`AUTH-3`)**: `createSession` requires an explicit `authMethod` (`magic_link`, `oidc`, `local`); never default it. `GET /api/v1/sessions` returns it as `auth_method` and the Settings badge depends on it.
+- **Invite Delivery Must Not Be Decided in a Route**: REST, MCP, and the `HL-2` executor all pass `delivery` through to `SharingService.invite`; the executor re-validates it as `via: 'agent'` so a policy change between queueing and approval fails closed. Keep `resolveDelivery` the only place that interprets the ceiling, `POLICY_SSO_DOMAINS`, and `POLICY_INVITE_DELIVERY_OVERRIDE`.
+- **Policy Env Keys Live in Four Places**: a new `POLICY_*` key needs `config.ts`, `PolicyValues`/`POLICY_KEYS`/`envPolicy`, `policyUpdateSchema` in `packages/shared`, the Operator → Policies page, **and** the container config (`charts/curio/values.yaml` + `templates/configmap.yaml`, `docker-compose.yml`, `docker-compose.sqlite.yml`). Run `./scripts/helm-verify.sh` after chart edits.
 - **`AUTH_MODE=local` Exposure**: Refuse to start if `LOCAL_DEV_AUTO_LOGIN` is enabled on a non-loopback host unless `ALLOW_NON_LOOPBACK_LOCAL_AUTH=true`. Never trust `X-Forwarded-For`/`Host` for loopback checks—use real socket peer address.
 - **Bundle Path Traversal**: Validate every key in `files` against `..`, leading `/`, `\\`, null bytes, drive letters, and URL/network prefixes before reading, storing, transpiling, or zipping.
 - **SVG Sanitization Gaps**: Strip `<script>`, all `on*` attributes, `<foreignObject>`, `javascript:`/`data:` URLs, and external `href`/`xlink:href` (permit only `#fragment` refs).
@@ -114,4 +121,4 @@ Never weaken, bypass, or defer these controls—not even temporarily for dev con
    - `./scripts/helm-verify.sh` when touching `charts/curio/`.
 2. **Verify Postgres 16 parity**: Whenever changing `apps/server/src/db/`, migrations, or `services/`, run `TEST_DATABASE_URL=... pnpm test` against Postgres 16.
 3. **Test security invariants explicitly**: Every security rule in Section 2 must have a dedicated regression test.
-4. **Keep commits and changes focused**: Avoid unrelated refactors, keep functions small and readable, and keep `docs/PRD.md`, `README.md`, and `packages/curio-mcp/SKILL.md` in sync with contract changes.
+4. **Keep commits and changes focused**: Avoid unrelated refactors, keep functions small and readable, and keep `docs/PRD.md`, `README.md`, and `packages/curio-mcp/SKILL.md` in sync with contract changes. `skills/curio/SKILL.md` is a tested byte-for-byte mirror of `packages/curio-mcp/SKILL.md`; copy it after every edit.

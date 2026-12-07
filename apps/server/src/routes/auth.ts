@@ -20,7 +20,7 @@ import { checkRateLimit, RATE_LIMITS, type RateLimiter } from '../middleware/rat
 import { clientIp } from '../middleware/auth.js';
 import { VERIFY_AUTOSUBMIT_SCRIPT } from '../middleware/security.js';
 import { localLoginRequestSchema, magicLinkRequestSchema } from '@curio/shared';
-import type { PolicyService } from '../services/policy.js';
+import { emailRequiresSso, type PolicyService } from '../services/policy.js';
 import { renderServerErrorHtml } from './errorHtml.js';
 import type { Logger } from '../logger.js';
 import { isLoopbackHost } from '../config.js';
@@ -95,13 +95,16 @@ export function verifyPage(token: string, valid: boolean, message?: string): str
 </main></body></html>`;
 }
 
-const LINK_FAILURE_MESSAGES: Record<'invalid' | 'used' | 'expired', string> = {
+type LinkFailureReason = 'invalid' | 'used' | 'expired' | 'sso_required';
+
+const LINK_FAILURE_MESSAGES: Record<LinkFailureReason, string> = {
   invalid: 'This sign-in link is invalid. Request a new one.',
   used: 'This sign-in link has already been used. Request a new one.',
   expired: 'This sign-in link has expired. Request a new one.',
+  sso_required: 'This address signs in with your organization account. Go to the sign-in page and choose single sign-on.',
 };
 
-function linkFailureMessage(reason: 'invalid' | 'used' | 'expired'): string {
+function linkFailureMessage(reason: LinkFailureReason): string {
   return LINK_FAILURE_MESSAGES[reason];
 }
 
@@ -178,9 +181,13 @@ export function authRoutes(deps: AuthRouteDeps): Hono<AppEnv> {
       return c.json({ error: 'rate_limited', retry_after: denial.retryAfterSeconds }, 429);
     }
 
+    // Uniform response: never reveal that this deployment does not use magic links for
+    // a given address, that the address is SSO-only (AUTH-7), or account existence (AC-8).
     if (!authModeSupportsMagicLink(config.AUTH_MODE)) {
-      // Uniform response: never reveal that this deployment does not use magic links for
-      // a given address, and never reveal account existence (AC-8).
+      return c.json({ ok: true, message: 'Check your email for a sign-in link.' });
+    }
+    const policyValues = await deps.policy.get();
+    if (emailRequiresSso(email, policyValues.POLICY_SSO_DOMAINS)) {
       return c.json({ ok: true, message: 'Check your email for a sign-in link.' });
     }
 

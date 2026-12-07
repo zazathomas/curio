@@ -22,7 +22,7 @@ Guides for using Curio, connecting coding agents, and running it for a team. The
 ## Operate
 
 - **[Deployment & Operations (`deployment.md`)](./deployment.md)** — Local SQLite, single-node TLS + `RENDER_ORIGIN`, Team Docker Compose (Postgres 16 least-privilege role + no-network export worker), Kubernetes Helm chart, S3 offload, and the operator runbook.
-- **[Authentication & Identity Plugins (`authentication.md`)](./authentication.md)** — Configure `local`, `magic_link`, `oidc`, `hybrid`, `plugin` (Tailscale `WhoIs`, `tailscale serve`, Aperture `gateway-assertion`, custom ESM plugins), SCIM 2.0, and email aliases.
+- **[Authentication & Identity Plugins (`authentication.md`)](./authentication.md)** — Configure `local`, `magic_link`, `oidc`, `hybrid`, `plugin` (Tailscale `WhoIs`, `tailscale serve`, Aperture `gateway-assertion`, custom ESM plugins), how invites reach people (magic link vs SSO notice, `POLICY_SSO_DOMAINS`), SCIM 2.0, and email aliases.
 - **[Configuration Reference (`configuration.md`)](./configuration.md)** — Every environment variable with its default, grouped by area.
 - **[Monitoring, Logging & Audit (`monitoring.md`)](./monitoring.md)** — `/healthz` & `/readyz` probes, Prometheus `/metrics` scrape config & alert rules, structured JSON log redaction, and hash-chained audit log verification & SIEM JSONL export.
 - **[Production Readiness Guide (`production-readiness.md`)](./production-readiness.md)** — Pre-launch security, Postgres 16 least-privilege setup, multi-replica assets/exports, monitoring, and Go/No-Go checklist.

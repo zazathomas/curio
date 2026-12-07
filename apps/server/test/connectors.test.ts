@@ -96,7 +96,7 @@ afterEach(async () => {
 
 async function sessionFor(h: Harness, email: string): Promise<{ cookie: string; userId: string }> {
   const user = await h.curio.deps.auth.provisionUser(email);
-  const session = await h.curio.deps.auth.createSession(user, {}, null);
+  const session = await h.curio.deps.auth.createSession(user, {}, null, 'oidc');
   return { cookie: session.token, userId: user.id };
 }
 

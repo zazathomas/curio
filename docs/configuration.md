@@ -99,6 +99,8 @@ Required unless `AUTH_MODE=local`. Without SMTP the fallback transport can print
 | `POLICY_EMAIL_DOMAINS` | empty | Restrict email invites to comma-separated domains. |
 | `POLICY_AGENT_SHARE_CONFIRMATION` | `all` | When agent shares need human confirmation: `all`, `external`, or `off`. See [Human Confirmations](agents.md#human-confirmations-hl-2--proposal-lock). |
 | `POLICY_EDITORS_CAN_INVITE` | `true` | Allow editors to add or modify grants. |
+| `POLICY_SSO_DOMAINS` | empty | Comma-separated domains whose users sign in through SSO only (OIDC or the identity plugin). Invites to them are link-less notices; magic links are never issued or redeemed for them, and adding a domain signs out its existing magic-link sessions and drops verified aliases in it. See [Invite delivery](authentication.md#invite-delivery-magic-link-or-sso-notice). |
+| `POLICY_INVITE_DELIVERY_OVERRIDE` | `false` | `hybrid` / plugin-hybrid only: let a signed-in user pick `magic_link` or `sso` per invite. Agents always send the policy default. |
 | `INVITE_EXPIRY_DAYS` | `30` | Lifetime of pending email invites. |
 | `MAX_GRANTS_PER_ARTIFACT` | `50` | Cap on direct grants per artifact. |
 | `MAX_VERSIONS_PER_ARTIFACT` | `0` (unlimited) | Server-wide ceiling on the per-artifact version cap. |

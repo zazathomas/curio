@@ -376,13 +376,27 @@ export function apiRoutes(deps: ApiDeps): Hono<AppEnv> {
     });
   });
 
+  /** Row shape of `GET /api/v1/sessions`; `auth_method` is the AUTH-3 sign-in path. */
+  interface SessionView {
+    id: string;
+    created_at: number;
+    last_seen_at: number;
+    expires_at: number;
+    revoked_at: number | null;
+    user_agent: string | null;
+    ip: string | null;
+    auth_method: 'magic_link' | 'oidc' | 'local' | 'plugin' | null;
+    current: boolean;
+    active: boolean;
+  }
+
   app.get('/api/v1/sessions', async (c) => {
     const actor = requireActor(c);
     const now = Date.now();
     // Live sessions only (WEB-6): revoked or expired sessions are excluded in SQL, before the
     // LIMIT, so a long-dead session can never push a live one off the page.
     const sessions = await deps.repo.listActiveSessions(actor.userId, now);
-    const mapped = sessions.map((session) => ({
+    const mapped: SessionView[] = sessions.map((session) => ({
       id: session.id,
       created_at: session.createdAt,
       last_seen_at: session.lastSeenAt,
@@ -390,6 +404,8 @@ export function apiRoutes(deps: ApiDeps): Hono<AppEnv> {
       revoked_at: session.revokedAt,
       user_agent: session.userAgent,
       ip: session.ip,
+      // AUTH-3: how this session was established; null for rows older than migration 0032.
+      auth_method: session.authMethod,
       current: session.id === actor.sessionId,
       active: session.revokedAt === null && session.expiresAt > now,
     }));
@@ -408,6 +424,9 @@ export function apiRoutes(deps: ApiDeps): Hono<AppEnv> {
         revoked_at: null,
         user_agent: actor.userAgent ?? null,
         ip: actor.ip ?? null,
+        // Cookie-less identities are re-resolved per request, so the "session" is the plugin
+        // (or loopback auto-login) itself.
+        auth_method: actor.authSource === 'plugin' ? 'plugin' : 'local',
         current: true,
         active: true,
       });
@@ -774,6 +793,7 @@ export function apiRoutes(deps: ApiDeps): Hono<AppEnv> {
       role: body.role as never,
       ...(body.expires_in_hours === undefined ? {} : { expires_in_hours: body.expires_in_hours }),
       ...(body.expires_at === undefined ? {} : { expires_at: body.expires_at }),
+      ...(body.delivery === undefined ? {} : { delivery: body.delivery }),
     });
     return c.json(result);
   });
@@ -1333,11 +1353,22 @@ export function apiRoutes(deps: ApiDeps): Hono<AppEnv> {
       };
 
       // Subscribe before querying replay so zero live events are missed across the boundary.
-      const subscription = deps.broker.subscribeUser(actor.userId, (event) => {
-        if (actor.artifactScope && !actor.artifactScope.includes(event.artifact_slug)) return;
-        queue.push(event);
-        notify();
-      });
+      const subscription = deps.broker.subscribeUser(
+        actor.userId,
+        (event) => {
+          if (actor.artifactScope && !actor.artifactScope.includes(event.artifact_slug)) return;
+          queue.push(event);
+          notify();
+        },
+        {
+          // AUTH-3: a browser-session inbox stream ends when that session is revoked.
+          sessionId: actor.sessionId ?? null,
+          onSessionRevoked: () => {
+            closed = true;
+            notify();
+          },
+        },
+      );
 
       stream.onAbort(() => {
         closed = true;

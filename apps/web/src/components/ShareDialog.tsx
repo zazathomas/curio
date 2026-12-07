@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react';
 import { CurioSelect } from './CurioSelect';
 import * as Dialog from '@radix-ui/react-dialog';
+import type { InviteDelivery } from '@curio/shared/schemas';
 import { api, ApiError, type GrantSummary } from '../lib/api';
 import { expiryBadge, expiryBadgeClass } from '../lib/expiry';
 
@@ -19,6 +20,29 @@ const DURATIONS = [
 
 /** Loose email shape check for inline validation; the server remains the authority. */
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+
+/** AUTH-7: what the server told us about invite delivery for this deployment. */
+interface DeliveryView {
+  options: InviteDelivery[];
+  sso_domains: string[];
+  override_allowed: boolean;
+}
+
+const DELIVERY_LABELS: Record<InviteDelivery, string> = {
+  sso: 'Single sign-on',
+  magic_link: 'Email link',
+};
+
+/** Mirror of the server's default: SSO-only domains and SSO-only modes get the notice. */
+function defaultDelivery(email: string, view: DeliveryView): InviteDelivery | null {
+  if (view.options.length === 0) return null;
+  const sso = view.options.includes('sso');
+  const magic = view.options.includes('magic_link');
+  const domain = email.trim().toLowerCase().split('@')[1] ?? '';
+  const ssoOnly = domain.length > 0 && view.sso_domains.includes(domain);
+  if (sso && (!magic || ssoOnly)) return 'sso';
+  return magic ? 'magic_link' : 'sso';
+}
 
 /** Convert a `datetime-local` value into an ISO timestamp (or null when empty). */
 function customExpiryIso(value: string): string | undefined {
@@ -45,6 +69,9 @@ export function ShareDialog({ slug, onClose }: ShareDialogProps) {
   const [capabilities, setCapabilities] = useState<string[]>([]);
   const [storageMode, setStorageMode] = useState<'shared' | 'personal' | null>(null);
   const [policyPublicLinks, setPolicyPublicLinks] = useState(false);
+  // AUTH-7: delivery ceiling + SSO-only domains; `deliveryChoice` is the sharer's override.
+  const [deliveryView, setDeliveryView] = useState<DeliveryView>({ options: [], sso_domains: [], override_allowed: false });
+  const [deliveryChoice, setDeliveryChoice] = useState<InviteDelivery | null>(null);
   const [email, setEmail] = useState('');
   // AC-7: groups are grant principals alongside email addresses.
   const [groupName, setGroupName] = useState('');
@@ -75,6 +102,7 @@ export function ShareDialog({ slug, onClose }: ShareDialogProps) {
       setArtifactExpiresAt(result.expires_at ?? null);
       setCapabilities(result.capabilities);
       setPolicyPublicLinks(result.policy_public_links);
+      setDeliveryView(result.invite_delivery ?? { options: [], sso_domains: [], override_allowed: false });
     } catch (err) {
       setError(err instanceof ApiError ? err.message : 'Could not load sharing settings.');
     }
@@ -105,24 +133,36 @@ export function ShareDialog({ slug, onClose }: ShareDialogProps) {
         setError('Pick a future date and time for the custom access window.');
         return;
       }
-      const result = (await api.share(slug, emails, role, groups, expiry)) as {
-        results?: { email: string; status: string }[];
+      // Only send `delivery` when the sharer actually deviated from the computed default;
+      // the server treats an omitted field as "policy default".
+      const fallback = emails[0] ? defaultDelivery(emails[0], deliveryView) : null;
+      const delivery = deliveryChoice && deliveryChoice !== fallback ? deliveryChoice : undefined;
+      const result = (await api.share(slug, emails, role, groups, expiry, delivery)) as {
+        results?: { email: string; status: string; delivery?: InviteDelivery }[];
       };
-      const status = result.results?.[0]?.status ?? 'invited';
+      const first = result.results?.[0];
+      const status = first?.status ?? 'invited';
       if (status === 'pending_confirmation') {
         setNotice('This share needs your confirmation. Check Confirmations to approve it.');
       } else if (status === 'blocked') {
         setNotice('The invitee’s email domain is not allowed by operator policy.');
       } else {
+        const how =
+          first?.delivery === 'sso'
+            ? ' They sign in with single sign-on; no link was emailed.'
+            : first?.delivery === 'magic_link'
+              ? ' A sign-in link was emailed.'
+              : '';
         setNotice(
-          preset && preset.hours !== null
+          (preset && preset.hours !== null
             ? `Invitation ${status === 'updated' ? 'updated' : 'sent'} with a ${preset.label.toLowerCase()} access window.`
             : status === 'updated'
               ? 'Invitation updated.'
-              : 'Invitation sent.',
+              : 'Invitation sent.') + how,
         );
       }
       setEmail('');
+      setDeliveryChoice(null);
       setGroupName('');
       setCustomExpiry('');
       await refresh();
@@ -132,6 +172,23 @@ export function ShareDialog({ slug, onClose }: ShareDialogProps) {
       setBusy(false);
     }
   };
+
+  // AUTH-7: the default follows the typed address; a selector appears only when the sharer
+  // may deviate (hybrid auth, override policy on, and the domain is not SSO-only).
+  const emailDefaultDelivery = defaultDelivery(email, deliveryView);
+  const emailDomain = email.trim().toLowerCase().split('@')[1] ?? '';
+  const emailSsoOnly = emailDomain.length > 0 && deliveryView.sso_domains.includes(emailDomain);
+  const deliverySelectable = deliveryView.options.length > 1 && deliveryView.override_allowed && !emailSsoOnly;
+  const deliveryHint =
+    emailDefaultDelivery === null
+      ? null
+      : emailSsoOnly
+        ? `${emailDomain} accounts sign in with single sign-on; no link is emailed.`
+        : deliverySelectable
+          ? null
+          : emailDefaultDelivery === 'sso'
+            ? 'Invitees sign in with single sign-on; no link is emailed.'
+            : 'Invitees receive a single-use sign-in link by email.';
 
   const inviteEmail = async (event: React.FormEvent): Promise<void> => {
     event.preventDefault();
@@ -384,12 +441,29 @@ export function ShareDialog({ slug, onClose }: ShareDialogProps) {
               />
             </div>
           ) : null}
+          {deliverySelectable ? (
+            <div>
+              <label className="block text-sm font-medium" htmlFor="share-delivery">
+                Recipient signs in with
+              </label>
+              <CurioSelect
+                id="share-delivery"
+                aria-label="Recipient signs in with"
+                value={deliveryChoice ?? emailDefaultDelivery ?? 'sso'}
+                onChange={(val) => setDeliveryChoice(val as InviteDelivery)}
+                data-testid="share-delivery"
+                options={deliveryView.options.map((option) => ({ value: option, label: DELIVERY_LABELS[option] }))}
+                className="mt-1 min-w-[9rem] py-2 text-sm"
+              />
+            </div>
+          ) : null}
           <button type="submit" disabled={busy} className="border border-[var(--color-ink)] bg-[var(--color-ink)] px-4 py-2 text-sm font-medium text-[var(--color-ink-inverted)] hover:bg-[var(--color-ink-soft)] disabled:opacity-60">
             Invite
           </button>
         </form>
         <p className="mt-1 text-xs text-[var(--color-muted)]">
           Time-bounded grants close automatically when they expire, including any open live streams.
+          {deliveryHint ? ` ${deliveryHint}` : ''}
         </p>
 
         <form className="mt-2 flex flex-wrap items-end gap-2" onSubmit={(event) => void inviteGroup(event)}>

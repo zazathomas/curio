@@ -25,7 +25,7 @@ import { isLoopbackAddress, ipInCidr, isTrustedPeer } from '../src/auth/plugins/
  */
 async function sessionFor(h: Harness, email: string): Promise<{ cookie: string; userId: string }> {
   const user = await h.curio.deps.auth.provisionUser(email);
-  const session = await h.curio.deps.auth.createSession(user, {}, null);
+  const session = await h.curio.deps.auth.createSession(user, {}, null, 'oidc');
   return { cookie: session.token, userId: user.id };
 }
 
@@ -422,6 +422,8 @@ export default {
       body: JSON.stringify({ emails: ['invitee@example.com'], role: 'viewer' }),
     });
     expect(shared.status, JSON.stringify(shared.body)).toBe(200);
+    // AUTH-7: plugin mode is SSO-only, so the invite is a link-less notice.
+    expect((shared.body as { results: { delivery: string }[] }).results[0]?.delivery).toBe('sso');
 
     // An agent share on the same artifact creates an HL-2 confirmation → notify too.
     const owner = await harness.repo.findUserByEmail('notify-owner@example.com');
@@ -445,7 +447,10 @@ export default {
       .map((line) => JSON.parse(line) as { kind: string; toEmail: string; url: string; code?: string });
     const invite = events.find((event) => event.kind === 'invite');
     expect(invite?.toEmail).toBe('invitee@example.com');
-    expect(invite?.url).toContain('/auth/verify?token=');
+    // The notice points at the artifact; the recipient signs in through the plugin and the
+    // pending grant activates then. No sign-in token ever reaches a third-party transport.
+    expect(invite?.url).toBe(`${harness.config.baseUrl}/a/${slug}`);
+    expect(JSON.stringify(events)).not.toContain('/auth/verify?token=');
     const confirmation = events.find((event) => event.kind === 'confirmation');
     expect(confirmation?.toEmail).toBe(owner?.email);
     expect(confirmation?.code).toBeTruthy();

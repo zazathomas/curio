@@ -644,6 +644,7 @@ describe('#13c: GET /api/v1/sessions filters live sessions in SQL before LIMIT 1
       revokedAt: kind === 'revoked' ? now : null,
       userAgent: `dead-${kind}`,
       ip: null,
+      authMethod: 'local',
     });
   }
 

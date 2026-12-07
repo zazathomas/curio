@@ -46,6 +46,11 @@ interface AuditEntryView {
 const POLICY_TOGGLES: { key: string; label: string; hint: string }[] = [
   { key: 'POLICY_PUBLIC_LINKS', label: 'Public links', hint: 'Allows owners to publish anonymous read-only links.' },
   { key: 'POLICY_EDITORS_CAN_INVITE', label: 'Editors can invite', hint: 'Editors may add or change grants.' },
+  {
+    key: 'POLICY_INVITE_DELIVERY_OVERRIDE',
+    label: 'Sharers may choose invite delivery',
+    hint: 'Hybrid auth only: let a signed-in user pick email link or single sign-on per invite. SSO-only domains never get an email link; agents always send the default.',
+  },
   { key: 'CAP_DOWNLOADS', label: 'Downloads capability', hint: 'Allows artifacts to declare window.curio.download.' },
   { key: 'CAP_STORAGE', label: 'Storage capability', hint: 'Allows artifacts to use per-artifact KV storage (shared or personal) after viewer consent.' },
   { key: 'CAP_AI_COMPLETE', label: 'AI completion (ai.complete)', hint: 'Proxies in-artifact completions to MODEL_BASE_URL (or viewer BYOK) within USER_DAILY_TOKENS.' },
@@ -101,6 +106,8 @@ export function AdminPage({ me }: AdminPageProps) {
   const [maxVersionsDraft, setMaxVersionsDraft] = useState('0');
   const [purgeGraceDaysDraft, setPurgeGraceDaysDraft] = useState('7');
   const [domainsDraft, setDomainsDraft] = useState('');
+  // AUTH-7: domains that must sign in through SSO (never issued magic links).
+  const [ssoDomainsDraft, setSsoDomainsDraft] = useState('');
   const [offboardUserId, setOffboardUserId] = useState('');
   const [transferTo, setTransferTo] = useState('');
   const [takedownSlug, setTakedownSlug] = useState('');
@@ -172,6 +179,11 @@ export function AdminPage({ me }: AdminPageProps) {
       setDomainsDraft(
         Array.isArray(policyResult.policy.POLICY_EMAIL_DOMAINS)
           ? (policyResult.policy.POLICY_EMAIL_DOMAINS as string[]).join(',')
+          : '',
+      );
+      setSsoDomainsDraft(
+        Array.isArray(policyResult.policy.POLICY_SSO_DOMAINS)
+          ? (policyResult.policy.POLICY_SSO_DOMAINS as string[]).join(',')
           : '',
       );
     } catch (err) {
@@ -727,6 +739,37 @@ export function AdminPage({ me }: AdminPageProps) {
               placeholder="example.com, subsidiary.example"
               className="min-w-64 flex-1 border border-[var(--color-line)] px-2 py-1"
             />
+          </li>
+          <li className="flex flex-wrap items-center gap-2">
+            <label className="font-medium" htmlFor="policy-sso-domains">
+              SSO-only domains
+            </label>
+            <input
+              id="policy-sso-domains"
+              value={ssoDomainsDraft}
+              onChange={(event) => setSsoDomainsDraft(event.target.value)}
+              onBlur={(event) => {
+                const nextDomains = event.target.value
+                  .split(',')
+                  .map((value) => value.trim().toLowerCase())
+                  .filter((value) => value.length > 0);
+                const prevDomains = Array.isArray(policy.POLICY_SSO_DOMAINS)
+                  ? (policy.POLICY_SSO_DOMAINS as string[])
+                  : [];
+                if (
+                  nextDomains.length === prevDomains.length &&
+                  nextDomains.every((domain, idx) => domain === prevDomains[idx])
+                ) {
+                  return;
+                }
+                void togglePolicy('POLICY_SSO_DOMAINS', nextDomains);
+              }}
+              placeholder="company.com"
+              className="min-w-64 flex-1 border border-[var(--color-line)] px-2 py-1"
+            />
+            <span className="text-xs text-[var(--color-muted)]">
+              Users at these domains sign in with OIDC or the identity plugin only; invites are link-less and magic links are never issued.
+            </span>
           </li>
         </ul>
 

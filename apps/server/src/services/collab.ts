@@ -415,6 +415,8 @@ export class CollabService {
     const subscription = this.deps.broker.subscribe({
       artifactId: room.artifactId,
       userId: input.actor.userId,
+      // AUTH-3: revoking the cookie session behind this socket closes it (4003).
+      sessionId: input.actor.sessionId ?? null,
       publicLink: false,
       deliver: (event) => this.handleBrokerEvent(connection, event),
     });

@@ -23,6 +23,7 @@ import {
   commentAnchorSchema,
   createArtifactSchema,
   emailSchema,
+  inviteDeliverySchema,
   MAX_GRANT_EXPIRY_HOURS,
   mcpSetGovernanceSchema,
   mcpUpdateArtifactSchema,
@@ -543,7 +544,7 @@ const TOOL_SCHEMAS: Partial<Record<McpToolName, { description: string; inputSche
   },
   curio_share: {
     description:
-      'Share an artifact with email addresses and/or groups at a role (viewer, contributor, editor). Policy-gated shares require human confirmation. Optionally time-box the grant with expires_in_hours (1-8760) or an absolute expires_at.',
+      'Share an artifact with email addresses and/or groups at a role (viewer, contributor, editor). Policy-gated shares require human confirmation. Optionally time-box the grant with expires_in_hours (1-8760) or an absolute expires_at. Each result reports its delivery: "magic_link" (emailed sign-in token) or "sso" (link-less notice; the recipient signs in through OIDC or the identity plugin). Agents always send the policy default; omit "delivery".',
     inputSchema: {
       type: 'object',
       required: ['artifact', 'role'],
@@ -561,6 +562,12 @@ const TOOL_SCHEMAS: Partial<Record<McpToolName, { description: string; inputSche
         expires_at: {
           type: 'string',
           description: 'Absolute ISO 8601 expiry in the future. Mutually exclusive with expires_in_hours.',
+        },
+        delivery: {
+          type: 'string',
+          enum: ['magic_link', 'sso'],
+          description:
+            'Invite delivery. Omit to use the policy default (recommended); a value that differs from the default is rejected for agents.',
         },
       },
     },
@@ -1265,6 +1272,8 @@ function buildServer(deps: McpDeps, actor: Actor): BuiltServer {
               // M23: time-bounded (JIT) grants.
               expires_in_hours: z.number().int().positive().max(MAX_GRANT_EXPIRY_HOURS).optional(),
               expires_at: z.string().datetime({ offset: true }).optional(),
+              // AUTH-7: the service rejects anything but the policy default for agents.
+              delivery: inviteDeliverySchema.optional(),
             })
             .refine((value) => value.emails.length > 0 || value.groups.length > 0, {
               message: 'Provide at least one email address or group.',
@@ -1279,6 +1288,7 @@ function buildServer(deps: McpDeps, actor: Actor): BuiltServer {
             role: input.role,
             ...(input.expires_in_hours === undefined ? {} : { expires_in_hours: input.expires_in_hours }),
             ...(input.expires_at === undefined ? {} : { expires_at: input.expires_at }),
+            ...(input.delivery === undefined ? {} : { delivery: input.delivery }),
           });
           return ok({
             results: result.results,

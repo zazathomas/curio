@@ -595,6 +595,7 @@ describe('SCIM 2.0 provisioning (AC-7)', () => {
       (await harness.repo.findUserById(ivyId))!,
       {},
       null,
+      'local',
     );
     const beforeRemoval = await jsonRequest(harness.app, `/api/v1/artifacts/${slug}`, {
       headers: { cookie: `curio_session=${ivySession.token}` },

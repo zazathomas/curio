@@ -81,7 +81,7 @@ Teams now work across heterogeneous coding agents (Claude Code, pi, opencode, Co
 1. Any MCP-capable host (CLI, IDE, desktop, or web UI) can create, patch, diff, read, comment on, and share artifacts with zero host-specific plugins.
 2. Open standards everywhere: every artifact is stored and editable in standard web or text formats (`.html`, `.md`, `.svg`, `.mmd`, `.excalidraw`, `.csv`, `.json`, `.tsx`), never a proprietary AST.
 3. Humans edit Markdown docs, slide decks, tables, and boards directly in the browser and see agent updates arrive live without reloading.
-4. Every artifact is private until shared. External sharing works via single-use magic links without requiring pre-existing accounts; internal teams can also sign in with OIDC.
+4. Every artifact is private until shared. External sharing works via single-use magic links without requiring pre-existing accounts where the auth mode allows it; internal teams sign in with OIDC or an identity plugin, and SSO-only deployments and domains receive link-less invites instead (AUTH-7).
 5. Versions are immutable and diffable; agents iterate via targeted patches instead of burning tokens on full-file rewrites.
 6. The sandbox never holds credentials, never makes unapproved external network requests, and works out of the box with vendored libraries.
 7. Agent credentials are scoped, labeled, and revocable; destructive or external actions require server-side human confirmation.
@@ -273,13 +273,13 @@ Requirement groups: CM content model, LC lifecycle, ED direct editing and collab
 ### 4.10 Authentication (pluggable)
 
 - AUTH-1 Three supported human authentication modes, sharing one internal `users` table keyed by stable `user_id`:
-  1. Magic links (default, always available for external email invites): 32-byte CSPRNG token stored as SHA-256 hash, 15-minute TTL, single use, newest link invalidates prior unexpired links for the same `(email, purpose, artifact)`.
+  1. Magic links (default; available for email invites only in `magic_link`, `hybrid`, and `local` modes, see AUTH-7): 32-byte CSPRNG token stored as SHA-256 hash, 15-minute TTL, single use, newest link invalidates prior unexpired links for the same `(email, purpose, artifact)`.
   2. OIDC / SSO (optional in Phase 1 via standard OIDC discovery: Google, GitHub, Okta, Authentik, Tailscale): maps verified email claim to `users` so internal teams sign in without waiting for email.
   3. Local dev mode (`AUTH_MODE=local`): zero-SMTP setup for single-user or localhost evaluation; prints magic links to stdout (or auto-signs in as a configured local dev email on loopback only, refused if bound to a non-loopback interface without explicit override).
 - AUTH-2 Scanner-safe magic link redemption (fixes revision 4 `ML-4`):
   - `GET /auth/verify?token=...` **never** mutates state or consumes the token. It renders a minimal HTML confirmation page with a `<form method="POST" action="/auth/verify">` (auto-submitted by JS with a "Continue to sign in" fallback button).
   - `POST /auth/verify` atomically marks the token used, provisions the account if new, activates any pending invite grant, rotates the session id, and redirects to the target artifact. This prevents Microsoft Safe Links, Proofpoint, and Gmail prefetchers from burning single-use links and satisfies CSRF rules.
-- AUTH-3 Sessions: server-side records behind an opaque `HttpOnly`, `Secure`, `SameSite=Lax` cookie (30-day default TTL). Users can list and revoke active sessions. New sessions (including CLI logins) send a security alert email when SMTP is configured.
+- AUTH-3 Sessions: server-side records behind an opaque `HttpOnly`, `Secure`, `SameSite=Lax` cookie (30-day default TTL). Each row records the sign-in path that created it (`auth_method`: `magic_link`, `oidc`, or `local`; cookie-less plugin identities report `plugin`), returned by `GET /api/v1/sessions` and shown in Settings so a user or operator can spot a session that bypassed SSO. Users can list and revoke active sessions; revoking one (from Settings, the `POLICY_SSO_DOMAINS` sweep, or deactivation) immediately closes every SSE, Yjs collab (`4003 access_revoked`), and agent-inbox stream that session opened, across replicas via the broker bus, while token-, plugin-, and anonymous streams and the user's other sessions are untouched. New sessions (including CLI logins) send a security alert email when SMTP is configured.
 - AUTH-4 Rate limits: magic-link generation is capped per IP (10/hr), per target email (5/hr), and per artifact (20/day). Limit trips are audited.
 - AUTH-5 Address aliases: users can verify additional email addresses via magic link; grants match any verified alias, and personal storage stays attached to `user_id`.
 - AUTH-6 External identity & gateway auth plugins (Phase 3): pluggable `CurioIdentityPlugin` interface (`AUTH_MODE=plugin` or hybrid) allowing Curio to delegate authentication to an upstream identity-aware proxy, tailnet, or AI gateway (such as Tailscale `WhoIs` / `tailscale serve`, Tailscale Aperture, Cloudflare Access, Pomerium, or custom ESM plugins) while retaining Curio's RBAC, grants, audit log, and `HL-2` safety model:
@@ -289,11 +289,18 @@ Requirement groups: CM content model, LC lifecycle, ED direct editing and collab
   - Zero-SMTP sharing: pending email grants auto-activate on the grantee's first authenticated plugin request without requiring a magic-link email.
   - Passwordless `HL-2` anti-self-approval: under cookie-less plugin auth, `POST /api/v1/confirmations/:id/approve` requires `Sec-Fetch-Site: same-origin` plus the human-readable confirmation `code` (preventing a local agent on the same tailnet node from silently approving its own pending action).
   - `RENDER_ORIGIN` remains completely uncoupled from gateway auth and continues using short-lived HMAC render tokens.
+- AUTH-7 Invite delivery follows the auth mode, so an SSO-only deployment never hands out an email-only way in:
+  - Two deliveries: `magic_link` (single-use sign-in token emailed) and `sso` (link-less notice carrying the artifact URL; the pending grant activates on the recipient's first OIDC or plugin sign-in).
+  - Ceiling by mode: `magic_link`/`local` offer `magic_link` only; `oidc`/`plugin` offer `sso` only; `hybrid` and `AUTH_PLUGIN_HYBRID=true` offer both. In SSO-only modes `issueMagicLink` refuses `signin`/`invite` purposes and `POST /auth/verify` refuses such tokens with `sso_required` without consuming them. Alias verification links stay available.
+  - `POLICY_SSO_DOMAINS` (operator-settable) pins domains to `sso`: they are the default in hybrid modes, can never receive a magic link (`400 sso_required` on share, uniform no-op on `POST /auth/magic-link`, refused at `POST /auth/verify` even for earlier tokens), and fail `400 sso_unavailable` before any grant write if the deployment has no SSO sign-in.
+  - Adding a domain to `POLICY_SSO_DOMAINS` reconciles existing state (AD-2): every live session with `auth_method = magic_link` whose user's primary email is in an added domain is revoked (counted as `ssoSessionsRevoked`, audited `policy.sso_sessions_revoked` per user, live streams closed), and every verified `user_aliases` row in an added domain is deleted (counted as `ssoAliasesRemoved`, audited `policy.sso_alias_removed`, streams on artifacts the alias unlocked closed) so a non-SSO primary identity cannot keep reaching grants addressed to the domain. Sessions with other methods, other domains, or a NULL (pre-column) method are left alone.
+  - `delivery` is an optional field on `POST /api/v1/artifacts/:slug/share` and `curio_share`; every result reports the delivery used. A human may deviate from the default only under `POLICY_INVITE_DELIVERY_OVERRIDE=true`; an agent never may (`403 invite_delivery_override_denied`, raised before any `HL-2` row is queued). The `sharing` view exposes `invite_delivery` (`options`, `sso_domains`, `override_allowed`) so the Share dialog offers a choice only when one exists.
+  - Identity continuity: every sign-in path resolves the normalized email against `users` and verified `user_aliases` first, so a magic-link user who later signs in through SSO keeps the same `user_id`.
 
 ### 4.11 Email
 
 - EM-1 Transactional email via SMTP (`SMTP_HOST`, `PORT`, `USER`, `PASSWORD`, `TLS`, `FROM`, `FROM_NAME`). Optional when running in `AUTH_MODE=local` or OIDC-only internal mode without external invites.
-- EM-2 Message types: sign-in magic link, artifact invitation (stating inviter, title, type, role, expiry, and report link), sharing-change alert to owner, token created/revoked receipt, pending confirmation link (`HL-2`), and opt-in comment notifications.
+- EM-2 Message types: sign-in magic link, artifact invitation (stating inviter, title, type, role, expiry, and report link; the `sso` variant carries the artifact URL and no token), sharing-change alert to owner, token created/revoked receipt, pending confirmation link (`HL-2`), and opt-in comment notifications.
 - EM-3 Emails never contain artifact content, raw API tokens, or tracking pixels. Dev compose includes Mailpit for local testing.
 
 ### 4.12 Web application
@@ -322,7 +329,7 @@ Requirement groups: CM content model, LC lifecycle, ED direct editing and collab
 
 ### 4.15 Policy, administration, and audit
 
-- AD-1 Policy switches (set via env, overridable in operator UI): `POLICY_PUBLIC_LINKS` (default `false`), `POLICY_EMAIL_DOMAINS` (default empty = any), `POLICY_AGENT_SHARE_CONFIRMATION` (`all` | `external` | `off`, default `all`), `POLICY_EDITORS_CAN_INVITE` (default `true`), `CDN_ALLOWLIST` (default empty), capability toggles (`CAP_DOWNLOADS=true`, `CAP_STORAGE=false`, `CAP_AI_COMPLETE=false`, `CAP_CONNECTORS=false`), size and rate caps.
+- AD-1 Policy switches (set via env, overridable in operator UI): `POLICY_PUBLIC_LINKS` (default `false`), `POLICY_EMAIL_DOMAINS` (default empty = any), `POLICY_AGENT_SHARE_CONFIRMATION` (`all` | `external` | `off`, default `all`), `POLICY_EDITORS_CAN_INVITE` (default `true`), `POLICY_SSO_DOMAINS` (default empty), `POLICY_INVITE_DELIVERY_OVERRIDE` (default `false`), `CDN_ALLOWLIST` (default empty), capability toggles (`CAP_DOWNLOADS=true`, `CAP_STORAGE=false`, `CAP_AI_COMPLETE=false`, `CAP_CONNECTORS=false`), size and rate caps.
 - AD-2 Tightening a policy reconciles existing state (disables public links, expires disallowed pending invites, disables disallowed capabilities) with audit entries and owner notifications.
 - AD-3 Append-only hash-chained audit log: every row carries `prev_hash = SHA-256(previous_row)`. On Postgres, the application role holds `INSERT` and `SELECT` only on `audit_log`. Logs store metadata only (never artifact bodies, tokens, magic links, storage values, or prompts). Exportable as JSONL with daily chain-head verification.
 - AD-4 Operator tools: ownership transfer, user offboarding (revoke sessions/tokens, transfer or soft-delete artifacts, expire invites), artifact takedown and un-delete (restore inside the purge grace window; takedown and offboarding never soft-delete an artifact under `legal_hold` unless the request carries `force_legal_hold: true`, which is written to the audit row), and `/healthz` + `/readyz` + optional Prometheus `/metrics`. `/metrics` is served only to loopback socket peers or authenticated operators (session cookie, or a token with the `admin` scope); everyone else receives `404`.
@@ -527,6 +534,8 @@ docker run --rm -p 3000:3000 \
 | `POLICY_EMAIL_DOMAINS` | Restrict email invites to comma-separated domains | empty (any) |
 | `POLICY_AGENT_SHARE_CONFIRMATION` | `all`, `external`, or `off` | `all` |
 | `POLICY_EDITORS_CAN_INVITE` | Allow editors to add or modify grants | `true` |
+| `POLICY_SSO_DOMAINS` | Domains that sign in through SSO only: link-less invites, no magic links, existing magic-link sessions revoked (AUTH-7) | empty |
+| `POLICY_INVITE_DELIVERY_OVERRIDE` | Hybrid modes: may a human sharer choose `magic_link` vs `sso` per invite (agents never) | `false` |
 | `CDN_ALLOWLIST` | Additional external origins for render CSP | empty |
 | `CAP_DOWNLOADS` / `CAP_STORAGE` / `CAP_AI_COMPLETE` / `CAP_CONNECTORS` | Capability toggles | `downloads=true`, others `false` |
 | `MAX_CONTENT_BYTES` / `MAX_RENDERED_BYTES` / `MAX_ASSET_BYTES` | Payload limits | `10 MiB` / `16 MiB` / `20 MiB` |
@@ -540,7 +549,7 @@ docker run --rm -p 3000:3000 \
 ```sql
 users(id, email UNIQUE, display_name, created_at, last_seen_at, is_operator)
 user_aliases(user_id, email UNIQUE, verified_at)
-sessions(id, user_id, token_hash, created_at, last_seen_at, expires_at, revoked_at, user_agent, ip)
+sessions(id, user_id, token_hash, created_at, last_seen_at, expires_at, revoked_at, user_agent, ip, auth_method)
 magic_links(id, email, purpose, artifact_id, role, token_hash, expires_at, used_at, created_by, created_at)
 api_tokens(id, user_id, kind, name, prefix, token_hash, scopes_json, artifact_scope_json, created_at, last_used_at, expires_at, revoked_at)
 pending_actions(id, kind, artifact_id, payload_json, requested_by, token_id, expires_at, resolved_at, resolved_by, resolution)
@@ -571,6 +580,7 @@ settings(key PRIMARY KEY, value_json, updated_by, updated_at)
 | Prompt injection driving external share or delete (lethal trifecta) | `share`/`delete` scopes opt-in and hidden from `tools/list` when absent; `destructiveHint: true`; server-side `HL-2` confirmation | AI-3, AI-4, HL-2 |
 | Prompt injection via shared storage or comments | `curio_storage_read` and comments returned to agents wrapped in untrusted-content delimiters | ST-6 |
 | Stolen magic link or link pileup | 15-minute TTL, CSPRNG 32 bytes, SHA-256 at rest, single use, newest link invalidates older ones, rate limits | AUTH-1, AUTH-4 |
+| Magic link used to bypass the IdP (MFA, device posture, offboarding) | SSO-only modes never issue invite/sign-in tokens; `POLICY_SSO_DOMAINS` addresses never receive one; `POST /auth/verify` refuses such tokens unconsumed; agents cannot pick a delivery; adding an SSO domain revokes its magic-link sessions, drops verified aliases in the domain, and closes the affected live streams | AUTH-7, AUTH-3 |
 | Stolen API or refresh token | SHA-256 hashed at rest, prefix + label tracking, optional expiry, 15-min OAuth access tokens with rotating refresh family revocation | AI-3 |
 | WebSocket CSRF / grant revocation lag (Phase 2) | Strict `Origin` check on upgrade, session cookie auth (no query tokens), 60 s max grant cache, per-batch re-check, 1 s disconnect on revoke | ED-2, AC-6 |
 | Asset polyglots and malicious SVGs | MIME sniffing, image re-encoding, server-side SVG sanitization, scan-state gating before sharing | CM-7, RD-1 |

@@ -35,6 +35,12 @@ config:
   policyEmailDomains: ""
   policyAgentShareConfirmation: all
   policyEditorsCanInvite: true
+  # AUTH-7: domains that sign in through SSO only
+  # (link-less invites, no magic links).
+  policySsoDomains: ""
+  # Hybrid modes: may a signed-in sharer pick magic_link
+  # vs sso per invite (agents never).
+  policyInviteDeliveryOverride: false
   cdnAllowlist: ""
   capDownloads: true
   capStorage: false

@@ -140,6 +140,8 @@ export class AdminService {
     if (!user) throw notFound('User not found.');
     const now = Date.now();
     const sessions = await this.deps.repo.revokeAllSessions(userId, now);
+    // AUTH-3: close the live SSE / collab / inbox streams those sessions were holding open.
+    this.deps.broker.sessionRevoked(userId, null);
     const tokens = await this.deps.repo.revokeAllTokens(userId, now);
     const invites = await this.deps.repo.expireGrantsForEmails([user.email], now);
     const memberships = this.deps.groups
@@ -193,6 +195,7 @@ export class AdminService {
     const policy = await this.deps.policy.get();
     const graceDays = Math.max(1, policy.RETENTION_PURGE_GRACE_DAYS);
     const sessionsRevoked = await this.deps.repo.revokeAllSessions(userId, now);
+    this.deps.broker.sessionRevoked(userId, null);
     const tokensRevoked = await this.deps.repo.revokeAllTokens(userId, now);
     const invitesExpired = await this.deps.repo.expireGrantsForEmails([user.email], now);
     const artifacts = await this.deps.repo.listArtifactsForOwner(userId);

@@ -5,7 +5,7 @@
 
 import { randomBytes } from 'node:crypto';
 import { z } from 'zod';
-import { localEmailSchema } from '@curio/shared';
+import { localEmailSchema, type InviteDelivery } from '@curio/shared';
 
 const boolFromEnv = (defaultValue: boolean) =>
   z
@@ -168,6 +168,14 @@ const envSchema = z.object({
   POLICY_EMAIL_DOMAINS: listFromEnv,
   POLICY_AGENT_SHARE_CONFIRMATION: z.enum(['all', 'external', 'off']).default('all'),
   POLICY_EDITORS_CAN_INVITE: boolFromEnv(true),
+  /**
+   * Email domains whose users must sign in through SSO (OIDC or the identity plugin).
+   * Invites to these addresses are delivered as a link-less notice, and magic links are
+   * never issued or redeemed for them (AUTH-7).
+   */
+  POLICY_SSO_DOMAINS: listFromEnv,
+  /** Hybrid modes only: may a signed-in human pick a non-default invite delivery? */
+  POLICY_INVITE_DELIVERY_OVERRIDE: boolFromEnv(false),
   CDN_ALLOWLIST: z
     .string()
     .optional()
@@ -369,6 +377,14 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     console.warn('[curio] SMTP_HOST is unset; magic links will be printed to stdout and not emailed.');
   }
 
+  // AUTH-7: SSO-only domains need an SSO sign-in to exist, or nobody from them can get in.
+  const ssoAvailable = values.AUTH_MODE === 'oidc' || values.AUTH_MODE === 'hybrid' || authPlugin !== null;
+  if (values.POLICY_SSO_DOMAINS.length > 0 && !ssoAvailable) {
+    console.warn(
+      `[curio] POLICY_SSO_DOMAINS is set (${values.POLICY_SSO_DOMAINS.join(', ')}) but AUTH_MODE=${values.AUTH_MODE} offers no SSO sign-in; invites to those domains will be rejected.`,
+    );
+  }
+
   const { HOST: _host, SESSION_SECRET: _secret, ...rest } = values;
   void _host;
   void _secret;
@@ -443,6 +459,22 @@ function randomSecret(): string {
 /** Magic links are available in magic_link, hybrid, and local (stdout) modes. */
 export function authModeSupportsMagicLink(mode: AuthMode): boolean {
   return mode === 'magic_link' || mode === 'hybrid' || mode === 'local';
+}
+
+export type { InviteDelivery };
+
+/**
+ * Invite delivery ceiling: the auth mode decides which deliveries exist at all. `magic_link`
+ * carries a single-use sign-in token; `sso` is a link-less notice that points at the
+ * artifact and relies on OIDC or the identity plugin to sign the recipient in.
+ */
+export function inviteDeliveryCeiling(config: Pick<AppConfig, 'AUTH_MODE' | 'authPlugin'>): InviteDelivery[] {
+  const ceiling: InviteDelivery[] = [];
+  if (config.AUTH_MODE === 'oidc' || config.AUTH_MODE === 'hybrid' || config.AUTH_MODE === 'plugin' || config.authPlugin) {
+    ceiling.push('sso');
+  }
+  if (authModeSupportsMagicLink(config.AUTH_MODE)) ceiling.push('magic_link');
+  return ceiling;
 }
 
 /** Effective port for tests. */

@@ -21,7 +21,7 @@ import {
 import type { Actor } from '../context.js';
 import type { Artifact, ArtifactVersion, Grant } from '../db/types.js';
 import type { Repo } from '../db/repo.js';
-import { emailDomainAllowed, type PolicyService, type PolicyValues } from './policy.js';
+import { emailDomainAllowed, emailRequiresSso, type PolicyService, type PolicyValues } from './policy.js';
 import { ServiceError, accessDenied, invalidRequest, notFound } from './errors.js';
 import type { Broker } from './broker.js';
 import type { EmailService } from './email.js';
@@ -31,7 +31,7 @@ import { uuid } from './crypto.js';
 import type { AuthService } from './auth.js';
 import type { PendingGate } from './confirmations.js';
 import type { CurioIdentityPlugin } from '../auth/plugins/types.js';
-import type { AppConfig } from '../config.js';
+import { inviteDeliveryCeiling, type AppConfig, type InviteDelivery } from '../config.js';
 import { issueRenderToken } from './render.js';
 
 export interface Access {
@@ -298,10 +298,36 @@ export interface ShareOutcome {
   principal_kind?: 'email' | 'group';
   status: 'invited' | 'updated' | 'pending_confirmation' | 'blocked';
   reason?: string;
+  /** AUTH-7: how the invitee was told (`magic_link` carries a sign-in token, `sso` does not). */
+  delivery?: InviteDelivery;
   confirmation_url?: string;
   code?: string;
   /** JIT grant deadline (epoch ms); null when the grant does not expire. */
   expires_at?: number | null;
+}
+
+/** AUTH-7: what the Share dialog needs to pick and explain an invite delivery. */
+export interface InviteDeliveryView {
+  /** Deliveries this deployment can perform at all (auth-mode ceiling). */
+  options: InviteDelivery[];
+  /** Domains whose users always get the `sso` notice and can never receive a magic link. */
+  sso_domains: string[];
+  /** Whether a signed-in human may pick a non-default delivery. */
+  override_allowed: boolean;
+}
+
+/**
+ * Default delivery for one address under the deployment's ceiling (AUTH-7). SSO-only
+ * domains and SSO-only modes get the link-less notice; everything else gets a magic link.
+ */
+export function defaultInviteDelivery(email: string, ceiling: InviteDelivery[], ssoDomains: string[]): InviteDelivery {
+  const sso = ceiling.includes('sso');
+  const magic = ceiling.includes('magic_link');
+  if (sso && (!magic || emailRequiresSso(email, ssoDomains))) return 'sso';
+  if (magic) return 'magic_link';
+  // Unreachable in practice (every mode offers at least one), but fail toward the
+  // token-less path rather than minting a link nobody can redeem.
+  return 'sso';
 }
 
 /** API-shaped grant row for the Share dialog and `curio_sharing` (M23 adds `expires_at`). */
@@ -346,6 +372,8 @@ export interface SharingView {
   capabilities: Capability[];
   policy_public_links: boolean;
   policy_editors_can_invite: boolean;
+  /** AUTH-7: deliveries available, SSO-only domains, and whether a human may override. */
+  invite_delivery: InviteDeliveryView;
 }
 
 /**
@@ -422,6 +450,7 @@ export class SharingService {
       capabilities: access.artifact.capabilities,
       policy_public_links: policy.POLICY_PUBLIC_LINKS,
       policy_editors_can_invite: policy.POLICY_EDITORS_CAN_INVITE,
+      invite_delivery: this.inviteDeliveryView(policy),
     };
   }
 
@@ -486,6 +515,72 @@ export class SharingService {
     return computed;
   }
 
+  /** AUTH-7: deliveries the deployment can perform; without config, fall back to magic links only. */
+  private deliveryCeiling(): InviteDelivery[] {
+    return this.deps.config ? inviteDeliveryCeiling(this.deps.config) : ['magic_link'];
+  }
+
+  /** AUTH-7: what the Share dialog needs to pick and explain an invite delivery. */
+  inviteDeliveryView(policy: PolicyValues): InviteDeliveryView {
+    return {
+      options: this.deliveryCeiling(),
+      sso_domains: policy.POLICY_SSO_DOMAINS,
+      override_allowed: policy.POLICY_INVITE_DELIVERY_OVERRIDE,
+    };
+  }
+
+  /**
+   * AUTH-7: resolve the delivery for one address. The default is the only option for
+   * agents; a human may deviate when policy allows, but never toward a magic link for an
+   * SSO-only domain (that would hand an IdP-governed identity to whoever owns the inbox).
+   */
+  private resolveDelivery(
+    actor: Actor,
+    email: string,
+    requested: InviteDelivery | undefined,
+    ceiling: InviteDelivery[],
+    policy: PolicyValues,
+  ): InviteDelivery {
+    const ssoOnly = emailRequiresSso(email, policy.POLICY_SSO_DOMAINS);
+    if (ssoOnly && !ceiling.includes('sso')) {
+      // Misconfiguration, surfaced before any grant row is written: the domain demands SSO
+      // but this deployment has no OIDC issuer or identity plugin to sign the invitee in.
+      throw new ServiceError(
+        400,
+        'sso_unavailable',
+        `${email} belongs to an SSO-only domain (POLICY_SSO_DOMAINS) but AUTH_MODE=${this.deps.config?.AUTH_MODE ?? 'unknown'} offers no SSO sign-in. Configure OIDC or an identity plugin, or remove the domain from POLICY_SSO_DOMAINS.`,
+        { email },
+      );
+    }
+    const fallback = defaultInviteDelivery(email, ceiling, policy.POLICY_SSO_DOMAINS);
+    if (requested === undefined || requested === fallback) return fallback;
+    if (requested === 'magic_link' && ssoOnly) {
+      throw new ServiceError(
+        400,
+        'sso_required',
+        `${email} belongs to an SSO-only domain (POLICY_SSO_DOMAINS); it cannot receive a magic link.`,
+        { email, delivery: fallback },
+      );
+    }
+    if (actor.via === 'agent') {
+      throw new ServiceError(
+        403,
+        'invite_delivery_override_denied',
+        `Agents send the policy default delivery ("${fallback}" for ${email}); omit "delivery" or ask a signed-in user to share.`,
+        { email, delivery: fallback },
+      );
+    }
+    if (!policy.POLICY_INVITE_DELIVERY_OVERRIDE) {
+      throw new ServiceError(
+        403,
+        'invite_delivery_override_denied',
+        `Operator policy (POLICY_INVITE_DELIVERY_OVERRIDE=false) fixes the delivery for ${email} to "${fallback}".`,
+        { email, delivery: fallback },
+      );
+    }
+    return requested;
+  }
+
   /** Invite one or more emails at a role, honoring policy gates and HL-2 (AC-3, HL-2). */
   async invite(
     actor: Actor,
@@ -498,6 +593,11 @@ export class SharingService {
       expires_in_hours?: number | undefined;
       /** Absolute JIT deadline as an ISO 8601 timestamp (M23). */
       expires_at?: string | undefined;
+      /**
+       * AUTH-7: requested delivery. Omit for the policy default. Agents may only request
+       * the default; humans may deviate when POLICY_INVITE_DELIVERY_OVERRIDE is on.
+       */
+      delivery?: InviteDelivery | undefined;
     },
     options: ShareOptions = {},
   ): Promise<{ results: ShareOutcome[]; pending?: { id: string; confirmation_url: string; code: string; expires_at: number } }> {
@@ -505,6 +605,15 @@ export class SharingService {
     const access = await resolveAccess(this.deps.repo, actor, slug, { policy });
     assertCan(access, 'invite', policy);
     const artifact = access.artifact;
+    const ceiling = this.deliveryCeiling();
+    if (input.delivery !== undefined && !ceiling.includes(input.delivery)) {
+      throw new ServiceError(
+        400,
+        'invite_delivery_unavailable',
+        `Invite delivery "${input.delivery}" is not available under AUTH_MODE=${this.deps.config?.AUTH_MODE ?? 'unknown'}. Available: ${ceiling.join(', ')}.`,
+        { delivery: input.delivery, available: ceiling },
+      );
+    }
 
     // One invite per mailbox: addresses that differ only by case or by a `+tag` in the
     // local part collapse onto the first spelling seen, which is also where the email goes.
@@ -573,7 +682,7 @@ export class SharingService {
         results.push({ email, status: 'blocked', reason: 'assets_not_scanned' });
         continue;
       }
-      results.push({ email, status: 'invited' });
+      results.push({ email, status: 'invited', delivery: this.resolveDelivery(actor, email, input.delivery, ceiling, policy) });
     }
     const invitable = results.filter((result) => result.status === 'invited').map((result) => result.email);
     const shareableGroups: typeof groups = [];
@@ -664,6 +773,7 @@ export class SharingService {
           role: input.role,
           expires_in_hours: input.expires_in_hours ?? null,
           expires_at: input.expires_at ?? null,
+          delivery: input.delivery ?? null,
           blocked: results.filter((r) => r.status === 'blocked'),
         },
       });
@@ -737,28 +847,37 @@ export class SharingService {
       }
       if (isActive) continue;
 
-      const link = await this.deps.auth.issueMagicLink({
-        email,
-        purpose: 'invite',
-        artifactId: artifact.id,
+      // AUTH-7: `sso` recipients get the artifact URL only; the grant activates on their
+      // first OIDC / plugin sign-in. `magic_link` recipients get a single-use sign-in token.
+      const delivery = matched?.delivery ?? this.resolveDelivery(actor, email, input.delivery, ceiling, policy);
+      const artifactUrl = `${this.deps.baseUrl}/a/${artifact.slug}`;
+      const link =
+        delivery === 'magic_link'
+          ? await this.deps.auth.issueMagicLink({
+              email,
+              purpose: 'invite',
+              artifactId: artifact.id,
+              role: input.role,
+              createdBy: actor.userId,
+              ip: actor.ip,
+              userAgent: actor.userAgent,
+            })
+          : null;
+      const openUrl = link?.link ?? artifactUrl;
+      const emailInput = {
+        to: email,
+        inviterEmail: actor.email ?? 'A teammate',
+        title: artifact.title,
+        type: artifact.type,
         role: input.role,
-        createdBy: actor.userId,
-        ip: actor.ip,
-        userAgent: actor.userAgent,
-      });
+        expiresAt,
+        artifactUrl: openUrl,
+        reportUrl: `${this.deps.baseUrl}/.well-known/security.txt`,
+      };
 
       try {
         await this.deps.email.send(
-          this.deps.email.invitation({
-            to: email,
-            inviterEmail: actor.email ?? 'A teammate',
-            title: artifact.title,
-            type: artifact.type,
-            role: input.role,
-            expiresAt,
-            artifactUrl: link.link,
-            reportUrl: `${this.deps.baseUrl}/.well-known/security.txt`,
-          }),
+          link ? this.deps.email.invitation(emailInput) : this.deps.email.invitationSso(emailInput),
         );
         // Magic link is delivered by email; do not log or return it to the caller.
         void link;
@@ -774,7 +893,7 @@ export class SharingService {
             toEmail: email,
             subject: `${actor.email ?? 'A teammate'} shared "${artifact.title}" with you`,
             summary: `You were invited as ${input.role} to "${artifact.title}".`,
-            url: link.link,
+            url: openUrl,
           });
         } catch (error) {
           this.deps.logger.warn('invitation_plugin_notify_failed', { message: (error as Error).message });

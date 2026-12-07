@@ -92,8 +92,8 @@ describe('SharingService.invite email de-duplication', () => {
     ]);
     expect(res.status, JSON.stringify(res.body)).toBe(200);
     expect(res.results).toEqual([
-      { email: 'probe.tag+x@example.invalid', status: 'invited', expires_at: expect.any(Number) },
-      { email: 'probe@example.invalid', status: 'invited', expires_at: expect.any(Number) },
+      { email: 'probe.tag+x@example.invalid', status: 'invited', expires_at: expect.any(Number), delivery: 'magic_link' },
+      { email: 'probe@example.invalid', status: 'invited', expires_at: expect.any(Number), delivery: 'magic_link' },
     ]);
 
     const grants = await harness.repo.listGrants(artifact.id);
@@ -146,7 +146,7 @@ describe('SharingService.invite email de-duplication', () => {
     const variant = await share(harness, owner, artifact.slug, ['Probe+status@EXAMPLE.invalid']);
     expect(variant.status, JSON.stringify(variant.body)).toBe(200);
     expect(variant.results).toEqual([
-      { email: 'probe@example.invalid', status: 'updated', expires_at: expect.any(Number) },
+      { email: 'probe@example.invalid', status: 'updated', expires_at: expect.any(Number), delivery: 'magic_link' },
     ]);
     const grants = await harness.repo.listGrants(artifact.id);
     expect(grants).toHaveLength(1);
@@ -169,7 +169,9 @@ describe('SharingService.invite email de-duplication', () => {
 
     const res = await share(harness, owner, artifact.slug, ['probe+again@example.invalid'], 'editor');
     expect(res.status, JSON.stringify(res.body)).toBe(200);
-    expect(res.results).toEqual([{ email: 'probe@example.invalid', status: 'updated', expires_at: null }]);
+    expect(res.results).toEqual([
+      { email: 'probe@example.invalid', status: 'updated', expires_at: null, delivery: 'magic_link' },
+    ]);
 
     const grants = await harness.repo.listGrants(artifact.id);
     expect(grants).toHaveLength(1);

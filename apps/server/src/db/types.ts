@@ -47,6 +47,9 @@ export interface MagicLink {
   createdAt: number;
 }
 
+/** AUTH-3: the sign-in path that established a session. */
+export type SessionAuthMethod = 'magic_link' | 'oidc' | 'local';
+
 export interface Session {
   id: string;
   userId: string;
@@ -57,6 +60,8 @@ export interface Session {
   revokedAt: number | null;
   userAgent: string | null;
   ip: string | null;
+  /** Null only for rows created before migration 0032. */
+  authMethod: SessionAuthMethod | null;
 }
 
 export interface ApiToken {

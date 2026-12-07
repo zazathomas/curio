@@ -14,15 +14,16 @@ Curio supports pluggable authentication behind one internal `users` table (keyed
   - [`gateway-assertion` Adapter (Aperture, Envoy Gateway, Cloudflare Access)](#gateway-assertion-adapter-aperture-cloudflare-access-pomerium-ai-webuis)
   - [Custom External ESM Plugin](#custom-external-esm-plugin)
   - [Plugin Security Invariants](#plugin-security-invariants)
+- [Invite Delivery: Magic Link or SSO Notice](#invite-delivery-magic-link-or-sso-notice)
 - [Email Aliases & SCIM 2.0 Provisioning](#email-aliases--scim-20-provisioning)
 
 | `AUTH_MODE` | Best for | SMTP required? |
 |---|---|---|
 | `local` | 60-second local evaluation & single-developer machines | No (links print to stdout) |
 | `magic_link` | Default self-hosted team mode with external email invites | Yes (in production) |
-| `oidc` | Internal SSO (Google, GitHub, Okta, Authentik, Tailscale OIDC) | Optional |
-| `hybrid` | Internal OIDC + external magic-link invites | Yes (in production) |
-| `plugin` | Tailscale `WhoIs`, `tailscale serve`, Aperture, Cloudflare Access, custom ESM | No (grants auto-activate) |
+| `oidc` | Internal SSO (Google, GitHub, Okta, Authentik, Tailscale OIDC); invites are link-less SSO notices | Optional (notices are emailed when set) |
+| `hybrid` | Internal OIDC + external magic-link invites; delivery chosen per domain via `POLICY_SSO_DOMAINS` | Yes (in production) |
+| `plugin` | Tailscale `WhoIs`, `tailscale serve`, Aperture, Cloudflare Access, custom ESM; invites are link-less SSO notices | No (grants auto-activate) |
 
 ---
 
@@ -76,7 +77,7 @@ Standard OIDC discovery with PKCE:
 
 ```bash
 BASE_URL=https://curio.example.com
-AUTH_MODE=oidc            # or "hybrid" to keep magic links enabled for external invites
+AUTH_MODE=oidc            # or "hybrid" to also allow magic-link invites for external domains
 SESSION_SECRET=$(openssl rand -base64 32)
 OIDC_ISSUER=https://accounts.google.com   # Okta, Authentik, Keycloak, GitHub, etc.
 OIDC_CLIENT_ID=your-client-id
@@ -261,6 +262,47 @@ export default {
 - **Zero-SMTP grant activation**: Pending email grants auto-activate on the grantee's first authenticated plugin request.
 - **`RENDER_ORIGIN` isolation**: `RENDER_ORIGIN` stays completely outside plugin auth and continues using short-lived HMAC render tokens.
 - **Live WebSocket co-editing (`/ws/collab/:slug`)**: Authenticates via the active plugin using the real TCP socket peer and strict `Origin === BASE_URL` (query tokens are ignored). Upstream gateways (Aperture, Envoy Gateway, Tailscale) must proxy `Upgrade: websocket` and preserve `Origin` alongside the identity header or JWT.
+
+---
+
+## Invite Delivery: Magic Link or SSO Notice
+
+Sharing an artifact by email creates a pending grant and tells the recipient. There are two ways to tell them (`AUTH-7`):
+
+| Delivery | What the recipient gets | How they sign in |
+|---|---|---|
+| `magic_link` | An email with a single-use sign-in link (`MAGIC_LINK_TTL_MINUTES`, 15 min default) | Clicking the link, no IdP involved |
+| `sso` | An email (or `identityPlugin.notify`) with the artifact URL and **no token** | OIDC or the identity plugin; the grant activates on their first sign-in |
+
+**The auth mode sets the ceiling.** A deployment can only use deliveries its mode can redeem:
+
+| `AUTH_MODE` | Deliveries available |
+|---|---|
+| `magic_link`, `local` | `magic_link` only |
+| `oidc`, `plugin` | `sso` only |
+| `hybrid`, or any mode with `AUTH_PLUGIN_HYBRID=true` | both |
+
+In `oidc` and `plugin` modes no invite or sign-in magic link is ever issued, and `POST /auth/verify` refuses one that was minted earlier (reason `sso_required`, token left unconsumed). The IdP stays the only way in. Alias verification links (`POST /api/v1/aliases`) remain available because they prove inbox ownership for an account that already signed in.
+
+**Policy sets the default within the ceiling.** In `hybrid` modes the default is chosen per recipient domain:
+
+```bash
+POLICY_SSO_DOMAINS=company.com,subsidiary.com   # these addresses get the sso notice
+# everyone else gets a magic_link
+POLICY_INVITE_DELIVERY_OVERRIDE=false           # may a sharer flip the default?
+```
+
+Both are live-configurable in **Operator → Policies**. An address in `POLICY_SSO_DOMAINS` can **never** receive a magic link, whatever the sharer asks for: the share request fails with `400 sso_required`, `POST /auth/magic-link` answers with the usual uniform "check your email" without minting anything, and `POST /auth/verify` refuses a token for that address even if it was issued before the domain was added. If `POLICY_SSO_DOMAINS` names a domain but the deployment has no SSO sign-in, the server warns at startup and share requests to that domain fail with `400 sso_unavailable` before any grant row is written.
+
+**The share picks within the policy.** `POST /api/v1/artifacts/:slug/share` and `curio_share` accept an optional `delivery: "magic_link" | "sso"`; omit it for the default. Each result reports the `delivery` used. A signed-in human may deviate from the default only when `POLICY_INVITE_DELIVERY_OVERRIDE=true` (`403 invite_delivery_override_denied` otherwise); an agent may never deviate, and the refusal happens before any `HL-2` confirmation is queued. The Share dialog shows "Recipient signs in with" only when a choice actually exists for the typed address.
+
+Users who first signed in by magic link and later sign in with SSO (or the reverse, where allowed) land on the same `user_id`: every sign-in path resolves the normalized email against `users` and verified `user_aliases` before provisioning.
+
+**Which path signed a session in is recorded, and enforced.** Every session row stores its `auth_method` (`magic_link`, `oidc`, or `local`; cookie-less plugin identities report `plugin`), returned by `GET /api/v1/sessions` and shown as a badge under **Settings → Active sessions**. Adding a domain to `POLICY_SSO_DOMAINS` (env or Operator → Policies) immediately signs out every live magic-link session whose primary email is in that domain: the policy reconciliation reports `ssoSessionsRevoked`, writes one `policy.sso_sessions_revoked` audit row per affected user, and leaves SSO and other-domain sessions untouched. Those users simply sign in again through SSO and land on the same account. Rows created before the column existed show as "Unknown sign-in" and are not swept, since their origin is unknown; revoke them by hand if in doubt.
+
+The same sweep drops any **verified alias** in the added domain (`ssoAliasesRemoved`, audited as `policy.sso_alias_removed`). Without this, someone whose primary address is `bob@gmail.com` but who had verified `bob@company.com` as an alias could keep reaching `company.com`-targeted grants through a gmail magic-link session. After the sweep those grants no longer match; the user signs in through SSO as `bob@company.com` to get them back on that identity. New alias verification for an SSO-only domain is refused outright.
+
+**Revocation closes live streams, not just the next request.** Whether a session is revoked from Settings, by the SSO-domain sweep, or by SCIM/operator deactivation, every SSE event stream, Yjs co-editing socket (`/ws/collab/:slug`, close code `4003 access_revoked`), and agent-inbox stream opened with that cookie is closed immediately, on every replica (the broker fans the revocation out over the Postgres bus). Streams opened with an API token, a plugin identity, or anonymously are not session-backed and are unaffected; the user's other sessions stay open.
 
 ---
 

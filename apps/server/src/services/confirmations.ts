@@ -533,6 +533,8 @@ export function sharePayload(action: PendingAction): {
   role: Role;
   expires_in_hours?: number;
   expires_at?: string;
+  /** AUTH-7: delivery the agent asked for (the executor re-validates it against policy). */
+  delivery?: 'magic_link' | 'sso';
 } {
   const emails = Array.isArray(action.payload.emails) ? (action.payload.emails as string[]) : [];
   const groups = Array.isArray(action.payload.groups) ? (action.payload.groups as string[]) : [];
@@ -540,11 +542,14 @@ export function sharePayload(action: PendingAction): {
   const expires_in_hours =
     typeof action.payload.expires_in_hours === 'number' ? action.payload.expires_in_hours : undefined;
   const expires_at = typeof action.payload.expires_at === 'string' ? action.payload.expires_at : undefined;
+  const delivery =
+    action.payload.delivery === 'magic_link' || action.payload.delivery === 'sso' ? action.payload.delivery : undefined;
   return {
     emails,
     groups,
     role,
     ...(expires_in_hours !== undefined ? { expires_in_hours } : {}),
     ...(expires_at !== undefined ? { expires_at } : {}),
+    ...(delivery !== undefined ? { delivery } : {}),
   };
 }

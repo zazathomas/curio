@@ -60,7 +60,7 @@ The [Curio docs](https://curio.z3cyber.dev/a/noble-ridge-4b0185) are themselves 
 | **[Multi-Agent Task Board Workflow](docs/multi-agent-workflow.md)** | Chain pm → programmer → qa agents on one board with per-card lanes and hop budgets |
 | **[Building Live Artifacts](docs/live-artifacts.md)** | Zero-reload live dashboards via `window.curio.storage.onChange`, scheduled connectors, and agent push updates |
 | **[Deployment & Operations](docs/deployment.md)** | `docker run`, Docker Compose (SQLite, Postgres 16, RustFS S3), Kubernetes Helm chart, Tailscale native sidecar, operator runbook |
-| **[Authentication & Identity](docs/authentication.md)** | `local`, `magic_link`, `oidc` (Okta & Keycloak), `hybrid`, `plugin` (Tailscale `WhoIs`, Aperture, Envoy Gateway, custom ESM), SCIM 2.0 |
+| **[Authentication & Identity](docs/authentication.md)** | `local`, `magic_link`, `oidc` (Okta & Keycloak), `hybrid`, `plugin` (Tailscale `WhoIs`, Aperture, Envoy Gateway, custom ESM), invite delivery (magic link vs SSO notice, `POLICY_SSO_DOMAINS`), SCIM 2.0 |
 | **[Configuration Reference](docs/configuration.md)** | Every environment variable with its default, grouped by area |
 | **[Monitoring, Logging & Audit](docs/monitoring.md)** | `/healthz`, `/readyz`, Prometheus `/metrics` & alerts, JSON log redaction, audit chain verification & SIEM JSONL export |
 | **[Production Readiness](docs/production-readiness.md)** | Dual-origin TLS, Postgres 16 least-privilege `audit_log` role, multi-replica assets/exports, Go/No-Go checklist |

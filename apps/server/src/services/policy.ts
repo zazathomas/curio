@@ -10,12 +10,17 @@ import type { Logger } from '../logger.js';
 import type { CurioIdentityPlugin } from '../auth/plugins/types.js';
 import { recordAudit } from './audit.js';
 import type { EmailService } from './email.js';
+import type { Broker } from './broker.js';
 
 export interface PolicyValues {
   POLICY_PUBLIC_LINKS: boolean;
   POLICY_EMAIL_DOMAINS: string[];
   POLICY_AGENT_SHARE_CONFIRMATION: 'all' | 'external' | 'off';
   POLICY_EDITORS_CAN_INVITE: boolean;
+  /** AUTH-7: domains that must sign in through SSO; never issued magic links. */
+  POLICY_SSO_DOMAINS: string[];
+  /** AUTH-7: may a human sharer pick a non-default invite delivery (hybrid modes only)? */
+  POLICY_INVITE_DELIVERY_OVERRIDE: boolean;
   CDN_ALLOWLIST: string[];
   CAP_DOWNLOADS: boolean;
   CAP_STORAGE: boolean;
@@ -53,6 +58,8 @@ export const POLICY_KEYS: PolicyKey[] = [
   'POLICY_EMAIL_DOMAINS',
   'POLICY_AGENT_SHARE_CONFIRMATION',
   'POLICY_EDITORS_CAN_INVITE',
+  'POLICY_SSO_DOMAINS',
+  'POLICY_INVITE_DELIVERY_OVERRIDE',
   'CDN_ALLOWLIST',
   'CAP_DOWNLOADS',
   'CAP_STORAGE',
@@ -85,6 +92,8 @@ export function envPolicy(config: AppConfig): PolicyValues {
     POLICY_EMAIL_DOMAINS: config.POLICY_EMAIL_DOMAINS,
     POLICY_AGENT_SHARE_CONFIRMATION: config.POLICY_AGENT_SHARE_CONFIRMATION,
     POLICY_EDITORS_CAN_INVITE: config.POLICY_EDITORS_CAN_INVITE,
+    POLICY_SSO_DOMAINS: config.POLICY_SSO_DOMAINS,
+    POLICY_INVITE_DELIVERY_OVERRIDE: config.POLICY_INVITE_DELIVERY_OVERRIDE,
     CDN_ALLOWLIST: config.CDN_ALLOWLIST,
     CAP_DOWNLOADS: config.CAP_DOWNLOADS,
     CAP_STORAGE: config.CAP_STORAGE,
@@ -163,6 +172,10 @@ function coerce<K extends PolicyKey>(key: K, value: unknown, fallback: PolicyVal
 export interface ReconcileResult {
   publicArtifactsUnpublished: number;
   invitesExpired: number;
+  /** AUTH-7: live magic-link sessions signed out because their domain became SSO-only. */
+  ssoSessionsRevoked: number;
+  /** AUTH-7: verified aliases dropped because their domain became SSO-only. */
+  ssoAliasesRemoved: number;
   downloadsDisabled: boolean;
   /** AD-2: artifacts whose owner received a reconciliation notice. */
   ownersNotified: number;
@@ -176,6 +189,8 @@ export interface PolicyNotificationDeps {
   logger?: Logger | undefined;
   /** Public origin used to build artifact links. Defaults to `config.baseUrl`. */
   baseUrl?: string | undefined;
+  /** AUTH-3: closes live streams for sessions the SSO-domain sweep revokes. */
+  broker?: Broker | undefined;
 }
 
 export class PolicyService {
@@ -238,6 +253,8 @@ export class PolicyService {
     const result: ReconcileResult = {
       publicArtifactsUnpublished: 0,
       invitesExpired: 0,
+      ssoSessionsRevoked: 0,
+      ssoAliasesRemoved: 0,
       downloadsDisabled: false,
       ownersNotified: 0,
       notes: [],
@@ -305,6 +322,50 @@ export class PolicyService {
       }
       result.invitesExpired = expired.length;
       if (expired.length > 0) result.notes.push(`${expired.length} pending invite(s) expired`);
+    }
+
+    // AUTH-7: a domain newly pinned to SSO must not keep any magic-link session alive. Only
+    // domains added by this update are swept; sessions for long-standing SSO domains were
+    // already refused at sign-in. HTTP requests fail on the next call; the Settings badge
+    // (auth_method) is how a user finds what was signed out.
+    const ssoBefore = new Set(before.POLICY_SSO_DOMAINS);
+    const ssoAdded = after.POLICY_SSO_DOMAINS.filter((domain) => !ssoBefore.has(domain));
+    if (ssoAdded.length > 0) {
+      const revoked = await this.repo.revokeMagicLinkSessionsForDomains(ssoAdded, now);
+      for (const entry of revoked) {
+        for (const sessionId of entry.sessionIds) this.notifier.broker?.sessionRevoked(entry.userId, sessionId);
+        await recordAudit(this.repo, {
+          ...auditActor,
+          ts: now,
+          action: 'policy.sso_sessions_revoked',
+          targetEmail: entry.email,
+          details: { sessions: entry.sessions, reason: 'POLICY_SSO_DOMAINS added', domains: ssoAdded },
+        });
+        result.ssoSessionsRevoked += entry.sessions;
+      }
+      if (result.ssoSessionsRevoked > 0) {
+        result.notes.push(
+          `${result.ssoSessionsRevoked} magic-link session(s) signed out for SSO-only domain(s) ${ssoAdded.join(', ')}`,
+        );
+      }
+      // A verified alias in an SSO-only domain would let a non-SSO primary identity reach
+      // grants addressed to that domain, so the alias goes too. Streams on artifacts the
+      // alias unlocked are closed; the client reconnects and is re-authorized without it.
+      const aliases = await this.repo.deleteAliasesForDomains(ssoAdded);
+      for (const alias of aliases) {
+        for (const artifactId of alias.artifactIds) this.notifier.broker?.revokeAccess(alias.userId, artifactId);
+        await recordAudit(this.repo, {
+          ...auditActor,
+          ts: now,
+          action: 'policy.sso_alias_removed',
+          targetEmail: alias.email,
+          details: { user_id: alias.userId, reason: 'POLICY_SSO_DOMAINS added', domains: ssoAdded },
+        });
+        result.ssoAliasesRemoved += 1;
+      }
+      if (result.ssoAliasesRemoved > 0) {
+        result.notes.push(`${result.ssoAliasesRemoved} verified alias(es) removed for SSO-only domain(s) ${ssoAdded.join(', ')}`);
+      }
     }
 
     if (before.CAP_DOWNLOADS && !after.CAP_DOWNLOADS) {
@@ -388,6 +449,13 @@ export function emailDomainAllowed(email: string, allowed: string[]): boolean {
   if (allowed.length === 0) return true;
   const domain = email.split('@')[1]?.toLowerCase() ?? '';
   return allowed.includes(domain);
+}
+
+/** AUTH-7: whether an address belongs to a domain that must sign in through SSO. */
+export function emailRequiresSso(email: string, ssoDomains: string[]): boolean {
+  if (ssoDomains.length === 0) return false;
+  const domain = email.trim().split('@')[1]?.toLowerCase() ?? '';
+  return domain.length > 0 && ssoDomains.includes(domain);
 }
 
 export function artifactOwnersPending(entry: AuditEntry): boolean {

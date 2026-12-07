@@ -385,6 +385,13 @@ export const groupNameSchema = z
 /** JIT grants (M23): a grant may never outlive 365 days from the request. */
 export const MAX_GRANT_EXPIRY_HOURS = 8760;
 
+/**
+ * AUTH-7 invite delivery: `magic_link` emails a single-use sign-in token; `sso` emails a
+ * link-less notice and relies on OIDC or the identity plugin to sign the recipient in.
+ */
+export const inviteDeliverySchema = z.enum(['magic_link', 'sso']);
+export type InviteDelivery = z.infer<typeof inviteDeliverySchema>;
+
 export const shareRequestSchema = z
   .object({
     emails: z.array(emailSchema).max(20).default([]),
@@ -401,6 +408,8 @@ export const shareRequestSchema = z
       .optional(),
     /** Absolute expiry (ISO 8601, must be in the future); mutually exclusive with expires_in_hours. */
     expires_at: z.string().datetime({ offset: true }).optional(),
+    /** AUTH-7: omit for the policy default; agents may only send the default. */
+    delivery: inviteDeliverySchema.optional(),
   })
   .strict()
   .refine((value) => value.emails.length > 0 || (value.groups?.length ?? 0) > 0, {
@@ -874,6 +883,9 @@ export const policyUpdateSchema = z
     POLICY_EMAIL_DOMAINS: z.array(z.string().trim().toLowerCase()).max(50).optional(),
     POLICY_AGENT_SHARE_CONFIRMATION: z.enum(['all', 'external', 'off']).optional(),
     POLICY_EDITORS_CAN_INVITE: z.boolean().optional(),
+    /** AUTH-7: SSO-only domains and the per-invite delivery override. */
+    POLICY_SSO_DOMAINS: z.array(z.string().trim().toLowerCase()).max(50).optional(),
+    POLICY_INVITE_DELIVERY_OVERRIDE: z.boolean().optional(),
     CDN_ALLOWLIST: z.array(z.string().trim()).max(50).optional(),
     CAP_DOWNLOADS: z.boolean().optional(),
     CAP_STORAGE: z.boolean().optional(),
