@@ -234,21 +234,6 @@ export function SettingsPage({ me }: SettingsPageProps) {
   const activeSessions = sessions.filter(
     (session) => !session.revoked_at && (session.active || session.expires_at > now),
   );
-  // AUTH-3: label the sign-in path so a user can spot a session that did not come through SSO.
-  const authMethodLabel = (method: SessionSummary['auth_method']): string => {
-    switch (method) {
-      case 'magic_link':
-        return 'Email link';
-      case 'oidc':
-        return 'Single sign-on';
-      case 'plugin':
-        return 'Identity plugin';
-      case 'local':
-        return 'Local sign-in';
-      default:
-        return 'Unknown sign-in';
-    }
-  };
 
   const confirmRevokeSession = async (): Promise<void> => {
     if (!pendingRevokeSession) return;
@@ -571,12 +556,6 @@ export function SettingsPage({ me }: SettingsPageProps) {
           {activeSessions.map((session) => (
             <li key={session.id} className="flex flex-wrap items-center gap-2 p-3" data-testid="active-session-row">
               <span>{session.current ? 'This device' : (session.user_agent ?? 'Unknown device')}</span>
-              <span
-                className="border border-[var(--color-line)] px-1.5 py-0.5 text-xs text-[var(--color-muted)]"
-                data-testid="session-auth-method"
-              >
-                {authMethodLabel(session.auth_method)}
-              </span>
               <span className="text-xs text-[var(--color-muted)]">
                 {new Date(session.last_seen_at).toLocaleString()} · {session.ip ?? 'no ip'}
               </span>
