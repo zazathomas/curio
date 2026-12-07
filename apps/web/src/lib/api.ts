@@ -3,6 +3,7 @@
  */
 
 import type { PdfExportOptions } from '@curio/shared/export';
+import type { InviteDelivery } from '@curio/shared/schemas';
 
 export interface ProblemPayload {
   error: string;
@@ -841,6 +842,8 @@ export const api = {
     expires_at: number | null;
     capabilities: string[];
     policy_public_links: boolean;
+    /** AUTH-7: available deliveries, SSO-only domains, and whether the sharer may override. */
+    invite_delivery: { options: InviteDelivery[]; sso_domains: string[]; override_allowed: boolean };
   }> =>
     request(`/api/v1/artifacts/${encodeURIComponent(slug)}/sharing`),
   share: (
@@ -849,6 +852,7 @@ export const api = {
     role: string,
     groups: string[] = [],
     expiry: { expires_in_hours?: number; expires_at?: string } = {},
+    delivery?: InviteDelivery,
   ): Promise<Record<string, unknown>> =>
     request(`/api/v1/artifacts/${encodeURIComponent(slug)}/share`, {
       method: 'POST',
@@ -858,6 +862,7 @@ export const api = {
         role,
         ...(expiry.expires_in_hours === undefined ? {} : { expires_in_hours: expiry.expires_in_hours }),
         ...(expiry.expires_at === undefined ? {} : { expires_at: expiry.expires_at }),
+        ...(delivery === undefined ? {} : { delivery }),
       }),
     }),
   revoke: (slug: string, emails: string[], groups: string[] = []): Promise<Record<string, unknown>> =>
@@ -909,7 +914,13 @@ export const api = {
     }),
 
   tokens: (): Promise<{ tokens: TokenSummary[] }> => request('/api/v1/tokens'),
-  createToken: (input: { name: string; scopes?: string[]; expires_at?: string }): Promise<{ token: string; token_record: TokenSummary }> =>
+  createToken: (input: {
+    name: string;
+    scopes?: string[];
+    expires_at?: string;
+    /** Artifact-scoped sub-token (AI-3): only these slugs are reachable. */
+    artifact_scope?: string[];
+  }): Promise<{ token: string; token_record: TokenSummary }> =>
     request('/api/v1/tokens', { method: 'POST', body: JSON.stringify(input) }),
   revokeToken: (id: string): Promise<{ ok: boolean }> =>
     request(`/api/v1/tokens/${encodeURIComponent(id)}`, { method: 'DELETE' }),
@@ -1065,6 +1076,8 @@ export interface TokenSummary {
   name: string;
   prefix: string;
   scopes: string[];
+  /** Slugs this token is limited to, or null when it can reach every artifact the user can. */
+  artifact_scope: string[] | null;
   created_at: number;
   last_used_at: number | null;
   expires_at: number | null;
@@ -1079,6 +1092,8 @@ export interface SessionSummary {
   revoked_at: number | null;
   user_agent: string | null;
   ip: string | null;
+  /** AUTH-3: how the session was established; null for sessions older than the column. */
+  auth_method: 'magic_link' | 'oidc' | 'local' | 'plugin' | null;
   current: boolean;
   active: boolean;
 }

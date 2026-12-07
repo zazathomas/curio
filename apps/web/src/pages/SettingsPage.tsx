@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react';
 import * as Dialog from '@radix-ui/react-dialog';
 import { api, ApiError, type ConnectedAgentView, type MeResponse, type SessionSummary, type TokenSummary } from '../lib/api';
+import { MAX_ARTIFACT_SCOPE, parseArtifactScopeInput } from '../lib/artifactScope';
 import { ErrorPage } from '../components/ErrorPage';
 import { CurioSelect } from '../components/CurioSelect';
 import { listAiConsents, listStorageConsents, revokeAiConsent, revokeStorageConsent } from '../lib/bridge';
@@ -42,6 +43,8 @@ export function SettingsPage({ me }: SettingsPageProps) {
   const [name, setName] = useState('');
   const [scopes, setScopes] = useState<string[]>(['curio:read', 'curio:write', 'curio:export']);
   const [expiresAt, setExpiresAt] = useState('');
+  // AI-3: optional artifact-scoped sub-token; slugs, curio:// URIs, or artifact URLs.
+  const [artifactScopeText, setArtifactScopeText] = useState('');
   const [newToken, setNewToken] = useState<string | null>(null);
   const [copiedToken, setCopiedToken] = useState(false);
   const [aliasEmail, setAliasEmail] = useState('');
@@ -159,14 +162,29 @@ export function SettingsPage({ me }: SettingsPageProps) {
     event.preventDefault();
     setError(null);
     setNotice(null);
+    const artifactScope = parseArtifactScopeInput(artifactScopeText);
+    if (artifactScope.invalid.length > 0) {
+      setError(
+        `Artifact references must be slugs like "quiet-harbor-4f2a", curio:// URIs, or artifact URLs. Not recognised: ${artifactScope.invalid
+          .slice(0, 3)
+          .join(', ')}${artifactScope.invalid.length > 3 ? ', …' : ''}.`,
+      );
+      return;
+    }
+    if (artifactScope.slugs.length > MAX_ARTIFACT_SCOPE) {
+      setError(`A token can be limited to at most ${MAX_ARTIFACT_SCOPE} artifacts (you listed ${artifactScope.slugs.length}).`);
+      return;
+    }
     try {
       const result = await api.createToken({
         name: name.trim() || 'agent token',
         scopes,
         ...(expiresAt ? { expires_at: new Date(`${expiresAt}T23:59:59`).toISOString() } : {}),
+        ...(artifactScope.slugs.length > 0 ? { artifact_scope: artifactScope.slugs } : {}),
       });
       setNewToken(result.token);
       setName('');
+      setArtifactScopeText('');
       await refresh();
     } catch (err) {
       setError(err instanceof ApiError ? err.message : 'Could not create the token.');
@@ -216,6 +234,21 @@ export function SettingsPage({ me }: SettingsPageProps) {
   const activeSessions = sessions.filter(
     (session) => !session.revoked_at && (session.active || session.expires_at > now),
   );
+  // AUTH-3: label the sign-in path so a user can spot a session that did not come through SSO.
+  const authMethodLabel = (method: SessionSummary['auth_method']): string => {
+    switch (method) {
+      case 'magic_link':
+        return 'Email link';
+      case 'oidc':
+        return 'Single sign-on';
+      case 'plugin':
+        return 'Identity plugin';
+      case 'local':
+        return 'Local sign-in';
+      default:
+        return 'Unknown sign-in';
+    }
+  };
 
   const confirmRevokeSession = async (): Promise<void> => {
     if (!pendingRevokeSession) return;
@@ -396,6 +429,22 @@ export function SettingsPage({ me }: SettingsPageProps) {
               className="mt-1 border border-[var(--color-line-strong)] bg-[var(--color-surface)] px-2 py-1.5 text-[var(--color-ink)]"
             />
           </div>
+          <div className="min-w-[16rem] flex-1">
+            <label className="block font-medium" htmlFor="token-artifact-scope">
+              Only these artifacts (optional)
+            </label>
+            <input
+              id="token-artifact-scope"
+              value={artifactScopeText}
+              onChange={(event) => setArtifactScopeText(event.target.value)}
+              placeholder="quiet-harbor-4f2a, https://…/a/other-slug"
+              aria-describedby="token-artifact-scope-help"
+              className="mt-1 w-full border border-[var(--color-line-strong)] bg-[var(--color-surface)] px-2 py-1.5 text-[var(--color-ink)]"
+            />
+            <p id="token-artifact-scope-help" className="mt-1 text-xs text-[var(--color-muted)]">
+              Slugs, <code>curio://</code> URIs, or artifact URLs, separated by commas. Leave empty for all artifacts you can access.
+            </p>
+          </div>
           <fieldset className="flex flex-wrap gap-2">
             <legend className="block font-medium">Scopes</legend>
             {ALL_SCOPES.map((scope) => (
@@ -485,6 +534,17 @@ export function SettingsPage({ me }: SettingsPageProps) {
                 <span className="font-medium">{token.name}</span>
                 <code className="text-xs text-[var(--color-muted)]">curio_{token.prefix}_…</code>
                 <span className="text-xs">{token.scopes.join(', ')}</span>
+                {token.artifact_scope ? (
+                  <span
+                    className="border border-[var(--color-line)] px-1.5 py-0.5 text-xs text-[var(--color-ink)]"
+                    title={token.artifact_scope.join(', ')}
+                    data-testid="token-artifact-scope"
+                  >
+                    {token.artifact_scope.length === 1
+                      ? `only ${token.artifact_scope[0]}`
+                      : `only ${token.artifact_scope.length} artifacts`}
+                  </span>
+                ) : null}
                 <span className="text-xs text-[var(--color-muted)]">
                   {token.last_used_at ? `last used ${new Date(token.last_used_at).toLocaleString()}` : 'never used'}
                 </span>
@@ -511,6 +571,12 @@ export function SettingsPage({ me }: SettingsPageProps) {
           {activeSessions.map((session) => (
             <li key={session.id} className="flex flex-wrap items-center gap-2 p-3" data-testid="active-session-row">
               <span>{session.current ? 'This device' : (session.user_agent ?? 'Unknown device')}</span>
+              <span
+                className="border border-[var(--color-line)] px-1.5 py-0.5 text-xs text-[var(--color-muted)]"
+                data-testid="session-auth-method"
+              >
+                {authMethodLabel(session.auth_method)}
+              </span>
               <span className="text-xs text-[var(--color-muted)]">
                 {new Date(session.last_seen_at).toLocaleString()} · {session.ip ?? 'no ip'}
               </span>
