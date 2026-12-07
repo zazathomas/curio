@@ -4,20 +4,20 @@ Curio lets you build **live-updating dashboards and interactive apps** where fre
 
 ## Table of Contents
 
-- [1. How Live Artifacts Work](#1-how-live-artifacts-work)
-- [2. Prerequisites & Operator Settings](#2-prerequisites--operator-settings)
-- [3. Method 1 — Zero-Reload Live Dashboard via Shared Storage (Recommended)](#3-method-1--zero-reload-live-dashboard-via-shared-storage-recommended)
-  - [3.1 Write the React Artifact (`window.curio.storage.onChange`)](#31-write-the-react-artifact-windowcuriostorageonchange)
-  - [3.2 Publish with Shared Storage Enabled](#32-publish-with-shared-storage-enabled)
-  - [3.3 Feed Data Automatically via a Scheduled MCP Connector](#33-feed-data-automatically-via-a-scheduled-mcp-connector)
-  - [3.4 Or Push Data from Any Agent or Cron Script](#34-or-push-data-from-any-agent-or-cron-script)
-- [4. Method 2 — Snapshot-Based `bundle_file` Refresh](#4-method-2--snapshot-based-bundle_file-refresh)
-- [5. Resilience, Multi-Replica Safety & Security](#5-resilience-multi-replica-safety--security)
-- [6. Troubleshooting](#6-troubleshooting)
+- [How Live Artifacts Work](#how-live-artifacts-work)
+- [Prerequisites & Operator Settings](#prerequisites--operator-settings)
+- [Method 1 — Zero-Reload Live Dashboard via Shared Storage (Recommended)](#method-1--zero-reload-live-dashboard-via-shared-storage-recommended)
+  - [Write the React Artifact (`window.curio.storage.onChange`)](#write-the-react-artifact-windowcuriostorageonchange)
+  - [Publish with Shared Storage Enabled](#publish-with-shared-storage-enabled)
+  - [Feed Data Automatically via a Scheduled MCP Connector](#feed-data-automatically-via-a-scheduled-mcp-connector)
+  - [Or Push Data from Any Agent or Cron Script](#or-push-data-from-any-agent-or-cron-script)
+- [Method 2 — Snapshot-Based `bundle_file` Refresh](#method-2--snapshot-based-bundle_file-refresh)
+- [Resilience, Multi-Replica Safety & Security](#resilience-multi-replica-safety--security)
+- [Troubleshooting](#troubleshooting)
 
 ---
 
-## 1. How Live Artifacts Work
+## How Live Artifacts Work
 
 Curio separates **UI code** from **live data**:
 
@@ -41,7 +41,7 @@ Because the iframe stays mounted:
 
 ---
 
-## 2. Prerequisites & Operator Settings
+## Prerequisites & Operator Settings
 
 Enable the required capabilities in environment variables or live in **Operator (`/admin`) → Policies**:
 
@@ -56,9 +56,9 @@ Enable the required capabilities in environment variables or live in **Operator 
 
 ---
 
-## 3. Method 1 — Zero-Reload Live Dashboard via Shared Storage (Recommended)
+## Method 1 — Zero-Reload Live Dashboard via Shared Storage (Recommended)
 
-### 3.1 Write the React Artifact (`window.curio.storage.onChange`)
+### Write the React Artifact (`window.curio.storage.onChange`)
 
 Create an `application/vnd.curio.react` artifact that reads its initial data with `window.curio.storage.get(key)` and subscribes to live updates with `window.curio.storage.onChange(cb)` (which returns an unsubscribe function):
 
@@ -126,7 +126,7 @@ export default function App() {
 
 *(You can also listen via standard DOM events: `window.addEventListener('curio:storage:updated', (e) => ...)` where `e.detail` is `{ key, updated_at }`.)*
 
-### 3.2 Publish with Shared Storage Enabled
+### Publish with Shared Storage Enabled
 
 Declare `capabilities: ["storage"]` and `storage_mode: "shared"` (required so all viewers read the same live dataset):
 
@@ -155,7 +155,7 @@ curl -X POST http://localhost:3000/api/v1/artifacts \
   }'
 ```
 
-### 3.3 Feed Data Automatically via a Scheduled MCP Connector
+### Feed Data Automatically via a Scheduled MCP Connector
 
 1. **Register a read-only connector** in **Operator (`/admin`) → MCP connectors**:
    - Name (e.g. `prometheus`), Streamable HTTP URL, auth (`none`, `bearer` env var, or `forward_user_jwt`), and allowlisted tools.
@@ -178,7 +178,7 @@ curl -X PUT http://localhost:3000/api/v1/artifacts/<slug>/refresh \
 
 3. **Trigger an immediate refresh** anytime from the artifact top bar (**Refresh now**) or via `POST /api/v1/artifacts/<slug>/refresh/run` (rate-limited to once per 15 seconds per artifact).
 
-### 3.4 Or Push Data from Any Agent or Cron Script
+### Or Push Data from Any Agent or Cron Script
 
 If you don't need an upstream MCP connector, any agent (with the opt-in `curio:storage_write` scope) or external script can push fresh JSON straight into shared storage:
 
@@ -206,7 +206,7 @@ curl -X PUT http://localhost:3000/api/v1/artifacts/<slug>/storage/metrics \
 
 ---
 
-## 4. Method 2 — Snapshot-Based `bundle_file` Refresh
+## Method 2 — Snapshot-Based `bundle_file` Refresh
 
 If you want each refresh captured as a diffable file inside a multi-file HTML/React bundle (for example `data.json` imported by `App.tsx`):
 
@@ -229,7 +229,7 @@ curl -X PUT http://localhost:3000/api/v1/artifacts/<slug>/refresh \
 
 ---
 
-## 5. Resilience, Multi-Replica Safety & Security
+## Resilience, Multi-Replica Safety & Security
 
 - **Fail-closed `readOnlyHint: true` guard**: Curio refuses to schedule any connector tool that does not explicitly advertise `annotations.readOnlyHint === true`.
 - **Multi-replica Postgres lease claiming**: In multi-pod Kubernetes deployments, `claimDueRefreshSchedules()` uses `SELECT ... FOR UPDATE SKIP LOCKED` to atomically claim due schedules and advance `next_run_at`, preventing duplicate upstream calls.
@@ -242,7 +242,7 @@ curl -X PUT http://localhost:3000/api/v1/artifacts/<slug>/refresh \
 
 ---
 
-## 6. Troubleshooting
+## Troubleshooting
 
 | Symptom / Error | Cause & Fix |
 |---|---|

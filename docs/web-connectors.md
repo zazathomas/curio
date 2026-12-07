@@ -6,7 +6,7 @@ Connect your Curio server to give the chat access to its MCP tools. Then install
 
 - Use your Curio instance’s public HTTPS app URL with `/mcp` appended, for example `https://curio.example.com/mcp`. Use the host configured as `BASE_URL`, not `RENDER_ORIGIN`, an artifact URL, or `/sse`. Curio uses Streamable HTTP.
 - The provider’s servers must be able to reach the endpoint. A browser tab on your VPN does not make `localhost` or a private tailnet address reachable to the provider. ChatGPT also supports [Secure MCP Tunnel](https://developers.openai.com/api/docs/guides/secure-mcp-tunnels) on eligible accounts. See [Claude’s remote connector network requirements](https://support.claude.com/en/articles/11175166-get-started-with-custom-connectors-using-remote-mcp) for private deployments.
-- Use a non-operator Curio account. Review the [Curio scopes and permissions](agents.md#1-scopes-reference) before connecting. Start with `curio:read` if the host lets you select scopes; add `curio:write` to publish or edit artifacts. A connector does not bypass Curio’s artifact grants or approval prompts. Content retrieved by a connector is sent to the chat provider, so only connect data you are allowed to share with it.
+- Use a non-operator Curio account. Review the [Curio scopes and permissions](agents.md#scopes-reference) before connecting. Start with `curio:read` if the host lets you select scopes; add `curio:write` to publish or edit artifacts. A connector does not bypass Curio’s artifact grants or approval prompts. Content retrieved by a connector is sent to the chat provider, so only connect data you are allowed to share with it.
 
 ## ChatGPT web
 

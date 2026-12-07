@@ -111,13 +111,13 @@ test.describe('sandbox isolation (RD-2, RD-3, RD-4, RD-6)', () => {
     await openArtifact(page, artifact.slug);
     const frame = page.frameLocator('[data-testid="artifact-frame"]');
     await frame.getByRole('link', { name: /Deploy Curio/ }).click();
-    const link = frame.getByRole('link', { name: /Permalink to 4\. Docker Compose/ });
+    const link = frame.getByRole('link', { name: /Permalink to Docker Compose — SQLite/ });
     const fragment = (await link.getAttribute('href'))?.slice(1);
     expect(fragment).toMatch(/^deployment\/.+sqlite/);
     await link.click();
     await expect(page).toHaveURL(`${APP_ORIGIN}/a/${artifact.slug}#artifact=${fragment}`);
     await page.reload();
-    const heading = frame.getByRole('heading', { name: /^4\. Docker Compose/ });
+    const heading = frame.getByRole('heading', { name: /^Docker Compose — SQLite/ });
     // Chromium can refuse focus from an opaque iframe until the viewer interacts with it.
     await expect.poll(() => heading.evaluate((el) => Math.abs(el.getBoundingClientRect().top))).toBeLessThan(80);
     expect(blocked).toEqual([]);

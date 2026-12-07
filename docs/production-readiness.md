@@ -4,16 +4,16 @@ This guide covers the controls, infrastructure configuration, and verification g
 
 ## Table of Contents
 
-- [1. Origin & Sandbox Isolation](#1-origin--sandbox-isolation)
-- [2. Database & Audit Log Hardening (Postgres 16)](#2-database--audit-log-hardening-postgres-16)
-- [3. Authentication, Secrets & Governance](#3-authentication-secrets--governance)
-- [4. Assets, Exports & Multi-Replica Readiness](#4-assets-exports--multi-replica-readiness)
-- [5. Branding, Monitoring & Operations](#5-branding-monitoring--operations)
-- [6. Pre-Launch Verification Gate](#6-pre-launch-verification-gate)
+- [Origin & Sandbox Isolation](#origin--sandbox-isolation)
+- [Database & Audit Log Hardening (Postgres 16)](#database--audit-log-hardening-postgres-16)
+- [Authentication, Secrets & Governance](#authentication-secrets--governance)
+- [Assets, Exports & Multi-Replica Readiness](#assets-exports--multi-replica-readiness)
+- [Branding, Monitoring & Operations](#branding-monitoring--operations)
+- [Pre-Launch Verification Gate](#pre-launch-verification-gate)
 
 ---
 
-## 1. Origin & Sandbox Isolation
+## Origin & Sandbox Isolation
 
 1. **Configure two distinct HTTPS origins**:
    - `BASE_URL=https://curio.example.com` — app shell, REST `/api/v1/*`, `/mcp`, `/oauth/*`, `/auth/*`, `/ws/collab/*`.
@@ -27,7 +27,7 @@ This guide covers the controls, infrastructure configuration, and verification g
 
 ---
 
-## 2. Database & Audit Log Hardening (Postgres 16)
+## Database & Audit Log Hardening (Postgres 16)
 
 Use **Postgres 16** for production (SQLite is for single-node local or small-team use).
 
@@ -41,13 +41,13 @@ Use **Postgres 16** for production (SQLite is for single-node local or small-tea
      apps/server/test/audit-privileges.test.ts
    ```
 3. **Backups & retention**:
-   - Enable point-in-time recovery (PITR) on Postgres. On SQLite, schedule `POST /api/v1/admin/db/backup` (online, consistent, written to `BACKUP_DIR`) and ship the files off-host; keep the database on a named volume (see `deployment.md` §4.1).
+   - Enable point-in-time recovery (PITR) on Postgres. On SQLite, schedule `POST /api/v1/admin/db/backup` (online, consistent, written to `BACKUP_DIR`) and ship the files off-host; keep the database on a named volume (see [SQLite durability](deployment.md#sqlite-durability)).
    - Configure `RETENTION_DAYS` and `RETENTION_PURGE_GRACE_DAYS` (default `7`, live-configurable in **Operator → Policies**). Artifacts with `legal_hold = true` are always skipped by retention sweeps and manual permanent deletes.
    - Default per-artifact version cap is **5** (configurable per artifact from `1` to `20`, absolute ceiling `20`). Lowering a cap below existing versions requires explicit truncation confirmation.
 
 ---
 
-## 3. Authentication, Secrets & Governance
+## Authentication, Secrets & Governance
 
 1. **Disable local auth**:
    - Never run `AUTH_MODE=local` or `LOCAL_DEV_AUTO_LOGIN=true` in production (Curio refuses to start if `LOCAL_DEV_AUTO_LOGIN=true` on a non-loopback host).
@@ -67,7 +67,7 @@ Use **Postgres 16** for production (SQLite is for single-node local or small-tea
 
 ---
 
-## 4. Assets, Exports & Multi-Replica Readiness
+## Assets, Exports & Multi-Replica Readiness
 
 1. **Shared asset storage**:
    - For multi-replica deployments, set `ASSET_STORE=s3` with `S3_BUCKET`, `S3_REGION` (and `S3_ENDPOINT` / `S3_FORCE_PATH_STYLE` for S3-compatible stores).
@@ -83,7 +83,7 @@ Use **Postgres 16** for production (SQLite is for single-node local or small-tea
 
 ---
 
-## 5. Branding, Monitoring & Operations
+## Branding, Monitoring & Operations
 
 1. **Workspace branding**:
    - Optional env vars or live runtime settings in **Operator → Workspace branding**: `BRAND_NAME`, `BRAND_BANNER_TEXT`, `BRAND_BANNER_TONE`, `BRAND_LOGO_URL`, and `BRAND_FAVICON_URL` (defaults to the Layered Artifacts `/favicon.svg`).
@@ -98,7 +98,7 @@ Use **Postgres 16** for production (SQLite is for single-node local or small-tea
 
 ---
 
-## 6. Pre-Launch Verification Gate
+## Pre-Launch Verification Gate
 
 Run all four checks against the release commit before deploying:
 

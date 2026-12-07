@@ -6,21 +6,21 @@ Using ChatGPT or Claude in a browser? Follow the [web connector and skill setup 
 
 ## Table of Contents
 
-- [1. Scopes Reference](#1-scopes-reference)
-- [2. Choose an Authentication Method](#2-choose-an-authentication-method)
-  - [2.1 `local` and `magic_link` Mode Notes](#21-local-and-magic_link-mode-notes)
-- [3. pi](#3-pi)
-- [4. Claude Code](#4-claude-code)
-- [5. Codex](#5-codex)
-- [6. opencode](#6-opencode)
-- [7. Install the Curio Agent Skill](#7-install-the-curio-agent-skill)
-- [8. Tailscale Aperture (Upstream MCP Gateway)](#8-tailscale-aperture-upstream-mcp-gateway)
-- [9. Human CLI (`curio-mcp`)](#9-human-cli-curio-mcp)
-- [10. Human Confirmations (`HL-2`) & Proposal Lock](#10-human-confirmations-hl-2--proposal-lock)
+- [Scopes Reference](#scopes-reference)
+- [Choose an Authentication Method](#choose-an-authentication-method)
+  - [`local` and `magic_link` Mode Notes](#local-and-magic_link-mode-notes)
+- [pi](#pi)
+- [Claude Code](#claude-code)
+- [Codex](#codex)
+- [opencode](#opencode)
+- [Install the Curio Agent Skill](#install-the-curio-agent-skill)
+- [Tailscale Aperture (Upstream MCP Gateway)](#tailscale-aperture-upstream-mcp-gateway)
+- [Human CLI (`curio-mcp`)](#human-cli-curio-mcp)
+- [Human Confirmations (`HL-2`) & Proposal Lock](#human-confirmations-hl-2--proposal-lock)
 
 ---
 
-## 1. Scopes Reference
+## Scopes Reference
 
 Tools whose required scope is missing from the calling credential are **omitted from `tools/list`** automatically.
 
@@ -37,7 +37,7 @@ Tools whose required scope is missing from the calling credential are **omitted 
 
 ---
 
-## 2. Choose an Authentication Method
+## Choose an Authentication Method
 
 1. **Native MCP OAuth 2.1 (recommended — no static secret):**
    - Point any OAuth-capable MCP host directly at `${BASE_URL}/mcp`. Curio advertises `/.well-known/oauth-protected-resource`, `/.well-known/oauth-authorization-server`, and `POST /oauth/register`, and issues rotating 15-minute access tokens + refresh tokens.
@@ -48,7 +48,7 @@ Tools whose required scope is missing from the calling credential are **omitted 
 3. **Gateway / Tailnet Auth (`AUTH_MODE=plugin`):**
    - Requests via `AUTH_PLUGIN=tailscale` or **Tailscale Aperture** (`AUTH_PLUGIN=gateway-assertion`) authenticate automatically on `/mcp` as `via: "agent"` with `GATEWAY_MCP_DEFAULT_SCOPES`. An explicit `Authorization: Bearer curio_...` header always takes precedence.
 
-### 2.1 `local` and `magic_link` Mode Notes
+### `local` and `magic_link` Mode Notes
 
 `/mcp` never uses `LOCAL_DEV_AUTO_LOGIN` or magic-link emails directly — agents always authenticate with a `curio_` bearer token (either OAuth 2.1 or a Personal API Token):
 
@@ -57,7 +57,7 @@ Tools whose required scope is missing from the calling credential are **omitted 
 
 ---
 
-## 3. pi
+## pi
 
 ### Option A — Streamable HTTP with OAuth 2.1 (recommended, no static token)
 
@@ -108,7 +108,7 @@ pi mcp add curio \
 
 ---
 
-## 4. Claude Code
+## Claude Code
 
 ### Option A — Streamable HTTP with OAuth 2.1 (recommended)
 
@@ -172,7 +172,7 @@ claude mcp add --transport http curio https://curio.example.com/mcp \
 
 ---
 
-## 5. Codex
+## Codex
 
 ### Option A — Streamable HTTP (OAuth 2.1 or API token)
 
@@ -197,7 +197,7 @@ env_vars = ["CURIO_URL", "CURIO_TOKEN"]
 
 ---
 
-## 6. opencode
+## opencode
 
 ### Option A — Remote Streamable HTTP (`opencode.jsonc`)
 
@@ -236,7 +236,7 @@ env_vars = ["CURIO_URL", "CURIO_TOKEN"]
 
 ---
 
-## 7. Install the Curio Agent Skill
+## Install the Curio Agent Skill
 
 Curio follows the standard `skills/curio/SKILL.md` layout, so any agent (**pi**, **Claude Code**, **Codex**, **opencode**) can install the skill in one command so it knows the offline vendored libraries (`@curio/ui`, `@tanstack/react-table`, `@xyflow/react`, `motion/react`, `recharts`), `curio_patch` workflow, and `HL-2` confirmation rules:
 
@@ -248,7 +248,7 @@ Or load it directly in `pi` with `--skill /path/to/curio/skills/curio/SKILL.md`.
 
 ---
 
-## 8. Tailscale Aperture (Upstream MCP Gateway)
+## Tailscale Aperture (Upstream MCP Gateway)
 
 When Curio is registered behind **Tailscale Aperture** (e.g. `ai.<tailnet>.ts.net`, tagged `tag:aperture-gateway`):
 
@@ -263,14 +263,14 @@ When Curio is registered behind **Tailscale Aperture** (e.g. `ai.<tailnet>.ts.ne
    GATEWAY_USER_EMAIL_HEADER=x-forwarded-email
    GATEWAY_MCP_DEFAULT_SCOPES=curio:read,curio:write,curio:export,curio:comment
    ```
-   *(If Aperture forwards a signed JWT instead of headers, set `GATEWAY_JWKS_URL`, `GATEWAY_JWT_ISSUER`, and `GATEWAY_JWT_AUDIENCE` — see [`authentication.md`](./authentication.md#42-gateway-assertion-adapter-aperture-cloudflare-access-pomerium-ai-webuis).)*
+   *(If Aperture forwards a signed JWT instead of headers, set `GATEWAY_JWKS_URL`, `GATEWAY_JWT_ISSUER`, and `GATEWAY_JWT_AUDIENCE` — see [`authentication.md`](./authentication.md#gateway-assertion-adapter-aperture-cloudflare-access-pomerium-ai-webuis).)*
 2. Register `https://curio.<tailnet>.ts.net/mcp` as a Streamable HTTP MCP server in Aperture.
 3. Every tool call proxied by Aperture is authenticated as the calling Tailscale user (their `LoginName` email), **forced to `via: "agent"`** with the configured scope ceiling, and still subject to `HL-2` confirmations and `agent_proposal_lock`.
 4. Users open `https://curio.<tailnet>.ts.net` in their browser with zero separate login and share artifacts by email (`teammate@company.com`).
 
 ---
 
-## 9. Human CLI (`curio-mcp`)
+## Human CLI (`curio-mcp`)
 
 The `curio-mcp` CLI lets you authenticate and manage artifacts directly from scripts or your terminal (separate from registering an MCP server in your agent):
 
@@ -296,7 +296,7 @@ npx -y curio-mcp logout
 
 ---
 
-## 10. Human Confirmations (`HL-2`) & Proposal Lock
+## Human Confirmations (`HL-2`) & Proposal Lock
 
 - **`HL-2`**: Agent calls to `curio_share` (under policy `all` / `external` / `agent_share_lock`), enabling public links, deleting an artifact with other grantees, or adding privileged capabilities to a shared artifact return `status: "pending_confirmation"` with a `confirmation_url` and `code`. Hosts supporting MCP elicitation prompt inline; otherwise the user opens the URL in Curio to approve or deny.
 - **`agent_proposal_lock`**: Owners and co-owners can toggle **Require proposals for edits** in the Share dialog. While enabled, non-owner human editors and agent `curio_patch` / `curio_update` calls automatically stage an edit proposal instead of mutating `current_version`, and only a signed-in owner or co-owner can merge it. When disabled (the default), editors and agents with edit permission publish directly.

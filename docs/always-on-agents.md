@@ -4,23 +4,22 @@ Keep one or more local coding agents (**pi**, **Claude Code**, **Codex**, **open
 
 ## Table of Contents
 
-- [1. How It Works](#1-how-it-works)
-- [2. Prerequisites](#2-prerequisites)
-- [3. Named Multi-Agent Routing & Status Reactions](#3-named-multi-agent-routing--status-reactions)
-- [4. Per-Agent Setup](#4-per-agent-setup)
-  - [4.1 pi](#41-pi)
-  - [4.2 Claude Code](#42-claude-code)
-  - [4.3 Codex](#43-codex)
-  - [4.4 opencode](#44-opencode)
-  - [4.5 ACP (Agent Client Protocol)](#45-acp-agent-client-protocol)
-- [5. Running Multiple Specialist Agents Side-by-Side](#5-running-multiple-specialist-agents-side-by-side)
-  - [5.1 Multi-Agent Task Board Workflow](#51-multi-agent-task-board-workflow-pm--programmer--qa)
-- [6. Keep-Awake & Running in the Background (macOS & Linux)](#6-keep-awake--running-in-the-background-macos--linux)
-- [7. Security & Guardrails](#7-security--guardrails)
+- [How It Works](#how-it-works)
+- [Prerequisites](#prerequisites)
+- [Named Multi-Agent Routing & Status Reactions](#named-multi-agent-routing--status-reactions)
+- [Per-Agent Setup](#per-agent-setup)
+  - [pi](#pi)
+  - [Claude Code](#claude-code)
+  - [Codex](#codex)
+  - [opencode](#opencode)
+  - [ACP (Agent Client Protocol)](#acp-agent-client-protocol)
+- [Running Multiple Specialist Agents Side-by-Side](#running-multiple-specialist-agents-side-by-side)
+- [Keep-Awake & Running in the Background (macOS & Linux)](#keep-awake--running-in-the-background-macos--linux)
+- [Security & Guardrails](#security--guardrails)
 
 ---
 
-## 1. How It Works
+## How It Works
 
 Both entry points run the same code. The packaged **`curio-mcp agent`** supervisor (`packages/curio-mcp/src/agent/*`) is the implementation; `scripts/curio-agent-daemon.mjs` is a thin wrapper that maps the historical single-agent flags onto it (it needs `pnpm --filter curio-mcp build`, which `pnpm build` runs). The supervisor:
 
@@ -99,7 +98,7 @@ When a matching comment arrives:
 
 ---
 
-## 2. Prerequisites
+## Prerequisites
 
 1. **Configure Curio MCP** in the agent CLI you plan to run (see [`docs/agents.md`](./agents.md)) so the agent can read and patch artifacts directly.
 2. **Mint a scoped API token** in **Curio → Settings → API tokens** with:
@@ -114,7 +113,7 @@ When a matching comment arrives:
 
 ---
 
-## 3. Named Multi-Agent Routing & Status Reactions
+## Named Multi-Agent Routing & Status Reactions
 
 | Flag | Env Var | Default | Purpose |
 |---|---|---|---|
@@ -213,11 +212,11 @@ Returns `{ events, truncated, now }`: the same `agent_inbox` events the SSE stre
 
 ---
 
-## 4. Per-Agent Setup
+## Per-Agent Setup
 
-### 4.1 pi
+### pi
 
-Ensure `curio` is configured in `~/.pi/agent/mcp.json` (via OAuth or `CURIO_TOKEN` — see [`docs/agents.md#3-pi`](./agents.md#3-pi)).
+Ensure `curio` is configured in `~/.pi/agent/mcp.json` (via OAuth or `CURIO_TOKEN` — see [`docs/agents.md#pi`](./agents.md#pi)).
 
 ```bash
 # Default catch-all Pi agent (responds to @pi, @agent, Send to agent, edit requests):
@@ -236,9 +235,9 @@ node scripts/curio-agent-daemon.mjs \
 - **Session continuity & streaming**: Uses `pi --mode rpc` with strict LF (`\n`) JSON framing, structured `abort` cancellation, and per-artifact sessions under `<state_dir>/<name>/sessions/<slug>.jsonl` (`<slug>--card-<id>.jsonl` for Task Board cards; rotated to `….g<N>.jsonl` after `session_max_turns` / `session_max_age_ms`; falls back automatically to `pi --session <slug>.jsonl -p` on older binaries). A wrapper binary that prints plain text and exits 0 is accepted as the reply.
 - **Custom binary**: Pass `--bin /path/to/wrapper` if you use a wrapped Pi binary.
 
-### 4.2 Claude Code
+### Claude Code
 
-Ensure `curio` is configured in Claude Code (`claude mcp add --transport http curio ...`, see [`docs/agents.md#4-claude-code`](./agents.md#4-claude-code)) and non-interactive tool permissions are configured in `.claude/settings.json`.
+Ensure `curio` is configured in Claude Code (`claude mcp add --transport http curio ...`, see [`docs/agents.md#claude-code`](./agents.md#claude-code)) and non-interactive tool permissions are configured in `.claude/settings.json`.
 
 ```bash
 # Named Claude Code agent with model + non-interactive permission flag (responds to @claude-docs):
@@ -253,9 +252,9 @@ node scripts/curio-agent-daemon.mjs \
 
 - **Session continuity**: Runs `claude --output-format stream-json --verbose` using a deterministic per-artifact UUID with `claude --session-id` on the first turn and `claude --resume` on follow-up comments, capturing the final `result` and `session_id`. If Claude reports the id as already in use (state lost or trimmed), the daemon retries once with `--resume`. Rotated sessions derive a fresh UUID.
 
-### 4.3 Codex
+### Codex
 
-Ensure `curio` is configured in `~/.codex/config.toml` (see [`docs/agents.md#5-codex`](./agents.md#5-codex)).
+Ensure `curio` is configured in `~/.codex/config.toml` (see [`docs/agents.md#codex`](./agents.md#codex)).
 
 ```bash
 # Named Codex agent with model + workspace-write sandbox (responds to @codex-be):
@@ -270,9 +269,9 @@ node scripts/curio-agent-daemon.mjs \
 
 - **Session continuity**: Runs `codex exec --json` on the first turn (capturing `thread.started.thread_id`, persisted in the state file) and `codex exec resume <thread_id> --json` on follow-up comments.
 
-### 4.4 opencode
+### opencode
 
-Ensure `curio` is configured in `opencode.jsonc` (see [`docs/agents.md#6-opencode`](./agents.md#6-opencode)).
+Ensure `curio` is configured in `opencode.jsonc` (see [`docs/agents.md#opencode`](./agents.md#opencode)).
 
 ```bash
 # Named opencode agent with model override (responds to @opencode-ui):
@@ -286,7 +285,7 @@ node scripts/curio-agent-daemon.mjs \
 
 - **Session continuity**: Invokes `opencode run --format json` (persisting the session id and passing `--session <id>` on follow-up turns, plus `--attach <url>` when `attach_url` is configured).
 
-### 4.5 ACP (Agent Client Protocol)
+### ACP (Agent Client Protocol)
 
 Any coding agent that speaks **Agent Client Protocol (ACP) v1** nd-JSON over stdio can run behind the `acp` runner adapter:
 
@@ -305,7 +304,7 @@ node scripts/curio-agent-daemon.mjs \
 
 ---
 
-## 5. Running Multiple Specialist Agents Side-by-Side
+## Running Multiple Specialist Agents Side-by-Side
 
 Each daemon keeps its own `local/agent-daemon/<name>/` directory and only answers its own `@<name>` handle (unless `--catch-all` is passed):
 
@@ -326,33 +325,7 @@ In any Curio comment thread:
 
 ---
 
-## 5.1 Multi-Agent Task Board Workflow (pm → programmer → qa)
-
-Hand-offs make a hands-off pipeline possible on a single Task Board:
-
-```json
-{
-  "max_concurrent_runs": 3,
-  "max_agent_hops": 8,
-  "agents": [
-    { "name": "pm", "runner": "pi", "cwd": "/repo", "session_max_turns": 1,
-      "system": "You are the PM. Create cards with a clear title and acceptance criteria, column todo, assignee @programmer, then @mention @programmer in your reply so it starts." },
-    { "name": "programmer", "runner": "pi", "cwd": "/worktrees/programmer", "session_max_turns": 6,
-      "system": "Implement the card you are sent on a branch named after the card id; run typecheck, lint and tests. When done: curio_patch the card to column_id in_review and assignee @qa, then reply with a summary, how to verify, and @qa." },
-    { "name": "qa", "runner": "pi", "cwd": "/worktrees/qa", "session_max_turns": 1,
-      "system": "Review the card you are sent against its acceptance criteria. Pass: curio_patch column_id done, assignee the human owner, reply with what you verified. Fail: column_id in_progress, assignee @programmer, reply with a numbered defect list and @programmer." }
-  ]
-}
-```
-
-1. You comment `@pm build passwordless login` on the board. `pm` creates the card(s) and ends its reply with `@programmer`.
-2. `programmer` is woken by that mention (hop 1), works in its own worktree, moves the card to In Review, sets `assignee: @qa`, and replies with `@qa` (hop 2).
-3. `qa` reviews; either moves the card to Done and assigns you, or back to In Progress with `@programmer` and a defect list (hop 3) — and so on.
-4. The chain stops by itself at `max_agent_hops` consecutive agent turns on that card; the next agent posts a notice and waits for a human comment, which resets the budget.
-
-Each card is its own lane: `programmer` can be on card A while `qa` reviews card B, and each agent's session for a card holds only that card's history. Give code-touching agents separate `cwd`s (git worktrees of the same repo) so they never share a working tree.
-
-## 6. Keep-Awake & Running in the Background (macOS & Linux)
+## Keep-Awake & Running in the Background (macOS & Linux)
 
 ### Built-in Keep-Awake (macOS & Linux)
 
@@ -433,7 +406,7 @@ Save as `~/Library/LaunchAgents/dev.curio.agent-daemon.plist` (fill in your path
 
 ---
 
-## 7. Security & Guardrails
+## Security & Guardrails
 
 - **Author allowlist**: By default, the daemon **only** responds to comments and edit requests authored by the token owner's email (`GET /api/v1/me`). Other collaborators on a shared artifact cannot trigger your local agent unless you explicitly add them to `CURIO_DAEMON_ALLOWED_AUTHORS`.
 - **Loop prevention**: Agent-authored comments only wake an agent they explicitly `@mention` (never the author, never via `@agent`/reply routing), and `max_agent_hops` caps consecutive agent turns per card/thread until a human comments again. Set `max_agent_hops: 0` to disable agent-to-agent hand-offs entirely.

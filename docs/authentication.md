@@ -4,17 +4,17 @@ Curio supports pluggable authentication behind one internal `users` table (keyed
 
 ## Table of Contents
 
-- [1. Local Dev Mode (`AUTH_MODE=local`)](#1-local-dev-mode-auth_modelocal)
-- [2. Magic Links (`AUTH_MODE=magic_link`)](#2-magic-links-auth_modemagic_link)
-- [3. OIDC / SSO (`AUTH_MODE=oidc` or `hybrid`)](#3-oidc--sso-auth_modeoidc-or-hybrid)
-  - [3.1 Okta Example](#31-okta-example)
-  - [3.2 Keycloak Example](#32-keycloak-example)
-- [4. External Identity & Gateway Auth Plugins (`AUTH_MODE=plugin`)](#4-external-identity--gateway-auth-plugins-auth_modeplugin)
-  - [4.1 `tailscale` Adapter](#41-tailscale-adapter-direct-tailnet-whois-or-tailscale-serve)
-  - [4.2 `gateway-assertion` Adapter (Aperture, Envoy Gateway, Cloudflare Access)](#42-gateway-assertion-adapter-aperture-cloudflare-access-pomerium-ai-webuis)
-  - [4.3 Custom External ESM Plugin](#43-custom-external-esm-plugin)
-  - [4.4 Plugin Security Invariants](#44-plugin-security-invariants)
-- [5. Email Aliases & SCIM 2.0 Provisioning](#5-email-aliases--scim-20-provisioning)
+- [Local Dev Mode (`AUTH_MODE=local`)](#local-dev-mode-auth_modelocal)
+- [Magic Links (`AUTH_MODE=magic_link`)](#magic-links-auth_modemagic_link)
+- [OIDC / SSO (`AUTH_MODE=oidc` or `hybrid`)](#oidc--sso-auth_modeoidc-or-hybrid)
+  - [Okta Example](#okta-example)
+  - [Keycloak Example](#keycloak-example)
+- [External Identity & Gateway Auth Plugins (`AUTH_MODE=plugin`)](#external-identity--gateway-auth-plugins-auth_modeplugin)
+  - [`tailscale` Adapter](#tailscale-adapter-direct-tailnet-whois-or-tailscale-serve)
+  - [`gateway-assertion` Adapter (Aperture, Envoy Gateway, Cloudflare Access)](#gateway-assertion-adapter-aperture-cloudflare-access-pomerium-ai-webuis)
+  - [Custom External ESM Plugin](#custom-external-esm-plugin)
+  - [Plugin Security Invariants](#plugin-security-invariants)
+- [Email Aliases & SCIM 2.0 Provisioning](#email-aliases--scim-20-provisioning)
 
 | `AUTH_MODE` | Best for | SMTP required? |
 |---|---|---|
@@ -26,7 +26,7 @@ Curio supports pluggable authentication behind one internal `users` table (keyed
 
 ---
 
-## 1. Local Dev Mode (`AUTH_MODE=local`)
+## Local Dev Mode (`AUTH_MODE=local`)
 
 Zero-SMTP mode for local evaluation:
 
@@ -45,7 +45,7 @@ OPERATOR_EMAILS=you@localhost
 
 ---
 
-## 2. Magic Links (`AUTH_MODE=magic_link`)
+## Magic Links (`AUTH_MODE=magic_link`)
 
 Default production mode for teams that invite external collaborators by email:
 
@@ -70,7 +70,7 @@ SESSION_TTL_DAYS=30
 
 ---
 
-## 3. OIDC / SSO (`AUTH_MODE=oidc` or `hybrid`)
+## OIDC / SSO (`AUTH_MODE=oidc` or `hybrid`)
 
 Standard OIDC discovery with PKCE:
 
@@ -86,9 +86,9 @@ OPERATOR_EMAILS=admin@example.com
 
 - Register **`${BASE_URL}/auth/oidc/callback`** as the redirect URI in your identity provider.
 - Curio verifies the ID token and `email_verified`, maps the normalized email to `users` (or verified `user_aliases`), activates pending email grants, and creates a server-side session.
-- Native OIDC requests `openid email profile` and maps `email`, `email_verified`, and `name`. To sync IdP groups automatically, pair OIDC with **SCIM 2.0** (Section 5) or manage groups in `/admin`.
+- Native OIDC requests `openid email profile` and maps `email`, `email_verified`, and `name`. To sync IdP groups automatically, pair OIDC with **SCIM 2.0** (see [Email Aliases & SCIM 2.0 Provisioning](#email-aliases--scim-20-provisioning)) or manage groups in `/admin`.
 
-### 3.1 Okta Example
+### Okta Example
 
 1. In Okta Admin Console, go to **Applications → Create App Integration → OIDC - OpenID Connect → Web Application**.
 2. Set **Grant type** to **Authorization Code** (PKCE is enforced by Curio automatically).
@@ -107,7 +107,7 @@ OPERATOR_EMAILS=admin@company.com
 
 Okta emits `email_verified: true` by default on the default authorization server. For group-based sharing, enable **SCIM 2.0** provisioning on the Okta app pointing at `${BASE_URL}/scim/v2`.
 
-### 3.2 Keycloak Example
+### Keycloak Example
 
 1. In your Keycloak realm, go to **Clients → Create client → OpenID Connect**.
 2. Enable **Client authentication** (confidential client) and **Standard flow**; under **Advanced → Proof Key for Code Exchange Code Challenge Method**, leave empty or select **S256**.
@@ -127,13 +127,13 @@ OPERATOR_EMAILS=admin@company.com
 
 ---
 
-## 4. External Identity & Gateway Auth Plugins (`AUTH_MODE=plugin`)
+## External Identity & Gateway Auth Plugins (`AUTH_MODE=plugin`)
 
 Delegate sign-in to an upstream tailnet, identity-aware proxy, or AI gateway while keeping Curio's RBAC, grants, audit log, and `HL-2` confirmations intact.
 
 Set `AUTH_MODE=plugin` (or set `AUTH_PLUGIN_HYBRID=true` alongside `magic_link`/`oidc` to allow both plugin auth and built-in sign-in).
 
-### 4.1 `tailscale` Adapter (Direct Tailnet `WhoIs` or `tailscale serve`)
+### `tailscale` Adapter (Direct Tailnet `WhoIs` or `tailscale serve`)
 
 **Mode A — Direct `tailscaled` LocalAPI `WhoIs` (recommended, zero header trust):**
 
@@ -161,7 +161,7 @@ TAILSCALE_SERVE_HEADERS=true
 
 Curio reads `Tailscale-User-Login` / `Tailscale-User-Name` and **refuses to start** if `HOST` is not loopback (and rejects any non-loopback socket peer at runtime).
 
-### 4.2 `gateway-assertion` Adapter (Aperture, Cloudflare Access, Pomerium, AI WebUIs)
+### `gateway-assertion` Adapter (Aperture, Cloudflare Access, Pomerium, AI WebUIs)
 
 **Mode A — Signed JWT assertion via JWKS or HMAC (recommended):**
 
@@ -227,9 +227,9 @@ spec:
 - Keep **`/mcp`**, **`/oauth/*`**, **`/healthz`**, and **`/readyz`** outside the browser-redirect OIDC policy so headless MCP agents (`Authorization: Bearer curio_...` / OAuth 2.1) and Kubernetes probes are not redirected to your IdP.
 - Ensure your `HTTPRoute` forwards WebSocket upgrades (`Upgrade: websocket`) for `/ws/collab/*` while preserving the browser's `Origin` header.
 
-> If you don't need Envoy Gateway to own browser login, using Curio's native `AUTH_MODE=oidc` (Section 3) behind plain Envoy TLS/routing avoids split-route `SecurityPolicy` rules.
+> If you don't need Envoy Gateway to own browser login, using Curio's native `AUTH_MODE=oidc` (see [OIDC / SSO](#oidc--sso-auth_modeoidc-or-hybrid)) behind plain Envoy TLS/routing avoids split-route `SecurityPolicy` rules.
 
-### 4.3 Custom External ESM Plugin
+### Custom External ESM Plugin
 
 Point `AUTH_PLUGIN` at a local `.js`/`.mjs` file whose default export implements `CurioIdentityPlugin`:
 
@@ -254,7 +254,7 @@ export default {
 };
 ```
 
-### 4.4 Plugin Security Invariants
+### Plugin Security Invariants
 - **Precedence**: `Authorization: Bearer curio_...` always wins over session cookies and plugins (a plugin can never widen a scoped token).
 - **MCP forced to agent**: Any plugin-authenticated request to `/mcp` resolves as `via: "agent"` with `GATEWAY_MCP_DEFAULT_SCOPES` (or JWT `scp` / Tailscale `CapMap` override).
 - **Passwordless `HL-2` anti-self-approval**: Under cookie-less plugin auth, `POST /api/v1/confirmations/:id/approve` requires both `Sec-Fetch-Site: same-origin` and the human-readable `code` displayed on the confirmation page.
@@ -264,7 +264,7 @@ export default {
 
 ---
 
-## 5. Email Aliases & SCIM 2.0 Provisioning
+## Email Aliases & SCIM 2.0 Provisioning
 
 - **Email Aliases (`AUTH-5`)**: Users can add and verify secondary emails in **Settings → Email aliases**. Grants targeting any verified alias attach to the same `user_id`, and personal KV storage stays bound to `user_id`.
 - **SCIM 2.0 (`AC-7`)**: Mint a SCIM bearer token in **Operator → Groups & SCIM** and point your IdP (Okta, Entra ID, Authentik) at `${BASE_URL}/scim/v2`:

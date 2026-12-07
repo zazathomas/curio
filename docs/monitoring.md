@@ -2,17 +2,17 @@
 
 ## Table of Contents
 
-- [1. Health & Readiness Probes](#1-health--readiness-probes)
-- [2. Prometheus Metrics (`/metrics`)](#2-prometheus-metrics-metrics)
-  - [2.1 Available Metrics](#21-available-metrics)
-  - [2.2 Prometheus Scrape Config & Kubernetes `ServiceMonitor`](#22-prometheus-scrape-config--kubernetes-servicemonitor)
-  - [2.3 Starter Alert Rules](#23-starter-alert-rules)
-- [3. Structured JSON Logs](#3-structured-json-logs)
-- [4. Hash-Chained Audit Log & SIEM Export](#4-hash-chained-audit-log--siem-export)
+- [Health & Readiness Probes](#health--readiness-probes)
+- [Prometheus Metrics (`/metrics`)](#prometheus-metrics-metrics)
+  - [Available Metrics](#available-metrics)
+  - [Prometheus Scrape Config & Kubernetes `ServiceMonitor`](#prometheus-scrape-config--kubernetes-servicemonitor)
+  - [Starter Alert Rules](#starter-alert-rules)
+- [Structured JSON Logs](#structured-json-logs)
+- [Hash-Chained Audit Log & SIEM Export](#hash-chained-audit-log--siem-export)
 
 ---
 
-## 1. Health & Readiness Probes
+## Health & Readiness Probes
 
 Curio exposes two unauthenticated probe endpoints on `BASE_URL` (never on `RENDER_ORIGIN`):
 
@@ -27,11 +27,11 @@ Curio exposes two unauthenticated probe endpoints on `BASE_URL` (never on `RENDE
 
 ---
 
-## 2. Prometheus Metrics (`/metrics`)
+## Prometheus Metrics (`/metrics`)
 
 `GET /metrics` serves Prometheus text exposition (`text/plain; version=0.0.4; charset=utf-8`) with no artifact-level label cardinality.
 
-### 2.1 Available Metrics
+### Available Metrics
 
 | Metric | Type | Description |
 |---|---|---|
@@ -40,7 +40,7 @@ Curio exposes two unauthenticated probe endpoints on `BASE_URL` (never on `RENDE
 | `curio_http_requests_total` | Counter | Total HTTP requests handled since startup. |
 | `curio_http_5xx_total` | Counter | Total HTTP 5xx responses since startup. |
 
-### 2.2 Prometheus Scrape Config & Kubernetes `ServiceMonitor`
+### Prometheus Scrape Config & Kubernetes `ServiceMonitor`
 
 **Standalone Prometheus (`prometheus.yml`):**
 
@@ -71,7 +71,7 @@ spec:
       interval: 15s
 ```
 
-### 2.3 Starter Alert Rules
+### Starter Alert Rules
 
 ```yaml
 groups:
@@ -105,7 +105,7 @@ groups:
 
 ---
 
-## 3. Structured JSON Logs
+## Structured JSON Logs
 
 Curio writes one JSON object per line to `stdout` (`debug`, `info`) and `stderr` (`warn`, `error`):
 
@@ -122,7 +122,7 @@ Curio writes one JSON object per line to `stdout` (`debug`, `info`) and `stderr`
 
 ---
 
-## 4. Hash-Chained Audit Log & SIEM Export
+## Hash-Chained Audit Log & SIEM Export
 
 Every security-relevant and mutating event (logins, grants, shares, revocations, versions, deletes, `HL-2` confirmations, token mints/replays, SCIM mutations, exports) is recorded in the append-only `audit_log` table with a SHA-256 `prev_hash` chain and resolved `actor_email`.
 

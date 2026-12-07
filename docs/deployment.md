@@ -2,24 +2,24 @@
 
 ## Table of Contents
 
-- [1. Local Evaluation (`pnpm` or `docker run`)](#1-local-evaluation-pnpm-or-docker-run)
-- [2. Single-Container Production (`docker run`)](#2-single-container-production-docker-run)
-- [3. Reverse Proxy & `RENDER_ORIGIN` Requirements](#3-reverse-proxy--render_origin-requirements)
-- [4. Docker Compose — SQLite (`docker-compose.sqlite.yml`)](#4-docker-compose--sqlite-docker-composesqliteyml)
-- [5. Docker Compose — Postgres 16 (`docker-compose.yml`)](#5-docker-compose--postgres-16-docker-composeyml)
-- [6. Docker Compose — Optional S3 Storage with RustFS (`docker-compose.s3-rustfs.yml`)](#6-docker-compose--optional-s3-storage-with-rustfs-docker-composes3-rustfsyml)
-- [7. Kubernetes (Helm Chart)](#7-kubernetes-helm-chart)
-  - [7.1 Create the Secret](#71-create-the-secret)
-  - [7.2 Install or Upgrade with `values-prod.yaml`](#72-install-or-upgrade-with-values-prodyaml)
-  - [7.3 Optional Native Tailscale Sidecar (Kubernetes 1.29+)](#73-optional-native-tailscale-sidecar-kubernetes-129)
-- [8. Optional Enterprise Features & Monitoring](#8-optional-enterprise-features--monitoring)
-- [9. Operator Runbook](#9-operator-runbook)
-  - [9.1 Un-delete a soft-deleted artifact](#91-un-delete-a-soft-deleted-artifact)
-  - [9.2 The audit chain reports `ok: false`](#92-the-audit-chain-reports-ok-false)
+- [Local Evaluation (`pnpm` or `docker run`)](#local-evaluation-pnpm-or-docker-run)
+- [Single-Container Production (`docker run`)](#single-container-production-docker-run)
+- [Reverse Proxy & `RENDER_ORIGIN` Requirements](#reverse-proxy--render_origin-requirements)
+- [Docker Compose — SQLite (`docker-compose.sqlite.yml`)](#docker-compose--sqlite-docker-composesqliteyml)
+- [Docker Compose — Postgres 16 (`docker-compose.yml`)](#docker-compose--postgres-16-docker-composeyml)
+- [Docker Compose — Optional S3 Storage with RustFS (`docker-compose.s3-rustfs.yml`)](#docker-compose--optional-s3-storage-with-rustfs-docker-composes3-rustfsyml)
+- [Kubernetes (Helm Chart)](#kubernetes-helm-chart)
+  - [Create the Secret](#create-the-secret)
+  - [Install or Upgrade with `values-prod.yaml`](#install-or-upgrade-with-values-prodyaml)
+  - [Optional Native Tailscale Sidecar (Kubernetes 1.29+)](#optional-native-tailscale-sidecar-kubernetes-129)
+- [Optional Enterprise Features & Monitoring](#optional-enterprise-features--monitoring)
+- [Operator Runbook](#operator-runbook)
+  - [Un-delete a soft-deleted artifact](#un-delete-a-soft-deleted-artifact)
+  - [The audit chain reports `ok: false`](#the-audit-chain-reports-ok-false)
 
 ---
 
-## 1. Local Evaluation (`pnpm` or `docker run`)
+## Local Evaluation (`pnpm` or `docker run`)
 
 Run from source with SQLite:
 
@@ -55,11 +55,11 @@ curl -s -X POST http://localhost:3000/auth/local-login \
 curl -s -b /tmp/tester.jar http://localhost:3000/api/v1/me
 ```
 
-That session is refused by every operator route, so a probe cannot exercise operator-only paths by accident. The address must not appear in `OPERATOR_EMAILS`; the server refuses to start if it does. See [Authentication, section 1](authentication.md#1-local-dev-mode-auth_modelocal).
+That session is refused by every operator route, so a probe cannot exercise operator-only paths by accident. The address must not appear in `OPERATOR_EMAILS`; the server refuses to start if it does. See [Authentication: Local Dev Mode](authentication.md#local-dev-mode-auth_modelocal).
 
 ---
 
-## 2. Single-Container Production (`docker run`)
+## Single-Container Production (`docker run`)
 
 For a single-node server with external Postgres 16 (or SQLite on `/data/curio.db`) behind a TLS reverse proxy:
 
@@ -85,13 +85,13 @@ docker run -d --name curio --restart unless-stopped \
 
 ---
 
-## 2.1 Request limits & compression
+## Request limits & compression
 
 Every JSON/form route is body-limited before anything is parsed (`413 payload_too_large` with the limit and the observed `Content-Length`; chunked uploads are cut off at the limit): artifact create/update/patch/fork/proposal bodies get `MAX_CONTENT_BYTES` + 2 MiB, asset uploads `MAX_ASSET_BYTES` + 1 MiB, storage writes `MAX_STORAGE_VALUE_BYTES` + 256 KiB, and everything else under `/api`, `/auth`, `/oauth`, `/scim` and `/admin` 1 MiB. `/mcp` has its own 12 MiB JSON-RPC cap. Set the same or larger limits at the proxy (`client_max_body_size` in nginx) so the proxy's error does not mask Curio's.
 
 Responses over 1 KiB with a compressible content type (JSON, HTML, JS, CSS, SVG, NDJSON) are gzip/deflate compressed when the client sends `Accept-Encoding`; event streams and `Cache-Control: no-transform` responses never are. If your proxy already compresses, leave it on — Curio's `Content-Encoding` header makes the proxy skip double compression.
 
-## 3. Reverse Proxy & `RENDER_ORIGIN` Requirements
+## Reverse Proxy & `RENDER_ORIGIN` Requirements
 
 Terminate TLS in Caddy, Traefik, Nginx, or Envoy Gateway for **two distinct hostnames** pointing at port `3000`:
 - `BASE_URL=https://curio.example.com` (app UI, REST API, `/mcp`, `/oauth/*`, WebSockets)
@@ -103,7 +103,7 @@ Make sure your reverse proxy:
 
 ---
 
-## 4. Docker Compose — SQLite (`docker-compose.sqlite.yml`)
+## Docker Compose — SQLite (`docker-compose.sqlite.yml`)
 
 Best for single-node teams that want the isolated no-network `export-worker` without managing a separate database server.
 
@@ -137,7 +137,7 @@ Useful commands:
 - **Logs**: `docker compose -f docker-compose.sqlite.yml logs -f app export-worker`
 - **Upgrade**: `docker compose -f docker-compose.sqlite.yml pull && docker compose -f docker-compose.sqlite.yml up -d`
 
-### 4.1 SQLite durability
+### SQLite durability
 
 SQLite runs in WAL mode with a 5 s busy timeout. The server also:
 
@@ -158,7 +158,7 @@ curl -sf -X POST -H "Authorization: Bearer $ADMIN_TOKEN" http://127.0.0.1:3000/a
 
 ---
 
-## 5. Docker Compose — Postgres 16 (`docker-compose.yml`)
+## Docker Compose — Postgres 16 (`docker-compose.yml`)
 
 Recommended for multi-user team deployments. Runs `app`, `postgres:16`, and the no-network `export-worker`.
 
@@ -201,7 +201,7 @@ Key production hardening built into `docker-compose.yml`:
 
 ---
 
-## 6. Docker Compose — Optional S3 Storage with RustFS (`docker-compose.s3-rustfs.yml`)
+## Docker Compose — Optional S3 Storage with RustFS (`docker-compose.s3-rustfs.yml`)
 
 `docker-compose.s3-rustfs.yml` is an overlay that adds **RustFS** (`rustfs/rustfs:latest`, S3-compatible object storage) and configures Curio with `ASSET_STORE=s3`, `S3_ENDPOINT=http://rustfs:9000`, and `S3_FORCE_PATH_STYLE=true`. It works with either the Postgres or SQLite stack.
 
@@ -233,9 +233,9 @@ First-time setup:
 
 ---
 
-## 7. Kubernetes (Helm Chart)
+## Kubernetes (Helm Chart)
 
-### 7.1 Create the Secret
+### Create the Secret
 
 The chart injects `secrets.existingSecret` via `envFrom`. Create it in your target namespace (or via External Secrets / Sealed Secrets):
 
@@ -250,7 +250,7 @@ kubectl -n curio create secret generic curio-secrets \
   --from-literal=SMTP_PASSWORD="<smtp-password>"
 ```
 
-### 7.2 Install or Upgrade with `values-prod.yaml`
+### Install or Upgrade with `values-prod.yaml`
 
 Create a `values-prod.yaml` overriding image, URLs, auth mode, and ingress:
 
@@ -316,7 +316,7 @@ helm upgrade --install curio oci://ghcr.io/zazathomas/charts/curio \
   -f values-prod.yaml
 ```
 
-### 7.3 Optional Native Tailscale Sidecar (Kubernetes 1.29+)
+### Optional Native Tailscale Sidecar (Kubernetes 1.29+)
 
 To enable the Kubernetes 1.29+ native **Tailscale sidecar** for `AUTH_MODE=plugin` + `AUTH_PLUGIN=tailscale`:
 
@@ -337,7 +337,7 @@ Validate chart templates and security assertions locally anytime with `./scripts
 
 ---
 
-## 8. Optional Enterprise Features & Monitoring
+## Optional Enterprise Features & Monitoring
 
 - **In-artifact AI (`ai.complete`)**: `CAP_AI_COMPLETE=true`, `MODEL_BASE_URL`, `MODEL_API_KEY`, `MODEL_MODEL`, `USER_DAILY_TOKENS=200000`, `ALLOW_VIEWER_BYOK=false`.
 - **View-time MCP connectors & Living Dashboards**: `CAP_CONNECTORS=true`, `REFRESH_MIN_INTERVAL_SECONDS=60`, `REFRESH_SCHEDULER_ENABLED=true`. Register upstream connectors in **Operator → MCP connectors**.
@@ -357,9 +357,9 @@ A Prometheus that reaches Curio through a reverse proxy, a Kubernetes Service, o
 
 ---
 
-## 9. Operator Runbook
+## Operator Runbook
 
-### 9.1 Un-delete a soft-deleted artifact
+### Un-delete a soft-deleted artifact
 
 Deleting an artifact is a soft delete. Links and grants stop working immediately, but the row, its versions, comments, grants, and assets stay in place until the retention sweep purges it once `purge_after` passes (`RETENTION_PURGE_GRACE_DAYS`, default 7 days; 30 days after an operator takedown). Until then an operator can bring it back:
 
@@ -371,7 +371,7 @@ curl -sf -X POST -H "Authorization: Bearer ${CURIO_ADMIN_TOKEN}" \
 
 The call clears `deleted_at` and `purge_after`; the slug, owner, versions, and grants are unchanged, so existing links work again. It requires an operator account and, for an API token, the `admin` scope, and it writes an `admin.artifact_restored` audit entry. Responses: `404 not_found` for an unknown or already-purged slug, `409 not_deleted` for an artifact that is live, and `409 grace_window_expired` once the window has elapsed even if the sweep has not run yet. Once the sweep has purged the artifact there is no restore path; recover it from a database backup.
 
-### 9.2 The audit chain reports `ok: false`
+### The audit chain reports `ok: false`
 
 `GET /api/v1/admin/audit/verify` (or **Verify chain** in `/admin`) walks the `audit_log` table and checks every row's `prev_hash` against the SHA-256 of the row before it. A `true` result means the chain is intact. A `false` result means at least one row does not match the hash of the row before it: a row was modified or deleted after the fact, inserted outside the serialized writer, or hashed under a different serialization.
 

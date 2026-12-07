@@ -21,6 +21,8 @@ async function markdownFiles(directory) {
 export async function buildDocsBundle(revision) {
   const metadata = JSON.parse(await read(resolve(source, 'pages.json')));
   const paths = new Set(await markdownFiles(resolve(root, 'docs')));
+  // The repository index duplicates the artifact's sidebar, so it is never published.
+  paths.delete('docs/README.md');
   const pages = metadata.filter(({ path }) => !path.startsWith('docs/') || paths.has(path));
   const known = new Set(pages.map(({ path }) => path));
   const ids = new Set();

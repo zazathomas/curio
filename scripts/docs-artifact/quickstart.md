@@ -24,6 +24,7 @@ Use [Agent & MCP setup](docs/agents.md) to connect your client. Ask: “Publish 
 
 ## Where to go next
 
+- [Learn the concepts](docs/concepts.md) if you want the vocabulary before going further.
 - [Build a live artifact](docs/live-artifacts.md) if you want to make a dashboard.
 - [Deploy Curio](docs/deployment.md) if you need to run an instance. Use a separate HTTPS render origin in production.
 - [Read the MCP tool reference](packages/curio-mcp/SKILL.md) for tool behavior, scopes, and supported formats.

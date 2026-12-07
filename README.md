@@ -52,15 +52,18 @@ The [Curio docs](https://curio.z3cyber.dev/a/noble-ridge-4b0185) are themselves 
 
 | Guide | Topics Covered |
 |---|---|
+| **[Concepts](docs/concepts.md)** | Artifacts, versions, grants, proposals, scopes, confirmations, and the sandbox model |
 | **[Use Cases](docs/use-cases.md)** | Examples for documents, dashboards, prototypes, project boards, diagrams, data reviews, and agent handoffs |
-| **[ChatGPT & Claude Web](docs/web-connectors.md)** | Add Curio as a custom MCP connection and install the skill in either web app |
 | **[Agent & MCP Setup](docs/agents.md)** | `pi`, Claude Code, Codex, opencode, Tailscale Aperture, OAuth 2.1 & `local`/`magic_link` auth, `curio-mcp` CLI |
-| **[Always-On Multi-Agent Daemon](docs/always-on-agents.md)** | Run multiple named `pi`, Claude Code, Codex, and opencode agents against Curio comments with status reactions |
+| **[ChatGPT & Claude Web](docs/web-connectors.md)** | Add Curio as a custom MCP connection and install the skill in either web app |
+| **[Always-On Agents](docs/always-on-agents.md)** | Run multiple named `pi`, Claude Code, Codex, opencode, or ACP agents against Curio comments with status reactions |
+| **[Multi-Agent Task Board Workflow](docs/multi-agent-workflow.md)** | Chain pm → programmer → qa agents on one board with per-card lanes and hop budgets |
 | **[Building Live Artifacts](docs/live-artifacts.md)** | Zero-reload live dashboards via `window.curio.storage.onChange`, scheduled connectors, and agent push updates |
-| **[Authentication & Identity](docs/authentication.md)** | `local`, `magic_link`, `oidc` (Okta & Keycloak), `hybrid`, `plugin` (Tailscale `WhoIs`, Aperture, Envoy Gateway v1.5 OIDC, custom ESM), SCIM 2.0 |
-| **[Deployment & Operations](docs/deployment.md)** | `docker run`, Docker Compose (SQLite, Postgres 16, RustFS S3), Kubernetes Helm chart, Tailscale native sidecar, operator runbook (un-delete, `/metrics` access, audit chain breaks) |
+| **[Deployment & Operations](docs/deployment.md)** | `docker run`, Docker Compose (SQLite, Postgres 16, RustFS S3), Kubernetes Helm chart, Tailscale native sidecar, operator runbook |
+| **[Authentication & Identity](docs/authentication.md)** | `local`, `magic_link`, `oidc` (Okta & Keycloak), `hybrid`, `plugin` (Tailscale `WhoIs`, Aperture, Envoy Gateway, custom ESM), SCIM 2.0 |
+| **[Configuration Reference](docs/configuration.md)** | Every environment variable with its default, grouped by area |
+| **[Monitoring, Logging & Audit](docs/monitoring.md)** | `/healthz`, `/readyz`, Prometheus `/metrics` & alerts, JSON log redaction, audit chain verification & SIEM JSONL export |
 | **[Production Readiness](docs/production-readiness.md)** | Dual-origin TLS, Postgres 16 least-privilege `audit_log` role, multi-replica assets/exports, Go/No-Go checklist |
-| **[Monitoring, Logging & Audit](docs/monitoring.md)** | `/healthz`, `/readyz`, Prometheus `/metrics` (loopback or operator) & alerts, JSON log redaction, audit chain verification & SIEM JSONL export |
 | **[Product Spec (`docs/PRD.md`)](docs/PRD.md)** & **[Engineering Guide (`AGENTS.md`)](AGENTS.md)** | Full API/MCP contracts, architecture, and non-negotiable security invariants |
 
 ---
@@ -211,68 +214,29 @@ All container deployments pull `ghcr.io/zazathomas/curio:latest` and support dua
 | **Docker Compose (+ RustFS S3)** | `docker compose -f docker-compose.yml -f docker-compose.s3-rustfs.yml up -d` | S3-compatible object storage overlay (works with Postgres or SQLite) |
 | **Kubernetes (Helm Chart)** | `helm upgrade --install curio charts/curio -f values-prod.yaml` | Production Kubernetes with NetworkPolicy, HPA/PDB, dual-host Ingress, optional Tailscale sidecar |
 
-See [`docs/deployment.md`](docs/deployment.md) for full `.env`, `values-prod.yaml`, reverse-proxy, and upgrade instructions, [`docs/deployment.md#9-operator-runbook`](docs/deployment.md#9-operator-runbook) for the operator runbook (restoring a soft-deleted artifact with `POST /api/v1/admin/artifacts/:slug/restore`, `/metrics` access rules, and what to do when `/api/v1/admin/audit/verify` reports `ok: false`), and [`docs/production-readiness.md`](docs/production-readiness.md) for the pre-launch checklist.
+See [`docs/deployment.md`](docs/deployment.md) for full `.env`, `values-prod.yaml`, reverse-proxy, and upgrade instructions, [`docs/deployment.md#operator-runbook`](docs/deployment.md#operator-runbook) for the operator runbook (restoring a soft-deleted artifact with `POST /api/v1/admin/artifacts/:slug/restore`, `/metrics` access rules, and what to do when `/api/v1/admin/audit/verify` reports `ok: false`), and [`docs/production-readiness.md`](docs/production-readiness.md) for the pre-launch checklist.
 
 ---
 
 ## Capabilities
 
-<details>
-<summary><strong>Library, Folders, Templates, and Backlinks</strong></summary>
+- **Library & governance**: nested folders with inherited ACLs, rolling version retention with `legal_hold`, organization templates, `curio://` backlinks, and `curio_set_governance` over MCP.
+- **Review loop**: read-only-by-default co-editing over Yjs, anchored comments and edit requests across all six anchor kinds, task boards with 3-way merge, staged proposals with an optional **Require proposals for edits** lock, and MCP resource subscriptions.
+- **Stateful artifacts**: per-artifact KV storage with per-viewer consent, in-artifact AI through an OpenAI-compatible proxy, operator-allowlisted view-time connectors, scheduled dashboard refreshes, scanned assets with optional S3 offload, and no-network exports (PDF, DOCX, PPTX, XLSX, PNG, ZIP).
+- **Identity & compliance**: `local`, `magic_link`, `oidc`, `hybrid`, and `plugin` auth, SCIM 2.0, retention sweeps, publish-time secret scanning, controlled embedding, and custom branding.
 
-- **Hierarchical folders**: Nested directory tree with drag-and-drop organization and inherited ACLs (`max(direct, folder, group)`).
-- **Version management**: Rolling version retention (default `5`, configurable `1–20` per artifact via UI or `curio_set_governance`, protected by `legal_hold`, with two-phase truncation confirmation), unified/side-by-side diffs, `curio_restore`, and `curio_fork` with lineage tracking.
-- **Governance over MCP (`curio_set_governance`)**: Owners and co-owners with `curio:share` can toggle `public` (HL-2 gated via agent), `agent_share_lock`, `forking_disabled`, and `max_versions` (`1–20` or `null` for default `5`). `agent_proposal_lock` is browser-only: it is not part of the tool's input schema and is refused for agents.
-- **Organization templates**: Publish any artifact as a categorized template (`curio_list(scope: "templates")`, `POST /api/v1/artifacts/:slug/instantiate`).
-- **`curio://` backlinks**: Automatic reference indexing filtered through `resolveAccess()` so private artifacts never leak titles, slugs, or counts.
-
-</details>
-
-<details>
-<summary><strong>Real-Time Co-Editing, Review Loop, and Staged Proposals</strong></summary>
-
-- **Read-only by default**: Markdown, Slides, Excalidraw, and CSV open read-only; clicking **Edit** connects Yjs over `/ws/collab/:slug` (strict `Origin === BASE_URL`, session cookie or `AUTH_MODE=plugin` verification, sub-second revocation/downgrade).
-- **Rich Markdown**: `/slash` command menu, selection bubble toolbar, full right-side formatting sidebar, live syntax highlighting, GFM callouts, `<details>` toggles, Mermaid, KaTeX, and sticky section outline.
-- **Anchored comments & edit requests**: Threaded cards with multi-level nested replies, inline editing, cascade delete, `@email`/`@group` mentions, categorized emoji reactions, and structured anchoring across all 6 kinds (`markdown_range`, `code_line`, `csv_cell`, `slide`, `excalidraw_element`, `board_card`) plus sandboxed iframes (`MessageChannel`).
-- **Task boards (`application/vnd.curio.board+json`)**: Validated JSON shape `{ version: 1, columns: [{ id, title }], cards: [{ id, column_id, title, type?, parent_id?, description?, assignee?, priority?, tags?, links? }] }` with 3-way card/column merge and threaded `board_card` comments.
-- **Staged edit proposals**: Contributors and agents submit proposals (`curio_propose`) validated through the full publish pipeline. Enabling **Require proposals for edits** (`agent_proposal_lock`, browser-only) routes agent and non-owner editor writes into the review queue. Owners, co-owners, and anyone with review rights close the loop from an agent with `curio_proposal_merge` (publishes version `N+1` after re-running publish checks; `409` with a diff when the base is stale unless `force`) and `curio_proposal_reject`; `curio_proposals_list` pages with exact `total` / `has_more`.
-- **MCP resource subscriptions**: Subscribed MCP hosts receive `notifications/resources/updated` on `@agent` mentions, "Send to agent", and queued edit requests.
-
-</details>
-
-<details>
-<summary><strong>Stateful Storage, In-Artifact AI, Connectors, and Exports</strong></summary>
-
-- **Per-artifact KV storage (`window.curio.storage.*`)**: `shared` or `personal` mode with per-viewer consent (`RT-4`), 256 KiB default value limit (configurable up to 1 MiB via `MAX_STORAGE_VALUE_BYTES`), 10,000 keys, and `curio_storage_read` fenced as untrusted content.
-- **In-artifact AI (`window.curio.ai.complete`)**: Proxies OpenAI-compatible `/chat/completions` with viewer consent, `USER_DAILY_TOKENS` quotas, optional in-memory BYOK, upstream tool use disabled, and zero prompt/completion logging.
-- **View-time MCP connectors & living dashboards**: Operator-allowlisted upstream MCP tools with per-call viewer approval and scheduled read-only dashboard refreshes (`REFRESH_SCHEDULER_ENABLED`).
-- **Assets & no-network exports**: Magic-byte image sniffing, `sharp` re-encoding, SVG sanitization, scan-state gating, optional S3 offload (`ASSET_STORE=s3`), and isolated no-network PDF, DOCX, PPTX, formula-safe XLSX, PNG, and ZIP exports.
-
-</details>
-
-<details>
-<summary><strong>Identity, SCIM 2.0, Retention, Secret Scanning, and Embedding</strong></summary>
-
-- **Pluggable authentication (`AUTH-6`)**: `local`, `magic_link`, `oidc`, `hybrid`, and `plugin` (`tailscale` LocalAPI `WhoIs` / `tailscale serve`, `gateway-assertion` for Aperture / Envoy Gateway / Cloudflare Access, or custom ESM).
-- **Groups & SCIM 2.0**: `/scim/v2/Users` and `/scim/v2/Groups` with immediate revocation on user deactivation or group removal.
-- **Retention, legal hold & secret scanning**: Configurable retention sweeps respecting `legal_hold = true`, plus publish-time secret scanning (`SECRET_SCAN_MODE=block|warn|off`) that never echoes raw secrets.
-- **Controlled embedding & custom branding**: Optional `EMBED_FRAME_ANCESTORS` for public artifacts without weakening CSP/sandbox rules, plus `BRAND_NAME`, `BRAND_LOGO_URL`, `BRAND_FAVICON_URL`, and `BRAND_BANNER_TEXT`.
-
-</details>
+Each of these is explained in [Curio Concepts](docs/concepts.md); the knobs that control them are listed in the [Configuration Reference](docs/configuration.md).
 
 ---
 
 ## Security Model
 
-See [SECURITY.md](SECURITY.md) for private vulnerability reporting.
+See [SECURITY.md](SECURITY.md) for private vulnerability reporting and [Curio Concepts: The Sandbox & Capabilities](docs/concepts.md#the-sandbox--capabilities) for the full model.
 
 > [!IMPORTANT]
 > User-authored HTML and React never execute on `BASE_URL`. They run on `RENDER_ORIGIN` (or in a `srcdoc` iframe) with `sandbox="allow-scripts"` only — never `allow-same-origin` — with `default-src 'none'`, `connect-src 'none'`, no cookies, and no parent DOM access.
 
-- **Opaque-origin bridge**: The parent frame transfers a dedicated `MessageChannel` port on iframe load and validates every message with Zod against the version's declared capabilities and live deployment policy.
-- **Scanner-safe auth & OAuth 2.1**: Magic links are redeemed only by `POST /auth/verify`; OAuth refresh token replay immediately revokes the token family and writes a high-severity audit record.
-- **Least-privilege MCP & confirmations**: API and OAuth tokens are hashed at rest, omit unauthorized tools from `tools/list`, enforce both credential scopes and effective artifact roles, and route risky agent actions through 24-hour server-side `HL-2` confirmations that agents cannot self-approve.
-- **Logging & tamper-evident audit**: Configure SMTP on shared deployments. Without SMTP, the email fallback can print message bodies, including sign-in links, to stdout. Unauthorized artifact requests return uniform denials, and the audit log uses a serialized SHA-256 hash chain.
+Magic links are redeemed only by `POST /auth/verify`, OAuth refresh-token replay revokes the whole token family, MCP hides unauthorized tools and enforces scopes plus artifact roles on every call, risky agent actions wait for a human `HL-2` confirmation, and the audit log is a serialized SHA-256 hash chain. Configure SMTP on shared deployments: without it the email fallback can print sign-in links to stdout.
 
 ---
 
@@ -307,9 +271,6 @@ pnpm test:e2e           # Playwright browser E2E & sandbox security suite
 
 ### Additional Runtime Knobs
 
-- **Database (SQLite)**: `SQLITE_STARTUP_CHECK` (default `true`: `PRAGMA quick_check` at boot), `BACKUP_DIR` (target for `POST /api/v1/admin/db/backup`, default `<SQLITE_PATH dir>/backups`)
-- **Collaboration & Assets**: `MAX_ROOM_PARTICIPANTS`, `COLLAB_SNAPSHOT_INTERVAL_MS`, `AGENT_COMMENT_HOURLY_CAP` (per artifact *and* agent handle), `ASSETS_DIR`, `MAX_ASSET_BYTES`, `MAX_USER_ASSET_BYTES`, `MAX_VERSIONS_PER_ARTIFACT`
-- **Exports & OAuth**: `EXPORT_WORKER_TIMEOUT_MS`, `EXPORT_WORKER_MAX_MEMORY_MB`, `EXPORT_WORKER_MODE`, `EXPORT_QUEUE_DIR`, `CHROMIUM_PATH`, `OAUTH_ACCESS_TOKEN_TTL_SECONDS`, `OAUTH_REFRESH_TOKEN_TTL_DAYS`
-- **Auth Plugins & Enterprise**: `AUTH_PLUGIN`, `AUTH_PLUGIN_HYBRID`, `TAILSCALE_SOCKET_PATH`, `TAILSCALE_SERVE_HEADERS`, `TAILSCALE_CAP_KEY`, `GATEWAY_JWKS_URL`, `GATEWAY_JWT_SECRET`, `GATEWAY_JWT_ISSUER`, `GATEWAY_JWT_AUDIENCE`, `GATEWAY_JWT_HEADER`, `TRUSTED_PROXY_CIDRS`, `TRUSTED_GATEWAY_TAGS`, `GATEWAY_MCP_DEFAULT_SCOPES`, `ELICITATION_CLIENT_ALLOWLIST`, `MODEL_BASE_URL`, `MODEL_API_KEY`, `MODEL_MODEL`, `USER_DAILY_TOKENS`, `ALLOW_VIEWER_BYOK`, `RETENTION_DAYS`, `RETENTION_PURGE_GRACE_DAYS`, `SECRET_SCAN_MODE`, `EMBED_FRAME_ANCESTORS`, `ASSET_STORE`, `S3_BUCKET`, `S3_REGION`, `S3_ENDPOINT`, `S3_PREFIX`, `S3_FORCE_PATH_STYLE`, `JIT_GRANT_SWEEP_INTERVAL_MS`, `REFRESH_MIN_INTERVAL_SECONDS`, `REFRESH_SCHEDULER_ENABLED`
+Every variable, grouped by area with its default, is listed in the [Configuration Reference](docs/configuration.md).
 
 </details>
