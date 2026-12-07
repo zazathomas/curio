@@ -264,8 +264,21 @@ function sameStringSet(a: readonly string[], b: readonly string[]): boolean {
   return sa.every((value, index) => value === sb[index]);
 }
 
+/**
+ * Whether a request may continue an existing MCP session. Static tokens are pinned by
+ * `tokenId`. OAuth access tokens rotate every `OAUTH_ACCESS_TOKEN_TTL_SECONDS` and each
+ * refresh mints a new `api_tokens` row, so for those the identity is the (user, client)
+ * pair; scopes and artifact scope must still match exactly.
+ */
 function sameMcpCredential(a: Actor, b: Actor): boolean {
-  if (a.userId !== b.userId || a.tokenId !== b.tokenId || a.authSource !== b.authSource) return false;
+  if (a.userId !== b.userId || a.authSource !== b.authSource) return false;
+  const aClient = a.oauthClientId ?? null;
+  const bClient = b.oauthClientId ?? null;
+  if (aClient !== null || bClient !== null) {
+    if (aClient !== bClient) return false;
+  } else if (a.tokenId !== b.tokenId) {
+    return false;
+  }
   if (!sameStringSet(a.scopes, b.scopes)) return false;
   if (a.artifactScope === null && b.artifactScope === null) return true;
   if (a.artifactScope === null || b.artifactScope === null) return false;
@@ -1863,12 +1876,22 @@ export function mcpRoutes(deps: McpDeps): Hono<AppEnv> {
     const existing = requestedSession ? sessions.get(requestedSession) : undefined;
     if (existing) {
       if (!sameMcpCredential(existing.actor, actor)) {
+        // 404 (not 403): the Streamable HTTP spec tells clients a 404 on a known session id
+        // means the session is gone and they must re-initialize. A 403 is surfaced as a hard
+        // error and the client keeps retrying the dead session id. The foreign credential
+        // learns nothing beyond "no such session".
         return c.json(
-          { jsonrpc: '2.0', id: null, error: { code: -32001, message: 'This MCP session belongs to a different token.' } },
-          403,
+          { jsonrpc: '2.0', id: null, error: { code: -32001, message: 'This MCP session belongs to a different token. Re-initialize to start a new session.' } },
+          404,
         );
       }
       existing.lastSeen = Date.now();
+      // Rotated OAuth access token: keep audit rows pointing at the live token row. The
+      // entry's actor is the same object the tool handlers closed over, so mutate in place.
+      if (existing.actor.tokenId !== actor.tokenId) {
+        existing.actor.tokenId = actor.tokenId;
+        existing.actor.tokenName = actor.tokenName;
+      }
       return existing.transport.handleRequest(
         c.req.raw,
         parsedBody !== undefined ? { parsedBody } : undefined,
@@ -1887,9 +1910,9 @@ export function mcpRoutes(deps: McpDeps): Hono<AppEnv> {
       sessionIdGenerator: () => crypto.randomUUID(),
       enableJsonResponse: true,
       onsessioninitialized: (sessionId) => {
+        // `effective` is shared with the tool handlers and the session entry; mutate, don't copy.
         effective.clientSessionId = sessionId;
         if (entryRef.current) {
-          entryRef.current.actor = { ...entryRef.current.actor, clientSessionId: sessionId };
           entryRef.current.lastSeen = Date.now();
           sessions.set(sessionId, entryRef.current);
         }

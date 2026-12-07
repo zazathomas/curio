@@ -306,7 +306,10 @@ describe('3. MCP session binding, subscribe artifactScope, curio_get fencing, an
         { name: 'curio_delete', arguments: { artifact: artifactB.slug } },
         sessionId,
       );
-      expect(hijack.status).toBe(403);
+      // 404, not 403: a foreign credential sees "no such session" and spec-compliant
+      // clients re-initialize instead of surfacing a hard error (see oauth.test.ts).
+      expect(hijack.status).toBe(404);
+      expect(hijack.body).toMatchObject({ error: { code: -32001 } });
     }
 
     // Original token still works on its session.

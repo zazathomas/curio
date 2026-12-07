@@ -17,6 +17,11 @@ export interface Actor {
   artifactScope: string[] | null;
   tokenId: string | null;
   tokenName: string | null;
+  /**
+   * OAuth client that issued the access token (`api_tokens.oauth_client_id`); null for
+   * static tokens. Rotated access tokens from the same client share one MCP session.
+   */
+  oauthClientId?: string | null;
   /** Browser session id (never exposed to the sandbox). */
   sessionId: string | null;
   /** Stable MCP session id for `session` listing scope (LC-6). */

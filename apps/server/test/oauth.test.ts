@@ -6,7 +6,7 @@
 import { createHash, randomBytes } from 'node:crypto';
 import { afterEach, describe, expect, it } from 'vitest';
 import { createHarness, jsonRequest, type Harness } from './helpers.js';
-import { createArtifact, signIn, type Session } from './support.js';
+import { createArtifact, mintToken, signIn, type Session } from './support.js';
 import type { Logger } from '../src/logger.js';
 
 let harness: Harness | undefined;
@@ -718,6 +718,122 @@ describe('artifact-scoped sub-tokens (AI-3)', () => {
     const result = (call.body as { result: { isError?: boolean; structuredContent: { error: string } } }).result;
     expect(result.isError).toBe(true);
     expect(result.structuredContent.error).toBe('artifact_scope_violation');
+  });
+});
+
+describe('MCP sessions survive OAuth access-token rotation', () => {
+  const mcpHeaders = (token: string, sessionId?: string): Record<string, string> => ({
+    authorization: `Bearer ${token}`,
+    'content-type': 'application/json',
+    accept: 'application/json, text/event-stream',
+    ...(sessionId ? { 'mcp-session-id': sessionId } : {}),
+  });
+
+  async function mcpInit(h: Harness, token: string): Promise<string> {
+    const init = await jsonRequest(h.app, '/mcp', {
+      method: 'POST',
+      headers: mcpHeaders(token),
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 1,
+        method: 'initialize',
+        params: { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'vitest', version: '1' } },
+      }),
+    });
+    expect(init.status).toBe(200);
+    const sessionId = init.headers.get('mcp-session-id');
+    expect(sessionId).toBeTruthy();
+    return sessionId as string;
+  }
+
+  function mcpList(h: Harness, token: string, sessionId: string, id = 2) {
+    return jsonRequest(h.app, '/mcp', {
+      method: 'POST',
+      headers: mcpHeaders(token, sessionId),
+      body: JSON.stringify({ jsonrpc: '2.0', id, method: 'tools/list', params: {} }),
+    });
+  }
+
+  async function refresh(h: Harness, clientId: string, refreshToken: string): Promise<TokenResponse> {
+    const rotated = await jsonRequest(h.app, '/oauth/token', {
+      method: 'POST',
+      body: JSON.stringify({ grant_type: 'refresh_token', client_id: clientId, refresh_token: refreshToken }),
+    });
+    expect(rotated.status).toBe(200);
+    return rotated.body as TokenResponse;
+  }
+
+  it('keeps the session when the same client presents a rotated access token', async () => {
+    harness = await createHarness();
+    const owner = await signIn(harness, 'rotate-owner@example.com');
+    const clientId = await registerClient(harness);
+    const { verifier, challenge } = pkce();
+    const code = await authorizeCode(harness, owner, { clientId, challenge });
+    const first = await exchangeCode(harness, { clientId, code, verifier });
+
+    const sessionId = await mcpInit(harness, first.access_token);
+    const before = await mcpList(harness, first.access_token, sessionId);
+    expect(before.status).toBe(200);
+
+    // Every refresh mints a new api_tokens row (new tokenId). The MCP client keeps its
+    // Mcp-Session-Id and simply sends the new bearer; the session must carry on.
+    const second = await refresh(harness, clientId, first.refresh_token);
+    expect(second.access_token).not.toBe(first.access_token);
+    const after = await mcpList(harness, second.access_token, sessionId, 3);
+    expect(after.status, JSON.stringify(after.body)).toBe(200);
+    expect((after.body as { result?: { tools?: unknown[] } }).result?.tools?.length).toBeGreaterThan(0);
+
+    // And again, to prove it is not a one-shot grace.
+    const third = await refresh(harness, clientId, second.refresh_token);
+    const again = await mcpList(harness, third.access_token, sessionId, 4);
+    expect(again.status).toBe(200);
+  });
+
+  it('returns 404 (re-initialize) when an unrelated credential presents the session id', async () => {
+    harness = await createHarness();
+    const owner = await signIn(harness, 'rotate-owner-2@example.com');
+    const clientId = await registerClient(harness);
+    const { verifier, challenge } = pkce();
+    const code = await authorizeCode(harness, owner, { clientId, challenge });
+    const oauthTokens = await exchangeCode(harness, { clientId, code, verifier });
+    const sessionId = await mcpInit(harness, oauthTokens.access_token);
+
+    // Same user, but a static token: a different credential, so the session is not shared.
+    const staticToken = await mintToken(harness, owner.userId, ['curio:read', 'curio:write']);
+    const foreign = await mcpList(harness, staticToken, sessionId);
+    expect(foreign.status).toBe(404);
+    expect(foreign.body).toMatchObject({ error: { code: -32001 } });
+
+    // A second OAuth client for the same user is also a different credential.
+    const otherClientId = await registerClient(harness, 'http://127.0.0.1:43211/callback');
+    const other = pkce();
+    const otherCode = await authorizeCode(harness, owner, {
+      clientId: otherClientId,
+      challenge: other.challenge,
+      redirectUri: 'http://127.0.0.1:43211/callback',
+    });
+    const otherTokens = await exchangeCode(harness, {
+      clientId: otherClientId,
+      code: otherCode,
+      verifier: other.verifier,
+      redirectUri: 'http://127.0.0.1:43211/callback',
+    });
+    const otherClient = await mcpList(harness, otherTokens.access_token, sessionId);
+    expect(otherClient.status).toBe(404);
+
+    // The original credential is unaffected.
+    const stillOk = await mcpList(harness, oauthTokens.access_token, sessionId, 5);
+    expect(stillOk.status).toBe(200);
+  });
+
+  it('does not share a session across static tokens of the same user', async () => {
+    harness = await createHarness();
+    const owner = await signIn(harness, 'static-owner@example.com');
+    const a = await mintToken(harness, owner.userId, ['curio:read'], 'a');
+    const b = await mintToken(harness, owner.userId, ['curio:read'], 'b');
+    const sessionId = await mcpInit(harness, a);
+    expect((await mcpList(harness, b, sessionId)).status).toBe(404);
+    expect((await mcpList(harness, a, sessionId, 3)).status).toBe(200);
   });
 });
 

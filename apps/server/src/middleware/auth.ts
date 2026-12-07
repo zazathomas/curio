@@ -141,6 +141,7 @@ export function resolveActorMiddleware(deps: ActorResolverDeps): MiddlewareHandl
             artifactScope: parseArtifactScope(token.artifactScopeJson),
             tokenId: token.id,
             tokenName: token.name,
+            oauthClientId: token.kind === 'oauth' ? token.oauthClientId : null,
             sessionId: null,
             clientSessionId: c.req.header(MCP_SESSION_HEADER)?.slice(0, 128) ?? null,
             clientName: c.req.header(CLIENT_NAME_HEADER)?.slice(0, 64) ?? token.name ?? 'agent',
