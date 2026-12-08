@@ -2,14 +2,14 @@ import { expect, test } from '@playwright/test';
 import { APP_ORIGIN, createArtifact, signIn } from './helpers';
 
 test.describe('UI checklist regression fixes (#2, #5, #6, #7, #8, #9, #10, #11, #12)', () => {
-  test('#2 ConfirmationsPage shows only the error alert with Retry on fetch error (no contradictory empty state)', async ({
+  test('#2 Inbox (reached from the retired /confirmations bookmark) shows only the error alert with Retry on fetch error, then recovers', async ({
     page,
     context,
   }) => {
-    await signIn(context, 'confirmations-err@example.com');
+    await signIn(context, 'inbox-err@example.com');
 
     let shouldFail = true;
-    await page.route('**/api/v1/confirmations', async (route) => {
+    await page.route(/\/api\/v1\/inbox(\?|$)/, async (route) => {
       if (shouldFail) {
         await route.fulfill({
           status: 500,
@@ -21,16 +21,21 @@ test.describe('UI checklist regression fixes (#2, #5, #6, #7, #8, #9, #10, #11, 
       await route.continue();
     });
 
+    // The old list URL is a bookmark that now lands on the Inbox (history replacement).
     await page.goto('/confirmations');
+    await expect(page).toHaveURL(/\/inbox$/);
     const alert = page.getByRole('alert');
     await expect(alert).toBeVisible();
     await expect(alert).toContainText('Backend temporarily unavailable.');
-    await expect(page.getByText('Nothing waiting on you.')).toHaveCount(0);
+    await expect(page.getByTestId('empty-state')).toHaveCount(0);
+    await expect(page.getByText('Nothing is waiting for you')).toHaveCount(0);
 
+    // Retry loads the real (empty) inbox; the empty state appears only once nothing failed.
     shouldFail = false;
     await alert.getByRole('button', { name: 'Retry' }).click();
     await expect(page.getByRole('alert')).toHaveCount(0);
-    await expect(page.getByText('Nothing waiting on you.')).toBeVisible();
+    await expect(page.getByTestId('empty-state')).toBeVisible();
+    await expect(page.getByTestId('empty-state')).toContainText('Nothing is waiting for you');
   });
 
   test('#5 AdminPage displays accurate MAX_VERSIONS_PER_ARTIFACT hint', async ({ page, context }) => {

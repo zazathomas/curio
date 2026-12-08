@@ -224,8 +224,8 @@ export function CommandPaletteProvider({ children }: { children: ReactNode }) {
       { to: '/', label: 'Go to Gallery', keywords: 'home artifacts owned' },
       { to: '/?scope=mine', label: 'Go to Owned artifacts', keywords: 'mine owned gallery' },
       { to: '/?scope=shared', label: 'Go to Shared with me', keywords: 'shared gallery' },
+      { to: '/inbox', label: 'Go to Inbox', keywords: 'mentions proposals confirmations pending approvals review hl2' },
       { to: '/settings', label: 'Go to Settings', keywords: 'tokens sessions aliases appearance' },
-      { to: '/confirmations', label: 'Go to Confirmations', keywords: 'pending approvals hl2' },
     ];
     for (const nav of navigation) {
       const item = { id: `nav:${nav.to}`, group: 'Navigation', label: nav.label, keywords: nav.keywords };

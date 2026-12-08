@@ -363,15 +363,21 @@ test.describe('responsive shell (UI-UX U2)', () => {
     await desktop.close();
   });
 
-  test('header confirmations badge appears and increments when an agent queues HL-2 shares', async ({
+  test('the Inbox nav link carries the pending-confirmation count, which increments when an agent queues HL-2 shares', async ({
     page,
   }) => {
     const context = page.context();
     await signIn(context, 'badge-owner@example.com');
     const slug = await createArtifact(context, 'Badge artifact');
     await page.goto('/');
-    // No pending confirmations yet: no badge anywhere.
+    // The Inbox is the single queue: no Confirmations link exists, and with nothing pending the
+    // Inbox link carries no badge and says nothing about confirmations.
+    const nav = page.getByRole('navigation', { name: 'Primary' });
+    const inboxLink = nav.getByRole('link', { name: /Inbox/ });
+    await expect(nav.getByRole('link', { name: /Confirmations/ })).toHaveCount(0);
+    await expect(inboxLink).toBeVisible();
     await expect(page.getByTestId('confirmations-badge')).toHaveCount(0);
+    await expect(inboxLink).not.toContainText('confirmation');
 
     const token = await tokenFor(context, ['curio:read', 'curio:write', 'curio:share']);
     const mcp = mcpClient(APP_ORIGIN, token);
@@ -382,11 +388,14 @@ test.describe('responsive shell (UI-UX U2)', () => {
     });
     expect((first.structuredContent as { status?: string }).status).toBe('pending_confirmation');
 
-    // A route change refreshes the count; the badge appears with the pending share.
+    // A route change refreshes the count; the badge appears on the Inbox link with the pending
+    // share, and the link's name and the badge tooltip both say what the number counts.
     await page.goto('/settings');
-    const badge = page.getByTestId('confirmations-badge');
+    const badge = inboxLink.getByTestId('confirmations-badge');
     await expect(badge).toBeVisible();
     await expect(badge).toHaveText('1');
+    await expect(badge).toHaveAttribute('title', '1 confirmation waiting for your review');
+    await expect(inboxLink).toContainText('1 confirmation waiting for your review');
 
     const second = await mcp.call('tools/call', {
       name: 'curio_share',
@@ -395,6 +404,7 @@ test.describe('responsive shell (UI-UX U2)', () => {
     expect((second.structuredContent as { status?: string }).status).toBe('pending_confirmation');
     await page.goto('/');
     await expect(badge).toHaveText('2');
+    await expect(inboxLink).toContainText('2 confirmations waiting for your review');
   });
 
   test('operator branding banner renders from live policy settings', async ({ page }) => {
@@ -1092,7 +1102,7 @@ test.describe('OpenCode design language in the browser (D1–D5)', () => {
     await signIn(page.context(), 'opencode-offline@example.com');
     const slug = await createArtifact(page.context(), 'Offline shell artifact');
 
-    for (const route of ['/', '/settings', '/confirmations', `/a/${slug}`, '/admin', '/auth/signin']) {
+    for (const route of ['/', '/settings', '/inbox', `/a/${slug}`, '/admin', '/auth/signin']) {
       await page.goto(route);
       await expect(page.locator('body')).toBeVisible();
     }

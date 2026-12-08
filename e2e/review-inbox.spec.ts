@@ -5,7 +5,9 @@ import { APP_ORIGIN, createAgentToken, createArtifact, signIn } from './helpers'
  * Personal review inbox (`/inbox`): mentions, reviewable proposals, and the viewer's live
  * confirmations are listed with the reason and a link to the exact comment thread, proposal
  * diff, or confirmation page. Dismissing a mention is personal and persists. Ordinary edits
- * never appear, and the confirmation decision stays on `/confirm/:id`.
+ * never appear, and the confirmation decision stays on `/confirm/:id`. The Inbox is the single
+ * confirmation queue: the retired `/confirmations` list redirects here and its live count sits
+ * on the Inbox navigation link.
  */
 
 const ORIGIN = { origin: APP_ORIGIN };
@@ -200,15 +202,33 @@ test.describe('personal review inbox', () => {
     await expect(page.getByRole('button', { name: 'Approve', exact: true })).toBeVisible();
     await expect(page.getByRole('button', { name: 'Deny', exact: true })).toBeVisible();
 
-    // Existing confirmation navigation is untouched: Confirmations still lists it with its Review link.
-    await nav.getByRole('link', { name: /Confirmations/ }).click();
-    await expect(page).toHaveURL(/\/confirmations$/);
-    await expect(page.getByRole('heading', { name: 'Pending confirmations' })).toBeVisible();
-    const review = page.getByRole('link', { name: 'Review' });
-    await expect(review).toHaveAttribute('href', `/confirm/${pending.id}`);
-    await review.click();
+    // The Inbox is the single confirmation queue. An old /confirmations bookmark lands here with
+    // history replacement (Back returns to the page before the bookmark, never to the retired
+    // list), the nav offers no second queue, and the live count — one confirmation — sits on the
+    // Inbox link with an explanation of what it counts.
+    await page.goto('/settings');
+    await page.goto('/confirmations');
+    await expect(page).toHaveURL(/\/inbox$/);
+    await expect(page.getByRole('heading', { name: 'Inbox' })).toBeVisible();
+    await page.goBack();
+    await expect(page).toHaveURL(/\/settings$/);
+
+    await page.goto('/confirmations');
+    await expect(page).toHaveURL(/\/inbox$/);
+    await expect(inboxRow(page, 'confirmation', pending.id)).toBeVisible();
+    await expect(nav.getByRole('link', { name: /Confirmations/ })).toHaveCount(0);
+    const inboxLink = nav.getByRole('link', { name: /Inbox/ });
+    await expect(inboxLink).toHaveAttribute('aria-current', 'page');
+    await expect(inboxLink).toContainText('1 confirmation waiting for your review');
+    const badge = inboxLink.getByTestId('confirmations-badge');
+    await expect(badge).toHaveText('1');
+    await expect(badge).toHaveAttribute('title', '1 confirmation waiting for your review');
+
+    // The row still opens the decision page, with its code and controls.
+    await inboxRow(page, 'confirmation', pending.id).getByRole('link').click();
     await expect(page).toHaveURL(new RegExp(`/confirm/${pending.id}$`));
     await expect(page.getByTestId('confirmation-code')).toBeVisible();
+    await expect(page.getByRole('button', { name: 'Approve', exact: true })).toBeVisible();
   });
 
   test('follows a mention to its exact comment thread and dismisses it for this user only', async ({
