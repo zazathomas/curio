@@ -279,6 +279,8 @@ export interface SharingServiceDeps {
   identityPlugin?: CurioIdentityPlugin | null;
   /** Runtime config; drives the embed allowlist and render-origin snippet (RD-3). */
   config?: AppConfig | undefined;
+  /** Wired by index.ts: an effective share (grants written or public link enabled) feeds the checks measurement. */
+  onEffectiveShare?: ((artifact: Artifact) => Promise<void>) | undefined;
 }
 
 export interface ShareOptions {
@@ -401,6 +403,20 @@ export class SharingService {
 
   setIdentityPlugin(plugin: CurioIdentityPlugin | null): void {
     this.deps.identityPlugin = plugin;
+  }
+
+  /** Measurement only: must never block or fail a share. */
+  setEffectiveShareObserver(observer: (artifact: Artifact) => Promise<void>): void {
+    this.deps.onEffectiveShare = observer;
+  }
+
+  private async notifyEffectiveShare(artifact: Artifact): Promise<void> {
+    if (!this.deps.onEffectiveShare) return;
+    try {
+      await this.deps.onEffectiveShare(artifact);
+    } catch (error) {
+      this.deps.logger.warn('share_observer_failed', { message: (error as Error).message });
+    }
   }
 
   async view(actor: Actor, slug: string): Promise<SharingView> {
@@ -931,6 +947,7 @@ export class SharingService {
     }
 
     // Owner notification when an editor changes grants (AC-2).
+    await this.notifyEffectiveShare(artifact);
     if (access.role === 'editor' && actor.userId !== artifact.ownerId) {
       const owner = await this.deps.repo.findUserById(artifact.ownerId);
       if (owner && this.deps.email.enabled) {
@@ -1225,6 +1242,8 @@ export class SharingService {
     if (!isPublic) {
       // Disabling a public link closes any anonymous streams.
       this.deps.broker.revokeArtifact(artifact.id);
+    } else {
+      await this.notifyEffectiveShare(artifact);
     }
     await recordAudit(this.deps.repo, {
       ts: Date.now(),

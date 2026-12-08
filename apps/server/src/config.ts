@@ -240,6 +240,12 @@ const envSchema = z.object({
   JIT_GRANT_SWEEP_INTERVAL_MS: intFromEnv(30_000, 50),
   REFRESH_MIN_INTERVAL_SECONDS: intFromEnv(60, 1),
   REFRESH_SCHEDULER_ENABLED: boolFromEnv(true),
+  /**
+   * Version-specific browser checks (desktop + mobile) run in the reviewer's browser.
+   * `false` removes the surface entirely: no runs are recorded or exposed and the
+   * correction-before-share measurement is paused.
+   */
+  ARTIFACT_CHECKS_ENABLED: boolFromEnv(true),
   LOG_LEVEL: z.enum(['debug', 'info', 'warn', 'error', 'silent']).default('info'),
 });
 

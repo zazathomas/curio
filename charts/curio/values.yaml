@@ -46,6 +46,8 @@ config:
   capStorage: false
   capAiComplete: false
   capConnectors: false
+  # Version-specific desktop/mobile browser checks in the reviewer's browser.
+  artifactChecksEnabled: true
   maxContentBytes: 10485760
   maxRenderedBytes: 16777216
   maxAssetBytes: 20971520

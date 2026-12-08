@@ -22,6 +22,8 @@ import {
   createFolderSchema,
   createPendingEditSchema,
   exportRequestSchema,
+  browserCheckQuerySchema,
+  browserCheckSubmitSchema,
   createTokenSchema,
   forkLockSchema,
   forkSchema,
@@ -103,6 +105,7 @@ import type { RefreshService } from '../services/refresh.js';
 import type { AgentRegistry } from '../services/agentRegistry.js';
 import type { AgentInboxService } from '../services/agentInbox.js';
 import type { ReviewInboxService } from '../services/reviewInbox.js';
+import type { BrowserCheckService } from '../services/browserChecks.js';
 import type { Broker, UserInboxEvent } from '../services/broker.js';
 import { streamSSE } from 'hono/streaming';
 
@@ -143,6 +146,8 @@ export interface ApiDeps {
   agentInbox: AgentInboxService;
   /** Personal review inbox (mentions, reviewable proposals, live confirmations). */
   reviewInbox: ReviewInboxService;
+  /** Version-specific browser checks (desktop + mobile findings). */
+  checks: BrowserCheckService;
   /** Pub/sub broker for user-scoped agent inbox SSE streams and ephemeral live events. */
   broker: Broker;
 }
@@ -260,6 +265,8 @@ export function agentRouteRule(method: string, path: string): AgentRouteRule {
   if (action === 'template' || action === 'save-as-template' || action === 'instantiate' || action === 'expiry') return SCOPE.WRITE;
   // M28: reading a refresh schedule is a read; configuring or running one is a write.
   if (action === 'refresh') return method === 'GET' || method === 'HEAD' ? SCOPE.READ : SCOPE.WRITE;
+  // Browser checks: agents may read findings (curio:read); only a reviewer's browser session runs them.
+  if (action === 'checks') return method === 'GET' || method === 'HEAD' ? SCOPE.READ : 'human';
   if (SHARE_ACTIONS.has(action)) return SCOPE.SHARE;
   return SCOPE.WRITE;
 }
@@ -613,6 +620,22 @@ export function apiRoutes(deps: ApiDeps): Hono<AppEnv> {
     const query = parseOrThrow(diffQuerySchema.safeParse(Object.fromEntries(new URL(c.req.url).searchParams)));
     const result = await deps.artifacts.diff(actor, c.req.param('slug'), query.from, query.to);
     return c.json(result);
+  });
+
+  /** Effective availability + exact-version browser-check findings (authenticated readers). */
+  app.get('/api/v1/artifacts/:slug/checks', async (c) => {
+    const actor = c.get('actor');
+    const query = parseOrThrow(browserCheckQuerySchema.safeParse(Object.fromEntries(new URL(c.req.url).searchParams)));
+    const result = await deps.checks.list(actor, c.req.param('slug'), query);
+    return c.json(result, 200, { 'Cache-Control': 'no-store' });
+  });
+
+  /** Record one desktop + mobile run from the reviewer's browser (web session, editor+). */
+  app.post('/api/v1/artifacts/:slug/checks', async (c) => {
+    const actor = requireActor(c);
+    const input = parseOrThrow(browserCheckSubmitSchema.safeParse(await c.req.json().catch(() => ({}))));
+    const result = await deps.checks.submit(actor, c.req.param('slug'), input);
+    return c.json(result, 201, { 'Cache-Control': 'no-store' });
   });
 
   app.put('/api/v1/artifacts/:slug', async (c) => {

@@ -60,6 +60,7 @@ import type { Logger } from '../logger.js';
 import { ServiceError } from '../services/errors.js';
 import { assertCan, resolveAccess } from '../services/sharing.js';
 import { CLIENT_NAME_HEADER, MCP_SESSION_HEADER } from '../middleware/auth.js';
+import type { BrowserCheckService } from '../services/browserChecks.js';
 
 /** 12 MiB MCP JSON-RPC body cap (accommodates 10 MiB artifact payloads + JSON escaping/envelope). */
 const MAX_MCP_BODY_BYTES = 12 * 1024 * 1024;
@@ -154,6 +155,8 @@ export interface McpDeps {
   exports: ExportService;
   /** M24 staged edit proposals. */
   proposals: ProposalService;
+  /** Version-specific browser checks surfaced through `curio_get include_checks`. */
+  checks: BrowserCheckService;
   logger: Logger;
 }
 
@@ -497,6 +500,11 @@ const TOOL_SCHEMAS: Partial<Record<McpToolName, { description: string; inputSche
         include_content: { type: 'boolean', default: true },
         include_comments: { type: 'boolean', default: false },
         include_pending: { type: 'boolean', default: false, description: 'Phase 2 (selection-bound edit requests).' },
+        include_checks: {
+          type: 'boolean',
+          default: false,
+          description: 'Desktop/mobile browser-check findings for the exact version returned (pass/error/inconclusive; sanitized categories only).',
+        },
       },
     },
   },
@@ -1110,6 +1118,7 @@ function buildServer(deps: McpDeps, actor: Actor): BuiltServer {
               include_content: z.boolean().optional(),
               include_comments: z.boolean().optional(),
               include_pending: z.boolean().optional(),
+              include_checks: z.boolean().optional(),
             })
             .parse(args);
           const view = await deps.artifacts.get(current, slugFrom(input.artifact), {
@@ -1124,10 +1133,16 @@ function buildServer(deps: McpDeps, actor: Actor): BuiltServer {
           const payload: Record<string, unknown> = { ...normalizedView };
           const hasComments = input.include_comments === true;
           const hasPending = input.include_pending === true;
+          if (input.include_checks === true && normalizedView.version) {
+            // Same service as REST `GET /checks`: server-sanitized enums and positions, so no fencing is needed.
+            const checks = await deps.checks.list(current, slugFrom(input.artifact), { version: normalizedView.version.version });
+            payload.checks = checks;
+            if (!hasComments && !hasPending) return ok(payload);
+          }
           if (hasComments || hasPending) {
             const { comments, ...safeView } = normalizedView;
             const fencedBlocks: string[] = [];
-            const summaryMeta: Record<string, unknown> = { ...safeView };
+            const summaryMeta: Record<string, unknown> = { ...safeView, ...(payload.checks ? { checks: payload.checks } : {}) };
             if (hasComments) {
               const commentList = comments ?? [];
               fencedBlocks.push(fenceUntrustedJson('comments', commentList));

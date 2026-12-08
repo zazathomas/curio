@@ -7,12 +7,15 @@
  */
 
 import { sql, type SQL } from 'drizzle-orm';
-import type { Capability } from '@curio/shared';
+import { browserCheckViewportResultSchema, type Capability } from '@curio/shared';
 import type { Db, DbBackupResult, DbHealth, Queryable } from './index.js';
 import type {
   ApiToken,
   Artifact,
   ArtifactAsset,
+  ArtifactCheckOutcome,
+  ArtifactCheckRun,
+  BrowserCheckViewportOutcome,
   Connector,
   EditProposal,
   ExternalIdentity,
@@ -86,6 +89,21 @@ function mapGroupMember(row: Record<string, unknown>): GroupMember {
     groupId: String(row.group_id),
     userId: String(row.user_id),
     addedAt: num(row.added_at),
+  };
+}
+
+/** Stored viewport outcome (already sanitized at the boundary); anything unexpected reads as a bare `other` error. */
+function mapViewportOutcome(value: unknown): BrowserCheckViewportOutcome {
+  const parsed = browserCheckViewportResultSchema.safeParse(value);
+  if (!parsed.success) {
+    return { outcome: 'error', error: { category: 'other', line: null, column: null } };
+  }
+  const { outcome, error } = parsed.data;
+  return {
+    outcome,
+    error: error
+      ? { category: error.category, line: error.line ?? null, column: error.column ?? null }
+      : null,
   };
 }
 
@@ -1336,6 +1354,8 @@ export class Repo {
       );
       // Run summaries reference both the artifact and its comments; remove them before either row.
       await tx.query.run(sql`DELETE FROM agent_runs WHERE artifact_id = ${id}`);
+      await tx.query.run(sql`DELETE FROM artifact_check_runs WHERE artifact_id = ${id}`);
+      await tx.query.run(sql`DELETE FROM artifact_check_outcomes WHERE artifact_id = ${id}`);
       await tx.query.run(sql`DELETE FROM comments WHERE artifact_id = ${id}`);
       await tx.query.run(sql`DELETE FROM pending_edit_requests WHERE artifact_id = ${id}`);
       await tx.query.run(sql`DELETE FROM collab_state WHERE artifact_id = ${id}`);
@@ -3655,6 +3675,91 @@ export class Repo {
       sql`DELETE FROM connected_agents WHERE last_seen_at < ${cutoffMs}`,
     );
     return changes;
+  }
+
+  /* ---------------------- version-specific browser checks ---------------------- */
+
+  private static mapCheckRun(row: Record<string, unknown>): ArtifactCheckRun {
+    const viewports = parseJson<{
+      desktop?: unknown;
+      mobile?: unknown;
+    }>(row.viewports_json, {});
+    return {
+      id: String(row.id),
+      artifactId: String(row.artifact_id),
+      version: num(row.version),
+      status: String(row.status) as ArtifactCheckRun['status'],
+      recordedAt: num(row.recorded_at),
+      recordedBy: String(row.recorded_by),
+      desktop: mapViewportOutcome(viewports.desktop),
+      mobile: mapViewportOutcome(viewports.mobile),
+    };
+  }
+
+  async insertCheckRun(run: ArtifactCheckRun): Promise<void> {
+    await this.query.run(
+      sql`INSERT INTO artifact_check_runs (id, artifact_id, version, status, recorded_at, recorded_by, viewports_json)
+        VALUES (${run.id}, ${run.artifactId}, ${run.version}, ${run.status}, ${run.recordedAt}, ${run.recordedBy}, ${JSON.stringify({ desktop: run.desktop, mobile: run.mobile })})`,
+    );
+  }
+
+  /** Every run for one artifact, oldest first; bounded by the per-version retention cap. */
+  async listCheckRuns(artifactId: string): Promise<ArtifactCheckRun[]> {
+    const rows = await this.query.all<Record<string, unknown>>(
+      sql`SELECT * FROM artifact_check_runs WHERE artifact_id = ${artifactId} ORDER BY version ASC, recorded_at ASC`,
+    );
+    return rows.map(Repo.mapCheckRun);
+  }
+
+  /** Drop the oldest runs beyond `keep` for one version; returns the number removed. */
+  async pruneCheckRuns(artifactId: string, version: number, keep: number): Promise<number> {
+    const { changes } = await this.query.run(
+      sql`DELETE FROM artifact_check_runs WHERE artifact_id = ${artifactId} AND version = ${version}
+        AND id NOT IN (SELECT id FROM artifact_check_runs WHERE artifact_id = ${artifactId} AND version = ${version} ORDER BY recorded_at DESC, id DESC LIMIT ${keep})`,
+    );
+    return changes;
+  }
+
+  /** Remove runs for versions that no longer exist (rolling version window / truncation). */
+  async deleteCheckRunsForVersions(artifactId: string, versions: number[]): Promise<number> {
+    if (versions.length === 0) return 0;
+    const unique = [...new Set(versions)];
+    const { changes } = await this.query.run(
+      sql`DELETE FROM artifact_check_runs WHERE artifact_id = ${artifactId} AND version IN (${sql.join(unique.map((v) => sql`${v}`), sql`, `)})`,
+    );
+    return changes;
+  }
+
+  /** Sweep: runs whose version row is gone for any artifact. Returns the number removed. */
+  async deleteOrphanedCheckRuns(): Promise<number> {
+    const { changes } = await this.query.run(sql`DELETE FROM artifact_check_runs WHERE NOT EXISTS (
+      SELECT 1 FROM artifact_versions v WHERE v.artifact_id = artifact_check_runs.artifact_id AND v.version = artifact_check_runs.version
+    )`);
+    return changes;
+  }
+
+  /** Insert the measurement row for one failed version; true only when this call created it. */
+  async insertCheckOutcome(outcome: ArtifactCheckOutcome): Promise<boolean> {
+    const { changes } = await this.query.run(
+      sql`INSERT INTO artifact_check_outcomes (artifact_id, failed_version, resolution, resolved_at, passing_version, corrected_after_share_at)
+        VALUES (${outcome.artifactId}, ${outcome.failedVersion}, ${outcome.resolution}, ${outcome.resolvedAt}, ${outcome.passingVersion}, ${outcome.correctedAfterShareAt})
+        ON CONFLICT (artifact_id, failed_version) DO NOTHING`,
+    );
+    return changes > 0;
+  }
+
+  /** Mark an `uncorrected_at_share` failure as corrected afterwards; true only on the first call. */
+  async markCheckCorrectedAfterShare(
+    artifactId: string,
+    failedVersion: number,
+    passingVersion: number,
+    correctedAt: number,
+  ): Promise<boolean> {
+    const { changes } = await this.query.run(
+      sql`UPDATE artifact_check_outcomes SET passing_version = ${passingVersion}, corrected_after_share_at = ${correctedAt}
+        WHERE artifact_id = ${artifactId} AND failed_version = ${failedVersion} AND resolution = 'uncorrected_at_share' AND corrected_after_share_at IS NULL`,
+    );
+    return changes > 0;
   }
 
   /* --------------------------- maintenance ----------------------------- */

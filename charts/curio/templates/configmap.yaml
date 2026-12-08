@@ -29,6 +29,7 @@ data:
   CAP_STORAGE: {{ .Values.config.capStorage | quote }}
   CAP_AI_COMPLETE: {{ .Values.config.capAiComplete | quote }}
   CAP_CONNECTORS: {{ .Values.config.capConnectors | quote }}
+  ARTIFACT_CHECKS_ENABLED: {{ .Values.config.artifactChecksEnabled | quote }}
   MAX_CONTENT_BYTES: {{ .Values.config.maxContentBytes | quote }}
   MAX_RENDERED_BYTES: {{ .Values.config.maxRenderedBytes | quote }}
   MAX_ASSET_BYTES: {{ .Values.config.maxAssetBytes | quote }}
