@@ -22,6 +22,7 @@ import {
   Maximize2,
   MessageSquare,
   MessageSquarePlus,
+  MonitorCheck,
   Pencil,
   RefreshCw,
   Share2,
@@ -54,6 +55,8 @@ import {
   type RefreshStatusEvent,
 } from '../lib/refresh';
 import { RefreshFreshness } from '../components/RefreshFreshness';
+import { BrowserChecks, useBrowserChecksView } from '../components/BrowserChecks';
+import { checkStatusLabel } from '../lib/browserChecks';
 import { deriveAnchor, describeAnchor, jumpToAnchor } from '../lib/anchors';
 import { ViewerSwitch } from '../components/viewers';
 import { CommentRail } from '../components/CommentRail';
@@ -312,6 +315,8 @@ export function ArtifactPage({ me }: ArtifactPageProps) {
   const [maxVersionsOpen, setMaxVersionsOpen] = useState(false);
   const [saveAsTemplateOpen, setSaveAsTemplateOpen] = useState(false);
   const [showDetailsBar, setShowDetailsBar] = useState(false);
+  /* Browser checks (desktop + mobile previews in the reviewer's browser) replace the preview while open. */
+  const [checksOpen, setChecksOpen] = useState(false);
   const [actionsMenuOpen, setActionsMenuOpen] = useState(false);
   const [deleteConfirmOpen, setDeleteConfirmOpen] = useState(false);
   const [deletePermanent, setDeletePermanent] = useState(false);
@@ -416,6 +421,17 @@ export function ArtifactPage({ me }: ArtifactPageProps) {
   const isCollab = Boolean(version && COLLAB_TYPES.has(version.type));
   isBoardRef.current = isBoard;
   isHistoricalVersionRef.current = isHistoricalVersion;
+
+  // Browser checks apply to the two sandboxed types and to people with a role on the artifact:
+  // anonymous public-link viewers never fetch or see review findings (AC-8).
+  const checksType = Boolean(version && SNAPSHOT_EXPORT_TYPES.has(version.type));
+  const checksAvailable = Boolean(artifact && version && checksType && artifact.role !== null);
+  const browserChecks = useBrowserChecksView(slug, version?.version ?? null, checksAvailable);
+  const checksMenuStatus = browserChecks.view
+    ? browserChecks.view.enabled
+      ? checkStatusLabel(browserChecks.view.status)
+      : 'Disabled'
+    : '';
 
   /* Monotonic sequence for comment fetches: responses apply only if they are still the newest
      request for this slug, so an older in-flight `api.comments` result can never clobber fresher
@@ -526,6 +542,7 @@ export function ArtifactPage({ me }: ArtifactPageProps) {
     setSelectedElementIds([]);
     lastAnchorRef.current = null;
     iframeSelectionRef.current = '';
+    setChecksOpen(false);
   }, [slug]);
 
   useEffect(() => {
@@ -1347,6 +1364,14 @@ export function ArtifactPage({ me }: ArtifactPageProps) {
         run: () => (commentsOpen ? sideRail?.close() : sideRail?.open('Comments', 'artifact:comments')),
       });
     }
+    if (checksAvailable) {
+      actions.push({
+        id: 'checks',
+        label: 'Run browser checks',
+        keywords: 'checks desktop mobile preview review before share findings',
+        run: () => setChecksOpen(true),
+      });
+    }
     if (artifact.owned) {
       actions.push({
         id: 'share',
@@ -1471,6 +1496,61 @@ export function ArtifactPage({ me }: ArtifactPageProps) {
 
   const openCommentsCount = allComments.filter((comment) => comment.resolved_at === null).length;
 
+  // The same exact version is shown by the preview and by the browser-checks panel that replaces it.
+  const viewer = (
+    <ViewerSwitch
+      artifact={artifact}
+      version={isCollab && !editing ? { ...version, content: draft } : version}
+      url={`${window.location.origin}/a/${artifact.slug}`}
+      maxDownloadBytes={MAX_DOWNLOAD_BYTES}
+      editing={isBoard ? Boolean(canEdit && !isHistoricalVersion) : editing}
+      draftContent={draft}
+      comments={allComments}
+      canComment={Boolean(canComment)}
+      onCommentPosted={isBoard ? () => void refreshCommentsOnly(artifact.slug) : () => void load()}
+      saveState={saveState}
+      agentProgress={Object.values(agentProgress)}
+      canReact={!artifact.public}
+      canCancelAnyRun={canCancelAnyRun}
+      currentUserEmail={me?.user?.email}
+      showSandboxStatus={showDetailsBar}
+      onSandboxSelection={handleSandboxSelection}
+      onRegisterSnapshot={handleRegisterSnapshot}
+      onEditContent={isBoard ? saveBoardInstant : (next) => setDraft(next)}
+      collab={
+        isCollab && editing && me?.authenticated
+          ? {
+              editable: Boolean(canEdit),
+              user: collabUser,
+              onAccessRevoked: () => setRevoked(true),
+              onReadOnly: () => toast({ title: 'An owner downgraded your role; this session is read-only now.', tone: 'warning' }),
+              onSelectionChange: handleSelectionChange,
+              onCommentPosted: () => void load(),
+              onSave: () => void saveNamedVersion(),
+              saving: snapshotState === 'saving',
+              onDone: exitEditMode,
+            }
+          : undefined
+      }
+    />
+  );
+  const canvas = checksOpen ? (
+    <BrowserChecks
+      slug={artifact.slug}
+      version={version.version}
+      latestVersion={artifact.current_version}
+      canRun={canEdit}
+      canShare={artifact.owned}
+      view={browserChecks.view}
+      viewError={browserChecks.error}
+      onReloadView={browserChecks.reload}
+      onShare={() => setShareOpen(true)}
+      onClose={() => setChecksOpen(false)}
+    />
+  ) : (
+    viewer
+  );
+
   /** Claude Artifacts-style slim 48px full-mode top bar (portaled into Layout's header). */
   const topBarContent = (
     <div className="flex w-full min-w-0 items-center gap-1 text-sm sm:gap-2" data-print-hide data-artifact-toolbar>
@@ -1525,6 +1605,20 @@ export function ArtifactPage({ me }: ArtifactPageProps) {
 
             {/* Group 1: Share, Export, Download, Agent handoff */}
             <div className="py-1">
+              {/* Discoverable right before sharing: findings never gate the share. */}
+              {checksAvailable ? (
+                <DropdownMenu.Item
+                  onSelect={() => setChecksOpen(true)}
+                  data-testid="browser-checks-menu-item"
+                  className="flex cursor-pointer items-center gap-2.5 px-2.5 py-1.5 text-[var(--color-ink)] outline-none data-[highlighted]:bg-[var(--color-surface-hover)]"
+                >
+                  <MonitorCheck className="h-4 w-4 text-[var(--color-muted)]" aria-hidden="true" />
+                  <span>Browser checks…</span>
+                  <span className="ml-auto font-mono text-[11px] text-[var(--color-muted)]" data-testid="browser-checks-menu-status">
+                    {checksMenuStatus}
+                  </span>
+                </DropdownMenu.Item>
+              ) : null}
               {artifact.owned ? (
                 <DropdownMenu.Item
                   onSelect={() => setShareOpen(true)}
@@ -2030,6 +2124,35 @@ export function ArtifactPage({ me }: ArtifactPageProps) {
           {openCommentsCount > 0 ? <span className="font-mono">({openCommentsCount})</span> : null}
         </button>
 
+        {checksAvailable ? (
+          <button
+            type="button"
+            onClick={() => setChecksOpen((open) => !open)}
+            aria-pressed={checksOpen}
+            aria-label={browserChecks.view?.status ? `Checks (${checkStatusLabel(browserChecks.view.status)})` : 'Browser checks'}
+            title="Browser checks: desktop and mobile previews"
+            data-testid="checks-button"
+            data-touch-target
+            className="inline-flex min-h-[44px] min-w-[44px] items-center justify-center gap-1.5 border px-2 text-xs disabled:opacity-50 sm:h-8 sm:min-h-0 sm:min-w-0 sm:px-2.5"
+          >
+            <MonitorCheck className="h-3.5 w-3.5" aria-hidden="true" />
+            <span className="hidden sm:inline">Checks</span>
+            {browserChecks.view?.status ? (
+              <span
+                aria-hidden="true"
+                data-testid="checks-status-dot"
+                className={`h-2 w-2 rounded-full ${
+                  browserChecks.view.status === 'pass'
+                    ? 'bg-[var(--color-success)]'
+                    : browserChecks.view.status === 'error'
+                      ? 'bg-[var(--color-danger)]'
+                      : 'bg-[var(--color-warning)]'
+                }`}
+              />
+            ) : null}
+          </button>
+        ) : null}
+
         {artifact.owned ? (
           <button
             type="button"
@@ -2215,81 +2338,13 @@ export function ArtifactPage({ me }: ArtifactPageProps) {
           }
           right={
             <div ref={viewerRef} data-artifact-canvas>
-              <ViewerSwitch
-                artifact={artifact}
-                version={isCollab && !editing ? { ...version, content: draft } : version}
-                url={`${window.location.origin}/a/${artifact.slug}`}
-                maxDownloadBytes={MAX_DOWNLOAD_BYTES}
-                editing={isBoard ? Boolean(canEdit && !isHistoricalVersion) : editing}
-                draftContent={draft}
-                comments={allComments}
-                canComment={Boolean(canComment)}
-                onCommentPosted={isBoard ? () => void refreshCommentsOnly(artifact.slug) : () => void load()}
-                saveState={saveState}
-                agentProgress={Object.values(agentProgress)}
-                canReact={!artifact.public}
-                canCancelAnyRun={canCancelAnyRun}
-                currentUserEmail={me?.user?.email}
-                showSandboxStatus={showDetailsBar}
-                onSandboxSelection={handleSandboxSelection}
-                onRegisterSnapshot={handleRegisterSnapshot}
-                onEditContent={isBoard ? saveBoardInstant : (next) => setDraft(next)}
-                collab={
-                  isCollab && editing && me?.authenticated
-                    ? {
-                        editable: Boolean(canEdit),
-                        user: collabUser,
-                        onAccessRevoked: () => setRevoked(true),
-                        onReadOnly: () => toast({ title: 'An owner downgraded your role; this session is read-only now.', tone: 'warning' }),
-                        onSelectionChange: handleSelectionChange,
-                        onCommentPosted: () => void load(),
-                        onSave: () => void saveNamedVersion(),
-                        saving: snapshotState === 'saving',
-                        onDone: exitEditMode,
-                      }
-                    : undefined
-                }
-              />
+              {canvas}
             </div>
           }
         />
       ) : (
         <div ref={viewerRef} data-artifact-canvas className="flex-1">
-          <ViewerSwitch
-            artifact={artifact}
-            version={version}
-            url={`${window.location.origin}/a/${artifact.slug}`}
-            maxDownloadBytes={MAX_DOWNLOAD_BYTES}
-            editing={isBoard ? Boolean(canEdit && !isHistoricalVersion) : editing}
-            draftContent={draft}
-            comments={allComments}
-            canComment={Boolean(canComment)}
-            onCommentPosted={isBoard ? () => void refreshCommentsOnly(artifact.slug) : () => void load()}
-            saveState={saveState}
-            agentProgress={Object.values(agentProgress)}
-            canReact={!artifact.public}
-            canCancelAnyRun={canCancelAnyRun}
-            currentUserEmail={me?.user?.email}
-            showSandboxStatus={showDetailsBar}
-            onSandboxSelection={handleSandboxSelection}
-            onRegisterSnapshot={handleRegisterSnapshot}
-            onEditContent={isBoard ? saveBoardInstant : (next) => setDraft(next)}
-            collab={
-              isCollab && editing && me?.authenticated
-                ? {
-                    editable: Boolean(canEdit),
-                    user: collabUser,
-                    onAccessRevoked: () => setRevoked(true),
-                    onReadOnly: () => toast({ title: 'An owner downgraded your role; this session is read-only now.', tone: 'warning' }),
-                    onSelectionChange: handleSelectionChange,
-                    onCommentPosted: () => void load(),
-                    onSave: () => void saveNamedVersion(),
-                    saving: snapshotState === 'saving',
-                    onDone: exitEditMode,
-                  }
-                : undefined
-            }
-          />
+          {canvas}
         </div>
       )}
 

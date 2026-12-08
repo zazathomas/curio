@@ -465,10 +465,21 @@ export function buildCurioBootstrap(capabilities: Capability[]): string {
   var fragmentListeners = new Set();
   var outbox = [];
   var seq = 0;
+  // Early startup failures (a script that throws while parsing, a blocked or missing resource)
+  // fire before the parent transfers the port, so they are buffered and flushed once the channel
+  // is connected. The buffer is capped and every field is clipped to a short string or a
+  // non-negative integer, so a runaway artifact cannot flood the parent and nothing unbounded
+  // (and nothing the parent's schema would reject) ever leaves the frame.
+  var OUTBOX_MAX = 50;
+  function clip(value, max) {
+    var text = String(value);
+    return text.length > max ? text.slice(0, max) : text;
+  }
+  function position(value) {
+    return typeof value === "number" && isFinite(value) && value >= 0 ? Math.floor(value) : undefined;
+  }
   function send(message) {
-    // CSP violations and early errors fire before the parent transfers the port, so they
-    // are buffered and flushed once the channel is connected.
-    if (!port) { outbox.push(message); return; }
+    if (!port) { if (outbox.length < OUTBOX_MAX) outbox.push(message); return; }
     try { port.postMessage(message); } catch (err) { /* bridge unavailable */ }
   }
   function flush() {
@@ -509,6 +520,25 @@ export function buildCurioBootstrap(capabilities: Capability[]): string {
       }
       if (payload.type === "curio:capture-snapshot" && typeof payload.request_id === "string") {
         captureSnapshot(payload.request_id);
+        return;
+      }
+      // Browser checks: one bounded layout measure (content extent against the viewport) so the
+      // parent can report a page that is wider than the mobile preview. Nothing else is read.
+      if (payload.type === "curio:check-layout" && typeof payload.request_id === "string") {
+        var extent = function (value) { return typeof value === "number" && isFinite(value) && value >= 0 ? Math.min(Math.floor(value), 1000000) : 0; };
+        var root = document.documentElement;
+        var body = document.body;
+        try {
+          port.postMessage({
+            type: "curio:check-layout-result",
+            request_id: payload.request_id,
+            ok: true,
+            inner_width: extent(window.innerWidth),
+            inner_height: extent(window.innerHeight),
+            scroll_width: extent(Math.max(root ? root.scrollWidth : 0, body ? body.scrollWidth : 0)),
+            scroll_height: extent(Math.max(root ? root.scrollHeight : 0, body ? body.scrollHeight : 0))
+          });
+        } catch (err) { /* bridge unavailable */ }
         return;
       }
       if (!payload.request_id) return;
@@ -599,22 +629,30 @@ ${snapshotApi}
     }, 100);
   });
   window.addEventListener("message", handleInit);
+  // Capture phase: resource load failures (a broken image, a blocked stylesheet, a missing bundle
+  // file) are dispatched on the element and only reach window while capturing. They are reported
+  // by lowercase tag name alone, never by URL.
   window.addEventListener("error", function (event) {
+    var target = event && event.target;
+    if (target && target !== window && target.tagName) {
+      send({ type: "curio:resource-error", tag: clip(String(target.tagName).toLowerCase(), 32) });
+      return;
+    }
     send({
       type: "curio:error",
-      message: String(event.message || "Unknown error"),
-      stack: event.error && event.error.stack ? String(event.error.stack) : undefined,
-      source: event.filename ? String(event.filename) : undefined,
-      line: typeof event.lineno === "number" ? event.lineno : undefined,
-      column: typeof event.colno === "number" ? event.colno : undefined
+      message: clip(event.message || "Unknown error", 2000),
+      stack: event.error && event.error.stack ? clip(event.error.stack, 8000) : undefined,
+      source: event.filename ? clip(event.filename, 1000) : undefined,
+      line: position(event.lineno),
+      column: position(event.colno)
     });
-  });
+  }, true);
   window.addEventListener("unhandledrejection", function (event) {
     var reason = event.reason;
     send({
       type: "curio:error",
-      message: reason && reason.message ? String(reason.message) : String(reason || "Unhandled rejection"),
-      stack: reason && reason.stack ? String(reason.stack) : undefined
+      message: clip(reason && reason.message ? reason.message : String(reason || "Unhandled rejection"), 2000),
+      stack: reason && reason.stack ? clip(reason.stack, 8000) : undefined
     });
   });
   document.addEventListener("securitypolicyviolation", function (event) {

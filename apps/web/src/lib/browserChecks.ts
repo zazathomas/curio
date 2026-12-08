@@ -1,0 +1,547 @@
+/**
+ * Browser-native artifact checks: the exact version's render document is loaded twice in the
+ * reviewer's own browser — a desktop and a mobile CSS viewport — each in a `sandbox="allow-scripts"`
+ * iframe with its own MessageChannel. The parent only ever listens to bounded startup telemetry
+ * (readiness, runtime errors, CSP violations, resource failures, one layout measure) and denies
+ * every capability call, so a check never reads or writes storage, calls a model, runs a
+ * connector, downloads a file, or consults a viewer's saved consent. No slug, version, token or
+ * other artifact identifier ever crosses into a frame.
+ *
+ * Fail closed: a frame that never signals readiness, a cancelled run, or a run that belongs to
+ * another version can never be recorded as a pass.
+ */
+
+import { z } from 'zod';
+import {
+  BROWSER_CHECK_MAX_POSITION,
+  bridgeMessageSchema,
+  browserCheckSubmitSchema,
+  type BridgeMessage,
+  type BrowserCheckErrorCategory,
+  type BrowserCheckOutcome,
+  type BrowserCheckSubmitInput,
+  type BrowserCheckViewport,
+  type BrowserCheckViewportResult,
+} from '@curio/shared/schemas';
+import { ApiError, type RenderDoc } from './api';
+
+/* ------------------------------------------------------------------ */
+/* Contract (mirrors the server's sanitized view; never a message)     */
+/* ------------------------------------------------------------------ */
+
+export type BrowserCheckStatus = BrowserCheckOutcome;
+
+export interface BrowserCheckRunView {
+  id: string;
+  version: number;
+  status: BrowserCheckStatus;
+  recorded_at: number;
+  recorded_by: string;
+  desktop: BrowserCheckViewportResult;
+  mobile: BrowserCheckViewportResult;
+}
+
+export interface BrowserChecksView {
+  slug: string;
+  /** `ARTIFACT_CHECKS_ENABLED` on this deployment; the UI fails closed when false or unknown. */
+  enabled: boolean;
+  applicable: boolean;
+  version: number;
+  status: BrowserCheckStatus | null;
+  runs: BrowserCheckRunView[];
+}
+
+export interface CheckErrorView {
+  category: BrowserCheckErrorCategory;
+  line: number | null;
+  column: number | null;
+}
+
+async function requestJson<T>(path: string, init: RequestInit = {}): Promise<T> {
+  const headers = new Headers(init.headers);
+  if (init.body && !headers.has('content-type')) headers.set('content-type', 'application/json');
+  const response = await fetch(path, { ...init, headers, credentials: 'same-origin', cache: 'no-store' });
+  const payload = (await response.json().catch(() => ({}))) as Record<string, unknown>;
+  if (!response.ok) {
+    const code = typeof payload.error === 'string' ? payload.error : 'request_failed';
+    const message = typeof payload.message === 'string' ? payload.message : `Request failed (${response.status}).`;
+    throw new ApiError(response.status, code, message, { ...payload, error: code });
+  }
+  return payload as T;
+}
+
+export type { BrowserCheckOutcome, BrowserCheckViewport };
+
+/** Effective availability plus the exact-version findings (authenticated readers). */
+export function fetchBrowserChecks(slug: string, version: number | null): Promise<BrowserChecksView> {
+  const suffix = version === null ? '' : `?version=${encodeURIComponent(String(version))}`;
+  return requestJson(`/api/v1/artifacts/${encodeURIComponent(slug)}/checks${suffix}`);
+}
+
+/** Record one completed desktop + mobile run (web session, editor or above). */
+export async function submitBrowserChecks(slug: string, input: BrowserCheckSubmitInput): Promise<BrowserCheckRunView> {
+  return requestJson(`/api/v1/artifacts/${encodeURIComponent(slug)}/checks`, {
+    method: 'POST',
+    body: JSON.stringify(browserCheckSubmitSchema.parse(input)),
+  });
+}
+
+/* ------------------------------------------------------------------ */
+/* Viewports and timing                                                */
+/* ------------------------------------------------------------------ */
+
+/** The two explicit CSS viewports every check runs in. */
+export const CHECK_VIEWPORTS: Record<BrowserCheckViewport, { width: number; height: number; label: string }> = {
+  desktop: { width: 1280, height: 800, label: 'Desktop · 1280 × 800' },
+  mobile: { width: 390, height: 844, label: 'Mobile · 390 × 844' },
+};
+export const CHECK_VIEWPORT_ORDER: readonly BrowserCheckViewport[] = ['desktop', 'mobile'];
+
+/** A frame that has not signalled readiness by then is inconclusive (or an error), never a pass. */
+export const CHECK_READY_TIMEOUT_MS = 8_000;
+/** Errors and blocked requests are observed for this long once the frame is ready. */
+export const CHECK_OBSERVE_MS = 1_500;
+/** The layout measure is optional: a frame that does not answer simply contributes no layout symptom. */
+export const CHECK_LAYOUT_TIMEOUT_MS = 1_500;
+/** Symptoms kept per frame; anything beyond is only counted. */
+export const CHECK_MAX_SYMPTOMS = 12;
+
+export function checkStatusLabel(status: BrowserCheckStatus | null): string {
+  switch (status) {
+    case 'pass':
+      return 'Pass';
+    case 'error':
+      return 'Error';
+    case 'inconclusive':
+      return 'Inconclusive';
+    default:
+      return 'Not checked';
+  }
+}
+
+export function checkStatusTone(status: BrowserCheckStatus | null): 'success' | 'danger' | 'warning' | 'neutral' {
+  switch (status) {
+    case 'pass':
+      return 'success';
+    case 'error':
+      return 'danger';
+    case 'inconclusive':
+      return 'warning';
+    default:
+      return 'neutral';
+  }
+}
+
+/* ------------------------------------------------------------------ */
+/* Frame source: exact-version render document, origin or srcdoc      */
+/* ------------------------------------------------------------------ */
+
+export type CheckFrameSource = { kind: 'origin'; src: string } | { kind: 'srcdoc'; srcDoc: string };
+
+/**
+ * The `src` (RENDER_ORIGIN) or `srcdoc` (single-hostname fallback) for one exact version, or
+ * `null` when the document does not belong to that version or carries neither.
+ */
+export function checkFrameSource(doc: RenderDoc | null | undefined, version: number): CheckFrameSource | null {
+  if (!doc || doc.version !== version) return null;
+  if (doc.mode === 'origin') return typeof doc.src === 'string' && doc.src.length > 0 ? { kind: 'origin', src: doc.src } : null;
+  return typeof doc.html === 'string' ? { kind: 'srcdoc', srcDoc: doc.html } : null;
+}
+
+/* ------------------------------------------------------------------ */
+/* Per-frame telemetry                                                 */
+/* ------------------------------------------------------------------ */
+
+const measure = z.number().int().min(0).max(BROWSER_CHECK_MAX_POSITION);
+
+/** Resource load failures (a broken image, a blocked or missing script) arrive from the element. */
+const checkResourceErrorSchema = z
+  .object({ type: z.literal('curio:resource-error'), tag: z.string().min(1).max(32) })
+  .strict();
+
+/** Reply to the parent's `curio:check-layout`: the frame's viewport and content extents. */
+const checkLayoutResultSchema = z
+  .object({
+    type: z.literal('curio:check-layout-result'),
+    request_id: z.string().min(1).max(64),
+    ok: z.boolean(),
+    inner_width: measure.optional(),
+    scroll_width: measure.optional(),
+    inner_height: measure.optional(),
+    scroll_height: measure.optional(),
+    error: z.string().max(200).optional(),
+  })
+  .strict();
+
+/** Everything a check frame may send: the shared bridge messages plus the two check-only types. */
+export const checkTelemetrySchema = z.union([bridgeMessageSchema, checkResourceErrorSchema, checkLayoutResultSchema]);
+export type CheckTelemetry = z.infer<typeof checkTelemetrySchema>;
+
+export type CheckSymptomKind = 'runtime' | 'rejection' | 'csp' | 'resource' | 'layout';
+
+export interface CheckSymptom {
+  kind: CheckSymptomKind;
+  category: BrowserCheckErrorCategory;
+  /** Shown to the reviewer on screen only; never recorded (AC-8). */
+  detail: string;
+  line: number | null;
+  column: number | null;
+}
+
+export type CheckFrameResult =
+  | {
+      status: 'completed';
+      viewport: BrowserCheckViewport;
+      outcome: BrowserCheckOutcome;
+      error: CheckErrorView | null;
+      symptoms: CheckSymptom[];
+      /** Symptoms beyond `CHECK_MAX_SYMPTOMS` (counted, not kept). */
+      dropped: number;
+      /** Capability calls (storage, AI, connectors, downloads) that were denied. */
+      capabilityCalls: number;
+      readyAfterMs: number | null;
+    }
+  | { status: 'cancelled'; viewport: BrowserCheckViewport; symptoms: CheckSymptom[] };
+
+export interface CheckFrameOptions {
+  readyTimeoutMs?: number | undefined;
+  observeMs?: number | undefined;
+  layoutTimeoutMs?: number | undefined;
+}
+
+export interface CheckFrameHandle {
+  result: Promise<CheckFrameResult>;
+  /** Discard the run: nothing it observed can be recorded afterwards. */
+  cancel: () => void;
+}
+
+/** Which finding wins when a frame reported several: the most actionable startup failure first. */
+const ERROR_PRIORITY: readonly BrowserCheckErrorCategory[] = ['runtime', 'resource', 'csp', 'layout', 'console', 'other'];
+const DENIED = 'Browser checks run with storage, AI, connector and download requests denied.';
+const DETAIL_MAX = 200;
+
+function clip(value: string, max = DETAIL_MAX): string {
+  return value.length > max ? `${value.slice(0, max)}…` : value;
+}
+
+function position(value: number | null | undefined): number | null {
+  return typeof value === 'number' && Number.isInteger(value) && value >= 0 && value <= BROWSER_CHECK_MAX_POSITION
+    ? value
+    : null;
+}
+
+/**
+ * Watch one sandboxed check frame. The port is created on `load` and every inbound message is
+ * validated with Zod before it is counted; capability calls are answered with a denial and
+ * otherwise ignored. The result resolves exactly once: `error`, `pass` (ready, then a quiet
+ * observation window and layout measure), or `inconclusive` (no readiness before the timeout).
+ */
+export function runCheckFrame(
+  iframe: HTMLIFrameElement,
+  viewport: BrowserCheckViewport,
+  options: CheckFrameOptions = {},
+): CheckFrameHandle {
+  const readyTimeoutMs = options.readyTimeoutMs ?? CHECK_READY_TIMEOUT_MS;
+  const observeMs = options.observeMs ?? CHECK_OBSERVE_MS;
+  const layoutTimeoutMs = options.layoutTimeoutMs ?? CHECK_LAYOUT_TIMEOUT_MS;
+  const startedAt = performance.now();
+  const symptoms: CheckSymptom[] = [];
+  let dropped = 0;
+  let capabilityCalls = 0;
+  let channel: MessageChannel | null = null;
+  let readyAt: number | null = null;
+  let layoutRequestId: string | null = null;
+  let settled = false;
+  let observeTimer: ReturnType<typeof setTimeout> | undefined;
+  let layoutTimer: ReturnType<typeof setTimeout> | undefined;
+  let resolveResult: (result: CheckFrameResult) => void = () => undefined;
+  const result = new Promise<CheckFrameResult>((resolve) => {
+    resolveResult = resolve;
+  });
+
+  const record = (symptom: CheckSymptom): void => {
+    if (symptoms.length < CHECK_MAX_SYMPTOMS) symptoms.push(symptom);
+    else dropped += 1;
+  };
+  const clearTimers = (): void => {
+    clearTimeout(readyTimer);
+    clearTimeout(observeTimer);
+    clearTimeout(layoutTimer);
+  };
+  const reply = (message: Record<string, unknown>): void => {
+    try {
+      channel?.port1.postMessage(message);
+    } catch {
+      /* port closed */
+    }
+  };
+  const deny = (requestId: string, type: 'curio:result' | 'curio:storage:result' | 'curio:download:result'): void =>
+    reply({ type, request_id: requestId, ok: false, error: DENIED });
+  /** No capability is ever granted during a check, before or after the run completed. */
+  const denyCapability = (message: BridgeMessage): void => {
+    switch (message.type) {
+      case 'curio:storage':
+        capabilityCalls += 1;
+        deny(message.request_id, 'curio:storage:result');
+        return;
+      case 'curio:download':
+        capabilityCalls += 1;
+        deny(message.request_id, 'curio:download:result');
+        return;
+      case 'curio:ai':
+      case 'curio:connector':
+        capabilityCalls += 1;
+        deny(message.request_id, 'curio:result');
+        return;
+      default:
+        // Fragment, selection and snapshot messages have no side effect to refuse.
+        return;
+    }
+  };
+  /** The single finding a frame contributes to the record, by priority. */
+  const errorView = (): CheckErrorView | null => {
+    for (const category of ERROR_PRIORITY) {
+      const symptom = symptoms.find((candidate) => candidate.category === category);
+      if (symptom) return { category: symptom.category, line: symptom.line, column: symptom.column };
+    }
+    return null;
+  };
+  const finish = (outcome: BrowserCheckOutcome, error: CheckErrorView | null): void => {
+    if (settled) return;
+    settled = true;
+    clearTimers();
+    iframe.removeEventListener('load', onLoad);
+    // The port stays open so the preview remains a preview; capability calls keep being denied.
+    resolveResult({
+      status: 'completed',
+      viewport,
+      outcome,
+      error,
+      symptoms,
+      dropped,
+      capabilityCalls,
+      readyAfterMs: readyAt === null ? null : Math.round(readyAt - startedAt),
+    });
+  };
+  const completeFromSymptoms = (): void => {
+    if (settled) return;
+    const error = errorView();
+    finish(error ? 'error' : 'pass', error);
+  };
+  const requestLayout = (): void => {
+    if (settled) return;
+    if (!channel || readyAt === null) {
+      completeFromSymptoms();
+      return;
+    }
+    layoutRequestId = `layout-${Math.random().toString(36).slice(2)}`;
+    layoutTimer = setTimeout(completeFromSymptoms, layoutTimeoutMs);
+    reply({ type: 'curio:check-layout', request_id: layoutRequestId });
+  };
+  const onReady = (): void => {
+    if (settled || readyAt !== null) return;
+    readyAt = performance.now();
+    clearTimeout(readyTimer);
+    observeTimer = setTimeout(requestLayout, observeMs);
+  };
+  const onLayout = (message: Extract<CheckTelemetry, { type: 'curio:check-layout-result' }>): void => {
+    if (message.request_id !== layoutRequestId) return;
+    clearTimeout(layoutTimer);
+    layoutRequestId = null;
+    if (message.ok && message.inner_width !== undefined && message.scroll_width !== undefined && message.scroll_width > message.inner_width) {
+      record({
+        kind: 'layout',
+        category: 'layout',
+        detail: `${message.scroll_width}px of content in a ${message.inner_width}px viewport`,
+        line: null,
+        column: null,
+      });
+    }
+    completeFromSymptoms();
+  };
+  const onMessage = (event: MessageEvent): void => {
+    if (settled) {
+      const late = bridgeMessageSchema.safeParse(event.data);
+      if (late.success) denyCapability(late.data);
+      return;
+    }
+    const parsed = checkTelemetrySchema.safeParse(event.data);
+    if (!parsed.success) return;
+    const message = parsed.data;
+    switch (message.type) {
+      case 'curio:ready':
+        onReady();
+        return;
+      case 'curio:error':
+        record({
+          // `source` is set for script errors; an unhandled rejection carries only a stack.
+          kind: message.source !== undefined ? 'runtime' : 'rejection',
+          category: 'runtime',
+          detail: clip(message.message),
+          line: position(message.line),
+          column: position(message.column),
+        });
+        return;
+      case 'curio:csp-violation':
+        record({ kind: 'csp', category: 'csp', detail: clip(message.directive, 60), line: null, column: null });
+        return;
+      case 'curio:resource-error':
+        record({ kind: 'resource', category: 'resource', detail: clip(message.tag, 32), line: null, column: null });
+        return;
+      case 'curio:check-layout-result':
+        onLayout(message);
+        return;
+      default:
+        denyCapability(message);
+    }
+  };
+  const onLoad = (): void => {
+    if (settled) return;
+    channel?.port1.close();
+    channel = new MessageChannel();
+    channel.port1.onmessage = onMessage;
+    channel.port1.start();
+    const target = iframe.contentWindow;
+    // Nothing but the transferred port ever crosses; the sandbox origin is opaque, so "*".
+    target?.postMessage({ type: 'curio:init' }, '*', [channel.port2]);
+  };
+
+  iframe.addEventListener('load', onLoad);
+  const readyTimer = setTimeout(() => {
+    // Errors seen before the timeout are still findings; only a silent frame is inconclusive.
+    const error = errorView();
+    finish(error ? 'error' : 'inconclusive', error ?? { category: 'timeout', line: null, column: null });
+  }, readyTimeoutMs);
+
+  return {
+    result,
+    cancel: () => {
+      if (settled) return;
+      settled = true;
+      clearTimers();
+      iframe.removeEventListener('load', onLoad);
+      channel?.port1.close();
+      channel = null;
+      resolveResult({ status: 'cancelled', viewport, symptoms });
+    },
+  };
+}
+
+/* ------------------------------------------------------------------ */
+/* Recording and wording                                               */
+/* ------------------------------------------------------------------ */
+
+/** The submit body for one completed run, or `null` unless both viewports completed. */
+export function buildSubmitInput(
+  version: number,
+  desktop: CheckFrameResult | null,
+  mobile: CheckFrameResult | null,
+): BrowserCheckSubmitInput | null {
+  if (
+    !desktop ||
+    !mobile ||
+    desktop.status !== 'completed' ||
+    mobile.status !== 'completed' ||
+    desktop.viewport !== 'desktop' ||
+    mobile.viewport !== 'mobile'
+  ) {
+    return null;
+  }
+  const viewportResult = (frame: Extract<CheckFrameResult, { status: 'completed' }>): BrowserCheckViewportResult => ({
+    outcome: frame.outcome,
+    error: frame.error ? { category: frame.error.category, line: frame.error.line, column: frame.error.column } : null,
+  });
+  const input: BrowserCheckSubmitInput = { version, desktop: viewportResult(desktop), mobile: viewportResult(mobile) };
+  return browserCheckSubmitSchema.safeParse(input).success ? input : null;
+}
+
+const CATEGORY_LABEL: Record<BrowserCheckErrorCategory, string> = {
+  runtime: 'a script error',
+  console: 'a console error',
+  resource: 'a resource that failed to load',
+  layout: 'a layout problem',
+  timeout: 'a startup timeout',
+  csp: 'a request blocked by the sandbox policy',
+  other: 'an error',
+};
+
+function positionText(line: number | null, column: number | null): string {
+  if (line === null) return '';
+  return column === null ? ` (line ${line})` : ` (line ${line}, column ${column})`;
+}
+
+/** One readable symptom, limited to what was observed. */
+export function describeSymptom(symptom: CheckSymptom): string {
+  switch (symptom.kind) {
+    case 'runtime':
+      return `Script error: ${symptom.detail}${positionText(symptom.line, symptom.column)}`;
+    case 'rejection':
+      return `Unhandled promise rejection: ${symptom.detail}`;
+    case 'csp':
+      return `A request was blocked by the sandbox policy (${symptom.detail}).`;
+    case 'resource':
+      return `A <${symptom.detail}> element failed to load.`;
+    case 'layout':
+      return `The page is wider than its viewport (${symptom.detail}).`;
+    default:
+      return symptom.detail;
+  }
+}
+
+export interface FrameDescription {
+  outcome: BrowserCheckOutcome | 'cancelled';
+  headline: string;
+  lines: string[];
+}
+
+export function describeFrame(frame: CheckFrameResult): FrameDescription {
+  if (frame.status === 'cancelled') return { outcome: 'cancelled', headline: 'Run cancelled. Nothing was recorded.', lines: [] };
+  const observed = frame.readyAfterMs === null ? '' : ` Observed for ${Math.round(CHECK_OBSERVE_MS / 100) / 10} s after it started.`;
+  const lines = frame.symptoms.map(describeSymptom);
+  if (frame.dropped > 0) lines.push(`${frame.dropped} more symptom${frame.dropped === 1 ? '' : 's'} not shown.`);
+  if (frame.capabilityCalls > 0) {
+    lines.push(
+      `${frame.capabilityCalls} request${frame.capabilityCalls === 1 ? '' : 's'} for storage, AI, connectors or downloads ${frame.capabilityCalls === 1 ? 'was' : 'were'} denied.`,
+    );
+  }
+  switch (frame.outcome) {
+    case 'pass':
+      return { outcome: 'pass', headline: `Started without errors.${observed}`, lines };
+    case 'error':
+      return { outcome: 'error', headline: `Started with ${CATEGORY_LABEL[frame.error?.category ?? 'other']}.${observed}`, lines };
+    default:
+      return {
+        outcome: 'inconclusive',
+        headline: 'Did not finish starting: the preview never signalled that it was ready.',
+        lines,
+      };
+  }
+}
+
+export interface RunDescription {
+  tone: 'success' | 'danger' | 'warning';
+  headline: string;
+}
+
+/** Wording for the whole run: both previews, and only what was observed at startup. */
+export function describeRun(desktop: CheckFrameResult, mobile: CheckFrameResult): RunDescription {
+  const frames: [BrowserCheckViewport, CheckFrameResult][] = [
+    ['desktop', desktop],
+    ['mobile', mobile],
+  ];
+  const failed = frames.filter(([, frame]) => frame.status === 'completed' && frame.outcome === 'error');
+  if (failed.length > 0) {
+    const names = failed.map(([viewport], index) => {
+      const name = CHECK_VIEWPORTS[viewport].label.split(' · ')[0] ?? viewport;
+      return index === 0 ? name : name.toLowerCase();
+    });
+    return {
+      tone: 'danger',
+      headline: `${names.join(' and ')} preview${failed.length === 1 ? '' : 's'} reported ${failed.length === 1 ? 'an error' : 'errors'} while starting.`,
+    };
+  }
+  if (frames.every(([, frame]) => frame.status === 'completed' && frame.outcome === 'pass')) {
+    return { tone: 'success', headline: 'Both previews started without errors in this browser.' };
+  }
+  return { tone: 'warning', headline: 'At least one preview could not be checked to completion.' };
+}
