@@ -65,6 +65,26 @@ function inboxRow(page: Page, kind: 'mention' | 'proposal' | 'confirmation', id?
   return page.locator(selector);
 }
 
+/** A wire-shaped inbox row for a mocked page (its link is never followed in these tests). */
+function mockItem(kind: 'mention' | 'proposal' | 'confirmation', id: string, label: string) {
+  const url = kind === 'confirmation' ? `/confirm/${id}` : kind === 'proposal' ? `/a/mock?proposals=1&proposal=${id}` : `/a/mock?comment=${id}`;
+  return {
+    kind,
+    id,
+    created_at: Date.now(),
+    artifact_slug: 'mock',
+    artifact_title: 'Mock artifact',
+    label,
+    reason: `${label} reason`,
+    url,
+    actor_email: 'someone@example.com',
+    actor_via: 'web',
+    expires_at: null,
+  };
+}
+
+const json = (status: number, body: unknown) => ({ status, contentType: 'application/json', body: JSON.stringify(body) });
+
 test.describe('personal review inbox', () => {
   test('lists proposals and the live confirmation with reasons and exact links; edits and own browser proposals stay out', async ({
     page,
@@ -268,28 +288,15 @@ test.describe('personal review inbox', () => {
     await expect(page.getByTestId('empty-state')).toContainText('Nothing is waiting for you');
     await expect(page.getByRole('alert')).toHaveCount(0);
 
-    const item = (kind: 'mention' | 'proposal' | 'confirmation', id: string, label: string, url: string) => ({
-      kind,
-      id,
-      created_at: Date.now(),
-      artifact_slug: 'mock',
-      artifact_title: 'Mock artifact',
-      label,
-      reason: `${label} reason`,
-      url,
-      actor_email: 'someone@example.com',
-      actor_via: 'web',
-      expires_at: null,
-    });
     const firstPage = {
       items: [
-        item('confirmation', '11111111-1111-4111-8111-111111111111', 'Share mock', '/confirm/11111111-1111-4111-8111-111111111111'),
-        item('proposal', '22222222-2222-4222-8222-222222222222', 'Mock proposal', '/a/mock?proposals=1&proposal=22222222-2222-4222-8222-222222222222'),
+        mockItem('confirmation', '11111111-1111-4111-8111-111111111111', 'Share mock'),
+        mockItem('proposal', '22222222-2222-4222-8222-222222222222', 'Mock proposal'),
       ],
       next_cursor: 'cursor-two',
     };
     const lastPage = {
-      items: [item('mention', '33333333-3333-4333-8333-333333333333', 'Mock artifact', '/a/mock?comment=33333333-3333-4333-8333-333333333333')],
+      items: [mockItem('mention', '33333333-3333-4333-8333-333333333333', 'Mock artifact')],
       next_cursor: null,
     };
 
@@ -336,6 +343,50 @@ test.describe('personal review inbox', () => {
     await expect(page.getByTestId('inbox-item')).toHaveCount(3);
     expect(seenCursor).toBe('cursor-two');
     await expect(page.getByTestId('inbox-item').last()).toHaveAttribute('data-kind', 'mention');
+    await expect(page.getByTestId('inbox-load-more')).toHaveCount(0);
+  });
+
+  test('dismisses the last visible row while later pages remain: fetches the next page in place and keeps it reachable', async ({
+    page,
+    context,
+  }) => {
+    await signIn(context, 'inbox-fill@example.com');
+    const only = mockItem('mention', '44444444-4444-4444-8444-444444444444', 'Only visible mention');
+    const later = mockItem('proposal', '55555555-5555-4555-8555-555555555555', 'Later proposal');
+    await page.route(/\/api\/v1\/inbox(\?|$)/, async (route) => {
+      await route.fulfill(json(200, { items: [only], next_cursor: 'cursor-next' }));
+    });
+    await page.route(/\/api\/v1\/inbox\/mentions\//, async (route) => {
+      await route.fulfill(json(200, { ok: true, id: only.id }));
+    });
+    // The in-place fetch of the next page fails once, then succeeds.
+    let nextPageAttempts = 0;
+    await page.route(/\/api\/v1\/inbox\?.*cursor=/, async (route) => {
+      nextPageAttempts += 1;
+      await route.fulfill(
+        nextPageAttempts === 1
+          ? json(500, { error: 'internal_error', message: 'Backend temporarily unavailable.' })
+          : json(200, { items: [later], next_cursor: null }),
+      );
+    });
+
+    await page.goto('/inbox');
+    await expect(page.getByTestId('inbox-item')).toHaveCount(1);
+    await page.getByTestId('inbox-dismiss').click();
+
+    // Nothing is visible, but later pages exist: the next page was requested on its own (with the
+    // cursor), the empty state never claims the inbox is empty, and the failed fetch leaves the
+    // pager reachable.
+    await expect(page.getByTestId('inbox-load-more-error')).toContainText('Backend temporarily unavailable.');
+    expect(nextPageAttempts).toBe(1);
+    await expect(page.getByTestId('empty-state')).toHaveCount(0);
+    await expect(page.getByTestId('inbox-load-more')).toBeVisible();
+
+    await page.getByTestId('inbox-load-more-error').getByRole('button', { name: 'Retry' }).click();
+    await expect(page.getByTestId('inbox-load-more-error')).toHaveCount(0);
+    await expect(page.getByTestId('inbox-item')).toHaveCount(1);
+    await expect(page.getByTestId('inbox-item')).toHaveAttribute('data-id', later.id);
+    await expect(page.getByTestId('empty-state')).toHaveCount(0);
     await expect(page.getByTestId('inbox-load-more')).toHaveCount(0);
   });
 });

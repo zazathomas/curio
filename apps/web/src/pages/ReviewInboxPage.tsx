@@ -50,6 +50,26 @@ export function mergeInboxPage(current: readonly InboxItem[], next: readonly Inb
   return extra.length === 0 ? [...current] : [...current, ...extra];
 }
 
+/**
+ * What the inbox body shows. The empty state appears only once every page is exhausted: when
+ * nothing is visible but a cursor remains (every visible row was dismissed), the next page is
+ * fetched in place (`filling`) and, if that fetch fails, the pager stays reachable (`none`)
+ * instead of claiming the inbox is empty.
+ */
+export function inboxSurface(input: {
+  loading: boolean;
+  error: string | null;
+  count: number;
+  hasMore: boolean;
+  loadMoreError: string | null;
+}): 'error' | 'loading' | 'filling' | 'empty' | 'list' | 'none' {
+  if (input.error) return 'error';
+  if (input.loading) return 'loading';
+  if (input.count > 0) return 'list';
+  if (!input.hasMore) return 'empty';
+  return input.loadMoreError ? 'none' : 'filling';
+}
+
 /** Why an item is in the inbox is server-authored; the client only shows it. */
 function errorMessage(err: unknown, fallback: string): string {
   return err instanceof ApiError ? err.message : fallback;
@@ -156,6 +176,17 @@ export function ReviewInboxPage({ me }: ReviewInboxPageProps) {
     }
   };
 
+  const hasMore = nextCursor !== null;
+  const surface = inboxSurface({ loading, error, count: items.length, hasMore, loadMoreError });
+
+  /* Dismissing the last visible rows while later pages remain must not end on the empty state:
+   * the next page is fetched in place. This effect is the single driver, so a Retry that clears
+   * the error re-enters `filling` and never races the click's own request. */
+  useEffect(() => {
+    if (surface !== 'filling' || loadingMore) return;
+    void loadMore();
+  }, [surface, loadingMore, loadMore]);
+
   if (!me?.authenticated) {
     return <ErrorPage status={401} authenticated={false} />;
   }
@@ -187,11 +218,11 @@ export function ReviewInboxPage({ me }: ReviewInboxPageProps) {
             Retry
           </button>
         </div>
-      ) : loading ? (
+      ) : loading || surface === 'filling' ? (
         <ul
           className="divide-y divide-[var(--color-line)] border border-[var(--color-line)] bg-[var(--color-surface)]"
           role="status"
-          aria-label="Loading inbox…"
+          aria-label={loading ? 'Loading inbox…' : 'Loading more…'}
           aria-busy="true"
           data-testid="inbox-skeleton"
         >
@@ -201,7 +232,7 @@ export function ReviewInboxPage({ me }: ReviewInboxPageProps) {
             </li>
           ))}
         </ul>
-      ) : items.length === 0 ? (
+      ) : items.length === 0 && !hasMore ? (
         <EmptyState
           icon={<InboxIcon className="h-6 w-6" aria-hidden="true" />}
           title="Nothing is waiting for you"
@@ -212,23 +243,28 @@ export function ReviewInboxPage({ me }: ReviewInboxPageProps) {
             </Link>
           }
         />
-      ) : (
+      ) : items.length > 0 ? (
+        <ul
+          className="divide-y divide-[var(--color-line)] border border-[var(--color-line)] bg-[var(--color-surface)]"
+          aria-labelledby="inbox-heading"
+          data-testid="inbox-list"
+        >
+          {items.map((item) => (
+            <InboxRow
+              key={`${item.kind}:${item.id}`}
+              item={item}
+              dismissing={dismissing.has(item.id)}
+              dismissError={dismissErrors[item.id] ?? null}
+              onDismiss={() => void dismiss(item)}
+            />
+          ))}
+        </ul>
+      ) : null}
+
+      {/* The pager serves a visible list and, after a dismissal emptied it, a failed in-place
+          fetch: the rows on later pages must stay reachable. */}
+      {surface === 'list' || surface === 'none' ? (
         <>
-          <ul
-            className="divide-y divide-[var(--color-line)] border border-[var(--color-line)] bg-[var(--color-surface)]"
-            aria-labelledby="inbox-heading"
-            data-testid="inbox-list"
-          >
-            {items.map((item) => (
-              <InboxRow
-                key={`${item.kind}:${item.id}`}
-                item={item}
-                dismissing={dismissing.has(item.id)}
-                dismissError={dismissErrors[item.id] ?? null}
-                onDismiss={() => void dismiss(item)}
-              />
-            ))}
-          </ul>
           {loadMoreError ? (
             <div
               className="flex flex-wrap items-center justify-between gap-3 border border-[var(--color-danger)] bg-[var(--color-danger-soft)] px-3 py-2 text-sm text-[var(--color-danger)]"
@@ -245,7 +281,7 @@ export function ReviewInboxPage({ me }: ReviewInboxPageProps) {
               </button>
             </div>
           ) : null}
-          {nextCursor !== null ? (
+          {hasMore ? (
             <div className="flex justify-center">
               <button
                 type="button"
@@ -261,7 +297,7 @@ export function ReviewInboxPage({ me }: ReviewInboxPageProps) {
             </div>
           ) : null}
         </>
-      )}
+      ) : null}
     </div>
   );
 }

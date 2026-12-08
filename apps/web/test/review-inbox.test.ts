@@ -14,6 +14,7 @@ import {
   INBOX_PAGE_SIZE,
   formatInboxTime,
   inboxKindLabel,
+  inboxSurface,
   mergeInboxPage,
   withoutDismissed,
 } from '../src/pages/ReviewInboxPage';
@@ -190,6 +191,21 @@ describe('inbox helpers', () => {
     expect(mergeInboxPage(first, [])).toEqual(first);
     expect(mergeInboxPage(first, [])).not.toBe(first);
   });
+
+  it('shows the empty state only once every page is exhausted', () => {
+    const quiet = { loading: false, error: null, count: 0, hasMore: false, loadMoreError: null };
+    expect(inboxSurface(quiet)).toBe('empty');
+    // The first load and a failed first load win over everything else.
+    expect(inboxSurface({ ...quiet, loading: true })).toBe('loading');
+    expect(inboxSurface({ ...quiet, error: 'Backend down.' })).toBe('error');
+    // Rows on screen.
+    expect(inboxSurface({ ...quiet, count: 3 })).toBe('list');
+    expect(inboxSurface({ ...quiet, count: 3, hasMore: true, loadMoreError: 'Later page failed.' })).toBe('list');
+    // Every visible row dismissed while later pages remain: fetch the next page in place, and
+    // never claim the inbox is empty — not even while that fetch is in flight or after it failed.
+    expect(inboxSurface({ ...quiet, hasMore: true })).toBe('filling');
+    expect(inboxSurface({ ...quiet, hasMore: true, loadMoreError: 'Backend down.' })).toBe('none');
+  });
 });
 
 /* ------------------------------------------------------------------ */
@@ -286,23 +302,41 @@ describe('inbox page', () => {
   it('renders an accessible skeleton, a retryable error without a contradictory empty state, and a load-more control', () => {
     expect(page).toContain("import { SkeletonRow } from '../components/Skeleton';");
     expect(page).toContain('const [loading, setLoading] = useState(true);');
+    // The skeleton covers the first load and the in-place fetch of the next page.
     expect(page).toMatch(
-      /\) : loading \? \([\s\S]{0,400}?data-testid="inbox-skeleton"[\s\S]{0,200}?<SkeletonRow \/>/,
+      /\) : loading \|\| surface === 'filling' \? \([\s\S]{0,400}?data-testid="inbox-skeleton"[\s\S]{0,200}?<SkeletonRow \/>/,
     );
-    expect(page).toMatch(/aria-label="Loading inbox…"\s+aria-busy="true"/);
+    expect(page).toMatch(/aria-label=\{loading \? 'Loading inbox…' : 'Loading more…'\}\s+aria-busy="true"/);
     expect(page).not.toMatch(BARE_LOADING);
     // The error branch replaces the list entirely (no empty state beside it) and offers Retry.
     expect(page).toMatch(/\{error \? \([\s\S]{0,400}?role="alert"\s+data-testid="inbox-error"[\s\S]{0,600}?onClick=\{\(\) => void load\(\)\}/);
-    expect(page).toMatch(/\) : loading \? \([\s\S]*?\) : items\.length === 0 \? \([\s\S]{0,200}?<EmptyState/);
+    // The empty state is gated on there being no further page.
+    expect(page).toMatch(/\) : items\.length === 0 && !hasMore \? \([\s\S]{0,200}?<EmptyState/);
     expect(page).toContain('title="Nothing is waiting for you"');
     // Load more appears only while a cursor remains; a failed next page keeps the rows on screen.
-    expect(page).toContain('{nextCursor !== null ? (');
+    expect(page).toContain("{surface === 'list' || surface === 'none' ? (");
+    expect(page).toContain('{hasMore ? (');
     expect(page).toContain('data-testid="inbox-load-more"');
     expect(page).toContain('disabled={loadingMore}');
     expect(page).toContain("setLoadMoreError(errorMessage(err, 'Could not load more items.'));");
     expect(page).toContain('const page = await api.inbox({ limit: INBOX_PAGE_SIZE, cursor: nextCursor });');
     expect(page).toContain('setItems((current) =>\n        mergeInboxPage(current, page.items.filter((item) => !dismissedRef.current.has(item.id))),');
     expect(page).toContain('if (nextCursor === null || loadingMore) return;');
+  });
+
+  it('fetches the next page in place when a dismissal empties the visible list but pages remain', () => {
+    expect(page).toContain("const surface = inboxSurface({ loading, error, count: items.length, hasMore, loadMoreError });");
+    // One driver: the effect fires only in the `filling` state (no rows, a cursor, no error) and
+    // never on top of a request already in flight.
+    const effect = between(page, '/* Dismissing the last visible rows', '  if (!me?.authenticated) {');
+    expect(effect).toContain("if (surface !== 'filling' || loadingMore) return;");
+    expect(effect).toContain('void loadMore();');
+    expect(effect).toContain('}, [surface, loadingMore, loadMore]);');
+    // Hooks stay unconditional: the effect precedes the unauthenticated early return.
+    expect(page.indexOf('useEffect(() => {\n    if (surface !== \'filling\'')).toBeLessThan(page.indexOf('if (!me?.authenticated) {'));
+    // A failed in-place fetch leaves the pager reachable (`none`), so the later rows can still load.
+    expect(page).toContain("{surface === 'list' || surface === 'none' ? (");
+    expect(page).not.toMatch(/items\.length === 0 \? \(\s*<EmptyState/);
   });
 
   it('drops stale loads so a slow response cannot overwrite a newer one', () => {
