@@ -115,6 +115,7 @@ function useNavItems(isOperator: boolean): NavItem[] {
   return useMemo(
     () => [
       { to: '/', label: 'Gallery' },
+      { to: '/inbox', label: 'Inbox' },
       { to: '/settings', label: 'Settings' },
       ...(isOperator ? [{ to: '/admin', label: 'Operator' }] : []),
       { to: '/confirmations', label: 'Confirmations' },

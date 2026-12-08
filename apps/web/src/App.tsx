@@ -24,6 +24,9 @@ const ConfirmActionPage = lazy(() =>
 const ConfirmationsPage = lazy(() =>
   import('./pages/ConfirmationsPage').then((m) => ({ default: m.ConfirmationsPage })),
 );
+const ReviewInboxPage = lazy(() =>
+  import('./pages/ReviewInboxPage').then((m) => ({ default: m.ReviewInboxPage })),
+);
 
 function ArtifactRoute({ me }: { me: MeResponse | null }) {
   const { slug = '' } = useParams<{ slug: string }>();
@@ -142,6 +145,7 @@ export function App() {
                     <Route path="/a/:slug/history" element={<HistoryPage me={me} />} />
                     <Route path="/settings" element={<SettingsPage me={me} />} />
                     <Route path="/admin" element={<AdminPage me={me} />} />
+                    <Route path="/inbox" element={<ReviewInboxPage me={me} />} />
                     <Route path="/confirm/:id" element={<ConfirmActionPage me={me} />} />
                     <Route path="/confirmations" element={<ConfirmationsPage me={me} />} />
                     <Route path="/auth/signin" element={<SignInPage me={me} onSignedIn={refresh} />} />
