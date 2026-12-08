@@ -6,6 +6,14 @@
  * immutable version or rejects it. Proposals run the exact same payload validation and
  * publish-time secret scanning as a real publish — on submission *and* on merge
  * (PHASE-4-COLLAB-PLAN §1.3 item 2).
+ *
+ * Review and lineage (0037): a reviewer previews the exact base and the exact staged output
+ * in the sandbox and records startup findings on the proposal alone (`renderDoc`, `listChecks`,
+ * `submitCheck`). A proposal staged from search-and-replace hunks keeps those hunks, so a stale
+ * or superseded one can be reapplied onto the current version as a *new* proposal whenever every
+ * hunk still matches exactly once (`reapply`); the original is never modified and nothing is
+ * ever force-merged. A new proposal may explicitly replace an earlier one
+ * (`revises_proposal_id`), which is what lets a failed check be followed by a measured fix.
  */
 
 import {
@@ -14,21 +22,34 @@ import {
   hasRole,
   type Capability,
   type CreateProposalInput,
+  type ProposalCheckSubmitInput,
+  type ProposalReapplyBlockReason,
+  type ReapplyProposalInput,
   type Role,
 } from '@curio/shared';
 import { MIME } from '@curio/shared/mime';
 import { splitSlides } from '@curio/shared/slides';
 import type { Actor } from '../context.js';
-import type { Artifact, ArtifactVersion, EditProposal } from '../db/types.js';
+import type { AppConfig } from '../config.js';
+import type { Artifact, ArtifactVersion, EditProposal, ProposalLinkKind } from '../db/types.js';
 import type { Repo } from '../db/repo.js';
 import type { Logger } from '../logger.js';
 import type { Broker } from './broker.js';
 import { assertValidText, type ArtifactService, type PublishWarning } from './artifacts.js';
+import { isCheckableType, type MetricsRegistry } from './browserChecks.js';
+import {
+  ProposalCheckService,
+  type ProposalCheckRunView,
+  type ProposalChecksView,
+} from './proposalChecks.js';
+import type { ProposalRenderResult } from './proposalRender.js';
+import { buildProposalRenderDocument } from './proposalRender.js';
 import { ServiceError, accessDenied, invalidRequest, notFound, unprocessable, versionConflict } from './errors.js';
 import type { PolicyService } from './policy.js';
-import { assertCan, loadVersion, resolveAccess } from './sharing.js';
+import { assertCan, loadVersion, resolveAccess, type Access } from './sharing.js';
 import { recordAudit } from './audit.js';
 import { sha256, uuid } from './crypto.js';
+import { cleanAssetIds, isProposalRenderSide } from './render.js';
 
 export interface ProposalServiceDeps {
   repo: Repo;
@@ -37,6 +58,10 @@ export interface ProposalServiceDeps {
   artifacts: ArtifactService;
   logger: Logger;
   baseUrl: string;
+  /** Render tokens are bound with the session secret; previews follow `RENDER_ORIGIN` when set. */
+  config: Pick<AppConfig, 'sessionSecret' | 'renderOrigin' | 'baseUrl' | 'ARTIFACT_CHECKS_ENABLED'>;
+  /** In-process counters for the proposal measurements (incremented on new outcome rows only). */
+  metrics: MetricsRegistry;
 }
 
 export const MAX_PROPOSAL_LIST_DIFF_BYTES = 16 * 1024;
@@ -75,6 +100,28 @@ function truncateDiff(unified: string, maxBytes = MAX_PROPOSAL_LIST_DIFF_BYTES):
   return { diff: cut.text, truncated: cut.truncated };
 }
 
+/** One proposal that explicitly revises or reapplies another (forward lineage). */
+export interface ProposalLinkView {
+  id: string;
+  link_kind: ProposalLinkKind | null;
+  status: EditProposal['status'];
+  base_version: number;
+}
+
+/** Whether a proposal's original hunks can be reapplied onto `currentVersion`, and why not. */
+export function reapplyEligibility(
+  proposal: Pick<EditProposal, 'status' | 'baseVersion' | 'patches'>,
+  currentVersion: number,
+): { eligible: boolean; reason: ProposalReapplyBlockReason | null } {
+  if (!proposal.patches) return { eligible: false, reason: 'no_patches' };
+  if (proposal.status === 'merged') return { eligible: false, reason: 'merged' };
+  if (proposal.status === 'rejected') return { eligible: false, reason: 'rejected' };
+  if (proposal.status === 'open' && proposal.baseVersion >= currentVersion) {
+    return { eligible: false, reason: 'not_stale' };
+  }
+  return { eligible: true, reason: null };
+}
+
 /** API shape for one proposal (never carries the proposal body — use `/diff`). */
 export interface ProposalView {
   id: string;
@@ -90,8 +137,20 @@ export interface ProposalView {
   merged_version: number | null;
   byte_size: number;
   content_sha256: string;
+  /** The artifact's live version when this view was built. */
+  current_version: number;
   /** True when the artifact has moved past the proposal's base version. */
   stale: boolean;
+  /** The proposal this one explicitly revises or reapplies; null for an unlinked proposal. */
+  revises_proposal_id: string | null;
+  /** Set together with `revises_proposal_id`; null for an unlinked proposal. */
+  link_kind: ProposalLinkKind | null;
+  /** Number of original search-and-replace hunks, or null when staged from content/files. */
+  hunk_count: number | null;
+  /** Whether the original hunks can be reapplied onto the current version, and why not. */
+  reapply: { eligible: boolean; reason: ProposalReapplyBlockReason | null };
+  /** Proposals that explicitly revise or reapply this one, oldest first (single-proposal reads). */
+  successors?: ProposalLinkView[];
   /** Bounded unified diff from `base_version` to the proposed payload (populated in `list`). */
   diff?: string | null;
   /** True when `diff` exceeded 16 KiB and was truncated. */
@@ -202,15 +261,40 @@ function slideDiffSide(markdown: string): SlideDiffSide {
   };
 }
 
+/** Result of a successful reapplication: a new open proposal linked to its untouched original. */
+export interface ReapplyResult {
+  proposal: ProposalView;
+  slug: string;
+  /** The stale or superseded proposal whose hunks were applied again. */
+  reapplied_from: string;
+  /** The live version the hunks were applied to (the new proposal's `base_version`). */
+  version: number;
+  applied_hunks: number;
+}
+
+/** Sandbox preview descriptor of one proposal side, addressed to the artifact it belongs to. */
+export type ProposalRenderDoc = ProposalRenderResult & { slug: string; title: string };
+
 export class ProposalService {
-  constructor(private readonly deps: ProposalServiceDeps) {}
+  /** Proposal-scoped startup checks and measurements (0037); authorized by the methods below. */
+  readonly checks: ProposalCheckService;
+
+  constructor(private readonly deps: ProposalServiceDeps) {
+    this.checks = new ProposalCheckService({
+      repo: deps.repo,
+      config: deps.config,
+      metrics: deps.metrics,
+      logger: deps.logger,
+    });
+  }
 
   private async view(
     proposal: EditProposal,
     currentVersion: number,
-    diffInfo?: { diff: string | null; diff_truncated: boolean },
+    extra?: { diff?: string | null; diff_truncated?: boolean; successors?: ProposalLinkView[] },
   ): Promise<ProposalView> {
     const author = await this.deps.repo.findUserById(proposal.authorId);
+    const { diff, diff_truncated, successors } = extra ?? {};
     return {
       id: proposal.id,
       base_version: proposal.baseVersion,
@@ -225,8 +309,14 @@ export class ProposalService {
       merged_version: proposal.mergedVersion,
       byte_size: proposal.byteSize,
       content_sha256: proposal.contentSha256,
+      current_version: currentVersion,
       stale: proposal.baseVersion < currentVersion,
-      ...(diffInfo ?? {}),
+      revises_proposal_id: proposal.predecessorId,
+      link_kind: proposal.linkKind,
+      hunk_count: proposal.patches?.length ?? null,
+      reapply: reapplyEligibility(proposal, currentVersion),
+      ...(diff === undefined ? {} : { diff, diff_truncated: diff_truncated ?? false }),
+      ...(successors ? { successors } : {}),
     };
   }
 
@@ -259,6 +349,12 @@ export class ProposalService {
         `base_version ${baseVersion} does not exist; "${artifact.title}" is at v${artifact.currentVersion}.`,
       );
     }
+    // A revision names a predecessor on this same artifact that the caller can see. The
+    // predecessor is only ever read here: it is never modified or resolved by its revision.
+    const predecessor =
+      input.revises_proposal_id === undefined
+        ? null
+        : await this.loadVisibleProposal(actor, access, input.revises_proposal_id);
 
     // Resolve the candidate payload: hunks apply against the immutable base version.
     let content: string | null = input.content ?? null;
@@ -290,6 +386,14 @@ export class ProposalService {
       files,
       capabilities: base.capabilities,
     });
+    // A revision must actually change the payload; an identical resubmission is not a fix.
+    if (predecessor && prepared.contentSha256 === predecessor.contentSha256) {
+      throw unprocessable(
+        'revision_unchanged',
+        `This proposal is identical to "${predecessor.title}", the one it claims to revise. Change the proposed content or leave out revises_proposal_id.`,
+        { revises_proposal_id: predecessor.id },
+      );
+    }
 
     const now = Date.now();
     const proposal: EditProposal = {
@@ -311,6 +415,10 @@ export class ProposalService {
       resolvedAt: null,
       rejectionReason: null,
       mergedVersion: null,
+      // The ordered hunks, exactly as submitted, are what a later reapply replays.
+      patches: input.patches ?? null,
+      predecessorId: predecessor?.id ?? null,
+      linkKind: predecessor ? 'revision' : null,
     };
     await this.deps.repo.insertProposal(proposal);
     this.deps.broker.publish(artifact.id, {
@@ -334,6 +442,8 @@ export class ProposalService {
         base_version: baseVersion,
         bytes: prepared.byteSize,
         bundle: prepared.files !== null,
+        hunks: input.patches?.length ?? 0,
+        revises: predecessor?.id ?? null,
         client: actor.clientName,
       },
     });
@@ -418,8 +528,7 @@ export class ProposalService {
     const policy = await this.deps.policy.get();
     const access = await resolveAccess(this.deps.repo, actor, slug, { policy });
     assertCan(access, 'read_history', policy);
-    const proposal = await this.loadProposal(access.artifact, proposalId);
-    if (proposal.authorId !== actor.userId && !hasRole(access.role, 'contributor')) throw accessDenied();
+    const proposal = await this.loadVisibleProposal(actor, access, proposalId);
     const base = await this.deps.repo.findVersion(access.artifact.id, proposal.baseVersion);
     if (!base) throw notFound('The proposal base version no longer exists.');
     const staged: ArtifactVersion = {
@@ -438,7 +547,7 @@ export class ProposalService {
     };
     const diff = this.deps.artifacts.buildDiff(base, staged);
     return {
-      proposal: await this.view(proposal, access.artifact.currentVersion),
+      proposal: await this.view(proposal, access.artifact.currentVersion, { successors: await this.successorsOf(proposal) }),
       from: { version: base.version, content_sha256: base.contentSha256 },
       to: { version: staged.version, content_sha256: staged.contentSha256 },
       unified: diff.unified,
@@ -459,9 +568,10 @@ export class ProposalService {
     const policy = await this.deps.policy.get();
     const access = await resolveAccess(this.deps.repo, actor, slug, { policy });
     assertCan(access, 'read_history', policy);
-    const proposal = await this.loadProposal(access.artifact, proposalId);
-    if (proposal.authorId !== actor.userId && !hasRole(access.role, 'contributor')) throw accessDenied();
-    const view = await this.view(proposal, access.artifact.currentVersion);
+    const proposal = await this.loadVisibleProposal(actor, access, proposalId);
+    const view = await this.view(proposal, access.artifact.currentVersion, {
+      successors: await this.successorsOf(proposal),
+    });
     const to = { version: proposal.baseVersion, content_sha256: proposal.contentSha256 };
     const base = await this.deps.repo.findVersion(access.artifact.id, proposal.baseVersion);
     if (!base) {
@@ -595,6 +705,12 @@ export class ProposalService {
       status: 'merged',
       updated_at: now,
     });
+    // Measurement: a merged revision whose original still failed its latest check counts
+    // that original once as corrected. Durable and deduplicated; never fails the merge.
+    if (proposal.linkKind === 'revision' && proposal.predecessorId !== null) {
+      const original = await this.deps.repo.findProposal(proposal.predecessorId);
+      if (original) await this.checks.recordRevisionMerged(artifact, original, proposal, now);
+    }
     await recordAudit(this.deps.repo, {
       ts: now,
       actorType: actor.via === 'agent' ? 'agent' : 'human',
@@ -617,7 +733,7 @@ export class ProposalService {
 
     const fresh = (await this.deps.repo.findProposal(proposal.id)) ?? proposal;
     return {
-      proposal: await this.view(fresh, result.version),
+      proposal: await this.view(fresh, result.version, { successors: await this.successorsOf(fresh) }),
       slug,
       version: result.version,
       change_note: changeNote,
@@ -680,6 +796,225 @@ export class ProposalService {
     return { proposal: await this.view(fresh, artifact.currentVersion) };
   }
 
+  /**
+   * Sandbox preview of one side of a proposal — the exact base version (`base`) or the exact
+   * staged payload (`staged`) — for a signed-in reviewer. Never grants sandbox capabilities or
+   * BYOK whatever the base version declares, never reads the live content in place of a pruned
+   * base version, and returns only a descriptor: the document itself is served behind a
+   * short-lived token bound to this proposal, side, base version and payload hash.
+   */
+  async renderDoc(actor: Actor, slug: string, proposalId: string, side: string): Promise<ProposalRenderDoc> {
+    if (actor.via !== 'web' || !actor.userId) throw accessDenied();
+    if (!isProposalRenderSide(side)) throw invalidRequest('side must be "base" or "staged".');
+    const policy = await this.deps.policy.get();
+    const access = await resolveAccess(this.deps.repo, actor, slug, { policy });
+    assertCan(access, 'read_history', policy);
+    const proposal = await this.loadVisibleProposal(actor, access, proposalId);
+    const base = (await this.deps.repo.findVersion(access.artifact.id, proposal.baseVersion)) ?? null;
+    const doc = buildProposalRenderDocument({
+      config: this.deps.config,
+      policy,
+      artifact: access.artifact,
+      proposal,
+      side,
+      base,
+      // Uploaded images become signed, cookie-less URLs; only this artifact's own clean assets.
+      assetIds: await cleanAssetIds(this.deps.repo, access.artifact.id),
+    });
+    return { ...doc, slug: access.artifact.slug, title: proposal.title };
+  }
+
+  /** Sanitized startup findings recorded on one proposal (never on a published version). */
+  async listChecks(actor: Actor, slug: string, proposalId: string): Promise<ProposalChecksView> {
+    if (actor.via !== 'web' || !actor.userId) throw accessDenied();
+    const policy = await this.deps.policy.get();
+    const access = await resolveAccess(this.deps.repo, actor, slug, { policy });
+    assertCan(access, 'read_history', policy);
+    const proposal = await this.loadVisibleProposal(actor, access, proposalId);
+    const base = (await this.deps.repo.findVersion(access.artifact.id, proposal.baseVersion)) ?? null;
+    return this.checks.list(access.artifact, proposal, base);
+  }
+
+  /**
+   * Record one desktop + mobile startup run against the exact staged payload of an open
+   * proposal. Web sessions only, and only the proposal's author or a reviewer (editor+) — the
+   * same people who may act on what the findings say. Findings never gate merge or sharing.
+   */
+  async submitCheck(actor: Actor, slug: string, proposalId: string, input: ProposalCheckSubmitInput): Promise<ProposalCheckRunView> {
+    if (actor.via !== 'web' || !actor.userId) throw accessDenied();
+    const policy = await this.deps.policy.get();
+    const access = await resolveAccess(this.deps.repo, actor, slug, { policy });
+    assertCan(access, 'read_history', policy);
+    const proposal = await this.loadVisibleProposal(actor, access, proposalId);
+    if (proposal.authorId !== actor.userId && !canPerform(access.role, 'review_proposal')) {
+      throw accessDenied();
+    }
+    if (proposal.status !== 'open') {
+      throw new ServiceError(
+        409,
+        'proposal_not_open',
+        `This proposal is already ${proposal.status}; startup checks can only be recorded while it is open.`,
+        { status: proposal.status },
+      );
+    }
+    const base = (await this.deps.repo.findVersion(access.artifact.id, proposal.baseVersion)) ?? null;
+    const type = base?.type ?? access.artifact.type;
+    if (!isCheckableType(type)) {
+      throw unprocessable(
+        'check_type_unsupported',
+        `Browser checks run on HTML and React artifacts; this proposal changes ${type}.`,
+        { type },
+      );
+    }
+    return this.checks.record(actor, access.artifact, proposal, input);
+  }
+
+  /**
+   * Reapply the original hunks of a stale or superseded patch proposal onto the current
+   * version as a new, open proposal linked to the untouched original. Every hunk must match
+   * exactly once; a failing hunk is reported by index and nothing is written. The live
+   * version is compared atomically with `expected_current_version`, so a reapply racing a
+   * publish can never land a proposal that is already stale. Never force-merges.
+   */
+  async reapply(actor: Actor, slug: string, proposalId: string, input: ReapplyProposalInput): Promise<ReapplyResult> {
+    const policy = await this.deps.policy.get();
+    const access = await resolveAccess(this.deps.repo, actor, slug, { policy });
+    if (access.anonymous || !actor.userId) throw accessDenied();
+    assertCan(access, 'propose', policy);
+    const artifact = access.artifact;
+    if (artifact.public) {
+      throw invalidRequest('Comments and proposals are disabled while an artifact has a public link.');
+    }
+    const source = await this.loadVisibleProposal(actor, access, proposalId);
+    const eligibility = reapplyEligibility(source, artifact.currentVersion);
+    if (eligibility.reason === 'no_patches') {
+      throw unprocessable(
+        'reapply_unsupported',
+        `"${source.title}" was staged from content rather than search-and-replace hunks, so there is nothing to apply again.`,
+        { proposal_id: source.id },
+      );
+    }
+    if (eligibility.reason === 'merged' || eligibility.reason === 'rejected') {
+      throw new ServiceError(
+        409,
+        'reapply_ineligible',
+        `This proposal is already ${source.status}; only a stale or superseded proposal can be reapplied.`,
+        { status: source.status },
+      );
+    }
+    const expected = input.expected_current_version;
+    // The version the caller saw comes first: if it moved, the rebase diff is the useful answer.
+    if (expected !== artifact.currentVersion) throw await this.versionMoved(artifact, expected);
+    if (eligibility.reason === 'not_stale') {
+      throw new ServiceError(
+        409,
+        'reapply_not_stale',
+        `This proposal is open against the current version ${artifact.currentVersion}, so it can be merged as it is; there is nothing to reapply.`,
+        { current_version: artifact.currentVersion },
+      );
+    }
+
+    const current = await loadVersion(this.deps.repo, artifact, expected, policy);
+    const hunks = source.patches ?? [];
+    const target = current.files
+      ? ({ kind: 'bundle', files: current.files } as const)
+      : ({ kind: 'single', content: current.content ?? '' } as const);
+    const patched = applyPatches(target, hunks);
+    if (!patched.ok) {
+      throw unprocessable(
+        'patch_failed',
+        `Hunk ${patched.index} of "${source.title}" no longer matches version ${expected}; the proposal was not reapplied. ${patched.message}`,
+        {
+          proposal_id: source.id,
+          current_version: expected,
+          index: patched.index,
+          reason: patched.reason,
+          ...(patched.file ? { file: patched.file } : {}),
+          ...(patched.candidates ? { candidates: patched.candidates } : {}),
+          ...(patched.match_lines ? { match_lines: patched.match_lines } : {}),
+        },
+      );
+    }
+    // Same publish-time validation and secret scan as any other proposal.
+    const prepared = await this.deps.artifacts.prepareAndScan(actor, artifact, artifact.type, current.language, {
+      content: patched.target.kind === 'single' ? patched.target.content : null,
+      files: patched.target.kind === 'bundle' ? patched.target.files : null,
+      capabilities: current.capabilities,
+    });
+
+    const now = Date.now();
+    const proposal: EditProposal = {
+      id: uuid(),
+      artifactId: artifact.id,
+      baseVersion: expected,
+      title: reappliedTitle(source.title, expected),
+      summary: source.summary,
+      content: prepared.content,
+      files: prepared.files,
+      compiledJs: prepared.compiledJs,
+      contentSha256: prepared.contentSha256,
+      byteSize: prepared.byteSize,
+      status: 'open',
+      authorId: actor.userId,
+      authorVia: actor.via === 'agent' ? 'agent' : 'web',
+      createdAt: now,
+      resolvedBy: null,
+      resolvedAt: null,
+      rejectionReason: null,
+      mergedVersion: null,
+      // The same hunks, so this proposal can itself be reapplied if the artifact moves on again.
+      patches: hunks,
+      predecessorId: source.id,
+      linkKind: 'reapply',
+    };
+    const outcome = await this.deps.repo.insertReapplication(proposal, expected);
+    if (outcome.outcome === 'artifact_gone') throw accessDenied();
+    if (outcome.outcome === 'version_moved') throw await this.versionMoved(artifact, expected);
+    if (outcome.outcome === 'ineligible') {
+      throw new ServiceError(
+        409,
+        'reapply_ineligible',
+        'This proposal was resolved or reapplied by someone else first; reload it and try again.',
+      );
+    }
+    this.deps.broker.publish(artifact.id, {
+      type: 'proposal_created',
+      proposal_id: proposal.id,
+      base_version: expected,
+      updated_at: now,
+    });
+    await recordAudit(this.deps.repo, {
+      ts: now,
+      actorType: actor.via === 'agent' ? 'agent' : 'human',
+      actorId: actor.userId,
+      action: 'proposal.reapplied',
+      artifactId: artifact.id,
+      ip: actor.ip,
+      userAgent: actor.userAgent,
+      sessionId: actor.sessionId,
+      // Metadata only: neither the hunks nor the payload enter the audit chain.
+      details: {
+        slug,
+        proposal_id: proposal.id,
+        reapplied_from: source.id,
+        source_status: source.status,
+        base_version: expected,
+        hunks: hunks.length,
+        client: actor.clientName,
+      },
+    });
+    // Measurement: a superseded original counts once as recovered, whatever happens to the
+    // new proposal afterwards. Stale-but-open originals are not part of that number.
+    await this.checks.recordReapplied(artifact, source, proposal, now);
+    return {
+      proposal: await this.view(proposal, expected, { successors: [] }),
+      slug,
+      reapplied_from: source.id,
+      version: expected,
+      applied_hunks: patched.applied_hunks,
+    };
+  }
+
   /** Owner switch: force every agent edit through a proposal (M24). */
   async setLock(actor: Actor, slug: string, locked: boolean): Promise<{ agent_proposal_lock: boolean }> {
     if (actor.via !== 'web') {
@@ -713,9 +1048,50 @@ export class ProposalService {
     return this.deps.repo.countProposals(access.artifact.id, { statuses: ['open'] });
   }
 
+  /** A proposal of this artifact that the caller may read in full: its author, or anyone with `contributor` or above. */
+  private async loadVisibleProposal(actor: Actor, access: Access, proposalId: string): Promise<EditProposal> {
+    const proposal = await this.loadProposal(access.artifact, proposalId);
+    if (proposal.authorId !== actor.userId && !hasRole(access.role, 'contributor')) throw accessDenied();
+    return proposal;
+  }
+
+  /** Proposals that explicitly revise or reapply `proposal`, oldest first. */
+  private async successorsOf(proposal: EditProposal): Promise<ProposalLinkView[]> {
+    const successors = await this.deps.repo.listProposalSuccessors(proposal.id);
+    return successors.map((row) => ({
+      id: row.id,
+      link_kind: row.linkKind,
+      status: row.status,
+      base_version: row.baseVersion,
+    }));
+  }
+
+  /**
+   * 409 naming the version that won and carrying the unified diff from the caller's version
+   * to it (AI-7), so the caller can rebase in one step. `basedOn` is never the live version
+   * when this is called, so the diff always describes a real change.
+   */
+  private async versionMoved(artifact: Artifact, basedOn: number): Promise<ServiceError> {
+    const fresh = (await this.deps.repo.findArtifactById(artifact.id)) ?? artifact;
+    const base = await this.deps.repo.findVersion(artifact.id, basedOn);
+    const current = await this.deps.repo.findVersion(artifact.id, fresh.currentVersion);
+    const diff = base && current ? this.deps.artifacts.buildDiff(base, current).unified : '';
+    return versionConflict(fresh.currentVersion, basedOn, diff);
+  }
+
   private async loadProposal(artifact: Artifact, proposalId: string): Promise<EditProposal> {
     const proposal = await this.deps.repo.findProposal(proposalId);
     if (!proposal || proposal.artifactId !== artifact.id) throw notFound('Proposal not found.');
     return proposal;
   }
+}
+
+/** `<title> (reapplied to vN)`, cut by code points so the result never exceeds the 200-character title limit. */
+function reappliedTitle(title: string, version: number): string {
+  const suffix = ` (reapplied to v${version})`;
+  if (title.length + suffix.length <= 200) return `${title}${suffix}`;
+  const ellipsis = '\u2026';
+  const keep = 200 - suffix.length - ellipsis.length;
+  const points = Array.from(title);
+  return `${points.slice(0, keep).join('')}${ellipsis}${suffix}`;
 }

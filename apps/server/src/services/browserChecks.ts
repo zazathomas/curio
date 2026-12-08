@@ -50,6 +50,18 @@ export const CHECK_METRICS = {
   correctedAfterShare: 'checks_corrected_after_share',
 } as const;
 
+/** `# HELP` text published on `/metrics` for each counter above (one sentence per counter). */
+export const CHECK_METRIC_HELP: Record<(typeof CHECK_METRICS)[keyof typeof CHECK_METRICS], string> = {
+  [CHECK_METRICS.failedVersions]:
+    'Distinct artifact versions whose latest browser check failed and that were since resolved, by a newer passing version or by an effective share.',
+  [CHECK_METRICS.correctedBeforeShare]:
+    'Failed versions resolved by a newer passing version before any effective share.',
+  [CHECK_METRICS.uncorrectedAtShare]:
+    'Failed versions that were still failing at the moment the artifact was first effectively shared.',
+  [CHECK_METRICS.correctedAfterShare]:
+    'Subset of checks_uncorrected_at_share failures that later received a newer passing version.',
+};
+
 export interface BrowserCheckErrorView {
   category: string;
   line: number | null;
@@ -89,17 +101,25 @@ export interface BrowserCheckServiceDeps {
   policy: PolicyService;
   config: Pick<AppConfig, 'ARTIFACT_CHECKS_ENABLED'>;
   /** In-process counters; incremented only when the database reports a new resolution. */
-  metrics: { increment(name: string, by?: number): void };
+  metrics: MetricsRegistry;
   logger: Logger;
 }
 
+/** The slice of the metrics registry a measurement service needs. */
+export interface MetricsRegistry {
+  increment(name: string, by?: number): void;
+  /** Publish `# HELP` text for a counter on `/metrics`. */
+  describe(name: string, help: string): void;
+}
+
 /** Shape shared by the parsed input and the stored row; the category is widened to `string` for storage. */
-interface ViewportResultLike {
+export interface ViewportResultLike {
   outcome: BrowserCheckOutcome;
   error?: { category: string; line?: number | null | undefined; column?: number | null | undefined } | null | undefined;
 }
 
-function viewportView(result: ViewportResultLike): BrowserCheckViewportView {
+/** Sanitized viewport finding: an outcome plus, at most, a category and two positions (AC-8). */
+export function viewportView(result: ViewportResultLike): BrowserCheckViewportView {
   const { outcome, error } = result;
   return {
     outcome,
@@ -108,10 +128,30 @@ function viewportView(result: ViewportResultLike): BrowserCheckViewportView {
 }
 
 /** `error` if any viewport errored, `pass` when both passed, otherwise `inconclusive`. */
-function statusOf(desktop: ViewportResultLike, mobile: ViewportResultLike): BrowserCheckStatus {
+export function statusOf(desktop: ViewportResultLike, mobile: ViewportResultLike): BrowserCheckStatus {
   if (desktop.outcome === 'error' || mobile.outcome === 'error') return 'error';
   if (desktop.outcome === 'pass' && mobile.outcome === 'pass') return 'pass';
   return 'inconclusive';
+}
+
+/** True for the MIME types that can start in a sandboxed browser (HTML and React). */
+export function isCheckableType(type: string): boolean {
+  return (SANDBOXED_MIME_TYPES as readonly string[]).includes(type);
+}
+
+/** Latest run per key (re-runs replace earlier findings for that exact key). */
+export function latestRunByKey<K extends string | number, T>(
+  runs: readonly T[],
+  keyOf: (run: T) => K,
+  atOf: (run: T) => number,
+): Map<K, T> {
+  const latest = new Map<K, T>();
+  for (const run of runs) {
+    const key = keyOf(run);
+    const current = latest.get(key);
+    if (!current || atOf(run) >= atOf(current)) latest.set(key, run);
+  }
+  return latest;
 }
 
 function runView(run: ArtifactCheckRun): BrowserCheckRunView {
@@ -128,23 +168,20 @@ function runView(run: ArtifactCheckRun): BrowserCheckRunView {
 
 /** Latest run per version (re-runs replace earlier findings for that exact version). */
 function latestRunByVersion(runs: ArtifactCheckRun[]): Map<number, ArtifactCheckRun> {
-  const latest = new Map<number, ArtifactCheckRun>();
-  for (const run of runs) {
-    const current = latest.get(run.version);
-    if (!current || run.recordedAt >= current.recordedAt) latest.set(run.version, run);
-  }
-  return latest;
+  return latestRunByKey(runs, (run) => run.version, (run) => run.recordedAt);
 }
 
 export class BrowserCheckService {
-  constructor(private readonly deps: BrowserCheckServiceDeps) {}
+  constructor(private readonly deps: BrowserCheckServiceDeps) {
+    for (const [name, help] of Object.entries(CHECK_METRIC_HELP)) this.deps.metrics.describe(name, help);
+  }
 
   get enabled(): boolean {
     return this.deps.config.ARTIFACT_CHECKS_ENABLED;
   }
 
   private isCheckable(type: string): boolean {
-    return (SANDBOXED_MIME_TYPES as readonly string[]).includes(type);
+    return isCheckableType(type);
   }
 
   /**

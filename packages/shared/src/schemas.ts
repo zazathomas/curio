@@ -1195,6 +1195,12 @@ export const createProposalSchema = z
     files: filesSchema.optional(),
     patches: z.array(proposalPatchSchema).min(1).max(200).optional(),
     change_note: z.string().trim().max(500).optional(),
+    /**
+     * The proposal this one explicitly replaces with changed content (0037 lineage). The
+     * predecessor must live on the same artifact and be visible to the caller; it is never
+     * modified or resolved by the revision.
+     */
+    revises_proposal_id: z.string().trim().min(1).max(64).optional(),
   })
   .strict()
   .superRefine((value, ctx) => {
@@ -1232,6 +1238,49 @@ export const proposalLockSchema = z.object({ agent_proposal_lock: z.boolean() })
 export const proposalListQuerySchema = z.object({
   status: z.union([proposalStatusSchema, z.literal('all')]).default('open'),
 });
+
+/**
+ * `POST /api/v1/artifacts/:slug/proposals/:id/reapply` and `curio_proposal_reapply`: the
+ * original hunks of a stale or superseded patch proposal are applied again, each exactly
+ * once, onto the version the caller saw. A different live version answers `409
+ * version_conflict`; nothing is ever force-merged and the original is left untouched.
+ */
+export const reapplyProposalSchema = z
+  .object({
+    /** The artifact's live `current_version` as the caller last read it. */
+    expected_current_version: z.number().int().positive(),
+  })
+  .strict();
+export type ReapplyProposalInput = z.infer<typeof reapplyProposalSchema>;
+
+/** Why a proposal's original hunks cannot be reapplied; null when they can. */
+export const proposalReapplyBlockReasonSchema = z.enum([
+  /** Staged from `content`/`files` (or predates migration 0037): no hunks to apply again. */
+  'no_patches',
+  /** Still open against the current version: it can be merged as is, nothing to reapply. */
+  'not_stale',
+  'merged',
+  'rejected',
+]);
+export type ProposalReapplyBlockReason = z.infer<typeof proposalReapplyBlockReasonSchema>;
+
+/** Sides of a proposal preview: the exact base version or the exact staged payload. */
+export const proposalRenderSideSchema = z.enum(['base', 'staged']);
+export type ProposalRenderSideName = z.infer<typeof proposalRenderSideSchema>;
+
+/**
+ * `POST /api/v1/artifacts/:slug/proposals/:id/checks` body (web reviewer session only). The
+ * digest binds the findings to the exact staged payload the reviewer's browser rendered (the
+ * `content_sha256` of the render-doc descriptor), so a run can never be filed against output
+ * that differs from what is stored.
+ */
+export const proposalCheckSubmitSchema = browserCheckSubmitSchema
+  .omit({ version: true })
+  .extend({
+    content_sha256: z.string().regex(/^[0-9a-f]{64}$/, 'content_sha256 must be a lowercase hex SHA-256 digest.'),
+  })
+  .strict();
+export type ProposalCheckSubmitInput = z.infer<typeof proposalCheckSubmitSchema>;
 
 /* ------------------------------------------------------------------ */
 /* Phase 4: reactions, mentions & activity (M25).                      */
