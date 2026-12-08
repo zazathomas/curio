@@ -4,9 +4,13 @@
  * `review-targets.test.ts`: a dismissal changes the list only after the server accepted it and
  * is offered for mentions only, every visit reloads, each row links to the server-authored
  * exact destination, and the confirmation decision (code, approve/deny) stays on `/confirm/:id`.
+ *
+ * The Inbox is also the single confirmation queue (WEB-9): the standalone `/confirmations` list
+ * is retired, its URL redirects here with history replacement, and the live pending-confirmation
+ * count moved onto the Inbox navigation link.
  */
 
-import { readFileSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { ApiError, api, type InboxItem, type InboxPage } from '../src/lib/api';
@@ -221,14 +225,85 @@ describe('inbox route and navigation', () => {
     expect(app).toContain('<Route path="/inbox" element={<ReviewInboxPage me={me} />} />');
   });
 
-  it('lists Inbox in the primary navigation, which is shown to signed-in users only', () => {
+  it('redirects the retired /confirmations list to the inbox with history replacement', () => {
+    const app = read('src/App.tsx');
+    expect(app).toContain('<Route path="/confirmations" element={<Navigate to="/inbox" replace />} />');
+    // The duplicate list is gone entirely: no lazy chunk and no page module.
+    expect(app).not.toContain('ConfirmationsPage');
+    expect(existsSync(`${webRoot}src/pages/ConfirmationsPage.tsx`)).toBe(false);
+  });
+
+  it('leaves the /confirm/:id decision route in place', () => {
+    const app = read('src/App.tsx');
+    expect(app).toContain('<Route path="/confirm/:id" element={<ConfirmActionPage me={me} />} />');
+  });
+
+  it('lists Inbox as the only queue in the primary navigation, which is shown to signed-in users only', () => {
     const layout = read('src/components/Layout.tsx');
     expect(layout).toContain("{ to: '/inbox', label: 'Inbox' },");
+    // No second queue: neither the desktop rail nor the mobile drawer offers Confirmations.
+    expect(layout).not.toContain("to: '/confirmations'");
+    expect(layout).not.toContain("label: 'Confirmations'");
     // The nav model feeds both the desktop rail and the mobile drawer through one list.
     expect(layout).toContain('const navItems = useNavItems(Boolean(me?.is_operator));');
     expect(layout).toContain('const showPrimaryNav = me !== null;');
     expect(layout.match(/navItems\.map\(\(item, index\)/g)?.length).toBe(2);
     expect(layout).toContain('navItems={navItems}');
+  });
+
+  it('moves the pending-confirmation count onto the Inbox link in both the rail and the drawer', () => {
+    const layout = read('src/components/Layout.tsx');
+    expect(layout.match(/pendingCount=\{item\.to === '\/inbox' \? pendingCount : 0\}/g)?.length).toBe(2);
+    expect(layout).not.toMatch(/pendingCount=\{item\.to === '(?!\/inbox)/);
+    // The count is of live confirmations only, never of mentions or proposals.
+    const refresh = handlerBody(layout, 'const refreshConfirmations = useCallback(async');
+    expect(refresh).toContain('const result = await api.confirmations();');
+    expect(refresh).toContain('result.confirmations.filter((item) => item.resolved_at === null).length');
+    // Refreshed on route change, window focus, and a 30s poll, so the count is live.
+    expect(layout).toMatch(/\}, \[refreshConfirmations, location\.pathname\]\);/);
+    expect(layout).toContain('window.setInterval(() => void refreshConfirmations(), 30_000);');
+  });
+
+  it('explains what the count means to assistive technology and to sighted users', () => {
+    const layout = read('src/components/Layout.tsx');
+    expect(layout).toContain(
+      "const pendingText = `${pendingCount} confirmation${pendingCount === 1 ? '' : 's'} waiting for your review`;",
+    );
+    // The link's accessible name carries the count and what it counts, in both rail states (the
+    // collapsed label is screen-reader-only as a whole, so the same span serves it).
+    expect(layout).toMatch(/\{label\}\s*\{showPending \? <span className="sr-only"> \(\{pendingText\}\)<\/span> : null\}/);
+    // The visible badge keeps its bare number under the preserved test id, is hidden from assistive
+    // technology (the name already says it), and repeats the sentence as a tooltip.
+    expect(layout).toMatch(
+      /<span\s+aria-hidden="true"\s+className="grid min-w-5 place-items-center bg-\[var\(--color-warning\)\][^"]*"\s+data-testid=\{showTestId \? 'confirmations-badge' : undefined\}\s+title=\{pendingText\}\s*>\s*\{pendingCount\}\s*<\/span>/,
+    );
+    // The collapsed rail keeps its corner dot, also purely visual.
+    expect(layout).toMatch(
+      /<span\s+aria-hidden="true"\s+className="absolute right-1 top-1 h-2 w-2 bg-\[var\(--color-warning\)\]"\s+data-testid=\{showTestId \? 'confirmations-badge' : undefined\}\s*\/>/,
+    );
+    // The old, unexplained "(N pending)" suffix is gone.
+    expect(layout).not.toContain('pending)`');
+  });
+
+  it('offers Inbox instead of Confirmations in the command palette', () => {
+    const palette = read('src/components/CommandPalette.tsx');
+    expect(palette).toContain(
+      "{ to: '/inbox', label: 'Go to Inbox', keywords: 'mentions proposals confirmations pending approvals review hl2' },",
+    );
+    // "confirmations" and "confirm" still find the queue, but nothing navigates to the retired URL.
+    expect(palette).not.toContain("to: '/confirmations'");
+    expect(palette).not.toContain('Go to Confirmations');
+  });
+
+  it('points the share dialog\u2019s pending-confirmation notices at the Inbox', () => {
+    const share = read('src/components/ShareDialog.tsx');
+    expect(share).toContain(
+      "setNotice('This share needs your confirmation. Review it in your Inbox to approve it.');",
+    );
+    expect(share).toContain(
+      "setNotice('Enabling the public link needs your confirmation. Review it in your Inbox.');",
+    );
+    expect(share).not.toMatch(/Confirmations/);
   });
 });
 

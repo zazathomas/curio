@@ -143,7 +143,7 @@ export function ShareDialog({ slug, onClose }: ShareDialogProps) {
       const first = result.results?.[0];
       const status = first?.status ?? 'invited';
       if (status === 'pending_confirmation') {
-        setNotice('This share needs your confirmation. Check Confirmations to approve it.');
+        setNotice('This share needs your confirmation. Review it in your Inbox to approve it.');
       } else if (status === 'blocked') {
         setNotice('The invitee’s email domain is not allowed by operator policy.');
       } else {
@@ -232,7 +232,7 @@ export function ShareDialog({ slug, onClose }: ShareDialogProps) {
       const result = (await api.setPublic(slug, value)) as { public?: boolean; pending_confirmation?: boolean };
       if (result.pending_confirmation) {
         setPublicLink(previous);
-        setNotice('Enabling the public link needs your confirmation. Review it in Confirmations.');
+        setNotice('Enabling the public link needs your confirmation. Review it in your Inbox.');
       }
     } catch (err) {
       setPublicLink(previous);

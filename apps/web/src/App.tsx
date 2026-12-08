@@ -21,9 +21,6 @@ const AdminPage = lazy(() => import('./pages/AdminPage').then((m) => ({ default:
 const ConfirmActionPage = lazy(() =>
   import('./pages/ConfirmActionPage').then((m) => ({ default: m.ConfirmActionPage })),
 );
-const ConfirmationsPage = lazy(() =>
-  import('./pages/ConfirmationsPage').then((m) => ({ default: m.ConfirmationsPage })),
-);
 const ReviewInboxPage = lazy(() =>
   import('./pages/ReviewInboxPage').then((m) => ({ default: m.ReviewInboxPage })),
 );
@@ -147,7 +144,10 @@ export function App() {
                     <Route path="/admin" element={<AdminPage me={me} />} />
                     <Route path="/inbox" element={<ReviewInboxPage me={me} />} />
                     <Route path="/confirm/:id" element={<ConfirmActionPage me={me} />} />
-                    <Route path="/confirmations" element={<ConfirmationsPage me={me} />} />
+                    {/* The standalone confirmations list is retired: the Inbox lists the same rows. An
+                        old bookmark lands there with history replacement, so Back never returns to a
+                        page that no longer exists. */}
+                    <Route path="/confirmations" element={<Navigate to="/inbox" replace />} />
                     <Route path="/auth/signin" element={<SignInPage me={me} onSignedIn={refresh} />} />
                     <Route path="/auth/verify" element={<SignInPage me={me} onSignedIn={refresh} />} />
                     <Route path="*" element={<ErrorPage status={404} authenticated={Boolean(me?.authenticated)} />} />

@@ -183,10 +183,19 @@ describe('OpenCode shell', () => {
     expect(layout).not.toMatch(/rounded|border-radius/);
   });
 
-  it('renders the confirmation count as a sharp square badge with the preserved test id', () => {
+  it('renders the confirmation count on the Inbox link as a sharp square badge with the preserved test id', () => {
+    // The Inbox is the single queue, so the badge is bound to its link (never to a retired
+    // Confirmations item) in both the desktop rail and the mobile drawer.
+    expect(layout).toMatch(/pendingCount=\{item\.to === '\/inbox' \? pendingCount : 0\}/g);
+    expect(layout.match(/pendingCount=\{item\.to === '\/inbox' \? pendingCount : 0\}/g)?.length).toBe(2);
+    expect(layout).not.toContain("to: '/confirmations'");
     expect(layout).toMatch(/data-testid=\{showTestId \? 'confirmations-badge' : undefined\}/);
     // No pill radius on the badge (geometry is enforced globally, but keep the intent local).
     expect(layout).toMatch(/bg-\[var\(--color-warning\)\][^"`]*text-\[var\(--color-ink-inverted\)\]/);
+    // The bare number is visual only; the link's accessible name explains what it counts.
+    expect(layout).toMatch(
+      /aria-hidden="true"\s+className="grid min-w-5 place-items-center bg-\[var\(--color-warning\)\][^"]*"\s+data-testid=\{showTestId \? 'confirmations-badge' : undefined\}\s+title=\{pendingText\}/,
+    );
   });
 
   it('leaves rail link focus rings to the global outset rule (the list no longer scrolls)', () => {
@@ -238,9 +247,11 @@ describe('OpenCode shell', () => {
     expect(navToggle).toContain('onClick={toggleNavCollapsed}');
     expect(layout).toMatch(/ul id="primary-nav-list"/);
     // Collapsed links keep their accessible name (sr-only label) and a non-text pending indicator,
-    // and centre their index marker in the narrow strip.
+    // and centre their index marker in the narrow strip. The count stays in the name in both
+    // states, spelled out as what it counts (live confirmations), not a bare "(N pending)".
     expect(layout).toMatch(/collapsed \? 'sr-only' : ''/);
-    expect(layout).toMatch(/\(\$\{pendingCount\} pending\)/);
+    expect(layout).toMatch(/\{showPending \? <span className="sr-only"> \(\{pendingText\}\)<\/span> : null\}/);
+    expect(layout).not.toContain('pending)`');
     expect(layout).toMatch(/collapsed=\{navCollapsed\}/);
     expect(layout).toMatch(/collapsed \? 'justify-center px-0' : 'gap-2 pl-2\.5 pr-2'/);
     // The mobile drawer shares the link component but never collapses.

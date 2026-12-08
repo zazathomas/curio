@@ -6,7 +6,7 @@ import { parseCsv, serializeCsv } from '../src/lib/csv';
 import { EMPTY_STATE_ACTION_LABELS, emptyStateForScope, type Scope } from '../src/pages/GalleryPage';
 
 /**
- * Regression coverage for the UI bug-fix pass (17 fixes across Gallery, Admin, Confirmations,
+ * Regression coverage for the UI bug-fix pass (17 fixes across Gallery, Admin, Inbox,
  * Settings, Share, the Artifact editor, and the shared primitives).
  *
  * The pure helpers (`countCsvDataRows`, `emptyStateForScope`) are exercised directly. The
@@ -321,12 +321,11 @@ describe('operator audit chain verification', () => {
 });
 
 /* ------------------------------------------------------------------ */
-/* Confirmations                                                       */
+/* Confirm action and inbox                                           */
 /* ------------------------------------------------------------------ */
 
-describe('confirm-action and confirmations pages', () => {
+describe('confirm-action page and inbox', () => {
   const confirmAction = read('src/pages/ConfirmActionPage.tsx');
-  const confirmations = read('src/pages/ConfirmationsPage.tsx');
 
   it('wraps long JSON payload lines in the confirm-action card instead of clipping', () => {
     expect(confirmAction).toMatch(
@@ -439,14 +438,16 @@ describe('confirm-action and confirmations pages', () => {
     expect(confirmAction).not.toMatch(BARE_LOADING);
     expect(confirmAction).not.toContain('Loading confirmation…');
 
-    expect(confirmations).toContain("import { SkeletonRow } from '../components/Skeleton';");
-    // `loading` starts true so the empty state never flashes before the first fetch settles.
-    expect(confirmations).toContain('const [loading, setLoading] = useState(true);');
-    expect(confirmations).toMatch(
-      /\) : loading \? \([\s\S]{0,400}?data-testid="confirmations-skeleton"[\s\S]{0,200}?<SkeletonRow \/>/,
+    // The Inbox replaced the retired confirmations list (WEB-9): its skeleton covers the first
+    // load and the in-place fetch of the next page.
+    const inbox = read('src/pages/ReviewInboxPage.tsx');
+    expect(inbox).toContain("import { SkeletonRow } from '../components/Skeleton';");
+    expect(inbox).toContain('const [loading, setLoading] = useState(true);');
+    expect(inbox).toMatch(
+      /\) : loading \|\| surface === 'filling' \? \([\s\S]{0,400}?data-testid="inbox-skeleton"[\s\S]{0,200}?<SkeletonRow \/>/,
     );
-    expect(confirmations).toMatch(/aria-label="Loading confirmations…"\s+aria-busy="true"/);
-    expect(confirmations).not.toMatch(BARE_LOADING);
+    expect(inbox).toMatch(/aria-label=\{loading \? 'Loading inbox…' : 'Loading more…'\}\s+aria-busy="true"/);
+    expect(inbox).not.toMatch(BARE_LOADING);
   });
 
   it('uses the page skeleton as the route Suspense fallback', () => {

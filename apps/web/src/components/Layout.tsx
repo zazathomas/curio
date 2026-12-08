@@ -118,7 +118,6 @@ function useNavItems(isOperator: boolean): NavItem[] {
       { to: '/inbox', label: 'Inbox' },
       { to: '/settings', label: 'Settings' },
       ...(isOperator ? [{ to: '/admin', label: 'Operator' }] : []),
-      { to: '/confirmations', label: 'Confirmations' },
     ],
     [isOperator],
   );
@@ -177,8 +176,8 @@ const BANNER_TONE_CLASS: Record<Branding['banner_tone'], string> = {
  * primary nav docked as a sticky left rail on desktop, an accessible Radix hamburger
  * drawer below `lg`,
  * skip link, ARIA landmarks, F6 / Shift+F6 region cycling across
- * header → main → side rail, `aria-current="page"` nav, and a live
- * pending-confirmation badge.
+ * header → main → side rail, `aria-current="page"` nav, and the live
+ * pending-confirmation count on the Inbox link, the single review queue.
  */
 export function Layout({
   me,
@@ -269,8 +268,9 @@ export function Layout({
     setNavOpen(false);
   }, [location.pathname]);
 
-  /* Live pending confirmations badge (UI-UX U2): refresh on route change,
-     window focus, and a 30s poll. */
+  /* Live pending-confirmation count (UI-UX U2), rendered on the Inbox link: the single queue,
+     since the standalone Confirmations list was retired. It counts live HL-2 requests only (never
+     mentions or proposals) and refreshes on route change, window focus, and a 30s poll. */
   const [pendingCount, setPendingCount] = useState(0);
   const prevPendingCountRef = useRef(0);
   const refreshConfirmations = useCallback(async () => {
@@ -519,7 +519,7 @@ export function Layout({
                     label={item.label}
                     index={index + 1}
                     active={isNavActive(location.pathname, item.to)}
-                    pendingCount={item.to === '/confirmations' ? pendingCount : 0}
+                    pendingCount={item.to === '/inbox' ? pendingCount : 0}
                     collapsed={navCollapsed}
                     showTestId
                   />
@@ -650,6 +650,10 @@ function BrandMark({ name, logoUrl }: { name: string; logoUrl?: string | undefin
  * touch target. When `collapsed` (desktop rail), only the index marker stays visible: the
  * label becomes screen-reader-only and the pending badge shrinks to a corner dot, so the
  * accessible name and the live count survive the narrow strip.
+ *
+ * `pendingCount` is the number of live confirmations waiting on the viewer and is passed for the
+ * Inbox link only. The link's accessible name spells out what the number counts in both rail
+ * states; the visible badge keeps its bare number, with the same sentence as a tooltip.
  */
 function IndexNavLink({
   to,
@@ -671,6 +675,9 @@ function IndexNavLink({
   collapsed?: boolean;
 }) {
   const showPending = Boolean(pendingCount && pendingCount > 0);
+  // The badge is hidden from assistive technology because the name below already carries the
+  // count; announcing both would read the number twice.
+  const pendingText = `${pendingCount} confirmation${pendingCount === 1 ? '' : 's'} waiting for your review`;
   return (
     <Link
       to={to}
@@ -690,7 +697,7 @@ function IndexNavLink({
       </span>
       <span className={`min-w-0 flex-1 truncate text-[var(--font-sans)] ${collapsed ? 'sr-only' : ''}`}>
         {label}
-        {collapsed && showPending ? ` (${pendingCount} pending)` : ''}
+        {showPending ? <span className="sr-only"> ({pendingText})</span> : null}
       </span>
       {showPending ? (
         collapsed ? (
@@ -701,8 +708,10 @@ function IndexNavLink({
           />
         ) : (
           <span
+            aria-hidden="true"
             className="grid min-w-5 place-items-center bg-[var(--color-warning)] px-1.5 py-0.5 font-mono text-xs font-medium text-[var(--color-ink-inverted)]"
             data-testid={showTestId ? 'confirmations-badge' : undefined}
+            title={pendingText}
           >
             {pendingCount}
           </span>
@@ -776,7 +785,7 @@ function MobileNavDrawer({
                 label={item.label}
                 index={index + 1}
                 active={isNavActive(pathname, item.to)}
-                pendingCount={item.to === '/confirmations' ? pendingCount : 0}
+                pendingCount={item.to === '/inbox' ? pendingCount : 0}
                 onNavigate={() => onOpenChange(false)}
               />
             ))}
