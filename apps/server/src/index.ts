@@ -57,6 +57,7 @@ import { RetentionService } from './services/retention.js';
 import { AgentRegistry } from './services/agentRegistry.js';
 import { AgentInboxService } from './services/agentInbox.js';
 import { ReviewInboxService } from './services/reviewInbox.js';
+import { BrowserCheckService } from './services/browserChecks.js';
 import { createAssetStore } from './services/assetStore.js';
 import { scimRoutes } from './routes/scim.js';
 import { loadIdentityPlugin } from './auth/plugins/loader.js';
@@ -92,6 +93,8 @@ export interface AppDeps {
   refresh: RefreshService;
   retention: RetentionService;
   agents: AgentRegistry;
+  /** Version-specific browser checks (desktop + mobile findings). */
+  checks: BrowserCheckService;
   broker: Broker;
   limiter: RateLimiter;
   logger: Logger;
@@ -272,6 +275,9 @@ export async function createApp(options: CreateAppOptions): Promise<CurioApp> {
     baseUrl: config.baseUrl,
     config,
   });
+  // Version-specific browser checks: measurement only, wired into every effective share.
+  const checks = new BrowserCheckService({ repo, policy, config, metrics, logger });
+  sharing.setEffectiveShareObserver((artifact) => checks.recordEffectiveShare(artifact));
   const comments = new CommentService({
     repo,
     policy,
@@ -391,6 +397,10 @@ export async function createApp(options: CreateAppOptions): Promise<CurioApp> {
     // approvable (approval re-checks expiry anyway; this keeps the operator view honest).
     void confirmations.expireStale().catch((error: unknown) => {
       logger.warn('pending_action_expiry_sweep_failed', { message: (error as Error).message });
+    });
+    // Browser-check runs are version-keyed; drop any whose version row is gone.
+    void checks.pruneOrphans().catch((error: unknown) => {
+      logger.warn('checks_prune_sweep_failed', { message: (error as Error).message });
     });
   }, config.JIT_GRANT_SWEEP_INTERVAL_MS);
   jitSweep.unref?.();
@@ -612,6 +622,7 @@ export async function createApp(options: CreateAppOptions): Promise<CurioApp> {
     refresh,
     retention,
     agents,
+    checks,
     broker,
     limiter,
     logger,
@@ -721,6 +732,7 @@ export async function createApp(options: CreateAppOptions): Promise<CurioApp> {
     agents,
     agentInbox,
     reviewInbox,
+    checks,
     broker,
     aiComplete,
     connectors,
@@ -748,6 +760,7 @@ export async function createApp(options: CreateAppOptions): Promise<CurioApp> {
     pendingEdits,
     exports,
     proposals,
+    checks,
     logger,
   }));
   app.route('/', eventsRoutes({ repo, policy, broker, readiness: deps.readiness }));

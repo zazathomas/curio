@@ -1753,7 +1753,11 @@ export class ArtifactService {
       const refreshIndex = candidates.findIndex((v) => v.changeNote?.startsWith('Data refresh') ?? false);
       const target = refreshIndex >= 0 ? candidates.splice(refreshIndex, 1)[0]! : candidates.shift()!;
       const deleted = await this.repo.deleteVersion(artifact.id, target.version);
-      if (deleted) remaining -= 1;
+      if (deleted) {
+        remaining -= 1;
+        // Browser-check findings are version-keyed: they go with the pruned version.
+        await this.repo.deleteCheckRunsForVersions(artifact.id, [target.version]);
+      }
     }
   }
 
@@ -1868,6 +1872,7 @@ export class ArtifactService {
         );
       }
       truncatedVersions = await this.repo.truncateOldestVersions(access.artifact.id, effectiveLimit);
+      await this.repo.deleteCheckRunsForVersions(access.artifact.id, truncatedVersions);
     }
     const now = Date.now();
     await this.repo.setArtifactMaxVersions(access.artifact.id, maxVersions, now);

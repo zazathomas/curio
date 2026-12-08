@@ -32,6 +32,8 @@ services:
       POLICY_SSO_DOMAINS: ${POLICY_SSO_DOMAINS:-}
       POLICY_INVITE_DELIVERY_OVERRIDE: ${POLICY_INVITE_DELIVERY_OVERRIDE:-false}
       POLICY_AGENT_SHARE_CONFIRMATION: ${POLICY_AGENT_SHARE_CONFIRMATION:-all}
+      # Version-specific desktop/mobile browser checks in the reviewer's browser.
+      ARTIFACT_CHECKS_ENABLED: ${ARTIFACT_CHECKS_ENABLED:-true}
       # Exports go through the no-network worker container below.
       EXPORT_WORKER_MODE: queue
       EXPORT_QUEUE_DIR: /data/export-queue

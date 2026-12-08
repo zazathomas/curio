@@ -496,3 +496,34 @@ export const agentRuns = pgTable(
     index('idx_agent_runs_artifact').on(table.artifactId),
   ],
 );
+
+/* -------- Version-specific browser checks (desktop + mobile findings) -------- */
+
+/** One reviewer-browser run for one exact version; `viewportsJson` holds enums and positions only. */
+export const artifactCheckRuns = pgTable(
+  'artifact_check_runs',
+  {
+    id: text('id').primaryKey(),
+    artifactId: text('artifact_id').notNull(),
+    version: integer('version').notNull(),
+    status: text('status').notNull(),
+    recordedAt: bigint('recorded_at', { mode: 'number' }).notNull(),
+    recordedBy: text('recorded_by').notNull(),
+    viewportsJson: text('viewports_json').notNull(),
+  },
+  (table) => [index('idx_artifact_check_runs_version').on(table.artifactId, table.version, table.recordedAt)],
+);
+
+/** Content-free correction-before-share measurement, one row per failed (artifact, version). */
+export const artifactCheckOutcomes = pgTable(
+  'artifact_check_outcomes',
+  {
+    artifactId: text('artifact_id').notNull(),
+    failedVersion: integer('failed_version').notNull(),
+    resolution: text('resolution').notNull(),
+    resolvedAt: bigint('resolved_at', { mode: 'number' }).notNull(),
+    passingVersion: integer('passing_version'),
+    correctedAfterShareAt: bigint('corrected_after_share_at', { mode: 'number' }),
+  },
+  (table) => [primaryKey({ columns: [table.artifactId, table.failedVersion] })],
+);
