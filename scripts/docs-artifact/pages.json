@@ -61,7 +61,16 @@
     "nav": "MCP tool reference",
     "title": "MCP tool & agent skill reference",
     "path": "packages/curio-mcp/SKILL.md",
-    "summary": "Look up MCP tools, credential scopes, formats, limits, and workflow examples."
+    "summary": "Choose a write, check the result, and hand back the exact published version."
+  },
+  {
+    "id": "skill-setup", "group": "Connect agents", "nav": "Skill: setup", "title": "Connect a host or use the CLI", "path": "packages/curio-mcp/references/setup.md", "summary": "Connect Curio only when the host has no working tools."
+  },
+  {
+    "id": "skill-authoring", "group": "Build", "nav": "Skill: authoring", "title": "Artifact types and authoring", "path": "packages/curio-mcp/references/authoring.md", "summary": "Choose a format, build offline, and work within instance limits."
+  },
+  {
+    "id": "skill-operations", "group": "Connect agents", "nav": "Skill: operations", "title": "Sharing, reviews, and exports", "path": "packages/curio-mcp/references/operations.md", "summary": "Use review handoffs, grants, exports, and storage tools."
   },
   {
     "id": "live-artifacts",

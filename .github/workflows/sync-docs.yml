@@ -11,6 +11,7 @@ on:
       - 'CONTRIBUTING.md'
       - 'SECURITY.md'
       - 'packages/curio-mcp/SKILL.md'
+      - 'packages/curio-mcp/references/**'
       - 'scripts/docs-artifact/**'
       - 'scripts/sync-docs-artifact.mjs'
       - '.github/workflows/sync-docs.yml'

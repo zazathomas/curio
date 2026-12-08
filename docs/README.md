@@ -13,7 +13,7 @@ Guides for using Curio, connecting coding agents, and running it for a team. The
 - **[ChatGPT & Claude Web (`web-connectors.md`)](./web-connectors.md)** — Add a custom MCP connection and install the Curio skill in either web app.
 - **[Always-On Agents (`always-on-agents.md`)](./always-on-agents.md)** — Keep named **pi**, **Claude Code**, **Codex**, **opencode**, or **ACP** daemons connected to Curio comments & edit requests with status reactions.
 - **[Multi-Agent Task Board Workflow (`multi-agent-workflow.md`)](./multi-agent-workflow.md)** — Chain pm → programmer → qa agents on one board with per-card lanes and hop budgets.
-- **[MCP tool & agent skill reference (`../packages/curio-mcp/SKILL.md`)](../packages/curio-mcp/SKILL.md)** — Tools, scopes, formats, limits, and the patch workflow.
+- **[MCP tool & agent skill reference (`../packages/curio-mcp/SKILL.md`)](../packages/curio-mcp/SKILL.md)** — How to publish or patch, interpret the result, and hand off a version for review.
 
 ## Build
 

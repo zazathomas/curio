@@ -23,7 +23,7 @@ Curio has been tested as a custom MCP connection in ChatGPT web. If ChatGPT can�
 ### Install the Curio skill
 
 1. Open [Curio’s `SKILL.md` on GitHub](https://github.com/zazathomas/curio/blob/main/skills/curio/SKILL.md), select **Raw**, and save it as `SKILL.md`.
-2. In [ChatGPT Plugins](https://chatgpt.com/plugins), open **Skills → Add → Upload from your computer**. Select the skill file. If your uploader asks for a package, use the `curio.zip` layout below. If you have **Create with editor** instead, create a skill named `curio` and copy the description and instructions from `SKILL.md` into the editor.
+2. In [ChatGPT Plugins](https://chatgpt.com/plugins), open **Skills → Add → Upload from your computer**. Select the skill file. A single file contains the core workflow; to include the optional references, upload the `curio.zip` layout below. If you have **Create with editor** instead, create a skill named `curio` and copy the description and instructions from `SKILL.md` into the editor.
 3. Wait for the upload scan and check that Curio appears under **Installed**. If the Skills tab or upload option is missing, see [Skills in ChatGPT](https://help.openai.com/en/articles/20001066-skills-in-chatgpt) or ask your workspace admin. OpenAI lists skills for eligible Business, Enterprise, Healthcare, and Edu workspaces; skill availability is separate from custom MCP access.
 
 ## Claude web
@@ -40,16 +40,17 @@ If OAuth discovery fails, Claude also supports a fixed bearer token. In Curio, c
 
 ### Install the Curio skill
 
-1. Make a ZIP containing a single `curio` folder with `SKILL.md` inside it. From a checkout, with a ZIP utility installed, run the following from the repo root. Or download the raw `SKILL.md`, put it in a folder named `curio`, and compress that folder.
+1. Zip the portable skill directory, including `references/`, so the chat can open supporting guides when needed. From the repo root:
 
    ```sh
-   (cd skills && zip ../curio.zip curio/SKILL.md)
+   (cd skills && zip -r ../curio.zip curio/SKILL.md curio/references)
    ```
 
    ```text
    curio.zip
    └── curio/
-       └── SKILL.md
+       ├── SKILL.md
+       └── references/
    ```
 
 2. Enable **Code execution and file creation** in [Claude’s capability settings](https://claude.ai/settings/capabilities) if needed. Workspace policy may control this setting and skill uploads.

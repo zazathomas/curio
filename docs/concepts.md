@@ -19,7 +19,7 @@ The vocabulary the rest of the documentation assumes: what an artifact is, how v
 
 An **artifact** is one self-contained piece of work with a stable URL (`/a/<slug>`) and a `curio://<slug>` resource URI. It keeps its source format, so a human can open it in the browser, edit it directly, and hand it back to any agent.
 
-Supported types: Markdown, Markdown slides (`---` separated), HTML (single file or bundle with `index.html`), React (`App.tsx`, transpiled server-side), Excalidraw, SVG, Mermaid, code with a `language`, CSV, JSON, plain text, and task boards (`application/vnd.curio.board+json`). Vendored libraries (React, Recharts, D3, Chart.js, Mermaid, KaTeX, Tailwind, and more) resolve offline through an import map; external CDN requests are blocked. See [What can you build with Curio?](use-cases.md) and the [MCP tool & agent skill reference](../packages/curio-mcp/SKILL.md#types-and-limits).
+Supported types: Markdown, Markdown slides (`---` separated), HTML (single file or bundle with `index.html`), React (`App.tsx`, transpiled server-side), Excalidraw, SVG, Mermaid, code with a `language`, CSV, JSON, plain text, and task boards (`application/vnd.curio.board+json`). Vendored libraries (React, Recharts, D3, Chart.js, Mermaid, KaTeX, Tailwind, and more) resolve offline through an import map; external CDN requests are blocked. See [What can you build with Curio?](use-cases.md) and the [artifact authoring reference](../packages/curio-mcp/references/authoring.md).
 
 ## Versions, Diffs & Retention
 

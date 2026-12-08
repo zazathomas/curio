@@ -1,3 +1,6 @@
+import { readdir, readFile } from 'node:fs/promises';
+import { AjvJsonSchemaValidator } from '@modelcontextprotocol/sdk/validation/ajv';
+import type { JsonSchemaType } from '@modelcontextprotocol/sdk/validation';
 import { afterEach, describe, expect, it } from 'vitest';
 import { createHarness, jsonRequest, type Harness } from './helpers.js';
 import { hashToken } from '../src/services/crypto.js';
@@ -181,6 +184,34 @@ describe('MCP server (AI-1..AI-8)', () => {
     const fullSession = await openSession(harness, full);
     const fullList = await rpc(harness, full, 'tools/list', {}, fullSession);
     expect(toolNames(fullList.body.result as Record<string, unknown>)).toHaveLength(22);
+  });
+
+  it('matches portable skill tool names and JSON argument examples to tools/list', async () => {
+    harness = await createHarness();
+    const owner = await signIn(harness, 'skill@example.com');
+    const token = await issueToken(harness, owner.userId, ['curio:read', 'curio:write', 'curio:share', 'curio:comment', 'curio:delete', 'curio:export', 'curio:storage_write']);
+    const session = await openSession(harness, token);
+    const list = await rpc(harness, token, 'tools/list', {}, session);
+    expect(list.status).toBe(200);
+    const tools = list.body.result?.tools as { name: string; inputSchema: JsonSchemaType }[];
+    const schemas = new Map(tools.map(tool => [tool.name, tool.inputSchema]));
+    const root = new URL('../../../packages/curio-mcp/', import.meta.url);
+    const refs = await readdir(new URL('references/', root));
+    const validator = new AjvJsonSchemaValidator();
+    const checked = new Set<string>();
+    for (const file of ['SKILL.md', ...refs.map(name => `references/${name}`)]) {
+      const doc = await readFile(new URL(file, root), 'utf8');
+      for (const [name] of doc.matchAll(/\bcurio_[a-z][a-z_]+\b/g)) expect(schemas.has(name), `${file}: ${name}`).toBe(true);
+      // Example convention: a tool-name label followed by a fenced JSON argument object.
+      for (const [, name, json] of doc.matchAll(/\*\*`(curio_\w+)` arguments:\*\*\s*```json\n([\s\S]*?)\n\s*```/g)) {
+        const schema = schemas.get(name!)!;
+        // A permissive server may ignore unknown keys; never teach them as advertised options.
+        const result = validator.getValidator({ ...schema, additionalProperties: false })(JSON.parse(json!));
+        expect(result.valid, `${file}: ${name}: ${result.errorMessage}`).toBe(true);
+        checked.add(name!);
+      }
+    }
+    for (const tool of ['curio_create', 'curio_patch', 'curio_get', 'curio_share', 'curio_comment_add', 'curio_export']) expect(checked.has(tool)).toBe(true);
   });
 
   it('runs the full create → patch → stale patch → diff → versions → get → resource lifecycle', async () => {

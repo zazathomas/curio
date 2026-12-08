@@ -5,7 +5,7 @@
 import { spawn } from 'node:child_process';
 import { createServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
-import { mkdtemp, readFile, rm, stat } from 'node:fs/promises';
+import { mkdtemp, readdir, readFile, rm, stat } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -244,5 +244,13 @@ describe('curio CLI subcommands', () => {
       readFile(new URL('../../../skills/curio/SKILL.md', import.meta.url), 'utf8'),
     ]);
     expect(repoSkill).toBe(pkgSkill);
+    const refs = new URL('../references/', import.meta.url);
+    const mirror = new URL('../../../skills/curio/references/', import.meta.url);
+    const names = (await readdir(refs)).sort();
+    expect((await readdir(mirror)).sort()).toEqual(names);
+    for (const name of names) {
+      expect(pkgSkill).toContain('(references/' + name + ')');
+      expect(await readFile(new URL(name, mirror))).toEqual(await readFile(new URL(name, refs)));
+    }
   });
 });
