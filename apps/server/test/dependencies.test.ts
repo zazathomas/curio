@@ -247,38 +247,78 @@ describe('declared source pins', () => {
     expect(badPath.status).toBe(400);
   });
 
-  it('bounds the list and names the configured limit', async () => {
+  it('enforces the cap atomically without revealing how many pins exist', async () => {
     harness = await createHarness();
     const owner = await signIn(harness, 'dep-limit-owner@example.com');
     const dependent = await createArtifact(harness, owner);
     const sources: { slug: string; id: string }[] = [];
-    for (let index = 0; index < MAX_DEPENDENCIES_PER_ARTIFACT; index += 1) {
+    for (let index = 0; index < MAX_DEPENDENCIES_PER_ARTIFACT - 1; index += 1) {
       sources.push(await createArtifact(harness, owner, { title: `Source ${index}` }));
     }
     for (const source of sources) {
       const res = await declare(harness, owner, dependent.slug, { source: source.slug });
       expect(res.status, JSON.stringify(res.body)).toBe(200);
     }
-    expect((await listPins(harness, owner, dependent.slug)).dependencies).toHaveLength(MAX_DEPENDENCIES_PER_ARTIFACT);
 
-    const overflow = await createArtifact(harness, owner, { title: 'One too many' });
-    const refused = await declare(harness, owner, dependent.slug, { source: overflow.slug });
-    expect(refused.status).toBe(400);
+    // Two declarations for different sources arrive at the cap together: the cap is checked
+    // and the row written in one transaction, so exactly one of them lands.
+    const [first, second] = [
+      await createArtifact(harness, owner, { title: 'Racing source one' }),
+      await createArtifact(harness, owner, { title: 'Racing source two' }),
+    ];
+    const results = await Promise.all([
+      declare(harness, owner, dependent.slug, { source: first.slug }),
+      declare(harness, owner, dependent.slug, { source: second.slug }),
+    ]);
+    expect(results.map((res) => res.status).sort()).toEqual([200, 400]);
+    const refused = results.find((res) => res.status === 400)!;
     expect((refused.body as { error: string }).error).toBe('dependency_limit_reached');
-    expect((refused.body as { message: string }).message).toContain(`${MAX_DEPENDENCIES_PER_ARTIFACT}`);
-    expect((refused.body as { message: string }).message).toContain(`${MAX_DEPENDENCIES_PER_ARTIFACT} declared source`);
     expect((refused.body as { limit: number }).limit).toBe(MAX_DEPENDENCIES_PER_ARTIFACT);
+    expect((refused.body as { message: string }).message).toContain(`${MAX_DEPENDENCIES_PER_ARTIFACT}`);
+    // No pin count comes back: some pins may be invisible to the caller.
+    expect(JSON.stringify(refused.body)).not.toContain('count');
+    expect((await listPins(harness, owner, dependent.slug)).dependencies).toHaveLength(MAX_DEPENDENCIES_PER_ARTIFACT);
+    expect(await pinRows(harness, 'artifact_id', dependent.id)).toBe(MAX_DEPENDENCIES_PER_ARTIFACT);
 
-    // Re-pinning an existing source never counts as a new pin.
+    // Re-pinning an existing source never counts as a new pin, even at the cap.
     const repin = await declare(harness, owner, dependent.slug, { source: sources[0]!.slug, version: 1 });
     expect(repin.status).toBe(200);
 
-    const removed = await webRequest(harness, owner, `/api/v1/artifacts/${dependent.slug}/dependencies/${sources[0]!.slug}`, {
+    // A pin the caller cannot see still counts toward the cap, but the refusal stays generic:
+    // an editor of the dependent who cannot read one source learns nothing about it.
+    const other = await signIn(harness, 'dep-limit-other@example.com');
+    const privateSource = await createArtifact(harness, other, { title: 'Hidden source' });
+    await grant(harness, privateSource.id, 'dep-limit-owner@example.com', 'viewer');
+    await grant(harness, dependent.id, 'dep-limit-editor@example.com', 'editor');
+    // The editor can read every other source, so exactly one pin stays invisible to them.
+    for (const visibleSource of [...sources, first, second]) {
+      await grant(harness, visibleSource.id, 'dep-limit-editor@example.com', 'viewer');
+    }
+    const editor = await signIn(harness, 'dep-limit-editor@example.com');
+    const dropped = await webRequest(harness, owner, `/api/v1/artifacts/${dependent.slug}/dependencies/${sources[1]!.slug}`, {
       method: 'DELETE',
     });
-    expect(removed.status).toBe(200);
-    const fits = await declare(harness, owner, dependent.slug, { source: overflow.slug });
-    expect(fits.status, JSON.stringify(fits.body)).toBe(200);
+    expect(dropped.status).toBe(200);
+    const hiddenPin = await declare(harness, owner, dependent.slug, { source: privateSource.slug });
+    expect(hiddenPin.status, JSON.stringify(hiddenPin.body)).toBe(200);
+    const visible = await listPins(harness, editor, dependent.slug);
+    expect(visible.dependencies).toHaveLength(MAX_DEPENDENCIES_PER_ARTIFACT - 1);
+    expect(JSON.stringify(visible)).not.toContain(privateSource.slug);
+    expect(JSON.stringify(visible)).not.toContain('Hidden source');
+    const editorRefused = await declare(harness, editor, dependent.slug, { source: sources[1]!.slug });
+    expect(editorRefused.status).toBe(400);
+    expect((editorRefused.body as { error: string }).error).toBe('dependency_limit_reached');
+    expect(Object.keys(editorRefused.body as Record<string, unknown>).sort()).toEqual(['error', 'limit', 'message']);
+    expect(JSON.stringify(editorRefused.body)).not.toContain(String(MAX_DEPENDENCIES_PER_ARTIFACT - 1));
+    expect(JSON.stringify(editorRefused.body)).not.toContain(privateSource.slug);
+
+    // Below the cap again, the same declaration succeeds for the same editor.
+    const freed = await webRequest(harness, owner, `/api/v1/artifacts/${dependent.slug}/dependencies/${sources[2]!.slug}`, {
+      method: 'DELETE',
+    });
+    expect(freed.status).toBe(200);
+    expect((await declare(harness, editor, dependent.slug, { source: sources[1]!.slug })).status).toBe(200);
+    expect(await pinRows(harness, 'artifact_id', dependent.id)).toBe(MAX_DEPENDENCIES_PER_ARTIFACT);
   });
 
   it('hides revoked, deleted, and out-of-scope sources without leaving metadata behind', async () => {
@@ -312,15 +352,62 @@ describe('declared source pins', () => {
     // The owner still sees the pin, so nothing was deleted — access is evaluated per caller.
     expect((await listPins(harness, owner, dependent.slug)).dependencies).toHaveLength(1);
 
-    // A soft-deleted source is hidden for everyone until it is purged or the pin is removed.
+    // A soft-deleted source is hidden for everyone; its pin stays in place (and counts toward
+    // the cap) until the retention sweep purges the source, which removes rows on its side.
     const softDeleted = await webRequest(harness, owner, `/api/v1/artifacts/${source.slug}`, { method: 'DELETE' });
     expect(softDeleted.status, JSON.stringify(softDeleted.body)).toBe(200);
     expect((await listPins(harness, owner, dependent.slug)).dependencies).toEqual([]);
     expect(await pinRows(harness, 'source_artifact_id', source.id)).toBe(1);
-    const removeHidden = await webRequest(harness, owner, `/api/v1/artifacts/${dependent.slug}/dependencies/${source.slug}`, {
-      method: 'DELETE',
-    });
-    expect(removeHidden.status).toBe(200);
+    expect(await harness.repo.purgeArtifact(source.id)).toBe(true);
+    expect(await pinRows(harness, 'source_artifact_id', source.id)).toBe(0);
+  });
+
+  it('refuses removal without source history access, uniformly for revoked, missing, and soft-deleted sources', async () => {
+    harness = await createHarness();
+    const owner = await signIn(harness, 'dep-remove-owner@example.com');
+    const source = await sourceWithThreeVersions(harness, owner);
+    const dependent = await createArtifact(harness, owner);
+    expect((await declare(harness, owner, dependent.slug, { source: source.slug, version: 3 })).status).toBe(200);
+    await grant(harness, dependent.id, 'dep-remove-editor@example.com', 'editor');
+    const editor = await signIn(harness, 'dep-remove-editor@example.com');
+    const remove = (session: Session, sourceSlug: string): Promise<Awaited<ReturnType<typeof webRequest>>> =>
+      webRequest(harness!, session, `/api/v1/artifacts/${dependent.slug}/dependencies/${sourceSlug}`, { method: 'DELETE' });
+
+    // Revoked on the source: the editor of the dependent is refused, and the pin stays.
+    await grant(harness, source.id, 'dep-remove-editor@example.com', 'viewer');
+    await harness.repo.revokeGrant(source.id, 'dep-remove-editor@example.com', Date.now());
+    const revoked = await remove(editor, source.slug);
+    expect(revoked.status).toBe(403);
+    expect((revoked.body as { error: string }).error).toBe('access_denied');
+    expect(JSON.stringify(revoked.body)).not.toContain(source.slug);
+    expect(await pinRows(harness, 'source_artifact_id', source.id)).toBe(1);
+
+    // A slug that never existed answers byte-for-byte the same, so 200-vs-404 cannot be used
+    // to confirm that a hidden pin on a guessed slug exists.
+    const missing = await remove(editor, 'never-created-source');
+    expect(missing.status).toBe(403);
+    expect(missing.body).toEqual(revoked.body);
+
+    // The owner still sees and holds the pin; nothing was deleted by the refused calls.
+    expect((await listPins(harness, owner, dependent.slug)).dependencies).toHaveLength(1);
+
+    // A soft-deleted source is unreadable for everyone, owner included: uniform denial, and
+    // the row survives until the purge.
+    await webRequest(harness, owner, `/api/v1/artifacts/${source.slug}`, { method: 'DELETE' });
+    const softDeletedEditor = await remove(editor, source.slug);
+    expect(softDeletedEditor.status).toBe(403);
+    expect(softDeletedEditor.body).toEqual(revoked.body);
+    const softDeletedOwner = await remove(owner, source.slug);
+    expect(softDeletedOwner.status).toBe(403);
+    expect(softDeletedOwner.body).toEqual(revoked.body);
+    expect(await pinRows(harness, 'source_artifact_id', source.id)).toBe(1);
+
+    // Restored, the source is readable again and the editor (still without a grant) is
+    // refused the same way, while the owner — who can read it — removes the pin.
+    await harness.repo.restoreArtifact(source.id, Date.now());
+    expect((await remove(editor, source.slug)).body).toEqual(revoked.body);
+    const removed = await remove(owner, source.slug);
+    expect(removed.status, JSON.stringify(removed.body)).toBe(200);
     expect(await pinRows(harness, 'source_artifact_id', source.id)).toBe(0);
   });
 

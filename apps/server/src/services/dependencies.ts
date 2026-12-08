@@ -8,7 +8,11 @@
  *   or writes `artifact_links`, and publishing never touches a pin.
  * - Only a signed-in editor or above may declare, re-pin, or remove. A declaration needs
  *   `read_history` on the source and a still-retained source version; a pin on the artifact
- *   itself is refused; every artifact holds at most `MAX_DEPENDENCIES_PER_ARTIFACT` pins.
+ *   itself is refused; every artifact holds at most `MAX_DEPENDENCIES_PER_ARTIFACT` pins,
+ *   enforced inside the same transaction as the insert (no check-then-insert gap) and
+ *   reported without naming how many pins exist, since some may be invisible to the caller.
+ *   Removing likewise needs `read_history` on the source, so a 200-vs-404 probe can never
+ *   confirm a hidden pin on a guessed slug.
  * - Listing needs `read` on the dependent and is never served to anonymous visitors. Each
  *   pin is shown only when the caller can read the source's history *right now*: a source
  *   that was revoked, deleted, or sits outside an artifact-scoped credential's allowlist is
@@ -142,35 +146,38 @@ export class DependencyService {
     // Exact and retained: a pruned version answers `version_pruned`, a missing one `not_found`.
     const version = await loadVersion(this.deps.repo, source, input.version ?? source.currentVersion, policy);
 
-    const existing = await this.deps.repo.findDependency(artifact.id, source.id);
-    if (!existing) {
-      const count = await this.deps.repo.countDependencies(artifact.id);
-      if (count >= MAX_DEPENDENCIES_PER_ARTIFACT) {
-        throw new ServiceError(
-          400,
-          'dependency_limit_reached',
-          `This artifact already has ${count} declared source pin(s); adding "${source.slug}" would exceed the limit of ${MAX_DEPENDENCIES_PER_ARTIFACT} (MAX_DEPENDENCIES_PER_ARTIFACT). Remove a pin first.`,
-          { count, limit: MAX_DEPENDENCIES_PER_ARTIFACT },
-        );
-      }
+    // The cap is checked and the row written in one transaction (locked on the dependent), so
+    // two concurrent declarations at the cap cannot both land.
+    const now = Date.now();
+    const result = await this.deps.repo.upsertDependency(
+      {
+        id: uuid(),
+        artifactId: artifact.id,
+        sourceArtifactId: source.id,
+        sourceVersion: version.version,
+        declaredBy: actor.userId,
+        createdAt: now,
+        updatedAt: now,
+      },
+      MAX_DEPENDENCIES_PER_ARTIFACT,
+    );
+    if (result.outcome === 'artifact_gone') throw notFound('Artifact not found.');
+    if (result.outcome === 'limit_reached') {
+      // Names the configured limit only: the caller may not be able to see every pin that
+      // counts toward it, so the current total must not come back (AC-8).
+      throw new ServiceError(
+        400,
+        'dependency_limit_reached',
+        `This artifact has reached its limit of ${MAX_DEPENDENCIES_PER_ARTIFACT} declared source pins (MAX_DEPENDENCIES_PER_ARTIFACT); remove a pin before declaring another.`,
+        { limit: MAX_DEPENDENCIES_PER_ARTIFACT },
+      );
     }
 
-    const now = Date.now();
-    const row: ArtifactDependency = {
-      id: existing?.id ?? uuid(),
-      artifactId: artifact.id,
-      sourceArtifactId: source.id,
-      sourceVersion: version.version,
-      declaredBy: actor.userId,
-      createdAt: existing?.createdAt ?? now,
-      updatedAt: now,
-    };
-    await this.deps.repo.upsertDependency(row);
     await recordAudit(this.deps.repo, {
       ts: now,
       actorType: actor.via === 'agent' ? 'agent' : 'human',
       actorId: actor.userId,
-      action: existing ? 'artifact.dependency_repinned' : 'artifact.dependency_declared',
+      action: result.outcome === 'repinned' ? 'artifact.dependency_repinned' : 'artifact.dependency_declared',
       artifactId: artifact.id,
       ip: actor.ip,
       userAgent: actor.userAgent,
@@ -180,14 +187,19 @@ export class DependencyService {
         slug: artifact.slug,
         source_slug: source.slug,
         version: version.version,
-        previous_version: existing?.sourceVersion ?? null,
+        previous_version: result.outcome === 'repinned' ? result.previousVersion : null,
         client: actor.clientName,
       },
     });
-    return this.view(row, source);
+    return this.view(result.row, source);
   }
 
-  /** Remove the pin on one source. Editors may remove a pin even if they cannot read the source. */
+  /**
+   * Remove the pin on one source. The caller must be able to read the source's history: the
+   * source is resolved *before* any lookup or deletion, so a revoked, missing, or soft-deleted
+   * source all answer the same uniform denial and an editor can never use a 200-vs-404
+   * difference to confirm a hidden pin on a guessed slug.
+   */
   async remove(actor: Actor, slug: string, sourceSlug: string): Promise<{ deleted: boolean; source_slug: string }> {
     const policy = await this.deps.policy.get();
     const access = await resolveAccess(this.deps.repo, actor, slug, { policy });
@@ -196,9 +208,9 @@ export class DependencyService {
     const artifact = access.artifact;
     assertInArtifactScope(actor, artifact.slug);
     assertInArtifactScope(actor, sourceSlug);
-    // A soft-deleted source keeps its pin (hidden from listings) until it is purged or removed here.
-    const source = await this.deps.repo.findArtifactBySlug(sourceSlug, { includeDeleted: true });
-    if (!source) throw notFound(`No source pin for "${sourceSlug}" is declared on this artifact.`);
+    const sourceAccess = await resolveAccess(this.deps.repo, actor, sourceSlug, { policy });
+    assertCan(sourceAccess, 'read_history', policy);
+    const source = sourceAccess.artifact;
     const deleted = await this.deps.repo.deleteDependency(artifact.id, source.id);
     if (!deleted) throw notFound(`No source pin for "${sourceSlug}" is declared on this artifact.`);
     const now = Date.now();

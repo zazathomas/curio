@@ -340,6 +340,13 @@ export interface ArtifactDependency {
   updatedAt: number;
 }
 
+/** Outcome of the capped, transactional declare-or-re-pin in `Repo.upsertDependency`. */
+export type DependencyUpsertOutcome =
+  | { outcome: 'declared'; row: ArtifactDependency }
+  | { outcome: 'repinned'; previousVersion: number; row: ArtifactDependency }
+  | { outcome: 'limit_reached' }
+  | { outcome: 'artifact_gone' };
+
 /* --------------------- Phase 4: living refresh (M28) ---------------------- */
 
 export type RefreshTargetKind = 'bundle_file' | 'storage_key';

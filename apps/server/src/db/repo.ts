@@ -16,6 +16,7 @@ import type {
   ArtifactCheckOutcome,
   ArtifactCheckRun,
   ArtifactDependency,
+  DependencyUpsertOutcome,
   BrowserCheckViewportOutcome,
   Connector,
   EditProposal,
@@ -2877,30 +2878,52 @@ export class Repo {
     return rows.map(Repo.mapDependency);
   }
 
-  async countDependencies(artifactId: string): Promise<number> {
-    const row = await this.query.get<Record<string, unknown>>(
-      sql`SELECT COUNT(*) AS count FROM artifact_dependencies WHERE artifact_id = ${artifactId}`,
-    );
-    return num(row?.count);
-  }
-
-  async findDependency(artifactId: string, sourceArtifactId: string): Promise<ArtifactDependency | undefined> {
-    const row = await this.query.get<Record<string, unknown>>(
-      sql`SELECT * FROM artifact_dependencies WHERE artifact_id = ${artifactId} AND source_artifact_id = ${sourceArtifactId}`,
-    );
-    return row ? Repo.mapDependency(row) : undefined;
-  }
-
-  /** Declare or re-pin: a second declaration for the same (dependent, source) moves the version in place. */
-  async upsertDependency(dependency: ArtifactDependency): Promise<void> {
-    await this.query.run(
-      sql`INSERT INTO artifact_dependencies (id, artifact_id, source_artifact_id, source_version, declared_by, created_at, updated_at)
-        VALUES (${dependency.id}, ${dependency.artifactId}, ${dependency.sourceArtifactId}, ${dependency.sourceVersion}, ${dependency.declaredBy}, ${dependency.createdAt}, ${dependency.updatedAt})
-        ON CONFLICT (artifact_id, source_artifact_id) DO UPDATE SET
-          source_version = ${dependency.sourceVersion},
-          declared_by = ${dependency.declaredBy},
-          updated_at = ${dependency.updatedAt}`,
-    );
+  /**
+   * Declare or re-pin inside one transaction that also enforces the per-artifact cap, so two
+   * concurrent declarations can never both slip through a check-then-insert gap. The
+   * dependent's row is locked first (`FOR UPDATE` on Postgres; SQLite writers already serialize
+   * on `BEGIN IMMEDIATE`) — the same lock a version commit takes — so declarations on one
+   * artifact run one at a time and the second one sees the first one's row. A re-pin never
+   * counts toward the cap.
+   */
+  async upsertDependency(dependency: ArtifactDependency, limit: number): Promise<DependencyUpsertOutcome> {
+    return this.transaction(async (tx) => {
+      const lockClause = this.dialect === 'postgres' ? sql` FOR UPDATE` : sql``;
+      const artifact = await tx.query.get<Record<string, unknown>>(
+        sql`SELECT id FROM artifacts WHERE id = ${dependency.artifactId} AND deleted_at IS NULL${lockClause}`,
+      );
+      // Soft-deleted or purged while the request was in flight: nothing left to pin onto.
+      if (!artifact) return { outcome: 'artifact_gone' };
+      const existing = await tx.query.get<Record<string, unknown>>(
+        sql`SELECT * FROM artifact_dependencies WHERE artifact_id = ${dependency.artifactId} AND source_artifact_id = ${dependency.sourceArtifactId}`,
+      );
+      if (existing) {
+        await tx.query.run(
+          sql`UPDATE artifact_dependencies SET source_version = ${dependency.sourceVersion}, declared_by = ${dependency.declaredBy}, updated_at = ${dependency.updatedAt}
+            WHERE artifact_id = ${dependency.artifactId} AND source_artifact_id = ${dependency.sourceArtifactId}`,
+        );
+        const previousVersion = num(existing.source_version);
+        return {
+          outcome: 'repinned',
+          previousVersion,
+          row: Repo.mapDependency({
+            ...existing,
+            source_version: dependency.sourceVersion,
+            declared_by: dependency.declaredBy,
+            updated_at: dependency.updatedAt,
+          }),
+        };
+      }
+      const countRow = await tx.query.get<Record<string, unknown>>(
+        sql`SELECT COUNT(*) AS count FROM artifact_dependencies WHERE artifact_id = ${dependency.artifactId}`,
+      );
+      if (num(countRow?.count) >= limit) return { outcome: 'limit_reached' };
+      await tx.query.run(
+        sql`INSERT INTO artifact_dependencies (id, artifact_id, source_artifact_id, source_version, declared_by, created_at, updated_at)
+          VALUES (${dependency.id}, ${dependency.artifactId}, ${dependency.sourceArtifactId}, ${dependency.sourceVersion}, ${dependency.declaredBy}, ${dependency.createdAt}, ${dependency.updatedAt})`,
+      );
+      return { outcome: 'declared', row: dependency };
+    });
   }
 
   /** Remove the pin on one source; true only when a row was deleted. */
