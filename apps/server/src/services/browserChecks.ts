@@ -28,7 +28,7 @@ import type { Repo } from '../db/repo.js';
 import type { Logger } from '../logger.js';
 import { recordAudit } from './audit.js';
 import { uuid } from './crypto.js';
-import { accessDenied, ServiceError, unprocessable } from './errors.js';
+import { accessDenied, unprocessable } from './errors.js';
 import type { PolicyService } from './policy.js';
 import { assertCan, loadVersion, resolveAccess } from './sharing.js';
 
