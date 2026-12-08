@@ -582,31 +582,47 @@ describe('GET /api/v1/inbox', () => {
     }
 
     // Owner: a mix of sources (self-mentions and the agent's proposals), one item per page,
-    // merged in global order.
-    const expectedOwner: string[] = [];
+    // merged in global `(created_at DESC, id DESC)` order. Comments are stamped by a monotonic
+    // clock while proposals take the wall clock, so a proposal filed right after a comment can
+    // land in the same millisecond. Pin the timestamps, including one cross-source tie, so the
+    // id-descending tie-break inside the keyset is exercised on every run.
+    const proposalIds: string[] = []; // oldest first
+    const mentionIds: string[] = []; // oldest first
     for (let index = 0; index < 3; index += 1) {
-      expectedOwner.unshift((await agentProposal(harness, agent, artifact.slug, `Agent change ${index}`)).id);
-      await tick();
-      expectedOwner.unshift((await addComment(harness, owner, artifact.slug, `@${owner.email} self ${index}`)).id);
+      proposalIds.push((await agentProposal(harness, agent, artifact.slug, `Agent change ${index}`)).id);
+      mentionIds.push((await addComment(harness, owner, artifact.slug, `@${owner.email} self ${index}`)).id);
     }
-    const ownerSeen: string[] = [];
+    const base = 1_700_000_000_000;
+    const pinned = [
+      { table: 'edit_proposals', id: proposalIds[0]!, at: base + 1 },
+      { table: 'comments', id: mentionIds[0]!, at: base + 2 },
+      { table: 'edit_proposals', id: proposalIds[1]!, at: base + 2 }, // tied with the mention above
+      { table: 'comments', id: mentionIds[1]!, at: base + 3 },
+      { table: 'edit_proposals', id: proposalIds[2]!, at: base + 4 },
+      { table: 'comments', id: mentionIds[2]!, at: base + 5 },
+    ];
+    for (const row of pinned) {
+      await harness.repo.query.run(sql`UPDATE ${sql.raw(row.table)} SET created_at = ${row.at} WHERE id = ${row.id}`);
+    }
+    const ordered = [...pinned].sort((a, b) => b.at - a.at || (a.id < b.id ? 1 : a.id > b.id ? -1 : 0));
+    const ownerItems: InboxItem[] = [];
     let ownerCursor: string | null = null;
-    let lastAt = 0;
     for (;;) {
       const page = await inbox(harness, owner, ownerCursor ? `limit=1&cursor=${encodeURIComponent(ownerCursor)}` : 'limit=1');
       expect(page.status, page.text).toBe(200);
       expect(page.page.items.length).toBeLessThanOrEqual(1);
-      ownerSeen.push(...page.page.items.map((item) => item.id));
-      if (page.page.items[0]) lastAt = page.page.items[0].created_at;
+      ownerItems.push(...page.page.items);
       if (page.page.next_cursor === null) break;
       expect(page.page.items).toHaveLength(1);
       ownerCursor = page.page.next_cursor;
     }
-    expect(ownerSeen).toEqual(expectedOwner);
+    const ownerSeen = ownerItems.map((item) => item.id);
+    expect(ownerSeen).toEqual(ordered.map((row) => row.id));
+    expect(ownerItems.map((item) => [item.created_at, item.id])).toEqual(ordered.map((row) => [row.at, row.id]));
     expect(new Set(ownerSeen).size).toBe(ownerSeen.length);
     // A cursor past the last item yields an empty final page.
     const tailCursor = Buffer.from(
-      JSON.stringify({ u: lastAt, i: ownerSeen[ownerSeen.length - 1] }),
+      JSON.stringify({ u: ownerItems[ownerItems.length - 1]!.created_at, i: ownerSeen[ownerSeen.length - 1] }),
       'utf8',
     ).toString('base64url');
     const tail = await inbox(harness, owner, `limit=1&cursor=${encodeURIComponent(tailCursor)}`);
