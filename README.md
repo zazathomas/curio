@@ -40,7 +40,7 @@ Owners and co-owners can choose **Open in Focus mode by default** from an artifa
 |---|---|
 | **Open artifact formats** | `text/html` (single file or multi-file bundle), `application/vnd.curio.react` (server-side TSX + offline `@curio/ui`, `@tanstack/react-table`, `@xyflow/react`, `motion/react`), `text/markdown`, `application/vnd.curio.slides`, `application/vnd.excalidraw+json`, `application/vnd.curio.board+json` (instant-edit Kanban/List task boards with `{ version: 1, columns: [{ id, title }], cards }`, `epic`/`task`/`subtask` hierarchy, positional DnD, 3-way merge, rolling versions, and threaded agent card comments), `image/svg+xml`, Mermaid, code/plain snippets, CSV, and JSON. |
 | **Safe by construction** | Rendered HTML/React executes on a separate `RENDER_ORIGIN` inside `<iframe sandbox="allow-scripts">` with `default-src 'none'`, `connect-src 'none'`, offline vendored libraries, and an opaque-origin `MessageChannel` bridge. Raw downloads are always served as attachments. |
-| **Versioned and reviewable** | Universal rolling version retention (default cap 5, configurable 1–20 per artifact via UI or `curio_set_governance`, protected by `legal_hold`), atomic search-and-replace patching with `parent_version` optimistic locking, unified/side-by-side diffs, staged edit proposals, and threaded comments across all 6 anchor kinds (`markdown_range`, `code_line`, `csv_cell`, `slide`, `excalidraw_element`, `board_card`). |
+| **Versioned and reviewable** | Universal rolling version retention (default cap 5, configurable 1–20 per artifact via UI or `curio_set_governance`, protected by `legal_hold`), atomic search-and-replace patching with `parent_version` optimistic locking, unified/side-by-side diffs, staged edit proposals, threaded comments across all 6 anchor kinds (`markdown_range`, `code_line`, `csv_cell`, `slide`, `excalidraw_element`, `board_card`), version-specific **browser checks** before sharing, and permission-checked **source pins** with exact diff links. |
 | **Real-time collaboration** | Read-only by default with explicit **Edit** mode; Yjs rooms over `/ws/collab/:slug` for Markdown, Slides, and Excalidraw with presence, follow-presenter, and sub-second revocation. |
 | **Enterprise governance** | Monotonic roles (`viewer < contributor < editor < co_owner == owner`), scoped OAuth 2.1 / API tokens that hide unauthorized tools from `tools/list`, server-side `HL-2` confirmations, SCIM 2.0, legal hold, secret scanning, and a SHA-256 hash-chained audit log. |
 
@@ -220,12 +220,38 @@ See [`docs/deployment.md`](docs/deployment.md) for full `.env`, `values-prod.yam
 
 ## Capabilities
 
-- **Library & governance**: nested folders with inherited ACLs, rolling version retention with `legal_hold`, organization templates, `curio://` backlinks, and `curio_set_governance` over MCP.
-- **Review loop**: read-only-by-default co-editing over Yjs, anchored comments and edit requests across all six anchor kinds, task boards with 3-way merge, staged proposals with an optional **Require proposals for edits** lock, MCP resource subscriptions, and a signed-in **Inbox** (`/inbox`) that gathers your open `@mentions`, proposals you can review, and your agents' confirmation requests — each with its reason and an exact link to the thread, diff, or decision.
-- **Stateful artifacts**: per-artifact KV storage with per-viewer consent, in-artifact AI through an OpenAI-compatible proxy, operator-allowlisted view-time connectors, scheduled dashboard refreshes, scanned assets with optional S3 offload, and no-network exports (PDF, DOCX, PPTX, XLSX, PNG, ZIP).
+- **Library & governance**: nested folders with inherited ACLs, rolling version retention with `legal_hold`, organization templates, `curio://` backlinks, declared **source pins** (an artifact records the exact version of another artifact it was checked against; the Inspect drawer shows *Source has changed* with a link to that exact diff once the source moves on), and `curio_set_governance` over MCP.
+- **Review loop**: read-only-by-default co-editing over Yjs, anchored comments and edit requests across all six anchor kinds, task boards with 3-way merge, staged proposals with an optional **Require proposals for edits** lock, slide proposals reviewed with before/after thumbnails and collapsed unchanged runs, MCP resource subscriptions, and a signed-in **Inbox** (`/inbox`) that gathers your open `@mentions`, proposals you can review, and your agents' confirmation requests — each with its reason and an exact link to the thread, diff, or decision, and (for mentions and proposals) a **Copy for agent** handoff that names that one item.
+- **Check before sharing**: on HTML and React artifacts, **Checks** runs the exact version on screen in desktop and mobile previews in your own browser — no install, no server-side browser — and records what happened while it started (script errors, blocked requests, failed resources, horizontal overflow). Findings are pinned to the version, stored as enums and positions only, and readable by your agent with `curio_get include_checks=true`; they never gate sharing. Controlled by `ARTIFACT_CHECKS_ENABLED` (default on).
+- **Stateful artifacts**: per-artifact KV storage with per-viewer consent, in-artifact AI through an OpenAI-compatible proxy, operator-allowlisted view-time connectors, scheduled dashboard refreshes with a **freshness bar** (last successful refresh, expected interval, failed or paused attempts, overdue state), scanned assets with optional S3 offload, and no-network exports (PDF, DOCX, PPTX, XLSX, PNG, ZIP).
 - **Identity & compliance**: `local`, `magic_link`, `oidc`, `hybrid`, and `plugin` auth, SCIM 2.0, retention sweeps, publish-time secret scanning, controlled embedding, and custom branding.
 
 Each of these is explained in [Curio Concepts](docs/concepts.md); the knobs that control them are listed in the [Configuration Reference](docs/configuration.md).
+
+### Check an artifact before sharing
+
+Open an HTML or React artifact and click **Checks** (or **Browser checks…** in the actions menu). The exact version on screen starts in a **Desktop · 1280 × 800** and a **Mobile · 390 × 844** preview; each ends `pass`, `error`, or `inconclusive`, and you see the observed symptoms on screen. Editors can then **Record findings for v{N}**. Checks observe startup only, in your browser; they do not exercise interactions and a pass is not a guarantee for other browsers or devices. Visual judgment stays with you — the previews remain visible.
+
+Your agent reads the same record for a pinned version and can propose a fix, but can never run a check itself:
+
+```json
+{ "artifact": "quiet-harbor-4f2a", "version": 4, "include_checks": true }
+```
+
+```json
+{
+  "checks": {
+    "enabled": true, "applicable": true, "version": 4, "status": "error",
+    "runs": [{ "version": 4, "status": "error",
+               "desktop": { "outcome": "error", "error": { "category": "runtime", "line": 12, "column": 3 } },
+               "mobile":  { "outcome": "pass",    "error": null } }]
+  }
+}
+```
+
+Only the category (`runtime`, `console`, `resource`, `layout`, `timeout`, `csp`, `other`) and a line/column are ever stored — never a message or stack. Findings are kept per version (latest 10 runs), disappear with a pruned version, and are available over REST at `GET /api/v1/artifacts/:slug/checks?version=N` and in Prometheus as `curio_checks_*_total`. Set `ARTIFACT_CHECKS_ENABLED=false` to remove the surface on a deployment.
+
+To track whether a check led to a fix, compare `curio_checks_corrected_before_share_total` with `curio_checks_failed_versions_total`; `curio_checks_uncorrected_at_share_total` counts failures still standing when the artifact was shared.
 
 ---
 
