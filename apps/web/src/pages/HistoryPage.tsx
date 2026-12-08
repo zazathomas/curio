@@ -1,5 +1,5 @@
-import { useEffect, useState } from 'react';
-import { Link, useParams } from 'react-router-dom';
+import { useEffect, useMemo, useRef, useState } from 'react';
+import { Link, useParams, useSearchParams } from 'react-router-dom';
 import { api, ApiError, type ArtifactView, type MeResponse, type VersionView } from '../lib/api';
 import { DiffView } from '../components/DiffView';
 import { ErrorPage } from '../components/ErrorPage';
@@ -10,51 +10,142 @@ export interface HistoryPageProps {
   me: MeResponse | null;
 }
 
-/** Version history with unified and side-by-side diffs (VS-4). */
+/** An exact comparison of two published versions. */
+export interface HistoryRange {
+  from: number;
+  to: number;
+}
+
+export const INVALID_RANGE_MESSAGE =
+  'This link does not name an exact version range: "from" and "to" must both be positive integers. Choose two versions below to compare.';
+
+/**
+ * The exact range named by the URL (`?from=4&to=5`, e.g. from a source pin's diff link):
+ * `null` when the URL names no range, `'invalid'` when it names a malformed one. A malformed
+ * range is reported as such — never silently replaced by a different diff.
+ */
+export function parseHistoryRange(params: URLSearchParams): HistoryRange | 'invalid' | null {
+  const rawFrom = params.get('from');
+  const rawTo = params.get('to');
+  if (rawFrom === null && rawTo === null) return null;
+  const parse = (raw: string | null): number | null => {
+    if (raw === null || !/^[1-9]\d*$/.test(raw)) return null;
+    const value = Number(raw);
+    return Number.isSafeInteger(value) ? value : null;
+  };
+  const from = parse(rawFrom);
+  const to = parse(rawTo);
+  return from === null || to === null ? 'invalid' : { from, to };
+}
+
+type DiffState =
+  | { kind: 'idle' }
+  | { kind: 'loading' }
+  | { kind: 'ready'; unified: string; files: { file: string; patch: string; status: string }[] }
+  | { kind: 'invalid'; message: string }
+  | { kind: 'pruned'; message: string }
+  | { kind: 'error'; message: string };
+
+function sameRange(a: HistoryRange | null, b: HistoryRange): boolean {
+  return a !== null && a.from === b.from && a.to === b.to;
+}
+
+/**
+ * Version history with unified and side-by-side diffs (VS-4).
+ *
+ * `?from=N&to=M` opens exactly that comparison and keeps opening it after newer versions
+ * are published; a malformed range or a pruned version is reported in place of a diff.
+ */
 export function HistoryPage({ me }: HistoryPageProps) {
   const params = useParams<{ slug: string }>();
   const slug = params.slug ?? '';
+  const [searchParams, setSearchParams] = useSearchParams();
+  const requested = useMemo(() => parseHistoryRange(searchParams), [searchParams]);
+  const requestedRef = useRef(requested);
+  requestedRef.current = requested;
+
   const [artifact, setArtifact] = useState<ArtifactView | null>(null);
   const [maxVersionsOpen, setMaxVersionsOpen] = useState(false);
   const [versions, setVersions] = useState<VersionView[]>([]);
-  const [from, setFrom] = useState<number | null>(null);
-  const [to, setTo] = useState<number | null>(null);
-  const [diff, setDiff] = useState<{ unified: string; files: { file: string; patch: string; status: string }[] } | null>(null);
+  const [range, setRange] = useState<HistoryRange | null>(
+    requested !== null && requested !== 'invalid' ? requested : null,
+  );
+  const [diffState, setDiffState] = useState<DiffState>({ kind: 'idle' });
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [restoring, setRestoring] = useState<number | null>(null);
 
   useEffect(() => {
     if (!slug) return;
+    let cancelled = false;
     Promise.all([api.versions(slug), api.getArtifact(slug).catch(() => null)])
       .then(([result, art]) => {
+        if (cancelled) return;
         setVersions(result.versions);
         if (art) setArtifact(art);
+        // Only an unparameterised visit defaults to the latest two versions; an exact range in
+        // the URL (valid or not) always wins over the default.
+        if (requestedRef.current !== null) return;
         const latest = result.versions[0];
         const previous = result.versions[1] ?? result.versions[0];
-        if (latest && previous) {
-          setFrom(previous.version);
-          setTo(latest.version);
-        }
-      })
-      .catch((err: unknown) => setError(err instanceof ApiError ? err.message : 'Could not load versions.'));
-  }, [slug]);
-
-  useEffect(() => {
-    if (!slug || from === null || to === null) return;
-    let cancelled = false;
-    api
-      .diff(slug, from, to)
-      .then((result) => {
-        if (!cancelled) setDiff({ unified: result.unified, files: result.files });
+        if (latest && previous) setRange({ from: previous.version, to: latest.version });
       })
       .catch((err: unknown) => {
-        if (!cancelled) setError(err instanceof ApiError ? err.message : 'Could not load the diff.');
+        if (!cancelled) setError(err instanceof ApiError ? err.message : 'Could not load versions.');
       });
     return () => {
       cancelled = true;
     };
-  }, [slug, from, to]);
+  }, [slug]);
+
+  // URL and selection converge on one range, and that exact range — nothing else — is diffed.
+  useEffect(() => {
+    if (requested === 'invalid') {
+      setRange(null);
+      setDiffState((current) =>
+        current.kind === 'invalid' ? current : { kind: 'invalid', message: INVALID_RANGE_MESSAGE },
+      );
+      return;
+    }
+    if (requested !== null && !sameRange(range, requested)) {
+      setRange(requested);
+      return;
+    }
+    if (!slug || range === null) return;
+    let cancelled = false;
+    setDiffState({ kind: 'loading' });
+    api
+      .diff(slug, range.from, range.to)
+      .then((result) => {
+        if (cancelled) return;
+        setDiffState({ kind: 'ready', unified: result.unified, files: result.files });
+      })
+      .catch((err: unknown) => {
+        if (cancelled) return;
+        if (err instanceof ApiError && err.code === 'version_pruned') {
+          setDiffState({ kind: 'pruned', message: err.message });
+          return;
+        }
+        setDiffState({ kind: 'error', message: err instanceof ApiError ? err.message : 'Could not load the diff.' });
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [slug, range, requested]);
+
+  /** Selecting a range updates the picks and the URL together, so the exact diff is shareable. */
+  const selectRange = (next: HistoryRange): void => {
+    setRange(next);
+    setSearchParams(
+      (current) => {
+        const params = new URLSearchParams(current);
+        params.set('from', String(next.from));
+        params.set('to', String(next.to));
+        return params;
+      },
+      { replace: true },
+    );
+  };
 
   /**
    * Additive restore (VS-4): writes a new version equal to the selected one. History is
@@ -68,8 +159,7 @@ export function HistoryPage({ me }: HistoryPageProps) {
       setNotice(`Restored version ${version} as v${result.version}. History is unchanged.`);
       const refreshed = await api.versions(slug);
       setVersions(refreshed.versions);
-      setFrom(version);
-      setTo(result.version);
+      selectRange({ from: version, to: result.version });
     } catch (err) {
       setError(err instanceof ApiError ? err.message : 'Could not restore that version.');
     } finally {
@@ -80,6 +170,8 @@ export function HistoryPage({ me }: HistoryPageProps) {
   if (!me?.authenticated) {
     return <ErrorPage status={401} authenticated={false} />;
   }
+
+  const rangeLabel = range ? `v${range.from} → v${range.to}` : null;
 
   return (
     <div className="space-y-4">
@@ -108,18 +200,20 @@ export function HistoryPage({ me }: HistoryPageProps) {
           <CurioSelect
             id="from-version"
             aria-label="From version"
-            value={from !== null ? String(from) : ''}
-            onChange={(val) => setFrom(Number(val))}
+            value={range !== null ? String(range.from) : ''}
+            onChange={(val) => selectRange({ from: Number(val), to: range?.to ?? Number(val) })}
             options={versions.map((v) => ({ value: String(v.version), label: `v${v.version}` }))}
+            placeholder={range ? `v${range.from}` : 'Select…'}
             className="min-w-[4.5rem]"
           />
           <label htmlFor="to-version">To</label>
           <CurioSelect
             id="to-version"
             aria-label="To version"
-            value={to !== null ? String(to) : ''}
-            onChange={(val) => setTo(Number(val))}
+            value={range !== null ? String(range.to) : ''}
+            onChange={(val) => selectRange({ from: range?.from ?? Number(val), to: Number(val) })}
             options={versions.map((v) => ({ value: String(v.version), label: `v${v.version}` }))}
+            placeholder={range ? `v${range.to}` : 'Select…'}
             className="min-w-[4.5rem]"
           />
         </div>
@@ -157,11 +251,11 @@ export function HistoryPage({ me }: HistoryPageProps) {
             );
             void api.versions(slug).then((refreshed) => {
               setVersions(refreshed.versions);
-              const latest = refreshed.versions[0];
-              const previous = refreshed.versions[1] ?? refreshed.versions[0];
-              if (latest && previous) {
-                setFrom(previous.version);
-                setTo(latest.version);
+              // The previous selection may have been truncated; fall back to the latest two only then.
+              if (range && !refreshed.versions.some((v) => v.version === range.from)) {
+                const latest = refreshed.versions[0];
+                const previous = refreshed.versions[1] ?? refreshed.versions[0];
+                if (latest && previous) selectRange({ from: previous.version, to: latest.version });
               }
             });
             setNotice(
@@ -228,11 +322,47 @@ export function HistoryPage({ me }: HistoryPageProps) {
         </table>
       </div>
 
-      {diff ? (
-        <div className="space-y-3">
-          {diff.files.length > 1 ? (
+      {diffState.kind === 'invalid' ? (
+        <p
+          className="border border-[var(--color-danger)] bg-[var(--color-danger-soft)] p-4 text-sm text-[var(--color-danger)]"
+          role="alert"
+          data-testid="history-diff-state"
+          data-state="invalid"
+        >
+          {diffState.message}
+        </p>
+      ) : null}
+      {diffState.kind === 'pruned' ? (
+        <div
+          className="border border-[var(--color-warning)] bg-[var(--color-warning-soft)] p-4 text-sm text-[var(--color-warning)]"
+          role="status"
+          data-testid="history-diff-state"
+          data-state="pruned"
+        >
+          <p>{diffState.message}</p>
+          <p className="mt-1">
+            The requested comparison{rangeLabel ? ` ${rangeLabel}` : ''} is no longer available, so no other diff is shown in its place.
+          </p>
+        </div>
+      ) : null}
+      {diffState.kind === 'error' ? (
+        <p
+          className="border border-[var(--color-danger)] bg-[var(--color-danger-soft)] p-4 text-sm text-[var(--color-danger)]"
+          role="alert"
+          data-testid="history-diff-state"
+          data-state="error"
+        >
+          {diffState.message}
+        </p>
+      ) : null}
+      {diffState.kind === 'ready' ? (
+        <div className="space-y-3" data-testid="history-diff">
+          <p className="font-mono text-xs text-[var(--color-muted)]" data-testid="history-diff-range">
+            Comparing {rangeLabel}
+          </p>
+          {diffState.files.length > 1 ? (
             <div className="border border-[var(--color-line)] bg-[var(--color-surface)] p-2 text-sm">
-              {diff.files.map((file) => (
+              {diffState.files.map((file) => (
                 <div key={file.file} className="flex items-center gap-2 px-2 py-1">
                   <code className="font-mono text-xs text-[var(--color-ink)]">{file.file}</code>
                   <span className="border border-[var(--color-line)] px-2 font-mono text-xs text-[var(--color-ink-soft)]">{file.status}</span>
@@ -240,13 +370,19 @@ export function HistoryPage({ me }: HistoryPageProps) {
               ))}
             </div>
           ) : null}
-          <DiffView unified={diff.unified} />
+          <DiffView unified={diffState.unified} />
         </div>
-      ) : (
+      ) : null}
+      {diffState.kind === 'loading' ? (
+        <p className="border border-[var(--color-line)] bg-[var(--color-surface)] p-4 text-sm text-[var(--color-muted)]" data-testid="history-diff-loading">
+          Loading {rangeLabel}…
+        </p>
+      ) : null}
+      {diffState.kind === 'idle' ? (
         <p className="border border-[var(--color-line)] bg-[var(--color-surface)] p-4 text-sm text-[var(--color-muted)]">
           Choose two versions to compare.
         </p>
-      )}
+      ) : null}
     </div>
   );
 }

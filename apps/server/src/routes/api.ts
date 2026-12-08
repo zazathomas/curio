@@ -25,6 +25,7 @@ import {
   browserCheckQuerySchema,
   browserCheckSubmitSchema,
   createTokenSchema,
+  dependencyUpsertSchema,
   forkLockSchema,
   forkSchema,
   duplicateSchema,
@@ -37,6 +38,7 @@ import {
   revokeRequestSchema,
   shareLockSchema,
   shareRequestSchema,
+  slugSchema,
   createProposalSchema,
   mergeProposalSchema,
   rejectProposalSchema,
@@ -106,6 +108,7 @@ import type { AgentRegistry } from '../services/agentRegistry.js';
 import type { AgentInboxService } from '../services/agentInbox.js';
 import type { ReviewInboxService } from '../services/reviewInbox.js';
 import type { BrowserCheckService } from '../services/browserChecks.js';
+import type { DependencyService } from '../services/dependencies.js';
 import type { Broker, UserInboxEvent } from '../services/broker.js';
 import { streamSSE } from 'hono/streaming';
 
@@ -148,6 +151,8 @@ export interface ApiDeps {
   reviewInbox: ReviewInboxService;
   /** Version-specific browser checks (desktop + mobile findings). */
   checks: BrowserCheckService;
+  /** Explicit, permission-checked source pins (artifact dependencies). */
+  dependencies: DependencyService;
   /** Pub/sub broker for user-scoped agent inbox SSE streams and ephemeral live events. */
   broker: Broker;
 }
@@ -267,6 +272,8 @@ export function agentRouteRule(method: string, path: string): AgentRouteRule {
   if (action === 'refresh') return method === 'GET' || method === 'HEAD' ? SCOPE.READ : SCOPE.WRITE;
   // Browser checks: agents may read findings (curio:read); only a reviewer's browser session runs them.
   if (action === 'checks') return method === 'GET' || method === 'HEAD' ? SCOPE.READ : 'human';
+  // Source pins: reading is a read; declaring, re-pinning, and removing are writes.
+  if (action === 'dependencies') return method === 'GET' || method === 'HEAD' ? SCOPE.READ : SCOPE.WRITE;
   if (SHARE_ACTIONS.has(action)) return SCOPE.SHARE;
   return SCOPE.WRITE;
 }
@@ -941,6 +948,30 @@ export function apiRoutes(deps: ApiDeps): Hono<AppEnv> {
   app.get('/api/v1/artifacts/:slug/backlinks', async (c) => {
     const actor = c.get('actor');
     return c.json(await deps.backlinks.list(actor, c.req.param('slug')));
+  });
+
+  /* -------------------- explicit source pins (dependencies) -------------------- */
+
+  /** Declared source pins; each is shown only when the caller can read the source (AC-8). */
+  app.get('/api/v1/artifacts/:slug/dependencies', async (c) => {
+    const actor = c.get('actor');
+    const result = await deps.dependencies.list(actor, c.req.param('slug'));
+    return c.json(result, 200, { 'Cache-Control': 'no-store' });
+  });
+
+  /** Declare or re-pin a source at an exact retained version (signed in, editor or above). */
+  app.put('/api/v1/artifacts/:slug/dependencies', async (c) => {
+    const actor = requireActor(c);
+    const input = parseOrThrow(dependencyUpsertSchema.safeParse(await c.req.json().catch(() => ({}))));
+    const result = await deps.dependencies.declare(actor, c.req.param('slug'), input);
+    return c.json(result, 200, { 'Cache-Control': 'no-store' });
+  });
+
+  /** Remove the pin on one source (signed in, editor or above). */
+  app.delete('/api/v1/artifacts/:slug/dependencies/:source', async (c) => {
+    const actor = requireActor(c);
+    const source = parseOrThrow(slugSchema.safeParse(c.req.param('source')));
+    return c.json(await deps.dependencies.remove(actor, c.req.param('slug'), source));
   });
 
   /* -------------------------- edit proposals -------------------------- */

@@ -3,7 +3,7 @@
  * Mirrors db/migrations/pg/*.sql — migrations are the source of truth at runtime.
  */
 
-import { bigint, bigserial, boolean, index, integer, pgTable, primaryKey, text, uniqueIndex } from 'drizzle-orm/pg-core';
+import { bigint, bigserial, boolean, index, integer, pgTable, primaryKey, text, uniqueIndex, unique } from 'drizzle-orm/pg-core';
 
 export const users = pgTable('users', {
   id: text('id').primaryKey(),
@@ -526,4 +526,24 @@ export const artifactCheckOutcomes = pgTable(
     correctedAfterShareAt: bigint('corrected_after_share_at', { mode: 'number' }),
   },
   (table) => [primaryKey({ columns: [table.artifactId, table.failedVersion] })],
+);
+
+/* ------------- Explicit source pins (dependent → source id + version) ------------- */
+
+/** One editor-declared pin of an exact source version; `artifactId` is the dependent. */
+export const artifactDependencies = pgTable(
+  'artifact_dependencies',
+  {
+    id: text('id').primaryKey(),
+    artifactId: text('artifact_id').notNull(),
+    sourceArtifactId: text('source_artifact_id').notNull(),
+    sourceVersion: integer('source_version').notNull(),
+    declaredBy: text('declared_by').notNull(),
+    createdAt: bigint('created_at', { mode: 'number' }).notNull(),
+    updatedAt: bigint('updated_at', { mode: 'number' }).notNull(),
+  },
+  (table) => [
+    unique('uq_artifact_dependencies_pair').on(table.artifactId, table.sourceArtifactId),
+    index('idx_artifact_dependencies_source').on(table.sourceArtifactId),
+  ],
 );

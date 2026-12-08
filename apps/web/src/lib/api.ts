@@ -417,6 +417,30 @@ export interface BacklinkSummary {
   role: string | null;
 }
 
+/** An explicit pin on an exact version of another artifact (declared by an editor). */
+export interface DependencyView {
+  id: string;
+  source: { slug: string; title: string; type: string; current_version: number };
+  pinned_version: number;
+  /** `current`: the pin is still the source's latest; `changed`: the source has moved on. */
+  status: 'current' | 'changed';
+  /** False once the pinned version fell out of the rolling retention window. */
+  pinned_version_retained: boolean;
+  /** App-relative history link (`/a/<source>/history?from=&to=`) for a changed source. */
+  diff_url: string | null;
+  declared_by: string;
+  created_at: number;
+  updated_at: number;
+}
+
+export interface DependenciesView {
+  slug: string;
+  /** Only pins whose source the caller can read; hidden sources are absent, not counted. */
+  dependencies: DependencyView[];
+  can_edit: boolean;
+  limit: number;
+}
+
 /** M28: living dashboard refresh schedule state. */
 export interface RefreshScheduleSummary {
   connector_tool: string;
@@ -603,6 +627,19 @@ export const api = {
     }),
   backlinks: (slug: string): Promise<{ backlinks: BacklinkSummary[] }> =>
     request(`/api/v1/artifacts/${encodeURIComponent(slug)}/backlinks`),
+
+  /* Explicit source pins (artifact dependencies). */
+  dependencies: (slug: string): Promise<DependenciesView> =>
+    request(`/api/v1/artifacts/${encodeURIComponent(slug)}/dependencies`),
+  declareDependency: (slug: string, input: { source: string; version?: number }): Promise<DependencyView> =>
+    request(`/api/v1/artifacts/${encodeURIComponent(slug)}/dependencies`, {
+      method: 'PUT',
+      body: JSON.stringify(input),
+    }),
+  removeDependency: (slug: string, source: string): Promise<{ deleted: boolean; source_slug: string }> =>
+    request(`/api/v1/artifacts/${encodeURIComponent(slug)}/dependencies/${encodeURIComponent(source)}`, {
+      method: 'DELETE',
+    }),
 
   /** LC-7: copy an owned artifact (content + uploaded assets) into a new artifact. */
   duplicateArtifact: (

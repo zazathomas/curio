@@ -15,6 +15,8 @@ import type {
   ArtifactAsset,
   ArtifactCheckOutcome,
   ArtifactCheckRun,
+  ArtifactDependency,
+  DependencyUpsertOutcome,
   BrowserCheckViewportOutcome,
   Connector,
   EditProposal,
@@ -1356,6 +1358,11 @@ export class Repo {
       await tx.query.run(sql`DELETE FROM agent_runs WHERE artifact_id = ${id}`);
       await tx.query.run(sql`DELETE FROM artifact_check_runs WHERE artifact_id = ${id}`);
       await tx.query.run(sql`DELETE FROM artifact_check_outcomes WHERE artifact_id = ${id}`);
+      // Source pins hang off both endpoints of the edge: drop rows where this artifact is the
+      // dependent or the pinned source, so a purge never leaves a dangling id behind.
+      await tx.query.run(
+        sql`DELETE FROM artifact_dependencies WHERE artifact_id = ${id} OR source_artifact_id = ${id}`,
+      );
       await tx.query.run(sql`DELETE FROM comments WHERE artifact_id = ${id}`);
       await tx.query.run(sql`DELETE FROM pending_edit_requests WHERE artifact_id = ${id}`);
       await tx.query.run(sql`DELETE FROM collab_state WHERE artifact_id = ${id}`);
@@ -2847,6 +2854,84 @@ export class Repo {
       targetSlug: String(row.target_slug),
       createdAt: num(row.created_at),
     }));
+  }
+
+  /* ---------------- explicit source pins (artifact_dependencies) ---------------- */
+
+  private static mapDependency(row: Record<string, unknown>): ArtifactDependency {
+    return {
+      id: String(row.id),
+      artifactId: String(row.artifact_id),
+      sourceArtifactId: String(row.source_artifact_id),
+      sourceVersion: num(row.source_version),
+      declaredBy: String(row.declared_by),
+      createdAt: num(row.created_at),
+      updatedAt: num(row.updated_at),
+    };
+  }
+
+  /** Every pin declared on one artifact, oldest declaration first. */
+  async listDependencies(artifactId: string): Promise<ArtifactDependency[]> {
+    const rows = await this.query.all<Record<string, unknown>>(
+      sql`SELECT * FROM artifact_dependencies WHERE artifact_id = ${artifactId} ORDER BY created_at ASC, id ASC`,
+    );
+    return rows.map(Repo.mapDependency);
+  }
+
+  /**
+   * Declare or re-pin inside one transaction that also enforces the per-artifact cap, so two
+   * concurrent declarations can never both slip through a check-then-insert gap. The
+   * dependent's row is locked first (`FOR UPDATE` on Postgres; SQLite writers already serialize
+   * on `BEGIN IMMEDIATE`) — the same lock a version commit takes — so declarations on one
+   * artifact run one at a time and the second one sees the first one's row. A re-pin never
+   * counts toward the cap.
+   */
+  async upsertDependency(dependency: ArtifactDependency, limit: number): Promise<DependencyUpsertOutcome> {
+    return this.transaction(async (tx) => {
+      const lockClause = this.dialect === 'postgres' ? sql` FOR UPDATE` : sql``;
+      const artifact = await tx.query.get<Record<string, unknown>>(
+        sql`SELECT id FROM artifacts WHERE id = ${dependency.artifactId} AND deleted_at IS NULL${lockClause}`,
+      );
+      // Soft-deleted or purged while the request was in flight: nothing left to pin onto.
+      if (!artifact) return { outcome: 'artifact_gone' };
+      const existing = await tx.query.get<Record<string, unknown>>(
+        sql`SELECT * FROM artifact_dependencies WHERE artifact_id = ${dependency.artifactId} AND source_artifact_id = ${dependency.sourceArtifactId}`,
+      );
+      if (existing) {
+        await tx.query.run(
+          sql`UPDATE artifact_dependencies SET source_version = ${dependency.sourceVersion}, declared_by = ${dependency.declaredBy}, updated_at = ${dependency.updatedAt}
+            WHERE artifact_id = ${dependency.artifactId} AND source_artifact_id = ${dependency.sourceArtifactId}`,
+        );
+        const previousVersion = num(existing.source_version);
+        return {
+          outcome: 'repinned',
+          previousVersion,
+          row: Repo.mapDependency({
+            ...existing,
+            source_version: dependency.sourceVersion,
+            declared_by: dependency.declaredBy,
+            updated_at: dependency.updatedAt,
+          }),
+        };
+      }
+      const countRow = await tx.query.get<Record<string, unknown>>(
+        sql`SELECT COUNT(*) AS count FROM artifact_dependencies WHERE artifact_id = ${dependency.artifactId}`,
+      );
+      if (num(countRow?.count) >= limit) return { outcome: 'limit_reached' };
+      await tx.query.run(
+        sql`INSERT INTO artifact_dependencies (id, artifact_id, source_artifact_id, source_version, declared_by, created_at, updated_at)
+          VALUES (${dependency.id}, ${dependency.artifactId}, ${dependency.sourceArtifactId}, ${dependency.sourceVersion}, ${dependency.declaredBy}, ${dependency.createdAt}, ${dependency.updatedAt})`,
+      );
+      return { outcome: 'declared', row: dependency };
+    });
+  }
+
+  /** Remove the pin on one source; true only when a row was deleted. */
+  async deleteDependency(artifactId: string, sourceArtifactId: string): Promise<boolean> {
+    const { changes } = await this.query.run(
+      sql`DELETE FROM artifact_dependencies WHERE artifact_id = ${artifactId} AND source_artifact_id = ${sourceArtifactId}`,
+    );
+    return changes === 1;
   }
 
   /* ------------------- edit proposals (M24, edit_proposals) ------------------- */

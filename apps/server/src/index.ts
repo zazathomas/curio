@@ -58,6 +58,7 @@ import { AgentRegistry } from './services/agentRegistry.js';
 import { AgentInboxService } from './services/agentInbox.js';
 import { ReviewInboxService } from './services/reviewInbox.js';
 import { BrowserCheckService } from './services/browserChecks.js';
+import { DependencyService } from './services/dependencies.js';
 import { createAssetStore } from './services/assetStore.js';
 import { scimRoutes } from './routes/scim.js';
 import { loadIdentityPlugin } from './auth/plugins/loader.js';
@@ -95,6 +96,8 @@ export interface AppDeps {
   agents: AgentRegistry;
   /** Version-specific browser checks (desktop + mobile findings). */
   checks: BrowserCheckService;
+  /** Explicit, permission-checked source pins (artifact dependencies). */
+  dependencies: DependencyService;
   broker: Broker;
   limiter: RateLimiter;
   logger: Logger;
@@ -278,6 +281,8 @@ export async function createApp(options: CreateAppOptions): Promise<CurioApp> {
   // Version-specific browser checks: measurement only, wired into every effective share.
   const checks = new BrowserCheckService({ repo, policy, config, metrics, logger });
   sharing.setEffectiveShareObserver((artifact) => checks.recordEffectiveShare(artifact));
+  // Explicit source pins: declared by editors, independent of the inferred backlink index.
+  const dependencies = new DependencyService({ repo, policy });
   const comments = new CommentService({
     repo,
     policy,
@@ -623,6 +628,7 @@ export async function createApp(options: CreateAppOptions): Promise<CurioApp> {
     retention,
     agents,
     checks,
+    dependencies,
     broker,
     limiter,
     logger,
@@ -740,6 +746,7 @@ export async function createApp(options: CreateAppOptions): Promise<CurioApp> {
     activity,
     backlinks,
     refresh,
+    dependencies,
   }));
   app.route('/', adminRoutes({ admin, assets, connectors, groups, repo, retention }));
   app.route(
