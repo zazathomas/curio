@@ -1,6 +1,6 @@
 /**
- * Scoped agent credentials (AI-3) and the tool→scope map covering all 25 tools
- * (12 Phase 1 + 7 Phase 2 + 5 Phase 4 + 1 governance).
+ * Scoped agent credentials (AI-3) and the tool→scope map covering all 24 tools
+ * (12 Phase 1 + 7 Phase 2 + 4 Phase 4 + 1 governance).
  */
 
 export const SCOPE = {
@@ -75,7 +75,6 @@ export const PHASE4_TOOLS = [
   'curio_proposals_list',
   'curio_proposal_merge',
   'curio_proposal_reject',
-  'curio_proposal_reapply',
 ] as const;
 
 export type Phase4Tool = (typeof PHASE4_TOOLS)[number];
@@ -113,7 +112,6 @@ export const TOOL_SCOPES: Record<CurioTool, Scope> = {
   curio_proposals_list: SCOPE.READ,
   curio_proposal_merge: SCOPE.WRITE,
   curio_proposal_reject: SCOPE.WRITE,
-  curio_proposal_reapply: SCOPE.WRITE,
   curio_set_governance: SCOPE.SHARE,
 };
 
@@ -152,8 +150,6 @@ export const TOOL_ANNOTATIONS: Record<CurioTool, ToolAnnotations> = {
   // rejecting closes a proposal for good (it can never be reopened).
   curio_proposal_merge: { destructiveHint: true, openWorldHint: false },
   curio_proposal_reject: { destructiveHint: true, openWorldHint: false },
-  // Reapplying only stages a new proposal against the current version; the original is kept.
-  curio_proposal_reapply: { destructiveHint: false, openWorldHint: false },
   // Toggling a lock changes who may edit, fork or share; treated as destructive.
   curio_set_governance: { destructiveHint: true, openWorldHint: false },
 };

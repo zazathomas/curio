@@ -298,7 +298,6 @@ export async function createApp(options: CreateAppOptions): Promise<CurioApp> {
   });
   const pendingEdits = new PendingEditService({ repo, policy, broker, logger });
   // M24: staged edit proposals. The artifact service routes locked agent writes here.
-  // Previews are token-bound with the session secret; checks and reapply feed the metrics registry.
   const proposals = new ProposalService({
     repo,
     policy,
@@ -306,8 +305,6 @@ export async function createApp(options: CreateAppOptions): Promise<CurioApp> {
     artifacts,
     logger,
     baseUrl: config.baseUrl,
-    config,
-    metrics,
   });
   const activity = new ActivityService({ repo, policy });
   // M27: every publish re-indexes the artifact's outgoing `curio://` references.
