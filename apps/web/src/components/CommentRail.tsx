@@ -16,6 +16,7 @@ import {
   type ConnectedAgentView,
 } from '../lib/api';
 import { describeAnchor } from '../lib/anchors';
+import { commentThreadRoot } from '../lib/reviewTargets';
 
 export interface CommentRailProps {
   slug: string;
@@ -36,6 +37,11 @@ export interface CommentRailProps {
   canCancelAnyRun?: boolean;
   /** Ephemeral live runs (latest steps) for always-on agents working on comments. */
   agentProgress?: AgentRunLiveView[] | undefined;
+  /**
+   * Exact comment to reveal and focus (`?comment=<id>`). Its thread is shown even when resolved,
+   * and a comment that is not loaded is simply not revealed (the page reports that case).
+   */
+  focusCommentId?: string | null | undefined;
 }
 
 interface MentionCandidate {
@@ -297,6 +303,7 @@ export function CommentRail({
   canReact = true,
   canCancelAnyRun = false,
   agentProgress = [],
+  focusCommentId = null,
 }: CommentRailProps) {
   const [body, setBody] = useState('');
   const [replyTo, setReplyTo] = useState<string | null>(null);
@@ -310,6 +317,11 @@ export function CommentRail({
   const [savingEdit, setSavingEdit] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [showResolved, setShowResolved] = useState(false);
+  const sectionRef = useRef<HTMLElement | null>(null);
+  // The linked comment is revealed once per id; later comment refreshes must not scroll again.
+  const revealedRef = useRef<string | null>(null);
+  const focusRoot = focusCommentId ? commentThreadRoot(comments, focusCommentId) : null;
+  const focusThreadResolved = focusRoot !== null && focusRoot.resolved_at !== null;
   const [busy, setBusy] = useState(false);
   // Comment ids with a 🚫 cancel request in flight; a second click on one of them is ignored so
   // the reaction is only ever added, never toggled back off, and never sent twice.
@@ -399,6 +411,24 @@ export function CommentRail({
     }
     return total;
   };
+
+  useEffect(() => {
+    if (!focusCommentId || revealedRef.current === `${slug}:${focusCommentId}`) return;
+    if (!focusRoot) return;
+    // A resolved thread is hidden unless "show resolved" is on; turn it on so the card renders,
+    // then let the next run of this effect find the element.
+    if (focusThreadResolved && !showResolved) {
+      setShowResolved(true);
+      return;
+    }
+    const element = sectionRef.current?.querySelector<HTMLElement>(
+      `[data-comment-id="${CSS.escape(focusCommentId)}"]`,
+    );
+    if (!element) return;
+    revealedRef.current = `${slug}:${focusCommentId}`;
+    element.scrollIntoView({ block: 'center', behavior: 'smooth' });
+    element.focus({ preventScroll: true });
+  }, [slug, focusCommentId, focusRoot, focusThreadResolved, showResolved]);
 
   const insertMention = (candidate: MentionCandidate): void => {
     if (!mention) return;
@@ -685,6 +715,7 @@ export function CommentRail({
   const renderCardEntry = (comment: CommentView, depth = 0): React.ReactElement => {
     const mine = isOwnComment(comment);
     const author = comment.author_label ?? comment.author_email ?? 'unknown';
+    const isFocusTarget = comment.id === focusCommentId;
     const bandClass =
       depth === 0
         ? 'curio-chat-item px-3.5 py-2.5'
@@ -694,11 +725,20 @@ export function CommentRail({
 
     return (
       <div
-        className={`${bandClass} text-sm`}
+        className={`${bandClass} text-sm ${
+          isFocusTarget
+            ? 'outline-none ring-2 ring-inset ring-[var(--color-accent)]'
+            : ''
+        }`}
+        // `.curio-chat-item*` set the background outside any layer, so the highlight goes inline.
+        style={isFocusTarget ? { backgroundColor: 'var(--color-accent-soft)' } : undefined}
         data-testid={depth > 0 ? 'comment-reply-bubble' : 'comment-bubble'}
         data-comment-id={comment.id}
+        data-review-target={isFocusTarget ? 'true' : undefined}
         data-depth={depth}
         data-own={mine ? 'true' : 'false'}
+        // Programmatic focus target for the reveal; never an extra tab stop.
+        tabIndex={isFocusTarget ? -1 : undefined}
       >
         <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-[var(--color-muted)]">
           <span className="font-semibold text-[var(--color-ink)]">{author}</span>
@@ -926,7 +966,11 @@ export function CommentRail({
   };
 
   return (
-    <section aria-label="Comments" className="border border-[var(--color-line)] bg-[var(--color-surface)]">
+    <section
+      ref={sectionRef}
+      aria-label="Comments"
+      className="border border-[var(--color-line)] bg-[var(--color-surface)]"
+    >
       <div className="flex items-center gap-2 border-b border-[var(--color-line)] p-3">
         <h2 className="font-mono text-[11px] uppercase tracking-[0.12em] text-[var(--color-muted)]">Comments</h2>
         <label className="ml-auto flex items-center gap-1 text-xs text-[var(--color-muted)]">
