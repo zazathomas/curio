@@ -648,21 +648,78 @@ describe('GET /api/v1/inbox', () => {
     expect((await inbox(harness, owner)).page.items).toEqual([]);
   });
 
-  it('answers 404 for a confirmation artifact only once it is purged', async () => {
+  it('omits confirmations linked to artifacts the requester can no longer reach', async () => {
     harness = await createHarness();
-    const owner = await signIn(harness, 'purge-owner@example.com');
-    const agent = await mintToken(harness, owner.userId, ['curio:read', 'curio:write', 'curio:share']);
-    const queued = await queueConfirmation(harness, agent, 'Purge gate doc');
-    await harness.repo.purgeArtifact(queued.artifactId);
-    const page = await inbox(harness, owner);
-    expect(page.page.items).toHaveLength(1);
-    expect(page.page.items[0]).toMatchObject({
-      kind: 'confirmation',
-      id: queued.id,
-      artifact_slug: null,
-      artifact_title: null,
-      url: `/confirm/${queued.id}`,
+    const owner = await signIn(harness, 'revoke-owner@example.com');
+    const editor = await signIn(harness, 'revoke-editor@example.com');
+    const artifact = await createArtifact(harness, owner, { title: 'Revocable plan' });
+    await grant(harness, artifact.id, editor.email, 'editor');
+    // The grantee's agent asks to share the owner's artifact: the decision is the grantee's.
+    const editorAgent = await mintToken(harness, editor.userId, ['curio:read', 'curio:write', 'curio:share']);
+    const share = await agentRequest(harness, editorAgent, `/api/v1/artifacts/${artifact.slug}/share`, {
+      method: 'POST',
+      body: { emails: ['revoke-reader@example.com'], role: 'viewer' },
     });
+    const pending = (share.body as { pending?: { id: string } }).pending;
+    expect(share.status, JSON.stringify(share.body)).toBe(200);
+    expect(pending?.id).toBeTruthy();
+    expect((await inbox(harness, editor)).page.items.map((item) => item.id)).toEqual([pending!.id]);
+
+    // After the grant is revoked the decision disappears, and with it the artifact title,
+    // slug, and request summary that would otherwise still name the artifact.
+    const revoked = await webRequest(harness, owner, `/api/v1/artifacts/${artifact.slug}/revoke`, {
+      method: 'POST',
+      body: { emails: [editor.email] },
+    });
+    expect(revoked.status).toBe(200);
+    const afterRevoke = await inbox(harness, editor);
+    expect(afterRevoke.page.items).toEqual([]);
+    expect(afterRevoke.text).not.toContain('Revocable plan');
+    expect(afterRevoke.text).not.toContain(artifact.slug);
+    expect(afterRevoke.text).not.toContain(pending!.id);
+    // The decision row itself is untouched: the confirmations surface still owns it.
+    expect((await harness.repo.findPendingActionById(pending!.id))?.resolvedAt).toBeNull();
+
+    // Soft-deleting the artifact hides the owner's own decision too; a purge changes nothing
+    // further. Either way no artifact metadata leaks.
+    const ownerAgent = await mintToken(harness, owner.userId, ['curio:read', 'curio:write', 'curio:share']);
+    const queued = await queueConfirmation(harness, ownerAgent, 'Deletable gate doc');
+    expect((await inbox(harness, owner)).page.items.map((item) => item.id)).toEqual([queued.id]);
+    const removed = await webRequest(harness, owner, `/api/v1/artifacts/${(await harness.repo.findArtifactById(queued.artifactId))!.slug}`, {
+      method: 'DELETE',
+    });
+    expect(removed.status, JSON.stringify(removed.body)).toBe(200);
+    const afterDelete = await inbox(harness, owner);
+    expect(afterDelete.page.items).toEqual([]);
+    expect(afterDelete.text).not.toContain('Deletable gate doc');
+    await harness.repo.purgeArtifact(queued.artifactId);
+    expect((await inbox(harness, owner)).page.items).toEqual([]);
+  });
+
+  it('keeps paging intact when an inaccessible confirmation is dropped from a page', async () => {
+    harness = await createHarness();
+    const owner = await signIn(harness, 'pageconfirm-owner@example.com');
+    const editor = await signIn(harness, 'pageconfirm-editor@example.com');
+    const keptArtifact = await createArtifact(harness, owner, { title: 'Kept gate doc' });
+    const ownerAgent = await mintToken(harness, owner.userId, ['curio:read', 'curio:write', 'curio:share']);
+    const share = await agentRequest(harness, ownerAgent, `/api/v1/artifacts/${keptArtifact.slug}/share`, {
+      method: 'POST',
+      body: { emails: ['pageconfirm-reader@example.com'], role: 'viewer' },
+    });
+    const older = (share.body as { pending?: { id: string } }).pending!.id;
+    await tick();
+    const newer = await queueConfirmation(harness, ownerAgent, 'Dropped gate doc');
+    await harness.repo.transferArtifact(newer.artifactId, editor.userId, Date.now());
+
+    // The newer decision belongs to an artifact the owner no longer reaches; the older one,
+    // on an artifact the owner still owns, is the page's only item, with no further page.
+    const page = await inbox(harness, owner, 'limit=1');
+    expect(page.status, page.text).toBe(200);
+    expect(page.page).toEqual({
+      items: [expect.objectContaining({ kind: 'confirmation', id: older, artifact_slug: keptArtifact.slug })],
+      next_cursor: null,
+    });
+    expect(page.text).not.toContain('Dropped gate doc');
   });
 });
 

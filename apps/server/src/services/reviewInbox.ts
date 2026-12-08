@@ -109,7 +109,7 @@ export class ReviewInboxService {
     const [mentions, proposals, confirmations] = await Promise.all([
       this.mentionItems(actor, viewer, after, wanted, now),
       this.proposalItems(actor, viewer, after, wanted, now),
-      this.confirmationItems(actor, after, wanted, now),
+      this.confirmationItems(actor, viewer, after, wanted, now),
     ]);
     const merged = [...mentions, ...proposals, ...confirmations].sort(compareNewest);
     const items = merged.map((entry) => entry.item).slice(0, limit);
@@ -277,13 +277,12 @@ export class ReviewInboxService {
         ),
       (row) => ({ at: row.createdAt, id: row.id }),
       async (batch) => {
+        // Own browser submissions are already excluded in SQL; what remains needs a role that
+        // may merge or reject (editor or owner, and only the owner under the proposal lock).
         const artifacts = await this.deps.repo.listArtifactsByIds([...new Set(batch.map((row) => row.artifactId))]);
         const roles = await this.rolesFor(viewer, artifacts, now);
         const artifactById = new Map(artifacts.map((artifact) => [artifact.id, artifact]));
-        // The viewer's own agent submissions need their review; their own browser
-        // submissions are work they already did, not something to review.
         const kept = batch.filter((row) => {
-          if (row.authorId === actor.userId && row.authorVia !== 'agent') return false;
           const artifact = artifactById.get(row.artifactId);
           return artifact !== undefined && this.canReview(artifact, roles.get(row.artifactId) ?? null);
         });
@@ -295,8 +294,8 @@ export class ReviewInboxService {
           const email = emailByUserId.get(row.authorId) ?? null;
           const who = row.authorId === actor.userId ? 'Your agent' : authorLabel(email, row.authorVia);
           const stale =
-            row.baseVersion < artifact.currentVersion
-              ? ` It is based on v${row.baseVersion} and the artifact is now at v${artifact.currentVersion}.`
+            row.baseVersion < row.currentVersion
+              ? ` It is based on v${row.baseVersion} and the artifact is now at v${row.currentVersion}.`
               : '';
           return {
             kind: 'proposal' as const,
@@ -317,42 +316,58 @@ export class ReviewInboxService {
     return items.map((item) => ({ item }));
   }
 
-  /** Live (unresolved, unexpired) confirmations the viewer requested through an agent. */
+  /**
+   * Live (unresolved, unexpired) confirmations the viewer requested through an agent. A
+   * decision linked to an artifact is listed only while the viewer can still reach that
+   * artifact: its title, slug, and the request summary (which names the artifact) must not
+   * surface after a grant revocation, ownership transfer, or deletion. Rows the viewer can no
+   * longer act on are dropped inside the paging loop, so the remaining ones keep their place.
+   */
   private async confirmationItems(
     actor: SignedIn,
+    viewer: Viewer,
     after: KeysetPosition | null,
     wanted: number,
     now: number,
   ): Promise<RawItem[]> {
     // `expires_at` is `created_at + TTL` on every row, so it orders exactly like `created_at`.
-    const actions = await this.deps.repo.listLivePendingActionsForUser(actor.userId, {
-      limit: wanted,
-      after: after ? { at: after.at + PENDING_TTL_MS, id: after.id } : null,
-      now,
-    });
-    if (actions.length === 0) return [];
-    const artifacts = await this.deps.repo.listArtifactsByIds([
-      ...new Set(actions.flatMap((action) => (action.artifactId ? [action.artifactId] : []))),
-    ]);
-    const artifactById = new Map(artifacts.map((artifact) => [artifact.id, artifact]));
-    return actions.map((action) => {
-      const artifact = action.artifactId ? artifactById.get(action.artifactId) : undefined;
-      return {
-        item: {
-          kind: 'confirmation' as const,
-          id: action.id,
-          created_at: action.expiresAt - PENDING_TTL_MS,
-          artifact_slug: artifact?.slug ?? null,
-          artifact_title: artifact?.title ?? null,
-          label: summaryOf(action),
-          reason: 'Your agent requested this action; approve or deny it before it expires.',
-          url: `/confirm/${action.id}`,
-          actor_email: actor.email,
-          actor_via: 'agent' as const,
-          expires_at: action.expiresAt,
-        },
-      };
-    });
+    const items = await this.collect<PendingAction, InboxItem>(
+      wanted,
+      after,
+      (position, size) =>
+        this.deps.repo.listLivePendingActionsForUser(actor.userId, {
+          limit: size,
+          after: position ? { at: position.at + PENDING_TTL_MS, id: position.id } : null,
+          now,
+        }),
+      (action) => ({ at: action.expiresAt - PENDING_TTL_MS, id: action.id }),
+      async (batch) => {
+        const artifacts = await this.deps.repo.listArtifactsByIds([
+          ...new Set(batch.flatMap((action) => (action.artifactId ? [action.artifactId] : []))),
+        ]);
+        const roles = await this.rolesFor(viewer, artifacts, now);
+        const artifactById = new Map(artifacts.map((artifact) => [artifact.id, artifact]));
+        return batch
+          .filter((action) => action.artifactId === null || roles.has(action.artifactId))
+          .map((action) => {
+            const artifact = action.artifactId ? artifactById.get(action.artifactId) : undefined;
+            return {
+              kind: 'confirmation' as const,
+              id: action.id,
+              created_at: action.expiresAt - PENDING_TTL_MS,
+              artifact_slug: artifact?.slug ?? null,
+              artifact_title: artifact?.title ?? null,
+              label: summaryOf(action),
+              reason: 'Your agent requested this action; approve or deny it before it expires.',
+              url: `/confirm/${action.id}`,
+              actor_email: actor.email,
+              actor_via: 'agent' as const,
+              expires_at: action.expiresAt,
+            };
+          });
+      },
+    );
+    return items.map((item) => ({ item }));
   }
 
   /**

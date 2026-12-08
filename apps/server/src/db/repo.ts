@@ -104,10 +104,18 @@ export interface MentionCandidateRow {
   createdAt: number;
 }
 
-/** An open proposal joined to its artifact (inbox candidate). */
-export interface ProposalCandidateRow extends EditProposal {
+/** An open proposal joined to its artifact — metadata only, never the proposed payload. */
+export interface ProposalCandidateRow {
+  id: string;
+  artifactId: string;
+  baseVersion: number;
+  title: string;
+  authorId: string;
+  authorVia: string;
+  createdAt: number;
   slug: string;
   artifactTitle: string;
+  currentVersion: number;
 }
 
 export interface ArtifactListFilter {
@@ -2485,8 +2493,10 @@ export class Repo {
 
   /**
    * Open proposals on artifacts the viewer owns, holds an active direct/group grant on, or
-     * reaches through a folder grant, newest first. Workspace-visible templates are readable
-     * by every signed-in viewer, so they are candidates too; the service decides reviewability.
+   * reaches through a folder grant, newest first. Workspace-visible templates are readable
+   * by every signed-in viewer, so they are candidates too; the service decides reviewability.
+   * The viewer's own browser submissions are never reviewable for them and are excluded here.
+   * Only label metadata is projected — never the proposed content.
    */
   async listOpenProposalsForPrincipals(
     principals: { userId: string; emails: string[]; groupIds: string[]; folderIds: string[] },
@@ -2512,10 +2522,12 @@ export class Repo {
     }
     access.push(sql`(a.is_template = ${true} AND a.template_visibility = ${'workspace'})`);
     const rows = await this.query.all<Record<string, unknown>>(
-      sql`SELECT p.*, a.slug, a.title AS artifact_title
+      sql`SELECT p.id, p.artifact_id, p.base_version, p.title, p.author_id, p.author_via, p.created_at,
+                 a.slug, a.title AS artifact_title, a.current_version
         FROM edit_proposals p
         JOIN artifacts a ON a.id = p.artifact_id
         WHERE p.status = 'open'
+          AND NOT (p.author_id = ${principals.userId} AND p.author_via <> 'agent')
           AND a.deleted_at IS NULL
           AND (a.expires_at IS NULL OR a.expires_at > ${now} OR a.legal_hold = ${true})
           AND (${sql.join(access, sql` OR `)})
@@ -2524,9 +2536,16 @@ export class Repo {
         LIMIT ${Math.max(options.limit, 1)}`,
     );
     return rows.map((row) => ({
-      ...mapProposal(row),
+      id: String(row.id),
+      artifactId: String(row.artifact_id),
+      baseVersion: num(row.base_version),
+      title: String(row.title),
+      authorId: String(row.author_id),
+      authorVia: String(row.author_via),
+      createdAt: num(row.created_at),
       slug: String(row.slug),
       artifactTitle: String(row.artifact_title),
+      currentVersion: num(row.current_version),
     }));
   }
 
