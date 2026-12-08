@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react';
 import { CurioSelect } from './CurioSelect';
+import { ArtifactDependencies } from './ArtifactDependencies';
 import * as Dialog from '@radix-ui/react-dialog';
 import {
   api,
@@ -19,7 +20,9 @@ import { expiringSoon, expiryBadge, expiryBadgeClass } from '../lib/expiry';
  *
  * Opens with `i` or the More menu: version integrity (SHA-256 + byte size + MIME),
  * authorship, fork lineage, declared capabilities, sandbox isolation summary, and
- * governance status (visibility, agent share lock, legal hold, folder).
+ * governance status (visibility, agent share lock, legal hold, folder). It also lists the
+ * artifact's explicit source pins (declared by editors, exact versions) separately from the
+ * inferred "Referenced by" backlinks.
  */
 export function InspectDrawer({
   open,
@@ -255,6 +258,8 @@ export function InspectDrawer({
                 </>
               )}
             </section>
+
+            <ArtifactDependencies slug={artifact.slug} />
 
             <section aria-labelledby="inspect-backlinks">
               <h3 id="inspect-backlinks" className="font-mono text-[11px] uppercase tracking-[0.12em] text-[var(--color-muted)]">

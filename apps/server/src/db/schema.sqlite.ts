@@ -3,7 +3,7 @@
  * Mirrors db/migrations/sqlite/*.sql — migrations are the source of truth at runtime.
  */
 
-import { integer, primaryKey, sqliteTable, text, uniqueIndex, index } from 'drizzle-orm/sqlite-core';
+import { integer, primaryKey, sqliteTable, text, uniqueIndex, index, unique } from 'drizzle-orm/sqlite-core';
 
 export const users = sqliteTable('users', {
   id: text('id').primaryKey(),
@@ -526,4 +526,24 @@ export const artifactCheckOutcomes = sqliteTable(
     correctedAfterShareAt: integer('corrected_after_share_at'),
   },
   (table) => [primaryKey({ columns: [table.artifactId, table.failedVersion] })],
+);
+
+/* ------------- Explicit source pins (dependent → source id + version) ------------- */
+
+/** One editor-declared pin of an exact source version; `artifactId` is the dependent. */
+export const artifactDependencies = sqliteTable(
+  'artifact_dependencies',
+  {
+    id: text('id').primaryKey(),
+    artifactId: text('artifact_id').notNull(),
+    sourceArtifactId: text('source_artifact_id').notNull(),
+    sourceVersion: integer('source_version').notNull(),
+    declaredBy: text('declared_by').notNull(),
+    createdAt: integer('created_at').notNull(),
+    updatedAt: integer('updated_at').notNull(),
+  },
+  (table) => [
+    unique('uq_artifact_dependencies_pair').on(table.artifactId, table.sourceArtifactId),
+    index('idx_artifact_dependencies_source').on(table.sourceArtifactId),
+  ],
 );

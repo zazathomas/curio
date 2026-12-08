@@ -15,6 +15,7 @@ import type {
   ArtifactAsset,
   ArtifactCheckOutcome,
   ArtifactCheckRun,
+  ArtifactDependency,
   BrowserCheckViewportOutcome,
   Connector,
   EditProposal,
@@ -1356,6 +1357,11 @@ export class Repo {
       await tx.query.run(sql`DELETE FROM agent_runs WHERE artifact_id = ${id}`);
       await tx.query.run(sql`DELETE FROM artifact_check_runs WHERE artifact_id = ${id}`);
       await tx.query.run(sql`DELETE FROM artifact_check_outcomes WHERE artifact_id = ${id}`);
+      // Source pins hang off both endpoints of the edge: drop rows where this artifact is the
+      // dependent or the pinned source, so a purge never leaves a dangling id behind.
+      await tx.query.run(
+        sql`DELETE FROM artifact_dependencies WHERE artifact_id = ${id} OR source_artifact_id = ${id}`,
+      );
       await tx.query.run(sql`DELETE FROM comments WHERE artifact_id = ${id}`);
       await tx.query.run(sql`DELETE FROM pending_edit_requests WHERE artifact_id = ${id}`);
       await tx.query.run(sql`DELETE FROM collab_state WHERE artifact_id = ${id}`);
@@ -2847,6 +2853,62 @@ export class Repo {
       targetSlug: String(row.target_slug),
       createdAt: num(row.created_at),
     }));
+  }
+
+  /* ---------------- explicit source pins (artifact_dependencies) ---------------- */
+
+  private static mapDependency(row: Record<string, unknown>): ArtifactDependency {
+    return {
+      id: String(row.id),
+      artifactId: String(row.artifact_id),
+      sourceArtifactId: String(row.source_artifact_id),
+      sourceVersion: num(row.source_version),
+      declaredBy: String(row.declared_by),
+      createdAt: num(row.created_at),
+      updatedAt: num(row.updated_at),
+    };
+  }
+
+  /** Every pin declared on one artifact, oldest declaration first. */
+  async listDependencies(artifactId: string): Promise<ArtifactDependency[]> {
+    const rows = await this.query.all<Record<string, unknown>>(
+      sql`SELECT * FROM artifact_dependencies WHERE artifact_id = ${artifactId} ORDER BY created_at ASC, id ASC`,
+    );
+    return rows.map(Repo.mapDependency);
+  }
+
+  async countDependencies(artifactId: string): Promise<number> {
+    const row = await this.query.get<Record<string, unknown>>(
+      sql`SELECT COUNT(*) AS count FROM artifact_dependencies WHERE artifact_id = ${artifactId}`,
+    );
+    return num(row?.count);
+  }
+
+  async findDependency(artifactId: string, sourceArtifactId: string): Promise<ArtifactDependency | undefined> {
+    const row = await this.query.get<Record<string, unknown>>(
+      sql`SELECT * FROM artifact_dependencies WHERE artifact_id = ${artifactId} AND source_artifact_id = ${sourceArtifactId}`,
+    );
+    return row ? Repo.mapDependency(row) : undefined;
+  }
+
+  /** Declare or re-pin: a second declaration for the same (dependent, source) moves the version in place. */
+  async upsertDependency(dependency: ArtifactDependency): Promise<void> {
+    await this.query.run(
+      sql`INSERT INTO artifact_dependencies (id, artifact_id, source_artifact_id, source_version, declared_by, created_at, updated_at)
+        VALUES (${dependency.id}, ${dependency.artifactId}, ${dependency.sourceArtifactId}, ${dependency.sourceVersion}, ${dependency.declaredBy}, ${dependency.createdAt}, ${dependency.updatedAt})
+        ON CONFLICT (artifact_id, source_artifact_id) DO UPDATE SET
+          source_version = ${dependency.sourceVersion},
+          declared_by = ${dependency.declaredBy},
+          updated_at = ${dependency.updatedAt}`,
+    );
+  }
+
+  /** Remove the pin on one source; true only when a row was deleted. */
+  async deleteDependency(artifactId: string, sourceArtifactId: string): Promise<boolean> {
+    const { changes } = await this.query.run(
+      sql`DELETE FROM artifact_dependencies WHERE artifact_id = ${artifactId} AND source_artifact_id = ${sourceArtifactId}`,
+    );
+    return changes === 1;
   }
 
   /* ------------------- edit proposals (M24, edit_proposals) ------------------- */

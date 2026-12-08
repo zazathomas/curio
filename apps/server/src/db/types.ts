@@ -320,6 +320,26 @@ export interface ArtifactLink {
   createdAt: number;
 }
 
+/* ----------------- Explicit source pins (artifact_dependencies) ------------- */
+
+/**
+ * An editor-declared pin of one exact source version. Independent of the inferred backlink
+ * index above: the dependent artifact states which revision of another artifact it was
+ * checked against. Slugs and titles are never stored here — they are joined at read time
+ * behind the viewer's own access to the source.
+ */
+export interface ArtifactDependency {
+  id: string;
+  /** The dependent artifact (where the pin is declared). */
+  artifactId: string;
+  sourceArtifactId: string;
+  /** Exact source version the dependent was checked against. */
+  sourceVersion: number;
+  declaredBy: string;
+  createdAt: number;
+  updatedAt: number;
+}
+
 /* --------------------- Phase 4: living refresh (M28) ---------------------- */
 
 export type RefreshTargetKind = 'bundle_file' | 'storage_key';

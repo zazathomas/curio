@@ -890,6 +890,29 @@ export const browserCheckQuerySchema = z
   .strict();
 export type BrowserCheckQuery = z.infer<typeof browserCheckQuerySchema>;
 
+/* ------------------------------------------------------------------ */
+/* Explicit source pins: an artifact declares that it was checked       */
+/* against an exact version of another artifact. Pins are declared by   */
+/* editors independently of the inferred `curio://` backlink index and  */
+/* are only shown to viewers who can read the source's history.         */
+/* ------------------------------------------------------------------ */
+
+/** Upper bound on declared source pins per artifact (AI-7: limit errors name it). */
+export const MAX_DEPENDENCIES_PER_ARTIFACT = 50;
+
+/** `PUT /api/v1/artifacts/:slug/dependencies`; omitting `version` pins the source's current version. */
+export const dependencyUpsertSchema = z
+  .object({
+    source: slugSchema,
+    version: z.coerce.number().int().positive().optional(),
+  })
+  .strict();
+export type DependencyUpsertInput = z.infer<typeof dependencyUpsertSchema>;
+
+/** `current`: the pinned version is still the source's latest; `changed`: the source has moved on. */
+export const dependencyStatusSchema = z.enum(['current', 'changed']);
+export type DependencyStatus = z.infer<typeof dependencyStatusSchema>;
+
 export const createCommentSchema = z
   .object({
     body: z.string().trim().min(1, 'Comment body is required.').max(10000),
