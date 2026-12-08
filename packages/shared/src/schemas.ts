@@ -1265,6 +1265,29 @@ export const activityQuerySchema = z.object({
 });
 
 /* ------------------------------------------------------------------ */
+/* Personal review inbox: open mentions, reviewable proposals, live    */
+/* confirmations for one signed-in human (never the general activity   */
+/* feed). Inputs for `GET /api/v1/inbox`, `DELETE /api/v1/inbox/mentions/:id`, */
+/* and the exact comment-thread read.                                   */
+/* ------------------------------------------------------------------ */
+
+export const inboxQuerySchema = z
+  .object({
+    limit: z.coerce.number().int().min(1).max(100).default(50),
+    /** Opaque keyset cursor returned as `next_cursor` by the previous page. */
+    cursor: z.string().min(1).max(2000).optional(),
+  })
+  .strict();
+
+export type InboxQuery = z.infer<typeof inboxQuerySchema>;
+
+/** `:id` of `DELETE /api/v1/inbox/mentions/:id` — the mentioned comment's id. */
+export const inboxMentionDismissSchema = z.object({ id: z.string().uuid() }).strict();
+
+/** `:id` of `GET /api/v1/artifacts/:slug/comments/:id/thread`. */
+export const commentThreadParamsSchema = z.object({ id: z.string().uuid() }).strict();
+
+/* ------------------------------------------------------------------ */
 /* Phase 4: templates & backlinks (M27).                               */
 /* ------------------------------------------------------------------ */
 

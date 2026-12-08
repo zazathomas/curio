@@ -89,6 +89,27 @@ function mapGroupMember(row: Record<string, unknown>): GroupMember {
   };
 }
 
+/** Opaque keyset position (`created_at`, then `id`) shared by the inbox cursors. */
+export interface KeysetPosition {
+  at: number;
+  id: string;
+}
+
+/** One `@mention` row addressed to a principal, joined to its comment (inbox candidate). */
+export interface MentionCandidateRow {
+  commentId: string;
+  principalKind: 'email' | 'group';
+  principal: string;
+  artifactId: string;
+  createdAt: number;
+}
+
+/** An open proposal joined to its artifact (inbox candidate). */
+export interface ProposalCandidateRow extends EditProposal {
+  slug: string;
+  artifactTitle: string;
+}
+
 export interface ArtifactListFilter {
   scope: 'mine' | 'shared' | 'public' | 'session' | 'folder' | 'templates';
   userId?: string | null;
@@ -496,6 +517,15 @@ export function decodeCursor(cursor: string): { updatedAt: number; id: string } 
   } catch {
     return null;
   }
+}
+
+/**
+ * Strictly-after predicate for a `(createdAt, id)` keyset, newest first: rows older than
+ * the position, or created in the same millisecond with a greater id (ids sort descending).
+ */
+function keysetClause(after: KeysetPosition | null | undefined, atColumn: SQL, idColumn: SQL): SQL {
+  if (!after) return sql``;
+  return sql`AND (${atColumn} < ${after.at} OR (${atColumn} = ${after.at} AND ${idColumn} < ${after.id}))`;
 }
 
 /** `WHERE` body shared by every audit_log read path so filters behave identically. */
@@ -1293,6 +1323,9 @@ export class Repo {
       await tx.query.run(
         sql`DELETE FROM comment_mentions WHERE comment_id IN (SELECT id FROM comments WHERE artifact_id = ${id})`,
       );
+      await tx.query.run(
+        sql`DELETE FROM inbox_mention_dismissals WHERE comment_id IN (SELECT id FROM comments WHERE artifact_id = ${id})`,
+      );
       // Run summaries reference both the artifact and its comments; remove them before either row.
       await tx.query.run(sql`DELETE FROM agent_runs WHERE artifact_id = ${id}`);
       await tx.query.run(sql`DELETE FROM comments WHERE artifact_id = ${id}`);
@@ -2015,6 +2048,16 @@ export class Repo {
     return row ? mapComment(row) : undefined;
   }
 
+  /** Several comments by id in one query (inbox thread checks); missing ids are simply absent. */
+  async findCommentsByIds(ids: string[]): Promise<Comment[]> {
+    const unique = [...new Set(ids)];
+    if (unique.length === 0) return [];
+    const rows = await this.query.all<Record<string, unknown>>(
+      sql`SELECT * FROM comments WHERE id IN (${sql.join(unique.map((id) => sql`${id}`), sql`, `)})`,
+    );
+    return rows.map(mapComment);
+  }
+
   async updateCommentBody(artifactId: string, commentId: string, body: string): Promise<boolean> {
     const { changes } = await this.query.run(
       sql`UPDATE comments SET body = ${body} WHERE id = ${commentId} AND artifact_id = ${artifactId}`,
@@ -2055,6 +2098,10 @@ export class Repo {
       // Run summaries hang off every comment in the tree, not only the root.
       await tx.query.run(
         sql`DELETE FROM agent_runs WHERE comment_id IN (${sql.join(ids.map((id) => sql`${id}`), sql`, `)})`,
+      );
+      // Personal inbox dismissals reference the comments about to disappear.
+      await tx.query.run(
+        sql`DELETE FROM inbox_mention_dismissals WHERE comment_id IN (${sql.join(ids.map((id) => sql`${id}`), sql`, `)})`,
       );
       for (const id of bottomUp) {
         await tx.query.run(sql`DELETE FROM comment_reactions WHERE comment_id = ${id}`);
@@ -2388,6 +2435,162 @@ export class Repo {
       principalKind: String(row.principal_kind) as CommentMention['principalKind'],
       principal: String(row.principal),
     }));
+  }
+
+  /* --------------- personal review inbox (mention dismissals) -------------- */
+
+  /**
+   * Mentions addressed to any of the viewer's principals (lower-cased emails or group
+   * ids) on live, non-public artifacts, newest first. Each row is one matching principal, so
+   * a comment that addresses several of the viewer's principals appears once per principal.
+   */
+  async listMentionsForPrincipals(
+    principals: { emails: string[]; groupIds: string[] },
+    options: { limit: number; after?: KeysetPosition | null; now?: number },
+  ): Promise<MentionCandidateRow[]> {
+    const clauses: SQL[] = [];
+    if (principals.emails.length > 0) {
+      clauses.push(
+        sql`(m.principal_kind = 'email' AND m.principal IN (${sql.join(principals.emails.map((email) => sql`${email}`), sql`, `)}))`,
+      );
+    }
+    if (principals.groupIds.length > 0) {
+      clauses.push(
+        sql`(m.principal_kind = 'group' AND m.principal IN (${sql.join(principals.groupIds.map((id) => sql`${id}`), sql`, `)}))`,
+      );
+    }
+    if (clauses.length === 0) return [];
+    const now = options.now ?? Date.now();
+    const rows = await this.query.all<Record<string, unknown>>(
+      sql`SELECT m.comment_id, m.principal_kind, m.principal, c.artifact_id, c.created_at
+        FROM comment_mentions m
+        JOIN comments c ON c.id = m.comment_id
+        JOIN artifacts a ON a.id = c.artifact_id
+        WHERE (${sql.join(clauses, sql` OR `)})
+          AND a.deleted_at IS NULL
+          AND a.public = ${false}
+          AND (a.expires_at IS NULL OR a.expires_at > ${now} OR a.legal_hold = ${true})
+          ${keysetClause(options.after, sql`c.created_at`, sql`c.id`)}
+        ORDER BY c.created_at DESC, c.id DESC
+        LIMIT ${Math.max(options.limit, 1)}`,
+    );
+    return rows.map((row) => ({
+      commentId: String(row.comment_id),
+      principalKind: String(row.principal_kind) as 'email' | 'group',
+      principal: String(row.principal),
+      artifactId: String(row.artifact_id),
+      createdAt: num(row.created_at),
+    }));
+  }
+
+  /**
+   * Open proposals on artifacts the viewer owns, holds an active direct/group grant on, or
+     * reaches through a folder grant, newest first. Workspace-visible templates are readable
+     * by every signed-in viewer, so they are candidates too; the service decides reviewability.
+   */
+  async listOpenProposalsForPrincipals(
+    principals: { userId: string; emails: string[]; groupIds: string[]; folderIds: string[] },
+    options: { limit: number; after?: KeysetPosition | null; now?: number },
+  ): Promise<ProposalCandidateRow[]> {
+    const now = options.now ?? Date.now();
+    const access: SQL[] = [sql`a.owner_id = ${principals.userId}`];
+    const principalClauses: SQL[] = [
+      ...principals.emails.map(
+        (email) => sql`(g.principal_kind = 'email' AND g.principal = ${email})`,
+      ),
+      ...principals.groupIds.map(
+        (id) => sql`(g.principal_kind = 'group' AND g.principal = ${id})`,
+      ),
+    ];
+    if (principalClauses.length > 0) {
+      access.push(
+        sql`EXISTS (SELECT 1 FROM grants g WHERE g.artifact_id = a.id AND g.status = 'active' AND (g.expires_at IS NULL OR g.expires_at > ${now}) AND (${sql.join(principalClauses, sql` OR `)}))`,
+      );
+    }
+    if (principals.folderIds.length > 0) {
+      access.push(sql`a.folder_id IN (${sql.join(principals.folderIds.map((id) => sql`${id}`), sql`, `)})`);
+    }
+    access.push(sql`(a.is_template = ${true} AND a.template_visibility = ${'workspace'})`);
+    const rows = await this.query.all<Record<string, unknown>>(
+      sql`SELECT p.*, a.slug, a.title AS artifact_title
+        FROM edit_proposals p
+        JOIN artifacts a ON a.id = p.artifact_id
+        WHERE p.status = 'open'
+          AND a.deleted_at IS NULL
+          AND (a.expires_at IS NULL OR a.expires_at > ${now} OR a.legal_hold = ${true})
+          AND (${sql.join(access, sql` OR `)})
+          ${keysetClause(options.after, sql`p.created_at`, sql`p.id`)}
+        ORDER BY p.created_at DESC, p.id DESC
+        LIMIT ${Math.max(options.limit, 1)}`,
+    );
+    return rows.map((row) => ({
+      ...mapProposal(row),
+      slug: String(row.slug),
+      artifactTitle: String(row.artifact_title),
+    }));
+  }
+
+  /**
+   * Unresolved, unexpired confirmations requested by `userId`, newest first. The table has
+   * no `created_at`; `expires_at` is `created_at + TTL` for every row, so it orders identically
+   * and `after.at` is compared against it.
+   */
+  async listLivePendingActionsForUser(
+    userId: string,
+    options: { limit: number; after?: KeysetPosition | null; now?: number },
+  ): Promise<PendingAction[]> {
+    const now = options.now ?? Date.now();
+    const rows = await this.query.all<Record<string, unknown>>(
+      sql`SELECT * FROM pending_actions
+        WHERE requested_by = ${userId}
+          AND resolved_at IS NULL
+          AND expires_at > ${now}
+          ${keysetClause(options.after, sql`expires_at`, sql`id`)}
+        ORDER BY expires_at DESC, id DESC
+        LIMIT ${Math.max(options.limit, 1)}`,
+    );
+    return rows.map(mapPendingAction);
+  }
+
+  /** Artifacts by id in one query, in any state; callers apply their own visibility rules. */
+  async listArtifactsByIds(ids: string[]): Promise<Artifact[]> {
+    const unique = [...new Set(ids)];
+    if (unique.length === 0) return [];
+    const rows = await this.query.all<Record<string, unknown>>(
+      sql`SELECT * FROM artifacts WHERE id IN (${sql.join(unique.map((id) => sql`${id}`), sql`, `)})`,
+    );
+    return rows.map(mapArtifact);
+  }
+
+  /** Every grant on several artifacts in one query (batched effective-role resolution). */
+  async listGrantsForArtifacts(artifactIds: string[]): Promise<Grant[]> {
+    const unique = [...new Set(artifactIds)];
+    if (unique.length === 0) return [];
+    const rows = await this.query.all<Record<string, unknown>>(
+      sql`SELECT * FROM grants WHERE artifact_id IN (${sql.join(unique.map((id) => sql`${id}`), sql`, `)}) ORDER BY invited_at ASC`,
+    );
+    return rows.map(mapGrant);
+  }
+
+  /** Idempotent personal dismissal of one mention; true only when this call inserted the row. */
+  async insertMentionDismissal(userId: string, commentId: string, ts: number): Promise<boolean> {
+    const { changes } = await this.query.run(
+      sql`INSERT INTO inbox_mention_dismissals (user_id, comment_id, dismissed_at)
+        VALUES (${userId}, ${commentId}, ${ts})
+        ON CONFLICT (user_id, comment_id) DO NOTHING`,
+    );
+    return changes > 0;
+  }
+
+  /** Comment ids among `commentIds` that `userId` has dismissed. */
+  async listMentionDismissals(userId: string, commentIds: string[]): Promise<string[]> {
+    const unique = [...new Set(commentIds)];
+    if (unique.length === 0) return [];
+    const rows = await this.query.all<Record<string, unknown>>(
+      sql`SELECT comment_id FROM inbox_mention_dismissals
+        WHERE user_id = ${userId} AND comment_id IN (${sql.join(unique.map((id) => sql`${id}`), sql`, `)})`,
+    );
+    return rows.map((row) => String(row.comment_id));
   }
 
   /* --------------- living dashboard refresh schedules (M28) --------------- */

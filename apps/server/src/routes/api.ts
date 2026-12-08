@@ -47,6 +47,9 @@ import {
   agentRunSchema,
   reactionSchema,
   activityQuerySchema,
+  inboxQuerySchema,
+  inboxMentionDismissSchema,
+  commentThreadParamsSchema,
   templateToggleSchema,
   saveAsTemplateSchema,
   instantiateSchema,
@@ -99,6 +102,7 @@ import type { BacklinkService } from '../services/backlinks.js';
 import type { RefreshService } from '../services/refresh.js';
 import type { AgentRegistry } from '../services/agentRegistry.js';
 import type { AgentInboxService } from '../services/agentInbox.js';
+import type { ReviewInboxService } from '../services/reviewInbox.js';
 import type { Broker, UserInboxEvent } from '../services/broker.js';
 import { streamSSE } from 'hono/streaming';
 
@@ -137,6 +141,8 @@ export interface ApiDeps {
   agents: AgentRegistry;
   /** Inbox replay shared by the SSE stream and the one-shot reconcile endpoint. */
   agentInbox: AgentInboxService;
+  /** Personal review inbox (mentions, reviewable proposals, live confirmations). */
+  reviewInbox: ReviewInboxService;
   /** Pub/sub broker for user-scoped agent inbox SSE streams and ephemeral live events. */
   broker: Broker;
 }
@@ -191,7 +197,15 @@ function absoluteUrl(config: AppConfig, slug: string): string {
  */
 export type AgentRouteRule = Scope | 'human' | null;
 
-const HUMAN_ONLY_PREFIXES = ['/api/v1/confirmations', '/api/v1/tokens', '/api/v1/sessions', '/api/v1/aliases'];
+const HUMAN_ONLY_PREFIXES = [
+  '/api/v1/confirmations',
+  '/api/v1/tokens',
+  '/api/v1/sessions',
+  '/api/v1/aliases',
+  // The personal review inbox is a browser surface; agents reconcile through
+  // `/api/v1/agents/inbox` instead.
+  '/api/v1/inbox',
+];
 
 const SHARE_ACTIONS = new Set(['share', 'revoke', 'public', 'share-lock']);
 
@@ -1213,6 +1227,18 @@ export function apiRoutes(deps: ApiDeps): Hono<AppEnv> {
     return c.json({ comments });
   });
 
+  /**
+   * Exact read of one comment thread (the comment and its ancestors) for a viewer who can
+   * read comments on `slug`. Never answers for another artifact's comment or while the
+   * artifact has a public link (CO-3); agents get exactly the read access they already hold.
+   */
+  app.get('/api/v1/artifacts/:slug/comments/:id/thread', async (c) => {
+    const actor = c.get('actor');
+    const params = parseOrThrow(commentThreadParamsSchema.safeParse({ id: c.req.param('id') }));
+    c.header('Cache-Control', 'no-store');
+    return c.json(await deps.comments.thread(actor, c.req.param('slug'), params.id));
+  });
+
   app.post('/api/v1/artifacts/:slug/comments', async (c) => {
     const actor = requireActor(c);
     const body = parseOrThrow(createCommentSchema.safeParse(await c.req.json().catch(() => ({}))));
@@ -1464,6 +1490,29 @@ export function apiRoutes(deps: ApiDeps): Hono<AppEnv> {
       activityQuerySchema.safeParse(Object.fromEntries(new URL(c.req.url).searchParams)),
     );
     return c.json(await deps.activity.list(actor, c.req.param('slug'), { limit: query.limit }));
+  });
+
+  /* ---------------------- personal review inbox ---------------------- */
+
+  /**
+   * Signed-in humans only (`agentRouteRule` refuses tokens): open mentions, reviewable
+   * proposals, and live confirmations, newest first with keyset paging. Never cached, since
+   * eligibility follows the viewer's live permissions.
+   */
+  app.get('/api/v1/inbox', async (c) => {
+    const actor = requireActor(c);
+    const query = parseOrThrow(inboxQuerySchema.safeParse(Object.fromEntries(new URL(c.req.url).searchParams)));
+    const page = await deps.reviewInbox.list(actor, { limit: query.limit, cursor: query.cursor });
+    c.header('Cache-Control', 'no-store');
+    return c.json(page);
+  });
+
+  /** Dismiss one mention for the calling user only (idempotent; audited). */
+  app.delete('/api/v1/inbox/mentions/:id', async (c) => {
+    const actor = requireActor(c);
+    const params = parseOrThrow(inboxMentionDismissSchema.safeParse({ id: c.req.param('id') }));
+    c.header('Cache-Control', 'no-store');
+    return c.json(await deps.reviewInbox.dismissMention(actor, params.id));
   });
 
   /** Manual "save named version" for a live co-editing room (VS-5). */
