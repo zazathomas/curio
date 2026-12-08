@@ -5,7 +5,9 @@ import { EmptyState } from '../components/EmptyState';
 import { ErrorPage } from '../components/ErrorPage';
 import { SkeletonRow } from '../components/Skeleton';
 import { useAnnounce } from '../components/LiveAnnouncer';
+import { ReviewItemHandoff } from '../components/ReviewItemHandoff';
 import { api, ApiError, type InboxItem, type InboxItemKind, type MeResponse } from '../lib/api';
+import type { ReviewTarget } from '../lib/reviewTargets';
 
 export interface ReviewInboxPageProps {
   me: MeResponse | null;
@@ -302,10 +304,18 @@ export function ReviewInboxPage({ me }: ReviewInboxPageProps) {
   );
 }
 
+/** The exact review item an inbox row points at, for the agent handoff; confirmations have none. */
+export function inboxHandoffTarget(item: InboxItem): { slug: string; target: ReviewTarget } | null {
+  if (item.artifact_slug === null) return null;
+  if (item.kind === 'mention') return { slug: item.artifact_slug, target: { kind: 'comment', id: item.id } };
+  if (item.kind === 'proposal') return { slug: item.artifact_slug, target: { kind: 'proposal', id: item.id } };
+  return null;
+}
+
 /**
  * One inbox row: kind, the recognizable target (as the link to the exact destination), when it
  * arrived, and why it is here. Only a mention offers a dismissal; a confirmation is decided on
- * its own page, never from here.
+ * its own page, never from here. Mentions and proposals offer an exact "Copy for agent".
  */
 function InboxRow({
   item,
@@ -320,6 +330,7 @@ function InboxRow({
 }) {
   const reasonId = useId();
   const isMention = item.kind === 'mention';
+  const handoff = inboxHandoffTarget(item);
   const created = new Date(item.created_at);
   return (
     <li
@@ -391,6 +402,11 @@ function InboxRow({
         >
           {dismissing ? 'Dismissing…' : 'Dismiss'}
         </button>
+      ) : null}
+      {/* The copy names this row's item exactly (its server-authored link); it is never offered for a
+          confirmation, which has no comment or proposal to hand over. */}
+      {handoff ? (
+        <ReviewItemHandoff slug={handoff.slug} target={handoff.target} url={item.url} label={item.label} />
       ) : null}
     </li>
   );
