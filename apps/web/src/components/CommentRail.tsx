@@ -16,7 +16,9 @@ import {
   type ConnectedAgentView,
 } from '../lib/api';
 import { describeAnchor } from '../lib/anchors';
+import { reviewItemPath } from '../lib/handoff';
 import { commentThreadRoot } from '../lib/reviewTargets';
+import { ReviewItemHandoff } from './ReviewItemHandoff';
 
 export interface CommentRailProps {
   slug: string;
@@ -918,7 +920,7 @@ export function CommentRail({
     const visited = new Set<string>([thread.id]);
     return (
       <li key={thread.id} className="curio-chat-card text-sm">
-        <div className="curio-chat-card-header flex items-center justify-between gap-2 px-3 py-2 text-xs">
+        <div className="curio-chat-card-header flex flex-wrap items-center justify-between gap-2 px-3 py-2 text-xs">
           {thread.anchor ? (
             <button
               type="button"
@@ -944,6 +946,15 @@ export function CommentRail({
               ✓ Resolve
             </button>
           ) : null}
+          {/* Exact handoff of this thread (fetched afresh on click); separate from "Send to agent",
+              which posts a new comment addressed to connected agents. */}
+          <ReviewItemHandoff
+            slug={slug}
+            target={{ kind: 'comment', id: thread.id }}
+            url={reviewItemPath(slug, { kind: 'comment', id: thread.id })}
+            label={`comment by ${thread.author_label ?? thread.author_email ?? 'unknown'}`}
+            className="shrink-0"
+          />
         </div>
 
         {renderCardEntry(thread, 0)}

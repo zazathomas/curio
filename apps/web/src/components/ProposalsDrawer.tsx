@@ -1,8 +1,10 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import * as Dialog from '@radix-ui/react-dialog';
 import { api, ApiError, type EditProposalSummary } from '../lib/api';
+import { reviewItemPath } from '../lib/handoff';
 import { mergePinnedProposal, proposalTabFor, selectProposalOnLoad } from '../lib/reviewTargets';
 import { DiffView } from './DiffView';
+import { ReviewItemHandoff } from './ReviewItemHandoff';
 
 /**
  * Proposals review drawer (M24).
@@ -15,6 +17,8 @@ import { DiffView } from './DiffView';
  * A link may name the exact proposal to show (`?proposal=<id>`). That target stays selected for
  * the whole visit even when it sits beyond the loaded page (its diff is fetched by id) and even
  * when it no longer exists (nothing is selected in its place), until the reviewer picks a row.
+ * The selected proposal offers "Copy for agent": an exact, freshly fetched handoff (see
+ * `ReviewItemHandoff`), never a copy of whatever diff was last rendered.
  */
 export function ProposalsDrawer({
   slug,
@@ -384,30 +388,41 @@ export function ProposalsDrawer({
                   </div>
                 ) : null}
 
-                {active.status === 'open' && canReview ? (
-                  <div className="flex flex-wrap gap-2">
-                    <button
-                      type="button"
-                      onClick={() => void merge(active.id)}
-                      disabled={busy}
-                      className="border border-[var(--color-ink)] bg-[var(--color-ink)] px-3 py-1.5 text-sm font-medium text-[var(--color-ink-inverted)] hover:bg-[var(--color-ink-soft)] disabled:opacity-60"
-                      data-testid="proposal-accept"
-                      data-touch-target
-                    >
-                      Accept &amp; merge
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => void reject(active.id)}
-                      disabled={busy}
-                      className="border border-[var(--color-danger)] px-3 py-1.5 text-sm text-[var(--color-danger)] hover:bg-[var(--color-danger-soft)] disabled:opacity-60"
-                      data-testid="proposal-reject"
-                      data-touch-target
-                    >
-                      Reject
-                    </button>
-                  </div>
-                ) : null}
+                <div className="flex flex-wrap items-center gap-2">
+                  {active.status === 'open' && canReview ? (
+                    <>
+                      <button
+                        type="button"
+                        onClick={() => void merge(active.id)}
+                        disabled={busy}
+                        className="border border-[var(--color-ink)] bg-[var(--color-ink)] px-3 py-1.5 text-sm font-medium text-[var(--color-ink-inverted)] hover:bg-[var(--color-ink-soft)] disabled:opacity-60"
+                        data-testid="proposal-accept"
+                        data-touch-target
+                      >
+                        Accept &amp; merge
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => void reject(active.id)}
+                        disabled={busy}
+                        className="border border-[var(--color-danger)] px-3 py-1.5 text-sm text-[var(--color-danger)] hover:bg-[var(--color-danger-soft)] disabled:opacity-60"
+                        data-testid="proposal-reject"
+                        data-touch-target
+                      >
+                        Reject
+                      </button>
+                    </>
+                  ) : null}
+                  {/* Keyed per proposal so an in-flight copy for a row the reviewer left never
+                      lands on the next one's button or clipboard. */}
+                  <ReviewItemHandoff
+                    key={active.id}
+                    slug={slug}
+                    target={{ kind: 'proposal', id: active.id }}
+                    url={reviewItemPath(slug, { kind: 'proposal', id: active.id })}
+                    label={active.title}
+                  />
+                </div>
 
                 {/* A stale link is already explained above; its 404 text would only repeat it. */}
                 {diffError && !targetUnavailable ? (
