@@ -965,6 +965,12 @@ export function apiRoutes(deps: ApiDeps): Hono<AppEnv> {
     return c.json(await deps.proposals.diff(actor, c.req.param('slug'), c.req.param('id')));
   });
 
+  /** Bounded base/staged slide payload of a slides proposal (aligned and rendered by the client). */
+  app.get('/api/v1/artifacts/:slug/proposals/:id/slide-diff', async (c) => {
+    const actor = c.get('actor');
+    return c.json(await deps.proposals.slideDiff(actor, c.req.param('slug'), c.req.param('id')));
+  });
+
   app.post('/api/v1/artifacts/:slug/proposals/:id/merge', async (c) => {
     const actor = requireActor(c);
     const body = parseOrThrow(mergeProposalSchema.safeParse(await c.req.json().catch(() => ({}))));

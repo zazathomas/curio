@@ -16,6 +16,8 @@ import {
   type CreateProposalInput,
   type Role,
 } from '@curio/shared';
+import { MIME } from '@curio/shared/mime';
+import { splitSlides } from '@curio/shared/slides';
 import type { Actor } from '../context.js';
 import type { Artifact, ArtifactVersion, EditProposal } from '../db/types.js';
 import type { Repo } from '../db/repo.js';
@@ -26,7 +28,7 @@ import { ServiceError, accessDenied, invalidRequest, notFound, unprocessable, ve
 import type { PolicyService } from './policy.js';
 import { assertCan, loadVersion, resolveAccess } from './sharing.js';
 import { recordAudit } from './audit.js';
-import { uuid } from './crypto.js';
+import { sha256, uuid } from './crypto.js';
 
 export interface ProposalServiceDeps {
   repo: Repo;
@@ -39,17 +41,21 @@ export interface ProposalServiceDeps {
 
 export const MAX_PROPOSAL_LIST_DIFF_BYTES = 16 * 1024;
 
-function truncateDiff(unified: string, maxBytes = MAX_PROPOSAL_LIST_DIFF_BYTES): { diff: string; truncated: boolean } {
-  if (Buffer.byteLength(unified, 'utf8') <= maxBytes) {
-    return { diff: unified, truncated: false };
+/** Slide comparison bounds: slides delivered per deck and UTF-8 bytes of Markdown per slide. */
+export const MAX_SLIDE_DIFF_SLIDES = 200;
+export const MAX_SLIDE_DIFF_SLIDE_BYTES = 16 * 1024;
+
+/** Cut `text` to at most `maxBytes` of UTF-8, ending with `suffix` when anything was cut. */
+function truncateUtf8(text: string, maxBytes: number, suffix: string): { text: string; truncated: boolean } {
+  if (Buffer.byteLength(text, 'utf8') <= maxBytes) {
+    return { text, truncated: false };
   }
-  const suffix = '\n... [truncated]';
   const budget = Math.max(0, maxBytes - Buffer.byteLength(suffix, 'utf8'));
   let lo = 0;
-  let hi = Math.min(unified.length, budget);
+  let hi = Math.min(text.length, budget);
   while (lo < hi) {
     const mid = Math.ceil((lo + hi) / 2);
-    if (Buffer.byteLength(unified.slice(0, mid), 'utf8') <= budget) {
+    if (Buffer.byteLength(text.slice(0, mid), 'utf8') <= budget) {
       lo = mid;
     } else {
       hi = mid - 1;
@@ -57,10 +63,15 @@ function truncateDiff(unified: string, maxBytes = MAX_PROPOSAL_LIST_DIFF_BYTES):
   }
   // Avoid leaving a dangling high surrogate at the cut boundary.
   if (lo > 0) {
-    const code = unified.charCodeAt(lo - 1);
+    const code = text.charCodeAt(lo - 1);
     if (code >= 0xd800 && code <= 0xdbff) lo -= 1;
   }
-  return { diff: `${unified.slice(0, lo)}${suffix}`, truncated: true };
+  return { text: `${text.slice(0, lo)}${suffix}`, truncated: true };
+}
+
+function truncateDiff(unified: string, maxBytes = MAX_PROPOSAL_LIST_DIFF_BYTES): { diff: string; truncated: boolean } {
+  const cut = truncateUtf8(unified, maxBytes, '\n... [truncated]');
+  return { diff: cut.text, truncated: cut.truncated };
 }
 
 /** API shape for one proposal (never carries the proposal body — use `/diff`). */
@@ -105,10 +116,84 @@ export interface ProposalDiff {
   proposal: ProposalView;
   from: { version: number; content_sha256: string };
   to: { version: number; content_sha256: string };
+  /** Artifact type of the compared payloads, so the client knows whether a slide comparison applies. */
+  artifact_type: string;
   unified: string;
   files: { file: string; status: string; patch: string }[];
   additions: number;
   deletions: number;
+}
+
+/** One slide of a compared deck, exactly as stored at that version (Markdown bounded, hash exact). */
+export interface SlideDiffSlide {
+  /** 1-based slide number within its own deck. */
+  index: number;
+  markdown: string;
+  notes: string | null;
+  /** SHA-256 of the full Markdown and notes: slide equality stays exact even when `markdown` is truncated. */
+  key: string;
+  /** True when `markdown` exceeded `MAX_SLIDE_DIFF_SLIDE_BYTES` and was cut. */
+  truncated: boolean;
+}
+
+export interface SlideDiffSide {
+  /** Slides in the full deck, independent of the delivered page. */
+  count: number;
+  /** True when more than `MAX_SLIDE_DIFF_SLIDES` slides exist and only the first ones were delivered. */
+  truncated: boolean;
+  slides: SlideDiffSlide[];
+}
+
+export type SlideDiffUnavailableReason =
+  /** The proposal's artifact is not a slide deck. */
+  | 'not_slides'
+  /** The immutable base version no longer exists; the live version is never substituted. */
+  | 'base_missing'
+  /** Either payload is a file bundle rather than a single Markdown deck. */
+  | 'bundle';
+
+interface SlideDiffTarget {
+  version: number;
+  content_sha256: string;
+}
+
+export type ProposalSlideDiff =
+  | {
+      proposal: ProposalView;
+      status: 'ok';
+      /** The immutable base version and the staged payload; never the artifact's live content. */
+      from: SlideDiffTarget;
+      to: SlideDiffTarget;
+      base: SlideDiffSide;
+      staged: SlideDiffSide;
+    }
+  | {
+      proposal: ProposalView;
+      status: 'unavailable';
+      reason: SlideDiffUnavailableReason;
+      message: string;
+      /** Null only when the base version itself is gone. */
+      from: SlideDiffTarget | null;
+      to: SlideDiffTarget;
+    };
+
+/** Split one deck into bounded slides. Equality keys cover the full text, cuts included. */
+function slideDiffSide(markdown: string): SlideDiffSide {
+  const slides = splitSlides(markdown);
+  return {
+    count: slides.length,
+    truncated: slides.length > MAX_SLIDE_DIFF_SLIDES,
+    slides: slides.slice(0, MAX_SLIDE_DIFF_SLIDES).map((slide) => {
+      const cut = truncateUtf8(slide.markdown, MAX_SLIDE_DIFF_SLIDE_BYTES, '\n… [truncated]');
+      return {
+        index: slide.index,
+        markdown: cut.text,
+        notes: slide.notes,
+        key: sha256(`${slide.markdown}\n${slide.notes ?? ''}`),
+        truncated: cut.truncated,
+      };
+    }),
+  };
 }
 
 export class ProposalService {
@@ -354,6 +439,63 @@ export class ProposalService {
       files: diff.files,
       additions: diff.additions,
       deletions: diff.deletions,
+      artifact_type: base.type,
+    };
+  }
+
+  /**
+   * Bounded slide-by-slide payload for a slides proposal: the base version's deck and the staged
+   * deck, split and capped, read from the exact immutable versions — never the live content. The
+   * alignment into changed / added / removed / unchanged slides happens on the client
+   * (`apps/web/src/lib/slideComparison.ts`); this read only authorizes and bounds the input.
+   */
+  async slideDiff(actor: Actor, slug: string, proposalId: string): Promise<ProposalSlideDiff> {
+    const policy = await this.deps.policy.get();
+    const access = await resolveAccess(this.deps.repo, actor, slug, { policy });
+    assertCan(access, 'read_history', policy);
+    const proposal = await this.loadProposal(access.artifact, proposalId);
+    if (proposal.authorId !== actor.userId && !hasRole(access.role, 'contributor')) throw accessDenied();
+    const view = await this.view(proposal, access.artifact.currentVersion);
+    const to = { version: proposal.baseVersion, content_sha256: proposal.contentSha256 };
+    const base = await this.deps.repo.findVersion(access.artifact.id, proposal.baseVersion);
+    if (!base) {
+      return {
+        proposal: view,
+        status: 'unavailable',
+        reason: 'base_missing',
+        message: `Version ${proposal.baseVersion}, the base of this proposal, no longer exists, so its slides cannot be compared.`,
+        from: null,
+        to,
+      };
+    }
+    const from = { version: base.version, content_sha256: base.contentSha256 };
+    if (base.type !== MIME.SLIDES) {
+      return {
+        proposal: view,
+        status: 'unavailable',
+        reason: 'not_slides',
+        message: 'Slides can only be compared on a slide deck.',
+        from,
+        to,
+      };
+    }
+    if (base.files || proposal.files || base.content === null || proposal.content === null) {
+      return {
+        proposal: view,
+        status: 'unavailable',
+        reason: 'bundle',
+        message: 'This proposal changes a file bundle, which has no slides to compare.',
+        from,
+        to,
+      };
+    }
+    return {
+      proposal: view,
+      status: 'ok',
+      from,
+      to,
+      base: slideDiffSide(base.content),
+      staged: slideDiffSide(proposal.content),
     };
   }
 
