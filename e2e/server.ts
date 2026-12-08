@@ -5,9 +5,12 @@
  * real cross-origin render host (`127.0.0.1` app, `localhost` render) with no DNS changes.
  */
 
+import { spawn } from 'node:child_process';
 import { createServer } from 'node:http';
 import { mkdir, rm } from 'node:fs/promises';
+import { createRequire } from 'node:module';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { loadConfig } from '../apps/server/src/config.js';
 import { createApp } from '../apps/server/src/index.js';
 import { createCurioServer } from '../apps/server/src/server.js';
@@ -22,6 +25,43 @@ await rm(sqlitePath, { force: true });
 await rm(path.join(dataDir, 'e2e-assets'), { force: true, recursive: true });
 await rm(`${sqlitePath}-wal`, { force: true });
 await rm(`${sqlitePath}-shm`, { force: true });
+
+/**
+ * The SPA for this run is built from the current source into a private, gitignored directory next
+ * to the database and assets. `createApp` would otherwise serve `apps/web/dist` directly, and a
+ * `pnpm build` running in this checkout while the suite runs empties it (`emptyOutDir`) until the
+ * new bundle lands, answering page loads in that window with `503 web_build_missing`. Vite empties
+ * `webDist` on every build, so it never holds a stale bundle.
+ */
+const WEB_ROOT = fileURLToPath(new URL('../apps/web', import.meta.url));
+const webDist = path.join(dataDir, 'e2e-web-dist');
+
+/** Run `vite build` for the web app with `WEB_ROOT` as the project root. */
+async function buildWebApp(): Promise<void> {
+  // `vite` is a dependency of `@curio/web`, not of the repository root, so resolve it from there.
+  const vitePackage = createRequire(path.join(WEB_ROOT, 'package.json')).resolve('vite/package.json');
+  const viteBin = path.join(path.dirname(vitePackage), 'bin', 'vite.js');
+  await new Promise<void>((resolve, reject) => {
+    const build = spawn(
+      process.execPath,
+      [viteBin, 'build', '--outDir', webDist, '--emptyOutDir'],
+      // Inherited so Vite's progress and build errors reach this process's output unchanged.
+      { cwd: WEB_ROOT, stdio: 'inherit' },
+    );
+    build.on('error', reject);
+    build.on('close', (code, signal) => {
+      if (code === 0) resolve();
+      else reject(new Error(`vite build exited with ${signal ?? `code ${code}`}`));
+    });
+  });
+}
+
+await buildWebApp().catch((error: Error) => {
+  process.stderr.write(`[e2e] building the web app failed: ${error.message}\n`);
+  return process.exit(1);
+});
+process.env.WEB_DIST_PATH = webDist;
+process.stdout.write(`[e2e] serving the web app from ${webDist}\n`);
 
 /**
  * Mock OpenAI-compatible upstream for the `ai.complete` browser suite (RT-6). It lives in
