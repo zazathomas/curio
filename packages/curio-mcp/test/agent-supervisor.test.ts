@@ -1070,11 +1070,14 @@ describe('AgentSupervisor resilience: live feed, sessions, restart recovery, lea
     await supervisor.start();
 
     const readJson = async (file: string): Promise<string[]> => JSON.parse(await readFile(file, 'utf8')) as string[];
+    // The supervisor marks completion with two separate API calls: it adds ✅ and only then
+    // removes the in-progress 👀. Wait for the full terminal state, not just the first half.
     const waitForDone = async (commentId: string): Promise<CommentWire> =>
       waitFor(async () => {
         const comments = await listComments(doc.slug);
         const target = comments.find((c) => c.id === commentId);
-        return target?.reactions.some((r) => r.emoji === '✅') ? target : null;
+        if (!target?.reactions.some((r) => r.emoji === '✅')) return null;
+        return target.reactions.some((r) => r.emoji === '👀') ? null : target;
       }, 8_000);
 
     try {
