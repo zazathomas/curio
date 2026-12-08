@@ -97,7 +97,7 @@ export interface RefreshFreshness {
   lastAttemptAgo: string | null;
   /** Locale date-time of the latest attempt; null when none was recorded. */
   lastAttemptAbsolute: string | null;
-  /** When the next scheduled run is expected; null for on-demand, paused, disabled, or unknown. */
+  /** When the next scheduled run is expected; null for on-demand, paused, disabled, unknown, or failing. */
   dueAt: number | null;
   dueAbsolute: string | null;
   /** How far past the expected interval the data is; null unless the schedule is overdue. */
@@ -204,13 +204,14 @@ export function describeRefreshFreshness(
     state = 'fresh';
   }
 
-  // Only a running schedule promises a next run; the data is due one interval after its success.
+  // Only a healthy running schedule promises a next run one interval after its success; while
+  // attempts fail the server backs off, so no next run is promised (the data is just overdue).
   const expectsRuns = cadence === 'scheduled' && schedule.enabled && lastSuccessAt !== null;
-  const dueAt =
-    expectsRuns && (state === 'fresh' || state === 'failing') ? lastSuccessAt + intervalSeconds * SECOND : null;
+  const expectedAt = expectsRuns ? lastSuccessAt + intervalSeconds * SECOND : null;
+  const dueAt = state === 'fresh' ? expectedAt : null;
   const overdueByMs =
-    expectsRuns && dueAt !== null && now - dueAt > refreshOverdueGraceMs(intervalSeconds)
-      ? now - dueAt
+    expectedAt !== null && (state === 'fresh' || state === 'failing') && now - expectedAt > refreshOverdueGraceMs(intervalSeconds)
+      ? now - expectedAt
       : null;
   if (state === 'fresh' && overdueByMs !== null) state = 'overdue';
 
@@ -312,6 +313,7 @@ export function applyRefreshStatusEvent<T extends RefreshFreshnessInput>(
   const ok = event.status === 'ok';
   const paused = event.status === 'paused_error';
   const sameRun = lastRunAt === current.last_run_at && event.status === current.last_status;
+  if (sameRun && (event.error ?? null) === (current.last_error ?? null)) return current;
   let consecutiveFailures = current.consecutive_failures ?? 0;
   if (ok) consecutiveFailures = 0;
   else if (!sameRun) consecutiveFailures += 1;

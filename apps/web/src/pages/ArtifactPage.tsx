@@ -43,12 +43,17 @@ import {
   type FolderView,
   type MeResponse,
   type PendingEditRequestView,
-  type RefreshScheduleSummary,
   type VersionView,
 } from '../lib/api';
 import type { PdfExportOptions } from '@curio/shared/export';
 import type { SandboxSnapshot } from '../lib/bridge';
-import { refreshPill } from '../lib/refresh';
+import {
+  applyRefreshStatusEvent,
+  reconcileRefreshSchedule,
+  type RefreshFreshnessInput,
+  type RefreshStatusEvent,
+} from '../lib/refresh';
+import { RefreshFreshness } from '../components/RefreshFreshness';
 import { deriveAnchor, describeAnchor, jumpToAnchor } from '../lib/anchors';
 import { ViewerSwitch } from '../components/viewers';
 import { CommentRail } from '../components/CommentRail';
@@ -195,7 +200,7 @@ export function ArtifactPage({ me }: ArtifactPageProps) {
   /* M25: unified activity timeline drawer. */
   const [activityOpen, setActivityOpen] = useState(false);
   /* M28: living dashboard refresh state. */
-  const [refreshSchedule, setRefreshSchedule] = useState<RefreshScheduleSummary | null>(null);
+  const [refreshSchedule, setRefreshSchedule] = useState<RefreshFreshnessInput | null>(null);
   const [refreshing, setRefreshing] = useState(false);
   const [refreshNowTick, setRefreshNowTick] = useState<number>(() => Date.now());
   const [proposeIntent, setProposeIntent] = useState(false);
@@ -452,14 +457,22 @@ export function ArtifactPage({ me }: ArtifactPageProps) {
       if (activeSlugRef.current !== targetSlug) return;
       setVersions(versionList);
       void loadProposalCount();
-      void api
-        .refreshSchedule(targetSlug)
-        .then((result) => {
-          if (activeSlugRef.current === targetSlug) setRefreshSchedule(result.schedule);
-        })
-        .catch(() => {
-          if (activeSlugRef.current === targetSlug) setRefreshSchedule(null);
-        });
+      // Schedule details (connector, target, errors) are for people with a role on the artifact;
+      // anonymous public-link viewers (role null) never fetch or render them (AC-8).
+      if (view.role !== null) {
+        void api
+          .refreshSchedule(targetSlug)
+          .then((result) => {
+            if (activeSlugRef.current === targetSlug) {
+              setRefreshSchedule((current) => reconcileRefreshSchedule(result.schedule, current));
+            }
+          })
+          .catch(() => {
+            if (activeSlugRef.current === targetSlug) setRefreshSchedule(null);
+          });
+      } else {
+        setRefreshSchedule(null);
+      }
       if (view.role && view.role !== null) {
         const owned = await api.folders().catch(() => ({ folders: [] as FolderView[] }));
         if (activeSlugRef.current === targetSlug) {
@@ -482,6 +495,7 @@ export function ArtifactPage({ me }: ArtifactPageProps) {
     setVersions([]);
     setComments([]);
     setLinkedThread([]);
+    setRefreshSchedule(null);
     handledTargetRef.current = null;
     // Any thread read still in flight for the previous artifact is dropped when it lands.
     reviewTargetSeqRef.current += 1;
@@ -721,26 +735,11 @@ export function ArtifactPage({ me }: ArtifactPageProps) {
     });
     source.addEventListener('refresh_status', (event) => {
       try {
-        const data = JSON.parse((event as MessageEvent<string>).data) as {
-          status?: 'ok' | 'error' | 'paused_error';
-          last_run_at?: number;
-          error?: string | null;
-        };
-        if (typeof data.status === 'string') {
-          setRefreshSchedule((current) =>
-            current
-              ? {
-                  ...current,
-                  last_status: data.status ?? current.last_status,
-                  last_run_at: typeof data.last_run_at === 'number' ? data.last_run_at : current.last_run_at,
-                  last_error: data.error ?? null,
-                  enabled: data.status === 'paused_error' ? false : current.enabled,
-                  updated_at: typeof data.last_run_at === 'number' ? data.last_run_at : current.updated_at,
-                }
-              : current,
-          );
-          setRefreshNowTick(Date.now());
-        }
+        const data = JSON.parse((event as MessageEvent<string>).data) as RefreshStatusEvent;
+        // M28: the frame describes the latest attempt only; the remembered last success is kept
+        // across failures so the viewer can always say how old the good data is.
+        setRefreshSchedule((current) => applyRefreshStatusEvent(current, data));
+        setRefreshNowTick(Date.now());
       } catch {
         /* ignore malformed frames */
       }
@@ -1745,7 +1744,7 @@ export function ArtifactPage({ me }: ArtifactPageProps) {
               {refreshSchedule && canEdit ? (
                 <DropdownMenu.Item
                   onSelect={() => void runRefresh()}
-                  disabled={refreshing || !refreshSchedule.enabled}
+                  disabled={refreshing || !(refreshSchedule.enabled || refreshSchedule.last_status === 'paused_error')}
                   className="flex cursor-pointer items-center gap-2.5 px-2.5 py-1.5 text-[var(--color-ink)] outline-none data-[highlighted]:bg-[var(--color-surface-hover)] data-[disabled]:opacity-50"
                 >
                   <RefreshCw className="h-4 w-4 text-[var(--color-muted)]" aria-hidden="true" />
@@ -2146,48 +2145,17 @@ export function ArtifactPage({ me }: ArtifactPageProps) {
         </div>
       ) : null}
 
-      {refreshSchedule ? (
-        <div className="flex flex-wrap items-center gap-2 text-xs" data-print-hide data-testid="refresh-status">
-          {(() => {
-            const pill = refreshPill(refreshSchedule, refreshNowTick);
-            if (!pill) return null;
-            return (
-              <span
-                className={`border px-2 py-1 font-mono tracking-[0.08em] ${
-                  pill.tone === 'danger'
-                    ? 'border-[var(--color-danger)] bg-[var(--color-danger-soft)] text-[var(--color-danger)]'
-                    : pill.tone === 'warning'
-                      ? 'border-[var(--color-warning)] bg-[var(--color-warning-soft)] text-[var(--color-warning)]'
-                      : 'border-[var(--color-line)] bg-[var(--color-surface-weak)] text-[var(--color-ink-soft)]'
-                }`}
-                data-testid="refresh-pill"
-              >
-                {pill.label}
-              </span>
-            );
-          })()}
-          <span className="font-mono text-[var(--color-muted)]">
-            {refreshSchedule.connector_tool} → {refreshSchedule.target_key}
-            {refreshSchedule.interval_seconds > 0 ? ` every ${refreshSchedule.interval_seconds}s` : ' on demand'}
-          </span>
-          {canEdit ? (
-            <button
-              type="button"
-              onClick={() => void runRefresh()}
-              disabled={refreshing || !refreshSchedule.enabled}
-              className="border border-[var(--color-line)] px-2 py-1 hover:bg-[var(--color-surface-hover)] disabled:opacity-50"
-              data-testid="refresh-now"
-              data-touch-target
-            >
-              {refreshing ? 'Refreshing…' : 'Refresh now'}
-            </button>
-          ) : null}
-          {refreshSchedule.last_error ? (
-            <span className="text-[var(--color-danger)]" role="status">
-              {refreshSchedule.last_error}
-            </span>
-          ) : null}
-        </div>
+      {/* M28: data freshness against the refresh schedule. Only people with a role on the artifact
+          see it: anonymous public-link viewers never learn connector, target, or error details. */}
+      {refreshSchedule && artifact.role !== null ? (
+        <RefreshFreshness
+          schedule={refreshSchedule}
+          now={refreshNowTick}
+          snapshot={isHistoricalVersion ? { viewing: version.version, latest: artifact.current_version } : null}
+          canRefresh={canEdit}
+          refreshing={refreshing}
+          onRefreshNow={() => void runRefresh()}
+        />
       ) : null}
 
       {revoked ? (
@@ -2661,7 +2629,7 @@ export function ArtifactPage({ me }: ArtifactPageProps) {
         onRefreshChanged={() => {
           void api
             .refreshSchedule(slug)
-            .then((result) => setRefreshSchedule(result.schedule))
+            .then((result) => setRefreshSchedule((current) => reconcileRefreshSchedule(result.schedule, current)))
             .catch(() => setRefreshSchedule(null));
         }}
       />
