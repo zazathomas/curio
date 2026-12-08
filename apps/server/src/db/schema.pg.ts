@@ -401,6 +401,21 @@ export const commentMentions = pgTable('comment_mentions', {
   principal: text('principal').notNull(),
 });
 
+/* ------------- Personal review inbox: per-user mention dismissals ---------- */
+
+export const inboxMentionDismissals = pgTable(
+  'inbox_mention_dismissals',
+  {
+    userId: text('user_id').notNull(),
+    commentId: text('comment_id').notNull(),
+    dismissedAt: bigint('dismissed_at', { mode: 'number' }).notNull(),
+  },
+  (table) => [
+    primaryKey({ columns: [table.userId, table.commentId] }),
+    index('idx_inbox_mention_dismissals_comment').on(table.commentId),
+  ],
+);
+
 /* ---------------- Phase 4: templates & backlinks (M27) ------------------ */
 
 export const artifactLinks = pgTable(

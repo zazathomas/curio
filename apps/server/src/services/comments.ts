@@ -552,6 +552,36 @@ export class CommentService {
     return { comments: await this.views(page.items, actor.userId), next_cursor: page.nextCursor };
   }
 
+  /**
+   * Exact, authorized read of one comment and its ancestor chain (root first), so an inbox
+   * or notification can open a thread that sits beyond the first comments page. Same
+   * authorization as listing: the artifact must be readable, comments must be enabled (CO-3:
+   * never while an artifact has a public link), and the comment must belong to `slug` — a
+   * comment id from another artifact answers the same `404` as a missing one. Resolved
+   * comments are included, because the chain is what the caller asked to see exactly.
+   */
+  async thread(actor: Actor, slug: string, commentId: string): Promise<{ comments: CommentView[] }> {
+    const policy = await this.deps.policy.get();
+    const access = await resolveAccess(this.deps.repo, actor, slug, { policy });
+    if (access.artifact.public) throw accessDenied();
+    assertCan(access, 'read_comments', policy);
+    const target = await this.deps.repo.findComment(commentId);
+    if (!target || target.artifactId !== access.artifact.id) throw notFound('Comment not found.');
+    const chain: Comment[] = [];
+    const seen = new Set<string>();
+    let cursor: Comment | undefined = target;
+    while (cursor && seen.size < 16 && !seen.has(cursor.id)) {
+      seen.add(cursor.id);
+      chain.unshift(cursor);
+      // A parent on another artifact is corrupt data; the chain simply stops there.
+      const parent: Comment | undefined = cursor.parentId
+        ? await this.deps.repo.findComment(cursor.parentId)
+        : undefined;
+      cursor = parent && parent.artifactId === access.artifact.id ? parent : undefined;
+    }
+    return { comments: await this.views(chain, actor.userId) };
+  }
+
   private resolveSecretScanMode(policy: PolicyValues): SecretScanMode {
     if (this.deps.secretScan?.mode) return this.deps.secretScan.mode;
     const policyObj: object = policy;

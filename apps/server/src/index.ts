@@ -56,6 +56,7 @@ import { RefreshService } from './services/refresh.js';
 import { RetentionService } from './services/retention.js';
 import { AgentRegistry } from './services/agentRegistry.js';
 import { AgentInboxService } from './services/agentInbox.js';
+import { ReviewInboxService } from './services/reviewInbox.js';
 import { createAssetStore } from './services/assetStore.js';
 import { scimRoutes } from './routes/scim.js';
 import { loadIdentityPlugin } from './auth/plugins/loader.js';
@@ -258,6 +259,9 @@ export async function createApp(options: CreateAppOptions): Promise<CurioApp> {
     secretScan: { mode: config.SECRET_SCAN_MODE },
   });
   const agentInbox = new AgentInboxService({ repo, artifacts });
+  // Personal review inbox: a per-request projection over mentions, proposals, and
+  // confirmations; the only persisted state is a viewer's own mention dismissals.
+  const reviewInbox = new ReviewInboxService({ repo });
   const sharing = new SharingService({
     repo,
     policy,
@@ -716,6 +720,7 @@ export async function createApp(options: CreateAppOptions): Promise<CurioApp> {
     logger,
     agents,
     agentInbox,
+    reviewInbox,
     broker,
     aiComplete,
     connectors,
