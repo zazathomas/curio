@@ -5,10 +5,10 @@ export const APP_ORIGIN = `http://127.0.0.1:${PORT}`;
 export const RENDER_ORIGIN = `http://localhost:${PORT}`;
 
 /** Sign in through the real local-mode endpoint; cookies persist in the browser context. */
-export async function signIn(context: BrowserContext, email: string): Promise<void> {
+export async function signIn(context: BrowserContext, email: string, origin = APP_ORIGIN): Promise<void> {
   const response = await context.request.post('/auth/local-login', {
     data: { email },
-    headers: { origin: APP_ORIGIN },
+    headers: { origin },
   });
   expect(response.ok(), `local-login failed: ${response.status()}`).toBeTruthy();
 }
@@ -16,10 +16,11 @@ export async function signIn(context: BrowserContext, email: string): Promise<vo
 export async function createArtifact(
   request: APIRequestContext,
   body: Record<string, unknown>,
+  origin = APP_ORIGIN,
 ): Promise<{ slug: string; version: number }> {
   const response = await request.post('/api/v1/artifacts', {
     data: body,
-    headers: { origin: APP_ORIGIN },
+    headers: { origin },
   });
   expect(response.status(), await response.text()).toBe(201);
   return (await response.json()) as { slug: string; version: number };

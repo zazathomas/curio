@@ -1,5 +1,6 @@
+import { SRCDOC_HOST_PATH } from '../lib/sandboxMount';
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, type RefObject } from 'react';
-import { ApiError, api, type RenderDoc } from '../lib/api';
+import { ApiError, api } from '../lib/api';
 import {
   CHECK_VIEWPORTS,
   CHECK_VIEWPORT_ORDER,
@@ -83,6 +84,7 @@ export interface BrowserChecksProps {
 }
 
 interface CheckRun {
+  source: CheckFrameSource;
   id: number;
   version: number;
   phase: 'running' | 'done' | 'cancelled';
@@ -122,7 +124,7 @@ export function BrowserChecks({
 }: BrowserChecksProps) {
   const toast = useToast();
   const announce = useAnnounce();
-  const [doc, setDoc] = useState<RenderDoc | null>(null);
+  const [preparing, setPreparing] = useState(false);
   const [docError, setDocError] = useState<string | null>(null);
   const [run, setRun] = useState<CheckRun | null>(null);
   const runSeqRef = useRef(0);
@@ -134,23 +136,12 @@ export function BrowserChecks({
   const mobileRef = useRef<HTMLIFrameElement | null>(null);
   const handlesRef = useRef<CheckFrameHandle[]>([]);
 
-  // The exact version's render document (RENDER_ORIGIN `src` or `srcdoc`); nothing else is loaded.
-  useEffect(() => {
-    let cancelled = false;
-    setDoc(null);
+  // Ignore late render documents after navigation, permission changes, or unmount.
+  useLayoutEffect(() => {
+    setPreparing(false);
     setDocError(null);
-    api
-      .renderDoc(slug, version)
-      .then((next) => {
-        if (!cancelled) setDoc(next);
-      })
-      .catch((err: Error) => {
-        if (!cancelled) setDocError(err.message);
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, [slug, version]);
+    return () => { runSeqRef.current += 1; };
+  }, [slug, version, canRun, view?.enabled]);
 
   // A version switch discards whatever run was on screen: its findings describe another version.
   useEffect(() => {
@@ -162,14 +153,15 @@ export function BrowserChecks({
     }
   }, [slug, version]);
 
-  const framesLive = run !== null && run.phase !== 'cancelled';
+  const source = run?.source;
+  const framesLive = run !== null && run.version === version && run.phase !== 'cancelled' && canRun && view?.enabled === true;
   const runId = run?.id;
-  useEffect(() => {
-    if (runId === undefined || !framesLive) return;
+  useLayoutEffect(() => {
+    if (runId === undefined || !framesLive || !source) return;
     const id = runId;
     const start = (viewport: BrowserCheckViewport): CheckFrameHandle | null => {
       const element = viewport === 'desktop' ? desktopRef.current : mobileRef.current;
-      return element ? runCheckFrame(element, viewport) : null;
+      return element ? runCheckFrame(element, viewport, { srcdoc: source.kind === 'srcdoc' ? source.srcDoc : undefined }) : null;
     };
     const handles = CHECK_VIEWPORT_ORDER.map(start);
     handlesRef.current = handles.filter((handle): handle is CheckFrameHandle => handle !== null);
@@ -188,17 +180,31 @@ export function BrowserChecks({
       handlesRef.current = [];
     };
     // Keyed on the run id and whether the frames are live: a completed run keeps its previews.
-  }, [runId, framesLive]);
+  }, [runId, framesLive, source]);
 
-  const source = checkFrameSource(doc, version);
-  const enabled = view?.enabled === true && view.applicable === true;
+  const enabled = view?.enabled === true && view.applicable && view.slug === slug && view.version === version;
 
-  const startRun = (): void => {
-    if (!source || !enabled || !canRun) return;
+  const startRun = async (): Promise<void> => {
+    if (preparing || !enabled || !canRun) return;
+    const id = ++runSeqRef.current;
+    setRun(null);
+    setPreparing(true);
+    setDocError(null);
     setNotice(null);
     setSubmitState('idle');
-    runSeqRef.current += 1;
-    setRun({ id: runSeqRef.current, version, phase: 'running', desktop: null, mobile: null });
+    try {
+      // Render URLs (including assets inside srcdoc) expire. Mint once per click,
+      // not per panel visit; both viewport frames use this same version's document.
+      const doc = await api.renderDoc(slug, version);
+      if (id !== runSeqRef.current) return;
+      const next = checkFrameSource(doc, version);
+      if (!next) throw new Error('No render document for the selected version.');
+      setRun({ id, source: next, version, phase: 'running', desktop: null, mobile: null });
+    } catch (err) {
+      if (id === runSeqRef.current) setDocError(err instanceof Error ? err.message : 'Could not load preview.');
+    } finally {
+      if (id === runSeqRef.current) setPreparing(false);
+    }
   };
 
   const cancelRun = (): void => {
@@ -332,8 +338,8 @@ export function BrowserChecks({
             Cancel run
           </button>
         ) : enabled && canRun ? (
-          <button type="button" onClick={startRun} disabled={!source} className={PRIMARY} data-testid="checks-run">
-            {run ? 'Run again' : 'Run checks'}
+          <button type="button" onClick={() => void startRun()} disabled={preparing} className={PRIMARY} data-testid="checks-run">
+            {preparing ? 'Loading previews…' : run ? 'Run again' : 'Run checks'}
           </button>
         ) : null}
         {run?.phase === 'done' && input ? (
@@ -443,7 +449,7 @@ export function CheckPreview({
             transform: `scale(${scale})`,
             transformOrigin: 'top left',
           }}
-          {...(source.kind === 'origin' ? { src: source.src } : { srcDoc: source.srcDoc })}
+          src={source.kind === 'origin' ? source.src : SRCDOC_HOST_PATH}
         />
       </div>
     </div>

@@ -16,8 +16,7 @@ import {
 
 /**
  * Scheduled data freshness (M28): the viewer explains how old the artifact's data is against
- * its refresh schedule. The server keeps only the latest attempt, so the last success is carried
- * forward by the viewer; every boundary below is pinned to a fixed clock.
+ * its refresh schedule. Every boundary below is pinned to a fixed clock.
  */
 
 const SECOND = 1_000;
@@ -193,6 +192,12 @@ describe('refresh freshness: failure after success', () => {
     expect(afterSuccess.last_success_at).toBe(T0 + 300_000);
     expect(afterSuccess.consecutive_failures).toBe(0);
     expect(reconcileRefreshSchedule(null, failed)).toBeNull();
+  });
+
+  it('uses the persisted timestamp after a full reload, and honors an explicit unknown', () => {
+    const row = schedule({ last_run_at: T0 + MINUTE, last_status: 'error', last_success_at: T0 });
+    expect(reconcileRefreshSchedule(row, null)?.last_success_at).toBe(T0);
+    expect(reconcileRefreshSchedule({ ...row, last_success_at: null }, row)?.last_success_at).toBeNull();
   });
 
   it('reports the success as unknown when the first load already shows a failure', () => {

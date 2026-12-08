@@ -45,6 +45,7 @@ export interface RefreshView {
   interval_seconds: number;
   enabled: boolean;
   last_run_at: number | null;
+  last_success_at: number | null;
   last_status: string | null;
   last_error: string | null;
   consecutive_failures: number;
@@ -103,6 +104,7 @@ export class RefreshService {
       interval_seconds: schedule.intervalSeconds,
       enabled: schedule.enabled,
       last_run_at: schedule.lastRunAt,
+      last_success_at: schedule.lastSuccessAt,
       last_status: schedule.lastStatus,
       last_error: schedule.lastError,
       consecutive_failures: schedule.consecutiveFailures,
@@ -214,6 +216,7 @@ export class RefreshService {
       intervalSeconds: input.interval_seconds,
       enabled: input.enabled,
       lastRunAt: existing?.lastRunAt ?? null,
+      lastSuccessAt: existing?.lastSuccessAt ?? null,
       lastStatus: existing?.lastStatus ?? null,
       lastError: existing?.lastError ?? null,
       nextRunAt,

@@ -441,6 +441,7 @@ export const artifactRefreshSchedules = sqliteTable(
     intervalSeconds: integer('interval_seconds').notNull().default(0),
     enabled: integer('enabled').notNull().default(1),
     lastRunAt: integer('last_run_at'),
+    lastSuccessAt: integer('last_success_at'),
     lastStatus: text('last_status'),
     lastError: text('last_error'),
     nextRunAt: integer('next_run_at'),

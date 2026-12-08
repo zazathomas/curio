@@ -7,6 +7,7 @@
  * the version's declared capabilities before the parent acts on it.
  */
 
+import { initSandboxFrame } from './sandboxMount';
 import {
   artifactFragmentSchema,
   bridgeMessageSchema,
@@ -44,6 +45,7 @@ export interface AiConsentDecision {
 }
 
 export interface BridgeOptions {
+  srcdoc?: string | undefined;
   capabilities: Capability[];
   maxDownloadBytes: number;
   /** Artifact slug; the parent — never the sandbox — uses it to address the REST API. */
@@ -463,13 +465,6 @@ export function connectBridge(iframe: HTMLIFrameElement, options: BridgeOptions)
     }
   };
 
-  const post = (message: Record<string, unknown>, ports: Transferable[] = []): void => {
-    const target = iframe.contentWindow;
-    if (!target) return;
-    // The sandbox origin is opaque ("null"), so the target origin must be "*".
-    target.postMessage(message, '*', ports);
-  };
-
   const reply = (requestId: string, result: { ok: boolean; result?: unknown; error?: string }): void => {
     channel?.port1.postMessage({
       type: 'curio:result',
@@ -764,7 +759,7 @@ export function connectBridge(iframe: HTMLIFrameElement, options: BridgeOptions)
       });
     };
     channel.port1.start();
-    post({ type: 'curio:init' }, [channel.port2]);
+    initSandboxFrame(iframe, channel.port2, options.srcdoc);
   };
 
   const onLoad = (): void => {
@@ -772,7 +767,7 @@ export function connectBridge(iframe: HTMLIFrameElement, options: BridgeOptions)
     init();
   };
 
-  iframe.addEventListener('load', onLoad);
+  iframe.addEventListener('load', onLoad, { once: options.srcdoc !== undefined });
   window.addEventListener('hashchange', sendFragment);
 
   return {

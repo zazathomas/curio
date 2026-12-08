@@ -450,6 +450,7 @@ export interface RefreshScheduleSummary {
   interval_seconds: number;
   enabled: boolean;
   last_run_at: number | null;
+  last_success_at: number | null;
   last_status: string | null;
   last_error: string | null;
   updated_at: number;

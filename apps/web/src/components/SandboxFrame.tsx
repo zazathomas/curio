@@ -1,4 +1,5 @@
-import { useEffect, useRef, useState } from 'react';
+import { SRCDOC_HOST_PATH } from '../lib/sandboxMount';
+import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import * as Dialog from '@radix-ui/react-dialog';
 import type { RenderDoc } from '../lib/api';
 import {
@@ -88,13 +89,14 @@ export function SandboxFrame({
   aiConsentRef.current = aiConsent;
   connectorConsentRef.current = connectorConsent;
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     const iframe = iframeRef.current;
     if (!iframe) return;
     setError(null);
     setCsp(null);
     setReady(false);
     const handle = connectBridge(iframe, {
+      srcdoc: doc.mode === 'srcdoc' ? doc.html : undefined,
       capabilities: doc.capabilities as never,
       maxDownloadBytes,
       slug: doc.slug,
@@ -433,7 +435,8 @@ export function SandboxFrame({
           // Never add allow-same-origin / allow-top-navigation / allow-popups-to-escape-sandbox.
           sandbox="allow-scripts"
           referrerPolicy="no-referrer"
-          {...(doc.mode === 'origin' && doc.src ? { src: doc.src } : { srcDoc: doc.html ?? '' })}
+          key={doc.src ?? doc.html}
+          src={doc.mode === 'origin' ? doc.src : SRCDOC_HOST_PATH}
           className={`block w-full border-0 ${
             showStatusBar ? 'h-[calc(100dvh-6rem)]' : 'h-[calc(100dvh-3rem)]'
           } min-h-[520px]`}

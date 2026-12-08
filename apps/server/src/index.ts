@@ -27,6 +27,8 @@ import { authRoutes } from './routes/auth.js';
 import { apiRoutes } from './routes/api.js';
 import { eventsRoutes } from './routes/events.js';
 import { renderRoutes, signedRenderRoutes } from './routes/render.js';
+import { SRCDOC_HOST } from './routes/srcdocHost.js';
+import { buildSrcdocCsp } from './services/render.js';
 import { renderOriginOnly } from './middleware/security.js';
 import { ArtifactService } from './services/artifacts.js';
 import { Broker } from './services/broker.js';
@@ -662,6 +664,19 @@ export async function createApp(options: CreateAppOptions): Promise<CurioApp> {
       if (!allowed) return c.json({ error: 'not_found' }, 404);
     }
     await next();
+  });
+
+  // Static and credential-free. Even navigated directly, the response has an opaque origin
+  // and contains no artifact bytes. Do not apply this policy to any other app document.
+  app.get('/sandbox/srcdoc-host', async (c) => {
+    if (config.renderOrigin) return c.notFound();
+    const renderPolicy = buildSrcdocCsp(config, await policy.get());
+    c.header('Content-Security-Policy', renderPolicy + "; sandbox allow-scripts; frame-src about:; frame-ancestors " + config.baseUrl);
+    c.header('X-Frame-Options', 'SAMEORIGIN');
+    c.header('Referrer-Policy', 'no-referrer');
+    c.header('X-Content-Type-Options', 'nosniff');
+    c.header('Cache-Control', 'no-store');
+    return c.html(SRCDOC_HOST);
   });
 
   app.use('*', resolveActorMiddleware({

@@ -11,6 +11,7 @@
  * another version can never be recorded as a pass.
  */
 
+import { initSandboxFrame } from './sandboxMount';
 import { z } from 'zod';
 import {
   BROWSER_CHECK_MAX_POSITION,
@@ -204,6 +205,7 @@ export type CheckFrameResult =
   | { status: 'cancelled'; viewport: BrowserCheckViewport; symptoms: CheckSymptom[] };
 
 export interface CheckFrameOptions {
+  srcdoc?: string | undefined;
   readyTimeoutMs?: number | undefined;
   observeMs?: number | undefined;
   layoutTimeoutMs?: number | undefined;
@@ -401,12 +403,10 @@ export function runCheckFrame(
     channel = new MessageChannel();
     channel.port1.onmessage = onMessage;
     channel.port1.start();
-    const target = iframe.contentWindow;
-    // Nothing but the transferred port ever crosses; the sandbox origin is opaque, so "*".
-    target?.postMessage({ type: 'curio:init' }, '*', [channel.port2]);
+    initSandboxFrame(iframe, channel.port2, options.srcdoc);
   };
 
-  iframe.addEventListener('load', onLoad);
+  iframe.addEventListener('load', onLoad, { once: options.srcdoc !== undefined });
   const readyTimer = setTimeout(() => {
     // Errors seen before the timeout are still findings; only a silent frame is inconclusive.
     const error = errorView();

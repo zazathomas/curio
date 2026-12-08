@@ -38,6 +38,27 @@ function tokenFromSrc(src: string): { token: string; path: string } {
   return { token: match![1]!, path: src.replace(RENDER_ORIGIN, '') };
 }
 
+describe('single-host srcdoc transport (RD-2)', () => {
+  it('serves only a fixed sandboxed shell and does not change the app policy', async () => {
+    harness = await createHarness({ env: { RENDER_ORIGIN: '' } });
+    const shell = await harness.app.request('/sandbox/srcdoc-host?html=not-rendered');
+    expect(shell.status).toBe(200);
+    expect(await shell.text()).not.toContain('not-rendered');
+    expect(shell.headers.get('set-cookie')).toBeNull();
+    const csp = shell.headers.get('content-security-policy')!.split('; ');
+    expect(csp).toEqual(expect.arrayContaining(["default-src 'none'", "connect-src 'none'", 'sandbox allow-scripts', 'frame-ancestors http://localhost:3000']));
+    const ordinary = await harness.app.request('/healthz');
+    expect(ordinary.headers.get('content-security-policy')?.match(/script-src[^;]*/)?.[0]).not.toContain('unsafe-inline');
+    expect(ordinary.headers.get('x-frame-options')).toBe('DENY');
+  });
+
+  it('does not serve the fallback shell on either host in render-origin mode', async () => {
+    harness = await createHarness({ env: { RENDER_ORIGIN } });
+    expect((await harness.app.request('/sandbox/srcdoc-host')).status).toBe(404);
+    expect((await renderFetch(harness, '/sandbox/srcdoc-host')).status).toBe(404);
+  });
+});
+
 describe('RENDER_ORIGIN requires a render token (RD-5)', () => {
   it('refuses /r/* without a token, even for public artifacts and old versions', async () => {
     harness = await createHarness({ env: { RENDER_ORIGIN, POLICY_PUBLIC_LINKS: 'true' } });

@@ -165,7 +165,7 @@ const mcpServer = createServer((req, res) => {
 });
 await new Promise<void>((resolve) => mcpServer.listen(mcpPort, '127.0.0.1', resolve));
 
-const config = loadConfig({
+const testEnv = {
   NODE_ENV: 'test',
   PORT: String(port),
   HOST: '127.0.0.1',
@@ -191,10 +191,26 @@ const config = loadConfig({
   ALLOW_VIEWER_BYOK: 'true',
   USER_DAILY_TOKENS: '1000000',
   EMBED_FRAME_ANCESTORS: process.env.E2E_EMBED_FRAME_ANCESTORS ?? 'https://docs.example.com',
-});
+};
+const config = loadConfig(testEnv);
 
 const curio = await createApp({ config });
 const server = createCurioServer(curio);
+// Exercise real inherited CSP in a separate single-host deployment, using the same built SPA.
+const fallbackPort = port + 3;
+const fallback = await createApp({
+  config: loadConfig({
+    ...testEnv,
+    PORT: String(fallbackPort),
+    BASE_URL: 'http://127.0.0.1:' + fallbackPort,
+    RENDER_ORIGIN: '',
+    SQLITE_PATH: ':memory:',
+    ASSETS_DIR: path.join(dataDir, 'e2e-fallback-assets'),
+  }),
+});
+const fallbackServer = createCurioServer(fallback);
+await new Promise<void>((resolve) => fallbackServer.listen(fallbackPort, '127.0.0.1', resolve));
+
 server.listen(port, '127.0.0.1', () => {
   process.stdout.write(
     `[e2e] curio listening on ${port} (base=${config.baseUrl} render=${config.renderOrigin ?? 'srcdoc'})\n`,
@@ -202,6 +218,9 @@ server.listen(port, '127.0.0.1', () => {
 });
 
 const shutdown = async (): Promise<void> => {
+  fallbackServer.close();
+  await fallback.deps.collab.close();
+  await fallback.close();
   server.close();
   modelServer.close();
   mcpServer.close();

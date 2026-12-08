@@ -93,6 +93,17 @@ test.describe('browser checks in the reviewer’s browser', () => {
       { version: 1, status: 'pass', desktop: { outcome: 'pass', error: null }, mobile: { outcome: 'pass', error: null } },
     ]);
 
+    // A later click must mint another signed document for this version: an idle panel
+    // may remain open past the render URL's ten-minute TTL.
+    const oldSrc = await page.getByTestId('check-frame-desktop').getAttribute('src');
+    const minted = page.waitForResponse(response => new URL(response.url()).pathname.endsWith('/render-doc') && response.ok());
+    await page.getByTestId('checks-run').click();
+    await minted;
+    await expect(page.getByTestId('checks-report')).toBeVisible();
+    expect((await page.getByTestId('check-frame-desktop').getAttribute('src')) !== oldSrc).toBe(true);
+    await expect(page.getByTestId('checks-report-desktop')).toHaveAttribute('data-outcome', 'pass');
+    await expect(page.getByTestId('checks-report-mobile')).toHaveAttribute('data-outcome', 'pass');
+
     // A new version has no findings; the recorded run stays with v1.
     const publish = await context.request.put(`${APP_ORIGIN}/api/v1/artifacts/${artifact.slug}`, {
       headers: { origin: APP_ORIGIN },
@@ -113,6 +124,38 @@ test.describe('browser checks in the reviewer’s browser', () => {
     expect((await readRuns(context.request, artifact.slug, 1)).map((run) => run.version)).toEqual([1, 1]);
     expect(await readRuns(context.request, artifact.slug, 2)).toEqual([]);
   });
+
+  for (const [label, type, content, outcome] of [
+    ['HTML', 'text/html', '<!doctype html><p>ok</p>', 'pass'],
+    ['React', 'application/vnd.curio.react', REACT_OK, 'pass'],
+    ['throwing HTML', 'text/html', HTML_THROWS, 'error'],
+  ] as const) {
+    test('single-host checks: ' + label, async ({ browser }) => {
+      const origin = 'http://127.0.0.1:' + (Number(new URL(APP_ORIGIN).port) + 3);
+      const context = await browser.newContext({ baseURL: origin });
+      try {
+        await signIn(context, 'fallback@example.com', origin);
+        const artifact = await createArtifact(context.request, { title: label, type, content }, origin);
+        const page = await context.newPage();
+        const app = await page.goto('/a/' + artifact.slug);
+        const appCsp = await app?.headerValue('content-security-policy');
+        expect(appCsp).toContain("script-src 'self'");
+        expect(appCsp!.match(/script-src[^;]*/)?.[0]).not.toContain('unsafe-inline');
+        if (outcome === 'pass') {
+          const preview = page.frameLocator('[data-testid="artifact-frame"]').frameLocator('iframe[srcdoc]');
+          await expect(preview.locator('body')).toContainText('ok');
+          expect(await preview.locator('body').evaluate(() => self.origin)).toBe('null');
+        }
+        await page.getByTestId('checks-button').click();
+        await page.getByTestId('checks-run').click();
+        for (const size of ['desktop', 'mobile']) {
+          const host = page.frameLocator('[data-testid="check-frame-' + size + '"]');
+          await expect(host.locator('iframe[srcdoc]')).toHaveAttribute('sandbox', 'allow-scripts');
+          await expect(page.getByTestId('checks-report-' + size)).toHaveAttribute('data-outcome', outcome);
+        }
+      } finally { await context.close(); }
+    });
+  }
 
   test('records an immediate script error on both previews instead of passing', async ({ page, context }) => {
     await signIn(context, 'checks-throw@example.com');

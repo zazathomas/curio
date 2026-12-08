@@ -1,10 +1,8 @@
 /**
  * Scheduled data freshness for living dashboards (M28).
  *
- * The server records only the *latest* refresh attempt on a schedule (`last_run_at`,
- * `last_status`, `last_error`), so the viewer keeps the last successful run itself: it is seeded
- * from a loaded schedule whose latest attempt succeeded and carried across later failures, both
- * live (`refresh_status` SSE frames) and across reloads (`reconcileRefreshSchedule`).
+ * The schedule stores the last successful run separately from its latest attempt.
+ * Live events update the same fields between reads.
  *
  * Every helper here is pure and takes the clock as an argument, so the visible status can be
  * tested against exact time boundaries. Imports nothing so it stays usable from any chunk.
@@ -36,7 +34,7 @@ export interface RefreshFreshnessInput {
   enabled: boolean;
   /** `0` means on-demand only; otherwise the expected seconds between scheduled runs. */
   interval_seconds: number;
-  /** Time of the last successful run, maintained by the viewer (see `reconcileRefreshSchedule`). */
+  /** Persisted last success; older servers may omit it. */
   last_success_at?: number | null;
   /** Consecutive failed attempts as reported by the server (absent from SSE frames). */
   consecutive_failures?: number;
@@ -285,7 +283,7 @@ export function refreshPill(
 /**
  * Merge a freshly fetched schedule into the viewer's state: a successful latest attempt becomes
  * the remembered success; a failing one keeps whatever success the viewer already saw, because
- * the server only stores the latest attempt.
+ * older servers may omit the separate last_success_at field.
  */
 export function reconcileRefreshSchedule<T extends RefreshFreshnessInput>(
   fetched: T | null,
@@ -295,7 +293,7 @@ export function reconcileRefreshSchedule<T extends RefreshFreshnessInput>(
   if (fetched.last_status === 'ok' && fetched.last_run_at !== null) {
     return { ...fetched, last_success_at: fetched.last_run_at, consecutive_failures: 0 };
   }
-  return { ...fetched, last_success_at: current?.last_success_at ?? null };
+  return { ...fetched, last_success_at: fetched.last_success_at === undefined ? current?.last_success_at ?? null : fetched.last_success_at };
 }
 
 /**

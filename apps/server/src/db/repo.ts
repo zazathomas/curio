@@ -2651,6 +2651,7 @@ export class Repo {
       intervalSeconds: num(row.interval_seconds),
       enabled: bool(row.enabled),
       lastRunAt: numOrNull(row.last_run_at),
+      lastSuccessAt: numOrNull(row.last_success_at),
       lastStatus: strOrNull(row.last_status),
       lastError: strOrNull(row.last_error),
       nextRunAt: numOrNull(row.next_run_at),
@@ -2664,7 +2665,8 @@ export class Repo {
   }
 
   async upsertRefreshSchedule(
-    schedule: Omit<ArtifactRefreshSchedule, 'nextRunAt' | 'consecutiveFailures'> & {
+    schedule: Omit<ArtifactRefreshSchedule, 'nextRunAt' | 'consecutiveFailures' | 'lastSuccessAt'> & {
+      lastSuccessAt?: number | null;
       nextRunAt?: number | null | undefined;
       consecutiveFailures?: number | undefined;
     },
@@ -2676,8 +2678,9 @@ export class Repo {
           ? schedule.updatedAt + schedule.intervalSeconds * 1000
           : null;
     const consecutiveFailures = schedule.consecutiveFailures ?? 0;
-    await this.query.run(sql`INSERT INTO artifact_refresh_schedules (artifact_id, connector_tool, args_json, target_kind, target_key, interval_seconds, enabled, last_run_at, last_status, last_error, next_run_at, consecutive_failures, created_by, updated_at)
-      VALUES (${schedule.artifactId}, ${schedule.connectorTool}, ${JSON.stringify(schedule.args)}, ${schedule.targetKind}, ${schedule.targetKey}, ${schedule.intervalSeconds}, ${schedule.enabled}, ${schedule.lastRunAt}, ${schedule.lastStatus}, ${schedule.lastError}, ${nextRunAt}, ${consecutiveFailures}, ${schedule.createdBy}, ${schedule.updatedAt})
+    const lastSuccessAt = schedule.lastSuccessAt ?? (schedule.lastStatus === 'ok' ? schedule.lastRunAt : null);
+    await this.query.run(sql`INSERT INTO artifact_refresh_schedules (artifact_id, connector_tool, args_json, target_kind, target_key, interval_seconds, enabled, last_run_at, last_success_at, last_status, last_error, next_run_at, consecutive_failures, created_by, updated_at)
+      VALUES (${schedule.artifactId}, ${schedule.connectorTool}, ${JSON.stringify(schedule.args)}, ${schedule.targetKind}, ${schedule.targetKey}, ${schedule.intervalSeconds}, ${schedule.enabled}, ${schedule.lastRunAt}, ${lastSuccessAt}, ${schedule.lastStatus}, ${schedule.lastError}, ${nextRunAt}, ${consecutiveFailures}, ${schedule.createdBy}, ${schedule.updatedAt})
       ON CONFLICT (artifact_id) DO UPDATE SET
         connector_tool = ${schedule.connectorTool},
         args_json = ${JSON.stringify(schedule.args)},
@@ -2760,6 +2763,7 @@ export class Repo {
       sql`last_error = ${run.error}`,
       sql`updated_at = ${run.updatedAt}`,
     ];
+    if (run.status === 'ok') sets.push(sql`last_success_at = ${run.lastRunAt}`);
     if (run.consecutiveFailures !== undefined) {
       sets.push(sql`consecutive_failures = ${run.consecutiveFailures}`);
     }

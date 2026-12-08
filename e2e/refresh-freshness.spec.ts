@@ -110,6 +110,10 @@ test.describe('scheduled data freshness in the artifact viewer', () => {
     await expect(page.getByTestId('refresh-last-success').locator('time')).toHaveText(firstSuccess!);
     await expect(page.getByTestId('refresh-freshness')).toContainText('still shown');
 
+    await page.reload();
+    await expect(page.getByTestId('refresh-pill')).toHaveText('REFRESH FAILED');
+    await expect(page.getByTestId('refresh-last-success').locator('time')).toHaveText(firstSuccess!);
+
     // Anonymous public-link visitors never see the schedule: no bar, no connector details, no fetch.
     const publicRes = await context.request.post(`${APP_ORIGIN}/api/v1/artifacts/${artifact.slug}/public`, {
       headers: { origin: APP_ORIGIN },

@@ -237,6 +237,18 @@ describe('additive Phase 4 migrations (0016-0019)', () => {
   });
 });
 
+it('backfills last_success_at only when the legacy attempt proves a success', async () => {
+  const created = await dialectDbs();
+  if (!created) return;
+  db = created.db;
+  // The only legacy columns the additive migration reads.
+  await db.exec('CREATE TABLE artifact_refresh_schedules (artifact_id TEXT PRIMARY KEY, last_run_at BIGINT, last_status TEXT)');
+  await db.exec("INSERT INTO artifact_refresh_schedules VALUES ('a', 123, 'ok'), ('b', 456, 'error'), ('c', NULL, NULL)");
+  await db.exec(migrationTextSync(created.dialect, '0036_refresh_last_success.sql'));
+  const rows = await db.all<{ last_success_at: number | string | null }>(sql`SELECT last_success_at FROM artifact_refresh_schedules ORDER BY artifact_id`);
+  expect(rows.map(row => row.last_success_at === null ? null : Number(row.last_success_at))).toEqual([123, null, null]);
+});
+
 /** Read one migration file synchronously so the test can apply Phase 1 selectively. */
 function migrationTextSync(dialect: 'sqlite' | 'postgres', file: string): string {
   const dir = path.join(migrationsDir, dialect === 'sqlite' ? 'sqlite' : 'pg');

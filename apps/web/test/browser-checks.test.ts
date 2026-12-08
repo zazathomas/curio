@@ -637,7 +637,8 @@ describe('BrowserChecks component', () => {
     const srcdoc = renderToStaticMarkup(
       createElement(CheckPreview, { viewport: 'mobile', source: { kind: 'srcdoc', srcDoc: '<p>hi</p>' }, frameRef: { current: null } }),
     );
-    expect(srcdoc).toContain('srcDoc="&lt;p&gt;hi&lt;/p&gt;"');
+    expect(srcdoc).toContain('src="/sandbox/srcdoc-host"');
+    expect(srcdoc).not.toContain('&lt;p&gt;hi');
     expect(srcdoc).toContain('width="390"');
     expect(srcdoc).toContain('height="844"');
     expect(srcdoc).toContain('Mobile · 390 × 844');

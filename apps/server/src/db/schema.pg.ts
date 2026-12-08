@@ -441,6 +441,7 @@ export const artifactRefreshSchedules = pgTable(
     intervalSeconds: bigint('interval_seconds', { mode: 'number' }).notNull().default(0),
     enabled: boolean('enabled').notNull().default(true),
     lastRunAt: bigint('last_run_at', { mode: 'number' }),
+    lastSuccessAt: bigint('last_success_at', { mode: 'number' }),
     lastStatus: text('last_status'),
     lastError: text('last_error'),
     nextRunAt: bigint('next_run_at', { mode: 'number' }),

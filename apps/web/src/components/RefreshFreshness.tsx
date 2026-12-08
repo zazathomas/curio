@@ -95,7 +95,7 @@ export function RefreshFreshness({
           ) : freshness.state === 'never_run' ? (
             'Never refreshed.'
           ) : (
-            'Last successful refresh unknown: only the latest attempt is recorded, and it failed.'
+            'Last successful refresh unknown: no successful refresh time is recorded.'
           )}
         </span>
 

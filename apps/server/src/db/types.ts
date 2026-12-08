@@ -360,6 +360,7 @@ export interface ArtifactRefreshSchedule {
   intervalSeconds: number;
   enabled: boolean;
   lastRunAt: number | null;
+  lastSuccessAt: number | null;
   lastStatus: string | null;
   lastError: string | null;
   nextRunAt: number | null;
