@@ -12,6 +12,10 @@
  * Uploaded images (CM-7) are rewritten to signed, cookie-less URLs in both modes
  * (`/assets/:id/:token` on RENDER_ORIGIN, `/api/v1/render/assets/:id/:token` on BASE_URL)
  * because an opaque-origin frame cannot use the session-authenticated asset route.
+ *
+ * Proposal previews (`proposalRender.ts`) reuse the same shell with `resourceBase` pointing at
+ * a proposal-scoped path and a token of their own purpose (`proposal-render:`), so neither a
+ * version token nor a proposal token can ever be replayed on the other's route.
  */
 
 import { createHmac, timingSafeEqual } from 'node:crypto';
@@ -136,6 +140,68 @@ export function issueRenderToken(
 ): string {
   const expiresAt = (input.now ?? Date.now()) + RENDER_TOKEN_TTL_MS;
   return `${expiresAt}.${signRenderToken(secret, { ...input, expiresAt })}`;
+}
+
+/* ------------------------- proposal preview tokens ------------------------- */
+
+/** Which exact payload of a proposal a preview serves: its immutable base version or its staged payload. */
+export type ProposalRenderSide = 'base' | 'staged';
+
+export const PROPOSAL_RENDER_SIDES: readonly ProposalRenderSide[] = ['base', 'staged'];
+
+export function isProposalRenderSide(value: string): value is ProposalRenderSide {
+  return (PROPOSAL_RENDER_SIDES as readonly string[]).includes(value);
+}
+
+/**
+ * Everything a proposal preview token is bound to. `contentSha256` is the hash of the exact
+ * payload served on that side, so the token stops verifying the moment the bytes behind the
+ * URL would differ from what the authorized caller asked to preview.
+ */
+export interface ProposalRenderBinding {
+  slug: string;
+  proposalId: string;
+  side: ProposalRenderSide;
+  baseVersion: number;
+  contentSha256: string;
+}
+
+/**
+ * HMAC purpose of proposal preview tokens. The purpose is the first field of the signed
+ * message, so a proposal token never verifies as a version render token (`render:`) or an
+ * asset token (`asset:`), and neither of those verifies on a proposal route.
+ */
+export const PROPOSAL_RENDER_TOKEN_PURPOSE = 'proposal-render';
+
+function proposalRenderMac(secret: string, binding: ProposalRenderBinding, expiresAt: number): string {
+  // Every field is colon-free (slug, UUID, enum, integer, hex), so the message is unambiguous.
+  return hmac(
+    secret,
+    `${PROPOSAL_RENDER_TOKEN_PURPOSE}:${binding.slug}:${binding.proposalId}:${binding.side}:${binding.baseVersion}:${binding.contentSha256}:${expiresAt}`,
+  );
+}
+
+export function issueProposalRenderToken(secret: string, binding: ProposalRenderBinding, now = Date.now()): string {
+  const expiresAt = now + RENDER_TOKEN_TTL_MS;
+  return `${expiresAt}.${proposalRenderMac(secret, binding, expiresAt)}`;
+}
+
+export function verifyProposalRenderToken(
+  secret: string,
+  input: ProposalRenderBinding & { token: string; now?: number },
+): boolean {
+  const { token } = input;
+  const now = input.now ?? Date.now();
+  const parts = token.split('.');
+  if (parts.length !== 2) return false;
+  const [expiresRaw, mac] = parts as [string, string];
+  const expiresAt = Number(expiresRaw);
+  if (!Number.isInteger(expiresAt) || expiresAt <= now) return false;
+  const expected = proposalRenderMac(secret, input, expiresAt);
+  const a = Buffer.from(mac, 'utf8');
+  const b = Buffer.from(expected, 'utf8');
+  if (a.length !== b.length) return false;
+  return timingSafeEqual(a, b);
 }
 
 /* --------------------------- uploaded assets (CM-7) --------------------------- */
@@ -922,10 +988,19 @@ export interface RenderDocumentInput {
   policy: PolicyValues;
   artifact: { slug: string; title: string; type: string };
   version: ArtifactVersion;
-  /** Path token authorizing `/r/*` fetches; minted here when absent (origin mode only). */
+  /**
+   * Path token authorizing bundle fetches. Minted here for version renders when absent;
+   * proposal previews always supply their own purpose-bound token.
+   */
   token?: string;
   /** The artifact's clean asset ids (`cleanAssetIds`); only these get signed URLs. */
   assetIds?: ReadonlySet<string>;
+  /**
+   * Absolute URL prefix for `app.js` and bundle files. Defaults to the version-scoped
+   * `/r/:slug/v/:n/:token` (origin) or `/api/v1/render/:slug/v/:n/:token` (srcdoc) path;
+   * proposal previews pass their own `/r/:slug/p/:id/:side/:token` prefix instead.
+   */
+  resourceBase?: string | undefined;
 }
 
 export interface RenderDocumentResult {
@@ -966,9 +1041,11 @@ export function buildRenderDocument(input: RenderDocumentInput): RenderDocumentR
   }
 
   const assetBase = absoluteAssetBase(config);
-  const token = issueRenderToken(config.sessionSecret, { slug: artifact.slug, version: version.version });
-  const assetUrlFor = (file: string): string =>
-    `${assetBase}/api/v1/render/${artifact.slug}/v/${version.version}/${token}/${file}`;
+  const token =
+    input.token ?? issueRenderToken(config.sessionSecret, { slug: artifact.slug, version: version.version });
+  const resourceBase =
+    input.resourceBase ?? `${assetBase}/api/v1/render/${artifact.slug}/v/${version.version}/${token}`;
+  const assetUrlFor = (file: string): string => `${resourceBase}/${file}`;
 
   const cspMeta = buildSrcdocCsp(config, policy);
   const options: ShellOptions = {
@@ -1011,7 +1088,8 @@ export function buildOriginDocument(input: RenderDocumentInput): string {
   if (!renderOrigin) throw new Error('RENDER_ORIGIN is not configured.');
   const token =
     input.token ?? issueRenderToken(config.sessionSecret, { slug: artifact.slug, version: version.version });
-  const base = `${renderOrigin}/r/${artifact.slug}/v/${version.version}/${token}`;
+  const base =
+    input.resourceBase ?? `${renderOrigin}/r/${artifact.slug}/v/${version.version}/${token}`;
   const options: ShellOptions = {
     title: version.title || artifact.title,
     capabilities: effectiveCapabilities(version.capabilities, policy),

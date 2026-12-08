@@ -5,6 +5,10 @@
  * no cookies are ever set. In single-hostname fallback mode the shell is delivered through
  * the authenticated API (`render-doc`) and bundle assets through HMAC-signed paths that are
  * never interpreted as navigable HTML.
+ *
+ * Proposal previews (`services/proposalRender.ts`) follow the same split under a token of their
+ * own purpose: `/r/:slug/p/:proposal/:side/:token/` on RENDER_ORIGIN and
+ * `/api/v1/render/:slug/p/:proposal/:side/:token/<file>` on BASE_URL.
  */
 
 import { Hono, type Context } from 'hono';
@@ -17,16 +21,25 @@ import type { PolicyService, PolicyValues } from '../services/policy.js';
 import {
   buildOriginDocument,
   cleanAssetIds,
+  isProposalRenderSide,
   placeholderSvg,
   renderAssetTarget,
   rewriteAssetUrls,
   signedAssetTarget,
   verifyAssetToken,
+  verifyProposalRenderToken,
   verifyRenderToken,
   RENDER_ASSET_PREFIX,
   SIGNED_ASSET_PREFIX,
+  type ProposalRenderSide,
   type SignedAssetUrls,
 } from '../services/render.js';
+import {
+  buildProposalOriginDocument,
+  loadProposalRenderSource,
+  proposalRenderBinding,
+  type ProposalRenderSource,
+} from '../services/proposalRender.js';
 import { applyRenderHeaders } from '../middleware/security.js';
 import { sanitizeSvg } from '../services/sanitize.js';
 import type { AssetService } from '../services/assets.js';
@@ -333,6 +346,55 @@ export function renderRoutes(deps: RenderDeps): Hono<AppEnv> {
     return sendAsset(c, found, filePath, false, assets);
   });
 
+  /**
+   * Proposal preview document (M24): the exact base version or staged payload of one proposal
+   * at `/r/:slug/p/:proposal/:side/:token/`, served like a version render behind a token of its
+   * own purpose. A preview never carries sandbox capabilities and never widens `frame-ancestors`,
+   * whatever the artifact's public-link or embed settings.
+   */
+  app.get('/r/:slug/p/:id/:side/:token/', async (c) => {
+    const params = proposalParams(c);
+    if (!params) return proposalNotFound(c);
+    const access = await authorizedProposal(deps, params);
+    if (access.kind !== 'source') {
+      return access.kind === 'denied' ? renderTokenDenied(c) : proposalNotFound(c);
+    }
+    const { source } = access;
+    const policy = await deps.policy.get();
+    applyRenderHeaders(c, deps.config, policy);
+    const html = buildProposalOriginDocument({
+      config: deps.config,
+      policy,
+      artifact: source.artifact,
+      proposal: source.proposal,
+      side: params.side,
+      base: source.base,
+      token: params.token,
+      assetIds: await cleanAssetIds(deps.repo, source.artifact.id),
+    });
+    c.header('Content-Type', 'text/html; charset=utf-8');
+    c.header('Cache-Control', 'no-store');
+    return c.body(html);
+  });
+
+  /** Bundle files and `app.js` of one proposal side (relative URLs inside the document). */
+  app.get('/r/:slug/p/:id/:side/:token/*', async (c) => {
+    const params = proposalParams(c);
+    if (!params) return proposalNotFound(c);
+    const filePath = bundlePathAfter(c, `/r/${params.slug}/p/${params.proposalId}/${params.side}/${params.token}/`);
+    if (filePath === null) return c.json({ error: 'bad_request' }, 400);
+    const access = await authorizedProposal(deps, params);
+    if (access.kind !== 'source') {
+      return access.kind === 'denied' ? renderTokenDenied(c) : proposalNotFound(c);
+    }
+    const { source } = access;
+    applyRenderHeaders(c, deps.config, await deps.policy.get());
+    const assets = deps.config.renderOrigin
+      ? await assetRewriteFor(deps, source.artifact.id, renderAssetTarget(deps.config.renderOrigin))
+      : null;
+    return sendAsset(c, { artifact: source.artifact, version: source.snapshot }, filePath, false, assets);
+  });
+
   // Every other /r/* URL must stop here: falling through would serve the SPA bundle as
   // text/html on the render origin and hide a missing token behind a 200.
   app.all('/r/*', (c) => c.json({ error: 'not_found' }, 404));
@@ -391,6 +453,41 @@ export function signedRenderRoutes(deps: RenderDeps): Hono<AppEnv> {
     );
   });
 
+  /**
+   * Proposal preview resources for the srcdoc fallback (M24): `app.js` and bundle files of one
+   * proposal side behind a purpose-bound token. Signed responses are inert bytes on BASE_URL —
+   * HTML is `text/plain` — exactly like the version sibling above.
+   */
+  app.get('/api/v1/render/:slug/p/:id/:side/:token/*', async (c) => {
+    const params = proposalParams(c);
+    if (!params) return proposalNotFound(c);
+    // SAFETY: fetched only by an opaque-origin srcdoc iframe that has no cookies, credentials or
+    // session; access is gated by the HMAC proposal token (10-minute TTL, bound to slug,
+    // proposal, side, base version and payload hash). No `Allow-Credentials` header is emitted.
+    // pi-lens-ignore: cors-wildcard -- signed short-lived proposal preview resource, no credentials
+    c.header('Access-Control-Allow-Origin', '*');
+    c.header('Cross-Origin-Resource-Policy', 'cross-origin');
+    c.header('X-Content-Type-Options', 'nosniff');
+    c.header('Cache-Control', 'private, max-age=60');
+    const filePath = bundlePathAfter(
+      c,
+      `/api/v1/render/${params.slug}/p/${params.proposalId}/${params.side}/${params.token}/`,
+    );
+    if (filePath === null) return c.json({ error: 'bad_request' }, 400);
+    const access = await authorizedProposal(deps, params);
+    if (access.kind !== 'source') {
+      return access.kind === 'denied' ? c.json({ error: 'forbidden' }, 403) : proposalNotFound(c);
+    }
+    const { source } = access;
+    return sendAsset(
+      c,
+      { artifact: source.artifact, version: source.snapshot },
+      filePath,
+      true,
+      await assetRewriteFor(deps, source.artifact.id, signedAssetTarget(deps.config)),
+    );
+  });
+
   return app;
 }
 
@@ -407,6 +504,65 @@ function parseVersion(raw: string): number | null {
 /** Verify the short-lived HMAC render token bound to `slug` + `version`. */
 function isAuthorizedRender(deps: RenderDeps, slug: string, version: number, token: string): boolean {
   return verifyRenderToken(deps.config.sessionSecret, { slug, version, token });
+}
+
+/* ------------------------- proposal previews (M24) ------------------------- */
+
+interface ProposalParams {
+  slug: string;
+  proposalId: string;
+  side: ProposalRenderSide;
+  token: string;
+}
+
+/** Path parameters of a proposal preview URL on either host; null for an unknown side. */
+function proposalParams(c: Context<AppEnv>): ProposalParams | null {
+  const side = c.req.param('side') ?? '';
+  if (!isProposalRenderSide(side)) return null;
+  return {
+    slug: c.req.param('slug') ?? '',
+    proposalId: c.req.param('id') ?? '',
+    side,
+    token: c.req.param('token') ?? '',
+  };
+}
+
+type ProposalAccess =
+  | { kind: 'source'; source: ProposalRenderSource }
+  /** The slug, proposal, or (for `base`) pruned base version is missing: uniform 404. */
+  | { kind: 'missing' }
+  /** The token does not match the resolved proposal, side, base version or payload hash. */
+  | { kind: 'denied' };
+
+/**
+ * Resolve one proposal side and verify its token against the exact binding before any byte is
+ * served. The binding includes the payload hash, so the lookup necessarily precedes the MAC
+ * check; a caller without a valid token still learns nothing, because every miss is a bare
+ * 404/403 without a title, status or existence hint.
+ */
+async function authorizedProposal(deps: RenderDeps, params: ProposalParams): Promise<ProposalAccess> {
+  const source = await loadProposalRenderSource(deps.repo, params.slug, params.proposalId, params.side);
+  if (!source) return { kind: 'missing' };
+  const binding = proposalRenderBinding(source.artifact, source.proposal, params.side, source.snapshot);
+  return verifyProposalRenderToken(deps.config.sessionSecret, { ...binding, token: params.token })
+    ? { kind: 'source', source }
+    : { kind: 'denied' };
+}
+
+/** Bundle path after the token marker, decoded; null when the escaping is invalid. */
+function bundlePathAfter(c: Context<AppEnv>, marker: string): string | null {
+  const [, raw = ''] = c.req.path.split(marker);
+  try {
+    return decodeURIComponent(raw);
+  } catch {
+    return null;
+  }
+}
+
+/** Missing-source answer for a proposal preview on either host. */
+function proposalNotFound(c: Context<AppEnv>): Response {
+  c.header('Cache-Control', 'no-store');
+  return c.json({ error: 'not_found' }, 404);
 }
 
 /**
