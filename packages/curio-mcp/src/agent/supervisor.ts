@@ -1768,10 +1768,8 @@ export class AgentSupervisor {
             this.isReplyFrom(agent, comment, entry.id),
         );
         if (replied) {
-          // Clear the in-progress marker before the terminal one: consumers key on ✅, so
-          // a done comment must never still show 👀.
-          await this.removeReaction(agent, entry.slug, entry.id, '👀');
           await this.addReaction(agent, entry.slug, entry.id, '✅');
+          await this.removeReaction(agent, entry.slug, entry.id, '👀');
           continue;
         }
         this.state.seenComments.delete(entry.id);
@@ -2171,9 +2169,8 @@ export class AgentSupervisor {
         this.log('info', 'comment_handled', { agent: agent.name, slug: artifact.slug, commentId: comment.id, alreadyReplied });
       }
 
-      // Terminal marker last: anything waiting on ✅ never sees the in-progress 👀.
-      await this.removeReaction(agent, artifact.slug, comment.id, '👀');
       await this.addReaction(agent, artifact.slug, comment.id, '✅');
+      await this.removeReaction(agent, artifact.slug, comment.id, '👀');
     } catch (error) {
       await this.drainProgress(comment.id);
       if (error instanceof AgentRunError && error.reason === 'cancelled') {
@@ -2217,8 +2214,8 @@ export class AgentSupervisor {
         runRecorded ? 'Posting the reply failed after the run completed.' : run.error,
       );
       await this.drainProgress(comment.id);
-      await this.removeReaction(agent, artifact.slug, comment.id, '👀');
       await this.addReaction(agent, artifact.slug, comment.id, '❌');
+      await this.removeReaction(agent, artifact.slug, comment.id, '👀');
       throw error;
     }
   }
