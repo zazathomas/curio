@@ -1496,45 +1496,8 @@ export function ArtifactPage({ me }: ArtifactPageProps) {
 
   const openCommentsCount = allComments.filter((comment) => comment.resolved_at === null).length;
 
-  // The same exact version is shown by the preview and by the browser-checks panel that replaces it.
-  const viewer = (
-    <ViewerSwitch
-      artifact={artifact}
-      version={isCollab && !editing ? { ...version, content: draft } : version}
-      url={`${window.location.origin}/a/${artifact.slug}`}
-      maxDownloadBytes={MAX_DOWNLOAD_BYTES}
-      editing={isBoard ? Boolean(canEdit && !isHistoricalVersion) : editing}
-      draftContent={draft}
-      comments={allComments}
-      canComment={Boolean(canComment)}
-      onCommentPosted={isBoard ? () => void refreshCommentsOnly(artifact.slug) : () => void load()}
-      saveState={saveState}
-      agentProgress={Object.values(agentProgress)}
-      canReact={!artifact.public}
-      canCancelAnyRun={canCancelAnyRun}
-      currentUserEmail={me?.user?.email}
-      showSandboxStatus={showDetailsBar}
-      onSandboxSelection={handleSandboxSelection}
-      onRegisterSnapshot={handleRegisterSnapshot}
-      onEditContent={isBoard ? saveBoardInstant : (next) => setDraft(next)}
-      collab={
-        isCollab && editing && me?.authenticated
-          ? {
-              editable: Boolean(canEdit),
-              user: collabUser,
-              onAccessRevoked: () => setRevoked(true),
-              onReadOnly: () => toast({ title: 'An owner downgraded your role; this session is read-only now.', tone: 'warning' }),
-              onSelectionChange: handleSelectionChange,
-              onCommentPosted: () => void load(),
-              onSave: () => void saveNamedVersion(),
-              saving: snapshotState === 'saving',
-              onDone: exitEditMode,
-            }
-          : undefined
-      }
-    />
-  );
-  const canvas = checksOpen ? (
+  // Browser checks replace the preview while open; both show the same exact version.
+  const checksPanel = checksOpen ? (
     <BrowserChecks
       slug={artifact.slug}
       version={version.version}
@@ -1547,9 +1510,7 @@ export function ArtifactPage({ me }: ArtifactPageProps) {
       onShare={() => setShareOpen(true)}
       onClose={() => setChecksOpen(false)}
     />
-  ) : (
-    viewer
-  );
+  ) : null;
 
   /** Claude Artifacts-style slim 48px full-mode top bar (portaled into Layout's header). */
   const topBarContent = (
@@ -2141,7 +2102,7 @@ export function ArtifactPage({ me }: ArtifactPageProps) {
               <span
                 aria-hidden="true"
                 data-testid="checks-status-dot"
-                className={`h-2 w-2 rounded-full ${
+                className={`h-2 w-2 ${
                   browserChecks.view.status === 'pass'
                     ? 'bg-[var(--color-success)]'
                     : browserChecks.view.status === 'error'
@@ -2338,13 +2299,85 @@ export function ArtifactPage({ me }: ArtifactPageProps) {
           }
           right={
             <div ref={viewerRef} data-artifact-canvas>
-              {canvas}
+              {checksPanel ?? (
+                <ViewerSwitch
+                  artifact={artifact}
+                  version={isCollab && !editing ? { ...version, content: draft } : version}
+                  url={`${window.location.origin}/a/${artifact.slug}`}
+                  maxDownloadBytes={MAX_DOWNLOAD_BYTES}
+                  editing={isBoard ? Boolean(canEdit && !isHistoricalVersion) : editing}
+                  draftContent={draft}
+                  comments={allComments}
+                  canComment={Boolean(canComment)}
+                  onCommentPosted={isBoard ? () => void refreshCommentsOnly(artifact.slug) : () => void load()}
+                  saveState={saveState}
+                  agentProgress={Object.values(agentProgress)}
+                  canReact={!artifact.public}
+                  canCancelAnyRun={canCancelAnyRun}
+                  currentUserEmail={me?.user?.email}
+                  showSandboxStatus={showDetailsBar}
+                  onSandboxSelection={handleSandboxSelection}
+                  onRegisterSnapshot={handleRegisterSnapshot}
+                  onEditContent={isBoard ? saveBoardInstant : (next) => setDraft(next)}
+                  collab={
+                    isCollab && editing && me?.authenticated
+                      ? {
+                          editable: Boolean(canEdit),
+                          user: collabUser,
+                          onAccessRevoked: () => setRevoked(true),
+                          onReadOnly: () => toast({ title: 'An owner downgraded your role; this session is read-only now.', tone: 'warning' }),
+                          onSelectionChange: handleSelectionChange,
+                          onCommentPosted: () => void load(),
+                          onSave: () => void saveNamedVersion(),
+                          saving: snapshotState === 'saving',
+                          onDone: exitEditMode,
+                        }
+                      : undefined
+                  }
+                />
+              )}
             </div>
           }
         />
       ) : (
         <div ref={viewerRef} data-artifact-canvas className="flex-1">
-          {canvas}
+          {checksPanel ?? (
+            <ViewerSwitch
+              artifact={artifact}
+              version={version}
+              url={`${window.location.origin}/a/${artifact.slug}`}
+              maxDownloadBytes={MAX_DOWNLOAD_BYTES}
+              editing={isBoard ? Boolean(canEdit && !isHistoricalVersion) : editing}
+              draftContent={draft}
+              comments={allComments}
+              canComment={Boolean(canComment)}
+              onCommentPosted={isBoard ? () => void refreshCommentsOnly(artifact.slug) : () => void load()}
+              saveState={saveState}
+              agentProgress={Object.values(agentProgress)}
+              canReact={!artifact.public}
+              canCancelAnyRun={canCancelAnyRun}
+              currentUserEmail={me?.user?.email}
+              showSandboxStatus={showDetailsBar}
+              onSandboxSelection={handleSandboxSelection}
+              onRegisterSnapshot={handleRegisterSnapshot}
+              onEditContent={isBoard ? saveBoardInstant : (next) => setDraft(next)}
+              collab={
+                isCollab && editing && me?.authenticated
+                  ? {
+                      editable: Boolean(canEdit),
+                      user: collabUser,
+                      onAccessRevoked: () => setRevoked(true),
+                      onReadOnly: () => toast({ title: 'An owner downgraded your role; this session is read-only now.', tone: 'warning' }),
+                      onSelectionChange: handleSelectionChange,
+                      onCommentPosted: () => void load(),
+                      onSave: () => void saveNamedVersion(),
+                      saving: snapshotState === 'saving',
+                      onDone: exitEditMode,
+                    }
+                  : undefined
+              }
+            />
+          )}
         </div>
       )}
 

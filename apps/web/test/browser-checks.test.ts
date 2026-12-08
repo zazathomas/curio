@@ -716,13 +716,14 @@ describe('artifact page wiring', () => {
   });
 
   it('replaces the preview with the checks panel for the same exact version and only for sandboxed types', () => {
-    expect(page).toContain('const canvas = checksOpen ? (\n    <BrowserChecks');
+    expect(page).toContain('const checksPanel = checksOpen ? (\n    <BrowserChecks');
     expect(page).toContain('version={version.version}');
     expect(page).toContain('latestVersion={artifact.current_version}');
     expect(page).toContain('canRun={canEdit}');
-    expect(page).toMatch(/\{canvas\}/g);
-    expect(page.match(/\{canvas\}/g)?.length).toBe(2);
-    expect(page.indexOf('const viewer = (\n    <ViewerSwitch')).toBeLessThan(page.indexOf('const canvas = checksOpen'));
+    // Both viewer usages stay in place beside the panel, one per layout branch.
+    expect(page.match(/\{checksPanel \?\? \(/g)?.length).toBe(2);
+    expect(page.match(/<ViewerSwitch\n/g)?.length).toBe(2);
+    expect(page).not.toContain('rounded-');
     expect(page).toContain('const checksAvailable = Boolean(artifact && version && checksType && artifact.role !== null);');
     expect(page).toContain('SNAPSHOT_EXPORT_TYPES.has(version.type)');
     // The run is offered only to editors and recording is bound to the version on screen.
