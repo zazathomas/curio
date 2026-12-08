@@ -1,25 +1,31 @@
-# Recommended features for Curio
+# Recommended next features for Curio
 
-The strongest investment is checking whether an artifact works before someone shares it. The quickest win is handing a specific review item to an agent, building on the Inbox’s existing links to comments and proposals.
+Build proposal previews first so reviewers can see whether a fix works before merging it. If reducing agent token use is the immediate priority, ship file-level bundle edits first instead.
 
-## 1. Check an artifact before sharing
+## 1. Preview and check HTML or React proposals before merge
 
-Add **Run checks** for HTML and React artifacts. Open the exact version in Curio’s sandbox, check for startup errors, and show desktop and mobile previews. Give the agent the same findings so it can propose a fix.
+Add **Preview proposed change** to the Proposals drawer. Let a reviewer switch between the proposal’s exact base and its proposed output, even if the published artifact has moved on. Run the existing desktop and mobile startup checks on the proposed output in the reviewer’s sandboxed browser. Keep the findings on the proposal; they are not a check of the published version or proof of visual correctness.
 
-Report what was verified: “This version rendered without a startup error at both sizes.” That leaves visual judgment to the reviewer. Measure usefulness by how often a failed check leads to a corrected version before sharing.
+Measure how often a proposal with a failed check is revised before merge.
 
-## 2. Show what changed in the rendered output
+## 2. Add or remove a bundle file without resending the whole artifact
 
-Start with slides. On the proposal review screen linked from the Inbox, show before-and-after thumbnails for each changed slide and collapse unchanged slides. Reviewers can spot a missing chart or clipped title without reading the source diff.
+Extend `curio_patch` with explicit file-add and file-remove operations. An agent adding a small component should send that file, not the entire bundle through `curio_update`. Keep the `parent_version` check and apply the batch atomically: if an add names an existing path or a remove names a missing one, leave the bundle unchanged.
 
-## 3. Hand a specific review item to an agent
+Measure bytes sent per bundle edit and how often agents still need a full replacement.
 
-Extend **Continue in any agent** to individual comments and proposals. For a comment on slide 6, include the exact comment, slide, and artifact version, with a request to return a proposal. The reviewer can start from the Inbox without having to explain where the issue is or what counts as done.
+## 3. Reapply a stale or superseded proposal to the current version
 
-## 4. Show whether live data is fresh
+If two agents propose changes against v4 and the first proposal becomes v5, offer **Reapply to v5** on the second proposal. Start with search-and-replace proposals. Create a new proposal against v5 only if every hunk matches exactly once. Otherwise, identify the hunk that needs attention. Preserve the original proposal and never force-merge automatically.
 
-For connector-backed dashboards, show the last successful refresh, the expected refresh interval, and whether the latest attempt failed. A dashboard still displaying Friday’s numbers on Monday should make that clear even if it renders perfectly.
+Measure how many superseded proposals are recovered without a person or agent rewriting them.
 
-## 5. Track which artifacts depend on one another
+## 4. Send a recorded check failure to an agent
 
-Let a deck declare “Based on Revenue Analysis v4.” When the analysis reaches v5, show “Source has changed” with a link to the diff. Start with explicit, permission-checked links. Automatic rewrites and a workspace-wide dependency graph can wait.
+After a reviewer chooses **Record findings**, offer **Send to agent**. Reuse the review handoff to send the exact version, affected viewport, and sanitized finding. The reviewer decides whether to request a fix; the agent does not need to poll for results or use the reviewer’s browser session.
+
+Measure the time from a recorded failure to the first corrective proposal.
+
+## End-to-end acceptance scenario
+
+A reviewer records a mobile error on v4 and sends it to an agent. The agent proposes a fix. The reviewer opens the proposed output at mobile width, reruns the check, inspects the result, and then decides whether to merge. Until that decision, v4 remains unchanged.
