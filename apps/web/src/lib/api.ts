@@ -369,6 +369,33 @@ export interface EditProposalSummary {
   stale: boolean;
 }
 
+/** One slide of a compared deck, exactly as stored at that version (Markdown bounded, hash exact). */
+export interface SlideDiffSlideView {
+  index: number;
+  markdown: string;
+  notes: string | null;
+  key: string;
+  truncated: boolean;
+}
+
+export interface SlideDiffSideView {
+  count: number;
+  truncated: boolean;
+  slides: SlideDiffSlideView[];
+}
+
+/** `GET /api/v1/artifacts/:slug/proposals/:id/slide-diff`: bounded base/staged decks, or why they cannot be compared. */
+export interface ProposalSlideDiffView {
+  proposal: EditProposalSummary;
+  status: 'ok' | 'unavailable';
+  reason?: string;
+  message?: string;
+  from?: { version: number; content_sha256: string } | null;
+  to?: { version: number; content_sha256: string };
+  base?: SlideDiffSideView;
+  staged?: SlideDiffSideView;
+}
+
 /** M25: one activity-timeline entry (metadata only, never artifact content). */
 export interface ActivityEntry {
   id: number;
@@ -678,7 +705,11 @@ export const api = {
     files: { file: string; status: string; patch: string }[];
     additions: number;
     deletions: number;
+    /** Artifact type of the compared payloads; a slide deck also gets a slide comparison. */
+    artifact_type: string;
   }> => request(`/api/v1/artifacts/${encodeURIComponent(slug)}/proposals/${encodeURIComponent(id)}/diff`),
+  proposalSlideDiff: (slug: string, id: string): Promise<ProposalSlideDiffView> =>
+    request(`/api/v1/artifacts/${encodeURIComponent(slug)}/proposals/${encodeURIComponent(id)}/slide-diff`),
   mergeProposal: (slug: string, id: string, force = false): Promise<{ version: number; change_note: string }> =>
     request(`/api/v1/artifacts/${encodeURIComponent(slug)}/proposals/${encodeURIComponent(id)}/merge`, {
       method: 'POST',

@@ -5,6 +5,8 @@ import { reviewItemPath } from '../lib/handoff';
 import { mergePinnedProposal, proposalTabFor, selectProposalOnLoad } from '../lib/reviewTargets';
 import { DiffView } from './DiffView';
 import { ReviewItemHandoff } from './ReviewItemHandoff';
+import { SlideProposalDiff } from './SlideProposalDiff';
+import { SLIDES_MIME } from '../lib/slideComparison';
 
 /**
  * Proposals review drawer (M24).
@@ -18,7 +20,8 @@ import { ReviewItemHandoff } from './ReviewItemHandoff';
  * the whole visit even when it sits beyond the loaded page (its diff is fetched by id) and even
  * when it no longer exists (nothing is selected in its place), until the reviewer picks a row.
  * The selected proposal offers "Copy for agent": an exact, freshly fetched handoff (see
- * `ReviewItemHandoff`), never a copy of whatever diff was last rendered.
+ * `ReviewItemHandoff`), never a copy of whatever diff was last rendered. A proposal on a slide
+ * deck also shows before/after slide thumbnails (`SlideProposalDiff`) above its source diff.
  */
 export function ProposalsDrawer({
   slug,
@@ -41,7 +44,7 @@ export function ProposalsDrawer({
   const [proposals, setProposals] = useState<EditProposalSummary[]>([]);
   const [status, setStatus] = useState<'open' | 'merged' | 'rejected' | 'all'>('open');
   const [selected, setSelected] = useState<string | null>(null);
-  const [diff, setDiff] = useState<{ unified: string; additions: number; deletions: number } | null>(null);
+  const [diff, setDiff] = useState<{ unified: string; additions: number; deletions: number; artifactType: string | null } | null>(null);
   const [diffError, setDiffError] = useState<string | null>(null);
   /* Linked target that could not be loaded; its id stays selected so no other row takes its place. */
   const [unavailableId, setUnavailableId] = useState<string | null>(null);
@@ -126,7 +129,12 @@ export function ProposalsDrawer({
       .proposalDiff(slug, selected)
       .then((result) => {
         if (cancelled) return;
-        setDiff({ unified: result.unified, additions: result.additions, deletions: result.deletions });
+        setDiff({
+          unified: result.unified,
+          additions: result.additions,
+          deletions: result.deletions,
+          artifactType: result.artifact_type ?? null,
+        });
         if (selected === pinnedIdRef.current) pinResolved(result.proposal);
       })
       .catch((err: Error) => {
@@ -429,12 +437,30 @@ export function ProposalsDrawer({
                   <p className="text-sm text-[var(--color-danger)]">{diffError}</p>
                 ) : diff ? (
                   <>
-                    <p className="font-mono text-[11px] uppercase tracking-[0.12em] text-[var(--color-muted)]">
-                      +{diff.additions} −{diff.deletions}
-                    </p>
-                    <div data-testid="proposal-diff">
-                      <DiffView unified={diff.unified} />
-                    </div>
+                    {/* Keyed per proposal: an in-flight slide comparison for a row the reviewer left is
+                        discarded with the instance instead of landing on the next proposal. */}
+                    {diff.artifactType === SLIDES_MIME ? (
+                      <SlideProposalDiff key={active.id} slug={slug} proposalId={active.id} />
+                    ) : null}
+                    {diff.artifactType === SLIDES_MIME ? (
+                      <details className="curio-toggle my-0" data-testid="proposal-source-diff">
+                        <summary className="curio-toggle-summary">
+                          Source diff · +{diff.additions} −{diff.deletions}
+                        </summary>
+                        <div data-testid="proposal-diff" className="py-2">
+                          <DiffView unified={diff.unified} />
+                        </div>
+                      </details>
+                    ) : (
+                      <>
+                        <p className="font-mono text-[11px] uppercase tracking-[0.12em] text-[var(--color-muted)]">
+                          +{diff.additions} −{diff.deletions}
+                        </p>
+                        <div data-testid="proposal-diff">
+                          <DiffView unified={diff.unified} />
+                        </div>
+                      </>
+                    )}
                   </>
                 ) : (
                   <p className="text-sm text-[var(--color-muted)]">Loading diff…</p>
