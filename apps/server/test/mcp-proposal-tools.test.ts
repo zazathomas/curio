@@ -189,6 +189,9 @@ async function insertProposal(
     resolvedAt: null,
     rejectionReason: null,
     mergedVersion: null,
+    patches: null,
+    predecessorId: null,
+    linkKind: null,
   };
   await h.repo.insertProposal(proposal);
   return proposal;

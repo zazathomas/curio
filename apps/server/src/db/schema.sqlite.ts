@@ -382,8 +382,17 @@ export const editProposals = sqliteTable(
     resolvedAt: integer('resolved_at'),
     rejectionReason: text('rejection_reason'),
     mergedVersion: integer('merged_version'),
+    /** 0037: original ordered hunks; null for content/files proposals and pre-0037 rows (never reapplied). */
+    patchesJson: text('patches_json'),
+    /** 0037: the proposal this one explicitly revises or reapplies, when linked. */
+    predecessorId: text('predecessor_id'),
+    /** 0037: `revision` or `reapply`; set together with `predecessorId`. */
+    linkKind: text('link_kind'),
   },
-  (table) => [index('idx_edit_proposals_artifact').on(table.artifactId, table.status, table.createdAt)],
+  (table) => [
+    index('idx_edit_proposals_artifact').on(table.artifactId, table.status, table.createdAt),
+    index('idx_edit_proposals_predecessor').on(table.predecessorId),
+  ],
 );
 
 /* ---------------- Phase 4: comment reactions & mentions (M25) ------------ */
@@ -527,6 +536,42 @@ export const artifactCheckOutcomes = sqliteTable(
     correctedAfterShareAt: integer('corrected_after_share_at'),
   },
   (table) => [primaryKey({ columns: [table.artifactId, table.failedVersion] })],
+);
+
+/* -------- Proposal-scoped browser checks (startup findings on one staged proposal) -------- */
+
+/** One reviewer-browser run recorded on one staged proposal; `viewportsJson` holds enums and positions only. */
+export const editProposalCheckRuns = sqliteTable(
+  'edit_proposal_check_runs',
+  {
+    id: text('id').primaryKey(),
+    proposalId: text('proposal_id').notNull(),
+    artifactId: text('artifact_id').notNull(),
+    status: text('status').notNull(),
+    recordedAt: integer('recorded_at').notNull(),
+    recordedBy: text('recorded_by').notNull(),
+    viewportsJson: text('viewports_json').notNull(),
+  },
+  (table) => [
+    index('idx_edit_proposal_check_runs_proposal').on(table.proposalId, table.recordedAt),
+    index('idx_edit_proposal_check_runs_artifact').on(table.artifactId),
+  ],
+);
+
+/** Content-free, distinct outcome per (original proposal, kind): corrected by a linked revision, or reapplied. */
+export const editProposalCheckOutcomes = sqliteTable(
+  'edit_proposal_check_outcomes',
+  {
+    artifactId: text('artifact_id').notNull(),
+    proposalId: text('proposal_id').notNull(),
+    kind: text('kind').notNull(),
+    resolvedAt: integer('resolved_at').notNull(),
+    successorId: text('successor_id').notNull(),
+  },
+  (table) => [
+    primaryKey({ columns: [table.proposalId, table.kind] }),
+    index('idx_edit_proposal_check_outcomes_artifact').on(table.artifactId),
+  ],
 );
 
 /* ------------- Explicit source pins (dependent → source id + version) ------------- */
