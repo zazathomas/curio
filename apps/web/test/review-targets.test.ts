@@ -16,6 +16,7 @@ import { ApiError, type CommentView, type EditProposalSummary } from '../src/lib
 import {
   MAX_REVIEW_TARGET_ID_LENGTH,
   commentThreadRoot,
+  commentsReadable,
   fetchCommentThread,
   mergeCommentThread,
   mergePinnedProposal,
@@ -354,6 +355,17 @@ describe('proposalTabFor', () => {
   });
 });
 
+describe('commentsReadable', () => {
+  it('allows comments only on a private artifact the viewer still has access to', () => {
+    expect(commentsReadable({ public: false }, false)).toBe(true);
+    // CO-3: enabling a public link hides comments immediately, before any reload confirms it.
+    expect(commentsReadable({ public: true }, false)).toBe(false);
+    // Revoked access (collab `onAccessRevoked`) hides them too.
+    expect(commentsReadable({ public: false }, true)).toBe(false);
+    expect(commentsReadable(null, false)).toBe(false);
+  });
+});
+
 /* ------------------------------------------------------------------ */
 /* Wiring: artifact page, comments rail, proposals drawer              */
 /* ------------------------------------------------------------------ */
@@ -362,7 +374,9 @@ describe('artifact page exact review links', () => {
   const page = read('src/pages/ArtifactPage.tsx');
 
   it('parses the target from the URL and hands each kind to its surface', () => {
-    expect(page).toContain("import { mergeCommentThread, parseReviewTarget, resolveCommentTarget } from '../lib/reviewTargets';");
+    expect(page).toContain(
+      "import { commentsReadable, mergeCommentThread, parseReviewTarget, resolveCommentTarget } from '../lib/reviewTargets';",
+    );
     expect(page).toContain('const reviewTarget = useMemo(() => parseReviewTarget(searchParams), [searchParams]);');
     expect(page).toContain("sideRail?.open('Comments', 'artifact:comments');");
     expect(page).toContain('<CommentRail');
@@ -371,7 +385,8 @@ describe('artifact page exact review links', () => {
   });
 
   it('opens the proposals drawer on a `?proposal=` target without stripping it', () => {
-    const branch = between(page, "if (reviewTarget.kind === 'proposal') {", 'if (artifact.public) {');
+    const branch = between(page, "if (reviewTarget.kind === 'proposal') {", 'setProposalTargetId(null);');
+    expect(branch).toContain('setFocusCommentId(null);');
     expect(branch).toContain('setProposalTargetId(reviewTarget.id);');
     expect(branch).toContain('setProposalsOpen(true);');
     // The link stays in the URL so a reload or a reopened drawer lands on the same proposal.
@@ -387,17 +402,38 @@ describe('artifact page exact review links', () => {
     expect(resolution).toContain('setLinkedThread((current) => mergeCommentThread(current, result.added));');
     expect(resolution.indexOf("result.status === 'unavailable'")).toBeLessThan(resolution.indexOf('setFocusCommentId(reviewTarget.id);'));
     expect(resolution.match(/setFocusCommentId\(/g)).toHaveLength(1);
-    // A comment link on a public artifact (comments disabled, CO-3) is reported, not opened.
-    expect(between(page, 'if (artifact.public) {', 'sideRail?.open(')).toContain(
+    // A comment link on a public artifact (comments disabled, CO-3) is reported, not opened, and
+    // never keeps a proposal pin from the previous target alive.
+    const publicBranch = between(page, 'setProposalTargetId(null);\n    if (artifact.public) {', 'sideRail?.open(');
+    expect(publicBranch).toContain(
       "toast({ title: 'Comments are disabled while this artifact has a public link.', tone: 'warning' });",
     );
+  });
+
+  it('supersedes in-flight resolutions when the target changes, and never lets a stale one land', () => {
+    const effect = between(page, '/* Exact review links open the named item', '// Closing the comments rail consumes the link');
+    // Every handling is numbered; a response applies only while it is still the newest one for
+    // this artifact, so `?comment=A` → `?comment=B` (same slug) cannot focus A after B was asked for.
+    expect(effect).toContain('const seq = ++reviewTargetSeqRef.current;');
+    expect(effect).toContain(
+      'if (activeSlugRef.current !== targetSlug || seq !== reviewTargetSeqRef.current) return;',
+    );
+    expect(effect.indexOf('const seq = ++reviewTargetSeqRef.current;')).toBeLessThan(
+      effect.indexOf('void resolveCommentTarget({'),
+    );
+    // Switching kinds drops the other surface's target so an old focus or pin never survives.
+    expect(effect).toMatch(/if \(reviewTarget\.kind === 'proposal'\) \{\s*setFocusCommentId\(null\);/);
+    expect(effect).toMatch(/\}\s*setProposalTargetId\(null\);\s*if \(artifact\.public\) \{/);
+    // A new artifact drops the sequence along with the target, so the old read is ignored when it lands.
+    const reset = between(page, 'setLinkedThread([]);\n    handledTargetRef.current = null;', 'setFocusCommentId(null);');
+    expect(reset).toContain('reviewTargetSeqRef.current += 1;');
   });
 
   it('derives the merged list on every render, so the linked thread survives each comments refresh', () => {
     // The raw page stays in `comments`; every original `setComments(...)` refresh is unchanged and
     // the linked rows are merged in a memo instead of being written into the page state.
     expect(page).toContain(
-      'const allComments = useMemo(() => mergeCommentThread(comments, linkedThread), [comments, linkedThread]);',
+      'const allComments = useMemo(\n    () => (commentsAvailable ? mergeCommentThread(comments, linkedThread) : []),\n    [comments, linkedThread, commentsAvailable],\n  );',
     );
     expect(page).not.toMatch(/setComments\(mergeCommentThread\(/);
     expect(page).toContain('setComments(result.comments);');
@@ -414,6 +450,42 @@ describe('artifact page exact review links', () => {
     expect(page).toContain('setProposalTargetId(null);');
     // One handling per slug + target: a later refresh or param change must not re-run it.
     expect(page).toContain('if (handledTargetRef.current === key) return;');
+  });
+
+  it('consumes the link when the comments rail or the proposals drawer closes', () => {
+    // Rail closed: the focused comment is forgotten and a thread read still in flight is dropped,
+    // so it never reopens on a later rail open. Only a true → false transition acts (the rail is
+    // still closed in the commit where the link opens it, and that must not cancel the read).
+    const rail = between(page, '// Closing the comments rail consumes the link', '// Enabling the public link');
+    expect(rail).toContain('const railWasOpenRef = useRef(false);');
+    expect(rail).toContain('if (commentsOpen || !wasOpen) return;');
+    expect(rail).toMatch(/if \(commentsOpen \|\| !wasOpen\) return;\s*reviewTargetSeqRef\.current \+= 1;\s*setFocusCommentId\(null\);/);
+    expect(rail).toContain('}, [commentsOpen]);');
+    // Drawer closed: the pin is released so a stale target cannot pin the next open.
+    expect(page).toMatch(
+      /if \(!next\) \{\s*setProposeIntent\(false\);\s*\/\/ Closing the drawer consumes the link; a stale target must not pin the next open\.\s*setProposalTargetId\(null\);\s*\}/,
+    );
+  });
+
+  it('drops linked thread rows and pending reads when a public link is enabled or access is revoked', () => {
+    // The gate is the server rule (CO-3): comments only on a private artifact the viewer can still read.
+    expect(page).toContain('const commentsAvailable = commentsReadable(artifact, revoked);');
+    // Every renderer (viewer, rail, unread count) reads the gated list: nothing is handed down while
+    // comments are disabled, even before the reload that confirms the public link has emptied the page.
+    expect(page.match(/comments=\{allComments\}/g)?.length).toBe(3);
+    expect(page).toContain(
+      'const openCommentsCount = allComments.filter((comment) => comment.resolved_at === null).length;',
+    );
+    // True → false (public link enabled, `onAccessRevoked`): drop the fetched rows, forget the focus,
+    // and let no thread read still in flight land afterwards.
+    const access = between(page, '// Enabling the public link (CO-3) or losing access hides comments', 'const prevSlugRef');
+    expect(access).toContain('const commentsWereAvailableRef = useRef(false);');
+    expect(access).toContain('if (commentsAvailable || !wasAvailable) return;');
+    expect(access).toMatch(
+      /if \(commentsAvailable \|\| !wasAvailable\) return;\s*reviewTargetSeqRef\.current \+= 1;\s*setLinkedThread\(\[\]\);\s*setFocusCommentId\(null\);/,
+    );
+    expect(access).toContain('}, [commentsAvailable]);');
+    expect(page).toContain('onAccessRevoked: () => setRevoked(true)');
   });
 
   it('preserves the existing unqualified drawer entry points', () => {

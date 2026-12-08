@@ -107,6 +107,15 @@ export function proposalTabFor(
   return status === 'superseded' ? 'all' : status;
 }
 
+/**
+ * Whether comments may be shown at all: never on an artifact with a public link (CO-3) and never
+ * once the viewer's access was revoked. Gates every comment list handed to a renderer, including
+ * thread rows a link fetched earlier, so they vanish the moment either flips.
+ */
+export function commentsReadable(artifact: { public: boolean } | null, revoked: boolean): boolean {
+  return artifact !== null && !artifact.public && !revoked;
+}
+
 function isCommentView(value: unknown): value is CommentView {
   if (typeof value !== 'object' || value === null) return false;
   const row = value as Record<string, unknown>;
