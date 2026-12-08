@@ -251,7 +251,7 @@ Your agent reads the same record for a pinned version and can propose a fix, but
 
 Only the category (`runtime`, `console`, `resource`, `layout`, `timeout`, `csp`, `other`) and a line/column are ever stored — never a message or stack. Findings are kept per version (latest 10 runs), disappear with a pruned version, and are available over REST at `GET /api/v1/artifacts/:slug/checks?version=N` and in Prometheus as `curio_checks_*_total`. Set `ARTIFACT_CHECKS_ENABLED=false` to remove the surface on a deployment.
 
-To track whether a check led to a fix, compare `curio_checks_corrected_before_share_total` with `curio_checks_failed_versions_total`; `curio_checks_uncorrected_at_share_total` counts failures still standing when the artifact was shared.
+To track whether a check led to a fix, compare the `corrected_before_share` and `failed_versions` counters of the `curio_checks_*_total` family; `uncorrected_at_share` counts failures still standing when the artifact was shared.
 
 ---
 

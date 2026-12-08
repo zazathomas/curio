@@ -11,10 +11,18 @@ import { APP_ORIGIN, createArtifact, signIn } from './helpers';
  */
 
 const ORIGIN = { origin: APP_ORIGIN };
-const DECK = ['# One', 'First slide body.', '# Two', 'Second slide body.', '# Three', 'Third slide body.'].join('\n\n');
-const BASE = `${DECK}\n\n---\n\n# Four\n\nFourth slide body.\n`;
-/** Slide 2 edited, a slide inserted after it, slide 4 dropped; slides 1 and 3 are untouched. */
-const PROPOSED = `${DECK.replace('Second slide body.', 'Second slide, tightened.')}\n\n---\n\n# New slide\n\nInserted slide body.\n`;
+const slide = (title: string, body: string) => `${title}\n\n${body}`;
+const ONE = slide('# One', 'First slide body.');
+const TWO = slide('# Two', 'Second slide body.');
+const THREE = slide('# Three', 'Third slide body.');
+const deck = (...slides: string[]) => `${slides.join('\n\n---\n\n')}\n`;
+const BASE = deck(ONE, TWO, THREE, slide('# Four', 'Fourth slide body.'));
+/**
+ * Slide 2 edited, a slide inserted after it, slide 4 dropped; slides 1 and 3 are untouched. The
+ * inserted slide precedes the unchanged slide 3, so the alignment pairs it with neither neighbour
+ * and the review shows exactly one edited, one added, and one removed slide.
+ */
+const PROPOSED = deck(ONE, slide('# Two', 'Second slide, tightened.'), slide('# New slide', 'Inserted slide body.'), THREE);
 
 interface ProposalBody {
   proposal: { id: string };
@@ -69,23 +77,31 @@ test.describe('slide proposal review', () => {
     await expect(thumbnail(page, 'staged', 2)).toHaveAttribute('aria-label', 'After · proposal · slide 2');
     await expect(thumbnail(page, 'staged', 2)).toContainText('Second slide, tightened.');
 
-    // An inserted slide has no "before"; a removed slide has no "after".
+    // An inserted slide has no "before"; a removed slide has no "after". Each side keeps its own
+    // numbering: the inserted slide is the proposal's slide 3, the dropped one the base's slide 4.
     const added = changeRow(page, 'added');
-    await expect(added).toContainText('Slide 4 added');
-    await expect(thumbnail(page, 'base', null)).toHaveCount(2);
-    await expect(thumbnail(page, 'staged', 4)).toContainText('Inserted slide body.');
+    await expect(added).toContainText('Slide 3 added');
+    await expect(thumbnail(page, 'base', null)).toHaveCount(1);
+    await expect(thumbnail(page, 'staged', 3)).toHaveAttribute('aria-label', 'After · proposal · slide 3');
+    await expect(thumbnail(page, 'staged', 3)).toContainText('Inserted slide body.');
     const removed = changeRow(page, 'removed');
-    await expect(removed).toContainText('Slide 5 removed');
-    await expect(thumbnail(page, 'base', 5)).toContainText('Fourth slide body.');
+    await expect(removed).toContainText('Slide 4 removed');
+    await expect(thumbnail(page, 'staged', null)).toHaveCount(1);
+    await expect(thumbnail(page, 'base', 4)).toContainText('Fourth slide body.');
 
     // Thumbnails are scaled previews, not navigation: links inside them are inert.
     expect(await thumbnail(page, 'base', 2).locator('a').count()).toBe(0);
 
-    // The unchanged slide renders once its run is opened, as the proposal's identical copy.
+    // Unchanged slides render once their run is opened, as the proposal's identical copy: slide 1
+    // shows the base text, never the live v2 rewrite, and slide 3 keeps its base text after the insert.
     await run.locator('summary').click();
     await expect(run).toHaveAttribute('data-open', 'true');
-    await expect(thumbnail(page, 'staged', 3)).toContainText('Third slide body.');
+    await expect(thumbnail(page, 'staged', 1)).toContainText('First slide body.');
     await expect(comparison).not.toContainText('rewritten in v2');
+    const laterRun = comparison.locator('[data-testid="slide-unchanged-run"]').nth(1);
+    await expect(laterRun).toContainText('1 unchanged slide · slide 3');
+    await laterRun.locator('summary').click();
+    await expect(thumbnail(page, 'staged', 4)).toContainText('Third slide body.');
 
     // The source diff is still there, collapsed under the thumbnails.
     const source = drawer(page).getByTestId('proposal-source-diff');

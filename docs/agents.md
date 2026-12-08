@@ -344,7 +344,7 @@ How to read the outcomes:
 - `error` — a script error, unhandled rejection, CSP-blocked request, failed resource, or horizontal overflow was observed while starting. `runtime` with a position is the most actionable; `csp` usually means a CDN request that should use a vendored library; `resource` means a `<script>`/`<img>`/other element failed to load.
 - `inconclusive` — the preview never signalled readiness within 8 s (category `timeout`). Re-running is reasonable; an artifact that legitimately takes longer than that to start cannot be checked this way.
 
-Findings are pinned to the version: a version outside the rolling retention window answers `404 version_pruned` on `curio_get`, and recording or reading a version that never existed is `404`. Findings never block sharing or merging. If a reviewer shares a version whose latest run is `error`, propose a fix against that exact version; the deployment's `curio_checks_corrected_before_share_total` counter measures how often that happens before the next share.
+Findings are pinned to the version: a version outside the rolling retention window answers `404 version_pruned` on `curio_get`, and recording or reading a version that never existed is `404`. Findings never block sharing or merging. If a reviewer shares a version whose latest run is `error`, propose a fix against that exact version; the deployment's `curio_checks_*_total` counter `corrected_before_share` measures how often that happens before the next share.
 
 ### Declared source pins (REST)
 

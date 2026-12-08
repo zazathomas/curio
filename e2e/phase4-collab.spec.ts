@@ -739,7 +739,9 @@ test.describe('M28 living dashboards', () => {
     await expect(page.getByTestId('refresh-config')).toContainText('Refresh schedule saved.');
     await page.keyboard.press('Escape');
 
-    await expect(page.getByTestId('refresh-status')).toBeVisible();
+    // The page refetches the schedule when the drawer closes and shows the freshness bar with its Refresh now button.
+    await expect(page.getByTestId('refresh-freshness')).toBeVisible();
+    await expect(page.getByTestId('refresh-pill')).toHaveText('NOT REFRESHED YET');
     await page.getByTestId('refresh-now').click();
     await expect(page.getByTestId('refresh-pill')).toContainText(/REFRESHED/);
 

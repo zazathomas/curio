@@ -188,8 +188,9 @@ export function SlideProposalDiff({ slug, proposalId }: { slug: string; proposal
             );
           }
           const change: SlideChange = planned.row.change;
-          const before = change.kind === 'removed' ? null : change.base;
-          const after = change.kind === 'added' ? null : change.staged;
+          // An added slide has no base copy and a removed slide no proposed copy; every other side renders.
+          const before = change.kind === 'added' ? null : change.base;
+          const after = change.kind === 'removed' ? null : change.staged;
           return (
             <li key={`change-${index}`} className="space-y-1" data-testid="slide-change-row" data-kind={change.kind}>
               <p className="font-mono text-xs text-[var(--color-ink)]">{slideChangeLabel(change)}</p>
