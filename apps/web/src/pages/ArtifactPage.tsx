@@ -67,6 +67,7 @@ import { ErrorPage } from '../components/ErrorPage';
 import { CurioSelect, type CurioSelectOption } from '../components/CurioSelect';
 import { isTypingTarget } from '../lib/keyboard';
 import { continueInAgentPrompt, copyToClipboard } from '../lib/handoff';
+import { mergeCommentThread, parseReviewTarget, resolveCommentTarget } from '../lib/reviewTargets';
 
 export interface ArtifactPageProps {
   me: MeResponse | null;
@@ -163,6 +164,17 @@ export function ArtifactPage({ me }: ArtifactPageProps) {
   /* UI-UX U2: comments live in the app's side rail (inline aside on lg+, drawer below). */
   const sideRail = useSideRail();
   const commentsOpen = sideRail !== null && sideRail.isOpen && sideRail.owner === 'artifact:comments';
+  /* Exact review links: `?comment=<id>` reveals that comment, `?proposal=<id>` shows that diff. */
+  const reviewTarget = useMemo(() => parseReviewTarget(searchParams), [searchParams]);
+  const [focusCommentId, setFocusCommentId] = useState<string | null>(null);
+  const [proposalTargetId, setProposalTargetId] = useState<string | null>(null);
+  // Thread rows fetched for a linked comment beyond the loaded page. They are merged into the raw
+  // page on every refresh (derived below), so the chain survives `comment_activity` refetches.
+  const [linkedThread, setLinkedThread] = useState<CommentView[]>([]);
+  const allComments = useMemo(() => mergeCommentThread(comments, linkedThread), [comments, linkedThread]);
+  const handledTargetRef = useRef<string | null>(null);
+  const commentsRef = useRef<CommentView[]>([]);
+  commentsRef.current = comments;
   const [shareOpen, setShareOpen] = useState(false);
   /* M24: staged proposals drawer (also reachable via ?proposals=1 from agents). */
   const [proposalsOpen, setProposalsOpen] = useState(false);
@@ -202,6 +214,41 @@ export function ArtifactPage({ me }: ArtifactPageProps) {
     );
     setProposalsOpen(true);
   }, [searchParams, setSearchParams]);
+  /* Exact review links open the named item — never the first comment or proposal — once the
+   * artifact (and so its role and comments) is on screen. A comment beyond the loaded page has
+   * its thread fetched; a target that is gone is reported and nothing is opened in its place. */
+  useEffect(() => {
+    if (!reviewTarget || !artifact) return;
+    const key = `${artifact.slug}:${reviewTarget.kind}:${reviewTarget.id}`;
+    if (handledTargetRef.current === key) return;
+    handledTargetRef.current = key;
+    if (reviewTarget.kind === 'proposal') {
+      setProposalTargetId(reviewTarget.id);
+      setProposalsOpen(true);
+      return;
+    }
+    if (artifact.public) {
+      toast({ title: 'Comments are disabled while this artifact has a public link.', tone: 'warning' });
+      return;
+    }
+    sideRail?.open('Comments', 'artifact:comments');
+    const targetSlug = artifact.slug;
+    void resolveCommentTarget({
+      slug: targetSlug,
+      commentId: reviewTarget.id,
+      loaded: commentsRef.current,
+    }).then((result) => {
+      if (activeSlugRef.current !== targetSlug) return;
+      if (result.status === 'unavailable') {
+        toast({ title: result.message, tone: 'warning' });
+        return;
+      }
+      if (result.status === 'merged') {
+        setLinkedThread((current) => mergeCommentThread(current, result.added));
+      }
+      setFocusCommentId(reviewTarget.id);
+    });
+  }, [reviewTarget, artifact, sideRail, toast]);
   const [error, setError] = useState<{ status: number; message: string } | null>(null);
   const [liveVersion, setLiveVersion] = useState<number | null>(null);
   const [editing, setEditing] = useState(false);
@@ -395,6 +442,10 @@ export function ArtifactPage({ me }: ArtifactPageProps) {
     setVersion(null);
     setVersions([]);
     setComments([]);
+    setLinkedThread([]);
+    handledTargetRef.current = null;
+    setFocusCommentId(null);
+    setProposalTargetId(null);
     setEditing(false);
     setRawOpen(false);
     setUnsavedDialogOpen(false);
@@ -1378,7 +1429,7 @@ export function ArtifactPage({ me }: ArtifactPageProps) {
     }
   };
 
-  const openCommentsCount = comments.filter((comment) => comment.resolved_at === null).length;
+  const openCommentsCount = allComments.filter((comment) => comment.resolved_at === null).length;
 
   /** Claude Artifacts-style slim 48px full-mode top bar (portaled into Layout's header). */
   const topBarContent = (
@@ -2162,7 +2213,7 @@ export function ArtifactPage({ me }: ArtifactPageProps) {
                 maxDownloadBytes={MAX_DOWNLOAD_BYTES}
                 editing={isBoard ? Boolean(canEdit && !isHistoricalVersion) : editing}
                 draftContent={draft}
-                comments={comments}
+                comments={allComments}
                 canComment={Boolean(canComment)}
                 onCommentPosted={isBoard ? () => void refreshCommentsOnly(artifact.slug) : () => void load()}
                 saveState={saveState}
@@ -2202,7 +2253,7 @@ export function ArtifactPage({ me }: ArtifactPageProps) {
             maxDownloadBytes={MAX_DOWNLOAD_BYTES}
             editing={isBoard ? Boolean(canEdit && !isHistoricalVersion) : editing}
             draftContent={draft}
-            comments={comments}
+            comments={allComments}
             canComment={Boolean(canComment)}
             onCommentPosted={isBoard ? () => void refreshCommentsOnly(artifact.slug) : () => void load()}
             saveState={saveState}
@@ -2238,13 +2289,14 @@ export function ArtifactPage({ me }: ArtifactPageProps) {
         ? createPortal(
             <CommentRail
               slug={artifact.slug}
-              comments={comments}
+              comments={allComments}
               canComment={Boolean(canComment)}
               canReact={!artifact.public}
               canCancelAnyRun={canCancelAnyRun}
               currentUserEmail={me?.user?.email}
               isArtifactOwner={Boolean(artifact.owned)}
               agentProgress={Object.values(agentProgress)}
+              focusCommentId={focusCommentId}
               onChange={() => {
                 lastAnchorRef.current = null;
                 if (isBoard) void refreshCommentsOnly(artifact.slug);
@@ -2543,6 +2595,7 @@ export function ArtifactPage({ me }: ArtifactPageProps) {
         slug={artifact.slug}
         open={proposalsOpen}
         startInComposer={proposeIntent}
+        targetProposalId={proposalTargetId}
         onOpenChange={(next) => {
           setProposalsOpen(next);
           if (!next) setProposeIntent(false);
