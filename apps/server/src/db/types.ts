@@ -504,3 +504,45 @@ export interface AgentRun {
   stepCount: number;
   error: string | null;
 }
+
+/* ----------------- Version-specific browser checks ------------------------ */
+
+export type BrowserCheckStatus = 'pass' | 'error' | 'inconclusive';
+
+/** One desktop + mobile check run for one exact version, recorded by a reviewer's browser. */
+export interface ArtifactCheckRun {
+  id: string;
+  artifactId: string;
+  version: number;
+  /** `error` if any viewport errored, `pass` if both passed, otherwise `inconclusive`. */
+  status: BrowserCheckStatus;
+  /** Server clock at submission; never supplied by the client. */
+  recordedAt: number;
+  recordedBy: string;
+  desktop: BrowserCheckViewportOutcome;
+  mobile: BrowserCheckViewportOutcome;
+}
+
+/** Sanitized per-viewport finding: an outcome plus an optional coarse error category and position. */
+export interface BrowserCheckViewportOutcome {
+  outcome: 'pass' | 'error' | 'inconclusive';
+  error: { category: string; line: number | null; column: number | null } | null;
+}
+
+export type CheckOutcomeResolution = 'corrected_before_share' | 'uncorrected_at_share';
+
+/**
+ * Measurement row for one failed (artifact, version): how the failure was resolved — by a
+ * newer passing version before the next effective share, or by a share that happened while
+ * it still stood — and whether a share-then-corrected failure was fixed afterwards.
+ */
+export interface ArtifactCheckOutcome {
+  artifactId: string;
+  failedVersion: number;
+  resolution: CheckOutcomeResolution;
+  resolvedAt: number;
+  /** The newer passing version, for either correction kind; null while uncorrected. */
+  passingVersion: number | null;
+  /** Set when an `uncorrected_at_share` failure later received a newer passing version. */
+  correctedAfterShareAt: number | null;
+}

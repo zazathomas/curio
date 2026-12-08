@@ -818,6 +818,78 @@ export type AgentRunInput = z.infer<typeof agentRunSchema>;
 
 export type CommentAnchor = z.infer<typeof commentAnchorSchema>;
 
+/* ------------------------------------------------------------------ */
+/* Version-specific browser checks (desktop + mobile, run in the        */
+/* reviewer's browser). A record is keyed by the exact version and       */
+/* carries only enums and bounded integers: never a message, URL,       */
+/* selector, stack, or any other artifact-derived string (AC-8).        */
+/* ------------------------------------------------------------------ */
+
+export const BROWSER_CHECK_VIEWPORTS = ['desktop', 'mobile'] as const;
+export type BrowserCheckViewport = (typeof BROWSER_CHECK_VIEWPORTS)[number];
+
+export const browserCheckOutcomeSchema = z.enum(['pass', 'error', 'inconclusive']);
+export type BrowserCheckOutcome = z.infer<typeof browserCheckOutcomeSchema>;
+
+/** Coarse failure class; the only error detail a reviewer's browser may report. */
+export const browserCheckErrorCategorySchema = z.enum([
+  'runtime',
+  'console',
+  'resource',
+  'layout',
+  'timeout',
+  'csp',
+  'other',
+]);
+export type BrowserCheckErrorCategory = z.infer<typeof browserCheckErrorCategorySchema>;
+
+/** Source positions are small non-negative integers, so nothing can hide in them. */
+export const BROWSER_CHECK_MAX_POSITION = 1_000_000;
+
+const checkPosition = z.number().int().min(0).max(BROWSER_CHECK_MAX_POSITION);
+
+export const browserCheckErrorSchema = z
+  .object({
+    category: browserCheckErrorCategorySchema,
+    line: checkPosition.nullable().optional(),
+    column: checkPosition.nullable().optional(),
+  })
+  .strict();
+export type BrowserCheckError = z.infer<typeof browserCheckErrorSchema>;
+
+export const browserCheckViewportResultSchema = z
+  .object({
+    outcome: browserCheckOutcomeSchema,
+    /** Required for `error`, optional for `inconclusive`, forbidden for `pass`. */
+    error: browserCheckErrorSchema.nullable().optional(),
+  })
+  .strict()
+  .refine((result) => result.outcome !== 'error' || result.error !== undefined, {
+    message: 'An error outcome must carry an error category.',
+    path: ['error'],
+  })
+  .refine((result) => result.outcome !== 'pass' || result.error == null, {
+    message: 'A passing viewport cannot carry an error.',
+    path: ['error'],
+  });
+export type BrowserCheckViewportResult = z.infer<typeof browserCheckViewportResultSchema>;
+
+/** `POST /api/v1/artifacts/:slug/checks` body (web session, editor or above). */
+export const browserCheckSubmitSchema = z
+  .object({
+    version: z.number().int().positive(),
+    desktop: browserCheckViewportResultSchema,
+    mobile: browserCheckViewportResultSchema,
+  })
+  .strict();
+export type BrowserCheckSubmitInput = z.infer<typeof browserCheckSubmitSchema>;
+
+/** `GET /api/v1/artifacts/:slug/checks?version=N` (defaults to the current version). */
+export const browserCheckQuerySchema = z
+  .object({ version: z.coerce.number().int().positive().optional() })
+  .strict();
+export type BrowserCheckQuery = z.infer<typeof browserCheckQuerySchema>;
+
 export const createCommentSchema = z
   .object({
     body: z.string().trim().min(1, 'Comment body is required.').max(10000),
