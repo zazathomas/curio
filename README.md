@@ -221,7 +221,7 @@ See [`docs/deployment.md`](docs/deployment.md) for full `.env`, `values-prod.yam
 ## Capabilities
 
 - **Library & governance**: nested folders with inherited ACLs, rolling version retention with `legal_hold`, organization templates, `curio://` backlinks, and `curio_set_governance` over MCP.
-- **Review loop**: read-only-by-default co-editing over Yjs, anchored comments and edit requests across all six anchor kinds, task boards with 3-way merge, staged proposals with an optional **Require proposals for edits** lock, and MCP resource subscriptions.
+- **Review loop**: read-only-by-default co-editing over Yjs, anchored comments and edit requests across all six anchor kinds, task boards with 3-way merge, staged proposals with an optional **Require proposals for edits** lock, MCP resource subscriptions, and a signed-in **Inbox** (`/inbox`) that gathers your open `@mentions`, proposals you can review, and your agents' confirmation requests — each with its reason and an exact link to the thread, diff, or decision.
 - **Stateful artifacts**: per-artifact KV storage with per-viewer consent, in-artifact AI through an OpenAI-compatible proxy, operator-allowlisted view-time connectors, scheduled dashboard refreshes, scanned assets with optional S3 offload, and no-network exports (PDF, DOCX, PPTX, XLSX, PNG, ZIP).
 - **Identity & compliance**: `local`, `magic_link`, `oidc`, `hybrid`, and `plugin` auth, SCIM 2.0, retention sweeps, publish-time secret scanning, controlled embedding, and custom branding.
 

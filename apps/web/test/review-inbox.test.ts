@@ -1,0 +1,314 @@
+/**
+ * Personal review inbox (`/inbox`): the API client at the `fetch` boundary, the pure row/page
+ * helpers, and the wiring — pinned as source-level invariants in the style of
+ * `review-targets.test.ts`: a dismissal changes the list only after the server accepted it and
+ * is offered for mentions only, every visit reloads, each row links to the server-authored
+ * exact destination, and the confirmation decision (code, approve/deny) stays on `/confirm/:id`.
+ */
+
+import { readFileSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { ApiError, api, type InboxItem, type InboxPage } from '../src/lib/api';
+import {
+  INBOX_PAGE_SIZE,
+  formatInboxTime,
+  inboxKindLabel,
+  mergeInboxPage,
+  withoutDismissed,
+} from '../src/pages/ReviewInboxPage';
+
+const webRoot = fileURLToPath(new URL('..', import.meta.url));
+
+function read(relativePath: string): string {
+  return readFileSync(`${webRoot}${relativePath}`, 'utf8');
+}
+
+/** Source from one unique marker up to (not including) the next marker after it, or to EOF. */
+function between(source: string, startMarker: string, endMarker: string | null): string {
+  const start = source.indexOf(startMarker);
+  if (start < 0) throw new Error(`Marker not found: ${startMarker}`);
+  if (endMarker === null) return source.slice(start);
+  const end = source.indexOf(endMarker, start + startMarker.length);
+  if (end < 0) throw new Error(`Marker not found after "${startMarker}": ${endMarker}`);
+  return source.slice(start, end);
+}
+
+/** Source of an arrow-function handler, from its declaration through its matching closing brace. */
+function handlerBody(source: string, declaration: string): string {
+  const start = source.indexOf(declaration);
+  if (start < 0) throw new Error(`Declaration not found: ${declaration}`);
+  const open = source.indexOf('{', start + declaration.length);
+  let depth = 0;
+  for (let index = open; index < source.length; index += 1) {
+    const char = source[index];
+    if (char === '{') depth += 1;
+    else if (char === '}') {
+      depth -= 1;
+      if (depth === 0) return source.slice(start, index + 1);
+    }
+  }
+  throw new Error(`Unbalanced braces after: ${declaration}`);
+}
+
+/** Bare "Loading…" JSX text or string literals, which the structured skeletons replaced. */
+const BARE_LOADING = />\s*Loading…\s*<|['"`]Loading…['"`]/;
+
+const UUID_A = '0a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d';
+const UUID_B = '1b2c3d4e-5f6a-4b7c-8d9e-0f1a2b3c4d5e';
+
+function item(kind: InboxItem['kind'], id: string, extra: Partial<InboxItem> = {}): InboxItem {
+  return {
+    kind,
+    id,
+    created_at: 1_700_000_000_000,
+    artifact_slug: 'roadmap',
+    artifact_title: 'Roadmap',
+    label: kind === 'proposal' ? 'Tidy copy' : 'Roadmap',
+    reason: 'You were mentioned by dana@example.com.',
+    url: kind === 'mention' ? `/a/roadmap?comment=${id}` : `/a/roadmap?proposals=1&proposal=${id}`,
+    actor_email: 'dana@example.com',
+    actor_via: 'web',
+    expires_at: null,
+    ...extra,
+  };
+}
+
+function jsonResponse(status: number, payload: unknown): Response {
+  return new Response(JSON.stringify(payload), {
+    status,
+    headers: { 'content-type': 'application/json' },
+  });
+}
+
+afterEach(() => {
+  vi.unstubAllGlobals();
+});
+
+/* ------------------------------------------------------------------ */
+/* API client                                                          */
+/* ------------------------------------------------------------------ */
+
+describe('api.inbox', () => {
+  it('requests the first page with the page size and sends cookies only', async () => {
+    const fetchSpy = vi.fn(async () => jsonResponse(200, { items: [], next_cursor: null }));
+    vi.stubGlobal('fetch', fetchSpy);
+    await expect(api.inbox({ limit: INBOX_PAGE_SIZE })).resolves.toEqual({ items: [], next_cursor: null });
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
+    const [url, init] = fetchSpy.mock.calls[0] as [string, RequestInit];
+    expect(url).toBe(`/api/v1/inbox?limit=${INBOX_PAGE_SIZE}`);
+    // A plain GET (no method override) with the session cookie only.
+    expect(init.method).toBeUndefined();
+    expect(init).toMatchObject({ credentials: 'same-origin' });
+    // No token or authorization header: the inbox is a browser-session surface.
+    expect(new Headers(init.headers).has('authorization')).toBe(false);
+  });
+
+  it('passes the opaque cursor through unchanged and encodes it as a query value', async () => {
+    const cursor = 'eyJ1IjoxNzAwMDAwMDAwMDAwLCJpIjoiYWJjIn0';
+    const fetchSpy = vi.fn(async () => jsonResponse(200, { items: [item('mention', UUID_A)], next_cursor: null }));
+    vi.stubGlobal('fetch', fetchSpy);
+    const page: InboxPage = await api.inbox({ limit: INBOX_PAGE_SIZE, cursor });
+    expect(page.items.map((row) => row.id)).toEqual([UUID_A]);
+    const [url] = fetchSpy.mock.calls[0] as [string];
+    expect(url).toBe(`/api/v1/inbox?limit=${INBOX_PAGE_SIZE}&cursor=${cursor}`);
+    // Without a cursor the parameter is omitted entirely (the server rejects `cursor=`).
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => jsonResponse(200, { items: [], next_cursor: null })),
+    );
+    await api.inbox({ limit: INBOX_PAGE_SIZE, cursor: null });
+    expect((vi.mocked(fetch).mock.calls[0] as [string])[0]).toBe(`/api/v1/inbox?limit=${INBOX_PAGE_SIZE}`);
+  });
+
+  it('raises the shared ApiError with the server message when the inbox cannot be read', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => jsonResponse(401, { error: 'authentication_required', message: 'Sign in to view your inbox.' })),
+    );
+    const error = await api.inbox().catch((err: unknown) => err);
+    expect(error).toBeInstanceOf(ApiError);
+    expect(error).toMatchObject({ status: 401, code: 'authentication_required', message: 'Sign in to view your inbox.' });
+  });
+});
+
+describe('api.dismissInboxMention', () => {
+  it('sends DELETE to the mention route and returns the acknowledged id', async () => {
+    const fetchSpy = vi.fn(async () => jsonResponse(200, { ok: true, id: UUID_A }));
+    vi.stubGlobal('fetch', fetchSpy);
+    await expect(api.dismissInboxMention(UUID_A)).resolves.toEqual({ ok: true, id: UUID_A });
+    const [url, init] = fetchSpy.mock.calls[0] as [string, RequestInit];
+    expect(url).toBe(`/api/v1/inbox/mentions/${UUID_A}`);
+    expect(init).toMatchObject({ method: 'DELETE', credentials: 'same-origin' });
+  });
+
+  it('surfaces a refusal (a mention the caller no longer receives) as an ApiError', async () => {
+    vi.stubGlobal('fetch', vi.fn(async () => jsonResponse(404, { error: 'not_found', message: 'Mention not found.' })));
+    const error = await api.dismissInboxMention(UUID_B).catch((err: unknown) => err);
+    expect(error).toBeInstanceOf(ApiError);
+    expect(error).toMatchObject({ status: 404, code: 'not_found', message: 'Mention not found.' });
+  });
+});
+
+/* ------------------------------------------------------------------ */
+/* Row and page helpers                                                */
+/* ------------------------------------------------------------------ */
+
+describe('inbox helpers', () => {
+  it('labels each kind for its chip', () => {
+    expect(inboxKindLabel('mention')).toBe('Mention');
+    expect(inboxKindLabel('proposal')).toBe('Proposal');
+    expect(inboxKindLabel('confirmation')).toBe('Confirmation');
+  });
+
+  it('shows compact relative times and falls back to a date past a month', () => {
+    const now = 1_700_000_000_000;
+    expect(formatInboxTime(now, now)).toBe('just now');
+    expect(formatInboxTime(now - 5 * 60_000, now)).toBe('5m ago');
+    expect(formatInboxTime(now - 3 * 3_600_000, now)).toBe('3h ago');
+    expect(formatInboxTime(now - 2 * 86_400_000, now)).toBe('2d ago');
+    // A clock skew (an item stamped slightly in the future) never yields a negative age.
+    expect(formatInboxTime(now + 1_000, now)).toBe('just now');
+    expect(formatInboxTime(now - 40 * 86_400_000, now)).toBe(new Date(now - 40 * 86_400_000).toLocaleDateString());
+  });
+
+  it('removes exactly the dismissed mention and keeps every other row in place', () => {
+    const mention = item('mention', UUID_A);
+    const proposal = item('proposal', UUID_B);
+    const confirmation = item('confirmation', 'c-1', { url: '/confirm/c-1' });
+    const list = [confirmation, proposal, mention];
+    expect(withoutDismissed(list, UUID_A)).toEqual([confirmation, proposal]);
+    expect(withoutDismissed(list, 'missing')).toEqual(list);
+    // The input is never mutated.
+    expect(list).toHaveLength(3);
+  });
+
+  it('appends the next page without repeating a row the cursor already delivered', () => {
+    const first = [item('proposal', 'p-2'), item('proposal', 'p-1')];
+    const second = [item('proposal', 'p-1'), item('mention', UUID_A)];
+    expect(mergeInboxPage(first, second).map((row) => row.id)).toEqual(['p-2', 'p-1', UUID_A]);
+    expect(mergeInboxPage(first, [])).toEqual(first);
+    expect(mergeInboxPage(first, [])).not.toBe(first);
+  });
+});
+
+/* ------------------------------------------------------------------ */
+/* Wiring: route, navigation, page                                     */
+/* ------------------------------------------------------------------ */
+
+describe('inbox route and navigation', () => {
+  it('lazy-loads the inbox page on /inbox inside the signed-in layout', () => {
+    const app = read('src/App.tsx');
+    expect(app).toContain(
+      "const ReviewInboxPage = lazy(() =>\n  import('./pages/ReviewInboxPage').then((m) => ({ default: m.ReviewInboxPage })),\n);",
+    );
+    expect(app).toContain('<Route path="/inbox" element={<ReviewInboxPage me={me} />} />');
+  });
+
+  it('lists Inbox in the primary navigation, which is shown to signed-in users only', () => {
+    const layout = read('src/components/Layout.tsx');
+    expect(layout).toContain("{ to: '/inbox', label: 'Inbox' },");
+    // The nav model feeds both the desktop rail and the mobile drawer through one list.
+    expect(layout).toContain('const navItems = useNavItems(Boolean(me?.is_operator));');
+    expect(layout).toContain('const showPrimaryNav = me !== null;');
+    expect(layout.match(/navItems\.map\(\(item, index\)/g)?.length).toBe(2);
+    expect(layout).toContain('navItems={navItems}');
+  });
+});
+
+describe('inbox page', () => {
+  const page = read('src/pages/ReviewInboxPage.tsx');
+
+  it('keeps unauthenticated visitors on the 401 page without requesting anything', () => {
+    expect(page).toContain("import { ErrorPage } from '../components/ErrorPage';");
+    expect(page).toContain('if (!me?.authenticated) {\n    return <ErrorPage status={401} authenticated={false} />;\n  }');
+    const effect = between(page, '// Refresh on every visit', 'const dismiss = async');
+    expect(effect).toContain('if (!me?.authenticated) return;');
+  });
+
+  it('reloads on every visit: the mount, a changed session, and a same-route navigation', () => {
+    const effect = between(page, '// Refresh on every visit', 'const dismiss = async');
+    expect(effect).toContain('}, [me?.authenticated, load, location.key]);');
+    expect(page).toContain("import { Link, useLocation } from 'react-router-dom';");
+    expect(page).toContain('const location = useLocation();');
+  });
+
+  it('offers a dismissal for mentions only and changes the list only after the write succeeded', () => {
+    const dismiss = handlerBody(page, 'const dismiss = async');
+    expect(dismiss).toContain("if (item.kind !== 'mention') return;");
+    expect(dismiss).toContain('await api.dismissInboxMention(item.id);');
+    // The row leaves only once the server accepted the dismissal, and every page fetched
+    // from here on is filtered through the dismissed set so it can never come back.
+    expect(dismiss.indexOf('await api.dismissInboxMention(item.id);')).toBeLessThan(
+      dismiss.indexOf('dismissedRef.current = new Set(dismissedRef.current).add(item.id);'),
+    );
+    expect(dismiss.indexOf('await api.dismissInboxMention(item.id);')).toBeLessThan(
+      dismiss.indexOf('setItems((current) => withoutDismissed(current, item.id));'),
+    );
+    expect(dismiss).toContain("announce('Mention dismissed.');");
+    // A failed dismissal keeps the row and reports why, with a retry.
+    const catchBlock = dismiss.match(/\} catch \(err: unknown\) \{([\s\S]*?)\n {4}\}/)?.[1] ?? '';
+    expect(catchBlock).toContain("[item.id]: errorMessage(err, 'Could not dismiss this mention.'),");
+    expect(catchBlock).not.toContain('withoutDismissed(');
+    // The button itself is rendered for mentions only.
+    expect(page).toContain('const isMention = item.kind === \'mention\';');
+    expect(page).toMatch(/\{isMention \? \(\s*<button[\s\S]{0,200}data-testid="inbox-dismiss"/);
+    // The button is disabled while its request is in flight.
+    const button = between(page, 'data-testid="inbox-dismiss"', '{dismissing ?');
+    expect(button).toContain('disabled={dismissing}');
+    expect(button).toContain('aria-busy={dismissing}');
+  });
+
+  it('links every row to the server-authored exact destination and never rebuilds it', () => {
+    expect(page).toContain('to={item.url}');
+    expect(page).not.toMatch(/`\/a\/\$\{/);
+    expect(page).not.toMatch(/`\/confirm\/\$\{/);
+    expect(page).not.toMatch(/searchParams\.set\('(comment|proposal)'/);
+    // Each row shows why it is here, what it points at, and when it arrived.
+    expect(page).toContain('aria-describedby={reasonId}');
+    expect(page).toMatch(/<p id=\{reasonId\} className="text-\[var\(--color-ink-soft\)\]">\s*\{item\.reason\}\s*<\/p>/);
+    expect(page).toContain('{item.label}');
+    expect(page).toContain('<time');
+    expect(page).toContain('{formatInboxTime(item.created_at)}');
+    expect(page).toContain('on {item.artifact_title}');
+    expect(page).toContain('expires {new Date(item.expires_at).toLocaleString()}');
+  });
+
+  it('keeps the confirmation decision on /confirm/:id: no code input or approve/deny here', () => {
+    expect(page).not.toContain('decideConfirmation');
+    expect(page).not.toContain('confirmation-code');
+    expect(page).not.toMatch(/>\s*Approve\s*<|'Approve'/);
+    expect(page).not.toMatch(/>\s*Deny\s*<|'Deny'/);
+    // Confirmations are listed until they lapse, with the expiry shown.
+    expect(page).toContain("item.kind === 'confirmation' && item.expires_at !== null");
+  });
+
+  it('renders an accessible skeleton, a retryable error without a contradictory empty state, and a load-more control', () => {
+    expect(page).toContain("import { SkeletonRow } from '../components/Skeleton';");
+    expect(page).toContain('const [loading, setLoading] = useState(true);');
+    expect(page).toMatch(
+      /\) : loading \? \([\s\S]{0,400}?data-testid="inbox-skeleton"[\s\S]{0,200}?<SkeletonRow \/>/,
+    );
+    expect(page).toMatch(/aria-label="Loading inbox…"\s+aria-busy="true"/);
+    expect(page).not.toMatch(BARE_LOADING);
+    // The error branch replaces the list entirely (no empty state beside it) and offers Retry.
+    expect(page).toMatch(/\{error \? \([\s\S]{0,400}?role="alert"\s+data-testid="inbox-error"[\s\S]{0,600}?onClick=\{\(\) => void load\(\)\}/);
+    expect(page).toMatch(/\) : loading \? \([\s\S]*?\) : items\.length === 0 \? \([\s\S]{0,200}?<EmptyState/);
+    expect(page).toContain('title="Nothing is waiting for you"');
+    // Load more appears only while a cursor remains; a failed next page keeps the rows on screen.
+    expect(page).toContain('{nextCursor !== null ? (');
+    expect(page).toContain('data-testid="inbox-load-more"');
+    expect(page).toContain('disabled={loadingMore}');
+    expect(page).toContain("setLoadMoreError(errorMessage(err, 'Could not load more items.'));");
+    expect(page).toContain('const page = await api.inbox({ limit: INBOX_PAGE_SIZE, cursor: nextCursor });');
+    expect(page).toContain('setItems((current) =>\n        mergeInboxPage(current, page.items.filter((item) => !dismissedRef.current.has(item.id))),');
+    expect(page).toContain('if (nextCursor === null || loadingMore) return;');
+  });
+
+  it('drops stale loads so a slow response cannot overwrite a newer one', () => {
+    const load = handlerBody(page, 'const load = useCallback(async');
+    expect(load).toContain('const seq = ++loadSeqRef.current;');
+    expect(load.match(/if \(seq !== loadSeqRef\.current\) return;/g)?.length).toBe(2);
+    expect(load).toContain('if (seq === loadSeqRef.current) setLoading(false);');
+  });
+});

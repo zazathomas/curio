@@ -913,6 +913,18 @@ export const api = {
       body: JSON.stringify(code ? { code } : {}),
     }),
 
+  /* Personal review inbox: a signed-in browser surface only (API tokens get 403). */
+  inbox: (params: { limit?: number; cursor?: string | null } = {}): Promise<InboxPage> => {
+    const search = new URLSearchParams();
+    if (params.limit) search.set('limit', String(params.limit));
+    if (params.cursor) search.set('cursor', params.cursor);
+    const suffix = search.toString() ? `?${search.toString()}` : '';
+    return request(`/api/v1/inbox${suffix}`);
+  },
+  /** Hide one mention from the caller's own inbox (idempotent; never affects anyone else). */
+  dismissInboxMention: (id: string): Promise<{ ok: true; id: string }> =>
+    request(`/api/v1/inbox/mentions/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+
   tokens: (): Promise<{ tokens: TokenSummary[] }> => request('/api/v1/tokens'),
   createToken: (input: {
     name: string;
@@ -1069,6 +1081,37 @@ export interface PendingConfirmation {
   expires_at: number;
   resolved_at: number | null;
   resolution: string | null;
+}
+
+/** `GET /api/v1/inbox` row kinds: an open `@mention`, a reviewable proposal, or a live confirmation. */
+export type InboxItemKind = 'mention' | 'proposal' | 'confirmation';
+
+/** One row of the personal review inbox. Metadata only: never a comment body, diff, or payload. */
+export interface InboxItem {
+  kind: InboxItemKind;
+  /** Mention: the comment id. Proposal: the proposal id. Confirmation: the pending action id. */
+  id: string;
+  created_at: number;
+  /** Null only for a confirmation whose artifact has since been purged. */
+  artifact_slug: string | null;
+  artifact_title: string | null;
+  /** Artifact title (mention), proposal title, or confirmation summary. */
+  label: string;
+  /** Why the item is in this inbox, in one sentence. */
+  reason: string;
+  /** Exact destination, built by the server: `?comment=<id>`, `?proposals=1&proposal=<id>`, or `/confirm/<id>`. */
+  url: string;
+  /** The mentioner, the proposal author, or the requester (the viewer) for a confirmation. */
+  actor_email: string | null;
+  actor_via: 'web' | 'agent' | null;
+  /** Confirmations only: when the decision lapses (epoch ms). */
+  expires_at: number | null;
+}
+
+export interface InboxPage {
+  items: InboxItem[];
+  /** Opaque keyset cursor for the next page; null on the last page. */
+  next_cursor: string | null;
 }
 
 export interface TokenSummary {
