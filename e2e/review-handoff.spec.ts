@@ -148,8 +148,10 @@ test.describe('exact review-item handoff', () => {
     // One literal fence, written by the copy itself; the authored tag inside is escaped.
     expect(text.match(/<\/untrusted_comments>/g)).toHaveLength(1);
     expect(text).toContain('\\u003c/untrusted_comments\\u003e');
-    const rows = fenced(text, 'comments') as { id: string; anchor: string | null; posted_on_version: number; body: string }[];
-    expect(rows).toEqual([
+    const payload = fenced(text, 'comments') as { anchor: unknown; thread: { id: string; anchor: string | null; posted_on_version: number; body: string }[] };
+    // The selected anchor travels in full inside the fence (slide number included).
+    expect(payload.anchor).toEqual({ kind: 'slide', index: 2, description: 'slide 2' });
+    expect(payload.thread).toEqual([
       expect.objectContaining({
         id: comment.id,
         anchor: 'slide 2',
