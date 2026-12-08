@@ -7,7 +7,7 @@
  */
 
 import { sql, type SQL } from 'drizzle-orm';
-import { browserCheckViewportResultSchema, type Capability } from '@curio/shared';
+import { browserCheckViewportResultSchema, proposalPatchSchema, type Capability, type PatchHunk } from '@curio/shared';
 import type { Db, DbBackupResult, DbHealth, Queryable } from './index.js';
 import type {
   ApiToken,
@@ -50,6 +50,10 @@ import type {
   PendingActionResolution,
   PendingEditRequest,
   PendingEditStatus,
+  ProposalCheckOutcome,
+  ProposalCheckRun,
+  ProposalLinkKind,
+  ReapplicationOutcome,
   Session,
   SessionAuthMethod,
   SettingRow,
@@ -483,6 +487,21 @@ function mapGrant(row: Record<string, unknown>): Grant {  return {
   };
 }
 
+/** Only the two known link kinds map through; anything else (or NULL) reads as unlinked. */
+function proposalLinkKind(value: unknown): ProposalLinkKind | null {
+  return value === 'revision' || value === 'reapply' ? value : null;
+}
+
+/**
+ * Stored hunks are re-validated on read. Anything unexpected — missing, malformed, not an
+ * array of `{file?, search, replace}` — reads as "no original hunks", which is never reapplied.
+ */
+function mapPatches(value: unknown): PatchHunk[] | null {
+  if (typeof value !== 'string' || value.length === 0) return null;
+  const parsed = proposalPatchSchema.array().safeParse(parseJson<unknown>(value, null));
+  return parsed.success && parsed.data.length > 0 ? parsed.data : null;
+}
+
 function mapProposal(row: Record<string, unknown>): EditProposal {
   return {
     id: String(row.id),
@@ -506,6 +525,9 @@ function mapProposal(row: Record<string, unknown>): EditProposal {
     resolvedAt: numOrNull(row.resolved_at),
     rejectionReason: strOrNull(row.rejection_reason),
     mergedVersion: numOrNull(row.merged_version),
+    patches: mapPatches(row.patches_json),
+    predecessorId: strOrNull(row.predecessor_id),
+    linkKind: proposalLinkKind(row.link_kind),
   };
 }
 
@@ -1358,6 +1380,8 @@ export class Repo {
       await tx.query.run(sql`DELETE FROM agent_runs WHERE artifact_id = ${id}`);
       await tx.query.run(sql`DELETE FROM artifact_check_runs WHERE artifact_id = ${id}`);
       await tx.query.run(sql`DELETE FROM artifact_check_outcomes WHERE artifact_id = ${id}`);
+      await tx.query.run(sql`DELETE FROM edit_proposal_check_runs WHERE artifact_id = ${id}`);
+      await tx.query.run(sql`DELETE FROM edit_proposal_check_outcomes WHERE artifact_id = ${id}`);
       // Source pins hang off both endpoints of the edge: drop rows where this artifact is the
       // dependent or the pinned source, so a purge never leaves a dangling id behind.
       await tx.query.run(
@@ -2940,9 +2964,113 @@ export class Repo {
 
   /* ------------------- edit proposals (M24, edit_proposals) ------------------- */
 
+  /**
+   * `linkKind` and `predecessorId` are set together or not at all: a link without both is a
+   * caller bug. A missing value counts as null — drizzle drops `undefined` parameters, which
+   * would silently shift every later placeholder, so nothing optional reaches SQL unnormalized.
+   */
+  private static assertLinked(proposal: EditProposal): void {
+    if ((Repo.predecessorOf(proposal) === null) !== (Repo.linkKindOf(proposal) === null)) {
+      throw new Error('A proposal link needs both a predecessor id and a link kind.');
+    }
+  }
+
+  private static predecessorOf(proposal: EditProposal): string | null {
+    return proposal.predecessorId ?? null;
+  }
+
+  private static linkKindOf(proposal: EditProposal): ProposalLinkKind | null {
+    return proposal.linkKind ?? null;
+  }
+
+  /** Serialized original hunks, or NULL when there are none (an empty list is no patch either). */
+  private static serializePatches(proposal: EditProposal): string | null {
+    return proposal.patches?.length ? JSON.stringify(proposal.patches) : null;
+  }
+
+  /** One INSERT of a proposal row; shared by the plain insert and the atomic reapplication. */
+  private static insertProposalRow(tx: Repo, proposal: EditProposal): Promise<{ changes: number }> {
+    return tx.query.run(sql`INSERT INTO edit_proposals (id, artifact_id, base_version, title, summary, content, files_json, compiled_js, content_sha256, byte_size, status, author_id, author_via, created_at, resolved_by, resolved_at, rejection_reason, merged_version, patches_json, predecessor_id, link_kind)
+      VALUES (${proposal.id}, ${proposal.artifactId}, ${proposal.baseVersion}, ${proposal.title}, ${proposal.summary}, ${proposal.content}, ${proposal.files ? JSON.stringify(proposal.files) : null}, ${proposal.compiledJs}, ${proposal.contentSha256}, ${proposal.byteSize}, ${proposal.status}, ${proposal.authorId}, ${proposal.authorVia}, ${proposal.createdAt}, ${proposal.resolvedBy}, ${proposal.resolvedAt}, ${proposal.rejectionReason}, ${proposal.mergedVersion}, ${Repo.serializePatches(proposal)}, ${Repo.predecessorOf(proposal)}, ${Repo.linkKindOf(proposal)})`);
+  }
+
+  /**
+   * Insert one staged proposal. A linked proposal (revision or reapplication) must name a
+   * predecessor on the same artifact: the foreign key guarantees the row exists and this check
+   * keeps lineage inside one artifact, so a cross-artifact id is refused instead of stored.
+   */
   async insertProposal(proposal: EditProposal): Promise<void> {
-    await this.query.run(sql`INSERT INTO edit_proposals (id, artifact_id, base_version, title, summary, content, files_json, compiled_js, content_sha256, byte_size, status, author_id, author_via, created_at, resolved_by, resolved_at, rejection_reason, merged_version)
-      VALUES (${proposal.id}, ${proposal.artifactId}, ${proposal.baseVersion}, ${proposal.title}, ${proposal.summary}, ${proposal.content}, ${proposal.files ? JSON.stringify(proposal.files) : null}, ${proposal.compiledJs}, ${proposal.contentSha256}, ${proposal.byteSize}, ${proposal.status}, ${proposal.authorId}, ${proposal.authorVia}, ${proposal.createdAt}, ${proposal.resolvedBy}, ${proposal.resolvedAt}, ${proposal.rejectionReason}, ${proposal.mergedVersion})`);
+    Repo.assertLinked(proposal);
+    const predecessorId = Repo.predecessorOf(proposal);
+    if (predecessorId !== null) {
+      const predecessor = await this.query.get<Record<string, unknown>>(
+        sql`SELECT artifact_id FROM edit_proposals WHERE id = ${predecessorId}`,
+      );
+      if (!predecessor || String(predecessor.artifact_id) !== proposal.artifactId) {
+        throw new Error(`Proposal predecessor ${predecessorId} does not exist on artifact ${proposal.artifactId}.`);
+      }
+    }
+    await Repo.insertProposalRow(this, proposal);
+  }
+
+  /**
+   * Insert a reapplication of `proposal.predecessorId` against the artifact's live version,
+   * atomically. The artifact row is locked first (`FOR UPDATE` on Postgres; `BEGIN IMMEDIATE`
+   * on SQLite) — the same lock a version commit takes — then the live `current_version` is
+   * compared with `expectedCurrentVersion` and the predecessor is re-checked for eligibility
+   * (same artifact, original hunks on record, superseded or stale). Only then is the row
+   * written, so a reapplication racing a publish can never land a proposal that is already
+   * stale, and a pre-0037 row (no hunks) can never be reapplied. The original is never modified.
+   */
+  async insertReapplication(proposal: EditProposal, expectedCurrentVersion: number): Promise<ReapplicationOutcome> {
+    Repo.assertLinked(proposal);
+    const predecessorId = Repo.predecessorOf(proposal);
+    if (predecessorId === null || Repo.linkKindOf(proposal) !== 'reapply') {
+      throw new Error('A reapplication must link its predecessor with link kind "reapply".');
+    }
+    // The hunks were applied to `expectedCurrentVersion`; a row based anywhere else would land stale.
+    if (proposal.baseVersion !== expectedCurrentVersion) {
+      throw new Error(`A reapplication based on v${proposal.baseVersion} cannot be compared against v${expectedCurrentVersion}.`);
+    }
+    return this.transaction(async (tx) => {
+      const lockClause = this.dialect === 'postgres' ? sql` FOR UPDATE` : sql``;
+      const artifact = await tx.query.get<Record<string, unknown>>(
+        sql`SELECT current_version FROM artifacts WHERE id = ${proposal.artifactId} AND deleted_at IS NULL${lockClause}`,
+      );
+      if (!artifact) return { outcome: 'artifact_gone' };
+      const currentVersion = num(artifact.current_version);
+      if (currentVersion !== expectedCurrentVersion) return { outcome: 'version_moved', currentVersion };
+      const eligible = await tx.query.get<Record<string, unknown>>(
+        sql`SELECT id FROM edit_proposals WHERE id = ${predecessorId} AND artifact_id = ${proposal.artifactId} AND ${Repo.reapplicable(currentVersion)}`,
+      );
+      if (!eligible) return { outcome: 'ineligible' };
+      await Repo.insertProposalRow(tx, proposal);
+      return { outcome: 'inserted', currentVersion };
+    });
+  }
+
+  /**
+   * Reapply candidates: the original hunks are on record (pre-0037 rows and content/files
+   * proposals have none) and the proposal is superseded, or still open behind the live version.
+   */
+  private static reapplicable(currentVersion: number): SQL {
+    return sql`patches_json IS NOT NULL AND (status = 'superseded' OR (status = 'open' AND base_version < ${currentVersion}))`;
+  }
+
+  /** Stale or superseded proposals that still carry their original hunks, oldest first. */
+  async listReapplicableProposals(artifactId: string, currentVersion: number): Promise<EditProposal[]> {
+    const rows = await this.query.all<Record<string, unknown>>(
+      sql`SELECT * FROM edit_proposals WHERE artifact_id = ${artifactId} AND ${Repo.reapplicable(currentVersion)} ORDER BY created_at ASC, id ASC`,
+    );
+    return rows.map(mapProposal);
+  }
+
+  /** Proposals that explicitly link to `proposalId` (revisions and reapplications), oldest first. */
+  async listProposalSuccessors(proposalId: string): Promise<EditProposal[]> {
+    const rows = await this.query.all<Record<string, unknown>>(
+      sql`SELECT * FROM edit_proposals WHERE predecessor_id = ${proposalId} ORDER BY created_at ASC, id ASC`,
+    );
+    return rows.map(mapProposal);
   }
 
   async findProposal(id: string): Promise<EditProposal | undefined> {
@@ -3768,11 +3896,13 @@ export class Repo {
 
   /* ---------------------- version-specific browser checks ---------------------- */
 
+  /** Both viewport findings of one stored run (version- or proposal-keyed), sanitized on read. */
+  private static mapViewports(value: unknown): Pick<ArtifactCheckRun, 'desktop' | 'mobile'> {
+    const viewports = parseJson<{ desktop?: unknown; mobile?: unknown }>(value, {});
+    return { desktop: mapViewportOutcome(viewports.desktop), mobile: mapViewportOutcome(viewports.mobile) };
+  }
+
   private static mapCheckRun(row: Record<string, unknown>): ArtifactCheckRun {
-    const viewports = parseJson<{
-      desktop?: unknown;
-      mobile?: unknown;
-    }>(row.viewports_json, {});
     return {
       id: String(row.id),
       artifactId: String(row.artifact_id),
@@ -3780,8 +3910,7 @@ export class Repo {
       status: String(row.status) as ArtifactCheckRun['status'],
       recordedAt: num(row.recorded_at),
       recordedBy: String(row.recorded_by),
-      desktop: mapViewportOutcome(viewports.desktop),
-      mobile: mapViewportOutcome(viewports.mobile),
+      ...Repo.mapViewports(row.viewports_json),
     };
   }
 
@@ -3849,6 +3978,79 @@ export class Repo {
         WHERE artifact_id = ${artifactId} AND failed_version = ${failedVersion} AND resolution = 'uncorrected_at_share' AND corrected_after_share_at IS NULL`,
     );
     return changes > 0;
+  }
+
+  /* ------------------- proposal-scoped browser checks (0037) ------------------- */
+
+  private static mapProposalCheckRun(row: Record<string, unknown>): ProposalCheckRun {
+    return {
+      id: String(row.id),
+      proposalId: String(row.proposal_id),
+      artifactId: String(row.artifact_id),
+      status: String(row.status) as ProposalCheckRun['status'],
+      recordedAt: num(row.recorded_at),
+      recordedBy: String(row.recorded_by),
+      ...Repo.mapViewports(row.viewports_json),
+    };
+  }
+
+  /** Record one startup check on a staged proposal. Never touches the published-version runs. */
+  async insertProposalCheckRun(run: ProposalCheckRun): Promise<void> {
+    await this.query.run(
+      sql`INSERT INTO edit_proposal_check_runs (id, proposal_id, artifact_id, status, recorded_at, recorded_by, viewports_json)
+        VALUES (${run.id}, ${run.proposalId}, ${run.artifactId}, ${run.status}, ${run.recordedAt}, ${run.recordedBy}, ${JSON.stringify({ desktop: run.desktop, mobile: run.mobile })})`,
+    );
+  }
+
+  /** Every run recorded on one proposal, oldest first; bounded by the per-proposal retention cap. */
+  async listProposalCheckRuns(proposalId: string): Promise<ProposalCheckRun[]> {
+    const rows = await this.query.all<Record<string, unknown>>(
+      sql`SELECT * FROM edit_proposal_check_runs WHERE proposal_id = ${proposalId} ORDER BY recorded_at ASC, id ASC`,
+    );
+    return rows.map(Repo.mapProposalCheckRun);
+  }
+
+  /** Drop the oldest runs beyond `keep` for one proposal; returns the number removed. */
+  async pruneProposalCheckRuns(proposalId: string, keep: number): Promise<number> {
+    const { changes } = await this.query.run(
+      sql`DELETE FROM edit_proposal_check_runs WHERE proposal_id = ${proposalId}
+        AND id NOT IN (SELECT id FROM edit_proposal_check_runs WHERE proposal_id = ${proposalId} ORDER BY recorded_at DESC, id DESC LIMIT ${keep})`,
+    );
+    return changes;
+  }
+
+  /** Sweep: runs whose proposal row is gone for any artifact. Returns the number removed. */
+  async deleteOrphanedProposalCheckRuns(): Promise<number> {
+    const { changes } = await this.query.run(
+      sql`DELETE FROM edit_proposal_check_runs WHERE NOT EXISTS (
+        SELECT 1 FROM edit_proposals p WHERE p.id = edit_proposal_check_runs.proposal_id
+      )`,
+    );
+    return changes;
+  }
+
+  /** Insert one distinct outcome per (original proposal, kind); true only when this call created it. */
+  async insertProposalCheckOutcome(outcome: ProposalCheckOutcome): Promise<boolean> {
+    const { changes } = await this.query.run(
+      sql`INSERT INTO edit_proposal_check_outcomes (artifact_id, proposal_id, kind, resolved_at, successor_id)
+        VALUES (${outcome.artifactId}, ${outcome.proposalId}, ${outcome.kind}, ${outcome.resolvedAt}, ${outcome.successorId})
+        ON CONFLICT (proposal_id, kind) DO NOTHING`,
+    );
+    return changes > 0;
+  }
+
+  /** Every outcome recorded on one artifact, oldest first. */
+  async listProposalCheckOutcomes(artifactId: string): Promise<ProposalCheckOutcome[]> {
+    const rows = await this.query.all<Record<string, unknown>>(
+      sql`SELECT * FROM edit_proposal_check_outcomes WHERE artifact_id = ${artifactId} ORDER BY resolved_at ASC, proposal_id ASC, kind ASC`,
+    );
+    return rows.map((row) => ({
+      artifactId: String(row.artifact_id),
+      proposalId: String(row.proposal_id),
+      kind: String(row.kind) as ProposalCheckOutcome['kind'],
+      resolvedAt: num(row.resolved_at),
+      successorId: String(row.successor_id),
+    }));
   }
 
   /* --------------------------- maintenance ----------------------------- */

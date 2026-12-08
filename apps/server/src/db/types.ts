@@ -4,7 +4,7 @@
  * regardless of dialect.
  */
 
-import type { Capability } from '@curio/shared';
+import type { Capability, PatchHunk } from '@curio/shared';
 
 export interface User {
   id: string;
@@ -271,6 +271,13 @@ export type PendingEditStatus = 'open' | 'resolved' | 'dismissed';
 
 export type EditProposalStatus = 'open' | 'merged' | 'rejected' | 'superseded';
 
+/** How a proposal explicitly links to its predecessor (0037). */
+export type ProposalLinkKind =
+  /** A new proposal that replaces the predecessor with changed content. */
+  | 'revision'
+  /** The predecessor's original hunks, applied again against a newer version. */
+  | 'reapply';
+
 /** One staged, reviewable change to an artifact (M24 `edit_proposals`). */
 export interface EditProposal {
   id: string;
@@ -291,7 +298,25 @@ export interface EditProposal {
   resolvedAt: number | null;
   rejectionReason: string | null;
   mergedVersion: number | null;
+  /**
+   * The ordered hunks the proposal was staged from, exactly as submitted (0037). Null when it
+   * was staged from `content`/`files` or predates migration 0037; such rows are never reapplied.
+   */
+  patches: PatchHunk[] | null;
+  /** The proposal this one explicitly revises or reapplies; null for an unlinked proposal. */
+  predecessorId: string | null;
+  /** Set together with `predecessorId`; null for an unlinked proposal. */
+  linkKind: ProposalLinkKind | null;
 }
+
+/** Result of the atomic compare-to-current reapplication insert in `Repo.insertReapplication`. */
+export type ReapplicationOutcome =
+  | { outcome: 'inserted'; currentVersion: number }
+  /** Another writer moved the artifact past the expected version; re-read and retry. */
+  | { outcome: 'version_moved'; currentVersion: number }
+  /** The predecessor has no original hunks, is not superseded or stale, or lives on another artifact. */
+  | { outcome: 'ineligible' }
+  | { outcome: 'artifact_gone' };
 
 /* ------------------- Phase 4: mentions & reactions (M25) ------------------- */
 
@@ -573,4 +598,42 @@ export interface ArtifactCheckOutcome {
   passingVersion: number | null;
   /** Set when an `uncorrected_at_share` failure later received a newer passing version. */
   correctedAfterShareAt: number | null;
+}
+
+/* --------------------- Proposal-scoped browser checks --------------------- */
+
+/** One desktop + mobile startup check recorded on one staged proposal (never a published version). */
+export interface ProposalCheckRun {
+  id: string;
+  proposalId: string;
+  /** The proposal's artifact, denormalized so a purge and per-artifact sweeps need no join. */
+  artifactId: string;
+  /** `error` if any viewport errored, `pass` if both passed, otherwise `inconclusive`. */
+  status: BrowserCheckStatus;
+  /** Server clock at submission; never supplied by the client. */
+  recordedAt: number;
+  recordedBy: string;
+  desktop: BrowserCheckViewportOutcome;
+  mobile: BrowserCheckViewportOutcome;
+}
+
+export type ProposalCheckOutcomeKind =
+  /** A failed proposal was followed by a changed, explicitly linked revision that was merged. */
+  | 'corrected_by_revision'
+  /** A superseded or stale proposal's original hunks were reapplied successfully. */
+  | 'reapplied';
+
+/**
+ * Durable, distinct measurement row per (original proposal, kind). Written once, whichever
+ * path reaches it first, so a re-run or a second reapplication never counts the same original
+ * twice. Content-free: ids, an enum and a timestamp.
+ */
+export interface ProposalCheckOutcome {
+  artifactId: string;
+  /** The original proposal the outcome is counted for. */
+  proposalId: string;
+  kind: ProposalCheckOutcomeKind;
+  resolvedAt: number;
+  /** The linked successor that resolved it: the merged revision or the reapplied proposal. */
+  successorId: string;
 }
