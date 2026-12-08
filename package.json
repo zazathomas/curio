@@ -16,8 +16,13 @@
     "typecheck": "pnpm -r exec tsc --noEmit",
     "lint": "eslint .",
     "test": "vitest run",
+    "test:sqlite": "pnpm --filter @curio/shared build && env -u TEST_DATABASE_URL pnpm exec vitest run",
+    "test:pg": "pnpm --filter @curio/shared build && bash scripts/test-pg.sh",
+    "test:pg:preflight": "bash scripts/test-pg.sh --preflight",
     "test:watch": "vitest",
     "test:e2e": "playwright test",
+    "test:e2e:built": "pnpm build && pnpm exec playwright test",
+    "zee:task:e2e": "node scripts/zee-task-checks.mjs",
     "db:generate": "echo 'migrations are hand-authored in apps/server/src/db/migrations'",
     "helm:verify": "./scripts/helm-verify.sh"
   },

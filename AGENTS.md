@@ -119,6 +119,10 @@ Never weaken, bypass, or defer these controls—not even temporarily for dev con
    - `pnpm typecheck && pnpm lint && pnpm test`
    - `pnpm build && pnpm test:e2e`
    - `./scripts/helm-verify.sh` when touching `charts/curio/`.
-2. **Verify Postgres 16 parity**: Whenever changing `apps/server/src/db/`, migrations, or `services/`, run `TEST_DATABASE_URL=... pnpm test` against Postgres 16.
+2. **Verify Postgres 16 parity**: Whenever changing `apps/server/src/db/`, migrations, or `services/`, run `pnpm test:pg` (Docker required). It creates and removes a private Postgres 16 instance; no connection string or persistent database is needed. `pnpm test:sqlite` ignores any inherited `TEST_DATABASE_URL`.
 3. **Test security invariants explicitly**: Every security rule in Section 2 must have a dedicated regression test.
 4. **Keep commits and changes focused**: Avoid unrelated refactors, keep functions small and readable, and keep `docs/PRD.md`, `README.md`, and `packages/curio-mcp/SKILL.md` in sync with contract changes. `skills/curio/SKILL.md` is a tested byte-for-byte mirror of `packages/curio-mcp/SKILL.md`; copy it after every edit.
+
+### Zee plans
+
+Use the trusted project settings in `.pi/zee.json`. Leave plan-wide `taskCommands` empty and choose focused unit or integration tests in each task's `validationCommands`. Use `pnpm test:sqlite <test-file> ...` for focused suites: it rebuilds shared code before any test subprocess imports it. The pinned task gate compares against `ZEE_TASK_BASE`, runs affected review browser specs, and checks the docs bundle and skill mirror for docs changes. Add an explicit `pnpm test:e2e:built e2e/<feature>.spec.ts` for UI changes outside that mapping. Do not repeat the pinned final commands in the plan; add only checks specific to the request. Docker must be available to Pi before dispatch. If Zee pauses on that preflight, start Docker and run `/zee resume`.

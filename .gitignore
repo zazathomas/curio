@@ -25,6 +25,7 @@ local/
 *.log
 tmp/
 .DS_Store
+.pi/
 
 # Local debug scripts
 hono-test.mjs

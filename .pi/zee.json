@@ -1,0 +1,14 @@
+{
+  "worktree": {
+    "autoDetect": false,
+    "setupCommands": ["pnpm install --frozen-lockfile --prefer-offline && pnpm --filter @curio/shared build"]
+  },
+  "validation": {
+    "preflightCommands": ["pnpm test:pg:preflight"],
+    "autoDetectTaskCommands": false,
+    "taskCommands": ["pnpm zee:task:e2e"],
+    "defaultCommands": ["pnpm typecheck", "pnpm lint", "pnpm test:sqlite", "pnpm test:pg", "pnpm test:e2e:built", "./scripts/helm-verify.sh"],
+    "maxParallel": 1,
+    "commandTimeoutMs": 900000
+  }
+}

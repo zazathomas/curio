@@ -6,6 +6,10 @@ Keep pull requests focused and include regression tests for behavior changes. Fo
 
 The [CI workflow](.github/workflows/ci.yml) runs lint, type checks, SQLite and PostgreSQL tests, browser tests, and Docker and Helm checks. Check it on your pull request before merging. Do not commit `.env` files, local databases, artifact uploads, or test output.
 
+## Local validation
+
+After `pnpm install --frozen-lockfile`, use `pnpm test:sqlite` or `pnpm test:pg`. Both build the shared package first and accept a test file path. The Postgres command needs a running local Docker daemon. It creates a private Postgres 16 container on a random loopback port and removes it after the suite; you do not need to export a database URL. Use `pnpm test:e2e:built` to build the browser assets before Playwright starts (install Chromium with `pnpm exec playwright install chromium` if needed).
+
 ## Publishing the Curio docs
 
 The [hosted docs](https://curio.z3cyber.dev/a/noble-ridge-4b0185) mirror the Markdown under `docs/`. Edit the repository rather than the live artifact. The **Sync Curio docs** workflow publishes changes from `main`; to sync on demand, use **Actions → Sync Curio docs → Run workflow** on `main`.
