@@ -495,7 +495,6 @@ export function ArtifactPage({ me }: ArtifactPageProps) {
     setVersions([]);
     setComments([]);
     setLinkedThread([]);
-    setRefreshSchedule(null);
     handledTargetRef.current = null;
     // Any thread read still in flight for the previous artifact is dropped when it lands.
     reviewTargetSeqRef.current += 1;
@@ -516,6 +515,7 @@ export function ArtifactPage({ me }: ArtifactPageProps) {
     setCanPropose(false);
     setProposalsOpen(false);
     setActivityOpen(false);
+    setRefreshSchedule(null);
     setInspectOpen(false);
     setShareOpen(false);
     setMaxVersionsOpen(false);
