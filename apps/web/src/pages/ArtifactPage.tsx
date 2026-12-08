@@ -67,6 +67,7 @@ import { ErrorPage } from '../components/ErrorPage';
 import { CurioSelect, type CurioSelectOption } from '../components/CurioSelect';
 import { isTypingTarget } from '../lib/keyboard';
 import { continueInAgentPrompt, copyToClipboard } from '../lib/handoff';
+import { commentsReadable, mergeCommentThread, parseReviewTarget, resolveCommentTarget } from '../lib/reviewTargets';
 
 export interface ArtifactPageProps {
   me: MeResponse | null;
@@ -163,6 +164,29 @@ export function ArtifactPage({ me }: ArtifactPageProps) {
   /* UI-UX U2: comments live in the app's side rail (inline aside on lg+, drawer below). */
   const sideRail = useSideRail();
   const commentsOpen = sideRail !== null && sideRail.isOpen && sideRail.owner === 'artifact:comments';
+  /* Exact review links: `?comment=<id>` reveals that comment, `?proposal=<id>` shows that diff. */
+  const reviewTarget = useMemo(() => parseReviewTarget(searchParams), [searchParams]);
+  const [focusCommentId, setFocusCommentId] = useState<string | null>(null);
+  const [proposalTargetId, setProposalTargetId] = useState<string | null>(null);
+  // Thread rows fetched for a linked comment beyond the loaded page. They are merged into the raw
+  // page on every refresh (derived below), so the chain survives `comment_activity` refetches.
+  const [linkedThread, setLinkedThread] = useState<CommentView[]>([]);
+  const [revoked, setRevoked] = useState(false);
+  /* Comments are readable only while the artifact is private and the viewer still has access
+   * (CO-3). Rows a link fetched are dropped from every renderer the moment that stops holding,
+   * before any reload confirms it. */
+  const commentsAvailable = commentsReadable(artifact, revoked);
+  const allComments = useMemo(
+    () => (commentsAvailable ? mergeCommentThread(comments, linkedThread) : []),
+    [comments, linkedThread, commentsAvailable],
+  );
+  const handledTargetRef = useRef<string | null>(null);
+  // Sequence of link resolutions: a thread read applies only while it is still the newest request
+  // for this artifact, so a target that was navigated away from, closed, or lost to a public link
+  // can never land late and reopen.
+  const reviewTargetSeqRef = useRef(0);
+  const commentsRef = useRef<CommentView[]>([]);
+  commentsRef.current = comments;
   const [shareOpen, setShareOpen] = useState(false);
   /* M24: staged proposals drawer (also reachable via ?proposals=1 from agents). */
   const [proposalsOpen, setProposalsOpen] = useState(false);
@@ -202,6 +226,69 @@ export function ArtifactPage({ me }: ArtifactPageProps) {
     );
     setProposalsOpen(true);
   }, [searchParams, setSearchParams]);
+  /* Exact review links open the named item — never the first comment or proposal — once the
+   * artifact (and so its role and comments) is on screen. A comment beyond the loaded page has
+   * its thread fetched; a target that is gone is reported and nothing is opened in its place.
+   * Each handling supersedes whatever the previous target still had in flight, and clears the
+   * other surface's target so an old focus or pin never survives navigation. */
+  useEffect(() => {
+    if (!reviewTarget || !artifact) return;
+    const key = `${artifact.slug}:${reviewTarget.kind}:${reviewTarget.id}`;
+    if (handledTargetRef.current === key) return;
+    handledTargetRef.current = key;
+    const seq = ++reviewTargetSeqRef.current;
+    if (reviewTarget.kind === 'proposal') {
+      setFocusCommentId(null);
+      setProposalTargetId(reviewTarget.id);
+      setProposalsOpen(true);
+      return;
+    }
+    setProposalTargetId(null);
+    if (artifact.public) {
+      toast({ title: 'Comments are disabled while this artifact has a public link.', tone: 'warning' });
+      return;
+    }
+    sideRail?.open('Comments', 'artifact:comments');
+    const targetSlug = artifact.slug;
+    void resolveCommentTarget({
+      slug: targetSlug,
+      commentId: reviewTarget.id,
+      loaded: commentsRef.current,
+    }).then((result) => {
+      if (activeSlugRef.current !== targetSlug || seq !== reviewTargetSeqRef.current) return;
+      if (result.status === 'unavailable') {
+        toast({ title: result.message, tone: 'warning' });
+        return;
+      }
+      if (result.status === 'merged') {
+        setLinkedThread((current) => mergeCommentThread(current, result.added));
+      }
+      setFocusCommentId(reviewTarget.id);
+    });
+  }, [reviewTarget, artifact, sideRail, toast]);
+
+  // Closing the comments rail consumes the link: the focused comment is forgotten and a thread
+  // read still in flight for it is dropped, so it never reopens on a later rail open.
+  const railWasOpenRef = useRef(false);
+  useEffect(() => {
+    const wasOpen = railWasOpenRef.current;
+    railWasOpenRef.current = commentsOpen;
+    if (commentsOpen || !wasOpen) return;
+    reviewTargetSeqRef.current += 1;
+    setFocusCommentId(null);
+  }, [commentsOpen]);
+
+  // Enabling the public link (CO-3) or losing access hides comments: every thread row a link
+  // fetched is dropped, together with any read still in flight for one.
+  const commentsWereAvailableRef = useRef(false);
+  useEffect(() => {
+    const wasAvailable = commentsWereAvailableRef.current;
+    commentsWereAvailableRef.current = commentsAvailable;
+    if (commentsAvailable || !wasAvailable) return;
+    reviewTargetSeqRef.current += 1;
+    setLinkedThread([]);
+    setFocusCommentId(null);
+  }, [commentsAvailable]);
   const [error, setError] = useState<{ status: number; message: string } | null>(null);
   const [liveVersion, setLiveVersion] = useState<number | null>(null);
   const [editing, setEditing] = useState(false);
@@ -236,7 +323,6 @@ export function ArtifactPage({ me }: ArtifactPageProps) {
   const [folders, setFolders] = useState<FolderView[]>([]);
   const [tagDraft, setTagDraft] = useState('');
   const [snapshotState, setSnapshotState] = useState<'idle' | 'saving'>('idle');
-  const [revoked, setRevoked] = useState(false);
   const [selectedElementIds, setSelectedElementIds] = useState<string[]>([]);
   const handleSelectionChange = useCallback((ids: string[]) => {
     setSelectedElementIds((previous) =>
@@ -395,6 +481,12 @@ export function ArtifactPage({ me }: ArtifactPageProps) {
     setVersion(null);
     setVersions([]);
     setComments([]);
+    setLinkedThread([]);
+    handledTargetRef.current = null;
+    // Any thread read still in flight for the previous artifact is dropped when it lands.
+    reviewTargetSeqRef.current += 1;
+    setFocusCommentId(null);
+    setProposalTargetId(null);
     setEditing(false);
     setRawOpen(false);
     setUnsavedDialogOpen(false);
@@ -1378,7 +1470,7 @@ export function ArtifactPage({ me }: ArtifactPageProps) {
     }
   };
 
-  const openCommentsCount = comments.filter((comment) => comment.resolved_at === null).length;
+  const openCommentsCount = allComments.filter((comment) => comment.resolved_at === null).length;
 
   /** Claude Artifacts-style slim 48px full-mode top bar (portaled into Layout's header). */
   const topBarContent = (
@@ -2162,7 +2254,7 @@ export function ArtifactPage({ me }: ArtifactPageProps) {
                 maxDownloadBytes={MAX_DOWNLOAD_BYTES}
                 editing={isBoard ? Boolean(canEdit && !isHistoricalVersion) : editing}
                 draftContent={draft}
-                comments={comments}
+                comments={allComments}
                 canComment={Boolean(canComment)}
                 onCommentPosted={isBoard ? () => void refreshCommentsOnly(artifact.slug) : () => void load()}
                 saveState={saveState}
@@ -2202,7 +2294,7 @@ export function ArtifactPage({ me }: ArtifactPageProps) {
             maxDownloadBytes={MAX_DOWNLOAD_BYTES}
             editing={isBoard ? Boolean(canEdit && !isHistoricalVersion) : editing}
             draftContent={draft}
-            comments={comments}
+            comments={allComments}
             canComment={Boolean(canComment)}
             onCommentPosted={isBoard ? () => void refreshCommentsOnly(artifact.slug) : () => void load()}
             saveState={saveState}
@@ -2238,13 +2330,14 @@ export function ArtifactPage({ me }: ArtifactPageProps) {
         ? createPortal(
             <CommentRail
               slug={artifact.slug}
-              comments={comments}
+              comments={allComments}
               canComment={Boolean(canComment)}
               canReact={!artifact.public}
               canCancelAnyRun={canCancelAnyRun}
               currentUserEmail={me?.user?.email}
               isArtifactOwner={Boolean(artifact.owned)}
               agentProgress={Object.values(agentProgress)}
+              focusCommentId={focusCommentId}
               onChange={() => {
                 lastAnchorRef.current = null;
                 if (isBoard) void refreshCommentsOnly(artifact.slug);
@@ -2543,9 +2636,14 @@ export function ArtifactPage({ me }: ArtifactPageProps) {
         slug={artifact.slug}
         open={proposalsOpen}
         startInComposer={proposeIntent}
+        targetProposalId={proposalTargetId}
         onOpenChange={(next) => {
           setProposalsOpen(next);
-          if (!next) setProposeIntent(false);
+          if (!next) {
+            setProposeIntent(false);
+            // Closing the drawer consumes the link; a stale target must not pin the next open.
+            setProposalTargetId(null);
+          }
         }}
         onChanged={() => {
           void load();

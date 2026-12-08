@@ -1,6 +1,7 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import * as Dialog from '@radix-ui/react-dialog';
 import { api, ApiError, type EditProposalSummary } from '../lib/api';
+import { mergePinnedProposal, proposalTabFor, selectProposalOnLoad } from '../lib/reviewTargets';
 import { DiffView } from './DiffView';
 
 /**
@@ -10,6 +11,10 @@ import { DiffView } from './DiffView';
  * staged diff inline (unified or side-by-side), and lets an editor or owner accept-and-merge
  * (with an explicit force when the base version moved on) or reject. Contributors see a
  * composer for staging their own proposal. `0px` corners, `1px` hairlines, monospace chrome.
+ *
+ * A link may name the exact proposal to show (`?proposal=<id>`). That target stays selected for
+ * the whole visit even when it sits beyond the loaded page (its diff is fetched by id) and even
+ * when it no longer exists (nothing is selected in its place), until the reviewer picks a row.
  */
 export function ProposalsDrawer({
   slug,
@@ -17,6 +22,7 @@ export function ProposalsDrawer({
   onOpenChange,
   onChanged,
   startInComposer = false,
+  targetProposalId = null,
 }: {
   slug: string;
   open: boolean;
@@ -25,12 +31,22 @@ export function ProposalsDrawer({
   onChanged: () => void;
   /** Contributors who click "Propose edit" land straight in the composer. */
   startInComposer?: boolean;
+  /** Exact proposal to show (`?proposal=<id>`), even when it is beyond the loaded page. */
+  targetProposalId?: string | null | undefined;
 }) {
   const [proposals, setProposals] = useState<EditProposalSummary[]>([]);
   const [status, setStatus] = useState<'open' | 'merged' | 'rejected' | 'all'>('open');
   const [selected, setSelected] = useState<string | null>(null);
   const [diff, setDiff] = useState<{ unified: string; additions: number; deletions: number } | null>(null);
   const [diffError, setDiffError] = useState<string | null>(null);
+  /* Linked target that could not be loaded; its id stays selected so no other row takes its place. */
+  const [unavailableId, setUnavailableId] = useState<string | null>(null);
+  /* Metadata for a linked target that the loaded page does not list (read with its diff by id). */
+  const [pinned, setPinned] = useState<EditProposalSummary | null>(null);
+  // The link target, cleared as soon as the reviewer picks a row themselves. Refs mirror the two
+  // states above so `load` can read them without re-creating the callback (and refetching).
+  const pinnedIdRef = useRef<string | null>(null);
+  const pinnedRef = useRef<EditProposalSummary | null>(null);
   const [canReview, setCanReview] = useState(false);
   const [canPropose, setCanPropose] = useState(false);
   const [conflict, setConflict] = useState<{ message: string; unified: string } | null>(null);
@@ -43,14 +59,10 @@ export function ProposalsDrawer({
     setError(null);
     try {
       const result = await api.proposals(slug, status);
-      setProposals(result.proposals);
       setCanReview(result.can_review);
       setCanPropose(result.can_propose);
-      setSelected((current) =>
-        current && result.proposals.some((proposal) => proposal.id === current)
-          ? current
-          : (result.proposals[0]?.id ?? null),
-      );
+      setProposals(mergePinnedProposal(result.proposals, pinnedRef.current));
+      setSelected((current) => selectProposalOnLoad(current, result.proposals, pinnedIdRef.current));
     } catch (err) {
       setError(err instanceof ApiError ? err.message : 'Could not load proposals.');
     }
@@ -61,12 +73,44 @@ export function ProposalsDrawer({
     void load();
   }, [open, load]);
 
+  // Every time the drawer opens (or the link target changes while it is open) the visit starts
+  // over on exactly that proposal. Without a target the previous selection is left alone, as before.
+  useEffect(() => {
+    if (!open) return;
+    pinnedIdRef.current = targetProposalId;
+    pinnedRef.current = null;
+    setPinned(null);
+    setUnavailableId(null);
+    if (targetProposalId) setSelected(targetProposalId);
+  }, [open, slug, targetProposalId]);
+
+  /** A linked proposal's metadata arrived with its diff: list it and show it under its own tab. */
+  const pinResolved = (proposal: EditProposalSummary): void => {
+    pinnedRef.current = proposal;
+    setPinned(proposal);
+    setUnavailableId(null);
+    setProposals((current) => mergePinnedProposal(current, proposal));
+    const tab = proposalTabFor(proposal.status);
+    setStatus((current) => (current === tab ? current : tab));
+  };
+
+  /** The reviewer picked a row: the link target no longer pins the selection. */
+  const selectProposal = (proposalId: string): void => {
+    pinnedIdRef.current = null;
+    pinnedRef.current = null;
+    setPinned(null);
+    setUnavailableId(null);
+    setSelected(proposalId);
+  };
+
   useEffect(() => {
     if (open && startInComposer) setComposerOpen(true);
   }, [open, startInComposer]);
 
   useEffect(() => {
-    if (!open || !selected) {
+    // Right after opening on a link target the selection is about to snap to it; the previous
+    // selection's diff would only be cancelled a render later.
+    if (!open || !selected || (pinnedIdRef.current !== null && selected !== pinnedIdRef.current)) {
       setDiff(null);
       return;
     }
@@ -77,10 +121,14 @@ export function ProposalsDrawer({
     api
       .proposalDiff(slug, selected)
       .then((result) => {
-        if (!cancelled) setDiff({ unified: result.unified, additions: result.additions, deletions: result.deletions });
+        if (cancelled) return;
+        setDiff({ unified: result.unified, additions: result.additions, deletions: result.deletions });
+        if (selected === pinnedIdRef.current) pinResolved(result.proposal);
       })
       .catch((err: Error) => {
-        if (!cancelled) setDiffError(err.message);
+        if (cancelled) return;
+        setDiffError(err.message);
+        if (selected === pinnedIdRef.current) setUnavailableId(selected);
       });
     return () => {
       cancelled = true;
@@ -150,7 +198,8 @@ export function ProposalsDrawer({
     }
   };
 
-  const active = proposals.find((proposal) => proposal.id === selected) ?? null;
+  const active = proposals.find((proposal) => proposal.id === selected) ?? pinned ?? null;
+  const targetUnavailable = selected !== null && unavailableId === selected;
 
   return (
     <Dialog.Root open={open} onOpenChange={onOpenChange}>
@@ -260,7 +309,7 @@ export function ProposalsDrawer({
                   <li key={proposal.id}>
                     <button
                       type="button"
-                      onClick={() => setSelected(proposal.id)}
+                      onClick={() => selectProposal(proposal.id)}
                       aria-current={proposal.id === selected}
                       className={`flex w-full flex-wrap items-center gap-2 px-3 py-2 text-left text-sm ${
                         proposal.id === selected ? 'bg-[var(--color-surface-hover)]' : ''
@@ -291,6 +340,16 @@ export function ProposalsDrawer({
                 ))}
               </ul>
             )}
+
+            {targetUnavailable ? (
+              <p
+                role="status"
+                data-testid="proposal-target-unavailable"
+                className="border border-[var(--color-warning)] bg-[var(--color-warning-soft)] px-3 py-2 text-sm text-[var(--color-warning)]"
+              >
+                The proposal this link points to is no longer available.
+              </p>
+            ) : null}
 
             {active ? (
               <section className="space-y-2" aria-labelledby="proposal-detail">
@@ -350,7 +409,8 @@ export function ProposalsDrawer({
                   </div>
                 ) : null}
 
-                {diffError ? (
+                {/* A stale link is already explained above; its 404 text would only repeat it. */}
+                {diffError && !targetUnavailable ? (
                   <p className="text-sm text-[var(--color-danger)]">{diffError}</p>
                 ) : diff ? (
                   <>
