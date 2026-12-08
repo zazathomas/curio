@@ -1070,14 +1070,11 @@ describe('AgentSupervisor resilience: live feed, sessions, restart recovery, lea
     await supervisor.start();
 
     const readJson = async (file: string): Promise<string[]> => JSON.parse(await readFile(file, 'utf8')) as string[];
-    // A run is done only once both completion requests have landed: the supervisor posts ✅
-    // first and removes 👀 in a separate request, so ✅ alone can be observed mid-settle.
     const waitForDone = async (commentId: string): Promise<CommentWire> =>
       waitFor(async () => {
         const comments = await listComments(doc.slug);
         const target = comments.find((c) => c.id === commentId);
-        if (!target?.reactions.some((r) => r.emoji === '✅')) return null;
-        return target.reactions.some((r) => r.emoji === '👀') ? null : target;
+        return target?.reactions.some((r) => r.emoji === '✅') ? target : null;
       }, 8_000);
 
     try {

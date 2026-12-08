@@ -582,14 +582,12 @@ describe('GET /api/v1/inbox', () => {
     }
 
     // Owner: a mix of sources (self-mentions and the agent's proposals), one item per page,
-    // merged in global order. Every row is separated by a tick: two back-to-back writes can
-    // share one millisecond under load, and the inbox then orders that tie by id.
+    // merged in global order.
     const expectedOwner: string[] = [];
     for (let index = 0; index < 3; index += 1) {
       expectedOwner.unshift((await agentProposal(harness, agent, artifact.slug, `Agent change ${index}`)).id);
       await tick();
       expectedOwner.unshift((await addComment(harness, owner, artifact.slug, `@${owner.email} self ${index}`)).id);
-      await tick();
     }
     const ownerSeen: string[] = [];
     let ownerCursor: string | null = null;
