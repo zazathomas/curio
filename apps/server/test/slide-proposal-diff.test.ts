@@ -29,6 +29,7 @@ interface SlidePayload {
   notes: string | null;
   key: string;
   truncated: boolean;
+  notes_truncated: boolean;
 }
 
 interface SlideDiffBody {
@@ -90,7 +91,7 @@ describe('slide proposal diff', () => {
     expect(body.base?.slides.map((slide) => slide.index)).toEqual([1, 2, 3]);
     expect(body.base?.slides[1]?.markdown).toContain('Second slide body.');
     expect(body.base?.slides[0]?.notes).toBeNull();
-    expect(body.base?.slides.every((slide) => slide.truncated === false)).toBe(true);
+    expect(body.base?.slides.every((slide) => slide.truncated === false && slide.notes_truncated === false)).toBe(true);
 
     expect(body.staged?.count).toBe(3);
     expect(body.staged?.slides.map((slide) => slide.index)).toEqual([1, 2, 3]);
@@ -261,5 +262,50 @@ describe('slide proposal diff', () => {
     }
     expect(same.body.base?.slides[0]?.key).toBe(same.body.staged?.slides[0]?.key);
     expect(different.body.base?.slides[0]?.key).not.toBe(different.body.staged?.slides[0]?.key);
+
+    // Speaker notes are bounded as well and flagged apart from the Markdown cut; the key still
+    // covers the whole note, so a difference only past the cut makes the slide different.
+    const bigNote = 'N'.repeat(20 * 1024);
+    const noteDeck = `# Titled\n\nBody.\n\n<!-- notes: ${bigNote} -->\n`;
+    const noteArtifact = await createArtifact(harness, owner, {
+      title: 'Big note',
+      type: 'application/vnd.curio.slides',
+      content: noteDeck,
+    });
+    const sameNote = await stage(harness, owner, noteArtifact.slug, noteDeck);
+    const otherNote = await stage(harness, owner, noteArtifact.slug, `# Titled\n\nBody.\n\n<!-- notes: ${bigNote} tail -->\n`);
+    const noteSame = await slideDiff(harness, owner, noteArtifact.slug, sameNote);
+    const noteOther = await slideDiff(harness, owner, noteArtifact.slug, otherNote);
+    for (const side of [noteSame.body.base?.slides[0], noteSame.body.staged?.slides[0]]) {
+      expect(side).toMatchObject({ truncated: false, notes_truncated: true });
+      expect(Buffer.byteLength(side?.notes ?? '', 'utf8')).toBeLessThanOrEqual(4 * 1024);
+      expect(side?.notes?.endsWith('[truncated]')).toBe(true);
+      // Only the note was cut: the Markdown is delivered intact.
+      expect(side?.markdown).toContain('Body.');
+    }
+    expect(noteSame.body.base?.slides[0]?.key).toBe(noteSame.body.staged?.slides[0]?.key);
+    expect(noteOther.body.base?.slides[0]?.key).not.toBe(noteOther.body.staged?.slides[0]?.key);
+  });
+
+  it('hashes the Markdown and notes as an unambiguous pair', async () => {
+    harness = await createHarness();
+    const owner = await signIn(harness, 'slide-pair-owner@example.com');
+    // Multiline notes make the naive `markdown + "\n" + notes` join collide: "x" with the
+    // note "y\nz" and "x\ny" with the note "z" both read "x\ny\nz". The JSON pair keeps them apart.
+    const plain = await createArtifact(harness, owner, {
+      title: 'Pair plain',
+      type: 'application/vnd.curio.slides',
+      content: '# x\n\n<!-- notes: y\nz -->\n',
+    });
+    const plainId = await stage(harness, owner, plain.slug, '# x\n\n<!-- notes: y\nz -->\n');
+    const noted = await createArtifact(harness, owner, {
+      title: 'Pair noted',
+      type: 'application/vnd.curio.slides',
+      content: '# x\ny\n\n<!-- notes: z -->\n',
+    });
+    const notedId = await stage(harness, owner, noted.slug, '# a\n\n<!-- notes: b -->\n');
+    const plainKey = (await slideDiff(harness, owner, plain.slug, plainId)).body.base?.slides[0]?.key;
+    const notedKey = (await slideDiff(harness, owner, noted.slug, notedId)).body.base?.slides[0]?.key;
+    expect(plainKey).not.toBe(notedKey);
   });
 });

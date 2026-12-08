@@ -28,7 +28,7 @@ function read(relativePath: string): string {
 }
 
 function slide(index: number, text: string, key = text, extra: Partial<SlideDiffSlide> = {}): SlideDiffSlide {
-  return { index, markdown: text, notes: null, key, truncated: false, ...extra };
+  return { index, markdown: text, notes: null, key, truncated: false, notes_truncated: false, ...extra };
 }
 
 function decks(base: string[], staged: string[]): { base: SlideDiffSlide[]; staged: SlideDiffSlide[] } {
@@ -110,9 +110,14 @@ describe('alignSlides', () => {
     // No key: CRLF and surrounding blanks do not make a slide "changed".
     const byText = alignSlides([slide(1, 'A\r\nB', '')], [slide(1, 'A\nB', '')]);
     expect(shape(byText)).toEqual(['=1/1']);
-    // Notes take part in equality.
+    // Notes take part in equality, and the fallback pair is unambiguous: a multiline note makes the
+    // naive `markdown + "\n" + notes` join collide ("x" + "y\nz" vs "x\ny" + "z").
     const notes = alignSlides([slide(1, 'A', '', { notes: 'say this' })], [slide(1, 'A', '', { notes: 'say that' })]);
     expect(shape(notes)).toEqual(['~1/1']);
+    const pair = alignSlides([slide(1, 'x', '', { notes: 'y\nz' })], [slide(1, 'x\ny', '', { notes: 'z' })]);
+    expect(shape(pair)).toEqual(['~1/1']);
+    const sameNotes = alignSlides([slide(1, 'A', '', { notes: 'b' })], [slide(1, 'A', '', { notes: 'b' })]);
+    expect(shape(sameNotes)).toEqual(['=1/1']);
   });
 
   it('stays bounded on the largest decks the server delivers', () => {
@@ -209,8 +214,15 @@ describe('parseSlideComparison', () => {
     expect(parsed?.status).toBe('ok');
     if (parsed?.status !== 'ok') return;
     expect(parsed.base.slides.map((entry) => entry.index)).toEqual([1, 2]);
-    expect(parsed.base.slides[1]?.truncated).toBe(true);
-    expect(parsed.base.slides[0]?.truncated).toBe(false);
+    expect(parsed.base.slides[1]).toMatchObject({ truncated: true, notes_truncated: false });
+    // A note cut by the server is flagged apart from a Markdown cut, and absent flags read as false.
+    expect(parsed.base.slides[0]).toMatchObject({ truncated: false, notes_truncated: false });
+    const cutNote = parseSlideComparison({
+      ...ok,
+      base: { count: 1, truncated: false, slides: [{ ...slide(1, 'A'), notes_truncated: true }] },
+    });
+    if (cutNote?.status !== 'ok') throw new Error('expected an ok comparison');
+    expect(cutNote.base.slides[0]?.notes_truncated).toBe(true);
   });
 
   it('reads an unavailable answer and refuses anything else', () => {

@@ -20,9 +20,10 @@ export interface SlideDiffSlide {
   index: number;
   markdown: string;
   notes: string | null;
-  /** Server hash of the full Markdown and notes; equality stays exact when `markdown` is cut. */
+  /** Server hash of the full Markdown and notes; equality stays exact when either is cut. */
   key: string;
   truncated: boolean;
+  notes_truncated: boolean;
 }
 
 export interface SlideDiffSide {
@@ -56,7 +57,12 @@ export type SlideComparisonRow =
 function slideKey(slide: SlideDiffSlide): string {
   const key = slide.key.trim();
   if (key.length > 0) return key;
-  return `${slide.markdown.replace(/\r\n/g, '\n').trim()}\n${(slide.notes ?? '').replace(/\r\n/g, '\n').trim()}`;
+  // The same unambiguous JSON pair as the server, over normalized text: Markdown "a\nb" with
+  // no notes never compares equal to "a" with notes "b".
+  return JSON.stringify([
+    slide.markdown.replace(/\r\n/g, '\n').trim(),
+    (slide.notes ?? '').replace(/\r\n/g, '\n').trim(),
+  ]);
 }
 
 /**
@@ -260,7 +266,11 @@ function isSlideDiffSlide(value: unknown): value is SlideDiffSlide {
 function parseSide(value: unknown): SlideDiffSide {
   const record = typeof value === 'object' && value !== null ? (value as Record<string, unknown>) : {};
   const list = Array.isArray(record.slides) ? record.slides : [];
-  const slides = list.filter(isSlideDiffSlide).map((slide) => ({ ...slide, truncated: slide.truncated === true }));
+  const slides = list.filter(isSlideDiffSlide).map((slide) => ({
+    ...slide,
+    truncated: slide.truncated === true,
+    notes_truncated: slide.notes_truncated === true,
+  }));
   const count = Number.isInteger(record.count) ? Math.max((record.count as number), slides.length) : slides.length;
   return { count, truncated: record.truncated === true || count > slides.length, slides };
 }

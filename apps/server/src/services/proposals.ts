@@ -41,9 +41,10 @@ export interface ProposalServiceDeps {
 
 export const MAX_PROPOSAL_LIST_DIFF_BYTES = 16 * 1024;
 
-/** Slide comparison bounds: slides delivered per deck and UTF-8 bytes of Markdown per slide. */
+/** Slide comparison bounds: slides delivered per deck, UTF-8 bytes of Markdown per slide, and of speaker notes. */
 export const MAX_SLIDE_DIFF_SLIDES = 200;
 export const MAX_SLIDE_DIFF_SLIDE_BYTES = 16 * 1024;
+export const MAX_SLIDE_DIFF_NOTES_BYTES = 4 * 1024;
 
 /** Cut `text` to at most `maxBytes` of UTF-8, ending with `suffix` when anything was cut. */
 function truncateUtf8(text: string, maxBytes: number, suffix: string): { text: string; truncated: boolean } {
@@ -130,10 +131,12 @@ export interface SlideDiffSlide {
   index: number;
   markdown: string;
   notes: string | null;
-  /** SHA-256 of the full Markdown and notes: slide equality stays exact even when `markdown` is truncated. */
+  /** SHA-256 of the full `[Markdown, notes]` pair as JSON, so slide equality stays exact when either is truncated. */
   key: string;
   /** True when `markdown` exceeded `MAX_SLIDE_DIFF_SLIDE_BYTES` and was cut. */
   truncated: boolean;
+  /** True when `notes` exceeded `MAX_SLIDE_DIFF_NOTES_BYTES` and was cut. */
+  notes_truncated: boolean;
 }
 
 export interface SlideDiffSide {
@@ -177,7 +180,7 @@ export type ProposalSlideDiff =
       to: SlideDiffTarget;
     };
 
-/** Split one deck into bounded slides. Equality keys cover the full text, cuts included. */
+/** Split one deck into bounded slides. Equality keys hash the full, untruncated [Markdown, notes] pair. */
 function slideDiffSide(markdown: string): SlideDiffSide {
   const slides = splitSlides(markdown);
   return {
@@ -185,12 +188,15 @@ function slideDiffSide(markdown: string): SlideDiffSide {
     truncated: slides.length > MAX_SLIDE_DIFF_SLIDES,
     slides: slides.slice(0, MAX_SLIDE_DIFF_SLIDES).map((slide) => {
       const cut = truncateUtf8(slide.markdown, MAX_SLIDE_DIFF_SLIDE_BYTES, '\n… [truncated]');
+      const cutNotes = slide.notes === null ? null : truncateUtf8(slide.notes, MAX_SLIDE_DIFF_NOTES_BYTES, '\n… [truncated]');
       return {
         index: slide.index,
         markdown: cut.text,
-        notes: slide.notes,
-        key: sha256(`${slide.markdown}\n${slide.notes ?? ''}`),
+        notes: cutNotes?.text ?? null,
+        // JSON keeps the pair unambiguous: Markdown "a\nb" with no notes never hashes like "a" with notes "b".
+        key: sha256(JSON.stringify([slide.markdown, slide.notes])),
         truncated: cut.truncated,
+        notes_truncated: cutNotes?.truncated ?? false,
       };
     }),
   };
