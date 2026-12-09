@@ -165,7 +165,7 @@ export type McpToolResult = CallToolResult & { content: { type: 'text'; text: st
 
 export type McpToolName = CurioTool;
 
-/** Scope and annotation tables come from `@curio/shared` so every consumer sees the same 24 tools. */
+/** Scope and annotation tables come from `@curio/shared` so every consumer sees the same 25 tools. */
 const MCP_TOOL_SCOPES: Record<McpToolName, Scope> = TOOL_SCOPES;
 const MCP_TOOL_ANNOTATIONS: Record<McpToolName, ToolAnnotations> = TOOL_ANNOTATIONS;
 
@@ -215,6 +215,7 @@ const TOOL_SLUG_ARGS: Partial<Record<McpToolName, readonly string[]>> = {
   curio_proposals_list: ['artifact'],
   curio_proposal_merge: ['artifact'],
   curio_proposal_reject: ['artifact'],
+  curio_proposal_reapply: ['artifact'],
   curio_set_governance: ['artifact'],
 };
 
@@ -782,6 +783,11 @@ const TOOL_SCHEMAS: Partial<Record<McpToolName, { description: string; inputSche
           description: 'Search-and-replace hunks applied to base_version (each must match exactly once).',
         },
         change_note: { type: 'string' },
+        revises_proposal_id: {
+          type: 'string',
+          description:
+            'Id of the proposal this one replaces with changed content (same artifact). The predecessor is kept unchanged; merging this revision supersedes every other open proposal.',
+        },
       },
     },
   },
@@ -842,6 +848,22 @@ const TOOL_SCHEMAS: Partial<Record<McpToolName, { description: string; inputSche
         artifact: ARTIFACT_PROP,
         proposal_id: { type: 'string', description: 'Proposal id returned by curio_propose or curio_proposals_list.' },
         reason: { type: 'string', description: 'Optional rejection reason shown to the author (max 500 characters).' },
+      },
+    },
+  },
+  curio_proposal_reapply: {
+    description:
+      'Apply the original search-and-replace hunks of a stale or superseded proposal to the current version again, creating a new open proposal linked to the untouched original. Every hunk must match exactly once; the first hunk that does not is reported by index (422 patch_failed) and nothing is written. Requires propose rights (contributor or above). expected_current_version must equal the live version or the call returns 409 version_conflict with the base-to-current diff. Never merges or modifies the original.',
+    inputSchema: {
+      type: 'object',
+      required: ['artifact', 'proposal_id', 'expected_current_version'],
+      properties: {
+        artifact: ARTIFACT_PROP,
+        proposal_id: { type: 'string', description: 'Id of the stale or superseded proposal (reapply.eligible in curio_proposals_list).' },
+        expected_current_version: {
+          type: 'integer',
+          description: 'The artifact\u2019s current_version as you last read it (current_version in curio_proposals_list).',
+        },
       },
     },
   },
@@ -1536,6 +1558,7 @@ function buildServer(deps: McpDeps, actor: Actor): BuiltServer {
                 .min(1)
                 .optional(),
               change_note: z.string().optional(),
+              revises_proposal_id: z.string().trim().min(1).max(64).optional(),
             })
             .strict()
             .parse(args);
@@ -1547,6 +1570,7 @@ function buildServer(deps: McpDeps, actor: Actor): BuiltServer {
             proposal_url: `${deps.config.baseUrl}/a/${slug}?proposals=1`,
             base_version: result.proposal.base_version,
             title: result.proposal.title,
+            revises_proposal_id: result.proposal.revises_proposal_id,
             message:
               'The change is staged for review. Nothing was published: an editor or the owner merges it into a new version.',
           });
@@ -1593,6 +1617,10 @@ function buildServer(deps: McpDeps, actor: Actor): BuiltServer {
               created_at: proposal.created_at,
               merged_version: proposal.merged_version,
               rejection_reason: proposal.rejection_reason,
+              revises_proposal_id: proposal.revises_proposal_id,
+              link_kind: proposal.link_kind,
+              hunk_count: proposal.hunk_count,
+              reapply: proposal.reapply,
             })),
           });
         }
@@ -1643,6 +1671,33 @@ function buildServer(deps: McpDeps, actor: Actor): BuiltServer {
             url: `${deps.config.baseUrl}/a/${slug}`,
             proposal: result.proposal,
             message: `Proposal "${result.proposal.title}" was closed without merging.`,
+          });
+        }
+        case 'curio_proposal_reapply': {
+          // Same service call as POST /api/v1/artifacts/:slug/proposals/:id/reapply: propose
+          // rights, source visibility, exact-match hunks, atomic version guard, audit.
+          const input = z
+            .object({
+              artifact: z.string(),
+              proposal_id: z.string().trim().min(1),
+              expected_current_version: z.number().int().positive(),
+            })
+            .strict()
+            .parse(args);
+          const slug = slugFrom(input.artifact);
+          const result = await deps.proposals.reapply(current, slug, input.proposal_id, {
+            expected_current_version: input.expected_current_version,
+          });
+          // Titles and summaries are user-entered, so the new proposal travels inside a fence.
+          return untrusted('proposal_reapplied', {
+            status: 'proposal_reapplied',
+            slug,
+            proposal_url: `${deps.config.baseUrl}/a/${slug}?proposals=1`,
+            reapplied_from: result.reapplied_from,
+            version: result.version,
+            applied_hunks: result.applied_hunks,
+            proposal: result.proposal,
+            message: `The hunks now sit on a new open proposal against v${result.version}; nothing was merged. An editor or the owner still has to merge it.`,
           });
         }
         case 'curio_storage_write': {

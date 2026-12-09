@@ -156,7 +156,7 @@ describe('O-12: stale pending actions are swept', () => {
 describe('O-18: curio_set_governance in the shared tool tables', () => {
   it('is in ALL_TOOLS with a curio:share scope and destructive annotation, and tools/list advertises it only with that scope', async () => {
     expect(ALL_TOOLS).toContain('curio_set_governance');
-    expect(ALL_TOOLS).toHaveLength(24);
+    expect(ALL_TOOLS).toHaveLength(25);
     expect(TOOL_SCOPES.curio_set_governance).toBe('curio:share');
     expect(TOOL_ANNOTATIONS.curio_set_governance).toMatchObject({ destructiveHint: true });
     expect(visibleTools(['curio:read', 'curio:write'])).not.toContain('curio_set_governance');

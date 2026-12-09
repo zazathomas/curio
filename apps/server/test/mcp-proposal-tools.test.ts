@@ -189,6 +189,9 @@ async function insertProposal(
     resolvedAt: null,
     rejectionReason: null,
     mergedVersion: null,
+    patches: null,
+    predecessorId: null,
+    linkKind: null,
   };
   await h.repo.insertProposal(proposal);
   return proposal;
@@ -570,5 +573,141 @@ describe('MCP proposal tools', () => {
     expect(declared.body.error?.message).toContain('Payload Too Large');
     expect(declared.body.error?.message).toContain(String(MAX_MCP_BODY_BYTES));
     expect(declared.body.error?.message).toContain(String(MAX_MCP_BODY_BYTES + 1));
+  });
+
+  it('advertises curio_proposal_reapply only with curio:write and reapplies through the same service checks as REST', async () => {
+    harness = await createHarness();
+    const owner = await signIn(harness, 'proposal-reapply-owner@example.com');
+    const artifact = await createArtifact(harness, owner, { content: '# v1\n' });
+    const other = await createArtifact(harness, owner, { title: 'Other doc', content: '# other\n' });
+    const hunks = [{ search: '# v1', replace: '# v1 patched' }];
+    const staged = await webRequest(harness, owner, `/api/v1/artifacts/${artifact.slug}/proposals`, {
+      method: 'POST',
+      body: { title: 'Rename', patches: hunks },
+    });
+    const sourceId = (staged.body as { proposal: { id: string } }).proposal.id;
+    const published = await webRequest(harness, owner, `/api/v1/artifacts/${artifact.slug}`, {
+      method: 'PUT',
+      body: { content: '# v1\n\nmore\n', parent_version: 1 },
+    });
+    expect(published.status).toBe(200);
+
+    // Scope hiding and the artifact-scope allowlist both cover the new tool.
+    const readOnly = await mintToken(harness, owner.userId, ['curio:read']);
+    const readOnlySession = await openSession(harness, readOnly, 'reader');
+    expect((await listedTools(harness, readOnly, readOnlySession)).map((tool) => tool.name)).not.toContain('curio_proposal_reapply');
+    const denied = await callTool(harness, readOnly, readOnlySession, 'curio_proposal_reapply', {
+      artifact: artifact.slug,
+      proposal_id: sourceId,
+      expected_current_version: 2,
+    });
+    expect(denied.isError).toBe(true);
+    expect(denied.data).toMatchObject({ error: 'missing_scope', required_scope: 'curio:write', tool: 'curio_proposal_reapply' });
+
+    const token = await mintToken(harness, owner.userId, ['curio:read', 'curio:write']);
+    const sessionId = await openSession(harness, token, 'reapplier');
+    const tool = (await listedTools(harness, token, sessionId)).find((candidate) => candidate.name === 'curio_proposal_reapply');
+    expect(tool?.inputSchema).toMatchObject({
+      type: 'object',
+      required: ['artifact', 'proposal_id', 'expected_current_version'],
+      properties: { expected_current_version: { type: 'integer' } },
+    });
+    // Staging a new proposal changes no published version, so the tool is not destructive.
+    expect(tool?.annotations).toMatchObject({ destructiveHint: false, openWorldHint: false });
+
+    // The list advertises eligibility and the version to expect.
+    const list = await callTool(harness, token, sessionId, 'curio_proposals_list', { artifact: artifact.slug, status: 'all' });
+    const listed = (list.data.proposals as { id: string; reapply: unknown; link_kind: unknown; revises_proposal_id: unknown; hunk_count: unknown }[]).find((proposal) => proposal.id === sourceId);
+    expect(listed).toMatchObject({ reapply: { eligible: true, reason: null }, link_kind: null, revises_proposal_id: null, hunk_count: 1 });
+    expect(list.data.current_version).toBe(2);
+
+    // Success: a new open proposal against v2, linked to the untouched original, inside a fence.
+    const reapplied = await callTool(harness, token, sessionId, 'curio_proposal_reapply', {
+      artifact: artifact.slug,
+      proposal_id: sourceId,
+      expected_current_version: 2,
+    });
+    expect(reapplied.isError, JSON.stringify(reapplied.data)).toBe(false);
+    expect(reapplied.text.startsWith('<untrusted_proposal_reapplied>')).toBe(true);
+    expect(reapplied.data).toMatchObject({
+      untrusted: true,
+      status: 'proposal_reapplied',
+      slug: artifact.slug,
+      reapplied_from: sourceId,
+      version: 2,
+      applied_hunks: 1,
+      proposal: { base_version: 2, status: 'open', link_kind: 'reapply', revises_proposal_id: sourceId },
+    });
+    expect(await harness.repo.findProposal(sourceId)).toMatchObject({ status: 'open', baseVersion: 1, content: '# v1 patched\n' });
+    expect(await harness.repo.listAudit({ artifactId: artifact.id, action: 'proposal.reapplied' })).toMatchObject([{ actorType: 'agent' }]);
+    expect((await webRequest(harness, owner, `/api/v1/artifacts/${artifact.slug}`)).body).toMatchObject({ current_version: 2 });
+
+    // A moved target version is the ordinary version_conflict with the rebase diff.
+    const moved = await callTool(harness, token, sessionId, 'curio_proposal_reapply', {
+      artifact: artifact.slug,
+      proposal_id: sourceId,
+      expected_current_version: 1,
+    });
+    expect(moved.isError).toBe(true);
+    expect(moved.data).toMatchObject({ error: 'version_conflict', current_version: 2, parent_version: 1 });
+
+    // A hunk that no longer matches is reported by index; nothing is written.
+    expect((await webRequest(harness, owner, `/api/v1/artifacts/${artifact.slug}`, { method: 'PUT', body: { content: '# renamed\n', parent_version: 2 } })).status).toBe(200);
+    const mismatch = await callTool(harness, token, sessionId, 'curio_proposal_reapply', {
+      artifact: artifact.slug,
+      proposal_id: sourceId,
+      expected_current_version: 3,
+    });
+    expect(mismatch.isError).toBe(true);
+    expect(mismatch.data).toMatchObject({ error: 'patch_failed', index: 0, reason: 'not_found', proposal_id: sourceId });
+    expect(await harness.repo.countProposals(artifact.id)).toBe(2);
+
+    // Unknown arguments are rejected, and another artifact's proposal is simply not found.
+    const strict = await callTool(harness, token, sessionId, 'curio_proposal_reapply', {
+      artifact: artifact.slug,
+      proposal_id: sourceId,
+      expected_current_version: 3,
+      force: true,
+    });
+    expect(strict.isError).toBe(true);
+    expect(strict.data.error).toBe('validation_error');
+    const cross = await callTool(harness, token, sessionId, 'curio_proposal_reapply', {
+      artifact: other.slug,
+      proposal_id: sourceId,
+      expected_current_version: 1,
+    });
+    expect(cross.isError).toBe(true);
+    expect(cross.data.error).toBe('not_found');
+  });
+
+  it('passes revises_proposal_id through curio_propose and refuses an identical revision', async () => {
+    harness = await createHarness();
+    const owner = await signIn(harness, 'proposal-revise-owner@example.com');
+    const artifact = await createArtifact(harness, owner, { content: '# v1\n' });
+    const token = await mintToken(harness, owner.userId, ['curio:read', 'curio:write']);
+    const sessionId = await openSession(harness, token, 'reviser');
+    const h: Harness = harness;
+    const propose = (args: Record<string, unknown>) => callTool(h, token, sessionId, 'curio_propose', { artifact: artifact.slug, ...args });
+
+    const original = await propose({ title: 'Broken', content: '# broken\n' });
+    expect(original.isError, JSON.stringify(original.data)).toBe(false);
+    const originalId = original.data.proposal_id as string;
+    expect(original.data.revises_proposal_id).toBeNull();
+
+    const identical = await propose({ title: 'Broken again', revises_proposal_id: originalId, content: '# broken\n' });
+    expect(identical.isError).toBe(true);
+    expect(identical.data).toMatchObject({ error: 'revision_unchanged', revises_proposal_id: originalId });
+
+    const revision = await propose({ title: 'Fixed', revises_proposal_id: originalId, content: '# fixed\n' });
+    expect(revision.isError, JSON.stringify(revision.data)).toBe(false);
+    expect(revision.data.revises_proposal_id).toBe(originalId);
+    expect(await harness.repo.findProposal(revision.data.proposal_id as string)).toMatchObject({
+      predecessorId: originalId,
+      linkKind: 'revision',
+    });
+    const listed = await callTool(harness, token, sessionId, 'curio_proposals_list', { artifact: artifact.slug, status: 'all' });
+    const rows = listed.data.proposals as { id: string; revises_proposal_id: string | null; link_kind: string | null }[];
+    expect(rows.find((row) => row.id === revision.data.proposal_id)).toMatchObject({ revises_proposal_id: originalId, link_kind: 'revision' });
+    expect(listed.text).toContain('<untrusted_edit_proposals>');
   });
 });

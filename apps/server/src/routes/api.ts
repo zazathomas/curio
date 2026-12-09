@@ -41,6 +41,9 @@ import {
   slugSchema,
   createProposalSchema,
   mergeProposalSchema,
+  proposalCheckSubmitSchema,
+  proposalRenderSideSchema,
+  reapplyProposalSchema,
   rejectProposalSchema,
   proposalLockSchema,
   proposalListQuerySchema,
@@ -261,7 +264,12 @@ export function agentRouteRule(method: string, path: string): AgentRouteRule {
   if (action === 'complete' || action === 'connectors' || action === 'embed') return 'human';
   if (action === 'assets') return method === 'GET' || method === 'HEAD' ? SCOPE.READ : SCOPE.WRITE;
   // M24: staging, merging, and rejecting proposals are writes; reading them is a read.
-  if (action === 'proposals') return method === 'GET' || method === 'HEAD' ? SCOPE.READ : SCOPE.WRITE;
+  if (action === 'proposals') {
+    // Previews and startup checks run in a reviewer's browser; agents have no use for them.
+    const leaf = segments[4];
+    if (leaf === 'render' || leaf === 'checks') return 'human';
+    return method === 'GET' || method === 'HEAD' ? SCOPE.READ : SCOPE.WRITE;
+  }
   // Owner-only human guardrail: an agent must never toggle its own proposal lock.
   if (action === 'proposal-lock') return 'human';
   // M25: the activity timeline and mention autocomplete are reads.
@@ -1000,6 +1008,41 @@ export function apiRoutes(deps: ApiDeps): Hono<AppEnv> {
   app.get('/api/v1/artifacts/:slug/proposals/:id/slide-diff', async (c) => {
     const actor = c.get('actor');
     return c.json(await deps.proposals.slideDiff(actor, c.req.param('slug'), c.req.param('id')));
+  });
+
+  /**
+   * Sandbox preview of one side of a proposal for the review drawer (web session only). The
+   * descriptor names the token-gated document; the document itself carries no capabilities.
+   */
+  app.get('/api/v1/artifacts/:slug/proposals/:id/render', async (c) => {
+    const actor = c.get('actor');
+    const query = parseOrThrow(proposalRenderSideSchema.safeParse(new URL(c.req.url).searchParams.get('side') ?? 'staged'));
+    const doc = await deps.proposals.renderDoc(actor, c.req.param('slug'), c.req.param('id'), query);
+    c.header('Cache-Control', 'no-store');
+    c.header('X-Content-Type-Options', 'nosniff');
+    return c.json(doc);
+  });
+
+  /** Sanitized startup findings recorded on one staged proposal (never a published version). */
+  app.get('/api/v1/artifacts/:slug/proposals/:id/checks', async (c) => {
+    const actor = c.get('actor');
+    const view = await deps.proposals.listChecks(actor, c.req.param('slug'), c.req.param('id'));
+    return c.json(view, 200, { 'Cache-Control': 'no-store' });
+  });
+
+  /** Record one desktop + mobile startup run against the proposal's exact staged output. */
+  app.post('/api/v1/artifacts/:slug/proposals/:id/checks', async (c) => {
+    const actor = requireActor(c);
+    const input = parseOrThrow(proposalCheckSubmitSchema.safeParse(await c.req.json().catch(() => ({}))));
+    const run = await deps.proposals.submitCheck(actor, c.req.param('slug'), c.req.param('id'), input);
+    return c.json(run, 201, { 'Cache-Control': 'no-store' });
+  });
+
+  /** Reapply a stale or superseded proposal's original hunks onto the current version as a new proposal. */
+  app.post('/api/v1/artifacts/:slug/proposals/:id/reapply', async (c) => {
+    const actor = requireActor(c);
+    const body = parseOrThrow(reapplyProposalSchema.safeParse(await c.req.json().catch(() => ({}))));
+    return c.json(await deps.proposals.reapply(actor, c.req.param('slug'), c.req.param('id'), body), 201);
   });
 
   app.post('/api/v1/artifacts/:slug/proposals/:id/merge', async (c) => {

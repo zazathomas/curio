@@ -161,7 +161,7 @@ describe('MCP server (AI-1..AI-8)', () => {
     const list = await rpc(harness, token, 'tools/list', {}, sessionId);
     expect(list.status).toBe(200);
     const names = toolNames(list.body.result as Record<string, unknown>);
-    expect(names).toHaveLength(18);
+    expect(names).toHaveLength(19);
     expect(names).not.toContain('curio_delete');
     expect(names).not.toContain('curio_share');
     expect(names).not.toContain('curio_revoke');
@@ -183,7 +183,7 @@ describe('MCP server (AI-1..AI-8)', () => {
     ]);
     const fullSession = await openSession(harness, full);
     const fullList = await rpc(harness, full, 'tools/list', {}, fullSession);
-    expect(toolNames(fullList.body.result as Record<string, unknown>)).toHaveLength(22);
+    expect(toolNames(fullList.body.result as Record<string, unknown>)).toHaveLength(23);
   });
 
   it('matches portable skill tool names and JSON argument examples to tools/list', async () => {
