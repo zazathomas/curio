@@ -3,7 +3,13 @@
  */
 
 import type { PdfExportOptions } from '@curio/shared/export';
-import type { InviteDelivery } from '@curio/shared/schemas';
+import type {
+  BrowserCheckOutcome,
+  BrowserCheckViewportResult,
+  InviteDelivery,
+  ProposalCheckSubmitInput,
+  ProposalReapplyBlockReason,
+} from '@curio/shared/schemas';
 
 export interface ProblemPayload {
   error: string;
@@ -365,8 +371,95 @@ export interface EditProposalSummary {
   merged_version: number | null;
   byte_size: number;
   content_sha256: string;
-  /** True when the proposal was rebased past a newer published version. */
+  /** True when the artifact has moved past the proposal's base version. */
   stale: boolean;
+  /** The artifact's live version when this view was built (absent on older servers). */
+  current_version?: number;
+  /** The proposal this one explicitly revises or reapplies; null for an unlinked proposal. */
+  revises_proposal_id?: string | null;
+  /** Set together with `revises_proposal_id`: `revision` (changed content) or `reapply` (same hunks). */
+  link_kind?: 'revision' | 'reapply' | null;
+  /** Number of original search-and-replace hunks, or null when staged from content/files. */
+  hunk_count?: number | null;
+  /** Whether the original hunks can be reapplied onto the current version, and why not. */
+  reapply?: ProposalReapplyEligibility;
+  /** Proposals that explicitly revise or reapply this one, oldest first (single-proposal reads). */
+  successors?: ProposalLinkView[];
+}
+
+export interface ProposalReapplyEligibility {
+  eligible: boolean;
+  reason: ProposalReapplyBlockReason | null;
+}
+
+/** One proposal that explicitly revises or reapplies another (forward lineage). */
+export interface ProposalLinkView {
+  id: string;
+  link_kind: 'revision' | 'reapply' | null;
+  status: EditProposalSummary['status'];
+  base_version: number;
+}
+
+/** `GET /api/v1/artifacts/:slug/proposals/:id/render?side=base|staged`: descriptor of one exact side. */
+export interface ProposalRenderDoc {
+  mode: 'origin' | 'srcdoc';
+  /** RENDER_ORIGIN iframe source (origin mode); carries a short-lived, side-bound token. */
+  src?: string;
+  /** Assembled document for `<iframe sandbox="allow-scripts" srcdoc>` (srcdoc mode). */
+  html?: string;
+  side: 'base' | 'staged';
+  slug: string;
+  title: string;
+  proposal_id: string;
+  base_version: number;
+  /** SHA-256 of the exact payload this document serves; startup findings are bound to it. */
+  content_sha256: string;
+  type: string;
+  /** Always empty: a preview grants no sandbox capabilities whatever the base version declares. */
+  capabilities: [];
+  /** Always false. */
+  byok_allowed: false;
+}
+
+/** One startup run recorded on a proposal: the same sanitized shape as a version run, plus `proposal_id`. */
+export interface ProposalCheckRunView {
+  id: string;
+  proposal_id: string;
+  status: BrowserCheckOutcome;
+  recorded_at: number;
+  recorded_by: string;
+  desktop: BrowserCheckViewportResult;
+  mobile: BrowserCheckViewportResult;
+}
+
+/** `GET /api/v1/artifacts/:slug/proposals/:id/checks`: availability plus the runs of that proposal only. */
+export interface ProposalChecksView {
+  slug: string;
+  /** `ARTIFACT_CHECKS_ENABLED` on this deployment; the UI fails closed when false or unknown. */
+  enabled: boolean;
+  /** The proposal's MIME type can be checked in a browser (text/html, application/vnd.curio.react). */
+  applicable: boolean;
+  proposal_id: string;
+  /** Runs can only be added while the proposal is open. */
+  proposal_status: EditProposalSummary['status'];
+  base_version: number;
+  current_version: number;
+  /** SHA-256 of the exact staged payload the runs describe. */
+  content_sha256: string;
+  /** Status of the latest run, or null when the proposal has never been checked. */
+  status: BrowserCheckOutcome | null;
+  runs: ProposalCheckRunView[];
+}
+
+/** `POST /api/v1/artifacts/:slug/proposals/:id/reapply`: a new open proposal linked to its untouched original. */
+export interface ReapplyResult {
+  proposal: EditProposalSummary;
+  slug: string;
+  /** The stale or superseded proposal whose hunks were applied again. */
+  reapplied_from: string;
+  /** The live version the hunks were applied to (the new proposal's `base_version`). */
+  version: number;
+  applied_hunks: number;
 }
 
 /** One slide of a compared deck, exactly as stored at that version (Markdown bounded, hash exact). */
@@ -714,6 +807,9 @@ export const api = {
     status: 'open' | 'merged' | 'rejected' | 'superseded' | 'all' = 'open',
   ): Promise<{
     proposals: EditProposalSummary[];
+    /** Proposals matching the status filter, independent of the page size. */
+    total: number;
+    has_more: boolean;
     current_version: number;
     role: string | null;
     can_review: boolean;
@@ -728,6 +824,8 @@ export const api = {
       summary?: string;
       content?: string;
       patches?: { file?: string; search: string; replace: string }[];
+      /** The proposal this one explicitly replaces with changed content; the original is never modified. */
+      revises_proposal_id?: string;
     },
   ): Promise<{ proposal: EditProposalSummary }> =>
     request(`/api/v1/artifacts/${encodeURIComponent(slug)}/proposals`, {
@@ -748,6 +846,28 @@ export const api = {
   }> => request(`/api/v1/artifacts/${encodeURIComponent(slug)}/proposals/${encodeURIComponent(id)}/diff`),
   proposalSlideDiff: (slug: string, id: string): Promise<ProposalSlideDiffView> =>
     request(`/api/v1/artifacts/${encodeURIComponent(slug)}/proposals/${encodeURIComponent(id)}/slide-diff`),
+  /** Sandbox preview of one exact side of a proposal (web session only); the descriptor never grants capabilities. */
+  proposalRenderDoc: (slug: string, id: string, side: 'base' | 'staged' = 'staged'): Promise<ProposalRenderDoc> =>
+    request(`/api/v1/artifacts/${encodeURIComponent(slug)}/proposals/${encodeURIComponent(id)}/render?side=${side}`),
+  /** Sanitized startup findings recorded on one proposal (never on a published version). */
+  proposalChecks: (slug: string, id: string): Promise<ProposalChecksView> =>
+    request(`/api/v1/artifacts/${encodeURIComponent(slug)}/proposals/${encodeURIComponent(id)}/checks`),
+  /** Record one desktop + mobile startup run against the proposal's exact staged payload. */
+  submitProposalChecks: (slug: string, id: string, input: ProposalCheckSubmitInput): Promise<ProposalCheckRunView> =>
+    request(`/api/v1/artifacts/${encodeURIComponent(slug)}/proposals/${encodeURIComponent(id)}/checks`, {
+      method: 'POST',
+      body: JSON.stringify(input),
+    }),
+  /**
+   * Apply a stale or superseded proposal's original hunks onto the live version as a new, open
+   * proposal. `expectedCurrentVersion` is the live version the caller last read; a different one
+   * answers `409 version_conflict`. Never merges; a failing hunk answers `422 patch_failed`.
+   */
+  reapplyProposal: (slug: string, id: string, expectedCurrentVersion: number): Promise<ReapplyResult> =>
+    request(`/api/v1/artifacts/${encodeURIComponent(slug)}/proposals/${encodeURIComponent(id)}/reapply`, {
+      method: 'POST',
+      body: JSON.stringify({ expected_current_version: expectedCurrentVersion }),
+    }),
   mergeProposal: (slug: string, id: string, force = false): Promise<{ version: number; change_note: string }> =>
     request(`/api/v1/artifacts/${encodeURIComponent(slug)}/proposals/${encodeURIComponent(id)}/merge`, {
       method: 'POST',

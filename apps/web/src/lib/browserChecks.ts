@@ -17,14 +17,16 @@ import {
   BROWSER_CHECK_MAX_POSITION,
   bridgeMessageSchema,
   browserCheckSubmitSchema,
+  proposalCheckSubmitSchema,
   type BridgeMessage,
   type BrowserCheckErrorCategory,
   type BrowserCheckOutcome,
   type BrowserCheckSubmitInput,
   type BrowserCheckViewport,
   type BrowserCheckViewportResult,
+  type ProposalCheckSubmitInput,
 } from '@curio/shared/schemas';
-import { ApiError, type RenderDoc } from './api';
+import { ApiError, type ProposalCheckRunView, type ProposalChecksView, type ProposalRenderDoc, type RenderDoc } from './api';
 
 /* ------------------------------------------------------------------ */
 /* Contract (mirrors the server's sanitized view; never a message)     */
@@ -86,6 +88,8 @@ export async function submitBrowserChecks(slug: string, input: BrowserCheckSubmi
     body: JSON.stringify(browserCheckSubmitSchema.parse(input)),
   });
 }
+
+export type { ProposalCheckRunView, ProposalChecksView };
 
 /* ------------------------------------------------------------------ */
 /* Viewports and timing                                                */
@@ -149,6 +153,23 @@ export function checkFrameSource(doc: RenderDoc | null | undefined, version: num
   return typeof doc.html === 'string' ? { kind: 'srcdoc', srcDoc: doc.html } : null;
 }
 
+/**
+ * The frame source for one side of a proposal preview, or null when the descriptor describes
+ * another proposal or side, grants any capability, or carries neither a `src` nor an `html`.
+ * The descriptor's digest travels with the source: a startup run is bound to the exact bytes
+ * the reviewer's browser rendered.
+ */
+export function proposalFrameSource(
+  doc: ProposalRenderDoc | null | undefined,
+  proposalId: string,
+  side: 'base' | 'staged',
+): { source: CheckFrameSource; contentSha256: string } | null {
+  if (!doc || doc.proposal_id !== proposalId || doc.side !== side) return null;
+  if (doc.capabilities.length > 0 || doc.byok_allowed !== false) return null;
+  const source = checkFrameSource({ mode: doc.mode, src: doc.src, html: doc.html, version: doc.base_version } as RenderDoc, doc.base_version);
+  return source && /^[0-9a-f]{64}$/.test(doc.content_sha256) ? { source, contentSha256: doc.content_sha256 } : null;
+}
+
 /* ------------------------------------------------------------------ */
 /* Per-frame telemetry                                                 */
 /* ------------------------------------------------------------------ */
@@ -203,6 +224,94 @@ export type CheckFrameResult =
       readyAfterMs: number | null;
     }
   | { status: 'cancelled'; viewport: BrowserCheckViewport; symptoms: CheckSymptom[] };
+
+export interface PreviewFrameEvents {
+  onReady: () => void;
+  onError: (info: { message: string; line: number | null; column: number | null }) => void;
+  onCspViolation: (directive: string) => void;
+}
+
+export interface PreviewFrameHandle {
+  /** Close the port and stop listening; nothing the frame sends afterwards reaches the page. */
+  dispose: () => void;
+}
+
+const PREVIEW_DENIED = 'Previews run with storage, AI, connector and download requests denied.';
+
+/**
+ * Mount one proposal side in an opaque `sandbox="allow-scripts"` frame with no privileged
+ * bridge: a MessageChannel is transferred on `load`, the frame's startup telemetry (ready,
+ * script errors, CSP violations) is validated and surfaced, and every capability call — storage,
+ * AI, connectors, downloads — is refused. Nothing is ever granted and no artifact identifier
+ * crosses into the frame.
+ */
+export function watchPreviewFrame(
+  iframe: HTMLIFrameElement,
+  options: { srcdoc?: string | undefined } & PreviewFrameEvents,
+): PreviewFrameHandle {
+  let channel: MessageChannel | null = null;
+  let disposed = false;
+  const reply = (message: Record<string, unknown>): void => {
+    try {
+      channel?.port1.postMessage(message);
+    } catch {
+      /* port closed */
+    }
+  };
+  const onMessage = (event: MessageEvent): void => {
+    const parsed = checkTelemetrySchema.safeParse(event.data);
+    if (!parsed.success) return;
+    const message = parsed.data;
+    switch (message.type) {
+      case 'curio:ready':
+        options.onReady();
+        return;
+      case 'curio:error':
+        options.onError({
+          message: clip(message.message),
+          line: position(message.line),
+          column: position(message.column),
+        });
+        return;
+      case 'curio:csp-violation':
+        options.onCspViolation(clip(message.directive, 60));
+        return;
+      case 'curio:storage':
+      case 'curio:download':
+        reply({
+          type: message.type === 'curio:storage' ? 'curio:storage:result' : 'curio:download:result',
+          request_id: message.request_id,
+          ok: false,
+          error: PREVIEW_DENIED,
+        });
+        return;
+      case 'curio:ai':
+      case 'curio:connector':
+        reply({ type: 'curio:result', request_id: message.request_id, ok: false, error: PREVIEW_DENIED });
+        return;
+      default:
+        // Fragment, selection, snapshot and layout messages have no side effect to refuse.
+        return;
+    }
+  };
+  const onLoad = (): void => {
+    if (disposed) return;
+    channel?.port1.close();
+    channel = new MessageChannel();
+    channel.port1.onmessage = onMessage;
+    channel.port1.start();
+    initSandboxFrame(iframe, channel.port2, options.srcdoc);
+  };
+  iframe.addEventListener('load', onLoad);
+  return {
+    dispose: () => {
+      disposed = true;
+      iframe.removeEventListener('load', onLoad);
+      channel?.port1.close();
+      channel = null;
+    },
+  };
+}
 
 export interface CheckFrameOptions {
   srcdoc?: string | undefined;
@@ -453,6 +562,18 @@ export function buildSubmitInput(
   });
   const input: BrowserCheckSubmitInput = { version, desktop: viewportResult(desktop), mobile: viewportResult(mobile) };
   return browserCheckSubmitSchema.safeParse(input).success ? input : null;
+}
+
+/** The submit body for one completed run on a proposal's exact staged payload, or null unless both viewports completed. */
+export function buildProposalSubmitInput(
+  contentSha256: string,
+  desktop: CheckFrameResult | null,
+  mobile: CheckFrameResult | null,
+): ProposalCheckSubmitInput | null {
+  const run = buildSubmitInput(1, desktop, mobile);
+  if (!run) return null;
+  const input: ProposalCheckSubmitInput = { content_sha256: contentSha256, desktop: run.desktop, mobile: run.mobile };
+  return proposalCheckSubmitSchema.safeParse(input).success ? input : null;
 }
 
 const CATEGORY_LABEL: Record<BrowserCheckErrorCategory, string> = {
