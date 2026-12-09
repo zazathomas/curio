@@ -32,14 +32,19 @@ afterEach(async () => {
   db = undefined;
 });
 
+/** The db dialect name `postgres` maps to the `pg` migration directory. */
+function migrationDir(dialect: 'sqlite' | 'postgres'): string {
+  return path.join(MIGRATIONS_DIR, dialect === 'postgres' ? 'pg' : dialect);
+}
+
 function migrationNames(dialect: 'sqlite' | 'postgres'): string[] {
-  return readdirSync(path.join(MIGRATIONS_DIR, dialect))
+  return readdirSync(migrationDir(dialect))
     .filter((file) => file.endsWith('.sql'))
     .sort();
 }
 
 function migrationText(dialect: 'sqlite' | 'postgres', file: string): string {
-  return readFileSync(path.join(MIGRATIONS_DIR, dialect, file), 'utf8');
+  return readFileSync(path.join(migrationDir(dialect), file), 'utf8');
 }
 
 const sha256 = (text: string): string => createHash('sha256').update(text, 'utf8').digest('hex');
