@@ -5,7 +5,7 @@
  * outcome), and the two distinct proposal measurements.
  */
 
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createHarness, jsonRequest, type Harness } from './helpers.js';
 import { agentRequest, createArtifact, grant, mintToken, signIn, webRequest, type Session } from './support.js';
 
@@ -304,6 +304,55 @@ describe('proposal startup checks', () => {
     expect(disabled.status).toBe(422);
     expect(disabled.body).toMatchObject({ error: 'checks_disabled' });
     expect((await readChecks(harness, off, offPage.slug, offProposal)).body).toMatchObject({ enabled: false, applicable: true, runs: [] });
+  });
+
+  it('keeps submission order for runs recorded in the same millisecond, sequentially and concurrently', async () => {
+    harness = await createHarness();
+    const owner = await signIn(harness, 'checks-monotonic@example.com');
+    const page = await createHtml(harness, owner);
+    const proposalId = await stage(harness, owner, page.slug, { title: 'Edit', content: '<!doctype html><html><body><p>staged</p></body></html>' });
+    const sha = await shaOf(harness, proposalId);
+    type Run = { id: string; recorded_at: number; status: string };
+    const body = (res: { body: unknown }): Run => res.body as Run;
+
+    // A frozen wall clock: every run would otherwise share one timestamp and fall back to
+    // ordering by random id.
+    const frozen = 1_700_000_000_000;
+    const h: Harness = harness;
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(frozen);
+    try {
+      const first = await submitCheck(harness, owner, page.slug, proposalId, { content_sha256: sha, ...RUN_ERROR });
+      const second = await submitCheck(harness, owner, page.slug, proposalId, { content_sha256: sha, ...RUN_PASS });
+      expect(first.status).toBe(201);
+      expect(second.status).toBe(201);
+      const sequential = await harness.repo.listProposalCheckRuns(proposalId);
+      expect(sequential.map((run) => run.id)).toEqual([body(first).id, body(second).id]);
+      expect(sequential.map((run) => run.recordedAt)).toEqual([frozen, frozen + 1]);
+      // The latest status is the run submitted last, never the one with the smaller uuid.
+      expect((await readChecks(harness, owner, page.slug, proposalId)).body).toMatchObject({ status: 'pass' });
+
+      // Twelve concurrent submissions on the same frozen clock: every stamp is distinct and
+      // increasing, pruning keeps the ten newest by stamp, and the view reports the newest run.
+      const concurrent = await Promise.all(
+        Array.from({ length: 12 }, (_, index) =>
+          submitCheck(h, owner, page.slug, proposalId, { content_sha256: sha, ...(index % 2 === 0 ? RUN_ERROR : RUN_PASS) }),
+        ),
+      );
+      expect(concurrent.map((res) => res.status)).toEqual(Array.from({ length: 12 }, () => 201));
+      const all = [body(first), body(second), ...concurrent.map(body)].sort((a, b) => a.recorded_at - b.recorded_at);
+      expect(new Set(all.map((run) => run.recorded_at)).size).toBe(14);
+      expect(all.map((run) => run.recorded_at)).toEqual(all.map((_, index) => frozen + index));
+      const kept = await harness.repo.listProposalCheckRuns(proposalId);
+      expect(kept.map((run) => run.id)).toEqual(all.slice(4).map((run) => run.id));
+      const view = (await readChecks(harness, owner, page.slug, proposalId)).body as { status: string; runs: { id: string }[] };
+      expect(view.status).toBe(all[13]!.status);
+      expect(view.runs.map((run) => run.id)).toEqual(all.slice(4).map((run) => run.id));
+    } finally {
+      clock.mockRestore();
+    }
+    // Sanity: the clock is live again and a later run lands after every frozen one.
+    const later = await submitCheck(h, owner, page.slug, proposalId, { content_sha256: sha, ...RUN_PASS });
+    expect(body(later).recorded_at).toBeGreaterThan(frozen + 13);
   });
 
   it('counts a failed proposal once when a changed, linked revision is merged, and never for an identical resubmission', async () => {

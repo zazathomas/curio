@@ -17,6 +17,7 @@
  * same original twice. The counter increments only when that row is new.
  */
 
+import { sql } from 'drizzle-orm';
 import type { ProposalCheckSubmitInput } from '@curio/shared';
 import type { Actor } from '../context.js';
 import type { AppConfig } from '../config.js';
@@ -118,6 +119,12 @@ export class ProposalCheckService {
    * The caller has already authorized the reviewer; here the payload digest must equal the
    * proposal's stored `content_sha256`, so findings can never be filed against output that
    * differs from what is stored. The recorder is always the signed-in actor.
+   *
+   * `recorded_at` is strictly increasing per proposal: recordings are serialized on the
+   * proposal row (SQLite's `BEGIN IMMEDIATE` writer lock; `FOR UPDATE` on Postgres) and each
+   * run is stamped at least 1 ms after the newest one already stored, so two runs in the same
+   * millisecond keep their submission order regardless of their random ids — which is what the
+   * latest-status read, the per-proposal pruning, and the correction measurement all rely on.
    */
   async record(
     actor: Actor & { userId: string },
@@ -139,7 +146,6 @@ export class ProposalCheckService {
         { proposal_id: proposal.id, content_sha256: proposal.contentSha256 },
       );
     }
-    const now = Date.now();
     const desktop = viewportView(input.desktop);
     const mobile = viewportView(input.mobile);
     const run: ProposalCheckRun = {
@@ -147,17 +153,24 @@ export class ProposalCheckService {
       proposalId: proposal.id,
       artifactId: artifact.id,
       status: statusOf(input.desktop, input.mobile),
-      recordedAt: now,
+      recordedAt: 0,
       recordedBy: actor.userId,
       desktop,
       mobile,
     };
     await this.deps.repo.transaction(async (tx) => {
+      if (tx.dialect === 'postgres') {
+        await tx.query.get(sql`SELECT id FROM edit_proposals WHERE id = ${proposal.id} FOR UPDATE`);
+      }
+      const stored = await tx.listProposalCheckRuns(proposal.id);
+      const newest = stored.length > 0 ? stored[stored.length - 1]!.recordedAt : null;
+      // Never before the wall clock, and never on the same millisecond as the newest stored run.
+      run.recordedAt = Math.max(Date.now(), newest === null ? 0 : newest + 1);
       await tx.insertProposalCheckRun(run);
       await tx.pruneProposalCheckRuns(proposal.id, MAX_PROPOSAL_CHECK_RUNS_PER_PROPOSAL);
     });
     await recordAudit(this.deps.repo, {
-      ts: now,
+      ts: run.recordedAt,
       actorType: 'human',
       actorId: actor.userId,
       action: 'proposal.check_recorded',
