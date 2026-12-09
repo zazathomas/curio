@@ -9,6 +9,7 @@
  */
 
 import { ApiError, type CommentView, type EditProposalSummary } from './api';
+import { SANDBOXED_MIME_TYPES } from '@curio/shared/mime';
 
 export type ReviewTarget =
   | { kind: 'comment'; id: string }
@@ -105,6 +106,125 @@ export function proposalTabFor(
   status: EditProposalSummary['status'],
 ): 'open' | 'merged' | 'rejected' | 'all' {
   return status === 'superseded' ? 'all' : status;
+}
+
+/** Proposal tabs in drawer order; `superseded` collects proposals overtaken by a merged sibling. */
+export const PROPOSAL_TABS = ['open', 'merged', 'rejected', 'superseded', 'all'] as const;
+export type ProposalTab = (typeof PROPOSAL_TABS)[number];
+
+/** Only HTML and React proposals render in the sandbox preview (RD-1); other types show their diff alone. */
+export function proposalIsPreviewable(artifactType: string | null | undefined): boolean {
+  return typeof artifactType === 'string' && (SANDBOXED_MIME_TYPES as readonly string[]).includes(artifactType);
+}
+
+/**
+ * The live version an eligible proposal's original hunks would be reapplied onto, or null when
+ * the server reports the proposal ineligible (or predates the `reapply` field).
+ */
+export function reapplyTargetVersion(proposal: EditProposalSummary): number | null {
+  if (proposal.reapply?.eligible !== true) return null;
+  return typeof proposal.current_version === 'number' && proposal.current_version >= 1 ? proposal.current_version : null;
+}
+
+export function reapplyButtonLabel(targetVersion: number): string {
+  return `Reapply to v${targetVersion}`;
+}
+
+/** Why a proposal cannot be reapplied, for the reviewer reading the drawer. */
+export function reapplyBlockedLabel(reason: NonNullable<EditProposalSummary['reapply']>['reason']): string {
+  switch (reason) {
+    case 'no_patches':
+      return 'Staged from whole content, so there are no hunks to apply again.';
+    case 'not_stale':
+      return 'Still current: it can be merged as it is.';
+    case 'merged':
+      return 'Already merged.';
+    case 'rejected':
+      return 'Rejected proposals cannot be reapplied.';
+    default:
+      return 'Not eligible for reapplication.';
+  }
+}
+
+/**
+ * Proposals a new proposal may name as the one it replaces: everything still open (including
+ * stale) or superseded. Resolved proposals keep their outcome; they are not replaced.
+ */
+export function revisableProposals(proposals: readonly EditProposalSummary[]): EditProposalSummary[] {
+  return proposals.filter((proposal) => proposal.status === 'open' || proposal.status === 'superseded');
+}
+
+export interface ReapplyFailure {
+  /** Why the reapply was refused, in one sentence. */
+  headline: string;
+  /** Hunk diagnostics when a hunk no longer matched; null otherwise. */
+  hunks: { index: number; total: number | null; file: string | null; reason: string; candidates: { line: number; text: string }[]; matchLines: number[] } | null;
+  /** True when the artifact moved on since the list was loaded and a reload would help. */
+  reload: boolean;
+}
+
+const HUNK_REASON_LABEL: Record<string, string> = {
+  not_found: 'its search text is no longer present',
+  ambiguous: 'its search text now matches more than once',
+  file_not_found: 'its file no longer exists',
+  empty_search: 'its search text is empty',
+  bundle_requires_file: 'the artifact is a bundle and the hunk names no file',
+};
+
+/**
+ * A refused reapplication as the reviewer should read it: the first hunk that failed, by
+ * 1-based position among the proposal's hunks, with the server's candidate lines. Anything the
+ * server did not send a reason for is described without inventing one.
+ */
+export function describeReapplyFailure(
+  err: unknown,
+  proposal: Pick<EditProposalSummary, 'hunk_count'>,
+): ReapplyFailure {
+  if (!(err instanceof ApiError)) {
+    return { headline: 'Could not reapply this proposal. Nothing was changed.', hunks: null, reload: false };
+  }
+  const payload = err.payload as Record<string, unknown>;
+  const currentVersion = typeof payload.current_version === 'number' ? payload.current_version : null;
+  if (err.code === 'patch_failed') {
+    const index = typeof payload.index === 'number' && payload.index >= 0 ? payload.index : null;
+    const candidates = Array.isArray(payload.candidates)
+      ? payload.candidates
+          .flatMap((candidate) => {
+            const row = candidate as { line?: unknown; text?: unknown } | null;
+            return typeof row?.line === 'number' && typeof row.text === 'string' ? [{ line: row.line, text: row.text }] : [];
+          })
+          .slice(0, 8)
+      : [];
+    const matchLines = Array.isArray(payload.match_lines)
+      ? payload.match_lines.filter((line): line is number => typeof line === 'number')
+      : [];
+    const reason = typeof payload.reason === 'string' ? payload.reason : '';
+    const file = typeof payload.file === 'string' ? payload.file : null;
+    const hunks = {
+      index: index === null ? null : index + 1,
+      total: typeof proposal.hunk_count === 'number' ? proposal.hunk_count : null,
+      file,
+      reason,
+      candidates,
+      matchLines,
+    };
+    const position = hunks.index === null ? 'A hunk' : hunks.total === null ? `Hunk ${hunks.index}` : `Hunk ${hunks.index} of ${hunks.total}`;
+    const where = currentVersion === null ? 'the current version' : `v${currentVersion}`;
+    const why = HUNK_REASON_LABEL[reason] ?? 'it no longer matches exactly once';
+    return {
+      headline: `${position} of this proposal no longer matches ${where}: ${why}.${file ? ` File: ${file}.` : ''} Nothing was reapplied; the original is unchanged.`,
+      hunks: { ...hunks, index: hunks.index ?? 0 },
+      reload: false,
+    };
+  }
+  if (err.code === 'version_conflict') {
+    return {
+      headline: `The artifact moved to ${currentVersion === null ? 'a newer version' : `v${currentVersion}`} since this list was loaded. Reload, then reapply against the version you see.`,
+      hunks: null,
+      reload: true,
+    };
+  }
+  return { headline: err.message, hunks: null, reload: false };
 }
 
 /**

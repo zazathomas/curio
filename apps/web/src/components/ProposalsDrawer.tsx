@@ -2,8 +2,22 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import * as Dialog from '@radix-ui/react-dialog';
 import { api, ApiError, type EditProposalSummary } from '../lib/api';
 import { reviewItemPath } from '../lib/handoff';
+// The exact-target helpers stay on this one line: `apps/web/test/review-targets.test.ts` pins it.
 import { mergePinnedProposal, proposalTabFor, selectProposalOnLoad } from '../lib/reviewTargets';
+import {
+  PROPOSAL_TABS,
+  describeReapplyFailure,
+  proposalIsPreviewable,
+  reapplyBlockedLabel,
+  reapplyButtonLabel,
+  reapplyTargetVersion,
+  revisableProposals,
+  type ProposalTab,
+  type ReapplyFailure,
+} from '../lib/reviewTargets';
+import { CurioSelect } from './CurioSelect';
 import { DiffView } from './DiffView';
+import { ProposalPreview } from './ProposalPreview';
 import { ReviewItemHandoff } from './ReviewItemHandoff';
 import { SlideProposalDiff } from './SlideProposalDiff';
 import { SLIDES_MIME } from '../lib/slideComparison';
@@ -22,6 +36,13 @@ import { SLIDES_MIME } from '../lib/slideComparison';
  * The selected proposal offers "Copy for agent": an exact, freshly fetched handoff (see
  * `ReviewItemHandoff`), never a copy of whatever diff was last rendered. A proposal on a slide
  * deck also shows before/after slide thumbnails (`SlideProposalDiff`) above its source diff.
+ *
+ * HTML and React proposals open a sandbox preview of the exact base version or the exact staged
+ * output (`ProposalPreview`), with startup checks recorded on the proposal alone. A stale or
+ * superseded patch proposal offers "Reapply to vN": its original hunks are applied again onto
+ * the live version as a new, open proposal that becomes the selection; a hunk that no longer
+ * matches is reported by position and nothing is written. The composer can name the proposal a
+ * new one explicitly replaces, and superseded proposals stay listed under their own tab.
  */
 export function ProposalsDrawer({
   slug,
@@ -42,10 +63,19 @@ export function ProposalsDrawer({
   targetProposalId?: string | null | undefined;
 }) {
   const [proposals, setProposals] = useState<EditProposalSummary[]>([]);
-  const [status, setStatus] = useState<'open' | 'merged' | 'rejected' | 'all'>('open');
+  const [status, setStatus] = useState<ProposalTab>('open');
   const [selected, setSelected] = useState<string | null>(null);
   const [diff, setDiff] = useState<{ unified: string; additions: number; deletions: number; artifactType: string | null } | null>(null);
   const [diffError, setDiffError] = useState<string | null>(null);
+  /* The selected proposal as its single read returned it (lineage, reapply eligibility, successors). */
+  const [detail, setDetail] = useState<EditProposalSummary | null>(null);
+  const [previewOpen, setPreviewOpen] = useState(false);
+  const [reapplyBusy, setReapplyBusy] = useState(false);
+  /* Outcome of the last reapply, shown on the proposal it concerns (the new one, or the refused source). */
+  const [reapplyOutcome, setReapplyOutcome] = useState<{ targetId: string; message: string } | { targetId: string; failure: ReapplyFailure } | null>(null);
+  const [revisionId, setRevisionId] = useState('');
+  const openRef = useRef(open);
+  openRef.current = open;
   /* Linked target that could not be loaded; its id stays selected so no other row takes its place. */
   const [unavailableId, setUnavailableId] = useState<string | null>(null);
   /* Metadata for a linked target that the loaded page does not list (read with its diff by id). */
@@ -62,10 +92,11 @@ export function ProposalsDrawer({
   const [composerOpen, setComposerOpen] = useState(false);
   const [draft, setDraft] = useState({ title: '', summary: '', content: '' });
 
-  const load = useCallback(async (): Promise<void> => {
+  /** Load one status tab (the selected one unless a handler says otherwise) and keep the selection while it is still listed. */
+  const load = useCallback(async (target: ProposalTab = status): Promise<void> => {
     setError(null);
     try {
-      const result = await api.proposals(slug, status);
+      const result = await api.proposals(slug, target);
       setCanReview(result.can_review);
       setCanPropose(result.can_propose);
       setProposals(mergePinnedProposal(result.proposals, pinnedRef.current));
@@ -124,7 +155,11 @@ export function ProposalsDrawer({
     let cancelled = false;
     setDiff(null);
     setDiffError(null);
+    setDetail(null);
     setConflict(null);
+    setPreviewOpen(false);
+    // Feedback about another proposal never follows the reviewer to this one.
+    setReapplyOutcome((current) => (current && current.targetId === selected ? current : null));
     api
       .proposalDiff(slug, selected)
       .then((result) => {
@@ -135,6 +170,7 @@ export function ProposalsDrawer({
           deletions: result.deletions,
           artifactType: result.artifact_type ?? null,
         });
+        setDetail(result.proposal);
         if (selected === pinnedIdRef.current) pinResolved(result.proposal);
       })
       .catch((err: Error) => {
@@ -186,6 +222,35 @@ export function ProposalsDrawer({
     }
   };
 
+  /**
+   * Apply the proposal's original hunks onto the live version the reviewer last saw. The new
+   * proposal becomes the selection; a refused hunk is reported by position and nothing is written.
+   */
+  const reapply = async (proposal: EditProposalSummary, targetVersion: number): Promise<void> => {
+    setReapplyBusy(true);
+    setReapplyOutcome(null);
+    try {
+      const result = await api.reapplyProposal(slug, proposal.id, targetVersion);
+      if (!openRef.current) return;
+      setReapplyOutcome({
+        targetId: result.proposal.id,
+        message: `Reapplied ${result.applied_hunks} hunk${result.applied_hunks === 1 ? '' : 's'} onto v${result.version} as a new, open proposal. The original is unchanged and nothing was merged.`,
+      });
+      // The new proposal is open: list it under that tab and select it exactly. The open tab is
+      // reloaded explicitly — a reload of whichever tab the reviewer was reading (superseded,
+      // say) would hand the selection back to that tab's first row before the open tab arrived.
+      setStatus('open');
+      selectProposal(result.proposal.id);
+      await load('open');
+      onChanged();
+    } catch (err) {
+      if (!openRef.current) return;
+      setReapplyOutcome({ targetId: proposal.id, failure: describeReapplyFailure(err, proposal) });
+    } finally {
+      setReapplyBusy(false);
+    }
+  };
+
   const stage = async (): Promise<void> => {
     if (draft.content.trim().length === 0) {
       setError('Write the proposed content first.');
@@ -198,8 +263,10 @@ export function ProposalsDrawer({
         ...(draft.title.trim() ? { title: draft.title.trim() } : {}),
         ...(draft.summary.trim() ? { summary: draft.summary.trim() } : {}),
         content: draft.content,
+        ...(revisionId ? { revises_proposal_id: revisionId } : {}),
       });
       setDraft({ title: '', summary: '', content: '' });
+      setRevisionId('');
       setComposerOpen(false);
       setStatus('open');
       await load();
@@ -211,7 +278,13 @@ export function ProposalsDrawer({
   };
 
   const active = proposals.find((proposal) => proposal.id === selected) ?? pinned ?? null;
+  /* The same proposal as its single read returned it, when that read has landed: lineage and reapply eligibility. */
+  const viewed = detail && detail.id === selected ? detail : null;
   const targetUnavailable = selected !== null && unavailableId === selected;
+  const reapplyVersion = active && canPropose ? reapplyTargetVersion(viewed ?? active) : null;
+  const revisionCandidates = revisableProposals(proposals);
+  const reapplyFeedback = reapplyOutcome && active && reapplyOutcome.targetId === active.id ? reapplyOutcome : null;
+  const successorLinks = (viewed ?? active)?.status === 'superseded' ? (viewed ?? active)?.successors ?? null : null;
 
   return (
     <Dialog.Root open={open} onOpenChange={onOpenChange}>
@@ -228,7 +301,7 @@ export function ProposalsDrawer({
           <div className="flex flex-wrap items-center gap-2 border-b border-[var(--color-line)] px-4 py-2 text-xs">
             <fieldset className="flex gap-1 border-0 p-0">
               <legend className="sr-only">Proposal status</legend>
-              {(['open', 'merged', 'rejected', 'all'] as const).map((option) => (
+              {PROPOSAL_TABS.map((option) => (
                 <button
                   key={option}
                   type="button"
@@ -290,6 +363,34 @@ export function ProposalsDrawer({
                   onChange={(event) => setDraft((current) => ({ ...current, summary: event.target.value }))}
                   className="w-full border border-[var(--color-line-strong)] bg-[var(--color-surface)] px-2 py-1.5 text-sm text-[var(--color-ink)]"
                 />
+                {revisionCandidates.length > 0 ? (
+                  <>
+                    <label className="block text-xs" htmlFor="proposal-revises">
+                      Replaces proposal (optional)
+                    </label>
+                    <CurioSelect
+                      id="proposal-revises"
+                      aria-label="Replaces proposal (optional)"
+                      value={revisionId}
+                      onChange={(value) => setRevisionId(value)}
+                      options={[
+                        { value: '', label: 'No — an independent proposal' },
+                        ...revisionCandidates.map((candidate) => ({
+                          value: candidate.id,
+                          label: `${candidate.title} · base v${candidate.base_version}${
+                            candidate.status === 'superseded' ? ' · superseded' : candidate.stale ? ' · stale' : ''
+                          }`,
+                        })),
+                      ]}
+                      data-testid="proposal-revises"
+                      className="w-full text-sm"
+                    />
+                    <p className="text-[11px] text-[var(--color-muted)]">
+                      Names the proposal this change replaces. The original stays as it is and is marked
+                      superseded once this replacement is merged; the content must differ from it.
+                    </p>
+                  </>
+                ) : null}
                 <label className="block text-xs" htmlFor="proposal-content">
                   Proposed content
                 </label>
@@ -337,8 +438,11 @@ export function ProposalsDrawer({
                             ? 'border-[var(--color-success)] bg-[var(--color-success-soft)] text-[var(--color-success)]'
                             : proposal.status === 'rejected'
                               ? 'border-[var(--color-danger)] bg-[var(--color-danger-soft)] text-[var(--color-danger)]'
-                              : 'border-[var(--color-warning)] bg-[var(--color-warning-soft)] text-[var(--color-warning)]'
+                              : proposal.status === 'superseded'
+                                ? 'border-[var(--color-line-strong)] bg-[var(--color-surface-weak)] text-[var(--color-ink-soft)]'
+                                : 'border-[var(--color-warning)] bg-[var(--color-warning-soft)] text-[var(--color-warning)]'
                         }`}
+                        data-status={proposal.status}
                       >
                         {proposal.status}
                       </span>
@@ -371,9 +475,31 @@ export function ProposalsDrawer({
                   </h3>
                   <span className="text-xs text-[var(--color-muted)]">
                     {active.author_email ?? active.author_via} · base v{active.base_version}
-                    {active.merged_version ? ` → merged v${active.merged_version}` : ''}
+                    {active.merged_version ? ` → merged v${active.merged_version}` : active.status === 'superseded' ? ' → superseded' : ''}
+                    {active.revises_proposal_id
+                      ? ` · ${active.link_kind === 'reapply' ? 'reapplies' : 'revises'} ${proposals.find((proposal) => proposal.id === active.revises_proposal_id)?.title ?? 'an earlier proposal'}`
+                      : ''}
                   </span>
                 </div>
+                {successorLinks && successorLinks.length > 0 ? (
+                  <p className="text-xs text-[var(--color-muted)]" data-testid="proposal-successors">
+                    Followed by{' '}
+                    {successorLinks.map((successor, index) => (
+                      <span key={successor.id}>
+                        {index > 0 ? ', ' : ''}
+                        <button
+                          type="button"
+                          onClick={() => selectProposal(successor.id)}
+                          className="underline"
+                          data-testid="proposal-successor"
+                        >
+                          {successor.link_kind === 'reapply' ? 'a reapplication' : 'a revision'}
+                          {proposals.find((proposal) => proposal.id === successor.id) ? ` (${proposals.find((proposal) => proposal.id === successor.id)?.title})` : ''}
+                        </button>
+                      </span>
+                    ))}
+                  </p>
+                ) : null}
                 {active.summary ? <p className="text-sm text-[var(--color-ink-soft)]">{active.summary}</p> : null}
                 {active.rejection_reason ? (
                   <p className="border border-[var(--color-line)] bg-[var(--color-surface-weak)] px-2 py-1 text-xs text-[var(--color-muted)]">
@@ -431,6 +557,111 @@ export function ProposalsDrawer({
                     label={active.title}
                   />
                 </div>
+
+                {/* Reapplication: an eligible stale or superseded patch proposal, with the live version the reviewer saw. */}
+                {reapplyVersion !== null && active ? (
+                  <div
+                    className="flex flex-wrap items-center gap-2 border border-[var(--color-line)] bg-[var(--color-surface-weak)] p-2 text-xs"
+                    data-testid="proposal-reapply-offer"
+                  >
+                    <span className="min-w-0 flex-1 text-[var(--color-ink-soft)]">
+                      {active.status === 'superseded' ? 'Superseded' : 'Stale'}: written against v{active.base_version} while the artifact is
+                      at v{reapplyVersion}. Its {active.hunk_count === null ? 'original' : `${active.hunk_count} hunk${active.hunk_count === 1 ? '' : 's'}`} can be
+                      applied again onto v{reapplyVersion} as a new proposal; the original stays as it is and nothing is merged.
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => void reapply(viewed ?? active, reapplyVersion)}
+                      disabled={reapplyBusy}
+                      className="border border-[var(--color-ink)] px-2 py-1 font-mono text-[11px] uppercase tracking-[0.08em] hover:bg-[var(--color-surface-hover)] disabled:opacity-60"
+                      data-testid="proposal-reapply"
+                      data-touch-target
+                    >
+                      {reapplyBusy ? 'Reapplying…' : reapplyButtonLabel(reapplyVersion)}
+                    </button>
+                  </div>
+                ) : viewed && viewed.reapply && !viewed.reapply.eligible && (viewed.status === 'superseded' || (viewed.status === 'open' && viewed.stale)) ? (
+                  <p className="text-xs text-[var(--color-muted)]" data-testid="proposal-reapply-blocked">
+                    Cannot be reapplied: {viewed.reapply.reason ? reapplyBlockedLabel(viewed.reapply.reason) : 'not eligible.'}
+                  </p>
+                ) : null}
+                {reapplyFeedback ? (
+                  'failure' in reapplyFeedback ? (
+                    <div
+                      role="alert"
+                      className="space-y-1 border border-[var(--color-danger)] bg-[var(--color-danger-soft)] p-2 text-xs text-[var(--color-danger)]"
+                      data-testid="proposal-reapply-error"
+                    >
+                      <p>{reapplyFeedback.failure.headline}</p>
+                      {reapplyFeedback.failure.hunks ? (
+                        <dl className="grid gap-x-3 gap-y-0.5 font-mono sm:grid-cols-[auto_minmax(0,1fr)]" data-testid="proposal-reapply-hunk">
+                          <dt className="text-[var(--color-muted)]">Hunk</dt>
+                          <dd>
+                            #{reapplyFeedback.failure.hunks.index}
+                            {reapplyFeedback.failure.hunks.total === null ? '' : ` of ${reapplyFeedback.failure.hunks.total}`}
+                            {reapplyFeedback.failure.hunks.file ? ` · file ${reapplyFeedback.failure.hunks.file}` : ''}
+                          </dd>
+                          <dt className="text-[var(--color-muted)]">Reason</dt>
+                          <dd>{reapplyFeedback.failure.hunks.reason}</dd>
+                          {reapplyFeedback.failure.hunks.candidates.length > 0 ? (
+                            <>
+                              <dt className="text-[var(--color-muted)]">Closest lines</dt>
+                              <dd className="space-y-0.5">
+                                {reapplyFeedback.failure.hunks.candidates.map((candidate) => (
+                                  <div key={candidate.line} className="break-words">
+                                    line {candidate.line}: {candidate.text}
+                                  </div>
+                                ))}
+                              </dd>
+                            </>
+                          ) : null}
+                          {reapplyFeedback.failure.hunks.matchLines.length > 0 ? (
+                            <>
+                              <dt className="text-[var(--color-muted)]">Matches</dt>
+                              <dd>lines {reapplyFeedback.failure.hunks.matchLines.join(', ')} (exactly one is required)</dd>
+                            </>
+                          ) : null}
+                        </dl>
+                      ) : null}
+                      {reapplyFeedback.failure.reload ? (
+                        <button
+                          type="button"
+                          onClick={() => void load()}
+                          className="mt-1 border border-[var(--color-danger)] px-2 py-1 font-mono text-[11px] uppercase tracking-[0.08em]"
+                          data-testid="proposal-reapply-reload"
+                        >
+                          Reload proposals
+                        </button>
+                      ) : null}
+                    </div>
+                  ) : (
+                    <p
+                      role="status"
+                      className="border border-[var(--color-success)] bg-[var(--color-success-soft)] p-2 text-xs text-[var(--color-success)]"
+                      data-testid="proposal-reapply-notice"
+                    >
+                      {reapplyFeedback.message}
+                    </p>
+                  )
+                ) : null}
+
+                {/* Sandbox preview with startup checks, for the HTML/React types that render in the sandbox. */}
+                {proposalIsPreviewable(diff?.artifactType) && active ? (
+                  <button
+                    type="button"
+                    onClick={() => setPreviewOpen((current) => !current)}
+                    aria-expanded={previewOpen}
+                    className="border border-[var(--color-line)] px-2 py-1 font-mono text-[11px] uppercase tracking-[0.08em] hover:bg-[var(--color-surface-hover)]"
+                    data-testid="proposal-preview-toggle"
+                    data-touch-target
+                  >
+                    {previewOpen ? 'Hide preview' : 'Preview proposed change'}
+                  </button>
+                ) : null}
+                {/* Keyed per proposal: a preview or run for a row the reviewer left is torn down with its instance. */}
+                {previewOpen && proposalIsPreviewable(diff?.artifactType) && active ? (
+                  <ProposalPreview key={active.id} slug={slug} proposalId={active.id} baseVersion={active.base_version} canRun={canReview} />
+                ) : null}
 
                 {/* A stale link is already explained above; its 404 text would only repeat it. */}
                 {diffError && !targetUnavailable ? (

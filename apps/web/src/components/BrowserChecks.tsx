@@ -105,10 +105,10 @@ const TONE_DOT: Record<'success' | 'danger' | 'warning' | 'neutral', string> = {
   neutral: 'bg-[var(--color-line-strong)]',
 };
 
-const BUTTON =
+export const CHECK_BUTTON =
   'inline-flex items-center gap-1.5 border px-3 py-1.5 text-xs font-medium disabled:opacity-50';
-const PRIMARY = `${BUTTON} border-[var(--color-ink)] bg-[var(--color-ink)] text-[var(--color-ink-inverted)] hover:bg-[var(--color-ink-soft)]`;
-const SECONDARY = `${BUTTON} border-[var(--color-line-strong)] bg-[var(--color-surface)] text-[var(--color-ink)] hover:bg-[var(--color-surface-hover)]`;
+export const CHECK_PRIMARY = `${CHECK_BUTTON} border-[var(--color-ink)] bg-[var(--color-ink)] text-[var(--color-ink-inverted)] hover:bg-[var(--color-ink-soft)]`;
+export const CHECK_SECONDARY = `${CHECK_BUTTON} border-[var(--color-line-strong)] bg-[var(--color-surface)] text-[var(--color-ink)] hover:bg-[var(--color-surface-hover)]`;
 
 export function BrowserChecks({
   slug,
@@ -264,7 +264,7 @@ export function BrowserChecks({
             <span aria-hidden="true" className={`h-1.5 w-1.5 ${TONE_DOT[tone]}`} />
             {view ? (view.enabled ? `Latest: ${checkStatusLabel(status).toLowerCase()}` : 'Disabled') : 'Unavailable'}
           </span>
-          <button type="button" onClick={onClose} className={SECONDARY} data-testid="checks-close">
+          <button type="button" onClick={onClose} className={CHECK_SECONDARY} data-testid="checks-close">
             Back to preview
           </button>
         </div>
@@ -334,11 +334,11 @@ export function BrowserChecks({
 
       <div className="flex flex-wrap items-center gap-2" data-print-hide>
         {run?.phase === 'running' ? (
-          <button type="button" onClick={cancelRun} className={SECONDARY} data-testid="checks-cancel">
+          <button type="button" onClick={cancelRun} className={CHECK_SECONDARY} data-testid="checks-cancel">
             Cancel run
           </button>
         ) : enabled && canRun ? (
-          <button type="button" onClick={() => void startRun()} disabled={preparing} className={PRIMARY} data-testid="checks-run">
+          <button type="button" onClick={() => void startRun()} disabled={preparing} className={CHECK_PRIMARY} data-testid="checks-run">
             {preparing ? 'Loading previews…' : run ? 'Run again' : 'Run checks'}
           </button>
         ) : null}
@@ -347,14 +347,14 @@ export function BrowserChecks({
             type="button"
             onClick={() => void submit()}
             disabled={!submittable || submitState === 'submitting'}
-            className={PRIMARY}
+            className={CHECK_PRIMARY}
             data-testid="checks-submit"
           >
             {submitState === 'submitting' ? 'Recording…' : `Record findings for v${run.version}`}
           </button>
         ) : null}
         {canShare && run?.phase === 'done' ? (
-          <button type="button" onClick={onShare} className={SECONDARY} data-testid="checks-share">
+          <button type="button" onClick={onShare} className={CHECK_SECONDARY} data-testid="checks-share">
             Share…
           </button>
         ) : null}
@@ -401,10 +401,13 @@ export function CheckPreview({
   viewport,
   source,
   frameRef,
+  frameTestId,
 }: {
   viewport: BrowserCheckViewport;
   source: CheckFrameSource;
   frameRef: RefObject<HTMLIFrameElement | null>;
+  /** Test id of the iframe; defaults to `check-frame-<viewport>`. */
+  frameTestId?: string | undefined;
 }) {
   const { width, height, label } = CHECK_VIEWPORTS[viewport];
   const wrapperRef = useRef<HTMLDivElement | null>(null);
@@ -435,7 +438,7 @@ export function CheckPreview({
         <iframe
           ref={frameRef}
           title={`Check preview: ${label}`}
-          data-testid={`check-frame-${viewport}`}
+          data-testid={frameTestId ?? `check-frame-${viewport}`}
           sandbox="allow-scripts"
           referrerPolicy="no-referrer"
           width={width}
@@ -508,7 +511,7 @@ export function CheckReport({ desktop, mobile }: { desktop: CheckFrameResult; mo
   );
 }
 
-function RecordedRunRow({ run }: { run: BrowserCheckRunView }) {
+export function RecordedRunRow({ run }: { run: Pick<BrowserCheckRunView, 'status' | 'desktop' | 'mobile' | 'recorded_at'> }) {
   const tone = checkStatusTone(run.status);
   return (
     <li className="flex flex-wrap items-center gap-2">

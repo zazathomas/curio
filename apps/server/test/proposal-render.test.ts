@@ -132,6 +132,9 @@ function proposalFixture(proposal: Partial<EditProposal> = {}): EditProposal {
     resolvedAt: null,
     rejectionReason: null,
     mergedVersion: null,
+    patches: null,
+    predecessorId: null,
+    linkKind: null,
     ...proposal,
   };
 }

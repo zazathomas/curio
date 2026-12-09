@@ -227,7 +227,7 @@ describe('proposal lineage', () => {
       patches: undefined,
       predecessorId: undefined,
       linkKind: undefined,
-    } as EditProposal;
+    } as unknown as EditProposal;
     await repo.insertProposal(preProvenance);
     expect(await repo.findProposal(preProvenance.id)).toMatchObject({ patches: null, predecessorId: null, linkKind: null });
     expect(await repo.listProposalSuccessors(preProvenance.id)).toEqual([]);
