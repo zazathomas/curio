@@ -82,21 +82,26 @@ export function useFollowPresenter(provider: CurioCollabProvider, options: UseFo
     provider.setPresence({ user: options.user });
   }, [provider, options.status, options.user.name, options.user.color]);
 
-  // Publish our own viewport so other people can follow us.
+  const hasPeers = peers.length > 0;
+
+  // Publish our own viewport so other people can follow us. Skip polling completely when no
+  // peers are connected (solo editing) or the tab is hidden to avoid idle layout reads.
   useEffect(() => {
-    if (options.status !== 'connected') return;
+    if (options.status !== 'connected' || !hasPeers || followingId !== null) return;
     let last = '';
-    const timer = window.setInterval(() => {
-      if (followingId !== null) return;
+    const tick = (): void => {
+      if (document.hidden) return;
       const view = publishRef.current();
       if (!view) return;
       const serialized = JSON.stringify(view);
       if (serialized === last) return;
       last = serialized;
       provider.setPresence({ view });
-    }, PRESENCE_PUBLISH_MS);
+    };
+    tick();
+    const timer = window.setInterval(tick, PRESENCE_PUBLISH_MS);
     return () => window.clearInterval(timer);
-  }, [provider, options.status, followingId]);
+  }, [provider, options.status, followingId, hasPeers]);
 
   const following = peers.find((peer) => peer.clientId === followingId) ?? null;
 
@@ -143,15 +148,24 @@ export function useFollowPresenter(provider: CurioCollabProvider, options: UseFo
   return { peers, following, follow, stop };
 }
 
+const scrollContainerCache = new WeakMap<HTMLElement, HTMLElement>();
+
 /**
  * The element that actually scrolls the document. Curio's shell keeps the page inside an
  * `overflow-y: auto` main container, so `window.scrollY` alone would report zero.
  */
 export function resolveScrollContainer(start: HTMLElement | null): HTMLElement | null {
+  if (start) {
+    const cached = scrollContainerCache.get(start);
+    if (cached && cached.isConnected && cached.scrollHeight > cached.clientHeight + 1) {
+      return cached;
+    }
+  }
   let cursor: HTMLElement | null = start;
   while (cursor && cursor !== document.body) {
     const style = window.getComputedStyle(cursor);
     if ((style.overflowY === 'auto' || style.overflowY === 'scroll') && cursor.scrollHeight > cursor.clientHeight + 1) {
+      if (start) scrollContainerCache.set(start, cursor);
       return cursor;
     }
     cursor = cursor.parentElement;

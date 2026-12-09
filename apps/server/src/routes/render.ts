@@ -52,7 +52,7 @@ export interface RenderDeps {
 }
 
 interface LoadedVersion {
-  artifact: { id: string; slug: string; title: string; type: string };
+  artifact: { id: string; slug: string; title: string; type: string; public: boolean; embedEnabled: boolean };
   version: ArtifactVersion;
 }
 
@@ -119,6 +119,7 @@ function sendAsset(
   c.header('Access-Control-Allow-Origin', '*');
   c.header('Cross-Origin-Resource-Policy', 'cross-origin');
   c.header('X-Content-Type-Options', 'nosniff');
+  c.header('Cache-Control', 'private, max-age=300');
   const rewrite = (text: string): string =>
     assets ? rewriteAssetUrls(text, assets.assetIds, assets.secret, assets.target) : text;
   const { version } = loaded;
@@ -305,8 +306,7 @@ export function renderRoutes(deps: RenderDeps): Hono<AppEnv> {
     const policy = await deps.policy.get();
     const found = await loadArtifactVersion(deps.repo, c.req.param('slug'), versionNumber);
     if (!found) return c.json({ error: 'not_found' }, 404);
-    const full = await deps.repo.findArtifactBySlug(c.req.param('slug'));
-    const embed = full ? frameAncestorsFor(deps.config, policy, full) : [];
+    const embed = frameAncestorsFor(deps.config, policy, found.artifact);
     applyRenderHeaders(c, deps.config, policy, embed);
     const html = buildOriginDocument({
       config: deps.config,
@@ -330,8 +330,7 @@ export function renderRoutes(deps: RenderDeps): Hono<AppEnv> {
     const policy = await deps.policy.get();
     const found = await loadArtifactVersion(deps.repo, c.req.param('slug'), versionNumber);
     if (!found) return c.json({ error: 'not_found' }, 404);
-    const full = await deps.repo.findArtifactBySlug(c.req.param('slug'));
-    applyRenderHeaders(c, deps.config, policy, full ? frameAncestorsFor(deps.config, policy, full) : []);
+    applyRenderHeaders(c, deps.config, policy, frameAncestorsFor(deps.config, policy, found.artifact));
     const marker = `/r/${c.req.param('slug')}/v/${versionNumber}/${c.req.param('token')}/`;
     const [, bundlePath = ''] = c.req.path.split(marker);
     let filePath: string;

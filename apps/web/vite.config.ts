@@ -52,11 +52,8 @@ const VENDOR_CHUNKS: readonly VendorChunkGroup[] = [
     packages: ['yjs', 'y-protocols', 'lib0', '@tiptap/y-tiptap', '@tiptap/extension-collaboration', '@tiptap/extension-collaboration-caret'],
   },
   {
-    // Only what every artifact view already loads through `lib/headingAnchors` and
-    // `lib/callouts` (`Extension` + the ProseMirror core). Editor-only packages such as
-    // `@tiptap/starter-kit` or `@tiptap/markdown` are deliberately unpinned: Rollup inlines a
-    // manual chunk's remaining dependencies into it, so listing them would load the editors'
-    // extensions on every read-only view.
+    // Purely lazy editor dependency: read-only views never import `@tiptap/*`, so this chunk
+    // only downloads when a user enters Markdown editing mode.
     name: 'vendor-tiptap',
     packages: ['@tiptap/react', '@tiptap/core', '@tiptap/pm', 'prosemirror-', 'orderedmap', 'rope-sequence', 'w3c-keyname'],
   },

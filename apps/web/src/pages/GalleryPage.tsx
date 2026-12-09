@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { CurioSelect } from '../components/CurioSelect';
 import { Link, useNavigate, useSearchParams } from 'react-router-dom';
 import * as Dialog from '@radix-ui/react-dialog';
@@ -15,14 +15,20 @@ import {
   Trash2,
 } from 'lucide-react';
 import { api, ApiError, type ArtifactSummary, type FolderView, type MeResponse } from '../lib/api';
-import { NewArtifactModal } from '../components/NewArtifactModal';
-import { SaveAsTemplateDialog } from '../components/SaveAsTemplateDialog';
 import { ARTIFACT_DRAG_MIME, FolderTree, type ActiveDrag } from '../components/FolderTree';
 import { EmptyState } from '../components/EmptyState';
 import { HorizontalScrollContainer } from '../components/ScrollArea';
 import { SkeletonCard, SkeletonRow } from '../components/Skeleton';
 import { useToast } from '../components/ToastProvider';
 import { useAnnounce } from '../components/LiveAnnouncer';
+import { preloadArtifactPage } from '../App';
+
+const LazyNewArtifactModal = lazy(() =>
+  import('../components/NewArtifactModal').then((m) => ({ default: m.NewArtifactModal })),
+);
+const LazySaveAsTemplateDialog = lazy(() =>
+  import('../components/SaveAsTemplateDialog').then((m) => ({ default: m.SaveAsTemplateDialog })),
+);
 
 export interface PageProps {
   me: MeResponse | null;
@@ -850,7 +856,7 @@ export function GalleryPage({ me }: PageProps) {
               />
             </div>
           ) : view === 'grid' ? (
-            <ul className="grid gap-3 p-4 sm:grid-cols-2 xl:grid-cols-3">
+            <ul className="curio-gallery-grid grid gap-3 p-4 sm:grid-cols-2 xl:grid-cols-3">
               {sortedItems.map((artifact) => (
                 <ArtifactCard
                   key={artifact.slug}
@@ -938,29 +944,33 @@ export function GalleryPage({ me }: PageProps) {
       </div>
 
       {templateSource ? (
-        <SaveAsTemplateDialog
-          open={true}
-          onOpenChange={(next) => {
-            if (!next) setTemplateSource(null);
-          }}
-          slug={templateSource.slug}
-          initialTitle={templateSource.title}
-          onCreated={(result) => {
-            toast({ title: `Saved "${result.title}" as a template.`, tone: 'success' });
-            if (scope === 'templates') void load(null, false);
-          }}
-        />
+        <Suspense fallback={null}>
+          <LazySaveAsTemplateDialog
+            open={true}
+            onOpenChange={(next) => {
+              if (!next) setTemplateSource(null);
+            }}
+            slug={templateSource.slug}
+            initialTitle={templateSource.title}
+            onCreated={(result) => {
+              toast({ title: `Saved "${result.title}" as a template.`, tone: 'success' });
+              if (scope === 'templates') void load(null, false);
+            }}
+          />
+        </Suspense>
       ) : null}
 
       {creating ? (
-        <NewArtifactModal
-          onClose={() => setCreating(false)}
-          onCreated={(slug) => {
-            setCreating(false);
-            void load(null, false);
-            window.location.assign(`/a/${slug}`);
-          }}
-        />
+        <Suspense fallback={null}>
+          <LazyNewArtifactModal
+            onClose={() => setCreating(false)}
+            onCreated={(slug) => {
+              setCreating(false);
+              void load(null, false);
+              window.location.assign(`/a/${slug}`);
+            }}
+          />
+        </Suspense>
       ) : null}
 
       <Dialog.Root
@@ -1205,6 +1215,8 @@ function ArtifactCard({
   return (
     <li
       draggable={canDrag}
+      onMouseEnter={preloadArtifactPage}
+      onFocus={preloadArtifactPage}
       onDragStart={(event) => {
         if (!canDrag) {
           event.preventDefault();
@@ -1438,7 +1450,7 @@ function ArtifactTable({
             </th>
           </tr>
         </thead>
-        <tbody>
+        <tbody className="curio-gallery-table">
           {items.map((artifact) => {
             const canDrag = artifact.role === 'owner';
             const dragging = activeDrag?.kind === 'artifact' && activeDrag.slug === artifact.slug;
@@ -1488,6 +1500,8 @@ function ArtifactTable({
                   <Link
                     to={`/a/${artifact.slug}`}
                     title={artifact.title}
+                    onMouseEnter={preloadArtifactPage}
+                    onFocus={preloadArtifactPage}
                     className="min-w-0 truncate font-mono text-[var(--color-ink)] hover:underline"
                   >
                     {artifact.title}

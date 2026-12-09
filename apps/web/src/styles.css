@@ -802,3 +802,32 @@ main:has(> .curio-error-stage) {
 [data-app-content][data-artifact-full-content] > main > .curio-error-stage {
   border: 0;
 }
+
+/*
+ * Rendering containment & offscreen deferral:
+ * - Kanban columns isolate layout/style/paint so dragging or editing a card never
+ *   triggers a full-board reflow (`@supports` fallback for older engines).
+ * - Only below-the-fold gallery items receive `content-visibility: auto` paired with
+ *   content-derived `contain-intrinsic-block-size` so initial-viewport cards render
+ *   immediately without scrollbar jumps.
+ */
+.curio-board-column {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 18rem auto 42rem;
+}
+
+@supports not (content-visibility: auto) {
+  .curio-board-column {
+    contain: layout style paint;
+  }
+}
+
+.curio-gallery-grid > li:nth-child(n + 13) {
+  content-visibility: auto;
+  contain-intrinsic-block-size: auto 11rem;
+}
+
+.curio-gallery-table > tr:nth-child(n + 21) {
+  content-visibility: auto;
+  contain-intrinsic-block-size: auto 3.25rem;
+}

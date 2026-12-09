@@ -1,8 +1,18 @@
-# Types and limits
+# Types, Visual Craft, and Offline Libraries
 
-Use a MIME type advertised by `curio_create`. Common choices: `text/markdown` for reports, `text/csv` for tables, `application/vnd.curio.slides` for Markdown slides separated by `---`, `text/html` for a single page or bundle, and `application/vnd.curio.react` for TSX. Other supported types include `text/plain`, `application/json`, `image/svg+xml`, `application/vnd.excalidraw+json`, `application/vnd.curio.mermaid`, `application/vnd.curio.board+json`, and `application/vnd.curio.code` (supply `language`).
+## Choose the right MIME type
 
-For example, to publish a page and then change only its heading, substitute the slug and version returned by the first call:
+| Use case | MIME type | Notes |
+| --- | --- | --- |
+| Interactive dashboard, app, prototype, calculator | `application/vnd.curio.react` | TSX (`content` or `files` with `App.tsx`); must `export default`. |
+| Bespoke visual page, editorial essay, canvas/SVG art | `text/html` | Single HTML or `files` with `index.html`. |
+| Slide deck | `application/vnd.curio.slides` | Marp-compatible Markdown separated by `---`; speaker notes in `<!-- ... -->`. |
+| Report, spec, RFC, runbook | `text/markdown` | GFM, tables, KaTeX `$...$`/`$$...$$`, Mermaid fences, `> [!NOTE]` callouts. |
+| Architecture / freehand diagram | `application/vnd.excalidraw+json` | Co-editable canvas; great for system diagrams. |
+| Flow / sequence / ER / Gantt diagram | `application/vnd.curio.mermaid` | Crisp auto-laid-out diagrams. |
+| Task / roadmap tracker | `application/vnd.curio.board+json` | Structured Kanban board (schema below). |
+| Tabular dataset | `text/csv` | Co-editable grid + formula-safe XLSX export. |
+| Source snippet / config / raw | `application/vnd.curio.code` (`language`), `application/json`, `image/svg+xml`, `text/plain` | Line-numbered viewer with syntax highlighting. |
 
 **`curio_create` arguments:**
 
@@ -16,18 +26,46 @@ For example, to publish a page and then change only its heading, substitute the 
 {"artifact":"quiet-harbor-4f2a","parent_version":1,"patches":[{"search":"<h1>Draft notes</h1>","replace":"<h1>Release notes</h1>"}]}
 ```
 
-For a board, pass the board JSON as the `content` string. Start with 1–20 columns and at most 500 cards. Each card needs `id`, `column_id`, and `title`. Optional fields include `type` (`epic`, `task`, or `subtask`), acyclic `parent_id`, `assignee`, `priority`, `tags`, and validated `links`. The server can reconcile non-conflicting concurrent board edits; don’t assume every stale edit succeeds.
+## Visual craft & layout patterns
+
+Design artifacts that feel like a flagship product or print-grade publication:
+
+- **Palette & surfaces:** pick one intentional mood (e.g. warm editorial alabaster `#faf9f7` + deep charcoal `#18181b`, crisp studio white `#ffffff` + hairline `#e4e4e7`, or deep graphite `#0b0d10` + `#14181f` surfaces). Use **one** primary accent color; reserve emerald/amber/rose strictly for positive/warning/negative semantics. Maintain ≥ 4.5:1 text contrast.
+- **Typography & hierarchy:** pair a tight, confident title (`tracking-tight`, strong weight or crisp editorial serif stack `Georgia, 'Iowan Old Style', serif` / system geometric sans) with quiet uppercase metadata labels (`text-[11px] uppercase tracking-[0.12em]`) and `tabular-nums` on every number, currency, delta, and table column.
+- **Composition over clutter:** establish a clear visual rhythm—(1) concise header with verdict/status + key controls, (2) compact KPI strip (3–5 high-signal metrics, not 12 boxes), (3) dominant focal chart/table/interactive canvas, (4) progressive disclosure (tabs, segmented filters, slide-over drawers, accordions) for secondary detail.
+- **Data visualization craft:** style `recharts` / `d3` / `chart.js` with quiet gridlines (`strokeDasharray="3 3"`, low opacity), crisp custom tooltips, direct annotations or concise legends, formatted units (`$1.4M`, `99.4%`), and explicit wrapper heights (`<div className="h-72 w-full min-w-0">`) around `<ResponsiveContainer width="100%" height="100%">`.
+- **Responsive & overflow-proof:** use `min-w-0`, `overflow-x-auto` on wide tables, and mobile-first grids (`grid-cols-1 md:grid-cols-2 lg:grid-cols-4`) so mobile browser checks (390px) never fail horizontal overflow.
+- **Motion with restraint:** use `motion/react` only for purposeful state transitions (tab indicator, drawer entrance, subtle staggered reveal ≤ 250ms); never add distracting loops or bounce animations.
+- **Print & PDF readiness:** avoid trapping essential content inside tiny inner scroll boxes when an artifact may be exported to PDF.
+
+## Vendored offline libraries
+
+External CDNs, Google Fonts, and remote images are blocked by default CSP. Use bare imports from Curio's local import map (Tailwind's runtime is preloaded—no import needed):
+
+- **Core & UI:** `react`, `react-dom`, `lucide-react`, `clsx`, `tailwind-merge`, `motion/react` (alias `framer-motion`), `@curio/ui` (`cn`, `Card`, `CardHeader`, `CardTitle`, `CardDescription`, `CardContent`, `CardFooter`, `StatCard`, `Badge`, `Tabs`, `TabsList`, `TabsTrigger`, `TabsContent`, `Dialog`, `Drawer`, `Accordion`, `AccordionItem`, `Tooltip`, `Select`, `CopyButton`, `EmptyState`, `DataTable`, `Markdown`).
+- **Charts, diagrams & tables:** `recharts`, `chart.js`, `d3`, `@tanstack/react-table`, `@xyflow/react` (alias `reactflow`, CSS auto-loaded when imported), `mermaid`.
+- **Content & data:** `marked`, `dompurify`, `katex`, `highlight.js`, `date-fns`, `papaparse`.
+
+## Reliability checklist (HTML & React)
+
+- React entry (`App.tsx` or single `content`) **must** `export default` a component.
+- Never import Node built-ins or unvendored npm packages; keep helper modules relative (`./data.ts`) inside `files`.
+- Use CSS/SVG or vendored `lucide-react` icons—never external `https://` image URLs or remote fonts.
+- Guard optional/empty datasets so charts and tables render clean empty states rather than throwing on `undefined`.
+- Always return cleanup functions when subscribing to `window.curio.storage.onChange` or `window.curio.fragment.subscribe`.
+
+## Live dashboards & deep links
+
+- **Persistent state:** declare `capabilities: ["storage"]` and `storage_mode: "shared"` or `"personal"`. Read with `await window.curio.storage.get(key)` and subscribe with `window.curio.storage.onChange(listener)` (call the returned unsubscribe on unmount).
+- **Connectors & refresh:** declare `capabilities: ["connectors"]` and only the approved `connector_tools` needed. Owners configure scheduled read-only refreshes in the UI; agents do not configure or trigger refreshes over MCP.
+- **Durable section links:** call `window.curio.fragment.set('section-id')` on tab/view changes and `window.curio.fragment.subscribe(listener)` to restore deep links. Keep IDs stable across versions.
+
+## Task boards & limits
+
+Pass board JSON as `content` (1–20 columns, ≤ 500 cards). Required per card: `id`, `column_id`, `title`. Optional: `type` (`epic` | `task` | `subtask`), acyclic `parent_id`, `description`, `assignee`, `priority` (`urgent` | `high` | `medium` | `low`), `tags`, validated `links`. Concurrent non-conflicting board edits may reconcile automatically, but always handle conflicts cleanly.
 
 ```json
 {"version":1,"columns":[{"id":"todo","title":"To Do"}],"cards":[{"id":"check","column_id":"todo","title":"Verify the figures"}]}
 ```
 
-The default rolling retention is five versions. Use `curio_set_governance` with `max_versions` (1–20, or `null` for the deployment default) if the tool is available and the owner wants the change. Lowering the limit can require explicit truncation; legal hold prevents pruning. Instance limits vary: `curio_whoami` reports the active version size, rendered size, and bundle file caps. Default caps are 10 MiB, 16 MiB, and 50 files respectively.
-
-## Offline UI and dashboards
-
-Use bare imports from the vendored import map. React and ReactDOM, `lucide-react`, `recharts`, `chart.js`, `d3`, `mermaid`, `katex`, `highlight.js`, `clsx`, and `tailwind-merge` run locally; Tailwind’s runtime needs no import. `@curio/ui` provides cards, badges, tabs, dialogs, drawers, tables, Markdown, and other UI primitives. Other vendored options include `@tanstack/react-table`, `@xyflow/react`, `motion/react`, `marked`, `dompurify`, `date-fns`, and `papaparse`. Don’t depend on external CDNs; deployments block them by default.
-
-- For live data, declare `storage` and set `storage_mode` to `shared` or `personal`. For a shared dashboard read the key with `window.curio.storage.get(key)` and subscribe with `window.curio.storage.onChange(listener)`; call the returned unsubscribe function on cleanup.
-- Declare `connectors` and `connector_tools` only for the approved tools you need. Owners can configure scheduled, read-only refreshes into a shared storage key or bundle file. Agents do not configure or trigger those refreshes over MCP.
-- For durable section links use `window.curio.fragment.set('guide/section')` on user navigation and `window.curio.fragment.subscribe(listener)` to restore the section. Keep IDs stable between versions.
+Default rolling retention is 5 versions (`curio_set_governance` supports `max_versions` 1–20 or `null`; lowering may require explicit truncation; legal hold blocks pruning). Default size caps are 10 MiB source, 16 MiB rendered, 50 bundle files—check `curio_whoami` for active instance limits.

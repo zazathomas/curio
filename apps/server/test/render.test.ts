@@ -251,4 +251,61 @@ describe('vendored library subresource integrity (RD-4)', () => {
       expect(html).not.toContain('"integrity"');
     });
   });
+
+  it('omits unused React shim and xyflow.css on plain HTML, and emits modulepreload on React artifacts', async () => {
+    const XYFLOW_SRI = `sha384-${'x'.repeat(64)}`;
+    await withVendorDir(
+      {
+        'manifest.json': {
+          tailwind: { path: '/vendor/tailwind-browser.js', sri: TAILWIND_SRI },
+          files: {
+            'tailwind-browser.js': { path: '/vendor/tailwind-browser.js', sri: TAILWIND_SRI, bytes: 10 },
+            'react-stack.js': { path: '/vendor/react-stack.js', sri: REACT_SRI, bytes: 20 },
+            'xyflow.css': { path: '/vendor/xyflow.css', sri: XYFLOW_SRI, bytes: 15 },
+          },
+        },
+      },
+      async () => {
+        harness = await createHarness();
+        const cookie = await signIn(harness, 'perf@example.com');
+
+        const plainSlug = await createArtifact(harness, cookie, {
+          title: 'Plain HTML',
+          type: 'text/html',
+          content: '<!doctype html><html><body><h1>Static</h1></body></html>',
+        });
+        const plainRes = await jsonRequest(harness.app, `/api/v1/artifacts/${plainSlug}/render-doc`, {
+          headers: { cookie: `curio_session=${cookie}` },
+        });
+        const plainHtml = (plainRes.body as { html: string }).html;
+        expect(plainHtml).not.toContain('globalThis.__curioReact');
+        expect(plainHtml).not.toContain('/vendor/xyflow.css');
+        expect(plainHtml).not.toContain('rel="modulepreload"');
+
+        const reactSlug = await createArtifact(harness, cookie, {
+          title: 'React App',
+          type: 'application/vnd.curio.react',
+          content: 'export default function App() { return <h1>Hi</h1>; }',
+        });
+        const reactRes = await jsonRequest(harness.app, `/api/v1/artifacts/${reactSlug}/render-doc`, {
+          headers: { cookie: `curio_session=${cookie}` },
+        });
+        const reactHtml = (reactRes.body as { html: string }).html;
+        expect(reactHtml).toContain('globalThis.__curioReact = __reactNs;');
+        expect(reactHtml).toContain('<link rel="modulepreload" href="http://localhost:3000/vendor/react-stack.js"');
+        expect(reactHtml).toMatch(/<link rel="modulepreload" href="http:\/\/localhost:3000\/api\/v1\/render\/[^"]+\/app\.js"/);
+        expect(reactHtml).not.toContain('/vendor/xyflow.css');
+
+        const flowSlug = await createArtifact(harness, cookie, {
+          title: 'Flow App',
+          type: 'application/vnd.curio.react',
+          content: "import { ReactFlow } from '@xyflow/react'; export default function App() { return <ReactFlow />; }",
+        });
+        const flowRes = await jsonRequest(harness.app, `/api/v1/artifacts/${flowSlug}/render-doc`, {
+          headers: { cookie: `curio_session=${cookie}` },
+        });
+        expect((flowRes.body as { html: string }).html).toContain('/vendor/xyflow.css');
+      },
+    );
+  });
 });

@@ -1021,7 +1021,7 @@ export function BoardViewer({
                   }
                   clearDragState();
                 }}
-                className={`relative flex w-72 shrink-0 flex-col border transition-colors ${
+                className={`curio-board-column relative flex w-72 shrink-0 flex-col border transition-colors ${
                   draggingColumnId === col.id
                     ? 'border-dashed border-[var(--color-line-strong)] bg-[var(--color-surface-weak)] opacity-50'
                     : isCardDropCol

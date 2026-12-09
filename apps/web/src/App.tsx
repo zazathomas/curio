@@ -13,17 +13,53 @@ import { GalleryPage } from './pages/GalleryPage';
 // The gallery is the landing route and stays in the entry chunk so its own loading
 // skeletons render synchronously on first paint; every other route is lazy and the
 // Suspense skeleton below covers the (brief) chunk fetch.
-const SignInPage = lazy(() => import('./pages/SignInPage').then((m) => ({ default: m.SignInPage })));
-const ArtifactPage = lazy(() => import('./pages/ArtifactPage').then((m) => ({ default: m.ArtifactPage })));
-const HistoryPage = lazy(() => import('./pages/HistoryPage').then((m) => ({ default: m.HistoryPage })));
-const SettingsPage = lazy(() => import('./pages/SettingsPage').then((m) => ({ default: m.SettingsPage })));
-const AdminPage = lazy(() => import('./pages/AdminPage').then((m) => ({ default: m.AdminPage })));
-const ConfirmActionPage = lazy(() =>
-  import('./pages/ConfirmActionPage').then((m) => ({ default: m.ConfirmActionPage })),
-);
+const loadSignInPage = () => import('./pages/SignInPage').then((m) => ({ default: m.SignInPage }));
+const loadArtifactPage = () => import('./pages/ArtifactPage').then((m) => ({ default: m.ArtifactPage }));
+const loadHistoryPage = () => import('./pages/HistoryPage').then((m) => ({ default: m.HistoryPage }));
+const loadSettingsPage = () => import('./pages/SettingsPage').then((m) => ({ default: m.SettingsPage }));
+const loadAdminPage = () => import('./pages/AdminPage').then((m) => ({ default: m.AdminPage }));
+const loadConfirmActionPage = () => import('./pages/ConfirmActionPage').then((m) => ({ default: m.ConfirmActionPage }));
+
+const SignInPage = lazy(loadSignInPage);
+const ArtifactPage = lazy(loadArtifactPage);
+const HistoryPage = lazy(loadHistoryPage);
+const SettingsPage = lazy(loadSettingsPage);
+const AdminPage = lazy(loadAdminPage);
+const ConfirmActionPage = lazy(loadConfirmActionPage);
 const ReviewInboxPage = lazy(() =>
   import('./pages/ReviewInboxPage').then((m) => ({ default: m.ReviewInboxPage })),
 );
+
+let artifactPreloaded = false;
+/** Warm the ArtifactPage chunk on hover/focus from gallery links so navigation feels instant. */
+export function preloadArtifactPage(): void {
+  if (artifactPreloaded) return;
+  artifactPreloaded = true;
+  void loadArtifactPage();
+}
+
+const ROUTE_PRELOADERS: readonly [RegExp, () => unknown][] = [
+  [/^\/a\/[^/]+\/history\/?$/, loadHistoryPage],
+  [/^\/a\/[^/]+/, preloadArtifactPage],
+  [/^\/settings(?:\/|$)/, loadSettingsPage],
+  [/^\/admin(?:\/|$)/, loadAdminPage],
+  [/^\/(?:inbox|confirmations)(?:\/|$)/, () => import('./pages/ReviewInboxPage')],
+  [/^\/confirm\//, loadConfirmActionPage],
+  [/^\/auth\//, loadSignInPage],
+];
+
+/** Kick off the matched lazy route chunk immediately alongside `api.me()` to eliminate waterfalling. */
+function preloadCurrentRouteChunk(): void {
+  if (typeof window === 'undefined') return;
+  const pathname = window.location.pathname;
+  for (const [pattern, preload] of ROUTE_PRELOADERS) {
+    if (pattern.test(pathname)) {
+      preload();
+      return;
+    }
+  }
+}
+preloadCurrentRouteChunk();
 
 function ArtifactRoute({ me }: { me: MeResponse | null }) {
   const { slug = '' } = useParams<{ slug: string }>();
@@ -74,14 +110,16 @@ export function App() {
   const navigate = useNavigate();
 
   const refresh = useCallback(async () => {
+    // UI-UX U2: branding is public metadata; fetch in parallel without blocking route render.
+    void api
+      .authConfig()
+      .then((authConfig) => {
+        if (authConfig?.branding) setBranding(authConfig.branding);
+      })
+      .catch(() => null);
     try {
-      // UI-UX U2: branding is public metadata fetched once with the session bootstrap.
-      const [session, authConfig] = await Promise.all([
-        api.me(),
-        api.authConfig().catch(() => null),
-      ]);
+      const session = await api.me();
       setMe(session);
-      if (authConfig?.branding) setBranding(authConfig.branding);
     } catch {
       setMe({ authenticated: false, auth_mode: 'magic_link' });
     } finally {

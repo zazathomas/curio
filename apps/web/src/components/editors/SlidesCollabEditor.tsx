@@ -1,5 +1,4 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { diffChars } from 'diff';
 import { slideAnchor, splitSlides, withSlideNotes } from '@curio/shared/slides';
 import { CurioCollabProvider, type CollabStatus } from '../../lib/collab';
 import { ANCHOR_EVENTS, deriveAnchor } from '../../lib/anchors';
@@ -47,12 +46,14 @@ export function SlidesCollabEditor({ slug, editable, user, onReadOnly, onAccessR
   useEffect(() => {
     provider.connect();
     const sync = (): void => setValue(text.toString());
+    const updateParticipants = (): void => setParticipants(provider.participantCount());
     sync();
+    updateParticipants();
     text.observe(sync);
-    const interval = window.setInterval(() => setParticipants(provider.participantCount()), 1000);
+    const unsubscribe = provider.onAwarenessChange(updateParticipants);
     return () => {
       text.unobserve(sync);
-      window.clearInterval(interval);
+      unsubscribe();
       provider.destroy();
     };
   }, [provider, text]);
@@ -94,24 +95,34 @@ export function SlidesCollabEditor({ slug, editable, user, onReadOnly, onAccessR
       const current = text.toString();
       if (current === next) return;
       setValue(next);
+      // Compute the minimal changed splice in O(N) via longest common prefix + suffix
+      // instead of Myers char-diffing the entire deck on every keystroke.
+      let prefix = 0;
+      const minLen = Math.min(current.length, next.length);
+      while (prefix < minLen && current.charCodeAt(prefix) === next.charCodeAt(prefix)) {
+        prefix += 1;
+      }
+      let currentEnd = current.length;
+      let nextEnd = next.length;
+      while (
+        currentEnd > prefix &&
+        nextEnd > prefix &&
+        current.charCodeAt(currentEnd - 1) === next.charCodeAt(nextEnd - 1)
+      ) {
+        currentEnd -= 1;
+        nextEnd -= 1;
+      }
+      const deleteCount = currentEnd - prefix;
+      const insertText = next.slice(prefix, nextEnd);
       provider.doc.transact(() => {
-        let cursor = 0;
-        for (const change of diffChars(current, next)) {
-          if (change.added) {
-            text.insert(cursor, change.value);
-            cursor += change.value.length;
-          } else if (change.removed) {
-            text.delete(cursor, change.value.length);
-          } else {
-            cursor += change.value.length;
-          }
-        }
+        if (deleteCount > 0) text.delete(prefix, deleteCount);
+        if (insertText.length > 0) text.insert(prefix, insertText);
       }, 'local');
     },
     [provider.doc, readOnly, text],
   );
 
-  const slides = splitSlides(value);
+  const slides = useMemo(() => splitSlides(value), [value]);
   const current = slides.find((slide) => slide.index === index) ?? slides[0];
 
   const goRef = useRef<(next: number) => void>(() => undefined);

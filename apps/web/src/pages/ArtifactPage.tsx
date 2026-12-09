@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { Link, useNavigate, useParams, useSearchParams } from 'react-router-dom';
 import * as Dialog from '@radix-ui/react-dialog';
@@ -35,6 +35,7 @@ import {
 import {
   api,
   ApiError,
+  prefetchRenderDoc,
   type AgentProgressPhase,
   type AgentRunLiveView,
   type ArtifactView,
@@ -59,23 +60,41 @@ import { BrowserChecks, useBrowserChecksView } from '../components/BrowserChecks
 import { checkStatusLabel } from '../lib/browserChecks';
 import { deriveAnchor, describeAnchor, jumpToAnchor } from '../lib/anchors';
 import { ViewerSwitch } from '../components/viewers';
-import { CommentRail } from '../components/CommentRail';
-import { ShareDialog } from '../components/ShareDialog';
 import { useArtifactHeader, useSideRail } from '../components/Layout';
 import { useCommands, type CommandAction } from '../components/CommandPalette';
 import { useToast } from '../components/ToastProvider';
 import { useAnnounce } from '../components/LiveAnnouncer';
-import { SplitPane } from '../components/SplitPane';
-import { InspectDrawer } from '../components/InspectDrawer';
-import { MaxVersionsDialog } from '../components/MaxVersionsDialog';
-import { SaveAsTemplateDialog } from '../components/SaveAsTemplateDialog';
-import { ProposalsDrawer } from '../components/ProposalsDrawer';
-import { ActivityDrawer } from '../components/ActivityDrawer';
 import { ErrorPage } from '../components/ErrorPage';
 import { CurioSelect, type CurioSelectOption } from '../components/CurioSelect';
 import { isTypingTarget } from '../lib/keyboard';
 import { continueInAgentPrompt, copyToClipboard } from '../lib/handoff';
 import { commentsReadable, mergeCommentThread, parseReviewTarget, resolveCommentTarget } from '../lib/reviewTargets';
+
+// Closed-by-default drawers, dialogs, and secondary panes stay out of ArtifactPage's initial chunk.
+const CommentRail = lazy(() =>
+  import('../components/CommentRail').then((m) => ({ default: m.CommentRail })),
+);
+const ShareDialog = lazy(() =>
+  import('../components/ShareDialog').then((m) => ({ default: m.ShareDialog })),
+);
+const SplitPane = lazy(() =>
+  import('../components/SplitPane').then((m) => ({ default: m.SplitPane })),
+);
+const InspectDrawer = lazy(() =>
+  import('../components/InspectDrawer').then((m) => ({ default: m.InspectDrawer })),
+);
+const MaxVersionsDialog = lazy(() =>
+  import('../components/MaxVersionsDialog').then((m) => ({ default: m.MaxVersionsDialog })),
+);
+const SaveAsTemplateDialog = lazy(() =>
+  import('../components/SaveAsTemplateDialog').then((m) => ({ default: m.SaveAsTemplateDialog })),
+);
+const ProposalsDrawer = lazy(() =>
+  import('../components/ProposalsDrawer').then((m) => ({ default: m.ProposalsDrawer })),
+);
+const ActivityDrawer = lazy(() =>
+  import('../components/ActivityDrawer').then((m) => ({ default: m.ActivityDrawer })),
+);
 
 export interface ArtifactPageProps {
   me: MeResponse | null;
@@ -464,15 +483,23 @@ export function ArtifactPage({ me }: ArtifactPageProps) {
       });
       if (activeSlugRef.current !== targetSlug) return;
       boardVersionRef.current = view.version?.version ?? 1;
+      // Start fetching the sandbox render-doc immediately before React mounts <ViewerSwitch>.
+      if (
+        view.version &&
+        (view.version.type === 'text/html' || view.version.type === 'application/vnd.curio.react')
+      ) {
+        prefetchRenderDoc(targetSlug, view.version.version);
+      }
       setArtifact(view);
       setVersion(view.version);
       setDraft(view.version?.content ?? '');
       if (seq === commentsRequestSeqRef.current) setComments(view.comments ?? []);
       setTagDraft((view.tags ?? []).join(', '));
-      const versionList = await loadVersionList(targetSlug, view);
-      if (activeSlugRef.current !== targetSlug) return;
-      setVersions(versionList);
+      // Fire secondary metadata requests in parallel instead of chaining them serially.
       void loadProposalCount();
+      const versionsPromise = loadVersionList(targetSlug, view).then((versionList) => {
+        if (activeSlugRef.current === targetSlug) setVersions(versionList);
+      });
       // Schedule details (connector, target, errors) are for people with a role on the artifact;
       // anonymous public-link viewers (role null) never fetch or render them (AC-8).
       if (view.role !== null) {
@@ -489,12 +516,18 @@ export function ArtifactPage({ me }: ArtifactPageProps) {
       } else {
         setRefreshSchedule(null);
       }
-      if (view.role && view.role !== null) {
-        const owned = await api.folders().catch(() => ({ folders: [] as FolderView[] }));
-        if (activeSlugRef.current === targetSlug) {
-          setFolders(owned.folders.filter((folder) => folder.role === 'owner'));
-        }
-      }
+      const foldersPromise =
+        view.role && view.role !== null
+          ? api
+              .folders()
+              .catch(() => ({ folders: [] as FolderView[] }))
+              .then((owned) => {
+                if (activeSlugRef.current === targetSlug) {
+                  setFolders(owned.folders.filter((folder) => folder.role === 'owner'));
+                }
+              })
+          : Promise.resolve();
+      await Promise.all([versionsPromise, foldersPromise]);
     } catch (err) {
       if (activeSlugRef.current !== targetSlug) return;
       if (err instanceof ApiError) setError({ status: err.status, message: err.message });
@@ -2285,60 +2318,62 @@ export function ArtifactPage({ me }: ArtifactPageProps) {
       {/* UI-UX U5: Raw source + live preview side-by-side with a resizable,
          keyboard-accessible split pane (stacked below md). */}
       {rawOpen ? (
-        <SplitPane
-          label="Source and preview"
-          left={
-            <RawSourceEditor
-              content={draft}
-              readOnly={!canEdit || (isCollab && editing)}
-              onChange={(next) => {
-                setDraft(next);
-                if (!isCollab) setEditing(true);
-              }}
-            />
-          }
-          right={
-            <div ref={viewerRef} data-artifact-canvas>
-              {checksPanel ?? (
-                <ViewerSwitch
-                  artifact={artifact}
-                  version={isCollab && !editing ? { ...version, content: draft } : version}
-                  url={`${window.location.origin}/a/${artifact.slug}`}
-                  maxDownloadBytes={MAX_DOWNLOAD_BYTES}
-                  editing={isBoard ? Boolean(canEdit && !isHistoricalVersion) : editing}
-                  draftContent={draft}
-                  comments={allComments}
-                  canComment={Boolean(canComment)}
-                  onCommentPosted={isBoard ? () => void refreshCommentsOnly(artifact.slug) : () => void load()}
-                  saveState={saveState}
-                  agentProgress={Object.values(agentProgress)}
-                  canReact={!artifact.public}
-                  canCancelAnyRun={canCancelAnyRun}
-                  currentUserEmail={me?.user?.email}
-                  showSandboxStatus={showDetailsBar}
-                  onSandboxSelection={handleSandboxSelection}
-                  onRegisterSnapshot={handleRegisterSnapshot}
-                  onEditContent={isBoard ? saveBoardInstant : (next) => setDraft(next)}
-                  collab={
-                    isCollab && editing && me?.authenticated
-                      ? {
-                          editable: Boolean(canEdit),
-                          user: collabUser,
-                          onAccessRevoked: () => setRevoked(true),
-                          onReadOnly: () => toast({ title: 'An owner downgraded your role; this session is read-only now.', tone: 'warning' }),
-                          onSelectionChange: handleSelectionChange,
-                          onCommentPosted: () => void load(),
-                          onSave: () => void saveNamedVersion(),
-                          saving: snapshotState === 'saving',
-                          onDone: exitEditMode,
-                        }
-                      : undefined
-                  }
-                />
-              )}
-            </div>
-          }
-        />
+        <Suspense fallback={null}>
+          <SplitPane
+            label="Source and preview"
+            left={
+              <RawSourceEditor
+                content={draft}
+                readOnly={!canEdit || (isCollab && editing)}
+                onChange={(next) => {
+                  setDraft(next);
+                  if (!isCollab) setEditing(true);
+                }}
+              />
+            }
+            right={
+              <div ref={viewerRef} data-artifact-canvas>
+                {checksPanel ?? (
+                  <ViewerSwitch
+                    artifact={artifact}
+                    version={isCollab && !editing ? { ...version, content: draft } : version}
+                    url={`${window.location.origin}/a/${artifact.slug}`}
+                    maxDownloadBytes={MAX_DOWNLOAD_BYTES}
+                    editing={isBoard ? Boolean(canEdit && !isHistoricalVersion) : editing}
+                    draftContent={draft}
+                    comments={allComments}
+                    canComment={Boolean(canComment)}
+                    onCommentPosted={isBoard ? () => void refreshCommentsOnly(artifact.slug) : () => void load()}
+                    saveState={saveState}
+                    agentProgress={Object.values(agentProgress)}
+                    canReact={!artifact.public}
+                    canCancelAnyRun={canCancelAnyRun}
+                    currentUserEmail={me?.user?.email}
+                    showSandboxStatus={showDetailsBar}
+                    onSandboxSelection={handleSandboxSelection}
+                    onRegisterSnapshot={handleRegisterSnapshot}
+                    onEditContent={isBoard ? saveBoardInstant : (next) => setDraft(next)}
+                    collab={
+                      isCollab && editing && me?.authenticated
+                        ? {
+                            editable: Boolean(canEdit),
+                            user: collabUser,
+                            onAccessRevoked: () => setRevoked(true),
+                            onReadOnly: () => toast({ title: 'An owner downgraded your role; this session is read-only now.', tone: 'warning' }),
+                            onSelectionChange: handleSelectionChange,
+                            onCommentPosted: () => void load(),
+                            onSave: () => void saveNamedVersion(),
+                            saving: snapshotState === 'saving',
+                            onDone: exitEditMode,
+                          }
+                        : undefined
+                    }
+                  />
+                )}
+              </div>
+            }
+          />
+        </Suspense>
       ) : (
         <div ref={viewerRef} data-artifact-canvas className="flex-1">
           {checksPanel ?? (
@@ -2384,24 +2419,26 @@ export function ArtifactPage({ me }: ArtifactPageProps) {
       {/* UI-UX U2: comments portal into the side rail (inline aside on lg+, drawer below) */}
       {commentsOpen && !artifact.public && sideRail?.target
         ? createPortal(
-            <CommentRail
-              slug={artifact.slug}
-              comments={allComments}
-              canComment={Boolean(canComment)}
-              canReact={!artifact.public}
-              canCancelAnyRun={canCancelAnyRun}
-              currentUserEmail={me?.user?.email}
-              isArtifactOwner={Boolean(artifact.owned)}
-              agentProgress={Object.values(agentProgress)}
-              focusCommentId={focusCommentId}
-              onChange={() => {
-                lastAnchorRef.current = null;
-                if (isBoard) void refreshCommentsOnly(artifact.slug);
-                else void load();
-              }}
-              getAnchor={() => currentAnchor(version.type)}
-              onJump={jump}
-            />,
+            <Suspense fallback={<div className="p-4 text-xs text-[var(--color-muted)]">Loading comments…</div>}>
+              <CommentRail
+                slug={artifact.slug}
+                comments={allComments}
+                canComment={Boolean(canComment)}
+                canReact={!artifact.public}
+                canCancelAnyRun={canCancelAnyRun}
+                currentUserEmail={me?.user?.email}
+                isArtifactOwner={Boolean(artifact.owned)}
+                agentProgress={Object.values(agentProgress)}
+                focusCommentId={focusCommentId}
+                onChange={() => {
+                  lastAnchorRef.current = null;
+                  if (isBoard) void refreshCommentsOnly(artifact.slug);
+                  else void load();
+                }}
+                getAnchor={() => currentAnchor(version.type)}
+                onJump={jump}
+              />
+            </Suspense>,
             sideRail.target,
           )
         : null}
@@ -2529,49 +2566,61 @@ export function ArtifactPage({ me }: ArtifactPageProps) {
         </Dialog.Portal>
       </Dialog.Root>
 
-      {shareOpen ? <ShareDialog slug={artifact.slug} onClose={() => setShareOpen(false)} /> : null}
+      {shareOpen ? (
+        <Suspense fallback={null}>
+          <ShareDialog slug={artifact.slug} onClose={() => setShareOpen(false)} />
+        </Suspense>
+      ) : null}
 
-      <MaxVersionsDialog
-        open={maxVersionsOpen}
-        onOpenChange={setMaxVersionsOpen}
-        slug={artifact.slug}
-        title={artifact.title}
-        currentVersionCount={versions.length || artifact.current_version}
-        maxVersions={artifact.max_versions ?? null}
-        effectiveMaxVersions={artifact.effective_max_versions ?? 5}
-        onUpdated={(result) => {
-          setArtifact((current) =>
-            current
-              ? {
-                  ...current,
-                  max_versions: result.max_versions,
-                  effective_max_versions: result.effective_max_versions,
-                }
-              : current,
-          );
-          void load();
-          toast({
-            title:
-              result.truncated_versions.length > 0
-                ? `Version limit set to ${result.effective_max_versions} (truncated ${result.truncated_versions.length} older version(s)).`
-                : `Version limit set to ${result.effective_max_versions}.`,
-            tone: 'success',
-          });
-        }}
-      />
+      {maxVersionsOpen ? (
+        <Suspense fallback={null}>
+          <MaxVersionsDialog
+            open={maxVersionsOpen}
+            onOpenChange={setMaxVersionsOpen}
+            slug={artifact.slug}
+            title={artifact.title}
+            currentVersionCount={versions.length || artifact.current_version}
+            maxVersions={artifact.max_versions ?? null}
+            effectiveMaxVersions={artifact.effective_max_versions ?? 5}
+            onUpdated={(result) => {
+              setArtifact((current) =>
+                current
+                  ? {
+                      ...current,
+                      max_versions: result.max_versions,
+                      effective_max_versions: result.effective_max_versions,
+                    }
+                  : current,
+              );
+              void load();
+              toast({
+                title:
+                  result.truncated_versions.length > 0
+                    ? `Version limit set to ${result.effective_max_versions} (truncated ${result.truncated_versions.length} older version(s)).`
+                    : `Version limit set to ${result.effective_max_versions}.`,
+                tone: 'success',
+              });
+            }}
+          />
+        </Suspense>
+      ) : null}
 
-      <SaveAsTemplateDialog
-        open={saveAsTemplateOpen}
-        onOpenChange={setSaveAsTemplateOpen}
-        slug={artifact.slug}
-        initialTitle={artifact.title}
-        onCreated={(result) => {
-          toast({
-            title: `Saved "${result.title}" as a template.`,
-            tone: 'success',
-          });
-        }}
-      />
+      {saveAsTemplateOpen ? (
+        <Suspense fallback={null}>
+          <SaveAsTemplateDialog
+            open={saveAsTemplateOpen}
+            onOpenChange={setSaveAsTemplateOpen}
+            slug={artifact.slug}
+            initialTitle={artifact.title}
+            onCreated={(result) => {
+              toast({
+                title: `Saved "${result.title}" as a template.`,
+                tone: 'success',
+              });
+            }}
+          />
+        </Suspense>
+      ) : null}
 
       {/* Unsaved-edit guard: leaving Edit mode with a draft that differs from the current version. */}
       <Dialog.Root open={unsavedDialogOpen} onOpenChange={setUnsavedDialogOpen}>
@@ -2685,42 +2734,54 @@ export function ArtifactPage({ me }: ArtifactPageProps) {
       </Dialog.Root>
 
       {/* M25: unified activity timeline. */}
-      <ActivityDrawer slug={artifact.slug} open={activityOpen} onOpenChange={setActivityOpen} />
+      {activityOpen ? (
+        <Suspense fallback={null}>
+          <ActivityDrawer slug={artifact.slug} open={activityOpen} onOpenChange={setActivityOpen} />
+        </Suspense>
+      ) : null}
 
       {/* M24: proposals review drawer. */}
-      <ProposalsDrawer
-        slug={artifact.slug}
-        open={proposalsOpen}
-        startInComposer={proposeIntent}
-        targetProposalId={proposalTargetId}
-        onOpenChange={(next) => {
-          setProposalsOpen(next);
-          if (!next) {
-            setProposeIntent(false);
-            // Closing the drawer consumes the link; a stale target must not pin the next open.
-            setProposalTargetId(null);
-          }
-        }}
-        onChanged={() => {
-          void load();
-        }}
-      />
+      {proposalsOpen ? (
+        <Suspense fallback={null}>
+          <ProposalsDrawer
+            slug={artifact.slug}
+            open={proposalsOpen}
+            startInComposer={proposeIntent}
+            targetProposalId={proposalTargetId}
+            onOpenChange={(next) => {
+              setProposalsOpen(next);
+              if (!next) {
+                setProposeIntent(false);
+                // Closing the drawer consumes the link; a stale target must not pin the next open.
+                setProposalTargetId(null);
+              }
+            }}
+            onChanged={() => {
+              void load();
+            }}
+          />
+        </Suspense>
+      ) : null}
 
       {/* UI-UX U5: the Inspect / trust drawer (i). */}
-      <InspectDrawer
-        open={inspectOpen}
-        onOpenChange={setInspectOpen}
-        artifact={artifact}
-        version={version}
-        folders={folders}
-        onMoveToFolder={(folderId) => void moveToFolder(folderId)}
-        onRefreshChanged={() => {
-          void api
-            .refreshSchedule(slug)
-            .then((result) => setRefreshSchedule((current) => reconcileRefreshSchedule(result.schedule, current)))
-            .catch(() => setRefreshSchedule(null));
-        }}
-      />
+      {inspectOpen ? (
+        <Suspense fallback={null}>
+          <InspectDrawer
+            open={inspectOpen}
+            onOpenChange={setInspectOpen}
+            artifact={artifact}
+            version={version}
+            folders={folders}
+            onMoveToFolder={(folderId) => void moveToFolder(folderId)}
+            onRefreshChanged={() => {
+              void api
+                .refreshSchedule(slug)
+                .then((result) => setRefreshSchedule((current) => reconcileRefreshSchedule(result.schedule, current)))
+                .catch(() => setRefreshSchedule(null));
+            }}
+          />
+        </Suspense>
+      ) : null}
 
       {/* UI-UX U5: floating exit pill docked bottom-right so it never covers the top-right outline or formatting rail. */}
       {focusMode ? (

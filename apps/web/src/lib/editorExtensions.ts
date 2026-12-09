@@ -2,8 +2,11 @@ import { Extension } from '@tiptap/react';
 import { Plugin, PluginKey } from '@tiptap/pm/state';
 import { Decoration, DecorationSet } from '@tiptap/pm/view';
 import type { Node as ProseMirrorNode } from '@tiptap/pm/model';
+import { slugifyHeading } from './headingAnchors';
+import { detectCallout } from './callouts';
 
-type HljsInstance = typeof import('highlight.js').default;
+type HljsInstance = typeof import('highlight.js/lib/common').default;
+type HighlightSpan = { from: number; to: number; className: string };
 
 let hljsCache: HljsInstance | null = null;
 let hljsPromise: Promise<HljsInstance> | null = null;
@@ -11,7 +14,7 @@ let hljsPromise: Promise<HljsInstance> | null = null;
 function ensureHljs(): Promise<HljsInstance> {
   if (hljsCache) return Promise.resolve(hljsCache);
   if (!hljsPromise) {
-    hljsPromise = import('highlight.js').then((mod) => {
+    hljsPromise = import('highlight.js/lib/common').then((mod) => {
       hljsCache = mod.default;
       return mod.default;
     });
@@ -20,14 +23,19 @@ function ensureHljs(): Promise<HljsInstance> {
 }
 
 const HIGHLIGHT_KEY = new PluginKey<DecorationSet>('curioCodeBlockHighlight');
+const HEADING_ANCHORS_KEY = new PluginKey<DecorationSet>('curioHeadingAnchors');
+const CALLOUT_DECORATIONS_KEY = new PluginKey<DecorationSet>('curioCalloutDecorations');
+
+const MAX_HIGHLIGHT_CACHE = 200;
+const highlightSpanCache = new Map<string, HighlightSpan[]>();
 
 /**
  * Parse highlight.js HTML output (`<span class="hljs-keyword">const</span>`) into
  * flat `{ from, to, className }` spans relative to the codeBlock's text start.
  */
-function parseHljsSpans(html: string): { from: number; to: number; className: string }[] {
+function parseHljsSpans(html: string): HighlightSpan[] {
   const doc = new DOMParser().parseFromString(html, 'text/html');
-  const spans: { from: number; to: number; className: string }[] = [];
+  const spans: HighlightSpan[] = [];
   let offset = 0;
 
   const walk = (node: Node, inheritedClass: string | null): void => {
@@ -52,6 +60,36 @@ function parseHljsSpans(html: string): { from: number; to: number; className: st
   return spans;
 }
 
+function getCachedHighlightSpans(hljs: HljsInstance, lang: string, text: string): HighlightSpan[] {
+  const cacheKey = `${lang}\0${text}`;
+  const cached = highlightSpanCache.get(cacheKey);
+  if (cached) return cached;
+  const result =
+    lang && hljs.getLanguage(lang)
+      ? hljs.highlight(text, { language: lang, ignoreIllegals: true })
+      : hljs.highlightAuto(text);
+  const spans = parseHljsSpans(result.value);
+  if (highlightSpanCache.size >= MAX_HIGHLIGHT_CACHE) {
+    const oldest = highlightSpanCache.keys().next().value;
+    if (oldest !== undefined) highlightSpanCache.delete(oldest);
+  }
+  highlightSpanCache.set(cacheKey, spans);
+  return spans;
+}
+
+function hasCodeBlock(doc: ProseMirrorNode): boolean {
+  let found = false;
+  doc.descendants((node) => {
+    if (found) return false;
+    if (node.type.name === 'codeBlock') {
+      found = true;
+      return false;
+    }
+    return undefined;
+  });
+  return found;
+}
+
 function buildHighlightDecorations(doc: ProseMirrorNode): DecorationSet {
   const hljs = hljsCache;
   if (!hljs) return DecorationSet.empty;
@@ -62,12 +100,8 @@ function buildHighlightDecorations(doc: ProseMirrorNode): DecorationSet {
     if (!text) return;
     const lang = typeof node.attrs.language === 'string' ? node.attrs.language.trim() : '';
     try {
-      const result =
-        lang && hljs.getLanguage(lang)
-          ? hljs.highlight(text, { language: lang, ignoreIllegals: true })
-          : hljs.highlightAuto(text);
       const base = pos + 1;
-      for (const span of parseHljsSpans(result.value)) {
+      for (const span of getCachedHighlightSpans(hljs, lang, text)) {
         if (span.from < span.to && base + span.to <= pos + 1 + text.length) {
           decorations.push(Decoration.inline(base + span.from, base + span.to, { class: span.className }));
         }
@@ -79,8 +113,84 @@ function buildHighlightDecorations(doc: ProseMirrorNode): DecorationSet {
   return DecorationSet.create(doc, decorations);
 }
 
+function headingDecorations(doc: ProseMirrorNode): DecorationSet {
+  const seen = new Map<string, number>();
+  const decorations: Decoration[] = [];
+  doc.descendants((node, pos) => {
+    if (node.type.name !== 'heading') return;
+    const base = slugifyHeading(node.textContent) || 'section';
+    const count = seen.get(base) ?? 0;
+    seen.set(base, count + 1);
+    const id = count === 0 ? base : `${base}-${count + 1}`;
+    decorations.push(Decoration.node(pos, pos + node.nodeSize, { id }));
+  });
+  return DecorationSet.create(doc, decorations);
+}
+
+/**
+ * TipTap extension that gives collaborative Markdown headings the same ids as the static
+ * viewer, without writing attributes into the shared document. Cached in PluginState so
+ * cursor moves and remote awareness updates never re-walk the document.
+ */
+export const HeadingAnchors = Extension.create({
+  name: 'curioHeadingAnchors',
+  addProseMirrorPlugins() {
+    return [
+      new Plugin({
+        key: HEADING_ANCHORS_KEY,
+        state: {
+          init: (_, state) => headingDecorations(state.doc),
+          apply(tr, old, _oldState, newState) {
+            return tr.docChanged ? headingDecorations(newState.doc) : old;
+          },
+        },
+        props: {
+          decorations: (state) => HEADING_ANCHORS_KEY.getState(state),
+        },
+      }),
+    ];
+  },
+});
+
+function calloutDecorations(doc: ProseMirrorNode): DecorationSet {
+  const decorations: Decoration[] = [];
+  doc.descendants((node, pos) => {
+    if (node.type.name !== 'blockquote') return;
+    const first = node.firstChild;
+    const kind = detectCallout(first ? first.textContent : '');
+    if (!kind) return;
+    decorations.push(Decoration.node(pos, pos + node.nodeSize, { 'data-callout': kind }));
+  });
+  return DecorationSet.create(doc, decorations);
+}
+
+/**
+ * Adds `data-callout="<kind>"` to alert blockquotes so CSS can style them. Decoration-only:
+ * the Markdown source keeps its `> [!NOTE]` line. Cached in PluginState across selection moves.
+ */
+export const CalloutDecorations = Extension.create({
+  name: 'curioCalloutDecorations',
+  addProseMirrorPlugins() {
+    return [
+      new Plugin({
+        key: CALLOUT_DECORATIONS_KEY,
+        state: {
+          init: (_, state) => calloutDecorations(state.doc),
+          apply(tr, old, _oldState, newState) {
+            return tr.docChanged ? calloutDecorations(newState.doc) : old;
+          },
+        },
+        props: {
+          decorations: (state) => CALLOUT_DECORATIONS_KEY.getState(state),
+        },
+      }),
+    ];
+  },
+});
+
 /**
  * Live syntax highlighting for TipTap `codeBlock` nodes using the bundled `highlight.js`.
+ * Loads `highlight.js/lib/common` on demand only once a `codeBlock` exists in the document.
  */
 export const CodeBlockHighlight = Extension.create({
   name: 'curioCodeBlockHighlight',
@@ -99,14 +209,21 @@ export const CodeBlockHighlight = Extension.create({
         },
         view(editorView) {
           let destroyed = false;
-          if (!hljsCache) {
+          let loadStarted = false;
+          const maybeLoad = (doc: ProseMirrorNode): void => {
+            if (hljsCache || loadStarted || !hasCodeBlock(doc)) return;
+            loadStarted = true;
             void ensureHljs().then(() => {
               if (!destroyed) {
                 editorView.dispatch(editorView.state.tr.setMeta(HIGHLIGHT_KEY, true));
               }
             });
-          }
+          };
+          maybeLoad(editorView.state.doc);
           return {
+            update(view) {
+              if (!hljsCache && !loadStarted) maybeLoad(view.state.doc);
+            },
             destroy() {
               destroyed = true;
             },

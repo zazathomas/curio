@@ -564,6 +564,31 @@ export interface AuditVerifyResponse {
   actual_prev_hash?: string | null;
 }
 
+const RENDER_DOC_PREFETCH_TTL_MS = 5_000;
+const prefetchedRenderDocs = new Map<string, { promise: Promise<RenderDoc>; expiresAt: number }>();
+
+function renderDocCacheKey(slug: string, version?: number): string {
+  return `${slug}@${version ?? 'latest'}`;
+}
+
+/**
+ * Start fetching an artifact's render document before `<SandboxFrame>` mounts so the
+ * iframe doesn't wait an extra React commit cycle after `getArtifact` resolves.
+ */
+export function prefetchRenderDoc(slug: string, version?: number): void {
+  const key = renderDocCacheKey(slug, version);
+  const now = Date.now();
+  const existing = prefetchedRenderDocs.get(key);
+  if (existing && existing.expiresAt > now) return;
+  const suffix = version ? `?version=${version}` : '';
+  const promise = request<RenderDoc>(`/api/v1/artifacts/${encodeURIComponent(slug)}/render-doc${suffix}`);
+  prefetchedRenderDocs.set(key, { promise, expiresAt: now + RENDER_DOC_PREFETCH_TTL_MS });
+  void promise.catch(() => {
+    const current = prefetchedRenderDocs.get(key);
+    if (current?.promise === promise) prefetchedRenderDocs.delete(key);
+  });
+}
+
 export const api = {
   me: (): Promise<MeResponse> => request('/api/v1/me'),
   authConfig: (): Promise<{
@@ -757,6 +782,13 @@ export const api = {
     return request(`/api/v1/artifacts/${encodeURIComponent(slug)}${suffix}`);
   },
   renderDoc: (slug: string, version?: number): Promise<RenderDoc> => {
+    const key = renderDocCacheKey(slug, version);
+    const cached = prefetchedRenderDocs.get(key);
+    if (cached && cached.expiresAt > Date.now()) {
+      prefetchedRenderDocs.delete(key);
+      return cached.promise;
+    }
+    prefetchedRenderDocs.delete(key);
     const suffix = version ? `?version=${version}` : '';
     return request(`/api/v1/artifacts/${encodeURIComponent(slug)}/render-doc${suffix}`);
   },

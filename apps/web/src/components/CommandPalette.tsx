@@ -105,17 +105,63 @@ const THEME_PREFERENCES: { value: ThemePreference; label: string }[] = [
   { value: 'high-contrast', label: 'Switch to High contrast theme' },
 ];
 
+interface CommandStore {
+  get: () => CommandAction[];
+  set: (actions: CommandAction[]) => void;
+  subscribe: (listener: () => void) => () => void;
+}
+
+function createCommandStore(): CommandStore {
+  let current: CommandAction[] = [];
+  const listeners = new Set<() => void>();
+  return {
+    get: () => current,
+    set: (actions) => {
+      current = actions;
+      for (const listener of listeners) listener();
+    },
+    subscribe: (listener) => {
+      listeners.add(listener);
+      return () => {
+        listeners.delete(listener);
+      };
+    },
+  };
+}
+
 export function CommandPaletteProvider({ children }: { children: ReactNode }) {
+  const storeRef = useRef<CommandStore | null>(null);
+  if (!storeRef.current) storeRef.current = createCommandStore();
+  const store = storeRef.current;
+
+  // Keep the context value permanently stable so registering page commands or typing in
+  // the palette never re-renders the wrapped application tree.
+  const setCommands = useCallback<SetCommands>((actions) => store.set(actions), [store]);
+
+  return (
+    <CommandListContext.Provider value={setCommands}>
+      {children}
+      <CommandPaletteDialog store={store} />
+    </CommandListContext.Provider>
+  );
+}
+
+function CommandPaletteDialog({ store }: { store: CommandStore }) {
   const navigate = useNavigate();
   const { setPreference } = useTheme();
   const [open, setOpen] = useState(false);
-  const [commands, setCommands] = useState<CommandAction[]>([]);
+  const [commands, setCommands] = useState<CommandAction[]>(() => store.get());
   const [query, setQuery] = useState('');
   const [artifacts, setArtifacts] = useState<ArtifactSummary[]>([]);
   const [searching, setSearching] = useState(false);
   const [recents, setRecents] = useState<RecentArtifact[]>(() => readRecents());
   const [activeIndex, setActiveIndex] = useState(0);
   const listRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    setCommands(store.get());
+    return store.subscribe(() => setCommands(store.get()));
+  }, [store]);
 
   const openArtifact = useCallback(
     (slug: string, title: string) => {
@@ -284,9 +330,7 @@ export function CommandPaletteProvider({ children }: { children: ReactNode }) {
   let lastGroup = '';
 
   return (
-    <CommandListContext.Provider value={setCommands}>
-      {children}
-      <Dialog.Root open={open} onOpenChange={setOpen}>
+    <Dialog.Root open={open} onOpenChange={setOpen}>
         <Dialog.Portal>
           <Dialog.Overlay className="curio-overlay-in fixed inset-0 z-50 bg-black/40" />
           <Dialog.Content
@@ -374,6 +418,5 @@ export function CommandPaletteProvider({ children }: { children: ReactNode }) {
           </Dialog.Content>
         </Dialog.Portal>
       </Dialog.Root>
-    </CommandListContext.Provider>
   );
 }

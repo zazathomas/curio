@@ -3,10 +3,10 @@ import {
   useCallback,
   useContext,
   useEffect,
-  useMemo,
   useRef,
   useState,
   type ReactNode,
+  type RefObject,
 } from 'react';
 
 export type ToastTone = 'info' | 'success' | 'warning' | 'danger';
@@ -59,40 +59,55 @@ const TONE_ICON: Record<ToastTone, string> = {
 const DEFAULT_DURATION_MS = 6000;
 
 export function ToastProvider({ children }: { children: ReactNode }) {
+  const pushRef = useRef<PushToast | null>(null);
+
+  const push = useCallback<PushToast>((options) => {
+    pushRef.current?.(options);
+  }, []);
+
+  return (
+    <ToastContext.Provider value={push}>
+      {children}
+      <ToastViewport pushRef={pushRef} />
+    </ToastContext.Provider>
+  );
+}
+
+function ToastViewport({ pushRef }: { pushRef: RefObject<PushToast | null> }) {
   const [toasts, setToasts] = useState<ToastItem[]>([]);
   const nextId = useRef(1);
 
-  const push = useCallback<PushToast>((options) => {
-    const item: ToastItem = {
-      id: nextId.current++,
-      title: options.title,
-      description: options.description,
-      tone: options.tone ?? 'info',
-      action: options.action,
-      durationMs: options.durationMs ?? DEFAULT_DURATION_MS,
+  useEffect(() => {
+    pushRef.current = (options: ToastOptions) => {
+      const item: ToastItem = {
+        id: nextId.current++,
+        title: options.title,
+        description: options.description,
+        tone: options.tone ?? 'info',
+        action: options.action,
+        durationMs: options.durationMs ?? DEFAULT_DURATION_MS,
+      };
+      setToasts((current) => [...current, item]);
     };
-    setToasts((current) => [...current, item]);
-  }, []);
+    return () => {
+      pushRef.current = null;
+    };
+  }, [pushRef]);
 
   const dismiss = useCallback((id: number) => {
     setToasts((current) => current.filter((toast) => toast.id !== id));
   }, []);
 
-  const value = useMemo(() => push, [push]);
-
   return (
-    <ToastContext.Provider value={value}>
-      {children}
-      <div
-        role="region"
-        aria-label="Notifications"
-        className="pointer-events-none fixed inset-x-0 bottom-0 z-50 flex flex-col items-center gap-2 px-3 pb-[calc(env(safe-area-inset-bottom,0px)+0.75rem)] sm:items-end sm:px-4"
-      >
-        {toasts.map((toast) => (
-          <ToastRow key={toast.id} toast={toast} onDismiss={dismiss} />
-        ))}
-      </div>
-    </ToastContext.Provider>
+    <div
+      role="region"
+      aria-label="Notifications"
+      className="pointer-events-none fixed inset-x-0 bottom-0 z-50 flex flex-col items-center gap-2 px-3 pb-[calc(env(safe-area-inset-bottom,0px)+0.75rem)] sm:items-end sm:px-4"
+    >
+      {toasts.map((toast) => (
+        <ToastRow key={toast.id} toast={toast} onDismiss={dismiss} />
+      ))}
+    </div>
   );
 }
 

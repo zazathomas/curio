@@ -9,10 +9,6 @@
  */
 
 import { useEffect, useRef, useState } from 'react';
-import { Extension } from '@tiptap/react';
-import { Plugin, PluginKey } from '@tiptap/pm/state';
-import { Decoration, DecorationSet } from '@tiptap/pm/view';
-import type { Node as ProseMirrorNode } from '@tiptap/pm/model';
 
 /** Lowercase, punctuation dropped, whitespace collapsed to single dashes. */
 export function slugifyHeading(text: string): string {
@@ -35,38 +31,6 @@ export function assignHeadingIds(container: HTMLElement): void {
     heading.id = count === 0 ? base : `${base}-${count + 1}`;
   }
 }
-
-function headingDecorations(doc: ProseMirrorNode): DecorationSet {
-  const seen = new Map<string, number>();
-  const decorations: Decoration[] = [];
-  doc.descendants((node, pos) => {
-    if (node.type.name !== 'heading') return;
-    const base = slugifyHeading(node.textContent) || 'section';
-    const count = seen.get(base) ?? 0;
-    seen.set(base, count + 1);
-    const id = count === 0 ? base : `${base}-${count + 1}`;
-    decorations.push(Decoration.node(pos, pos + node.nodeSize, { id }));
-  });
-  return DecorationSet.create(doc, decorations);
-}
-
-/**
- * TipTap extension that gives collaborative Markdown headings the same ids as the static
- * viewer, without writing attributes into the shared document.
- */
-export const HeadingAnchors = Extension.create({
-  name: 'curioHeadingAnchors',
-  addProseMirrorPlugins() {
-    return [
-      new Plugin({
-        key: new PluginKey('curioHeadingAnchors'),
-        props: {
-          decorations: (state) => headingDecorations(state.doc),
-        },
-      }),
-    ];
-  },
-});
 
 function safeDecode(value: string): string {
   try {

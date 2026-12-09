@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState, type ComponentType } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type ComponentType } from 'react';
 import type * as Y from 'yjs';
 import type { ExcalidrawImperativeAPI, ExcalidrawProps } from '@excalidraw/excalidraw/types';
 import type { OrderedExcalidrawElement } from '@excalidraw/excalidraw/element/types';
@@ -12,6 +12,17 @@ import { PresenceBadge, type CollabEditorProps } from './MarkdownCollabEditor';
 interface SceneElement extends Record<string, unknown> {
   id: string;
   isDeleted?: boolean;
+  version?: number;
+  versionNonce?: number;
+}
+
+const EXCALIDRAW_UI_OPTIONS: ExcalidrawProps['UIOptions'] = {
+  canvasActions: { loadScene: false },
+};
+
+function elementVersionKey(element: { version?: unknown; versionNonce?: unknown }): string | null {
+  if (typeof element.version !== 'number') return null;
+  return `${element.version}:${typeof element.versionNonce === 'number' ? element.versionNonce : 0}`;
 }
 
 declare global {
@@ -45,6 +56,9 @@ export function ExcalidrawCollabEditor({
   const applyingRemote = useRef(false);
   const sceneReadyRef = useRef(false);
   const resetTimerRef = useRef<number | null>(null);
+  // Tracks the last synced `version:versionNonce` per element id so Excalidraw's 60Hz
+  // pointer-move `onChange` skips `JSON.stringify` on unchanged shapes.
+  const syncedVersionRef = useRef<Map<string, string>>(new Map());
 
   // Stable provider: callbacks live in a ref so the Y.Doc and socket are not recreated.
   const callbacks = useRef({ onReadOnly, onAccessRevoked });
@@ -68,9 +82,11 @@ export function ExcalidrawCollabEditor({
 
   useEffect(() => {
     provider.connect();
-    const interval = window.setInterval(() => setParticipants(provider.participantCount()), 1000);
+    const updateParticipants = (): void => setParticipants(provider.participantCount());
+    updateParticipants();
+    const unsubscribe = provider.onAwarenessChange(updateParticipants);
     return () => {
-      window.clearInterval(interval);
+      unsubscribe();
       provider.destroy();
     };
   }, [provider]);
@@ -96,25 +112,56 @@ export function ExcalidrawCollabEditor({
     };
   }, []);
 
-  const readScene = (): SceneElement[] => {
+  const readScene = useCallback((): SceneElement[] => {
     const elements: SceneElement[] = [];
-    elementsMap.forEach((value) => {
+    const versions = new Map<string, string>();
+    elementsMap.forEach((value, key) => {
       try {
         // SAFETY: values are written from Excalidraw's own element objects (see onChange).
-        elements.push(JSON.parse(value) as SceneElement);
+        const parsed = JSON.parse(value) as SceneElement;
+        const vKey = elementVersionKey(parsed);
+        if (vKey !== null) versions.set(key, vKey);
+        if (parsed.isDeleted !== true) elements.push(parsed);
       } catch {
         /* skip malformed element */
       }
     });
-    return elements.filter((element) => element.isDeleted !== true);
-  };
+    syncedVersionRef.current = versions;
+    return elements;
+  }, [elementsMap]);
 
   useEffect(() => {
-    const publishCount = (): void => setElementCount([...elementsMap.values()].length);
+    const publishCount = (): void => setElementCount(elementsMap.size);
     publishCount();
     elementsMap.observe(publishCount);
     return () => elementsMap.unobserve(publishCount);
   }, [elementsMap]);
+
+  const initialData = useMemo(
+    () => ({
+      // SAFETY: the serialized scene values are Excalidraw elements (written by onChange).
+      elements: readScene() as unknown as OrderedExcalidrawElement[],
+      scrollToContent: true,
+    }),
+    // Only seed initialData when the collab room / Excalidraw bundle first mounts.
+    [readScene],
+  );
+
+  const handleExcalidrawApi = useCallback(
+    (api: ExcalidrawImperativeAPI) => {
+      apiRef.current = api;
+      applyingRemote.current = true;
+      if (resetTimerRef.current !== null) window.clearTimeout(resetTimerRef.current);
+      // SAFETY: the serialized scene values are Excalidraw elements (written by onChange).
+      api.updateScene({ elements: readScene() as unknown as OrderedExcalidrawElement[] });
+      resetTimerRef.current = window.setTimeout(() => {
+        resetTimerRef.current = null;
+        applyingRemote.current = false;
+        sceneReadyRef.current = true;
+      }, 0);
+    },
+    [readScene],
+  );
 
   useEffect(() => {
     sceneReadyRef.current = false;
@@ -141,7 +188,7 @@ export function ExcalidrawCollabEditor({
         resetTimerRef.current = null;
       }
     };
-  }, [elementsMap, Excalidraw]);
+  }, [elementsMap, Excalidraw, readScene]);
 
   // M26 follow mode: publish the board viewport, replay a followed peer's pan/zoom.
   const follow = useFollowPresenter(provider, {
@@ -197,15 +244,35 @@ export function ExcalidrawCollabEditor({
       onSelectionChange?.(selected);
     }
     if (!sceneReadyRef.current || applyingRemote.current || readOnly) return;
-    provider.doc.transact(() => {
-      const seen = new Set<string>();
-      for (const element of elements) {
-        seen.add(element.id);
-        const json = JSON.stringify(element);
-        if (elementsMap.get(element.id) !== json) elementsMap.set(element.id, json);
+    const versionCache = syncedVersionRef.current;
+    const changed: { id: string; json: string; versionKey: string | null }[] = [];
+    const seen = new Set<string>();
+    for (const element of elements) {
+      seen.add(element.id);
+      const vKey = elementVersionKey(element);
+      if (vKey !== null && versionCache.get(element.id) === vKey && elementsMap.has(element.id)) {
+        continue;
       }
-      for (const key of [...elementsMap.keys()]) {
-        if (!seen.has(key)) elementsMap.delete(key);
+      const json = JSON.stringify(element);
+      if (elementsMap.get(element.id) !== json) {
+        changed.push({ id: element.id, json, versionKey: vKey });
+      } else if (vKey !== null) {
+        versionCache.set(element.id, vKey);
+      }
+    }
+    const removed: string[] = [];
+    elementsMap.forEach((_val, key) => {
+      if (!seen.has(key)) removed.push(key);
+    });
+    if (changed.length === 0 && removed.length === 0) return;
+    provider.doc.transact(() => {
+      for (const entry of changed) {
+        elementsMap.set(entry.id, entry.json);
+        if (entry.versionKey !== null) versionCache.set(entry.id, entry.versionKey);
+      }
+      for (const key of removed) {
+        elementsMap.delete(key);
+        versionCache.delete(key);
       }
     }, 'local');
   };
@@ -235,26 +302,11 @@ export function ExcalidrawCollabEditor({
       <div className="h-[70vh] min-h-[420px] w-full" data-testid="excalidraw-host">
         {Excalidraw ? (
           <Excalidraw
-            initialData={{
-              // SAFETY: the serialized scene values are Excalidraw elements (written by onChange).
-              elements: readScene() as unknown as OrderedExcalidrawElement[],
-              scrollToContent: true,
-            }}
-            excalidrawAPI={(api) => {
-              apiRef.current = api;
-              applyingRemote.current = true;
-              if (resetTimerRef.current !== null) window.clearTimeout(resetTimerRef.current);
-              // SAFETY: the serialized scene values are Excalidraw elements (written by onChange).
-              api.updateScene({ elements: readScene() as unknown as OrderedExcalidrawElement[] });
-              resetTimerRef.current = window.setTimeout(() => {
-                resetTimerRef.current = null;
-                applyingRemote.current = false;
-                sceneReadyRef.current = true;
-              }, 0);
-            }}
+            initialData={initialData}
+            excalidrawAPI={handleExcalidrawApi}
             onChange={(elements, appState) => onChange(elements, appState.selectedElementIds)}
             viewModeEnabled={readOnly}
-            UIOptions={{ canvasActions: { loadScene: false } }}
+            UIOptions={EXCALIDRAW_UI_OPTIONS}
           />
         ) : (
           <div className="p-6 text-sm text-[var(--color-muted)]">Loading whiteboard…</div>

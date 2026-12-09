@@ -1,4 +1,7 @@
 {
+  "implementer": {
+    "systemPrompt": "In Curio task worktrees, apps/server/vendor is already linked and e2e/server.ts builds @curio/web automatically: run browser specs directly with `pnpm exec playwright test <spec>` instead of `pnpm test:e2e:built` or full `pnpm build` unless compiled dist/ output is specifically under test."
+  },
   "worktree": {
     "autoDetect": false,
     "symlinkPaths": [

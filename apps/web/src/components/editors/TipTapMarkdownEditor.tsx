@@ -4,7 +4,7 @@ import StarterKit from '@tiptap/starter-kit';
 import Image from '@tiptap/extension-image';
 import { Markdown } from '@tiptap/markdown';
 import { api, ApiError, type CommentAnchorView } from '../../lib/api';
-import { CalloutDecorations } from '../../lib/callouts';
+import { CalloutDecorations } from '../../lib/editorExtensions';
 import { deriveAnchor } from '../../lib/anchors';
 import { SlashCommandMenu, useSlashCommands } from './SlashCommandMenu';
 import { SelectionToolbar } from './SelectionToolbar';

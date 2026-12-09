@@ -36,26 +36,37 @@ export function SelectionToolbar({ slug, editor, getAnchor, onPosted }: Selectio
 
   useEffect(() => {
     if (!editor) return;
-    const update = (): void => {
+    let rafId: number | null = null;
+    const measure = (): void => {
+      rafId = null;
       const selection = window.getSelection();
       if (!selection || selection.isCollapsed || selection.rangeCount === 0) {
-        if (mode === 'idle') setPosition(null);
+        if (mode === 'idle') setPosition((prev) => (prev === null ? prev : null));
         return;
       }
       const anchorNode = selection.anchorNode;
       if (!anchorNode || !editor.view.dom.contains(anchorNode)) {
-        setPosition(null);
+        setPosition((prev) => (prev === null ? prev : null));
         return;
       }
       const rect = selection.getRangeAt(0).getBoundingClientRect();
       if (rect.width === 0 && rect.height === 0) {
-        setPosition(null);
+        setPosition((prev) => (prev === null ? prev : null));
         return;
       }
-      setPosition({ left: Math.max(8, rect.left + rect.width / 2), top: Math.max(8, rect.top - 44) });
+      const nextLeft = Math.round(Math.max(8, rect.left + rect.width / 2));
+      const nextTop = Math.round(Math.max(8, rect.top - 44));
+      setPosition((prev) => (prev && prev.left === nextLeft && prev.top === nextTop ? prev : { left: nextLeft, top: nextTop }));
+    };
+    const update = (): void => {
+      if (rafId !== null) return;
+      rafId = window.requestAnimationFrame(measure);
     };
     document.addEventListener('selectionchange', update);
-    return () => document.removeEventListener('selectionchange', update);
+    return () => {
+      document.removeEventListener('selectionchange', update);
+      if (rafId !== null) window.cancelAnimationFrame(rafId);
+    };
   }, [editor, mode]);
 
   const close = (): void => {

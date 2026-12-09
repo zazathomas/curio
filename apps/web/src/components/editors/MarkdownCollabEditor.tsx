@@ -7,10 +7,14 @@ import Collaboration from '@tiptap/extension-collaboration';
 import CollaborationCaret from '@tiptap/extension-collaboration-caret';
 import { CurioCollabProvider, type CollabStatus } from '../../lib/collab';
 import { api, ApiError, type CommentAnchorView } from '../../lib/api';
-import { AnchorNotice, HeadingAnchors, useAnchorJump } from '../../lib/headingAnchors';
+import { AnchorNotice, useAnchorJump } from '../../lib/headingAnchors';
 import { deriveAnchor } from '../../lib/anchors';
-import { CalloutDecorations } from '../../lib/callouts';
-import { ChecklistContinuation, CodeBlockHighlight } from '../../lib/editorExtensions';
+import {
+  CalloutDecorations,
+  ChecklistContinuation,
+  CodeBlockHighlight,
+  HeadingAnchors,
+} from '../../lib/editorExtensions';
 import { applyScrollRatio, readMarkdownView, useFollowPresenter } from '../../lib/follow';
 import { CollaboratorChips, FollowBanner } from '../PresenceChips';
 import { DocumentOutline } from '../DocumentOutline';
@@ -109,9 +113,11 @@ export function MarkdownCollabEditor({
 
   useEffect(() => {
     provider.connect();
-    const interval = window.setInterval(() => setParticipants(provider.participantCount()), 1000);
+    const updateParticipants = (): void => setParticipants(provider.participantCount());
+    updateParticipants();
+    const unsubscribe = provider.onAwarenessChange(updateParticipants);
     return () => {
-      window.clearInterval(interval);
+      unsubscribe();
       provider.destroy();
     };
   }, [provider]);

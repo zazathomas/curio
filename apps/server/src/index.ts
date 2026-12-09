@@ -802,7 +802,14 @@ export async function createApp(options: CreateAppOptions): Promise<CurioApp> {
         if (path.endsWith('.woff2')) c.header('Content-Type', 'font/woff2');
         else if (path.endsWith('.woff')) c.header('Content-Type', 'font/woff');
         else if (path.endsWith('.ttf')) c.header('Content-Type', 'font/ttf');
-        if (path.endsWith('.js') || path.endsWith('.css')) {
+        if (
+          path.endsWith('.js') ||
+          path.endsWith('.css') ||
+          path.endsWith('.woff2') ||
+          path.endsWith('.woff') ||
+          path.endsWith('.ttf') ||
+          path.endsWith('.svg')
+        ) {
           c.header('Cache-Control', 'public, max-age=31536000, immutable');
         }
         c.header('Cross-Origin-Resource-Policy', 'cross-origin');
@@ -820,7 +827,20 @@ export async function createApp(options: CreateAppOptions): Promise<CurioApp> {
 
   // Web application (WEB-1..WEB-8): static assets + SPA deep-link fallback.
   // Only our own bundle is ever served as text/html from BASE_URL.
-  app.use('/*', serveStatic({ root: webDist }));
+  app.use(
+    '/*',
+    serveStatic({
+      root: webDist,
+      onFound: (filePath, c) => {
+        // Content-hashed Vite chunks under `/assets/*` are immutable for 1 year.
+        if (c.req.path.startsWith('/assets/')) {
+          c.header('Cache-Control', 'public, max-age=31536000, immutable');
+        } else if (filePath.endsWith('.svg') || filePath.endsWith('.webmanifest') || filePath.endsWith('.js')) {
+          c.header('Cache-Control', 'public, max-age=3600');
+        }
+      },
+    }),
+  );
   app.get('*', async (c) => {
     if (!servesSpaShell(c.req.path)) {
       return c.json({ error: 'not_found' }, 404);

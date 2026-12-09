@@ -7,11 +7,6 @@
  * shared Yjs document.
  */
 
-import { Extension } from '@tiptap/react';
-import { Plugin, PluginKey } from '@tiptap/pm/state';
-import { Decoration, DecorationSet } from '@tiptap/pm/view';
-import type { Node as ProseMirrorNode } from '@tiptap/pm/model';
-
 export type CalloutKind = 'note' | 'tip' | 'warning' | 'important' | 'caution';
 
 const CALLOUT_ALIASES: Record<string, CalloutKind> = {
@@ -54,38 +49,3 @@ export function calloutClass(kind: CalloutKind): string {
   }
   return 'border-l-2 border-l-[var(--color-info)] bg-[var(--color-info-soft)]';
 }
-
-/** First text of a blockquote node (enough to detect the alert marker). */
-function firstLine(node: ProseMirrorNode): string {
-  const first = node.firstChild;
-  return first ? first.textContent : '';
-}
-
-function calloutDecorations(doc: ProseMirrorNode): DecorationSet {
-  const decorations: Decoration[] = [];
-  doc.descendants((node, pos) => {
-    if (node.type.name !== 'blockquote') return;
-    const kind = detectCallout(firstLine(node));
-    if (!kind) return;
-    decorations.push(Decoration.node(pos, pos + node.nodeSize, { 'data-callout': kind }));
-  });
-  return DecorationSet.create(doc, decorations);
-}
-
-/**
- * Adds `data-callout="<kind>"` to alert blockquotes so CSS can style them. Decoration-only:
- * the Markdown source keeps its `> [!NOTE]` line.
- */
-export const CalloutDecorations = Extension.create({
-  name: 'curioCalloutDecorations',
-  addProseMirrorPlugins() {
-    return [
-      new Plugin({
-        key: new PluginKey('curioCalloutDecorations'),
-        props: {
-          decorations: (state) => calloutDecorations(state.doc),
-        },
-      }),
-    ];
-  },
-});

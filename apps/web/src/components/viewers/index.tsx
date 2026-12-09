@@ -6,7 +6,6 @@ import { ANCHOR_EVENTS } from '../../lib/anchors';
 import { renderSanitizedInto, sanitizedSvgNode } from '../../lib/safeDom';
 import { SandboxFrame } from '../SandboxFrame';
 import type { SandboxSnapshot } from '../../lib/bridge';
-import { CsvGridEditor } from '../editors/CsvGridEditor';
 import { DocumentOutline } from '../DocumentOutline';
 import { parseCsv } from '../../lib/csv';
 import { AnchorNotice, assignHeadingIds, slugifyHeading, useAnchorJump } from '../../lib/headingAnchors';
@@ -15,6 +14,22 @@ import { calloutClass, detectCallout } from '../../lib/callouts';
 const LazyBoardViewer = lazy(() =>
   import('./BoardViewer').then((module) => ({ default: module.BoardViewer })),
 );
+const LazyCsvGridEditor = lazy(() =>
+  import('../editors/CsvGridEditor').then((module) => ({ default: module.CsvGridEditor })),
+);
+
+/** Yield to the main thread during heavy highlighting so user interactions stay snappy (INP). */
+async function yieldToMain(): Promise<void> {
+  const sched = (globalThis as { scheduler?: { yield?: () => Promise<void> } }).scheduler;
+  if (typeof sched?.yield === 'function') {
+    await sched.yield();
+    return;
+  }
+  await new Promise<void>((resolve) => window.setTimeout(resolve, 0));
+}
+
+const MERMAID_DIRECTIVE_RE =
+  /^(graph|flowchart|sequenceDiagram|classDiagram|stateDiagram|erDiagram|gantt|pie|journey|mindmap|timeline|quadrantChart)\b/;
 
 let nextMermaidRenderId = 0;
 let mermaidInitialized = false;
@@ -104,59 +119,72 @@ function MarkdownBody({ html }: { html: string }) {
     decorateCallouts(node);
     decorateDetails(node);
     const run = async (): Promise<void> => {
-      const codeBlocks = Array.from(node.querySelectorAll('pre > code')).slice(0, 100);
-      if (codeBlocks.length > 0) {
-        const hljs = (await import('highlight.js')).default;
-        for (const block of codeBlocks) hljs.highlightElement(block as HTMLElement);
-      }
-      const mathNodes = Array.from(node.querySelectorAll<HTMLElement>('[data-math]'));
-      if (mathNodes.length > 0) {
-        const [katexModule] = await Promise.all([import('katex'), import('katex/dist/katex.min.css')]);
-        const katex = katexModule.default;
-        for (const mathNode of mathNodes) {
-          try {
-            katex.render(mathNode.textContent ?? '', mathNode, { throwOnError: false, displayMode: mathNode.dataset.math === 'block' });
-          } catch {
-            /* leave the raw text */
-          }
-        }
-      }
-      // M26: a fenced block that starts with a Mermaid directive renders as a diagram, even
-      // when the authoring tool could not keep the `mermaid` info string.
+      // M26: detect Mermaid blocks BEFORE syntax highlighting so Mermaid fences are never
+      // passed through highlight.js (and Mermaid-only docs skip loading highlight.js entirely).
       for (const code of Array.from(node.querySelectorAll<HTMLElement>('pre > code'))) {
         const first = (code.textContent ?? '').trimStart().split('\n')[0]?.trim() ?? '';
-        if (/^(graph|flowchart|sequenceDiagram|classDiagram|stateDiagram|erDiagram|gantt|pie|journey|mindmap|timeline|quadrantChart)\b/.test(first)) {
+        if (MERMAID_DIRECTIVE_RE.test(first)) {
           code.setAttribute('data-mermaid', 'true');
         }
       }
       const mermaidBlocks = Array.from(node.querySelectorAll<HTMLElement>('code[data-mermaid]'));
-      if (mermaidBlocks.length > 0) {
-        const mermaid = (await import('mermaid')).default;
-        if (!mermaidInitialized) {
-          mermaid.initialize({
-            startOnLoad: false,
-            theme: 'neutral',
-            securityLevel: 'strict',
-            htmlLabels: false,
-            flowchart: { htmlLabels: false },
-          });
-          mermaidInitialized = true;
-        }
-        for (const block of mermaidBlocks) {
-          if (cancelled) return;
-          try {
-            const { svg } = await mermaid.render(nextMermaidId('curio-mermaid'), block.textContent ?? '');
-            const rendered = sanitizedSvgNode(svg);
-            if (!rendered) continue;
-            const wrapper = document.createElement('div');
-            wrapper.className = 'mermaid-figure';
-            wrapper.replaceChildren(rendered);
-            block.replaceWith(wrapper);
-          } catch {
-            /* keep the code block on render failure */
-          }
-        }
-      }
+      const codeBlocks = Array.from(node.querySelectorAll<HTMLElement>('pre > code:not([data-mermaid])')).slice(0, 100);
+      const mathNodes = Array.from(node.querySelectorAll<HTMLElement>('[data-math]'));
+
+      // Fetch needed enhancer bundles in parallel instead of serially.
+      await Promise.all([
+        codeBlocks.length > 0
+          ? import('highlight.js/lib/common').then(({ default: hljs }) => {
+              if (cancelled) return;
+              for (const block of codeBlocks) hljs.highlightElement(block);
+            })
+          : Promise.resolve(),
+        mathNodes.length > 0
+          ? Promise.all([import('katex'), import('katex/dist/katex.min.css')]).then(([katexModule]) => {
+              if (cancelled) return;
+              const katex = katexModule.default;
+              for (const mathNode of mathNodes) {
+                try {
+                  katex.render(mathNode.textContent ?? '', mathNode, {
+                    throwOnError: false,
+                    displayMode: mathNode.dataset.math === 'block',
+                  });
+                } catch {
+                  /* leave the raw text */
+                }
+              }
+            })
+          : Promise.resolve(),
+        mermaidBlocks.length > 0
+          ? import('mermaid').then(async ({ default: mermaid }) => {
+              if (cancelled) return;
+              if (!mermaidInitialized) {
+                mermaid.initialize({
+                  startOnLoad: false,
+                  theme: 'neutral',
+                  securityLevel: 'strict',
+                  htmlLabels: false,
+                  flowchart: { htmlLabels: false },
+                });
+                mermaidInitialized = true;
+              }
+              for (const block of mermaidBlocks) {
+                if (cancelled) return;
+                try {
+                  const { svg } = await mermaid.render(nextMermaidId('curio-mermaid'), block.textContent ?? '');
+                  const rendered = sanitizedSvgNode(svg);
+                  if (!rendered) continue;
+                  const wrapper = document.createElement('div');
+                  wrapper.className = 'mermaid-figure';
+                  wrapper.replaceChildren(rendered);
+                  block.replaceWith(wrapper);
+                } catch {
+                  /* keep the code block on render failure */
+                }
+              }
+            })
+          : Promise.resolve(),
+      ]);
     };
     void run();
     return () => {
@@ -310,21 +338,28 @@ function SnippetSurface({
     if (!container || !highlight) return;
     let cancelled = false;
     void (async () => {
-      const hljs = (await import('highlight.js')).default;
+      const hljs = (await import('highlight.js/lib/common')).default;
       if (cancelled || !codeRef.current) return;
       const lineNodes = codeRef.current.querySelectorAll<HTMLElement>('[data-snippet-code]');
       const lang = language && hljs.getLanguage(language) ? language : null;
-      lineNodes.forEach((node, idx) => {
+      const CHUNK_SIZE = 60;
+      for (let idx = 0; idx < lineNodes.length; idx += 1) {
+        if (cancelled) return;
+        const node = lineNodes[idx];
+        if (!node) continue;
         const lineText = lines[idx] ?? '';
         if (!lineText) {
           node.textContent = '';
-          return;
+          continue;
         }
         node.removeAttribute('data-highlighted');
         node.className = lang ? `language-${lang}` : '';
         node.textContent = lineText;
         hljs.highlightElement(node);
-      });
+        if ((idx + 1) % CHUNK_SIZE === 0 && idx + 1 < lineNodes.length) {
+          await yieldToMain();
+        }
+      }
     })();
     return () => {
       cancelled = true;
@@ -926,11 +961,19 @@ export function ViewerSwitch({
   if (type === 'text/csv') {
     if (editing && onEditContent) {
       return (
-        <CsvGridEditor
-          content={draftContent !== undefined ? draftContent : content}
-          readOnly={false}
-          onChange={onEditContent}
-        />
+        <Suspense
+          fallback={
+            <div className="border border-[var(--color-line)] bg-[var(--color-surface)] p-6 text-sm text-[var(--color-muted)]">
+              Loading table editor…
+            </div>
+          }
+        >
+          <LazyCsvGridEditor
+            content={draftContent !== undefined ? draftContent : content}
+            readOnly={false}
+            onChange={onEditContent}
+          />
+        </Suspense>
       );
     }
     return <CsvViewer content={content} />;

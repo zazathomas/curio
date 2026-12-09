@@ -769,6 +769,22 @@ export interface ShellOptions {
   /** Include a meta CSP (srcdoc documents only; render origin uses the response header). */
   cspMeta?: string | undefined;
   cdnAllowlist: string[];
+  /** Emit the shared React global shim module; omitted for plain HTML docs that never use React. */
+  includeReactShim?: boolean | undefined;
+  /** Emit `/vendor/xyflow.css` only when the artifact uses `@xyflow/react` / `reactflow`. */
+  includeXyflowCss?: boolean | undefined;
+  /** Emit `<link rel="modulepreload">` for React and `appUrl` so React artifacts fetch in parallel. */
+  preloadReactApp?: boolean | undefined;
+}
+
+const XYFLOW_USAGE_RE = /(?:@xyflow\/react|reactflow|xyflow)/i;
+const REACT_USAGE_RE =
+  /(?:['"`](?:react|react-dom|react-dom\/client|react\/jsx-runtime|lucide-react|recharts|@curio\/ui|@tanstack\/react-table|@xyflow\/react|reactflow|motion(?:\/react)?|framer-motion)['"`]|__curioReact)/;
+
+function bundleTextForHint(version: ArtifactVersion): string {
+  if (version.compiledJs) return version.compiledJs;
+  if (version.files) return Object.values(version.files).join('\n');
+  return version.content ?? '';
 }
 
 function headCommon(options: ShellOptions): string {
@@ -796,19 +812,25 @@ function headCommon(options: ShellOptions): string {
   const tailwindSri = integrityFor(tailwindPath);
   const tailwindAttributes = tailwindSri ? ` integrity="${tailwindSri}" crossorigin="anonymous"` : '';
   const xyflowCssPath = '/vendor/xyflow.css';
-  const xyflowCssSri = integrityFor(xyflowCssPath);
+  const xyflowCssSri = options.includeXyflowCss ? integrityFor(xyflowCssPath) : undefined;
   const xyflowCssLink = xyflowCssSri
     ? `<link rel="stylesheet" href="${escapeHtmlAttribute(`${options.assetBase}${xyflowCssPath}`)}" integrity="${xyflowCssSri}" crossorigin="anonymous">`
     : '';
-  return [
-    '<meta charset="utf-8">',
-    '<meta name="viewport" content="width=device-width, initial-scale=1">',
-    options.cspMeta ? `<meta http-equiv="Content-Security-Policy" content="${escapeHtmlAttribute(options.cspMeta)}">` : '',
-    '<meta name="referrer" content="no-referrer">',
-    `<title>${escapeHtmlText(options.title)}</title>`,
-    `<script type="importmap">${importMap}</script>`,
-    // Single React instance shared by the artifact and every vendored library (RD-4).
-    `<script type="module">
+  const includeReactShim = options.includeReactShim !== false;
+  const reactStackPath = VENDOR_IMPORT_MAP.react;
+  const reactStackSri = reactStackPath ? integrityFor(reactStackPath) : undefined;
+  const reactPreload =
+    options.preloadReactApp && reactStackPath
+      ? `<link rel="modulepreload" href="${escapeHtmlAttribute(`${options.assetBase}${reactStackPath}`)}"${
+          reactStackSri ? ` integrity="${reactStackSri}"` : ''
+        } crossorigin="anonymous">`
+      : '';
+  const appPreload =
+    options.preloadReactApp && options.appUrl
+      ? `<link rel="modulepreload" href="${escapeHtmlAttribute(options.appUrl)}" crossorigin="anonymous">`
+      : '';
+  const reactShimScript = includeReactShim
+    ? `<script type="module">
   import * as __reactNs from 'react';
   import * as __reactDomNs from 'react-dom';
   import * as __reactDomClientNs from 'react-dom/client';
@@ -817,7 +839,19 @@ function headCommon(options: ShellOptions): string {
   globalThis.__curioReactDOM = __reactDomNs;
   globalThis.__curioReactDOMClient = __reactDomClientNs;
   globalThis.__curioReactJsx = __reactJsxNs;
-</script>`,
+</script>`
+    : '';
+  return [
+    '<meta charset="utf-8">',
+    '<meta name="viewport" content="width=device-width, initial-scale=1">',
+    options.cspMeta ? `<meta http-equiv="Content-Security-Policy" content="${escapeHtmlAttribute(options.cspMeta)}">` : '',
+    '<meta name="referrer" content="no-referrer">',
+    `<title>${escapeHtmlText(options.title)}</title>`,
+    `<script type="importmap">${importMap}</script>`,
+    reactPreload,
+    appPreload,
+    // Single React instance shared by the artifact and every vendored library (RD-4).
+    reactShimScript,
     xyflowCssLink,
     `<script src="${escapeHtmlAttribute(`${options.assetBase}${tailwindPath}`)}"${tailwindAttributes}></script>`,
     options.cdnAllowlist.length > 0
@@ -831,10 +865,15 @@ function headCommon(options: ShellOptions): string {
 
 /** Wrap compiled React output in a minimal HTML shell (RD-1). */
 export function buildReactDocument(options: ShellOptions): string {
+  const reactOptions: ShellOptions = {
+    ...options,
+    includeReactShim: true,
+    preloadReactApp: options.preloadReactApp ?? true,
+  };
   return `<!doctype html>
 <html lang="en">
 <head>
-${headCommon(options)}
+${headCommon(reactOptions)}
 <style>
   html, body { height: 100%; }
   body { margin: 0; font-family: ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif; }
@@ -1048,6 +1087,7 @@ export function buildRenderDocument(input: RenderDocumentInput): RenderDocumentR
   const assetUrlFor = (file: string): string => `${resourceBase}/${file}`;
 
   const cspMeta = buildSrcdocCsp(config, policy);
+  const sourceText = bundleTextForHint(version);
   const options: ShellOptions = {
     title: version.title || artifact.title,
     capabilities,
@@ -1055,6 +1095,8 @@ export function buildRenderDocument(input: RenderDocumentInput): RenderDocumentR
     appUrl: assetUrlFor('app.js'),
     cspMeta,
     cdnAllowlist,
+    includeXyflowCss: XYFLOW_USAGE_RE.test(sourceText),
+    includeReactShim: version.type === MIME.REACT || REACT_USAGE_RE.test(sourceText),
   };
 
   if (version.type === MIME.REACT) {
@@ -1090,6 +1132,7 @@ export function buildOriginDocument(input: RenderDocumentInput): string {
     input.token ?? issueRenderToken(config.sessionSecret, { slug: artifact.slug, version: version.version });
   const base =
     input.resourceBase ?? `${renderOrigin}/r/${artifact.slug}/v/${version.version}/${token}`;
+  const sourceText = bundleTextForHint(version);
   const options: ShellOptions = {
     title: version.title || artifact.title,
     capabilities: effectiveCapabilities(version.capabilities, policy),
@@ -1097,6 +1140,8 @@ export function buildOriginDocument(input: RenderDocumentInput): string {
     appUrl: `${base}/app.js`,
     cspMeta: undefined,
     cdnAllowlist: cdnSources(policy.CDN_ALLOWLIST),
+    includeXyflowCss: XYFLOW_USAGE_RE.test(sourceText),
+    includeReactShim: version.type === MIME.REACT || REACT_USAGE_RE.test(sourceText),
   };
   if (version.type === MIME.REACT) return buildReactDocument(options);
   const entry = version.files?.['index.html'] ?? version.content ?? '';
