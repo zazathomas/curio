@@ -1,9 +1,9 @@
-import { expect, test, type Page } from '@playwright/test';
+import { expect, test, type Locator, type Page } from '@playwright/test';
 import { APP_ORIGIN, createArtifact, signIn } from './helpers';
 
 /**
  * WEB-6 settings surface: capability approvals for both `storage` and `ai.complete`
- * (RT-4) plus the opt-in comment notification preference (EM-2).
+ * (RT-4), the opt-in comment notification preference (EM-2), and the API token form layout.
  */
 
 const STORAGE_HTML = `<div id="out">waiting</div>
@@ -45,6 +45,21 @@ function storageConsentKey(slug: string, version = 1): string {
 
 function aiConsentKey(slug: string, version = 1): string {
   return `curio.ai.consent.${slug}.${version}`;
+}
+
+/** Viewport-relative edges of one element, in CSS pixels. */
+interface Rect {
+  x: number;
+  y: number;
+  right: number;
+  bottom: number;
+}
+
+function rectOf(locator: Locator): Promise<Rect> {
+  return locator.evaluate((element) => {
+    const { x, y, right, bottom } = element.getBoundingClientRect();
+    return { x, y, right, bottom };
+  });
 }
 
 test.describe('settings: capability approvals (RT-4, WEB-6)', () => {
@@ -125,6 +140,75 @@ test.describe('settings: notification preferences (EM-2, WEB-6)', () => {
     await page.getByTestId('comment-notifications-toggle').uncheck();
     const cleared = await context.request.get(`${APP_ORIGIN}/api/v1/preferences`);
     expect((await cleared.json()) as { comment_notifications: boolean }).toEqual({ comment_notifications: false });
+  });
+});
+
+test.describe('settings: API token form field alignment', () => {
+  const DESKTOP = { width: 1280, height: 900 };
+  const MOBILE = { width: 375, height: 740 };
+  /** Allowed vertical drift between the side-by-side fields, in CSS pixels. */
+  const ALIGNMENT_TOLERANCE = 2;
+
+  test('aligns the expiry and artifact restriction fields side by side and fits them on a narrow screen', async ({
+    page,
+    context,
+  }) => {
+    await signIn(context, 'settings-token-form@example.com');
+    await page.setViewportSize(DESKTOP);
+    await page.goto('/settings');
+
+    const expiryInput = page.locator('#token-expiry');
+    const scopeInput = page.locator('#token-artifact-scope');
+    const expiryLabel = page.locator('label[for="token-expiry"]');
+    const scopeLabel = page.locator('label[for="token-artifact-scope"]');
+    const hint = page.locator('#token-artifact-scope-help');
+
+    // Label → input and hint → input associations are preserved by the layout.
+    await expect(page.getByLabel('Expires (optional)')).toHaveAttribute('id', 'token-expiry');
+    await expect(page.getByLabel('Only these artifacts (optional)')).toHaveAttribute('id', 'token-artifact-scope');
+    await expect(scopeInput).toHaveAttribute('aria-describedby', 'token-artifact-scope-help');
+    await expect(hint).toBeVisible();
+
+    // Desktop: the fields sit side by side and their labels and inputs line up — the hint under
+    // the artifact restriction field no longer lifts that field above the expiry field.
+    const [expiry, scope, expiryLabelBox, scopeLabelBox, hintBox] = await Promise.all([
+      rectOf(expiryInput),
+      rectOf(scopeInput),
+      rectOf(expiryLabel),
+      rectOf(scopeLabel),
+      rectOf(hint),
+    ]);
+    expect(scope.x).toBeGreaterThanOrEqual(expiry.right);
+    expect(Math.abs(expiryLabelBox.y - scopeLabelBox.y)).toBeLessThanOrEqual(ALIGNMENT_TOLERANCE);
+    expect(Math.abs(expiry.y - scope.y)).toBeLessThanOrEqual(ALIGNMENT_TOLERANCE);
+    expect(Math.abs(expiry.bottom - scope.bottom)).toBeLessThanOrEqual(ALIGNMENT_TOLERANCE);
+
+    // The hint stays under its own field: directly below the input, within that field's column.
+    expect(hintBox.y).toBeGreaterThanOrEqual(scope.bottom);
+    expect(hintBox.x).toBeGreaterThanOrEqual(scope.x);
+    expect(hintBox.right).toBeLessThanOrEqual(scope.right + 1);
+
+    // Narrow screen: the fields stack and both inputs plus the hint stay inside the viewport
+    // without making the page scroll horizontally.
+    await page.setViewportSize(MOBILE);
+    await expect(scopeInput).toBeVisible();
+    await expect(hint).toBeVisible();
+    const [narrowExpiry, narrowScope, narrowHint] = await Promise.all([
+      rectOf(expiryInput),
+      rectOf(scopeInput),
+      rectOf(hint),
+    ]);
+    expect(narrowScope.y).toBeGreaterThanOrEqual(narrowExpiry.bottom);
+    expect(narrowHint.y).toBeGreaterThanOrEqual(narrowScope.bottom);
+    for (const box of [narrowExpiry, narrowScope, narrowHint]) {
+      expect(box.x).toBeGreaterThanOrEqual(0);
+      expect(box.right).toBeLessThanOrEqual(MOBILE.width);
+    }
+    const overflow = await page.evaluate(() => ({
+      scrollWidth: document.documentElement.scrollWidth,
+      clientWidth: document.documentElement.clientWidth,
+    }));
+    expect(overflow.scrollWidth, 'page should not scroll horizontally').toBeLessThanOrEqual(overflow.clientWidth);
   });
 });
 

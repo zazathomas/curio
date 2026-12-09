@@ -404,65 +404,73 @@ export function SettingsPage({ me }: SettingsPageProps) {
         <p className="text-xs text-[var(--color-muted)]">
           Agents authenticate with <code>Authorization: Bearer curio_…</code>. Scopes hide tools they cannot use.
         </p>
-        <form className="mt-3 flex flex-wrap items-end gap-2 text-sm" onSubmit={(event) => void createToken(event)}>
-          <div>
-            <label className="block font-medium" htmlFor="token-name">
-              Label
-            </label>
-            <input
-              id="token-name"
-              value={name}
-              onChange={(event) => setName(event.target.value)}
-              placeholder="claude-code laptop"
-              className="mt-1 border border-[var(--color-line-strong)] bg-[var(--color-surface)] px-2 py-1.5 text-[var(--color-ink)]"
-            />
-          </div>
-          <div>
-            <label className="block font-medium" htmlFor="token-expiry">
-              Expires (optional)
-            </label>
-            <input
-              id="token-expiry"
-              type="date"
-              value={expiresAt}
-              onChange={(event) => setExpiresAt(event.target.value)}
-              className="mt-1 border border-[var(--color-line-strong)] bg-[var(--color-surface)] px-2 py-1.5 text-[var(--color-ink)]"
-            />
-          </div>
-          <div className="min-w-[16rem] flex-1">
-            <label className="block font-medium" htmlFor="token-artifact-scope">
-              Only these artifacts (optional)
-            </label>
-            <input
-              id="token-artifact-scope"
-              value={artifactScopeText}
-              onChange={(event) => setArtifactScopeText(event.target.value)}
-              placeholder="quiet-harbor-4f2a, https://…/a/other-slug"
-              aria-describedby="token-artifact-scope-help"
-              className="mt-1 w-full border border-[var(--color-line-strong)] bg-[var(--color-surface)] px-2 py-1.5 text-[var(--color-ink)]"
-            />
-            <p id="token-artifact-scope-help" className="mt-1 text-xs text-[var(--color-muted)]">
+        <form className="mt-3 text-sm" onSubmit={(event) => void createToken(event)}>
+          {/* The text fields share one grid row so their labels and inputs line up. The artifact-scope
+              hint is a grid item of its own, in the row beneath that field, so it never makes its
+              column taller and lifts that field above the others (stacked in a single column below md). */}
+          <div className="grid grid-cols-1 items-end gap-x-2 gap-y-2 md:grid-cols-[auto_auto_minmax(16rem,1fr)] md:gap-y-1">
+            <div>
+              <label className="block font-medium" htmlFor="token-name">
+                Label
+              </label>
+              <input
+                id="token-name"
+                value={name}
+                onChange={(event) => setName(event.target.value)}
+                placeholder="claude-code laptop"
+                className="mt-1 border border-[var(--color-line-strong)] bg-[var(--color-surface)] px-2 py-1.5 text-[var(--color-ink)]"
+              />
+            </div>
+            <div>
+              <label className="block font-medium" htmlFor="token-expiry">
+                Expires (optional)
+              </label>
+              <input
+                id="token-expiry"
+                type="date"
+                value={expiresAt}
+                onChange={(event) => setExpiresAt(event.target.value)}
+                className="mt-1 border border-[var(--color-line-strong)] bg-[var(--color-surface)] px-2 py-1.5 text-[var(--color-ink)]"
+              />
+            </div>
+            <div>
+              <label className="block font-medium" htmlFor="token-artifact-scope">
+                Only these artifacts (optional)
+              </label>
+              <input
+                id="token-artifact-scope"
+                value={artifactScopeText}
+                onChange={(event) => setArtifactScopeText(event.target.value)}
+                placeholder="quiet-harbor-4f2a, https://…/a/other-slug"
+                aria-describedby="token-artifact-scope-help"
+                className="mt-1 w-full border border-[var(--color-line-strong)] bg-[var(--color-surface)] px-2 py-1.5 text-[var(--color-ink)]"
+              />
+            </div>
+            <p id="token-artifact-scope-help" className="text-xs text-[var(--color-muted)] md:col-start-3">
               Slugs, <code>curio://</code> URIs, or artifact URLs, separated by commas. Leave empty for all artifacts you can access.
             </p>
           </div>
-          <fieldset className="flex flex-wrap gap-2">
-            <legend className="block font-medium">Scopes</legend>
-            {ALL_SCOPES.map((scope) => (
-              <label key={scope} className="flex items-center gap-1 border border-[var(--color-line)] px-2 py-1 text-[var(--color-ink)]">
-                <input
-                  type="checkbox"
-                  checked={scopes.includes(scope)}
-                  onChange={(event) =>
-                    setScopes(event.target.checked ? [...scopes, scope] : scopes.filter((item) => item !== scope))
-                  }
-                />
-                <code className="text-xs">{scope}</code>
-              </label>
-            ))}
-          </fieldset>
-          <button type="submit" className="border border-[var(--color-ink)] bg-[var(--color-ink)] px-3 py-1.5 font-medium text-[var(--color-ink-inverted)] hover:bg-[var(--color-ink-soft)]">
-            Create token
-          </button>
+          {/* Scopes and the submit button wrap together below the fields. */}
+          <div className="mt-2 flex flex-wrap items-end gap-2">
+            <fieldset className="flex flex-wrap gap-2">
+              <legend className="block font-medium">Scopes</legend>
+              {ALL_SCOPES.map((scope) => (
+                <label key={scope} className="flex items-center gap-1 border border-[var(--color-line)] px-2 py-1 text-[var(--color-ink)]">
+                  <input
+                    type="checkbox"
+                    checked={scopes.includes(scope)}
+                    onChange={(event) =>
+                      setScopes(event.target.checked ? [...scopes, scope] : scopes.filter((item) => item !== scope))
+                    }
+                  />
+                  <code className="text-xs">{scope}</code>
+                </label>
+              ))}
+            </fieldset>
+            <button type="submit" className="border border-[var(--color-ink)] bg-[var(--color-ink)] px-3 py-1.5 font-medium text-[var(--color-ink-inverted)] hover:bg-[var(--color-ink-soft)]">
+              Create token
+            </button>
+          </div>
         </form>
 
         {newToken ? (
