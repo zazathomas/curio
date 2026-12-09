@@ -6,7 +6,7 @@ This file guides coding agents working in this repository. Read `docs/PRD.md` fo
 
 ## 1. Repository Orientation
 
-- **Product**: **Curio** — a self-hostable, multi-agent artifacts platform (`curio-mcp`, 24 `curio_*` MCP tools, `curio://` resources & subscriptions, `window.curio` sandbox bridge, `application/vnd.curio.*` MIME types).
+- **Product**: **Curio** — a self-hostable, multi-agent artifacts platform (`curio-mcp`, 25 `curio_*` MCP tools, `curio://` resources & subscriptions, `window.curio` sandbox bridge, `application/vnd.curio.*` MIME types).
 - **Stack**: `pnpm` TypeScript monorepo (strict ESM):
   - `apps/server` — Node 22 + Hono (REST `/api/v1/*`, Streamable HTTP `/mcp`, OAuth 2.1 `/oauth/*`, SCIM 2.0 `/scim/v2/*`, SSE, Yjs WebSocket rooms `/ws/collab/:slug`, `RENDER_ORIGIN` host, `AUTH-6` identity plugins, Drizzle ORM for SQLite & Postgres 16, `esbuild` server-side TSX transpiler).
   - `apps/web` — React 19 + Vite + Tailwind CSS + Radix UI + TipTap (Yjs collaborative Markdown) + Markdown slides (Marp-compatible `---` syntax, rendered in-app) + Excalidraw + CSV grid.
@@ -110,6 +110,7 @@ Never weaken, bypass, or defer these controls—not even temporarily for dev con
 - **SVG Sanitization Gaps**: Strip `<script>`, all `on*` attributes, `<foreignObject>`, `javascript:`/`data:` URLs, and external `href`/`xlink:href` (permit only `#fragment` refs).
 - **Public Link Isolation**: Enabling a public link must immediately hide/disable comments (`CO-3`); anonymous visitors only ever see `current_version` and never get storage, `ai.complete`, or `connectors`.
 - **Helm Sidecars**: Never use a regular `initContainer` to wait on a container in `containers:` (deadlocks pod startup); use Kubernetes 1.29+ native sidecars (`initContainers` with `restartPolicy: Always`).
+- **Proposals Stay Separate From Versions**: A proposal preview (`GET …/proposals/:id/render`) must serve only the exact base version or the exact staged payload behind a `proposal-render` token bound to the payload hash — never the live content in place of a pruned base, never any sandbox capability. Startup checks recorded on a proposal go to `edit_proposal_check_runs` only and must carry the rendered payload's `content_sha256`; they never touch version checks or share outcomes. Reapply must go through `Repo.insertReapplication` (artifact row lock, version re-check, eligibility re-check) with every hunk matching exactly once — never force-merge or modify the original. Measurement rows in `edit_proposal_check_outcomes` are deduplicated by `(proposal_id, kind)`; increment a counter only when that insert reports a new row. Full counter names such as `curio_<family>_<long suffix>` match the secret scanner's token rule, so docs write `curio_proposals_*_total` rather than the literal metric name.
 
 ---
 
