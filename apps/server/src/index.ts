@@ -305,6 +305,8 @@ export async function createApp(options: CreateAppOptions): Promise<CurioApp> {
     artifacts,
     logger,
     baseUrl: config.baseUrl,
+    config,
+    metrics,
   });
   const activity = new ActivityService({ repo, policy });
   // M27: every publish re-indexes the artifact's outgoing `curio://` references.

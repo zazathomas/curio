@@ -7,9 +7,9 @@
  * v2; a proposal containing an AWS key is rejected with 422 by the secret scanner.
  */
 
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createHarness, jsonRequest, type Harness } from './helpers.js';
-import { agentRequest, createArtifact, grant, mintToken, signIn, webRequest } from './support.js';
+import { agentRequest, createArtifact, grant, mintToken, signIn, webRequest, type Session } from './support.js';
 
 let harness: Harness | undefined;
 afterEach(async () => {
@@ -27,6 +27,7 @@ interface ProposalBody {
     author_email: string | null;
     stale: boolean;
     merged_version: number | null;
+    reapply: { eligible: boolean; reason: string | null };
   }[];
   current_version: number;
   can_review: boolean;
@@ -36,7 +37,7 @@ interface ProposalBody {
 
 async function listProposals(
   h: Harness,
-  session: { cookie: string },
+  session: Session,
   slug: string,
   status = 'open',
 ): Promise<ProposalBody> {
@@ -760,6 +761,342 @@ describe('proposal encoding gate (CM-5 / REST-8)', () => {
     const patchedId = (patched.body as { proposal: { id: string } }).proposal.id;
     expect(await harness.repo.findProposal(patchedId)).toMatchObject({
       content: `# v2 👨‍👩‍👧‍👦 ${arabic}\n`,
+    });
+  });
+});
+
+describe('proposal lineage and reapply (REST)', () => {
+  const HUNK = { search: '# v1', replace: '# v1 patched' };
+
+  async function publish(h: Harness, session: Session, slug: string, parent: number, content: string): Promise<void> {
+    const res = await webRequest(h, session, `/api/v1/artifacts/${slug}`, { method: 'PUT', body: { content, parent_version: parent } });
+    expect(res.status, JSON.stringify(res.body)).toBe(200);
+  }
+
+  async function stagePatch(h: Harness, session: Session, slug: string, title = 'Rename'): Promise<string> {
+    const res = await webRequest(h, session, `/api/v1/artifacts/${slug}/proposals`, { method: 'POST', body: { title, patches: [HUNK] } });
+    expect(res.status, JSON.stringify(res.body)).toBe(201);
+    return (res.body as { proposal: { id: string } }).proposal.id;
+  }
+
+  /** A proposal staged from whole content: it has no hunks and can never be reapplied. */
+  async function stageContent(h: Harness, session: Session, slug: string, title = 'Whole file'): Promise<string> {
+    const res = await webRequest(h, session, `/api/v1/artifacts/${slug}/proposals`, { method: 'POST', body: { title, content: '# v1 whole\n' } });
+    expect(res.status, JSON.stringify(res.body)).toBe(201);
+    return (res.body as { proposal: { id: string } }).proposal.id;
+  }
+
+  function reapply(h: Harness, session: Session, slug: string, proposalId: string, expected: number): Promise<Awaited<ReturnType<typeof webRequest>>> {
+    return webRequest(h, session, `/api/v1/artifacts/${slug}/proposals/${proposalId}/reapply`, {
+      method: 'POST',
+      body: { expected_current_version: expected },
+    });
+  }
+
+  async function proposalMetrics(h: Harness): Promise<Record<string, number>> {
+    const res = await jsonRequest(h.app, '/metrics');
+    const out: Record<string, number> = {};
+    for (const line of res.text.split('\n')) {
+      const match = line.match(/^curio_(proposals_\w+)_total (\d+)$/);
+      if (match) out[match[1]!] = Number(match[2]);
+    }
+    return out;
+  }
+
+  it('keeps the ordered hunks and exposes safe eligibility, lineage and current version metadata', async () => {
+    harness = await createHarness();
+    const owner = await signIn(harness, 'lineage-owner@example.com');
+    const artifact = await createArtifact(harness, owner, { content: '# v1\n' });
+    const patched = await stagePatch(harness, owner, artifact.slug);
+    const plain = await stageContent(harness, owner, artifact.slug);
+
+    expect(await harness.repo.findProposal(patched)).toMatchObject({ patches: [HUNK], predecessorId: null, linkKind: null });
+    expect(await harness.repo.findProposal(plain)).toMatchObject({ patches: null, predecessorId: null, linkKind: null });
+
+    const listed = await listProposals(harness, owner, artifact.slug, 'all');
+    const byId = new Map(listed.proposals.map((proposal) => [proposal.id, proposal]));
+    expect(listed.current_version).toBe(1);
+    expect(byId.get(patched)).toMatchObject({
+      current_version: 1,
+      stale: false,
+      revises_proposal_id: null,
+      link_kind: null,
+      hunk_count: 1,
+      reapply: { eligible: false, reason: 'not_stale' },
+    });
+    expect(byId.get(plain)).toMatchObject({ hunk_count: null, reapply: { eligible: false, reason: 'no_patches' } });
+
+    // A patch proposal becomes eligible once the artifact moves past its base version.
+    await publish(harness, owner, artifact.slug, 1, '# v1\n\nmore\n');
+    const moved = await listProposals(harness, owner, artifact.slug);
+    expect(moved.proposals.find((proposal) => proposal.id === patched)).toMatchObject({
+      stale: true,
+      reapply: { eligible: true, reason: null },
+    });
+    const audit = await harness.repo.listAudit({ artifactId: artifact.id, action: 'proposal.created' });
+    expect(audit.map((entry) => entry.details?.hunks).sort()).toEqual([0, 1]);
+  });
+
+  it('reapplies a stale patch proposal onto the current version and leaves the original untouched', async () => {
+    harness = await createHarness();
+    const owner = await signIn(harness, 'reapply-owner@example.com');
+    const artifact = await createArtifact(harness, owner, { content: '# v1\n' });
+    const original = await stagePatch(harness, owner, artifact.slug);
+    await publish(harness, owner, artifact.slug, 1, '# v1\n\nadded meanwhile\n');
+
+    const res = await reapply(harness, owner, artifact.slug, original, 2);
+    expect(res.status, JSON.stringify(res.body)).toBe(201);
+    const body = res.body as { proposal: Record<string, unknown>; reapplied_from: string; version: number; applied_hunks: number };
+    expect(body).toMatchObject({ reapplied_from: original, version: 2, applied_hunks: 1 });
+    expect(body.proposal).toMatchObject({
+      status: 'open',
+      base_version: 2,
+      current_version: 2,
+      stale: false,
+      revises_proposal_id: original,
+      link_kind: 'reapply',
+      hunk_count: 1,
+      title: 'Rename (reapplied to v2)',
+      reapply: { eligible: false, reason: 'not_stale' },
+      successors: [],
+    });
+    const reapplied = await harness.repo.findProposal(body.proposal.id as string);
+    expect(reapplied).toMatchObject({
+      content: '# v1 patched\n\nadded meanwhile\n',
+      patches: [HUNK],
+      predecessorId: original,
+      linkKind: 'reapply',
+      authorId: owner.userId,
+      baseVersion: 2,
+    });
+
+    // The original is immutable and still open; nothing was merged.
+    expect(await harness.repo.findProposal(original)).toMatchObject({
+      status: 'open',
+      baseVersion: 1,
+      content: '# v1 patched\n',
+      resolvedAt: null,
+      mergedVersion: null,
+    });
+    expect((await webRequest(harness, owner, `/api/v1/artifacts/${artifact.slug}`)).body).toMatchObject({
+      current_version: 2,
+      version: { content: '# v1\n\nadded meanwhile\n' },
+    });
+    const diff = await webRequest(harness, owner, `/api/v1/artifacts/${artifact.slug}/proposals/${original}/diff`);
+    expect((diff.body as { proposal: { successors: unknown[] } }).proposal.successors).toEqual([
+      { id: reapplied!.id, link_kind: 'reapply', status: 'open', base_version: 2 },
+    ]);
+    const audit = await harness.repo.listAudit({ artifactId: artifact.id, action: 'proposal.reapplied' });
+    expect(audit).toHaveLength(1);
+    expect(audit[0]?.details).toMatchObject({
+      proposal_id: reapplied!.id,
+      reapplied_from: original,
+      source_status: 'open',
+      base_version: 2,
+      hunks: 1,
+    });
+    expect(JSON.stringify(audit)).not.toContain('# v1 patched');
+  });
+
+  it('reports the first hunk that no longer matches by index and writes nothing', async () => {
+    harness = await createHarness();
+    const owner = await signIn(harness, 'reapply-mismatch-owner@example.com');
+    const artifact = await createArtifact(harness, owner, { content: '# v1\nbody\n' });
+    const original = await stagePatch(harness, owner, artifact.slug);
+    await publish(harness, owner, artifact.slug, 1, '# renamed\nbody\n');
+
+    const res = await reapply(harness, owner, artifact.slug, original, 2);
+    expect(res.status).toBe(422);
+    expect(res.body).toMatchObject({
+      error: 'patch_failed',
+      proposal_id: original,
+      current_version: 2,
+      index: 0,
+      reason: 'not_found',
+    });
+    expect((res.body as { message: string }).message).toContain('Hunk 0 of "Rename"');
+    expect((res.body as { candidates: { line: number }[] }).candidates[0]?.line).toBe(1);
+    expect(await harness.repo.countProposals(artifact.id)).toBe(1);
+    expect(await harness.repo.listAudit({ artifactId: artifact.id, action: 'proposal.reapplied' })).toEqual([]);
+  });
+
+  it('accepts only stale-open or superseded patch sources on the same artifact', async () => {
+    harness = await createHarness();
+    const owner = await signIn(harness, 'reapply-gate-owner@example.com');
+    const artifact = await createArtifact(harness, owner, { content: '# v1\n' });
+    const other = await createArtifact(harness, owner, { title: 'Other doc', content: '# v1\n' });
+    const content = await stageContent(harness, owner, artifact.slug);
+    const fresh = await stagePatch(harness, owner, artifact.slug, 'Fresh');
+
+    expect(await reapply(harness, owner, artifact.slug, content, 1)).toMatchObject({
+      status: 422,
+      body: { error: 'reapply_unsupported', proposal_id: content },
+    });
+    expect(await reapply(harness, owner, artifact.slug, fresh, 1)).toMatchObject({
+      status: 409,
+      body: { error: 'reapply_not_stale', current_version: 1 },
+    });
+    // A proposal id that belongs to another artifact is simply not found.
+    expect((await reapply(harness, owner, artifact.slug, await stagePatch(harness, owner, other.slug), 1)).status).toBe(404);
+
+    // Rejected and merged originals are ineligible, by name.
+    const rejected = await stagePatch(harness, owner, artifact.slug, 'Doomed');
+    expect((await webRequest(harness, owner, `/api/v1/artifacts/${artifact.slug}/proposals/${rejected}/reject`, { method: 'POST', body: {} })).status).toBe(200);
+    expect(await reapply(harness, owner, artifact.slug, rejected, 1)).toMatchObject({
+      status: 409,
+      body: { error: 'reapply_ineligible', status: 'rejected' },
+    });
+    const merged = await stagePatch(harness, owner, artifact.slug, 'Winner');
+    expect((await webRequest(harness, owner, `/api/v1/artifacts/${artifact.slug}/proposals/${merged}/merge`, { method: 'POST', body: {} })).status).toBe(200);
+    expect(await reapply(harness, owner, artifact.slug, merged, 2)).toMatchObject({
+      status: 409,
+      body: { error: 'reapply_ineligible', status: 'merged' },
+    });
+    expect(await harness.repo.countProposals(artifact.id)).toBe(4);
+    // Unknown or missing expectation is a validation error, never an implicit "current".
+    expect((await webRequest(harness, owner, `/api/v1/artifacts/${artifact.slug}/proposals/${fresh}/reapply`, { method: 'POST', body: {} })).status).toBe(400);
+  });
+
+  it('guards the target version: a stale expectation and a lost race both answer 409 version_conflict', async () => {
+    harness = await createHarness();
+    const owner = await signIn(harness, 'reapply-race-owner@example.com');
+    const artifact = await createArtifact(harness, owner, { content: '# v1\n' });
+    const original = await stagePatch(harness, owner, artifact.slug);
+    await publish(harness, owner, artifact.slug, 1, '# v1\n\nv2\n');
+
+    const stale = await reapply(harness, owner, artifact.slug, original, 1);
+    expect(stale.status).toBe(409);
+    expect(stale.body).toMatchObject({ error: 'version_conflict', current_version: 2, parent_version: 1 });
+    expect((stale.body as { diff: string }).diff).toContain('+v2');
+    expect(await harness.repo.countProposals(artifact.id)).toBe(1);
+
+    // The caller read v2 correctly, but a publish lands between the hunks being applied and the
+    // row being written: the atomic insert compares the live version again and refuses.
+    const h: Harness = harness;
+    const insert = h.repo.insertReapplication.bind(h.repo);
+    const spy = vi.spyOn(h.repo, 'insertReapplication').mockImplementation(async (proposal, expected) => {
+      await publish(h, owner, artifact.slug, 2, '# v1\n\nv2\n\nv3\n');
+      return insert(proposal, expected);
+    });
+    const raced = await reapply(harness, owner, artifact.slug, original, 2);
+    spy.mockRestore();
+    expect(raced.status).toBe(409);
+    expect(raced.body).toMatchObject({ error: 'version_conflict', current_version: 3, parent_version: 2 });
+    expect(await harness.repo.countProposals(artifact.id)).toBe(1);
+
+    // Re-reading and retrying against the version that won succeeds.
+    const retry = await reapply(harness, owner, artifact.slug, original, 3);
+    expect(retry.status, JSON.stringify(retry.body)).toBe(201);
+    expect((retry.body as { proposal: { base_version: number } }).proposal.base_version).toBe(3);
+  });
+
+  it('isolates reapply by role, agent scope and public state', async () => {
+    harness = await createHarness({ env: { POLICY_PUBLIC_LINKS: 'true' } });
+    const owner = await signIn(harness, 'reapply-isolation-owner@example.com');
+    const artifact = await createArtifact(harness, owner, { content: '# v1\n' });
+    await grant(harness, artifact.id, 'reapply-viewer@example.com', 'viewer');
+    const viewer = await signIn(harness, 'reapply-viewer@example.com');
+    const outsider = await signIn(harness, 'reapply-outsider@example.com');
+    const original = await stagePatch(harness, owner, artifact.slug);
+    await publish(harness, owner, artifact.slug, 1, '# v1\n\nv2\n');
+
+    expect((await reapply(harness, viewer, artifact.slug, original, 2)).status).toBe(403);
+    expect((await reapply(harness, outsider, artifact.slug, original, 2)).body).toEqual({
+      error: 'access_denied',
+      message: 'You do not have access to this artifact.',
+    });
+    const readOnly = await mintToken(harness, owner.userId, ['curio:read']);
+    const denied = await agentRequest(harness, readOnly, `/api/v1/artifacts/${artifact.slug}/proposals/${original}/reapply`, {
+      method: 'POST',
+      body: { expected_current_version: 2 },
+    });
+    expect(denied.status).toBe(403);
+    expect(denied.body).toMatchObject({ error: 'missing_scope', required_scope: 'curio:write' });
+    const writer = await mintToken(harness, owner.userId, ['curio:read', 'curio:write']);
+    const allowed = await agentRequest(harness, writer, `/api/v1/artifacts/${artifact.slug}/proposals/${original}/reapply`, {
+      method: 'POST',
+      body: { expected_current_version: 2 },
+    });
+    expect(allowed.status, JSON.stringify(allowed.body)).toBe(201);
+    expect(await harness.repo.listAudit({ artifactId: artifact.id, action: 'proposal.reapplied' })).toMatchObject([
+      { actorType: 'agent', actorId: owner.userId },
+    ]);
+
+    // Proposals are disabled while a public link is on, reapply included.
+    expect((await webRequest(harness, owner, `/api/v1/artifacts/${artifact.slug}/public`, { method: 'POST', body: { public: true } })).status).toBe(200);
+    const locked = await reapply(harness, owner, artifact.slug, original, 2);
+    expect(locked.status).toBe(400);
+    expect((locked.body as { error: string }).error).toBe('invalid_request');
+  });
+
+  it('counts distinct superseded proposals reapplied once, ignoring retries and stale-open sources', async () => {
+    harness = await createHarness();
+    const owner = await signIn(harness, 'reapply-metric-owner@example.com');
+    const artifact = await createArtifact(harness, owner, { content: '# v1\n' });
+    const first = await stagePatch(harness, owner, artifact.slug, 'First');
+    const second = await stagePatch(harness, owner, artifact.slug, 'Second');
+    // Merging the first publishes v2 and supersedes the second.
+    expect((await webRequest(harness, owner, `/api/v1/artifacts/${artifact.slug}/proposals/${first}/merge`, { method: 'POST', body: {} })).status).toBe(200);
+    expect(await harness.repo.findProposal(second)).toMatchObject({ status: 'superseded' });
+    expect((await listProposals(harness, owner, artifact.slug, 'all')).proposals.find((proposal) => proposal.id === second)?.reapply).toEqual({
+      eligible: true,
+      reason: null,
+    });
+    // The merged winner is not a candidate; the superseded one is.
+    expect((await listProposals(harness, owner, artifact.slug, 'all')).proposals.find((proposal) => proposal.id === first)?.reapply).toEqual({
+      eligible: false,
+      reason: 'merged',
+    });
+
+    const once = await reapply(harness, owner, artifact.slug, second, 2);
+    expect(once.status, JSON.stringify(once.body)).toBe(201);
+    expect(await proposalMetrics(harness)).toEqual({ proposals_reapplied: 1 });
+    expect((await jsonRequest(harness.app, '/metrics')).text).toContain(
+      '# HELP curio_proposals_reapplied_total ',
+    );
+    expect(await harness.repo.listProposalCheckOutcomes(artifact.id)).toEqual([
+      { artifactId: artifact.id, proposalId: second, kind: 'reapplied', resolvedAt: expect.any(Number), successorId: (once.body as { proposal: { id: string } }).proposal.id },
+    ]);
+    // A retry against the same original creates another proposal but never counts twice.
+    const retry = await reapply(harness, owner, artifact.slug, second, 2);
+    expect(retry.status).toBe(201);
+    expect(await proposalMetrics(harness)).toEqual({ proposals_reapplied: 1 });
+
+    // A stale-but-open original is reapplied too, but is not part of the superseded count.
+    await publish(harness, owner, artifact.slug, 2, '# v1 patched\n\nv3\n');
+    const stale = (once.body as { proposal: { id: string } }).proposal.id;
+    expect((await reapply(harness, owner, artifact.slug, stale, 3)).status).toBe(201);
+    expect(await proposalMetrics(harness)).toEqual({ proposals_reapplied: 1 });
+  });
+
+  it('links a revision to a visible predecessor on the same artifact without touching it', async () => {
+    harness = await createHarness();
+    const owner = await signIn(harness, 'revision-link-owner@example.com');
+    const artifact = await createArtifact(harness, owner, { content: '# v1\n' });
+    const other = await createArtifact(harness, owner, { title: 'Other doc', content: '# v1\n' });
+    const predecessor = await stagePatch(harness, owner, artifact.slug);
+
+    const cross = await webRequest(harness, owner, `/api/v1/artifacts/${artifact.slug}/proposals`, {
+      method: 'POST',
+      body: { title: 'Wrong artifact', revises_proposal_id: await stagePatch(harness, owner, other.slug), content: '# nope\n' },
+    });
+    expect(cross.status).toBe(404);
+    expect(await harness.repo.countProposals(artifact.id)).toBe(1);
+
+    const revision = await webRequest(harness, owner, `/api/v1/artifacts/${artifact.slug}/proposals`, {
+      method: 'POST',
+      body: { title: 'Better', revises_proposal_id: predecessor, patches: [{ search: '# v1', replace: '# v1 much better' }] },
+    });
+    expect(revision.status, JSON.stringify(revision.body)).toBe(201);
+    expect((revision.body as { proposal: Record<string, unknown> }).proposal).toMatchObject({
+      revises_proposal_id: predecessor,
+      link_kind: 'revision',
+      hunk_count: 1,
+    });
+    expect(await harness.repo.findProposal(predecessor)).toMatchObject({ status: 'open', predecessorId: null, linkKind: null });
+    expect((await harness.repo.listAudit({ artifactId: artifact.id, action: 'proposal.created' }))[0]?.details).toMatchObject({
+      revises: predecessor,
+      hunks: 1,
     });
   });
 });

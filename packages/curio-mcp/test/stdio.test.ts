@@ -145,7 +145,7 @@ describe('curio-mcp stdio connector', () => {
       harness.send({ jsonrpc: '2.0', id: 2, method: 'tools/list', params: {} });
       const list = await listPromise;
       const tools = (list.result as { tools: { name: string }[] }).tools.map((tool) => tool.name);
-      expect(tools).toHaveLength(18);
+      expect(tools).toHaveLength(19);
       expect(tools).toContain('curio_create');
       expect(tools).not.toContain('curio_share');
 

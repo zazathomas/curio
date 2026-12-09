@@ -59,7 +59,7 @@ export interface ProposalServiceDeps {
   logger: Logger;
   baseUrl: string;
   /** Render tokens are bound with the session secret; previews follow `RENDER_ORIGIN` when set. */
-  config: Pick<AppConfig, 'sessionSecret' | 'renderOrigin' | 'baseUrl' | 'ARTIFACT_CHECKS_ENABLED'>;
+  config: AppConfig;
   /** In-process counters for the proposal measurements (incremented on new outcome rows only). */
   metrics: MetricsRegistry;
 }
@@ -866,7 +866,7 @@ export class ProposalService {
         { type },
       );
     }
-    return this.checks.record(actor, access.artifact, proposal, input);
+    return this.checks.record({ ...actor, userId: actor.userId }, access.artifact, proposal, input);
   }
 
   /**

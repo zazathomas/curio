@@ -120,7 +120,7 @@ export class ProposalCheckService {
    * differs from what is stored. The recorder is always the signed-in actor.
    */
   async record(
-    actor: Pick<Actor, 'userId' | 'ip' | 'userAgent' | 'sessionId'>,
+    actor: Actor & { userId: string },
     artifact: Pick<Artifact, 'id' | 'slug'>,
     proposal: EditProposal,
     input: ProposalCheckSubmitInput,

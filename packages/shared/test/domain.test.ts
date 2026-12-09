@@ -76,7 +76,7 @@ describe('scopes (AI-3)', () => {
   it('hides tools whose scope is missing from tools/list', () => {
     const defaultScopes = ['curio:read', 'curio:write', 'curio:export'];
     const tools = visibleTools(defaultScopes);
-    expect(tools).toHaveLength(18);
+    expect(tools).toHaveLength(19);
     expect(tools).not.toContain('curio_delete');
     expect(tools).not.toContain('curio_share');
     expect(tools).not.toContain('curio_revoke');
@@ -92,7 +92,7 @@ describe('scopes (AI-3)', () => {
       'curio:comment',
       'curio:storage_write',
     ]);
-    expect(full).toHaveLength(24);
+    expect(full).toHaveLength(25);
     expect(full).toContain('curio_set_governance');
     // Governance needs curio:share; a read/write-only credential never sees it.
     expect(visibleTools([...defaultScopes, 'curio:comment'])).not.toContain('curio_set_governance');
@@ -101,7 +101,7 @@ describe('scopes (AI-3)', () => {
   });
 
   it('maps every Phase 1, 2, 4 and governance tool to a scope and annotation set', () => {
-    expect(Object.keys(TOOL_SCOPES)).toHaveLength(24);
+    expect(Object.keys(TOOL_SCOPES)).toHaveLength(25);
     expect(TOOL_SCOPES.curio_set_governance).toBe('curio:share');
     expect(TOOL_SCOPES.curio_patch).toBe('curio:write');
     expect(TOOL_SCOPES.curio_share).toBe('curio:share');
