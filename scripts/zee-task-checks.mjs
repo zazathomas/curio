@@ -13,6 +13,10 @@ const docs = changed.some(p => published.has(p) || /^(README\.md$|docs\/|scripts
 const skill = changed.some(p => /^(packages\/curio-mcp|skills\/curio)\/SKILL\.md$/.test(p));
 if (docs || skill) run('cmp', 'packages/curio-mcp/SKILL.md', 'skills/curio/SKILL.md');
 
+const sharedChanged = changed.some(p => p.startsWith('packages/shared/'));
+const vendorChanged = changed.some(p => p === 'scripts/build-vendor.ts' || p.startsWith('apps/web/src/kit/'));
+if (sharedChanged) run('pnpm', '--filter', '@curio/shared', 'build');
+
 const suites = new Set(changed.filter(p => /^e2e\/[\w-]+\.spec\.ts$/.test(p) && existsSync(p)));
 for (const [paths, spec] of [
   [/\/(BrowserChecks|browserChecks|browser-checks)\./i, 'browser-checks'],
@@ -24,12 +28,24 @@ for (const [paths, spec] of [
 ]) {
   if (changed.some(p => paths.test(p))) suites.add(`e2e/${spec}.spec.ts`);
 }
-if (docs || suites.size) {
-  run('pnpm', 'build');
+
+// Deduplicate specs already executed by an earlier explicit Playwright command in the same Zee gate.
+const gateCommands = (process.env.ZEE_GATE_COMMANDS ?? '').split('\n');
+const selfIdx = gateCommands.findIndex(c => /\bzee:task:e2e\b|zee-task-checks\.mjs/.test(c));
+for (const priorCmd of (selfIdx >= 0 ? gateCommands.slice(0, selfIdx) : [])) {
+  if (!/\b(playwright\s+test|test:e2e(?::built)?)\b/.test(priorCmd) || /--grep\b|-g\b/.test(priorCmd)) continue;
+  for (const m of priorCmd.matchAll(/\be2e\/[\w-]+\.spec\.ts\b/g)) suites.delete(m[0]);
+}
+
+const needDocsSmoke = docs && !suites.has('e2e/sandbox.spec.ts');
+if (suites.size || needDocsSmoke) {
+  // e2e/server.ts compiles @curio/web into .data/e2e-web-dist and loads @curio/server via tsx,
+  // so only the vendored browser runtime bundle is needed here (full 6-package build runs in final gate).
+  if (vendorChanged || !existsSync('apps/server/vendor/manifest.json')) {
+    run('pnpm', 'build:vendor');
+  }
   if (suites.size) run('pnpm', 'exec', 'playwright', 'test', ...suites);
-  if (docs && !suites.has('e2e/sandbox.spec.ts')) {
+  if (needDocsSmoke) {
     run('pnpm', 'exec', 'playwright', 'test', 'e2e/sandbox.spec.ts', '--grep', 'renders the repo docs bundle offline');
   }
-} else if (changed.some(p => p.startsWith('packages/shared/'))) {
-  run('pnpm', '--filter', '@curio/shared', 'build');
 }

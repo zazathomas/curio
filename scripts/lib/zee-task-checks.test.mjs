@@ -8,26 +8,35 @@ import { afterEach, beforeEach, expect, it } from 'vitest';
 const script = fileURLToPath(new URL('../zee-task-checks.mjs', import.meta.url));
 let cwd, env;
 const git = (...args) => execFileSync('git', args, { cwd, encoding: 'utf8' }).trim();
-const run = () => execFileSync(process.execPath, [script], { cwd, env, stdio: 'pipe' });
+const run = (extraEnv = {}) => execFileSync(process.execPath, [script], { cwd, env: { ...env, ...extraEnv }, stdio: 'pipe' });
 beforeEach(() => {
   cwd = mkdtempSync(join(tmpdir(), 'curio-task-gate-'));
   git('init', '-q');
   git('-c', 'user.name=test', '-c', 'user.email=test@localhost', '-c', 'commit.gpgsign=false', 'commit', '-q', '--allow-empty', '-m', 'base');
-  env = { ...process.env, ZEE_TASK_BASE: git('rev-parse', 'HEAD'), PATH: `${cwd}:${process.env.PATH}` };
+  env = { ...process.env, ZEE_TASK_BASE: git('rev-parse', 'HEAD'), ZEE_GATE_COMMANDS: '', PATH: `${cwd}:${process.env.PATH}` };
   writeFileSync(join(cwd, 'pnpm'), '#!/bin/sh\necho "$*" >> commands\n', { mode: 0o700 });
 });
 afterEach(() => rmSync(cwd, { recursive: true, force: true }));
 
-it('builds once before running a changed spec and the related feature suite', () => {
+it('warms vendor only when missing and runs changed + related suites without a full 6-package build', () => {
   mkdirSync(join(cwd, 'e2e'));
   writeFileSync(join(cwd, 'e2e/new.spec.ts'), '');
   mkdirSync(join(cwd, 'components'));
   writeFileSync(join(cwd, 'components/SlideProposalDiff.tsx'), '');
-  // A newly authored spec may still be untracked when worker auto-commit is disabled.
   git('add', 'components');
   run();
   expect(readFileSync(join(cwd, 'commands'), 'utf8').trim().split('\n')).toEqual([
-    'build', 'exec playwright test e2e/new.spec.ts e2e/slide-proposal-review.spec.ts',
+    'build:vendor',
+    'exec playwright test e2e/new.spec.ts e2e/slide-proposal-review.spec.ts',
+  ]);
+
+  // With vendor already present (symlinked worktree) and new.spec.ts already run earlier in the gate:
+  writeFileSync(join(cwd, 'commands'), '');
+  mkdirSync(join(cwd, 'apps/server/vendor'), { recursive: true });
+  writeFileSync(join(cwd, 'apps/server/vendor/manifest.json'), '{}');
+  run({ ZEE_GATE_COMMANDS: 'pnpm exec playwright test e2e/new.spec.ts\npnpm zee:task:e2e' });
+  expect(readFileSync(join(cwd, 'commands'), 'utf8').trim().split('\n')).toEqual([
+    'exec playwright test e2e/slide-proposal-review.spec.ts',
   ]);
 });
 
@@ -44,10 +53,11 @@ it('requires identical skills and exercises docs publication without running eve
   writeFileSync(join(cwd, 'packages/curio-mcp/SKILL.md'), 'new');
   writeFileSync(join(cwd, 'skills/curio/SKILL.md'), 'old');
   git('add', 'README.md', 'packages', 'skills');
-  expect(run).toThrow();
+  expect(() => run()).toThrow();
   writeFileSync(join(cwd, 'skills/curio/SKILL.md'), 'new');
   run();
   expect(readFileSync(join(cwd, 'commands'), 'utf8').trim().split('\n')).toEqual([
-    'build', 'exec playwright test e2e/sandbox.spec.ts --grep renders the repo docs bundle offline',
+    'build:vendor',
+    'exec playwright test e2e/sandbox.spec.ts --grep renders the repo docs bundle offline',
   ]);
 });

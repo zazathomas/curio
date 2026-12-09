@@ -1,14 +1,43 @@
 {
   "worktree": {
     "autoDetect": false,
-    "setupCommands": ["pnpm install --frozen-lockfile --prefer-offline && pnpm --filter @curio/shared build"]
+    "symlinkPaths": [
+      "apps/server/vendor"
+    ],
+    "setupCommands": [
+      "pnpm install --frozen-lockfile --prefer-offline && pnpm --filter @curio/shared build"
+    ],
+    "portEnv": {
+      "E2E_PORT": 3210
+    },
+    "portStride": 10
   },
   "validation": {
-    "preflightCommands": ["pnpm test:pg:preflight"],
+    "preflightCommands": [
+      "pnpm test:pg:preflight"
+    ],
     "autoDetectTaskCommands": false,
-    "taskCommands": ["pnpm zee:task:e2e"],
-    "defaultCommands": ["pnpm typecheck", "pnpm lint", "pnpm test:sqlite", "pnpm test:pg", "pnpm test:e2e:built", "./scripts/helm-verify.sh"],
-    "maxParallel": 1,
-    "commandTimeoutMs": 900000
+    "taskCommands": [
+      "pnpm typecheck",
+      "pnpm zee:task:e2e"
+    ],
+    "defaultCommands": [
+      "pnpm typecheck",
+      "pnpm lint",
+      "./scripts/helm-verify.sh",
+      "pnpm test:sqlite",
+      "pnpm test:pg",
+      "pnpm test:e2e:built"
+    ],
+    "exclusivePatterns": [
+      "e2e",
+      "playwright",
+      "cypress",
+      "test:pg"
+    ],
+    "maxParallel": 3,
+    "failFast": true,
+    "failedFirstRetries": true,
+    "commandTimeoutMs": 600000
   }
 }
