@@ -17,6 +17,7 @@ Using ChatGPT or Claude in a browser? Follow the [web connector and skill setup 
 - [Tailscale Aperture (Upstream MCP Gateway)](#tailscale-aperture-upstream-mcp-gateway)
 - [Human CLI (`curio-mcp`)](#human-cli-curio-mcp)
 - [Review Handoffs, Pre-Share Checks & Source Pins](#review-handoffs-pre-share-checks--source-pins)
+  - [Proposals: Stale Bases, Linked Revisions & Reapply](#proposals-stale-bases-linked-revisions--reapply)
 - [Human Confirmations (`HL-2`) & Proposal Lock](#human-confirmations-hl-2--proposal-lock)
 
 ---
@@ -27,8 +28,8 @@ Tools whose required scope is missing from the calling credential are **omitted 
 
 | Scope | Default? | Grants |
 |---|---|---|
-| `curio:read` | Yes | `curio_get` (incl. `include_checks` findings), `curio_diff`, `curio_list`, `curio_versions`, `curio_sharing`, `curio_whoami`, `curio_comments_list`, `curio_proposals_list`, `curio_storage_read`; REST `GET …/checks` and `GET …/dependencies` |
-| `curio:write` | Yes | `curio_create`, `curio_patch`, `curio_update`, `curio_propose`, `curio_restore`, `curio_fork` |
+| `curio:read` | Yes | `curio_get` (incl. `include_checks` findings), `curio_diff`, `curio_list`, `curio_versions`, `curio_sharing`, `curio_whoami`, `curio_comments_list`, `curio_proposals_list` (incl. lineage and `reapply` eligibility), `curio_storage_read`; REST `GET …/checks` and `GET …/dependencies`. Proposal previews and proposal startup findings (`…/proposals/{id}/render`, `…/proposals/{id}/checks`) are browser-only and answer `403` for every token |
+| `curio:write` | Yes | `curio_create`, `curio_patch`, `curio_update`, `curio_propose`, `curio_proposal_reapply`, `curio_restore`, `curio_fork` |
 | `curio:export` | Yes | `curio_export` |
 | `curio:comment` | Opt-in (included in `curio-mcp login` default) | `curio_comment_add` |
 | `curio:share` | Opt-in | `curio_share`, `curio_revoke` |
@@ -345,6 +346,31 @@ How to read the outcomes:
 - `inconclusive` — the preview never signalled readiness within 8 s (category `timeout`). Re-running is reasonable; an artifact that legitimately takes longer than that to start cannot be checked this way.
 
 Findings are pinned to the version: a version outside the rolling retention window answers `404 version_pruned` on `curio_get`, and recording or reading a version that never existed is `404`. Findings never block sharing or merging. If a reviewer shares a version whose latest run is `error`, propose a fix against that exact version; the deployment's `curio_checks_*_total` counter `corrected_before_share` measures how often that happens before the next share.
+
+### Proposals: Stale Bases, Linked Revisions & Reapply
+
+A reviewer can preview a proposal's exact base version and exact staged output in the sandbox and run the same startup checks on the staged output before deciding whether to merge. Those **proposal findings belong to the proposal only**: they never become a published-version check, never change a share, never gate merging, and say nothing about visual correctness. They are recorded in the reviewer's browser and are readable only there — an agent token answers `403` on both proposal check routes, so never claim to have checked a proposal yourself; ask the reviewer what they saw. If a reviewer tells you a proposal of yours failed its startup check, stage the fix as a **linked revision**: `curio_propose` with `revises_proposal_id` set to the failed proposal's id and genuinely changed content (an identical resubmission is refused with `422 revision_unchanged`). The original stays untouched; merging the revision publishes a new version and supersedes every other open proposal, the original included.
+
+When the artifact moves past a proposal's `base_version`, do not force-merge and do not rewrite hunks by hand unless they no longer match. Every row of `curio_proposals_list` (and `GET …/proposals`) reports whether the original hunks can be applied again:
+
+| `reapply` | Meaning | Your move |
+|---|---|---|
+| `{ eligible: true, reason: null }` | The proposal is superseded, or open behind the current version, and still carries its search-and-replace hunks. | Call `curio_proposal_reapply` with the id and the `current_version` you just read. |
+| `reason: "not_stale"` | Open against the current version. | Merge or revise it; there is nothing to reapply. |
+| `reason: "no_patches"` | Staged from whole `content`/`files`, or created before hunks were stored. | Read the current version and stage a new proposal. |
+| `reason: "merged"` / `"rejected"` | Closed for good. | Nothing to reapply. |
+
+Reapplication creates a **new open proposal** against the current version, linked to the untouched original (`link_kind: "reapply"`, title `… (reapplied to v{N})`), and publishes nothing: an editor or owner still has to merge it. Every original hunk must match exactly once in the current version, so the result never overwrites intervening work.
+
+**`curio_proposal_reapply` arguments:**
+
+```json
+{"artifact":"quiet-harbor-4f2a","proposal_id":"<id whose reapply.eligible is true>","expected_current_version":5}
+```
+
+Read the errors before retrying: `409 version_conflict` (with `current_version` and the diff from the version you expected) means the artifact moved again — re-read and retry; `422 patch_failed` names the zero-based `index` of the first hunk that no longer matches exactly once, with nearby `candidates` lines or the ambiguous `match_lines`, and writes nothing — rewrite only that hunk against the current source and stage it as a new proposal; `409 reapply_ineligible` means someone merged, rejected, or reapplied the original first. `expected_current_version` is required: there is no implicit "current".
+
+The deployment's `curio_proposals_*_total` counters summarise what happens next: `corrected_by_revision` counts failed proposals whose explicitly linked, changed revision was later merged, and `reapplied` counts distinct *superseded* proposals recovered by reapplication (a stale-but-open proposal that is reapplied is not counted). Each original counts once.
 
 ### Declared source pins (REST)
 

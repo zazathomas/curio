@@ -114,6 +114,7 @@ Required unless `AUTH_MODE=local`. Without SMTP the fallback transport can print
 | `CAP_STORAGE` | `false` | Allow `storage` (per-artifact KV). See [Live artifacts](live-artifacts.md). |
 | `CAP_AI_COMPLETE` | `false` | Allow `ai.complete`. Requires the [In-Artifact AI](#in-artifact-ai) settings. |
 | `CAP_CONNECTORS` | `false` | Allow view-time MCP connectors and scheduled refreshes. |
+| `ARTIFACT_CHECKS_ENABLED` | `true` | Version-specific desktop/mobile browser checks in the reviewer's browser, proposal-scoped startup checks on staged HTML/React proposals, and their `curio_checks_*_total` / `curio_proposals_*_total` measurements. `false` hides the surface, answers every submission with `422 checks_disabled`, and pauses the measurements (Helm: `config.artifactChecksEnabled`). See [Review Measurements](monitoring.md#review-measurements). |
 | `ELICITATION_CLIENT_ALLOWLIST` | unset (any host) | MCP `clientInfo.name`s allowed to answer HL-2 confirmations inline through elicitation. |
 | `ELICITATION_TIMEOUT_MS` | `5000` | How long an inline elicitation waits before falling back to the queued approval. |
 
