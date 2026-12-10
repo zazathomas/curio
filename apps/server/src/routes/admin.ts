@@ -253,6 +253,7 @@ export function adminRoutes(deps: AdminRouteDeps): Hono<AppEnv> {
   /** Operator-only user search across email, display name, and verified aliases. */
   app.get('/api/v1/admin/users', async (c) => {
     const actor = c.get('actor');
+    deps.admin.requireOperator(actor);
     const query = parse(
       adminUserSearchQuerySchema.safeParse(Object.fromEntries(new URL(c.req.url).searchParams)),
     );

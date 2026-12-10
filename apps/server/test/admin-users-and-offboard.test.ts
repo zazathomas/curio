@@ -84,9 +84,12 @@ describe('GET /api/v1/admin/users — operator guards', () => {
     await seedUser(harness, 'searchable@example.com');
 
     expect((await search(harness, null, 'q=searchable')).status).toBe(403);
+    // Auth runs before query schema validation, so non-operators cannot probe parameter rules.
+    expect((await search(harness, null, 'limit=999')).status).toBe(403);
     const denied = await search(harness, member, 'q=searchable');
     expect(denied.status).toBe(403);
     expect(denied.body.error).toBe('access_denied');
+    expect((await search(harness, member, 'limit=999')).status).toBe(403);
 
     // Role ∩ scope: an operator's ordinary agent token still lacks `admin`.
     const plainToken = await mintToken(harness, ops.userId, ['curio:read']);
