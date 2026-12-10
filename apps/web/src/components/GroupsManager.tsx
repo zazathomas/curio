@@ -183,7 +183,12 @@ export function GroupsManager({ groups, loading, loadError, onRetryLoad, onGroup
     [],
   );
 
-  /** Drop local state for groups that are no longer in the list (they were deleted elsewhere). */
+  /**
+   * Drop local state for groups that are no longer in the list (they were deleted elsewhere),
+   * and reconcile cached rosters with it: when `member_count` no longer matches a loaded roster
+   * (membership changed elsewhere, e.g. by offboarding), reload it while it is on screen, or forget
+   * it while collapsed so the next expansion loads fresh rows instead of stale ones.
+   */
   useEffect(() => {
     const liveIds = new Set(groups.map((group) => group.id));
     setExpandedIds((current) => keepKeys(current, liveIds));
@@ -191,6 +196,20 @@ export function GroupsManager({ groups, loading, loadError, onRetryLoad, onGroup
     setMemberEmail((current) => keepKeys(current, liveIds));
     setPickedUsers((current) => keepKeys(current, liveIds));
     setMemberFeedback((current) => keepKeys(current, liveIds));
+    const stale = new Set<string>();
+    for (const group of groups) {
+      const roster = rosters[group.id];
+      if (roster?.status !== 'ready' || roster.members.length === group.member_count) continue;
+      if (expandedIds[group.id] === true) void loadMembers(group);
+      else stale.add(group.id);
+    }
+    if (stale.size > 0) {
+      setRosters((current) => {
+        const next = { ...current };
+        for (const id of stale) delete next[id];
+        return next;
+      });
+    }
   }, [groups]);
 
   const filtered = filterGroups(groups, query, sourceFilter);
@@ -265,8 +284,11 @@ export function GroupsManager({ groups, loading, loadError, onRetryLoad, onGroup
   const toggleMembers = (group: GroupSummary): void => {
     const expanded = expandedIds[group.id] === true;
     setExpandedIds((current) => ({ ...current, [group.id]: !expanded }));
-    // Members load on first expansion only; a later expansion reuses the roster.
-    if (!expanded && rosters[group.id]?.status !== 'ready') void loadMembers(group);
+    if (expanded) return;
+    // The roster loads on first expansion, and again whenever the list says membership changed
+    // since it was loaded (rows removed elsewhere must never linger on screen).
+    const roster = rosters[group.id];
+    if (roster?.status !== 'ready' || roster.members.length !== group.member_count) void loadMembers(group);
   };
 
   const startRename = (group: GroupSummary): void => {

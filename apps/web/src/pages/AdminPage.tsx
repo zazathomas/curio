@@ -1042,8 +1042,8 @@ export function AdminPage({ me }: AdminPageProps) {
         </div>
       </section>
 
-      <section className="border border-[var(--color-line)] bg-[var(--color-surface)] p-5" aria-labelledby="policy-heading">
-        <h2 id="policy-heading" className="font-mono text-base text-[var(--color-ink)]">
+      <section className="border border-[var(--color-line)] bg-[var(--color-surface)] p-5" aria-labelledby="policies-heading">
+        <h2 id="policies-heading" className="scroll-mt-28 font-mono text-base text-[var(--color-ink)]">
           Policy
         </h2>
         <p className="text-xs text-[var(--color-muted)]">
@@ -1281,7 +1281,7 @@ export function AdminPage({ me }: AdminPageProps) {
       </section>
 
       <section className="border border-[var(--color-line)] bg-[var(--color-surface)] p-5" aria-labelledby="offboarding-heading">
-        <h2 id="offboarding-heading" className="font-mono text-base text-[var(--color-ink)]">
+        <h2 id="offboarding-heading" className="scroll-mt-28 font-mono text-base text-[var(--color-ink)]">
           User offboarding & artifact takedown
         </h2>
         <div className="mt-3 grid gap-6 text-sm md:grid-cols-2">
@@ -1424,7 +1424,7 @@ export function AdminPage({ me }: AdminPageProps) {
       </section>
 
       <section className="border border-[var(--color-line)] bg-[var(--color-surface)] p-5" aria-labelledby="retention-heading">
-        <h2 id="retention-heading" className="font-mono text-base text-[var(--color-ink)]">
+        <h2 id="retention-heading" className="scroll-mt-28 font-mono text-base text-[var(--color-ink)]">
           Retention & legal hold
         </h2>
         <p className="mt-1 text-sm text-[var(--color-muted)]">
@@ -1524,7 +1524,7 @@ export function AdminPage({ me }: AdminPageProps) {
       </section>
 
       <section className="border border-[var(--color-line)] bg-[var(--color-surface)] p-5" aria-labelledby="groups-heading">
-        <h2 id="groups-heading" className="font-mono text-base text-[var(--color-ink)]">
+        <h2 id="groups-heading" className="scroll-mt-28 font-mono text-base text-[var(--color-ink)]">
           Groups & SCIM 2.0
         </h2>
         <p className="mt-1 text-sm text-[var(--color-muted)]">
@@ -1649,7 +1649,7 @@ export function AdminPage({ me }: AdminPageProps) {
       </section>
 
       <section className="border border-[var(--color-line)] bg-[var(--color-surface)] p-5" aria-labelledby="connectors-heading">
-        <h2 id="connectors-heading" className="font-mono text-base text-[var(--color-ink)]">
+        <h2 id="connectors-heading" className="scroll-mt-28 font-mono text-base text-[var(--color-ink)]">
           MCP connectors
         </h2>
         <p className="mt-1 text-sm text-[var(--color-muted)]">
@@ -1851,7 +1851,7 @@ export function AdminPage({ me }: AdminPageProps) {
       </section>
 
       <section className="border border-[var(--color-line)] bg-[var(--color-surface)] p-5" aria-labelledby="storage-heading">
-        <h2 id="storage-heading" className="font-mono text-base text-[var(--color-ink)]">
+        <h2 id="storage-heading" className="scroll-mt-28 font-mono text-base text-[var(--color-ink)]">
           Asset storage
         </h2>
         <p className="mt-1 text-sm text-[var(--color-muted)]">
@@ -1897,7 +1897,7 @@ export function AdminPage({ me }: AdminPageProps) {
       {/* UI-UX U6: audit log explorer — chips, text/actor/date filters, expandable rows. */}
       <section className="border border-[var(--color-line)] bg-[var(--color-surface)] p-5" aria-labelledby="audit-heading">
         <div className="flex flex-wrap items-center gap-2">
-          <h2 id="audit-heading" className="font-mono text-base text-[var(--color-ink)]">
+          <h2 id="audit-heading" className="scroll-mt-28 font-mono text-base text-[var(--color-ink)]">
             Audit log
           </h2>
           <button type="button" onClick={() => void verifyChain()} className="border border-[var(--color-line)] px-2 py-1 text-sm text-[var(--color-ink)] hover:bg-[var(--color-surface-hover)]">
