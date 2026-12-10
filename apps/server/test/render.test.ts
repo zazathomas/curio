@@ -1,9 +1,11 @@
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
+import { createContext, runInContext } from 'node:vm';
 import { afterEach, describe, expect, it } from 'vitest';
+import { bridgeMessageSchema, MAX_BRIDGE_LINK_URL_LENGTH, type Capability } from '@curio/shared';
 import { createHarness, jsonRequest, type Harness } from './helpers.js';
-import { buildRenderDocument, buildSrcdocCsp, resetVendorManifestCache } from '../src/services/render.js';
+import { buildCurioBootstrap, buildRenderDocument, buildSrcdocCsp, resetVendorManifestCache } from '../src/services/render.js';
 import { buildRenderCsp } from '../src/middleware/security.js';
 import { loadConfig } from '../src/config.js';
 
@@ -307,5 +309,386 @@ describe('vendored library subresource integrity (RD-4)', () => {
         expect((flowRes.body as { html: string }).html).toContain('/vendor/xyflow.css');
       },
     );
+  });
+});
+
+/* ------------- sandbox bootstrap: host-mediated external links (RD-6 curio:open-link) ------------- */
+
+/** The parts of a DOM node the bootstrap's click interceptor reads. */
+interface FakeNode {
+  nodeType: number;
+  tagName?: string;
+  parentNode?: FakeNode | null;
+  parentElement?: FakeNode | null;
+  getAttribute(name: string): string | null;
+  hasAttribute(name: string): boolean;
+}
+
+function element(tagName: string, attributes: Record<string, string> = {}, nodeType = 1): FakeNode {
+  return {
+    nodeType,
+    tagName,
+    parentNode: null,
+    parentElement: null,
+    getAttribute: (name) => (Object.hasOwn(attributes, name) ? attributes[name] ?? null : null),
+    hasAttribute: (name) => Object.hasOwn(attributes, name),
+  };
+}
+
+function nest(parent: FakeNode, ...children: FakeNode[]): void {
+  for (const child of children) {
+    child.parentNode = parent;
+    child.parentElement = parent;
+  }
+}
+
+interface FakeClick {
+  isTrusted: boolean;
+  button?: number;
+  detail?: number;
+  metaKey?: boolean;
+  ctrlKey?: boolean;
+  shiftKey?: boolean;
+  defaultPrevented: boolean;
+  preventDefaultCalls: number;
+  target: FakeNode;
+  composedPath?: () => unknown[];
+  preventDefault(): void;
+}
+
+/** A click as the browser delivers it to a bubble-phase window listener. */
+function click(target: FakeNode, overrides: Partial<FakeClick> = {}): FakeClick {
+  return {
+    isTrusted: true,
+    defaultPrevented: false,
+    preventDefaultCalls: 0,
+    target,
+    ...overrides,
+    preventDefault(): void {
+      this.preventDefaultCalls += 1;
+      this.defaultPrevented = true;
+    },
+  };
+}
+
+interface BootedBootstrap {
+  /** Runs every handler the bootstrap registered on `window` for an event type. */
+  fire(type: string, event: unknown): void;
+  listeners(type: string): { handler: (event: unknown) => void; capture?: boolean }[];
+  /** Everything posted on the MessageChannel port, in order. */
+  posted: unknown[];
+  /** Delivers `curio:init` with the port, as the host does on iframe `load`. */
+  connect(): void;
+  window: unknown;
+  document: unknown;
+}
+
+function bootBootstrap(options: { capabilities?: Capability[]; url?: unknown } = {}): BootedBootstrap {
+  const listeners: Record<string, { handler: (event: unknown) => void; capture?: boolean }[]> = {};
+  const posted: unknown[] = [];
+  const port = {
+    onmessage: null as ((event: { data: unknown }) => void) | null,
+    start() {},
+    postMessage(message: unknown) {
+      posted.push(message);
+    },
+  };
+  const window = {
+    innerWidth: 390,
+    innerHeight: 844,
+    addEventListener(type: string, handler: (event: unknown) => void, capture?: boolean) {
+      (listeners[type] ??= []).push({ handler, capture });
+    },
+    dispatchEvent: () => true,
+    location: { hash: '' },
+  };
+  const document = {
+    addEventListener() {},
+    documentElement: { scrollWidth: 0, scrollHeight: 0 },
+    body: { scrollWidth: 0, scrollHeight: 0 },
+  };
+  const context = createContext({
+    window,
+    document,
+    CustomEvent: class {
+      constructor(public type: string, public init?: unknown) {}
+    },
+    Map,
+    Set,
+    Object,
+    Array,
+    String,
+    Number,
+    Math,
+    JSON,
+    Date,
+    Promise,
+    TypeError,
+    Error,
+    isFinite,
+    setTimeout,
+    clearTimeout,
+    console,
+    NodeFilter: { SHOW_TEXT: 4 },
+    URL: options.url ?? URL,
+  });
+  const script = buildCurioBootstrap(options.capabilities ?? []).replace(/^<script>\n/, '').replace(/<\/script>$/, '');
+  runInContext(script, context);
+  return {
+    fire: (type, event) => {
+      for (const entry of listeners[type] ?? []) entry.handler(event);
+    },
+    listeners: (type) => listeners[type] ?? [],
+    posted,
+    connect: () => {
+      for (const entry of listeners.message ?? []) entry.handler({ data: { type: 'curio:init' }, ports: [port] });
+    },
+    window,
+    document,
+  };
+}
+
+/** `<body><a href=...><span>label</span></a></body>` under the booted document, returning the anchor and its child. */
+function anchorTree(boot: BootedBootstrap, attributes: Record<string, string>): { body: FakeNode; anchor: FakeNode; child: FakeNode } {
+  const body = element('body');
+  const anchor = element('a', attributes);
+  const child = element('span');
+  nest(body, anchor);
+  nest(anchor, child);
+  body.parentNode = boot.document as FakeNode;
+  return { body, anchor, child };
+}
+
+function openLinkRequests(boot: BootedBootstrap): unknown[] {
+  return boot.posted.filter((message) => (message as { type?: string } | null)?.type === 'curio:open-link');
+}
+
+describe('sandbox bootstrap: host-mediated external links (RD-6 curio:open-link)', () => {
+  it('forwards a trusted primary click on an explicit http(s) link, nested child, or SVG anchor as its canonical URL', () => {
+    const boot = bootBootstrap();
+    boot.connect();
+    // One bubble-phase listener on window: element, document and React listeners run first.
+    expect(boot.listeners('click')).toHaveLength(1);
+    expect(boot.listeners('click')[0]?.capture).not.toBe(true);
+
+    const cases: Array<[description: string, attributes: Record<string, string>, innerTag: string, url: string]> = [
+      ['plain https link', { href: 'https://example.com/docs?q=1#top' }, 'span', 'https://example.com/docs?q=1#top'],
+      ['target=_blank link', { href: 'https://example.com', target: '_blank' }, 'span', 'https://example.com/'],
+      ['plain http link', { href: 'http://example.com/guide?step=2#setup' }, 'span', 'http://example.com/guide?step=2#setup'],
+      ['SVG anchor', { href: 'https://example.com/diagram', target: '_blank' }, 'text', 'https://example.com/diagram'],
+      ['padded mixed-case scheme and host', { href: '  HTTPS://Example.COM/Docs  ' }, 'span', 'https://example.com/Docs'],
+      ['default port and a space in the path', { href: 'https://example.com:443/a b' }, 'span', 'https://example.com/a%20b'],
+    ];
+    for (const [description, attributes, innerTag, url] of cases) {
+      const { anchor, child } = anchorTree(boot, attributes);
+      child.tagName = innerTag;
+      // A nested child is the click target: the enclosing anchor is what carries the href.
+      const event = click(child, { composedPath: () => [child, anchor, boot.document, boot.window] });
+      boot.fire('click', event);
+      expect(event.defaultPrevented, description).toBe(true);
+      expect(event.preventDefaultCalls, description).toBe(1);
+      expect(openLinkRequests(boot).at(-1), description).toEqual({ type: 'curio:open-link', url });
+      // Nothing is ever sent that the host's schema would refuse.
+      expect(bridgeMessageSchema.safeParse(boot.posted.at(-1)).success, description).toBe(true);
+    }
+    expect(openLinkRequests(boot)).toHaveLength(cases.length);
+
+    // Clicking the anchor itself (not a child) is the same request.
+    const direct = anchorTree(boot, { href: 'https://example.com/direct' });
+    const event = click(direct.anchor, { composedPath: () => [direct.anchor, direct.body, boot.document, boot.window] });
+    boot.fire('click', event);
+    expect(event.defaultPrevented).toBe(true);
+    expect(openLinkRequests(boot).at(-1)).toEqual({ type: 'curio:open-link', url: 'https://example.com/direct' });
+  });
+
+  it('treats Enter on a focused link and Cmd/Ctrl/Shift+click as primary clicks', () => {
+    const boot = bootBootstrap();
+    boot.connect();
+    const variants: Partial<FakeClick>[] = [
+      { button: 0, detail: 0 },
+      { button: 0, metaKey: true },
+      { button: 0, ctrlKey: true },
+      { button: 0, shiftKey: true },
+      { button: 0, metaKey: true, shiftKey: true },
+      { button: undefined },
+    ];
+    for (const [index, variant] of variants.entries()) {
+      const { child, anchor } = anchorTree(boot, { href: `https://example.com/variant/${index}` });
+      const event = click(child, { composedPath: () => [child, anchor], ...variant });
+      boot.fire('click', event);
+      expect(event.defaultPrevented).toBe(true);
+      expect(openLinkRequests(boot).at(-1)).toEqual({
+        type: 'curio:open-link',
+        url: `https://example.com/variant/${index}`,
+      });
+    }
+    expect(openLinkRequests(boot)).toHaveLength(variants.length);
+  });
+
+  it('walks event.target up through parentNode, then parentElement, when composedPath is unavailable', () => {
+    const boot = bootBootstrap();
+    boot.connect();
+    const first = anchorTree(boot, { href: 'https://example.com/parent-node' });
+    const viaParentNode = click(first.child);
+    boot.fire('click', viaParentNode);
+    expect(viaParentNode.defaultPrevented).toBe(true);
+    expect(openLinkRequests(boot).at(-1)).toEqual({ type: 'curio:open-link', url: 'https://example.com/parent-node' });
+
+    // A node whose parentNode is null falls back to parentElement.
+    const second = anchorTree(boot, { href: 'https://example.com/parent-element' });
+    second.child.parentNode = null;
+    second.anchor.parentNode = null;
+    second.body.parentNode = null;
+    const viaParentElement = click(second.child);
+    boot.fire('click', viaParentElement);
+    expect(viaParentElement.defaultPrevented).toBe(true);
+    expect(openLinkRequests(boot).at(-1)).toEqual({
+      type: 'curio:open-link',
+      url: 'https://example.com/parent-element',
+    });
+
+    // The walk stops at document and window without throwing when no anchor encloses the target.
+    for (const target of [first.body, boot.document, boot.window]) {
+      const miss = click(target as FakeNode);
+      expect(() => boot.fire('click', miss)).not.toThrow();
+      expect(miss.defaultPrevented).toBe(false);
+    }
+    expect(openLinkRequests(boot)).toHaveLength(2);
+  });
+
+  it('skips non-element nodes such as an open shadow root in the composed path', () => {
+    const boot = bootBootstrap();
+    boot.connect();
+    const { anchor, child } = anchorTree(boot, { href: 'https://example.com/shadow' });
+    const shadowRoot = element('#shadow-root', {}, 11);
+    const event = click(child, { composedPath: () => [child, shadowRoot, anchor, boot.document, boot.window] });
+    boot.fire('click', event);
+    expect(event.defaultPrevented).toBe(true);
+    expect(openLinkRequests(boot)).toEqual([{ type: 'curio:open-link', url: 'https://example.com/shadow' }]);
+  });
+
+  it('never touches untrusted, already-cancelled, non-primary, download, or non-http(s) clicks', () => {
+    const boot = bootBootstrap();
+    boot.connect();
+    const external = { href: 'https://example.com/ok' };
+    const ignored: Array<[description: string, attributes: Record<string, string>, overrides: Partial<FakeClick>]> = [
+      ['synthetic (element.click())', external, { isTrusted: false }],
+      ['cancelled by an artifact listener', external, { defaultPrevented: true }],
+      ['middle button', external, { button: 1 }],
+      ['right button', external, { button: 2 }],
+      ['download attribute (empty)', { href: 'https://example.com/report.pdf', download: '' }, {}],
+      ['download attribute (named)', { href: 'https://example.com/report.pdf', download: 'report.pdf' }, {}],
+      ['anchor without href', { name: 'bookmark' }, {}],
+      ['fragment only', { href: '#section-2' }, {}],
+      ['root-relative path', { href: '/docs/getting-started' }, {}],
+      ['relative path', { href: 'next-page.html' }, {}],
+      ['parent-relative path', { href: '../up' }, {}],
+      ['protocol-relative', { href: '//cdn.example.com/library.js' }, {}],
+      ['mailto:', { href: 'mailto:someone@example.com' }, {}],
+      ['javascript:', { href: 'javascript:alert(1)' }, {}],
+      ['data:', { href: 'data:text/html,<b>x</b>' }, {}],
+      ['blob:', { href: 'blob:https://example.com/6f1c2a' }, {}],
+      ['ftp:', { href: 'ftp://example.com/pub' }, {}],
+      ['https without the //', { href: 'https:example.com' }, {}],
+      ['empty href', { href: '' }, {}],
+    ];
+    for (const [description, attributes, overrides] of ignored) {
+      const { child, anchor } = anchorTree(boot, attributes);
+      const event = click(child, { composedPath: () => [child, anchor], ...overrides });
+      const before = boot.posted.length;
+      boot.fire('click', event);
+      // No preventDefault(): the frame keeps whatever default handling the browser gives it.
+      expect(event.preventDefaultCalls, description).toBe(0);
+      if (!overrides.defaultPrevented) expect(event.defaultPrevented, description).toBe(false);
+      expect(boot.posted.length, description).toBe(before);
+    }
+    expect(openLinkRequests(boot)).toEqual([]);
+
+    // Elements that are not anchors at all.
+    const body = anchorTree(boot, {}).body;
+    const outside = click(element('button'), { composedPath: () => [body] });
+    const target = outside.target;
+    target.parentNode = body;
+    boot.fire('click', outside);
+    expect(outside.defaultPrevented).toBe(false);
+    expect(openLinkRequests(boot)).toEqual([]);
+  });
+
+  it('blocks the frame\'s own navigation for malformed, credentialed, and overlong http(s) links without forwarding them', () => {
+    const boot = bootBootstrap();
+    boot.connect();
+    const blocked: Array<[description: string, href: string]> = [
+      ['scheme only', 'https://'],
+      ['host with a forbidden character', 'https://exa mple.com/'],
+      ['user and password', 'https://user:pass@example.com/'],
+      ['user only', 'https://user@example.com/'],
+      ['trusted-looking host spoof', 'https://trusted.example.com@evil.example.com/'],
+      ['longer than MAX_BRIDGE_LINK_URL_LENGTH', `https://example.com/${'a'.repeat(MAX_BRIDGE_LINK_URL_LENGTH)}`],
+    ];
+    for (const [description, href] of blocked) {
+      const { anchor } = anchorTree(boot, { href });
+      const event = click(anchor, { composedPath: () => [anchor] });
+      boot.fire('click', event);
+      // Refused links are still cancelled: the sandbox must not navigate to them itself.
+      expect(event.defaultPrevented, description).toBe(true);
+      expect(event.preventDefaultCalls, description).toBe(1);
+    }
+    expect(openLinkRequests(boot)).toEqual([]);
+
+    // The limit applies to the canonical URL: a path with a space grows by two characters.
+    const longest = `https://example.com/a b${'a'.repeat(MAX_BRIDGE_LINK_URL_LENGTH - 'https://example.com/a%20b'.length)}`;
+    const atLimit = anchorTree(boot, { href: longest });
+    const accepted = click(atLimit.anchor, { composedPath: () => [atLimit.anchor] });
+    boot.fire('click', accepted);
+    const sent = openLinkRequests(boot).at(-1) as { url: string };
+    expect(sent.url).toHaveLength(MAX_BRIDGE_LINK_URL_LENGTH);
+    expect(bridgeMessageSchema.safeParse(boot.posted.at(-1)).success).toBe(true);
+  });
+
+  it('refuses a canonical URL that carries an ASCII control character', () => {
+    // `new URL()` strips tabs and newlines and percent-encodes other control characters, so
+    // the guard is exercised with a parser that reports one.
+    const ReportingUrl = class {
+      constructor() {
+        return { protocol: 'https:', hostname: 'example.com', username: '', password: '', href: 'https://example.com/\u0007' };
+      }
+    };
+    const boot = bootBootstrap({ url: ReportingUrl });
+    boot.connect();
+    const { anchor } = anchorTree(boot, { href: 'https://example.com/bell' });
+    const event = click(anchor, { composedPath: () => [anchor] });
+    boot.fire('click', event);
+    expect(event.defaultPrevented).toBe(true);
+    expect(openLinkRequests(boot)).toEqual([]);
+  });
+
+  it('buffers a link clicked before the bridge connects and flushes it on curio:init', () => {
+    const boot = bootBootstrap();
+    const { anchor } = anchorTree(boot, { href: 'https://example.com/early' });
+    const event = click(anchor, { composedPath: () => [anchor] });
+    boot.fire('click', event);
+    expect(event.defaultPrevented).toBe(true);
+    expect(boot.posted).toEqual([]);
+    boot.connect();
+    expect(boot.posted).toEqual([
+      { type: 'curio:open-link', url: 'https://example.com/early' },
+      { type: 'curio:ready' },
+    ]);
+  });
+
+  it('intercepts links with and without capabilities and never widens the sandbox', () => {
+    for (const capabilities of [[], ['downloads', 'storage', 'ai.complete', 'connectors']] as Capability[][]) {
+      const boot = bootBootstrap({ capabilities });
+      boot.connect();
+      const { anchor } = anchorTree(boot, { href: 'https://example.com/caps' });
+      boot.fire('click', click(anchor, { composedPath: () => [anchor] }));
+      expect(openLinkRequests(boot)).toEqual([{ type: 'curio:open-link', url: 'https://example.com/caps' }]);
+    }
+    const bootstrap = buildCurioBootstrap([]);
+    expect(bootstrap).toContain('window.addEventListener("click", function (event) {');
+    expect(bootstrap).toContain('send({ type: "curio:open-link", url: parsed.href });');
+    for (const relaxation of ['allow-popups', 'allow-top-navigation', 'allow-same-origin', 'link.href']) {
+      expect(bootstrap).not.toContain(relaxation);
+    }
   });
 });

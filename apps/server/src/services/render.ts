@@ -26,7 +26,7 @@ import type { AppConfig } from '../config.js';
 import type { Repo } from '../db/repo.js';
 import type { ArtifactVersion } from '../db/types.js';
 import type { Capability } from '@curio/shared';
-import { MIME, VENDOR_IMPORT_MAP } from '@curio/shared';
+import { MAX_BRIDGE_LINK_URL_LENGTH, MIME, VENDOR_IMPORT_MAP } from '@curio/shared';
 import type { PolicyValues } from './policy.js';
 import { cdnSources } from '../middleware/security.js';
 
@@ -721,6 +721,60 @@ ${snapshotApi}
       if (event.defaultPrevented) return;
       send({ type: "curio:shortcut", key: key, meta: false, ctrl: false });
     }, 0);
+  });
+  // RD-6: host-mediated external links. A sandbox="allow-scripts" frame cannot open a
+  // new tab, and a plain link would otherwise navigate the frame itself to another site, so
+  // a trusted click on an explicit http(s) link is forwarded to the host, which shows the
+  // destination for the viewer's confirmation before opening it in a new tab. No capability
+  // or policy gates this: the artifact never gains anything, it only stops losing its links.
+  function isLinkWithHref(node) {
+    if (!node || node.nodeType !== 1 || typeof node.getAttribute !== "function") return false;
+    if (String(node.tagName || "").toLowerCase() !== "a") return false;
+    return typeof node.getAttribute("href") === "string";
+  }
+  // The nearest enclosing <a href> (HTML or SVG) of the event's target, through open shadow
+  // roots when the browser exposes the full composed path.
+  function enclosingLink(event) {
+    if (typeof event.composedPath === "function") {
+      var path = event.composedPath();
+      for (var i = 0; i < path.length; i += 1) {
+        if (isLinkWithHref(path[i])) return path[i];
+      }
+      return null;
+    }
+    var node = event.target;
+    while (node && node !== document && node !== window) {
+      if (isLinkWithHref(node)) return node;
+      node = node.parentNode || node.parentElement;
+    }
+    return null;
+  }
+  window.addEventListener("click", function (event) {
+    // Synthetic clicks (element.click(), dispatchEvent) are not viewer intent, and a click the
+    // artifact already cancelled is the artifact's to handle. Only the primary button opens a
+    // link; Cmd/Ctrl/Shift+click and Enter on a focused link all arrive as button 0.
+    if (!event || !event.isTrusted || event.defaultPrevented) return;
+    if (typeof event.button === "number" && event.button !== 0) return;
+    var link = enclosingLink(event);
+    if (!link || link.hasAttribute("download")) return;
+    // Read the attribute itself, never the element's resolved href property: that is anchored to the
+    // frame's own base (about:srcdoc or the render origin) and would absolutize every link.
+    var raw = String(link.getAttribute("href")).trim();
+    // Only an explicit http:// or https:// URL is host-mediated. Fragments, relative and
+    // protocol-relative paths, mailto:, javascript:, data: and blob: targets stay with the frame.
+    if (!/^(?:https?:\\/\\/)/i.test(raw)) return;
+    // Past this point the click never navigates the frame, whether or not the host accepts the
+    // link: the sandbox would otherwise load the destination in place of the artifact.
+    event.preventDefault();
+    var parsed = null;
+    try { parsed = new URL(raw); } catch (err) { return; }
+    if (!parsed) return;
+    var safe = (parsed.protocol === "http:" || parsed.protocol === "https:") &&
+      parsed.hostname.length > 0 && !parsed.username && !parsed.password &&
+      parsed.href.length <= ${MAX_BRIDGE_LINK_URL_LENGTH} &&
+      !/[\\u0000-\\u001f\\u007f]/.test(parsed.href);
+    if (!safe) return;
+    send({ type: "curio:open-link", url: parsed.href });
   });
   window.addEventListener("message", handleInit);
   // Capture phase: resource load failures (a broken image, a blocked stylesheet, a missing bundle
