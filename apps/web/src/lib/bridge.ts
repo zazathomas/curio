@@ -740,6 +740,8 @@ export function connectBridge(iframe: HTMLIFrameElement, options: BridgeOptions)
         settleSnapshot(message);
         return;
       }
+      // Fail closed: a message type this host does not handle is dropped, never treated as a download.
+      if (message.type !== 'curio:download') return;
       // Download requests are capability-gated (RT-1, RT-3).
       if (!options.capabilities.includes('downloads')) {
         channel?.port1.postMessage({
