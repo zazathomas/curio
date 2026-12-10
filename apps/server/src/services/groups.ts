@@ -142,7 +142,11 @@ export class GroupService {
   }
 
   /** Add a member by user id or email (SCIM sends ids, the admin UI sends emails). */
-  async addMember(actor: Actor, groupId: string, target: { userId?: string; email?: string }): Promise<GroupMemberView> {
+  async addMember(
+    actor: Actor,
+    groupId: string,
+    target: { userId?: string; email?: string },
+  ): Promise<{ member: GroupMemberView; alreadyMember: boolean }> {
     const group = await this.deps.repo.findGroupById(groupId);
     if (!group) throw notFound('Group not found.');
     const user = target.userId
@@ -151,9 +155,19 @@ export class GroupService {
         ? await this.deps.repo.findUserByAnyEmail(target.email)
         : undefined;
     if (!user) throw notFound('User not found.');
-    await this.deps.repo.addGroupMember({ groupId, userId: user.id, addedAt: Date.now() });
+    const addedAt = Date.now();
+    const inserted = await this.deps.repo.addGroupMember({ groupId, userId: user.id, addedAt });
+    // A duplicate add is a no-op: it writes no second audit row and keeps the original
+    // `added_at`, so the roster never shows a re-added date that never happened.
+    if (!inserted) {
+      const existing = await this.deps.repo.findGroupMember(groupId, user.id);
+      return {
+        member: { user_id: user.id, email: user.email, added_at: existing?.addedAt ?? addedAt },
+        alreadyMember: true,
+      };
+    }
     await this.audit(actor, 'group.member_added', { group: group.name, target_email: user.email });
-    return { user_id: user.id, email: user.email, added_at: Date.now() };
+    return { member: { user_id: user.id, email: user.email, added_at: addedAt }, alreadyMember: false };
   }
 
   /**

@@ -1024,10 +1024,29 @@ export const policyUpdateSchema = z
 
 export const offboardSchema = z
   .object({
+    /** New owner for the offboarded user's artifacts, by user id (UUID). */
     transfer_to: z.string().uuid().optional(),
+    /** New owner by primary email or verified alias (the admin console's email picker). */
+    transfer_to_email: emailSchema.optional(),
     reason: z.string().trim().max(500).optional(),
     /** Delete artifacts under legal hold too (audited as an override). Without it, held artifacts are left in place. */
     force_legal_hold: z.boolean().optional(),
+  })
+  .strict()
+  .refine((value) => !(value.transfer_to && value.transfer_to_email), {
+    message: 'Provide either transfer_to or transfer_to_email, not both.',
+    path: ['transfer_to_email'],
+  });
+
+/**
+ * `GET /api/v1/admin/users` — operator-only user search. `q` matches the primary email,
+ * display name, and verified aliases (email, name, and alias substrings); an empty `q`
+ * lists users by email.
+ */
+export const adminUserSearchQuerySchema = z
+  .object({
+    q: z.string().trim().max(200).default(''),
+    limit: z.coerce.number().int().min(1).max(50).default(20),
   })
   .strict();
 

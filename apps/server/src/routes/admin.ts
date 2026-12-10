@@ -4,6 +4,7 @@
 
 import { Hono } from 'hono';
 import {
+  adminUserSearchQuerySchema,
   connectorCreateSchema,
   connectorUpdateSchema,
   groupCreateSchema,
@@ -183,7 +184,9 @@ export function adminRoutes(deps: AdminRouteDeps): Hono<AppEnv> {
     deps.admin.requireOperator(actor);
     if (!deps.groups) return c.json({ error: 'groups_disabled' }, 503);
     const body = parse(groupMemberSchema.safeParse(await c.req.json().catch(() => ({}))));
-    return c.json({ member: await deps.groups.addMember(actor, c.req.param('id'), body) }, 201);
+    const result = await deps.groups.addMember(actor, c.req.param('id'), body);
+    // `already_member` lets the console tell a fresh add from a no-op without guessing.
+    return c.json({ member: result.member, already_member: result.alreadyMember }, 201);
   });
 
   app.delete('/api/v1/admin/groups/:id/members', async (c) => {
@@ -245,10 +248,25 @@ export function adminRoutes(deps: AdminRouteDeps): Hono<AppEnv> {
     return c.json({ policy: result.policy, reconciliation: result.reconciliation });
   });
 
+  /* ------------------------------ users ----------------------------------- */
+
+  /** Operator-only user search across email, display name, and verified aliases. */
+  app.get('/api/v1/admin/users', async (c) => {
+    const actor = c.get('actor');
+    const query = parse(
+      adminUserSearchQuerySchema.safeParse(Object.fromEntries(new URL(c.req.url).searchParams)),
+    );
+    return c.json({ users: await deps.admin.searchUsers(actor, query) });
+  });
+
   app.post('/api/v1/admin/users/:id/offboard', async (c) => {
     const actor = requireActor(c);
     const body = parse(offboardSchema.safeParse(await c.req.json().catch(() => ({}))));
-    const result = await deps.admin.offboard(actor, c.req.param('id'), body.transfer_to, {
+    // `:id` may be a user id, primary email, or verified alias (the email picker's value).
+    const result = await deps.admin.offboard(actor, c.req.param('id'), {
+      transferTo: body.transfer_to,
+      transferToEmail: body.transfer_to_email,
+      reason: body.reason,
       forceLegalHold: body.force_legal_hold === true,
     });
     return c.json(result);

@@ -82,6 +82,15 @@ function normalizeEmail(email: string): string {
   return email.trim().toLowerCase();
 }
 
+/**
+ * Escape a user-typed fragment for LIKE with a single-backslash ESCAPE literal: backslash,
+ * `%` and `_` lose their wildcard meaning, so a search for `%` or `_` never widens into
+ * "every row". SQLite and Postgres both accept the clause verbatim.
+ */
+function escapeLike(value: string): string {
+  return value.replace(/[\\%_]/g, (char) => `\\${char}`);
+}
+
 function mapAlias(row: Record<string, unknown>): UserAlias {
   return {
     email: String(row.email),
@@ -751,6 +760,42 @@ export class Repo {
     const rows = await this.query.all<Record<string, unknown>>(
       sql`SELECT * FROM users ORDER BY created_at ASC, id ASC${limitClause}`,
     );
+    return rows.map(mapUser);
+  }
+
+  /**
+   * Operator user search: matches the primary email, display name, and verified aliases,
+   * case-insensitively on both dialects (`LOWER` + `LIKE ... ESCAPE`, never `ILIKE`).
+   * Exact email hits rank first, then email-prefix hits, then every other match; ties break on
+   * `LOWER(email), id` so results are stable. An empty query lists users in that same order.
+   */
+  async searchUsers(query: string, limit: number): Promise<User[]> {
+    const needle = normalizeEmail(query);
+    const order = sql`ORDER BY LOWER(u.email) ASC, u.id ASC LIMIT ${limit}`;
+    if (needle === '') {
+      const rows = await this.query.all<Record<string, unknown>>(sql`SELECT u.* FROM users u ${order}`);
+      return rows.map(mapUser);
+    }
+    const contains = `%${escapeLike(needle)}%`;
+    const prefix = `${escapeLike(needle)}%`;
+    const matches = (column: SQL) => sql`${column} LIKE ${contains} ESCAPE '\\'`;
+    const rows = await this.query.all<Record<string, unknown>>(sql`
+      SELECT u.* FROM users u
+      WHERE ${matches(sql`LOWER(u.email)`)}
+        OR ${matches(sql`LOWER(COALESCE(u.display_name, ''))`)}
+        OR EXISTS (
+          SELECT 1 FROM user_aliases a
+          WHERE a.user_id = u.id AND ${matches(sql`LOWER(a.email)`)}
+        )
+      ORDER BY
+        CASE
+          WHEN LOWER(u.email) = ${needle} THEN 0
+          WHEN LOWER(u.email) LIKE ${prefix} ESCAPE '\\' THEN 1
+          ELSE 2
+        END ASC,
+        LOWER(u.email) ASC,
+        u.id ASC
+      LIMIT ${limit}`);
     return rows.map(mapUser);
   }
 
@@ -3520,10 +3565,21 @@ export class Repo {
     return changes > 0;
   }
 
-  async addGroupMember(member: GroupMember): Promise<void> {
-    await this.query.run(sql`INSERT INTO group_members (group_id, user_id, added_at)
-      VALUES (${member.groupId}, ${member.userId}, ${member.addedAt})
-      ON CONFLICT (group_id, user_id) DO NOTHING`);
+  /** `true` when the membership row was inserted; `false` when the user was already in the group. */
+  async addGroupMember(member: GroupMember): Promise<boolean> {
+    const { changes } = await this.query.run(
+      sql`INSERT INTO group_members (group_id, user_id, added_at)
+        VALUES (${member.groupId}, ${member.userId}, ${member.addedAt})
+        ON CONFLICT (group_id, user_id) DO NOTHING`,
+    );
+    return changes > 0;
+  }
+
+  async findGroupMember(groupId: string, userId: string): Promise<GroupMember | undefined> {
+    const row = await this.query.get<Record<string, unknown>>(
+      sql`SELECT * FROM group_members WHERE group_id = ${groupId} AND user_id = ${userId}`,
+    );
+    return row ? mapGroupMember(row) : undefined;
   }
 
   async removeGroupMember(groupId: string, userId: string): Promise<boolean> {
