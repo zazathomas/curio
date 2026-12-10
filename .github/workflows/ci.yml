@@ -65,7 +65,8 @@ jobs:
 
   test-sqlite:
     name: Unit & API tests (SQLite)
-    runs-on: ubuntu-latest
+    # Pin Ubuntu 24.04: Playwright 1.56 install-deps fails on Ubuntu 26.04.
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
         with:
@@ -128,7 +129,8 @@ jobs:
 
   e2e:
     name: Playwright E2E & sandbox security (${{ matrix.shard }}/2)
-    runs-on: ubuntu-latest
+    # Pin Ubuntu 24.04: Playwright 1.56 install-deps fails on Ubuntu 26.04.
+    runs-on: ubuntu-24.04
     strategy:
       fail-fast: false
       matrix:
