@@ -94,6 +94,16 @@ describe('config guards', () => {
       SMTP_HOST: 'smtp.test',
     });
     expect(hybrid.AUTH_MODE).toBe('hybrid');
+    expect(hybrid.OIDC_REQUIRE_EMAIL_VERIFIED).toBe(true);
+
+    const relaxed = loadConfig({
+      ...base,
+      AUTH_MODE: 'oidc',
+      OIDC_ISSUER: 'https://issuer.example.com',
+      OIDC_CLIENT_ID: 'client',
+      OIDC_REQUIRE_EMAIL_VERIFIED: 'false',
+    });
+    expect(relaxed.OIDC_REQUIRE_EMAIL_VERIFIED).toBe(false);
   });
 
   it('requires SMTP in production magic-link mode', () => {

@@ -20,6 +20,22 @@ import type { Broker } from './broker.js';
 
 export type MagicLinkPurpose = 'signin' | 'invite' | 'alias';
 
+/**
+ * Evaluate the OIDC `email_verified` ID token claim.
+ *
+ * - `true` / `"true"` is always accepted.
+ * - Explicit `false` / `"false"` is always rejected, even when `OIDC_REQUIRE_EMAIL_VERIFIED=false`,
+ *   so an IdP that emits the claim cannot allow unverified accounts to hijack email grants.
+ * - An omitted (`undefined` / `null`) claim is accepted only when `requireEmailVerified` is `false`.
+ * - Any other unexpected value fails closed.
+ */
+export function isOidcEmailVerified(claim: unknown, requireEmailVerified: boolean): boolean {
+  if (claim === true || claim === 'true') return true;
+  if (claim === false || claim === 'false') return false;
+  if (claim === undefined || claim === null) return !requireEmailVerified;
+  return false;
+}
+
 export interface IssueMagicLinkInput {
   email: string;
   purpose: MagicLinkPurpose;
@@ -454,8 +470,16 @@ export class AuthService {
       this.logger.warn('oidc_callback_failed', { message: (error as Error).message });
       return { ok: false, reason: 'invalid_grant' };
     }
+    return this.completeOidcClaims(claims, meta);
+  }
+
+  /** Validate OIDC ID token claims, provision/match the user, and mint an OIDC session. */
+  async completeOidcClaims(
+    claims: Record<string, unknown>,
+    meta: RequestMeta,
+  ): Promise<{ ok: true; user: User; session: Session; token: string } | { ok: false; reason: string }> {
     const email = typeof claims.email === 'string' ? claims.email.trim().toLowerCase() : null;
-    const emailVerified = claims.email_verified === true || claims.email_verified === 'true';
+    const emailVerified = isOidcEmailVerified(claims.email_verified, this.config.OIDC_REQUIRE_EMAIL_VERIFIED);
     if (!email || !emailVerified) return { ok: false, reason: 'email_unverified' };
     const displayName = typeof claims.name === 'string' ? claims.name : null;
     const user = await this.provisionUser(email, displayName);

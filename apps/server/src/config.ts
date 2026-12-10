@@ -155,6 +155,7 @@ const envSchema = z.object({
   OIDC_ISSUER: z.string().optional(),
   OIDC_CLIENT_ID: z.string().optional(),
   OIDC_CLIENT_SECRET: z.string().optional(),
+  OIDC_REQUIRE_EMAIL_VERIFIED: boolFromEnv(true),
   SMTP_HOST: z.string().optional(),
   SMTP_PORT: intFromEnv(587, 1),
   SMTP_USER: z.string().optional(),
@@ -370,6 +371,11 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
   if ((values.AUTH_MODE === 'oidc' || values.AUTH_MODE === 'hybrid') && (!values.OIDC_ISSUER || !values.OIDC_CLIENT_ID)) {
     throw new Error(
       `AUTH_MODE=${values.AUTH_MODE} requires OIDC_ISSUER and OIDC_CLIENT_ID (and OIDC_CLIENT_SECRET for confidential clients).`,
+    );
+  }
+  if ((values.AUTH_MODE === 'oidc' || values.AUTH_MODE === 'hybrid') && !values.OIDC_REQUIRE_EMAIL_VERIFIED) {
+    console.warn(
+      '[curio] WARNING: OIDC_REQUIRE_EMAIL_VERIFIED=false. OIDC ID tokens without an email_verified claim will be accepted (explicit email_verified=false is still rejected).',
     );
   }
 

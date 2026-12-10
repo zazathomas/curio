@@ -30,6 +30,7 @@ urls:
 config:
   nodeEnv: production
   authMode: magic_link
+  oidcRequireEmailVerified: true
   logLevel: info
   policyPublicLinks: false
   policyEmailDomains: ""

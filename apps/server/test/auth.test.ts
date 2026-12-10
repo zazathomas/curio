@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { createHarness, jsonRequest, type Harness } from './helpers.js';
 import { hashToken } from '../src/services/crypto.js';
+import { isOidcEmailVerified } from '../src/services/auth.js';
 import type { Grant } from '../src/db/types.js';
 
 let harness: Harness | undefined;
@@ -71,6 +72,89 @@ describe('OIDC behind a TLS-terminating proxy', () => {
       'state-cookie',
       expect.any(Object),
     );
+  });
+});
+
+describe('OIDC_REQUIRE_EMAIL_VERIFIED', () => {
+  it('evaluates email_verified claims strictly by default and allows only omitted claims when disabled', () => {
+    expect(isOidcEmailVerified(true, true)).toBe(true);
+    expect(isOidcEmailVerified('true', true)).toBe(true);
+    expect(isOidcEmailVerified(undefined, true)).toBe(false);
+    expect(isOidcEmailVerified(null, true)).toBe(false);
+    expect(isOidcEmailVerified(false, true)).toBe(false);
+    expect(isOidcEmailVerified('false', true)).toBe(false);
+
+    expect(isOidcEmailVerified(true, false)).toBe(true);
+    expect(isOidcEmailVerified('true', false)).toBe(true);
+    expect(isOidcEmailVerified(undefined, false)).toBe(true);
+    expect(isOidcEmailVerified(null, false)).toBe(true);
+    // Explicit false must still fail closed even when OIDC_REQUIRE_EMAIL_VERIFIED=false.
+    expect(isOidcEmailVerified(false, false)).toBe(false);
+    expect(isOidcEmailVerified('false', false)).toBe(false);
+    expect(isOidcEmailVerified('yes', false)).toBe(false);
+  });
+
+  it('rejects omitted email_verified by default', async () => {
+    harness = await createHarness({
+      env: {
+        AUTH_MODE: 'oidc',
+        BASE_URL: 'https://curio.example.com',
+        OIDC_ISSUER: 'https://issuer.example.com',
+        OIDC_CLIENT_ID: 'curio',
+      },
+    });
+    const missing = await harness.curio.deps.auth.completeOidcClaims(
+      { email: 'omitted@example.com', name: 'Omitted' },
+      {},
+    );
+    expect(missing).toEqual({ ok: false, reason: 'email_unverified' });
+
+    const verified = await harness.curio.deps.auth.completeOidcClaims(
+      { email: 'verified@example.com', email_verified: true, name: 'Verified' },
+      {},
+    );
+    expect(verified.ok).toBe(true);
+    if (verified.ok) {
+      expect(verified.user.email).toBe('verified@example.com');
+      expect(verified.session.authMethod).toBe('oidc');
+    }
+  });
+
+  it('allows omitted email_verified when OIDC_REQUIRE_EMAIL_VERIFIED=false, but still rejects explicit false', async () => {
+    harness = await createHarness({
+      env: {
+        AUTH_MODE: 'oidc',
+        BASE_URL: 'https://curio.example.com',
+        OIDC_ISSUER: 'https://issuer.example.com',
+        OIDC_CLIENT_ID: 'curio',
+        OIDC_REQUIRE_EMAIL_VERIFIED: 'false',
+      },
+    });
+
+    const missing = await harness.curio.deps.auth.completeOidcClaims(
+      { email: 'no-claim@example.com', name: 'No Claim' },
+      {},
+    );
+    expect(missing.ok).toBe(true);
+    if (missing.ok) {
+      expect(missing.user.email).toBe('no-claim@example.com');
+      expect(missing.session.authMethod).toBe('oidc');
+    }
+
+    const explicitFalse = await harness.curio.deps.auth.completeOidcClaims(
+      { email: 'unverified@example.com', email_verified: false },
+      {},
+    );
+    expect(explicitFalse).toEqual({ ok: false, reason: 'email_unverified' });
+
+    const explicitFalseString = await harness.curio.deps.auth.completeOidcClaims(
+      { email: 'unverified-str@example.com', email_verified: 'false' },
+      {},
+    );
+    expect(explicitFalseString).toEqual({ ok: false, reason: 'email_unverified' });
+
+    const missingEmail = await harness.curio.deps.auth.completeOidcClaims({}, {});
+    expect(missingEmail).toEqual({ ok: false, reason: 'email_unverified' });
   });
 });
 

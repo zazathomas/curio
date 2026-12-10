@@ -19,6 +19,7 @@ services:
       # Generate with: openssl rand -base64 32
       SESSION_SECRET: ${SESSION_SECRET:?set SESSION_SECRET (32+ bytes)}
       AUTH_MODE: ${AUTH_MODE:-magic_link}
+      OIDC_REQUIRE_EMAIL_VERIFIED: ${OIDC_REQUIRE_EMAIL_VERIFIED:-true}
       SMTP_HOST: ${SMTP_HOST:-}
       SMTP_PORT: ${SMTP_PORT:-587}
       SMTP_USER: ${SMTP_USER:-}

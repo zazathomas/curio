@@ -16,6 +16,7 @@ data:
   SQLITE_PATH: {{ .Values.database.sqlitePath | quote }}
   {{- end }}
   AUTH_MODE: {{ .Values.config.authMode | quote }}
+  OIDC_REQUIRE_EMAIL_VERIFIED: {{ .Values.config.oidcRequireEmailVerified | quote }}
   LOG_LEVEL: {{ .Values.config.logLevel | quote }}
   OPERATOR_EMAILS: {{ .Values.urls.operatorEmails | quote }}
   POLICY_PUBLIC_LINKS: {{ .Values.config.policyPublicLinks | quote }}

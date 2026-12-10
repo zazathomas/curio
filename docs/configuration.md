@@ -51,6 +51,7 @@ Every environment variable the Curio server reads, grouped by area, with the def
 |---|---|---|
 | `AUTH_MODE` | `magic_link` | `magic_link`, `oidc`, `hybrid` (both), `local` (loopback dev), or `plugin`. See [Authentication & Identity Modes](authentication.md). |
 | `OIDC_ISSUER` / `OIDC_CLIENT_ID` / `OIDC_CLIENT_SECRET` | unset | OIDC provider settings for `oidc` and `hybrid`. |
+| `OIDC_REQUIRE_EMAIL_VERIFIED` | `true` | Require `email_verified: true` in the OIDC ID token. Set to `false` for IdPs that omit the claim; an explicit `email_verified: false` is still rejected. |
 | `MAGIC_LINK_TTL_MINUTES` | `15` | Magic link lifetime. |
 | `SESSION_TTL_DAYS` | `30` | Browser session lifetime. |
 | `OPERATOR_EMAILS` | empty | Accounts allowed into operator routes, `/admin`, and `/metrics`. |

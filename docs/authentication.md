@@ -86,7 +86,7 @@ OPERATOR_EMAILS=admin@example.com
 ```
 
 - Register **`${BASE_URL}/auth/oidc/callback`** as the redirect URI in your identity provider.
-- Curio verifies the ID token and `email_verified`, maps the normalized email to `users` (or verified `user_aliases`), activates pending email grants, and creates a server-side session.
+- Curio verifies the ID token and `email_verified`, maps the normalized email to `users` (or verified `user_aliases`), activates pending email grants, and creates a server-side session. If your IdP omits the `email_verified` claim from its ID tokens, set `OIDC_REQUIRE_EMAIL_VERIFIED=false` (an explicit `email_verified: false` is still rejected).
 - Native OIDC requests `openid email profile` and maps `email`, `email_verified`, and `name`. To sync IdP groups automatically, pair OIDC with **SCIM 2.0** (see [Email Aliases & SCIM 2.0 Provisioning](#email-aliases--scim-20-provisioning)) or manage groups in `/admin`.
 
 ### Okta Example
@@ -113,7 +113,7 @@ Okta emits `email_verified: true` by default on the default authorization server
 1. In your Keycloak realm, go to **Clients → Create client → OpenID Connect**.
 2. Enable **Client authentication** (confidential client) and **Standard flow**; under **Advanced → Proof Key for Code Exchange Code Challenge Method**, leave empty or select **S256**.
 3. Set **Valid redirect URIs** to `https://curio.example.com/auth/oidc/callback` and **Web origins** to `https://curio.example.com`.
-4. Ensure users have **Email verified = On** (Curio rejects ID tokens where `email_verified` is missing or `false`).
+4. Ensure users have **Email verified = On** (by default Curio rejects ID tokens where `email_verified` is missing or `false`; set `OIDC_REQUIRE_EMAIL_VERIFIED=false` only if your IdP omits the claim).
 5. Copy the client secret from the **Credentials** tab:
 
 ```bash
