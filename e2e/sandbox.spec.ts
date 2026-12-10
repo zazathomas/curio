@@ -1,4 +1,4 @@
-import { expect, test } from '@playwright/test';
+import { expect, type Page, type Route, test } from '@playwright/test';
 import { buildDocsBundle } from '../scripts/sync-docs-artifact.mjs';
 import {
   APP_ORIGIN,
@@ -10,6 +10,17 @@ import {
   openArtifact,
   signIn,
 } from './helpers';
+
+/**
+ * The sandboxed document's current URL. It changes only when the frame itself navigates away from
+ * the render origin, which a host-mediated link click must never cause.
+ */
+async function frameUrl(page: Page): Promise<string> {
+  const handle = await page.getByTestId('artifact-frame').elementHandle();
+  const contentFrame = await handle?.contentFrame();
+  if (!contentFrame) throw new Error('The artifact iframe has no content frame.');
+  return contentFrame.url();
+}
 
 test.describe('sandbox isolation (RD-2, RD-3, RD-4, RD-6)', () => {
   test('renders a React + Recharts + Tailwind artifact offline in an opaque-origin iframe', async ({ page, context }) => {
@@ -153,6 +164,130 @@ test.describe('sandbox isolation (RD-2, RD-3, RD-4, RD-6)', () => {
     expect(await page.getByTestId('artifact-frame').getAttribute('sandbox')).toBe('allow-scripts');
     await undeclaredFrame.locator('#go').click();
     await expect(undeclaredFrame.locator('body')).toHaveAttribute('data-result', 'blocked');
+  });
+
+  test('opens external links only through host confirmation (RD-6 curio:open-link)', async ({ page, context }) => {
+    await signIn(context, 'link-owner@example.com');
+
+    // example.com is answered with an offline page at the context level, which covers the tabs
+    // opened by the host; any other off-box request is aborted and recorded (RD-4).
+    const external: string[] = [];
+    await context.route('**/*', async (route) => {
+      const url = route.request().url();
+      const host = new URL(url).hostname;
+      if (host === '127.0.0.1' || host === 'localhost') {
+        await route.continue();
+        return;
+      }
+      external.push(url);
+      await route.abort();
+    });
+    const offlinePage = (route: Route) =>
+      route.fulfill({
+        status: 200,
+        contentType: 'text/html',
+        body: '<!doctype html><title>Offline</title><p data-testid="offline-stub">served offline</p>',
+      });
+    await context.route('https://example.com/**', offlinePage);
+    await context.route('http://example.com/**', offlinePage);
+    const opened: Page[] = [];
+    context.on('page', (popup) => opened.push(popup));
+
+    const created = await createArtifact(context.request, {
+      title: 'External links',
+      type: 'text/html',
+      capabilities: [],
+      content: [
+        '<!doctype html><html><head><meta charset="utf-8"><title>External links</title></head><body>',
+        '<p id="status">idle</p>',
+        '<a id="docs-link" href="https://example.com/docs?tab=1">Docs <span id="docs-label">tab 1</span></a>',
+        '<a id="http-link" href="http://example.com/guide" target="_blank">Guide</a>',
+        '<a id="handled-link" href="https://example.com/handled">Handled by the artifact</a>',
+        '<a id="js-link" href="javascript:void(0)">JavaScript link</a>',
+        '<a id="hash-link" href="#section-1">Section 1</a>',
+        '<h2 id="section-1">Section 1</h2>',
+        '<a id="ext-link" href="https://example.com/untrusted" target="_blank" rel="noopener">Programmatic target</a>',
+        '<button id="untrusted-button" type="button">Programmatic click</button>',
+        '<script>',
+        '  const status = document.getElementById("status");',
+        '  document.getElementById("handled-link").addEventListener("click", (event) => { event.preventDefault(); status.textContent = "artifact-handled"; });',
+        '  document.getElementById("js-link").addEventListener("click", () => { status.textContent = "javascript-link"; });',
+        '  // Not viewer intent: the bootstrap leaves this synthetic click to the browser.',
+        '  document.getElementById("untrusted-button").addEventListener("click", () => { status.textContent = "programmatic"; document.getElementById("ext-link").click(); });',
+        '</script></body></html>',
+      ].join('\n'),
+    });
+    await openArtifact(page, created.slug);
+
+    const frame = page.frameLocator('[data-testid="artifact-frame"]');
+    const dialog = page.getByTestId('external-link-confirm');
+    // sandbox="allow-scripts" only: no allow-popups, allow-top-navigation, or allow-same-origin.
+    expect(await page.getByTestId('artifact-frame').getAttribute('sandbox')).toBe('allow-scripts');
+    const renderUrl = await frameUrl(page);
+    const viewerUrl = page.url();
+
+    // Clicks the host must never see. The programmatic click follows a trusted button press, so
+    // frame focus and user activation are live: only its untrusted event keeps it from the host,
+    // and without allow-popups the sandbox opens nothing itself. The other three stay with the
+    // frame, where artifact code answers them.
+    await frame.locator('#untrusted-button').click();
+    await expect(frame.locator('#status')).toHaveText('programmatic');
+    await frame.locator('#handled-link').click();
+    await expect(frame.locator('#status')).toHaveText('artifact-handled');
+    await frame.locator('#js-link').click();
+    await expect(frame.locator('#status')).toHaveText('javascript-link');
+    await frame.locator('#hash-link').click();
+    const linkedUrl = `${renderUrl}#section-1`;
+    await expect.poll(() => frameUrl(page)).toBe(linkedUrl);
+    await expect(dialog).toHaveCount(0);
+
+    // A trusted click on the span nested inside an https: link reaches the host instead of
+    // navigating the frame.
+    await frame.locator('#docs-label').click();
+    await expect(dialog).toBeVisible();
+    await expect(page.getByTestId('external-link-origin')).toHaveText('https://example.com');
+    await expect(page.getByTestId('external-link-url')).toHaveText('https://example.com/docs?tab=1');
+    expect(await frameUrl(page)).toBe(linkedUrl);
+    expect(page.url()).toBe(viewerUrl);
+    // Cancel closes the dialog and opens nothing.
+    await page.getByTestId('external-link-cancel').click();
+    await expect(dialog).toHaveCount(0);
+    expect(opened).toHaveLength(0);
+
+    // Confirming opens the link in a new tab that gets neither a referrer nor a window handle.
+    await frame.locator('#docs-label').click();
+    await expect(dialog).toBeVisible();
+    const docsPopupPromise = page.waitForEvent('popup');
+    await page.getByTestId('external-link-open').click();
+    const docsPopup = await docsPopupPromise;
+    await expect(docsPopup).toHaveURL('https://example.com/docs?tab=1');
+    await expect(docsPopup.getByTestId('offline-stub')).toBeVisible();
+    expect(await docsPopup.evaluate(() => window.opener === null)).toBe(true);
+    expect(await docsPopup.evaluate(() => document.referrer)).toBe('');
+    await docsPopup.close();
+    await expect(dialog).toHaveCount(0);
+    expect(await frameUrl(page)).toBe(linkedUrl);
+
+    // target="_blank" and plain http: links take the same host-mediated path.
+    await frame.locator('#http-link').click();
+    await expect(dialog).toBeVisible();
+    await expect(page.getByTestId('external-link-origin')).toHaveText('http://example.com');
+    await expect(page.getByTestId('external-link-url')).toHaveText('http://example.com/guide');
+    const guidePopupPromise = page.waitForEvent('popup');
+    await page.getByTestId('external-link-open').click();
+    const guidePopup = await guidePopupPromise;
+    await expect(guidePopup).toHaveURL('http://example.com/guide');
+    expect(await guidePopup.evaluate(() => window.opener === null)).toBe(true);
+    await guidePopup.close();
+    await expect(dialog).toHaveCount(0);
+
+    // Only the two confirmed links left the viewer's tab, and nothing reached a real network.
+    expect(opened.map((popup) => popup.url())).toEqual([
+      'https://example.com/docs?tab=1',
+      'http://example.com/guide',
+    ]);
+    expect(external).toEqual([]);
+    expect(await page.getByTestId('artifact-frame').getAttribute('sandbox')).toBe('allow-scripts');
   });
 
   test('surfaces a CSP hint when a page tries to load an external CDN', async ({ page, context }) => {
