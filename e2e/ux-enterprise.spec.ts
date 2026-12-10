@@ -284,8 +284,8 @@ test.describe('responsive shell (UI-UX U2)', () => {
     await expect(nav.getByRole('link', { name: 'Settings' })).toHaveAttribute('aria-current', 'page');
     // The label is screen-reader-only (a ~1px clipped box) rather than gone.
     await expect.poll(settingsLabelWidth).toBeLessThan(2);
-    expect(await gapToggleToFirstLink()).toBeGreaterThanOrEqual(-1);
-    expect(await toggleCentreOffset()).toBeLessThanOrEqual(1);
+    await expect.poll(gapToggleToFirstLink).toBeGreaterThanOrEqual(-1);
+    await expect.poll(toggleCentreOffset).toBeLessThanOrEqual(1);
     await expectNoHorizontalOverflow(page);
     await expect(expandToggle.locator('svg')).toHaveClass(/lucide-panel-left-open/);
 
@@ -301,8 +301,8 @@ test.describe('responsive shell (UI-UX U2)', () => {
     await nav.getByRole('button', { name: 'Expand navigation' }).click();
     await expect(nav).not.toHaveAttribute('data-collapsed', 'true');
     await expect.poll(railWidth).toBeGreaterThanOrEqual(200);
-    expect(await toggleRightEdgeOffset()).toBeLessThanOrEqual(1);
-    expect(await gapToggleToFirstLink()).toBeGreaterThanOrEqual(-1);
+    await expect.poll(toggleRightEdgeOffset).toBeLessThanOrEqual(1);
+    await expect.poll(gapToggleToFirstLink).toBeGreaterThanOrEqual(-1);
     await expect.poll(settingsLabelWidth).toBeGreaterThan(20);
     await expect(toggle).toHaveAttribute('aria-expanded', 'true');
     await expect(toggle).toHaveAttribute('aria-label', 'Collapse navigation');
