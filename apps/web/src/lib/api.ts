@@ -319,6 +319,50 @@ export interface GroupSummary {
   member_count: number;
 }
 
+/**
+ * One account returned by the operator-only user directory (`GET /api/v1/admin/users?q=&limit=`).
+ * `q` matches the primary email, verified aliases, and display name.
+ */
+export interface AdminUserSummary {
+  id: string;
+  email: string;
+  display_name: string | null;
+  is_operator: boolean;
+  /** Verified alias addresses, lower-cased. */
+  aliases: string[];
+  created_at: number;
+  last_seen_at: number | null;
+}
+
+/** `POST /api/v1/admin/users/:id/offboard`: every counter the operator is told about afterwards. */
+export interface OffboardResult {
+  userId: string;
+  sessionsRevoked: number;
+  tokensRevoked: number;
+  invitesExpired: number;
+  /** Group memberships removed; absent on servers that do not clear groups. */
+  groupsRemoved?: number;
+  /** Live streams closed by the membership removal; absent on older servers. */
+  groupStreamsRevoked?: number;
+  artifactsTransferred: number;
+  artifactsDeleted: number;
+  /** Artifacts left in place because they are under legal hold (no `forceLegalHold`). */
+  artifactsHeld: number;
+  ownedArtifactSlugs: string[];
+  heldArtifactSlugs: string[];
+}
+
+export interface OffboardOptions {
+  /** New owner for the offboarded user's artifacts (user id). */
+  transferTo?: string;
+  /** New owner for the offboarded user's artifacts, by email. */
+  transferToEmail?: string;
+  /** Delete artifacts under legal hold too (audited as an override). */
+  forceLegalHold?: boolean;
+  /** Free-text reason recorded with the action. */
+  reason?: string;
+}
+
 /** Live SCIM bearer token row from the operator console (revoked tokens are never listed). */
 export interface ScimTokenSummary {
   id: string;
@@ -1187,13 +1231,30 @@ export const api = {
     request(`/api/v1/aliases/${encodeURIComponent(email)}`, { method: 'DELETE' }),
 
   groups: (): Promise<{ groups: GroupSummary[] }> => request('/api/v1/admin/groups'),
+  /** Operator-only user directory search (`q` matches email, verified aliases, display name). */
+  adminUsers: (q?: string, limit?: number): Promise<{ users: AdminUserSummary[] }> => {
+    const search = new URLSearchParams();
+    if (q) search.set('q', q);
+    if (limit) search.set('limit', String(limit));
+    const suffix = search.toString() ? `?${search.toString()}` : '';
+    return request(`/api/v1/admin/users${suffix}`);
+  },
   createGroup: (name: string): Promise<{ group: GroupSummary }> =>
     request('/api/v1/admin/groups', { method: 'POST', body: JSON.stringify({ name }) }),
+  renameGroup: (id: string, name: string): Promise<{ group: GroupSummary }> =>
+    request(`/api/v1/admin/groups/${encodeURIComponent(id)}`, {
+      method: 'PATCH',
+      body: JSON.stringify({ name }),
+    }),
   deleteGroup: (id: string): Promise<{ deleted: boolean }> =>
     request(`/api/v1/admin/groups/${encodeURIComponent(id)}`, { method: 'DELETE' }),
   groupMembers: (id: string): Promise<{ group: GroupSummary; members: { user_id: string; email: string; added_at: number }[] }> =>
     request(`/api/v1/admin/groups/${encodeURIComponent(id)}`),
-  addGroupMember: (id: string, email: string): Promise<{ member: { user_id: string; email: string } }> =>
+  /** `already_member` is set when the address was already in the group (no duplicate row). */
+  addGroupMember: (
+    id: string,
+    email: string,
+  ): Promise<{ member: { user_id: string; email: string; added_at?: number }; already_member?: boolean }> =>
     request(`/api/v1/admin/groups/${encodeURIComponent(id)}/members`, {
       method: 'POST',
       body: JSON.stringify({ email }),
@@ -1202,6 +1263,12 @@ export const api = {
     request(`/api/v1/admin/groups/${encodeURIComponent(id)}/members`, {
       method: 'DELETE',
       body: JSON.stringify({ email }),
+    }),
+  /** Operator takedown: soft delete with a recorded reason; `409 legal_hold` unless `forceLegalHold`. */
+  takedown: (slug: string, reason: string, forceLegalHold?: boolean): Promise<Record<string, unknown>> =>
+    request(`/api/v1/admin/artifacts/${encodeURIComponent(slug)}/takedown`, {
+      method: 'POST',
+      body: JSON.stringify({ reason, ...(forceLegalHold ? { force_legal_hold: true } : {}) }),
     }),
   setLegalHold: (slug: string, held: boolean, reason?: string): Promise<{ legal_hold: boolean; reason: string | null }> =>
     request(`/api/v1/admin/artifacts/${encodeURIComponent(slug)}/legal-hold`, {
@@ -1270,11 +1337,22 @@ export const api = {
   verifyAudit: (): Promise<AuditVerifyResponse> => request('/api/v1/admin/audit/verify'),
   exportAudit: (): Promise<{ jsonl: string; chain_head: string; rows: number }> =>
     request('/api/v1/admin/audit/export'),
-  offboard: (userId: string, transferTo?: string): Promise<Record<string, unknown>> =>
-    request(`/api/v1/admin/users/${encodeURIComponent(userId)}/offboard`, {
+  /**
+   * Offboard a user by id or email. `options` may also be a plain string, which is treated
+   * as `transferTo` (the original signature) so existing callers keep working.
+   */
+  offboard: (userIdOrEmail: string, options?: OffboardOptions | string): Promise<OffboardResult> => {
+    const resolved: OffboardOptions = typeof options === 'string' ? { transferTo: options } : (options ?? {});
+    const body: Record<string, unknown> = {};
+    if (resolved.transferTo) body.transfer_to = resolved.transferTo;
+    if (resolved.transferToEmail) body.transfer_to_email = resolved.transferToEmail;
+    if (resolved.forceLegalHold) body.force_legal_hold = true;
+    if (resolved.reason) body.reason = resolved.reason;
+    return request(`/api/v1/admin/users/${encodeURIComponent(userIdOrEmail)}/offboard`, {
       method: 'POST',
-      body: JSON.stringify(transferTo ? { transfer_to: transferTo } : {}),
-    }),
+      body: JSON.stringify(body),
+    });
+  },
 };
 
 /** `POST /api/v1/artifacts/:slug/export` formats. `html` is a self-contained offline page (EX-2). */
