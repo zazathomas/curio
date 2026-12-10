@@ -664,6 +664,22 @@ export function connectBridge(iframe: HTMLIFrameElement, options: BridgeOptions)
         options.onSelection?.(message.quote);
         return;
       }
+      if (message.type === 'curio:shortcut') {
+        if (!isArtifactPage() || document.activeElement !== iframe) return;
+        if (navigator.userActivation && !navigator.userActivation.isActive) return;
+        // Return focus to the host document for overlay/exit keys so subsequent navigation works.
+        if (message.key !== 'f') iframe.blur();
+        window.dispatchEvent(
+          new KeyboardEvent('keydown', {
+            key: message.key,
+            metaKey: Boolean(message.meta),
+            ctrlKey: Boolean(message.ctrl),
+            bubbles: true,
+            cancelable: true,
+          }),
+        );
+        return;
+      }
       if (message.type === 'curio:error') {
         options.onError?.({
           message: message.message,

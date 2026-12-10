@@ -54,3 +54,81 @@ test('owner sets the default and viewers can exit until reopening', async ({ bro
     await visitor.close();
   }
 });
+
+test('viewer shortcuts (f, i, Esc) work when focus is inside a sandboxed HTML artifact without stealing input or artifact-handled Esc', async ({
+  page,
+  context,
+}) => {
+  await signIn(context, 'iframe-shortcuts@example.com');
+  const html = `<!doctype html>
+<html>
+  <body>
+    <button id="canvas-btn" type="button">Focus canvas</button>
+    <input id="artifact-input" type="text" aria-label="Artifact field" />
+    <button id="open-local-modal" type="button">Open inner modal</button>
+    <div id="local-modal" hidden>Inner modal</div>
+    <script>
+      const openBtn = document.getElementById('open-local-modal');
+      const modal = document.getElementById('local-modal');
+      openBtn.addEventListener('click', () => { modal.hidden = false; });
+      window.addEventListener('keydown', (event) => {
+        if (event.key === 'Escape' && !modal.hidden) {
+          event.preventDefault();
+          modal.hidden = true;
+        }
+      });
+    </script>
+  </body>
+</html>`;
+  const artifact = await createArtifact(context.request, {
+    title: 'Interactive HTML Shortcuts',
+    type: 'text/html',
+    content: html,
+  });
+
+  await page.goto(`/a/${artifact.slug}`);
+  const frame = page.frameLocator('[data-testid="artifact-frame"]');
+  const canvasBtn = frame.locator('#canvas-btn');
+  await expect(canvasBtn).toBeVisible();
+
+  const exitFocus = page.getByTestId('exit-focus');
+  const inspectDrawer = page.getByTestId('inspect-drawer');
+
+  // Click inside the sandboxed iframe so keyboard focus leaves the parent document.
+  await canvasBtn.click();
+  await page.keyboard.press('f');
+  await expect(exitFocus).toBeVisible();
+
+  // Click inside the iframe again while in Focus mode, then press Escape to exit.
+  await canvasBtn.click();
+  await page.keyboard.press('Escape');
+  await expect(exitFocus).toHaveCount(0);
+
+  // Typing inside a form input inside the iframe must NOT trigger Curio shortcuts.
+  const input = frame.locator('#artifact-input');
+  await input.click();
+  await page.keyboard.type('fi');
+  await expect(input).toHaveValue('fi');
+  await expect(exitFocus).toHaveCount(0);
+  await expect(inspectDrawer).toHaveCount(0);
+
+  // Clicking outside the input and pressing `i` opens the Inspect drawer; Escape closes it.
+  await canvasBtn.click();
+  await page.keyboard.press('i');
+  await expect(inspectDrawer).toBeVisible();
+  await page.keyboard.press('Escape');
+  await expect(inspectDrawer).toHaveCount(0);
+
+  // Artifact-owned Escape (preventDefault) closes the inner modal first without exiting Focus mode.
+  await canvasBtn.click();
+  await page.keyboard.press('f');
+  await expect(exitFocus).toBeVisible();
+  await frame.locator('#open-local-modal').click();
+  await expect(frame.locator('#local-modal')).toBeVisible();
+  await page.keyboard.press('Escape');
+  await expect(frame.locator('#local-modal')).toBeHidden();
+  await expect(exitFocus).toBeVisible();
+  // Second Escape (no longer handled by the artifact) exits Focus mode.
+  await page.keyboard.press('Escape');
+  await expect(exitFocus).toHaveCount(0);
+});

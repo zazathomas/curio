@@ -694,6 +694,33 @@ ${snapshotApi}
       send({ type: "curio:selection", quote: quote });
     }, 100);
   });
+  // Forward unhandled Curio chrome shortcuts (Esc, f, c, i, ?, Cmd/Ctrl+K) to the host
+  // when focus is inside the sandboxed artifact. Artifact listeners run first, so calling
+  // preventDefault() or typing in a form control inside the artifact always wins.
+  function isEditableTarget(target) {
+    if (!target || target.nodeType !== 1) return false;
+    if (target.isContentEditable) return true;
+    var tag = target.tagName ? target.tagName.toLowerCase() : "";
+    return tag === "input" || tag === "textarea" || tag === "select";
+  }
+  window.addEventListener("keydown", function (event) {
+    if (!event || !event.isTrusted || event.defaultPrevented || event.isComposing || event.altKey) return;
+    var key = event.key;
+    if ((event.metaKey || event.ctrlKey) && typeof key === "string" && key.toLowerCase() === "k") {
+      event.preventDefault();
+      send({ type: "curio:shortcut", key: "k", meta: Boolean(event.metaKey), ctrl: Boolean(event.ctrlKey) });
+      return;
+    }
+    if (event.metaKey || event.ctrlKey) return;
+    if (isEditableTarget(event.target)) return;
+    if (key !== "Escape" && key !== "f" && key !== "c" && key !== "i" && key !== "?") return;
+    // Defer to a microtask so artifact keydown listeners registered later on window
+    // run first and can claim the key via event.preventDefault().
+    Promise.resolve().then(function () {
+      if (event.defaultPrevented) return;
+      send({ type: "curio:shortcut", key: key, meta: false, ctrl: false });
+    });
+  });
   window.addEventListener("message", handleInit);
   // Capture phase: resource load failures (a broken image, a blocked stylesheet, a missing bundle
   // file) are dispatched on the element and only reach window while capturing. They are reported

@@ -1605,6 +1605,15 @@ export const bridgeSelectionSchema = z
   })
   .strict();
 
+export const bridgeShortcutSchema = z
+  .object({
+    type: z.literal('curio:shortcut'),
+    key: z.enum(['Escape', 'f', 'c', 'i', '?', 'k']),
+    meta: z.boolean().optional(),
+    ctrl: z.boolean().optional(),
+  })
+  .strict();
+
 /**
  * Reply to a `curio:snapshot` request: the frame's script-stripped DOM with its active
  * stylesheets inlined. `width` and `height` are the captured viewport in CSS pixels.
@@ -1633,6 +1642,7 @@ export const bridgeMessageSchema = z.discriminatedUnion('type', [
   bridgeErrorSchema,
   bridgeCspSchema,
   bridgeSelectionSchema,
+  bridgeShortcutSchema,
 ]);
 
 export type BridgeMessage = z.infer<typeof bridgeMessageSchema>;
