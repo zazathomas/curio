@@ -1567,6 +1567,50 @@ export const bridgeStorageSchema = z
   })
   .strict();
 
+/** Longest external link URL the host accepts over the bridge. */
+export const MAX_BRIDGE_LINK_URL_LENGTH = 2048;
+
+// eslint-disable-next-line no-control-regex
+const ASCII_CONTROL_CHARS = /[\u0000-\u001f\u007f]/;
+
+/**
+ * Destination of a `curio:open-link` request: an explicit `http://` or `https://` URL with
+ * no embedded credentials (`https://trusted.example@evil.example` spoofs), control
+ * characters, or excess length. Relative, protocol-relative, `#fragment`, `javascript:`,
+ * `data:`, and `blob:` targets are rejected: the frame keeps handling those itself. Returns
+ * the canonical `URL.href`, or `null` when the value is not a safe external link.
+ */
+export function parseSafeExternalUrl(raw: string): string | null {
+  const value = raw.trim();
+  if (value === '' || ASCII_CONTROL_CHARS.test(value) || !/^https?:\/\//i.test(value)) return null;
+  let parsed: URL;
+  try {
+    parsed = new URL(value);
+  } catch {
+    return null;
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null;
+  if (parsed.hostname === '' || parsed.username !== '' || parsed.password !== '') return null;
+  if (parsed.href.length > MAX_BRIDGE_LINK_URL_LENGTH) return null;
+  return parsed.href;
+}
+
+/**
+ * `curio:open-link`: a sandboxed artifact clicked an external http(s) link it cannot open
+ * itself. No artifact capability gates the request; the host re-validates the URL, shows the
+ * destination for the viewer's confirmation, and only then opens it in a new tab.
+ */
+export const bridgeOpenLinkSchema = z
+  .object({
+    type: z.literal('curio:open-link'),
+    url: z
+      .string()
+      .min(1)
+      .max(MAX_BRIDGE_LINK_URL_LENGTH)
+      .refine((value) => parseSafeExternalUrl(value) !== null, 'Must be an absolute http(s) URL without credentials'),
+  })
+  .strict();
+
 /* ------------------------------------------------------------------ */
 /* Phase 3: in-artifact AI calls (RT-6) and MCP connectors (RT-7).     */
 /* ------------------------------------------------------------------ */
@@ -1655,6 +1699,7 @@ export const bridgeMessageSchema = z.discriminatedUnion('type', [
   bridgeFragmentSetSchema,
   bridgeDownloadSchema,
   bridgeStorageSchema,
+  bridgeOpenLinkSchema,
   bridgeAiSchema,
   bridgeConnectorSchema,
   bridgeSnapshotResultSchema,
@@ -1667,6 +1712,7 @@ export const bridgeMessageSchema = z.discriminatedUnion('type', [
 export type BridgeMessage = z.infer<typeof bridgeMessageSchema>;
 export type BridgeDownload = z.infer<typeof bridgeDownloadSchema>;
 export type BridgeStorage = z.infer<typeof bridgeStorageSchema>;
+export type BridgeOpenLink = z.infer<typeof bridgeOpenLinkSchema>;
 export type BridgeAi = z.infer<typeof bridgeAiSchema>;
 export type BridgeConnector = z.infer<typeof bridgeConnectorSchema>;
 export type BridgeSnapshotResult = z.infer<typeof bridgeSnapshotResultSchema>;
