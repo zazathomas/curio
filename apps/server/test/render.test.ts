@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { createContext, runInContext } from 'node:vm';
 import { afterEach, describe, expect, it } from 'vitest';
-import { bridgeMessageSchema, MAX_BRIDGE_LINK_URL_LENGTH } from '@curio/shared';
+import { bridgeMessageSchema, MAX_BRIDGE_LINK_URL_LENGTH, type Capability } from '@curio/shared';
 import { createHarness, jsonRequest, type Harness } from './helpers.js';
 import { buildCurioBootstrap, buildRenderDocument, buildSrcdocCsp, resetVendorManifestCache } from '../src/services/render.js';
 import { buildRenderCsp } from '../src/middleware/security.js';
@@ -383,7 +383,7 @@ interface BootedBootstrap {
   document: unknown;
 }
 
-function bootBootstrap(options: { capabilities?: string[]; url?: unknown } = {}): BootedBootstrap {
+function bootBootstrap(options: { capabilities?: Capability[]; url?: unknown } = {}): BootedBootstrap {
   const listeners: Record<string, { handler: (event: unknown) => void; capture?: boolean }[]> = {};
   const posted: unknown[] = [];
   const port = {
@@ -677,7 +677,7 @@ describe('sandbox bootstrap: host-mediated external links (RD-6 curio:open-link)
   });
 
   it('intercepts links with and without capabilities and never widens the sandbox', () => {
-    for (const capabilities of [[], ['downloads', 'storage', 'ai.complete', 'connectors']]) {
+    for (const capabilities of [[], ['downloads', 'storage', 'ai.complete', 'connectors']] as Capability[][]) {
       const boot = bootBootstrap({ capabilities });
       boot.connect();
       const { anchor } = anchorTree(boot, { href: 'https://example.com/caps' });
