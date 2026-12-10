@@ -11,6 +11,7 @@ import { initSandboxFrame } from './sandboxMount';
 import {
   artifactFragmentSchema,
   bridgeMessageSchema,
+  parseSafeExternalUrl,
   type BridgeAi,
   type BridgeConnector,
   type BridgeMessage,
@@ -71,6 +72,12 @@ export interface BridgeOptions {
   onDownload?: (info: { filename: string; bytes: number }) => void;
   onStorageActivity?: (info: { op: string; key?: string | undefined }) => void;
   onSelection?: (quote: string) => void;
+  /**
+   * RD-6 host-mediated external link: the frame cannot open http(s) links itself, so it forwards
+   * one from a trusted click and the host asks the viewer to confirm it. The URL is canonical and
+   * safe (already `parseSafeExternalUrl`). No capability gates this.
+   */
+  onOpenLink?: (url: string) => void;
 }
 
 /* ------------------------------------------------------------------ */
@@ -662,6 +669,17 @@ export function connectBridge(iframe: HTMLIFrameElement, options: BridgeOptions)
       }
       if (message.type === 'curio:selection') {
         options.onSelection?.(message.quote);
+        return;
+      }
+      // RD-6 host-mediated external link: the frame has no `allow-popups`, so it forwards a
+      // clicked http(s) link. The schema already refused unsafe URLs; validate again here
+      // (defense in depth) and act only on a trusted gesture in the focused frame. No
+      // capability gates this: the viewer confirms the destination in the host dialog.
+      if (message.type === 'curio:open-link') {
+        if (document.activeElement !== iframe) return;
+        if (navigator.userActivation && !navigator.userActivation.isActive) return;
+        const safeUrl = parseSafeExternalUrl(message.url);
+        if (safeUrl !== null) options.onOpenLink?.(safeUrl);
         return;
       }
       if (message.type === 'curio:shortcut') {

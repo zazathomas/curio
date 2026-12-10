@@ -43,6 +43,16 @@ function statusLabel(ready: boolean): string {
   return ready ? 'Sandbox bridge connected' : 'Connecting sandbox…';
 }
 
+/** Destination origin shown in the external-link confirmation; the bridge only passes a canonical http(s) URL. */
+function linkOrigin(url: string | null): string {
+  if (url === null) return '';
+  try {
+    return new URL(url).origin;
+  } catch {
+    return url;
+  }
+}
+
 /**
  * Sandboxed artifact frame (RD-2, RD-6).
  *
@@ -82,6 +92,9 @@ export function SandboxFrame({
     args: Record<string, unknown>;
     resolve: (allowed: boolean) => void;
   } | null>(null);
+  // RD-6 host-mediated external link: the first link a trusted click produced, held until the
+  // viewer confirms or cancels it. Requests that arrive while it is shown never replace it.
+  const [pendingLink, setPendingLink] = useState<string | null>(null);
   const consentRef = useRef(consent);
   const aiConsentRef = useRef(aiConsent);
   const connectorConsentRef = useRef(connectorConsent);
@@ -95,6 +108,8 @@ export function SandboxFrame({
     setError(null);
     setCsp(null);
     setReady(false);
+    // A link request belongs to the document that produced it; a reload or new version discards it.
+    setPendingLink(null);
     const handle = connectBridge(iframe, {
       srcdoc: doc.mode === 'srcdoc' ? doc.html : undefined,
       capabilities: doc.capabilities as never,
@@ -119,6 +134,8 @@ export function SandboxFrame({
         onRegisterSnapshotRef.current?.(capture);
       },
       onSelection: (quote) => onSelectionRef.current?.(quote),
+      // An open confirmation can never be swapped for a different URL while the viewer reads it.
+      onOpenLink: (href) => setPendingLink((current) => current ?? href),
     });
     bridgeRef.current = handle;
     // The registered closure reads the ref lazily so a bridge re-created by a later effect run
@@ -421,6 +438,68 @@ export function SandboxFrame({
                 className="border border-[var(--color-line)] px-4 py-2 text-sm text-[var(--color-ink)] hover:bg-[var(--color-surface-hover)]"
               >
                 Deny
+              </button>
+            </div>
+          </Dialog.Content>
+        </Dialog.Portal>
+      </Dialog.Root>
+
+      <Dialog.Root
+        open={pendingLink !== null}
+        onOpenChange={(next) => {
+          if (!next) setPendingLink(null);
+        }}
+      >
+        <Dialog.Portal>
+          <Dialog.Overlay className="fixed inset-0 z-50 bg-black/30" />
+          <Dialog.Content
+            aria-describedby={undefined}
+            className="curio-overlay-shadow fixed left-1/2 top-1/2 z-50 w-[min(28rem,calc(100vw-2rem))] -translate-x-1/2 -translate-y-1/2 border border-[var(--color-line-strong)] bg-[var(--color-surface)] p-6 outline-none"
+            data-testid="external-link-confirm"
+          >
+            <Dialog.Title className="font-mono text-lg text-[var(--color-ink)]">
+              Open external link?
+            </Dialog.Title>
+            <p className="mt-2 text-sm text-[var(--color-muted)]">
+              This link comes from the artifact and opens in a new tab. Curio sends no referrer, so
+              the destination is not told which page linked to it.
+            </p>
+            <div className="mt-4 border border-[var(--color-line)] bg-[var(--color-surface-weak)] p-3">
+              <p className="text-xs text-[var(--color-muted)]">Destination</p>
+              <p
+                className="mt-1 break-all font-mono text-base font-medium text-[var(--color-ink)]"
+                data-testid="external-link-origin"
+              >
+                {linkOrigin(pendingLink)}
+              </p>
+              <p className="mt-3 text-xs text-[var(--color-muted)]">Full address</p>
+              <p
+                className="mt-1 max-h-32 overflow-auto break-all font-mono text-xs text-[var(--color-ink)]"
+                data-testid="external-link-url"
+              >
+                {pendingLink ?? ''}
+              </p>
+            </div>
+            <div className="mt-4 flex items-center gap-2">
+              <button
+                type="button"
+                data-testid="external-link-open"
+                onClick={() => {
+                  if (pendingLink === null) return;
+                  window.open(pendingLink, '_blank', 'noopener,noreferrer');
+                  setPendingLink(null);
+                }}
+                className="border border-[var(--color-ink)] bg-[var(--color-ink)] px-4 py-2 text-sm font-medium text-[var(--color-ink-inverted)] hover:bg-[var(--color-ink-soft)]"
+              >
+                Open in new tab
+              </button>
+              <button
+                type="button"
+                data-testid="external-link-cancel"
+                onClick={() => setPendingLink(null)}
+                className="border border-[var(--color-line)] px-4 py-2 text-sm text-[var(--color-ink)] hover:bg-[var(--color-surface-hover)]"
+              >
+                Cancel
               </button>
             </div>
           </Dialog.Content>
