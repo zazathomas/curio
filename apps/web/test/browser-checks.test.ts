@@ -28,6 +28,7 @@ import {
   fetchBrowserChecks,
   runCheckFrame,
   submitBrowserChecks,
+  watchPreviewFrame,
   type BrowserChecksView,
   type CheckFrameResult,
 } from '../src/lib/browserChecks';
@@ -132,6 +133,43 @@ async function frameWithReady(options: { ready?: boolean; observeMs?: number } =
   if (options.ready !== false) port.postMessage({ type: 'curio:ready' });
   return { frame, handle };
 }
+
+/* ------------------------------------------------------------------ */
+/* Proposal preview                                                     */
+/* ------------------------------------------------------------------ */
+
+describe('watchPreviewFrame', () => {
+  it('keeps proposal previews inert: a curio:open-link is ignored with no reply and no error', async () => {
+    const frame = fakeFrame();
+    const onReady = vi.fn();
+    const onError = vi.fn();
+    const onCspViolation = vi.fn();
+    const handle = watchPreviewFrame(frame.element, { onReady, onError, onCspViolation });
+    frame.load();
+    expect(frame.initMessages).toEqual([{ type: 'curio:init' }]);
+    const port = frame.port();
+    const replies: unknown[] = [];
+    port.addEventListener('message', (event) => {
+      replies.push((event as MessageEvent).data);
+    });
+    port.start();
+    // A valid link and an unsafe one alike: neither is answered, reported, or counted.
+    port.postMessage({ type: 'curio:open-link', url: 'https://example.com/docs' });
+    port.postMessage({ type: 'curio:open-link', url: 'javascript:alert(1)' });
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    expect(replies).toEqual([]);
+    expect(onReady).not.toHaveBeenCalled();
+    expect(onError).not.toHaveBeenCalled();
+    expect(onCspViolation).not.toHaveBeenCalled();
+    // The channel is live: a capability call is still answered with a denial.
+    port.postMessage({ type: 'curio:storage', request_id: 'st-1', op: 'get', key: 'k' });
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    expect(replies).toEqual([
+      { type: 'curio:storage:result', request_id: 'st-1', ok: false, error: expect.stringContaining('denied') },
+    ]);
+    handle.dispose();
+  });
+});
 
 /* ------------------------------------------------------------------ */
 /* API client                                                          */
