@@ -44,11 +44,27 @@ export interface AuditChainVerificationAliases {
   actual_prev_hash: string | null;
 }
 
+/** Operator-facing account summary (`GET /api/v1/admin/users`); snake_case like the other admin wire shapes. */
+export interface AdminUserSummary {
+  id: string;
+  email: string;
+  display_name: string | null;
+  is_operator: boolean;
+  /** Verified aliases, lowercased, oldest first. */
+  aliases: string[];
+  created_at: number;
+  last_seen_at: number | null;
+}
+
 export interface OffboardResult {
   userId: string;
   sessionsRevoked: number;
   tokensRevoked: number;
   invitesExpired: number;
+  /** Group memberships dropped (AC-7): a group grant no longer resolves for this user. */
+  groupsRemoved: number;
+  /** Live streams closed because a dropped membership was the user's last grant. */
+  groupStreamsRevoked: number;
   artifactsTransferred: number;
   artifactsDeleted: number;
   /** Artifacts left untouched because they are under legal hold (no `force_legal_hold`). */
@@ -60,6 +76,15 @@ export interface OffboardResult {
 export interface LegalHoldOverride {
   /** Proceed against artifacts under legal hold; the override is written to the audit row. */
   forceLegalHold?: boolean;
+}
+
+export interface OffboardOptions extends LegalHoldOverride {
+  /** New owner for the offboarded user's artifacts, by user id (UUID). */
+  transferTo?: string;
+  /** New owner by primary email or verified alias (the admin console's email picker). */
+  transferToEmail?: string;
+  /** Operator note recorded on the audit row (bounded by the request schema, never content). */
+  reason?: string | null;
 }
 
 function legalHoldRefusal(artifact: { slug: string; title: string; legalHoldReason: string | null }): ServiceError {
@@ -168,46 +193,88 @@ export class AdminService {
   }
 
   /**
-   * Offboard a user: revoke sessions/tokens, expire invites, transfer or delete artifacts (AD-4).
-   * Artifacts under legal hold are transferred like any other but are never deleted unless
-   * `forceLegalHold` is set, in which case the audit row records the override.
+   * Operator user search across primary email, display name, and verified aliases.
+   * Aliases for the whole page load in one query, so a result set never fans out per user.
    */
-  async offboard(actor: Actor, userId: string, transferTo?: string, override: LegalHoldOverride = {}): Promise<OffboardResult> {
+  async searchUsers(actor: Actor, input: { q?: string; limit?: number } = {}): Promise<AdminUserSummary[]> {
     this.requireOperator(actor);
-    if (actor.userId && actor.userId === userId) {
+    const users = await this.deps.repo.searchUsers(input.q ?? '', input.limit ?? 20);
+    const aliasesByUser = new Map<string, string[]>();
+    for (const alias of await this.deps.repo.listAliasesForUsers(users.map((user) => user.id))) {
+      const emails = aliasesByUser.get(alias.userId);
+      if (emails) emails.push(alias.email);
+      else aliasesByUser.set(alias.userId, [alias.email]);
+    }
+    return users.map((user) => ({
+      id: user.id,
+      email: user.email,
+      display_name: user.displayName,
+      is_operator: user.isOperator,
+      aliases: aliasesByUser.get(user.id) ?? [],
+      created_at: user.createdAt,
+      last_seen_at: user.lastSeenAt,
+    }));
+  }
+
+  /**
+   * Offboard a user (AD-4): revoke sessions/tokens, expire invites, drop every group
+   * membership (AC-7, which also closes streams the groups were keeping open), then
+   * transfer or delete artifacts. `userIdOrEmail` is a user id, primary email, or verified
+   * alias, so the console can hand over what its email picker selected. Artifacts under legal
+   * hold are transferred like any other but are never deleted unless `forceLegalHold` is
+   * set, in which case the audit row records the override.
+   */
+  async offboard(actor: Actor, userIdOrEmail: string, options: OffboardOptions = {}): Promise<OffboardResult> {
+    this.requireOperator(actor);
+    const user =
+      (await this.deps.repo.findUserById(userIdOrEmail)) ??
+      (userIdOrEmail.includes('@') ? await this.deps.repo.findUserByAnyEmail(userIdOrEmail) : undefined);
+    if (!user) throw notFound('User not found.');
+    // Checked against the resolved account, so an operator cannot reach themselves through
+    // their email or an alias either.
+    if (actor.userId === user.id) {
       throw new ServiceError(
         400,
         'cannot_offboard_self',
         'Operators cannot offboard their own account. Have another operator offboard this account instead.',
       );
     }
-    const user = await this.deps.repo.findUserById(userId);
-    if (!user) throw notFound('User not found.');
-    if (transferTo) {
-      if (transferTo === userId) {
+    const { transferTo, transferToEmail } = options;
+    const target = transferTo
+      ? await this.deps.repo.findUserById(transferTo)
+      : transferToEmail
+        ? await this.deps.repo.findUserByAnyEmail(transferToEmail)
+        : undefined;
+    let newOwnerId: string | undefined;
+    if (transferTo || transferToEmail) {
+      if (!target) throw invalidRequest('Transfer target user not found.');
+      if (target.id === user.id) {
         throw invalidRequest('Cannot transfer artifacts to the user being offboarded.');
       }
-      const target = await this.deps.repo.findUserById(transferTo);
-      if (!target) throw invalidRequest('Transfer target user not found.');
+      newOwnerId = target.id;
     }
 
     const now = Date.now();
     const policy = await this.deps.policy.get();
     const graceDays = Math.max(1, policy.RETENTION_PURGE_GRACE_DAYS);
-    const sessionsRevoked = await this.deps.repo.revokeAllSessions(userId, now);
-    this.deps.broker.sessionRevoked(userId, null);
-    const tokensRevoked = await this.deps.repo.revokeAllTokens(userId, now);
+    const sessionsRevoked = await this.deps.repo.revokeAllSessions(user.id, now);
+    this.deps.broker.sessionRevoked(user.id, null);
+    const tokensRevoked = await this.deps.repo.revokeAllTokens(user.id, now);
     const invitesExpired = await this.deps.repo.expireGrantsForEmails([user.email], now);
-    const artifacts = await this.deps.repo.listArtifactsForOwner(userId);
+    const memberships = this.deps.groups
+      ? await this.deps.groups.removeAllMemberships(actor, user.id)
+      : { groups: 0, revoked_streams: 0 };
+    const artifacts = await this.deps.repo.listArtifactsForOwner(user.id);
+    const reason = options.reason?.trim() ?? '';
 
     let artifactsTransferred = 0;
     let artifactsDeleted = 0;
     const heldArtifactSlugs: string[] = [];
     for (const artifact of artifacts) {
-      if (transferTo) {
-        await this.deps.repo.transferArtifact(artifact.id, transferTo, now);
+      if (newOwnerId) {
+        await this.deps.repo.transferArtifact(artifact.id, newOwnerId, now);
         artifactsTransferred += 1;
-      } else if (artifact.legalHold && !override.forceLegalHold) {
+      } else if (artifact.legalHold && !options.forceLegalHold) {
         // AGENTS.md §2.7: nothing under legal hold is deleted without an explicit, audited override.
         heldArtifactSlugs.push(artifact.slug);
         await recordAudit(this.deps.repo, {
@@ -230,14 +297,16 @@ export class AdminService {
         ts: now,
         actorType: 'human',
         actorId: actor.userId,
-        action: transferTo ? 'admin.artifact_transferred' : 'admin.artifact_deleted',
+        action: newOwnerId ? 'admin.artifact_transferred' : 'admin.artifact_deleted',
         artifactId: artifact.id,
         targetEmail: user.email,
         ip: actor.ip,
         details: {
           reason: 'offboarding',
-          to: transferTo ?? null,
-          ...(artifact.legalHold && !transferTo ? { legal_hold_override: true, legal_hold_reason: artifact.legalHoldReason } : {}),
+          to: newOwnerId ?? null,
+          ...(artifact.legalHold && !newOwnerId
+            ? { legal_hold_override: true, legal_hold_reason: artifact.legalHoldReason }
+            : {}),
         },
       });
     }
@@ -254,18 +323,23 @@ export class AdminService {
         sessions_revoked: sessionsRevoked,
         tokens_revoked: tokensRevoked,
         invites_expired: invitesExpired,
+        groups_removed: memberships.groups,
+        group_streams_revoked: memberships.revoked_streams,
         artifacts_transferred: artifactsTransferred,
         artifacts_deleted: artifactsDeleted,
         artifacts_held: heldArtifactSlugs.length,
-        ...(override.forceLegalHold ? { legal_hold_override: true } : {}),
+        ...(reason ? { reason } : {}),
+        ...(options.forceLegalHold ? { legal_hold_override: true } : {}),
       },
     });
 
     return {
-      userId,
+      userId: user.id,
       sessionsRevoked,
       tokensRevoked,
       invitesExpired,
+      groupsRemoved: memberships.groups,
+      groupStreamsRevoked: memberships.revoked_streams,
       artifactsTransferred,
       artifactsDeleted,
       artifactsHeld: heldArtifactSlugs.length,
