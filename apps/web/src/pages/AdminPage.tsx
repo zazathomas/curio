@@ -1,15 +1,22 @@
-import { Fragment, useEffect, useMemo, useRef, useState } from 'react';
+import { Fragment, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { CurioSelect } from '../components/CurioSelect';
 import { HorizontalScrollContainer } from '../components/ScrollArea';
 import { SkeletonAdminPage } from '../components/Skeleton';
+import { ConfirmActionDialog } from '../components/ConfirmActionDialog';
+import { GroupsManager } from '../components/GroupsManager';
+import { SectionJumpNav } from '../components/SectionJumpNav';
+import { UserEmailPicker } from '../components/UserEmailPicker';
+import { useToast } from '../components/ToastProvider';
 import {
   api,
   ApiError,
+  type AdminUserSummary,
   type AssetUsageSummary,
   type AuditVerifyResponse,
   type ConnectorSummary,
   type GroupSummary,
   type MeResponse,
+  type OffboardResult,
   type ScimTokenSummary,
 } from '../lib/api';
 import { ErrorPage } from '../components/ErrorPage';
@@ -79,10 +86,236 @@ export function describeBrokenChain(result: AuditVerifyResponse): { headline: st
   };
 }
 
-/** Operator panel (WEB-7, AD-1..AD-4). */
+const BUTTON_PRIMARY =
+  'border border-[var(--color-ink)] bg-[var(--color-ink)] px-3 py-1.5 text-sm font-medium text-[var(--color-ink-inverted)] hover:bg-[var(--color-ink-soft)] disabled:opacity-50';
+const BUTTON_DEFAULT =
+  'border border-[var(--color-line)] bg-[var(--color-surface)] px-3 py-1.5 text-sm text-[var(--color-ink)] hover:bg-[var(--color-surface-hover)] disabled:opacity-50';
+const BUTTON_DANGER =
+  'border border-[var(--color-danger)] bg-[var(--color-danger)] px-3 py-1.5 text-sm font-medium text-[var(--color-danger-ink)] hover:opacity-90 disabled:opacity-50';
+const BUTTON_DANGER_OUTLINE =
+  'border border-[var(--color-danger)] bg-[var(--color-surface)] px-3 py-1.5 text-sm text-[var(--color-danger)] hover:bg-[var(--color-danger-soft)] disabled:opacity-50';
+const INPUT =
+  'w-full border border-[var(--color-line-strong)] bg-[var(--color-surface)] px-2.5 py-1.5 text-sm text-[var(--color-ink)] placeholder:text-[var(--color-muted)]';
+const SEARCH_INPUT =
+  'min-w-48 flex-1 border border-[var(--color-line-strong)] bg-[var(--color-surface)] px-2.5 py-1 text-sm text-[var(--color-ink)] placeholder:text-[var(--color-muted)]';
+const BUTTON_SMALL =
+  'border border-[var(--color-line)] bg-[var(--color-surface)] px-2 py-1 text-xs text-[var(--color-ink)] hover:bg-[var(--color-surface-hover)]';
+const BUTTON_SMALL_DANGER =
+  'border border-[var(--color-danger)] bg-[var(--color-surface)] px-2 py-1 text-xs text-[var(--color-danger)] hover:bg-[var(--color-danger-soft)]';
+
+type NoticeTone = 'success' | 'danger';
+
+const NOTICE_CLASS: Record<NoticeTone, string> = {
+  success: 'border border-[var(--color-success)] bg-[var(--color-success-soft)] px-3 py-2 text-sm text-[var(--color-success)]',
+  danger: 'border border-[var(--color-danger)] bg-[var(--color-danger-soft)] px-3 py-2 text-sm text-[var(--color-danger)]',
+};
+
+/** Inline feedback inside a section: an error is announced assertively, an outcome politely. */
+function SectionNotice({ tone, testId, children }: { tone: NoticeTone; testId: string; children: ReactNode }) {
+  return (
+    <p role={tone === 'danger' ? 'alert' : 'status'} data-testid={testId} className={NOTICE_CLASS[tone]}>
+      {children}
+    </p>
+  );
+}
+
+/** A failed list load is not an empty list: say why it is empty or stale, and offer a retry. */
+function LoadError({ message, onRetry, testId }: { message: string; onRetry: () => void; testId: string }) {
+  return (
+    <div
+      role="alert"
+      data-testid={testId}
+      className="flex flex-wrap items-center gap-2 border border-[var(--color-danger)] bg-[var(--color-danger-soft)] px-3 py-2 text-sm text-[var(--color-danger)]"
+    >
+      <span>{message}</span>
+      <button
+        type="button"
+        onClick={onRetry}
+        className="border border-[var(--color-danger)] bg-[var(--color-surface)] px-2 py-1 text-xs font-medium text-[var(--color-danger)] hover:bg-[var(--color-surface-hover)]"
+      >
+        Retry
+      </button>
+    </div>
+  );
+}
+
+function DetailRow({ label, value }: { label: string; value: ReactNode }) {
+  return (
+    <div className="flex gap-3">
+      <dt className="w-32 shrink-0 font-mono text-[11px] uppercase tracking-wide text-[var(--color-muted)]">{label}</dt>
+      <dd className="min-w-0 flex-1 break-words text-[var(--color-ink)]">{value}</dd>
+    </div>
+  );
+}
+
+/** One counter of the retention sweep report, whichever shape the server used for it. */
+function reportCount(report: Record<string, unknown>, key: string): number {
+  const value = report[key];
+  if (Array.isArray(value)) return value.length;
+  return typeof value === 'number' ? value : 0;
+}
+
+/** Human summary of a retention sweep (or dry run) for the inline status and the toast. */
+export function describeRetentionReport(report: Record<string, unknown>, dryRun: boolean): string {
+  return `${dryRun ? 'Dry run' : 'Sweep'}: ${reportCount(report, 'soft_deleted')} soft-deleted, ${reportCount(report, 'purged')} purged, ${reportCount(report, 'held')} protected by legal hold.`;
+}
+
+/** A destructive operator action waiting for confirmation. */
+type PendingAction =
+  | { kind: 'offboard'; target: AdminUserSummary; transferTo: AdminUserSummary | null }
+  | { kind: 'takedown'; slug: string; reason: string }
+  | { kind: 'hold'; slug: string; held: boolean; reason: string }
+  | { kind: 'sweep' }
+  | { kind: 'delete-connector'; connector: ConnectorSummary };
+
+interface DialogCopy {
+  testIdPrefix: string;
+  title: string;
+  description: string;
+  confirmLabel: string;
+  busyLabel: string;
+  tone: 'danger' | 'default';
+}
+
+/** Copy for the closed dialog: never shown, so the values only need to be well-formed. */
+const CLOSED_DIALOG: DialogCopy = {
+  testIdPrefix: 'admin-confirm',
+  title: 'Confirm',
+  description: 'Nothing is waiting for confirmation.',
+  confirmLabel: 'Confirm',
+  busyLabel: 'Working…',
+  tone: 'default',
+};
+
+function describePendingAction(pending: PendingAction): DialogCopy {
+  switch (pending.kind) {
+    case 'offboard':
+      return {
+        testIdPrefix: 'offboard-confirm',
+        title: 'Offboard user',
+        description:
+          'The user is signed out everywhere, their tokens and invites are revoked, and every group membership is removed. Owned artifacts are transferred or deleted as listed below.',
+        confirmLabel: 'Offboard user',
+        busyLabel: 'Offboarding…',
+        tone: 'danger',
+      };
+    case 'takedown':
+      return {
+        testIdPrefix: 'takedown-confirm',
+        title: 'Take down artifact',
+        description:
+          'The artifact is soft-deleted and hidden from everyone but its owner, and the reason is recorded in the audit log. An operator can restore it during the soft-delete grace period.',
+        confirmLabel: 'Take down',
+        busyLabel: 'Taking down…',
+        tone: 'danger',
+      };
+    case 'hold':
+      return pending.held
+        ? {
+            testIdPrefix: 'legal-hold-confirm',
+            title: 'Place legal hold',
+            description: 'Retention sweeps, takedowns, and deletion are blocked for this artifact until the hold is released.',
+            confirmLabel: 'Place hold',
+            busyLabel: 'Placing…',
+            tone: 'default',
+          }
+        : {
+            testIdPrefix: 'legal-hold-confirm',
+            title: 'Release legal hold',
+            description: 'The artifact becomes eligible for retention sweeps and its owner can delete it again.',
+            confirmLabel: 'Release hold',
+            busyLabel: 'Releasing…',
+            tone: 'danger',
+          };
+    case 'sweep':
+      return {
+        testIdPrefix: 'retention-sweep-confirm',
+        title: 'Run retention sweep now',
+        description: 'Expired artifacts are soft-deleted and anything past the grace period is purged permanently. Artifacts under legal hold are left untouched.',
+        confirmLabel: 'Run sweep',
+        busyLabel: 'Running…',
+        tone: 'danger',
+      };
+    case 'delete-connector':
+      return {
+        testIdPrefix: 'connector-delete-confirm',
+        title: 'Delete connector',
+        description: 'Artifacts can no longer call this connector. Adding it again later creates a new entry.',
+        confirmLabel: 'Delete connector',
+        busyLabel: 'Deleting…',
+        tone: 'danger',
+      };
+  }
+}
+
+/** The structured rows shown inside the confirmation dialog. */
+function pendingActionDetails(pending: PendingAction): ReactNode {
+  switch (pending.kind) {
+    case 'offboard':
+      return (
+        <dl className="space-y-1.5">
+          <DetailRow
+            label="Target user"
+            value={
+              <>
+                <span className="font-mono">{pending.target.email}</span>
+                {pending.target.display_name ? ` — ${pending.target.display_name}` : ''}
+              </>
+            }
+          />
+          <DetailRow
+            label="Owned artifacts"
+            value={
+              pending.transferTo ? (
+                <>Transferred to the account owned by {pending.transferTo.email}</>
+              ) : (
+                <>Deleted, except any under legal hold: those stay in place</>
+              )
+            }
+          />
+          <DetailRow label="Group memberships" value="All removed; access inherited through groups ends immediately" />
+        </dl>
+      );
+    case 'takedown':
+      return (
+        <dl className="space-y-1.5">
+          <DetailRow label="Artifact" value={<span className="font-mono">{pending.slug}</span>} />
+          <DetailRow label="Reason" value={pending.reason || 'Not recorded'} />
+        </dl>
+      );
+    case 'hold':
+      return (
+        <dl className="space-y-1.5">
+          <DetailRow label="Artifact" value={<span className="font-mono">{pending.slug}</span>} />
+          <DetailRow label="Action" value={pending.held ? 'Place legal hold' : 'Release legal hold'} />
+          <DetailRow label="Reason" value={pending.reason || 'Not recorded'} />
+        </dl>
+      );
+    case 'sweep':
+      return <p>Run the sweep with dry-run first to preview what will change.</p>;
+    case 'delete-connector':
+      return (
+        <dl className="space-y-1.5">
+          <DetailRow label="Connector" value={pending.connector.name} />
+          <DetailRow label="Endpoint" value={<span className="break-all font-mono">{pending.connector.url}</span>} />
+          <DetailRow label="Allowed tools" value={pending.connector.allowed_tools.join(', ') || 'none'} />
+        </dl>
+      );
+  }
+}
+
+function failureMessage(err: unknown, fallback: string): string {
+  return err instanceof ApiError ? err.message : fallback;
+}
+
+/** Operator panel: runtime policy, offboarding, retention, groups, connectors, and the audit log. */
 export function AdminPage({ me }: AdminPageProps) {
+  const toast = useToast();
   const [policy, setPolicy] = useState<Record<string, unknown>>({});
   const [reconcileNotes, setReconcileNotes] = useState<string[]>([]);
+  // Policy and branding outcomes are reported inside the Policy section.
+  const [policyNotice, setPolicyNotice] = useState<string | null>(null);
+  const [policyError, setPolicyError] = useState<string | null>(null);
   const [entries, setEntries] = useState<AuditEntryView[]>([]);
   const [verification, setVerification] = useState<AuditVerifyResponse | null>(null);
   // A failed verify *request* says nothing about the chain, so it is tracked apart from
@@ -90,6 +323,8 @@ export function AdminPage({ me }: AdminPageProps) {
   const [verifyError, setVerifyError] = useState<string | null>(null);
   // True only until the first `refresh()` settles; later refreshes keep the page mounted.
   const [loading, setLoading] = useState(true);
+  // Why the policies or the audit log could not be loaded; the page has nothing to show then.
+  const [loadError, setLoadError] = useState<string | null>(null);
   const [actionFilter, setActionFilter] = useState('');
   /* UI-UX U6: audit explorer filters (client-side prefix/text/date filtering). */
   const [auditChip, setAuditChip] = useState<string>('all');
@@ -106,37 +341,58 @@ export function AdminPage({ me }: AdminPageProps) {
   const [maxVersionsDraft, setMaxVersionsDraft] = useState('0');
   const [purgeGraceDaysDraft, setPurgeGraceDaysDraft] = useState('7');
   const [domainsDraft, setDomainsDraft] = useState('');
-  // AUTH-7: domains that must sign in through SSO (never issued magic links).
+  // SSO-only domains: users there sign in through OIDC or the identity plugin, never a magic link.
   const [ssoDomainsDraft, setSsoDomainsDraft] = useState('');
-  const [offboardUserId, setOffboardUserId] = useState('');
-  const [transferTo, setTransferTo] = useState('');
+  /* Offboarding picks accounts from the user directory instead of taking raw user ids. */
+  const [offboardTarget, setOffboardTarget] = useState<AdminUserSummary | null>(null);
+  const [offboardTransfer, setOffboardTransfer] = useState<AdminUserSummary | null>(null);
+  const [offboardError, setOffboardError] = useState<string | null>(null);
+  const [offboardResult, setOffboardResult] = useState<OffboardResult | null>(null);
   const [takedownSlug, setTakedownSlug] = useState('');
   const [takedownReason, setTakedownReason] = useState('');
-  const [error, setError] = useState<string | null>(null);
-  const [notice, setNotice] = useState<string | null>(null);
+  const [takedownError, setTakedownError] = useState<string | null>(null);
+  const [takedownNotice, setTakedownNotice] = useState<string | null>(null);
+  const [holdSlug, setHoldSlug] = useState('');
+  const [holdReason, setHoldReason] = useState('');
+  const [holdError, setHoldError] = useState<string | null>(null);
+  const [holdNotice, setHoldNotice] = useState<string | null>(null);
+  const [retentionReport, setRetentionReport] = useState<string | null>(null);
+  const [retentionError, setRetentionError] = useState<string | null>(null);
   const [storage, setStorage] = useState<AssetUsageSummary | null>(null);
+  const [storageLoading, setStorageLoading] = useState(false);
+  const [storageError, setStorageError] = useState<string | null>(null);
   const [connectors, setConnectors] = useState<ConnectorSummary[]>([]);
+  const [connectorsLoading, setConnectorsLoading] = useState(false);
+  const [connectorsError, setConnectorsError] = useState<string | null>(null);
+  const [connectorSearch, setConnectorSearch] = useState('');
+  const [connectorNotice, setConnectorNotice] = useState<string | null>(null);
+  const [connectorError, setConnectorError] = useState<string | null>(null);
+  const [connectorFormError, setConnectorFormError] = useState<string | null>(null);
+  const [addingConnector, setAddingConnector] = useState(false);
   const [connectorName, setConnectorName] = useState('');
   const [connectorUrl, setConnectorUrl] = useState('');
   const [connectorAuth, setConnectorAuth] = useState<ConnectorSummary['auth_kind']>('none');
   const [connectorSecretRef, setConnectorSecretRef] = useState('');
   const [connectorTools, setConnectorTools] = useState('');
   const [groups, setGroups] = useState<GroupSummary[]>([]);
-  const [newGroupName, setNewGroupName] = useState('');
-  const [groupMemberEmail, setGroupMemberEmail] = useState<Record<string, string>>({});
+  const [groupsLoading, setGroupsLoading] = useState(false);
+  const [groupsError, setGroupsError] = useState<string | null>(null);
   const [scimToken, setScimToken] = useState<string | null>(null);
   const [scimTokens, setScimTokens] = useState<ScimTokenSummary[]>([]);
   // A failed list request is not "no tokens": the list shows why it is empty or stale.
   const [scimTokensError, setScimTokensError] = useState<string | null>(null);
-  // Two-step revoke (HL-2 pattern): the row shows Confirm/Cancel until resolved.
+  const [scimNotice, setScimNotice] = useState<string | null>(null);
+  const [scimError, setScimError] = useState<string | null>(null);
+  // Two-step revoke (confirmation before the request): the row shows Confirm/Cancel until resolved.
   const [pendingRevokeScim, setPendingRevokeScim] = useState<ScimTokenSummary | null>(null);
   // In-flight revoke, keyed by token id: Confirm/Cancel and every Revoke trigger stay
   // disabled until the request and the follow-up list refresh have settled.
   const [revokingScimId, setRevokingScimId] = useState<string | null>(null);
   const scimRevokeConfirmRef = useRef<HTMLButtonElement | null>(null);
-  const [holdSlug, setHoldSlug] = useState('');
-  const [holdReason, setHoldReason] = useState('');
-  const [retentionReport, setRetentionReport] = useState<string | null>(null);
+  // One confirmation dialog serves every destructive action; `pendingAction` names the action.
+  const [pendingAction, setPendingAction] = useState<PendingAction | null>(null);
+  const [pendingBusy, setPendingBusy] = useState(false);
+  const [pendingError, setPendingError] = useState<string | null>(null);
 
   /** Reload only the SCIM token list; a failure is reported in place, never as an empty list. */
   const loadScimTokens = async (): Promise<void> => {
@@ -150,22 +406,61 @@ export function AdminPage({ me }: AdminPageProps) {
     }
   };
 
+  /* The secondary lists (storage, connectors, groups) each report a failed load in place, with a
+     retry. A failure keeps the last loaded rows on screen instead of replacing them with []. */
+
+  const loadStorage = async (): Promise<void> => {
+    setStorageLoading(true);
+    try {
+      setStorage(await api.adminStorage());
+      setStorageError(null);
+    } catch (err) {
+      setStorageError(err instanceof ApiError ? err.message : 'The storage service did not answer.');
+    } finally {
+      setStorageLoading(false);
+    }
+  };
+
+  const loadConnectors = async (): Promise<void> => {
+    setConnectorsLoading(true);
+    try {
+      setConnectors((await api.connectors()).connectors);
+      setConnectorsError(null);
+    } catch (err) {
+      setConnectorsError(err instanceof ApiError ? err.message : 'The connector service did not answer.');
+    } finally {
+      setConnectorsLoading(false);
+    }
+  };
+
+  const loadGroups = async (): Promise<void> => {
+    setGroupsLoading(true);
+    try {
+      setGroups((await api.groups()).groups);
+      setGroupsError(null);
+    } catch (err) {
+      setGroupsError(err instanceof ApiError ? err.message : 'The group service did not answer.');
+    } finally {
+      setGroupsLoading(false);
+    }
+  };
+
   const refresh = async (): Promise<void> => {
     // A full refresh invalidates the two-step confirmation along with the rows it names.
     setPendingRevokeScim(null);
+    setLoadError(null);
     try {
-      const [policyResult, auditResult, storageResult] = await Promise.all([
+      const [policyResult, auditResult] = await Promise.all([
         api.policies(),
         // The explorer filters client-side over a wide recent window.
         api.audit({ limit: 200 }),
-        api.adminStorage().catch(() => null),
+        loadStorage(),
+        loadConnectors(),
+        loadGroups(),
       ]);
       setPolicy(policyResult.policy);
       setReconcileNotes(policyResult.reconcile_notes ?? []);
       setEntries(auditResult.entries as AuditEntryView[]);
-      setStorage(storageResult);
-      setConnectors((await api.connectors().catch(() => ({ connectors: [] }))).connectors);
-      setGroups((await api.groups().catch(() => ({ groups: [] }))).groups);
       await loadScimTokens();
       // UI-UX U6: seed the branding editor with the live values.
       setBrandNameDraft(String(policyResult.policy.BRAND_NAME ?? 'Curio'));
@@ -187,7 +482,7 @@ export function AdminPage({ me }: AdminPageProps) {
           : '',
       );
     } catch (err) {
-      setError(err instanceof ApiError ? err.message : 'Could not load operator data.');
+      setLoadError(err instanceof ApiError ? err.message : 'Could not load operator data.');
     } finally {
       setLoading(false);
     }
@@ -247,13 +542,37 @@ export function AdminPage({ me }: AdminPageProps) {
     });
   }, [entries, auditChip, actionFilter, actorFilter, dateFrom, dateTo]);
 
+  /* Live connector search: name, endpoint, auth, or any allowed tool. */
+  const filteredConnectors = useMemo<ConnectorSummary[]>(() => {
+    const needle = connectorSearch.trim().toLowerCase();
+    return connectors.filter((connector) => {
+      if (needle === '') return true;
+      const haystack =
+        `${connector.name}\n${connector.url}\n${connector.auth_kind}\n${connector.allowed_tools.join(' ')}`.toLowerCase();
+      return haystack.includes(needle);
+    });
+  }, [connectors, connectorSearch]);
+
+  const operator = me?.user ?? null;
+  const enabledPolicies = POLICY_TOGGLES.filter((toggle) => Boolean(policy[toggle.key])).length;
+  const jumpItems = [
+    { id: 'policies-heading', label: 'Policies', badge: `${enabledPolicies}/${POLICY_TOGGLES.length}` },
+    { id: 'offboarding-heading', label: 'Offboarding' },
+    { id: 'retention-heading', label: 'Retention' },
+    { id: 'groups-heading', label: 'Groups', badge: groups.length },
+    { id: 'connectors-heading', label: 'Connectors', badge: connectors.length },
+    { id: 'storage-heading', label: 'Storage', badge: storage?.total_assets },
+    { id: 'audit-heading', label: 'Audit', badge: entries.length },
+  ];
+  const pendingCopy = pendingAction ? describePendingAction(pendingAction) : CLOSED_DIALOG;
+
   if (!me?.authenticated || !me.user?.is_operator) {
     return (
       <ErrorPage
         status={!me?.authenticated ? 401 : 403}
         authenticated={Boolean(me?.authenticated)}
         detail={me?.authenticated ? 'Ask the deployment owner to add your email to OPERATOR_EMAILS.' : undefined}
-        // This 403 is about the operator role, not a missing artifact (AC-8).
+        // This 403 is about the operator role, not a missing artifact.
         showArtifactHint={false}
       />
     );
@@ -264,8 +583,8 @@ export function AdminPage({ me }: AdminPageProps) {
   }
 
   const togglePolicy = async (key: string, value: unknown): Promise<void> => {
-    setError(null);
-    setNotice(null);
+    setPolicyError(null);
+    setPolicyNotice(null);
     const previous = policy[key];
     // Optimistic: reflect the toggle immediately so the control stays in sync.
     setPolicy((current) => ({ ...current, [key]: value }));
@@ -273,22 +592,25 @@ export function AdminPage({ me }: AdminPageProps) {
       const result = await api.updatePolicies({ [key]: value });
       setPolicy(result.policy);
       const reconciliation = result.reconciliation as { notes?: string[]; publicArtifactsUnpublished?: number };
-      setNotice(
+      const summary =
         reconciliation.notes && reconciliation.notes.length > 0
           ? `Policy updated. Reconciliation: ${reconciliation.notes.join('; ')}`
-          : 'Policy updated.',
-      );
+          : 'Policy updated.';
+      setPolicyNotice(summary);
+      toast({ title: 'Policy updated', description: String(key), tone: 'success' });
       await refresh();
     } catch (err) {
       setPolicy((current) => ({ ...current, [key]: previous }));
-      setError(err instanceof ApiError ? err.message : 'Could not update the policy.');
+      const message = failureMessage(err, 'Could not update the policy.');
+      setPolicyError(message);
+      toast({ title: 'Policy not updated', description: message, tone: 'danger' });
     }
   };
 
   /* UI-UX U6: save workspace branding under Policies. */
   const saveBranding = async (): Promise<void> => {
-    setError(null);
-    setNotice(null);
+    setPolicyError(null);
+    setPolicyNotice(null);
     try {
       const result = await api.updatePolicies({
         BRAND_NAME: brandNameDraft.trim() || 'Curio',
@@ -298,153 +620,156 @@ export function AdminPage({ me }: AdminPageProps) {
         BRAND_FAVICON_URL: brandFaviconUrlDraft.trim().slice(0, 500),
       });
       setPolicy(result.policy);
-      setNotice('Workspace branding updated.');
+      setPolicyNotice('Workspace branding updated.');
+      toast({ title: 'Branding saved', description: 'The workspace name and banner now appear for everyone.', tone: 'success' });
     } catch (err) {
-      setError(err instanceof ApiError ? err.message : 'Could not update branding.');
+      const message = failureMessage(err, 'Could not update branding.');
+      setPolicyError(message);
+      toast({ title: 'Branding not saved', description: message, tone: 'danger' });
     }
   };
 
   const exportChain = async (): Promise<void> => {
-    const result = await api.exportAudit();
-    const blob = new Blob([result.jsonl], { type: 'application/x-ndjson' });
-    const url = URL.createObjectURL(blob);
-    const anchor = document.createElement('a');
-    anchor.href = url;
-    anchor.download = `curio-audit-${Date.now()}.jsonl`;
-    document.body.appendChild(anchor);
-    anchor.click();
-    anchor.remove();
-    URL.revokeObjectURL(url);
-  };
-
-  const offboard = async (): Promise<void> => {
-    setError(null);
     try {
-      await api.offboard(offboardUserId.trim(), transferTo.trim() || undefined);
-      setNotice('User offboarded: sessions and tokens revoked, invites expired, artifacts handled.');
-      setOffboardUserId('');
-      setTransferTo('');
-      await refresh();
+      const result = await api.exportAudit();
+      const blob = new Blob([result.jsonl], { type: 'application/x-ndjson' });
+      const url = URL.createObjectURL(blob);
+      const anchor = document.createElement('a');
+      anchor.href = url;
+      anchor.download = `curio-audit-${Date.now()}.jsonl`;
+      document.body.appendChild(anchor);
+      anchor.click();
+      anchor.remove();
+      URL.revokeObjectURL(url);
     } catch (err) {
-      setError(err instanceof ApiError ? err.message : 'Offboarding failed.');
+      toast({ title: 'Export failed', description: failureMessage(err, 'Could not export the audit log.'), tone: 'danger' });
     }
   };
 
-  const takedown = async (): Promise<void> => {
-    setError(null);
-    try {
-      await fetch(`/api/v1/admin/artifacts/${encodeURIComponent(takedownSlug.trim())}/takedown`, {
-        method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ reason: takedownReason.trim() }),
-      }).then(async (response) => {
-        if (!response.ok) throw new Error((await response.json()).message ?? 'Takedown failed.');
-      });
-      setNotice('Artifact taken down.');
-      setTakedownSlug('');
-      setTakedownReason('');
-      await refresh();
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Takedown failed.');
+  /** A refusal is shown inside the open dialog and, once it is dismissed, in its section. */
+  const reportPendingFailure = (pending: PendingAction, message: string): void => {
+    setPendingError(message);
+    switch (pending.kind) {
+      case 'offboard':
+        setOffboardError(message);
+        break;
+      case 'takedown':
+        setTakedownError(message);
+        break;
+      case 'hold':
+        setHoldError(message);
+        break;
+      case 'sweep':
+        setRetentionError(message);
+        break;
+      case 'delete-connector':
+        setConnectorError(message);
+        break;
     }
+    toast({ title: 'Action failed', description: message, tone: 'danger' });
   };
 
-  const toggleLegalHold = async (held: boolean): Promise<void> => {
-    setError(null);
-    try {
-      const result = await api.setLegalHold(holdSlug.trim(), held, holdReason.trim() || undefined);
-      setNotice(
-        result.legal_hold
-          ? `Legal hold placed on "${holdSlug.trim()}": retention and deletion are blocked.`
-          : `Legal hold released on "${holdSlug.trim()}".`,
-      );
-      setHoldSlug('');
-      setHoldReason('');
-    } catch (err) {
-      setError(err instanceof ApiError ? err.message : 'Could not update the legal hold.');
-    }
+  /* Offboarding: both accounts come from the user directory picker, so the request carries an
+     email and the server resolves the account (it also accepts a user id). */
+
+  const chooseOffboardTarget = (user: AdminUserSummary | null): void => {
+    setOffboardTarget(user);
+    setOffboardError(null);
+    // The new owner can never be the person being offboarded.
+    if (user && offboardTransfer && offboardTransfer.id === user.id) setOffboardTransfer(null);
   };
 
-  const runRetention = async (dryRun: boolean): Promise<void> => {
-    setError(null);
-    try {
-      const report = await api.runRetention(dryRun);
-      const softDeleted = (report.soft_deleted as unknown[] | undefined)?.length ?? 0;
-      const purged = (report.purged as unknown[] | undefined)?.length ?? 0;
-      const held = (report.held as unknown[] | undefined)?.length ?? 0;
-      setRetentionReport(
-        `${dryRun ? 'Dry run' : 'Sweep'}: ${softDeleted} soft-deleted, ${purged} purged, ${held} protected by legal hold.`,
-      );
-    } catch (err) {
-      setError(err instanceof ApiError ? err.message : 'Could not run the retention sweep.');
+  const requestOffboard = (): void => {
+    setOffboardError(null);
+    if (!offboardTarget) {
+      setOffboardError('Choose the user to offboard first.');
+      return;
     }
+    if (operator && offboardTarget.id === operator.id) {
+      setOffboardError('Operators cannot offboard their own account.');
+      toast({ title: 'Offboarding refused', description: 'Operators cannot offboard their own account.', tone: 'warning' });
+      return;
+    }
+    if (offboardTransfer && offboardTransfer.id === offboardTarget.id) {
+      setOffboardError('Choose someone other than the offboarded user to receive the artifacts, or leave it empty.');
+      return;
+    }
+    setPendingAction({ kind: 'offboard', target: offboardTarget, transferTo: offboardTransfer });
   };
 
-  const createGroup = async (event: React.FormEvent): Promise<void> => {
-    event.preventDefault();
-    if (!newGroupName.trim()) return;
-    setError(null);
-    try {
-      await api.createGroup(newGroupName.trim());
-      setNewGroupName('');
-      setNotice('Group created.');
-      await refresh();
-    } catch (err) {
-      setError(err instanceof ApiError ? err.message : 'Could not create the group.');
+  const requestTakedown = (): void => {
+    setTakedownNotice(null);
+    const slug = takedownSlug.trim();
+    if (!slug) {
+      setTakedownError('Enter the slug of the artifact to take down.');
+      return;
     }
+    setTakedownError(null);
+    setPendingAction({ kind: 'takedown', slug, reason: takedownReason.trim() });
   };
 
-  const addGroupMember = async (group: GroupSummary, email: string): Promise<void> => {
-    setError(null);
-    try {
-      await api.addGroupMember(group.id, email);
-      setGroupMemberEmail({ ...groupMemberEmail, [group.id]: '' });
-      await refresh();
-    } catch (err) {
-      setError(err instanceof ApiError ? err.message : 'Could not add the member.');
+  const requestHold = (held: boolean): void => {
+    setHoldNotice(null);
+    const slug = holdSlug.trim();
+    if (!slug) {
+      setHoldError(held ? 'Enter the slug of the artifact to place the hold on.' : 'Enter the slug of the artifact to release.');
+      return;
     }
+    setHoldError(null);
+    setPendingAction({ kind: 'hold', slug, held, reason: holdReason.trim() });
   };
 
-  const removeGroupMember = async (group: GroupSummary, email: string): Promise<void> => {
-    setError(null);
+  /** Dry run: previews the sweep without changing anything, so it needs no confirmation. */
+  const dryRunRetention = async (): Promise<void> => {
+    setRetentionError(null);
     try {
-      await api.removeGroupMember(group.id, email);
-      setNotice('Member removed; inherited access is revoked immediately.');
-      await refresh();
+      const summary = describeRetentionReport(await api.runRetention(true), true);
+      setRetentionReport(summary);
+      toast({ title: 'Dry run complete', description: summary, tone: 'info' });
     } catch (err) {
-      setError(err instanceof ApiError ? err.message : 'Could not remove the member.');
+      const message = failureMessage(err, 'Could not run the retention sweep.');
+      setRetentionError(message);
+      toast({ title: 'Dry run failed', description: message, tone: 'danger' });
     }
   };
 
   const mintScimToken = async (): Promise<void> => {
-    setError(null);
+    setScimError(null);
+    setScimNotice(null);
     try {
       const result = await api.createScimToken('idp');
       setScimToken(result.token);
+      setScimNotice('SCIM token minted. Copy it now; it is not shown again.');
+      toast({ title: 'SCIM token minted', description: 'Copy the token now; it will not be shown again.', tone: 'success' });
       // The new credential joins the list without its secret. `loadScimTokens` reports its
       // own failure, so a stale list never misreports a token that was minted successfully.
       await loadScimTokens();
     } catch (err) {
-      setError(err instanceof ApiError ? err.message : 'Could not mint a SCIM token.');
+      const message = failureMessage(err, 'Could not mint a SCIM token.');
+      setScimError(message);
+      toast({ title: 'SCIM token not minted', description: message, tone: 'danger' });
     }
   };
 
   const revokeScimToken = async (): Promise<void> => {
     const token = pendingRevokeScim;
     if (!token || revokingScimId !== null) return;
-    setError(null);
-    setNotice(null);
+    setScimError(null);
+    setScimNotice(null);
     setRevokingScimId(token.id);
     try {
       await api.revokeScimToken(token.id);
-      setNotice(`Revoked SCIM token "${token.name}".`);
+      setScimNotice(`Revoked SCIM token "${token.name}".`);
+      toast({ title: 'SCIM token revoked', description: `Token "${token.name}" can no longer call the SCIM API.`, tone: 'success' });
       // Revoked credentials disappear from the operator list; the audit row keeps the history.
       // `loadScimTokens` swallows its own errors, so only a failed revoke reaches the catch.
       await loadScimTokens();
       setPendingRevokeScim(null);
     } catch (err) {
       // The confirmation stays open so the operator can retry the same token.
-      setError(err instanceof ApiError ? err.message : 'Could not revoke the SCIM token.');
+      const message = failureMessage(err, 'Could not revoke the SCIM token.');
+      setScimError(message);
+      toast({ title: 'SCIM token not revoked', description: message, tone: 'danger' });
     } finally {
       setRevokingScimId(null);
     }
@@ -452,11 +777,23 @@ export function AdminPage({ me }: AdminPageProps) {
 
   const createConnector = async (event: React.FormEvent): Promise<void> => {
     event.preventDefault();
-    setError(null);
+    setConnectorNotice(null);
+    setConnectorFormError(null);
+    const name = connectorName.trim().toLowerCase();
+    const url = connectorUrl.trim();
+    if (!name) {
+      setConnectorFormError('Enter a connector name.');
+      return;
+    }
+    if (!url) {
+      setConnectorFormError('Enter the MCP endpoint URL.');
+      return;
+    }
+    setAddingConnector(true);
     try {
       await api.createConnector({
-        name: connectorName.trim().toLowerCase(),
-        url: connectorUrl.trim(),
+        name,
+        url,
         auth_kind: connectorAuth,
         ...(connectorAuth === 'bearer' && connectorSecretRef.trim()
           ? { auth_secret_ref: connectorSecretRef.trim() }
@@ -470,41 +807,112 @@ export function AdminPage({ me }: AdminPageProps) {
       setConnectorUrl('');
       setConnectorSecretRef('');
       setConnectorTools('');
-      setNotice('Connector added.');
-      await refresh();
+      setConnectorNotice(`Connector "${name}" added.`);
+      toast({ title: 'Connector added', description: `"${name}" is ready to approve for artifacts.`, tone: 'success' });
+      await loadConnectors();
     } catch (err) {
-      setError(err instanceof ApiError ? err.message : 'Could not add the connector.');
+      const message = failureMessage(err, 'Could not add the connector.');
+      setConnectorFormError(message);
+      toast({ title: 'Connector not added', description: message, tone: 'danger' });
+    } finally {
+      setAddingConnector(false);
     }
   };
 
   const toggleConnector = async (connector: ConnectorSummary): Promise<void> => {
-    setError(null);
+    setConnectorNotice(null);
+    setConnectorError(null);
+    const next = !connector.enabled;
     try {
-      await api.updateConnector(connector.id, { enabled: !connector.enabled });
-      await refresh();
+      await api.updateConnector(connector.id, { enabled: next });
+      setConnectorNotice(`Connector "${connector.name}" ${next ? 'enabled' : 'disabled'}.`);
+      toast({ title: 'Connector updated', description: `"${connector.name}" is now ${next ? 'enabled' : 'disabled'}.`, tone: 'success' });
+      await loadConnectors();
     } catch (err) {
-      setError(err instanceof ApiError ? err.message : 'Could not update the connector.');
-    }
-  };
-
-  const removeConnector = async (id: string): Promise<void> => {
-    setError(null);
-    try {
-      await api.deleteConnector(id);
-      await refresh();
-    } catch (err) {
-      setError(err instanceof ApiError ? err.message : 'Could not delete the connector.');
+      const message = failureMessage(err, 'Could not update the connector.');
+      setConnectorError(message);
+      toast({ title: 'Connector not updated', description: message, tone: 'danger' });
     }
   };
 
   const probeConnector = async (id: string): Promise<void> => {
-    setError(null);
+    setConnectorNotice(null);
+    setConnectorError(null);
     try {
       const result = await api.probeConnector(id);
-      setNotice(`Connector advertises: ${result.tools.join(', ') || 'no tools'}${result.server ? ` (${result.server})` : ''}`);
+      const summary = `Connector advertises: ${result.tools.join(', ') || 'no tools'}${result.server ? ` (${result.server})` : ''}`;
+      setConnectorNotice(summary);
+      toast({ title: 'Probe complete', description: summary, tone: 'info' });
     } catch (err) {
-      setError(err instanceof ApiError ? err.message : 'Could not probe the connector.');
+      const message = failureMessage(err, 'Could not probe the connector.');
+      setConnectorError(message);
+      toast({ title: 'Probe failed', description: message, tone: 'danger' });
     }
+  };
+
+  /** Runs the confirmed action. A refusal keeps the dialog open (with the reason inside it). */
+  const confirmPendingAction = async (): Promise<void> => {
+    const pending = pendingAction;
+    if (!pending || pendingBusy) return;
+    setPendingBusy(true);
+    setPendingError(null);
+    try {
+      if (pending.kind === 'offboard') {
+        const result = await api.offboard(
+          pending.target.email,
+          pending.transferTo ? { transferToEmail: pending.transferTo.email } : undefined,
+        );
+        setOffboardResult(result);
+        setOffboardTarget(null);
+        setOffboardTransfer(null);
+        toast({
+          title: 'User offboarded',
+          description: `${pending.target.email} is signed out everywhere; tokens, invites, and group memberships are cleared.`,
+          tone: 'success',
+        });
+      } else if (pending.kind === 'takedown') {
+        await api.takedown(pending.slug, pending.reason);
+        setTakedownNotice(`Artifact "${pending.slug}" taken down.`);
+        setTakedownSlug('');
+        setTakedownReason('');
+        toast({ title: 'Artifact taken down', description: `The reason "${pending.reason || 'not recorded'}" is in the audit log.`, tone: 'success' });
+      } else if (pending.kind === 'hold') {
+        const result = await api.setLegalHold(pending.slug, pending.held, pending.reason || undefined);
+        setHoldNotice(
+          result.legal_hold
+            ? `Legal hold placed on "${pending.slug}": retention and deletion are blocked.`
+            : `Legal hold released on "${pending.slug}".`,
+        );
+        setHoldSlug('');
+        setHoldReason('');
+        toast({
+          title: result.legal_hold ? 'Legal hold placed' : 'Legal hold released',
+          description: `Artifact "${pending.slug}".`,
+          tone: 'success',
+        });
+      } else if (pending.kind === 'sweep') {
+        const summary = describeRetentionReport(await api.runRetention(false), false);
+        setRetentionReport(summary);
+        toast({ title: 'Retention sweep complete', description: summary, tone: 'success' });
+      } else {
+        await api.deleteConnector(pending.connector.id);
+        setConnectorNotice(`Deleted connector "${pending.connector.name}".`);
+        toast({ title: 'Connector deleted', description: `"${pending.connector.name}" can no longer be called.`, tone: 'success' });
+      }
+      setPendingAction(null);
+      // These actions write audit rows and may change groups or storage; reload everything.
+      await refresh();
+    } catch (err) {
+      reportPendingFailure(pending, failureMessage(err, 'The request failed.'));
+    } finally {
+      setPendingBusy(false);
+    }
+  };
+
+  const closePendingAction = (open: boolean): void => {
+    if (open || pendingBusy) return;
+    setPendingAction(null);
+    setPendingError(null);
   };
 
   const brokenChain = verification && !verification.ok ? describeBrokenChain(verification) : null;
@@ -518,15 +926,24 @@ export function AdminPage({ me }: AdminPageProps) {
         </p>
       </div>
 
-      {error ? (
-        <p className="border border-[var(--color-danger)] bg-[var(--color-danger-soft)] px-3 py-2 text-sm text-[var(--color-danger)]" role="alert">
-          {error}
-        </p>
-      ) : null}
-      {notice ? (
-        <p className="border border-[var(--color-success)] bg-[var(--color-success-soft)] px-3 py-2 text-sm text-[var(--color-success)]" role="status">
-          {notice}
-        </p>
+      {/* Jump nav for every operator section, with a live count where the section has one. */}
+      <SectionJumpNav items={jumpItems} ariaLabel="Operator sections" />
+
+      {loadError ? (
+        <div
+          className="flex flex-wrap items-center gap-2 border border-[var(--color-danger)] bg-[var(--color-danger-soft)] px-3 py-2 text-sm text-[var(--color-danger)]"
+          role="alert"
+          data-testid="admin-load-error"
+        >
+          <span>{loadError}</span>
+          <button
+            type="button"
+            onClick={() => void refresh()}
+            className="border border-[var(--color-danger)] bg-[var(--color-surface)] px-2 py-1 text-xs font-medium text-[var(--color-danger)] hover:bg-[var(--color-surface-hover)]"
+          >
+            Retry
+          </button>
+        </div>
       ) : null}
       {reconcileNotes.length > 0 ? (
         <ul className="border border-[var(--color-warning)] bg-[var(--color-warning-soft)] px-3 py-2 text-sm text-[var(--color-warning)]">
@@ -632,6 +1049,18 @@ export function AdminPage({ me }: AdminPageProps) {
         <p className="text-xs text-[var(--color-muted)]">
           Tightening a policy reconciles existing state (public links disabled, disallowed invites expired) with audit entries.
         </p>
+        <div className="mt-3 space-y-2">
+          {policyNotice ? (
+            <SectionNotice tone="success" testId="policy-notice">
+              {policyNotice}
+            </SectionNotice>
+          ) : null}
+          {policyError ? (
+            <SectionNotice tone="danger" testId="policy-error">
+              {policyError}
+            </SectionNotice>
+          ) : null}
+        </div>
         <ul className="mt-3 space-y-2 text-sm">
           {POLICY_TOGGLES.map((toggle) => (
             <li key={toggle.key} className="flex items-start gap-2">
@@ -851,58 +1280,143 @@ export function AdminPage({ me }: AdminPageProps) {
         </div>
       </section>
 
-      <section className="border border-[var(--color-line)] bg-[var(--color-surface)] p-5" aria-labelledby="ops-heading">
-        <h2 id="ops-heading" className="font-mono text-base text-[var(--color-ink)]">
+      <section className="border border-[var(--color-line)] bg-[var(--color-surface)] p-5" aria-labelledby="offboarding-heading">
+        <h2 id="offboarding-heading" className="font-mono text-base text-[var(--color-ink)]">
           User offboarding & artifact takedown
         </h2>
-        <div className="mt-3 grid gap-4 text-sm md:grid-cols-2">
-          <div className="space-y-2">
-            <label className="block font-medium" htmlFor="offboard-user">
-              Offboard user id
-            </label>
-            <input
-              id="offboard-user"
-              value={offboardUserId}
-              onChange={(event) => setOffboardUserId(event.target.value)}
-              className="w-full border border-[var(--color-line)] px-2 py-1.5"
-              placeholder="user uuid"
-            />
-            <label className="block font-medium" htmlFor="offboard-transfer">
-              Transfer owned artifacts to (optional)
-            </label>
-            <input
-              id="offboard-transfer"
-              value={transferTo}
-              onChange={(event) => setTransferTo(event.target.value)}
-              className="w-full border border-[var(--color-line)] px-2 py-1.5"
-              placeholder="user uuid"
-            />
-            <button type="button" onClick={() => void offboard()} className="bg-[var(--color-ink)] px-3 py-1.5 text-[var(--color-ink-inverted)]">
+        <div className="mt-3 grid gap-6 text-sm md:grid-cols-2">
+          <div className="space-y-3" data-testid="offboarding-panel">
+            <h3 className="text-sm font-medium text-[var(--color-ink)]">Offboard a user</h3>
+            <p className="text-xs text-[var(--color-muted)]">
+              Pick the account from the user directory. Offboarding signs the user out everywhere, revokes their
+              tokens and pending invites, removes every group membership, and re-homes or deletes the artifacts
+              they own.
+            </p>
+            {/* A refusal is shown inside the open dialog; once that is dismissed it stays here. */}
+            {offboardError && pendingAction === null ? (
+              <SectionNotice tone="danger" testId="offboard-error">
+                {offboardError}
+              </SectionNotice>
+            ) : null}
+            <div className="space-y-1">
+              <label className="block text-xs font-medium" htmlFor="offboard-target">
+                User to offboard
+              </label>
+              <UserEmailPicker
+                id="offboard-target"
+                ariaLabel="User to offboard"
+                testIdPrefix="offboard-target-picker"
+                selectedUser={offboardTarget}
+                onSelectUser={chooseOffboardTarget}
+                excludeUserIds={operator ? [operator.id] : []}
+                disabled={pendingBusy}
+              />
+              <p className="text-xs text-[var(--color-muted)]">
+                Your own account is never offered: operators cannot offboard themselves.
+              </p>
+            </div>
+            <div className="space-y-1">
+              <label className="block text-xs font-medium" htmlFor="offboard-transfer">
+                Transfer owned artifacts to (optional)
+              </label>
+              <UserEmailPicker
+                id="offboard-transfer"
+                ariaLabel="New owner for the offboarded user's artifacts"
+                testIdPrefix="offboard-transfer-picker"
+                selectedUser={offboardTransfer}
+                onSelectUser={(user) => {
+                  setOffboardTransfer(user);
+                  setOffboardError(null);
+                }}
+                excludeUserIds={offboardTarget ? [offboardTarget.id] : []}
+                excludeEmails={offboardTarget ? [offboardTarget.email, ...offboardTarget.aliases] : []}
+                disabled={pendingBusy}
+              />
+              <p className="text-xs text-[var(--color-muted)]">
+                Leave empty to delete the owned artifacts instead. Artifacts under legal hold stay in place either
+                way.
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={requestOffboard}
+              disabled={!offboardTarget || pendingBusy}
+              className={BUTTON_DANGER}
+              data-testid="offboard-submit"
+            >
               Offboard user
             </button>
+            {offboardResult ? (
+              <div
+                className="border border-[var(--color-line)] bg-[var(--color-surface-weak)] p-3 text-xs"
+                data-testid="offboard-result"
+              >
+                <p className="font-mono text-[11px] uppercase tracking-[0.12em] text-[var(--color-muted)]">Offboarding summary</p>
+                <dl className="mt-2 grid grid-cols-2 gap-x-4 gap-y-2 sm:grid-cols-3">
+                  <ResultStat label="Sessions revoked" value={offboardResult.sessionsRevoked} />
+                  <ResultStat label="Tokens revoked" value={offboardResult.tokensRevoked} />
+                  <ResultStat label="Invites expired" value={offboardResult.invitesExpired} />
+                  <ResultStat label="Groups removed" value={offboardResult.groupsRemoved ?? '—'} />
+                  <ResultStat label="Artifacts transferred" value={offboardResult.artifactsTransferred} />
+                  <ResultStat label="Artifacts deleted" value={offboardResult.artifactsDeleted} />
+                  <ResultStat label="Artifacts kept on hold" value={offboardResult.artifactsHeld} />
+                </dl>
+                {offboardResult.heldArtifactSlugs.length > 0 ? (
+                  <p className="mt-2 break-words text-[var(--color-ink-soft)]">
+                    Left in place under legal hold: {offboardResult.heldArtifactSlugs.join(', ')}
+                  </p>
+                ) : null}
+              </div>
+            ) : null}
           </div>
-          <div className="space-y-2">
+          <div className="space-y-3" data-testid="takedown-panel">
+            <h3 className="text-sm font-medium text-[var(--color-ink)]">Take down an artifact</h3>
+            <p className="text-xs text-[var(--color-muted)]">
+              Soft-deletes the artifact and records the reason in the audit log. An artifact under legal hold is
+              refused until the hold is released.
+            </p>
+            {takedownError && pendingAction === null ? (
+              <SectionNotice tone="danger" testId="takedown-error">
+                {takedownError}
+              </SectionNotice>
+            ) : null}
+            {takedownNotice ? (
+              <SectionNotice tone="success" testId="takedown-notice">
+                {takedownNotice}
+              </SectionNotice>
+            ) : null}
             <label className="block font-medium" htmlFor="takedown-slug">
               Takedown artifact slug
+              <input
+                id="takedown-slug"
+                value={takedownSlug}
+                onChange={(event) => {
+                  setTakedownSlug(event.target.value);
+                  if (takedownError) setTakedownError(null);
+                }}
+                className={`mt-1 ${INPUT}`}
+                placeholder="quiet-harbor-4f2a"
+                disabled={pendingBusy}
+              />
             </label>
-            <input
-              id="takedown-slug"
-              value={takedownSlug}
-              onChange={(event) => setTakedownSlug(event.target.value)}
-              className="w-full border border-[var(--color-line)] px-2 py-1.5"
-              placeholder="quiet-harbor-4f2a"
-            />
             <label className="block font-medium" htmlFor="takedown-reason">
               Reason
+              <input
+                id="takedown-reason"
+                value={takedownReason}
+                onChange={(event) => setTakedownReason(event.target.value)}
+                className={`mt-1 ${INPUT}`}
+                placeholder="policy violation"
+                disabled={pendingBusy}
+              />
             </label>
-            <input
-              id="takedown-reason"
-              value={takedownReason}
-              onChange={(event) => setTakedownReason(event.target.value)}
-              className="w-full border border-[var(--color-line)] px-2 py-1.5"
-              placeholder="policy violation"
-            />
-            <button type="button" onClick={() => void takedown()} className="border border-[var(--color-danger)] px-3 py-1.5 text-[var(--color-danger)]">
+            <button
+              type="button"
+              onClick={requestTakedown}
+              disabled={pendingBusy}
+              className={BUTTON_DANGER_OUTLINE}
+              data-testid="takedown-submit"
+            >
               Take down
             </button>
           </div>
@@ -911,21 +1425,35 @@ export function AdminPage({ me }: AdminPageProps) {
 
       <section className="border border-[var(--color-line)] bg-[var(--color-surface)] p-5" aria-labelledby="retention-heading">
         <h2 id="retention-heading" className="font-mono text-base text-[var(--color-ink)]">
-          Retention & legal hold (CM-8)
+          Retention & legal hold
         </h2>
         <p className="mt-1 text-sm text-[var(--color-muted)]">
           Sweeps honour <code>RETENTION_DAYS</code>; an artifact under legal hold is never soft-deleted or purged, and
           its owner is notified before any automated deletion.
         </p>
+        {holdError && pendingAction === null ? (
+          <SectionNotice tone="danger" testId="legal-hold-error">
+            {holdError}
+          </SectionNotice>
+        ) : null}
+        {holdNotice ? (
+          <SectionNotice tone="success" testId="legal-hold-notice">
+            {holdNotice}
+          </SectionNotice>
+        ) : null}
         <div className="mt-3 flex flex-wrap items-end gap-2 text-sm">
           <label className="block font-medium" htmlFor="hold-slug">
             Artifact slug
             <input
               id="hold-slug"
               value={holdSlug}
-              onChange={(event) => setHoldSlug(event.target.value)}
+              onChange={(event) => {
+                setHoldSlug(event.target.value);
+                if (holdError) setHoldError(null);
+              }}
               placeholder="quiet-harbor-4f2a"
-              className="mt-1 border border-[var(--color-line)] px-2 py-1.5"
+              className={`mt-1 ${INPUT}`}
+              disabled={pendingBusy}
             />
           </label>
           <label className="block font-medium" htmlFor="hold-reason">
@@ -935,92 +1463,84 @@ export function AdminPage({ me }: AdminPageProps) {
               value={holdReason}
               onChange={(event) => setHoldReason(event.target.value)}
               placeholder="litigation hold #42"
-              className="mt-1 border border-[var(--color-line)] px-2 py-1.5"
+              className={`mt-1 ${INPUT}`}
+              disabled={pendingBusy}
             />
           </label>
-          <button type="button" onClick={() => void toggleLegalHold(true)} className="bg-[var(--color-ink)] px-3 py-1.5 text-[var(--color-ink-inverted)]">
+          <button
+            type="button"
+            onClick={() => requestHold(true)}
+            disabled={pendingBusy}
+            className={BUTTON_PRIMARY}
+            data-testid="legal-hold-place"
+          >
             Place hold
           </button>
-          <button type="button" onClick={() => void toggleLegalHold(false)} className="border border-[var(--color-line)] px-3 py-1.5">
+          <button
+            type="button"
+            onClick={() => requestHold(false)}
+            disabled={pendingBusy}
+            className={BUTTON_DEFAULT}
+            data-testid="legal-hold-release"
+          >
             Release hold
           </button>
         </div>
         <div className="mt-3 flex flex-wrap items-center gap-2 text-sm">
-          <button type="button" onClick={() => void runRetention(true)} className="border border-[var(--color-line)] px-3 py-1.5">
+          <button
+            type="button"
+            onClick={() => void dryRunRetention()}
+            disabled={pendingBusy}
+            className={BUTTON_DEFAULT}
+            data-testid="retention-dry-run"
+          >
             Dry-run sweep
           </button>
-          <button type="button" onClick={() => void runRetention(false)} className="border border-[var(--color-line)] px-3 py-1.5">
+          <button
+            type="button"
+            onClick={() => {
+              setRetentionError(null);
+              setPendingAction({ kind: 'sweep' });
+            }}
+            disabled={pendingBusy}
+            className={BUTTON_DANGER_OUTLINE}
+            data-testid="retention-run"
+          >
             Run sweep now
           </button>
-          {retentionReport ? <span className="text-xs text-[var(--color-muted)]">{retentionReport}</span> : null}
+          {retentionReport ? (
+            <span className="text-xs text-[var(--color-muted)]" role="status" data-testid="retention-report">
+              {retentionReport}
+            </span>
+          ) : null}
         </div>
+        {retentionError && pendingAction === null ? (
+          <div className="mt-3">
+            <SectionNotice tone="danger" testId="retention-error">
+              {retentionError}
+            </SectionNotice>
+          </div>
+        ) : null}
       </section>
 
       <section className="border border-[var(--color-line)] bg-[var(--color-surface)] p-5" aria-labelledby="groups-heading">
         <h2 id="groups-heading" className="font-mono text-base text-[var(--color-ink)]">
-          Groups & SCIM 2.0 (AC-7)
+          Groups & SCIM 2.0
         </h2>
         <p className="mt-1 text-sm text-[var(--color-muted)]">
           Groups are grant principals: effective role is the strongest of direct, folder, and group grants.
           Removing a member revokes inherited access on their next request and drops live streams within a second.
         </p>
-        <ul className="mt-3 space-y-2 text-sm" data-testid="group-list">
-          {groups.length === 0 ? <li className="text-[var(--color-muted)]">No groups yet.</li> : null}
-          {groups.map((group) => (
-            <li key={group.id} className="border border-[var(--color-line)] p-3">
-              <div className="flex flex-wrap items-center gap-2">
-                <strong>{group.name}</strong>
-                <span className="border border-[var(--color-line)] px-2 py-0.5 text-xs">{group.source}</span>
-                <span className="text-xs text-[var(--color-muted)]">{group.member_count} member(s)</span>
-                <button
-                  type="button"
-                  className="ml-auto border border-[var(--color-danger)] px-2 py-1 text-xs text-[var(--color-danger)]"
-                  onClick={() => void api.deleteGroup(group.id).then(refresh).catch(() => setError('Could not delete the group.'))}
-                >
-                  Delete
-                </button>
-              </div>
-              <div className="mt-2 flex flex-wrap items-end gap-2">
-                <input
-                  value={groupMemberEmail[group.id] ?? ''}
-                  onChange={(event) => setGroupMemberEmail({ ...groupMemberEmail, [group.id]: event.target.value })}
-                  placeholder="member@example.com"
-                  aria-label={`Add a member to ${group.name}`}
-                  className="border border-[var(--color-line)] px-2 py-1 text-sm text-[var(--color-ink)] hover:bg-[var(--color-surface-hover)]"
-                />
-                <button
-                  type="button"
-                  className="border border-[var(--color-line)] px-2 py-1 text-xs"
-                  onClick={() => void addGroupMember(group, (groupMemberEmail[group.id] ?? '').trim())}
-                >
-                  Add member
-                </button>
-                <button
-                  type="button"
-                  className="border border-[var(--color-line)] px-2 py-1 text-xs"
-                  onClick={() => void removeGroupMember(group, (groupMemberEmail[group.id] ?? '').trim())}
-                >
-                  Remove member
-                </button>
-              </div>
-            </li>
-          ))}
-        </ul>
-        <form className="mt-4 flex flex-wrap items-end gap-2 text-sm" onSubmit={(event) => void createGroup(event)}>
-          <label className="block font-medium" htmlFor="group-name">
-            New group
-            <input
-              id="group-name"
-              value={newGroupName}
-              onChange={(event) => setNewGroupName(event.target.value)}
-              placeholder="engineering"
-              className="mt-1 border border-[var(--color-line)] px-2 py-1.5"
-            />
-          </label>
-          <button type="submit" className="bg-[var(--color-ink)] px-3 py-1.5 text-[var(--color-ink-inverted)]">
-            Create group
-          </button>
-        </form>
+        {/* Groups manager: search, filters, creation, rename, rosters, and confirmed destructive actions. */}
+        <div className="mt-3">
+          <GroupsManager
+            groups={groups}
+            loading={groupsLoading}
+            loadError={groupsError ? `Could not load groups: ${groupsError}` : null}
+            onRetryLoad={() => void loadGroups()}
+            onGroupsChanged={loadGroups}
+          />
+        </div>
         <div className="mt-4 border border-dashed border-[var(--color-line)] p-3 text-sm">
           <h3 className="text-[var(--color-ink)]">SCIM 2.0 provisioning</h3>
           <p className="text-xs text-[var(--color-muted)]">
@@ -1036,8 +1556,26 @@ export function AdminPage({ me }: AdminPageProps) {
               {scimToken}
             </p>
           ) : null}
-          {/* Live SCIM tokens (AC-7): revoked credentials are never listed. A failed load is
+          {/* Live SCIM tokens: revoked credentials are never listed. A failed load is
               announced in place; stale rows stay visible under the banner rather than vanishing. */}
+          {scimNotice ? (
+            <p
+              className="mt-3 border border-[var(--color-success)] bg-[var(--color-success-soft)] px-2 py-1 text-xs text-[var(--color-success)]"
+              role="status"
+              data-testid="scim-notice"
+            >
+              {scimNotice}
+            </p>
+          ) : null}
+          {scimError ? (
+            <p
+              className="mt-3 border border-[var(--color-danger)] bg-[var(--color-danger-soft)] px-2 py-1 text-xs text-[var(--color-danger)]"
+              role="alert"
+              data-testid="scim-error"
+            >
+              {scimError}
+            </p>
+          ) : null}
           {scimTokensError ? (
             <p
               className="mt-3 border border-[var(--color-danger)] bg-[var(--color-danger-soft)] px-2 py-1 text-xs text-[var(--color-danger)]"
@@ -1112,19 +1650,73 @@ export function AdminPage({ me }: AdminPageProps) {
 
       <section className="border border-[var(--color-line)] bg-[var(--color-surface)] p-5" aria-labelledby="connectors-heading">
         <h2 id="connectors-heading" className="font-mono text-base text-[var(--color-ink)]">
-          MCP connectors (RT-7)
+          MCP connectors
         </h2>
         <p className="mt-1 text-sm text-[var(--color-muted)]">
           Artifacts may only call the tools listed here, and every call asks the viewer first. Bearer
           secrets are read from the named environment variable and never displayed.
         </p>
-        <ul className="mt-3 space-y-2 text-sm" data-testid="connector-list">
-          {connectors.length === 0 ? <li className="text-[var(--color-muted)]">No connectors configured.</li> : null}
-          {connectors.map((connector) => (
-            <li key={connector.id} className="border border-[var(--color-line)] p-3">
+        <div className="mt-3 space-y-2">
+          {connectorNotice ? (
+            <SectionNotice tone="success" testId="connector-notice">
+              {connectorNotice}
+            </SectionNotice>
+          ) : null}
+          {connectorError && pendingAction === null ? (
+            <SectionNotice tone="danger" testId="connector-error">
+              {connectorError}
+            </SectionNotice>
+          ) : null}
+        </div>
+        <div className="mt-3 flex flex-wrap items-center gap-2 text-sm">
+          <input
+            type="text"
+            inputMode="search"
+            aria-label="Search connectors"
+            placeholder="Search by name, URL, auth, or tool"
+            value={connectorSearch}
+            onChange={(event) => setConnectorSearch(event.target.value)}
+            data-testid="connector-search-input"
+            className={SEARCH_INPUT}
+          />
+          <span className="text-xs text-[var(--color-muted)]" data-testid="connector-shown-count">
+            {filteredConnectors.length} of {connectors.length} shown
+          </span>
+        </div>
+        <ul className="mt-3 space-y-2 text-sm" data-testid="connector-list" aria-busy={connectorsLoading || undefined}>
+          {connectorsLoading && connectors.length === 0 ? (
+            <li role="status" aria-busy="true" data-testid="connector-list-loading">
+              <span className="sr-only">Loading connectors…</span>
+              <div aria-hidden="true" className="space-y-2">
+                <div className="skeleton h-10 w-full" />
+                <div className="skeleton h-10 w-5/6" />
+              </div>
+            </li>
+          ) : null}
+          {connectorsError && connectors.length === 0 ? (
+            <li>
+              <LoadError
+                message={`Could not load connectors: ${connectorsError}`}
+                onRetry={() => void loadConnectors()}
+                testId="connector-load-error"
+              />
+            </li>
+          ) : null}
+          {!connectorsLoading && !connectorsError && connectors.length === 0 ? (
+            <li className="text-[var(--color-muted)]" data-testid="connector-list-empty">
+              No connectors configured.
+            </li>
+          ) : null}
+          {connectors.length > 0 && filteredConnectors.length === 0 ? (
+            <li className="text-[var(--color-muted)]" data-testid="connector-list-no-match">
+              No connectors match &quot;{connectorSearch.trim()}&quot;.
+            </li>
+          ) : null}
+          {filteredConnectors.map((connector) => (
+            <li key={connector.id} className="border border-[var(--color-line)] p-3" data-testid="connector-card">
               <div className="flex flex-wrap items-center gap-2">
                 <strong>{connector.name}</strong>
-                <span className="text-xs text-[var(--color-muted)]">{connector.url}</span>
+                <span className="break-all text-xs text-[var(--color-muted)]">{connector.url}</span>
                 <span className="border border-[var(--color-line)] px-2 py-0.5 text-xs">
                   {connector.auth_kind} · {connector.secret_configured ? 'secret set' : 'no secret'}
                 </span>
@@ -1136,22 +1728,28 @@ export function AdminPage({ me }: AdminPageProps) {
               <div className="mt-2 flex flex-wrap gap-2">
                 <button
                   type="button"
-                  className="border border-[var(--color-line)] px-2 py-1 text-xs"
+                  className={BUTTON_SMALL}
                   onClick={() => void probeConnector(connector.id)}
+                  data-testid="connector-probe"
                 >
                   Probe tools
                 </button>
                 <button
                   type="button"
-                  className="border border-[var(--color-line)] px-2 py-1 text-xs"
+                  className={BUTTON_SMALL}
                   onClick={() => void toggleConnector(connector)}
+                  data-testid="connector-toggle"
                 >
                   {connector.enabled ? 'Disable' : 'Enable'}
                 </button>
                 <button
                   type="button"
-                  className="border border-[var(--color-danger)] px-2 py-1 text-xs text-[var(--color-danger)]"
-                  onClick={() => void removeConnector(connector.id)}
+                  className={BUTTON_SMALL_DANGER}
+                  onClick={() => {
+                    setConnectorError(null);
+                    setPendingAction({ kind: 'delete-connector', connector });
+                  }}
+                  data-testid="connector-delete"
                 >
                   Delete
                 </button>
@@ -1162,15 +1760,20 @@ export function AdminPage({ me }: AdminPageProps) {
         <form
           className="mt-4 grid gap-2 text-sm md:grid-cols-2"
           onSubmit={(event) => void createConnector(event)}
+          data-testid="connector-form"
         >
           <label className="block font-medium" htmlFor="connector-name">
             Name
             <input
               id="connector-name"
               value={connectorName}
-              onChange={(event) => setConnectorName(event.target.value)}
+              onChange={(event) => {
+                setConnectorName(event.target.value);
+                if (connectorFormError) setConnectorFormError(null);
+              }}
               placeholder="github"
-              className="mt-1 w-full border border-[var(--color-line)] px-2 py-1.5"
+              className={`mt-1 ${INPUT}`}
+              disabled={addingConnector}
             />
           </label>
           <label className="block font-medium" htmlFor="connector-url">
@@ -1178,9 +1781,13 @@ export function AdminPage({ me }: AdminPageProps) {
             <input
               id="connector-url"
               value={connectorUrl}
-              onChange={(event) => setConnectorUrl(event.target.value)}
+              onChange={(event) => {
+                setConnectorUrl(event.target.value);
+                if (connectorFormError) setConnectorFormError(null);
+              }}
               placeholder="https://mcp.example.com/mcp"
-              className="mt-1 w-full border border-[var(--color-line)] px-2 py-1.5"
+              className={`mt-1 ${INPUT}`}
+              disabled={addingConnector}
             />
           </label>
           <div className="block font-medium">
@@ -1207,7 +1814,8 @@ export function AdminPage({ me }: AdminPageProps) {
               value={connectorSecretRef}
               onChange={(event) => setConnectorSecretRef(event.target.value)}
               placeholder="CONNECTOR_GITHUB_TOKEN"
-              className="mt-1 w-full border border-[var(--color-line)] px-2 py-1.5"
+              className={`mt-1 ${INPUT}`}
+              disabled={addingConnector}
             />
           </label>
           <label className="block font-medium md:col-span-2" htmlFor="connector-allowed">
@@ -1217,11 +1825,27 @@ export function AdminPage({ me }: AdminPageProps) {
               value={connectorTools}
               onChange={(event) => setConnectorTools(event.target.value)}
               placeholder="search_issues, comment_on_issue"
-              className="mt-1 w-full border border-[var(--color-line)] px-2 py-1.5"
+              className={`mt-1 ${INPUT}`}
+              disabled={addingConnector}
             />
           </label>
-          <button type="submit" className="bg-[var(--color-ink)] px-3 py-1.5 text-[var(--color-ink-inverted)] md:col-span-2 md:w-40">
-            Add connector
+          {connectorFormError ? (
+            <p
+              className="border border-[var(--color-danger)] bg-[var(--color-danger-soft)] px-3 py-2 text-sm text-[var(--color-danger)] md:col-span-2"
+              role="alert"
+              data-testid="connector-form-error"
+            >
+              {connectorFormError}
+            </p>
+          ) : null}
+          <button
+            type="submit"
+            className={`${BUTTON_PRIMARY} md:col-span-2 md:w-40`}
+            disabled={addingConnector}
+            aria-busy={addingConnector || undefined}
+            data-testid="connector-submit"
+          >
+            {addingConnector ? 'Adding…' : 'Add connector'}
           </button>
         </form>
       </section>
@@ -1233,6 +1857,20 @@ export function AdminPage({ me }: AdminPageProps) {
         <p className="mt-1 text-sm text-[var(--color-muted)]">
           Uploaded images are content-addressed and re-encoded; anything not scanned clean blocks external sharing.
         </p>
+        {storageError && storage === null ? (
+          <div className="mt-3">
+            <LoadError
+              message={`Could not load storage metrics: ${storageError}`}
+              onRetry={() => void loadStorage()}
+              testId="storage-error"
+            />
+          </div>
+        ) : null}
+        {storageLoading && storage === null ? (
+          <p className="mt-3 text-sm text-[var(--color-muted)]" role="status" data-testid="storage-loading">
+            Loading storage metrics…
+          </p>
+        ) : null}
         {storage ? (
           <div className="mt-3 space-y-2 text-sm">
             <p data-testid="asset-usage">
@@ -1251,9 +1889,9 @@ export function AdminPage({ me }: AdminPageProps) {
               </ul>
             ) : null}
           </div>
-        ) : (
+        ) : !storageError && !storageLoading ? (
           <p className="mt-3 text-sm text-[var(--color-muted)]">No storage metrics available.</p>
-        )}
+        ) : null}
       </section>
 
       {/* UI-UX U6: audit log explorer — chips, text/actor/date filters, expandable rows. */}
@@ -1443,6 +2081,40 @@ export function AdminPage({ me }: AdminPageProps) {
           </table>
         </HorizontalScrollContainer>
       </section>
+
+      {/* One confirmation dialog for every destructive operator action. */}
+      <ConfirmActionDialog
+        open={pendingAction !== null}
+        onOpenChange={closePendingAction}
+        title={pendingCopy.title}
+        description={pendingCopy.description}
+        details={
+          <>
+            {pendingAction ? pendingActionDetails(pendingAction) : null}
+            {pendingError ? (
+              <p role="alert" className="mt-2 text-xs text-[var(--color-danger)]" data-testid="admin-confirm-error">
+                {pendingError}
+              </p>
+            ) : null}
+          </>
+        }
+        confirmLabel={pendingCopy.confirmLabel}
+        busyLabel={pendingCopy.busyLabel}
+        tone={pendingCopy.tone}
+        busy={pendingBusy}
+        onConfirm={confirmPendingAction}
+        testIdPrefix={pendingCopy.testIdPrefix}
+      />
+    </div>
+  );
+}
+
+/** One counter in the offboarding summary card. */
+function ResultStat({ label, value }: { label: string; value: number | string }) {
+  return (
+    <div>
+      <dt className="text-[var(--color-muted)]">{label}</dt>
+      <dd className="font-mono text-lg text-[var(--color-ink)]">{value}</dd>
     </div>
   );
 }
