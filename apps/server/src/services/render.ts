@@ -714,12 +714,13 @@ ${snapshotApi}
     if (event.metaKey || event.ctrlKey) return;
     if (isEditableTarget(event.target)) return;
     if (key !== "Escape" && key !== "f" && key !== "c" && key !== "i" && key !== "?") return;
-    // Defer to a microtask so artifact keydown listeners registered later on window
-    // run first and can claim the key via event.preventDefault().
-    Promise.resolve().then(function () {
+    // Defer to a macrotask so every artifact keydown listener (including ones registered
+    // later on window) finishes before we check event.defaultPrevented; a microtask drains
+    // between individual native listeners on the same target.
+    setTimeout(function () {
       if (event.defaultPrevented) return;
       send({ type: "curio:shortcut", key: key, meta: false, ctrl: false });
-    });
+    }, 0);
   });
   window.addEventListener("message", handleInit);
   // Capture phase: resource load failures (a broken image, a blocked stylesheet, a missing bundle

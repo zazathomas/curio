@@ -127,6 +127,8 @@ test('viewer shortcuts (f, i, Esc) work when focus is inside a sandboxed HTML ar
   await expect(frame.locator('#local-modal')).toBeVisible();
   await page.keyboard.press('Escape');
   await expect(frame.locator('#local-modal')).toBeHidden();
+  // Confirm no delayed curio:shortcut macrotask exits Focus mode after the modal handled Esc.
+  await page.waitForTimeout(150);
   await expect(exitFocus).toBeVisible();
   // Second Escape (no longer handled by the artifact) exits Focus mode.
   await page.keyboard.press('Escape');
