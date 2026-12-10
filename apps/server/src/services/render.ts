@@ -722,7 +722,7 @@ ${snapshotApi}
       send({ type: "curio:shortcut", key: key, meta: false, ctrl: false });
     }, 0);
   });
-  // RD-6: host-mediated external links. A `sandbox="allow-scripts"` frame cannot open a
+  // RD-6: host-mediated external links. A sandbox="allow-scripts" frame cannot open a
   // new tab, and a plain link would otherwise navigate the frame itself to another site, so
   // a trusted click on an explicit http(s) link is forwarded to the host, which shows the
   // destination for the viewer's confirmation before opening it in a new tab. No capability
@@ -757,7 +757,7 @@ ${snapshotApi}
     if (typeof event.button === "number" && event.button !== 0) return;
     var link = enclosingLink(event);
     if (!link || link.hasAttribute("download")) return;
-    // Read the attribute itself, never link.href: the resolved property is anchored to the
+    // Read the attribute itself, never the element's resolved href property: that is anchored to the
     // frame's own base (about:srcdoc or the render origin) and would absolutize every link.
     var raw = String(link.getAttribute("href")).trim();
     // Only an explicit http:// or https:// URL is host-mediated. Fragments, relative and

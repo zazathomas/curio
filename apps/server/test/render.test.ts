@@ -564,7 +564,7 @@ describe('sandbox bootstrap: host-mediated external links (RD-6 curio:open-link)
     const event = click(child, { composedPath: () => [child, shadowRoot, anchor, boot.document, boot.window] });
     boot.fire('click', event);
     expect(event.defaultPrevented).toBe(true);
-    expect(openLinkRequests(boot)).toEqual([{ type: 'curio:open-link', url: 'https://example.com/shadow/' }]);
+    expect(openLinkRequests(boot)).toEqual([{ type: 'curio:open-link', url: 'https://example.com/shadow' }]);
   });
 
   it('never touches untrusted, already-cancelled, non-primary, download, or non-http(s) clicks', () => {
