@@ -145,13 +145,29 @@ function sessionLabel(session: SessionSummary): string {
 }
 
 /** Shared section chrome: hairline border, monospace heading, and an anchor id for the jump nav. */
-function SettingsSection({ id, headingId, testId, title, children }: { id: string; headingId: string; testId?: string; title: string; children: ReactNode }) {
+function SettingsSection({
+  id,
+  headingId,
+  anchorOffset,
+  testId,
+  title,
+  children,
+}: {
+  id: string;
+  headingId: string;
+  /** Height of the sticky chrome above the page, so native anchor scrolls land below it. */
+  anchorOffset: number;
+  testId?: string;
+  title: string;
+  children: ReactNode;
+}) {
   return (
     <section
       id={id}
       data-testid={testId}
       className="border border-[var(--color-line)] bg-[var(--color-surface)] p-5"
       aria-labelledby={headingId}
+      style={anchorOffset > 0 ? { scrollMarginTop: anchorOffset } : undefined}
     >
       <h2 id={headingId} className="font-mono text-base text-[var(--color-ink)]">
         {title}
@@ -449,6 +465,29 @@ export function SettingsPage({ me }: SettingsPageProps) {
     const timer = window.setTimeout(() => setCopiedToken(false), 2000);
     return () => window.clearTimeout(timer);
   }, [copiedToken]);
+
+  /*
+   * The sticky chrome (app header + jump nav) covers the top of the viewport. Native anchor scrolls
+   * — a cold deep link such as `/settings#tokens-section`, or the browser re-anchoring to the fragment
+   * while the lists load — must land each section below it, so every section carries the measured
+   * height as `scroll-margin-top`. Clicks on the jump nav scroll through its own handler.
+   */
+  const [anchorOffset, setAnchorOffset] = useState(0);
+  useEffect(() => {
+    const header = document.querySelector<HTMLElement>('[data-app-header]');
+    const nav = document.querySelector<HTMLElement>('[data-testid="section-jump-nav"]');
+    if (!header || !nav) return;
+    const measure = (): void => {
+      const next = Math.ceil(header.getBoundingClientRect().height + nav.getBoundingClientRect().height);
+      setAnchorOffset((current) => (current === next ? current : next));
+    };
+    measure();
+    if (typeof ResizeObserver === 'undefined') return;
+    const observer = new ResizeObserver(measure);
+    observer.observe(header);
+    observer.observe(nav);
+    return () => observer.disconnect();
+  }, []);
 
   /** Report a failed mutation the same way everywhere: toast, screen-reader announcement, inline alert. */
   const reportFailure = (key: FeedbackKey, title: string, message: string): void => {
@@ -759,7 +798,7 @@ export function SettingsPage({ me }: SettingsPageProps) {
       ) : null}
 
       {/* UI-UX U6: appearance — theme preference persisted in localStorage. */}
-      <SettingsSection id={SECTION_IDS.appearance} headingId="appearance-heading" testId="appearance-section" title="Appearance">
+      <SettingsSection id={SECTION_IDS.appearance} anchorOffset={anchorOffset} headingId="appearance-heading" testId="appearance-section" title="Appearance">
         <p className="mt-1 text-sm text-[var(--color-muted)]">
           The theme applies instantly, before the first paint, and persists on this device.
         </p>
@@ -798,7 +837,7 @@ export function SettingsPage({ me }: SettingsPageProps) {
         </div>
       </SettingsSection>
 
-      <SettingsSection id={SECTION_IDS.agents} headingId="connected-agents-heading" testId="connected-agents-section" title="Connected agents">
+      <SettingsSection id={SECTION_IDS.agents} anchorOffset={anchorOffset} headingId="connected-agents-heading" testId="connected-agents-section" title="Connected agents">
         <p className="text-xs text-[var(--color-muted)]">
           Always-on daemons pinging Curio appear automatically here, in comment <code>@</code> autocomplete, and in Task Board assignees.
           If started without <code>--name</code>, a daemon uses its API token label as its <code>@handle</code>.
@@ -854,7 +893,7 @@ export function SettingsPage({ me }: SettingsPageProps) {
         )}
       </SettingsSection>
 
-      <SettingsSection id={SECTION_IDS.tokens} headingId="tokens-heading" title="API tokens">
+      <SettingsSection id={SECTION_IDS.tokens} anchorOffset={anchorOffset} headingId="tokens-heading" title="API tokens">
         <p className="text-xs text-[var(--color-muted)]">
           Agents authenticate with <code>Authorization: Bearer curio_…</code>. Scopes hide tools they cannot use.
         </p>
@@ -1073,7 +1112,7 @@ export function SettingsPage({ me }: SettingsPageProps) {
         )}
       </SettingsSection>
 
-      <SettingsSection id={SECTION_IDS.sessions} headingId="sessions-heading" title="Active sessions">
+      <SettingsSection id={SECTION_IDS.sessions} anchorOffset={anchorOffset} headingId="sessions-heading" title="Active sessions">
         {requests.sessions.error ? (
           <LoadError
             message={`Active sessions did not load. ${requests.sessions.error}`}
@@ -1129,7 +1168,7 @@ export function SettingsPage({ me }: SettingsPageProps) {
         )}
       </SettingsSection>
 
-      <SettingsSection id={SECTION_IDS.export} headingId="export-heading" title="Export my library">
+      <SettingsSection id={SECTION_IDS.export} anchorOffset={anchorOffset} headingId="export-heading" title="Export my library">
         <p className="mt-1 text-sm text-[var(--color-muted)]">
           Builds a ZIP with fixed safe paths inside the no-network export worker. Every export is audited.
         </p>
@@ -1161,7 +1200,7 @@ export function SettingsPage({ me }: SettingsPageProps) {
         {feedback.export ? <SectionFeedback feedback={feedback.export} testId="export-feedback" /> : null}
       </SettingsSection>
 
-      <SettingsSection id={SECTION_IDS.approvals} headingId="approvals-heading" title="Capability approvals">
+      <SettingsSection id={SECTION_IDS.approvals} anchorOffset={anchorOffset} headingId="approvals-heading" title="Capability approvals">
         <p className="mt-1 text-sm text-[var(--color-muted)]">
           Artifacts you allowed to use browser storage or <code>ai.complete</code>. Approvals are per artifact and
           version and bound to this browser.
@@ -1210,7 +1249,7 @@ export function SettingsPage({ me }: SettingsPageProps) {
         )}
       </SettingsSection>
 
-      <SettingsSection id={SECTION_IDS.notifications} headingId="notifications-heading" title="Notifications">
+      <SettingsSection id={SECTION_IDS.notifications} anchorOffset={anchorOffset} headingId="notifications-heading" title="Notifications">
         {requests.preferences.error ? (
           <LoadError
             message={`Your notification preference did not load. ${requests.preferences.error}`}
@@ -1238,7 +1277,7 @@ export function SettingsPage({ me }: SettingsPageProps) {
         </label>
       </SettingsSection>
 
-      <SettingsSection id={SECTION_IDS.aliases} headingId="aliases-heading" title="Email aliases">
+      <SettingsSection id={SECTION_IDS.aliases} anchorOffset={anchorOffset} headingId="aliases-heading" title="Email aliases">
         <p className="text-xs text-[var(--color-muted)]">
           Primary: <strong>{primary}</strong>. Grants sent to a verified alias reach this account.
         </p>
