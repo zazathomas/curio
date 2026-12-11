@@ -10,7 +10,7 @@
     "directory": "packages/curio-mcp"
   },
   "bin": {
-    "curio-mcp": "./dist/cli.js"
+    "curio-mcp": "dist/cli.js"
   },
   "main": "./dist/proxy.js",
   "files": [
