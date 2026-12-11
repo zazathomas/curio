@@ -15,7 +15,8 @@
 
 import { spawn } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
-import { chmod, mkdir, readFile, rename, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, open, readFile, rename, rm, stat, writeFile } from 'node:fs/promises';
+import { hostname } from 'node:os';
 import path from 'node:path';
 import { credentialsDir } from '../credentials.js';
 import {
@@ -167,13 +168,44 @@ const GENERIC_MENTION = /(^|[\s(])@(agent|pi)(?=$|[^a-zA-Z0-9._@-])/i;
 const ANY_MENTION = /(?:^|[\s(])@([a-zA-Z0-9._-]+(?:@[a-zA-Z0-9._-]+)?)/g;
 const AGENT_PREFIX = /^\[@([a-zA-Z0-9._-]+)\]/;
 const API_TIMEOUT_MS = 15_000;
-/** Server keepalives arrive every 25 s; three missed keepalives means the socket is dead. */
+/** Fallback idle watchdog when talking to an older server that does not advertise `keepalive_ms`. */
 const SSE_IDLE_TIMEOUT_MS = 80_000;
+/** Default server lease TTL used to format actionable 409 conflict hints. */
+const AGENT_LEASE_TTL_MS = 120_000;
 /** Consecutive `409 handle_in_use` heartbeats before the supervisor gives the handle up. */
 const LEASE_LOST_THRESHOLD = 3;
 /** In-flight entries older than this are not re-driven after a restart. */
 const INFLIGHT_RECOVERY_MAX_AGE_MS = 24 * 60 * 60 * 1000;
 const PROGRESS_BACKLOG_MAX = 25;
+
+function isPidAlive(pid: number): boolean {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === 'EPERM';
+  }
+}
+
+function deriveSseIdleTimeoutMs(keepaliveMs: number): number {
+  return Math.min(120_000, Math.max(20_000, Math.round(keepaliveMs * 3 + 5_000)));
+}
+
+function parseLeaseRetryHint(bodySnippet: string): string {
+  try {
+    const parsed = JSON.parse(bodySnippet) as { last_seen_at?: unknown };
+    if (typeof parsed.last_seen_at === 'number' && Number.isFinite(parsed.last_seen_at)) {
+      const remainingSec = Math.ceil((parsed.last_seen_at + AGENT_LEASE_TTL_MS - Date.now()) / 1000);
+      if (remainingSec > 0 && remainingSec <= 180) {
+        return ` (if the prior daemon exited uncleanly, its lease expires in ~${remainingSec}s)`;
+      }
+    }
+  } catch {
+    // Non-JSON or truncated error body; omit timing hint.
+  }
+  return '';
+}
 
 function extractMentions(body: string): string[] {
   const handles: string[] = [];
@@ -509,6 +541,10 @@ interface PersistedSupervisorState {
   inflight: Map<string, InflightEntry>;
   /** Oldest `ts` of an inbox event whose handling failed; reconcile re-reads from here. */
   retryFloor: number | null;
+  /** Hostname that minted `instanceIds`; copied state dirs on another host mint fresh leases. */
+  instanceHost: string | null;
+  /** Per-agent `instance_id` reused across restarts on the same host + stateDir. */
+  instanceIds: Record<string, string>;
   agents: Record<string, { sessions: Record<string, SessionEntry> }>;
 }
 
@@ -522,6 +558,8 @@ interface PersistedStateFile {
   startedSessions?: string[];
   inflight?: InflightEntry[];
   retryFloor?: number | null;
+  instanceHost?: string | null;
+  instanceIds?: Record<string, string>;
   agents?: Record<string, { sessions?: Record<string, Partial<SessionEntry>> }>;
 }
 
@@ -559,6 +597,8 @@ export interface AgentSupervisorOptions {
   apiTimeoutMs?: number | undefined;
   keepAwake?: boolean | undefined;
   replayExisting?: boolean | undefined;
+  /** Override host identity used to bind persisted lease ids to this machine (tests). */
+  hostId?: string | undefined;
   onLog?: ((entry: SupervisorLogEntry) => void) | undefined;
 }
 
@@ -568,11 +608,16 @@ export class AgentSupervisor {
   private readonly fetchFn: FetchLike;
   private readonly stateDir: string;
   private readonly stateFile: string;
+  private readonly stateLockFile: string;
+  private readonly hostId: string;
+  private readonly lockToken: string = randomUUID();
   private readonly reconcileMs: number;
   private readonly heartbeatMs: number;
   private readonly reconnectBaseMs: number;
   private readonly reconnectMaxMs: number;
-  private readonly sseIdleTimeoutMs: number;
+  private readonly explicitSseIdleTimeout: boolean;
+  private activeSseIdleTimeoutMs: number;
+  private serverKeepaliveMs: number | null = null;
   private readonly apiTimeoutMs: number;
   private readonly keepAwakeEnabled: boolean;
   private readonly replayExisting: boolean;
@@ -581,6 +626,7 @@ export class AgentSupervisor {
   private readonly onLog: (entry: SupervisorLogEntry) => void;
 
   private readonly instanceIds = new Map<string, string>();
+  private stateLockHeld = false;
   private readonly artifactQueues = new Map<string, Promise<void>>();
   private readonly activeRunsByComment = new Map<string, Set<ActiveRunHandle>>();
   private readonly allActiveRuns = new Set<ActiveRunHandle>();
@@ -623,11 +669,14 @@ export class AgentSupervisor {
       options.stateDir ?? options.config.state_dir ?? path.join(credentialsDir(), 'agent-state'),
     );
     this.stateFile = path.join(this.stateDir, 'supervisor-state.json');
+    this.stateLockFile = path.join(this.stateDir, 'supervisor.lock');
+    this.hostId = (options.hostId ?? hostname()).trim() || 'localhost';
     this.reconcileMs = options.reconcileMs ?? options.config.poll_ms ?? DEFAULT_RECONCILE_MS;
     this.heartbeatMs = options.heartbeatMs ?? 45_000;
     this.reconnectBaseMs = options.reconnectBaseMs ?? 1_000;
     this.reconnectMaxMs = options.reconnectMaxMs ?? 30_000;
-    this.sseIdleTimeoutMs = options.sseIdleTimeoutMs ?? SSE_IDLE_TIMEOUT_MS;
+    this.explicitSseIdleTimeout = options.sseIdleTimeoutMs !== undefined;
+    this.activeSseIdleTimeoutMs = options.sseIdleTimeoutMs ?? SSE_IDLE_TIMEOUT_MS;
     this.apiTimeoutMs = options.apiTimeoutMs ?? API_TIMEOUT_MS;
     this.keepAwakeEnabled = options.keepAwake ?? options.config.keep_awake ?? true;
     this.replayExisting = options.replayExisting ?? process.env.CURIO_DAEMON_REPLAY === '1';
@@ -664,6 +713,8 @@ export class AgentSupervisor {
       seenRequests: new Set(),
       inflight: new Map(),
       retryFloor: null,
+      instanceHost: null,
+      instanceIds: {},
       agents: {},
     };
   }
@@ -749,6 +800,14 @@ export class AgentSupervisor {
       next.seenRequests = new Set(Array.isArray(parsed.seenRequests) ? parsed.seenRequests : []);
       next.retryFloor =
         typeof parsed.retryFloor === 'number' && Number.isFinite(parsed.retryFloor) ? parsed.retryFloor : null;
+      if (parsed.instanceHost === this.hostId && parsed.instanceIds && typeof parsed.instanceIds === 'object') {
+        next.instanceHost = this.hostId;
+        for (const [name, id] of Object.entries(parsed.instanceIds)) {
+          if (typeof id === 'string' && id.trim().length > 0 && id.trim().length <= 128) {
+            next.instanceIds[name] = id.trim();
+          }
+        }
+      }
       for (const entry of Array.isArray(parsed.inflight) ? parsed.inflight : []) {
         if (
           entry &&
@@ -811,6 +870,77 @@ export class AgentSupervisor {
       }
       this.state = this.freshState();
     }
+    this.state.instanceHost = this.hostId;
+    for (const agent of this.config.agents) {
+      const persisted = this.state.instanceIds[agent.name];
+      if (persisted) {
+        this.instanceIds.set(agent.name, persisted);
+      } else {
+        const fresh = this.instanceIds.get(agent.name) ?? randomUUID();
+        this.instanceIds.set(agent.name, fresh);
+        this.state.instanceIds[agent.name] = fresh;
+      }
+    }
+  }
+
+  /**
+   * Exclusive local lock on `stateDir` so at most one live supervisor uses a state directory,
+   * session files, worktrees, and persisted lease `instance_id`s at once. Stale lockfiles left
+   * behind by a crashed or SIGKILLed process are reclaimed once the recorded PID is dead.
+   */
+  private async acquireStateLock(): Promise<void> {
+    await mkdir(this.stateDir, { recursive: true, mode: 0o700 });
+    const payload = `${JSON.stringify({ pid: process.pid, host: this.hostId, token: this.lockToken, startedAt: Date.now() })}\n`;
+    for (let attempt = 0; attempt < 4; attempt += 1) {
+      try {
+        const handle = await open(this.stateLockFile, 'wx', 0o600);
+        try {
+          await handle.writeFile(payload, 'utf8');
+        } finally {
+          await handle.close();
+        }
+        this.stateLockHeld = true;
+        return;
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
+        let existing: { pid?: unknown; host?: unknown } | null = null;
+        try {
+          existing = JSON.parse(await readFile(this.stateLockFile, 'utf8')) as { pid?: unknown; host?: unknown };
+        } catch {
+          existing = null;
+        }
+        const existingPid = typeof existing?.pid === 'number' ? existing.pid : null;
+        const existingHost = typeof existing?.host === 'string' ? existing.host : null;
+        if (existingHost === this.hostId && existingPid !== null && isPidAlive(existingPid)) {
+          throw new Error(
+            `Another Curio agent daemon (pid ${existingPid}) is already running for state directory "${this.stateDir}". Stop the existing daemon or configure a separate state_dir.`,
+          );
+        }
+        if (existingHost && existingHost !== this.hostId) {
+          const info = await stat(this.stateLockFile).catch(() => null);
+          if (info && Date.now() - info.mtimeMs < AGENT_LEASE_TTL_MS) {
+            throw new Error(
+              `State directory "${this.stateDir}" is locked by host "${existingHost}". Use a separate state_dir per machine.`,
+            );
+          }
+        }
+        await rm(this.stateLockFile, { force: true }).catch(() => undefined);
+      }
+    }
+    throw new Error(`Could not acquire state directory lock at ${this.stateLockFile}.`);
+  }
+
+  private async releaseStateLock(): Promise<void> {
+    if (!this.stateLockHeld) return;
+    this.stateLockHeld = false;
+    try {
+      const raw = await readFile(this.stateLockFile, 'utf8');
+      const parsed = JSON.parse(raw) as { token?: unknown };
+      if (parsed.token !== this.lockToken) return;
+    } catch {
+      return;
+    }
+    await rm(this.stateLockFile, { force: true }).catch(() => undefined);
   }
 
   private async saveState(): Promise<void> {
@@ -828,6 +958,8 @@ export class AgentSupervisor {
         seenRequests: [...this.state.seenRequests].slice(-2_000),
         inflight: [...this.state.inflight.values()],
         retryFloor: this.state.retryFloor,
+        instanceHost: this.state.instanceHost,
+        instanceIds: this.state.instanceIds,
         agents,
       },
       null,
@@ -929,8 +1061,9 @@ export class AgentSupervisor {
         const message = error instanceof Error ? error.message : String(error);
         const conflict = error instanceof CurioApiError && error.status === 409;
         if (conflict && fatalOnConflict) {
+          const hint = parseLeaseRetryHint(error.bodySnippet);
           throw new Error(
-            `Agent handle "@${agent.name}" is already online from another running daemon. Stop the existing daemon or use a different name.`,
+            `Agent handle "@${agent.name}" is already online from another running daemon. Stop the existing daemon or use a different name${hint}.`,
           );
         }
         if (conflict) {
@@ -1057,45 +1190,55 @@ export class AgentSupervisor {
     this.started = true;
     this.stopped = false;
 
-    this.baseUrl = await this.tokenProvider.getBaseUrl();
-    const meRes = await this.apiRequest('/api/v1/me');
-    type MeResponse = { authenticated?: boolean; user?: { email?: string } };
-    let me: MeResponse | null = null;
     try {
-      me = JSON.parse(meRes.text) as MeResponse;
-    } catch {
-      me = null;
-    }
-    if (!me?.authenticated || !me.user?.email) {
-      throw new Error('Authentication failed: token or OAuth session is invalid or expired.');
-    }
-    this.ownerEmail = me.user.email.trim().toLowerCase();
-    // Anchor cursors to the server clock (second precision) so a fast local clock never skips events.
-    const serverDate = Date.parse(meRes.headers.get('date') ?? '');
-    const serverNow = Number.isFinite(serverDate) ? Math.min(serverDate, Date.now()) : Date.now();
+      this.baseUrl = await this.tokenProvider.getBaseUrl();
+      const meRes = await this.apiRequest('/api/v1/me');
+      type MeResponse = { authenticated?: boolean; user?: { email?: string } };
+      let me: MeResponse | null = null;
+      try {
+        me = JSON.parse(meRes.text) as MeResponse;
+      } catch {
+        me = null;
+      }
+      if (!me?.authenticated || !me.user?.email) {
+        throw new Error('Authentication failed: token or OAuth session is invalid or expired.');
+      }
+      this.ownerEmail = me.user.email.trim().toLowerCase();
+      // Anchor cursors to the server clock (second precision) so a fast local clock never skips events.
+      const serverDate = Date.parse(meRes.headers.get('date') ?? '');
+      const serverNow = Number.isFinite(serverDate) ? Math.min(serverDate, Date.now()) : Date.now();
 
-    await mkdir(this.stateDir, { recursive: true });
-    for (const agent of this.config.agents) {
-      await mkdir(this.sessionsDirFor(agent), { recursive: true });
-    }
-    await this.loadState();
-    await this.prepareWorktrees();
-    await this.sendHeartbeats(true);
+      await this.acquireStateLock();
+      for (const agent of this.config.agents) {
+        await mkdir(this.sessionsDirFor(agent), { recursive: true });
+      }
+      await this.loadState();
+      await this.prepareWorktrees();
+      await this.sendHeartbeats(true);
 
-    if (!this.state.initialized) {
-      // First boot: start from "now" (server time) unless CURIO_DAEMON_REPLAY=1 asks to replay history.
-      this.state.lastCursor = this.replayExisting ? 0 : serverNow;
-      this.state.lastEventId = null;
-      this.state.initialized = true;
+      if (!this.state.initialized) {
+        // First boot: start from "now" (server time) unless CURIO_DAEMON_REPLAY=1 asks to replay history.
+        this.state.lastCursor = this.replayExisting ? 0 : serverNow;
+        this.state.lastEventId = null;
+        this.state.initialized = true;
+      }
+      // Persist host-bound `instanceIds` (and initial cursor) so an unclean restart on this host
+      // reclaims its own lease instead of colliding with `409 handle_in_use`.
       await this.saveState();
+    } catch (error) {
+      this.started = false;
+      await this.releaseStateLock().catch(() => undefined);
+      throw error;
     }
 
     this.stopKeepAwake = this.startKeepAwake();
 
+    // Ref'd on purpose: this interval anchors the Node event loop while the supervisor is active
+    // so an abrupt SSE socket teardown can never drain the loop to zero handles and exit silently;
+    // `stop()` clears it synchronously.
     this.heartbeatTimer = setInterval(() => {
       void this.sendHeartbeats(false);
     }, this.heartbeatMs);
-    this.heartbeatTimer.unref?.();
 
     this.reconcileTimer = setInterval(() => {
       void this.reconcileOnce().catch((error: unknown) => {
@@ -1113,6 +1256,11 @@ export class AgentSupervisor {
 
     this.sseLoopPromise = this.runSseLoop(() => {
       resolveInitialReady();
+    }).catch((error: unknown) => {
+      if (this.stopped) return;
+      this.log('error', 'sse_loop_unexpected_error', {
+        message: error instanceof Error ? error.message : String(error),
+      });
     });
 
     // Wait briefly for the first SSE `ready` frame so callers/tests know the stream is live.
@@ -1169,11 +1317,16 @@ export class AgentSupervisor {
     }
     for (const waiter of this.slotWaiters.splice(0)) waiter();
 
-    await Promise.allSettled([...this.artifactQueues.values()]);
-    await Promise.allSettled([...this.progressChains.values()].map((entry) => entry.chain));
-    await this.releaseHeartbeats();
+    // Release handle leases in parallel with runner teardown so a short SIGTERM grace window
+    // does not leave a 2-minute lease behind if a runner is slow to exit.
+    await Promise.allSettled([
+      this.releaseHeartbeats(),
+      ...this.artifactQueues.values(),
+      ...[...this.progressChains.values()].map((entry) => entry.chain),
+    ]);
     await this.sseLoopPromise?.catch(() => undefined);
     await this.saveState().catch(() => undefined);
+    await this.releaseStateLock().catch(() => undefined);
     this.log('info', 'supervisor_stopped', { fatal: this.fatalError?.message ?? null });
     this.exitResolve?.(this.fatalError ? 1 : 0);
   }
@@ -1284,20 +1437,31 @@ export class AgentSupervisor {
       const controller = new AbortController();
       this.sseAbort = controller;
       let idleTimer: ReturnType<typeof setTimeout> | null = null;
-      const touch = (): void => {
+      let reader: ReadableStreamDefaultReader<Uint8Array> | null = null;
+      let retryDelayOverrideMs: number | null = null;
+      let serverShutdown = false;
+      let connectedAt = 0;
+      let sawPostReadyTraffic = false;
+
+      const armTimer = (ms: number, reason: 'connect_timeout' | 'idle_timeout'): void => {
         if (idleTimer !== null) clearTimeout(idleTimer);
         idleTimer = setTimeout(() => {
-          this.log('warn', 'sse_idle_timeout', { idleMs: this.sseIdleTimeoutMs });
-          controller.abort('idle_timeout');
-        }, this.sseIdleTimeoutMs);
+          this.log('warn', reason === 'connect_timeout' ? 'sse_connect_timeout' : 'sse_idle_timeout', {
+            idleMs: ms,
+          });
+          controller.abort(reason);
+        }, ms);
         idleTimer.unref?.();
       };
+      const touch = (): void => armTimer(this.activeSseIdleTimeoutMs, 'idle_timeout');
+
       try {
         const headers: Record<string, string> = { accept: 'text/event-stream' };
         if (this.state.lastEventId) {
           headers['last-event-id'] = this.state.lastEventId;
         }
         const query = `?since=${encodeURIComponent(String(this.state.lastCursor))}`;
+        armTimer(Math.min(this.apiTimeoutMs, this.activeSseIdleTimeoutMs), 'connect_timeout');
         const response = await authorizedFetch(
           this.tokenProvider,
           `/api/v1/agents/events${query}`,
@@ -1305,12 +1469,19 @@ export class AgentSupervisor {
           this.fetchFn,
         );
         if (!response.ok || !response.body) {
+          if (response.status === 429 || response.status === 503) {
+            const retryAfter = Number(response.headers.get('retry-after') ?? '');
+            if (Number.isFinite(retryAfter) && retryAfter > 0) {
+              retryDelayOverrideMs = Math.min(Math.round(retryAfter * 1000), this.reconnectMaxMs);
+            }
+          }
+          await response.body?.cancel().catch(() => undefined);
           throw new Error(`SSE connect failed with HTTP ${response.status}`);
         }
 
-        attempt = 0;
+        connectedAt = Date.now();
         touch();
-        const reader = response.body.getReader();
+        reader = response.body.getReader();
         const decoder = new TextDecoder();
         let buffer = '';
         let eventName = 'message';
@@ -1331,13 +1502,51 @@ export class AgentSupervisor {
           dataLines = [];
 
           if (currentEvent === 'ready') {
+            try {
+              const parsed = JSON.parse(payload) as { keepalive_ms?: unknown };
+              if (typeof parsed.keepalive_ms === 'number' && Number.isFinite(parsed.keepalive_ms) && parsed.keepalive_ms >= 1_000) {
+                this.serverKeepaliveMs = parsed.keepalive_ms;
+                if (!this.explicitSseIdleTimeout) {
+                  this.activeSseIdleTimeoutMs = deriveSseIdleTimeoutMs(parsed.keepalive_ms);
+                  touch();
+                }
+              }
+            } catch {
+              // Older or minimal ready payload; keep the current watchdog timeout.
+            }
             if (!signalledReady) {
               signalledReady = true;
               onReady();
             }
             return;
           }
+          if (currentEvent === 'resync') {
+            sawPostReadyTraffic = true;
+            attempt = 0;
+            this.log('warn', 'sse_resync', { bytes: payload.length });
+            void this.reconcileOnce().catch((error: unknown) => {
+              this.log('error', 'reconcile_failed', {
+                message: error instanceof Error ? error.message : String(error),
+              });
+            });
+            return;
+          }
+          if (currentEvent === 'server_shutdown') {
+            serverShutdown = true;
+            try {
+              const parsed = JSON.parse(payload) as { retry_after_ms?: unknown };
+              if (typeof parsed.retry_after_ms === 'number' && Number.isFinite(parsed.retry_after_ms) && parsed.retry_after_ms >= 0) {
+                retryDelayOverrideMs = Math.min(Math.round(parsed.retry_after_ms), this.reconnectMaxMs);
+              }
+            } catch {
+              // Ignore malformed shutdown hint; fall back to normal backoff.
+            }
+            this.log('info', 'sse_server_shutdown', { retryAfterMs: retryDelayOverrideMs });
+            return;
+          }
           if (currentEvent === 'agent_inbox') {
+            sawPostReadyTraffic = true;
+            attempt = 0;
             try {
               const parsed = JSON.parse(payload) as AgentInboxEvent;
               this.dispatchInboxEvent(parsed, currentId);
@@ -1349,7 +1558,15 @@ export class AgentSupervisor {
 
         while (!this.stopped) {
           const { done, value } = await reader.read();
-          if (done) break;
+          if (done) {
+            if (!this.stopped && !serverShutdown) {
+              this.log('warn', 'sse_closed', {
+                attempt,
+                connectedMs: Date.now() - connectedAt,
+              });
+            }
+            break;
+          }
           touch();
           buffer += decoder.decode(value, { stream: true });
           const lines = buffer.split(/\r?\n/);
@@ -1358,7 +1575,9 @@ export class AgentSupervisor {
             if (line.length === 0) {
               flushFrame();
             } else if (line.startsWith(':')) {
-              // SSE comment / `: keepalive`
+              // SSE comment / `: keepalive` confirms the proxy kept the stream alive.
+              sawPostReadyTraffic = true;
+              attempt = 0;
             } else if (line.startsWith('event:')) {
               eventName = line.slice('event:'.length).trim();
             } else if (line.startsWith('id:')) {
@@ -1372,17 +1591,29 @@ export class AgentSupervisor {
         if (this.stopped) break;
         this.log('warn', 'sse_disconnected', {
           attempt,
+          ...(connectedAt > 0 ? { connectedMs: Date.now() - connectedAt } : {}),
           message: error instanceof Error ? error.message : String(error),
         });
       } finally {
         if (idleTimer !== null) clearTimeout(idleTimer);
+        if (reader !== null) {
+          await reader.cancel().catch(() => undefined);
+          reader = null;
+        }
         if (this.sseAbort === controller) this.sseAbort = null;
       }
 
       if (this.stopped) break;
-      const delay = Math.min(this.reconnectBaseMs * 2 ** attempt, this.reconnectMaxMs);
+      const healthyDurationMs = Math.max(5_000, (this.serverKeepaliveMs ?? 10_000) * 2);
+      if (sawPostReadyTraffic || (connectedAt > 0 && Date.now() - connectedAt >= healthyDurationMs)) {
+        attempt = 0;
+      }
+      const delay =
+        retryDelayOverrideMs !== null
+          ? retryDelayOverrideMs
+          : Math.min(this.reconnectBaseMs * 2 ** attempt, this.reconnectMaxMs);
       const jitter = Math.floor(Math.random() * Math.min(500, delay * 0.25));
-      attempt += 1;
+      attempt = retryDelayOverrideMs !== null ? 0 : attempt + 1;
       await new Promise<void>((resolve) => {
         let done = false;
         const finish = (): void => {
@@ -1392,8 +1623,8 @@ export class AgentSupervisor {
           if (this.backoffAbort === finish) this.backoffAbort = null;
           resolve();
         };
-        // Ref'd on purpose: while the server is unreachable this timer is the only thing keeping
-        // the process alive; `stop()` clears it through `backoffAbort`.
+        // Ref'd on purpose: keeps the reconnect wait active alongside `heartbeatTimer`;
+        // `stop()` clears it through `backoffAbort`.
         const timer = setTimeout(finish, delay + jitter);
         this.backoffAbort = finish;
         if (this.stopped) finish();

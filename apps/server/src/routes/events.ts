@@ -28,6 +28,18 @@ export const SSE_SUBSCRIBER_LIMITS: SubscribeLimits = { perArtifact: 500, perUse
 export const SSE_LIMIT_RETRY_AFTER_SECONDS = 5;
 /** Reconnection hint sent with the `server_shutdown` frame when the server drains. */
 export const SSE_SHUTDOWN_RETRY_MS = 2_000;
+/** Default SSE keepalive interval; stays comfortably below ~15-16 s CDN/proxy idle cutoffs. */
+export const DEFAULT_SSE_KEEPALIVE_MS = 10_000;
+
+/**
+ * Apply small negative jitter (at most 10%, capped at 1 s) so reconnect waves stagger writes
+ * without ever exceeding `baseMs`.
+ */
+export function jitteredKeepaliveMs(baseMs: number): number {
+  const jitterCap = Math.min(1_000, Math.floor(baseMs * 0.1));
+  if (jitterCap <= 0) return Math.max(1, Math.floor(baseMs));
+  return Math.max(1, Math.floor(baseMs - Math.random() * jitterCap));
+}
 
 /** Events that end the stream; they are never dropped from a full backlog. */
 const TERMINAL_EVENTS: ReadonlySet<BrokerEvent['type']> = new Set(['access_revoked', 'artifact_deleted']);
@@ -40,12 +52,14 @@ export interface EventsDeps {
   readiness: ReadinessGate;
   maxQueue?: number;
   subscriberLimits?: SubscribeLimits;
+  keepaliveMs?: number;
 }
 
 export function eventsRoutes(deps: EventsDeps): Hono<AppEnv> {
   const app = new Hono<AppEnv>();
   const maxQueue = deps.maxQueue ?? SSE_MAX_QUEUE;
   const subscriberLimits = deps.subscriberLimits ?? SSE_SUBSCRIBER_LIMITS;
+  const keepaliveMs = deps.keepaliveMs ?? DEFAULT_SSE_KEEPALIVE_MS;
 
   app.get('/api/artifacts/:slug/events', async (c) => {
     const actor = c.get('actor');
@@ -202,7 +216,7 @@ export function eventsRoutes(deps: EventsDeps): Hono<AppEnv> {
                   timer = null;
                   keepaliveDue = true;
                   notify();
-                }, 25_000);
+                }, jitteredKeepaliveMs(keepaliveMs));
                 timer.unref?.();
               });
               clearHeartbeat();

@@ -112,7 +112,16 @@ import type { AgentInboxService } from '../services/agentInbox.js';
 import type { ReviewInboxService } from '../services/reviewInbox.js';
 import type { BrowserCheckService } from '../services/browserChecks.js';
 import type { DependencyService } from '../services/dependencies.js';
-import type { Broker, UserInboxEvent } from '../services/broker.js';
+import { SubscriberLimitError, type Broker, type UserInboxEvent } from '../services/broker.js';
+import {
+  DEFAULT_SSE_KEEPALIVE_MS,
+  SSE_LIMIT_RETRY_AFTER_SECONDS,
+  SSE_MAX_QUEUE,
+  SSE_SHUTDOWN_RETRY_MS,
+  SSE_SUBSCRIBER_LIMITS,
+  jitteredKeepaliveMs,
+} from './events.js';
+import type { ReadinessGate } from './health.js';
 import { streamSSE } from 'hono/streaming';
 
 export interface ApiDeps {
@@ -158,6 +167,12 @@ export interface ApiDeps {
   dependencies: DependencyService;
   /** Pub/sub broker for user-scoped agent inbox SSE streams and ephemeral live events. */
   broker: Broker;
+  /** Shutdown coordination: draining ends live agent-inbox SSE streams with a retry hint. */
+  readiness?: ReadinessGate;
+  /** Optional overrides (primarily for tests) on the agent-inbox SSE stream. */
+  sseKeepaliveMs?: number;
+  sseMaxQueue?: number;
+  ssePerUserLimit?: number;
 }
 
 /** Backwards-compatible alias: service errors are the single error contract. */
@@ -284,6 +299,264 @@ export function agentRouteRule(method: string, path: string): AgentRouteRule {
   if (action === 'dependencies') return method === 'GET' || method === 'HEAD' ? SCOPE.READ : SCOPE.WRITE;
   if (SHARE_ACTIONS.has(action)) return SCOPE.SHARE;
   return SCOPE.WRITE;
+}
+
+function parseAgentInboxCursor(c: Context<AppEnv>): { since: number; skipEventId: string | null } {
+  const lastEventId = c.req.header('last-event-id')?.trim();
+  const sinceParam = c.req.query('since')?.trim();
+  if (lastEventId) {
+    const colon = lastEventId.indexOf(':');
+    if (colon > 0) {
+      const prefix = Number(lastEventId.slice(0, colon));
+      if (Number.isFinite(prefix) && prefix >= 0) {
+        return { since: Math.floor(prefix), skipEventId: lastEventId.slice(colon + 1) || null };
+      }
+    } else {
+      const parsed = Number(lastEventId);
+      if (Number.isFinite(parsed) && parsed >= 0) {
+        return { since: Math.floor(parsed), skipEventId: null };
+      }
+    }
+    return { since: Date.now(), skipEventId: null };
+  }
+  if (sinceParam !== undefined && sinceParam.length > 0) {
+    const parsed = Number(sinceParam);
+    if (!Number.isFinite(parsed) || parsed < 0) {
+      throw invalidRequest('since must be a non-negative epoch millisecond timestamp.');
+    }
+    return { since: Math.floor(parsed), skipEventId: null };
+  }
+  return { since: Date.now(), skipEventId: null };
+}
+
+export type AgentInboxStreamDeps = Pick<
+  ApiDeps,
+  'config' | 'broker' | 'agentInbox' | 'readiness' | 'sseKeepaliveMs' | 'sseMaxQueue' | 'ssePerUserLimit'
+>;
+
+export async function handleAgentInboxEvents(
+  c: Context<AppEnv>,
+  deps: AgentInboxStreamDeps,
+): Promise<Response> {
+  const actor = requireActor(c);
+  const { since, skipEventId } = parseAgentInboxCursor(c);
+  const keepaliveMs = deps.sseKeepaliveMs ?? deps.config.SSE_KEEPALIVE_MS ?? DEFAULT_SSE_KEEPALIVE_MS;
+  const maxQueue = deps.sseMaxQueue ?? SSE_MAX_QUEUE;
+  const perUserLimit = deps.ssePerUserLimit ?? SSE_SUBSCRIBER_LIMITS.perUser;
+
+  let closed = false;
+  let draining = false;
+  let dropped = 0;
+  const queue: UserInboxEvent[] = [];
+  let wake: (() => void) | null = null;
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  const clearKeepalive = (): void => {
+    if (timer !== null) {
+      clearTimeout(timer);
+      timer = null;
+    }
+  };
+  const notify = (): void => {
+    const resolver = wake;
+    wake = null;
+    resolver?.();
+  };
+  const closeStream = (): void => {
+    closed = true;
+    clearKeepalive();
+    notify();
+  };
+
+  // Subscribe before starting the SSE response so a per-user cap hit answers with JSON 429
+  // (once `streamSSE` begins the HTTP status is locked at 200) and zero live events are missed
+  // across the replay boundary.
+  let subscription;
+  try {
+    subscription = deps.broker.subscribeUser(
+      actor.userId,
+      (event) => {
+        if (closed) return;
+        if (actor.artifactScope && !actor.artifactScope.includes(event.artifact_slug)) return;
+        if (queue.length >= maxQueue) {
+          queue.shift();
+          dropped += 1;
+        }
+        queue.push(event);
+        notify();
+      },
+      {
+        // AUTH-3: a browser-session inbox stream ends when that session is revoked.
+        sessionId: actor.sessionId ?? null,
+        onSessionRevoked: closeStream,
+        maxPerUser: perUserLimit,
+      },
+    );
+  } catch (error) {
+    if (!(error instanceof SubscriberLimitError)) throw error;
+    c.header('Retry-After', String(SSE_LIMIT_RETRY_AFTER_SECONDS));
+    return c.json(
+      {
+        error: 'stream_limit_reached',
+        message: error.message,
+        scope: error.scope,
+        limit: error.limit,
+        retry_after: SSE_LIMIT_RETRY_AFTER_SECONDS,
+      },
+      429,
+    );
+  }
+
+  let response: Response;
+  try {
+    response = streamSSE(c, async (stream) => {
+      stream.onAbort(closeStream);
+      const signal = c.req.raw?.signal;
+      if (signal) {
+        if (signal.aborted) closeStream();
+        else signal.addEventListener('abort', closeStream, { once: true });
+      }
+      const cancelDrain = deps.readiness
+        ? deps.readiness.onDrain(() => {
+            draining = true;
+            notify();
+          })
+        : () => undefined;
+
+      const isEnded = (): boolean => closed || stream.aborted || stream.closed;
+      const safeWriteSSE = async (
+        message: Parameters<typeof stream.writeSSE>[0],
+      ): Promise<boolean> => {
+        if (isEnded()) return false;
+        try {
+          await stream.writeSSE(message);
+          return true;
+        } catch {
+          closed = true;
+          return false;
+        }
+      };
+      const safeWrite = async (chunk: string): Promise<boolean> => {
+        if (isEnded()) return false;
+        try {
+          await stream.write(chunk);
+          return true;
+        } catch {
+          closed = true;
+          return false;
+        }
+      };
+
+      const deliveredIds = new Set<string>();
+      if (skipEventId) deliveredIds.add(skipEventId);
+      const deliverEvent = async (event: UserInboxEvent): Promise<boolean> => {
+        if (deliveredIds.has(event.event_id)) return true;
+        deliveredIds.add(event.event_id);
+        if (deliveredIds.size > 2000) {
+          const first = deliveredIds.values().next().value;
+          if (first !== undefined) deliveredIds.delete(first);
+        }
+        return safeWriteSSE({
+          id: `${event.ts}:${event.event_id}`,
+          event: 'agent_inbox',
+          data: JSON.stringify(event),
+        });
+      };
+
+      try {
+        const readyOk = await safeWriteSSE({
+          event: 'ready',
+          data: JSON.stringify({
+            user_id: actor.userId,
+            since,
+            ts: Date.now(),
+            keepalive_ms: keepaliveMs,
+          }),
+        });
+        if (!readyOk) return;
+
+        // Replay recent human comments (capped at 100) + open pending edit requests across
+        // every owned and shared non-public artifact accessible to this actor (paginated).
+        if (!isEnded() && !draining) {
+          const replay = await deps.agentInbox.replay(actor, since, 100);
+          for (const event of replay.events) {
+            if (isEnded() || draining || !(await deliverEvent(event))) break;
+          }
+        }
+
+        while (!isEnded() && !draining) {
+          let keepaliveDue = false;
+          if (queue.length === 0) {
+            await new Promise<void>((resolve) => {
+              wake = resolve;
+              timer = setTimeout(() => {
+                timer = null;
+                keepaliveDue = true;
+                notify();
+              }, jitteredKeepaliveMs(keepaliveMs));
+              timer.unref?.();
+            });
+            clearKeepalive();
+          }
+          if (isEnded()) break;
+
+          const pending = queue.splice(0, queue.length);
+          if (dropped > 0 && pending.length > 0) {
+            const missed = dropped;
+            dropped = 0;
+            if (
+              !(await safeWriteSSE({
+                event: 'resync',
+                data: JSON.stringify({ dropped: missed, limit: maxQueue }),
+              }))
+            ) {
+              break;
+            }
+          }
+          for (const event of pending) {
+            if (isEnded() || !(await deliverEvent(event))) break;
+          }
+          if (isEnded() || draining) break;
+
+          if (keepaliveDue && pending.length === 0) {
+            if (!(await safeWrite(': keepalive\n\n'))) break;
+          }
+        }
+
+        if (draining && !isEnded()) {
+          await safeWriteSSE({
+            event: 'server_shutdown',
+            data: JSON.stringify({ retry_after_ms: SSE_SHUTDOWN_RETRY_MS }),
+            retry: SSE_SHUTDOWN_RETRY_MS,
+          });
+        }
+      } catch {
+        closed = true;
+      } finally {
+        closed = true;
+        clearKeepalive();
+        signal?.removeEventListener('abort', closeStream);
+        cancelDrain();
+        subscription.unsubscribe();
+        notify();
+        if (!stream.closed) {
+          try {
+            await stream.close();
+          } catch {
+            // Stream may already be closed/aborted by the peer.
+          }
+        }
+      }
+    });
+  } catch (error) {
+    subscription.unsubscribe();
+    throw error;
+  }
+
+  // Apply after streamSSE() because Hono's streamSSE sets `Cache-Control: no-cache`,
+  // overwriting `no-transform` if set beforehand.
+  response.headers.set('Cache-Control', 'no-cache, no-transform');
+  response.headers.set('X-Accel-Buffering', 'no');
+  return response;
 }
 
 export function apiRoutes(deps: ApiDeps): Hono<AppEnv> {
@@ -1439,136 +1712,7 @@ export function apiRoutes(deps: ApiDeps): Hono<AppEnv> {
     return c.json({ events: result.events, truncated: result.truncated, now: result.now });
   });
 
-  app.get('/api/v1/agents/events', async (c) => {
-    const actor = requireActor(c);
-    const lastEventId = c.req.header('last-event-id')?.trim();
-    const sinceParam = c.req.query('since')?.trim();
-
-    let since = Date.now();
-    let skipEventId: string | null = null;
-    if (lastEventId) {
-      const colon = lastEventId.indexOf(':');
-      if (colon > 0) {
-        const prefix = Number(lastEventId.slice(0, colon));
-        if (Number.isFinite(prefix) && prefix >= 0) {
-          since = Math.floor(prefix);
-          skipEventId = lastEventId.slice(colon + 1) || null;
-        }
-      } else {
-        const parsed = Number(lastEventId);
-        if (Number.isFinite(parsed) && parsed >= 0) {
-          since = Math.floor(parsed);
-        }
-      }
-    } else if (sinceParam !== undefined && sinceParam.length > 0) {
-      const parsed = Number(sinceParam);
-      if (!Number.isFinite(parsed) || parsed < 0) {
-        throw invalidRequest('since must be a non-negative epoch millisecond timestamp.');
-      }
-      since = Math.floor(parsed);
-    }
-
-    c.header('Cache-Control', 'no-cache, no-transform');
-    c.header('X-Accel-Buffering', 'no');
-
-    return streamSSE(c, async (stream) => {
-      let closed = false;
-      const queue: UserInboxEvent[] = [];
-      let wake: (() => void) | null = null;
-      const notify = (): void => {
-        const resolver = wake;
-        wake = null;
-        resolver?.();
-      };
-
-      // Subscribe before querying replay so zero live events are missed across the boundary.
-      const subscription = deps.broker.subscribeUser(
-        actor.userId,
-        (event) => {
-          if (actor.artifactScope && !actor.artifactScope.includes(event.artifact_slug)) return;
-          queue.push(event);
-          notify();
-        },
-        {
-          // AUTH-3: a browser-session inbox stream ends when that session is revoked.
-          sessionId: actor.sessionId ?? null,
-          onSessionRevoked: () => {
-            closed = true;
-            notify();
-          },
-        },
-      );
-
-      stream.onAbort(() => {
-        closed = true;
-        subscription.unsubscribe();
-        notify();
-      });
-
-      await stream.writeSSE({
-        event: 'ready',
-        data: JSON.stringify({ user_id: actor.userId, since, ts: Date.now() }),
-      });
-
-      const deliveredIds = new Set<string>();
-      if (skipEventId) deliveredIds.add(skipEventId);
-
-      // Replay recent human comments (capped at 100) + open pending edit requests across
-      // every owned and shared non-public artifact accessible to this actor (paginated).
-      if (!closed && !stream.aborted) {
-        const replay = await deps.agentInbox.replay(actor, since, 100);
-        for (const event of replay.events) {
-          if (closed || stream.aborted) break;
-          if (deliveredIds.has(event.event_id)) continue;
-          deliveredIds.add(event.event_id);
-          await stream.writeSSE({
-            id: `${event.ts}:${event.event_id}`,
-            event: 'agent_inbox',
-            data: JSON.stringify(event),
-          });
-        }
-      }
-
-      while (!closed && !stream.aborted) {
-        let keepaliveDue = false;
-        if (queue.length === 0) {
-          let timer: ReturnType<typeof setTimeout> | null = null;
-          await new Promise<void>((resolve) => {
-            wake = resolve;
-            timer = setTimeout(() => {
-              timer = null;
-              keepaliveDue = true;
-              notify();
-            }, 25_000);
-            timer.unref?.();
-          });
-          if (timer !== null) clearTimeout(timer);
-        }
-        if (closed || stream.aborted) break;
-        const pending = queue.splice(0, queue.length);
-        for (const event of pending) {
-          if (closed || stream.aborted) break;
-          if (deliveredIds.has(event.event_id)) continue;
-          deliveredIds.add(event.event_id);
-          if (deliveredIds.size > 2000) {
-            const first = deliveredIds.values().next().value;
-            if (first !== undefined) deliveredIds.delete(first);
-          }
-          await stream.writeSSE({
-            id: `${event.ts}:${event.event_id}`,
-            event: 'agent_inbox',
-            data: JSON.stringify(event),
-          });
-        }
-        if (keepaliveDue && !closed && !stream.aborted) {
-          await stream.write(': keepalive\n\n');
-        }
-      }
-
-      subscription.unsubscribe();
-      await stream.close();
-    });
-  });
+  app.get('/api/v1/agents/events', (c) => handleAgentInboxEvents(c, deps));
 
   app.delete('/api/v1/agents/:name', async (c) => {
     const actor = requireActor(c);

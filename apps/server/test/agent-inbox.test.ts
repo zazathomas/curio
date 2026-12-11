@@ -1,4 +1,10 @@
 import { afterEach, describe, expect, it } from 'vitest';
+import { Hono } from 'hono';
+import { loadConfig } from '../src/config.js';
+import type { AppEnv } from '../src/context.js';
+import { handleAgentInboxEvents } from '../src/routes/api.js';
+import { ReadinessGate } from '../src/routes/health.js';
+import { AgentInboxService } from '../src/services/agentInbox.js';
 import { Broker, type BrokerBus, type BrokerEvent, type UserInboxEvent } from '../src/services/broker.js';
 import { silentLogger } from '../src/logger.js';
 import { createHarness, jsonRequest, type Harness } from './helpers.js';
@@ -524,5 +530,152 @@ describe('user-scoped SSE agent inbox & named @handle sent_to_agent', () => {
     subB.unsubscribe();
     await podA.close();
     await podB.close();
+  });
+
+  it('sets Cache-Control: no-cache, no-transform, advertises keepalive_ms, sends keepalives, and cleans up on abort', async () => {
+    harness = await createHarness();
+    const alice = await signIn(harness, 'alice-sse-ka@example.com');
+    const token = await mintToken(harness, alice.userId, ['curio:read']);
+
+    // Config validation: default 10s, bounded to [5000, 60000].
+    const baseEnv = {
+      NODE_ENV: 'test',
+      BASE_URL: 'http://127.0.0.1:3000',
+      SQLITE_PATH: ':memory:',
+      SESSION_SECRET: 'a'.repeat(32),
+    };
+    expect(loadConfig(baseEnv).SSE_KEEPALIVE_MS).toBe(10_000);
+    expect(loadConfig({ ...baseEnv, SSE_KEEPALIVE_MS: '5000' }).SSE_KEEPALIVE_MS).toBe(5_000);
+    expect(() => loadConfig({ ...baseEnv, SSE_KEEPALIVE_MS: '1000' })).toThrow(/SSE_KEEPALIVE_MS/);
+    expect(() => loadConfig({ ...baseEnv, SSE_KEEPALIVE_MS: '61000' })).toThrow(/SSE_KEEPALIVE_MS/);
+
+    // Mount the inbox stream with a fast keepalive interval to verify `: keepalive\n\n`,
+    // per-user 429 limit, drain `server_shutdown`, and broker unsubscribe on abort.
+    const readiness = new ReadinessGate();
+    const aliceUser = (await harness.repo.findUserById(alice.userId))!;
+    const agentInbox = new AgentInboxService({
+      repo: harness.repo,
+      artifacts: harness.curio.deps.artifacts,
+    });
+    const fastApp = new Hono<AppEnv>();
+    fastApp.use('*', async (c, next) => {
+      c.set('actor', {
+        kind: 'agent',
+        userId: alice.userId,
+        email: alice.email,
+        user: aliceUser,
+        scopes: ['curio:read'],
+        artifactScope: null,
+        tokenId: 'tok-fast',
+        tokenName: 'fast',
+        sessionId: null,
+        clientSessionId: null,
+        clientName: 'fast',
+        via: 'agent',
+        authSource: 'token',
+        ip: null,
+        userAgent: null,
+      });
+      await next();
+    });
+    fastApp.get('/api/v1/agents/events', (c) =>
+      handleAgentInboxEvents(c, {
+        config: harness!.curio.deps.config,
+        broker: harness!.curio.deps.broker,
+        agentInbox,
+        readiness,
+        sseKeepaliveMs: 40,
+        ssePerUserLimit: 2,
+        sseMaxQueue: 2,
+      }),
+    );
+
+    // Real app route also preserves `no-transform` after Hono's streamSSE().
+    const prodRes = await harness.app.request('http://localhost:3000/api/v1/agents/events', {
+      headers: { authorization: `Bearer ${token}` },
+    });
+    expect(prodRes.status).toBe(200);
+    expect(prodRes.headers.get('cache-control')).toBe('no-cache, no-transform');
+    expect(prodRes.headers.get('x-accel-buffering')).toBe('no');
+    const prodReader = new SseReader(prodRes);
+    const prodReady = await prodReader.nextFrame();
+    expect(prodReady.event).toBe('ready');
+    expect(JSON.parse(prodReady.data)).toMatchObject({ keepalive_ms: 10_000 });
+    await prodReader.close();
+
+    // Fast route emits `: keepalive\n\n` comments and enforces per-user cap (429).
+    const controller = new AbortController();
+    const res1 = await fastApp.request('http://localhost:3000/api/v1/agents/events', { signal: controller.signal });
+    expect(res1.status).toBe(200);
+    expect(res1.headers.get('cache-control')).toBe('no-cache, no-transform');
+    const reader1 = res1.body!.getReader();
+    const decoder = new TextDecoder();
+    let seen = '';
+    const deadline = Date.now() + 2_000;
+    while (!seen.includes(': keepalive\n\n') && Date.now() < deadline) {
+      const { done, value } = await reader1.read();
+      if (done) break;
+      seen += decoder.decode(value, { stream: true });
+    }
+    expect(seen).toContain('"keepalive_ms":40');
+    expect(seen).toContain(': keepalive\n\n');
+
+    const res2 = await fastApp.request('http://localhost:3000/api/v1/agents/events');
+    expect(res2.status).toBe(200);
+    const reader2 = res2.body!.getReader();
+
+    // Third stream for the same user exceeds `ssePerUserLimit: 2` -> 429 + Retry-After.
+    const limited = await fastApp.request('http://localhost:3000/api/v1/agents/events');
+    expect(limited.status).toBe(429);
+    expect(limited.headers.get('retry-after')).toBe('5');
+    expect(await limited.json()).toMatchObject({ error: 'stream_limit_reached', scope: 'user', limit: 2 });
+
+    // Draining sends `server_shutdown` and unsubscribes both streams cleanly.
+    readiness.setDraining(true);
+    let tail2 = '';
+    for (let i = 0; i < 10; i += 1) {
+      const { done, value } = await reader2.read();
+      if (value) tail2 += decoder.decode(value, { stream: true });
+      if (done) break;
+    }
+    expect(tail2).toContain('event: server_shutdown');
+    expect(tail2).toContain('retry: 2000');
+
+    controller.abort();
+    await reader1.cancel().catch(() => undefined);
+    await reader2.cancel().catch(() => undefined);
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    expect(harness.curio.deps.broker.userCount(alice.userId)).toBe(0);
+
+    // Verify bounded queue overflow drops oldest and emits `event: resync` (sseMaxQueue: 2).
+    readiness.setDraining(false);
+    const resQueue = await fastApp.request('http://localhost:3000/api/v1/agents/events');
+    expect(resQueue.status).toBe(200);
+    const queueReader = resQueue.body!.getReader();
+    // Wait for initial `ready` before publishing a burst of 4 events (queue cap is 2).
+    await queueReader.read();
+    for (let i = 1; i <= 4; i += 1) {
+      harness.curio.deps.broker.publishUser(alice.userId, {
+        type: 'agent_inbox',
+        event_id: `comment:burst-${i}`,
+        kind: 'comment_created',
+        artifact_slug: 'burst-doc',
+        artifact_id: 'art-burst',
+        comment_id: `burst-${i}`,
+        ts: Date.now() + i,
+      });
+    }
+    let burstText = '';
+    const burstDeadline = Date.now() + 2_000;
+    while (!burstText.includes('comment:burst-4') && Date.now() < burstDeadline) {
+      const { done, value } = await queueReader.read();
+      if (done) break;
+      burstText += decoder.decode(value, { stream: true });
+    }
+    expect(burstText).toContain('event: resync');
+    expect(burstText).toContain('comment:burst-4');
+    await queueReader.cancel().catch(() => undefined);
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    expect(harness.curio.deps.broker.userCount(alice.userId)).toBe(0);
   });
 });

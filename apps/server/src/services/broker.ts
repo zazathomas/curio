@@ -445,6 +445,8 @@ export interface UserSubscriber {
 export interface SubscribeUserOptions {
   sessionId?: string | null;
   onSessionRevoked?: () => void;
+  /** Max concurrent agent-inbox streams for `userId` on this instance. */
+  maxPerUser?: number;
 }
 
 export interface CollabRoomListener {
@@ -456,14 +458,14 @@ export interface CollabRoomListener {
  * Subscriber indexes keyed by artifact and by user so fan-out, revocation and counting
  * touch only the subscribers of that key instead of scanning every stream on the instance.
  */
-function removeFromIndex(index: Map<string, Set<Subscriber>>, key: string, subscriber: Subscriber): void {
+function removeFromIndex<T>(index: Map<string, Set<T>>, key: string, subscriber: T): void {
   const bucket = index.get(key);
   if (!bucket) return;
   bucket.delete(subscriber);
   if (bucket.size === 0) index.delete(key);
 }
 
-function addToIndex(index: Map<string, Set<Subscriber>>, key: string, subscriber: Subscriber): void {
+function addToIndex<T>(index: Map<string, Set<T>>, key: string, subscriber: T): void {
   let bucket = index.get(key);
   if (!bucket) {
     bucket = new Set();
@@ -478,6 +480,7 @@ export class Broker {
   private readonly byArtifact = new Map<string, Set<Subscriber>>();
   private readonly byUser = new Map<string, Set<Subscriber>>();
   private readonly userSubscribers = new Map<string, UserSubscriber>();
+  private readonly byInboxUser = new Map<string, Set<UserSubscriber>>();
   private readonly collabListeners = new Map<string, Set<CollabRoomListener>>();
   private counter = 0;
   private bus: BrokerBus | null = null;
@@ -545,21 +548,36 @@ export class Broker {
     deliver: (event: UserInboxEvent) => void,
     options: SubscribeUserOptions = {},
   ): SubscriptionHandle {
+    if (options.maxPerUser !== undefined) {
+      const currentCount = this.byInboxUser.get(userId)?.size ?? 0;
+      if (currentCount >= options.maxPerUser) {
+        throw new SubscriberLimitError('user', options.maxPerUser);
+      }
+    }
     this.counter += 1;
     const id = `usub-${this.counter}`;
-    this.userSubscribers.set(id, {
+    const subscriber: UserSubscriber = {
       id,
       userId,
       sessionId: options.sessionId ?? null,
       deliver,
       onSessionRevoked: options.onSessionRevoked ?? null,
-    });
+    };
+    this.userSubscribers.set(id, subscriber);
+    addToIndex(this.byInboxUser, userId, subscriber);
     return {
       id,
       unsubscribe: () => {
-        this.userSubscribers.delete(id);
+        const current = this.userSubscribers.get(id);
+        if (current) this.removeUserSubscriber(current);
       },
     };
+  }
+
+  /** Live agent-inbox subscribers on this instance; with `userId`, only that user's (indexed). */
+  userCount(userId?: string): number {
+    if (!userId) return this.userSubscribers.size;
+    return this.byInboxUser.get(userId)?.size ?? 0;
   }
 
   /** Publish a user-scoped agent inbox event locally and across the cross-pod bus. */
@@ -676,9 +694,13 @@ export class Broker {
     }
   }
 
+  private removeUserSubscriber(subscriber: UserSubscriber): void {
+    this.userSubscribers.delete(subscriber.id);
+    removeFromIndex(this.byInboxUser, subscriber.userId, subscriber);
+  }
+
   private dispatchUserLocal(userId: string, event: UserInboxEvent): void {
-    for (const subscriber of this.userSubscribers.values()) {
-      if (subscriber.userId !== userId) continue;
+    for (const subscriber of this.byInboxUser.get(userId) ?? []) {
       subscriber.deliver(event);
     }
   }
@@ -757,9 +779,9 @@ export class Broker {
       subscriber.deliver({ type: 'access_revoked' });
       this.removeSubscriber(subscriber);
     }
-    for (const subscriber of [...this.userSubscribers.values()]) {
-      if (subscriber.userId !== userId || !matches(subscriber.sessionId)) continue;
-      this.userSubscribers.delete(subscriber.id);
+    for (const subscriber of [...(this.byInboxUser.get(userId) ?? [])]) {
+      if (!matches(subscriber.sessionId)) continue;
+      this.removeUserSubscriber(subscriber);
       subscriber.onSessionRevoked?.();
     }
   }

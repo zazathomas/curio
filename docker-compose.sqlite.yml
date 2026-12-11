@@ -31,8 +31,10 @@ services:
       POLICY_SSO_DOMAINS: ${POLICY_SSO_DOMAINS:-}
       POLICY_INVITE_DELIVERY_OVERRIDE: ${POLICY_INVITE_DELIVERY_OVERRIDE:-false}
       POLICY_AGENT_SHARE_CONFIRMATION: ${POLICY_AGENT_SHARE_CONFIRMATION:-all}
-      # Version-specific desktop/mobile browser checks in the reviewer's browser.
+      # Version-specific browser checks in the reviewer's browser.
       ARTIFACT_CHECKS_ENABLED: ${ARTIFACT_CHECKS_ENABLED:-true}
+      # SSE keepalive interval in ms (5000..60000); default 10s.
+      SSE_KEEPALIVE_MS: ${SSE_KEEPALIVE_MS:-10000}
       # Exports go through the no-network worker container below.
       EXPORT_WORKER_MODE: queue
       EXPORT_QUEUE_DIR: /data/export-queue

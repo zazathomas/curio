@@ -757,6 +757,7 @@ export async function createApp(options: CreateAppOptions): Promise<CurioApp> {
     reviewInbox,
     checks,
     broker,
+    readiness: deps.readiness,
     aiComplete,
     connectors,
     proposals,
@@ -787,7 +788,7 @@ export async function createApp(options: CreateAppOptions): Promise<CurioApp> {
     checks,
     logger,
   }));
-  app.route('/', eventsRoutes({ repo, policy, broker, readiness: deps.readiness }));
+  app.route('/', eventsRoutes({ repo, policy, broker, readiness: deps.readiness, keepaliveMs: config.SSE_KEEPALIVE_MS }));
   app.route('/', signedRenderRoutes({ config, repo, policy, assets }));
   app.use('/r/*', renderOriginOnly(config));
   app.route('/', renderRoutes({ config, repo, policy, assets }));

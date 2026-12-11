@@ -7,6 +7,7 @@
  *  - `curio-mcp agent init` & `curio-mcp agent doctor`
  */
 
+import { spawn } from 'node:child_process';
 import { createServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
@@ -1290,6 +1291,244 @@ describe('AgentSupervisor resilience: live feed, sessions, restart recovery, lea
       return target?.reactions.some((r) => r.emoji === '✅') ? target : null;
     }, 8_000);
     expect(done.agent_runs[0]).toMatchObject({ status: 'done' });
+  });
+
+  it('reclaims its own host-bound lease after an unclean exit while still blocking concurrent daemons', async () => {
+    await bootServer();
+    const creds = await loginPkce({ baseUrl, openUrl: approveInBrowser, timeoutMs: 10_000 });
+    const stateDir = path.join(tempDir, 'state-reclaim');
+    const mkConfig = (dir: string) =>
+      parseAgentsConfig({
+        url: baseUrl,
+        keep_awake: false,
+        state_dir: dir,
+        agents: [{ name: 'pi-reclaim', runner: 'pi', bin: process.execPath, cwd: tempDir, catch_all: false }],
+      });
+
+    // Boot daemon #1; verify it persists its host-bound instance_id and holds supervisor.lock.
+    const first = new AgentSupervisor({
+      config: mkConfig(stateDir),
+      tokenProvider: createStaticTokenProvider(creds.access_token, baseUrl),
+      reconcileMs: 60_000,
+      heartbeatMs: 60_000,
+      keepAwake: false,
+      hostId: 'host-alpha',
+      onLog: () => {},
+    });
+    await first.start();
+
+    const persisted = JSON.parse(await readFile(path.join(stateDir, 'supervisor-state.json'), 'utf8')) as {
+      instanceHost?: string;
+      instanceIds?: Record<string, string>;
+    };
+    expect(persisted.instanceHost).toBe('host-alpha');
+    const firstInstanceId = persisted.instanceIds?.['pi-reclaim'];
+    expect(typeof firstInstanceId).toBe('string');
+
+    // Concurrent start against the SAME stateDir is blocked locally by supervisor.lock.
+    const localDup = new AgentSupervisor({
+      config: mkConfig(stateDir),
+      tokenProvider: createStaticTokenProvider(creds.access_token, baseUrl),
+      keepAwake: false,
+      hostId: 'host-alpha',
+      onLog: () => {},
+    });
+    await expect(localDup.start()).rejects.toThrow(/already running for state directory/i);
+
+    // Concurrent start against a DIFFERENT stateDir is still blocked by server 409 handle_in_use.
+    const otherDir = path.join(tempDir, 'state-other');
+    const remoteDup = new AgentSupervisor({
+      config: mkConfig(otherDir),
+      tokenProvider: createStaticTokenProvider(creds.access_token, baseUrl),
+      keepAwake: false,
+      hostId: 'host-beta',
+      onLog: () => {},
+    });
+    await expect(remoteDup.start()).rejects.toThrow(/already online from another running daemon/i);
+
+    // Stop daemon #1, then re-register its lease row directly to simulate a SIGKILL / unclean exit
+    // where DELETE /api/v1/agents/:name never ran and a stale dead-PID lockfile remained on disk.
+    await first.stop();
+    const activeLease = await fetch(`${baseUrl}/api/v1/agents/heartbeat`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', authorization: `Bearer ${creds.access_token}` },
+      body: JSON.stringify({ name: 'pi-reclaim', runner: 'pi', instance_id: firstInstanceId }),
+    });
+    expect(activeLease.status).toBe(200);
+    await writeFile(
+      path.join(stateDir, 'supervisor.lock'),
+      JSON.stringify({ pid: 999_999_999, host: 'host-alpha', token: 'stale', startedAt: Date.now() }),
+    );
+
+    // A copied stateDir on a DIFFERENT host must mint a fresh instance_id and hit 409 handle_in_use.
+    const copiedDir = path.join(tempDir, 'state-copied');
+    await mkdir(copiedDir, { recursive: true });
+    await writeFile(
+      path.join(copiedDir, 'supervisor-state.json'),
+      await readFile(path.join(stateDir, 'supervisor-state.json'), 'utf8'),
+    );
+    const copiedHost = new AgentSupervisor({
+      config: mkConfig(copiedDir),
+      tokenProvider: createStaticTokenProvider(creds.access_token, baseUrl),
+      keepAwake: false,
+      hostId: 'host-gamma',
+      onLog: () => {},
+    });
+    await expect(copiedHost.start()).rejects.toThrow(/already online from another running daemon/i);
+
+    // Restarting on the SAME host and stateDir reclaims the stale lockfile and active lease cleanly.
+    supervisor = new AgentSupervisor({
+      config: mkConfig(stateDir),
+      tokenProvider: createStaticTokenProvider(creds.access_token, baseUrl),
+      reconcileMs: 60_000,
+      heartbeatMs: 60_000,
+      keepAwake: false,
+      hostId: 'host-alpha',
+      onLog: () => {},
+    });
+    await supervisor.start();
+  });
+
+  it('stays alive as a standalone daemon and reconnects across proxy FIN and RST SSE disconnects', async () => {
+    tempDir = await mkdtemp(path.join(tmpdir(), 'curio-agent-sup-'));
+    let sseConnections = 0;
+    let heartbeats = 0;
+    const mockServer = createServer((req, res) => {
+      if (req.url === '/api/v1/me') {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ authenticated: true, user: { email: 'owner@example.com' } }));
+        return;
+      }
+      if (req.url === '/api/v1/agents/heartbeat') {
+        heartbeats += 1;
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ agent: { handle: 'pi-cf', online: true }, ttl_ms: 120_000 }));
+        return;
+      }
+      if (req.url === '/api/v1/agents') {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ agents: [{ handle: 'pi-cf', online: true }] }));
+        return;
+      }
+      if (req.url?.startsWith('/api/v1/agents/pi-cf') && req.method === 'DELETE') {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ removed: true }));
+        return;
+      }
+      if (req.url?.startsWith('/api/v1/agents/events')) {
+        sseConnections += 1;
+        const conn = sseConnections;
+        res.writeHead(200, {
+          'content-type': 'text/event-stream',
+          'cache-control': 'no-cache, no-transform',
+          'x-accel-buffering': 'no',
+        });
+        res.write(`event: ready\ndata: ${JSON.stringify({ user_id: 'u-1', since: 0, ts: Date.now(), keepalive_ms: 10_000 })}\n\n`);
+        if (conn === 1) {
+          // Simulate clean proxy FIN after short idle.
+          setTimeout(() => res.end(), 120);
+        } else if (conn === 2) {
+          // Simulate abrupt proxy RST / socket drop.
+          setTimeout(() => res.socket?.destroy(), 120);
+        } else {
+          // Keep connection #3 open with keepalives.
+          const ka = setInterval(() => {
+            if (!res.writableEnded) res.write(': keepalive\n\n');
+          }, 100);
+          ka.unref();
+          res.on('close', () => clearInterval(ka));
+        }
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+
+    await new Promise<void>((resolve) => mockServer.listen(0, '127.0.0.1', resolve));
+    const port = (mockServer.address() as AddressInfo).port;
+    const mockUrl = `http://127.0.0.1:${port}`;
+    const childStateDir = path.join(tempDir, 'child-daemon-state');
+    const supervisorEntry = path.resolve(import.meta.dirname, '../src/agent/supervisor.ts');
+    const configEntry = path.resolve(import.meta.dirname, '../src/agent/config.ts');
+    const tokenEntry = path.resolve(import.meta.dirname, '../src/agent/token-provider.ts');
+
+    const childScript = path.join(tempDir, 'run-daemon.mts');
+    await writeFile(
+      childScript,
+      `
+        import { AgentSupervisor } from ${JSON.stringify(supervisorEntry)};
+        import { parseAgentsConfig } from ${JSON.stringify(configEntry)};
+        import { createStaticTokenProvider } from ${JSON.stringify(tokenEntry)};
+        const config = parseAgentsConfig({
+          url: ${JSON.stringify(mockUrl)},
+          keep_awake: false,
+          state_dir: ${JSON.stringify(childStateDir)},
+          agents: [{ name: 'pi-cf', runner: 'pi', bin: process.execPath, cwd: ${JSON.stringify(tempDir)}, catch_all: false }],
+        });
+        const sup = new AgentSupervisor({
+          config,
+          tokenProvider: createStaticTokenProvider('curio_test_token', ${JSON.stringify(mockUrl)}),
+          reconcileMs: 60_000,
+          heartbeatMs: 45_000,
+          reconnectBaseMs: 50,
+          reconnectMaxMs: 150,
+          keepAwake: false,
+        });
+        await sup.start();
+        process.once('SIGTERM', () => { void sup.stop(); });
+        const code = await sup.waitForExit();
+        process.exit(code);
+      `,
+      'utf8',
+    );
+    const logs: SupervisorLogEntry[] = [];
+    const child = spawn(
+      process.execPath,
+      ['--import', 'tsx', childScript],
+      { stdio: ['ignore', 'pipe', 'pipe'] },
+    );
+
+    let stderrText = '';
+    child.stdout?.on('data', (chunk: Buffer) => {
+      for (const line of chunk.toString('utf8').split('\n')) {
+        if (!line.trim()) continue;
+        try {
+          logs.push(JSON.parse(line) as SupervisorLogEntry);
+        } catch {
+          // Ignore non-JSON stdout lines.
+        }
+      }
+    });
+    child.stderr?.on('data', (chunk: Buffer) => {
+      stderrText += chunk.toString('utf8');
+    });
+
+    try {
+      await waitFor(
+        async () => (sseConnections >= 3 && logs.some((l) => l.msg === 'sse_closed') && logs.some((l) => l.msg === 'sse_disconnected') ? true : null),
+        8_000,
+      ).catch((error: unknown) => {
+        throw new Error(
+          `${error instanceof Error ? error.message : String(error)} (sseConnections=${sseConnections}, exitCode=${String(child.exitCode)}, logs=${JSON.stringify(logs.map((l) => l.msg))}, stderr=${stderrText})`,
+        );
+      });
+      // Still running after both clean FIN and abrupt RST disconnects!
+      expect(child.exitCode).toBeNull();
+      expect(heartbeats).toBeGreaterThanOrEqual(1);
+
+      const exitCode = await Promise.race([
+        new Promise<number | null>((resolve) => {
+          child.once('exit', (code) => resolve(code));
+          child.kill('SIGTERM');
+        }),
+        new Promise<number | null>((resolve) => setTimeout(() => resolve(-1), 5_000).unref()),
+      ]);
+      expect(exitCode, stderrText).toBe(0);
+    } finally {
+      if (child.exitCode === null) child.kill('SIGKILL');
+      mockServer.closeAllConnections();
+      await new Promise<void>((resolve) => mockServer.close(() => resolve()));
+    }
   });
 });
 

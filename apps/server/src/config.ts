@@ -247,6 +247,12 @@ const envSchema = z.object({
    * correction-before-share measurement is paused.
    */
   ARTIFACT_CHECKS_ENABLED: boolFromEnv(true),
+  /**
+   * Interval between SSE keepalive frames on artifact and agent-inbox streams.
+   * Default 10 s stays safely under common ~15-16 s CDN/proxy idle cutoffs while keeping
+   * overhead negligible; bounded to [5 s, 60 s] to prevent misconfiguration floods.
+   */
+  SSE_KEEPALIVE_MS: intFromEnv(10_000, 5_000, 60_000),
   LOG_LEVEL: z.enum(['debug', 'info', 'warn', 'error', 'silent']).default('info'),
 });
 

@@ -49,6 +49,8 @@ config:
   capConnectors: false
   # Version-specific desktop/mobile browser checks in the reviewer's browser.
   artifactChecksEnabled: true
+  # SSE keepalive interval in ms (5000..60000); 10s beats short proxy cutoffs.
+  sseKeepaliveMs: 10000
   maxContentBytes: 10485760
   maxRenderedBytes: 16777216
   maxAssetBytes: 20971520
