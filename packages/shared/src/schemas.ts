@@ -752,8 +752,24 @@ export const agentHeartbeatSchema = z
     description: z.string().trim().max(160).nullable().optional(),
     catch_all: z.boolean().optional(),
     instance_id: z.string().trim().min(1).max(128).optional(),
+    /** Optional model identifier configured for this agent (presence metadata). */
+    model: z.string().trim().max(128).nullable().optional(),
+    /** Optional machine hostname running this daemon (presence metadata). */
+    host: z.string().trim().max(128).nullable().optional(),
+    /** Number of currently active runs on this agent (presence metadata). */
+    active_runs: z.number().finite().int().min(0).max(1000).optional(),
+    /** Optional `curio-mcp` daemon version string (presence metadata). */
+    daemon_version: z.string().trim().max(64).nullable().optional(),
   })
   .strict();
+
+export const agentHeartbeatBatchSchema = z
+  .object({
+    agents: z.array(agentHeartbeatSchema).min(1).max(64),
+  })
+  .strict();
+
+export type AgentHeartbeatBatchInput = z.infer<typeof agentHeartbeatBatchSchema>;
 
 export const agentProgressPhaseSchema = z.enum(['thinking', 'working', 'done', 'cancelled', 'error']);
 export type AgentProgressPhase = z.infer<typeof agentProgressPhaseSchema>;
@@ -806,6 +822,12 @@ export const agentRunSchema = z
     step_count: z.number().finite().int().min(0).max(100_000),
     /** Failure reason, shown next to the ❌ reaction. Never includes the raw transcript. */
     error: z.string().trim().max(500).optional(),
+    /** Optional model identifier used for this run (metadata only). */
+    model: z.string().trim().max(128).optional(),
+    /** Optional token telemetry emitted by the runner (metadata only). */
+    input_tokens: z.number().finite().int().min(0).max(100_000_000).optional(),
+    output_tokens: z.number().finite().int().min(0).max(100_000_000).optional(),
+    cache_read_tokens: z.number().finite().int().min(0).max(100_000_000).optional(),
   })
   .strict()
   // A run cannot end before it starts; the server clamps the stored span defensively as well.

@@ -540,6 +540,10 @@ export interface ConnectedAgent {
   tokenId: string | null;
   tokenName: string | null;
   instanceId: string | null;
+  model?: string | null;
+  host?: string | null;
+  activeRuns?: number;
+  daemonVersion?: string | null;
   firstSeenAt: number;
   lastSeenAt: number;
 }
@@ -556,6 +560,10 @@ export interface AgentRun {
   durationMs: number;
   stepCount: number;
   error: string | null;
+  model?: string | null;
+  inputTokens?: number | null;
+  outputTokens?: number | null;
+  cacheReadTokens?: number | null;
 }
 
 /* ----------------- Version-specific browser checks ------------------------ */

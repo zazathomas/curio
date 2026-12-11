@@ -52,6 +52,10 @@ export interface UserInboxEvent {
   author_via?: string;
   parent_id?: string | null;
   sent_to_agent?: boolean;
+  /** Lowercased `@handle` mentions extracted from the comment body so daemons can skip unrelated fetches. */
+  mentioned_handles?: string[];
+  /** True when a human explicitly requested retrying a failed/cancelled run on `comment_id`. */
+  retry?: boolean;
   ts: number;
 }
 
