@@ -19,8 +19,22 @@ export const DEFAULT_MAX_CONCURRENT_RUNS = 3;
 export const DEFAULT_SESSION_MAX_TURNS = 40;
 /** Rotate a per-artifact session once it is older than this (7 days). */
 export const DEFAULT_SESSION_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000;
+/**
+ * Rotate a per-artifact session once its runner-reported context grows to this many tokens, so a
+ * long thread never replays an oversized (or over a model's context window) history on every turn.
+ */
+export const DEFAULT_SESSION_MAX_TOKENS = 100_000;
 /** UTF-8 budget for the thread context block inside one prompt. */
 export const DEFAULT_MAX_THREAD_BYTES = 12_000;
+/** Idle `pi --mode rpc` child processes kept warm for instant follow-up turns (0 disables the pool). */
+export const DEFAULT_MAX_WARM_WORKERS = 2;
+/** How long an idle warm `pi --mode rpc` worker stays alive before it is evicted (5 minutes). */
+export const DEFAULT_WORKER_IDLE_TTL_MS = 300_000;
+/**
+ * Reconciliation interval while the SSE stream is healthy and nothing failed (5 minutes). While the
+ * stream is down or an event failed, `poll_ms` / `DEFAULT_RECONCILE_MS` applies instead.
+ */
+export const DEFAULT_RECONCILE_IDLE_MS = 300_000;
 /**
  * Agent-to-agent hand-offs allowed on one card/thread since the last human comment. When the
  * budget is spent the mentioned agent posts a notice instead of running; a human reply resets it.
@@ -51,8 +65,14 @@ export const agentConfigSchema = z.object({
   session_max_turns: z.number().int().min(1).max(10_000).optional(),
   /** Rotate the per-artifact session once older than this (default 7 days). */
   session_max_age_ms: z.number().int().min(60_000).max(365 * 24 * 60 * 60 * 1000).optional(),
+  /** Rotate the per-artifact session once its context reaches this many tokens (default 100000). */
+  session_max_tokens: z.number().int().min(4_000).max(2_000_000).optional(),
   /** UTF-8 budget for thread context in one prompt (default 12000). */
   max_thread_bytes: z.number().int().min(1_000).max(200_000).optional(),
+  /** Idle warm `pi --mode rpc` worker processes kept per daemon for this agent (default 2; 0 disables). */
+  max_warm_workers: z.number().int().min(0).max(8).optional(),
+  /** How long an idle warm worker for this agent survives before eviction (default 300000). */
+  worker_idle_ttl_ms: z.number().int().min(5_000).max(3_600_000).optional(),
   /**
    * Run this agent in its own git worktree of `cwd` (a git repository) instead of `cwd` itself:
    * `<worktree_dir>/<name>` on branch `curio-agent/<name>` (or `worktree_ref` detached). Several
@@ -76,7 +96,13 @@ export const agentsConfigSchema = z
       .refine((value) => /^https?:\/\//.test(value), 'url must start with http:// or https://.')
       .optional(),
     poll_ms: z.number().int().min(1_000).max(600_000).optional(),
-    keep_awake: z.boolean().optional(),
+    /**
+     * `true` (default): inhibit sleep for the whole daemon lifetime. `false`: never. `'active'`: only
+     * while at least one agent run is in flight, so an idle daemon lets the machine sleep.
+     */
+    keep_awake: z.union([z.boolean(), z.literal('active')]).optional(),
+    /** Reconciliation interval while the SSE stream is healthy (default 300000). */
+    reconcile_idle_ms: z.number().int().min(5_000).max(3_600_000).optional(),
     state_dir: z.string().trim().min(1).optional(),
     /** Global cap on concurrently running agent CLI processes (default 3). */
     max_concurrent_runs: z.number().int().min(1).max(64).optional(),
@@ -112,6 +138,9 @@ export const agentsConfigSchema = z
   });
 
 export type AgentsConfig = z.infer<typeof agentsConfigSchema>;
+
+/** Sleep-inhibition policy: `true` for the daemon lifetime, `'active'` only while runs are in flight, `false` never. */
+export type KeepAwakeMode = NonNullable<AgentsConfig['keep_awake']>;
 
 export function defaultAgentsConfigPath(): string {
   return path.join(credentialsDir(), 'agents.json');

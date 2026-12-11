@@ -77,7 +77,7 @@ const REQUEST_LABELS: Record<RequestKey, string> = {
 };
 
 /** Sections that own an inline notice next to their controls. */
-type FeedbackKey = 'aliases' | 'approvals' | 'export' | 'notifications' | 'sessions' | 'tokens';
+type FeedbackKey = 'agents' | 'aliases' | 'approvals' | 'export' | 'notifications' | 'sessions' | 'tokens';
 type FeedbackTone = 'success' | 'info' | 'danger';
 
 interface Feedback {
@@ -105,6 +105,23 @@ const DANGER_BUTTON_CLASS =
 /** The server's message when it sent one (`ApiError.message`); otherwise a fallback naming the action. */
 function describeError(err: unknown, fallback: string): string {
   return err instanceof ApiError && err.message ? err.message : fallback;
+}
+
+/** Exactly the scopes an always-on daemon needs; "Prepare agent token" pre-selects them. */
+const AGENT_TOKEN_SCOPES: readonly string[] = ['curio:read', 'curio:write', 'curio:comment'];
+/** Suggested API token label for a daemon; a label the viewer already typed is kept. */
+const AGENT_TOKEN_LABEL = 'agent-daemon';
+
+/**
+ * Ready-to-copy setup commands for an always-on agent, each on one line: browser sign-in, then
+ * registering and starting the daemon against this Curio installation.
+ */
+function agentConnectCommands(origin: string): string[] {
+  return [
+    `npx -y curio-mcp login --url ${origin}`,
+    `npx -y curio-mcp agent init --url ${origin}`,
+    'npx -y curio-mcp agent start',
+  ];
 }
 
 /** Case-insensitive filter: every whitespace-separated term must match at least one field. */
@@ -341,6 +358,12 @@ export function SettingsPage({ me }: SettingsPageProps) {
   const [aliasEmailError, setAliasEmailError] = useState<string | null>(null);
   const [addingAlias, setAddingAlias] = useState(false);
   const [removingAlias, setRemovingAlias] = useState<string | null>(null);
+  // The handle whose removal is in flight; the other rows' Remove buttons wait for it to settle.
+  const [removingAgent, setRemovingAgent] = useState<string | null>(null);
+  // `null` until the viewer folds or unfolds the setup panel: before that it follows the list,
+  // opening on its own only once the list has loaded and is empty.
+  const [connectPanelOverride, setConnectPanelOverride] = useState<boolean | null>(null);
+  const [copiedCommand, setCopiedCommand] = useState<number | null>(null);
   const [feedback, setFeedback] = useState<Partial<Record<FeedbackKey, Feedback | null>>>({});
   // RT-4/WEB-6: every saved (browser, artifact, version) capability approval.
   const [approvals, setApprovals] = useState<{ slug: string; version: number; capability: string }[]>([]);
@@ -466,6 +489,13 @@ export function SettingsPage({ me }: SettingsPageProps) {
     return () => window.clearTimeout(timer);
   }, [copiedToken]);
 
+  // The "Copied" label on a setup command fades back to "Copy" shortly after the click.
+  useEffect(() => {
+    if (copiedCommand === null) return;
+    const timer = window.setTimeout(() => setCopiedCommand(null), 2000);
+    return () => window.clearTimeout(timer);
+  }, [copiedCommand]);
+
   /*
    * The sticky chrome (app header + jump nav) covers the top of the viewport. Native anchor scrolls
    * — a cold deep link such as `/settings#tokens-section`, or the browser re-anchoring to the fragment
@@ -537,6 +567,11 @@ export function SettingsPage({ me }: SettingsPageProps) {
   const sessionsListMissing = sessions === null && requests.sessions.error !== null;
   const aliasesListMissing = aliases === null && requests.aliases.error !== null;
   const agentsListMissing = connectedAgents === null && requests.agents.error !== null;
+  // The setup panel follows the agent list until the viewer toggles it: closed while loading, open
+  // on its own once an empty list has loaded.
+  const connectPanelOpen = connectPanelOverride ?? (connectedAgents !== null && connectedAgents.length === 0);
+  const agentOrigin = window.location.origin;
+  const agentCommands = agentConnectCommands(agentOrigin);
   /** The banner names only the sections still in error, so it clears once their retries succeed. */
   const failedRequests = REQUEST_KEYS.filter((key) => requests[key].error !== null);
   const retrying = failedRequests.some((key) => requests[key].loading);
@@ -695,6 +730,43 @@ export function SettingsPage({ me }: SettingsPageProps) {
     }
   };
 
+  const removeAgent = async (handle: string): Promise<void> => {
+    if (removingAgent !== null) return;
+    setRemovingAgent(handle);
+    clearSectionFeedback('agents');
+    try {
+      const result = await api.disconnectAgent(handle);
+      reportOutcome(
+        'agents',
+        'Agent removed.',
+        result.removed
+          ? `Removed @${handle} from your connected agents. A daemon that is still running signs back in on its next heartbeat.`
+          : `@${handle} was already removed.`,
+      );
+      await loadAgents();
+    } catch (err) {
+      reportFailure('agents', 'Agent not removed.', describeError(err, 'Could not remove the agent.'));
+    } finally {
+      setRemovingAgent(null);
+    }
+  };
+
+  const copyAgentCommand = (index: number): void => {
+    const command = agentConnectCommands(window.location.origin)[index];
+    if (!command) return;
+    void copyToClipboard(command).then((ok) => setCopiedCommand(ok ? index : null));
+  };
+
+  /** Jump to the API token form with a daemon's scopes pre-selected (and a label, if none was typed). */
+  const prepareAgentToken = (): void => {
+    setScopes([...AGENT_TOKEN_SCOPES]);
+    setName((current) => (current.trim() ? current : AGENT_TOKEN_LABEL));
+    clearSectionFeedback('tokens');
+    // The section's `scroll-margin-top` keeps it below the sticky chrome; focus must not undo that.
+    document.getElementById(SECTION_IDS.tokens)?.scrollIntoView({ block: 'start' });
+    document.getElementById('token-name')?.focus({ preventScroll: true });
+  };
+
   const exportLibrary = async (): Promise<void> => {
     if (bulkState === 'running') return;
     clearSectionFeedback('export');
@@ -850,6 +922,72 @@ export function SettingsPage({ me }: SettingsPageProps) {
             testId="agents-load-error"
           />
         ) : null}
+        {feedback.agents ? <SectionFeedback feedback={feedback.agents} testId="agents-feedback" /> : null}
+        {/* Opens by itself once the list has loaded and is empty; the toggle keeps the viewer's choice. */}
+        <div className="mt-3 border border-[var(--color-line)] bg-[var(--color-surface-weak)]" data-testid="connect-agent-panel">
+          <button
+            type="button"
+            aria-expanded={connectPanelOpen}
+            aria-controls="connect-agent-steps"
+            onClick={() => setConnectPanelOverride(!connectPanelOpen)}
+            className="flex w-full items-center justify-between gap-2 px-3 py-2 text-left text-sm font-medium text-[var(--color-ink)] hover:bg-[var(--color-surface-hover)]"
+            data-testid="connect-agent-toggle"
+          >
+            <span>Connect an agent</span>
+            <span className="font-mono text-xs text-[var(--color-muted)]" aria-hidden="true">
+              {connectPanelOpen ? '−' : '+'}
+            </span>
+          </button>
+          {connectPanelOpen ? (
+            <div
+              id="connect-agent-steps"
+              className="space-y-2 border-t border-[var(--color-line)] p-3 text-xs text-[var(--color-muted)]"
+            >
+              <p>
+                Run these on the machine the daemon runs on. The first opens a sign-in page in your
+                browser; the other two register the daemon with{' '}
+                <code className="text-[var(--color-ink)]">{agentOrigin}</code> and start it.
+              </p>
+              <ol className="space-y-1.5">
+                {agentCommands.map((command, index) => (
+                  <li key={command} className="flex flex-wrap items-center gap-2">
+                    <span className="font-mono text-[11px] text-[var(--color-muted)]" aria-hidden="true">
+                      {index + 1}.
+                    </span>
+                    <code className="min-w-0 flex-1 basis-64 break-all border border-[var(--color-line)] bg-[var(--color-surface)] px-2 py-1 font-mono text-xs text-[var(--color-ink)]">
+                      {command}
+                    </code>
+                    <span aria-live="polite">
+                      <button
+                        type="button"
+                        onClick={() => copyAgentCommand(index)}
+                        data-testid={`copy-agent-command-${index}`}
+                        className="border border-[var(--color-line-strong)] bg-[var(--color-surface)] px-2 py-1 font-mono text-xs text-[var(--color-ink)] hover:bg-[var(--color-surface-hover)]"
+                      >
+                        {copiedCommand === index ? 'Copied' : 'Copy'}
+                      </button>
+                    </span>
+                  </li>
+                ))}
+              </ol>
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  onClick={prepareAgentToken}
+                  data-testid="prepare-agent-token"
+                  className="border border-[var(--color-line-strong)] bg-[var(--color-surface)] px-2.5 py-1 text-xs text-[var(--color-ink)] hover:bg-[var(--color-surface-hover)]"
+                >
+                  Prepare agent token
+                </button>
+                <span>
+                  Fills the API token form with exactly the three scopes a daemon needs (<code>curio:read</code>,{' '}
+                  <code>curio:write</code>, <code>curio:comment</code>) and a suggested label. Create the token
+                  there and give it to the daemon as its credential in place of the browser sign-in.
+                </span>
+              </div>
+            </div>
+          ) : null}
+        </div>
         {agentsListMissing ? null : (
           <ul
             className="mt-3 divide-y divide-[var(--color-line)] border border-[var(--color-line)] text-sm"
@@ -857,7 +995,7 @@ export function SettingsPage({ me }: SettingsPageProps) {
           >
             {connectedAgents === null ? <ListSkeleton label="Loading connected agents…" /> : null}
             {connectedAgents?.map((agent) => (
-              <li key={agent.handle} className="flex flex-wrap items-center gap-2 p-3">
+              <li key={agent.handle} className="flex flex-wrap items-center gap-2 p-3" data-testid="connected-agent-row">
                 <span className="font-mono font-medium text-[var(--color-ink)]">@{agent.handle}</span>
                 <span
                   className={`border px-1.5 py-0.5 font-mono text-[11px] uppercase tracking-wide ${
@@ -868,9 +1006,32 @@ export function SettingsPage({ me }: SettingsPageProps) {
                 >
                   {agent.online ? 'online' : 'offline'}
                 </span>
+                {/* Presence metadata from the daemon's heartbeat; each piece is optional. */}
+                {(agent.active_runs ?? 0) > 0 ? (
+                  <span
+                    className="border border-[var(--color-ink)] bg-[var(--color-surface-hover)] px-1.5 py-0.5 font-mono text-[11px] text-[var(--color-ink)]"
+                    data-testid="agent-busy-badge"
+                  >
+                    {agent.active_runs} running
+                  </span>
+                ) : null}
                 <span className="border border-[var(--color-line)] px-1.5 py-0.5 font-mono text-[11px] text-[var(--color-muted)]">
                   {agent.runner}
                 </span>
+                {agent.model ? (
+                  <span
+                    className="max-w-full truncate border border-[var(--color-line)] px-1.5 py-0.5 font-mono text-[11px] text-[var(--color-ink-soft)]"
+                    title={agent.model}
+                    data-testid="agent-model"
+                  >
+                    {agent.model}
+                  </span>
+                ) : null}
+                {agent.host ? (
+                  <span className="font-mono text-xs text-[var(--color-muted)]" data-testid="agent-host">
+                    on {agent.host}
+                  </span>
+                ) : null}
                 {agent.catch_all ? (
                   <span className="border border-[var(--color-line)] px-1.5 py-0.5 font-mono text-[11px] text-[var(--color-muted)]">
                     catch-all
@@ -882,6 +1043,15 @@ export function SettingsPage({ me }: SettingsPageProps) {
                 <span className="ml-auto font-mono text-xs text-[var(--color-muted)]">
                   seen {new Date(agent.last_seen_at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
                 </span>
+                <button
+                  type="button"
+                  disabled={removingAgent !== null}
+                  onClick={() => void removeAgent(agent.handle)}
+                  className="text-xs text-[var(--color-danger)] underline disabled:opacity-60"
+                  data-testid="remove-connected-agent"
+                >
+                  {removingAgent === agent.handle ? 'Removing…' : 'Remove'}
+                </button>
               </li>
             ))}
             {connectedAgents?.length === 0 ? (

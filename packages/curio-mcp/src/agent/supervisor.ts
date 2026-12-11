@@ -15,7 +15,8 @@
 
 import { spawn } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
-import { chmod, mkdir, open, readFile, rename, rm, stat, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, open, readdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises';
+import { createRequire } from 'node:module';
 import { hostname } from 'node:os';
 import path from 'node:path';
 import { credentialsDir } from '../credentials.js';
@@ -24,15 +25,22 @@ import {
   DEFAULT_MAX_CONCURRENT_RUNS,
   DEFAULT_MAX_OUTPUT_BYTES,
   DEFAULT_MAX_THREAD_BYTES,
+  DEFAULT_MAX_WARM_WORKERS,
+  DEFAULT_RECONCILE_IDLE_MS,
   DEFAULT_RECONCILE_MS,
   DEFAULT_SESSION_MAX_AGE_MS,
+  DEFAULT_SESSION_MAX_TOKENS,
   DEFAULT_SESSION_MAX_TURNS,
   DEFAULT_TIMEOUT_MS,
+  DEFAULT_WORKER_IDLE_TTL_MS,
+  parseAgentsConfig,
   type AgentEntryConfig,
   type AgentsConfig,
+  type KeepAwakeMode,
 } from './config.js';
 import { clampDetail, formatDuration, formatSafeRunError, STEP_DETAIL_MAX } from './run-events.js';
 import {
+  disposeWarmWorkers,
   getRunnerAdapter,
   RunnerAbortError,
   RunnerExitError,
@@ -41,6 +49,7 @@ import {
   type RunnerProgressEvent,
   type RunnerResult,
   type RunnerSessionState,
+  type RunnerTokenUsage,
 } from './runners.js';
 import {
   boardCardIdOf,
@@ -66,6 +75,10 @@ export interface AgentInboxEvent {
   author_via?: string;
   parent_id?: string | null;
   sent_to_agent?: boolean;
+  /** Lowercased `@handle` mentions in the comment body, letting the daemon skip unrelated artifacts. */
+  mentioned_handles?: string[];
+  /** A human asked to retry the failed/cancelled run on `comment_id`; the comment is re-dispatched. */
+  retry?: boolean;
   ts: number;
 }
 
@@ -164,6 +177,13 @@ function escapeRegex(value: string): string {
   return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
 
+/** A plain object from untrusted JSON, or `null` for anything else. */
+function asRecord(value: unknown): Record<string, unknown> | null {
+  return value !== null && typeof value === 'object' && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : null;
+}
+
 const GENERIC_MENTION = /(^|[\s(])@(agent|pi)(?=$|[^a-zA-Z0-9._@-])/i;
 const ANY_MENTION = /(?:^|[\s(])@([a-zA-Z0-9._-]+(?:@[a-zA-Z0-9._-]+)?)/g;
 const AGENT_PREFIX = /^\[@([a-zA-Z0-9._-]+)\]/;
@@ -177,6 +197,34 @@ const LEASE_LOST_THRESHOLD = 3;
 /** In-flight entries older than this are not re-driven after a restart. */
 const INFLIGHT_RECOVERY_MAX_AGE_MS = 24 * 60 * 60 * 1000;
 const PROGRESS_BACKLOG_MAX = 25;
+/** Artifact summaries are reused for this long, so a burst of events costs one artifact GET. */
+const ARTIFACT_CACHE_TTL_MS = 15_000;
+const ARTIFACT_CACHE_MAX_ENTRIES = 64;
+/** Bursty `working` progress frames are coalesced into at most one frame per comment per window. */
+const WORKING_PROGRESS_WINDOW_MS = 400;
+/** Rotated session files (`*.g<N>.jsonl`, never the active generation) older than this are pruned. */
+const ROTATED_SESSION_MAX_AGE_MS = 30 * 24 * 60 * 60 * 1000;
+/** An `'active'` keep-awake inhibitor stays on this long after the last run finishes. */
+const KEEP_AWAKE_IDLE_GRACE_MS = 5_000;
+/** Batch heartbeat endpoint; older servers answer 400/404 and receive per-agent heartbeats instead. */
+export const AGENT_HEARTBEAT_BATCH_PATH = '/api/v1/agents/heartbeat';
+/** `agentHeartbeatBatchSchema` caps one batch at 64 agents. */
+const AGENT_HEARTBEAT_BATCH_MAX = 64;
+/** Below this, an explicit `reconcileMs` / `poll_ms` is honoured as the healthy-stream interval too (tests, fast polling). */
+const EXPLICIT_RECONCILE_FAST_MS = 60_000;
+
+/** `curio-mcp` version reported in heartbeats (`daemon_version`); `null` when the manifest is unavailable. */
+function readDaemonVersion(): string | null {
+  try {
+    // `src/agent/` (tests, tsx) and `dist/agent/` (published build) both sit two levels below the package root.
+    const manifest = createRequire(import.meta.url)('../../package.json') as { version?: unknown };
+    return typeof manifest.version === 'string' && manifest.version.trim() ? manifest.version.trim().slice(0, 64) : null;
+  } catch {
+    return null;
+  }
+}
+
+const DAEMON_VERSION = readDaemonVersion();
 
 function isPidAlive(pid: number): boolean {
   if (!Number.isInteger(pid) || pid <= 0) return false;
@@ -522,6 +570,10 @@ export interface SessionEntry {
   startedAt: number;
   /** `created_at` of the last triggering comment handled in this session (delta thread context). */
   lastHandledAt: number;
+  /** Artifact version the agent was last told about, so an unchanged artifact is not re-described. */
+  lastVersion?: number | undefined;
+  /** Estimated tokens in the session context after its last turn (drives token-aware rotation). */
+  contextTokens?: number | undefined;
 }
 
 export interface InflightEntry {
@@ -576,6 +628,39 @@ interface RunOutcome {
   endedAt: number;
   durationMs: number;
   stepCount: number;
+  /** Token telemetry reported by the runner for a completed run, when available. */
+  usage?: RunnerTokenUsage | undefined;
+}
+
+/** Cached `GET /api/v1/artifacts/:slug` result: the summary plus the current content it was fetched with. */
+interface CachedArtifact {
+  summary: ArtifactSummary;
+  /** Current version content (`null` when the server omitted it). */
+  content: string | null;
+  fetchedAt: number;
+}
+
+/** A `working` frame waiting for the end of its coalescing window (latest detail wins). */
+interface PendingWorkingFrame {
+  agent: AgentEntryConfig;
+  slug: string;
+  detail: string | null;
+}
+
+interface WorkingProgressState {
+  timer: ReturnType<typeof setTimeout> | null;
+  pending: PendingWorkingFrame | null;
+  lastSentAt: number;
+}
+
+/** One agent's entry in a batch heartbeat response (per-agent status; `status` 409 marks a lease conflict). */
+interface BatchHeartbeatAgentResult {
+  name?: string;
+  handle?: string;
+  status?: number;
+  ok?: boolean;
+  error?: string | { code?: string; message?: string };
+  last_seen_at?: number;
 }
 
 function inflightKey(entry: Pick<InflightEntry, 'kind' | 'agent' | 'id'>): string {
@@ -603,7 +688,8 @@ export interface AgentSupervisorOptions {
 }
 
 export class AgentSupervisor {
-  private readonly config: AgentsConfig;
+  /** Current configuration; replaced atomically by `reloadConfig()`. */
+  private config: AgentsConfig;
   private readonly tokenProvider: TokenProvider;
   private readonly fetchFn: FetchLike;
   private readonly stateDir: string;
@@ -611,7 +697,10 @@ export class AgentSupervisor {
   private readonly stateLockFile: string;
   private readonly hostId: string;
   private readonly lockToken: string = randomUUID();
+  /** Reconcile interval while the SSE stream is down or an event failed (the legacy `poll_ms`). */
   private readonly reconcileMs: number;
+  /** Reconcile interval while the SSE stream is healthy and nothing failed. */
+  private readonly reconcileIdleMs: number;
   private readonly heartbeatMs: number;
   private readonly reconnectBaseMs: number;
   private readonly reconnectMaxMs: number;
@@ -619,10 +708,11 @@ export class AgentSupervisor {
   private activeSseIdleTimeoutMs: number;
   private serverKeepaliveMs: number | null = null;
   private readonly apiTimeoutMs: number;
-  private readonly keepAwakeEnabled: boolean;
+  /** `true`: inhibit sleep for the daemon lifetime; `'active'`: only while runs are in flight; `false`: never. */
+  private readonly keepAwakeMode: KeepAwakeMode;
   private readonly replayExisting: boolean;
-  private readonly maxConcurrentRuns: number;
-  private readonly maxAgentHops: number;
+  private maxConcurrentRuns: number;
+  private maxAgentHops: number;
   private readonly onLog: (entry: SupervisorLogEntry) => void;
 
   private readonly instanceIds = new Map<string, string>();
@@ -632,6 +722,7 @@ export class AgentSupervisor {
   private readonly allActiveRuns = new Set<ActiveRunHandle>();
   private readonly cancelledComments = new Set<string>();
   private readonly progressChains = new Map<string, { chain: Promise<void>; backlog: number }>();
+  private readonly workingFrames = new Map<string, WorkingProgressState>();
   private readonly inspecting = new Map<string, Promise<void>>();
   private readonly pendingInspect = new Map<string, Set<string> | 'all'>();
   private readonly leaseConflicts = new Map<string, number>();
@@ -640,9 +731,25 @@ export class AgentSupervisor {
   private readonly pausedAgents = new Set<string>();
   private readonly outstandingEvents = new Map<string, number>();
   private readonly slotWaiters: Array<() => void> = [];
+  /** Handles registered on the server (lower-cased), unioned with the config's agent names. */
+  private serverKnownHandles = new Set<string>();
   private knownHandles = new Set<string>();
+  /** Short-lived artifact summaries (and the content they were fetched with), keyed by slug. */
+  private readonly artifactCache = new Map<string, CachedArtifact>();
   private settledMax: { ts: number; id: string | null } | null = null;
   private runningSlots = 0;
+  /** True once the SSE stream is connected (`ready` seen) and false again on every disconnect. */
+  private sseHealthy = false;
+  /** Successful SSE connections of this process; the first `ready` of a boot never triggers a reconcile. */
+  private sseConnections = 0;
+  /** An older server without the batch heartbeat endpoint; per-agent heartbeats are used instead. */
+  private heartbeatBatchUnsupported = false;
+  /** An older server whose strict heartbeat schema rejects presence metadata; it is omitted from then on. */
+  private heartbeatMetadataUnsupported = false;
+  private reconcileInFlight: Promise<void> | null = null;
+  private reconcileRerunRequested = false;
+  private keepAwakeUnsupported = false;
+  private keepAwakeIdleTimer: ReturnType<typeof setTimeout> | null = null;
 
   private state: PersistedSupervisorState = this.freshState();
 
@@ -655,8 +762,8 @@ export class AgentSupervisor {
   private stateSaveQueue: Promise<void> = Promise.resolve();
   private sseLoopPromise: Promise<void> | null = null;
   private heartbeatTimer: ReturnType<typeof setInterval> | null = null;
-  private reconcileTimer: ReturnType<typeof setInterval> | null = null;
-  private stopKeepAwake: () => void = () => undefined;
+  private reconcileTimer: ReturnType<typeof setTimeout> | null = null;
+  private stopKeepAwake: (() => void) | null = null;
   private exitResolve: ((code: number) => void) | null = null;
   private readonly exitPromise: Promise<number>;
   private fatalError: Error | null = null;
@@ -672,13 +779,20 @@ export class AgentSupervisor {
     this.stateLockFile = path.join(this.stateDir, 'supervisor.lock');
     this.hostId = (options.hostId ?? hostname()).trim() || 'localhost';
     this.reconcileMs = options.reconcileMs ?? options.config.poll_ms ?? DEFAULT_RECONCILE_MS;
+    const explicitlyFastReconcile =
+      (options.reconcileMs !== undefined || options.config.poll_ms !== undefined) &&
+      this.reconcileMs < EXPLICIT_RECONCILE_FAST_MS;
+    this.reconcileIdleMs = explicitlyFastReconcile
+      ? this.reconcileMs
+      : (options.config.reconcile_idle_ms ?? DEFAULT_RECONCILE_IDLE_MS);
     this.heartbeatMs = options.heartbeatMs ?? 45_000;
     this.reconnectBaseMs = options.reconnectBaseMs ?? 1_000;
     this.reconnectMaxMs = options.reconnectMaxMs ?? 30_000;
     this.explicitSseIdleTimeout = options.sseIdleTimeoutMs !== undefined;
     this.activeSseIdleTimeoutMs = options.sseIdleTimeoutMs ?? SSE_IDLE_TIMEOUT_MS;
     this.apiTimeoutMs = options.apiTimeoutMs ?? API_TIMEOUT_MS;
-    this.keepAwakeEnabled = options.keepAwake ?? options.config.keep_awake ?? true;
+    const keepAwake = options.keepAwake !== undefined ? options.keepAwake : (options.config.keep_awake ?? true);
+    this.keepAwakeMode = keepAwake === 'active' ? 'active' : keepAwake === true;
     this.replayExisting = options.replayExisting ?? process.env.CURIO_DAEMON_REPLAY === '1';
     this.maxConcurrentRuns = options.config.max_concurrent_runs ?? DEFAULT_MAX_CONCURRENT_RUNS;
     this.maxAgentHops = options.config.max_agent_hops ?? DEFAULT_MAX_AGENT_HOPS;
@@ -697,6 +811,70 @@ export class AgentSupervisor {
       this.instanceIds.set(agent.name, randomUUID());
       this.knownHandles.add(agent.name.toLowerCase());
     }
+  }
+
+  /**
+   * Apply a new `agents.json` live: retained agents keep their persisted `instance_id` (so their
+   * lease is never lost), removed agents release their heartbeat, added agents are registered and
+   * heartbeated, and worktrees/working directories are re-resolved. Runs in flight are never killed.
+   */
+  async reloadConfig(nextConfig: AgentsConfig): Promise<void> {
+    const validated = parseAgentsConfig(nextConfig);
+    const previous = this.config;
+    const retained = (agent: AgentEntryConfig): boolean => previous.agents.some((entry) => entry.name === agent.name);
+    const added = validated.agents.filter((agent) => !retained(agent));
+    const removed = previous.agents.filter((agent) => !validated.agents.some((entry) => entry.name === agent.name));
+
+    this.config = validated;
+    this.maxConcurrentRuns = validated.max_concurrent_runs ?? DEFAULT_MAX_CONCURRENT_RUNS;
+    this.maxAgentHops = validated.max_agent_hops ?? DEFAULT_MAX_AGENT_HOPS;
+    for (const agent of added) {
+      const persisted = this.state.instanceIds[agent.name] ?? this.instanceIds.get(agent.name) ?? randomUUID();
+      this.instanceIds.set(agent.name, persisted);
+      this.state.instanceIds[agent.name] = persisted;
+    }
+    // Idle warm workers belong to the previous binary/cwd configuration; in-flight runs keep theirs.
+    disposeWarmWorkers();
+
+    if (!this.started) {
+      this.rebuildKnownHandles();
+      return;
+    }
+
+    await Promise.all(
+      removed.map((agent) => {
+        const instanceId = this.instanceIds.get(agent.name) ?? '';
+        this.instanceIds.delete(agent.name);
+        delete this.state.instanceIds[agent.name];
+        this.leaseConflicts.delete(agent.name);
+        this.pausedAgents.delete(agent.name);
+        this.agentCwd.delete(agent.name);
+        return this.apiJson(
+          `/api/v1/agents/${encodeURIComponent(agent.name)}?instance_id=${encodeURIComponent(instanceId)}`,
+          { method: 'DELETE' },
+          agent.name,
+          { timeoutMs: 5_000 },
+        ).catch(() => undefined);
+      }),
+    );
+    this.rebuildKnownHandles();
+    for (const agent of added) await mkdir(this.sessionsDirFor(agent), { recursive: true });
+    await this.prepareWorktrees();
+    if (this.stopped) return;
+    await this.sendHeartbeats(false);
+    await this.saveState();
+    this.log('info', 'config_reloaded', {
+      agents: validated.agents.map((agent) => agent.name),
+      added: added.map((agent) => agent.name),
+      removed: removed.map((agent) => agent.name),
+    });
+  }
+
+  /** `knownHandles` = every configured agent name plus every handle the server last listed. */
+  private rebuildKnownHandles(): void {
+    const next = new Set<string>(this.config.agents.map((agent) => agent.name.toLowerCase()));
+    for (const handle of this.serverKnownHandles) next.add(handle);
+    this.knownHandles = next;
   }
 
   /** Resolves with an exit code once `stop()` completes (0) or a fatal condition stopped the supervisor (1). */
@@ -836,6 +1014,12 @@ export class AgentSupervisor {
               turns: typeof session.turns === 'number' ? session.turns : 1,
               startedAt: typeof session.startedAt === 'number' ? session.startedAt : Date.now(),
               lastHandledAt: typeof session.lastHandledAt === 'number' ? session.lastHandledAt : 0,
+              ...(typeof session.lastVersion === 'number' && Number.isFinite(session.lastVersion)
+                ? { lastVersion: session.lastVersion }
+                : {}),
+              ...(typeof session.contextTokens === 'number' && Number.isFinite(session.contextTokens)
+                ? { contextTokens: Math.max(0, Math.trunc(session.contextTokens)) }
+                : {}),
             };
           }
           next.agents[name] = { sessions };
@@ -1034,56 +1218,217 @@ export class AgentSupervisor {
   /*  Heartbeats & handle registry                                        */
   /* ------------------------------------------------------------------ */
 
-  private async sendHeartbeats(fatalOnConflict: boolean): Promise<void> {
-    for (const agent of this.config.agents) {
-      if (this.stopped) return;
-      const instanceId = this.instanceIds.get(agent.name) ?? randomUUID();
-      try {
-        await this.apiJson(
-          '/api/v1/agents/heartbeat',
-          {
-            method: 'POST',
-            body: JSON.stringify({
-              name: agent.name,
-              runner: agent.runner,
-              ...(agent.system ? { description: agent.system.slice(0, 160) } : {}),
-              catch_all: agent.catch_all === true,
-              instance_id: instanceId,
-            }),
-          },
-          agent.name,
+  /** Number of runs currently in flight for `agentName` (presence metadata). */
+  private activeRunCount(agentName: string): number {
+    let count = 0;
+    for (const run of this.allActiveRuns) {
+      if (run.agentName === agentName) count += 1;
+    }
+    return count;
+  }
+
+  /**
+   * Heartbeat body for one agent. Older servers validate the heartbeat with a strict schema, so
+   * the optional presence metadata (`model`, `host`, `active_runs`, `daemon_version`) is dropped
+   * for the rest of the process lifetime once a server rejects it with `400`.
+   */
+  private heartbeatPayload(agent: AgentEntryConfig): Record<string, unknown> {
+    const payload: Record<string, unknown> = {
+      name: agent.name,
+      runner: agent.runner,
+      ...(agent.system ? { description: agent.system.slice(0, 160) } : {}),
+      catch_all: agent.catch_all === true,
+      instance_id: this.instanceIds.get(agent.name) ?? randomUUID(),
+    };
+    if (this.heartbeatMetadataUnsupported) return payload;
+    return {
+      ...payload,
+      ...(agent.model ? { model: agent.model.slice(0, 128) } : {}),
+      host: this.hostId.slice(0, 128),
+      active_runs: this.activeRunCount(agent.name),
+      ...(DAEMON_VERSION ? { daemon_version: DAEMON_VERSION } : {}),
+    };
+  }
+
+  /** `known_handles` from a heartbeat response, or `null` when the server did not send one. */
+  private static knownHandlesFrom(response: unknown): string[] | null {
+    const handles = asRecord(response)?.known_handles;
+    if (!Array.isArray(handles)) return null;
+    const next = handles
+      .filter((handle): handle is string => typeof handle === 'string')
+      .map((handle) => handle.trim().toLowerCase())
+      .filter(Boolean);
+    return next.length > 0 ? next : null;
+  }
+
+  /**
+   * Heartbeat every agent in one request (`{ agents: [...] }`). A server without the batch
+   * endpoint answers 400/404 and that `CurioApiError` propagates so the caller falls back to
+   * per-agent heartbeats. Returns the server's `known_handles` when it sent any.
+   */
+  private async sendBatchHeartbeats(
+    agents: AgentEntryConfig[],
+    fatalOnConflict: boolean,
+  ): Promise<string[] | null> {
+    let knownHandles: string[] | null = null;
+    for (let offset = 0; offset < agents.length; offset += AGENT_HEARTBEAT_BATCH_MAX) {
+      const chunk = agents.slice(offset, offset + AGENT_HEARTBEAT_BATCH_MAX);
+      const res = await this.apiJson<{ results?: unknown; agents?: unknown; known_handles?: unknown }>(
+        AGENT_HEARTBEAT_BATCH_PATH,
+        { method: 'POST', body: JSON.stringify({ agents: chunk.map((agent) => this.heartbeatPayload(agent)) }) },
+        undefined,
+        { retries: 0 },
+      );
+      const rawResults = Array.isArray(res?.results) ? res.results : Array.isArray(res?.agents) ? res.agents : [];
+      const results = rawResults as BatchHeartbeatAgentResult[];
+      const handles = AgentSupervisor.knownHandlesFrom(res);
+      if (handles) knownHandles = handles;
+      for (const agent of chunk) {
+        const entry = results.find(
+          (result) =>
+            (typeof result.name === 'string' && result.name.toLowerCase() === agent.name.toLowerCase()) ||
+            (typeof result.handle === 'string' && result.handle.toLowerCase() === agent.name.toLowerCase()),
         );
-        this.leaseConflicts.delete(agent.name);
-        if (this.pausedAgents.delete(agent.name)) {
-          this.log('info', 'handle_lease_recovered', { agent: agent.name });
-        }
-      } catch (error) {
-        const message = error instanceof Error ? error.message : String(error);
-        const conflict = error instanceof CurioApiError && error.status === 409;
-        if (conflict && fatalOnConflict) {
-          const hint = parseLeaseRetryHint(error.bodySnippet);
-          throw new Error(
-            `Agent handle "@${agent.name}" is already online from another running daemon. Stop the existing daemon or use a different name${hint}.`,
-          );
-        }
-        if (conflict) {
-          const count = (this.leaseConflicts.get(agent.name) ?? 0) + 1;
-          this.leaseConflicts.set(agent.name, count);
-          if (count >= LEASE_LOST_THRESHOLD && !this.pausedAgents.has(agent.name)) {
-            this.pausedAgents.add(agent.name);
-            this.log('error', 'handle_lease_lost', {
-              agent: agent.name,
-              consecutive409s: count,
-              message: 'Another daemon holds this handle; this agent stops taking new work.',
-            });
-            if (this.pausedAgents.size >= this.config.agents.length) {
-              this.fail(new Error('Every configured agent handle is held by another daemon.'));
-            }
-          }
+        const conflict = entry && (entry.status === 409 || entry.error === 'handle_in_use' || (typeof entry.error === 'object' && entry.error?.code === 'handle_in_use'));
+        if (entry && !conflict && (entry.status === undefined || (entry.status >= 200 && entry.status < 300)) && entry.ok !== false) {
+          this.noteHeartbeatOk(agent);
           continue;
         }
-        this.log('warn', 'heartbeat_failed', { agent: agent.name, message });
+        if (entry && !conflict) {
+          const detail = typeof entry.error === 'string' ? entry.error : (entry.error?.message ?? entry.status);
+          this.log('warn', 'heartbeat_failed', { agent: agent.name, message: detail !== undefined ? String(detail) : 'heartbeat rejected' });
+          continue;
+        }
+        // No per-agent entry means the server accepted the whole batch.
+        if (entry) this.noteHeartbeatConflict(agent, entry.last_seen_at, fatalOnConflict);
+        else this.noteHeartbeatOk(agent);
       }
+    }
+    return knownHandles;
+  }
+
+  private noteHeartbeatOk(agent: AgentEntryConfig): void {
+    this.leaseConflicts.delete(agent.name);
+    if (this.pausedAgents.delete(agent.name)) {
+      this.log('info', 'handle_lease_recovered', { agent: agent.name });
+    }
+  }
+
+  /** Apply the `409 handle_in_use` policy: fatal on startup, pause the agent after repeated conflicts. */
+  private noteHeartbeatConflict(agent: AgentEntryConfig, lastSeenAt: number | undefined, fatalOnConflict: boolean): void {
+    const error = new CurioApiError(409, 'POST', '/api/v1/agents/heartbeat', JSON.stringify({ ...(lastSeenAt !== undefined ? { last_seen_at: lastSeenAt } : {}) }));
+    this.applyHeartbeatFailure(agent, error, fatalOnConflict);
+  }
+
+  private applyHeartbeatFailure(agent: AgentEntryConfig, error: CurioApiError, fatalOnConflict: boolean): void {
+    const message = error instanceof Error ? error.message : String(error);
+    if (error.status === 409) {
+      if (fatalOnConflict) {
+        const hint = parseLeaseRetryHint(error.bodySnippet);
+        throw new Error(
+          `Agent handle "@${agent.name}" is already online from another running daemon. Stop the existing daemon or use a different name${hint}.`,
+        );
+      }
+      const count = (this.leaseConflicts.get(agent.name) ?? 0) + 1;
+      this.leaseConflicts.set(agent.name, count);
+      if (count >= LEASE_LOST_THRESHOLD && !this.pausedAgents.has(agent.name)) {
+        this.pausedAgents.add(agent.name);
+        this.log('error', 'handle_lease_lost', {
+          agent: agent.name,
+          consecutive409s: count,
+          message: 'Another daemon holds this handle; this agent stops taking new work.',
+        });
+        if (this.pausedAgents.size >= this.config.agents.length) {
+          this.fail(new Error('Every configured agent handle is held by another daemon.'));
+        }
+      }
+      return;
+    }
+    this.log('warn', 'heartbeat_failed', { agent: agent.name, message });
+  }
+
+  private async sendSingleHeartbeat(agent: AgentEntryConfig): Promise<string[] | null> {
+    try {
+      const res = await this.apiJson<{ known_handles?: unknown }>(
+        '/api/v1/agents/heartbeat',
+        { method: 'POST', body: JSON.stringify(this.heartbeatPayload(agent)) },
+        agent.name,
+      );
+      return AgentSupervisor.knownHandlesFrom(res);
+    } catch (error) {
+      if (
+        error instanceof CurioApiError &&
+        error.status === 400 &&
+        !this.heartbeatMetadataUnsupported
+      ) {
+        // Older server with a strict heartbeat schema: retry once without the optional metadata.
+        this.heartbeatMetadataUnsupported = true;
+        this.log('warn', 'heartbeat_metadata_rejected', { agent: agent.name });
+        const res = await this.apiJson<{ known_handles?: unknown }>(
+          '/api/v1/agents/heartbeat',
+          { method: 'POST', body: JSON.stringify(this.heartbeatPayload(agent)) },
+          agent.name,
+        );
+        return AgentSupervisor.knownHandlesFrom(res);
+      }
+      throw error;
+    }
+  }
+
+  /**
+   * Heartbeat every configured agent (batched when the server supports it and several are
+   * configured), then refresh `knownHandles` from the response when the server supplies it.
+   */
+  private async sendHeartbeats(fatalOnConflict: boolean): Promise<void> {
+    const agents = this.config.agents;
+    let knownHandles: string[] | null = null;
+    if (agents.length > 1 && !this.heartbeatBatchUnsupported) {
+      try {
+        const batchHandles = await this.sendBatchHeartbeats(agents, fatalOnConflict);
+        if (batchHandles) knownHandles = batchHandles;
+        await this.applyKnownHandles(knownHandles);
+        return;
+      } catch (error) {
+        if (error instanceof CurioApiError && (error.status === 400 || error.status === 404)) {
+          // Older server: remember and fall through to per-agent heartbeats.
+          this.heartbeatBatchUnsupported = true;
+          this.log('info', 'heartbeat_batch_unsupported', { status: error.status });
+        } else if (error instanceof CurioApiError) {
+          this.log('warn', 'heartbeat_batch_failed', {
+            message: error.message,
+          });
+          await this.applyKnownHandles(null);
+          return;
+        } else {
+          // A fatal `409` on startup is thrown as a plain Error by the conflict policy.
+          throw error;
+        }
+      }
+    }
+    for (const agent of agents) {
+      if (this.stopped) return;
+      try {
+        const handles = await this.sendSingleHeartbeat(agent);
+        if (handles) knownHandles = handles;
+        this.noteHeartbeatOk(agent);
+      } catch (error) {
+        if (error instanceof CurioApiError) {
+          this.applyHeartbeatFailure(agent, error, fatalOnConflict);
+        } else {
+          this.log('warn', 'heartbeat_failed', { agent: agent.name, message: error instanceof Error ? error.message : String(error) });
+        }
+      }
+    }
+    if (this.stopped) return;
+    await this.applyKnownHandles(knownHandles);
+  }
+
+  /** Adopt server-supplied `known_handles` directly, or fall back to `GET /api/v1/agents`. */
+  private async applyKnownHandles(knownHandles: string[] | null): Promise<void> {
+    if (knownHandles) {
+      this.serverKnownHandles = new Set(knownHandles);
+      this.rebuildKnownHandles();
+      return;
     }
     await this.refreshKnownHandles();
   }
@@ -1091,11 +1436,12 @@ export class AgentSupervisor {
   private async refreshKnownHandles(): Promise<void> {
     try {
       const res = await this.apiJson<{ agents?: { handle?: string }[] }>('/api/v1/agents');
-      const next = new Set<string>(this.config.agents.map((agent) => agent.name.toLowerCase()));
-      for (const entry of res?.agents ?? []) {
-        if (typeof entry.handle === 'string' && entry.handle.trim()) next.add(entry.handle.trim().toLowerCase());
-      }
-      this.knownHandles = next;
+      this.serverKnownHandles = new Set(
+        (res?.agents ?? [])
+          .map((entry) => (typeof entry.handle === 'string' ? entry.handle.trim().toLowerCase() : ''))
+          .filter(Boolean),
+      );
+      this.rebuildKnownHandles();
     } catch {
       // Keep the previous snapshot; config names are always included.
     }
@@ -1123,8 +1469,12 @@ export class AgentSupervisor {
     void this.stop();
   }
 
+  /**
+   * Spawn the platform sleep inhibitor. With `keep_awake: "active"` this is called only while
+   * runs are in flight (see `syncActiveKeepAwake`); the returned function releases it.
+   */
   private startKeepAwake(): () => void {
-    if (!this.keepAwakeEnabled) return () => undefined;
+    if (this.keepAwakeMode === false) return () => undefined;
     const platform = process.platform;
     let cmd: string | null = null;
     let args: string[] = [];
@@ -1144,7 +1494,10 @@ export class AgentSupervisor {
       ];
       pipeStdin = true;
     } else {
-      this.log('warn', 'keep_awake_unsupported_platform', { platform });
+      if (!this.keepAwakeUnsupported) {
+        this.keepAwakeUnsupported = true;
+        this.log('warn', 'keep_awake_unsupported_platform', { platform });
+      }
       return () => undefined;
     }
 
@@ -1157,7 +1510,7 @@ export class AgentSupervisor {
         this.log('warn', 'keep_awake_unavailable', { cmd, message: error.message });
         child = null;
       });
-      this.log('info', 'keep_awake_enabled', { platform, cmd });
+      this.log('info', 'keep_awake_enabled', { platform, cmd, mode: this.keepAwakeMode });
     } catch (error) {
       this.log('warn', 'keep_awake_failed', {
         cmd,
@@ -1166,7 +1519,11 @@ export class AgentSupervisor {
       return () => undefined;
     }
 
+    let stopped = false;
     const stop = (): void => {
+      if (stopped) return;
+      stopped = true;
+      process.removeListener('exit', stop);
       if (child && !child.killed) {
         try {
           child.stdin?.end();
@@ -1174,11 +1531,43 @@ export class AgentSupervisor {
         } catch {
           // Already exited.
         }
-        child = null;
+        this.log('info', 'keep_awake_stopped', { cmd, mode: this.keepAwakeMode });
       }
+      child = null;
     };
     process.once('exit', stop);
     return stop;
+  }
+
+  /**
+   * Keep the `'active'` sleep inhibitor on only while at least one run is in flight: start it
+   * when the first run begins and release it `KEEP_AWAKE_IDLE_GRACE_MS` after the last one ends.
+   */
+  private syncActiveKeepAwake(): void {
+    if (this.keepAwakeMode !== 'active' || this.stopped) return;
+    if (this.allActiveRuns.size > 0) {
+      if (this.keepAwakeIdleTimer !== null) {
+        clearTimeout(this.keepAwakeIdleTimer);
+        this.keepAwakeIdleTimer = null;
+      }
+      if (this.stopKeepAwake === null) this.stopKeepAwake = this.startKeepAwake();
+      return;
+    }
+    if (this.stopKeepAwake === null || this.keepAwakeIdleTimer !== null) return;
+    this.keepAwakeIdleTimer = setTimeout(() => {
+      this.keepAwakeIdleTimer = null;
+      if (this.allActiveRuns.size === 0) this.releaseKeepAwake();
+    }, KEEP_AWAKE_IDLE_GRACE_MS);
+    this.keepAwakeIdleTimer.unref?.();
+  }
+
+  /** Release a held sleep inhibitor (no-op when none is held), e.g. after the last run of `'active'` mode. */
+  private releaseKeepAwake(): void {
+    const stop = this.stopKeepAwake;
+    if (stop === null) return;
+    this.stopKeepAwake = null;
+    stop();
+    this.log('info', 'keep_awake_released', { mode: this.keepAwakeMode });
   }
 
   /* ------------------------------------------------------------------ */
@@ -1213,6 +1602,16 @@ export class AgentSupervisor {
         await mkdir(this.sessionsDirFor(agent), { recursive: true });
       }
       await this.loadState();
+      // Rotated session files older than 30 days are removed in the background; never the active generation.
+      void this.pruneRotatedSessionFiles()
+        .then((pruned) => {
+          if (pruned > 0) this.log('info', 'rotated_sessions_pruned', { files: pruned });
+        })
+        .catch((error: unknown) => {
+          this.log('warn', 'rotated_sessions_prune_failed', {
+            message: error instanceof Error ? error.message : String(error),
+          });
+        });
       await this.prepareWorktrees();
       await this.sendHeartbeats(true);
 
@@ -1231,7 +1630,8 @@ export class AgentSupervisor {
       throw error;
     }
 
-    this.stopKeepAwake = this.startKeepAwake();
+    // `'active'` keeps the sleep inhibitor off until the first run starts (see `syncActiveKeepAwake`).
+    if (this.keepAwakeMode === true) this.stopKeepAwake = this.startKeepAwake();
 
     // Ref'd on purpose: this interval anchors the Node event loop while the supervisor is active
     // so an abrupt SSE socket teardown can never drain the loop to zero handles and exit silently;
@@ -1240,14 +1640,7 @@ export class AgentSupervisor {
       void this.sendHeartbeats(false);
     }, this.heartbeatMs);
 
-    this.reconcileTimer = setInterval(() => {
-      void this.reconcileOnce().catch((error: unknown) => {
-        this.log('error', 'reconcile_failed', {
-          message: error instanceof Error ? error.message : String(error),
-        });
-      });
-    }, this.reconcileMs);
-    this.reconcileTimer.unref?.();
+    this.scheduleReconcile();
 
     let resolveInitialReady!: () => void;
     const initialReady = new Promise<void>((resolve) => {
@@ -1303,14 +1696,21 @@ export class AgentSupervisor {
       this.heartbeatTimer = null;
     }
     if (this.reconcileTimer !== null) {
-      clearInterval(this.reconcileTimer);
+      clearTimeout(this.reconcileTimer);
       this.reconcileTimer = null;
     }
     this.sseAbort?.abort();
     this.sseAbort = null;
     this.backoffAbort?.();
     this.backoffAbort = null;
-    this.stopKeepAwake();
+    if (this.keepAwakeIdleTimer !== null) {
+      clearTimeout(this.keepAwakeIdleTimer);
+      this.keepAwakeIdleTimer = null;
+    }
+    this.releaseKeepAwake();
+    for (const commentId of [...this.workingFrames.keys()]) this.clearWorkingFrame(commentId);
+    // Idle warm runner processes are never kept across a shutdown; in-flight runs keep theirs.
+    disposeWarmWorkers();
 
     for (const run of [...this.allActiveRuns]) {
       run.controller.abort('supervisor_stopping');
@@ -1395,6 +1795,7 @@ export class AgentSupervisor {
     this.outstandingEvents.delete(key);
     if (!ok) {
       this.state.retryFloor = this.state.retryFloor === null ? ts : Math.min(this.state.retryFloor, ts);
+      this.scheduleReconcile();
     }
     if (!this.settledMax || ts >= this.settledMax.ts) {
       this.settledMax = { ts, id: eventId };
@@ -1480,6 +1881,7 @@ export class AgentSupervisor {
         }
 
         connectedAt = Date.now();
+        this.sseConnections += 1;
         touch();
         reader = response.body.getReader();
         const decoder = new TextDecoder();
@@ -1518,17 +1920,20 @@ export class AgentSupervisor {
               signalledReady = true;
               onReady();
             }
+            if (!this.sseHealthy || this.sseConnections > 1) {
+              // A reconnect after a drop replays the inbox at once; the first boot only arms the timer.
+              const isReconnect = this.sseConnections > 1;
+              this.sseHealthy = true;
+              this.scheduleReconcile();
+              if (isReconnect && this.started) this.kickReconcile('reconnect');
+            }
             return;
           }
           if (currentEvent === 'resync') {
             sawPostReadyTraffic = true;
             attempt = 0;
             this.log('warn', 'sse_resync', { bytes: payload.length });
-            void this.reconcileOnce().catch((error: unknown) => {
-              this.log('error', 'reconcile_failed', {
-                message: error instanceof Error ? error.message : String(error),
-              });
-            });
+            this.kickReconcile('resync');
             return;
           }
           if (currentEvent === 'server_shutdown') {
@@ -1601,6 +2006,11 @@ export class AgentSupervisor {
           reader = null;
         }
         if (this.sseAbort === controller) this.sseAbort = null;
+        if (this.sseHealthy && !this.stopped) {
+          // While the stream is down, reconcile at the faster `poll_ms` cadence.
+          this.sseHealthy = false;
+          this.scheduleReconcile();
+        }
       }
 
       if (this.stopped) break;
@@ -1642,9 +2052,24 @@ export class AgentSupervisor {
 
     if (event.kind === 'comment_created') {
       if (!event.comment_id) return;
+      if (event.retry === true) {
+        // A human asked to retry: forget the earlier outcome so the comment is dispatched afresh.
+        const running = [...this.state.inflight.values()].some(
+          (entry) => entry.kind === 'comment' && entry.id === event.comment_id,
+        );
+        if (running || this.activeRunsByComment.has(event.comment_id)) return;
+        this.state.seenComments.delete(event.comment_id);
+        this.cancelledComments.delete(event.comment_id);
+      }
       // Agent-authored comments are hand-offs only when the server flagged an explicit mention.
       if (event.author_via === 'agent' && (event.sent_to_agent !== true || this.maxAgentHops === 0)) return;
       if (this.state.seenComments.has(event.comment_id)) return;
+      if (this.inboxOnlyAddressesOtherAgents(event)) {
+        // Every mention is another registered agent's handle and this is not a reply: no agent
+        // configured here answers it, so the artifact and comment fetches are skipped.
+        this.state.seenComments.add(event.comment_id);
+        return;
+      }
       // Cheap pre-filter: nobody configured here answers this author, so skip the fetches.
       if (typeof event.author_email === 'string' && !this.anyAgentAllows(event.author_email)) {
         this.state.seenComments.add(event.comment_id);
@@ -1663,11 +2088,42 @@ export class AgentSupervisor {
     }
   }
 
+  /**
+   * True when `event` is a top-level human comment whose mentions name only registered agent
+   * handles other than the ones configured here. Generic `@agent`/`@pi`, mentions of humans or of
+   * handles the server does not know, retries, and replies (their parent may be a local agent's
+   * comment) are never filtered: they can still reach a catch-all or thread-follow-up agent.
+   */
+  private inboxOnlyAddressesOtherAgents(event: AgentInboxEvent): boolean {
+    if (event.retry === true || event.author_via === 'agent' || event.parent_id) return false;
+    const mentioned = event.mentioned_handles;
+    if (!Array.isArray(mentioned) || mentioned.length === 0) return false;
+    const local = new Set(this.config.agents.map((agent) => agent.name.toLowerCase()));
+    const generic = mentioned.some((handle) => handle === 'agent' || handle === 'pi');
+    if (generic) return false;
+    return mentioned.every(
+      (handle) =>
+        typeof handle === 'string' &&
+        !local.has(handle) &&
+        this.knownHandles.has(handle) &&
+        !this.config.agents.some((agent) => agent.catch_all === true && event.sent_to_agent === true),
+    );
+  }
+
   /* ------------------------------------------------------------------ */
   /*  Artifact inspection (coalesced per slug)                           */
   /* ------------------------------------------------------------------ */
 
+  /**
+   * Artifact summary, reused for `ARTIFACT_CACHE_TTL_MS` so a burst of events for one artifact costs
+   * a single `GET /api/v1/artifacts/:slug`. The response content is kept alongside the summary it
+   * was fetched with (it already travels in the same response) so a Task Board card summary can be
+   * derived without another request. The cache is dropped after every run on the artifact (the run
+   * may have edited it) and replaced whenever a later fetch reports a newer version.
+   */
   private async fetchArtifactSummary(slug: string): Promise<ArtifactSummary | null> {
+    const cached = this.artifactCache.get(slug);
+    if (cached && Date.now() - cached.fetchedAt < ARTIFACT_CACHE_TTL_MS) return cached.summary;
     try {
       const data = await this.apiJson<{
         artifact?: ArtifactSummary;
@@ -1677,10 +2133,11 @@ export class AgentSupervisor {
         type?: string;
         current_version?: number;
         public?: boolean;
+        version?: { content?: unknown } | null;
       }>(`/api/v1/artifacts/${encodeURIComponent(slug)}`);
       const raw = data?.artifact ?? data;
       if (!raw || typeof raw.slug !== 'string' || typeof raw.title !== 'string') return null;
-      return {
+      const summary: ArtifactSummary = {
         id: String(raw.id ?? ''),
         slug: raw.slug,
         title: raw.title,
@@ -1688,9 +2145,30 @@ export class AgentSupervisor {
         current_version: Number(raw.current_version ?? 1),
         public: Boolean(raw.public),
       };
+      const content = typeof data?.version?.content === 'string' ? data.version.content : null;
+      // Re-insert so the eviction order below stays oldest-fetched first.
+      this.artifactCache.delete(slug);
+      this.artifactCache.set(slug, { summary, content, fetchedAt: Date.now() });
+      while (this.artifactCache.size > ARTIFACT_CACHE_MAX_ENTRIES) {
+        const oldest = this.artifactCache.keys().next().value;
+        if (oldest === undefined) break;
+        this.artifactCache.delete(oldest);
+      }
+      return summary;
     } catch {
       return null;
     }
+  }
+
+  /** Drop the cached summary of `slug` (its content just changed or may have changed). */
+  private invalidateArtifactCache(slug: string): void {
+    this.artifactCache.delete(slug);
+  }
+
+  /** Content fetched with `artifact`'s summary, when the artifact type carries structured content. */
+  private cachedArtifactContent(artifact: ArtifactSummary): string | null {
+    const cached = this.artifactCache.get(artifact.slug);
+    return cached && cached.summary === artifact ? cached.content : null;
   }
 
   private async fetchComments(slug: string, clientName?: string): Promise<CommentRecord[]> {
@@ -1751,6 +2229,98 @@ export class AgentSupervisor {
     if (!artifact || artifact.public) return;
     const requests = editsRes?.requests ?? [];
     await this.processArtifactPendingEdits(artifact, requests, catchAll, focusRequestId);
+  }
+
+  /**
+   * Periodic reconciliation, re-armed after every sweep: every `reconcileIdleMs` (5 minutes) while
+   * the SSE stream is healthy and nothing failed, otherwise every `reconcileMs` (`poll_ms`).
+   */
+  private scheduleReconcile(): void {
+    if (this.reconcileTimer !== null) {
+      clearTimeout(this.reconcileTimer);
+      this.reconcileTimer = null;
+    }
+    if (this.stopped) return;
+    const idle = this.sseHealthy && this.state.retryFloor === null;
+    this.reconcileTimer = setTimeout(() => {
+      this.reconcileTimer = null;
+      void this.runReconcile()
+        .catch((error: unknown) => {
+          this.log('error', 'reconcile_failed', {
+            trigger: 'interval',
+            message: error instanceof Error ? error.message : String(error),
+          });
+        })
+        .finally(() => this.scheduleReconcile());
+    }, idle ? this.reconcileIdleMs : this.reconcileMs);
+    this.reconcileTimer.unref?.();
+  }
+
+  /** Run a sweep in the background; a failed sweep is logged (never an unhandled rejection). */
+  private kickReconcile(trigger: 'reconnect' | 'resync'): void {
+    void this.runReconcile().catch((error: unknown) => {
+      this.log('error', 'reconcile_failed', {
+        trigger,
+        message: error instanceof Error ? error.message : String(error),
+      });
+    });
+  }
+
+  /**
+   * `reconcileOnce()` for timers and reconnects: at most one sweep runs at a time, and a request
+   * arriving meanwhile runs one more sweep afterwards instead of piling up concurrent sweeps.
+   */
+  private runReconcile(): Promise<void> {
+    if (this.stopped) return Promise.resolve();
+    if (this.reconcileInFlight) {
+      this.reconcileRerunRequested = true;
+      return this.reconcileInFlight;
+    }
+    this.reconcileInFlight = (async () => {
+      for (;;) {
+        await this.reconcileOnce();
+        if (!this.reconcileRerunRequested || this.stopped) break;
+        this.reconcileRerunRequested = false;
+      }
+    })().finally(() => {
+      this.reconcileInFlight = null;
+    });
+    return this.reconcileInFlight;
+  }
+
+  /** Drop rotated pi session files (`*.g<N>.jsonl`) older than 30 days; active generations are never touched. */
+  async pruneRotatedSessionFiles(now = Date.now()): Promise<number> {
+    const active = new Set<string>();
+    for (const [agentName, agentState] of Object.entries(this.state.agents)) {
+      const agent = this.config.agents.find((entry) => entry.name === agentName);
+      if (!agent || agent.runner !== 'pi') continue;
+      for (const [workKey, session] of Object.entries(agentState.sessions)) {
+        active.add(this.piSessionFileFor(agent, workKey, session.generation));
+        if (session.id.endsWith('.jsonl')) active.add(path.resolve(session.id));
+      }
+    }
+    let pruned = 0;
+    for (const agent of this.config.agents) {
+      if (agent.runner !== 'pi') continue;
+      const dir = this.sessionsDirFor(agent);
+      let names: string[];
+      try {
+        names = await readdir(dir);
+      } catch {
+        continue;
+      }
+      for (const name of names) {
+        const match = /^(.*)\.g([1-9]\d*)\.jsonl$/.exec(name);
+        if (!match) continue;
+        const file = path.join(dir, name);
+        if (active.has(file)) continue;
+        const info = await stat(file).catch(() => null);
+        if (!info || now - info.mtimeMs < ROTATED_SESSION_MAX_AGE_MS) continue;
+        await rm(file, { force: true }).catch(() => undefined);
+        pruned += 1;
+      }
+    }
+    return pruned;
   }
 
   /**
@@ -1820,6 +2390,7 @@ export class AgentSupervisor {
     comments: CommentRecord[],
     focus?: Set<string>,
   ): Promise<void> {
+    const artifactContent = this.cachedArtifactContent(artifact);
     const commentsById = new Map(comments.map((comment) => [comment.id, comment]));
     let dirty = false;
 
@@ -1854,7 +2425,7 @@ export class AgentSupervisor {
       }
 
       for (const agent of matchedAgents) {
-        this.scheduleComment(agent, artifact, comment, comments);
+        this.scheduleComment(agent, artifact, comment, comments, artifactContent);
       }
     }
 
@@ -1866,6 +2437,7 @@ export class AgentSupervisor {
     artifact: ArtifactSummary,
     comment: CommentRecord,
     comments: CommentRecord[],
+    artifactContent: string | null = null,
   ): void {
     void this.enqueueForArtifact(workKeyFor(artifact.slug, comment), async () => {
       if (this.stopped || this.cancelledComments.has(comment.id)) {
@@ -1876,7 +2448,7 @@ export class AgentSupervisor {
         });
         return;
       }
-      await this.handleComment(agent, artifact, comment, comments).catch((error: unknown) => {
+      await this.handleComment(agent, artifact, comment, comments, artifactContent).catch((error: unknown) => {
         this.log('error', 'comment_handler_failed', {
           agent: agent.name,
           slug: artifact.slug,
@@ -2051,9 +2623,9 @@ export class AgentSupervisor {
   }
 
   /**
-   * Queue one progress frame for a comment. Frames are serialized per comment, at most
-   * `PROGRESS_BACKLOG_MAX` non-terminal frames wait at once (older steps are superseded anyway),
-   * and a slow server never blocks the runner.
+   * Queue one progress frame for a comment. `thinking` and terminal phases (`done`,
+   * `cancelled`, `error`) are queued immediately; bursty `working` frames are coalesced per
+   * comment to at most one frame per `WORKING_PROGRESS_WINDOW_MS`, the latest tool detail winning.
    */
   private publishProgress(
     agent: AgentEntryConfig,
@@ -2061,6 +2633,66 @@ export class AgentSupervisor {
     commentId: string,
     phase: RunnerProgressEvent['phase'],
     detail?: string | null,
+  ): void {
+    if (phase === 'working') {
+      this.enqueueWorkingFrame(agent, slug, commentId, detail ?? null);
+      return;
+    }
+    // A later `thinking` or terminal phase supersedes a `working` frame still waiting in its window.
+    this.clearWorkingFrame(commentId);
+    this.sendProgress(agent, slug, commentId, phase, detail ?? null);
+  }
+
+  /**
+   * Coalesce `working` updates for one comment. The first frame of a window is sent at once;
+   * frames arriving inside the window replace each other and the latest is flushed when the
+   * window closes, so a burst of tool calls costs at most two requests instead of N.
+   */
+  private enqueueWorkingFrame(agent: AgentEntryConfig, slug: string, commentId: string, detail: string | null): void {
+    let state = this.workingFrames.get(commentId);
+    if (!state) {
+      state = { timer: null, pending: null, lastSentAt: 0 };
+      this.workingFrames.set(commentId, state);
+    }
+    const elapsed = Date.now() - state.lastSentAt;
+    if (state.timer === null && elapsed >= WORKING_PROGRESS_WINDOW_MS) {
+      state.lastSentAt = Date.now();
+      this.sendProgress(agent, slug, commentId, 'working', detail);
+      return;
+    }
+    state.pending = { agent, slug, detail };
+    if (state.timer === null) {
+      state.timer = setTimeout(() => {
+        state!.timer = null;
+        const frame = state!.pending;
+        state!.pending = null;
+        if (!frame || this.stopped) return;
+        state!.lastSentAt = Date.now();
+        this.sendProgress(frame.agent, frame.slug, commentId, 'working', frame.detail);
+      }, Math.max(0, WORKING_PROGRESS_WINDOW_MS - elapsed));
+      state.timer.unref?.();
+    }
+  }
+
+  /** Forget a comment's pending `working` frame and its flush timer (the run ended or moved on). */
+  private clearWorkingFrame(commentId: string): void {
+    const state = this.workingFrames.get(commentId);
+    if (!state) return;
+    if (state.timer !== null) clearTimeout(state.timer);
+    this.workingFrames.delete(commentId);
+  }
+
+  /**
+   * Queue one progress frame for a comment. Frames are serialized per comment, at most
+   * `PROGRESS_BACKLOG_MAX` non-terminal frames wait at once (older steps are superseded anyway),
+   * and a slow server never blocks the runner.
+   */
+  private sendProgress(
+    agent: AgentEntryConfig,
+    slug: string,
+    commentId: string,
+    phase: RunnerProgressEvent['phase'],
+    detail: string | null,
   ): void {
     const terminal = phase === 'done' || phase === 'cancelled' || phase === 'error';
     const entry = this.progressChains.get(commentId) ?? { chain: Promise.resolve(), backlog: 0 };
@@ -2095,6 +2727,8 @@ export class AgentSupervisor {
   }
 
   private async drainProgress(commentId: string): Promise<void> {
+    // Whatever `working` detail was still coalescing is superseded by the terminal frame that follows.
+    this.clearWorkingFrame(commentId);
     const entry = this.progressChains.get(commentId);
     if (!entry) return;
     await entry.chain.catch(() => undefined);
@@ -2118,6 +2752,7 @@ export class AgentSupervisor {
           duration_ms: run.durationMs,
           step_count: run.stepCount,
           ...(run.status === 'error' && run.error ? { error: run.error } : {}),
+          ...(run.usage ? this.runUsageFields(run.usage) : {}),
         }),
       },
       agent.name,
@@ -2132,26 +2767,58 @@ export class AgentSupervisor {
     });
   }
 
+  /** `agentRunSchema` token telemetry: non-negative integers (max 100M) and a model id of at most 128 chars. */
+  private runUsageFields(usage: RunnerTokenUsage): Record<string, number | string> {
+    const clamp = (value: number | undefined): number | undefined =>
+      value === undefined ? undefined : Math.min(100_000_000, Math.max(0, Math.trunc(value)));
+    const inputTokens = clamp(usage.inputTokens);
+    const outputTokens = clamp(usage.outputTokens);
+    const cacheReadTokens = clamp(usage.cacheReadTokens);
+    return {
+      ...(usage.model ? { model: usage.model.slice(0, 128) } : {}),
+      ...(inputTokens !== undefined ? { input_tokens: inputTokens } : {}),
+      ...(outputTokens !== undefined ? { output_tokens: outputTokens } : {}),
+      ...(cacheReadTokens !== undefined ? { cache_read_tokens: cacheReadTokens } : {}),
+    };
+  }
+
   /* ------------------------------------------------------------------ */
   /*  Sessions & runner invocation                                        */
   /* ------------------------------------------------------------------ */
 
-  /** Current session for `agent`+`workKey` (artifact or board card), rotated when too old or too many turns. */
+  /** Session file `pi --session` uses for `workKey` at `generation` (rotations add `.g<N>`). */
+  private piSessionFileFor(agent: AgentEntryConfig, workKey: string, generation: number): string {
+    const generationSuffix = generation > 0 ? `.g${generation}` : '';
+    // `slug#card:<id>` -> `<slug>--card-<id>` so each card has its own pi session file.
+    const fileStem = workKey.replace('#card:', '--card-');
+    return path.join(this.sessionsDirFor(agent), `${fileStem}${generationSuffix}.jsonl`);
+  }
+
+  /**
+   * Current session for `agent`+`workKey` (artifact or board card), rotated when it has too many
+   * turns, is too old, or its context has grown to `session_max_tokens`.
+   */
   private prepareSession(agent: AgentEntryConfig, workKey: string, now: number): { entry: SessionEntry; resumed: boolean } {
     const sessions = this.agentState(agent).sessions;
     const maxTurns = agent.session_max_turns ?? DEFAULT_SESSION_MAX_TURNS;
     const maxAge = agent.session_max_age_ms ?? DEFAULT_SESSION_MAX_AGE_MS;
+    const maxTokens = agent.session_max_tokens ?? DEFAULT_SESSION_MAX_TOKENS;
     let entry = sessions[workKey];
-    if (entry && entry.id && (entry.turns >= maxTurns || now - entry.startedAt >= maxAge)) {
-      this.log('info', 'session_rotated', {
-        agent: agent.name,
-        workKey,
-        turns: entry.turns,
-        ageMs: now - entry.startedAt,
-        generation: entry.generation + 1,
-      });
-      entry = { id: '', generation: entry.generation + 1, turns: 0, startedAt: now, lastHandledAt: 0 };
-      sessions[workKey] = entry;
+    if (entry && entry.id) {
+      const contextTokens = entry.contextTokens ?? 0;
+      if (entry.turns >= maxTurns || now - entry.startedAt >= maxAge || contextTokens >= maxTokens) {
+        this.log('info', 'session_rotated', {
+          agent: agent.name,
+          workKey,
+          turns: entry.turns,
+          ageMs: now - entry.startedAt,
+          contextTokens,
+          maxTokens,
+          generation: entry.generation + 1,
+        });
+        entry = { id: '', generation: entry.generation + 1, turns: 0, startedAt: now, lastHandledAt: 0 };
+        sessions[workKey] = entry;
+      }
     }
     if (!entry) {
       entry = { id: '', generation: 0, turns: 0, startedAt: now, lastHandledAt: 0 };
@@ -2160,6 +2827,21 @@ export class AgentSupervisor {
     // ACP sessions live only as long as the process; every turn starts fresh.
     const resumed = Boolean(entry.id) && agent.runner !== 'acp';
     return { entry, resumed };
+  }
+
+  /**
+   * Estimated context size of a session after a turn: the runner's reported usage when it has any
+   * (the prompt it processed plus what it generated), otherwise the previous estimate grown by a
+   * rough token count of this turn's prompt and reply.
+   */
+  private estimateContextTokens(session: SessionEntry, result: RunnerResult, prompt: string): number {
+    const usage = result.usage;
+    const fromUsage = usage
+      ? Math.max(usage.inputTokens ?? 0, usage.cacheReadTokens ?? 0) + (usage.outputTokens ?? 0)
+      : 0;
+    const turnEstimate =
+      Math.ceil(Buffer.byteLength(prompt, 'utf8') / 4) + Math.ceil(Buffer.byteLength(result.replyText, 'utf8') / 4);
+    return Math.max(Math.trunc(fromUsage), (session.contextTokens ?? 0) + turnEstimate);
   }
 
   private async runAgentPrompt(
@@ -2185,10 +2867,7 @@ export class AgentSupervisor {
     const controller = new AbortController();
     const handle: ActiveRunHandle = { agentName: agent.name, slug, controller };
 
-    const generationSuffix = session.generation > 0 ? `.g${session.generation}` : '';
-    // `slug#card:<id>` -> `<slug>--card-<id>` so each card has its own pi session file.
-    const fileStem = workKey.replace('#card:', '--card-');
-    const sessionFile = path.join(this.sessionsDirFor(agent), `${fileStem}${generationSuffix}.jsonl`);
+    const sessionFile = this.piSessionFileFor(agent, workKey, session.generation);
     const sessionSeed = session.generation > 0 ? `g${session.generation}` : undefined;
     const runnerState: RunnerSessionState = {
       sessions: session.id ? { [workKey]: session.id } : {},
@@ -2196,6 +2875,7 @@ export class AgentSupervisor {
     };
 
     this.allActiveRuns.add(handle);
+    this.syncActiveKeepAwake();
     if (commentId) {
       let bucket = this.activeRunsByComment.get(commentId);
       if (!bucket) {
@@ -2230,6 +2910,8 @@ export class AgentSupervisor {
         maxOutputBytes,
         signal: controller.signal,
         onProgress,
+        maxWarmWorkers: agent.max_warm_workers ?? DEFAULT_MAX_WARM_WORKERS,
+        workerIdleTtlMs: agent.worker_idle_ttl_ms ?? DEFAULT_WORKER_IDLE_TTL_MS,
       });
       const recordedId = runnerState.sessions?.[workKey] ?? result.sessionId;
       if (recordedId && agent.runner !== 'acp') session.id = recordedId;
@@ -2245,6 +2927,7 @@ export class AgentSupervisor {
     } finally {
       this.releaseSlot();
       this.allActiveRuns.delete(handle);
+      this.syncActiveKeepAwake();
       if (commentId) {
         const bucket = this.activeRunsByComment.get(commentId);
         bucket?.delete(handle);
@@ -2286,11 +2969,48 @@ export class AgentSupervisor {
   /*  Handlers                                                            */
   /* ------------------------------------------------------------------ */
 
+  /**
+   * Compact JSON of the single Task Board card a comment is anchored to (id, column, title,
+   * assignee, links, a bounded description), or `null` when the board content is unavailable.
+   * It lets the agent see its target card without reading the whole board into its context.
+   */
+  private cardSummaryFromBoard(content: string | null, cardId: string): string | null {
+    if (!content) return null;
+    let doc: Record<string, unknown> | null;
+    try {
+      doc = asRecord(JSON.parse(content));
+    } catch {
+      return null;
+    }
+    const cards = Array.isArray(doc?.cards) ? doc.cards : [];
+    const card = cards.map(asRecord).find((entry) => entry?.id === cardId);
+    if (!card) return null;
+    const columns = Array.isArray(doc?.columns) ? doc.columns : [];
+    const columnTitle = columns
+      .map(asRecord)
+      .find((entry) => entry?.id === card.column_id)?.title;
+    const description = typeof card.description === 'string' ? card.description : '';
+    const summary = JSON.stringify({
+      id: card.id,
+      title: card.title,
+      column_id: card.column_id,
+      ...(typeof columnTitle === 'string' ? { column: columnTitle } : {}),
+      ...(card.type ? { type: card.type } : {}),
+      ...(card.assignee ? { assignee: card.assignee } : {}),
+      ...(card.priority ? { priority: card.priority } : {}),
+      ...(Array.isArray(card.tags) ? { tags: card.tags.slice(0, 12) } : {}),
+      ...(Array.isArray(card.links) ? { links: card.links.slice(0, 8) } : {}),
+      description: description.length > 600 ? `${description.slice(0, 597)}...` : description,
+    });
+    return summary.length > 1_500 ? `${summary.slice(0, 1_497)}...` : summary;
+  }
+
   private async handleComment(
     agent: AgentEntryConfig,
     artifact: ArtifactSummary,
     comment: CommentRecord,
     allComments: CommentRecord[],
+    artifactContent: string | null = null,
   ): Promise<void> {
     this.log('info', 'handling_comment', {
       agent: agent.name,
@@ -2309,9 +3029,17 @@ export class AgentSupervisor {
     let stepCount = 0;
     let failedTool: string | undefined;
     let runRecorded = false;
-    const finish = (status: RunOutcome['status'], error: string | null = null): RunOutcome => {
+    const finish = (status: RunOutcome['status'], error: string | null = null, usage?: RunnerTokenUsage): RunOutcome => {
       const endedAt = Math.max(Date.now(), startedAt);
-      return { status, error, startedAt, endedAt, durationMs: endedAt - startedAt, stepCount };
+      return {
+        status,
+        error,
+        startedAt,
+        endedAt,
+        durationMs: endedAt - startedAt,
+        stepCount,
+        ...(usage ? { usage } : {}),
+      };
     };
 
     try {
@@ -2329,6 +3057,8 @@ export class AgentSupervisor {
       const threadMessages = resumed
         ? thread.messages.filter((entry) => !(entry.author_via === 'agent' && this.isReplyFrom(agent, entry as CommentRecord, '')))
         : thread.messages;
+      const cardId = boardCardIdOf(comment);
+      const anchorQuote = typeof comment.anchor?.quote === 'string' ? comment.anchor.quote : null;
       const prompt = buildSafeCommentPrompt({
         agentName: agent.name,
         baseUrl: this.baseUrl,
@@ -2340,6 +3070,10 @@ export class AgentSupervisor {
         maxThreadMessages: 20,
         resumedSession: resumed,
         omittedForBudget: thread.omittedForBudget,
+        // Follow-up turns stay compact: an unchanged artifact is not described again.
+        artifactUnchanged: resumed && session.lastVersion === artifact.current_version,
+        anchorQuote,
+        cardSummary: cardId ? this.cardSummaryFromBoard(artifactContent, cardId) : null,
       });
 
       const result = await this.runAgentPrompt(
@@ -2362,14 +3096,24 @@ export class AgentSupervisor {
       }
       session.turns += 1;
       session.lastHandledAt = Math.max(session.lastHandledAt, comment.created_at ?? startedAt);
+      session.lastVersion = artifact.current_version;
+      session.contextTokens = this.estimateContextTokens(session, result, prompt);
       this.state.inflight.delete(inflightKey(inflight));
       await this.saveState();
+      // The run may have edited the artifact: the next inspection must see the new version.
+      this.invalidateArtifactCache(artifact.slug);
 
       await this.drainProgress(comment.id);
-      const run = finish('done');
-      await this.recordRun(agent, artifact.slug, comment.id, run);
-      runRecorded = true;
+      const run = finish('done', null, result.usage);
       this.publishProgress(agent, artifact.slug, comment.id, 'done', `${run.stepCount} steps in ${formatDuration(run.durationMs)}`);
+      // The terminal bookkeeping (✅, 👀 removal, run summary) is independent: send it in parallel.
+      await Promise.allSettled([
+        this.addReaction(agent, artifact.slug, comment.id, '✅'),
+        this.removeReaction(agent, artifact.slug, comment.id, '👀'),
+        this.recordRun(agent, artifact.slug, comment.id, run),
+      ]);
+      runRecorded = true;
+      await this.drainProgress(comment.id);
 
       const afterComments = await this.fetchComments(artifact.slug, agent.name);
       const alreadyReplied = afterComments.some(
@@ -2399,10 +3143,9 @@ export class AgentSupervisor {
       } else {
         this.log('info', 'comment_handled', { agent: agent.name, slug: artifact.slug, commentId: comment.id, alreadyReplied });
       }
-
-      await this.addReaction(agent, artifact.slug, comment.id, '✅');
-      await this.removeReaction(agent, artifact.slug, comment.id, '👀');
     } catch (error) {
+      // A failed or interrupted run may still have edited the artifact before stopping.
+      this.invalidateArtifactCache(artifact.slug);
       await this.drainProgress(comment.id);
       if (error instanceof AgentRunError && error.reason === 'cancelled') {
         const interrupted = error.abortReason === 'supervisor_stopping';
@@ -2412,11 +3155,14 @@ export class AgentSupervisor {
         } else {
           this.state.inflight.delete(inflightKey(inflight));
           await this.saveState();
-          await this.recordRun(agent, artifact.slug, comment.id, finish('cancelled'));
+          await Promise.allSettled([
+            this.recordRun(agent, artifact.slug, comment.id, finish('cancelled')),
+            this.removeReaction(agent, artifact.slug, comment.id, '👀'),
+          ]);
         }
         this.publishProgress(agent, artifact.slug, comment.id, 'cancelled');
         await this.drainProgress(comment.id);
-        await this.removeReaction(agent, artifact.slug, comment.id, '👀');
+        if (interrupted) await this.removeReaction(agent, artifact.slug, comment.id, '👀');
         this.log('info', interrupted ? 'run_interrupted' : 'run_cancelled', {
           agent: agent.name,
           slug: artifact.slug,
@@ -2444,9 +3190,11 @@ export class AgentSupervisor {
         'error',
         runRecorded ? 'Posting the reply failed after the run completed.' : run.error,
       );
-      await this.drainProgress(comment.id);
-      await this.addReaction(agent, artifact.slug, comment.id, '❌');
-      await this.removeReaction(agent, artifact.slug, comment.id, '👀');
+      await Promise.allSettled([
+        this.drainProgress(comment.id),
+        this.addReaction(agent, artifact.slug, comment.id, '❌'),
+        this.removeReaction(agent, artifact.slug, comment.id, '👀'),
+      ]);
       throw error;
     }
   }
@@ -2484,8 +3232,11 @@ export class AgentSupervisor {
       const result = await this.runAgentPrompt(agent, artifact.slug, prompt, session);
       session.turns += 1;
       session.lastHandledAt = Math.max(session.lastHandledAt, req.created_at ?? startedAt);
+      session.lastVersion = artifact.current_version;
+      session.contextTokens = this.estimateContextTokens(session, result, prompt);
       this.state.inflight.delete(inflightKey(inflight));
       await this.saveState();
+      this.invalidateArtifactCache(artifact.slug);
       if (result.replyText && !result.aborted) {
         await this.apiJson(
           `/api/v1/artifacts/${encodeURIComponent(artifact.slug)}/comments`,

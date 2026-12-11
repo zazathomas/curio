@@ -36,7 +36,7 @@ It watches your owned and shared Curio artifacts for:
 2. **Open pending edit requests** (**Request edit**) on a catch-all agent.
 3. **`🚫` reactions** on in-flight comments for immediate cancellation. The **Cancel run** button in the comment's live feed adds this reaction; see [Status Reactions & Cancellation Lifecycle](#status-reactions--cancellation-lifecycle) for who may use it.
 
-On startup (and every 45 seconds), each agent sends a heartbeat to `POST /api/v1/agents/heartbeat` (persisted in `connected_agents` across restarts and multi-pod Postgres deployments) so connected agents appear automatically with live online/offline status in **Settings → Connected agents**, comment `@` autocomplete, and the **Task Board** assignee picker. The same tick refreshes the list of handles registered for your user (`GET /api/v1/agents`), which routing uses to tell agent mentions from human ones. If a heartbeat gets `409 handle_in_use` three times in a row, that agent stops taking work; when every configured agent has lost its lease the process exits with code 1 so `systemd`/`launchd` restarts it cleanly.
+On startup (and every 45 seconds), the supervisor sends a batched heartbeat to `POST /api/v1/agents/heartbeat` (persisted in `connected_agents` across restarts and multi-pod Postgres deployments, including optional `model`, `host`, `active_runs`, and `daemon_version` metadata) so connected agents appear automatically with live online/offline status in **Settings → Connected agents**, comment `@` autocomplete, and the **Task Board** assignee picker. The heartbeat response returns `known_handles` directly so routing can tell agent mentions from human ones without an extra `GET /api/v1/agents` round-trip. If a heartbeat gets `409 handle_in_use` three times in a row, that agent stops taking work; when every configured agent has lost its lease the process exits with code 1 so `systemd`/`launchd` restarts it cleanly.
 
 ### Quick Start with `curio-mcp agent` (Recommended)
 
@@ -44,11 +44,21 @@ On startup (and every 45 seconds), each agent sends a heartbeat to `POST /api/v1
 # 1. Interactive setup wizard — detects installed CLIs and writes ~/.config/curio/agents.json
 npx -y curio-mcp agent init
 
-# 2. Verify auth, scopes (curio:read, curio:write, curio:comment), and runner binaries
-npx -y curio-mcp agent doctor
+# 2. Manage agents without editing JSON by hand
+npx -y curio-mcp agent add --name pi-sec --runner pi --cwd ~/repos/sec --worktree
+npx -y curio-mcp agent list
+npx -y curio-mcp agent remove pi-sec
 
-# 3. Start the single-process multi-agent supervisor (shares 1 SSE stream, 1 keep-awake lock, and 1 mutex-locked OAuth token refresher)
+# 3. Verify auth, scopes, runner binaries, local MCP registration, and SSE proxy headers
+npx -y curio-mcp agent doctor --probe-sse
+
+# 4. Start the single-process multi-agent supervisor (send SIGHUP to hot-reload agents.json)
 npx -y curio-mcp agent start --config ~/.config/curio/agents.json
+
+# 5. Or install & manage it as a background OS service (macOS launchd / Linux systemd --user, OAuth-backed with no inline secrets)
+npx -y curio-mcp agent service install
+npx -y curio-mcp agent service status
+npx -y curio-mcp agent service logs
 ```
 
 Example `~/.config/curio/agents.json`:
@@ -81,11 +91,16 @@ Example `~/.config/curio/agents.json`:
 
 | Key | Default | Purpose |
 |---|---|---|
+| `keep_awake` | `true` | `true` (always inhibit sleep), `false` (off), or `"active"` (inhibit sleep only while runs are in flight). |
+| `reconcile_idle_ms` | `300000` | Reconcile interval while the SSE stream is healthy (falls back to `poll_ms` during outages and runs immediately on reconnect/`resync`). |
 | `max_concurrent_runs` | `3` | Global cap on agent CLI processes running at once (runs are still serialized per artifact, or per Task Board card). |
 | `max_agent_hops` | `8` | Agent-to-agent hand-offs allowed on one card/thread since the last human comment; `0` disables hand-offs. |
 | `timeout_ms` | `600000` | Hard per-run limit (minimum `5000`). |
 | `session_max_turns` | `40` | Rotate the per-artifact session after this many turns so a long thread stops replaying its whole history on every reply. |
+| `session_max_tokens` | `100000` | Rotate the per-artifact session once tracked context tokens reach this budget. |
 | `session_max_age_ms` | 7 days | Rotate the per-artifact session once it is older than this. |
+| `max_warm_workers` | `2` | Idle-evicted warm `pi --mode rpc` worker pool size per supervisor (`0` disables pooling). |
+| `worker_idle_ttl_ms` | `300000` | Evict an idle warm RPC worker after this many milliseconds. |
 | `max_thread_bytes` | `12000` | UTF-8 budget for the thread context block in one prompt; older messages are dropped first and the prompt says how many. |
 | `attach_url` | – | `opencode run --attach <url>` for a running opencode server. |
 
@@ -343,65 +358,29 @@ tmux new-session -d -s curio-agents \
 tmux attach -t curio-agents
 ```
 
-### Linux `systemd` user service (auto-start & auto-restart)
+### One-Command Background Service (macOS `launchd` & Linux `systemd --user`)
 
-Save as `~/.config/systemd/user/curio-agent-daemon.service`:
-
-```ini
-[Unit]
-Description=Curio Always-On Agent Daemon
-After=network-online.target
-
-[Service]
-Type=simple
-WorkingDirectory=/path/to/curio
-Environment=CURIO_URL=http://localhost:3000
-Environment=CURIO_TOKEN=curio_replace_me
-ExecStart=/usr/bin/node /path/to/curio/scripts/curio-agent-daemon.mjs --name pi-main --catch-all
-Restart=always
-RestartSec=5
-
-[Install]
-WantedBy=default.target
-```
-
-Enable and start (with `enable-linger` so it keeps running even when logged out):
+Sign in once with OAuth (`curio-mcp login --url https://curio.example.com`), then install the managed background service. Generated service units never embed `CURIO_TOKEN` or secrets in unit/plist files and write logs under `<configDir>/logs/`:
 
 ```bash
-systemctl --user daemon-reload
-systemctl --user enable --now curio-agent-daemon.service
-sudo loginctl enable-linger "$USER"
+# Preview the generated launchd plist or systemd unit without writing anything:
+npx -y curio-mcp agent service install --dry-run
+
+# Install and start on login (macOS LaunchAgent / Linux systemd --user):
+npx -y curio-mcp agent service install
+npx -y curio-mcp agent service status
+npx -y curio-mcp agent service logs
+npx -y curio-mcp agent service restart
+npx -y curio-mcp agent service uninstall
+
+# Prune rotated *.g<N>.jsonl session files older than 30 days (protects active sessions):
+npx -y curio-mcp agent prune --dry-run
 ```
 
-### macOS `launchd` (auto-start on login)
+On Linux, enable lingering once if you want the user service to keep running when logged out:
 
-Save as `~/Library/LaunchAgents/dev.curio.agent-daemon.plist` (fill in your paths and token), then run `launchctl load ~/Library/LaunchAgents/dev.curio.agent-daemon.plist`:
-
-```xml
-<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-  <key>Label</key><string>dev.curio.agent-daemon</string>
-  <key>ProgramArguments</key>
-  <array>
-    <string>/opt/homebrew/bin/node</string>
-    <string>/path/to/curio/scripts/curio-agent-daemon.mjs</string>
-    <string>--name</string><string>pi-main</string>
-    <string>--catch-all</string>
-  </array>
-  <key>EnvironmentVariables</key>
-  <dict>
-    <key>CURIO_URL</key><string>http://localhost:3000</string>
-    <key>CURIO_TOKEN</key><string>curio_replace_me</string>
-  </dict>
-  <key>WorkingDirectory</key><string>/path/to/curio</string>
-  <key>RunAtLoad</key><true/>
-  <key>KeepAlive</key><true/>
-  <key>StandardOutPath</key><string>/tmp/curio-agent-daemon.log</string>
-  <key>StandardErrorPath</key><string>/tmp/curio-agent-daemon.err</string>
-</dict>
-</plist>
+```bash
+sudo loginctl enable-linger "$USER"
 ```
 
 ---

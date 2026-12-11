@@ -102,6 +102,12 @@ export interface AgentRunView {
   duration_ms: number;
   step_count: number;
   error: string | null;
+  /** Model identifier the runner reported for this run (null when it reported none). */
+  model: string | null;
+  /** Token telemetry the runner reported (null when it reported none); metadata only. */
+  input_tokens: number | null;
+  output_tokens: number | null;
+  cache_read_tokens: number | null;
 }
 
 const AGENT_MENTION = /(^|[\s(])@(agent|pi)(?=$|[^a-zA-Z0-9._@-])/i;
@@ -117,6 +123,14 @@ function extractHandleMentions(body: string): string[] {
   return handles;
 }
 
+/**
+ * Lowercased, de-duplicated `@handle` mentions in `body`, as published on `comment_created`
+ * inbox events so a daemon can skip comments that name none of its agents.
+ */
+export function mentionedHandles(body: string): string[] {
+  return [...new Set(extractHandleMentions(body))];
+}
+
 /** Uniform `access_denied` for an agent handle the comment does not address (no existence hints). */
 /** Wire shape of a persisted run summary (no ids beyond the handle; the transcript is never stored). */
 export function toAgentRunView(run: AgentRun): AgentRunView {
@@ -128,6 +142,10 @@ export function toAgentRunView(run: AgentRun): AgentRunView {
     duration_ms: run.durationMs,
     step_count: run.stepCount,
     error: run.error,
+    model: run.model ?? null,
+    input_tokens: run.inputTokens ?? null,
+    output_tokens: run.outputTokens ?? null,
+    cache_read_tokens: run.cacheReadTokens ?? null,
   };
 }
 
@@ -796,6 +814,7 @@ export class CommentService {
       author_via: comment.authorVia,
       parent_id: comment.parentId,
       sent_to_agent: comment.sentToAgent,
+      mentioned_handles: mentionedHandles(comment.body),
       ts: now,
     };
     // Owner + author always; plus any collaborator whose registered agent was @mentioned, so a
@@ -1464,6 +1483,12 @@ export class CommentService {
       stepCount: input.step_count,
       // Never store a failure reason for a successful run; keep the raw transcript out either way.
       error: input.status === 'error' ? (input.error?.trim() || 'Run failed.') : null,
+      // Run telemetry is metadata the runner reports; a run that reports none clears the previous
+      // summary's values, because one row per (comment, handle) always describes the latest run.
+      model: input.model?.trim() || null,
+      inputTokens: input.input_tokens ?? null,
+      outputTokens: input.output_tokens ?? null,
+      cacheReadTokens: input.cache_read_tokens ?? null,
     });
     const now = this.clock();
     await recordAudit(this.deps.repo, {
@@ -1486,6 +1511,89 @@ export class CommentService {
       },
     });
     return { ok: true, ts: now };
+  }
+
+  /* ------------------------------ run retry ------------------------------ */
+
+  /**
+   * Human-only retry of the agent run on `comment` ("Retry" on a failed or cancelled run).
+   * Carries the 🚫 cancel authority: a signed-in human who owns the artifact, holds editor or
+   * above, or authored the comment. Clears the ❌ failure marker and any 🚫 cancel signal on the
+   * comment, then re-dispatches it to agents as a `comment_created` inbox event flagged
+   * `retry: true`, so a daemon re-runs instead of treating the comment as already handled.
+   * Recipients are the artifact owner and the owners of `@mentioned` agents who can reach the
+   * artifact, plus the requester when they run connected agents of their own.
+   */
+  async retryAgentRun(
+    actor: Actor,
+    slug: string,
+    commentId: string,
+  ): Promise<{ ok: true; comment_id: string; retried: true; ts: number }> {
+    // No agent may request a retry: re-running a run is a person's decision (same rule as 🚫).
+    if (actor.via === 'agent') throw accessDenied();
+    const policy = await this.deps.policy.get();
+    const access = await resolveAccess(this.deps.repo, actor, slug, { policy });
+    // Comments never leave an artifact that has a public link, retried runs included (CO-3).
+    if (access.artifact.public) throw accessDenied();
+    assertCan(access, 'read_comments', policy);
+    if (!actor.userId) throw accessDenied();
+    const comment = await this.deps.repo.findComment(commentId);
+    if (!comment || comment.artifactId !== access.artifact.id) throw notFound('Comment not found.');
+    if (comment.authorId !== actor.userId && !hasRole(access.role, 'editor')) throw accessDenied();
+
+    const now = this.clock();
+    const cleared = await this.deps.repo.clearReactionsForComment(comment.id, ['❌', '🚫']);
+    await recordAudit(this.deps.repo, {
+      ts: now,
+      actorType: 'human',
+      actorId: actor.userId,
+      action: 'agent.run.retried',
+      artifactId: access.artifact.id,
+      ip: actor.ip,
+      userAgent: actor.userAgent,
+      sessionId: actor.sessionId,
+      // Metadata only: the comment body never enters the audit log (AC-8).
+      details: { slug: access.artifact.slug, comment_id: comment.id },
+    });
+    if (cleared > 0) {
+      this.deps.broker.publish(access.artifact.id, {
+        type: 'comment_activity',
+        comment_id: comment.id,
+        updated_at: now,
+      });
+    }
+    // CO-4: a retry starts a new agent turn, so subscribed MCP clients refresh the thread.
+    this.deps.broker.publish(access.artifact.id, { type: 'resource_updated', reason: 'comment' });
+
+    const agentOwners = await this.mentionedAgentOwners(
+      comment.body,
+      access.artifact,
+      [actor.userId, access.artifact.ownerId],
+      now,
+    );
+    const recipients = new Set<string>([access.artifact.ownerId, ...agentOwners]);
+    // The requester's own daemons are woken only when they actually run one.
+    if ((await this.connectedAgentHandles([actor.userId], now)).size > 0) recipients.add(actor.userId);
+    const author = await this.deps.repo.findUserById(comment.authorId);
+    const inboxEvent: UserInboxEvent = {
+      type: 'agent_inbox',
+      // Stamped per retry and distinct from the comment's own event id, so a daemon never
+      // de-duplicates the retry as the original comment.
+      event_id: `comment:${comment.id}:retry:${now}`,
+      kind: 'comment_created',
+      artifact_slug: access.artifact.slug,
+      artifact_id: access.artifact.id,
+      comment_id: comment.id,
+      author_email: author?.email ?? null,
+      author_via: comment.authorVia,
+      parent_id: comment.parentId,
+      sent_to_agent: true,
+      mentioned_handles: mentionedHandles(comment.body),
+      retry: true,
+      ts: now,
+    };
+    for (const recipientId of recipients) this.deps.broker.publishUser(recipientId, inboxEvent);
+    return { ok: true, comment_id: comment.id, retried: true, ts: now };
   }
 
   /**

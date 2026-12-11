@@ -5,6 +5,10 @@
  * scoped `curio_` token. Entries are persisted in `connected_agents`, scoped strictly to
  * the owning `userId` (never leaked across users), enforce single-instance leases via
  * `instance_id`, and prune stale entries older than 24 h.
+ *
+ * A daemon that runs several agents sends them in one batch (`heartbeatBatch`): every handle
+ * is processed with exactly the single-heartbeat lease rules, and a conflicting handle is
+ * reported per handle instead of failing or silently dropping the rest of the batch.
  */
 
 import type { Actor } from '../context.js';
@@ -25,6 +29,12 @@ export interface ConnectedAgentView {
   description: string | null;
   catch_all: boolean;
   token_name: string | null;
+  /** Presence metadata from the daemon's latest heartbeat (null when it never reported one). */
+  model: string | null;
+  host: string | null;
+  /** Runs the daemon reports as active right now (0 when not reported). */
+  active_runs: number;
+  daemon_version: string | null;
   online: boolean;
   first_seen_at: number;
   last_seen_at: number;
@@ -36,6 +46,29 @@ export interface AgentHeartbeatInput {
   description?: string | null | undefined;
   catch_all?: boolean | undefined;
   instance_id?: string | undefined;
+  model?: string | null | undefined;
+  host?: string | null | undefined;
+  active_runs?: number | undefined;
+  daemon_version?: string | null | undefined;
+}
+
+/** One handle's outcome inside a batch: stored, or refused because another daemon holds the lease. */
+export type AgentHeartbeatOutcome =
+  | { handle: string; ok: true; agent: ConnectedAgentView }
+  | {
+      handle: string;
+      ok: false;
+      status: 409;
+      error: 'handle_in_use';
+      message: string;
+      last_seen_at: number | null;
+    };
+
+export interface AgentHeartbeatBatchResult {
+  /** Views of every accepted heartbeat, in input order. */
+  agents: ConnectedAgentView[];
+  /** One outcome per input, in input order. */
+  results: AgentHeartbeatOutcome[];
 }
 
 export class AgentRegistry {
@@ -96,6 +129,12 @@ export class AgentRegistry {
           tokenId: actor.tokenId ?? existing?.tokenId ?? null,
           tokenName: actor.tokenName ?? existing?.tokenName ?? null,
           instanceId: incomingInstance ?? existing?.instanceId ?? null,
+          // Presence metadata: an explicit value (including null, which clears it) replaces the
+          // stored one; a field the daemon omitted keeps whatever its last heartbeat reported.
+          model: presenceText(input.model, existing?.model),
+          host: presenceText(input.host, existing?.host),
+          activeRuns: input.active_runs ?? existing?.activeRuns ?? 0,
+          daemonVersion: presenceText(input.daemon_version, existing?.daemonVersion),
           firstSeenAt: existing?.firstSeenAt ?? now,
           lastSeenAt: now,
         };
@@ -118,6 +157,43 @@ export class AgentRegistry {
     );
 
     return this.toView(record, now);
+  }
+
+  /**
+   * Heartbeat several agents of one daemon in a single call. Each handle goes through
+   * `heartbeat` on its own, so lease isolation is exactly the single-agent rule: a handle
+   * another daemon holds is refused with `handle_in_use` in that handle's result while every
+   * other handle is still stored. Any other failure (authorization, storage) is not a
+   * per-handle outcome and aborts the batch.
+   */
+  async heartbeatBatch(
+    actor: Actor,
+    inputs: AgentHeartbeatInput[],
+    now = Date.now(),
+  ): Promise<AgentHeartbeatBatchResult> {
+    if (!actor.userId) throw accessDenied();
+    const agents: ConnectedAgentView[] = [];
+    const results: AgentHeartbeatOutcome[] = [];
+    for (const input of inputs) {
+      const handle = input.name.trim();
+      try {
+        const agent = await this.heartbeat(actor, input, now);
+        agents.push(agent);
+        results.push({ handle, ok: true, agent });
+      } catch (error) {
+        if (!isHandleInUse(error)) throw error;
+        results.push({
+          handle,
+          ok: false,
+          // `isHandleInUse` has already established this is a 409 lease refusal.
+          status: 409,
+          error: 'handle_in_use',
+          message: error.message,
+          last_seen_at: lastSeenAtOf(error),
+        });
+      }
+    }
+    return { agents, results };
   }
 
   async disconnect(actor: Actor, handle: string, instanceId?: string | null): Promise<boolean> {
@@ -164,9 +240,29 @@ export class AgentRegistry {
       description: record.description,
       catch_all: record.catchAll,
       token_name: record.tokenName,
+      model: record.model ?? null,
+      host: record.host ?? null,
+      active_runs: record.activeRuns ?? 0,
+      daemon_version: record.daemonVersion ?? null,
       online: now - record.lastSeenAt <= AGENT_ONLINE_TTL_MS,
       first_seen_at: record.firstSeenAt,
       last_seen_at: record.lastSeenAt,
     };
   }
+}
+
+/** A reported string is trimmed and emptied to null; an omitted one keeps the stored value. */
+function presenceText(incoming: string | null | undefined, existing: string | null | undefined): string | null {
+  if (incoming === undefined) return existing ?? null;
+  return incoming?.trim() || null;
+}
+
+function isHandleInUse(error: unknown): error is ServiceError {
+  return error instanceof ServiceError && error.status === 409 && error.code === 'handle_in_use';
+}
+
+/** The lease winner's last heartbeat, as attached to a `handle_in_use` refusal. */
+function lastSeenAtOf(error: ServiceError): number | null {
+  const value = error.details?.last_seen_at;
+  return typeof value === 'number' && Number.isFinite(value) ? value : null;
 }

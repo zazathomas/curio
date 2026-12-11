@@ -69,6 +69,37 @@ export function runStatusLabel(status: AgentRunSummaryView['status']): string {
   return 'completed';
 }
 
+/** A reported token count, or `null` when the runner sent nothing usable (missing, null, negative, non-finite). */
+function tokenCount(value: number | null | undefined): number | null {
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? Math.round(value) : null;
+}
+
+/** Compact token count: `850 tok`, `14.2k tok`, `1.2M tok`. */
+function compactTokenCount(count: number): string {
+  if (count < 1_000) return `${count} tok`;
+  // From 999 500 on, the thousands rounding would read as `1000k`, which is a million.
+  if (count < 999_500) return `${(count / 1_000).toFixed(1).replace(/\.0$/, '')}k tok`;
+  return `${(count / 1_000_000).toFixed(1).replace(/\.0$/, '')}M tok`;
+}
+
+/**
+ * Token summary of a stored run, e.g. `14.2k tok · 82% cached` or `850 tok`. The total is input
+ * plus output; the cached share is `cache_read_tokens / input_tokens`, clamped to 100%. `null`
+ * when the run carries neither input nor output tokens (older servers, runners that report none),
+ * so the summary reads exactly as it did before token telemetry existed.
+ */
+export function formatRunTokens(
+  run: Pick<AgentRunSummaryView, 'input_tokens' | 'output_tokens' | 'cache_read_tokens'>,
+): string | null {
+  const input = tokenCount(run.input_tokens);
+  const output = tokenCount(run.output_tokens);
+  if (input === null && output === null) return null;
+  const total = (input ?? 0) + (output ?? 0);
+  const cached = tokenCount(run.cache_read_tokens);
+  const cachedShare = input !== null && input > 0 && cached !== null && cached > 0 ? Math.min(100, Math.round((cached / input) * 100)) : null;
+  return `${compactTokenCount(total)}${cachedShare === null ? '' : ` · ${cachedShare}% cached`}`;
+}
+
 /**
  * Elapsed time of a live run. `now` is the run's server-clock time (see `useAgentRunNow`), so the
  * label keeps ticking while a run waits between tool calls instead of only on progress frames.
@@ -180,36 +211,166 @@ export function AgentStepFeed({
 /** Persisted outcomes of the latest run per agent handle on a comment, next to the ✅/❌ reaction. */
 export function AgentRunSummaries({
   runs,
+  canRetry = false,
+  retrying = false,
+  onRetry,
 }: {
   runs: AgentRunSummaryView[] | undefined;
+  /** Whether the viewer may ask for a failed or cancelled run again (the same permission as cancelling a live one). */
+  canRetry?: boolean;
+  /** A retry for this comment is in flight; its Retry buttons stay disabled until the request settles. */
+  retrying?: boolean;
+  onRetry?: (() => void) | undefined;
 }): React.ReactElement | null {
   if (!runs || runs.length === 0) return null;
+  const retry = canRetry && onRetry ? onRetry : undefined;
   return (
     <ul className="mt-1.5 space-y-1" data-testid="agent-run-summaries">
       {runs.map((run) => (
-        <li
-          key={run.handle}
-          className="border border-[var(--color-line)] bg-[var(--color-surface-weak)] px-2 py-1 font-mono text-[11px] text-[var(--color-ink-soft)]"
-          data-testid="agent-run-summary"
-          data-run-status={run.status}
-        >
-          <span aria-hidden="true">{run.status === 'done' ? '✅' : run.status === 'error' ? '❌' : '🚫'}</span>{' '}
-          <span className="text-[var(--color-ink)]">@{run.handle}</span> {runStatusLabel(run.status)} in{' '}
-          {formatRunDuration(run.duration_ms)} · {run.step_count} step{run.step_count === 1 ? '' : 's'}
-          {/* Error text comes from the agent process; rendered as text only. */}
-          {run.status === 'error' && run.error ? (
-            <span className="mt-0.5 block break-words text-[var(--color-danger)]" data-testid="agent-run-error">
-              {run.error}
-            </span>
-          ) : null}
-        </li>
+        <AgentRunSummaryRow key={run.handle} run={run} onRetry={retry} retrying={retrying} />
       ))}
     </ul>
   );
 }
 
+/** One stored run: status line (duration, steps, tokens, model), the error, and the Retry control. */
+function AgentRunSummaryRow({
+  run,
+  onRetry,
+  retrying,
+}: {
+  run: AgentRunSummaryView;
+  /** Present only where the viewer may retry and the run did not complete. */
+  onRetry: (() => void) | undefined;
+  retrying: boolean;
+}): React.ReactElement {
+  const tokens = formatRunTokens(run);
+  const canRetryNow = onRetry !== undefined && (run.status === 'error' || run.status === 'cancelled');
+  return (
+    <li
+      className="border border-[var(--color-line)] bg-[var(--color-surface-weak)] px-2 py-1 font-mono text-[11px] text-[var(--color-ink-soft)]"
+      data-testid="agent-run-summary"
+      data-run-status={run.status}
+    >
+      <div className="flex flex-wrap items-center gap-x-1.5 gap-y-1">
+        <span className="min-w-0 flex-1 break-words">
+          <span aria-hidden="true">{run.status === 'done' ? '✅' : run.status === 'error' ? '❌' : '🚫'}</span>{' '}
+          <span className="text-[var(--color-ink)]">@{run.handle}</span> {runStatusLabel(run.status)} in{' '}
+          {formatRunDuration(run.duration_ms)} · {run.step_count} step{run.step_count === 1 ? '' : 's'}
+          {tokens ? (
+            <>
+              {' · '}
+              <span data-testid="agent-run-tokens">{tokens}</span>
+            </>
+          ) : null}
+        </span>
+        {/* The model name is agent-reported metadata; rendered as text only. */}
+        {run.model ? (
+          <span
+            className="max-w-full truncate border border-[var(--color-line)] px-1 py-0 text-[10px] text-[var(--color-muted)]"
+            title={run.model}
+            data-testid="agent-run-model"
+          >
+            {run.model}
+          </span>
+        ) : null}
+        {canRetryNow ? (
+          <button
+            type="button"
+            onClick={onRetry}
+            disabled={retrying}
+            title="Ask the agent to work on this comment again"
+            data-testid="retry-agent-run"
+            className="shrink-0 border border-[var(--color-line-strong)] px-1.5 py-0 font-mono text-[10px] uppercase tracking-wide text-[var(--color-ink)] hover:bg-[var(--color-surface-hover)] disabled:cursor-default disabled:border-[var(--color-line)] disabled:text-[var(--color-muted)]"
+          >
+            {retrying ? 'Retrying…' : 'Retry'}
+          </button>
+        ) : null}
+      </div>
+      {/* Error text comes from the agent process; rendered as text only. */}
+      {run.status === 'error' && run.error ? (
+        <span className="mt-0.5 block break-words text-[var(--color-danger)]" data-testid="agent-run-error">
+          {run.error}
+        </span>
+      ) : null}
+    </li>
+  );
+}
+
 /** The reaction the agent daemon treats as "cancel this run". */
 export const CANCEL_RUN_EMOJI = '🚫';
+
+/**
+ * `@handle` mentions in a draft, extracted the way the server does it (emails never match:
+ * `+` is not a handle character). The lookahead keeps `@dan` out of `dan@example.com`.
+ */
+const HANDLE_MENTION_RE = /(?:^|[\s(])@([A-Za-z0-9._-]+)(?=$|[^A-Za-z0-9._@-])/g;
+
+/** `@a`, `@a and @b`, or `@a, @b and @c`. */
+function listHandles(handles: readonly string[]): string {
+  const last = handles[handles.length - 1] ?? '';
+  if (handles.length <= 1) return last;
+  return `${handles.slice(0, -1).join(', ')} and ${last}`;
+}
+
+/** Known agent handles the draft `@mentions` that are currently offline, in order of first mention. */
+function offlineMentionedHandles(draft: string, agents: ConnectedAgentView[]): { addressesAgent: boolean; offline: string[] } {
+  const byHandle = new Map(agents.map((agent) => [agent.handle.toLowerCase(), agent] as const));
+  let addressesAgent = false;
+  const offline: string[] = [];
+  for (const match of draft.matchAll(HANDLE_MENTION_RE)) {
+    // An unknown token is a person, or the generic `@agent` trigger: not a specific agent.
+    const agent = byHandle.get((match[1] ?? '').toLowerCase());
+    if (!agent) continue;
+    addressesAgent = true;
+    if (!agent.online && !offline.includes(agent.handle)) offline.push(agent.handle);
+  }
+  return { addressesAgent, offline };
+}
+
+/**
+ * The hint for a draft that addresses no specific agent while no online catch-all agent could
+ * answer "Send to agent". Each wording names what will actually happen to the comment.
+ */
+function noCatchAllNotice(agents: ConnectedAgentView[]): string {
+  if (agents.length === 0) {
+    return 'No agent is connected yet. Connect one under Settings → Connected agents before sending work to an agent.';
+  }
+  if (agents.some((agent) => agent.catch_all)) {
+    // The agent inbox replays comments made while a catch-all agent was away.
+    return 'No catch-all agent is online right now. "Send to agent" is picked up once one reconnects.';
+  }
+  return 'No catch-all agent is connected, so "Send to agent" reaches no one. @mention an agent by handle instead.';
+}
+
+/**
+ * Non-blocking composer notice about connected agents.
+ *
+ * - A draft that `@mentions` a known agent that is offline is told it will pick the comment up
+ *   once it reconnects (the agent inbox replays comments made while it was away).
+ * - A draft that addresses no specific agent gets a hint only while no online catch-all agent could
+ *   answer "Send to agent"; once one is online there is nothing to say.
+ *
+ * `null` when the agent list is not loaded (`agents` is `undefined` or `null`: still fetching, the
+ * request failed, or an older server that does not list them), when the draft is blank, or when
+ * there is nothing to say. It is advisory only: nothing here ever blocks posting.
+ */
+export function offlineAgentNotice(
+  draft: string,
+  agents: ConnectedAgentView[] | null | undefined,
+): string | null {
+  if (!agents) return null;
+  const text = draft.trim();
+  if (text.length === 0) return null;
+  const { addressesAgent, offline } = offlineMentionedHandles(text, agents);
+  if (addressesAgent) {
+    if (offline.length === 0) return null;
+    const names = offline.map((handle) => `@${handle}`);
+    return `${listHandles(names)} ${offline.length === 1 ? 'is' : 'are'} offline — ${offline.length === 1 ? 'it' : 'they'} will pick this up once reconnected.`;
+  }
+  if (agents.some((agent) => agent.online && agent.catch_all)) return null;
+  return noCatchAllNotice(agents);
+}
 
 /** True when the signed-in user authored the comment (emails compare case-insensitively). */
 export function isCommentAuthor(
@@ -328,17 +489,21 @@ export function CommentRail({
   // Comment ids with a 🚫 cancel request in flight; a second click on one of them is ignored so
   // the reaction is only ever added, never toggled back off, and never sent twice.
   const [cancellingComments, setCancellingComments] = useState<ReadonlySet<string>>(() => new Set());
+  // Comment ids with a retry in flight; the Retry control there stays disabled meanwhile so a
+  // double click never queues the run twice.
+  const [retryingComments, setRetryingComments] = useState<ReadonlySet<string>>(() => new Set());
   const [anchorSelection, setAnchorSelection] = useState(true);
   // Captured before focus moves to the buttons, so the selection survives posting (CO-2).
   const [composerAnchor, setComposerAnchor] = useState<CommentAnchorView | null>(null);
   const [mentionables, setMentionables] = useState<{
     emails: string[];
     groups: string[];
-    agents: ConnectedAgentView[];
+    /** `undefined` until the list has loaded (or on an older server that omits it), so nothing guesses whether an agent is online. */
+    agents: ConnectedAgentView[] | undefined;
   }>({
     emails: [],
     groups: [],
-    agents: [],
+    agents: undefined,
   });
   const [mention, setMention] = useState<{ start: number; query: string } | null>(null);
   const [mentionIndex, setMentionIndex] = useState(0);
@@ -353,9 +518,11 @@ export function CommentRail({
   const loadMentionables = useCallback(async (): Promise<void> => {
     try {
       const result = await api.mentionables(slug);
-      setMentionables({ emails: result.emails, groups: result.groups, agents: result.agents ?? [] });
+      // An absent `agents` key stays `undefined`: the composer must not claim no agent is online
+      // merely because the server does not list them.
+      setMentionables({ emails: result.emails, groups: result.groups, agents: result.agents });
     } catch {
-      setMentionables({ emails: [], groups: [], agents: [] });
+      setMentionables({ emails: [], groups: [], agents: undefined });
     }
   }, [slug]);
 
@@ -367,7 +534,7 @@ export function CommentRail({
   const candidates = useMemo<MentionCandidate[]>(() => {
     const query = (mention?.query ?? '').toLowerCase();
     const all: MentionCandidate[] = [
-      ...mentionables.agents.map((agent) => ({
+      ...(mentionables.agents ?? []).map((agent) => ({
         kind: 'agent' as const,
         value: agent.handle,
         online: agent.online,
@@ -466,6 +633,25 @@ export function CommentRail({
       setError(err instanceof ApiError ? err.message : 'Could not cancel the run.');
     } finally {
       setCancellingComments((current) => {
+        const next = new Set(current);
+        next.delete(comment.id);
+        return next;
+      });
+    }
+  };
+
+  // Asking for a failed or cancelled run again is guarded per comment exactly like cancelling one.
+  const retryRun = async (comment: CommentView): Promise<void> => {
+    if (retryingComments.has(comment.id)) return;
+    setRetryingComments((current) => new Set(current).add(comment.id));
+    setError(null);
+    try {
+      await api.retryCommentAgentRun(slug, comment.id);
+      onChange();
+    } catch (err) {
+      setError(err instanceof ApiError ? err.message : 'Could not retry the run.');
+    } finally {
+      setRetryingComments((current) => {
         const next = new Set(current);
         next.delete(comment.id);
         return next;
@@ -713,6 +899,8 @@ export function CommentRail({
   };
 
   const replyingToThread = replyTo ? comments.find((comment) => comment.id === replyTo) ?? null : null;
+  // Advisory only: an offline `@mention`, or nothing online to answer "Send to agent".
+  const agentNotice = offlineAgentNotice(body, mentionables.agents);
 
   const renderCardEntry = (comment: CommentView, depth = 0): React.ReactElement => {
     const mine = isOwnComment(comment);
@@ -826,7 +1014,13 @@ export function CommentRail({
 
         {mentionChipList(comment)}
         {reactionRow(comment, false)}
-        <AgentRunSummaries runs={comment.agent_runs} />
+        {/* Retrying a failed or cancelled run needs the same permission as cancelling a live one. */}
+        <AgentRunSummaries
+          runs={comment.agent_runs}
+          canRetry={canCancelComment(comment)}
+          retrying={retryingComments.has(comment.id)}
+          onRetry={() => void retryRun(comment)}
+        />
 
         {(() => {
           const active = agentProgress.filter((entry) => entry.comment_id === comment.id);
@@ -1115,6 +1309,14 @@ export function CommentRail({
               </ul>
             ) : null}
           </div>
+          {agentNotice ? (
+            <p
+              className="mt-1.5 border border-[var(--color-line)] bg-[var(--color-surface-weak)] px-2 py-1 text-xs text-[var(--color-muted)]"
+              data-testid="offline-agent-notice"
+            >
+              {agentNotice}
+            </p>
+          ) : null}
           <div className="mt-2 flex items-center gap-2">
             <button type="submit" disabled={busy} className="border border-[var(--color-ink)] bg-[var(--color-ink)] px-3 py-1.5 text-sm font-medium text-[var(--color-ink-inverted)] hover:bg-[var(--color-ink-soft)] disabled:opacity-60">
               {busy ? 'Posting…' : 'Post comment'}

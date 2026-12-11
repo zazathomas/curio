@@ -28,7 +28,7 @@ Usage:
   curio-mcp list [--scope mine|shared|public|session|folder] [--query <text>] [--type <mime>] [--json]
   curio-mcp get <slug> [--version N] [--out <file>] [--json]
   curio-mcp share <slug> --email <addr> [--role viewer|contributor|editor] [--json]
-  curio-mcp agent init|start|doctor [options]
+  curio-mcp agent init|add|remove|list|prune|service|start|doctor [options]
 
 Environment:
   CURIO_URL       server base URL used by login/list/get/share when --url is absent

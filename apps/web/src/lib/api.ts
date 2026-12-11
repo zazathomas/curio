@@ -195,6 +195,12 @@ export interface ConnectedAgentView {
   online: boolean;
   first_seen_at: number;
   last_seen_at: number;
+  /** Presence metadata reported by the daemon's heartbeat; absent on older servers and from daemons that omit it. */
+  model?: string | null;
+  host?: string | null;
+  /** Runs the daemon is executing right now. */
+  active_runs?: number;
+  daemon_version?: string | null;
 }
 
 export type AgentProgressPhase = 'thinking' | 'working' | 'done' | 'cancelled' | 'error';
@@ -229,6 +235,11 @@ export interface AgentRunSummaryView {
   ended_at: number;
   duration_ms: number;
   step_count: number;
+  /** Model and token telemetry for the run; absent on older servers and from runners that report none. */
+  model?: string | null;
+  input_tokens?: number | null;
+  output_tokens?: number | null;
+  cache_read_tokens?: number | null;
   error: string | null;
 }
 
@@ -1019,6 +1030,15 @@ export const api = {
       { method: 'DELETE' },
     ),
   agents: (): Promise<{ agents: ConnectedAgentView[] }> => request('/api/v1/agents'),
+  /** Forgets one of the caller's connected agents; a daemon that is still running registers again on its next heartbeat. */
+  disconnectAgent: (handle: string): Promise<{ removed: boolean }> =>
+    request(`/api/v1/agents/${encodeURIComponent(handle)}`, { method: 'DELETE' }),
+  /** Signed-in humans only: re-queues the agent run on a failed or cancelled comment (same permission as cancelling). */
+  retryCommentAgentRun: (slug: string, commentId: string): Promise<{ ok: true; ts: number }> =>
+    request(
+      `/api/v1/artifacts/${encodeURIComponent(slug)}/comments/${encodeURIComponent(commentId)}/retry`,
+      { method: 'POST' },
+    ),
   mentionables: (slug: string): Promise<{ emails: string[]; groups: string[]; agents?: ConnectedAgentView[] }> =>
     request(`/api/v1/artifacts/${encodeURIComponent(slug)}/mentionables`),
   activity: (

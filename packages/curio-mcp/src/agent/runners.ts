@@ -12,6 +12,7 @@
 import { spawn, type ChildProcess } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import path from 'node:path';
+import { DEFAULT_MAX_WARM_WORKERS, DEFAULT_WORKER_IDLE_TTL_MS } from './config.js';
 import { stepDetail } from './run-events.js';
 
 export const RUNNER_KINDS = ['pi', 'claude', 'codex', 'opencode', 'acp'] as const;
@@ -62,6 +63,18 @@ export interface RunnerRunOptions {
   env?: NodeJS.ProcessEnv | undefined;
   /** Optional ephemeral progress callback (`thinking` / `working`). */
   onProgress?: ((event: RunnerProgressEvent) => void) | undefined;
+  /** Idle `pi --mode rpc` workers kept warm per fingerprint (default 2; 0 disables the warm pool). */
+  maxWarmWorkers?: number | undefined;
+  /** How long an idle warm worker survives before eviction (default 300000 ms). */
+  workerIdleTtlMs?: number | undefined;
+}
+
+/** Token usage a runner reported for one run (absent when the CLI exposes no usage data). */
+export interface RunnerTokenUsage {
+  model?: string | undefined;
+  inputTokens?: number | undefined;
+  outputTokens?: number | undefined;
+  cacheReadTokens?: number | undefined;
 }
 
 export interface RunnerResult {
@@ -73,6 +86,8 @@ export interface RunnerResult {
   failedTool?: string | undefined;
   /** True when the runner reported its own agent loop as aborted even though it exited 0. */
   aborted?: boolean | undefined;
+  /** Token telemetry reported by the runner CLI, when available. */
+  usage?: RunnerTokenUsage | undefined;
 }
 
 export interface RunnerAdapter {
@@ -298,6 +313,99 @@ function asString(value: unknown): string | undefined {
   return typeof value === 'string' ? value : undefined;
 }
 
+/* -------------------------------------------------------------------------- */
+/*  Token telemetry                                                           */
+/* -------------------------------------------------------------------------- */
+
+function tokenCount(value: unknown): number | undefined {
+  if (typeof value !== 'number' || !Number.isFinite(value) || value < 0) return undefined;
+  return Math.trunc(value);
+}
+
+function firstTokenCount(usage: Record<string, unknown>, keys: string[]): number | undefined {
+  for (const key of keys) {
+    const count = tokenCount(usage[key]);
+    if (count !== undefined) return count;
+  }
+  return undefined;
+}
+
+const INPUT_TOKEN_KEYS = ['input', 'input_tokens', 'inputTokens', 'prompt_tokens'];
+const OUTPUT_TOKEN_KEYS = ['output', 'output_tokens', 'outputTokens', 'completion_tokens'];
+const CACHE_READ_TOKEN_KEYS = [
+  'cacheRead',
+  'cache_read',
+  'cacheReadInputTokens',
+  'cache_read_input_tokens',
+  'cached_input_tokens',
+  'cache_read_tokens',
+  'cached_tokens',
+];
+
+/**
+ * Normalize a runner's usage object into `RunnerTokenUsage`. Providers name the same counts
+ * differently (`input` / `input_tokens` / `prompt_tokens`, `cacheRead` / `cache_read_input_tokens` /
+ * `cached_input_tokens`), so every known spelling is accepted and anything else is ignored.
+ */
+export function parseTokenUsage(source: unknown, modelHint?: unknown): RunnerTokenUsage | undefined {
+  const usage = asRecord(source);
+  if (!usage) return undefined;
+  const inputTokens = firstTokenCount(usage, INPUT_TOKEN_KEYS);
+  const outputTokens = firstTokenCount(usage, OUTPUT_TOKEN_KEYS);
+  const cacheReadTokens = firstTokenCount(usage, CACHE_READ_TOKEN_KEYS) ?? firstTokenCount(asRecord(usage.cache) ?? {}, ['read']);
+  if (inputTokens === undefined && outputTokens === undefined && cacheReadTokens === undefined) return undefined;
+  const model = asString(usage.model) ?? asString(usage.model_id) ?? asString(modelHint);
+  return {
+    ...(model ? { model: model.slice(0, 128) } : {}),
+    ...(inputTokens !== undefined ? { inputTokens } : {}),
+    ...(outputTokens !== undefined ? { outputTokens } : {}),
+    ...(cacheReadTokens !== undefined ? { cacheReadTokens } : {}),
+  };
+}
+
+/**
+ * Token usage accumulated over one run. Per-message counts are summed until a terminal total
+ * (`agent_end`, `result`, `turn.completed`) replaces them, so a cumulative total is never
+ * double-counted and a run made of several messages still reports a sum when no total arrives.
+ */
+class UsageTracker {
+  private total: RunnerTokenUsage | undefined;
+  private model: string | undefined;
+  private messageCount = 0;
+  private messageInput = 0;
+  private messageOutput = 0;
+  private messageCacheRead = 0;
+
+  addMessageUsage(usage: RunnerTokenUsage | undefined): void {
+    if (!usage) return;
+    this.messageCount += 1;
+    this.messageInput += usage.inputTokens ?? 0;
+    this.messageOutput += usage.outputTokens ?? 0;
+    this.messageCacheRead += usage.cacheReadTokens ?? 0;
+    this.model = usage.model ?? this.model;
+  }
+
+  /** A runner-reported total for the whole run replaces the per-message sums. */
+  setTotal(usage: RunnerTokenUsage | undefined): void {
+    if (!usage) return;
+    this.total = usage;
+    this.model = usage.model ?? this.model;
+  }
+
+  resolve(): RunnerTokenUsage | undefined {
+    if (this.total) {
+      return this.model && !this.total.model ? { ...this.total, model: this.model } : this.total;
+    }
+    if (this.messageCount === 0) return undefined;
+    return {
+      ...(this.model ? { model: this.model } : {}),
+      inputTokens: this.messageInput,
+      outputTokens: this.messageOutput,
+      cacheReadTokens: this.messageCacheRead,
+    };
+  }
+}
+
 function extractTextFromContent(content: unknown): string {
   if (typeof content === 'string') return content;
   if (!Array.isArray(content)) return '';
@@ -409,12 +517,12 @@ export type PiRpcParsedEvent =
   | { kind: 'tool_start'; toolCallId?: string | undefined; toolName?: string | undefined; detail: string }
   | { kind: 'tool_failed'; toolCallId?: string | undefined; toolName?: string | undefined }
   | { kind: 'text_delta'; delta: string }
-  | { kind: 'assistant_message'; text: string }
+  | { kind: 'assistant_message'; text: string; usage?: RunnerTokenUsage }
   /** An assistant message ended with `stopReason: aborted|error`; its text is not a reply. */
   | { kind: 'assistant_discarded'; aborted: boolean }
   /** `agent_end` with `willRetry: true`: Pi retries the turn; prior partial text is not the reply. */
   | { kind: 'retry' }
-  | { kind: 'settled'; text?: string | undefined; aborted: boolean }
+  | { kind: 'settled'; text?: string | undefined; aborted: boolean; usage?: RunnerTokenUsage }
   | { kind: 'error'; message: string; command?: string | undefined }
   | { kind: 'ignore' };
 
@@ -472,7 +580,10 @@ export function parsePiRpcLine(line: string): PiRpcParsedEvent {
         return { kind: 'assistant_discarded', aborted: stopReason === 'aborted' };
       }
       const text = extractTextFromContent(message.content);
-      if (text) return { kind: 'assistant_message', text };
+      if (text) {
+        const usage = parseTokenUsage(message.usage, message.model);
+        return usage ? { kind: 'assistant_message', text, usage } : { kind: 'assistant_message', text };
+      }
     }
     return { kind: 'ignore' };
   }
@@ -493,7 +604,10 @@ export function parsePiRpcLine(line: string): PiRpcParsedEvent {
         }
       }
     }
-    return { kind: 'settled', text: lastAssistantText, aborted: obj.aborted === true };
+    const usage = parseTokenUsage(obj.usage, obj.model);
+    const settled: PiRpcParsedEvent = { kind: 'settled', text: lastAssistantText, aborted: obj.aborted === true };
+    if (usage) settled.usage = usage;
+    return settled;
   }
   return { kind: 'ignore' };
 }
@@ -502,169 +616,549 @@ function isRpcUnsupportedFailure(message: string): boolean {
   return /unknown option|unrecognized option|invalid option|unknown argument|unexpected argument|--mode/i.test(message);
 }
 
-async function runPiRpc(options: RunnerRunOptions): Promise<RunnerResult> {
-  const bin = options.bin ?? 'pi';
-  const args = buildPiRpcArgs(options);
-  const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
-  const maxOutputBytes = options.maxOutputBytes ?? DEFAULT_MAX_OUTPUT_BYTES;
-  const sessionId = pathForPiSession(options);
+/* -------------------------------------------------------------------------- */
+/*  Warm `pi --mode rpc` worker pool                                          */
+/* -------------------------------------------------------------------------- */
 
-  return new Promise<RunnerResult>((resolve, reject) => {
-    if (options.signal?.aborted) {
-      reject(new RunnerAbortError());
+/** Resolved warm-pool settings for one pi run. */
+interface PiWarmPoolSettings {
+  maxWorkers: number;
+  idleTtlMs: number;
+}
+
+function piWarmPoolSettings(options: RunnerRunOptions): PiWarmPoolSettings {
+  return {
+    maxWorkers: Math.max(0, Math.trunc(options.maxWarmWorkers ?? DEFAULT_MAX_WARM_WORKERS)),
+    idleTtlMs: Math.max(0, Math.trunc(options.workerIdleTtlMs ?? DEFAULT_WORKER_IDLE_TTL_MS)),
+  };
+}
+
+/**
+ * Fingerprint deciding which turns may share one warm `pi --mode rpc` process: binary, working
+ * directory, session file, model, system prompt, extra args, and a hash of the child environment.
+ * A worker is therefore never reused across agents, sessions, models, or worktrees.
+ */
+export function piWorkerKeyFor(
+  options: Pick<RunnerRunOptions, 'bin' | 'cwd' | 'sessionFile' | 'sessionDir' | 'slug' | 'model' | 'system' | 'extraArgs' | 'env'>,
+): string {
+  const env = options.env ?? process.env;
+  const envPairs = Object.keys(env)
+    .sort()
+    .map((key) => `${key}=${env[key] ?? ''}`);
+  return createHash('sha256')
+    .update(
+      JSON.stringify({
+        bin: options.bin ?? 'pi',
+        cwd: path.resolve(options.cwd),
+        sessionFile: pathForPiSession(options) ?? null,
+        model: options.model?.trim() || null,
+        system: options.system?.trim() || null,
+        extraArgs: options.extraArgs ?? [],
+        env: createHash('sha256').update(envPairs.join('\n')).digest('hex'),
+      }),
+    )
+    .digest('hex');
+}
+
+/** A reused warm worker exited before it produced any output for the new turn (safe to resend on a fresh process). */
+class PiRpcWorkerGoneError extends Error {
+  constructor() {
+    super('Warm pi rpc worker exited before responding to the prompt.');
+    this.name = 'PiRpcWorkerGoneError';
+  }
+}
+
+/**
+ * Quiet period after a clean settle during which trailing notifications of the finished turn
+ * are consumed and discarded. It guarantees no event of a previous turn is ever attributed to
+ * the next one sent over the same warm process.
+ */
+const PI_RPC_SETTLE_DRAIN_MS = 30;
+
+interface PiRpcTurn {
+  readonly options: RunnerRunOptions;
+  readonly resolve: (result: RunnerResult) => void;
+  readonly reject: (error: Error) => void;
+  readonly stats: RunStats;
+  readonly deltaText: BoundedText;
+  readonly rawStdout: BoundedText;
+  readonly stderrBuf: BoundedText;
+  readonly usage: UsageTracker;
+  lastAssistantText: string;
+  sawRpcOutput: boolean;
+  /** Settled by `agent_end` / `agent_settled`; later lines of this turn are ignored. */
+  settled: boolean;
+  /** True once no further event or timer of this turn may run (resolved, rejected, or drained). */
+  completed: boolean;
+  rpcSettledReply: string | null;
+  rpcSettledError: Error | null;
+  timeoutTimer: ReturnType<typeof setTimeout> | null;
+  onAbort: (() => void) | null;
+}
+
+/** Child processes and their stdio pipes all expose `ref()` / `unref()`, which the stream types omit. */
+function setHandleRef(handle: unknown, ref: boolean): void {
+  const target = handle as { ref?: () => unknown; unref?: () => unknown } | null | undefined;
+  if (ref) target?.ref?.();
+  else target?.unref?.();
+}
+
+
+/**
+ * One `pi --mode rpc` child process. A turn borrows the process; when it ends cleanly the process
+ * returns to the idle pool (keyed by `piWorkerKeyFor`) so the next turn of the same session is
+ * written straight to its stdin instead of paying a fresh process start. Idle workers are evicted
+ * after their TTL, on capacity pressure, on any abort/timeout/error, and on `disposeWarmWorkers()`.
+ */
+class PiRpcWorker {
+  readonly child: ChildProcess;
+  /** Agent the worker belongs to; the warm-pool capacity is applied per agent. */
+  private readonly scope: string;
+  private readonly settings: PiWarmPoolSettings;
+  private readonly splitter = new LfLineSplitter();
+  private turn: PiRpcTurn | null = null;
+  private idleTimer: ReturnType<typeof setTimeout> | null = null;
+  private settleDrainTimer: ReturnType<typeof setTimeout> | null = null;
+  private lastUsedAt = Date.now();
+  /** The process was taken from the idle pool for its current turn. */
+  private reused = false;
+  private closed = false;
+
+  constructor(child: ChildProcess, scope: string, settings: PiWarmPoolSettings) {
+    this.child = child;
+    this.scope = scope;
+    this.settings = settings;
+    // A reused process may already have a closed stdin: swallow stream errors instead of
+    // crashing on an unhandled `'error'` event (the turn is retried on a fresh process instead).
+    child.stdin?.on('error', () => undefined);
+    child.stdout?.on('data', (chunk: Buffer) => this.onStdout(chunk));
+    child.stderr?.on('data', (chunk: Buffer) => this.turn?.stderrBuf.append(chunk.toString('utf8')));
+    child.on('error', (error) => this.onError(error));
+    child.on('close', (code, signal) => this.onClose(code, signal));
+  }
+
+  takeFromPool(): void {
+    this.reused = true;
+    this.clearIdleTimer();
+    this.setHandlesRef(true);
+  }
+
+  isIdle(): boolean {
+    return this.turn === null && !this.closed;
+  }
+
+  /** Agent (scope) this worker belongs to; the warm-pool capacity is applied per agent. */
+  scopeKey(): string {
+    return this.scope;
+  }
+
+  lastUsedAtMs(): number {
+    return this.lastUsedAt;
+  }
+
+  /** Run one prompt turn on this process, resolving with the reply or rejecting on abort/timeout/exit. */
+  runTurn(options: RunnerRunOptions): Promise<RunnerResult> {
+    const bin = options.bin ?? 'pi';
+    const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+    const maxOutputBytes = options.maxOutputBytes ?? DEFAULT_MAX_OUTPUT_BYTES;
+    this.lastUsedAt = Date.now();
+
+    return new Promise<RunnerResult>((resolve, reject) => {
+      const turn: PiRpcTurn = {
+        options,
+        resolve,
+        reject,
+        stats: new RunStats(),
+        deltaText: new BoundedText(maxOutputBytes),
+        rawStdout: new BoundedText(maxOutputBytes),
+        stderrBuf: new BoundedText(Math.min(maxOutputBytes, 64 * 1024)),
+        usage: new UsageTracker(),
+        lastAssistantText: '',
+        sawRpcOutput: false,
+        settled: false,
+        completed: false,
+        rpcSettledReply: null,
+        rpcSettledError: null,
+        timeoutTimer: null,
+        onAbort: null,
+      };
+      this.turn = turn;
+
+      turn.timeoutTimer = setTimeout(() => {
+        if (turn.completed) return;
+        writeJsonLine(this.child, { id: 'curio-abort', type: 'abort' });
+        this.evict();
+        this.rejectTurn(turn, new RunnerTimeoutError(timeoutMs));
+      }, timeoutMs);
+      turn.timeoutTimer.unref?.();
+
+      turn.onAbort = () => {
+        if (turn.completed) return;
+        options.onProgress?.({ phase: 'cancelled' });
+        writeJsonLine(this.child, { id: 'curio-abort', type: 'abort' });
+        this.evict();
+        this.rejectTurn(turn, new RunnerAbortError());
+      };
+      options.signal?.addEventListener('abort', turn.onAbort, { once: true });
+
+      options.onProgress?.({ phase: 'thinking' });
+      if (writeJsonLine(this.child, { id: 'curio-prompt', type: 'prompt', message: options.prompt })) return;
+      // stdin is already closed. A reused process that cannot accept the turn is retried on a
+      // fresh process; a freshly spawned one is a plain exit failure.
+      const gone = this.reused && !turn.sawRpcOutput;
+      this.evict();
+      this.rejectTurn(
+        turn,
+        gone
+          ? new PiRpcWorkerGoneError()
+          : new RunnerExitError(bin, null, null, 'pi rpc stdin closed before the prompt was sent'),
+      );
+    });
+  }
+
+  /** Stop the process and make sure it never returns to the idle pool. */
+  evict(): void {
+    removeWarmPiWorker(this);
+    this.clearIdleTimer();
+    terminateChild(this.child);
+  }
+
+  /** Returns this process to the idle pool (LRU eviction of same-agent workers when at capacity). */
+  releaseToPool(): void {
+    if (this.closed || this.turn !== null) return;
+    const ttlMs = this.settings.idleTtlMs;
+    const capacity = this.settings.maxWorkers;
+    if (warmPoolSuspended || capacity <= 0 || ttlMs <= 0 || warmPiWorkers.has(this.poolKey())) {
+      terminateChild(this.child);
       return;
     }
+    const sameScope = warmWorkerScopeKeys(this.scope);
+    while (sameScope.length >= capacity) {
+      const victimKey = sameScope.shift()!;
+      warmPiWorkers.get(victimKey)?.evict();
+    }
+    warmPiWorkers.set(this.poolKey(), this);
+    this.idleTimer = setTimeout(() => this.evict(), ttlMs);
+    this.idleTimer.unref?.();
+    // An idle worker must never keep the daemon (or a test process) alive by itself.
+    this.setHandlesRef(false);
+  }
 
-    const child = spawn(bin, args, {
-      cwd: options.cwd,
-      stdio: ['pipe', 'pipe', 'pipe'],
-      env: options.env ?? process.env,
-      detached: process.platform !== 'win32',
-    });
+  private poolKey(): string {
+    return poolKeyFor(this.child);
+  }
 
-    const splitter = new LfLineSplitter();
-    const deltaText = new BoundedText(maxOutputBytes);
-    const rawStdout = new BoundedText(maxOutputBytes);
-    const stderrBuf = new BoundedText(Math.min(maxOutputBytes, 64 * 1024));
-    const stats = new RunStats();
-    let lastAssistantText = '';
-    let settled = false;
-    let sawRpcOutput = false;
-    let rpcSettledReply: string | null = null;
-    let rpcSettledError: Error | null = null;
+  private clearIdleTimer(): void {
+    if (this.idleTimer !== null) {
+      clearTimeout(this.idleTimer);
+      this.idleTimer = null;
+    }
+  }
 
-    const cleanup = (): void => {
-      clearTimeout(timeoutTimer);
-      options.signal?.removeEventListener('abort', onAbort);
+  private clearSettleDrainTimer(): void {
+    if (this.settleDrainTimer !== null) {
+      clearTimeout(this.settleDrainTimer);
+      this.settleDrainTimer = null;
+    }
+  }
+
+  private setHandlesRef(ref: boolean): void {
+    for (const handle of [this.child, this.child.stdin, this.child.stdout, this.child.stderr]) {
+      setHandleRef(handle, ref);
+    }
+  }
+
+  private onStdout(chunk: Buffer): void {
+    const turn = this.turn;
+    if (!turn || turn.completed) return; // Output between turns belongs to the previous turn and is dropped.
+    if (turn.settled && turn.rpcSettledReply !== null) {
+      // Trailing notifications of the finished turn: consume, never attribute to the next turn.
+      if (this.settleDrainTimer !== null) {
+        clearTimeout(this.settleDrainTimer);
+        this.settleDrainTimer = setTimeout(() => {
+          this.settleDrainTimer = null;
+          this.finishSettledTurn(turn);
+        }, PI_RPC_SETTLE_DRAIN_MS);
+      }
+      return;
+    }
+    turn.rawStdout.append(chunk.toString('utf8'));
+    for (const line of this.splitter.push(chunk)) this.handleLine(turn, line);
+  }
+
+  private handleLine(turn: PiRpcTurn, line: string): void {
+    if (turn.completed) return;
+    const ev = parsePiRpcLine(line);
+    if (ev.kind !== 'ignore') turn.sawRpcOutput = true;
+    if (turn.settled) return;
+    if (ev.kind === 'progress') {
+      turn.options.onProgress?.({ phase: ev.phase, detail: ev.detail });
+    } else if (ev.kind === 'tool_start') {
+      if (turn.stats.start(ev.toolCallId, ev.toolName, ev.detail)) {
+        turn.options.onProgress?.({ phase: 'working', detail: ev.detail });
+      }
+    } else if (ev.kind === 'tool_failed') {
+      turn.stats.fail(ev.toolCallId, ev.toolName);
+    } else if (ev.kind === 'text_delta') {
+      turn.deltaText.append(ev.delta);
+    } else if (ev.kind === 'assistant_message') {
+      turn.lastAssistantText = ev.text;
+      turn.usage.addMessageUsage(ev.usage);
+    } else if (ev.kind === 'assistant_discarded') {
+      if (ev.aborted) turn.stats.aborted = true;
+    } else if (ev.kind === 'retry') {
+      turn.lastAssistantText = '';
+      turn.options.onProgress?.({ phase: 'thinking', detail: 'retrying' });
+    } else if (ev.kind === 'settled') {
+      if (ev.aborted) turn.stats.aborted = true;
+      turn.usage.setTotal(ev.usage);
+      turn.rpcSettledReply = ev.text || turn.lastAssistantText || turn.deltaText.value();
+      this.settleTurn(turn);
+    } else if (ev.kind === 'error') {
+      turn.rpcSettledError = new Error(`pi rpc error: ${ev.message}`);
+      turn.settled = true;
+      turn.completed = true;
+      this.evict();
+      this.rejectTurn(turn, new RunnerExitError(turn.options.bin ?? 'pi', null, null, turn.rpcSettledError.message, turn.stats.failedTool));
+    }
+  }
+
+  /**
+   * A clean settle (reply, no error, not aborted, real RPC output) may keep the process warm:
+   * after a short quiet drain the turn resolves and the process returns to the idle pool.
+   * Anything else stops the process and resolves when it has closed.
+   */
+  private settleTurn(turn: PiRpcTurn): void {
+    turn.settled = true;
+    this.clearTurnTimeout(turn);
+    this.detachAbort(turn);
+    const poolable =
+      this.settings.maxWorkers > 0 &&
+      turn.sawRpcOutput &&
+      !turn.stats.aborted &&
+      turn.rpcSettledError === null;
+    if (poolable) {
+      this.settleDrainTimer = setTimeout(() => {
+        this.settleDrainTimer = null;
+        this.finishSettledTurn(turn);
+      }, PI_RPC_SETTLE_DRAIN_MS);
+      return;
+    }
+    turn.completed = true;
+    this.evict();
+    // Resolves on `close` (trailing output is flushed first), as before the warm pool existed.
+    try {
+      this.child.stdin?.end();
+    } catch {
+      // Ignore closed pipe.
+    }
+  }
+
+  private finishSettledTurn(turn: PiRpcTurn): void {
+    if (turn.completed) return;
+    turn.completed = true;
+    const reply = turn.rpcSettledReply ?? '';
+    this.turn = null;
+    turn.resolve(this.buildResult(turn, reply));
+    this.releaseToPool();
+  }
+
+  /** The run itself is over; its wall-clock timeout and abort listener no longer apply. */
+  private clearTurnTimeout(turn: PiRpcTurn): void {
+    if (turn.timeoutTimer !== null) clearTimeout(turn.timeoutTimer);
+    turn.timeoutTimer = null;
+  }
+
+  private detachAbort(turn: PiRpcTurn): void {
+    if (turn.onAbort) turn.options.signal?.removeEventListener('abort', turn.onAbort);
+    turn.onAbort = null;
+  }
+
+  private buildResult(turn: PiRpcTurn, replyText: string): RunnerResult {
+    const sessionId = pathForPiSession(turn.options);
+    recordSession(turn.options.state, turn.options.slug, sessionId);
+    const usage = turn.usage.resolve();
+    return {
+      replyText: replyText.trim(),
+      sessionId,
+      stepCount: turn.stats.stepCount,
+      failedTool: turn.stats.failedTool,
+      aborted: turn.stats.aborted,
+      ...(usage ? { usage } : {}),
     };
+  }
 
-    const finishResolve = (replyText: string): void => {
-      if (settled) return;
-      settled = true;
-      cleanup();
-      recordSession(options.state, options.slug, sessionId);
-      resolve({
-        replyText: replyText.trim(),
-        sessionId,
-        stepCount: stats.stepCount,
-        failedTool: stats.failedTool,
-        aborted: stats.aborted,
-      });
+  /** Reject `turn` unless it already completed; the process is expected to have been evicted. */
+  private rejectTurn(turn: PiRpcTurn, error: Error): void {
+    if (turn.completed) return;
+    turn.completed = true;
+    turn.settled = true;
+    this.clearTurnTimeout(turn);
+    this.detachAbort(turn);
+    this.clearSettleDrainTimer();
+    this.turn = null;
+    turn.reject(error);
+  }
+
+  private onError(error: Error): void {
+    const turn = this.turn;
+    if (!turn) {
+      // An idle worker's process failed; it is simply dropped from the pool.
+      removeWarmPiWorker(this);
+      this.clearIdleTimer();
+      return;
+    }
+    this.evict();
+    this.rejectTurn(turn, asSpawnError(turn.options.bin ?? 'pi', error));
+  }
+
+  private onClose(code: number | null, signal: NodeJS.Signals | null): void {
+    this.closed = true;
+    this.clearIdleTimer();
+    this.clearSettleDrainTimer();
+    const turn = this.turn;
+    if (!turn) {
+      removeWarmPiWorker(this);
+      return;
+    }
+    for (const line of this.splitter.flush()) this.handleLine(turn, line);
+    if (turn.completed) return;
+    const bin = turn.options.bin ?? 'pi';
+    if (turn.rpcSettledReply !== null) {
+      turn.completed = true;
+      this.turn = null;
+      turn.resolve(this.buildResult(turn, turn.rpcSettledReply));
+      return;
+    }
+    if (turn.rpcSettledError) {
+      this.rejectTurn(
+        turn,
+        new RunnerExitError(bin, code, signal, turn.rpcSettledError.message, turn.stats.failedTool),
+      );
+      return;
+    }
+    if (this.reused && !turn.sawRpcOutput) {
+      // The previous turn's process exited right after settling (a one-shot binary, or it was
+      // killed while idle): nothing was processed, so the caller resends on a fresh process.
+      this.rejectTurn(turn, new PiRpcWorkerGoneError());
+      return;
+    }
+    const errText = turn.stderrBuf.value().trim();
+    if (code === 0) {
+      // A wrapper binary that never spoke RPC but exited cleanly: treat plain stdout as the reply.
+      const reply = turn.sawRpcOutput ? turn.lastAssistantText || turn.deltaText.value() : turn.rawStdout.value();
+      turn.completed = true;
+      this.turn = null;
+      turn.resolve(this.buildResult(turn, reply));
+      return;
+    }
+    const err = new RunnerExitError(bin, code, signal, errText, turn.stats.failedTool) as RunnerExitError & {
+      rpcFallbackEligible?: boolean;
     };
+    if (!turn.sawRpcOutput && isRpcUnsupportedFailure(errText)) {
+      err.rpcFallbackEligible = true;
+    }
+    this.rejectTurn(turn, err);
+  }
+}
 
-    const finishReject = (err: Error): void => {
-      if (settled) return;
-      settled = true;
-      cleanup();
-      reject(err);
-    };
+/** Idle warm workers keyed by pool key (see `poolKeyFor`). */
+const warmPiWorkers = new Map<string, PiRpcWorker>();
+/**
+ * False after `disposeWarmWorkers()` until the next run starts: a turn that settles while the
+ * daemon is stopping must not put its process back into the pool after the pool was emptied.
+ */
+let warmPoolSuspended = false;
 
-    const beginGracefulStop = (): void => {
-      try {
-        child.stdin?.end();
-      } catch {
-        // Ignore closed pipe.
-      }
-      terminateChild(child, 250);
-    };
+/**
+ * Stable pool key of a worker: the fingerprint of its first turn (session, model, cwd, env, ...)
+ * so a later turn with the same `piWorkerKeyFor` fingerprint finds exactly this process.
+ */
+const workerPoolKeys = new WeakMap<ChildProcess, string>();
 
-    const onAbort = (): void => {
-      if (settled) return;
-      options.onProgress?.({ phase: 'cancelled' });
-      writeJsonLine(child, { id: 'curio-abort', type: 'abort' });
-      terminateChild(child, KILL_GRACE_MS);
-      finishReject(new RunnerAbortError());
-    };
+function poolKeyFor(child: ChildProcess): string {
+  return workerPoolKeys.get(child) ?? '';
+}
 
-    const timeoutTimer = setTimeout(() => {
-      if (settled) return;
-      writeJsonLine(child, { id: 'curio-abort', type: 'abort' });
-      terminateChild(child, KILL_GRACE_MS);
-      finishReject(new RunnerTimeoutError(timeoutMs));
-    }, timeoutMs);
-    timeoutTimer.unref?.();
+/** Keys of the idle workers belonging to `scope`, least recently used first. */
+function warmWorkerScopeKeys(scope: string): string[] {
+  return [...warmPiWorkers.entries()]
+    .filter(([, worker]) => worker.scopeKey() === scope)
+    .sort(([, a], [, b]) => a.lastUsedAtMs() - b.lastUsedAtMs())
+    .map(([key]) => key);
+}
 
-    options.signal?.addEventListener('abort', onAbort, { once: true });
+function removeWarmPiWorker(worker: PiRpcWorker): void {
+  const key = poolKeyFor(worker.child);
+  if (key && warmPiWorkers.get(key) === worker) warmPiWorkers.delete(key);
+}
 
-    const handleLine = (line: string): void => {
-      if (settled || rpcSettledReply !== null || rpcSettledError !== null) return;
-      const ev = parsePiRpcLine(line);
-      if (ev.kind !== 'ignore') sawRpcOutput = true;
-      if (ev.kind === 'progress') {
-        options.onProgress?.({ phase: ev.phase, detail: ev.detail });
-      } else if (ev.kind === 'tool_start') {
-        if (stats.start(ev.toolCallId, ev.toolName, ev.detail)) {
-          options.onProgress?.({ phase: 'working', detail: ev.detail });
-        }
-      } else if (ev.kind === 'tool_failed') {
-        stats.fail(ev.toolCallId, ev.toolName);
-      } else if (ev.kind === 'text_delta') {
-        deltaText.append(ev.delta);
-      } else if (ev.kind === 'assistant_message') {
-        lastAssistantText = ev.text;
-      } else if (ev.kind === 'assistant_discarded') {
-        if (ev.aborted) stats.aborted = true;
-      } else if (ev.kind === 'retry') {
-        lastAssistantText = '';
-        options.onProgress?.({ phase: 'thinking', detail: 'retrying' });
-      } else if (ev.kind === 'settled') {
-        if (ev.aborted) stats.aborted = true;
-        rpcSettledReply = ev.text || lastAssistantText || deltaText.value();
-        beginGracefulStop();
-      } else if (ev.kind === 'error') {
-        rpcSettledError = new Error(`pi rpc error: ${ev.message}`);
-        beginGracefulStop();
-      }
-    };
+/** Take the idle worker matching `key` for a new turn, if one is pooled. */
+function takeWarmPiWorker(key: string | null): PiRpcWorker | null {
+  if (!key) return null;
+  const worker = warmPiWorkers.get(key);
+  if (!worker || !worker.isIdle()) return null;
+  warmPiWorkers.delete(key);
+  worker.takeFromPool();
+  return worker;
+}
 
-    child.stdout?.on('data', (chunk: Buffer) => {
-      rawStdout.append(chunk.toString('utf8'));
-      for (const line of splitter.push(chunk)) {
-        handleLine(line);
-      }
-    });
+/** Number of idle `pi --mode rpc` processes currently kept warm. */
+export function warmWorkerCount(): number {
+  return warmPiWorkers.size;
+}
 
-    child.stderr?.on('data', (chunk: Buffer) => {
-      stderrBuf.append(chunk.toString('utf8'));
-    });
+/**
+ * Terminate every idle warm worker (in-flight runs are untouched: they never sit in the pool).
+ * Pooling resumes with the next run that starts afterwards.
+ */
+export function disposeWarmWorkers(): number {
+  warmPoolSuspended = true;
+  const workers = [...warmPiWorkers.values()];
+  warmPiWorkers.clear();
+  for (const worker of workers) worker.evict();
+  return workers.length;
+}
 
-    child.on('error', (err) => {
-      finishReject(asSpawnError(bin, err));
-    });
+// Never leave detached warm workers behind when the daemon process itself exits.
+process.once('exit', () => {
+  for (const worker of warmPiWorkers.values()) killProcessGroup(worker.child.pid, 'SIGTERM');
+});
 
-    child.on('close', (code, signal) => {
-      if (settled) return;
-      for (const line of splitter.flush()) {
-        handleLine(line);
-      }
-      if (settled) return;
-      if (rpcSettledError) {
-        finishReject(new RunnerExitError(bin, code, signal, rpcSettledError.message, stats.failedTool));
-        return;
-      }
-      if (rpcSettledReply !== null) {
-        finishResolve(rpcSettledReply);
-        return;
-      }
-      const errText = stderrBuf.value().trim();
-      if (code === 0) {
-        // A wrapper binary that never spoke RPC but exited cleanly: treat plain stdout as the reply.
-        const reply = sawRpcOutput ? lastAssistantText || deltaText.value() : rawStdout.value();
-        finishResolve(reply);
-      } else {
-        const err = new RunnerExitError(bin, code, signal, errText, stats.failedTool) as RunnerExitError & {
-          rpcFallbackEligible?: boolean;
-        };
-        if (!sawRpcOutput && isRpcUnsupportedFailure(errText)) {
-          err.rpcFallbackEligible = true;
-        }
-        finishReject(err);
-      }
-    });
-
-    options.onProgress?.({ phase: 'thinking' });
-    writeJsonLine(child, { id: 'curio-prompt', type: 'prompt', message: options.prompt });
+function spawnPiRpcWorker(options: RunnerRunOptions, key: string | null, settings: PiWarmPoolSettings): PiRpcWorker {
+  const child = spawn(options.bin ?? 'pi', buildPiRpcArgs(options), {
+    cwd: options.cwd,
+    stdio: ['pipe', 'pipe', 'pipe'],
+    env: options.env ?? process.env,
+    detached: process.platform !== 'win32',
   });
+  if (key) workerPoolKeys.set(child, key);
+  return new PiRpcWorker(child, options.agentName ?? '', settings);
+}
+
+/**
+ * Run one `pi --mode rpc` turn. With the warm pool enabled, a turn whose fingerprint matches an
+ * idle worker is written to that process's stdin; a reused process that exits before responding
+ * is retried exactly once on a fresh process.
+ */
+async function runPiRpc(options: RunnerRunOptions): Promise<RunnerResult> {
+  if (options.signal?.aborted) throw new RunnerAbortError();
+  warmPoolSuspended = false;
+  const settings = piWarmPoolSettings(options);
+  const key = settings.maxWorkers > 0 ? piWorkerKeyFor(options) : null;
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    const worker = attempt === 0 ? takeWarmPiWorker(key) : null;
+    if (worker) {
+      try {
+        return await worker.runTurn(options);
+      } catch (error) {
+        if (error instanceof PiRpcWorkerGoneError) continue;
+        throw error;
+      }
+    }
+    return await spawnPiRpcWorker(options, key, settings).runTurn(options);
+  }
+  throw new PiRpcWorkerGoneError();
 }
 
 async function runPiPrintFallback(options: RunnerRunOptions): Promise<RunnerResult> {
@@ -783,8 +1277,8 @@ export function buildClaudeArgs(
 
 export type ClaudeStreamEvent =
   | { kind: 'init'; sessionId?: string | undefined }
-  | { kind: 'assistant'; sessionId?: string | undefined; text?: string | undefined; toolName?: string | undefined }
-  | { kind: 'result'; sessionId?: string | undefined; text: string; isError: boolean }
+  | { kind: 'assistant'; sessionId?: string | undefined; text?: string | undefined; toolName?: string | undefined; usage?: RunnerTokenUsage }
+  | { kind: 'result'; sessionId?: string | undefined; text: string; isError: boolean; usage?: RunnerTokenUsage }
   | { kind: 'ignore' };
 
 export function parseClaudeStreamLine(line: string): ClaudeStreamEvent {
@@ -817,15 +1311,21 @@ export function parseClaudeStreamLine(line: string): ClaudeStreamEvent {
       }
     }
     const text = extractTextFromContent(content);
-    return { kind: 'assistant', sessionId, text: text || undefined, toolName };
+    const usage = parseTokenUsage(message?.usage, message?.model);
+    const assistant: ClaudeStreamEvent = { kind: 'assistant', sessionId, text: text || undefined, toolName };
+    if (usage) assistant.usage = usage;
+    return assistant;
   }
   if (type === 'result') {
-    return {
+    const usage = parseTokenUsage(obj.usage, obj.model);
+    const result: ClaudeStreamEvent = {
       kind: 'result',
       sessionId,
       text: asString(obj.result) ?? '',
       isError: obj.is_error === true,
     };
+    if (usage) result.usage = usage;
+    return result;
   }
   return { kind: 'ignore' };
 }
@@ -866,6 +1366,7 @@ function runClaudeOnce(options: RunnerRunOptions, forceResume: boolean): Promise
         const stderrBuf = new BoundedText(Math.min(maxOutputBytes, 64 * 1024));
         const fallbackRaw = new BoundedText(maxOutputBytes);
         const stats = new RunStats();
+        const usage = new UsageTracker();
         let sessionId =
           getSessionId(options.state, options.slug) ??
           sessionUuidFor(options.agentName ?? 'claude', options.slug, options.sessionSeed);
@@ -907,11 +1408,13 @@ function runClaudeOnce(options: RunnerRunOptions, forceResume: boolean): Promise
               const detail = truncateDetail(ev.toolName);
               if (stats.start(undefined, ev.toolName, detail)) options.onProgress?.({ phase: 'working', detail });
             }
+            usage.addMessageUsage(ev.usage);
             if (ev.text) assistantText = ev.text;
           } else if (ev.kind === 'result') {
             if (ev.sessionId) sessionId = ev.sessionId;
             resultText = ev.text;
             resultIsError = ev.isError;
+            usage.setTotal(ev.usage);
           } else if (line.trim() && !line.trim().startsWith('{')) {
             fallbackRaw.append(`${line}\n`);
           }
@@ -936,7 +1439,13 @@ function runClaudeOnce(options: RunnerRunOptions, forceResume: boolean): Promise
           if (code === 0 && !resultIsError) {
             recordSession(options.state, options.slug, sessionId);
             const finalText = (resultText ?? assistantText) || fallbackRaw.value();
-            resolve({ replyText: finalText.trim(), sessionId, stepCount: stats.stepCount });
+            const totalUsage = usage.resolve();
+            resolve({
+              replyText: finalText.trim(),
+              sessionId,
+              stepCount: stats.stepCount,
+              ...(totalUsage ? { usage: totalUsage } : {}),
+            });
           } else {
             const detail = (resultIsError && resultText ? resultText : stderrBuf.value()).trim();
             reject(new ClaudeRunFailure(bin, code, signal, detail, resumed));
@@ -983,6 +1492,8 @@ export type CodexJsonEvent =
   | { kind: 'thread_started'; threadId: string }
   | { kind: 'progress'; phase: 'thinking' | 'working'; detail?: string | undefined }
   | { kind: 'message'; text: string }
+  /** `turn.completed` token totals for the run. */
+  | { kind: 'usage'; usage: RunnerTokenUsage }
   | { kind: 'error'; message: string }
   | { kind: 'ignore' };
 
@@ -1032,6 +1543,11 @@ export function parseCodexJsonLine(line: string): CodexJsonEvent {
       if (text) return { kind: 'message', text };
     }
   }
+  if (type === 'turn.completed') {
+    const usage = parseTokenUsage(obj.usage);
+    if (usage) return { kind: 'usage', usage };
+    return { kind: 'ignore' };
+  }
   if (type === 'turn.failed' || type === 'error') {
     const errObj = asRecord(obj.error);
     const message = asString(errObj?.message) ?? asString(obj.message) ?? 'Codex turn failed.';
@@ -1066,6 +1582,7 @@ export function createCodexRunner(): RunnerAdapter {
         const stderrBuf = new BoundedText(Math.min(maxOutputBytes, 64 * 1024));
         const fallbackRaw = new BoundedText(maxOutputBytes);
         const stats = new RunStats();
+        const usage = new UsageTracker();
         let threadId = getSessionId(options.state, options.slug);
         let lastMessage = '';
         let jsonError: string | undefined;
@@ -1105,6 +1622,8 @@ export function createCodexRunner(): RunnerAdapter {
             }
           } else if (ev.kind === 'message') {
             lastMessage = ev.text;
+          } else if (ev.kind === 'usage') {
+            usage.setTotal(ev.usage);
           } else if (ev.kind === 'error') {
             jsonError = ev.message;
           } else if (line.trim() && !line.trim().startsWith('{')) {
@@ -1131,7 +1650,13 @@ export function createCodexRunner(): RunnerAdapter {
           if (code === 0 && !jsonError) {
             recordSession(options.state, options.slug, threadId);
             const finalText = lastMessage || fallbackRaw.value();
-            resolve({ replyText: finalText.trim(), sessionId: threadId, stepCount: stats.stepCount });
+            const totalUsage = usage.resolve();
+            resolve({
+              replyText: finalText.trim(),
+              sessionId: threadId,
+              stepCount: stats.stepCount,
+              ...(totalUsage ? { usage: totalUsage } : {}),
+            });
           } else {
             const detail = (jsonError ?? stderrBuf.value()).trim();
             reject(new RunnerExitError(bin, code, signal, detail));
@@ -1165,7 +1690,7 @@ export function buildOpencodeArgs(
 }
 
 export type OpencodeParsedLine =
-  | { kind: 'text'; text: string; sessionId?: string | undefined }
+  | { kind: 'text'; text: string; sessionId?: string | undefined; usage?: RunnerTokenUsage }
   | { kind: 'progress'; phase: 'thinking' | 'working'; detail?: string | undefined; sessionId?: string | undefined }
   | { kind: 'error'; message: string; sessionId?: string | undefined }
   | { kind: 'meta'; sessionId?: string | undefined }
@@ -1189,6 +1714,9 @@ export function parseOpencodeLine(line: string): OpencodeParsedLine {
 
   if (type === 'text') {
     const text = asString(part?.text) ?? asString(obj.text) ?? '';
+    // `part.tokens` is the session-cumulative usage at this message (cache: { read, write }).
+    const usage = parseTokenUsage(part?.tokens ?? obj.tokens, part?.model ?? obj.model ?? obj.modelID);
+    if (usage) return { kind: 'text', text, sessionId, usage };
     return { kind: 'text', text, sessionId };
   }
   if (type === 'tool_use' || type === 'tool') {
@@ -1233,6 +1761,7 @@ export function createOpencodeRunner(): RunnerAdapter {
         const rawText = new BoundedText(maxOutputBytes);
         const stderrBuf = new BoundedText(Math.min(maxOutputBytes, 64 * 1024));
         const stats = new RunStats();
+        const usage = new UsageTracker();
         let sessionId = getSessionId(options.state, options.slug);
         let jsonError: string | undefined;
         let sawJson = false;
@@ -1270,6 +1799,7 @@ export function createOpencodeRunner(): RunnerAdapter {
           if (ev.kind === 'text') {
             sawJson = true;
             jsonText.append(ev.text);
+            usage.setTotal(ev.usage);
           } else if (ev.kind === 'progress') {
             sawJson = true;
             if (ev.phase === 'working') {
@@ -1302,7 +1832,13 @@ export function createOpencodeRunner(): RunnerAdapter {
           if (code === 0 && !jsonError) {
             recordSession(options.state, options.slug, sessionId);
             const finalText = sawJson ? jsonText.value() || rawText.value() : rawText.value();
-            resolve({ replyText: finalText.trim(), sessionId, stepCount: stats.stepCount });
+            const totalUsage = usage.resolve();
+            resolve({
+              replyText: finalText.trim(),
+              sessionId,
+              stepCount: stats.stepCount,
+              ...(totalUsage ? { usage: totalUsage } : {}),
+            });
           } else {
             const detail = (jsonError ?? stderrBuf.value()).trim();
             reject(new RunnerExitError(bin, code, signal, detail));

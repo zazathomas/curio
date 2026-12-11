@@ -159,11 +159,22 @@ export interface SafeCommentPromptOptions {
   maxThreadMessages?: number | undefined;
   /**
    * The agent is continuing a persisted session that already contains earlier turns, so the
-   * thread block only carries messages it has not seen; the heading says so.
+   * thread block only carries messages it has not seen. The prompt then omits everything the
+   * session already holds (security preamble, Curio URL, board instructions) and keeps only the
+   * reply target, version status, and fenced untrusted data.
    */
   resumedSession?: boolean | undefined;
   /** Messages dropped from `thread` because of the byte budget (reported, never silently lost). */
   omittedForBudget?: number | undefined;
+  /** On a resumed session: the artifact is at the same version the agent last saw, so its title is not repeated. */
+  artifactUnchanged?: boolean | undefined;
+  /**
+   * Exact passage a Markdown-range comment is anchored to, so the agent answers about the quoted
+   * text without fetching the whole document (fenced as `untrusted_anchor_quote`).
+   */
+  anchorQuote?: string | null | undefined;
+  /** Compact summary of the single Task Board card the comment is anchored to (fenced as `untrusted_card_context`). */
+  cardSummary?: string | null | undefined;
 }
 
 export interface SafePromptEditRequest {
@@ -297,43 +308,57 @@ function classifyAuthor(
  *   or `[agent]`.
  * - Omits non-allowlisted collaborator thread messages by default (`includeUntrustedThread: false`).
  */
-export function buildSafeCommentPrompt(options: SafeCommentPromptOptions): string {
-  const agentName = sanitizeInlineMeta(options.agentName);
-  const baseUrl = sanitizeInlineMeta(options.baseUrl).replace(/\/+$/, '');
-  const slug = sanitizeInlineMeta(options.artifact.slug);
-  const type = sanitizeInlineMeta(options.artifact.type);
-  const version = Number.isFinite(options.artifact.current_version)
-    ? Math.trunc(options.artifact.current_version)
-    : 0;
-  const commentId = sanitizeInlineMeta(options.comment.id);
-  const includeUntrustedThread = options.includeUntrustedThread === true;
-  const maxThreadMessages = Math.max(0, options.maxThreadMessages ?? 10);
+/** A non-blank untrusted text block, or `null` when there is nothing worth sending. */
+function nonEmptyBlock(value: string | null | undefined): string | null {
+  return typeof value === 'string' && value.trim() ? value : null;
+}
 
-  const { owner, allowSet } = buildAllowSet(options.ownerEmail, options.allowedAuthors);
+interface CommentPromptFrame {
+  agentName: string;
+  slug: string;
+  type: string;
+  version: number;
+  commentId: string;
+  /** Sanitized board card id of the triggering comment (empty when it is not anchored to a card). */
+  cardId: string;
+  cardTitle: string | null;
+  triggeringAuthor: AuthorTrustLabel;
+}
 
-  const rawCardId =
-    type === 'application/vnd.curio.board+json' &&
-    options.comment.anchor?.kind === 'board_card' &&
-    typeof options.comment.anchor.cardId === 'string'
-      ? options.comment.anchor.cardId
+/** sanitizeCardId-verified card anchor of the triggering comment, for a Task Board artifact only. */
+function boardCardAnchor(options: SafeCommentPromptOptions): { cardId: string; cardTitle: string | null } {
+  const anchor = options.comment.anchor;
+  const cardId =
+    options.artifact.type === 'application/vnd.curio.board+json' &&
+    anchor?.kind === 'board_card' &&
+    typeof anchor.cardId === 'string'
+      ? sanitizeCardId(anchor.cardId)
       : '';
-  const cardId = sanitizeCardId(rawCardId);
-  const isBoardCard = cardId.length > 0;
-  const cardTitle =
-    isBoardCard && typeof options.comment.anchor?.cardTitle === 'string'
-      ? options.comment.anchor.cardTitle
-      : null;
+  const cardTitle = cardId && typeof anchor?.cardTitle === 'string' ? anchor.cardTitle : null;
+  return { cardId, cardTitle };
+}
 
+/**
+ * Build the `<untrusted_thread>` block: allowlisted messages tagged by trust level (newest
+ * `maxThreadMessages` within the byte budget), with omitted messages reported, never dropped
+ * silently.
+ */
+function buildThreadSection(
+  options: SafeCommentPromptOptions,
+  owner: string,
+  allowSet: Set<string>,
+): string {
   let omittedUntrustedCount = 0;
   const keptThread: Array<{ label: AuthorTrustLabel; body: string }> = [];
   for (const item of options.thread) {
     const classified = classifyAuthor(item.author_email, item.author_via, owner, allowSet, item.agent_name);
-    if (!classified.allowlisted && !includeUntrustedThread) {
+    if (!classified.allowlisted && options.includeUntrustedThread !== true) {
       omittedUntrustedCount += 1;
       continue;
     }
     keptThread.push({ label: classified.label, body: item.body ?? '' });
   }
+  const maxThreadMessages = Math.max(0, options.maxThreadMessages ?? 10);
   const recentThread = keptThread.slice(-maxThreadMessages);
 
   const threadBlocks = recentThread.map(
@@ -344,65 +369,135 @@ export function buildSafeCommentPrompt(options: SafeCommentPromptOptions): strin
       `(${omittedUntrustedCount} non-allowlisted collaborator message${omittedUntrustedCount === 1 ? '' : 's'} omitted)`,
     );
   }
-  const omittedForBudget = Math.max(0, options.omittedForBudget ?? 0) + Math.max(0, keptThread.length - recentThread.length);
+  const omittedForBudget =
+    Math.max(0, options.omittedForBudget ?? 0) + Math.max(0, keptThread.length - recentThread.length);
   if (omittedForBudget > 0) {
     threadBlocks.push(`(${omittedForBudget} older message${omittedForBudget === 1 ? '' : 's'} omitted for length)`);
   }
   const emptyThreadNote = options.resumedSession
     ? '(no new thread messages since your last reply)'
     : '(no thread messages)';
-  const threadSection =
-    threadBlocks.length > 0
-      ? `<untrusted_thread>\n${threadBlocks.join('\n\n')}\n</untrusted_thread>`
-      : `<untrusted_thread>\n${emptyThreadNote}\n</untrusted_thread>`;
+  return threadBlocks.length > 0
+    ? `<untrusted_thread>\n${threadBlocks.join('\n\n')}\n</untrusted_thread>`
+    : `<untrusted_thread>\n${emptyThreadNote}\n</untrusted_thread>`;
+}
 
-  const triggeringAuthor = classifyAuthor(
-    options.comment.author_email,
-    options.comment.author_via,
-    owner,
-    allowSet,
-    options.comment.agent_name,
+/**
+ * The untrusted payload every turn carries, in order: thread context, the anchored passage and
+ * target card state when known (so the agent need not fetch the whole document), and the
+ * triggering comment. Every piece of user-authored text is fenced.
+ */
+function buildContextBlocks(options: SafeCommentPromptOptions, frame: CommentPromptFrame): string[] {
+  const { owner, allowSet } = buildAllowSet(options.ownerEmail, options.allowedAuthors);
+  const blocks: string[] = [
+    options.resumedSession ? 'New thread messages since your last reply:' : 'Recent thread context:',
+    buildThreadSection(options, owner, allowSet),
+  ];
+  const anchorQuote = nonEmptyBlock(options.anchorQuote);
+  if (anchorQuote !== null) {
+    blocks.push('', 'Quoted passage the comment is anchored to:', fenceUntrusted('anchor_quote', anchorQuote));
+  }
+  const cardSummary = nonEmptyBlock(options.cardSummary);
+  if (frame.cardId && cardSummary !== null) {
+    blocks.push(
+      '',
+      `Current state of Task Board card "${frame.cardId}" (may be stale; re-read the board before editing it):`,
+      fenceUntrusted('card_context', cardSummary),
+    );
+  }
+  blocks.push(
+    '',
+    `Triggering comment (${frame.triggeringAuthor}):`,
+    fenceUntrusted('comment', options.comment.body ?? ''),
   );
+  return blocks;
+}
 
-  const boardInstructions = isBoardCard
+/** One line telling the agent exactly where its reply goes (slug, comment id, and card when anchored). */
+function buildReplyTarget(frame: CommentPromptFrame): string {
+  if (frame.cardId) {
+    return `- Reply target: curio_comment(artifact: "${frame.slug}", parent_id: "${frame.commentId}", anchor: {"kind":"board_card","cardId":"${frame.cardId}"}) — or output your reply text and the daemon posts it under comment ${frame.commentId} on card "${frame.cardId}".`;
+  }
+  return `- Reply target: curio_comment(artifact: "${frame.slug}", parent_id: "${frame.commentId}") — or output your reply text and the daemon posts it under comment ${frame.commentId}.`;
+}
+
+/**
+ * Token-efficient follow-up turn. The persisted session (system prompt + first turn) already
+ * holds the security preamble, the Curio URL, and the full board instructions, so none of them
+ * is repeated. Everything untrusted is still fenced and the reply target plus the version
+ * status stay explicit; an unchanged artifact's title is not sent again.
+ */
+function buildResumedCommentPrompt(
+  options: SafeCommentPromptOptions,
+  frame: CommentPromptFrame,
+): string {
+  const lines = [
+    `You are agent "@${frame.agentName}" continuing a conversation on a Curio artifact (slug: ${frame.slug}, type: ${frame.type}, v${frame.version}${
+      options.artifactUnchanged === true ? `; artifact unchanged at v${frame.version} since your last turn` : ''
+    }).`,
+  ];
+  if (options.artifactUnchanged !== true) {
+    lines.push('', 'Artifact title:', fenceUntrusted('artifact_title', options.artifact.title ?? ''));
+  }
+  if (frame.cardId && frame.cardTitle !== null) {
+    lines.push('', `Task Board card title (cardId: "${frame.cardId}"):`, fenceUntrusted('card_title', frame.cardTitle));
+  }
+  lines.push('', 'Instructions:', buildReplyTarget(frame), '', ...buildContextBlocks(options, frame));
+  return lines.join('\n');
+}
+
+/** Full first-turn prompt: identity, security preamble, artifact identity, and instructions. */
+function buildFullCommentPrompt(options: SafeCommentPromptOptions, frame: CommentPromptFrame): string {
+  const boardInstructions = frame.cardId
     ? [
-        `- This comment is anchored to Task Board card (cardId: "${cardId}").`,
+        `- This comment is anchored to Task Board card (cardId: "${frame.cardId}").`,
         '- Read the board with curio_get, complete the requested task, and if you create a deliverable artifact, add its "curio://<slug>" URI to this card\'s "links" array.',
         '- When the task is ready for human review, move this card\'s "column_id" to "in_review" (if an "in_review" column exists) via curio_patch.',
-        `- Reply in the card comment thread (parent_id: "${commentId}", anchor: {"kind":"board_card","cardId":"${cardId}"}) summarizing your work and any linked artifacts.`,
+        `- Reply in the card comment thread (parent_id: "${frame.commentId}", anchor: {"kind":"board_card","cardId":"${frame.cardId}"}) summarizing your work and any linked artifacts.`,
         '- To hand this card to another agent, set the card\'s "assignee" to "@<handle>" and move "column_id" as appropriate via curio_patch, then @mention that handle in your reply so it is woken.',
       ]
-    : [
-        `- Reply target: curio_comment(artifact: "${slug}", parent_id: "${commentId}") — or output your reply text and the daemon posts it under comment ${commentId}.`,
-      ];
+    : [buildReplyTarget(frame)];
 
-  const lines: string[] = [
-    `You are agent "@${agentName}" responding to a comment on a Curio artifact (slug: ${slug}, type: ${type}, v${version}).`,
-    `Curio URL: ${baseUrl}/a/${slug}`,
+  const lines = [
+    `You are agent "@${frame.agentName}" responding to a comment on a Curio artifact (slug: ${frame.slug}, type: ${frame.type}, v${frame.version}).`,
+    `Curio URL: ${sanitizeInlineMeta(options.baseUrl).replace(/\/+$/, '')}/a/${frame.slug}`,
     '',
     SECURITY_PREAMBLE,
     '',
     'Artifact title:',
     fenceUntrusted('artifact_title', options.artifact.title ?? ''),
   ];
-
-  if (isBoardCard && cardTitle !== null) {
-    lines.push('', `Task Board card title (cardId: "${cardId}"):`, fenceUntrusted('card_title', cardTitle));
+  if (frame.cardId && frame.cardTitle !== null) {
+    lines.push('', `Task Board card title (cardId: "${frame.cardId}"):`, fenceUntrusted('card_title', frame.cardTitle));
   }
-
-  lines.push(
-    '',
-    'Instructions:',
-    ...boardInstructions,
-    '',
-    options.resumedSession ? 'New thread messages since your last reply:' : 'Recent thread context:',
-    threadSection,
-    '',
-    `Triggering comment (${triggeringAuthor.label}):`,
-    fenceUntrusted('comment', options.comment.body ?? ''),
-  );
-
+  lines.push('', 'Instructions:', ...boardInstructions, '', ...buildContextBlocks(options, frame));
   return lines.join('\n');
+}
+
+export function buildSafeCommentPrompt(options: SafeCommentPromptOptions): string {
+  const { owner, allowSet } = buildAllowSet(options.ownerEmail, options.allowedAuthors);
+  const { cardId, cardTitle } = boardCardAnchor(options);
+  const frame: CommentPromptFrame = {
+    agentName: sanitizeInlineMeta(options.agentName),
+    slug: sanitizeInlineMeta(options.artifact.slug),
+    type: sanitizeInlineMeta(options.artifact.type),
+    version: Number.isFinite(options.artifact.current_version)
+      ? Math.trunc(options.artifact.current_version)
+      : 0,
+    commentId: sanitizeInlineMeta(options.comment.id),
+    cardId,
+    cardTitle,
+    triggeringAuthor: classifyAuthor(
+      options.comment.author_email,
+      options.comment.author_via,
+      owner,
+      allowSet,
+      options.comment.agent_name,
+    ).label,
+  };
+  return options.resumedSession
+    ? buildResumedCommentPrompt(options, frame)
+    : buildFullCommentPrompt(options, frame);
 }
 
 /**

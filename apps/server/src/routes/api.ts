@@ -50,6 +50,7 @@ import {
   artifactMaxVersionsSchema,
   artifactExpirySchema,
   agentHeartbeatSchema,
+  agentHeartbeatBatchSchema,
   agentProgressSchema,
   agentRunSchema,
   reactionSchema,
@@ -107,7 +108,7 @@ import type { ProposalService } from '../services/proposals.js';
 import type { ActivityService } from '../services/activity.js';
 import type { BacklinkService } from '../services/backlinks.js';
 import type { RefreshService } from '../services/refresh.js';
-import type { AgentRegistry } from '../services/agentRegistry.js';
+import { AGENT_ONLINE_TTL_MS, type AgentRegistry } from '../services/agentRegistry.js';
 import type { AgentInboxService } from '../services/agentInbox.js';
 import type { ReviewInboxService } from '../services/reviewInbox.js';
 import type { BrowserCheckService } from '../services/browserChecks.js';
@@ -267,7 +268,10 @@ export function agentRouteRule(method: string, path: string): AgentRouteRule {
     return action === 'download' ? SCOPE.EXPORT : SCOPE.READ;
   }
   if (action === undefined) return method === 'DELETE' ? SCOPE.DELETE : SCOPE.WRITE;
-  if (action === 'comments') return SCOPE.COMMENT;
+  if (action === 'comments') {
+    // Retrying an agent run re-dispatches work to agents; like 🚫, it is a person's decision.
+    return segments[4] === 'retry' ? 'human' : SCOPE.COMMENT;
+  }
   if (action === 'pending-edits') {
     return method === 'GET' || method === 'HEAD' ? SCOPE.READ : SCOPE.COMMENT;
   }
@@ -1644,6 +1648,12 @@ export function apiRoutes(deps: ApiDeps): Hono<AppEnv> {
     return c.json(await deps.comments.remove(actor, c.req.param('slug'), c.req.param('id')));
   });
 
+  // Human-only (agentRouteRule): ask the agents to retry a failed or cancelled run on a comment.
+  app.post('/api/v1/artifacts/:slug/comments/:id/retry', async (c) => {
+    const actor = requireActor(c);
+    return c.json(await deps.comments.retryAgentRun(actor, c.req.param('slug'), c.req.param('id')));
+  });
+
   /* ---------------------- reactions & mentions (M25) ---------------------- */
 
   app.post('/api/v1/artifacts/:slug/comments/:id/reactions', async (c) => {
@@ -1667,11 +1677,34 @@ export function apiRoutes(deps: ApiDeps): Hono<AppEnv> {
 
   /* ------------------ connected always-on agents ------------------ */
 
+  /** Handles the caller currently has registered (online or seen in the last 24 h), for the response of both heartbeat shapes. */
+  async function registeredHandles(actor: Actor & { userId: string }): Promise<string[]> {
+    return (await deps.agents.listForUser(actor.userId)).map((agent) => agent.handle);
+  }
+
+  /**
+   * Presence ping for always-on daemons. A single agent sends `agentHeartbeatSchema` and gets
+   * `{ agent, ttl_ms, known_handles }`; a daemon running several sends
+   * `agentHeartbeatBatchSchema` and gets `{ agents, results, known_handles, ttl_ms }`, where
+   * `results` carries one outcome per handle in input order so a handle another daemon holds
+   * (409 `handle_in_use`) never drops the rest of the batch.
+   */
   app.post('/api/v1/agents/heartbeat', async (c) => {
     const actor = requireActor(c);
-    const body = parseOrThrow(agentHeartbeatSchema.safeParse(await c.req.json().catch(() => ({}))));
+    const raw: unknown = await c.req.json().catch(() => ({}));
+    if (typeof raw === 'object' && raw !== null && Array.isArray((raw as { agents?: unknown }).agents)) {
+      const body = parseOrThrow(agentHeartbeatBatchSchema.safeParse(raw));
+      const batch = await deps.agents.heartbeatBatch(actor, body.agents);
+      return c.json({
+        agents: batch.agents,
+        results: batch.results,
+        known_handles: await registeredHandles(actor),
+        ttl_ms: AGENT_ONLINE_TTL_MS,
+      });
+    }
+    const body = parseOrThrow(agentHeartbeatSchema.safeParse(raw));
     const agent = await deps.agents.heartbeat(actor, body);
-    return c.json({ agent, ttl_ms: 120_000 });
+    return c.json({ agent, ttl_ms: AGENT_ONLINE_TTL_MS, known_handles: await registeredHandles(actor) });
   });
 
   app.post('/api/v1/agents/progress', async (c) => {

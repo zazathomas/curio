@@ -10,6 +10,7 @@ import {
   canCancelRun,
   elapsedLabel,
   formatRunDuration,
+  formatRunTokens,
   isCancelRequested,
   isCommentAuthor,
   runStatusLabel,
@@ -154,6 +155,36 @@ describe('run labels (pure helpers)', () => {
     expect(elapsedLabel(liveRun(), 43_500)).toBe('43s elapsed');
     expect(elapsedLabel(liveRun(), 500)).toBe('0s elapsed');
   });
+
+  it('summarises run tokens as a compact total plus the cached share, and nothing without telemetry', () => {
+    // No telemetry (older servers, runners that report none): the summary reads as it always did.
+    expect(formatRunTokens({})).toBeNull();
+    // Cache reads alone say nothing about the size of the run.
+    expect(formatRunTokens({ input_tokens: null, output_tokens: null, cache_read_tokens: 12_000 })).toBeNull();
+    // Negative, NaN, and infinite values are treated as missing.
+    expect(
+      formatRunTokens({ input_tokens: -5, output_tokens: Number.NaN, cache_read_tokens: Number.POSITIVE_INFINITY }),
+    ).toBeNull();
+    // Totals: input + output, whichever of the two the runner reports.
+    expect(formatRunTokens({ input_tokens: 850, output_tokens: 0 })).toBe('850 tok');
+    expect(formatRunTokens({ output_tokens: 1_234 })).toBe('1.2k tok');
+    expect(formatRunTokens({ input_tokens: 11_000, output_tokens: 3_200 })).toBe('14.2k tok');
+    expect(formatRunTokens({ input_tokens: 2_000 })).toBe('2k tok');
+    expect(formatRunTokens({ input_tokens: 999_499 })).toBe('999.5k tok');
+    // A count that would round up to `1000k` is a million.
+    expect(formatRunTokens({ input_tokens: 999_999 })).toBe('1M tok');
+    expect(formatRunTokens({ input_tokens: 1_000_000 })).toBe('1M tok');
+    expect(formatRunTokens({ input_tokens: 1_234_567 })).toBe('1.2M tok');
+    // Cached share: cache_read / input, rounded, clamped to 100%, never shown without a share.
+    expect(formatRunTokens({ input_tokens: 11_000, output_tokens: 3_200, cache_read_tokens: 9_000 })).toBe(
+      '14.2k tok · 82% cached',
+    );
+    expect(formatRunTokens({ input_tokens: 1_000, cache_read_tokens: 1_500 })).toBe('1k tok · 100% cached');
+    expect(formatRunTokens({ input_tokens: 2_000, cache_read_tokens: 0 })).toBe('2k tok');
+    // Without input tokens the share has no denominator.
+    expect(formatRunTokens({ input_tokens: 0, cache_read_tokens: 500 })).toBe('0 tok');
+    expect(formatRunTokens({ output_tokens: 500, cache_read_tokens: 500 })).toBe('500 tok');
+  });
 });
 
 describe('agent step feed (comment rail and board drawer)', () => {
@@ -251,6 +282,66 @@ describe('agent step feed (comment rail and board drawer)', () => {
   it('renders nothing when a comment has no runs', () => {
     expect(renderToStaticMarkup(createElement(AgentRunSummaries, { runs: undefined }))).toBe('');
     expect(renderToStaticMarkup(createElement(AgentRunSummaries, { runs: [] }))).toBe('');
+  });
+
+  it('adds token telemetry and the model to the status line when a run reports them, as text', () => {
+    const html = renderToStaticMarkup(
+      createElement(AgentRunSummaries, {
+        runs: [
+          summary({ input_tokens: 11_000, output_tokens: 3_200, cache_read_tokens: 9_000, model: '<img src=x onerror=alert(1)>' }),
+          summary({ handle: 'pi-sec', input_tokens: 850, model: 'claude-sonnet-4' }),
+          // Cache reads without input or output tokens carry no summary.
+          summary({ handle: 'zee-2', cache_read_tokens: 400 }),
+        ],
+      }),
+    );
+    // The status line keeps its order (status, duration, steps); telemetry follows it.
+    const text = html.replace(/<[^>]+>/g, '');
+    expect(text).toContain('@zee completed in 42s · 12 steps · 14.2k tok · 82% cached');
+    expect(text).toContain('@pi-sec completed in 42s · 12 steps · 850 tok');
+    expect(html.match(/data-testid="agent-run-tokens">[^<]*<\/span>/g)).toEqual([
+      'data-testid="agent-run-tokens">14.2k tok · 82% cached</span>',
+      'data-testid="agent-run-tokens">850 tok</span>',
+    ]);
+    expect(html.match(/data-testid="agent-run-model">[^<]*<\/span>/g)?.length).toBe(2);
+    // The model is agent-reported metadata: escaped text, never markup.
+    expect(html).toContain('&lt;img src=x onerror=alert(1)&gt;');
+    expect(html).not.toContain('<img');
+  });
+
+  it('offers Retry only where allowed, only for a failed or cancelled run, disabled while in flight', () => {
+    const runs = [
+      summary({ status: 'error', error: 'pi exited with code 1' }),
+      summary({ handle: 'pi-sec', status: 'cancelled' }),
+      summary({ handle: 'online-agent', status: 'done' }),
+    ];
+    // Without both the permission and a handler nothing is offered.
+    expect(renderToStaticMarkup(createElement(AgentRunSummaries, { runs }))).not.toContain('retry-agent-run');
+    expect(renderToStaticMarkup(createElement(AgentRunSummaries, { runs, canRetry: true }))).not.toContain(
+      'retry-agent-run',
+    );
+    expect(renderToStaticMarkup(createElement(AgentRunSummaries, { runs, onRetry: () => undefined }))).not.toContain(
+      'retry-agent-run',
+    );
+    const allowed = renderToStaticMarkup(
+      createElement(AgentRunSummaries, { runs, canRetry: true, onRetry: () => undefined }),
+    );
+    // One control per run that did not complete, none on the completed one.
+    expect(allowed.match(/data-testid="retry-agent-run"/g)?.length).toBe(2);
+    expect(allowed.slice(allowed.indexOf('data-run-status="done"'))).not.toContain('retry-agent-run');
+    // Not in flight: no control carries the disabled attribute (the class list only names its
+    // disabled styling).
+    expect(allowed).not.toContain('disabled=""');
+    // The error text stays on the failed run's summary next to its Retry control.
+    expect(allowed).toContain('pi exited with code 1');
+    // In flight: disabled, and labelled as such.
+    const busy = renderToStaticMarkup(
+      createElement(AgentRunSummaries, { runs: [runs[0]], canRetry: true, retrying: true, onRetry: () => undefined }),
+    );
+    const retryButton = /<button[^>]*data-testid="retry-agent-run"[^>]*>/.exec(busy)?.[0];
+    expect(retryButton).toBeDefined();
+    expect(retryButton).toContain('disabled=""');
+    expect(busy).toContain('Retrying…');
   });
 
   it('keeps the summary typed as optional on comments (older servers omit it)', () => {
@@ -377,6 +468,34 @@ describe('cancel run authorization', () => {
     );
     expect(board).toMatch(/setCancellingComments[^;]*;\s*setCommentError\(null\);\s*try \{\s*await api\.react\(slug, comment\.id, CANCEL_RUN_EMOJI\);\s*onCommentPosted\?\.\(\);/);
   });
+
+  it('re-queues a failed or cancelled run with the same permission as cancelling, guarded per comment in both surfaces', () => {
+    for (const source of [rail, board]) {
+      // One in-flight retry per comment: a double click never queues the run twice.
+      expect(source).toMatch(/if \((?:!slug \|\| )?retryingComments\.has\(comment\.id\)\) return;/);
+      expect(source).toMatch(/setRetryingComments\(\(current\) => new Set\(current\)\.add\(comment\.id\)\);/);
+      expect(source).toMatch(/await api\.retryCommentAgentRun\(slug, comment\.id\);/);
+      expect(source).toMatch(
+        /setRetryingComments\(\(current\) => \{\s*const next = new Set\(current\);\s*next\.delete\(comment\.id\);\s*return next;\s*\}\);/,
+      );
+      // A failure is reported where the viewer can act on it.
+      expect(source).toMatch(
+        /catch \(err\) \{\s*set(?:Error|CommentError)\(err instanceof ApiError \? err\.message : 'Could not retry the run\.'\);/,
+      );
+      // One handler and one in-flight set per surface.
+      expect(source.match(/const retryRun = async \(comment: CommentView\)/g)?.length).toBe(1);
+      expect(source.match(/const \[retryingComments, setRetryingComments\]/g)?.length).toBe(1);
+    }
+    // A success refreshes the comments so the new run shows as it progresses.
+    expect(rail).toMatch(/await api\.retryCommentAgentRun\(slug, comment\.id\);\s*onChange\(\);/);
+    expect(board).toMatch(/await api\.retryCommentAgentRun\(slug, comment\.id\);\s*onCommentPosted\?\.\(\);/);
+    // The gate is the cancel gate: owner/editor, or the author of the comment.
+    expect(rail).toMatch(
+      /<AgentRunSummaries\s+runs=\{comment\.agent_runs\}\s+canRetry=\{canCancelComment\(comment\)\}\s+retrying=\{retryingComments\.has\(comment\.id\)\}/,
+    );
+    expect(board).toMatch(/canRetry=\{canCancelComment\(root\)\}\s+retrying=\{retryingComments\.has\(root\.id\)\}/);
+    expect(board).toMatch(/canRetry=\{canCancelComment\(reply\)\}\s+retrying=\{retryingComments\.has\(reply\.id\)\}/);
+  });
 });
 
 describe('board card drawer', () => {
@@ -386,7 +505,10 @@ describe('board card drawer', () => {
     expect(viewers).toMatch(/agentProgress\?: AgentRunLiveView\[\] \| undefined;/);
     expect(board).not.toMatch(/AgentProgressView/);
     expect(viewers).not.toMatch(/AgentProgressView/);
-    expect(board).toMatch(/<AgentRunSummaries runs=\{comment\.agent_runs\} \/>/);
+    // The drawer hands the same summaries its cancel gate and retry handler, keyed per comment.
+    expect(board).toMatch(
+      /<AgentRunSummaries\s+runs=\{comment\.agent_runs\}\s+canRetry=\{canRetry\}\s+retrying=\{retrying\}\s+onRetry=\{\(\) => onRetry\(comment\)\}\s*\/>/,
+    );
     expect(board).not.toMatch(/dangerouslySetInnerHTML/);
   });
 

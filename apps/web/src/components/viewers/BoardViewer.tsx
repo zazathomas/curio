@@ -38,6 +38,7 @@ import {
   canCancelRun,
   isCommentAuthor,
   isCancelRequested,
+  offlineAgentNotice,
   useAgentRunNow,
 } from '../CommentRail';
 
@@ -113,6 +114,7 @@ const MAX_COMMENT_LENGTH = 10_000;
 const EMPTY_CARDS: BoardCard[] = [];
 const EMPTY_COMMENTS: CommentView[] = [];
 const EMPTY_PROGRESS: AgentRunLiveView[] = [];
+const EMPTY_AGENTS: ConnectedAgentView[] = [];
 
 const CANONICAL_SLUG_RE = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
 
@@ -201,8 +203,17 @@ function parseBoard(raw: string): { board: BoardDocument; error: string | null }
   return { board: { version: 1, columns, cards }, error: null };
 }
 
-function isAgentAssignee(assignee: string | null | undefined): boolean {
+/** True when the assignee field holds an `@handle` (an agent) rather than an email or nothing. */
+function isAgentAssignee(assignee: string | null | undefined): assignee is string {
   return typeof assignee === 'string' && assignee.trim().startsWith('@');
+}
+
+/**
+ * The `@handle` a "Send card to agent" dispatch is addressed to: the assignee when it is an
+ * agent handle, otherwise the generic `@agent` trigger that catch-all agents answer.
+ */
+function dispatchHandleFor(assignee: string | null | undefined): string {
+  return isAgentAssignee(assignee) ? assignee.trim() : '@agent';
 }
 
 function validateBoardLink(
@@ -381,12 +392,13 @@ export function BoardViewer({
     columnId: string;
     position: 'before' | 'after';
   } | null>(null);
-  const [connectedAgents, setConnectedAgents] = useState<ConnectedAgentView[]>([]);
+  // `undefined` until the list has loaded, so the composer never guesses whether an agent is online.
+  const [connectedAgents, setConnectedAgents] = useState<ConnectedAgentView[] | undefined>(undefined);
 
   // Fetch connected agents once per board, only when editable (SEC-3).
   useEffect(() => {
     if (!editable) {
-      setConnectedAgents([]);
+      setConnectedAgents(undefined);
       return;
     }
     let cancelled = false;
@@ -1596,7 +1608,7 @@ function CardDetailDrawer({
   childCards: BoardCard[];
   columns: BoardColumn[];
   columnById: Map<string, BoardColumn>;
-  connectedAgents: ConnectedAgentView[];
+  connectedAgents: ConnectedAgentView[] | undefined;
   agentProgress: AgentRunLiveView[];
   atCardLimit: boolean;
   editable: boolean;
@@ -1823,6 +1835,26 @@ function CardDetailDrawer({
       });
     }
   };
+  // Asking for a failed or cancelled run again has the same permission as cancelling one, and is
+  // guarded per comment the same way so a double click never queues the run twice.
+  const [retryingComments, setRetryingComments] = useState<ReadonlySet<string>>(() => new Set());
+  const retryRun = async (comment: CommentView): Promise<void> => {
+    if (!slug || retryingComments.has(comment.id)) return;
+    setRetryingComments((current) => new Set(current).add(comment.id));
+    setCommentError(null);
+    try {
+      await api.retryCommentAgentRun(slug, comment.id);
+      onCommentPosted?.();
+    } catch (err) {
+      setCommentError(err instanceof ApiError ? err.message : 'Could not retry the run.');
+    } finally {
+      setRetryingComments((current) => {
+        const next = new Set(current);
+        next.delete(comment.id);
+        return next;
+      });
+    }
+  };
 
   const cType = cardTypeOf(card);
   const parentCard = card.parent_id ? cardById.get(card.parent_id) : undefined;
@@ -1924,8 +1956,7 @@ function CardDetailDrawer({
 
   const sendCardToAgent = () => {
     saveTextDrafts();
-    const activeAssignee = draftsRef.current.assignee.trim() || card.assignee;
-    const handle = isAgentAssignee(activeAssignee) ? activeAssignee!.trim() : '@agent';
+    const handle = dispatchHandleFor(draftsRef.current.assignee.trim() || card.assignee);
     const activeTitle = draftsRef.current.title.trim() || card.title;
     const rawDesc = draftsRef.current.description.trim();
     // Truncate long descriptions so the composed comment never exceeds the 10,000-char API limit (FUNC-12).
@@ -2015,6 +2046,12 @@ function CardDetailDrawer({
 
   const drawerContentRef = useRef<HTMLDivElement | null>(null);
   const activeAssignee = assigneeDraft.trim() || card.assignee;
+  const dispatchHandle = dispatchHandleFor(activeAssignee);
+  // Advisory only, never a reason to disable posting: an offline `@mention` in a composer, or an
+  // assignee that is offline, or nothing online to answer a generic "Send to agent".
+  const dispatchNotice = offlineAgentNotice(dispatchHandle, connectedAgents);
+  const commentNotice = offlineAgentNotice(commentBody, connectedAgents);
+  const replyNotice = offlineAgentNotice(replyBody, connectedAgents);
 
   return (
     <Dialog.Root
@@ -2273,15 +2310,15 @@ function CardDetailDrawer({
                   className="mt-1 w-full border border-[var(--color-line-strong)] bg-[var(--color-surface)] px-2 py-1.5 font-mono text-xs disabled:opacity-70"
                 />
                 <datalist id="curio-connected-agents">
-                  {connectedAgents.map((a) => (
+                  {(connectedAgents ?? EMPTY_AGENTS).map((a) => (
                     <option key={a.handle} value={`@${a.handle}`}>
                       {a.runner} ({a.online ? 'online' : 'offline'})
                     </option>
                   ))}
                 </datalist>
-                {editable && connectedAgents.length > 0 ? (
+                {editable && (connectedAgents ?? EMPTY_AGENTS).length > 0 ? (
                   <div className="mt-1.5 flex flex-wrap gap-1">
-                    {connectedAgents.map((a) => (
+                    {(connectedAgents ?? EMPTY_AGENTS).map((a) => (
                       <button
                         key={a.handle}
                         type="button"
@@ -2554,9 +2591,15 @@ function CardDetailDrawer({
               <div className="flex items-center justify-between gap-2 border border-[var(--color-line-strong)] bg-[var(--color-surface-weak)] p-3">
                 <div className="text-xs">
                   <p className="font-medium text-[var(--color-ink)]">Dispatch to agent</p>
-                  <p className="text-[var(--color-muted)]">
-                    Notifies {isAgentAssignee(activeAssignee) ? activeAssignee : '@agent'} to work on this card.
-                  </p>
+                  <p className="text-[var(--color-muted)]">Notifies {dispatchHandle} to work on this card.</p>
+                  {dispatchNotice ? (
+                    <p
+                      className="mt-1 border border-[var(--color-line)] bg-[var(--color-surface)] px-2 py-1 text-[var(--color-muted)]"
+                      data-testid="board-offline-agent-notice"
+                    >
+                      {dispatchNotice}
+                    </p>
+                  ) : null}
                 </div>
                 <button
                   type="button"
@@ -2594,6 +2637,9 @@ function CardDetailDrawer({
                         canCancel={canCancelComment(root)}
                         cancelRequested={isCancelRequested(root, cancellingComments.has(root.id))}
                         onCancel={(target) => void cancelRun(target)}
+                        canRetry={canCancelComment(root)}
+                        retrying={retryingComments.has(root.id)}
+                        onRetry={(target) => void retryRun(target)}
                       />
 
                       {threadReplies.length > 0 ? (
@@ -2607,6 +2653,9 @@ function CardDetailDrawer({
                                 canCancel={canCancelComment(reply)}
                                 cancelRequested={isCancelRequested(reply, cancellingComments.has(reply.id))}
                                 onCancel={(target) => void cancelRun(target)}
+                                canRetry={canCancelComment(reply)}
+                                retrying={retryingComments.has(reply.id)}
+                                onRetry={(target) => void retryRun(target)}
                               />
                             </div>
                           ))}
@@ -2633,6 +2682,11 @@ function CardDetailDrawer({
                               data-testid={`board-reply-input-${root.id}`}
                               className="w-full border border-[var(--color-line-strong)] bg-[var(--color-surface)] px-2 py-1 text-xs"
                             />
+                            {replyNotice ? (
+                              <p className="text-[var(--color-muted)]" data-testid="board-offline-agent-notice">
+                                {replyNotice}
+                              </p>
+                            ) : null}
                             <div className="flex items-center gap-1.5">
                               <button
                                 type="submit"
@@ -2703,6 +2757,11 @@ function CardDetailDrawer({
                     data-testid="board-card-comment-input"
                     className="w-full border border-[var(--color-line-strong)] bg-[var(--color-surface)] px-2.5 py-1.5 text-xs"
                   />
+                  {commentNotice ? (
+                    <p className="text-[var(--color-muted)]" data-testid="board-offline-agent-notice">
+                      {commentNotice}
+                    </p>
+                  ) : null}
                   <div className="flex items-center gap-2">
                     <button
                       type="submit"
@@ -2830,6 +2889,9 @@ function CommentEntry({
   canCancel,
   cancelRequested,
   onCancel,
+  canRetry,
+  retrying,
+  onRetry,
 }: {
   comment: CommentView;
   progress: AgentRunLiveView[];
@@ -2839,7 +2901,12 @@ function CommentEntry({
   canCancel: boolean;
   cancelRequested: boolean;
   onCancel: (comment: CommentView) => void;
-}) {
+  /** Whether the viewer may ask for a failed or cancelled run again: the same permission as cancelling. */
+  canRetry: boolean;
+  /** A retry for this comment is in flight; its Retry buttons stay disabled until the request settles. */
+  retrying: boolean;
+  onRetry: (comment: CommentView) => void;
+}): ReactElement {
   return (
     <div>
       <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-[var(--color-muted)]">
@@ -2898,7 +2965,12 @@ function CommentEntry({
         </div>
       ) : null}
       {/* Persisted run outcomes sit next to the reactions; error text is agent output, text only. */}
-      <AgentRunSummaries runs={comment.agent_runs} />
+      <AgentRunSummaries
+        runs={comment.agent_runs}
+        canRetry={canRetry}
+        retrying={retrying}
+        onRetry={() => onRetry(comment)}
+      />
       {progress.length > 0 ? (
         <div className="mt-1.5 space-y-1" role="status" aria-live="polite" data-testid="board-agent-progress">
           {progress.map((entry) => (

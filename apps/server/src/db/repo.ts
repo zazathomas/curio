@@ -128,6 +128,20 @@ export interface KeysetPosition {
   id: string;
 }
 
+/** Candidate row of the inverted agent-inbox replay: one recent human comment (or agent hand-off) and its artifact. */
+export interface RecentHumanCommentRow {
+  comment: Comment;
+  authorEmail: string | null;
+  artifactSlug: string;
+}
+
+/** Candidate row of the inverted agent-inbox replay: one open pending edit request and its artifact. */
+export interface OpenPendingEditRow {
+  request: PendingEditRequest;
+  authorEmail: string | null;
+  artifactSlug: string;
+}
+
 /** One `@mention` row addressed to a principal, joined to its comment (inbox candidate). */
 export interface MentionCandidateRow {
   commentId: string;
@@ -2295,6 +2309,64 @@ export class Repo {
       }));
   }
 
+  /** Hard ceiling on one inverted replay scan per table, however large a caller asks for. */
+  private static readonly INBOX_SCAN_MAX = 5000;
+
+  /**
+   * Inverted inbox replay, step one: human comments (and agent hand-offs, `sent_to_agent`) created
+   * at or after `since` on live non-public artifacts, oldest first. Ranges over
+   * `idx_comments_created_at`, so the cost is O(new events) and nothing walks the artifact table
+   * when nothing changed. Rows are candidates only: the service still verifies the caller's
+   * access to each artifact (ownership, grants, folder inheritance).
+   */
+  async listRecentHumanCommentsSince(since: number, limit = 500): Promise<RecentHumanCommentRow[]> {
+    const cap = Math.min(Math.max(Math.floor(limit), 1), Repo.INBOX_SCAN_MAX);
+    const rows = await this.query.all<Record<string, unknown>>(
+      sql`SELECT c.*, u.email AS author_email, a.slug AS artifact_slug
+        FROM comments c
+        JOIN artifacts a ON a.id = c.artifact_id
+        LEFT JOIN users u ON u.id = c.author_id
+        WHERE c.created_at >= ${since}
+          AND (c.author_via <> 'agent' OR c.sent_to_agent = ${true})
+          AND a.deleted_at IS NULL
+          AND a.public = ${false}
+        ORDER BY c.created_at ASC, c.id ASC
+        LIMIT ${cap}`,
+    );
+    return rows.map((row) => ({
+      comment: mapComment(row),
+      authorEmail: row.author_email === null || row.author_email === undefined ? null : String(row.author_email),
+      artifactSlug: String(row.artifact_slug),
+    }));
+  }
+
+  /**
+   * Inverted inbox replay, step one: open pending edit requests created at or after `since` on
+   * live non-public artifacts, oldest first. Ranges over
+   * `idx_pending_edit_requests_status_created` (O(new events)). Candidates only; see
+   * `listRecentHumanCommentsSince`.
+   */
+  async listOpenPendingEditsSince(since: number, limit = 500): Promise<OpenPendingEditRow[]> {
+    const cap = Math.min(Math.max(Math.floor(limit), 1), Repo.INBOX_SCAN_MAX);
+    const rows = await this.query.all<Record<string, unknown>>(
+      sql`SELECT p.*, u.email AS author_email, a.slug AS artifact_slug
+        FROM pending_edit_requests p
+        JOIN artifacts a ON a.id = p.artifact_id
+        LEFT JOIN users u ON u.id = p.created_by
+        WHERE p.status = 'open'
+          AND p.created_at >= ${since}
+          AND a.deleted_at IS NULL
+          AND a.public = ${false}
+        ORDER BY p.created_at ASC, p.id ASC
+        LIMIT ${cap}`,
+    );
+    return rows.map((row) => ({
+      request: Repo.mapPendingEdit(row),
+      authorEmail: row.author_email === null || row.author_email === undefined ? null : String(row.author_email),
+      artifactSlug: String(row.artifact_slug),
+    }));
+  }
+
   async resolvePendingEdit(
     id: string,
     status: PendingEditStatus,
@@ -2477,6 +2549,19 @@ export class Repo {
     const { changes } = await this.query.run(sql`DELETE FROM comment_reactions
       WHERE comment_id = ${commentId} AND user_id = ${userId} AND emoji = ${emoji}`);
     return changes > 0;
+  }
+
+  /**
+   * Remove every user's reaction on `commentId` whose emoji is in `emojis`; returns the number of
+   * rows removed. A retry clears the ❌ failure marker and the 🚫 cancel signal regardless of who
+   * placed them, so the retried thread starts from a clean state.
+   */
+  async clearReactionsForComment(commentId: string, emojis: string[]): Promise<number> {
+    if (emojis.length === 0) return 0;
+    const { changes } = await this.query.run(
+      sql`DELETE FROM comment_reactions WHERE comment_id = ${commentId} AND emoji IN (${sql.join(emojis.map((emoji) => sql`${emoji}`), sql`, `)})`,
+    );
+    return changes;
   }
 
   async listReactions(commentIds: string[]): Promise<CommentReaction[]> {
@@ -3823,6 +3908,11 @@ export class Repo {
       tokenId: strOrNull(row.token_id),
       tokenName: strOrNull(row.token_name),
       instanceId: strOrNull(row.instance_id),
+      // Presence metadata (migration 0038); rows predating it always read with the column defaults.
+      model: strOrNull(row.model),
+      host: strOrNull(row.host),
+      activeRuns: row.active_runs === null || row.active_runs === undefined ? 0 : num(row.active_runs),
+      daemonVersion: strOrNull(row.daemon_version),
       firstSeenAt: num(row.first_seen_at),
       lastSeenAt: num(row.last_seen_at),
     };
@@ -3843,14 +3933,19 @@ export class Repo {
       durationMs: num(row.duration_ms),
       stepCount: num(row.step_count),
       error: strOrNull(row.error),
+      // Run telemetry (migration 0038): model and token counts are metadata, never a transcript.
+      model: strOrNull(row.model),
+      inputTokens: numOrNull(row.input_tokens),
+      outputTokens: numOrNull(row.output_tokens),
+      cacheReadTokens: numOrNull(row.cache_read_tokens),
     };
   }
 
   /** Keep only the latest run per (comment, handle); the live step feed is never stored. */
   async upsertAgentRun(run: AgentRun): Promise<void> {
     await this.query.run(
-      sql`INSERT INTO agent_runs (id, artifact_id, comment_id, handle, status, started_at, ended_at, duration_ms, step_count, error)
-        VALUES (${run.id}, ${run.artifactId}, ${run.commentId}, ${run.handle}, ${run.status}, ${run.startedAt}, ${run.endedAt}, ${run.durationMs}, ${run.stepCount}, ${run.error})
+      sql`INSERT INTO agent_runs (id, artifact_id, comment_id, handle, status, started_at, ended_at, duration_ms, step_count, error, model, input_tokens, output_tokens, cache_read_tokens)
+        VALUES (${run.id}, ${run.artifactId}, ${run.commentId}, ${run.handle}, ${run.status}, ${run.startedAt}, ${run.endedAt}, ${run.durationMs}, ${run.stepCount}, ${run.error}, ${run.model ?? null}, ${run.inputTokens ?? null}, ${run.outputTokens ?? null}, ${run.cacheReadTokens ?? null})
         ON CONFLICT (comment_id, handle) DO UPDATE SET
           artifact_id = ${run.artifactId},
           status = ${run.status},
@@ -3858,7 +3953,11 @@ export class Repo {
           ended_at = ${run.endedAt},
           duration_ms = ${run.durationMs},
           step_count = ${run.stepCount},
-          error = ${run.error}`,
+          error = ${run.error},
+          model = ${run.model ?? null},
+          input_tokens = ${run.inputTokens ?? null},
+          output_tokens = ${run.outputTokens ?? null},
+          cache_read_tokens = ${run.cacheReadTokens ?? null}`,
     );
   }
 
@@ -3890,8 +3989,8 @@ export class Repo {
       ? sql` WHERE connected_agents.last_seen_at < ${lease.onlineCutoff} OR connected_agents.instance_id IS NULL OR connected_agents.instance_id = '' OR connected_agents.instance_id = ${lease.instanceId}`
       : sql``;
     const { changes } = await this.query.run(
-      sql`INSERT INTO connected_agents (user_id, handle_lower, handle, runner, description, catch_all, token_id, token_name, instance_id, first_seen_at, last_seen_at)
-        VALUES (${agent.userId}, ${agent.handleLower}, ${agent.handle}, ${agent.runner}, ${agent.description}, ${agent.catchAll}, ${agent.tokenId}, ${agent.tokenName}, ${agent.instanceId}, ${agent.firstSeenAt}, ${agent.lastSeenAt})
+      sql`INSERT INTO connected_agents (user_id, handle_lower, handle, runner, description, catch_all, token_id, token_name, instance_id, first_seen_at, last_seen_at, model, host, active_runs, daemon_version)
+        VALUES (${agent.userId}, ${agent.handleLower}, ${agent.handle}, ${agent.runner}, ${agent.description}, ${agent.catchAll}, ${agent.tokenId}, ${agent.tokenName}, ${agent.instanceId}, ${agent.firstSeenAt}, ${agent.lastSeenAt}, ${agent.model ?? null}, ${agent.host ?? null}, ${agent.activeRuns ?? 0}, ${agent.daemonVersion ?? null})
         ON CONFLICT (user_id, handle_lower) DO UPDATE SET
           handle = ${agent.handle},
           runner = ${agent.runner},
@@ -3901,7 +4000,11 @@ export class Repo {
           token_name = ${agent.tokenName},
           instance_id = ${agent.instanceId},
           first_seen_at = ${agent.firstSeenAt},
-          last_seen_at = ${agent.lastSeenAt}${whereClause}`,
+          last_seen_at = ${agent.lastSeenAt},
+          model = ${agent.model ?? null},
+          host = ${agent.host ?? null},
+          active_runs = ${agent.activeRuns ?? 0},
+          daemon_version = ${agent.daemonVersion ?? null}${whereClause}`,
     );
     return changes > 0;
   }
