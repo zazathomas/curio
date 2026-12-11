@@ -368,7 +368,10 @@ jobs:
       always() &&
       needs.plan.result == 'success' &&
       needs.plan.outputs.skip != 'true' &&
-      needs.plan.outputs.is_tag == 'true' &&
+      (
+        needs.plan.outputs.is_main == 'true' ||
+        needs.plan.outputs.is_tag == 'true'
+      ) &&
       contains(fromJSON('["success","skipped"]'), needs.verify.result)
     runs-on: ubuntu-latest
     permissions:
@@ -384,15 +387,44 @@ jobs:
           node-version: 24
           registry-url: https://registry.npmjs.org
       - run: pnpm install --frozen-lockfile
+      - run: pnpm --filter @curio/shared build
       - run: pnpm --filter curio-mcp build
       - run: pnpm exec vitest run packages/curio-mcp
-      - name: Set package version from git tag
+      - name: Resolve package version and dist-tag
+        id: meta
         working-directory: packages/curio-mcp
         env:
+          IS_MAIN: ${{ needs.plan.outputs.is_main }}
           TAG_NAME: ${{ needs.plan.outputs.tag_name }}
+          TARGET_SHA: ${{ github.sha }}
         run: |
-          VERSION="${TAG_NAME#v}"
-          npm version "$VERSION" --no-git-tag-version --allow-same-version
+          if [[ "$IS_MAIN" == "true" ]]; then
+            BASE_VERSION="$(
+              node -p "require('./package.json').version"
+            )"
+            BASE_VERSION="${BASE_VERSION%%-*}"
+            SHORT_SHA="${TARGET_SHA:0:7}"
+            VERSION="${BASE_VERSION}-main.${GITHUB_RUN_NUMBER}.g${SHORT_SHA}"
+            DIST_TAG="main"
+          else
+            VERSION="${TAG_NAME#v}"
+            DIST_TAG="latest"
+          fi
+
+          npm version "$VERSION" \
+            --no-git-tag-version --allow-same-version
+          {
+            echo "version=${VERSION}"
+            echo "dist_tag=${DIST_TAG}"
+          } >> "$GITHUB_OUTPUT"
       - name: Publish curio-mcp with provenance
         working-directory: packages/curio-mcp
-        run: npm publish --provenance --access public
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+          DIST_TAG: ${{ steps.meta.outputs.dist_tag }}
+        run: |
+          if npm view "curio-mcp@${VERSION}" version >/dev/null 2>&1; then
+            echo "curio-mcp@${VERSION} already published; skipping."
+            exit 0
+          fi
+          npm publish --provenance --access public --tag "$DIST_TAG"
