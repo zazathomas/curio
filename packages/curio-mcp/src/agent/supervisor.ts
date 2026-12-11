@@ -3094,27 +3094,6 @@ export class AgentSupervisor {
         // pi exits 0 after an aborted agent loop; that is a cancellation, not a reply.
         throw new AgentRunError('cancelled', 'Agent run aborted before completing.', undefined, undefined, undefined, 'runner_aborted');
       }
-      session.turns += 1;
-      session.lastHandledAt = Math.max(session.lastHandledAt, comment.created_at ?? startedAt);
-      session.lastVersion = artifact.current_version;
-      session.contextTokens = this.estimateContextTokens(session, result, prompt);
-      this.state.inflight.delete(inflightKey(inflight));
-      await this.saveState();
-      // The run may have edited the artifact: the next inspection must see the new version.
-      this.invalidateArtifactCache(artifact.slug);
-
-      await this.drainProgress(comment.id);
-      const run = finish('done', null, result.usage);
-      this.publishProgress(agent, artifact.slug, comment.id, 'done', `${run.stepCount} steps in ${formatDuration(run.durationMs)}`);
-      // The terminal bookkeeping (✅, 👀 removal, run summary) is independent: send it in parallel.
-      await Promise.allSettled([
-        this.addReaction(agent, artifact.slug, comment.id, '✅'),
-        this.removeReaction(agent, artifact.slug, comment.id, '👀'),
-        this.recordRun(agent, artifact.slug, comment.id, run),
-      ]);
-      runRecorded = true;
-      await this.drainProgress(comment.id);
-
       const afterComments = await this.fetchComments(artifact.slug, agent.name);
       const alreadyReplied = afterComments.some(
         (entry) =>
@@ -3143,6 +3122,28 @@ export class AgentSupervisor {
       } else {
         this.log('info', 'comment_handled', { agent: agent.name, slug: artifact.slug, commentId: comment.id, alreadyReplied });
       }
+
+      session.turns += 1;
+      session.lastHandledAt = Math.max(session.lastHandledAt, comment.created_at ?? startedAt);
+      session.lastVersion = artifact.current_version;
+      session.contextTokens = this.estimateContextTokens(session, result, prompt);
+      this.state.inflight.delete(inflightKey(inflight));
+      await this.saveState();
+      // The run may have edited the artifact: the next inspection must see the new version.
+      this.invalidateArtifactCache(artifact.slug);
+
+      await this.drainProgress(comment.id);
+      const run = finish('done', null, result.usage);
+      this.publishProgress(agent, artifact.slug, comment.id, 'done', `${run.stepCount} steps in ${formatDuration(run.durationMs)}`);
+      // Terminal bookkeeping runs in parallel only after the reply and state persistence succeed,
+      // so ✅ never appears before the reply comment is visible.
+      await Promise.allSettled([
+        this.addReaction(agent, artifact.slug, comment.id, '✅'),
+        this.removeReaction(agent, artifact.slug, comment.id, '👀'),
+        this.recordRun(agent, artifact.slug, comment.id, run),
+      ]);
+      runRecorded = true;
+      await this.drainProgress(comment.id);
     } catch (error) {
       // A failed or interrupted run may still have edited the artifact before stopping.
       this.invalidateArtifactCache(artifact.slug);
