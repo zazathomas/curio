@@ -738,7 +738,9 @@ describe('agent doctor --probe-sse', () => {
     const dir = await makeTempDir('curio-agent-probe-');
     process.env.CURIO_CONFIG_DIR = dir;
     const configPath = path.join(dir, 'agents.json');
-    await writeValidConfig(configPath);
+    await writeValidConfig(configPath, {
+      agents: [{ name: 'pi-doc', runner: 'pi', bin: process.execPath, cwd: dir, catch_all: true }],
+    });
     process.env.CURIO_TOKEN = 'curio_test_token';
     process.env.PATH = savedPath;
 
@@ -756,7 +758,7 @@ describe('agent doctor --probe-sse', () => {
 
     const good = doctorFetch(sseResponse(['event: ready\ndata: {"keepalive_ms":10000}\n\n'], { 'cache-control': 'no-cache, no-transform' }).response);
     const out = collector();
-    const code = await runAgentCommand(['doctor', '--config', configPath, '--json', '--probe-sse'], { stdout: out.write, fetchFn: good.fetchFn });
+    const code = await runAgentCommand(['doctor', '--config', configPath, '--json', '--probe-sse'], { stdout: out.write, fetchFn: good.fetchFn, homeDir: dir });
     expect(code, out.text).toBe(0);
     const report = JSON.parse(out.text) as { checks: { name: string; level: string; detail: string }[] };
     expect(report.checks.find((entry) => entry.name === 'sse_probe')).toEqual({
@@ -768,7 +770,7 @@ describe('agent doctor --probe-sse', () => {
     const stripped = sseResponse(['event: ready\ndata: {"keepalive_ms":10000}\n\n'], { 'cache-control': 'no-cache' });
     const bad = doctorFetch(stripped.response);
     const out2 = collector();
-    const code2 = await runAgentCommand(['doctor', '--config', configPath, '--json', '--probe-sse'], { stdout: out2.write, fetchFn: bad.fetchFn });
+    const code2 = await runAgentCommand(['doctor', '--config', configPath, '--json', '--probe-sse'], { stdout: out2.write, fetchFn: bad.fetchFn, homeDir: dir });
     expect(code2, out2.text).toBe(0); // a warning, not an error
     const report2 = JSON.parse(out2.text) as { checks: { name: string; level: string; detail: string }[] };
     expect(report2.checks.find((entry) => entry.name === 'sse_probe')).toMatchObject({
@@ -778,7 +780,7 @@ describe('agent doctor --probe-sse', () => {
     // Without --probe-sse the stream is never opened.
     const plain = doctorFetch(new Response('', { status: 200 }));
     const out3 = collector();
-    await runAgentCommand(['doctor', '--config', configPath, '--json'], { stdout: out3.write, fetchFn: plain.fetchFn });
+    await runAgentCommand(['doctor', '--config', configPath, '--json'], { stdout: out3.write, fetchFn: plain.fetchFn, homeDir: dir });
     const report3 = JSON.parse(out3.text) as { checks: { name: string }[] };
     expect(report3.checks.some((entry) => entry.name === 'sse_probe')).toBe(false);
   });
