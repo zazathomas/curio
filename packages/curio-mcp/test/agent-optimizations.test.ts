@@ -869,12 +869,16 @@ describe('AgentSupervisor token-aware sessions', () => {
       }),
       'utf8',
     );
+    const logs: SupervisorLogEntry[] = [];
     const supervisor = startSupervisor(curio, makeConfig([{ name: 'pi-a', runner: 'pi', bin: path.join(dir, 'unused'), cwd: dir }]), {
       stateDir,
-      logs: [],
+      logs,
     });
     await supervisor.start();
-    await waitFor(async () => (!(await readdir(sessionsDir)).includes('doc.g2.jsonl') ? true : null));
+    await waitFor(async () => {
+      const files = await readdir(sessionsDir);
+      return !files.includes('doc.g2.jsonl') && !files.includes('other.g1.jsonl') ? true : null;
+    });
     const remaining = (await readdir(sessionsDir)).sort();
     expect(remaining).toEqual(['doc.g1.jsonl', 'doc.jsonl', 'recent.g1.jsonl']);
   });
