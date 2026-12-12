@@ -3265,8 +3265,28 @@ export class Repo {
    * (same artifact, original hunks on record, superseded or stale). Only then is the row
    * written, so a reapplication racing a publish can never land a proposal that is already
    * stale, and a pre-0037 row (no hunks) can never be reapplied. The original is never modified.
+   *
+   * `active` runs the same locked compare-and-insert in a caller's transaction, so an
+   * idempotency claim can commit with the reapplication instead of after it.
    */
-  async insertReapplication(proposal: EditProposal, expectedCurrentVersion: number): Promise<ReapplicationOutcome> {
+  async insertReapplication(
+    proposal: EditProposal,
+    expectedCurrentVersion: number,
+    active?: Repo,
+  ): Promise<ReapplicationOutcome> {
+    if (active) return Repo.insertReapplicationIn(active, proposal, expectedCurrentVersion, active.dialect);
+    return this.transaction((tx) =>
+      Repo.insertReapplicationIn(tx, proposal, expectedCurrentVersion, this.dialect),
+    );
+  }
+
+  /** The locked compare-and-insert behind `insertReapplication`, runnable on a transaction. */
+  private static async insertReapplicationIn(
+    tx: Repo,
+    proposal: EditProposal,
+    expectedCurrentVersion: number,
+    dialect: 'sqlite' | 'postgres',
+  ): Promise<ReapplicationOutcome> {
     Repo.assertLinked(proposal);
     const predecessorId = Repo.predecessorOf(proposal);
     if (predecessorId === null || Repo.linkKindOf(proposal) !== 'reapply') {
@@ -3276,21 +3296,19 @@ export class Repo {
     if (proposal.baseVersion !== expectedCurrentVersion) {
       throw new Error(`A reapplication based on v${proposal.baseVersion} cannot be compared against v${expectedCurrentVersion}.`);
     }
-    return this.transaction(async (tx) => {
-      const lockClause = this.dialect === 'postgres' ? sql` FOR UPDATE` : sql``;
-      const artifact = await tx.query.get<Record<string, unknown>>(
-        sql`SELECT current_version FROM artifacts WHERE id = ${proposal.artifactId} AND deleted_at IS NULL${lockClause}`,
-      );
-      if (!artifact) return { outcome: 'artifact_gone' };
-      const currentVersion = num(artifact.current_version);
-      if (currentVersion !== expectedCurrentVersion) return { outcome: 'version_moved', currentVersion };
-      const eligible = await tx.query.get<Record<string, unknown>>(
-        sql`SELECT id FROM edit_proposals WHERE id = ${predecessorId} AND artifact_id = ${proposal.artifactId} AND ${Repo.reapplicable(currentVersion)}`,
-      );
-      if (!eligible) return { outcome: 'ineligible' };
-      await Repo.insertProposalRow(tx, proposal);
-      return { outcome: 'inserted', currentVersion };
-    });
+    const lockClause = dialect === 'postgres' ? sql` FOR UPDATE` : sql``;
+    const artifact = await tx.query.get<Record<string, unknown>>(
+      sql`SELECT current_version FROM artifacts WHERE id = ${proposal.artifactId} AND deleted_at IS NULL${lockClause}`,
+    );
+    if (!artifact) return { outcome: 'artifact_gone' };
+    const currentVersion = num(artifact.current_version);
+    if (currentVersion !== expectedCurrentVersion) return { outcome: 'version_moved', currentVersion };
+    const eligible = await tx.query.get<Record<string, unknown>>(
+      sql`SELECT id FROM edit_proposals WHERE id = ${predecessorId} AND artifact_id = ${proposal.artifactId} AND ${Repo.reapplicable(currentVersion)}`,
+    );
+    if (!eligible) return { outcome: 'ineligible' };
+    await Repo.insertProposalRow(tx, proposal);
+    return { outcome: 'inserted', currentVersion };
   }
 
   /**
