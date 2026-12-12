@@ -34,6 +34,7 @@ import { uuid } from './crypto.js';
 import { extractMentions, mentionTargets, resolveMentions } from './mentions.js';
 import { aggregateReactions, type ReactionView } from './reactions.js';
 import { describeFindings, scanText, type SecretScanMode } from './secretScan.js';
+import { IdempotencyService } from './idempotency.js';
 
 export type { ReactionView };
 
@@ -402,7 +403,11 @@ function validateCommentAnchor(type: string, currentVersion: ArtifactVersion, an
 }
 
 export class CommentService {
-  constructor(private readonly deps: CommentServiceDeps) {}
+  private readonly idempotency: IdempotencyService;
+
+  constructor(private readonly deps: CommentServiceDeps) {
+    this.idempotency = new IdempotencyService(deps.repo);
+  }
 
   private lastCommentTs = 0;
 
@@ -700,14 +705,33 @@ export class CommentService {
       anchor?: CommentAnchor | undefined;
       sendToAgent?: boolean | undefined;
     },
+    idempotencyKey?: string,
   ): Promise<CommentView> {
+    if (!actor.userId) throw accessDenied();
+    const idempotency = {
+      principalId: actor.userId,
+      operation: 'comment.add',
+      key: idempotencyKey,
+      target: slug,
+      input: {
+        body: input.body,
+        parent_id: input.parent_id ?? null,
+        anchor: input.anchor ?? null,
+        sendToAgent: input.sendToAgent ?? null,
+      },
+    };
+    // Retries return the committed comment without repeating broker, mention or email fan-out.
+    const replayed = await this.idempotency.replay<Comment>(idempotency, (reference) =>
+      this.replayComment(actor, slug, reference),
+    );
+    if (replayed !== null) return this.view(replayed, actor.userId);
+
     const policy = await this.deps.policy.get();
     const access = await resolveAccess(this.deps.repo, actor, slug, { policy });
     if (access.artifact.public) {
       throw invalidRequest('Comments are disabled while an artifact has a public link.');
     }
     assertCan(access, 'comment', policy);
-    if (!actor.userId) throw accessDenied();
     // CM-5/REST-8: same encoding gate as artifact bodies, run on the caller's exact text so the
     // reported line/column are not shifted by trimming. Covers REST POST and curio_comment_add.
     assertValidText(input.body, 'Comment body');
@@ -775,7 +799,24 @@ export class CommentService {
       createdAt: now,
       resolvedAt: null,
     };
-    await this.deps.repo.insertComment(comment);
+    const outcome = await this.idempotency.commit<Comment>(
+      idempotency,
+      async (tx) => {
+        await tx.insertComment(comment);
+        return {
+          result: comment,
+          reference: {
+            comment_id: comment.id,
+            artifact_id: comment.artifactId,
+            version: comment.version,
+            created_at: comment.createdAt,
+          },
+        };
+      },
+      (reference) => this.replayComment(actor, slug, reference),
+    );
+    if (outcome.replayed) return this.view(outcome.result, actor.userId);
+
     await recordAudit(this.deps.repo, {
       ts: now,
       actorType: actor.via === 'agent' ? 'agent' : 'human',
@@ -827,6 +868,38 @@ export class CommentService {
     await this.notifyOptedIn(actor, access.artifact, comment);
     await this.notifyMentioned(actor, access.artifact, comment, mentions);
     return this.view(comment, actor.userId);
+  }
+
+  /**
+   * Reauthorize a comment replay: the artifact must still be readable and commentable (never
+   * public), the caller must stay inside any artifact scope, and the stored comment must still
+   * belong to that artifact. Returns the row so the caller can rebuild the view.
+   */
+  private async replayComment(
+    actor: Actor,
+    slug: string,
+    reference: Record<string, unknown>,
+  ): Promise<Comment> {
+    const commentId = typeof reference.comment_id === 'string' ? reference.comment_id : '';
+    const artifactId = typeof reference.artifact_id === 'string' ? reference.artifact_id : '';
+    if (!commentId || !artifactId) {
+      throw new ServiceError(
+        500,
+        'idempotency_corrupt',
+        'The stored idempotency result could not be replayed. Retry with a new idempotency key.',
+      );
+    }
+    this.assertArtifactScope(actor, slug);
+    const policy = await this.deps.policy.get();
+    const access = await resolveAccess(this.deps.repo, actor, slug, { policy });
+    if (access.artifact.public) {
+      throw invalidRequest('Comments are disabled while an artifact has a public link.');
+    }
+    assertCan(access, 'read_comments', policy);
+    if (access.artifact.id !== artifactId) throw accessDenied();
+    const comment = await this.deps.repo.findComment(commentId);
+    if (!comment || comment.artifactId !== artifactId) throw notFound('Comment not found.');
+    return comment;
   }
 
   /**

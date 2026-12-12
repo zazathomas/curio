@@ -37,6 +37,7 @@ import type {
   Grant,
   Group,
   GroupMember,
+  IdempotencyRecord,
   ScimToken,
   GrantStatus,
   MagicLink,
@@ -345,6 +346,19 @@ function mapPendingAction(row: Record<string, unknown>): PendingAction {
     resolvedAt: numOrNull(row.resolved_at),
     resolvedBy: strOrNull(row.resolved_by),
     resolution: strOrNull(row.resolution) as PendingActionResolution | null,
+  };
+}
+
+function mapIdempotencyRecord(row: Record<string, unknown>): IdempotencyRecord {
+  return {
+    principalId: String(row.principal_id),
+    operation: String(row.operation),
+    key: String(row.idempotency_key),
+    inputHash: String(row.input_hash),
+    target: strOrNull(row.target),
+    referenceJson: String(row.reference_json),
+    createdAt: num(row.created_at),
+    expiresAt: num(row.expires_at),
   };
 }
 
@@ -2003,6 +2017,14 @@ export class Repo {
     }));
   }
 
+  /** Add one tag; repeating it is a no-op. Safe to call on a transaction handle. */
+  async insertTag(artifactId: string, tag: string, ts: number): Promise<void> {
+    await this.query.run(
+      sql`INSERT INTO artifact_tags (artifact_id, tag, created_at) VALUES (${artifactId}, ${tag}, ${ts})
+        ON CONFLICT (artifact_id, tag) DO NOTHING`,
+    );
+  }
+
   /** Replace the tag set for one artifact (deduplicated, sorted, already validated). */
   async replaceTags(artifactId: string, tags: string[], ts: number): Promise<void> {
     await this.transaction(async (tx) => {
@@ -2107,6 +2129,80 @@ export class Repo {
   }
 
   /* ------------------------------ comments ----------------------------- */
+
+  /* ---------------------------- idempotency ---------------------------- */
+
+  async findIdempotencyRecord(
+    principalId: string,
+    operation: string,
+    key: string,
+  ): Promise<IdempotencyRecord | undefined> {
+    const row = await this.query.get<Record<string, unknown>>(
+      sql`SELECT * FROM idempotency_records
+        WHERE principal_id = ${principalId} AND operation = ${operation} AND idempotency_key = ${key}`,
+    );
+    return row ? mapIdempotencyRecord(row) : undefined;
+  }
+
+  /**
+   * Insert one replay record, returning false when another writer already claimed the same
+   * (principal, operation, key). Callers run this inside their mutation transaction so a rollback
+   * removes the record with the mutation.
+   */
+  async insertIdempotencyRecord(record: IdempotencyRecord): Promise<boolean> {
+    const { changes } = await this.query.run(
+      sql`INSERT INTO idempotency_records (principal_id, operation, idempotency_key, input_hash, target, reference_json, created_at, expires_at)
+        VALUES (${record.principalId}, ${record.operation}, ${record.key}, ${record.inputHash}, ${record.target}, ${record.referenceJson}, ${record.createdAt}, ${record.expiresAt})
+        ON CONFLICT (principal_id, operation, idempotency_key) DO NOTHING`,
+    );
+    return changes === 1;
+  }
+
+  async setIdempotencyRecordReference(
+    principalId: string,
+    operation: string,
+    key: string,
+    referenceJson: string,
+  ): Promise<void> {
+    await this.query.run(
+      sql`UPDATE idempotency_records SET reference_json = ${referenceJson}
+        WHERE principal_id = ${principalId} AND operation = ${operation} AND idempotency_key = ${key}`,
+    );
+  }
+
+  async deleteIdempotencyRecord(principalId: string, operation: string, key: string): Promise<number> {
+    const { changes } = await this.query.run(
+      sql`DELETE FROM idempotency_records
+        WHERE principal_id = ${principalId} AND operation = ${operation} AND idempotency_key = ${key}`,
+    );
+    return changes;
+  }
+
+  /**
+   * Delete only when this row is still expired. A concurrent retry may have replaced it with a
+   * fresh winner between the caller's lookup and this statement; that row must survive.
+   */
+  async deleteExpiredIdempotencyRecord(
+    principalId: string,
+    operation: string,
+    key: string,
+    now: number,
+  ): Promise<number> {
+    const { changes } = await this.query.run(
+      sql`DELETE FROM idempotency_records
+        WHERE principal_id = ${principalId} AND operation = ${operation} AND idempotency_key = ${key}
+          AND expires_at <= ${now}`,
+    );
+    return changes;
+  }
+
+  /** Drop every record past its 24-hour window (opportunistic maintenance). */
+  async deleteExpiredIdempotencyRecords(now: number): Promise<number> {
+    const { changes } = await this.query.run(
+      sql`DELETE FROM idempotency_records WHERE expires_at <= ${now}`,
+    );
+    return changes;
+  }
 
   async insertComment(comment: Comment): Promise<void> {
     await this.query.run(sql`INSERT INTO comments (id, artifact_id, anchor_kind, anchor_json, version, author_id, author_via, agent_name, parent_id, body, sent_to_agent, created_at, resolved_at)

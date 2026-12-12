@@ -60,6 +60,7 @@ import { uuid } from './crypto.js';
 import { aggregateReactions, type ReactionView } from './reactions.js';
 import type { AssetStore } from './assetStore.js';
 import { toAgentRunView } from './comments.js';
+import { IdempotencyService } from './idempotency.js';
 
 export interface ArtifactServiceDeps {
   repo: Repo;
@@ -101,6 +102,12 @@ export interface PendingCapabilityFields {
   code?: string;
   expires_at?: number;
 }
+
+export type ForkResult = CreateResult & {
+  forked_from: string;
+  forked_from_slug: string;
+  forked_from_version: number;
+};
 
 export interface UpdateResult extends CreateResult, PendingCapabilityFields, ProposalRoutedFields {
   change_note: string | null;
@@ -605,7 +612,11 @@ export class ArtifactService {
     this.connectorToolsValidator = validator;
   }
 
-  constructor(private readonly deps: ArtifactServiceDeps) {}
+  private readonly idempotency: IdempotencyService;
+
+  constructor(private readonly deps: ArtifactServiceDeps) {
+    this.idempotency = new IdempotencyService(deps.repo);
+  }
 
   get repo(): Repo {
     return this.deps.repo;
@@ -1070,8 +1081,21 @@ export class ArtifactService {
 
   /* ------------------------------- create ------------------------------- */
 
-  async create(actor: Actor, input: CreateArtifactInput): Promise<CreateResult> {
+  async create(actor: Actor, input: CreateArtifactInput, idempotencyKey?: string): Promise<CreateResult> {
     if (!actor.userId) throw accessDenied();
+    const idempotency = {
+      principalId: actor.userId,
+      operation: 'artifact.create',
+      key: idempotencyKey,
+      target: null,
+      input,
+    };
+    // A lost-response retry must not re-run prep-time audit or notifications.
+    const replayed = await this.idempotency.replay<CreateResult>(idempotency, (reference) =>
+      this.replayCreate(actor, reference),
+    );
+    if (replayed !== null) return replayed;
+
     assertValidMetadata({ Title: input.title, Description: input.description, 'Change note': input.change_note });
     const policy = await this.policy.get();
     const capabilities = (input.capabilities ?? []) as Capability[];
@@ -1107,68 +1131,7 @@ export class ArtifactService {
     if (!isValidSlug(slug)) throw new Error('Generated slug was invalid.');
 
     const artifactId = uuid();
-    await this.repo.transaction(async (tx) => {
-      await tx.insertArtifact({
-        id: artifactId,
-        slug,
-        ownerId: actor.userId as string,
-        type: input.type,
-        title: input.title,
-        icon: input.icon ?? null,
-        description: input.description ?? null,
-        capabilities,
-        connectorTools,
-        storageMode,
-        sessionId: actor.clientSessionId,
-        maxVersions: input.max_versions ?? null,
-        expiresAt,
-        createdAt: now,
-      });
-      await tx.insertVersion({
-        id: uuid(),
-        artifactId,
-        version: 1,
-        title: input.title,
-        type: input.type,
-        language: prepared.language,
-        content: prepared.content,
-        files: prepared.files,
-        compiledJs: prepared.compiledJs,
-        contentSha256: prepared.contentSha256,
-        byteSize: prepared.byteSize,
-        capabilities,
-        changeNote: input.change_note ?? 'Initial version',
-        createdBy: actor.userId,
-        createdVia: actor.via === 'agent' ? actor.clientName : 'web',
-        sessionId: actor.clientSessionId,
-        createdAt: now,
-      });
-    });
-
-    await this.indexBacklinks({ id: artifactId, slug } as Artifact, prepared.content, prepared.files);
-    await recordAudit(this.repo, {
-      ts: now,
-      actorType: actor.via === 'agent' ? 'agent' : 'human',
-      actorId: actor.userId,
-      action: 'artifact.created',
-      artifactId,
-      ip: actor.ip,
-      userAgent: actor.userAgent,
-      sessionId: actor.sessionId,
-      details: {
-        slug,
-        type: input.type,
-        bytes: prepared.byteSize,
-        capabilities,
-        connector_tools: connectorTools,
-        bundle: prepared.files !== null,
-        transpiled: prepared.transpiled,
-        sanitized: prepared.sanitized,
-        client: actor.clientName,
-      },
-    });
-
-    return {
+    const result: CreateResult = {
       slug,
       url: artifactUrl(this.deps.baseUrl, slug),
       version: 1,
@@ -1180,6 +1143,132 @@ export class ArtifactService {
       transpiled: prepared.transpiled,
       ...(prepared.note ? { note: prepared.note } : {}),
       ...(warnings.length > 0 ? { warnings } : {}),
+    };
+    const outcome = await this.idempotency.commit<CreateResult>(
+      idempotency,
+      async (tx) => {
+        await tx.insertArtifact({
+          id: artifactId,
+          slug,
+          ownerId: actor.userId as string,
+          type: input.type,
+          title: input.title,
+          icon: input.icon ?? null,
+          description: input.description ?? null,
+          capabilities,
+          connectorTools,
+          storageMode,
+          sessionId: actor.clientSessionId,
+          maxVersions: input.max_versions ?? null,
+          expiresAt,
+          createdAt: now,
+        });
+        await tx.insertVersion({
+          id: uuid(),
+          artifactId,
+          version: 1,
+          title: input.title,
+          type: input.type,
+          language: prepared.language,
+          content: prepared.content,
+          files: prepared.files,
+          compiledJs: prepared.compiledJs,
+          contentSha256: prepared.contentSha256,
+          byteSize: prepared.byteSize,
+          capabilities,
+          changeNote: input.change_note ?? 'Initial version',
+          createdBy: actor.userId,
+          createdVia: actor.via === 'agent' ? actor.clientName : 'web',
+          sessionId: actor.clientSessionId,
+          createdAt: now,
+        });
+        return {
+          result,
+          reference: {
+            artifact_id: artifactId,
+            slug,
+            version: 1,
+            sanitized: prepared.sanitized,
+            transpiled: prepared.transpiled,
+            note: prepared.note ?? null,
+          },
+        };
+      },
+      (reference) => this.replayCreate(actor, reference),
+    );
+
+    if (!outcome.replayed) {
+      await this.indexBacklinks({ id: artifactId, slug } as Artifact, prepared.content, prepared.files);
+      await recordAudit(this.repo, {
+        ts: now,
+        actorType: actor.via === 'agent' ? 'agent' : 'human',
+        actorId: actor.userId,
+        action: 'artifact.created',
+        artifactId,
+        ip: actor.ip,
+        userAgent: actor.userAgent,
+        sessionId: actor.sessionId,
+        details: {
+          slug,
+          type: input.type,
+          bytes: prepared.byteSize,
+          capabilities,
+          connector_tools: connectorTools,
+          bundle: prepared.files !== null,
+          transpiled: prepared.transpiled,
+          sanitized: prepared.sanitized,
+          client: actor.clientName,
+        },
+      });
+    }
+    return outcome.result;
+  }
+
+  /** Artifact-scoped credentials may only replay artifacts their allowlist names. */
+  private assertReplayScope(actor: Actor, slugs: (string | null | undefined)[]): void {
+    if (!actor.artifactScope) return;
+    for (const slug of slugs) {
+      if (!slug || actor.artifactScope.includes(slug)) continue;
+      throw new ServiceError(
+        403,
+        'artifact_scope_violation',
+        `This token is scoped to ${actor.artifactScope.join(', ')} and cannot access "${slug}".`,
+        { allowed: actor.artifactScope },
+      );
+    }
+  }
+
+  /** Reauthorize and rebuild a create result from its minimal stored reference. */
+  private async replayCreate(actor: Actor, reference: Record<string, unknown>): Promise<CreateResult> {
+    const slug = typeof reference.slug === 'string' ? reference.slug : '';
+    const artifactId = typeof reference.artifact_id === 'string' ? reference.artifact_id : '';
+    const versionNumber = typeof reference.version === 'number' ? reference.version : 0;
+    if (!slug || !artifactId || versionNumber < 1) {
+      throw new ServiceError(
+        500,
+        'idempotency_corrupt',
+        'The stored idempotency result could not be replayed. Retry with a new idempotency key.',
+      );
+    }
+    this.assertReplayScope(actor, [slug]);
+    const policy = await this.policy.get();
+    const access = await resolveAccess(this.repo, actor, slug, { policy });
+    assertCan(access, 'read', policy);
+    if (access.artifact.id !== artifactId) throw accessDenied();
+    const version = await this.repo.findVersion(artifactId, versionNumber);
+    if (!version) throw notFound();
+    const note = typeof reference.note === 'string' ? reference.note : null;
+    return {
+      slug,
+      url: artifactUrl(this.deps.baseUrl, slug),
+      version: version.version,
+      capabilities: version.capabilities,
+      resource_uri: resourceUri(slug),
+      title: version.title,
+      type: version.type,
+      sanitized: reference.sanitized === true,
+      transpiled: reference.transpiled === true,
+      ...(note ? { note } : {}),
     };
   }
 
@@ -2626,11 +2715,24 @@ export class ArtifactService {
     actor: Actor,
     slug: string,
     input: { title?: string | undefined; icon?: string | undefined; description?: string | undefined } = {},
-  ): Promise<CreateResult & { forked_from: string; forked_from_slug: string; forked_from_version: number }> {
+    idempotencyKey?: string,
+  ): Promise<ForkResult> {
+    if (!actor.userId) throw accessDenied();
+    const idempotency = {
+      principalId: actor.userId,
+      operation: 'artifact.fork',
+      key: idempotencyKey,
+      target: slug,
+      input,
+    };
+    const replayed = await this.idempotency.replay<ForkResult>(idempotency, (reference) =>
+      this.replayFork(actor, reference),
+    );
+    if (replayed !== null) return replayed;
+
     const policy = await this.policy.get();
     const access = await resolveAccess(this.repo, actor, slug, { policy });
     assertCan(access, 'read', policy);
-    if (!actor.userId) throw accessDenied();
     const source = access.artifact;
     if (source.forkingDisabled) {
       throw new ServiceError(
@@ -2662,66 +2764,9 @@ export class ArtifactService {
     if (!isValidSlug(newSlug)) throw new Error('Generated slug was invalid.');
 
     const title = input.title ?? source.title;
+    const sourceTags = await this.repo.listTags(source.id);
     const artifactId = uuid();
-    await this.repo.transaction(async (tx) => {
-      await tx.insertArtifact({
-        id: artifactId,
-        slug: newSlug,
-        ownerId: actor.userId as string,
-        type: source.type,
-        title,
-        icon: input.icon ?? source.icon,
-        description: input.description ?? source.description,
-        capabilities,
-        storageMode,
-        sessionId: actor.clientSessionId,
-        forkedFrom: source.id,
-        createdAt: now,
-      });
-      await tx.insertVersion({
-        id: uuid(),
-        artifactId,
-        version: 1,
-        title,
-        type: source.type,
-        language: prepared.language,
-        content: prepared.content,
-        files: prepared.files,
-        compiledJs: prepared.compiledJs,
-        contentSha256: prepared.contentSha256,
-        byteSize: prepared.byteSize,
-        capabilities,
-        changeNote: `Forked from ${source.slug} v${source.currentVersion}`,
-        createdBy: actor.userId,
-        createdVia: actor.via === 'agent' ? actor.clientName : 'web',
-        sessionId: actor.clientSessionId,
-        createdAt: now,
-      });
-    });
-
-    const tags = await this.repo.listTags(source.id);
-    if (tags.length > 0) await this.repo.replaceTags(artifactId, tags, now);
-    await this.indexBacklinks({ id: artifactId, slug: newSlug } as Artifact, prepared.content, prepared.files);
-
-    await recordAudit(this.repo, {
-      ts: now,
-      actorType: actor.via === 'agent' ? 'agent' : 'human',
-      actorId: actor.userId,
-      action: 'artifact.forked',
-      artifactId,
-      ip: actor.ip,
-      userAgent: actor.userAgent,
-      sessionId: actor.sessionId,
-      details: {
-        slug: newSlug,
-        from_slug: source.slug,
-        from_artifact_id: source.id,
-        from_version: source.currentVersion,
-        client: actor.clientName,
-      },
-    });
-
-    return {
+    const result: ForkResult = {
       slug: newSlug,
       url: artifactUrl(this.deps.baseUrl, newSlug),
       version: 1,
@@ -2734,6 +2779,118 @@ export class ArtifactService {
       forked_from: source.id,
       forked_from_slug: source.slug,
       forked_from_version: source.currentVersion,
+    };
+    const outcome = await this.idempotency.commit<ForkResult>(
+      idempotency,
+      async (tx) => {
+        await tx.insertArtifact({
+          id: artifactId,
+          slug: newSlug,
+          ownerId: actor.userId as string,
+          type: source.type,
+          title,
+          icon: input.icon ?? source.icon,
+          description: input.description ?? source.description,
+          capabilities,
+          storageMode,
+          sessionId: actor.clientSessionId,
+          forkedFrom: source.id,
+          createdAt: now,
+        });
+        await tx.insertVersion({
+          id: uuid(),
+          artifactId,
+          version: 1,
+          title,
+          type: source.type,
+          language: prepared.language,
+          content: prepared.content,
+          files: prepared.files,
+          compiledJs: prepared.compiledJs,
+          contentSha256: prepared.contentSha256,
+          byteSize: prepared.byteSize,
+          capabilities,
+          changeNote: `Forked from ${source.slug} v${source.currentVersion}`,
+          createdBy: actor.userId,
+          createdVia: actor.via === 'agent' ? actor.clientName : 'web',
+          sessionId: actor.clientSessionId,
+          createdAt: now,
+        });
+        // Tags belong to the fork mutation: a replay finds them already committed.
+        for (const tag of sourceTags) await tx.insertTag(artifactId, tag, now);
+        return {
+          result,
+          reference: {
+            artifact_id: artifactId,
+            slug: newSlug,
+            version: 1,
+            sanitized: prepared.sanitized,
+            transpiled: prepared.transpiled,
+            source_artifact_id: source.id,
+            source_slug: source.slug,
+            source_version: source.currentVersion,
+          },
+        };
+      },
+      (reference) => this.replayFork(actor, reference),
+    );
+
+    if (!outcome.replayed) {
+      await this.indexBacklinks({ id: artifactId, slug: newSlug } as Artifact, prepared.content, prepared.files);
+      await recordAudit(this.repo, {
+        ts: now,
+        actorType: actor.via === 'agent' ? 'agent' : 'human',
+        actorId: actor.userId,
+        action: 'artifact.forked',
+        artifactId,
+        ip: actor.ip,
+        userAgent: actor.userAgent,
+        sessionId: actor.sessionId,
+        details: {
+          slug: newSlug,
+          from_slug: source.slug,
+          from_artifact_id: source.id,
+          from_version: source.currentVersion,
+          client: actor.clientName,
+        },
+      });
+    }
+    return outcome.result;
+  }
+
+  /**
+   * Reauthorize a fork replay against both the source (still readable, forkable) and the
+   * created artifact (still readable, within an artifact-scoped credential's allowlist).
+   */
+  private async replayFork(actor: Actor, reference: Record<string, unknown>): Promise<ForkResult> {
+    const sourceSlug = typeof reference.source_slug === 'string' ? reference.source_slug : '';
+    const sourceId = typeof reference.source_artifact_id === 'string' ? reference.source_artifact_id : '';
+    const sourceVersion = typeof reference.source_version === 'number' ? reference.source_version : 0;
+    if (!sourceSlug || !sourceId || sourceVersion < 1) {
+      throw new ServiceError(
+        500,
+        'idempotency_corrupt',
+        'The stored idempotency result could not be replayed. Retry with a new idempotency key.',
+      );
+    }
+    this.assertReplayScope(actor, [sourceSlug]);
+    const policy = await this.policy.get();
+    const sourceAccess = await resolveAccess(this.repo, actor, sourceSlug, { policy });
+    assertCan(sourceAccess, 'read', policy);
+    if (sourceAccess.artifact.id !== sourceId) throw accessDenied();
+    if (sourceAccess.artifact.forkingDisabled) {
+      throw new ServiceError(
+        403,
+        'forking_disabled',
+        'The owner disabled forking for this artifact, so it cannot be copied into your library.',
+      );
+    }
+    const created = await this.replayCreate(actor, reference);
+    return {
+      ...created,
+      forked_from: sourceId,
+      forked_from_slug: sourceSlug,
+      forked_from_version: sourceVersion,
     };
   }
 
