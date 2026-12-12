@@ -8,15 +8,18 @@
  *   names found in the two payloads. This is a heuristic over authored source, so every entry is
  *   labelled `inferred` and the client never presents it as a declaration.
  * - inherited: the declarations and grants a merged version inherits from the live artifact.
- *   Proposals carry no grants and cannot add, remove, or request permissions.
- * - live: the current version and hash as context only. It is never used as either frame.
+ *   Proposals carry no grants and cannot add, remove, or request permissions. Collaborator
+ *   counts are deliberately not read here; the artifact's sharing surface owns that visibility.
+ * - live: the current version and a safe refresh/freshness state as context only. It never
+ *   includes fetched payloads, connector names/arguments, or error text, and is never used as
+ *   either frame.
  *
  * All reads are bounded: files and bytes scanned, file names listed, and connector tools kept
  * are capped so a very large bundle cannot turn a review into an unbounded transfer.
  */
 
 import type { Capability } from '@curio/shared';
-import type { Artifact, ArtifactVersion, Grant } from '../db/types.js';
+import type { Artifact, ArtifactRefreshSchedule, ArtifactVersion } from '../db/types.js';
 
 /** Files scanned per side. */
 export const MAX_COMPARISON_FILES = 200;
@@ -91,15 +94,24 @@ export interface ProposalComparison {
   inherited: {
     capabilities: Capability[];
     connector_tools: string[];
-    grants: { active: number; pending: number; public: boolean };
+    /** Grants are inherited unchanged; per-grant counts are not exposed by this read. */
+    grants: 'inherited';
+    /** Whether the artifact currently has a public link (not a collaborator identity). */
+    public_link: boolean;
     /** Always false: a proposal cannot change grants. */
     changes_access: false;
   };
   live: {
     version: number;
-    content_sha256: string | null;
     base_is_live: boolean;
     updated_at: number;
+    /** Safe refresh metadata only: no fetched values, connector names/arguments, or error text. */
+    refresh: {
+      state: 'no_schedule' | 'not_run' | 'ok' | 'error' | 'paused' | 'disabled';
+      last_run_at: number | null;
+      last_success_at: number | null;
+      next_run_at: number | null;
+    };
   };
 }
 
@@ -110,8 +122,11 @@ export interface ProposalComparisonInput {
     Artifact,
     'currentVersion' | 'updatedAt' | 'public' | 'capabilities' | 'connectorTools'
   >;
-  liveContentSha256: string | null;
-  grants: Pick<Grant, 'status'>[];
+  /** Metadata-only refresh schedule for safe freshness context; may be absent. */
+  refresh: Pick<
+    ArtifactRefreshSchedule,
+    'enabled' | 'lastRunAt' | 'lastSuccessAt' | 'lastStatus' | 'nextRunAt'
+  > | null;
   additions: number;
   deletions: number;
 }
@@ -135,7 +150,10 @@ const CONNECTOR_CALL_PATTERN = /\bcurio\s*\.\s*connectors\s*\.\s*call\b/;
 interface SideScan {
   uses: Map<InferredRuntimeApi, Set<string>>;
   connectorTools: Set<string>;
-  connectorCall: boolean;
+  /** Total `connectors.call` occurrences (literal or dynamic). */
+  connectorCalls: number;
+  /** Occurrences whose first argument was a quoted literal we could name. */
+  literalConnectorCalls: number;
   truncated: boolean;
 }
 
@@ -175,7 +193,13 @@ function sourceEntries(version: ArtifactVersion): { entries: SourceEntry[]; tota
 }
 
 function scanSide(version: ArtifactVersion): SideScan {
-  const scan: SideScan = { uses: new Map(), connectorTools: new Set(), connectorCall: false, truncated: false };
+  const scan: SideScan = {
+    uses: new Map(),
+    connectorTools: new Set(),
+    connectorCalls: 0,
+    literalConnectorCalls: 0,
+    truncated: false,
+  };
   const source = sourceEntries(version);
   scan.truncated = source.truncated;
   for (const entry of source.entries) {
@@ -186,11 +210,13 @@ function scanSide(version: ArtifactVersion): SideScan {
       if (files.size < MAX_COMPARISON_API_FILES) files.add(entry.file);
       scan.uses.set(descriptor.api, files);
     }
-    if (CONNECTOR_CALL_PATTERN.test(entry.text)) {
-      scan.connectorCall = true;
+    const connectorCalls = entry.text.match(new RegExp(CONNECTOR_CALL_PATTERN.source, 'g'))?.length ?? 0;
+    if (connectorCalls > 0) {
+      scan.connectorCalls += connectorCalls;
       CONNECTOR_TOOL_PATTERN.lastIndex = 0;
       let match = CONNECTOR_TOOL_PATTERN.exec(entry.text);
       while (match !== null) {
+        scan.literalConnectorCalls += 1;
         const tool = match[2]?.trim() ?? '';
         if (tool.length > 0 && scan.connectorTools.size < MAX_COMPARISON_CONNECTOR_TOOLS) {
           scan.connectorTools.add(tool);
@@ -264,14 +290,26 @@ function statusOfFile(base: ArtifactVersion, staged: ArtifactVersion, file: stri
   return 'modified';
 }
 
-function grantsSummary(grants: Pick<Grant, 'status'>[], publicLink: boolean): ProposalComparison['inherited']['grants'] {
-  let active = 0;
-  let pending = 0;
-  for (const grant of grants) {
-    if (grant.status === 'active') active += 1;
-    else if (grant.status === 'pending') pending += 1;
+function refreshState(refresh: ProposalComparisonInput['refresh']): ProposalComparison['live']['refresh'] {
+  if (!refresh) {
+    return { state: 'no_schedule', last_run_at: null, last_success_at: null, next_run_at: null };
   }
-  return { active, pending, public: publicLink };
+  const state: ProposalComparison['live']['refresh']['state'] =
+    refresh.lastStatus === 'paused_error'
+      ? 'paused'
+      : !refresh.enabled
+        ? 'disabled'
+        : refresh.lastStatus === 'ok'
+          ? 'ok'
+          : refresh.lastStatus === 'error'
+            ? 'error'
+            : 'not_run';
+  return {
+    state,
+    last_run_at: refresh.lastRunAt,
+    last_success_at: refresh.lastSuccessAt,
+    next_run_at: refresh.nextRunAt,
+  };
 }
 
 /**
@@ -324,8 +362,8 @@ export function buildProposalComparison(input: ProposalComparisonInput): Proposa
         uncertain:
           baseScan.truncated ||
           stagedScan.truncated ||
-          (baseScan.connectorCall && baseTools.length === 0) ||
-          (stagedScan.connectorCall && stagedTools.length === 0),
+          baseScan.connectorCalls > baseScan.literalConnectorCalls ||
+          stagedScan.connectorCalls > stagedScan.literalConnectorCalls,
         truncated: baseScan.truncated || stagedScan.truncated,
       },
       truncated: baseScan.truncated || stagedScan.truncated,
@@ -335,14 +373,15 @@ export function buildProposalComparison(input: ProposalComparisonInput): Proposa
     inherited: {
       capabilities: [...input.live.capabilities],
       connector_tools: declaredTools,
-      grants: grantsSummary(input.grants, input.live.public),
+      grants: 'inherited',
+      public_link: input.live.public,
       changes_access: false,
     },
     live: {
       version: input.live.currentVersion,
-      content_sha256: input.liveContentSha256,
       base_is_live: input.base.version === input.live.currentVersion,
       updated_at: input.live.updatedAt,
+      refresh: refreshState(input.refresh),
     },
   };
 }

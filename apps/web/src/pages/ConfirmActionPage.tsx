@@ -19,6 +19,8 @@ const privilegeChangeSchema = z.object({
   changes_access: z.boolean(),
   added_capabilities: z.array(z.enum(['downloads', 'storage', 'ai.complete', 'connectors'])),
   added_connector_tools: z.array(z.string()),
+  added_connector_tools_known: z.boolean(),
+  declared_connector_tools: z.array(z.string()),
   grants: z.array(
     z.object({
       principal: z.string(),
@@ -234,6 +236,16 @@ export function ConfirmActionPage({ me }: ConfirmActionPageProps) {
                     </li>
                   ))}
                 </ul>
+              </div>
+            ) : !privilegeChange.added_connector_tools_known && privilegeChange.declared_connector_tools.length > 0 ? (
+              <div data-testid="confirmation-connector-tools-legacy" className="text-[var(--color-warning)]">
+                <p className="font-medium">Connector tools · older request</p>
+                <p>
+                  The exact additions were not recorded when this request was queued. It declares:{' '}
+                  {privilegeChange.declared_connector_tools.map((tool) => (
+                    <code key={tool} className="mr-1">{tool}</code>
+                  ))}
+                </p>
               </div>
             ) : null}
             {privilegeChange.grants.length > 0 ? (

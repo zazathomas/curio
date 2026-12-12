@@ -2622,10 +2622,13 @@ export class ArtifactService {
         added: capabilities.filter((capability) => !artifact.capabilities.includes(capability)),
         capabilities,
         connectorTools,
+        // A restore restores content and capabilities only; connector tools stay artifact-level.
+        addedConnectorTools: [],
         payload: {
           content: source.content,
           files: source.files,
           capabilities,
+          added_connector_tools: [],
           parent_version: artifact.currentVersion,
           change_note: changeNote,
         },

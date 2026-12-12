@@ -127,6 +127,10 @@ export interface PendingPrivilegeChange {
   changes_access: boolean;
   added_capabilities: Capability[];
   added_connector_tools: string[];
+  /** False when the queued row predates exact connector-tool deltas (older payload). */
+  added_connector_tools_known: boolean;
+  /** Full connector-tool set recorded on the request, shown only to explain an older payload. */
+  declared_connector_tools: string[];
   grants: PendingGrantAddition[];
   /** True when a list above was cut at `MAX_PENDING_PRIVILEGE_ENTRIES`. */
   truncated: boolean;
@@ -725,33 +729,44 @@ export function pendingPrivilegeChange(
   kind: PendingActionKind,
   payload: Record<string, unknown>,
 ): PendingPrivilegeChange {
-  const addedCapabilities = stringArray(payload.added).filter(isCapability).slice(0, MAX_PENDING_PRIVILEGE_ENTRIES);
-  const addedConnectorTools = stringArray(payload.added_connector_tools)
+  const rawCapabilities = stringArray(payload.added).filter(isCapability);
+  const rawAddedTools = stringArray(payload.added_connector_tools).filter((tool) => tool.length <= 128);
+  const addedToolsKnown = Array.isArray(payload.added_connector_tools);
+  const declaredConnectorTools = stringArray(payload.connector_tools)
     .filter((tool) => tool.length <= 128)
     .slice(0, MAX_PENDING_PRIVILEGE_ENTRIES);
+  const addedCapabilities = rawCapabilities.slice(0, MAX_PENDING_PRIVILEGE_ENTRIES);
+  const addedConnectorTools = rawAddedTools.slice(0, MAX_PENDING_PRIVILEGE_ENTRIES);
   const role = isRole(payload.role) ? payload.role : 'viewer';
-  const emails = stringArray(payload.emails).slice(0, MAX_PENDING_PRIVILEGE_ENTRIES);
-  const groups = stringArray(payload.groups).slice(0, MAX_PENDING_PRIVILEGE_ENTRIES);
+  const rawEmails = stringArray(payload.emails);
+  const rawGroups = stringArray(payload.groups);
+  const emails = rawEmails.slice(0, MAX_PENDING_PRIVILEGE_ENTRIES);
+  const groups = rawGroups.slice(0, MAX_PENDING_PRIVILEGE_ENTRIES);
   const grants: PendingGrantAddition[] = [
     ...emails.map((principal) => ({ principal, principal_kind: 'email' as const, role })),
     ...groups.map((principal) => ({ principal, principal_kind: 'group' as const, role })),
   ].slice(0, MAX_PENDING_PRIVILEGE_ENTRIES);
-  const totalGrants = emails.length + groups.length;
+  const totalGrants = rawEmails.length + rawGroups.length;
   const changes_access =
     kind === 'share'
       ? grants.length > 0
       : kind === 'capability'
-        ? addedCapabilities.length > 0 || addedConnectorTools.length > 0
+        ? addedCapabilities.length > 0 ||
+          (addedToolsKnown ? addedConnectorTools.length > 0 : declaredConnectorTools.length > 0)
         : kind === 'public_link' || kind === 'delete';
   return {
     kind,
     changes_access,
     added_capabilities: addedCapabilities,
     added_connector_tools: addedConnectorTools,
+    added_connector_tools_known: addedToolsKnown,
+    declared_connector_tools: declaredConnectorTools,
     grants,
     truncated:
-      stringArray(payload.added).length > MAX_PENDING_PRIVILEGE_ENTRIES ||
-      stringArray(payload.added_connector_tools).length > MAX_PENDING_PRIVILEGE_ENTRIES ||
+      rawCapabilities.length > MAX_PENDING_PRIVILEGE_ENTRIES ||
+      rawAddedTools.length > MAX_PENDING_PRIVILEGE_ENTRIES ||
+      rawEmails.length > MAX_PENDING_PRIVILEGE_ENTRIES ||
+      rawGroups.length > MAX_PENDING_PRIVILEGE_ENTRIES ||
       totalGrants > MAX_PENDING_PRIVILEGE_ENTRIES,
   };
 }
@@ -764,6 +779,12 @@ export function describePendingPrivilegeChange(change: PendingPrivilegeChange): 
   }
   if (change.added_connector_tools.length > 0) {
     lines.push(`Adds connector tools: ${change.added_connector_tools.join(', ')}`);
+  } else if (!change.added_connector_tools_known && change.declared_connector_tools.length > 0) {
+    // Older queued rows did not record the exact delta. Say so, and show the declared set as
+    // context rather than presenting every declared tool as a new addition.
+    lines.push(
+      `Connector tool additions were not recorded for this older request; it declares: ${change.declared_connector_tools.join(', ')}`,
+    );
   }
   if (change.grants.length > 0) {
     lines.push(

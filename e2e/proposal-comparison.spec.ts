@@ -23,7 +23,7 @@ const BASE = [
 const STAGED = [
   '<!doctype html><html><body>',
   '<h1 data-testid="staged-marker">staged-marker</h1>',
-  '<!-- curio.storage.get("draft"); curio.ai.complete({ messages: [] }); curio.connectors.call("github/search_issues", {}); curio.connectors.call("jira/comment_on_issue", {}) -->',
+  '<!-- curio.storage.get("draft"); curio.ai.complete({ messages: [] }); curio.connectors.call("github/search_issues", {}); curio.connectors.call("jira/comment_on_issue", {}); curio.connectors.call(toolName, {}) -->',
   '</body></html>',
 ].join('\n');
 
@@ -109,6 +109,8 @@ test.describe('proposal comparison', () => {
     await expect(preview(page).getByTestId('proposal-comparison-connector-undeclared')).toContainText(
       'jira/comment_on_issue',
     );
+    // A literal tool plus a dynamic call is still uncertain, never silently treated as complete.
+    await expect(preview(page).getByTestId('proposal-comparison-connector-uncertain')).toBeVisible();
 
     // The artifact's own declarations and grants are inherited; the proposal changes neither.
     const inherited = preview(page).getByTestId('proposal-comparison-inherited');
@@ -119,6 +121,7 @@ test.describe('proposal comparison', () => {
     // Live context is shown separately from the exact frames.
     const live = preview(page).getByTestId('proposal-comparison-live');
     await expect(live).toContainText('Live v2');
+    await expect(preview(page).getByTestId('proposal-comparison-live-refresh')).toHaveAttribute('data-state', 'no_schedule');
     await expect(live).toContainText('never rendered in either frame');
 
     // Source metadata is the same exact diff the drawer renders below.
@@ -189,7 +192,40 @@ test.describe('proposal comparison', () => {
 
     await openPreview(page, artifact.slug, proposal);
     await expect(preview(page).getByTestId('proposal-comparison-base-error')).toContainText(
-      'does not describe this proposal side',
+      'does not match this proposal, side, base version, or exact comparison digest',
+    );
+    await expect(preview(page).getByTestId('proposal-comparison-frame-base')).toHaveCount(0);
+    await expect(sideBody(page, 'staged').getByTestId('staged-marker')).toBeVisible({ timeout: 15_000 });
+    await expect(preview(page)).not.toContainText('live-marker');
+  });
+
+  test('discards a descriptor whose exact digest does not match the comparison', async ({ page, context }) => {
+    await signIn(context, 'comparison-digest@example.com');
+    const artifact = await createArtifact(context.request, { title: 'Digest check', type: HTML, content: BASE });
+    const proposal = await propose(context.request, artifact.slug, 'Change heading', STAGED);
+    await page.route(`**/proposals/${proposal}/render?side=base`, (route) =>
+      route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          mode: 'origin',
+          src: 'about:blank',
+          side: 'base',
+          slug: artifact.slug,
+          title: 'Same proposal, wrong bytes',
+          proposal_id: proposal,
+          base_version: 1,
+          content_sha256: 'b'.repeat(64),
+          type: HTML,
+          capabilities: [],
+          byok_allowed: false,
+        }),
+      }),
+    );
+
+    await openPreview(page, artifact.slug, proposal);
+    await expect(preview(page).getByTestId('proposal-comparison-base-error')).toContainText(
+      'exact comparison digest',
     );
     await expect(preview(page).getByTestId('proposal-comparison-frame-base')).toHaveCount(0);
     await expect(sideBody(page, 'staged').getByTestId('staged-marker')).toBeVisible({ timeout: 15_000 });

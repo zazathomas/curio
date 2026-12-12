@@ -56,14 +56,20 @@ export const proposalComparisonSchema = z.object({
   inherited: z.object({
     capabilities: z.array(capabilitySchema),
     connector_tools: z.array(z.string().max(128)).max(32),
-    grants: z.object({ active: z.number().int(), pending: z.number().int(), public: z.boolean() }),
+    grants: z.literal('inherited'),
+    public_link: z.boolean(),
     changes_access: z.literal(false),
   }),
   live: z.object({
     version: z.number().int(),
-    content_sha256: z.string().nullable(),
     base_is_live: z.boolean(),
     updated_at: z.number().int(),
+    refresh: z.object({
+      state: z.enum(['no_schedule', 'not_run', 'ok', 'error', 'paused', 'disabled']),
+      last_run_at: z.number().int().nullable(),
+      last_success_at: z.number().int().nullable(),
+      next_run_at: z.number().int().nullable(),
+    }),
   }),
 });
 
@@ -71,6 +77,7 @@ export type ProposalComparison = z.infer<typeof proposalComparisonSchema>;
 export type InferredRuntimeUse = z.infer<typeof runtimeUseSchema>;
 export type InferredConnectorTools = z.infer<typeof connectorToolsSchema>;
 export type ProposalSourceFile = z.infer<typeof sourceFileSchema>;
+export type ProposalLiveRefresh = ProposalComparison['live']['refresh'];
 
 /** Read `comparison` from a diff response, or null when the server did not send one. */
 export function readProposalComparison(result: unknown): ProposalComparison | null {
@@ -95,6 +102,24 @@ export function runtimeApiLabel(api: InferredRuntimeUse['api']): string {
       return 'window.curio.connectors.call';
     case 'downloads':
       return 'window.curio.download';
+  }
+}
+
+/** Human label for the safe live-refresh state (no connector names, values or errors). */
+export function refreshStateLabel(state: ProposalLiveRefresh['state']): string {
+  switch (state) {
+    case 'no_schedule':
+      return 'No refresh schedule: live data is not refreshed automatically.';
+    case 'not_run':
+      return 'Refresh configured; it has not run yet.';
+    case 'ok':
+      return 'Refresh configured; the last run succeeded.';
+    case 'error':
+      return 'Refresh configured; the last run failed and a retry is scheduled.';
+    case 'paused':
+      return 'Refresh paused after failures; no automatic run is scheduled.';
+    case 'disabled':
+      return 'Refresh configured but disabled; no automatic run is scheduled.';
   }
 }
 

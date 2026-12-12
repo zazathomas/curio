@@ -50,10 +50,21 @@ interface ProposalComparisonBody {
     inherited: {
       capabilities: string[];
       connector_tools: string[];
-      grants: { active: number; pending: number; public: boolean };
+      grants: 'inherited';
+      public_link: boolean;
       changes_access: false;
     };
-    live: { version: number; content_sha256: string | null; base_is_live: boolean };
+    live: {
+      version: number;
+      base_is_live: boolean;
+      updated_at: number;
+      refresh: {
+        state: 'no_schedule' | 'not_run' | 'ok' | 'error' | 'paused' | 'disabled';
+        last_run_at: number | null;
+        last_success_at: number | null;
+        next_run_at: number | null;
+      };
+    };
   };
 }
 
@@ -100,6 +111,7 @@ describe('proposal comparison metadata', () => {
         'window.curio.ai.complete({ messages: [] });',
         'window.curio.connectors.call("github/search_issues", {});',
         'window.curio.connectors.call("github/comment_on_issue", {});',
+        'window.curio.connectors.call(toolName, {});',
       ].join('\n'),
     );
 
@@ -127,7 +139,7 @@ describe('proposal comparison metadata', () => {
       removed: [],
       declared: [],
       undeclared_added: ['github/comment_on_issue'],
-      uncertain: false,
+      uncertain: true,
       truncated: false,
     });
 
@@ -135,13 +147,76 @@ describe('proposal comparison metadata', () => {
     expect(body.comparison.inherited).toEqual({
       capabilities: [],
       connector_tools: [],
-      grants: { active: 1, pending: 0, public: false },
+      grants: 'inherited',
+      public_link: false,
       changes_access: false,
     });
-    expect(body.comparison.live).toMatchObject({ version: 1, base_is_live: true });
+    expect(body.comparison.live).toMatchObject({
+      version: 1,
+      base_is_live: true,
+      refresh: { state: 'no_schedule', last_run_at: null, last_success_at: null, next_run_at: null },
+    });
 
-    // Naming no privilege in the source's inherited declarations is a review finding, not a grant.
+    // Naming no privilege in the source's inherited declarations is a review finding, not a grant,
+    // and collaborator identities/counts are not exposed by this read.
     expect(JSON.stringify(body.comparison)).not.toContain('"changes_access":true');
+    expect(JSON.stringify(body.comparison)).not.toContain('compare-reader@example.com');
+  });
+
+  it('reports only a safe refresh state, never the connector, arguments or error text', async () => {
+    harness = await createHarness();
+    const owner = await signIn(harness, 'compare-refresh@example.com');
+    const artifact = await createArtifact(harness, owner, { content: '# base\n' });
+    const proposal = await propose(harness, owner, artifact.slug, '# proposed\n');
+    const now = Date.now();
+    await harness.repo.upsertRefreshSchedule({
+      artifactId: artifact.id,
+      connectorTool: 'github/search_issues',
+      args: { q: 'private-search-term' },
+      targetKind: 'storage_key',
+      targetKey: 'private-target-key',
+      intervalSeconds: 60,
+      enabled: true,
+      lastRunAt: now,
+      lastStatus: 'ok',
+      lastError: 'private-upstream-error',
+      nextRunAt: now + 60_000,
+      createdBy: owner.userId,
+      updatedAt: now,
+    });
+
+    const body = await diff(harness, owner, artifact.slug, proposal);
+    expect(body.comparison.live.refresh).toEqual({
+      state: 'ok',
+      last_run_at: now,
+      last_success_at: now,
+      next_run_at: now + 60_000,
+    });
+    const serialized = JSON.stringify(body.comparison);
+    expect(serialized).not.toContain('github/search_issues');
+    expect(serialized).not.toContain('private-search-term');
+    expect(serialized).not.toContain('private-target-key');
+    expect(serialized).not.toContain('private-upstream-error');
+
+    await harness.repo.upsertRefreshSchedule({
+      artifactId: artifact.id,
+      connectorTool: 'github/search_issues',
+      args: { q: 'private-search-term' },
+      targetKind: 'storage_key',
+      targetKey: 'private-target-key',
+      intervalSeconds: 60,
+      enabled: false,
+      lastRunAt: now + 1,
+      lastStatus: 'paused_error',
+      lastError: 'private-upstream-error',
+      nextRunAt: null,
+      consecutiveFailures: 3,
+      createdBy: owner.userId,
+      updatedAt: now + 1,
+    });
+    const paused = await diff(harness, owner, artifact.slug, proposal);
+    expect(paused.comparison.live.refresh.state).toBe('paused');
+    expect(JSON.stringify(paused.comparison)).not.toContain('private-upstream-error');
   });
 
   it('inherits the live artifact declarations and reports live context without ever using its content as a side', async () => {

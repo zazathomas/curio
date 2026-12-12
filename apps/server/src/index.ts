@@ -176,17 +176,24 @@ function servesSpaShell(pathname: string): boolean {
 
 /**
  * Human-readable summary for the HL-2 capability gate: capability additions and/or
- * connector-tool expansions (RT-5, RT-7).
+ * connector-tool expansions (RT-5, RT-7). Only the actual additions are named, and the
+ * summary is clipped to the 200-character confirmation schema.
  */
 function describeCapabilityChange(request: {
   added: Capability[];
   artifact: { title: string };
-  connectorTools?: string[] | undefined;
+  addedConnectorTools?: string[] | undefined;
 }): string {
   const capabilities = request.added.map((capability) => `"${capability}"`).join(', ');
-  const tools = (request.connectorTools ?? []).join(', ');
+  const tools = (request.addedConnectorTools ?? []).join(', ');
   const what = [capabilities, tools ? `connector tool(s) ${tools}` : ''].filter(Boolean).join(' and ');
-  return `Add ${what || 'privileged capabilities'} to "${request.artifact.title}" (it is already shared with other people)`;
+  const summary = `Add ${what || 'privileged capabilities'} to "${request.artifact.title}" (it is already shared with other people)`;
+  if (summary.length <= 200) return summary;
+  // Keep the stored summary inside the 200-character confirmation schema without splitting a surrogate pair.
+  let end = 199;
+  const last = summary.charCodeAt(end - 1);
+  if (last >= 0xd800 && last <= 0xdbff) end -= 1;
+  return `${summary.slice(0, end)}…`;
 }
 
 export interface CreateAppOptions {
@@ -427,6 +434,7 @@ export async function createApp(options: CreateAppOptions): Promise<CurioApp> {
   sharing.setIdentityPlugin(identityPlugin);
   confirmations.setIdentityPlugin(identityPlugin);
   artifacts.setCapabilityGate(async (actor, request) => {
+    const addedConnectorTools = request.addedConnectorTools ?? [];
     const decision = await confirmations.gate({
       actor,
       kind: 'capability',
@@ -437,6 +445,7 @@ export async function createApp(options: CreateAppOptions): Promise<CurioApp> {
         added: request.added,
         capabilities: request.capabilities,
         connector_tools: request.connectorTools ?? null,
+        added_connector_tools: addedConnectorTools,
         ...request.payload,
       },
     });

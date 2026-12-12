@@ -650,8 +650,9 @@ export class ProposalService {
       changeNote: proposal.summary,
     };
     const diff = this.deps.artifacts.buildDiff(base, staged);
-    const liveVersion = await this.deps.repo.findVersion(access.artifact.id, access.artifact.currentVersion);
-    const grants = await this.deps.repo.listGrants(access.artifact.id);
+    // Metadata only: the live version's content is never loaded for a review, and collaborator
+    // counts stay in the sharing surface (this read only needs declarations and freshness).
+    const refresh = await this.deps.repo.findRefreshSchedule(access.artifact.id);
     return {
       proposal: await this.view(proposal, access.artifact.currentVersion, { successors: await this.successorsOf(proposal) }),
       from: { version: base.version, content_sha256: base.contentSha256 },
@@ -665,8 +666,7 @@ export class ProposalService {
         base,
         staged,
         live: access.artifact,
-        liveContentSha256: liveVersion?.contentSha256 ?? null,
-        grants,
+        refresh: refresh ?? null,
         additions: diff.additions,
         deletions: diff.deletions,
       }),

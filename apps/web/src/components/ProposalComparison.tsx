@@ -8,6 +8,7 @@ import {
 } from '../lib/browserChecks';
 import { SRCDOC_HOST_PATH } from '../lib/sandboxMount';
 import {
+  refreshStateLabel,
   runtimeApiLabel,
   shortDigest,
   sourceFileLabel,
@@ -265,9 +266,19 @@ export function ProposalComparison({
         .then((descriptor: ProposalRenderDoc) => {
           if (request !== seqRef.current) return;
           const next = proposalFrameSource(descriptor, proposalId, side);
-          if (!next) {
-            // A descriptor for another proposal or side is never mounted; this is not a pruned base.
-            apply({ phase: 'error', message: 'The preview descriptor does not describe this proposal side.' });
+          const expectedHash = comparison?.source[side].content_sha256 ?? null;
+          const exact =
+            next !== null &&
+            descriptor.slug === slug &&
+            descriptor.base_version === baseVersion &&
+            (expectedHash === null || next.contentSha256 === expectedHash);
+          if (!next || !exact) {
+            // A descriptor for another proposal, side, base version, artifact or digest is never
+            // mounted; this is not a pruned base.
+            apply({
+              phase: 'error',
+              message: 'The preview descriptor does not match this proposal, side, base version, or exact comparison digest.',
+            });
             return;
           }
           apply({ phase: 'ready', source: next.source, contentSha256: next.contentSha256 });
@@ -284,7 +295,7 @@ export function ProposalComparison({
     return () => {
       seqRef.current += 1;
     };
-  }, [slug, proposalId]);
+  }, [slug, proposalId, baseVersion, comparison]);
 
   useLayoutEffect(() => {
     if (base.phase !== 'ready') return;
@@ -470,8 +481,7 @@ export function ProposalComparison({
                   </dd>
                   <dt className="text-[var(--color-muted)]">Grants</dt>
                   <dd data-testid="proposal-comparison-inherited-grants">
-                    {comparison.inherited.grants.active} active, {comparison.inherited.grants.pending} pending
-                    {comparison.inherited.grants.public ? ', public link on' : ', public link off'}
+                    inherited unchanged · public link {comparison.inherited.public_link ? 'on' : 'off'}
                   </dd>
                 </dl>
                 <p className="mt-1 text-[11px] text-[var(--color-muted)]">
@@ -498,12 +508,20 @@ export function ProposalComparison({
             {live ? (
               <>
                 <p className="mt-1 text-xs text-[var(--color-ink-soft)]" data-testid="proposal-comparison-live-version">
-                  Live v{live.version} · sha256:{shortDigest(live.content_sha256)}
+                  Live v{live.version}
                   {live.base_is_live ? ' · the base is currently live' : ' · the artifact has moved past the base'}
                 </p>
+                <p
+                  className="mt-1 text-xs text-[var(--color-ink-soft)]"
+                  data-testid="proposal-comparison-live-refresh"
+                  data-state={live.refresh.state}
+                >
+                  {refreshStateLabel(live.refresh.state)}
+                </p>
                 <p className="mt-1 text-[11px] text-[var(--color-muted)]">
-                  Shown so a reviewer knows what is live. It is never rendered in either frame in place of an exact
-                  snapshot, and no connector is invoked to produce this context.
+                  Safe refresh status only: no fetched values, connector names, arguments, identities or errors are shown.
+                  Live data is never rendered in either frame in place of an exact snapshot, and no connector is invoked
+                  to produce this context.
                 </p>
               </>
             ) : (
