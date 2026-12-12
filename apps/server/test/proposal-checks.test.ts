@@ -263,6 +263,48 @@ describe('proposal startup checks', () => {
     expect(await proposalMetrics(harness)).toEqual({});
   });
 
+  it('refuses diagnostic categories and payloads on a proposal run, keeping records proposal-only and string-free', async () => {
+    harness = await createHarness();
+    const owner = await signIn(harness, 'proposal-diagnostics@example.com');
+    const page = await createHtml(harness, owner);
+    const proposalId = await stage(harness, owner, page.slug, { title: 'Blank output', content: '<!doctype html><html><body><div id="root"></div></body></html>' });
+    const sha = await shaOf(harness, proposalId);
+
+    for (const category of ['blank', 'accessibility', 'dependency']) {
+      const unknown = await submitCheck(harness, owner, page.slug, proposalId, {
+        content_sha256: sha,
+        desktop: { outcome: 'error', error: { category } },
+        mobile: { outcome: 'pass' },
+      });
+      expect(unknown.status, category).toBe(400);
+    }
+    const withDiagnostics = await submitCheck(harness, owner, page.slug, proposalId, {
+      content_sha256: sha,
+      desktop: {
+        outcome: 'error',
+        error: { category: 'other' },
+        diagnostics: { visible_text_chars: 0, visible_media: 0, sampled_nodes: 4, truncated: false, interactive_total: 0, interactive_unnamed: 0, images_total: 0, images_without_alt: 0, lang_missing: false },
+      },
+      mobile: { outcome: 'pass' },
+    });
+    expect(withDiagnostics.status).toBe(400);
+    expect(await harness.repo.listProposalCheckRuns(proposalId)).toHaveLength(0);
+
+    const recorded = await submitCheck(harness, owner, page.slug, proposalId, {
+      content_sha256: sha,
+      desktop: { outcome: 'error', error: { category: 'other', line: null, column: null } },
+      mobile: { outcome: 'pass' },
+    });
+    expect(recorded.status, JSON.stringify(recorded.body)).toBe(201);
+    expect(recorded.body).toMatchObject({ proposal_id: proposalId, status: 'error', desktop: { outcome: 'error', error: { category: 'other' } } });
+    expect(JSON.stringify(recorded.body)).not.toMatch(/visible|diagnostics|nodes sampled|accessibility/i);
+    // The run stays on this proposal: no published-version finding, no share outcome, no metric.
+    expect(await harness.repo.listProposalCheckRuns(proposalId)).toHaveLength(1);
+    expect(await harness.repo.listCheckRuns(page.id)).toHaveLength(0);
+    expect(await harness.repo.listProposalCheckOutcomes(page.id)).toEqual([]);
+    expect(await proposalMetrics(harness)).toEqual({});
+  });
+
   it('caps the history per proposal, refuses closed proposals, unsupported types, and a disabled surface', async () => {
     harness = await createHarness();
     const owner = await signIn(harness, 'checks-bounds@example.com');
