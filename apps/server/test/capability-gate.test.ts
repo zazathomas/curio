@@ -8,7 +8,11 @@
 
 import { afterEach, describe, expect, it } from 'vitest';
 import { createHarness, type Harness } from './helpers.js';
+import { describePendingPrivilegeChange, pendingPrivilegeChange } from '../src/services/confirmations.js';
 import { agentRequest, createArtifact, grant, mintToken, signIn, webRequest } from './support.js';
+
+/** The shared `connectorToolRefSchema` allows 200 characters; a valid expansion must survive intact. */
+const LONG_CONNECTOR_TOOL = `${'a'.repeat(60)}/${'b'.repeat(139)}`;
 
 let harness: Harness | undefined;
 afterEach(async () => {
@@ -210,9 +214,9 @@ describe('HL-2 confirmation privilege view', () => {
       payload: {
         summary: 'Add connector tool',
         added: ['connectors'],
-        added_connector_tools: ['github/search_issues'],
+        added_connector_tools: [LONG_CONNECTOR_TOOL],
         capabilities: ['connectors'],
-        connector_tools: ['github/search_issues'],
+        connector_tools: [LONG_CONNECTOR_TOOL],
       },
       code: 'ABC123',
       requestedBy: owner.userId,
@@ -229,9 +233,9 @@ describe('HL-2 confirmation privilege view', () => {
       privilege_changes: {
         changes_access: true,
         added_capabilities: ['connectors'],
-        added_connector_tools: ['github/search_issues'],
+        added_connector_tools: [LONG_CONNECTOR_TOOL],
         added_connector_tools_known: true,
-        declared_connector_tools: ['github/search_issues'],
+        declared_connector_tools: [LONG_CONNECTOR_TOOL],
       },
     });
 
@@ -331,7 +335,7 @@ describe('HL-2 confirmation privilege view', () => {
         summary: 'Older queued connector expansion',
         added: ['connectors'],
         capabilities: ['connectors'],
-        connector_tools: ['github/search_issues'],
+        connector_tools: [LONG_CONNECTOR_TOOL],
       },
       code: 'LEGACY',
       requestedBy: owner.userId,
@@ -348,7 +352,7 @@ describe('HL-2 confirmation privilege view', () => {
         changes_access: true,
         added_connector_tools: [],
         added_connector_tools_known: false,
-        declared_connector_tools: ['github/search_issues'],
+        declared_connector_tools: [LONG_CONNECTOR_TOOL],
       },
     });
 
@@ -371,6 +375,30 @@ describe('HL-2 confirmation privilege view', () => {
     expect(shareView.status, JSON.stringify(shareView.body)).toBe(200);
     expect((shareView.body as { privilege_changes: { grants: unknown[]; truncated: boolean } }).privilege_changes.grants).toHaveLength(50);
     expect((shareView.body as { privilege_changes: { truncated: boolean } }).privilege_changes.truncated).toBe(true);
+  });
+
+  it('keeps a 200-character connector tool in the privilege delta and inline details', () => {
+    expect(LONG_CONNECTOR_TOOL).toHaveLength(200);
+    const current = pendingPrivilegeChange('capability', {
+      added: [],
+      added_connector_tools: [LONG_CONNECTOR_TOOL],
+      capabilities: ['connectors'],
+      connector_tools: [LONG_CONNECTOR_TOOL],
+    });
+    expect(current.added_connector_tools).toEqual([LONG_CONNECTOR_TOOL]);
+    expect(current.added_connector_tools_known).toBe(true);
+    expect(current.changes_access).toBe(true);
+    expect(describePendingPrivilegeChange(current)).toContain(LONG_CONNECTOR_TOOL);
+
+    const legacy = pendingPrivilegeChange('capability', {
+      added: ['connectors'],
+      capabilities: ['connectors'],
+      connector_tools: [LONG_CONNECTOR_TOOL],
+    });
+    expect(legacy.declared_connector_tools).toEqual([LONG_CONNECTOR_TOOL]);
+    expect(legacy.added_connector_tools_known).toBe(false);
+    expect(legacy.changes_access).toBe(true);
+    expect(describePendingPrivilegeChange(legacy)).toContain(LONG_CONNECTOR_TOOL);
   });
 
   it('does not invent connector-tool additions when a restore re-adds a capability', async () => {

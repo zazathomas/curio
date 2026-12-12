@@ -214,7 +214,7 @@ function RuntimeUseList({
       {items.map((use) => {
         const declared = inheritedCapabilities.includes(use.capability);
         return (
-          <li key={use.api} className="text-xs text-[var(--color-ink-soft)]">
+          <li key={use.api} className="break-words text-xs text-[var(--color-ink-soft)]">
             <code className="text-[var(--color-ink)]">{runtimeApiLabel(use.api)}</code>
             {' · requires '}
             <code>{use.capability}</code>
@@ -422,17 +422,17 @@ export function ProposalComparison({
                   Connector tool references
                 </p>
                 {connectorTools && connectorTools.added.length > 0 ? (
-                  <p data-testid="proposal-comparison-connector-added">
+                  <p className="break-words" data-testid="proposal-comparison-connector-added">
                     Added in the proposal: {connectorTools.added.join(', ')}
                   </p>
                 ) : (
                   <p className="text-[var(--color-muted)]">No new literal connector tool names were inferred.</p>
                 )}
                 {connectorTools && connectorTools.removed.length > 0 ? (
-                  <p>Removed: {connectorTools.removed.join(', ')}</p>
+                  <p className="break-words">Removed: {connectorTools.removed.join(', ')}</p>
                 ) : null}
                 {connectorTools && connectorTools.undeclared_added.length > 0 ? (
-                  <p className="text-[var(--color-warning)]" data-testid="proposal-comparison-connector-undeclared">
+                  <p className="break-words text-[var(--color-warning)]" data-testid="proposal-comparison-connector-undeclared">
                     Not declared on the artifact: {connectorTools.undeclared_added.join(', ')}. A merge inherits the
                     existing declarations and cannot add these.
                   </p>
@@ -474,7 +474,7 @@ export function ProposalComparison({
                       : 'none declared'}
                   </dd>
                   <dt className="text-[var(--color-muted)]">Connector tools</dt>
-                  <dd data-testid="proposal-comparison-inherited-connector-tools">
+                  <dd className="break-words" data-testid="proposal-comparison-inherited-connector-tools">
                     {comparison.inherited.connector_tools.length > 0
                       ? comparison.inherited.connector_tools.join(', ')
                       : 'none declared'}

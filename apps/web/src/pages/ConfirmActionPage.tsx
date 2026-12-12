@@ -231,7 +231,7 @@ export function ConfirmActionPage({ me }: ConfirmActionPageProps) {
                 <p className="font-medium text-[var(--color-ink)]">Adds connector tools</p>
                 <ul className="mt-0.5 list-disc space-y-0.5 pl-4">
                   {privilegeChange.added_connector_tools.map((tool) => (
-                    <li key={tool}>
+                    <li key={tool} className="break-words">
                       <code>{tool}</code>
                     </li>
                   ))}
@@ -243,7 +243,7 @@ export function ConfirmActionPage({ me }: ConfirmActionPageProps) {
                 <p>
                   The exact additions were not recorded when this request was queued. It declares:{' '}
                   {privilegeChange.declared_connector_tools.map((tool) => (
-                    <code key={tool} className="mr-1">{tool}</code>
+                    <code key={tool} className="mr-1 break-all">{tool}</code>
                   ))}
                 </p>
               </div>

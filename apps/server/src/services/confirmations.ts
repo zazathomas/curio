@@ -27,6 +27,9 @@ export const PENDING_TTL_MS = 24 * 3600 * 1000;
 /** Largest privilege delta shown/queued per confirmation (the rest is counted as truncated). */
 export const MAX_PENDING_PRIVILEGE_ENTRIES = 50;
 
+/** Shared `connectorToolRefSchema` upper bound; never silently drop a valid declared tool. */
+export const MAX_CONNECTOR_TOOL_REF_LENGTH = 200;
+
 export interface PendingDecision {
   id: string;
   confirmation_url: string;
@@ -730,10 +733,10 @@ export function pendingPrivilegeChange(
   payload: Record<string, unknown>,
 ): PendingPrivilegeChange {
   const rawCapabilities = stringArray(payload.added).filter(isCapability);
-  const rawAddedTools = stringArray(payload.added_connector_tools).filter((tool) => tool.length <= 128);
+  const rawAddedTools = stringArray(payload.added_connector_tools).filter((tool) => tool.length <= MAX_CONNECTOR_TOOL_REF_LENGTH);
   const addedToolsKnown = Array.isArray(payload.added_connector_tools);
   const declaredConnectorTools = stringArray(payload.connector_tools)
-    .filter((tool) => tool.length <= 128)
+    .filter((tool) => tool.length <= MAX_CONNECTOR_TOOL_REF_LENGTH)
     .slice(0, MAX_PENDING_PRIVILEGE_ENTRIES);
   const addedCapabilities = rawCapabilities.slice(0, MAX_PENDING_PRIVILEGE_ENTRIES);
   const addedConnectorTools = rawAddedTools.slice(0, MAX_PENDING_PRIVILEGE_ENTRIES);

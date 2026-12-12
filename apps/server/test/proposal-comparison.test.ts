@@ -11,6 +11,9 @@ import { afterEach, describe, expect, it } from 'vitest';
 import { createHarness, type Harness } from './helpers.js';
 import { createArtifact, grant, signIn, webRequest, type Session } from './support.js';
 
+/** The shared connector tool reference schema allows 200 characters. */
+const LONG_CONNECTOR_TOOL = `${'a'.repeat(60)}/${'b'.repeat(139)}`;
+
 let harness: Harness | undefined;
 afterEach(async () => {
   if (harness) await harness.close();
@@ -285,6 +288,25 @@ describe('proposal comparison metadata', () => {
     expect(body.comparison.inferred.connector_tools.added.length).toBeLessThanOrEqual(32);
     expect(body.comparison.inferred.truncated).toBe(false);
     expect(body.comparison.source.files.length).toBeLessThanOrEqual(100);
+  });
+
+  it('keeps a 200-character connector tool reference in inference', async () => {
+    harness = await createHarness();
+    const owner = await signIn(harness, 'compare-long-tool@example.com');
+    const artifact = await createArtifact(harness, owner, { content: '# base\n' });
+    const proposal = await propose(
+      harness,
+      owner,
+      artifact.slug,
+      `# staged\nwindow.curio.connectors.call("${LONG_CONNECTOR_TOOL}", {});\n`,
+    );
+
+    expect(LONG_CONNECTOR_TOOL).toHaveLength(200);
+    const body = await diff(harness, owner, artifact.slug, proposal);
+    expect(body.comparison.inferred.connector_tools.added).toEqual([LONG_CONNECTOR_TOOL]);
+    expect(body.comparison.inferred.connector_tools.undeclared_added).toEqual([LONG_CONNECTOR_TOOL]);
+    expect(body.comparison.inferred.connector_tools.uncertain).toBe(false);
+    expect(body.comparison.inferred.connector_tools.truncated).toBe(false);
   });
 
   it('fails closed when the immutable base is pruned instead of substituting live content', async () => {

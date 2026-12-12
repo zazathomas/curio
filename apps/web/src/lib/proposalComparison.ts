@@ -20,12 +20,12 @@ const runtimeUseSchema = z.object({
 });
 
 const connectorToolsSchema = z.object({
-  base: z.array(z.string().max(128)).max(32),
-  staged: z.array(z.string().max(128)).max(32),
-  added: z.array(z.string().max(128)).max(32),
-  removed: z.array(z.string().max(128)).max(32),
-  declared: z.array(z.string().max(128)).max(32),
-  undeclared_added: z.array(z.string().max(128)).max(32),
+  base: z.array(z.string().max(200)).max(50),
+  staged: z.array(z.string().max(200)).max(50),
+  added: z.array(z.string().max(200)).max(50),
+  removed: z.array(z.string().max(200)).max(50),
+  declared: z.array(z.string().max(200)).max(50),
+  undeclared_added: z.array(z.string().max(200)).max(50),
   uncertain: z.boolean(),
   truncated: z.boolean(),
 });
@@ -55,7 +55,7 @@ export const proposalComparisonSchema = z.object({
   }),
   inherited: z.object({
     capabilities: z.array(capabilitySchema),
-    connector_tools: z.array(z.string().max(128)).max(32),
+    connector_tools: z.array(z.string().max(200)).max(50),
     grants: z.literal('inherited'),
     public_link: z.boolean(),
     changes_access: z.literal(false),

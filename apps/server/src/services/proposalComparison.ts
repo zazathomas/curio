@@ -28,7 +28,7 @@ export const MAX_COMPARISON_FILE_BYTES = 64 * 1024;
 /** UTF-8 bytes scanned per side across all files. */
 export const MAX_COMPARISON_TOTAL_BYTES = 512 * 1024;
 /** Connector tool names kept per side. */
-export const MAX_COMPARISON_CONNECTOR_TOOLS = 32;
+export const MAX_COMPARISON_CONNECTOR_TOOLS = 50;
 /** Source file names kept per inferred runtime API. */
 export const MAX_COMPARISON_API_FILES = 12;
 /** Changed file entries listed per comparison. */
@@ -144,7 +144,7 @@ const RUNTIME_APIS: readonly {
 
 /** A quoted literal first argument to `curio.connectors.call(...)`. */
 const CONNECTOR_TOOL_PATTERN =
-  /\bcurio\s*\.\s*connectors\s*\.\s*call\s*\(\s*(['"`])([^'"`\r\n]{1,128})\1/g;
+  /\bcurio\s*\.\s*connectors\s*\.\s*call\s*\(\s*(['"`])([^'"`\r\n]{1,200})\1/g;
 const CONNECTOR_CALL_PATTERN = /\bcurio\s*\.\s*connectors\s*\.\s*call\b/;
 
 interface SideScan {
