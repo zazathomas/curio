@@ -97,6 +97,12 @@ interface HostData {
   version: number;
   expectedUrl: string;
   result: Record<string, unknown>;
+  /** Omit the `openLinks` host capability to exercise the safe URL fallback. */
+  openLinks?: boolean;
+  /** Hold the `ui/open-link` reply until the test calls `__replyOpenLink`. */
+  deferOpenLink?: boolean;
+  /** Reply with a deliberately incompatible negotiated protocol version. */
+  hostProtocolVersion?: string;
 }
 
 /**
@@ -115,7 +121,13 @@ function hostDocument(data: HostData): string {
   var DATA = ${inlineJson(data)};
   var APP_ORIGIN = ${inlineJson(APP_FRAME_ORIGIN)};
   var frame = document.getElementById('app');
-  var state = { received: [], openLinks: [], ready: false, hostSent: false, otherMessages: 0 };
+  var OPEN_LINKS = DATA.openLinks !== false;
+  var DEFER_OPEN_LINK = DATA.deferOpenLink === true;
+  var HOST_PROTOCOL = DATA.hostProtocolVersion || '2026-01-26';
+  var state = {
+    received: [], openLinks: [], openLinkRequests: [], ready: false, hostSent: false,
+    otherMessages: 0, protocolVersion: null, pendingOpenLink: null
+  };
   window.__hostState = state;
 
   window.addEventListener('message', function (event) {
@@ -129,8 +141,9 @@ function hostDocument(data: HostData): string {
 
     if (message.method === 'ui/initialize') {
       state.received.push('ui/initialize');
+      state.protocolVersion = message.params ? message.params.protocolVersion : null;
       var valid = message.params && message.params.appInfo && message.params.appInfo.name === 'curio-preview'
-        && typeof message.params.protocolVersion === 'string';
+        && message.params.protocolVersion === '2026-01-26';
       if (!valid) {
         event.source.postMessage({ jsonrpc: '2.0', id: message.id, error: { code: -32602, message: 'invalid initialize' } }, '*');
         return;
@@ -138,9 +151,9 @@ function hostDocument(data: HostData): string {
       event.source.postMessage({
         jsonrpc: '2.0', id: message.id,
         result: {
-          protocolVersion: '2025-06-18',
+          protocolVersion: HOST_PROTOCOL,
           hostInfo: { name: 'playwright-apps-host', version: '1.0.0' },
-          hostCapabilities: { openLinks: {}, serverTools: {} },
+          hostCapabilities: OPEN_LINKS ? { openLinks: {}, serverTools: {} } : { serverTools: {} },
           hostContext: { theme: 'light', displayMode: 'inline' }
         }
       }, '*');
@@ -165,6 +178,11 @@ function hostDocument(data: HostData): string {
       var url = message.params && message.params.url;
       var allowed = url === DATA.expectedUrl;
       state.openLinks.push({ url: url, allowed: allowed });
+      state.openLinkRequests.push({ id: message.id, url: url });
+      if (DEFER_OPEN_LINK) {
+        state.pendingOpenLink = { id: message.id, url: url };
+        return;
+      }
       event.source.postMessage({ jsonrpc: '2.0', id: message.id, result: {} }, '*');
       return;
     }
@@ -174,6 +192,16 @@ function hostDocument(data: HostData): string {
 
   window.__sendFromHost = function (payload) {
     frame.contentWindow.postMessage(payload, '*');
+  };
+
+  window.__replyOpenLink = function (reply) {
+    var pending = state.pendingOpenLink;
+    if (!pending) return;
+    state.pendingOpenLink = null;
+    frame.contentWindow.postMessage(
+      Object.assign({ jsonrpc: '2.0', id: pending.id }, reply),
+      '*'
+    );
   };
 
   // A second, unrelated frame posting the same-looking message must be ignored by the
@@ -224,19 +252,20 @@ async function installOfflineHostRoute(page: Page, html: string): Promise<string
   return blocked;
 }
 
-function hostState(page: Page): Promise<{
+interface HostState {
   received: string[];
   openLinks: { url: string; allowed: boolean }[];
+  openLinkRequests: { id: number | string; url: string }[];
   ready: boolean;
+  hostSent: boolean;
   otherMessages: number;
-}> {
+  protocolVersion: string | null;
+  pendingOpenLink: { id: number | string; url: string } | null;
+}
+
+function hostState(page: Page): Promise<HostState> {
   return page.evaluate(
-    () => (window as unknown as { __hostState: {
-      received: string[];
-      openLinks: { url: string; allowed: boolean }[];
-      ready: boolean;
-      otherMessages: number;
-    } }).__hostState,
+    () => (window as unknown as { __hostState: HostState }).__hostState,
   );
 }
 
@@ -325,6 +354,8 @@ test.describe('MCP Apps static preview', () => {
     // before the host is allowed to send any tool data.
     const state = await hostState(page);
     expect(state.ready).toBe(true);
+    // Literal stable Apps protocol, asserted here independently of the server constant.
+    expect(state.protocolVersion).toBe('2026-01-26');
     expect(state.received.slice(0, 2)).toEqual(['ui/initialize', 'ui/notifications/initialized']);
     expect(state.openLinks).toEqual([]);
 
@@ -365,6 +396,112 @@ test.describe('MCP Apps static preview', () => {
     expect(legacyCall).not.toHaveProperty('_meta');
     expect(String((legacyCall.content as { text: string }[])[0]?.text)).toContain('FIRST-VERSION');
     expect(legacyCall.structuredContent).toEqual(call.structuredContent);
+  });
+
+  test('delayed replies, non-user clicks and incompatible hosts fail closed; unsupported hosts get the exact URL', async ({
+    page,
+    context,
+  }) => {
+    await signIn(context, 'apps-link@example.com');
+    const artifact = await createArtifact(context.request, {
+      title: 'Link fixture',
+      type: 'text/markdown',
+      content: 'LINK-BODY\n',
+    });
+    const token = await createAgentToken(context.request, ['curio:read']);
+    const session = await openSession(context.request, token);
+    const call = callResult(
+      (
+        await mcp(
+          context.request,
+          token,
+          'tools/call',
+          { name: 'curio_get', arguments: { artifact: artifact.slug } },
+          session,
+        )
+      ).body,
+    );
+    const resource = callResult(
+      (
+        await mcp(context.request, token, 'resources/read', { uri: 'ui://curio/preview.html' }, session)
+      ).body,
+    );
+    const html = (resource.contents as { text: string }[])[0]?.text ?? '';
+    const expectedUrl = new URL(`/a/${artifact.slug}/v/1`, APP_ORIGIN).toString();
+    const blocked = await installOfflineHostRoute(page, html);
+    const frame = page.frameLocator('#app');
+
+    // Deferred host: a programmatic click is not a user gesture and requests nothing.
+    await page.setContent(
+      hostDocument({ slug: artifact.slug, version: 1, expectedUrl, result: call, deferOpenLink: true }),
+    );
+    await expect(frame.locator('#app')).toHaveAttribute('data-state', 'ready');
+    await frame.locator('#open').evaluate((element) => (element as HTMLElement).click());
+    await page.waitForTimeout(50);
+    expect((await hostState(page)).openLinkRequests).toEqual([]);
+
+    // Real user click; the host withholds the reply while a replacement result arrives.
+    await frame.locator('#open').click();
+    await expect.poll(async () => (await hostState(page)).openLinkRequests.length).toBe(1);
+    await page.evaluate((result) => {
+      (window as unknown as { __sendFromHost: (value: unknown) => void }).__sendFromHost({
+        jsonrpc: '2.0',
+        method: 'ui/notifications/tool-result',
+        params: result,
+      });
+    }, call);
+    await expect(frame.locator('#app')).toHaveAttribute('data-state', 'ready');
+    await page.evaluate(() => {
+      (window as unknown as { __replyOpenLink: (value: unknown) => void }).__replyOpenLink({ result: {} });
+    });
+    await expect(frame.locator('#status')).not.toContainText('opened the exact version');
+    await expect(frame.locator('#status')).toContainText('pinned to version 1');
+
+    // Another click; an error result clears the preview before the host replies.
+    await frame.locator('#open').click();
+    await expect.poll(async () => (await hostState(page)).openLinkRequests.length).toBe(2);
+    await page.evaluate((result) => {
+      (window as unknown as { __sendFromHost: (value: unknown) => void }).__sendFromHost({
+        jsonrpc: '2.0',
+        method: 'ui/notifications/tool-result',
+        params: { ...result, isError: true },
+      });
+    }, call);
+    await expect(frame.locator('#app')).toHaveAttribute('data-state', 'error');
+    await page.evaluate(() => {
+      (window as unknown as { __replyOpenLink: (value: unknown) => void }).__replyOpenLink({ result: {} });
+    });
+    await expect(frame.locator('#app')).toHaveAttribute('data-state', 'error');
+    await expect(frame.locator('#status')).not.toContainText('opened the exact version');
+
+    // A host without openLinks cannot navigate: the exact trusted URL is shown instead.
+    await page.setContent(
+      hostDocument({ slug: artifact.slug, version: 1, expectedUrl, result: call, openLinks: false }),
+    );
+    await expect(frame.locator('#app')).toHaveAttribute('data-state', 'ready');
+    const beforeFallback = (await hostState(page)).openLinkRequests.length;
+    await frame.locator('#open').click();
+    await expect(frame.locator('#status')).toContainText('cannot open links');
+    await expect(frame.locator('#status')).toContainText(expectedUrl);
+    expect((await hostState(page)).openLinkRequests.length).toBe(beforeFallback);
+    expect(blocked).toEqual([]);
+
+    // An incompatible negotiated protocol fails closed before initialized/tool-result.
+    await page.setContent(
+      hostDocument({
+        slug: artifact.slug,
+        version: 1,
+        expectedUrl,
+        result: call,
+        hostProtocolVersion: '2025-06-18',
+      }),
+    );
+    await expect(frame.locator('#app')).toHaveAttribute('data-state', 'error');
+    await expect(frame.locator('#status')).toContainText('incompatible MCP Apps protocol version');
+    const incompatible = await hostState(page);
+    expect(incompatible.protocolVersion).toBe('2026-01-26');
+    expect(incompatible.received).toEqual(['ui/initialize']);
+    expect(incompatible.hostSent).toBe(false);
   });
 
   test('forged results, wrong versions and messages from another frame cannot execute or navigate', async ({

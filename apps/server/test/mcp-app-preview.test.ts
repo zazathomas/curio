@@ -16,6 +16,7 @@ import { MAX_BOUNDED_RESPONSE_BYTES } from '../src/services/boundedReads.js';
 import {
   MAX_PREVIEW_CHARS,
   MCP_APP_MIME_TYPE,
+  MCP_APP_PROTOCOL_VERSION,
   MCP_APP_RESOURCE_URI,
   previewResourceHtml,
   supportsMcpApps,
@@ -271,6 +272,11 @@ describe('MCP Apps negotiated static preview', () => {
     expect(html).toContain("script-src 'unsafe-inline'");
     expect(html).toContain("frame-src 'none'");
     expect(html).toContain("object-src 'none'");
+    // Stable MCP Apps protocol literal, independent of the server's typed constant.
+    expect(MCP_APP_PROTOCOL_VERSION).toBe('2026-01-26');
+    expect(html).toContain("var PROTOCOL_VERSION = '2026-01-26';");
+    expect(html).toContain("protocolVersion: '2026-01-26'");
+    expect(html).toContain('result.protocolVersion !== PROTOCOL_VERSION');
     for (const protocol of ['ui/initialize', 'ui/notifications/initialized', 'ui/notifications/tool-result', 'ui/open-link']) {
       expect(html).toContain(protocol);
     }

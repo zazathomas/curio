@@ -30,8 +30,8 @@ export const MCP_APP_EXTENSION = 'io.modelcontextprotocol/ui';
 export const MCP_APP_MIME_TYPE = 'text/html;profile=mcp-app';
 /** Fixed, trusted app resource referenced by `_meta.ui.resourceUri` on `curio_get`. */
 export const MCP_APP_RESOURCE_URI = 'ui://curio/preview.html';
-/** Protocol version the app speaks with its host. */
-export const MCP_APP_PROTOCOL_VERSION = '2025-06-18';
+/** Stable MCP Apps protocol version the app speaks with its host. */
+export const MCP_APP_PROTOCOL_VERSION = '2026-01-26';
 
 /** Hard bound on the inert preview excerpt (code points). */
 export const MAX_PREVIEW_CHARS = 4_000;
@@ -263,6 +263,7 @@ const PREVIEW_APP_TEMPLATE = `<!doctype html>
   var RESOURCE_URI = 'ui://curio/preview.html';
   var MAX_CHARS = ${MAX_PREVIEW_CHARS};
   var MAX_LINES = ${MAX_PREVIEW_LINES};
+  var PROTOCOL_VERSION = '${MCP_APP_PROTOCOL_VERSION}';
   var INIT_TIMEOUT_MS = 10000;
 
   var parentWindow = window.parent;
@@ -272,6 +273,7 @@ const PREVIEW_APP_TEMPLATE = `<!doctype html>
   var connecting = false;
   var hostCapabilities = {};
   var current = null;
+  var revision = 0;
 
   var appEl = document.getElementById('app');
   var titleEl = document.getElementById('title');
@@ -310,6 +312,7 @@ const PREVIEW_APP_TEMPLATE = `<!doctype html>
   }
 
   function clearPreview() {
+    revision += 1;
     current = null;
     titleEl.textContent = 'Curio preview';
     versionEl.textContent = '';
@@ -501,17 +504,34 @@ const PREVIEW_APP_TEMPLATE = `<!doctype html>
 
   openEl.addEventListener('click', function (event) {
     event.preventDefault();
+    // Only a genuine user activation may ask the host to navigate. A programmatic
+    // click() from script (isTrusted === false) is ignored.
+    if (event.isTrusted !== true) return;
     if (!current) return;
+    var selected = current;
+    var selectedRevision = revision;
+    var stillCurrent = function () {
+      return current === selected && revision === selectedRevision;
+    };
+    var fallback = selected.type + ' \\u00b7 this host did not open the link. The exact URL is ' + selected.url;
     if (hostCapabilities && hostCapabilities.openLinks) {
-      setState('ready', current.type + ' \\u00b7 opening the exact version in Curio\\u2026');
-      request('ui/open-link', { url: current.url }).then(function () {
-        setState('ready', current.type + ' \\u00b7 opened the exact version in your browser.');
+      setState('ready', selected.type + ' \\u00b7 opening the exact version in Curio\\u2026');
+      request('ui/open-link', { url: selected.url }).then(function (result) {
+        // A delayed reply must not overwrite a newer preview, an error state or a
+        // replacement result that arrived while the host was deciding.
+        if (!stillCurrent()) return;
+        if (result && typeof result === 'object' && result.isError === true) {
+          setState('ready', fallback);
+          return;
+        }
+        setState('ready', selected.type + ' \\u00b7 opened the exact version in your browser.');
       }).catch(function () {
-        setState('ready', current.type + ' \\u00b7 this host did not open the link. The exact URL is ' + current.url);
+        if (!stillCurrent()) return;
+        setState('ready', fallback);
       });
       return;
     }
-    setState('ready', current.type + ' \\u00b7 this host cannot open links. The exact URL is ' + current.url);
+    setState('ready', selected.type + ' \\u00b7 this host cannot open links. The exact URL is ' + selected.url);
   });
 
   function connect() {
@@ -525,6 +545,12 @@ const PREVIEW_APP_TEMPLATE = `<!doctype html>
       connecting = false;
       if (!result || typeof result !== 'object' || Array.isArray(result)) {
         fail('The host returned an invalid MCP Apps handshake.');
+        return;
+      }
+      // Fail closed when the host negotiates anything but the stable MCP Apps protocol
+      // this trusted document was written against.
+      if (result.protocolVersion !== PROTOCOL_VERSION) {
+        fail('The host negotiated an incompatible MCP Apps protocol version.');
         return;
       }
       var capabilities = result.hostCapabilities;
