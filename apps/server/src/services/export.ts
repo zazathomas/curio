@@ -25,16 +25,22 @@ import {
 } from '@curio/shared';
 import type { AppConfig } from '../config.js';
 import type { Actor } from '../context.js';
-import type { ArtifactVersion } from '../db/types.js';
+import type { ArtifactVersion, AuditInput } from '../db/types.js';
 import type { ArtifactSummaryRow, Repo } from '../db/repo.js';
 import type { Logger } from '../logger.js';
-import { recordAudit } from './audit.js';
 import type { AssetStore } from './assetStore.js';
-import { uuid } from './crypto.js';
 import { ServiceError, accessDenied, invalidRequest, payloadTooLarge } from './errors.js';
 import type { PolicyService, PolicyValues } from './policy.js';
-import { assertCan, folderRoleMap, groupIdsForActor, loadVersion, resolveAccess } from './sharing.js';
+import {
+  assertCan,
+  folderRoleMap,
+  groupIdsForActor,
+  loadVersion,
+  resolveAccess,
+  type Access,
+} from './sharing.js';
 import type { ArtifactService } from './artifacts.js';
+import { ExportRetries, type ExportRetryExecution } from './exportRetries.js';
 import { buildStandaloneHtml, sanitizeRenderedHtmlSnapshot } from './standaloneHtml.js';
 
 export const MAX_BULK_ARTIFACTS = 200;
@@ -166,6 +172,8 @@ export interface ExportServiceDeps {
   assetStore?: AssetStore;
   /** Vendor bundle directory for standalone HTML exports; resolved per export so tests can swap it. */
   vendorDir?: () => string;
+  /** Durable spool for idempotent export results; defaults to `<EXPORT_QUEUE_DIR>/retries`. */
+  retryDir?: () => string;
 }
 
 export interface ExportArtifactOptions {
@@ -183,6 +191,38 @@ export interface ExportOutput {
   body: Uint8Array;
   format: ExportFormat;
   version: number;
+}
+
+/** Inputs pinned before an idempotent export is claimed; the worker only ever sees these. */
+type PreparedArtifactExport =
+  | {
+      mode: 'raw';
+      access: Access;
+      policy: PolicyValues;
+      versionNumber: number;
+    }
+  | {
+      mode: 'html';
+      access: Access;
+      policy: PolicyValues;
+      versionNumber: number;
+      version: ArtifactVersion;
+    }
+  | {
+      mode: 'worker';
+      access: Access;
+      policy: PolicyValues;
+      versionNumber: number;
+      version: ArtifactVersion;
+      format: Exclude<ExportFormat, 'raw' | 'html'>;
+      pdf: PdfExportOptions | undefined;
+      snapshot: string | undefined;
+    };
+
+interface PreparedBulkExport {
+  scope: 'mine' | 'shared';
+  artifacts: ExportArtifactPayload[];
+  includedIds: Set<string>;
 }
 
 function payloadFor(version: ArtifactVersion, slug: string): ExportArtifactPayload {
@@ -227,9 +267,15 @@ function parsePdfOptions(value: PdfExportOptions | undefined): PdfExportOptions 
 
 export class ExportService {
   private readonly assetStore: AssetStore | undefined;
+  private readonly retries: ExportRetries;
 
   constructor(private readonly deps: ExportServiceDeps) {
     this.assetStore = deps.assetStore;
+    this.retries = new ExportRetries({
+      repo: deps.repo,
+      dir: () => deps.retryDir?.() ?? path.join(deps.config.EXPORT_QUEUE_DIR, 'retries'),
+      workerTimeoutMs: deps.config.EXPORT_WORKER_TIMEOUT_MS,
+    });
   }
 
   private get config(): AppConfig {
@@ -264,17 +310,17 @@ export class ExportService {
     return assets;
   }
 
-  /** One `artifact.exported` audit row per download, naming the format, size and snapshot use. */
-  private async recordExport(
-    access: Awaited<ReturnType<typeof resolveAccess>>,
+  /** One `artifact.exported` audit row per successful export, naming the format, size and snapshot use. */
+  private exportAuditInput(
+    access: Access,
     actor: Actor,
     slug: string,
     version: number,
     format: ExportFormat,
     bytes: number,
     extra: Record<string, unknown>,
-  ): Promise<void> {
-    await recordAudit(this.deps.repo, {
+  ): AuditInput {
+    return {
       ts: Date.now(),
       actorType: access.anonymous ? 'anonymous' : actor.via === 'agent' ? 'agent' : 'human',
       actorId: actor.userId,
@@ -292,7 +338,19 @@ export class ExportService {
         client: actor.clientName,
         ...extra,
       },
-    });
+    };
+  }
+
+  /** AI-3: an artifact-scoped credential may only export a slug on its allowlist. */
+  private assertArtifactScope(actor: Actor, slug: string): void {
+    if (!actor.artifactScope) return;
+    if (actor.artifactScope.includes(slug)) return;
+    throw new ServiceError(
+      403,
+      'artifact_scope_violation',
+      `This token is scoped to ${actor.artifactScope.join(', ')} and cannot access "${slug}".`,
+      { allowed: actor.artifactScope },
+    );
   }
 
   /** Where the worker entry lives (workspace source in dev, deployed dist in containers). */
@@ -523,7 +581,51 @@ export class ExportService {
   }
 
   /** Authorize and export one artifact version (EX-2, EX-3). */
-  async exportArtifact(actor: Actor, slug: string, options: ExportArtifactOptions): Promise<ExportOutput> {
+  async exportArtifact(
+    actor: Actor,
+    slug: string,
+    options: ExportArtifactOptions,
+    idempotencyKey?: string,
+  ): Promise<ExportOutput> {
+    return this.retries.run<PreparedArtifactExport>(
+      {
+        principalId: actor.userId ?? '',
+        operation: 'export.artifact',
+        key: idempotencyKey,
+        target: slug,
+        input: {
+          format: options.format,
+          version: options.version ?? null,
+          pdf: options.pdf ?? null,
+          rendered_html: options.renderedHtml ?? null,
+        },
+      },
+      {
+        prepare: async () => {
+          const prepared = await this.prepareArtifactExport(actor, slug, options);
+          return {
+            context: prepared,
+            pin: {
+              artifact_id: prepared.access.artifact.id,
+              slug,
+              version: prepared.versionNumber,
+              format: options.format,
+            },
+          };
+        },
+        execute: (jobId, prepared) => this.executeArtifactExport(actor, slug, prepared, jobId),
+        authorizeReplay: (reference) => this.authorizeArtifactReplay(actor, reference),
+      },
+    );
+  }
+
+  /** Authorize, pin and validate every input before a single export is claimed. */
+  private async prepareArtifactExport(
+    actor: Actor,
+    slug: string,
+    options: ExportArtifactOptions,
+  ): Promise<PreparedArtifactExport> {
+    this.assertArtifactScope(actor, slug);
     const policy = await this.deps.policy.get();
     const access = await resolveAccess(this.deps.repo, actor, slug, { policy });
 
@@ -540,15 +642,11 @@ export class ExportService {
       } else {
         assertCan(access, 'download', policy);
       }
-      const file = await this.deps.artifacts.download(actor, slug, {
-        ...(options.version === undefined ? {} : { version: options.version }),
-      });
       return {
-        filename: file.filename,
-        contentType: file.contentType,
-        body: file.body,
-        format: 'raw',
-        version: options.version ?? access.artifact.currentVersion,
+        mode: 'raw',
+        access,
+        policy,
+        versionNumber: options.version ?? access.artifact.currentVersion,
       };
     }
 
@@ -571,35 +669,10 @@ export class ExportService {
     const version = await loadVersion(this.deps.repo, access.artifact, versionNumber);
 
     if (options.format === 'html') {
-      // Built on the server from the stored version: no worker, no JS execution, same gates.
-      const body = await buildStandaloneHtml(version, slug, {
-        vendorDir: this.vendorDir(),
-        assets: await this.loadCleanAssets(access.artifact.id),
-      });
-      if (body.byteLength > policy.MAX_DOWNLOAD_BYTES) {
-        throw payloadTooLarge(
-          `Export is ${body.byteLength} bytes, exceeding the configured limit of ${policy.MAX_DOWNLOAD_BYTES} bytes (MAX_DOWNLOAD_BYTES).`,
-          { limit: policy.MAX_DOWNLOAD_BYTES, observed: body.byteLength },
-        );
-      }
-      await this.recordExport(access, actor, slug, versionNumber, 'html', body.byteLength, {});
-      return {
-        filename: `${slug}-v${versionNumber}.html`,
-        contentType: EXPORT_MIME_TYPES.html,
-        body,
-        format: 'html',
-        version: versionNumber,
-      };
+      return { mode: 'html', access, policy, versionNumber, version };
     }
 
-    const supported: ExportFormat[] = [
-      'pdf',
-      'docx',
-      'pptx',
-      'xlsx',
-      'png',
-      'zip',
-    ];
+    const supported: ExportFormat[] = ['pdf', 'docx', 'pptx', 'xlsx', 'png', 'zip'];
     if (!supported.includes(options.format)) {
       throw invalidRequest(`Export format "${options.format}" is not supported for this artifact.`);
     }
@@ -613,10 +686,80 @@ export class ExportService {
         { format: options.format, type: version.type, alternatives: ['html'] },
       );
     }
-
-    const job: ExportJob = {
-      job_id: uuid(),
+    return {
+      mode: 'worker',
+      access,
+      policy,
+      versionNumber,
+      version,
       format: options.format as Exclude<ExportFormat, 'raw' | 'html'>,
+      pdf,
+      snapshot,
+    };
+  }
+
+  /** Run the pinned conversion. Auditing is deferred so a keyed export can commit it exactly once. */
+  private async executeArtifactExport(
+    actor: Actor,
+    slug: string,
+    prepared: PreparedArtifactExport,
+    jobId: string,
+  ): Promise<ExportRetryExecution> {
+    if (prepared.mode === 'raw') {
+      const file = await this.deps.artifacts.download(actor, slug, { version: prepared.versionNumber });
+      return {
+        output: {
+          filename: file.filename,
+          contentType: file.contentType,
+          body: file.body,
+          format: 'raw',
+          version: prepared.versionNumber,
+        },
+        // The Phase 1 download path audits `artifact.downloaded` itself; never duplicate it.
+        audit: null,
+        reference: { format: 'raw' },
+      };
+    }
+
+    if (prepared.mode === 'html') {
+      // Built on the server from the stored version: no worker, no JS execution, same gates.
+      const body = await buildStandaloneHtml(prepared.version, slug, {
+        vendorDir: this.vendorDir(),
+        assets: await this.loadCleanAssets(prepared.access.artifact.id),
+      });
+      if (body.byteLength > prepared.policy.MAX_DOWNLOAD_BYTES) {
+        throw payloadTooLarge(
+          `Export is ${body.byteLength} bytes, exceeding the configured limit of ${prepared.policy.MAX_DOWNLOAD_BYTES} bytes (MAX_DOWNLOAD_BYTES).`,
+          { limit: prepared.policy.MAX_DOWNLOAD_BYTES, observed: body.byteLength },
+        );
+      }
+      return {
+        output: {
+          filename: `${slug}-v${prepared.versionNumber}.html`,
+          contentType: EXPORT_MIME_TYPES.html,
+          body,
+          format: 'html',
+          version: prepared.versionNumber,
+        },
+        audit: this.exportAuditInput(
+          prepared.access,
+          actor,
+          slug,
+          prepared.versionNumber,
+          'html',
+          body.byteLength,
+          {},
+        ),
+        reference: { format: 'html' },
+      };
+    }
+
+    const { access, policy, version, versionNumber, format, pdf, snapshot } = prepared;
+    const visual = format === 'pdf' || format === 'png';
+    const job: ExportJob = {
+      // The durable claim's job id doubles as the worker job identity, so a retry never mints a new one.
+      job_id: jobId,
+      format,
       artifacts: [
         {
           ...payloadFor(version, slug),
@@ -633,18 +776,64 @@ export class ExportService {
         { limit: policy.MAX_DOWNLOAD_BYTES, observed: result.data.byteLength },
       );
     }
-    await this.recordExport(access, actor, slug, versionNumber, options.format, result.data.byteLength, {
-      snapshot: Boolean(snapshot),
-      assets: job.artifacts[0]?.assets ? Object.keys(job.artifacts[0].assets).length : 0,
-      ...(pdf ? { pdf } : {}),
-    });
     return {
-      filename: result.filename,
-      contentType: result.mime || EXPORT_MIME_TYPES[options.format as Exclude<ExportFormat, 'raw'>],
-      body: result.data,
-      format: options.format,
-      version: versionNumber,
+      output: {
+        filename: result.filename,
+        contentType: result.mime || EXPORT_MIME_TYPES[format],
+        body: result.data,
+        format,
+        version: versionNumber,
+      },
+      audit: this.exportAuditInput(access, actor, slug, versionNumber, format, result.data.byteLength, {
+        snapshot: Boolean(snapshot),
+        assets: job.artifacts[0]?.assets ? Object.keys(job.artifacts[0].assets).length : 0,
+        ...(pdf ? { pdf } : {}),
+      }),
+      reference: { format },
     };
+  }
+
+  /** Fresh authorization and input-existence check before a stored single export is released. */
+  private async authorizeArtifactReplay(actor: Actor, reference: Record<string, unknown>): Promise<void> {
+    const slug = typeof reference.slug === 'string' ? reference.slug : '';
+    const artifactId = typeof reference.artifact_id === 'string' ? reference.artifact_id : '';
+    const versionNumber = reference.version;
+    const format = typeof reference.format === 'string' ? reference.format : '';
+    if (
+      !slug ||
+      !artifactId ||
+      typeof versionNumber !== 'number' ||
+      !Number.isInteger(versionNumber) ||
+      versionNumber < 1 ||
+      !format
+    ) {
+      throw new ServiceError(
+        500,
+        'idempotency_corrupt',
+        'The stored export result could not be replayed. Retry with a new idempotency key.',
+      );
+    }
+    this.assertArtifactScope(actor, slug);
+    const policy = await this.deps.policy.get();
+    const access = await resolveAccess(this.deps.repo, actor, slug, { policy });
+    if (access.artifact.id !== artifactId) throw accessDenied();
+    if (access.anonymous) {
+      if (!access.artifact.capabilities.includes('downloads') || !policy.CAP_DOWNLOADS) {
+        throw new ServiceError(
+          403,
+          'downloads_required',
+          format === 'raw'
+            ? 'Public-link visitors can download only when the artifact declares the "downloads" capability.'
+            : 'Public-link visitors can export only when the artifact declares the "downloads" capability.',
+        );
+      }
+      // Public-link visitors never gain access to a historical version through a replay.
+      if (versionNumber !== access.artifact.currentVersion) throw accessDenied();
+    } else {
+      assertCan(access, 'download', policy);
+    }
+    // Pinned inputs: a pruned/deleted version must never release a stale export body.
+    if (!(await this.deps.repo.findVersion(artifactId, versionNumber))) throw accessDenied();
   }
 
   /** Pin each version when listed. Immutable ID ordering keeps edits on either side of the cursor. */
@@ -692,8 +881,40 @@ export class ExportService {
   }
 
   /** Bulk ZIP of the caller's artifacts (EX-2). Never hold a database transaction over worker I/O. */
-  async exportBulk(actor: Actor, options: { scope?: 'mine' | 'shared' } = {}): Promise<ExportOutput> {
+  async exportBulk(
+    actor: Actor,
+    options: { scope?: 'mine' | 'shared' } = {},
+    idempotencyKey?: string,
+  ): Promise<ExportOutput> {
     const scope = options.scope ?? 'mine';
+    return this.retries.run<PreparedBulkExport>(
+      {
+        principalId: actor.userId ?? '',
+        operation: 'export.bulk',
+        key: idempotencyKey,
+        target: scope,
+        input: { scope },
+      },
+      {
+        prepare: async () => {
+          const prepared = await this.prepareBulkExport(actor, scope);
+          return {
+            context: prepared,
+            pin: {
+              scope: prepared.scope,
+              artifact_ids: [...prepared.includedIds],
+              slugs: prepared.artifacts.map((item) => item.slug),
+            },
+          };
+        },
+        execute: (jobId, prepared) => this.executeBulkExport(actor, prepared, jobId),
+        authorizeReplay: (reference) => this.authorizeBulkReplay(actor, reference),
+      },
+    );
+  }
+
+  /** List and pin the exact artifacts and versions a bulk export will contain. */
+  private async prepareBulkExport(actor: Actor, scope: 'mine' | 'shared'): Promise<PreparedBulkExport> {
     const downloadable = await this.bulkCandidates(actor, scope);
     const includedIds = new Set<string>();
     const artifacts: ExportArtifactPayload[] = [];
@@ -726,17 +947,32 @@ export class ExportService {
       artifacts.push(payloadFor(version, item.slug));
     }
     if (artifacts.length === 0) throw invalidRequest('There are no artifacts to export in that scope.');
+    return { scope, artifacts, includedIds };
+  }
+
+  private async executeBulkExport(
+    actor: Actor,
+    prepared: PreparedBulkExport,
+    jobId: string,
+  ): Promise<ExportRetryExecution> {
     const job: ExportJob = {
-      job_id: uuid(),
+      // Reuse the durable claim's identity so a retry never schedules a second worker job.
+      job_id: jobId,
       format: 'zip',
-      artifacts,
+      artifacts: prepared.artifacts,
       options: { bulk: true },
     };
     const result = await this.runWorker(job);
     // A grant, group, folder, ownership or policy can change during conversion. Never release
     // a stale archive or reveal which member was lost. Compare IDs, not just reusable slugs.
-    const current = await this.bulkCandidates(actor, scope, artifacts.map((item) => item.slug));
-    if (current.length !== includedIds.size || current.some((item) => !includedIds.has(item.id))) throw accessDenied();
+    const current = await this.bulkCandidates(
+      actor,
+      prepared.scope,
+      prepared.artifacts.map((item) => item.slug),
+    );
+    if (current.length !== prepared.includedIds.size || current.some((item) => !prepared.includedIds.has(item.id))) {
+      throw accessDenied();
+    }
     const policy = await this.deps.policy.get();
     if (result.data.byteLength > policy.MAX_DOWNLOAD_BYTES) {
       throw payloadTooLarge(
@@ -744,22 +980,45 @@ export class ExportService {
         { limit: policy.MAX_DOWNLOAD_BYTES, observed: result.data.byteLength },
       );
     }
-    await recordAudit(this.deps.repo, {
-      ts: Date.now(),
-      actorType: actor.via === 'agent' ? 'agent' : 'human',
-      actorId: actor.userId,
-      action: 'exports.bulk',
-      ip: actor.ip,
-      userAgent: actor.userAgent,
-      sessionId: actor.sessionId,
-      details: { scope, artifacts: artifacts.length, bytes: result.data.byteLength },
-    });
     return {
-      filename: result.filename,
-      contentType: result.mime,
-      body: result.data,
-      format: 'zip',
-      version: 0,
+      output: {
+        filename: result.filename,
+        contentType: result.mime,
+        body: result.data,
+        format: 'zip',
+        version: 0,
+      },
+      audit: {
+        ts: Date.now(),
+        actorType: actor.via === 'agent' ? 'agent' : 'human',
+        actorId: actor.userId,
+        action: 'exports.bulk',
+        ip: actor.ip,
+        userAgent: actor.userAgent,
+        sessionId: actor.sessionId,
+        details: { scope: prepared.scope, artifacts: prepared.artifacts.length, bytes: result.data.byteLength },
+      },
     };
+  }
+
+  /** Reauthorize every pinned bulk input; a single lost grant denies the whole replay. */
+  private async authorizeBulkReplay(actor: Actor, reference: Record<string, unknown>): Promise<void> {
+    const scope = reference.scope === 'mine' || reference.scope === 'shared' ? reference.scope : null;
+    const artifactIds = Array.isArray(reference.artifact_ids)
+      ? reference.artifact_ids.filter((id): id is string => typeof id === 'string')
+      : [];
+    const slugs = Array.isArray(reference.slugs)
+      ? reference.slugs.filter((slug): slug is string => typeof slug === 'string')
+      : [];
+    if (!scope || artifactIds.length === 0 || artifactIds.length !== slugs.length) {
+      throw new ServiceError(
+        500,
+        'idempotency_corrupt',
+        'The stored export result could not be replayed. Retry with a new idempotency key.',
+      );
+    }
+    const pinned = new Set(artifactIds);
+    const current = await this.bulkCandidates(actor, scope, slugs);
+    if (current.length !== pinned.size || current.some((item) => !pinned.has(item.id))) throw accessDenied();
   }
 }
