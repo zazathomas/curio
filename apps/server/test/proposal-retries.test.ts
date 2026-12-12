@@ -13,6 +13,7 @@ import { sql } from 'drizzle-orm';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { Actor } from '../src/context.js';
 import type { CreateProposalInput, ReapplyProposalInput } from '@curio/shared';
+import { Repo } from '../src/db/repo.js';
 import { IDEMPOTENCY_TTL_MS } from '../src/services/idempotency.js';
 import { ProposalService } from '../src/services/proposals.js';
 import { createHarness, type Harness } from './helpers.js';
@@ -306,6 +307,91 @@ describe('proposal merge retries', () => {
     expect(await harness.repo.listAudit({ artifactId: artifact.id, action: 'artifact.updated' })).toHaveLength(1);
     const proposals = await harness.repo.listProposals(artifact.id);
     expect(proposals.filter((row) => row.status === 'merged')).toHaveLength(1);
+  });
+
+  it('rolls the version, resolution and retry claim back when the proposal cannot be resolved', async () => {
+    harness = await createRetryHarness();
+    const owner = await signIn(harness, 'proposal-merge-rollback-owner@example.com');
+    const artifact = await createArtifact(harness, owner, { title: 'Merge rollback', content: '# v1\n' });
+    const ownerActor = await webActor(harness, owner);
+    const proposal = await stage(harness, ownerActor, artifact.slug, {
+      base_version: 1,
+      content: '# v2 rollback\n',
+    });
+
+    // The resolution races a reviewer who resolved the proposal first: the version row, the
+    // claim and the resolution must all roll back together, with no side effects.
+    const resolve = vi.spyOn(Repo.prototype, 'resolveProposal').mockResolvedValueOnce(false);
+    await expect(
+      harness.proposals.merge(ownerActor, artifact.slug, proposal.id, {}, 'merge-rollback-key'),
+    ).rejects.toMatchObject({ status: 409, code: 'proposal_not_open' });
+    resolve.mockRestore();
+
+    expect(await countVersions(harness, artifact.id)).toBe(1);
+    expect((await harness.repo.findProposal(proposal.id))?.status).toBe('open');
+    expect(
+      await harness.repo.findIdempotencyRecord(owner.userId, 'proposal.merge', 'merge-rollback-key'),
+    ).toBeUndefined();
+    expect(await harness.repo.listAudit({ artifactId: artifact.id, action: 'artifact.updated' })).toHaveLength(0);
+    expect(await harness.repo.listAudit({ artifactId: artifact.id, action: 'proposal.merged' })).toHaveLength(0);
+
+    // The rolled-back claim leaves the key usable, and the retry commits exactly one version.
+    const retried = await harness.proposals.merge(ownerActor, artifact.slug, proposal.id, {}, 'merge-rollback-key');
+    expect(retried.version).toBe(2);
+    expect(await countVersions(harness, artifact.id)).toBe(2);
+  });
+
+  it('refuses to let one key merge proposals on two artifacts', async () => {
+    harness = await createRetryHarness();
+    const owner = await signIn(harness, 'proposal-merge-cross-owner@example.com');
+    const first = await createArtifact(harness, owner, { title: 'Cross target A', content: '# a1\n' });
+    const second = await createArtifact(harness, owner, { title: 'Cross target B', content: '# b1\n' });
+    const ownerActor = await webActor(harness, owner);
+    const firstProposal = await stage(harness, ownerActor, first.slug, { base_version: 1, content: '# a2\n' });
+    const secondProposal = await stage(harness, ownerActor, second.slug, { base_version: 1, content: '# b2\n' });
+
+    const outcomes = await Promise.allSettled([
+      harness.proposals.merge(ownerActor, first.slug, firstProposal.id, {}, 'merge-cross-target-key'),
+      harness.proposals.merge(ownerActor, second.slug, secondProposal.id, {}, 'merge-cross-target-key'),
+    ]);
+
+    expect(outcomes.filter((outcome) => outcome.status === 'fulfilled')).toHaveLength(1);
+    const rejected = outcomes.filter((outcome) => outcome.status === 'rejected');
+    expect(rejected).toHaveLength(1);
+    expect((rejected[0] as PromiseRejectedResult).reason).toMatchObject({
+      status: 409,
+      code: 'idempotency_mismatch',
+    });
+
+    // One original version per artifact plus exactly one merged version, and one resolution.
+    const versions = (await countVersions(harness, first.id)) + (await countVersions(harness, second.id));
+    expect(versions).toBe(3);
+    expect(await harness.repo.listAudit({ action: 'proposal.merged' })).toHaveLength(1);
+    const statuses = [
+      (await harness.repo.findProposal(firstProposal.id))?.status,
+      (await harness.repo.findProposal(secondProposal.id))?.status,
+    ];
+    expect(statuses.filter((status) => status === 'merged')).toHaveLength(1);
+    expect(statuses.filter((status) => status === 'open')).toHaveLength(1);
+  });
+
+  it('resolves a proposal identical to the live version without minting a version', async () => {
+    harness = await createRetryHarness();
+    const owner = await signIn(harness, 'proposal-merge-noop-owner@example.com');
+    const artifact = await createArtifact(harness, owner, { title: 'Merge noop', content: '# v1\n' });
+    const ownerActor = await webActor(harness, owner);
+    const proposal = await stage(harness, ownerActor, artifact.slug, { base_version: 1, content: '# v1\n' });
+
+    const merged = await harness.proposals.merge(ownerActor, artifact.slug, proposal.id, {}, 'merge-noop-key');
+    expect(merged.version).toBe(1);
+    expect(merged.proposal.status).toBe('merged');
+    expect(merged.proposal.merged_version).toBe(1);
+    expect(await countVersions(harness, artifact.id)).toBe(1);
+
+    // The replay finds the same committed resolution and creates nothing new.
+    const replayed = await harness.proposals.merge(ownerActor, artifact.slug, proposal.id, {}, 'merge-noop-key');
+    expect(replayed.version).toBe(1);
+    expect(await harness.repo.listAudit({ artifactId: artifact.id, action: 'proposal.merged' })).toHaveLength(1);
   });
 
   it('answers 409 when the same key names a different proposal', async () => {

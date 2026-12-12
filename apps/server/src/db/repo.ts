@@ -649,6 +649,21 @@ function auditClauses(filter: AuditFilter): SQL {
   return sql.join(clauses, sql` AND `);
 }
 
+/**
+ * Hooks into the version-commit transaction. A proposal merge uses them to claim its retry key,
+ * resolve the proposal and store the replay reference atomically with the version, under the same
+ * artifact row lock every publish takes. Hooks run inside the transaction and must only use `tx`.
+ */
+export interface VersionCommitHook {
+  /**
+   * Runs after the artifact row is locked and before the parent comparison. Return `false` to
+   * abort the commit without writing anything; throwing rolls the transaction back with the error.
+   */
+  beforeInsert?(tx: Repo, currentVersion: number): Promise<boolean>;
+  /** Runs after the version row and live artifact row are written; throwing rolls them back. */
+  afterInsert?(tx: Repo, version: number): Promise<void>;
+}
+
 export class Repo {
   constructor(
     readonly query: Queryable,
@@ -1377,21 +1392,6 @@ export class Repo {
     }
     await this.query.run(sql`UPDATE artifacts SET updated_at = ${patch.updatedAt} WHERE id = ${id}`);
   }
-
-/**
- * Hooks into the version-commit transaction. A proposal merge uses them to claim its retry key,
- * resolve the proposal and store the replay reference atomically with the version, under the same
- * artifact row lock every publish takes. Hooks run inside the transaction and must only use `tx`.
- */
-export interface VersionCommitHook {
-  /**
-   * Runs after the artifact row is locked and before the parent comparison. Return `false` to
-   * abort the commit without writing anything; throwing rolls the transaction back with the error.
-   */
-  beforeInsert?(tx: Repo, currentVersion: number): Promise<boolean>;
-  /** Runs after the version row and live artifact row are written; throwing rolls them back. */
-  afterInsert?(tx: Repo, version: number): Promise<void>;
-}
 
   /** Publish a new version atomically with optimistic locking (VS-3). */
   async commitVersion(
