@@ -109,6 +109,8 @@ export const CHECK_READY_TIMEOUT_MS = 8_000;
 export const CHECK_OBSERVE_MS = 1_500;
 /** The layout measure is optional: a frame that does not answer simply contributes no layout symptom. */
 export const CHECK_LAYOUT_TIMEOUT_MS = 1_500;
+/** A blank-looking sample is re-measured once after this delay, so late-painted content is not called blank. */
+export const CHECK_BLANK_CONFIRM_MS = 250;
 /** Symptoms kept per frame; anything beyond is only counted. */
 export const CHECK_MAX_SYMPTOMS = 12;
 
@@ -304,6 +306,7 @@ export interface CheckFrameOptions {
   readyTimeoutMs?: number | undefined;
   observeMs?: number | undefined;
   layoutTimeoutMs?: number | undefined;
+  blankConfirmMs?: number | undefined;
 }
 
 export interface CheckFrameHandle {
@@ -325,7 +328,7 @@ function diagnosticSymptoms(message: Extract<CheckTelemetry, { type: 'curio:chec
   if (!message.ok || !diagnostics) return [];
   const sampled = `${diagnostics.sampled_nodes}${diagnostics.truncated ? '+' : ''} node${diagnostics.sampled_nodes === 1 && !diagnostics.truncated ? '' : 's'} sampled`;
   const symptoms: CheckSymptom[] = [];
-  if (diagnostics.visible_text_chars === 0 && diagnostics.visible_media === 0) {
+  if (diagnostics.visible_text_chars === 0 && diagnostics.visible_media === 0 && !diagnostics.truncated) {
     symptoms.push({
       kind: 'blank',
       category: 'other',
@@ -379,6 +382,7 @@ export function runCheckFrame(
   const readyTimeoutMs = options.readyTimeoutMs ?? CHECK_READY_TIMEOUT_MS;
   const observeMs = options.observeMs ?? CHECK_OBSERVE_MS;
   const layoutTimeoutMs = options.layoutTimeoutMs ?? CHECK_LAYOUT_TIMEOUT_MS;
+  const blankConfirmMs = options.blankConfirmMs ?? CHECK_BLANK_CONFIRM_MS;
   const startedAt = performance.now();
   const symptoms: CheckSymptom[] = [];
   let dropped = 0;
@@ -386,6 +390,7 @@ export function runCheckFrame(
   let channel: MessageChannel | null = null;
   let readyAt: number | null = null;
   let layoutRequestId: string | null = null;
+  let blankProbeIssued = false;
   let settled = false;
   let observeTimer: ReturnType<typeof setTimeout> | undefined;
   let layoutTimer: ReturnType<typeof setTimeout> | undefined;
@@ -483,6 +488,21 @@ export function runCheckFrame(
     if (message.request_id !== layoutRequestId) return;
     clearTimeout(layoutTimer);
     layoutRequestId = null;
+    const diagnostics = message.diagnostics;
+    // A truncated sample may have stopped before visible content, and an async viewer may paint
+    // just after the observation window. Either way a single blank-looking result is not enough
+    // to record a blank error: measure once more, bounded to one confirmation.
+    const blankLooking =
+      message.ok &&
+      diagnostics !== undefined &&
+      !diagnostics.truncated &&
+      diagnostics.visible_text_chars === 0 &&
+      diagnostics.visible_media === 0;
+    if (blankLooking && !blankProbeIssued && errorView() === null) {
+      blankProbeIssued = true;
+      layoutTimer = setTimeout(requestLayout, blankConfirmMs);
+      return;
+    }
     if (message.ok && message.inner_width !== undefined && message.scroll_width !== undefined && message.scroll_width > message.inner_width) {
       record({
         kind: 'layout',

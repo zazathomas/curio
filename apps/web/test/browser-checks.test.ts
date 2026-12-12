@@ -358,7 +358,7 @@ describe('runCheckFrame', () => {
 
   it('reports a blank render as an error without claiming why, and keeps accessibility hints advisory', async () => {
     const blankFrame = fakeFrame();
-    const blankHandle = runCheckFrame(blankFrame.element, 'desktop', { readyTimeoutMs: 60, observeMs: 5, layoutTimeoutMs: 30 });
+    const blankHandle = runCheckFrame(blankFrame.element, 'desktop', { readyTimeoutMs: 60, observeMs: 5, layoutTimeoutMs: 30, blankConfirmMs: 5 });
     blankFrame.load();
     const blankPort = blankFrame.port();
     answerLayout(blankPort, { inner: 1280, scroll: 1280 }, diagnostics({ visible_text_chars: 0, visible_media: 0, sampled_nodes: 4 }));
@@ -415,6 +415,63 @@ describe('runCheckFrame', () => {
       desktop: { outcome: 'pass', error: null },
       mobile: { outcome: 'pass', error: null },
     });
+  });
+
+  it('never calls a truncated sample or a late-visible preview blank', async () => {
+    // A capped sample can stop before visible content: zero counts plus truncation is not a blank run.
+    const truncatedFrame = fakeFrame();
+    const truncatedHandle = runCheckFrame(truncatedFrame.element, 'desktop', { readyTimeoutMs: 60, observeMs: 5, layoutTimeoutMs: 30, blankConfirmMs: 5 });
+    truncatedFrame.load();
+    const truncatedPort = truncatedFrame.port();
+    let truncatedProbes = 0;
+    truncatedPort.onmessage = (event) => {
+      const data = event.data as { type?: string; request_id?: string };
+      if (data.type !== 'curio:check-layout' || !data.request_id) return;
+      truncatedProbes += 1;
+      truncatedPort.postMessage({
+        type: 'curio:check-layout-result',
+        request_id: data.request_id,
+        ok: true,
+        inner_width: 1280,
+        scroll_width: 1280,
+        diagnostics: diagnostics({ visible_text_chars: 0, visible_media: 0, sampled_nodes: 500, truncated: true }),
+      });
+    };
+    truncatedPort.start();
+    truncatedPort.postMessage({ type: 'curio:ready' });
+    const truncated = await truncatedHandle.result;
+    expect(truncated).toMatchObject({ status: 'completed', outcome: 'pass', error: null, symptoms: [] });
+    // No confirmation probe is issued for a truncated sample: the first answer is already inconclusive.
+    expect(truncatedProbes).toBe(1);
+
+    // Content painted just after the observation window is visible to the one confirmation probe,
+    // so the first blank-looking answer is never recorded as an error.
+    const lateFrame = fakeFrame();
+    const lateHandle = runCheckFrame(lateFrame.element, 'desktop', { readyTimeoutMs: 60, observeMs: 5, layoutTimeoutMs: 30, blankConfirmMs: 5 });
+    lateFrame.load();
+    const latePort = lateFrame.port();
+    let lateProbes = 0;
+    latePort.onmessage = (event) => {
+      const data = event.data as { type?: string; request_id?: string };
+      if (data.type !== 'curio:check-layout' || !data.request_id) return;
+      lateProbes += 1;
+      latePort.postMessage({
+        type: 'curio:check-layout-result',
+        request_id: data.request_id,
+        ok: true,
+        inner_width: 1280,
+        scroll_width: 1280,
+        diagnostics:
+          lateProbes === 1
+            ? diagnostics({ visible_text_chars: 0, visible_media: 0, sampled_nodes: 3 })
+            : diagnostics({ visible_text_chars: 12, sampled_nodes: 3 }),
+      });
+    };
+    latePort.start();
+    latePort.postMessage({ type: 'curio:ready' });
+    const late = await lateHandle.result;
+    expect(late).toMatchObject({ status: 'completed', outcome: 'pass', error: null, symptoms: [] });
+    expect(lateProbes).toBe(2);
   });
 
   it('distinguishes a missing script or stylesheet dependency from a plain resource failure', async () => {
@@ -512,6 +569,14 @@ describe('runCheckFrame', () => {
     expect(
       checkTelemetrySchema.safeParse({ type: 'curio:check-layout-result', request_id: 'l', ok: true, diagnostics: bounded }).success,
     ).toBe(true);
+    expect(
+      checkTelemetrySchema.safeParse({
+        type: 'curio:check-layout-result',
+        request_id: 'l',
+        ok: true,
+        diagnostics: diagnostics({ sampled_nodes: 500, visible_media: 500, interactive_total: 500, images_total: 500, visible_text_chars: 0 }),
+      }).success,
+    ).toBe(true);
     // Diagnostics are counts and booleans only: one authored string or extra field rejects the message.
     for (const smuggled of [
       { ...bounded, text: 'artifact text' },
@@ -519,6 +584,14 @@ describe('runCheckFrame', () => {
       { ...bounded, interactive_unnamed: 1.5 },
       { ...bounded, truncated: 'yes' },
       { ...bounded, lang_missing: 'en' },
+      // Sample counts are capped at the 500-node walk and must stay internally consistent.
+      { ...bounded, sampled_nodes: 501 },
+      { ...bounded, visible_media: 501, sampled_nodes: 500 },
+      { ...bounded, interactive_total: 9 },
+      { ...bounded, interactive_unnamed: 2, interactive_total: 1 },
+      { ...bounded, images_total: 9 },
+      { ...bounded, images_without_alt: 2, images_total: 1 },
+      { ...bounded, visible_text_chars: 1, sampled_nodes: 0, visible_media: 0, interactive_total: 0, images_total: 0 },
     ]) {
       expect(
         checkTelemetrySchema.safeParse({ type: 'curio:check-layout-result', request_id: 'l', ok: true, diagnostics: smuggled }).success,
@@ -733,21 +806,25 @@ describe('bootstrap early-startup capture', () => {
   });
 
   it('caps the DOM sample and reports truncation without sending a sampled string', () => {
-    // 600 rendered elements: the walker must stop at the sample cap and say so, rather than
-    // scanning (or describing) an unbounded document.
-    const elements = Array.from({ length: 600 }, () => ({
+    // 600 visited nodes, all hidden elements or whitespace text: every node counts toward the
+    // cap, so an adversarial DOM cannot hide an unbounded scan behind invisible content.
+    const hidden = () => ({
       nodeType: 1,
       tagName: 'DIV',
-      textContent: '',
-      getClientRects: () => [{ width: 10, height: 10 }],
+      getClientRects: () => [],
       getAttribute: () => null,
       matches: () => false,
-      querySelector: () => null,
-    }));
+      childNodes: [],
+    });
+    const nodes = Array.from({ length: 600 }, (_, index) =>
+      index % 2 === 0
+        ? hidden()
+        : { nodeType: 3, nodeValue: '   ', parentElement: { tagName: 'P', getClientRects: () => [] } },
+    );
     let next = 0;
     const boot = bootBootstrap([], {
       documentElement: { scrollWidth: 1280, scrollHeight: 800, getAttribute: () => 'en' },
-      createTreeWalker: () => ({ nextNode: () => elements[next++] ?? null }),
+      createTreeWalker: () => ({ nextNode: () => nodes[next++] ?? null }),
     });
     boot.fire('message', { data: { type: 'curio:init' }, ports: [boot.port] });
     if (!boot.port.onmessage) throw new Error('port handler missing');
@@ -768,6 +845,62 @@ describe('bootstrap early-startup capture', () => {
       },
     });
     expect(JSON.stringify(boot.posted.at(-1))).not.toMatch(/artifact|accessible name|selector|https?:/i);
+  });
+
+  it('bounds oversized text before trimming and caps accessible-name lookups', () => {
+    const parent = { tagName: 'P', getClientRects: () => [{ width: 10, height: 10 }] };
+    const nodes = [{ nodeType: 3, nodeValue: 'x'.repeat(1_000_001), parentElement: parent }];
+    let next = 0;
+    const boot = bootBootstrap([], {
+      documentElement: { scrollWidth: 1280, scrollHeight: 800, getAttribute: () => 'en' },
+      createTreeWalker: () => ({ nextNode: () => nodes[next++] ?? null }),
+    });
+    boot.fire('message', { data: { type: 'curio:init' }, ports: [boot.port] });
+    if (!boot.port.onmessage) throw new Error('port handler missing');
+    boot.port.onmessage({ data: { type: 'curio:check-layout', request_id: 'layout-text' } });
+    expect(boot.posted.at(-1)).toMatchObject({
+      diagnostics: { sampled_nodes: 1, visible_text_chars: 1_000_000, truncated: true },
+    });
+
+    // A control with thousands of child nodes and thousands of aria-labelledby ids: the name
+    // heuristic reads only a bounded prefix and a bounded number of references.
+    let refCalls = 0;
+    const childNodes = new Proxy(
+      Array.from({ length: 1000 }, (_, index) => ({ nodeType: 3, nodeValue: index === 0 ? 'Save' : 'x' })),
+      {
+        get(target, property, receiver) {
+          if (typeof property === 'string' && /^\d+$/.test(property) && Number(property) >= 20) {
+            throw new Error('unbounded child traversal');
+          }
+          return Reflect.get(target, property, receiver);
+        },
+      },
+    );
+    const button = {
+      nodeType: 1,
+      tagName: 'BUTTON',
+      childNodes,
+      labels: undefined,
+      getClientRects: () => [{ width: 10, height: 10 }],
+      getAttribute: (name: string) => (name === 'aria-labelledby' ? 'ref '.repeat(10_000) : null),
+      matches: () => true,
+    };
+    let buttonNext = 0;
+    const buttonBoot = bootBootstrap([], {
+      documentElement: { scrollWidth: 1280, scrollHeight: 800, getAttribute: () => 'en' },
+      getElementById: () => {
+        refCalls += 1;
+        return null;
+      },
+      createTreeWalker: () => ({ nextNode: () => (buttonNext++ === 0 ? button : null) }),
+    });
+    buttonBoot.fire('message', { data: { type: 'curio:init' }, ports: [buttonBoot.port] });
+    if (!buttonBoot.port.onmessage) throw new Error('port handler missing');
+    buttonBoot.port.onmessage({ data: { type: 'curio:check-layout', request_id: 'layout-name' } });
+    expect(refCalls).toBeLessThanOrEqual(8);
+    expect(buttonBoot.posted.at(-1)).toMatchObject({
+      diagnostics: { sampled_nodes: 1, interactive_total: 1, interactive_unnamed: 0 },
+    });
   });
 
   it('declares the bounds in source so the parent schema can never reject a startup failure', () => {

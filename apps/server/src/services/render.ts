@@ -550,6 +550,8 @@ export function buildCurioBootstrap(capabilities: Capability[]): string {
   // startup check into an unbounded scan or a flood of messages.
   var CHECK_SAMPLE_MAX = 500;
   var CHECK_TEXT_MAX = 1000000;
+  var CHECK_NAME_TEXT_MAX = 200;
+  var CHECK_NAME_REFS_MAX = 8;
   function checkCount(value) {
     return typeof value === "number" && isFinite(value) && value >= 0 ? Math.min(Math.floor(value), 1000000) : 0;
   }
@@ -557,51 +559,74 @@ export function buildCurioBootstrap(capabilities: Capability[]): string {
     if (!element || typeof element.getClientRects !== "function") return false;
     try { return element.getClientRects().length > 0; } catch (err) { return false; }
   }
-  function textOf(element) {
-    if (!element) return "";
-    try { return String(element.textContent || ""); } catch (err) { return ""; }
+  function hasBoundedText(value) {
+    if (!value) return false;
+    return String(value).slice(0, CHECK_NAME_TEXT_MAX).trim().length > 0;
+  }
+  // Accessible-name heuristics may only inspect a few direct children: never a subtree
+  // textContent, a querySelector walk, an unbounded label list or a long aria-labelledby list.
+  function directText(element) {
+    if (!element || !element.childNodes) return "";
+    var text = "";
+    var kids = element.childNodes;
+    var limit = kids.length < 20 ? kids.length : 20;
+    for (var i = 0; i < limit; i += 1) {
+      var child = kids[i];
+      if (!child) continue;
+      if (child.nodeType === 3) {
+        var childText = String(child.nodeValue || "");
+        text += childText.length > CHECK_NAME_TEXT_MAX ? childText.slice(0, CHECK_NAME_TEXT_MAX) : childText;
+      } else if (child.nodeType === 1 && child.childNodes) {
+        var grand = child.childNodes;
+        var grandLimit = grand.length < 10 ? grand.length : 10;
+        for (var j = 0; j < grandLimit; j += 1) {
+          if (grand[j] && grand[j].nodeType === 3) {
+            var grandText = String(grand[j].nodeValue || "");
+            text += grandText.length > CHECK_NAME_TEXT_MAX ? grandText.slice(0, CHECK_NAME_TEXT_MAX) : grandText;
+          }
+        }
+        // A link whose only content is an image takes the image's alt text as its name.
+        if (String(child.tagName || "").toLowerCase() === "img" && typeof child.getAttribute === "function") {
+          var alt = child.getAttribute("alt");
+          if (hasBoundedText(alt)) text += " " + String(alt).slice(0, CHECK_NAME_TEXT_MAX);
+        }
+      }
+      if (text.length >= CHECK_NAME_TEXT_MAX) break;
+    }
+    return text.length > CHECK_NAME_TEXT_MAX ? text.slice(0, CHECK_NAME_TEXT_MAX) : text;
   }
   function hasAccessibleName(element, tag) {
     if (!element || typeof element.getAttribute !== "function") return true;
-    var ariaLabel = element.getAttribute("aria-label");
-    if (ariaLabel && ariaLabel.trim().length > 0) return true;
+    if (hasBoundedText(element.getAttribute("aria-label"))) return true;
     var labelledBy = element.getAttribute("aria-labelledby");
     if (labelledBy && typeof document.getElementById === "function") {
-      var ids = labelledBy.split(" ");
-      for (var i = 0; i < ids.length; i += 1) {
-        if (ids[i] && textOf(document.getElementById(ids[i])).trim().length > 0) return true;
+      var ids = String(labelledBy).slice(0, CHECK_NAME_TEXT_MAX).split(" ");
+      var refs = ids.length < CHECK_NAME_REFS_MAX ? ids.length : CHECK_NAME_REFS_MAX;
+      for (var i = 0; i < refs; i += 1) {
+        var referenced = ids[i] ? document.getElementById(ids[i]) : null;
+        if (hasBoundedText(directText(referenced))) return true;
       }
     }
-    var title = element.getAttribute("title");
-    if (title && title.trim().length > 0) return true;
-    var labels = element.labels;
+    if (hasBoundedText(element.getAttribute("title"))) return true;
     if (tag === "input") {
       var type = String(element.getAttribute("type") || "text").toLowerCase();
       if (type === "hidden") return true;
       var value = element.getAttribute("value");
-      if ((type === "button" || type === "submit" || type === "reset") && value && value.trim().length > 0) return true;
-      var alt = element.getAttribute("alt");
-      if (type === "image" && alt && alt.trim().length > 0) return true;
-      var placeholder = element.getAttribute("placeholder");
-      if (placeholder && placeholder.trim().length > 0) return true;
+      if ((type === "button" || type === "submit" || type === "reset") && hasBoundedText(value)) return true;
+      if (type === "image" && hasBoundedText(element.getAttribute("alt"))) return true;
+      if (hasBoundedText(element.getAttribute("placeholder"))) return true;
     }
     if (tag === "select" || tag === "textarea") {
-      var ownPlaceholder = element.getAttribute("placeholder");
-      if (ownPlaceholder && ownPlaceholder.trim().length > 0) return true;
+      if (hasBoundedText(element.getAttribute("placeholder"))) return true;
     }
+    var labels = element.labels;
     if (labels) {
-      for (var l = 0; l < labels.length; l += 1) {
-        if (textOf(labels[l]).trim().length > 0) return true;
+      var labelCount = labels.length < 4 ? labels.length : 4;
+      for (var l = 0; l < labelCount; l += 1) {
+        if (hasBoundedText(directText(labels[l]))) return true;
       }
     }
-    if (textOf(element).trim().length > 0) return true;
-    if (typeof element.querySelector === "function") {
-      var image = element.querySelector("img[alt]");
-      if (image && String(image.getAttribute("alt") || "").trim().length > 0) return true;
-      var svgTitle = element.querySelector("svg title");
-      if (svgTitle && textOf(svgTitle).trim().length > 0) return true;
-    }
-    return false;
+    return hasBoundedText(directText(element));
   }
   function collectCheckDiagnostics() {
     var diagnostics = {
@@ -626,23 +651,28 @@ export function buildCurioBootstrap(capabilities: Capability[]): string {
     var walker = document.createTreeWalker(body, NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT, null);
     var node = walker.nextNode();
     while (node) {
+      // Every node the walker yields counts toward the cap, including hidden elements,
+      // whitespace text, script/style contents and nodes with no visible content.
       if (sampled >= CHECK_SAMPLE_MAX) { diagnostics.truncated = true; break; }
+      sampled += 1;
       if (node.nodeType === 3) {
         var parent = node.parentElement;
         var parentTag = parent && parent.tagName ? String(parent.tagName).toLowerCase() : "";
-        var text = String(node.nodeValue || "");
-        if (
-          text.trim().length > 0 &&
-          parentTag !== "script" &&
-          parentTag !== "style" &&
-          parentTag !== "template" &&
-          parentTag !== "noscript" &&
-          isRendered(parent)
-        ) {
-          sampled += 1;
-          textChars += text.length;
-          if (textChars > CHECK_TEXT_MAX) { textChars = CHECK_TEXT_MAX; diagnostics.truncated = true; break; }
+        if (parentTag === "script" || parentTag === "style" || parentTag === "template" || parentTag === "noscript") {
+          node = walker.nextNode();
+          continue;
         }
+        var raw = String(node.nodeValue || "");
+        var remaining = CHECK_TEXT_MAX - textChars;
+        if (remaining <= 0) { diagnostics.truncated = true; break; }
+        // Bound the text before trimming it: an oversized node ends the sample rather than
+        // being normalized or scanned in full.
+        if (raw.length > remaining) {
+          textChars = CHECK_TEXT_MAX;
+          diagnostics.truncated = true;
+          break;
+        }
+        if (raw.trim().length > 0 && isRendered(parent)) textChars += raw.length;
         node = walker.nextNode();
         continue;
       }
@@ -653,7 +683,6 @@ export function buildCurioBootstrap(capabilities: Capability[]): string {
         node = walker.nextNode();
         continue;
       }
-      sampled += 1;
       if (isRendered(element)) {
         if (media[tag]) diagnostics.visible_media += 1;
         // aria-hidden content is not exposed to assistive technology, so it is neither an

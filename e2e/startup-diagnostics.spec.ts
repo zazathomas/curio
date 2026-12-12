@@ -42,6 +42,12 @@ const ACCESSIBILITY = [
   '<img src="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7" width="10" height="10">',
   '</main></body></html>',
 ].join('\n');
+const LATE_VISIBLE = [
+  '<!doctype html><html lang="en"><body>',
+  '<div id="root"></div>',
+  '<script>setTimeout(function () { document.getElementById("root").textContent = "late visible"; }, 1600);</script>',
+  '</body></html>',
+].join('\n');
 
 async function openChecks(page: Page, path: string): Promise<void> {
   await page.goto(path);
@@ -159,6 +165,19 @@ test.describe('bounded startup diagnostics', () => {
     await runChecks(page);
     await expect(page.getByTestId('checks-report-desktop')).toHaveAttribute('data-outcome', 'pass');
     await expect(page.getByTestId('checks-report-desktop')).not.toContainText('rendered no visible text or media');
+  });
+
+  test('does not call a late-painted preview blank', async ({ page, context }) => {
+    await signIn(context, 'diagnostics-late@example.com');
+    const artifact = await createArtifact(context.request, { title: 'Late visible', type: HTML, content: LATE_VISIBLE });
+
+    await openChecks(page, `/a/${artifact.slug}`);
+    await runChecks(page);
+    for (const viewport of ['desktop', 'mobile'] as const) {
+      await expect(page.getByTestId(`checks-report-${viewport}`)).toHaveAttribute('data-outcome', 'pass');
+      await expect(page.getByTestId(`checks-report-${viewport}`)).not.toContainText('rendered no visible text or media');
+    }
+    await expect(page.frameLocator('[data-testid="check-frame-desktop"]').locator('body')).toContainText('late visible');
   });
 
   test('runs the same diagnostics on a proposal and never files them against the published version', async ({ page, context }) => {

@@ -958,29 +958,56 @@ export type BrowserCheckQuery = z.infer<typeof browserCheckQuerySchema>;
  */
 export const BROWSER_CHECK_MAX_DOM_SAMPLE = 500;
 const checkCount = z.number().int().min(0).max(BROWSER_CHECK_MAX_POSITION);
+const sampleCount = z.number().int().min(0).max(BROWSER_CHECK_MAX_DOM_SAMPLE);
 
 export const browserCheckDiagnosticsSchema = z
   .object({
     /** Characters of visible text found in the sampled DOM (0 means none was seen). */
     visible_text_chars: checkCount,
     /** Rendered images, SVG roots, canvases, videos, audio, pictures, iframes and embeds. */
-    visible_media: checkCount,
+    visible_media: sampleCount,
     /** DOM nodes visited before the sample cap (or the walk end). */
-    sampled_nodes: checkCount,
+    sampled_nodes: sampleCount,
     /** True when the DOM sample cap or the text-character cap ended the walk early. */
     truncated: z.boolean(),
     /** Rendered interactive controls that were sampled. */
-    interactive_total: checkCount,
+    interactive_total: sampleCount,
     /** Sampled interactive controls with no accessible name found by the heuristic. */
-    interactive_unnamed: checkCount,
+    interactive_unnamed: sampleCount,
     /** Rendered images that were sampled. */
-    images_total: checkCount,
+    images_total: sampleCount,
     /** Sampled images without an `alt` attribute (an empty `alt` is decorative, not missing). */
-    images_without_alt: checkCount,
+    images_without_alt: sampleCount,
     /** True when the document root has no non-empty `lang` attribute. */
     lang_missing: z.boolean(),
   })
-  .strict();
+  .strict()
+  .superRefine((diagnostics, ctx) => {
+    // Counts are nested facts: a control or image can never exceed the nodes that were sampled,
+    // and an unnamed/missing-alt subset can never exceed its total. Reject inconsistent telemetry
+    // instead of describing a state the frame could not have observed.
+    const inconsistent = (path: keyof typeof diagnostics, value: number, maximum: number, message: string): void => {
+      if (value > maximum) ctx.addIssue({ code: z.ZodIssueCode.custom, path: [path], message });
+    };
+    inconsistent('visible_media', diagnostics.visible_media, diagnostics.sampled_nodes, 'visible_media exceeds sampled_nodes.');
+    inconsistent('interactive_total', diagnostics.interactive_total, diagnostics.sampled_nodes, 'interactive_total exceeds sampled_nodes.');
+    inconsistent('images_total', diagnostics.images_total, diagnostics.sampled_nodes, 'images_total exceeds sampled_nodes.');
+    inconsistent(
+      'interactive_unnamed',
+      diagnostics.interactive_unnamed,
+      diagnostics.interactive_total,
+      'interactive_unnamed exceeds interactive_total.',
+    );
+    inconsistent(
+      'images_without_alt',
+      diagnostics.images_without_alt,
+      diagnostics.images_total,
+      'images_without_alt exceeds images_total.',
+    );
+    if (diagnostics.visible_text_chars > 0 && diagnostics.sampled_nodes === 0) {
+      ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['visible_text_chars'], message: 'Text cannot be observed in an empty sample.' });
+    }
+  });
 export type BrowserCheckDiagnostics = z.infer<typeof browserCheckDiagnosticsSchema>;
 
 /* ------------------------------------------------------------------ */
