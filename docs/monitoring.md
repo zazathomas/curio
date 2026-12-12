@@ -6,6 +6,7 @@
 - [Prometheus Metrics (`/metrics`)](#prometheus-metrics-metrics)
   - [Available Metrics](#available-metrics)
   - [Review Measurements](#review-measurements)
+  - [AI Usage Metering](#ai-usage-metering)
   - [Prometheus Scrape Config & Kubernetes `ServiceMonitor`](#prometheus-scrape-config--kubernetes-servicemonitor)
   - [Starter Alert Rules](#starter-alert-rules)
 - [Structured JSON Logs](#structured-json-logs)
@@ -66,6 +67,21 @@ Two counter families describe what happens after a browser check. Both are in-pr
 Neither proposal counter has a paired denominator on `/metrics`. To read them as rates, divide by the distinct proposals whose latest recorded run is `error` (the `proposal.check_recorded` audit rows with `status: "error"`, or the `edit_proposal_check_runs` table). A failure to record an outcome never fails the merge or the reapplication that earned it.
 
 Interpretation: these are trends, not quality scores. A pass means one output started cleanly in one reviewer's browser; neither family measures prevented merges, visual quality, or correctness on other browsers.
+
+### AI Usage Metering
+
+`ai.complete` meters the **total** tokens of a call: every input token (the system prompt, each message's role and content, the framing of each message and the reply priming) plus every output token, against the viewer's daily budget (`USER_DAILY_TOKENS`). Before the upstream call starts, the server reserves the estimated input plus the permitted output in one atomic ledger update; a request is refused with `429 budget_exceeded` when not even one output token would fit. When the stream ends it settles the reservation exactly once and without a cap: reported usage replaces the reservation, so an over-estimate is refunded and an under-estimate or an output beyond its allowance is charged in full.
+
+Two label-free counters, the `curio_ai_usage_*_total` family, describe how well the reservation predicts the settlement. Each carries a `# HELP` line, resets on restart and is never labelled by artifact, viewer or model:
+
+| Counter | Counts |
+|---|---|
+| `discrepancies` | Streams whose settled usage differed from the tokens reserved before the upstream call. |
+| `estimated` | Streams settled from the local estimate, because the upstream reported no usable usage block (missing, malformed, or cut off mid-stream). |
+
+The per-call detail is in the `ai.complete` audit row, which holds counts only: `estimated_input_tokens`, `reserved_tokens`, `prompt_tokens`, `completion_tokens`, `total_tokens`, `usage_discrepancy` (settled minus reserved, signed), `usage_source` (`upstream` or `estimated`), `remaining`, `byok`, `aborted`, the model name and the version. Prompts, completions and keys are never logged or audited.
+
+**Estimation accuracy.** The endpoint's chat-completion API offers no token count before a request, so the input is estimated at about four characters per token plus fixed framing per message. Tokenizers differ per model and non-English or code-heavy text packs fewer characters per token. The input side of the budget is therefore an estimate: a single request can exceed the daily limit by the difference between its real and its estimated input. The output side is a hard bound, because the `max_tokens` sent upstream is clamped to what the budget has left. Measure your own provider's accuracy from the audit rows (compare `prompt_tokens` with `estimated_input_tokens`); [performance-baselines.md](performance-baselines.md#ai-metering) records the figures for a scripted upstream. A rising `estimated` count means the provider is not reporting usage, and every such call is settled from the estimate.
 
 ### Prometheus Scrape Config & Kubernetes `ServiceMonitor`
 
@@ -142,6 +158,7 @@ Curio writes one JSON object per line to `stdout` (`debug`, `info`) and `stderr`
 
 - **Request ids**: every HTTP request gets a correlation id — the incoming `X-Request-Id` when it is 1–128 characters of `[A-Za-z0-9._:-]`, otherwise a generated UUID. It is echoed as the `X-Request-Id` response header, added as `request_id` to every log line written while handling the request, stamped into `details.request_id` of every audit row the request writes, and returned in the body of `500 internal_error` responses so a user can quote it. Rows written outside a request (sweeps, schedulers) carry none.
 - **Log level**: Set `LOG_LEVEL=debug|info|warn|error|silent` (default `info`).
+- **Email**: messages spooled to the local mail sink are logged as `email_local_sink` with the delivery id, the kind and the status only; the recipient, subject, body and sign-in link stay in the sink file.
 - **Built-in redaction (`apps/server/src/logger.ts`)**: Field keys are matched by normalized name (lower-cased, `_`/`-` removed) against a fixed list and replaced with `[redacted]`, recursively, in log fields *and* in `logger.child()` bindings: credentials (`token`, `curio_token`, `authorization`, `proxy_authorization`, `bearer`, `bearer_token`, `access_token`, `refresh_token`, `id_token`, `api_key`, `x_api_key`, `private_key`, `hmac`, `signature`), OAuth/PKCE/confirmation material (`client_secret`, `code_verifier`, `code`), sessions (`cookie`, `set_cookie`, `session_secret`, `session_cookie`, `curio_session`, `password`, `secret`), user content (`content`, `body`, `files`, `prompt`), and magic-link material (`token_hash`, `magic_link`, `magic_link_token`, `url_token`). Matching is exact, so `token_id`, `token_name`, and `next_token` stay visible. Values deeper than 4 levels are replaced with `[truncated]`, arrays are cut to 20 items, and strings longer than 500 chars are truncated.
 - **Collection**:
   - Docker Compose: `docker compose logs -f app export-worker` (or ship container stdout via Fluent Bit / Vector / Promtail).

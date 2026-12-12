@@ -64,6 +64,7 @@ The [Curio docs](https://curio.z3cyber.dev/a/noble-ridge-4b0185) are themselves 
 | **[Configuration Reference](docs/configuration.md)** | Every environment variable with its default, grouped by area |
 | **[Monitoring, Logging & Audit](docs/monitoring.md)** | `/healthz`, `/readyz`, Prometheus `/metrics` & alerts, JSON log redaction, audit chain verification & SIEM JSONL export |
 | **[Production Readiness](docs/production-readiness.md)** | Dual-origin TLS, Postgres 16 least-privilege `audit_log` role, multi-replica assets/exports, Go/No-Go checklist |
+| **[Performance Baselines](docs/performance-baselines.md)** | Phase 1 server and browser baselines: gallery and MCP listing, metadata-only versus full reads, bulk export queue, AI metering, reconnection, LCP and INP |
 | **[Product Spec (`docs/PRD.md`)](docs/PRD.md)** & **[Engineering Guide (`AGENTS.md`)](AGENTS.md)** | Full API/MCP contracts, architecture, and non-negotiable security invariants |
 
 ---
@@ -224,6 +225,7 @@ See [`docs/deployment.md`](docs/deployment.md) for full `.env`, `values-prod.yam
 - **Review loop**: read-only-by-default co-editing over Yjs, anchored comments and edit requests across all six anchor kinds, task boards with 3-way merge, staged proposals with an optional **Require proposals for edits** lock, slide proposals reviewed with before/after thumbnails and collapsed unchanged runs, MCP resource subscriptions, and a signed-in **Inbox** (`/inbox`) that gathers your open `@mentions`, proposals you can review, and your agents' confirmation requests — each with its reason and an exact link to the thread, diff, or decision, and (for mentions and proposals) a **Copy for agent** handoff that names that one item.
 - **Check before sharing**: on HTML and React artifacts, **Checks** runs the exact version on screen in desktop and mobile previews in your own browser — no install, no server-side browser — and records what happened while it started (script errors, blocked requests, failed resources, horizontal overflow). Findings are pinned to the version, stored as enums and positions only, and readable by your agent with `curio_get include_checks=true`; they never gate sharing. Controlled by `ARTIFACT_CHECKS_ENABLED` (default on).
 - **Stateful artifacts**: per-artifact KV storage with per-viewer consent, in-artifact AI through an OpenAI-compatible proxy, operator-allowlisted view-time connectors, scheduled dashboard refreshes with a **freshness bar** (last successful refresh, expected interval, failed or paused attempts, overdue state), scanned assets with optional S3 offload, and no-network exports (PDF, DOCX, PPTX, XLSX, PNG, ZIP).
+- **Correct exports, metering and agent reads**: bulk export walks every authorized page of your library and refuses with `413 payload_too_large` above 200 artifacts instead of returning a partial archive; `ai.complete` meters total input plus output tokens, reserves them before the upstream call and settles each call exactly once (the label-free `curio_ai_usage_*_total` counters expose how often the settlement differed); reads can ask for a version's metadata without its content; MCP `resources/list` is paginated with a cursor; and missing and inaccessible artifacts are indistinguishable to an agent.
 - **Identity & compliance**: `local`, `magic_link`, `oidc`, `hybrid`, and `plugin` auth, SCIM 2.0, retention sweeps, publish-time secret scanning, controlled embedding, and custom branding.
 
 Each of these is explained in [Curio Concepts](docs/concepts.md); the knobs that control them are listed in the [Configuration Reference](docs/configuration.md).
@@ -266,7 +268,7 @@ See [SECURITY.md](SECURITY.md) for private vulnerability reporting and [Curio Co
 > [!IMPORTANT]
 > User-authored HTML and React never execute on `BASE_URL`. They run on `RENDER_ORIGIN` (or in a `srcdoc` iframe) with `sandbox="allow-scripts"` only — never `allow-same-origin` — with `default-src 'none'`, `connect-src 'none'`, no cookies, and no parent DOM access.
 
-Magic links are redeemed only by `POST /auth/verify`, OAuth refresh-token replay revokes the whole token family, MCP hides unauthorized tools and enforces scopes plus artifact roles on every call, risky agent actions wait for a human `HL-2` confirmation, and the audit log is a serialized SHA-256 hash chain. Configure SMTP on shared deployments: without it the email fallback can print sign-in links to stdout.
+Magic links are redeemed only by `POST /auth/verify`, OAuth refresh-token replay revokes the whole token family, MCP hides unauthorized tools and enforces scopes plus artifact roles on every call, risky agent actions wait for a human `HL-2` confirmation, and the audit log is a serialized SHA-256 hash chain. Configure SMTP on shared deployments: where it is unset (local and evaluation setups), sign-in links go to an owner-only local mail sink (`EMAIL_SINK_DIR`), never to stdout or the log, and revoking a token or a session closes the live streams it opened on every replica.
 
 ---
 
@@ -283,6 +285,9 @@ TEST_DATABASE_URL=postgres://curio:curio@localhost:5432/curio_test pnpm test
 pnpm build              # shared -> vendor -> web -> server -> export-worker -> curio-mcp
 pnpm test:e2e           # Playwright browser E2E & sandbox security suite
 ./scripts/helm-verify.sh
+# Phase 1 performance baselines (docs/performance-baselines.md)
+pnpm exec tsx scripts/capture-phase1-baselines.ts --check
+pnpm exec playwright test e2e/perf-baselines.spec.ts
 ```
 
 <details>

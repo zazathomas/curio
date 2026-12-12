@@ -1,10 +1,10 @@
 # Curio assessment and phased engineering handoff
 
-**Baseline:** `a49ec8f` · **Status:** Proposed work, not implemented · **Audience:** Engineering, product, QA and operations
+**Baseline:** `a49ec8f` · **Status:** Phase 1 implemented and verified; Phases 2–4 remain proposed work · **Audience:** Engineering, product, QA and operations
 
 Curio aims to let people create an artifact in one AI host, revise it in another, and review it in a browser without losing its URL, permissions or history. The open formats, immutable versions, targeted patches, staged proposals and isolated renderer already support most of that workflow. The biggest gaps are incomplete exports, incorrect AI accounting, uneven MCP transport support and the lack of an inline viewer for compatible hosts.
 
-**Start with 1.1 and 1.2.** Both defects were reproduced. Ship those fixes independently of the larger roadmap. The highest-value product work is transport parity followed by inline previews and cross-agent handoffs. Defer new artifact formats until that workflow works reliably.
+Phase 1 (items 1.1–1.7) is complete: each item below is checked off with its implementation, its regression tests and, where one applies, its baseline in [performance-baselines.md](docs/performance-baselines.md). The two defects in 1.1 and 1.2 were reproduced first and fixed independently of the larger roadmap. The highest-value product work is transport parity followed by inline previews and cross-agent handoffs. Defer new artifact formats until that workflow works reliably.
 
 ## How to use this document
 
@@ -42,7 +42,9 @@ The export probe checked the audit count, not individual ZIP entries. The review
 
 ## Phase 1 — Correctness, security and baselines
 
-### [ ] 1.1 P0 · Backend + QA · Stop silent bulk-export truncation — reproduced
+### [x] 1.1 P0 · Backend + QA · Stop silent bulk-export truncation — reproduced
+
+**Implemented and verified.** `server/services/export.ts` follows the repository keyset cursor through every authorized page before a job is built; the `shared` scope counts verified-email, group and folder-inherited grants; shared artifacts the caller cannot download, and items that vanish mid-export, are skipped without disclosure; more than 200 downloadable artifacts is refused with `413 payload_too_large {limit: 200, observed}` instead of a partial archive. Tests: `apps/server/test/exports.test.ts` (`exports every owned artifact across listing pages, up to the 200-artifact ceiling`). Baseline: a 101-item library exports 101 file entries with 101 unique paths and an audit row of 101.
 
 **Evidence:** `server/services/export.ts:38,637–710` requests 200 items but consumes one page. `server/db/repo.ts:1545–1546,1699–1723` caps pages at 100 and returns `nextCursor`. The test at `apps/server/test/exports.test.ts:339` creates two artifacts.
 
@@ -50,7 +52,9 @@ The export probe checked the audit count, not individual ZIP entries. The review
 - Decide how to handle more than 200 eligible items. Recommended: return an actionable limit error rather than an incomplete successful ZIP. Make the boundary clear in `web/pages/SettingsPage.tsx`. Define behavior for changes or missing versions during export.
 - **Done when:** tests cover 0, 1, 99, 100, 101, 199, 200 and 201 items. Inspect ZIP entries for missing or duplicate artifacts and compare with the audit count. Test mixed permissions, byte limits and concurrent changes. Do not disclose inaccessible items in errors or manifests.
 
-### [ ] 1.2 P0 when AI is enabled · Backend + QA · Reconcile total token usage — reproduced
+### [x] 1.2 P0 when AI is enabled · Backend + QA · Reconcile total token usage — reproduced
+
+**Implemented and verified.** `server/services/aiComplete.ts` meters total tokens: the estimated input (system prompt, every message with its framing and reply priming) plus the permitted output is reserved atomically before the upstream call, and the settlement replaces the reservation exactly once and without a cap. Estimation limits are documented in the PRD (RT-6) and the monitoring guide: the input is a character-based estimate because the endpoint has no preflight count, so a strict guarantee holds only on the output side; each audit row records `estimated_input_tokens` against `prompt_tokens`, and the `curio_ai_usage_*_total` counters count discrepancies and estimate-based settlements without labels. Tests: `apps/server/test/ai-complete.test.ts` (the 20 + 3 probe charges 23, concurrent calls near the cap, malformed and missing usage, partial streams, cancellation, BYOK, upstream failure, counters). Baseline: for 24 scripted calls the daily ledger equals the audit sum and the `/metrics` counters equal the audit counts.
 
 **Evidence:** `server/services/aiComplete.ts:129–145,185–228,299–310` reserves output tokens and caps the charge at `Math.min(maxTokens, actual.total_tokens)`. The fallback estimate uses message content but omits the separate system message.
 
@@ -58,35 +62,45 @@ The export probe checked the audit count, not individual ZIP entries. The review
 - Validate reported usage. Settle actual consumption exactly once, record estimation discrepancies and stop further spending if the budget is exhausted. Do not cap reported usage to the reservation. Distinguish failures before generation from partial consumption on cancellation.
 - **Done when:** the 20 + 3 probe charges 23 and remaining budget agrees with the audit and ledger. Cover concurrent calls near the cap, missing or malformed usage, partial streams, cancellation, BYOK and upstream failure. Never log prompts, completions or keys. Where reliable preflight counts are unavailable, document the limits of a strict spending guarantee.
 
-### [ ] 1.3 P1 · Security + platform · Remove authentication links from stdout — inspected
+### [x] 1.3 P1 · Security + platform · Remove authentication links from stdout — inspected
+
+**Implemented and verified.** `server/services/email.ts` never prints a message: without SMTP it spools each one as a `0600` JSON file in a `0700` directory (`EMAIL_SINK_DIR`, by default beside `ASSETS_DIR`) and logs only the delivery id, the kind and the status; production magic-link and hybrid modes still require SMTP. Tests: `apps/server/test/email.test.ts` (owner-only files, no sign-in URL, code, recipient or body on stdout or in the structured log, and a developer signing in from the spooled link), `apps/server/test/config.test.ts`. Baseline: the `--check` run asserts that no title, prompt, content, email, user id, token or cookie reaches a metric, `/metrics`, the log or an audit row.
 
 **Evidence:** `server/services/email.ts:96–107,122–142` prints the full email in non-silent mode without SMTP. `server/config.ts:388–395` already rejects production magic-link and hybrid modes without SMTP. The observed fallback particularly affects development or staging with collected logs.
 
 - Replace full-body logging with a restricted local mail sink and document local sign-in. Keep the production SMTP requirement. Log delivery IDs, categories and status only.
 - **Done when:** capture structured logs and direct console output in tests. Verify no sign-in URL, confirmation code or message body appears, and verify a developer can still complete local sign-in.
 
-### [ ] 1.4 P1 · Security + MCP · Unify access denial and subscription lifecycle — inspected
+### [x] 1.4 P1 · Security + MCP · Unify access denial and subscription lifecycle — inspected
+
+**Implemented and verified.** MCP resolves access once for `resources/read` and `resources/subscribe`, so a missing artifact and a forbidden one fail identically; a revoked subscription is forgotten so a later subscribe registers a fresh one; and token revocation is relayed over the broker bus so the SSE, inbox and MCP sessions a token opened close on every replica, while session-backed streams are untouched. Tests: `apps/server/test/session-revocation-streams.test.ts` (token revocation, OAuth replay, deactivation, cross-replica relay), `apps/server/test/security-audit-fixes.test.ts`, `apps/server/test/mcp.test.ts`. Baseline: a revoked token is refused on its next request and a fresh one subscribes again; a reconnected stream receives the next published version.
 
 **Evidence:** `server/routes/mcp.ts:967–995` performs a separate lookup with a distinct not-found error before `server/services/sharing.ts:112–185` resolves access. The latter defines uniform denial.
 
 - Resolve access once and use the authorized artifact ID. Preserve scope checks. Verify grant and credential revocation for open subscriptions, including across replicas. Distinguish token-backed subscriptions from browser-session streams.
 - **Done when:** missing and inaccessible artifacts have indistinguishable public errors within each transport. After revocation, subsequent reads fail and no further artifact updates reach the revoked subscriber. Cover resources, tools, subscriptions, proposals and exports.
 
-### [ ] 1.5 P1 · Data layer · Make metadata-only reads cheap — inspected
+### [x] 1.5 P1 · Data layer · Make metadata-only reads cheap — inspected
+
+**Implemented and verified.** `findVersionMetadata` / `loadVersionMetadata` read one version through the same 14-column projection as the version list, without `content`, `files_json` or `compiled_js`, behind the same access, historical-version, ETag and pruning rules; full reads are unchanged. Tests: `apps/server/test/data-layer-perf.test.ts` (SQL assertions for REST and MCP reads on a small document and a large bundle). Baseline: a metadata read runs the same number of statements as a full read (6 on REST, 7 over MCP), and on the large bundle returns 2,052 bytes instead of 285,234.
 
 **Evidence:** `server/services/artifacts.ts:1249–1254` strips content after `server/services/sharing.ts:230` calls `server/db/repo.ts:2016–2020`, which selects the full row. `listVersionMetadata()` at `repo.ts:2065` demonstrates a narrower projection.
 
 - Add a single-version metadata projection and reuse the same access, historical-version and pruning rules. Keep response semantics stable.
 - **Done when:** SQL assertions show no source, bundle JSON or compiled JS columns for metadata-only REST and MCP reads. Compare small and large bundles on SQLite and Postgres. Full reads must remain unchanged.
 
-### [ ] 1.6 P2 · MCP · Paginate resource discovery — inspected
+### [x] 1.6 P2 · MCP · Paginate resource discovery — inspected
+
+**Implemented and verified.** `server/routes/mcp.ts` lists owned artifacts 50 per page with an opaque `nextCursor`, omitted on the last page; a cursor that is not a previous `nextCursor` is an error rather than a restart; `curio:read` and an artifact scope apply on every page. Tests: `apps/server/test/mcp.test.ts` (enumerates every owned artifact exactly once, rejects a malformed cursor, hides the list without the scope, applies the artifact scope per page). Baseline: a 101-item library enumerates across three pages with every artifact listed exactly once.
 
 **Evidence:** `server/routes/mcp.ts:1814–1827` lists 50 owned artifacts without a continuation cursor. The separate `curio_list` tool has richer discovery.
 
 - Accept and return MCP cursors. Preserve credential filtering on every page. Decide separately whether shared, recent and starred views should be discoverable by default.
 - **Done when:** a generic resource client can enumerate 51+ owned artifacts exactly once across pages, and a restricted credential never sees out-of-scope entries.
 
-### [ ] 1.7 P1 · QA + operations · Capture performance baselines — proposed
+### [x] 1.7 P1 · QA + operations · Capture performance baselines — proposed
+
+**Implemented and verified.** `scripts/capture-phase1-baselines.ts` boots an isolated instance with the three fixtures and records cold and warm gallery and MCP listing, request and response bytes for metadata-only and full reads, SQL statement counts, the 101-item bulk export split into queue and worker time, AI ledger discrepancies, MCP response sizes, and SSE and MCP reconnection latency, each with sample counts and p50/p95; `--check` validates the report and asserts zero sensitive labels. `e2e/perf-baselines.spec.ts` measures cold and warm time to a usable view, and LCP and INP at p75, on the gallery and both artifact fixtures. Results and environment: [performance-baselines.md](docs/performance-baselines.md).
 
 Measure cold and warm gallery load, time to usable sandbox, request bytes, SQL count, export queue time, AI ledger discrepancies, MCP response sizes and reconnects. Use small Markdown, large React bundle and 101-item library fixtures. Record environment, data sizes, sample counts and p50/p95; measure browser LCP and INP at p75. Keep titles, prompts, contents and user identifiers out of metric labels.
 
@@ -96,6 +110,13 @@ Measure cold and warm gallery load, time to usable sandbox, request bytes, SQL c
 pnpm test:sqlite apps/server/test/{exports,ai-complete,email,config,mcp,session-revocation-streams,data-layer-perf}.test.ts
 pnpm test:pg
 pnpm test:e2e:built e2e/exports.spec.ts e2e/ai.spec.ts e2e/settings.spec.ts
+```
+
+Phase 1 baselines and their checks:
+
+```bash
+pnpm exec tsx scripts/capture-phase1-baselines.ts --check
+pnpm exec playwright test e2e/perf-baselines.spec.ts
 ```
 
 ## Phase 2 — Agent interoperability and efficient editing
