@@ -12,16 +12,17 @@
  */
 
 import { initSandboxFrame } from './sandboxMount';
-import { z } from 'zod';
 import {
   BROWSER_CHECK_MAX_POSITION,
   bridgeMessageSchema,
+  browserCheckTelemetrySchema,
   browserCheckSubmitSchema,
   proposalCheckSubmitSchema,
   type BridgeMessage,
   type BrowserCheckErrorCategory,
   type BrowserCheckOutcome,
   type BrowserCheckSubmitInput,
+  type BrowserCheckTelemetry,
   type BrowserCheckViewport,
   type BrowserCheckViewportResult,
   type ProposalCheckSubmitInput,
@@ -108,6 +109,8 @@ export const CHECK_READY_TIMEOUT_MS = 8_000;
 export const CHECK_OBSERVE_MS = 1_500;
 /** The layout measure is optional: a frame that does not answer simply contributes no layout symptom. */
 export const CHECK_LAYOUT_TIMEOUT_MS = 1_500;
+/** A blank-looking sample is re-measured once after this delay, so late-painted content is not called blank. */
+export const CHECK_BLANK_CONFIRM_MS = 250;
 /** Symptoms kept per frame; anything beyond is only counted. */
 export const CHECK_MAX_SYMPTOMS = 12;
 
@@ -174,32 +177,15 @@ export function proposalFrameSource(
 /* Per-frame telemetry                                                 */
 /* ------------------------------------------------------------------ */
 
-const measure = z.number().int().min(0).max(BROWSER_CHECK_MAX_POSITION);
+/**
+ * Everything a check frame may send: the shared bridge messages plus the two check-only types
+ * (`curio:resource-error`, `curio:check-layout-result`). The schemas live in `@curio/shared` so
+ * the bounded diagnostics shape has one definition for the injected bootstrap and the parent.
+ */
+export const checkTelemetrySchema = browserCheckTelemetrySchema;
+export type CheckTelemetry = BrowserCheckTelemetry;
 
-/** Resource load failures (a broken image, a blocked or missing script) arrive from the element. */
-const checkResourceErrorSchema = z
-  .object({ type: z.literal('curio:resource-error'), tag: z.string().min(1).max(32) })
-  .strict();
-
-/** Reply to the parent's `curio:check-layout`: the frame's viewport and content extents. */
-const checkLayoutResultSchema = z
-  .object({
-    type: z.literal('curio:check-layout-result'),
-    request_id: z.string().min(1).max(64),
-    ok: z.boolean(),
-    inner_width: measure.optional(),
-    scroll_width: measure.optional(),
-    inner_height: measure.optional(),
-    scroll_height: measure.optional(),
-    error: z.string().max(200).optional(),
-  })
-  .strict();
-
-/** Everything a check frame may send: the shared bridge messages plus the two check-only types. */
-export const checkTelemetrySchema = z.union([bridgeMessageSchema, checkResourceErrorSchema, checkLayoutResultSchema]);
-export type CheckTelemetry = z.infer<typeof checkTelemetrySchema>;
-
-export type CheckSymptomKind = 'runtime' | 'rejection' | 'csp' | 'resource' | 'layout';
+export type CheckSymptomKind = 'runtime' | 'rejection' | 'csp' | 'resource' | 'dependency' | 'layout' | 'blank' | 'accessibility';
 
 export interface CheckSymptom {
   kind: CheckSymptomKind;
@@ -208,6 +194,8 @@ export interface CheckSymptom {
   detail: string;
   line: number | null;
   column: number | null;
+  /** A hint that informs review but never turns a run into an error (accessibility). */
+  advisory?: boolean;
 }
 
 export type CheckFrameResult =
@@ -318,6 +306,7 @@ export interface CheckFrameOptions {
   readyTimeoutMs?: number | undefined;
   observeMs?: number | undefined;
   layoutTimeoutMs?: number | undefined;
+  blankConfirmMs?: number | undefined;
 }
 
 export interface CheckFrameHandle {
@@ -328,6 +317,44 @@ export interface CheckFrameHandle {
 
 /** Which finding wins when a frame reported several: the most actionable startup failure first. */
 const ERROR_PRIORITY: readonly BrowserCheckErrorCategory[] = ['runtime', 'resource', 'csp', 'layout', 'console', 'other'];
+
+/**
+ * Bounded findings derived from the layout probe. Blank output and accessibility hints are
+ * heuristics, not visual or conformance judgments: they stay local to the reviewer and only the
+ * blank case (no visible text or media at all) contributes to the persisted outcome.
+ */
+function diagnosticSymptoms(message: Extract<CheckTelemetry, { type: 'curio:check-layout-result' }>): CheckSymptom[] {
+  const diagnostics = message.diagnostics;
+  if (!message.ok || !diagnostics) return [];
+  const sampled = `${diagnostics.sampled_nodes}${diagnostics.truncated ? '+' : ''} node${diagnostics.sampled_nodes === 1 && !diagnostics.truncated ? '' : 's'} sampled`;
+  const symptoms: CheckSymptom[] = [];
+  if (diagnostics.visible_text_chars === 0 && diagnostics.visible_media === 0 && !diagnostics.truncated) {
+    symptoms.push({
+      kind: 'blank',
+      category: 'other',
+      detail: `No visible text or media was rendered (${sampled}).`,
+      line: null,
+      column: null,
+    });
+  }
+  const hints: string[] = [];
+  if (diagnostics.interactive_unnamed > 0) {
+    hints.push(
+      `${diagnostics.interactive_unnamed} of ${diagnostics.interactive_total} interactive control${diagnostics.interactive_total === 1 ? '' : 's'} without an accessible name`,
+    );
+  }
+  if (diagnostics.images_without_alt > 0) {
+    hints.push(
+      `${diagnostics.images_without_alt} of ${diagnostics.images_total} image${diagnostics.images_total === 1 ? '' : 's'} without alt text`,
+    );
+  }
+  if (diagnostics.lang_missing) hints.push('no document language');
+  if (hints.length > 0) {
+    symptoms.push({ kind: 'accessibility', category: 'other', detail: clip(hints.join(', ')), line: null, column: null, advisory: true });
+  }
+  return symptoms;
+}
+
 const DENIED = 'Browser checks run with storage, AI, connector and download requests denied.';
 const DETAIL_MAX = 200;
 
@@ -355,6 +382,7 @@ export function runCheckFrame(
   const readyTimeoutMs = options.readyTimeoutMs ?? CHECK_READY_TIMEOUT_MS;
   const observeMs = options.observeMs ?? CHECK_OBSERVE_MS;
   const layoutTimeoutMs = options.layoutTimeoutMs ?? CHECK_LAYOUT_TIMEOUT_MS;
+  const blankConfirmMs = options.blankConfirmMs ?? CHECK_BLANK_CONFIRM_MS;
   const startedAt = performance.now();
   const symptoms: CheckSymptom[] = [];
   let dropped = 0;
@@ -362,6 +390,7 @@ export function runCheckFrame(
   let channel: MessageChannel | null = null;
   let readyAt: number | null = null;
   let layoutRequestId: string | null = null;
+  let blankProbeIssued = false;
   let settled = false;
   let observeTimer: ReturnType<typeof setTimeout> | undefined;
   let layoutTimer: ReturnType<typeof setTimeout> | undefined;
@@ -412,7 +441,7 @@ export function runCheckFrame(
   /** The single finding a frame contributes to the record, by priority. */
   const errorView = (): CheckErrorView | null => {
     for (const category of ERROR_PRIORITY) {
-      const symptom = symptoms.find((candidate) => candidate.category === category);
+      const symptom = symptoms.find((candidate) => candidate.category === category && candidate.advisory !== true);
       if (symptom) return { category: symptom.category, line: symptom.line, column: symptom.column };
     }
     return null;
@@ -459,6 +488,21 @@ export function runCheckFrame(
     if (message.request_id !== layoutRequestId) return;
     clearTimeout(layoutTimer);
     layoutRequestId = null;
+    const diagnostics = message.diagnostics;
+    // A truncated sample may have stopped before visible content, and an async viewer may paint
+    // just after the observation window. Either way a single blank-looking result is not enough
+    // to record a blank error: measure once more, bounded to one confirmation.
+    const blankLooking =
+      message.ok &&
+      diagnostics !== undefined &&
+      !diagnostics.truncated &&
+      diagnostics.visible_text_chars === 0 &&
+      diagnostics.visible_media === 0;
+    if (blankLooking && !blankProbeIssued && errorView() === null) {
+      blankProbeIssued = true;
+      layoutTimer = setTimeout(requestLayout, blankConfirmMs);
+      return;
+    }
     if (message.ok && message.inner_width !== undefined && message.scroll_width !== undefined && message.scroll_width > message.inner_width) {
       record({
         kind: 'layout',
@@ -468,6 +512,7 @@ export function runCheckFrame(
         column: null,
       });
     }
+    for (const symptom of diagnosticSymptoms(message)) record(symptom);
     completeFromSymptoms();
   };
   const onMessage = (event: MessageEvent): void => {
@@ -497,7 +542,16 @@ export function runCheckFrame(
         record({ kind: 'csp', category: 'csp', detail: clip(message.directive, 60), line: null, column: null });
         return;
       case 'curio:resource-error':
-        record({ kind: 'resource', category: 'resource', detail: clip(message.tag, 32), line: null, column: null });
+        record({
+          // A script or stylesheet that cannot load is usually a missing dependency (a vendored
+          // module or bundle file); anything else is a plain resource failure. Only the tag's
+          // name is kept, never its URL.
+          kind: message.tag === 'script' || message.tag === 'link' ? 'dependency' : 'resource',
+          category: 'resource',
+          detail: clip(message.tag, 32),
+          line: null,
+          column: null,
+        });
         return;
       case 'curio:check-layout-result':
         onLayout(message);
@@ -602,8 +656,16 @@ export function describeSymptom(symptom: CheckSymptom): string {
       return `A request was blocked by the sandbox policy (${symptom.detail}).`;
     case 'resource':
       return `A <${symptom.detail}> element failed to load.`;
+    case 'dependency':
+      return symptom.detail === 'script'
+        ? 'A script dependency failed to load; a vendored module or bundle file may be missing.'
+        : 'A stylesheet dependency failed to load; a vendored stylesheet may be missing.';
     case 'layout':
       return `The page is wider than its viewport (${symptom.detail}).`;
+    case 'blank':
+      return `The preview rendered no visible text or media. ${symptom.detail}`;
+    case 'accessibility':
+      return `Accessibility hint, not a conformance check: ${symptom.detail}.`;
     default:
       return symptom.detail;
   }
@@ -619,6 +681,8 @@ export function describeFrame(frame: CheckFrameResult): FrameDescription {
   if (frame.status === 'cancelled') return { outcome: 'cancelled', headline: 'Run cancelled. Nothing was recorded.', lines: [] };
   const observed = frame.readyAfterMs === null ? '' : ` Observed for ${Math.round(CHECK_OBSERVE_MS / 100) / 10} s after it started.`;
   const lines = frame.symptoms.map(describeSymptom);
+  const advisories = frame.symptoms.filter((symptom) => symptom.advisory === true).length;
+  const advisoryNote = advisories > 0 ? ' Accessibility hints are shown below and do not affect the outcome.' : '';
   if (frame.dropped > 0) lines.push(`${frame.dropped} more symptom${frame.dropped === 1 ? '' : 's'} not shown.`);
   if (frame.capabilityCalls > 0) {
     lines.push(
@@ -627,7 +691,7 @@ export function describeFrame(frame: CheckFrameResult): FrameDescription {
   }
   switch (frame.outcome) {
     case 'pass':
-      return { outcome: 'pass', headline: `Started without errors.${observed}`, lines };
+      return { outcome: 'pass', headline: `Started without errors.${observed}${advisoryNote}`, lines };
     case 'error':
       return { outcome: 'error', headline: `Started with ${CATEGORY_LABEL[frame.error?.category ?? 'other']}.${observed}`, lines };
     default:
