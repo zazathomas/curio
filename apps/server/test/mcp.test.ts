@@ -5,6 +5,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 import { createHarness, jsonRequest, type Harness } from './helpers.js';
 import { hashToken } from '../src/services/crypto.js';
 import type { ApiToken } from '../src/db/types.js';
+import { encodeCursor } from '../src/db/repo.js';
 
 let harness: Harness | undefined;
 let messageId = 0;
@@ -23,7 +24,13 @@ async function signIn(h: Harness, email: string): Promise<{ cookie: string; user
   };
 }
 
-async function issueToken(h: Harness, userId: string, scopes: string[]): Promise<string> {
+async function issueToken(
+  h: Harness,
+  userId: string,
+  scopes: string[],
+  /** Artifact-scoped sub-token allowlist (AI-3); omit for an unrestricted token. */
+  artifactScope?: string[],
+): Promise<string> {
   const token = `curio_${Math.random().toString(16).slice(2, 10)}_${Math.random().toString(36).slice(2, 20)}`;
   const record: ApiToken = {
     id: crypto.randomUUID(),
@@ -33,7 +40,7 @@ async function issueToken(h: Harness, userId: string, scopes: string[]): Promise
     prefix: token.slice(6, 14),
     tokenHash: hashToken(token),
     scopes,
-    artifactScopeJson: null,
+    artifactScopeJson: artifactScope ? JSON.stringify(artifactScope) : null,
     oauthClientId: null,
     createdAt: Date.now(),
     lastUsedAt: null,
@@ -135,6 +142,70 @@ async function call(
     data: callResult(response.body),
     text: result?.content?.[0]?.text ?? '',
   };
+}
+
+/* --------------------------- resources/list pagination --------------------------- */
+
+interface ResourcePage {
+  resources: { uri: string; name: string; description: string; mimeType: string }[];
+  nextCursor?: string;
+}
+
+async function listResources(
+  h: Harness,
+  token: string,
+  sessionId: string,
+  cursor?: string,
+): Promise<{ body: RpcResponse['body']; page: ResourcePage | undefined }> {
+  const response = await rpc(h, token, 'resources/list', cursor === undefined ? {} : { cursor }, sessionId);
+  return { body: response.body, page: response.body.result as ResourcePage | undefined };
+}
+
+/** Follow `nextCursor` exactly like a generic MCP client: stop once it is omitted. */
+async function collectResourcePages(h: Harness, token: string, sessionId: string): Promise<ResourcePage[]> {
+  const pages: ResourcePage[] = [];
+  let cursor: string | undefined;
+  for (;;) {
+    const { page } = await listResources(h, token, sessionId, cursor);
+    expect(page, 'resources/list must answer with a result').toBeDefined();
+    pages.push(page!);
+    if (page!.nextCursor === undefined) return pages;
+    // A repeated cursor would make a client loop forever.
+    expect(pages.length, 'resources/list repeated a page cursor').toBeLessThan(10);
+    cursor = page!.nextCursor;
+  }
+}
+
+const pageUris = (pages: ResourcePage[]): string[] => pages.flatMap((page) => page.resources.map((resource) => resource.uri));
+
+/**
+ * Insert an owned artifact straight into the repository so the pagination fixtures can stay
+ * large without paying for a service publish per row. `createdAt` doubles as `updated_at`,
+ * the column the listing pages on.
+ */
+async function seedOwned(h: Harness, ownerId: string, slug: string, createdAt: number): Promise<void> {
+  await h.repo.insertArtifact({
+    id: crypto.randomUUID(),
+    slug,
+    ownerId,
+    type: 'text/markdown',
+    title: `Doc ${slug}`,
+    capabilities: [],
+    createdAt,
+  });
+}
+
+/**
+ * Seed `total` owned artifacts whose timestamps rise in groups of three, so neighbouring
+ * rows tie on `updated_at` and the keyset cursor has to fall through to its `id` tie-breaker.
+ */
+async function seedOwnedRange(h: Harness, ownerId: string, prefix: string, total: number): Promise<string[]> {
+  const base = Date.now();
+  const slugs = Array.from({ length: total }, (_, index) => `${prefix}-${index}`);
+  for (const [index, slug] of slugs.entries()) {
+    await seedOwned(h, ownerId, slug, base + Math.floor(index / 3));
+  }
+  return slugs;
 }
 
 describe('MCP server (AI-1..AI-8)', () => {
@@ -555,5 +626,121 @@ describe('MCP server (AI-1..AI-8)', () => {
 
     const versions = await call(harness, token, sessionId, 'curio_versions', { artifact: slug });
     expect((versions.data.versions as { session_id: string }[])[0]?.session_id).toBe(sessionId);
+  });
+
+  it('paginates resources/list with nextCursor and enumerates every owned artifact exactly once', async () => {
+    harness = await createHarness();
+    const owner = await signIn(harness, 'pages@example.com');
+    const stranger = await signIn(harness, 'pages-stranger@example.com');
+    const token = await issueToken(harness, owner.userId, ['curio:read']);
+    const sessionId = await openSession(harness, token);
+
+    const total = 123;
+    const slugs = await seedOwnedRange(harness, owner.userId, 'page', total);
+    await seedOwnedRange(harness, stranger.userId, 'foreign', 5);
+
+    const pages = await collectResourcePages(harness, token, sessionId);
+    expect(pages.map((page) => page.resources.length)).toEqual([50, 50, 23]);
+
+    // Newest rows first; rows that tie on `updated_at` are ordered by id, so the three
+    // newest artifacts (which share a timestamp) open the first page in a stable order.
+    const [firstPage, , lastPage] = pages;
+    expect(firstPage).toMatchObject({ nextCursor: expect.stringMatching(/^[A-Za-z0-9_-]+$/) });
+    expect(firstPage?.resources.slice(0, 3).map((resource) => resource.uri).sort()).toEqual(
+      slugs.slice(-3).map((slug) => `curio://${slug}`).sort(),
+    );
+    const first = firstPage?.resources[0];
+    expect(first).toEqual({
+      uri: first?.uri,
+      name: `Doc ${first?.uri.slice('curio://'.length)}`,
+      description: 'text/markdown · v1',
+      mimeType: 'text/markdown',
+    });
+    // The last page ends the listing by omitting nextCursor (MCP PaginatedResultSchema).
+    expect(lastPage).not.toHaveProperty('nextCursor');
+
+    // Zero duplicates and zero omissions; another user's artifacts are never discovered.
+    const uris = pageUris(pages);
+    expect(uris).toHaveLength(total);
+    expect(new Set(uris).size).toBe(total);
+    expect([...new Set(uris)].sort()).toEqual(slugs.map((slug) => `curio://${slug}`).sort());
+  });
+
+  it('rejects a malformed resources/list cursor instead of restarting at the first page', async () => {
+    harness = await createHarness();
+    const owner = await signIn(harness, 'bad-cursor@example.com');
+    const token = await issueToken(harness, owner.userId, ['curio:read']);
+    const sessionId = await openSession(harness, token);
+    await seedOwnedRange(harness, owner.userId, 'cursor', 3);
+
+    // Well-formed base64url that is not a keyset cursor (`{}`), plus values that fail the
+    // shared cursor schema: bad charset, empty, too long, and not a string at all.
+    const malformed = ['not a cursor!', '', 'A'.repeat(513), Buffer.from('{}').toString('base64url'), 123, null];
+    for (const cursor of malformed) {
+      const { body, page } = await listResources(harness, token, sessionId, cursor as string);
+      expect(page, `cursor ${JSON.stringify(cursor)} must not list resources`).toBeUndefined();
+      expect(body.error?.message).toContain('cursor');
+    }
+
+    // A structurally valid cursor that points past every owned row ends the listing with an
+    // empty page; only a malformed one is an error. The session stays usable afterwards.
+    const pastEnd = await listResources(
+      harness,
+      token,
+      sessionId,
+      encodeCursor(1, 'zzzzzzzz-zzzz-4zzz-8zzz-zzzzzzzzzzzz'),
+    );
+    expect(pastEnd.page).toEqual({ resources: [] });
+    const restarted = await listResources(harness, token, sessionId);
+    expect(restarted.page?.resources.map((resource) => resource.uri)).toHaveLength(3);
+  });
+
+  it('hides resources/list from a token without curio:read, cursor or not', async () => {
+    harness = await createHarness();
+    const owner = await signIn(harness, 'no-read@example.com');
+    await seedOwnedRange(harness, owner.userId, 'hidden', 60);
+    const readOnly = await issueToken(harness, owner.userId, ['curio:read']);
+    const writeOnly = await issueToken(harness, owner.userId, ['curio:write']);
+
+    const readerPage = await listResources(harness, readOnly, await openSession(harness, readOnly));
+    expect(readerPage.page?.resources).toHaveLength(50);
+    expect(readerPage.page?.nextCursor).toBeTruthy();
+
+    // Neither the first page nor a continuation page discloses anything.
+    const sessionId = await openSession(harness, writeOnly);
+    const first = await listResources(harness, writeOnly, sessionId);
+    expect(first.page).toEqual({ resources: [] });
+    const second = await listResources(harness, writeOnly, sessionId, readerPage.page!.nextCursor);
+    expect(second.body.result).toEqual({ resources: [] });
+  });
+
+  it('applies an artifactScope allowlist on every resources/list page', async () => {
+    harness = await createHarness();
+    const owner = await signIn(harness, 'scoped@example.com');
+    const total = 120;
+    const slugs = await seedOwnedRange(harness, owner.userId, 'scoped', total);
+    // Every other owned artifact, so the restricted pages cover the whole time range.
+    const allowed = slugs.filter((_, index) => index % 2 === 0);
+    const broad = await issueToken(harness, owner.userId, ['curio:read']);
+    const scoped = await issueToken(harness, owner.userId, ['curio:read'], allowed);
+
+    const broadPages = await collectResourcePages(harness, broad, await openSession(harness, broad));
+    expect(broadPages.map((page) => page.resources.length)).toEqual([50, 50, 20]);
+
+    const scopedPages = await collectResourcePages(harness, scoped, await openSession(harness, scoped));
+    expect(scopedPages.map((page) => page.resources.length)).toEqual([50, 10]);
+    expect(scopedPages[1]).not.toHaveProperty('nextCursor');
+    const scopedUris = pageUris(scopedPages);
+    expect(scopedUris).toHaveLength(allowed.length);
+    expect(new Set(scopedUris).size).toBe(allowed.length);
+    expect([...new Set(scopedUris)].sort()).toEqual(allowed.map((slug) => `curio://${slug}`).sort());
+
+    // A short allowlist fits one page and therefore ends without a cursor.
+    const narrow = await issueToken(harness, owner.userId, ['curio:read'], slugs.slice(7, 12));
+    const narrowPage = await listResources(harness, narrow, await openSession(harness, narrow));
+    expect(narrowPage.page).not.toHaveProperty('nextCursor');
+    expect(narrowPage.page?.resources.map((resource) => resource.uri).sort()).toEqual(
+      slugs.slice(7, 12).map((slug) => `curio://${slug}`).sort(),
+    );
   });
 });

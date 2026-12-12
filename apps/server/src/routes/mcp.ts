@@ -24,6 +24,7 @@ import {
   createArtifactSchema,
   emailSchema,
   inviteDeliverySchema,
+  listCursorSchema,
   MAX_GRANT_EXPIRY_HOURS,
   mcpSetGovernanceSchema,
   mcpUpdateArtifactSchema,
@@ -1823,11 +1824,24 @@ function buildServer(deps: McpDeps, actor: Actor): BuiltServer {
     return runTool();
   });
 
-  server.setRequestHandler(ListResourcesRequestSchema, async () => {
+  // Discovery lists only the caller's own artifacts, 50 per page behind an opaque keyset
+  // cursor (LC-4). `scope: "mine"` and the credential's artifact scope are applied by the
+  // service on every page, so a restricted token never sees an out-of-scope URI.
+  server.setRequestHandler(ListResourcesRequestSchema, async (request) => {
     if (!hasScope(actor.scopes, TOOL_SCOPES.curio_list)) return { resources: [] };
+    // A cursor that is not the `nextCursor` of a previous page is an error, never a silent
+    // restart at page 1: a client that followed such a cursor would loop over the first page.
+    // The low-level SDK does not validate incoming params, so the value is checked here.
+    const params = listCursorSchema.optional().safeParse(request.params?.cursor);
+    if (!params.success) {
+      throw new Error(
+        `Invalid cursor for resources/list: ${formatZodIssues(params.error.issues)} Omit "cursor" to start from the first page, or pass the "nextCursor" returned by the previous page.`,
+      );
+    }
+    const cursor = params.data;
     const list = await deps.artifacts.list(
       { ...actor, clientName: clientName() },
-      { scope: 'mine', limit: 50 },
+      { scope: 'mine', limit: 50, ...(cursor ? { cursor } : {}) },
     );
     return {
       resources: list.items.map((item) => ({
@@ -1836,6 +1850,8 @@ function buildServer(deps: McpDeps, actor: Actor): BuiltServer {
         description: `${item.type} · v${item.currentVersion}`,
         mimeType: item.type,
       })),
+      // Omitted on the last page (MCP PaginatedResultSchema): clients stop when it is absent.
+      ...(list.nextCursor ? { nextCursor: list.nextCursor } : {}),
     };
   });
 
