@@ -19,7 +19,7 @@ import {
   type Role,
 } from '@curio/shared';
 import type { Actor } from '../context.js';
-import type { Artifact, ArtifactVersion, Grant } from '../db/types.js';
+import type { Artifact, ArtifactVersion, Grant, Group, PendingAction } from '../db/types.js';
 import type { Repo } from '../db/repo.js';
 import { emailDomainAllowed, emailRequiresSso, type PolicyService, type PolicyValues } from './policy.js';
 import { ServiceError, accessDenied, invalidRequest, notFound } from './errors.js';
@@ -29,10 +29,26 @@ import type { Logger } from '../logger.js';
 import { recordAudit } from './audit.js';
 import { uuid } from './crypto.js';
 import type { AuthService } from './auth.js';
-import type { PendingGate } from './confirmations.js';
+import type { PendingDecision, PendingGate, PendingRequest } from './confirmations.js';
 import type { CurioIdentityPlugin } from '../auth/plugins/types.js';
 import { inviteDeliveryCeiling, type AppConfig, type InviteDelivery } from '../config.js';
 import { issueRenderToken } from './render.js';
+import { IdempotencyService, type IdempotencyRequest } from './idempotency.js';
+import {
+  appliedInviteReference,
+  confirmationDeniedError,
+  confirmationExpiredError,
+  inviteRetryInput,
+  parseInviteRetryReference,
+  parsePublicRetryReference,
+  parseRevokeRetryReference,
+  pendingInviteReference,
+  pendingShareOutcomes,
+  revokeRetryInput,
+  SHARE_INVITE_OPERATION,
+  SHARE_PUBLIC_OPERATION,
+  SHARE_REVOKE_OPERATION,
+} from './shareRetries.js';
 
 export interface Access {
   artifact: Artifact;
@@ -423,8 +439,103 @@ export function inviteKey(email: string): string {
   return `${normalized.slice(0, plus)}${normalized.slice(at)}`;
 }
 
+/** API-shaped result of a revoke call (results only; nothing is queued). */
+export interface RevokeOutcome {
+  email: string;
+  status: 'revoked' | 'cancelled_pending' | 'not_found';
+  principal_kind?: 'email' | 'group';
+}
+
+export interface RevokeResult {
+  results: RevokeOutcome[];
+}
+
+/** Result of an invite (or a gated invite that is waiting for a human). */
+export interface InviteResult {
+  results: ShareOutcome[];
+  pending?: { id: string; confirmation_url: string; code: string; expires_at: number };
+}
+
+/** Result of a public-link toggle (or the queued HL-2 confirmation the agent got instead). */
+export type PublicToggleResult =
+  | { public: boolean }
+  | {
+      pending_confirmation: true;
+      confirmation_id: string;
+      confirmation_url: string;
+      code: string;
+      expires_at: number;
+    };
+
+/** Everything one invite write transaction needs; computed once before any write. */
+interface InvitePlan {
+  actor: Actor;
+  artifact: Artifact;
+  role: Role;
+  /** Invitable addresses (normalized request spelling). */
+  emails: string[];
+  groups: Group[];
+  now: number;
+  jit: boolean;
+  expiresAt: number;
+  /** Results assembled so far; blocked entries first, then invited/updated ones. */
+  results: ShareOutcome[];
+  existing: Grant[];
+  /** Chosen delivery per requested address, so mail is never decided inside a transaction. */
+  deliveries: Map<string, InviteDelivery>;
+}
+
+interface InviteRoleChange {
+  principalKind: 'email' | 'group';
+  principal: string;
+  role: Role;
+}
+
+/** One revoke/denial outcome whose live-stream close and audit row run after commit. */
+interface RevokeSideEffect {
+  action: 'share.revoked' | 'share.pending_cancelled';
+  groupName?: string;
+  targetEmail?: string;
+  userIds: string[];
+}
+
+/** The response an agent gets when its public-link enablement was queued (HL-2). */
+function pendingPublicResult(decision: PendingDecision): PublicToggleResult {
+  return {
+    pending_confirmation: true,
+    confirmation_id: decision.id,
+    confirmation_url: decision.confirmation_url,
+    code: decision.code,
+    expires_at: decision.expires_at,
+  };
+}
+
+function pendingPublicReference(decision: PendingDecision, role: Role | null): Record<string, unknown> {
+  return {
+    kind: 'pending',
+    role,
+    action_id: decision.id,
+    code: decision.code,
+    confirmation_url: decision.confirmation_url,
+    expires_at: decision.expires_at,
+  };
+}
+
+/** The load-bearing side effects that may only run after the write transaction committed. */
+interface AppliedInvite {
+  role: Role;
+  results: ShareOutcome[];
+  invitedEmails: string[];
+  mail: { email: string; delivery: InviteDelivery }[];
+  roleChanges: InviteRoleChange[];
+}
+
 export class SharingService {
-  constructor(private readonly deps: SharingServiceDeps) {}
+  private readonly idempotency: IdempotencyService;
+
+  constructor(private readonly deps: SharingServiceDeps) {
+    this.idempotency = new IdempotencyService(deps.repo);
+  }
 
   setGate(gate: PendingGate): void {
     this.deps.gate = gate;
@@ -470,7 +581,7 @@ export class SharingService {
         expires_at: grant.expiresAt,
       };
     });
-    const pendingActions = await this.listOpenPendingShares(access.artifact.id, Date.now());
+    const pendingActions = await this.listOpenPendingShares(this.deps.repo, access.artifact.id, Date.now());
     const pendingInvites: PendingInviteView[] = pendingActions.map((row) => ({
       id: row.id,
       emails: row.emails,
@@ -645,7 +756,8 @@ export class SharingService {
       delivery?: InviteDelivery | undefined;
     },
     options: ShareOptions = {},
-  ): Promise<{ results: ShareOutcome[]; pending?: { id: string; confirmation_url: string; code: string; expires_at: number } }> {
+    idempotencyKey?: string,
+  ): Promise<InviteResult> {
     const policy = await this.deps.policy.get();
     const access = await resolveAccess(this.deps.repo, actor, slug, { policy });
     assertCan(access, 'invite', policy);
@@ -693,6 +805,26 @@ export class SharingService {
     if (input.role === 'co_owner' && !hasRole(access.role, 'owner')) {
       throw accessDenied();
     }
+    // A retry must replay before wall-clock validation (an absolute `expires_at` that has
+    // since passed) would reject it, but only after current access/role checks so revoked
+    // access still fails closed.
+    const retry: IdempotencyRequest = {
+      principalId: actor.userId ?? '',
+      operation: SHARE_INVITE_OPERATION,
+      key: idempotencyKey,
+      target: slug,
+      input: inviteRetryInput({
+        emails: normalized,
+        groups: groupNames,
+        role: input.role,
+        expires_in_hours: input.expires_in_hours,
+        expires_at: input.expires_at,
+        delivery: input.delivery,
+      }),
+    };
+    const replay = (reference: Record<string, unknown>) => this.replayInvite(actor, slug, reference);
+    const replayed = await this.idempotency.replay<InviteResult>(retry, replay);
+    if (replayed !== null) return replayed;
     // Validate JIT / computed expiry before HL-2 gating so invalid timestamps never queue pending actions.
     const now = Date.now();
     const jit = input.expires_in_hours !== undefined || input.expires_at !== undefined;
@@ -743,23 +875,42 @@ export class SharingService {
       }
       shareableGroups.push(group);
     }
+    const deliveries = new Map<string, InviteDelivery>();
+    for (const result of results) {
+      if (result.status !== 'invited' || !result.delivery) continue;
+      deliveries.set(result.email, result.delivery);
+      // M23: a JIT window replaces the default invite window on both pending and active
+      // grants, so `expires_at` survives the pending -> active transition unchanged.
+      result.expires_at = expiresAt;
+    }
     // Group-only shares skip the email path entirely (no magic links, no SMTP).
     if (invitable.length === 0 && shareableGroups.length === 0) {
-      await recordAudit(this.deps.repo, {
-        ts: Date.now(),
-        actorType: actor.via === 'agent' ? 'agent' : 'human',
-        actorId: actor.userId,
-        action: 'share.blocked',
-        artifactId: artifact.id,
-        ip: actor.ip,
-        details: {
-          reason: results.every((result) => result.reason === 'assets_not_scanned')
-            ? 'assets_not_scanned'
-            : 'email_domain_not_allowed',
-          count: results.length,
-        },
-      });
-      return { results };
+      const blockedResults = results;
+      const outcome = await this.idempotency.commit<InviteResult>(
+        retry,
+        async () => ({
+          result: { results: blockedResults },
+          reference: appliedInviteReference(input.role, blockedResults),
+        }),
+        replay,
+      );
+      if (!outcome.replayed) {
+        await recordAudit(this.deps.repo, {
+          ts: Date.now(),
+          actorType: actor.via === 'agent' ? 'agent' : 'human',
+          actorId: actor.userId,
+          action: 'share.blocked',
+          artifactId: artifact.id,
+          ip: actor.ip,
+          details: {
+            reason: blockedResults.every((result) => result.reason === 'assets_not_scanned')
+              ? 'assets_not_scanned'
+              : 'email_domain_not_allowed',
+            count: blockedResults.length,
+          },
+        });
+      }
+      return outcome.result;
     }
 
     // Grant-count cap (MAX_GRANTS_PER_ARTIFACT).
@@ -775,39 +926,23 @@ export class SharingService {
     }
 
     const targets = [...invitable, ...shareableGroups.map((group) => `group:${group.name}`)];
+    const plan: InvitePlan = {
+      actor,
+      artifact,
+      role: input.role,
+      emails: invitable,
+      groups: shareableGroups,
+      now,
+      jit,
+      expiresAt,
+      results,
+      existing,
+      deliveries,
+    };
     // HL-2: policy-gated agent shares never execute immediately.
     if (actor.via === 'agent' && this.deps.gate && !options.skipGate) {
-      // Deduplicate against already-pending share confirmations for the same normalized email(s) & role.
-      if (invitable.length > 0 && shareableGroups.length === 0 && actor.userId) {
-        const openPending = (await this.deps.repo.listPendingActionsForUser(actor.userId)).filter(
-          (pa) => pa.artifactId === artifact.id && pa.kind === 'share' && pa.resolvedAt === null && pa.expiresAt > now,
-        );
-        const existingMatch = openPending.find((pa) => {
-          const p = pa.payload as { emails?: unknown; groups?: unknown; role?: unknown };
-          const pEmails = Array.isArray(p.emails)
-            ? p.emails.filter((e): e is string => typeof e === 'string').map((e) => inviteKey(e))
-            : [];
-          const pGroups = Array.isArray(p.groups) ? p.groups : [];
-          return (
-            pGroups.length === 0 &&
-            p.role === input.role &&
-            pEmails.length === invitable.length &&
-            invitable.every((email) => pEmails.includes(inviteKey(email)))
-          );
-        });
-        if (existingMatch) {
-          return {
-            results: results.map((r) => (r.status === 'invited' ? { ...r, status: 'pending_confirmation' as const } : r)),
-            pending: {
-              id: existingMatch.id,
-              confirmation_url: `${this.deps.baseUrl}/confirm/${existingMatch.id}`,
-              code: existingMatch.code,
-              expires_at: existingMatch.expiresAt,
-            },
-          };
-        }
-      }
-      const decision = await this.deps.gate({
+      const gate = this.deps.gate;
+      const pendingRequest: PendingRequest = {
         actor,
         kind: 'share',
         artifact,
@@ -821,29 +956,123 @@ export class SharingService {
           delivery: input.delivery ?? null,
           blocked: results.filter((r) => r.status === 'blocked'),
         },
-      });
-      if (decision) {
-        return {
-          results: results.map((result) =>
-            result.status === 'invited'
-              ? {
-                  email: result.email,
-                  status: 'pending_confirmation',
-                  confirmation_url: decision.confirmation_url,
-                  code: decision.code,
-                }
-              : result,
-          ),
-          pending: decision,
-        };
+      };
+
+      // Re-use one open share confirmation for the same normalized email(s) and role, so an
+      // agent that retries with a fresh key cannot flood the owner with identical prompts.
+      if (invitable.length > 0 && shareableGroups.length === 0 && actor.userId) {
+        const existingMatch = await this.findOpenSharePending(actor.userId, artifact.id, input.role, invitable, now);
+        if (existingMatch) {
+          const decision: PendingDecision = {
+            id: existingMatch.id,
+            confirmation_url: `${this.deps.baseUrl}/confirm/${existingMatch.id}`,
+            code: existingMatch.code,
+            expires_at: existingMatch.expiresAt,
+          };
+          const outcome = await this.idempotency.commit<InviteResult>(
+            retry,
+            async () => ({
+              result: { results: pendingShareOutcomes(results, decision), pending: decision },
+              reference: pendingInviteReference(decision, input.role, results),
+            }),
+            replay,
+          );
+          return outcome.result;
+        }
+      }
+
+      if (idempotencyKey && gate.preflight && gate.stage && gate.resume) {
+        // Idempotent gated path: the pending row commits atomically with the retry claim, and
+        // the prompt/mail/elicitation only run once that transaction is out of the way.
+        if (await gate.preflight(pendingRequest)) {
+          let staged: PendingDecision | null = null;
+          let applied: AppliedInvite | null = null;
+          const outcome = await this.idempotency.commit<InviteResult>(
+            retry,
+            async (tx) => {
+              const decision = await gate.stage!(pendingRequest, tx);
+              if (decision) {
+                staged = decision;
+                return {
+                  result: { results: pendingShareOutcomes(results, decision), pending: decision },
+                  reference: pendingInviteReference(decision, input.role, results),
+                };
+              }
+              applied = await this.applyInviteWrites(tx, plan);
+              return {
+                result: { results: applied.results },
+                reference: appliedInviteReference(input.role, applied.results),
+              };
+            },
+            replay,
+          );
+          if (outcome.replayed) return outcome.result;
+          if (staged) {
+            // A timeout / unsupported host / non-allowlisted client returns the decision for
+            // the web or email path. An inline approval returns null: the human replaced the
+            // gate, so the grants are written now (never inside the elicitation wait).
+            const fallback = await gate.resume(pendingRequest, staged);
+            if (fallback) return outcome.result;
+            applied = await this.deps.repo.transaction((tx) => this.applyInviteWrites(tx, plan));
+            // The claim is already durable; refresh it so later retries report the applied
+            // outcome instead of the intermediate pending handle.
+            await this.deps.repo.setIdempotencyRecordReference(
+              actor.userId as string,
+              SHARE_INVITE_OPERATION,
+              (idempotencyKey as string).trim(),
+              JSON.stringify(appliedInviteReference(input.role, applied.results)),
+            );
+          }
+          if (!applied) {
+            throw new ServiceError(
+              500,
+              'idempotency_corrupt',
+              'The share could not be applied after confirmation. Retry with a new idempotency key.',
+            );
+          }
+          await this.afterInvite(actor, access, artifact, plan, applied);
+          return { results: applied.results };
+        }
+        // Current policy no longer requires confirmation: continue to the immediate write.
+      } else {
+        const decision = await gate(pendingRequest);
+        if (decision) {
+          const outcome = await this.idempotency.commit<InviteResult>(
+            retry,
+            async () => ({
+              result: { results: pendingShareOutcomes(results, decision), pending: decision },
+              reference: pendingInviteReference(decision, input.role, results),
+            }),
+            replay,
+          );
+          return outcome.result;
+        }
       }
     }
 
-    // M23: a JIT window replaces the default invite window on both pending and active
-    // grants, so `expires_at` survives the pending -> active transition unchanged.
-    for (const result of results) {
-      if (result.status === 'invited' || result.status === 'updated') result.expires_at = expiresAt;
-    }
+    let applied: AppliedInvite | undefined;
+    const outcome = await this.idempotency.commit<InviteResult>(
+      retry,
+      async (tx) => {
+        applied = await this.applyInviteWrites(tx, plan);
+        return {
+          result: { results: applied.results },
+          reference: appliedInviteReference(input.role, applied.results),
+        };
+      },
+      replay,
+    );
+    if (!outcome.replayed && applied) await this.afterInvite(actor, access, artifact, plan, applied);
+    return outcome.result;
+  }
+
+  /**
+   * Write every grant for one invite (and nothing else) through the caller's transaction.
+   * Mail, magic links, broker pushes and audit rows are deliberately deferred until after
+   * commit, so a rollback never leaves a delivered link or a false sharing notice behind.
+   */
+  private async applyInviteWrites(tx: Repo, plan: InvitePlan): Promise<AppliedInvite> {
+    const { actor, artifact, role, emails: invitable, groups: shareableGroups, now, jit, expiresAt, results, existing } = plan;
     // Grants are matched by canonical key so a `+tag` variant re-uses the row already on
     // record for that mailbox instead of adding a second grant. Legacy duplicates resolve to
     // the live row.
@@ -854,7 +1083,9 @@ export class SharingService {
       const prior = grantByKey.get(key);
       if (!prior || (prior.status !== 'active' && grant.status === 'active')) grantByKey.set(key, grant);
     }
-    const invited: string[] = [];
+    const invitedEmails: string[] = [];
+    const mail: { email: string; delivery: InviteDelivery }[] = [];
+    const roleChanges: InviteRoleChange[] = [];
     for (const requested of invitable) {
       const current =
         existing.find((grant) => grant.principalKind === 'email' && grant.principal === requested) ??
@@ -863,15 +1094,15 @@ export class SharingService {
       // the grant row exactly for redemption to activate it.
       const email = current?.principal ?? requested;
       const isActive = current?.status === 'active';
-      invited.push(email);
+      invitedEmails.push(email);
       const effectiveExpiresAt = isActive && !jit ? current.expiresAt : expiresAt;
-      await this.deps.repo.upsertGrant({
+      await tx.upsertGrant({
         id: current?.id ?? uuid(),
         artifactId: artifact.id,
         folderId: null,
         principalKind: 'email',
         principal: email,
-        role: input.role,
+        role,
         status: isActive ? 'active' : 'pending',
         invitedBy: actor.userId,
         invitedAt: now,
@@ -879,10 +1110,10 @@ export class SharingService {
         expiresAt: effectiveExpiresAt,
       });
 
-      if (current && current.role !== input.role) {
-        // Downgrades take effect on live rooms within a second (AC-6, ED-2).
-        const grantee = await this.deps.repo.findUserByAnyEmail(email);
-        if (grantee) this.deps.broker.accessChanged(grantee.id, artifact.id, input.role);
+      if (current && current.role !== role) {
+        // Downgrades take effect on live rooms within a second (AC-6, ED-2) — pushed after
+        // commit so the transaction never waits on stream work.
+        roleChanges.push({ principalKind: 'email', principal: email, role });
       }
       const matched = results.find((result) => result.email === requested);
       if (matched) {
@@ -891,18 +1122,67 @@ export class SharingService {
         matched.expires_at = effectiveExpiresAt;
       }
       if (isActive) continue;
+      // AUTH-7: mail (and a single-use magic link) is issued by `afterInvite`, never inside
+      // this transaction: delivery must not be held open by the write, and a retry must not
+      // repeat it.
+      mail.push({ email, delivery: plan.deliveries.get(requested) ?? 'sso' });
+    }
 
+    // AC-7: group grants act on every member immediately (resolution is per request).
+    for (const group of shareableGroups) {
+      const current = await tx.findGrant(artifact.id, group.id, 'group');
+      await tx.upsertGrant({
+        id: current?.id ?? uuid(),
+        artifactId: artifact.id,
+        folderId: null,
+        principalKind: 'group',
+        principal: group.id,
+        role,
+        status: 'active',
+        invitedBy: actor.userId,
+        invitedAt: now,
+        acceptedAt: now,
+        expiresAt: jit ? expiresAt : null,
+      });
+      results.push({
+        email: group.name,
+        principal_kind: 'group',
+        status: current ? 'updated' : 'invited',
+        expires_at: jit ? expiresAt : null,
+      });
+      if (current && current.role !== role) {
+        roleChanges.push({ principalKind: 'group', principal: group.id, role });
+      }
+    }
+
+    return { role, results, invitedEmails, mail, roleChanges };
+  }
+
+  /**
+   * Deliver everything the write transaction could not: magic links, invite mail (or the
+   * zero-SMTP plugin notice), live-stream role pushes, the owner alert and the audit row.
+   * Only the request that actually committed runs this, so retries repeat none of it.
+   */
+  private async afterInvite(
+    actor: Actor,
+    access: Access,
+    artifact: Artifact,
+    plan: InvitePlan,
+    applied: AppliedInvite,
+  ): Promise<void> {
+    const { role, expiresAt } = plan;
+    const slug = artifact.slug;
+    const artifactUrl = `${this.deps.baseUrl}/a/${artifact.slug}`;
+    for (const { email, delivery } of applied.mail) {
       // AUTH-7: `sso` recipients get the artifact URL only; the grant activates on their
       // first OIDC / plugin sign-in. `magic_link` recipients get a single-use sign-in token.
-      const delivery = matched?.delivery ?? this.resolveDelivery(actor, email, input.delivery, ceiling, policy);
-      const artifactUrl = `${this.deps.baseUrl}/a/${artifact.slug}`;
       const link =
         delivery === 'magic_link'
           ? await this.deps.auth.issueMagicLink({
               email,
               purpose: 'invite',
               artifactId: artifact.id,
-              role: input.role,
+              role,
               createdBy: actor.userId,
               ip: actor.ip,
               userAgent: actor.userAgent,
@@ -914,7 +1194,7 @@ export class SharingService {
         inviterEmail: actor.email ?? 'A teammate',
         title: artifact.title,
         type: artifact.type,
-        role: input.role,
+        role,
         expiresAt,
         artifactUrl: openUrl,
         reportUrl: `${this.deps.baseUrl}/.well-known/security.txt`,
@@ -937,7 +1217,7 @@ export class SharingService {
             kind: 'invite',
             toEmail: email,
             subject: `${actor.email ?? 'A teammate'} shared "${artifact.title}" with you`,
-            summary: `You were invited as ${input.role} to "${artifact.title}".`,
+            summary: `You were invited as ${role} to "${artifact.title}".`,
             url: openUrl,
           });
         } catch (error) {
@@ -946,33 +1226,16 @@ export class SharingService {
       }
     }
 
-    // AC-7: group grants act on every member immediately (resolution is per request).
-    for (const group of shareableGroups) {
-      const current = await this.deps.repo.findGrant(artifact.id, group.id, 'group');
-      await this.deps.repo.upsertGrant({
-        id: current?.id ?? uuid(),
-        artifactId: artifact.id,
-        folderId: null,
-        principalKind: 'group',
-        principal: group.id,
-        role: input.role,
-        status: 'active',
-        invitedBy: actor.userId,
-        invitedAt: now,
-        acceptedAt: now,
-        expiresAt: jit ? expiresAt : null,
-      });
-      results.push({
-        email: group.name,
-        principal_kind: 'group',
-        status: current ? 'updated' : 'invited',
-        expires_at: jit ? expiresAt : null,
-      });
-      if (current && current.role !== input.role) {
-        for (const member of await this.deps.repo.listGroupMembers(group.id)) {
-          this.deps.broker.accessChanged(member.userId, artifact.id, input.role);
+    // Downgrades take effect on live rooms within a second (AC-6, ED-2).
+    for (const change of applied.roleChanges) {
+      if (change.principalKind === 'group') {
+        for (const member of await this.deps.repo.listGroupMembers(change.principal)) {
+          this.deps.broker.accessChanged(member.userId, artifact.id, change.role);
         }
+        continue;
       }
+      const grantee = await this.deps.repo.findUserByAnyEmail(change.principal);
+      if (grantee) this.deps.broker.accessChanged(grantee.id, artifact.id, change.role);
     }
 
     // Owner notification when an editor changes grants (AC-2).
@@ -986,8 +1249,8 @@ export class SharingService {
               to: owner.email,
               actorEmail: actor.email ?? 'an editor',
               title: artifact.title,
-              changes: invited.map((email) => `${email} → ${input.role}`),
-              artifactUrl: `${this.deps.baseUrl}/a/${artifact.slug}`,
+              changes: applied.invitedEmails.map((email) => `${email} → ${role}`),
+              artifactUrl,
             }),
           );
         } catch (error) {
@@ -997,7 +1260,7 @@ export class SharingService {
     }
 
     await recordAudit(this.deps.repo, {
-      ts: now,
+      ts: plan.now,
       actorType: actor.via === 'agent' ? 'agent' : 'human',
       actorId: actor.userId,
       action: 'share.invited',
@@ -1007,20 +1270,177 @@ export class SharingService {
       sessionId: actor.sessionId,
       details: {
         slug,
-        role: input.role,
-        count: invitable.length + shareableGroups.length,
-        groups: shareableGroups.map((group) => group.name),
+        role,
+        count: plan.emails.length + plan.groups.length,
+        groups: plan.groups.map((group) => group.name),
         expires_at: expiresAt,
-        jit,
+        jit: plan.jit,
         client: actor.clientName,
       },
     });
+  }
 
-    return { results };
+  /** Open share confirmation matching this normalized email set and role, if any. */
+  private async findOpenSharePending(
+    userId: string,
+    artifactId: string,
+    role: Role,
+    emails: string[],
+    now: number,
+  ): Promise<PendingAction | undefined> {
+    const openPending = (await this.deps.repo.listPendingActionsForUser(userId)).filter(
+      (pa) => pa.artifactId === artifactId && pa.kind === 'share' && pa.resolvedAt === null && pa.expiresAt > now,
+    );
+    return openPending.find((pa) => {
+      const payload = pa.payload as { emails?: unknown; groups?: unknown; role?: unknown };
+      const pendingEmails = Array.isArray(payload.emails)
+        ? payload.emails.filter((entry): entry is string => typeof entry === 'string').map((entry) => inviteKey(entry))
+        : [];
+      const pendingGroups = Array.isArray(payload.groups) ? payload.groups : [];
+      return (
+        pendingGroups.length === 0 &&
+        payload.role === role &&
+        pendingEmails.length === emails.length &&
+        emails.every((email) => pendingEmails.includes(inviteKey(email)))
+      );
+    });
+  }
+
+  /**
+   * Reauthorize and rebuild an invite response from its retry reference. Current access and
+   * role are re-checked first (a revoked grant fails closed), then the recorded delivery is
+   * re-validated against current policy, and a queued action is resolved from its own row so
+   * a human denial or expiry can never be replayed as success.
+   */
+  private async replayInvite(actor: Actor, slug: string, reference: Record<string, unknown>): Promise<InviteResult> {
+    const parsed = parseInviteRetryReference(reference);
+    const policy = await this.deps.policy.get();
+    const access = await resolveAccess(this.deps.repo, actor, slug, { policy });
+    assertCan(access, 'invite', policy);
+    if (parsed.role === 'co_owner' && !hasRole(access.role, 'owner')) throw accessDenied();
+
+    if (parsed.kind === 'applied') {
+      this.assertInviteDeliveryReplay(parsed.results, policy);
+      return { results: parsed.results };
+    }
+
+    const action = await this.deps.repo.findPendingActionById(parsed.action_id);
+    if (!action) {
+      throw new ServiceError(
+        500,
+        'idempotency_corrupt',
+        'The stored idempotency result could not be replayed. Retry with a new idempotency key.',
+      );
+    }
+    // A human decision is final: retries may not execute a denied or expired request again.
+    if (action.resolution === 'denied') throw confirmationDeniedError(action.id, action.kind);
+    if (action.resolution === 'expired' || action.expiresAt <= Date.now()) throw confirmationExpiredError();
+    this.assertInviteDeliveryReplay(parsed.results, policy);
+    if (action.resolution === 'approved') return { results: parsed.results };
+
+    const decision: PendingDecision = {
+      id: parsed.action_id,
+      confirmation_url: parsed.confirmation_url,
+      code: parsed.code,
+      expires_at: parsed.expires_at,
+    };
+    return { results: pendingShareOutcomes(parsed.results, decision), pending: decision };
+  }
+
+  /**
+   * A recorded invite must still satisfy current delivery policy: a delivery the deployment
+   * no longer offers, or a magic link aimed at a domain that has since become SSO-only, is
+   * refused instead of being replayed as if it had been delivered.
+   */
+  private assertInviteDeliveryReplay(results: ShareOutcome[], policy: PolicyValues): void {
+    const ceiling = this.deliveryCeiling();
+    for (const result of results) {
+      if (result.status !== 'invited' && result.status !== 'updated') continue;
+      if (result.principal_kind === 'group') continue;
+      const delivery = result.delivery;
+      if (!delivery) continue;
+      if (!ceiling.includes(delivery)) {
+        throw new ServiceError(
+          400,
+          'invite_delivery_unavailable',
+          `Invite delivery "${delivery}" is not available under AUTH_MODE=${this.deps.config?.AUTH_MODE ?? 'unknown'}. Available: ${ceiling.join(', ')}.`,
+          { delivery, available: ceiling },
+        );
+      }
+      if (delivery === 'magic_link' && emailRequiresSso(result.email, policy.POLICY_SSO_DOMAINS)) {
+        throw new ServiceError(
+          400,
+          'sso_required',
+          `${result.email} belongs to an SSO-only domain (POLICY_SSO_DOMAINS); it cannot receive a magic link.`,
+          { email: result.email, delivery: 'sso' },
+        );
+      }
+    }
+  }
+
+  /** Reauthorize a revoke replay: the caller must still be able to change this artifact's grants. */
+  private async replayRevoke(actor: Actor, slug: string, reference: Record<string, unknown>): Promise<RevokeResult> {
+    const parsed = parseRevokeRetryReference(reference);
+    const policy = await this.deps.policy.get();
+    const access = await resolveAccess(this.deps.repo, actor, slug, { policy });
+    assertCan(access, 'invite', policy);
+    return { results: parsed.results };
+  }
+
+  /**
+   * Reauthorize a public-link replay. Enabling is re-validated against current policy and
+   * asset scanning; a queued action is resolved from its row so a denial/expiry is final.
+   */
+  private async replayPublic(actor: Actor, slug: string, reference: Record<string, unknown>): Promise<PublicToggleResult> {
+    const parsed = parsePublicRetryReference(reference);
+    const policy = await this.deps.policy.get();
+    const access = await resolveAccess(this.deps.repo, actor, slug, { policy });
+    assertCan(access, 'public_link', policy);
+
+    if (parsed.kind === 'applied') {
+      if (parsed.public) await this.assertPublicLinkEnableAllowed(access.artifact, policy);
+      return { public: parsed.public };
+    }
+
+    const action = await this.deps.repo.findPendingActionById(parsed.action_id);
+    if (!action) {
+      throw new ServiceError(
+        500,
+        'idempotency_corrupt',
+        'The stored idempotency result could not be replayed. Retry with a new idempotency key.',
+      );
+    }
+    if (action.resolution === 'denied') throw confirmationDeniedError(action.id, action.kind);
+    if (action.resolution === 'expired' || action.expiresAt <= Date.now()) throw confirmationExpiredError();
+    await this.assertPublicLinkEnableAllowed(access.artifact, policy);
+    if (action.resolution === 'approved') return { public: true };
+
+    return {
+      pending_confirmation: true,
+      confirmation_id: parsed.action_id,
+      confirmation_url: parsed.confirmation_url,
+      code: parsed.code,
+      expires_at: parsed.expires_at,
+    };
+  }
+
+  /** Operator policy and asset scanning must both allow a public link (AC-4, CM-7). */
+  private async assertPublicLinkEnableAllowed(artifact: Artifact, policy: PolicyValues): Promise<void> {
+    if (!policy.POLICY_PUBLIC_LINKS) {
+      throw invalidRequest('Public links are disabled by operator policy (POLICY_PUBLIC_LINKS=false).');
+    }
+    if ((await this.deps.repo.countNonCleanAssets(artifact.id)) > 0) {
+      throw new ServiceError(
+        409,
+        'assets_not_scanned',
+        'This artifact has assets that are not scanned clean yet, so a public link cannot be enabled. Retry once scanning finishes.',
+      );
+    }
   }
 
   /** Load unresolved, unexpired share `pending_actions` for one artifact. */
   private async listOpenPendingShares(
+    handle: Repo,
     artifactId: string,
     now: number,
   ): Promise<
@@ -1034,7 +1454,7 @@ export class SharingService {
       role: string;
     }[]
   > {
-    const rows = await this.deps.repo.query.all<Record<string, unknown>>(
+    const rows = await handle.query.all<Record<string, unknown>>(
       sql`SELECT id, payload_json, code, expires_at FROM pending_actions
           WHERE artifact_id = ${artifactId}
             AND kind = 'share'
@@ -1074,13 +1494,14 @@ export class SharingService {
 
   /** Remove one email/group from open share `pending_actions`, resolving as denied if emptied. */
   private async cancelPendingInvitePrincipal(
+    handle: Repo,
     actor: Actor,
     artifact: Artifact,
     kind: 'email' | 'group',
     principal: string,
     now: number,
   ): Promise<boolean> {
-    const openShares = await this.listOpenPendingShares(artifact.id, now);
+    const openShares = await this.listOpenPendingShares(handle, artifact.id, now);
     let cancelled = false;
     for (const entry of openShares) {
       const hasMatch =
@@ -1092,7 +1513,7 @@ export class SharingService {
       const nextEmails = kind === 'email' ? entry.emails.filter((e) => e !== principal) : entry.emails;
       const nextGroups = kind === 'group' ? entry.groups.filter((g) => g !== principal) : entry.groups;
       if (nextEmails.length === 0 && nextGroups.length === 0) {
-        await this.deps.repo.resolvePendingAction(
+        await handle.resolvePendingAction(
           entry.id,
           'denied',
           actor.userId ?? artifact.ownerId,
@@ -1106,7 +1527,7 @@ export class SharingService {
           groups: nextGroups,
           summary: `Share "${artifact.title}" with ${targets.join(', ')} as ${entry.role}`,
         };
-        await this.deps.repo.query.run(
+        await handle.query.run(
           sql`UPDATE pending_actions SET payload_json = ${JSON.stringify(nextPayload)} WHERE id = ${entry.id} AND resolved_at IS NULL`,
         );
       }
@@ -1120,37 +1541,68 @@ export class SharingService {
     slug: string,
     emails: string[],
     groups: string[] = [],
-  ): Promise<{ results: { email: string; status: string; principal_kind?: 'email' | 'group' }[] }> {
+    idempotencyKey?: string,
+  ): Promise<RevokeResult> {
     const policy = await this.deps.policy.get();
     const access = await resolveAccess(this.deps.repo, actor, slug, { policy });
     assertCan(access, 'invite', policy);
     const artifact = access.artifact;
+    const normalizedEmails = emails.map((raw) => raw.trim().toLowerCase());
+    const normalizedGroups = groups.map((name) => name.trim());
+    const retry: IdempotencyRequest = {
+      principalId: actor.userId ?? '',
+      operation: SHARE_REVOKE_OPERATION,
+      key: idempotencyKey,
+      target: slug,
+      input: revokeRetryInput(normalizedEmails, normalizedGroups),
+    };
+    const replay = (reference: Record<string, unknown>) => this.replayRevoke(actor, slug, reference);
+    // Revocation is replayed only for a caller who can still manage this artifact's grants.
+    const replayed = await this.idempotency.replay<RevokeResult>(retry, replay);
+    if (replayed !== null) return replayed;
+
     const now = Date.now();
-    const results: { email: string; status: string; principal_kind?: 'email' | 'group' }[] = [];
-    for (const rawName of groups) {
-      const groupName = rawName.trim();
-      const group = await this.deps.repo.findGroupByName(groupName);
+    let sideEffects: RevokeSideEffect[] = [];
+    const outcome = await this.idempotency.commit<RevokeResult>(
+      retry,
+      async (tx) => {
+        const applied = await this.applyRevoke(tx, actor, artifact, normalizedEmails, normalizedGroups, now);
+        sideEffects = applied.sideEffects;
+        return {
+          result: { results: applied.results },
+          reference: { kind: 'applied', role: access.role, results: applied.results },
+        };
+      },
+      replay,
+    );
+    if (!outcome.replayed) await this.afterRevoke(actor, artifact, slug, sideEffects, now);
+    return outcome.result;
+  }
+
+  /** Mark grants revoked (or cancel their open confirmations) through the caller's transaction. */
+  private async applyRevoke(
+    tx: Repo,
+    actor: Actor,
+    artifact: Artifact,
+    emails: string[],
+    groups: string[],
+    now: number,
+  ): Promise<{ results: RevokeOutcome[]; sideEffects: RevokeSideEffect[] }> {
+    const results: RevokeOutcome[] = [];
+    const sideEffects: RevokeSideEffect[] = [];
+    for (const groupName of groups) {
+      const group = await tx.findGroupByName(groupName);
       if (group) {
-        const revoked = await this.deps.repo.revokeGrant(artifact.id, group.id, now, 'group');
+        const revoked = await tx.revokeGrant(artifact.id, group.id, now, 'group');
         if (revoked) {
           results.push({ email: group.name, status: 'revoked', principal_kind: 'group' });
-          for (const member of await this.deps.repo.listGroupMembers(group.id)) {
-            this.deps.broker.revokeAccess(member.userId, artifact.id);
-          }
-          await recordAudit(this.deps.repo, {
-            ts: now,
-            actorType: actor.via === 'agent' ? 'agent' : 'human',
-            actorId: actor.userId,
-            action: 'share.revoked',
-            artifactId: artifact.id,
-            ip: actor.ip,
-            sessionId: actor.sessionId,
-            details: { slug, group: group.name, client: actor.clientName },
-          });
+          const userIds = (await tx.listGroupMembers(group.id)).map((member) => member.userId);
+          sideEffects.push({ action: 'share.revoked', groupName: group.name, userIds });
           continue;
         }
       }
       const cancelled = await this.cancelPendingInvitePrincipal(
+        tx,
         actor,
         artifact,
         'group',
@@ -1159,59 +1611,54 @@ export class SharingService {
       );
       if (cancelled) {
         results.push({ email: group?.name ?? groupName, status: 'cancelled_pending', principal_kind: 'group' });
-        await recordAudit(this.deps.repo, {
-          ts: now,
-          actorType: actor.via === 'agent' ? 'agent' : 'human',
-          actorId: actor.userId,
-          action: 'share.pending_cancelled',
-          artifactId: artifact.id,
-          ip: actor.ip,
-          sessionId: actor.sessionId,
-          details: { slug, group: group?.name ?? groupName, client: actor.clientName },
-        });
+        sideEffects.push({ action: 'share.pending_cancelled', groupName: group?.name ?? groupName, userIds: [] });
       } else {
-        results.push({ email: group?.name ?? rawName, status: 'not_found', principal_kind: 'group' });
+        results.push({ email: group?.name ?? groupName, status: 'not_found', principal_kind: 'group' });
       }
     }
-    for (const raw of emails) {
-      const email = raw.trim().toLowerCase();
-      const revoked = await this.deps.repo.revokeGrant(artifact.id, email, now);
+    for (const email of emails) {
+      const revoked = await tx.revokeGrant(artifact.id, email, now);
       if (revoked) {
         results.push({ email, status: 'revoked', principal_kind: 'email' });
-        const grantee = await this.deps.repo.findUserByAnyEmail(email);
-        if (grantee) this.deps.broker.revokeAccess(grantee.id, artifact.id);
-        await recordAudit(this.deps.repo, {
-          ts: now,
-          actorType: actor.via === 'agent' ? 'agent' : 'human',
-          actorId: actor.userId,
-          action: 'share.revoked',
-          artifactId: artifact.id,
-          targetEmail: email,
-          ip: actor.ip,
-          sessionId: actor.sessionId,
-          details: { slug, client: actor.clientName },
-        });
+        const grantee = await tx.findUserByAnyEmail(email);
+        sideEffects.push({ action: 'share.revoked', targetEmail: email, userIds: grantee ? [grantee.id] : [] });
         continue;
       }
-      const cancelled = await this.cancelPendingInvitePrincipal(actor, artifact, 'email', email, now);
+      const cancelled = await this.cancelPendingInvitePrincipal(tx, actor, artifact, 'email', email, now);
       if (cancelled) {
         results.push({ email, status: 'cancelled_pending', principal_kind: 'email' });
-        await recordAudit(this.deps.repo, {
-          ts: now,
-          actorType: actor.via === 'agent' ? 'agent' : 'human',
-          actorId: actor.userId,
-          action: 'share.pending_cancelled',
-          artifactId: artifact.id,
-          targetEmail: email,
-          ip: actor.ip,
-          sessionId: actor.sessionId,
-          details: { slug, client: actor.clientName },
-        });
+        sideEffects.push({ action: 'share.pending_cancelled', targetEmail: email, userIds: [] });
       } else {
         results.push({ email, status: 'not_found', principal_kind: 'email' });
       }
     }
-    return { results };
+    return { results, sideEffects };
+  }
+
+  /** Close live streams and audit each revoke/cancel once the write committed. */
+  private async afterRevoke(
+    actor: Actor,
+    artifact: Artifact,
+    slug: string,
+    sideEffects: RevokeSideEffect[],
+    now: number,
+  ): Promise<void> {
+    for (const effect of sideEffects) {
+      for (const userId of effect.userIds) this.deps.broker.revokeAccess(userId, artifact.id);
+      await recordAudit(this.deps.repo, {
+        ts: now,
+        actorType: actor.via === 'agent' ? 'agent' : 'human',
+        actorId: actor.userId,
+        action: effect.action,
+        artifactId: artifact.id,
+        ...(effect.targetEmail ? { targetEmail: effect.targetEmail } : {}),
+        ip: actor.ip,
+        sessionId: actor.sessionId,
+        details: effect.groupName
+          ? { slug, group: effect.groupName, client: actor.clientName }
+          : { slug, client: actor.clientName },
+      });
+    }
   }
 
   /** Toggle the public link (owner only, policy-gated, HL-2 for agents) (AC-4, HL-2). */
@@ -1220,54 +1667,111 @@ export class SharingService {
     slug: string,
     isPublic: boolean,
     options: ShareOptions = {},
-  ):
-    | Promise<{ public: boolean } | { pending_confirmation: true; confirmation_id: string; confirmation_url: string; code: string; expires_at: number }> {
-    return this.setPublicImpl(actor, slug, isPublic, options);
-  }
-
-  private async setPublicImpl(
-    actor: Actor,
-    slug: string,
-    isPublic: boolean,
-    options: ShareOptions,
-  ): Promise<
-    { public: boolean } | { pending_confirmation: true; confirmation_id: string; confirmation_url: string; code: string; expires_at: number }
-  > {
+    idempotencyKey?: string,
+  ): Promise<PublicToggleResult> {
     const policy = await this.deps.policy.get();
     const access = await resolveAccess(this.deps.repo, actor, slug, { policy });
     assertCan(access, 'public_link', policy);
     const artifact = access.artifact;
-    if (isPublic && !policy.POLICY_PUBLIC_LINKS) {
-      throw invalidRequest('Public links are disabled by operator policy (POLICY_PUBLIC_LINKS=false).');
-    }
-    if (isPublic && (await this.deps.repo.countNonCleanAssets(artifact.id)) > 0) {
-      throw new ServiceError(
-        409,
-        'assets_not_scanned',
-        'This artifact has assets that are not scanned clean yet, so a public link cannot be enabled. Retry once scanning finishes.',
-      );
-    }
+    const retry: IdempotencyRequest = {
+      principalId: actor.userId ?? '',
+      operation: SHARE_PUBLIC_OPERATION,
+      key: idempotencyKey,
+      target: slug,
+      input: { public: isPublic },
+    };
+    const replay = (reference: Record<string, unknown>) => this.replayPublic(actor, slug, reference);
+    // Enabling is re-validated on replay, so a retry never restores a link that policy has
+    // since forbidden or that an unscanned asset now blocks.
+    const replayed = await this.idempotency.replay<PublicToggleResult>(retry, replay);
+    if (replayed !== null) return replayed;
+    if (isPublic) await this.assertPublicLinkEnableAllowed(artifact, policy);
 
     if (isPublic && actor.via === 'agent' && this.deps.gate && !options.skipGate) {
-      const decision = await this.deps.gate({
+      const gate = this.deps.gate;
+      const pendingRequest: PendingRequest = {
         actor,
         kind: 'public_link',
         artifact,
         summary: `Enable a public link for "${artifact.title}"`,
         payload: { public: true },
-      });
-      if (decision) {
-        return {
-          pending_confirmation: true,
-          confirmation_id: decision.id,
-          confirmation_url: decision.confirmation_url,
-          code: decision.code,
-          expires_at: decision.expires_at,
-        };
+      };
+      if (idempotencyKey && gate.preflight && gate.stage && gate.resume) {
+        if (await gate.preflight(pendingRequest)) {
+          let staged: PendingDecision | null = null;
+          let enabled = false;
+          const outcome = await this.idempotency.commit<PublicToggleResult>(
+            retry,
+            async (tx) => {
+              const decision = await gate.stage!(pendingRequest, tx);
+              if (decision) {
+                staged = decision;
+                return {
+                  result: pendingPublicResult(decision),
+                  reference: pendingPublicReference(decision, access.role),
+                };
+              }
+              await tx.setArtifactPublic(artifact.id, true, Date.now());
+              enabled = true;
+              return {
+                result: { public: true },
+                reference: { kind: 'applied', role: access.role, public: true },
+              };
+            },
+            replay,
+          );
+          if (outcome.replayed) return outcome.result;
+          if (staged) {
+            // Only the request that queued the action prompts or mails; a retry replays it.
+            const fallback = await gate.resume(pendingRequest, staged);
+            if (fallback) return outcome.result;
+            await this.deps.repo.transaction((tx) => tx.setArtifactPublic(artifact.id, true, Date.now()));
+            enabled = true;
+            await this.deps.repo.setIdempotencyRecordReference(
+              actor.userId as string,
+              SHARE_PUBLIC_OPERATION,
+              (idempotencyKey as string).trim(),
+              JSON.stringify({ kind: 'applied', role: access.role, public: true }),
+            );
+          }
+          if (enabled) await this.afterPublic(actor, artifact, slug, true);
+          return { public: true };
+        }
+      } else {
+        const decision = await gate(pendingRequest);
+        if (decision) {
+          const outcome = await this.idempotency.commit<PublicToggleResult>(
+            retry,
+            async () => ({
+              result: pendingPublicResult(decision),
+              reference: pendingPublicReference(decision, access.role),
+            }),
+            replay,
+          );
+          return outcome.result;
+        }
       }
     }
 
-    await this.deps.repo.setArtifactPublic(artifact.id, isPublic, Date.now());
+    let changed = false;
+    const outcome = await this.idempotency.commit<PublicToggleResult>(
+      retry,
+      async (tx) => {
+        await tx.setArtifactPublic(artifact.id, isPublic, Date.now());
+        changed = true;
+        return {
+          result: { public: isPublic },
+          reference: { kind: 'applied', role: access.role, public: isPublic },
+        };
+      },
+      replay,
+    );
+    if (!outcome.replayed && changed) await this.afterPublic(actor, artifact, slug, isPublic);
+    return outcome.result;
+  }
+
+  /** Close anonymous streams on disable, re-run checks on enable, and audit the toggle once. */
+  private async afterPublic(actor: Actor, artifact: Artifact, slug: string, isPublic: boolean): Promise<void> {
     if (!isPublic) {
       // Disabling a public link closes any anonymous streams.
       this.deps.broker.revokeArtifact(artifact.id);
@@ -1284,7 +1788,6 @@ export class SharingService {
       sessionId: actor.sessionId,
       details: { slug, client: actor.clientName },
     });
-    return { public: isPublic };
   }
 
   /** Owner-controlled lock forcing confirmation on every agent share (HL-3). */
