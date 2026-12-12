@@ -116,34 +116,19 @@ function mismatch(operation: string): ServiceError {
 }
 
 function parseReference(record: IdempotencyRecord): Record<string, unknown> {
-  const reference = decodeReference(record);
-  if (reference) return reference;
+  try {
+    const parsed: unknown = JSON.parse(record.referenceJson);
+    if (parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      return parsed as Record<string, unknown>;
+    }
+  } catch {
+    /* fall through */
+  }
   // Never silently execute again: a corrupt replay reference must not duplicate a mutation.
   throw new ServiceError(
     500,
     'idempotency_corrupt',
     'The stored idempotency result could not be replayed. Retry with a new idempotency key.',
-  );
-}
-
-/** The stored reference, or null while a claim has no result yet (or is unreadable). */
-function decodeReference(record: IdempotencyRecord): Record<string, unknown> | null {
-  try {
-    const parsed: unknown = JSON.parse(record.referenceJson);
-    if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
-    const reference = parsed as Record<string, unknown>;
-    return Object.keys(reference).length > 0 ? reference : null;
-  } catch {
-    return null;
-  }
-}
-
-function inFlight(operation: string): ServiceError {
-  return new ServiceError(
-    409,
-    'idempotency_conflict',
-    'This idempotency key is in use by another request. Retry shortly.',
-    { operation },
   );
 }
 
@@ -298,96 +283,6 @@ export class IdempotencyService {
       if (record.inputHash !== fingerprint.inputHash) throw mismatch(fingerprint.operation);
       return { result: await resolve(parseReference(record)), replayed: true };
     }
-  }
-
-  /**
-   * Read the attempt that owns this request inside an active transaction, without claiming the
-   * key. Returns its committed reference, or null when no live record exists. A record with a
-   * different input hash is a 409 mismatch; an unfinished claim is a 409 conflict.
-   */
-  async lookupWithin(tx: Repo, request: IdempotencyRequest): Promise<Record<string, unknown> | null> {
-    const fingerprint = this.prepare(request);
-    if (!fingerprint) return null;
-    const record = await tx.findIdempotencyRecord(
-      fingerprint.principalId,
-      fingerprint.operation,
-      fingerprint.key,
-    );
-    if (!record || record.expiresAt <= fingerprint.now) return null;
-    if (record.inputHash !== fingerprint.inputHash) throw mismatch(fingerprint.operation);
-    const reference = decodeReference(record);
-    if (!reference) throw inFlight(fingerprint.operation);
-    return reference;
-  }
-
-  /**
-   * Claim this request inside an active transaction, so the record commits with the caller's
-   * mutation. Returns the reference of an attempt that already owns the key (replay it), or null
-   * when the caller now owns it. A different input is a 409 mismatch; an unfinished claim is a
-   * 409 conflict. Claims disappear with a rolled-back transaction.
-   */
-  async claimWithin(tx: Repo, request: IdempotencyRequest): Promise<Record<string, unknown> | null> {
-    const fingerprint = this.prepare(request);
-    if (!fingerprint) return null;
-    const existing = await tx.findIdempotencyRecord(
-      fingerprint.principalId,
-      fingerprint.operation,
-      fingerprint.key,
-    );
-    if (existing) {
-      if (existing.expiresAt > fingerprint.now) return this.existingAttempt(existing, fingerprint);
-      // Conditional delete: a fresh winner that landed after the read must survive.
-      await tx.deleteExpiredIdempotencyRecord(
-        fingerprint.principalId,
-        fingerprint.operation,
-        fingerprint.key,
-        fingerprint.now,
-      );
-    }
-    // Claims pair with the mutation in this transaction, so no sweep is needed here.
-    const claimed = await tx.insertIdempotencyRecord({
-      principalId: fingerprint.principalId,
-      operation: fingerprint.operation,
-      key: fingerprint.key,
-      inputHash: fingerprint.inputHash,
-      target: fingerprint.target,
-      referenceJson: '{}',
-      createdAt: fingerprint.now,
-      expiresAt: fingerprint.now + IDEMPOTENCY_TTL_MS,
-    });
-    if (claimed) return null;
-    // Another transaction claimed the same key first: a same-artifact write is serialized by the
-    // caller's row lock, so this is a cross-target race and its hash must differ.
-    const winner = await tx.findIdempotencyRecord(
-      fingerprint.principalId,
-      fingerprint.operation,
-      fingerprint.key,
-    );
-    if (!winner) throw inFlight(fingerprint.operation);
-    return this.existingAttempt(winner, fingerprint);
-  }
-
-  private existingAttempt(record: IdempotencyRecord, fingerprint: Fingerprint): Record<string, unknown> {
-    if (record.inputHash !== fingerprint.inputHash) throw mismatch(fingerprint.operation);
-    const reference = decodeReference(record);
-    if (!reference) throw inFlight(fingerprint.operation);
-    return reference;
-  }
-
-  /** Store the result of a key claimed in the caller's transaction, before it commits. */
-  async completeWithin(
-    tx: Repo,
-    request: IdempotencyRequest,
-    reference: Record<string, unknown>,
-  ): Promise<void> {
-    const fingerprint = this.prepare(request);
-    if (!fingerprint) return;
-    await tx.setIdempotencyRecordReference(
-      fingerprint.principalId,
-      fingerprint.operation,
-      fingerprint.key,
-      JSON.stringify(reference),
-    );
   }
 
   /** Delete every record past its 24-hour window; returns the number removed. */
