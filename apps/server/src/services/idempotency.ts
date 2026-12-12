@@ -13,12 +13,14 @@
  */
 
 import { createHash } from 'node:crypto';
+import { IDEMPOTENCY_KEY_MAX_LENGTH } from '@curio/shared';
 import type { Repo } from '../db/repo.js';
 import type { IdempotencyRecord } from '../db/types.js';
 import { ServiceError, invalidRequest } from './errors.js';
 
 export const IDEMPOTENCY_TTL_MS = 24 * 60 * 60 * 1000;
-export const IDEMPOTENCY_KEY_MAX_LENGTH = 255;
+// Re-exported so service callers and tests share the transport schemas' single bound.
+export { IDEMPOTENCY_KEY_MAX_LENGTH };
 export const IDEMPOTENCY_OPERATION_MAX_LENGTH = 64;
 
 /** Normalized request identity used for hashing (never persisted in plaintext). */

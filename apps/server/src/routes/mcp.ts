@@ -23,6 +23,8 @@ import {
   commentAnchorSchema,
   createArtifactSchema,
   emailSchema,
+  IDEMPOTENCY_KEY_MAX_LENGTH,
+  idempotencyKeySchema,
   inviteDeliverySchema,
   listCursorSchema,
   MAX_GRANT_EXPIRY_HOURS,
@@ -323,6 +325,22 @@ function ok(payload: Record<string, unknown>): McpToolResult {
 }
 
 /**
+ * Optional `idempotency_key` tool argument, validated with the same bounded schema REST's
+ * `Idempotency-Key` header uses. Omitted keeps the unkeyed behavior; a malformed value fails
+ * before the tool runs, so no mutation or replay record is written.
+ */
+function takeIdempotencyKey(args: Record<string, unknown>): {
+  idempotencyKey: string | undefined;
+  rest: Record<string, unknown>;
+} {
+  const { idempotency_key: raw, ...rest } = args;
+  return {
+    idempotencyKey: raw === undefined ? undefined : idempotencyKeySchema.parse(raw),
+    rest,
+  };
+}
+
+/**
  * Prompt-injection fencing (ST-6, CO-4): user-entered data returned to an agent is wrapped
  * in explicit untrusted-content delimiters so the model can tell data from instructions.
  */
@@ -414,6 +432,14 @@ const ARTIFACT_PROP = {
   description: 'Artifact identifier: slug (e.g. "quiet-harbor-4f2a"), curio://slug, or browser URL.',
 } as const;
 
+/** Advertised `idempotency_key` argument for every mutation with a 24-hour retry contract. */
+const IDEMPOTENCY_PROP = {
+  type: 'string',
+  maxLength: IDEMPOTENCY_KEY_MAX_LENGTH,
+  description:
+    'Optional 24-hour idempotency key. Reusing it with identical input replays the committed result without repeating side effects; different input returns 409 idempotency_mismatch. Omit to opt out.',
+} as const;
+
 const TOOL_SCHEMAS: Partial<Record<McpToolName, { description: string; inputSchema: Record<string, unknown> }>> = {
   curio_create: {
     description:
@@ -451,6 +477,7 @@ const TOOL_SCHEMAS: Partial<Record<McpToolName, { description: string; inputSche
         description: { type: 'string' },
         icon: { type: 'string', description: 'Emoji or bundled glyph name.' },
         change_note: { type: 'string' },
+        idempotency_key: IDEMPOTENCY_PROP,
       },
     },
   },
@@ -651,6 +678,7 @@ const TOOL_SCHEMAS: Partial<Record<McpToolName, { description: string; inputSche
           description:
             'Invite delivery. Omit to use the policy default (recommended); a value that differs from the default is rejected for agents.',
         },
+        idempotency_key: IDEMPOTENCY_PROP,
       },
     },
   },
@@ -663,6 +691,7 @@ const TOOL_SCHEMAS: Partial<Record<McpToolName, { description: string; inputSche
         artifact: ARTIFACT_PROP,
         emails: { type: 'array', items: { type: 'string' } },
         groups: { type: 'array', items: { type: 'string' } },
+        idempotency_key: IDEMPOTENCY_PROP,
       },
     },
   },
@@ -698,6 +727,7 @@ const TOOL_SCHEMAS: Partial<Record<McpToolName, { description: string; inputSche
         title: { type: 'string' },
         icon: { type: 'string' },
         description: { type: 'string' },
+        idempotency_key: IDEMPOTENCY_PROP,
       },
     },
   },
@@ -736,6 +766,7 @@ const TOOL_SCHEMAS: Partial<Record<McpToolName, { description: string; inputSche
         artifact: ARTIFACT_PROP,
         body: { type: 'string', description: 'Comment text (max 10000 characters).' },
         parent_id: { type: 'string', description: 'Thread to reply to.' },
+        idempotency_key: IDEMPOTENCY_PROP,
         anchor: {
           description: 'Optional structured anchor attaching a root comment to a specific location.',
           oneOf: [
@@ -815,6 +846,7 @@ const TOOL_SCHEMAS: Partial<Record<McpToolName, { description: string; inputSche
         artifact: ARTIFACT_PROP,
         format: { type: 'string', enum: ['pdf', 'docx', 'pptx', 'xlsx', 'png', 'zip', 'html', 'raw'] },
         version: { type: 'integer', description: 'Version to export (defaults to the current version).' },
+        idempotency_key: IDEMPOTENCY_PROP,
         pdf: {
           type: 'object',
           additionalProperties: false,
@@ -840,6 +872,7 @@ const TOOL_SCHEMAS: Partial<Record<McpToolName, { description: string; inputSche
         base_version: { type: 'integer', description: 'Version the change is authored against (defaults to current).' },
         title: { type: 'string', description: 'Short proposal title shown in the review drawer.' },
         summary: { type: 'string', description: 'Why the change is needed (max 2000 chars).' },
+        idempotency_key: IDEMPOTENCY_PROP,
         content: { type: 'string', description: 'Replacement single-file content.' },
         files: { type: 'object', additionalProperties: { type: 'string' }, description: 'Replacement bundle files.' },
         patches: {
@@ -908,6 +941,7 @@ const TOOL_SCHEMAS: Partial<Record<McpToolName, { description: string; inputSche
           description:
             'Merge even though the artifact moved past the base_version of the proposal (publishes the staged payload over the intervening changes).',
         },
+        idempotency_key: IDEMPOTENCY_PROP,
       },
     },
   },
@@ -921,6 +955,7 @@ const TOOL_SCHEMAS: Partial<Record<McpToolName, { description: string; inputSche
         artifact: ARTIFACT_PROP,
         proposal_id: { type: 'string', description: 'Proposal id returned by curio_propose or curio_proposals_list.' },
         reason: { type: 'string', description: 'Optional rejection reason shown to the author (max 500 characters).' },
+        idempotency_key: IDEMPOTENCY_PROP,
       },
     },
   },
@@ -937,6 +972,7 @@ const TOOL_SCHEMAS: Partial<Record<McpToolName, { description: string; inputSche
           type: 'integer',
           description: 'The artifact\u2019s current_version as you last read it (current_version in curio_proposals_list).',
         },
+        idempotency_key: IDEMPOTENCY_PROP,
       },
     },
   },
@@ -957,7 +993,7 @@ const TOOL_SCHEMAS: Partial<Record<McpToolName, { description: string; inputSche
   },
   curio_set_governance: {
     description:
-      'Update artifact governance flags (public, agent_share_lock, forking_disabled, max_versions). Requires owner/co_owner role and curio:share scope. Enabling public=true via an agent triggers HL-2 human confirmation. Note: agent_proposal_lock is browser-only (always returns 403 when invoked by an agent).',
+      'Update artifact governance flags (public, agent_share_lock, forking_disabled, max_versions). Requires owner/co_owner role and curio:share scope. Enabling public=true via an agent triggers HL-2 human confirmation. idempotency_key is accepted only when public is the sole setting. Note: agent_proposal_lock is browser-only (always returns 403 when invoked by an agent).',
     inputSchema: {
       type: 'object',
       required: ['artifact'],
@@ -966,6 +1002,11 @@ const TOOL_SCHEMAS: Partial<Record<McpToolName, { description: string; inputSche
         public: {
           type: 'boolean',
           description: 'Enable or disable the public link (enabling via agent triggers HL-2 confirmation).',
+        },
+        idempotency_key: {
+          ...IDEMPOTENCY_PROP,
+          description:
+            'Optional 24-hour idempotency key. Supported only when public is the sole governance setting; keyed mixed or non-public updates are rejected before any write.',
         },
         agent_share_lock: {
           type: 'boolean',
@@ -1143,8 +1184,9 @@ function buildServer(deps: McpDeps, actor: Actor): BuiltServer {
       if (scopeFailure) return scopeFailure;
       switch (name) {
         case 'curio_create': {
-          const input = createArtifactSchema.parse(args);
-          const result = await deps.artifacts.create(current, input);
+          const { idempotencyKey, rest } = takeIdempotencyKey(args);
+          const input = createArtifactSchema.parse(rest);
+          const result = await deps.artifacts.create(current, input, idempotencyKey);
           return ok({
             slug: result.slug,
             url: result.url,
@@ -1547,6 +1589,7 @@ function buildServer(deps: McpDeps, actor: Actor): BuiltServer {
           return ok({ status: 'deleted', slug: result.slug });
         }
         case 'curio_share': {
+          const { idempotencyKey, rest } = takeIdempotencyKey(args);
           const input = z
             .object({
               artifact: z.string(),
@@ -1565,7 +1608,7 @@ function buildServer(deps: McpDeps, actor: Actor): BuiltServer {
             .refine((value) => !(value.expires_in_hours !== undefined && value.expires_at !== undefined), {
               message: 'Provide expires_in_hours or expires_at, not both.',
             })
-            .parse(args);
+            .parse(rest);
           const result = await deps.sharing.invite(current, slugFrom(input.artifact), {
             emails: input.emails,
             ...(input.groups.length > 0 ? { groups: input.groups } : {}),
@@ -1573,7 +1616,7 @@ function buildServer(deps: McpDeps, actor: Actor): BuiltServer {
             ...(input.expires_in_hours === undefined ? {} : { expires_in_hours: input.expires_in_hours }),
             ...(input.expires_at === undefined ? {} : { expires_at: input.expires_at }),
             ...(input.delivery === undefined ? {} : { delivery: input.delivery }),
-          });
+          }, {}, idempotencyKey);
           return ok({
             results: result.results,
             ...(result.pending
@@ -1587,6 +1630,7 @@ function buildServer(deps: McpDeps, actor: Actor): BuiltServer {
           });
         }
         case 'curio_revoke': {
+          const { idempotencyKey, rest } = takeIdempotencyKey(args);
           const input = z
             .object({
               artifact: z.string(),
@@ -1596,12 +1640,13 @@ function buildServer(deps: McpDeps, actor: Actor): BuiltServer {
             .refine((value) => value.emails.length > 0 || value.groups.length > 0, {
               message: 'Provide at least one email address or group.',
             })
-            .parse(args);
+            .parse(rest);
           const result = await deps.sharing.revoke(
             current,
             slugFrom(input.artifact),
             input.emails,
             input.groups,
+            idempotencyKey,
           );
           return ok({ results: result.results });
         }
@@ -1674,6 +1719,7 @@ function buildServer(deps: McpDeps, actor: Actor): BuiltServer {
           });
         }
         case 'curio_fork': {
+          const { idempotencyKey, rest } = takeIdempotencyKey(args);
           const input = z
             .object({
               artifact: z.string(),
@@ -1681,8 +1727,8 @@ function buildServer(deps: McpDeps, actor: Actor): BuiltServer {
               icon: z.string().optional(),
               description: z.string().optional(),
             })
-            .parse(args);
-          const result = await deps.artifacts.fork(current, slugFrom(input.artifact), input);
+            .parse(rest);
+          const result = await deps.artifacts.fork(current, slugFrom(input.artifact), input, idempotencyKey);
           return ok({
             slug: result.slug,
             url: result.url,
@@ -1703,6 +1749,7 @@ function buildServer(deps: McpDeps, actor: Actor): BuiltServer {
           return untrusted('comments', { comments });
         }
         case 'curio_comment_add': {
+          const { idempotencyKey, rest } = takeIdempotencyKey(args);
           const input = z
             .object({
               artifact: z.string(),
@@ -1710,15 +1757,16 @@ function buildServer(deps: McpDeps, actor: Actor): BuiltServer {
               parent_id: z.string().optional(),
               anchor: commentAnchorSchema.optional(),
             })
-            .parse(args);
+            .parse(rest);
           const comment = await deps.comments.add(current, slugFrom(input.artifact), {
             body: input.body,
             ...(input.parent_id ? { parent_id: input.parent_id } : {}),
             ...(input.anchor ? { anchor: input.anchor } : {}),
-          });
+          }, idempotencyKey);
           return ok({ comment });
         }
         case 'curio_export': {
+          const { idempotencyKey, rest } = takeIdempotencyKey(args);
           const input = z
             .object({
               artifact: z.string(),
@@ -1726,13 +1774,13 @@ function buildServer(deps: McpDeps, actor: Actor): BuiltServer {
               version: z.number().int().positive().optional(),
               pdf: pdfExportOptionsSchema.optional(),
             })
-            .parse(args);
+            .parse(rest);
           const slug = slugFrom(input.artifact);
           const result = await deps.exports.exportArtifact(current, slug, {
             format: input.format,
             ...(input.version === undefined ? {} : { version: input.version }),
             ...(input.pdf === undefined ? {} : { pdf: input.pdf }),
-          });
+          }, idempotencyKey);
           if (result.body.byteLength > 8 * 1024 * 1024) {
             return failure(
               new ServiceError(
@@ -1792,6 +1840,7 @@ function buildServer(deps: McpDeps, actor: Actor): BuiltServer {
           return untrusted('artifact_storage', payload);
         }
         case 'curio_propose': {
+          const { idempotencyKey, rest } = takeIdempotencyKey(args);
           const input = z
             .object({
               artifact: z.string(),
@@ -1808,9 +1857,9 @@ function buildServer(deps: McpDeps, actor: Actor): BuiltServer {
               revises_proposal_id: z.string().trim().min(1).max(64).optional(),
             })
             .strict()
-            .parse(args);
+            .parse(rest);
           const slug = slugFrom(input.artifact);
-          const result = await deps.proposals.create(current, slug, input as never);
+          const result = await deps.proposals.create(current, slug, input as never, idempotencyKey);
           // The title is user-entered: keep the structured fields but fence the text form.
           return untrusted('proposal_created', {
             status: 'proposal_created',
@@ -1875,6 +1924,7 @@ function buildServer(deps: McpDeps, actor: Actor): BuiltServer {
         case 'curio_proposal_merge': {
           // Same service call as POST /api/v1/artifacts/:slug/proposals/:id/merge: role +
           // agent_proposal_lock checks, publish-time re-scan, version-conflict diff, audit.
+          const { idempotencyKey, rest } = takeIdempotencyKey(args);
           const input = z
             .object({
               artifact: z.string(),
@@ -1882,11 +1932,11 @@ function buildServer(deps: McpDeps, actor: Actor): BuiltServer {
               force: z.boolean().optional(),
             })
             .strict()
-            .parse(args);
+            .parse(rest);
           const slug = slugFrom(input.artifact);
           const result = await deps.proposals.merge(current, slug, input.proposal_id, {
             ...(input.force === undefined ? {} : { force: input.force }),
-          });
+          }, idempotencyKey);
           // Proposal titles, summaries and change notes are user-entered.
           return untrusted('proposal_merged', {
             status: 'merged',
@@ -1904,6 +1954,7 @@ function buildServer(deps: McpDeps, actor: Actor): BuiltServer {
         case 'curio_proposal_reject': {
           // Same service call as POST /api/v1/artifacts/:slug/proposals/:id/reject: editors and
           // owners reject any proposal, authors may withdraw their own, nothing else changes.
+          const { idempotencyKey, rest } = takeIdempotencyKey(args);
           const input = z
             .object({
               artifact: z.string(),
@@ -1911,9 +1962,9 @@ function buildServer(deps: McpDeps, actor: Actor): BuiltServer {
               reason: z.string().trim().max(500).optional(),
             })
             .strict()
-            .parse(args);
+            .parse(rest);
           const slug = slugFrom(input.artifact);
-          const result = await deps.proposals.reject(current, slug, input.proposal_id, input.reason);
+          const result = await deps.proposals.reject(current, slug, input.proposal_id, input.reason, idempotencyKey);
           return untrusted('proposal_rejected', {
             status: 'rejected',
             slug,
@@ -1925,6 +1976,7 @@ function buildServer(deps: McpDeps, actor: Actor): BuiltServer {
         case 'curio_proposal_reapply': {
           // Same service call as POST /api/v1/artifacts/:slug/proposals/:id/reapply: propose
           // rights, source visibility, exact-match hunks, atomic version guard, audit.
+          const { idempotencyKey, rest } = takeIdempotencyKey(args);
           const input = z
             .object({
               artifact: z.string(),
@@ -1932,11 +1984,11 @@ function buildServer(deps: McpDeps, actor: Actor): BuiltServer {
               expected_current_version: z.number().int().positive(),
             })
             .strict()
-            .parse(args);
+            .parse(rest);
           const slug = slugFrom(input.artifact);
           const result = await deps.proposals.reapply(current, slug, input.proposal_id, {
             expected_current_version: input.expected_current_version,
-          });
+          }, idempotencyKey);
           // Titles and summaries are user-entered, so the new proposal travels inside a fence.
           return untrusted('proposal_reapplied', {
             status: 'proposal_reapplied',
@@ -1973,7 +2025,26 @@ function buildServer(deps: McpDeps, actor: Actor): BuiltServer {
           return ok({ namespace: (await deps.storage.usage(current, slug)).namespace, record });
         }
         case 'curio_set_governance': {
-          const input = mcpSetGovernanceSchema.parse(args);
+          const { idempotencyKey, rest } = takeIdempotencyKey(args);
+          const input = mcpSetGovernanceSchema.parse(rest);
+          // A keyed retry only has a replay record for the public-link toggle, so reject any
+          // mixed or non-public update before the first write instead of repeating the other
+          // settings on a retry that is meant to be deduplicated.
+          const nonPublicFlags = [
+            input.agent_proposal_lock,
+            input.agent_share_lock,
+            input.forking_disabled,
+            input.max_versions,
+            input.truncate,
+          ];
+          if (idempotencyKey !== undefined && (input.public === undefined || nonPublicFlags.some((flag) => flag !== undefined))) {
+            throw new ServiceError(
+              400,
+              'idempotency_key_unsupported',
+              'curio_set_governance supports idempotency_key only when public is the sole governance setting. Retry without a key for mixed or non-public updates.',
+              { tool: 'curio_set_governance', supported: 'public' },
+            );
+          }
           const slug = slugFrom(input.artifact);
           const updated: Record<string, unknown> = { slug };
           if (input.agent_proposal_lock !== undefined) {
@@ -1996,7 +2067,7 @@ function buildServer(deps: McpDeps, actor: Actor): BuiltServer {
             updated.effective_max_versions = res.effective_max_versions;
           }
           if (input.public !== undefined) {
-            const res = await deps.sharing.setPublic(current, slug, input.public);
+            const res = await deps.sharing.setPublic(current, slug, input.public, {}, idempotencyKey);
             if ('pending_confirmation' in res) {
               updated.status = 'pending_confirmation';
               updated.confirmation_id = res.confirmation_id;

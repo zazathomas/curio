@@ -69,6 +69,43 @@ export const slugSchema = z
   .max(128)
   .regex(/^[a-z0-9]+(?:-[a-z0-9]+)*$/, 'Artifact identifiers look like "quiet-harbor-4f2a".');
 
+/**
+ * Optional 24-hour idempotency key shared by REST (`Idempotency-Key`) and MCP
+ * (`idempotency_key`). Keeping one bounded schema means both transports reject the same
+ * values with the same actionable message before a record is claimed.
+ */
+export const IDEMPOTENCY_KEY_MAX_LENGTH = 255;
+
+export const idempotencyKeySchema = z
+  .string()
+  .trim()
+  .superRefine((value, ctx) => {
+    if (value.length === 0) {
+      ctx.addIssue({
+        code: 'custom',
+        message: 'Idempotency keys cannot be empty; omit the key to opt out.',
+        params: { code: 'invalid_idempotency_key' },
+      });
+    } else if (value.length > IDEMPOTENCY_KEY_MAX_LENGTH) {
+      ctx.addIssue({
+        code: 'custom',
+        message: `Idempotency keys must be at most ${IDEMPOTENCY_KEY_MAX_LENGTH} characters (got ${value.length}).`,
+        params: { code: 'invalid_idempotency_key', limit: IDEMPOTENCY_KEY_MAX_LENGTH, observed: value.length },
+      });
+    } else if (
+      [...value].some((char) => {
+        const code = char.codePointAt(0) ?? 0;
+        return code < 0x20 || code === 0x7f;
+      })
+    ) {
+      ctx.addIssue({
+        code: 'custom',
+        message: 'Idempotency keys cannot contain control characters.',
+        params: { code: 'invalid_idempotency_key' },
+      });
+    }
+  });
+
 export const filesSchema = z
   .record(z.string().min(1).max(512), z.string())
   .refine((files) => Object.keys(files).length > 0, { message: 'files must not be empty' });
