@@ -1065,7 +1065,10 @@ function buildServer(deps: McpDeps, actor: Actor): BuiltServer {
         tokenId: actor.tokenId,
         publicLink: false,
         deliver: (event) => {
-          if (event.type === 'resource_updated') {
+          // A publish changes the resource, so a merge, patch or restore reaches every
+          // still-authorized subscriber exactly like comment activity does. Revocation is
+          // separate: `access_revoked` below drops the subscription for good.
+          if (event.type === 'resource_updated' || event.type === 'version_updated') {
             void server.sendResourceUpdated({ uri }).catch(() => undefined);
             return;
           }

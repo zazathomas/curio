@@ -3,10 +3,11 @@
  *
  * Agent A (owner) creates a multi-file artifact and subscribes to it. Agent B, a granted
  * contributor, inspects exactly one bundle file through the bounded read, stages a proposal
- * against that file, and a human owner merges it in the browser path. A is told over its
- * resource subscription, rebases from the stale parent (the 409 carries the diff), publishes
- * the follow-up, and then revokes B. After the revoke B's read fails with the uniform denial,
- * its subscription cannot be re-established, and a later update reaches A but never B.
+ * against that file, and a human owner merges it in the browser path. The merge itself
+ * reaches both agents' resource subscriptions. A rebases from the stale parent (the 409
+ * carries the diff), publishes the follow-up, and then revokes B. After the revoke B's read
+ * fails with the uniform denial, its subscription cannot be re-established, and a later
+ * publish reaches A but never B.
  *
  * The harness supplies both peers (`HttpParityClient` and the spawned `StdioParityClient`)
  * and the real server; this file only adds the second credential and the browser-side merge.
@@ -284,17 +285,17 @@ function defineReleaseSuite(options: ReleaseSuiteOptions): void {
       const proposalId = String(staged.data.proposal_id);
       expect(staged.data.base_version).toBe(1);
 
-      // The human owner approves in the browser path, which publishes v2.
+      // The human owner approves in the browser path, which publishes v2. The merge itself
+      // must notify both authorized subscribers, with no synthetic comment standing in for
+      // the version update.
       const cookie = await signInHuman(server, OWNER_EMAIL);
       const merged = await mergeProposalAsHuman(server, cookie, slug, proposalId);
       expect(merged.version).toBe(2);
-
-      // A receives the handoff over its subscription. Comment activity is what the MCP
-      // resource subscription carries (CO-4), and the human note is the handoff signal.
-      await server.addComment(slug, 'Approved the proposal. Agent A, publish the follow-up now.');
       await waitForNotifications(agentA, uri, 1);
       // B saw the update while it still had access, which makes the later silence meaningful.
       await waitForNotifications(agentB, uri, 1);
+      expect(agentA.notificationCount(uri)).toBe(1);
+      expect(agentB.notificationCount(uri)).toBe(1);
 
       const afterMerge = okTool(
         await callTool(agentA, 'curio_get', { artifact: slug, file: 'app.js' }),
@@ -325,6 +326,13 @@ function defineReleaseSuite(options: ReleaseSuiteOptions): void {
       );
       expect(published.data.version).toBe(3);
 
+      // Drain v3 on both peers before revoking, so nothing from the pre-revocation publish
+      // can arrive after B's live subscription is torn down.
+      await waitForNotifications(agentA, uri, 2);
+      await waitForNotifications(agentB, uri, 2);
+      expect(agentA.notificationCount(uri)).toBe(2);
+      expect(agentB.notificationCount(uri)).toBe(2);
+
       // Revoking B ends its reads and tears down its live subscription.
       const revoked = okTool(
         await callTool(agentA, 'curio_revoke', { artifact: slug, emails: [proposer.email] }),
@@ -343,16 +351,26 @@ function defineReleaseSuite(options: ReleaseSuiteOptions): void {
       const resubscribe = await agentB.request('resources/subscribe', { uri });
       expect(resubscribe.error).toBeDefined();
 
-      // A keeps access and keeps receiving updates; B receives nothing new.
+      // With B revoked, A publishes v4: only A's still-authorized subscription hears about it.
+      const followUp = okTool(
+        await callTool(agentA, 'curio_patch', {
+          artifact: slug,
+          parent_version: 3,
+          patches: [{ file: 'app.js', search: '"v3 from A"', replace: '"v4 from A"' }],
+        }),
+        'publish after revoke',
+      );
+      expect(followUp.data.version).toBe(4);
+      await waitForNotifications(agentA, uri, 3);
+      expect(agentA.notificationCount(uri)).toBe(3);
+      await delay(500);
+      expect(agentB.notificationCount(uri)).toBe(bNotifications);
+
       const stillRead = okTool(
         await callTool(agentA, 'curio_get', { artifact: slug, file: 'app.js' }),
         'owner read after revoke',
       );
-      expect(String(readView(stillRead).source)).toContain('"v3 from A"');
-      await server.addComment(slug, 'Post-revocation check-in: A still has access.');
-      await waitForNotifications(agentA, uri, 2);
-      await delay(500);
-      expect(agentB.notificationCount(uri)).toBe(bNotifications);
+      expect(String(readView(stillRead).source)).toContain('"v4 from A"');
 
       // The handoff left one merged proposal and additive versions; B's grant is revoked.
       expect(await server.curio.deps.repo.findProposal(proposalId)).toMatchObject({
@@ -360,7 +378,7 @@ function defineReleaseSuite(options: ReleaseSuiteOptions): void {
         mergedVersion: 2,
       });
       const artifact = await server.curio.deps.repo.findArtifactBySlug(slug);
-      expect(artifact?.currentVersion).toBe(3);
+      expect(artifact?.currentVersion).toBe(4);
       expect(await server.curio.deps.repo.findGrant(artifact!.id, proposer.email)).toMatchObject({
         status: 'revoked',
       });
