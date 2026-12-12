@@ -6,6 +6,7 @@
  * column/identifier escaping stays dialect-correct; execution goes through the Db adapter.
  */
 
+import { createHash } from 'node:crypto';
 import { sql, type SQL } from 'drizzle-orm';
 import { browserCheckViewportResultSchema, proposalPatchSchema, type Capability, type PatchHunk } from '@curio/shared';
 import type { Db, DbBackupResult, DbHealth, Queryable } from './index.js';
@@ -20,6 +21,7 @@ import type {
   BrowserCheckViewportOutcome,
   Connector,
   EditProposal,
+  EditProposalStatus,
   ExternalIdentity,
   ArtifactTagRow,
   ArtifactVersion,
@@ -150,6 +152,24 @@ export interface MentionCandidateRow {
   principal: string;
   artifactId: string;
   createdAt: number;
+}
+
+/** One open proposal's envelope metadata (never the staged payload) for a compact handoff. */
+export interface OpenProposalSummaryRow {
+  id: string;
+  baseVersion: number;
+  title: string;
+  summary: string | null;
+  byteSize: number;
+  createdAt: number;
+  status: EditProposalStatus;
+}
+
+/** One bundle file's path and content digest; the payload itself never leaves the repository. */
+export interface VersionFileManifestEntry {
+  path: string;
+  bytes: number;
+  sha256: string;
 }
 
 /** An open proposal joined to its artifact — metadata only, never the proposed payload. */
@@ -2139,6 +2159,37 @@ export class Repo {
     return row ? mapVersionMetadata(row) : undefined;
   }
 
+  /**
+   * A bundle version's file paths, sizes and content digests without loading `content` or
+   * `compiled_js`: only `files_json` is selected, and only the first `limit` sorted paths
+   * are hashed. Returns null for single-content versions (whose metadata already carries the
+   * hash) and undefined when the version row itself is gone. Callers get a manifest, never source.
+   */
+  async findVersionFileManifest(
+    artifactId: string,
+    version: number,
+    limit = 200,
+  ): Promise<VersionFileManifestEntry[] | null | undefined> {
+    const row = await this.query.get<Record<string, unknown>>(
+      sql`SELECT files_json FROM artifact_versions WHERE artifact_id = ${artifactId} AND version = ${version}`,
+    );
+    if (!row) return undefined;
+    const files = parseJson<Record<string, string> | null>(row.files_json, null);
+    if (!files) return null;
+    const cap = Math.min(Math.max(Math.floor(limit), 1), 500);
+    return Object.keys(files)
+      .sort()
+      .slice(0, cap)
+      .map((path) => {
+        const value = files[path] ?? '';
+        return {
+          path,
+          bytes: Buffer.byteLength(value, 'utf8'),
+          sha256: createHash('sha256').update(value, 'utf8').digest('hex'),
+        };
+      });
+  }
+
   async listVersionMetadata(artifactId: string): Promise<Omit<ArtifactVersion, 'content' | 'files' | 'compiledJs'>[]> {
     const rows = await this.query.all<Record<string, unknown>>(
       sql`SELECT ${VERSION_METADATA_COLUMNS} FROM artifact_versions WHERE artifact_id = ${artifactId} ORDER BY version DESC`,
@@ -3376,6 +3427,29 @@ export class Repo {
   }
 
   /** Exact proposal count for a status filter (never capped, unlike `listProposals`). */
+  /**
+   * Envelope metadata for the open proposals on one artifact, newest first. Explicit columns
+   * keep the staged content, files and compiled JS out of memory: a handoff names work to do,
+   * never the payload or a diff.
+   */
+  async listOpenProposalSummaries(artifactId: string, limit = 50): Promise<OpenProposalSummaryRow[]> {
+    const cap = Math.min(Math.max(Math.floor(limit), 1), 500);
+    const rows = await this.query.all<Record<string, unknown>>(
+      sql`SELECT id, base_version, title, summary, byte_size, created_at, status
+        FROM edit_proposals WHERE artifact_id = ${artifactId} AND status = 'open'
+        ORDER BY created_at DESC, id DESC LIMIT ${cap}`,
+    );
+    return rows.map((row) => ({
+      id: String(row.id),
+      baseVersion: num(row.base_version),
+      title: String(row.title),
+      summary: strOrNull(row.summary),
+      byteSize: num(row.byte_size),
+      createdAt: num(row.created_at),
+      status: String(row.status) as EditProposalStatus,
+    }));
+  }
+
   async countProposals(artifactId: string, options: { statuses?: string[] } = {}): Promise<number> {
     const filter = this.proposalStatusFilter(options.statuses ?? []);
     const row = await this.query.get<Record<string, unknown>>(
@@ -4234,6 +4308,23 @@ export class Repo {
   async listCheckRuns(artifactId: string): Promise<ArtifactCheckRun[]> {
     const rows = await this.query.all<Record<string, unknown>>(
       sql`SELECT * FROM artifact_check_runs WHERE artifact_id = ${artifactId} ORDER BY version ASC, recorded_at ASC`,
+    );
+    return rows.map(Repo.mapCheckRun);
+  }
+
+  /**
+   * The newest run(s) for one exact version, newest first. The handoff only needs the latest
+   * status, so it never walks other versions' history or loads the version payload.
+   */
+  async listLatestCheckRunsForVersion(
+    artifactId: string,
+    version: number,
+    limit = 1,
+  ): Promise<ArtifactCheckRun[]> {
+    const cap = Math.min(Math.max(Math.floor(limit), 1), 50);
+    const rows = await this.query.all<Record<string, unknown>>(
+      sql`SELECT * FROM artifact_check_runs WHERE artifact_id = ${artifactId} AND version = ${version}
+        ORDER BY recorded_at DESC, id DESC LIMIT ${cap}`,
     );
     return rows.map(Repo.mapCheckRun);
   }

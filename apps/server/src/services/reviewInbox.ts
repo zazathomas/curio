@@ -67,7 +67,7 @@ const DEFAULT_LIMIT = 50;
 const MAX_LIMIT = 100;
 
 /** The viewer's current principals, resolved once per request. */
-interface Viewer {
+export interface InboxViewer {
   userId: string;
   /** Primary email plus verified aliases, lower-cased. */
   emails: string[];
@@ -79,6 +79,9 @@ interface Viewer {
   artifactScope: string[] | null;
 }
 
+/** Local alias kept so the existing source methods keep their short parameter type. */
+type Viewer = InboxViewer;
+
 interface RawItem {
   item: InboxItem;
 }
@@ -88,6 +91,81 @@ type SignedIn = Actor & { userId: string };
 
 function compareNewest(a: RawItem, b: RawItem): number {
   return b.item.created_at - a.item.created_at || (a.item.id < b.item.id ? 1 : a.item.id > b.item.id ? -1 : 0);
+}
+
+/** Current principals of a signed-in viewer: emails, groups, and the folders they reach. */
+export async function resolveInboxViewer(
+  repo: Repo,
+  actor: Actor & { userId: string },
+  now = Date.now(),
+): Promise<InboxViewer> {
+  const emails = (await repo.allEmailsForUser(actor.userId)).map((email) => email.toLowerCase()).sort();
+  const groupIds = [...new Set(await groupIdsForActor(repo, actor))].sort();
+  const folderRoles = await folderRoleMap(repo, emails, now, groupIds);
+  return { userId: actor.userId, emails, groupIds, folderRoles, artifactScope: actor.artifactScope };
+}
+
+/**
+ * Effective role per artifact for the viewer, mirroring `resolveAccess` in
+ * `sharing.ts` (max of direct, group, and inherited folder grants; owner; workspace
+ * templates) but resolved in bulk for a page of candidates. Deleted, expired (unless held),
+ * and otherwise unreachable artifacts get no entry; anonymous public-link access never
+ * counts, because the inbox is a signed-in surface. Exported so the read-only handoff uses
+ * the same role predicate without going through the human-only inbox API.
+ */
+export async function inboxRolesFor(
+  repo: Repo,
+  viewer: InboxViewer,
+  artifacts: Artifact[],
+  now = Date.now(),
+): Promise<Map<string, Role>> {
+  const roles = new Map<string, Role>();
+  const live = artifacts.filter(
+    (artifact) =>
+      artifact.deletedAt === null && !(artifact.expiresAt !== null && artifact.expiresAt <= now && !artifact.legalHold),
+  );
+  if (live.length === 0) return roles;
+  const grantsByArtifact = new Map<string, Grant[]>();
+  for (const grant of await repo.listGrantsForArtifacts(live.map((artifact) => artifact.id))) {
+    const bucket = grantsByArtifact.get(grant.artifactId);
+    if (bucket) bucket.push(grant);
+    else grantsByArtifact.set(grant.artifactId, [grant]);
+  }
+  for (const artifact of live) {
+    if (artifact.ownerId === viewer.userId) {
+      roles.set(artifact.id, 'owner');
+      continue;
+    }
+    let direct: Role | null = null;
+    for (const grant of grantsByArtifact.get(artifact.id) ?? []) {
+      if (grant.status !== 'active' || (grant.expiresAt !== null && grant.expiresAt <= now)) continue;
+      const addressed =
+        grant.principalKind === 'group'
+          ? viewer.groupIds.includes(grant.principal)
+          : viewer.emails.includes(grant.principal.toLowerCase());
+      if (addressed) direct = maxRole(direct, grant.role as Role);
+    }
+    const inherited = artifact.folderId ? (viewer.folderRoles.get(artifact.folderId) ?? null) : null;
+    const effective = maxRole(direct, inherited);
+    if (effective) {
+      roles.set(artifact.id, effective);
+      continue;
+    }
+    if (
+      artifact.isTemplate &&
+      artifact.templateVisibility === 'workspace' &&
+      (!viewer.artifactScope || viewer.artifactScope.includes(artifact.slug))
+    ) {
+      roles.set(artifact.id, 'viewer');
+    }
+  }
+  return roles;
+}
+
+/** Same rule `ProposalService.merge` applies to a human: editor or owner, and only the owner under the proposal lock. */
+export function canReviewProposal(artifact: Artifact, role: Role | null): boolean {
+  if (!canPerform(role, 'review_proposal')) return false;
+  return !artifact.agentProposalLock || hasRole(role, 'owner');
 }
 
 export class ReviewInboxService {
@@ -424,67 +502,17 @@ export class ReviewInboxService {
 
   /** Current principals of the viewer: emails, groups, and the folders they reach. */
   private async viewer(actor: Actor & { userId: string }, now: number): Promise<Viewer> {
-    const emails = (await this.deps.repo.allEmailsForUser(actor.userId)).map((email) => email.toLowerCase()).sort();
-    const groupIds = [...new Set(await groupIdsForActor(this.deps.repo, actor))].sort();
-    const folderRoles = await folderRoleMap(this.deps.repo, emails, now, groupIds);
-    return { userId: actor.userId, emails, groupIds, folderRoles, artifactScope: actor.artifactScope };
+    return resolveInboxViewer(this.deps.repo, actor, now);
   }
 
-  /**
-   * Effective role per artifact for the viewer, mirroring `resolveAccess` in
-   * `sharing.ts` (max of direct, group, and inherited folder grants; owner; workspace
-   * templates) but resolved in bulk for a page of candidates. Deleted, expired (unless held),
-   * and otherwise unreachable artifacts get no entry; anonymous public-link access never
-   * counts, because the inbox is a signed-in surface.
-   */
+  /** Effective role per artifact for the viewer (shared with the handoff resource). */
   private async rolesFor(viewer: Viewer, artifacts: Artifact[], now: number): Promise<Map<string, Role>> {
-    const roles = new Map<string, Role>();
-    const live = artifacts.filter(
-      (artifact) =>
-        artifact.deletedAt === null && !(artifact.expiresAt !== null && artifact.expiresAt <= now && !artifact.legalHold),
-    );
-    if (live.length === 0) return roles;
-    const grantsByArtifact = new Map<string, Grant[]>();
-    for (const grant of await this.deps.repo.listGrantsForArtifacts(live.map((artifact) => artifact.id))) {
-      const bucket = grantsByArtifact.get(grant.artifactId);
-      if (bucket) bucket.push(grant);
-      else grantsByArtifact.set(grant.artifactId, [grant]);
-    }
-    for (const artifact of live) {
-      if (artifact.ownerId === viewer.userId) {
-        roles.set(artifact.id, 'owner');
-        continue;
-      }
-      let direct: Role | null = null;
-      for (const grant of grantsByArtifact.get(artifact.id) ?? []) {
-        if (grant.status !== 'active' || (grant.expiresAt !== null && grant.expiresAt <= now)) continue;
-        const addressed =
-          grant.principalKind === 'group'
-            ? viewer.groupIds.includes(grant.principal)
-            : viewer.emails.includes(grant.principal.toLowerCase());
-        if (addressed) direct = maxRole(direct, grant.role as Role);
-      }
-      const inherited = artifact.folderId ? (viewer.folderRoles.get(artifact.folderId) ?? null) : null;
-      const effective = maxRole(direct, inherited);
-      if (effective) {
-        roles.set(artifact.id, effective);
-        continue;
-      }
-      if (
-        artifact.isTemplate &&
-        artifact.templateVisibility === 'workspace' &&
-        (!viewer.artifactScope || viewer.artifactScope.includes(artifact.slug))
-      ) {
-        roles.set(artifact.id, 'viewer');
-      }
-    }
-    return roles;
+    return inboxRolesFor(this.deps.repo, viewer, artifacts, now);
   }
 
   /** Same rule `ProposalService.merge` applies to a human: editor or owner, and only the owner under the proposal lock. */
   private canReview(artifact: Artifact, role: Role | null): boolean {
-    if (!canPerform(role, 'review_proposal')) return false;
-    return !artifact.agentProposalLock || hasRole(role, 'owner');
+    return canReviewProposal(artifact, role);
   }
 
   /**

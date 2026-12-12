@@ -67,6 +67,7 @@ import { ServiceError } from '../services/errors.js';
 import { assertCan, resolveAccess } from '../services/sharing.js';
 import { CLIENT_NAME_HEADER, MCP_SESSION_HEADER } from '../middleware/auth.js';
 import type { BrowserCheckService } from '../services/browserChecks.js';
+import type { HandoffService } from '../services/handoff.js';
 import {
   MAX_BOUNDED_READ_LINES,
   MAX_BOUNDED_RESPONSE_BYTES,
@@ -82,6 +83,14 @@ import {
   summarizeDiff,
   unchangedReadPayload,
 } from '../services/boundedReads.js';
+import {
+  MCP_APP_MIME_TYPE,
+  MCP_APP_RESOURCE_URI,
+  appResultMeta,
+  attachAppPreview,
+  previewResourceHtml,
+  supportsMcpApps,
+} from '../services/mcpApp.js';
 
 /** 12 MiB MCP JSON-RPC body cap (accommodates 10 MiB artifact payloads + JSON escaping/envelope). */
 const MAX_MCP_BODY_BYTES = 12 * 1024 * 1024;
@@ -178,6 +187,8 @@ export interface McpDeps {
   proposals: ProposalService;
   /** Version-specific browser checks surfaced through `curio_get include_checks`. */
   checks: BrowserCheckService;
+  /** Compact `curio://{slug}/handoff` metadata projection for agents. */
+  handoff: HandoffService;
   logger: Logger;
 }
 
@@ -379,21 +390,27 @@ function fenceUntrustedJson(kind: string, payload: unknown): string {
 }
 
 /** Size the real envelope, including the request ID and JSON escaping in both representations. */
-function boundedResult(view: ArtifactView, params: BoundedReadParams, id: string | number): McpToolResult {
+function boundedResult(
+  view: ArtifactView,
+  params: BoundedReadParams,
+  id: string | number,
+  meta?: Record<string, unknown>,
+): McpToolResult {
   let observed = 0;
   for (let divisor = 1; divisor <= 256; divisor *= 2) {
     const projection = projectBoundedRead(view, params, divisor);
     const payload = boundedReadPayload(view, projection);
-    const meta = boundedReadTextMeta(payload);
+    const textMeta = boundedReadTextMeta(payload);
     const blocks = [projection.text];
     if (view.connector_tools.length > 0) {
       blocks.push(fenceUntrustedJson('connector_tools', view.connector_tools));
-      delete meta.connector_tools;
+      delete textMeta.connector_tools;
     }
-    blocks.push(JSON.stringify(meta, null, 2));
+    blocks.push(JSON.stringify(textMeta, null, 2));
     const result: McpToolResult = {
       content: [{ type: 'text', text: blocks.join('\n') }],
       structuredContent: payload,
+      ...(meta ? { _meta: meta } : {}),
     };
     observed = Buffer.byteLength(JSON.stringify({ jsonrpc: '2.0', id, result }));
     if (observed <= MAX_BOUNDED_RESPONSE_BYTES) return result;
@@ -1175,6 +1192,10 @@ function buildServer(deps: McpDeps, actor: Actor): BuiltServer {
   const sessionActor = (): Actor => ({ ...actor, clientName: clientName() });
 
   server.setRequestHandler(ListToolsRequestSchema, async () => {
+    // SEP-1865: only a host that negotiated the UI extension gets `_meta.ui`, and only
+    // the read-only tool this server ships a trusted preview for. Everyone else sees the
+    // exact legacy tool descriptors (text-only fallback).
+    const appHost = supportsMcpApps(server.getClientCapabilities());
     const tools = IMPLEMENTED_TOOLS.filter((tool) => hasScope(actor.scopes, MCP_TOOL_SCOPES[tool])).map((tool) => {
       const schema = toolSchemaFor(tool);
       return {
@@ -1182,6 +1203,9 @@ function buildServer(deps: McpDeps, actor: Actor): BuiltServer {
         description: schema.description,
         inputSchema: schema.inputSchema,
         annotations: MCP_TOOL_ANNOTATIONS[tool],
+        ...(appHost && tool === 'curio_get'
+          ? { _meta: { ui: { resourceUri: MCP_APP_RESOURCE_URI, visibility: ['model', 'app'] } } }
+          : {}),
       };
     });
     return { tools };
@@ -1358,6 +1382,8 @@ function buildServer(deps: McpDeps, actor: Actor): BuiltServer {
           // have to remember the version, and a newer current version never shifts it.
           const requestedVersion =
             input.version ?? (input.cursor ? parseReadCursor(input.cursor).version : undefined);
+          // A trusted static preview is offered only to a host that negotiated MCP Apps.
+          const appHost = supportsMcpApps(server.getClientCapabilities());
 
           if (ifSha256 !== undefined) {
             // Metadata-only projection: an unchanged payload is answered without ever
@@ -1368,7 +1394,12 @@ function buildServer(deps: McpDeps, actor: Actor): BuiltServer {
             });
             if (meta.version?.content_sha256 === ifSha256) {
               const normalizedMeta = { ...meta, url: new URL(meta.url, deps.config.baseUrl).toString() };
-              return ok(unchangedReadPayload(normalizedMeta, ifSha256));
+              const unchanged = ok(unchangedReadPayload(normalizedMeta, ifSha256));
+              // Metadata only: the source was never loaded, so the preview carries the pinned
+              // title/version/link without an excerpt.
+              return appHost
+                ? attachAppPreview(unchanged, normalizedMeta, deps.config.baseUrl, { includeText: false })
+                : unchanged;
             }
           }
 
@@ -1383,9 +1414,27 @@ function buildServer(deps: McpDeps, actor: Actor): BuiltServer {
           };
           const hasComments = input.include_comments === true;
           const hasPending = input.include_pending === true;
+          // A trusted static preview is offered only to a host that negotiated MCP Apps.
+          // The legacy `content`/`structuredContent` fields are never altered; preview data
+          // lives in `_meta` and is pinned to the exact version returned by this call.
+          const includePreviewText = input.include_content !== false;
+          const withPreview = (result: McpToolResult, includeText: boolean): McpToolResult =>
+            appHost
+              ? attachAppPreview(result, normalizedView, deps.config.baseUrl, { includeText })
+              : result;
 
           if (bounded) {
-            return boundedResult(normalizedView, { manifest, file: input.file, lineStart, lineEnd, search, cursor: input.cursor }, extra.requestId);
+            // A bounded read must not add source outside its requested range, so it carries
+            // only the pinned title/version/link, never an excerpt.
+            const previewMeta = appHost
+              ? appResultMeta(normalizedView, deps.config.baseUrl, { includeText: false }) ?? undefined
+              : undefined;
+            return boundedResult(
+              normalizedView,
+              { manifest, file: input.file, lineStart, lineEnd, search, cursor: input.cursor },
+              extra.requestId,
+              previewMeta,
+            );
           }
 
           const payload: Record<string, unknown> = { ...normalizedView };
@@ -1409,7 +1458,7 @@ function buildServer(deps: McpDeps, actor: Actor): BuiltServer {
             // Same service as REST `GET /checks`: server-sanitized enums and positions, so no fencing is needed.
             const checks = await deps.checks.list(current, slug, { version: normalizedView.version.version });
             payload.checks = checks;
-            if (!hasComments && !hasPending) return ok(payload);
+            if (!hasComments && !hasPending) return withPreview(ok(payload), includePreviewText);
           }
           if (hasComments || hasPending) {
             const { comments, ...safeView } = normalizedView;
@@ -1446,17 +1495,20 @@ function buildServer(deps: McpDeps, actor: Actor): BuiltServer {
             payload.untrusted = true;
             payload.untrusted_kinds = summaryKinds;
             // CO-4 / ED-4 / ST-6: fence user-entered comments and pending edit requests.
-            return {
-              content: [
-                {
-                  type: 'text',
-                  text: `${fencedBlocks.join('\n')}\n${JSON.stringify(summaryMeta, null, 2)}`,
-                },
-              ],
-              structuredContent: payload,
-            };
+            return withPreview(
+              {
+                content: [
+                  {
+                    type: 'text',
+                    text: `${fencedBlocks.join('\n')}\n${JSON.stringify(summaryMeta, null, 2)}`,
+                  },
+                ],
+                structuredContent: payload,
+              },
+              includePreviewText,
+            );
           }
-          return ok(payload);
+          return withPreview(ok(payload), includePreviewText);
         }
         case 'curio_diff': {
           const input = z
@@ -2165,6 +2217,13 @@ function buildServer(deps: McpDeps, actor: Actor): BuiltServer {
         description: 'Read one file from a multi-file bundle.',
         mimeType: 'text/plain',
       },
+      {
+        uriTemplate: 'curio://{slug}/handoff',
+        name: 'Artifact handoff',
+        description:
+          'Compact metadata handoff: pinned version and hash, manifest, latest change, outstanding work, checks, and dependency freshness.',
+        mimeType: 'text/plain',
+      },
     ],
   }));
 
@@ -2178,13 +2237,42 @@ function buildServer(deps: McpDeps, actor: Actor): BuiltServer {
       throw new Error('This token lacks the "curio:read" scope required to read resources.');
     }
     const uri = request.params.uri;
+    // SEP-1865: the fixed trusted app document. It is never listed as an artifact (so
+    // discovery pagination is unchanged) and contains no user content, but reading it still
+    // requires the same `curio:read` scope as every other resource.
+    if (uri === MCP_APP_RESOURCE_URI) {
+      return {
+        contents: [
+          {
+            uri,
+            mimeType: MCP_APP_MIME_TYPE,
+            text: previewResourceHtml(deps.config.baseUrl),
+            // No external origins, no nested frames, no permissions requested.
+            _meta: { ui: { csp: {}, prefersBorder: true } },
+          },
+        ],
+      };
+    }
     if (uri.includes('?') || uri.includes('#')) {
       throw new Error(
-        `Invalid resource URI "${uri}": query strings and fragments are not supported. Use curio://{slug}, curio://{slug}/v/{n}, or curio://{slug}/files/{path}.`,
+        `Invalid resource URI "${uri}": query strings and fragments are not supported. Use curio://{slug}, curio://{slug}/v/{n}, curio://{slug}/files/{path}, or curio://{slug}/handoff.`,
       );
     }
+    // The handoff is a metadata projection, not an artifact body: the service re-checks
+    // curio:read, this credential's live artifact allowlist, and the caller's effective role
+    // on every read, and denies a missing slug exactly like a forbidden one (AI-3, AC-8).
+    const handoffMatch = uri.match(/^curio:\/\/([^/]+)\/handoff$/);
+    if (handoffMatch) {
+      const handoff = await deps.handoff.read(
+        { ...actor, clientName: clientName() },
+        handoffMatch[1] ?? '',
+      );
+      return {
+        contents: [{ uri: handoff.uri, mimeType: 'text/plain', text: handoff.text }],
+      };
+    }
     const match = uri.match(/^curio:\/\/([^/]+)(?:\/v\/(\d+))?(?:\/files\/(.+))?$/);
-    if (!match) throw new Error(`Unsupported resource URI "${uri}". Use curio://{slug}, curio://{slug}/v/{n}, or curio://{slug}/files/{path}.`);
+    if (!match) throw new Error(`Unsupported resource URI "${uri}". Use curio://{slug}, curio://{slug}/v/{n}, curio://{slug}/files/{path}, or curio://{slug}/handoff.`);
     const [, slug, versionRaw, filePath] = match;
     if (actor.artifactScope && !actor.artifactScope.includes(slug ?? '')) {
       throw new Error(

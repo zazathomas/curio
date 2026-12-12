@@ -390,7 +390,8 @@ export function BrowserChecks({
 
       <p className="text-xs text-[var(--color-muted)]" data-testid="checks-scope-note">
         Checks observe startup only, in this browser. They do not exercise interactions, and a pass is
-        not a guarantee for other browsers or devices.
+        not a guarantee for other browsers or devices. Blank and accessibility hints are bounded
+        heuristics from the sampled DOM, never a visual or WCAG conformance judgment.
       </p>
     </section>
   );
