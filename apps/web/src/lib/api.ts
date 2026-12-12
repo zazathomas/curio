@@ -320,6 +320,18 @@ export interface RenderDoc {
   byok_allowed?: boolean;
 }
 
+/**
+ * One round trip that is enough to paint an artifact: metadata plus, for HTML/React, the
+ * exact-version sandbox document. Source-driven viewers carry their source in `artifact`.
+ * Comments, history, grants, and refresh state are never part of it.
+ */
+export interface ViewerDescriptor {
+  artifact: ArtifactView;
+  render_doc: RenderDoc | null;
+  /** Exact-version file names, even when `artifact.version.files` is omitted to avoid source transfer. */
+  file_manifest: string[];
+}
+
 export interface GroupSummary {
   id: string;
   name: string;
@@ -626,6 +638,23 @@ function renderDocCacheKey(slug: string, version?: number): string {
   return `${slug}@${version ?? 'latest'}`;
 }
 
+/** Seed the short-lived render-doc cache with a descriptor already fetched for this exact version. */
+export function primeRenderDoc(slug: string, version: number, doc: RenderDoc): void {
+  if (doc.slug !== slug || doc.version !== version) return;
+  prefetchedRenderDocs.set(renderDocCacheKey(slug, version), {
+    promise: Promise.resolve(doc),
+    expiresAt: Date.now() + RENDER_DOC_PREFETCH_TTL_MS,
+  });
+}
+
+/**
+ * Drop prefetched signed documents. Called when leaving an artifact so a remounting viewer can
+ * never reuse a render URL minted for a previous mount.
+ */
+export function clearRenderDocPrefetch(): void {
+  prefetchedRenderDocs.clear();
+}
+
 /**
  * Start fetching an artifact's render document before `<SandboxFrame>` mounts so the
  * iframe doesn't wait an extra React commit cycle after `getArtifact` resolves.
@@ -829,12 +858,26 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ forking_disabled: disabled }),
     }),
-  getArtifact: (slug: string, options: { version?: number; include_comments?: boolean } = {}): Promise<ArtifactView> => {
+  getArtifact: (
+    slug: string,
+    options: { version?: number; include_comments?: boolean; include_content?: boolean } = {},
+  ): Promise<ArtifactView> => {
     const search = new URLSearchParams();
     if (options.version) search.set('version', String(options.version));
     if (options.include_comments) search.set('include_comments', 'true');
+    if (options.include_content === false) search.set('include_content', 'false');
     const suffix = search.toString() ? `?${search.toString()}` : '';
     return request(`/api/v1/artifacts/${encodeURIComponent(slug)}${suffix}`);
+  },
+  /**
+   * Lightweight viewer bootstrap: metadata + the exact version's sandbox document for
+   * HTML/React, or the exact source for source-driven viewers. Never carries comments.
+   */
+  viewerDescriptor: (slug: string, version?: number): Promise<ViewerDescriptor> => {
+    const suffix = version ? `?version=${version}` : '';
+    return request<ViewerDescriptor>(
+      `/api/v1/artifacts/${encodeURIComponent(slug)}/viewer-descriptor${suffix}`,
+    );
   },
   renderDoc: (slug: string, version?: number): Promise<RenderDoc> => {
     const key = renderDocCacheKey(slug, version);

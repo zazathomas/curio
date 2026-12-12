@@ -90,6 +90,7 @@ import type { ArtifactService } from '../services/artifacts.js';
 import { ServiceError, authenticationRequired, invalidRequest } from '../services/errors.js';
 import { cacheHeaders, attachmentHeaders } from '../middleware/security.js';
 import { buildRenderDocument, cleanAssetIds } from '../services/render.js';
+import { loadViewerDescriptor, parseViewerVersion } from '../services/viewerDescriptor.js';
 import type { SharingService } from '../services/sharing.js';
 import type { CommentService } from '../services/comments.js';
 import type { ConfirmationService } from '../services/confirmations.js';
@@ -975,11 +976,7 @@ export function apiRoutes(deps: ApiDeps): Hono<AppEnv> {
   app.get('/api/v1/artifacts/:slug/render-doc', async (c) => {
     const actor = c.get('actor');
     const policy = await deps.policy.get();
-    const versionParam = new URL(c.req.url).searchParams.get('version');
-    const version = versionParam === null ? undefined : Number(versionParam);
-    if (versionParam !== null && (!Number.isInteger(version) || (version ?? 0) < 1)) {
-      throw invalidRequest('version must be a positive integer.');
-    }
+    const version = parseViewerVersion(new URL(c.req.url).searchParams.get('version'));
     if (!actor.userId && policy.POLICY_PUBLIC_LINKS) {
       const ipDenied = checkRateLimit(deps.limiter, RATE_LIMITS.publicReadIp, actor.ip ?? 'unknown');
       const artifactDenied = checkRateLimit(
@@ -1005,6 +1002,44 @@ export function apiRoutes(deps: ApiDeps): Hono<AppEnv> {
     c.header('Cache-Control', 'no-store');
     c.header('X-Content-Type-Options', 'nosniff');
     return c.json({ ...doc, slug: loaded.artifact.slug, title: loaded.artifact.title });
+  });
+
+  /**
+   * Lightweight viewer path: metadata plus, for an HTML/React artifact, the exact-version
+   * render document. Source-driven viewers (Markdown, slides, boards, code, …) receive their
+   * exact-version source in the same response because that source *is* what they render.
+   *
+   * Nothing secondary is attached: no comments, version history, grants, or refresh state.
+   * The browser fetches those independently, so an executable preview paints before they land.
+   */
+  app.get('/api/v1/artifacts/:slug/viewer-descriptor', async (c) => {
+    const actor = c.get('actor');
+    const slug = c.req.param('slug');
+    const requested = parseViewerVersion(new URL(c.req.url).searchParams.get('version'));
+    c.header('Cache-Control', 'no-store');
+    c.header('X-Content-Type-Options', 'nosniff');
+
+    // Anonymous public-link viewers are rate-limited exactly like render-doc, before any
+    // descriptor work is done.
+    if (!actor.userId) {
+      const policy = await deps.policy.get();
+      if (policy.POLICY_PUBLIC_LINKS) {
+        const ipDenied = checkRateLimit(deps.limiter, RATE_LIMITS.publicReadIp, actor.ip ?? 'unknown');
+        const artifactDenied = checkRateLimit(deps.limiter, RATE_LIMITS.publicReadArtifact, slug);
+        const denied = ipDenied ?? artifactDenied;
+        if (denied) {
+          c.header('Retry-After', String(denied.retryAfterSeconds));
+          return c.json({ error: 'rate_limited', retry_after: denied.retryAfterSeconds }, 429);
+        }
+      }
+    }
+    const descriptor = await loadViewerDescriptor(
+      { config: deps.config, repo: deps.repo, artifacts: deps.artifacts, policy: deps.policy },
+      actor,
+      slug,
+      requested,
+    );
+    return c.json(descriptor);
   });
 
   app.get('/api/v1/artifacts/:slug/download', async (c) => {

@@ -511,6 +511,8 @@ export function SandboxFrame({
           ref={iframeRef}
           title={`Artifact: ${doc.title}`}
           data-testid="artifact-frame"
+          data-render-mode={doc.mode}
+          data-render-version={doc.version}
           // Never add allow-same-origin / allow-top-navigation / allow-popups-to-escape-sandbox.
           sandbox="allow-scripts"
           referrerPolicy="no-referrer"
