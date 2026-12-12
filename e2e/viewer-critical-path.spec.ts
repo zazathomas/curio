@@ -208,6 +208,33 @@ test.describe('viewer critical path', () => {
     await expect(page.frameLocator('[data-testid="artifact-frame"]').getByTestId('viewer-marker')).toHaveText('two');
   });
 
+  test('a dirty HTML draft survives a failed live source rehydration', async ({ page, context }) => {
+    await signIn(context, 'viewer-html-raw-failed@example.com');
+    const artifact = await createArtifact(context.request, {
+      title: 'HTML raw failed source',
+      type: 'text/html',
+      content: HTML_ONE,
+    });
+    await page.goto(`/a/${artifact.slug}`);
+    await page.getByTestId('artifact-actions-menu').click();
+    await page.getByRole('menuitem', { name: /Raw source/ }).click();
+    const source = page.getByLabel('Artifact source');
+    await expect(source).toHaveValue(HTML_ONE);
+    await source.fill(HTML_ONE.replace('>one<', '>local draft<'));
+
+    // The live reload finds v2 metadata but cannot fetch its exact source. The dirty draft and
+    // the v1 frame/parent must survive; only the live badge may announce v2.
+    await page.route(
+      new RegExp(`/api/v1/artifacts/${artifact.slug}\\?version=2$`),
+      (route) => route.abort(),
+    );
+    await publish(context.request, artifact.slug, 1, HTML_TWO);
+    await expect(page.getByTestId('live-badge')).toBeVisible({ timeout: 10_000 });
+    await expect(source).toHaveValue(HTML_ONE.replace('>one<', '>local draft<'));
+    await expect(page.getByTestId('version-select-trigger')).toContainText('v1');
+    await expect(page.frameLocator('[data-testid="artifact-frame"]').getByTestId('viewer-marker')).toHaveText('one');
+  });
+
   test('an HTML raw save advances the parent version so a second save does not conflict', async ({ page, context }) => {
     await signIn(context, 'viewer-html-raw-save@example.com');
     const artifact = await createArtifact(context.request, {

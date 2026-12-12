@@ -356,6 +356,8 @@ export function ArtifactPage({ me }: ArtifactPageProps) {
   const [deletePermanent, setDeletePermanent] = useState(false);
   const activeSlugRef = useRef<string>(slug);
   activeSlugRef.current = slug;
+  /* Bumped on every slug/version navigation so a save continuation cannot apply to a new view. */
+  const navigationSeqRef = useRef(0);
   /* Dropping every response older than the newest navigation/reload is what keeps a stale
      descriptor or source read from repainting a different artifact or version. */
   const loadGateRef = useRef<ViewerRequestGate>(new ViewerRequestGate());
@@ -611,9 +613,12 @@ export function ArtifactPage({ me }: ArtifactPageProps) {
 
       // Executable descriptors omit source. If the raw/edit surface is open, fetch the exact
       // version's source before replacing state, so an open pane is never seeded with the
-      // metadata's empty body. A failed or mismatched read closes the surface instead.
+      // metadata's empty body. A failed or mismatched read only closes an untouched pane; a
+      // dirty draft keeps its text and current frame until the user resolves the conflict.
+      const sourceActive = editingRef.current || rawOpenRef.current;
+      const dirtySource = sourceActive && draftRef.current !== (versionRef.current?.content ?? '');
       if (
-        (editingRef.current || rawOpenRef.current) &&
+        sourceActive &&
         view.version &&
         isSandboxViewer(view.version.type) &&
         view.version.content === null
@@ -631,14 +636,14 @@ export function ArtifactPage({ me }: ArtifactPageProps) {
               renderDocMatches(descriptor.render_doc, view.slug, sourceView.version.version)
                 ? descriptor.render_doc
                 : null;
-          } else {
-            // A bundle or a mismatched reply cannot seed the raw editor; close it rather than
-            // showing an empty source pane over a different version.
+          } else if (!dirtySource) {
+            // A bundle or a mismatched reply cannot seed the raw editor; close only an untouched
+            // pane rather than showing an empty source over a different version.
             closeSourceSurface();
           }
         } catch {
           if (!gate.isCurrent(sequence) || activeSlugRef.current !== targetSlug) return;
-          closeSourceSurface();
+          if (!dirtySource) closeSourceSurface();
         }
       }
 
@@ -729,6 +734,7 @@ export function ArtifactPage({ me }: ArtifactPageProps) {
   useEffect(() => {
     if (prevSlugRef.current === slug) return;
     prevSlugRef.current = slug;
+    navigationSeqRef.current += 1;
     setArtifact(null);
     setVersion(null);
     setViewerDoc(null);
@@ -776,6 +782,7 @@ export function ArtifactPage({ me }: ArtifactPageProps) {
   useEffect(() => {
     // Navigating to another version closes source surfaces and rehydrates the exact source for
     // the version that is about to load. Responses from the old version are already invalid.
+    navigationSeqRef.current += 1;
     invalidateViewerReads();
     setUnsavedDialogOpen(false);
     setConflict(null);
@@ -1299,19 +1306,27 @@ export function ArtifactPage({ me }: ArtifactPageProps) {
 
   const save = async (): Promise<void> => {
     if (!artifact || !version) return;
+    const targetSlug = artifact.slug;
+    const targetVersion = version.version;
+    const navigation = navigationSeqRef.current;
     setSaveState('saving');
     setConflict(null);
     try {
-      const result = await api.updateArtifact(slug, {
+      await api.updateArtifact(targetSlug, {
         content: draft,
-        parent_version: version.version,
+        parent_version: targetVersion,
         change_note: `Edited in the browser by ${me?.user?.email ?? 'a teammate'}`,
       });
+      // The user navigated while the write was in flight: leave the new view alone. The
+      // descriptor that loaded it stays authoritative; never relabel it with this save.
+      if (navigationSeqRef.current !== navigation || activeSlugRef.current !== targetSlug) {
+        if (activeSlugRef.current === targetSlug) setSaveState('idle');
+        return;
+      }
       setSaveState('saved');
       setEditing(false);
       setLiveVersion(null);
       await load();
-      if (result.version) setVersion((current) => (current ? { ...current, version: result.version } : current));
     } catch (err) {
       setSaveState('idle');
       if (err instanceof ApiError && err.status === 409) {
