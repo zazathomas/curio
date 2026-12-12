@@ -1,0 +1,94 @@
+import type { ArtifactView, RenderDoc, VersionView } from './api';
+
+/**
+ * Viewer loading rules shared by the artifact page and the sandbox surface.
+ *
+ * The executable path is deliberately source-free: metadata from
+ * `GET /api/v1/artifacts/:slug/viewer-descriptor` never carries `content` or `files` for
+ * HTML/React, and the exact-version render document is the only source-bearing payload.
+ * Source-driven viewers (Markdown, slides, boards, code, CSV, SVG, …) render their source,
+ * so the descriptor carries that exact version instead.
+ *
+ * These helpers stay pure so the race guards can be tested without a browser.
+ */
+
+/** Types that paint from an assembled sandbox document rather than authored source. */
+export const SANDBOX_VIEW_TYPES: ReadonlySet<string> = new Set([
+  'text/html',
+  'application/vnd.curio.react',
+]);
+
+export function isSandboxViewer(type: string | null | undefined): boolean {
+  return typeof type === 'string' && SANDBOX_VIEW_TYPES.has(type);
+}
+
+/** True when the viewer needs the exact authored source to paint at all. */
+export function viewerNeedsSource(type: string | null | undefined): boolean {
+  return typeof type === 'string' && !isSandboxViewer(type);
+}
+
+/** Whether a version already carries the payload a source-driven viewer needs. */
+export function versionHasSource(
+  version: Pick<VersionView, 'content' | 'files'> | null | undefined,
+): boolean {
+  if (!version) return false;
+  return version.content !== null || version.files !== null;
+}
+
+/**
+ * A descriptor's render document is usable only for the artifact and version that asked for
+ * it. The server binds the document to the metadata read's resolved version, so a slug or
+ * version mismatch means the response is stale and must never replace the current frame.
+ */
+export function renderDocMatches(
+  doc: Pick<RenderDoc, 'slug' | 'version'> | null | undefined,
+  slug: string,
+  version: number | null | undefined,
+): boolean {
+  return Boolean(doc && version !== undefined && version !== null && doc.slug === slug && doc.version === version);
+}
+
+/** The exact version a descriptor painted, or null when it carries no version. */
+export function descriptorVersion(
+  artifact: Pick<ArtifactView, 'version'> | null | undefined,
+): number | null {
+  return artifact?.version?.version ?? null;
+}
+
+/**
+ * Whether an open source surface holds a local draft that must survive a descriptor reload.
+ * A draft that already matches either the version on screen or the incoming descriptor is not
+ * dirty: rehydrating it from the descriptor is lossless (this is the save/reload path).
+ */
+export function draftConflictsWithDescriptor(input: {
+  active: boolean;
+  draft: string;
+  currentSource: string | null | undefined;
+  descriptorSource: string | null | undefined;
+}): boolean {
+  if (!input.active) return false;
+  return input.draft !== (input.currentSource ?? '') && input.draft !== (input.descriptorSource ?? '');
+}
+
+/**
+ * Monotonic request gate for navigations and reloads. Only the newest token may apply its
+ * state; every earlier response is dropped after it lands, even for the same slug when the
+ * requested version changed.
+ */
+export class ViewerRequestGate {
+  private current = 0;
+
+  next(): number {
+    this.current += 1;
+    return this.current;
+  }
+
+  isCurrent(token: number): boolean {
+    return token === this.current;
+  }
+
+  /** Invalidate everything in flight (e.g. the page unmounted or access was revoked). */
+  invalidate(): void {
+    this.current += 1;
+  }
+}

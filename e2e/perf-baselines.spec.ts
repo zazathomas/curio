@@ -13,8 +13,11 @@
  *
  * Cold samples open a fresh browser context (empty HTTP cache); warm samples reload the same
  * page. Results are printed as one `PERF_BASELINES` JSON line and attached as a test
- * annotation so a run can be pasted into docs/performance-baselines.md. The assertions guard
- * structure and generous ceilings only: the numbers are a baseline, not a budget.
+ * annotation so a run can be pasted into docs/performance-baselines.md. Each view also prints a
+ * `PERF_BASELINES_COMPARISON` line: the measured p50/p75/p95 against the recorded Phase 1
+ * medians, plus whether the proposed Phase 3 targets (warm usable under 1 s, p75 LCP under
+ * 2.5 s, p75 INP under 200 ms) were met. The assertions guard structure and generous ceilings
+ * only: the numbers are a baseline, not a budget.
  */
 
 import { expect, test, type APIRequestContext, type Browser, type Page } from '@playwright/test';
@@ -339,6 +342,36 @@ interface ViewResult {
   warm: Record<string, Series | null>;
 }
 
+/** One recorded Phase 1 browser figure set, as published in docs/performance-baselines.md. */
+interface Phase1Record {
+  usable_ms: Series;
+  lcp_p75: number;
+  inp_p75: number;
+}
+
+/**
+ * The Phase 1 browser numbers this fixture compares against. They are the published capture on
+ * the same fixture and the same host class, so a later run can report a like-for-like delta; a
+ * machine that differs from the capture should read the shape, not the absolute milliseconds.
+ */
+const PHASE1_BASELINES: Record<string, { cold: Phase1Record; warm: Phase1Record }> = {
+  gallery_101_items: {
+    cold: { usable_ms: { samples: 5, p50: 96, p75: 130, p95: 153 }, lcp_p75: 132, inp_p75: 16 },
+    warm: { usable_ms: { samples: 5, p50: 43, p75: 46, p95: 47 }, lcp_p75: 52, inp_p75: 16 },
+  },
+  small_markdown: {
+    cold: { usable_ms: { samples: 5, p50: 399, p75: 411, p95: 475 }, lcp_p75: 432, inp_p75: 16 },
+    warm: { usable_ms: { samples: 5, p50: 340, p75: 347, p95: 348 }, lcp_p75: 364, inp_p75: 16 },
+  },
+  large_react_bundle: {
+    cold: { usable_ms: { samples: 5, p50: 520, p75: 568, p95: 585 }, lcp_p75: 504, inp_p75: 16 },
+    warm: { usable_ms: { samples: 5, p50: 398, p75: 410, p95: 439 }, lcp_p75: 380, inp_p75: 16 },
+  },
+};
+
+/** Proposed Phase 3 targets (curio-assessment.md 3.2), evaluated per view and load. */
+const TARGETS = { warm_usable_ms: 1_000, lcp_p75_ms: 2_500, inp_p75_ms: 200 } as const;
+
 /** One measured field across a sample set, or null for a field the view does not have. */
 function series(samples: Sample[], field: keyof Omit<Sample, never>): Series | null {
   const values = samples.map((sample) => sample[field]).filter((value): value is number => typeof value === 'number');
@@ -391,6 +424,74 @@ function expectWithin(samples: Sample[], field: 'usable_ms' | 'lcp_ms' | 'inp_ms
   }
 }
 
+interface TargetCheck {
+  target: number;
+  measured: number;
+  met: boolean;
+}
+
+interface LoadComparison {
+  measured: { usable_ms: Series; lcp_ms: Series; inp_ms: Series };
+  phase1: Phase1Record;
+  delta_pct: { usable_p50: number; usable_p75: number; usable_p95: number; lcp_p75: number; inp_p75: number };
+  targets: { warm_usable_ms: TargetCheck | null; lcp_p75_ms: TargetCheck; inp_p75_ms: TargetCheck };
+}
+
+interface Comparison {
+  view: string;
+  samples: { cold: number; warm: number };
+  loads: Record<'cold' | 'warm', LoadComparison>;
+}
+
+/** A missing series fails the report instead of dropping out of the comparison quietly. */
+function requireSeries(value: Series | null | undefined, label: string): Series {
+  if (value === null || value === undefined) throw new Error(`${label} was not measured`);
+  return value;
+}
+
+function percentDelta(measured: number, recorded: number): number {
+  return Math.round(((measured - recorded) / recorded) * 1_000) / 10;
+}
+
+function targetCheck(measured: number, target: number): TargetCheck {
+  return { target, measured, met: measured <= target };
+}
+
+/** The measured percentiles against the recorded Phase 1 medians and the proposed targets. */
+function compare(result: ViewResult): Comparison {
+  const recorded = PHASE1_BASELINES[result.view];
+  if (!recorded) throw new Error(`no recorded Phase 1 browser baseline for view ${result.view}`);
+  const loads = (['cold', 'warm'] as const).map((load) => {
+    const usable = requireSeries(result[load].usable_ms, `${result.view} ${load} usable`);
+    const lcp = requireSeries(result[load].lcp_ms, `${result.view} ${load} LCP`);
+    const inp = requireSeries(result[load].inp_ms, `${result.view} ${load} INP`);
+    const phase1 = recorded[load];
+    const comparison: LoadComparison = {
+      measured: { usable_ms: usable, lcp_ms: lcp, inp_ms: inp },
+      phase1,
+      delta_pct: {
+        usable_p50: percentDelta(usable.p50, phase1.usable_ms.p50),
+        usable_p75: percentDelta(usable.p75, phase1.usable_ms.p75),
+        usable_p95: percentDelta(usable.p95, phase1.usable_ms.p95),
+        lcp_p75: percentDelta(lcp.p75, phase1.lcp_p75),
+        inp_p75: percentDelta(inp.p75, phase1.inp_p75),
+      },
+      targets: {
+        // The proposed sub-second target is for the warm preview; cold loads have none.
+        warm_usable_ms: load === 'warm' ? targetCheck(usable.p75, TARGETS.warm_usable_ms) : null,
+        lcp_p75_ms: targetCheck(lcp.p75, TARGETS.lcp_p75_ms),
+        inp_p75_ms: targetCheck(inp.p75, TARGETS.inp_p75_ms),
+      },
+    };
+    return [load, comparison] as const;
+  });
+  return {
+    view: result.view,
+    samples: result.samples,
+    loads: Object.fromEntries(loads) as Record<'cold' | 'warm', LoadComparison>,
+  };
+}
+
 function report(result: ViewResult, external: string[], samples: Sample[]): void {
   expectWithin(samples, 'usable_ms', CEILINGS.usable_ms);
   expectWithin(samples, 'lcp_ms', CEILINGS.lcp_ms);
@@ -407,6 +508,18 @@ function report(result: ViewResult, external: string[], samples: Sample[]): void
       expect(warm, 'warm React usability p75').toBeLessThanOrEqual(1000);
     }
   }
+  const comparison = compare(result);
+  for (const load of ['cold', 'warm'] as const) {
+    for (const [metric, check] of Object.entries(comparison.loads[load].targets)) {
+      if (check && !check.met) {
+        console.warn(
+          `${result.view} ${load} ${metric}: ${check.measured} misses the proposed target ${check.target}`,
+        );
+      }
+    }
+  }
+  console.log(`PERF_BASELINES_COMPARISON ${JSON.stringify(comparison)}`);
+  test.info().annotations.push({ type: 'perf-baselines-comparison', description: JSON.stringify(comparison) });
   console.log(`PERF_BASELINES ${JSON.stringify(result)}`);
   test.info().annotations.push({ type: 'perf-baselines', description: JSON.stringify(result) });
 }
