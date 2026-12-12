@@ -4,6 +4,7 @@
  */
 
 import { randomBytes } from 'node:crypto';
+import path from 'node:path';
 import { z } from 'zod';
 import { localEmailSchema, type InviteDelivery } from '@curio/shared';
 
@@ -213,6 +214,11 @@ const envSchema = z.object({
     .string()
     .optional()
     .transform((value) => (value && value.trim().length > 0 ? value.trim() : '/data/assets')),
+  /**
+   * Local mail sink: with SMTP_HOST unset, messages are spooled as 0600 JSON files in this
+   * 0700 directory instead of being printed. Defaults to a `mail/` directory next to ASSETS_DIR.
+   */
+  EMAIL_SINK_DIR: optionalNonEmptyString,
   EXPORT_WORKER_TIMEOUT_MS: intFromEnv(30_000, 1_000),
   EXPORT_WORKER_MAX_MEMORY_MB: intFromEnv(512, 64),
   EXPORT_WORKER_MODE: z.enum(['process', 'queue']).default('process'),
@@ -281,6 +287,8 @@ export interface AppConfig extends Omit<Env, 'HOST' | 'SESSION_SECRET'> {
   modelModel: string;
   /** Effective retention window in days; 0 disables the sweeper (CM-8). */
   retentionDays: number;
+  /** Resolved local mail sink directory (`EMAIL_SINK_DIR`, or `mail/` beside `ASSETS_DIR`). */
+  emailSinkDir: string;
   supabase?: never;
 }
 
@@ -385,14 +393,19 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     );
   }
 
+  const emailSinkDir = values.EMAIL_SINK_DIR ?? path.join(path.dirname(values.ASSETS_DIR.replace(/\/+$/, '')), 'mail');
+
   if ((values.AUTH_MODE === 'magic_link' || values.AUTH_MODE === 'hybrid') && !values.SMTP_HOST) {
-    // Local development can still print links to stdout, but production teams need SMTP.
+    // Local development can still read links from the local mail sink, but production teams
+    // need SMTP: a spooled directory is no way to deliver sign-in links to real users.
     if (values.NODE_ENV === 'production') {
       throw new Error(
         `AUTH_MODE=${values.AUTH_MODE} in production requires SMTP_HOST (and SMTP_FROM) so magic links can be delivered.`,
       );
     }
-    console.warn('[curio] SMTP_HOST is unset; magic links will be printed to stdout and not emailed.');
+    console.warn(
+      `[curio] SMTP_HOST is unset; messages (including magic links) are spooled to the local mail sink at ${emailSinkDir} and not emailed.`,
+    );
   }
 
   // AUTH-7: SSO-only domains need an SSO sign-in to exist, or nobody from them can get in.
@@ -420,6 +433,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     modelBaseUrl: values.MODEL_BASE_URL ? values.MODEL_BASE_URL.replace(/\/+$/, '') : undefined,
     modelModel: values.MODEL_MODEL ?? 'gpt-4o-mini',
     retentionDays: values.RETENTION_DAYS,
+    emailSinkDir,
     gatewayMcpDefaultScopes: values.GATEWAY_MCP_DEFAULT_SCOPES.split(',')
       .map((scope) => scope.trim().toLowerCase())
       .filter((scope) => scope.length > 0),
@@ -474,7 +488,7 @@ function randomSecret(): string {
   return randomBytes(32).toString('base64url');
 }
 
-/** Magic links are available in magic_link, hybrid, and local (stdout) modes. */
+/** Magic links are available in magic_link, hybrid, and local (local mail sink) modes. */
 export function authModeSupportsMagicLink(mode: AuthMode): boolean {
   return mode === 'magic_link' || mode === 'hybrid' || mode === 'local';
 }

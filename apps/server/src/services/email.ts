@@ -2,27 +2,37 @@
  * Transactional email (EM-1..EM-3).
  *
  * Templates accept metadata only — never artifact content, raw API tokens, or tracking
- * pixels. Without SMTP configured (local mode) messages are logged to stdout so magic
- * links still work in a zero-config setup.
+ * pixels. Without SMTP configured (local mode) messages are spooled to a restricted local
+ * mail sink (a 0700 directory holding 0600 JSON files) instead of being printed, so magic
+ * links still work in a zero-config setup without ever reaching stdout or the structured log
+ * (AGENTS.md §2.8).
  */
 
 import type { AppConfig } from '../config.js';
 import type { Logger } from '../logger.js';
+import { randomUUID } from 'node:crypto';
+import type { Dirent } from 'node:fs';
+import { chmod, mkdir, readdir, readFile, rename, writeFile } from 'node:fs/promises';
+import path from 'node:path';
+import { z } from 'zod';
 import { artifactKindLabel } from '@curio/shared';
 
-export type EmailKind =
-  | 'magic_link'
-  | 'invitation'
-  | 'invitation_sso'
-  | 'sharing_changed'
-  | 'token_created'
-  | 'token_revoked'
-  | 'pending_confirmation'
-  | 'new_session'
-  | 'retention_notice'
-  | 'policy_change'
-  | 'comment_notification'
-  | 'mention_notification';
+export const EMAIL_KINDS = [
+  'magic_link',
+  'invitation',
+  'invitation_sso',
+  'sharing_changed',
+  'token_created',
+  'token_revoked',
+  'pending_confirmation',
+  'new_session',
+  'retention_notice',
+  'policy_change',
+  'comment_notification',
+  'mention_notification',
+] as const;
+
+export type EmailKind = (typeof EMAIL_KINDS)[number];
 
 export interface EmailMessage {
   to: string;
@@ -34,8 +44,25 @@ export interface EmailMessage {
 
 export interface SendResult {
   delivered: boolean;
-  transport: 'smtp' | 'stdout';
+  transport: 'smtp' | 'local_sink';
+  /** Correlates the send with its log entry and, on the local sink, its `<delivery_id>.json` file. */
+  deliveryId: string;
 }
+
+/** One message as spooled in the local sink. Holds sign-in links: never log or serve it. */
+export const spooledEmailSchema = z.object({
+  delivery_id: z.string().min(1),
+  created_at: z.number().int(),
+  kind: z.enum(EMAIL_KINDS),
+  to: z.string(),
+  subject: z.string(),
+  text: z.string(),
+  html: z.string(),
+});
+export type SpooledEmail = z.infer<typeof spooledEmailSchema>;
+
+const SINK_DIR_MODE = 0o700;
+const SINK_FILE_MODE = 0o600;
 
 function escapeHtml(value: string): string {
   return value
@@ -63,6 +90,8 @@ function button(href: string, label: string): string {
 
 export class EmailService {
   private transport: import('nodemailer').Transporter | null = null;
+  /** Stamp of the last spooled message; bumped past the wall clock so sends keep their order. */
+  private lastStamp = 0;
 
   constructor(
     private readonly config: AppConfig,
@@ -71,6 +100,11 @@ export class EmailService {
 
   get enabled(): boolean {
     return typeof this.config.SMTP_HOST === 'string' && this.config.SMTP_HOST.length > 0;
+  }
+
+  /** Directory that receives messages while SMTP is unconfigured (`EMAIL_SINK_DIR`). */
+  get sinkDir(): string {
+    return this.config.emailSinkDir;
   }
 
   private async getTransport(): Promise<import('nodemailer').Transporter | null> {
@@ -89,23 +123,87 @@ export class EmailService {
     return this.transport;
   }
 
+  /** Create the sink as an owner-only directory; an existing directory is tightened too. */
+  private async ensureSinkDir(): Promise<string> {
+    await mkdir(this.sinkDir, { recursive: true, mode: SINK_DIR_MODE });
+    // `mkdir` applies the mode under the process umask and never to a directory that already exists.
+    if (process.platform !== 'win32') await chmod(this.sinkDir, SINK_DIR_MODE);
+    return this.sinkDir;
+  }
+
+  /**
+   * Spool one message as an owner-only JSON file. The file is written under a temporary name
+   * and renamed into place, so a reader never observes a half-written message.
+   */
+  private async spool(message: EmailMessage, deliveryId: string): Promise<void> {
+    const dir = await this.ensureSinkDir();
+    // A strictly increasing stamp keeps two sends in the same millisecond in order.
+    this.lastStamp = Math.max(Date.now(), this.lastStamp + 1);
+    const record: SpooledEmail = {
+      delivery_id: deliveryId,
+      created_at: this.lastStamp,
+      kind: message.kind,
+      to: message.to,
+      subject: message.subject,
+      text: message.text,
+      html: message.html,
+    };
+    const partial = path.join(dir, `${deliveryId}.json.partial`);
+    await writeFile(partial, `${JSON.stringify(record, null, 2)}\n`, { mode: SINK_FILE_MODE, flag: 'wx' });
+    await rename(partial, path.join(dir, `${deliveryId}.json`));
+  }
+
+  /**
+   * Messages spooled in the local sink, oldest first. For local development and tooling
+   * only: the contents include sign-in links and must never be logged or served.
+   */
+  async listLocalMessages(): Promise<SpooledEmail[]> {
+    let entries: Dirent[];
+    try {
+      entries = await readdir(this.sinkDir, { withFileTypes: true });
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return [];
+      throw error;
+    }
+    const messages: SpooledEmail[] = [];
+    for (const entry of entries) {
+      if (!entry.isFile() || !entry.name.endsWith('.json')) continue;
+      const message = await this.readSpooled(path.join(this.sinkDir, entry.name));
+      if (message) messages.push(message);
+    }
+    return messages.sort((a, b) => a.created_at - b.created_at);
+  }
+
+  /** The spooled message in `file`, or undefined when the file is not one (any more). */
+  private async readSpooled(file: string): Promise<SpooledEmail | undefined> {
+    let value: unknown;
+    try {
+      value = JSON.parse(await readFile(file, 'utf8'));
+    } catch (error) {
+      // Removed since the listing, or not JSON at all: not a spooled message.
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT' || error instanceof SyntaxError) return undefined;
+      throw error;
+    }
+    const parsed = spooledEmailSchema.safeParse(value);
+    return parsed.success ? parsed.data : undefined;
+  }
+
   async send(message: EmailMessage): Promise<SendResult> {
+    const deliveryId = randomUUID();
     const transport = await this.getTransport();
+    if (!transport) {
+      try {
+        await this.spool(message, deliveryId);
+      } catch (error) {
+        this.logger.warn('email_local_sink', { delivery_id: deliveryId, kind: message.kind, status: 'failed' });
+        throw error;
+      }
+      // Delivery metadata only: never the recipient, subject, body or a link (AGENTS.md §2.8).
+      this.logger.info('email_local_sink', { delivery_id: deliveryId, kind: message.kind, status: 'spooled' });
+      return { delivered: false, transport: 'local_sink', deliveryId };
+    }
     const from = this.config.SMTP_FROM ?? `no-reply@${new URL(this.config.baseUrl).hostname}`;
     const fromName = this.config.SMTP_FROM_NAME ?? 'Curio';
-    if (!transport) {
-      // Local mode: print so the operator can follow the link. Metadata only.
-      this.logger.info('email_stdout', {
-        kind: message.kind,
-        to: message.to,
-        subject: message.subject,
-      });
-      if (this.config.LOG_LEVEL !== 'silent') {
-        // eslint-disable-next-line no-console -- local mode prints links instead of emailing.
-        console.log(`\n[curio:email:${message.kind}] to=${message.to}\n${message.text}\n`);
-      }
-      return { delivered: false, transport: 'stdout' };
-    }
     await transport.sendMail({
       from: `${fromName} <${from}>`,
       to: message.to,
@@ -113,10 +211,11 @@ export class EmailService {
       text: message.text,
       html: message.html,
       // No tracking pixels, no remote images (EM-3).
-      headers: { 'X-Curio-Kind': message.kind },
+      headers: { 'X-Curio-Kind': message.kind, 'X-Curio-Delivery-Id': deliveryId },
     });
-    this.logger.info('email_sent', { kind: message.kind, to: message.to });
-    return { delivered: true, transport: 'smtp' };
+    // Delivery metadata only, as on the local sink.
+    this.logger.info('email_sent', { delivery_id: deliveryId, kind: message.kind, status: 'sent' });
+    return { delivered: true, transport: 'smtp', deliveryId };
   }
 
   magicLink(input: { to: string; link: string; ttlMinutes: number; purpose: 'signin' | 'invite' | 'alias' }): EmailMessage {

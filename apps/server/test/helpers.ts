@@ -8,6 +8,7 @@ import { createDatabase, runMigrations, type Db } from '../src/db/index.js';
 import { Repo } from '../src/db/repo.js';
 import { createApp, type CurioApp } from '../src/index.js';
 import { createLogger, type Logger } from '../src/logger.js';
+import { rm } from 'node:fs/promises';
 
 export const TEST_POSTGRES_URL = process.env.TEST_DATABASE_URL;
 
@@ -35,6 +36,12 @@ export function testEnv(extra: Record<string, string | undefined> = {}): NodeJS.
     // Content-addressed asset writes need a writable directory in tests; isolate per fork
     // so parallel test files never delete each other's shared blobs.
     ASSETS_DIR: new URL(`../../../.data/test-assets-${process.pid}`, import.meta.url).pathname,
+    // Non-SMTP mail (sign-in links included) spools to the local sink: one fresh directory per
+    // config so no test reads another's messages. createHarness() removes its own on close().
+    EMAIL_SINK_DIR: new URL(
+      `../../../.data/test-mail-${process.pid}-${Math.random().toString(36).slice(2, 10)}`,
+      import.meta.url,
+    ).pathname,
   };
   const merged: Record<string, string | undefined> = { ...base, ...extra };
   // Postgres harnesses opt out of the default SQLite path.
@@ -134,6 +141,8 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
       // Stop background services (retention sweeps, collab rooms) before the DB goes away.
       await curio.close();
       await closeTestDb(db);
+      // Spooled messages can hold magic links: they do not outlive the harness.
+      await rm(config.emailSinkDir, { recursive: true, force: true });
     },
   };
 }

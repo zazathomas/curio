@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { loadConfig, isLoopbackHost } from '../src/config.js';
 
 const base = {
@@ -106,10 +106,49 @@ describe('config guards', () => {
     expect(relaxed.OIDC_REQUIRE_EMAIL_VERIFIED).toBe(false);
   });
 
-  it('requires SMTP in production magic-link mode', () => {
+  it('requires SMTP in production magic-link and hybrid modes', () => {
     expect(() => loadConfig({ ...base, NODE_ENV: 'production', AUTH_MODE: 'magic_link' })).toThrow(
       /SMTP_HOST/,
     );
+    expect(() =>
+      loadConfig({
+        ...base,
+        NODE_ENV: 'production',
+        AUTH_MODE: 'hybrid',
+        OIDC_ISSUER: 'https://issuer.example.com',
+        OIDC_CLIENT_ID: 'client',
+      }),
+    ).toThrow(/SMTP_HOST/);
+    // A local mail sink is a development aid, never a substitute for delivery.
+    expect(() =>
+      loadConfig({ ...base, NODE_ENV: 'production', AUTH_MODE: 'magic_link', EMAIL_SINK_DIR: '/data/mail' }),
+    ).toThrow(/SMTP_HOST/);
+  });
+
+  it('resolves the local mail sink from EMAIL_SINK_DIR or beside ASSETS_DIR', () => {
+    expect(loadConfig({ ...base, AUTH_MODE: 'local' }).emailSinkDir).toBe('/data/mail');
+    expect(loadConfig({ ...base, ASSETS_DIR: ' /srv/curio/assets/ ' }).emailSinkDir).toBe('/srv/curio/mail');
+    expect(loadConfig({ ...base, EMAIL_SINK_DIR: ' /var/lib/curio/mail ' }).emailSinkDir).toBe(
+      '/var/lib/curio/mail',
+    );
+    // Blank means unset, like every other optional directory.
+    expect(loadConfig({ ...base, EMAIL_SINK_DIR: '' }).emailSinkDir).toBe('/data/mail');
+  });
+
+  it('warns non-production magic-link mode about the local mail sink, not stdout', () => {
+    const warnings: string[] = [];
+    const warn = vi.spyOn(console, 'warn').mockImplementation((...args: unknown[]) => {
+      warnings.push(args.map(String).join(' '));
+    });
+    try {
+      expect(loadConfig({ ...base, EMAIL_SINK_DIR: '/tmp/curio-mail' }).emailSinkDir).toBe('/tmp/curio-mail');
+    } finally {
+      warn.mockRestore();
+    }
+    const warning = warnings.find((line) => line.includes('SMTP_HOST is unset'));
+    expect(warning).toContain('/tmp/curio-mail');
+    expect(warning).toContain('local mail sink');
+    expect(warning).not.toMatch(/stdout/i);
   });
 
   it('parses policy defaults and integer limits', () => {

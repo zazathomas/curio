@@ -9,7 +9,6 @@ import { afterEach, describe, expect, it } from 'vitest';
 import { createHarness, type Harness } from './helpers.js';
 import { agentRequest, createArtifact, grant, mintToken, signIn, webRequest, type Session } from './support.js';
 import { inviteKey } from '../src/services/sharing.js';
-import type { Logger } from '../src/logger.js';
 
 let harness: Harness | undefined;
 afterEach(async () => {
@@ -17,25 +16,10 @@ afterEach(async () => {
   harness = undefined;
 });
 
-function capturingLogger(): { logger: Logger; lines: string[] } {
-  const lines: string[] = [];
-  const make = (): Logger => ({
-    debug: (message, fields) => lines.push(`${message} ${JSON.stringify(fields ?? {})}`),
-    info: (message, fields) => lines.push(`${message} ${JSON.stringify(fields ?? {})}`),
-    warn: (message, fields) => lines.push(`${message} ${JSON.stringify(fields ?? {})}`),
-    error: (message, fields) => lines.push(`${message} ${JSON.stringify(fields ?? {})}`),
-    child: () => make(),
-  });
-  return { logger: make(), lines };
-}
-
-const EMAIL_STDOUT = 'email_stdout ';
-
-/** Recipients of invitation emails, in send order (SMTP is off in tests, so sends are logged). */
-function invitationRecipients(lines: string[]): string[] {
-  return lines
-    .filter((line) => line.startsWith(EMAIL_STDOUT) && line.includes('"kind":"invitation"'))
-    .map((line) => (JSON.parse(line.slice(EMAIL_STDOUT.length)) as { to: string }).to);
+/** Recipients of invitation emails, in send order (SMTP is off in tests, so sends are spooled). */
+async function invitationRecipients(h: Harness): Promise<string[]> {
+  const spooled = await h.curio.deps.email.listLocalMessages();
+  return spooled.filter((message) => message.kind === 'invitation').map((message) => message.to);
 }
 
 interface ShareResult {
@@ -78,8 +62,7 @@ describe('inviteKey', () => {
 
 describe('SharingService.invite email de-duplication', () => {
   it('collapses mixed-case and +tag variants into one invite sent to the first spelling seen', async () => {
-    const { logger, lines } = capturingLogger();
-    harness = await createHarness({ logger });
+    harness = await createHarness();
     const owner = await signIn(harness, 'dedupe-owner@example.com');
     const artifact = await createArtifact(harness, owner, { content: '# Dedupe\n' });
 
@@ -101,7 +84,7 @@ describe('SharingService.invite email de-duplication', () => {
     expect(grants.find((g) => g.principal === 'probe.tag+x@example.invalid')).toMatchObject({
       principalKind: 'email', role: 'viewer', status: 'pending',
     });
-    expect(invitationRecipients(lines)).toEqual(['probe.tag+x@example.invalid', 'probe@example.invalid']);
+    expect(await invitationRecipients(harness)).toEqual(['probe.tag+x@example.invalid', 'probe@example.invalid']);
 
     // The Share dialog sees the same two grants.
     const view = await webRequest(harness, owner, `/api/v1/artifacts/${artifact.slug}/sharing`);
@@ -109,8 +92,7 @@ describe('SharingService.invite email de-duplication', () => {
   });
 
   it('keeps distinct mailboxes as separate invites', async () => {
-    const { logger, lines } = capturingLogger();
-    harness = await createHarness({ logger });
+    harness = await createHarness();
     const owner = await signIn(harness, 'distinct-owner@example.com');
     const artifact = await createArtifact(harness, owner, { content: '# Distinct\n' });
 
@@ -127,12 +109,11 @@ describe('SharingService.invite email de-duplication', () => {
 
     const grants = await harness.repo.listGrants(artifact.id);
     expect(grants.map((g) => g.principal).sort()).toEqual([...emails].sort());
-    expect(invitationRecipients(lines)).toEqual(emails);
+    expect(await invitationRecipients(harness)).toEqual(emails);
   });
 
   it('re-uses the grant already on record for the mailbox instead of adding a second one', async () => {
-    const { logger, lines } = capturingLogger();
-    harness = await createHarness({ logger, env: { MAX_GRANTS_PER_ARTIFACT: '1' } });
+    harness = await createHarness({ env: { MAX_GRANTS_PER_ARTIFACT: '1' } });
     const owner = await signIn(harness, 'reuse-owner@example.com');
     const artifact = await createArtifact(harness, owner, { content: '# Reuse\n' });
 
@@ -151,7 +132,8 @@ describe('SharingService.invite email de-duplication', () => {
     const grants = await harness.repo.listGrants(artifact.id);
     expect(grants).toHaveLength(1);
     expect(grants[0]?.principal).toBe('probe@example.invalid');
-    expect(invitationRecipients(lines)).toEqual(['probe@example.invalid', 'probe@example.invalid']);
+    // The invitation carries the magic link, so the spooled copy is the only record of it.
+    expect(await invitationRecipients(harness)).toEqual(['probe@example.invalid', 'probe@example.invalid']);
 
     // A genuinely different mailbox still counts as new and trips the cap.
     const capped = await share(harness, owner, artifact.slug, ['other@example.invalid']);
@@ -161,8 +143,7 @@ describe('SharingService.invite email de-duplication', () => {
   });
 
   it('updates an active grant in place when a +tag variant is invited again, without emailing', async () => {
-    const { logger, lines } = capturingLogger();
-    harness = await createHarness({ logger });
+    harness = await createHarness();
     const owner = await signIn(harness, 'active-owner@example.com');
     const artifact = await createArtifact(harness, owner, { content: '# Active\n' });
     await grant(harness, artifact.id, 'probe@example.invalid', 'viewer');
@@ -176,7 +157,7 @@ describe('SharingService.invite email de-duplication', () => {
     const grants = await harness.repo.listGrants(artifact.id);
     expect(grants).toHaveLength(1);
     expect(grants[0]).toMatchObject({ principal: 'probe@example.invalid', status: 'active', role: 'editor' });
-    expect(invitationRecipients(lines)).toEqual([]);
+    expect(await invitationRecipients(harness)).toEqual([]);
   });
 
   it('re-uses an open agent share confirmation for the same mailbox (HL-2)', async () => {

@@ -1044,7 +1044,7 @@ export class CommentService {
         to: user.email,
         slug: artifact.slug,
         mentioner: actor.email ?? null,
-        transport: email.enabled ? 'smtp' : 'stdout',
+        transport: email.enabled ? 'smtp' : 'local_sink',
       });
       try {
         await email.send(
@@ -1121,7 +1121,7 @@ export class CommentService {
         to: address,
         slug: artifact.slug,
         version: comment.version,
-        transport: email.enabled ? 'smtp' : 'stdout',
+        transport: email.enabled ? 'smtp' : 'local_sink',
       });
       try {
         await email.send(
