@@ -316,7 +316,7 @@ npx -y curio-mcp logout
 ```
 
 - **Precedence:** explicit `CURIO_TOKEN` (with a required `CURIO_URL`) wins over a saved profile. A saved profile is used only when its normalized origin and path match the configured server; a mismatch fails with login instructions instead of sending a token to another origin.
-- **Expiry:** access tokens last 15 minutes and refresh when at most 60 seconds remain. Concurrent callers — including separate processes — serialize refresh through a `0600` lock file, so a rotated refresh token is never replayed (replay would revoke the whole token family). A `401` triggers one refresh-and-retry, and redirects outside the configured origin are refused.
+- **Expiry:** access tokens last 15 minutes and refresh when at most 60 seconds remain. Processes serialize refresh using a private directory with a unique owner marker. The 15-second deadline includes waiting, discovery and exchange; shorter probe deadlines also apply. A `401` triggers one refresh-and-retry. Requests retain the configured path prefix; redirects outside that path or origin are refused.
 - **Revocation:** a revoked or expired refresh token fails with `Session expired … Run curio-mcp login --url <url> again`; run the login command to recover.
 
 `curio-mcp doctor [--url <url>] [--json]` checks the connection before an agent run:
@@ -343,7 +343,7 @@ A metadata-only read (`include_content: false`) still transfers the whole versio
 
 - `manifest: true` lists bundle files with path, size, line count and SHA-256; `file` reads one validated bundle file; `line_start`/`line_end` read a line window; `search` returns case-sensitive literal matches; `cursor` continues the version that produced it.
 - Hard bounds per response: **64 KiB of source**, **2,000 lines**, **50 matching lines** (each clipped to 320 UTF-8 bytes), **200 manifest entries**, and a **256-character** search query. Pages never split a UTF-8 code point or surrogate pair; concatenating a file's pages reproduces it exactly.
-- Cursors are pinned to the version, file, line and offset that produced them. Later calls may omit `version` and still read those bytes; a different explicit version returns `409 read_cursor_conflict`, an unparseable cursor `400 invalid_cursor`, and a pruned version `404`.
+- Successful bounded pages fit 256 KiB of serialized JSON-RPC, including escaping and both representations. Pass `next_cursor` back as `cursor` with the artifact, repeating only the query for search. The cursor retains the file, ending line, position and version; a different explicit version returns `409 read_cursor_conflict`, an unparseable cursor `400 invalid_cursor`, and a pruned version `404`.
 - `if_sha256` returns metadata only when the payload is unchanged. It also preflights `curio_patch` beside the authoritative `parent_version` (`409 content_conflict` on mismatch).
 - `curio_diff` accepts `summary: true` for per-file addition/deletion counts without hunk text, and `file` to scope even a full diff to one bundle file.
 - Bounded and conditional reads are **source-only**. Combining them with `include_comments`, `include_pending` or `include_checks` returns `400 invalid_request` naming the incompatible field; use `curio_comments_list`, a separate `curio_get include_pending`, or `curio_get include_checks`.
@@ -367,7 +367,7 @@ curl -X POST -H "Authorization: Bearer $CURIO_TOKEN" \
 ```
 
 - Keys are 1–255 characters after trimming, cannot be empty, and cannot contain control characters.
-- The record lives for **24 hours** and is bound to the authenticated principal, operation, target and a stable hash of the input. Reusing a key with identical input replays the committed result without repeating audit rows, notifications, invite mail or other side effects; a retry re-checks current access and scope, so revoked access cannot recover a prior response.
+- REST and MCP fork and proposal retries use the same normalized command, whether the agent supplied a slug, URL or resource URI. The record lives for **24 hours** and is bound to the authenticated principal, operation, target and a stable hash of the input. Reusing a key with identical input replays the committed result without repeating audit rows, notifications, invite mail or other side effects; a retry re-checks current access and scope, so revoked access cannot recover a prior response.
 - Supported: create, fork, comment creation, proposal create/reapply/merge/reject, share, revoke, public-link toggle, single and bulk export, and `curio_set_governance` **only when `public` is the sole setting**. `curio_update`, `curio_patch`, restore, delete and storage writes do not accept a key — retry them under their `parent_version`, confirmation or precondition instead.
 - Errors: `400 invalid_idempotency_key` (rejected before any write), `409 idempotency_mismatch` (key reused with different input; start a new key), and `409 idempotency_conflict` (a concurrent claim is still in progress; retry shortly). Omitting the key keeps the old additive behavior.
 - The stdio connector never invents or replays keys itself. Reuse the same key when *you* retry a request whose response was lost; do not retry an uncertain mutation without one.

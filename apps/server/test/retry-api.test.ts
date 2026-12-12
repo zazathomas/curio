@@ -393,6 +393,33 @@ async function tool(
 }
 
 describe('MCP idempotency_key', () => {
+  it.each(['REST', 'MCP'])('replays equivalent fork and proposal commands starting at %s', async (first) => {
+    const h = await createApiHarness();
+    const owner = await signIn(h, 'cross-transport@example.com');
+    const token = await mintToken(h, owner.userId, ['curio:read', 'curio:write']);
+    const session = await openSession(h, token);
+    const source = await createArtifact(h, owner);
+    const { slug } = source;
+    for (const operation of ['fork', 'proposals']) {
+      const body = operation === 'fork' ? { title: 'Same fork' } : { title: 'Same proposal', base_version: 1, content: '# Proposed' };
+      const invokeRest = async () => {
+        const res = await rest(h, owner, '/api/v1/artifacts/' + slug + '/' + operation, { method: 'POST', key: operation, token, body });
+        expect(res.status).toBe(201);
+      };
+      const invokeMcp = async (artifact: string) => {
+        const result = await tool(h, token, session, operation === 'fork' ? 'curio_fork' : 'curio_propose', {
+          artifact, ...body, idempotency_key: operation,
+        });
+        expect(result.isError, String(result.data.error)).toBe(false);
+      };
+      if (first === 'REST') await invokeRest();
+      for (const ref of [slug, 'curio://' + slug, h.config.baseUrl + '/a/' + slug]) await invokeMcp(ref);
+      if (first === 'MCP') await invokeRest();
+    }
+    expect(await countForks(h, source.id)).toBe(1);
+    expect(await h.repo.listAudit({ artifactId: source.id, action: 'proposal.created' })).toHaveLength(1);
+  });
+
   it('replays keyed creates, forks, comments and proposals while unkeyed calls stay additive', async () => {
     const h = await createApiHarness();
     const owner = await signIn(h, 'mcp-retry-owner@example.com');

@@ -13,6 +13,7 @@ import {
   MAX_BOUNDED_READ_BYTES,
   MAX_BOUNDED_READ_LINES,
   MAX_BOUNDED_RESPONSE_BYTES,
+  MAX_READ_CURSOR_CHARS,
   MAX_SEARCH_MATCHES,
   MAX_SEARCH_QUERY_CHARS,
 } from '../src/services/boundedReads.js';
@@ -425,6 +426,65 @@ describe('bounded MCP reads (Phase 2)', () => {
     });
     expect(missingVersion.isError).toBe(true);
     expect(missingVersion.data.error).toBe('not_found');
+  });
+
+  it('resumes a maximum-length file and retains the explicit end across escaped and Unicode pages', async () => {
+    harness = await createHarness();
+    const owner = await signIn(harness, 'cursor-window@example.com');
+    const token = await mintToken(harness, owner.userId, ['curio:read', 'curio:write']);
+    const session = await openSession(harness, token);
+    const file = 'nested/'.repeat(72) + 'index.js';
+    expect(file.length).toBe(512);
+    const selected = '\t'.repeat(65536) + '🔥'.repeat(18000) + '\n' + '"\\'.repeat(35000);
+    const slug = await publishBundle(harness, token, session, {
+      'index.html': '<main>ok</main>', [file]: 'before\n' + selected + '\nafter',
+    });
+    let cursor: string | undefined;
+    const pages: string[] = [];
+    do {
+      const page = await call(harness, token, session, 'curio_get', {
+        artifact: slug, ...(cursor ? { cursor } : { file, line_start: 2, line_end: 3 }),
+      });
+      expect(page.isError).toBe(false);
+      expect(page.bytes).toBeLessThanOrEqual(MAX_BOUNDED_RESPONSE_BYTES);
+      const read = readData(page);
+      expect(read.file).toBe(file);
+      expect(Number(read.line_end)).toBeLessThanOrEqual(3);
+      const source = String(read.source);
+      expect(source).not.toMatch(LONE_SURROGATE);
+      expect(Buffer.byteLength(source)).toBeLessThanOrEqual(MAX_BOUNDED_READ_BYTES);
+      pages.push(source);
+      cursor = typeof read.next_cursor === 'string' ? read.next_cursor : undefined;
+      if (cursor) expect(cursor.length).toBeLessThanOrEqual(MAX_READ_CURSOR_CHARS);
+      expect(pages.length).toBeLessThan(12);
+    } while (cursor);
+    expect(pages.length).toBeGreaterThan(2);
+    expect(pages.join('') === selected).toBe(true);
+  });
+
+  it('pages a wide manifest and keeps a file-scoped search scoped on continuation', async () => {
+    harness = await createHarness({ env: { MAX_BUNDLE_FILES: '200' } });
+    const owner = await signIn(harness, 'cursor-manifest@example.com');
+    const token = await mintToken(harness, owner.userId, ['curio:read', 'curio:write']);
+    const session = await openSession(harness, token);
+    const files: Record<string, string> = { 'index.html': '<main>ok</main>', 'a.txt': 'hit\n'.repeat(51), 'z.txt': 'hit' };
+    for (let i = 0; i < 197; i++) files['p'.repeat(500) + i + '.js'] = 'ok';
+    const slug = await publishBundle(harness, token, session, files);
+    const paths: string[] = [];
+    let cursor: string | undefined;
+    do {
+      const page = await call(harness, token, session, 'curio_get', { artifact: slug, manifest: true, cursor });
+      expect(page.isError).toBe(false);
+      expect(page.bytes).toBeLessThanOrEqual(MAX_BOUNDED_RESPONSE_BYTES);
+      const read = readData(page);
+      paths.push(...(read.manifest as { path: string }[]).map((entry) => entry.path));
+      expect(paths.length).toBeLessThanOrEqual(200);
+      cursor = typeof read.next_cursor === 'string' ? read.next_cursor : undefined;
+    } while (cursor);
+    expect(paths).toEqual(Object.keys(files).sort());
+    const first = await call(harness, token, session, 'curio_get', { artifact: slug, file: 'a.txt', search: 'hit' });
+    const last = await call(harness, token, session, 'curio_get', { artifact: slug, search: 'hit', cursor: readData(first).next_cursor });
+    expect(readData(last).matches).toMatchObject([{ file: 'a.txt', line: 51 }]);
   });
 
   it('returns bounded search matches with continuations and fences', async () => {
@@ -907,6 +967,7 @@ describe('bounded read bounds configuration', () => {
       expect(properties, name).toHaveProperty(name);
     }
     expect(properties.search?.maxLength).toBe(MAX_SEARCH_QUERY_CHARS);
+    expect(properties.cursor?.maxLength).toBe(MAX_READ_CURSOR_CHARS);
 
     const diff = tools.find((tool) => tool.name === 'curio_diff')!;
     expect(diff.inputSchema.properties).toHaveProperty('summary');

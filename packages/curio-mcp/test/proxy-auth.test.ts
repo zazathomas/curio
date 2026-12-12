@@ -4,12 +4,14 @@
  * guidance, redirects never leak a bearer token, and doctor output is redacted.
  */
 
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdir, mkdtemp, readdir, rename, rm, utimes, writeFile } from 'node:fs/promises';
+import { spawn } from 'node:child_process';
+import { once } from 'node:events';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { PassThrough } from 'node:stream';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { writeCredentials, type StoredCredentials } from '../src/credentials.js';
+import { credentialsLockPath, readCredentials, writeCredentials, type StoredCredentials } from '../src/credentials.js';
 import { ensureAccessToken, safeFetch } from '../src/oauth-client.js';
 import {
   authorizedFetch,
@@ -145,6 +147,95 @@ describe('OAuth refresh serialization and revocation', () => {
       throw new Error(`unexpected request to ${url}`);
     };
   }
+
+  it('uses the profile prefix for discovery, exchange, API and MCP and refuses redirects out of it', async () => {
+    const baseUrl = SERVER + '/team';
+    await writeCredentials(credentials({ base_url: baseUrl, expires_at: 0 }));
+    const paths: string[] = [];
+    const fetchFn: typeof fetch = async (input, init) => {
+      const url = new URL(String(input));
+      paths.push(url.pathname);
+      if (url.pathname.endsWith('/oauth/token') || url.pathname.includes('.well-known')) {
+        return refreshFetch({ refreshes: 0 })(input, init);
+      }
+      return url.pathname.endsWith('/me') ? new Response(null, { status: 302, headers: { location: '/other/me' } }) : json({});
+    };
+    const provider = await createTokenProvider({ baseUrl, fetchFn });
+    await authorizedFetch(provider, '/mcp', { method: 'POST' }, fetchFn);
+    await expect(authorizedFetch(provider, '/api/v1/me', {}, fetchFn)).rejects.toThrow(/server path/);
+    expect(paths).toEqual(['/team/.well-known/oauth-authorization-server', '/team/oauth/token', '/team/mcp', '/team/api/v1/me']);
+  });
+
+  it('rejects an issuer outside the saved profile before exchanging a rotating token', async () => {
+    await writeCredentials(credentials({ expires_at: 0 }));
+    let requests = 0;
+    await expect(ensureAccessToken(async () => {
+      requests++;
+      return json({ issuer: SERVER + '/other', token_endpoint: SERVER + '/other/token' });
+    })).rejects.toThrow(/issuer/);
+    expect(requests).toBe(1);
+  });
+
+  it('reaps a stale lock from a terminated process but not a slow live holder', async () => {
+    await writeCredentials(credentials({ expires_at: 0 }));
+    const lock = credentialsLockPath();
+    const old = new Date(Date.now() - 60_000);
+    const child = spawn(process.execPath, ['-e', 'process.exit(0)']);
+    await once(child, 'exit');
+    const stale = async (pid: number) => {
+      const marker = path.join(lock, pid + '-' + 'a'.repeat(24));
+      await mkdir(lock, { mode: 0o700 });
+      await writeFile(marker, '', { mode: 0o600 });
+      await utimes(marker, old, old);
+    };
+    await stale(process.pid);
+    const counter = { refreshes: 0 };
+    await expect(ensureAccessToken(refreshFetch(counter), { signal: AbortSignal.timeout(100) })).rejects.toThrow();
+    expect(counter.refreshes).toBe(0);
+    expect(await readdir(lock)).toHaveLength(1);
+    await rm(lock, { recursive: true });
+    await stale(child.pid!);
+    await ensureAccessToken(refreshFetch(counter));
+    expect(counter.refreshes).toBe(1);
+    expect(await readdir(configDir)).not.toContain('credentials.lock');
+  });
+
+  it('does not overwrite a profile or unlink a successor lock after ownership changes', async () => {
+    await writeCredentials(credentials({ expires_at: 0 }));
+    const lock = credentialsLockPath();
+    const replacement = credentials({ base_url: SERVER + '/replacement' });
+    await expect(ensureAccessToken(async (input, init) => {
+      if (String(input).endsWith('/oauth/token')) {
+        await rename(lock, lock + '.old');
+        await mkdir(lock);
+        await writeFile(path.join(lock, 'successor'), '');
+        await writeCredentials(replacement);
+      }
+      return refreshFetch({ refreshes: 0 })(input, init);
+    })).rejects.toThrow(/changed during refresh/);
+    expect((await readCredentials())?.base_url).toBe(replacement.base_url);
+    expect(await readdir(lock)).toEqual(['successor']);
+  });
+
+  it('bounds a stalled refresh by the doctor probe deadline and releases the lock', async () => {
+    await writeCredentials(credentials({ expires_at: 0 }));
+    let aborted = false;
+    const code = await runDoctor({
+      timeoutMs: 150, writeOut: () => undefined,
+      fetchFn: async (input, init) => {
+        const url = String(input);
+        if (url.endsWith('/api/v1/me')) return json({}, 401);
+        if (url.includes('.well-known')) return json({}, 404);
+        if (!init?.signal) throw new Error('Missing deadline');
+        return new Promise<Response>((_, reject) => {
+          init.signal!.addEventListener('abort', () => { aborted = true; reject(new Error('deadline')); }, { once: true });
+        });
+      },
+    });
+    expect(code).toBe(1);
+    expect(aborted).toBe(true);
+    expect(await readdir(configDir)).not.toContain('credentials.lock');
+  });
 
   it('rotates once for concurrent callers whose access token has expired', async () => {
     await writeCredentials(credentials({ expires_at: Date.now() - 1_000 }));

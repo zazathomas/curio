@@ -12,7 +12,7 @@
  *    so long-lived streams never buffer a whole response body in memory;
  *  - bounded queues (outstanding server requests, pending client calls) with stdout
  *    backpressure, so a stalled reader cannot grow the process without limit;
- *  - session recovery: a `404` proves the request was not handled, so the connector
+ *  - session recovery: only a Curio-marked session 404 permits replay, so the connector
  *    re-initializes and replays only authorized resource subscriptions. A request whose
  *    connection dropped mid-flight is *never* replayed because it may already have mutated.
  *
@@ -40,6 +40,7 @@ export interface SseEvent {
 export const MAX_OUTSTANDING_SERVER_REQUESTS = 16;
 const DEFAULT_STANDALONE_RETRY_MS = 250;
 const DEFAULT_MAX_STANDALONE_RETRIES = 3;
+const MAX_EVENT_BYTES = 128 * 1024 * 1024; // Includes both representations of a legacy full artifact.
 const INTERNAL_ID_PREFIX = 'curio-mcp-internal-';
 
 /** The transport was closed (host EOF or an unrecoverable protocol error). */
@@ -79,6 +80,7 @@ export function createSseParser(onEvent: (event: SseEvent) => void): { push(chun
   let eventName: string | undefined;
   let eventId: string | undefined;
   let dataLines: string[] = [];
+  let eventBytes = 0;
 
   const flushEvent = (): void => {
     if (dataLines.length > 0) {
@@ -90,6 +92,7 @@ export function createSseParser(onEvent: (event: SseEvent) => void): { push(chun
     eventName = undefined;
     eventId = undefined;
     dataLines = [];
+    eventBytes = 0;
   };
 
   const handleLine = (line: string): void => {
@@ -97,6 +100,8 @@ export function createSseParser(onEvent: (event: SseEvent) => void): { push(chun
       flushEvent();
       return;
     }
+    eventBytes += Buffer.byteLength(line) + 1;
+    if (eventBytes > MAX_EVENT_BYTES) throw new TransportClosedError('MCP event exceeds the buffer limit.');
     if (line.startsWith(':')) return;
     const colon = line.indexOf(':');
     const field = colon === -1 ? line : line.slice(0, colon);
@@ -129,6 +134,7 @@ export function createSseParser(onEvent: (event: SseEvent) => void): { push(chun
       }
       buffer += text.replace(/\r\n?/g, '\n');
       drainLines();
+      if (eventBytes + Buffer.byteLength(buffer) > MAX_EVENT_BYTES) throw new TransportClosedError('MCP event exceeds the buffer limit.');
     },
     end(): void {
       if (carry) {
@@ -151,8 +157,8 @@ export function createSseParser(onEvent: (event: SseEvent) => void): { push(chun
  * Newline-delimited JSON writer for stdout with bounded buffering.
  *
  * `write()` never blocks: when the destination applies backpressure, lines queue up to
- * `maxQueuedLines`/`maxQueuedBytes` and `saturated` turns true so the producer (stdin
- * readline) can pause until `onDrain` fires. `flush()` resolves once everything is written.
+ * `maxQueuedLines`/`maxQueuedBytes`. A producer whose line does not fit must wait for
+ * `flush()` before trying again. The reader never discards an accepted response.
  */
 export class JsonLineWriter {
   private readonly queue: string[] = [];
@@ -179,25 +185,27 @@ export class JsonLineWriter {
     return this.options.maxQueuedBytes ?? 8 * 1024 * 1024;
   }
 
-  /** Write one JSON-RPC message as a single line. */
-  write(message: unknown): void {
-    if (this.closed) return;
+  /** False means the line was not accepted. Producers must wait for drain and retry. */
+  write(message: unknown): boolean {
+    if (this.closed) throw new TransportClosedError('MCP stdout is closed.');
     let line: string;
     try {
       line = `${JSON.stringify(message)}\n`;
     } catch {
-      this.options.onError?.(new Error('Could not serialize an outbound JSON-RPC message.'));
-      return;
+      throw new TransportClosedError('Could not serialize an outbound JSON-RPC message.');
     }
     if (this.waitingForDrain) {
+      const bytes = Buffer.byteLength(line);
+      if (this.queue.length >= this.maxQueuedLines || this.queuedBytes + bytes > this.maxQueuedBytes) return false;
       this.queue.push(line);
-      this.queuedBytes += line.length;
-      return;
+      this.queuedBytes += bytes;
+      return true;
     }
     if (!this.writeNow(line)) {
       this.waitingForDrain = true;
       this.armDrain();
     }
+    return true;
   }
 
   /** Producer should stop reading input until the next `onDrain`. */
@@ -254,7 +262,7 @@ export class JsonLineWriter {
   private drainQueue(): void {
     while (this.queue.length > 0 && !this.closed && !this.waitingForDrain) {
       const line = this.queue.shift() as string;
-      this.queuedBytes -= line.length;
+      this.queuedBytes -= Buffer.byteLength(line);
       if (!this.writeNow(line)) {
         this.waitingForDrain = true;
         this.armDrain();
@@ -281,7 +289,9 @@ export interface StreamableHttpTransportOptions {
   authorizedFetch?: ((path: string, init: RequestInit) => Promise<Response>) | undefined;
   fetchImpl?: typeof fetch;
   /** Receives every server→client message: responses, requests and notifications. */
-  deliver: (message: JsonRpcMessage) => void;
+  deliver: (message: JsonRpcMessage) => unknown;
+  /** Bound each exchange, not the long-lived subscription stream. */
+  requestTimeoutMs?: number;
   /** Tolerated failures (never credentials). */
   diagnostic?: (message: string) => void;
   /** Path handed to `authorizedFetch`; defaults to `/mcp`. */
@@ -293,6 +303,7 @@ export interface StreamableHttpTransportOptions {
 
 interface PendingClientRequest {
   key: string;
+  id: string | number;
   method: string;
   params: Record<string, unknown> | undefined;
   internal: boolean;
@@ -379,18 +390,22 @@ export class StreamableHttpTransport {
    */
   async send(message: JsonRpcMessage, options: TransportSendOptions = {}): Promise<void> {
     if (this.closed) throw new TransportClosedError('The Curio MCP transport is closed.');
+    if (this.recovery) await this.recovery;
     if (message.method === 'initialize') {
       this.initializeParams = message.params ?? {};
     } else if (message.method !== undefined && this.initializeParams === null) {
       throw new TransportClosedError('MCP initialize must be sent before any other message.');
     } else if (message.method === undefined && message.id !== undefined && message.id !== null) {
       // A reply from the host to a server→client request: no longer outstanding.
-      this.outstandingServer.delete(String(message.id));
+      this.outstandingServer.delete(JSON.stringify(message.id));
     }
 
     const tracked = this.trackOutbound(message, false);
     try {
       await this.exchangeWithRecovery(message, options, true, false);
+      if (tracked && !tracked.settled) throw missingReply();
+    } catch (error) {
+      if (!tracked?.settled) throw error; // never report a second outcome after a terminal reply
     } finally {
       if (tracked && !tracked.settled) this.pendingClient.delete(tracked.key);
     }
@@ -428,9 +443,10 @@ export class StreamableHttpTransport {
 
   private trackOutbound(message: JsonRpcMessage, internal: boolean): PendingClientRequest | null {
     if (message.method === undefined || message.id === undefined || message.id === null) return null;
-    const key = String(message.id);
+    const key = JSON.stringify(message.id);
     const tracked: PendingClientRequest = {
       key,
+      id: message.id,
       method: message.method,
       params: message.params,
       internal,
@@ -447,6 +463,7 @@ export class StreamableHttpTransport {
     const tracked = this.trackOutbound(message, true);
     try {
       await this.exchangeWithRecovery(message, {}, allowRecovery, true);
+      if (tracked && !tracked.settled) throw missingReply();
       return tracked;
     } finally {
       if (tracked && !tracked.settled) this.pendingClient.delete(tracked.key);
@@ -468,7 +485,10 @@ export class StreamableHttpTransport {
         'Curio lost this MCP session and it could not be re-established. Re-run the request.',
       );
     }
-    await this.recover();
+    // A delayed 404 from a previous generation must not tear down the replacement.
+    if (this.recovery) await this.recovery;
+    else if (usedSession === this.session) await this.recover();
+    if (!this.session || !this.initialized) throw new TransportClosedError('MCP recovery failed; reconnect before retrying.');
     // Open the event stream before replaying the request: a mutation that triggers a
     // resource notification must reach the host, not a not-yet-open stream.
     if (this.streamRequested) await this.startStandaloneStream();
@@ -483,12 +503,15 @@ export class StreamableHttpTransport {
     internal: boolean,
   ): Promise<boolean> {
     const isInitialize = message.method === 'initialize';
-    const init = this.requestInit(message, options.signal);
+    const deadline = AbortSignal.timeout(this.options.requestTimeoutMs ?? 120_000);
+    const signal = options.signal ? AbortSignal.any([options.signal, deadline]) : deadline;
+    signal.throwIfAborted();
+    const init = this.requestInit(message, signal);
     let response: Response;
     try {
       response = await this.performFetch(init);
     } catch (error) {
-      if (options.signal?.aborted || isAbortError(error)) throw error;
+      if (options.signal?.aborted) throw error;
       throw new TransportUncertainError(
         `Curio did not answer ${message.method ?? 'the request'}: ${describeError(error)}. ` +
           'The request may already have been applied, so it was not retried automatically.',
@@ -496,17 +519,13 @@ export class StreamableHttpTransport {
       );
     }
 
-    const responseSession = response.headers.get('mcp-session-id');
-    if (responseSession && responseSession !== this.session) {
-      this.session = responseSession;
-    }
-
     if (response.status === 404 && usedSession !== null && !isInitialize) {
-      // The Streamable HTTP spec reserves 404 on a valid-looking session id for "session
-      // gone": the server rejected the message before handling it, so replaying is safe.
       await discardBody(response);
-      return true;
+      if (response.headers.get('x-curio-mcp-session') === 'not-found') return true;
+      throw new TransportUncertainError('Unconfirmed HTTP 404. The request may already have been applied; it was not retried. Check the result before retrying.');
     }
+    // Only an initialize response can assign a session. A late POST cannot roll it back.
+    if (isInitialize && response.ok) this.session = response.headers.get('mcp-session-id');
     if (response.status === 401) {
       throw new TransportHttpError(401, await readBodyText(response));
     }
@@ -518,18 +537,20 @@ export class StreamableHttpTransport {
     const contentType = response.headers.get('content-type') ?? '';
     if (contentType.includes('text/event-stream')) {
       if (!response.ok) throw new TransportHttpError(response.status, await readBodyText(response));
-      await this.consumeSse(response, options.signal, internal);
+      await this.consumeSse(response, signal, internal, message.id);
       return false;
     }
 
-    const text = await response.text();
+    const text = await response.text().catch(() => { throw missingReply(); });
     if (contentType.includes('application/json') && text.trim().length > 0) {
+      let payload: unknown;
       try {
-        this.dispatchPayload(JSON.parse(text), internal);
+        payload = JSON.parse(text);
       } catch {
         if (!response.ok) throw new TransportHttpError(response.status, text);
-        this.options.diagnostic?.(`Ignoring an unparseable JSON response from Curio (HTTP ${response.status}).`);
+        throw missingReply();
       }
+      await this.dispatchPayload(payload, internal, message.id);
       return false;
     }
     if (!response.ok) throw new TransportHttpError(response.status, text);
@@ -561,46 +582,55 @@ export class StreamableHttpTransport {
     return this.fetchImpl(this.options.endpoint, init);
   }
 
-  private dispatchPayload(payload: unknown, internal: boolean): void {
+  private async dispatchPayload(payload: unknown, internal: boolean, expectedId?: JsonRpcMessage['id']): Promise<void> {
     if (Array.isArray(payload)) {
-      for (const item of payload) this.dispatchPayload(item, internal);
+      for (const item of payload) await this.dispatchPayload(item, internal, expectedId);
       return;
     }
     if (typeof payload === 'object' && payload !== null) {
-      this.dispatch(payload as JsonRpcMessage, internal);
+      const message = payload as JsonRpcMessage;
+      if (message.jsonrpc !== '2.0') return;
+      if ('method' in message && typeof message.method !== 'string') return;
+      if (message.method === undefined) {
+        if (message.id !== expectedId || ('result' in message) === ('error' in message)) return;
+        if ('error' in message) {
+          const error = message.error;
+          if (!error || typeof error !== 'object' || !('code' in error) || !Number.isInteger(error.code) ||
+              !('message' in error) || typeof error.message !== 'string') return;
+        }
+      }
+      await this.dispatch(message, internal);
     }
   }
 
   /** Route one server message: response bookkeeping, server requests, notifications, delivery. */
-  private dispatch(message: JsonRpcMessage, internal: boolean): void {
+  private async dispatch(message: JsonRpcMessage, internal: boolean): Promise<void> {
     const hasMethod = typeof message.method === 'string';
     const id = message.id;
 
     if (hasMethod && id !== undefined && id !== null) {
-      this.acceptServerRequest(message);
+      await this.acceptServerRequest(message);
       return;
     }
     if (hasMethod) {
       if (message.method === 'notifications/cancelled') {
         const cancelled = message.params?.requestId;
         if (typeof cancelled === 'number' || typeof cancelled === 'string') {
-          this.outstandingServer.delete(String(cancelled));
+          this.outstandingServer.delete(JSON.stringify(cancelled));
         }
       }
-      if (!internal) this.options.deliver(message);
+      if (!internal) await this.options.deliver(message);
       return;
     }
 
-    if (id !== undefined && id !== null) {
-      const pending = this.pendingClient.get(String(id));
-      if (pending) {
-        pending.settled = true;
-        pending.response = message;
-        this.pendingClient.delete(pending.key);
-        if (message.error === undefined || message.error === null) this.noteSucceeded(pending);
-      }
-    }
-    if (!internal) this.options.deliver(message);
+    if (id === undefined || id === null) return;
+    const pending = this.pendingClient.get(JSON.stringify(id));
+    if (!pending || pending.id !== id || pending.internal !== internal) return;
+    pending.settled = true;
+    pending.response = message;
+    this.pendingClient.delete(pending.key);
+    if (message.error === undefined) this.noteSucceeded(pending);
+    if (!internal) await this.options.deliver(message);
   }
 
   private noteSucceeded(pending: PendingClientRequest): void {
@@ -627,21 +657,21 @@ export class StreamableHttpTransport {
     }
   }
 
-  private acceptServerRequest(message: JsonRpcMessage): void {
-    const key = String(message.id);
+  private async acceptServerRequest(message: JsonRpcMessage): Promise<void> {
+    const key = JSON.stringify(message.id);
     const limit = this.options.maxOutstandingServerRequests ?? MAX_OUTSTANDING_SERVER_REQUESTS;
     if (this.outstandingServer.size >= limit) {
       this.options.diagnostic?.(
         `Refusing server request "${key}": ${this.outstandingServer.size} are already waiting for the host (limit ${limit}).`,
       );
-      void this.rejectServerRequest(
+      await this.rejectServerRequest(
         message.id,
         `The connector is already forwarding ${limit} concurrent server requests to its host; this one was refused.`,
       );
       return;
     }
     this.outstandingServer.add(key);
-    this.options.deliver(message);
+    await this.options.deliver(message);
   }
 
   private async rejectServerRequest(id: JsonRpcMessage['id'], reason: string): Promise<void> {
@@ -657,28 +687,32 @@ export class StreamableHttpTransport {
     }
   }
 
-  private async consumeSse(response: Response, signal: AbortSignal | undefined, internal: boolean): Promise<void> {
+  private async consumeSse(response: Response, signal: AbortSignal, internal: boolean, expectedId?: JsonRpcMessage['id']): Promise<void> {
     const reader = response.body?.getReader();
     if (!reader) return;
     const decoder = new TextDecoder();
-    const parser = createSseParser((event) => {
-      const data = event.data.trim();
-      if (data.length === 0) return; // priming/keep-alive event
-      try {
-        this.dispatchPayload(JSON.parse(data), internal);
-      } catch {
-        this.options.diagnostic?.('Ignoring an unparseable event from a Curio event stream.');
-      }
-    });
+    const events: string[] = [];
+    const parser = createSseParser(({ data }) => events.push(data));
     try {
       for (;;) {
         const { done, value } = await reader.read();
+        parser.push(decoder.decode(value, { stream: !done }));
+        if (done) parser.end();
+        for (const event of events) {
+          if (!event.trim()) continue;
+          let payload: unknown;
+          try { payload = JSON.parse(event); } catch {
+            this.options.diagnostic?.('Ignoring an unparseable event from a Curio event stream.');
+            continue;
+          }
+          await this.dispatchPayload(payload, internal, expectedId);
+          if (expectedId != null && !this.pendingClient.has(JSON.stringify(expectedId))) return;
+        }
+        events.length = 0;
         if (done) break;
-        if (value) parser.push(decoder.decode(value, { stream: true }));
       }
-      parser.end();
     } catch (error) {
-      if (signal?.aborted) throw error;
+      if (signal.aborted && signal.reason?.name !== 'TimeoutError') throw error;
       throw new TransportUncertainError(
         `The Curio response stream ended unexpectedly: ${describeError(error)}. The request may already have been applied.`,
         { cause: error },
@@ -690,8 +724,8 @@ export class StreamableHttpTransport {
 
   private async startStandaloneStream(): Promise<void> {
     if (this.closed || !this.streamRequested || this.session === null) return;
-    if (this.streamAbort !== null) return;
     if (this.streamOpening !== null) return this.streamOpening;
+    if (this.streamAbort !== null) return;
     if (this.recovery !== null) return;
     const opening = this.openStandalone(0).finally(() => {
       if (this.streamOpening === opening) this.streamOpening = null;
@@ -701,7 +735,7 @@ export class StreamableHttpTransport {
   }
 
   private async openStandalone(attempt: number): Promise<void> {
-    if (this.closed || !this.streamRequested || this.session === null || this.recovery !== null) return;
+    if (this.closed || !this.streamRequested || this.session === null || this.recovery !== null || this.streamAbort) return;
     const session = this.session;
     const controller = new AbortController();
     this.streamAbort = controller;
@@ -713,25 +747,30 @@ export class StreamableHttpTransport {
     if (this.protocolVersion !== null) headers['mcp-protocol-version'] = this.protocolVersion;
 
     let response: Response;
+    const timer = setTimeout(() => controller.abort(), this.options.requestTimeoutMs ?? 120_000);
+    timer.unref();
     try {
       response = await this.performFetch({ method: 'GET', headers, signal: controller.signal });
     } catch {
       if (this.streamAbort === controller) this.streamAbort = null;
-      if (this.closed || controller.signal.aborted) return;
+      if (this.closed || this.session !== session) return;
       this.options.diagnostic?.(
         'Could not open the Curio event stream; server requests (elicitations, resource updates) will not arrive until it reconnects.',
       );
       this.scheduleStreamRetry(attempt);
       return;
+    } finally {
+      clearTimeout(timer);
     }
 
-    if (response.status === 404) {
+    if (response.status === 404 && response.headers.get('x-curio-mcp-session') === 'not-found') {
       await discardBody(response);
       if (this.streamAbort === controller) this.streamAbort = null;
-      if (!this.closed) {
+      if (!this.closed && !controller.signal.aborted && this.session === session) {
         await this.recover().catch((error: unknown) => {
           this.options.diagnostic?.(`Curio session recovery failed: ${describeError(error)}`);
         });
+        this.scheduleStreamRetry(attempt);
       }
       return;
     }
@@ -750,34 +789,13 @@ export class StreamableHttpTransport {
   }
 
   private async pumpStandalone(response: Response, controller: AbortController): Promise<void> {
-    const reader = response.body?.getReader();
-    if (!reader) {
-      if (this.streamAbort === controller) this.streamAbort = null;
-      return;
-    }
-    const decoder = new TextDecoder();
-    const parser = createSseParser((event) => {
-      const data = event.data.trim();
-      if (data.length === 0) return;
-      try {
-        this.dispatchPayload(JSON.parse(data), false);
-      } catch {
-        this.options.diagnostic?.('Ignoring an unparseable event from the Curio event stream.');
-      }
-    });
     try {
-      for (;;) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        if (value) parser.push(decoder.decode(value, { stream: true }));
-      }
-      parser.end();
+      await this.consumeSse(response, controller.signal, false);
     } catch {
       if (!controller.signal.aborted) {
         this.options.diagnostic?.('The Curio event stream was interrupted; reconnecting.');
       }
     } finally {
-      await reader.cancel().catch(() => undefined);
       if (this.streamAbort === controller) this.streamAbort = null;
       if (!this.closed && !controller.signal.aborted) this.scheduleStreamRetry(0);
     }
@@ -827,7 +845,7 @@ export class StreamableHttpTransport {
     this.initialized = false;
 
     this.recoveryCounter += 1;
-    await this.transmitInternal(
+    const initialized = await this.transmitInternal(
       {
         jsonrpc: '2.0',
         id: `${INTERNAL_ID_PREFIX}recover-${this.recoveryCounter}`,
@@ -836,6 +854,9 @@ export class StreamableHttpTransport {
       },
       false,
     );
+    if (!this.session || !this.initialized || initialized?.response?.error) {
+      throw new TransportClosedError('Curio did not establish a replacement session.');
+    }
     await this.transmitInternal({ jsonrpc: '2.0', method: 'notifications/initialized' }, false);
 
     // Replay only subscriptions that were authorized before the session was lost; anything
@@ -862,10 +883,9 @@ export class StreamableHttpTransport {
   }
 }
 
-function isAbortError(error: unknown): boolean {
-  return error instanceof Error && (error.name === 'AbortError' || error.name === 'TimeoutError');
+function missingReply(): TransportUncertainError {
+  return new TransportUncertainError('Missing terminal JSON-RPC response. The request may already have been applied; it was not retried.');
 }
-
 function describeError(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }

@@ -7,13 +7,15 @@
  */
 
 import { createHash, randomBytes } from 'node:crypto';
-import { mkdir, open, rm, stat } from 'node:fs/promises';
+import { mkdir, readdir, rename, rm, rmdir, stat, writeFile } from 'node:fs/promises';
+import { setTimeout as delay } from 'node:timers/promises';
 import { createServer } from 'node:http';
 import { spawn } from 'node:child_process';
 import type { AddressInfo } from 'node:net';
 import {
   credentialsDir,
   credentialsLockPath,
+  normalizeServerUrl,
   readCredentials,
   writeCredentials,
   type StoredCredentials,
@@ -70,13 +72,20 @@ export async function safeFetch(
   fetchFn: FetchLike = fetch,
 ): Promise<Response> {
   const base = new URL(baseUrl.endsWith('/') ? baseUrl : `${baseUrl}/`);
-  const initial = new URL(input, base);
+  // Connector paths are rooted at the configured application, not the host root.
+  const initial = new URL(input.startsWith('/') && !input.startsWith('//') ? '.' + input : input, base);
+  const checkPath = (url: URL): void => {
+    if (!url.pathname.startsWith(base.pathname) || url.username || url.password) {
+      throw new CliAuthError('Refusing a request outside the configured Curio server path. Check CURIO_URL.');
+    }
+  };
   if (initial.origin !== base.origin) {
     throw new CliAuthError(
       `Refusing to send Curio credentials to ${initial.origin}: they are only sent to ${base.origin}.`,
     );
   }
 
+  checkPath(initial);
   let url = initial.href;
   let method = (init.method ?? 'GET').toUpperCase();
   let body = init.body;
@@ -99,6 +108,7 @@ export async function safeFetch(
           'Point CURIO_URL at the final server URL instead.',
       );
     }
+    checkPath(next);
     if (method !== 'GET' && method !== 'HEAD') {
       throw new CliAuthError(
         `Refusing to replay ${method} ${new URL(url).pathname} after a redirect to ${next.pathname}; ` +
@@ -120,7 +130,7 @@ export async function safeFetch(
 }
 
 export async function discover(baseUrl: string, fetchFn?: FetchLike): Promise<OAuthMetadata> {
-  const base = baseUrl.replace(/\/+$/, '');
+  const base = normalizeServerUrl(baseUrl);
   try {
     const response = await safeFetch(
       base,
@@ -128,8 +138,15 @@ export async function discover(baseUrl: string, fetchFn?: FetchLike): Promise<OA
       { headers: { accept: 'application/json' } },
       fetchImpl(fetchFn),
     );
-    if (response.ok) return (await response.json()) as OAuthMetadata;
-  } catch {
+    if (response.ok) {
+      const metadata = (await response.json()) as OAuthMetadata;
+      if (normalizeServerUrl(metadata.issuer) !== base) {
+        throw new CliAuthError('Curio OAuth discovery issuer does not match the configured server profile.');
+      }
+      return { ...metadata, issuer: base };
+    }
+  } catch (error) {
+    if (error instanceof CliAuthError) throw error;
     /* fall back to conventional endpoints below */
   }
   return {
@@ -411,68 +428,68 @@ export async function loginDevice(options: LoginDeviceOptions): Promise<StoredCr
 const LOCK_STALE_MS = 30_000;
 const LOCK_TIMEOUT_MS = 15_000;
 
-let inProcessRefreshQueue: Promise<void> = Promise.resolve();
-
-async function withInProcessMutex<T>(fn: () => Promise<T>): Promise<T> {
-  const previous = inProcessRefreshQueue;
-  let release!: () => void;
-  inProcessRefreshQueue = new Promise<void>((resolve) => {
-    release = resolve;
-  });
-  await previous;
+// Install a nonempty, private directory atomically. Each owner removes only its own
+// nonce-named marker, so a delayed cleanup cannot unlink a successor's lock.
+async function releaseLock(lock: string, marker: string): Promise<void> {
   try {
-    return await fn();
-  } finally {
-    release();
+    await rm(lock + '/' + marker);
+    await rmdir(lock);
+  } catch (error) {
+    if (!['ENOENT', 'ENOTEMPTY', 'EEXIST'].includes((error as NodeJS.ErrnoException).code ?? '')) throw error;
   }
 }
 
-async function withCredentialsLock<T>(fn: () => Promise<T>): Promise<T> {
-  return withInProcessMutex(async () => {
-    const dir = credentialsDir();
-    await mkdir(dir, { recursive: true, mode: 0o700 });
-    const lockPath = credentialsLockPath();
-    const deadline = Date.now() + LOCK_TIMEOUT_MS;
-    let acquired = false;
-    while (!acquired) {
+async function reapAbandonedLock(lock: string): Promise<void> {
+  try {
+    const [marker] = await readdir(lock);
+    const match = marker?.match(/^(\d+)-[a-f0-9]{24}$/);
+    if (!marker || !match) return;
+    const info = await stat(lock + '/' + marker);
+    if (Date.now() - info.mtimeMs <= LOCK_STALE_MS) return;
+    try {
+      process.kill(Number(match[1]), 0); // A slow live refresh must never lose ownership.
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ESRCH') await releaseLock(lock, marker);
+    }
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+  }
+}
+
+async function withCredentialsLock<T>(signal: AbortSignal, fn: () => Promise<T>): Promise<T> {
+  await mkdir(credentialsDir(), { recursive: true, mode: 0o700 });
+  const lock = credentialsLockPath();
+  const marker = process.pid + '-' + randomBytes(12).toString('hex');
+  const staging = lock + '.' + marker;
+  await mkdir(staging, { mode: 0o700 });
+  try {
+    await writeFile(staging + '/' + marker, '', { flag: 'wx', mode: 0o600 });
+    for (;;) {
+      signal.throwIfAborted();
       try {
-        const handle = await open(lockPath, 'wx', 0o600);
-        try {
-          await handle.writeFile(JSON.stringify({ pid: process.pid, ts: Date.now() }));
-        } finally {
-          await handle.close();
-        }
-        acquired = true;
+        await rename(staging, lock);
+        break;
       } catch (error) {
         const code = (error as NodeJS.ErrnoException).code;
-        if (code !== 'EEXIST') throw error;
-        try {
-          const info = await stat(lockPath);
-          if (Date.now() - info.mtimeMs > LOCK_STALE_MS) {
-            await rm(lockPath, { force: true });
-            continue;
-          }
-        } catch {
-          continue;
-        }
-        if (Date.now() >= deadline) {
-          throw new CliAuthError(
-            `Timed out waiting for credential refresh lock (${lockPath}). Remove the lockfile if no other curio process is running.`,
-          );
-        }
-        const delayMs = 25 + Math.floor(Math.random() * 50);
-        await new Promise((resolve) => setTimeout(resolve, delayMs));
+        if (!['EEXIST', 'ENOTEMPTY', 'EPERM'].includes(code ?? '')) throw error;
+        await reapAbandonedLock(lock);
+        await delay(25 + Math.floor(Math.random() * 50), undefined, { signal });
       }
     }
-    try {
-      return await fn();
-    } finally {
-      await rm(lockPath, { force: true }).catch(() => undefined);
-    }
-  });
+  } catch (error) {
+    await rm(staging, { recursive: true, force: true });
+    throw error;
+  }
+  try {
+    signal.throwIfAborted();
+    return await fn();
+  } finally {
+    await releaseLock(lock, marker);
+  }
 }
 
 export interface EnsureAccessTokenOptions {
+  signal?: AbortSignal | undefined;
   /** Force a refresh only when the stored access token still equals this stale value. */
   forceIfToken?: string | undefined;
   /** Minimum remaining validity before refreshing (default: 60_000 ms). */
@@ -494,16 +511,25 @@ export async function ensureAccessToken(
     (forceIfToken !== undefined && initial.access_token === forceIfToken);
   if (!needsRefresh) return initial;
 
-  return withCredentialsLock(async () => {
+  const deadline = AbortSignal.timeout(LOCK_TIMEOUT_MS);
+  const signal = options?.signal ? AbortSignal.any([options.signal, deadline]) : deadline;
+  const boundedFetch: FetchLike = (url, init) => {
+    signal.throwIfAborted();
+    return fetchImpl(fetchFn)(url, { ...init, signal });
+  };
+  return withCredentialsLock(signal, async () => {
     // Re-read inside the lock: another concurrent caller or daemon may have already refreshed.
     const credentials = await readCredentials();
     if (!credentials) throw new CliAuthError('Not signed in. Run `curio-mcp login --url <curio-url>` first.');
+    if (credentials.base_url !== initial.base_url || credentials.client_id !== initial.client_id) {
+      throw new CliAuthError('The saved Curio profile changed. Retry with the selected profile.');
+    }
     const stillNeedsRefresh =
       credentials.expires_at - Date.now() <= minTtlMs ||
       (forceIfToken !== undefined && credentials.access_token === forceIfToken);
     if (!stillNeedsRefresh) return credentials;
 
-    const metadata = await discover(credentials.base_url, fetchFn);
+    const metadata = await discover(credentials.base_url, boundedFetch);
     const refreshed = await tokenRequest(
       metadata,
       {
@@ -511,7 +537,7 @@ export async function ensureAccessToken(
         client_id: credentials.client_id,
         refresh_token: credentials.refresh_token,
       },
-      fetchFn,
+      boundedFetch,
     );
     if (!refreshed.ok) {
       throw new CliAuthError(
@@ -526,6 +552,11 @@ export async function ensureAccessToken(
       scopes: refreshed.tokens.scope.split(/\s+/).filter((value) => value.length > 0),
       artifact_scope: refreshed.tokens.artifact_scope ?? credentials.artifact_scope,
     };
+    const latest = await readCredentials();
+    if (!latest || latest.base_url !== credentials.base_url || latest.client_id !== credentials.client_id ||
+        latest.refresh_token !== credentials.refresh_token || latest.access_token !== credentials.access_token) {
+      throw new CliAuthError('The saved Curio credentials changed during refresh. Retry with the selected profile.');
+    }
     await writeCredentials(next);
     return next;
   });

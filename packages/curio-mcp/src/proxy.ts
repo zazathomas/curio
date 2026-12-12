@@ -45,8 +45,9 @@ export interface ProxyOptions {
    * instead of the generic MCP `clientInfo.name` (e.g. `pi`), which keeps thread routing exact.
    */
   clientName?: string | undefined;
-  /** Buffered stdout lines before stdin pauses (backpressure bound). */
+  /** Buffered stdout lines before producers wait for drain. */
   maxQueuedLines?: number | undefined;
+  requestTimeoutMs?: number;
   /** Concurrent server→client requests forwarded before new ones are refused. */
   maxOutstandingServerRequests?: number | undefined;
 }
@@ -69,6 +70,9 @@ const MCP_ENDPOINT = '/mcp';
 /** Cancellations are remembered briefly so a late response is never surfaced to the host. */
 const CANCELLATION_TTL_MS = 60_000;
 const MAX_TRACKED_CANCELLATIONS = 1_024;
+const MAX_ACTIVE = 16;
+const MAX_QUEUED = 128;
+const MAX_CONTROL = 16;
 
 function isAbortError(error: unknown): boolean {
   return error instanceof Error && (error.name === 'AbortError' || error.name === 'TimeoutError');
@@ -104,13 +108,11 @@ export function runProxy(options: ProxyOptions): ProxyHandle {
   const rl = createInterface({ input: stdin, crlfDelay: Infinity });
   const writer = new JsonLineWriter(stdout, {
     ...(options.maxQueuedLines !== undefined ? { maxQueuedLines: options.maxQueuedLines } : {}),
-    // Stop reading stdin while stdout is backed up instead of buffering without bound.
-    onDrain: () => rl.resume(),
     onError: (error) => writeStderr(error.message),
   });
-  const write = (payload: unknown): void => {
-    writer.write(payload);
-    if (writer.saturated) rl.pause();
+  const write = async (payload: unknown): Promise<void> => {
+    // A producer that hits the hard queue cap holds its own response until the next drain.
+    while (!writer.write(payload)) await writer.flush();
   };
 
   /** Requests the host cancelled: their (possibly late) responses must not be written back. */
@@ -137,16 +139,17 @@ export function runProxy(options: ProxyOptions): ProxyHandle {
     },
     ...(options.authorizedFetch ? { authorizedFetch: options.authorizedFetch } : {}),
     fetchImpl: doFetch,
-    deliver: (message: JsonRpcMessage) => {
+    ...(options.requestTimeoutMs ? { requestTimeoutMs: options.requestTimeoutMs } : {}),
+    deliver: async (message: JsonRpcMessage) => {
       const id = message.id;
       if (
         message.method === undefined &&
         (typeof id === 'number' || typeof id === 'string') &&
-        consumeCancellation(String(id))
+        consumeCancellation(JSON.stringify(id))
       ) {
         return;
       }
-      write(message);
+      await write(message);
     },
     diagnostic: writeStderr,
     ...(options.maxOutstandingServerRequests !== undefined
@@ -154,7 +157,7 @@ export function runProxy(options: ProxyOptions): ProxyHandle {
       : {}),
   });
 
-  const handleFailure = (message: JsonRpcMessage, error: unknown): void => {
+  const handleFailure = async (message: JsonRpcMessage, error: unknown): Promise<void> => {
     const id = message.id;
     if (id === undefined || id === null) {
       if (!isAbortError(error)) {
@@ -162,8 +165,12 @@ export function runProxy(options: ProxyOptions): ProxyHandle {
       }
       return;
     }
-    // A cancelled call gets no reply: the host already told us it does not want the result.
-    if (isAbortError(error) || consumeCancellation(String(id))) return;
+    // Host replies have server-owned IDs: never turn a failed POST into a client response.
+    if (message.method === undefined) {
+      writeStderr('Could not deliver the host reply to Curio.');
+      return;
+    }
+    if (consumeCancellation(JSON.stringify(id))) return;
 
     let text: string;
     if (error instanceof TransportHttpError) {
@@ -184,17 +191,18 @@ export function runProxy(options: ProxyOptions): ProxyHandle {
         ? raw
         : `Could not reach Curio at ${endpoint}: ${raw}. Verify CURIO_URL, credentials, and network access.`;
     }
-    write({ jsonrpc: '2.0', id, error: { code: -32603, message: text } });
+    await write({ jsonrpc: '2.0', id, error: { code: -32603, message: text } });
   };
 
   const forward = async (message: JsonRpcMessage): Promise<void> => {
-    const key = message.method !== undefined && message.id !== undefined && message.id !== null ? String(message.id) : null;
+    const key = message.method !== undefined && message.id !== undefined && message.id !== null ? JSON.stringify(message.id) : null;
+    if (key !== null && consumeCancellation(key)) return;
     const controller = key !== null ? new AbortController() : null;
     if (key !== null && controller !== null) controllers.set(key, controller);
     try {
       await transport.send(message, controller ? { signal: controller.signal } : {});
     } catch (error) {
-      handleFailure(message, error);
+      await handleFailure(message, error);
     } finally {
       if (key !== null) controllers.delete(key);
     }
@@ -202,7 +210,7 @@ export function runProxy(options: ProxyOptions): ProxyHandle {
 
   const execute = async (message: JsonRpcMessage): Promise<void> => {
     // Never forward a request while the event stream it depends on is still connecting.
-    await transport.whenStreamReady();
+    if (message.method && message.method !== 'notifications/cancelled') await transport.whenStreamReady();
     await forward(message);
     // A host that advertises elicitation needs the standalone SSE stream open before it makes
     // its first policy-gated call, otherwise `elicitation/create` has nowhere to go.
@@ -212,64 +220,70 @@ export function runProxy(options: ProxyOptions): ProxyHandle {
     }
   };
 
-  let handshakeChain: Promise<void> = Promise.resolve();
-  const inFlight = new Set<Promise<void>>();
+  // Keep a separate lane for host replies and cancellation: a saturated tool queue must
+  // not prevent a tool waiting on elicitation from finishing. Only admitted work gets a task.
+  const active = new Set<Promise<void>>();
+  const control = new Set<Promise<void>>();
+  const waiting: JsonRpcMessage[] = [];
+  const launch = (message: JsonRpcMessage, lane: Set<Promise<void>>): void => {
+    const task = execute(message).catch(() => writeStderr('MCP forwarding failed.')).finally(() => {
+      lane.delete(task);
+      if (lane === active && waiting.length) launch(waiting.shift()!, active);
+    });
+    lane.add(task);
+  };
 
-  rl.on('line', (line) => {
-    const trimmed = line.trim();
-    if (trimmed.length === 0) return;
-    let message: JsonRpcMessage;
+  const done = (async () => {
     try {
-      message = JSON.parse(trimmed) as JsonRpcMessage;
-    } catch {
-      writeStderr(`Ignoring non-JSON input line: ${trimmed.slice(0, 120)}`);
-      return;
-    }
-
-    // Record the client identity so Curio can attribute mutations (LC-6).
-    if (message.method === 'initialize') {
-      const params = message.params as { clientInfo?: { name?: unknown } } | undefined;
-      const name = params?.clientInfo?.name;
-      if (!fixedClientName && typeof name === 'string' && name.length > 0) {
-        clientName = name.slice(0, 64);
+      for await (const line of rl) {
+        if (!line.trim()) continue;
+        let message: JsonRpcMessage;
+        try {
+          message = JSON.parse(line) as JsonRpcMessage;
+          if (!message || typeof message !== 'object' || Array.isArray(message)) throw new Error();
+        } catch {
+          writeStderr('Ignoring invalid JSON-RPC input.');
+          continue;
+        }
+        if (message.method === 'initialize' || message.method === 'notifications/initialized') {
+          const params = message.params as { clientInfo?: { name?: unknown } } | undefined;
+          const name = params?.clientInfo?.name;
+          if (!fixedClientName && typeof name === 'string' && name.length > 0) clientName = name.slice(0, 64);
+          if (clientName) transport.setHeader('x-curio-client', clientName);
+          await execute(message);
+          continue;
+        }
+        if (message.method === 'notifications/cancelled' || message.method === undefined) {
+          const target = message.method === 'notifications/cancelled' ? message.params?.requestId : undefined;
+          if (typeof target === 'number' || typeof target === 'string') {
+            const index = waiting.findIndex((request) => request.id === target);
+            if (index !== -1) {
+              waiting.splice(index, 1);
+              continue;
+            }
+            const key = JSON.stringify(target);
+            rememberCancellation(key);
+            controllers.get(key)?.abort();
+          }
+          if (control.size >= MAX_CONTROL) await Promise.race(control);
+          launch(message, control);
+        } else if (active.size < MAX_ACTIVE) {
+          launch(message, active);
+        } else if (waiting.length < MAX_QUEUED) {
+          waiting.push(message);
+        } else if (message.id != null) {
+          await write({ jsonrpc: '2.0', id: message.id, error: { code: -32000, message: 'Curio connector busy: request not sent. Retry later.' } });
+        } else {
+          writeStderr('Curio connector busy: notification not sent.');
+        }
       }
-      if (clientName) transport.setHeader('x-curio-client', clientName);
+      while (active.size || control.size) await Promise.all([...active, ...control]);
+      await writer.flush();
+    } finally {
+      await transport.close();
+      writer.close();
     }
-
-    // Cancellation is best effort and must reach Curio immediately, even while another tool
-    // call is in flight; the matching HTTP request is aborted so no response is surfaced.
-    if (message.method === 'notifications/cancelled') {
-      const target = message.params?.requestId;
-      if (typeof target === 'number' || typeof target === 'string') {
-        rememberCancellation(String(target));
-        controllers.get(String(target))?.abort();
-      }
-    }
-
-    // Handshake ordering: `initialize` (and its `notifications/initialized`) must complete
-    // before anything else, so every later request carries the `mcp-session-id` header.
-    const isHandshake = message.method === 'initialize' || message.method === 'notifications/initialized';
-    const run = isHandshake
-      ? (handshakeChain = handshakeChain.catch(() => undefined).then(() => execute(message)))
-      : handshakeChain.catch(() => undefined).then(() => execute(message));
-
-    const task = run.finally(() => {
-      inFlight.delete(task);
-    });
-    inFlight.add(task);
-  });
-
-  const done = new Promise<void>((resolve) => {
-    rl.on('close', () => {
-      void (async () => {
-        await Promise.allSettled([...inFlight]);
-        await writer.flush();
-        await transport.close();
-        writer.close();
-        resolve();
-      })();
-    });
-  });
+  })();
 
   return { done, sessionId: () => transport.sessionId() };
 }

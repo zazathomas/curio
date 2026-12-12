@@ -1,4 +1,6 @@
 import { spawn } from 'node:child_process';
+import { PassThrough } from 'node:stream';
+import { runProxy } from '../src/proxy.js';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
@@ -409,7 +411,7 @@ describe('transport hardening', () => {
         sessionLost = true;
         return jsonRpcResponse(
           { jsonrpc: '2.0', id: null, error: { code: -32001, message: 'Session not found' } },
-          { 'mcp-session-id': session },
+          { 'mcp-session-id': session, 'x-curio-mcp-session': 'not-found' },
           404,
         );
       }
@@ -457,6 +459,155 @@ describe('transport hardening', () => {
     await transport.close();
   });
 
+  it.each([
+    ['gateway 404', () => new Response('Not found', { status: 404 })],
+    ['unrelated JSON 404', () => jsonRpcResponse({ error: 'not found' }, {}, 404)],
+    ['heartbeat then EOF', () => new Response(': heartbeat\n\n', { headers: { 'content-type': 'text/event-stream' } })],
+    ['empty response', () => new Response('')],
+    ['unmatched ID', () => jsonRpcResponse({ jsonrpc: '2.0', id: 77, result: {} })],
+    ['missing result', () => jsonRpcResponse({ jsonrpc: '2.0', id: 2 })],
+    ['invalid error', () => jsonRpcResponse({ jsonrpc: '2.0', id: 2, error: null })],
+    ['unexpected accepted', () => new Response(null, { status: 202 })],
+  ] as const)('gives one uncertain outcome without replay for %s', async (_, reply) => {
+    let attempts = 0;
+    const stdin = new PassThrough();
+    const stdout = new PassThrough();
+    let output = '';
+    stdout.on('data', (part) => { output += String(part); });
+    const proxy = runProxy({
+      url: 'https://curio.example.com', token: 'fixture', stdin, stdout,
+      fetchImpl: async (_url, init) => {
+        if (init?.method === 'DELETE') return new Response(null, { status: 204 });
+        const request = JSON.parse(String(init?.body)) as JsonRpcMessage;
+        if (request.method === 'initialize') return jsonRpcResponse({ jsonrpc: '2.0', id: request.id, result: {} }, { 'mcp-session-id': 'test' });
+        attempts += 1;
+        return reply();
+      },
+    });
+    stdin.end([ { ...INITIALIZE, params: {} }, { jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'curio_create' } } ]
+      .map((message) => JSON.stringify(message)).join('\n') + '\n');
+    await proxy.done;
+    expect(attempts).toBe(1);
+    const messages = output.trim().split('\n').map((line) => JSON.parse(line) as JsonRpcMessage);
+    expect(messages).toHaveLength(2);
+    expect(messages[1]).toMatchObject({ id: 2, error: { message: expect.stringMatching(/may already have been applied/i) } });
+  });
+
+  it('never replays a mutation if recovery cannot initialize a new session', async () => {
+    let initializes = 0, attempts = 0;
+    const delivered: JsonRpcMessage[] = [];
+    const transport = new StreamableHttpTransport({
+      endpoint: 'https://curio.example.com/mcp', deliver: (m) => delivered.push(m),
+      fetchImpl: async (_url, init) => {
+        const request = JSON.parse(String(init?.body)) as JsonRpcMessage;
+        if (request.method === 'initialize') {
+          if (++initializes === 1) return jsonRpcResponse({ jsonrpc: '2.0', id: request.id, result: {} }, { 'mcp-session-id': 'test' });
+          return jsonRpcResponse({ jsonrpc: '2.0', id: request.id, error: { code: -32603, message: 'unavailable' } });
+        }
+        attempts++;
+        return new Response(null, { status: 404, headers: { 'x-curio-mcp-session': 'not-found' } });
+      },
+    });
+    await transport.send(INITIALIZE);
+    await expect(transport.send({ jsonrpc: '2.0', id: 2, method: 'tools/call' })).rejects.toThrow(/replacement session/);
+    expect(attempts).toBe(1);
+    expect(delivered).toHaveLength(1);
+    await transport.close();
+  });
+
+  it('times out a blocked POST without retrying or silently treating it as host cancellation', async () => {
+    let attempts = 0;
+    const transport = new StreamableHttpTransport({
+      endpoint: 'https://curio.example.com/mcp', deliver: () => undefined, requestTimeoutMs: 50,
+      fetchImpl: async (_url, init) => {
+        attempts++;
+        return new Promise<Response>((_, reject) => {
+          init!.signal!.addEventListener('abort', () => reject(init!.signal!.reason), { once: true });
+        });
+      },
+    });
+    await expect(transport.send(INITIALIZE)).rejects.toThrow(/may already have been applied/);
+    expect(attempts).toBe(1);
+    await transport.close();
+  });
+
+  it('coalesces late session-loss replies from the same generation', async () => {
+    let inits = 0;
+    let count = 0;
+    const replies: JsonRpcMessage[] = [];
+    const transport = new StreamableHttpTransport({
+      endpoint: 'https://curio.example.com/mcp', deliver: (m) => replies.push(m),
+      fetchImpl: async (_url, init) => {
+        if (init?.method === 'DELETE') return new Response(null, { status: 204 });
+        const request = JSON.parse(String(init?.body)) as JsonRpcMessage;
+        if (request.method === 'initialize') return jsonRpcResponse({ jsonrpc: '2.0', id: request.id, result: {} }, { 'mcp-session-id': 'test-' + ++inits });
+        if (request.method === 'notifications/initialized') return new Response(null, { status: 202 });
+        if (new Headers(init?.headers).get('mcp-session-id') === 'test-1') {
+          if (request.id === 3) await waitUntil(() => count === 1);
+          return new Response(null, { status: 404, headers: { 'x-curio-mcp-session': 'not-found' } });
+        }
+        count += 1;
+        return jsonRpcResponse({ jsonrpc: '2.0', id: request.id, result: {} });
+      },
+    });
+    await transport.send(INITIALIZE);
+    await Promise.all([2, 3].map((id) => transport.send({ jsonrpc: '2.0', method: 'tools/list', id })));
+    expect(inits).toBe(2);
+    expect(replies.map((m) => m.id)).toEqual([1, 2, 3]);
+    await transport.close();
+  });
+
+  it('bounds work in a burst and keeps cancellation and host replies moving under load', async () => {
+    const stdin = new PassThrough();
+    const stdout = new PassThrough();
+    let output = '';
+    stdout.on('data', (part) => { output += String(part); });
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    let active = 0, peak = 0, cancellations = 0, replies = 0;
+    const calls: number[] = [];
+    const proxy = runProxy({
+      url: 'https://curio.example.com', token: 'fixture', stdin, stdout,
+      fetchImpl: async (_url, init) => {
+        if (init?.method === 'DELETE') return new Response(null, { status: 204 });
+        const req = JSON.parse(String(init?.body)) as JsonRpcMessage;
+        if (req.method === 'initialize') return jsonRpcResponse({ jsonrpc: '2.0', id: req.id, result: {} }, { 'mcp-session-id': 'test' });
+        if (req.method === 'notifications/cancelled') { cancellations++; return new Response(null, { status: 202 }); }
+        if (!req.method) { replies++; return new Response(null, { status: 202 }); }
+        calls.push(Number(req.id));
+        peak = Math.max(peak, ++active);
+        await gate;
+        active--;
+        return jsonRpcResponse({ jsonrpc: '2.0', id: req.id, result: {} });
+      },
+    });
+    const send = (m: JsonRpcMessage) => stdin.write(JSON.stringify({ jsonrpc: '2.0', ...m }) + '\n');
+    send({ ...INITIALIZE, params: {} });
+    for (let id = 2; id < 152; id++) send({ id, method: 'tools/list' });
+    await waitUntil(() => active === 16);
+    send({ method: 'notifications/cancelled', params: { requestId: 2 } });
+    send({ method: 'notifications/cancelled', params: { requestId: 40 } });
+    send({ id: 'server', result: { action: 'cancel' } });
+    await waitUntil(() => cancellations === 1 && replies === 1);
+    release();
+    stdin.end();
+    await proxy.done;
+    expect(peak).toBe(16);
+    expect(calls).not.toContain(40);
+    const messages = output.trim().split('\n').map((line) => JSON.parse(line) as JsonRpcMessage);
+    expect(messages.filter((m) => m.error)).toHaveLength(6);
+    expect(new Set(messages.map((m) => m.id)).size).toBe(149);
+  });
+
+  it('counts UTF-8 bytes in stdout backpressure', () => {
+    const stream = new PassThrough({ highWaterMark: 1 });
+    const writer = new JsonLineWriter(stream, { maxQueuedBytes: 12 });
+    writer.write('blocked');
+    expect(writer.write('🔥🔥🔥')).toBe(false);
+    expect(writer.backlog).toBe(0);
+    writer.close();
+  });
+
   it('bounds the stdout queue and resumes writing on drain', async () => {
     const written: string[] = [];
     let allowWrites = false;
@@ -484,7 +635,8 @@ describe('transport hardening', () => {
     expect(writer.saturated).toBe(false);
     writer.write({ n: 2 });
     writer.write({ n: 3 });
-    writer.write({ n: 4 });
+    expect(writer.write({ n: 4 })).toBe(false);
+    expect(writer.backlog).toBe(2);
     expect(written).toHaveLength(1);
     expect(writer.saturated).toBe(true);
 
@@ -492,6 +644,7 @@ describe('transport hardening', () => {
     drain?.();
     await writer.flush();
     expect(drains).toBe(1);
+    expect(writer.write({ n: 4 })).toBe(true);
     expect(written.map((line) => (JSON.parse(line) as { n: number }).n)).toEqual([1, 2, 3, 4]);
     writer.close();
   });

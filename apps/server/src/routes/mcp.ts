@@ -22,6 +22,8 @@ import { Hono } from 'hono';
 import {
   commentAnchorSchema,
   createArtifactSchema,
+  createProposalSchema,
+  forkSchema,
   emailSchema,
   IDEMPOTENCY_KEY_MAX_LENGTH,
   idempotencyKeySchema,
@@ -50,7 +52,7 @@ import {
 import type { AppEnv, Actor } from '../context.js';
 import type { AppConfig } from '../config.js';
 import type { Repo } from '../db/repo.js';
-import type { ArtifactService } from '../services/artifacts.js';
+import type { ArtifactService, ArtifactView } from '../services/artifacts.js';
 import type { SharingService } from '../services/sharing.js';
 import type { CommentService } from '../services/comments.js';
 import type { ConfirmationService } from '../services/confirmations.js';
@@ -67,6 +69,9 @@ import { CLIENT_NAME_HEADER, MCP_SESSION_HEADER } from '../middleware/auth.js';
 import type { BrowserCheckService } from '../services/browserChecks.js';
 import {
   MAX_BOUNDED_READ_LINES,
+  MAX_BOUNDED_RESPONSE_BYTES,
+  MAX_READ_CURSOR_CHARS,
+  type BoundedReadParams,
   MAX_SEARCH_QUERY_CHARS,
   assertReadSha256,
   boundedReadPayload,
@@ -373,6 +378,31 @@ function fenceUntrustedJson(kind: string, payload: unknown): string {
   return `<untrusted_${safeKind}>\n${safeJson}\n</untrusted_${safeKind}>`;
 }
 
+/** Size the real envelope, including the request ID and JSON escaping in both representations. */
+function boundedResult(view: ArtifactView, params: BoundedReadParams, id: string | number): McpToolResult {
+  let observed = 0;
+  for (let divisor = 1; divisor <= 256; divisor *= 2) {
+    const projection = projectBoundedRead(view, params, divisor);
+    const payload = boundedReadPayload(view, projection);
+    const meta = boundedReadTextMeta(payload);
+    const blocks = [projection.text];
+    if (view.connector_tools.length > 0) {
+      blocks.push(fenceUntrustedJson('connector_tools', view.connector_tools));
+      delete meta.connector_tools;
+    }
+    blocks.push(JSON.stringify(meta, null, 2));
+    const result: McpToolResult = {
+      content: [{ type: 'text', text: blocks.join('\n') }],
+      structuredContent: payload,
+    };
+    observed = Buffer.byteLength(JSON.stringify({ jsonrpc: '2.0', id, result }));
+    if (observed <= MAX_BOUNDED_RESPONSE_BYTES) return result;
+  }
+  throw new ServiceError(413, 'payload_too_large',
+    `Even the smallest page is ${observed} bytes (limit ${MAX_BOUNDED_RESPONSE_BYTES}). Shorten the request ID or metadata.`,
+    { limit: MAX_BOUNDED_RESPONSE_BYTES, observed });
+}
+
 /** HL-2 / RT-5: report a capability write that is waiting for human approval. */
 function pendingCapabilityPayload(result: {
   pending_confirmation?: true;
@@ -594,7 +624,8 @@ const TOOL_SCHEMAS: Partial<Record<McpToolName, { description: string; inputSche
         cursor: {
           type: 'string',
           description:
-            'Continuation from a previous bounded read (next_cursor). The cursor is pinned to the version that produced it; omit version to continue that exact version.',
+            'Pass next_cursor unchanged to continue the pinned version, file and range. Repeat search for search pages.',
+          maxLength: MAX_READ_CURSOR_CHARS,
         },
       },
     },
@@ -1156,7 +1187,7 @@ function buildServer(deps: McpDeps, actor: Actor): BuiltServer {
     return { tools };
   });
 
-  server.setRequestHandler(CallToolRequestSchema, async (request) => {
+  server.setRequestHandler(CallToolRequestSchema, async (request, extra) => {
     const name = request.params.name as McpToolName;
     const tokenHasScope = IMPLEMENTED_TOOLS.includes(name);
     if (!tokenHasScope) {
@@ -1290,7 +1321,7 @@ function buildServer(deps: McpDeps, actor: Actor): BuiltServer {
               query: z.string().min(1).max(MAX_SEARCH_QUERY_CHARS).optional(),
               if_sha256: z.string().regex(/^[a-f0-9]{64}$/).optional(),
               sha256: z.string().regex(/^[a-f0-9]{64}$/).optional(),
-              cursor: z.string().min(1).max(512).optional(),
+              cursor: z.string().min(1).max(MAX_READ_CURSOR_CHARS).optional(),
             })
             .parse(args);
           const slug = slugFrom(input.artifact);
@@ -1354,32 +1385,7 @@ function buildServer(deps: McpDeps, actor: Actor): BuiltServer {
           const hasPending = input.include_pending === true;
 
           if (bounded) {
-            const projection = projectBoundedRead(normalizedView, {
-              manifest,
-              file: input.file,
-              lineStart,
-              lineEnd,
-              search,
-              cursor: input.cursor,
-            });
-            const payload = boundedReadPayload(normalizedView, projection);
-            const textMeta = boundedReadTextMeta(payload);
-            const fencedBlocks: string[] = [projection.text];
-            if (normalizedView.connector_tools.length > 0) {
-              // Declared connector refs are user/agent data too: fence them in the text form
-              // and keep the structured form marked by `untrusted_kinds`.
-              fencedBlocks.push(fenceUntrustedJson('connector_tools', normalizedView.connector_tools));
-              delete textMeta.connector_tools;
-            }
-            return {
-              content: [
-                {
-                  type: 'text',
-                  text: `${fencedBlocks.join('\n')}\n${JSON.stringify(textMeta, null, 2)}`,
-                },
-              ],
-              structuredContent: payload,
-            };
+            return boundedResult(normalizedView, { manifest, file: input.file, lineStart, lineEnd, search, cursor: input.cursor }, extra.requestId);
           }
 
           const payload: Record<string, unknown> = { ...normalizedView };
@@ -1720,15 +1726,8 @@ function buildServer(deps: McpDeps, actor: Actor): BuiltServer {
         }
         case 'curio_fork': {
           const { idempotencyKey, rest } = takeIdempotencyKey(args);
-          const input = z
-            .object({
-              artifact: z.string(),
-              title: z.string().optional(),
-              icon: z.string().optional(),
-              description: z.string().optional(),
-            })
-            .parse(rest);
-          const result = await deps.artifacts.fork(current, slugFrom(input.artifact), input, idempotencyKey);
+          const { artifact, ...options } = rest;
+          const result = await deps.artifacts.fork(current, slugFrom(z.string().parse(artifact)), forkSchema.parse(options), idempotencyKey);
           return ok({
             slug: result.slug,
             url: result.url,
@@ -1841,25 +1840,9 @@ function buildServer(deps: McpDeps, actor: Actor): BuiltServer {
         }
         case 'curio_propose': {
           const { idempotencyKey, rest } = takeIdempotencyKey(args);
-          const input = z
-            .object({
-              artifact: z.string(),
-              base_version: z.number().int().positive().optional(),
-              title: z.string().min(1).max(200).optional(),
-              summary: z.string().max(2000).optional(),
-              content: z.string().optional(),
-              files: z.record(z.string()).optional(),
-              patches: z
-                .array(z.object({ file: z.string().optional(), search: z.string(), replace: z.string() }).strict())
-                .min(1)
-                .optional(),
-              change_note: z.string().optional(),
-              revises_proposal_id: z.string().trim().min(1).max(64).optional(),
-            })
-            .strict()
-            .parse(rest);
-          const slug = slugFrom(input.artifact);
-          const result = await deps.proposals.create(current, slug, input as never, idempotencyKey);
+          const { artifact, ...options } = rest;
+          const slug = slugFrom(z.string().parse(artifact));
+          const result = await deps.proposals.create(current, slug, createProposalSchema.parse(options), idempotencyKey);
           // The title is user-entered: keep the structured fields but fence the text form.
           return untrusted('proposal_created', {
             status: 'proposal_created',
@@ -2310,6 +2293,7 @@ export function mcpRoutes(deps: McpDeps): Hono<AppEnv> {
       // token). The Streamable HTTP spec tells clients a 404 means "re-initialize"; a fresh
       // transport here would instead answer 400 "Server not initialized", which clients
       // treat as a hard, unrecoverable protocol error.
+      c.header('X-Curio-Mcp-Session', 'not-found');
       return c.json(
         {
           jsonrpc: '2.0',
@@ -2325,6 +2309,7 @@ export function mcpRoutes(deps: McpDeps): Hono<AppEnv> {
         // means the session is gone and they must re-initialize. A 403 is surfaced as a hard
         // error and the client keeps retrying the dead session id. The foreign credential
         // learns nothing beyond "no such session".
+        c.header('X-Curio-Mcp-Session', 'not-found');
         return c.json(
           { jsonrpc: '2.0', id: null, error: { code: -32001, message: 'This MCP session belongs to a different token. Re-initialize to start a new session.' } },
           404,

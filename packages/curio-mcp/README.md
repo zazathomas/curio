@@ -43,9 +43,10 @@ resources, subscriptions and recovery behavior; the parity suite is
   the saved profile only when its normalized origin and path match `CURIO_URL`; a mismatch
   fails with login guidance rather than sending a token to another server.
 - **Refresh:** access tokens last 15 minutes and refresh when at most 60 seconds remain.
-  Refreshes are serialized in-process and across processes by a `0600` lock file (30 s stale
-  takeover, 15 s wait), so a rotated refresh token is never replayed. A `401` triggers one
-  refresh-and-retry, and redirects outside the configured origin are refused.
+  A private lock directory serializes rotation across processes. Only a dead owner's marker
+  older than 30 seconds can be reclaimed. Waiting, discovery and exchange share a 15-second
+  deadline. A `401` triggers one refresh-and-retry. API and MCP calls preserve the configured
+  path prefix; redirects cannot leave that prefix or origin.
 - **Login guidance:** a revoked or expired refresh token reports `Session expired … Run
   curio-mcp login --url <url> again`.
 
@@ -80,7 +81,8 @@ server's optional 24-hour key contract:
 
 For large bundles, ask `curio_get` for a manifest, one file, a line window, a bounded
 search or an `if_sha256` unchanged preflight instead of the whole bundle; continuation
-cursors are pinned to the version that produced them. `curio_diff summary:true` omits hunk
+cursors retain the version, file and ending line. Repeat the search query for search pages.
+Successful bounded pages fit 256 KiB including both JSON-RPC representations. `curio_diff summary:true` omits hunk
 text, and `curio_patch if_sha256` preflights the parent. Source, manifest and search
 results are fenced as untrusted data. Limits and measured costs are in
 `docs/performance-baselines.md` and `docs/agents.md`.

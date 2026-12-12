@@ -16,9 +16,9 @@ export type FetchLike = typeof fetch;
 export interface TokenProvider {
   readonly mode: 'static' | 'oauth';
   getBaseUrl(): Promise<string>;
-  getToken(): Promise<string>;
+  getToken(signal?: AbortSignal): Promise<string>;
   /** Called after HTTP 401; returns a freshly rotated access token or null for static tokens. */
-  refreshAfterUnauthorized(staleToken: string): Promise<string | null>;
+  refreshAfterUnauthorized(staleToken: string, signal?: AbortSignal): Promise<string | null>;
 }
 
 function normalizeUrl(url: string): string {
@@ -96,15 +96,15 @@ export function createOAuthTokenProvider(options: OAuthTokenProviderOptions = {}
       const credentials = await storedProfile();
       return normalizeUrl(credentials.base_url);
     },
-    getToken: async () => {
+    getToken: async (signal) => {
       await storedProfile();
-      const credentials = await ensureAccessToken(options.fetchFn);
+      const credentials = await ensureAccessToken(options.fetchFn, { signal });
       assertMatchingProfile(credentials, overrideUrl);
       return credentials.access_token;
     },
-    refreshAfterUnauthorized: async (staleToken: string) => {
+    refreshAfterUnauthorized: async (staleToken: string, signal) => {
       await storedProfile();
-      const credentials = await ensureAccessToken(options.fetchFn, { forceIfToken: staleToken });
+      const credentials = await ensureAccessToken(options.fetchFn, { forceIfToken: staleToken, signal });
       assertMatchingProfile(credentials, overrideUrl);
       return credentials.access_token;
     },
@@ -168,11 +168,12 @@ export async function authorizedFetch(
     return safeFetch(baseUrl, reqPath, { ...init, headers }, fetchFn);
   };
 
-  const token = await provider.getToken();
+  const token = await provider.getToken(init.signal ?? undefined);
   const response = await send(token);
   if (response.status !== 401) return response;
 
-  const refreshed = await provider.refreshAfterUnauthorized(token);
+  const refreshed = await provider.refreshAfterUnauthorized(token, init.signal ?? undefined);
   if (!refreshed) return response;
+  await response.body?.cancel().catch(() => undefined);
   return send(refreshed);
 }

@@ -203,7 +203,8 @@ function okTool(result: ToolResult, label: string): ToolResult {
 
 interface ReleaseSuiteOptions {
   label: string;
-  createClient: (server: ParityServer) => ReleaseClient;
+  owner: new (server: ParityServer) => ReleaseClient;
+  collaborator: new (server: ParityServer) => ReleaseClient;
 }
 
 function defineReleaseSuite(options: ReleaseSuiteOptions): void {
@@ -212,7 +213,7 @@ function defineReleaseSuite(options: ReleaseSuiteOptions): void {
     let clients: ReleaseClient[] = [];
 
     const connect = async (token?: string): Promise<ReleaseClient> => {
-      const client = options.createClient(token === undefined ? server : asAgent(server, token));
+      const client = token === undefined ? new options.owner(server) : new options.collaborator(asAgent(server, token));
       await client.connect();
       clients.push(client);
       return client;
@@ -386,12 +387,9 @@ function defineReleaseSuite(options: ReleaseSuiteOptions): void {
   });
 }
 
-defineReleaseSuite({
-  label: 'Streamable HTTP',
-  createClient: (server) => new ReleaseHttpClient(server),
-});
-
-defineReleaseSuite({
-  label: 'stdio connector',
-  createClient: (server) => new ReleaseStdioClient(server),
-});
+const transports = { HTTP: ReleaseHttpClient, stdio: ReleaseStdioClient };
+for (const [a, owner] of Object.entries(transports)) {
+  for (const [b, collaborator] of Object.entries(transports)) {
+    defineReleaseSuite({ label: a + ' → ' + b, owner, collaborator });
+  }
+}

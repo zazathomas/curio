@@ -19,6 +19,7 @@ import { fileURLToPath } from 'node:url';
 import { serve, type ServerType } from '@hono/node-server';
 import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
 import { loadConfig } from '../../../apps/server/src/config.js';
+import { closeTestDb, createTestDb, TEST_POSTGRES_URL } from '../../../apps/server/test/helpers.js';
 import { createApp, type CurioApp } from '../../../apps/server/src/index.js';
 import { hashToken } from '../../../apps/server/src/services/crypto.js';
 import type { ApiToken } from '../../../apps/server/src/db/types.js';
@@ -49,7 +50,7 @@ export async function startParityServer(env: Record<string, string> = {}): Promi
     PORT: '3999',
     HOST: '127.0.0.1',
     BASE_URL: 'http://127.0.0.1:3999',
-    SQLITE_PATH: ':memory:',
+    ...(TEST_POSTGRES_URL ? { DATABASE_URL: TEST_POSTGRES_URL } : { SQLITE_PATH: ':memory:' }),
     SESSION_SECRET: 'stdio-parity-secret-stdio-parity-32b',
     AUTH_MODE: 'local',
     LOG_LEVEL: 'silent',
@@ -62,7 +63,8 @@ export async function startParityServer(env: Record<string, string> = {}): Promi
     POLICY_AGENT_SHARE_CONFIRMATION: 'all',
     ...env,
   });
-  const curio = await createApp({ config });
+  const db = await createTestDb();
+  const curio = await createApp({ config, db });
   // Observe session assignment server-side: the parity clients must not infer it from
   // transport-private diagnostics (stdio stderr), and this is the same header a real client
   // sees on the initialize response.
@@ -138,6 +140,7 @@ export async function startParityServer(env: Record<string, string> = {}): Promi
     close: async () => {
       await new Promise<void>((resolve) => server.close(() => resolve()));
       await curio.close();
+      await closeTestDb(db);
       await rm(scratch, { recursive: true, force: true });
     },
   };

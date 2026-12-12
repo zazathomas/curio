@@ -21,6 +21,7 @@
  */
 
 import { createHash, randomBytes } from 'node:crypto';
+import { z } from 'zod';
 import { validateBundlePath } from '@curio/shared';
 import type { Actor } from '../context.js';
 import type { ArtifactService, ArtifactView, VersionView } from './artifacts.js';
@@ -43,6 +44,8 @@ export const MAX_MANIFEST_FILES = 200;
  * plus structured content) for one bounded page. Used by regression tests.
  */
 export const MAX_BOUNDED_RESPONSE_BYTES = 256 * 1024;
+// Base64url of a 512-character ASCII path plus version, range, flags and query digest.
+export const MAX_READ_CURSOR_CHARS = 1024;
 
 export const BOUNDED_READ_LIMITS = {
   max_bytes: MAX_BOUNDED_READ_BYTES,
@@ -127,7 +130,9 @@ export function hasBoundedRead(params: BoundedReadParams): boolean {
 
 export interface ReadCursorState {
   version: number;
-  mode: 'range' | 'search';
+  mode: 'range' | 'search' | 'manifest';
+  end?: number | undefined;
+  scoped?: boolean | undefined;
   file: string | null;
   line: number;
   char: number;
@@ -144,6 +149,9 @@ function invalidCursor(message: string): ServiceError {
 
 function encodeReadCursor(state: ReadCursorState): string {
   const payload = {
+    schema: 1,
+    end: state.end,
+    scoped: state.scoped,
     v: state.version,
     m: state.mode,
     f: state.file,
@@ -155,9 +163,23 @@ function encodeReadCursor(state: ReadCursorState): string {
   return Buffer.from(JSON.stringify(payload), 'utf8').toString('base64url');
 }
 
+// Accept pre-schema range/search cursors until old clients finish paging.
+const cursorSchema = z.object({
+  schema: z.literal(1).optional(),
+  v: z.number().int().positive().safe(),
+  m: z.enum(['range', 'search', 'manifest']),
+  f: z.string().max(512).refine((file) => validateBundlePath(file).ok).nullable(),
+  l: z.number().int().positive().safe(),
+  c: z.number().int().nonnegative().safe(),
+  n: z.union([z.literal(0), z.literal(1)]),
+  q: z.string().regex(/^[a-f0-9]{16}$/).nullable(),
+  end: z.number().int().positive().safe().optional(),
+  scoped: z.boolean().optional(),
+}).strict();
+
 /** Parse and validate a continuation cursor (exported so the route can pin the version). */
 export function parseReadCursor(raw: string): ReadCursorState {
-  if (!/^[A-Za-z0-9_-]{1,512}$/.test(raw)) {
+  if (raw.length > MAX_READ_CURSOR_CHARS || !/^[A-Za-z0-9_-]+$/.test(raw)) {
     throw invalidCursor('The cursor is not a base64url value issued by Curio.');
   }
   let parsed: unknown;
@@ -166,39 +188,10 @@ export function parseReadCursor(raw: string): ReadCursorState {
   } catch {
     throw invalidCursor('The cursor is not valid JSON produced by Curio.');
   }
-  if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
-    throw invalidCursor('The cursor payload is not an object.');
-  }
-  const record = parsed as Record<string, unknown>;
-  const version = record.v;
-  const mode = record.m;
-  const file = record.f;
-  const line = record.l;
-  const char = record.c;
-  const newline = record.n;
-  const query = record.q;
-  if (typeof version !== 'number' || !Number.isInteger(version) || version < 1) {
-    throw invalidCursor('The cursor is missing a valid version.');
-  }
-  if (mode !== 'range' && mode !== 'search') throw invalidCursor('The cursor has an unknown mode.');
-  if (file !== null && typeof file !== 'string') throw invalidCursor('The cursor has an invalid file.');
-  if (typeof line !== 'number' || !Number.isInteger(line) || line < 1) {
-    throw invalidCursor('The cursor is missing a valid line number.');
-  }
-  if (typeof char !== 'number' || !Number.isInteger(char) || char < 0) {
-    throw invalidCursor('The cursor is missing a valid character offset.');
-  }
-  if (newline !== 0 && newline !== 1) throw invalidCursor('The cursor has an invalid newline marker.');
-  if (query !== null && typeof query !== 'string') throw invalidCursor('The cursor has an invalid query.');
-  return {
-    version,
-    mode,
-    file,
-    line,
-    char,
-    newline: newline === 1,
-    query,
-  };
+  const result = cursorSchema.safeParse(parsed);
+  if (!result.success) throw invalidCursor('Invalid cursor fields or unsupported cursor version.');
+  const { v, m, f, l, c, n, q, end, scoped } = result.data;
+  return { version: v, mode: m, file: f, line: l, char: c, newline: n === 1, query: q, end, scoped };
 }
 
 /* ---------------------------------------------------------------------------------------------- */
@@ -306,6 +299,7 @@ function projectRange(
   charOffset: number,
   leadingNewline: boolean,
   requestedLineEnd: number | undefined,
+  byteLimit: number,
 ): RangeProjection {
   const lines = text.split('\n');
   const totalLines = lines.length;
@@ -341,7 +335,12 @@ function projectRange(
     end = Math.min(totalLines, startLine + MAX_BOUNDED_READ_LINES - 1);
   }
 
+  const first = lines[startLine - 1]!;
+  if (charOffset > first.length || /[\uDC00-\uDFFF]/.test(first.charAt(charOffset))) {
+    throw invalidCursor('The offset is not a character boundary in this source.');
+  }
   let out = '';
+  let usedBytes = 0;
   let hasContent = false;
   let pendingNewline = leadingNewline;
   let line = startLine;
@@ -352,11 +351,12 @@ function projectRange(
     const value = lines[line - 1] ?? '';
     const segment = offset === 0 ? value : value.slice(offset);
     const prefixBytes = pendingNewline ? 1 : 0;
-    const remaining = MAX_BOUNDED_READ_BYTES - Buffer.byteLength(out, 'utf8') - prefixBytes;
+    const remaining = byteLimit - usedBytes - prefixBytes;
     const segmentBytes = Buffer.byteLength(segment, 'utf8');
     if (segmentBytes <= remaining) {
       if (pendingNewline) out += '\n';
       out += segment;
+      usedBytes += prefixBytes + segmentBytes;
       hasContent = true;
       lastLine = line;
       pendingNewline = true;
@@ -405,14 +405,14 @@ function projectRange(
   return { source: out, lineStart: startLine, lineEnd: lastLine, totalLines, cursor: null };
 }
 
-function manifestProjection(version: VersionView): {
+function manifestProjection(version: VersionView, start: number, count: number): {
   manifest: FileManifestEntry[] | null;
   content: { bytes: number; lines: number; sha256: string } | null;
   truncated: boolean;
 } {
   if (version.files) {
     const paths = Object.keys(version.files).sort();
-    const files = paths.slice(0, MAX_MANIFEST_FILES).map((path) => {
+    const files = paths.slice(start, start + count).map((path) => {
       const value = version.files?.[path] ?? '';
       return {
         path,
@@ -421,7 +421,7 @@ function manifestProjection(version: VersionView): {
         sha256: sha256(value),
       };
     });
-    return { manifest: files, content: null, truncated: paths.length > MAX_MANIFEST_FILES };
+    return { manifest: files, content: null, truncated: paths.length > start + count };
   }
   const value = version.content ?? '';
   return {
@@ -498,6 +498,7 @@ function projectSearch(
   query: string,
   file: string | undefined,
   cursor: ReadCursorState | null,
+  matchLimit: number,
 ): {
   matches: SearchMatch[];
   truncated: boolean;
@@ -550,7 +551,7 @@ function projectSearch(
       const value = lines[current - 1] ?? '';
       const hit = value.indexOf(query);
       if (hit === -1) continue;
-      if (matches.length >= MAX_SEARCH_MATCHES || bytes >= MAX_BOUNDED_READ_BYTES) {
+      if (matches.length >= matchLimit || bytes >= MAX_BOUNDED_READ_BYTES) {
         next = {
           version: version.version,
           mode: 'search',
@@ -559,6 +560,7 @@ function projectSearch(
           char: 0,
           newline: false,
           query: queryHash,
+          scoped: file !== undefined,
         };
         truncated = true;
         break outer;
@@ -579,7 +581,7 @@ function projectSearch(
 }
 
 /** Project an authorized artifact view into a bounded read result. Pure; no I/O. */
-export function projectBoundedRead(view: ArtifactView, params: BoundedReadParams): BoundedReadProjection {
+export function projectBoundedRead(view: ArtifactView, params: BoundedReadParams, divisor = 1): BoundedReadProjection {
   const version = view.version;
   if (!version) throw new ServiceError(404, 'not_found', 'Artifact version not found.');
   const cursor = params.cursor ? parseReadCursor(params.cursor) : null;
@@ -594,13 +596,14 @@ export function projectBoundedRead(view: ArtifactView, params: BoundedReadParams
   if (cursor && (params.lineStart !== undefined || params.lineEnd !== undefined)) {
     throw invalidRequest('A continuation cursor already carries the line position; omit line_start/line_end.');
   }
-  if (params.manifest === true && cursor) {
-    throw invalidRequest('A manifest read has no continuation; omit "cursor".');
+  const manifest = params.manifest === true || cursor?.mode === 'manifest';
+  if (manifest && cursor && cursor.mode !== 'manifest') {
+    throw invalidRequest('A manifest requires a manifest cursor.');
   }
-  if (params.manifest === true && params.search !== undefined) {
+  if (manifest && params.search !== undefined) {
     throw invalidRequest('Pass either "manifest" or "search", not both.');
   }
-  if (params.manifest === true && (params.file !== undefined || params.lineStart !== undefined || params.lineEnd !== undefined)) {
+  if (manifest && (params.file !== undefined || params.lineStart !== undefined || params.lineEnd !== undefined)) {
     throw invalidRequest('A manifest read lists every file; omit "file", "line_start", and "line_end".');
   }
   if (params.search !== undefined && (params.lineStart !== undefined || params.lineEnd !== undefined)) {
@@ -618,7 +621,7 @@ export function projectBoundedRead(view: ArtifactView, params: BoundedReadParams
   }
   if (params.file !== undefined) validateFileArgument(params.file);
   const searching = params.search !== undefined;
-  if (cursor && cursor.mode !== (searching ? 'search' : 'range')) {
+  if (!manifest && cursor && cursor.mode !== (searching ? 'search' : 'range')) {
     throw new ServiceError(
       409,
       'read_cursor_conflict',
@@ -644,8 +647,13 @@ export function projectBoundedRead(view: ArtifactView, params: BoundedReadParams
     limits: BOUNDED_READ_LIMITS,
   };
 
-  if (params.manifest === true) {
-    const projected = manifestProjection(version);
+  if (manifest) {
+    const start = (cursor?.line ?? 1) - 1;
+    const count = Math.max(1, Math.floor(MAX_MANIFEST_FILES / divisor));
+    const projected = manifestProjection(version, start, count);
+    const next = projected.truncated ? encodeReadCursor({
+      version: version.version, mode: 'manifest', file: null, line: start + count + 1, char: 0, newline: false, query: null,
+    }) : null;
     const fence = fencedJson('artifact_manifest', {
       version: version.version,
       content_sha256: version.content_sha256,
@@ -666,7 +674,7 @@ export function projectBoundedRead(view: ArtifactView, params: BoundedReadParams
       matches: null,
       match_limit: null,
       truncated: projected.truncated,
-      next_cursor: null,
+      next_cursor: next,
       fence: { kind: 'artifact_manifest', nonce: null },
       text: fence.text,
     };
@@ -685,7 +693,8 @@ export function projectBoundedRead(view: ArtifactView, params: BoundedReadParams
     if (/[\r\n]/.test(query)) {
       throw invalidRequest('The search query must be a single line (no CR or LF).');
     }
-    const search = projectSearch(version, query, params.file, cursor);
+    const file = params.file ?? (cursor?.scoped ? cursor.file ?? undefined : undefined);
+    const search = projectSearch(version, query, file, cursor, Math.max(1, Math.floor(MAX_SEARCH_MATCHES / divisor)));
     const nextCursor = search.next ? encodeReadCursor(search.next) : null;
     const fence = fencedJson('artifact_search', {
       version: version.version,
@@ -698,7 +707,7 @@ export function projectBoundedRead(view: ArtifactView, params: BoundedReadParams
     return {
       ...base,
       mode: 'search',
-      file: params.file ?? null,
+      file: file ?? null,
       line_start: null,
       line_end: null,
       total_lines: null,
@@ -716,7 +725,9 @@ export function projectBoundedRead(view: ArtifactView, params: BoundedReadParams
     };
   }
 
-  const selected = bundleFileText(version, params.file);
+  const selected = bundleFileText(version, params.file ?? cursor?.file ?? undefined);
+  const end = cursor?.end ?? params.lineEnd;
+  if (end !== undefined && !Number.isSafeInteger(end)) throw invalidRequest('line_end must be a safe integer.');
   const startLine = cursor?.line ?? params.lineStart ?? 1;
   const charOffset = cursor?.char ?? 0;
   const projected = projectRange(
@@ -724,12 +735,14 @@ export function projectBoundedRead(view: ArtifactView, params: BoundedReadParams
     startLine,
     charOffset,
     cursor?.newline ?? false,
-    params.lineEnd,
+    end,
+    Math.floor(MAX_BOUNDED_READ_BYTES / divisor),
   );
   const nextCursor = projected.cursor
     ? encodeReadCursor({
         version: version.version,
         mode: 'range',
+        end,
         file: selected.file,
         line: projected.cursor.line,
         char: projected.cursor.char,

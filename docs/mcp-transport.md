@@ -32,13 +32,14 @@ Curio sends three kinds of messages to a client:
 - **Incremental SSE parsing** (`createSseParser`) for the standalone `GET` stream *and* for any `text/event-stream` POST reply. Bodies are consumed chunk by chunk, so a long-lived stream never buffers a full response in memory, and a server request that arrives before the tool-call response is delivered immediately.
 - **Replies and cancellations are forwarded as they arrive** on stdin. `notifications/cancelled` aborts the matching in-flight HTTP request and the host never receives a late response for a cancelled id.
 - **Standalone stream lifecycle**: opened when the host advertises `capabilities.elicitation` (before the initialize response releases the handshake chain) or after the first successful `resources/subscribe` — synchronous with the subscribe response so a mutation sent right after subscribing cannot outrun the stream. It reconnects with linear backoff (3 attempts by default); tool calls keep working while it is down.
-- **Bounded queues and stdout backpressure**: at most 16 concurrent server→client requests are forwarded (`maxOutstandingServerRequests`); beyond that the connector answers the server with a JSON-RPC error instead of growing a queue. stdout writes are buffered up to `maxQueuedLines` (256) / 8 MiB and stdin is paused until the destination drains, so a stalled host cannot balloon memory.
+- **Bounded work**: the connector runs up to 16 ordinary client requests and queues 128. Further requests receive a busy error before dispatch. Host replies and cancellations have 16 separate slots. Up to 16 server requests can await a host reply. When the stdout queue reaches 256 lines or 8 MiB of UTF-8, producers wait for drain and retry the unaccepted line.
+- **Terminal responses**: each POST has a 120-second default deadline. A request needs a matching JSON-RPC result or error; an empty body, malformed reply, wrong ID or early SSE EOF gives an uncertain-outcome error. Notifications and host replies need no response body.
 - **Handshake ordering**: `initialize` and `notifications/initialized` are serialized ahead of every other message, so later requests always carry `mcp-session-id`, `mcp-protocol-version`, and the `x-curio-client` attribution header.
 - **Cleanup**: closing stdin flushes stdout, aborts the event stream, and sends `DELETE /mcp` (bounded by a 2 s timeout) so subscriptions and elicitation waiters are released immediately instead of sitting until the 30-minute idle sweep.
 
 ## 3. Session recovery — semantics and limits
 
-A `404` on a request that carried a session id is the Streamable HTTP signal for *"this session is gone"*; the server rejects the message before handling it. The connector then:
+Curio marks a session-specific HTTP 404 with `X-Curio-Mcp-Session: not-found` before processing the request. Preserve this response header at the reverse proxy. A generic gateway 404 or a response from an older server without this marker never triggers automatic replay. On a marked 404 the connector:
 
 1. re-sends `initialize` with the original parameters (internal id, never shown to the host);
 2. sends `notifications/initialized`;
@@ -47,12 +48,12 @@ A `404` on a request that carried a session id is the Streamable HTTP signal for
 
 Limits, deliberately fail-closed:
 
-- A request is retried **at most once**, and only when a `404` proves Curio did not handle it.
+- A request is retried **at most once**, and only on the marked session response. Concurrent failures share a recovery; late failures from an older session do not replace the new one.
 - A request whose connection failed *after* it was sent (network error, closed stream, timeout) is **never replayed** — Curio may already have applied the mutation. The host receives an error that says so and names the request.
 - Requests already retried once are not retried again; a session that keeps disappearing surfaces an actionable error.
 - Recovery never resurrects the old session: tests assert a new server-assigned session id and that the resubscribed artifact still delivers `notifications/resources/updated`.
 - In-flight server requests from the dead session are discarded; the host's late replies are posted and dropped (the server has already timed out the elicitation).
-- The connector holds no idempotency keys of its own: callers that retry a `curio_create`/`curio_patch` themselves are responsible for the artifact-level optimistic lock (`parent_version`).
+- The connector holds no idempotency keys of its own. Retry a create with its original `idempotency_key`; check current state before retrying a patch with `parent_version`.
 
 Server-side lifecycle gap fixed with this transport: a `POST`/`GET`/`DELETE` carrying an unknown `mcp-session-id` now returns **404** instead of the SDK transport's generic `400 "Server not initialized"`. `400` is a hard protocol error in compliant clients, so a swept session used to be unrecoverable; `404` lets every client (this connector included) re-initialize.
 
@@ -71,7 +72,7 @@ Decision: keep a small, dependency-free (runtime-wise) transport in `transport.t
 
 ## 5. Parity suite
 
-`packages/curio-mcp/test/transport-harness.ts` boots a real server (random port, SQLite in-memory, temp assets/mail dirs) and creates two peers:
+`packages/curio-mcp/test/transport-harness.ts` boots a real server (random port, in-memory SQLite or an isolated Postgres schema, temporary assets/mail directories) and creates two peers:
 
 - `HttpParityClient` — direct `POST/GET/DELETE /mcp` with its own SSE stream (the reference peer);
 - `StdioParityClient` — spawns `node --import tsx packages/curio-mcp/src/cli.ts` and speaks newline JSON-RPC to it.
@@ -81,10 +82,11 @@ The shared suite covers: initialize and tool listing, create → patch → read,
 Run it with:
 
 ```bash
-pnpm test:sqlite packages/curio-mcp/test/transport-parity.test.ts
+pnpm test:sqlite packages/curio-mcp/test/{transport-parity,phase2-release}.test.ts
+pnpm test:pg packages/curio-mcp/test/{transport-parity,phase2-release}.test.ts
 ```
 
-Unit-level hardening (incremental POST SSE, bounded server requests, uncertain-failure no-replay, stdout backpressure) lives in `packages/curio-mcp/test/stdio.test.ts`.
+The release test covers HTTP → HTTP, stdio → stdio, HTTP → stdio and stdio → HTTP. Unit-level hardening (incremental POST SSE, bounded server requests, uncertain-failure no-replay, stdout backpressure) lives in `packages/curio-mcp/test/stdio.test.ts`.
 
 ## 6. Known limits
 
