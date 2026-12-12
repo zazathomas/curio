@@ -9,6 +9,7 @@ This guide covers the controls, infrastructure configuration, and verification g
 - [Authentication, Secrets & Governance](#authentication-secrets--governance)
 - [Assets, Exports & Multi-Replica Readiness](#assets-exports--multi-replica-readiness)
 - [Branding, Monitoring & Operations](#branding-monitoring--operations)
+- [Performance Baselines](#performance-baselines)
 - [Pre-Launch Verification Gate](#pre-launch-verification-gate)
 
 ---
@@ -51,6 +52,7 @@ Use **Postgres 16** for production (SQLite is for single-node local or small-tea
 
 1. **Disable local auth**:
    - Never run `AUTH_MODE=local` or `LOCAL_DEV_AUTO_LOGIN=true` in production (Curio refuses to start if `LOCAL_DEV_AUTO_LOGIN=true` on a non-loopback host).
+   - Sign-in and invite links never reach stdout or the structured log. Where SMTP is not configured (local and evaluation setups only), messages are spooled as `0600` JSON files in the owner-only local mail sink (`EMAIL_SINK_DIR`, by default a `mail/` directory beside `ASSETS_DIR`); production modes still refuse to start without SMTP.
    - Use `AUTH_MODE=oidc`, `AUTH_MODE=magic_link` (with `SMTP_*`), `AUTH_MODE=hybrid`, or `AUTH_MODE=plugin` (Tailscale `WhoIs` / Aperture / Gateway JWKS with `TRUSTED_PROXY_CIDRS` or `TRUSTED_GATEWAY_TAGS`).
 2. **Generate a strong `SESSION_SECRET`**:
    ```bash
@@ -75,6 +77,7 @@ Use **Postgres 16** for production (SQLite is for single-node local or small-tea
 2. **No-network export worker**:
    - Run `apps/export-worker` in a separate container with **egress disabled** (`EXPORT_WORKER_MODE=queue`, shared `EXPORT_QUEUE_DIR` volume).
    - Tune `EXPORT_WORKER_TIMEOUT_MS` (default `30000`) and `EXPORT_WORKER_MAX_MEMORY_MB` (default `512`).
+   - Bulk export (`POST /api/v1/exports/bulk`) pages through the whole authorized scope and refuses with `413 payload_too_large` above 200 downloadable artifacts (`{ limit: 200, observed }`) instead of returning a partial archive; the 64 MiB raw input cap still applies.
 3. **Helm chart validation (Kubernetes)**:
    ```bash
    ./scripts/helm-verify.sh
@@ -95,6 +98,21 @@ Use **Postgres 16** for production (SQLite is for single-node local or small-tea
 3. **Audit log integrity**:
    - Run `GET /api/v1/admin/audit/verify` (or click **Verify chain** in `/admin`) on a daily schedule to confirm the SHA-256 hash chain has zero gaps or tampering.
    - Export audit logs as JSONL via `GET /api/v1/admin/audit/export` to your SIEM.
+
+---
+
+## Performance Baselines
+
+Phase 1 attached server and browser baselines to the release: see [performance-baselines.md](performance-baselines.md) for the captured numbers, the fixtures they use, how to read them, and their limits.
+
+```bash
+pnpm exec tsx scripts/capture-phase1-baselines.ts --check   # server paths: lists, reads, export queue, AI ledger, reconnection
+pnpm exec playwright test e2e/perf-baselines.spec.ts        # browser: cold and warm time to usable, LCP and INP
+```
+
+- The server runner validates its own report: every metric is present and positive, sample counts match, and no title, prompt, content, email, user id, token or cookie reaches a metric label, `/metrics`, the log or the audit log. It exits non-zero otherwise.
+- Capture the baselines on the release hardware and compare them with the published ones before launch. They are a reference point, not a service-level objective.
+- Re-run both after a change to the read path, the export queue, AI metering, or the live streams.
 
 ---
 
@@ -123,4 +141,5 @@ pnpm test:e2e
 - [ ] Export worker runs with `EXPORT_WORKER_MODE=queue` and no outbound network access.
 - [ ] `ASSET_STORE=s3` (or shared persistent storage) is configured for multi-replica pods.
 - [ ] `/healthz`, `/readyz`, `/metrics`, and daily `/api/v1/admin/audit/verify` alerts are wired to monitoring.
+- [ ] The Phase 1 baseline runner (`--check`) and the browser performance spec pass on release hardware, and their numbers were compared with [performance-baselines.md](performance-baselines.md).
 - [ ] All unit, Postgres 16 parity, Playwright E2E, and Helm verification gates are green.

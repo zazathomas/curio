@@ -19,7 +19,7 @@ Curio supports pluggable authentication behind one internal `users` table (keyed
 
 | `AUTH_MODE` | Best for | SMTP required? |
 |---|---|---|
-| `local` | 60-second local evaluation & single-developer machines | No (links print to stdout) |
+| `local` | 60-second local evaluation & single-developer machines | No (messages spool to the local mail sink) |
 | `magic_link` | Default self-hosted team mode with external email invites | Yes (in production) |
 | `oidc` | Internal SSO (Google, GitHub, Okta, Authentik, Tailscale OIDC); invites are link-less SSO notices | Optional (notices are emailed when set) |
 | `hybrid` | Internal OIDC + external magic-link invites; delivery chosen per domain via `POLICY_SSO_DOMAINS` | Yes (in production) |
@@ -42,6 +42,7 @@ OPERATOR_EMAILS=you@localhost
 - **Loopback guard**: `POST /auth/local-login` inspects the real TCP socket peer address (never `X-Forwarded-For` or `Host`) and refuses non-loopback peers unless `ALLOW_NON_LOOPBACK_LOCAL_AUTH=true` is set.
 - **Docker containers**: Because Docker routes published ports via the bridge gateway IP, bind the published port strictly to loopback (`-p 127.0.0.1:3000:3000`) and set `ALLOW_NON_LOOPBACK_LOCAL_AUTH=true`.
 - **Auto-login (optional)**: Set `LOCAL_DEV_AUTO_LOGIN=true` (and optional `LOCAL_DEV_EMAIL=dev@localhost`) to resolve anonymous loopback requests as a local developer without clicking Sign in. Startup fails if `LOCAL_DEV_AUTO_LOGIN=true` is combined with a non-loopback `HOST` without `ALLOW_NON_LOOPBACK_LOCAL_AUTH=true`.
+- **Local mail sink**: without SMTP, no message is printed. Sign-in and invite messages are spooled as `0600` JSON files in an owner-only (`0700`) directory: `EMAIL_SINK_DIR`, by default `mail/` beside `ASSETS_DIR`. Each message is one `<delivery_id>.json` holding `kind`, `to`, `subject`, `text` and `html`; open the newest file for the address you want to sign in as and follow its link to finish local sign-in. The log records only the delivery id, the kind and the status (`email_local_sink`). Never point the sink at a shared directory: the files hold sign-in links. The same sink receives invites and confirmation notices in local mode.
 - **Test user (non-operator)**: `LOCAL_TEST_USER_EMAIL` (default `tester@localhost`) names a regular account for probes, smoke tests, and scripted checks, so automated traffic never runs as the operator. Sign in with `POST /auth/local-login` and `{"email":"tester@localhost"}`; `docker-compose.dev.yml` sets the variable for you. Every other `@localhost` address is promoted to operator on sign-in, but this one never is (a row promoted by an earlier sign-in is demoted), and the server refuses to start if the address is also listed in `OPERATOR_EMAILS`. Requests made with that session get the same `403` denials as any other member on operator routes.
 
 ---
@@ -303,6 +304,8 @@ Users who first signed in by magic link and later sign in with SSO (or the rever
 The same sweep drops any **verified alias** in the added domain (`ssoAliasesRemoved`, audited as `policy.sso_alias_removed`). Without this, someone whose primary address is `bob@gmail.com` but who had verified `bob@company.com` as an alias could keep reaching `company.com`-targeted grants through a gmail magic-link session. After the sweep those grants no longer match; the user signs in through SSO as `bob@company.com` to get them back on that identity. New alias verification for an SSO-only domain is refused outright.
 
 **Revocation closes live streams, not just the next request.** Whether a session is revoked from Settings, by the SSO-domain sweep, or by SCIM/operator deactivation, every SSE event stream, Yjs co-editing socket (`/ws/collab/:slug`, close code `4003 access_revoked`), and agent-inbox stream opened with that cookie is closed immediately, on every replica (the broker fans the revocation out over the Postgres bus). Streams opened with an API token, a plugin identity, or anonymously are not session-backed and are unaffected; the user's other sessions stay open.
+
+**Revoking an API token does the mirror image.** Revoke a token in Settings, by "revoke all", or through SCIM or operator deactivation, and every stream and MCP session that token authenticated ends at once, on every replica: its SSE event streams and agent-inbox streams, its MCP session and the resource subscriptions that session held. Browser-session streams, other tokens of the same user, and plugin or anonymous streams are untouched, and session revocation never closes a token-backed stream. A revoked credential is refused on its next request (`401` on `/mcp`), and a fresh credential can open a session and subscribe again.
 
 ---
 

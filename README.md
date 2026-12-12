@@ -64,6 +64,7 @@ The [Curio docs](https://curio.z3cyber.dev/a/noble-ridge-4b0185) are themselves 
 | **[Configuration Reference](docs/configuration.md)** | Every environment variable with its default, grouped by area |
 | **[Monitoring, Logging & Audit](docs/monitoring.md)** | `/healthz`, `/readyz`, Prometheus `/metrics` & alerts, JSON log redaction, audit chain verification & SIEM JSONL export |
 | **[Production Readiness](docs/production-readiness.md)** | Dual-origin TLS, Postgres 16 least-privilege `audit_log` role, multi-replica assets/exports, Go/No-Go checklist |
+| **[Performance Baselines](docs/performance-baselines.md)** | Phase 1 server and browser baselines: gallery and MCP listing, metadata-only versus full reads, bulk export queue, AI metering, reconnection, LCP and INP |
 | **[Product Spec (`docs/PRD.md`)](docs/PRD.md)** & **[Engineering Guide (`AGENTS.md`)](AGENTS.md)** | Full API/MCP contracts, architecture, and non-negotiable security invariants |
 
 ---
@@ -266,7 +267,7 @@ See [SECURITY.md](SECURITY.md) for private vulnerability reporting and [Curio Co
 > [!IMPORTANT]
 > User-authored HTML and React never execute on `BASE_URL`. They run on `RENDER_ORIGIN` (or in a `srcdoc` iframe) with `sandbox="allow-scripts"` only — never `allow-same-origin` — with `default-src 'none'`, `connect-src 'none'`, no cookies, and no parent DOM access.
 
-Magic links are redeemed only by `POST /auth/verify`, OAuth refresh-token replay revokes the whole token family, MCP hides unauthorized tools and enforces scopes plus artifact roles on every call, risky agent actions wait for a human `HL-2` confirmation, and the audit log is a serialized SHA-256 hash chain. Configure SMTP on shared deployments: without it the email fallback can print sign-in links to stdout.
+Magic links are redeemed only by `POST /auth/verify`, OAuth refresh-token replay revokes the whole token family, MCP hides unauthorized tools and enforces scopes plus artifact roles on every call, risky agent actions wait for a human `HL-2` confirmation, and the audit log is a serialized SHA-256 hash chain. Configure SMTP on shared deployments: where it is unset (local and evaluation setups), sign-in links go to an owner-only local mail sink (`EMAIL_SINK_DIR`), never to stdout or the log, and revoking a token or a session closes the live streams it opened on every replica.
 
 ---
 
@@ -283,6 +284,9 @@ TEST_DATABASE_URL=postgres://curio:curio@localhost:5432/curio_test pnpm test
 pnpm build              # shared -> vendor -> web -> server -> export-worker -> curio-mcp
 pnpm test:e2e           # Playwright browser E2E & sandbox security suite
 ./scripts/helm-verify.sh
+# Phase 1 performance baselines (docs/performance-baselines.md)
+pnpm exec tsx scripts/capture-phase1-baselines.ts --check
+pnpm exec playwright test e2e/perf-baselines.spec.ts
 ```
 
 <details>
