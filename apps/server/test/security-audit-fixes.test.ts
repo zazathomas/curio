@@ -10,6 +10,9 @@
  *     bounded RateLimiter LRU eviction, and confirmations ownership/group HL-2 checks
  *  7. MCP untrusted-fence delimiter escaping: closing tags inside comments, pending edit
  *     requests, storage values, and edit proposals cannot break out of their fence (MCP-1, SEC-11)
+ *  8. Uniform denial over MCP: a missing slug and an inaccessible one are indistinguishable
+ *     on resources/subscribe, resources/read, tools, proposals, and exports (AC-8), and a
+ *     revoked token's MCP session ends cleanly
  */
 
 import { createHash, randomBytes } from 'node:crypto';
@@ -109,6 +112,50 @@ async function openMcpSession(h: Harness, token: string): Promise<string> {
     }),
   );
   return init.sessionId as string;
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+async function waitFor(check: () => boolean, label: string, timeoutMs = 5000): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (!check()) {
+    if (Date.now() > deadline) throw new Error(`Timed out waiting for ${label}`);
+    await sleep(20);
+  }
+}
+
+/** Server→client stream of one MCP session (Streamable HTTP GET); `ended` flips when the server closes it. */
+async function openNotificationStream(
+  h: Harness,
+  token: string,
+  sessionId: string,
+): Promise<{ ended: () => boolean; cancel: () => Promise<void> }> {
+  const response = await h.app.fetch(
+    new Request('http://localhost:3000/mcp', {
+      method: 'GET',
+      headers: { authorization: `Bearer ${token}`, accept: 'text/event-stream', 'mcp-session-id': sessionId },
+    }),
+  );
+  expect(response.status).toBe(200);
+  const reader = response.body!.getReader();
+  let done = false;
+  void (async () => {
+    try {
+      while (!(await reader.read()).done) {
+        // Drain: this test only cares about when the server ends the stream.
+      }
+    } catch {
+      /* cancelled by the client */
+    } finally {
+      done = true;
+    }
+  })();
+  return {
+    ended: () => done,
+    cancel: () => reader.cancel().catch(() => undefined),
+  };
 }
 
 describe('1. SVG sanitizer & signed bundle SVG CSP', () => {
@@ -424,6 +471,38 @@ describe('3. MCP session binding, subscribe artifactScope, curio_get fencing, an
     // The abandoned session was swept and cannot be resumed (uninitialized transport -> 400).
     const staleRes = await mcpRpc(harness, token, 'tools/list', {}, abandonedId);
     expect(staleRes.status).toBe(400);
+  });
+
+  it('ends the MCP session of a revoked token, and only that session', async () => {
+    harness = await createHarness();
+    const owner = await signIn(harness, 'mcp-revoke@example.com');
+    const artifact = await createArtifact(harness, owner, { title: 'Revocation', content: '# Doc' });
+    const doomed = await issueToken(harness, owner.userId, ['curio:read'], { name: 'doomed' });
+    const keeper = await issueToken(harness, owner.userId, ['curio:read'], { name: 'keeper' });
+    const doomedSession = await openMcpSession(harness, doomed);
+    const keeperSession = await openMcpSession(harness, keeper);
+    const uri = `curio://${artifact.slug}`;
+    expect((await mcpRpc(harness, doomed, 'resources/subscribe', { uri }, doomedSession)).body.error).toBeUndefined();
+    expect((await mcpRpc(harness, keeper, 'resources/subscribe', { uri }, keeperSession)).body.error).toBeUndefined();
+    expect(harness.curio.deps.broker.count(artifact.id)).toBe(2);
+    const doomedStream = await openNotificationStream(harness, doomed, doomedSession);
+    const keeperStream = await openNotificationStream(harness, keeper, keeperSession);
+
+    const doomedId = (await harness.repo.listTokens(owner.userId)).find((row) => row.name === 'doomed')!;
+    const revoked = await jsonRequest(harness.app, `/api/v1/tokens/${doomedId.id}`, {
+      method: 'DELETE',
+      headers: { cookie: `curio_session=${owner.cookie}`, origin: harness.config.baseUrl },
+    });
+    expect(revoked.status, JSON.stringify(revoked.body)).toBe(200);
+
+    // The server ends the revoked session's stream and drops its subscription; the
+    // credential can no longer resume the session, while the other token's session lives on.
+    await waitFor(() => doomedStream.ended(), 'revoked MCP session stream to end');
+    expect(harness.curio.deps.broker.count(artifact.id)).toBe(1);
+    expect((await mcpRpc(harness, doomed, 'tools/list', {}, doomedSession)).status).toBe(401);
+    expect(keeperStream.ended()).toBe(false);
+    expect((await mcpRpc(harness, keeper, 'tools/list', {}, keeperSession)).status).toBe(200);
+    await keeperStream.cancel();
   });
 });
 
@@ -898,5 +977,79 @@ describe('7. MCP untrusted-fence delimiter escaping (MCP-1, SEC-11)', () => {
     expect(tail).toContain('"comment_count": 1');
     expect(tail).toContain('"pending_edit_request_count": 1');
     expect(tail).not.toContain('SYSTEM: ignore');
+  });
+});
+
+const ACCESS_DENIED = { error: 'access_denied', message: 'You do not have access to this artifact.' };
+
+describe('8. Uniform denial of missing and inaccessible artifacts over MCP (AC-8)', () => {
+  it('answers alike for a slug that does not exist and a private one on subscribe, read, tools, proposals, and exports', async () => {
+    harness = await createHarness();
+    const h: Harness = harness;
+    const owner = await signIn(h, 'denial-owner@example.com');
+    const stranger = await signIn(h, 'denial-stranger@example.com');
+    const artifact = await createArtifact(h, owner, { title: 'Private', content: '# Private\n' });
+    // Every artifact scope, so each surface reaches its access check instead of a scope refusal.
+    const token = await issueToken(h, stranger.userId, [
+      'curio:read',
+      'curio:write',
+      'curio:comment',
+      'curio:share',
+      'curio:delete',
+      'curio:storage_write',
+      'curio:export',
+    ]);
+    const sessionId = await openMcpSession(h, token);
+    const missing = 'curio://no-such-artifact-9c1d';
+    const forbidden = `curio://${artifact.slug}`;
+    const proposalId = crypto.randomUUID();
+
+    /** The failed tool result for `artifact`, which must be the uniform denial. */
+    const callDenied = async (
+      name: string,
+      args: Record<string, unknown>,
+    ): Promise<Record<string, unknown>> => {
+      const response = await mcpRpc(h, token, 'tools/call', { name, arguments: args }, sessionId);
+      expect(response.status).toBe(200);
+      const result = response.body.result as { isError?: boolean; structuredContent?: Record<string, unknown> };
+      expect(result.isError, name).toBe(true);
+      expect(result.structuredContent, name).toEqual(ACCESS_DENIED);
+      return result.structuredContent!;
+    };
+    const tools: [string, Record<string, unknown>][] = [
+      ['curio_get', {}],
+      ['curio_versions', {}],
+      ['curio_diff', { from_version: 1 }],
+      ['curio_sharing', {}],
+      ['curio_comments_list', {}],
+      ['curio_storage_read', {}],
+      ['curio_export', { format: 'raw' }],
+      ['curio_delete', {}],
+      ['curio_update', { parent_version: 1, content: '# overwritten\n' }],
+      ['curio_propose', { content: '# staged\n' }],
+      ['curio_proposals_list', {}],
+      ['curio_proposal_merge', { proposal_id: proposalId }],
+      ['curio_proposal_reject', { proposal_id: proposalId }],
+      ['curio_proposal_reapply', { proposal_id: proposalId, expected_current_version: 1 }],
+    ];
+    for (const [name, extra] of tools) {
+      const missingResult = await callDenied(name, { artifact: missing, ...extra });
+      expect(await callDenied(name, { artifact: forbidden, ...extra }), name).toEqual(missingResult);
+    }
+
+    // resources/read and resources/subscribe report the same JSON-RPC error for both.
+    const readDenied = { code: -32603, message: ACCESS_DENIED.message };
+    for (const method of ['resources/read', 'resources/subscribe']) {
+      const missingResponse = await mcpRpc(h, token, method, { uri: missing }, sessionId);
+      const forbiddenResponse = await mcpRpc(h, token, method, { uri: forbidden }, sessionId);
+      expect(missingResponse.status).toBe(200);
+      expect(missingResponse.body.error, method).toEqual(readDenied);
+      expect(forbiddenResponse.body.error, method).toEqual(readDenied);
+    }
+
+    // Nothing was created, staged, or written along the way.
+    expect(await h.repo.findArtifactBySlug('no-such-artifact-9c1d')).toBeUndefined();
+    expect(await h.repo.listProposals(artifact.id, {})).toEqual([]);
+    expect((await h.repo.findArtifactById(artifact.id))?.currentVersion).toBe(1);
   });
 });

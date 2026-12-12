@@ -325,7 +325,7 @@ export async function createApp(options: CreateAppOptions): Promise<CurioApp> {
   const assetStore = await createAssetStore(config);
   const assets = new AssetService({ repo, policy, config, logger, assetStore });
   // AUTH-3: OAuth/CLI logins send the same new-session security alert as browser sessions.
-  const oauth = new OAuthService({ repo, config, logger, email });
+  const oauth = new OAuthService({ repo, config, logger, email, broker });
   const exports = new ExportService({
     repo,
     policy,
@@ -345,7 +345,7 @@ export async function createApp(options: CreateAppOptions): Promise<CurioApp> {
     baseUrl: config.baseUrl,
     elicitationClientAllowlist: config.elicitationClientAllowlist,
   });
-  const tokens = new TokenService({ repo, email, logger });
+  const tokens = new TokenService({ repo, email, logger, broker });
   const folders = new FolderService({ repo, policy, logger, broker });
   const storage = new StorageService({ repo, policy, logger });
   const collab = new CollabService({ repo, policy, broker, logger, config });

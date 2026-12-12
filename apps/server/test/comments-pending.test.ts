@@ -4,7 +4,7 @@
 
 import { afterEach, describe, expect, it } from 'vitest';
 import { createHarness, jsonRequest, type Harness } from './helpers.js';
-import { createArtifact, grant, mintToken, signIn, webRequest, type Session } from './support.js';
+import { createArtifact, grant, mintToken, signIn, webRequest } from './support.js';
 
 let harness: Harness | undefined;
 let messageId = 0;
@@ -492,6 +492,80 @@ describe('comment encoding gate (CM-5 / REST-8)', () => {
   });
 });
 
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+async function waitFor(check: () => boolean, label: string, timeoutMs = 5000): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (!check()) {
+    if (Date.now() > deadline) throw new Error(`Timed out waiting for ${label}`);
+    await sleep(20);
+  }
+}
+
+interface NotificationStream {
+  /** Everything the server has pushed so far. */
+  text: () => string;
+  clear: () => void;
+  /** True once the server (not the client) ended the stream. */
+  ended: () => boolean;
+  /** Resolves once `needle` has been pushed; throws after `timeoutMs`. */
+  readUntil: (needle: string, timeoutMs?: number) => Promise<void>;
+  cancel: () => Promise<void>;
+}
+
+/**
+ * Server→client stream of one MCP session (Streamable HTTP GET): collects what the server
+ * pushes and reports when the server, not the client, ends the stream.
+ */
+async function openNotificationStream(h: Harness, token: string, sessionId: string): Promise<NotificationStream> {
+  const response = await h.app.fetch(
+    new Request('http://localhost:3000/mcp', {
+      method: 'GET',
+      headers: {
+        authorization: `Bearer ${token}`,
+        accept: 'text/event-stream',
+        'mcp-session-id': sessionId,
+      },
+    }),
+  );
+  expect(response.status).toBe(200);
+  expect(response.headers.get('content-type')).toContain('text/event-stream');
+  const reader = response.body!.getReader();
+  const decoder = new TextDecoder();
+  let buffer = '';
+  let done = false;
+  void (async () => {
+    try {
+      for (;;) {
+        const chunk = await reader.read();
+        if (chunk.done) break;
+        if (chunk.value) buffer += decoder.decode(chunk.value, { stream: true });
+      }
+    } catch {
+      /* cancelled by the client */
+    } finally {
+      done = true;
+    }
+  })();
+  return {
+    text: () => buffer,
+    clear: () => {
+      buffer = '';
+    },
+    ended: () => done,
+    readUntil: async (needle, timeoutMs = 5000) => {
+      const deadline = Date.now() + timeoutMs;
+      while (!buffer.includes(needle)) {
+        if (Date.now() > deadline) throw new Error(`Timed out waiting for ${needle}: ${buffer}`);
+        await sleep(20);
+      }
+    },
+    cancel: () => reader.cancel().catch(() => undefined),
+  };
+}
+
 describe('MCP resource subscriptions (AI-5)', () => {
   it('pushes notifications/resources/updated when a human writes @agent or files a request', async () => {
     harness = await createHarness();
@@ -511,58 +585,31 @@ describe('MCP resource subscriptions (AI-5)', () => {
     expect(subscribe.body.error).toBeUndefined();
 
     // Open the server→client SSE stream for this session (Streamable HTTP GET).
-    const stream = await harness.app.fetch(
-      new Request('http://localhost:3000/mcp', {
-        method: 'GET',
-        headers: {
-          authorization: `Bearer ${token}`,
-          accept: 'text/event-stream',
-          'mcp-session-id': session,
-        },
-      }),
-    );
-    expect(stream.status).toBe(200);
-    expect(stream.headers.get('content-type')).toContain('text/event-stream');
-    const reader = stream.body!.getReader();
-    const decoder = new TextDecoder();
-    let buffer = '';
-    const readUntil = async (needle: string, timeoutMs = 5000): Promise<void> => {
-      const deadline = Date.now() + timeoutMs;
-      while (!buffer.includes(needle)) {
-        if (Date.now() > deadline) throw new Error(`Timed out waiting for ${needle}: ${buffer}`);
-        const chunk = await Promise.race([
-          reader.read(),
-          new Promise<{ done: true; value: undefined }>((resolve) =>
-            setTimeout(() => resolve({ done: true, value: undefined }), 250),
-          ),
-        ]);
-        if (chunk.value) buffer += decoder.decode(chunk.value, { stream: true });
-      }
-    };
+    const stream = await openNotificationStream(harness, token, session);
 
     await webRequest(harness, owner, `/api/v1/artifacts/${artifact.slug}/comments`, {
       method: 'POST',
       body: { body: 'Hey @agent take a look at this' },
     });
-    await readUntil('notifications/resources/updated');
-    expect(buffer).toContain(`curio://${artifact.slug}`);
+    await stream.readUntil('notifications/resources/updated');
+    expect(stream.text()).toContain(`curio://${artifact.slug}`);
 
     // "Send to agent" (no @agent mention) emits the same notification.
-    buffer = '';
+    stream.clear();
     await webRequest(harness, owner, `/api/v1/artifacts/${artifact.slug}/comments`, {
       method: 'POST',
       body: { body: 'Tighten this paragraph, please.', send_to_agent: true },
     });
-    await readUntil('notifications/resources/updated');
-    expect(buffer).toContain(`curio://${artifact.slug}`);
+    await stream.readUntil('notifications/resources/updated');
+    expect(stream.text()).toContain(`curio://${artifact.slug}`);
 
-    buffer = '';
+    stream.clear();
     await webRequest(harness, owner, `/api/v1/artifacts/${artifact.slug}/pending-edits`, {
       method: 'POST',
       body: { anchor: { kind: 'slide', index: 1 }, excerpt: 'x', instruction: 'Make it shorter.' },
     });
-    await readUntil('notifications/resources/updated');
-    expect(buffer).toContain(`curio://${artifact.slug}`);
+    await stream.readUntil('notifications/resources/updated');
+    expect(stream.text()).toContain(`curio://${artifact.slug}`);
 
     // Unsubscribed sessions stop receiving updates.
     const unsubscribe = await rpc(
@@ -573,33 +620,129 @@ describe('MCP resource subscriptions (AI-5)', () => {
       session,
     );
     expect(unsubscribe.status).toBe(200);
-    buffer = '';
+    stream.clear();
     await webRequest(harness, owner, `/api/v1/artifacts/${artifact.slug}/comments`, {
       method: 'POST',
       body: { body: '@agent another round' },
     });
-    await new Promise((resolve) => setTimeout(resolve, 400));
-    expect(buffer).not.toContain('notifications/resources/updated');
-    await reader.cancel().catch(() => undefined);
+    await sleep(400);
+    expect(stream.text()).not.toContain('notifications/resources/updated');
+    await stream.cancel();
   });
 
-  it('refuses subscriptions for artifacts the token cannot read', async () => {
+  it('gives a missing slug and a forbidden one the same subscribe error (AC-8)', async () => {
     harness = await createHarness();
     const owner = await signIn(harness, 'subs-owner2@example.com');
     const stranger = await signIn(harness, 'subs-stranger@example.com');
     const artifact = await createArtifact(harness, owner, { content: '# Private\n' });
     const token = await mintToken(harness, stranger.userId, ['curio:read']);
     const session = await openSession(harness, token);
-    const response = await rpc(
+
+    // Neither answer may reveal that the private slug exists, so both are the one denial
+    // every read path uses — never "was not found".
+    const denial = { code: -32603, message: 'You do not have access to this artifact.' };
+    const missing = await rpc(
+      harness,
+      token,
+      'resources/subscribe',
+      { uri: 'curio://no-such-artifact-7f3a' },
+      session,
+    );
+    const forbidden = await rpc(
       harness,
       token,
       'resources/subscribe',
       { uri: `curio://${artifact.slug}` },
       session,
     );
-    expect(response.status).toBe(200);
-    expect(response.body.error).toBeDefined();
-    void jsonRequest;
-    void (null as unknown as Session);
+    expect(missing.status).toBe(200);
+    expect(missing.body.error).toEqual(denial);
+    expect(forbidden.body.error).toEqual(denial);
+    expect(harness.curio.deps.broker.count(artifact.id)).toBe(0);
+  });
+
+  it('stops pushing once the grant is revoked and resumes after a re-grant', async () => {
+    harness = await createHarness();
+    const owner = await signIn(harness, 'grant-owner@example.com');
+    const contributor = await signIn(harness, 'grant-contributor@example.com');
+    const artifact = await createArtifact(harness, owner, { content: '# Doc\n' });
+    await grant(harness, artifact.id, contributor.email, 'contributor');
+    const token = await mintToken(harness, contributor.userId, ['curio:read']);
+    const session = await openSession(harness, token);
+    const uri = `curio://${artifact.slug}`;
+    const h: Harness = harness;
+    const subscribe = () => rpc(h, token, 'resources/subscribe', { uri }, session);
+    expect((await subscribe()).body.error).toBeUndefined();
+    const stream = await openNotificationStream(h, token, session);
+    const comment = (body: string) =>
+      webRequest(h, owner, `/api/v1/artifacts/${artifact.slug}/comments`, {
+        method: 'POST',
+        body: { body, send_to_agent: true },
+      });
+
+    await comment('first round');
+    await stream.readUntil('notifications/resources/updated');
+    stream.clear();
+
+    // The owner takes the grant back: the subscription ends with it, and nothing more
+    // is pushed to a reader who no longer has access.
+    const revoked = await webRequest(harness, owner, `/api/v1/artifacts/${artifact.slug}/revoke`, {
+      method: 'POST',
+      body: { emails: [contributor.email] },
+    });
+    expect(revoked.status, JSON.stringify(revoked.body)).toBe(200);
+    expect(harness.curio.deps.broker.count(artifact.id)).toBe(0);
+    await comment('while revoked');
+    await new Promise((resolve) => setTimeout(resolve, 400));
+    expect(stream.text()).not.toContain('notifications/resources/updated');
+
+    // Access restored: subscribing again must register a *fresh* subscription rather than
+    // treat the revoked one as still live and silently push nothing.
+    await grant(harness, artifact.id, contributor.email, 'contributor');
+    expect((await subscribe()).body.error).toBeUndefined();
+    expect(harness.curio.deps.broker.count(artifact.id)).toBe(1);
+    await comment('second round');
+    await stream.readUntil('notifications/resources/updated');
+    await stream.cancel();
+  });
+
+  it('ends a subscription and its MCP session when the token is revoked', async () => {
+    harness = await createHarness();
+    const owner = await signIn(harness, 'token-revoke-owner@example.com');
+    const artifact = await createArtifact(harness, owner, { content: '# Doc\n' });
+    const doomed = await mintToken(harness, owner.userId, ['curio:read'], 'doomed');
+    const keeper = await mintToken(harness, owner.userId, ['curio:read'], 'keeper');
+    const doomedSession = await openSession(harness, doomed);
+    const keeperSession = await openSession(harness, keeper);
+    const uri = `curio://${artifact.slug}`;
+    expect((await rpc(harness, doomed, 'resources/subscribe', { uri }, doomedSession)).body.error).toBeUndefined();
+    expect((await rpc(harness, keeper, 'resources/subscribe', { uri }, keeperSession)).body.error).toBeUndefined();
+    expect(harness.curio.deps.broker.count(artifact.id)).toBe(2);
+    const doomedStream = await openNotificationStream(harness, doomed, doomedSession);
+    const keeperStream = await openNotificationStream(harness, keeper, keeperSession);
+
+    const doomedId = (await harness.repo.listTokens(owner.userId)).find((row) => row.name === 'doomed')!;
+    const revoked = await jsonRequest(harness.app, `/api/v1/tokens/${doomedId.id}`, {
+      method: 'DELETE',
+      headers: { cookie: `curio_session=${owner.cookie}`, origin: harness.config.baseUrl },
+    });
+    expect(revoked.status, JSON.stringify(revoked.body)).toBe(200);
+
+    // The revoked token's subscription is dropped and its server→client stream ends;
+    // the session itself is closed, so the dead credential cannot resume it.
+    await waitFor(() => doomedStream.ended(), 'revoked session stream to end');
+    expect(harness.curio.deps.broker.count(artifact.id)).toBe(1);
+    const stale = await rpc(harness, doomed, 'tools/list', {}, doomedSession);
+    expect(stale.status).toBe(401);
+
+    // The same user's other token keeps its session, its subscription and its updates.
+    expect(keeperStream.ended()).toBe(false);
+    await webRequest(harness, owner, `/api/v1/artifacts/${artifact.slug}/comments`, {
+      method: 'POST',
+      body: { body: 'still subscribed', send_to_agent: true },
+    });
+    await keeperStream.readUntil('notifications/resources/updated');
+    expect((await rpc(harness, keeper, 'tools/list', {}, keeperSession)).status).toBe(200);
+    await keeperStream.cancel();
   });
 });

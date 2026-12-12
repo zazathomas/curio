@@ -59,7 +59,14 @@ export interface UserInboxEvent {
   ts: number;
 }
 
-export type BrokerBusKind = 'event' | 'revoke' | 'user_event' | 'user_access' | 'user_session' | 'collab_update';
+export type BrokerBusKind =
+  | 'event'
+  | 'revoke'
+  | 'user_event'
+  | 'user_access'
+  | 'user_session'
+  | 'user_token'
+  | 'collab_update';
 
 export type BrokerBusMessage =
   | {
@@ -88,6 +95,13 @@ export type BrokerBusMessage =
       kind: 'user_session';
       userId: string;
       sessionId: string | null;
+    }
+  | {
+      /** An API token of a user was revoked; `tokenId: null` revokes every token of that user. */
+      origin: string;
+      kind: 'user_token';
+      userId: string;
+      tokenId: string | null;
     }
   | {
       origin: string;
@@ -366,6 +380,13 @@ function parseBusMessage(payload: string): BrokerBusMessage | null {
     }
     return { origin: candidate.origin, kind: 'user_session', userId: candidate.userId, sessionId: candidate.sessionId };
   }
+  if (candidate.kind === 'user_token') {
+    if (typeof candidate.userId !== 'string' || candidate.userId.length === 0) return null;
+    if (candidate.tokenId !== null && (typeof candidate.tokenId !== 'string' || candidate.tokenId.length === 0)) {
+      return null;
+    }
+    return { origin: candidate.origin, kind: 'user_token', userId: candidate.userId, tokenId: candidate.tokenId };
+  }
   if (candidate.kind === 'collab_update') {
     if (typeof candidate.artifactId !== 'string' || candidate.artifactId.length === 0) return null;
     if (typeof candidate.updateBase64 !== 'string' || candidate.updateBase64.length === 0) return null;
@@ -395,6 +416,8 @@ export interface Subscriber {
   userId: string | null;
   /** AUTH-3: the browser session behind this stream, so revoking it closes the stream. */
   sessionId: string | null;
+  /** The API token that authenticated this stream, so revoking the credential closes it. */
+  tokenId: string | null;
   publicLink: boolean;
   deliver: (event: BrokerEvent) => void;
 }
@@ -404,6 +427,8 @@ export interface SubscribeInput {
   userId: string | null;
   /** Omit (or null) for token-, plugin-, or anonymous-authenticated streams. */
   sessionId?: string | null;
+  /** The API token behind a token-authenticated stream; omit (or null) for every other kind. */
+  tokenId?: string | null;
   publicLink: boolean;
   deliver: (event: BrokerEvent) => void;
 }
@@ -441,14 +466,21 @@ export interface UserSubscriber {
   id: string;
   userId: string;
   sessionId: string | null;
+  /** The API token that authenticated this stream; null for session-, plugin-, or anonymous-backed ones. */
+  tokenId: string | null;
   deliver: (event: UserInboxEvent) => void;
   /** Called once when the session behind this stream is revoked; the stream should end. */
   onSessionRevoked: (() => void) | null;
+  /** Called once when the API token behind this stream is revoked; the stream should end. */
+  onTokenRevoked: (() => void) | null;
 }
 
 export interface SubscribeUserOptions {
   sessionId?: string | null;
   onSessionRevoked?: () => void;
+  /** The API token that authenticated this stream; omit (or null) for session-backed streams. */
+  tokenId?: string | null;
+  onTokenRevoked?: () => void;
   /** Max concurrent agent-inbox streams for `userId` on this instance. */
   maxPerUser?: number;
 }
@@ -457,6 +489,13 @@ export interface CollabRoomListener {
   onRemoteUpdate: (update: Uint8Array) => void;
   onRemoteVersion: (version: number, authorVia: string) => void;
 }
+
+/**
+ * Told about every credential revocation this instance applies, whether it started here
+ * (`tokenRevoked`) or arrived over the bus from another replica. For holders of
+ * token-authenticated state that lives outside the broker (MCP sessions).
+ */
+export type TokenRevocationListener = (userId: string, tokenId: string | null) => void;
 
 /**
  * Subscriber indexes keyed by artifact and by user so fan-out, revocation and counting
@@ -486,6 +525,7 @@ export class Broker {
   private readonly userSubscribers = new Map<string, UserSubscriber>();
   private readonly byInboxUser = new Map<string, Set<UserSubscriber>>();
   private readonly collabListeners = new Map<string, Set<CollabRoomListener>>();
+  private readonly tokenRevocationListeners = new Set<TokenRevocationListener>();
   private counter = 0;
   private bus: BrokerBus | null = null;
   private logger: Logger | undefined;
@@ -526,7 +566,7 @@ export class Broker {
     if (limits) this.assertSubscriberCapacity(input, limits);
     this.counter += 1;
     const id = `sub-${this.counter}`;
-    const subscriber: Subscriber = { id, ...input, sessionId: input.sessionId ?? null };
+    const subscriber: Subscriber = { id, ...input, sessionId: input.sessionId ?? null, tokenId: input.tokenId ?? null };
     this.subscribers.set(id, subscriber);
     addToIndex(this.byArtifact, subscriber.artifactId, subscriber);
     if (subscriber.userId !== null) addToIndex(this.byUser, subscriber.userId, subscriber);
@@ -564,8 +604,10 @@ export class Broker {
       id,
       userId,
       sessionId: options.sessionId ?? null,
+      tokenId: options.tokenId ?? null,
       deliver,
       onSessionRevoked: options.onSessionRevoked ?? null,
+      onTokenRevoked: options.onTokenRevoked ?? null,
     };
     this.userSubscribers.set(id, subscriber);
     addToIndex(this.byInboxUser, userId, subscriber);
@@ -606,7 +648,8 @@ export class Broker {
    * AUTH-3: close every live stream (SSE, Yjs collab, agent inbox) that was opened with the
    * given session cookie, on this pod and across the bus. `sessionId: null` closes all of
    * the user's session-backed streams (deactivation). Streams opened with an API token,
-   * a plugin identity, or anonymously carry no session and are never touched here.
+   * a plugin identity, or anonymously carry no session and are never touched here
+   * (token-backed streams end through {@link tokenRevoked}).
    */
   sessionRevoked(userId: string, sessionId: string | null): void {
     this.sessionRevokedLocal(userId, sessionId);
@@ -614,6 +657,33 @@ export class Broker {
     if (!bus) return;
     const envelope: BrokerBusMessage = { origin: this.instanceId, kind: 'user_session', userId, sessionId };
     this.sendBusEnvelope(bus, envelope, { kind: 'user_session', user_id: userId });
+  }
+
+  /**
+   * Close every live stream that was opened with an API token of `userId`: just the one
+   * named by `tokenId`, or with `null` every token-backed stream of the user (deactivation,
+   * "revoke all"). Applied here first, then relayed across the bus. Browser-session,
+   * plugin, and anonymous streams carry no token and are never touched, exactly as
+   * `sessionRevoked` never touches a token-backed one.
+   */
+  tokenRevoked(userId: string, tokenId: string | null): void {
+    this.tokenRevokedLocal(userId, tokenId);
+    const bus = this.bus;
+    if (!bus) return;
+    const envelope: BrokerBusMessage = { origin: this.instanceId, kind: 'user_token', userId, tokenId };
+    this.sendBusEnvelope(bus, envelope, {
+      kind: 'user_token',
+      user_id: userId,
+      token_id: tokenId ?? 'all',
+    });
+  }
+
+  /** Be told about every token revocation this instance applies, local or relayed by the bus. */
+  onTokenRevoked(listener: TokenRevocationListener): () => void {
+    this.tokenRevocationListeners.add(listener);
+    return () => {
+      this.tokenRevocationListeners.delete(listener);
+    };
   }
 
   /** Subscribe an active CollabService room to remote Yjs updates and version commits. */
@@ -790,6 +860,24 @@ export class Broker {
     }
   }
 
+  private tokenRevokedLocal(userId: string, tokenId: string | null): void {
+    // The mirror image of `sessionRevokedLocal`: a stream must carry a token at all, and
+    // that token must be the revoked one unless every token of the user is being revoked.
+    const matches = (candidate: string | null): boolean =>
+      candidate !== null && (tokenId === null || candidate === tokenId);
+    for (const subscriber of [...(this.byUser.get(userId) ?? [])]) {
+      if (!matches(subscriber.tokenId)) continue;
+      subscriber.deliver({ type: 'access_revoked' });
+      this.removeSubscriber(subscriber);
+    }
+    for (const subscriber of [...(this.byInboxUser.get(userId) ?? [])]) {
+      if (!matches(subscriber.tokenId)) continue;
+      this.removeUserSubscriber(subscriber);
+      subscriber.onTokenRevoked?.();
+    }
+    for (const listener of this.tokenRevocationListeners) listener(userId, tokenId);
+  }
+
   private broadcastUserAccess(
     userId: string,
     artifactId: string,
@@ -831,6 +919,8 @@ export class Broker {
       }
     } else if (message.kind === 'user_session') {
       this.sessionRevokedLocal(message.userId, message.sessionId);
+    } else if (message.kind === 'user_token') {
+      this.tokenRevokedLocal(message.userId, message.tokenId);
     } else if (message.kind === 'collab_update') {
       const listeners = this.collabListeners.get(message.artifactId);
       if (listeners && listeners.size > 0) {
