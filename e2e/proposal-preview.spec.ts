@@ -67,9 +67,9 @@ async function publish(request: APIRequestContext, slug: string, content: string
 const drawer = (page: Page) => page.getByTestId('proposals-drawer');
 const preview = (page: Page) => drawer(page).getByTestId('proposal-preview');
 
-/** The document frame of the single preview: the shell itself (origin mode) or its nested srcdoc frame. */
-function previewBody(page: Page, mode: 'origin' | 'srcdoc') {
-  const host = page.frameLocator('[data-testid="proposal-preview-frame"]');
+/** The document frame of one comparison side: the shell itself (origin) or its nested srcdoc frame. */
+function sideBody(page: Page, side: 'base' | 'staged', mode: 'origin' | 'srcdoc') {
+  const host = page.frameLocator(`[data-testid="proposal-comparison-frame-${side}"]`);
   return mode === 'origin' ? host.locator('body') : host.frameLocator('iframe[srcdoc]').locator('body');
 }
 
@@ -135,8 +135,14 @@ async function openOn(page: Page, slug: string, proposalId: string): Promise<voi
   await page.goto(`/a/${slug}?proposals=1&proposal=${proposalId}`);
   await expect(drawer(page)).toBeVisible();
   await expect(drawer(page).getByTestId('proposal-preview-toggle')).toBeVisible();
-  await drawer(page).getByTestId('proposal-preview-toggle').click();
-  await expect(preview(page)).toBeVisible();
+  // Preview-first: the comparison opens once the diff names an HTML/React payload. Keep the
+  // explicit toggle fallback for a slow response so the helper is not timing-dependent.
+  try {
+    await expect(preview(page)).toBeVisible({ timeout: 5_000 });
+  } catch {
+    await drawer(page).getByTestId('proposal-preview-toggle').click();
+    await expect(preview(page)).toBeVisible();
+  }
 }
 
 async function runChecks(page: Page): Promise<void> {
@@ -180,34 +186,27 @@ test.describe('proposal preview and startup checks', () => {
     await publish(context.request, artifact.slug, LIVE, 1);
 
     await openOn(page, artifact.slug, proposal);
-    const frame = preview(page).getByTestId('proposal-preview-frame');
-    await expect(frame).toHaveAttribute('sandbox', 'allow-scripts');
-    expect(await frame.getAttribute('src')).toMatch(new RegExp(`^${RENDER_ORIGIN}/r/${artifact.slug}/p/${proposal}/staged/`));
-    const body = previewBody(page, 'origin');
-    await expect(body.getByTestId('staged-marker')).toBeVisible({ timeout: 15_000 });
-    await expect(body).not.toContainText('base-marker');
-    await expect(body).not.toContainText('live-marker');
-    await expectOpaqueOrigin(body);
-    await expect(preview(page).getByTestId('proposal-preview-status')).toHaveAttribute('data-state', 'ready');
-
-    // The base side is the immutable v1, not the live v2.
-    await preview(page).getByTestId('proposal-preview-side-base').click();
-    await expect(preview(page)).toHaveAttribute('data-side', 'base');
-    // The base document replaces the staged one: the frame is remounted from the new descriptor.
-    await expect(frame).toHaveAttribute('src', new RegExp(`/p/${proposal}/base/`));
-    await expect(body.getByTestId('base-marker')).toBeVisible({ timeout: 15_000 });
-    await expect(body).not.toContainText('staged-marker');
-    await expect(body).not.toContainText('live-marker');
-
-    // Widths are explicit CSS viewports, independent of the reviewer's window.
-    await preview(page).getByTestId('proposal-preview-side-staged').click();
-    await expect(body.getByTestId('staged-marker')).toBeVisible({ timeout: 15_000 });
-    await preview(page).getByTestId('proposal-preview-viewport-mobile').click();
-    await expect(body.getByTestId('staged-marker')).toBeVisible({ timeout: 15_000 });
-    await expect.poll(() => body.evaluate(() => window.innerWidth)).toBe(390);
-    await preview(page).getByTestId('proposal-preview-viewport-desktop').click();
-    await expect(body.getByTestId('staged-marker')).toBeVisible({ timeout: 15_000 });
-    await expect.poll(() => body.evaluate(() => window.innerWidth)).toBe(1280);
+    const baseFrame = preview(page).getByTestId('proposal-comparison-frame-base');
+    const stagedFrame = preview(page).getByTestId('proposal-comparison-frame-staged');
+    await expect(baseFrame).toHaveAttribute('sandbox', 'allow-scripts');
+    await expect(stagedFrame).toHaveAttribute('sandbox', 'allow-scripts');
+    // Both exact sides load together: neither is the live v2.
+    expect(await baseFrame.getAttribute('src')).toMatch(new RegExp(`^${RENDER_ORIGIN}/r/${artifact.slug}/p/${proposal}/base/`));
+    expect(await stagedFrame.getAttribute('src')).toMatch(new RegExp(`^${RENDER_ORIGIN}/r/${artifact.slug}/p/${proposal}/staged/`));
+    const baseBody = sideBody(page, 'base', 'origin');
+    const stagedBody = sideBody(page, 'staged', 'origin');
+    await expect(baseBody.getByTestId('base-marker')).toBeVisible({ timeout: 15_000 });
+    await expect(stagedBody.getByTestId('staged-marker')).toBeVisible({ timeout: 15_000 });
+    await expect(baseBody).not.toContainText('staged-marker');
+    await expect(stagedBody).not.toContainText('base-marker');
+    await expect(baseBody).not.toContainText('live-marker');
+    await expect(stagedBody).not.toContainText('live-marker');
+    await expectOpaqueOrigin(baseBody);
+    await expectOpaqueOrigin(stagedBody);
+    await expect(preview(page).getByTestId('proposal-comparison-status-base')).toHaveAttribute('data-state', 'ready');
+    await expect(preview(page).getByTestId('proposal-comparison-status-staged')).toHaveAttribute('data-state', 'ready');
+    // The frames keep their explicit desktop CSS viewport regardless of the drawer width.
+    await expect.poll(() => stagedBody.evaluate(() => window.innerWidth)).toBe(1280);
 
     // Startup checks run both viewports on the proposed output only.
     await expect(preview(page)).toContainText('never the base');
@@ -231,11 +230,10 @@ test.describe('proposal preview and startup checks', () => {
     const diff = await readJson(context.request, `/api/v1/artifacts/${artifact.slug}/proposals/${proposal}/diff`);
     expect((diff.proposal as { status: string }).status).toBe('open');
 
-    // Another proposal starts with no history of its own.
+    // Another proposal starts with no history of its own and opens previewed.
     await drawer(page).getByRole('button', { name: /Other change/ }).click();
     await expect(drawer(page).getByRole('heading', { name: 'Other change' })).toBeVisible();
-    await expect(preview(page)).toHaveCount(0);
-    await drawer(page).getByTestId('proposal-preview-toggle').click();
+    await expect(preview(page)).toBeVisible();
     await expect(preview(page).getByTestId('proposal-checks-never-recorded')).toBeVisible();
     await expect(preview(page).getByTestId('proposal-checks-recorded')).toHaveCount(0);
     await expect(drawer(page)).not.toContainText('Recorded on this proposal');
@@ -248,26 +246,27 @@ test.describe('proposal preview and startup checks', () => {
     await publish(context.request, artifact.slug, component('live-marker'), 1);
 
     await openOn(page, artifact.slug, proposal);
-    const frame = preview(page).getByTestId('proposal-preview-frame');
-    await expect(frame).toHaveAttribute('sandbox', 'allow-scripts');
-    // The staged side serves the proposal's own compiled `app.js` from the render origin.
-    expect(await frame.getAttribute('src')).toMatch(new RegExp(`^${RENDER_ORIGIN}/r/${artifact.slug}/p/${proposal}/staged/`));
-    const body = previewBody(page, 'origin');
-    await expect(body.getByTestId('staged-marker')).toBeVisible({ timeout: 15_000 });
-    await expect(body).not.toContainText('base-marker');
-    await expect(body).not.toContainText('live-marker');
-    await expectOpaqueOrigin(body);
-    await expect(preview(page).getByTestId('proposal-preview-status')).toHaveAttribute('data-state', 'ready');
-
-    // The base side compiles the immutable v1 source, not the live v2.
-    await preview(page).getByTestId('proposal-preview-side-base').click();
-    await expect(frame).toHaveAttribute('src', new RegExp(`^${RENDER_ORIGIN}/r/${artifact.slug}/p/${proposal}/base/`));
-    await expect(body.getByTestId('base-marker')).toBeVisible({ timeout: 15_000 });
-    await expect(body).not.toContainText('staged-marker');
-    await expect(body).not.toContainText('live-marker');
+    const baseFrame = preview(page).getByTestId('proposal-comparison-frame-base');
+    const stagedFrame = preview(page).getByTestId('proposal-comparison-frame-staged');
+    await expect(baseFrame).toHaveAttribute('sandbox', 'allow-scripts');
+    await expect(stagedFrame).toHaveAttribute('sandbox', 'allow-scripts');
+    // The base side compiles the immutable v1 source; the staged side its own compiled bundle.
+    expect(await baseFrame.getAttribute('src')).toMatch(new RegExp(`^${RENDER_ORIGIN}/r/${artifact.slug}/p/${proposal}/base/`));
+    expect(await stagedFrame.getAttribute('src')).toMatch(new RegExp(`^${RENDER_ORIGIN}/r/${artifact.slug}/p/${proposal}/staged/`));
+    const baseBody = sideBody(page, 'base', 'origin');
+    const stagedBody = sideBody(page, 'staged', 'origin');
+    await expect(baseBody.getByTestId('base-marker')).toBeVisible({ timeout: 15_000 });
+    await expect(stagedBody.getByTestId('staged-marker')).toBeVisible({ timeout: 15_000 });
+    await expect(baseBody).not.toContainText('staged-marker');
+    await expect(stagedBody).not.toContainText('base-marker');
+    await expect(baseBody).not.toContainText('live-marker');
+    await expect(stagedBody).not.toContainText('live-marker');
+    await expectOpaqueOrigin(baseBody);
+    await expectOpaqueOrigin(stagedBody);
+    await expect(preview(page).getByTestId('proposal-comparison-status-base')).toHaveAttribute('data-state', 'ready');
+    await expect(preview(page).getByTestId('proposal-comparison-status-staged')).toHaveAttribute('data-state', 'ready');
     await expect(preview(page)).toContainText('Base v1');
 
-    await preview(page).getByTestId('proposal-preview-side-staged').click();
     await runAndRecord(page);
     await expect(preview(page).getByTestId('checks-report-desktop')).toHaveAttribute('data-outcome', 'pass');
     await expect(preview(page).getByTestId('checks-report-mobile')).toHaveAttribute('data-outcome', 'pass');
@@ -294,22 +293,20 @@ test.describe('proposal preview and startup checks', () => {
         const proposal = await propose(context.request, artifact.slug, 'Change label', staged, origin);
         const page = await context.newPage();
         await openOn(page, artifact.slug, proposal);
-        const host = page.frameLocator('[data-testid="proposal-preview-frame"]');
-        expect(await page.getByTestId('proposal-preview-frame').getAttribute('src')).toBe('/sandbox/srcdoc-host');
-        await expect(host.locator('iframe[srcdoc]')).toHaveAttribute('sandbox', 'allow-scripts');
-        const body = previewBody(page, 'srcdoc');
-        await expect(body.getByTestId('staged-marker')).toBeVisible({ timeout: 15_000 });
-        await expect(body).not.toContainText('base-marker');
-        await expectOpaqueOrigin(body);
-
-        // The base side is assembled from the immutable v1, in the same nested frame.
-        await preview(page).getByTestId('proposal-preview-side-base').click();
-        await expect(body.getByTestId('base-marker')).toBeVisible({ timeout: 15_000 });
-        await expect(body).not.toContainText('staged-marker');
-        await expect(host.locator('iframe[srcdoc]')).toHaveAttribute('sandbox', 'allow-scripts');
-
-        await preview(page).getByTestId('proposal-preview-side-staged').click();
-        await expect(body.getByTestId('staged-marker')).toBeVisible({ timeout: 15_000 });
+        const baseHost = page.frameLocator('[data-testid="proposal-comparison-frame-base"]');
+        const stagedHost = page.frameLocator('[data-testid="proposal-comparison-frame-staged"]');
+        expect(await page.getByTestId('proposal-comparison-frame-base').getAttribute('src')).toBe('/sandbox/srcdoc-host');
+        expect(await page.getByTestId('proposal-comparison-frame-staged').getAttribute('src')).toBe('/sandbox/srcdoc-host');
+        await expect(baseHost.locator('iframe[srcdoc]')).toHaveAttribute('sandbox', 'allow-scripts');
+        await expect(stagedHost.locator('iframe[srcdoc]')).toHaveAttribute('sandbox', 'allow-scripts');
+        const baseBody = sideBody(page, 'base', 'srcdoc');
+        const stagedBody = sideBody(page, 'staged', 'srcdoc');
+        await expect(baseBody.getByTestId('base-marker')).toBeVisible({ timeout: 15_000 });
+        await expect(stagedBody.getByTestId('staged-marker')).toBeVisible({ timeout: 15_000 });
+        await expect(baseBody).not.toContainText('staged-marker');
+        await expect(stagedBody).not.toContainText('base-marker');
+        await expectOpaqueOrigin(baseBody);
+        await expectOpaqueOrigin(stagedBody);
         await runAndRecord(page);
         await expect(preview(page).getByTestId('checks-report-desktop')).toHaveAttribute('data-outcome', 'pass');
         await expect(preview(page).getByTestId('checks-report-mobile')).toHaveAttribute('data-outcome', 'pass');
@@ -328,9 +325,10 @@ test.describe('proposal preview and startup checks', () => {
     const proposal = await propose(context.request, artifact.slug, 'Break it', THROWS);
 
     await openOn(page, artifact.slug, proposal);
-    await expect(preview(page).getByTestId('proposal-preview-runtime-error')).toHaveText(
-      /Script error in the proposed preview: (?:Uncaught )?Error: immediate failure \(line \d+, column \d+\)/,
+    await expect(preview(page).getByTestId('proposal-comparison-runtime-error-staged')).toHaveText(
+      /Script error: (?:Uncaught )?Error: immediate failure \(line \d+, column \d+\)/,
     );
+    await expect(preview(page).getByTestId('proposal-comparison-runtime-error-base')).toHaveCount(0);
     await runAndRecord(page);
     const recorded = await proposalChecks(context.request, artifact.slug, proposal);
     expect(recorded).toMatchObject({
@@ -348,19 +346,15 @@ test.describe('proposal preview and startup checks', () => {
     const original = await propose(context.request, artifact.slug, 'Break mobile', MOBILE_ONLY_THROWS);
     const FIXED = page_('fixed-marker');
 
-    // At mobile width the exact base starts while the proposed output throws; the failure is
-    // shown from the frame and recorded on the proposal only, without its message.
+    // The exact base starts while the proposed output throws at mobile width; the staged frame
+    // surfaces the failure and the startup checks record it on the proposal only.
     await openOn(page, artifact.slug, original);
-    await preview(page).getByTestId('proposal-preview-viewport-mobile').click();
-    await preview(page).getByTestId('proposal-preview-side-base').click();
-    const body = previewBody(page, 'origin');
-    await expect(body.getByTestId('base-marker')).toBeVisible({ timeout: 15_000 });
-    await expect(preview(page).getByTestId('proposal-preview-runtime-error')).toHaveCount(0);
-    await preview(page).getByTestId('proposal-preview-side-staged').click();
-    await expect(body.getByTestId('staged-marker')).toBeVisible({ timeout: 15_000 });
-    await expect(preview(page).getByTestId('proposal-preview-runtime-error')).toContainText(
-      /Script error in the proposed preview: (?:Uncaught )?Error: mobile-only failure \(line \d+, column \d+\)/,
-    );
+    const baseBody = sideBody(page, 'base', 'origin');
+    const stagedBody = sideBody(page, 'staged', 'origin');
+    await expect(baseBody.getByTestId('base-marker')).toBeVisible({ timeout: 15_000 });
+    await expect(preview(page).getByTestId('proposal-comparison-runtime-error-base')).toHaveCount(0);
+    await expect(stagedBody.getByTestId('staged-marker')).toBeVisible({ timeout: 15_000 });
+    // The staged preview runs at desktop width; the mobile-only failure is measured by the checks.
     await runChecks(page);
     await expect(preview(page).getByTestId('checks-report')).toContainText('Mobile preview reported an error while starting.');
     await expect(preview(page).getByTestId('checks-report-desktop')).toHaveAttribute('data-outcome', 'pass');
@@ -393,7 +387,7 @@ test.describe('proposal preview and startup checks', () => {
     await drawer(page).getByRole('button', { name: /Fix mobile/ }).first().click();
     await expect(drawer(page).getByRole('heading', { name: 'Fix mobile' })).toBeVisible();
     await expect(drawer(page)).toContainText('revises Break mobile');
-    await drawer(page).getByTestId('proposal-preview-toggle').click();
+    await expect(preview(page)).toBeVisible();
     await expect(preview(page).getByTestId('proposal-checks-never-recorded')).toBeVisible();
     await expect(preview(page).getByTestId('proposal-checks-recorded')).toHaveCount(0);
     await runAndRecord(page);
@@ -440,22 +434,20 @@ test.describe('proposal preview and startup checks', () => {
     await openOn(page, artifact.slug, slow);
     await drawer(page).getByRole('button', { name: /Quick change/ }).click();
     await expect(drawer(page).getByRole('heading', { name: 'Quick change' })).toBeVisible();
+    // Preview-first opens the quick proposal's exact comparison while the slow descriptor is still gated.
+    await expect(sideBody(page, 'staged', 'origin').getByTestId('quick-marker')).toBeVisible({ timeout: 15_000 });
     release();
     await page.waitForResponse((response) => response.url().includes(`/proposals/${slow}/render`) && response.ok());
-    // The late descriptor for the slow proposal never opens a preview on the quick one.
-    await expect(preview(page)).toHaveCount(0);
+    // The late descriptors for the slow proposal never replace the quick proposal's frames.
+    await expect(sideBody(page, 'staged', 'origin').getByTestId('quick-marker')).toBeVisible();
     await expect(drawer(page)).not.toContainText('slow-marker');
 
-    // Closing the drawer while a preview is loading leaves nothing behind for the next open.
-    await drawer(page).getByTestId('proposal-preview-toggle').click();
-    await expect(preview(page)).toBeVisible();
+    // Closing the drawer tears the frames down; reopening starts the exact comparison again.
     await drawer(page).getByLabel('Close proposals drawer').click();
     await expect(drawer(page)).toHaveCount(0);
     await page.getByTestId('proposals-button').click();
     await expect(drawer(page)).toBeVisible();
-    await expect(preview(page)).toHaveCount(0);
-    await drawer(page).getByTestId('proposal-preview-toggle').click();
-    await expect(previewBody(page, 'origin').getByTestId('quick-marker')).toBeVisible({ timeout: 15_000 });
+    await expect(sideBody(page, 'staged', 'origin').getByTestId('quick-marker')).toBeVisible({ timeout: 15_000 });
     await expect(drawer(page)).not.toContainText('slow-marker');
   });
 });

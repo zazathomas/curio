@@ -8,7 +8,7 @@
  */
 
 import { AsyncLocalStorage } from 'node:async_hooks';
-import { generateConfirmationCode, type Role } from '@curio/shared';
+import { generateConfirmationCode, type Capability, type Role } from '@curio/shared';
 import type { Actor } from '../context.js';
 import type { Artifact, PendingAction, PendingActionKind } from '../db/types.js';
 import type { Repo } from '../db/repo.js';
@@ -23,6 +23,12 @@ import type { CurioIdentityPlugin } from '../auth/plugins/types.js';
 import { safeEqualHex } from './crypto.js';
 
 export const PENDING_TTL_MS = 24 * 3600 * 1000;
+
+/** Largest privilege delta shown/queued per confirmation (the rest is counted as truncated). */
+export const MAX_PENDING_PRIVILEGE_ENTRIES = 50;
+
+/** Shared `connectorToolRefSchema` upper bound; never silently drop a valid declared tool. */
+export const MAX_CONNECTOR_TOOL_REF_LENGTH = 200;
 
 export interface PendingDecision {
   id: string;
@@ -99,9 +105,38 @@ export interface PendingActionView {
   token_name: string | null;
   summary: string;
   payload: Record<string, unknown>;
+  /** Exact additions carried by this queued change; proposals/pending edits never add any. */
+  privilege_changes: PendingPrivilegeChange;
   expires_at: number;
   resolved_at: number | null;
   resolution: string | null;
+}
+
+/** One grant the queued action would add (share actions only). */
+export interface PendingGrantAddition {
+  principal: string;
+  principal_kind: 'email' | 'group';
+  role: Role;
+}
+
+/**
+ * The authoritative privilege delta of a queued action, read from the payload recorded when it
+ * was queued. Capability additions and connector tools are what the approved version will
+ * actually declare; grant additions are who it will actually invite. Text stays bounded.
+ */
+export interface PendingPrivilegeChange {
+  kind: PendingActionKind;
+  /** True when approving this action changes who or what can reach the artifact. */
+  changes_access: boolean;
+  added_capabilities: Capability[];
+  added_connector_tools: string[];
+  /** False when the queued row predates exact connector-tool deltas (older payload). */
+  added_connector_tools_known: boolean;
+  /** Full connector-tool set recorded on the request, shown only to explain an older payload. */
+  declared_connector_tools: string[];
+  grants: PendingGrantAddition[];
+  /** True when a list above was cut at `MAX_PENDING_PRIVILEGE_ENTRIES`. */
+  truncated: boolean;
 }
 
 export type Executor = (action: PendingAction) => Promise<{ summary: string; details?: Record<string, unknown> }>;
@@ -384,8 +419,10 @@ export class ConfirmationService {
     pending: PendingDecision,
   ): Promise<'approved' | 'denied' | null> {
     try {
+      const privileges = pendingPrivilegeChange(request.kind, request.payload);
+      const privilegeText = describePendingPrivilegeChange(privileges);
       const result = await elicitor({
-        message: `${request.summary}
+        message: `${request.summary}${privilegeText ? `\n\n${privilegeText}` : ''}
 
 Approve this action? Code: ${pending.code}`,
         requestedSchema: {
@@ -556,6 +593,7 @@ Approve this action? Code: ${pending.code}`,
       token_name: token?.name ?? null,
       summary: typeof action.payload.summary === 'string' ? action.payload.summary : `${action.kind} request`,
       payload: action.payload,
+      privilege_changes: pendingPrivilegeChange(action.kind, action.payload),
       expires_at: action.expiresAt,
       resolved_at: action.resolvedAt,
       resolution: action.resolution,
@@ -625,7 +663,9 @@ Approve this action? Code: ${pending.code}`,
       if (!executor) throw invalidRequest(`No executor is registered for "${action.kind}" actions.`);
       const result = await executor(action);
       summary = result.summary;
-      details = result.details;
+      // Carry the same authoritative additions the confirmation showed, so the approval result
+      // names exactly what was granted even when the executor's one-line summary is generic.
+      details = { ...(result.details ?? {}), privilege_changes: pendingPrivilegeChange(action.kind, action.payload) };
     }
 
     await recordAudit(this.deps.repo, {
@@ -681,6 +721,101 @@ Approve this action? Code: ${pending.code}`,
   async expireStale(): Promise<number> {
     return this.deps.repo.expirePendingActions(Date.now());
   }
+}
+
+/**
+ * The exact additions of a queued action, read from its immutable payload (never inferred from
+ * the artifact's later state). Used by both the web confirmation and inline elicitation, so an
+ * owner sees the same authoritative delta whichever way they approve.
+ */
+export function pendingPrivilegeChange(
+  kind: PendingActionKind,
+  payload: Record<string, unknown>,
+): PendingPrivilegeChange {
+  const rawCapabilities = stringArray(payload.added).filter(isCapability);
+  const rawAddedTools = stringArray(payload.added_connector_tools).filter((tool) => tool.length <= MAX_CONNECTOR_TOOL_REF_LENGTH);
+  const addedToolsKnown = Array.isArray(payload.added_connector_tools);
+  const declaredConnectorTools = stringArray(payload.connector_tools)
+    .filter((tool) => tool.length <= MAX_CONNECTOR_TOOL_REF_LENGTH)
+    .slice(0, MAX_PENDING_PRIVILEGE_ENTRIES);
+  const addedCapabilities = rawCapabilities.slice(0, MAX_PENDING_PRIVILEGE_ENTRIES);
+  const addedConnectorTools = rawAddedTools.slice(0, MAX_PENDING_PRIVILEGE_ENTRIES);
+  const role = isRole(payload.role) ? payload.role : 'viewer';
+  const rawEmails = stringArray(payload.emails);
+  const rawGroups = stringArray(payload.groups);
+  const emails = rawEmails.slice(0, MAX_PENDING_PRIVILEGE_ENTRIES);
+  const groups = rawGroups.slice(0, MAX_PENDING_PRIVILEGE_ENTRIES);
+  const grants: PendingGrantAddition[] = [
+    ...emails.map((principal) => ({ principal, principal_kind: 'email' as const, role })),
+    ...groups.map((principal) => ({ principal, principal_kind: 'group' as const, role })),
+  ].slice(0, MAX_PENDING_PRIVILEGE_ENTRIES);
+  const totalGrants = rawEmails.length + rawGroups.length;
+  const changes_access =
+    kind === 'share'
+      ? grants.length > 0
+      : kind === 'capability'
+        ? addedCapabilities.length > 0 ||
+          (addedToolsKnown ? addedConnectorTools.length > 0 : declaredConnectorTools.length > 0)
+        : kind === 'public_link' || kind === 'delete';
+  return {
+    kind,
+    changes_access,
+    added_capabilities: addedCapabilities,
+    added_connector_tools: addedConnectorTools,
+    added_connector_tools_known: addedToolsKnown,
+    declared_connector_tools: declaredConnectorTools,
+    grants,
+    truncated:
+      rawCapabilities.length > MAX_PENDING_PRIVILEGE_ENTRIES ||
+      rawAddedTools.length > MAX_PENDING_PRIVILEGE_ENTRIES ||
+      rawEmails.length > MAX_PENDING_PRIVILEGE_ENTRIES ||
+      rawGroups.length > MAX_PENDING_PRIVILEGE_ENTRIES ||
+      totalGrants > MAX_PENDING_PRIVILEGE_ENTRIES,
+  };
+}
+
+/** Short, human-readable lines for inline elicitation; mirrors the web confirmation's list. */
+export function describePendingPrivilegeChange(change: PendingPrivilegeChange): string {
+  const lines: string[] = [];
+  if (change.added_capabilities.length > 0) {
+    lines.push(`Adds capabilities: ${change.added_capabilities.map((capability) => `"${capability}"`).join(', ')}`);
+  }
+  if (change.added_connector_tools.length > 0) {
+    lines.push(`Adds connector tools: ${change.added_connector_tools.join(', ')}`);
+  } else if (!change.added_connector_tools_known && change.declared_connector_tools.length > 0) {
+    // Older queued rows did not record the exact delta. Say so, and show the declared set as
+    // context rather than presenting every declared tool as a new addition.
+    lines.push(
+      `Connector tool additions were not recorded for this older request; it declares: ${change.declared_connector_tools.join(', ')}`,
+    );
+  }
+  if (change.grants.length > 0) {
+    lines.push(
+      `Adds access for ${change.grants
+        .map((grant) => `${grant.principal} (${grant.principal_kind === 'group' ? 'group' : 'email'})`)
+        .join(', ')} as ${change.grants[0]?.role ?? 'viewer'}`,
+    );
+  }
+  if (change.kind === 'public_link') lines.push('Enables a public link for anonymous viewers.');
+  if (change.kind === 'delete') lines.push('Removes the artifact and access to it.');
+  if (change.truncated) lines.push(`Only the first ${MAX_PENDING_PRIVILEGE_ENTRIES} additions are shown.`);
+  return lines.join('\n');
+}
+
+function stringArray(value: unknown): string[] {
+  return Array.isArray(value) ? value.filter((entry): entry is string => typeof entry === 'string') : [];
+}
+
+const CAPABILITY_VALUES: ReadonlySet<string> = new Set(['downloads', 'storage', 'ai.complete', 'connectors']);
+
+function isCapability(value: string): value is Capability {
+  return CAPABILITY_VALUES.has(value);
+}
+
+const ROLE_VALUES: ReadonlySet<string> = new Set(['owner', 'editor', 'co_owner', 'contributor', 'viewer']);
+
+function isRole(value: unknown): value is Role {
+  return typeof value === 'string' && ROLE_VALUES.has(value);
 }
 
 /** Convenience for tests and MCP: typed share payload accessors. */
