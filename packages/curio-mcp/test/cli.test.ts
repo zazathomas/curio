@@ -16,6 +16,8 @@ import { createApp, type CurioApp } from '../../../apps/server/src/index.js';
 import { runGet, runList, runShare } from '../src/commands.js';
 import { credentialsPath, readCredentials, writeCredentials } from '../src/credentials.js';
 import { ensureAccessToken, loginDevice, loginPkce } from '../src/oauth-client.js';
+import { hashToken } from '../../../apps/server/src/services/crypto.js';
+import type { ApiToken } from '../../../apps/server/src/db/types.js';
 
 const repoRoot = fileURLToPath(new URL('../../..', import.meta.url));
 const cliPath = path.join(repoRoot, 'packages/curio-mcp/src/cli.ts');
@@ -171,6 +173,219 @@ describe('curio login (PKCE + device flow)', () => {
     });
     expect(me.status).toBe(200);
   });
+});
+
+/** Spawn the CLI binary and collect its output (no stdin interaction). */
+async function runCli(
+  args: string[],
+  env: NodeJS.ProcessEnv,
+): Promise<{ code: number | null; stdout: string; stderr: string }> {
+  const child = spawn(process.execPath, ['--import', 'tsx', cliPath, ...args], {
+    env,
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  let stdout = '';
+  let stderr = '';
+  child.stdout.setEncoding('utf8').on('data', (chunk: string) => {
+    stdout += chunk;
+  });
+  child.stderr.setEncoding('utf8').on('data', (chunk: string) => {
+    stderr += chunk;
+  });
+  const code = await new Promise<number | null>((resolve) => child.on('exit', (exitCode) => resolve(exitCode)));
+  return { code, stdout, stderr };
+}
+
+/** Spawn the stdio proxy with stdin kept open and await one JSON-RPC response. */
+async function initializeOverStdio(
+  env: NodeJS.ProcessEnv,
+): Promise<{ result: Record<string, unknown> | null; error: Record<string, unknown> | null; stderr: string; code: number | null }> {
+  const child = spawn(process.execPath, ['--import', 'tsx', cliPath], {
+    env,
+    stdio: ['pipe', 'pipe', 'pipe'],
+  });
+  let stderr = '';
+  child.stderr.setEncoding('utf8').on('data', (chunk: string) => {
+    stderr += chunk;
+  });
+  const exit = new Promise<number | null>((resolve) => child.on('exit', (exitCode) => resolve(exitCode)));
+  const response = await new Promise<{ result?: Record<string, unknown>; error?: Record<string, unknown> } | null>(
+    (resolve, reject) => {
+      let buffer = '';
+      const timer = setTimeout(() => reject(new Error(`timed out. stderr: ${stderr}`)), 20_000);
+      child.stdout.setEncoding('utf8');
+      child.stdout.on('data', (chunk: string) => {
+        buffer += chunk;
+        let index = buffer.indexOf('\n');
+        while (index !== -1) {
+          const line = buffer.slice(0, index).trim();
+          buffer = buffer.slice(index + 1);
+          index = buffer.indexOf('\n');
+          if (!line) continue;
+          try {
+            const parsed = JSON.parse(line) as { id?: number; result?: Record<string, unknown>; error?: Record<string, unknown> };
+            if (parsed.id === 1) {
+              clearTimeout(timer);
+              resolve(parsed);
+            }
+          } catch {
+            // Ignore non-JSON diagnostics (there should be none on stdout).
+          }
+        }
+      });
+      child.on('exit', () => {
+        clearTimeout(timer);
+        resolve(null);
+      });
+      child.stdin.write(
+        `${JSON.stringify({
+          jsonrpc: '2.0',
+          id: 1,
+          method: 'initialize',
+          params: { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'oauth-stdio', version: '1' } },
+        })}\n`,
+      );
+    },
+  );
+  child.stdin.end();
+  child.kill('SIGTERM');
+  const code = await exit;
+  return { result: response?.result ?? null, error: response?.error ?? null, stderr, code };
+}
+
+async function mintStaticToken(scopes: string[]): Promise<string> {
+  const user = await curio!.deps.auth.provisionUser('cli-static@example.com');
+  const token = `curio_${'clistatic'.slice(0, 8)}_${'s'.repeat(32)}`;
+  const record: ApiToken = {
+    id: crypto.randomUUID(),
+    userId: user.id,
+    kind: 'static',
+    name: 'cli-static',
+    prefix: 'clistatic',
+    tokenHash: hashToken(token),
+    scopes: scopes as ApiToken['scopes'],
+    artifactScopeJson: null,
+    oauthClientId: null,
+    createdAt: Date.now(),
+    lastUsedAt: null,
+    expiresAt: null,
+    revokedAt: null,
+  };
+  await curio!.deps.repo.insertToken(record);
+  return token;
+}
+
+function withoutEnv(env: NodeJS.ProcessEnv, ...names: string[]): NodeJS.ProcessEnv {
+  const copy = { ...env };
+  for (const name of names) delete copy[name];
+  return copy;
+}
+
+describe('curio-mcp proxy mode credentials (Phase 2.2)', () => {
+  it('starts real stdio with saved OAuth credentials and no CURIO_URL/CURIO_TOKEN', async () => {
+    await boot();
+    await loginPkce({
+      baseUrl,
+      scope: 'curio:read curio:write curio:comment',
+      openUrl: approveInBrowser,
+      timeoutMs: 10_000,
+    });
+
+    const env = withoutEnv({ ...process.env, CURIO_CONFIG_DIR: configDir }, 'CURIO_URL', 'CURIO_TOKEN');
+    const response = await initializeOverStdio(env);
+    expect(response.error, response.stderr).toBeNull();
+    expect((response.result?.serverInfo as { name?: string } | undefined)?.name).toBe('curio');
+  }, 60_000);
+
+  it('prefers explicit static credentials over a saved OAuth profile for another server', async () => {
+    await boot();
+    await loginPkce({ baseUrl, openUrl: approveInBrowser, timeoutMs: 10_000 });
+    // Point the saved profile elsewhere: explicit CURIO_TOKEN + CURIO_URL must still win.
+    const saved = await readCredentials();
+    await writeCredentials({ ...saved!, base_url: 'https://other.example.com' });
+    const token = await mintStaticToken(['curio:read', 'curio:write']);
+
+    const response = await initializeOverStdio({
+      ...process.env,
+      CURIO_CONFIG_DIR: configDir,
+      CURIO_URL: baseUrl,
+      CURIO_TOKEN: token,
+    });
+    expect(response.error, response.stderr).toBeNull();
+    expect((response.result?.serverInfo as { name?: string } | undefined)?.name).toBe('curio');
+  }, 60_000);
+
+  it('refuses a saved profile that does not match an explicit CURIO_URL and explains login', async () => {
+    await boot();
+    await loginPkce({ baseUrl, openUrl: approveInBrowser, timeoutMs: 10_000 });
+
+    const other = `http://127.0.0.1:${await freePort()}`;
+    const result = await runCli([], {
+      ...process.env,
+      CURIO_CONFIG_DIR: configDir,
+      CURIO_URL: other,
+      CURIO_TOKEN: '',
+    });
+    expect(result.code).toBe(1);
+    expect(result.stderr).toContain(`Saved OAuth credentials are for ${baseUrl}`);
+    expect(result.stderr).toContain(`curio-mcp login --url ${other}`);
+    expect(result.stderr).not.toContain('access_token');
+  }, 60_000);
+
+  it('gives login guidance when the refresh token has been revoked', async () => {
+    await boot();
+    const credentials = await loginPkce({ baseUrl, openUrl: approveInBrowser, timeoutMs: 10_000 });
+    await writeCredentials({
+      ...credentials,
+      expires_at: Date.now() - 1_000,
+      refresh_token: 'curio_revoked_refresh_token',
+    });
+
+    const result = await runCli(['whoami'], { ...process.env, CURIO_CONFIG_DIR: configDir, CURIO_URL: baseUrl });
+    expect(result.code).toBe(1);
+    expect(result.stderr).toMatch(/curio-mcp login --url/);
+    expect(result.stderr).toContain('Session expired');
+  }, 60_000);
+
+  it('serializes refresh rotation across concurrent processes', async () => {
+    await boot();
+    const credentials = await loginPkce({ baseUrl, openUrl: approveInBrowser, timeoutMs: 10_000 });
+    await writeCredentials({ ...credentials, expires_at: Date.now() - 1_000 });
+
+    const env = { ...process.env, CURIO_CONFIG_DIR: configDir, CURIO_URL: baseUrl };
+    const results = await Promise.all([
+      runCli(['whoami'], env),
+      runCli(['whoami'], env),
+      runCli(['whoami'], env),
+    ]);
+    for (const result of results) {
+      expect(result.code, result.stderr).toBe(0);
+      expect(result.stdout).toContain(baseUrl);
+    }
+    // A replay of the rotated refresh token would have revoked the family and failed a process.
+    expect(results.every((result) => result.stderr === '')).toBe(true);
+  }, 90_000);
+
+  it('runs doctor --json against saved OAuth credentials without leaking tokens', async () => {
+    await boot();
+    const credentials = await loginPkce({ baseUrl, openUrl: approveInBrowser, timeoutMs: 10_000 });
+
+    const result = await runCli(['doctor', '--json'], {
+      ...process.env,
+      CURIO_CONFIG_DIR: configDir,
+      CURIO_URL: baseUrl,
+    });
+    expect(result.code, result.stderr).toBe(0);
+    const report = JSON.parse(result.stdout) as {
+      ok: boolean;
+      checks: { name: string; level: string; detail: string }[];
+    };
+    expect(report.ok).toBe(true);
+    expect(report.checks.find((check) => check.name === 'auth')?.level).toBe('ok');
+    expect(report.checks.find((check) => check.name === 'mcp')?.level).toBe('ok');
+    expect(result.stdout).not.toContain(credentials.access_token);
+    expect(result.stdout).not.toContain(credentials.refresh_token);
+  }, 60_000);
 });
 
 describe('curio CLI subcommands', () => {

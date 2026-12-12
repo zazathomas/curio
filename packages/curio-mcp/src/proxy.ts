@@ -11,7 +11,16 @@ import { createInterface } from 'node:readline';
 
 export interface ProxyOptions {
   url: string;
-  token: string;
+  /** Static bearer token (`CURIO_TOKEN` compatibility). Ignored when `authorizedFetch` is set. */
+  token?: string | undefined;
+  /**
+   * Authorized fetch hook supplied by the CLI: performs OAuth refresh (serialized across calls
+   * and processes), rejects cross-origin redirects, and returns the HTTP response for `path`.
+   * When set it owns the `Authorization` header; static tokens continue to work without it.
+   */
+  authorizedFetch?: ((path: string, init: RequestInit) => Promise<Response>) | undefined;
+  /** Auth mode used only to word login guidance in errors (`oauth` vs `static`). */
+  authMode?: 'static' | 'oauth' | undefined;
   stdin?: NodeJS.ReadableStream;
   stdout?: NodeJS.WritableStream;
   stderr?: NodeJS.WritableStream;
@@ -61,7 +70,17 @@ export function runProxy(options: ProxyOptions): ProxyHandle {
   const stderr = options.stderr ?? process.stderr;
   const doFetch = options.fetchImpl ?? fetch;
 
+  const authMode = options.authMode ?? (options.authorizedFetch ? 'oauth' : 'static');
+  const token = options.token?.trim();
+  if (!options.authorizedFetch && !token) {
+    throw new Error('runProxy requires either a static token or an authorizedFetch hook.');
+  }
+
   const endpoint = `${options.url.replace(/\/+$/, '')}${MCP_ENDPOINT}`;
+  const unauthorizedMessage = (): string =>
+    authMode === 'oauth'
+      ? `Curio rejected the saved OAuth credentials (401). Run \`curio-mcp login --url ${options.url.replace(/\/+$/, '')}\` to sign in again.`
+      : 'Curio rejected the token (401). Check CURIO_TOKEN and that it has not been revoked.';
   let sessionId: string | null = null;
   const fixedClientName = resolveClientNameOverride(options.clientName);
   let clientName: string | null = fixedClientName;
@@ -88,20 +107,36 @@ export function runProxy(options: ProxyOptions): ProxyHandle {
     const headers: Record<string, string> = {
       'content-type': 'application/json',
       accept: 'application/json, text/event-stream',
-      authorization: `Bearer ${options.token}`,
+      ...(options.authorizedFetch || !token ? {} : { authorization: `Bearer ${token}` }),
       ...(options.headers ?? {}),
     };
     if (sessionId) headers['mcp-session-id'] = sessionId;
     if (clientName) headers['x-curio-client'] = clientName;
 
-    const response = await doFetch(endpoint, {
-      method: 'POST',
-      headers,
-      body: JSON.stringify(message),
-    });
+    const response = options.authorizedFetch
+      ? await options.authorizedFetch(MCP_ENDPOINT, {
+          method: 'POST',
+          headers,
+          body: JSON.stringify(message),
+        })
+      : await doFetch(endpoint, {
+          method: 'POST',
+          headers,
+          body: JSON.stringify(message),
+        });
 
     const responseSession = response.headers.get('mcp-session-id');
     if (responseSession) sessionId = responseSession;
+
+    // Authentication failures must always surface as actionable JSON-RPC errors, even when the
+    // server replies with a JSON error body instead of plain text.
+    if (response.status === 401) {
+      await response.body?.cancel().catch(() => undefined);
+      if (message.id !== undefined) {
+        write({ jsonrpc: '2.0', id: message.id, error: { code: -32603, message: unauthorizedMessage() } });
+      }
+      return;
+    }
 
     if (response.status === 202 || response.status === 204) return;
     const contentType = response.headers.get('content-type') ?? '';
@@ -124,7 +159,7 @@ export function runProxy(options: ProxyOptions): ProxyHandle {
     if (!response.ok) {
       const errorMessage =
         response.status === 401
-          ? 'Curio rejected the token (401). Check CURIO_TOKEN and that it has not been revoked.'
+          ? unauthorizedMessage()
           : response.status === 404
             ? `Curio returned 404 for ${endpoint}. Check CURIO_URL points at your Curio server.`
             : `Curio returned HTTP ${response.status}: ${text.slice(0, 300)}`;
@@ -159,12 +194,17 @@ export function runProxy(options: ProxyOptions): ProxyHandle {
         const text = error instanceof Error ? error.message : String(error);
         stderr.write(`[curio-mcp] ${text}\n`);
         if (!isNotification(message) && message.id !== undefined) {
+          // Refresh/revocation failures already carry `curio-mcp login` guidance; don't bury it
+          // in a generic connectivity message. Never interpolate credential material here.
+          const loginGuidance = /curio-mcp login|not signed in|session expired/i.test(text);
           write({
             jsonrpc: '2.0',
             id: message.id,
             error: {
               code: -32603,
-              message: `Could not reach Curio at ${endpoint}: ${text}. Verify CURIO_URL, CURIO_TOKEN, and network access.`,
+              message: loginGuidance
+                ? text
+                : `Could not reach Curio at ${endpoint}: ${text}. Verify CURIO_URL, credentials, and network access.`,
             },
           });
         }
