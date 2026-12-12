@@ -107,6 +107,30 @@ function describeError(err: unknown, fallback: string): string {
   return err instanceof ApiError && err.message ? err.message : fallback;
 }
 
+/** Mirrors the server's `MAX_BULK_ARTIFACTS` (apps/server/src/services/export.ts) for the limit copy on this page. */
+const BULK_EXPORT_MAX_ARTIFACTS = 200;
+const BYTES_PER_MIB = 1024 * 1024;
+
+function formatBytes(bytes: number): string {
+  return bytes < BYTES_PER_MIB ? `${bytes} bytes` : `${Math.round((bytes / BYTES_PER_MIB) * 10) / 10} MiB`;
+}
+
+/**
+ * Copy for a bulk export the server refused as too large (`413 payload_too_large`). The server
+ * names the configured limit and the observed size; this turns them into a sentence with the
+ * way forward, and never repeats anything from the artifacts themselves.
+ */
+function describeBulkExportLimit(err: ApiError): string {
+  const { limit, observed } = err.payload;
+  if (typeof limit === 'number' && typeof observed === 'number') {
+    if (limit === BULK_EXPORT_MAX_ARTIFACTS) {
+      return `This scope holds ${observed} artifacts you can download, and one export can contain at most ${limit}. Remove artifacts you no longer need from this scope, then try again.`;
+    }
+    return `The export would be ${formatBytes(observed)}, exceeding the ${formatBytes(limit)} limit for one export. Remove your largest artifacts from this scope, then try again.`;
+  }
+  return `${err.message} Remove artifacts you no longer need from this scope, then try again.`;
+}
+
 /** Exactly the scopes an always-on daemon needs; "Prepare agent token" pre-selects them. */
 const AGENT_TOKEN_SCOPES: readonly string[] = ['curio:read', 'curio:write', 'curio:comment'];
 /** Suggested API token label for a daemon; a label the viewer already typed is kept. */
@@ -788,7 +812,11 @@ export function SettingsPage({ me }: SettingsPageProps) {
       announce(summary);
       notifySection('export', 'success', summary);
     } catch (err) {
-      reportFailure('export', 'Export failed.', describeError(err, 'Bulk export failed.'));
+      if (err instanceof ApiError && err.status === 413 && err.code === 'payload_too_large') {
+        reportFailure('export', 'Library export is too large.', describeBulkExportLimit(err));
+      } else {
+        reportFailure('export', 'Export failed.', describeError(err, 'Bulk export failed.'));
+      }
     } finally {
       setBulkState('idle');
     }
@@ -1341,6 +1369,11 @@ export function SettingsPage({ me }: SettingsPageProps) {
       <SettingsSection id={SECTION_IDS.export} anchorOffset={anchorOffset} headingId="export-heading" title="Export my library">
         <p className="mt-1 text-sm text-[var(--color-muted)]">
           Builds a ZIP with fixed safe paths inside the no-network export worker. Every export is audited.
+        </p>
+        <p className="mt-2 text-xs text-[var(--color-muted)]" data-testid="bulk-export-limits">
+          One export can contain at most {BULK_EXPORT_MAX_ARTIFACTS} artifacts and 64 MiB of content. “Owned by me” holds
+          the artifacts you own. “Shared with me” holds the artifacts other people shared with you that you can
+          download; view-only artifacts are never included.
         </p>
         <div className="mt-3 flex flex-wrap items-center gap-2 text-sm">
           <label className="sr-only" htmlFor="bulk-export-scope">
