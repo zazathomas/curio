@@ -9,12 +9,15 @@
  */
 
 import { createServer, type IncomingMessage, type Server } from 'node:http';
+import { getEventListeners } from 'node:events';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createHarness, jsonRequest, type Harness } from './helpers.js';
 import { AI_MAX_TOKENS_CAP } from '@curio/shared';
 import type { Logger } from '../src/logger.js';
+import { ANONYMOUS, type Actor } from '../src/context.js';
 import {
   DEFAULT_MAX_TOKENS,
+  AiCompleteService,
   estimateRequestInputTokens,
   estimateTokens,
   utcDay,
@@ -239,6 +242,13 @@ async function waitFor(check: () => void, timeout = 5000): Promise<void> {
 async function counters(h: Harness): Promise<Record<string, number>> {
   return h.curio.deps.metrics.snapshot().counters;
 }
+
+/** `abort` listeners still registered on a signal, as Node tracks them for `EventTarget`s. */
+function abortListeners(signal: AbortSignal): number {
+  return getEventListeners(signal, 'abort').length;
+}
+
+const COMPLETE_URL = (slug: string): string => `http://localhost:3000/api/v1/artifacts/${slug}/complete`;
 
 const BASE_ENV = {
   CAP_AI_COMPLETE: 'true',
@@ -796,7 +806,7 @@ describe('ai.complete total-token budget (assessment 1.2)', () => {
     const controller = new AbortController();
 
     const response = await harness.app.fetch(
-      new Request(`http://localhost:3000/api/v1/artifacts/${slug}/complete`, {
+      new Request(COMPLETE_URL(slug), {
         method: 'POST',
         headers: { cookie: `curio_session=${viewer.cookie}`, 'content-type': 'application/json' },
         body: JSON.stringify({ ...input(PROMPT), max_tokens: 64 }),
@@ -842,7 +852,7 @@ describe('ai.complete total-token budget (assessment 1.2)', () => {
     const charged = estimateRequestInputTokens(input('hi')) + estimateTokens('Hel');
 
     const response = await harness.app.fetch(
-      new Request(`http://localhost:3000/api/v1/artifacts/${slug}/complete`, {
+      new Request(COMPLETE_URL(slug), {
         method: 'POST',
         headers: { cookie: `curio_session=${viewer.cookie}`, 'content-type': 'application/json' },
         body: JSON.stringify({ ...input('hi'), max_tokens: 32 }),
@@ -868,7 +878,7 @@ describe('ai.complete total-token budget (assessment 1.2)', () => {
     const controller = new AbortController();
 
     const pending = harness.app.fetch(
-      new Request(`http://localhost:3000/api/v1/artifacts/${slug}/complete`, {
+      new Request(COMPLETE_URL(slug), {
         method: 'POST',
         headers: { cookie: `curio_session=${viewer.cookie}`, 'content-type': 'application/json' },
         body: JSON.stringify({ ...input('hi'), max_tokens: 64 }),
@@ -1006,5 +1016,127 @@ describe('ai.complete total-token budget (assessment 1.2)', () => {
     expect(metrics.text).not.toContain('ai-playground');
     expect(metrics.text).not.toContain(viewer.userId);
     expect(metrics.text).not.toContain('mock-model');
+  });
+
+  it('stops watching the request for disconnects once the response is over', async () => {
+    const captured: CapturedRequest[] = [];
+    const { baseUrl } = await mockModelServer(captured);
+    harness = await createHarness({
+      env: { ...BASE_ENV, MODEL_BASE_URL: baseUrl, USER_DAILY_TOKENS: '40' },
+    });
+    const h = harness;
+    const viewer = await sessionFor(h, 'watch@example.com');
+    const slug = await createAiArtifact(h, viewer.cookie);
+    const send = (signal: AbortSignal, body: Record<string, unknown>): Promise<Response> =>
+      Promise.resolve(
+        h.app.fetch(
+          new Request(COMPLETE_URL(slug), {
+            method: 'POST',
+            headers: { cookie: `curio_session=${viewer.cookie}`, 'content-type': 'application/json' },
+            body: JSON.stringify(body),
+            signal,
+          }),
+        ),
+      );
+    // A disconnect trips the cancel signal the route hands to the service; observe each
+    // call's own signal where the route delegates.
+    const begin = vi.spyOn(AiCompleteService.prototype, 'begin');
+    const cancelSignalOf = (call: number): AbortSignal | undefined => begin.mock.calls[call]?.[3]?.signal;
+    const settle = (): Promise<void> => new Promise<void>((resolve) => setImmediate(resolve));
+
+    // Streamed to the end: the model finished, so nothing of the call is left to cancel.
+    const controller = new AbortController();
+    const streamed = await send(controller.signal, { ...input('hi'), max_tokens: 16 });
+    expect(streamed.status).toBe(200);
+    expect(await streamed.text()).toContain('event: done');
+    expect(cancelSignalOf(0)?.aborted).toBe(false);
+
+    // The viewer's connection drops only after the answer was delivered: nothing is tripped late.
+    controller.abort();
+    await settle();
+    expect(cancelSignalOf(0)?.aborted).toBe(false);
+
+    // Refused before streaming: the request is not watched either, although no stream ever ran.
+    await h.repo.reserveAiTokens(viewer.userId, utcDay(Date.now()), 40 - (await ledger(h, viewer.userId)), 40);
+    const refusedController = new AbortController();
+    const refused = await send(refusedController.signal, input('hi'));
+    expect(refused.status).toBe(429);
+    await refused.text();
+    refusedController.abort();
+    await settle();
+    expect(cancelSignalOf(1)?.aborted).toBe(false);
+    expect(await ledger(h, viewer.userId)).toBe(40);
+    begin.mockRestore();
+  });
+
+  it('releases its abort listeners when a stream finishes, leaving nothing to reject later', async () => {
+    harness = await createHarness({
+      // Never contacted: the service under test calls the injected fetch instead.
+      env: { ...BASE_ENV, MODEL_BASE_URL: 'http://model.invalid/v1', USER_DAILY_TOKENS: '1000' },
+    });
+    const h = harness;
+    const viewer = await sessionFor(h, 'released@example.com');
+    const slug = await createAiArtifact(h, viewer.cookie);
+    const encoder = new TextEncoder();
+    const frames = [
+      ...['Hel', 'lo ', 'world'].map(
+        (text) => `data: ${JSON.stringify({ choices: [{ delta: { content: text } }] })}\n\n`,
+      ),
+      `data: ${JSON.stringify({ choices: [{ delta: {} }], usage: DEFAULT_USAGE })}\n\n`,
+      'data: [DONE]\n\n',
+    ];
+    const upstreamBody = new ReadableStream<Uint8Array>({
+      start(controller) {
+        for (const frame of frames) controller.enqueue(encoder.encode(frame));
+        controller.close();
+      },
+    });
+    const service = new AiCompleteService({
+      repo: h.repo,
+      policy: h.curio.deps.policy,
+      config: h.config,
+      logger: capturingLogger().logger,
+      fetchImpl: async () => new Response(upstreamBody, { status: 200 }),
+    });
+    const actor: Actor = {
+      ...ANONYMOUS,
+      kind: 'human',
+      userId: viewer.userId,
+      email: 'released@example.com',
+      via: 'web',
+      authSource: 'session',
+      clientName: 'web',
+    };
+    const controller = new AbortController();
+    const before = abortListeners(controller.signal);
+    const handle = await service.begin(actor, slug, input('hi'), { signal: controller.signal });
+
+    // The stream listens for cancellation while it is open, and stops once it has finished.
+    const events = handle.events[Symbol.asyncIterator]();
+    expect((await events.next()).value).toEqual({ type: 'delta', text: 'Hel' });
+    expect(abortListeners(controller.signal)).toBe(before + 1);
+    const rest: string[] = [];
+    for (;;) {
+      const next = await events.next();
+      if (next.done) break;
+      rest.push(next.value.type);
+    }
+    expect(rest).toEqual(['delta', 'delta', 'done']);
+    expect(abortListeners(controller.signal)).toBe(before);
+    expect(await ledger(h, viewer.userId)).toBe(6);
+
+    // The route aborts its controller after the response; nothing may reject unhandled.
+    const unhandled: unknown[] = []
+    const onUnhandled = (reason: unknown): void => {
+      unhandled.push(reason);
+    };
+    process.on('unhandledRejection', onUnhandled);
+    try {
+      controller.abort();
+      await new Promise<void>((resolve) => setImmediate(resolve));
+    } finally {
+      process.off('unhandledRejection', onUnhandled);
+    }
+    expect(unhandled).toEqual([]);
   });
 });

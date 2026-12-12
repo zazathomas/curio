@@ -486,11 +486,11 @@ export class AiCompleteService {
   ): AsyncGenerator<{ text: string; usage: AiUsage | null }> {
     const reader = body.getReader();
     const decoder = new TextDecoder();
-    const aborted = signal ? rejectOnAbort(signal) : null;
+    const abortWatch = signal ? rejectOnAbort(signal) : null;
     let buffer = '';
     try {
       for (;;) {
-        const { value, done } = await (aborted ? Promise.race([reader.read(), aborted]) : reader.read());
+        const { value, done } = await (abortWatch ? Promise.race([reader.read(), abortWatch.promise]) : reader.read());
         if (done) break;
         buffer += decoder.decode(value, { stream: true });
         let separator = buffer.indexOf('\n\n');
@@ -505,7 +505,9 @@ export class AiCompleteService {
       const tail = parseFrame(buffer);
       if (tail) yield tail;
     } finally {
-      // Closes the upstream connection whenever the stream was left unfinished.
+      // Stop listening before a later abort can reach a promise nobody awaits, and close
+      // the upstream connection whenever the stream was left unfinished.
+      abortWatch?.dispose();
       await reader.cancel().catch(() => undefined);
     }
   }
@@ -531,12 +533,22 @@ interface StreamContext {
   signal: AbortSignal | undefined;
 }
 
-/** Rejects as soon as `signal` aborts, with the abort reason. */
-function rejectOnAbort(signal: AbortSignal): Promise<never> {
-  return new Promise((_, reject) => {
-    if (signal.aborted) reject(signal.reason ?? new Error('aborted'));
-    else signal.addEventListener('abort', () => reject(signal.reason ?? new Error('aborted')), { once: true });
+/**
+ * A promise that rejects as soon as `signal` aborts, and the way to stop waiting for that.
+ * The caller must `dispose()` once it no longer races against `promise`.
+ */
+function rejectOnAbort(signal: AbortSignal): { promise: Promise<never>; dispose: () => void } {
+  let reject!: (reason: unknown) => void;
+  const promise = new Promise<never>((_, fail) => {
+    reject = fail;
   });
+  // A pending `Promise.race` receives the rejection through its own handler; this one keeps
+  // an abort that arrives once nobody is racing from surfacing as an unhandled rejection.
+  promise.catch(() => undefined);
+  const onAbort = (): void => reject(signal.reason ?? new Error('aborted'));
+  if (signal.aborted) onAbort();
+  else signal.addEventListener('abort', onAbort, { once: true });
+  return { promise, dispose: () => signal.removeEventListener('abort', onAbort) };
 }
 
 function cancelled(): ServiceError {

@@ -1026,18 +1026,27 @@ export function apiRoutes(deps: ApiDeps): Hono<AppEnv> {
     // response body cancelled after streaming started aborts it too (Hono `onAbort`).
     const cancel = new AbortController();
     const requestSignal = c.req.raw.signal;
+    const cancelOnDisconnect = (): void => cancel.abort(requestSignal.reason);
     if (requestSignal.aborted) cancel.abort(requestSignal.reason);
-    else requestSignal.addEventListener('abort', () => cancel.abort(requestSignal.reason), { once: true });
-    const handle = await deps.aiComplete.begin(
-      actor,
-      c.req.param('slug'),
-      { ...input, byokKey: c.req.header('x-curio-byok') ?? null },
-      { signal: cancel.signal },
-    );
+    else requestSignal.addEventListener('abort', cancelOnDisconnect, { once: true });
+    const stopWatchingDisconnect = (): void => requestSignal.removeEventListener('abort', cancelOnDisconnect);
+    const handle = await deps.aiComplete
+      .begin(
+        actor,
+        c.req.param('slug'),
+        { ...input, byokKey: c.req.header('x-curio-byok') ?? null },
+        { signal: cancel.signal },
+      )
+      .catch((error: unknown): never => {
+        // Nothing streams, so the request is no longer worth watching.
+        stopWatchingDisconnect();
+        throw error;
+      });
     c.header('Cache-Control', 'no-store');
     c.header('X-Accel-Buffering', 'no');
     return streamSSE(c, async (stream) => {
       stream.onAbort(() => cancel.abort());
+      let completed = false;
       try {
         for await (const event of handle.events) {
           if (stream.aborted || stream.closed) break;
@@ -1055,6 +1064,7 @@ export function apiRoutes(deps: ApiDeps): Hono<AppEnv> {
             });
           }
         }
+        completed = true;
       } catch (error) {
         // The viewer is gone when the stream was aborted; nothing can be delivered then.
         if (!stream.aborted && !stream.closed) {
@@ -1067,8 +1077,9 @@ export function apiRoutes(deps: ApiDeps): Hono<AppEnv> {
           });
         }
       } finally {
-        // Releases the upstream connection whenever the response ended before the model did.
-        cancel.abort();
+        stopWatchingDisconnect();
+        // Releases the upstream connection when the response ended before the model finished.
+        if (!completed) cancel.abort();
       }
       await stream.close();
     });
