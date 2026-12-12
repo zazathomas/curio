@@ -6,8 +6,8 @@ import { APP_ORIGIN, createAgentToken, createArtifact, signIn } from './helpers'
  *
  * The harness is a genuine, offline MCP Apps host: it negotiates
  * `io.modelcontextprotocol/ui`, embeds the server's fixed `ui://curio/preview.html`
- * document in a `sandbox="allow-scripts allow-same-origin"` iframe on a different
- * origin, performs the `ui/initialize` → `ui/notifications/initialized` handshake and
+ * document in a `sandbox="allow-scripts"` iframe on a different, opaque origin,
+ * performs the `ui/initialize` → `ui/notifications/initialized` handshake and
  * only then sends `ui/notifications/tool-result`. It also validates `ui/open-link`.
  *
  * The artifact is version 1 while the current version is 2, so a stale preview is
@@ -114,7 +114,7 @@ function hostDocument(data: HostData): string {
 <html lang="en">
 <head><meta charset="utf-8"><title>MCP Apps host</title></head>
 <body>
-<iframe id="app" title="Curio preview" sandbox="allow-scripts allow-same-origin" style="width:480px;height:360px"></iframe>
+<iframe id="app" title="Curio preview" sandbox="allow-scripts" style="width:480px;height:360px"></iframe>
 <script>
 (function () {
   'use strict';
@@ -125,7 +125,7 @@ function hostDocument(data: HostData): string {
   var DEFER_OPEN_LINK = DATA.deferOpenLink === true;
   var HOST_PROTOCOL = DATA.hostProtocolVersion || '2026-01-26';
   var state = {
-    received: [], openLinks: [], openLinkRequests: [], ready: false, hostSent: false,
+    received: [], origins: [], openLinks: [], openLinkRequests: [], ready: false, hostSent: false,
     otherMessages: 0, protocolVersion: null, pendingOpenLink: null
   };
   window.__hostState = state;
@@ -135,7 +135,10 @@ function hostDocument(data: HostData): string {
       if (event.data && event.data.method) state.otherMessages += 1;
       return;
     }
-    if (event.origin !== APP_ORIGIN) return;
+    // sandbox="allow-scripts" gives the app an opaque origin. Identify it by source
+    // identity and only accept the opaque "null" origin, never a rendered host string.
+    if (event.origin !== 'null') return;
+    state.origins.push(event.origin);
     var message = event.data;
     if (!message || typeof message !== 'object' || message.jsonrpc !== '2.0') return;
 
@@ -254,6 +257,7 @@ async function installOfflineHostRoute(page: Page, html: string): Promise<string
 
 interface HostState {
   received: string[];
+  origins: string[];
   openLinks: { url: string; allowed: boolean }[];
   openLinkRequests: { id: number | string; url: string }[];
   ready: boolean;
@@ -351,9 +355,13 @@ test.describe('MCP Apps static preview', () => {
     await expect(frame.locator('#open')).toHaveAttribute('href', expectedUrl);
 
     // The handshake is genuine: initialize, then the app's initialized notification,
-    // before the host is allowed to send any tool data.
+    // before the host is allowed to send any tool data. The iframe is sandboxed without
+    // `allow-same-origin`, so every accepted message comes from the opaque origin `null`.
     const state = await hostState(page);
     expect(state.ready).toBe(true);
+    expect(state.origins.length).toBeGreaterThan(0);
+    expect(new Set(state.origins)).toEqual(new Set(['null']));
+    expect(await frame.locator('body').evaluate(() => window.origin)).toBe('null');
     // Literal stable Apps protocol, asserted here independently of the server constant.
     expect(state.protocolVersion).toBe('2026-01-26');
     expect(state.received.slice(0, 2)).toEqual(['ui/initialize', 'ui/notifications/initialized']);

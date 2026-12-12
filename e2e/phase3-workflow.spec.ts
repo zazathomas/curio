@@ -12,7 +12,13 @@ import {
   type McpToolResult,
   type McpWorkflowClient,
 } from './phase3-clients';
-import { openAppsHost, type MountedAppsHost } from './mcp-app-hosts';
+import {
+  mountAppsHost,
+  openLateAppsHost,
+  openPreloadedAppsHost,
+  type AppsHostMount,
+  type MountedAppsHost,
+} from './mcp-app-hosts';
 
 /**
  * Phase 3 phase-exit workflow, entirely offline.
@@ -21,10 +27,15 @@ import { openAppsHost, type MountedAppsHost } from './mcp-app-hosts';
  * trusted `ui://curio/preview.html` document for its exact immutable version. A second agent
  * reaches the artifact through the spawned `curio-mcp` stdio connector, inspects exactly one
  * bundle file through the bounded read, stages a one-file proposal, and its own browser host
- * renders the same trusted app. The human owner approves in the browser (the same drawer and
- * merge route a reviewer uses), and a brand-new context-free stdio session resumes from
- * `curio://{slug}/handoff`. A plain text-only HTTP host and a spawned CLI `get` both report
- * the published version, and revocation then removes the contributor's access.
+ * renders the same trusted app. The HTTP host preloads its iframe and supports `ui/open-link`;
+ * the stdio host mounts late and withholds `openLinks`, so the same click must fall back to the
+ * exact URL instead. Both hosts also display a real Markdown preview excerpt with authored
+ * markup kept inert, alongside the dashboard's link-only path.
+ *
+ * The human owner approves in the browser (the same drawer and merge route a reviewer uses),
+ * and a brand-new context-free stdio session resumes from `curio://{slug}/handoff`. A plain
+ * text-only HTTP host and a spawned CLI `get` both report the published version, and revocation
+ * then removes the contributor's access.
  *
  * Every browser request outside localhost is aborted. The app never executes artifact code and
  * never reaches its parent document; both hosts verify the real Apps handshake. External GUI
@@ -35,6 +46,16 @@ import { openAppsHost, type MountedAppsHost } from './mcp-app-hosts';
 const OWNER = 'phase3-workflow-owner@example.com';
 const CONTRIBUTOR = 'phase3-workflow-contributor@example.com';
 const DASHBOARD_TITLE = 'Phase 3 offline dashboard';
+const RUNBOOK_TITLE = 'Phase 3 offline runbook';
+const RUNBOOK_MARKER = 'RUNBOOK-V1-MARKER';
+const RUNBOOK_CONTENT = [
+  '# Phase 3 offline runbook',
+  '',
+  RUNBOOK_MARKER,
+  '',
+  '<img src=x onerror="window.__pwned = true">',
+  '',
+].join('\n');
 const CHANGE_TITLE = 'Raise the dashboard headline';
 const V1_HEADLINE = 'export const headline = "v1";\n';
 const V2_HEADLINE = 'export const headline = "v2 reviewed";\n';
@@ -89,21 +110,44 @@ function previewMeta(result: McpToolResult): Record<string, unknown> {
 
 async function renderHost(
   host: MountedAppsHost,
-  expected: { title: string; version: number; url: string; unavailable?: boolean },
+  expected: {
+    title: string;
+    version: number;
+    url: string;
+    mount?: AppsHostMount;
+    openLinks?: boolean;
+    unavailable?: boolean;
+    previewText?: string;
+    previewMarkup?: string;
+  },
 ): Promise<void> {
   const frame = host.frame;
   await expect(frame.locator('#app')).toHaveAttribute('data-state', 'ready');
   await expect(frame.locator('#title')).toHaveText(expected.title);
   await expect(frame.locator('#version')).toHaveText(`v${expected.version}`);
   await expect(frame.locator('#open')).toHaveAttribute('href', expected.url);
+  await expect(frame.locator('#status')).toContainText(`pinned to version ${expected.version}`);
   if (expected.unavailable === true) {
     await expect(frame.locator('#status')).toContainText('static preview unavailable');
     await expect(frame.locator('#preview')).toBeHidden();
+  }
+  if (expected.previewText !== undefined) {
+    await expect(frame.locator('#preview')).toBeVisible();
+    await expect(frame.locator('#preview')).toContainText(expected.previewText);
+  }
+  if (expected.previewMarkup !== undefined) {
+    // Authored markup is text: it must appear literally in the inert <pre>, never as an element.
+    await expect(frame.locator('#preview')).toContainText(expected.previewMarkup);
   }
   const state = await host.state();
   expect(state.ready).toBe(true);
   expect(state.protocolVersion).toBe(MCP_APPS_PROTOCOL_VERSION);
   expect(state.received.slice(0, 2)).toEqual(['ui/initialize', 'ui/notifications/initialized']);
+  expect(state.origins.length).toBeGreaterThan(0);
+  expect(new Set(state.origins)).toEqual(new Set(['null']));
+  expect(await host.frameOrigin()).toBe('null');
+  expect(state.mount).toBe(expected.mount ?? 'preloaded');
+  expect(state.openLinksEnabled).toBe(expected.openLinks !== false);
   expect(state.openLinks).toEqual([]);
   expect(await host.pwned()).toBe(false);
   const canReachParent = await frame.locator('body').evaluate(() => {
@@ -120,6 +164,14 @@ async function clickExactVersion(host: MountedAppsHost, expectedUrl: string): Pr
   await host.frame.locator('#open').click();
   await expect.poll(async () => (await host.state()).openLinks.length).toBe(1);
   expect((await host.state()).openLinks[0]).toEqual({ url: expectedUrl, allowed: true });
+}
+
+async function clickUrlFallback(host: MountedAppsHost, expectedUrl: string): Promise<void> {
+  await host.frame.locator('#open').click();
+  await expect(host.frame.locator('#status')).toContainText('cannot open links');
+  await expect(host.frame.locator('#status')).toContainText(expectedUrl);
+  // Without the capability the app must not send a navigation request to the host.
+  expect((await host.state()).openLinks).toEqual([]);
 }
 
 async function appResource(client: McpWorkflowClient): Promise<string> {
@@ -201,7 +253,31 @@ test.describe('Phase 3 offline MCP Apps release workflow', () => {
         truncated: false,
       });
 
-      const httpHost = await openAppsHost(page, {
+      // A real Markdown document gives both hosts an actual inert text excerpt to render.
+      const runbook = structured(
+        await http.callTool('curio_create', {
+          title: RUNBOOK_TITLE,
+          type: 'text/markdown',
+          content: RUNBOOK_CONTENT,
+          change_note: 'Offline runbook',
+        }),
+      );
+      const runbookSlug = String(runbook.slug);
+      const runbookV1 = await http.callTool('curio_get', { artifact: runbookSlug });
+      const runbookPreview = previewMeta(runbookV1);
+      expect(runbookPreview).toMatchObject({
+        slug: runbookSlug,
+        title: RUNBOOK_TITLE,
+        version: 1,
+        url: pinnedUrl(runbookSlug, 1),
+        preview: { available: true, truncated: false },
+      });
+      const runbookText = String((runbookPreview.preview as Record<string, unknown>).text);
+      expect(runbookText).toContain(RUNBOOK_MARKER);
+      expect(runbookText).toContain('<img src=x onerror=');
+
+      // HTTP host shape: an iframe preloaded in the document and `ui/open-link` supported.
+      const httpHost = await openPreloadedAppsHost(page, {
         appHtml: httpAppHtml,
         slug,
         version: 1,
@@ -212,10 +288,37 @@ test.describe('Phase 3 offline MCP Apps release workflow', () => {
         title: DASHBOARD_TITLE,
         version: 1,
         url: pinnedUrl(slug, 1),
+        mount: 'preloaded',
+        openLinks: true,
         unavailable: true,
       });
       await clickExactVersion(httpHost, pinnedUrl(slug, 1));
       expect(httpHost.blocked).toEqual([]);
+
+      // The same preloaded host renders the Markdown excerpt, while the markup stays inert.
+      const httpRunbookHost = await mountAppsHost(
+        page,
+        {
+          slug: runbookSlug,
+          version: 1,
+          expectedUrl: pinnedUrl(runbookSlug, 1),
+          result: runbookV1,
+          mount: 'preloaded',
+          openLinks: true,
+        },
+        httpHost.blocked,
+      );
+      await renderHost(httpRunbookHost, {
+        title: RUNBOOK_TITLE,
+        version: 1,
+        url: pinnedUrl(runbookSlug, 1),
+        mount: 'preloaded',
+        openLinks: true,
+        previewText: RUNBOOK_MARKER,
+        previewMarkup: '<img src=x onerror=',
+      });
+      await clickExactVersion(httpRunbookHost, pinnedUrl(runbookSlug, 1));
+      expect(httpRunbookHost.blocked).toEqual([]);
 
       // --- A text-only host keeps the legacy result and sees no UI metadata. ---
       await plain.initialize({ apps: false });
@@ -228,12 +331,14 @@ test.describe('Phase 3 offline MCP Apps release workflow', () => {
       expect(plainV1Data.url).toBe(`${APP_ORIGIN}/a/${slug}`);
       expect(String(plainV1.content?.[0]?.text ?? '')).toContain(`${APP_ORIGIN}/a/${slug}`);
 
-      // --- Invite a second agent and let it activate the grant like any new teammate. ---
-      const invited = await context.request.post(`/api/v1/artifacts/${slug}/share`, {
-        data: { emails: [CONTRIBUTOR], role: 'contributor' },
-        headers: { origin: APP_ORIGIN },
-      });
-      expect(invited.ok(), await invited.text()).toBeTruthy();
+      // --- Invite a second agent to both artifacts and let it activate the grants. ---
+      for (const target of [slug, runbookSlug]) {
+        const invited = await context.request.post(`/api/v1/artifacts/${target}/share`, {
+          data: { emails: [CONTRIBUTOR], role: 'contributor' },
+          headers: { origin: APP_ORIGIN },
+        });
+        expect(invited.ok(), await invited.text()).toBeTruthy();
+      }
       await signIn(contributorContext, CONTRIBUTOR);
       const contributorToken = await createAgentToken(contributorContext.request, [
         'curio:read',
@@ -273,7 +378,8 @@ test.describe('Phase 3 offline MCP Apps release workflow', () => {
       });
 
       const stdioPage = await context.newPage();
-      const stdioHost = await openAppsHost(stdioPage, {
+      // stdio host shape: the iframe is mounted late and `openLinks` is withheld.
+      const stdioHost = await openLateAppsHost(stdioPage, {
         appHtml: stdioAppHtml,
         slug,
         version: 1,
@@ -284,10 +390,42 @@ test.describe('Phase 3 offline MCP Apps release workflow', () => {
         title: DASHBOARD_TITLE,
         version: 1,
         url: pinnedUrl(slug, 1),
+        mount: 'late',
+        openLinks: false,
         unavailable: true,
       });
-      await clickExactVersion(stdioHost, pinnedUrl(slug, 1));
+      await clickUrlFallback(stdioHost, pinnedUrl(slug, 1));
       expect(stdioHost.blocked).toEqual([]);
+
+      // The late host also renders a real Markdown excerpt from its own MCP result.
+      const stdioRunbook = await stdio.callTool('curio_get', { artifact: runbookSlug });
+      const stdioRunbookPreview = previewMeta(stdioRunbook);
+      expect(String((stdioRunbookPreview.preview as Record<string, unknown>).text)).toContain(
+        RUNBOOK_MARKER,
+      );
+      const stdioRunbookHost = await mountAppsHost(
+        stdioPage,
+        {
+          slug: runbookSlug,
+          version: 1,
+          expectedUrl: pinnedUrl(runbookSlug, 1),
+          result: stdioRunbook,
+          mount: 'late',
+          openLinks: false,
+        },
+        stdioHost.blocked,
+      );
+      await renderHost(stdioRunbookHost, {
+        title: RUNBOOK_TITLE,
+        version: 1,
+        url: pinnedUrl(runbookSlug, 1),
+        mount: 'late',
+        openLinks: false,
+        previewText: RUNBOOK_MARKER,
+        previewMarkup: '<img src=x onerror=',
+      });
+      await clickUrlFallback(stdioRunbookHost, pinnedUrl(runbookSlug, 1));
+      expect(stdioRunbookHost.blocked).toEqual([]);
 
       // --- The contributor stages a one-file proposal against the exact base; nothing publishes. ---
       const staged = structured(
@@ -324,6 +462,8 @@ test.describe('Phase 3 offline MCP Apps release workflow', () => {
       await drawer.getByTestId('proposal-accept').click();
       await expect(drawer).toContainText('merged v2');
       await expect.poll(() => currentVersion(context.request, slug)).toBe(2);
+      // The human review page is the same page whose host route blocks off-box traffic.
+      expect(httpHost.blocked, 'the human review page stayed offline').toEqual([]);
 
       // --- Fresh, context-free stdio session: resume only from the handoff. ---
       handoffClient = new StdioMcpClient({ baseUrl: APP_ORIGIN, token: contributorToken });
@@ -367,7 +507,7 @@ test.describe('Phase 3 offline MCP Apps release workflow', () => {
 
       // A browser host can still pin and display the historical version while v2 is live.
       const historicalPage = await context.newPage();
-      const historicalHost = await openAppsHost(historicalPage, {
+      const historicalHost = await openPreloadedAppsHost(historicalPage, {
         appHtml: httpAppHtml,
         slug,
         version: 1,
@@ -378,6 +518,8 @@ test.describe('Phase 3 offline MCP Apps release workflow', () => {
         title: DASHBOARD_TITLE,
         version: 1,
         url: pinnedUrl(slug, 1),
+        mount: 'preloaded',
+        openLinks: true,
         unavailable: true,
       });
       expect(historicalHost.blocked).toEqual([]);
