@@ -1262,6 +1262,22 @@ function buildServer(deps: McpDeps, actor: Actor): BuiltServer {
             search,
             cursor: input.cursor,
           });
+          // A bounded/conditional read is a source projection with a hard byte budget. Appending
+          // comments, pending requests, or checks would reintroduce an unbounded payload, so the
+          // combination is rejected explicitly instead of silently growing the response.
+          const expansions = [
+            input.include_comments === true ? 'include_comments' : null,
+            input.include_pending === true ? 'include_pending' : null,
+            input.include_checks === true ? 'include_checks' : null,
+          ].filter((value): value is string => value !== null);
+          if (expansions.length > 0 && (bounded || ifSha256 !== undefined)) {
+            throw new ServiceError(
+              400,
+              'invalid_request',
+              `${bounded ? 'Bounded' : 'Conditional'} reads return a source projection with a hard byte budget and cannot also append ${expansions.join(', ')}. Read the source with this call, then use curio_comments_list for comments, curio_get include_pending for pending edit requests, or curio_get include_checks (without bounded arguments) for checks.`,
+              { incompatible: expansions, bounded, conditional: ifSha256 !== undefined },
+            );
+          }
           // A continuation cursor pins the version that produced it: the caller does not
           // have to remember the version, and a newer current version never shifts it.
           const requestedVersion =
@@ -1310,34 +1326,6 @@ function buildServer(deps: McpDeps, actor: Actor): BuiltServer {
               fencedBlocks.push(fenceUntrustedJson('connector_tools', normalizedView.connector_tools));
               delete textMeta.connector_tools;
             }
-            if (input.include_checks === true && normalizedView.version) {
-              const checks = await deps.checks.list(current, slug, {
-                version: normalizedView.version.version,
-              });
-              payload.checks = checks;
-              textMeta.checks = checks;
-            }
-            if (hasComments) {
-              const commentList = normalizedView.comments ?? [];
-              payload.comments = commentList;
-              fencedBlocks.push(fenceUntrustedJson('comments', commentList));
-              textMeta.comment_count = commentList.length;
-              delete textMeta.comments;
-            }
-            if (hasPending) {
-              const pending = await deps.pendingEdits.list(current, slug, { status: 'open' });
-              const requests = pending.requests.map((request) => ({
-                id: request.id,
-                anchor: request.anchor,
-                excerpt: request.excerpt,
-                instruction: request.instruction,
-                created_by: request.created_by_email,
-                created_at: request.created_at,
-              }));
-              payload.pending_edit_requests = requests;
-              fencedBlocks.push(fenceUntrustedJson('pending_edit_requests', requests));
-              textMeta.pending_edit_request_count = requests.length;
-            }
             return {
               content: [
                 {
@@ -1350,6 +1338,22 @@ function buildServer(deps: McpDeps, actor: Actor): BuiltServer {
           }
 
           const payload: Record<string, unknown> = { ...normalizedView };
+          // Legacy shape stays parseable JSON, but source and declared connector refs are
+          // classified as untrusted in both the text JSON and structuredContent.
+          const untrustedKinds: string[] = [];
+          const version = normalizedView.version;
+          if (
+            input.include_content !== false &&
+            version !== null &&
+            (version.content !== null || version.files !== null)
+          ) {
+            untrustedKinds.push('artifact_source');
+          }
+          if (normalizedView.connector_tools.length > 0) untrustedKinds.push('connector_tools');
+          if (untrustedKinds.length > 0) {
+            payload.untrusted = true;
+            payload.untrusted_kinds = untrustedKinds;
+          }
           if (input.include_checks === true && normalizedView.version) {
             // Same service as REST `GET /checks`: server-sanitized enums and positions, so no fencing is needed.
             const checks = await deps.checks.list(current, slug, { version: normalizedView.version.version });
@@ -1360,6 +1364,15 @@ function buildServer(deps: McpDeps, actor: Actor): BuiltServer {
             const { comments, ...safeView } = normalizedView;
             const fencedBlocks: string[] = [];
             const summaryMeta: Record<string, unknown> = { ...safeView, ...(payload.checks ? { checks: payload.checks } : {}) };
+            const summaryKinds = [
+              ...untrustedKinds,
+              ...(hasComments ? ['comments'] : []),
+              ...(hasPending ? ['pending_edit_requests'] : []),
+            ];
+            if (summaryKinds.length > 0) {
+              summaryMeta.untrusted = true;
+              summaryMeta.untrusted_kinds = summaryKinds;
+            }
             if (hasComments) {
               const commentList = comments ?? [];
               fencedBlocks.push(fenceUntrustedJson('comments', commentList));
@@ -1380,6 +1393,7 @@ function buildServer(deps: McpDeps, actor: Actor): BuiltServer {
               summaryMeta.pending_edit_request_count = requests.length;
             }
             payload.untrusted = true;
+            payload.untrusted_kinds = summaryKinds;
             // CO-4 / ED-4 / ST-6: fence user-entered comments and pending edit requests.
             return {
               content: [
@@ -1794,7 +1808,8 @@ function buildServer(deps: McpDeps, actor: Actor): BuiltServer {
             .parse(args);
           const slug = slugFrom(input.artifact);
           const result = await deps.proposals.create(current, slug, input as never);
-          return ok({
+          // The title is user-entered: keep the structured fields but fence the text form.
+          return untrusted('proposal_created', {
             status: 'proposal_created',
             proposal_id: result.proposal.id,
             proposal_url: `${deps.config.baseUrl}/a/${slug}?proposals=1`,
@@ -1869,7 +1884,8 @@ function buildServer(deps: McpDeps, actor: Actor): BuiltServer {
           const result = await deps.proposals.merge(current, slug, input.proposal_id, {
             ...(input.force === undefined ? {} : { force: input.force }),
           });
-          return ok({
+          // Proposal titles, summaries and change notes are user-entered.
+          return untrusted('proposal_merged', {
             status: 'merged',
             slug,
             url: `${deps.config.baseUrl}/a/${slug}`,
@@ -1895,7 +1911,7 @@ function buildServer(deps: McpDeps, actor: Actor): BuiltServer {
             .parse(args);
           const slug = slugFrom(input.artifact);
           const result = await deps.proposals.reject(current, slug, input.proposal_id, input.reason);
-          return ok({
+          return untrusted('proposal_rejected', {
             status: 'rejected',
             slug,
             url: `${deps.config.baseUrl}/a/${slug}`,

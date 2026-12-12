@@ -812,6 +812,9 @@ export function unchangedReadPayload(view: ArtifactView, expectedSha256: string)
     ...artifact,
     version: version ? { ...version, content: null, files: null } : null,
     unchanged: true,
+    ...(view.connector_tools.length > 0
+      ? { untrusted: true, untrusted_kinds: ['connector_tools'] }
+      : {}),
     read: {
       mode: 'unchanged',
       version: version?.version ?? null,
