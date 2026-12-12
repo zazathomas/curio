@@ -5,7 +5,7 @@ The baselines on this page were captured with the two tools in this repository, 
 | Tool | What it measures | Command |
 |---|---|---|
 | `scripts/capture-phase1-baselines.ts` | Server paths over a loopback HTTP listener: gallery and MCP list, metadata-only versus full reads, bulk export through the worker queue, AI ledger reconciliation, SSE and MCP reconnection | `pnpm exec tsx scripts/capture-phase1-baselines.ts` (add `--check` to validate the report, `--json` for raw JSON) |
-| `e2e/perf-baselines.spec.ts` | Browser loads of the real app in Chromium: cold and warm time to a usable view, LCP and INP | `pnpm exec playwright test e2e/perf-baselines.spec.ts` |
+| `e2e/perf-baselines.spec.ts` | Browser loads of the real app in Chromium: cold and warm time to a usable view, LCP and INP | `CURIO_PERF_SAMPLES=5 pnpm exec playwright test e2e/perf-baselines.spec.ts` |
 
 ## Environment of this capture
 
@@ -139,7 +139,7 @@ All three views are far inside the Core Web Vitals thresholds on this machine (L
 
 ```bash
 pnpm exec tsx scripts/capture-phase1-baselines.ts --check   # about 10 seconds
-pnpm exec playwright test e2e/perf-baselines.spec.ts        # about 1 minute including the web build
+CURIO_PERF_SAMPLES=5 pnpm exec playwright test e2e/perf-baselines.spec.ts        # about 1 minute including the web build
 ```
 
 The server runner creates its own database, mail sink and export queue in a temporary directory and removes them afterwards. Sample sizes are options: `--warm`, `--cold`, `--export`, `--ai` and `--revoke`. `--check` fails when a metric is missing, empty or not positive, when a sample count does not match, when one of the Phase 1 invariants below does not hold, or when a title, slug, prompt, completion, content marker, email, user id, token or cookie appears in the report, on `/metrics`, in the structured log or in an audit row.

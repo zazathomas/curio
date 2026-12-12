@@ -22,8 +22,11 @@ import { APP_ORIGIN, createArtifact, signIn } from './helpers';
 
 const OWNER = 'perf-owner@example.com';
 const LIBRARY_SIZE = 101;
-/** Cold and warm samples per view. */
-const SAMPLES = 5;
+/**
+ * Cold and warm samples per view. Defaults to 1 so the full E2E suite stays fast; pass
+ * `CURIO_PERF_SAMPLES=5` when re-capturing multi-sample baselines for docs/performance-baselines.md.
+ */
+const SAMPLES = Math.max(1, Number(process.env.CURIO_PERF_SAMPLES ?? 1) || 1);
 /** Event Timing reports interactions only at or above this duration (the API's minimum). */
 const EVENT_TIMING_FLOOR_MS = 16;
 /** Generous ceilings that only a broken render or a hung page would cross. */
@@ -409,12 +412,19 @@ test.describe('Phase 1 performance baselines', () => {
       type: 'application/vnd.curio.react',
       files: largeReactBundle(),
     });
-    for (let index = 1; index <= LIBRARY_SIZE; index += 1) {
-      await createArtifact(request, {
-        title: `Perf baseline library item ${String(index).padStart(3, '0')}`,
-        type: 'text/markdown',
-        content: `# Perf baseline library item ${index}\n\nLibrary entry ${index} of ${LIBRARY_SIZE}.\n\n- Alpha\n- Beta\n- Gamma\n`,
-      });
+    const BATCH_SIZE = 10;
+    for (let start = 1; start <= LIBRARY_SIZE; start += BATCH_SIZE) {
+      const end = Math.min(LIBRARY_SIZE, start + BATCH_SIZE - 1);
+      await Promise.all(
+        Array.from({ length: end - start + 1 }, (_, offset) => {
+          const index = start + offset;
+          return createArtifact(request, {
+            title: `Perf baseline library item ${String(index).padStart(3, '0')}`,
+            type: 'text/markdown',
+            content: `# Perf baseline library item ${index}\n\nLibrary entry ${index} of ${LIBRARY_SIZE}.\n\n- Alpha\n- Beta\n- Gamma\n`,
+          });
+        }),
+      );
     }
     fixtures = { small: small.slug, large: large.slug };
   });
