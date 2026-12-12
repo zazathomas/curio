@@ -5,12 +5,12 @@
  * covers the normalized request (artifact slug, proposal id and payload), so reusing a key with
  * different input answers `409 idempotency_mismatch` instead of replaying an unrelated result.
  *
- * Creation, rejection and reapplication commit their replay record in the same transaction as
- * the proposal state transition (and, for a reapplication, under the artifact row lock that
- * re-checks the live version and the source's exact eligibility). A merge resolves the proposal
- * after the version is published, so its record commits with that resolution: a lost response
- * replays the committed merged version rather than publishing a second one. The attempt that
- * loses a concurrent version race waits briefly for the winner's record and replays it.
+ * Every action commits its replay record in the same transaction as its state transition:
+ * creation, rejection and reapplication on their own, and a merge inside the version-commit
+ * transaction (claim before the version row, reference after it, proposal resolution in
+ * between), under the same artifact row lock as any publish. A lost response replays the
+ * committed result; a concurrent request either replays the winner or conflicts without any
+ * side effects.
  *
  * Replay resolvers only ever read: they re-check the stored proposal/version against the
  * reference, while the caller's current role, agent proposal lock, artifact scope and public
@@ -22,7 +22,6 @@ import type { Actor } from '../context.js';
 import type { Repo } from '../db/repo.js';
 import {
   IdempotencyService,
-  idempotencyInputHash,
   type CommitOutcome,
   type IdempotencyRequest,
   type IdempotentExecution,
@@ -37,14 +36,6 @@ export const PROPOSAL_RETRY_OPERATION = {
 } as const;
 
 export type ProposalRetryOperation = (typeof PROPOSAL_RETRY_OPERATION)[keyof typeof PROPOSAL_RETRY_OPERATION];
-
-/**
- * How long a concurrent merge retry waits for the attempt that won the version race to store
- * its replay reference. The winner writes it immediately after publishing, so a request that
- * supplied the same key returns the merged result instead of a spurious version conflict.
- */
-export const MERGE_REPLAY_WAIT_MS = 1_000;
-const MERGE_REPLAY_POLL_MS = 10;
 
 /** Minimal, content-free references: enough to re-read the committed proposal or version. */
 export interface ProposalCreateReference {
@@ -152,27 +143,6 @@ export function assertProposalScope(actor: Actor, slug: string): void {
   );
 }
 
-/** VS-3: another writer committed the version before this merge could publish one. */
-export function isVersionConflict(error: unknown): boolean {
-  return error instanceof ServiceError && error.status === 409 && error.code === 'version_conflict';
-}
-
-/** The stored reference, or null while another request holds the key without a result yet. */
-function storedReference(referenceJson: string): Record<string, unknown> | null {
-  try {
-    const parsed: unknown = JSON.parse(referenceJson);
-    if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
-    const reference = parsed as Record<string, unknown>;
-    return Object.keys(reference).length > 0 ? reference : null;
-  } catch {
-    return null;
-  }
-}
-
-function normalizeTarget(target: unknown): string | null {
-  return typeof target === 'string' && target.trim().length > 0 ? target.trim() : null;
-}
-
 export class ProposalRetries {
   private readonly idempotency: IdempotencyService;
 
@@ -209,30 +179,18 @@ export class ProposalRetries {
     return this.idempotency.commit(request, execute, resolve);
   }
 
-  /**
-   * Wait briefly for a concurrent request with the *same* key and input to store its result.
-   * Returns null when no such record appears — an unrelated publish, or a caller without a key
-   * — so the caller keeps its own `409 version_conflict`. Never replays a record with a
-   * different input hash: that is the idempotency mismatch path, not a winner.
-   */
-  async awaitWinner<T>(
-    request: IdempotencyRequest,
-    resolve: (reference: Record<string, unknown>) => Promise<T>,
-    waitMs = MERGE_REPLAY_WAIT_MS,
-  ): Promise<T | null> {
-    const key = typeof request.key === 'string' ? request.key.trim() : '';
-    if (key.length === 0) return null;
-    const target = normalizeTarget(request.target);
-    const inputHash = idempotencyInputHash(request.operation, target, request.input);
-    const deadline = Date.now() + waitMs;
-    for (;;) {
-      const record = await this.repo.findIdempotencyRecord(request.principalId, request.operation, key);
-      if (record && record.expiresAt > Date.now() && record.inputHash === inputHash) {
-        const reference = storedReference(record.referenceJson);
-        if (reference) return resolve(reference);
-      }
-      if (Date.now() >= deadline) return null;
-      await new Promise((resolveDelay) => setTimeout(resolveDelay, MERGE_REPLAY_POLL_MS));
-    }
+  /** A same-key attempt that already committed inside `tx` (or null); never claims the key. */
+  lookupWithin(tx: Repo, request: IdempotencyRequest): Promise<Record<string, unknown> | null> {
+    return this.idempotency.lookupWithin(tx, request);
+  }
+
+  /** Claim the key inside `tx`; returns a winner to replay, or null when this transaction owns it. */
+  claimWithin(tx: Repo, request: IdempotencyRequest): Promise<Record<string, unknown> | null> {
+    return this.idempotency.claimWithin(tx, request);
+  }
+
+  /** Store the committed result for a key claimed in `tx`, before that transaction commits. */
+  completeWithin(tx: Repo, request: IdempotencyRequest, reference: Record<string, unknown>): Promise<void> {
+    return this.idempotency.completeWithin(tx, request, reference);
   }
 }
