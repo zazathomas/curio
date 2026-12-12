@@ -233,7 +233,12 @@ export class ConfirmationService {
       response_ms: Date.now() - askedAt,
     };
     if (outcome === 'approved') {
-      await this.deps.repo.resolvePendingAction(pending.id, 'approved', request.actor.userId as string, Date.now());
+      // The inline answer is only authoritative if it wins the same conditional update as the
+      // web approve/deny routes and the expiry sweep. If a human already denied, approved or
+      // the row expired, nothing may execute on the strength of this answer.
+      if (!(await this.claimDecision(request, pending, 'approved'))) {
+        throw await this.lostDecisionError(request, pending);
+      }
       await recordAudit(this.deps.repo, {
         ts: Date.now(),
         actorType: 'agent',
@@ -247,7 +252,9 @@ export class ConfirmationService {
       return null;
     }
     if (outcome === 'denied') {
-      await this.deps.repo.resolvePendingAction(pending.id, 'denied', request.actor.userId as string, Date.now());
+      if (!(await this.claimDecision(request, pending, 'denied'))) {
+        throw await this.lostDecisionError(request, pending);
+      }
       await recordAudit(this.deps.repo, {
         ts: Date.now(),
         actorType: 'agent',
@@ -265,6 +272,69 @@ export class ConfirmationService {
     }
     // Elicitation failed, timed out, or was cancelled as unsupported → email/web fallback.
     return pending;
+  }
+
+  /**
+   * Win the single conditional resolution for a pending action, or observe that another
+   * decider (web approve/deny, the expiry sweep, or a racing inline answer) got there first.
+   * The winner is the only caller allowed to execute or to write the decision audit row.
+   */
+  private async claimDecision(
+    request: PendingRequest,
+    pending: PendingDecision,
+    decision: 'approved' | 'denied',
+  ): Promise<boolean> {
+    const claimed = await this.deps.repo.resolvePendingAction(
+      pending.id,
+      decision,
+      request.actor.userId as string,
+      Date.now(),
+    );
+    if (claimed) return true;
+    // Operational visibility without the confirmation code or any artifact payload.
+    this.deps.logger.warn('confirmation_decision_lost', {
+      kind: request.kind,
+      confirmation_id: pending.id,
+    });
+    return false;
+  }
+
+  /**
+   * Fail closed after losing the resolution race: report the decision that actually won so a
+   * stale inline answer can never approve, deny or re-execute a queued action.
+   */
+  private async lostDecisionError(request: PendingRequest, pending: PendingDecision): Promise<ServiceError> {
+    const current = await this.deps.repo.findPendingActionById(pending.id);
+    if (!current) {
+      return new ServiceError(
+        409,
+        'confirmation_conflict',
+        'This confirmation no longer exists. Nothing was executed.',
+        { confirmation_id: pending.id, kind: request.kind },
+      );
+    }
+    if (current.resolution === 'denied') {
+      return new ServiceError(
+        403,
+        'confirmation_denied',
+        `The user declined: ${request.summary}. Nothing was changed.`,
+        { confirmation_id: pending.id, kind: request.kind },
+      );
+    }
+    if (current.resolution === 'expired' || current.expiresAt <= Date.now()) {
+      return new ServiceError(
+        400,
+        'confirmation_expired',
+        'This confirmation expired. Ask the agent to request it again.',
+        { confirmation_id: pending.id, kind: request.kind },
+      );
+    }
+    return new ServiceError(
+      409,
+      'confirmation_conflict',
+      'This confirmation was already approved by another request. Nothing was executed here.',
+      { confirmation_id: pending.id, kind: request.kind },
+    );
   }
 
   /** Whether policy requires human confirmation for this request (HL-2, HL-3). */

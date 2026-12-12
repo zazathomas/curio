@@ -73,6 +73,12 @@ async function openPendingCount(h: Harness, userId: string): Promise<number> {
   return (await h.repo.listPendingActionsForUser(userId)).length;
 }
 
+async function onlyOpenPendingId(h: Harness, userId: string): Promise<string> {
+  const open = await h.repo.listPendingActionsForUser(userId);
+  expect(open).toHaveLength(1);
+  return open[0]!.id;
+}
+
 describe('invite retries', () => {
   it('collapses concurrent same-key invites into one grant, one mail and one audit row', async () => {
     harness = await createHarness();
@@ -406,6 +412,114 @@ describe('gated share retries (HL-2)', () => {
       harness.curio.deps.sharing.setPublic(agent, artifact.slug, true, {}, 'public-deny'),
     ).rejects.toMatchObject({ status: 403, code: 'confirmation_denied' });
     expect((await harness.repo.findArtifactBySlug(artifact.slug))?.public).toBe(false);
+  });
+
+  it('fails closed when an inline approval loses to a concurrent web denial', async () => {
+    harness = await createHarness({ env: { POLICY_AGENT_SHARE_CONFIRMATION: 'all' } });
+    const owner = await signIn(harness, 'retry-race-deny-owner@example.com');
+    const artifact = await createArtifact(harness, owner);
+    const agent = await agentActor(harness, owner);
+    const input = { emails: ['retry-race-denied@example.com'], role: 'viewer' as const };
+    const elicitor: Elicitor = async () => {
+      const id = await onlyOpenPendingId(harness as Harness, owner.userId);
+      const denied = await webRequest(harness as Harness, owner, `/api/v1/confirmations/${id}/deny`, {
+        method: 'POST',
+      });
+      expect(denied.status).toBe(200);
+      // The host answers "allow" only after the human already denied in the browser.
+      return { action: 'accept', content: { decision: 'allow' } };
+    };
+
+    await expect(
+      harness.curio.deps.confirmations.runWithElicitor(elicitor, () =>
+        harness!.curio.deps.sharing.invite(agent, artifact.slug, input, {}, 'race-deny'),
+      ),
+    ).rejects.toMatchObject({ status: 403, code: 'confirmation_denied' });
+    expect(await harness.repo.countGrants(artifact.id)).toBe(0);
+    // A lost inline answer may not be recorded as the decision, and it may not execute.
+    expect(await auditCount(harness, artifact.id, 'confirmation.elicited_approved')).toBe(0);
+
+    await expect(
+      harness.curio.deps.sharing.invite(agent, artifact.slug, input, {}, 'race-deny'),
+    ).rejects.toMatchObject({ status: 403, code: 'confirmation_denied' });
+    expect(await harness.repo.countGrants(artifact.id)).toBe(0);
+  });
+
+  it('executes exactly once when an inline approval loses to a concurrent web approval', async () => {
+    harness = await createHarness({ env: { POLICY_AGENT_SHARE_CONFIRMATION: 'all' } });
+    const owner = await signIn(harness, 'retry-race-approve-owner@example.com');
+    const artifact = await createArtifact(harness, owner);
+    const agent = await agentActor(harness, owner);
+    const input = { emails: ['retry-race-approved@example.com'], role: 'viewer' as const };
+    const elicitor: Elicitor = async () => {
+      const id = await onlyOpenPendingId(harness as Harness, owner.userId);
+      const approved = await webRequest(harness as Harness, owner, `/api/v1/confirmations/${id}/approve`, {
+        method: 'POST',
+      });
+      expect(approved.status).toBe(200);
+      return { action: 'accept', content: { decision: 'allow' } };
+    };
+
+    await expect(
+      harness.curio.deps.confirmations.runWithElicitor(elicitor, () =>
+        harness!.curio.deps.sharing.invite(agent, artifact.slug, input, {}, 'race-approve'),
+      ),
+    ).rejects.toMatchObject({ status: 409, code: 'confirmation_conflict' });
+    expect(await harness.repo.countGrants(artifact.id)).toBe(1);
+    expect(await mailCount(harness, 'invitation')).toBe(1);
+    expect(await auditCount(harness, artifact.id, 'confirmation.elicited_approved')).toBe(0);
+    expect(await auditCount(harness, artifact.id, 'share.invited')).toBe(1);
+
+    // The durable outcome is the web approval; a keyed retry replays it without re-mailing.
+    const replayed = await harness.curio.deps.sharing.invite(agent, artifact.slug, input, {}, 'race-approve');
+    expect(replayed.results[0]).toMatchObject({ status: 'invited' });
+    expect(await harness.repo.countGrants(artifact.id)).toBe(1);
+    expect(await mailCount(harness, 'invitation')).toBe(1);
+  });
+
+  it('does not audit a declined decision when an inline denial loses to a web approval', async () => {
+    harness = await createHarness({ env: { POLICY_AGENT_SHARE_CONFIRMATION: 'all' } });
+    const owner = await signIn(harness, 'retry-race-deny-late-owner@example.com');
+    const artifact = await createArtifact(harness, owner);
+    const agent = await agentActor(harness, owner);
+    const input = { emails: ['retry-race-deny-late@example.com'], role: 'viewer' as const };
+    const elicitor: Elicitor = async () => {
+      const id = await onlyOpenPendingId(harness as Harness, owner.userId);
+      const approved = await webRequest(harness as Harness, owner, `/api/v1/confirmations/${id}/approve`, {
+        method: 'POST',
+      });
+      expect(approved.status).toBe(200);
+      return { action: 'accept', content: { decision: 'deny' } };
+    };
+
+    await expect(
+      harness.curio.deps.confirmations.runWithElicitor(elicitor, () =>
+        harness!.curio.deps.sharing.invite(agent, artifact.slug, input, {}, 'race-deny-late'),
+      ),
+    ).rejects.toMatchObject({ status: 409, code: 'confirmation_conflict' });
+    expect(await harness.repo.countGrants(artifact.id)).toBe(1);
+    expect(await auditCount(harness, artifact.id, 'confirmation.elicited_denied')).toBe(0);
+    expect(await auditCount(harness, artifact.id, 'confirmation.denied')).toBe(0);
+  });
+
+  it('fails closed when an inline approval arrives after the confirmation expired', async () => {
+    harness = await createHarness({ env: { POLICY_AGENT_SHARE_CONFIRMATION: 'all' } });
+    const owner = await signIn(harness, 'retry-race-expiry-owner@example.com');
+    const artifact = await createArtifact(harness, owner);
+    const agent = await agentActor(harness, owner);
+    const input = { emails: ['retry-race-expired@example.com'], role: 'viewer' as const };
+    const elicitor: Elicitor = async () => {
+      await (harness as Harness).repo.expirePendingActions(Date.now() + 25 * 3600 * 1000);
+      return { action: 'accept', content: { decision: 'allow' } };
+    };
+
+    await expect(
+      harness.curio.deps.confirmations.runWithElicitor(elicitor, () =>
+        harness!.curio.deps.sharing.invite(agent, artifact.slug, input, {}, 'race-expiry'),
+      ),
+    ).rejects.toMatchObject({ status: 400, code: 'confirmation_expired' });
+    expect(await harness.repo.countGrants(artifact.id)).toBe(0);
+    expect(await auditCount(harness, artifact.id, 'confirmation.elicited_approved')).toBe(0);
   });
 
   it('queues one gated public link for concurrent retries and replays after approval', async () => {
