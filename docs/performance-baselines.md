@@ -82,7 +82,7 @@ The export ran in queue mode: the server writes the job to a shared queue, a lon
 | ZIP size (`export.bulk.response_bytes`) | bytes | 3 | 58,165 | 58,165 |
 | SQL statements per export | statements | 3 | 109 | 110 |
 
-Queue time is the request time minus the conversion the worker reports for itself. It contains the listing of two pages and the loading of 101 versions, the hand-off, and two polling delays that are fixed by the queue design: the worker sleeps up to 200 ms when the inbox is empty, and the server checks the outbox every 50 ms. On this fast disk the conversion of 101 small files takes about 30 ms, so polling is most of the queue time. Every export produced 101 file entries with 101 distinct paths, and its audit row recorded 101 artifacts: nothing was truncated.
+These measurements predate the release-time permission check. Current exports also re-list the included IDs after conversion, so expect additional SQL statements. Queue time is the request time minus the conversion the worker reports for itself. It contains the listing of two pages and the loading of 101 versions, the hand-off, and two polling delays that are fixed by the queue design: the worker sleeps up to 200 ms when the inbox is empty, and the server checks the outbox every 50 ms. On this fast disk the conversion of 101 small files takes about 30 ms, so polling is most of the queue time. Every export produced 101 file entries with 101 distinct paths, and its audit row recorded 101 artifacts: nothing was truncated.
 
 ### AI metering
 
@@ -151,9 +151,22 @@ Invariants the `--check` run asserts, each tied to a Phase 1 item:
 | A generic resource client enumerates the library exactly once across pages | 1.6 |
 | Metadata-only and full reads run the same number of statements | 1.5 |
 | The bulk ZIP holds every artifact once and its audit row records the same count | 1.1 |
-| The AI ledger agrees with the audit rows and with the `/metrics` counters | 1.2 |
+| The ledger delta for each provider-reported call agrees with the mock provider (LF, CRLF and CR streams); the ledger also agrees with the audit rows and `/metrics` counters | 1.2 |
 | No sensitive label reaches the report, `/metrics`, the log or the audit rows | 1.2, 1.3 |
 | A revoked credential is refused and a fresh one can subscribe again; a reconnected stream receives events | 1.4 |
+
+## Optional regression gates
+
+Use a quiet host comparable to the original capture. The normal suite runs smoke checks without timing regression limits.
+
+```bash
+CURIO_PERF_GATE=1 pnpm exec tsx scripts/capture-phase1-baselines.ts --check
+CURIO_PERF_GATE=1 pnpm test:e2e:built e2e/perf-baselines.spec.ts
+```
+
+The server gate requires at least 30 warm samples. Gallery and MCP resource-list median latency warn above 20% and fail above 40% over the recorded 1.74 and 2.64 ms baselines. For large-bundle REST and MCP metadata, the median budgets are 6 and 7 SQL statements (warn above baseline + 1, fail above + 3), and 2,052 and 3,691 response bytes (warn above +10%, fail above +25%).
+
+The browser gate defaults to five cold and five warm samples per view and rejects smaller runs. It fails if p75 LCP exceeds 2,500 ms, p75 INP exceeds 200 ms, or warm React time to usable at p75 exceeds 1,000 ms (warning above 750 ms). Recheck noisy runs in isolation before changing a budget.
 
 ## Reading the numbers
 

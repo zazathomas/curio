@@ -26,7 +26,11 @@ const LIBRARY_SIZE = 101;
  * Cold and warm samples per view. Defaults to 1 so the full E2E suite stays fast; pass
  * `CURIO_PERF_SAMPLES=5` when re-capturing multi-sample baselines for docs/performance-baselines.md.
  */
-const SAMPLES = Math.max(1, Number(process.env.CURIO_PERF_SAMPLES ?? 1) || 1);
+const gate = process.env.CURIO_PERF_GATE === '1';
+const SAMPLES = Number(process.env.CURIO_PERF_SAMPLES ?? (gate ? 5 : 1));
+if (!Number.isSafeInteger(SAMPLES) || SAMPLES < (gate ? 5 : 1)) {
+  throw new Error('CURIO_PERF_SAMPLES must be a positive integer (at least 5 with CURIO_PERF_GATE=1).');
+}
 /** Event Timing reports interactions only at or above this duration (the API's minimum). */
 const EVENT_TIMING_FLOOR_MS = 16;
 /** Generous ceilings that only a broken render or a hung page would cross. */
@@ -392,6 +396,17 @@ function report(result: ViewResult, external: string[], samples: Sample[]): void
   expectWithin(samples, 'lcp_ms', CEILINGS.lcp_ms);
   expectWithin(samples, 'inp_ms', CEILINGS.inp_ms);
   expect(external, 'every request stayed on the local origins').toEqual([]);
+  if (gate) {
+    for (const load of ['cold', 'warm'] as const) {
+      expect(result[load].lcp_ms?.p75, result.view + ' ' + load + ' LCP p75').toBeLessThanOrEqual(2500);
+      expect(result[load].inp_ms?.p75, result.view + ' ' + load + ' INP p75').toBeLessThanOrEqual(200);
+    }
+    if (result.view === 'large_react_bundle') {
+      const warm = result.warm.usable_ms!.p75;
+      if (warm > 750) console.warn(`Warm React usability p75 above 750 ms: ${warm} ms`);
+      expect(warm, 'warm React usability p75').toBeLessThanOrEqual(1000);
+    }
+  }
   console.log(`PERF_BASELINES ${JSON.stringify(result)}`);
   test.info().annotations.push({ type: 'perf-baselines', description: JSON.stringify(result) });
 }

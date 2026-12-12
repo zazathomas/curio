@@ -177,6 +177,26 @@ describe('local mail sink (AGENTS.md §2.8 zero leakage)', () => {
     }
   });
 
+  it('expires only matching local deliveries, leaving fresh, partial and unrelated files alone', async () => {
+    sinkDir = await mkdtemp(path.join(tmpdir(), 'curio-mail-sink-'));
+    const config = testConfig({ EMAIL_SINK_DIR: sinkDir, EMAIL_SINK_RETENTION_HOURS: '2' });
+    const service = new EmailService(config, createLogger('silent'));
+    const message = service.tokenRevoked({ to: 'owner@example.com', tokenName: 'obsolete' });
+    const old = await service.send(message);
+    const fresh = await service.send(message);
+    const [first] = await service.listLocalMessages();
+    const unrelated = crypto.randomUUID() + '.json';
+    const partial = old.deliveryId + '.json.partial';
+    await writeFile(path.join(sinkDir, unrelated), JSON.stringify(first));
+    await writeFile(path.join(sinkDir, partial), 'unfinished');
+    const expiry = first!.created_at + 2 * 3_600_000;
+    await service.pruneLocalMessages(expiry - 1);
+    expect(await service.listLocalMessages()).toHaveLength(2);
+    await Promise.all([service.pruneLocalMessages(expiry), service.pruneLocalMessages(expiry)]);
+    expect((await readdir(sinkDir)).sort()).toEqual([fresh.deliveryId + '.json', unrelated, partial].sort());
+    expect((await service.listLocalMessages()).map((item) => item.delivery_id)).toEqual([fresh.deliveryId]);
+  });
+
   it('tightens an existing sink directory to owner-only', async () => {
     sinkDir = await mkdtemp(path.join(tmpdir(), 'curio-mail-sink-'));
     if (process.platform !== 'win32') await chmod(sinkDir, 0o755);

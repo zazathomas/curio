@@ -2,7 +2,7 @@
 
 **Baseline:** `a49ec8f` · **Status:** Phase 1 implemented and verified; Phases 2–4 remain proposed work · **Audience:** Engineering, product, QA and operations
 
-Curio aims to let people create an artifact in one AI host, revise it in another, and review it in a browser without losing its URL, permissions or history. The open formats, immutable versions, targeted patches, staged proposals and isolated renderer already support most of that workflow. The biggest gaps are incomplete exports, incorrect AI accounting, uneven MCP transport support and the lack of an inline viewer for compatible hosts.
+Curio aims to let people create an artifact in one AI host, revise it in another, and review it in a browser without losing its URL, permissions or history. The open formats, immutable versions, targeted patches, staged proposals and isolated renderer already support most of that workflow. The remaining product gaps are uneven MCP transport support and the lack of an inline viewer for compatible hosts.
 
 Phase 1 (items 1.1–1.7) is complete: each item below is checked off with its implementation, its regression tests and, where one applies, its baseline in [performance-baselines.md](docs/performance-baselines.md). The two defects in 1.1 and 1.2 were reproduced first and fixed independently of the larger roadmap. The highest-value product work is transport parity followed by inline previews and cross-agent handoffs. Defer new artifact formats until that workflow works reliably.
 
@@ -31,7 +31,7 @@ The original review covered the PRD, server services, data access, MCP routes, s
 pnpm test:sqlite apps/server/test/{ai-complete,elicitation,exports,mcp,render-origin,data-layer-perf,session-revocation-streams}.test.ts packages/curio-mcp/test/stdio.test.ts
 ```
 
-Two additional temporary probes used the repository's isolated SQLite harness. The exporter ran with the real worker; AI usage came from a synthetic upstream response. The probes were removed. Recreate them as permanent regression tests in 1.1 and 1.2.
+Two additional temporary probes used the repository's isolated SQLite harness. The exporter ran with the real worker; AI usage came from a synthetic upstream response. The temporary probes were removed. Permanent coverage now lives in 1.1 and 1.2.
 
 | Probe | Expected | Observed |
 |---|---|---|
@@ -41,6 +41,15 @@ Two additional temporary probes used the repository's isolated SQLite harness. T
 The export probe checked the audit count, not individual ZIP entries. The review did not run the full suite, Postgres parity, browser benchmarks, production load tests or a penetration test. Treat latency, cost savings and capacity improvements as hypotheses until measured.
 
 ## Phase 1 — Correctness, security and baselines
+
+### Corrective sprint following validation of `e9da5ed`
+
+**Verification after the fixes:** Typecheck, lint and production build passed. SQLite: 1,700 passed, 2 skipped. Postgres 16: 1,702 passed. Chromium: 173 passed. The opt-in server gate passed 11 invariants over 81 metrics and 15 counts. The separate five-sample browser run passed both specs; warm React time to usable was 380 ms at p75 on the local test machine.
+
+- **1.1:** Export pagination uses immutable IDs instead of modification timestamps. Tests move both seen and unseen rows, check actual ZIP paths at 101, refuse 201, and withhold the archive if a grant disappears. Versions are pinned per listing page, not at a single instant for the library.
+- **1.2:** The bounded SSE parser handles LF, CRLF, CR, mixed endings, heartbeat comments, multiline data, byte-split UTF-8 and termination. Regression tests require all three deltas and a 23-token settlement with 77 remaining. Oversized frames are interrupted and audited once.
+- **1.3:** Local delivery records expire after 24 hours by default. Startup and hourly sweeps leave unrelated files alone.
+- **1.7:** The mock provider checks each reported charge directly against the daily ledger delta. Optional [regression gates](docs/performance-baselines.md#optional-regression-gates) complement the smoke checks.
 
 ### [x] 1.1 P0 · Backend + QA · Stop silent bulk-export truncation — reproduced
 
@@ -110,6 +119,8 @@ Measure cold and warm gallery load, time to usable sandbox, request bytes, SQL c
 pnpm test:sqlite apps/server/test/{exports,ai-complete,email,config,mcp,session-revocation-streams,data-layer-perf}.test.ts
 pnpm test:pg
 pnpm test:e2e:built e2e/exports.spec.ts e2e/ai.spec.ts e2e/settings.spec.ts
+CURIO_PERF_GATE=1 pnpm exec tsx scripts/capture-phase1-baselines.ts --check
+CURIO_PERF_GATE=1 pnpm exec playwright test e2e/perf-baselines.spec.ts
 ```
 
 Phase 1 baselines and their checks:

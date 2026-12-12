@@ -378,6 +378,12 @@ export async function createApp(options: CreateAppOptions): Promise<CurioApp> {
   // Background sweeps only run when RETENTION_DAYS is configured (CM-8).
   retention.start();
 
+  // Local sign-in mail must expire even on idle installations with artifact retention disabled.
+  const pruneMail = () => email.pruneLocalMessages().catch(() => logger.warn('email_sink_cleanup_failed'));
+  if (!email.enabled) await pruneMail();
+  const mailSweep = email.enabled ? undefined : setInterval(() => void pruneMail(), 60 * 60 * 1000);
+  mailSweep?.unref();
+
   // M28: living dashboards refresh through the same read-only connector guard as view time.
   const refresh = new RefreshService({
     repo,
@@ -888,6 +894,7 @@ export async function createApp(options: CreateAppOptions): Promise<CurioApp> {
       retention.stop();
       refresh.stop();
       clearInterval(jitSweep);
+      clearInterval(mailSweep);
       await broker.close();
       if (ownsDb) await db.close();
     },

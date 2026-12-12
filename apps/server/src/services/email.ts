@@ -12,7 +12,7 @@ import type { AppConfig } from '../config.js';
 import type { Logger } from '../logger.js';
 import { randomUUID } from 'node:crypto';
 import type { Dirent } from 'node:fs';
-import { chmod, mkdir, readdir, readFile, rename, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, readdir, readFile, rename, unlink, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { z } from 'zod';
 import { artifactKindLabel } from '@curio/shared';
@@ -153,25 +153,40 @@ export class EmailService {
     await rename(partial, path.join(dir, `${deliveryId}.json`));
   }
 
-  /**
-   * Messages spooled in the local sink, oldest first. For local development and tooling
-   * only: the contents include sign-in links and must never be logged or served.
-   */
-  async listLocalMessages(): Promise<SpooledEmail[]> {
+  /** Only consider this sink's own records. Never follow links or remove unrelated JSON files. */
+  private async *localMessages(): AsyncGenerator<SpooledEmail> {
     let entries: Dirent[];
     try {
       entries = await readdir(this.sinkDir, { withFileTypes: true });
     } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return [];
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return;
       throw error;
     }
-    const messages: SpooledEmail[] = [];
     for (const entry of entries) {
-      if (!entry.isFile() || !entry.name.endsWith('.json')) continue;
+      if (!entry.isFile() || !/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\.json$/.test(entry.name)) continue;
       const message = await this.readSpooled(path.join(this.sinkDir, entry.name));
-      if (message) messages.push(message);
+      if (message && entry.name === message.delivery_id + '.json') yield message;
     }
+  }
+
+  /** Development tooling only: these records contain sign-in links. Never log or serve them. */
+  async listLocalMessages(): Promise<SpooledEmail[]> {
+    const messages: SpooledEmail[] = [];
+    for await (const message of this.localMessages()) messages.push(message);
     return messages.sort((a, b) => a.created_at - b.created_at);
+  }
+
+  async pruneLocalMessages(now = Date.now()): Promise<void> {
+    if (this.enabled) return;
+    const cutoff = now - this.config.EMAIL_SINK_RETENTION_HOURS * 3_600_000;
+    for await (const message of this.localMessages()) {
+      if (message.created_at > cutoff) continue;
+      try {
+        await unlink(path.join(this.sinkDir, message.delivery_id + '.json'));
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+      }
+    }
   }
 
   /** The spooled message in `file`, or undefined when the file is not one (any more). */

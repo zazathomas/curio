@@ -219,6 +219,7 @@ const envSchema = z.object({
    * 0700 directory instead of being printed. Defaults to a `mail/` directory next to ASSETS_DIR.
    */
   EMAIL_SINK_DIR: optionalNonEmptyString,
+  EMAIL_SINK_RETENTION_HOURS: intFromEnv(24, 1, 8760),
   EXPORT_WORKER_TIMEOUT_MS: intFromEnv(30_000, 1_000),
   EXPORT_WORKER_MAX_MEMORY_MB: intFromEnv(512, 64),
   EXPORT_WORKER_MODE: z.enum(['process', 'queue']).default('process'),

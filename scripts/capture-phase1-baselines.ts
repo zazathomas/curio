@@ -226,6 +226,7 @@ const REQUIRED_FLAGS = [
   'export.zip_complete',
   'export.audit_complete',
   'ai.ledger_matches_audit',
+  'ai.ledger_matches_provider',
   'ai.metrics_counters_match',
   'sse.reconnect_receives_events',
   'mcp.revoked_token_refused',
@@ -497,10 +498,6 @@ interface McpResource {
   name: string;
   description: string;
   mimeType: string;
-}
-
-interface McpTool {
-  name: string;
 }
 
 /** A Streamable HTTP MCP session (JSON responses) over the loopback listener. */
@@ -843,12 +840,14 @@ function mockPromptTokens(messages: { role: string; content: string }[], charsPe
 
 interface MockModel {
   baseUrl: string;
+  /** Independent oracle for calls with provider-reported usage. */
+  charges: (number | null)[];
   close: () => Promise<void>;
 }
 
 /** Answers `/chat/completions` with scripted streams; the scenario advances per request. */
 async function startMockModel(): Promise<MockModel> {
-  let received = 0;
+  const charges: (number | null)[] = [];
   const server = createServer((req: IncomingMessage, res: ServerResponse) => {
     void (async () => {
       const chunks: Buffer[] = [];
@@ -861,15 +860,16 @@ async function startMockModel(): Promise<MockModel> {
         messages?: { role: string; content: string }[];
         max_tokens?: number;
       };
-      const scenario = AI_SCENARIOS[received % AI_SCENARIOS.length]!;
-      received += 1;
-      const frame = (payload: unknown): void => void res.write(`data: ${JSON.stringify(payload)}\n\n`);
+      const scenario = AI_SCENARIOS[charges.length % AI_SCENARIOS.length]!;
+      const separator = ['\r\n\r\n', '\n\n', '\r\r'][charges.length % 3]!;
+      const frame = (payload: unknown): void => void res.write('data: ' + JSON.stringify(payload) + separator);
       res.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-cache' });
       for (const text of COMPLETION_FRAMES) frame({ choices: [{ delta: { content: text } }] });
       const allowance = typeof body.max_tokens === 'number' ? body.max_tokens : 1024;
       const output = scenario.output === 'overrun' ? allowance + 30 : scenario.output;
+      const prompt = mockPromptTokens(body.messages ?? [], scenario.charsPerToken);
+      charges.push(scenario.usage === 'reported' ? prompt + output : null);
       if (scenario.usage === 'reported') {
-        const prompt = mockPromptTokens(body.messages ?? [], scenario.charsPerToken);
         frame({
           choices: [{ delta: {} }],
           usage: { prompt_tokens: prompt, completion_tokens: output, total_tokens: prompt + output },
@@ -877,13 +877,14 @@ async function startMockModel(): Promise<MockModel> {
       } else if (scenario.usage === 'malformed') {
         frame({ choices: [{ delta: {} }], usage: { prompt_tokens: 'unknown', completion_tokens: null } });
       }
-      res.write('data: [DONE]\n\n');
+      res.write('data: [DONE]' + separator);
       res.end();
     })().catch(() => res.destroy());
   });
   await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
   const { port } = server.address() as AddressInfo;
   return {
+    charges,
     baseUrl: `http://127.0.0.1:${port}/v1`,
     close: () =>
       new Promise<void>((resolve) => {
@@ -1272,13 +1273,17 @@ interface AiAuditRow {
  * Scripted completions against the mock upstream, then the three views of the same calls:
  * the audit rows, the daily ledger, and the label-free `/metrics` counters.
  */
-async function measureAi(ctx: Context, instance: Instance): Promise<void> {
+async function measureAi(ctx: Context, instance: Instance, model: MockModel): Promise<void> {
   const body = {
     messages: [{ role: 'user', content: PROMPT }],
     system: 'You are a terse assistant for a baseline fixture.',
     max_tokens: 64,
   };
+  const repo = instance.curio.deps.repo;
+  let matchesProvider = true;
   for (let call = 0; call < ctx.options.aiCalls; call += 1) {
+    const day = utcDay(Date.now());
+    const before = await repo.getAiUsage(ctx.owner.userId, day);
     const reply = await http(instance, 'POST', `/api/v1/artifacts/${ctx.aiSlug}/complete`, {
       cookie: ctx.owner.cookie,
       body,
@@ -1287,10 +1292,15 @@ async function measureAi(ctx: Context, instance: Instance): Promise<void> {
     if (reply.status !== 200 || !reply.text.includes('event: done')) {
       throw new Error(`ai.complete call ${call + 1} answered HTTP ${reply.status}.`);
     }
+    const charge = model.charges[call];
+    if (charge !== null) {
+      const after = await repo.getAiUsage(ctx.owner.userId, day);
+      matchesProvider &&= after - before === charge;
+    }
     record(ctx, 'ai.complete_ms', reply.ms);
   }
+  ctx.flags['ai.ledger_matches_provider'] = matchesProvider && model.charges.length === ctx.options.aiCalls;
 
-  const repo = instance.curio.deps.repo;
   const rows = (await repo.listAudit({ action: 'ai.complete', limit: 1000 }))
     .map((row) => ({ ts: row.ts, details: row.details as unknown as AiDetails }))
     .sort((a, b) => a.ts - b.ts) as AiAuditRow[];
@@ -1445,7 +1455,7 @@ interface PrivacyInput {
 }
 
 /** The server-side text a label must never appear in. */
-async function privacyInput(ctx: Context, instance: Instance): Promise<PrivacyInput> {
+async function privacyInput(instance: Instance): Promise<PrivacyInput> {
   const metricsText = (await http(instance, 'GET', '/metrics')).text;
   const chain = await instance.curio.deps.repo.listAuditChain();
   return { metricsText, auditText: JSON.stringify(chain) };
@@ -1537,6 +1547,7 @@ async function capture(options: Options): Promise<{ report: Report; labels: Reco
     const statements = instrumentStatements(db);
     await runMigrations(db);
 
+    // SAFETY: record() uses only samples; seed() fills every fixture field before any measurement reads it.
     const ctx = {
       options,
       db,
@@ -1557,9 +1568,9 @@ async function capture(options: Options): Promise<{ report: Report; labels: Reco
     worker = new ExportWorker(config.EXPORT_QUEUE_DIR);
     await worker.start();
     await measureExport(ctx, instance, worker);
-    await measureAi(ctx, instance);
+    await measureAi(ctx, instance, model);
     await measureStreams(ctx, instance);
-    const privacy = await privacyInput(ctx, instance);
+    const privacy = await privacyInput(instance);
 
     await stopInstance(instance);
     instance = null;
@@ -1667,6 +1678,25 @@ function validate(report: Report, labels: Record<string, string[]>, options: Opt
     'the bulk export did not contain every library artifact',
   );
   expect(counts['ai.calls'] === options.aiCalls, 'ai.complete audit rows match the number of calls');
+
+  // Opt in only on comparable, quiet hardware. Never gate a single smoke sample on timing.
+  if (process.env.CURIO_PERF_GATE === '1') {
+    expect(options.warm >= 30, 'CURIO_PERF_GATE requires at least 30 warm samples');
+    const budgets: [string, number, number][] = [
+      ['list.rest.warm.ms', 1.74 * 1.2, 1.74 * 1.4],
+      ['list.mcp_resources.warm.ms', 2.64 * 1.2, 2.64 * 1.4],
+      ['read.rest.large.metadata.sql_statements', 7, 9],
+      ['read.mcp_get.large.metadata.sql_statements', 8, 10],
+      ['read.rest.large.metadata.response_bytes', 2052 * 1.1, 2052 * 1.25],
+      ['read.mcp_get.large.metadata.response_bytes', 3691 * 1.1, 3691 * 1.25],
+    ];
+    for (const [name, warning, limit] of budgets) {
+      const value = report.metrics[name]?.p50;
+      if (value === undefined) continue; // already reported by the required-series checks
+      if (value > warning) process.stderr.write(`WARN ${name} p50=${value}, warning=${warning.toFixed(2)}\n`);
+      expect(value <= limit, `${name} p50=${value} exceeds ${limit.toFixed(2)}`);
+    }
+  }
 
   for (const [surface, hits] of Object.entries(labels)) {
     expect(hits.length === 0, `${surface}: ${hits.length} sensitive label(s) leaked`);

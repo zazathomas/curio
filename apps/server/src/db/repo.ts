@@ -174,6 +174,8 @@ export interface ArtifactListFilter {
   type?: string | undefined;
   limit?: number;
   cursor?: string | undefined;
+  /** Internal bulk traversal only: never sort a long-running export by mutable activity. */
+  orderById?: boolean;
   /** `scope: "folder"` target, or an additional folder restriction. */
   folderId?: string | undefined;
   /** Folders the caller reaches through folder grants (drives `shared` inheritance). */
@@ -1705,14 +1707,16 @@ export class Repo {
     const cursor = filter.cursor ? decodeCursor(filter.cursor) : null;
     if (cursor) {
       clauses.push(
-        sql`(a.updated_at < ${cursor.updatedAt} OR (a.updated_at = ${cursor.updatedAt} AND a.id < ${cursor.id}))`,
+        filter.orderById
+          ? sql`a.id < ${cursor.id}`
+          : sql`(a.updated_at < ${cursor.updatedAt} OR (a.updated_at = ${cursor.updatedAt} AND a.id < ${cursor.id}))`,
       );
     }
 
     const rows = await this.query.all<Record<string, unknown>>(
       sql`SELECT a.*, u.email AS owner_email, ${grantRank} AS grant_rank FROM artifacts a ${joins}
         WHERE ${sql.join(clauses, sql` AND `)}
-        ORDER BY a.updated_at DESC, a.id DESC
+        ORDER BY ${filter.orderById ? sql`a.id DESC` : sql`a.updated_at DESC, a.id DESC`}
         LIMIT ${limit + 1}`,
     );
 

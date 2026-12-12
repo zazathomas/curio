@@ -1607,7 +1607,65 @@ describe('bulk export pagination and limits (EX-2)', () => {
     expect(await bulkAudits(harness)).toHaveLength(1);
   });
 
-  it('exports an artifact only once when a concurrent write moves it behind the listing cursor', async () => {
+  it('keeps unseen edits in the real ZIP and enforces the ceiling when later rows become newest', async () => {
+    harness = await createHarness({ env: exportEnv() });
+    const h = harness;
+    const owner = await signIn(h, 'moving-page@example.com');
+    const ids = new Map<string, string>();
+    const list = h.repo.listArtifacts.bind(h.repo);
+    let moved = 0;
+    vi.spyOn(h.repo, 'listArtifacts').mockImplementation(async (filter) => {
+      const page = await list(filter);
+      if (!filter.cursor && !filter.slugs) {
+        const first = new Set(page.items.map((item) => item.id));
+        const unseen = [...ids.keys()].find((id) => !first.has(id));
+        expect(unseen).toBeDefined();
+        await h.db.run(sql`UPDATE artifacts SET updated_at = ${Date.now() + 100_000} WHERE id = ${unseen!}`);
+        moved += 1;
+      }
+      return page;
+    });
+    for (const size of [101, 201]) {
+      while (ids.size < size) {
+        const slug = 'moving-page-' + ids.size;
+        ids.set(await seedMarkdown(h, owner.userId, slug), slug);
+      }
+      const response = await bulkExport(h, owner, 'mine');
+      if (size === 101) {
+        expect(response.status).toBe(200);
+        expect(await zipFileEntries(response.bytes)).toEqual(
+          [...ids.values()].map((slug) => 'curio-export/' + slug + '/v1/content.md').sort(),
+        );
+      } else {
+        expect(response.status).toBe(413);
+        expect(response.json).toMatchObject({ limit: 200, observed: 201 });
+      }
+    }
+    expect(moved).toBe(2);
+    expect((await bulkAudits(h)).map((row) => row.details?.artifacts)).toEqual([101]);
+  });
+
+  it('withholds the entire archive if a shared download grant is lost during conversion', async () => {
+    harness = await createHarness({ env: exportEnv() });
+    const h = harness;
+    const owner = await signIn(h, 'changing-owner@example.com');
+    const reader = await signIn(h, 'changing-reader@example.com');
+    const id = await seedMarkdown(h, owner.userId, 'revoked-mid-export');
+    await grant(h, id, reader.email, 'editor');
+    const find = h.repo.findVersion.bind(h.repo);
+    vi.spyOn(h.repo, 'findVersion').mockImplementationOnce(async (artifactId, version) => {
+      const result = await find(artifactId, version);
+      expect(await h.repo.revokeGrant(id, reader.email, Date.now())).toBe(true);
+      return result;
+    });
+    const response = await bulkExport(h, reader, 'shared');
+    expect(response.status).toBe(403);
+    expect(response.json).toMatchObject({ error: 'access_denied' });
+    expect(JSON.stringify(response.json)).not.toContain('revoked-mid-export');
+    expect(await bulkAudits(h)).toHaveLength(0);
+  });
+
+  it('exports each artifact once when an already listed row gets an older timestamp', async () => {
     const worker = await recordingWorker();
     harness = await createHarness({ env: { EXPORT_WORKER_ENTRY: worker.entry } });
     const h = harness;
@@ -1622,11 +1680,10 @@ describe('bulk export pagination and limits (EX-2)', () => {
     let relisted = 0;
     vi.spyOn(harness.repo, 'listArtifacts').mockImplementation(async (filter) => {
       const page = await listArtifacts(filter);
+      if (filter.slugs) return page; // release-time authorization check
       cursors.push(filter.cursor);
       if (cursors.length === 1) {
-        // Rows already returned on the first page are re-stamped with an older timestamp, as a
-        // concurrent restore or a replica with a slow clock would do. That moves them behind
-        // the cursor, so the next page lists them again.
+        // This would move rows behind a gallery cursor, but cannot move them behind an ID cursor.
         shifted = page.items.slice(0, 3).map((item) => item.id);
         for (const id of shifted) {
           await h.db.run(sql`UPDATE artifacts SET updated_at = ${1} WHERE id = ${id}`);
@@ -1643,13 +1700,13 @@ describe('bulk export pagination and limits (EX-2)', () => {
     expect(cursors).toHaveLength(2);
     expect(cursors[0]).toBeUndefined();
     expect(cursors[1]).toBeTruthy();
-    expect(relisted).toBe(3);
+    expect(relisted).toBe(0);
     const job = await recordedJob(worker.jobDump);
     const exported = job.artifacts.map((artifact) => artifact.slug);
     expect(exported).toHaveLength(slugs.length);
     expect(new Set(exported).size).toBe(slugs.length);
     expect(exported.sort()).toEqual([...slugs].sort());
-    // The re-listed rows were exported once, from the page that first returned them.
+    // Edits do not change membership of either page.
     for (const id of shifted) expect(exported.filter((slug) => slug === slugs[ids.indexOf(id)])).toHaveLength(1);
     expect((await bulkAudits(harness))[0]?.details).toMatchObject({ artifacts: slugs.length });
   });

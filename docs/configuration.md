@@ -82,7 +82,7 @@ Used with `AUTH_MODE=plugin` or `AUTH_PLUGIN_HYBRID=true`. See [External Identit
 
 ## Email
 
-Required unless `AUTH_MODE=local`. Without SMTP the fallback transport can print message bodies, including sign-in links, to stdout.
+Production magic-link and hybrid modes require SMTP. Without SMTP, Curio writes local messages to an owner-only directory, never to stdout. Exclude this directory from backups and log collection.
 
 | Variable | Default | Purpose |
 |---|---|---|
@@ -91,6 +91,8 @@ Required unless `AUTH_MODE=local`. Without SMTP the fallback transport can print
 | `SMTP_USER` / `SMTP_PASSWORD` | unset | SMTP credentials. |
 | `SMTP_FROM` / `SMTP_FROM_NAME` | unset | Sender address and display name. |
 | `SMTP_TLS` | `true` | Use TLS. |
+| `EMAIL_SINK_DIR` | `mail/` beside `ASSETS_DIR` | Dedicated private directory for local deliveries. |
+| `EMAIL_SINK_RETENTION_HOURS` | `24` | Completed messages expire after 1–8760 hours. Cleanup runs at startup and hourly when SMTP is unset. |
 
 ## Policy & Governance
 

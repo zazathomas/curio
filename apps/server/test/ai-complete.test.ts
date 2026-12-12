@@ -756,6 +756,18 @@ describe('ai.complete total-token budget (assessment 1.2)', () => {
     expect(await ledger(harness, viewer.userId)).toBe(23);
   });
 
+  it('interrupts oversized SSE events without exposing payloads or leaving a reservation', async () => {
+    const { baseUrl } = await mockModelServer([], { frames: ['x'.repeat(1024 * 1024)] });
+    harness = await createHarness({ env: { ...BASE_ENV, MODEL_BASE_URL: baseUrl } });
+    const viewer = await sessionFor(harness, 'oversize@example.com');
+    const slug = await createAiArtifact(harness, viewer.cookie);
+    const response = await aiRequest(harness, viewer.cookie, slug, input('hi'));
+    expect(parseSse(response.text)).toMatchObject([{ event: 'error', data: { error: 'ai_complete_interrupted' } }]);
+    expect(response.text).not.toContain('xxxxxxxx');
+    expect(await ledger(harness, viewer.userId)).toBe(estimateRequestInputTokens(input('hi')));
+    expect(await aiAudit(harness)).toHaveLength(1);
+  });
+
   it('settles partial usage when the upstream stream is cut mid-completion', async () => {
     const captured: CapturedRequest[] = [];
     const { baseUrl } = await mockModelServer(captured, { frames: ['Hel', 'lo '], cut: true });
@@ -1067,6 +1079,54 @@ describe('ai.complete total-token budget (assessment 1.2)', () => {
     expect(cancelSignalOf(1)?.aborted).toBe(false);
     expect(await ledger(h, viewer.userId)).toBe(40);
     begin.mockRestore();
+  });
+
+  it.each([
+    ['LF', '\n', false],
+    ['CRLF', '\r\n', false],
+    ['CR', '\r', false],
+    ['split CRLF and Unicode', '\r\n', true],
+    ['mixed delimiters', '', true],
+  ] as const)('preserves output and provider usage across SSE framing: %s', async (_, ending, split) => {
+    harness = await createHarness({
+      env: { ...BASE_ENV, MODEL_BASE_URL: 'http://model.invalid/v1', USER_DAILY_TOKENS: '100' },
+    });
+    const h = harness;
+    const email = 'framing@example.com';
+    const viewer = await sessionFor(h, email);
+    const slug = await createAiArtifact(h, viewer.cookie);
+    const usage = { prompt_tokens: 20, completion_tokens: 3, total_tokens: 23 };
+    const texts = ['Hel', 'lo ', '🌍'];
+    const frames = [
+      ': heartbeat',
+      ...texts.map((content) => 'data: ' + JSON.stringify({ choices: [{ delta: { content } }] })),
+      'data: {"choices":[],' + (ending || '\n') + 'data: "usage":' + JSON.stringify(usage) + '}',
+      'data: [DONE]',
+      'data: ' + JSON.stringify({ usage: DEFAULT_USAGE }), // ignored after termination
+    ];
+    const wire = frames.map((frame, i) => frame + (ending || ['\r\n', '\n', '\r'][i % 3]!).repeat(2)).join('');
+    const bytes = new TextEncoder().encode(wire);
+    const service = new AiCompleteService({
+      repo: h.repo, policy: h.curio.deps.policy, config: h.config, logger: capturingLogger().logger,
+      fetchImpl: async () => new Response(new ReadableStream<Uint8Array>({
+        start(controller) {
+          if (split) {
+            for (const byte of bytes) controller.enqueue(Uint8Array.of(byte));
+          } else controller.enqueue(bytes);
+          controller.close();
+        },
+      })),
+    });
+    const actor: Actor = { ...ANONYMOUS, kind: 'human', userId: viewer.userId, email, via: 'web', authSource: 'session' };
+    const handle = await service.begin(actor, slug, { ...input('hi'), max_tokens: 16 });
+    const events = [];
+    for await (const event of handle.events) events.push(event);
+    expect(events).toEqual([
+      ...texts.map((text) => ({ type: 'delta', text })),
+      expect.objectContaining({ type: 'done', usage, remaining: 77 }),
+    ]);
+    expect(await ledger(h, viewer.userId)).toBe(23);
+    expect(await aiAudit(h)).toEqual([expect.objectContaining({ ...usage, usage_source: 'upstream', remaining: 77 })]);
   });
 
   it('releases its abort listeners when a stream finishes, leaving nothing to reject later', async () => {

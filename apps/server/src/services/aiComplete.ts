@@ -33,6 +33,7 @@ import type { Actor } from '../context.js';
 import type { Artifact, ArtifactVersion } from '../db/types.js';
 import type { Repo } from '../db/repo.js';
 import type { Logger } from '../logger.js';
+import { createParser } from 'eventsource-parser';
 import { AI_MAX_TOKENS_CAP, type AiMessage } from '@curio/shared';
 import { recordAudit } from './audit.js';
 import type { MetricsRegistry } from './browserChecks.js';
@@ -124,7 +125,12 @@ export function utcDay(now: number): string {
 
 /** Rough token estimate for a piece of text (≈4 characters per token), never below one. */
 export function estimateTokens(text: string): number {
-  return Math.max(1, Math.ceil(text.length / 4));
+  return Math.max(1, estimateLength(text.length));
+}
+
+/** A streamed output only needs a running length, not a second copy of its text. */
+function estimateLength(chars: number): number {
+  return Math.ceil(chars / 4);
 }
 
 /**
@@ -304,7 +310,7 @@ export class AiCompleteService {
       model,
       limit,
       remaining: budget.remaining,
-      events: this.streamEvents(context, input, upstream.body),
+      events: this.streamEvents(context, upstream.body),
     };
   }
 
@@ -372,23 +378,22 @@ export class AiCompleteService {
   /** Consume the upstream stream, settle the reservation, and audit the call (metadata only). */
   private async *streamEvents(
     context: StreamContext,
-    input: AiCompleteInput,
     body: ReadableStream<Uint8Array>,
   ): AsyncGenerator<AiEvent> {
     const { actor, userId, artifact, version, model, limit, settlement, signal } = context;
-    let completion = '';
+    let completionChars = 0;
     let usage: AiUsage | null = null;
     let endedEarly: Error | null = null;
     let remaining = 0;
     let actual: AiUsage = { prompt_tokens: 0, completion_tokens: 0, total_tokens: 0 };
     try {
       for await (const chunk of this.readUpstream(body, signal)) {
+        // Keep usage from a combined frame even if the consumer cancels at the yield.
+        if (chunk.usage) usage = chunk.usage;
         if (chunk.text.length > 0) {
-          completion += chunk.text;
+          completionChars += chunk.text.length;
           yield { type: 'delta', text: chunk.text };
         }
-        // The last well-formed usage block wins; a later malformed one does not replace it.
-        if (chunk.usage) usage = chunk.usage;
       }
     } catch (error) {
       endedEarly = error instanceof Error ? error : new Error(String(error));
@@ -397,7 +402,7 @@ export class AiCompleteService {
       // Upstream usage replaces the reservation uncapped; without a usable usage block the
       // input estimate plus the text delivered so far is the best available count.
       const usageSource: UsageSource = usage ? 'upstream' : 'estimated';
-      const completionTokens = completion.length > 0 ? estimateTokens(completion) : 0;
+      const completionTokens = estimateLength(completionChars);
       actual = usage ?? {
         prompt_tokens: context.estimatedInputTokens,
         completion_tokens: completionTokens,
@@ -487,23 +492,31 @@ export class AiCompleteService {
     const reader = body.getReader();
     const decoder = new TextDecoder();
     const abortWatch = signal ? rejectOnAbort(signal) : null;
-    let buffer = '';
+    const pending: string[] = [];
+    const maxFrameChars = 1024 * 1024;
+    const parser = createParser({
+      maxBufferSize: maxFrameChars,
+      onEvent({ data }) {
+        if (data.length > maxFrameChars) throw interrupted();
+        pending.push(data);
+      },
+      onError(error) {
+        if (error.type === 'max-buffer-size-exceeded') throw interrupted();
+      },
+    });
     try {
       for (;;) {
         const { value, done } = await (abortWatch ? Promise.race([reader.read(), abortWatch.promise]) : reader.read());
-        if (done) break;
-        buffer += decoder.decode(value, { stream: true });
-        let separator = buffer.indexOf('\n\n');
-        while (separator !== -1) {
-          const frame = buffer.slice(0, separator);
-          buffer = buffer.slice(separator + 2);
-          const parsed = parseFrame(frame);
+        // Flush a final unterminated event at EOF, including a trailing standalone CR.
+        parser.feed(done ? decoder.decode() + '\n\n' : decoder.decode(value, { stream: true }));
+        for (const data of pending) {
+          if (data.trim() === '[DONE]') return;
+          const parsed = parseFrame(data);
           if (parsed) yield parsed;
-          separator = buffer.indexOf('\n\n');
         }
+        pending.length = 0;
+        if (done) break;
       }
-      const tail = parseFrame(buffer);
-      if (tail) yield tail;
     } finally {
       // Stop listening before a later abort can reach a promise nobody awaits, and close
       // the upstream connection whenever the stream was left unfinished.
@@ -565,26 +578,18 @@ function interrupted(): ServiceError {
   );
 }
 
-function parseFrame(frame: string): { text: string; usage: AiUsage | null } | null {
-  const lines = frame.split('\n');
-  for (const line of lines) {
-    const trimmed = line.trim();
-    if (!trimmed.startsWith('data:')) continue;
-    const payload = trimmed.slice('data:'.length).trim();
-    if (payload.length === 0 || payload === '[DONE]') return null;
-    try {
-      const parsed = JSON.parse(payload) as {
-        choices?: { delta?: { content?: unknown } }[];
-        usage?: unknown;
-      };
-      const delta = parsed.choices?.[0]?.delta?.content;
-      const text = typeof delta === 'string' ? delta : '';
-      const usage = parsed.usage ? parseUsage(parsed.usage) : null;
-      if (text.length === 0 && !usage) return null;
-      return { text, usage };
-    } catch {
-      return null;
-    }
+function parseFrame(payload: string): { text: string; usage: AiUsage | null } | null {
+  try {
+    const parsed = JSON.parse(payload) as {
+      choices?: { delta?: { content?: unknown } }[];
+      usage?: unknown;
+    };
+    const delta = parsed.choices?.[0]?.delta?.content;
+    const text = typeof delta === 'string' ? delta : '';
+    const usage = parsed.usage ? parseUsage(parsed.usage) : null;
+    if (text.length === 0 && !usage) return null;
+    return { text, usage };
+  } catch {
+    return null;
   }
-  return null;
 }

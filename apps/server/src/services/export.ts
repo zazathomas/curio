@@ -31,7 +31,7 @@ import type { Logger } from '../logger.js';
 import { recordAudit } from './audit.js';
 import type { AssetStore } from './assetStore.js';
 import { uuid } from './crypto.js';
-import { ServiceError, invalidRequest, payloadTooLarge } from './errors.js';
+import { ServiceError, accessDenied, invalidRequest, payloadTooLarge } from './errors.js';
 import type { PolicyService, PolicyValues } from './policy.js';
 import { assertCan, folderRoleMap, groupIdsForActor, loadVersion, resolveAccess } from './sharing.js';
 import type { ArtifactService } from './artifacts.js';
@@ -647,20 +647,12 @@ export class ExportService {
     };
   }
 
-  /**
-   * Bulk ZIP of the caller's artifacts (EX-2). The listing follows the repository's keyset
-   * cursor through every authorized page, so a library larger than one page is exported whole.
-   *
-   * Only artifacts the caller may download are ever read: owned artifacts, plus shared ones
-   * that pass the `download` check. Shared artifacts the caller can merely read, and artifacts
-   * whose current version disappears mid-export, are skipped silently. That is deliberate
-   * non-disclosure (AC-8): the caller learns nothing about them, not even a count, and they do
-   * not use up the artifact ceiling.
-   */
-  async exportBulk(actor: Actor, options: { scope?: 'mine' | 'shared' } = {}): Promise<ExportOutput> {
+  /** Pin each version when listed. Immutable ID ordering keeps edits on either side of the cursor. */
+  private async bulkCandidates(actor: Actor, scope: 'mine' | 'shared', slugs?: string[]): Promise<ArtifactSummaryRow[]> {
     if (!actor.userId) throw invalidRequest('Sign in to export your library.');
     const policy = await this.deps.policy.get();
-    const scope = options.scope ?? 'mine';
+    const allowed = actor.artifactScope ? new Set(actor.artifactScope) : null;
+    const selected = slugs && allowed ? slugs.filter((slug) => allowed.has(slug)) : slugs ?? actor.artifactScope;
     const emails = await this.deps.repo.allEmailsForUser(actor.userId);
     // AC-7: "shared" matches the gallery (ArtifactService.list): grants to any verified
     // email, group grants, and the roles inherited from grants on containing folders.
@@ -669,7 +661,7 @@ export class ExportService {
       scope === 'shared' ? await folderRoleMap(this.deps.repo, emails, Date.now(), groupIds) : new Map<string, Role>();
 
     const downloadable: ArtifactSummaryRow[] = [];
-    const seen = new Set<string>();
+
     let cursor: string | undefined;
     for (;;) {
       // Defense in depth for AI-3: the REST layer refuses artifact-scoped tokens on library-wide
@@ -679,14 +671,12 @@ export class ExportService {
         userId: actor.userId,
         emails,
         limit: BULK_EXPORT_PAGE_SIZE,
+        orderById: true,
         ...(cursor ? { cursor } : {}),
         ...(scope === 'shared' ? { folderIds: [...folderRoles.keys()], groupIds } : {}),
-        ...(actor.artifactScope ? { slugs: actor.artifactScope } : {}),
+        ...(selected ? { slugs: selected } : {}),
       });
       for (const item of page.items) {
-        // A concurrent edit can move an already-listed row onto a later page; it is exported once.
-        if (seen.has(item.id)) continue;
-        seen.add(item.id);
         if (item.ownerId !== actor.userId) {
           // Shared artifacts only export when the caller can download them.
           const role = item.folderId ? maxRole(item.role as Role, folderRoles.get(item.folderId) ?? null) : (item.role as Role);
@@ -698,6 +688,14 @@ export class ExportService {
       cursor = page.nextCursor;
     }
 
+    return downloadable;
+  }
+
+  /** Bulk ZIP of the caller's artifacts (EX-2). Never hold a database transaction over worker I/O. */
+  async exportBulk(actor: Actor, options: { scope?: 'mine' | 'shared' } = {}): Promise<ExportOutput> {
+    const scope = options.scope ?? 'mine';
+    const downloadable = await this.bulkCandidates(actor, scope);
+    const includedIds = new Set<string>();
     const artifacts: ExportArtifactPayload[] = [];
     let totalRawBytes = 0;
     for (const item of downloadable) {
@@ -724,6 +722,7 @@ export class ExportService {
           { limit: MAX_BULK_RAW_BYTES, observed: totalRawBytes },
         );
       }
+      includedIds.add(item.id);
       artifacts.push(payloadFor(version, item.slug));
     }
     if (artifacts.length === 0) throw invalidRequest('There are no artifacts to export in that scope.');
@@ -734,6 +733,11 @@ export class ExportService {
       options: { bulk: true },
     };
     const result = await this.runWorker(job);
+    // A grant, group, folder, ownership or policy can change during conversion. Never release
+    // a stale archive or reveal which member was lost. Compare IDs, not just reusable slugs.
+    const current = await this.bulkCandidates(actor, scope, artifacts.map((item) => item.slug));
+    if (current.length !== includedIds.size || current.some((item) => !includedIds.has(item.id))) throw accessDenied();
+    const policy = await this.deps.policy.get();
     if (result.data.byteLength > policy.MAX_DOWNLOAD_BYTES) {
       throw payloadTooLarge(
         `Bulk export is ${result.data.byteLength} bytes, exceeding MAX_DOWNLOAD_BYTES (${policy.MAX_DOWNLOAD_BYTES}).`,

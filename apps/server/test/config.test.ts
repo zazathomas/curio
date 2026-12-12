@@ -133,6 +133,10 @@ describe('config guards', () => {
     );
     // Blank means unset, like every other optional directory.
     expect(loadConfig({ ...base, EMAIL_SINK_DIR: '' }).emailSinkDir).toBe('/data/mail');
+    expect(loadConfig(base).EMAIL_SINK_RETENTION_HOURS).toBe(24);
+    for (const value of ['0', '0.5', '8761', 'invalid']) {
+      expect(() => loadConfig({ ...base, EMAIL_SINK_RETENTION_HOURS: value })).toThrow(/EMAIL_SINK_RETENTION_HOURS/);
+    }
   });
 
   it('warns non-production magic-link mode about the local mail sink, not stdout', () => {
