@@ -40,6 +40,7 @@ import {
   TOOL_SCOPES,
   hasScope,
   pdfExportOptionsSchema,
+  validateBundlePath,
   type CurioTool,
   type Scope,
   type ToolAnnotations,
@@ -62,6 +63,18 @@ import { ServiceError } from '../services/errors.js';
 import { assertCan, resolveAccess } from '../services/sharing.js';
 import { CLIENT_NAME_HEADER, MCP_SESSION_HEADER } from '../middleware/auth.js';
 import type { BrowserCheckService } from '../services/browserChecks.js';
+import {
+  MAX_BOUNDED_READ_LINES,
+  MAX_SEARCH_QUERY_CHARS,
+  assertReadSha256,
+  boundedReadPayload,
+  boundedReadTextMeta,
+  hasBoundedRead,
+  parseReadCursor,
+  projectBoundedRead,
+  summarizeDiff,
+  unchangedReadPayload,
+} from '../services/boundedReads.js';
 
 /** 12 MiB MCP JSON-RPC body cap (accommodates 10 MiB artifact payloads + JSON escaping/envelope). */
 const MAX_MCP_BODY_BYTES = 12 * 1024 * 1024;
@@ -486,13 +499,24 @@ const TOOL_SCHEMAS: Partial<Record<McpToolName, { description: string; inputSche
             },
           },
         },
-        parent_version: { type: 'integer' },
+        parent_version: {
+          type: 'integer',
+          minimum: 1,
+          description: 'Required optimistic lock; stale values return 409 + diff.',
+        },
+        if_sha256: {
+          type: 'string',
+          pattern: '^[a-f0-9]{64}$',
+          description:
+            'Optional precondition: parent_version\'s content_sha256 must equal this value (409 content_conflict otherwise). parent_version remains the authoritative lock.',
+        },
         change_note: { type: 'string' },
       },
     },
   },
   curio_get: {
-    description: 'Read artifact metadata and content (optionally a specific version, comments, or pending actions).',
+    description:
+      'Read artifact metadata and content (optionally a specific version, comments, or pending actions). Opt into bounded reads for bundles and large files: manifest lists files with sizes/hashes, file reads one bundle file, line_start/line_end read a line window, search returns matching lines, and cursor continues a bounded page. Responses are byte/line/match-bounded and user-authored source is fenced as untrusted data.',
     inputSchema: {
       type: 'object',
       required: ['artifact'],
@@ -507,11 +531,50 @@ const TOOL_SCHEMAS: Partial<Record<McpToolName, { description: string; inputSche
           default: false,
           description: 'Desktop/mobile browser-check findings for the exact version returned (pass/error/inconclusive; sanitized categories only).',
         },
+        manifest: {
+          type: 'boolean',
+          default: false,
+          description:
+            'Bounded read: list bundle files (path, bytes, lines, sha256) without transferring their content. Single-file artifacts report their content metadata.',
+        },
+        file: {
+          type: 'string',
+          description:
+            'Bounded read: read exactly one bundle file by validated relative path (no "..", absolute paths, backslashes, or URL schemes).',
+        },
+        line_start: {
+          type: 'integer',
+          minimum: 1,
+          description: 'Bounded read: first line (1-based) of the selected file or single-file content.',
+        },
+        line_end: {
+          type: 'integer',
+          minimum: 1,
+          description: `Bounded read: last line (1-based, inclusive). At most ${MAX_BOUNDED_READ_LINES} lines per response.`,
+        },        search: {
+          type: 'string',
+          minLength: 1,
+          maxLength: MAX_SEARCH_QUERY_CHARS,
+          description:
+            'Bounded read: case-sensitive literal search across the source (or the selected file). Returns up to 50 matching lines per page plus a version-pinned cursor.',
+        },
+        if_sha256: {
+          type: 'string',
+          pattern: '^[a-f0-9]{64}$',
+          description:
+            'Conditional read: when this equals the selected version\'s content_sha256, return only metadata with unchanged:true and no content.',
+        },
+        cursor: {
+          type: 'string',
+          description:
+            'Continuation from a previous bounded read (next_cursor). The cursor is pinned to the version that produced it; omit version to continue that exact version.',
+        },
       },
     },
   },
   curio_diff: {
-    description: 'Return a unified diff between two versions (default: from given version to current).',
+    description:
+      'Return a unified diff between two versions (default: from given version to current). Use summary:true for per-file addition/deletion counts without the hunk text, and file to scope the diff to one bundle file.',
     inputSchema: {
       type: 'object',
       required: ['artifact', 'from_version'],
@@ -519,6 +582,15 @@ const TOOL_SCHEMAS: Partial<Record<McpToolName, { description: string; inputSche
         artifact: ARTIFACT_PROP,
         from_version: { type: 'integer' },
         to_version: { type: 'integer', description: 'Defaults to the current version.' },
+        summary: {
+          type: 'boolean',
+          default: false,
+          description: 'Omit the unified hunk text and return per-file status, additions, deletions and hunk counts.',
+        },
+        file: {
+          type: 'string',
+          description: 'Only include this bundle file (validated relative path) in the diff or summary.',
+        },
       },
     },
   },
@@ -947,6 +1019,7 @@ export const MCP_INSTRUCTIONS = [
   'Prefer curio_patch (search-and-replace hunks with parent_version) over curio_update for incremental edits; each hunk must match exactly once.',
   'Vendored libraries work offline through an import map: react, react-dom, lucide-react, recharts, chart.js, d3, mermaid, katex, highlight.js, and Tailwind. External CDN requests are blocked by CSP.',
   'Limits: 10 MiB per version (MAX_CONTENT_BYTES), 16 MiB rendered output, 50 files per bundle. Errors name the limit and observed size.',
+  'Large bundles do not need a full read: curio_get manifest:true lists files with sizes and hashes, then file reads one file and line_start/line_end read a bounded window; search returns matching lines. Continuations carry a version-pinned cursor and if_sha256 skips an unchanged payload.',
   'Slow down on destructive actions: curio_share, curio_revoke, and curio_delete may require human confirmation and will return a confirmation URL plus code.',
   'TypeScript/JSX artifacts are transpiled server-side on publish; syntax errors return file/line/column so you can fix them in the same turn.',
 ].join(' ');
@@ -1118,10 +1191,17 @@ function buildServer(deps: McpDeps, actor: Actor): BuiltServer {
                 .array(z.object({ file: z.string().optional(), search: z.string(), replace: z.string() }))
                 .min(1),
               parent_version: z.number().int().positive(),
+              if_sha256: z.string().regex(/^[a-f0-9]{64}$/).optional(),
               change_note: z.string().optional(),
             })
             .parse(args);
-          const result = await deps.artifacts.patch(current, slugFrom(input.artifact), input as never);
+          const { artifact: artifactRef, if_sha256: ifSha256, ...patchInput } = input;
+          const slug = slugFrom(artifactRef);
+          // Optional preflight only: parent_version is still the authoritative optimistic lock.
+          if (ifSha256 !== undefined) {
+            await assertReadSha256(deps.artifacts, current, slug, input.parent_version, ifSha256);
+          }
+          const result = await deps.artifacts.patch(current, slug, patchInput as never);
           if (result.status === 'proposal_created') {
             return ok({
               status: 'proposal_created',
@@ -1154,23 +1234,129 @@ function buildServer(deps: McpDeps, actor: Actor): BuiltServer {
               include_comments: z.boolean().optional(),
               include_pending: z.boolean().optional(),
               include_checks: z.boolean().optional(),
+              manifest: z.boolean().optional(),
+              include_manifest: z.boolean().optional(),
+              file: z.string().optional(),
+              line_start: z.number().int().min(1).optional(),
+              line_end: z.number().int().min(1).optional(),
+              start_line: z.number().int().min(1).optional(),
+              end_line: z.number().int().min(1).optional(),
+              search: z.string().min(1).max(MAX_SEARCH_QUERY_CHARS).optional(),
+              query: z.string().min(1).max(MAX_SEARCH_QUERY_CHARS).optional(),
+              if_sha256: z.string().regex(/^[a-f0-9]{64}$/).optional(),
+              sha256: z.string().regex(/^[a-f0-9]{64}$/).optional(),
+              cursor: z.string().min(1).max(512).optional(),
             })
             .parse(args);
-          const view = await deps.artifacts.get(current, slugFrom(input.artifact), {
-            version: input.version,
-            includeContent: input.include_content !== false,
+          const slug = slugFrom(input.artifact);
+          const manifest = input.manifest === true || input.include_manifest === true;
+          const lineStart = input.line_start ?? input.start_line;
+          const lineEnd = input.line_end ?? input.end_line;
+          const search = input.search ?? input.query;
+          const ifSha256 = input.if_sha256 ?? input.sha256;
+          const bounded = hasBoundedRead({
+            manifest,
+            file: input.file,
+            lineStart,
+            lineEnd,
+            search,
+            cursor: input.cursor,
+          });
+          // A bounded/conditional read is a source projection with a hard byte budget. Appending
+          // comments, pending requests, or checks would reintroduce an unbounded payload, so the
+          // combination is rejected explicitly instead of silently growing the response.
+          const expansions = [
+            input.include_comments === true ? 'include_comments' : null,
+            input.include_pending === true ? 'include_pending' : null,
+            input.include_checks === true ? 'include_checks' : null,
+          ].filter((value): value is string => value !== null);
+          if (expansions.length > 0 && (bounded || ifSha256 !== undefined)) {
+            throw new ServiceError(
+              400,
+              'invalid_request',
+              `${bounded ? 'Bounded' : 'Conditional'} reads return a source projection with a hard byte budget and cannot also append ${expansions.join(', ')}. Read the source with this call, then use curio_comments_list for comments, curio_get include_pending for pending edit requests, or curio_get include_checks (without bounded arguments) for checks.`,
+              { incompatible: expansions, bounded, conditional: ifSha256 !== undefined },
+            );
+          }
+          // A continuation cursor pins the version that produced it: the caller does not
+          // have to remember the version, and a newer current version never shifts it.
+          const requestedVersion =
+            input.version ?? (input.cursor ? parseReadCursor(input.cursor).version : undefined);
+
+          if (ifSha256 !== undefined) {
+            // Metadata-only projection: an unchanged payload is answered without ever
+            // loading the content/bundle columns.
+            const meta = await deps.artifacts.get(current, slug, {
+              version: requestedVersion,
+              includeContent: false,
+            });
+            if (meta.version?.content_sha256 === ifSha256) {
+              const normalizedMeta = { ...meta, url: new URL(meta.url, deps.config.baseUrl).toString() };
+              return ok(unchangedReadPayload(normalizedMeta, ifSha256));
+            }
+          }
+
+          const view = await deps.artifacts.get(current, slug, {
+            version: requestedVersion,
+            includeContent: bounded ? true : input.include_content !== false,
             includeComments: input.include_comments === true,
           });
           const normalizedView = {
             ...view,
             url: new URL(view.url, deps.config.baseUrl).toString(),
           };
-          const payload: Record<string, unknown> = { ...normalizedView };
           const hasComments = input.include_comments === true;
           const hasPending = input.include_pending === true;
+
+          if (bounded) {
+            const projection = projectBoundedRead(normalizedView, {
+              manifest,
+              file: input.file,
+              lineStart,
+              lineEnd,
+              search,
+              cursor: input.cursor,
+            });
+            const payload = boundedReadPayload(normalizedView, projection);
+            const textMeta = boundedReadTextMeta(payload);
+            const fencedBlocks: string[] = [projection.text];
+            if (normalizedView.connector_tools.length > 0) {
+              // Declared connector refs are user/agent data too: fence them in the text form
+              // and keep the structured form marked by `untrusted_kinds`.
+              fencedBlocks.push(fenceUntrustedJson('connector_tools', normalizedView.connector_tools));
+              delete textMeta.connector_tools;
+            }
+            return {
+              content: [
+                {
+                  type: 'text',
+                  text: `${fencedBlocks.join('\n')}\n${JSON.stringify(textMeta, null, 2)}`,
+                },
+              ],
+              structuredContent: payload,
+            };
+          }
+
+          const payload: Record<string, unknown> = { ...normalizedView };
+          // Legacy shape stays parseable JSON, but source and declared connector refs are
+          // classified as untrusted in both the text JSON and structuredContent.
+          const untrustedKinds: string[] = [];
+          const version = normalizedView.version;
+          if (
+            input.include_content !== false &&
+            version !== null &&
+            (version.content !== null || version.files !== null)
+          ) {
+            untrustedKinds.push('artifact_source');
+          }
+          if (normalizedView.connector_tools.length > 0) untrustedKinds.push('connector_tools');
+          if (untrustedKinds.length > 0) {
+            payload.untrusted = true;
+            payload.untrusted_kinds = untrustedKinds;
+          }
           if (input.include_checks === true && normalizedView.version) {
             // Same service as REST `GET /checks`: server-sanitized enums and positions, so no fencing is needed.
-            const checks = await deps.checks.list(current, slugFrom(input.artifact), { version: normalizedView.version.version });
+            const checks = await deps.checks.list(current, slug, { version: normalizedView.version.version });
             payload.checks = checks;
             if (!hasComments && !hasPending) return ok(payload);
           }
@@ -1178,13 +1364,22 @@ function buildServer(deps: McpDeps, actor: Actor): BuiltServer {
             const { comments, ...safeView } = normalizedView;
             const fencedBlocks: string[] = [];
             const summaryMeta: Record<string, unknown> = { ...safeView, ...(payload.checks ? { checks: payload.checks } : {}) };
+            const summaryKinds = [
+              ...untrustedKinds,
+              ...(hasComments ? ['comments'] : []),
+              ...(hasPending ? ['pending_edit_requests'] : []),
+            ];
+            if (summaryKinds.length > 0) {
+              summaryMeta.untrusted = true;
+              summaryMeta.untrusted_kinds = summaryKinds;
+            }
             if (hasComments) {
               const commentList = comments ?? [];
               fencedBlocks.push(fenceUntrustedJson('comments', commentList));
               summaryMeta.comment_count = commentList.length;
             }
             if (hasPending) {
-              const pending = await deps.pendingEdits.list(current, slugFrom(input.artifact), { status: 'open' });
+              const pending = await deps.pendingEdits.list(current, slug, { status: 'open' });
               const requests = pending.requests.map((request) => ({
                 id: request.id,
                 anchor: request.anchor,
@@ -1198,6 +1393,7 @@ function buildServer(deps: McpDeps, actor: Actor): BuiltServer {
               summaryMeta.pending_edit_request_count = requests.length;
             }
             payload.untrusted = true;
+            payload.untrusted_kinds = summaryKinds;
             // CO-4 / ED-4 / ST-6: fence user-entered comments and pending edit requests.
             return {
               content: [
@@ -1217,6 +1413,8 @@ function buildServer(deps: McpDeps, actor: Actor): BuiltServer {
               artifact: z.string(),
               from_version: z.number().int().positive(),
               to_version: z.number().int().positive().optional(),
+              summary: z.boolean().optional(),
+              file: z.string().optional(),
             })
             .parse(args);
           const result = await deps.artifacts.diff(
@@ -1225,13 +1423,46 @@ function buildServer(deps: McpDeps, actor: Actor): BuiltServer {
             input.from_version,
             input.to_version,
           );
+          let files = result.files;
+          if (input.file !== undefined) {
+            const pathCheck = validateBundlePath(input.file);
+            if (!pathCheck.ok) {
+              throw new ServiceError(400, 'invalid_request', pathCheck.message, {
+                path: input.file,
+                reason: pathCheck.code,
+              });
+            }
+            files = files.filter((entry) => entry.file === input.file);
+            if (files.length === 0) {
+              throw new ServiceError(
+                400,
+                'invalid_request',
+                `"${input.file}" is not part of this diff. Files: ${result.files.map((entry) => entry.file).join(', ') || 'none'}.`,
+                { available_files: result.files.map((entry) => entry.file) },
+              );
+            }
+          }
+          const summary = summarizeDiff(files);
+          if (input.summary === true) {
+            return ok({
+              from: result.from.version,
+              to: result.to.version,
+              summary: true,
+              files: summary.files,
+              additions: summary.additions,
+              deletions: summary.deletions,
+              file_count: files.length,
+              unchanged_count: files.filter((entry) => entry.status === 'unchanged').length,
+              note: 'The unified hunk text was omitted; call curio_diff without "summary" (optionally with "file") for the full patch.',
+            });
+          }
           return ok({
             from: result.from.version,
             to: result.to.version,
-            unified: result.unified,
-            files: result.files,
-            additions: result.additions,
-            deletions: result.deletions,
+            unified: input.file === undefined ? result.unified : files.map((entry) => entry.patch).join(''),
+            files,
+            additions: summary.additions,
+            deletions: summary.deletions,
           });
         }
         case 'curio_list': {
@@ -1577,7 +1808,8 @@ function buildServer(deps: McpDeps, actor: Actor): BuiltServer {
             .parse(args);
           const slug = slugFrom(input.artifact);
           const result = await deps.proposals.create(current, slug, input as never);
-          return ok({
+          // The title is user-entered: keep the structured fields but fence the text form.
+          return untrusted('proposal_created', {
             status: 'proposal_created',
             proposal_id: result.proposal.id,
             proposal_url: `${deps.config.baseUrl}/a/${slug}?proposals=1`,
@@ -1652,7 +1884,8 @@ function buildServer(deps: McpDeps, actor: Actor): BuiltServer {
           const result = await deps.proposals.merge(current, slug, input.proposal_id, {
             ...(input.force === undefined ? {} : { force: input.force }),
           });
-          return ok({
+          // Proposal titles, summaries and change notes are user-entered.
+          return untrusted('proposal_merged', {
             status: 'merged',
             slug,
             url: `${deps.config.baseUrl}/a/${slug}`,
@@ -1678,7 +1911,7 @@ function buildServer(deps: McpDeps, actor: Actor): BuiltServer {
             .parse(args);
           const slug = slugFrom(input.artifact);
           const result = await deps.proposals.reject(current, slug, input.proposal_id, input.reason);
-          return ok({
+          return untrusted('proposal_rejected', {
             status: 'rejected',
             slug,
             url: `${deps.config.baseUrl}/a/${slug}`,
