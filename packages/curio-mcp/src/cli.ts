@@ -10,28 +10,33 @@
  *   npx -y curio-mcp list [--scope mine|shared|public|session|folder] [--query q] [--json]
  *   npx -y curio-mcp get <slug> [--version N] [--out file] [--json]
  *   npx -y curio-mcp share <slug> --email <addr> [--role viewer|contributor|editor] [--json]
+ *   npx -y curio-mcp doctor [--url <url>] [--json]
  *   npx -y curio-mcp logout
  */
 
 import { runProxy } from './proxy.js';
-import { CliAuthError, ensureAccessToken, loginDevice, loginPkce } from './oauth-client.js';
+import { CliAuthError, loginDevice, loginPkce } from './oauth-client.js';
 import { runGet, runList, runShare } from './commands.js';
-import { clearCredentials, readCredentials } from './credentials.js';
+import { clearCredentials, normalizeServerUrl, readCredentials } from './credentials.js';
+import { authorizedFetch, createTokenProvider, type TokenProvider } from './agent/token-provider.js';
+import { runDoctor } from './doctor.js';
 import { runAgentCommand } from './agent/cli.js';
 
 const HELP = `curio — artifacts from the terminal
 
 Usage:
-  curio-mcp                                # stdio MCP proxy (needs CURIO_URL + CURIO_TOKEN)
+  curio-mcp                                # stdio MCP proxy (CURIO_URL + CURIO_TOKEN, or run login first)
   curio-mcp login [--url <url>] [--device] [--scope "<scopes>"] [--artifact-scope <slug>]
   curio-mcp logout
+  curio-mcp doctor [--url <url>] [--json]
   curio-mcp list [--scope mine|shared|public|session|folder] [--query <text>] [--type <mime>] [--json]
   curio-mcp get <slug> [--version N] [--out <file>] [--json]
   curio-mcp share <slug> --email <addr> [--role viewer|contributor|editor] [--json]
   curio-mcp agent init|add|remove|list|prune|service|start|doctor [options]
 
 Environment:
-  CURIO_URL       server base URL used by login/list/get/share when --url is absent
+  CURIO_URL       server base URL used by login/list/get/share/doctor (required with CURIO_TOKEN)
+  CURIO_TOKEN     explicit API token (requires CURIO_URL; wins over saved OAuth credentials)
   CURIO_CONFIG_DIR override for ~/.config/curio
 `;
 
@@ -99,10 +104,11 @@ function baseUrlFrom(args: ParsedArgs): string {
   if (!url) {
     throw new CliAuthError('Pass --url https://curio.example.com (or set CURIO_URL).');
   }
-  if (!/^https?:\/\//.test(url)) {
-    throw new CliAuthError(`Server URL must start with http:// or https:// (received "${url}").`);
+  try {
+    return normalizeServerUrl(url);
+  } catch (error) {
+    throw new CliAuthError(error instanceof Error ? error.message : String(error));
   }
-  return url.replace(/\/+$/, '');
 }
 
 async function runLogin(args: ParsedArgs): Promise<number> {
@@ -186,12 +192,30 @@ async function runCommand(argv: string[]): Promise<number> {
     }
     case 'agent':
       return runAgentCommand(rest);
+    case 'doctor': {
+      const url = stringFlag(args, 'url') ?? process.env.CURIO_URL?.trim();
+      const token = process.env.CURIO_TOKEN?.trim();
+      return runDoctor({
+        ...(url ? { baseUrl: url } : {}),
+        ...(token ? { token } : {}),
+        json: args.flags.get('json') === true,
+      });
+    }
     case 'whoami': {
-      const credentials = await ensureAccessToken();
+      // Reuse the proxy credential path so `whoami` exercises the same profile match/refresh.
+      const provider = await createTokenProvider();
+      await provider.getToken();
+      const credentials = await readCredentials();
+      if (!credentials || provider.mode !== 'oauth') {
+        process.stdout.write(
+          `${JSON.stringify({ base_url: await provider.getBaseUrl(), mode: provider.mode }, null, 2)}\n`,
+        );
+        return 0;
+      }
       process.stdout.write(
         `${JSON.stringify(
           {
-            base_url: credentials.base_url,
+            base_url: await provider.getBaseUrl(),
             scopes: credentials.scopes,
             artifact_scope: credentials.artifact_scope,
             expires_at: new Date(credentials.expires_at).toISOString(),
@@ -207,41 +231,46 @@ async function runCommand(argv: string[]): Promise<number> {
   }
 }
 
-function runProxyMode(): never {
-  const url = process.env.CURIO_URL?.trim();
-  const token = process.env.CURIO_TOKEN?.trim();
-  if (!url) {
-    process.stderr.write(
-      `[curio-mcp] CURIO_URL is not set. Example:\n  CURIO_URL=https://curio.example.com CURIO_TOKEN=curio_... npx -y curio-mcp\n` +
-        `[curio-mcp] Or use the CLI: npx -y curio-mcp login --url https://curio.example.com\n`,
-    );
+async function runProxyMode(): Promise<void> {
+  // Static CURIO_TOKEN wins; otherwise reuse the saved OAuth profile (matching `CURIO_URL`).
+  let provider: TokenProvider;
+  try {
+    provider = await createTokenProvider();
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    process.stderr.write(`[curio-mcp] ${message}\n`);
     process.exit(1);
   }
-  if (!token) {
-    process.stderr.write(
-      '[curio-mcp] CURIO_TOKEN is not set. Create a token in Curio → Settings → API tokens, then pass it as CURIO_TOKEN.\n',
-    );
+
+  let baseUrl: string;
+  try {
+    baseUrl = await provider.getBaseUrl();
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    process.stderr.write(`[curio-mcp] ${message}\n`);
     process.exit(1);
   }
-  if (!/^https?:\/\//.test(url)) {
-    process.stderr.write(`[curio-mcp] CURIO_URL must start with http:// or https:// (received "${url}").\n`);
-    process.exit(1);
-  }
-  if (!token.startsWith('curio_')) {
-    process.stderr.write('[curio-mcp] CURIO_TOKEN must be a Curio API token starting with "curio_".\n');
-    process.exit(1);
-  }
+
   process.on('SIGTERM', () => process.exit(0));
   process.on('SIGINT', () => process.exit(0));
-  const proxy = runProxy({ url, token, clientName: process.env.CURIO_CLIENT_NAME });
-  void proxy.done.then(() => process.exit(0));
-  // `runProxy` keeps the process alive on stdio; return type is never for the type checker.
-  return undefined as never;
+  const proxy = runProxy({
+    url: baseUrl,
+    authorizedFetch: (path, init) => authorizedFetch(provider, path, init),
+    authMode: provider.mode,
+    clientName: process.env.CURIO_CLIENT_NAME,
+  });
+  await proxy.done;
 }
 
 const argv = process.argv.slice(2);
 if (argv.length === 0) {
-  runProxyMode();
+  runProxyMode()
+    .then(() => process.exit(0))
+    .catch((error: unknown) => {
+      const message = error instanceof Error ? error.message : String(error);
+      process.stderr.write(`[curio-mcp] ${message}\n`);
+      process.exit(1);
+    });
 } else {
   runCommand(argv)
     .then((code) => process.exit(code))

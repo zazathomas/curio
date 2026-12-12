@@ -51,12 +51,83 @@ function fetchImpl(override?: FetchLike): FetchLike {
   return override ?? fetch;
 }
 
+const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
+const MAX_REDIRECTS = 3;
+
+/**
+ * Fetch that never sends Curio credentials to another origin.
+ *
+ * Redirects are handled manually: same-origin `GET`/`HEAD` hops are followed, while a
+ * cross-origin `Location`, a scheme downgrade, or a redirected mutation is refused with an
+ * actionable error. OAuth metadata, token exchanges, doctor probes and API calls all route
+ * through this helper so a hostile or misconfigured server cannot harvest a bearer token or a
+ * rotating refresh token by redirecting the request.
+ */
+export async function safeFetch(
+  baseUrl: string,
+  input: string,
+  init: RequestInit = {},
+  fetchFn: FetchLike = fetch,
+): Promise<Response> {
+  const base = new URL(baseUrl.endsWith('/') ? baseUrl : `${baseUrl}/`);
+  const initial = new URL(input, base);
+  if (initial.origin !== base.origin) {
+    throw new CliAuthError(
+      `Refusing to send Curio credentials to ${initial.origin}: they are only sent to ${base.origin}.`,
+    );
+  }
+
+  let url = initial.href;
+  let method = (init.method ?? 'GET').toUpperCase();
+  let body = init.body;
+  let headers = new Headers(init.headers ?? {});
+
+  for (let remaining = MAX_REDIRECTS; ; remaining -= 1) {
+    // `redirect: 'manual'` is forced after the spread so a caller cannot opt back into
+    // automatic cross-origin redirects (which would replay Authorization at the target).
+    const response = await fetchFn(url, { ...init, method, headers, body, redirect: 'manual' });
+    if (!REDIRECT_STATUSES.has(response.status)) return response;
+
+    const location = response.headers.get('location');
+    if (!location) return response;
+    await response.body?.cancel().catch(() => undefined);
+
+    const next = new URL(location, url);
+    if (next.origin !== base.origin) {
+      throw new CliAuthError(
+        `Refusing to follow a redirect to ${next.origin}: Curio credentials are only sent to ${base.origin}. ` +
+          'Point CURIO_URL at the final server URL instead.',
+      );
+    }
+    if (method !== 'GET' && method !== 'HEAD') {
+      throw new CliAuthError(
+        `Refusing to replay ${method} ${new URL(url).pathname} after a redirect to ${next.pathname}; ` +
+          'point CURIO_URL at the final server URL instead.',
+      );
+    }
+    if (remaining <= 0) {
+      throw new CliAuthError(`Too many redirects while calling ${base.origin} (limit ${MAX_REDIRECTS}).`);
+    }
+
+    url = next.href;
+    body = undefined;
+    headers = new Headers(headers);
+    headers.delete('content-type');
+    headers.delete('content-length');
+    headers.delete('transfer-encoding');
+    if (response.status === 303) method = 'GET';
+  }
+}
+
 export async function discover(baseUrl: string, fetchFn?: FetchLike): Promise<OAuthMetadata> {
   const base = baseUrl.replace(/\/+$/, '');
   try {
-    const response = await fetchImpl(fetchFn)(`${base}/.well-known/oauth-authorization-server`, {
-      headers: { accept: 'application/json' },
-    });
+    const response = await safeFetch(
+      base,
+      `${base}/.well-known/oauth-authorization-server`,
+      { headers: { accept: 'application/json' } },
+      fetchImpl(fetchFn),
+    );
     if (response.ok) return (await response.json()) as OAuthMetadata;
   } catch {
     /* fall back to conventional endpoints below */
@@ -76,11 +147,16 @@ export async function registerClient(
   fetchFn?: FetchLike,
 ): Promise<string> {
   const endpoint = metadata.registration_endpoint ?? `${metadata.issuer}/oauth/register`;
-  const response = await fetchImpl(fetchFn)(endpoint, {
-    method: 'POST',
-    headers: { 'content-type': 'application/json', accept: 'application/json' },
-    body: JSON.stringify({ client_name: 'curio CLI', redirect_uris: redirectUris }),
-  });
+  const response = await safeFetch(
+    metadata.issuer,
+    endpoint,
+    {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', accept: 'application/json' },
+      body: JSON.stringify({ client_name: 'curio CLI', redirect_uris: redirectUris }),
+    },
+    fetchImpl(fetchFn),
+  );
   const body = (await response.json().catch(() => ({}))) as { client_id?: string; error_description?: string };
   if (!response.ok || !body.client_id) {
     throw new CliAuthError(`Client registration failed: ${body.error_description ?? response.status}`);
@@ -99,11 +175,26 @@ async function tokenRequest(
   payload: Record<string, string>,
   fetchFn?: FetchLike,
 ): Promise<{ ok: true; tokens: TokenSet } | { ok: false; error: string; description: string; status: number }> {
-  const response = await fetchImpl(fetchFn)(metadata.token_endpoint, {
-    method: 'POST',
-    headers: { 'content-type': 'application/x-www-form-urlencoded', accept: 'application/json' },
-    body: new URLSearchParams(payload).toString(),
-  });
+  let response: Response;
+  try {
+    response = await safeFetch(
+      metadata.issuer,
+      metadata.token_endpoint,
+      {
+        method: 'POST',
+        headers: { 'content-type': 'application/x-www-form-urlencoded', accept: 'application/json' },
+        body: new URLSearchParams(payload).toString(),
+      },
+      fetchImpl(fetchFn),
+    );
+  } catch (error) {
+    return {
+      ok: false,
+      error: 'request_failed',
+      description: error instanceof Error ? error.message : String(error),
+      status: 0,
+    };
+  }
   const body = (await response.json().catch(() => ({}))) as Record<string, unknown>;
   if (!response.ok) {
     return {
@@ -250,15 +341,20 @@ export interface LoginDeviceOptions {
 export async function loginDevice(options: LoginDeviceOptions): Promise<StoredCredentials> {
   const metadata = await discover(options.baseUrl, options.fetchFn);
   const clientId = await registerClient(metadata, ['http://127.0.0.1:0/callback'], options.fetchFn);
-  const deviceResponse = await fetchImpl(options.fetchFn)(metadata.device_authorization_endpoint, {
-    method: 'POST',
-    headers: { 'content-type': 'application/x-www-form-urlencoded', accept: 'application/json' },
-    body: new URLSearchParams({
-      client_id: clientId,
-      scope: options.scope ?? DEFAULT_SCOPE,
-      ...(options.artifactScope ? { artifact_scope: options.artifactScope } : {}),
-    }).toString(),
-  });
+  const deviceResponse = await safeFetch(
+    metadata.issuer,
+    metadata.device_authorization_endpoint,
+    {
+      method: 'POST',
+      headers: { 'content-type': 'application/x-www-form-urlencoded', accept: 'application/json' },
+      body: new URLSearchParams({
+        client_id: clientId,
+        scope: options.scope ?? DEFAULT_SCOPE,
+        ...(options.artifactScope ? { artifact_scope: options.artifactScope } : {}),
+      }).toString(),
+    },
+    fetchImpl(options.fetchFn),
+  );
   const device = (await deviceResponse.json().catch(() => ({}))) as {
     device_code?: string;
     user_code?: string;
@@ -392,7 +488,7 @@ export async function ensureAccessToken(
   const forceIfToken = options?.forceIfToken;
 
   const initial = await readCredentials();
-  if (!initial) throw new CliAuthError('Not signed in. Run `curio login` first.');
+  if (!initial) throw new CliAuthError('Not signed in. Run `curio-mcp login --url <curio-url>` first.');
   const needsRefresh =
     initial.expires_at - Date.now() <= minTtlMs ||
     (forceIfToken !== undefined && initial.access_token === forceIfToken);
@@ -401,7 +497,7 @@ export async function ensureAccessToken(
   return withCredentialsLock(async () => {
     // Re-read inside the lock: another concurrent caller or daemon may have already refreshed.
     const credentials = await readCredentials();
-    if (!credentials) throw new CliAuthError('Not signed in. Run `curio login` first.');
+    if (!credentials) throw new CliAuthError('Not signed in. Run `curio-mcp login --url <curio-url>` first.');
     const stillNeedsRefresh =
       credentials.expires_at - Date.now() <= minTtlMs ||
       (forceIfToken !== undefined && credentials.access_token === forceIfToken);
@@ -419,7 +515,7 @@ export async function ensureAccessToken(
     );
     if (!refreshed.ok) {
       throw new CliAuthError(
-        `Session expired (${refreshed.description}). Run \`curio login\` again.`,
+        `Session expired (${refreshed.description}). Run \`curio-mcp login --url ${credentials.base_url}\` again.`,
       );
     }
     const next: StoredCredentials = {
@@ -442,15 +538,20 @@ export async function apiRequest<T>(
   fetchFn?: FetchLike,
 ): Promise<T> {
   const call = async (credentials: StoredCredentials): Promise<Response> =>
-    fetchImpl(fetchFn)(`${credentials.base_url}${path}`, {
-      method: init.method ?? 'GET',
-      headers: {
-        authorization: `Bearer ${credentials.access_token}`,
-        accept: 'application/json',
-        ...(init.body === undefined ? {} : { 'content-type': 'application/json' }),
+    safeFetch(
+      credentials.base_url,
+      `${credentials.base_url}${path}`,
+      {
+        method: init.method ?? 'GET',
+        headers: {
+          authorization: `Bearer ${credentials.access_token}`,
+          accept: 'application/json',
+          ...(init.body === undefined ? {} : { 'content-type': 'application/json' }),
+        },
+        ...(init.body === undefined ? {} : { body: JSON.stringify(init.body) }),
       },
-      ...(init.body === undefined ? {} : { body: JSON.stringify(init.body) }),
-    });
+      fetchImpl(fetchFn),
+    );
 
   let credentials = await ensureAccessToken(fetchFn);
   let response = await call(credentials);
