@@ -7,7 +7,6 @@ import { createHash, randomBytes } from 'node:crypto';
 import { afterEach, describe, expect, it } from 'vitest';
 import { createHarness, jsonRequest, type Harness } from './helpers.js';
 import { createArtifact, mintToken, signIn, type Session } from './support.js';
-import type { Logger } from '../src/logger.js';
 
 let harness: Harness | undefined;
 afterEach(async () => {
@@ -15,21 +14,10 @@ afterEach(async () => {
   harness = undefined;
 });
 
-function capturingLogger(): { logger: Logger; lines: string[] } {
-  const lines: string[] = [];
-  const make = (): Logger => ({
-    debug: (message, fields) => lines.push(`${message} ${JSON.stringify(fields ?? {})}`),
-    info: (message, fields) => lines.push(`${message} ${JSON.stringify(fields ?? {})}`),
-    warn: (message, fields) => lines.push(`${message} ${JSON.stringify(fields ?? {})}`),
-    error: (message, fields) => lines.push(`${message} ${JSON.stringify(fields ?? {})}`),
-    child: () => make(),
-  });
-  return { logger: make(), lines };
-}
-
-/** `email_stdout` frames for the new-session alert (SMTP is off in tests). */
-function sessionAlerts(lines: string[]): string[] {
-  return lines.filter((line) => line.startsWith('email_stdout ') && line.includes('new_session'));
+/** New-session alerts spooled in the local mail sink (SMTP is off in tests), in send order. */
+async function sessionAlerts(h: Harness): Promise<string[]> {
+  const spooled = await h.curio.deps.email.listLocalMessages();
+  return spooled.filter((message) => message.kind === 'new_session').map((message) => message.to);
 }
 
 function pkce(): { verifier: string; challenge: string } {
@@ -839,16 +827,14 @@ describe('MCP sessions survive OAuth access-token rotation', () => {
 
 describe('new-session security alert for CLI/OAuth logins (AUTH-3)', () => {
   it('alerts once per new token family and never on refresh rotation', async () => {
-    const { logger, lines } = capturingLogger();
-    harness = await createHarness({ logger });
+    harness = await createHarness();
     const owner = await signIn(harness, 'oauth-alert@example.com');
     const clientId = await registerClient(harness);
     const { verifier, challenge } = pkce();
     const code = await authorizeCode(harness, owner, { clientId, challenge });
 
     const tokens = await exchangeCode(harness, { clientId, code, verifier });
-    expect(sessionAlerts(lines)).toHaveLength(1);
-    expect(sessionAlerts(lines)[0]).toContain('oauth-alert@example.com');
+    expect(await sessionAlerts(harness)).toEqual(['oauth-alert@example.com']);
 
     // Refresh rotation reuses the family: no second alert.
     const rotated = await jsonRequest(harness.app, '/oauth/token', {
@@ -856,7 +842,7 @@ describe('new-session security alert for CLI/OAuth logins (AUTH-3)', () => {
       body: JSON.stringify({ grant_type: 'refresh_token', client_id: clientId, refresh_token: tokens.refresh_token }),
     });
     expect(rotated.status, JSON.stringify(rotated.body)).toBe(200);
-    expect(sessionAlerts(lines)).toHaveLength(1);
+    expect(await sessionAlerts(harness)).toHaveLength(1);
 
     // The alert is audited as a session-scoped event, not tied to artifact content.
     const audit = await harness.repo.listAudit({ action: 'oauth.token_issued' });
@@ -865,8 +851,7 @@ describe('new-session security alert for CLI/OAuth logins (AUTH-3)', () => {
   });
 
   it('alerts on device-code login too', async () => {
-    const { logger, lines } = capturingLogger();
-    harness = await createHarness({ logger });
+    harness = await createHarness();
     const owner = await signIn(harness, 'oauth-device-alert@example.com');
     const clientId = await registerClient(harness);
     const start = await jsonRequest(harness.app, '/oauth/device/code', {
@@ -888,7 +873,6 @@ describe('new-session security alert for CLI/OAuth logins (AUTH-3)', () => {
       }),
     });
     expect(tokens.status, JSON.stringify(tokens.body)).toBe(200);
-    expect(sessionAlerts(lines)).toHaveLength(1);
-    expect(sessionAlerts(lines)[0]).toContain('oauth-device-alert@example.com');
+    expect(await sessionAlerts(harness)).toEqual(['oauth-device-alert@example.com']);
   });
 });

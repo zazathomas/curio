@@ -11,7 +11,6 @@ import { hashToken } from '../src/services/crypto.js';
 import { sharePayload } from '../src/services/confirmations.js';
 import { defaultInviteDelivery } from '../src/services/sharing.js';
 import { inviteDeliveryCeiling } from '../src/config.js';
-import type { Logger } from '../src/logger.js';
 import type { PendingAction } from '../src/db/types.js';
 
 let harness: Harness | undefined;
@@ -20,25 +19,10 @@ afterEach(async () => {
   harness = undefined;
 });
 
-function capturingLogger(): { logger: Logger; lines: string[] } {
-  const lines: string[] = [];
-  const make = (): Logger => ({
-    debug: (message, fields) => lines.push(`${message} ${JSON.stringify(fields ?? {})}`),
-    info: (message, fields) => lines.push(`${message} ${JSON.stringify(fields ?? {})}`),
-    warn: (message, fields) => lines.push(`${message} ${JSON.stringify(fields ?? {})}`),
-    error: (message, fields) => lines.push(`${message} ${JSON.stringify(fields ?? {})}`),
-    child: () => make(),
-  });
-  return { logger: make(), lines };
-}
-
-/** Emails "sent" (SMTP is off in tests, so sends are logged as metadata only). */
-function sentEmails(lines: string[]): { kind: string; to: string }[] {
-  const prefix = 'email_stdout ';
-  return lines
-    .filter((line) => line.startsWith(prefix))
-    .map((line) => JSON.parse(line.slice(prefix.length)) as { kind: string; to: string })
-    .map(({ kind, to }) => ({ kind, to }));
+/** Emails spooled in the local mail sink (SMTP is off in tests), in send order. */
+async function sentEmails(h: Harness): Promise<{ kind: string; to: string }[]> {
+  const spooled = await h.curio.deps.email.listLocalMessages();
+  return spooled.map(({ kind, to }) => ({ kind, to }));
 }
 
 const OIDC = { OIDC_ISSUER: 'https://issuer.example.com', OIDC_CLIENT_ID: 'curio' };
@@ -123,15 +107,14 @@ describe('invite delivery ceiling', () => {
 
 describe('AUTH_MODE=oidc (SSO only)', () => {
   it('sends a link-less notice, mints no magic link, and refuses a magic_link request', async () => {
-    const { logger, lines } = capturingLogger();
-    harness = await createHarness({ env: { AUTH_MODE: 'oidc', ...OIDC }, logger });
+    harness = await createHarness({ env: { AUTH_MODE: 'oidc', ...OIDC } });
     const owner = await sessionFor(harness, 'owner@company.com');
     const { slug, id } = await createArtifact(harness, owner);
 
     const shared = await share(harness, owner, slug, { emails: ['alice@partner.com'] });
     expect(shared.status, JSON.stringify(shared.body)).toBe(200);
     expect(shared.results[0]).toMatchObject({ email: 'alice@partner.com', status: 'invited', delivery: 'sso' });
-    expect(sentEmails(lines)).toEqual([{ kind: 'invitation_sso', to: 'alice@partner.com' }]);
+    expect(await sentEmails(harness)).toEqual([{ kind: 'invitation_sso', to: 'alice@partner.com' }]);
     expect(await magicLinksFor(harness, 'alice@partner.com')).toBe(0);
     const grants = await harness.repo.listGrants(id);
     expect(grants.find((g) => g.principal === 'alice@partner.com')?.status).toBe('pending');
@@ -200,8 +183,7 @@ describe('AUTH_MODE=hybrid with POLICY_SSO_DOMAINS', () => {
   const env = { AUTH_MODE: 'hybrid', ...OIDC, POLICY_SSO_DOMAINS: 'Company.com' };
 
   it('routes by recipient domain and never lets an SSO-only domain receive a magic link', async () => {
-    const { logger, lines } = capturingLogger();
-    harness = await createHarness({ env, logger });
+    harness = await createHarness({ env });
     const owner = await sessionFor(harness, 'owner@company.com');
     const { slug } = await createArtifact(harness, owner);
 
@@ -211,7 +193,7 @@ describe('AUTH_MODE=hybrid with POLICY_SSO_DOMAINS', () => {
       expect.objectContaining({ email: 'alice@company.com', delivery: 'sso' }),
       expect.objectContaining({ email: 'bob@gmail.com', delivery: 'magic_link' }),
     ]);
-    expect(sentEmails(lines)).toEqual([
+    expect(await sentEmails(harness)).toEqual([
       { kind: 'invitation_sso', to: 'alice@company.com' },
       { kind: 'invitation', to: 'bob@gmail.com' },
     ]);
@@ -286,15 +268,14 @@ describe('AUTH_MODE=hybrid delivery override', () => {
   });
 
   it('lets a human pick SSO when policy allows, but never an agent', async () => {
-    const { logger, lines } = capturingLogger();
-    harness = await createHarness({ env: { ...env, POLICY_INVITE_DELIVERY_OVERRIDE: 'true' }, logger });
+    harness = await createHarness({ env: { ...env, POLICY_INVITE_DELIVERY_OVERRIDE: 'true' } });
     const owner = await sessionFor(harness, 'owner@company.com');
     const { slug } = await createArtifact(harness, owner);
 
     const human = await share(harness, owner, slug, { emails: ['bob@gmail.com'], delivery: 'sso' });
     expect(human.status, JSON.stringify(human.body)).toBe(200);
     expect(human.results[0]).toMatchObject({ delivery: 'sso' });
-    expect(sentEmails(lines)).toEqual([{ kind: 'invitation_sso', to: 'bob@gmail.com' }]);
+    expect(await sentEmails(harness)).toEqual([{ kind: 'invitation_sso', to: 'bob@gmail.com' }]);
     expect(await magicLinksFor(harness, 'bob@gmail.com')).toBe(0);
 
     const token = await mintToken(harness, owner.userId, ['curio:read', 'curio:write', 'curio:share']);
@@ -321,7 +302,7 @@ describe('session sign-in method (AUTH-3)', () => {
     const user = await harness.repo.findUserByEmail('owner@localhost');
     expect((await harness.repo.listSessions(user!.id))[0]?.authMethod).toBe('local');
 
-    // Magic link (local mode prints links; redemption is the same code path).
+    // Magic link (local mode spools the link in the mail sink; redemption is the same code path).
     const issued = await harness.curio.deps.auth.issueMagicLink({ email: 'owner@localhost', purpose: 'signin' });
     const verify = await jsonRequest(harness.app, '/auth/verify', {
       method: 'POST',
@@ -457,8 +438,7 @@ describe('adding a domain to POLICY_SSO_DOMAINS signs out its magic-link session
 
 describe('magic-link-only modes', () => {
   it('keeps the existing behaviour and reports delivery=magic_link', async () => {
-    const { logger, lines } = capturingLogger();
-    harness = await createHarness({ logger });
+    harness = await createHarness();
     const login = await jsonRequest(harness.app, '/auth/local-login', {
       method: 'POST',
       body: JSON.stringify({ email: 'owner@localhost' }),
@@ -471,7 +451,7 @@ describe('magic-link-only modes', () => {
     const shared = await share(harness, owner, slug, { emails: ['bob@gmail.com'] });
     expect(shared.status).toBe(200);
     expect(shared.results[0]).toMatchObject({ delivery: 'magic_link' });
-    expect(sentEmails(lines)).toEqual([{ kind: 'invitation', to: 'bob@gmail.com' }]);
+    expect(await sentEmails(harness)).toEqual([{ kind: 'invitation', to: 'bob@gmail.com' }]);
 
     const refused = await share(harness, owner, slug, { emails: ['carol@gmail.com'], delivery: 'sso' });
     expect(refused.status).toBe(400);
