@@ -9,6 +9,7 @@
 import { sql } from 'drizzle-orm';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { Actor } from '../src/context.js';
+import { Repo } from '../src/db/repo.js';
 import { IdempotencyService, IDEMPOTENCY_TTL_MS, idempotencyInputHash } from '../src/services/idempotency.js';
 import { createHarness, type Harness } from './helpers.js';
 import { createArtifact, grant, signIn, type Session } from './support.js';
@@ -322,6 +323,129 @@ describe('comment add idempotency', () => {
     await expect(
       harness.curio.deps.comments.add(actor, artifact.slug, { body: 'kept' }, 'comment-revoked-key'),
     ).rejects.toMatchObject({ status: 403, code: 'access_denied' });
+  });
+});
+
+describe('expiry races', () => {
+  it('replays a fresh winner that replaced an expired row during lookup', async () => {
+    harness = await createHarness();
+    const owner = await signIn(harness, 'idem-race-replay@example.com');
+    const now = Date.now();
+    const input = { title: 'Race replay' };
+    const request = {
+      principalId: owner.userId,
+      operation: 'artifact.create',
+      key: 'race-replay-key',
+      target: null,
+      input,
+      now,
+    };
+    const freshReference = JSON.stringify({ slug: 'fresh-winner' });
+    await harness.repo.insertIdempotencyRecord({
+      principalId: owner.userId,
+      operation: request.operation,
+      key: request.key,
+      inputHash: 'stale-hash',
+      target: null,
+      referenceJson: JSON.stringify({ slug: 'stale-loser' }),
+      createdAt: now - IDEMPOTENCY_TTL_MS - 1,
+      expiresAt: now - 1,
+    });
+
+    // Simulate another retry replacing the expired row with a fresh winner after our read.
+    const originalFind = Repo.prototype.findIdempotencyRecord;
+    const findSpy = vi.spyOn(Repo.prototype, 'findIdempotencyRecord').mockImplementationOnce(async function (
+      this: Repo,
+      principalId,
+      operation,
+      key,
+    ) {
+      const stale = await originalFind.call(this, principalId, operation, key);
+      await harness!.repo.deleteIdempotencyRecord(principalId, operation, key);
+      await harness!.repo.insertIdempotencyRecord({
+        principalId,
+        operation,
+        key,
+        inputHash: idempotencyInputHash(operation, null, input),
+        target: null,
+        referenceJson: freshReference,
+        createdAt: now,
+        expiresAt: now + IDEMPOTENCY_TTL_MS,
+      });
+      return stale;
+    });
+
+    const service = new IdempotencyService(harness.repo);
+    const result = await service.replay(request, async (reference) => String(reference.slug));
+    expect(result).toBe('fresh-winner');
+    const record = await originalFind.call(harness.repo, owner.userId, request.operation, request.key);
+    expect(record?.referenceJson).toBe(freshReference);
+    expect(record!.expiresAt).toBeGreaterThan(now);
+    findSpy.mockRestore();
+  });
+
+  it('does not erase a fresh winner when commit races an expired conflict', async () => {
+    harness = await createHarness();
+    const owner = await signIn(harness, 'idem-race-commit@example.com');
+    const now = Date.now();
+    const input = { title: 'Race commit' };
+    const request = {
+      principalId: owner.userId,
+      operation: 'artifact.create',
+      key: 'race-commit-key',
+      target: null,
+      input,
+      now,
+    };
+    const inputHash = idempotencyInputHash(request.operation, null, input);
+    await harness.repo.insertIdempotencyRecord({
+      principalId: owner.userId,
+      operation: request.operation,
+      key: request.key,
+      inputHash: 'stale-hash',
+      target: null,
+      referenceJson: JSON.stringify({ slug: 'stale-loser' }),
+      createdAt: now - IDEMPOTENCY_TTL_MS - 1,
+      expiresAt: now - 1,
+    });
+
+    // Keep the stale row through the transaction's opportunistic cleanup, then let a fresh
+    // winner land immediately before the conditional expired-row delete runs.
+    const cleanupSpy = vi
+      .spyOn(Repo.prototype, 'deleteExpiredIdempotencyRecords')
+      .mockResolvedValueOnce(0);
+    const originalDeleteExpired = Repo.prototype.deleteExpiredIdempotencyRecord;
+    const deleteSpy = vi
+      .spyOn(Repo.prototype, 'deleteExpiredIdempotencyRecord')
+      .mockImplementationOnce(async function (this: Repo, principalId, operation, key, cutoff) {
+        await harness!.repo.deleteIdempotencyRecord(principalId, operation, key);
+        await harness!.repo.insertIdempotencyRecord({
+          principalId,
+          operation,
+          key,
+          inputHash,
+          target: null,
+          referenceJson: JSON.stringify({ slug: 'fresh-winner' }),
+          createdAt: cutoff,
+          expiresAt: cutoff + IDEMPOTENCY_TTL_MS,
+        });
+        return originalDeleteExpired.call(this, principalId, operation, key, cutoff);
+      });
+
+    const service = new IdempotencyService(harness.repo);
+    const outcome = await service.commit(
+      request,
+      async () => {
+        throw new Error('the fresh winner must not be overwritten');
+      },
+      async (reference) => String(reference.slug),
+    );
+    expect(outcome).toEqual({ result: 'fresh-winner', replayed: true });
+    const record = await harness.repo.findIdempotencyRecord(owner.userId, request.operation, request.key);
+    expect(record?.referenceJson).toBe(JSON.stringify({ slug: 'fresh-winner' }));
+    expect(record!.expiresAt).toBeGreaterThan(now);
+    cleanupSpy.mockRestore();
+    deleteSpy.mockRestore();
   });
 });
 

@@ -170,11 +170,24 @@ export class IdempotencyService {
     );
     if (!record) return null;
     if (record.expiresAt <= fingerprint.now) {
-      await this.repo.deleteIdempotencyRecord(
+      // Delete only the row we observed as expired. A concurrent retry may have replaced it
+      // with a fresh winner after our lookup; that row must survive and be replayed.
+      const removed = await this.repo.deleteExpiredIdempotencyRecord(
         fingerprint.principalId,
         fingerprint.operation,
         fingerprint.key,
+        fingerprint.now,
       );
+      if (removed === 0) {
+        const fresh = await this.repo.findIdempotencyRecord(
+          fingerprint.principalId,
+          fingerprint.operation,
+          fingerprint.key,
+        );
+        if (!fresh || fresh.expiresAt <= fingerprint.now) return null;
+        if (fresh.inputHash !== fingerprint.inputHash) throw mismatch(fingerprint.operation);
+        return resolve(parseReference(fresh));
+      }
       return null;
     }
     if (record.inputHash !== fingerprint.inputHash) throw mismatch(fingerprint.operation);
@@ -255,10 +268,14 @@ export class IdempotencyService {
             { operation: fingerprint.operation },
           );
         }
-        await this.repo.deleteIdempotencyRecord(
+        // Condition on expiry so a fresh winner that landed after the conflict read is never
+        // erased. If it survives, the next loop replays it; if it is gone (or we removed the
+        // expired row), the next loop claims and executes.
+        await this.repo.deleteExpiredIdempotencyRecord(
           fingerprint.principalId,
           fingerprint.operation,
           fingerprint.key,
+          fingerprint.now,
         );
         expiredRetry = true;
         continue;

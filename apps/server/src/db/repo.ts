@@ -2178,6 +2178,24 @@ export class Repo {
     return changes;
   }
 
+  /**
+   * Delete only when this row is still expired. A concurrent retry may have replaced it with a
+   * fresh winner between the caller's lookup and this statement; that row must survive.
+   */
+  async deleteExpiredIdempotencyRecord(
+    principalId: string,
+    operation: string,
+    key: string,
+    now: number,
+  ): Promise<number> {
+    const { changes } = await this.query.run(
+      sql`DELETE FROM idempotency_records
+        WHERE principal_id = ${principalId} AND operation = ${operation} AND idempotency_key = ${key}
+          AND expires_at <= ${now}`,
+    );
+    return changes;
+  }
+
   /** Drop every record past its 24-hour window (opportunistic maintenance). */
   async deleteExpiredIdempotencyRecords(now: number): Promise<number> {
     const { changes } = await this.query.run(
