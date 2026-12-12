@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it } from 'vitest';
 import { createHarness, jsonRequest, type Harness } from './helpers.js';
+import { loadViewerDescriptor } from '../src/services/viewerDescriptor.js';
 
 /**
  * `GET /api/v1/artifacts/:slug/viewer-descriptor` is the viewer's one-round-trip bootstrap:
@@ -63,6 +64,7 @@ interface DescriptorBody {
     slug: string;
     title: string;
   } | null;
+  file_manifest: string[];
 }
 
 describe('viewer descriptor (lightweight viewer path)', () => {
@@ -200,6 +202,86 @@ describe('viewer descriptor (lightweight viewer path)', () => {
       /^https:\/\/render\.curio\.example\.com\/r\/[^/]+\/v\/1\/[0-9]+\.[A-Za-z0-9_-]+\/$/,
     );
     expect(body.render_doc?.html).toBeUndefined();
+  });
+
+  it('preserves bundle file names without sending bundle bodies in the metadata half', async () => {
+    harness = await createHarness();
+    const cookie = await signIn(harness, 'viewer-descriptor-bundle@example.com');
+    const slug = await createArtifact(harness, cookie, {
+      title: 'Bundle identity',
+      type: 'text/html',
+      files: {
+        'index.html': '<!doctype html><html><body><p>bundle</p></body></html>',
+        'app.js': 'export const ok = true;',
+      },
+    });
+
+    const result = await descriptor(harness, slug, '', { cookie: `curio_session=${cookie}` });
+    expect(result.status).toBe(200);
+    const body = result.body as unknown as DescriptorBody;
+    expect(body.artifact.version.files).toBeNull();
+    expect(body.file_manifest.sort()).toEqual(['app.js', 'index.html']);
+    // The render document still carries the executable bundle.
+    expect(body.render_doc?.html).toContain('<p>bundle</p>');
+  });
+
+  it('rejects a malformed version before reading the artifact', async () => {
+    harness = await createHarness();
+    const cookie = await signIn(harness, 'viewer-descriptor-version@example.com');
+    const slug = await createArtifact(harness, cookie, {
+      title: 'Bad version',
+      type: 'text/html',
+      content: '<!doctype html><html><body><p>bad</p></body></html>',
+    });
+    for (const query of ['?version=0', '?version=-1', '?version=nope']) {
+      const result = await descriptor(harness, slug, query, { cookie: `curio_session=${cookie}` });
+      expect(result.status, query).toBe(400);
+      expect(result.body).toMatchObject({ error: 'invalid_request' });
+    }
+  });
+
+  it('refuses to pair metadata and a document that still disagree after public re-clamp', async () => {
+    harness = await createHarness();
+    const h = harness;
+    const metadata = (version: number): Record<string, unknown> => ({
+      slug: 'race-slug',
+      url: '/a/race-slug',
+      resource_uri: 'curio://race-slug',
+      id: 'artifact-id',
+      title: 'Race',
+      type: 'text/html',
+      capabilities: [],
+      current_version: version,
+      version: { version, type: 'text/html', content: null, files: null, capabilities: [] },
+    });
+    let metadataReads = 0;
+    const deps = {
+      config: h.config,
+      repo: h.repo,
+      policy: h.curio.deps.policy,
+      artifacts: {
+        get: async () => {
+          metadataReads += 1;
+          return metadata(3);
+        },
+        loadForRender: async () => ({
+          artifact: { slug: 'race-slug', title: 'Race', type: 'text/html', id: 'artifact-id' },
+          version: {
+            version: 4,
+            title: 'Race',
+            type: 'text/html',
+            content: '<!doctype html><html><body><p>v4</p></body></html>',
+            files: null,
+            capabilities: [],
+          },
+        }),
+      },
+    } as never;
+
+    await expect(
+      loadViewerDescriptor(deps, {} as never, 'race-slug'),
+    ).rejects.toMatchObject({ status: 409, code: 'viewer_descriptor_race' });
+    expect(metadataReads).toBe(2);
   });
 
   it('refuses readers without a grant exactly like the artifact read', async () => {

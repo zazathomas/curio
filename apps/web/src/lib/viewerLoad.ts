@@ -56,6 +56,21 @@ export function descriptorVersion(
 }
 
 /**
+ * Whether an open source surface holds a local draft that must survive a descriptor reload.
+ * A draft that already matches either the version on screen or the incoming descriptor is not
+ * dirty: rehydrating it from the descriptor is lossless (this is the save/reload path).
+ */
+export function draftConflictsWithDescriptor(input: {
+  active: boolean;
+  draft: string;
+  currentSource: string | null | undefined;
+  descriptorSource: string | null | undefined;
+}): boolean {
+  if (!input.active) return false;
+  return input.draft !== (input.currentSource ?? '') && input.draft !== (input.descriptorSource ?? '');
+}
+
+/**
  * Monotonic request gate for navigations and reloads. Only the newest token may apply its
  * state; every earlier response is dropped after it lands, even for the same slug when the
  * requested version changed.

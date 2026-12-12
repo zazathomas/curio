@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import {
   ViewerRequestGate,
   descriptorVersion,
+  draftConflictsWithDescriptor,
   isSandboxViewer,
   renderDocMatches,
   versionHasSource,
@@ -44,6 +45,17 @@ describe('viewer loading rules', () => {
     expect(renderDocMatches(doc, 'alpha', null)).toBe(false);
     expect(descriptorVersion({ version: { version: 3 } } as never)).toBe(3);
     expect(descriptorVersion({ version: null })).toBeNull();
+  });
+
+  it('preserves only a genuinely dirty draft when a descriptor reload lands', () => {
+    const base = { active: true, draft: 'edited', currentSource: 'v1', descriptorSource: 'v2' };
+    expect(draftConflictsWithDescriptor(base)).toBe(true);
+    // A save/reload whose descriptor already equals the draft is lossless and may rehydrate.
+    expect(draftConflictsWithDescriptor({ ...base, descriptorSource: 'edited' })).toBe(false);
+    // An untouched pane simply follows the version it was showing.
+    expect(draftConflictsWithDescriptor({ ...base, draft: 'v1' })).toBe(false);
+    // Closed source surfaces never block a descriptor reload.
+    expect(draftConflictsWithDescriptor({ ...base, active: false })).toBe(false);
   });
 
   it('drops every response older than the newest navigation or version change', () => {

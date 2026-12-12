@@ -36,6 +36,7 @@ import {
   api,
   ApiError,
   primeRenderDoc,
+  clearRenderDocPrefetch,
   type AgentProgressPhase,
   type AgentRunLiveView,
   type ArtifactView,
@@ -70,7 +71,7 @@ import { CurioSelect, type CurioSelectOption } from '../components/CurioSelect';
 import { isTypingTarget } from '../lib/keyboard';
 import { continueInAgentPrompt, copyToClipboard } from '../lib/handoff';
 import { commentsReadable, mergeCommentThread, parseReviewTarget, resolveCommentTarget } from '../lib/reviewTargets';
-import { ViewerRequestGate, isSandboxViewer, renderDocMatches } from '../lib/viewerLoad';
+import { ViewerRequestGate, draftConflictsWithDescriptor, isSandboxViewer, renderDocMatches } from '../lib/viewerLoad';
 
 // Closed-by-default drawers, dialogs, and secondary panes stay out of ArtifactPage's initial chunk.
 const CommentRail = lazy(() =>
@@ -190,6 +191,8 @@ export function ArtifactPage({ me }: ArtifactPageProps) {
   const [version, setVersion] = useState<VersionView | null>(null);
   /* Exact-version sandbox document delivered with the metadata (HTML/React only). */
   const [viewerDoc, setViewerDoc] = useState<RenderDoc | null>(null);
+  /* Exact-version file names from the descriptor, preserved even when source is omitted. */
+  const [viewerFiles, setViewerFiles] = useState<string[]>([]);
   const versionRef = useRef<VersionView | null>(null);
   versionRef.current = version;
   const [versions, setVersions] = useState<VersionView[]>([]);
@@ -329,6 +332,12 @@ export function ArtifactPage({ me }: ArtifactPageProps) {
   const [saveState, setSaveState] = useState<'idle' | 'saving' | 'saved'>('idle');
   const [conflict, setConflict] = useState<string | null>(null);
   const [rawOpen, setRawOpen] = useState(false);
+  const draftRef = useRef(draft);
+  draftRef.current = draft;
+  const editingRef = useRef(editing);
+  editingRef.current = editing;
+  const rawOpenRef = useRef(rawOpen);
+  rawOpenRef.current = rawOpen;
   const [unsavedDialogOpen, setUnsavedDialogOpen] = useState(false);
   /* UI-UX U5: Focus / full-screen mode and the Inspect drawer. */
   const [focusOverride, setFocusMode] = useState<boolean | null>(null);
@@ -354,6 +363,18 @@ export function ArtifactPage({ me }: ArtifactPageProps) {
      never invalidate the executable preview that is already on screen. */
   const sourceGateRef = useRef<ViewerRequestGate>(new ViewerRequestGate());
   const [sourceLoading, setSourceLoading] = useState(false);
+  /** Stop accepting outstanding reads and close source surfaces after navigation or revocation. */
+  const invalidateViewerReads = useCallback((): void => {
+    loadGateRef.current.invalidate();
+    sourceGateRef.current.invalidate();
+    setSourceLoading(false);
+    setEditingState(false);
+    setRawOpen(false);
+    editingRef.current = false;
+    rawOpenRef.current = false;
+    draftRef.current = '';
+    setDraft('');
+  }, []);
   const boardSaveTimerRef = useRef<number | null>(null);
   const boardVersionRef = useRef<number>(1);
   const boardInFlightRef = useRef<boolean>(false);
@@ -510,7 +531,9 @@ export function ArtifactPage({ me }: ArtifactPageProps) {
       }
       setArtifact(full);
       setVersion(full.version);
+      setViewerFiles(full.version?.files ? Object.keys(full.version.files) : []);
       setDraft(full.version?.content ?? '');
+      draftRef.current = full.version?.content ?? '';
       return true;
     } catch (err) {
       if (gate.isCurrent(sequence) && activeSlugRef.current === targetSlug) {
@@ -549,6 +572,9 @@ export function ArtifactPage({ me }: ArtifactPageProps) {
     const targetVersion = requestedVersion;
     const gate = loadGateRef.current;
     const sequence = gate.next();
+    // A new descriptor supersedes any source read (and its late reply) for an older state.
+    sourceGateRef.current.invalidate();
+    setSourceLoading(false);
     // A full load supersedes any comment refresh already in flight.
     ++commentsRequestSeqRef.current;
     setError(null);
@@ -570,6 +596,34 @@ export function ArtifactPage({ me }: ArtifactPageProps) {
         renderDocMatches(descriptor.render_doc, view.slug, resolvedVersion)
           ? descriptor.render_doc
           : null;
+
+      // Boards autosave in place: never replace one while it has local work in flight (the
+      // live reload guard must also hold after the descriptor await).
+      if (
+        view.version?.type === 'application/vnd.curio.board+json' &&
+        (boardDirtyRef.current || boardInFlightRef.current || isHistoricalVersionRef.current)
+      ) {
+        return;
+      }
+
+      // An open source surface with a local edit keeps its draft. A draft that already matches
+      // the incoming descriptor (save/reload) or an untouched pane is rehydrated losslessly.
+      const currentVersion = versionRef.current;
+      const preserveDraft = draftConflictsWithDescriptor({
+        active: editingRef.current || rawOpenRef.current,
+        draft: draftRef.current,
+        currentSource: currentVersion?.content,
+        descriptorSource: view.version?.content,
+      });
+      if (preserveDraft) {
+        setArtifact((current) => (current ? { ...view, version: current.version } : view));
+        if (view.version && currentVersion && view.version.version !== currentVersion.version) {
+          setLiveVersion(view.current_version);
+        }
+        if (!view.public) void refreshCommentsOnly(targetSlug);
+        return;
+      }
+
       boardVersionRef.current = resolvedVersion ?? 1;
       if (exactDoc && resolvedVersion !== undefined) {
         // Seed the short-lived cache so opening Inspect or Checks immediately never has to
@@ -579,7 +633,9 @@ export function ArtifactPage({ me }: ArtifactPageProps) {
       setArtifact(view);
       setVersion(view.version);
       setViewerDoc(exactDoc);
+      setViewerFiles(descriptor.file_manifest ?? []);
       setDraft(view.version?.content ?? '');
+      draftRef.current = view.version?.content ?? '';
       setTagDraft((view.tags ?? []).join(', '));
       if (view.public) setComments([]);
       else void refreshCommentsOnly(targetSlug);
@@ -628,6 +684,7 @@ export function ArtifactPage({ me }: ArtifactPageProps) {
     setArtifact(null);
     setVersion(null);
     setViewerDoc(null);
+    setViewerFiles([]);
     setVersions([]);
     setComments([]);
     setLinkedThread([]);
@@ -636,8 +693,10 @@ export function ArtifactPage({ me }: ArtifactPageProps) {
     reviewTargetSeqRef.current += 1;
     setFocusCommentId(null);
     setProposalTargetId(null);
-    setEditing(false);
-    setRawOpen(false);
+    // Justified navigation: drop every in-flight viewer/source read and any signed document
+    // cached for the previous mount.
+    invalidateViewerReads();
+    clearRenderDocPrefetch();
     setUnsavedDialogOpen(false);
     setRevoked(false);
     setConflict(null);
@@ -663,14 +722,32 @@ export function ArtifactPage({ me }: ArtifactPageProps) {
     lastAnchorRef.current = null;
     iframeSelectionRef.current = '';
     setChecksOpen(false);
-  }, [slug]);
+    versionRef.current = null;
+  }, [slug, invalidateViewerReads]);
 
   useEffect(() => {
-    setEditing(false);
+    // Navigating to another version closes source surfaces and rehydrates the exact source for
+    // the version that is about to load. Responses from the old version are already invalid.
+    invalidateViewerReads();
     setUnsavedDialogOpen(false);
     setConflict(null);
     setLiveVersion(null);
-  }, [requestedVersion]);
+  }, [requestedVersion, invalidateViewerReads]);
+
+  // A remounting viewer must not inherit a render URL minted for the previous mount.
+  useEffect(() => {
+    return () => {
+      clearRenderDocPrefetch();
+      loadGateRef.current.invalidate();
+      sourceGateRef.current.invalidate();
+    };
+  }, []);
+
+  /** Losing access ends every outstanding read and closes any source surface immediately. */
+  useEffect(() => {
+    if (!revoked) return;
+    invalidateViewerReads();
+  }, [revoked, invalidateViewerReads]);
 
   useEffect(() => {
     void load();
@@ -990,10 +1067,12 @@ export function ArtifactPage({ me }: ArtifactPageProps) {
     });
     source.addEventListener('access_revoked', () => {
       source.close();
+      invalidateViewerReads();
       setError({ status: 403, message: 'Your access to this artifact was revoked.' });
     });
     source.addEventListener('artifact_deleted', () => {
       source.close();
+      invalidateViewerReads();
       setError({ status: 404, message: 'This artifact was deleted.' });
     });
     return () => {
@@ -1003,7 +1082,7 @@ export function ArtifactPage({ me }: ArtifactPageProps) {
       agentProgressTimersRef.current.clear();
       setAgentProgress({});
     };
-  }, [slug, canSubscribeEvents, loadProposalCount, announce, refreshCommentsOnly]);
+  }, [slug, canSubscribeEvents, loadProposalCount, announce, refreshCommentsOnly, invalidateViewerReads]);
 
   const reloadToLatest = useCallback(async (): Promise<void> => {
     const targetSlug = slug;
@@ -1566,6 +1645,10 @@ export function ArtifactPage({ me }: ArtifactPageProps) {
 
   // Task boards persist card moves and edits immediately without modal Edit -> Save mode.
   const isEditable = isCollab || version.type === 'text/csv';
+  // The descriptor preserves exact-version file names without bundle bodies; a loaded source
+  // version already has them directly.
+  const versionFileNames =
+    version.files && Object.keys(version.files).length > 0 ? Object.keys(version.files) : viewerFiles;
   const collabUser = {
     name: me?.user?.email ?? 'viewer',
     color: presenceColor(me?.user?.email ?? 'viewer'),
@@ -1779,7 +1862,7 @@ export function ArtifactPage({ me }: ArtifactPageProps) {
                   className="flex cursor-pointer items-center gap-2.5 px-2.5 py-1.5 text-[var(--color-ink)] outline-none data-[highlighted]:bg-[var(--color-surface-hover)]"
                 >
                   <FileDown className="h-4 w-4 text-[var(--color-muted)]" aria-hidden="true" />
-                  <span>{version.files ? 'Download .zip' : 'Download raw'}</span>
+                  <span>{versionFileNames.length > 0 ? 'Download .zip' : 'Download raw'}</span>
                 </a>
               </DropdownMenu.Item>
               <DropdownMenu.Item
@@ -2571,7 +2654,7 @@ export function ArtifactPage({ me }: ArtifactPageProps) {
                   Use current selection
                 </button>
               </div>
-              {version.files && Object.keys(version.files).length > 0 ? (
+              {versionFileNames.length > 0 ? (
                 <div className="flex items-center gap-2 text-xs">
                   <label htmlFor="pending-target-file" className="font-mono text-[11px] text-[var(--color-muted)]">
                     File
@@ -2583,7 +2666,7 @@ export function ArtifactPage({ me }: ArtifactPageProps) {
                     onChange={(val) => setPendingTargetFile(val)}
                     options={[
                       { value: '', label: 'Whole artifact' },
-                      ...Object.keys(version.files).map((file) => ({ value: file, label: file })),
+                      ...versionFileNames.map((file) => ({ value: file, label: file })),
                     ]}
                     className="flex-1 font-mono"
                   />

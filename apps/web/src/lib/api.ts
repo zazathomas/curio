@@ -328,6 +328,8 @@ export interface RenderDoc {
 export interface ViewerDescriptor {
   artifact: ArtifactView;
   render_doc: RenderDoc | null;
+  /** Exact-version file names, even when `artifact.version.files` is omitted to avoid source transfer. */
+  file_manifest: string[];
 }
 
 export interface GroupSummary {
@@ -643,6 +645,14 @@ export function primeRenderDoc(slug: string, version: number, doc: RenderDoc): v
     promise: Promise.resolve(doc),
     expiresAt: Date.now() + RENDER_DOC_PREFETCH_TTL_MS,
   });
+}
+
+/**
+ * Drop prefetched signed documents. Called when leaving an artifact so a remounting viewer can
+ * never reuse a render URL minted for a previous mount.
+ */
+export function clearRenderDocPrefetch(): void {
+  prefetchedRenderDocs.clear();
 }
 
 /**

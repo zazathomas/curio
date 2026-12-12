@@ -133,6 +133,61 @@ test.describe('viewer critical path', () => {
     expect(requested.some((url) => url.includes('/viewer-descriptor?version=2'))).toBe(false);
   });
 
+  test('a bundle keeps its file identity for download and pending-edit targets without sending bodies', async ({ page, context }) => {
+    await signIn(context, 'viewer-bundle-manifest@example.com');
+    const artifact = await createArtifact(context.request, {
+      title: 'Bundle manifest',
+      type: 'text/html',
+      files: {
+        'index.html': '<!doctype html><html><body><h1>bundled</h1></body></html>',
+        'app.js': 'export const ok = true;',
+      },
+    });
+    await page.goto(`/a/${artifact.slug}`);
+    await expect(page.frameLocator('[data-testid="artifact-frame"]').locator('h1')).toHaveText('bundled');
+    await page.getByTestId('artifact-actions-menu').click();
+    await expect(page.getByRole('menuitem', { name: /Download \.zip/ })).toBeVisible();
+  });
+
+  test('an open raw pane rehydrates the exact source after a live version update', async ({ page, context }) => {
+    await signIn(context, 'viewer-raw-rehydrate@example.com');
+    const artifact = await createArtifact(context.request, {
+      title: 'Raw rehydrate',
+      type: 'text/markdown',
+      content: '# first body\n',
+    });
+    await page.goto(`/a/${artifact.slug}`);
+    await page.getByTestId('artifact-actions-menu').click();
+    await page.getByRole('menuitem', { name: /Raw source/ }).click();
+    const source = page.getByLabel('Artifact source');
+    await expect(source).toHaveValue('# first body\n');
+
+    await publish(context.request, artifact.slug, 1, '# second body\n');
+    // The pane stays open but follows the new exact version because the draft was untouched.
+    await expect.poll(() => source.inputValue(), { timeout: 10_000 }).toBe('# second body\n');
+    await expect(source).toBeVisible();
+  });
+
+  test('a dirty raw draft survives a descriptor reload instead of being blanked', async ({ page, context }) => {
+    await signIn(context, 'viewer-raw-dirty@example.com');
+    const artifact = await createArtifact(context.request, {
+      title: 'Raw dirty',
+      type: 'text/markdown',
+      content: '# first body\n',
+    });
+    await page.goto(`/a/${artifact.slug}`);
+    await page.getByTestId('artifact-actions-menu').click();
+    await page.getByRole('menuitem', { name: /Raw source/ }).click();
+    const source = page.getByLabel('Artifact source');
+    await source.fill('# local draft\n');
+
+    await publish(context.request, artifact.slug, 1, '# second body\n');
+    // The late descriptor must not overwrite the local draft; the live badge offers the update.
+    await expect(page.getByTestId('live-badge')).toBeVisible({ timeout: 10_000 });
+    await expect(source).toHaveValue('# local draft\n');
+    await expect(page.getByTestId('version-select-trigger')).toContainText('v1');
+  });
+
   test('a late descriptor from a superseded version cannot repaint the current frame', async ({ page, context }) => {
     await signIn(context, 'viewer-stale-descriptor@example.com');
     const artifact = await createArtifact(context.request, {
