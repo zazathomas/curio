@@ -1,0 +1,106 @@
+# curio-mcp
+
+The Curio connector and human CLI. It forwards a host's stdio MCP session to a Curio
+server over Streamable HTTP, and it signs in with OAuth 2.1 so the same saved profile can
+be reused by any host.
+
+```bash
+npx -y curio-mcp login --url https://curio.example.com
+npx -y curio-mcp doctor --url https://curio.example.com
+```
+
+## Connect a host
+
+The connector is a transparent message-level proxy, not an MCP client. It forwards the
+host's `initialize`, capabilities, request ids, replies, cancellations and unknown/future
+methods to `${CURIO_URL}/mcp`, and forwards Curio's responses, notifications and server
+requests (including `HL-2` elicitation) back to the host.
+
+```json
+{
+  "mcpServers": {
+    "curio": {
+      "command": "npx",
+      "args": ["-y", "curio-mcp"],
+      "env": { "CURIO_URL": "https://curio.example.com" }
+    }
+  }
+}
+```
+
+Streamable HTTP directly at `https://curio.example.com/mcp` is the alternative for hosts
+that do not spawn stdio servers. Both transports expose the same tools, `curio://`
+resources, subscriptions and recovery behavior; the parity suite is
+`packages/curio-mcp/test/transport-parity.test.ts` and the two-agent release workflow is
+`packages/curio-mcp/test/phase2-release.test.ts`.
+
+## Credentials and `doctor`
+
+- **Explicit token:** set `CURIO_TOKEN` (or pass `--token`) together with `CURIO_URL`. It
+  always wins over a saved profile and requires an explicit URL.
+- **Saved OAuth profile:** `curio-mcp login` writes rotating credentials to
+  `~/.config/curio/credentials.json` (`0600`). With no `CURIO_TOKEN`, the connector uses
+  the saved profile only when its normalized origin and path match `CURIO_URL`; a mismatch
+  fails with login guidance rather than sending a token to another server.
+- **Refresh:** access tokens last 15 minutes and refresh when at most 60 seconds remain.
+  Refreshes are serialized in-process and across processes by a `0600` lock file (30 s stale
+  takeover, 15 s wait), so a rotated refresh token is never replayed. A `401` triggers one
+  refresh-and-retry, and redirects outside the configured origin are refused.
+- **Login guidance:** a revoked or expired refresh token reports `Session expired … Run
+  curio-mcp login --url <url> again`.
+
+`curio-mcp doctor [--url <url>] [--json]` is read-only. It probes `GET /api/v1/me`, MCP
+`initialize` and `tools/list` with a 5 s deadline per probe, never creates or mutates an
+artifact, and redacts bearer tokens, API tokens, JWTs and token-like fields. The JSON
+report is `{ "ok": boolean, "checks": [{ "name", "level": "ok" | "warn" | "error",
+"detail" }] }`; warnings (such as a missing recommended scope) still exit `0`, while any
+`error` exits `1`.
+
+```bash
+npx -y curio-mcp doctor --json
+npx -y curio-mcp whoami
+npx -y curio-mcp logout
+```
+
+## Efficient reads and safe retries
+
+The connector does not invent idempotency keys and never replays a request whose
+connection failed after it was sent. When the host or script retries a mutation, use the
+server's optional 24-hour key contract:
+
+- REST: `Idempotency-Key` header; MCP: `idempotency_key` argument (1–255 characters, no
+  control characters, 24-hour TTL).
+- Supported: create, fork, comment creation, proposal create/reapply/merge/reject, share,
+  revoke, public-link toggle, export, and `curio_set_governance` only when `public` is the
+  sole setting. `curio_update`, `curio_patch`, restore, delete and storage writes keep
+  their optimistic-lock, confirmation or precondition behavior instead.
+- A replay returns the committed result without repeating side effects and re-checks
+  current access. Different input returns `409 idempotency_mismatch`; an unfinished
+  concurrent claim returns `409 idempotency_conflict`.
+
+For large bundles, ask `curio_get` for a manifest, one file, a line window, a bounded
+search or an `if_sha256` unchanged preflight instead of the whole bundle; continuation
+cursors are pinned to the version that produced them. `curio_diff summary:true` omits hunk
+text, and `curio_patch if_sha256` preflights the parent. Source, manifest and search
+results are fenced as untrusted data. Limits and measured costs are in
+`docs/performance-baselines.md` and `docs/agents.md`.
+
+## Human commands
+
+```bash
+npx -y curio-mcp login --url https://curio.example.com \
+  --scope "curio:read curio:write curio:export curio:comment"
+npx -y curio-mcp list --scope mine --json
+npx -y curio-mcp get quiet-harbor-4f2a --out design.md
+npx -y curio-mcp share quiet-harbor-4f2a --email teammate@example.com --role editor
+```
+
+The portable agent skill is [`SKILL.md`](SKILL.md). Connection guides for pi, Claude Code,
+Codex and opencode are in [`docs/agents.md`](../../docs/agents.md).
+
+## Development
+
+```bash
+pnpm test:sqlite packages/curio-mcp/test/{stdio,transport-parity,phase2-release,cli}.test.ts
+pnpm --filter curio-mcp build
+```

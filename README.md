@@ -54,7 +54,8 @@ The [Curio docs](https://curio.z3cyber.dev/a/noble-ridge-4b0185) are themselves 
 |---|---|
 | **[Concepts](docs/concepts.md)** | Artifacts, versions, grants, proposals, scopes, confirmations, and the sandbox model |
 | **[Use Cases](docs/use-cases.md)** | Examples for documents, dashboards, prototypes, project boards, diagrams, data reviews, and agent handoffs |
-| **[Agent & MCP Setup](docs/agents.md)** | `pi`, Claude Code, Codex, opencode, Tailscale Aperture, OAuth 2.1 & `local`/`magic_link` auth, `curio-mcp` CLI |
+| **[Agent & MCP Setup](docs/agents.md)** | `pi`, Claude Code, Codex, opencode, Tailscale Aperture, OAuth 2.1 & `local`/`magic_link` auth, `curio-mcp` CLI, bounded reads, 24-hour idempotency |
+| **[MCP Transport](docs/mcp-transport.md)** | Streamable HTTP and stdio parity, bidirectional messaging, session recovery, `curio-mcp doctor`, known limits |
 | **[ChatGPT & Claude Web](docs/web-connectors.md)** | Add Curio as a custom MCP connection and install the skill in either web app |
 | **[Always-On Agents](docs/always-on-agents.md)** | Run multiple named `pi`, Claude Code, Codex, opencode, or ACP agents against Curio comments with status reactions |
 | **[Multi-Agent Task Board Workflow](docs/multi-agent-workflow.md)** | Chain pm → programmer → qa agents on one board with per-card lanes and hop budgets |
@@ -127,6 +128,8 @@ Using a browser chat? See [Use Curio in ChatGPT and Claude on the web](docs/web-
 
 Authenticate via **OAuth 2.1** (`npx -y curio-mcp login --url https://curio.example.com`) or mint a scoped token in **Settings → API tokens** (default scopes: `curio:read`, `curio:write`, `curio:export`).
 
+The stdio connector reuses the OAuth profile saved by `curio-mcp login` when no explicit token is set, and `npx -y curio-mcp doctor` checks reachability, authentication, scopes and visible MCP tools without mutating anything. Explicit `CURIO_TOKEN` + `CURIO_URL` always takes precedence.
+
 ### pi (Streamable HTTP)
 
 ```bash
@@ -198,9 +201,10 @@ npx -y curio-mcp login --url https://curio.example.com --device   # headless / S
 npx -y curio-mcp list --scope shared --json
 npx -y curio-mcp get <slug> --out notes.md
 npx -y curio-mcp share <slug> --email teammate@example.com --role editor
+npx -y curio-mcp doctor --url https://curio.example.com --json
 ```
 
-Credentials are stored in `~/.config/curio/credentials.json` (`0600`). Access tokens expire after 15 minutes and rotate automatically; replaying a rotated refresh token revokes the entire token family. Pass `--artifact-scope <slug>` to restrict a session to specific artifacts.
+Credentials are stored in `~/.config/curio/credentials.json` (`0600`). Access tokens expire after 15 minutes and rotate automatically; concurrent refreshes are serialized across processes, and replaying a rotated refresh token revokes the entire token family. `doctor` reports redacted diagnostics as text or JSON and exits nonzero on an error (warnings still exit zero). Pass `--artifact-scope <slug>` to restrict a session to specific artifacts.
 
 ---
 
@@ -226,6 +230,7 @@ See [`docs/deployment.md`](docs/deployment.md) for full `.env`, `values-prod.yam
 - **Check before sharing**: on HTML and React artifacts, **Checks** runs the exact version on screen in desktop and mobile previews in your own browser — no install, no server-side browser — and records what happened while it started (script errors, blocked requests, failed resources, horizontal overflow). Findings are pinned to the version, stored as enums and positions only, and readable by your agent with `curio_get include_checks=true`; they never gate sharing. Controlled by `ARTIFACT_CHECKS_ENABLED` (default on).
 - **Stateful artifacts**: per-artifact KV storage with per-viewer consent, in-artifact AI through an OpenAI-compatible proxy, operator-allowlisted view-time connectors, scheduled dashboard refreshes with a **freshness bar** (last successful refresh, expected interval, failed or paused attempts, overdue state), scanned assets with optional S3 offload, and no-network exports (PDF, DOCX, PPTX, XLSX, PNG, ZIP).
 - **Correct exports, metering and agent reads**: bulk export walks the library in immutable ID order, rechecks download access before releasing the ZIP and refuses with `413 payload_too_large` above 200 artifacts instead of returning a partial archive; `ai.complete` meters total input plus output tokens, reserves them before the upstream call and settles each call exactly once (the label-free `curio_ai_usage_*_total` counters expose how often the settlement differed); reads can ask for a version's metadata without its content; MCP `resources/list` is paginated with a cursor; and missing and inaccessible artifacts are indistinguishable to an agent.
+- **Bounded reads and safe retries**: `curio_get` can return a file manifest, one bundle file, a line window, bounded search matches, a version-pinned continuation or an unchanged-payload preflight instead of the whole bundle; `curio_diff summary:true` reports per-file counts without hunk text, and `curio_patch if_sha256` preflights the parent. Source is fenced as untrusted data. Optional 24-hour idempotency (`Idempotency-Key` over REST, `idempotency_key` over MCP) deduplicates create, fork, comments, proposals, sharing and exports while re-checking current authorization on replay; different input is `409 idempotency_mismatch`.
 - **Identity & compliance**: `local`, `magic_link`, `oidc`, `hybrid`, and `plugin` auth, SCIM 2.0, retention sweeps, publish-time secret scanning, controlled embedding, and custom branding.
 
 Each of these is explained in [Curio Concepts](docs/concepts.md); the knobs that control them are listed in the [Configuration Reference](docs/configuration.md).
@@ -285,6 +290,8 @@ TEST_DATABASE_URL=postgres://curio:curio@localhost:5432/curio_test pnpm test
 pnpm build              # shared -> vendor -> web -> server -> export-worker -> curio-mcp
 pnpm test:e2e           # Playwright browser E2E & sandbox security suite
 ./scripts/helm-verify.sh
+# Phase 2 transport parity and two-agent release workflow (both transports)
+pnpm test:sqlite packages/curio-mcp/test/{transport-parity,phase2-release}.test.ts
 # Phase 1 performance baselines (docs/performance-baselines.md)
 pnpm exec tsx scripts/capture-phase1-baselines.ts --check
 pnpm exec playwright test e2e/perf-baselines.spec.ts
