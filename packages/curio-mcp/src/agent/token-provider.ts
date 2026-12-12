@@ -4,7 +4,8 @@
  *
  * Credentials are bound to one exact server profile. An explicit URL (`--url`/`CURIO_URL`) is
  * matched against the saved profile before any token is used, so a token minted by server A is
- * never sent to server B. Explicit `CURIO_TOKEN` always wins over saved OAuth credentials.
+ * never sent to server B. Explicit `CURIO_TOKEN` wins over saved OAuth credentials and must be
+ * paired with an explicit URL so it is never guessed against a saved profile.
  */
 
 import { credentialsPath, normalizeServerUrl, readCredentials, type StoredCredentials } from '../credentials.js';
@@ -124,16 +125,14 @@ export async function createTokenProvider(
   const explicitUrl = options.baseUrl?.trim() || process.env.CURIO_URL?.trim();
 
   if (staticToken) {
-    if (explicitUrl) return createStaticTokenProvider(staticToken, explicitUrl);
-    // An explicit token still needs a server. Reuse the saved profile's URL when it exists;
-    // otherwise the user must name it explicitly (never guess).
-    const stored = await readCredentials();
-    if (!stored) {
+    // A static token is never guessed against a saved profile: it must name its server so we
+    // cannot send it to an unrelated origin.
+    if (!explicitUrl) {
       throw new CliAuthError(
-        'CURIO_URL is required when using CURIO_TOKEN (set CURIO_URL, pass --url, or run `curio-mcp login --url <curio-url>`).',
+        'CURIO_URL is required when using CURIO_TOKEN (set CURIO_URL, pass --url, or set "url" in agents.json).',
       );
     }
-    return createStaticTokenProvider(staticToken, normalizeUrl(stored.base_url));
+    return createStaticTokenProvider(staticToken, explicitUrl);
   }
 
   const requestedUrl = explicitUrl ? normalizeUrl(explicitUrl) : null;

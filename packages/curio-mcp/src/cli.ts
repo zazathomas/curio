@@ -25,7 +25,7 @@ import { runAgentCommand } from './agent/cli.js';
 const HELP = `curio — artifacts from the terminal
 
 Usage:
-  curio-mcp                                # stdio MCP proxy (needs CURIO_URL + CURIO_TOKEN)
+  curio-mcp                                # stdio MCP proxy (CURIO_URL + CURIO_TOKEN, or run login first)
   curio-mcp login [--url <url>] [--device] [--scope "<scopes>"] [--artifact-scope <slug>]
   curio-mcp logout
   curio-mcp doctor [--url <url>] [--json]
@@ -35,8 +35,8 @@ Usage:
   curio-mcp agent init|add|remove|list|prune|service|start|doctor [options]
 
 Environment:
-  CURIO_URL       server base URL used by login/list/get/share/doctor when --url is absent
-  CURIO_TOKEN     explicit API token (wins over saved OAuth credentials in proxy mode)
+  CURIO_URL       server base URL used by login/list/get/share/doctor (required with CURIO_TOKEN)
+  CURIO_TOKEN     explicit API token (requires CURIO_URL; wins over saved OAuth credentials)
   CURIO_CONFIG_DIR override for ~/.config/curio
 `;
 

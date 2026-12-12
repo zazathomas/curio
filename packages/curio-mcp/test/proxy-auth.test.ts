@@ -81,14 +81,19 @@ describe('token provider profile matching', () => {
     expect(await provider.getToken()).toBe('curio_env_token_value');
   });
 
-  it('uses the saved profile URL when an explicit token has no URL', async () => {
+  it('requires an explicit URL for static credentials and never contacts a saved profile', async () => {
     await writeCredentials(credentials());
     process.env.CURIO_TOKEN = 'curio_env_token_value';
+    const requested: string[] = [];
+    const fetchFn: typeof fetch = async (input) => {
+      requested.push(String(input));
+      return json({});
+    };
 
-    const provider = await createTokenProvider();
-    expect(provider.mode).toBe('static');
-    expect(await provider.getBaseUrl()).toBe(SERVER);
-    expect(await provider.getToken()).toBe('curio_env_token_value');
+    await expect(createTokenProvider({ fetchFn })).rejects.toThrow(
+      /CURIO_URL is required when using CURIO_TOKEN/,
+    );
+    expect(requested).toEqual([]);
   });
 
   it('uses the saved OAuth profile when no explicit server or token is configured', async () => {
