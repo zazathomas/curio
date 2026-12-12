@@ -42,8 +42,20 @@ export interface PendingRequest {
 /**
  * Called by services before a gated action. Returns a pending decision when confirmation is
  * required (action not executed), or null when policy permits immediate execution.
+ *
+ * `preflight`/`stage`/`resume` let an idempotent caller split that call around its write
+ * transaction: `preflight` answers whether a human is needed (and enforces HL-4) without
+ * writing anything, `stage` records the pending row inside the caller's transaction, and
+ * `resume` notifies/prompts only after that transaction committed. The split keeps write
+ * transactions away from SMTP, plugin notifications and inline elicitation (which waits on
+ * a human), while a retry can still find one pending action per request.
  */
-export type PendingGate = (request: PendingRequest) => Promise<PendingDecision | null>;
+export interface PendingGate {
+  (request: PendingRequest): Promise<PendingDecision | null>;
+  preflight?: (request: PendingRequest) => Promise<boolean>;
+  stage?: (request: PendingRequest, tx: Repo) => Promise<PendingDecision | null>;
+  resume?: (request: PendingRequest, pending: PendingDecision) => Promise<PendingDecision | null>;
+}
 
 export interface ConfirmationServiceDeps {
   repo: Repo;
@@ -132,68 +144,198 @@ export class ConfirmationService {
    * Public links always confirm; delete confirms when other grantees exist; privileged
    * capabilities on a shared artifact confirm (HL-2, RT-5).
    */
-  gate: PendingGate = async (request) => {
-    if (request.actor.via !== 'agent') return null;
-    if (!(await this.confirmationRequired(request))) return null;
+  gate: PendingGate = Object.assign(
+    async (request: PendingRequest): Promise<PendingDecision | null> => {
+      if (request.actor.via !== 'agent') return null;
+      if (!(await this.confirmationRequired(request))) return null;
 
-    // AI-9: ask inline first when the MCP client supports elicitation. The queued action is
-    // still recorded (and audited), then resolved with the inline decision.
-    const elicitor = this.elicitorStorage.getStore();
+      // AI-9: ask inline first when the MCP client supports elicitation. The queued action is
+      // still recorded, then resolved with the inline decision.
+      const elicitor = this.elicitorStorage.getStore();
+      const hostMayElicit = this.hostMayElicit(request);
+      if (elicitor && !hostMayElicit) {
+        // O-17: this host is not trusted to answer inline; queue for the web/email path instead.
+        this.deps.logger.info('confirmation_elicitation_skipped', {
+          client: request.actor.clientName,
+          kind: request.kind,
+        });
+      }
+      if (elicitor && hostMayElicit) {
+        const pending = await this.create(request, { notify: false });
+        return this.promptInline(request, pending);
+      }
+      return this.create(request);
+    },
+    {
+      /**
+       * HL-4 preflight for idempotent callers: it enforces the per-token/per-artifact limits
+       * (and audits a trip) before any write transaction opens, and reports whether a human
+       * confirmation is actually required. A retry that already found its record never calls
+       * this, so retries do not consume the rate limit again.
+       */
+      preflight: async (request: PendingRequest): Promise<boolean> => {
+        if (request.actor.via !== 'agent') return false;
+        if (!(await this.confirmationRequired(request))) return false;
+        await this.enforceRateLimits(request.actor, request.artifact);
+        return true;
+      },
+      /**
+       * Record the pending action inside the caller's write transaction, without notifying or
+       * prompting, so a concurrent retry can never queue a second action for the same key.
+       * Returns null when current policy no longer requires confirmation.
+       */
+      stage: async (request: PendingRequest, tx: Repo): Promise<PendingDecision | null> => {
+        if (request.actor.via !== 'agent') return null;
+        if (!(await this.confirmationRequired(request))) return null;
+        return this.create(request, { notify: false, audit: false, tx });
+      },
+      /**
+       * Finish a staged action after the caller committed: ask inline when the host supports
+       * it, otherwise send the email/plugin notice. Returns null on an inline approval (the
+       * caller executes now), the pending decision on a web/email fallback, and throws when
+       * the human declined inline.
+       */
+      resume: async (request: PendingRequest, pending: PendingDecision): Promise<PendingDecision | null> => {
+        // The staged row skipped its audit (it may not write inside the caller's transaction),
+        // so record `confirmation.requested` before asking anyone.
+        await this.auditRequested(request, pending);
+        const outcome = await this.promptInline(request, pending);
+        if (outcome === null) return null;
+        await this.notifyPending(request, pending);
+        return pending;
+      },
+    },
+  );
+
+  /** Whether this MCP host may answer HL-2 inline (allowlist, if configured). */
+  private hostMayElicit(request: PendingRequest): boolean {
     const hostName = request.actor.clientName?.trim().toLowerCase() ?? '';
     const allowlist = this.deps.elicitationClientAllowlist ?? null;
-    const hostMayElicit = allowlist === null || (hostName.length > 0 && allowlist.includes(hostName));
-    if (elicitor && !hostMayElicit) {
-      // O-17: this host is not trusted to answer inline; queue for the web/email path instead.
-      this.deps.logger.info('confirmation_elicitation_skipped', { client: request.actor.clientName, kind: request.kind });
-    }
-    if (elicitor && hostMayElicit) {
-      const pending = await this.create(request, { notify: false });
-      const askedAt = Date.now();
-      const outcome = await this.elicit(elicitor, request, pending);
-      // Who answered and how fast: an auto-accepting host shows up as a sub-second approval
-      // from the same client name, which operators can alert on or allowlist away.
-      const approvalPath = {
-        channel: 'mcp_elicitation',
-        client: request.actor.clientName,
-        client_session_id: request.actor.clientSessionId,
-        response_ms: Date.now() - askedAt,
-      };
-      if (outcome === 'approved') {
-        await this.deps.repo.resolvePendingAction(pending.id, 'approved', request.actor.userId as string, Date.now());
-        await recordAudit(this.deps.repo, {
-          ts: Date.now(),
-          actorType: 'agent',
-          actorId: request.actor.userId,
-          action: 'confirmation.elicited_approved',
-          artifactId: request.artifact.id,
-          details: { kind: request.kind, code: pending.code, summary: request.summary, ...approvalPath },
-        });
-        // Returning null means "policy permits immediate execution" — the caller runs the
-        // action once; the executor must not also run for an inline approval.
-        return null;
+    return allowlist === null || (hostName.length > 0 && allowlist.includes(hostName));
+  }
+
+  /**
+   * Ask the connected MCP host (when it supports elicitation); null means "the human approved
+   * inline, execute once", a decision means "fall back to the web/email path", and a denial
+   * throws after the pending row is resolved as denied.
+   */
+  private async promptInline(request: PendingRequest, pending: PendingDecision): Promise<PendingDecision | null> {
+    const elicitor = this.elicitorStorage.getStore();
+    if (!elicitor || !this.hostMayElicit(request)) return pending;
+    const askedAt = Date.now();
+    const outcome = await this.elicit(elicitor, request, pending);
+    // Who answered and how fast: an auto-accepting host shows up as a sub-second approval
+    // from the same client name, which operators can alert on or allowlist away.
+    const approvalPath = {
+      channel: 'mcp_elicitation',
+      client: request.actor.clientName,
+      client_session_id: request.actor.clientSessionId,
+      response_ms: Date.now() - askedAt,
+    };
+    if (outcome === 'approved') {
+      // The inline answer is only authoritative if it wins the same conditional update as the
+      // web approve/deny routes and the expiry sweep. If a human already denied, approved or
+      // the row expired, nothing may execute on the strength of this answer.
+      if (!(await this.claimDecision(request, pending, 'approved'))) {
+        throw await this.lostDecisionError(request, pending);
       }
-      if (outcome === 'denied') {
-        await this.deps.repo.resolvePendingAction(pending.id, 'denied', request.actor.userId as string, Date.now());
-        await recordAudit(this.deps.repo, {
-          ts: Date.now(),
-          actorType: 'agent',
-          actorId: request.actor.userId,
-          action: 'confirmation.elicited_denied',
-          artifactId: request.artifact.id,
-          details: { kind: request.kind, code: pending.code, summary: request.summary, ...approvalPath },
-        });
-        throw new ServiceError(
-          403,
-          'confirmation_denied',
-          `The user declined: ${request.summary}. Nothing was changed.`,
-          { confirmation_id: pending.id, kind: request.kind },
-        );
-      }
-      // Elicitation failed, timed out, or was cancelled as unsupported → email/web fallback.
-      return pending;
+      await recordAudit(this.deps.repo, {
+        ts: Date.now(),
+        actorType: 'agent',
+        actorId: request.actor.userId,
+        action: 'confirmation.elicited_approved',
+        artifactId: request.artifact.id,
+        details: { kind: request.kind, code: pending.code, summary: request.summary, ...approvalPath },
+      });
+      // Returning null means "policy permits immediate execution" — the caller runs the
+      // action once; the executor must not also run for an inline approval.
+      return null;
     }
-    return this.create(request);
-  };
+    if (outcome === 'denied') {
+      if (!(await this.claimDecision(request, pending, 'denied'))) {
+        throw await this.lostDecisionError(request, pending);
+      }
+      await recordAudit(this.deps.repo, {
+        ts: Date.now(),
+        actorType: 'agent',
+        actorId: request.actor.userId,
+        action: 'confirmation.elicited_denied',
+        artifactId: request.artifact.id,
+        details: { kind: request.kind, code: pending.code, summary: request.summary, ...approvalPath },
+      });
+      throw new ServiceError(
+        403,
+        'confirmation_denied',
+        `The user declined: ${request.summary}. Nothing was changed.`,
+        { confirmation_id: pending.id, kind: request.kind },
+      );
+    }
+    // Elicitation failed, timed out, or was cancelled as unsupported → email/web fallback.
+    return pending;
+  }
+
+  /**
+   * Win the single conditional resolution for a pending action, or observe that another
+   * decider (web approve/deny, the expiry sweep, or a racing inline answer) got there first.
+   * The winner is the only caller allowed to execute or to write the decision audit row.
+   */
+  private async claimDecision(
+    request: PendingRequest,
+    pending: PendingDecision,
+    decision: 'approved' | 'denied',
+  ): Promise<boolean> {
+    const claimed = await this.deps.repo.resolvePendingAction(
+      pending.id,
+      decision,
+      request.actor.userId as string,
+      Date.now(),
+    );
+    if (claimed) return true;
+    // Operational visibility without the confirmation code or any artifact payload.
+    this.deps.logger.warn('confirmation_decision_lost', {
+      kind: request.kind,
+      confirmation_id: pending.id,
+    });
+    return false;
+  }
+
+  /**
+   * Fail closed after losing the resolution race: report the decision that actually won so a
+   * stale inline answer can never approve, deny or re-execute a queued action.
+   */
+  private async lostDecisionError(request: PendingRequest, pending: PendingDecision): Promise<ServiceError> {
+    const current = await this.deps.repo.findPendingActionById(pending.id);
+    if (!current) {
+      return new ServiceError(
+        409,
+        'confirmation_conflict',
+        'This confirmation no longer exists. Nothing was executed.',
+        { confirmation_id: pending.id, kind: request.kind },
+      );
+    }
+    if (current.resolution === 'denied') {
+      return new ServiceError(
+        403,
+        'confirmation_denied',
+        `The user declined: ${request.summary}. Nothing was changed.`,
+        { confirmation_id: pending.id, kind: request.kind },
+      );
+    }
+    if (current.resolution === 'expired' || current.expiresAt <= Date.now()) {
+      return new ServiceError(
+        400,
+        'confirmation_expired',
+        'This confirmation expired. Ask the agent to request it again.',
+        { confirmation_id: pending.id, kind: request.kind },
+      );
+    }
+    return new ServiceError(
+      409,
+      'confirmation_conflict',
+      'This confirmation was already approved by another request. Nothing was executed here.',
+      { confirmation_id: pending.id, kind: request.kind },
+    );
+  }
 
   /** Whether policy requires human confirmation for this request (HL-2, HL-3). */
   private async confirmationRequired(request: PendingRequest): Promise<boolean> {
@@ -271,10 +413,16 @@ Approve this action? Code: ${pending.code}`,
     }
   }
 
-  private async create(request: PendingRequest, options: { notify?: boolean } = {}): Promise<PendingDecision> {
+  private async create(
+    request: PendingRequest,
+    options: { notify?: boolean; audit?: boolean; tx?: Repo } = {},
+  ): Promise<PendingDecision> {
     const actor = request.actor;
     if (!actor.userId) throw accessDenied();
-    await this.enforceRateLimits(actor, request.artifact);
+    // A staged action is rate-limited by `preflight` before the caller's transaction opens;
+    // enforcing here again would audit inside that transaction (nested transactions are not
+    // supported) and charge a retry twice.
+    if (!options.tx) await this.enforceRateLimits(actor, request.artifact);
 
     const now = Date.now();
     const action: PendingAction = {
@@ -290,61 +438,70 @@ Approve this action? Code: ${pending.code}`,
       resolvedBy: null,
       resolution: null,
     };
-    await this.deps.repo.insertPendingAction(action);
+    await (options.tx ?? this.deps.repo).insertPendingAction(action);
 
-    const confirmationUrl = `${this.deps.baseUrl}/confirm/${action.id}`;
+    const decision: PendingDecision = {
+      id: action.id,
+      confirmation_url: `${this.deps.baseUrl}/confirm/${action.id}`,
+      code: action.code,
+      expires_at: action.expiresAt,
+    };
+    if (options.audit !== false) await this.auditRequested(request, decision);
+    if (options.notify !== false) await this.notifyPending(request, decision);
+    return decision;
+  }
+
+  /** Append the HL-2 `confirmation.requested` audit row (never inside a write transaction). */
+  private async auditRequested(request: PendingRequest, pending: PendingDecision): Promise<void> {
     await recordAudit(this.deps.repo, {
-      ts: now,
+      ts: Date.now(),
       actorType: 'agent',
-      actorId: actor.userId,
+      actorId: request.actor.userId,
       action: 'confirmation.requested',
       artifactId: request.artifact.id,
-      ip: actor.ip,
+      ip: request.actor.ip,
       details: {
         kind: request.kind,
-        code: action.code,
+        code: pending.code,
         summary: request.summary,
-        token: actor.tokenName,
+        token: request.actor.tokenName,
       },
     });
+  }
 
-    if ((options.notify ?? true) && actor.user && this.deps.email.enabled) {
+  /** Email/plugin notice for a queued action; both channels redact artifacts and tokens. */
+  private async notifyPending(request: PendingRequest, pending: PendingDecision): Promise<void> {
+    const actor = request.actor;
+    if (!actor.user) return;
+    if (this.deps.email.enabled) {
       try {
         await this.deps.email.send(
           this.deps.email.pendingConfirmation({
             to: actor.user.email,
-            confirmationUrl,
-            code: action.code,
+            confirmationUrl: pending.confirmation_url,
+            code: pending.code,
             summary: request.summary,
-            expiresAt: action.expiresAt,
+            expiresAt: pending.expires_at,
           }),
         );
       } catch (error) {
         this.deps.logger.warn('confirmation_email_failed', { message: (error as Error).message });
       }
+      return;
     }
-
-    if ((options.notify ?? true) && actor.user && !this.deps.email.enabled && this.deps.identityPlugin?.notify) {
-      try {
-        await this.deps.identityPlugin.notify({
-          kind: 'confirmation',
-          toEmail: actor.user.email,
-          subject: 'Approve a Curio agent action',
-          summary: request.summary,
-          url: confirmationUrl,
-          code: action.code,
-        });
-      } catch (error) {
-        this.deps.logger.warn('confirmation_plugin_notify_failed', { message: (error as Error).message });
-      }
+    if (!this.deps.identityPlugin?.notify) return;
+    try {
+      await this.deps.identityPlugin.notify({
+        kind: 'confirmation',
+        toEmail: actor.user.email,
+        subject: 'Approve a Curio agent action',
+        summary: request.summary,
+        url: pending.confirmation_url,
+        code: pending.code,
+      });
+    } catch (error) {
+      this.deps.logger.warn('confirmation_plugin_notify_failed', { message: (error as Error).message });
     }
-
-    return {
-      id: action.id,
-      confirmation_url: confirmationUrl,
-      code: action.code,
-      expires_at: action.expiresAt,
-    };
   }
 
   /**
