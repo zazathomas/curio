@@ -2231,6 +2231,20 @@ export function mcpRoutes(deps: McpDeps): Hono<AppEnv> {
 
     const requestedSession = c.req.header(MCP_SESSION_HEADER) ?? undefined;
     const existing = requestedSession ? sessions.get(requestedSession) : undefined;
+    if (requestedSession !== undefined && existing === undefined) {
+      // A session id that this replica does not know is gone (idle sweep, restart, revoked
+      // token). The Streamable HTTP spec tells clients a 404 means "re-initialize"; a fresh
+      // transport here would instead answer 400 "Server not initialized", which clients
+      // treat as a hard, unrecoverable protocol error.
+      return c.json(
+        {
+          jsonrpc: '2.0',
+          id: null,
+          error: { code: -32001, message: 'Session not found. Re-initialize to start a new session.' },
+        },
+        404,
+      );
+    }
     if (existing) {
       if (!sameMcpCredential(existing.actor, actor)) {
         // 404 (not 403): the Streamable HTTP spec tells clients a 404 on a known session id
