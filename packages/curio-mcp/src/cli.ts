@@ -258,11 +258,6 @@ async function runProxyMode(): Promise<void> {
     authorizedFetch: (path, init) => authorizedFetch(provider, path, init),
     authMode: provider.mode,
     clientName: process.env.CURIO_CLIENT_NAME,
-    // Opt-in diagnostics for operators and reconnect tests; MCP session ids are not secrets
-    // but noise is avoided unless asked for.
-    ...(process.env.CURIO_MCP_LOG_SESSION === '1'
-      ? { onSession: (sessionId: string) => process.stderr.write(`[curio-mcp] session ${sessionId}\n`) }
-      : {}),
   });
   await proxy.done;
 }
