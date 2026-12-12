@@ -10,6 +10,7 @@ import type { Repo } from '../db/repo.js';
 import type { EmailService } from './email.js';
 import type { Logger } from '../logger.js';
 import { recordAudit } from './audit.js';
+import type { Broker } from './broker.js';
 import { hashToken, randomHex, randomToken, uuid } from './crypto.js';
 import { ServiceError, accessDenied, invalidRequest, notFound } from './errors.js';
 
@@ -37,6 +38,8 @@ export interface TokenServiceDeps {
   repo: Repo;
   email: EmailService;
   logger: Logger;
+  /** Ends the live streams and MCP sessions a revoked token holds open, on every replica. */
+  broker: Broker;
 }
 
 /** Parse `curio_<prefix>_<secret>` into its parts (null when malformed). */
@@ -148,6 +151,9 @@ export class TokenService {
     if (!actor.user) throw accessDenied();
     const revoked = await this.deps.repo.revokeToken(actor.user.id, id, Date.now());
     if (!revoked) throw notFound('Token not found.');
+    // Dead from here on: end the streams and MCP sessions this credential holds open, on
+    // this replica and across the bus, rather than on each stream's next request.
+    this.deps.broker.tokenRevoked(actor.user.id, id);
     await recordAudit(this.deps.repo, {
       ts: Date.now(),
       actorType: actor.via === 'agent' ? 'agent' : 'human',

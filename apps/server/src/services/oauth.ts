@@ -18,6 +18,7 @@ import type { Repo } from '../db/repo.js';
 import type { Logger } from '../logger.js';
 import { recordAudit } from './audit.js';
 import { hashToken, randomHex, randomToken, uuid } from './crypto.js';
+import type { Broker } from './broker.js';
 import type { EmailService } from './email.js';
 
 export const OAUTH_SCOPES: readonly Scope[] = [
@@ -58,6 +59,8 @@ export interface OAuthServiceDeps {
   logger: Logger;
   /** AUTH-3: new-session security alert for CLI/OAuth logins. */
   email?: EmailService | undefined;
+  /** Ends the live streams and MCP sessions held by an access token of a revoked family. */
+  broker: Broker;
   now?: () => number;
 }
 
@@ -379,11 +382,16 @@ export class OAuthService {
       if (!token || token.clientId !== client.id) {
         return { status: 'invalid' as const };
       }
-      if (token.replacedById !== null || token.revokedAt !== null) {
+      /** Revoke the family and its access tokens; names the access tokens for the broker. */
+      const revokeFamily = async () => {
+        const accessTokens = await tx.query.all<{ id: string }>(
+          sql`SELECT id FROM api_tokens WHERE user_id = ${token.userId} AND oauth_client_id = ${token.clientId} AND revoked_at IS NULL`,
+        );
         const revoked = await tx.revokeRefreshFamily(token.familyId, now);
         const accessRevoked = await tx.revokeOAuthAccessTokens(token.userId, token.clientId, now);
-        return { status: 'reused' as const, token, revoked, accessRevoked, now };
-      }
+        return { status: 'reused' as const, token, revoked, accessRevoked, accessTokenIds: accessTokens.map((row) => row.id), now };
+      };
+      if (token.replacedById !== null || token.revokedAt !== null) return revokeFamily();
       if (token.expiresAt <= now) {
         return { status: 'expired' as const };
       }
@@ -397,11 +405,7 @@ export class OAuthService {
         sql`UPDATE oauth_refresh_tokens SET replaced_by_id = ${newRefreshId}, revoked_at = ${now}
             WHERE id = ${token.id} AND replaced_by_id IS NULL AND revoked_at IS NULL`,
       );
-      if (changes !== 1) {
-        const revoked = await tx.revokeRefreshFamily(token.familyId, now);
-        const accessRevoked = await tx.revokeOAuthAccessTokens(token.userId, token.clientId, now);
-        return { status: 'reused' as const, token, revoked, accessRevoked, now };
-      }
+      if (changes !== 1) return revokeFamily();
       const scopes = normalizeScopes(token.scopes);
       const issued = await this.issueTokens(user, client, scopes, token.artifactScope, token.familyId, {}, {
         repo: tx,
@@ -448,6 +452,11 @@ export class OAuthService {
           family: outcome.token.familyId,
           client: outcome.token.clientId,
         });
+      }
+      // Every access token of the family is dead: end the MCP sessions and streams they hold
+      // open, here and on every replica. Other credentials of the same user keep theirs.
+      for (const tokenId of outcome.accessTokenIds) {
+        this.deps.broker.tokenRevoked(outcome.token.userId, tokenId);
       }
       throw new OAuthError(
         'invalid_grant',

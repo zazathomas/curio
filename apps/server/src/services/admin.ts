@@ -168,6 +168,8 @@ export class AdminService {
     // AUTH-3: close the live SSE / collab / inbox streams those sessions were holding open.
     this.deps.broker.sessionRevoked(userId, null);
     const tokens = await this.deps.repo.revokeAllTokens(userId, now);
+    // ...and the streams and MCP sessions those tokens held open (every replica).
+    this.deps.broker.tokenRevoked(userId, null);
     const invites = await this.deps.repo.expireGrantsForEmails([user.email], now);
     const memberships = this.deps.groups
       ? await this.deps.groups.removeAllMemberships(actor, userId)
@@ -260,6 +262,7 @@ export class AdminService {
     const sessionsRevoked = await this.deps.repo.revokeAllSessions(user.id, now);
     this.deps.broker.sessionRevoked(user.id, null);
     const tokensRevoked = await this.deps.repo.revokeAllTokens(user.id, now);
+    this.deps.broker.tokenRevoked(user.id, null);
     const invitesExpired = await this.deps.repo.expireGrantsForEmails([user.email], now);
     const memberships = this.deps.groups
       ? await this.deps.groups.removeAllMemberships(actor, user.id)

@@ -389,9 +389,12 @@ export async function handleAgentInboxEvents(
         notify();
       },
       {
-        // AUTH-3: a browser-session inbox stream ends when that session is revoked.
+        // AUTH-3: a browser-session inbox stream ends when that session is revoked; a
+        // token-backed one ends when that token is revoked (neither touches the other).
         sessionId: actor.sessionId ?? null,
         onSessionRevoked: closeStream,
+        tokenId: actor.tokenId ?? null,
+        onTokenRevoked: closeStream,
         maxPerUser: perUserLimit,
       },
     );
@@ -1961,11 +1964,13 @@ export function apiRoutes(deps: ApiDeps): Hono<AppEnv> {
     const now = Date.now();
     const prefixName = body.prefix_name;
     let revokedCount = 0;
+    // Set when only particular tokens were revoked; null when every token of the user was.
+    let revokedIds: string[] | null = null;
 
     if (body.scope === 'all' && !prefixName) {
       revokedCount = await deps.repo.revokeAllTokens(actor.userId, now);
     } else {
-      revokedCount = await deps.repo.transaction(async (tx) => {
+      const outcome = await deps.repo.transaction(async (tx) => {
         const activeRows = await tx.query.all<{ id: string; kind: string; name: string }>(
           sql`SELECT id, kind, name FROM api_tokens WHERE user_id = ${actor.userId} AND revoked_at IS NULL`,
         );
@@ -1992,9 +1997,17 @@ export function apiRoutes(deps: ApiDeps): Hono<AppEnv> {
           );
           total += changes;
         }
-        return total;
+        return { total, ids: matchingIds };
       });
+      revokedCount = outcome.total;
+      revokedIds = outcome.ids;
     }
+
+    // End the streams those credentials hold open, here and on every replica. Only the
+    // revoked tokens lose theirs: tokens outside the chosen scope or name prefix, and
+    // browser sessions, keep their streams.
+    if (revokedIds === null) deps.broker.tokenRevoked(actor.userId, null);
+    else for (const id of revokedIds) deps.broker.tokenRevoked(actor.userId, id);
 
     await recordAudit(deps.repo, {
       ts: now,

@@ -51,7 +51,7 @@ import type { SharingService } from '../services/sharing.js';
 import type { CommentService } from '../services/comments.js';
 import type { ConfirmationService } from '../services/confirmations.js';
 import type { PolicyService } from '../services/policy.js';
-import type { Broker } from '../services/broker.js';
+import type { Broker, SubscriptionHandle } from '../services/broker.js';
 import type { StorageService } from '../services/storage.js';
 import type { PendingEditService } from '../services/pendingEdits.js';
 import type { ExportService } from '../services/export.js';
@@ -961,8 +961,8 @@ function buildServer(deps: McpDeps, actor: Actor): BuiltServer {
     { name: 'curio', version: '1.0.0' },
     { capabilities: { tools: {}, resources: { subscribe: true } }, instructions: MCP_INSTRUCTIONS },
   );
-  /** uri → unsubscribe from the broker (CO-4 / AI-5 resource subscriptions). */
-  const subscriptions = new Map<string, () => void>();
+  /** uri → live broker subscription (CO-4 / AI-5 resource subscriptions). */
+  const subscriptions = new Map<string, SubscriptionHandle>();
 
   server.setRequestHandler(SubscribeRequestSchema, async (request) => {
     if (!hasScope(actor.scopes, TOOL_SCOPES.curio_get)) {
@@ -976,30 +976,42 @@ function buildServer(deps: McpDeps, actor: Actor): BuiltServer {
         `This token is scoped to ${actor.artifactScope.join(', ')} and cannot subscribe to "curio://${slug}".`,
       );
     }
-    const artifact = await deps.repo.findArtifactBySlug(slug);
-    if (!artifact) throw new Error(`Artifact "${slug}" was not found.`);
+    // Access is resolved once, and that single answer decides both whether the slug exists
+    // and whether this credential may read it: a missing slug and a forbidden one fail
+    // with the same error (AC-8 non-enumeration), exactly like tools/call and resources/read.
     const policy = await deps.policy.get();
     const access = await resolveAccess(deps.repo, { ...actor, clientName: clientName() }, slug, { policy });
     assertCan(access, 'read', policy);
     if (!subscriptions.has(uri)) {
       const subscription = deps.broker.subscribe({
-        artifactId: artifact.id,
+        artifactId: access.artifact.id,
         userId: actor.userId,
+        // Revoking this token ends the subscription (and the MCP session) with every other
+        // stream the credential holds open.
+        tokenId: actor.tokenId,
         publicLink: false,
         deliver: (event) => {
-          if (event.type !== 'resource_updated') return;
-          void server.sendResourceUpdated({ uri }).catch(() => undefined);
+          if (event.type === 'resource_updated') {
+            void server.sendResourceUpdated({ uri }).catch(() => undefined);
+            return;
+          }
+          // `access_revoked` and `artifact_deleted` are the last events a subscriber gets:
+          // the broker drops it right after a grant is revoked, the artifact is deleted, or
+          // the token is revoked. Forget it here as well, so a later subscribe (after a
+          // re-grant, say) registers a fresh subscription instead of no-op'ing against a
+          // dead entry and silently delivering nothing.
+          if (event.type === 'access_revoked' || event.type === 'artifact_deleted') subscriptions.delete(uri);
         },
       });
-      subscriptions.set(uri, subscription.unsubscribe);
+      subscriptions.set(uri, subscription);
     }
     return {};
   });
 
   server.setRequestHandler(UnsubscribeRequestSchema, async (request) => {
-    const unsubscribe = subscriptions.get(request.params.uri);
-    if (unsubscribe) {
-      unsubscribe();
+    const subscription = subscriptions.get(request.params.uri);
+    if (subscription) {
+      subscription.unsubscribe();
       subscriptions.delete(request.params.uri);
     }
     return {};
@@ -1851,7 +1863,7 @@ function buildServer(deps: McpDeps, actor: Actor): BuiltServer {
   }));
 
   const dispose = (): void => {
-    for (const unsubscribe of subscriptions.values()) unsubscribe();
+    for (const subscription of subscriptions.values()) subscription.unsubscribe();
     subscriptions.clear();
   };
 
@@ -1914,14 +1926,30 @@ export function mcpRoutes(deps: McpDeps): Hono<AppEnv> {
   const app = new Hono<AppEnv>();
   const sessions = new Map<string, SessionEntry>();
 
+  /** End a session: drop its resource subscriptions, close its streams, forget it. Idempotent. */
+  const closeSession = (sessionId: string, entry: SessionEntry | undefined = sessions.get(sessionId)): void => {
+    if (!entry) return;
+    entry.dispose();
+    void entry.transport.close().catch(() => undefined);
+    sessions.delete(sessionId);
+  };
+
+  // A revoked token can no longer authenticate to /mcp, so nothing can use its sessions
+  // again. End them as soon as the revocation is heard (from this replica or over the bus)
+  // instead of leaving them, and their subscriptions, open until the idle sweep.
+  deps.broker.onTokenRevoked((userId, tokenId) => {
+    for (const [sessionId, entry] of sessions) {
+      const { userId: owner, tokenId: credential } = entry.actor;
+      if (owner === userId && credential !== null && (tokenId === null || credential === tokenId)) {
+        closeSession(sessionId, entry);
+      }
+    }
+  });
+
   const sweep = (): void => {
     const cutoff = Date.now() - SESSION_TTL_MS;
     for (const [id, entry] of sessions) {
-      if (entry.lastSeen < cutoff) {
-        entry.dispose();
-        void entry.transport.close().catch(() => undefined);
-        sessions.delete(id);
-      }
+      if (entry.lastSeen < cutoff) closeSession(id, entry);
     }
   };
 
@@ -1998,9 +2026,7 @@ export function mcpRoutes(deps: McpDeps): Hono<AppEnv> {
         }
       },
       onsessionclosed: (sessionId) => {
-        const entry = sessions.get(sessionId);
-        entry?.dispose();
-        sessions.delete(sessionId);
+        closeSession(sessionId);
       },
     });
     const built = buildServer(deps, effective);
