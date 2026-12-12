@@ -188,6 +188,74 @@ test.describe('viewer critical path', () => {
     await expect(page.getByTestId('version-select-trigger')).toContainText('v1');
   });
 
+  test('an open HTML raw pane fetches the new exact source before a live publish replaces state', async ({ page, context }) => {
+    await signIn(context, 'viewer-html-raw-live@example.com');
+    const artifact = await createArtifact(context.request, {
+      title: 'HTML raw live',
+      type: 'text/html',
+      content: HTML_ONE,
+    });
+    await page.goto(`/a/${artifact.slug}`);
+    await page.getByTestId('artifact-actions-menu').click();
+    await page.getByRole('menuitem', { name: /Raw source/ }).click();
+    const source = page.getByLabel('Artifact source');
+    await expect(source).toHaveValue(HTML_ONE);
+
+    await publish(context.request, artifact.slug, 1, HTML_TWO);
+    // The pane stays open with real v2 source, never the metadata's empty body.
+    await expect.poll(() => source.inputValue(), { timeout: 10_000 }).toBe(HTML_TWO);
+    await expect(page.getByTestId('split-pane')).toBeVisible();
+    await expect(page.frameLocator('[data-testid="artifact-frame"]').getByTestId('viewer-marker')).toHaveText('two');
+  });
+
+  test('an HTML raw save advances the parent version so a second save does not conflict', async ({ page, context }) => {
+    await signIn(context, 'viewer-html-raw-save@example.com');
+    const artifact = await createArtifact(context.request, {
+      title: 'HTML raw save',
+      type: 'text/html',
+      content: HTML_ONE,
+    });
+    await page.goto(`/a/${artifact.slug}`);
+    await page.getByTestId('artifact-actions-menu').click();
+    await page.getByRole('menuitem', { name: /Raw source/ }).click();
+    const source = page.getByLabel('Artifact source');
+    await expect(source).toHaveValue(HTML_ONE);
+
+    await source.fill(HTML_TWO);
+    await page.getByRole('button', { name: /Save as v2/ }).click();
+    await expect(page.getByTestId('version-select-trigger')).toContainText('v2');
+    await expect(source).toHaveValue(HTML_TWO);
+
+    const third = HTML_ONE.replace('>one<', '>three<');
+    await source.fill(third);
+    await page.getByRole('button', { name: /Save as v3/ }).click();
+    await expect(page.getByTestId('version-select-trigger')).toContainText('v3');
+    await expect(page.getByText('Version conflict')).toHaveCount(0);
+  });
+
+  test('history → latest on a board applies the latest version instead of the live-reload guard', async ({ page, context }) => {
+    await signIn(context, 'viewer-board-history@example.com');
+    const board = (title: string) =>
+      JSON.stringify({
+        version: 1,
+        columns: [{ id: 'todo', title: 'To Do' }],
+        cards: [{ id: 'card-one', column_id: 'todo', type: 'task', title }],
+      });
+    const artifact = await createArtifact(context.request, {
+      title: 'Board history',
+      type: 'application/vnd.curio.board+json',
+      content: board('First card'),
+    });
+    await publish(context.request, artifact.slug, 1, board('Second card'));
+
+    await page.goto(`/a/${artifact.slug}/v/1`);
+    await expect(page.getByTestId('board-card-card-one')).toContainText('First card');
+    await page.getByRole('link', { name: 'Jump to latest' }).click();
+    await expect(page).toHaveURL(new RegExp(`/a/${artifact.slug}$`));
+    await expect(page.getByTestId('board-card-card-one')).toContainText('Second card');
+    await expect(page.getByTestId('version-select-trigger')).toContainText('v2');
+  });
+
   test('a late descriptor from a superseded version cannot repaint the current frame', async ({ page, context }) => {
     await signIn(context, 'viewer-stale-descriptor@example.com');
     const artifact = await createArtifact(context.request, {

@@ -363,9 +363,8 @@ export function ArtifactPage({ me }: ArtifactPageProps) {
      never invalidate the executable preview that is already on screen. */
   const sourceGateRef = useRef<ViewerRequestGate>(new ViewerRequestGate());
   const [sourceLoading, setSourceLoading] = useState(false);
-  /** Stop accepting outstanding reads and close source surfaces after navigation or revocation. */
-  const invalidateViewerReads = useCallback((): void => {
-    loadGateRef.current.invalidate();
+  /** Close source surfaces without invalidating the descriptor load that is applying state. */
+  const closeSourceSurface = useCallback((): void => {
     sourceGateRef.current.invalidate();
     setSourceLoading(false);
     setEditingState(false);
@@ -375,6 +374,11 @@ export function ArtifactPage({ me }: ArtifactPageProps) {
     draftRef.current = '';
     setDraft('');
   }, []);
+  /** Stop accepting outstanding reads and close source surfaces after navigation or revocation. */
+  const invalidateViewerReads = useCallback((): void => {
+    loadGateRef.current.invalidate();
+    closeSourceSurface();
+  }, [closeSourceSurface]);
   const boardSaveTimerRef = useRef<number | null>(null);
   const boardVersionRef = useRef<number>(1);
   const boardInFlightRef = useRef<boolean>(false);
@@ -513,7 +517,11 @@ export function ArtifactPage({ me }: ArtifactPageProps) {
     const current = versionRef.current;
     const currentArtifact = artifact;
     if (!current || !currentArtifact) return false;
-    if (current.content !== null || current.files !== null) return true;
+    if (current.content !== null) return true;
+    if (current.files !== null) {
+      toast({ title: 'Raw source editing is available for single-file artifacts.', tone: 'warning' });
+      return false;
+    }
     const targetSlug = currentArtifact.slug;
     const targetVersion = current.version;
     const gate = sourceGateRef.current;
@@ -534,6 +542,10 @@ export function ArtifactPage({ me }: ArtifactPageProps) {
       setViewerFiles(full.version?.files ? Object.keys(full.version.files) : []);
       setDraft(full.version?.content ?? '');
       draftRef.current = full.version?.content ?? '';
+      if (full.version?.content === null) {
+        toast({ title: 'Raw source editing is available for single-file artifacts.', tone: 'warning' });
+        return false;
+      }
       return true;
     } catch (err) {
       if (gate.isCurrent(sequence) && activeSlugRef.current === targetSlug) {
@@ -566,7 +578,7 @@ export function ArtifactPage({ me }: ArtifactPageProps) {
     [ensureViewerSource],
   );
 
-  const load = useCallback(async () => {
+  const load = useCallback(async (options: { live?: boolean } = {}) => {
     if (!slug) return;
     const targetSlug = slug;
     const targetVersion = requestedVersion;
@@ -588,18 +600,52 @@ export function ArtifactPage({ me }: ArtifactPageProps) {
         targetVersion === undefined ? undefined : targetVersion,
       );
       if (!gate.isCurrent(sequence) || activeSlugRef.current !== targetSlug) return;
-      const view = descriptor.artifact;
+      let view = descriptor.artifact;
       const resolvedVersion = view.version?.version;
-      const exactDoc =
+      let exactDoc =
         descriptor.render_doc &&
         isSandboxViewer(view.version?.type) &&
         renderDocMatches(descriptor.render_doc, view.slug, resolvedVersion)
           ? descriptor.render_doc
           : null;
 
-      // Boards autosave in place: never replace one while it has local work in flight (the
-      // live reload guard must also hold after the descriptor await).
+      // Executable descriptors omit source. If the raw/edit surface is open, fetch the exact
+      // version's source before replacing state, so an open pane is never seeded with the
+      // metadata's empty body. A failed or mismatched read closes the surface instead.
       if (
+        (editingRef.current || rawOpenRef.current) &&
+        view.version &&
+        isSandboxViewer(view.version.type) &&
+        view.version.content === null
+      ) {
+        try {
+          const sourceView = await api.getArtifact(targetSlug, { version: view.version.version });
+          if (!gate.isCurrent(sequence) || activeSlugRef.current !== targetSlug) return;
+          if (
+            sourceView.version?.version === view.version.version &&
+            sourceView.version.content !== null
+          ) {
+            view = { ...view, version: sourceView.version };
+            exactDoc =
+              descriptor.render_doc &&
+              renderDocMatches(descriptor.render_doc, view.slug, sourceView.version.version)
+                ? descriptor.render_doc
+                : null;
+          } else {
+            // A bundle or a mismatched reply cannot seed the raw editor; close it rather than
+            // showing an empty source pane over a different version.
+            closeSourceSurface();
+          }
+        } catch {
+          if (!gate.isCurrent(sequence) || activeSlugRef.current !== targetSlug) return;
+          closeSourceSurface();
+        }
+      }
+
+      // Boards autosave in place: a *live* reload must never replace one while it has local
+      // work in flight. Explicit navigation (history → latest) still applies normally.
+      if (
+        options.live &&
         view.version?.type === 'application/vnd.curio.board+json' &&
         (boardDirtyRef.current || boardInFlightRef.current || isHistoricalVersionRef.current)
       ) {
@@ -633,7 +679,9 @@ export function ArtifactPage({ me }: ArtifactPageProps) {
       setArtifact(view);
       setVersion(view.version);
       setViewerDoc(exactDoc);
-      setViewerFiles(descriptor.file_manifest ?? []);
+      setViewerFiles(
+        view.version?.files ? Object.keys(view.version.files) : (descriptor.file_manifest ?? []),
+      );
       setDraft(view.version?.content ?? '');
       draftRef.current = view.version?.content ?? '';
       setTagDraft((view.tags ?? []).join(', '));
@@ -1092,9 +1140,9 @@ export function ArtifactPage({ me }: ArtifactPageProps) {
     if (isBoardRef.current && (boardDirtyRef.current || boardInFlightRef.current || isHistoricalVersionRef.current)) {
       return;
     }
-    // Reuse the lightweight viewer path so an HTML/React live update never pulls the authored
-    // source again; comments arrive independently after the new frame is on screen.
-    await load();
+    // Reuse the lightweight viewer path so an HTML/React live update does not pull authored
+    // source unless a source surface is open; comments arrive independently after the frame.
+    await load({ live: true });
   }, [slug, load]);
 
   const flushBoardQueue = useCallback(
@@ -1644,7 +1692,10 @@ export function ArtifactPage({ me }: ArtifactPageProps) {
   }
 
   // Task boards persist card moves and edits immediately without modal Edit -> Save mode.
-  const isEditable = isCollab || version.type === 'text/csv';
+  // Raw source editing covers the direct-source types plus single-file HTML; explicit Edit mode
+  // remains limited to the inline editors (Markdown slides, Excalidraw, CSV).
+  const isEditable = isCollab || version.type === 'text/csv' || version.type === 'text/html';
+  const isInlineEditable = isCollab || version.type === 'text/csv';
   // The descriptor preserves exact-version file names without bundle bodies; a loaded source
   // version already has them directly.
   const versionFileNames =
@@ -2178,7 +2229,7 @@ export function ArtifactPage({ me }: ArtifactPageProps) {
 
       {/* Right cluster: Edit, Activity, Proposals, Edit Requests, Comments, Share */}
       <div className="ml-auto flex shrink-0 items-center gap-1 sm:gap-1.5">
-        {canEdit && isEditable ? (
+        {canEdit && isInlineEditable ? (
           editing ? (
             <button
               type="button"
