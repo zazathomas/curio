@@ -10,6 +10,7 @@ import { DocumentOutline } from '../DocumentOutline';
 import { parseCsv } from '../../lib/csv';
 import { AnchorNotice, assignHeadingIds, slugifyHeading, useAnchorJump } from '../../lib/headingAnchors';
 import { calloutClass, detectCallout } from '../../lib/callouts';
+import { renderDocMatches } from '../../lib/viewerLoad';
 
 const LazyBoardViewer = lazy(() =>
   import('./BoardViewer').then((module) => ({ default: module.BoardViewer })),
@@ -41,21 +42,31 @@ function nextMermaidId(prefix: string): string {
 
 export { slugifyHeading };
 
-function useRenderDoc(slug: string, version: number | null): { doc: RenderDoc | null; error: string | null } {
-  const [doc, setDoc] = useState<RenderDoc | null>(null);
+function useRenderDoc(
+  slug: string,
+  version: number | null,
+  initialDoc?: RenderDoc | null,
+): { doc: RenderDoc | null; error: string | null } {
+  const seed = renderDocMatches(initialDoc, slug, version) ? initialDoc ?? null : null;
+  const [doc, setDoc] = useState<RenderDoc | null>(seed);
   const [error, setError] = useState<string | null>(null);
-  const lastSlugRef = useRef<string>(slug);
   useEffect(() => {
-    let cancelled = false;
-    if (lastSlugRef.current !== slug) {
-      lastSlugRef.current = slug;
-      setDoc(null);
+    // The viewer descriptor already carries the exact-version document, so the iframe can mount
+    // on the first render instead of waiting for a second request and a React commit.
+    if (renderDocMatches(initialDoc, slug, version)) {
+      setDoc(initialDoc ?? null);
+      setError(null);
+      return;
     }
+    let cancelled = false;
+    setDoc((current) => (renderDocMatches(current, slug, version) ? current : null));
     setError(null);
     api
       .renderDoc(slug, version ?? undefined)
       .then((next) => {
-        if (!cancelled) setDoc(next);
+        // Drop a document that belongs to another artifact or version: a stale navigation must
+        // never repaint the current frame with bytes it did not ask for.
+        if (!cancelled && renderDocMatches(next, slug, version)) setDoc(next);
       })
       .catch((err: Error) => {
         if (!cancelled) setError(err.message);
@@ -63,8 +74,8 @@ function useRenderDoc(slug: string, version: number | null): { doc: RenderDoc | 
     return () => {
       cancelled = true;
     };
-  }, [slug, version]);
-  return { doc: doc && doc.slug === slug ? doc : null, error };
+  }, [slug, version, initialDoc]);
+  return { doc: renderDocMatches(doc, slug, version) ? doc : null, error };
 }
 
 export interface MarkdownViewerProps {
@@ -582,6 +593,8 @@ export interface ViewerSwitchProps {
   currentUserEmail?: string | null | undefined;
   /** EX-2: receives the sandboxed frame's snapshot capturer while an HTML/React preview is connected. */
   onRegisterSnapshot?: ((capture: (() => Promise<SandboxSnapshot>) | null) => void) | undefined;
+  /** Exact-version render document carried by the viewer descriptor (avoids a second request). */
+  renderDoc?: RenderDoc | null | undefined;
 }
 
 const loadMarkdownCollab = () =>
@@ -829,6 +842,7 @@ function SandboxViewerSurface({
   showSandboxStatus,
   onSandboxSelection,
   onRegisterSnapshot,
+  renderDoc,
 }: {
   slug: string;
   version: number;
@@ -838,8 +852,9 @@ function SandboxViewerSurface({
   showSandboxStatus: boolean;
   onSandboxSelection?: ((quote: string) => void) | undefined;
   onRegisterSnapshot?: ((capture: (() => Promise<SandboxSnapshot>) | null) => void) | undefined;
+  renderDoc?: RenderDoc | null | undefined;
 }) {
-  const { doc, error } = useRenderDoc(slug, version);
+  const { doc, error } = useRenderDoc(slug, version, renderDoc);
   if (error) return <div className="border border-[var(--color-danger)] bg-[var(--color-danger-soft)] p-4 text-sm text-[var(--color-danger)]">{error}</div>;
   if (!doc) return <div className="border border-[var(--color-line)] bg-[var(--color-surface)] p-6 text-sm text-[var(--color-muted)]">Loading sandbox…</div>;
   return (
@@ -875,6 +890,7 @@ export function ViewerSwitch({
   canCancelAnyRun = false,
   currentUserEmail,
   onRegisterSnapshot,
+  renderDoc,
 }: ViewerSwitchProps) {
   if (collab && version.type === 'text/markdown') {
     return <MarkdownCollabSurface slug={artifact.slug} {...collab} />;
@@ -923,6 +939,7 @@ export function ViewerSwitch({
         showSandboxStatus={showSandboxStatus}
         onSandboxSelection={onSandboxSelection}
         onRegisterSnapshot={onRegisterSnapshot}
+        renderDoc={renderDoc}
       />
     );
   }

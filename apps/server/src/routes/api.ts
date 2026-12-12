@@ -192,6 +192,23 @@ export function requireActor(c: Context<AppEnv>): Actor & { userId: string; user
 type ParseResult<T> = { success: true; data: T } | { success: false; error: { issues: z.ZodIssue[] } };
 
 /**
+ * Executable previews whose authored source never has to reach the viewer shell: the
+ * exact-version render document is the only source-bearing payload the frame needs.
+ */
+const SANDBOX_VIEW_TYPES = new Set(['text/html', 'application/vnd.curio.react']);
+
+/** Shared `?version=` parser for render documents and the viewer descriptor. */
+function requestedRenderVersion(c: Context<AppEnv>): number | undefined {
+  const raw = new URL(c.req.url).searchParams.get('version');
+  if (raw === null) return undefined;
+  const version = Number(raw);
+  if (!Number.isInteger(version) || version < 1) {
+    throw invalidRequest('version must be a positive integer.');
+  }
+  return version;
+}
+
+/**
  * Validate a request with a shared schema or throw a 400. A schema may pin the error code for
  * a lone failed invariant through `params.code` on a custom issue (e.g. PUT without
  * `parent_version` answers `missing_parent_version`, not a generic field error).
@@ -975,11 +992,7 @@ export function apiRoutes(deps: ApiDeps): Hono<AppEnv> {
   app.get('/api/v1/artifacts/:slug/render-doc', async (c) => {
     const actor = c.get('actor');
     const policy = await deps.policy.get();
-    const versionParam = new URL(c.req.url).searchParams.get('version');
-    const version = versionParam === null ? undefined : Number(versionParam);
-    if (versionParam !== null && (!Number.isInteger(version) || (version ?? 0) < 1)) {
-      throw invalidRequest('version must be a positive integer.');
-    }
+    const version = requestedRenderVersion(c);
     if (!actor.userId && policy.POLICY_PUBLIC_LINKS) {
       const ipDenied = checkRateLimit(deps.limiter, RATE_LIMITS.publicReadIp, actor.ip ?? 'unknown');
       const artifactDenied = checkRateLimit(
@@ -1005,6 +1018,77 @@ export function apiRoutes(deps: ApiDeps): Hono<AppEnv> {
     c.header('Cache-Control', 'no-store');
     c.header('X-Content-Type-Options', 'nosniff');
     return c.json({ ...doc, slug: loaded.artifact.slug, title: loaded.artifact.title });
+  });
+
+  /**
+   * Lightweight viewer path: metadata plus, for an HTML/React artifact, the exact-version
+   * render document. Source-driven viewers (Markdown, slides, boards, code, …) receive their
+   * exact-version source in the same response because that source *is* what they render.
+   *
+   * Nothing secondary is attached: no comments, version history, grants, or refresh state.
+   * The browser fetches those independently, so an executable preview paints before they land.
+   */
+  app.get('/api/v1/artifacts/:slug/viewer-descriptor', async (c) => {
+    const actor = c.get('actor');
+    const slug = c.req.param('slug');
+    const requested = requestedRenderVersion(c);
+    const metadata = await deps.artifacts.get(actor, slug, {
+      version: requested,
+      includeContent: false,
+      includeComments: false,
+    });
+    c.header('Cache-Control', 'no-store');
+    c.header('X-Content-Type-Options', 'nosniff');
+
+    // A source-driven viewer cannot paint from metadata alone. Reuse the version the
+    // metadata read resolved (including anonymous current-version clamping) instead of
+    // asking the client for a second, separately-clamped document.
+    if (!metadata.version || !SANDBOX_VIEW_TYPES.has(metadata.version.type)) {
+      const full = await deps.artifacts.get(actor, slug, {
+        version: metadata.version?.version ?? requested,
+        includeContent: true,
+        includeComments: false,
+      });
+      return c.json({ artifact: { ...full, url: absoluteUrl(deps.config, full.slug) }, render_doc: null });
+    }
+
+    // The executable document can be built without ever putting the authored source in the
+    // metadata response. Rate-limit anonymous public-link viewers exactly like render-doc.
+    const policy = await deps.policy.get();
+    if (!actor.userId && policy.POLICY_PUBLIC_LINKS) {
+      const ipDenied = checkRateLimit(deps.limiter, RATE_LIMITS.publicReadIp, actor.ip ?? 'unknown');
+      const artifactDenied = checkRateLimit(deps.limiter, RATE_LIMITS.publicReadArtifact, slug);
+      const denied = ipDenied ?? artifactDenied;
+      if (denied) {
+        c.header('Retry-After', String(denied.retryAfterSeconds));
+        return c.json({ error: 'rate_limited', retry_after: denied.retryAfterSeconds }, 429);
+      }
+    }
+    // Bind the document to the version the metadata read resolved so a publish between the
+    // two reads cannot pair an old artifact record with a newer executable body.
+    const loaded = await deps.artifacts.loadForRender(actor, slug, metadata.version.version);
+    const doc = buildRenderDocument({
+      config: deps.config,
+      policy,
+      artifact: loaded.artifact,
+      version: loaded.version,
+      assetIds: await cleanAssetIds(deps.repo, loaded.artifact.id),
+    });
+    // Anonymous readers are clamped to "current" on every load. If a publish landed between
+    // the metadata read and the document load, re-read the now-current metadata so both halves
+    // name the same version instead of pairing v3 fields with a v4 document.
+    const resolved =
+      loaded.version.version === metadata.version.version
+        ? metadata
+        : await deps.artifacts.get(actor, slug, {
+            version: loaded.version.version,
+            includeContent: false,
+            includeComments: false,
+          });
+    return c.json({
+      artifact: { ...resolved, url: absoluteUrl(deps.config, resolved.slug) },
+      render_doc: { ...doc, slug: loaded.artifact.slug, title: loaded.artifact.title },
+    });
   });
 
   app.get('/api/v1/artifacts/:slug/download', async (c) => {

@@ -1,0 +1,191 @@
+import { expect, test, type Request } from '@playwright/test';
+import { APP_ORIGIN, createArtifact, signIn } from './helpers';
+
+/**
+ * Viewer critical path: an executable artifact paints from the lightweight descriptor
+ * (metadata + exact-version render document) without waiting for comments, history, or a
+ * second copy of its source. Source-driven viewers keep their exact-version source, source
+ * actions open on that version's text instead of a blank draft, and a response from a
+ * superseded navigation or version can never repaint the frame.
+ */
+
+const HTML_ONE =
+  '<!doctype html><html><body><h1 data-testid="viewer-marker">one</h1></body></html>';
+const HTML_TWO =
+  '<!doctype html><html><body><h1 data-testid="viewer-marker">two</h1></body></html>';
+
+function artifactPath(request: Request): string {
+  return new URL(request.url()).pathname;
+}
+
+async function publish(
+  request: import('@playwright/test').APIRequestContext,
+  slug: string,
+  parentVersion: number,
+  content: string,
+): Promise<void> {
+  const response = await request.put(`${APP_ORIGIN}/api/v1/artifacts/${slug}`, {
+    headers: { origin: APP_ORIGIN },
+    data: { content, parent_version: parentVersion },
+  });
+  expect(response.status(), await response.text()).toBe(200);
+}
+
+test.describe('viewer critical path', () => {
+  test('HTML paints while comments and history are blocked, from metadata plus one exact render document', async ({ page, context }) => {
+    await signIn(context, 'viewer-fast-html@example.com');
+    const artifact = await createArtifact(context.request, {
+      title: 'Fast HTML',
+      type: 'text/html',
+      content: HTML_ONE,
+    });
+
+    const blocked: string[] = [];
+    const requested: string[] = [];
+    await page.route(
+      new RegExp(`/api/v1/artifacts/${artifact.slug}/(?:comments|versions|refresh|backlinks|sharing|activity|dependencies)(?:\\?|$)`),
+      async (route) => {
+        blocked.push(new URL(route.request().url()).pathname);
+        await route.abort();
+      },
+    );
+    page.on('request', (request) => {
+      if (request.url().startsWith(APP_ORIGIN)) requested.push(artifactPath(request));
+    });
+
+    const descriptorResponse = page.waitForResponse(
+      (response) => response.url().includes(`/api/v1/artifacts/${artifact.slug}/viewer-descriptor`),
+    );
+    await page.goto(`/a/${artifact.slug}`);
+    const descriptor = (await (await descriptorResponse).json()) as {
+      artifact: { version: { version: number; content: unknown; files: unknown }; comments?: unknown };
+      render_doc: { version: number } | null;
+    };
+
+    // The frame paints without any secondary request completing.
+    const frame = page.frameLocator('[data-testid="artifact-frame"]');
+    await expect(frame.getByTestId('viewer-marker')).toHaveText('one');
+    expect(blocked).toContain(`/api/v1/artifacts/${artifact.slug}/comments`);
+    expect(blocked).toContain(`/api/v1/artifacts/${artifact.slug}/versions`);
+
+    // One descriptor carries the metadata and the exact render document; no source copy or
+    // separate render-doc request is needed, and comments are never attached.
+    expect(descriptor.artifact.version).toMatchObject({ version: 1, content: null, files: null });
+    expect(descriptor.artifact.comments).toBeUndefined();
+    expect(descriptor.render_doc?.version).toBe(1);
+    expect(await page.getByTestId('artifact-frame').getAttribute('data-render-version')).toBe('1');
+    expect(await page.getByTestId('artifact-frame').getAttribute('sandbox')).toBe('allow-scripts');
+    expect(requested.some((path) => path.includes('/render-doc'))).toBe(false);
+    expect(requested.filter((path) => path === `/api/v1/artifacts/${artifact.slug}`)).toEqual([]);
+  });
+
+  test('a historical version paints from its own descriptor, never the current body', async ({ page, context }) => {
+    await signIn(context, 'viewer-exact-version@example.com');
+    const artifact = await createArtifact(context.request, {
+      title: 'Exact version HTML',
+      type: 'text/html',
+      content: HTML_ONE,
+    });
+    await publish(context.request, artifact.slug, 1, HTML_TWO);
+
+    const requested: string[] = [];
+    page.on('request', (request) => {
+      if (request.url().startsWith(APP_ORIGIN)) requested.push(request.url());
+    });
+    await page.goto(`/a/${artifact.slug}/v/1`);
+
+    const frame = page.frameLocator('[data-testid="artifact-frame"]');
+    await expect(frame.getByTestId('viewer-marker')).toHaveText('one');
+    expect(await page.getByTestId('artifact-frame').getAttribute('data-render-version')).toBe('1');
+
+    // Every executable request names the version on screen; the newer body is never fetched.
+    const descriptorCalls = requested.filter((url) => url.includes('/viewer-descriptor'));
+    expect(descriptorCalls.length).toBeGreaterThan(0);
+    expect(descriptorCalls.every((url) => new URL(url).searchParams.get('version') === '1')).toBe(true);
+    expect(requested.some((url) => /\/viewer-descriptor\?version=2(?:&|$)/.test(url))).toBe(false);
+    expect(requested.some((url) => url.includes('/render-doc'))).toBe(false);
+  });
+
+  test('a source-driven viewer still works and opens source actions on the exact version', async ({ page, context }) => {
+    await signIn(context, 'viewer-source-version@example.com');
+    const artifact = await createArtifact(context.request, {
+      title: 'Source notes',
+      type: 'text/markdown',
+      content: '# first body\n',
+    });
+    await publish(context.request, artifact.slug, 1, '# second body\n');
+
+    const requested: string[] = [];
+    page.on('request', (request) => {
+      if (request.url().startsWith(APP_ORIGIN)) requested.push(request.url());
+    });
+    await page.goto(`/a/${artifact.slug}/v/1`);
+    await expect(page.getByTestId('markdown-readonly-viewer')).toContainText('first body');
+    await expect(page.getByTestId('markdown-readonly-viewer')).not.toContainText('second body');
+
+    // The descriptor already carried the exact source, so opening raw source is a no-op read
+    // and the editor is never seeded with a blank draft.
+    await page.getByTestId('artifact-actions-menu').click();
+    await page.getByRole('menuitem', { name: /Raw source/ }).click();
+    const source = page.getByLabel('Artifact source');
+    await expect(source).toBeVisible();
+    await expect(source).toHaveValue('# first body\n');
+    expect(requested.some((url) => url.includes('/viewer-descriptor?version=2'))).toBe(false);
+  });
+
+  test('a late descriptor from a superseded version cannot repaint the current frame', async ({ page, context }) => {
+    await signIn(context, 'viewer-stale-descriptor@example.com');
+    const artifact = await createArtifact(context.request, {
+      title: 'Stale descriptor',
+      type: 'text/html',
+      content: HTML_ONE,
+    });
+    await publish(context.request, artifact.slug, 1, HTML_TWO);
+
+    let releaseLatest: () => void = () => {};
+    const latestGate = new Promise<void>((resolve) => {
+      releaseLatest = resolve;
+    });
+    let markStarted: () => void = () => {};
+    const latestStarted = new Promise<void>((resolve) => {
+      markStarted = resolve;
+    });
+    await page.route(
+      new RegExp(`/api/v1/artifacts/${artifact.slug}/viewer-descriptor(?:\\?|$)`),
+      async (route) => {
+        if (!new URL(route.request().url()).searchParams.has('version')) {
+          markStarted();
+          await latestGate;
+        }
+        await route.continue().catch(() => undefined);
+      },
+    );
+
+    await page.goto(`/a/${artifact.slug}`);
+    await latestStarted;
+    // Navigate within the same document to the historical version; the latest descriptor is
+    // still in flight and will resolve after the version switch.
+    await page.evaluate((path) => {
+      window.history.pushState({}, '', path);
+      window.dispatchEvent(new PopStateEvent('popstate'));
+    }, `/a/${artifact.slug}/v/1`);
+
+    const frame = page.frameLocator('[data-testid="artifact-frame"]');
+    await expect(frame.getByTestId('viewer-marker')).toHaveText('one');
+    expect(await page.getByTestId('artifact-frame').getAttribute('data-render-version')).toBe('1');
+
+    const latestDone = page.waitForResponse(
+      (response) =>
+        response.url().includes(`/api/v1/artifacts/${artifact.slug}/viewer-descriptor`) &&
+        !new URL(response.url()).searchParams.has('version'),
+    );
+    releaseLatest();
+    await (await latestDone).finished();
+    await page.waitForTimeout(100);
+
+    // The late v2 descriptor was dropped: the URL, frame version and body all stay on v1.
+    await expect(page).toHaveURL(new RegExp(`/a/${artifact.slug}/v/1$`));
+    await expect(frame.getByTestId('viewer-marker')).toHaveText('one');
+    expect(await page.getByTestId('artifact-frame').getAttribute('data-render-version')).toBe('1');
+  });
+});

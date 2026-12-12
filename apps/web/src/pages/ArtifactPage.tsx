@@ -35,7 +35,7 @@ import {
 import {
   api,
   ApiError,
-  prefetchRenderDoc,
+  primeRenderDoc,
   type AgentProgressPhase,
   type AgentRunLiveView,
   type ArtifactView,
@@ -45,6 +45,7 @@ import {
   type FolderView,
   type MeResponse,
   type PendingEditRequestView,
+  type RenderDoc,
   type VersionView,
 } from '../lib/api';
 import type { PdfExportOptions } from '@curio/shared/export';
@@ -69,6 +70,7 @@ import { CurioSelect, type CurioSelectOption } from '../components/CurioSelect';
 import { isTypingTarget } from '../lib/keyboard';
 import { continueInAgentPrompt, copyToClipboard } from '../lib/handoff';
 import { commentsReadable, mergeCommentThread, parseReviewTarget, resolveCommentTarget } from '../lib/reviewTargets';
+import { ViewerRequestGate, isSandboxViewer, renderDocMatches } from '../lib/viewerLoad';
 
 // Closed-by-default drawers, dialogs, and secondary panes stay out of ArtifactPage's initial chunk.
 const CommentRail = lazy(() =>
@@ -186,6 +188,10 @@ export function ArtifactPage({ me }: ArtifactPageProps) {
   const announce = useAnnounce();
   const [artifact, setArtifact] = useState<ArtifactView | null>(null);
   const [version, setVersion] = useState<VersionView | null>(null);
+  /* Exact-version sandbox document delivered with the metadata (HTML/React only). */
+  const [viewerDoc, setViewerDoc] = useState<RenderDoc | null>(null);
+  const versionRef = useRef<VersionView | null>(null);
+  versionRef.current = version;
   const [versions, setVersions] = useState<VersionView[]>([]);
   const [comments, setComments] = useState<CommentView[]>([]);
   /* UI-UX U2: comments live in the app's side rail (inline aside on lg+, drawer below). */
@@ -318,7 +324,7 @@ export function ArtifactPage({ me }: ArtifactPageProps) {
   }, [commentsAvailable]);
   const [error, setError] = useState<{ status: number; message: string } | null>(null);
   const [liveVersion, setLiveVersion] = useState<number | null>(null);
-  const [editing, setEditing] = useState(false);
+  const [editing, setEditingState] = useState(false);
   const [draft, setDraft] = useState('');
   const [saveState, setSaveState] = useState<'idle' | 'saving' | 'saved'>('idle');
   const [conflict, setConflict] = useState<string | null>(null);
@@ -341,6 +347,13 @@ export function ArtifactPage({ me }: ArtifactPageProps) {
   const [deletePermanent, setDeletePermanent] = useState(false);
   const activeSlugRef = useRef<string>(slug);
   activeSlugRef.current = slug;
+  /* Dropping every response older than the newest navigation/reload is what keeps a stale
+     descriptor or source read from repainting a different artifact or version. */
+  const loadGateRef = useRef<ViewerRequestGate>(new ViewerRequestGate());
+  /* Source reads are independent of the descriptor: editing or opening the raw pane must
+     never invalidate the executable preview that is already on screen. */
+  const sourceGateRef = useRef<ViewerRequestGate>(new ViewerRequestGate());
+  const [sourceLoading, setSourceLoading] = useState(false);
   const boardSaveTimerRef = useRef<number | null>(null);
   const boardVersionRef = useRef<number>(1);
   const boardInFlightRef = useRef<boolean>(false);
@@ -469,36 +482,111 @@ export function ArtifactPage({ me }: ArtifactPageProps) {
     }
   }, []);
 
+  /**
+   * Fetch authored source only when an action needs it (raw source, edit). The descriptor
+   * already supplies it for source-driven viewers, so this is a no-op there and for any
+   * executable whose metadata carried no source. The exact version is bound on both sides:
+   * a response for another version is dropped instead of replacing the draft.
+   */
+  const ensureViewerSource = useCallback(async (): Promise<boolean> => {
+    const current = versionRef.current;
+    const currentArtifact = artifact;
+    if (!current || !currentArtifact) return false;
+    if (current.content !== null || current.files !== null) return true;
+    const targetSlug = currentArtifact.slug;
+    const targetVersion = current.version;
+    const gate = sourceGateRef.current;
+    const sequence = gate.next();
+    setSourceLoading(true);
+    try {
+      const full = await api.getArtifact(targetSlug, { version: targetVersion });
+      if (
+        !gate.isCurrent(sequence) ||
+        activeSlugRef.current !== targetSlug ||
+        versionRef.current?.version !== targetVersion ||
+        full.version?.version !== targetVersion
+      ) {
+        return false;
+      }
+      setArtifact(full);
+      setVersion(full.version);
+      setDraft(full.version?.content ?? '');
+      return true;
+    } catch (err) {
+      if (gate.isCurrent(sequence) && activeSlugRef.current === targetSlug) {
+        toast({
+          title: err instanceof ApiError ? err.message : 'Could not load this version’s source.',
+          tone: 'danger',
+        });
+      }
+      return false;
+    } finally {
+      if (gate.isCurrent(sequence)) setSourceLoading(false);
+    }
+  }, [artifact, toast]);
+
+  /**
+   * Enter edit mode only after the exact version's source is present. Every existing
+   * `setEditing(true)` path (header button, `e` shortcut, command palette, raw pane) therefore
+   * opens on real text rather than a blank draft; exits remain synchronous.
+   */
+  const setEditing = useCallback(
+    (next: boolean): void => {
+      if (!next) {
+        setEditingState(false);
+        return;
+      }
+      void ensureViewerSource().then((ready) => {
+        if (ready) setEditingState(true);
+      });
+    },
+    [ensureViewerSource],
+  );
+
   const load = useCallback(async () => {
     if (!slug) return;
     const targetSlug = slug;
+    const targetVersion = requestedVersion;
+    const gate = loadGateRef.current;
+    const sequence = gate.next();
     // A full load supersedes any comment refresh already in flight.
-    const seq = ++commentsRequestSeqRef.current;
+    ++commentsRequestSeqRef.current;
     setError(null);
     setSaveState('idle');
     try {
-      const view = await api.getArtifact(targetSlug, {
-        ...(requestedVersion ? { version: requestedVersion } : {}),
-        include_comments: true,
-      });
-      if (activeSlugRef.current !== targetSlug) return;
-      boardVersionRef.current = view.version?.version ?? 1;
-      // Start fetching the sandbox render-doc immediately before React mounts <ViewerSwitch>.
-      if (
-        view.version &&
-        (view.version.type === 'text/html' || view.version.type === 'application/vnd.curio.react')
-      ) {
-        prefetchRenderDoc(targetSlug, view.version.version);
+      // One round trip is enough to paint: metadata plus, for HTML/React, the exact-version
+      // render document. Comments, history, grants, and refresh state are fetched separately
+      // below and must never delay the executable preview.
+      const descriptor = await api.viewerDescriptor(
+        targetSlug,
+        targetVersion === undefined ? undefined : targetVersion,
+      );
+      if (!gate.isCurrent(sequence) || activeSlugRef.current !== targetSlug) return;
+      const view = descriptor.artifact;
+      const resolvedVersion = view.version?.version;
+      const exactDoc =
+        descriptor.render_doc &&
+        isSandboxViewer(view.version?.type) &&
+        renderDocMatches(descriptor.render_doc, view.slug, resolvedVersion)
+          ? descriptor.render_doc
+          : null;
+      boardVersionRef.current = resolvedVersion ?? 1;
+      if (exactDoc && resolvedVersion !== undefined) {
+        // Seed the short-lived cache so opening Inspect or Checks immediately never has to
+        // mint another document for the same exact version.
+        primeRenderDoc(view.slug, resolvedVersion, exactDoc);
       }
       setArtifact(view);
       setVersion(view.version);
+      setViewerDoc(exactDoc);
       setDraft(view.version?.content ?? '');
-      if (seq === commentsRequestSeqRef.current) setComments(view.comments ?? []);
       setTagDraft((view.tags ?? []).join(', '));
+      if (view.public) setComments([]);
+      else void refreshCommentsOnly(targetSlug);
       // Fire secondary metadata requests in parallel instead of chaining them serially.
       void loadProposalCount();
-      const versionsPromise = loadVersionList(targetSlug, view).then((versionList) => {
-        if (activeSlugRef.current === targetSlug) setVersions(versionList);
+      void loadVersionList(targetSlug, view).then((versionList) => {
+        if (activeSlugRef.current === targetSlug && gate.isCurrent(sequence)) setVersions(versionList);
       });
       // Schedule details (connector, target, errors) are for people with a role on the artifact;
       // anonymous public-link viewers (role null) never fetch or render them (AC-8).
@@ -506,34 +594,32 @@ export function ArtifactPage({ me }: ArtifactPageProps) {
         void api
           .refreshSchedule(targetSlug)
           .then((result) => {
-            if (activeSlugRef.current === targetSlug) {
+            if (activeSlugRef.current === targetSlug && gate.isCurrent(sequence)) {
               setRefreshSchedule((current) => reconcileRefreshSchedule(result.schedule, current));
             }
           })
           .catch(() => {
-            if (activeSlugRef.current === targetSlug) setRefreshSchedule(null);
+            if (activeSlugRef.current === targetSlug && gate.isCurrent(sequence)) setRefreshSchedule(null);
           });
       } else {
         setRefreshSchedule(null);
       }
-      const foldersPromise =
-        view.role && view.role !== null
-          ? api
-              .folders()
-              .catch(() => ({ folders: [] as FolderView[] }))
-              .then((owned) => {
-                if (activeSlugRef.current === targetSlug) {
-                  setFolders(owned.folders.filter((folder) => folder.role === 'owner'));
-                }
-              })
-          : Promise.resolve();
-      await Promise.all([versionsPromise, foldersPromise]);
+      if (view.role !== null) {
+        void api
+          .folders()
+          .catch(() => ({ folders: [] as FolderView[] }))
+          .then((owned) => {
+            if (activeSlugRef.current === targetSlug && gate.isCurrent(sequence)) {
+              setFolders(owned.folders.filter((folder) => folder.role === 'owner'));
+            }
+          });
+      }
     } catch (err) {
-      if (activeSlugRef.current !== targetSlug) return;
+      if (!gate.isCurrent(sequence) || activeSlugRef.current !== targetSlug) return;
       if (err instanceof ApiError) setError({ status: err.status, message: err.message });
       else setError({ status: 500, message: 'Could not load this artifact.' });
     }
-  }, [slug, requestedVersion, loadProposalCount]);
+  }, [slug, requestedVersion, loadProposalCount, refreshCommentsOnly]);
 
   const prevSlugRef = useRef<string>(slug);
   useEffect(() => {
@@ -541,6 +627,7 @@ export function ArtifactPage({ me }: ArtifactPageProps) {
     prevSlugRef.current = slug;
     setArtifact(null);
     setVersion(null);
+    setViewerDoc(null);
     setVersions([]);
     setComments([]);
     setLinkedThread([]);
@@ -671,6 +758,15 @@ export function ArtifactPage({ me }: ArtifactPageProps) {
     }
     performExitEditMode();
   }, [hasUnsavedChanges, performExitEditMode]);
+  const toggleRawSource = useCallback((): void => {
+    if (rawOpen) {
+      setRawOpen(false);
+      return;
+    }
+    void ensureViewerSource().then((ready) => {
+      if (ready) setRawOpen(true);
+    });
+  }, [ensureViewerSource, rawOpen]);
   useEffect(() => {
     if (!hasUnsavedChanges) return;
     const onBeforeUnload = (event: BeforeUnloadEvent): void => {
@@ -724,7 +820,7 @@ export function ArtifactPage({ me }: ArtifactPageProps) {
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [artifact, version, commentsOpen, sideRail, canEdit, isEditableType, editing, focusMode, exitFocusMode, exitEditMode]);
+  }, [artifact, version, commentsOpen, sideRail, canEdit, isEditableType, editing, focusMode, exitFocusMode, exitEditMode, setEditing]);
 
   const hasRefreshSchedule = refreshSchedule !== null;
   useEffect(() => {
@@ -913,25 +1009,14 @@ export function ArtifactPage({ me }: ArtifactPageProps) {
     const targetSlug = slug;
     if (!targetSlug) return;
     setLiveVersion(null);
-    // The full fetch supersedes any comment refresh already in flight.
-    const seq = ++commentsRequestSeqRef.current;
-    const view = await api.getArtifact(targetSlug, { include_comments: true });
-    if (activeSlugRef.current !== targetSlug) return;
-    if (
-      view.version?.type === 'application/vnd.curio.board+json' &&
-      (boardDirtyRef.current || boardInFlightRef.current || isHistoricalVersionRef.current)
-    ) {
+    // A board with unsaved local edits must not be replaced underneath the editor.
+    if (isBoardRef.current && (boardDirtyRef.current || boardInFlightRef.current || isHistoricalVersionRef.current)) {
       return;
     }
-    boardVersionRef.current = view.version?.version ?? 1;
-    setArtifact(view);
-    setVersion(view.version);
-    setDraft(view.version?.content ?? '');
-    if (seq === commentsRequestSeqRef.current) setComments(view.comments ?? []);
-    const versionList = await loadVersionList(targetSlug, view);
-    if (activeSlugRef.current !== targetSlug) return;
-    setVersions(versionList);
-  }, [slug]);
+    // Reuse the lightweight viewer path so an HTML/React live update never pulls the authored
+    // source again; comments arrive independently after the new frame is on screen.
+    await load();
+  }, [slug, load]);
 
   const flushBoardQueue = useCallback(
     (targetSlug: string): void => {
@@ -1448,7 +1533,7 @@ export function ArtifactPage({ me }: ArtifactPageProps) {
     return actions;
     // `copyHandoff` and `runExport` read only the state listed below, so the memo
     // always captures fresh closures whenever any of their inputs change.
-  }, [artifact, version, commentsOpen, sideRail, canEdit, editing, focusMode, exitFocusMode, exitEditMode, pdfPreset]);
+  }, [artifact, version, commentsOpen, sideRail, canEdit, editing, focusMode, exitFocusMode, exitEditMode, setEditing, pdfPreset]);
   useCommands(commandActions);
 
   if (error) {
@@ -1822,7 +1907,7 @@ export function ArtifactPage({ me }: ArtifactPageProps) {
               ) : null}
               {isEditable ? (
                 <DropdownMenu.Item
-                  onSelect={() => setRawOpen((open) => !open)}
+                  onSelect={() => toggleRawSource()}
                   className="flex cursor-pointer items-center gap-2.5 px-2.5 py-1.5 text-[var(--color-ink)] outline-none data-[highlighted]:bg-[var(--color-surface-hover)]"
                 >
                   <Code2 className="h-4 w-4 text-[var(--color-muted)]" aria-hidden="true" />
@@ -2026,6 +2111,7 @@ export function ArtifactPage({ me }: ArtifactPageProps) {
             <button
               type="button"
               onClick={() => setEditing(true)}
+              disabled={sourceLoading}
               aria-label="Edit"
               title="Edit artifact (e)"
               data-testid="enter-edit-mode"
@@ -2296,7 +2382,7 @@ export function ArtifactPage({ me }: ArtifactPageProps) {
           </button>
           <button
             type="button"
-            onClick={() => setRawOpen((open) => !open)}
+            onClick={() => toggleRawSource()}
             className="border border-[var(--color-line)] px-3 py-1.5"
           >
             {rawOpen ? 'Hide source' : 'Source'}
@@ -2352,6 +2438,7 @@ export function ArtifactPage({ me }: ArtifactPageProps) {
                     showSandboxStatus={showDetailsBar}
                     onSandboxSelection={handleSandboxSelection}
                     onRegisterSnapshot={handleRegisterSnapshot}
+                    renderDoc={viewerDoc}
                     onEditContent={isBoard ? saveBoardInstant : (next) => setDraft(next)}
                     collab={
                       isCollab && editing && me?.authenticated
@@ -2395,6 +2482,7 @@ export function ArtifactPage({ me }: ArtifactPageProps) {
               showSandboxStatus={showDetailsBar}
               onSandboxSelection={handleSandboxSelection}
               onRegisterSnapshot={handleRegisterSnapshot}
+              renderDoc={viewerDoc}
               onEditContent={isBoard ? saveBoardInstant : (next) => setDraft(next)}
               collab={
                 isCollab && editing && me?.authenticated
