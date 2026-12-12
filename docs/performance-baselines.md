@@ -5,7 +5,8 @@ The baselines on this page were captured with the two tools in this repository, 
 | Tool | What it measures | Command |
 |---|---|---|
 | `scripts/capture-phase1-baselines.ts` | Server paths over a loopback HTTP listener: gallery and MCP list, metadata-only versus full reads, bulk export through the worker queue, AI ledger reconciliation, SSE and MCP reconnection | `pnpm exec tsx scripts/capture-phase1-baselines.ts` (add `--check` to validate the report, `--json` for raw JSON) |
-| `e2e/perf-baselines.spec.ts` | Browser loads of the real app in Chromium: cold and warm time to a usable view, LCP and INP | `CURIO_PERF_SAMPLES=5 pnpm exec playwright test e2e/perf-baselines.spec.ts` |
+| `e2e/perf-baselines.spec.ts` | Browser loads of the real app in Chromium: cold and warm time to a usable view, LCP and INP, and the deltas against the recorded Phase 1 numbers | `CURIO_PERF_SAMPLES=5 pnpm exec playwright test e2e/perf-baselines.spec.ts` |
+| `e2e/gallery-transfer.spec.ts` | The gallery JS the browser actually requests on a cold load, over real HTTP compression: encoded and decoded response sizes from DevTools protocol network events | `CURIO_PERF_SAMPLES=5 pnpm exec playwright test e2e/gallery-transfer.spec.ts` |
 
 ## Environment of this capture
 
@@ -149,6 +150,8 @@ After a restart the reconnected stream received the next published version. Afte
 
 ## Browser baselines
 
+### Phase 1 capture
+
 Each view was loaded 5 times in a fresh browser context (cold: no HTTP cache) and reloaded 5 times (warm). **Time to usable** runs from the start of the top-level navigation until the view's own content is in the DOM: 20 gallery rows, the rendered Markdown heading, or the React tree inside the sandboxed artifact frame. LCP comes from `largest-contentful-paint` entries. INP is the worst interaction of the page, measured from `event` entries around one interaction (opening the artifact actions menu, or clicking the gallery search and typing). The Event Timing API only reports interactions of 16 ms or longer, so 16 ms means every interaction was below that floor.
 
 | View | Load | Time to usable p50 / p75 / p95 (ms) | LCP p75 (ms) | INP p75 (ms) |
@@ -164,12 +167,76 @@ Inside the sandbox frame the large bundle's own content appeared 71 ms (cold) an
 
 All three views are far inside the Core Web Vitals thresholds on this machine (LCP 2.5 s, INP 200 ms). The floor value for INP shows the limit of the method, not a measurement of headroom: the interactions exercised here are too fast for the API to report.
 
+### Phase 3 re-measurement: initial gallery JS and viewer traces
+
+The Phase 3 viewer work (item 3.2) needs a transfer figure the Phase 1 capture does not have. The executable viewer path was moved off the source and secondary data before this capture, so the numbers below are the Phase 3 reference: the gallery's initial JS and the cold/warm traces of the unchanged fixtures. The re-measurement was captured in one Playwright run on the same host class as the Phase 1 capture, with 5 cold and 5 warm samples per view.
+
+**What is measured.** `e2e/gallery-transfer.spec.ts` opens a fresh browser context (empty HTTP cache), navigates to `/` on a 101-item library, and records every same-origin script request the browser had *started* before the first page of 20 rows was in the DOM. For each request it records:
+
+- `transfer_bytes`: `Network.loadingFinished.encodedDataLength` — the compressed body plus response headers that crossed the wire;
+- `decoded_bytes`: the sum of `Network.dataReceived.dataLength` — the decompressed body.
+
+The app's own response compression (O-07, gzip or deflate above 1 KiB) answers Chromium's `Accept-Encoding`; this fixture adds no compression and changes no cache header. A script above the threshold must arrive with `Content-Encoding: gzip` (or `deflate`) and with fewer bytes on the wire than decoded, so the measurement cannot pass on uncompressed responses. This is *not* a scan of `apps/web/dist`: that build emitted 163 JS chunks totalling 9,635,880 bytes (3,145,490 bytes at `gzip -9`), while the browser requested only the three chunks below. Asset-directory totals therefore overstate the initial transfer by more than an order of magnitude.
+
+| Metric | Samples | p50 | p75 | p95 | Min / max |
+|---|---:|---:|---:|---:|---:|
+| Compressed initial gallery JS (`js_transfer_bytes`) | 5 cold | 170,815 B | 170,815 B | 170,815 B | 170,815 / 170,815 B |
+| Decoded initial gallery JS (`js_decoded_bytes`) | 5 cold | 551,565 B | 551,565 B | 551,565 B | 551,565 / 551,565 B |
+| Requested scripts | 5 cold | 3 | 3 | 3 | 3 / 3 |
+| Gallery time to usable in the same samples | 5 cold | 71 ms | 72 ms | 98 ms | 67 / 98 ms |
+
+Compression is 3.23× on this payload (551,565 → 170,815 bytes) and the same three files were requested in every sample, so the transfer series has no spread. All responses were `200` with `Content-Encoding: gzip`.
+
+The requested set on this build (hashed names change with the build):
+
+| Script | Transferred | Decoded |
+|---|---:|---:|
+| `/assets/vendor-react-CHmYQs6M.js` | 85,019 B | 264,161 B |
+| `/assets/index-CweRkNaZ.js` | 44,651 B | 163,600 B |
+| `/assets/vendor-radix-Cd-9741v.js` | 41,145 B | 123,804 B |
+| **Total** | **170,815 B** | **551,565 B** |
+
+Only the React runtime, the app shell and the Radix primitives load before the gallery paints. The artifact page, Markdown editor, Mermaid, highlight, KaTeX, Excalidraw and the remaining app route chunks were not requested — evidence that the viewer split keeps unrelated editor chunks off this path.
+
+**Cold and warm traces against Phase 1.** The same views, selectors, fixtures and interaction scripts as Phase 1, re-measured with 5 cold and 5 warm samples at p50/p75/p95 and LCP/INP at p75:
+
+| View | Load | Phase 1 usable p50 / p75 / p95 (ms) | Phase 3 usable p50 / p75 / p95 (ms) | Δ p75 | LCP p75 Phase 1 → Phase 3 (ms) | INP p75 |
+|---|---|---:|---:|---:|---:|---:|
+| Gallery, 101 items | cold | 96 / 130 / 153 | 71 / 71 / 72 | −45.4% | 132 → 72 | 16 |
+| Gallery, 101 items | warm | 43 / 46 / 47 | 34 / 34 / 42 | −26.1% | 52 → 48 | 16 |
+| Small Markdown document | cold | 399 / 411 / 475 | 387 / 391 / 416 | −4.9% | 432 → 412 | 16 |
+| Small Markdown document | warm | 340 / 347 / 348 | 342 / 344 / 344 | −0.9% | 364 → 356 | 16 |
+| Large React bundle | cold | 520 / 568 / 585 | 423 / 424 / 437 | −25.4% | 504 → 388 | 16 |
+| Large React bundle | warm | 398 / 410 / 439 | 380 / 382 / 383 | −6.8% | 380 → 368 | 16 |
+
+Inside the sandbox frame the large bundle's own content appeared at p50/p75/p95 of 53/55/63 ms cold and 31/31/32 ms warm, against 71 ms cold and 34 ms warm in Phase 1. The small Markdown document is essentially unchanged, which is the expected shape: it has no sandbox frame, so the viewer-descriptor change does not shorten its path. The gallery and large-bundle gains are consistent with the descriptor/render-document split, but the Phase 1 numbers come from a different run, so part of the gallery delta is server and JIT warmth rather than a code change; treat the direction and the large-bundle gain as the durable signal.
+
+**Proposed targets (item 3.2).** Targets are evaluated per view and load in every run; the worst measured view and load are shown.
+
+| Target | Proposed | Measured | Result |
+|---|---:|---:|---|
+| Compressed initial gallery JS, p75 | < 200 KiB (204,800 B) | 170,815 B | Met, 33,985 B (16.6%) of headroom |
+| Warm time to usable preview, p75 | < 1,000 ms | 382 ms (large React bundle) | Met |
+| LCP, p75 | < 2,500 ms | 412 ms (small Markdown, cold) | Met |
+| INP, p75 | < 200 ms | 16 ms (all views) | Met, but at the Event Timing floor |
+
+No proposed target is missed in this capture. INP is reported at the API's 16 ms floor rather than as a true measurement, so it does not demonstrate headroom; the interactions in this fixture are too fast for Event Timing to report. The transfer budget is a cold-load figure: these chunks are content-hashed and cacheable, so a warm reload may serve them from the browser cache, and the transfer fixture does not measure that case. The capture was taken after the prerequisite viewer change, so it is a Phase 3 baseline and not a before/after of one commit.
+
 ## How to reproduce
 
 ```bash
 pnpm exec tsx scripts/capture-phase1-baselines.ts --check   # about 10 seconds
 CURIO_PERF_SAMPLES=5 pnpm exec playwright test e2e/perf-baselines.spec.ts        # about 1 minute including the web build
+CURIO_PERF_SAMPLES=5 pnpm exec playwright test e2e/gallery-transfer.spec.ts      # about 10 seconds once the web build exists
 ```
+
+Both browser fixtures can also run from one built bundle, which is the command the release gate uses:
+
+```bash
+CURIO_PERF_SAMPLES=5 pnpm test:e2e:built e2e/perf-baselines.spec.ts e2e/gallery-transfer.spec.ts
+```
+
+The gallery transfer fixture needs its own 101-item library owned by a separate account, so it creates that fixture itself; it does not reuse the timing fixture's artifacts or any `dist/` files.
 
 The server runner creates its own database, mail sink and export queue in a temporary directory and removes them afterwards. Sample sizes are options: `--warm`, `--cold`, `--export`, `--ai` and `--revoke`. `--check` fails when a metric is missing, empty or not positive, when a sample count does not match, when one of the Phase 1 invariants below does not hold, or when a title, slug, prompt, completion, content marker, email, user id, token or cookie appears in the report, on `/metrics`, in the structured log or in an audit row.
 
@@ -190,16 +257,21 @@ Use a quiet host comparable to the original capture. The normal suite runs smoke
 
 ```bash
 CURIO_PERF_GATE=1 pnpm exec tsx scripts/capture-phase1-baselines.ts --check
-CURIO_PERF_GATE=1 pnpm test:e2e:built e2e/perf-baselines.spec.ts
+CURIO_PERF_GATE=1 pnpm test:e2e:built e2e/perf-baselines.spec.ts e2e/gallery-transfer.spec.ts
 ```
 
 The server gate requires at least 30 warm samples. Gallery and MCP resource-list median latency warn above 20% and fail above 40% over the recorded 1.74 and 2.64 ms baselines. For large-bundle REST and MCP metadata, the median budgets are 6 and 7 SQL statements (warn above baseline + 1, fail above + 3), and 2,052 and 3,691 response bytes (warn above +10%, fail above +25%).
 
-The browser gate defaults to five cold and five warm samples per view and rejects smaller runs. It fails if p75 LCP exceeds 2,500 ms, p75 INP exceeds 200 ms, or warm React time to usable at p75 exceeds 1,000 ms (warning above 750 ms). Recheck noisy runs in isolation before changing a budget.
+The browser gate defaults to five cold and five warm samples per view and rejects smaller runs. It fails if p75 LCP exceeds 2,500 ms, p75 INP exceeds 200 ms, or warm React time to usable at p75 exceeds 1,000 ms (warning above 750 ms). It also fails if the p75 compressed initial gallery JS exceeds the proposed 200 KiB (204,800 B); every run warns when that budget or a proposed timing target is missed, even without the gate. Recheck noisy runs in isolation before changing a budget.
 
 ## Reading the numbers
 
 - The server tools run in one process on a loopback listener, so network latency, TLS and compression are absent. Response sizes are uncompressed; a deployment that compresses JSON transfers less for the full reads.
 - Cold values describe a restarted server instance, not a cold machine. A deployment that restarts under load should expect slower first requests than these.
 - The browser tool runs a real Chromium against a locally built app on the same machine. Real networks and slower clients will be slower, mostly in the time before the shell renders.
+- The transfer measurement is loopback HTTP/1.1 over `127.0.0.1`: no TLS, no CDN and no network latency, so it records payload encoding, not download time. The app offers gzip and deflate only, so Chromium negotiates gzip; a deployment behind brotli or a CDN transfers less.
+- `transfer_bytes` includes response headers and excludes the TLS/TCP handshake. Decoded bytes come from `Network.dataReceived`, which the protocol emits for network responses; cold contexts have an empty cache, so no chunk is served from cache or answered with `304`.
+- The transfer window ends when the first page of rows is in the DOM. Chunks requested later (an opened artifact, an editor, a diagram) are outside it by design; they are not part of the initial gallery transfer and not part of the budget.
+- The transfer figure is deterministic on a fixed build (the same three files and byte counts in every sample) because the Vite chunk graph, not timing, decides what is requested. Hashed file names change with every build, so compare totals rather than file names.
+- The timing comparison against Phase 1 re-uses the same views and samples but runs in a separate session from the Phase 1 capture. Server JIT and page-cache warmth differ between runs, and INP sits at the Event Timing floor, so read the large-bundle and LCP direction as the signal and small-warm differences (under 1%) as noise.
 - The export figure depends on the queue polling intervals. To reduce queue time, change those intervals in the worker and server, then re-run.
