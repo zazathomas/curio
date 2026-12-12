@@ -7,33 +7,38 @@ import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promis
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import sharp from 'sharp';
-import { afterEach, describe, expect, it } from 'vitest';
+import { sql } from 'drizzle-orm';
+import JSZip from 'jszip';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { VENDOR_IMPORT_MAP } from '@curio/shared';
 import type { Logger } from '../src/logger.js';
-import { MAX_BULK_RAW_BYTES, MAX_EXPORT_ASSET_BYTES } from '../src/services/export.js';
+import { MAX_BULK_ARTIFACTS, MAX_BULK_RAW_BYTES, MAX_EXPORT_ASSET_BYTES } from '../src/services/export.js';
 import { buildCurioBootstrap } from '../src/services/render.js';
 import { STANDALONE_APP_SPECIFIER, STANDALONE_HTML_CSP } from '../src/services/standaloneHtml.js';
 import { createHarness, jsonRequest, type Harness } from './helpers.js';
-import { agentRequest, createArtifact, mintToken, signIn, webRequest, type Session } from './support.js';
+import { agentRequest, createArtifact, grant, mintToken, signIn, webRequest, type Session } from './support.js';
 
 let harness: Harness | undefined;
 let child: ChildProcess | undefined;
 let tempDir = '';
 let vendorTempDir = '';
 let assetsTempDir = '';
+let bulkTempDir = '';
 const workerEntry = path.resolve(process.cwd(), 'apps/export-worker/src/index.ts');
 
 afterEach(async () => {
+  vi.restoreAllMocks();
   if (child) {
     child.kill('SIGKILL');
     child = undefined;
   }
-  for (const dir of [tempDir, vendorTempDir, assetsTempDir]) {
+  for (const dir of [tempDir, vendorTempDir, assetsTempDir, bulkTempDir]) {
     if (dir) await rm(dir, { recursive: true, force: true });
   }
   tempDir = '';
   vendorTempDir = '';
   assetsTempDir = '';
+  bulkTempDir = '';
   if (harness) await harness.close();
   harness = undefined;
 });
@@ -1267,5 +1272,463 @@ describe('standalone offline HTML export and snapshot PDF/PNG (EX-2)', () => {
     expect(bootstrap).toContain('width: Math.max(document.documentElement.scrollWidth, window.innerWidth)');
     // The import map is the shared contract, not a server-side copy.
     expect(VENDOR_IMPORT_MAP.react).toBe('/vendor/react-stack.js');
+  });
+});
+
+/* -------------------------- Bulk export pagination -------------------------- */
+
+interface BulkResponse {
+  status: number;
+  headers: Headers;
+  bytes: Buffer;
+  /** Parsed JSON body for a refused request; `null` when the body is the ZIP. */
+  json: Record<string, unknown> | null;
+}
+
+async function bulkExport(h: Harness, session: Session, scope: 'mine' | 'shared'): Promise<BulkResponse> {
+  const response = await h.app.fetch(
+    new Request('http://localhost:3000/api/v1/exports/bulk', {
+      method: 'POST',
+      headers: { cookie: `curio_session=${session.cookie}`, origin: h.config.baseUrl, 'content-type': 'application/json' },
+      body: JSON.stringify({ scope }),
+    }),
+  );
+  const bytes = Buffer.from(await response.arrayBuffer());
+  const json = (response.headers.get('content-type') ?? '').includes('application/json')
+    ? (JSON.parse(bytes.toString('utf8')) as Record<string, unknown>)
+    : null;
+  return { status: response.status, headers: response.headers, bytes, json };
+}
+
+/** File entries of a ZIP (directory records excluded), sorted by path. */
+async function zipFileEntries(bytes: Buffer): Promise<string[]> {
+  const zip = await JSZip.loadAsync(bytes);
+  return Object.entries(zip.files)
+    .filter(([, entry]) => !entry.dir)
+    .map(([name]) => name)
+    .sort();
+}
+
+/** A stand-in worker that records the job it received and answers with a valid (empty) ZIP. */
+async function recordingWorker(): Promise<{ entry: string; jobDump: string; zipBytes: number }> {
+  bulkTempDir = await mkdtemp(path.join(tmpdir(), 'curio-bulk-worker-'));
+  const jobDump = path.join(bulkTempDir, 'job.json');
+  const entry = path.join(bulkTempDir, 'worker.mjs');
+  const emptyZip = await new JSZip().generateAsync({ type: 'nodebuffer' });
+  await writeFile(
+    entry,
+    [
+      "let input = '';",
+      'for await (const chunk of process.stdin) input += chunk;',
+      'const job = JSON.parse(input);',
+      "import { writeFileSync } from 'node:fs';",
+      `writeFileSync(${JSON.stringify(jobDump)}, JSON.stringify(job));`,
+      'process.stdout.write(JSON.stringify({',
+      '  ok: true,',
+      '  job_id: job.job_id,',
+      "  filename: 'curio-export.zip',",
+      "  mime: 'application/zip',",
+      `  data_base64: ${JSON.stringify(emptyZip.toString('base64'))}`,
+      '}));',
+      '',
+    ].join('\n'),
+    'utf8',
+  );
+  return { entry, jobDump, zipBytes: emptyZip.byteLength };
+}
+
+interface BulkJob {
+  format: string;
+  options?: { bulk?: boolean };
+  artifacts: { slug: string; version: number }[];
+}
+
+async function recordedJob(jobDump: string): Promise<BulkJob> {
+  return JSON.parse(await readFile(jobDump, 'utf8')) as BulkJob;
+}
+
+let seedClock = 0;
+
+/**
+ * Insert an owned Markdown artifact straight into the repository so the large fixtures below
+ * stay fast. Rising timestamps give the listing (ordered by `updated_at`) a deterministic order.
+ */
+async function seedMarkdown(h: Harness, ownerId: string, slug: string, folderId: string | null = null): Promise<string> {
+  const id = crypto.randomUUID();
+  const title = `Bulk doc ${slug}`;
+  const content = `# ${title}\n\nBody.\n`;
+  const createdAt = Date.now() + (seedClock += 1);
+  await h.repo.insertArtifact({ id, slug, ownerId, type: 'text/markdown', title, capabilities: [], createdAt });
+  await h.repo.insertVersion({
+    id: crypto.randomUUID(),
+    artifactId: id,
+    version: 1,
+    title,
+    type: 'text/markdown',
+    content,
+    contentSha256: '0'.repeat(64),
+    byteSize: Buffer.byteLength(content),
+    capabilities: [],
+    createdBy: ownerId,
+    createdVia: 'web',
+    createdAt,
+  });
+  if (folderId) await h.repo.setArtifactFolder(id, folderId, createdAt);
+  return id;
+}
+
+/** Every `exports.bulk` audit row, newest first. */
+async function bulkAudits(h: Harness): Promise<ReturnType<Harness['repo']['listAudit']>> {
+  return h.repo.listAudit({ action: 'exports.bulk' });
+}
+
+describe('bulk export pagination and limits (EX-2)', () => {
+  it('exports every owned artifact across listing pages, up to the 200-artifact ceiling', async () => {
+    harness = await createHarness({ env: exportEnv() });
+    const owner = await signIn(harness, 'export-bulk-pages@example.com');
+    const slugs: string[] = [];
+    const slugAt = (index: number): string => `bulk-page-${String(index + 1).padStart(3, '0')}`;
+
+    // 0: an empty scope is an invalid request, not an empty archive.
+    const empty = await bulkExport(harness, owner, 'mine');
+    expect(empty.status).toBe(400);
+    expect(empty.json).toMatchObject({ error: 'invalid_request' });
+    expect(await bulkAudits(harness)).toHaveLength(0);
+
+    // Each size adds just the artifacts missing from the previous one; 100 is one listing page.
+    const sizes = [1, 99, 100, 101, 199, 200];
+    let seeded = 0;
+    let successfulExports = 0;
+    for (const total of sizes) {
+      while (slugs.length < total) slugs.push(slugAt(slugs.length));
+      for (const slug of slugs.slice(seeded)) await seedMarkdown(harness, owner.userId, slug);
+      seeded = slugs.length;
+
+      const response = await bulkExport(harness, owner, 'mine');
+      expect(response.status, `${total} artifacts`).toBe(200);
+      expect(response.headers.get('content-disposition')).toBe('attachment; filename="curio-export.zip"');
+      // One entry per artifact, none missing and none twice, each holding that artifact's content.
+      const entries = await zipFileEntries(response.bytes);
+      expect(entries, `${total} artifacts`).toEqual(slugs.map((slug) => `curio-export/${slug}/v1/content.md`).sort());
+      const zip = await JSZip.loadAsync(response.bytes);
+      for (const slug of slugs) {
+        expect(await zip.file(`curio-export/${slug}/v1/content.md`)?.async('string')).toBe(`# Bulk doc ${slug}\n\nBody.\n`);
+      }
+      // The audit row names exactly what the archive holds.
+      successfulExports += 1;
+      const audits = await bulkAudits(harness);
+      expect(audits).toHaveLength(successfulExports);
+      expect(audits[0]?.details).toMatchObject({ scope: 'mine', artifacts: total });
+      expect(entries).toHaveLength(Number(audits[0]?.details?.artifacts));
+    }
+
+    // 201: refused before any worker job, naming the limit and the observed count. No truncated ZIP.
+    slugs.push(slugAt(200));
+    await seedMarkdown(harness, owner.userId, slugs[200]!);
+    const refused = await bulkExport(harness, owner, 'mine');
+    expect(refused.status).toBe(413);
+    expect(refused.headers.get('content-type')).toContain('application/json');
+    expect(refused.json).toMatchObject({
+      error: 'payload_too_large',
+      limit: MAX_BULK_ARTIFACTS,
+      observed: 201,
+    });
+    expect(String(refused.json?.message)).toContain(`${MAX_BULK_ARTIFACTS} artifacts`);
+    expect(String(refused.json?.message)).toContain('201');
+    expect(await bulkAudits(harness)).toHaveLength(successfulExports);
+  });
+
+  it('includes direct, group, and folder-shared artifacts the caller can download and skips the rest silently', async () => {
+    harness = await createHarness({ env: exportEnv() });
+    const h = harness;
+    const owner = await signIn(h, 'bulk-share-owner@example.com');
+    const reader = await signIn(h, 'bulk-share-reader@example.com');
+    const outsider = await signIn(h, 'bulk-share-outsider@example.com');
+
+    const groupOf = async (name: string, memberIds: string[]): Promise<string> => {
+      const id = crypto.randomUUID();
+      await h.repo.insertGroup({
+        id,
+        name,
+        externalId: null,
+        source: 'local',
+        createdAt: Date.now(),
+        updatedAt: Date.now(),
+      });
+      for (const userId of memberIds) await h.repo.addGroupMember({ groupId: id, userId, addedAt: Date.now() });
+      return id;
+    };
+    const grantGroup = async (artifactId: string, groupId: string, role: string): Promise<void> => {
+      await h.repo.upsertGrant({
+        id: crypto.randomUUID(),
+        artifactId,
+        folderId: null,
+        principalKind: 'group',
+        principal: groupId,
+        role,
+        status: 'active',
+        invitedBy: null,
+        invitedAt: Date.now(),
+        acceptedAt: Date.now(),
+        expiresAt: null,
+      });
+    };
+    /** A folder owned by the owner, optionally shared with the reader through a folder grant. */
+    const folderOf = async (name: string, role: string | null): Promise<string> => {
+      const id = crypto.randomUUID();
+      await h.repo.insertFolder({ id, name, parentId: null, ownerId: owner.userId, createdAt: Date.now() });
+      if (role) {
+        await h.repo.upsertFolderGrant({
+          id: crypto.randomUUID(),
+          folderId: id,
+          principalKind: 'email',
+          principal: reader.email,
+          role,
+          status: 'active',
+          invitedBy: owner.userId,
+          invitedAt: Date.now(),
+          expiresAt: null,
+        });
+      }
+      return id;
+    };
+
+    const editorsGroup = await groupOf('bulk-editors', [reader.userId]);
+    const viewersGroup = await groupOf('bulk-viewers', [reader.userId]);
+    const othersGroup = await groupOf('bulk-others', [outsider.userId]);
+    const editorFolder = await folderOf('bulk-editable', 'editor');
+    const viewerFolder = await folderOf('bulk-readable', 'viewer');
+    const privateFolder = await folderOf('bulk-private', null);
+
+    /**
+     * Seed an artifact owned by the owner and file its slug under the outcome the reader's
+     * export must produce. `setup` applies the share after the artifact row exists.
+     */
+    const included: string[] = [];
+    const withheld: string[] = [];
+    const share = async (
+      slug: string,
+      downloadable: boolean,
+      folderId: string | null = null,
+      setup: (artifactId: string) => Promise<void> = async () => undefined,
+    ): Promise<void> => {
+      await setup(await seedMarkdown(h, owner.userId, slug, folderId));
+      (downloadable ? included : withheld).push(slug);
+    };
+
+    // Direct grants: contributor and above can download; a viewer cannot.
+    await share('share-direct-contributor', true, null, (id) => grant(h, id, reader.email, 'contributor'));
+    await share('share-direct-editor', true, null, (id) => grant(h, id, reader.email, 'editor'));
+    await share('share-direct-viewer', false, null, (id) => grant(h, id, reader.email, 'viewer'));
+    // Group grants count for members only.
+    await share('share-group-editor', true, null, (id) => grantGroup(id, editorsGroup, 'editor'));
+    await share('share-group-viewer', false, null, (id) => grantGroup(id, viewersGroup, 'viewer'));
+    await share('share-group-outsider', false, null, (id) => grantGroup(id, othersGroup, 'editor'));
+    // Folder grants are inherited by every artifact in the folder; the strongest role wins.
+    await share('share-folder-editor', true, editorFolder);
+    await share('share-folder-viewer', false, viewerFolder);
+    await share(
+      'share-folder-editor-direct-viewer',
+      true,
+      editorFolder,
+      (id) => grant(h, id, reader.email, 'viewer'),
+    );
+    await share('share-folder-private', false, privateFolder);
+    // Never shared with the reader at all.
+    withheld.push('share-stranger');
+    await seedMarkdown(h, outsider.userId, 'share-stranger');
+
+    const response = await bulkExport(harness, reader, 'shared');
+    expect(response.status, JSON.stringify(response.json)).toBe(200);
+    // The archive holds exactly the downloadable shared artifacts, each once.
+    const entries = await zipFileEntries(response.bytes);
+    expect(entries).toEqual(included.map((slug) => `curio-export/${slug}/v1/content.md`).sort());
+    expect(entries).toHaveLength(included.length);
+    const audits = await bulkAudits(harness);
+    expect(audits).toHaveLength(1);
+    expect(audits[0]?.details).toMatchObject({ scope: 'shared', artifacts: included.length });
+    expect(entries).toHaveLength(Number(audits[0]?.details?.artifacts));
+
+    // Non-disclosure: nothing the reader cannot download appears in the archive or its audit row.
+    const exposed = `${entries.join('\n')}${JSON.stringify(audits[0]?.details)}`;
+    for (const slug of withheld) expect(exposed, slug).not.toContain(slug);
+  });
+
+  it('never counts or names non-downloadable shared artifacts when refusing an oversized export', async () => {
+    const worker = await recordingWorker();
+    harness = await createHarness({ env: { EXPORT_WORKER_ENTRY: worker.entry } });
+    const owner = await signIn(harness, 'bulk-share-cap-owner@example.com');
+    const reader = await signIn(harness, 'bulk-share-cap-reader@example.com');
+    const outsider = await signIn(harness, 'bulk-share-cap-outsider@example.com');
+
+    const downloadable: string[] = [];
+    for (let index = 0; index < MAX_BULK_ARTIFACTS; index += 1) {
+      const slug = `bulk-cap-ok-${index}`;
+      await grant(harness, await seedMarkdown(harness, owner.userId, slug), reader.email, 'contributor');
+      downloadable.push(slug);
+    }
+    // Shared with the reader, but view-only: they are neither exported nor counted toward the ceiling.
+    const viewOnly: string[] = [];
+    for (let index = 0; index < 3; index += 1) {
+      const slug = `bulk-cap-viewer-${index}`;
+      await grant(harness, await seedMarkdown(harness, owner.userId, slug), reader.email, 'viewer');
+      viewOnly.push(slug);
+    }
+    // Never shared with the reader at all.
+    await seedMarkdown(harness, outsider.userId, 'bulk-cap-stranger');
+
+    // 200 downloadable artifacts export, although the reader can see 203 shared ones.
+    const allowed = await bulkExport(harness, reader, 'shared');
+    expect(allowed.status, JSON.stringify(allowed.json)).toBe(200);
+    expect((await recordedJob(worker.jobDump)).artifacts).toHaveLength(MAX_BULK_ARTIFACTS);
+
+    // The 201st downloadable artifact tips the scope over the ceiling.
+    await grant(
+      harness,
+      await seedMarkdown(harness, owner.userId, 'bulk-cap-ok-200'),
+      reader.email,
+      'contributor',
+    );
+    const refused = await bulkExport(harness, reader, 'shared');
+    expect(refused.status).toBe(413);
+    expect(refused.json).toMatchObject({
+      error: 'payload_too_large',
+      limit: MAX_BULK_ARTIFACTS,
+      observed: MAX_BULK_ARTIFACTS + 1,
+    });
+
+    // Non-disclosure: the refusal names neither the downloadable nor the withheld artifacts.
+    const serialized = JSON.stringify(refused.json);
+    for (const slug of [...downloadable, ...viewOnly, 'bulk-cap-stranger']) expect(serialized, slug).not.toContain(slug);
+    expect(serialized).not.toContain('Bulk doc');
+    expect(serialized).not.toContain(owner.email);
+    expect(serialized).not.toContain(outsider.email);
+    // The refused export produced no archive and no audit row.
+    expect(await bulkAudits(harness)).toHaveLength(1);
+  });
+
+  it('exports an artifact only once when a concurrent write moves it behind the listing cursor', async () => {
+    const worker = await recordingWorker();
+    harness = await createHarness({ env: { EXPORT_WORKER_ENTRY: worker.entry } });
+    const h = harness;
+    const owner = await signIn(harness, 'export-bulk-shift@example.com');
+    const slugs = Array.from({ length: 150 }, (_, index) => `bulk-shift-${String(index + 1).padStart(3, '0')}`);
+    const ids: string[] = [];
+    for (const slug of slugs) ids.push(await seedMarkdown(harness, owner.userId, slug));
+
+    const listArtifacts = harness.repo.listArtifacts.bind(harness.repo);
+    const cursors: (string | undefined)[] = [];
+    let shifted: string[] = [];
+    let relisted = 0;
+    vi.spyOn(harness.repo, 'listArtifacts').mockImplementation(async (filter) => {
+      const page = await listArtifacts(filter);
+      cursors.push(filter.cursor);
+      if (cursors.length === 1) {
+        // Rows already returned on the first page are re-stamped with an older timestamp, as a
+        // concurrent restore or a replica with a slow clock would do. That moves them behind
+        // the cursor, so the next page lists them again.
+        shifted = page.items.slice(0, 3).map((item) => item.id);
+        for (const id of shifted) {
+          await h.db.run(sql`UPDATE artifacts SET updated_at = ${1} WHERE id = ${id}`);
+        }
+      } else {
+        relisted += page.items.filter((item) => shifted.includes(item.id)).length;
+      }
+      return page;
+    });
+
+    const response = await bulkExport(harness, owner, 'mine');
+    expect(response.status, JSON.stringify(response.json)).toBe(200);
+    // Two listing pages of 100 and 50, the second reached through the repository's keyset cursor.
+    expect(cursors).toHaveLength(2);
+    expect(cursors[0]).toBeUndefined();
+    expect(cursors[1]).toBeTruthy();
+    expect(relisted).toBe(3);
+    const job = await recordedJob(worker.jobDump);
+    const exported = job.artifacts.map((artifact) => artifact.slug);
+    expect(exported).toHaveLength(slugs.length);
+    expect(new Set(exported).size).toBe(slugs.length);
+    expect(exported.sort()).toEqual([...slugs].sort());
+    // The re-listed rows were exported once, from the page that first returned them.
+    for (const id of shifted) expect(exported.filter((slug) => slug === slugs[ids.indexOf(id)])).toHaveLength(1);
+    expect((await bulkAudits(harness))[0]?.details).toMatchObject({ artifacts: slugs.length });
+  });
+
+  it('skips artifacts whose current version disappears mid-export without failing or counting them', async () => {
+    const worker = await recordingWorker();
+    harness = await createHarness({ env: { EXPORT_WORKER_ENTRY: worker.entry } });
+    const h = harness;
+    const owner = await signIn(harness, 'export-bulk-vanished@example.com');
+    await seedMarkdown(harness, owner.userId, 'bulk-vanished-intact');
+    const alreadyGone = await seedMarkdown(harness, owner.userId, 'bulk-vanished-before');
+    const prunedMidExport = await seedMarkdown(harness, owner.userId, 'bulk-vanished-during');
+    const republished = await seedMarkdown(harness, owner.userId, 'bulk-vanished-republished');
+    // The row still lists this artifact, but its current version was deleted before the export.
+    expect(await harness.repo.deleteVersion(alreadyGone, 1)).toBe(true);
+
+    const findVersion = harness.repo.findVersion.bind(harness.repo);
+    const once = <T,>(action: () => Promise<T>): (() => Promise<void>) => {
+      let done = false;
+      return async () => {
+        if (!done) await action();
+        done = true;
+      };
+    };
+    const prune = once(async () => {
+      // Listed, then its current version is deleted before the export reads it.
+      await h.repo.deleteVersion(prunedMidExport, 1);
+    });
+    const republish = once(async () => {
+      // Listed at v1, then a new version is published before the export reads it.
+      await h.repo.insertVersion({
+        id: crypto.randomUUID(),
+        artifactId: republished,
+        version: 2,
+        title: 'Bulk doc bulk-vanished-republished',
+        type: 'text/markdown',
+        content: '# Bulk doc bulk-vanished-republished\n\nBody.\n',
+        contentSha256: '0'.repeat(64),
+        byteSize: 64,
+        capabilities: [],
+        createdBy: owner.userId,
+        createdVia: 'web',
+        createdAt: Date.now(),
+      });
+      await h.db.run(sql`UPDATE artifacts SET current_version = ${2} WHERE id = ${republished}`);
+    });
+    vi.spyOn(harness.repo, 'findVersion').mockImplementation(async (artifactId, version) => {
+      if (artifactId === prunedMidExport) await prune();
+      if (artifactId === republished && version === 1) await republish();
+      return findVersion(artifactId, version);
+    });
+
+    const response = await bulkExport(harness, owner, 'mine');
+    expect(response.status, JSON.stringify(response.json)).toBe(200);
+    const job = await recordedJob(worker.jobDump);
+    // The two vanished versions are left out quietly; the republished artifact exports the
+    // version that was current when it was listed.
+    expect(job.artifacts.map((artifact) => `${artifact.slug}@v${artifact.version}`).sort()).toEqual([
+      'bulk-vanished-intact@v1',
+      'bulk-vanished-republished@v1',
+    ]);
+    expect((await bulkAudits(harness))[0]?.details).toMatchObject({ artifacts: 2 });
+  });
+
+  it('refuses a finished ZIP above MAX_DOWNLOAD_BYTES without auditing an export', async () => {
+    const worker = await recordingWorker();
+    harness = await createHarness({
+      env: { EXPORT_WORKER_ENTRY: worker.entry, MAX_DOWNLOAD_BYTES: String(worker.zipBytes - 1) },
+    });
+    const owner = await signIn(harness, 'export-bulk-download-cap@example.com');
+    await seedMarkdown(harness, owner.userId, 'bulk-download-cap');
+
+    const response = await bulkExport(harness, owner, 'mine');
+    expect(response.status).toBe(413);
+    expect(response.json).toMatchObject({
+      error: 'payload_too_large',
+      limit: worker.zipBytes - 1,
+      observed: worker.zipBytes,
+    });
+    expect(await bulkAudits(harness)).toHaveLength(0);
   });
 });

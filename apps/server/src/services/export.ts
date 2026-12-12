@@ -20,23 +20,27 @@ import {
   type ExportJob,
   type ExportResultMessage,
   type PdfExportOptions,
+  maxRole,
+  type Role,
 } from '@curio/shared';
 import type { AppConfig } from '../config.js';
 import type { Actor } from '../context.js';
 import type { ArtifactVersion } from '../db/types.js';
-import type { Repo } from '../db/repo.js';
+import type { ArtifactSummaryRow, Repo } from '../db/repo.js';
 import type { Logger } from '../logger.js';
 import { recordAudit } from './audit.js';
 import type { AssetStore } from './assetStore.js';
 import { uuid } from './crypto.js';
 import { ServiceError, invalidRequest, payloadTooLarge } from './errors.js';
-import type { PolicyService } from './policy.js';
-import { assertCan, loadVersion, resolveAccess } from './sharing.js';
+import type { PolicyService, PolicyValues } from './policy.js';
+import { assertCan, folderRoleMap, groupIdsForActor, loadVersion, resolveAccess } from './sharing.js';
 import type { ArtifactService } from './artifacts.js';
 import { buildStandaloneHtml, sanitizeRenderedHtmlSnapshot } from './standaloneHtml.js';
 
 export const MAX_BULK_ARTIFACTS = 200;
 export const MAX_BULK_RAW_BYTES = 64 * 1024 * 1024;
+/** Listing page size for bulk exports; the repository never returns more than 100 rows per page. */
+const BULK_EXPORT_PAGE_SIZE = 100;
 /** Total bytes of clean uploaded assets inlined into one export; larger blobs are skipped, never fatal. */
 export const MAX_EXPORT_ASSET_BYTES = 16 * 1024 * 1024;
 const MAX_STDIO_BYTES = 512 * 1024 * 1024;
@@ -191,6 +195,16 @@ function payloadFor(version: ArtifactVersion, slug: string): ExportArtifactPaylo
     content: version.content,
     files: version.files,
   };
+}
+
+/** Whether the caller may download a shared artifact under `role`; a refusal is a silent skip, never an error. */
+function canDownload(item: ArtifactSummaryRow, role: Role | null, policy: PolicyValues): boolean {
+  try {
+    assertCan({ artifact: item, role, anonymous: false, viaPublicLink: false, grant: null }, 'download', policy);
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 /** Default vendor bundle directory (`apps/server/vendor`, or `VENDOR_DIR` in container images). */
@@ -633,49 +647,84 @@ export class ExportService {
     };
   }
 
-  /** Bulk ZIP of the caller's artifacts (EX-2). */
+  /**
+   * Bulk ZIP of the caller's artifacts (EX-2). The listing follows the repository's keyset
+   * cursor through every authorized page, so a library larger than one page is exported whole.
+   *
+   * Only artifacts the caller may download are ever read: owned artifacts, plus shared ones
+   * that pass the `download` check. Shared artifacts the caller can merely read, and artifacts
+   * whose current version disappears mid-export, are skipped silently. That is deliberate
+   * non-disclosure (AC-8): the caller learns nothing about them, not even a count, and they do
+   * not use up the artifact ceiling.
+   */
   async exportBulk(actor: Actor, options: { scope?: 'mine' | 'shared' } = {}): Promise<ExportOutput> {
     if (!actor.userId) throw invalidRequest('Sign in to export your library.');
     const policy = await this.deps.policy.get();
     const scope = options.scope ?? 'mine';
     const emails = await this.deps.repo.allEmailsForUser(actor.userId);
-    // Defense in depth for AI-3: the REST layer refuses artifact-scoped tokens on library-wide
-    // exports, and the query stays allowlisted even if another caller reaches this method.
-    const listed = await this.deps.repo.listArtifacts({
-      scope,
-      userId: actor.userId,
-      emails,
-      limit: MAX_BULK_ARTIFACTS,
-      ...(actor.artifactScope ? { slugs: actor.artifactScope } : {}),
-    });
+    // AC-7: "shared" matches the gallery (ArtifactService.list): grants to any verified
+    // email, group grants, and the roles inherited from grants on containing folders.
+    const groupIds = scope === 'shared' ? await groupIdsForActor(this.deps.repo, actor) : [];
+    const folderRoles =
+      scope === 'shared' ? await folderRoleMap(this.deps.repo, emails, Date.now(), groupIds) : new Map<string, Role>();
+
+    const downloadable: ArtifactSummaryRow[] = [];
+    const seen = new Set<string>();
+    let cursor: string | undefined;
+    for (;;) {
+      // Defense in depth for AI-3: the REST layer refuses artifact-scoped tokens on library-wide
+      // exports, and the query stays allowlisted even if another caller reaches this method.
+      const page = await this.deps.repo.listArtifacts({
+        scope,
+        userId: actor.userId,
+        emails,
+        limit: BULK_EXPORT_PAGE_SIZE,
+        ...(cursor ? { cursor } : {}),
+        ...(scope === 'shared' ? { folderIds: [...folderRoles.keys()], groupIds } : {}),
+        ...(actor.artifactScope ? { slugs: actor.artifactScope } : {}),
+      });
+      for (const item of page.items) {
+        // A concurrent edit can move an already-listed row onto a later page; it is exported once.
+        if (seen.has(item.id)) continue;
+        seen.add(item.id);
+        if (item.ownerId !== actor.userId) {
+          // Shared artifacts only export when the caller can download them.
+          const role = item.folderId ? maxRole(item.role as Role, folderRoles.get(item.folderId) ?? null) : (item.role as Role);
+          if (!canDownload(item, role, policy)) continue;
+        }
+        downloadable.push(item);
+      }
+      if (!page.nextCursor || page.items.length === 0) break;
+      cursor = page.nextCursor;
+    }
+
     const artifacts: ExportArtifactPayload[] = [];
     let totalRawBytes = 0;
-    for (const item of listed.items) {
-      if (item.ownerId !== actor.userId) {
-        // Shared artifacts only export when the caller can download them.
-        try {
-          assertCan({ artifact: item, role: item.role as never, anonymous: false, viaPublicLink: false, grant: null }, 'download', policy);
-        } catch {
-          continue;
-        }
-      }
+    for (const item of downloadable) {
+      // The current version can be pruned or deleted between listing and loading; skip it quietly.
       const version = await this.deps.repo.findVersion(item.id, item.currentVersion);
-      if (version) {
-        let itemBytes = version.content ? Buffer.byteLength(version.content, 'utf8') : 0;
-        if (version.files) {
-          for (const content of Object.values(version.files)) {
-            itemBytes += Buffer.byteLength(content, 'utf8');
-          }
-        }
-        totalRawBytes += itemBytes;
-        if (totalRawBytes > MAX_BULK_RAW_BYTES) {
-          throw payloadTooLarge(
-            `Bulk export input is ${totalRawBytes} bytes, exceeding the configured limit of ${MAX_BULK_RAW_BYTES} bytes (64 MiB).`,
-            { limit: MAX_BULK_RAW_BYTES, observed: totalRawBytes },
-          );
-        }
-        artifacts.push(payloadFor(version, item.slug));
+      if (!version) continue;
+      if (artifacts.length >= MAX_BULK_ARTIFACTS) {
+        // Never a truncated archive: refuse before any worker job is built.
+        throw payloadTooLarge(
+          `Bulk export found ${downloadable.length} downloadable artifacts in this scope, exceeding the limit of ${MAX_BULK_ARTIFACTS} artifacts per export. Remove artifacts you no longer need from this scope, then try again.`,
+          { limit: MAX_BULK_ARTIFACTS, observed: downloadable.length },
+        );
       }
+      let itemBytes = version.content ? Buffer.byteLength(version.content, 'utf8') : 0;
+      if (version.files) {
+        for (const content of Object.values(version.files)) {
+          itemBytes += Buffer.byteLength(content, 'utf8');
+        }
+      }
+      totalRawBytes += itemBytes;
+      if (totalRawBytes > MAX_BULK_RAW_BYTES) {
+        throw payloadTooLarge(
+          `Bulk export input is ${totalRawBytes} bytes, exceeding the configured limit of ${MAX_BULK_RAW_BYTES} bytes (64 MiB).`,
+          { limit: MAX_BULK_RAW_BYTES, observed: totalRawBytes },
+        );
+      }
+      artifacts.push(payloadFor(version, item.slug));
     }
     if (artifacts.length === 0) throw invalidRequest('There are no artifacts to export in that scope.');
     const job: ExportJob = {
