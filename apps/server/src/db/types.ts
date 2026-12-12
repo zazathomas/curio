@@ -114,6 +114,22 @@ export interface PendingAction {
   resolution: PendingActionResolution | null;
 }
 
+/**
+ * Optional 24-hour idempotency row for one principal/operation/key. `reference_json` holds the
+ * minimal ids/slugs/versions needed to rebuild a response; `input_hash` covers the normalized
+ * operation, target and payload so the same key with different input fails with 409.
+ */
+export interface IdempotencyRecord {
+  principalId: string;
+  operation: string;
+  key: string;
+  inputHash: string;
+  target: string | null;
+  referenceJson: string;
+  createdAt: number;
+  expiresAt: number;
+}
+
 export interface Artifact {
   id: string;
   slug: string;

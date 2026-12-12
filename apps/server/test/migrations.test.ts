@@ -237,6 +237,32 @@ describe('additive Phase 4 migrations (0016-0019)', () => {
   });
 });
 
+it('adds content-free idempotency records keyed per principal, operation and key', async () => {
+  const created = await dialectDbs();
+  if (!created) return;
+  db = created.db;
+  await runMigrations(db);
+  const now = Date.now();
+  await db.run(sql`INSERT INTO users (id, email, created_at, is_operator) VALUES ('idem-user', 'idem@example.com', ${now}, ${false})`);
+  const insert = () => db!.run(sql`INSERT INTO idempotency_records
+    (principal_id, operation, idempotency_key, input_hash, target, reference_json, created_at, expires_at)
+    VALUES ('idem-user', 'artifact.create', 'retry-key', 'hash', NULL, '{"slug":"doc"}', ${now}, ${now + 86_400_000})`);
+  await insert();
+  await expect(insert()).rejects.toBeTruthy();
+  const rows = await db.all<Record<string, unknown>>(sql`SELECT * FROM idempotency_records`);
+  expect(rows).toHaveLength(1);
+  expect(String(rows[0]?.reference_json)).toBe('{"slug":"doc"}');
+  // A distinct principal or operation may reuse the same caller key.
+  await db.run(sql`INSERT INTO users (id, email, created_at, is_operator) VALUES ('idem-user-2', 'idem2@example.com', ${now}, ${false})`);
+  await db.run(sql`INSERT INTO idempotency_records
+    (principal_id, operation, idempotency_key, input_hash, target, reference_json, created_at, expires_at)
+    VALUES ('idem-user-2', 'artifact.create', 'retry-key', 'hash', NULL, '{}', ${now}, ${now + 86_400_000})`);
+  await db.run(sql`INSERT INTO idempotency_records
+    (principal_id, operation, idempotency_key, input_hash, target, reference_json, created_at, expires_at)
+    VALUES ('idem-user', 'artifact.fork', 'retry-key', 'hash', 'source', '{}', ${now}, ${now + 86_400_000})`);
+  expect(await db.all(sql`SELECT * FROM idempotency_records`)).toHaveLength(3);
+});
+
 it('backfills last_success_at only when the legacy attempt proves a success', async () => {
   const created = await dialectDbs();
   if (!created) return;

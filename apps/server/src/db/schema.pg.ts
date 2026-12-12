@@ -601,3 +601,24 @@ export const artifactDependencies = pgTable(
     index('idx_artifact_dependencies_source').on(table.sourceArtifactId),
   ],
 );
+
+/* ------------- Optional 24-hour idempotency for retried mutations ------------- */
+
+/** One minimal replay reference per (principal, operation, key); content-free by design. */
+export const idempotencyRecords = pgTable(
+  'idempotency_records',
+  {
+    principalId: text('principal_id').notNull(),
+    operation: text('operation').notNull(),
+    key: text('idempotency_key').notNull(),
+    inputHash: text('input_hash').notNull(),
+    target: text('target'),
+    referenceJson: text('reference_json').notNull(),
+    createdAt: bigint('created_at', { mode: 'number' }).notNull(),
+    expiresAt: bigint('expires_at', { mode: 'number' }).notNull(),
+  },
+  (table) => [
+    primaryKey({ columns: [table.principalId, table.operation, table.key] }),
+    index('idx_idempotency_records_expires').on(table.expiresAt),
+  ],
+);
