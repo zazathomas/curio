@@ -12,6 +12,7 @@ import { createContext, runInContext } from 'node:vm';
 import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import type { BrowserCheckDiagnostics } from '@curio/shared/schemas';
 import { buildCurioBootstrap } from '../../server/src/services/render.js';
 import { ApiError, type RenderDoc } from '../src/lib/api';
 import {
@@ -25,6 +26,7 @@ import {
   checkTelemetrySchema,
   describeFrame,
   describeRun,
+  describeSymptom,
   fetchBrowserChecks,
   runCheckFrame,
   submitBrowserChecks,
@@ -102,8 +104,12 @@ function fakeFrame(): FakeFrame {
   };
 }
 
-/** Answer the parent's layout measure automatically with the given extents. */
-function answerLayout(port: MessagePort, measure: { inner?: number; scroll?: number } = { inner: 1280, scroll: 1280 }): void {
+/** Answer the parent's layout measure automatically with the given extents and diagnostics. */
+function answerLayout(
+  port: MessagePort,
+  measure: { inner?: number; scroll?: number } = { inner: 1280, scroll: 1280 },
+  diagnostics?: BrowserCheckDiagnostics,
+): void {
   port.onmessage = (event) => {
     const data = event.data as { type?: string; request_id?: string };
     if (data.type === 'curio:check-layout' && data.request_id) {
@@ -115,10 +121,26 @@ function answerLayout(port: MessagePort, measure: { inner?: number; scroll?: num
         scroll_width: measure.scroll,
         inner_height: 800,
         scroll_height: 600,
+        ...(diagnostics ? { diagnostics } : {}),
       });
     }
   };
   port.start();
+}
+
+function diagnostics(overrides: Partial<BrowserCheckDiagnostics> = {}): BrowserCheckDiagnostics {
+  return {
+    visible_text_chars: 24,
+    visible_media: 0,
+    sampled_nodes: 8,
+    truncated: false,
+    interactive_total: 0,
+    interactive_unnamed: 0,
+    images_total: 0,
+    images_without_alt: 0,
+    lang_missing: false,
+    ...overrides,
+  };
 }
 
 async function frameWithReady(options: { ready?: boolean; observeMs?: number } = {}): Promise<{
@@ -334,6 +356,143 @@ describe('runCheckFrame', () => {
     expect((await fitting.handle.result).outcome).toBe('pass');
   });
 
+  it('reports a blank render as an error without claiming why, and keeps accessibility hints advisory', async () => {
+    const blankFrame = fakeFrame();
+    const blankHandle = runCheckFrame(blankFrame.element, 'desktop', { readyTimeoutMs: 60, observeMs: 5, layoutTimeoutMs: 30, blankConfirmMs: 5 });
+    blankFrame.load();
+    const blankPort = blankFrame.port();
+    answerLayout(blankPort, { inner: 1280, scroll: 1280 }, diagnostics({ visible_text_chars: 0, visible_media: 0, sampled_nodes: 4 }));
+    blankPort.postMessage({ type: 'curio:ready' });
+    const blank = await blankHandle.result;
+    expect(blank).toMatchObject({ status: 'completed', outcome: 'error', error: { category: 'other', line: null, column: null } });
+    if (blank.status !== 'completed') return;
+    expect(blank.symptoms).toEqual([
+      {
+        kind: 'blank',
+        category: 'other',
+        detail: 'No visible text or media was rendered (4 nodes sampled).',
+        line: null,
+        column: null,
+      },
+    ]);
+    expect(describeFrame(blank).lines).toEqual(['The preview rendered no visible text or media. No visible text or media was rendered (4 nodes sampled).']);
+    expect(buildSubmitInput(3, blank, { ...blank, viewport: 'mobile' })).toMatchObject({
+      desktop: { outcome: 'error', error: { category: 'other' } },
+    });
+
+    // A rendered artifact with accessible-name hints is still a pass: the heuristic never
+    // decides the outcome, and only counts (never names, text or selectors) left the frame.
+    const hintFrame = fakeFrame();
+    const hintHandle = runCheckFrame(hintFrame.element, 'mobile', { readyTimeoutMs: 60, observeMs: 5, layoutTimeoutMs: 30 });
+    hintFrame.load();
+    const hintPort = hintFrame.port();
+    answerLayout(
+      hintPort,
+      { inner: 390, scroll: 390 },
+      diagnostics({ interactive_total: 2, interactive_unnamed: 1, images_total: 1, images_without_alt: 1, lang_missing: true }),
+    );
+    hintPort.postMessage({ type: 'curio:ready' });
+    const hinted = await hintHandle.result;
+    expect(hinted).toMatchObject({ status: 'completed', outcome: 'pass', error: null });
+    if (hinted.status !== 'completed') return;
+    expect(hinted.symptoms).toEqual([
+      {
+        kind: 'accessibility',
+        category: 'other',
+        detail: '1 of 2 interactive controls without an accessible name, 1 of 1 image without alt text, no document language',
+        line: null,
+        column: null,
+        advisory: true,
+      },
+    ]);
+    expect(describeFrame(hinted).headline).toBe(
+      `Started without errors. Observed for ${CHECK_OBSERVE_MS / 1000} s after it started. Accessibility hints are shown below and do not affect the outcome.`,
+    );
+    expect(describeFrame(hinted).lines).toEqual([
+      'Accessibility hint, not a conformance check: 1 of 2 interactive controls without an accessible name, 1 of 1 image without alt text, no document language.',
+    ]);
+    expect(buildSubmitInput(3, { ...hinted, viewport: 'desktop' } as CheckFrameResult, hinted)).toMatchObject({
+      desktop: { outcome: 'pass', error: null },
+      mobile: { outcome: 'pass', error: null },
+    });
+  });
+
+  it('never calls a truncated sample or a late-visible preview blank', async () => {
+    // A capped sample can stop before visible content: zero counts plus truncation is not a blank run.
+    const truncatedFrame = fakeFrame();
+    const truncatedHandle = runCheckFrame(truncatedFrame.element, 'desktop', { readyTimeoutMs: 60, observeMs: 5, layoutTimeoutMs: 30, blankConfirmMs: 5 });
+    truncatedFrame.load();
+    const truncatedPort = truncatedFrame.port();
+    let truncatedProbes = 0;
+    truncatedPort.onmessage = (event) => {
+      const data = event.data as { type?: string; request_id?: string };
+      if (data.type !== 'curio:check-layout' || !data.request_id) return;
+      truncatedProbes += 1;
+      truncatedPort.postMessage({
+        type: 'curio:check-layout-result',
+        request_id: data.request_id,
+        ok: true,
+        inner_width: 1280,
+        scroll_width: 1280,
+        diagnostics: diagnostics({ visible_text_chars: 0, visible_media: 0, sampled_nodes: 500, truncated: true }),
+      });
+    };
+    truncatedPort.start();
+    truncatedPort.postMessage({ type: 'curio:ready' });
+    const truncated = await truncatedHandle.result;
+    expect(truncated).toMatchObject({ status: 'completed', outcome: 'pass', error: null, symptoms: [] });
+    // No confirmation probe is issued for a truncated sample: the first answer is already inconclusive.
+    expect(truncatedProbes).toBe(1);
+
+    // Content painted just after the observation window is visible to the one confirmation probe,
+    // so the first blank-looking answer is never recorded as an error.
+    const lateFrame = fakeFrame();
+    const lateHandle = runCheckFrame(lateFrame.element, 'desktop', { readyTimeoutMs: 60, observeMs: 5, layoutTimeoutMs: 30, blankConfirmMs: 5 });
+    lateFrame.load();
+    const latePort = lateFrame.port();
+    let lateProbes = 0;
+    latePort.onmessage = (event) => {
+      const data = event.data as { type?: string; request_id?: string };
+      if (data.type !== 'curio:check-layout' || !data.request_id) return;
+      lateProbes += 1;
+      latePort.postMessage({
+        type: 'curio:check-layout-result',
+        request_id: data.request_id,
+        ok: true,
+        inner_width: 1280,
+        scroll_width: 1280,
+        diagnostics:
+          lateProbes === 1
+            ? diagnostics({ visible_text_chars: 0, visible_media: 0, sampled_nodes: 3 })
+            : diagnostics({ visible_text_chars: 12, sampled_nodes: 3 }),
+      });
+    };
+    latePort.start();
+    latePort.postMessage({ type: 'curio:ready' });
+    const late = await lateHandle.result;
+    expect(late).toMatchObject({ status: 'completed', outcome: 'pass', error: null, symptoms: [] });
+    expect(lateProbes).toBe(2);
+  });
+
+  it('distinguishes a missing script or stylesheet dependency from a plain resource failure', async () => {
+    const { frame, handle } = await frameWithReady({ observeMs: 30 });
+    frame.port().postMessage({ type: 'curio:resource-error', tag: 'script' });
+    const result = await handle.result;
+    expect(result).toMatchObject({ status: 'completed', outcome: 'error', error: { category: 'resource' } });
+    if (result.status !== 'completed') return;
+    expect(result.symptoms[0]).toMatchObject({ kind: 'dependency', category: 'resource', detail: 'script' });
+    expect(result.symptoms.map(describeSymptom)).toEqual([
+      'A script dependency failed to load; a vendored module or bundle file may be missing.',
+    ]);
+    const stylesheet = await frameWithReady({ observeMs: 30 });
+    stylesheet.frame.port().postMessage({ type: 'curio:resource-error', tag: 'link' });
+    const css = await stylesheet.handle.result;
+    if (css.status !== 'completed') return;
+    expect(css.symptoms.map(describeSymptom)).toEqual([
+      'A stylesheet dependency failed to load; a vendored stylesheet may be missing.',
+    ]);
+  });
+
   it('denies every capability call without touching the network, and keeps denying after completion', async () => {
     const fetchSpy = vi.fn();
     vi.stubGlobal('fetch', fetchSpy);
@@ -406,7 +565,40 @@ describe('runCheckFrame', () => {
     expect(checkTelemetrySchema.safeParse({ type: 'curio:check-layout-result', request_id: 'l', ok: true, inner_width: 390 }).success).toBe(true);
     expect(checkTelemetrySchema.safeParse({ type: 'curio:check-layout-result', request_id: 'l', ok: true, inner_width: -1 }).success).toBe(false);
     expect(checkTelemetrySchema.safeParse({ type: 'curio:resource-error', tag: 'img', url: 'https://evil' }).success).toBe(false);
+    const bounded = diagnostics({ visible_text_chars: 12 });
+    expect(
+      checkTelemetrySchema.safeParse({ type: 'curio:check-layout-result', request_id: 'l', ok: true, diagnostics: bounded }).success,
+    ).toBe(true);
+    expect(
+      checkTelemetrySchema.safeParse({
+        type: 'curio:check-layout-result',
+        request_id: 'l',
+        ok: true,
+        diagnostics: diagnostics({ sampled_nodes: 500, visible_media: 500, interactive_total: 500, images_total: 500, visible_text_chars: 0 }),
+      }).success,
+    ).toBe(true);
+    // Diagnostics are counts and booleans only: one authored string or extra field rejects the message.
+    for (const smuggled of [
+      { ...bounded, text: 'artifact text' },
+      { ...bounded, visible_text_chars: -1 },
+      { ...bounded, interactive_unnamed: 1.5 },
+      { ...bounded, truncated: 'yes' },
+      { ...bounded, lang_missing: 'en' },
+      // Sample counts are capped at the 500-node walk and must stay internally consistent.
+      { ...bounded, sampled_nodes: 501 },
+      { ...bounded, visible_media: 501, sampled_nodes: 500 },
+      { ...bounded, interactive_total: 9 },
+      { ...bounded, interactive_unnamed: 2, interactive_total: 1 },
+      { ...bounded, images_total: 9 },
+      { ...bounded, images_without_alt: 2, images_total: 1 },
+      { ...bounded, visible_text_chars: 1, sampled_nodes: 0, visible_media: 0, interactive_total: 0, images_total: 0 },
+    ]) {
+      expect(
+        checkTelemetrySchema.safeParse({ type: 'curio:check-layout-result', request_id: 'l', ok: true, diagnostics: smuggled }).success,
+      ).toBe(false);
+    }
   });
+
 });
 
 /* ------------------------------------------------------------------ */
@@ -498,7 +690,7 @@ interface BootedBootstrap {
   errorCapture: boolean | undefined;
 }
 
-function bootBootstrap(capabilities: string[]): BootedBootstrap {
+function bootBootstrap(capabilities: string[], documentOverrides: Record<string, unknown> = {}): BootedBootstrap {
   const listeners: Record<string, { handler: (event: unknown) => void; capture?: boolean }[]> = {};
   const posted: unknown[] = [];
   const port: {
@@ -525,6 +717,7 @@ function bootBootstrap(capabilities: string[]): BootedBootstrap {
     addEventListener() {},
     documentElement: { scrollWidth: 1420, scrollHeight: 900 },
     body: { scrollWidth: 1400, scrollHeight: 880 },
+    ...documentOverrides,
   };
   const context = createContext({
     window,
@@ -532,7 +725,7 @@ function bootBootstrap(capabilities: string[]): BootedBootstrap {
     CustomEvent: class {
       constructor(public type: string, public init?: unknown) {}
     },
-    Map, Set, Object, Array, String, Number, Math, JSON, Date, Promise, TypeError, Error, isFinite, setTimeout, clearTimeout, console, NodeFilter: { SHOW_TEXT: 4 },
+    Map, Set, Object, Array, String, Number, Math, JSON, Date, Promise, TypeError, Error, isFinite, setTimeout, clearTimeout, console, NodeFilter: { SHOW_ELEMENT: 1, SHOW_TEXT: 4 },
   });
   const script = buildCurioBootstrap(capabilities).replace(/^<script>\n/, '').replace(/<\/script>$/, '');
   runInContext(script, context);
@@ -594,6 +787,17 @@ describe('bootstrap early-startup capture', () => {
       inner_height: 844,
       scroll_width: 1420,
       scroll_height: 900,
+      diagnostics: {
+        visible_text_chars: 0,
+        visible_media: 0,
+        sampled_nodes: 0,
+        truncated: false,
+        interactive_total: 0,
+        interactive_unnamed: 0,
+        images_total: 0,
+        images_without_alt: 0,
+        lang_missing: true,
+      },
     });
     // Unknown and unrelated requests still do nothing.
     boot.port.onmessage({ data: { type: 'curio:check-layout' } });
@@ -601,9 +805,112 @@ describe('bootstrap early-startup capture', () => {
     expect(boot.posted).toHaveLength(2);
   });
 
+  it('caps the DOM sample and reports truncation without sending a sampled string', () => {
+    // 600 visited nodes, all hidden elements or whitespace text: every node counts toward the
+    // cap, so an adversarial DOM cannot hide an unbounded scan behind invisible content.
+    const hidden = () => ({
+      nodeType: 1,
+      tagName: 'DIV',
+      getClientRects: () => [],
+      getAttribute: () => null,
+      matches: () => false,
+      childNodes: [],
+    });
+    const nodes = Array.from({ length: 600 }, (_, index) =>
+      index % 2 === 0
+        ? hidden()
+        : { nodeType: 3, nodeValue: '   ', parentElement: { tagName: 'P', getClientRects: () => [] } },
+    );
+    let next = 0;
+    const boot = bootBootstrap([], {
+      documentElement: { scrollWidth: 1280, scrollHeight: 800, getAttribute: () => 'en' },
+      createTreeWalker: () => ({ nextNode: () => nodes[next++] ?? null }),
+    });
+    boot.fire('message', { data: { type: 'curio:init' }, ports: [boot.port] });
+    if (!boot.port.onmessage) throw new Error('port handler missing');
+    boot.port.onmessage({ data: { type: 'curio:check-layout', request_id: 'layout-cap' } });
+    expect(boot.posted.at(-1)).toMatchObject({
+      type: 'curio:check-layout-result',
+      request_id: 'layout-cap',
+      diagnostics: {
+        visible_text_chars: 0,
+        visible_media: 0,
+        sampled_nodes: 500,
+        truncated: true,
+        interactive_total: 0,
+        interactive_unnamed: 0,
+        images_total: 0,
+        images_without_alt: 0,
+        lang_missing: false,
+      },
+    });
+    expect(JSON.stringify(boot.posted.at(-1))).not.toMatch(/artifact|accessible name|selector|https?:/i);
+  });
+
+  it('bounds oversized text before trimming and caps accessible-name lookups', () => {
+    const parent = { tagName: 'P', getClientRects: () => [{ width: 10, height: 10 }] };
+    const nodes = [{ nodeType: 3, nodeValue: 'x'.repeat(1_000_001), parentElement: parent }];
+    let next = 0;
+    const boot = bootBootstrap([], {
+      documentElement: { scrollWidth: 1280, scrollHeight: 800, getAttribute: () => 'en' },
+      createTreeWalker: () => ({ nextNode: () => nodes[next++] ?? null }),
+    });
+    boot.fire('message', { data: { type: 'curio:init' }, ports: [boot.port] });
+    if (!boot.port.onmessage) throw new Error('port handler missing');
+    boot.port.onmessage({ data: { type: 'curio:check-layout', request_id: 'layout-text' } });
+    expect(boot.posted.at(-1)).toMatchObject({
+      diagnostics: { sampled_nodes: 1, visible_text_chars: 1_000_000, truncated: true },
+    });
+
+    // A control with thousands of child nodes and thousands of aria-labelledby ids: the name
+    // heuristic reads only a bounded prefix and a bounded number of references.
+    let refCalls = 0;
+    const childNodes = new Proxy(
+      Array.from({ length: 1000 }, (_, index) => ({ nodeType: 3, nodeValue: index === 0 ? 'Save' : 'x' })),
+      {
+        get(target, property, receiver) {
+          if (typeof property === 'string' && /^\d+$/.test(property) && Number(property) >= 20) {
+            throw new Error('unbounded child traversal');
+          }
+          return Reflect.get(target, property, receiver);
+        },
+      },
+    );
+    const button = {
+      nodeType: 1,
+      tagName: 'BUTTON',
+      childNodes,
+      labels: undefined,
+      getClientRects: () => [{ width: 10, height: 10 }],
+      getAttribute: (name: string) => (name === 'aria-labelledby' ? 'ref '.repeat(10_000) : null),
+      matches: () => true,
+    };
+    let buttonNext = 0;
+    const buttonBoot = bootBootstrap([], {
+      documentElement: { scrollWidth: 1280, scrollHeight: 800, getAttribute: () => 'en' },
+      getElementById: () => {
+        refCalls += 1;
+        return null;
+      },
+      createTreeWalker: () => ({ nextNode: () => (buttonNext++ === 0 ? button : null) }),
+    });
+    buttonBoot.fire('message', { data: { type: 'curio:init' }, ports: [buttonBoot.port] });
+    if (!buttonBoot.port.onmessage) throw new Error('port handler missing');
+    buttonBoot.port.onmessage({ data: { type: 'curio:check-layout', request_id: 'layout-name' } });
+    expect(refCalls).toBeLessThanOrEqual(8);
+    expect(buttonBoot.posted.at(-1)).toMatchObject({
+      diagnostics: { sampled_nodes: 1, interactive_total: 1, interactive_unnamed: 0 },
+    });
+  });
+
   it('declares the bounds in source so the parent schema can never reject a startup failure', () => {
     const render = readFileSync(fileURLToPath(new URL('../../server/src/services/render.ts', import.meta.url)), 'utf8');
     expect(render).toContain('var OUTBOX_MAX = 50;');
+    // Diagnostics are bounded inside the frame: a sample cap, a text cap and counts only.
+    expect(render).toContain('var CHECK_SAMPLE_MAX = 500;');
+    expect(render).toContain('var CHECK_TEXT_MAX = 1000000;');
+    expect(render).toContain('function collectCheckDiagnostics()');
+    expect(render).toContain('result.diagnostics = diagnostics');
     expect(render).toContain('window.addEventListener("error", function (event) {');
     expect(render).toMatch(/send\(\{ type: "curio:resource-error", tag: clip\(String\(target\.tagName\)\.toLowerCase\(\), 32\) \}\);/);
     expect(render).toContain('message: clip(event.message || "Unknown error", 2000)');

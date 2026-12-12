@@ -48,12 +48,26 @@ export interface InboxReplayResult {
 }
 
 /**
+ * The inbox's read gate for a candidate artifact: live, non-public, and inside an
+ * artifact-scoped credential's allowlist. Exported so the handoff resource applies exactly
+ * the same private/public and scope restrictions when it exposes review work.
+ */
+export function inboxAccessibleArtifact(artifact: Artifact, actor: Actor, now: number): boolean {
+  return (
+    !artifact.public &&
+    artifact.deletedAt === null &&
+    !(artifact.expiresAt !== null && artifact.expiresAt <= now && !artifact.legalHold) &&
+    (!actor.artifactScope || actor.artifactScope.includes(artifact.slug))
+  );
+}
+
+/**
  * Role a non-owner holds on `artifact` through sharing only: `max(direct email or group grant,
  * inherited folder grant)`, counting active, unexpired grants that address one of the user's
  * emails or groups. Null when the artifact was never shared with them. Workspace-wide template
  * readability is deliberately not part of this: the inbox covers owned and shared artifacts.
  */
-function sharedRole(
+export function sharedRole(
   artifact: Artifact,
   emails: string[],
   groupIds: string[],
@@ -158,13 +172,7 @@ export class AgentInboxService {
     now: number,
   ): Promise<Map<string, string>> {
     const slugByArtifactId = new Map<string, string>();
-    const live = artifacts.filter(
-      (artifact) =>
-        !artifact.public &&
-        artifact.deletedAt === null &&
-        !(artifact.expiresAt !== null && artifact.expiresAt <= now && !artifact.legalHold) &&
-        (!actor.artifactScope || actor.artifactScope.includes(artifact.slug)),
-    );
+    const live = artifacts.filter((artifact) => inboxAccessibleArtifact(artifact, actor, now));
     const shared = live.filter((artifact) => artifact.ownerId !== userId);
     if (shared.length === 0) {
       for (const artifact of live) slugByArtifactId.set(artifact.id, artifact.slug);

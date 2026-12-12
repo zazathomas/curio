@@ -188,6 +188,53 @@ describe('browser checks contract', () => {
     expect((await share(harness, owner, slug, 'checks-teammate@example.com')).status).toBe(200);
   });
 
+  it('rejects diagnostic payloads and unknown categories so only sanitized outcomes are stored', async () => {
+    harness = await createHarness();
+    const owner = await signIn(harness, 'checks-diagnostics@example.com');
+    const { slug, id } = await createHtml(harness, owner);
+    const diagnostics = {
+      visible_text_chars: 0,
+      visible_media: 0,
+      sampled_nodes: 4,
+      truncated: false,
+      interactive_total: 0,
+      interactive_unnamed: 0,
+      images_total: 0,
+      images_without_alt: 0,
+      lang_missing: false,
+    };
+
+    // New heuristics reuse the persisted categories; a new category name or any diagnostic
+    // payload is refused before a row is written.
+    for (const category of ['blank', 'accessibility', 'dependency']) {
+      const unknown = await submit(harness, owner, slug, {
+        version: 1,
+        desktop: { outcome: 'error', error: { category } },
+        mobile: { outcome: 'pass' },
+      });
+      expect(unknown.status, category).toBe(400);
+      expect((unknown.body as { error: string }).error).toBe('invalid_request');
+    }
+    const withDiagnostics = await submit(harness, owner, slug, {
+      version: 1,
+      desktop: { outcome: 'error', error: { category: 'other' }, diagnostics },
+      mobile: { outcome: 'pass' },
+    });
+    expect(withDiagnostics.status).toBe(400);
+    expect(await harness.repo.listCheckRuns(id)).toHaveLength(0);
+
+    // A blank render is recorded as the existing `other` category, with no authored detail.
+    const recorded = await submit(harness, owner, slug, {
+      version: 1,
+      desktop: { outcome: 'error', error: { category: 'other', line: null, column: null } },
+      mobile: { outcome: 'pass' },
+    });
+    expect(recorded.status, JSON.stringify(recorded.body)).toBe(201);
+    expect(recorded.body).toMatchObject({ version: 1, status: 'error', desktop: { outcome: 'error', error: { category: 'other', line: null, column: null } } });
+    expect(JSON.stringify(recorded.body)).not.toMatch(/visible|diagnostics|nodes sampled|accessibility/i);
+    expect(await harness.repo.listCheckRuns(id)).toHaveLength(1);
+  });
+
   it('fails closed when disabled: no submissions, no reads, no MCP field content', async () => {
     harness = await createHarness({ env: { ARTIFACT_CHECKS_ENABLED: 'false' } });
     const owner = await signIn(harness, 'checks-off@example.com');

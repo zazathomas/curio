@@ -544,6 +544,170 @@ export function buildCurioBootstrap(capabilities: Capability[]): string {
   function position(value) {
     return typeof value === "number" && isFinite(value) && value >= 0 ? Math.floor(value) : undefined;
   }
+  // Browser checks: a bounded, best-effort look at what actually rendered. Only counts leave the
+  // frame — never text, a tag, a selector, a URL or an accessible name — and the walk stops at
+  // CHECK_SAMPLE_MAX nodes (or CHECK_TEXT_MAX characters), so a huge document cannot turn a
+  // startup check into an unbounded scan or a flood of messages.
+  var CHECK_SAMPLE_MAX = 500;
+  var CHECK_TEXT_MAX = 1000000;
+  var CHECK_NAME_TEXT_MAX = 200;
+  var CHECK_NAME_REFS_MAX = 8;
+  function checkCount(value) {
+    return typeof value === "number" && isFinite(value) && value >= 0 ? Math.min(Math.floor(value), 1000000) : 0;
+  }
+  function isRendered(element) {
+    if (!element || typeof element.getClientRects !== "function") return false;
+    try { return element.getClientRects().length > 0; } catch (err) { return false; }
+  }
+  function hasBoundedText(value) {
+    if (!value) return false;
+    return String(value).slice(0, CHECK_NAME_TEXT_MAX).trim().length > 0;
+  }
+  // Accessible-name heuristics may only inspect a few direct children: never a subtree
+  // textContent, a querySelector walk, an unbounded label list or a long aria-labelledby list.
+  function directText(element) {
+    if (!element || !element.childNodes) return "";
+    var text = "";
+    var kids = element.childNodes;
+    var limit = kids.length < 20 ? kids.length : 20;
+    for (var i = 0; i < limit; i += 1) {
+      var child = kids[i];
+      if (!child) continue;
+      if (child.nodeType === 3) {
+        var childText = String(child.nodeValue || "");
+        text += childText.length > CHECK_NAME_TEXT_MAX ? childText.slice(0, CHECK_NAME_TEXT_MAX) : childText;
+      } else if (child.nodeType === 1 && child.childNodes) {
+        var grand = child.childNodes;
+        var grandLimit = grand.length < 10 ? grand.length : 10;
+        for (var j = 0; j < grandLimit; j += 1) {
+          if (grand[j] && grand[j].nodeType === 3) {
+            var grandText = String(grand[j].nodeValue || "");
+            text += grandText.length > CHECK_NAME_TEXT_MAX ? grandText.slice(0, CHECK_NAME_TEXT_MAX) : grandText;
+          }
+        }
+        // A link whose only content is an image takes the image's alt text as its name.
+        if (String(child.tagName || "").toLowerCase() === "img" && typeof child.getAttribute === "function") {
+          var alt = child.getAttribute("alt");
+          if (hasBoundedText(alt)) text += " " + String(alt).slice(0, CHECK_NAME_TEXT_MAX);
+        }
+      }
+      if (text.length >= CHECK_NAME_TEXT_MAX) break;
+    }
+    return text.length > CHECK_NAME_TEXT_MAX ? text.slice(0, CHECK_NAME_TEXT_MAX) : text;
+  }
+  function hasAccessibleName(element, tag) {
+    if (!element || typeof element.getAttribute !== "function") return true;
+    if (hasBoundedText(element.getAttribute("aria-label"))) return true;
+    var labelledBy = element.getAttribute("aria-labelledby");
+    if (labelledBy && typeof document.getElementById === "function") {
+      var ids = String(labelledBy).slice(0, CHECK_NAME_TEXT_MAX).split(" ");
+      var refs = ids.length < CHECK_NAME_REFS_MAX ? ids.length : CHECK_NAME_REFS_MAX;
+      for (var i = 0; i < refs; i += 1) {
+        var referenced = ids[i] ? document.getElementById(ids[i]) : null;
+        if (hasBoundedText(directText(referenced))) return true;
+      }
+    }
+    if (hasBoundedText(element.getAttribute("title"))) return true;
+    if (tag === "input") {
+      var type = String(element.getAttribute("type") || "text").toLowerCase();
+      if (type === "hidden") return true;
+      var value = element.getAttribute("value");
+      if ((type === "button" || type === "submit" || type === "reset") && hasBoundedText(value)) return true;
+      if (type === "image" && hasBoundedText(element.getAttribute("alt"))) return true;
+      if (hasBoundedText(element.getAttribute("placeholder"))) return true;
+    }
+    if (tag === "select" || tag === "textarea") {
+      if (hasBoundedText(element.getAttribute("placeholder"))) return true;
+    }
+    var labels = element.labels;
+    if (labels) {
+      var labelCount = labels.length < 4 ? labels.length : 4;
+      for (var l = 0; l < labelCount; l += 1) {
+        if (hasBoundedText(directText(labels[l]))) return true;
+      }
+    }
+    return hasBoundedText(directText(element));
+  }
+  function collectCheckDiagnostics() {
+    var diagnostics = {
+      visible_text_chars: 0,
+      visible_media: 0,
+      sampled_nodes: 0,
+      truncated: false,
+      interactive_total: 0,
+      interactive_unnamed: 0,
+      images_total: 0,
+      images_without_alt: 0,
+      lang_missing: false
+    };
+    var root = document.documentElement;
+    diagnostics.lang_missing = !root || typeof root.getAttribute !== "function" || String(root.getAttribute("lang") || "").trim().length === 0;
+    var body = document.body;
+    if (!body || typeof document.createTreeWalker !== "function" || typeof NodeFilter === "undefined") return diagnostics;
+    var interactive = 'a[href],button,input,select,textarea,summary,[role="button"],[role="link"],[role="checkbox"],[role="radio"],[role="switch"],[role="tab"],[role="menuitem"],[tabindex]';
+    var media = { img: true, svg: true, canvas: true, video: true, audio: true, picture: true, iframe: true, object: true, embed: true };
+    var sampled = 0;
+    var textChars = 0;
+    var walker = document.createTreeWalker(body, NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT, null);
+    var node = walker.nextNode();
+    while (node) {
+      // Every node the walker yields counts toward the cap, including hidden elements,
+      // whitespace text, script/style contents and nodes with no visible content.
+      if (sampled >= CHECK_SAMPLE_MAX) { diagnostics.truncated = true; break; }
+      sampled += 1;
+      if (node.nodeType === 3) {
+        var parent = node.parentElement;
+        var parentTag = parent && parent.tagName ? String(parent.tagName).toLowerCase() : "";
+        if (parentTag === "script" || parentTag === "style" || parentTag === "template" || parentTag === "noscript") {
+          node = walker.nextNode();
+          continue;
+        }
+        var raw = String(node.nodeValue || "");
+        var remaining = CHECK_TEXT_MAX - textChars;
+        if (remaining <= 0) { diagnostics.truncated = true; break; }
+        // Bound the text before trimming it: an oversized node ends the sample rather than
+        // being normalized or scanned in full.
+        if (raw.length > remaining) {
+          textChars = CHECK_TEXT_MAX;
+          diagnostics.truncated = true;
+          break;
+        }
+        if (raw.trim().length > 0 && isRendered(parent)) textChars += raw.length;
+        node = walker.nextNode();
+        continue;
+      }
+      if (node.nodeType !== 1) { node = walker.nextNode(); continue; }
+      var element = node;
+      var tag = element.tagName ? String(element.tagName).toLowerCase() : "";
+      if (tag === "script" || tag === "style" || tag === "template" || tag === "noscript") {
+        node = walker.nextNode();
+        continue;
+      }
+      if (isRendered(element)) {
+        if (media[tag]) diagnostics.visible_media += 1;
+        // aria-hidden content is not exposed to assistive technology, so it is neither an
+        // unnamed control nor an image that needs alt text.
+        var ariaHidden = element.getAttribute("aria-hidden") === "true";
+        if (!ariaHidden && typeof element.matches === "function" && element.matches(interactive)) {
+          diagnostics.interactive_total += 1;
+          if (!hasAccessibleName(element, tag)) diagnostics.interactive_unnamed += 1;
+        }
+        if (!ariaHidden && tag === "img") {
+          diagnostics.images_total += 1;
+          if (element.getAttribute("alt") === null) diagnostics.images_without_alt += 1;
+        }
+      }
+      node = walker.nextNode();
+    }
+    diagnostics.sampled_nodes = checkCount(sampled);
+    diagnostics.visible_text_chars = checkCount(textChars);
+    diagnostics.visible_media = checkCount(diagnostics.visible_media);
+    diagnostics.interactive_total = checkCount(diagnostics.interactive_total);
+    diagnostics.interactive_unnamed = checkCount(diagnostics.interactive_unnamed);
+    diagnostics.images_total = checkCount(diagnostics.images_total);
+    diagnostics.images_without_alt = checkCount(diagnostics.images_without_alt);
+    return diagnostics;
+  }
   function send(message) {
     if (!port) { if (outbox.length < OUTBOX_MAX) outbox.push(message); return; }
     try { port.postMessage(message); } catch (err) { /* bridge unavailable */ }
@@ -594,8 +758,10 @@ export function buildCurioBootstrap(capabilities: Capability[]): string {
         var extent = function (value) { return typeof value === "number" && isFinite(value) && value >= 0 ? Math.min(Math.floor(value), 1000000) : 0; };
         var root = document.documentElement;
         var body = document.body;
+        var diagnostics = null;
+        try { diagnostics = collectCheckDiagnostics(); } catch (err) { diagnostics = null; }
         try {
-          port.postMessage({
+          var result = {
             type: "curio:check-layout-result",
             request_id: payload.request_id,
             ok: true,
@@ -603,7 +769,9 @@ export function buildCurioBootstrap(capabilities: Capability[]): string {
             inner_height: extent(window.innerHeight),
             scroll_width: extent(Math.max(root ? root.scrollWidth : 0, body ? body.scrollWidth : 0)),
             scroll_height: extent(Math.max(root ? root.scrollHeight : 0, body ? body.scrollHeight : 0))
-          });
+          };
+          if (diagnostics) result.diagnostics = diagnostics;
+          port.postMessage(result);
         } catch (err) { /* bridge unavailable */ }
         return;
       }
