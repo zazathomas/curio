@@ -220,15 +220,16 @@ export function resolveVersionNumber(
   return requested;
 }
 
-/** Load a version with existence guard; explains pruned versions vs missing ones. */
-export async function loadVersion(
+/**
+ * Why a version row is absent: a historical number below the current version was pruned and
+ * gets an explanation naming the retention window; anything else simply does not exist.
+ */
+async function missingVersionError(
   repo: Repo,
   artifact: Artifact,
   version: number,
   policy?: PolicyValues,
-): Promise<ArtifactVersion> {
-  const found = await repo.findVersion(artifact.id, version);
-  if (found) return found;
+): Promise<ServiceError> {
   if (version >= 1 && version < artifact.currentVersion) {
     let base: number | null = artifact.maxVersions;
     if (base === null && policy) {
@@ -243,7 +244,7 @@ export async function loadVersion(
       base = Number.isFinite(val) && val > 0 ? val : DEFAULT_MAX_VERSIONS_PER_ARTIFACT;
     }
     const limit = Math.min(Math.max(1, base), ABSOLUTE_MAX_VERSIONS_PER_ARTIFACT);
-    throw new ServiceError(
+    return new ServiceError(
       404,
       'version_pruned',
       `Version ${version} was pruned by the rolling ${limit}-version retention window (current version is v${artifact.currentVersion}).`,
@@ -254,7 +255,35 @@ export async function loadVersion(
       },
     );
   }
-  throw notFound('Version not found.');
+  return notFound('Version not found.');
+}
+
+/** Load a version with existence guard; explains pruned versions vs missing ones. */
+export async function loadVersion(
+  repo: Repo,
+  artifact: Artifact,
+  version: number,
+  policy?: PolicyValues,
+): Promise<ArtifactVersion> {
+  const found = await repo.findVersion(artifact.id, version);
+  if (found) return found;
+  throw await missingVersionError(repo, artifact, version, policy);
+}
+
+/**
+ * Same guard and errors as `loadVersion`, for callers that only need a version's metadata.
+ * `content`, `files` and `compiledJs` come back null, and their columns are never read: a
+ * metadata-only read must not load a bundle's source and compiled JS just to discard them.
+ */
+export async function loadVersionMetadata(
+  repo: Repo,
+  artifact: Artifact,
+  version: number,
+  policy?: PolicyValues,
+): Promise<ArtifactVersion> {
+  const found = await repo.findVersionMetadata(artifact.id, version);
+  if (found) return found;
+  throw await missingVersionError(repo, artifact, version, policy);
 }
 
 export function isOwner(access: Access): boolean {

@@ -455,7 +455,18 @@ function mapFolderGrant(row: Record<string, unknown>): FolderGrant {
   };
 }
 
-function mapVersion(row: Record<string, unknown>): ArtifactVersion {
+/**
+ * The 14 version columns that make up a version's metadata. `content`, `files_json` and
+ * `compiled_js` are deliberately absent, so every metadata projection (single row or list)
+ * reads the same columns and never pulls a large bundle's payload out of the database.
+ */
+const VERSION_METADATA_COLUMNS = sql`id, artifact_id, version, title, type, language, content_sha256, byte_size, capabilities_json, change_note, created_by, created_via, session_id, created_at`;
+
+/**
+ * Version metadata without its payloads: `content`, `files` and `compiledJs` are null
+ * because the row was projected without `content`, `files_json` and `compiled_js`.
+ */
+function mapVersionMetadata(row: Record<string, unknown>): ArtifactVersion {
   return {
     id: String(row.id),
     artifactId: String(row.artifact_id),
@@ -463,9 +474,9 @@ function mapVersion(row: Record<string, unknown>): ArtifactVersion {
     title: String(row.title),
     type: String(row.type),
     language: strOrNull(row.language),
-    content: strOrNull(row.content),
-    files: row.files_json === null || row.files_json === undefined ? null : parseJson<Record<string, string>>(row.files_json, {}),
-    compiledJs: strOrNull(row.compiled_js),
+    content: null,
+    files: null,
+    compiledJs: null,
     contentSha256: String(row.content_sha256),
     byteSize: num(row.byte_size),
     capabilities: parseJson<Capability[]>(row.capabilities_json, []),
@@ -474,6 +485,15 @@ function mapVersion(row: Record<string, unknown>): ArtifactVersion {
     createdVia: String(row.created_via),
     sessionId: strOrNull(row.session_id),
     createdAt: num(row.created_at),
+  };
+}
+
+function mapVersion(row: Record<string, unknown>): ArtifactVersion {
+  return {
+    ...mapVersionMetadata(row),
+    content: strOrNull(row.content),
+    files: row.files_json === null || row.files_json === undefined ? null : parseJson<Record<string, string>>(row.files_json, {}),
+    compiledJs: strOrNull(row.compiled_js),
   };
 }
 
@@ -2062,30 +2082,24 @@ export class Repo {
     return toRemove;
   }
 
+  /**
+   * One version's metadata: identical to `findVersion` except that `content`, `files` and
+   * `compiledJs` are null because `content`, `files_json` and `compiled_js` are never
+   * selected. Use it when only the hash, size or envelope of a version is needed (an ETag's
+   * inputs, a metadata-only API read) instead of loading a payload to discard it.
+   */
+  async findVersionMetadata(artifactId: string, version: number): Promise<ArtifactVersion | undefined> {
+    const row = await this.query.get<Record<string, unknown>>(
+      sql`SELECT ${VERSION_METADATA_COLUMNS} FROM artifact_versions WHERE artifact_id = ${artifactId} AND version = ${version}`,
+    );
+    return row ? mapVersionMetadata(row) : undefined;
+  }
+
   async listVersionMetadata(artifactId: string): Promise<Omit<ArtifactVersion, 'content' | 'files' | 'compiledJs'>[]> {
     const rows = await this.query.all<Record<string, unknown>>(
-      sql`SELECT id, artifact_id, version, title, type, language, content_sha256, byte_size, capabilities_json, change_note, created_by, created_via, session_id, created_at
-        FROM artifact_versions WHERE artifact_id = ${artifactId} ORDER BY version DESC`,
+      sql`SELECT ${VERSION_METADATA_COLUMNS} FROM artifact_versions WHERE artifact_id = ${artifactId} ORDER BY version DESC`,
     );
-    return rows.map((row) => ({
-      id: String(row.id),
-      artifactId: String(row.artifact_id),
-      version: num(row.version),
-      title: String(row.title),
-      type: String(row.type),
-      language: strOrNull(row.language),
-      content: null,
-      files: null,
-      compiledJs: null,
-      contentSha256: String(row.content_sha256),
-      byteSize: num(row.byte_size),
-      capabilities: parseJson<Capability[]>(row.capabilities_json, []),
-      changeNote: strOrNull(row.change_note),
-      createdBy: strOrNull(row.created_by),
-      createdVia: String(row.created_via),
-      sessionId: strOrNull(row.session_id),
-      createdAt: num(row.created_at),
-    }));
+    return rows.map(mapVersionMetadata);
   }
 
   /* ------------------------------ comments ----------------------------- */
