@@ -32,6 +32,7 @@ import {
   preferencesUpdateSchema,
   folderGrantSchema,
   hasScope,
+  idempotencyKeySchema,
   moveArtifactSchema,
   publicLinkSchema,
   restoreSchema,
@@ -213,6 +214,17 @@ function parseOrThrow<T>(result: ParseResult<T>): T {
 
 function absoluteUrl(config: AppConfig, slug: string): string {
   return `${config.baseUrl}/a/${slug}`;
+}
+
+/**
+ * Optional `Idempotency-Key` header, validated with the schema MCP's `idempotency_key`
+ * argument shares. An absent header keeps the pre-idempotency behavior; a malformed value
+ * fails before any service mutation or replay record is written.
+ */
+function idempotencyKeyFrom(c: Context<AppEnv>): string | undefined {
+  const raw = c.req.header('idempotency-key');
+  if (raw === undefined) return undefined;
+  return parseOrThrow(idempotencyKeySchema.safeParse(raw));
 }
 
 /**
@@ -825,7 +837,7 @@ export function apiRoutes(deps: ApiDeps): Hono<AppEnv> {
   app.post('/api/v1/artifacts', async (c) => {
     const actor = requireActor(c);
     const input = parseOrThrow(createArtifactSchema.safeParse(await c.req.json().catch(() => ({}))));
-    const result = await deps.artifacts.create(actor, input);
+    const result = await deps.artifacts.create(actor, input, idempotencyKeyFrom(c));
     return c.json({ ...result, url: absoluteUrl(deps.config, result.slug), resource_uri: `curio://${result.slug}` }, 201);
   });
 
@@ -1153,21 +1165,27 @@ export function apiRoutes(deps: ApiDeps): Hono<AppEnv> {
       ...(body.expires_in_hours === undefined ? {} : { expires_in_hours: body.expires_in_hours }),
       ...(body.expires_at === undefined ? {} : { expires_at: body.expires_at }),
       ...(body.delivery === undefined ? {} : { delivery: body.delivery }),
-    });
+    }, {}, idempotencyKeyFrom(c));
     return c.json(result);
   });
 
   app.post('/api/v1/artifacts/:slug/revoke', async (c) => {
     const actor = requireActor(c);
     const body = parseOrThrow(revokeRequestSchema.safeParse(await c.req.json().catch(() => ({}))));
-    const result = await deps.sharing.revoke(actor, c.req.param('slug'), body.emails, body.groups ?? []);
+    const result = await deps.sharing.revoke(
+      actor,
+      c.req.param('slug'),
+      body.emails,
+      body.groups ?? [],
+      idempotencyKeyFrom(c),
+    );
     return c.json(result);
   });
 
   app.post('/api/v1/artifacts/:slug/public', async (c) => {
     const actor = requireActor(c);
     const body = parseOrThrow(publicLinkSchema.safeParse(await c.req.json().catch(() => ({}))));
-    const result = await deps.sharing.setPublic(actor, c.req.param('slug'), body.public);
+    const result = await deps.sharing.setPublic(actor, c.req.param('slug'), body.public, {}, idempotencyKeyFrom(c));
     return c.json(result);
   });
 
@@ -1302,7 +1320,7 @@ export function apiRoutes(deps: ApiDeps): Hono<AppEnv> {
   app.post('/api/v1/artifacts/:slug/proposals', async (c) => {
     const actor = requireActor(c);
     const body = parseOrThrow(createProposalSchema.safeParse(await c.req.json().catch(() => ({}))));
-    const result = await deps.proposals.create(actor, c.req.param('slug'), body);
+    const result = await deps.proposals.create(actor, c.req.param('slug'), body, idempotencyKeyFrom(c));
     return c.json({ ...result, proposal_url: `/a/${c.req.param('slug')}?proposals=1` }, 201);
   });
 
@@ -1349,7 +1367,7 @@ export function apiRoutes(deps: ApiDeps): Hono<AppEnv> {
   app.post('/api/v1/artifacts/:slug/proposals/:id/reapply', async (c) => {
     const actor = requireActor(c);
     const body = parseOrThrow(reapplyProposalSchema.safeParse(await c.req.json().catch(() => ({}))));
-    return c.json(await deps.proposals.reapply(actor, c.req.param('slug'), c.req.param('id'), body), 201);
+    return c.json(await deps.proposals.reapply(actor, c.req.param('slug'), c.req.param('id'), body, idempotencyKeyFrom(c)), 201);
   });
 
   app.post('/api/v1/artifacts/:slug/proposals/:id/merge', async (c) => {
@@ -1357,14 +1375,14 @@ export function apiRoutes(deps: ApiDeps): Hono<AppEnv> {
     const body = parseOrThrow(mergeProposalSchema.safeParse(await c.req.json().catch(() => ({}))));
     const result = await deps.proposals.merge(actor, c.req.param('slug'), c.req.param('id'), {
       ...(body.force === undefined ? {} : { force: body.force }),
-    });
+    }, idempotencyKeyFrom(c));
     return c.json(result);
   });
 
   app.post('/api/v1/artifacts/:slug/proposals/:id/reject', async (c) => {
     const actor = requireActor(c);
     const body = parseOrThrow(rejectProposalSchema.safeParse(await c.req.json().catch(() => ({}))));
-    return c.json(await deps.proposals.reject(actor, c.req.param('slug'), c.req.param('id'), body.reason));
+    return c.json(await deps.proposals.reject(actor, c.req.param('slug'), c.req.param('id'), body.reason, idempotencyKeyFrom(c)));
   });
 
   /** M24: owner switch that forces non-owner editors & agents through proposals. */
@@ -1395,7 +1413,7 @@ export function apiRoutes(deps: ApiDeps): Hono<AppEnv> {
       ...(body.version === undefined ? {} : { version: body.version }),
       ...(body.pdf === undefined ? {} : { pdf: body.pdf }),
       ...(body.rendered_html === undefined ? {} : { renderedHtml: body.rendered_html }),
-    });
+    }, idempotencyKeyFrom(c));
     return c.body(new Uint8Array(result.body), 200, {
       'Content-Type': result.contentType,
       'Content-Disposition': `attachment; filename="${result.filename.replace(/[^\w.-]+/g, '_')}"`,
@@ -1408,7 +1426,7 @@ export function apiRoutes(deps: ApiDeps): Hono<AppEnv> {
   app.post('/api/v1/exports/bulk', async (c) => {
     const actor = requireActor(c);
     const body = parseOrThrow(bulkExportSchema.safeParse(await c.req.json().catch(() => ({}))));
-    const result = await deps.exports.exportBulk(actor, { scope: body.scope as 'mine' | 'shared' });
+    const result = await deps.exports.exportBulk(actor, { scope: body.scope as 'mine' | 'shared' }, idempotencyKeyFrom(c));
     return c.body(new Uint8Array(result.body), 200, {
       'Content-Type': result.contentType,
       'Content-Disposition': `attachment; filename="${result.filename.replace(/[^\w.-]+/g, '_')}"`,
@@ -1615,7 +1633,7 @@ export function apiRoutes(deps: ApiDeps): Hono<AppEnv> {
   app.post('/api/v1/artifacts/:slug/fork', async (c) => {
     const actor = requireActor(c);
     const body = parseOrThrow(forkSchema.safeParse(await c.req.json().catch(() => ({}))));
-    const result = await deps.artifacts.fork(actor, c.req.param('slug'), body);
+    const result = await deps.artifacts.fork(actor, c.req.param('slug'), body, idempotencyKeyFrom(c));
     return c.json({ ...result, url: absoluteUrl(deps.config, result.slug), resource_uri: `curio://${result.slug}` }, 201);
   });
 
@@ -1657,7 +1675,7 @@ export function apiRoutes(deps: ApiDeps): Hono<AppEnv> {
       ...(body.parent_id ? { parent_id: body.parent_id } : {}),
       ...(body.anchor ? { anchor: body.anchor } : {}),
       ...(body.send_to_agent ? { sendToAgent: true } : {}),
-    });
+    }, idempotencyKeyFrom(c));
     return c.json({ comment }, 201);
   });
 
