@@ -340,9 +340,12 @@ describe('consent POST hardening (audit O-10, O-11)', () => {
   it('verifies PKCE with a constant-time compare and still rejects wrong or malformed verifiers', async () => {
     const { verifyPkce } = await import('../src/services/oauth.js');
     const { verifier, challenge } = pkce();
+    // Replace the final character with one that is deterministically different.
+    const corruptTail = (value: string): string =>
+      `${value.slice(0, -1)}${value.endsWith('x') ? 'y' : 'x'}`;
     expect(verifyPkce(verifier, challenge)).toBe(true);
-    expect(verifyPkce(`${verifier.slice(0, -1)}x`, challenge)).toBe(false);
-    expect(verifyPkce(verifier, `${challenge.slice(0, -1)}x`)).toBe(false);
+    expect(verifyPkce(corruptTail(verifier), challenge)).toBe(false);
+    expect(verifyPkce(verifier, corruptTail(challenge))).toBe(false);
     expect(verifyPkce(verifier, challenge.slice(0, 10))).toBe(false);
     expect(verifyPkce('short', challenge)).toBe(false);
   });

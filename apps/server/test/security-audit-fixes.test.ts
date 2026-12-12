@@ -468,9 +468,13 @@ describe('3. MCP session binding, subscribe artifactScope, curio_get fencing, an
     const freshId = await openMcpSession(harness, token);
     expect(freshId).not.toBe(abandonedId);
 
-    // The abandoned session was swept and cannot be resumed (uninitialized transport -> 400).
+    // The abandoned session was swept and cannot be resumed: the Streamable HTTP spec
+    // tells clients a 404 (-32001) means "re-initialize", never a hard 400.
     const staleRes = await mcpRpc(harness, token, 'tools/list', {}, abandonedId);
-    expect(staleRes.status).toBe(400);
+    expect(staleRes.status).toBe(404);
+    const staleError = staleRes.body.error as { code: number; message: string };
+    expect(staleError.code).toBe(-32001);
+    expect(staleError.message).toContain('Session not found');
   });
 
   it('ends the MCP session of a revoked token, and only that session', async () => {

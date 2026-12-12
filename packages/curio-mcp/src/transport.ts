@@ -807,8 +807,7 @@ export class StreamableHttpTransport {
 
   private recover(): Promise<void> {
     if (this.recovery !== null) return this.recovery;
-    let run: Promise<void>;
-    run = this.performRecovery().finally(() => {
+    const run = this.performRecovery().finally(() => {
       if (this.recovery === run) this.recovery = null;
     });
     this.recovery = run;
