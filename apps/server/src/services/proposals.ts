@@ -44,6 +44,7 @@ import {
 } from './proposalChecks.js';
 import type { ProposalRenderResult } from './proposalRender.js';
 import { buildProposalRenderDocument } from './proposalRender.js';
+import { buildProposalComparison, type ProposalComparison } from './proposalComparison.js';
 import { ServiceError, accessDenied, invalidRequest, notFound, unprocessable, versionConflict } from './errors.js';
 import type { PolicyService } from './policy.js';
 import { assertCan, loadVersion, resolveAccess, type Access } from './sharing.js';
@@ -193,6 +194,11 @@ export interface ProposalDiff {
   files: { file: string; status: string; patch: string }[];
   additions: number;
   deletions: number;
+  /**
+   * Bounded comparison metadata beside the unified diff: inferred runtime use, inherited
+   * declarations/grants, and live context. Proposals never change grants.
+   */
+  comparison: ProposalComparison;
 }
 
 /** One slide of a compared deck, exactly as stored at that version (Markdown bounded, hash exact). */
@@ -644,6 +650,8 @@ export class ProposalService {
       changeNote: proposal.summary,
     };
     const diff = this.deps.artifacts.buildDiff(base, staged);
+    const liveVersion = await this.deps.repo.findVersion(access.artifact.id, access.artifact.currentVersion);
+    const grants = await this.deps.repo.listGrants(access.artifact.id);
     return {
       proposal: await this.view(proposal, access.artifact.currentVersion, { successors: await this.successorsOf(proposal) }),
       from: { version: base.version, content_sha256: base.contentSha256 },
@@ -653,6 +661,15 @@ export class ProposalService {
       additions: diff.additions,
       deletions: diff.deletions,
       artifact_type: base.type,
+      comparison: buildProposalComparison({
+        base,
+        staged,
+        live: access.artifact,
+        liveContentSha256: liveVersion?.contentSha256 ?? null,
+        grants,
+        additions: diff.additions,
+        deletions: diff.deletions,
+      }),
     };
   }
 

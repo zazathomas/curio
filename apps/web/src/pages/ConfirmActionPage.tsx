@@ -1,11 +1,39 @@
 import { useEffect, useRef, useState } from 'react';
 import { Link, useParams } from 'react-router-dom';
+import { z } from 'zod';
 import { api, ApiError, type MeResponse, type PendingConfirmation } from '../lib/api';
 import { ErrorPage } from '../components/ErrorPage';
 import { SkeletonConfirmationCard } from '../components/Skeleton';
 
 export interface ConfirmActionPageProps {
   me: MeResponse | null;
+}
+
+/**
+ * The authoritative additions recorded with a queued action. The server sends this beside the
+ * payload so the owner sees exactly what approval will add instead of parsing free text or
+ * inferring it from the artifact's current state.
+ */
+const privilegeChangeSchema = z.object({
+  kind: z.string(),
+  changes_access: z.boolean(),
+  added_capabilities: z.array(z.enum(['downloads', 'storage', 'ai.complete', 'connectors'])),
+  added_connector_tools: z.array(z.string()),
+  grants: z.array(
+    z.object({
+      principal: z.string(),
+      principal_kind: z.enum(['email', 'group']),
+      role: z.enum(['owner', 'editor', 'co_owner', 'contributor', 'viewer']),
+    }),
+  ),
+  truncated: z.boolean(),
+});
+
+type PrivilegeChange = z.infer<typeof privilegeChangeSchema>;
+
+function readPrivilegeChange(confirmation: PendingConfirmation): PrivilegeChange | null {
+  const parsed = z.object({ privilege_changes: privilegeChangeSchema }).safeParse(confirmation);
+  return parsed.success ? parsed.data.privilege_changes : null;
 }
 
 /**
@@ -124,6 +152,7 @@ export function ConfirmActionPage({ me }: ConfirmActionPageProps) {
 
   const expired = confirmation.expires_at < Date.now();
   const resolved = confirmation.resolved_at !== null;
+  const privilegeChange = readPrivilegeChange(confirmation);
 
   return (
     <div className="mx-auto max-w-xl space-y-4">
@@ -165,6 +194,80 @@ export function ConfirmActionPage({ me }: ConfirmActionPageProps) {
           </dd>
         </dl>
       </div>
+
+      <section
+        className="border border-[var(--color-line)] bg-[var(--color-surface)] p-4 text-sm"
+        aria-labelledby="confirmation-permissions-heading"
+        data-testid="confirmation-privilege-changes"
+      >
+        <h2
+          id="confirmation-permissions-heading"
+          className="font-mono text-[11px] uppercase tracking-[0.12em] text-[var(--color-muted)]"
+        >
+          Permission changes · exact queued change
+        </h2>
+        {privilegeChange === null ? (
+          <p className="mt-1 text-xs text-[var(--color-muted)]">
+            This request carries no structured permission changes. Approving runs exactly the action described above.
+          </p>
+        ) : (
+          <div className="mt-1 space-y-2 text-xs text-[var(--color-ink-soft)]">
+            {privilegeChange.added_capabilities.length > 0 ? (
+              <div data-testid="confirmation-added-capabilities">
+                <p className="font-medium text-[var(--color-ink)]">Adds capabilities</p>
+                <ul className="mt-0.5 list-disc space-y-0.5 pl-4">
+                  {privilegeChange.added_capabilities.map((capability) => (
+                    <li key={capability}>
+                      <code>{capability}</code>
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            ) : null}
+            {privilegeChange.added_connector_tools.length > 0 ? (
+              <div data-testid="confirmation-added-connector-tools">
+                <p className="font-medium text-[var(--color-ink)]">Adds connector tools</p>
+                <ul className="mt-0.5 list-disc space-y-0.5 pl-4">
+                  {privilegeChange.added_connector_tools.map((tool) => (
+                    <li key={tool}>
+                      <code>{tool}</code>
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            ) : null}
+            {privilegeChange.grants.length > 0 ? (
+              <div data-testid="confirmation-added-grants">
+                <p className="font-medium text-[var(--color-ink)]">Adds access</p>
+                <ul className="mt-0.5 list-disc space-y-0.5 pl-4">
+                  {privilegeChange.grants.map((grant) => (
+                    <li key={`${grant.principal_kind}:${grant.principal}`}>
+                      {grant.principal}
+                      {grant.principal_kind === 'group' ? ' (group)' : ''} as <code>{grant.role}</code>
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            ) : null}
+            {privilegeChange.kind === 'public_link' ? (
+              <p data-testid="confirmation-public-link">Enables a public link for anonymous viewers.</p>
+            ) : null}
+            {privilegeChange.kind === 'delete' ? (
+              <p data-testid="confirmation-delete">Removes the artifact and the access to it.</p>
+            ) : null}
+            {!privilegeChange.changes_access ? (
+              <p data-testid="confirmation-no-access-change">No permissions are added or changed by this action.</p>
+            ) : null}
+            {privilegeChange.truncated ? (
+              <p className="text-[var(--color-warning)]">Only the first additions are shown; the queued change is larger.</p>
+            ) : null}
+            <p className="text-[var(--color-muted)]">
+              These are the exact additions recorded when the request was queued. Approving applies them once; denying
+              changes nothing.
+            </p>
+          </div>
+        )}
+      </section>
 
       {/* Exactly one of these branches renders: a decision just taken here is the outcome, so
           the "already resolved" notice the refetch would justify never appears beside it. */}

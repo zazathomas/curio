@@ -1,0 +1,113 @@
+import { z } from 'zod';
+
+/**
+ * Local view of the bounded comparison metadata returned beside a proposal diff (Phase 3.3).
+ *
+ * The server owns this contract; the web deliberately keeps its own schema instead of widening
+ * the shared API types so an older server simply hides the comparison instead of breaking the
+ * review. Everything here is payload-bound metadata about the exact base and staged snapshots —
+ * never live artifact content and never a capability grant.
+ */
+
+const capabilitySchema = z.enum(['downloads', 'storage', 'ai.complete', 'connectors']);
+const runtimeApiSchema = z.enum(['storage', 'ai.complete', 'connectors.call', 'downloads']);
+
+const runtimeUseSchema = z.object({
+  api: runtimeApiSchema,
+  capability: capabilitySchema,
+  files: z.array(z.string().max(512)).max(12),
+  confidence: z.literal('inferred'),
+});
+
+const connectorToolsSchema = z.object({
+  base: z.array(z.string().max(128)).max(32),
+  staged: z.array(z.string().max(128)).max(32),
+  added: z.array(z.string().max(128)).max(32),
+  removed: z.array(z.string().max(128)).max(32),
+  declared: z.array(z.string().max(128)).max(32),
+  undeclared_added: z.array(z.string().max(128)).max(32),
+  uncertain: z.boolean(),
+  truncated: z.boolean(),
+});
+
+const sourceFileSchema = z.object({
+  file: z.string().max(512),
+  status: z.enum(['added', 'removed', 'modified', 'unchanged']),
+});
+
+export const proposalComparisonSchema = z.object({
+  source: z.object({
+    base: z.object({ version: z.number().int(), content_sha256: z.string(), bytes: z.number().int() }),
+    staged: z.object({ version: z.number().int(), content_sha256: z.string(), bytes: z.number().int() }),
+    additions: z.number().int(),
+    deletions: z.number().int(),
+    changed: z.boolean(),
+    files: z.array(sourceFileSchema).max(100),
+    files_truncated: z.boolean(),
+  }),
+  inferred: z.object({
+    base_only: z.array(runtimeUseSchema).max(4),
+    staged_only: z.array(runtimeUseSchema).max(4),
+    unchanged: z.array(runtimeUseSchema).max(4),
+    connector_tools: connectorToolsSchema,
+    truncated: z.boolean(),
+    note: z.string(),
+  }),
+  inherited: z.object({
+    capabilities: z.array(capabilitySchema),
+    connector_tools: z.array(z.string().max(128)).max(32),
+    grants: z.object({ active: z.number().int(), pending: z.number().int(), public: z.boolean() }),
+    changes_access: z.literal(false),
+  }),
+  live: z.object({
+    version: z.number().int(),
+    content_sha256: z.string().nullable(),
+    base_is_live: z.boolean(),
+    updated_at: z.number().int(),
+  }),
+});
+
+export type ProposalComparison = z.infer<typeof proposalComparisonSchema>;
+export type InferredRuntimeUse = z.infer<typeof runtimeUseSchema>;
+export type InferredConnectorTools = z.infer<typeof connectorToolsSchema>;
+export type ProposalSourceFile = z.infer<typeof sourceFileSchema>;
+
+/** Read `comparison` from a diff response, or null when the server did not send one. */
+export function readProposalComparison(result: unknown): ProposalComparison | null {
+  const parsed = z.object({ comparison: proposalComparisonSchema }).safeParse(result);
+  return parsed.success ? parsed.data.comparison : null;
+}
+
+/** Short digest for a frame caption; the full hash still travels in the descriptor. */
+export function shortDigest(hash: string | null | undefined): string {
+  if (typeof hash !== 'string' || hash.length < 12) return 'unknown digest';
+  return hash.slice(0, 12);
+}
+
+/** Human label for an inferred runtime API (not a declaration). */
+export function runtimeApiLabel(api: InferredRuntimeUse['api']): string {
+  switch (api) {
+    case 'storage':
+      return 'window.curio.storage';
+    case 'ai.complete':
+      return 'window.curio.ai.complete';
+    case 'connectors.call':
+      return 'window.curio.connectors.call';
+    case 'downloads':
+      return 'window.curio.download';
+  }
+}
+
+/** One-line label for a changed source file. */
+export function sourceFileLabel(file: ProposalSourceFile): string {
+  switch (file.status) {
+    case 'added':
+      return 'added';
+    case 'removed':
+      return 'removed';
+    case 'modified':
+      return 'modified';
+    case 'unchanged':
+      return 'unchanged';
+  }
+}

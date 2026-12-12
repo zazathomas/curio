@@ -21,6 +21,7 @@ import { ProposalPreview } from './ProposalPreview';
 import { ReviewItemHandoff } from './ReviewItemHandoff';
 import { SlideProposalDiff } from './SlideProposalDiff';
 import { SLIDES_MIME } from '../lib/slideComparison';
+import { readProposalComparison, type ProposalComparison } from '../lib/proposalComparison';
 
 /**
  * Proposals review drawer (M24).
@@ -65,7 +66,13 @@ export function ProposalsDrawer({
   const [proposals, setProposals] = useState<EditProposalSummary[]>([]);
   const [status, setStatus] = useState<ProposalTab>('open');
   const [selected, setSelected] = useState<string | null>(null);
-  const [diff, setDiff] = useState<{ unified: string; additions: number; deletions: number; artifactType: string | null } | null>(null);
+  const [diff, setDiff] = useState<{
+    unified: string;
+    additions: number;
+    deletions: number;
+    artifactType: string | null;
+    comparison: ProposalComparison | null;
+  } | null>(null);
   const [diffError, setDiffError] = useState<string | null>(null);
   /* The selected proposal as its single read returned it (lineage, reapply eligibility, successors). */
   const [detail, setDetail] = useState<EditProposalSummary | null>(null);
@@ -169,7 +176,11 @@ export function ProposalsDrawer({
           additions: result.additions,
           deletions: result.deletions,
           artifactType: result.artifact_type ?? null,
+          comparison: readProposalComparison(result),
         });
+        // Preview-first: an HTML/React proposal opens its exact-side comparison as soon as the
+        // type is known. The reviewer can still hide it; a later selection starts previewed again.
+        if (proposalIsPreviewable(result.artifact_type ?? null)) setPreviewOpen(true);
         setDetail(result.proposal);
         if (selected === pinnedIdRef.current) pinResolved(result.proposal);
       })
@@ -660,7 +671,14 @@ export function ProposalsDrawer({
                 ) : null}
                 {/* Keyed per proposal: a preview or run for a row the reviewer left is torn down with its instance. */}
                 {previewOpen && proposalIsPreviewable(diff?.artifactType) && active ? (
-                  <ProposalPreview key={active.id} slug={slug} proposalId={active.id} baseVersion={active.base_version} canRun={canReview} />
+                  <ProposalPreview
+                    key={active.id}
+                    slug={slug}
+                    proposalId={active.id}
+                    baseVersion={active.base_version}
+                    canRun={canReview}
+                    comparison={diff?.comparison ?? null}
+                  />
                 ) : null}
 
                 {/* A stale link is already explained above; its 404 text would only repeat it. */}

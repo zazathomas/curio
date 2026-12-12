@@ -155,6 +155,104 @@ describe('RT-5 privileged capability confirmation (HL-2)', () => {
   });
 });
 
+describe('HL-2 confirmation privilege view', () => {
+  it('shows the exact capability additions queued for owner approval, and nothing changes before it', async () => {
+    harness = await createHarness({ env: { CAP_STORAGE: 'true' } });
+    const owner = await signIn(harness, 'privilege-owner@example.com');
+    const artifact = await createArtifact(harness, owner);
+    await grant(harness, artifact.id, 'reader@example.com', 'viewer');
+    const token = await mintToken(harness, owner.userId, ['curio:read', 'curio:write']);
+
+    const queued = await agentRequest(harness, token, `/api/v1/artifacts/${artifact.slug}`, {
+      method: 'PUT',
+      body: { capabilities: ['storage'], parent_version: 1 },
+    });
+    expect(queued.status, JSON.stringify(queued.body)).toBe(200);
+    const confirmationId = (queued.body as PendingBody).confirmation_id as string;
+
+    const view = await webRequest(harness, owner, `/api/v1/confirmations/${confirmationId}`);
+    expect(view.status, JSON.stringify(view.body)).toBe(200);
+    expect(view.body).toMatchObject({
+      privilege_changes: {
+        kind: 'capability',
+        changes_access: true,
+        added_capabilities: ['storage'],
+        added_connector_tools: [],
+        grants: [],
+        truncated: false,
+      },
+    });
+    // The view is descriptive: approval has not run and the artifact still has no capability.
+    expect((await harness.repo.findArtifactBySlug(artifact.slug))?.capabilities).toEqual([]);
+    expect((await harness.repo.findArtifactBySlug(artifact.slug))?.currentVersion).toBe(1);
+
+    const approved = await webRequest(harness, owner, `/api/v1/confirmations/${confirmationId}/approve`, {
+      method: 'POST',
+    });
+    expect(approved.status, JSON.stringify(approved.body)).toBe(200);
+    expect(approved.body).toMatchObject({
+      details: { privilege_changes: { added_capabilities: ['storage'], changes_access: true } },
+    });
+    expect((await harness.repo.findArtifactBySlug(artifact.slug))?.capabilities).toEqual(['storage']);
+  });
+
+  it('lists added connector tools and share grants from the queued payload', async () => {
+    harness = await createHarness({ env: { POLICY_AGENT_SHARE_CONFIRMATION: 'all' } });
+    const owner = await signIn(harness, 'privilege-tools@example.com');
+    const artifact = await createArtifact(harness, owner);
+    const now = Date.now();
+    await harness.repo.insertPendingAction({
+      id: crypto.randomUUID(),
+      kind: 'capability',
+      artifactId: artifact.id,
+      payload: {
+        summary: 'Add connector tool',
+        added: ['connectors'],
+        added_connector_tools: ['github/search_issues'],
+        capabilities: ['connectors'],
+        connector_tools: ['github/search_issues'],
+      },
+      code: 'ABC123',
+      requestedBy: owner.userId,
+      tokenId: null,
+      expiresAt: now + 60_000,
+      resolvedAt: null,
+      resolvedBy: null,
+      resolution: null,
+    });
+    const pending = (await harness.repo.listPendingActionsForUser(owner.userId))[0];
+    const view = await webRequest(harness, owner, `/api/v1/confirmations/${pending?.id}`);
+    expect(view.status, JSON.stringify(view.body)).toBe(200);
+    expect(view.body).toMatchObject({
+      privilege_changes: {
+        changes_access: true,
+        added_capabilities: ['connectors'],
+        added_connector_tools: ['github/search_issues'],
+      },
+    });
+
+    const shareToken = await mintToken(harness, owner.userId, ['curio:read', 'curio:share']);
+    const queuedShare = await agentRequest(harness, shareToken, `/api/v1/artifacts/${artifact.slug}/share`, {
+      method: 'POST',
+      body: { emails: ['new-reader@example.com'], groups: [], role: 'viewer' },
+    });
+    expect(queuedShare.status, JSON.stringify(queuedShare.body)).toBe(200);
+    const shareId = (queuedShare.body as { pending: { id: string } }).pending.id;
+    const shareView = await webRequest(harness, owner, `/api/v1/confirmations/${shareId}`);
+    expect(shareView.status, JSON.stringify(shareView.body)).toBe(200);
+    expect(shareView.body).toMatchObject({
+      privilege_changes: {
+        kind: 'share',
+        changes_access: true,
+        added_capabilities: [],
+        added_connector_tools: [],
+        grants: [{ principal: 'new-reader@example.com', principal_kind: 'email', role: 'viewer' }],
+      },
+    });
+    expect(await harness.repo.findGrant(artifact.id, 'new-reader@example.com')).toBeUndefined();
+  });
+});
+
 describe('HL-2 executors never swap the shared gate (TOCTOU)', () => {
   it('approves a share without calling sharing.setGate and keeps gating later agent calls', async () => {
     harness = await createHarness({ env: { POLICY_AGENT_SHARE_CONFIRMATION: 'all' } });

@@ -170,6 +170,8 @@ export interface CapabilityGateRequest {
   capabilities: Capability[];
   /** Full `connector_tools` set the queued version would carry (RT-7). */
   connectorTools?: string[];
+  /** Connector tools this change adds, for the exact privilege delta shown at approval. */
+  addedConnectorTools?: string[];
   /** Version payload the executor replays after approval. */
   payload: Record<string, unknown>;
 }
@@ -2069,12 +2071,14 @@ export class ArtifactService {
         added: capabilities.filter((capability) => !artifact.capabilities.includes(capability)),
         capabilities,
         connectorTools,
+        addedConnectorTools,
         payload: {
           title: title === artifact.title ? null : title,
           content: effectiveContent,
           files: input.files ?? null,
           capabilities,
           connector_tools: input.connector_tools ?? null,
+          added_connector_tools: addedConnectorTools,
           parent_version: effectiveParentVersion,
           change_note: input.change_note ?? null,
         },
@@ -2333,10 +2337,12 @@ export class ArtifactService {
         added: capabilities.filter((capability) => !artifact.capabilities.includes(capability)),
         capabilities,
         connectorTools,
+        addedConnectorTools,
         payload: {
           patches: input.patches,
           capabilities: input.capabilities ?? null,
           connector_tools: input.connector_tools ?? null,
+          added_connector_tools: addedConnectorTools,
           parent_version: input.parent_version,
           change_note: input.change_note ?? null,
         },
