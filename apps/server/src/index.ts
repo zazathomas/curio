@@ -59,6 +59,7 @@ import { RetentionService } from './services/retention.js';
 import { AgentRegistry } from './services/agentRegistry.js';
 import { AgentInboxService } from './services/agentInbox.js';
 import { ReviewInboxService } from './services/reviewInbox.js';
+import { HandoffService } from './services/handoff.js';
 import { BrowserCheckService } from './services/browserChecks.js';
 import { DependencyService } from './services/dependencies.js';
 import { createAssetStore } from './services/assetStore.js';
@@ -100,6 +101,8 @@ export interface AppDeps {
   checks: BrowserCheckService;
   /** Explicit, permission-checked source pins (artifact dependencies). */
   dependencies: DependencyService;
+  /** Compact `curio://{slug}/handoff` projection shared by MCP reads. */
+  handoff: HandoffService;
   broker: Broker;
   limiter: RateLimiter;
   logger: Logger;
@@ -285,6 +288,9 @@ export async function createApp(options: CreateAppOptions): Promise<CurioApp> {
   sharing.setEffectiveShareObserver((artifact) => checks.recordEffectiveShare(artifact));
   // Explicit source pins: declared by editors, independent of the inferred backlink index.
   const dependencies = new DependencyService({ repo, policy });
+  // Compact agent handoff: reuses the dependency and check services and applies the same
+  // effective-role and artifact-scope predicates as the inboxes on every read.
+  const handoff = new HandoffService({ repo, policy, dependencies, config });
   const comments = new CommentService({
     repo,
     policy,
@@ -639,6 +645,7 @@ export async function createApp(options: CreateAppOptions): Promise<CurioApp> {
     agents,
     checks,
     dependencies,
+    handoff,
     broker,
     limiter,
     logger,
@@ -792,6 +799,7 @@ export async function createApp(options: CreateAppOptions): Promise<CurioApp> {
     exports,
     proposals,
     checks,
+    handoff,
     logger,
   }));
   app.route('/', eventsRoutes({ repo, policy, broker, readiness: deps.readiness, keepaliveMs: config.SSE_KEEPALIVE_MS }));

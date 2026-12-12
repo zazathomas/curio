@@ -67,6 +67,7 @@ import { ServiceError } from '../services/errors.js';
 import { assertCan, resolveAccess } from '../services/sharing.js';
 import { CLIENT_NAME_HEADER, MCP_SESSION_HEADER } from '../middleware/auth.js';
 import type { BrowserCheckService } from '../services/browserChecks.js';
+import type { HandoffService } from '../services/handoff.js';
 import {
   MAX_BOUNDED_READ_LINES,
   MAX_BOUNDED_RESPONSE_BYTES,
@@ -186,6 +187,8 @@ export interface McpDeps {
   proposals: ProposalService;
   /** Version-specific browser checks surfaced through `curio_get include_checks`. */
   checks: BrowserCheckService;
+  /** Compact `curio://{slug}/handoff` metadata projection for agents. */
+  handoff: HandoffService;
   logger: Logger;
 }
 
@@ -2214,6 +2217,13 @@ function buildServer(deps: McpDeps, actor: Actor): BuiltServer {
         description: 'Read one file from a multi-file bundle.',
         mimeType: 'text/plain',
       },
+      {
+        uriTemplate: 'curio://{slug}/handoff',
+        name: 'Artifact handoff',
+        description:
+          'Compact metadata handoff: pinned version and hash, manifest, latest change, outstanding work, checks, and dependency freshness.',
+        mimeType: 'text/plain',
+      },
     ],
   }));
 
@@ -2245,11 +2255,24 @@ function buildServer(deps: McpDeps, actor: Actor): BuiltServer {
     }
     if (uri.includes('?') || uri.includes('#')) {
       throw new Error(
-        `Invalid resource URI "${uri}": query strings and fragments are not supported. Use curio://{slug}, curio://{slug}/v/{n}, or curio://{slug}/files/{path}.`,
+        `Invalid resource URI "${uri}": query strings and fragments are not supported. Use curio://{slug}, curio://{slug}/v/{n}, curio://{slug}/files/{path}, or curio://{slug}/handoff.`,
       );
     }
+    // The handoff is a metadata projection, not an artifact body: the service re-checks
+    // curio:read, this credential's live artifact allowlist, and the caller's effective role
+    // on every read, and denies a missing slug exactly like a forbidden one (AI-3, AC-8).
+    const handoffMatch = uri.match(/^curio:\/\/([^/]+)\/handoff$/);
+    if (handoffMatch) {
+      const handoff = await deps.handoff.read(
+        { ...actor, clientName: clientName() },
+        handoffMatch[1] ?? '',
+      );
+      return {
+        contents: [{ uri: handoff.uri, mimeType: 'text/plain', text: handoff.text }],
+      };
+    }
     const match = uri.match(/^curio:\/\/([^/]+)(?:\/v\/(\d+))?(?:\/files\/(.+))?$/);
-    if (!match) throw new Error(`Unsupported resource URI "${uri}". Use curio://{slug}, curio://{slug}/v/{n}, or curio://{slug}/files/{path}.`);
+    if (!match) throw new Error(`Unsupported resource URI "${uri}". Use curio://{slug}, curio://{slug}/v/{n}, curio://{slug}/files/{path}, or curio://{slug}/handoff.`);
     const [, slug, versionRaw, filePath] = match;
     if (actor.artifactScope && !actor.artifactScope.includes(slug ?? '')) {
       throw new Error(
