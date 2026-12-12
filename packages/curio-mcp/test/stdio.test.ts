@@ -1,12 +1,20 @@
 import { spawn } from 'node:child_process';
-import { fileURLToPath } from 'node:url';
+import { PassThrough } from 'node:stream';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { serve, type ServerType } from '@hono/node-server';
 import { loadConfig } from '../../../apps/server/src/config.js';
 import { createApp, type CurioApp } from '../../../apps/server/src/index.js';
 import { hashToken } from '../../../apps/server/src/services/crypto.js';
 import type { ApiToken } from '../../../apps/server/src/db/types.js';
+import {
+  JsonLineWriter,
+  StreamableHttpTransport,
+  createSseParser,
+  type JsonRpcMessage,
+} from '../src/transport.js';
+import { runProxy } from '../src/proxy.js';
 
 const repoRoot = fileURLToPath(new URL('../../..', import.meta.url));
 const cliPath = path.join(repoRoot, 'packages/curio-mcp/src/cli.ts');
