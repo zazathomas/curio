@@ -1022,15 +1022,25 @@ export function apiRoutes(deps: ApiDeps): Hono<AppEnv> {
       );
     }
     const input = parseOrThrow(aiCompleteSchema.safeParse(await c.req.json().catch(() => ({}))));
-    const handle = await deps.aiComplete.begin(actor, c.req.param('slug'), {
-      ...input,
-      byokKey: c.req.header('x-curio-byok') ?? null,
-    });
+    // A client that disconnects or cancels aborts the upstream call (request signal), and a
+    // response body cancelled after streaming started aborts it too (Hono `onAbort`).
+    const cancel = new AbortController();
+    const requestSignal = c.req.raw.signal;
+    if (requestSignal.aborted) cancel.abort(requestSignal.reason);
+    else requestSignal.addEventListener('abort', () => cancel.abort(requestSignal.reason), { once: true });
+    const handle = await deps.aiComplete.begin(
+      actor,
+      c.req.param('slug'),
+      { ...input, byokKey: c.req.header('x-curio-byok') ?? null },
+      { signal: cancel.signal },
+    );
     c.header('Cache-Control', 'no-store');
     c.header('X-Accel-Buffering', 'no');
     return streamSSE(c, async (stream) => {
+      stream.onAbort(() => cancel.abort());
       try {
         for await (const event of handle.events) {
+          if (stream.aborted || stream.closed) break;
           if (event.type === 'delta') {
             await stream.writeSSE({ event: 'delta', data: JSON.stringify({ text: event.text }) });
           } else {
@@ -1046,13 +1056,19 @@ export function apiRoutes(deps: ApiDeps): Hono<AppEnv> {
           }
         }
       } catch (error) {
-        await stream.writeSSE({
-          event: 'error',
-          data: JSON.stringify({
-            error: error instanceof ServiceError ? error.code : 'ai_complete_failed',
-            message: 'The completion stream ended early. Nothing else was charged to your budget.',
-          }),
-        });
+        // The viewer is gone when the stream was aborted; nothing can be delivered then.
+        if (!stream.aborted && !stream.closed) {
+          await stream.writeSSE({
+            event: 'error',
+            data: JSON.stringify({
+              error: error instanceof ServiceError ? error.code : 'ai_complete_failed',
+              message: 'The completion stream ended early. Only the tokens consumed so far were charged to your budget.',
+            }),
+          });
+        }
+      } finally {
+        // Releases the upstream connection whenever the response ended before the model did.
+        cancel.abort();
       }
       await stream.close();
     });

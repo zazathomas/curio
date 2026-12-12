@@ -362,7 +362,7 @@ export async function createApp(options: CreateAppOptions): Promise<CurioApp> {
       config.BACKUP_DIR ??
       (config.SQLITE_PATH && config.SQLITE_PATH !== ':memory:' ? path.join(path.dirname(config.SQLITE_PATH), 'backups') : null),
   });
-  const aiComplete = new AiCompleteService({ repo, policy, config, logger });
+  const aiComplete = new AiCompleteService({ repo, policy, config, logger, metrics });
   const connectors = new ConnectorService({ repo, policy, config, logger });
   const retention = new RetentionService({
     repo,

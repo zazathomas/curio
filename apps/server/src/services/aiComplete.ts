@@ -5,8 +5,27 @@
  * Privacy and control guarantees:
  *  - anonymous public-link visitors are always rejected;
  *  - tool use is disabled (`tools` is never sent, `tool_choice: "none"`);
- *  - per-viewer daily budgets are reserved *before* the upstream call (RT-6);
+ *  - the per-viewer daily budget (`USER_DAILY_TOKENS`) covers *total* tokens: every input
+ *    token (system prompt, each message's role and content, framing and reply priming)
+ *    plus every output token, reserved atomically *before* the upstream call (RT-6);
  *  - prompts, completions and BYOK keys never reach logs, audit rows, or error bodies.
+ *
+ * Budget accounting:
+ *  1. `estimateRequestInputTokens` estimates the input (≈4 characters per token for the text
+ *     plus fixed framing per message and reply priming).
+ *  2. The requested output is clamped to `AI_MAX_TOKENS_CAP` and to the budget left after the
+ *     estimated input, and `estimated input + permitted output` is reserved in one atomic
+ *     ledger update. A request is refused while not even one output token would fit.
+ *  3. The reservation is settled exactly once and without a cap: reported usage replaces it
+ *     (`addAiTokens(actual - reserved)`), so over-estimates are refunded and under-estimates
+ *     are charged in full. Once `used >= limit` nothing further is reserved.
+ *
+ * Limits of the guarantee: `/chat/completions` has no preflight token count, so the input is
+ * an estimate, not a provider tokenizer's count. Tokenizers differ per model and non-English
+ * or code-heavy text packs fewer characters per token, so a single request can exceed the
+ * daily limit by the difference between its real and its estimated input; the output side is
+ * bounded by the `max_tokens` sent upstream. Each audit row records the estimate, the
+ * reservation and the resulting discrepancy so the error can be measured per deployment.
  */
 
 import type { AppConfig } from '../config.js';
@@ -16,6 +35,7 @@ import type { Repo } from '../db/repo.js';
 import type { Logger } from '../logger.js';
 import { AI_MAX_TOKENS_CAP, type AiMessage } from '@curio/shared';
 import { recordAudit } from './audit.js';
+import type { MetricsRegistry } from './browserChecks.js';
 import { capabilityBlocked, ServiceError, authenticationRequired } from './errors.js';
 import type { PolicyService } from './policy.js';
 import { assertCan, loadVersion, resolveAccess } from './sharing.js';
@@ -25,6 +45,8 @@ export interface AiCompleteDeps {
   policy: PolicyService;
   config: AppConfig;
   logger: Logger;
+  /** Label-free counters for reservation and usage discrepancies. */
+  metrics?: MetricsRegistry;
   /** Injectable fetch so tests can run a mock OpenAI-compatible upstream. */
   fetchImpl?: typeof fetch;
   now?: () => number;
@@ -37,6 +59,11 @@ export interface AiCompleteInput {
   max_tokens?: number | undefined;
   /** Viewer BYOK key from `x-curio-byok`; never persisted, logged, or echoed. */
   byokKey?: string | null | undefined;
+}
+
+export interface AiBeginOptions {
+  /** Aborts the upstream call and stream when the client cancels or disconnects. */
+  signal?: AbortSignal | undefined;
 }
 
 export interface AiUsage {
@@ -60,25 +87,102 @@ export interface AiStreamHandle {
 
 export const DEFAULT_MAX_TOKENS = 1024;
 
+/** Wall-clock ceiling for one upstream exchange, headers through the last streamed frame. */
+export const AI_UPSTREAM_TIMEOUT_MS = 120_000;
+
+/**
+ * Framing tokens charged per message (role delimiters and the message open/close markers),
+ * following the per-message rule of thumb of OpenAI's chat tokenization.
+ */
+export const AI_MESSAGE_FRAMING_TOKENS = 4;
+
+/** Tokens spent priming the assistant reply; providers count them on the input side. */
+export const AI_REPLY_PRIMING_TOKENS = 3;
+
+/** How often a reservation is re-clamped after a concurrent request took budget first. */
+const MAX_RESERVATION_ATTEMPTS = 3;
+
+export const AI_METRICS = {
+  /** Settled usage differed from the tokens reserved before the upstream call. */
+  usageDiscrepancies: 'ai_usage_discrepancies',
+  /** Settled from the local estimate because the upstream sent no usable usage block. */
+  usageEstimated: 'ai_usage_estimated',
+} as const;
+
+/** `# HELP` text published on `/metrics` for each counter above. */
+export const AI_METRIC_HELP: Record<(typeof AI_METRICS)[keyof typeof AI_METRICS], string> = {
+  [AI_METRICS.usageDiscrepancies]:
+    'ai.complete streams whose settled token usage differed from the reservation held before the upstream call; the per-stream signed difference is in the ai.complete audit row.',
+  [AI_METRICS.usageEstimated]:
+    'ai.complete streams whose token usage was settled from a local estimate because the upstream reported none or a malformed one.',
+};
+
 /** UTC day key for the daily token ledger. */
 export function utcDay(now: number): string {
   return new Date(now).toISOString().slice(0, 10);
 }
 
-/** Rough token estimate used only when an upstream omits `usage` (≈4 chars/token). */
+/** Rough token estimate for a piece of text (≈4 characters per token), never below one. */
 export function estimateTokens(text: string): number {
   return Math.max(1, Math.ceil(text.length / 4));
 }
 
+/**
+ * Input tokens a request will cost before any output: the optional system prompt, every
+ * message's role and content, framing per message, and the reply priming. Text is estimated
+ * per piece (not on the concatenation), so the total errs towards the provider's count.
+ */
+export function estimateRequestInputTokens(
+  input: Pick<AiCompleteInput, 'system' | 'messages'>,
+): number {
+  let total = AI_REPLY_PRIMING_TOKENS;
+  if (input.system) {
+    total += AI_MESSAGE_FRAMING_TOKENS + estimateTokens('system') + estimateTokens(input.system);
+  }
+  for (const message of input.messages) {
+    total += AI_MESSAGE_FRAMING_TOKENS + estimateTokens(message.role) + estimateTokens(message.content);
+  }
+  return total;
+}
+
+/**
+ * Validate a usage object reported upstream. `prompt_tokens` and `completion_tokens` must be
+ * finite non-negative integers; `total_tokens` is recomputed when missing or inconsistent.
+ * Anything else counts as malformed usage and returns null.
+ */
+export function parseUsage(raw: unknown): AiUsage | null {
+  if (typeof raw !== 'object' || raw === null) return null;
+  const { prompt_tokens, completion_tokens } = raw as Record<string, unknown>;
+  if (!isTokenCount(prompt_tokens) || !isTokenCount(completion_tokens)) return null;
+  return {
+    prompt_tokens,
+    completion_tokens,
+    total_tokens: prompt_tokens + completion_tokens,
+  };
+}
+
+function isTokenCount(value: unknown): value is number {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
+}
+
 export class AiCompleteService {
-  constructor(private readonly deps: AiCompleteDeps) {}
+  constructor(private readonly deps: AiCompleteDeps) {
+    if (deps.metrics) {
+      for (const [name, help] of Object.entries(AI_METRIC_HELP)) deps.metrics.describe(name, help);
+    }
+  }
 
   /**
    * Validate capability, viewer identity, and budget, then start the upstream stream.
-   * Everything is checked before the upstream call, and the reservation is refunded if
-   * the endpoint fails.
+   * Everything is checked before the upstream call; when the endpoint then fails before any
+   * generation, the whole reservation is refunded and nothing is charged.
    */
-  async begin(actor: Actor, slug: string, input: AiCompleteInput): Promise<AiStreamHandle> {
+  async begin(
+    actor: Actor,
+    slug: string,
+    input: AiCompleteInput,
+    options: AiBeginOptions = {},
+  ): Promise<AiStreamHandle> {
     const policy = await this.deps.policy.get();
     if (!policy.CAP_AI_COMPLETE) {
       throw capabilityBlocked('ai.complete', 'CAP_AI_COMPLETE is disabled by operator policy.');
@@ -126,39 +230,42 @@ export class AiCompleteService {
       throw new ServiceError(400, 'invalid_request', 'Provide at least one message.');
     }
 
-    const requestedTokens = Math.min(Math.max(input.max_tokens ?? DEFAULT_MAX_TOKENS, 1), AI_MAX_TOKENS_CAP);
+    const userId = actor.userId;
+    const estimatedInputTokens = estimateRequestInputTokens(input);
+    const requestedOutputTokens = Math.min(
+      Math.max(input.max_tokens ?? DEFAULT_MAX_TOKENS, 1),
+      AI_MAX_TOKENS_CAP,
+    );
+    const limit = this.deps.config.USER_DAILY_TOKENS;
     const now = this.deps.now?.() ?? Date.now();
     const day = utcDay(now);
-    const limit = this.deps.config.USER_DAILY_TOKENS;
-    const usedToday = await this.deps.repo.getAiUsage(actor.userId, day);
-    const remainingToday = Math.max(0, limit - usedToday);
-    if (remainingToday <= 0) {
+    const budget = await this.reserveBudget(userId, day, limit, estimatedInputTokens, requestedOutputTokens, now);
+    if (!budget.ok) {
       throw new ServiceError(
         429,
         'budget_exceeded',
-        `Daily AI token budget exhausted: ${usedToday} of ${limit} tokens used today (USER_DAILY_TOKENS). The budget resets at 00:00 UTC.`,
-        { limit, used: usedToday, remaining: 0, reset: '00:00 UTC' },
-      );
-    }
-    // Clamp the completion to the tokens left today so a single request cannot overshoot.
-    const maxTokens = Math.min(requestedTokens, remainingToday);
-    const reservation = await this.deps.repo.reserveAiTokens(actor.userId, day, maxTokens, limit, now);
-    if (!reservation.ok) {
-      throw new ServiceError(
-        429,
-        'budget_exceeded',
-        `Daily AI token budget exhausted: ${reservation.used} of ${limit} tokens used today (USER_DAILY_TOKENS). The budget resets at 00:00 UTC.`,
-        { limit, used: reservation.used, remaining: reservation.remaining, reset: '00:00 UTC' },
+        `Daily AI token budget exhausted: ${budget.used} of ${limit} tokens used today (USER_DAILY_TOKENS), and a request needs room for its ${estimatedInputTokens} input tokens plus at least one output token. The budget resets at 00:00 UTC.`,
+        { limit, used: budget.used, remaining: budget.remaining, reset: '00:00 UTC' },
       );
     }
 
     const model = this.deps.config.modelModel;
-    const started = { artifact: access.artifact, version, model, limit };
+    // The reservation is replaced by real usage exactly once, whichever way the call ends.
+    const settlement = this.settlement(userId, day, limit, budget.totalReserved);
     let upstream: Response;
     try {
-      upstream = await this.callUpstream({ baseUrl, apiKey, model, input, maxTokens });
+      upstream = await this.callUpstream({
+        baseUrl,
+        apiKey,
+        model,
+        input,
+        maxOutputTokens: budget.maxOutputTokens,
+        signal: options.signal,
+      });
     } catch (error) {
-      await this.refund(actor.userId, day, maxTokens);
+      // Nothing was generated, so nothing is charged and the audit log records no call.
+      await settlement.settle(0);
+      if (options.signal?.aborted) throw cancelled();
       this.deps.logger.warn('ai_complete_upstream_error', {
         message: (error as Error).message,
       });
@@ -169,7 +276,7 @@ export class AiCompleteService {
       );
     }
     if (!upstream.ok || !upstream.body) {
-      await this.refund(actor.userId, day, maxTokens);
+      await settlement.settle(0);
       throw new ServiceError(
         502,
         'model_unavailable',
@@ -178,68 +285,173 @@ export class AiCompleteService {
       );
     }
 
-    const service = this.deps;
-    const settle = (usedTokens: number) => this.settle(actor.userId as string, day, maxTokens, usedTokens, limit);
-    const refundOrSettle = settle;
-    const readUpstream = (body: ReadableStream<Uint8Array>) => this.readUpstream(body);
-    const viewerId = actor.userId as string;
-    async function* events(): AsyncGenerator<AiEvent> {
-      const promptText = input.messages.map((message) => message.content).join('\n');
-      let completion = '';
-      let usage: AiUsage | null = null;
-      try {
-        for await (const chunk of readUpstream(upstream.body as ReadableStream<Uint8Array>)) {
-          if (chunk.text.length > 0) {
-            completion += chunk.text;
-            yield { type: 'delta', text: chunk.text };
-          }
-          if (chunk.usage) usage = chunk.usage;
-        }
-      } finally {
-        const actual: AiUsage =
-          usage ?? {
-            prompt_tokens: estimateTokens(promptText),
-            completion_tokens: completion.length > 0 ? estimateTokens(completion) : 0,
-            total_tokens: estimateTokens(promptText) + (completion.length > 0 ? estimateTokens(completion) : 0),
-          };
-        const metered = Math.min(maxTokens, actual.total_tokens);
-        const remaining = await refundOrSettle(metered);
-        await recordAudit(service.repo, {
-          ts: service.now?.() ?? Date.now(),
-          actorType: actor.via === 'agent' ? 'agent' : 'human',
-          actorId: viewerId,
-          action: 'ai.complete',
-          artifactId: access.artifact.id,
-          ip: actor.ip,
-          userAgent: actor.userAgent,
-          sessionId: actor.sessionId,
-          // Metadata only: never prompts, completions, or keys (RT-6).
-          details: {
-            slug: access.artifact.slug,
-            version: version.version,
-            model,
-            prompt_tokens: actual.prompt_tokens,
-            completion_tokens: actual.completion_tokens,
-            total_tokens: actual.total_tokens,
-            byok: byok.length > 0,
-            remaining,
-          },
-        });
-        yield { type: 'done', usage: actual, remaining, limit, model };
-      }
-    }
-
-    return { ...started, remaining: reservation.remaining, events: events() };
+    const context: StreamContext = {
+      userId,
+      actor,
+      artifact: access.artifact,
+      version,
+      model,
+      limit,
+      byok: byok.length > 0,
+      settlement,
+      reserved: budget.totalReserved,
+      estimatedInputTokens,
+      signal: options.signal,
+    };
+    return {
+      artifact: access.artifact,
+      version,
+      model,
+      limit,
+      remaining: budget.remaining,
+      events: this.streamEvents(context, input, upstream.body),
+    };
   }
 
-  private async callUpstream(input: {
+  /**
+   * Reserve `estimated input + permitted output` against the daily limit in one atomic update.
+   * The output allowance is clamped to what is left after the input; when a concurrent
+   * request wins the budget first the allowance is re-clamped against the fresh remainder
+   * instead of simply refusing, until nothing but input would fit.
+   */
+  private async reserveBudget(
+    userId: string,
+    day: string,
+    limit: number,
+    estimatedInputTokens: number,
+    requestedOutputTokens: number,
+    now: number,
+  ): Promise<
+    | { ok: true; maxOutputTokens: number; totalReserved: number; remaining: number }
+    | { ok: false; used: number; remaining: number }
+  > {
+    let refused: { ok: false; used: number; remaining: number } = {
+      ok: false,
+      used: 0,
+      remaining: 0,
+    };
+    for (let attempt = 0; attempt < MAX_RESERVATION_ATTEMPTS; attempt += 1) {
+      const used = await this.deps.repo.getAiUsage(userId, day);
+      const remaining = Math.max(0, limit - used);
+      // At least one output token must fit after the input.
+      if (remaining <= estimatedInputTokens) {
+        return { ok: false, used, remaining };
+      }
+      const maxOutputTokens = Math.min(requestedOutputTokens, remaining - estimatedInputTokens);
+      const totalReserved = estimatedInputTokens + maxOutputTokens;
+      const reservation = await this.deps.repo.reserveAiTokens(userId, day, totalReserved, limit, now);
+      if (reservation.ok) {
+        return { ok: true, maxOutputTokens, totalReserved, remaining: reservation.remaining };
+      }
+      refused = { ok: false, used: reservation.used, remaining: reservation.remaining };
+    }
+    return refused;
+  }
+
+  /**
+   * Ledger handle for one reservation. `settle` replaces the reservation with `actual` tokens
+   * exactly once (uncapped, so over-estimates are refunded and under-estimates charged) and
+   * returns the remaining budget; every later call returns that same result, which keeps a
+   * refund and a settlement from both applying to one reservation.
+   */
+  private settlement(userId: string, day: string, limit: number, reserved: number): AiSettlement {
+    let settled: Promise<number> | null = null;
+    return {
+      settle: (actual: number) => {
+        if (!settled) {
+          const delta = actual - reserved;
+          settled = this.deps.repo
+            .addAiTokens(userId, day, delta, this.deps.now?.() ?? Date.now())
+            .then((used) => Math.max(0, limit - used));
+        }
+        return settled;
+      },
+    };
+  }
+
+  /** Consume the upstream stream, settle the reservation, and audit the call (metadata only). */
+  private async *streamEvents(
+    context: StreamContext,
+    input: AiCompleteInput,
+    body: ReadableStream<Uint8Array>,
+  ): AsyncGenerator<AiEvent> {
+    const { actor, userId, artifact, version, model, limit, settlement, signal } = context;
+    let completion = '';
+    let usage: AiUsage | null = null;
+    let endedEarly: Error | null = null;
+    let remaining = 0;
+    let actual: AiUsage = { prompt_tokens: 0, completion_tokens: 0, total_tokens: 0 };
+    try {
+      for await (const chunk of this.readUpstream(body, signal)) {
+        if (chunk.text.length > 0) {
+          completion += chunk.text;
+          yield { type: 'delta', text: chunk.text };
+        }
+        // The last well-formed usage block wins; a later malformed one does not replace it.
+        if (chunk.usage) usage = chunk.usage;
+      }
+    } catch (error) {
+      endedEarly = error instanceof Error ? error : new Error(String(error));
+    } finally {
+      // Runs once per stream, including when the consumer stops early (client cancellation).
+      // Upstream usage replaces the reservation uncapped; without a usable usage block the
+      // input estimate plus the text delivered so far is the best available count.
+      const usageSource: UsageSource = usage ? 'upstream' : 'estimated';
+      const completionTokens = completion.length > 0 ? estimateTokens(completion) : 0;
+      actual = usage ?? {
+        prompt_tokens: context.estimatedInputTokens,
+        completion_tokens: completionTokens,
+        total_tokens: context.estimatedInputTokens + completionTokens,
+      };
+      remaining = await settlement.settle(actual.total_tokens);
+      const discrepancy = actual.total_tokens - context.reserved;
+      if (this.deps.metrics) {
+        if (discrepancy !== 0) this.deps.metrics.increment(AI_METRICS.usageDiscrepancies);
+        if (usageSource === 'estimated') this.deps.metrics.increment(AI_METRICS.usageEstimated);
+      }
+      await recordAudit(this.deps.repo, {
+        ts: this.deps.now?.() ?? Date.now(),
+        actorType: actor.via === 'agent' ? 'agent' : 'human',
+        actorId: userId,
+        action: 'ai.complete',
+        artifactId: artifact.id,
+        ip: actor.ip,
+        userAgent: actor.userAgent,
+        sessionId: actor.sessionId,
+        // Metadata only: never prompts, completions, or keys (RT-6).
+        details: {
+          slug: artifact.slug,
+          version: version.version,
+          model,
+          prompt_tokens: actual.prompt_tokens,
+          completion_tokens: actual.completion_tokens,
+          total_tokens: actual.total_tokens,
+          byok: context.byok,
+          remaining,
+          estimated_input_tokens: context.estimatedInputTokens,
+          reserved_tokens: context.reserved,
+          usage_discrepancy: discrepancy,
+          usage_source: usageSource,
+          aborted: endedEarly !== null || signal?.aborted === true,
+        },
+      });
+    }
+
+    if (endedEarly) throw interrupted();
+    yield { type: 'done', usage: actual, remaining, limit, model };
+  }
+
+  private callUpstream(input: {
     baseUrl: string;
     apiKey: string;
     model: string;
     input: AiCompleteInput;
-    maxTokens: number;
+    maxOutputTokens: number;
+    signal: AbortSignal | undefined;
   }): Promise<Response> {
     const doFetch = this.deps.fetchImpl ?? fetch;
+    const timeout = AbortSignal.timeout(AI_UPSTREAM_TIMEOUT_MS);
+    const signal = input.signal ? AbortSignal.any([input.signal, timeout]) : timeout;
     const messages = [
       ...(input.input.system ? [{ role: 'system' as const, content: input.input.system }] : []),
       ...input.input.messages.map((message) => ({ role: message.role, content: message.content })),
@@ -256,24 +468,29 @@ export class AiCompleteService {
         stream: true,
         stream_options: { include_usage: true },
         temperature: input.input.temperature ?? 0.7,
-        max_tokens: input.maxTokens,
+        max_tokens: input.maxOutputTokens,
         // RT-6: upstream tool use is always disabled for artifact calls.
         tool_choice: 'none',
       }),
-      signal: AbortSignal.timeout(120_000),
+      signal,
     });
   }
 
-  /** Parse an OpenAI-compatible SSE stream (`data: {...}` frames, terminated by `[DONE]`). */
+  /**
+   * Parse an OpenAI-compatible SSE stream (`data: {...}` frames, terminated by `[DONE]`).
+   * Reading stops promptly when `signal` aborts, whether or not the transport honours it.
+   */
   private async *readUpstream(
     body: ReadableStream<Uint8Array>,
+    signal?: AbortSignal,
   ): AsyncGenerator<{ text: string; usage: AiUsage | null }> {
     const reader = body.getReader();
     const decoder = new TextDecoder();
+    const aborted = signal ? rejectOnAbort(signal) : null;
     let buffer = '';
     try {
       for (;;) {
-        const { value, done } = await reader.read();
+        const { value, done } = await (aborted ? Promise.race([reader.read(), aborted]) : reader.read());
         if (done) break;
         buffer += decoder.decode(value, { stream: true });
         let separator = buffer.indexOf('\n\n');
@@ -288,28 +505,52 @@ export class AiCompleteService {
       const tail = parseFrame(buffer);
       if (tail) yield tail;
     } finally {
-      reader.releaseLock();
+      // Closes the upstream connection whenever the stream was left unfinished.
+      await reader.cancel().catch(() => undefined);
     }
   }
+}
 
-  private async refund(userId: string, day: string, reserved: number): Promise<void> {
-    await this.deps.repo.addAiTokens(userId, day, -reserved, this.deps.now?.() ?? Date.now());
-  }
+type UsageSource = 'upstream' | 'estimated';
 
-  /** Reconcile the reservation with the tokens actually used; returns remaining budget. */
-  private async settle(
-    userId: string,
-    day: string,
-    reserved: number,
-    actual: number,
-    limit: number,
-  ): Promise<number> {
-    const delta = actual - reserved;
-    const used = delta === 0
-      ? await this.deps.repo.getAiUsage(userId, day)
-      : await this.deps.repo.addAiTokens(userId, day, delta, this.deps.now?.() ?? Date.now());
-    return Math.max(0, limit - used);
-  }
+interface AiSettlement {
+  settle(actual: number): Promise<number>;
+}
+
+interface StreamContext {
+  userId: string;
+  actor: Actor;
+  artifact: Artifact;
+  version: ArtifactVersion;
+  model: string;
+  limit: number;
+  byok: boolean;
+  settlement: AiSettlement;
+  reserved: number;
+  estimatedInputTokens: number;
+  signal: AbortSignal | undefined;
+}
+
+/** Rejects as soon as `signal` aborts, with the abort reason. */
+function rejectOnAbort(signal: AbortSignal): Promise<never> {
+  return new Promise((_, reject) => {
+    if (signal.aborted) reject(signal.reason ?? new Error('aborted'));
+    else signal.addEventListener('abort', () => reject(signal.reason ?? new Error('aborted')), { once: true });
+  });
+}
+
+function cancelled(): ServiceError {
+  // 499 (client closed request): the viewer left before the model answered.
+  return new ServiceError(499, 'ai_complete_cancelled', 'The request was cancelled before the model responded.');
+}
+
+function interrupted(): ServiceError {
+  // The transport's own error text is not echoed: it is not ours to disclose.
+  return new ServiceError(
+    502,
+    'ai_complete_interrupted',
+    'The completion stream ended early before the model finished.',
+  );
 }
 
 function parseFrame(frame: string): { text: string; usage: AiUsage | null } | null {
@@ -322,17 +563,11 @@ function parseFrame(frame: string): { text: string; usage: AiUsage | null } | nu
     try {
       const parsed = JSON.parse(payload) as {
         choices?: { delta?: { content?: unknown } }[];
-        usage?: { prompt_tokens?: unknown; completion_tokens?: unknown; total_tokens?: unknown };
+        usage?: unknown;
       };
       const delta = parsed.choices?.[0]?.delta?.content;
       const text = typeof delta === 'string' ? delta : '';
-      const usage = parsed.usage
-        ? {
-            prompt_tokens: Number(parsed.usage.prompt_tokens ?? 0),
-            completion_tokens: Number(parsed.usage.completion_tokens ?? 0),
-            total_tokens: Number(parsed.usage.total_tokens ?? 0),
-          }
-        : null;
+      const usage = parsed.usage ? parseUsage(parsed.usage) : null;
       if (text.length === 0 && !usage) return null;
       return { text, usage };
     } catch {
