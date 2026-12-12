@@ -398,7 +398,7 @@ export class PolicyService {
       to: owner.email,
       slug: artifact.slug,
       changes,
-      transport: email?.enabled ? 'smtp' : 'stdout',
+      transport: email?.enabled ? 'smtp' : 'local_sink',
     });
     if (email) {
       try {

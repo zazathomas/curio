@@ -1,13 +1,16 @@
 /**
  * Regression suite for the data-layer audit fixes: full-range audit export, atomic and
  * crash-tolerant migrations, hot indexes, batched group/comment/mention/activity queries,
- * cursor-paginated comments, and normalized email lookups.
+ * cursor-paginated comments, normalized email lookups, and the single-version metadata
+ * projection that keeps metadata-only reads from loading version payloads.
  */
 
 import { readdirSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { sql } from 'drizzle-orm';
+import { sql, type SQL } from 'drizzle-orm';
+import { PgDialect } from 'drizzle-orm/pg-core';
+import { SQLiteSyncDialect } from 'drizzle-orm/sqlite-core';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { Actor } from '../src/context.js';
 import { createDatabase, runMigrations, type Db } from '../src/db/index.js';
@@ -17,6 +20,7 @@ import { exportAuditJsonl, hashRow, recordAudit } from '../src/services/audit.js
 import { ActivityService } from '../src/services/activity.js';
 import { GroupService } from '../src/services/groups.js';
 import { mentionTargets } from '../src/services/mentions.js';
+import { loadVersion, loadVersionMetadata } from '../src/services/sharing.js';
 import {
   createHarness,
   closeTestDb,
@@ -24,7 +28,7 @@ import {
   jsonRequest,
   type Harness,
 } from './helpers.js';
-import { createArtifact, grant, signIn, webRequest, type Session } from './support.js';
+import { createArtifact, grant, mintToken, signIn, webRequest, type Session } from './support.js';
 
 const migrationsDir = fileURLToPath(new URL('../src/db/migrations', import.meta.url));
 
@@ -542,5 +546,545 @@ describe('cursor-paginated comments', () => {
     const res = await webRequest(harness, viewer, `/api/v1/artifacts/${artifact.slug}/comments`);
     expect(res.status).toBe(200);
     expect((res.body as { comments: unknown[] }).comments).toHaveLength(9);
+  });
+});
+
+/* ---------- metadata-only version reads (single-row projection, item 1.5) ---------- */
+
+/** The columns of `artifact_versions` that carry a version's payload. */
+const VERSION_PAYLOAD_COLUMNS = ['content', 'files_json', 'compiled_js'] as const;
+/** The projection shared by `findVersionMetadata` and `listVersionMetadata`. */
+const VERSION_METADATA_COLUMNS = [
+  'id',
+  'artifact_id',
+  'version',
+  'title',
+  'type',
+  'language',
+  'content_sha256',
+  'byte_size',
+  'capabilities_json',
+  'change_note',
+  'created_by',
+  'created_via',
+  'session_id',
+  'created_at',
+];
+
+/**
+ * Column list of a statement that reads `artifact_versions` directly (`['*']` for a whole
+ * row); null for every other statement. Reads the text each adapter hands its driver, so the
+ * assertion is the same on SQLite and Postgres.
+ */
+function artifactVersionsColumns(statement: string): string[] | null {
+  const match = /\bselect\s+([\s\S]*?)\s+from\s+"?artifact_versions"?\b/i.exec(statement);
+  if (!match) return null;
+  return match[1]!.split(',').map((column) => column.trim());
+}
+
+/** Payload columns a select list reads; `*` reads all of them. */
+function payloadColumnsSelected(columns: string[]): string[] {
+  return VERSION_PAYLOAD_COLUMNS.filter((column) => columns.includes('*') || columns.includes(column));
+}
+
+/** UTF-8 bytes of payload in rows returned from `artifact_versions`. */
+function payloadBytesIn(rows: Record<string, unknown>[]): number {
+  return rows.reduce(
+    (total, row) =>
+      total +
+      VERSION_PAYLOAD_COLUMNS.reduce(
+        (rowBytes, column) =>
+          rowBytes + (typeof row[column] === 'string' ? Buffer.byteLength(row[column] as string) : 0),
+        0,
+      ),
+    0,
+  );
+}
+
+interface TracedRun {
+  /** Statements executed. */
+  statements: number;
+  /** Column lists of the statements that read `artifact_versions` directly. */
+  versionReads: string[][];
+  /** Payload bytes those statements returned from the database. */
+  payloadBytes: number;
+}
+
+interface StatementLog {
+  /** Forget everything recorded so far. */
+  reset: () => void;
+  /** Report what executed since the last reset. */
+  trace: () => Promise<TracedRun>;
+}
+
+/**
+ * Records what the adapter executes, as SQL text compiled with the adapter's own dialect.
+ * Like `queryCounter`, it watches the methods each adapter implements natively (Postgres
+ * resolves `get()` through `all()`) and returns the rows' payload size along with the text.
+ */
+function statementLog(db: Db): StatementLog {
+  const dialect = db.dialect === 'postgres' ? new PgDialect() : new SQLiteSyncDialect();
+  const text = (query: SQL): string => dialect.sqlToQuery(query).sql;
+  const spies = [vi.spyOn(db, 'all'), vi.spyOn(db, 'run'), ...(db.dialect === 'sqlite' ? [vi.spyOn(db, 'get')] : [])];
+  return {
+    reset: () => spies.forEach((spy) => spy.mockClear()),
+    trace: async () => {
+      let payloadBytes = 0;
+      let statements = 0;
+      const versionReads: string[][] = [];
+      for (const spy of spies) {
+        for (const [index, [query]] of spy.mock.calls.entries()) {
+          statements += 1;
+          const columns = artifactVersionsColumns(text(query));
+          if (!columns) continue;
+          versionReads.push(columns);
+          const result = spy.mock.results[index];
+          if (result?.type !== 'return') continue;
+          const value: unknown = await result.value;
+          payloadBytes += payloadBytesIn((Array.isArray(value) ? value : [value]) as Record<string, unknown>[]);
+        }
+      }
+      return { statements, versionReads, payloadBytes };
+    },
+  };
+}
+
+/** Run one operation on a fresh log and report what it executed. */
+async function traced<T>(log: StatementLog, run: () => Promise<T>): Promise<{ result: T; run: TracedRun }> {
+  log.reset();
+  const result = await run();
+  return { result, run: await log.trace() };
+}
+
+/** Payload bytes stored for an artifact's versions, read straight from the table. */
+async function storedPayloadBytes(db: Db, artifactId: string): Promise<number> {
+  const rows = await db.all<Record<string, unknown>>(
+    sql`SELECT content, files_json, compiled_js FROM artifact_versions WHERE artifact_id = ${artifactId}`,
+  );
+  return payloadBytesIn(rows);
+}
+
+let rpcId = 0;
+
+/** Open a Streamable HTTP MCP session for an agent token. */
+async function openMcpSession(h: Harness, token: string): Promise<string> {
+  rpcId += 1;
+  const init = await h.app.fetch(
+    new Request('http://localhost:3000/mcp', {
+      method: 'POST',
+      headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json', accept: 'application/json, text/event-stream' },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: rpcId,
+        method: 'initialize',
+        params: { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'metadata-reads', version: '1.0.0' } },
+      }),
+    }),
+  );
+  expect(init.status).toBe(200);
+  const sessionId = init.headers.get('mcp-session-id');
+  expect(sessionId).toBeTruthy();
+  return sessionId as string;
+}
+
+/** Call `curio_get` and return both the structured payload and the text an agent reads. */
+async function callGet(
+  h: Harness,
+  token: string,
+  sessionId: string,
+  args: Record<string, unknown>,
+): Promise<{ isError: boolean; data: Record<string, unknown>; text: string }> {
+  rpcId += 1;
+  const res = await h.app.fetch(
+    new Request('http://localhost:3000/mcp', {
+      method: 'POST',
+      headers: {
+        authorization: `Bearer ${token}`,
+        'content-type': 'application/json',
+        accept: 'application/json, text/event-stream',
+        'mcp-session-id': sessionId,
+      },
+      body: JSON.stringify({ jsonrpc: '2.0', id: rpcId, method: 'tools/call', params: { name: 'curio_get', arguments: args } }),
+    }),
+  );
+  expect(res.status).toBe(200);
+  const body = (await res.json()) as {
+    result?: { isError?: boolean; structuredContent?: Record<string, unknown>; content?: { text: string }[] };
+  };
+  return {
+    isError: body.result?.isError === true,
+    data: body.result?.structuredContent ?? {},
+    text: body.result?.content?.[0]?.text ?? '',
+  };
+}
+
+/** Publish `parent + 1` through the REST rolling-commit path. */
+async function publish(
+  h: Harness,
+  session: Session,
+  slug: string,
+  parent: number,
+  content: string,
+): Promise<void> {
+  const res = await webRequest(h, session, `/api/v1/artifacts/${slug}`, {
+    method: 'PUT',
+    body: { content, parent_version: parent },
+  });
+  expect(res.status, JSON.stringify(res.body)).toBe(200);
+}
+
+/** Create an artifact with an exact request body (the shared helper always adds Markdown content). */
+async function createBundle(h: Harness, session: Session, files: Record<string, string>): Promise<{ slug: string; id: string }> {
+  const res = await jsonRequest(h.app, '/api/v1/artifacts', {
+    method: 'POST',
+    headers: { cookie: `curio_session=${session.cookie}`, origin: h.config.baseUrl },
+    body: JSON.stringify({ title: 'Large bundle', type: 'application/vnd.curio.react', files }),
+  });
+  expect(res.status, JSON.stringify(res.body)).toBe(201);
+  const artifact = (await h.repo.findArtifactBySlug(String((res.body as { slug: string }).slug)))!;
+  return { slug: artifact.slug, id: artifact.id };
+}
+
+/**
+ * A multi-file React bundle whose source and compiled JS are large enough to dominate the
+ * version row: `files` panels of literal JSX, each tagged with a sentinel string.
+ */
+function largeReactBundle(files = 40, linesPerFile = 120): Record<string, string> {
+  const bundle: Record<string, string> = {
+    'App.tsx': [
+      ...Array.from({ length: files }, (_, file) => `import { Panel${file} } from './Panel${file}';`),
+      'export default function App() {',
+      `  return <main>${Array.from({ length: files }, (_, file) => `<Panel${file} />`).join('')}</main>;`,
+      '}',
+      '',
+    ].join('\n'),
+  };
+  for (let file = 0; file < files; file += 1) {
+    const rows = Array.from(
+      { length: linesPerFile },
+      (_, row) =>
+        `      <li key={${row}} className="row panel-${file}">panel-${file}-sentinel-${row} row ${row} of panel ${file}</li>`,
+    );
+    bundle[`Panel${file}.tsx`] = [
+      "import { useMemo } from 'react';",
+      `export function Panel${file}({ title }: { title: string }) {`,
+      '  const label = useMemo(() => title.trim(), [title]);',
+      '  return (',
+      '    <section aria-label={label}>',
+      ...rows,
+      '    </section>',
+      '  );',
+      '}',
+      '',
+    ].join('\n');
+  }
+  return bundle;
+}
+
+describe('metadata-only version reads', () => {
+  it('reads one version through the same 14-column projection as the list, without payloads', async () => {
+    harness = await createHarness();
+    const h = harness;
+    const owner = await signIn(h, 'projection-owner@example.com');
+    const artifact = await createArtifact(h, owner, {
+      title: 'Projection',
+      content: '# Body that a metadata read must not load\n',
+    });
+    const log = statementLog(h.db);
+
+    const single = await traced(log, () => h.repo.findVersionMetadata(artifact.id, 1));
+    const list = await traced(log, () => h.repo.listVersionMetadata(artifact.id));
+    const full = await h.repo.findVersion(artifact.id, 1);
+
+    // The single-row lookup selects exactly the columns the list projection selects.
+    expect(single.run.versionReads).toEqual([VERSION_METADATA_COLUMNS]);
+    expect(list.run.versionReads).toEqual([VERSION_METADATA_COLUMNS]);
+    expect(single.run.payloadBytes).toBe(0);
+
+    // Every other field is the full row's, and the payload is null rather than absent.
+    expect(single.result).toEqual({ ...full!, content: null, files: null, compiledJs: null });
+    expect(single.result?.contentSha256).toBe(full?.contentSha256);
+    expect(single.result?.byteSize).toBe(full?.byteSize);
+
+    // A version that has no row is `undefined`, exactly as with `findVersion`.
+    expect(await h.repo.findVersionMetadata(artifact.id, 9)).toBeUndefined();
+    expect(await h.repo.findVersion(artifact.id, 9)).toBeUndefined();
+  });
+
+  it('REST metadata reads never select content, files_json or compiled_js and answer exactly like a full read without the payload', async () => {
+    harness = await createHarness();
+    const h = harness;
+    const owner = await signIn(h, 'rest-meta-owner@example.com');
+    const outsider = await signIn(h, 'rest-meta-outsider@example.com');
+    const artifact = await createArtifact(h, owner, {
+      title: 'REST metadata',
+      content: '# REST body\n\nA paragraph.\n',
+    });
+    const log = statementLog(h.db);
+    const read = (session: Session, path: string) =>
+      traced(log, () => webRequest(h, session, `/api/v1/artifacts/${artifact.slug}${path}`));
+
+    const metadata = await read(owner, '?include_content=false');
+    const full = await read(owner, '?include_content=true');
+    const byDefault = await read(owner, '');
+
+    // SQL: one read of the version row, through the metadata projection; zero payload bytes.
+    expect(metadata.result.status).toBe(200);
+    expect(metadata.run.versionReads).toEqual([VERSION_METADATA_COLUMNS]);
+    expect(payloadColumnsSelected(metadata.run.versionReads[0]!)).toEqual([]);
+    expect(metadata.run.payloadBytes).toBe(0);
+    // The projection narrows a statement; it does not add a round trip.
+    expect(metadata.run.statements).toBe(full.run.statements);
+
+    // Full reads (`include_content=true` and the default) still select the whole row.
+    for (const complete of [full, byDefault]) {
+      expect(complete.result.status).toBe(200);
+      expect(complete.run.versionReads).toEqual([['*']]);
+      expect(payloadColumnsSelected(complete.run.versionReads[0]!)).toEqual([...VERSION_PAYLOAD_COLUMNS]);
+      expect(complete.run.payloadBytes).toBe(await storedPayloadBytes(h.db, artifact.id));
+      expect(complete.result.body).toEqual(full.result.body);
+    }
+    expect((full.result.body as { version: { content: string } }).version.content).toBe('# REST body\n\nA paragraph.\n');
+
+    // Response: the full read's body with only the payload nulled, and the same ETag inputs.
+    const fullVersion = (full.result.body as { version: Record<string, unknown> }).version;
+    expect(metadata.result.body).toEqual({
+      ...(full.result.body as Record<string, unknown>),
+      version: { ...fullVersion, content: null, files: null },
+    });
+    const etag = full.result.headers.get('etag');
+    // The validator is built from `content_sha256`, the version number and the focus-mode default.
+    const focusMode = Number((full.result.body as { focus_mode_default: boolean }).focus_mode_default);
+    expect(etag).toBe(`"${String(fullVersion.content_sha256)}-v1-f${focusMode}"`);
+    expect(metadata.result.headers.get('etag')).toBe(etag);
+
+    // A conditional metadata read revalidates against that same ETag.
+    const revalidated = await jsonRequest(h.app, `/api/v1/artifacts/${artifact.slug}?include_content=false`, {
+      headers: { cookie: `curio_session=${owner.cookie}`, 'if-none-match': etag ?? '' },
+    });
+    expect(revalidated.status).toBe(304);
+
+    // Access is decided before the version is loaded: a reader without a grant is refused
+    // uniformly, with nothing to distinguish the two kinds of read.
+    const deniedFull = await read(outsider, '?include_content=true');
+    const deniedMetadata = await read(outsider, '?include_content=false');
+    expect(deniedMetadata.result.status).toBe(403);
+    expect(deniedMetadata.result.body).toEqual(deniedFull.result.body);
+    expect(deniedMetadata.run.versionReads).toEqual([]);
+  });
+
+  it('MCP curio_get(include_content=false) uses the same projection and answers like the REST metadata read', async () => {
+    harness = await createHarness();
+    const h = harness;
+    const owner = await signIn(h, 'mcp-meta-owner@example.com');
+    const artifact = await createArtifact(h, owner, { title: 'MCP metadata', content: '# Agent body\n' });
+    const token = await mintToken(h, owner.userId, ['curio:read']);
+    const sessionId = await openMcpSession(h, token);
+    const log = statementLog(h.db);
+
+    const metadata = await traced(log, () =>
+      callGet(h, token, sessionId, { artifact: artifact.slug, include_content: false }),
+    );
+    const full = await traced(log, () => callGet(h, token, sessionId, { artifact: artifact.slug }));
+
+    expect(metadata.result.isError).toBe(false);
+    expect(metadata.run.versionReads).toEqual([VERSION_METADATA_COLUMNS]);
+    expect(metadata.run.payloadBytes).toBe(0);
+    expect(metadata.run.statements).toBe(full.run.statements);
+    // A default `curio_get` is still a full read.
+    expect(full.run.versionReads).toEqual([['*']]);
+    expect(full.run.payloadBytes).toBe(await storedPayloadBytes(h.db, artifact.id));
+
+    // The structured payload is the full answer with the payload nulled...
+    const fullVersion = full.result.data.version as Record<string, unknown>;
+    expect(fullVersion.content).toBe('# Agent body\n');
+    expect(metadata.result.data.version).toEqual({ ...fullVersion, content: null, files: null });
+    // ...and it is the same metadata REST returns for `include_content=false`.
+    const rest = await webRequest(h, owner, `/api/v1/artifacts/${artifact.slug}?include_content=false`);
+    expect(metadata.result.data.version).toEqual((rest.body as { version: unknown }).version);
+    expect(metadata.result.data.id).toBe((rest.body as { id: string }).id);
+    expect(metadata.result.data.current_version).toBe((rest.body as { current_version: number }).current_version);
+  });
+
+  it('answers historical, pruned and missing versions exactly like full reads for every reader', async () => {
+    harness = await createHarness({ env: { POLICY_PUBLIC_LINKS: 'true' } });
+    const h = harness;
+    const owner = await signIn(h, 'history-meta-owner@example.com');
+    const artifact = await createArtifact(h, owner, { content: '# v1\n', max_versions: 2 });
+    await publish(h, owner, artifact.slug, 1, '# v2\n');
+    await publish(h, owner, artifact.slug, 2, '# v3\n');
+    expect((await h.repo.listVersionMetadata(artifact.id)).map((version) => version.version)).toEqual([3, 2]);
+    const current = (await h.repo.findArtifactBySlug(artifact.slug))!;
+    const policy = await h.curio.deps.policy.get();
+
+    // Service level: a retained historical version, the pruned one, and one that never existed.
+    const retained = await loadVersionMetadata(h.repo, current, 2, policy);
+    expect(retained).toEqual({ ...(await loadVersion(h.repo, current, 2, policy)), content: null, files: null, compiledJs: null });
+
+    const failureOf = async (
+      load: typeof loadVersion,
+      target: typeof current,
+      version: number,
+      withPolicy: boolean,
+    ): Promise<unknown> =>
+      load(h.repo, target, version, withPolicy ? policy : undefined).then(
+        () => 'resolved',
+        (error: unknown) => error,
+      );
+    const prunedDetails = { requested_version: 1, current_version: 3, retention_limit: 2 };
+    // With the policy in hand, and with only the stored setting to fall back on.
+    for (const withPolicy of [true, false]) {
+      const fullError = await failureOf(loadVersion, current, 1, withPolicy);
+      const metadataError = await failureOf(loadVersionMetadata, current, 1, withPolicy);
+      expect(metadataError).toMatchObject({ status: 404, code: 'version_pruned', details: prunedDetails });
+      expect(metadataError).toEqual(fullError);
+      expect(await failureOf(loadVersion, current, 99, withPolicy)).toMatchObject({
+        status: 404,
+        code: 'not_found',
+        message: 'Version not found.',
+      });
+      expect(await failureOf(loadVersionMetadata, current, 99, withPolicy)).toEqual(
+        await failureOf(loadVersion, current, 99, withPolicy),
+      );
+    }
+    // An artifact on the default cap explains the window from the stored setting.
+    const uncapped = await createArtifact(h, owner, { content: '# uncapped v1\n' });
+    await publish(h, owner, uncapped.slug, 1, '# uncapped v2\n');
+    await publish(h, owner, uncapped.slug, 2, '# uncapped v3\n');
+    expect(await h.repo.deleteVersion(uncapped.id, 1)).toBe(true);
+    const uncappedRow = (await h.repo.findArtifactBySlug(uncapped.slug))!;
+    expect(uncappedRow.maxVersions).toBeNull();
+    expect(await failureOf(loadVersionMetadata, uncappedRow, 1, false)).toMatchObject({
+      status: 404,
+      code: 'version_pruned',
+      details: { requested_version: 1, current_version: 3 },
+    });
+
+    // REST: each historical answer matches the full read, status and body.
+    for (const version of [2, 1, 99]) {
+      const full = await webRequest(h, owner, `/api/v1/artifacts/${artifact.slug}?version=${version}`);
+      const metadata = await webRequest(
+        h,
+        owner,
+        `/api/v1/artifacts/${artifact.slug}?version=${version}&include_content=false`,
+      );
+      expect(metadata.status).toBe(full.status);
+      if (full.status === 200) {
+        const fullVersion = (full.body as { version: Record<string, unknown> }).version;
+        expect(metadata.body).toEqual({
+          ...(full.body as Record<string, unknown>),
+          version: { ...fullVersion, content: null, files: null },
+        });
+        expect(fullVersion.content).toBe('# v2\n');
+      } else {
+        expect(metadata.body).toEqual(full.body);
+      }
+    }
+    const pruned = await webRequest(h, owner, `/api/v1/artifacts/${artifact.slug}?version=1&include_content=false`);
+    expect(pruned.body).toMatchObject({
+      error: 'version_pruned',
+      message: 'Version 1 was pruned by the rolling 2-version retention window (current version is v3).',
+      ...prunedDetails,
+    });
+    expect((await webRequest(h, owner, `/api/v1/artifacts/${artifact.slug}?version=99&include_content=false`)).body).toMatchObject({
+      error: 'not_found',
+      message: 'Version not found.',
+    });
+
+    // MCP: the same answers reach an agent, as data or as an error payload.
+    const token = await mintToken(h, owner.userId, ['curio:read']);
+    const sessionId = await openMcpSession(h, token);
+    for (const version of [2, 1, 99]) {
+      const full = await callGet(h, token, sessionId, { artifact: artifact.slug, version });
+      const metadata = await callGet(h, token, sessionId, { artifact: artifact.slug, version, include_content: false });
+      expect(metadata.isError).toBe(full.isError);
+      if (full.isError) {
+        expect(metadata.data).toEqual(full.data);
+      } else {
+        expect(metadata.data.version).toEqual({ ...(full.data.version as Record<string, unknown>), content: null, files: null });
+        expect(metadata.text).not.toContain('# v2');
+      }
+    }
+    expect((await callGet(h, token, sessionId, { artifact: artifact.slug, version: 1 })).data).toMatchObject({
+      error: 'version_pruned',
+      ...prunedDetails,
+    });
+
+    // Anonymous public-link visitors are pinned to the current version on both kinds of read.
+    const linked = await webRequest(h, owner, `/api/v1/artifacts/${artifact.slug}/public`, {
+      method: 'POST',
+      body: { public: true },
+    });
+    expect(linked.status, JSON.stringify(linked.body)).toBe(200);
+    for (const query of ['?version=1', '?version=1&include_content=false']) {
+      const anonymous = await jsonRequest(h.app, `/api/v1/artifacts/${artifact.slug}${query}`);
+      expect(anonymous.status).toBe(200);
+      expect((anonymous.body as { version: { version: number } }).version.version).toBe(3);
+    }
+  });
+
+  it('benchmarks metadata-only against full reads on a small Markdown doc and a large React bundle', async () => {
+    harness = await createHarness();
+    const h = harness;
+    const owner = await signIn(h, 'bench-meta-owner@example.com');
+    const small = await createArtifact(h, owner, { title: 'Small doc', content: '# Small doc\n\nA few lines of Markdown.\n' });
+    const large = await createBundle(h, owner, largeReactBundle());
+    const log = statementLog(h.db);
+    const skipped: Record<string, number> = {};
+
+    for (const fixture of [small, large]) {
+      const stored = await storedPayloadBytes(h.db, fixture.id);
+      const read = (path: string) =>
+        traced(log, () => webRequest(h, owner, `/api/v1/artifacts/${fixture.slug}${path}`));
+      const metadata = await read('?include_content=false');
+      const full = await read('?include_content=true');
+      const byDefault = await read('');
+
+      // Metadata read: the 14-column projection, zero payload bytes, and the same number of
+      // statements whether the version holds ten bytes or a whole bundle.
+      expect(metadata.result.status).toBe(200);
+      expect(metadata.run.versionReads).toEqual([VERSION_METADATA_COLUMNS]);
+      expect(metadata.run.payloadBytes).toBe(0);
+      expect(metadata.run.statements).toBe(full.run.statements);
+
+      // Full and default reads are unchanged: the whole row and all of its payload.
+      for (const complete of [full, byDefault]) {
+        expect(complete.result.status).toBe(200);
+        expect(complete.run.versionReads).toEqual([['*']]);
+        expect(complete.run.payloadBytes).toBe(stored);
+        expect(complete.result.body).toEqual(full.result.body);
+      }
+      expect(payloadColumnsSelected(full.run.versionReads[0]!)).toEqual([...VERSION_PAYLOAD_COLUMNS]);
+
+      // The two answers differ by exactly the payload.
+      const fullVersion = full.result.body as { version: Record<string, unknown> };
+      expect(metadata.result.body).toEqual({
+        ...(full.result.body as Record<string, unknown>),
+        version: { ...fullVersion.version, content: null, files: null },
+      });
+      expect(metadata.result.headers.get('etag')).toBe(full.result.headers.get('etag'));
+      expect(Buffer.byteLength(metadata.result.text)).toBeLessThan(Buffer.byteLength(full.result.text));
+      skipped[fixture.slug] = full.run.payloadBytes - metadata.run.payloadBytes;
+    }
+
+    // The saving is the payload: negligible for a small doc, most of the row for a bundle.
+    expect(skipped[small.slug]).toBeGreaterThan(0);
+    expect(skipped[large.slug]).toBeGreaterThan(skipped[small.slug]! * 100);
+    expect(skipped[large.slug]).toBeGreaterThan(200_000);
+
+    // An agent's metadata read of the bundle returns neither source nor compiled JS.
+    const token = await mintToken(h, owner.userId, ['curio:read']);
+    const sessionId = await openMcpSession(h, token);
+    const agentMetadata = await traced(log, () =>
+      callGet(h, token, sessionId, { artifact: large.slug, include_content: false }),
+    );
+    const agentFull = await traced(log, () => callGet(h, token, sessionId, { artifact: large.slug }));
+    expect(agentMetadata.run.versionReads).toEqual([VERSION_METADATA_COLUMNS]);
+    expect(agentMetadata.run.payloadBytes).toBe(0);
+    expect(agentMetadata.result.text).not.toContain('sentinel');
+    expect(agentFull.run.versionReads).toEqual([['*']]);
+    expect(agentFull.run.payloadBytes).toBe(skipped[large.slug]);
+    expect(agentFull.result.text).toContain('sentinel');
+    expect(Buffer.byteLength(agentMetadata.result.text)).toBeLessThan(Buffer.byteLength(agentFull.result.text) / 10);
   });
 });

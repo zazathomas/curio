@@ -323,7 +323,7 @@ export class OAuthService {
     this.deps.logger.info('oauth_session_alert', {
       user: user.email,
       client: client.clientName,
-      transport: this.deps.email?.enabled ? 'smtp' : 'stdout',
+      transport: this.deps.email?.enabled ? 'smtp' : 'local_sink',
     });
     try {
       await this.deps.email?.send(

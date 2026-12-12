@@ -51,7 +51,7 @@ import {
   versionConflict,
 } from './errors.js';
 import type { PolicyService, PolicyValues } from './policy.js';
-import { resolveAccess, assertCan, folderRoleMap, groupIdsForActor, loadVersion, type Access } from './sharing.js';
+import { resolveAccess, assertCan, folderRoleMap, groupIdsForActor, loadVersion, loadVersionMetadata, type Access } from './sharing.js';
 import { sanitizeSvg, validateSvgWellFormedness } from './sanitize.js';
 import { describeFindings, scanForSecrets, type SecretFinding, type SecretScanMode } from './secretScan.js';
 import { transpile } from './transpile.js';
@@ -1246,13 +1246,13 @@ export class ArtifactService {
       // Public-link visitors only ever see the current version (AC-4).
       versionNumber = access.artifact.currentVersion;
     }
-    const version = await loadVersion(this.repo, access.artifact, versionNumber, policy);
-    const includeContent = options.includeContent !== false;
-    const view = await this.toView(
-      access,
-      includeContent ? version : { ...version, content: null, files: null, compiledJs: null },
-      actor,
-    );
+    // A metadata-only read projects the row without its payload columns instead of loading
+    // content, bundle JSON and compiled JS only to drop them.
+    const version =
+      options.includeContent === false
+        ? await loadVersionMetadata(this.repo, access.artifact, versionNumber, policy)
+        : await loadVersion(this.repo, access.artifact, versionNumber, policy);
+    const view = await this.toView(access, version, actor);
 
     if (options.includeComments) {
       const canReadComments = !access.anonymous && (access.role !== null || !access.artifact.public);
