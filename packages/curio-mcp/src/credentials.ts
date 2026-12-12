@@ -22,6 +22,31 @@ export interface StoredCredentials {
   obtained_at: number;
 }
 
+/**
+ * Normalize a Curio server base URL so credentials can be matched to one exact profile:
+ * lower-cased scheme/host, default port dropped, no query/fragment, no trailing slash.
+ * URL-embedded credentials are refused — the CLI never sends a token to a userinfo URL.
+ */
+export function normalizeServerUrl(raw: string): string {
+  const trimmed = raw.trim();
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    throw new Error(`Curio URL must be an absolute http:// or https:// URL (received "${raw}").`);
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    throw new Error(`Curio URL must start with http:// or https:// (received "${raw}").`);
+  }
+  if (parsed.username || parsed.password) {
+    throw new Error('Curio URL must not embed a username or password; pass credentials with CURIO_TOKEN or `curio-mcp login`.');
+  }
+  parsed.hash = '';
+  parsed.search = '';
+  const pathname = parsed.pathname.replace(/\/+$/, '');
+  return `${parsed.protocol}//${parsed.host}${pathname}`;
+}
+
 export function credentialsDir(): string {
   const override = process.env.CURIO_CONFIG_DIR?.trim();
   if (override && override.length > 0) return override;
