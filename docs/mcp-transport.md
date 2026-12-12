@@ -1,0 +1,94 @@
+# MCP Transport (Streamable HTTP + stdio)
+
+Curio exposes one MCP surface over two transports:
+
+- **Streamable HTTP** at `POST/GET/DELETE /mcp` on the app origin (`apps/server/src/routes/mcp.ts`).
+- **stdio** through the `curio-mcp` connector, which a host (pi, Claude Code, Codex, opencode, …) spawns as a child process.
+
+Both must behave identically. `packages/curio-mcp/test/transport-parity.test.ts` runs one shared suite against a real HTTP endpoint and against the spawned connector, so a change that only works on one transport fails CI.
+
+---
+
+## 1. Why the connector is a message-level proxy
+
+The connector is **not** an MCP client. It reads newline-delimited JSON-RPC from stdin and forwards each message verbatim to `${CURIO_URL}/mcp`, then writes every message Curio sends back to stdout. This keeps:
+
+- the host's `clientInfo.name` (comments are attributed to the host, `LC-6`) and its declared capabilities (including `elicitation`);
+- the host's request ids, so cancellation and elicitation replies line up on both sides;
+- unknown/future methods, annotations, and protocol versions working without a connector release.
+
+## 2. Bidirectional messaging
+
+Curio sends three kinds of messages to a client:
+
+| Kind | Example | Where it travels |
+| --- | --- | --- |
+| Responses | result of `tools/call` | the response body of the POST that carried the request |
+| Notifications | `notifications/resources/updated` | the standalone `GET` SSE stream |
+| Server requests | `elicitation/create` (HL-2 inline approval) | the standalone `GET` SSE stream |
+
+`packages/curio-mcp/src/transport.ts` owns this:
+
+- **Incremental SSE parsing** (`createSseParser`) for the standalone `GET` stream *and* for any `text/event-stream` POST reply. Bodies are consumed chunk by chunk, so a long-lived stream never buffers a full response in memory, and a server request that arrives before the tool-call response is delivered immediately.
+- **Replies and cancellations are forwarded as they arrive** on stdin. `notifications/cancelled` aborts the matching in-flight HTTP request and the host never receives a late response for a cancelled id.
+- **Standalone stream lifecycle**: opened when the host advertises `capabilities.elicitation` (before the initialize response releases the handshake chain) or after the first successful `resources/subscribe` — synchronous with the subscribe response so a mutation sent right after subscribing cannot outrun the stream. It reconnects with linear backoff (3 attempts by default); tool calls keep working while it is down.
+- **Bounded queues and stdout backpressure**: at most 16 concurrent server→client requests are forwarded (`maxOutstandingServerRequests`); beyond that the connector answers the server with a JSON-RPC error instead of growing a queue. stdout writes are buffered up to `maxQueuedLines` (256) / 8 MiB and stdin is paused until the destination drains, so a stalled host cannot balloon memory.
+- **Handshake ordering**: `initialize` and `notifications/initialized` are serialized ahead of every other message, so later requests always carry `mcp-session-id`, `mcp-protocol-version`, and the `x-curio-client` attribution header.
+- **Cleanup**: closing stdin flushes stdout, aborts the event stream, and sends `DELETE /mcp` (bounded by a 2 s timeout) so subscriptions and elicitation waiters are released immediately instead of sitting until the 30-minute idle sweep.
+
+## 3. Session recovery — semantics and limits
+
+A `404` on a request that carried a session id is the Streamable HTTP signal for *"this session is gone"*; the server rejects the message before handling it. The connector then:
+
+1. re-sends `initialize` with the original parameters (internal id, never shown to the host);
+2. sends `notifications/initialized`;
+3. replays **only** the resource subscriptions it previously held and that the server accepts now (a revoked grant or tightened scope silently drops the URI);
+4. re-opens the event stream before retrying.
+
+Limits, deliberately fail-closed:
+
+- A request is retried **at most once**, and only when a `404` proves Curio did not handle it.
+- A request whose connection failed *after* it was sent (network error, closed stream, timeout) is **never replayed** — Curio may already have applied the mutation. The host receives an error that says so and names the request.
+- Requests already retried once are not retried again; a session that keeps disappearing surfaces an actionable error.
+- Recovery never resurrects the old session: tests assert a new server-assigned session id and that the resubscribed artifact still delivers `notifications/resources/updated`.
+- In-flight server requests from the dead session are discarded; the host's late replies are posted and dropped (the server has already timed out the elicitation).
+- The connector holds no idempotency keys of its own: callers that retry a `curio_create`/`curio_patch` themselves are responsible for the artifact-level optimistic lock (`parent_version`).
+
+Server-side lifecycle gap fixed with this transport: a `POST`/`GET`/`DELETE` carrying an unknown `mcp-session-id` now returns **404** instead of the SDK transport's generic `400 "Server not initialized"`. `400` is a hard protocol error in compliant clients, so a swept session used to be unrecoverable; `404` lets every client (this connector included) re-initialize.
+
+## 4. Official SDK evaluation (Node 18+ and transparent forwarding)
+
+`@modelcontextprotocol/sdk` 1.32.2 (already a dependency for server and doctor probes) declares `engines.node >= 18`, and its `StreamableHTTPClientTransport` runs on the same WHATWG `fetch`/`AbortController` surface we use. So **Node 18 compatibility is not the reason** the connector does not wrap it.
+
+The SDK client transport is rejected for the **bridge** because it is an MCP client, not a pipe:
+
+- It would have to sit behind a `Client` + `StdioServerTransport` pair, which re-negotiates `initialize` (protocol version, capabilities) instead of forwarding the host's own handshake. Hosts would stop seeing their own `clientInfo`, and `x-curio-client` attribution would have to be re-invented.
+- It validates and re-serializes every message against its own schemas, so an unknown method, a newer notification, or an annotation the host understands would be rejected or dropped by the connector.
+- Elicitation, cancellation and request ids would be remapped twice (host → SDK server → SDK client → HTTP), which is exactly the area where the parity suite found real bugs.
+- It assumes it owns the SSE stream and session lifecycle; a transparent proxy must instead mirror the host's cancellation and re-subscribe only what the host subscribed to.
+
+Decision: keep a small, dependency-free (runtime-wise) transport in `transport.ts`, and use the SDK only where a real MCP client/server is appropriate (`apps/server`, `curio-mcp doctor`). We still pin the SDK's types in the server so the protocol surface is validated there. Runtime APIs used by the connector are `fetch`, `AbortController`, `AbortSignal.timeout`, `TextDecoder`, and `node:readline` — all available on Node 18.
+
+## 5. Parity suite
+
+`packages/curio-mcp/test/transport-harness.ts` boots a real server (random port, SQLite in-memory, temp assets/mail dirs) and creates two peers:
+
+- `HttpParityClient` — direct `POST/GET/DELETE /mcp` with its own SSE stream (the reference peer);
+- `StdioParityClient` — spawns `node --import tsx packages/curio-mcp/src/cli.ts` and speaks newline JSON-RPC to it.
+
+The shared suite covers: initialize and tool listing, create → patch → read, resource subscription notifications, inline approve, inline deny, elicitation timeout → web confirmation fallback, a host outside `ELICITATION_CLIENT_ALLOWLIST` (no prompt), cancellation of a blocked call, session loss → recovery + resubscription + no duplicate artifact, and five concurrent creates (no lost/duplicated work).
+
+Run it with:
+
+```bash
+pnpm test:sqlite packages/curio-mcp/test/transport-parity.test.ts
+```
+
+Unit-level hardening (incremental POST SSE, bounded server requests, uncertain-failure no-replay, stdout backpressure) lives in `packages/curio-mcp/test/stdio.test.ts`.
+
+## 6. Known limits
+
+- The server answers POSTs with JSON (`enableJsonResponse`); the connector also accepts SSE POST replies so a server may switch to streaming without a connector change.
+- No `Last-Event-ID` resumability: the server keeps no event store, so a dropped stream may miss notifications. Subscriptions themselves survive on the session, and recovery re-subscribes after a session loss.
+- MCP sessions are per replica. Behind multiple replicas without sticky sessions, clients see `404` and re-initialize (correct, but it costs a handshake).
+- The host, not the connector, owns retry/idempotency of mutations; the connector refuses to replay anything it cannot prove was not applied.

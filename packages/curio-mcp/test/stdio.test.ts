@@ -228,3 +228,273 @@ describe('curio-mcp stdio connector', () => {
     expect(stderrText).toContain('CURIO_URL');
   }, 30_000);
 });
+
+/**
+ * Transport hardening: incremental SSE, bounded queues, backpressure, cancellation and
+ * session recovery. These drive `transport.ts`/`proxy.ts` directly with a scripted fetch so
+ * the edge cases are deterministic (the parity suite covers the real server end to end).
+ */
+
+interface ScriptedSse {
+  response: Response;
+  push: (message: unknown) => void;
+  close: () => void;
+}
+
+function scriptedSse(): ScriptedSse {
+  let controller!: ReadableStreamDefaultController<Uint8Array>;
+  const stream = new ReadableStream<Uint8Array>({
+    start(c) {
+      controller = c;
+    },
+  });
+  const encoder = new TextEncoder();
+  return {
+    response: new Response(stream, { status: 200, headers: { 'content-type': 'text/event-stream' } }),
+    push: (message) => controller.enqueue(encoder.encode(`event: message\ndata: ${JSON.stringify(message)}\n\n`)),
+    close: () => controller.close(),
+  };
+}
+
+function jsonRpcResponse(body: unknown, headers: Record<string, string> = {}, status = 200): Response {
+  return new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json', ...headers } });
+}
+
+async function waitUntil(predicate: () => boolean, timeoutMs = 2_000): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (predicate()) return;
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+  throw new Error(`Condition was not met within ${timeoutMs}ms.`);
+}
+
+const INITIALIZE: JsonRpcMessage = {
+  jsonrpc: '2.0',
+  id: 1,
+  method: 'initialize',
+  params: { protocolVersion: '2025-06-18', capabilities: { elicitation: {} }, clientInfo: { name: 'pi' } },
+};
+
+describe('transport hardening', () => {
+  it('parses SSE across chunk boundaries, CRLF, comments and multi-line data', () => {
+    const events: string[] = [];
+    const parser = createSseParser((event) => events.push(event.data));
+    parser.push(': keep-alive\r\n\r\nevent: message\r\ndata: {"a"');
+    parser.push(':1}\r\n\r\ndata: line1\ndata: line2\n\n');
+    parser.end();
+    expect(events).toEqual(['{"a":1}', 'line1\nline2']);
+  });
+
+  it('streams an incremental SSE POST reply (server request before the response)', async () => {
+    const sse = scriptedSse();
+    const fetchImpl: typeof fetch = async () => sse.response;
+    const delivered: JsonRpcMessage[] = [];
+    const transport = new StreamableHttpTransport({
+      endpoint: 'https://curio.example.com/mcp',
+      headers: { 'x-curio-client': 'pi' },
+      fetchImpl,
+      deliver: (message) => delivered.push(message),
+    });
+
+    const initialized = transport.send(INITIALIZE);
+    sse.push({ jsonrpc: '2.0', id: 'srv-1', method: 'elicitation/create', params: { message: 'ok?' } });
+    await waitUntil(() => delivered.length === 1);
+    expect(delivered[0]).toMatchObject({ id: 'srv-1', method: 'elicitation/create' });
+
+    sse.push({ jsonrpc: '2.0', id: 1, result: { protocolVersion: '2025-06-18' } });
+    sse.close();
+    await initialized;
+    expect(delivered).toHaveLength(2);
+    await transport.close();
+  });
+
+  it('bounds concurrent server requests and refuses the overflow instead of queueing it', async () => {
+    const sse = scriptedSse();
+    const posted: JsonRpcMessage[] = [];
+    const fetchImpl: typeof fetch = async (_input, init) => {
+      const method = (init?.method ?? 'GET').toUpperCase();
+      if (method === 'GET') return sse.response;
+      if (method === 'DELETE') return new Response(null, { status: 200 });
+      const body = JSON.parse(String(init?.body)) as JsonRpcMessage;
+      posted.push(body);
+      if (body.method === 'initialize') {
+        return jsonRpcResponse(
+          { jsonrpc: '2.0', id: body.id, result: { protocolVersion: '2025-06-18' } },
+          { 'mcp-session-id': 'session-bounded' },
+        );
+      }
+      return new Response(null, { status: 202 });
+    };
+    const delivered: JsonRpcMessage[] = [];
+    const transport = new StreamableHttpTransport({
+      endpoint: 'https://curio.example.com/mcp',
+      headers: {},
+      fetchImpl,
+      deliver: (message) => delivered.push(message),
+      maxOutstandingServerRequests: 1,
+    });
+
+    await transport.send(INITIALIZE);
+    await transport.requestStandaloneStream();
+    sse.push({ jsonrpc: '2.0', id: 'a', method: 'sampling/createMessage', params: {} });
+    sse.push({ jsonrpc: '2.0', id: 'b', method: 'sampling/createMessage', params: {} });
+
+    await waitUntil(() => posted.some((message) => message.id === 'b' && message.error !== undefined));
+    expect(delivered.filter((message) => message.method).map((message) => message.id)).toEqual(['a']);
+    const refusal = posted.find((message) => message.id === 'b');
+    expect((refusal?.error as { code?: number } | undefined)?.code).toBe(-32603);
+    await transport.close();
+  });
+
+  it('never replays a request whose connection dropped mid-flight', async () => {
+    const calls: JsonRpcMessage[] = [];
+    const fetchImpl: typeof fetch = async (_input, init) => {
+      const method = (init?.method ?? 'GET').toUpperCase();
+      if (method === 'DELETE') return new Response(null, { status: 200 });
+      const body = JSON.parse(String(init?.body)) as JsonRpcMessage;
+      calls.push(body);
+      if (body.method === 'initialize') {
+        return jsonRpcResponse(
+          { jsonrpc: '2.0', id: body.id, result: { protocolVersion: '2025-06-18' } },
+          { 'mcp-session-id': 'session-uncertain' },
+        );
+      }
+      throw new TypeError('fetch failed');
+    };
+    const transport = new StreamableHttpTransport({
+      endpoint: 'https://curio.example.com/mcp',
+      headers: {},
+      fetchImpl,
+      deliver: () => undefined,
+    });
+
+    await transport.send(INITIALIZE);
+    const create: JsonRpcMessage = {
+      jsonrpc: '2.0',
+      id: 2,
+      method: 'tools/call',
+      params: { name: 'curio_create', arguments: { title: 'once', type: 'text/markdown', content: '# once' } },
+    };
+    await expect(transport.send(create)).rejects.toThrow(/may already have been applied.*not retried/s);
+    // Exactly one attempt: an uncertain mutation is never replayed.
+    expect(calls.filter((message) => message.method === 'tools/call')).toHaveLength(1);
+    await transport.close();
+  });
+
+  it('re-initializes a lost session, replays authorized subscriptions, and retries the 404 call once', async () => {
+    const calls: JsonRpcMessage[] = [];
+    const sseStreams: ScriptedSse[] = [];
+    let session = 'session-one';
+    let sessionLost = false;
+    const fetchImpl: typeof fetch = async (_input, init) => {
+      const method = (init?.method ?? 'GET').toUpperCase();
+      if (method === 'DELETE') return new Response(null, { status: 200 });
+      if (method === 'GET') {
+        const sse = scriptedSse();
+        sseStreams.push(sse);
+        return sse.response;
+      }
+      const body = JSON.parse(String(init?.body)) as JsonRpcMessage;
+      calls.push(body);
+      if (body.method === 'initialize') {
+        session = String(body.id).startsWith('curio-mcp-internal-') ? 'session-two' : session;
+        return jsonRpcResponse(
+          { jsonrpc: '2.0', id: body.id, result: { protocolVersion: '2025-06-18' } },
+          { 'mcp-session-id': session },
+        );
+      }
+      if (body.method === 'resources/subscribe') {
+        return jsonRpcResponse({ jsonrpc: '2.0', id: body.id, result: {} }, { 'mcp-session-id': session });
+      }
+      if (body.method === 'tools/call' && !sessionLost) {
+        sessionLost = true;
+        return jsonRpcResponse(
+          { jsonrpc: '2.0', id: null, error: { code: -32001, message: 'Session not found' } },
+          { 'mcp-session-id': session },
+          404,
+        );
+      }
+      if (body.method === 'tools/call') {
+        return jsonRpcResponse(
+          { jsonrpc: '2.0', id: body.id, result: { version: 2 } },
+          { 'mcp-session-id': session },
+        );
+      }
+      return new Response(null, { status: 202 });
+    };
+
+    const delivered: JsonRpcMessage[] = [];
+    const transport = new StreamableHttpTransport({
+      endpoint: 'https://curio.example.com/mcp',
+      headers: {},
+      fetchImpl,
+      deliver: (message) => delivered.push(message),
+    });
+    await transport.send(INITIALIZE);
+    await transport.send({ jsonrpc: '2.0', method: 'notifications/initialized' });
+    await transport.send({ jsonrpc: '2.0', id: 2, method: 'resources/subscribe', params: { uri: 'curio://doc' } });
+
+    const patch = await transport.send({
+      jsonrpc: '2.0',
+      id: 3,
+      method: 'tools/call',
+      params: { name: 'curio_patch', arguments: { artifact: 'doc', parent_version: 1, patches: [] } },
+    });
+    void patch;
+
+    // One 404-proven attempt plus one retry; nothing else replayed.
+    const toolCalls = calls.filter((message) => message.method === 'tools/call');
+    expect(toolCalls).toHaveLength(2);
+    expect(toolCalls[1]).toMatchObject({ id: 3 });
+    // Exactly one initialize for the original handshake and one for the recovery.
+    expect(calls.filter((message) => message.method === 'initialize')).toHaveLength(2);
+    // The subscription is replayed once for the new session, with the same URI.
+    const subscribes = calls.filter((message) => message.method === 'resources/subscribe');
+    expect(subscribes).toHaveLength(2);
+    expect(subscribes[1]?.params).toMatchObject({ uri: 'curio://doc' });
+    // Internal recovery traffic is never surfaced to the host.
+    expect(JSON.stringify(delivered)).not.toContain('curio-mcp-internal-');
+    expect(delivered.filter((message) => message.id === 3)).toHaveLength(1);
+    await transport.close();
+  });
+
+  it('bounds the stdout queue and resumes writing on drain', async () => {
+    const written: string[] = [];
+    let allowWrites = false;
+    let drain: (() => void) | undefined;
+    const stream = {
+      write(line: string): boolean {
+        written.push(line);
+        return allowWrites;
+      },
+      once(event: string, listener: () => void): unknown {
+        if (event === 'drain') drain = listener;
+        return this;
+      },
+    } as unknown as NodeJS.WritableStream;
+    let drains = 0;
+    const writer = new JsonLineWriter(stream, {
+      maxQueuedLines: 2,
+      onDrain: () => {
+        drains += 1;
+      },
+    });
+
+    writer.write({ n: 1 });
+    expect(written).toHaveLength(1);
+    expect(writer.saturated).toBe(false);
+    writer.write({ n: 2 });
+    writer.write({ n: 3 });
+    writer.write({ n: 4 });
+    expect(written).toHaveLength(1);
+    expect(writer.saturated).toBe(true);
+
+    allowWrites = true;
+    drain?.();
+    await writer.flush();
+    expect(drains).toBe(1);
+    expect(written.map((line) => (JSON.parse(line) as { n: number }).n)).toEqual([1, 2, 3, 4]);
+    writer.close();
+  });
+});

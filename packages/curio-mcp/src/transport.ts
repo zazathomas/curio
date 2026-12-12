@@ -284,8 +284,6 @@ export interface StreamableHttpTransportOptions {
   deliver: (message: JsonRpcMessage) => void;
   /** Tolerated failures (never credentials). */
   diagnostic?: (message: string) => void;
-  /** Called once when Curio assigns a new MCP session id. */
-  onSession?: (sessionId: string) => void;
   /** Path handed to `authorizedFetch`; defaults to `/mcp`. */
   path?: string;
   maxOutstandingServerRequests?: number;
@@ -501,7 +499,6 @@ export class StreamableHttpTransport {
     const responseSession = response.headers.get('mcp-session-id');
     if (responseSession && responseSession !== this.session) {
       this.session = responseSession;
-      this.options.onSession?.(responseSession);
     }
 
     if (response.status === 404 && usedSession !== null && !isInitialize) {

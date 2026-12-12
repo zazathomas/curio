@@ -45,8 +45,6 @@ export interface ProxyOptions {
    * instead of the generic MCP `clientInfo.name` (e.g. `pi`), which keeps thread routing exact.
    */
   clientName?: string | undefined;
-  /** Called whenever Curio assigns an MCP session id (diagnostics, reconnect tests). */
-  onSession?: ((sessionId: string) => void) | undefined;
   /** Buffered stdout lines before stdin pauses (backpressure bound). */
   maxQueuedLines?: number | undefined;
   /** Concurrent server→client requests forwarded before new ones are refused. */
@@ -151,13 +149,6 @@ export function runProxy(options: ProxyOptions): ProxyHandle {
       write(message);
     },
     diagnostic: writeStderr,
-    ...(options.onSession
-      ? {
-          onSession: (sessionId: string) => {
-            options.onSession?.(sessionId);
-          },
-        }
-      : {}),
     ...(options.maxOutstandingServerRequests !== undefined
       ? { maxOutstandingServerRequests: options.maxOutstandingServerRequests }
       : {}),

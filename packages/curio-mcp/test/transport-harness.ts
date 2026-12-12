@@ -35,6 +35,10 @@ export interface ParityServer {
   dropSession: (sessionId: string) => Promise<void>;
   /** Inject a human-side event that publishes `notifications/resources/updated`. */
   addComment: (slug: string, body: string) => Promise<void>;
+  /** How many distinct MCP sessions the server has assigned (observed from response headers). */
+  sessionCount: () => number;
+  /** Most recent session id the server assigned, or null before the first initialize. */
+  latestSession: () => string | null;
   close: () => Promise<void>;
 }
 
@@ -59,8 +63,18 @@ export async function startParityServer(env: Record<string, string> = {}): Promi
     ...env,
   });
   const curio = await createApp({ config });
+  // Observe session assignment server-side: the parity clients must not infer it from
+  // transport-private diagnostics (stdio stderr), and this is the same header a real client
+  // sees on the initialize response.
+  const sessions: string[] = [];
+  const recordingFetch = async (request: Request): Promise<Response> => {
+    const response = await curio.app.fetch(request);
+    const session = response.headers.get('mcp-session-id');
+    if (session !== null && !sessions.includes(session)) sessions.push(session);
+    return response;
+  };
   const server: ServerType = await new Promise((resolve) => {
-    const listening = serve({ fetch: curio.app.fetch, port: 0, hostname: '127.0.0.1' }, (info) => resolve(listening));
+    const listening = serve({ fetch: recordingFetch, port: 0, hostname: '127.0.0.1' }, () => resolve(listening));
   });
   const address = server.address();
   const port = typeof address === 'object' && address !== null ? address.port : 0;
@@ -108,6 +122,8 @@ export async function startParityServer(env: Record<string, string> = {}): Promi
       });
       await response.text().catch(() => '');
     },
+    sessionCount: () => sessions.length,
+    latestSession: () => sessions[sessions.length - 1] ?? null,
     addComment: async (slug: string, body: string) => {
       const response = await fetch(`${baseUrl}/api/v1/artifacts/${slug}/comments`, {
         method: 'POST',
@@ -597,17 +613,16 @@ export class StdioParityClient extends BaseParityClient {
   >();
   private stdoutBuffer = '';
   private stderrText = '';
-  private sessionFromLog: string | null = null;
+  private readonly sessionsBefore: number;
 
   constructor(server: ParityServer) {
     super(server);
+    this.sessionsBefore = server.sessionCount();
     this.child = spawn(process.execPath, ['--import', 'tsx', cliPath], {
       env: {
         ...process.env,
         CURIO_URL: server.baseUrl,
         CURIO_TOKEN: server.token,
-        // Opt-in diagnostic: the parity suite needs the session id to simulate a lost session.
-        CURIO_MCP_LOG_SESSION: '1',
       },
       stdio: ['pipe', 'pipe', 'pipe'],
     });
@@ -616,9 +631,6 @@ export class StdioParityClient extends BaseParityClient {
     this.child.stderr.setEncoding('utf8');
     this.child.stderr.on('data', (chunk: string) => {
       this.stderrText += chunk;
-      const matches = [...this.stderrText.matchAll(/\[curio-mcp\] session (\S+)/g)];
-      const latest = matches.at(-1)?.[1];
-      if (latest) this.sessionFromLog = latest;
     });
   }
 
@@ -653,7 +665,21 @@ export class StdioParityClient extends BaseParityClient {
   }
 
   override sessionId(): string | null {
-    return this.sessionFromLog ?? super.sessionId();
+    // The server is the authority for this peer: the connector does not (and should not)
+    // print its session id, so the test observes the header on the initialize response.
+    return this.server.latestSession();
+  }
+
+  override async waitForSession(timeoutMs = 10_000): Promise<string> {
+    const found = await pollUntil(
+      Date.now() + timeoutMs,
+      () => this.server.sessionCount() > this.sessionsBefore && this.server.latestSession() !== null,
+    );
+    const session = this.server.latestSession();
+    if (!found || session === null) {
+      throw new Error(`The server assigned no MCP session after ${timeoutMs}ms. stderr=${this.stderr()}`);
+    }
+    return session;
   }
 
   protected begin(method: string, params: Record<string, unknown>, timeoutMs: number): PendingCall {
@@ -705,11 +731,11 @@ export class StdioParityClient extends BaseParityClient {
   }
 
   async recover(): Promise<void> {
-    // Any request after the server forgot the session transparently re-initializes and
-    // resubscribes; the connector must not replay a call whose outcome was uncertain.
-    const previous = this.sessionFromLog;
+    // A request after the server forgot the session transparently re-initializes and
+    // resubscribes; the connector must never replay a call whose outcome was uncertain.
+    const before = this.server.sessionCount();
     await this.request('tools/list', {}, { timeoutMs: 15_000 });
-    const changed = await pollUntil(Date.now() + 10_000, () => this.sessionFromLog !== null && this.sessionFromLog !== previous);
+    const changed = await pollUntil(Date.now() + 10_000, () => this.server.sessionCount() > before);
     if (!changed) throw new Error(`The connector did not re-initialize. stderr=${this.stderr()}`);
   }
 
@@ -951,8 +977,16 @@ export function defineTransportParitySuite(options: TransportParitySuiteOptions)
       expect(subscribed.error).toBeUndefined();
 
       const sessionId = await connected.waitForSession();
+      const sessionsBeforeDrop = server.sessionCount();
+      // A real disconnect: the server ends the session and tears down its event stream, the
+      // same state a replica restart or an idle sweep leaves behind.
       await server.dropSession(sessionId);
       await connected.recover();
+
+      // Recovery must establish a *new* server-side session, not resurrect the old one.
+      expect(server.sessionCount()).toBeGreaterThan(sessionsBeforeDrop);
+      const recoveredSession = await connected.waitForSession();
+      expect(recoveredSession).not.toBe(sessionId);
 
       // The artifact is still writable after recovery…
       const patched = await patchArtifact(connected, slug, 1);
