@@ -584,6 +584,76 @@ describe('MCP idempotency_key', () => {
     expect(await h.repo.listAudit({ artifactId: artifact!.id, action: 'artifact.downloaded' })).toHaveLength(1);
   });
 
+  it('rejects keyed governance updates unless public is the only setting', async () => {
+    const h = await createApiHarness({ POLICY_PUBLIC_LINKS: 'true' });
+    const owner = await signIn(h, 'mcp-governance-key@example.com');
+    const token = await mintToken(h, owner.userId, ['curio:read', 'curio:write', 'curio:share']);
+    const session = await openSession(h, token);
+    const created = await tool(h, token, session, 'curio_create', {
+      title: 'Governance target',
+      type: 'text/markdown',
+      content: '# target\n',
+    });
+    const slug = String(created.data.slug);
+    const before = await h.repo.findArtifactBySlug(slug);
+    expect(before).toBeTruthy();
+
+    const lockOnly = await tool(h, token, session, 'curio_set_governance', {
+      artifact: slug,
+      agent_share_lock: true,
+      idempotency_key: 'governance-lock',
+    });
+    expect(lockOnly.isError).toBe(true);
+    expect(lockOnly.data).toMatchObject({ error: 'idempotency_key_unsupported' });
+    expect(String(lockOnly.data.message)).toContain('public is the sole governance setting');
+
+    const maxVersionsOnly = await tool(h, token, session, 'curio_set_governance', {
+      artifact: slug,
+      max_versions: 2,
+      idempotency_key: 'governance-max',
+    });
+    expect(maxVersionsOnly.isError).toBe(true);
+    expect(maxVersionsOnly.data).toMatchObject({ error: 'idempotency_key_unsupported' });
+
+    const mixed = await tool(h, token, session, 'curio_set_governance', {
+      artifact: slug,
+      public: true,
+      agent_share_lock: true,
+      idempotency_key: 'governance-mixed',
+    });
+    expect(mixed.isError).toBe(true);
+    expect(mixed.data).toMatchObject({ error: 'idempotency_key_unsupported' });
+
+    const after = await h.repo.findArtifactBySlug(slug);
+    expect(after).toMatchObject({
+      public: before!.public,
+      agentShareLock: before!.agentShareLock,
+      agentProposalLock: before!.agentProposalLock,
+      forkingDisabled: before!.forkingDisabled,
+      maxVersions: before!.maxVersions,
+    });
+    expect(await h.repo.listPendingActionsForUser(owner.userId)).toHaveLength(0);
+
+    // Without a key the existing multi-setting behavior is unchanged.
+    const unkeyed = await tool(h, token, session, 'curio_set_governance', {
+      artifact: slug,
+      public: false,
+      agent_share_lock: true,
+    });
+    expect(unkeyed.isError).toBe(false);
+    expect(unkeyed.data.agent_share_lock).toBe(true);
+
+    // A keyed public-only update queues one confirmation and replays it without a second.
+    const publicOnly = { artifact: slug, public: true, idempotency_key: 'governance-public' };
+    const queued = await tool(h, token, session, 'curio_set_governance', publicOnly);
+    const queuedReplay = await tool(h, token, session, 'curio_set_governance', publicOnly);
+    expect(queued.isError).toBe(false);
+    expect(queuedReplay.data).toEqual(queued.data);
+    expect(queued.data.status).toBe('pending_confirmation');
+    expect(await h.repo.listPendingActionsForUser(owner.userId)).toHaveLength(1);
+    expect((await h.repo.findArtifactBySlug(slug))?.public).toBe(false);
+  });
+
   it('denies a keyed replay after the caller loses comment access', async () => {
     const h = await createApiHarness();
     const owner = await signIn(h, 'mcp-revoked-owner@example.com');

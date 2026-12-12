@@ -993,7 +993,7 @@ const TOOL_SCHEMAS: Partial<Record<McpToolName, { description: string; inputSche
   },
   curio_set_governance: {
     description:
-      'Update artifact governance flags (public, agent_share_lock, forking_disabled, max_versions). Requires owner/co_owner role and curio:share scope. Enabling public=true via an agent triggers HL-2 human confirmation. Note: agent_proposal_lock is browser-only (always returns 403 when invoked by an agent).',
+      'Update artifact governance flags (public, agent_share_lock, forking_disabled, max_versions). Requires owner/co_owner role and curio:share scope. Enabling public=true via an agent triggers HL-2 human confirmation. idempotency_key is accepted only when public is the sole setting. Note: agent_proposal_lock is browser-only (always returns 403 when invoked by an agent).',
     inputSchema: {
       type: 'object',
       required: ['artifact'],
@@ -1003,7 +1003,11 @@ const TOOL_SCHEMAS: Partial<Record<McpToolName, { description: string; inputSche
           type: 'boolean',
           description: 'Enable or disable the public link (enabling via agent triggers HL-2 confirmation).',
         },
-        idempotency_key: IDEMPOTENCY_PROP,
+        idempotency_key: {
+          ...IDEMPOTENCY_PROP,
+          description:
+            'Optional 24-hour idempotency key. Supported only when public is the sole governance setting; keyed mixed or non-public updates are rejected before any write.',
+        },
         agent_share_lock: {
           type: 'boolean',
           description: 'Require human confirmation for every agent share.',
@@ -2020,6 +2024,24 @@ function buildServer(deps: McpDeps, actor: Actor): BuiltServer {
         case 'curio_set_governance': {
           const { idempotencyKey, rest } = takeIdempotencyKey(args);
           const input = mcpSetGovernanceSchema.parse(rest);
+          // A keyed retry only has a replay record for the public-link toggle, so reject any
+          // mixed or non-public update before the first write instead of repeating the other
+          // settings on a retry that is meant to be deduplicated.
+          const nonPublicFlags = [
+            input.agent_proposal_lock,
+            input.agent_share_lock,
+            input.forking_disabled,
+            input.max_versions,
+            input.truncate,
+          ];
+          if (idempotencyKey !== undefined && (input.public === undefined || nonPublicFlags.some((flag) => flag !== undefined))) {
+            throw new ServiceError(
+              400,
+              'idempotency_key_unsupported',
+              'curio_set_governance supports idempotency_key only when public is the sole governance setting. Retry without a key for mixed or non-public updates.',
+              { tool: 'curio_set_governance', supported: 'public' },
+            );
+          }
           const slug = slugFrom(input.artifact);
           const updated: Record<string, unknown> = { slug };
           if (input.agent_proposal_lock !== undefined) {
