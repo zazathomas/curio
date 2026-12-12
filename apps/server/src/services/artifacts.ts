@@ -37,7 +37,7 @@ import {
 } from '@curio/shared';
 import type { Actor } from '../context.js';
 import type { Artifact, ArtifactAsset, ArtifactVersion } from '../db/types.js';
-import { decodeCursor, type ArtifactSummaryRow, type Repo } from '../db/repo.js';
+import { decodeCursor, type ArtifactSummaryRow, type Repo, type VersionCommitHook } from '../db/repo.js';
 import type { Logger } from '../logger.js';
 import type { Broker } from './broker.js';
 import {
@@ -193,6 +193,12 @@ export interface WriteOptions {
   skipProposalLock?: boolean;
   /** When at the version cap, prune the oldest data-refresh version before committing. */
   pruneOldestDataRefresh?: boolean;
+  /**
+   * Hooks into the version-commit transaction (proposal merge retries). They run inside the same
+   * transaction as the version row, under the artifact row lock, so a mutation that must stay in
+   * step with the publish — a retry claim, a proposal resolution — commits or rolls back with it.
+   */
+  versionCommit?: VersionCommitHook;
 }
 
 /** A committed version mirrored into an active collaboration room (ED-3). */
@@ -2135,25 +2141,30 @@ export class ArtifactService {
 
     const now = Date.now();
     const version = artifact.currentVersion + 1;
-    const committed = await this.repo.commitVersion(artifact.id, effectiveParentVersion, {
-      id: uuid(),
-      artifactId: artifact.id,
-      version,
-      title,
-      type: artifact.type,
-      language: prepared.language,
-      content: prepared.content,
-      files: prepared.files,
-      compiledJs: prepared.compiledJs,
-      contentSha256: prepared.contentSha256,
-      byteSize: prepared.byteSize,
-      capabilities,
-      changeNote: input.change_note ?? null,
-      createdBy: actor.userId,
-      createdVia: actor.via === 'agent' ? actor.clientName : 'web',
-      sessionId: actor.clientSessionId,
-      createdAt: now,
-    });
+    const committed = await this.repo.commitVersion(
+      artifact.id,
+      effectiveParentVersion,
+      {
+        id: uuid(),
+        artifactId: artifact.id,
+        version,
+        title,
+        type: artifact.type,
+        language: prepared.language,
+        content: prepared.content,
+        files: prepared.files,
+        compiledJs: prepared.compiledJs,
+        contentSha256: prepared.contentSha256,
+        byteSize: prepared.byteSize,
+        capabilities,
+        changeNote: input.change_note ?? null,
+        createdBy: actor.userId,
+        createdVia: actor.via === 'agent' ? actor.clientName : 'web',
+        sessionId: actor.clientSessionId,
+        createdAt: now,
+      },
+      options.versionCommit,
+    );
     if (!committed) {
       throw await this.lostRace(artifact, input.parent_version);
     }

@@ -971,12 +971,13 @@ describe('proposal lineage and reapply (REST)', () => {
     expect(await harness.repo.countProposals(artifact.id)).toBe(1);
 
     // The caller read v2 correctly, but a publish lands between the hunks being applied and the
-    // row being written: the atomic insert compares the live version again and refuses.
+    // reapplication transaction starting: the locked compare-and-insert reads the live version
+    // again and refuses.
     const h: Harness = harness;
-    const insert = h.repo.insertReapplication.bind(h.repo);
-    const spy = vi.spyOn(h.repo, 'insertReapplication').mockImplementation(async (proposal, expected) => {
+    const transaction = h.repo.transaction.bind(h.repo);
+    const spy = vi.spyOn(h.repo, 'transaction').mockImplementationOnce(async (fn, options) => {
       await publish(h, owner, artifact.slug, 2, '# v1\n\nv2\n\nv3\n');
-      return insert(proposal, expected);
+      return transaction(fn, options);
     });
     const raced = await reapply(harness, owner, artifact.slug, original, 2);
     spy.mockRestore();

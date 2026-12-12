@@ -50,6 +50,17 @@ import { assertCan, loadVersion, resolveAccess, type Access } from './sharing.js
 import { recordAudit } from './audit.js';
 import { sha256, uuid } from './crypto.js';
 import { cleanAssetIds, isProposalRenderSide } from './render.js';
+import type { CommitOutcome, IdempotencyRequest } from './idempotency.js';
+import {
+  PROPOSAL_RETRY_OPERATION,
+  ProposalRetries,
+  assertProposalScope,
+  parseCreateReference,
+  parseMergeReference,
+  parseReapplyReference,
+  parseRejectReference,
+  proposalReplayMismatch,
+} from './proposalRetries.js';
 
 export interface ProposalServiceDeps {
   repo: Repo;
@@ -275,9 +286,68 @@ export interface ReapplyResult {
 /** Sandbox preview descriptor of one proposal side, addressed to the artifact it belongs to. */
 export type ProposalRenderDoc = ProposalRenderResult & { slug: string; title: string };
 
+/** Result of staging a proposal (or replaying a committed one for the same retry key). */
+export interface ProposalCreateResult {
+  proposal: ProposalView;
+}
+
+/** Result of accepting a proposal into the next immutable version. */
+export interface ProposalMergeResult {
+  proposal: ProposalView;
+  slug: string;
+  version: number;
+  change_note: string;
+  capabilities: Capability[];
+  warnings?: PublishWarning[];
+}
+
+/** Result of rejecting (or withdrawing) a proposal. */
+export interface ProposalRejectResult {
+  proposal: ProposalView;
+}
+
+/** What a merge commits with its replay record; the view is rebuilt from the live rows. */
+interface MergeCommit {
+  mergedVersion: number;
+  changeNote: string;
+  superseded: number;
+}
+
+/** What a reapplication commits with its replay record; the view is rebuilt from the live row. */
+interface ReapplyCommit {
+  proposal: EditProposal;
+  appliedHunks: number;
+}
+
+/**
+ * Thrown inside the reapplication transaction when the live version moved. The transaction must
+ * roll back (and drop its replay claim) before the 409 is built, because building the rebase
+ * diff reads through the repository and a nested read would deadlock SQLite's writer mutex.
+ */
+class ReapplyVersionMoved extends Error {
+  constructor(readonly liveVersion: number) {
+    super('The artifact moved while reapplying the proposal.');
+    this.name = 'ReapplyVersionMoved';
+  }
+}
+
+/**
+ * Thrown inside the merge's version transaction when the retry key already owns the merge. The
+ * whole transaction (claim, version, resolution, reference) rolls back, so a conflicting request
+ * runs no side effects, and the committed result is replayed instead.
+ */
+class MergeRetryReplay extends Error {
+  constructor(readonly reference: Record<string, unknown>) {
+    super('This merge already committed under the same idempotency key.');
+    this.name = 'MergeRetryReplay';
+  }
+}
+
 export class ProposalService {
   /** Proposal-scoped startup checks and measurements (0037); authorized by the methods below. */
   readonly checks: ProposalCheckService;
+  /** Optional 24-hour idempotency for create, merge, reject and reapply. */
+  private readonly retries: ProposalRetries;
 
   constructor(private readonly deps: ProposalServiceDeps) {
     this.checks = new ProposalCheckService({
@@ -286,6 +356,7 @@ export class ProposalService {
       metrics: deps.metrics,
       logger: deps.logger,
     });
+    this.retries = new ProposalRetries(deps.repo);
   }
 
   private async view(
@@ -321,7 +392,12 @@ export class ProposalService {
   }
 
   /** Stage a proposal for a contributor+ caller (M24 `POST /proposals`). */
-  async create(actor: Actor, slug: string, input: CreateProposalInput): Promise<{ proposal: ProposalView }> {
+  async create(
+    actor: Actor,
+    slug: string,
+    input: CreateProposalInput,
+    idempotencyKey?: string,
+  ): Promise<ProposalCreateResult> {
     const policy = await this.deps.policy.get();
     const access = await resolveAccess(this.deps.repo, actor, slug, { policy });
     if (access.anonymous || !actor.userId) throw accessDenied();
@@ -330,6 +406,12 @@ export class ProposalService {
     if (artifact.public) {
       throw invalidRequest('Comments and proposals are disabled while an artifact has a public link.');
     }
+    assertProposalScope(actor, slug);
+    const retry = this.retries.request(actor, PROPOSAL_RETRY_OPERATION.create, slug, input, idempotencyKey);
+    // A lost-response retry returns the committed proposal without re-running encoding checks,
+    // payload preparation, secret scans, broker fan-out or audit.
+    const replayed = await this.retries.replay(retry, (reference) => this.replayCreatedProposal(artifact, reference));
+    if (replayed !== null) return { proposal: await this.view(replayed, artifact.currentVersion) };
     // REST-8: proposal metadata passes the same encoding gate as artifact titles. Patch hunks
     // are gated here, before `applyPatches`, so a NUL or lone surrogate inside `search`/`replace`
     // reports `encoding_invalid` with its position instead of surfacing as `patch_failed` or being
@@ -420,34 +502,50 @@ export class ProposalService {
       predecessorId: predecessor?.id ?? null,
       linkKind: predecessor ? 'revision' : null,
     };
-    await this.deps.repo.insertProposal(proposal);
-    this.deps.broker.publish(artifact.id, {
-      type: 'proposal_created',
-      proposal_id: proposal.id,
-      base_version: baseVersion,
-      updated_at: now,
-    });
-    await recordAudit(this.deps.repo, {
-      ts: now,
-      actorType: actor.via === 'agent' ? 'agent' : 'human',
-      actorId: actor.userId,
-      action: 'proposal.created',
-      artifactId: artifact.id,
-      ip: actor.ip,
-      userAgent: actor.userAgent,
-      sessionId: actor.sessionId,
-      details: {
-        slug,
+    const outcome = await this.retries.commit<EditProposal>(
+      retry,
+      async (tx) => {
+        await tx.insertProposal(proposal);
+        return {
+          result: proposal,
+          reference: {
+            proposal_id: proposal.id,
+            artifact_id: artifact.id,
+            content_sha256: proposal.contentSha256,
+          },
+        };
+      },
+      (reference) => this.replayCreatedProposal(artifact, reference),
+    );
+    if (!outcome.replayed) {
+      this.deps.broker.publish(artifact.id, {
+        type: 'proposal_created',
         proposal_id: proposal.id,
         base_version: baseVersion,
-        bytes: prepared.byteSize,
-        bundle: prepared.files !== null,
-        hunks: input.patches?.length ?? 0,
-        revises: predecessor?.id ?? null,
-        client: actor.clientName,
-      },
-    });
-    return { proposal: await this.view(proposal, artifact.currentVersion) };
+        updated_at: now,
+      });
+      await recordAudit(this.deps.repo, {
+        ts: now,
+        actorType: actor.via === 'agent' ? 'agent' : 'human',
+        actorId: actor.userId,
+        action: 'proposal.created',
+        artifactId: artifact.id,
+        ip: actor.ip,
+        userAgent: actor.userAgent,
+        sessionId: actor.sessionId,
+        details: {
+          slug,
+          proposal_id: proposal.id,
+          base_version: baseVersion,
+          bytes: prepared.byteSize,
+          bundle: prepared.files !== null,
+          hunks: input.patches?.length ?? 0,
+          revises: predecessor?.id ?? null,
+          client: actor.clientName,
+        },
+      });
+    }
+    return { proposal: await this.view(outcome.result, artifact.currentVersion) };
   }
 
   /**
@@ -624,25 +722,26 @@ export class ProposalService {
     slug: string,
     proposalId: string,
     options: { force?: boolean } = {},
-  ): Promise<{
-    proposal: ProposalView;
-    slug: string;
-    version: number;
-    change_note: string;
-    capabilities: Capability[];
-    warnings?: PublishWarning[];
-  }> {
+    idempotencyKey?: string,
+  ): Promise<ProposalMergeResult> {
     const policy = await this.deps.policy.get();
     const access = await resolveAccess(this.deps.repo, actor, slug, { policy });
     assertCan(access, 'review_proposal', policy);
     const artifact = access.artifact;
-    if (artifact.agentProposalLock && (actor.via === 'agent' || !hasRole(access.role, 'owner'))) {
-      throw new ServiceError(
-        403,
-        'access_denied',
-        'This artifact requires proposals for edits; only the signed-in owner may merge proposals.',
-      );
-    }
+    this.assertMayMerge(actor, access);
+    assertProposalScope(actor, slug);
+    const retry = this.retries.request(
+      actor,
+      PROPOSAL_RETRY_OPERATION.merge,
+      slug,
+      { proposal_id: proposalId, force: options.force === true },
+      idempotencyKey,
+    );
+    // A lost-response retry returns the committed resolution and merged version untouched.
+    const replayed = await this.retries.replay(retry, (reference) =>
+      this.replayMergedProposal(access, reference),
+    );
+    if (replayed !== null) return replayed;
     const proposal = await this.loadProposal(artifact, proposalId);
     if (proposal.status !== 'open') {
       throw new ServiceError(
@@ -654,6 +753,14 @@ export class ProposalService {
     }
 
     if (proposal.baseVersion !== artifact.currentVersion && options.force !== true) {
+      // A concurrent same-key retry commits its replay record with the winning version, so this
+      // replay is authoritative rather than a race with the publish.
+      if (idempotencyKey) {
+        const winner = await this.retries.replay(retry, (reference) =>
+          this.replayMergedProposal(access, reference),
+        );
+        if (winner !== null) return winner;
+      }
       const base = await this.deps.repo.findVersion(artifact.id, proposal.baseVersion);
       const current = await this.deps.repo.findVersion(artifact.id, artifact.currentVersion);
       const diff = base && current ? this.deps.artifacts.buildDiff(base, current).unified : '';
@@ -670,36 +777,183 @@ export class ProposalService {
 
     const author = await this.deps.repo.findUserById(proposal.authorId);
     const changeNote = `Merged proposal "${proposal.title}" (${author?.email ?? proposal.authorVia})`;
-    // `update` re-validates, writes the immutable version, mirrors it into live rooms, and
-    // audits `artifact.updated`; the proposal bookkeeping happens below.
-    const result = await this.deps.artifacts.update(
-      actor,
-      slug,
-      {
-        content: prepared.files ? undefined : (prepared.content ?? ''),
-        ...(prepared.files ? { files: prepared.files } : {}),
-        parent_version: artifact.currentVersion,
-        change_note: changeNote,
-      },
-      { skipCapabilityGate: true },
-    );
-
     const now = Date.now();
-    const resolved = await this.deps.repo.resolveProposal(proposal.id, {
-      status: 'merged',
-      resolvedBy: actor.userId,
-      resolvedAt: now,
-      mergedVersion: result.version,
-    });
-    if (!resolved) {
+    // The retry claim, the version row and the proposal resolution commit in one transaction,
+    // under the same artifact row lock as any publish. A conflicting or already-resolved request
+    // therefore writes nothing and runs none of the `update` side effects.
+    const committed: { commit: MergeCommit | null } = { commit: null };
+    let published: Awaited<ReturnType<ArtifactService['update']>>;
+    try {
+      published = await this.deps.artifacts.update(
+        actor,
+        slug,
+        {
+          content: prepared.files ? undefined : (prepared.content ?? ''),
+          ...(prepared.files ? { files: prepared.files } : {}),
+          parent_version: artifact.currentVersion,
+          change_note: changeNote,
+        },
+        {
+          skipCapabilityGate: true,
+          versionCommit: {
+            beforeInsert: async (tx, liveVersion) => {
+              // A same-key Retry may have won since this request read the artifact; replay it
+              // rather than publishing a second version for the same key.
+              if (liveVersion !== artifact.currentVersion) {
+                if (idempotencyKey) {
+                  const reference = await this.retries.lookupWithin(tx, retry);
+                  if (reference) throw new MergeRetryReplay(reference);
+                }
+                return false;
+              }
+              const reference = await this.retries.claimWithin(tx, retry);
+              if (reference) throw new MergeRetryReplay(reference);
+              const liveProposal = await tx.findProposal(proposal.id);
+              if (!liveProposal || liveProposal.status !== 'open') {
+                throw new ServiceError(
+                  409,
+                  'proposal_not_open',
+                  `This proposal is already ${liveProposal?.status ?? 'gone'}; nothing was merged.`,
+                );
+              }
+              return true;
+            },
+            afterInsert: async (tx, version) => {
+              const resolved = await tx.resolveProposal(proposal.id, {
+                status: 'merged',
+                resolvedBy: actor.userId,
+                resolvedAt: now,
+                mergedVersion: version,
+              });
+              if (!resolved) {
+                throw new ServiceError(
+                  409,
+                  'proposal_not_open',
+                  'Another reviewer resolved this proposal first; nothing else was written.',
+                );
+              }
+              // Superseding the other open proposals belongs to the same resolution.
+              const superseded = await tx.supersedeOpenProposals(artifact.id, proposal.id, now);
+              await this.retries.completeWithin(tx, retry, {
+                proposal_id: proposal.id,
+                artifact_id: artifact.id,
+                merged_version: version,
+                change_note: changeNote,
+                superseded,
+              });
+              committed.commit = { mergedVersion: version, changeNote, superseded };
+            },
+          },
+        },
+      );
+    } catch (error) {
+      // The winner's version and replay record committed together, so replaying it now is safe.
+      if (error instanceof MergeRetryReplay) return this.replayMergedProposal(access, error.reference);
+      throw error;
+    }
+
+    if (published.no_op) {
+      // Identical to the live version: no version row is written, so the resolution claims the
+      // key in its own transaction (still atomically with the proposal state transition).
+      return this.mergeWithoutVersion(actor, slug, access, proposal, published.version, changeNote, retry, {
+        force: options.force === true,
+        authorEmail: author?.email ?? null,
+        ...(published.warnings ? { warnings: published.warnings } : {}),
+      });
+    }
+    const commit = committed.commit;
+    if (!commit) {
       throw new ServiceError(
-        409,
-        'proposal_not_open',
-        'Another reviewer resolved this proposal first; nothing else was written.',
+        500,
+        'merge_commit_missing',
+        'The merged version was not recorded; retry the merge.',
       );
     }
-    const superseded = await this.deps.repo.supersedeOpenProposals(artifact.id, proposal.id, now);
-    this.deps.broker.publish(artifact.id, {
+    await this.afterMergeCommitted(actor, slug, access, proposal, commit, now, {
+      force: options.force === true,
+      authorEmail: author?.email ?? null,
+    });
+    const fresh = (await this.deps.repo.findProposal(proposal.id)) ?? proposal;
+    return {
+      ...(await this.mergeResult(access, fresh, commit)),
+      ...(published.warnings ? { warnings: published.warnings } : {}),
+    };
+  }
+
+  /**
+   * Resolve a proposal whose payload equals the live version. There is no version row to commit
+   * with, so the retry claim and the resolution share one transaction of their own.
+   */
+  private async mergeWithoutVersion(
+    actor: Actor,
+    slug: string,
+    access: Access,
+    proposal: EditProposal,
+    version: number,
+    changeNote: string,
+    retry: IdempotencyRequest,
+    extra: { force: boolean; authorEmail: string | null; warnings?: PublishWarning[] },
+  ): Promise<ProposalMergeResult> {
+    const now = Date.now();
+    const outcome = await this.retries.commit<MergeCommit>(
+      retry,
+      async (tx) => {
+        const liveProposal = await tx.findProposal(proposal.id);
+        if (!liveProposal || liveProposal.status !== 'open') {
+          throw new ServiceError(
+            409,
+            'proposal_not_open',
+            `This proposal is already ${liveProposal?.status ?? 'gone'}; nothing was merged.`,
+          );
+        }
+        const resolved = await tx.resolveProposal(proposal.id, {
+          status: 'merged',
+          resolvedBy: actor.userId,
+          resolvedAt: now,
+          mergedVersion: version,
+        });
+        if (!resolved) {
+          throw new ServiceError(
+            409,
+            'proposal_not_open',
+            'Another reviewer resolved this proposal first; nothing else was written.',
+          );
+        }
+        const superseded = await tx.supersedeOpenProposals(access.artifact.id, proposal.id, now);
+        return {
+          result: { mergedVersion: version, changeNote, superseded },
+          reference: {
+            proposal_id: proposal.id,
+            artifact_id: access.artifact.id,
+            merged_version: version,
+            change_note: changeNote,
+            superseded,
+          },
+        };
+      },
+      (reference) => this.resolveMergeCommit(access, reference),
+    );
+    const fresh = (await this.deps.repo.findProposal(proposal.id)) ?? proposal;
+    if (!outcome.replayed) {
+      await this.afterMergeCommitted(actor, slug, access, proposal, outcome.result, now, extra);
+    }
+    return {
+      ...(await this.mergeResult(access, fresh, outcome.result)),
+      ...(outcome.replayed || !extra.warnings ? {} : { warnings: extra.warnings }),
+    };
+  }
+
+  /** Broker, measurement and audit work for a merge that just committed. Never runs on a replay. */
+  private async afterMergeCommitted(
+    actor: Actor,
+    slug: string,
+    access: Access,
+    proposal: EditProposal,
+    commit: MergeCommit,
+    now: number,
+    extra: { force: boolean; authorEmail: string | null },
+  ): Promise<void> {
+    this.deps.broker.publish(access.artifact.id, {
       type: 'proposal_resolved',
       proposal_id: proposal.id,
       status: 'merged',
@@ -709,14 +963,14 @@ export class ProposalService {
     // that original once as corrected. Durable and deduplicated; never fails the merge.
     if (proposal.linkKind === 'revision' && proposal.predecessorId !== null) {
       const original = await this.deps.repo.findProposal(proposal.predecessorId);
-      if (original) await this.checks.recordRevisionMerged(artifact, original, proposal, now);
+      if (original) await this.checks.recordRevisionMerged(access.artifact, original, proposal, now);
     }
     await recordAudit(this.deps.repo, {
       ts: now,
       actorType: actor.via === 'agent' ? 'agent' : 'human',
       actorId: actor.userId,
       action: 'proposal.merged',
-      artifactId: artifact.id,
+      artifactId: access.artifact.id,
       ip: actor.ip,
       userAgent: actor.userAgent,
       sessionId: actor.sessionId,
@@ -724,21 +978,28 @@ export class ProposalService {
         slug,
         proposal_id: proposal.id,
         base_version: proposal.baseVersion,
-        merged_version: result.version,
-        force: options.force === true,
-        superseded,
-        author: author?.email ?? null,
+        merged_version: commit.mergedVersion,
+        force: extra.force,
+        superseded: commit.superseded,
+        author: extra.authorEmail,
       },
     });
+  }
 
-    const fresh = (await this.deps.repo.findProposal(proposal.id)) ?? proposal;
+  /** Build the public merge result from the committed proposal and its version row. */
+  private async mergeResult(
+    access: Access,
+    proposal: EditProposal,
+    commit: MergeCommit,
+  ): Promise<ProposalMergeResult> {
+    const version = await this.deps.repo.findVersion(access.artifact.id, commit.mergedVersion);
+    if (!version) throw notFound('The merged version no longer exists.');
     return {
-      proposal: await this.view(fresh, result.version, { successors: await this.successorsOf(fresh) }),
-      slug,
-      version: result.version,
-      change_note: changeNote,
-      capabilities: result.capabilities,
-      ...(result.warnings ? { warnings: result.warnings } : {}),
+      proposal: await this.view(proposal, commit.mergedVersion, { successors: await this.successorsOf(proposal) }),
+      slug: access.artifact.slug,
+      version: commit.mergedVersion,
+      change_note: commit.changeNote,
+      capabilities: version.capabilities,
     };
   }
 
@@ -748,7 +1009,8 @@ export class ProposalService {
     slug: string,
     proposalId: string,
     reason?: string,
-  ): Promise<{ proposal: ProposalView }> {
+    idempotencyKey?: string,
+  ): Promise<ProposalRejectResult> {
     const policy = await this.deps.policy.get();
     const access = await resolveAccess(this.deps.repo, actor, slug, { policy });
     const artifact = access.artifact;
@@ -757,6 +1019,19 @@ export class ProposalService {
     if (!(isAuthor || canPerform(access.role, 'review_proposal'))) {
       throw accessDenied();
     }
+    assertProposalScope(actor, slug);
+    const retry = this.retries.request(
+      actor,
+      PROPOSAL_RETRY_OPERATION.reject,
+      slug,
+      { proposal_id: proposalId, reason: reason ?? null },
+      idempotencyKey,
+    );
+    // A lost-response retry returns the committed rejection without a second broker event or audit.
+    const replayed = await this.retries.replay(retry, (reference) =>
+      this.replayRejectedProposal(artifact, reference),
+    );
+    if (replayed !== null) return { proposal: await this.view(replayed, artifact.currentVersion) };
     if (proposal.status !== 'open') {
       throw new ServiceError(409, 'proposal_not_open', `This proposal is already ${proposal.status}.`, {
         status: proposal.status,
@@ -766,34 +1041,53 @@ export class ProposalService {
       assertValidText(reason, 'Rejection reason');
     }
     const now = Date.now();
-    const resolved = await this.deps.repo.resolveProposal(proposal.id, {
-      status: 'rejected',
-      resolvedBy: actor.userId,
-      resolvedAt: now,
-      rejectionReason: reason ?? null,
-    });
-    if (!resolved) {
-      throw new ServiceError(409, 'proposal_not_open', 'Another reviewer resolved this proposal first.');
+    const outcome = await this.retries.commit<EditProposal>(
+      retry,
+      async (tx) => {
+        const resolved = await tx.resolveProposal(proposal.id, {
+          status: 'rejected',
+          resolvedBy: actor.userId,
+          resolvedAt: now,
+          rejectionReason: reason ?? null,
+        });
+        if (!resolved) {
+          throw new ServiceError(409, 'proposal_not_open', 'Another reviewer resolved this proposal first.');
+        }
+        const fresh: EditProposal = {
+          ...proposal,
+          status: 'rejected',
+          resolvedBy: actor.userId,
+          resolvedAt: now,
+          rejectionReason: reason ?? null,
+          mergedVersion: null,
+        };
+        return {
+          result: fresh,
+          reference: { proposal_id: proposal.id, artifact_id: artifact.id },
+        };
+      },
+      (reference) => this.replayRejectedProposal(artifact, reference),
+    );
+    if (!outcome.replayed) {
+      this.deps.broker.publish(artifact.id, {
+        type: 'proposal_resolved',
+        proposal_id: proposal.id,
+        status: 'rejected',
+        updated_at: now,
+      });
+      await recordAudit(this.deps.repo, {
+        ts: now,
+        actorType: actor.via === 'agent' ? 'agent' : 'human',
+        actorId: actor.userId,
+        action: 'proposal.rejected',
+        artifactId: artifact.id,
+        ip: actor.ip,
+        sessionId: actor.sessionId,
+        // The reason is reviewer metadata; the proposal body never enters the audit log.
+        details: { slug, proposal_id: proposal.id, withdrawn: isAuthor, reason: reason ?? null },
+      });
     }
-    this.deps.broker.publish(artifact.id, {
-      type: 'proposal_resolved',
-      proposal_id: proposal.id,
-      status: 'rejected',
-      updated_at: now,
-    });
-    await recordAudit(this.deps.repo, {
-      ts: now,
-      actorType: actor.via === 'agent' ? 'agent' : 'human',
-      actorId: actor.userId,
-      action: 'proposal.rejected',
-      artifactId: artifact.id,
-      ip: actor.ip,
-      sessionId: actor.sessionId,
-      // The reason is reviewer metadata; the proposal body never enters the audit log.
-      details: { slug, proposal_id: proposal.id, withdrawn: isAuthor, reason: reason ?? null },
-    });
-    const fresh = (await this.deps.repo.findProposal(proposal.id)) ?? proposal;
-    return { proposal: await this.view(fresh, artifact.currentVersion) };
+    return { proposal: await this.view(outcome.result, artifact.currentVersion) };
   }
 
   /**
@@ -876,7 +1170,7 @@ export class ProposalService {
    * version is compared atomically with `expected_current_version`, so a reapply racing a
    * publish can never land a proposal that is already stale. Never force-merges.
    */
-  async reapply(actor: Actor, slug: string, proposalId: string, input: ReapplyProposalInput): Promise<ReapplyResult> {
+  async reapply(actor: Actor, slug: string, proposalId: string, input: ReapplyProposalInput, idempotencyKey?: string): Promise<ReapplyResult> {
     const policy = await this.deps.policy.get();
     const access = await resolveAccess(this.deps.repo, actor, slug, { policy });
     if (access.anonymous || !actor.userId) throw accessDenied();
@@ -885,6 +1179,19 @@ export class ProposalService {
     if (artifact.public) {
       throw invalidRequest('Comments and proposals are disabled while an artifact has a public link.');
     }
+    assertProposalScope(actor, slug);
+    const retry = this.retries.request(
+      actor,
+      PROPOSAL_RETRY_OPERATION.reapply,
+      slug,
+      { proposal_id: proposalId, expected_current_version: input.expected_current_version },
+      idempotencyKey,
+    );
+    // A lost-response retry returns the proposal this key already created; it is never re-applied.
+    const replayed = await this.retries.replay(retry, (reference) =>
+      this.replayReappliedProposal(access, reference),
+    );
+    if (replayed !== null) return replayed;
     const source = await this.loadVisibleProposal(actor, access, proposalId);
     const eligibility = reapplyEligibility(source, artifact.currentVersion);
     if (eligibility.reason === 'no_patches') {
@@ -967,51 +1274,44 @@ export class ProposalService {
       predecessorId: source.id,
       linkKind: 'reapply',
     };
-    const outcome = await this.deps.repo.insertReapplication(proposal, expected);
-    if (outcome.outcome === 'artifact_gone') throw accessDenied();
-    if (outcome.outcome === 'version_moved') throw await this.versionMoved(artifact, expected);
-    if (outcome.outcome === 'ineligible') {
-      throw new ServiceError(
-        409,
-        'reapply_ineligible',
-        'This proposal was resolved or reapplied by someone else first; reload it and try again.',
-      );
-    }
-    this.deps.broker.publish(artifact.id, {
-      type: 'proposal_created',
-      proposal_id: proposal.id,
-      base_version: expected,
-      updated_at: now,
-    });
-    await recordAudit(this.deps.repo, {
-      ts: now,
-      actorType: actor.via === 'agent' ? 'agent' : 'human',
-      actorId: actor.userId,
-      action: 'proposal.reapplied',
-      artifactId: artifact.id,
-      ip: actor.ip,
-      userAgent: actor.userAgent,
-      sessionId: actor.sessionId,
-      // Metadata only: neither the hunks nor the payload enter the audit chain.
-      details: {
-        slug,
+    const outcome = await this.commitReapplication(retry, access, artifact, expected, proposal, patched.applied_hunks);
+    if (!outcome.replayed) {
+      this.deps.broker.publish(artifact.id, {
+        type: 'proposal_created',
         proposal_id: proposal.id,
-        reapplied_from: source.id,
-        source_status: source.status,
         base_version: expected,
-        hunks: hunks.length,
-        client: actor.clientName,
-      },
-    });
-    // Measurement: a superseded original counts once as recovered, whatever happens to the
-    // new proposal afterwards. Stale-but-open originals are not part of that number.
-    await this.checks.recordReapplied(artifact, source, proposal, now);
+        updated_at: now,
+      });
+      await recordAudit(this.deps.repo, {
+        ts: now,
+        actorType: actor.via === 'agent' ? 'agent' : 'human',
+        actorId: actor.userId,
+        action: 'proposal.reapplied',
+        artifactId: artifact.id,
+        ip: actor.ip,
+        userAgent: actor.userAgent,
+        sessionId: actor.sessionId,
+        // Metadata only: neither the hunks nor the payload enter the audit chain.
+        details: {
+          slug,
+          proposal_id: proposal.id,
+          reapplied_from: source.id,
+          source_status: source.status,
+          base_version: expected,
+          hunks: hunks.length,
+          client: actor.clientName,
+        },
+      });
+      // Measurement: a superseded original counts once as recovered, whatever happens to the
+      // new proposal afterwards. Stale-but-open originals are not part of that number.
+      await this.checks.recordReapplied(artifact, source, proposal, now);
+    }
     return {
-      proposal: await this.view(proposal, expected, { successors: [] }),
+      proposal: await this.view(outcome.result.proposal, expected, { successors: [] }),
       slug,
       reapplied_from: source.id,
       version: expected,
-      applied_hunks: patched.applied_hunks,
+      applied_hunks: outcome.result.appliedHunks,
     };
   }
 
@@ -1049,8 +1349,7 @@ export class ProposalService {
   }
 
   /** A proposal of this artifact that the caller may read in full: its author, or anyone with `contributor` or above. */
-  private async loadVisibleProposal(actor: Actor, access: Access, proposalId: string): Promise<EditProposal> {
-    const proposal = await this.loadProposal(access.artifact, proposalId);
+  private async loadVisibleProposal(actor: Actor, access: Access, proposalId: string): Promise<EditProposal> {    const proposal = await this.loadProposal(access.artifact, proposalId);
     if (proposal.authorId !== actor.userId && !hasRole(access.role, 'contributor')) throw accessDenied();
     return proposal;
   }
@@ -1083,6 +1382,149 @@ export class ProposalService {
     const proposal = await this.deps.repo.findProposal(proposalId);
     if (!proposal || proposal.artifactId !== artifact.id) throw notFound('Proposal not found.');
     return proposal;
+  }
+
+  /** Merge authorization shared by the fresh path and every replay: owners may bypass the lock. */
+  private assertMayMerge(actor: Actor, access: Access): void {
+    if (access.artifact.agentProposalLock && (actor.via === 'agent' || !hasRole(access.role, 'owner'))) {
+      throw new ServiceError(
+        403,
+        'access_denied',
+        'This artifact requires proposals for edits; only the signed-in owner may merge proposals.',
+      );
+    }
+  }
+
+  /** The proposal a create retry committed; the stored reference must still match artifact and payload. */
+  private async replayCreatedProposal(artifact: Artifact, reference: Record<string, unknown>): Promise<EditProposal> {
+    const ref = parseCreateReference(reference);
+    if (ref.artifactId !== artifact.id) throw proposalReplayMismatch();
+    const proposal = await this.loadProposal(artifact, ref.proposalId);
+    if (proposal.contentSha256 !== ref.contentSha256) throw proposalReplayMismatch();
+    return proposal;
+  }
+
+  /** The proposal a reject retry committed; it must still be rejected on the same artifact. */
+  private async replayRejectedProposal(artifact: Artifact, reference: Record<string, unknown>): Promise<EditProposal> {
+    const ref = parseRejectReference(reference);
+    if (ref.artifactId !== artifact.id) throw proposalReplayMismatch();
+    const proposal = await this.loadProposal(artifact, ref.proposalId);
+    if (proposal.status !== 'rejected') throw proposalReplayMismatch();
+    return proposal;
+  }
+
+  /** A merge replay is only valid while the proposal is still merged at the stored version. */
+  private async verifyMergedProposal(
+    access: Access,
+    reference: Record<string, unknown>,
+  ): Promise<{ proposal: EditProposal; commit: MergeCommit }> {
+    const ref = parseMergeReference(reference);
+    if (ref.artifactId !== access.artifact.id) throw proposalReplayMismatch();
+    const proposal = await this.loadProposal(access.artifact, ref.proposalId);
+    if (proposal.status !== 'merged' || proposal.mergedVersion !== ref.mergedVersion) {
+      throw proposalReplayMismatch();
+    }
+    return {
+      proposal,
+      commit: { mergedVersion: ref.mergedVersion, changeNote: ref.changeNote, superseded: ref.superseded },
+    };
+  }
+
+  private async resolveMergeCommit(access: Access, reference: Record<string, unknown>): Promise<MergeCommit> {
+    return (await this.verifyMergedProposal(access, reference)).commit;
+  }
+
+  /** Rebuild the merge result from the committed proposal and version without side effects. */
+  private async replayMergedProposal(access: Access, reference: Record<string, unknown>): Promise<ProposalMergeResult> {
+    const { proposal, commit } = await this.verifyMergedProposal(access, reference);
+    return this.mergeResult(access, proposal, commit);
+  }
+
+  /** A reapplication replay must still be the linked proposal this key committed. */
+  private async loadReappliedProposal(
+    access: Access,
+    reference: Record<string, unknown>,
+  ): Promise<{ proposal: EditProposal; sourceProposalId: string; appliedHunks: number }> {
+    const ref = parseReapplyReference(reference);
+    if (ref.artifactId !== access.artifact.id) throw proposalReplayMismatch();
+    const proposal = await this.loadProposal(access.artifact, ref.proposalId);
+    if (
+      proposal.linkKind !== 'reapply' ||
+      proposal.predecessorId !== ref.sourceProposalId ||
+      proposal.baseVersion !== ref.baseVersion
+    ) {
+      throw proposalReplayMismatch();
+    }
+    return { proposal, sourceProposalId: ref.sourceProposalId, appliedHunks: ref.appliedHunks };
+  }
+
+  private async resolveReapplyCommit(access: Access, reference: Record<string, unknown>): Promise<ReapplyCommit> {
+    const { proposal, appliedHunks } = await this.loadReappliedProposal(access, reference);
+    return { proposal, appliedHunks };
+  }
+
+  /**
+   * Commit a reapplication and its replay record atomically. The live version and the source's
+   * eligibility are re-checked under the artifact row lock, in the same transaction that claims
+   * the key, so a concurrent publish or resolution can never land a stale reapplication — or a
+   * second one for the same retry key. A version race rolls the record back first and only then
+   * builds the 409 rebase diff: reading through the repository inside the transaction would
+   * wait on SQLite's writer mutex forever.
+   */
+  private async commitReapplication(
+    retry: IdempotencyRequest,
+    access: Access,
+    artifact: Artifact,
+    expected: number,
+    proposal: EditProposal,
+    appliedHunks: number,
+  ): Promise<CommitOutcome<ReapplyCommit>> {
+    try {
+      return await this.retries.commit<ReapplyCommit>(
+        retry,
+        async (tx) => {
+          // The repo primitive takes the artifact row lock and re-checks the live version and the
+          // source's exact eligibility inside this transaction, so the claim and the reapplication
+          // commit together: no second proposal for the same key, and never a stale one.
+          const inserted = await this.deps.repo.insertReapplication(proposal, expected, tx);
+          if (inserted.outcome === 'artifact_gone') throw accessDenied();
+          if (inserted.outcome === 'version_moved') throw new ReapplyVersionMoved(inserted.currentVersion);
+          if (inserted.outcome === 'ineligible') {
+            throw new ServiceError(
+              409,
+              'reapply_ineligible',
+              'This proposal was resolved or reapplied by someone else first; reload it and try again.',
+            );
+          }
+          return {
+            result: { proposal, appliedHunks },
+            reference: {
+              proposal_id: proposal.id,
+              artifact_id: artifact.id,
+              source_proposal_id: proposal.predecessorId,
+              base_version: expected,
+              applied_hunks: appliedHunks,
+            },
+          };
+        },
+        (reference) => this.resolveReapplyCommit(access, reference),
+      );
+    } catch (error) {
+      if (error instanceof ReapplyVersionMoved) throw await this.versionMoved(artifact, expected);
+      throw error;
+    }
+  }
+
+  /** Rebuild the reapplication result under the caller's live authorization, without side effects. */
+  private async replayReappliedProposal(access: Access, reference: Record<string, unknown>): Promise<ReapplyResult> {
+    const { proposal, sourceProposalId, appliedHunks } = await this.loadReappliedProposal(access, reference);
+    return {
+      proposal: await this.view(proposal, proposal.baseVersion, { successors: [] }),
+      slug: access.artifact.slug,
+      reapplied_from: sourceProposalId,
+      version: proposal.baseVersion,
+      applied_hunks: appliedHunks,
+    };
   }
 }
 
