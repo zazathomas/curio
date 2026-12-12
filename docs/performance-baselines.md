@@ -70,6 +70,33 @@ A **metadata-only** read (`?include_content=false` on REST, `include_content: fa
 
 The projection saves no statements: it removes payload columns from the same statement, so the SQL count is equal for both kinds of read. The saving is the payload. On a small document it is a few hundred bytes. On the large bundle the metadata-only response is about 0.7% of the full one on REST and about 140 times smaller over MCP, where the full answer carries the source twice (as text and as structured content). Latency differences on the large bundle are within the noise of a local run; the transfer size is the durable difference.
 
+### Bounded reads and context cost (Phase 2)
+
+A metadata-only read still transfers the whole version when the caller asks for content. A **bounded read** transfers only the part an agent needs: `curio_get manifest:true` lists bundle files with size, line count and SHA-256; `file` reads one validated bundle file; `line_start`/`line_end` read a line window; `search` returns matching lines; `next_cursor` continues the same version. `if_sha256` answers an unchanged read with metadata only, `curio_diff summary:true` reports per-file counts without hunk text, and `curio_diff file` scopes even the full patch to one file. Every response is fenced as untrusted data (`<untrusted_artifact_source>`, `<untrusted_artifact_manifest>`, `<untrusted_artifact_search>`) with machine-readable `untrusted: true` / `untrusted_kind` markers in `structuredContent`.
+
+The comparison below used the Phase 1 large-bundle shape: 41 files and 272,864 bytes of HTML source. The measured operation is the same task an agent performs when editing one panel: inspect a file and patch it.
+
+| Flow | Round trips | Request/response bytes | Note |
+|---|---:|---:|---|
+| Full `curio_get` (legacy) | 1 | 582,834 | Source travels twice: text JSON and `structuredContent` |
+| Bounded `curio_get` with `file` (6,820-byte file) | 1 | 18,397 | One file plus version metadata |
+| `curio_get manifest:true` (41 files) | 1 | 17,752 | Paths, sizes, line counts and SHA-256; no source |
+| `curio_patch` response (same in both flows) | 1 | 494 | Version metadata, no content |
+| **Full flow:** full read + patch | **2** | **583,328** | — |
+| **Bounded flow:** single-file read + patch | **2** | **18,891** | 30.9 times fewer bytes for the same edit |
+
+Round trips are equal when the file is already known; **manifest adds one optional round trip** and is the efficient choice when the caller does not know which of many files to inspect. The durable saving is transfer: on this fixture a bounded inspection and patch move about 19 KB instead of about 583 KB. A single bounded response is capped at 64 KiB of source, 2,000 lines, 50 search matches (320 bytes per matching line), 200 manifest entries and 256 query characters; source pages never split a UTF-8 code point or surrogate pair.
+
+Continuations are pinned to the version that produced them: `next_cursor` records the version, file, line and character offset, so later calls can omit `version` and still read the original bytes even after the artifact moves on. Passing a different explicit `version` with that cursor returns `409 read_cursor_conflict`, a pruned version returns `not_found`, and an unparseable cursor returns `400 invalid_cursor`. Concatenating the pages of one file reproduces it exactly.
+
+Reproduce the numbers with the focused test (the fixture and assertions live there):
+
+```bash
+pnpm test:sqlite apps/server/test/mcp-bounded.test.ts -t "measures a single-file read and patch"
+```
+
+Response bytes are the serialized JSON-RPC response over the in-process HTTP transport, uncompressed, and include the text and structured representations. As with the Phase 1 reads, compression would reduce both sides; the ratio is driven by the fact that the full answer contains the bundle and the bounded answer does not.
+
 ### Bulk export of 101 artifacts
 
 The export ran in queue mode: the server writes the job to a shared queue, a long-running worker process picks it up, and the server polls for the result.
