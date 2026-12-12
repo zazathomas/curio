@@ -4312,6 +4312,23 @@ export class Repo {
     return rows.map(Repo.mapCheckRun);
   }
 
+  /**
+   * The newest run(s) for one exact version, newest first. The handoff only needs the latest
+   * status, so it never walks other versions' history or loads the version payload.
+   */
+  async listLatestCheckRunsForVersion(
+    artifactId: string,
+    version: number,
+    limit = 1,
+  ): Promise<ArtifactCheckRun[]> {
+    const cap = Math.min(Math.max(Math.floor(limit), 1), 50);
+    const rows = await this.query.all<Record<string, unknown>>(
+      sql`SELECT * FROM artifact_check_runs WHERE artifact_id = ${artifactId} AND version = ${version}
+        ORDER BY recorded_at DESC, id DESC LIMIT ${cap}`,
+    );
+    return rows.map(Repo.mapCheckRun);
+  }
+
   /** Drop the oldest runs beyond `keep` for one version; returns the number removed. */
   async pruneCheckRuns(artifactId: string, version: number, keep: number): Promise<number> {
     const { changes } = await this.query.run(

@@ -10,7 +10,7 @@
  * inside untrusted fences.
  */
 
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { Actor } from '../src/context.js';
 import { ANONYMOUS } from '../src/context.js';
 import { ServiceError } from '../src/services/errors.js';
@@ -33,8 +33,8 @@ function service(h: Harness): HandoffService {
   return new HandoffService({
     repo: h.repo,
     policy: h.curio.deps.policy,
-    checks: h.curio.deps.checks,
     dependencies: h.curio.deps.dependencies,
+    config: h.config,
   });
 }
 
@@ -186,6 +186,21 @@ describe('handoff service', () => {
       content: '# v1\n',
     });
     await grant(harness, artifact.id, viewer.email, 'viewer');
+    // Seed contributor-only work so the visibility assertions are not vacuous.
+    const seededEdit = await webRequest(harness, owner, `/api/v1/artifacts/${artifact.slug}/pending-edits`, {
+      method: 'POST',
+      body: {
+        anchor: { kind: 'markdown_range', quote: 'v1' },
+        excerpt: 'v1',
+        instruction: 'VIEWER_MUST_NOT_SEE_INSTRUCTION',
+      },
+    });
+    expect(seededEdit.status, JSON.stringify(seededEdit.body)).toBe(201);
+    const seededProposal = await webRequest(harness, owner, `/api/v1/artifacts/${artifact.slug}/proposals`, {
+      method: 'POST',
+      body: { base_version: 1, title: 'VIEWER_MUST_NOT_SEE_PROPOSAL', content: '# v2\n\nHIDDEN_STAGED_PAYLOAD\n' },
+    });
+    expect(seededProposal.status, JSON.stringify(seededProposal.body)).toBe(201);
     const handoff = service(harness);
 
     // AI-3: an agent credential without curio:read is refused before any artifact lookup.
@@ -202,12 +217,32 @@ describe('handoff service', () => {
     // Anonymous actors never reach a handoff.
     await expectDenied(handoff.read({ ...ANONYMOUS }, artifact.slug));
 
-    // A viewer is authorized but may neither review nor propose.
+    // A viewer is authorized but receives no review work at all — no sections, counts or hints.
     const viewerResult = await handoff.read(await agentFor(harness, viewer), artifact.slug);
     expect(viewerResult.role).toBe('viewer');
-    expect(viewerResult.text).toContain('work_visible: true');
+    expect(viewerResult.text).toContain('work_visible: false');
     expect(viewerResult.text).toContain('can_review: false');
     expect(viewerResult.text).toContain('can_propose: false');
+    expect(viewerResult.text).not.toContain('VIEWER_MUST_NOT_SEE_INSTRUCTION');
+    expect(viewerResult.text).not.toContain('VIEWER_MUST_NOT_SEE_PROPOSAL');
+    expect(viewerResult.text).not.toContain('HIDDEN_STAGED_PAYLOAD');
+    expect(viewerResult.text).not.toContain('edit_tasks');
+    expect(viewerResult.text).not.toContain('pending_proposals');
+    expect(viewerResult.text).not.toContain('include_pending: true');
+    expect(viewerResult.text).not.toContain('curio_proposals_list');
+
+    // A read-only owner token can read the work but may neither propose nor review.
+    const readOnlyOwner = await handoff.read(
+      await agentFor(harness, owner, { scopes: ['curio:read'] }),
+      artifact.slug,
+    );
+    expect(readOnlyOwner.text).toContain('work_visible: true');
+    expect(readOnlyOwner.text).toContain('VIEWER_MUST_NOT_SEE_INSTRUCTION');
+    expect(readOnlyOwner.text).toContain('VIEWER_MUST_NOT_SEE_PROPOSAL');
+    expect(readOnlyOwner.text).not.toContain('HIDDEN_STAGED_PAYLOAD');
+    expect(readOnlyOwner.text).toContain('can_review: false');
+    expect(readOnlyOwner.text).toContain('can_propose: false');
+
     // A browser session is authorized the same way, without token scopes.
     const webResult = await handoff.read(await webActor(harness, viewer), artifact.slug);
     expect(webResult.role).toBe('viewer');
@@ -250,6 +285,49 @@ describe('handoff service', () => {
     expect(result.text).toContain('checks: enabled=true applicable=true version=2 status=unchecked');
     expect(result.text).not.toContain('status=error');
     expect(result.text).toContain('base_version=1 stale=true');
+  });
+
+  it('reads only the exact published version\'s latest check projection', async () => {
+    harness = await createHarness();
+    const owner = await signIn(harness, 'handoff-check-projection@example.com');
+    const artifact = await create(harness, owner, {
+      title: 'Check projection',
+      type: 'text/html',
+      content: '<!doctype html><html><body><h1>NO_SOURCE_TRANSFER</h1></body></html>',
+    });
+    const failed = await webRequest(harness, owner, `/api/v1/artifacts/${artifact.slug}/checks`, {
+      method: 'POST',
+      body: {
+        version: 1,
+        desktop: { outcome: 'error', error: { category: 'runtime', line: 2, column: 1 } },
+        mobile: { outcome: 'pass' },
+      },
+    });
+    expect(failed.status, JSON.stringify(failed.body)).toBe(201);
+
+    const findVersion = vi.spyOn(harness.repo, 'findVersion');
+    const listCheckRuns = vi.spyOn(harness.repo, 'listCheckRuns');
+    const latestRuns = vi.spyOn(harness.repo, 'listLatestCheckRunsForVersion');
+    const result = await service(harness).read(await agentFor(harness, owner), artifact.slug);
+
+    expect(result.text).toContain('checks: enabled=true applicable=true version=1 status=error');
+    expect(result.text).not.toContain('NO_SOURCE_TRANSFER');
+    expect(latestRuns).toHaveBeenCalledWith(artifact.id, 1, 1);
+    // The old path loaded the whole version and every historical run; neither is needed.
+    expect(findVersion).not.toHaveBeenCalled();
+    expect(listCheckRuns).not.toHaveBeenCalled();
+
+    // A non-checkable type never loads check history at all.
+    const document = await create(harness, owner, {
+      title: 'Check inapplicable',
+      type: 'text/markdown',
+      content: '# v1\n',
+    });
+    latestRuns.mockClear();
+    const documentResult = await service(harness).read(await agentFor(harness, owner), document.slug);
+    expect(documentResult.text).toContain('checks: enabled=true applicable=false version=1 status=unchecked');
+    expect(latestRuns).not.toHaveBeenCalled();
+    expect(findVersion).not.toHaveBeenCalled();
   });
 
   it('hides review work from public-link visitors and never serves anonymous readers', async () => {
@@ -330,7 +408,10 @@ describe('handoff service', () => {
     });
     expect(check.status, JSON.stringify(check.body)).toBe(201);
 
-    const result = await service(harness).read(await agentFor(harness, owner), artifact.slug);
+    const result = await service(harness).read(
+      await agentFor(harness, owner, { scopes: ['curio:read', 'curio:write'] }),
+      artifact.slug,
+    );
 
     // Exactly the one real closing fence, and the authored copy is escaped instead.
     expect(result.text.match(/<\/untrusted_artifact_handoff>/g)).toHaveLength(1);
@@ -385,7 +466,7 @@ describe('handoff service', () => {
   it('truncates the manifest and enforces the serialized byte cap with indicators', async () => {
     harness = await createHarness();
     const owner = await signIn(harness, 'handoff-bounds@example.com');
-    const prefix = 'long-segment-'.repeat(12);
+    const prefix = 'long-segment-'.repeat(36);
     const files: Record<string, string> = {
       'index.html': '<!doctype html><html><body><h1>bundle</h1></body></html>',
     };
@@ -431,6 +512,11 @@ describe('handoff service', () => {
     expect(bounded.bytes).toBeLessThanOrEqual(MAX_HANDOFF_TEXT_BYTES);
     expect(bounded.truncated.text).toBe(true);
     expect(bounded.text).toContain('truncated:');
+    // Evicted work is labelled omitted, never "none open".
+    expect(bounded.text).toContain('edit_tasks: omitted (truncated)');
+    expect(bounded.text).toContain('pending_proposals: omitted (truncated)');
+    expect(bounded.text).not.toContain('edit_tasks: none open');
+    expect(bounded.text).not.toContain('pending_proposals: none open');
     expect(bounded.text).toContain('curio_get');
   });
 });

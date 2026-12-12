@@ -27,20 +27,26 @@
 
 import {
   canPerform,
+  hasRole,
   hasScope,
   SCOPE,
   type Role,
 } from '@curio/shared';
+import type { AppConfig } from '../config.js';
 import type { Actor } from '../context.js';
-import type { PendingEditRequest } from '../db/types.js';
+import type {
+  ArtifactCheckRun,
+  BrowserCheckStatus,
+  BrowserCheckViewportOutcome,
+  PendingEditRequest,
+} from '../db/types.js';
 import type {
   OpenProposalSummaryRow,
   Repo,
   VersionFileManifestEntry,
 } from '../db/repo.js';
 import { inboxAccessibleArtifact } from './agentInbox.js';
-import type { BrowserCheckRunView, BrowserChecksView } from './browserChecks.js';
-import type { BrowserCheckService } from './browserChecks.js';
+import { isCheckableType } from './browserChecks.js';
 import type { DependencyService } from './dependencies.js';
 import { ServiceError, accessDenied, notFound } from './errors.js';
 import type { PolicyService } from './policy.js';
@@ -69,8 +75,9 @@ const MAX_HANDOFF_SOURCE_TITLE_CHARS = 200;
 export interface HandoffServiceDeps {
   repo: Repo;
   policy: PolicyService;
-  checks: BrowserCheckService;
   dependencies: DependencyService;
+  /** Checks availability follows the deployment flag; the version type decides applicability. */
+  config: Pick<AppConfig, 'ARTIFACT_CHECKS_ENABLED'>;
 }
 
 /** Which sections lost items to the byte bound (each is also visible in the text). */
@@ -147,6 +154,14 @@ interface HandoffSections {
   dependencies: DependencyEntry[];
 }
 
+interface HandoffChecks {
+  enabled: boolean;
+  applicable: boolean;
+  version: number;
+  status: BrowserCheckStatus | null;
+  latest: ArtifactCheckRun | null;
+}
+
 interface HandoffFacts {
   uri: string;
   slug: string;
@@ -160,7 +175,7 @@ interface HandoffFacts {
   workVisible: boolean;
   proposalLock: boolean;
   latestAt: number;
-  checks: BrowserChecksView;
+  checks: HandoffChecks;
 }
 
 /** Clip a single authored field to a code-point bound without splitting a surrogate pair. */
@@ -195,17 +210,13 @@ function anchorKind(anchor: unknown): string {
   return 'unknown';
 }
 
-function viewportLabel(value: BrowserCheckRunView['desktop']): string {
+function viewportLabel(value: BrowserCheckViewportOutcome): string {
   if (!value.error) return value.outcome;
   const position =
     value.error.line === null
       ? ''
       : `@${value.error.line}${value.error.column === null ? '' : `:${value.error.column}`}`;
   return `${value.outcome}(${value.error.category}${position})`;
-}
-
-function latestCheckRun(checks: BrowserChecksView): BrowserCheckRunView | null {
-  return checks.runs.length > 0 ? checks.runs[checks.runs.length - 1] ?? null : null;
 }
 
 function renderHandoff(
@@ -253,21 +264,23 @@ function renderHandoff(
     lines.push('</untrusted_artifact_manifest>');
   }
 
-  const run = latestCheckRun(facts.checks);
+  const run = facts.checks.latest;
   lines.push(
     [
       `checks: enabled=${facts.checks.enabled}`,
       `applicable=${facts.checks.applicable}`,
       `version=${facts.checks.version}`,
       `status=${facts.checks.status ?? 'unchecked'}`,
-      `checked_at=${run ? iso(run.recorded_at) : 'never'}`,
+      `checked_at=${run ? iso(run.recordedAt) : 'never'}`,
       run ? `desktop=${viewportLabel(run.desktop)}` : 'desktop=not_run',
       run ? `mobile=${viewportLabel(run.mobile)}` : 'mobile=not_run',
     ].join(' '),
   );
 
   if (sections.dependencies.length === 0) {
-    lines.push('dependencies: none readable');
+    lines.push(
+      truncated.dependencies ? 'dependencies: omitted (truncated)' : 'dependencies: none readable',
+    );
   } else {
     lines.push('dependencies:');
     for (const dependency of sections.dependencies) {
@@ -281,7 +294,7 @@ function renderHandoff(
 
   if (facts.workVisible) {
     if (sections.tasks.length === 0) {
-      lines.push('edit_tasks: none open');
+      lines.push(truncated.edit_tasks ? 'edit_tasks: omitted (truncated)' : 'edit_tasks: none open');
     } else {
       lines.push('edit_tasks:');
       for (const task of sections.tasks) {
@@ -289,7 +302,9 @@ function renderHandoff(
       }
     }
     if (sections.proposals.length === 0) {
-      lines.push('pending_proposals: none open');
+      lines.push(
+        truncated.proposals ? 'pending_proposals: omitted (truncated)' : 'pending_proposals: none open',
+      );
     } else {
       lines.push('pending_proposals:');
       for (const proposal of sections.proposals) {
@@ -314,10 +329,10 @@ function renderHandoff(
 
   lines.push('hints:');
   lines.push(`  - curio_get(artifact: "${facts.slug}", version: ${facts.version}) for the exact pinned source.`);
-  lines.push(`  - curio_get(artifact: "${facts.slug}", manifest: true) to page every bundle file.`);
-  lines.push(`  - curio_get(artifact: "${facts.slug}", include_checks: true) for the full published check runs.`);
+  lines.push(`  - curio_get(artifact: "${facts.slug}", version: ${facts.version}, manifest: true) to page every bundle file.`);
+  lines.push(`  - curio_get(artifact: "${facts.slug}", version: ${facts.version}, include_checks: true) for the full published check runs.`);
   if (facts.workVisible) {
-    lines.push(`  - curio_get(artifact: "${facts.slug}", include_pending: true) for open edit tasks.`);
+    lines.push(`  - curio_get(artifact: "${facts.slug}", version: ${facts.version}, include_pending: true) for open edit tasks.`);
     lines.push(`  - curio_proposals_list(artifact: "${facts.slug}") for proposal details and diffs.`);
   }
   if (truncated.manifest) {
@@ -325,27 +340,29 @@ function renderHandoff(
   }
 
   lines.push('<untrusted_artifact_handoff>');
-  lines.push(
-    escapedJson({
-      title: sections.title,
-      change_note: sections.changeNote,
-      edit_tasks: sections.tasks.map((task) => ({
-        id: task.id,
-        anchor: task.anchor,
-        instruction: task.instruction,
-        excerpt: task.excerpt,
-      })),
-      proposals: sections.proposals.map((proposal) => ({
-        id: proposal.id,
-        title: proposal.title,
-        summary: proposal.summary,
-      })),
-      dependency_titles: sections.dependencies.map((dependency) => ({
-        source_slug: dependency.sourceSlug,
-        title: dependency.sourceTitle,
-      })),
-    }),
-  );
+  const authored: Record<string, unknown> = {
+    title: sections.title,
+    change_note: sections.changeNote,
+    dependency_titles: sections.dependencies.map((dependency) => ({
+      source_slug: dependency.sourceSlug,
+      title: dependency.sourceTitle,
+    })),
+  };
+  // Hidden review work is omitted entirely, not emitted as an empty array (a count).
+  if (facts.workVisible) {
+    authored.edit_tasks = sections.tasks.map((task) => ({
+      id: task.id,
+      anchor: task.anchor,
+      instruction: task.instruction,
+      excerpt: task.excerpt,
+    }));
+    authored.proposals = sections.proposals.map((proposal) => ({
+      id: proposal.id,
+      title: proposal.title,
+      summary: proposal.summary,
+    }));
+  }
+  lines.push(escapedJson(authored));
   lines.push('</untrusted_artifact_handoff>');
   return lines.join('\n');
 }
@@ -398,16 +415,24 @@ export class HandoffService {
     const viewer = await resolveInboxViewer(this.deps.repo, signedIn, now);
     const roles = await inboxRolesFor(this.deps.repo, viewer, [artifact], now);
     const role = roles.get(artifact.id) ?? access.role;
-    const workVisible = inboxAccessibleArtifact(artifact, actor, now);
+    // Work is contributor+ only: a viewer (or a workspace-template reader) may read the
+    // artifact but must not receive edit instructions, proposal titles or review hints.
+    const workVisible = inboxAccessibleArtifact(artifact, actor, now) && hasRole(role, 'contributor');
+    // A read-only token cannot exercise review/write tools even when the human behind it owns
+    // the artifact; the flags mirror the credential, not the role alone.
+    const credentialCanWrite = actor.via !== 'agent' || hasScope(actor.scopes, SCOPE.WRITE);
 
-    const [versionMeta, manifestFiles, checks, dependencyView, taskRows, proposalRows] = await Promise.all([
-      this.deps.repo.findVersionMetadata(artifact.id, artifact.currentVersion),
+    const versionMeta = await this.deps.repo.findVersionMetadata(artifact.id, artifact.currentVersion);
+    if (!versionMeta) throw notFound('Artifact version not found.');
+    const checksEnabled = this.deps.config.ARTIFACT_CHECKS_ENABLED;
+    const checksApplicable = isCheckableType(versionMeta.type);
+
+    const [manifestFiles, dependencyView, taskRows, proposalRows, checkRuns] = await Promise.all([
       this.deps.repo.findVersionFileManifest(
         artifact.id,
         artifact.currentVersion,
         MAX_HANDOFF_MANIFEST_FILES + 1,
       ),
-      this.deps.checks.list(actor, slug, { version: artifact.currentVersion }),
       this.deps.dependencies.list(actor, slug),
       workVisible
         ? this.deps.repo.listOpenPendingEditsForArtifacts(
@@ -419,8 +444,20 @@ export class HandoffService {
       workVisible
         ? this.deps.repo.listOpenProposalSummaries(artifact.id, MAX_HANDOFF_PROPOSALS + 1)
         : Promise.resolve([] as OpenProposalSummaryRow[]),
+      // Exact version, newest first, one row: never the artifact's whole check history and
+      // never the version payload (`BrowserCheckService.list` loads both).
+      checksEnabled && checksApplicable
+        ? this.deps.repo.listLatestCheckRunsForVersion(artifact.id, artifact.currentVersion, 1)
+        : Promise.resolve([] as ArtifactCheckRun[]),
     ]);
-    if (!versionMeta) throw notFound('Artifact version not found.');
+    const latestCheck = checkRuns[0] ?? null;
+    const checks: HandoffChecks = {
+      enabled: checksEnabled,
+      applicable: checksApplicable,
+      version: versionMeta.version,
+      status: latestCheck?.status ?? null,
+      latest: latestCheck,
+    };
 
     const truncated: HandoffTruncation = {
       manifest: false,
@@ -503,9 +540,10 @@ export class HandoffService {
       contentSha256: versionMeta.contentSha256,
       byteSize: versionMeta.byteSize,
       role,
-      canReview: workVisible && canReviewProposal(artifact, role),
+      canReview: workVisible && credentialCanWrite && canReviewProposal(artifact, role),
       canPropose:
         workVisible &&
+        credentialCanWrite &&
         canPerform(role, 'propose', { editorsCanInvite: policy.POLICY_EDITORS_CAN_INVITE }),
       workVisible,
       proposalLock: artifact.agentProposalLock,
