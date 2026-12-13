@@ -12,11 +12,12 @@ import path from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import sharp from 'sharp';
 import {
+  MAX_DEPENDENCIES_PER_ARTIFACT,
   MAX_PORTABLE_ARCHIVE_BYTES,
   MAX_PORTABLE_ARCHIVE_RECORDS,
   SCOPE,
 } from '@curio/shared';
-import { Repo } from '../src/db/repo.js';
+import { MAX_VERSION_REF_LOOKUP, Repo } from '../src/db/repo.js';
 import { hashToken } from '../src/services/crypto.js';
 import { createPortableArchive, readPortableArchive } from '../src/services/portableArchive.js';
 import { createHarness, jsonRequest, type Harness } from './helpers.js';
@@ -259,18 +260,20 @@ describe('portable export (REST)', () => {
     expect(await source.repo.listAudit({ action: 'artifact.portable_exported' })).toHaveLength(0);
   });
 
-  it('refuses signed asset/render URLs even when deployment scanning is off', async () => {
+  it('refuses signed asset/render URLs, including /r shorthand, even when scanning is off', async () => {
     const source = await harness({ env: { SECRET_SCAN_MODE: 'off' } });
     const owner = await signIn(source, 'portable-signed-url@example.com');
-    const signedUrl = `/api/v1/render/assets/${crypto.randomUUID()}/${Date.now() + 60_000}.${'a'.repeat(43)}`;
+    const signedAsset = `/api/v1/render/assets/${crypto.randomUUID()}/${Date.now() + 60_000}.${'a'.repeat(43)}`;
+    const signedShorthand = `/r/portable-signed/${Date.now() + 60_000}.${'b'.repeat(43)}`;
     const artifact = await createArtifact(source, owner, {
       type: 'text/html',
-      content: `<h1>Preview</h1><img src="${signedUrl}">`,
+      content: `<h1>Preview</h1><img src="${signedAsset}"><a href="${signedShorthand}">render</a>`,
     });
     const exported = await exportPortable(source, owner, artifact.slug);
     expect(exported.status).toBe(422);
-    expect(exported.body).toMatchObject({ error: 'secret_detected', signed_urls: 1 });
+    expect(exported.body).toMatchObject({ error: 'secret_detected', signed_urls: 2 });
     expect(JSON.stringify(exported.body)).not.toContain('a'.repeat(43));
+    expect(JSON.stringify(exported.body)).not.toContain('b'.repeat(43));
   });
 
   it('preflights history and asset metadata before loading payloads or blobs', async () => {
@@ -352,6 +355,39 @@ describe('portable export (REST)', () => {
     expect(archive.comments).toHaveLength(1);
     expect(archive.comments?.[0]?.body).toBe('Archive-only note');
     expect(archive.comments?.[0]?.author).toContain('portable-records@example.com');
+  });
+
+  it('batches preflighted history refs instead of one lookup per version', async () => {
+    const source = await harness();
+    const owner = await signIn(source, 'portable-history-batch@example.com');
+    const artifact = await createArtifact(source, owner, { content: '# v1\n' });
+    for (let version = 2; version <= MAX_VERSION_REF_LOOKUP + 1; version += 1) {
+      await source.repo.insertVersion({
+        id: crypto.randomUUID(),
+        artifactId: artifact.id,
+        version,
+        title: `History ${version}`,
+        type: 'text/markdown',
+        language: null,
+        content: `# v${version}\n`,
+        files: null,
+        compiledJs: null,
+        contentSha256: 'c'.repeat(64),
+        byteSize: 8,
+        capabilities: [],
+        changeNote: null,
+        createdBy: owner.userId,
+        createdVia: 'web',
+        sessionId: null,
+        createdAt: Date.now() + version,
+      });
+    }
+    const lookupSpy = vi.spyOn(source.repo, 'findVersionsByRefs');
+    const exported = await exportPortable(source, owner, artifact.slug, { include_history: true });
+    expect(exported.status, exported.text).toBe(200);
+    expect(lookupSpy).toHaveBeenCalledTimes(2);
+    const archive = readPortableArchive(exported.bytes);
+    expect(archive.history).toHaveLength(MAX_VERSION_REF_LOOKUP + 1);
   });
 
   it('refuses archived comments on a public artifact (CO-3) and refuses oversized record sets', async () => {
@@ -826,5 +862,38 @@ describe('portable authorization', () => {
     const revoked = await exportPortable(source, editor, artifact.slug);
     expect(revoked.status).toBe(403);
     expect(revoked.body).toMatchObject({ error: 'access_denied' });
+  });
+
+  it('omits visible dependency pins from an export-only agent archive', async () => {
+    const source = await harness();
+    const owner = await signIn(source, 'portable-pin-owner@example.com');
+    const pinned = await createArtifact(source, owner, { title: 'Pinned source', content: '# pin\n' });
+    const dependent = await createArtifact(source, owner, { title: 'Dependent', content: '# dependent\n' });
+    const now = Date.now();
+    const pin = await source.repo.upsertDependency(
+      {
+        id: crypto.randomUUID(),
+        artifactId: dependent.id,
+        sourceArtifactId: pinned.id,
+        sourceVersion: 1,
+        declaredBy: owner.userId,
+        createdAt: now,
+        updatedAt: now,
+      },
+      MAX_DEPENDENCIES_PER_ARTIFACT,
+    );
+    expect(pin.outcome).toBe('declared');
+
+    const exportOnly = await mintToken(source, owner.userId, [SCOPE.EXPORT]);
+    const hidden = await exportPortable(source, { token: exportOnly }, dependent.slug);
+    expect(hidden.status, hidden.text).toBe(200);
+    expect(readPortableArchive(hidden.bytes).manifest.dependencies).toEqual([]);
+
+    const withRead = await mintToken(source, owner.userId, [SCOPE.EXPORT, SCOPE.READ]);
+    const visible = await exportPortable(source, { token: withRead }, dependent.slug);
+    expect(visible.status, visible.text).toBe(200);
+    expect(readPortableArchive(visible.bytes).manifest.dependencies).toEqual([
+      { name: pinned.slug, version: '1' },
+    ]);
   });
 });

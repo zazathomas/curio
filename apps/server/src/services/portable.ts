@@ -30,7 +30,7 @@ import {
 } from '@curio/shared';
 import type { Actor } from '../context.js';
 import type { AppConfig } from '../config.js';
-import type { Repo } from '../db/repo.js';
+import { MAX_VERSION_REF_LOOKUP, type Repo } from '../db/repo.js';
 import type { Logger } from '../logger.js';
 import { artifactUrl, assertValidText, type ArtifactService } from './artifacts.js';
 import type { AssetService } from './assets.js';
@@ -100,7 +100,7 @@ const SIGNED_URL_PATTERNS: ReadonlyArray<{ rule: string; pattern: RegExp }> = [
   {
     rule: 'signed_render_url',
     pattern:
-      /(?:\/r\/|\/api\/v1\/render\/)[^/\s"']+\/(?:v\/\d+|p\/[0-9a-fA-F-]+\/(?:base|staged))\/\d{10,}\.[A-Za-z0-9_-]{20,}/g,
+      /(?:\/r\/|\/api\/v1\/render\/)[^/\s"']+\/(?:v\/\d+|p\/[0-9a-fA-F-]+\/(?:base|staged)|\d{10,}\.[A-Za-z0-9_-]{20,})/g,
   },
   {
     rule: 'signed_url_query',
@@ -294,6 +294,18 @@ export class PortableService {
     // Final reauthorization: the archive is built, so prove the grant, optional-record access,
     // dependency visibility, and clean asset set still stand right before the bytes leave.
     const finalPolicy = await this.deps.policy.get();
+    const finalLimit = Math.min(finalPolicy.MAX_DOWNLOAD_BYTES, MAX_PORTABLE_ARCHIVE_BYTES);
+    if (bytes.byteLength > finalLimit) {
+      throw payloadTooLarge(
+        `Portable archive is ${bytes.byteLength} bytes, exceeding the current live limit of ${finalLimit} bytes (MAX_DOWNLOAD_BYTES capped by the ${MAX_PORTABLE_ARCHIVE_BYTES}-byte portable profile).`,
+        {
+          limit: finalLimit,
+          observed: bytes.byteLength,
+          max_download_bytes: finalPolicy.MAX_DOWNLOAD_BYTES,
+          archive_limit: MAX_PORTABLE_ARCHIVE_BYTES,
+        },
+      );
+    }
     this.assertArtifactScope(actor, slug);
     const finalAccess = await resolveAccess(this.deps.repo, actor, slug, { policy: finalPolicy });
     assertCan(finalAccess, 'download', finalPolicy);
@@ -390,49 +402,54 @@ export class PortableService {
   ): Promise<{ records: PortableHistoryRecord[]; bytes: number }> {
     const records: PortableHistoryRecord[] = [];
     let bytes = 0;
-    for (const meta of metadata) {
+    for (let start = 0; start < metadata.length; start += MAX_VERSION_REF_LOOKUP) {
+      const batch = metadata.slice(start, start + MAX_VERSION_REF_LOOKUP);
       // Narrow projection: reads source content/files only, never the compiled React bundle.
-      const [row] = await this.deps.repo.findVersionsByRefs([
-        { artifactId, version: meta.version },
-      ]);
-      if (!row) {
-        throw new ServiceError(
-          409,
-          'artifact_changed',
-          'A history version disappeared while the portable archive was being built. Retry the export.',
-        );
-      }
-      this.assertRecordSize(`Version ${meta.version} content`, row.content);
-      if (row.files) {
-        for (const [path, value] of Object.entries(row.files)) {
-          this.assertRecordSize(`Version ${meta.version} file "${path}"`, value);
+      const rows = await this.deps.repo.findVersionsByRefs(
+        batch.map((meta) => ({ artifactId, version: meta.version })),
+      );
+      const byVersion = new Map(rows.map((row) => [row.version, row]));
+      for (const meta of batch) {
+        const row = byVersion.get(meta.version);
+        if (!row) {
+          throw new ServiceError(
+            409,
+            'artifact_changed',
+            'A history version disappeared while the portable archive was being built. Retry the export.',
+          );
         }
-      }
-      const record: PortableHistoryRecord = {
-        version: meta.version,
-        created_at: meta.createdAt,
-        title: row.title.slice(0, 200),
-        language: row.language,
-        content: row.content,
-        files: row.files,
-      };
-      bytes += historyRecordBytes(record);
-      if (bytes > allowance) {
-        throw payloadTooLarge(
-          `Portable history reads ${bytes} bytes, exceeding the remaining export limit of ${allowance} bytes.`,
-          { limit: allowance, observed: bytes },
-        );
-      }
-      records.push(record);
-      scanTargets.push({ label: `history v${record.version} title`, text: record.title });
-      scanTargets.push({ label: `history v${record.version} language`, text: record.language });
-      if (record.files) {
-        for (const [path, value] of Object.entries(record.files)) {
-          scanTargets.push({ label: `history v${record.version} path "${path}"`, text: path });
-          scanTargets.push({ label: `history v${record.version} file`, text: value });
+        this.assertRecordSize(`Version ${meta.version} content`, row.content);
+        if (row.files) {
+          for (const [path, value] of Object.entries(row.files)) {
+            this.assertRecordSize(`Version ${meta.version} file "${path}"`, value);
+          }
         }
-      } else {
-        scanTargets.push({ label: `history v${record.version}`, text: record.content });
+        const record: PortableHistoryRecord = {
+          version: meta.version,
+          created_at: meta.createdAt,
+          title: row.title.slice(0, 200),
+          language: row.language,
+          content: row.content,
+          files: row.files,
+        };
+        bytes += historyRecordBytes(record);
+        if (bytes > allowance) {
+          throw payloadTooLarge(
+            `Portable history reads ${bytes} bytes, exceeding the remaining export limit of ${allowance} bytes.`,
+            { limit: allowance, observed: bytes },
+          );
+        }
+        records.push(record);
+        scanTargets.push({ label: `history v${record.version} title`, text: record.title });
+        scanTargets.push({ label: `history v${record.version} language`, text: record.language });
+        if (record.files) {
+          for (const [path, value] of Object.entries(record.files)) {
+            scanTargets.push({ label: `history v${record.version} path "${path}"`, text: path });
+            scanTargets.push({ label: `history v${record.version} file`, text: value });
+          }
+        } else {
+          scanTargets.push({ label: `history v${record.version}`, text: record.content });
+        }
       }
     }
     return { records, bytes };
@@ -573,6 +590,8 @@ export class PortableService {
 
   /** Authorized pin metadata only: hidden or revoked sources are absent, never counted. */
   private async dependencyRecords(actor: Actor, slug: string): Promise<PortableDependency[]> {
+    // Dependencies are reads. An export-only credential never sees even visible pins.
+    if (actor.via === 'agent' && !hasScope(actor.scopes, SCOPE.READ)) return [];
     const view = await this.deps.dependencies.list(actor, slug, MAX_PORTABLE_DEPENDENCIES + 1);
     if (view.dependencies.length > MAX_PORTABLE_DEPENDENCIES) {
       throw payloadTooLarge(
