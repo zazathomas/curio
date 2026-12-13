@@ -6,25 +6,111 @@
  */
 
 import { spawn } from 'node:child_process';
+import { randomBytes } from 'node:crypto';
 import { createServer } from 'node:http';
 import { mkdir, rm } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { loadConfig } from '../apps/server/src/config.js';
+import { createDatabase } from '../apps/server/src/db/index.js';
 import { createApp } from '../apps/server/src/index.js';
 import { createCurioServer } from '../apps/server/src/server.js';
 
 const port = Number(process.env.E2E_PORT ?? 3210);
+/**
+ * Phase 4 portability boots a second, fully isolated deployment: its own database (SQLite
+ * file or Postgres schema), asset directory, session secret and port. It is only used as the
+ * portable-import destination, so the default suites still run against the primary app.
+ */
+const targetPort = port + 4;
 const dataDir = path.resolve('.data');
 await mkdir(dataDir, { recursive: true });
 
+/**
+ * Postgres is opt-in through the disposable-run contract only: `E2E_DISPOSABLE_POSTGRES=1`
+ * plus an explicit loopback connection string whose database is named `curio_e2e`. This is
+ * what `scripts/phase4-postgres-browser.sh` provides. `DATABASE_URL`, `TEST_DATABASE_URL` and
+ * `SQLITE_PATH` from the caller are never read, so an inherited production database can not be
+ * migrated, seeded or written by a browser run.
+ */
+const disposablePostgres = process.env.E2E_DISPOSABLE_POSTGRES === '1';
+const postgresBaseUrl = process.env.E2E_DATABASE_URL?.trim() || null;
+
+function disposablePostgresUrl(raw: string): URL {
+  let url: URL;
+  try {
+    url = new URL(raw);
+  } catch {
+    throw new Error('E2E_DATABASE_URL is not a valid connection URL.');
+  }
+  const host = url.hostname.replace(/^\[|\]$/g, '');
+  const database = url.pathname.replace(/^\//, '');
+  const loopback = host === '127.0.0.1' || host === '::1' || host === 'localhost';
+  const scheme = url.protocol === 'postgres:' || url.protocol === 'postgresql:';
+  if (!disposablePostgres || !scheme || !loopback || database !== 'curio_e2e') {
+    throw new Error(
+      'Refusing to use E2E_DATABASE_URL. The browser suite only accepts a disposable Postgres ' +
+        'database created by scripts/phase4-postgres-browser.sh: set E2E_DISPOSABLE_POSTGRES=1 ' +
+        'and point E2E_DATABASE_URL at a loopback server with database "curio_e2e". ' +
+        `Observed scheme=${url.protocol} host=${host || '(none)'} database=${database || '(none)'}.`,
+    );
+  }
+  return url;
+}
+
+if (postgresBaseUrl) {
+  try {
+    disposablePostgresUrl(postgresBaseUrl);
+  } catch (error) {
+    process.stderr.write(`[e2e] ${(error as Error).message}\n`);
+    process.exit(1);
+  }
+}
+
 const sqlitePath = process.env.E2E_SQLITE_PATH ?? path.join(dataDir, 'e2e.db');
-// Fresh database per run so artifact slugs, users and audit chains start clean.
-await rm(sqlitePath, { force: true });
-await rm(path.join(dataDir, 'e2e-assets'), { force: true, recursive: true });
-await rm(`${sqlitePath}-wal`, { force: true });
-await rm(`${sqlitePath}-shm`, { force: true });
+// The portable-import target's database is always this run's own private file; it is never
+// taken from the environment, so an inherited path can never be deleted or seeded here.
+const targetSqlitePath = path.join(dataDir, 'e2e-target.db');
+
+if (!postgresBaseUrl) {
+  // Fresh SQLite databases per run so artifact slugs, users and audit chains start clean.
+  for (const file of [sqlitePath, targetSqlitePath]) {
+    await rm(file, { force: true });
+    await rm(`${file}-wal`, { force: true });
+    await rm(`${file}-shm`, { force: true });
+  }
+}
+const assetsDir = path.join(dataDir, 'e2e-assets');
+const targetAssetsDir = path.join(dataDir, 'e2e-target-assets');
+await rm(assetsDir, { force: true, recursive: true });
+await rm(targetAssetsDir, { force: true, recursive: true });
+
+/**
+ * Create a fresh, run-private schema and return a URL whose `search_path` selects it. The
+ * schema name is random and nothing is ever dropped: a schema visible on the server was not
+ * created by this run, so it is not ours to remove.
+ */
+async function postgresSchemaUrl(label: 'app' | 'target'): Promise<string> {
+  const suffix = `${process.pid.toString(36)}_${randomBytes(6).toString('hex')}`;
+  const schema = `curio_e2e_${label}_${suffix}`;
+  const base = postgresBaseUrl as string;
+  const admin = await createDatabase({ databaseUrl: base });
+  try {
+    await admin.exec(`CREATE SCHEMA ${schema}`);
+  } finally {
+    await admin.close();
+  }
+  const url = new URL(base);
+  url.searchParams.set('options', `-csearch_path=${schema}`);
+  return url.toString();
+}
+
+/** Connection settings for one app instance (never more than one database key). */
+async function databaseEnv(label: 'app' | 'target'): Promise<Record<string, string>> {
+  if (!postgresBaseUrl) return { SQLITE_PATH: label === 'app' ? sqlitePath : targetSqlitePath };
+  return { DATABASE_URL: await postgresSchemaUrl(label) };
+}
 
 /**
  * The SPA for this run is built from the current source into a private, gitignored directory next
@@ -167,11 +253,7 @@ await new Promise<void>((resolve) => mcpServer.listen(mcpPort, '127.0.0.1', reso
 
 const testEnv = {
   NODE_ENV: 'test',
-  PORT: String(port),
   HOST: '127.0.0.1',
-  BASE_URL: `http://127.0.0.1:${port}`,
-  RENDER_ORIGIN: process.env.E2E_RENDER_ORIGIN ?? `http://localhost:${port}`,
-  SQLITE_PATH: sqlitePath,
   SESSION_SECRET: 'e2e-session-secret-e2e-session-secret-32bytes',
   AUTH_MODE: 'local',
   LOCAL_DEV_AUTO_LOGIN: 'false',
@@ -179,7 +261,6 @@ const testEnv = {
   POLICY_PUBLIC_LINKS: process.env.E2E_PUBLIC_LINKS ?? 'true',
   LOG_LEVEL: process.env.E2E_LOG_LEVEL ?? 'warn',
   MAX_CONTENT_BYTES: '10485760',
-  ASSETS_DIR: path.join(dataDir, 'e2e-assets'),
   // Phase 2 capabilities exercised by the browser suites.
   CAP_STORAGE: process.env.E2E_CAP_STORAGE ?? 'true',
   // Phase 3 capabilities exercised by the browser suites.
@@ -192,10 +273,33 @@ const testEnv = {
   USER_DAILY_TOKENS: '1000000',
   EMBED_FRAME_ANCESTORS: process.env.E2E_EMBED_FRAME_ANCESTORS ?? 'https://docs.example.com',
 };
-const config = loadConfig(testEnv);
+const config = loadConfig({
+  ...testEnv,
+  PORT: String(port),
+  BASE_URL: `http://127.0.0.1:${port}`,
+  RENDER_ORIGIN: process.env.E2E_RENDER_ORIGIN ?? `http://localhost:${port}`,
+  ...(await databaseEnv('app')),
+  ASSETS_DIR: assetsDir,
+});
 
 const curio = await createApp({ config });
 const server = createCurioServer(curio);
+
+// The isolated portable-import destination (Phase 4). A distinct session secret proves the
+// two deployments never share viewer sessions, and its database is never the primary one.
+const targetConfig = loadConfig({
+  ...testEnv,
+  PORT: String(targetPort),
+  BASE_URL: `http://127.0.0.1:${targetPort}`,
+  RENDER_ORIGIN: process.env.E2E_TARGET_RENDER_ORIGIN ?? `http://localhost:${targetPort}`,
+  SESSION_SECRET: 'e2e-target-session-secret-e2e-target-32b',
+  ...(await databaseEnv('target')),
+  ASSETS_DIR: targetAssetsDir,
+});
+const target = await createApp({ config: targetConfig });
+const targetServer = createCurioServer(target);
+await new Promise<void>((resolve) => targetServer.listen(targetPort, '127.0.0.1', resolve));
+
 // Exercise real inherited CSP in a separate single-host deployment, using the same built SPA.
 const fallbackPort = port + 3;
 const fallback = await createApp({
@@ -213,7 +317,10 @@ await new Promise<void>((resolve) => fallbackServer.listen(fallbackPort, '127.0.
 
 server.listen(port, '127.0.0.1', () => {
   process.stdout.write(
-    `[e2e] curio listening on ${port} (base=${config.baseUrl} render=${config.renderOrigin ?? 'srcdoc'})\n`,
+    `[e2e] curio listening on ${port} (base=${config.baseUrl} render=${config.renderOrigin ?? 'srcdoc'}, db=${config.databaseUrl ? 'postgres' : 'sqlite'})\n`,
+  );
+  process.stdout.write(
+    `[e2e] portable target listening on ${targetPort} (base=${targetConfig.baseUrl}, db=${targetConfig.databaseUrl ? 'postgres' : 'sqlite'})\n`,
   );
 });
 
@@ -221,6 +328,9 @@ const shutdown = async (): Promise<void> => {
   fallbackServer.close();
   await fallback.deps.collab.close();
   await fallback.close();
+  targetServer.close();
+  await target.deps.collab.close();
+  await target.close();
   server.close();
   modelServer.close();
   mcpServer.close();

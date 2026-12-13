@@ -375,20 +375,15 @@ export interface CliResult {
 }
 
 /**
- * Spawn the real CLI in `get` subcommand mode, as a terminal user would.
- *
- * The human CLI reads its saved OAuth profile, not `CURIO_TOKEN`, so this writes one temporary
- * 0600 profile that points at the local server. The access token is the same credential the
- * stdio connector used; the profile is deleted when the child exits.
+ * Spawn the real CLI with one temporary saved OAuth profile, exactly as a signed-in terminal
+ * user would. The profile is 0600 in a fresh 0700 directory and is deleted when the child
+ * exits; `CURIO_TOKEN`/`CURIO_URL` are removed so the stored profile is the only credential.
  */
-export async function runCliGet(options: {
-  baseUrl: string;
-  token: string;
-  slug: string;
-  version?: number;
-  json?: boolean;
-}): Promise<CliResult> {
-  const configDir = await mkdtemp(path.join(tmpdir(), 'curio-phase3-cli-'));
+export async function runCli(
+  args: string[],
+  options: { baseUrl: string; token: string; scopes?: string[] },
+): Promise<CliResult> {
+  const configDir = await mkdtemp(path.join(tmpdir(), 'curio-e2e-cli-'));
   try {
     await mkdir(configDir, { recursive: true, mode: 0o700 });
     const now = Date.now();
@@ -398,11 +393,11 @@ export async function runCliGet(options: {
         {
           base_url: options.baseUrl,
           access_token: options.token,
-          refresh_token: `phase3-refresh-${now}`,
+          refresh_token: `e2e-refresh-${now}`,
           expires_at: now + 3_600_000,
-          scopes: ['curio:read', 'curio:write'],
+          scopes: options.scopes ?? ['curio:read', 'curio:write'],
           artifact_scope: null,
-          client_id: 'phase3-e2e-cli',
+          client_id: 'curio-e2e-cli',
           obtained_at: now,
         },
         null,
@@ -410,9 +405,6 @@ export async function runCliGet(options: {
       )}\n`,
       { mode: 0o600 },
     );
-    const args = ['get', options.slug];
-    if (options.version !== undefined) args.push('--version', String(options.version));
-    if (options.json === true) args.push('--json');
     const env: NodeJS.ProcessEnv = { ...process.env, CURIO_CONFIG_DIR: configDir };
     delete env.CURIO_TOKEN;
     delete env.CURIO_URL;
@@ -433,4 +425,47 @@ export async function runCliGet(options: {
   } finally {
     await rm(configDir, { recursive: true, force: true });
   }
+}
+
+/** Spawn the real CLI in `get` subcommand mode. */
+export async function runCliGet(options: {
+  baseUrl: string;
+  token: string;
+  slug: string;
+  version?: number;
+  json?: boolean;
+}): Promise<CliResult> {
+  const args = ['get', options.slug];
+  if (options.version !== undefined) args.push('--version', String(options.version));
+  if (options.json === true) args.push('--json');
+  return runCli(args, options);
+}
+
+/** Spawn the real signed-in CLI to write one portable archive to `out`. */
+export async function runCliExport(options: {
+  baseUrl: string;
+  token: string;
+  slug: string;
+  out: string;
+  history?: boolean;
+  comments?: boolean;
+  json?: boolean;
+}): Promise<CliResult> {
+  const args = ['export', options.slug, '--out', options.out];
+  if (options.history === true) args.push('--history');
+  if (options.comments === true) args.push('--comments');
+  if (options.json === true) args.push('--json');
+  return runCli(args, options);
+}
+
+/** Spawn the real signed-in CLI to import one portable archive as a private v1. */
+export async function runCliImport(options: {
+  baseUrl: string;
+  token: string;
+  file: string;
+  json?: boolean;
+}): Promise<CliResult> {
+  const args = ['import', options.file];
+  if (options.json === true) args.push('--json');
+  return runCli(args, options);
 }
