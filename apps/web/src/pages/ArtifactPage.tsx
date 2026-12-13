@@ -53,7 +53,9 @@ import { BrowserChecks, useBrowserChecksView } from '../components/BrowserChecks
 import { checkStatusLabel } from '../lib/browserChecks';
 import { deriveAnchor, describeAnchor, jumpToAnchor } from '../lib/anchors';
 import { ViewerSwitch } from '../components/viewers';
-import { useArtifactHeader, useSideRail } from '../components/Layout';
+import { useArtifactHeader, useMediaQuery, useSideRail } from '../components/Layout';
+import { ToolbarButton, ToolbarOverflowMenu, ToolbarPrimaryButton, type ToolbarMenuItem } from '../components/ArtifactToolbar';
+import './artifact/workspace.css';
 import { useCommands, type CommandAction } from '../components/CommandPalette';
 import { useToast } from '../components/ToastProvider';
 import { useAnnounce } from '../components/LiveAnnouncer';
@@ -207,6 +209,10 @@ export function ArtifactPage({ me }: ArtifactPageProps) {
   const [revoked, setRevoked] = useState(false);
   /* UI-UX U2: comments live in the app's side rail (inline aside on lg+, drawer below). */
   const sideRail = useSideRail();
+  /* Refined toolbar placement: phones keep history, review and Share in the row and group
+     the rest behind one labelled menu; `lg` gains the full review row including checks. */
+  const isWideToolbar = useMediaQuery('(min-width: 1024px)');
+  const isCompactToolbar = !useMediaQuery('(min-width: 640px)');
   const commentsOpen = sideRail !== null && sideRail.isOpen && sideRail.owner === 'artifact:comments';
   /* Exact review links: `?comment=<id>` reveals that comment, `?proposal=<id>` shows that diff. */
   const reviewTarget = useMemo(() => parseReviewTarget(searchParams), [searchParams]);
@@ -1000,31 +1006,103 @@ export function ArtifactPage({ me }: ArtifactPageProps) {
     />
   ) : null;
 
-  /** Claude Artifacts-style slim 48px full-mode top bar (portaled into Layout's header). */
+  /* Secondary workspace controls that do not fit the row at the current width. They stay
+     fully reachable in one labelled menu, never dropped, and each keeps its original hook. */
+  const toolbarOverflowItems: ToolbarMenuItem[] = [
+    ...(isCompactToolbar && canEdit && isInlineEditable
+      ? [
+          {
+            key: 'edit',
+            label: editing ? 'Done editing' : 'Edit artifact',
+            icon: <Pencil className="h-4 w-4" aria-hidden="true" />,
+            testId: editing ? 'exit-edit-mode' : 'enter-edit-mode',
+            onSelect: () => (editing ? exitEditMode() : setEditing(true)),
+          },
+        ]
+      : []),
+    ...(isCompactToolbar && !artifact.public
+      ? [
+          {
+            key: 'comments',
+            label: 'Comments',
+            icon: <MessageSquare className="h-4 w-4" aria-hidden="true" />,
+            testId: 'comments-button',
+            count: openCommentsCount,
+            pressed: commentsOpen,
+            onSelect: () =>
+              commentsOpen ? sideRail?.close() : sideRail?.open('Comments', 'artifact:comments'),
+          },
+        ]
+      : []),
+    ...(!isWideToolbar && canComment && !artifact.public
+      ? [
+          {
+            key: 'edit-requests',
+            label: 'Edit requests',
+            icon: <MessageSquarePlus className="h-4 w-4" aria-hidden="true" />,
+            testId: 'request-edit',
+            count: pendingRequests.length,
+            pressed: pendingOpen,
+            onSelect: () => (pendingOpen ? setPendingOpen(false) : openPendingComposer()),
+          },
+        ]
+      : []),
+    ...(!isWideToolbar && checksAvailable
+      ? [
+          {
+            key: 'checks',
+            label: 'Browser checks',
+            icon: <MonitorCheck className="h-4 w-4" aria-hidden="true" />,
+            testId: 'checks-button',
+            pressed: checksOpen,
+            onSelect: () => setChecksOpen((open) => !open),
+          },
+        ]
+      : []),
+    ...(isCompactToolbar
+      ? [
+          {
+            key: 'focus',
+            label: focusMode ? 'Exit focus mode' : 'Focus mode',
+            icon: <Maximize2 className="h-4 w-4" aria-hidden="true" />,
+            onSelect: () => (focusMode ? exitFocusMode() : setFocusMode(true)),
+          },
+        ]
+      : []),
+  ];
+
+  /** Refined workspace bar: one compact hairline row portaled into Layout's header. */
   const topBarContent = (
-    <div className="flex w-full min-w-0 items-center gap-1 text-sm sm:gap-2" data-print-hide data-artifact-toolbar>
-      {/* Left: Home button + Title actions dropdown (matching Claude Artifacts full view). */}
+    <div className="workspace-toolbar" data-print-hide data-artifact-toolbar>
+      {/* Library return: the artifact always leads back to the gallery in one action. */}
       <Link
         to="/"
         aria-label="Back to gallery"
-        title={folderName ? `Back to Gallery (${folderName})` : 'Back to Gallery'}
+        title={folderName ? `Back to gallery (${folderName})` : 'Back to gallery'}
+        data-testid="workspace-library-link"
         data-touch-target
-        className="grid min-h-[44px] min-w-[44px] shrink-0 place-items-center border border-[var(--color-line)] text-[var(--color-ink-soft)] hover:bg-[var(--color-surface-hover)] hover:text-[var(--color-ink)] sm:h-8 sm:w-8 sm:min-h-0 sm:min-w-0"
+        className="workspace-toolbar__control workspace-toolbar__library"
       >
         <Home className="h-4 w-4" aria-hidden="true" />
       </Link>
 
+      {/* Title + version: one truncating line; every secondary artifact action stays behind
+          the chevron so a long title can never push the review row out of reach. */}
       <DropdownMenu.Root open={actionsMenuOpen} onOpenChange={setActionsMenuOpen}>
-        <div className="flex h-8 min-w-0 flex-1 items-center border border-transparent hover:border-[var(--color-line)] hover:bg-[var(--color-surface-hover)] sm:flex-initial sm:max-w-md">
+        <div className="workspace-toolbar__title-group">
           <h1
-            className="flex min-w-0 cursor-pointer items-center gap-1.5 px-2 font-mono text-sm font-normal text-[var(--color-ink)]"
+            className="workspace-toolbar__title"
+            title={artifact.title}
             onClick={() => setActionsMenuOpen((open) => !open)}
           >
             {artifact.icon ? <span aria-hidden="true" className="shrink-0">{artifact.icon}</span> : null}
-            <span className="truncate">{artifact.title}</span>
+            <span className="workspace-toolbar__title-text">{artifact.title}</span>
           </h1>
+          <span className="workspace-toolbar__version-chip" data-testid="workspace-version">
+            v{version.version}
+          </span>
           <DropdownMenu.Trigger
-            className="grid h-8 w-7 shrink-0 place-items-center text-[var(--color-muted)] hover:text-[var(--color-ink)]"
+            className="workspace-toolbar__menu-trigger"
             aria-label="More artifact actions"
             data-testid="artifact-actions-menu"
           >
@@ -1382,7 +1460,7 @@ export function ArtifactPage({ me }: ArtifactPageProps) {
       </DropdownMenu.Root>
 
       {/* Custom version picker dropdown (matching artifact actions dropdown) */}
-      <div className="hidden items-center gap-1.5 md:flex">
+      <div className="hidden items-center gap-1.5 lg:flex">
         <span className="font-mono text-xs text-[var(--color-muted)]">·</span>
         <DropdownMenu.Root>
           <DropdownMenu.Trigger asChild>
@@ -1465,65 +1543,53 @@ export function ArtifactPage({ me }: ArtifactPageProps) {
         ) : null}
       </div>
 
-      {/* Right cluster: Edit, Activity, Proposals, Edit Requests, Comments, Share */}
-      <div className="ml-auto flex shrink-0 items-center gap-1 sm:gap-1.5">
-        {canEdit && isInlineEditable ? (
+      {/* Review row: Edit, history, review, focus and the primary Share action stay in reach.
+          Phones keep history/review/Share direct and group the rest behind one labelled
+          overflow menu, so a long title never hides a required workflow. */}
+      <div className="workspace-toolbar__actions">
+        {!isCompactToolbar && canEdit && isInlineEditable ? (
           editing ? (
-            <button
-              type="button"
+            <ToolbarPrimaryButton
+              label="Done"
+              icon={<Check className="h-3.5 w-3.5" aria-hidden="true" />}
+              text="Done"
+              testId="exit-edit-mode"
               onClick={exitEditMode}
-              aria-label="Done"
-              data-testid="exit-edit-mode"
-              data-touch-target
-              className="inline-flex min-h-[44px] items-center gap-1.5 border border-[var(--color-ink)] bg-[var(--color-surface-hover)] px-2 text-xs font-medium text-[var(--color-ink)] hover:bg-[var(--color-surface-weak)] sm:h-8 sm:min-h-0 sm:px-2.5"
-            >
-              <span>Done</span>
-            </button>
+            />
           ) : (
-            <button
-              type="button"
-              onClick={() => setEditing(true)}
-              disabled={sourceLoading}
-              aria-label="Edit"
+            <ToolbarButton
+              label="Edit"
               title="Edit artifact (e)"
-              data-testid="enter-edit-mode"
-              data-touch-target
-              className="inline-flex min-h-[44px] min-w-[44px] items-center justify-center gap-1.5 border border-[var(--color-line-strong)] bg-[var(--color-surface)] px-2 text-xs font-medium text-[var(--color-ink)] hover:bg-[var(--color-surface-hover)] sm:h-8 sm:min-h-0 sm:min-w-0 sm:px-2.5"
-            >
-              <Pencil className="h-3.5 w-3.5" aria-hidden="true" />
-              <span className="hidden sm:inline">Edit</span>
-            </button>
+              icon={<Pencil className="h-3.5 w-3.5" aria-hidden="true" />}
+              text="Edit"
+              testId="enter-edit-mode"
+              disabled={sourceLoading}
+              onClick={() => setEditing(true)}
+            />
           )
         ) : null}
 
-        <button
-          type="button"
-          onClick={() => setActivityOpen(true)}
-          aria-pressed={activityOpen}
-          aria-label="Activity"
+        <ToolbarButton
+          label="Activity"
           title="Activity timeline"
-          className="inline-flex min-h-[44px] min-w-[44px] items-center justify-center gap-1.5 border border-[var(--color-line)] px-2 text-xs text-[var(--color-ink-soft)] hover:bg-[var(--color-surface-hover)] hover:text-[var(--color-ink)] sm:h-8 sm:min-h-0 sm:min-w-[32px]"
-          data-testid="activity-button"
-          data-touch-target
-        >
-          <Activity className="h-3.5 w-3.5" aria-hidden="true" />
-          <span className="hidden xl:inline">Activity</span>
-        </button>
+          icon={<Activity className="h-3.5 w-3.5" aria-hidden="true" />}
+          text="Activity"
+          wideLabel
+          testId="activity-button"
+          pressed={activityOpen}
+          onClick={() => setActivityOpen(true)}
+        />
 
-        <button
-          type="button"
-          onClick={() => setProposalsOpen(true)}
+        <ToolbarButton
+          label={proposalCount > 0 ? `Proposals (${proposalCount})` : 'Proposals'}
+          icon={<GitPullRequest className="h-3.5 w-3.5" aria-hidden="true" />}
+          text="Proposals"
+          count={proposalCount}
+          testId="proposals-button"
+          pressed={proposalsOpen}
           disabled={artifact.public}
-          aria-pressed={proposalsOpen}
-          aria-label={proposalCount > 0 ? `Proposals (${proposalCount})` : 'Proposals'}
-          className="inline-flex min-h-[44px] min-w-[44px] items-center justify-center gap-1.5 border border-[var(--color-line)] px-2 text-xs text-[var(--color-ink-soft)] hover:bg-[var(--color-surface-hover)] hover:text-[var(--color-ink)] disabled:opacity-50 sm:h-8 sm:min-h-0 sm:min-w-0"
-          data-testid="proposals-button"
-          data-touch-target
-        >
-          <GitPullRequest className="h-3.5 w-3.5" aria-hidden="true" />
-          <span className="hidden sm:inline">Proposals</span>
-          {proposalCount > 0 ? <span className="font-mono">({proposalCount})</span> : null}
-        </button>
+          onClick={() => setProposalsOpen(true)}
+        />
 
         {canPropose && !canEdit ? (
           <button
@@ -1541,88 +1607,101 @@ export function ArtifactPage({ me }: ArtifactPageProps) {
           </button>
         ) : null}
 
-        <button
-          type="button"
-          onClick={() => (pendingOpen ? setPendingOpen(false) : openPendingComposer())}
-          aria-pressed={pendingOpen}
-          disabled={artifact.public || !canComment}
-          title="Edit requests"
-          className="hidden h-8 items-center gap-1.5 border border-[var(--color-line)] px-2 text-xs text-[var(--color-ink-soft)] hover:bg-[var(--color-surface-hover)] hover:text-[var(--color-ink)] disabled:opacity-50 sm:inline-flex"
-          data-testid="request-edit"
-          data-touch-target
-        >
-          <MessageSquarePlus className="h-3.5 w-3.5" aria-hidden="true" />
-          <span className="hidden xl:inline">Edit requests</span>
-          {pendingRequests.length > 0 ? <span className="font-mono">({pendingRequests.length})</span> : null}
-        </button>
+        <span className="workspace-toolbar__divider" aria-hidden="true" />
 
-        <button
-          type="button"
-          onClick={() =>
-            commentsOpen ? sideRail?.close() : sideRail?.open('Comments', 'artifact:comments')
-          }
-          aria-pressed={commentsOpen}
-          aria-label={openCommentsCount > 0 ? `Comments (${openCommentsCount})` : 'Comments'}
-          disabled={artifact.public}
-          data-touch-target
-          className={`inline-flex min-h-[44px] min-w-[44px] items-center justify-center gap-1.5 border px-2 text-xs disabled:opacity-50 sm:h-8 sm:min-h-0 sm:min-w-0 sm:px-2.5 ${
-            commentsOpen
-              ? 'border-[var(--color-ink)] bg-[var(--color-surface-hover)] text-[var(--color-ink)]'
-              : 'border-[var(--color-line)] text-[var(--color-ink-soft)] hover:bg-[var(--color-surface-hover)] hover:text-[var(--color-ink)]'
-          }`}
-        >
-          <MessageSquare className="h-3.5 w-3.5" aria-hidden="true" />
-          <span className="hidden sm:inline">Comments</span>
-          {openCommentsCount > 0 ? <span className="font-mono">({openCommentsCount})</span> : null}
-        </button>
+        {isWideToolbar ? (
+          <ToolbarButton
+            label={pendingRequests.length > 0 ? `Edit requests (${pendingRequests.length})` : 'Edit requests'}
+            title="Edit requests"
+            icon={<MessageSquarePlus className="h-3.5 w-3.5" aria-hidden="true" />}
+            text="Edit requests"
+            wideLabel
+            testId="request-edit"
+            pressed={pendingOpen}
+            disabled={artifact.public || !canComment}
+            onClick={() => (pendingOpen ? setPendingOpen(false) : openPendingComposer())}
+          />
+        ) : null}
 
-        {checksAvailable ? (
-          <button
-            type="button"
-            onClick={() => setChecksOpen((open) => !open)}
-            aria-pressed={checksOpen}
-            aria-label={browserChecks.view?.status ? `Checks (${checkStatusLabel(browserChecks.view.status)})` : 'Browser checks'}
+        {!isCompactToolbar ? (
+          <ToolbarButton
+            label={openCommentsCount > 0 ? `Comments (${openCommentsCount})` : 'Comments'}
+            title="Review comments (c)"
+            icon={<MessageSquare className="h-3.5 w-3.5" aria-hidden="true" />}
+            text="Comments"
+            count={openCommentsCount}
+            testId="comments-button"
+            pressed={commentsOpen}
+            disabled={artifact.public}
+            onClick={() =>
+              commentsOpen ? sideRail?.close() : sideRail?.open('Comments', 'artifact:comments')
+            }
+          />
+        ) : null}
+
+        {isWideToolbar && checksAvailable ? (
+          <ToolbarButton
+            label={
+              browserChecks.view?.status
+                ? `Checks (${checkStatusLabel(browserChecks.view.status)})`
+                : 'Browser checks'
+            }
             title="Browser checks: desktop and mobile previews"
-            data-testid="checks-button"
-            data-touch-target
-            className="inline-flex min-h-[44px] min-w-[44px] items-center justify-center gap-1.5 border px-2 text-xs disabled:opacity-50 sm:h-8 sm:min-h-0 sm:min-w-0 sm:px-2.5"
-          >
-            <MonitorCheck className="h-3.5 w-3.5" aria-hidden="true" />
-            <span className="hidden sm:inline">Checks</span>
-            {browserChecks.view?.status ? (
-              <span
-                aria-hidden="true"
-                data-testid="checks-status-dot"
-                className={`h-2 w-2 ${
-                  browserChecks.view.status === 'pass'
-                    ? 'bg-[var(--color-success)]'
-                    : browserChecks.view.status === 'error'
-                      ? 'bg-[var(--color-danger)]'
-                      : 'bg-[var(--color-warning)]'
-                }`}
-              />
-            ) : null}
-          </button>
+            icon={<MonitorCheck className="h-3.5 w-3.5" aria-hidden="true" />}
+            text="Checks"
+            testId="checks-button"
+            pressed={checksOpen}
+            badge={
+              browserChecks.view?.status ? (
+                <span
+                  aria-hidden="true"
+                  data-testid="checks-status-dot"
+                  className={`h-2 w-2 ${
+                    browserChecks.view.status === 'pass'
+                      ? 'bg-[var(--color-success)]'
+                      : browserChecks.view.status === 'error'
+                        ? 'bg-[var(--color-danger)]'
+                        : 'bg-[var(--color-warning)]'
+                  }`}
+                />
+              ) : undefined
+            }
+            onClick={() => setChecksOpen((open) => !open)}
+          />
+        ) : null}
+
+        {!isCompactToolbar ? (
+          <ToolbarButton
+            label={focusMode ? 'Exit focus mode' : 'Focus mode'}
+            title={focusMode ? 'Exit focus mode (f)' : 'Focus mode (f)'}
+            icon={<Maximize2 className="h-3.5 w-3.5" aria-hidden="true" />}
+            text="Focus"
+            wideLabel
+            testId="toolbar-focus"
+            pressed={focusMode}
+            onClick={() => (focusMode ? exitFocusMode() : setFocusMode(true))}
+          />
+        ) : null}
+
+        {toolbarOverflowItems.length > 0 ? (
+          <ToolbarOverflowMenu label="More workspace actions" testId="artifact-more-menu" items={toolbarOverflowItems} />
         ) : null}
 
         {artifact.owned ? (
-          <button
-            type="button"
-            aria-label="Share"
+          <ToolbarPrimaryButton
+            label="Share"
+            icon={<Users className="h-3.5 w-3.5" aria-hidden="true" />}
+            text="Share"
+            testId="share-button"
             onClick={() => setShareOpen(true)}
-            data-touch-target
-            className="inline-flex min-h-[44px] min-w-[44px] items-center justify-center gap-1.5 border border-[var(--color-ink)] bg-[var(--color-ink)] px-2 text-xs font-medium text-[var(--color-ink-inverted)] hover:bg-[var(--color-ink-soft)] sm:h-8 sm:min-h-0 sm:min-w-0 sm:px-3"
-          >
-            <Users className="h-3.5 w-3.5" aria-hidden="true" />
-            <span className="hidden sm:inline">Share</span>
-          </button>
+          />
         ) : null}
       </div>
     </div>
   );
 
   return (
-    <div className="flex min-h-[calc(100dvh-3rem)] flex-col">
+    <div className="workspace-shell">
       {artifactHeader.target ? createPortal(topBarContent, artifactHeader.target) : topBarContent}
 
       {artifact.forked_from || showDetailsBar ? (
@@ -1790,7 +1869,7 @@ export function ArtifactPage({ me }: ArtifactPageProps) {
               />
             }
             right={
-              <div ref={viewerRef} data-artifact-canvas>
+              <div ref={viewerRef} data-artifact-canvas className="workspace-canvas">
                 {checksPanel ?? (
                   <ViewerSwitch
                     artifact={artifact}
@@ -1834,7 +1913,7 @@ export function ArtifactPage({ me }: ArtifactPageProps) {
           />
         </Suspense>
       ) : (
-        <div ref={viewerRef} data-artifact-canvas className="flex-1">
+        <div ref={viewerRef} data-artifact-canvas className="workspace-canvas">
           {preview !== null && preview !== version.content ? (
             <p className="px-3 py-1 text-xs text-[var(--color-muted)]" data-print-hide>Live edits · not yet published as a version</p>
           ) : null}
