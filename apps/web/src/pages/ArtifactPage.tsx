@@ -592,7 +592,7 @@ export function ArtifactPage({ me }: ArtifactPageProps) {
     // A full load supersedes any comment refresh already in flight.
     ++commentsRequestSeqRef.current;
     setError(null);
-    setSaveState('idle');
+    if (!options.live) setSaveState('idle');
     try {
       // One round trip is enough to paint: metadata plus, for HTML/React, the exact-version
       // render document. Comments, history, grants, and refresh state are fetched separately
