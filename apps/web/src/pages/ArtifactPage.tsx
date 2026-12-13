@@ -483,21 +483,29 @@ export function ArtifactPage({ me }: ArtifactPageProps) {
     iframeSelectionRef.current = '';
     setChecksOpen(false);
   }, [slug]);
+  // Set when Escape/Exit leaves focus mode, so the toolbar can regain focus only once
+  // the `curio-focus` class is gone (the toolbar is `display: none` until then).
+  const restoreToolbarFocusRef = useRef(false);
   /* UI-UX U5: Focus mode toggles a class on <html>; CSS hides the app chrome and
      lets the artifact canvas fill the viewport. Esc restores everything. */
   useEffect(() => {
     document.documentElement.classList.toggle('curio-focus', focusMode);
-    return () => document.documentElement.classList.remove('curio-focus');
-  }, [focusMode]);
-
-  const exitFocusMode = useCallback((): void => {
-    setFocusMode(false);
-    window.requestAnimationFrame(() => {
+    if (!focusMode && restoreToolbarFocusRef.current) {
+      restoreToolbarFocusRef.current = false;
+      // The class removal above has already made the toolbar visible, so the focus
+      // call cannot land on a `display: none` element and silently do nothing.
       const target =
         document.querySelector<HTMLElement>('[data-artifact-toolbar] button, [data-artifact-toolbar] a') ??
         document.querySelector<HTMLElement>('#main-canvas');
       target?.focus();
-    });
+    }
+    return () => document.documentElement.classList.remove('curio-focus');
+  }, [focusMode]);
+
+  const exitFocusMode = useCallback((): void => {
+    // Restoration happens in the effect above, after the chrome is rendered again.
+    restoreToolbarFocusRef.current = true;
+    setFocusMode(false);
   }, []);
 
   /* UI-UX U5 single-key shortcuts (f/c/i/e) — never while typing in a control. */

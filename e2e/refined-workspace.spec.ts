@@ -128,11 +128,16 @@ test('Refined workspace at phone width: long titles keep review, history and foc
   await expect(page.getByTestId('exit-focus')).toBeVisible();
   await page.keyboard.press('Escape');
   await expect(page.getByTestId('exit-focus')).toHaveCount(0);
-  const focusReturned = await page.evaluate(() => {
-    const active = document.activeElement;
-    return active instanceof HTMLElement && active.closest('[data-artifact-toolbar]') !== null;
-  });
-  expect(focusReturned, 'exiting focus mode must return focus to the toolbar').toBe(true);
+  await expect
+    .poll(
+      () =>
+        page.evaluate(() => {
+          const active = document.activeElement;
+          return active instanceof HTMLElement && active.closest('[data-artifact-toolbar]') !== null;
+        }),
+      { message: 'exiting focus mode must return focus to the toolbar' },
+    )
+    .toBe(true);
 
   // Comments opens the phone side-rail drawer and restores focus on close.
   await page.getByTestId('comments-button').click();
