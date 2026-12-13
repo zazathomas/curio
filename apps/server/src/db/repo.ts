@@ -73,6 +73,35 @@ const strOrNull = (v: unknown): string | null => (v === null || v === undefined 
 /** Stable identity of one exact `(artifact, version)` pair (artifact ids are UUIDs). */
 const versionRefKey = (ref: { artifactId: string; version: number }): string => `${ref.artifactId}:${ref.version}`;
 
+/**
+ * Deduplicate exact refs in request order, and refuse a set that one statement cannot bind
+ * within `MAX_VERSION_REF_LOOKUP`. Callers chunk larger sets rather than fan out.
+ */
+function uniqueVersionRefs(refs: readonly { artifactId: string; version: number }[]): { artifactId: string; version: number }[] {
+  const unique: { artifactId: string; version: number }[] = [];
+  const seen = new Set<string>();
+  for (const ref of refs) {
+    const key = versionRefKey(ref);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    unique.push(ref);
+  }
+  if (unique.length > MAX_VERSION_REF_LOOKUP) {
+    throw new RangeError(
+      `Exact version lookup accepts at most ${MAX_VERSION_REF_LOOKUP} pairs per call, received ${unique.length}.`,
+    );
+  }
+  return unique;
+}
+
+/** `(artifact_id = ? AND version = ?) OR ...` for already-deduplicated exact refs. */
+function exactVersionPredicates(refs: readonly { artifactId: string; version: number }[]): SQL {
+  return sql.join(
+    refs.map((ref) => sql`(artifact_id = ${ref.artifactId} AND version = ${ref.version})`),
+    sql` OR `,
+  );
+}
+
 function parseJson<T>(value: unknown, fallback: T): T {
   if (typeof value !== 'string' || value.length === 0) return fallback;
   try {
@@ -251,6 +280,13 @@ export interface ExportVersionRow {
  * larger sets so a single statement never grows with the size of a library.
  */
 export const MAX_VERSION_REF_LOOKUP = 50;
+
+/** One version's stored raw payload size, cheap enough to read before fetching the payload. */
+export interface VersionSizeRow {
+  artifactId: string;
+  version: number;
+  byteSize: number;
+}
 
 export interface AuditFilter {
   artifactId?: string | undefined;
@@ -534,6 +570,9 @@ const VERSION_METADATA_COLUMNS = sql`id, artifact_id, version, title, type, lang
  */
 const EXPORT_VERSION_COLUMNS = sql`artifact_id, version, title, type, language, content, files_json`;
 
+/** The size-metadata projection: no content, files or compiled JS, so it is always cheap. */
+const VERSION_SIZE_COLUMNS = sql`artifact_id, version, byte_size`;
+
 /**
  * Version metadata without its payloads: `content`, `files` and `compiledJs` are null
  * because the row was projected without `content`, `files_json` and `compiled_js`.
@@ -557,6 +596,14 @@ function mapVersionMetadata(row: Record<string, unknown>): ArtifactVersion {
     createdVia: String(row.created_via),
     sessionId: strOrNull(row.session_id),
     createdAt: num(row.created_at),
+  };
+}
+
+function mapVersionSize(row: Record<string, unknown>): VersionSizeRow {
+  return {
+    artifactId: String(row.artifact_id),
+    version: num(row.version),
+    byteSize: num(row.byte_size),
   };
 }
 
@@ -2171,30 +2218,36 @@ export class Repo {
    * (duplicates collapsed), and a pair with no row is simply absent.
    */
   async findVersionsByRefs(refs: readonly VersionRef[]): Promise<ExportVersionRow[]> {
-    const unique: VersionRef[] = [];
-    const seen = new Set<string>();
-    for (const ref of refs) {
-      const key = versionRefKey(ref);
-      if (seen.has(key)) continue;
-      seen.add(key);
-      unique.push(ref);
-    }
+    const unique = uniqueVersionRefs(refs);
     if (unique.length === 0) return [];
-    if (unique.length > MAX_VERSION_REF_LOOKUP) {
-      throw new RangeError(
-        `Exact version lookup accepts at most ${MAX_VERSION_REF_LOOKUP} pairs per call, received ${unique.length}.`,
-      );
-    }
     const rows = await this.query.all<Record<string, unknown>>(
       sql`SELECT ${EXPORT_VERSION_COLUMNS} FROM artifact_versions
-        WHERE ${sql.join(
-          unique.map((ref) => sql`(artifact_id = ${ref.artifactId} AND version = ${ref.version})`),
-          sql` OR `,
-        )}`,
+        WHERE ${exactVersionPredicates(unique)}`,
     );
     const order = new Map(unique.map((ref, index) => [versionRefKey(ref), index]));
     return rows
       .map(mapExportVersion)
+      .sort(
+        (left, right) =>
+          (order.get(versionRefKey(left)) ?? 0) - (order.get(versionRefKey(right)) ?? 0),
+      );
+  }
+
+  /**
+   * The same exact-pair lookup, projected to `byte_size` only. Callers read this before
+   * fetching payloads so a batch of large versions is split by its real size instead of
+   * materializing every row and only then discovering it exceeds the caller's budget.
+   */
+  async findVersionSizes(refs: readonly VersionRef[]): Promise<VersionSizeRow[]> {
+    const unique = uniqueVersionRefs(refs);
+    if (unique.length === 0) return [];
+    const rows = await this.query.all<Record<string, unknown>>(
+      sql`SELECT ${VERSION_SIZE_COLUMNS} FROM artifact_versions
+        WHERE ${exactVersionPredicates(unique)}`,
+    );
+    const order = new Map(unique.map((ref, index) => [versionRefKey(ref), index]));
+    return rows
+      .map(mapVersionSize)
       .sort(
         (left, right) =>
           (order.get(versionRefKey(left)) ?? 0) - (order.get(versionRefKey(right)) ?? 0),

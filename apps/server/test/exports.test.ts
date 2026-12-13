@@ -12,7 +12,7 @@ import JSZip from 'jszip';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { VENDOR_IMPORT_MAP } from '@curio/shared';
 import type { Logger } from '../src/logger.js';
-import { BULK_VERSION_CHUNK, MAX_BULK_ARTIFACTS, MAX_BULK_RAW_BYTES, MAX_EXPORT_ASSET_BYTES } from '../src/services/export.js';
+import { BULK_VERSION_CHUNK, MAX_BULK_ARTIFACTS, MAX_BULK_PAYLOAD_READ_BYTES, MAX_BULK_RAW_BYTES, MAX_EXPORT_ASSET_BYTES } from '../src/services/export.js';
 import { buildCurioBootstrap } from '../src/services/render.js';
 import { STANDALONE_APP_SPECIFIER, STANDALONE_HTML_CSP } from '../src/services/standaloneHtml.js';
 import { createHarness, jsonRequest, type Harness } from './helpers.js';
@@ -756,6 +756,8 @@ describe('export API (EX-2, EX-3)', () => {
     for (let i = 0; i < 8; i += 1) {
       await create(harness, owner, chunk);
     }
+    // The byte cap trips from size metadata alone: no payload row is ever materialized.
+    const payloadReads = vi.spyOn(harness.repo, 'findVersionsByRefs');
     const response = await webRequest(harness, owner, '/api/v1/exports/bulk', {
       method: 'POST',
       body: { scope: 'mine' },
@@ -765,6 +767,7 @@ describe('export API (EX-2, EX-3)', () => {
       error: 'payload_too_large',
       limit: MAX_BULK_RAW_BYTES,
     });
+    expect(payloadReads).not.toHaveBeenCalled();
   }, 30_000);
 
   it('accumulates bulk raw bytes across version-lookup chunks and trips on the same item as a serial walk', async () => {
@@ -774,6 +777,7 @@ describe('export API (EX-2, EX-3)', () => {
     const content = 'B'.repeat(itemBytes);
     for (let index = 0; index < 60; index += 1) await create(harness, owner, content);
 
+    const payloadReads = vi.spyOn(harness.repo, 'findVersionsByRefs');
     const response = await webRequest(harness, owner, '/api/v1/exports/bulk', {
       method: 'POST',
       body: { scope: 'mine' },
@@ -788,7 +792,36 @@ describe('export API (EX-2, EX-3)', () => {
       limit: MAX_BULK_RAW_BYTES,
       observed: firstOverLimit * itemBytes,
     });
+    expect(payloadReads).not.toHaveBeenCalled();
     expect(await bulkAudits(harness)).toHaveLength(0);
+  }, 30_000);
+
+  it('fetches skewed payloads in byte-bounded groups instead of one chunk of large rows', async () => {
+    const worker = await recordingWorker();
+    harness = await createHarness({
+      env: { EXPORT_WORKER_ENTRY: worker.entry, MAX_CONTENT_BYTES: String(10 * 1024 * 1024) },
+    });
+    const owner = await signIn(harness, 'export-bulk-skew@example.com');
+    const itemBytes = 9 * 1024 * 1024;
+    expect(itemBytes).toBeGreaterThan(MAX_BULK_PAYLOAD_READ_BYTES);
+    const content = 'S'.repeat(itemBytes);
+    for (let index = 0; index < 3; index += 1) await create(harness, owner, content);
+
+    const payloadReads: number[] = [];
+    const findVersions = harness.repo.findVersionsByRefs.bind(harness.repo);
+    vi.spyOn(harness.repo, 'findVersionsByRefs').mockImplementation(async (refs) => {
+      payloadReads.push(refs.length);
+      return findVersions(refs);
+    });
+    const sizeReads = vi.spyOn(harness.repo, 'findVersionSizes');
+
+    const response = await bulkExport(harness, owner, 'mine');
+    expect(response.status, JSON.stringify(response.json)).toBe(200);
+    // One metadata statement sizes the whole chunk; each 9 MiB row then exceeds the 8 MiB
+    // read budget, so payloads arrive one at a time (~9 MiB peak, not 27 MiB at once).
+    expect(sizeReads).toHaveBeenCalledTimes(1);
+    expect(payloadReads).toEqual([1, 1, 1]);
+    expect((await recordedJob(worker.jobDump)).artifacts).toHaveLength(3);
   }, 30_000);
 
   it('kills the entire detached process group on process-mode timeout', async () => {
@@ -1613,6 +1646,8 @@ describe('bulk export pagination and limits (EX-2)', () => {
       reader.email,
       'contributor',
     );
+    // The refusal is decided from sizes and counts alone: no payload is ever fetched for it.
+    const payloadReads = vi.spyOn(harness.repo, 'findVersionsByRefs');
     const refused = await bulkExport(harness, reader, 'shared');
     expect(refused.status).toBe(413);
     expect(refused.json).toMatchObject({
@@ -1620,6 +1655,7 @@ describe('bulk export pagination and limits (EX-2)', () => {
       limit: MAX_BULK_ARTIFACTS,
       observed: MAX_BULK_ARTIFACTS + 1,
     });
+    expect(payloadReads).not.toHaveBeenCalled();
 
     // Non-disclosure: the refusal names neither the downloadable nor the withheld artifacts.
     const serialized = JSON.stringify(refused.json);

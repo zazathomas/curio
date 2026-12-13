@@ -21,7 +21,7 @@ import { SQLiteSyncDialect } from 'drizzle-orm/sqlite-core';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { Db } from '../src/db/index.js';
 import { MAX_VERSION_REF_LOOKUP, type ExportVersionRow, type VersionRef } from '../src/db/repo.js';
-import { BULK_VERSION_CHUNK } from '../src/services/export.js';
+import { BULK_VERSION_CHUNK, MAX_BULK_PAYLOAD_READ_BYTES, planVersionReadGroups } from '../src/services/export.js';
 import { createHarness, type Harness } from './helpers.js';
 import { signIn } from './support.js';
 let harness: Harness | undefined;
@@ -250,10 +250,22 @@ async function serialRead(h: Harness, refs: VersionRef[]): Promise<NarrowVersion
   return rows;
 }
 
-async function batchedRead(h: Harness, refs: VersionRef[]): Promise<ExportVersionRow[]> {
+async function batchedRead(h: Harness, refs: VersionRef[]): Promise<{ rows: ExportVersionRow[]; groups: number[] }> {
+  // Pass 1: cheap size metadata per bounded chunk, exactly as the export service budgets it.
+  const sized: { ref: VersionRef; byteSize: number }[] = [];
+  for (const chunk of chunkRefs(refs)) {
+    const sizes = await h.repo.findVersionSizes(chunk);
+    const byRef = new Map(sizes.map((row) => [`${row.artifactId}:${row.version}`, row.byteSize]));
+    for (const ref of chunk) {
+      const byteSize = byRef.get(`${ref.artifactId}:${ref.version}`);
+      if (byteSize !== undefined) sized.push({ ref, byteSize });
+    }
+  }
+  // Pass 2: payloads, in byte-aware groups that the shared planner produced.
   const rows: ExportVersionRow[] = [];
-  for (const chunk of chunkRefs(refs)) rows.push(...(await h.repo.findVersionsByRefs(chunk)));
-  return rows;
+  const groups = planVersionReadGroups(sized);
+  for (const group of groups) rows.push(...(await h.repo.findVersionsByRefs(group.map((entry) => entry.ref))));
+  return { rows, groups: groups.map((group) => group.length) };
 }
 
 /* --------------------------------- suites --------------------------------- */
@@ -280,6 +292,7 @@ describe('bulk export exact-version reads (4.1)', () => {
 
     for (const size of [20, 50, 101]) {
       const fixtureRefs = refs.slice(0, size);
+      const chunks = chunkRefs(fixtureRefs);
       const serial = await measure(log, () => serialRead(h, fixtureRefs));
       const batched = await measure(log, () => batchedRead(h, fixtureRefs));
 
@@ -288,16 +301,25 @@ describe('bulk export exact-version reads (4.1)', () => {
       expect(serial.trace.statements).toBe(size);
       expect(serial.trace.versionStatements.every((statement) => statement.columns.join(',') === '*')).toBe(true);
 
-      // Phase 4: one narrow statement per bounded chunk, in candidate order.
-      const expectedChunks = Math.ceil(size / BULK_VERSION_CHUNK);
-      expect(batched.trace.versionStatements).toHaveLength(expectedChunks);
-      expect(batched.trace.statements).toBe(expectedChunks);
-      expect(batched.trace.versionStatements.map((statement) => statement.pairs)).toEqual(
-        chunkRefs(fixtureRefs).map((chunk) => chunk.length),
+      // Phase 4, pass 1: one cheap 3-column size statement per bounded chunk, no payload.
+      const sizeStatements = batched.trace.versionStatements.filter(
+        (statement) => statement.columns.join(',') === 'artifact_id,version,byte_size',
       );
-      for (const statement of batched.trace.versionStatements) {
+      const payloadStatements = batched.trace.versionStatements.filter(
+        (statement) => statement.columns.join(',') === 'artifact_id,version,title,type,language,content,files_json',
+      );
+      expect(sizeStatements).toHaveLength(chunks.length);
+      expect(sizeStatements.map((statement) => statement.pairs)).toEqual(chunks.map((chunk) => chunk.length));
+      expect(sizeStatements.every((statement) => statement.payloadBytes === 0)).toBe(true);
+
+      // Phase 4, pass 2: one narrow payload statement per byte-bounded group. Small rows
+      // still batch exactly like the chunk, so the SQL work stays chunk-shaped.
+      expect(payloadStatements).toHaveLength(chunks.length);
+      expect(batched.result.groups).toEqual(chunks.map((chunk) => chunk.length));
+      expect(payloadStatements.map((statement) => statement.pairs)).toEqual(batched.result.groups);
+      expect(batched.trace.statements).toBe(chunks.length * 2);
+      for (const statement of [...sizeStatements, ...payloadStatements]) {
         expect(statement.pairs).toBeLessThanOrEqual(BULK_VERSION_CHUNK);
-        expect(statement.columns).toEqual(['artifact_id', 'version', 'title', 'type', 'language', 'content', 'files_json']);
         expect(statement.columns).not.toContain('*');
         expect(statement.columns).not.toContain('compiled_js');
         expect(statement.columns).not.toContain('content_sha256');
@@ -305,17 +327,17 @@ describe('bulk export exact-version reads (4.1)', () => {
 
       // Same rows, same order, same payload bytes - only the number of statements changed.
       const serialRows = serial.result.map(narrow);
-      expect(batched.result.map(narrow)).toEqual(serialRows);
-      expect(batched.result.map((row) => row.artifactId)).toEqual(fixtureRefs.map((ref) => ref.artifactId));
+      expect(batched.result.rows.map(narrow)).toEqual(serialRows);
+      expect(batched.result.rows.map((row) => row.artifactId)).toEqual(fixtureRefs.map((ref) => ref.artifactId));
       expect(batched.trace.payloadBytes).toBe(serial.trace.payloadBytes);
-      // A statement retains at most one chunk's payload, never the whole library.
-      expect(batched.trace.versionStatements.every((statement) => statement.payloadBytes <= batched.trace.payloadBytes)).toBe(true);
+      // A payload statement retains at most one budgeted group, never the whole library.
+      const peakPayloadBytes = Math.max(...payloadStatements.map((statement) => statement.payloadBytes));
+      expect(peakPayloadBytes).toBeLessThanOrEqual(MAX_BULK_PAYLOAD_READ_BYTES);
 
       rows.push(
         `fixture=${size} serial.statements=${serial.trace.statements} serial.payload_bytes=${serial.trace.payloadBytes} serial.ms=${serial.medianMs.toFixed(1)} ` +
-          `batched.statements=${batched.trace.statements} batched.payload_bytes=${batched.trace.payloadBytes} batched.max_statement_payload_bytes=${Math.max(
-            ...batched.trace.versionStatements.map((statement) => statement.payloadBytes),
-          )} batched.ms=${batched.medianMs.toFixed(1)}`,
+          `batched.size_statements=${sizeStatements.length} batched.payload_statements=${payloadStatements.length} ` +
+          `batched.payload_bytes=${batched.trace.payloadBytes} batched.peak_statement_payload_bytes=${peakPayloadBytes} batched.ms=${batched.medianMs.toFixed(1)}`,
       );
     }
 
@@ -335,12 +357,44 @@ describe('bulk export exact-version reads (4.1)', () => {
     const bundleRefs = bundles.map((bundle) => ({ artifactId: bundle.id, version: bundle.version }));
     const serialBundles = await measure(log, () => serialRead(h, bundleRefs));
     const batchedBundles = await measure(log, () => batchedRead(h, bundleRefs));
-    expect(batchedBundles.result.map(narrow)).toEqual(serialBundles.result.map(narrow));
+    expect(batchedBundles.result.rows.map(narrow)).toEqual(serialBundles.result.map(narrow));
     expect(batchedBundles.trace.payloadBytes).toBeLessThan(serialBundles.trace.payloadBytes);
     rows.push(
       `fixture=bundles(5) serial.statements=${serialBundles.trace.statements} serial.payload_bytes=${serialBundles.trace.payloadBytes} ` +
-        `batched.statements=${batchedBundles.trace.statements} batched.payload_bytes=${batchedBundles.trace.payloadBytes} ` +
+        `batched.payload_statements=${batchedBundles.result.groups.length} batched.payload_bytes=${batchedBundles.trace.payloadBytes} ` +
         `skipped_compiled_js_bytes=${serialBundles.trace.payloadBytes - batchedBundles.trace.payloadBytes}`,
+    );
+
+    // Skewed sizes: rows whose payload alone exceeds the read budget must never arrive in one
+    // statement. Metadata bounds the peak before any payload is fetched.
+    const skewedBytes = 9 * 1024 * 1024;
+    const skewedPrefix = '# Skewed\n\n';
+    const skewed: SeededArtifact[] = [];
+    for (let index = 0; index < 3; index += 1) {
+      skewed.push(
+        await seedArtifact(h, owner.userId, `phase4-skewed-${index}`, {
+          content: skewedPrefix + 'S'.repeat(skewedBytes - Buffer.byteLength(skewedPrefix, 'utf8')),
+        }),
+      );
+    }
+    const skewedRefs = skewed.map((item) => ({ artifactId: item.id, version: item.version }));
+    const serialSkewed = await measure(log, () => serialRead(h, skewedRefs));
+    const batchedSkewed = await measure(log, () => batchedRead(h, skewedRefs));
+    const skewedPayloads = batchedSkewed.trace.versionStatements.filter(
+      (statement) => statement.columns.join(',') === 'artifact_id,version,title,type,language,content,files_json',
+    );
+    expect(batchedSkewed.result.groups).toEqual([1, 1, 1]);
+    expect(skewedPayloads).toHaveLength(3);
+    expect(batchedSkewed.result.rows.map(narrow)).toEqual(serialSkewed.result.map(narrow));
+    expect(batchedSkewed.trace.payloadBytes).toBe(serialSkewed.trace.payloadBytes);
+    const skewedPeak = Math.max(...skewedPayloads.map((statement) => statement.payloadBytes));
+    // One oversized row at a time, not the whole chunk: peak stays at the largest single row.
+    expect(skewedPeak).toBeLessThanOrEqual(Math.max(MAX_BULK_PAYLOAD_READ_BYTES, skewedBytes));
+    expect(skewedPeak).toBeLessThan(serialSkewed.trace.payloadBytes);
+    rows.push(
+      `fixture=skewed(3x9MiB) serial.statements=${serialSkewed.trace.statements} serial.payload_bytes=${serialSkewed.trace.payloadBytes} ` +
+        `batched.payload_statements=${batchedSkewed.result.groups.length} batched.payload_bytes=${batchedSkewed.trace.payloadBytes} ` +
+        `batched.peak_statement_payload_bytes=${skewedPeak} budget_bytes=${MAX_BULK_PAYLOAD_READ_BYTES}`,
     );
 
     // Reproducible evidence for the report; durations vary by machine and are never asserted.
@@ -380,10 +434,19 @@ describe('bulk export exact-version reads (4.1)', () => {
     const slugById = new Map(seeded.map((item) => [item.id, item.slug]));
 
     const chunkSizes: number[] = [];
+    const sizeChunkSizes: number[] = [];
+    const callOrder: string[] = [];
     const refsSeen: VersionRef[] = [];
+    const findSizes = h.repo.findVersionSizes.bind(h.repo);
+    vi.spyOn(h.repo, 'findVersionSizes').mockImplementation(async (refs) => {
+      sizeChunkSizes.push(refs.length);
+      callOrder.push(`sizes:${refs.length}`);
+      return findSizes(refs);
+    });
     const findVersions = h.repo.findVersionsByRefs.bind(h.repo);
     vi.spyOn(h.repo, 'findVersionsByRefs').mockImplementation(async (refs) => {
       chunkSizes.push(refs.length);
+      callOrder.push(`payload:${refs.length}`);
       refsSeen.push(...refs);
       return findVersions(refs);
     });
@@ -402,10 +465,17 @@ describe('bulk export exact-version reads (4.1)', () => {
     );
     expect(response.status).toBe(200);
 
-    // One lookup per chunk, never one per artifact.
+    // One lookup per chunk, never one per artifact. Size metadata is read for the whole
+    // candidate set before the first payload statement, so the byte cap needs no payloads.
     expect(perVersion).not.toHaveBeenCalled();
-    expect(chunkSizes).toEqual(chunkRefs(seedRefs(seeded)).map((chunk) => chunk.length));
-    expect(Math.max(...chunkSizes)).toBeLessThanOrEqual(BULK_VERSION_CHUNK);
+    const expectedChunks = chunkRefs(seedRefs(seeded)).map((chunk) => chunk.length);
+    expect(sizeChunkSizes).toEqual(expectedChunks);
+    expect(chunkSizes).toEqual(expectedChunks);
+    expect(Math.max(...sizeChunkSizes, ...chunkSizes)).toBeLessThanOrEqual(BULK_VERSION_CHUNK);
+    expect(callOrder).toEqual([
+      ...expectedChunks.map((size) => `sizes:${size}`),
+      ...expectedChunks.map((size) => `payload:${size}`),
+    ]);
 
     // The worker job holds every candidate exactly once, in the order the chunks were read.
     const job = JSON.parse(await readFile(jobDump, 'utf8')) as {

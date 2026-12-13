@@ -1131,14 +1131,28 @@ describe('exact bulk version reads', () => {
     expect(empty.result).toEqual([]);
     expect(empty.run.statements).toBe(0);
 
+    // The same exact pairs through the size-metadata projection: three columns, no payload.
+    const sizes = await traced(log, () => h.repo.findVersionSizes(refs));
+    expect(sizes.result.map((row) => `${row.artifactId}:${row.version}:${row.byteSize}`)).toEqual([
+      `${second.id}:2:${Buffer.byteLength('# Second v2\n')}`,
+      `${first.id}:1:${Buffer.byteLength('# First v1\n')}`,
+      `${second.id}:1:${Buffer.byteLength('# Second v1\n')}`,
+    ]);
+    expect(sizes.run.versionReads).toEqual([['artifact_id', 'version', 'byte_size']]);
+    expect(sizes.run.payloadBytes).toBe(0);
+    expect(sizes.run.statements).toBe(1);
+    const emptySizes = await traced(log, () => h.repo.findVersionSizes([]));
+    expect(emptySizes.result).toEqual([]);
+    expect(emptySizes.run.statements).toBe(0);
+
     // One statement resolves at most MAX_VERSION_REF_LOOKUP pairs; callers chunk, never widen.
     const oversized = Array.from({ length: MAX_VERSION_REF_LOOKUP + 1 }, (_, index) => ({
       artifactId: crypto.randomUUID(),
       version: index + 1,
     }));
-    await expect(h.repo.findVersionsByRefs(oversized)).rejects.toThrow(
-      new RegExp(`at most ${MAX_VERSION_REF_LOOKUP} pairs per call, received ${MAX_VERSION_REF_LOOKUP + 1}`),
-    );
+    const capError = new RegExp(`at most ${MAX_VERSION_REF_LOOKUP} pairs per call, received ${MAX_VERSION_REF_LOOKUP + 1}`);
+    await expect(h.repo.findVersionsByRefs(oversized)).rejects.toThrow(capError);
+    await expect(h.repo.findVersionSizes(oversized)).rejects.toThrow(capError);
   });
 
   it('never selects compiled_js or hashes for a bulk export payload', async () => {
@@ -1164,6 +1178,12 @@ describe('exact bulk version reads', () => {
     expect(run.payloadBytes).toBeLessThan(await storedPayloadBytes(h.db, bundle.id));
     expect((await storedPayloadBytes(h.db, bundle.id)) - run.payloadBytes).toBe(
       Buffer.byteLength(full!.compiledJs!, 'utf8'),
+    );
+    // The size metadata is exactly the payload accounting the byte cap uses: content plus
+    // every bundle file, and never the compiled JS or the JSON envelope.
+    const [size] = await h.repo.findVersionSizes([{ artifactId: bundle.id, version: 1 }]);
+    expect(size?.byteSize).toBe(
+      Object.values(full!.files ?? {}).reduce((total, value) => total + Buffer.byteLength(value, 'utf8'), 0),
     );
   });
 });

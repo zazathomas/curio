@@ -29,7 +29,6 @@ import type { ArtifactVersion, AuditInput } from '../db/types.js';
 import {
   MAX_VERSION_REF_LOOKUP,
   type ArtifactSummaryRow,
-  type ExportVersionRow,
   type Repo,
   type VersionRef,
 } from '../db/repo.js';
@@ -59,6 +58,13 @@ const BULK_EXPORT_PAGE_SIZE = 100;
  * the library, and no statement exceeds the repository's parameter cap.
  */
 export const BULK_VERSION_CHUNK = MAX_VERSION_REF_LOOKUP;
+/**
+ * Payload bytes one batched version read may retain. Small versions still batch up to
+ * `BULK_VERSION_CHUNK` pairs, while a version whose stored payload alone exceeds this budget
+ * is read by itself, so peak retained bytes stay near the budget instead of scaling with the
+ * number of rows in a chunk.
+ */
+export const MAX_BULK_PAYLOAD_READ_BYTES = 8 * 1024 * 1024;
 /** Total bytes of clean uploaded assets inlined into one export; larger blobs are skipped, never fatal. */
 export const MAX_EXPORT_ASSET_BYTES = 16 * 1024 * 1024;
 const MAX_STDIO_BYTES = 512 * 1024 * 1024;
@@ -252,6 +258,33 @@ function payloadFor(version: Pick<ArtifactVersion, 'title' | 'type' | 'version' 
 /** Identity of one exact `(artifact, version)` pair; artifact ids are UUIDs, so `:` is unambiguous. */
 function versionRefKey(artifactId: string, version: number): string {
   return `${artifactId}:${version}`;
+}
+
+/**
+ * Split accepted versions into payload fetches that are pair- and byte-bounded. Small
+ * versions batch up to `BULK_VERSION_CHUNK` pairs; a row larger than the read budget is
+ * fetched alone, so evaluating the cumulative byte cap never requires materializing a whole
+ * chunk of large payloads first. Order is preserved, so the caller can append payloads in
+ * candidate order.
+ */
+export function planVersionReadGroups<T extends { ref: VersionRef; byteSize: number }>(
+  entries: readonly T[],
+): T[][] {
+  const groups: T[][] = [];
+  let group: T[] = [];
+  let groupBytes = 0;
+  for (const entry of entries) {
+    const overBudget = group.length > 0 && groupBytes + entry.byteSize > MAX_BULK_PAYLOAD_READ_BYTES;
+    if (group.length >= BULK_VERSION_CHUNK || overBudget) {
+      groups.push(group);
+      group = [];
+      groupBytes = 0;
+    }
+    group.push(entry);
+    groupBytes += entry.byteSize;
+  }
+  if (group.length > 0) groups.push(group);
+  return groups;
 }
 
 /** Whether the caller may download a shared artifact under `role`; a refusal is a silent skip, never an error. */
@@ -853,8 +886,16 @@ export class ExportService {
     if (!(await this.deps.repo.findVersion(artifactId, versionNumber))) throw accessDenied();
   }
 
-  /** Pin each version when listed. Immutable ID ordering keeps edits on either side of the cursor. */
-  private async bulkCandidates(actor: Actor, scope: 'mine' | 'shared', slugs?: string[]): Promise<ArtifactSummaryRow[]> {
+  /**
+   * Authorized bulk export candidates in immutable ID order, yielded one listing page at a
+   * time so a large library is never materialized. `slugs` bounds a replay or release
+   * recheck to the pinned set, and stopping the iteration stops the listing after that page.
+   */
+  private async *bulkCandidatePages(
+    actor: Actor,
+    scope: 'mine' | 'shared',
+    slugs?: string[],
+  ): AsyncGenerator<ArtifactSummaryRow[]> {
     if (!actor.userId) throw invalidRequest('Sign in to export your library.');
     const policy = await this.deps.policy.get();
     const allowed = actor.artifactScope ? new Set(actor.artifactScope) : null;
@@ -865,8 +906,6 @@ export class ExportService {
     const groupIds = scope === 'shared' ? await groupIdsForActor(this.deps.repo, actor) : [];
     const folderRoles =
       scope === 'shared' ? await folderRoleMap(this.deps.repo, emails, Date.now(), groupIds) : new Map<string, Role>();
-
-    const downloadable: ArtifactSummaryRow[] = [];
 
     let cursor: string | undefined;
     for (;;) {
@@ -882,19 +921,38 @@ export class ExportService {
         ...(scope === 'shared' ? { folderIds: [...folderRoles.keys()], groupIds } : {}),
         ...(selected ? { slugs: selected } : {}),
       });
-      for (const item of page.items) {
-        if (item.ownerId !== actor.userId) {
-          // Shared artifacts only export when the caller can download them.
-          const role = item.folderId ? maxRole(item.role as Role, folderRoles.get(item.folderId) ?? null) : (item.role as Role);
-          if (!canDownload(item, role, policy)) continue;
-        }
-        downloadable.push(item);
-      }
-      if (!page.nextCursor || page.items.length === 0) break;
+      const downloadable = page.items.filter((item) => {
+        if (item.ownerId === actor.userId) return true;
+        // Shared artifacts only export when the caller can download them.
+        const role = item.folderId ? maxRole(item.role as Role, folderRoles.get(item.folderId) ?? null) : (item.role as Role);
+        return canDownload(item, role, policy);
+      });
+      if (downloadable.length > 0) yield downloadable;
+      if (!page.nextCursor || page.items.length === 0) return;
       cursor = page.nextCursor;
     }
+  }
 
-    return downloadable;
+  /**
+   * Reauthorize every pinned bulk input without retaining the listing. The walk stops as soon
+   * as it has seen the whole pinned set (the slug filter cannot list anything else), and a
+   * member that is missing or no longer downloadable denies the whole operation.
+   */
+  private async assertPinnedBulkInputs(
+    actor: Actor,
+    scope: 'mine' | 'shared',
+    pinned: Set<string>,
+    slugs: string[],
+  ): Promise<void> {
+    const seen = new Set<string>();
+    for await (const page of this.bulkCandidatePages(actor, scope, slugs)) {
+      for (const item of page) {
+        if (!pinned.has(item.id) || seen.has(item.id)) throw accessDenied();
+        seen.add(item.id);
+      }
+      if (seen.size >= pinned.size) break;
+    }
+    if (pinned.size === 0 || seen.size !== pinned.size) throw accessDenied();
   }
 
   /** Bulk ZIP of the caller's artifacts (EX-2). Never hold a database transaction over worker I/O. */
@@ -930,53 +988,75 @@ export class ExportService {
     );
   }
 
-  /**
-   * Load one bounded chunk of pinned versions as a lookup keyed by `(artifact, version)`.
-   * Missing pairs are simply absent; the chunk still selects the narrow export projection.
-   */
-  private async loadExportVersions(items: ArtifactSummaryRow[]): Promise<Map<string, ExportVersionRow>> {
+  /** Load one bounded chunk's cheap size metadata, keyed by `(artifact, version)`. */
+  private async loadVersionSizes(items: ArtifactSummaryRow[]): Promise<Map<string, number>> {
     const refs: VersionRef[] = items.map((item) => ({ artifactId: item.id, version: item.currentVersion }));
-    const rows = await this.deps.repo.findVersionsByRefs(refs);
-    return new Map(rows.map((row) => [versionRefKey(row.artifactId, row.version), row]));
+    const rows = await this.deps.repo.findVersionSizes(refs);
+    return new Map(rows.map((row) => [versionRefKey(row.artifactId, row.version), row.byteSize]));
   }
 
   /** List and pin the exact artifacts and versions a bulk export will contain. */
   private async prepareBulkExport(actor: Actor, scope: 'mine' | 'shared'): Promise<PreparedBulkExport> {
-    const downloadable = await this.bulkCandidates(actor, scope);
-    const includedIds = new Set<string>();
-    const artifacts: ExportArtifactPayload[] = [];
+    // Pass 1 (metadata only): stream the authorized listing, read each pinned version's stored
+    // size, and settle the artifact ceiling and the cumulative byte cap in candidate order.
+    // A refused export therefore never materializes a payload.
+    const accepted: { item: ArtifactSummaryRow; ref: VersionRef; byteSize: number }[] = [];
+    let downloadableCount = 0;
     let totalRawBytes = 0;
-    // Resolve candidates in bounded chunks and keep only that chunk's payloads live, in the
-    // same authorized order the listing produced, so limits trip on the same item as before.
-    for (let offset = 0; offset < downloadable.length; offset += BULK_VERSION_CHUNK) {
-      const chunk = downloadable.slice(offset, offset + BULK_VERSION_CHUNK);
-      const versions = await this.loadExportVersions(chunk);
-      for (const item of chunk) {
-        // The current version can be pruned or deleted between listing and loading; skip it quietly.
-        const version = versions.get(versionRefKey(item.id, item.currentVersion));
-        if (!version) continue;
-        if (artifacts.length >= MAX_BULK_ARTIFACTS) {
-          // Never a truncated archive: refuse before any worker job is built.
-          throw payloadTooLarge(
-            `Bulk export found ${downloadable.length} downloadable artifacts in this scope, exceeding the limit of ${MAX_BULK_ARTIFACTS} artifacts per export. Remove artifacts you no longer need from this scope, then try again.`,
-            { limit: MAX_BULK_ARTIFACTS, observed: downloadable.length },
-          );
+    let overArtifactLimit = false;
+    for await (const page of this.bulkCandidatePages(actor, scope)) {
+      for (let offset = 0; offset < page.length; offset += BULK_VERSION_CHUNK) {
+        const chunk = page.slice(offset, offset + BULK_VERSION_CHUNK);
+        if (overArtifactLimit) {
+          // The refusal names the whole scope, so keep counting the remaining candidates.
+          downloadableCount += chunk.length;
+          continue;
         }
-        let itemBytes = version.content ? Buffer.byteLength(version.content, 'utf8') : 0;
-        if (version.files) {
-          for (const content of Object.values(version.files)) {
-            itemBytes += Buffer.byteLength(content, 'utf8');
+        const sizes = await this.loadVersionSizes(chunk);
+        for (const item of chunk) {
+          downloadableCount += 1;
+          // The current version can be pruned or deleted between listing and loading; skip it quietly.
+          const byteSize = sizes.get(versionRefKey(item.id, item.currentVersion));
+          if (byteSize === undefined) continue;
+          if (accepted.length >= MAX_BULK_ARTIFACTS) {
+            // Never a truncated archive: refuse before any worker job or payload read.
+            overArtifactLimit = true;
+            continue;
           }
+          // `byte_size` is the stored raw payload size (the content, or every bundle file),
+          // which is exactly what the worker would receive. Using it keeps the byte cap on the
+          // same artifact as the serial walk without reading a payload first.
+          const nextTotalBytes = totalRawBytes + byteSize;
+          if (nextTotalBytes > MAX_BULK_RAW_BYTES) {
+            throw payloadTooLarge(
+              `Bulk export input is ${nextTotalBytes} bytes, exceeding the configured limit of ${MAX_BULK_RAW_BYTES} bytes (64 MiB).`,
+              { limit: MAX_BULK_RAW_BYTES, observed: nextTotalBytes },
+            );
+          }
+          totalRawBytes = nextTotalBytes;
+          accepted.push({ item, ref: { artifactId: item.id, version: item.currentVersion }, byteSize });
         }
-        totalRawBytes += itemBytes;
-        if (totalRawBytes > MAX_BULK_RAW_BYTES) {
-          throw payloadTooLarge(
-            `Bulk export input is ${totalRawBytes} bytes, exceeding the configured limit of ${MAX_BULK_RAW_BYTES} bytes (64 MiB).`,
-            { limit: MAX_BULK_RAW_BYTES, observed: totalRawBytes },
-          );
-        }
-        includedIds.add(item.id);
-        artifacts.push(payloadFor(version, item.slug));
+      }
+    }
+    if (overArtifactLimit) {
+      throw payloadTooLarge(
+        `Bulk export found ${downloadableCount} downloadable artifacts in this scope, exceeding the limit of ${MAX_BULK_ARTIFACTS} artifacts per export. Remove artifacts you no longer need from this scope, then try again.`,
+        { limit: MAX_BULK_ARTIFACTS, observed: downloadableCount },
+      );
+    }
+
+    // Pass 2: fetch payloads in byte-aware groups, in candidate order, and build the worker
+    // inputs. A version pruned between the passes is skipped exactly as before.
+    const artifacts: ExportArtifactPayload[] = [];
+    const includedIds = new Set<string>();
+    for (const group of planVersionReadGroups(accepted)) {
+      const rows = await this.deps.repo.findVersionsByRefs(group.map((entry) => entry.ref));
+      const versions = new Map(rows.map((row) => [versionRefKey(row.artifactId, row.version), row]));
+      for (const entry of group) {
+        const version = versions.get(versionRefKey(entry.ref.artifactId, entry.ref.version));
+        if (!version) continue;
+        includedIds.add(entry.item.id);
+        artifacts.push(payloadFor(version, entry.item.slug));
       }
     }
     if (artifacts.length === 0) throw invalidRequest('There are no artifacts to export in that scope.');
@@ -998,14 +1078,12 @@ export class ExportService {
     const result = await this.runWorker(job);
     // A grant, group, folder, ownership or policy can change during conversion. Never release
     // a stale archive or reveal which member was lost. Compare IDs, not just reusable slugs.
-    const current = await this.bulkCandidates(
+    await this.assertPinnedBulkInputs(
       actor,
       prepared.scope,
+      prepared.includedIds,
       prepared.artifacts.map((item) => item.slug),
     );
-    if (current.length !== prepared.includedIds.size || current.some((item) => !prepared.includedIds.has(item.id))) {
-      throw accessDenied();
-    }
     const policy = await this.deps.policy.get();
     if (result.data.byteLength > policy.MAX_DOWNLOAD_BYTES) {
       throw payloadTooLarge(
@@ -1051,7 +1129,6 @@ export class ExportService {
       );
     }
     const pinned = new Set(artifactIds);
-    const current = await this.bulkCandidates(actor, scope, slugs);
-    if (current.length !== pinned.size || current.some((item) => !pinned.has(item.id))) throw accessDenied();
+    await this.assertPinnedBulkInputs(actor, scope, pinned, slugs);
   }
 }
