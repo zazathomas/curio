@@ -3,8 +3,9 @@
  *
  * The reader is intentionally paranoid: it never inflates, never extracts to disk, and
  * validates the zip layout (signatures, flags, methods, names, offsets, sizes, CRCs),
- * the strict manifest schema, the exact inventory, UTF-8 source text, the canonical source
- * digest, and every entry hash before returning a single byte to the caller.
+ * the strict manifest schema, the exact inventory, UTF-8 source text, the portable source
+ * digest, Curio's canonical `content_sha256`, and every entry hash before returning a single
+ * byte to the caller.
  */
 
 import { createHash } from 'node:crypto';
@@ -38,6 +39,7 @@ import {
   type PortableHistoryRecord,
   type PortableManifest,
 } from '@curio/shared';
+import { contentSha256 as curioContentSha256 } from './artifacts.js';
 
 export type PortableArchiveErrorCode =
   | 'invalid_input'
@@ -132,6 +134,11 @@ export interface PortableDecodedArchive {
 
 const utf8Encoder = new TextEncoder();
 const utf8Decoder = new TextDecoder('utf-8', { fatal: true });
+const UTF8_BOM = [0xef, 0xbb, 0xbf] as const;
+
+function hasUtf8Bom(bytes: Uint8Array): boolean {
+  return bytes[0] === UTF8_BOM[0] && bytes[1] === UTF8_BOM[1] && bytes[2] === UTF8_BOM[2];
+}
 
 function sha256Hex(value: string | Uint8Array): string {
   return createHash('sha256').update(value).digest('hex');
@@ -192,6 +199,12 @@ function encodeSourceText(value: string, label: string): Uint8Array {
 }
 
 function decodeUtf8(bytes: Uint8Array, label: string): string {
+  if (hasUtf8Bom(bytes)) {
+    throw new PortableArchiveError(
+      'archive_encoding_invalid',
+      `${label} must not start with a UTF-8 BOM.`,
+    );
+  }
   let text: string;
   try {
     text = utf8Decoder.decode(bytes);
@@ -267,8 +280,11 @@ const ZIP_LOCAL_SIGNATURE = 0x04034b50;
 const ZIP_CENTRAL_SIGNATURE = 0x02014b50;
 const ZIP_EOCD_SIGNATURE = 0x06054b50;
 const ZIP_VERSION_NEEDED = 20;
+const ZIP_VERSION_MADE_BY = 0x0314;
 const ZIP_FLAG_UTF8 = 0x0800;
 const ZIP_DOS_DATE_1980 = 0x0021;
+/** Unix regular-file mode 0644 in the high central-directory attribute bits. */
+const ZIP_EXTERNAL_ATTR_REGULAR = (0o100644 << 16) >>> 0;
 
 function writePortableZip(entries: readonly ZipInputEntry[]): Uint8Array {
   if (entries.length === 0 || entries.length > MAX_PORTABLE_ARCHIVE_ENTRIES) {
@@ -328,7 +344,7 @@ function writePortableZip(entries: readonly ZipInputEntry[]): Uint8Array {
 
     const central = Buffer.alloc(46 + entry.nameBytes.byteLength);
     writeU32(central, 0, ZIP_CENTRAL_SIGNATURE);
-    writeU16(central, 4, ZIP_VERSION_NEEDED);
+    writeU16(central, 4, ZIP_VERSION_MADE_BY);
     writeU16(central, 6, ZIP_VERSION_NEEDED);
     writeU16(central, 8, ZIP_FLAG_UTF8);
     writeU16(central, 10, 0);
@@ -342,7 +358,7 @@ function writePortableZip(entries: readonly ZipInputEntry[]): Uint8Array {
     writeU16(central, 32, 0);
     writeU16(central, 34, 0);
     writeU16(central, 36, 0);
-    writeU32(central, 38, 0);
+    writeU32(central, 38, ZIP_EXTERNAL_ATTR_REGULAR);
     writeU32(central, 42, offset);
     entry.nameBytes.forEach((byte, index) => {
       central[46 + index] = byte;
@@ -423,6 +439,18 @@ function sameBytes(left: Uint8Array, right: Uint8Array): boolean {
   return true;
 }
 
+/** Decode source text and prove the bytes round-trip exactly (catches decoder BOM stripping). */
+function decodeSourceUtf8(bytes: Uint8Array, label: string): string {
+  const text = decodeUtf8(bytes, label);
+  if (!sameBytes(utf8Encoder.encode(text), bytes)) {
+    throw new PortableArchiveError(
+      'archive_encoding_invalid',
+      `${label} does not round-trip through UTF-8; refusing digest-verified text that decodes differently.`,
+    );
+  }
+  return text;
+}
+
 function parsePortableZip(bytes: Uint8Array): Map<string, ParsedZipEntry> {
   if (bytes.byteLength > MAX_PORTABLE_ARCHIVE_BYTES) {
     throw new PortableArchiveError(
@@ -493,6 +521,7 @@ function parsePortableZip(bytes: Uint8Array): Map<string, ParsedZipEntry> {
     const extraLength = readU16(view, cursor + 30, 'central directory entry');
     const commentLength = readU16(view, cursor + 32, 'central directory entry');
     const diskStart = readU16(view, cursor + 34, 'central directory entry');
+    const externalAttributes = readU32(view, cursor + 38, 'central directory entry');
     const localOffset = readU32(view, cursor + 42, 'central directory entry');
     requireRange(view, cursor + 46, nameLength + extraLength + commentLength, 'central directory entry');
     if (cursor + 46 + nameLength + extraLength + commentLength > centralOffset + centralSize) {
@@ -537,6 +566,15 @@ function parsePortableZip(bytes: Uint8Array): Map<string, ParsedZipEntry> {
     }
     if (diskStart !== 0) {
       throw new PortableArchiveError('archive_unsupported', 'Multi-disk portable archives are not supported.');
+    }
+    const unixMode = externalAttributes >>> 16;
+    const fileType = unixMode & 0o170000;
+    const dosAttributes = externalAttributes & 0xffff;
+    if (fileType !== 0o100000 || dosAttributes !== 0) {
+      throw new PortableArchiveError(
+        'archive_unsupported',
+        `Portable archive entry ${index} is not a regular file (unix mode 0o${unixMode.toString(8)}, DOS attributes 0x${dosAttributes.toString(16)}); symlinks, directories, devices, and special entries are not supported.`,
+      );
     }
     if (size > MAX_PORTABLE_ARCHIVE_BYTES - expandedTotal) {
       throw new PortableArchiveError(
@@ -705,6 +743,7 @@ export function createPortableArchive(input: CreatePortableArchiveInput): Portab
       kind: 'single',
       mime: input.type,
       digest: sourceDigest,
+      content_sha256: curioContentSha256(input.source.content, null),
       files: sourceFileRecords,
     };
   } else if (input.source.kind === 'bundle') {
@@ -751,6 +790,7 @@ export function createPortableArchive(input: CreatePortableArchiveInput): Portab
       kind: 'bundle',
       mime: input.type,
       digest: sourceDigest,
+      content_sha256: curioContentSha256(null, input.source.files),
       files: sourceFileRecords,
     };
   } else {
@@ -979,13 +1019,21 @@ export function readPortableArchive(input: Uint8Array): PortableDecodedArchive {
       throw new PortableArchiveError('manifest_invalid', 'Single-source archive declares no source file.');
     }
     const bytes = requireEntry(entries, file.path);
-    const content = decodeUtf8(bytes, 'Artifact source');
+    const content = decodeSourceUtf8(bytes, 'Artifact source');
     const digest = canonicalPortableSourceDigest('single', [{ path: '', bytes }]);
     if (digest !== manifest.source.digest) {
       throw new PortableArchiveError(
         'archive_digest_mismatch',
         'Portable source digest does not match its canonical bytes.',
         { expected: manifest.source.digest, observed: digest },
+      );
+    }
+    const contentHash = curioContentSha256(content, null);
+    if (contentHash !== manifest.source.content_sha256) {
+      throw new PortableArchiveError(
+        'archive_digest_mismatch',
+        'Portable source content_sha256 does not match Curio\'s canonical content hash.',
+        { expected: manifest.source.content_sha256, observed: contentHash },
       );
     }
     source = {
@@ -1006,7 +1054,7 @@ export function readPortableArchive(input: Uint8Array): PortableDecodedArchive {
         throw new PortableArchiveError('manifest_invalid', path.message, { path: file.path });
       }
       const bytes = requireEntry(entries, file.path);
-      files[name] = decodeUtf8(bytes, `Bundle source file "${name}"`);
+      files[name] = decodeSourceUtf8(bytes, `Bundle source file "${name}"`);
       fileBytes[name] = new Uint8Array(bytes);
       digestFiles.push({ path: name, bytes });
     }
@@ -1022,6 +1070,14 @@ export function readPortableArchive(input: Uint8Array): PortableDecodedArchive {
         'archive_digest_mismatch',
         'Portable source digest does not match its canonical bundle bytes.',
         { expected: manifest.source.digest, observed: digest },
+      );
+    }
+    const contentHash = curioContentSha256(null, files);
+    if (contentHash !== manifest.source.content_sha256) {
+      throw new PortableArchiveError(
+        'archive_digest_mismatch',
+        'Portable source content_sha256 does not match Curio\'s canonical bundle content hash.',
+        { expected: manifest.source.content_sha256, observed: contentHash },
       );
     }
     source = { kind: 'bundle', mime: manifest.source.mime, digest, files, fileBytes };

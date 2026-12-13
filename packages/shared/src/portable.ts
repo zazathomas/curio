@@ -245,7 +245,10 @@ export const portableSourceSchema = z
       .object({
         kind: z.literal('single'),
         mime: artifactTypeSchema,
+        /** Canonical portable byte digest (`curio.portable.source.v1`). */
         digest: sha256Schema,
+        /** Curio's stored `content_sha256`, directly comparable with artifact versions. */
+        content_sha256: sha256Schema,
         files: sourceFilesSchema().refine((files) => files.length === 1, {
           message: 'A single-source archive declares exactly one source file.',
         }),
@@ -255,7 +258,10 @@ export const portableSourceSchema = z
       .object({
         kind: z.literal('bundle'),
         mime: artifactTypeSchema,
+        /** Canonical portable byte digest (`curio.portable.source.v1`). */
         digest: sha256Schema,
+        /** Curio's stored `content_sha256`, directly comparable with artifact versions. */
+        content_sha256: sha256Schema,
         files: sourceFilesSchema(),
       })
       .strict(),

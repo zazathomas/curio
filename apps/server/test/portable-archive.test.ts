@@ -25,6 +25,7 @@ import {
   readPortableArchive,
   type PortableArchiveErrorCode,
 } from '../src/services/portableArchive.js';
+import { contentSha256 as curioContentSha256 } from '../src/services/artifacts.js';
 
 const utf8 = new TextEncoder();
 const fromUtf8 = new TextDecoder();
@@ -35,6 +36,7 @@ interface TestZipEntry {
   method?: number;
   flags?: number;
   crc?: number;
+  externalAttributes?: number;
 }
 
 const CRC_TABLE = (() => {
@@ -97,7 +99,7 @@ function testZip(entries: readonly TestZipEntry[]): Uint8Array {
     central.writeUInt16LE(0, 32);
     central.writeUInt16LE(0, 34);
     central.writeUInt16LE(0, 36);
-    central.writeUInt32LE(0, 38);
+    central.writeUInt32LE(entry.externalAttributes ?? ((0o100644 << 16) >>> 0), 38);
     central.writeUInt32LE(offset, 42);
     name.copy(central, 46);
     centrals.push(central);
@@ -220,6 +222,9 @@ describe('portable archive round trips', () => {
     expect(archive.source.digest).toBe(canonicalPortableSourceDigest('single', [
       { path: '', bytes: archive.source.bytes },
     ]));
+    expect(archive.manifest.source.content_sha256).toBe(
+      curioContentSha256('# Hello\n\nUnicode ✓ and \u{1F680}\n', null),
+    );
     expect(archive.assets).toHaveLength(1);
     expect(archive.assets[0]?.name).toBe('media/pixel.bin');
     expect(archive.assets[0]?.bytes).toEqual(binaryAsset);
@@ -268,6 +273,7 @@ describe('portable archive round trips', () => {
     if (archive.source.kind !== 'bundle') throw new Error('unreachable');
     expect(archive.source.files).toEqual(files);
     expect(archive.source.digest).toBe(built.manifest.source.digest);
+    expect(built.manifest.source.content_sha256).toBe(curioContentSha256(null, files));
     expect(Object.keys(archive.source.fileBytes).sort()).toEqual(Object.keys(files).sort());
     expect(archive.source.fileBytes['App.tsx']).toEqual(utf8.encode(files['App.tsx']));
     expect(archive.manifest.source.files.map((file) => file.path)).toEqual(
@@ -363,6 +369,66 @@ describe('portable archive fail-closed validation', () => {
       entry.name === PORTABLE_SINGLE_SOURCE_PATH ? { ...entry, flags: 0x0801 } : entry,
     );
     expect(failureCode(() => readPortableArchive(testZip(entries)))).toBe('archive_unsupported');
+  });
+
+  it('rejects symlinks, directories, devices and other non-regular external attributes', () => {
+    const base = unzipStore(singleArchive());
+    const attributes = [
+      (0o120777 << 16) >>> 0,
+      (0o040755 << 16) >>> 0,
+      (0o010644 << 16) >>> 0,
+      (0o020644 << 16) >>> 0,
+      (0o060644 << 16) >>> 0,
+      (0o140644 << 16) >>> 0,
+      0,
+      (((0o100644 << 16) >>> 0) | 0x10) >>> 0,
+    ];
+    for (const externalAttributes of attributes) {
+      const entries = base.map((entry) =>
+        entry.name === PORTABLE_SINGLE_SOURCE_PATH ? { ...entry, externalAttributes } : entry,
+      );
+      expect(failureCode(() => readPortableArchive(testZip(entries)))).toBe('archive_unsupported');
+    }
+  });
+
+  it('rejects a forged manifest content_sha256 that does not match Curio canonical hashing', () => {
+    const entries = unzipStore(singleArchive());
+    const manifest = manifestOf(entries);
+    const tampered: PortableManifest = {
+      ...manifest,
+      source: { ...manifest.source, content_sha256: '2'.repeat(64) },
+    };
+    expect(failureCode(() => readPortableArchive(testZip(withManifest(entries, tampered))))).toBe(
+      'archive_digest_mismatch',
+    );
+  });
+
+  it('rejects UTF-8 BOMs in names and source so decoded bytes always equal verified bytes', () => {
+    const entries = unzipStore(singleArchive());
+    const bomName = [
+      ...entries,
+      { name: `\uFEFF${PORTABLE_ASSET_PREFIX}bom.bin`, data: new Uint8Array([1]) },
+    ];
+    expect(failureCode(() => readPortableArchive(testZip(bomName)))).toBe('archive_encoding_invalid');
+
+    const manifest = manifestOf(entries);
+    const bomSource = Uint8Array.from([0xef, 0xbb, 0xbf, ...utf8.encode('# BOM source')]);
+    const digest = createHash('sha256').update(bomSource).digest('hex');
+    const tampered: PortableManifest = {
+      ...manifest,
+      entries: manifest.entries.map((entry) =>
+        entry.path === PORTABLE_SINGLE_SOURCE_PATH
+          ? { ...entry, size: bomSource.length, sha256: digest }
+          : entry,
+      ),
+      source: {
+        ...manifest.source,
+        content_sha256: curioContentSha256('\uFEFF# BOM source', null),
+        files: [{ path: PORTABLE_SINGLE_SOURCE_PATH, size: bomSource.length, sha256: digest }],
+      },
+    };
+    const rewritten = replaceEntry(withManifest(entries, tampered), PORTABLE_SINGLE_SOURCE_PATH, bomSource);
+    expect(failureCode(() => readPortableArchive(testZip(rewritten)))).toBe('archive_encoding_invalid');
   });
 
   it('rejects traversal, absolute, backslash, directory and special entry names', () => {
