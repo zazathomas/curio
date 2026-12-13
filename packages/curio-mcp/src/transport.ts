@@ -40,6 +40,8 @@ export interface SseEvent {
 export const MAX_OUTSTANDING_SERVER_REQUESTS = 16;
 const DEFAULT_STANDALONE_RETRY_MS = 250;
 const DEFAULT_STANDALONE_RETRY_MAX_MS = 30_000;
+const DEFAULT_SUBSCRIPTION_RETRY_MS = 1_000;
+const DEFAULT_SUBSCRIPTION_RETRY_MAX_MS = 30_000;
 const MAX_EVENT_BYTES = 128 * 1024 * 1024; // Includes both representations of a legacy full artifact.
 const INTERNAL_ID_PREFIX = 'curio-mcp-internal-';
 
@@ -300,6 +302,10 @@ export interface StreamableHttpTransportOptions {
   standaloneRetryDelayMs?: number;
   /** Upper bound on the backoff between event-stream reconnect attempts. */
   standaloneRetryMaxDelayMs?: number;
+  /** Delay before retrying a subscription replay refused for capacity after recovery. */
+  subscriptionRetryDelayMs?: number;
+  /** Upper bound on that subscription replay backoff. */
+  subscriptionRetryMaxDelayMs?: number;
   /**
    * Optional cap on consecutive event-stream reconnect attempts. By default the stream is
    * retried for as long as the session is open with a capped exponential backoff, so an idle
@@ -345,6 +351,11 @@ export class StreamableHttpTransport {
   private streamAbort: AbortController | null = null;
   private streamOpening: Promise<void> | null = null;
   private streamRetryTimer: ReturnType<typeof setTimeout> | null = null;
+  /** Authorized URIs whose post-recovery replay hit capacity; retried on this session. */
+  private readonly pendingResubscriptions = new Set<string>();
+  private subscriptionRetryTimer: ReturnType<typeof setTimeout> | null = null;
+  /** Definitive 401/403 seen while reconnecting: no background loop may retry it. */
+  private authRejected = false;
 
   constructor(options: StreamableHttpTransportOptions) {
     if (!options.authorizedFetch) {
@@ -437,6 +448,11 @@ export class StreamableHttpTransport {
       clearTimeout(this.streamRetryTimer);
       this.streamRetryTimer = null;
     }
+    if (this.subscriptionRetryTimer !== null) {
+      clearTimeout(this.subscriptionRetryTimer);
+      this.subscriptionRetryTimer = null;
+    }
+    this.pendingResubscriptions.clear();
     this.streamAbort?.abort();
     this.streamAbort = null;
     this.outstandingServer.clear();
@@ -653,6 +669,7 @@ export class StreamableHttpTransport {
   private noteSucceeded(pending: PendingClientRequest): void {
     if (pending.method === 'initialize') {
       this.initialized = true;
+      this.authRejected = false;
       const version = (pending.response?.result as { protocolVersion?: unknown } | undefined)?.protocolVersion;
       if (typeof version === 'string') this.protocolVersion = version;
       return;
@@ -670,7 +687,14 @@ export class StreamableHttpTransport {
     }
     if (pending.method === 'resources/unsubscribe') {
       const uri = pending.params?.uri;
-      if (typeof uri === 'string') this.activeSubscriptions.delete(uri);
+      if (typeof uri === 'string') {
+        this.activeSubscriptions.delete(uri);
+        this.pendingResubscriptions.delete(uri);
+        if (this.pendingResubscriptions.size === 0 && this.subscriptionRetryTimer !== null) {
+          clearTimeout(this.subscriptionRetryTimer);
+          this.subscriptionRetryTimer = null;
+        }
+      }
     }
   }
 
@@ -831,6 +855,14 @@ export class StreamableHttpTransport {
     if (!response.ok || !contentType.includes('text/event-stream')) {
       await discardBody(response);
       if (this.streamAbort === controller) this.streamAbort = null;
+      if (response.status === 401 || response.status === 403) {
+        // A rejected credential cannot be fixed by retrying the GET; stop the background loop.
+        this.authRejected = true;
+        this.options.diagnostic?.(
+          `Curio rejected the credentials for the event stream (HTTP ${response.status}); it will not be retried.`,
+        );
+        return;
+      }
       if (response.status !== 409) {
         this.options.diagnostic?.(`Curio refused the event stream (HTTP ${response.status}).`);
         this.scheduleStreamRetry(attempt);
@@ -855,7 +887,7 @@ export class StreamableHttpTransport {
   }
 
   private scheduleStreamRetry(attempt: number): void {
-    if (this.closed || this.streamRetryTimer !== null) return;
+    if (this.closed || this.authRejected || this.streamRetryTimer !== null) return;
     const max = this.options.maxStandaloneRetries;
     if (max !== undefined && attempt >= max) {
       this.options.diagnostic?.(
@@ -880,11 +912,88 @@ export class StreamableHttpTransport {
     this.streamRetryTimer = timer;
   }
 
+  private scheduleSubscriptionReplay(attempt: number): void {
+    if (
+      this.closed ||
+      this.authRejected ||
+      this.subscriptionRetryTimer !== null ||
+      this.pendingResubscriptions.size === 0
+    ) {
+      return;
+    }
+    const base = this.options.subscriptionRetryDelayMs ?? DEFAULT_SUBSCRIPTION_RETRY_MS;
+    const cap = this.options.subscriptionRetryMaxDelayMs ?? DEFAULT_SUBSCRIPTION_RETRY_MAX_MS;
+    const delay = Math.min(base * 2 ** Math.min(attempt, 16), cap);
+    const timer = setTimeout(() => {
+      if (this.subscriptionRetryTimer === timer) this.subscriptionRetryTimer = null;
+      if (this.closed) return;
+      void this.replayPendingSubscriptions(attempt + 1);
+    }, delay);
+    timer.unref?.();
+    this.subscriptionRetryTimer = timer;
+  }
+
+  /**
+   * Retry still-desired subscription URIs that were refused for capacity during recovery.
+   * Runs on the current session with a single capped timer; a veto (unsubscribe, definitive
+   * revocation, close) removes the URI instead of resurrecting it.
+   */
+  private async replayPendingSubscriptions(attempt: number): Promise<void> {
+    if (this.closed || this.authRejected || this.pendingResubscriptions.size === 0) return;
+    if (this.recovery !== null || this.session === null) {
+      // The event stream/background recovery owns the session right now; try again later.
+      this.scheduleSubscriptionReplay(attempt);
+      return;
+    }
+    for (const uri of [...this.pendingResubscriptions]) {
+      if (this.closed) return;
+      if (!this.activeSubscriptions.has(uri)) {
+        this.pendingResubscriptions.delete(uri);
+        continue;
+      }
+      this.recoveryCounter += 1;
+      try {
+        const tracked = await this.transmitInternal(
+          {
+            jsonrpc: '2.0',
+            id: `${INTERNAL_ID_PREFIX}resubscribe-${this.recoveryCounter}`,
+            method: 'resources/subscribe',
+            params: { uri },
+          },
+          false,
+        );
+        if (tracked?.settled === true) {
+          const error = tracked.response?.error;
+          if (error === undefined || error === null) {
+            this.pendingResubscriptions.delete(uri);
+          } else if (!isRetryableSubscriptionError(error)) {
+            // Definitive revocation: drop the URI for good.
+            this.pendingResubscriptions.delete(uri);
+            this.activeSubscriptions.delete(uri);
+          }
+        }
+      } catch (error) {
+        if (isDefinitiveAuthFailure(error)) {
+          this.authRejected = true;
+          return;
+        }
+        if (error instanceof TransportClosedError) return;
+        // Uncertain: keep it for the next bounded attempt.
+      }
+    }
+    if (this.pendingResubscriptions.size > 0) this.scheduleSubscriptionReplay(attempt);
+  }
+
   private recover(): Promise<void> {
     if (this.recovery !== null) return this.recovery;
-    const run = this.performRecovery().finally(() => {
-      if (this.recovery === run) this.recovery = null;
-    });
+    const run = this.performRecovery()
+      .catch((error: unknown) => {
+        if (isDefinitiveAuthFailure(error)) this.authRejected = true;
+        throw error;
+      })
+      .finally(() => {
+        if (this.recovery === run) this.recovery = null;
+      });
     this.recovery = run;
     return run;
   }
@@ -960,8 +1069,18 @@ export class StreamableHttpTransport {
           );
         }
       }
-      if (answered && !accepted) this.activeSubscriptions.delete(uri);
+      if (answered && !accepted) {
+        this.activeSubscriptions.delete(uri);
+        this.pendingResubscriptions.delete(uri);
+      } else if (!answered) {
+        // Still authorized but momentarily at capacity: retry on this same session instead
+        // of waiting for another replica loss to replay it.
+        this.pendingResubscriptions.add(uri);
+      } else {
+        this.pendingResubscriptions.delete(uri);
+      }
     }
+    if (this.pendingResubscriptions.size > 0) this.scheduleSubscriptionReplay(0);
   }
 }
 

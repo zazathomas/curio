@@ -468,6 +468,58 @@ describe('bounded MCP resource subscriptions (Phase 4.2)', () => {
     expect(harness.curio.deps.metrics.snapshot().gauges[MCP_METRICS.subscriptionsActive]).toBe(1);
   });
 
+  it('clears desired subscription state after failed authorization and admission', async () => {
+    harness = await createLimitedHarness({
+      sessions: { perReplica: 10, perPrincipal: 5 },
+      subscriptions: { perArtifact: 10, perUser: 1, perReplica: 2 },
+      sweepIntervalMs: 60_000,
+    });
+    const owner = await signIn(harness, 'desired-cleanup@example.com');
+    const token = await mintToken(harness, owner.userId, ['curio:read']);
+    const first = await createArtifact(harness, owner, { title: 'Desired one', content: '# one\n' });
+    const second = await createArtifact(harness, owner, { title: 'Desired two', content: '# two\n' });
+    const session = await openSession(harness, token);
+
+    // Distinct unauthorized URIs must not accumulate any desired state.
+    for (const slug of ['missing-one', 'missing-two', 'missing-three']) {
+      const response = await mcpRpc(harness, token, 'resources/subscribe', { uri: `curio://${slug}` }, session);
+      expect(response.body.error).toBeDefined();
+    }
+    let metrics = harness.curio.deps.metrics.snapshot();
+    expect(metrics.gauges[MCP_METRICS.subscriptionsActive]).toBe(0);
+    expect(metrics.gauges[MCP_METRICS.subscriptionsInitializing]).toBe(0);
+    expect(metrics.gauges[MCP_METRICS.subscriptionsDesired]).toBe(0);
+
+    // A live subscription stays desired; a capacity-refused distinct URI leaves it untouched.
+    expect(
+      (
+        await mcpRpc(harness, token, 'resources/subscribe', { uri: `curio://${first.slug}` }, session)
+      ).body.error,
+    ).toBeUndefined();
+    const refused = await mcpRpc(
+      harness,
+      token,
+      'resources/subscribe',
+      { uri: `curio://${second.slug}` },
+      session,
+    );
+    expect(refused.body.error).toBeDefined();
+    metrics = harness.curio.deps.metrics.snapshot();
+    expect(metrics.gauges[MCP_METRICS.subscriptionsDesired]).toBe(1);
+    expect(metrics.gauges[MCP_METRICS.subscriptionsActive]).toBe(1);
+
+    // Unsubscribe clears both the live and desired entry; the refused URI then fits.
+    await mcpRpc(harness, token, 'resources/unsubscribe', { uri: `curio://${first.slug}` }, session);
+    expect(harness.curio.deps.metrics.snapshot().gauges[MCP_METRICS.subscriptionsDesired]).toBe(0);
+    expect(
+      (
+        await mcpRpc(harness, token, 'resources/subscribe', { uri: `curio://${second.slug}` }, session)
+      ).body.error,
+    ).toBeUndefined();
+    expect(harness.curio.deps.metrics.snapshot().gauges[MCP_METRICS.subscriptionsDesired]).toBe(1);
+    expect(harness.curio.deps.metrics.snapshot().gauges[MCP_METRICS.subscriptionsActive]).toBe(1);
+  });
+
   it('ends the sessions and subscriptions of a revoked token and records content-free metrics', async () => {
     harness = await createLimitedHarness({ sweepIntervalMs: 60_000 });
     const owner = await signIn(harness, 'subscription-revoke@example.com');

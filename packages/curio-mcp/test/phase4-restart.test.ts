@@ -349,12 +349,75 @@ describe('MCP replica replacement (Phase 4.2)', () => {
     await transport.close();
   });
 
+  it('stops the background event-stream retry loop when the GET is unauthorized', async () => {
+    let initializes = 0;
+    let gets = 0;
+    const fetchImpl: typeof fetch = async (_input, init) => {
+      const method = (init?.method ?? 'GET').toUpperCase();
+      if (method === 'DELETE') return new Response(null, { status: 204 });
+      if (method === 'GET') {
+        gets += 1;
+        if (gets === 1) {
+          return new Response(
+            new ReadableStream<Uint8Array>({
+              start(controller) {
+                setTimeout(() => {
+                  try {
+                    controller.close();
+                  } catch {
+                    // Already closed.
+                  }
+                }, 0);
+              },
+            }),
+            { status: 200, headers: { 'content-type': 'text/event-stream' } },
+          );
+        }
+        return new Response('revoked', { status: 401 });
+      }
+      const body = JSON.parse(String(init?.body)) as JsonRpcMessage;
+      if (body.method === 'initialize') {
+        initializes += 1;
+        return jsonRpc(
+          { jsonrpc: '2.0', id: body.id, result: { protocolVersion: '2025-06-18' } },
+          { 'mcp-session-id': 'session-one' },
+        );
+      }
+      if (body.method === 'notifications/initialized') return new Response(null, { status: 202 });
+      if (body.method === 'resources/subscribe') {
+        return jsonRpc({ jsonrpc: '2.0', id: body.id, result: {} });
+      }
+      return new Response(null, { status: 202 });
+    };
+
+    const transport = new StreamableHttpTransport({
+      endpoint: 'https://curio.example.com/mcp',
+      deliver: () => undefined,
+      fetchImpl,
+      standaloneRetryDelayMs: 5,
+      standaloneRetryMaxDelayMs: 20,
+    });
+    await transport.send({
+      jsonrpc: '2.0',
+      id: 1,
+      method: 'initialize',
+      params: { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'get-auth', version: '1' } },
+    });
+    await transport.send({ jsonrpc: '2.0', method: 'notifications/initialized' });
+    await transport.send({ jsonrpc: '2.0', id: 2, method: 'resources/subscribe', params: { uri: 'curio://doc' } });
+
+    await waitFor(() => gets >= 2, 'the rejected GET');
+    await delay(80);
+    expect(gets).toBe(2);
+    expect(initializes).toBe(1);
+    await transport.close();
+  });
+
   it('keeps an authorized URI through a capacity refusal and replays it on the next recovery', async () => {
     const calls: JsonRpcMessage[] = [];
     let initializes = 0;
     let session = 'session-one';
     let lostOnce = false;
-    let lostTwice = false;
     let subscribedA = 0;
     let subscribedB = 0;
 
@@ -403,10 +466,6 @@ describe('MCP replica replacement (Phase 4.2)', () => {
           lostOnce = true;
           return markedSessionLost();
         }
-        if (body.id === 5 && !lostTwice) {
-          lostTwice = true;
-          return markedSessionLost();
-        }
         return jsonRpc({ jsonrpc: '2.0', id: body.id, result: { tools: [] } });
       }
       return new Response(null, { status: 202 });
@@ -416,6 +475,8 @@ describe('MCP replica replacement (Phase 4.2)', () => {
       endpoint: 'https://curio.example.com/mcp',
       deliver: () => undefined,
       fetchImpl,
+      subscriptionRetryDelayMs: 10,
+      subscriptionRetryMaxDelayMs: 20,
     });
     await transport.send({
       jsonrpc: '2.0',
@@ -433,10 +494,150 @@ describe('MCP replica replacement (Phase 4.2)', () => {
     // The capacity refusal did not revoke URI A.
     expect([...transport.subscriptions()].sort()).toEqual(['curio://a', 'curio://b']);
 
-    await transport.send({ jsonrpc: '2.0', id: 5, method: 'tools/list' });
-    await waitFor(() => subscribedA === 3 && subscribedB === 2, 'authorized replay after capacity frees');
+    // The connector retries the still-desired URI on this same session with bounded backoff;
+    // no second replica loss or host request is needed.
+    await waitFor(() => subscribedA === 3, 'authorized replay after capacity frees');
+    expect(subscribedB).toBe(1);
     expect([...transport.subscriptions()].sort()).toEqual(['curio://a', 'curio://b']);
     await transport.close();
+  });
+
+  it('cancels a scheduled subscription replay on unsubscribe', async () => {
+    let initializes = 0;
+    let session = 'session-one';
+    let lostOnce = false;
+    let subscribedA = 0;
+    const fetchImpl: typeof fetch = async (_input, init) => {
+      const method = (init?.method ?? 'GET').toUpperCase();
+      if (method === 'DELETE') return new Response(null, { status: 204 });
+      if (method === 'GET') {
+        return new Response(new ReadableStream<Uint8Array>({ start: () => undefined }), {
+          status: 200,
+          headers: { 'content-type': 'text/event-stream' },
+        });
+      }
+      const body = JSON.parse(String(init?.body)) as JsonRpcMessage;
+      const internal = String(body.id ?? '').startsWith('curio-mcp-internal-');
+      if (body.method === 'initialize') {
+        initializes += 1;
+        session = `session-${initializes}`;
+        return jsonRpc(
+          { jsonrpc: '2.0', id: body.id, result: { protocolVersion: '2025-06-18' } },
+          { 'mcp-session-id': session },
+        );
+      }
+      if (body.method === 'notifications/initialized') return new Response(null, { status: 202 });
+      if (body.method === 'resources/subscribe' && internal) {
+        subscribedA += 1;
+        return jsonRpc({
+          jsonrpc: '2.0',
+          id: body.id,
+          error: { code: -32002, message: 'at capacity', data: { retryable: true } },
+        });
+      }
+      if (body.method === 'resources/subscribe') {
+        return jsonRpc({ jsonrpc: '2.0', id: body.id, result: {} });
+      }
+      if (body.method === 'resources/unsubscribe') {
+        return jsonRpc({ jsonrpc: '2.0', id: body.id, result: {} });
+      }
+      if (body.method === 'tools/list' && !lostOnce) {
+        lostOnce = true;
+        return markedSessionLost();
+      }
+      return jsonRpc({ jsonrpc: '2.0', id: body.id, result: {} });
+    };
+
+    const transport = new StreamableHttpTransport({
+      endpoint: 'https://curio.example.com/mcp',
+      deliver: () => undefined,
+      fetchImpl,
+      subscriptionRetryDelayMs: 100,
+      subscriptionRetryMaxDelayMs: 100,
+    });
+    await transport.send({
+      jsonrpc: '2.0',
+      id: 1,
+      method: 'initialize',
+      params: { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'cancel', version: '1' } },
+    });
+    await transport.send({ jsonrpc: '2.0', method: 'notifications/initialized' });
+    await transport.send({ jsonrpc: '2.0', id: 2, method: 'resources/subscribe', params: { uri: 'curio://a' } });
+    await transport.send({ jsonrpc: '2.0', id: 3, method: 'tools/list' });
+    expect(subscribedA).toBe(2);
+    expect([...transport.subscriptions()]).toEqual(['curio://a']);
+
+    await transport.send({ jsonrpc: '2.0', id: 4, method: 'resources/unsubscribe', params: { uri: 'curio://a' } });
+    expect([...transport.subscriptions()]).toEqual([]);
+    await delay(250);
+    // The queued replay timer must not resurrect a URI the host unsubscribed.
+    expect(subscribedA).toBe(2);
+    expect([...transport.subscriptions()]).toEqual([]);
+    await transport.close();
+  });
+
+  it('cancels a scheduled subscription replay on close', async () => {
+    let initializes = 0;
+    let lostOnce = false;
+    let subscribedA = 0;
+    const fetchImpl: typeof fetch = async (_input, init) => {
+      const method = (init?.method ?? 'GET').toUpperCase();
+      if (method === 'DELETE') return new Response(null, { status: 204 });
+      if (method === 'GET') {
+        return new Response(new ReadableStream<Uint8Array>({ start: () => undefined }), {
+          status: 200,
+          headers: { 'content-type': 'text/event-stream' },
+        });
+      }
+      const body = JSON.parse(String(init?.body)) as JsonRpcMessage;
+      const internal = String(body.id ?? '').startsWith('curio-mcp-internal-');
+      if (body.method === 'initialize') {
+        initializes += 1;
+        return jsonRpc(
+          { jsonrpc: '2.0', id: body.id, result: { protocolVersion: '2025-06-18' } },
+          { 'mcp-session-id': `session-${initializes}` },
+        );
+      }
+      if (body.method === 'notifications/initialized') return new Response(null, { status: 202 });
+      if (body.method === 'resources/subscribe' && internal) {
+        subscribedA += 1;
+        return jsonRpc({
+          jsonrpc: '2.0',
+          id: body.id,
+          error: { code: -32002, message: 'at capacity', data: { retryable: true } },
+        });
+      }
+      if (body.method === 'resources/subscribe') {
+        return jsonRpc({ jsonrpc: '2.0', id: body.id, result: {} });
+      }
+      if (body.method === 'tools/list' && !lostOnce) {
+        lostOnce = true;
+        return markedSessionLost();
+      }
+      return jsonRpc({ jsonrpc: '2.0', id: body.id, result: {} });
+    };
+
+    const transport = new StreamableHttpTransport({
+      endpoint: 'https://curio.example.com/mcp',
+      deliver: () => undefined,
+      fetchImpl,
+      subscriptionRetryDelayMs: 100,
+      subscriptionRetryMaxDelayMs: 100,
+    });
+    await transport.send({
+      jsonrpc: '2.0',
+      id: 1,
+      method: 'initialize',
+      params: { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'close-cancel', version: '1' } },
+    });
+    await transport.send({ jsonrpc: '2.0', method: 'notifications/initialized' });
+    await transport.send({ jsonrpc: '2.0', id: 2, method: 'resources/subscribe', params: { uri: 'curio://a' } });
+    await transport.send({ jsonrpc: '2.0', id: 3, method: 'tools/list' });
+    expect(subscribedA).toBe(2);
+
+    await transport.close();
+    await delay(250);
+    expect(subscribedA).toBe(2);
   });
 
   it('replays only still-authorized subscriptions and keeps an uncertain replay for the next recovery', async () => {

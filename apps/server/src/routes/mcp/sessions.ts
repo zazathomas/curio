@@ -92,6 +92,7 @@ export const MCP_METRICS = {
   revocationLatencyMs: 'mcp_revocation_latency_ms',
   subscriptionsActive: 'mcp_subscriptions_active',
   subscriptionsInitializing: 'mcp_subscriptions_initializing',
+  subscriptionsDesired: 'mcp_subscriptions_desired',
   subscriptionRejected: 'mcp_subscriptions_rejected',
 } as const;
 
@@ -108,6 +109,7 @@ export const MCP_METRIC_HELP = {
   revocationLatencyMs: 'Longest time observed between a credential revocation and closing its MCP sessions, in milliseconds.',
   subscriptionsActive: 'MCP resource subscriptions currently held by sessions on this replica.',
   subscriptionsInitializing: 'MCP resources/subscribe requests currently holding an admission reservation before authorization completes.',
+  subscriptionsDesired: 'MCP resource URIs a session currently wants (live or awaiting authorization) on this replica.',
   subscriptionRejected: 'MCP resources/subscribe requests refused because a subscription cap was reached.',
 } as const;
 
@@ -400,6 +402,7 @@ export interface SubscriptionReservation {
 export class McpSubscriptionAdmission {
   private active = 0;
   private pending = 0;
+  private desired = 0;
   private readonly pendingByPrincipal = new Map<string, number>();
 
   constructor(
@@ -457,6 +460,12 @@ export class McpSubscriptionAdmission {
     this.publish();
   }
 
+  /** Mirror the per-session desired-URI count; scoped to live or pending entries only. */
+  adjustDesired(delta: number): void {
+    this.desired = Math.max(0, this.desired + delta);
+    this.publish();
+  }
+
   /** Count one refusal by the broker's authoritative live cap. */
   reject(): void {
     this.metrics?.increment(MCP_METRICS.subscriptionRejected);
@@ -484,6 +493,11 @@ export class McpSubscriptionAdmission {
       MCP_METRICS.subscriptionsInitializing,
       this.pending,
       MCP_METRIC_HELP.subscriptionsInitializing,
+    );
+    this.metrics.gauge(
+      MCP_METRICS.subscriptionsDesired,
+      this.desired,
+      MCP_METRIC_HELP.subscriptionsDesired,
     );
   }
 }

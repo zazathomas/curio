@@ -81,15 +81,39 @@ export function registerResourceHandlers(
 ): () => void {
   /** uri → live broker subscription (CO-4 / AI-5 resource subscriptions). */
   const subscriptions = new Map<string, SubscriptionHandle>();
-  /** URI the host currently wants subscribed; an unsubscribe can cancel a pending check. */
-  const desired = new Set<string>();
+  /**
+   * uri → the token of the newest host subscribe intent. An entry exists only while a
+   * subscription is live or a pending check is still running; every failure/cancel path
+   * removes its own token, so unauthorized or refused URIs never accumulate.
+   */
+  const intent = new Map<string, symbol>();
   /** Coalesce concurrent `resources/subscribe` calls for one URI (never two broker entries). */
   const pending = new Map<string, Promise<void>>();
   let disposed = false;
+  let publishedIntent = 0;
   const principal = actor.userId ?? 'agent';
 
+  const publishIntent = (): void => {
+    if (publishedIntent === intent.size) return;
+    deps.subscriptions?.adjustDesired(intent.size - publishedIntent);
+    publishedIntent = intent.size;
+  };
+  const setIntent = (uri: string): symbol => {
+    const token = Symbol(uri);
+    intent.set(uri, token);
+    publishIntent();
+    return token;
+  };
+  const clearIntent = (uri: string): void => {
+    if (intent.delete(uri)) publishIntent();
+  };
+  const resetIntent = (): void => {
+    intent.clear();
+    publishIntent();
+  };
+
   const dropSubscription = (uri: string): void => {
-    desired.delete(uri);
+    clearIntent(uri);
     const subscription = subscriptions.get(uri);
     if (!subscription) return;
     subscription.unsubscribe();
@@ -109,92 +133,98 @@ export function registerResourceHandlers(
         `This token is scoped to ${actor.artifactScope.join(', ')} and cannot subscribe to "curio://${slug}".`,
       );
     }
-
-    desired.add(uri);
     if (subscriptions.has(uri)) return {};
 
-    // Wait for a subscription already being checked. Recheck afterwards: an unsubscribe may
-    // have cancelled it, in which case this newer subscribe starts a fresh check.
-    for (;;) {
-      const inflight = pending.get(uri);
-      if (!inflight) break;
-      await inflight;
-      if (subscriptions.has(uri)) return {};
-      if (!desired.has(uri)) return {};
-    }
-    if (disposed || !desired.has(uri)) return {};
-
-    // Reserve before any async authorization: a burst of subscribe calls for different URIs
-    // is bounded here, not after it has already done policy, access and role resolution.
-    let reservation: SubscriptionReservation | undefined;
+    const token = setIntent(uri);
     try {
-      reservation = deps.subscriptions?.reserve(principal);
-    } catch (error) {
-      if (error instanceof McpSubscriptionLimitError) {
-        throw retryableSubscriptionError(uri, error.scope, error.limit, error.observed);
+      // Wait for a subscription already being checked. Recheck afterwards: an unsubscribe (or
+      // a newer subscribe) invalidates this token, in which case this caller starts a fresh
+      // check or returns without leaving any desired state behind.
+      for (;;) {
+        const inflight = pending.get(uri);
+        if (!inflight) break;
+        await inflight;
+        if (subscriptions.has(uri)) return {};
+        if (intent.get(uri) !== token) return {};
       }
-      throw error;
-    }
+      if (disposed || intent.get(uri) !== token) return {};
 
-    const task = (async (): Promise<void> => {
+      // Reserve before any async authorization: a burst of subscribe calls for different URIs
+      // is bounded here, not after it has already done policy, access and role resolution.
+      let reservation: SubscriptionReservation | undefined;
       try {
-        // Access is resolved once, and that single answer decides both whether the slug exists
-        // and whether this credential may read it: a missing slug and a forbidden one fail
-        // with the same error (AC-8 non-enumeration), exactly like tools/call and resources/read.
-        const policy = await deps.policy.get();
-        const access = await resolveAccess(deps.repo, { ...actor, clientName: clientName() }, slug, { policy });
-        assertCan(access, 'read', policy);
-        if (disposed || !desired.has(uri) || subscriptions.has(uri)) return;
-
-        let subscription: SubscriptionHandle;
-        try {
-          subscription = deps.broker.subscribe(
-            {
-              artifactId: access.artifact.id,
-              userId: actor.userId,
-              // Revoking this token ends the subscription (and the MCP session) with every other
-              // stream the credential holds open.
-              tokenId: actor.tokenId,
-              publicLink: false,
-              deliver: (event) => {
-                // A publish changes the resource, so a merge, patch or restore reaches every
-                // still-authorized subscriber exactly like comment activity does. Revocation is
-                // separate: `access_revoked` below drops the subscription for good.
-                if (event.type === 'resource_updated' || event.type === 'version_updated') {
-                  void server.sendResourceUpdated({ uri }).catch(() => undefined);
-                  return;
-                }
-                // `access_revoked` and `artifact_deleted` are the last events a subscriber gets:
-                // the broker drops it right after a grant is revoked, the artifact is deleted, or
-                // the token is revoked. Forget it here as well, so a later subscribe (after a
-                // re-grant, say) registers a fresh subscription instead of no-op'ing against a
-                // dead entry and silently delivering nothing.
-                if (event.type === 'access_revoked' || event.type === 'artifact_deleted') {
-                  dropSubscription(uri);
-                }
-              },
-            },
-            deps.subscriberLimits,
-          );
-        } catch (error) {
-          if (!(error instanceof SubscriberLimitError)) throw error;
-          deps.subscriptions?.reject();
-          throw retryableSubscriptionError(uri, error.scope, error.limit);
+        reservation = deps.subscriptions?.reserve(principal);
+      } catch (error) {
+        if (error instanceof McpSubscriptionLimitError) {
+          throw retryableSubscriptionError(uri, error.scope, error.limit, error.observed);
         }
-        subscriptions.set(uri, subscription);
-        reservation?.commit();
-      } finally {
-        reservation?.release();
+        throw error;
       }
-    })();
 
-    pending.set(uri, task);
-    try {
-      await task;
+      const task = (async (): Promise<void> => {
+        try {
+          // Access is resolved once, and that single answer decides both whether the slug exists
+          // and whether this credential may read it: a missing slug and a forbidden one fail
+          // with the same error (AC-8 non-enumeration), exactly like tools/call and resources/read.
+          const policy = await deps.policy.get();
+          const access = await resolveAccess(deps.repo, { ...actor, clientName: clientName() }, slug, { policy });
+          assertCan(access, 'read', policy);
+          if (disposed || intent.get(uri) !== token || subscriptions.has(uri)) return;
+
+          let subscription: SubscriptionHandle;
+          try {
+            subscription = deps.broker.subscribe(
+              {
+                artifactId: access.artifact.id,
+                userId: actor.userId,
+                // Revoking this token ends the subscription (and the MCP session) with every other
+                // stream the credential holds open.
+                tokenId: actor.tokenId,
+                publicLink: false,
+                deliver: (event) => {
+                  // A publish changes the resource, so a merge, patch or restore reaches every
+                  // still-authorized subscriber exactly like comment activity does. Revocation is
+                  // separate: `access_revoked` below drops the subscription for good.
+                  if (event.type === 'resource_updated' || event.type === 'version_updated') {
+                    void server.sendResourceUpdated({ uri }).catch(() => undefined);
+                    return;
+                  }
+                  // `access_revoked` and `artifact_deleted` are the last events a subscriber gets:
+                  // the broker drops it right after a grant is revoked, the artifact is deleted, or
+                  // the token is revoked. Forget it here as well, so a later subscribe (after a
+                  // re-grant, say) registers a fresh subscription instead of no-op'ing against a
+                  // dead entry and silently delivering nothing.
+                  if (event.type === 'access_revoked' || event.type === 'artifact_deleted') {
+                    dropSubscription(uri);
+                  }
+                },
+              },
+              deps.subscriberLimits,
+            );
+          } catch (error) {
+            if (!(error instanceof SubscriberLimitError)) throw error;
+            deps.subscriptions?.reject();
+            throw retryableSubscriptionError(uri, error.scope, error.limit);
+          }
+          subscriptions.set(uri, subscription);
+          reservation?.commit();
+        } finally {
+          reservation?.release();
+        }
+      })();
+
+      pending.set(uri, task);
+      try {
+        await task;
+      } finally {
+        pending.delete(uri);
+      }
+      return {};
     } finally {
-      pending.delete(uri);
+      // A failed admission, authorization or broker check leaves no desired URI behind; a
+      // successful subscription is retained (and removed by dropSubscription/dispose).
+      if (!subscriptions.has(uri) && intent.get(uri) === token) clearIntent(uri);
     }
-    return {};
   });
 
   server.setRequestHandler(UnsubscribeRequestSchema, async (request) => {
@@ -347,7 +377,7 @@ export function registerResourceHandlers(
 
   return () => {
     disposed = true;
-    desired.clear();
+    resetIntent();
     for (const uri of [...subscriptions.keys()]) dropSubscription(uri);
     pending.clear();
   };
