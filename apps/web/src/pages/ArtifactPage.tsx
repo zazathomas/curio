@@ -1020,20 +1020,6 @@ export function ArtifactPage({ me }: ArtifactPageProps) {
           },
         ]
       : []),
-    ...(isCompactToolbar && !artifact.public
-      ? [
-          {
-            key: 'comments',
-            label: 'Comments',
-            icon: <MessageSquare className="h-4 w-4" aria-hidden="true" />,
-            testId: 'comments-button',
-            count: openCommentsCount,
-            pressed: commentsOpen,
-            onSelect: () =>
-              commentsOpen ? sideRail?.close() : sideRail?.open('Comments', 'artifact:comments'),
-          },
-        ]
-      : []),
     ...(!isWideToolbar && canComment && !artifact.public
       ? [
           {
@@ -1623,7 +1609,7 @@ export function ArtifactPage({ me }: ArtifactPageProps) {
           />
         ) : null}
 
-        {!isCompactToolbar ? (
+        {!artifact.public || canComment ? (
           <ToolbarButton
             label={openCommentsCount > 0 ? `Comments (${openCommentsCount})` : 'Comments'}
             title="Review comments (c)"
