@@ -14,7 +14,7 @@
 
 import { randomUUID } from 'node:crypto';
 import { existsSync } from 'node:fs';
-import { mkdir, mkdtemp, rm, utimes, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readdir, rm, utimes, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -34,7 +34,7 @@ import {
   MAX_EXPORT_QUEUE_JOBS,
   sweepExportQueue,
 } from '../src/services/export.js';
-import { setTranspileWorkLimit, transpile } from '../src/services/transpile.js';
+import { runWithTranspileWorkLimit, transpile } from '../src/services/transpile.js';
 import {
   WORK_LANES,
   WorkLaneGate,
@@ -43,14 +43,15 @@ import {
   type WorkLane,
   type WorkRejectionReason,
 } from '../src/services/workLimits.js';
-import { createHarness, jsonRequest, type Harness } from './helpers.js';
-import { createArtifact, signIn, webRequest, type Session } from './support.js';
+import { createTestDb, closeTestDb, createHarness, jsonRequest, testConfig, type Harness } from './helpers.js';
+import { createApp } from '../src/index.js';
+import { createLogger } from '../src/logger.js';
+import { createArtifact, grant, signIn, webRequest, type Session } from './support.js';
 
 let harness: Harness | undefined;
 let tempDir = '';
 
 afterEach(async () => {
-  setTranspileWorkLimit(null);
   if (harness) await harness.close();
   harness = undefined;
   if (tempDir) await rm(tempDir, { recursive: true, force: true });
@@ -268,17 +269,79 @@ describe('transpile lane integration', () => {
       { maxConcurrent: 1, maxQueued: 0, waitTimeoutMs: 100, retryAfterSeconds: 2 },
       metrics,
     );
-    setTranspileWorkLimit(gate);
-    const first = transpile({ content: 'export default function App() { return <main>first</main>; }' });
-    const rejected = await transpile({ content: 'export default function App() { return <main>second</main>; }' }).catch(
-      (error: unknown) => error,
+    const first = runWithTranspileWorkLimit(gate, () =>
+      transpile({ content: 'export default function App() { return <main>first</main>; }' }),
     );
+    const rejected = await runWithTranspileWorkLimit(gate, () =>
+      transpile({ content: 'export default function App() { return <main>second</main>; }' }),
+    ).catch((error: unknown) => error);
     expectOverload(rejected, 'transpile', 'overloaded');
     expect((await first).ok).toBe(true);
     await vi.waitFor(() => expect(gate.snapshot()).toMatchObject({ active: 0, queued: 0 }));
     expect(metrics.snapshot().counters[workMetricName('transpile', 'completed')]).toBe(1);
     expect(metrics.snapshot().counters[workRejectionMetricName('transpile', 'overloaded')]).toBe(1);
   });
+});
+
+describe('per-app transpile binding', () => {
+  it('keeps two live apps on independent gates, limits and metrics', async () => {
+    const aConfig = testConfig({ LOG_LEVEL: 'silent' });
+    const bConfig = testConfig({ LOG_LEVEL: 'silent' });
+    const aDb = await createTestDb();
+    const bDb = await createTestDb();
+    const aApp = await createApp({
+      config: aConfig,
+      db: aDb,
+      logger: createLogger('silent'),
+      workLimitOverrides: { transpile: { maxConcurrent: 1 } },
+    });
+    const bApp = await createApp({
+      config: bConfig,
+      db: bDb,
+      logger: createLogger('silent'),
+      workLimitOverrides: { transpile: { maxConcurrent: 3 } },
+    });
+    const wrap = (app: typeof aApp, db: typeof aDb, config: typeof aConfig): Harness => ({
+      app: app.app,
+      curio: app,
+      db,
+      repo: app.deps.repo,
+      config,
+      close: async () => undefined,
+    });
+    const a = wrap(aApp, aDb, aConfig);
+    const b = wrap(bApp, bDb, bConfig);
+    try {
+      expect(aApp.deps.workLimits.gate('transpile').config.maxConcurrent).toBe(1);
+      expect(bApp.deps.workLimits.gate('transpile').config.maxConcurrent).toBe(3);
+
+      const aOwner = await signIn(a, 'two-apps-a@example.com');
+      const bOwner = await signIn(b, 'two-apps-b@example.com');
+      await createArtifact(a, aOwner, {
+        type: 'application/vnd.curio.react',
+        content: 'export default function App() { return <main>a</main>; }',
+      });
+      const admitted = (app: typeof aApp): number =>
+        app.deps.metrics.snapshot().counters[workMetricName('transpile', 'admitted')] ?? 0;
+      // App A's publish must use A's gate; creating B never redirects it to B's metrics.
+      expect(admitted(aApp)).toBe(1);
+      expect(admitted(bApp)).toBe(0);
+
+      await createArtifact(b, bOwner, {
+        type: 'application/vnd.curio.react',
+        content: 'export default function App() { return <main>b</main>; }',
+      });
+      expect(admitted(aApp)).toBe(1);
+      expect(admitted(bApp)).toBe(1);
+    } finally {
+      await aApp.close();
+      await bApp.close();
+      await closeTestDb(aDb);
+      await closeTestDb(bDb);
+      await rm(aConfig.emailSinkDir, { recursive: true, force: true });
+      await rm(bConfig.emailSinkDir, { recursive: true, force: true });
+    }
+  }, 30_000);
 });
 
 describe('AI lane integration', () => {
@@ -400,6 +463,51 @@ describe('AI lane integration', () => {
     await vi.waitFor(() => expect(gate.snapshot()).toMatchObject({ active: 0, queued: 0, retainedBytes: 0 }));
     expect(metrics.snapshot().counters[workMetricName('ai', 'failed')]).toBe(1);
   }, 30_000);
+  it('rechecks authorization after a wait and never starts upstream when revoked', async () => {
+    harness = await createHarness({
+      env: {
+        CAP_AI_COMPLETE: 'true',
+        MODEL_BASE_URL: 'http://127.0.0.1:9/v1',
+        MODEL_API_KEY: 'test-model-key',
+      },
+    });
+    const h = harness;
+    const owner = await signIn(h, 'revoke-ai-owner@example.com');
+    const viewer = await signIn(h, 'revoke-ai-viewer@example.com');
+    const artifact = await createArtifact(h, owner, {
+      title: 'Revoked AI',
+      type: 'text/html',
+      content: '<div>ai</div>',
+      capabilities: ['ai.complete'],
+    });
+    await grant(h, artifact.id, viewer.email, 'viewer');
+    const gate = WorkLaneGate.create('ai', { maxConcurrent: 1, maxQueued: 1, waitTimeoutMs: 2_000 }, new Metrics());
+    const hold = await gate.acquire();
+    let fetched = 0;
+    const fetchImpl: typeof fetch = async () => {
+      fetched += 1;
+      return new Response('', { status: 500 });
+    };
+    const service = new AiCompleteService({
+      repo: h.curio.deps.repo,
+      policy: h.curio.deps.policy,
+      config: h.curio.deps.config,
+      logger: h.curio.deps.logger,
+      gate,
+      fetchImpl,
+    });
+    const pending = service.begin(await webActor(h, viewer), artifact.slug, {
+      messages: [{ role: 'user', content: 'ping' }],
+    });
+    await vi.waitFor(() => expect(gate.snapshot().queued).toBe(1));
+    await h.repo.revokeGrant(artifact.id, viewer.email, Date.now());
+    hold.release();
+    const error = await pending.catch((failure: unknown) => failure);
+    expect(error).toBeInstanceOf(ServiceError);
+    expect((error as ServiceError).status).toBe(403);
+    expect(fetched).toBe(0);
+    await vi.waitFor(() => expect(gate.snapshot()).toMatchObject({ active: 0, queued: 0 }));
+  }, 30_000);
 });
 
 describe('connector lane integration', () => {
@@ -491,6 +599,57 @@ describe('connector lane integration', () => {
     expect(metrics.snapshot().counters[workMetricName('connector', 'completed')]).toBe(1);
   }, 30_000);
 
+  it('rechecks authorization after a wait and never calls upstream when revoked', async () => {
+    harness = await createHarness({ env: { CAP_CONNECTORS: 'true' } });
+    const h = harness;
+    const owner = await signIn(h, 'revoke-connector-owner@example.com');
+    const viewer = await signIn(h, 'revoke-connector-viewer@example.com');
+    const now = Date.now();
+    await h.repo.insertConnector({
+      id: randomUUID(),
+      name: 'mock',
+      url: 'http://connector.test/mcp',
+      authKind: 'none',
+      authSecretRef: null,
+      allowedTools: ['ping'],
+      enabled: true,
+      createdAt: now,
+      updatedAt: now,
+    });
+    const artifact = await createArtifact(h, owner, {
+      title: 'Revoked connector',
+      type: 'text/html',
+      content: '<div>connector</div>',
+      capabilities: ['connectors'],
+      connector_tools: ['mock/ping'],
+    });
+    await grant(h, artifact.id, viewer.email, 'viewer');
+    const gate = WorkLaneGate.create('connector', { maxConcurrent: 1, maxQueued: 1, waitTimeoutMs: 2_000 }, new Metrics());
+    const hold = await gate.acquire();
+    let fetched = 0;
+    const fetchImpl: typeof fetch = async () => {
+      fetched += 1;
+      return new Response('', { status: 500 });
+    };
+    const service = new ConnectorService({
+      repo: h.curio.deps.repo,
+      policy: h.curio.deps.policy,
+      config: h.curio.deps.config,
+      logger: h.curio.deps.logger,
+      gate,
+      fetchImpl,
+    });
+    const pending = service.callTool(await webActor(h, viewer), artifact.slug, 'mock/ping', {});
+    await vi.waitFor(() => expect(gate.snapshot().queued).toBe(1));
+    await h.repo.revokeGrant(artifact.id, viewer.email, Date.now());
+    hold.release();
+    const error = await pending.catch((failure: unknown) => failure);
+    expect(error).toBeInstanceOf(ServiceError);
+    expect((error as ServiceError).status).toBe(403);
+    expect(fetched).toBe(0);
+    await vi.waitFor(() => expect(gate.snapshot()).toMatchObject({ active: 0, queued: 0 }));
+  }, 30_000);
+
   it('bounds connector upstream response bytes', async () => {
     const fetchImpl: typeof fetch = async () =>
       new Response('x'.repeat(MAX_CONNECTOR_RESPONSE_BYTES + 1), {
@@ -533,5 +692,104 @@ describe('export queue retention', () => {
     expect(existsSync(fresh)).toBe(true);
     expect(MAX_EXPORT_QUEUE_JOBS).toBeGreaterThan(0);
     expect(MAX_EXPORT_QUEUE_BYTES).toBeGreaterThan(0);
+  });
+
+  async function queueService(): Promise<{ service: ExportService; inbox: string; outbox: string; h: Harness; slug: string; actor: Actor }> {
+    tempDir = await mkdtemp(path.join(tmpdir(), 'curio-overload-queue-race-'));
+    harness = await createHarness({
+      env: {
+        EXPORT_WORKER_MODE: 'queue',
+        EXPORT_QUEUE_DIR: path.join(tempDir, 'queue'),
+        EXPORT_WORKER_TIMEOUT_MS: '5000',
+      },
+    });
+    const h = harness;
+    const owner = await signIn(h, 'queue-race@example.com');
+    const artifact = await createArtifact(h, owner, { content: '# Queue race\n' });
+    const gate = WorkLaneGate.create(
+      'export',
+      { maxConcurrent: 2, maxQueued: 0, waitTimeoutMs: 200 },
+      h.curio.deps.metrics,
+    );
+    const service = new ExportService({
+      repo: h.curio.deps.repo,
+      policy: h.curio.deps.policy,
+      config: h.curio.deps.config,
+      logger: h.curio.deps.logger,
+      artifacts: h.curio.deps.artifacts,
+      gate,
+      queueLimits: { maxJobs: 1, maxBytes: MAX_EXPORT_QUEUE_BYTES },
+    });
+    return {
+      service,
+      h,
+      slug: artifact.slug,
+      actor: await webActor(h, owner),
+      inbox: path.join(tempDir, 'queue', 'inbox'),
+      outbox: path.join(tempDir, 'queue', 'outbox'),
+    };
+  }
+
+  it('serializes concurrent boundary checks and counts the incoming job against the cap', async () => {
+    const { service, inbox, outbox, slug, actor } = await queueService();
+    const outcomes = Promise.allSettled([
+      service.exportArtifact(actor, slug, { format: 'docx' }),
+      service.exportArtifact(actor, slug, { format: 'docx' }),
+    ]);
+    let jobId = '';
+    await vi.waitFor(
+      async () => {
+        const jobs = (await readdir(inbox)).filter((name) => name.endsWith('.job.json'));
+        expect(jobs).toHaveLength(1);
+        jobId = jobs[0]!.replace(/\.job\.json$/, '');
+      },
+      { timeout: 5_000, interval: 20 },
+    );
+    await writeFile(
+      path.join(outbox, `${jobId}.result.json`),
+      JSON.stringify({
+        ok: true,
+        job_id: jobId,
+        filename: 'queue.docx',
+        mime: 'application/octet-stream',
+        data_base64: Buffer.from('QUEUE-BODY').toString('base64'),
+      }),
+      'utf8',
+    );
+    const results = await outcomes;
+    expect(results.filter((result) => result.status === 'fulfilled')).toHaveLength(1);
+    const rejected = results.find((result) => result.status === 'rejected') as PromiseRejectedResult;
+    expectOverload(rejected.reason, 'export', 'queue_full');
+    await vi.waitFor(async () => {
+      expect((await readdir(inbox)).filter((name) => name.endsWith('.job.json'))).toHaveLength(0);
+    });
+  }, 30_000);
+
+  it('refuses when the incoming serialized job alone exceeds the byte cap', async () => {
+    const { service, inbox, slug, actor } = await queueService();
+    const small = new ExportService({
+      repo: harness!.curio.deps.repo,
+      policy: harness!.curio.deps.policy,
+      config: harness!.curio.deps.config,
+      logger: harness!.curio.deps.logger,
+      artifacts: harness!.curio.deps.artifacts,
+      gate: harness!.curio.deps.workLimits.gate('export'),
+      queueLimits: { maxJobs: 10, maxBytes: 1 },
+    });
+    const error = await small.exportArtifact(actor, slug, { format: 'docx' }).catch((failure: unknown) => failure);
+    const overload = expectOverload(error, 'export', 'queue_full');
+    expect(overload.details).toMatchObject({ byte_limit: 1, incoming_job_bytes: expect.any(Number) });
+    expect((await readdir(inbox)).filter((name) => name.endsWith('.job.json'))).toHaveLength(0);
+    void service;
+  }, 30_000);
+
+  it('fails closed when the queue directory cannot be inspected', async () => {
+    tempDir = await mkdtemp(path.join(tmpdir(), 'curio-overload-queue-inspect-'));
+    const file = path.join(tempDir, 'not-a-directory');
+    await writeFile(file, 'x', 'utf8');
+    const error = await sweepExportQueue(path.join(file, 'inbox'), 1_000).catch((failure: unknown) => failure);
+    expect(error).toBeInstanceOf(ServiceError);
+    expect((error as ServiceError).status).toBe(503);
+    expect((error as ServiceError).code).toBe('export_queue_unavailable');
   });
 });

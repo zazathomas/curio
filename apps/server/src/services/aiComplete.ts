@@ -195,7 +195,13 @@ export class AiCompleteService {
     input: AiCompleteInput,
     options: AiBeginOptions = {},
   ): Promise<AiStreamHandle> {
-    const policy = await this.deps.policy.get();
+    // Admit before the live checks: a queued call re-runs authorization, capability and
+    // policy checks after it gets a slot, so a viewer revoked while waiting never reaches
+    // the model endpoint. Every failure below releases the slot through the outer finally.
+    const lease = this.deps.gate ? await this.deps.gate.acquire() : null;
+    let handedOff = false;
+    try {
+      const policy = await this.deps.policy.get();
     if (!policy.CAP_AI_COMPLETE) {
       throw capabilityBlocked('ai.complete', 'CAP_AI_COMPLETE is disabled by operator policy.');
     }
@@ -243,9 +249,6 @@ export class AiCompleteService {
     }
 
     const userId = actor.userId;
-    // Admit the stream before reserving budget or calling upstream: a saturated instance
-    // must refuse promptly, and the slot stays held until the stream settles (or aborts).
-    const lease = this.deps.gate ? await this.deps.gate.acquire() : null;
     const estimatedInputTokens = estimateRequestInputTokens(input);
     const requestedOutputTokens = Math.min(
       Math.max(input.max_tokens ?? DEFAULT_MAX_TOKENS, 1),
@@ -254,15 +257,8 @@ export class AiCompleteService {
     const limit = this.deps.config.USER_DAILY_TOKENS;
     const now = this.deps.now?.() ?? Date.now();
     const day = utcDay(now);
-    let budget: Awaited<ReturnType<AiCompleteService['reserveBudget']>>;
-    try {
-      budget = await this.reserveBudget(userId, day, limit, estimatedInputTokens, requestedOutputTokens, now);
-    } catch (error) {
-      lease?.release('failed');
-      throw error;
-    }
+    const budget = await this.reserveBudget(userId, day, limit, estimatedInputTokens, requestedOutputTokens, now);
     if (!budget.ok) {
-      lease?.release('cancelled');
       throw new ServiceError(
         429,
         'budget_exceeded',
@@ -287,7 +283,6 @@ export class AiCompleteService {
     } catch (error) {
       // Nothing was generated, so nothing is charged and the audit log records no call.
       await settlement.settle(0);
-      lease?.release(options.signal?.aborted ? 'cancelled' : 'failed');
       if (options.signal?.aborted) throw cancelled();
       this.deps.logger.warn('ai_complete_upstream_error', {
         message: (error as Error).message,
@@ -300,7 +295,6 @@ export class AiCompleteService {
     }
     if (!upstream.ok || !upstream.body) {
       await settlement.settle(0);
-      lease?.release('failed');
       throw new ServiceError(
         502,
         'model_unavailable',
@@ -323,6 +317,7 @@ export class AiCompleteService {
       signal: options.signal,
       lease,
     };
+    handedOff = true;
     return {
       artifact: access.artifact,
       version,
@@ -331,6 +326,9 @@ export class AiCompleteService {
       remaining: budget.remaining,
       events: this.streamEvents(context, upstream.body),
     };
+    } finally {
+      if (!handedOff) lease?.release(options.signal?.aborted ? 'cancelled' : 'failed');
+    }
   }
 
   /**

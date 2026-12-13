@@ -436,6 +436,11 @@ export class ConnectorService {
     toolRef: string,
     args: Record<string, unknown>,
   ): Promise<{ connector: string; tool: string; result: unknown }> {
+    // Admit before the live checks so a call that waited for a slot re-reads the viewer's
+    // current grant, capability and connector state before any upstream work starts.
+    const lease = this.deps.gate ? await this.deps.gate.acquire() : null;
+    let succeeded = false;
+    try {
     const policy = await this.deps.policy.get();
     if (!policy.CAP_CONNECTORS) {
       throw capabilityBlocked('connectors', 'CAP_CONNECTORS is disabled by operator policy.');
@@ -482,7 +487,6 @@ export class ConnectorService {
     const fetchImpl = this.deps.fetchImpl ?? fetch;
     const headers = await this.authHeaders(connector, actor);
     const started = Date.now();
-    const lease = this.deps.gate ? await this.deps.gate.acquire() : null;
     let ok = true;
     try {
       const session = await openSession(fetchImpl, connector.url, headers);
@@ -503,6 +507,7 @@ export class ConnectorService {
           `Connector "${connector.name}" reported an error for "${parts.tool}". Nothing was retried.`,
         );
       }
+      succeeded = true;
       return {
         connector: connector.name,
         tool: parts.tool,
@@ -532,9 +537,11 @@ export class ConnectorService {
           },
         });
       } finally {
-        // The slot and any retained response bytes are released only after the audit row.
-        lease?.release(ok ? 'completed' : 'failed');
+        // The slot and any retained response bytes are released by the outer finally.
       }
+    }
+    } finally {
+      lease?.release(succeeded ? 'completed' : 'failed');
     }
   }
 
