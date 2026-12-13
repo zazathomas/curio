@@ -41,6 +41,7 @@ import {
   shareRequestSchema,
   slugSchema,
   createProposalSchema,
+  MAX_PORTABLE_ARCHIVE_BYTES,
   mergeProposalSchema,
   proposalCheckSubmitSchema,
   proposalRenderSideSchema,
@@ -73,6 +74,7 @@ import {
   getArtifactQuerySchema,
   listQuerySchema,
   patchArtifactSchema,
+  portableArchiveOptionsSchema,
   updateArtifactSchema,
   updateFolderSchema,
   type Role,
@@ -115,6 +117,7 @@ import type { AgentInboxService } from '../services/agentInbox.js';
 import type { ReviewInboxService } from '../services/reviewInbox.js';
 import type { BrowserCheckService } from '../services/browserChecks.js';
 import type { DependencyService } from '../services/dependencies.js';
+import { PortableService } from '../services/portable.js';
 import { SubscriberLimitError, type Broker, type UserInboxEvent } from '../services/broker.js';
 import {
   DEFAULT_SSE_KEEPALIVE_MS,
@@ -291,6 +294,8 @@ export function agentRouteRule(method: string, path: string): AgentRouteRule {
   if (action === 'star') return method === 'GET' || method === 'HEAD' ? SCOPE.READ : SCOPE.WRITE;
   if (action === 'storage') return method === 'GET' || method === 'HEAD' ? SCOPE.READ : SCOPE.STORAGE_WRITE;
   if (action === 'export') return SCOPE.EXPORT;
+  // Portable archives are exports; import is a library-wide write through the default rule.
+  if (action === 'portable') return SCOPE.EXPORT;
   // RT-6/RT-7: in-artifact capability calls are driven by a signed-in browser viewer,
   // never by an agent credential (the handler repeats this check).
   if (action === 'complete' || action === 'connectors' || action === 'embed') return 'human';
@@ -581,6 +586,16 @@ export async function handleAgentInboxEvents(
 
 export function apiRoutes(deps: ApiDeps): Hono<AppEnv> {
   const app = new Hono<AppEnv>();
+  const portable = new PortableService({
+    repo: deps.repo,
+    policy: deps.policy,
+    artifacts: deps.artifacts,
+    assets: deps.assets,
+    comments: deps.comments,
+    dependencies: deps.dependencies,
+    config: deps.config,
+    logger: deps.logger,
+  });
 
   // P1-4: ensure any ZodError thrown from a handler returns structured 400 validation_error.
   app.use('/api/*', async (c, next) => {
@@ -840,6 +855,36 @@ export function apiRoutes(deps: ApiDeps): Hono<AppEnv> {
     const input = parseOrThrow(createArtifactSchema.safeParse(await c.req.json().catch(() => ({}))));
     const result = await deps.artifacts.create(actor, input, idempotencyKeyFrom(c));
     return c.json({ ...result, url: absoluteUrl(deps.config, result.slug), resource_uri: `curio://${result.slug}` }, 201);
+  });
+
+  /**
+   * Portable import (Phase 4): one raw `application/zip` body becomes a private v1 owned by
+   * the caller. The service validates every header, digest, source byte, and asset before a
+   * single transaction commits; nothing is restored from archive-only history or comments.
+   */
+  app.post('/api/v1/artifacts/import', async (c) => {
+    const actor = requireActor(c);
+    const contentType = (c.req.header('content-type') ?? '').split(';')[0]?.trim().toLowerCase();
+    if (contentType !== 'application/zip') {
+      throw new ServiceError(
+        415,
+        'unsupported_media_type',
+        'POST a raw portable archive with Content-Type: application/zip.',
+        { expected: 'application/zip', ...(contentType ? { observed: contentType } : {}) },
+      );
+    }
+    const declared = Number(c.req.header('content-length') ?? '');
+    if (Number.isFinite(declared) && declared > MAX_PORTABLE_ARCHIVE_BYTES) {
+      throw new ServiceError(
+        413,
+        'payload_too_large',
+        `Portable archive is ${declared} bytes, exceeding the ${MAX_PORTABLE_ARCHIVE_BYTES}-byte limit (MAX_PORTABLE_ARCHIVE_BYTES).`,
+        { limit: MAX_PORTABLE_ARCHIVE_BYTES, observed: declared },
+      );
+    }
+    const bytes = new Uint8Array(await c.req.arrayBuffer());
+    const result = await portable.importArtifact(actor, bytes);
+    return c.json(result, 201);
   });
 
   app.get('/api/v1/artifacts', async (c) => {
@@ -1455,6 +1500,25 @@ export function apiRoutes(deps: ApiDeps): Hono<AppEnv> {
       'X-Content-Type-Options': 'nosniff',
       'Cache-Control': 'no-store',
       'Content-Length': String(result.body.byteLength),
+    });
+  });
+
+  /**
+   * Portable export (Phase 4): `application/zip` attachment with the exact current source,
+   * clean assets, and archive-only records behind separate authorization opt-ins.
+   */
+  app.post('/api/v1/artifacts/:slug/portable', async (c) => {
+    const actor = c.get('actor');
+    const options = parseOrThrow(
+      portableArchiveOptionsSchema.safeParse(await c.req.json().catch(() => ({}))),
+    );
+    const result = await portable.exportArtifact(actor, c.req.param('slug'), options);
+    return c.body(new Uint8Array(result.bytes), 200, {
+      'Content-Type': 'application/zip',
+      'Content-Disposition': `attachment; filename="${result.filename.replace(/[^\w.-]+/g, '_')}"`,
+      'X-Content-Type-Options': 'nosniff',
+      'Cache-Control': 'no-store',
+      'Content-Length': String(result.bytes.byteLength),
     });
   });
 

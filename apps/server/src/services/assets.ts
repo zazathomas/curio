@@ -22,7 +22,7 @@ import { ServiceError, accessDenied, capabilityBlocked, invalidRequest } from '.
 import type { PolicyService } from './policy.js';
 import { sanitizeSvg } from './sanitize.js';
 import { assertCan, resolveAccess } from './sharing.js';
-import { LocalFsAssetStore, type AssetStore } from './assetStore.js';
+import { LocalFsAssetStore, sha256Hex, type AssetStore } from './assetStore.js';
 
 export const ASSET_MIME_TYPES = [
   'image/png',
@@ -382,5 +382,143 @@ export class AssetService {
   /** Operator storage metrics (WEB-7). */
   async usageSummary(): Promise<Awaited<ReturnType<Repo['assetUsageSummary']>>> {
     return this.deps.repo.assetUsageSummary();
+  }
+
+  /* ------------------------ portable archives (Phase 4) ------------------------ */
+
+  /**
+   * Every asset of an artifact for a portable export, with verified bytes. A non-clean row
+   * is refused rather than skipped: a copy with silently missing images is worse than a
+   * clear error. The caller has already authorized the artifact for download/export.
+   */
+  async readExportableAssets(
+    artifactId: string,
+  ): Promise<{ asset: ArtifactAsset; bytes: Uint8Array }[]> {
+    const assets = await this.deps.repo.listAssets(artifactId);
+    const blocking = assets.filter((asset) => asset.scanState !== 'clean');
+    if (blocking.length > 0) {
+      throw new ServiceError(
+        409,
+        'asset_not_clean',
+        `${blocking.length} of ${assets.length} asset(s) are not clean yet; wait for scanning before creating a portable archive.`,
+        { blocking: blocking.length, total: assets.length },
+      );
+    }
+    const rows: { asset: ArtifactAsset; bytes: Uint8Array }[] = [];
+    for (const asset of assets) {
+      let bytes: Uint8Array;
+      try {
+        bytes = await this.store.get(asset.sha256);
+      } catch {
+        throw new ServiceError(
+          502,
+          'asset_store_failed',
+          `Asset ${asset.id} could not be read from the asset store; the portable archive was not created.`,
+          { asset_id: asset.id },
+        );
+      }
+      if (sha256Hex(bytes) !== asset.sha256) {
+        throw new ServiceError(
+          502,
+          'asset_integrity_failed',
+          `Asset ${asset.id} bytes do not match their recorded SHA-256; the portable archive was not created.`,
+          { asset_id: asset.id },
+        );
+      }
+      rows.push({ asset, bytes });
+    }
+    return rows;
+  }
+
+  /**
+   * Re-validate one archive asset under destination policy: per-file size, magic-byte MIME,
+   * re-encode, and scan. Nothing is stored here, so one bad asset aborts a whole import
+   * before a blob or row exists.
+   */
+  async prepareImportedAsset(input: {
+    filename: string;
+    mime: string;
+    bytes: Uint8Array;
+  }): Promise<{ filename: string; mime: AssetMime; bytes: Uint8Array; sha256: string }> {
+    const policy = await this.deps.policy.get();
+    if (input.bytes.byteLength === 0) {
+      throw invalidRequest(`Imported asset "${input.filename}" is empty.`);
+    }
+    if (input.bytes.byteLength > policy.MAX_ASSET_BYTES) {
+      throw new ServiceError(
+        413,
+        'payload_too_large',
+        `Imported asset "${input.filename}" is ${input.bytes.byteLength} bytes, exceeding the configured limit of ${policy.MAX_ASSET_BYTES} bytes (MAX_ASSET_BYTES).`,
+        { limit: policy.MAX_ASSET_BYTES, observed: input.bytes.byteLength },
+      );
+    }
+    const mime = sniffMime(input.bytes);
+    if (!mime) {
+      throw new ServiceError(
+        415,
+        'unsupported_media_type',
+        `Imported asset "${input.filename}" is not one of the allowed image types (${ASSET_MIME_TYPES.join(', ')}).`,
+        { allowed: [...ASSET_MIME_TYPES] },
+      );
+    }
+    if (input.mime !== mime) {
+      throw new ServiceError(
+        415,
+        'asset_mime_mismatch',
+        `Imported asset "${input.filename}" declares ${input.mime} but its magic bytes are ${mime}.`,
+        { declared: input.mime, detected: mime },
+      );
+    }
+    let reencoded: Uint8Array;
+    try {
+      reencoded = await reencodeImage(mime, input.bytes);
+    } catch (error) {
+      if (error instanceof ServiceError) throw error;
+      throw new ServiceError(
+        415,
+        'unsupported_media_type',
+        `Imported asset "${input.filename}" could not be decoded as ${mime}; it may be corrupt or disguised.`,
+      );
+    }
+    const filename = cleanFilename(input.filename, mime);
+    let scan: { ok: true } | { ok: false; reason: string };
+    try {
+      scan = await this.scanner({ mime, bytes: reencoded, filename });
+    } catch (error) {
+      this.deps.logger.warn('asset_scan_failed', { reason: (error as Error).message, surface: 'portable_import' });
+      throw new ServiceError(
+        422,
+        'asset_scan_failed',
+        `Imported asset "${filename}" could not be scanned; nothing was imported.`,
+      );
+    }
+    if (!scan.ok) {
+      throw new ServiceError(
+        422,
+        'asset_scan_failed',
+        `Imported asset "${filename}" failed scanning (${scan.reason}); nothing was imported.`,
+        { reason: scan.reason },
+      );
+    }
+    return {
+      filename,
+      mime,
+      bytes: reencoded,
+      sha256: createHash('sha256').update(reencoded).digest('hex'),
+    };
+  }
+
+  /** Store one imported blob idempotently; returns true only when this call created it. */
+  async storeImportedBlob(sha256: string, bytes: Uint8Array, mime: string): Promise<boolean> {
+    if (await this.store.exists(sha256)) return false;
+    await this.store.put(sha256, bytes, mime);
+    return true;
+  }
+
+  /** Roll back a blob this import created, but never one another artifact still references. */
+  async discardImportedBlob(sha256: string): Promise<void> {
+    if ((await this.deps.repo.countAssetsBySha(sha256)) === 0) {
+      await this.store.delete(sha256);
+    }
   }
 }
