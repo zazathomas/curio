@@ -14,6 +14,7 @@ import { SQLiteSyncDialect } from 'drizzle-orm/sqlite-core';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { Actor } from '../src/context.js';
 import { createDatabase, runMigrations, type Db } from '../src/db/index.js';
+import { MAX_VERSION_REF_LOOKUP } from '../src/db/repo.js';
 import type { Comment, User } from '../src/db/types.js';
 import { silentLogger } from '../src/logger.js';
 import { exportAuditJsonl, hashRow, recordAudit } from '../src/services/audit.js';
@@ -553,6 +554,8 @@ describe('cursor-paginated comments', () => {
 
 /** The columns of `artifact_versions` that carry a version's payload. */
 const VERSION_PAYLOAD_COLUMNS = ['content', 'files_json', 'compiled_js'] as const;
+/** The bulk-export projection: source payload only, never compiled JS or hashes. */
+const EXPORT_VERSION_COLUMNS = ['artifact_id', 'version', 'title', 'type', 'language', 'content', 'files_json'];
 /** The projection shared by `findVersionMetadata` and `listVersionMetadata`. */
 const VERSION_METADATA_COLUMNS = [
   'id',
@@ -1086,5 +1089,101 @@ describe('metadata-only version reads', () => {
     expect(agentFull.run.payloadBytes).toBe(skipped[large.slug]);
     expect(agentFull.result.text).toContain('sentinel');
     expect(Buffer.byteLength(agentMetadata.result.text)).toBeLessThan(Buffer.byteLength(agentFull.result.text) / 10);
+  });
+});
+
+/* ---------- exact bulk version reads (parameterized pair lookup, item 4.1) ---------- */
+
+describe('exact bulk version reads', () => {
+  it('resolves exact (artifact, version) pairs in request order through the narrow export projection', async () => {
+    harness = await createHarness();
+    const h = harness;
+    const owner = await signIn(h, 'bulk-refs-owner@example.com');
+    const first = await createArtifact(h, owner, { title: 'First', content: '# First v1\n' });
+    const second = await createArtifact(h, owner, { title: 'Second', content: '# Second v1\n' });
+    await publish(h, owner, second.slug, 1, '# Second v2\n');
+
+    const refs = [
+      { artifactId: second.id, version: 2 },
+      { artifactId: first.id, version: 1 },
+      // The same artifact at an older version is a distinct exact pair.
+      { artifactId: second.id, version: 1 },
+      // A repeated pair resolves to one row.
+      { artifactId: second.id, version: 2 },
+      // An artifact with no such version never resolves through another artifact's row.
+      { artifactId: first.id, version: 2 },
+      { artifactId: crypto.randomUUID(), version: 1 },
+    ];
+    const log = statementLog(h.db);
+    const { result, run } = await traced(log, () => h.repo.findVersionsByRefs(refs));
+
+    // Request order, duplicates collapsed, missing pairs absent: no cross product, no fan-out.
+    expect(result.map((row) => `${row.title}@v${row.version}`)).toEqual(['Second@v2', 'First@v1', 'Second@v1']);
+    expect(run.versionReads).toHaveLength(1);
+    expect(run.versionReads[0]).toEqual(EXPORT_VERSION_COLUMNS);
+    expect(payloadColumnsSelected(run.versionReads[0]!)).toEqual(['content', 'files_json']);
+    expect(run.payloadBytes).toBe(
+      Buffer.byteLength('# Second v2\n') + Buffer.byteLength('# First v1\n') + Buffer.byteLength('# Second v1\n'),
+    );
+
+    // An empty request costs no statement at all.
+    const empty = await traced(log, () => h.repo.findVersionsByRefs([]));
+    expect(empty.result).toEqual([]);
+    expect(empty.run.statements).toBe(0);
+
+    // The same exact pairs through the size-metadata projection: three columns, no payload.
+    const sizes = await traced(log, () => h.repo.findVersionSizes(refs));
+    expect(sizes.result.map((row) => `${row.artifactId}:${row.version}:${row.byteSize}`)).toEqual([
+      `${second.id}:2:${Buffer.byteLength('# Second v2\n')}`,
+      `${first.id}:1:${Buffer.byteLength('# First v1\n')}`,
+      `${second.id}:1:${Buffer.byteLength('# Second v1\n')}`,
+    ]);
+    expect(sizes.run.versionReads).toEqual([['artifact_id', 'version', 'byte_size']]);
+    expect(sizes.run.payloadBytes).toBe(0);
+    expect(sizes.run.statements).toBe(1);
+    const emptySizes = await traced(log, () => h.repo.findVersionSizes([]));
+    expect(emptySizes.result).toEqual([]);
+    expect(emptySizes.run.statements).toBe(0);
+
+    // One statement resolves at most MAX_VERSION_REF_LOOKUP pairs; callers chunk, never widen.
+    const oversized = Array.from({ length: MAX_VERSION_REF_LOOKUP + 1 }, (_, index) => ({
+      artifactId: crypto.randomUUID(),
+      version: index + 1,
+    }));
+    const capError = new RegExp(`at most ${MAX_VERSION_REF_LOOKUP} pairs per call, received ${MAX_VERSION_REF_LOOKUP + 1}`);
+    await expect(h.repo.findVersionsByRefs(oversized)).rejects.toThrow(capError);
+    await expect(h.repo.findVersionSizes(oversized)).rejects.toThrow(capError);
+  });
+
+  it('never selects compiled_js or hashes for a bulk export payload', async () => {
+    harness = await createHarness();
+    const h = harness;
+    const owner = await signIn(h, 'bulk-refs-bundle@example.com');
+    const bundle = await createBundle(h, owner, {
+      'App.tsx': 'export default function App() { return <main>bundle</main>; }',
+    });
+    const full = await h.repo.findVersion(bundle.id, 1);
+    expect(full?.compiledJs).toBeTruthy();
+
+    const log = statementLog(h.db);
+    const { result, run } = await traced(log, () =>
+      h.repo.findVersionsByRefs([{ artifactId: bundle.id, version: 1 }]),
+    );
+    expect(run.versionReads).toEqual([EXPORT_VERSION_COLUMNS]);
+    expect(payloadColumnsSelected(run.versionReads[0]!)).toEqual(['content', 'files_json']);
+    expect(payloadColumnsSelected(run.versionReads[0]!)).not.toContain('compiled_js');
+    // The source bundle is identical to the full row's; only compiled JS was left behind.
+    expect(result[0]?.files).toEqual(full?.files);
+    expect(result[0]?.content).toBe(full?.content);
+    expect(run.payloadBytes).toBeLessThan(await storedPayloadBytes(h.db, bundle.id));
+    expect((await storedPayloadBytes(h.db, bundle.id)) - run.payloadBytes).toBe(
+      Buffer.byteLength(full!.compiledJs!, 'utf8'),
+    );
+    // The size metadata is exactly the payload accounting the byte cap uses: content plus
+    // every bundle file, and never the compiled JS or the JSON envelope.
+    const [size] = await h.repo.findVersionSizes([{ artifactId: bundle.id, version: 1 }]);
+    expect(size?.byteSize).toBe(
+      Object.values(full!.files ?? {}).reduce((total, value) => total + Buffer.byteLength(value, 'utf8'), 0),
+    );
   });
 });

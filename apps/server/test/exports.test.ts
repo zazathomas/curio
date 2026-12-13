@@ -12,7 +12,7 @@ import JSZip from 'jszip';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { VENDOR_IMPORT_MAP } from '@curio/shared';
 import type { Logger } from '../src/logger.js';
-import { MAX_BULK_ARTIFACTS, MAX_BULK_RAW_BYTES, MAX_EXPORT_ASSET_BYTES } from '../src/services/export.js';
+import { BULK_VERSION_CHUNK, MAX_BULK_ARTIFACTS, MAX_BULK_PAYLOAD_READ_BYTES, MAX_BULK_RAW_BYTES, MAX_EXPORT_ASSET_BYTES } from '../src/services/export.js';
 import { buildCurioBootstrap } from '../src/services/render.js';
 import { STANDALONE_APP_SPECIFIER, STANDALONE_HTML_CSP } from '../src/services/standaloneHtml.js';
 import { createHarness, jsonRequest, type Harness } from './helpers.js';
@@ -756,6 +756,8 @@ describe('export API (EX-2, EX-3)', () => {
     for (let i = 0; i < 8; i += 1) {
       await create(harness, owner, chunk);
     }
+    // The byte cap trips from size metadata alone: no payload row is ever materialized.
+    const payloadReads = vi.spyOn(harness.repo, 'findVersionsByRefs');
     const response = await webRequest(harness, owner, '/api/v1/exports/bulk', {
       method: 'POST',
       body: { scope: 'mine' },
@@ -765,6 +767,61 @@ describe('export API (EX-2, EX-3)', () => {
       error: 'payload_too_large',
       limit: MAX_BULK_RAW_BYTES,
     });
+    expect(payloadReads).not.toHaveBeenCalled();
+  }, 30_000);
+
+  it('accumulates bulk raw bytes across version-lookup chunks and trips on the same item as a serial walk', async () => {
+    harness = await createHarness({ env: exportEnv({ MAX_CONTENT_BYTES: String(2 * 1024 * 1024) }) });
+    const owner = await signIn(harness, 'export-bulk-cap-chunks@example.com');
+    const itemBytes = 1_200_000;
+    const content = 'B'.repeat(itemBytes);
+    for (let index = 0; index < 60; index += 1) await create(harness, owner, content);
+
+    const payloadReads = vi.spyOn(harness.repo, 'findVersionsByRefs');
+    const response = await webRequest(harness, owner, '/api/v1/exports/bulk', {
+      method: 'POST',
+      body: { scope: 'mine' },
+    });
+    expect(response.status).toBe(413);
+    // The 56th artifact tips the cap in the second lookup chunk, so the running total spans
+    // chunks instead of resetting per statement.
+    const firstOverLimit = Math.floor(MAX_BULK_RAW_BYTES / itemBytes) + 1;
+    expect(firstOverLimit).toBeGreaterThan(BULK_VERSION_CHUNK);
+    expect(response.body).toMatchObject({
+      error: 'payload_too_large',
+      limit: MAX_BULK_RAW_BYTES,
+      observed: firstOverLimit * itemBytes,
+    });
+    expect(payloadReads).not.toHaveBeenCalled();
+    expect(await bulkAudits(harness)).toHaveLength(0);
+  }, 30_000);
+
+  it('fetches skewed payloads in byte-bounded groups instead of one chunk of large rows', async () => {
+    const worker = await recordingWorker();
+    harness = await createHarness({
+      env: { EXPORT_WORKER_ENTRY: worker.entry, MAX_CONTENT_BYTES: String(10 * 1024 * 1024) },
+    });
+    const owner = await signIn(harness, 'export-bulk-skew@example.com');
+    const itemBytes = 9 * 1024 * 1024;
+    expect(itemBytes).toBeGreaterThan(MAX_BULK_PAYLOAD_READ_BYTES);
+    const content = 'S'.repeat(itemBytes);
+    for (let index = 0; index < 3; index += 1) await create(harness, owner, content);
+
+    const payloadReads: number[] = [];
+    const findVersions = harness.repo.findVersionsByRefs.bind(harness.repo);
+    vi.spyOn(harness.repo, 'findVersionsByRefs').mockImplementation(async (refs) => {
+      payloadReads.push(refs.length);
+      return findVersions(refs);
+    });
+    const sizeReads = vi.spyOn(harness.repo, 'findVersionSizes');
+
+    const response = await bulkExport(harness, owner, 'mine');
+    expect(response.status, JSON.stringify(response.json)).toBe(200);
+    // One metadata statement sizes the whole chunk; each 9 MiB row then exceeds the 8 MiB
+    // read budget, so payloads arrive one at a time (~9 MiB peak, not 27 MiB at once).
+    expect(sizeReads).toHaveBeenCalledTimes(1);
+    expect(payloadReads).toEqual([1, 1, 1]);
+    expect((await recordedJob(worker.jobDump)).artifacts).toHaveLength(3);
   }, 30_000);
 
   it('kills the entire detached process group on process-mode timeout', async () => {
@@ -1589,6 +1646,8 @@ describe('bulk export pagination and limits (EX-2)', () => {
       reader.email,
       'contributor',
     );
+    // The refusal is decided from sizes and counts alone: no payload is ever fetched for it.
+    const payloadReads = vi.spyOn(harness.repo, 'findVersionsByRefs');
     const refused = await bulkExport(harness, reader, 'shared');
     expect(refused.status).toBe(413);
     expect(refused.json).toMatchObject({
@@ -1596,6 +1655,7 @@ describe('bulk export pagination and limits (EX-2)', () => {
       limit: MAX_BULK_ARTIFACTS,
       observed: MAX_BULK_ARTIFACTS + 1,
     });
+    expect(payloadReads).not.toHaveBeenCalled();
 
     // Non-disclosure: the refusal names neither the downloadable nor the withheld artifacts.
     const serialized = JSON.stringify(refused.json);
@@ -1645,6 +1705,38 @@ describe('bulk export pagination and limits (EX-2)', () => {
     expect((await bulkAudits(h)).map((row) => row.details?.artifacts)).toEqual([101]);
   });
 
+  it('resolves pinned versions in bounded chunks and keeps every ZIP entry and its content', async () => {
+    harness = await createHarness({ env: exportEnv() });
+    const h = harness;
+    const owner = await signIn(h, 'export-bulk-chunks@example.com');
+    const slugs = Array.from({ length: 120 }, (_, index) => `bulk-chunk-${String(index + 1).padStart(3, '0')}`);
+    for (const slug of slugs) await seedMarkdown(h, owner.userId, slug);
+
+    const chunks: string[][] = [];
+    const findVersions = h.repo.findVersionsByRefs.bind(h.repo);
+    vi.spyOn(h.repo, 'findVersionsByRefs').mockImplementation(async (refs) => {
+      chunks.push(refs.map((ref) => ref.artifactId));
+      return findVersions(refs);
+    });
+
+    const response = await bulkExport(h, owner, 'mine');
+    expect(response.status, JSON.stringify(response.json)).toBe(200);
+    // 120 candidates: whole chunks plus a remainder, never one statement per artifact.
+    const expectedChunkSizes = Array.from(
+      { length: Math.ceil(slugs.length / BULK_VERSION_CHUNK) },
+      (_, index) => Math.min(BULK_VERSION_CHUNK, slugs.length - index * BULK_VERSION_CHUNK),
+    );
+    expect(chunks.map((chunk) => chunk.length)).toEqual(expectedChunkSizes);
+    expect(chunks.length).toBeLessThan(slugs.length);
+    expect(new Set(chunks.flat()).size).toBe(slugs.length);
+
+    // Chunking does not change what the archive holds: every artifact once, in listing order.
+    const entries = await zipFileEntries(response.bytes);
+    expect(entries).toEqual(slugs.map((slug) => `curio-export/${slug}/v1/content.md`).sort());
+    expect(entries).toHaveLength(slugs.length);
+    expect((await bulkAudits(h))[0]?.details).toMatchObject({ artifacts: slugs.length });
+  });
+
   it('withholds the entire archive if a shared download grant is lost during conversion', async () => {
     harness = await createHarness({ env: exportEnv() });
     const h = harness;
@@ -1652,9 +1744,9 @@ describe('bulk export pagination and limits (EX-2)', () => {
     const reader = await signIn(h, 'changing-reader@example.com');
     const id = await seedMarkdown(h, owner.userId, 'revoked-mid-export');
     await grant(h, id, reader.email, 'editor');
-    const find = h.repo.findVersion.bind(h.repo);
-    vi.spyOn(h.repo, 'findVersion').mockImplementationOnce(async (artifactId, version) => {
-      const result = await find(artifactId, version);
+    const find = h.repo.findVersionsByRefs.bind(h.repo);
+    vi.spyOn(h.repo, 'findVersionsByRefs').mockImplementationOnce(async (refs) => {
+      const result = await find(refs);
       expect(await h.repo.revokeGrant(id, reader.email, Date.now())).toBe(true);
       return result;
     });
@@ -1723,7 +1815,7 @@ describe('bulk export pagination and limits (EX-2)', () => {
     // The row still lists this artifact, but its current version was deleted before the export.
     expect(await harness.repo.deleteVersion(alreadyGone, 1)).toBe(true);
 
-    const findVersion = harness.repo.findVersion.bind(harness.repo);
+    const findVersions = harness.repo.findVersionsByRefs.bind(harness.repo);
     const once = <T,>(action: () => Promise<T>): (() => Promise<void>) => {
       let done = false;
       return async () => {
@@ -1753,10 +1845,10 @@ describe('bulk export pagination and limits (EX-2)', () => {
       });
       await h.db.run(sql`UPDATE artifacts SET current_version = ${2} WHERE id = ${republished}`);
     });
-    vi.spyOn(harness.repo, 'findVersion').mockImplementation(async (artifactId, version) => {
-      if (artifactId === prunedMidExport) await prune();
-      if (artifactId === republished && version === 1) await republish();
-      return findVersion(artifactId, version);
+    vi.spyOn(harness.repo, 'findVersionsByRefs').mockImplementation(async (refs) => {
+      if (refs.some((ref) => ref.artifactId === prunedMidExport)) await prune();
+      if (refs.some((ref) => ref.artifactId === republished && ref.version === 1)) await republish();
+      return findVersions(refs);
     });
 
     const response = await bulkExport(harness, owner, 'mine');
