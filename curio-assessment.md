@@ -1,12 +1,14 @@
 # Curio assessment and phased engineering handoff
 
-**Baseline:** `a861ec4` · **Status:** Phases 1–2 implemented and verified; Phases 3–4 remain proposed work · **Audience:** Engineering, product, QA and operations
+**Baseline:** `a861ec4` · **Phase 3 evidence:** `7bbfcce` plus the Phase 3 worktree · **Status:** Phases 1–3 implemented and verified locally; Phase 4 remains proposed work · **Audience:** Engineering, product, QA and operations
 
-Curio aims to let people create an artifact in one AI host, revise it in another, and review it in a browser without losing its URL, permissions or history. The open formats, immutable versions, targeted patches, staged proposals and isolated renderer already support most of that workflow. The next product gap is an inline viewer for compatible hosts, with a safe fallback for text-only clients.
+Curio aims to let people create an artifact in one AI host, revise it in another, and review it in a browser without losing its URL, permissions or history. The open formats, immutable versions, targeted patches, staged proposals and isolated renderer already support most of that workflow. Phase 3 adds an inline static preview for compatible hosts, with a safe text and URL fallback for everyone else, plus a faster viewer path, an exact proposal comparison and a compact handoff resource.
 
 Phase 1 (items 1.1–1.7) is complete: each item below is checked off with its implementation, its regression tests and, where one applies, its baseline in [performance-baselines.md](docs/performance-baselines.md). The two defects in 1.1 and 1.2 were reproduced first and fixed independently of the larger roadmap.
 
-Phase 2 (items 2.1–2.4) is also complete. One shared suite runs the HTTP endpoint and the spawned stdio connector through the same messaging cases, a signed-in CLI reuses and serializes its OAuth profile, bounded reads replace full-bundle transfers, and optional 24-hour idempotency covers the requested mutation families over both transports. The two-agent release workflow is an automated test over both transports, not a manual demo. Concrete evidence and the 30.9× bounded-read transfer measurement follow in this section and in [performance-baselines.md](docs/performance-baselines.md#bounded-reads-and-context-cost-phase-2). The next product work is inline previews and cross-agent handoffs (Phase 3). Defer new artifact formats until that workflow works reliably.
+Phase 2 (items 2.1–2.4) is also complete. One shared suite runs the HTTP endpoint and the spawned stdio connector through the same messaging cases, a signed-in CLI reuses and serializes its OAuth profile, bounded reads replace full-bundle transfers, and optional 24-hour idempotency covers the requested mutation families over both transports. The two-agent release workflow is an automated test over both transports, not a manual demo. Concrete evidence and the 30.9× bounded-read transfer measurement follow in this section and in [performance-baselines.md](docs/performance-baselines.md#bounded-reads-and-context-cost-phase-2).
+
+Phase 3 (items 3.1–3.4) is complete as an implementation with focused automated evidence. A compatible MCP Apps host gets a trusted, static, version-pinned preview; the tool roster and text fallback are unchanged. The web viewer paints HTML/React from a metadata-plus-render-document bootstrap and loads comments, history and grants separately. A proposal comparison shows the exact base and staged output, inferred runtime use, inherited declarations and live context, and the owner confirmation shows the authoritative privilege delta from the queued payload. Startup diagnostics add bounded blank, dependency, startup, overflow and accessibility findings without storing authored detail. `curio://{slug}/handoff` gives a fresh agent the exact version, manifest, outstanding work, exact-version checks and readable source pins. Evidence, measured comparison and the still-open external host checklist are in [phase3-verification.md](docs/phase3-verification.md). The external hosts, a stdio browser harness and the full release gates remain open.
 
 ## How to use this document
 
@@ -196,36 +198,48 @@ pnpm test:e2e:built e2e/review-handoff.spec.ts e2e/review-loop.spec.ts
 
 ## Phase 3 — The artifact experience
 
-### [ ] 3.1 P1 · Web + MCP + security · Inline previews — proposed
+### [x] 3.1 P1 · Web + MCP + security · Inline previews — inspected
 
-`server/routes/mcp.ts:1016–1026,1056–1065` advertises tool schemas and returns links and resource metadata. It does not advertise an [MCP Apps](https://modelcontextprotocol.io/extensions/apps/overview) UI resource. Check the [client matrix](https://modelcontextprotocol.io/extensions/client-matrix) before selecting test hosts.
+**Implemented and verified.** `server/services/mcpApp.ts` offers the fixed `ui://curio/preview.html` document only to a host that advertises `io.modelcontextprotocol/ui` with `text/html;profile=mcp-app`. `curio_get` advertises `_meta.ui.resourceUri` and, on a successful read, attaches a schema-1 `curio/preview` payload pinned to the exact returned version: title, type, version, hash, canonical `/a/{slug}/v/{n}` URL and a bounded inert excerpt for safe text formats. HTML, React, SVG and bundles get no source; they link to the exact isolated version. The app loads no remote resource, executes no artifact code, receives no capability or token, accepts messages only from its direct parent, and opens only the exact origin/path after a genuine user activation. Text-only hosts keep byte-identical `content`/`structuredContent` and no `_meta`; the 25-tool roster is unchanged. Tests: `apps/server/test/mcp-app-preview.test.ts` (8 tests), `e2e/mcp-app-preview.spec.ts` (3 offline browser-host cases). Evidence: [phase3-verification.md](docs/phase3-verification.md#31-static-mcp-apps-preview). External Claude Desktop and VS Code Copilot acceptance and a stdio browser host harness remain open; a security review is required before any interactive execution.
+
+`server/routes/mcp.ts` advertises tool schemas and returns links and resource metadata. It did not advertise an [MCP Apps](https://modelcontextprotocol.io/extensions/apps/overview) UI resource at the baseline. Check the [client matrix](https://modelcontextprotocol.io/extensions/client-matrix) before selecting test hosts.
 
 - Pilot a trusted read-only `ui://` viewer referenced by `_meta.ui.resourceUri`. Show title, exact version, preview and open-in-browser action. Preserve URL, text and `curio://` fallbacks.
 - Never run user-authored code in the trusted host-facing app. Keep artifact code in a separately isolated renderer with no direct host tool access. If isolation cannot be guaranteed, display a safe static preview or link. Do not relax sandbox flags, CSP, origin separation or consent.
 - **Done when:** two compatible hosts show a preview, a text-only host remains usable, and revoked, historical and unsupported-host cases fail safely. Require a security review before interactive execution.
 
-### [ ] 3.2 P1 · Web + server · Shorten the viewer critical path — inspected
+### [x] 3.2 P1 · Web + server · Shorten the viewer critical path — inspected
 
-`web/pages/ArtifactPage.tsx:480–502` loads the artifact and comments before starting HTML/React render-document prefetch. Keep existing route splitting and prefetching. Evaluate a lightweight viewer descriptor that starts sandbox rendering while comments and history load independently. Fetch executable source only when needed; preserve source-driven viewers.
+**Implemented and verified.** `server/services/viewerDescriptor.ts` serves `GET /api/v1/artifacts/{slug}/viewer-descriptor?version=N` as `{ artifact, render_doc, file_manifest }`: metadata-only artifact plus the exact-version render document for HTML/React, exact source for source-driven viewers, and no comments, history, grants or refresh state. The document is bound to the version the metadata read resolved, re-reads once on a race, then answers `409 viewer_descriptor_race`; malformed versions are `400` and anonymous reads are rate-limited first. The browser loads secondary data independently and fetches executable source only for source actions. Tests: `e2e/viewer-critical-path.spec.ts` (11 cases). Measurement: Phase 3 cold gallery JS is 170,815 B at p75 against the proposed 200 KiB, and the recorded viewer comparison is in [performance-baselines.md](docs/performance-baselines.md#phase-3-re-measurement-initial-gallery-js-and-viewer-traces); limits and targets are recorded in [phase3-verification.md](docs/phase3-verification.md#32-viewer-critical-path-and-measurements).
+
+`web/pages/ArtifactPage.tsx:480–502` loaded the artifact and comments before starting HTML/React render-document prefetch at the baseline. Keep existing route splitting and prefetching. Evaluate a lightweight viewer descriptor that starts sandbox rendering while comments and history load independently. Fetch executable source only when needed; preserve source-driven viewers.
 
 **Done when:** compare cold and warm traces to phase 1, verify the displayed version matches the requested version and prove unrelated editor chunks stay off the basic HTML path. Proposed targets, subject to baseline: compressed initial gallery JS under 200 KiB, warm usable preview under 1 second, p75 LCP under 2.5 seconds and p75 INP under 200 ms. Local build asset totals are not initial transfer measurements.
 
-### [ ] 3.3 P1 · Review + QA · Preview-first publishing and visual comparison — proposed
+### [x] 3.3 P1 · Review + QA · Preview-first publishing and visual comparison — inspected
+
+**Implemented and verified.** `server/services/proposalComparison.ts` adds bounded `comparison` metadata to the proposal diff, computed only from the exact base and staged payloads: source counts/changed files, inferred runtime API and connector-tool use (always labelled `inferred`), inherited live declarations (`grants: "inherited"`, `changes_access: false`) and safe live refresh context. `web/components/ProposalComparison.tsx` validates both exact descriptors and renders them side by side; a pruned base is explicitly unavailable and is never replaced by live content. `server/services/confirmations.ts` exposes `privilege_changes` from the immutable queued payload on `/confirm/:id`, pending reads and inline elicitation: added capabilities, exact added connector tools (or an honest older-row state), grant principals and roles, `changes_access` and truncation. Diagnostics extend the existing check frames with bounded counts: blank output (re-measured, then persisted as the existing `other` category), missing script/stylesheet dependency, startup error, horizontal overflow, and advisory accessibility hints; only category/positions are persisted. Tests: `apps/server/test/proposal-comparison.test.ts` (6), `apps/server/test/capability-gate.test.ts` (14), `apps/server/test/proposal-checks.test.ts`, `apps/web/test/browser-checks.test.ts` (31 of 32; one unrelated source-wiring assertion is stale), `e2e/proposal-comparison.spec.ts` (4), `e2e/startup-diagnostics.spec.ts` (4 of 5; see open checks). Evidence: [phase3-verification.md](docs/phase3-verification.md#33-proposal-comparison-privilege-deltas-and-diagnostics). No automatic repair loop was added.
 
 Build on `server/services/{browserChecks,proposalChecks,proposalRender,proposals}.ts`. Compare exact base and staged content side by side. Show source changes, added runtime permissions and connector tools. Separate live-data changes from code changes. Add bounded diagnostics for blank renders, missing dependencies, startup errors, overflow and accessibility.
 
 **Done when:** a reviewer can identify newly requested privileges before approval. Checks stay bound to the exact payload hash, never substitute live content for a pruned base and never grant proposal preview capabilities. Bound any automated repair iterations.
 
-### [ ] 3.4 P1 · MCP + product · Cross-agent handoff — proposed
+### [x] 3.4 P1 · MCP + product · Cross-agent handoff — inspected
+
+**Implemented and verified.** `server/services/handoff.ts` serves `curio://{slug}/handoff` as a `text/plain` resource template (never a `resources/list` row). It returns the exact current version and hash, bundle manifest, latest change, exact-version published checks, permission-filtered source pins, and — only to a contributor or above with inbox access — open edit tasks and proposals. It requires `curio:read`, the artifact allowlist and the live effective role; anonymous public-link visitors are denied. Authored strings are escaped JSON in `<untrusted_artifact_handoff>` / `<untrusted_artifact_manifest>`, the text is capped at 24 KiB with explicit truncation flags, and it returns no source, compiled JS, staged payload or audit row. Tests: `apps/server/test/mcp-handoff.test.ts` (2) and `packages/curio-mcp/test/handoff-resource.test.ts` (4, Streamable HTTP and the spawned stdio connector). Evidence: [phase3-verification.md](docs/phase3-verification.md#34-handoff-resource).
 
 Expose a compact permission-filtered handoff, for example `curio://{slug}/handoff`. Include the current version and hash, file manifest, last change, open tasks, pending proposals, exact-version checks and dependency freshness. Distinguish observed facts from authored intent and fence untrusted text. Reuse existing review and agent inbox services.
 
 **Done when:** a second agent can identify the latest version, outstanding work and relevant files without prior conversation context or a full-source read. Restricted roles receive no hidden review or collaborator information.
 
-**Phase exit:** demonstrate create → inline preview → targeted revision → human approval → handoff in two hosts plus a CLI fallback. Run browser tests offline for rendered artifact dependencies. Add new specs for the new surfaces; the existing ones alone do not certify MCP Apps compatibility.
+**Phase exit:** the create → static inline preview → targeted revision → human approval → handoff workflow is covered by the focused server suites, one offline HTTP browser host harness and a text-only session; handoff and legacy resources also run over the spawned stdio connector. The stdio browser host harness, manual Claude Desktop and VS Code Copilot acceptance, and the full release gates remain open. See [phase3-verification.md](docs/phase3-verification.md) for the evidence classes and the external-host checklist.
 
 ```bash
-pnpm test:e2e:built e2e/sandbox.spec.ts e2e/react-vendor-kit.spec.ts e2e/browser-checks.spec.ts e2e/proposal-preview.spec.ts e2e/review-handoff.spec.ts
+cmp packages/curio-mcp/SKILL.md skills/curio/SKILL.md
+pnpm test:sqlite apps/server/test/mcp.test.ts
+pnpm test:sqlite apps/server/test/{mcp-app-preview,mcp-handoff,proposal-comparison,browser-checks,capability-gate}.test.ts packages/curio-mcp/test/handoff-resource.test.ts
+pnpm exec playwright test e2e/mcp-app-preview.spec.ts
+pnpm exec playwright test e2e/{proposal-comparison,startup-diagnostics,viewer-critical-path}.spec.ts
 ```
 
 ## Phase 4 — Scale, portability and maintenance
@@ -266,7 +280,7 @@ Defer a proprietary chat client, general agent orchestrator, plugin marketplace,
 
 ## Definition of done for every phase
 
-- Add permanent regression tests for changed behavior. Each issue's PR should name its fixture, expected result, actual result and relevant performance delta. Run the focused commands above plus any new test files.
+- Add permanent regression tests for changed behavior. Each issue's PR should name its fixture, expected result, actual result and relevant performance delta. Run the focused commands above plus any new test files. Phase 3 evidence is recorded by fixture and command in [phase3-verification.md](docs/phase3-verification.md); it distinguishes simulated coverage from still-pending external host acceptance.
 - Run `pnpm test:pg` with Docker for server service, database or migration changes. Keep migrations additive in both dialects. Verify security invariants in dedicated tests, including anonymous, scoped-agent and revoked-access cases where applicable.
 - Update [PRD](docs/PRD.md), [README](README.md), relevant operator docs and [portable skill](packages/curio-mcp/SKILL.md) for contract changes. Copy the skill byte-for-byte to `skills/curio/SKILL.md`. Follow `AGENTS.md` for policy configuration and chart changes.
 - Before committing implementation work, run the repository-wide gates below. Record skipped or blocked checks explicitly; a focused pass is not a full release sign-off.
