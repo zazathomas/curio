@@ -2,8 +2,9 @@ import { useEffect, useState } from 'react';
 import { CurioSelect } from './CurioSelect';
 import * as Dialog from '@radix-ui/react-dialog';
 import type { InviteDelivery } from '@curio/shared/schemas';
-import { api, ApiError, type GrantSummary } from '../lib/api';
+import { api, ApiError, type ArtifactView, type GrantSummary } from '../lib/api';
 import { expiryBadge, expiryBadgeClass } from '../lib/expiry';
+import './review-share.css';
 
 export interface ShareDialogProps {
   slug: string;
@@ -32,6 +33,35 @@ const DELIVERY_LABELS: Record<InviteDelivery, string> = {
   sso: 'Single sign-on',
   magic_link: 'Email link',
 };
+
+/** One-line explanation of what each grant actually lets the recipient do (AC-2). */
+const ROLE_HINTS: Record<string, string> = {
+  viewer: 'Reads the artifact, its history, diffs and comments.',
+  contributor: 'Comments, downloads, exports and writes shared storage.',
+  editor: 'Publishes edits, reviews proposals and can invite up to editor.',
+  co_owner: 'Full control: public link, locks, grants and deletion.',
+};
+
+/** Human label for the artifact type shown in the share context header. */
+const TYPE_LABELS: Record<string, string> = {
+  'text/html': 'HTML',
+  'application/vnd.curio.react': 'React',
+  'text/markdown': 'Markdown',
+  'image/svg+xml': 'SVG',
+  'application/vnd.curio.mermaid': 'Mermaid',
+  'application/vnd.curio.code': 'Code',
+  'text/csv': 'CSV',
+  'application/json': 'JSON',
+  'text/plain': 'Text',
+  'application/vnd.curio.slides': 'Slides',
+  'application/vnd.excalidraw+json': 'Excalidraw',
+  'application/vnd.curio.board+json': 'Board',
+};
+
+function typeLabel(type: string | null | undefined): string {
+  if (!type) return 'Artifact';
+  return TYPE_LABELS[type] ?? type;
+}
 
 /** Mirror of the server's default: SSO-only domains and SSO-only modes get the notice. */
 function defaultDelivery(email: string, view: DeliveryView): InviteDelivery | null {
@@ -67,6 +97,7 @@ export function ShareDialog({ slug, onClose }: ShareDialogProps) {
   const [templateVisibility, setTemplateVisibility] = useState<'workspace' | 'shared'>('shared');
   const [artifactExpiresAt, setArtifactExpiresAt] = useState<number | null>(null);
   const [capabilities, setCapabilities] = useState<string[]>([]);
+  const [artifact, setArtifact] = useState<ArtifactView | null>(null);
   const [storageMode, setStorageMode] = useState<'shared' | 'personal' | null>(null);
   const [policyPublicLinks, setPolicyPublicLinks] = useState(false);
   // AUTH-7: delivery ceiling + SSO-only domains; `deliveryChoice` is the sharer's override.
@@ -112,8 +143,14 @@ export function ShareDialog({ slug, onClose }: ShareDialogProps) {
     void refresh();
     api
       .getArtifact(slug)
-      .then((artifact) => setStorageMode(artifact.storage_mode))
-      .catch(() => setStorageMode(null));
+      .then((view) => {
+        setArtifact(view);
+        setStorageMode(view.storage_mode);
+      })
+      .catch(() => {
+        setArtifact(null);
+        setStorageMode(null);
+      });
   }, [slug]);
 
   /** Shared grant path; the access window applies to email invites and group grants alike. */
@@ -338,6 +375,8 @@ export function ShareDialog({ slug, onClose }: ShareDialogProps) {
 
   const publicLinkDisabled = !policyPublicLinks;
   const embedDisabled = !publicLink || embedAncestors.length === 0;
+  const activeGrants = grants.filter((grant) => grant.status !== 'revoked');
+  const roleHint = ROLE_HINTS[role] ?? ROLE_HINTS.viewer;
 
   return (
     <Dialog.Root
@@ -347,27 +386,53 @@ export function ShareDialog({ slug, onClose }: ShareDialogProps) {
       }}
     >
       <Dialog.Portal>
-        <Dialog.Overlay className="fixed inset-0 z-40 bg-black/30" />
+        <Dialog.Overlay className="curio-overlay-in fixed inset-0 z-40 bg-black/40" />
         <Dialog.Content
           aria-describedby={undefined}
-          className="curio-overlay-shadow fixed left-1/2 top-1/2 z-50 max-h-[90dvh] w-[min(36rem,calc(100vw-2rem))] -translate-x-1/2 -translate-y-1/2 overflow-y-auto border border-[var(--color-line-strong)] bg-[var(--color-surface)] p-6 outline-none"
+          data-testid="share-dialog"
+          className="curio-overlay-shadow rs-share safe-bottom fixed left-1/2 top-1/2 z-50 w-[min(64rem,calc(100vw-1.5rem))] -translate-x-1/2 -translate-y-1/2 focus:outline-none"
         >
-          <div className="flex items-center">
-            <Dialog.Title className="font-mono text-lg text-[var(--color-ink)]">
-              Share artifact
-            </Dialog.Title>
+          <header className="rs-share-head">
+            <div className="rs-drawer-head-text">
+              <p className="rs-eyebrow">Access</p>
+              <Dialog.Title className="rs-share-title">Share artifact</Dialog.Title>
+              <p className="rs-share-context" data-testid="share-artifact-context">
+                {artifact ? (
+                  <>
+                    <strong data-testid="share-artifact-title">{artifact.title}</strong>
+                    <span aria-hidden="true">·</span>
+                    <span>{typeLabel(artifact.type)}</span>
+                    <span aria-hidden="true">·</span>
+                    <span className="rs-chip">current v{artifact.current_version}</span>
+                    <span className="rs-chip">{publicLink ? 'Public link on' : 'Invite only'}</span>
+                  </>
+                ) : (
+                  <span>Artifact details are loading…</span>
+                )}
+              </p>
+            </div>
             <Dialog.Close asChild>
-              <button type="button" className="ml-auto border border-[var(--color-line)] px-2 py-1 text-sm text-[var(--color-ink)] hover:bg-[var(--color-surface-hover)]">
+              <button type="button" className="rs-secondary" data-touch-target>
                 Close
               </button>
             </Dialog.Close>
-          </div>
+          </header>
+          <div className="rs-share-body curio-scrollbar">
+            <div className="rs-share-grid">
+              <div className="rs-share-main">
+                <section className="rs-card" aria-labelledby="share-invite-heading">
+                  <h2 id="share-invite-heading" className="rs-card-title">
+                    Invite people
+                  </h2>
+                  <p className="rs-card-note">
+                    Invitations are private: choose exactly what the recipient can do and for how long.
+                  </p>
 
         {/* noValidate: an empty or malformed address must surface our inline error,
             not the browser's tooltip, so the feedback is identical in every theme. */}
-        <form className="mt-4 flex flex-wrap items-end gap-2" noValidate onSubmit={(event) => void inviteEmail(event)}>
-          <div className="min-w-0 flex-1">
-            <label className="block text-sm font-medium" htmlFor="share-email">
+        <form id="share-invite-form" className="rs-invite-grid" noValidate onSubmit={(event) => void inviteEmail(event)}>
+          <div className="rs-field rs-field-wide">
+            <label htmlFor="share-email">
               Invite by email
             </label>
             <input
@@ -381,18 +446,17 @@ export function ShareDialog({ slug, onClose }: ShareDialogProps) {
               placeholder="teammate@example.com"
               aria-invalid={emailError ? true : undefined}
               aria-describedby={emailError ? 'share-email-error' : undefined}
-              className={`mt-1 w-full border bg-[var(--color-surface)] px-3 py-2 text-sm text-[var(--color-ink)] ${
-                emailError ? 'border-[var(--color-danger)]' : 'border-[var(--color-line-strong)]'
-              }`}
+              autoFocus
+              className={`rs-input ${emailError ? '!border-[var(--color-danger)]' : ''}`}
             />
             {emailError ? (
-              <p id="share-email-error" role="alert" className="mt-1 text-xs text-[var(--color-danger)]">
+              <p id="share-email-error" role="alert" className="rs-hint !text-[var(--color-danger)]">
                 {emailError}
               </p>
             ) : null}
           </div>
-          <div>
-            <label className="block text-sm font-medium" htmlFor="share-role">
+          <div className="rs-field">
+            <label htmlFor="share-role">
               Role
             </label>
             <CurioSelect
@@ -406,11 +470,11 @@ export function ShareDialog({ slug, onClose }: ShareDialogProps) {
                 { value: 'editor', label: 'Editor' },
                 { value: 'co_owner', label: 'Co-owner' },
               ]}
-              className="mt-1 min-w-[7.5rem] py-2 text-sm"
+              className="w-full py-2 text-sm"
             />
           </div>
-          <div>
-            <label className="block text-sm font-medium" htmlFor="share-duration">
+          <div className="rs-field">
+            <label htmlFor="share-duration">
               Access duration
             </label>
             <CurioSelect
@@ -423,12 +487,12 @@ export function ShareDialog({ slug, onClose }: ShareDialogProps) {
                 ...DURATIONS.map((option) => ({ value: option.id, label: option.label })),
                 { value: 'custom', label: 'Custom date…' },
               ]}
-              className="mt-1 min-w-[8.5rem] py-2 text-sm"
+              className="w-full py-2 text-sm"
             />
           </div>
           {duration === 'custom' ? (
-            <div>
-              <label className="block text-sm font-medium" htmlFor="share-expiry">
+            <div className="rs-field rs-field-wide">
+              <label htmlFor="share-expiry">
                 Expires at
               </label>
               <input
@@ -437,13 +501,13 @@ export function ShareDialog({ slug, onClose }: ShareDialogProps) {
                 value={customExpiry}
                 onChange={(event) => setCustomExpiry(event.target.value)}
                 data-testid="share-expiry-custom"
-                className="mt-1 border border-[var(--color-line-strong)] bg-[var(--color-surface)] px-2 py-2 text-sm text-[var(--color-ink)]"
+                className="rs-input"
               />
             </div>
           ) : null}
           {deliverySelectable ? (
-            <div>
-              <label className="block text-sm font-medium" htmlFor="share-delivery">
+            <div className="rs-field rs-field-wide">
+              <label htmlFor="share-delivery">
                 Recipient signs in with
               </label>
               <CurioSelect
@@ -453,24 +517,42 @@ export function ShareDialog({ slug, onClose }: ShareDialogProps) {
                 onChange={(val) => setDeliveryChoice(val as InviteDelivery)}
                 data-testid="share-delivery"
                 options={deliveryView.options.map((option) => ({ value: option, label: DELIVERY_LABELS[option] }))}
-                className="mt-1 min-w-[9rem] py-2 text-sm"
+                className="w-full py-2 text-sm"
               />
             </div>
           ) : null}
-          <button type="submit" disabled={busy} className="border border-[var(--color-ink)] bg-[var(--color-ink)] px-4 py-2 text-sm font-medium text-[var(--color-ink-inverted)] hover:bg-[var(--color-ink-soft)] disabled:opacity-60">
+        </form>
+        <p className="rs-role-hint" data-testid="share-role-hint">
+          <strong>{role === 'co_owner' ? 'Co-owner' : role.charAt(0).toUpperCase() + role.slice(1)}:</strong> {roleHint}
+        </p>
+        <div className="rs-invite-actions">
+          <button
+            type="submit"
+            form="share-invite-form"
+            disabled={busy}
+            className="rs-primary"
+            data-touch-target
+          >
             Invite
           </button>
-        </form>
-        <p className="mt-1 text-xs text-[var(--color-muted)]">
-          Time-bounded grants close automatically when they expire, including any open live streams.
-          {deliveryHint ? ` ${deliveryHint}` : ''}
-        </p>
+          <p className="rs-hint">
+            Time-bounded grants close automatically when they expire, including any open live streams.
+            {deliveryHint ? ` ${deliveryHint}` : ''}
+          </p>
+        </div>
+                </section>
 
-        <form className="mt-2 flex flex-wrap items-end gap-2" onSubmit={(event) => void inviteGroup(event)}>
-          <div className="min-w-0 flex-1">
-            <label className="block text-sm font-medium" htmlFor="share-group">
-              Share with a group
-            </label>
+                <section className="rs-card" aria-labelledby="share-group-heading">
+                  <h2 id="share-group-heading" className="rs-card-title">
+                    Share with a group
+                  </h2>
+                  <p className="rs-card-note">
+                    Every current and future member of the group gets this role; removing a member revokes
+                    access immediately.
+                  </p>
+        <form className="mt-3 flex flex-col gap-2 sm:flex-row sm:items-end" onSubmit={(event) => void inviteGroup(event)}>
+          <div className="rs-field flex-1">
+            <label htmlFor="share-group">Group name</label>
             <input
               id="share-group"
               value={groupName}
@@ -481,45 +563,47 @@ export function ShareDialog({ slug, onClose }: ShareDialogProps) {
               placeholder="engineering"
               aria-invalid={groupError ? true : undefined}
               aria-describedby={groupError ? 'share-group-error' : undefined}
-              className={`mt-1 w-full border bg-[var(--color-surface)] px-3 py-2 text-sm text-[var(--color-ink)] ${
-                groupError ? 'border-[var(--color-danger)]' : 'border-[var(--color-line-strong)]'
-              }`}
+              className={`rs-input ${groupError ? '!border-[var(--color-danger)]' : ''}`}
             />
             {groupError ? (
-              <p id="share-group-error" role="alert" className="mt-1 text-xs text-[var(--color-danger)]">
+              <p id="share-group-error" role="alert" className="rs-hint !text-[var(--color-danger)]">
                 {groupError}
               </p>
             ) : null}
-            <p className="mt-1 text-xs text-[var(--color-muted)]">
-              Every current and future member of the group gets this role; removing a member revokes access
-              immediately.
-            </p>
           </div>
-          <button type="submit" disabled={busy} className="border border-[var(--color-line)] px-4 py-2 text-sm text-[var(--color-ink)] hover:bg-[var(--color-surface-hover)] disabled:opacity-60">
+          <button type="submit" disabled={busy} className="rs-secondary" data-touch-target>
             Add group
           </button>
         </form>
+                </section>
 
-        {notice ? <p className="mt-3 border border-[var(--color-success)] bg-[var(--color-success-soft)] px-3 py-2 text-sm text-[var(--color-success)]">{notice}</p> : null}
+        {notice ? <p className="rs-notice" role="status">{notice}</p> : null}
         {error ? (
-          <p className="mt-3 border border-[var(--color-danger)] bg-[var(--color-danger-soft)] px-3 py-2 text-sm text-[var(--color-danger)]" role="alert">
+          <p className="rs-error" role="alert">
             {error}
           </p>
         ) : null}
 
-        <ul className="mt-4 divide-y divide-[var(--color-line)] border border-[var(--color-line)]">
-          {grants
-            .filter((grant) => grant.status !== 'revoked')
-            .map((grant) => {
+                <section className="rs-card" aria-labelledby="share-people-heading" data-testid="share-people">
+                  <h2 id="share-people-heading" className="rs-card-title">
+                    People with access
+                  </h2>
+                  <p className="rs-card-note">
+                    {activeGrants.length === 0
+                      ? 'Only you have access.'
+                      : `${activeGrants.length} ${activeGrants.length === 1 ? 'grant' : 'grants'} on this artifact. Time-bounded grants close automatically when they expire, including any open live streams.`}
+                  </p>
+        <ul className="rs-people">
+          {activeGrants.map((grant) => {
               const badge = expiryBadge(grant.expires_at);
               return (
-                <li key={grant.id} className="flex flex-wrap items-center gap-2 p-3 text-sm">
-                  <span className="min-w-0 flex-1 truncate">
+                <li key={grant.id}>
+                  <span className="rs-people-name">
                     {grant.principal_kind === 'group'
                       ? `group: ${grant.principal_name}`
                       : grant.principal}
                   </span>
-                  <span className="border border-[var(--color-line)] px-2 py-0.5 font-mono text-xs text-[var(--color-ink-soft)]">{grant.role}</span>
+                  <span className="rs-chip">{grant.role}</span>
                   <span className={`border px-2 py-0.5 font-mono text-xs ${grant.status === 'active' ? 'border-[var(--color-success)] bg-[var(--color-success-soft)] text-[var(--color-success)]' : grant.status === 'expired' ? 'border-[var(--color-danger)] bg-[var(--color-danger-soft)] text-[var(--color-danger)]' : 'border-[var(--color-warning)] bg-[var(--color-warning-soft)] text-[var(--color-warning)]'}`}>
                     {grant.status}
                   </span>
@@ -532,17 +616,22 @@ export function ShareDialog({ slug, onClose }: ShareDialogProps) {
                       {badge.label}
                     </span>
                   ) : null}
-                  <button type="button" onClick={() => void revoke(grant)} className="text-xs text-[var(--color-danger)] underline">
+                  <button type="button" onClick={() => void revoke(grant)} className="rs-revoke" data-touch-target>
                     Revoke
                   </button>
                 </li>
               );
             })}
-          {grants.length === 0 ? <li className="p-3 text-sm text-[var(--color-muted)]">Only you have access.</li> : null}
+          {activeGrants.length === 0 ? <li className="text-sm text-[var(--color-muted)]">Only you have access.</li> : null}
         </ul>
+                </section>
+              </div>
 
-        <div className="mt-4 space-y-3 text-sm">
-          <label className={`flex items-start gap-2 ${publicLink ? 'cursor-pointer' : 'cursor-not-allowed opacity-60'}`}>
+              <aside className="rs-share-side" aria-label="Advanced access controls">
+                <details className="rs-advanced" data-testid="share-advanced" open>
+                  <summary>Advanced access controls</summary>
+        <div className="rs-advanced-body">
+          <label className="rs-option" data-disabled={!publicLink || busy ? 'true' : 'false'}>
             <input
               type="checkbox"
               checked={publicNoticeEnabled}
@@ -560,56 +649,41 @@ export function ShareDialog({ slug, onClose }: ShareDialogProps) {
                   setError(err instanceof ApiError ? err.message : 'Could not update the public safety notice.');
                 }
               }}
-              className="disabled:cursor-not-allowed"
             />
-            <span>
-              <span className="font-medium">Show public safety notice</span>
-              <span className="block text-xs text-[var(--color-muted)]">
+            <span className="rs-option-text">
+              <span className="rs-option-title">Show public safety notice</span>
+              <span className="rs-option-desc">
                 Display the unverified-content and sandbox notice to visitors of this public artifact.
               </span>
             </span>
           </label>
-          <label
-            className={`flex items-start gap-2 ${
-              publicLinkDisabled ? 'cursor-not-allowed opacity-60' : 'cursor-pointer'
-            }`}
-          >
+          <label className="rs-option" data-disabled={publicLinkDisabled ? 'true' : 'false'}>
             <input
               type="checkbox"
               checked={publicLink}
               disabled={publicLinkDisabled}
               onChange={(event) => void togglePublic(event.target.checked)}
-              className="disabled:cursor-not-allowed"
             />
-            <span>
-              <span className={`font-medium ${publicLinkDisabled ? 'text-[var(--color-muted)]' : ''}`}>
-                Public link
-              </span>
-              <span className="block text-xs text-[var(--color-muted)]">
+            <span className="rs-option-text">
+              <span className="rs-option-title">Public link</span>
+              <span className="rs-option-desc">
                 {policyPublicLinks
                   ? 'Anyone with the link can view the current version. Comments and downloads are limited.'
                   : 'Disabled by operator policy (POLICY_PUBLIC_LINKS=false).'}
               </span>
             </span>
           </label>
-          <label
-            className={`flex items-start gap-2 ${
-              embedDisabled ? 'cursor-not-allowed opacity-60' : 'cursor-pointer'
-            }`}
-          >
+          <label className="rs-option" data-disabled={embedDisabled ? 'true' : 'false'}>
             <input
               type="checkbox"
               checked={embedEnabled}
               disabled={embedDisabled}
               data-testid="embed-toggle"
               onChange={(event) => void toggleEmbed(event.target.checked)}
-              className="disabled:cursor-not-allowed"
             />
-            <span>
-              <span className={`font-medium ${embedDisabled ? 'text-[var(--color-muted)]' : ''}`}>
-                Allow embedding on approved sites
-              </span>
-              <span className="block text-xs text-[var(--color-muted)]">
+            <span className="rs-option-text">
+              <span className="rs-option-title">Allow embedding on approved sites</span>
+              <span className="rs-option-desc">
                 {embedAncestors.length === 0
                   ? 'Disabled by the operator (EMBED_FRAME_ANCESTORS is empty).'
                   : publicLink
@@ -624,54 +698,55 @@ export function ShareDialog({ slug, onClose }: ShareDialogProps) {
               disabled={!embedEnabled}
               onClick={() => void copyEmbedSnippet()}
               data-testid="embed-copy"
-              className="border border-[var(--color-line)] px-3 py-1.5 text-xs text-[var(--color-ink)] hover:bg-[var(--color-surface-hover)] disabled:opacity-60"
+              className="rs-secondary mt-1 text-xs"
+              data-touch-target
             >
               Copy embed snippet
             </button>
             {embedSnippet ? (
-              <pre className="mt-2 max-h-32 overflow-auto bg-[var(--color-surface-weak)] p-2 font-mono text-[11px] text-[var(--color-ink)]">{embedSnippet}</pre>
+              <pre className="rs-snippet">{embedSnippet}</pre>
             ) : null}
           </div>
-          <label className="flex items-start gap-2">
+          <label className="rs-option">
             <input type="checkbox" checked={shareLock} onChange={(event) => void toggleLock(event.target.checked)} />
-            <span>
-              <span className="font-medium">Require confirmation for agent shares</span>
-              <span className="block text-xs text-[var(--color-muted)]">
+            <span className="rs-option-text">
+              <span className="rs-option-title">Require confirmation for agent shares</span>
+              <span className="rs-option-desc">
                 Every agent-initiated share on this artifact creates a pending confirmation.
               </span>
             </span>
           </label>
-          <label className="flex items-start gap-2">
+          <label className="rs-option">
             <input
               type="checkbox"
               checked={proposalLock}
               data-testid="proposal-lock-toggle"
               onChange={(event) => void toggleProposalLock(event.target.checked)}
             />
-            <span>
-              <span className="font-medium">Require proposals for edits</span>
-              <span className="block text-xs text-[var(--color-muted)]">
+            <span className="rs-option-text">
+              <span className="rs-option-title">Require proposals for edits</span>
+              <span className="rs-option-desc">
                 Non-owner editors and agent <code className="font-mono">curio_patch</code>/<code className="font-mono">curio_update</code> calls
                 are staged as proposals for owner review instead of publishing directly.
               </span>
             </span>
           </label>
-          <label className="flex items-start gap-2">
+          <label className="rs-option">
             <input
               type="checkbox"
               checked={isTemplate}
               data-testid="template-toggle"
               onChange={(event) => void saveTemplate(event.target.checked)}
             />
-            <span>
-              <span className="font-medium">Use as an organization template</span>
-              <span className="block text-xs text-[var(--color-muted)]">
+            <span className="rs-option-text">
+              <span className="rs-option-title">Use as an organization template</span>
+              <span className="rs-option-desc">
                 Teammates who can read this artifact can start a new one from it under Gallery → Templates.
               </span>
             </span>
           </label>
           {isTemplate ? (
-            <div className="space-y-2 border-l-2 border-[var(--color-line-strong)] pl-3">
+            <div className="rs-subfield space-y-2">
               <div>
                 <label className="block text-xs font-medium" htmlFor="template-category">
                   Template category
@@ -682,7 +757,7 @@ export function ShareDialog({ slug, onClose }: ShareDialogProps) {
                   placeholder="Runbooks"
                   onChange={(event) => setTemplateCategory(event.target.value)}
                   onBlur={() => void saveTemplate(true, templateCategory, templateVisibility)}
-                  className="mt-1 w-full border border-[var(--color-line-strong)] bg-[var(--color-surface)] px-2 py-1.5 text-sm text-[var(--color-ink)]"
+                  className="rs-input"
                   data-testid="template-category"
                 />
               </div>
@@ -705,8 +780,8 @@ export function ShareDialog({ slug, onClose }: ShareDialogProps) {
               </div>
             </div>
           ) : null}
-          <div className="space-y-1">
-            <label className="block text-xs font-medium" htmlFor="artifact-expiry-select">
+          <div className="rs-field mt-2">
+            <label htmlFor="artifact-expiry-select">
               Artifact auto-expiry (TTL)
             </label>
             <div className="flex items-center gap-2">
@@ -732,14 +807,11 @@ export function ShareDialog({ slug, onClose }: ShareDialogProps) {
               />
             </div>
           </div>
-          <p className="text-xs text-[var(--color-muted)]">
+          <p className="rs-capabilities">
             Declared capabilities: {capabilities.length > 0 ? capabilities.join(', ') : 'none'}
           </p>
           {capabilities.includes('storage') ? (
-            <div
-              className="border border-[var(--color-warning)] bg-[var(--color-warning-soft)] px-3 py-2 text-xs text-[var(--color-warning)]"
-              data-testid="storage-mode-badge"
-            >
+            <div className="rs-storage" data-testid="storage-mode-badge">
               <p className="font-medium">
                 Storage: {storageMode === 'personal' ? 'personal (per viewer account)' : 'shared (one dataset for all grantees)'}
               </p>
@@ -751,6 +823,10 @@ export function ShareDialog({ slug, onClose }: ShareDialogProps) {
             </div>
           ) : null}
         </div>
+                </details>
+              </aside>
+            </div>
+          </div>
         </Dialog.Content>
       </Dialog.Portal>
     </Dialog.Root>
