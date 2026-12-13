@@ -222,7 +222,8 @@ describe('Refined library', () => {
     expect(artwork).toContain("data-artwork-variant={spec.variant}");
     expect(artwork).toMatch(/aria-hidden="true"/);
     // Summary input only: no body fetch, no artifact content request.
-    expect(artwork).not.toMatch(/\bfetch\s*\(|\bapi\.|content/);
+    expect(artwork).not.toMatch(/\bfetch\s*\(|\bapi\.[a-zA-Z]/);
+    expect(artwork).not.toMatch(/ArtifactView|VersionView/);
     expect(artwork).toMatch(/Pick<ArtifactSummary, 'type' \| 'title'>/);
   });
 
