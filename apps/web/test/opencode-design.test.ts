@@ -150,12 +150,99 @@ describe('Refined shell', () => {
     expect(layout).toMatch(/data-region="rail"/);
   });
 
-  it('keeps the mobile rail drawer and desktop rail sharing numbered links', () => {
+  it('keeps the mobile rail drawer and desktop rail sharing grouped icon links', () => {
     const layout = read('src/components/Layout.tsx');
     const usages = layout.match(/<IndexNavLink/g) ?? [];
     expect(usages.length).toBeGreaterThanOrEqual(2);
-    expect(layout).toMatch(/\[\{index\}\]/);
+    // One icon + group model feeds both the desktop rail and the mobile drawer.
+    expect(layout).toMatch(/const NAV_ICON: Record<string, LucideIcon>/);
+    expect(layout).toMatch(/const NAV_GROUP: Record<string, string> = \{\s*'\/': 'Library'/);
     expect(layout).toMatch(/aria-current=\{active \? 'page' : undefined\}/);
+    // The active destination owns the blue tint, never the primary action fill.
+    expect(layout).toMatch(/active\s*\? 'border-\[var\(--color-accent\)\] bg-\[var\(--color-tint\)\] font-medium text-\[var\(--color-accent\)\]'/);
+  });
+
+  it('draws the one cool library rail at ~195px and ~66px collapsed', () => {
+    const layout = read('src/components/Layout.tsx');
+    expect(layout).toMatch(/w-\[195px\][^"]*data-collapsed:w-\[66px\]/);
+    expect(layout).toMatch(/data-testid="primary-nav-rail"/);
+    expect(layout).toMatch(/data-testid="nav-rail-extras"/);
+    // The mono brand mark and account context live in the shell chrome.
+    expect(layout).toMatch(/font-mono text-\[15px\] tracking-tight/);
+    expect(layout).toMatch(/data-testid="nav-account"/);
+  });
+});
+
+describe('Refined library', () => {
+  const gallery = read('src/pages/GalleryPage.tsx');
+  const libraryCss = read('src/pages/library.css');
+
+  it('combines navigation and folders in the rail and keeps folders behind a small-screen control', () => {
+    expect(gallery).toContain('useNavRailExtras');
+    expect(gallery).toMatch(/createPortal\([\s\S]{0,240}navRailExtras\.target/);
+    expect(gallery).toMatch(/data-testid="library-folders-toggle"/);
+    expect(gallery).toMatch(/data-testid="library-folder-drawer"/);
+    expect(gallery).toContain('aria-haspopup="dialog"');
+    // Folder operations stay reachable in both placements (one shared tree).
+    expect(gallery.match(/<FolderTree/g)?.length).toBe(1);
+    expect(gallery).toMatch(/onCreateFolder=\{\(parentId, name\) => createFolder\(parentId \?\? null, name\)\}/);
+  });
+
+  it('puts the breadcrumb, 34px title, search and Create ahead of setup, filters and counts', () => {
+    const breadcrumb = gallery.indexOf('data-testid="library-breadcrumb"');
+    const title = gallery.indexOf('text-[34px]');
+    const search = gallery.indexOf('id="gallery-search"');
+    const create = gallery.indexOf('data-testid="library-create"');
+    const setup = gallery.indexOf("'Hide guide' : 'Getting started'");
+    const filters = gallery.indexOf('data-testid="library-folders-toggle"');
+    const count = gallery.indexOf('data-testid="library-count"');
+    expect(breadcrumb).toBeGreaterThan(-1);
+    expect(breadcrumb).toBeLessThan(title);
+    expect(title).toBeLessThan(search);
+    expect(search).toBeLessThan(create);
+    expect(create).toBeLessThan(setup);
+    expect(setup).toBeLessThan(filters);
+    expect(filters).toBeLessThan(count);
+    // The search input keeps its id and accessible name for deep links and shortcuts.
+    expect(gallery).toMatch(/<label className="sr-only" htmlFor="gallery-search">\s*Search artifacts\s*<\/label>/);
+  });
+
+  it('renders the 3/2/1 grid with 17px gaps and 7px white cards', () => {
+    expect(gallery).toMatch(/grid grid-cols-1 gap-\[17px\] py-4 md:grid-cols-2 xl:grid-cols-3/);
+    expect(gallery).toMatch(/data-testid="library-grid"/);
+    expect(gallery).toMatch(/library-card curio-card flex flex-col overflow-hidden border/);
+    expect(libraryCss).toMatch(/\.library-card\s*\{[^}]*border-radius:\s*var\(--radius-card\);[^}]*background:\s*var\(--color-surface\)/);
+  });
+
+  it('paints 2.12:1 decorative type artwork from summary metadata only', () => {
+    expect(libraryCss).toMatch(/\.library-artwork\s*\{[^}]*aspect-ratio:\s*2\.12 \/ 1/);
+    expect(libraryCss).toMatch(/\.library-artwork\[data-artwork-variant='markdown'\]/);
+    expect(libraryCss).toMatch(/\.library-artwork\[data-artwork-variant='csv'\]/);
+    const artwork = read('src/components/LibraryArtwork.tsx');
+    expect(artwork).toContain("data-artwork-variant={spec.variant}");
+    expect(artwork).toMatch(/aria-hidden="true"/);
+    // Summary input only: no body fetch, no artifact content request.
+    expect(artwork).not.toMatch(/\bfetch\s*\(|\bapi\.[a-zA-Z]/);
+    expect(artwork).not.toMatch(/ArtifactView|VersionView/);
+    expect(artwork).toMatch(/Pick<ArtifactSummary, 'type' \| 'title'>/);
+  });
+
+  it('keeps 16px card titles, the star, and real summary metadata', () => {
+    const card = gallery.slice(gallery.indexOf('function ArtifactCard('), gallery.indexOf('function ArtifactTable('));
+    expect(card).toMatch(/text-\[16px\] font-semibold/);
+    expect(card).toContain('aria-label={artifact.starred ? `Unstar ${artifact.title}` : `Star ${artifact.title}`}');
+    expect(card).toMatch(/v\{artifact\.current_version\}/);
+    expect(card).toContain('formatRelative(artifact.updated_at)');
+    expect(card).toContain('artifact.owner_email');
+  });
+
+  it('carries folder hierarchy into the table and preserves DnD and bulk actions', () => {
+    const table = gallery.slice(gallery.indexOf('function ArtifactTable('));
+    expect(table).toMatch(/const depth = folderPath \? folderPath\.split\(' \/ '\)\.length - 1 : 0;/);
+    expect(table).toContain('paddingLeft: `${8 + depth * 14}px`');
+    expect(table).toMatch(/data-testid="artifact-folder-badge"/);
+    expect(table).toContain('ARTIFACT_DRAG_MIME');
+    expect(gallery).toContain('<BulkActionBar');
   });
 });
 

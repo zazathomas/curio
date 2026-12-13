@@ -243,12 +243,13 @@ test.describe('responsive shell (UI-UX U2)', () => {
     const settingsLabelWidth = async (): Promise<number> =>
       (await nav.getByRole('link', { name: 'Settings' }).getByText('Settings').boundingBox())?.width ?? 0;
 
-    // Expanded by default: a 13rem rail in the content row to the left of <main>, with visible
+    // Expanded by default: a ~195px rail in the content row to the left of <main>, with visible
     // labels and a "collapse" toggle showing a left-panel glyph, flush with the rail's right
     // edge and above the links.
     await expect(toggle).toHaveAttribute('aria-expanded', 'true');
     await expect(toggle).toHaveAttribute('aria-label', 'Collapse navigation');
-    await expect.poll(railWidth).toBeGreaterThanOrEqual(200);
+    await expect.poll(railWidth).toBeGreaterThanOrEqual(180);
+    await expect.poll(railWidth).toBeLessThanOrEqual(210);
     expect(await gapToMain()).toBeGreaterThanOrEqual(-1);
     await expect(nav.getByRole('link', { name: 'Settings' })).toBeVisible();
     await expect(nav.getByRole('link', { name: 'Settings' })).toHaveAttribute('aria-current', 'page');
@@ -270,7 +271,7 @@ test.describe('responsive shell (UI-UX U2)', () => {
     await page.evaluate(() => window.scrollTo(0, 0));
     await page.setViewportSize({ width: 1280, height: 720 });
 
-    // Collapsed: a compact strip. Labels leave the layout but keep their accessible names, and
+    // Collapsed: a ~66px strip. Labels leave the layout but keep their accessible names, and
     // the toggle flips to "expand", shows the other left-panel glyph, and recentres in the narrow
     // rail while staying above the links.
     await toggle.click();
@@ -300,7 +301,8 @@ test.describe('responsive shell (UI-UX U2)', () => {
     await expect.poll(railWidth).toBeLessThan(80);
     await nav.getByRole('button', { name: 'Expand navigation' }).click();
     await expect(nav).not.toHaveAttribute('data-collapsed', 'true');
-    await expect.poll(railWidth).toBeGreaterThanOrEqual(200);
+    await expect.poll(railWidth).toBeGreaterThanOrEqual(180);
+    await expect.poll(railWidth).toBeLessThanOrEqual(210);
     await expect.poll(toggleRightEdgeOffset).toBeLessThanOrEqual(1);
     await expect.poll(gapToggleToFirstLink).toBeGreaterThanOrEqual(-1);
     await expect.poll(settingsLabelWidth).toBeGreaterThan(20);

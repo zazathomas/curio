@@ -556,9 +556,9 @@ export function FolderTree({
   const rootDropActive = dropTargetId === '__root__';
 
   return (
-    <aside className="space-y-3 border border-[var(--color-line)] bg-[var(--color-surface)] p-3" aria-label="Folders">
+    <aside className="min-w-0 space-y-3" aria-label="Folders" data-testid="folder-tree-panel">
       <div className="flex items-center justify-between">
-        <h2 className="font-mono text-[11px] uppercase tracking-[0.12em] text-[var(--color-muted)]">Directories</h2>
+        <h2 className="text-[11px] uppercase tracking-[0.12em] text-[var(--color-muted)]">Folders</h2>
         <span className="font-mono text-[10px] text-[var(--color-faint)]">{folders.length}</span>
       </div>
 

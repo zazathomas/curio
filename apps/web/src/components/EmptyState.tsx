@@ -31,7 +31,7 @@ export function EmptyState({ icon, title, description, action, snippet, secondar
   const [copied, setCopied] = useState(false);
 
   return (
-    <div className="border border-[var(--color-line)] bg-[var(--color-surface)] p-10 text-center" data-testid="empty-state">
+    <div className="curio-card border border-[var(--color-line)] bg-[var(--color-surface)] p-10 text-center" data-testid="empty-state">
       {icon ? (
         <div
           aria-hidden="true"

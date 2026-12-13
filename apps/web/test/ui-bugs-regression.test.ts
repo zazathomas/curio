@@ -2,6 +2,7 @@ import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
 import { countCsvDataRows } from '../src/components/editors/CsvGridEditor';
+import { artworkFor, monogramFor } from '../src/components/LibraryArtwork';
 import { parseCsv, serializeCsv } from '../src/lib/csv';
 import { hasLocalDraft } from '../src/lib/viewerLoad';
 import { EMPTY_STATE_ACTION_LABELS, emptyStateForScope, type Scope } from '../src/pages/GalleryPage';
@@ -256,10 +257,23 @@ describe('gallery move, download, and delete affordances', () => {
   it('lets grid card titles use the full card width over two lines with a tooltip', () => {
     const card = between(gallery, 'data-testid={`artifact-card-${artifact.slug}`}', 'function ArtifactTable(');
     expect(card).toMatch(
-      /<Link\s+to=\{`\/a\/\$\{artifact\.slug\}`\}\s+title=\{artifact\.title\}\s+className="line-clamp-2 break-words font-mono text-sm font-medium text-\[var\(--color-ink\)\] hover:underline"\s*>\s*\{artifact\.title\}\s*<\/Link>/,
+      /<Link\s+to=\{`\/a\/\$\{artifact\.slug\}`\}\s+title=\{artifact\.title\}\s+className="library-card-title line-clamp-2 break-words text-\[16px\] font-semibold leading-snug text-\[var\(--color-ink\)\] hover:text-\[var\(--color-accent\)\]"\s*>\s*\{artifact\.title\}\s*<\/Link>/,
     );
     // The old layout squeezed the title between the icon and the star button.
     expect(card).not.toContain('block truncate font-mono text-sm');
+  });
+
+  it('keeps the card artwork a pure function of summary metadata', () => {
+    const markdown = artworkFor({ type: 'text/markdown', title: 'Release brief' });
+    expect(markdown).toEqual({ variant: 'markdown', label: 'Markdown', monogram: 'RB' });
+    // Same summary always paints the same artwork; unknown types fall back safely.
+    expect(artworkFor({ type: 'text/markdown', title: 'Release brief' })).toEqual(markdown);
+    expect(artworkFor({ type: 'application/x-curio-unknown', title: '  ' })).toEqual({
+      variant: 'document',
+      label: 'application/x-curio-unknown',
+      monogram: '·',
+    });
+    expect(monogramFor('Ünicode artifact')).toBe('ÜA');
   });
 
   it('scrolls the table view inside the shared horizontal scroll container', () => {
