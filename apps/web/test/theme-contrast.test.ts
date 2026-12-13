@@ -257,7 +257,7 @@ describe('theme token contrast (UI-UX U1)', () => {
     // Hover keeps the pair readable on the darker/stronger fill.
     expect(styles).toMatch(/:hover\s*\{[^}]*background-color:\s*var\(--color-primary-strong\)/);
     // Authored `.prose` content and destructive actions are out of scope.
-    expect(styles).toMatch(/:not\(\s*\.prose,\s*\.prose \*\)/);
+    expect(styles).toMatch(/:not\(\s*\.prose,\s*\.prose \*\s*\)/);
     expect(selector).not.toContain('color-danger');
   });
 });
