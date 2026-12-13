@@ -132,6 +132,10 @@ describe('theme token contrast (UI-UX U1)', () => {
     expect(contrastRatio(token(theme.tokens, 'on-primary'), token(theme.tokens, 'primary'))).toBeGreaterThanOrEqual(
       theme.min,
     );
+    // The hover/active fill keeps the same readable label.
+    expect(
+      contrastRatio(token(theme.tokens, 'on-primary'), token(theme.tokens, 'primary-strong')),
+    ).toBeGreaterThanOrEqual(theme.min);
     // Selected rows sit on the blue tint.
     expect(contrastRatio(token(theme.tokens, 'primary'), token(theme.tokens, 'primary-soft'))).toBeGreaterThanOrEqual(
       theme.min,
@@ -241,6 +245,20 @@ describe('theme token contrast (UI-UX U1)', () => {
 
   it('paints the navigation rail on its own surface token', () => {
     expect(styles).toMatch(/\[data-app-nav\]\s*\{[^}]*background:\s*var\(--color-rail\)/);
+  });
+
+  it('normalizes legacy inverted-ink primary pairs to the primary family', () => {
+    // The full legacy signature (fill + label + hover) becomes the primary pair.
+    const selector =
+      "[class~='bg-[var(--color-ink)]'][class~='text-[var(--color-ink-inverted)]'][class~='hover:bg-[var(--color-ink-soft)]']";
+    expect(styles).toContain(selector);
+    expect(styles).toMatch(/background-color:\s*var\(--color-primary\);/);
+    expect(styles).toMatch(/color:\s*var\(--color-on-primary\);/);
+    // Hover keeps the pair readable on the darker/stronger fill.
+    expect(styles).toMatch(/:hover\s*\{[^}]*background-color:\s*var\(--color-primary-strong\)/);
+    // Authored `.prose` content and destructive actions are out of scope.
+    expect(styles).toMatch(/:not\(\s*\.prose,\s*\.prose \*\)/);
+    expect(selector).not.toContain('color-danger');
   });
 });
 

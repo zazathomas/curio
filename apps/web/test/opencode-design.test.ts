@@ -208,3 +208,88 @@ describe('Behavioral + accessibility guards', () => {
     expect(offenders).toEqual([]);
   });
 });
+
+describe('Review fixes: 403 hint, local sessions, SCIM revoke', () => {
+  it('lets callers suppress the 403 artifact-removal hint and does so on the operator panel', () => {
+    const errorPage = read('src/components/ErrorPage.tsx');
+    // The hint defaults on (artifact routes rely on it for AC-8) and is gated on both conditions.
+    expect(errorPage).toMatch(/showArtifactHint\?: boolean/);
+    expect(errorPage).toMatch(/showArtifactHint = true/);
+    expect(errorPage).toMatch(/status === 403 && showArtifactHint \? \(/);
+    // The non-operator 403 is about a role, not a missing artifact.
+    const admin = read('src/pages/AdminPage.tsx');
+    expect(admin).toMatch(/<ErrorPage[\s\S]{0,400}showArtifactHint=\{false\}/);
+  });
+
+  it('guards the two-step SCIM revoke and reports list failures separately from mutations', () => {
+    const admin = read('src/pages/AdminPage.tsx');
+    // In-flight guard disables Confirm, Cancel, and the other Revoke triggers.
+    expect(admin).toMatch(/revokingScimId !== null\) return;/);
+    expect(admin).toMatch(/data-testid="scim-token-revoke-confirm"/);
+    expect(admin.match(/disabled=\{revokingScimId !== null\}/g)?.length).toBeGreaterThanOrEqual(3);
+    // Focus moves to Confirm when the inline prompt appears.
+    expect(admin).toMatch(/if \(pendingRevokeScim\) scimRevokeConfirmRef\.current\?\.focus\(\)/);
+    // Each row's Revoke button names its token.
+    expect(admin).toMatch(/aria-label=\{`Revoke SCIM token \$\{token\.name\}`\}/);
+    // The list refresh has its own error path and the full refresh clears the prompt.
+    expect(admin).toMatch(/setScimTokensError\(/);
+    expect(admin).toMatch(/data-testid="scim-token-list-error"/);
+    expect(admin).toMatch(/const refresh = async \(\): Promise<void> => \{\s*\/\/[^\n]*\n\s*setPendingRevokeScim\(null\);/);
+    expect(admin).not.toMatch(/api\.scimTokens\(\)\.catch/);
+    // The subsection is a real heading.
+    expect(admin).toMatch(/<h3 className="text-\[var\(--color-ink\)\]">SCIM 2\.0 provisioning<\/h3>/);
+  });
+});
+
+describe('Phase 4 surfaces (nonvisual guards)', () => {
+  it('keeps dialog semantics, live regions, and Escape dismissal on the new drawers', () => {
+    for (const file of ['src/components/ProposalsDrawer.tsx', 'src/components/ActivityDrawer.tsx']) {
+      const source = read(file);
+      expect(source, `${file} is a modal dialog`).toMatch(/<Dialog\.Content[\s\S]*aria-describedby/);
+      expect(source, `${file} names its close control`).toMatch(/aria-label="Close [a-z ]+drawer"/);
+    }
+    // The outline marks the active section and the follow banner announces politely.
+    expect(read('src/components/DocumentOutline.tsx')).toMatch(/aria-current=/);
+    expect(read('src/components/PresenceChips.tsx')).toMatch(/aria-live="polite"/);
+    // Slash menu is a listbox; the bubble toolbar is a toolbar.
+    expect(read('src/components/editors/SlashCommandMenu.tsx')).toMatch(/role="listbox"/);
+    expect(read('src/components/editors/SelectionToolbar.tsx')).toMatch(/role="toolbar"/);
+  });
+
+  it('gives Phase 4 controls a 44px mobile touch-target floor', () => {
+    const styles = read('src/styles.css');
+    expect(styles).toMatch(/@media \(max-width: 640px\)[\s\S]*\[data-touch-target\][\s\S]*min-height: 44px/);
+    for (const file of [
+      'src/components/PresenceChips.tsx',
+      'src/components/DocumentOutline.tsx',
+      'src/components/ProposalsDrawer.tsx',
+      'src/components/ActivityDrawer.tsx',
+      'src/components/editors/SlashCommandMenu.tsx',
+      'src/components/editors/SelectionToolbar.tsx',
+    ]) {
+      expect(read(file), `${file} marks touch targets`).toMatch(/data-touch-target/);
+    }
+  });
+});
+
+describe('Signed-out shell', () => {
+  const layout = read('src/components/Layout.tsx');
+  const header = layout.match(/<header\b[^>]*\bdata-app-header\b[^>]*>[\s\S]*?<\/header>/)?.[0] ?? '';
+  const navRail = layout.match(/<nav\b[^>]*\bdata-app-nav\b[^>]*>[\s\S]*?<\/nav>/)?.[0] ?? '';
+  const navToggle = layout.match(/<button\b[^>]*\bdata-testid="nav-collapse-toggle"[^>]*>[\s\S]*?<\/button>/)?.[0] ?? '';
+
+  it('shows the primary nav rail and hamburger only to signed-in users', () => {
+    expect(layout).toMatch(/const showPrimaryNav = me !== null;/);
+    // Both the desktop rail and the mobile hamburger/drawer are gated on the same flag.
+    expect(layout).toMatch(/\{!isArtifactFullView && showPrimaryNav \? \(\s*<nav\b/);
+    expect(layout).toMatch(/\{showPrimaryNav \? \(\s*<button[\s\S]{0,400}aria-label="Open navigation menu"/);
+    expect(layout).toMatch(/\{showPrimaryNav \? \(\s*<MobileNavDrawer/);
+    // The collapse toggle lives inside the rail, so the rail's guard gates it too: it can never
+    // point at a list that is not rendered, and the header never carries it.
+    expect(header).not.toContain('nav-collapse-toggle');
+    expect(navRail).toContain('data-testid="nav-collapse-toggle"');
+    expect(navToggle).toContain('aria-controls="primary-nav-list"');
+    // Anonymous visitors keep the Sign in action in the header.
+    expect(layout).toMatch(/<Link[\s\S]{0,400}to="\/auth\/signin"[\s\S]{0,200}Sign in/);
+  });
+});

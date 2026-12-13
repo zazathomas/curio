@@ -1049,7 +1049,7 @@ test.describe('Refined design language in the browser', () => {
     await expect(page.locator('html')).toHaveAttribute('data-theme', 'light');
   });
 
-  test('primary actions are Refined blue in light and dark', async ({ page }) => {
+  test('primary actions are Refined blue in light and dark, including untouched legacy routes', async ({ page }) => {
     await signIn(page.context(), 'refined-primary@example.com');
     await page.goto('/settings');
     const cta = page.getByRole('button', { name: 'Create token' });
@@ -1060,10 +1060,22 @@ test.describe('Refined design language in the browser', () => {
     await expect(cta).toHaveCSS('color', 'rgb(255, 255, 255)');
     await expect(cta).toHaveCSS('border-radius', '4px');
 
+    // The gallery keeps its own legacy inverted-ink button; shared styles normalize the
+    // complete (fill + label + hover) primary pair without touching selected toggles.
+    await page.goto('/');
+    const galleryCta = page.getByRole('button', { name: 'New artifact' }).first();
+    await expect(galleryCta).toHaveCSS('background-color', 'rgb(35, 88, 201)');
+    await expect(galleryCta).toHaveCSS('color', 'rgb(255, 255, 255)');
+    await galleryCta.hover();
+    await expect(galleryCta).toHaveCSS('background-color', 'rgb(28, 70, 164)');
+
     // Dark: the same primary family, tuned for the dark canvas.
     await page.evaluate(() => window.localStorage.setItem('curio:theme', 'dark'));
     await page.reload();
     await expect(page.locator('html')).toHaveAttribute('data-theme', 'dark');
+    await expect(galleryCta).toHaveCSS('background-color', 'rgb(91, 140, 255)');
+    await expect(galleryCta).toHaveCSS('color', 'rgb(11, 16, 32)');
+    await page.goto('/settings');
     await expect(cta).toHaveCSS('background-color', 'rgb(91, 140, 255)');
     await expect(cta).toHaveCSS('color', 'rgb(11, 16, 32)');
     await page.evaluate(() => window.localStorage.setItem('curio:theme', 'light'));

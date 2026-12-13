@@ -211,6 +211,31 @@ body {
 }
 
 /*
+ * Legacy primary action pairs on routes that still carry the old inverted-ink
+ * motif: an ink fill + inverted label + ink-soft hover is the complete signature of
+ * a primary button. Normalising only that trio keeps the primary family consistent
+ * across the app without recoloring density fills, selected toggles, destructive
+ * buttons (which use the danger tokens) or `.prose` authored content.
+ */
+[class~='bg-[var(--color-ink)]'][class~='text-[var(--color-ink-inverted)]'][class~='hover:bg-[var(--color-ink-soft)]']:not(
+    .prose,
+    .prose *
+  ) {
+  background-color: var(--color-primary);
+  border-color: var(--color-primary);
+  color: var(--color-on-primary);
+}
+
+[class~='bg-[var(--color-ink)]'][class~='text-[var(--color-ink-inverted)]'][class~='hover:bg-[var(--color-ink-soft)]']:not(
+    .prose,
+    .prose *
+  ):hover {
+  background-color: var(--color-primary-strong);
+  border-color: var(--color-primary-strong);
+  color: var(--color-on-primary);
+}
+
+/*
  * Refined typography: semibold sans headings with tight tracking over clean body
  * copy; technical metadata stays monospace. Unlayered so a legacy `font-mono`
  * utility on a page title cannot turn a heading back into a terminal label.
