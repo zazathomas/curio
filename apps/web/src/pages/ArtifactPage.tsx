@@ -1084,9 +1084,13 @@ export function ArtifactPage({ me }: ArtifactPageProps) {
             {artifact.icon ? <span aria-hidden="true" className="shrink-0">{artifact.icon}</span> : null}
             <span className="workspace-toolbar__title-text">{artifact.title}</span>
           </h1>
-          <span className="workspace-toolbar__version-chip" data-testid="workspace-version">
-            v{version.version}
-          </span>
+          {/* Compact marker only between `sm` and `lg`; wider screens show the full picker,
+              so no hidden duplicate version text can precede it in the DOM. */}
+          {!isCompactToolbar && !isWideToolbar ? (
+            <span className="workspace-toolbar__version-chip" data-testid="workspace-version">
+              v{version.version}
+            </span>
+          ) : null}
           <DropdownMenu.Trigger
             className="workspace-toolbar__menu-trigger"
             aria-label="More artifact actions"
@@ -1602,6 +1606,7 @@ export function ArtifactPage({ me }: ArtifactPageProps) {
             icon={<MessageSquarePlus className="h-3.5 w-3.5" aria-hidden="true" />}
             text="Edit requests"
             wideLabel
+            count={pendingRequests.length}
             testId="request-edit"
             pressed={pendingOpen}
             disabled={artifact.public || !canComment}
