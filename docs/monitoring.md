@@ -7,6 +7,7 @@
   - [Available Metrics](#available-metrics)
   - [Review Measurements](#review-measurements)
   - [AI Usage Metering](#ai-usage-metering)
+  - [Bounded Work and MCP Session Metrics (Phase 4)](#bounded-work-and-mcp-session-metrics-phase-4)
   - [Prometheus Scrape Config & Kubernetes `ServiceMonitor`](#prometheus-scrape-config--kubernetes-servicemonitor)
   - [Starter Alert Rules](#starter-alert-rules)
 - [Structured JSON Logs](#structured-json-logs)
@@ -82,6 +83,89 @@ Two label-free counters, the `curio_ai_usage_*_total` family, describe how well 
 The per-call detail is in the `ai.complete` audit row, which holds counts only: `estimated_input_tokens`, `reserved_tokens`, `prompt_tokens`, `completion_tokens`, `total_tokens`, `usage_discrepancy` (settled minus reserved, signed), `usage_source` (`upstream` or `estimated`), `remaining`, `byok`, `aborted`, the model name and the version. Prompts, completions and keys are never logged or audited.
 
 **Estimation accuracy.** The endpoint's chat-completion API offers no token count before a request, so the input is estimated at about four characters per token plus fixed framing per message. Tokenizers differ per model and non-English or code-heavy text packs fewer characters per token. The input side of the budget is therefore an estimate: a single request can exceed the daily limit by the difference between its real and its estimated input. The output side is a hard bound, because the `max_tokens` sent upstream is clamped to what the budget has left. Measure your own provider's accuracy from the audit rows (compare `prompt_tokens` with `estimated_input_tokens`); [performance-baselines.md](performance-baselines.md#ai-metering) records the figures for a scripted upstream. A rising `estimated` count means the provider is not reporting usage, and every such call is settled from the estimate.
+
+### Bounded Work and MCP Session Metrics (Phase 4)
+
+The Phase 4 admission controls publish one flat, content-free metric set per lane and per MCP state. Names below are the internal names; `/metrics` prefixes every line with `curio_` and appends `_total` to counters, so `work_<lane>_active` appears as `curio_work_<lane>_active` and `mcp_sessions_admitted` as `curio_mcp_sessions_admitted_total`. No artifact, slug, user, session, token or URI is ever a label or part of a name. Every series resets when that process restarts.
+
+**Costly-work lanes** (`export`, `transpile`, `ai`, `connector`):
+
+| Metric | Type | Meaning |
+|---|---|---|
+| `work_<lane>_active` | gauge | Operations of that lane currently holding a slot **on this process**. |
+| `work_<lane>_queued` | gauge | Operations waiting for a slot on this process. |
+| `work_<lane>_retained_bytes` | gauge | Bytes currently retained (for example an upstream response stream, or queue files for the export lane). Bounded by the lane limit. |
+| `work_<lane>_wait_ms_max` | gauge | Longest wait for a slot since startup. |
+| `work_<lane>_wait_ms` | counter | Total time operations have waited for a slot. |
+| `work_<lane>_admitted`, `_completed`, `_failed`, `_cancelled` | counters | How the lane's work started and ended; aborts and exceptions still release the slot. |
+| `work_<lane>_rejected_overloaded` | counter | Refused because every slot was busy and no queue position was available. |
+| `work_<lane>_rejected_queue_full` | counter | Refused because the bounded wait queue was full. |
+| `work_<lane>_rejected_queue_timeout` | counter | Waited the configured time without a slot becoming free. |
+
+Defaults, all per process: export 4 concurrent / 8 queued / 15 s, transpile 4 / 16 / 10 s, AI 8 / 8 / 10 s, connector 8 / 16 / 10 s. Refusals are `503 work_overloaded` with `Retry-After`; see [production-readiness.md](production-readiness.md#bounded-work-and-mcp-state).
+
+**MCP sessions and subscriptions:**
+
+| Metric | Type | Meaning |
+|---|---|---|
+| `mcp_sessions_active` | gauge | Live sessions retained in this replica's memory. |
+| `mcp_sessions_initializing` | gauge | `initialize` handshakes admitted but not yet assigned a session id. |
+| `mcp_sessions_admitted`, `_closed`, `_expired`, `_revoked`, `_drained` | counters | Why sessions started and ended. `expired` includes TTL sweeps; `drained` counts sessions closed by shutdown. |
+| `mcp_sessions_rejected` | counter | `initialize` refused by a per-replica or per-principal cap, or during drain. |
+| `mcp_session_recoveries` | counter | Requests for a session id this replica no longer holds (the client must re-initialize). A rising rate after a deployment indicates replacement replicas. |
+| `mcp_revocation_latency_ms` | gauge | Longest observed delay from credential revocation to closing its MCP sessions. |
+| `mcp_subscriptions_active` | gauge | Live MCP subscriptions on this replica (also counted by the broker's artifact/user caps). |
+| `mcp_subscriptions_initializing` | gauge | `resources/subscribe` requests holding an admission reservation before authorization completes. |
+| `mcp_subscriptions_desired` | gauge | URIs a session currently wants, live or awaiting authorization, on this replica. |
+| `mcp_subscriptions_rejected` | counter | Subscription refusals by the per-artifact, per-principal or per-replica cap. |
+
+**Read them per replica, then sum.** Sessions, subscriptions and lane slots are process-local; a deployment's capacity is the sum over scraped replicas. `mcp_sessions_active` near 1,000 or `mcp_subscriptions_active` near 2,000 on one pod means that pod is saturated even when the fleet has room. The export lane's `retained_bytes` also reflects the shared queue directory, so it can exceed one request's size. Metrics never include a title, slug, session id, token, prompt or URI; alert on rates and ceilings, not on names.
+
+**Starter Phase 4 alerts:**
+
+```yaml
+      - alert: CurioWorkRejected
+        expr: sum by (job) (rate({__name__=~"curio_work_.+_rejected_overloaded_total"}[5m])) > 0
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "A costly-work lane is refusing work on at least one replica"
+
+      - alert: CurioMcpSessionsNearCap
+        expr: curio_mcp_sessions_active / 1000 > 0.8
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "A Curio replica is near its 1,000-session cap"
+
+      - alert: CurioExportQueueRetained
+        expr: {__name__=~"curio_work_.+_retained_bytes"} > 200 * 1024 * 1024
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Export queue files are approaching the 256 MiB cap"
+
+      - alert: CurioMcpRevocationSlow
+        expr: curio_mcp_revocation_latency_ms > 1000
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Revoking a credential is not closing its MCP sessions within 1 second"
+
+      - alert: CurioSessionChurn
+        expr: rate(curio_mcp_session_recoveries_total[15m]) > 1
+        for: 15m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Clients keep requesting sessions this replica no longer holds"
+```
+
+A single `mcp_session_recoveries` increment after a rollout is expected; a sustained rate points at a proxy that strips `mcp-session-id`, a load balancer without ClientIP affinity, or a replica that keeps restarting. `mcp_revocation_latency_ms` is a high-water mark since startup, not a histogram: use it as a ceiling check, not as a latency distribution.
 
 ### Prometheus Scrape Config & Kubernetes `ServiceMonitor`
 
