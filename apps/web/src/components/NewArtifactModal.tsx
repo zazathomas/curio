@@ -227,9 +227,9 @@ export function NewArtifactModal({ onClose, onCreated }: NewArtifactModalProps) 
             event.preventDefault();
             titleRef.current?.focus();
           }}
-          className="curio-overlay-shadow fixed left-1/2 top-1/2 z-50 max-h-[90dvh] w-[min(42rem,calc(100vw-2rem))] -translate-x-1/2 -translate-y-1/2 overflow-y-auto border border-[var(--color-line-strong)] bg-[var(--color-surface)] p-6 outline-none"
+          className="curio-card curio-overlay-shadow fixed left-1/2 top-1/2 z-50 max-h-[90dvh] w-[min(42rem,calc(100vw-2rem))] -translate-x-1/2 -translate-y-1/2 overflow-y-auto border border-[var(--color-line-strong)] bg-[var(--color-surface)] p-6 outline-none"
         >
-          <Dialog.Title className="font-mono text-lg text-[var(--color-ink)]">
+          <Dialog.Title className="text-lg text-[var(--color-ink)]">
             New artifact
           </Dialog.Title>
         <p className="mt-1 text-sm text-[var(--color-muted)]">
@@ -276,7 +276,7 @@ export function NewArtifactModal({ onClose, onCreated }: NewArtifactModalProps) 
                 }}
                 className={`border px-3 py-1.5 text-sm ${
                   starter.id === option.id
-                    ? 'border-[var(--color-ink)] bg-[var(--color-ink)] font-medium text-[var(--color-ink-inverted)]'
+                    ? 'border-[var(--color-primary)] bg-[var(--color-primary)] font-medium text-[var(--color-on-primary)]'
                     : 'border-[var(--color-line)] text-[var(--color-ink)] hover:bg-[var(--color-surface-hover)]'
                 }`}
               >
@@ -395,7 +395,7 @@ export function NewArtifactModal({ onClose, onCreated }: NewArtifactModalProps) 
             <button type="button" onClick={onClose} className="border border-[var(--color-line)] px-3 py-2 text-sm text-[var(--color-ink)] hover:bg-[var(--color-surface-hover)]">
               Cancel
             </button>
-            <button type="submit" disabled={busy} className="border border-[var(--color-ink)] bg-[var(--color-ink)] px-4 py-2 text-sm font-medium text-[var(--color-ink-inverted)] hover:bg-[var(--color-ink-soft)] disabled:opacity-60">
+            <button type="submit" disabled={busy} className="border border-[var(--color-primary)] bg-[var(--color-primary)] px-4 py-2 text-sm font-medium text-[var(--color-on-primary)] hover:bg-[var(--color-primary-strong)] disabled:opacity-60">
               {busy ? 'Creating…' : 'Create artifact'}
             </button>
           </div>

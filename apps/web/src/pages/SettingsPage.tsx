@@ -96,7 +96,7 @@ const INPUT_BORDER_CLASS = 'border-[var(--color-line-strong)]';
 const INVALID_BORDER_CLASS = 'border-[var(--color-danger)]';
 const FIELD_ERROR_CLASS = 'mt-1 text-xs text-[var(--color-danger)]';
 const PRIMARY_BUTTON_CLASS =
-  'border border-[var(--color-ink)] bg-[var(--color-ink)] px-3 py-1.5 font-medium text-[var(--color-ink-inverted)] hover:bg-[var(--color-ink-soft)] disabled:opacity-60';
+  'border border-[var(--color-primary)] bg-[var(--color-primary)] px-3 py-1.5 font-medium text-[var(--color-on-primary)] hover:bg-[var(--color-primary-strong)] disabled:opacity-60';
 const NEUTRAL_BUTTON_CLASS =
   'border border-[var(--color-line)] bg-[var(--color-surface)] px-3 py-1.5 text-[var(--color-ink)] hover:bg-[var(--color-surface-hover)] disabled:opacity-60';
 const DANGER_BUTTON_CLASS =
@@ -206,11 +206,11 @@ function SettingsSection({
     <section
       id={id}
       data-testid={testId}
-      className="border border-[var(--color-line)] bg-[var(--color-surface)] p-5"
+      className="curio-card border border-[var(--color-line)] bg-[var(--color-surface)] p-5"
       aria-labelledby={headingId}
       style={anchorOffset > 0 ? { scrollMarginTop: anchorOffset } : undefined}
     >
-      <h2 id={headingId} className="font-mono text-base text-[var(--color-ink)]">
+      <h2 id={headingId} className="text-base text-[var(--color-ink)]">
         {title}
       </h2>
       {children}
@@ -862,7 +862,7 @@ export function SettingsPage({ me }: SettingsPageProps) {
 
   return (
     <div className="space-y-6">
-      <h1 className="font-mono text-2xl text-[var(--color-ink)]">Settings</h1>
+      <h1 className="text-2xl text-[var(--color-ink)]">Settings</h1>
       {me?.auth_source === 'plugin' ? (
         <p
           className="border border-[var(--color-line)] bg-[var(--color-surface)] px-3 py-2 text-sm"
@@ -909,7 +909,7 @@ export function SettingsPage({ me }: SettingsPageProps) {
               onClick={() => setThemePreference(option.value)}
               className={`flex cursor-pointer flex-col gap-1 p-3 text-sm ${
                 themePreference === option.value
-                  ? 'border-2 border-[var(--color-ink)] bg-[var(--color-surface-hover)] text-[var(--color-ink)]'
+                  ? 'border-2 border-[var(--color-primary)] bg-[var(--color-tint)] text-[var(--color-ink)]'
                   : 'border border-[var(--color-line)] text-[var(--color-ink-soft)] hover:bg-[var(--color-surface-hover)]'
               }`}
             >
@@ -1204,7 +1204,7 @@ export function SettingsPage({ me }: SettingsPageProps) {
                   type="button"
                   data-testid="copy-new-token"
                   onClick={() => void copyToClipboard(newToken).then((ok) => setCopiedToken(ok))}
-                  className="border border-[var(--color-ink)] bg-[var(--color-ink)] px-2 py-1 text-xs font-medium text-[var(--color-ink-inverted)] hover:bg-[var(--color-ink-soft)]"
+                  className="border border-[var(--color-primary)] bg-[var(--color-primary)] px-2 py-1 text-xs font-medium text-[var(--color-on-primary)] hover:bg-[var(--color-primary-strong)]"
                 >
                   {copiedToken ? 'Copied' : 'Copy'}
                 </button>
@@ -1555,7 +1555,7 @@ export function SettingsPage({ me }: SettingsPageProps) {
             data-testid="revoke-token-dialog"
             className="curio-overlay-shadow fixed left-1/2 top-1/2 z-50 w-[min(28rem,calc(100vw-2rem))] -translate-x-1/2 -translate-y-1/2 border border-[var(--color-line-strong)] bg-[var(--color-surface)] p-5 text-sm text-[var(--color-ink)] outline-none"
           >
-            <Dialog.Title className="font-mono text-base font-medium text-[var(--color-ink)]">
+            <Dialog.Title className="text-base font-semibold text-[var(--color-ink)]">
               Revoke API token
             </Dialog.Title>
             <Dialog.Description className="mt-2 text-sm text-[var(--color-muted)]">
@@ -1608,7 +1608,7 @@ export function SettingsPage({ me }: SettingsPageProps) {
             data-testid="revoke-session-dialog"
             className="curio-overlay-shadow fixed left-1/2 top-1/2 z-50 w-[min(28rem,calc(100vw-2rem))] -translate-x-1/2 -translate-y-1/2 border border-[var(--color-line-strong)] bg-[var(--color-surface)] p-5 text-sm text-[var(--color-ink)] outline-none"
           >
-            <Dialog.Title className="font-mono text-base font-medium text-[var(--color-ink)]">
+            <Dialog.Title className="text-base font-semibold text-[var(--color-ink)]">
               Revoke session
             </Dialog.Title>
             <Dialog.Description className="mt-2 text-sm text-[var(--color-muted)]">
