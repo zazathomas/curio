@@ -7,6 +7,7 @@
  */
 
 import { build, transform, type Plugin } from 'esbuild';
+import type { WorkLaneGate } from './workLimits.js';
 
 /** Bare specifiers provided by `/vendor/*` + the import map (never bundled). */
 export const VENDORED_SPECIFIERS = [
@@ -38,6 +39,21 @@ export const VENDORED_SPECIFIERS = [
 ] as const;
 
 export const VENDORED_MODULES = VENDORED_SPECIFIERS;
+
+/**
+ * Admission gate for esbuild work, wired once at composition (`createApp`). Kept as a
+ * module-level seam because publishing calls `transpile()` directly; `null` disables the
+ * cap for unit tests that only exercise the compiler.
+ */
+let transpileGate: WorkLaneGate | null = null;
+
+export function setTranspileWorkLimit(gate: WorkLaneGate | null): void {
+  transpileGate = gate;
+}
+
+export function transpileWorkLimit(): WorkLaneGate | null {
+  return transpileGate;
+}
 
 function isVendored(path: string): boolean {
   return VENDORED_SPECIFIERS.some((spec) => path === spec || path.startsWith(`${spec}/`));
@@ -584,8 +600,10 @@ export async function transpileBundle(
 }
 
 export async function transpile(input: TranspileInput): Promise<TranspileResult> {
-  if (input.files && Object.keys(input.files).length > 0) {
-    return transpileBundle(input.files, input.entrypoint);
-  }
-  return transpileSingleFile(input.content ?? '');
+  const compile = async (): Promise<TranspileResult> =>
+    input.files && Object.keys(input.files).length > 0
+      ? transpileBundle(input.files, input.entrypoint)
+      : transpileSingleFile(input.content ?? '');
+  // A saturated compiler lane refuses promptly instead of retaining unbounded esbuild work.
+  return transpileGate ? transpileGate.run(compile) : compile();
 }

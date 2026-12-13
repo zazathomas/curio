@@ -47,6 +47,7 @@ import {
 import type { ArtifactService } from './artifacts.js';
 import { ExportRetries, type ExportRetryExecution } from './exportRetries.js';
 import { buildStandaloneHtml, sanitizeRenderedHtmlSnapshot } from './standaloneHtml.js';
+import { WorkLaneGate } from './workLimits.js';
 
 export const MAX_BULK_ARTIFACTS = 200;
 export const MAX_BULK_RAW_BYTES = 64 * 1024 * 1024;
@@ -71,6 +72,10 @@ const MAX_STDIO_BYTES = 512 * 1024 * 1024;
 const MAX_STDERR_LOG_CHARS = 1_000;
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const EXPORT_RETRY_AFTER_SECONDS = 5;
+/** Hard cap on jobs waiting in the filesystem queue before submission is refused. */
+export const MAX_EXPORT_QUEUE_JOBS = 64;
+/** Hard cap on bytes retained by queue/outbox files; stale entries are swept before this is enforced. */
+export const MAX_EXPORT_QUEUE_BYTES = 256 * 1024 * 1024;
 
 type WorkerFailureReason = 'timeout' | 'worker_crashed' | 'spawn_failed' | 'unreadable_result';
 
@@ -164,20 +169,36 @@ function killProcessGroup(pid: number | undefined, signal: NodeJS.Signals): void
   }
 }
 
-async function sweepStaleFiles(dir: string, maxAgeMs: number): Promise<void> {
+export interface ExportQueueRetention {
+  jobs: number;
+  bytes: number;
+}
+
+/**
+ * Sweep one queue directory past the worker budget and report what remains. Bounds both the
+ * number of retained jobs and their bytes, so a stuck consumer cannot grow the spool forever.
+ */
+export async function sweepExportQueue(dir: string, maxAgeMs: number): Promise<ExportQueueRetention> {
   const cutoff = Date.now() - maxAgeMs;
   const entries = await readdir(dir).catch(() => [] as string[]);
+  let jobs = 0;
+  let bytes = 0;
   for (const name of entries) {
     const full = path.join(dir, name);
     try {
       const info = await stat(full);
-      if (info.isFile() && info.mtimeMs < cutoff) {
+      if (!info.isFile()) continue;
+      if (info.mtimeMs < cutoff) {
         await rm(full, { force: true }).catch(() => undefined);
+        continue;
       }
+      jobs += 1;
+      bytes += info.size;
     } catch {
       // Removed concurrently.
     }
   }
+  return { jobs, bytes };
 }
 
 export interface ExportServiceDeps {
@@ -192,6 +213,8 @@ export interface ExportServiceDeps {
   vendorDir?: () => string;
   /** Durable spool for idempotent export results; defaults to `<EXPORT_QUEUE_DIR>/retries`. */
   retryDir?: () => string;
+  /** Admission gate for the whole export (preparation through worker completion); wired at composition. */
+  gate?: WorkLaneGate | undefined;
 }
 
 export interface ExportArtifactOptions {
@@ -318,9 +341,11 @@ function parsePdfOptions(value: PdfExportOptions | undefined): PdfExportOptions 
 export class ExportService {
   private readonly assetStore: AssetStore | undefined;
   private readonly retries: ExportRetries;
+  private readonly gate: WorkLaneGate;
 
   constructor(private readonly deps: ExportServiceDeps) {
     this.assetStore = deps.assetStore;
+    this.gate = deps.gate ?? WorkLaneGate.create('export');
     this.retries = new ExportRetries({
       repo: deps.repo,
       dir: () => deps.retryDir?.() ?? path.join(deps.config.EXPORT_QUEUE_DIR, 'retries'),
@@ -506,7 +531,19 @@ export class ExportService {
     await mkdir(outbox, { recursive: true });
 
     const staleAgeMs = Math.max(this.config.EXPORT_WORKER_TIMEOUT_MS * 2, 5 * 60_000);
-    await sweepStaleFiles(outbox, staleAgeMs).catch(() => undefined);
+    const inboxRetention = await sweepExportQueue(inbox, staleAgeMs).catch(() => ({ jobs: 0, bytes: 0 }));
+    const outboxRetention = await sweepExportQueue(outbox, staleAgeMs).catch(() => ({ jobs: 0, bytes: 0 }));
+    const retainedBytes = inboxRetention.bytes + outboxRetention.bytes;
+    // Bounded queue retention: refuse submission while the spool is at its job/byte ceiling.
+    this.gate.reportRetained(retainedBytes);
+    if (inboxRetention.jobs >= MAX_EXPORT_QUEUE_JOBS || retainedBytes >= MAX_EXPORT_QUEUE_BYTES) {
+      throw this.gate.reject('queue_full', {
+        queue_jobs: inboxRetention.jobs + outboxRetention.jobs,
+        queue_bytes: retainedBytes,
+        job_limit: MAX_EXPORT_QUEUE_JOBS,
+        byte_limit: MAX_EXPORT_QUEUE_BYTES,
+      });
+    }
 
     const tmpJobFile = path.join(inbox, `.${job.job_id}.job.json.tmp`);
     const jobFile = path.join(inbox, `${job.job_id}.job.json`);
@@ -532,6 +569,9 @@ export class ExportService {
       await rm(tmpJobFile, { force: true }).catch(() => undefined);
       await rm(jobFile, { force: true }).catch(() => undefined);
       await rm(resultFile, { force: true }).catch(() => undefined);
+      const inboxRemaining = await sweepExportQueue(inbox, staleAgeMs).catch(() => ({ jobs: 0, bytes: 0 }));
+      const outboxRemaining = await sweepExportQueue(outbox, staleAgeMs).catch(() => ({ jobs: 0, bytes: 0 }));
+      this.gate.reportRetained(inboxRemaining.bytes + outboxRemaining.bytes);
     }
   }
 
@@ -632,6 +672,17 @@ export class ExportService {
 
   /** Authorize and export one artifact version (EX-2, EX-3). */
   async exportArtifact(
+    actor: Actor,
+    slug: string,
+    options: ExportArtifactOptions,
+    idempotencyKey?: string,
+  ): Promise<ExportOutput> {
+    // The slot covers preparation, the durable claim and the worker run; it is released on
+    // success, exception, timeout and queued wait alike.
+    return this.gate.run(() => this.exportArtifactOnce(actor, slug, options, idempotencyKey));
+  }
+
+  private async exportArtifactOnce(
     actor: Actor,
     slug: string,
     options: ExportArtifactOptions,
@@ -957,6 +1008,14 @@ export class ExportService {
 
   /** Bulk ZIP of the caller's artifacts (EX-2). Never hold a database transaction over worker I/O. */
   async exportBulk(
+    actor: Actor,
+    options: { scope?: 'mine' | 'shared' } = {},
+    idempotencyKey?: string,
+  ): Promise<ExportOutput> {
+    return this.gate.run(() => this.exportBulkOnce(actor, options, idempotencyKey));
+  }
+
+  private async exportBulkOnce(
     actor: Actor,
     options: { scope?: 'mine' | 'shared' } = {},
     idempotencyKey?: string,

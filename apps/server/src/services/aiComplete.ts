@@ -40,6 +40,7 @@ import type { MetricsRegistry } from './browserChecks.js';
 import { capabilityBlocked, ServiceError, authenticationRequired } from './errors.js';
 import type { PolicyService } from './policy.js';
 import { assertCan, loadVersion, resolveAccess } from './sharing.js';
+import type { WorkLaneGate, WorkLease } from './workLimits.js';
 
 export interface AiCompleteDeps {
   repo: Repo;
@@ -48,6 +49,8 @@ export interface AiCompleteDeps {
   logger: Logger;
   /** Label-free counters for reservation and usage discrepancies. */
   metrics?: MetricsRegistry;
+  /** Admission gate for upstream streams; wired at composition with the shared limits. */
+  gate?: WorkLaneGate | undefined;
   /** Injectable fetch so tests can run a mock OpenAI-compatible upstream. */
   fetchImpl?: typeof fetch;
   now?: () => number;
@@ -90,6 +93,9 @@ export const DEFAULT_MAX_TOKENS = 1024;
 
 /** Wall-clock ceiling for one upstream exchange, headers through the last streamed frame. */
 export const AI_UPSTREAM_TIMEOUT_MS = 120_000;
+
+/** Hard byte ceiling for one upstream completion stream (retained text + SSE framing). */
+export const MAX_AI_UPSTREAM_BYTES = 4 * 1024 * 1024;
 
 /**
  * Framing tokens charged per message (role delimiters and the message open/close markers),
@@ -237,6 +243,9 @@ export class AiCompleteService {
     }
 
     const userId = actor.userId;
+    // Admit the stream before reserving budget or calling upstream: a saturated instance
+    // must refuse promptly, and the slot stays held until the stream settles (or aborts).
+    const lease = this.deps.gate ? await this.deps.gate.acquire() : null;
     const estimatedInputTokens = estimateRequestInputTokens(input);
     const requestedOutputTokens = Math.min(
       Math.max(input.max_tokens ?? DEFAULT_MAX_TOKENS, 1),
@@ -245,8 +254,15 @@ export class AiCompleteService {
     const limit = this.deps.config.USER_DAILY_TOKENS;
     const now = this.deps.now?.() ?? Date.now();
     const day = utcDay(now);
-    const budget = await this.reserveBudget(userId, day, limit, estimatedInputTokens, requestedOutputTokens, now);
+    let budget: Awaited<ReturnType<AiCompleteService['reserveBudget']>>;
+    try {
+      budget = await this.reserveBudget(userId, day, limit, estimatedInputTokens, requestedOutputTokens, now);
+    } catch (error) {
+      lease?.release('failed');
+      throw error;
+    }
     if (!budget.ok) {
+      lease?.release('cancelled');
       throw new ServiceError(
         429,
         'budget_exceeded',
@@ -271,6 +287,7 @@ export class AiCompleteService {
     } catch (error) {
       // Nothing was generated, so nothing is charged and the audit log records no call.
       await settlement.settle(0);
+      lease?.release(options.signal?.aborted ? 'cancelled' : 'failed');
       if (options.signal?.aborted) throw cancelled();
       this.deps.logger.warn('ai_complete_upstream_error', {
         message: (error as Error).message,
@@ -283,6 +300,7 @@ export class AiCompleteService {
     }
     if (!upstream.ok || !upstream.body) {
       await settlement.settle(0);
+      lease?.release('failed');
       throw new ServiceError(
         502,
         'model_unavailable',
@@ -303,6 +321,7 @@ export class AiCompleteService {
       reserved: budget.totalReserved,
       estimatedInputTokens,
       signal: options.signal,
+      lease,
     };
     return {
       artifact: access.artifact,
@@ -380,14 +399,15 @@ export class AiCompleteService {
     context: StreamContext,
     body: ReadableStream<Uint8Array>,
   ): AsyncGenerator<AiEvent> {
-    const { actor, userId, artifact, version, model, limit, settlement, signal } = context;
+    const { actor, userId, artifact, version, model, limit, settlement, signal, lease } = context;
     let completionChars = 0;
     let usage: AiUsage | null = null;
     let endedEarly: Error | null = null;
+    let finished = false;
     let remaining = 0;
     let actual: AiUsage = { prompt_tokens: 0, completion_tokens: 0, total_tokens: 0 };
     try {
-      for await (const chunk of this.readUpstream(body, signal)) {
+      for await (const chunk of this.readUpstream(body, signal, (bytes) => lease?.retain(bytes))) {
         // Keep usage from a combined frame even if the consumer cancels at the yield.
         if (chunk.usage) usage = chunk.usage;
         if (chunk.text.length > 0) {
@@ -395,6 +415,7 @@ export class AiCompleteService {
           yield { type: 'delta', text: chunk.text };
         }
       }
+      finished = true;
     } catch (error) {
       endedEarly = error instanceof Error ? error : new Error(String(error));
     } finally {
@@ -408,41 +429,52 @@ export class AiCompleteService {
         completion_tokens: completionTokens,
         total_tokens: context.estimatedInputTokens + completionTokens,
       };
-      remaining = await settlement.settle(actual.total_tokens);
-      const discrepancy = actual.total_tokens - context.reserved;
-      if (this.deps.metrics) {
-        if (discrepancy !== 0) this.deps.metrics.increment(AI_METRICS.usageDiscrepancies);
-        if (usageSource === 'estimated') this.deps.metrics.increment(AI_METRICS.usageEstimated);
+      try {
+        remaining = await settlement.settle(actual.total_tokens);
+        const discrepancy = actual.total_tokens - context.reserved;
+        if (this.deps.metrics) {
+          if (discrepancy !== 0) this.deps.metrics.increment(AI_METRICS.usageDiscrepancies);
+          if (usageSource === 'estimated') this.deps.metrics.increment(AI_METRICS.usageEstimated);
+        }
+        await recordAudit(this.deps.repo, {
+          ts: this.deps.now?.() ?? Date.now(),
+          actorType: actor.via === 'agent' ? 'agent' : 'human',
+          actorId: userId,
+          action: 'ai.complete',
+          artifactId: artifact.id,
+          ip: actor.ip,
+          userAgent: actor.userAgent,
+          sessionId: actor.sessionId,
+          // Metadata only: never prompts, completions, or keys (RT-6).
+          details: {
+            slug: artifact.slug,
+            version: version.version,
+            model,
+            prompt_tokens: actual.prompt_tokens,
+            completion_tokens: actual.completion_tokens,
+            total_tokens: actual.total_tokens,
+            byok: context.byok,
+            remaining,
+            estimated_input_tokens: context.estimatedInputTokens,
+            reserved_tokens: context.reserved,
+            usage_discrepancy: discrepancy,
+            usage_source: usageSource,
+            aborted: endedEarly !== null || signal?.aborted === true,
+          },
+        });
+      } finally {
+        // The slot is released only after the reservation is settled and the audit row is
+        // written; bookkeeping errors can never leak capacity, and completion, failure,
+        // aborts and timeouts all return to baseline.
+        lease?.release(finished ? 'completed' : endedEarly && !signal?.aborted ? 'failed' : 'cancelled');
       }
-      await recordAudit(this.deps.repo, {
-        ts: this.deps.now?.() ?? Date.now(),
-        actorType: actor.via === 'agent' ? 'agent' : 'human',
-        actorId: userId,
-        action: 'ai.complete',
-        artifactId: artifact.id,
-        ip: actor.ip,
-        userAgent: actor.userAgent,
-        sessionId: actor.sessionId,
-        // Metadata only: never prompts, completions, or keys (RT-6).
-        details: {
-          slug: artifact.slug,
-          version: version.version,
-          model,
-          prompt_tokens: actual.prompt_tokens,
-          completion_tokens: actual.completion_tokens,
-          total_tokens: actual.total_tokens,
-          byok: context.byok,
-          remaining,
-          estimated_input_tokens: context.estimatedInputTokens,
-          reserved_tokens: context.reserved,
-          usage_discrepancy: discrepancy,
-          usage_source: usageSource,
-          aborted: endedEarly !== null || signal?.aborted === true,
-        },
-      });
     }
 
-    if (endedEarly) throw interrupted();
+    if (endedEarly) {
+      // A bounded-response refusal is our own stable error; transport details stay hidden.
+      if (endedEarly instanceof ServiceError && endedEarly.code === 'ai_response_too_large') throw endedEarly;
+      throw interrupted();
+    }
     yield { type: 'done', usage: actual, remaining, limit, model };
   }
 
@@ -488,12 +520,14 @@ export class AiCompleteService {
   private async *readUpstream(
     body: ReadableStream<Uint8Array>,
     signal?: AbortSignal,
+    onBytes?: (total: number) => void,
   ): AsyncGenerator<{ text: string; usage: AiUsage | null }> {
     const reader = body.getReader();
     const decoder = new TextDecoder();
     const abortWatch = signal ? rejectOnAbort(signal) : null;
     const pending: string[] = [];
     const maxFrameChars = 1024 * 1024;
+    let totalBytes = 0;
     const parser = createParser({
       maxBufferSize: maxFrameChars,
       onEvent({ data }) {
@@ -507,6 +541,11 @@ export class AiCompleteService {
     try {
       for (;;) {
         const { value, done } = await (abortWatch ? Promise.race([reader.read(), abortWatch.promise]) : reader.read());
+        if (!done && value) {
+          totalBytes += value.byteLength;
+          if (totalBytes > MAX_AI_UPSTREAM_BYTES) throw upstreamResponseTooLarge(totalBytes);
+          onBytes?.(totalBytes);
+        }
         // Flush a final unterminated event at EOF, including a trailing standalone CR.
         parser.feed(done ? decoder.decode() + '\n\n' : decoder.decode(value, { stream: true }));
         for (const data of pending) {
@@ -544,6 +583,7 @@ interface StreamContext {
   reserved: number;
   estimatedInputTokens: number;
   signal: AbortSignal | undefined;
+  lease: WorkLease | null;
 }
 
 /**
@@ -575,6 +615,15 @@ function interrupted(): ServiceError {
     502,
     'ai_complete_interrupted',
     'The completion stream ended early before the model finished.',
+  );
+}
+
+function upstreamResponseTooLarge(observed: number): ServiceError {
+  return new ServiceError(
+    502,
+    'ai_response_too_large',
+    `The model endpoint sent more than the ${MAX_AI_UPSTREAM_BYTES}-byte limit for one completion stream (observed ${observed} bytes). Lower the output length (max_tokens) or ask the operator to check the model endpoint.`,
+    { limit: MAX_AI_UPSTREAM_BYTES, observed, retry_after: 5 },
   );
 }
 

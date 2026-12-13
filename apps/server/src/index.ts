@@ -63,6 +63,8 @@ import { HandoffService } from './services/handoff.js';
 import { BrowserCheckService } from './services/browserChecks.js';
 import { DependencyService } from './services/dependencies.js';
 import { createAssetStore } from './services/assetStore.js';
+import { WorkLimits } from './services/workLimits.js';
+import { setTranspileWorkLimit } from './services/transpile.js';
 import { scimRoutes } from './routes/scim.js';
 import { loadIdentityPlugin } from './auth/plugins/loader.js';
 import type { CurioIdentityPlugin } from './auth/plugins/types.js';
@@ -107,6 +109,8 @@ export interface AppDeps {
   limiter: RateLimiter;
   logger: Logger;
   metrics: Metrics;
+  /** Per-instance admission caps for exports, transpilation, AI streams and connectors. */
+  workLimits: WorkLimits;
   startedAt: number;
   ownsDb: boolean;
   /** Flipped by graceful shutdown: fails `/readyz` and ends live SSE streams. */
@@ -252,6 +256,9 @@ export async function createApp(options: CreateAppOptions): Promise<CurioApp> {
   const identity = identityPlugin ? new IdentityService({ repo, config, logger }) : null;
 
   const metrics = new Metrics();
+  // Bounded per-instance admission: each costly lane gets slots, a wait queue and metrics.
+  const workLimits = WorkLimits.create({ metrics });
+  setTranspileWorkLimit(workLimits.gate('transpile'));
   const email = new EmailService(config, logger);
   // AD-2: reconciliation notifies affected owners (SMTP, or the plugin when SMTP is off).
   const broker = new Broker();
@@ -346,6 +353,7 @@ export async function createApp(options: CreateAppOptions): Promise<CurioApp> {
     logger,
     artifacts,
     assetStore,
+    gate: workLimits.gate('export'),
     // Read per export so VENDOR_DIR changes apply without a restart in tests.
     vendorDir: () => process.env.VENDOR_DIR ?? vendorDir,
   });
@@ -375,8 +383,8 @@ export async function createApp(options: CreateAppOptions): Promise<CurioApp> {
       config.BACKUP_DIR ??
       (config.SQLITE_PATH && config.SQLITE_PATH !== ':memory:' ? path.join(path.dirname(config.SQLITE_PATH), 'backups') : null),
   });
-  const aiComplete = new AiCompleteService({ repo, policy, config, logger, metrics });
-  const connectors = new ConnectorService({ repo, policy, config, logger });
+  const aiComplete = new AiCompleteService({ repo, policy, config, logger, metrics, gate: workLimits.gate('ai') });
+  const connectors = new ConnectorService({ repo, policy, config, logger, gate: workLimits.gate('connector') });
   const retention = new RetentionService({
     repo,
     broker,
@@ -659,6 +667,7 @@ export async function createApp(options: CreateAppOptions): Promise<CurioApp> {
     limiter,
     logger,
     metrics,
+    workLimits,
     startedAt: Date.now(),
     ownsDb,
     readiness: new ReadinessGate(),
