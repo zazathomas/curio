@@ -141,16 +141,22 @@ function tightenMarkdownHtml(root: Element): void {
   }
 }
 
-export function sanitizedNodes(html: string): Node[] {
+export function sanitizedNodes(html: string, resolveImage?: (src: string) => string): Node[] {
   const clean = DOMPurify.sanitize(html, markdownHtmlPolicy());
   const parsed = new DOMParser().parseFromString(clean, 'text/html');
   tightenMarkdownHtml(parsed.body);
+  if (resolveImage) {
+    for (const image of parsed.body.querySelectorAll('img[src]')) {
+      const src = image.getAttribute('src');
+      if (src) image.setAttribute('src', resolveImage(src));
+    }
+  }
   return Array.from(parsed.body.childNodes).map((node) => document.importNode(node, true));
 }
 
 /** Replace a container's children with sanitized nodes. */
-export function renderSanitizedInto(container: Element, html: string): void {
-  container.replaceChildren(...sanitizedNodes(html));
+export function renderSanitizedInto(container: Element, html: string, resolveImage?: (src: string) => string): void {
+  container.replaceChildren(...sanitizedNodes(html, resolveImage));
 }
 
 /**

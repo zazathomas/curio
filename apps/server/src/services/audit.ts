@@ -52,17 +52,20 @@ export interface AuditContext {
 
 /** Append one audit entry inside a serialized transaction. */
 export async function recordAudit(repo: Repo, input: AuditInput): Promise<number> {
+  return repo.transaction((tx) => appendAuditWithinTransaction(tx, input));
+}
+
+/** The caller owns the write transaction. Take the chain lock before observing the head. */
+export async function appendAuditWithinTransaction(tx: Repo, input: AuditInput): Promise<number> {
   // Stamp the HTTP request id into details so an audit row can be matched to its log lines.
   const requestId = getRequestId();
   const details =
     requestId && (input.details === undefined || input.details === null || !('request_id' in input.details))
       ? { ...(input.details ?? {}), request_id: requestId }
       : input.details;
-  return repo.transaction(async (tx) => {
-    await tx.acquireChainLock(tx);
-    const head = await tx.latestAudit();
-    return tx.insertAuditRaw({ ...input, details, prevHash: nextPrevHash(head) });
-  });
+  await tx.acquireChainLock(tx);
+  const head = await tx.latestAudit();
+  return tx.insertAuditRaw({ ...input, details, prevHash: nextPrevHash(head) });
 }
 
 /** Fire-and-forget variant for paths that must not fail on audit errors (never used for security events). */

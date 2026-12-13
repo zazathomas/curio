@@ -422,9 +422,12 @@ export function ArtifactPage({ me }: ArtifactPageProps) {
   } = editorActions;
 
   const canSubscribeEvents = Boolean(me?.authenticated || artifact?.public);
-  const { agentProgress } = useArtifactLiveEvents({
+  const { agentProgress, preview } = useArtifactLiveEvents({
     slug,
     enabled: canSubscribeEvents,
+    previewVersion: isCollab && me?.authenticated && artifact?.role && artifact.slug === slug &&
+      requestedVersion === undefined && !editing && !rawOpen && !error && !revoked
+      ? version?.version ?? null : null,
     refs,
     setLiveVersion: history.setLiveVersion,
     refreshComments: refreshCommentsOnly,
@@ -1832,10 +1835,13 @@ export function ArtifactPage({ me }: ArtifactPageProps) {
         </Suspense>
       ) : (
         <div ref={viewerRef} data-artifact-canvas className="flex-1">
+          {preview !== null && preview !== version.content ? (
+            <p className="px-3 py-1 text-xs text-[var(--color-muted)]" data-print-hide>Live edits · not yet published as a version</p>
+          ) : null}
           {checksPanel ?? (
             <ViewerSwitch
               artifact={artifact}
-              version={version}
+              version={preview === null ? version : { ...version, content: preview }}
               url={`${window.location.origin}/a/${artifact.slug}`}
               maxDownloadBytes={MAX_DOWNLOAD_BYTES}
               editing={isBoard ? Boolean(canEdit && !isHistoricalVersion) : editing}

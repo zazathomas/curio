@@ -10,7 +10,7 @@ Connect your Curio server to give the chat access to its MCP tools. Then install
 
 ## ChatGPT web
 
-OpenAI documents full custom MCP support for Business and Enterprise/Edu workspaces. Pro supports read/fetch access only. Workspace owners or admins may need to grant **Create plugins with MCPs**, create the connection themselves, or publish it to the workspace before members can use it. See [OpenAI’s custom MCP guide](https://help.openai.com/en/articles/12584461-connecting-custom-mcp-servers-in-chatgpt) for current plan and role limits.
+OpenAI documents full custom MCP support for Business and Enterprise/Edu workspaces. Workspace owners or admins may need to grant **Create plugins with MCPs**, create the connection themselves, or publish it to the workspace before members can use it. See [OpenAI’s custom MCP guide](https://help.openai.com/en/articles/12584461-connecting-custom-mcp-servers-in-chatgpt) for current plan and role limits.
 
 ### Add the custom MCP server
 
@@ -22,8 +22,8 @@ Curio has been tested as a custom MCP connection in ChatGPT web. If ChatGPT can�
 
 ### Install the Curio skill
 
-1. Open [Curio’s `SKILL.md` on GitHub](https://github.com/zazathomas/curio/blob/main/skills/curio/SKILL.md), select **Raw**, and save it as `SKILL.md`.
-2. In [ChatGPT Plugins](https://chatgpt.com/plugins), open **Skills → Add → Upload from your computer**. Select the skill file. A single file contains the core workflow; to include the optional references, upload the `curio.zip` layout below. If you have **Create with editor** instead, create a skill named `curio` and copy the description and instructions from `SKILL.md` into the editor.
+1. In Curio, open **Owned → Getting started → Connect an agent → ChatGPT Web**. Download `SKILL.md` for the core instructions or `curio.zip` to include references. Review the files before uploading.
+2. In [ChatGPT Plugins](https://chatgpt.com/plugins), select **Skills → Add → Upload from your computer**. Choose a format the file picker accepts. If needed, use [Create with editor](https://chatgpt.com/skills/editor) and copy the name, description and instructions from `SKILL.md`. OpenAI documents the upload flow but does not guarantee the same file formats in every workspace.
 3. Wait for the upload scan and check that Curio appears under **Installed**. If the Skills tab or upload option is missing, see [Skills in ChatGPT](https://help.openai.com/en/articles/20001066-skills-in-chatgpt) or ask your workspace admin. OpenAI lists skills for eligible Business, Enterprise, Healthcare, and Edu workspaces; skill availability is separate from custom MCP access.
 
 ## Claude web
@@ -32,7 +32,7 @@ Anthropic lists remote custom connectors on Free, Pro, Max, Ultra, Team, and Ent
 
 ### Add the custom connector
 
-1. Open [Customize → Connectors](https://claude.ai/customize/connectors). Select **+ Add → Custom → Web**, or **+ Add → Add custom connector** if that is what your account shows.
+1. Open [Connectors](https://claude.ai/customize/connectors). Select **Add → Add custom connector**, choose **Web** if prompted, enter the server URL and continue.
 2. Enter **Curio** and your `https://…/mcp` URL. Under **Sign-in method**, select **OAuth**. Under **OAuth client**, choose **Automatic registration (DCR)**, also labeled **Register automatically**. Curio advertises dynamic client registration and uses PKCE with public clients; its built-in OAuth does not support Claude’s published client identity (CIMD).
 3. Select **Add**, then **Connect** if prompted. Sign in to Curio, review the scopes, and approve. In a new chat, open **+ → Connectors** (or **Plugins**) and enable **Curio** for the conversation.
 
@@ -40,7 +40,7 @@ If OAuth discovery fails, Claude also supports a fixed bearer token. In Curio, c
 
 ### Install the Curio skill
 
-1. Zip the portable skill directory, including `references/`, so the chat can open supporting guides when needed. From the repo root:
+1. In Curio, open **Owned → Getting started → Connect an agent → Claude Web** and download `curio.zip`. Keep the archive intact. To make the same layout from a source checkout instead, run this from the repo root:
 
    ```sh
    (cd skills && zip -r ../curio.zip curio/SKILL.md curio/references)
@@ -54,9 +54,11 @@ If OAuth discovery fails, Claude also supports a fixed bearer token. In Curio, c
    ```
 
 2. Enable **Code execution and file creation** in [Claude’s capability settings](https://claude.ai/settings/capabilities) if needed. Workspace policy may control this setting and skill uploads.
-3. Open [Customize → Skills](https://claude.ai/customize/skills), select **+ → Create skill → Upload a skill**, and upload `curio.zip`. Enable the skill if it is not already enabled. See [Use skills in Claude](https://support.claude.com/en/articles/12512180-use-skills-in-claude) and [Anthropic’s packaging guide](https://support.claude.com/en/articles/12512198-how-to-create-custom-skills).
+3. Open [Claude Skills](https://claude.ai/customize/skills/yours), select **Add → Upload skill** (or **Upload plugin**), choose `curio.zip` and finish the upload. Turn the skill on. In the older **Customize → Skills** interface, use **+ → Create skill → Upload a skill**. See [Anthropic’s current upload instructions](https://claude.com/docs/skills/how-to).
 
 ## Verify the connection and skill
+
+Use the guide’s verification prompt in a new chat. Compare the returned email and server URL. A recent `curio_whoami` check can come from any host on your account. It cannot confirm that a skill loaded or that a particular chat can publish. Check the skill in the host before ticking the manual confirmation in Curio.
 
 - Start with a read: “Use Curio to list the artifacts I can access.” Check that it invokes `curio_list` rather than guessing. You can also ask `curio_whoami` which Curio identity and scopes are active.
 - With a write-capable connection, try: “Create a short project kickoff checklist as a Markdown artifact in Curio and give me its link.” Open the returned URL to confirm it was published. A read-only ChatGPT connection cannot run this test.

@@ -5,7 +5,7 @@ description: Publish reusable deliverables (reports, dashboards, prototypes, dec
 
 # Curio
 
-Use only tools and arguments **advertised by this connection** (visibility depends on credential scopes and artifact role). Never bypass missing tools/scopes via REST or another credential; state what you cannot do. Call `curio_whoami` only to diagnose scopes, limits, capabilities, or vendored libraries.
+Use only tools and arguments **advertised by this connection** (visibility depends on credential scopes and artifact role). Never bypass missing tools/scopes via REST or another credential; state what you cannot do. Call `curio_whoami` to verify a connection during setup or diagnose scopes, limits, capabilities, or vendored libraries.
 
 ## Design craft (make every artifact astonishing)
 
@@ -61,7 +61,7 @@ A `text/html` or `application/vnd.curio.react` publish never proves browser star
 
 ## Portable copies and recovery
 
-Moving an artifact between deployments is a signed-in human CLI operation, not an MCP tool: `curio-mcp export <slug> --out <file>` writes a bounded `curio.portable` v1 ZIP and `curio-mcp import <file>` creates a fresh private v1 owned by the signed-in account. `--history` and `--comments` add archive-only records; they are never restored as live history or comments. The archive carries current source, clean image assets and inert dependency pins only — no grants, roles, capabilities, connectors, storage, proposals, checks, credentials or compiled JS. Import re-validates and republishes under destination policy and restores no privilege. An export needs live download rights; an import needs an unrestricted write credential. Never treat an archive as a permission backup or a way around scopes.
+Moving an artifact between deployments is a signed-in human CLI operation, not an MCP tool: `curio-mcp export <slug> --out <file>` writes a bounded `curio.portable` v1 ZIP and `curio-mcp import <file>` creates a fresh private v1 owned by the signed-in account. `--history` and `--comments` add archive-only records; they are never restored as live history or comments. The archive carries current source, clean image assets and inert dependency pins only — no grants, roles, capabilities, connectors, storage, proposals, checks, credentials or compiled JS. Import re-validates and republishes under destination policy and restores no privilege. Both directions share the export queue for admission and honor the smaller of 25 MiB and the server's `MAX_DOWNLOAD_BYTES`. Check the destination before retrying an import whose response was lost. An export needs live download rights; an import needs an unrestricted write credential. Never treat an archive as a permission backup or a way around scopes.
 
 If the connector reports a lost session, it re-initializes and replays only subscriptions the server still authorizes; do not retry a mutation whose connection failed after sending. Capacity refusals after a replacement are retried by the connector, not by resending the write.
 

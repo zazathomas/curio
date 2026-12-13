@@ -7,8 +7,8 @@
  * injectable client so tests never touch the network.
  */
 
-import { createHash } from 'node:crypto';
-import { mkdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { createHash, randomUUID } from 'node:crypto';
+import { mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import type { AppConfig } from '../config.js';
 import { ServiceError } from './errors.js';
@@ -40,7 +40,14 @@ export class LocalFsAssetStore implements AssetStore {
   async put(sha256: string, bytes: Uint8Array): Promise<void> {
     const filePath = this.pathFor(sha256);
     await mkdir(path.dirname(filePath), { recursive: true });
-    await writeFile(filePath, bytes, { mode: 0o640 });
+    // Readers of an existing content hash must never observe a truncated concurrent PUT.
+    const temporary = filePath + '.' + randomUUID() + '.tmp';
+    try {
+      await writeFile(temporary, bytes, { mode: 0o640, flag: 'wx' });
+      await rename(temporary, filePath);
+    } finally {
+      await rm(temporary, { force: true });
+    }
   }
 
   async get(sha256: string): Promise<Uint8Array> {

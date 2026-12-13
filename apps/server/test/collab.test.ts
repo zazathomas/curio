@@ -6,7 +6,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 import WebSocket from 'ws';
 import * as Y from 'yjs';
 import { createHarness, jsonRequest, type Harness } from './helpers.js';
-import { createArtifact, grant, mintToken, signIn, webRequest, type Session } from './support.js';
+import { agentRequest, createArtifact, grant, mintToken, signIn, webRequest, type Session } from './support.js';
 import {
   percentile,
   startTestServer,
@@ -200,6 +200,36 @@ describe('collaboration WebSocket security (ED-2, AC-6)', () => {
 });
 
 describe('persistence and snapshots (VS-5)', () => {
+  it('keeps autosaves out of public, agent and revoked reads and follows the exact committed parent', async () => {
+    const { owner, slug, id } = await start({ POLICY_PUBLIC_LINKS: 'true' });
+    const h = harness!;
+    const reader = await signIn(h, 'preview-reader@example.com');
+    const visitor = await signIn(h, 'public-visitor@example.com');
+    await grant(h, id, reader.email, 'viewer');
+    const path = `/api/v1/artifacts/${slug}`;
+    const preview = path + '/live-preview';
+    const editor = await connect(slug, owner.cookie);
+    editor.appendParagraph('private room draft');
+    await expect.poll(() => h.repo.collabPreview(id, 1)).toContain('private room draft');
+    const live = await webRequest(h, reader, preview);
+    expect(live.headers.get('cache-control')).toContain('no-store');
+    expect(live.body).toMatchObject({ version: 1, content: expect.stringContaining('private room draft') });
+    expect((await webRequest(h, reader, path)).text).not.toContain('private room draft');
+    const token = await mintToken(h, owner.userId, ['curio:read', 'curio:write']);
+    expect((await agentRequest(h, token, preview)).status).toBe(403);
+    expect((await agentRequest(h, token, '/api/v1/inbox/library-events')).status).toBe(403);
+    await h.repo.setArtifactPublic(id, true, Date.now());
+    expect((await jsonRequest(h.app, preview)).status).toBe(401);
+    expect((await webRequest(h, visitor, preview)).status).toBe(403);
+    await webRequest(h, owner, path + '/revoke', { method: 'POST', body: { emails: [reader.email] } });
+    expect((await webRequest(h, reader, preview)).status).toBe(403);
+    const saved = await webRequest(h, owner, path + '/snapshot', { method: 'POST', body: {} });
+    expect(saved.body).toMatchObject({ version: 2 });
+    expect((await webRequest(h, owner, preview)).body).toEqual({ version: 2, content: null });
+    editor.appendParagraph('after snapshot');
+    await expect.poll(() => h.repo.collabPreview(id, 2)).toContain('after snapshot');
+  });
+
   it('autosaves within 500 ms and materializes periodic snapshots', async () => {
     const { owner, slug, id } = await start({ COLLAB_SNAPSHOT_INTERVAL_MS: '1200' });
     const client = await connect(slug, owner.cookie);

@@ -250,6 +250,9 @@ export class ArtifactReads {
     }
     const emails = await this.ctx.repo.allEmailsForUser(actor.userId);
     const groupIds = await groupIdsForActor(this.ctx.repo, actor);
+    if (query.scope === 'shared' && actor.via === 'web' && (actor.sessionId || actor.authSource === 'local_dev')) {
+      await this.ctx.repo.activateGrantsForEmails(emails, Date.now());
+    }
     const folderMap = await folderRoleMap(this.ctx.repo, emails, Date.now(), groupIds);
 
     // `scope: "folder"` lists one folder; the caller must reach it directly or by grant.

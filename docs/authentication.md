@@ -268,6 +268,8 @@ export default {
 
 ## Invite Delivery: Magic Link or SSO Notice
 
+An existing signed-in browser session can pick up a new email grant by opening **Shared with me** or the artifact. Only exact primary emails and verified aliases qualify. A bearer token cannot accept an invitation. This does not consume a magic link or change the sign-in policy.
+
 Sharing an artifact by email creates a pending grant and tells the recipient. There are two ways to tell them (`AUTH-7`):
 
 | Delivery | What the recipient gets | How they sign in |

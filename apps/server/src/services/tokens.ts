@@ -71,8 +71,27 @@ export function normalizeArtifactScope(raw: string[] | undefined): string[] | nu
   return slugs;
 }
 
+/** Record a real MCP identity check, not a login, tool discovery or REST token use. */
+export async function recordMcpCheck(repo: Repo, actor: Actor): Promise<void> {
+  if (actor.via === 'agent' && actor.userId && actor.tokenId) {
+    await repo.recordMcpCheck(actor.userId, actor.tokenId, Date.now());
+  }
+}
+
 export class TokenService {
   constructor(private readonly deps: TokenServiceDeps) {}
+
+  async connectionStatus(actor: Actor) {
+    if (actor.via !== 'web' || !actor.userId) throw accessDenied();
+    const now = Date.now();
+    const { oauthAuthorized, checkedAt, method, scopes, restricted } = await this.deps.repo.mcpConnection(actor.userId, now);
+    return {
+      oauth_authorized: oauthAuthorized,
+      check: checkedAt !== null && checkedAt > now - 10 * 60_000
+        ? { at: checkedAt, method, can_create: !restricted && scopes.includes(SCOPE.WRITE) }
+        : null,
+    };
+  }
 
   async list(user: User): Promise<ApiToken[]> {
     return this.deps.repo.listTokens(user.id);

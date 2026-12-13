@@ -209,6 +209,37 @@ async function seedOwnedRange(h: Harness, ownerId: string, prefix: string, total
 }
 
 describe('MCP server (AI-1..AI-8)', () => {
+  it('reports only recent MCP identity checks for the browser account and live credential', async () => {
+    const h = harness = await createHarness();
+    const owner = await signIn(h, 'setup@example.com');
+    const other = await signIn(h, 'other@example.com');
+    const path = '/api/v1/tokens/connection';
+    const check = (cookie: string) => jsonRequest(h.app, path, { headers: { cookie: `curio_session=${cookie}` } });
+    // Another active token has write permission, but it did not perform the check.
+    await issueToken(h, owner.userId, ['curio:read', 'curio:write']);
+    const token = await issueToken(h, owner.userId, ['curio:read']);
+    const headers = { authorization: `Bearer ${token}` };
+    expect((await jsonRequest(h.app, path, { headers })).status).toBe(403);
+    const session = await openSession(h, token);
+    await rpc(h, token, 'tools/list', {}, session);
+    expect((await check(owner.cookie)).body).toEqual({ oauth_authorized: false, check: null });
+    const result = await call(h, token, session, 'curio_whoami');
+    expect(result.isError).toBe(false);
+    const status = await check(owner.cookie);
+    expect(status.headers.get('cache-control')).toContain('no-store');
+    expect(status.body).toEqual({ oauth_authorized: false, check: { method: 'static', at: expect.any(Number), can_create: false } });
+    expect((await check(other.cookie)).body).toEqual({ oauth_authorized: false, check: null });
+    const row = await h.repo.findTokenByHash(hashToken(token));
+    await h.repo.recordMcpCheck(owner.userId, row!.id, Date.now() - 601_000);
+    expect((await check(owner.cookie)).body).toEqual({ oauth_authorized: false, check: null });
+    await call(h, token, session, 'curio_whoami');
+    await h.repo.revokeToken(owner.userId, row!.id, Date.now());
+    expect((await check(owner.cookie)).body).toEqual({ oauth_authorized: false, check: null });
+    const restricted = await issueToken(h, owner.userId, ['curio:read', 'curio:write'], ['existing-artifact']);
+    await call(h, restricted, await openSession(h, restricted), 'curio_whoami');
+    expect((await check(owner.cookie)).body).toMatchObject({ check: { can_create: false } });
+  });
+
   it('requires a bearer token and returns an actionable 401', async () => {
     harness = await createHarness();
     const res = await harness.app.fetch(

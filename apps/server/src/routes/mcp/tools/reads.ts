@@ -5,6 +5,7 @@
 
 import { z } from 'zod';
 import { validateBundlePath } from '@curio/shared';
+import { recordMcpCheck } from '../../../services/tokens.js';
 import { ServiceError } from '../../../services/errors.js';
 import {
   hasBoundedRead,
@@ -315,6 +316,7 @@ export const readHandlers: Partial<Record<McpToolName, ToolHandler>> = {
 
   async curio_whoami(ctx) {
     const policy = await ctx.deps.policy.get();
+    await recordMcpCheck(ctx.deps.repo, ctx.actor);
     return ok({
       user: { id: ctx.actor.userId, email: ctx.actor.email },
       token: { id: ctx.actor.tokenId, name: ctx.actor.tokenName, scopes: ctx.actor.scopes },

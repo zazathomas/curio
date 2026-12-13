@@ -86,6 +86,18 @@ export async function loadViewerDescriptor(
       includeContent: true,
       includeComments: false,
     });
+    // Preserve authored bytes and hashes. Only advertise clean assets owned by this
+    // artifact whose IDs occur in a document's stored local image references.
+    const version = full.version;
+    if (version && (version.type === 'text/markdown' || version.type === 'application/vnd.curio.slides') &&
+        version.content?.includes('/assets/')) {
+      const clean = await cleanAssetIds(deps.repo, full.id);
+      const referenced = new Set<string>();
+      for (const match of version.content.matchAll(/\/api\/v1\/artifacts\/[a-z0-9-]+\/assets\/([A-Za-z0-9_-]+)/g)) {
+        if (match[1] && clean.has(match[1])) referenced.add(match[1]);
+      }
+      if (referenced.size) full.version = { ...version, local_asset_ids: [...referenced] };
+    }
     return {
       artifact: { ...full, url: absoluteUrl(deps.config, full.slug) },
       render_doc: null,

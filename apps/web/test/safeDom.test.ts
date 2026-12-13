@@ -151,7 +151,7 @@ describe('MarkdownViewer sanitization wiring', () => {
   it('removes the weaker duplicate DOMPurify pass from MarkdownViewer', () => {
     expect(viewer).not.toContain("from 'dompurify'");
     expect(viewer).not.toContain('DOMPurify.sanitize');
-    expect(viewer).toContain('renderSanitizedInto(node, html)');
+    expect(viewer).toContain('renderSanitizedInto(node, html, resolveImage)');
   });
 
   it('wraps sanitized Markdown in a stacking-isolated, contained box', () => {

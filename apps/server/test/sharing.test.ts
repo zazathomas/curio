@@ -450,6 +450,32 @@ describe('public links, comments and revocation (AC-4, AC-6, CO-3)', () => {
     expect(String((res.body as { message: string }).message)).toContain('POLICY_PUBLIC_LINKS');
   });
 
+  it('accepts only eligible invitations for the signed-in browser’s exact verified addresses', async () => {
+    const h = harness = await createHarness();
+    const owner = await signIn(h, 'live-share-owner@example.com');
+    const user = await signIn(h, 'live-share-reader@example.com');
+    const alias = 'verified-reader@example.com';
+    await h.repo.insertAlias({ userId: user.userId, email: alias, verifiedAt: Date.now() });
+    const artifact = await createArtifact(h, owner.cookie);
+    const path = `/api/v1/artifacts/${artifact.slug}`;
+    const headers = { cookie: `curio_session=${user.cookie}` };
+    const token = await createAgentToken(h, user.userId, alias, ['curio:read']);
+    const bearer = { authorization: `Bearer ${token}` };
+    const future = Date.now() + 60_000;
+    const row = { id: crypto.randomUUID(), artifactId: artifact.id, folderId: null, principalKind: 'email' as const,
+      principal: alias, role: 'viewer', status: 'pending' as const, invitedBy: owner.userId, invitedAt: Date.now(), acceptedAt: null };
+    await h.repo.upsertGrant({ ...row, expiresAt: Date.now() - 1 });
+    expect((await jsonRequest(h.app, path, { headers })).status).toBe(403);
+    await h.repo.upsertGrant({ ...row, expiresAt: future });
+    expect((await jsonRequest(h.app, path, { headers: bearer })).status).toBe(403);
+    await jsonRequest(h.app, '/api/v1/artifacts?scope=shared', { headers: bearer });
+    expect((await h.repo.findGrant(artifact.id, alias))?.status).toBe('pending');
+    await h.repo.upsertGrant({ ...row, id: crypto.randomUUID(), principal: 'verified-reader+tag@example.com', expiresAt: future });
+    expect((await jsonRequest(h.app, path, { headers })).status).toBe(200);
+    expect(await h.repo.findGrant(artifact.id, alias)).toMatchObject({ status: 'active', expiresAt: future });
+    expect((await h.repo.findGrant(artifact.id, 'verified-reader+tag@example.com'))?.status).toBe('pending');
+  });
+
   it('revoking a grant blocks the very next request and closes the SSE stream', async () => {
     harness = await createHarness();
     const owner = await signIn(harness, 'rev-owner@example.com');

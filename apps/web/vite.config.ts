@@ -1,6 +1,7 @@
 import { fileURLToPath } from 'node:url';
 import { defineConfig, type Rollup } from 'vite';
 import react from '@vitejs/plugin-react';
+import { skillDownloads } from './skillDownloads';
 import tailwindcss from '@tailwindcss/vite';
 
 /**
@@ -107,7 +108,7 @@ const manualChunks: Rollup.GetManualChunk = (id) => {
 };
 
 export default defineConfig({
-  plugins: [react(), tailwindcss()],
+  plugins: [react(), tailwindcss(), skillDownloads()],
   resolve: {
     alias: [
       // Bundle @curio/shared from source so the web build never needs a prior shared build.

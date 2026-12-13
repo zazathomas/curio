@@ -23,6 +23,8 @@ import { useToast } from '../components/ToastProvider';
 import { useAnnounce } from '../components/LiveAnnouncer';
 import { preloadArtifactPage } from '../App';
 
+const GettingStarted = lazy(() => import('../components/GettingStarted.tsx'));
+
 const LazyNewArtifactModal = lazy(() =>
   import('../components/NewArtifactModal').then((m) => ({ default: m.NewArtifactModal })),
 );
@@ -32,6 +34,7 @@ const LazySaveAsTemplateDialog = lazy(() =>
 
 export interface PageProps {
   me: MeResponse | null;
+  baseUrl?: string | undefined;
 }
 
 export type Scope = 'mine' | 'shared' | 'public' | 'session' | 'folder' | 'templates';
@@ -194,7 +197,20 @@ export function emptyStateForScope(scope: Scope, filtersActive: boolean): EmptyS
 }
 
 /** Gallery: tabs, folders, grid/table views, bulk actions, starring, and tags (WEB-1, AC-7, UI-UX U4). */
-export function GalleryPage({ me }: PageProps) {
+export function GalleryPage({ me, baseUrl }: PageProps) {
+  const guideKey = `curio:setup:${me?.user?.id}`;
+  const [guideOpen, setGuideOpen] = useState<boolean | null>(() => {
+    try {
+      const saved = localStorage.getItem(guideKey);
+      return saved === null ? null : saved === 'open';
+    } catch { return null; }
+  });
+  const [ownedLoaded, setOwnedLoaded] = useState(false);
+  const guideToggle = useRef<HTMLButtonElement>(null);
+  const toggleGuide = useCallback((open: boolean) => {
+    setGuideOpen(open);
+    try { localStorage.setItem(guideKey, open ? 'open' : 'closed'); } catch { /* In-memory only. */ }
+  }, [guideKey]);
   /* UI-UX U3: the scope is URL-addressable so the command palette and deep links
      can land directly on a tab (/?scope=mine, /?scope=shared, ...). Folders use
      ?folder=<id>. Both derive from the URL; tabs and folder clicks rewrite it. */
@@ -235,6 +251,7 @@ export function GalleryPage({ me }: PageProps) {
   const [grantEmail, setGrantEmail] = useState('');
   const [grantRole, setGrantRole] = useState('viewer');
   const [cursor, setCursor] = useState<string | null>(null);
+  const [sharingChanged, setSharingChanged] = useState(false);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
@@ -319,25 +336,36 @@ export function GalleryPage({ me }: PageProps) {
   }, [loadFolders]);
 
   const load = useCallback(
-    async (nextCursor: string | null = null, append = false) => {
+    async (nextCursor: string | null = null, append = false, limit = 20) => {
       if (!me?.authenticated) return;
       const seq = ++loadSeqRef.current;
       setLoading(true);
       setError(null);
       try {
-        const result = await api.listArtifacts({
+        const filters = {
           scope,
           ...(debouncedQuery.trim() ? { query: debouncedQuery.trim() } : {}),
           ...(type ? { type } : {}),
           ...(debouncedTag.trim() ? { tag: debouncedTag.trim().toLowerCase() } : {}),
           ...(starredOnly ? { starred: true } : {}),
           ...(scope === 'folder' && selectedFolder ? { folder_id: selectedFolder } : {}),
-          limit: 20,
-          cursor: nextCursor,
-        });
-        if (loadSeqRef.current !== seq) return;
-        setItems((current) => (append ? [...current, ...result.artifacts] : result.artifacts));
-        setCursor(result.next_cursor);
+        };
+        // A background reconciliation must not discard pages the reader already loaded.
+        const rows: ArtifactSummary[] = [];
+        let cursor = nextCursor;
+        do {
+          const result = await api.listArtifacts({ ...filters, limit: Math.min(100, limit - rows.length), cursor });
+          if (loadSeqRef.current !== seq) return;
+          rows.push(...result.artifacts);
+          cursor = result.next_cursor;
+          if (!result.artifacts.length) break;
+        } while (cursor && rows.length < limit);
+        setItems((current) => (append ? [...current, ...rows] : rows));
+        setCursor(cursor);
+        if (scope === 'mine' && !debouncedQuery.trim() && !debouncedTag.trim() && !type && !starredOnly && !append) {
+          setOwnedLoaded(true);
+          setGuideOpen((current) => current ?? (rows.length === 0));
+        }
       } catch (err) {
         if (loadSeqRef.current !== seq) return;
         if (err instanceof ApiError && err.status === 403) setError('You do not have access to this view.');
@@ -352,8 +380,48 @@ export function GalleryPage({ me }: PageProps) {
   useEffect(() => {
     setItems([]);
     setCursor(null);
+    setOwnedLoaded(false);
     void load(null, false);
   }, [load]);
+
+  // A user stream carries invalidations only. Re-run the current authorized query,
+  // including filters, rather than inserting an unverified row into the gallery.
+  const library = useRef({ scope, load, loadFolders, count: items.length });
+  library.current = { scope, load, loadFolders, count: items.length };
+  useEffect(() => {
+    if (scope === 'shared') setSharingChanged(false);
+  }, [scope]);
+  useEffect(() => {
+    if (!me?.authenticated) return;
+    const source = new EventSource('/api/v1/inbox/library-events');
+    let timer: number | undefined;
+    const reconcile = () => {
+      window.clearTimeout(timer);
+      timer = window.setTimeout(() => {
+        const current = library.current;
+        if (current.scope !== 'shared' && current.scope !== 'folder') return;
+        void current.load(null, false, Math.max(20, current.count));
+        void current.loadFolders();
+      }, 80);
+    };
+    const changed = () => {
+      if (library.current.scope !== 'shared') setSharingChanged(true);
+      if (library.current.scope !== 'shared' && library.current.scope !== 'folder') void library.current.loadFolders();
+      reconcile();
+    };
+    source.addEventListener('ready', reconcile);
+    source.addEventListener('library_changed', changed);
+    window.addEventListener('focus', reconcile);
+    const fallback = window.setInterval(() => {
+      if (!document.hidden && source.readyState !== EventSource.OPEN) reconcile();
+    }, 15_000);
+    return () => {
+      source.close();
+      window.clearTimeout(timer);
+      window.clearInterval(fallback);
+      window.removeEventListener('focus', reconcile);
+    };
+  }, [me?.authenticated]);
 
   /* Drop selections that are no longer visible when the list changes. */
   useEffect(() => {
@@ -677,6 +745,7 @@ export function GalleryPage({ me }: PageProps) {
     );
   }
 
+  const showSetup = scope === 'mine' && !filtersActive && ownedLoaded;
   const tabs: { id: Scope; label: string }[] = [
     { id: 'mine', label: 'Owned' },
     { id: 'shared', label: 'Shared with me' },
@@ -695,14 +764,45 @@ export function GalleryPage({ me }: PageProps) {
             Everything agents and teammates publish, versioned at a stable URL.
           </p>
         </div>
-        <button
-          type="button"
-          onClick={() => setCreating(true)}
-          className="ml-auto border border-[var(--color-ink)] bg-[var(--color-ink)] px-4 py-2 text-sm font-medium text-[var(--color-ink-inverted)] hover:bg-[var(--color-ink-soft)]"
-        >
-          New artifact
-        </button>
+        <div className="ml-auto flex flex-wrap gap-2">
+          {showSetup ? (
+            <button
+              type="button"
+              className="border border-[var(--color-line)] px-3 py-2 text-sm hover:bg-[var(--color-surface-hover)]"
+              ref={guideToggle}
+              aria-expanded={Boolean(guideOpen)}
+              onClick={() => toggleGuide(!guideOpen)}
+            >
+              {guideOpen ? 'Hide guide' : 'Getting started'}
+            </button>
+          ) : null}
+          <button
+            type="button"
+            onClick={() => setCreating(true)}
+            className="border border-[var(--color-ink)] bg-[var(--color-ink)] px-4 py-2 text-sm font-medium text-[var(--color-ink-inverted)] hover:bg-[var(--color-ink-soft)]"
+          >
+            New artifact
+          </button>
+        </div>
       </div>
+
+      {sharingChanged && scope !== 'shared' ? (
+        <p role="status" className="text-sm">Sharing changed.{' '}
+          <button type="button" className="underline" onClick={() => { clearFilters(); setScope('shared'); }}>View shared artifacts</button>
+        </p>
+      ) : null}
+      {showSetup && guideOpen && me.user ? (
+        <Suspense fallback={<p role="status">Loading guide…</p>}>
+          <GettingStarted
+            user={me.user}
+            baseUrl={baseUrl}
+            items={items}
+            refresh={load}
+            dismiss={() => { toggleGuide(false); guideToggle.current?.focus(); }}
+            remember={() => toggleGuide(true)}
+          />
+        </Suspense>
+      ) : null}
 
       <div className="grid gap-4 lg:grid-cols-[17rem_minmax(0,1fr)]">
         <FolderTree

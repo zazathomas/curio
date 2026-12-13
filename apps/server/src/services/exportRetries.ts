@@ -22,8 +22,7 @@ import { sql } from 'drizzle-orm';
 import { EXPORT_FORMATS, type ExportFormat } from '@curio/shared';
 import type { Repo } from '../db/repo.js';
 import type { AuditInput } from '../db/types.js';
-import { getRequestId } from '../requestContext.js';
-import { nextPrevHash, recordAudit as appendAuditRow } from './audit.js';
+import { appendAuditWithinTransaction, recordAudit as appendAuditRow } from './audit.js';
 import { ServiceError, authenticationRequired, invalidRequest, payloadTooLarge } from './errors.js';
 import {
   IDEMPOTENCY_KEY_MAX_LENGTH,
@@ -458,7 +457,7 @@ export class ExportRetries {
       // The claim already names the job; keep that identity even if a caller-supplied
       // reference tried to replace it.
       ready.job_id = jobId;
-      if (audit) await this.appendAudit(tx, audit);
+      if (audit) await appendAuditWithinTransaction(tx, audit);
       await tx.setIdempotencyRecordReference(
         fingerprint.principalId,
         fingerprint.operation,
@@ -603,16 +602,5 @@ export class ExportRetries {
   private async recordAudit(input: AuditInput): Promise<void> {
     // Non-keyed exports keep the pre-idempotency behavior: one audit row after the export.
     await appendAuditRow(this.repo, input);
-  }
-
-  private async appendAudit(tx: Repo, input: AuditInput): Promise<void> {
-    const requestId = getRequestId();
-    const details =
-      requestId && (input.details === undefined || input.details === null || !('request_id' in input.details))
-        ? { ...(input.details ?? {}), request_id: requestId }
-        : input.details;
-    await tx.acquireChainLock(tx);
-    const head = await tx.latestAudit();
-    await tx.insertAuditRaw({ ...input, details, prevHash: nextPrevHash(head) });
   }
 }

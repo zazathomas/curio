@@ -13,6 +13,7 @@ import { rm } from 'node:fs/promises';
 export const TEST_POSTGRES_URL = process.env.TEST_DATABASE_URL;
 
 export interface HarnessOptions {
+  workLimitOverrides?: Parameters<typeof createApp>[0]['workLimitOverrides'];
   env?: Record<string, string | undefined>;
   /** Force a dialect regardless of TEST_DATABASE_URL. */
   dialect?: 'sqlite' | 'postgres';
@@ -129,6 +130,7 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
     config,
     db,
     logger: options.logger ?? createLogger('silent'),
+    workLimitOverrides: options.workLimitOverrides,
     ...(options.peer ? { peerResolver: () => options.peer ?? { address: null, port: null } } : {}),
   });
   return {

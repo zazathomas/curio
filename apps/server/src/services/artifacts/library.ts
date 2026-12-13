@@ -17,6 +17,7 @@ import {
 import type { Actor } from '../../context.js';
 import type { ArtifactAsset } from '../../db/types.js';
 import { recordAudit } from '../audit.js';
+import { checkAssetCopy } from '../assetLifecycle.js';
 import { uuid } from '../crypto.js';
 import { ServiceError, accessDenied, invalidRequest, notFound } from '../errors.js';
 import { assertCan, loadVersion, resolveAccess } from '../sharing.js';
@@ -372,6 +373,7 @@ export class ArtifactLibrary {
     }));
 
     await this.ctx.repo.transaction(async (tx) => {
+      await checkAssetCopy(tx, sourceAssets, actor.userId!, policy);
       await tx.insertArtifact({
         id: artifactId,
         slug: newSlug,
@@ -510,6 +512,7 @@ export class ArtifactLibrary {
     }));
 
     await this.ctx.repo.transaction(async (tx) => {
+      await checkAssetCopy(tx, templateAssets, actor.userId!, policy);
       await tx.insertArtifact({
         id: artifactId,
         slug: newSlug,

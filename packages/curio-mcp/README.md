@@ -4,9 +4,11 @@ The Curio connector and human CLI. It forwards a host's stdio MCP session to a C
 server over Streamable HTTP, and it signs in with OAuth 2.1 so the same saved profile can
 be reused by any host.
 
+These instructions describe the connector built from this checkout. The published `curio-mcp@1.0.0` requires `CURIO_URL` and `CURIO_TOKEN` for stdio; it does not include top-level `doctor`. From the repository root after `pnpm install` and `pnpm build`:
+
 ```bash
-npx -y curio-mcp login --url https://curio.example.com
-npx -y curio-mcp doctor --url https://curio.example.com
+node packages/curio-mcp/dist/cli.js login --url https://curio.example.com
+node packages/curio-mcp/dist/cli.js doctor --url https://curio.example.com
 ```
 
 ## Connect a host
@@ -20,8 +22,8 @@ requests (including `HL-2` elicitation) back to the host.
 {
   "mcpServers": {
     "curio": {
-      "command": "npx",
-      "args": ["-y", "curio-mcp"],
+      "command": "node",
+      "args": ["/absolute/path/to/curio/packages/curio-mcp/dist/cli.js"],
       "env": { "CURIO_URL": "https://curio.example.com" }
     }
   }
@@ -86,8 +88,7 @@ search or an `if_sha256` unchanged preflight instead of the whole bundle; contin
 cursors retain the version, file and ending line. Repeat the search query for search pages.
 Successful bounded pages fit 256 KiB including both JSON-RPC representations. `curio_diff summary:true` omits hunk
 text, and `curio_patch if_sha256` preflights the parent. Source, manifest and search
-results are fenced as untrusted data. Limits and measured costs are in
-`docs/performance-baselines.md` and `docs/agents.md`.
+results are fenced as untrusted data. See the [agent guide](../../docs/agents.md#bounded-reads--safe-retries) for limits and examples.
 
 ## Human commands
 
@@ -108,7 +109,7 @@ npx -y curio-mcp import quiet-harbor.curio.zip --json
 `POST /api/v1/artifacts/:slug/portable`; `curio-mcp import` uploads one to
 `POST /api/v1/artifacts/import` as a fresh private v1.
 
-- **Bounds:** 25 MiB in either direction. Export streams into a temporary file beside
+- **Bounds:** 25 MiB in either direction, or less if the server's `MAX_DOWNLOAD_BYTES` is lower. Both directions share the export admission lane. Export streams into a temporary file beside
   `--out`, verifies the declared content type, refuses `206` partial responses, `fsync`s
   and links the file into place; an existing `--out` is never overwritten and a failed
   transfer leaves no partial file. Import reads one file descriptor, checks the size before
@@ -128,8 +129,7 @@ npx -y curio-mcp import quiet-harbor.curio.zip --json
 The ZIP profile is deliberately narrow: STORE-only, UTF-8 regular files, no directories,
 links, encryption, extra fields or comments. The server codec validates every header,
 offset, CRC, size, path and digest before any byte is exposed. See
-[Phase 4 verification](../../docs/phase4-verification.md#43-portable-archives) for the full
-contract and the A-to-B evidence.
+[Portable archives](../../docs/production-readiness.md#portable-archives) for the transfer limits and destination policy.
 
 When a replica is replaced, the connector sees a marked `404`
 (`X-Curio-Mcp-Session: not-found`), re-initializes, replays only still-authorized

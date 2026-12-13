@@ -33,6 +33,7 @@ const STORAGE_WRITE_PATH = /^\/api\/v1\/artifacts\/[^/]+\/storage\/[^/]+\/?$/;
 const STORAGE_JSON_OVERHEAD = 256 * 1024;
 
 export interface BodyLimitPolicy {
+  MAX_DOWNLOAD_BYTES?: number;
   MAX_CONTENT_BYTES: number;
   MAX_ASSET_BYTES: number;
   MAX_STORAGE_VALUE_BYTES: number;
@@ -61,7 +62,9 @@ export function bodyLimitFor(kind: Exclude<BodyLimitKind, null>, policy: BodyLim
     case 'storage':
       return { limit: policy.MAX_STORAGE_VALUE_BYTES + STORAGE_JSON_OVERHEAD, knob: 'MAX_STORAGE_VALUE_BYTES' };
     case 'portable':
-      return { limit: MAX_PORTABLE_ARCHIVE_BYTES, knob: 'MAX_PORTABLE_ARCHIVE_BYTES' };
+      return policy.MAX_DOWNLOAD_BYTES !== undefined && policy.MAX_DOWNLOAD_BYTES < MAX_PORTABLE_ARCHIVE_BYTES
+        ? { limit: policy.MAX_DOWNLOAD_BYTES, knob: 'MAX_DOWNLOAD_BYTES' }
+        : { limit: MAX_PORTABLE_ARCHIVE_BYTES, knob: 'MAX_PORTABLE_ARCHIVE_BYTES' };
     default:
       return { limit: DEFAULT_BODY_LIMIT_BYTES, knob: 'request body' };
   }
@@ -77,6 +80,16 @@ export function requestBodyLimits(getPolicy: () => Promise<BodyLimitPolicy>): Mi
     if (kind === null) return next();
     const policy = await getPolicy();
     const { limit, knob } = bodyLimitFor(kind, policy);
+    // PortableService counts the actual stream under an export lease. Only reject an
+    // oversized declaration here; bodyLimit would eagerly buffer chunked ZIPs before auth.
+    if (kind === 'portable') {
+      const observed = Number(c.req.header('content-length'));
+      if (observed > limit) return c.json({
+        error: 'payload_too_large', limit, observed,
+        message: `Request body is ${observed} bytes; the limit for this endpoint is ${limit} bytes (${knob}).`,
+      }, 413);
+      return next();
+    }
     const limiter = bodyLimit({
       maxSize: limit,
       onError: (ctx: Context) => {

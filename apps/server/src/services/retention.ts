@@ -19,6 +19,7 @@ import { ServiceError } from './errors.js';
 import type { CurioIdentityPlugin } from '../auth/plugins/types.js';
 import type { PolicyService } from './policy.js';
 import type { AssetStore } from './assetStore.js';
+import { purgeWithAssets } from './assetLifecycle.js';
 
 export interface RetentionDeps {
   repo: Repo;
@@ -31,7 +32,6 @@ export interface RetentionDeps {
   policy?: PolicyService;
   /** Zero-SMTP delivery for owner notices (AUTH-6). */
   identityPlugin?: CurioIdentityPlugin | null;
-  /** Optional asset blob store for cleanup of unreferenced blobs on permanent purge. */
   assetStore?: AssetStore | undefined;
   /** Sweep interval; 0 disables the background timer (tests drive `run()` directly). */
   intervalMs?: number;
@@ -173,20 +173,7 @@ export class RetentionService {
         report.purged.push(item);
         continue;
       }
-      const assetShas = this.deps.assetStore
-        ? [...new Set((await this.deps.repo.listAssets(artifact.id)).map((a) => a.sha256))]
-        : [];
-      const claimed = await this.deps.repo.purgeArtifact(artifact.id);
-      if (!claimed) continue;
-      if (this.deps.assetStore && assetShas.length > 0) {
-        for (const sha of assetShas) {
-          if ((await this.deps.repo.countAssetsBySha(sha)) === 0) {
-            await this.deps.assetStore.delete(sha).catch((err: unknown) => {
-              this.deps.logger.warn('retention_asset_delete_failed', { sha, message: (err as Error).message });
-            });
-          }
-        }
-      }
+      if (!(await purgeWithAssets(this.deps, artifact.id))) continue;
       await this.notifyOwner(artifact, 'purged', undefined, ownerEmailById.get(artifact.ownerId));
       this.deps.broker.revokeArtifact(artifact.id, { type: 'artifact_deleted', updated_at: now });
       await this.audit('retention.purged', artifact, { retention_days: this.deps.retentionDays });

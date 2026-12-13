@@ -5,6 +5,14 @@
 
 import { bigint, bigserial, boolean, index, integer, pgTable, primaryKey, text, uniqueIndex, unique } from 'drizzle-orm/pg-core';
 
+export const assetBlobCandidates = pgTable('asset_blob_candidates', {
+  sha256: text('sha256').primaryKey(),
+  generation: text('generation').notNull(),
+  writers: integer('writers').notNull().default(0),
+  bytes: bigint('bytes', { mode: 'number' }).notNull(),
+  touchedAt: bigint('touched_at', { mode: 'number' }).notNull(),
+}, (t) => [index('asset_blob_candidates_age').on(t.touchedAt, t.sha256)]);
+
 export const users = pgTable('users', {
   id: text('id').primaryKey(),
   email: text('email').notNull().unique(),
@@ -71,6 +79,7 @@ export const apiTokens = pgTable(
     tokenHash: text('token_hash').notNull().unique(),
     scopesJson: text('scopes_json').notNull(),
     artifactScopeJson: text('artifact_scope_json'),
+    lastMcpCheckAt: bigint('last_mcp_check_at', { mode: 'number' }),
     createdAt: bigint('created_at', { mode: 'number' }).notNull(),
     lastUsedAt: bigint('last_used_at', { mode: 'number' }),
     expiresAt: bigint('expires_at', { mode: 'number' }),

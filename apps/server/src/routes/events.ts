@@ -255,6 +255,9 @@ export function eventsRoutes(deps: EventsDeps): Hono<AppEnv> {
                 closed = true;
                 break;
               }
+              if (event.type === 'collab_updated' && actor.via === 'web' && userId && !publicLink) {
+                if (!(await safeWriteSSE({ event: 'collab_updated', data: '{}' }))) break;
+              }
               if (event.type === 'version_updated') {
                 if (!(await safeWriteSSE({ event: 'version_updated', data: JSON.stringify(event) }))) break;
               }

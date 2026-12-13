@@ -5,6 +5,14 @@
 
 import { integer, primaryKey, sqliteTable, text, uniqueIndex, index, unique } from 'drizzle-orm/sqlite-core';
 
+export const assetBlobCandidates = sqliteTable('asset_blob_candidates', {
+  sha256: text('sha256').primaryKey(),
+  generation: text('generation').notNull(),
+  writers: integer('writers').notNull().default(0),
+  bytes: integer('bytes').notNull(),
+  touchedAt: integer('touched_at').notNull(),
+}, (t) => [index('asset_blob_candidates_age').on(t.touchedAt, t.sha256)]);
+
 export const users = sqliteTable('users', {
   id: text('id').primaryKey(),
   email: text('email').notNull().unique(),
@@ -71,6 +79,7 @@ export const apiTokens = sqliteTable(
     tokenHash: text('token_hash').notNull().unique(),
     scopesJson: text('scopes_json').notNull(),
     artifactScopeJson: text('artifact_scope_json'),
+    lastMcpCheckAt: integer('last_mcp_check_at'),
     createdAt: integer('created_at').notNull(),
     lastUsedAt: integer('last_used_at'),
     expiresAt: integer('expires_at'),

@@ -11,7 +11,6 @@ This guide covers the controls, infrastructure configuration, and verification g
 - [Bounded Work and MCP State](#bounded-work-and-mcp-state)
 - [Portable Archives](#portable-archives)
 - [Branding, Monitoring & Operations](#branding-monitoring--operations)
-- [Performance Baselines](#performance-baselines)
 - [Pre-Launch Verification Gate](#pre-launch-verification-gate)
 
 ---
@@ -94,7 +93,7 @@ Every costly lane and every MCP session/subscription is admitted against a **per
 
 | Control | Default (per process) | Refusal |
 |---|---|---|
-| Export lane | 4 concurrent, 8 queued, 15 s wait | `503 work_overloaded`, `Retry-After: 5` |
+| Export lane (including portable import/export) | 4 concurrent, 8 queued, 15 s wait | `503 work_overloaded`, `Retry-After: 5` |
 | Transpile lane | 4 concurrent, 16 queued, 10 s wait | `503 work_overloaded`, `Retry-After: 2` |
 | AI lane | 8 concurrent, 8 queued, 10 s wait | `503 work_overloaded`, `Retry-After: 5` |
 | Connector lane | 8 concurrent, 16 queued, 10 s wait | `503 work_overloaded`, `Retry-After: 5` |
@@ -116,18 +115,17 @@ Every costly lane and every MCP session/subscription is admitted against a **per
 - **What stays behind:** grants, roles, capabilities, connector tools, storage, proposals, refresh schedules, checks, credentials, signed URLs and compiled JS. Import restores no privileges; the copy is owned by the caller and private.
 - **Bounds:** 25 MiB wire and expanded; 256 entries; 128 source files/assets/dependency pins; 200 history or comment records; 1 MiB per record text; 512-character paths. Import enforces `MAX_DOWNLOAD_BYTES`, `MAX_USER_ASSET_BYTES`, destination secret scanning and path rules, and refuses without creating anything if any validation, re-encode, quota or hash check fails.
 - **ZIP profile:** STORE-only, UTF-8 names, regular files, no directories/symlinks/encryption/data descriptors/comments/extra fields. The codec validates every header, offset, CRC and digest before exposing bytes.
-- **Operations:** keep `EXPORT_QUEUE_DIR` shared if exports run in queue mode; the portable endpoints do not use the worker, but both share the same asset and secret-scanning controls. Archive records are records only; no UI restores them. A failed import rolls back its rows, but a blob staged before the failure is left as an orphan for safe collection: it is **not** deleted inline (a concurrent import may share the content hash) and nothing removes it automatically at failure time. Run an asset sweep that verifies no asset row references a hash before deleting it, and watch storage growth after repeated failed imports.
+- **Operations:** portable endpoints share the export admission lane but do not launch a worker. Enforce the smaller of 25 MiB and the deployment's `MAX_DOWNLOAD_BYTES` in both directions. Imports read the body after admission, with a 120-second upload deadline. The private copy, asset quota charge and audit append commit together. Archive history/comments are records only.
 
-**Measured Phase 4 evidence** (one-machine fixtures, not a capacity guarantee): 38 focused tests passed on SQLite and on Postgres 16, including replica replacement, overload and session/subscription admission; the 101-item fixture resolves its versions in 6 version-read statements instead of 101; and the offline two-deployment portability spec passes on SQLite and Postgres. Reproduce with:
+### Asset orphan cleanup
 
-```bash
-pnpm test:sqlite apps/server/test/phase4-export-perf.test.ts apps/server/test/phase4-overload.test.ts apps/server/test/phase4-sessions.test.ts packages/curio-mcp/test/phase4-restart.test.ts
-pnpm test:pg apps/server/test/phase4-export-perf.test.ts apps/server/test/phase4-overload.test.ts apps/server/test/phase4-sessions.test.ts packages/curio-mcp/test/phase4-restart.test.ts
-pnpm exec playwright test e2e/phase4-portability.spec.ts
-./scripts/phase4-postgres-browser.sh e2e/phase4-portability.spec.ts
-```
+Apply migration `0040_asset_blob_candidates` before running the new server. All replicas sharing the asset store must use the same database and the same journal-aware release before cleanup. Give a deployment its own asset directory or S3 prefix. Do not share it with a different deployment's database.
 
-Results, measurement caveats and still-pending external checks (load/fault testing, hostile-archive fuzzing, cross-operator transfer) are in [phase4-verification.md](phase4-verification.md).
+The server inventories eligible candidates at startup and hourly. This is a database journal, **not** a filesystem or bucket crawl. It tracks staged writes and explicit removals after migration. It cannot discover historical untracked blobs. Failed or abandoned stages have a 24-hour grace period. A deliberate delete or purge can remove its own final reference immediately when there is no outstanding stage. Shared blobs and legal-hold references are protected.
+
+As an operator, POST JSON to `/api/v1/admin/storage/orphans`. Start with `{"dry_run":true}` (also the default for `{}`). Inspect `eligible` and `bytes`, then send `{"dry_run":false}` to claim at most 50 candidates. Each claim rechecks references and coordinates with staging. Review `removed` and `failed`, repeat inventory, and investigate store errors before retrying. Apply runs are audited. Run cleanup during low traffic: each delete holds a database write transaction during one store call.
+
+Before rollout, test replica replacement under load, then move a representative artifact to a separately administered instance. Verify its source hash, private access and offline images on the destination. Test malformed archives separately and confirm a refused import leaves no artifact or quota charge.
 
 ---
 
@@ -143,21 +141,6 @@ Results, measurement caveats and still-pending external checks (load/fault testi
 3. **Audit log integrity**:
    - Run `GET /api/v1/admin/audit/verify` (or click **Verify chain** in `/admin`) on a daily schedule to confirm the SHA-256 hash chain has zero gaps or tampering.
    - Export audit logs as JSONL via `GET /api/v1/admin/audit/export` to your SIEM.
-
----
-
-## Performance Baselines
-
-Phase 1 attached server and browser baselines to the release: see [performance-baselines.md](performance-baselines.md) for the captured numbers, the fixtures they use, how to read them, and their limits.
-
-```bash
-pnpm exec tsx scripts/capture-phase1-baselines.ts --check   # server paths: lists, reads, export queue, AI ledger, reconnection
-pnpm exec playwright test e2e/perf-baselines.spec.ts        # browser: cold and warm time to usable, LCP and INP
-```
-
-- The server runner validates its own report: every metric is present and positive, sample counts match, and no title, prompt, content, email, user id, token or cookie reaches a metric label, `/metrics`, the log or the audit log. It exits non-zero otherwise.
-- Capture the baselines on the release hardware and compare them with the published ones before launch. They are a reference point, not a service-level objective.
-- Re-run both after a change to the read path, the export queue, AI metering, or the live streams.
 
 ---
 
@@ -185,8 +168,8 @@ pnpm test:e2e
 - [ ] `SECRET_SCAN_MODE=block` is active.
 - [ ] Export worker runs with `EXPORT_WORKER_MODE=queue` and no outbound network access.
 - [ ] Per-replica admission limits and `/metrics` alerts were reviewed; dashboards sum the `curio_work_*` and `curio_mcp_*` series across replicas.
-- [ ] The Phase 4 focused batch passes on SQLite and Postgres 16, and a portable export/import was verified against a separate destination.
+- [ ] A portable export/import was verified against a separate destination.
 - [ ] `ASSET_STORE=s3` (or shared persistent storage) is configured for multi-replica pods.
 - [ ] `/healthz`, `/readyz`, `/metrics`, and daily `/api/v1/admin/audit/verify` alerts are wired to monitoring.
-- [ ] The Phase 1 baseline runner (`--check`) and the browser performance spec pass on release hardware, and their numbers were compared with [performance-baselines.md](performance-baselines.md).
+- [ ] Check gallery transfer size and viewer performance on representative hardware with `CURIO_PERF_GATE=1 pnpm test:e2e:built e2e/gallery-transfer.spec.ts e2e/viewer-performance.spec.ts`.
 - [ ] All unit, Postgres 16 parity, Playwright E2E, and Helm verification gates are green.

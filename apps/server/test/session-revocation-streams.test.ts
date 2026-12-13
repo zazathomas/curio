@@ -252,13 +252,13 @@ describe('session revocation closes live streams (AUTH-3)', () => {
     expect(phoneCollab.closed).toBeNull();
   });
 
-  it('closes the agent-inbox stream of a revoked browser session', async () => {
+  it.each(['agents/events', 'inbox/library-events'])('closes the %s stream of a revoked browser session', async (path) => {
     harness = await createHarness();
     const laptop = await signIn(harness, 'bob@example.com');
     const phone = await signIn(harness, 'bob@example.com');
     server = await startTestServer(harness.curio);
 
-    const response = await fetch(`http://127.0.0.1:${server.port}/api/v1/agents/events`, {
+    const response = await fetch(`http://127.0.0.1:${server.port}/api/v1/${path}`, {
       headers: { cookie: `curio_session=${laptop.cookie}` },
     });
     expect(response.status).toBe(200);

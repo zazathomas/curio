@@ -1,6 +1,7 @@
-import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState, type ComponentType, type ReactElement } from 'react';
+import { LocalAssetContext, localImageResolver } from '../../lib/localAssets';
+import { lazy, Suspense, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactElement } from 'react';
 import { slideAnchor, splitSlides } from '@curio/shared/slides';
-import type { ExcalidrawProps } from '@excalidraw/excalidraw/types';
+import type { ExcalidrawImperativeAPI, ExcalidrawProps } from '@excalidraw/excalidraw/types';
 import { api, type AgentRunLiveView, type ArtifactView, type CommentView, type VersionView, type RenderDoc } from '../../lib/api';
 import { ANCHOR_EVENTS } from '../../lib/anchors';
 import { renderSanitizedInto, sanitizedSvgNode } from '../../lib/safeDom';
@@ -106,13 +107,14 @@ export function MarkdownViewer({ content }: MarkdownViewerProps) {
 }
 
 function MarkdownBody({ html }: { html: string }) {
+  const resolveImage = useContext(LocalAssetContext);
   const ref = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
     const node = ref.current;
     if (!node) return;
     let cancelled = false;
-    renderSanitizedInto(node, html);
+    renderSanitizedInto(node, html, resolveImage);
     // Links open in a new tab unless they target a heading anchor in the same document.
     for (const anchor of Array.from(node.querySelectorAll<HTMLAnchorElement>('a[href]'))) {
       const href = anchor.getAttribute('href')?.trim() ?? '';
@@ -201,12 +203,12 @@ function MarkdownBody({ html }: { html: string }) {
     return () => {
       cancelled = true;
     };
-  }, [html]);
+  }, [html, resolveImage]);
 
   // CM-6: headings get stable, slugified ids so `/a/:slug#heading` works on Markdown.
   useEffect(() => {
     if (ref.current) assignHeadingIds(ref.current);
-  }, [html]);
+  }, [html, resolveImage]);
 
   // CM-6: jump to `window.location.hash` on mount and on every hash change.
   const missingAnchor = useAnchorJump(() => ref.current, { deps: [html], attempts: 2 });
@@ -776,7 +778,10 @@ function SlidesReadOnlyViewer({ content }: { content: string }) {
 }
 
 function ExcalidrawReadOnlyViewer({ content }: { content: string }) {
-  const [Excalidraw, setExcalidraw] = useState<ComponentType<ExcalidrawProps> | null>(null);
+  const [library, setLibrary] = useState<typeof import('@excalidraw/excalidraw') | null>(null);
+  const [canvas, setCanvas] = useState<ExcalidrawImperativeAPI | null>(null);
+  const Excalidraw = library?.Excalidraw;
+  const [visibleCount, setVisibleCount] = useState(0);
   const [loadError, setLoadError] = useState<string | null>(null);
 
   useEffect(() => {
@@ -784,7 +789,7 @@ function ExcalidrawReadOnlyViewer({ content }: { content: string }) {
     (window as Window & { EXCALIDRAW_ASSET_PATH?: string }).EXCALIDRAW_ASSET_PATH = '/vendor/excalidraw/';
     void Promise.all([import('@excalidraw/excalidraw'), import('@excalidraw/excalidraw/index.css')])
       .then(([mod]) => {
-        if (!cancelled) setExcalidraw(() => mod.Excalidraw);
+        if (!cancelled) setLibrary(mod);
       })
       .catch((err: Error) => {
         if (!cancelled) setLoadError(err.message);
@@ -806,6 +811,15 @@ function ExcalidrawReadOnlyViewer({ content }: { content: string }) {
     }
   }, [content]);
 
+  // Excalidraw consumes initialData once. Update the mounted scene in place so
+  // remote changes (including deletions) do not reset the reader's pan or zoom.
+  useEffect(() => {
+    if (!library || !canvas) return;
+    const elements = library.restoreElements(initialData.elements as Parameters<typeof library.restoreElements>[0], null);
+    canvas.updateScene({ elements });
+    setVisibleCount(canvas.getSceneElements().length);
+  }, [library, canvas, initialData]);
+
   if (loadError) {
     return (
       <div className="border border-[var(--color-danger)] bg-[var(--color-danger-soft)] p-4 text-sm text-[var(--color-danger)]">
@@ -823,9 +837,12 @@ function ExcalidrawReadOnlyViewer({ content }: { content: string }) {
   return (
     <div
       data-testid="excalidraw-readonly-viewer"
+      role="region"
+      aria-label={`Whiteboard: ${visibleCount} visible ${visibleCount === 1 ? 'element' : 'elements'}`}
       className="h-[calc(100dvh-3rem)] bg-[var(--color-surface)]"
     >
       <Excalidraw
+        excalidrawAPI={setCanvas}
         viewModeEnabled
         initialData={initialData as ExcalidrawProps['initialData']}
       />
@@ -870,7 +887,18 @@ function SandboxViewerSurface({
   );
 }
 
-export function ViewerSwitch({
+export function ViewerSwitch(props: ViewerSwitchProps) {
+  const { slug } = props.artifact;
+  const ids = props.version.local_asset_ids;
+  const resolve = useMemo(() => localImageResolver(slug, ids), [slug, ids]);
+  return (
+    <LocalAssetContext.Provider value={resolve}>
+      <ViewerContent {...props} />
+    </LocalAssetContext.Provider>
+  );
+}
+
+function ViewerContent({
   artifact,
   version,
   url,
@@ -926,7 +954,7 @@ export function ViewerSwitch({
     return <SlidesReadOnlyViewer content={content} />;
   }
   if (type === 'application/vnd.excalidraw+json') {
-    return <ExcalidrawReadOnlyViewer content={content} />;
+    return <ExcalidrawReadOnlyViewer key={artifact.slug} content={content} />;
   }
   if (type === 'text/html' || type === 'application/vnd.curio.react') {
     return (
@@ -996,7 +1024,7 @@ export function ViewerSwitch({
     return <CsvViewer content={content} />;
   }
   if (type === 'image/svg+xml') return <SvgViewer content={content} />;
-  if (type === 'application/vnd.curio.mermaid') return <MermaidViewer content={content} />;
+  if (type === 'application/vnd.curio.mermaid') return <MermaidViewer key={`${artifact.slug}:${version.version}`} content={content} />;
   if (type === 'application/json') return <JsonViewer content={content} />;
   if (type === 'application/vnd.curio.code') return <CodeViewer content={content} language={version.language} />;
   return <PlainViewer content={content} />;

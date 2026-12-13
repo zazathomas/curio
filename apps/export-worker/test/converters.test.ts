@@ -531,6 +531,21 @@ describe('snapshot sanitization and clean-asset inlining (EX-2)', () => {
     expect(otherSlug.match(/data:image\/png/g)).toHaveLength(5);
   });
 
+  it('inlines owned images in portable Markdown, slide and CSS print output after a slug change', () => {
+    const id = '12345678-aaaa-4444-bbbb-123456789abc';
+    const src = '/api/v1/artifacts/original-slug/assets/' + id;
+    const assets = { [id]: png };
+    for (const type of ['text/markdown', 'application/vnd.curio.slides']) {
+      const content = '![Chart](' + src + ')';
+      expect(exportHtml(artifact({ type, content, assets }))).toContain('src="' + dataUri + '"');
+      expect(exportHtml(artifact({ type, content, assets: {} }))).not.toContain(dataUri);
+    }
+    const content = '<style>.hero{background:url(' + src + ')}</style><p>' + src + '</p>';
+    const html = exportHtml(artifact({ type: 'text/html', content, assets }));
+    expect(html).toContain('url(' + dataUri + ')');
+    expect(html).toContain('<p>' + src + '</p>');
+  });
+
   it('exportHtml renders a sanitized snapshot with inlined assets, or the source document when there is none', () => {
     const snapshot =
       '<html><head><title>App</title><style>body{background:#0f172a}</style></head><body><img src="/assets/asset-1/tok" onerror="x()"><script>boot()</script><iframe src="/x"></iframe></body></html>';

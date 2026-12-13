@@ -105,6 +105,7 @@ class AppErrorBoundary extends Component<
 
 export function App() {
   const [me, setMe] = useState<MeResponse | null>(null);
+  const [baseUrl, setBaseUrl] = useState<string>();
   const [branding, setBranding] = useState<Branding | undefined>(undefined);
   const [loading, setLoading] = useState(true);
   const navigate = useNavigate();
@@ -114,6 +115,7 @@ export function App() {
     void api
       .authConfig()
       .then((authConfig) => {
+        setBaseUrl(authConfig.base_url);
         if (authConfig?.branding) setBranding(authConfig.branding);
       })
       .catch(() => null);
@@ -174,7 +176,7 @@ export function App() {
               <AppErrorBoundary authenticated={Boolean(me?.authenticated)}>
                 <Suspense fallback={<SkeletonPage />}>
                   <Routes>
-                    <Route path="/" element={<GalleryPage me={me} />} />
+                    <Route path="/" element={<GalleryPage key={me?.user?.id} me={me} baseUrl={baseUrl} />} />
                     <Route path="/a/:slug" element={<ArtifactRoute me={me} />} />
                     <Route path="/a/:slug/v/:version" element={<ArtifactRoute me={me} />} />
                     <Route path="/a/:slug/history" element={<HistoryPage me={me} />} />

@@ -1,7 +1,8 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useContext, useEffect, useRef, useState } from 'react';
 import { EditorContent, useEditor } from '@tiptap/react';
 import StarterKit from '@tiptap/starter-kit';
-import Image from '@tiptap/extension-image';
+import { LocalAssetContext } from '../../lib/localAssets';
+import { localImage } from './localImage';
 import { Markdown } from '@tiptap/markdown';
 import { api, ApiError, type CommentAnchorView } from '../../lib/api';
 import { CalloutDecorations } from '../../lib/editorExtensions';
@@ -27,10 +28,11 @@ export function TipTapMarkdownEditor({ content, onChange, readOnly = false, slug
   const [mode, setMode] = useState<'wysiwyg' | 'source'>('wysiwyg');
   const [uploadNotice, setUploadNotice] = useState<string | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const resolveImage = useContext(LocalAssetContext);
   const editor = useEditor({
     extensions: [
       StarterKit,
-      Image.configure({ inline: false, allowBase64: false }),
+      localImage(resolveImage),
       Markdown,
       // M26: `> [!NOTE]` callouts render inline while editing.
       CalloutDecorations,

@@ -146,8 +146,16 @@ export async function resolveAccess(
     }
     const emails = await repo.allEmailsForUser(actor.userId);
     const groupIds = await groupIdsForActor(repo, actor);
-    const grants = await repo.listGrants(artifact.id);
+    let grants = await repo.listGrants(artifact.id);
     const now = options.now ?? Date.now();
+    // A live browser session already proved the exact mailbox. A bearer token or a
+    // guessed +tag spelling must never accept an invitation. Re-read after races.
+    if (actor.via === 'web' && (actor.sessionId || actor.authSource === 'local_dev') && grants.some((grant) =>
+      grant.status === 'pending' && grant.principalKind === 'email' && emails.includes(grant.principal) &&
+      (grant.expiresAt === null || grant.expiresAt > now))) {
+      await repo.activateGrantsForEmails(emails, now, artifact.id);
+      grants = await repo.listGrants(artifact.id);
+    }
     const active = grants.filter(
       (grant) =>
         grant.status === 'active' &&
@@ -1150,7 +1158,7 @@ export class SharingService {
         status: current ? 'updated' : 'invited',
         expires_at: jit ? expiresAt : null,
       });
-      if (current && current.role !== role) {
+      if (current?.status === 'active' && current.role !== role) {
         roleChanges.push({ principalKind: 'group', principal: group.id, role });
       }
     }
@@ -1173,6 +1181,16 @@ export class SharingService {
     const { role, expiresAt } = plan;
     const slug = artifact.slug;
     const artifactUrl = `${this.deps.baseUrl}/a/${artifact.slug}`;
+    // Notify only after commit. A hint contains no artifact data and never changes
+    // a room's role; the recipient must still authenticate and resolve the grant.
+    for (const user of await this.deps.repo.findUsersByAnyEmails(applied.invitedEmails)) {
+      this.deps.broker.libraryChanged(user.id);
+    }
+    for (const group of plan.groups) {
+      if (applied.roleChanges.some((change) => change.principalKind === 'group' && change.principal === group.id)) continue;
+      // Adding a group grant must not downgrade an editor with a stronger direct grant.
+      for (const member of await this.deps.repo.listGroupMembers(group.id)) this.deps.broker.libraryChanged(member.userId);
+    }
     for (const { email, delivery } of applied.mail) {
       // AUTH-7: `sso` recipients get the artifact URL only; the grant activates on their
       // first OIDC / plugin sign-in. `magic_link` recipients get a single-use sign-in token.

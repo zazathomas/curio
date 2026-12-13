@@ -28,7 +28,7 @@ import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { expect, test, type APIRequestContext } from '@playwright/test';
-import { APP_ORIGIN, RENDER_ORIGIN, blockExternal, createAgentToken, signIn } from './helpers';
+import { APP_ORIGIN, RENDER_ORIGIN, blockExternal, createAgentToken, createArtifact, signIn } from './helpers';
 import {
   HttpMcpClient,
   StdioMcpClient,
@@ -84,6 +84,83 @@ async function sharing(
 
 test.describe('Phase 4 portable release workflow', () => {
   test.describe.configure({ timeout: 300_000 });
+
+  for (const [label, type] of [
+    ['Markdown', 'text/markdown'], ['Slides', 'application/vnd.curio.slides'],
+    ['HTML', 'text/html'], ['React', 'application/vnd.curio.react'],
+  ] as const) {
+    test(label + ' keeps uploaded images local without changing the source', async ({ browser, context }) => {
+      const destination = await browser.newContext();
+      try {
+        const email = 'transfer-' + label.toLowerCase() + '@example.com';
+        await signIn(context, email);
+        await signInHost(destination, email, TARGET_ORIGIN);
+        const react = type === 'application/vnd.curio.react';
+        const executable = react || type === 'text/html';
+        const { slug } = await createArtifact(context.request, {
+          type, title: label + ' source', content: react ? 'export default function App(){return <p>Draft</p>}' : '# Draft',
+        });
+        const asset = await uploadAsset(context.request, APP_ORIGIN, slug);
+        const src = asset.url;
+        const image = '<img alt="Portable badge" src="' + src + '" />';
+        const content = react ? 'export default function App(){return ' + image + '}'
+          : executable ? '<style>main{background-image:url("' + src + '")}</style><main>' + image + '</main>'
+            : '# Page\n\n![Portable badge](' + src + ')';
+        const endpoint = '/api/v1/artifacts/' + slug;
+        const updated = await context.request.put(endpoint, { headers: { origin: APP_ORIGIN }, data: { content, parent_version: 1 } });
+        expect(updated.status()).toBe(200);
+        const original = await artifactView(context.request, APP_ORIGIN, slug);
+        const archive = await context.request.post(endpoint + '/portable', { headers: { origin: APP_ORIGIN }, data: {} });
+        expect(archive.status()).toBe(200);
+        const imported = await destination.request.post(TARGET_ORIGIN + '/api/v1/artifacts/import', {
+          headers: { origin: TARGET_ORIGIN, 'content-type': 'application/zip' }, data: await archive.body(),
+        });
+        expect(imported.status()).toBe(201);
+        const copy = await imported.json() as { slug: string; url: string; content_sha256: string };
+        expect(copy.slug).not.toBe(slug);
+        expect(copy.content_sha256).toBe(original.version?.content_sha256);
+        const page = await destination.newPage();
+        const blocked: string[] = [];
+        await blockExternal(page, blocked);
+        await page.route('**/*', async (route) => {
+          const url = new URL(route.request().url());
+          if ([APP_ORIGIN, RENDER_ORIGIN].includes(url.origin) || url.pathname === src) {
+            blocked.push(url.pathname);
+            await route.abort();
+          } else await route.fallback();
+        });
+        await page.goto(copy.url);
+        const selector = 'img[alt="Portable badge"]';
+        const badge = executable ? page.frameLocator('[data-testid="artifact-frame"]').locator(selector) : page.locator(selector);
+        await expect(badge).toBeVisible();
+        await expect.poll(() => badge.evaluate((el: HTMLImageElement) => el.naturalWidth)).toBeGreaterThan(0);
+        if (type === 'text/html') {
+          const main = page.frameLocator('[data-testid="artifact-frame"]').locator('main');
+          const css = await main.evaluate((element) => getComputedStyle(element).backgroundImage);
+          expect(css).toContain('/assets/' + asset.id + '/');
+          expect(css).not.toContain(slug);
+        }
+        if (!executable) {
+          const standalone = await destination.request.post(TARGET_ORIGIN + '/api/v1/artifacts/' + copy.slug + '/export', {
+            headers: { origin: TARGET_ORIGIN }, data: { format: 'html' },
+          });
+          expect(standalone.status()).toBe(200);
+          expect(await standalone.text()).toContain('data:image/png;base64,');
+          const destPath = '/api/v1/artifacts/' + copy.slug + '/assets/' + asset.id;
+          await expect(badge).toHaveAttribute('src', destPath);
+          await page.getByTestId('enter-edit-mode').click();
+          const editor = page.getByTestId(label === 'Markdown' ? 'markdown-collab-editor' : 'slide-preview');
+          const edited = editor.locator(selector);
+          await expect(edited).toHaveAttribute('src', destPath);
+          await expect.poll(() => edited.evaluate((el: HTMLImageElement) => el.naturalWidth)).toBeGreaterThan(0);
+        }
+        expect(blocked).toEqual([]);
+        expect((await artifactView(destination.request, TARGET_ORIGIN, copy.slug)).version?.content_sha256).toBe(copy.content_sha256);
+      } finally {
+        await destination.close();
+      }
+    });
+  }
 
   test('agents revise, the browser approves, a fresh host resumes, and the CLI moves the copy offline', async ({
     page,

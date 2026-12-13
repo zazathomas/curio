@@ -132,7 +132,7 @@ Production magic-link and hybrid modes require SMTP. Without SMTP, Curio writes 
 | `MAX_USER_ASSET_BYTES` | `0` (unlimited) | Per-user total asset quota. |
 | `MAX_STORAGE_BYTES` | `5242880` (5 MiB) | KV storage quota per artifact namespace. |
 | `MAX_STORAGE_VALUE_BYTES` | `262144` (256 KiB) | Largest single KV value; `1024`–`1048576`. |
-| `MAX_DOWNLOAD_BYTES` | `26214400` (25 MiB) | Largest `window.curio.download` payload. |
+| `MAX_DOWNLOAD_BYTES` | `26214400` (25 MiB) | Largest `window.curio.download` payload. Also limits portable ZIP imports and exports to the smaller of this value and 25 MiB. |
 
 ## Collaboration & Comments
 

@@ -180,4 +180,3 @@ export function useArtifactComments(input: ArtifactCommentsInput): ArtifactComme
     resetForNavigation,
   };
 }
-

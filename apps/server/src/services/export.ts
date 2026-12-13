@@ -178,7 +178,7 @@ export interface ExportQueueRetention {
  * Sweep one queue directory past the worker budget and report what remains. Bounds both the
  * number of retained jobs and their bytes, so a stuck consumer cannot grow the spool forever.
  */
-function queueInspectionFailed(dir: string, error: unknown): ServiceError {
+function queueInspectionFailed(error: unknown): ServiceError {
   const code = (error as NodeJS.ErrnoException).code ?? 'unknown';
   return new ServiceError(
     503,
@@ -196,7 +196,7 @@ export async function sweepExportQueue(dir: string, maxAgeMs: number): Promise<E
   } catch (error) {
     // A missing queue directory is simply empty; any other failure is unsafe to ignore.
     if ((error as NodeJS.ErrnoException).code === 'ENOENT') return { jobs: 0, bytes: 0 };
-    throw queueInspectionFailed(dir, error);
+    throw queueInspectionFailed(error);
   }
   let jobs = 0;
   let bytes = 0;
@@ -208,14 +208,14 @@ export async function sweepExportQueue(dir: string, maxAgeMs: number): Promise<E
     } catch (error) {
       // The entry disappeared between readdir and stat; anything else must fail closed.
       if ((error as NodeJS.ErrnoException).code === 'ENOENT') continue;
-      throw queueInspectionFailed(full, error);
+      throw queueInspectionFailed(error);
     }
     if (!info.isFile()) continue;
     if (info.mtimeMs < cutoff) {
       try {
         await rm(full, { force: true });
       } catch (error) {
-        if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw queueInspectionFailed(full, error);
+        if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw queueInspectionFailed(error);
       }
       continue;
     }
@@ -1113,17 +1113,13 @@ export class ExportService {
     for await (const page of this.bulkCandidatePages(actor, scope)) {
       for (let offset = 0; offset < page.length; offset += BULK_VERSION_CHUNK) {
         const chunk = page.slice(offset, offset + BULK_VERSION_CHUNK);
-        if (overArtifactLimit) {
-          // The refusal names the whole scope, so keep counting the remaining candidates.
-          downloadableCount += chunk.length;
-          continue;
-        }
         const sizes = await this.loadVersionSizes(chunk);
         for (const item of chunk) {
-          downloadableCount += 1;
-          // The current version can be pruned or deleted between listing and loading; skip it quietly.
+          // Count only retained versions, even after reaching the limit. The refusal reports
+          // the exact eligible count and never reveals disappeared rows.
           const byteSize = sizes.get(versionRefKey(item.id, item.currentVersion));
           if (byteSize === undefined) continue;
+          downloadableCount += 1;
           if (accepted.length >= MAX_BULK_ARTIFACTS) {
             // Never a truncated archive: refuse before any worker job or payload read.
             overArtifactLimit = true;

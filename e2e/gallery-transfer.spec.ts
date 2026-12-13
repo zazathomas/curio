@@ -1,8 +1,5 @@
 /**
- * Gallery transfer baselines (curio-assessment.md, item 3.2).
- *
- * The Phase 1 browser fixture measures how long views take; this fixture measures what the
- * browser actually pulls over HTTP to paint the gallery on a cold load. It is deliberately not
+ * Check compressed JavaScript transfer on a cold gallery load. This is deliberately not
  * a scan of the Vite output directory: `apps/web/dist` totals include lazy editor and diagram
  * chunks the gallery never requests, and a build total is not an initial transfer.
  *
@@ -16,9 +13,6 @@
  * A script over the app's 1 KiB compression threshold must arrive with `Content-Encoding`
  * and with fewer bytes on the wire than decoded, so the measurement cannot pass on
  * uncompressed responses.
- *
- * Results print as one `GALLERY_TRANSFER` JSON line and are attached as a test annotation so a
- * run can be pasted into docs/performance-baselines.md.
  */
 
 import { expect, test, type Browser, type Request } from '@playwright/test';
@@ -26,7 +20,7 @@ import { APP_ORIGIN, createArtifact, signIn } from './helpers';
 
 const OWNER = 'perf-transfer-owner@example.com';
 const LIBRARY_SIZE = 101;
-/** The first page of the gallery; the same usable definition as the Phase 1 browser fixture. */
+/** Rows in the first page of gallery results. */
 const USABLE_ROWS = 20;
 const gate = process.env.CURIO_PERF_GATE === '1';
 const SAMPLES = Number(process.env.CURIO_PERF_SAMPLES ?? (gate ? 5 : 1));
@@ -35,7 +29,7 @@ if (!Number.isSafeInteger(SAMPLES) || SAMPLES < (gate ? 5 : 1)) {
 }
 /** The app compresses compressible responses only above this size (O-07). */
 const COMPRESSION_THRESHOLD_BYTES = 1024;
-/** Proposed Phase 3 budget: compressed initial gallery JS under 200 KiB, at p75. */
+/** Compressed initial gallery JavaScript budget at p75. */
 const BUDGET_BYTES = 200 * 1024;
 const USABLE_TIMEOUT_MS = 30_000;
 
@@ -270,7 +264,7 @@ function report(samples: ColdSample[]): void {
   test.info().annotations.push({ type: 'gallery-transfer', description: JSON.stringify(result) });
 }
 
-test.describe('gallery transfer baselines', () => {
+test.describe('gallery transfer budget', () => {
   test.describe.configure({ timeout: 300_000 });
 
   test.beforeAll(async ({ request }) => {

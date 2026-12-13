@@ -251,6 +251,8 @@ export interface ArtifactView {
 }
 
 export interface VersionView {
+  /** Viewer-only clean IDs for display-time resolution of copied image URLs. */
+  local_asset_ids?: string[];
   version: number;
   title: string;
   type: string;

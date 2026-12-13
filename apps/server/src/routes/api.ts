@@ -41,7 +41,6 @@ import {
   shareRequestSchema,
   slugSchema,
   createProposalSchema,
-  MAX_PORTABLE_ARCHIVE_BYTES,
   mergeProposalSchema,
   proposalCheckSubmitSchema,
   proposalRenderSideSchema,
@@ -117,6 +116,7 @@ import type { AgentInboxService } from '../services/agentInbox.js';
 import type { ReviewInboxService } from '../services/reviewInbox.js';
 import type { BrowserCheckService } from '../services/browserChecks.js';
 import type { DependencyService } from '../services/dependencies.js';
+import type { WorkLaneGate } from '../services/workLimits.js';
 import { PortableService } from '../services/portable.js';
 import { SubscriberLimitError, type Broker, type UserInboxEvent } from '../services/broker.js';
 import {
@@ -146,6 +146,7 @@ export interface ApiDeps {
   pendingEdits: PendingEditService;
   assets: AssetService;
   exports: ExportService;
+  exportGate: WorkLaneGate;
   policy: PolicyService;
   limiter: RateLimiter;
   logger: Logger;
@@ -262,6 +263,7 @@ export function agentRouteRule(method: string, path: string): AgentRouteRule {
   const segments = path.slice('/api/v1/'.length).split('/').filter((segment) => segment.length > 0);
   // Artifact routes are `/artifacts/:slug/:action`; everywhere else the action sits at index 1.
   const [resource, , action] = segments;
+  if (resource === 'artifacts' && action === 'live-preview') return 'human';
   if (resource === 'folders') {
     if (method === 'GET' || method === 'HEAD') return SCOPE.READ;
     return SCOPE.WRITE;
@@ -359,8 +361,11 @@ export type AgentInboxStreamDeps = Pick<
 export async function handleAgentInboxEvents(
   c: Context<AppEnv>,
   deps: AgentInboxStreamDeps,
+  channel: 'agent' | 'library' = 'agent',
 ): Promise<Response> {
   const actor = requireActor(c);
+  const library = channel === 'library';
+  let libraryChanged = false;
   const { since, skipEventId } = parseAgentInboxCursor(c);
   const keepaliveMs = deps.sseKeepaliveMs ?? deps.config.SSE_KEEPALIVE_MS ?? DEFAULT_SSE_KEEPALIVE_MS;
   const maxQueue = deps.sseMaxQueue ?? SSE_MAX_QUEUE;
@@ -397,7 +402,7 @@ export async function handleAgentInboxEvents(
     subscription = deps.broker.subscribeUser(
       actor.userId,
       (event) => {
-        if (closed) return;
+        if (closed || library) return;
         if (actor.artifactScope && !actor.artifactScope.includes(event.artifact_slug)) return;
         if (queue.length >= maxQueue) {
           queue.shift();
@@ -413,6 +418,7 @@ export async function handleAgentInboxEvents(
         onSessionRevoked: closeStream,
         tokenId: actor.tokenId ?? null,
         onTokenRevoked: closeStream,
+        ...(library ? { onLibraryChanged: () => { libraryChanged = true; notify(); } } : {}),
         maxPerUser: perUserLimit,
       },
     );
@@ -490,7 +496,7 @@ export async function handleAgentInboxEvents(
       try {
         const readyOk = await safeWriteSSE({
           event: 'ready',
-          data: JSON.stringify({
+          data: library ? '{}' : JSON.stringify({
             user_id: actor.userId,
             since,
             ts: Date.now(),
@@ -501,7 +507,7 @@ export async function handleAgentInboxEvents(
 
         // Replay recent human comments (capped at 100) + open pending edit requests across
         // every owned and shared non-public artifact accessible to this actor (paginated).
-        if (!isEnded() && !draining) {
+        if (!library && !isEnded() && !draining) {
           const replay = await deps.agentInbox.replay(actor, since, 100);
           for (const event of replay.events) {
             if (isEnded() || draining || !(await deliverEvent(event))) break;
@@ -510,7 +516,7 @@ export async function handleAgentInboxEvents(
 
         while (!isEnded() && !draining) {
           let keepaliveDue = false;
-          if (queue.length === 0) {
+          if (queue.length === 0 && !libraryChanged) {
             await new Promise<void>((resolve) => {
               wake = resolve;
               timer = setTimeout(() => {
@@ -524,6 +530,10 @@ export async function handleAgentInboxEvents(
           }
           if (isEnded()) break;
 
+          if (libraryChanged) {
+            libraryChanged = false;
+            if (!(await safeWriteSSE({ event: 'library_changed', data: '{}' }))) break;
+          }
           const pending = queue.splice(0, queue.length);
           if (dropped > 0 && pending.length > 0) {
             const missed = dropped;
@@ -587,6 +597,7 @@ export async function handleAgentInboxEvents(
 export function apiRoutes(deps: ApiDeps): Hono<AppEnv> {
   const app = new Hono<AppEnv>();
   const portable = new PortableService({
+    gate: deps.exportGate,
     repo: deps.repo,
     policy: deps.policy,
     artifacts: deps.artifacts,
@@ -873,17 +884,7 @@ export function apiRoutes(deps: ApiDeps): Hono<AppEnv> {
         { expected: 'application/zip', ...(contentType ? { observed: contentType } : {}) },
       );
     }
-    const declared = Number(c.req.header('content-length') ?? '');
-    if (Number.isFinite(declared) && declared > MAX_PORTABLE_ARCHIVE_BYTES) {
-      throw new ServiceError(
-        413,
-        'payload_too_large',
-        `Portable archive is ${declared} bytes, exceeding the ${MAX_PORTABLE_ARCHIVE_BYTES}-byte limit (MAX_PORTABLE_ARCHIVE_BYTES).`,
-        { limit: MAX_PORTABLE_ARCHIVE_BYTES, observed: declared },
-      );
-    }
-    const bytes = new Uint8Array(await c.req.arrayBuffer());
-    const result = await portable.importArtifact(actor, bytes);
+    const result = await portable.importArtifact(actor, c.req.raw.body, c.req.raw.signal);
     return c.json(result, 201);
   });
 
@@ -1902,6 +1903,8 @@ export function apiRoutes(deps: ApiDeps): Hono<AppEnv> {
   });
 
   app.get('/api/v1/agents/events', (c) => handleAgentInboxEvents(c, deps));
+  // Browser-only invalidations, sharing the user-stream revocation, limits and drain handling.
+  app.get('/api/v1/inbox/library-events', (c) => handleAgentInboxEvents(c, deps, 'library'));
 
   app.delete('/api/v1/agents/:name', async (c) => {
     const actor = requireActor(c);
@@ -1951,28 +1954,17 @@ export function apiRoutes(deps: ApiDeps): Hono<AppEnv> {
     return c.json(await deps.reviewInbox.dismissMention(actor, params.id));
   });
 
-  /** Manual "save named version" for a live co-editing room (VS-5). */
+  app.get('/api/v1/artifacts/:slug/live-preview', async (c) => {
+    c.header('Cache-Control', 'private, no-store');
+    return c.json(await deps.collab.livePreview(requireActor(c), c.req.param('slug')));
+  });
+
   app.post('/api/v1/artifacts/:slug/snapshot', async (c) => {
     const actor = requireActor(c);
     const policy = await deps.policy.get();
     const access = await resolveAccess(deps.repo, actor, c.req.param('slug'), { policy });
     assertCan(access, 'edit', policy);
-    const content = await deps.collab.currentContent(access.artifact);
-    if (content === null) {
-      throw new ServiceError(
-        409,
-        'no_active_room',
-        'No collaborative room is active for this artifact. Publish with curio_update (or open the editor) instead.',
-      );
-    }
-    const version = await deps.artifacts.commitCollabSnapshot(access.artifact, {
-      content,
-      capabilities: access.artifact.capabilities,
-      changeNote: `Named version saved by ${actor.email ?? 'a teammate'}`,
-      createdBy: actor.userId,
-      createdVia: 'web',
-      actorType: 'human',
-    });
+    const version = await deps.collab.saveNamed(access.artifact, actor);
     return c.json({
       slug: access.artifact.slug,
       saved: version !== null,
@@ -2046,6 +2038,11 @@ export function apiRoutes(deps: ApiDeps): Hono<AppEnv> {
       details: { comment_notifications: prefs.comment_notifications },
     });
     return c.json(prefs);
+  });
+
+  app.get('/api/v1/tokens/connection', async (c) => {
+    c.header('Cache-Control', 'private, no-store');
+    return c.json(await deps.tokens.connectionStatus(requireActor(c)));
   });
 
   app.get('/api/v1/tokens', async (c) => {

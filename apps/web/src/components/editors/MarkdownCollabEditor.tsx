@@ -1,7 +1,8 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
 import { EditorContent, useEditor } from '@tiptap/react';
 import StarterKit from '@tiptap/starter-kit';
-import Image from '@tiptap/extension-image';
+import { LocalAssetContext } from '../../lib/localAssets';
+import { localImage } from './localImage';
 import { Markdown } from '@tiptap/markdown';
 import Collaboration from '@tiptap/extension-collaboration';
 import CollaborationCaret from '@tiptap/extension-collaboration-caret';
@@ -122,6 +123,7 @@ export function MarkdownCollabEditor({
     };
   }, [provider]);
 
+  const resolveImage = useContext(LocalAssetContext);
   const editor = useEditor(
     {
       extensions: [
@@ -129,7 +131,7 @@ export function MarkdownCollabEditor({
           undoRedo: false,
           link: { openOnClick: false, HTMLAttributes: { rel: 'noopener noreferrer' } },
         }),
-        Image.configure({ inline: false, allowBase64: false }),
+        localImage(resolveImage),
         Markdown,
         Collaboration.configure({ document: provider.doc }),
         CollaborationCaret.configure({ provider, user }),

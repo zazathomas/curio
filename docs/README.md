@@ -6,6 +6,7 @@ Guides for using Curio, connecting coding agents, and running it for a team. The
 
 - **[Concepts (`concepts.md`)](./concepts.md)** — Artifacts, versions, grants, proposals, scopes, confirmations, and the sandbox model.
 - **[Use cases (`use-cases.md`)](./use-cases.md)** — Examples for documents, dashboards, prototypes, project boards, diagrams, data reviews, and agent handoffs.
+- [Roadmap](./roadmap.md) — Priorities for onboarding, client validation, production readiness and project workspaces.
 
 ## Connect agents
 
@@ -26,4 +27,8 @@ Guides for using Curio, connecting coding agents, and running it for a team. The
 - **[Configuration Reference (`configuration.md`)](./configuration.md)** — Every environment variable with its default, grouped by area.
 - **[Monitoring, Logging & Audit (`monitoring.md`)](./monitoring.md)** — `/healthz` & `/readyz` probes, Prometheus `/metrics` scrape config & alert rules, structured JSON log redaction, and hash-chained audit log verification & SIEM JSONL export.
 - **[Production Readiness Guide (`production-readiness.md`)](./production-readiness.md)** — Pre-launch security, Postgres 16 least-privilege setup, multi-replica assets/exports, per-replica admission limits, portable archives, monitoring, and Go/No-Go checklist.
-- **[Phase 4 Verification (`phase4-verification.md`)](./phase4-verification.md)** — Batched export reads, bounded sessions/subscriptions and work lanes, replica recovery, and the portable ZIP contract, with measured SQLite/Postgres evidence and still-pending external checks.
+- **[MCP transport](./mcp-transport.md)** — Session recovery, subscriptions, handoff resources and inline previews.
+
+## Reference
+
+- **[Product requirements](./PRD.md)** — The artifact, MCP, REST, security and operating contracts.

@@ -33,7 +33,9 @@ test.describe('image assets (CM-7)', () => {
     await expect(page.getByRole('status').filter({ hasText: 'Inserted revenue.png' })).toBeVisible({
       timeout: 15_000,
     });
-    const image = editor.locator('img');
+    // ProseMirror also inserts a src-less separator next to inline images.
+    const image = editor.getByRole('img', { name: 'revenue.png' });
+    await expect.poll(() => image.evaluate((node: HTMLImageElement) => node.naturalWidth)).toBeGreaterThan(0);
     await expect(image).toHaveAttribute('src', /\/api\/v1\/artifacts\/[^/]+\/assets\//);
 
     // The asset row is clean and served with locked-down headers.

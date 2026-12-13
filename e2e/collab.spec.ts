@@ -1,4 +1,4 @@
-import { expect, test, type APIRequestContext, type BrowserContext } from '@playwright/test';
+import { expect, test, type APIRequestContext, type Browser, type BrowserContext, type Page } from '@playwright/test';
 import { APP_ORIGIN, createArtifact, signIn } from './helpers';
 
 /**
@@ -19,7 +19,7 @@ async function shareAsEditor(
   expect(response.status(), await response.text()).toBe(200);
 }
 
-async function secondEditor(browser: BrowserContext, email: string): Promise<{ context: BrowserContext; page: Page }> {
+async function secondEditor(browser: Browser, email: string): Promise<{ context: BrowserContext; page: Page }> {
   const context = await browser.newContext();
   await signIn(context, email);
   const page = await context.newPage();
@@ -146,6 +146,12 @@ test.describe('collaborative Excalidraw (ED-2)', () => {
     });
     await shareAsEditor(context.request, artifact.slug, 'excalidraw-editor@example.com');
     const { context: editorContext, page: editorPage } = await secondEditor(browser, 'excalidraw-editor@example.com');
+    const reader = await secondEditor(browser, 'canvas-reader@example.com');
+    await shareAsEditor(context.request, artifact.slug, 'canvas-reader@example.com', 'viewer');
+    await reader.page.goto(`/a/${artifact.slug}`);
+    const passive = reader.page.getByTestId('excalidraw-readonly-viewer');
+    await expect(passive.locator('canvas').first()).toBeVisible();
+    const original = await passive.locator('canvas').first().elementHandle();
 
     await page.goto(`/a/${artifact.slug}`);
     await editorPage.goto(`/a/${artifact.slug}`);
@@ -188,6 +194,10 @@ test.describe('collaborative Excalidraw (ED-2)', () => {
     expect(drawn, 'the rectangle gesture created an element').toBe(true);
     // The second browser sees the element arrive live over the room.
     await expect(editorPage.getByTestId('excalidraw-count')).toContainText('1 element(s)', { timeout: 10_000 });
+    // No Edit mode, named snapshot or navigation: the existing canvas must actually repaint.
+    await expect(passive).toHaveAccessibleName('Whiteboard: 1 visible element');
+    expect(await original!.evaluate((node) => node.isConnected)).toBe(true);
+    await expect(reader.page.getByTestId('enter-edit-mode')).toHaveCount(0);
 
     await page.getByRole('button', { name: 'Save named version' }).click();
     await expect(page.getByRole('status').filter({ hasText: 'Saved v' })).toBeVisible({ timeout: 10_000 });
@@ -198,6 +208,13 @@ test.describe('collaborative Excalidraw (ED-2)', () => {
     const scene = JSON.parse(body.version.content) as { elements: { type: string }[] };
     expect(scene.elements.length).toBeGreaterThanOrEqual(1);
     expect(scene.elements[0]?.type).toBe('rectangle');
+    const cleared = await context.request.put(`/api/v1/artifacts/${artifact.slug}`, {
+      headers: { origin: APP_ORIGIN },
+      data: { parent_version: 2, content: JSON.stringify({ type: 'excalidraw', version: 2, elements: [], appState: {} }) },
+    });
+    expect(cleared.ok()).toBe(true);
+    await expect(passive).toHaveAccessibleName('Whiteboard: 0 visible elements');
+    await reader.context.close();
 
     await editorContext.close();
   });

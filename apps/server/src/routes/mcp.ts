@@ -187,7 +187,7 @@ export function mcpRoutes(deps: McpDeps, options: McpRouteOptions = {}): Hono<Ap
     }
 
     sessions.sweep();
-    if (options.readiness?.isDraining) {
+    const drainingResponse = () => {
       c.header('Retry-After', String(MCP_LIMIT_RETRY_AFTER_SECONDS));
       return c.json(
         {
@@ -201,16 +201,27 @@ export function mcpRoutes(deps: McpDeps, options: McpRouteOptions = {}): Hono<Ap
         },
         503,
       );
-    }
+    };
+    if (options.readiness?.isDraining) return drainingResponse();
     let parsedBody: unknown = undefined;
     if (c.req.method === 'POST') {
-      const parsed = await readMcpPostBody(c.req.raw);
-      if (!parsed.ok) {
-        return c.json(parsed.body, parsed.status);
+      // Revocation can arrive after authentication but before the body is parsed and
+      // the initialization slot exists. Hand off to the registry without an await gap.
+      let revoked = false;
+      const stop = deps.broker.onTokenRevoked((owner, token) => {
+        if (actor.tokenId && owner === actor.userId && (token === null || token === actor.tokenId)) revoked = true;
+      });
+      try {
+        const parsed = await readMcpPostBody(c.req.raw);
+        if (revoked) return c.json({ jsonrpc: '2.0', id: null, error: { code: -32001, message: 'Authentication required.' } }, 401);
+        if (!parsed.ok) return c.json(parsed.body, parsed.status);
+        parsedBody = parsed.parsedBody;
+      } finally {
+        stop();
       }
-      parsedBody = parsed.parsedBody;
     }
 
+    if (options.readiness?.isDraining) return drainingResponse();
     const requestedSession = c.req.header(MCP_SESSION_HEADER) ?? undefined;
     const existing = sessions.get(requestedSession);
     if (requestedSession !== undefined && existing === undefined) {
@@ -258,7 +269,7 @@ export function mcpRoutes(deps: McpDeps, options: McpRouteOptions = {}): Hono<Ap
     // initializations can never both take the last per-principal/per-replica slot.
     let admission: SessionAdmission;
     try {
-      admission = sessions.admit(actor.userId ?? 'agent');
+      admission = sessions.admit(actor.userId, actor.tokenId);
     } catch (error) {
       if (!(error instanceof McpSessionLimitError)) throw error;
       metrics?.increment(MCP_METRICS.sessionRejected);
@@ -285,13 +296,14 @@ export function mcpRoutes(deps: McpDeps, options: McpRouteOptions = {}): Hono<Ap
       clientName: c.req.header(CLIENT_NAME_HEADER)?.slice(0, 64) ?? actor.tokenName ?? 'mcp',
     };
     const entryRef: { current?: SessionEntry } = {};
+    let invalidated = false;
     const transport = new WebStandardStreamableHTTPServerTransport({
       sessionIdGenerator: () => crypto.randomUUID(),
       enableJsonResponse: true,
       onsessioninitialized: (sessionId) => {
         // `effective` is shared with the tool handlers and the session entry; mutate, don't copy.
         effective.clientSessionId = sessionId;
-        if (entryRef.current) admission.commit(sessionId, entryRef.current);
+        invalidated = !entryRef.current || !admission.commit(sessionId, entryRef.current);
       },
       onsessionclosed: (sessionId) => {
         sessions.close(sessionId);
@@ -317,10 +329,23 @@ export function mcpRoutes(deps: McpDeps, options: McpRouteOptions = {}): Hono<Ap
         client: effective.clientName,
       });
 
-      return await transport.handleRequest(
+      const response = await transport.handleRequest(
         c.req.raw,
         parsedBody !== undefined ? { parsedBody } : undefined,
       );
+      // An admission may have been cancelled while the SDK was connecting or handling
+      // initialize. Never return a session ID that is not owned by this registry.
+      if (invalidated || options.readiness?.isDraining ||
+          (effective.clientSessionId && sessions.get(effective.clientSessionId) !== entryRef.current)) {
+        await response.body?.cancel().catch(() => undefined);
+        if (invalidated) {
+          built.dispose();
+          await transport.close().catch(() => undefined);
+        }
+        if (options.readiness?.isDraining) return drainingResponse();
+        return c.json({ jsonrpc: '2.0', id: null, error: { code: -32001, message: 'Authentication required.' } }, 401);
+      }
+      return response;
     } finally {
       admission.release();
     }

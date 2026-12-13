@@ -6,9 +6,9 @@
  * column/identifier escaping stays dialect-correct; execution goes through the Db adapter.
  */
 
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { sql, type SQL } from 'drizzle-orm';
-import { browserCheckViewportResultSchema, proposalPatchSchema, type Capability, type PatchHunk } from '@curio/shared';
+import { browserCheckViewportResultSchema, parseScopesJson, proposalPatchSchema, type Capability, type PatchHunk } from '@curio/shared';
 import type { Db, DbBackupResult, DbHealth, Queryable } from './index.js';
 import type {
   ApiToken,
@@ -1221,6 +1221,30 @@ export class Repo {
     await this.query.run(sql`UPDATE api_tokens SET last_used_at = ${ts} WHERE id = ${id}`);
   }
 
+  async recordMcpCheck(userId: string, tokenId: string, now: number): Promise<void> {
+    await this.query.run(sql`UPDATE api_tokens SET last_mcp_check_at = ${now}
+      WHERE id = ${tokenId} AND user_id = ${userId} AND revoked_at IS NULL
+        AND (expires_at IS NULL OR expires_at > ${now})`);
+  }
+
+  async mcpConnection(userId: string, now: number) {
+    // OAuth may be authorized on another token. Keep publishing rights tied to the
+    // exact credential that passed the most recent check, never a union of grants.
+    const row = await this.query.get<Record<string, unknown>>(sql`SELECT
+        MAX(CASE WHEN kind = 'oauth' THEN 1 ELSE 0 END) OVER () AS oauth_active,
+        kind, last_mcp_check_at, scopes_json, artifact_scope_json
+      FROM api_tokens WHERE user_id = ${userId} AND revoked_at IS NULL
+        AND (expires_at IS NULL OR expires_at > ${now})
+      ORDER BY last_mcp_check_at DESC NULLS LAST, id LIMIT 1`);
+    return {
+      oauthAuthorized: Number(row?.oauth_active) === 1,
+      checkedAt: numOrNull(row?.last_mcp_check_at),
+      method: row?.kind === 'oauth' ? 'oauth' : 'static',
+      scopes: parseScopesJson(strOrNull(row?.scopes_json)),
+      restricted: row?.artifact_scope_json != null,
+    };
+  }
+
   async listTokens(userId: string): Promise<ApiToken[]> {
     const rows = await this.query.all<Record<string, unknown>>(
       sql`SELECT * FROM api_tokens WHERE user_id = ${userId} ORDER BY created_at DESC LIMIT 100`,
@@ -1590,13 +1614,23 @@ export class Repo {
    * Returns `true` only if this caller claimed and deleted the row (`changes === 1`).
    */
   async purgeArtifact(id: string): Promise<boolean> {
+    return (await this.purgeArtifactWithBlobs(id)) !== null;
+  }
+
+  /** Return only hashes whose references were removed by the winning purge. */
+  async purgeArtifactWithBlobs(id: string): Promise<string[] | null> {
     return this.transaction(async (tx) => {
       const lockClause = this.dialect === 'postgres' ? sql` FOR UPDATE` : sql``;
       const existing = await tx.query.get<Record<string, unknown>>(
-        sql`SELECT id FROM artifacts WHERE id = ${id}${lockClause}`,
+        sql`SELECT id FROM artifacts WHERE id = ${id} AND legal_hold = ${false}${lockClause}`,
       );
-      if (!existing) return false;
+      if (!existing) return null;
       await tx.query.run(sql`DELETE FROM artifact_storage WHERE artifact_id = ${id}`);
+      // Enqueue instead of unlinking between another writer's blob stage and row commit.
+      const assets = await tx.listAssets(id);
+      for (const asset of assets.sort((a, b) => a.sha256.localeCompare(b.sha256))) {
+        await tx.queueAssetRemoval(asset.sha256, asset.bytes);
+      }
       await tx.query.run(sql`DELETE FROM artifact_assets WHERE artifact_id = ${id}`);
       await tx.query.run(
         sql`DELETE FROM comment_reactions WHERE comment_id IN (SELECT id FROM comments WHERE artifact_id = ${id})`,
@@ -1629,7 +1663,7 @@ export class Repo {
       await tx.query.run(sql`DELETE FROM artifact_links WHERE source_artifact_id = ${id}`);
       await tx.query.run(sql`DELETE FROM artifact_versions WHERE artifact_id = ${id}`);
       const { changes } = await tx.query.run(sql`DELETE FROM artifacts WHERE id = ${id}`);
-      return changes === 1;
+      return changes === 1 ? assets.map((asset) => asset.sha256) : null;
     });
   }
 
@@ -2802,20 +2836,21 @@ export class Repo {
   }
 
   /** Activate every pending grant addressed to any of the user's emails (AC-3, AUTH-5). */
-  async activateGrantsForEmails(emails: string[], ts: number): Promise<Grant[]> {
+  async activateGrantsForEmails(emails: string[], ts: number, artifactId?: string): Promise<Grant[]> {
     if (emails.length === 0) return [];
     const emailClauses = sql.join(
       emails.map((email) => sql`principal = ${email}`),
       sql` OR `,
     );
-    const pending = await this.query.all<Record<string, unknown>>(
-      sql`SELECT * FROM grants WHERE status = 'pending' AND (${emailClauses}) AND (expires_at IS NULL OR expires_at > ${ts})`,
+    const eligible = sql`status = 'pending' AND principal_kind = 'email' AND (${emailClauses})
+      AND (expires_at IS NULL OR expires_at > ${ts})
+      ${artifactId ? sql`AND artifact_id = ${artifactId}` : sql``}`;
+    // Avoid taking a SQLite write lock on every refresh of Shared with me.
+    if (!await this.query.get(sql`SELECT 1 FROM grants WHERE ${eligible} LIMIT 1`)) return [];
+    const activated = await this.query.all<Record<string, unknown>>(
+      sql`UPDATE grants SET status = 'active', accepted_at = ${ts} WHERE ${eligible} RETURNING *`,
     );
-    const activated = pending.map(mapGrant);
-    if (activated.length === 0) return [];
-    await this.query.run(sql`UPDATE grants SET status = 'active', accepted_at = ${ts}
-      WHERE status = 'pending' AND (${emailClauses}) AND (expires_at IS NULL OR expires_at > ${ts})`);
-    return activated;
+    return activated.map(mapGrant);
   }
 
   async expireGrantsForEmails(emails: string[], ts: number): Promise<number> {
@@ -3725,6 +3760,80 @@ export class Repo {
     };
   }
 
+  /** SQLite's BEGIN IMMEDIATE already excludes other writers. On Postgres the owner
+   * row serializes the usage read with all inserts charging the same quota. */
+  async lockAssetOwner(userId: string): Promise<void> {
+    if (this.dialect === 'postgres') {
+      await this.query.get(sql`SELECT id FROM users WHERE id = ${userId} FOR NO KEY UPDATE`);
+    }
+  }
+
+  /** Start or refresh a durable grace period BEFORE touching the store. Simultaneous
+   * writers share the same generation until a collector retires it. */
+  async stageAssetBlob(sha: string, bytes: number): Promise<string> {
+    const row = await this.query.get<{ generation: string }>(sql`
+      INSERT INTO asset_blob_candidates (sha256, generation, bytes, touched_at, writers)
+      VALUES (${sha}, ${randomUUID()}, ${bytes}, ${Date.now()}, 1)
+      ON CONFLICT (sha256) DO UPDATE SET touched_at = excluded.touched_at, bytes = excluded.bytes,
+        writers = asset_blob_candidates.writers + 1
+      RETURNING generation`);
+    if (!row) throw new Error('Failed to register asset staging.');
+    return row.generation;
+  }
+
+  /** Explicit deletions have no staging grace of their own. Do not disturb another writer. */
+  async queueAssetRemoval(sha: string, bytes: number): Promise<void> {
+    await this.query.run(sql`INSERT INTO asset_blob_candidates (sha256, generation, bytes, touched_at)
+      VALUES (${sha}, ${randomUUID()}, ${bytes}, 0) ON CONFLICT (sha256) DO NOTHING`);
+  }
+
+  /** Called inside the row-insert transaction. A very late writer must never attach
+   * bytes that have already been collected. Lock hashes in a consistent order. */
+  async confirmStagedBlobs(staged: ReadonlyMap<string, string>): Promise<void> {
+    if (!staged.size) return;
+    const keys = sql.join([...staged.keys()].map((sha) => sql`${sha}`), sql`, `);
+    const lock = this.dialect === 'postgres' ? sql` FOR UPDATE` : sql``;
+    const rows = await this.query.all<{ sha256: string; generation: string }>(sql`
+      SELECT sha256, generation FROM asset_blob_candidates WHERE sha256 IN (${keys}) ORDER BY sha256${lock}`);
+    if (rows.length !== staged.size || rows.some((row) => staged.get(row.sha256) !== row.generation)) {
+      throw new Error('Asset staging expired; retry the operation.');
+    }
+    // Only the last successful writer can retire the generation. A failed transaction
+    // rolls its decrement back, leaving a durable candidate for the grace-period sweep.
+    await this.query.run(sql`UPDATE asset_blob_candidates SET writers = writers - 1 WHERE sha256 IN (${keys})`);
+    await this.query.run(sql`DELETE FROM asset_blob_candidates WHERE writers = 0 AND sha256 IN (${keys})`);
+  }
+
+  async lockSourceAssets(artifactId: string): Promise<{ id: string; sha256: string }[]> {
+    const lock = this.dialect === 'postgres' ? sql` FOR SHARE` : sql``;
+    return this.query.all(sql`SELECT id, sha256 FROM artifact_assets WHERE artifact_id = ${artifactId} ORDER BY id${lock}`);
+  }
+
+  async orphanInventory(cutoff: number): Promise<{ count: number; bytes: number }> {
+    const row = await this.query.get<Record<string, unknown>>(sql`
+      SELECT COUNT(*) AS count, COALESCE(SUM(bytes), 0) AS bytes FROM asset_blob_candidates c
+      WHERE touched_at <= ${cutoff} AND NOT EXISTS (SELECT 1 FROM artifact_assets a WHERE a.sha256 = c.sha256)`);
+    return { count: num(row?.count), bytes: num(row?.bytes) };
+  }
+
+  async orphanBatch(cutoff: number, limit: number): Promise<string[]> {
+    const rows = await this.query.all<{ sha256: string }>(sql`
+      SELECT sha256 FROM asset_blob_candidates c WHERE touched_at <= ${cutoff}
+        AND NOT EXISTS (SELECT 1 FROM artifact_assets a WHERE a.sha256 = c.sha256)
+      ORDER BY touched_at, sha256 LIMIT ${limit}`);
+    return rows.map((row) => row.sha256);
+  }
+
+  /** Exclude concurrent staging upserts. Check references only after locking the candidate. */
+  async claimOrphan(sha: string, cutoff: number): Promise<boolean> {
+    const lock = this.dialect === 'postgres' ? sql` FOR UPDATE` : sql``;
+    const row = await this.query.get(sql`SELECT generation FROM asset_blob_candidates
+      WHERE sha256 = ${sha} AND touched_at <= ${cutoff}${lock}`);
+    if (!row || (await this.countAssetsBySha(sha)) !== 0) return false;
+    await this.query.run(sql`DELETE FROM asset_blob_candidates WHERE sha256 = ${sha}`);
+    return true;
+  }
+
   async insertAsset(asset: ArtifactAsset): Promise<void> {
     await this.query.run(sql`INSERT INTO artifact_assets (id, artifact_id, sha256, mime, bytes, filename, scan_state, created_by, created_at)
       VALUES (${asset.id}, ${asset.artifactId}, ${asset.sha256}, ${asset.mime}, ${asset.bytes}, ${asset.filename}, ${asset.scanState}, ${asset.createdBy}, ${asset.createdAt})`);
@@ -3813,21 +3922,32 @@ export class Repo {
   /* --------------------------- collab state ---------------------------- */
 
   async getCollabState(artifactId: string): Promise<Uint8Array | undefined> {
-    const row = await this.query.get<Record<string, unknown>>(
-      sql`SELECT yjs_state_blob FROM collab_state WHERE artifact_id = ${artifactId}`,
-    );
-    if (!row) return undefined;
-    const blob = row.yjs_state_blob;
-    if (blob instanceof Uint8Array) return blob;
-    if (typeof blob === 'string') return new Uint8Array(Buffer.from(blob, 'base64'));
-    return undefined;
+    return (await this.loadCollabState(artifactId))?.blob;
   }
 
-  async upsertCollabState(artifactId: string, blob: Uint8Array, ts: number): Promise<void> {
+  async loadCollabState(artifactId: string) {
+    const row = await this.query.get<Record<string, unknown>>(
+      sql`SELECT yjs_state_blob, base_version, live_content IS NOT NULL AS live FROM collab_state WHERE artifact_id = ${artifactId}`,
+    );
+    const value = row?.yjs_state_blob;
+    const blob = typeof value === 'string' ? Buffer.from(value, 'base64') : value;
+    if (!row || !(blob instanceof Uint8Array)) return undefined;
+    return { blob, baseVersion: numOrNull(row.base_version), live: Boolean(row.live) };
+  }
+
+  async collabPreview(artifactId: string, version: number): Promise<string | null> {
+    const row = await this.query.get<Record<string, unknown>>(sql`SELECT live_content FROM collab_state
+      WHERE artifact_id = ${artifactId} AND base_version = ${version}`);
+    return strOrNull(row?.live_content);
+  }
+
+  async upsertCollabState(artifactId: string, blob: Uint8Array, ts: number, baseVersion: number, live: string | null): Promise<void> {
     const buffer = Buffer.from(blob);
-    await this.query.run(sql`INSERT INTO collab_state (artifact_id, yjs_state_blob, updated_at)
-      VALUES (${artifactId}, ${buffer}, ${ts})
-      ON CONFLICT (artifact_id) DO UPDATE SET yjs_state_blob = ${buffer}, updated_at = ${ts}`);
+    await this.query.run(sql`INSERT INTO collab_state (artifact_id, yjs_state_blob, updated_at, base_version, live_content)
+      VALUES (${artifactId}, ${buffer}, ${ts}, ${baseVersion}, ${live})
+      ON CONFLICT (artifact_id) DO UPDATE SET yjs_state_blob = excluded.yjs_state_blob,
+        updated_at = excluded.updated_at, base_version = excluded.base_version, live_content = excluded.live_content
+      WHERE collab_state.base_version IS NULL OR collab_state.base_version <= excluded.base_version`);
   }
 
   async deleteCollabState(artifactId: string): Promise<void> {

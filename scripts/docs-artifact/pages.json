@@ -121,12 +121,11 @@
     "summary": "Check isolation, database roles, governance, and readiness before launch."
   },
   {
-    "id": "phase4-verification",
-    "group": "Operate",
-    "nav": "Phase 4 verification",
-    "title": "Phase 4 verification: bounded scale, portable copies and recovery",
-    "path": "docs/phase4-verification.md",
-    "summary": "Review batched export reads, per-replica limits, replica recovery, and the portable ZIP contract with measured evidence."
+    "id": "roadmap",
+    "group": "Reference",
+    "nav": "Roadmap",
+    "path": "docs/roadmap.md",
+    "summary": "First-run milestones, client validation and future workspace features."
   },
   {
     "id": "spec",

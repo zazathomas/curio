@@ -22,6 +22,8 @@ import type { Repo } from '../db/repo.js';
 import type { Logger } from '../logger.js';
 import type { Broker, BrokerEvent } from './broker.js';
 import type { PolicyService } from './policy.js';
+import { accessDenied, ServiceError } from './errors.js';
+import { assertCan, resolveAccess } from './sharing.js';
 import { fragmentToMarkdown, replaceFragmentFromMarkdown, seedFragmentFromMarkdown } from './markdown-collab.js';
 
 export const MESSAGE_SYNC = 0;
@@ -83,6 +85,10 @@ interface Room {
   snapshotTimer: NodeJS.Timeout | null;
   evictTimer: NodeJS.Timeout | null;
   roomUnsubscribe: (() => void) | null;
+  baseVersion: number;
+  /** Only human Yjs changes have a live projection; seeding a room never replaces published Markdown. */
+  live: boolean;
+  revision: number;
   dirtySinceSnapshot: boolean;
   lastActivityAt: number;
   lastSnapshotAt: number;
@@ -160,6 +166,7 @@ function elementKey(element: unknown, index: number): string {
 
 export class CollabService {
   private readonly rooms = new Map<string, Room>();
+  private readonly opening = new Map<string, Promise<Room>>();
   private snapshotWriter: SnapshotWriter | null = null;
 
   constructor(private readonly deps: CollabServiceDeps) {}
@@ -194,6 +201,9 @@ export class CollabService {
       snapshotTimer: null,
       evictTimer: null,
       roomUnsubscribe: null,
+      baseVersion: artifact.currentVersion,
+      live: false,
+      revision: 0,
       dirtySinceSnapshot: false,
       lastActivityAt: Date.now(),
       lastSnapshotAt: Date.now(),
@@ -218,10 +228,19 @@ export class CollabService {
   async ensureRoom(artifact: Artifact): Promise<Room> {
     const existing = this.rooms.get(artifact.id);
     if (existing) return existing;
+    const opening = this.opening.get(artifact.id);
+    if (opening) return opening;
+    const promise = this.loadRoom(artifact).finally(() => this.opening.delete(artifact.id));
+    this.opening.set(artifact.id, promise);
+    return promise;
+  }
+
+  private async loadRoom(artifact: Artifact): Promise<Room> {
+    const state = await this.deps.repo.loadCollabState(artifact.id);
     const room = this.createRoom(artifact);
-    const blob = await this.deps.repo.getCollabState(artifact.id);
-    if (blob && blob.byteLength > 0) {
-      Y.applyUpdate(room.doc, blob, 'server:load');
+    if (state && state.blob.byteLength > 0 && (state.baseVersion === null || state.baseVersion === artifact.currentVersion)) {
+      Y.applyUpdate(room.doc, state.blob, 'server:load');
+      room.live = state.live;
     } else {
       const version = await this.deps.repo.findVersion(artifact.id, artifact.currentVersion);
       if (artifact.type === MIME.EXCALIDRAW) {
@@ -248,8 +267,11 @@ export class CollabService {
         Y.applyUpdate(room.doc, update, 'remote:bus');
       },
       onRemoteVersion: (version, authorVia) => {
-        if (authorVia === 'collab') return;
-        if (this.rooms.get(room.artifactId) !== room) return;
+        if (this.rooms.get(room.artifactId) !== room || version <= room.baseVersion) return;
+        if (authorVia === 'collab') {
+          room.baseVersion = version;
+          return;
+        }
         void this.syncRemoteVersion(room.artifactId, version);
       },
     });
@@ -261,7 +283,7 @@ export class CollabService {
   private async syncRemoteVersion(artifactId: string, versionNumber: number): Promise<void> {
     try {
       const artifact = await this.deps.repo.findArtifactById(artifactId);
-      if (!artifact || !this.rooms.has(artifactId)) return;
+      if (!artifact || artifact.currentVersion !== versionNumber || !this.rooms.has(artifactId)) return;
       const version = await this.deps.repo.findVersion(artifactId, versionNumber);
       if (!version) return;
       await this.applyAgentVersion(artifact, { content: version.content, files: version.files });
@@ -308,6 +330,10 @@ export class CollabService {
     if (origin instanceof CollabConnection) {
       this.deps.broker.publishCollabUpdate(room.artifactId, update);
     }
+    if (origin instanceof CollabConnection || origin === 'remote:bus') {
+      room.live = true;
+      room.revision += 1;
+    }
     room.dirtySinceSnapshot = true;
     room.lastActivityAt = Date.now();
     this.scheduleSave(room);
@@ -325,10 +351,25 @@ export class CollabService {
 
   /** Persist the current document state (debounced autosave + explicit flush). */
   async flush(room: Room): Promise<void> {
-    if (room.saving) return room.saving;
+    if (room.saving) {
+      await room.saving;
+      return this.flush(room);
+    }
     const update = Y.encodeStateAsUpdate(room.doc);
+    const live = room.live;
+    let preview: string | null = null;
+    if (live) {
+      // Never let malformed editor data prevent the Yjs state itself from autosaving.
+      try {
+        const content = this.serialize(room);
+        if (Buffer.byteLength(content) <= this.deps.config.MAX_CONTENT_BYTES) preview = content;
+      } catch { /* A viewer can still display the last published version. */ }
+    }
     room.saving = this.deps.repo
-      .upsertCollabState(room.artifactId, update, Date.now())
+      .upsertCollabState(room.artifactId, update, Date.now(), room.baseVersion, preview)
+      .then(() => {
+        if (live) this.deps.broker.publish(room.artifactId, { type: 'collab_updated' });
+      })
       .catch((error: unknown) => {
         this.deps.logger.warn('collab_persist_failed', { message: (error as Error).message });
       })
@@ -367,7 +408,8 @@ export class CollabService {
     try {
       await this.flush(room);
       const artifact = await this.deps.repo.findArtifactById(room.artifactId);
-      if (!artifact) return null;
+      if (!artifact || artifact.currentVersion !== room.baseVersion) return null;
+      const revision = room.revision;
       const version = await this.snapshotWriter(artifact, {
         content: this.serialize(room),
         capabilities: artifact.capabilities,
@@ -376,7 +418,12 @@ export class CollabService {
         createdVia: meta.createdVia,
         actorType: meta.actorType,
       });
-      room.dirtySinceSnapshot = false;
+      if (version !== null && version > room.baseVersion) {
+        room.baseVersion = version;
+        room.live = revision !== room.revision;
+        this.scheduleSave(room);
+      }
+      room.dirtySinceSnapshot = revision !== room.revision;
       room.lastSnapshotAt = Date.now();
       return version;
     } finally {
@@ -643,8 +690,10 @@ export class CollabService {
    */
   async applyAgentVersion(artifact: Artifact, version: { content: string | null; files: Record<string, string> | null }): Promise<boolean> {
     if (!isCollaborativeType(artifact.type)) return false;
-    const room = this.rooms.get(artifact.id);
-    if (!room) return false;
+    const room = this.rooms.get(artifact.id) ?? await this.opening.get(artifact.id);
+    if (!room || artifact.currentVersion < room.baseVersion) return false;
+    room.baseVersion = artifact.currentVersion;
+    room.live = false;
     const target = version.files ? Object.values(version.files).join('\n') : (version.content ?? '');
     const origin = { agent: true as const };
 
@@ -719,7 +768,30 @@ export class CollabService {
     return true;
   }
 
-  /** Current room content for a manual "save named version" (flush first so state matches). */
+  /** Read the last autosave without joining a room or changing an immutable version. */
+  async livePreview(actor: Actor, slug: string) {
+    if (actor.via !== 'web' || !actor.userId) throw accessDenied();
+    const policy = await this.deps.policy.get();
+    const access = await resolveAccess(this.deps.repo, actor, slug, { policy });
+    assertCan(access, 'read', policy);
+    const { artifact } = access;
+    if (!access.role || access.viaPublicLink || !isCollaborativeType(artifact.type)) throw accessDenied();
+    const content = await this.deps.repo.collabPreview(artifact.id, artifact.currentVersion);
+    return { version: artifact.currentVersion, content };
+  }
+
+  async saveNamed(artifact: Artifact, actor: Actor) {
+    const room = this.rooms.get(artifact.id);
+    if (!room) throw new ServiceError(409, 'no_active_room', 'No collaborative room is active for this artifact. Publish with curio_update (or open the editor) instead.');
+    return this.snapshotRoom(room, {
+      changeNote: `Named version saved by ${actor.email ?? 'a teammate'}`,
+      createdBy: actor.userId,
+      createdVia: 'web',
+      actorType: 'human',
+    });
+  }
+
+  /** Current room content after flushing (never used as the published GET response). */
   async currentContent(artifact: Artifact): Promise<string | null> {
     const room = this.rooms.get(artifact.id);
     if (!room) return null;

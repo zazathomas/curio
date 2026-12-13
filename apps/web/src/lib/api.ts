@@ -154,6 +154,7 @@ export interface StorageRecordView {
 }
 
 export interface VersionView {
+  local_asset_ids?: string[];
   version: number;
   title: string;
   type: string;
@@ -675,7 +676,12 @@ export function prefetchRenderDoc(slug: string, version?: number): void {
 
 export const api = {
   me: (): Promise<MeResponse> => request('/api/v1/me'),
+  connectionStatus: (signal: AbortSignal): Promise<{
+    oauth_authorized: boolean;
+    check: { method: 'oauth' | 'static'; at: number; can_create: boolean } | null;
+  }> => request('/api/v1/tokens/connection', { signal }),
   authConfig: (): Promise<{
+    base_url: string;
     auth_mode: string;
     modes: string[];
     local_auto_login: boolean;
@@ -873,6 +879,8 @@ export const api = {
    * Lightweight viewer bootstrap: metadata + the exact version's sandbox document for
    * HTML/React, or the exact source for source-driven viewers. Never carries comments.
    */
+  livePreview: (slug: string, signal: AbortSignal): Promise<{ version: number; content: string | null }> =>
+    request(`/api/v1/artifacts/${encodeURIComponent(slug)}/live-preview`, { signal, cache: 'no-store' }),
   viewerDescriptor: (slug: string, version?: number): Promise<ViewerDescriptor> => {
     const suffix = version ? `?version=${version}` : '';
     return request<ViewerDescriptor>(

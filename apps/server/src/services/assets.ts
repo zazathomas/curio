@@ -18,6 +18,7 @@ import type { ArtifactAsset, AssetScanState } from '../db/types.js';
 import type { Repo } from '../db/repo.js';
 import type { Logger } from '../logger.js';
 import { recordAudit } from './audit.js';
+import { checkAssetQuota, collectRemoved, sweepAssetOrphans } from './assetLifecycle.js';
 import { uuid } from './crypto.js';
 import { ServiceError, accessDenied, capabilityBlocked, invalidRequest } from './errors.js';
 import type { PolicyService } from './policy.js';
@@ -276,6 +277,8 @@ export class AssetService {
     const existing = await this.deps.repo.findAssetBySha(access.artifact.id, sha256);
     if (existing) return this.view(existing, slug);
 
+    const ownerId = actor.userId;
+    const generation = await this.deps.repo.stageAssetBlob(sha256, reencoded.byteLength);
     await this.store.put(sha256, reencoded, mime);
 
     const asset: ArtifactAsset = {
@@ -289,7 +292,12 @@ export class AssetService {
       createdBy: actor.userId,
       createdAt: Date.now(),
     };
-    await this.deps.repo.insertAsset(asset);
+    const currentPolicy = await this.deps.policy.get();
+    await this.deps.repo.transaction(async (tx) => {
+      await checkAssetQuota(tx, ownerId, asset.bytes, currentPolicy);
+      await tx.confirmStagedBlobs(new Map([[sha256, generation]]));
+      await tx.insertAsset(asset);
+    });
 
     let scanState: AssetScanState = 'pending';
     let reason: string | null = null;
@@ -363,11 +371,11 @@ export class AssetService {
     if (!asset || asset.artifactId !== access.artifact.id) {
       throw new ServiceError(404, 'not_found', 'Asset not found.');
     }
-    await this.deps.repo.deleteAsset(asset.id);
-    // Content-addressed files may be referenced by other artifacts; keep them in that case.
-    if ((await this.deps.repo.countAssetsBySha(asset.sha256)) === 0) {
-      await this.store.delete(asset.sha256);
-    }
+    await this.deps.repo.transaction(async (tx) => {
+      await tx.queueAssetRemoval(asset.sha256, asset.bytes);
+      await tx.deleteAsset(asset.id);
+    });
+    await collectRemoved(this.deps.repo, this.store, asset.sha256).catch(() => this.deps.logger.warn('asset_delete_deferred'));
     await recordAudit(this.deps.repo, {
       ts: Date.now(),
       actorType: actor.via === 'agent' ? 'agent' : 'human',
@@ -378,6 +386,11 @@ export class AssetService {
       details: { slug, asset_id: asset.id, sha256: asset.sha256, bytes: asset.bytes },
     });
     return { deleted: true, id: asset.id };
+  }
+
+  /** Inventory is read-only by default; only the operator endpoint requests deletion. */
+  async sweepOrphans(dryRun = true) {
+    return sweepAssetOrphans(this.deps.repo, this.store, dryRun);
   }
 
   /** Operator storage metrics (WEB-7). */

@@ -135,6 +135,7 @@ export class McpSessionLimitError extends Error {
 /** A checked admission slot; `commit` turns it into a session, `release` gives it back. */
 export interface SessionAdmission {
   readonly principal: string;
+  readonly tokenId: string | null;
   commit(sessionId: string, entry: SessionEntry): boolean;
   release(): void;
 }
@@ -182,6 +183,8 @@ export class SessionRegistry {
   private readonly sessions = new Map<string, SessionEntry>();
   private readonly liveByPrincipal = new Map<string, number>();
   private readonly pendingByPrincipal = new Map<string, number>();
+  private readonly reservations = new Set<SessionAdmission>();
+  private draining = false;
   private pending = 0;
   private readonly limits: McpSessionLimits;
   private readonly ttlMs: number;
@@ -206,7 +209,8 @@ export class SessionRegistry {
    * or per-principal cap is already met; the check and the increment run synchronously, so
    * two concurrent initializations can never both take the last slot.
    */
-  admit(principal: string): SessionAdmission {
+  admit(principal: string, tokenId: string | null = null): SessionAdmission {
+    if (this.draining) throw new McpSessionLimitError('replica', this.limits.perReplica);
     if (this.sessions.size + this.pending >= this.limits.perReplica) {
       throw new McpSessionLimitError('replica', this.limits.perReplica);
     }
@@ -219,25 +223,24 @@ export class SessionRegistry {
     this.pendingByPrincipal.set(principal, initializing + 1);
     this.publishGauges();
 
-    let committed = false;
-    let released = false;
-    return {
+    const admission: SessionAdmission = {
       principal,
+      tokenId,
       commit: (sessionId: string, entry: SessionEntry): boolean => {
-        if (committed || released) return false;
-        committed = true;
+        if (!this.reservations.delete(admission)) return false;
         this.endPending(principal);
         this.add(sessionId, entry);
         this.metrics?.increment(MCP_METRICS.sessionsAdmitted);
         return true;
       },
       release: (): void => {
-        if (committed || released) return;
-        released = true;
+        if (!this.reservations.delete(admission)) return;
         this.endPending(principal);
         this.publishGauges();
       },
     };
+    this.reservations.add(admission);
+    return admission;
   }
 
   /** Direct registration (tests and internal use); caps are enforced by `admit()`. */
@@ -280,6 +283,8 @@ export class SessionRegistry {
 
   /** End every session (replica draining); no initialize is admitted afterwards by the route. */
   closeAll(): number {
+    this.draining = true;
+    for (const pending of this.reservations) pending.release();
     let closed = 0;
     for (const [sessionId, entry] of [...this.sessions]) {
       this.close(sessionId, entry, 'drained');
@@ -295,6 +300,11 @@ export class SessionRegistry {
    * `tokenId` means "every session this user holds".
    */
   revokeToken(userId: string, tokenId: string | null): number {
+    for (const pending of this.reservations) {
+      if (pending.principal === userId && pending.tokenId !== null && (tokenId === null || pending.tokenId === tokenId)) {
+        pending.release();
+      }
+    }
     let closed = 0;
     for (const [sessionId, entry] of [...this.sessions]) {
       const { userId: owner, tokenId: credential } = entry.actor;

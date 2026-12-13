@@ -11,7 +11,8 @@
  */
 
 import { rm } from 'node:fs/promises';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { SessionRegistry } from '../src/routes/mcp/sessions.js';
 import { loadConfig } from '../src/config.js';
 import { createApp, type CurioApp } from '../src/index.js';
 import { createLogger } from '../src/logger.js';
@@ -235,6 +236,34 @@ describe('bounded MCP sessions (Phase 4.2)', () => {
     expect(stale.status).toBe(404);
     expect(stale.headers.get('x-curio-mcp-session')).toBe('not-found');
     expect(harness.curio.deps.metrics.snapshot().counters[MCP_METRICS.sessionRecoveries]).toBe(1);
+  });
+
+  it.each(['drain', 'revocation'])('invalidates an outstanding initialization during %s', async (reason) => {
+    const h = harness = await createLimitedHarness({ sweepIntervalMs: 60_000 });
+    const owner = await signIn(h, 'initializing@example.com');
+    const token = await mintToken(h, owner.userId, ['curio:read']);
+    const admit = SessionRegistry.prototype.admit;
+    const spy = vi.spyOn(SessionRegistry.prototype, 'admit').mockImplementationOnce(function (
+      this: SessionRegistry, principal, tokenId,
+    ) {
+      const slot = admit.call(this, principal, tokenId);
+      expect(this.stats().initializing).toBe(1);
+      if (reason === 'drain') h.curio.deps.readiness.setDraining(true);
+      else h.curio.deps.broker.tokenRevoked(principal, tokenId ?? null);
+      expect(this.stats().initializing).toBe(0);
+      return slot;
+    });
+    try {
+      const response = await initialize(h, token);
+      expect(response.status).toBe(reason === 'drain' ? 503 : 401);
+      if (reason === 'drain') expect(response.headers.get('retry-after')).toBe('5');
+      expect(response.sessionId).toBeNull();
+      const gauges = h.curio.deps.metrics.snapshot().gauges;
+      expect(gauges[MCP_METRICS.sessionsActive]).toBe(0);
+      expect(gauges[MCP_METRICS.sessionsInitializing]).toBe(0);
+    } finally {
+      spy.mockRestore();
+    }
   });
 
   it('closes every session on drain, refuses new ones, and reports the retained state', async () => {

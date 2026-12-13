@@ -347,6 +347,9 @@ importers:
       '@vitejs/plugin-react':
         specifier: ^4.6.0
         version: 4.7.0(supports-color@7.2.0)(vite@7.3.8(@types/node@22.20.7)(jiti@2.7.0)(lightningcss@1.33.0)(tsx@4.23.15))
+      fflate:
+        specifier: 0.8.3
+        version: 0.8.3
       tailwindcss:
         specifier: ^4.1.11
         version: 4.3.5

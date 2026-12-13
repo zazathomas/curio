@@ -36,6 +36,7 @@ export type BrokerEvent =
   | { type: 'refresh_status'; status: 'ok' | 'error' | 'paused_error'; last_run_at: number; error?: string | null }
   /** Ephemeral live progress indicator for an always-on agent working on a comment. */
   | { type: 'agent_progress'; comment_id: string; handle: string; phase: string; detail?: string | null; ts: number }
+  | { type: 'collab_updated' }
   | { type: 'keepalive' };
 
 /** User-scoped inbox event pushed to always-on agent daemons over `GET /api/v1/agents/events`. */
@@ -63,6 +64,7 @@ export type BrokerBusKind =
   | 'event'
   | 'revoke'
   | 'user_event'
+  | 'library_changed'
   | 'user_access'
   | 'user_session'
   | 'user_token'
@@ -80,6 +82,11 @@ export type BrokerBusMessage =
       kind: 'user_event';
       userId: string;
       event: UserInboxEvent;
+    }
+  | {
+      origin: string;
+      kind: 'library_changed';
+      userId: string;
     }
   | {
       origin: string;
@@ -347,6 +354,10 @@ function parseBusMessage(payload: string): BrokerBusMessage | null {
   if (!raw || typeof raw !== 'object') return null;
   const candidate = raw as Record<string, unknown>;
   if (typeof candidate.origin !== 'string' || candidate.origin.length === 0) return null;
+  if (candidate.kind === 'library_changed') {
+    if (typeof candidate.userId !== 'string' || !candidate.userId) return null;
+    return { origin: candidate.origin, kind: 'library_changed', userId: candidate.userId };
+  }
   if (candidate.kind === 'user_event') {
     if (typeof candidate.userId !== 'string' || candidate.userId.length === 0) return null;
     if (!isValidUserInboxEvent(candidate.event)) return null;
@@ -471,6 +482,7 @@ export interface UserSubscriber {
   /** The API token that authenticated this stream; null for session-, plugin-, or anonymous-backed ones. */
   tokenId: string | null;
   deliver: (event: UserInboxEvent) => void;
+  onLibraryChanged: (() => void) | null;
   /** Called once when the session behind this stream is revoked; the stream should end. */
   onSessionRevoked: (() => void) | null;
   /** Called once when the API token behind this stream is revoked; the stream should end. */
@@ -478,6 +490,7 @@ export interface UserSubscriber {
 }
 
 export interface SubscribeUserOptions {
+  onLibraryChanged?: () => void;
   sessionId?: string | null;
   onSessionRevoked?: () => void;
   /** The API token that authenticated this stream; omit (or null) for session-backed streams. */
@@ -608,6 +621,7 @@ export class Broker {
       sessionId: options.sessionId ?? null,
       tokenId: options.tokenId ?? null,
       deliver,
+      onLibraryChanged: options.onLibraryChanged ?? null,
       onSessionRevoked: options.onSessionRevoked ?? null,
       onTokenRevoked: options.onTokenRevoked ?? null,
     };
@@ -760,6 +774,7 @@ export class Broker {
         // Anonymous public viewers only ever receive version bumps, never access/storage/refresh/agent events.
         if (
           event.type === 'access_revoked' ||
+          event.type === 'collab_updated' ||
           event.type === 'storage_updated' ||
           event.type === 'refresh_status' ||
           event.type === 'agent_progress'
@@ -840,13 +855,24 @@ export class Broker {
     });
   }
 
+  libraryChanged(userId: string): void {
+    this.libraryChangedLocal(userId);
+    if (this.bus) this.sendBusEnvelope(this.bus, { origin: this.instanceId, kind: 'library_changed', userId }, { kind: 'library_changed' });
+  }
+
+  private libraryChangedLocal(userId: string): void {
+    for (const subscriber of this.byInboxUser.get(userId) ?? []) subscriber.onLibraryChanged?.();
+  }
+
   private accessChangedLocal(userId: string, artifactId: string, role: Role | null): void {
+    this.libraryChangedLocal(userId);
     for (const subscriber of this.byArtifact.get(artifactId) ?? []) {
       if (subscriber.userId === userId) subscriber.deliver({ type: 'access_changed', role });
     }
   }
 
   private revokeAccessLocal(userId: string, artifactId: string): void {
+    this.libraryChangedLocal(userId);
     for (const subscriber of this.byArtifact.get(artifactId) ?? []) {
       if (subscriber.userId === userId) {
         subscriber.deliver({ type: 'access_revoked' });
@@ -919,7 +945,9 @@ export class Broker {
       return;
     }
     if (message.origin === this.instanceId) return;
-    if (message.kind === 'user_event') {
+    if (message.kind === 'library_changed') {
+      this.libraryChangedLocal(message.userId);
+    } else if (message.kind === 'user_event') {
       this.dispatchUserLocal(message.userId, message.event);
     } else if (message.kind === 'user_access') {
       if (message.mode === 'revoke') {

@@ -60,6 +60,22 @@ export function adminRoutes(deps: AdminRouteDeps): Hono<AppEnv> {
     return c.json(await deps.assets.usageSummary());
   });
 
+  // Fail closed: missing or malformed dry_run can never authorize deletion.
+  app.post('/api/v1/admin/storage/orphans', async (c) => {
+    const actor = requireActor(c);
+    deps.admin.requireOperator(actor);
+    const body = parse(retentionRunSchema.safeParse(await c.req.json().catch(() => null)));
+    if (!deps.repo) return c.json({ error: 'storage_unavailable' }, 503);
+    const report = await deps.assets.sweepOrphans(body.dry_run !== false);
+    if (!report.dry_run) {
+      await recordAudit(deps.repo, {
+        ts: Date.now(), actorId: actor.userId, actorType: actor.via === 'agent' ? 'agent' : 'human',
+        action: 'asset.orphans_collected', details: report,
+      });
+    }
+    return c.json(report);
+  });
+
   /* ------------------- retention & legal hold (CM-8, AD-4) ----------------- */
 
   app.post('/api/v1/admin/artifacts/:slug/legal-hold', async (c) => {

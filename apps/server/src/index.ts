@@ -277,7 +277,9 @@ export async function createApp(options: CreateAppOptions): Promise<CurioApp> {
   const limiter = new RateLimiter();
   auth.setBroker(broker);
   const agents = new AgentRegistry(repo);
+  const assetStore = await createAssetStore(config);
   const artifacts = new ArtifactService({
+    assetStore,
     repo,
     policy,
     broker,
@@ -345,7 +347,6 @@ export async function createApp(options: CreateAppOptions): Promise<CurioApp> {
     });
     return { proposalId: result.proposal.id, baseVersion: result.proposal.base_version };
   });
-  const assetStore = await createAssetStore(config);
   const assets = new AssetService({ repo, policy, config, logger, assetStore });
   // AUTH-3: OAuth/CLI logins send the same new-session security alert as browser sessions.
   const oauth = new OAuthService({ repo, config, logger, email, broker });
@@ -394,6 +395,7 @@ export async function createApp(options: CreateAppOptions): Promise<CurioApp> {
     email,
     logger,
     baseUrl: config.baseUrl,
+    assetStore,
     retentionDays: config.retentionDays,
     purgeGraceDays: config.RETENTION_PURGE_GRACE_DAYS,
     policy,
@@ -401,6 +403,20 @@ export async function createApp(options: CreateAppOptions): Promise<CurioApp> {
   });
   // Background sweeps only run when RETENTION_DAYS is configured (CM-8).
   retention.start();
+
+  // Inventory only. Removing bytes requires an explicit operator request after the grace period.
+  const observeOrphans = async (): Promise<void> => {
+    try {
+      const inventory = await assets.sweepOrphans();
+      metrics.gauge('asset_orphan_candidates', inventory.eligible, 'Unreferenced journaled hashes past the grace period.');
+      metrics.gauge('asset_orphan_bytes', inventory.bytes, 'Recorded size of eligible orphan candidates, in bytes.');
+    } catch {
+      logger.warn('asset_inventory_failed');
+    }
+  };
+  await observeOrphans();
+  const inventoryTimer = setInterval(() => void observeOrphans(), 3600_000);
+  inventoryTimer.unref();
 
   // Local sign-in mail must expire even on idle installations with artifact retention disabled.
   const pruneMail = () => email.pruneLocalMessages().catch(() => logger.warn('email_sink_cleanup_failed'));
@@ -635,7 +651,8 @@ export async function createApp(options: CreateAppOptions): Promise<CurioApp> {
   // active room so open browsers see agent/human writes live.
   collab.setSnapshotWriter(async (artifact, snapshot) => artifacts.commitCollabSnapshot(artifact, snapshot));
   artifacts.setVersionObserver(async (artifact, version) => {
-    await collab.applyAgentVersion(artifact, version);
+    // Version observers receive the parent row and the payload just committed on top of it.
+    await collab.applyAgentVersion({ ...artifact, currentVersion: artifact.currentVersion + 1 }, version);
   });
 
   const deps: AppDeps = {
@@ -685,7 +702,7 @@ export async function createApp(options: CreateAppOptions): Promise<CurioApp> {
     c.header('X-Request-Id', requestId);
   });
   // Bind this app's transpile admission to every request's async call tree (never a global).
-  app.use('*', (c, next) => runWithTranspileWorkLimit(workLimits.gate('transpile'), () => next()));
+  app.use('*', (_c, next) => runWithTranspileWorkLimit(workLimits.gate('transpile'), () => next()));
   app.use('*', hostGuard(config));
   // O-06/O-07: bounded request bodies on every JSON/form route, compressed responses.
   app.use('*', requestBodyLimits(() => policy.get()));
@@ -785,6 +802,7 @@ export async function createApp(options: CreateAppOptions): Promise<CurioApp> {
     pendingEdits,
     assets,
     exports,
+    exportGate: workLimits.gate('export'),
     policy,
     limiter,
     logger,
@@ -874,6 +892,14 @@ export async function createApp(options: CreateAppOptions): Promise<CurioApp> {
     serveStatic({
       root: webDist,
       onFound: (filePath, c) => {
+        if (c.req.path === '/skills/SKILL.md' || c.req.path === '/skills/curio.zip') {
+          const archive = c.req.path.endsWith('.zip');
+          c.header('Content-Type', archive ? 'application/zip' : 'text/markdown; charset=utf-8');
+          c.header('Content-Disposition', archive ? 'attachment; filename="curio.zip"' : 'attachment; filename="SKILL.md"');
+          c.header('X-Content-Type-Options', 'nosniff');
+          c.header('Cache-Control', 'no-cache');
+          return;
+        }
         // Content-hashed Vite chunks under `/assets/*` are immutable for 1 year.
         if (c.req.path.startsWith('/assets/')) {
           c.header('Cache-Control', 'public, max-age=31536000, immutable');
@@ -930,6 +956,7 @@ export async function createApp(options: CreateAppOptions): Promise<CurioApp> {
       refresh.stop();
       clearInterval(jitSweep);
       clearInterval(mailSweep);
+      clearInterval(inventoryTimer);
       await broker.close();
       if (ownsDb) await db.close();
     },

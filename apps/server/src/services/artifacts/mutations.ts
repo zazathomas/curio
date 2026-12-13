@@ -28,6 +28,7 @@ import {
 import type { Actor } from '../../context.js';
 import type { Artifact, ArtifactAsset } from '../../db/types.js';
 import { recordAudit } from '../audit.js';
+import { checkAssetCopy, purgeWithAssets } from '../assetLifecycle.js';
 import { uuid } from '../crypto.js';
 import {
   ServiceError,
@@ -1387,6 +1388,7 @@ export class ArtifactMutations {
       });
       // Content-addressed rows only: the blobs are already in the store, so the clone
       // survives deletion of the original (assets.remove keeps shared blobs).
+      await checkAssetCopy(tx, sourceAssets, actor.userId!, policy);
       for (const asset of copiedAssets) await tx.insertAsset(asset);
     });
 
@@ -1560,20 +1562,8 @@ export class ArtifactMutations {
     const graceDays = Math.max(0, policy.RETENTION_PURGE_GRACE_DAYS ?? 7);
     const permanent = options.permanent === true;
     if (permanent) {
-      const assetShas = this.ctx.assetStore
-        ? [...new Set((await this.ctx.repo.listAssets(artifact.id)).map((a) => a.sha256))]
-        : [];
-      const purged = await this.ctx.repo.purgeArtifact(artifact.id);
+      const purged = await purgeWithAssets(this.ctx, artifact.id);
       if (purged) {
-        if (this.ctx.assetStore && assetShas.length > 0) {
-          for (const sha of assetShas) {
-            if ((await this.ctx.repo.countAssetsBySha(sha)) === 0) {
-              await this.ctx.assetStore.delete(sha).catch((err: unknown) => {
-                this.ctx.logger.warn('artifact_purge_asset_delete_failed', { sha, message: (err as Error).message });
-              });
-            }
-          }
-        }
         this.ctx.broker.revokeArtifact(artifact.id, { type: 'artifact_deleted', updated_at: now });
         await recordAudit(this.ctx.repo, {
           ts: now,

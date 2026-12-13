@@ -34,7 +34,9 @@ import { MAX_VERSION_REF_LOOKUP, type Repo } from '../db/repo.js';
 import type { Logger } from '../logger.js';
 import { artifactUrl, assertValidText, type ArtifactService } from './artifacts.js';
 import type { AssetService } from './assets.js';
-import { recordAudit } from './audit.js';
+import { appendAuditWithinTransaction, recordAudit } from './audit.js';
+import { checkAssetQuota } from './assetLifecycle.js';
+import type { WorkLaneGate } from './workLimits.js';
 import type { CommentService } from './comments.js';
 import { uuid } from './crypto.js';
 import type { DependencyService } from './dependencies.js';
@@ -59,9 +61,10 @@ import {
   referencedPortableAssetIds,
 } from './portableAssets.js';
 import { scanText } from './secretScan.js';
-import { assertCan, loadVersion, resolveAccess } from './sharing.js';
+import { assertCan, loadVersionMetadata, resolveAccess } from './sharing.js';
 
 export interface PortableServiceDeps {
+  gate: WorkLaneGate;
   repo: Repo;
   policy: PolicyService;
   artifacts: ArtifactService;
@@ -141,6 +144,46 @@ function archiveFailure(error: PortableArchiveError): ServiceError {
   }
 }
 
+/** Consume chunked bodies only after admission. Avoid Hono's eager chunked-body buffering. */
+async function readArchiveBody(
+  body: ReadableStream<Uint8Array> | null, limit: number, signal: AbortSignal,
+): Promise<Uint8Array> {
+  if (!body) throw invalidRequest('The portable archive is empty.');
+  const reader = body.getReader();
+  const abort = () => { void reader.cancel().catch(() => undefined); };
+  signal.addEventListener('abort', abort, { once: true });
+  let bytes = new Uint8Array(0);
+  let used = 0;
+  try {
+    if (signal.aborted) abort();
+    for (;;) {
+      const chunk = await reader.read();
+      if (signal.aborted) throw new ServiceError(408, 'archive_interrupted', 'Portable upload cancelled or timed out.');
+      if (chunk.done) break;
+      const next = used + chunk.value.byteLength;
+      if (next > limit) {
+        void reader.cancel().catch(() => undefined);
+        throw payloadTooLarge(
+          `Portable archive reached ${next} bytes, exceeding the ${limit}-byte limit (MAX_DOWNLOAD_BYTES capped by MAX_PORTABLE_ARCHIVE_BYTES).`,
+          { limit, observed: next },
+        );
+      }
+      if (next > bytes.length) {
+        const grown = new Uint8Array(Math.min(limit, Math.max(next, bytes.length * 2, 8192)));
+        grown.set(bytes);
+        bytes = grown;
+      }
+      bytes.set(chunk.value, used);
+      used = next;
+    }
+  } finally {
+    signal.removeEventListener('abort', abort);
+    reader.releaseLock();
+  }
+  if (!used) throw invalidRequest('The portable archive is empty.');
+  return bytes.subarray(0, used);
+}
+
 export class PortableService {
   constructor(private readonly deps: PortableServiceDeps) {}
 
@@ -156,6 +199,10 @@ export class PortableService {
     slug: string,
     options: PortableArchiveOptions,
   ): Promise<PortableExportResult> {
+    return this.deps.gate.run(() => this.prepareExport(actor, slug, options));
+  }
+
+  private async prepareExport(actor: Actor, slug: string, options: PortableArchiveOptions): Promise<PortableExportResult> {
     const policy = await this.deps.policy.get();
     this.assertArtifactScope(actor, slug);
     const access = await resolveAccess(this.deps.repo, actor, slug, { policy });
@@ -174,12 +221,10 @@ export class PortableService {
     }
 
     const artifact = access.artifact;
-    const version = await loadVersion(this.deps.repo, artifact, artifact.currentVersion, policy);
+    const metadata = await loadVersionMetadata(this.deps.repo, artifact, artifact.currentVersion, policy);
     // The live download limit and the portable profile both cap how much this export may read.
     const budget = Math.min(policy.MAX_DOWNLOAD_BYTES, MAX_PORTABLE_ARCHIVE_BYTES);
-    const sourceBytes = version.files
-      ? Object.values(version.files).reduce((total, value) => total + textBytes(value), 0)
-      : textBytes(version.content);
+    const sourceBytes = metadata.byteSize;
     if (sourceBytes > budget) {
       throw payloadTooLarge(
         `Portable export source is ${sourceBytes} bytes, exceeding the live limit of ${budget} bytes (MAX_DOWNLOAD_BYTES capped by the ${MAX_PORTABLE_ARCHIVE_BYTES}-byte portable profile).`,
@@ -226,25 +271,22 @@ export class PortableService {
       );
     }
 
-    const scanTargets = this.exportScanTargets(
-      artifact,
-      version,
-      comments,
-      dependencies,
-      assetRows.map((asset) => asset.filename),
-    );
-    let history: PortableHistoryRecord[] | undefined;
-    let historyBytes = 0;
-    if (historyPreflight) {
-      const loaded = await this.loadHistoryRecords(
-        artifact.id,
-        historyPreflight.metadata,
-        budget - fixedBytes,
-        scanTargets,
-      );
-      history = loaded.records;
-      historyBytes = loaded.bytes;
-    }
+    // The history batches already contain the current source. Reuse it rather than
+    // reading it twice, and never select compiled JS on either path.
+    const scanTargets: PortableScanTarget[] = [];
+    const loaded = historyPreflight
+      ? await this.loadHistoryRecords(artifact.id, historyPreflight.metadata, budget - fixedBytes, scanTargets)
+      : null;
+    const history = loaded?.records;
+    const historyBytes = loaded?.bytes ?? 0;
+    const row = history
+      ? history.find((row) => row.version === metadata.version)
+      : (await this.deps.repo.findVersionsByRefs([{ artifactId: artifact.id, version: metadata.version }]))[0];
+    if (!row) throw new ServiceError(409, 'artifact_changed', 'The version disappeared. Retry the export.');
+    const version = { content: row.content ?? null, files: row.files ?? null, language: row.language ?? null };
+    scanTargets.push(...this.exportScanTargets(
+      artifact, version, comments, dependencies, assetRows.map((asset) => asset.filename),
+    ));
     // Scan everything textual that would travel, independently of SECRET_SCAN_MODE, and never
     // echo the matched value in the response or audit row.
     await this.rejectPortableCredentials(actor, artifact.id, scanTargets);
@@ -393,7 +435,7 @@ export class PortableService {
     };
   }
 
-  /** Load preflighted history one version at a time, enforcing the actual byte allowance. */
+  /** Load preflighted history in narrow batches, enforcing the actual byte allowance. */
   private async loadHistoryRecords(
     artifactId: string,
     metadata: readonly VersionMetadata[],
@@ -625,16 +667,21 @@ export class PortableService {
    * point leaves no artifact; blobs staged before the failure are deferred to safe collection
    * rather than deleted, so another concurrent import cannot lose its shared blob.
    */
-  async importArtifact(actor: Actor, archive: Uint8Array): Promise<PortableImportResult> {
+  async importArtifact(actor: Actor, body: ReadableStream<Uint8Array> | null, requestSignal: AbortSignal): Promise<PortableImportResult> {
     if (!actor.userId) throw authenticationRequired();
     this.assertUnrestrictedWrite(actor);
-    if (archive.byteLength === 0) throw invalidRequest('The portable archive is empty.');
-    if (archive.byteLength > MAX_PORTABLE_ARCHIVE_BYTES) {
-      throw payloadTooLarge(
-        `Portable archive is ${archive.byteLength} bytes, exceeding the ${MAX_PORTABLE_ARCHIVE_BYTES}-byte limit (MAX_PORTABLE_ARCHIVE_BYTES).`,
-        { limit: MAX_PORTABLE_ARCHIVE_BYTES, observed: archive.byteLength },
-      );
-    }
+    return this.deps.gate.run(async () => {
+      const policy = await this.deps.policy.get();
+      const limit = Math.min(policy.MAX_DOWNLOAD_BYTES, MAX_PORTABLE_ARCHIVE_BYTES);
+      const signal = AbortSignal.any([requestSignal, AbortSignal.timeout(120_000)]);
+      const archive = await readArchiveBody(body, limit, signal);
+      return this.importBytes(actor, archive);
+    });
+  }
+
+  private async importBytes(actor: Actor, archive: Uint8Array): Promise<PortableImportResult> {
+    const userId = actor.userId;
+    if (!userId) throw authenticationRequired();
 
     let decoded: ReturnType<typeof readPortableArchive>;
     try {
@@ -678,7 +725,7 @@ export class PortableService {
     const assets = await preparePortableImportAssets({
       assets: this.deps.assets,
       repo: this.deps.repo,
-      userId: actor.userId,
+      userId,
       decoded: decoded.assets,
       referencedAssetIds: referencedPortableAssetIds(decoded.source),
       policy,
@@ -687,11 +734,14 @@ export class PortableService {
     const artifactId = uuid();
     const now = Date.now();
     const createdBlobs = new Set<string>();
+    const staged = new Map<string, string>();
     let committed = false;
 
     try {
       for (const asset of assets) {
-        if (createdBlobs.has(asset.sha256)) continue;
+        if (staged.has(asset.sha256)) continue;
+        const generation = await this.deps.repo.stageAssetBlob(asset.sha256, asset.bytes.byteLength);
+        staged.set(asset.sha256, generation);
         let created: boolean;
         try {
           created = await this.deps.assets.storeImportedBlob(asset.sha256, asset.bytes, asset.mime);
@@ -709,11 +759,20 @@ export class PortableService {
         if (created) createdBlobs.add(asset.sha256);
       }
 
+      const livePolicy = await this.deps.policy.get();
+      if (archive.byteLength > livePolicy.MAX_DOWNLOAD_BYTES) {
+        throw payloadTooLarge(
+          `Portable archive is ${archive.byteLength} bytes, exceeding MAX_DOWNLOAD_BYTES (${livePolicy.MAX_DOWNLOAD_BYTES}).`,
+          { limit: livePolicy.MAX_DOWNLOAD_BYTES, observed: archive.byteLength },
+        );
+      }
       await this.deps.repo.transaction(async (tx) => {
+        await checkAssetQuota(tx, userId, assets.reduce((sum, asset) => sum + asset.bytes.byteLength, 0), livePolicy);
+        await tx.confirmStagedBlobs(staged);
         await tx.insertArtifact({
           id: artifactId,
           slug,
-          ownerId: actor.userId as string,
+          ownerId: userId,
           type: manifest.artifact.type,
           title: manifest.artifact.title,
           icon: null,
@@ -756,34 +815,33 @@ export class PortableService {
             createdAt: now,
           });
         }
+        await appendAuditWithinTransaction(tx, {
+          ts: Date.now(),
+          actorType: actor.via === 'agent' ? 'agent' : 'human',
+          actorId: actor.userId,
+          action: 'artifact.portable_imported',
+          artifactId,
+          ip: actor.ip,
+          userAgent: actor.userAgent,
+          sessionId: actor.sessionId,
+          details: {
+            slug,
+            version: 1,
+            archive_bytes: archive.byteLength,
+            source_bytes: prepared.byteSize,
+            content_sha256: prepared.contentSha256,
+            assets: assets.length,
+            archive_dependencies: decoded.dependencies.length,
+            archive_history: decoded.history !== null,
+            archive_comments: decoded.comments !== null,
+            client: actor.clientName,
+          },
+        });
       });
       committed = true;
     } finally {
       if (!committed) await this.deferStagedBlobs(createdBlobs);
     }
-
-    await recordAudit(this.deps.repo, {
-      ts: Date.now(),
-      actorType: actor.via === 'agent' ? 'agent' : 'human',
-      actorId: actor.userId,
-      action: 'artifact.portable_imported',
-      artifactId,
-      ip: actor.ip,
-      userAgent: actor.userAgent,
-      sessionId: actor.sessionId,
-      details: {
-        slug,
-        version: 1,
-        archive_bytes: archive.byteLength,
-        source_bytes: prepared.byteSize,
-        content_sha256: prepared.contentSha256,
-        assets: assets.length,
-        archive_dependencies: decoded.dependencies.length,
-        archive_history: decoded.history !== null,
-        archive_comments: decoded.comments !== null,
-        client: actor.clientName,
-      },
-    });
 
     return {
       slug,

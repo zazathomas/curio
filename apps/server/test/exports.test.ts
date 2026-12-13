@@ -1482,6 +1482,9 @@ describe('bulk export pagination and limits (EX-2)', () => {
     // 201: refused before any worker job, naming the limit and the observed count. No truncated ZIP.
     slugs.push(slugAt(200));
     await seedMarkdown(harness, owner.userId, slugs[200]!);
+    // A listing row without its pinned version must not inflate the observed count.
+    const missing = await seedMarkdown(harness, owner.userId, 'bulk-pruned-while-counting');
+    expect(await harness.repo.deleteVersion(missing, 1)).toBe(true);
     const refused = await bulkExport(harness, owner, 'mine');
     expect(refused.status).toBe(413);
     expect(refused.headers.get('content-type')).toContain('application/json');

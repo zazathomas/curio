@@ -440,7 +440,18 @@ export function inlineExportAssets(
 export function exportHtml(artifact: ExportArtifactPayload): string {
   const rendered = artifact.rendered_html;
   const html = rendered?.trim() ? ensureCharsetMeta(stripExecutableMarkup(rendered)) : buildArtifactHtml(artifact);
-  return inlineExportAssets(html, artifact.assets, artifact.slug);
+  // Imported source retains the original slug. For source-derived visuals only, bind
+  // relative image and CSS references to an owned, clean UUID before ordinary inlining.
+  // Never retarget external URLs, bare text, or links into another artifact.
+  const assets = artifact.assets;
+  if (!assets || rendered?.trim()) return inlineExportAssets(html, assets, artifact.slug);
+  const local = html.replace(
+    /(\b(?:src\s*=\s*|url\(\s*)["']?)\/api\/v1\/artifacts\/[a-z0-9-]+\/assets\/([a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12})(?=["'\s)>])/gi,
+    (full, lead: string, id: string) => Object.hasOwn(assets, id)
+      ? lead + '/api/v1/artifacts/' + artifact.slug + '/assets/' + id
+      : full,
+  );
+  return inlineExportAssets(local, assets, artifact.slug);
 }
 
 /** Source-derived HTML for artifacts without a rendered snapshot (Markdown, slides, HTML bundles, code). */

@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import type { AgentProgressPhase } from '../../lib/api';
+import { api, ApiError, type AgentProgressPhase } from '../../lib/api';
 import type { RefreshStatusEvent } from '../../lib/refresh';
 import {
   agentProgressKey,
@@ -13,6 +13,8 @@ import type { ViewerRefs } from './viewerRefs';
 export interface ArtifactLiveEventsInput {
   slug: string;
   enabled: boolean;
+  /** Only the normal, signed-in latest viewer can follow unpublished room edits. */
+  previewVersion: number | null;
   refs: ViewerRefs;
   setLiveVersion: (value: number | null) => void;
   refreshComments: (slug: string) => void;
@@ -27,6 +29,7 @@ export interface ArtifactLiveEventsInput {
 
 export interface ArtifactLiveEvents {
   agentProgress: AgentProgress;
+  preview: string | null;
 }
 
 /**
@@ -45,6 +48,57 @@ export function useArtifactLiveEvents(input: ArtifactLiveEventsInput): ArtifactL
   const [agentProgress, setAgentProgress] = useState<AgentProgress>({});
   const timersRef = useRef<Map<string, ReturnType<typeof setTimeout>>>(new Map());
   const openedRef = useRef(false);
+  const { previewVersion } = input;
+  const [scene, setScene] = useState<{ slug: string; version: number; content: string | null } | null>(null);
+  const refreshPreview = useRef<() => void>(() => {});
+
+  useEffect(() => {
+    setScene(null);
+    if (!enabled || previewVersion === null) return;
+    const controller = new AbortController();
+    let reading = false;
+    let queued = false;
+    let retry: number | undefined;
+    let failures = 0;
+    // Coalesce bursts without cancelling a slow read on every keystroke. Never put
+    // an autosave into the editor draft, version cache or published source baseline.
+    const refresh = async () => {
+      if (reading) { queued = true; return; }
+      window.clearTimeout(retry);
+      reading = true;
+      try {
+        const signal = typeof AbortSignal.any === 'function' && typeof AbortSignal.timeout === 'function'
+          ? AbortSignal.any([controller.signal, AbortSignal.timeout(10_000)])
+          : controller.signal;
+        const result = await api.livePreview(slug, signal);
+        if (controller.signal.aborted) return;
+        failures = 0;
+        if (result.version === previewVersion) setScene({ slug, ...result });
+        else if (result.version > previewVersion) handlersRef.current.setLiveVersion(result.version);
+      } catch (error) {
+        if (controller.signal.aborted) return;
+        if (error instanceof ApiError && (error.status === 401 || error.status === 403)) {
+          setScene(null);
+          handlersRef.current.onReconnected();
+        } else if (!(error instanceof ApiError) || error.status >= 500) {
+          // A transient failure on the last edit may never be followed by another event.
+          if (++failures <= 3) retry = window.setTimeout(refresh, 500 * 2 ** (failures - 1));
+        }
+      } finally {
+        reading = false;
+        if (queued && !controller.signal.aborted) { queued = false; void refresh(); }
+      }
+    };
+    refreshPreview.current = refresh;
+    void refresh();
+    window.addEventListener('focus', refresh);
+    return () => {
+      controller.abort();
+      window.clearTimeout(retry);
+      refreshPreview.current = () => {};
+      window.removeEventListener('focus', refresh);
+    };
+  }, [slug, enabled, previewVersion]);
 
   useEffect(() => {
     if (!slug || !enabled) return;
@@ -58,9 +112,13 @@ export function useArtifactLiveEvents(input: ArtifactLiveEventsInput): ArtifactL
       openedRef.current = true;
     });
 
+    source.addEventListener('ready', () => refreshPreview.current());
+    source.addEventListener('collab_updated', () => refreshPreview.current());
+
     // The server dropped live frames while the client was away; refetch authorized state instead
     // of applying a partial backlog.
     source.addEventListener('resync', () => {
+      refreshPreview.current();
       handlers().onReconnected();
     });
 
@@ -203,5 +261,6 @@ export function useArtifactLiveEvents(input: ArtifactLiveEventsInput): ArtifactL
     };
   }, [slug, enabled]);
 
-  return { agentProgress };
+  const preview = scene?.slug === slug && scene.version === previewVersion ? scene.content : null;
+  return { agentProgress, preview };
 }

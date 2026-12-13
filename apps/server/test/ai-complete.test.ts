@@ -1,6 +1,5 @@
 /**
- * Phase 3 Milestone 17 — in-artifact AI calls (RT-6) — and the Phase 1 total-token
- * reconciliation (curio-assessment.md 1.2).
+ * In-artifact AI calls and total-token reconciliation (RT-6).
  *
  * A mock OpenAI-compatible upstream proves streaming, budget enforcement over *total*
  * tokens (input plus output), settlement exactly once, cancellation, consent-free server

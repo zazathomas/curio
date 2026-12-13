@@ -17,6 +17,7 @@ import {
   MAX_PORTABLE_ARCHIVE_RECORDS,
   SCOPE,
 } from '@curio/shared';
+import { verifyAuditChain } from '../src/services/audit.js';
 import { MAX_VERSION_REF_LOOKUP, Repo } from '../src/db/repo.js';
 import { hashToken } from '../src/services/crypto.js';
 import { createPortableArchive, readPortableArchive } from '../src/services/portableArchive.js';
@@ -124,19 +125,19 @@ async function importPortable(
   });
 }
 
-async function pngBytes(): Promise<Uint8Array> {
+async function pngBytes(background = '#2266cc'): Promise<Uint8Array> {
   return new Uint8Array(
-    await sharp({ create: { width: 16, height: 16, channels: 3, background: '#2266cc' } })
+    await sharp({ create: { width: 16, height: 16, channels: 3, background } })
       .png()
       .toBuffer(),
   );
 }
 
-async function uploadImage(h: Harness, session: Session, slug: string): Promise<{ id: string; sha256: string }> {
+async function uploadImage(h: Harness, session: Session, slug: string, background?: string): Promise<{ id: string; sha256: string }> {
   const form = new FormData();
   form.append(
     'file',
-    new Blob([(await pngBytes()) as unknown as BlobPart], { type: 'image/png' }),
+    new Blob([(await pngBytes(background)) as unknown as BlobPart], { type: 'image/png' }),
     'chart image.png',
   );
   const response = await h.app.fetch(
@@ -355,6 +356,40 @@ describe('portable export (REST)', () => {
     expect(archive.comments).toHaveLength(1);
     expect(archive.comments?.[0]?.body).toBe('Archive-only note');
     expect(archive.comments?.[0]?.author).toContain('portable-records@example.com');
+  });
+
+  it('uses a narrow current-version projection without selecting compiled JS', async () => {
+    const h = await harness();
+    const owner = await signIn(h, 'portable-narrow@example.com');
+    const artifact = await createArtifact(h, owner, {
+      type: 'application/vnd.curio.react', content: 'export default function App() { return <p>Test</p> }',
+    });
+    const full = vi.spyOn(h.repo, 'findVersion');
+    const narrow = vi.spyOn(h.repo, 'findVersionsByRefs');
+    expect((await exportPortable(h, owner, artifact.slug)).status).toBe(200);
+    expect(full).not.toHaveBeenCalled();
+    expect(narrow).toHaveBeenCalledWith([{ artifactId: artifact.id, version: 1 }]);
+  });
+
+  it('shares export admission with imports and leaves cheap reads available', async () => {
+    const h = await harness({ workLimitOverrides: { export: { maxConcurrent: 1, maxQueued: 0 } } });
+    const owner = await signIn(h, 'portable-gate@example.com');
+    const { slug } = await createArtifact(h, owner);
+    const archive = await exportPortable(h, owner, slug);
+    const gate = h.curio.deps.workLimits.gate('export');
+    const held = await gate.acquire();
+    try {
+      for (const response of [await exportPortable(h, owner, slug), await importPortable(h, owner, archive.bytes)]) {
+        expect(response.status).toBe(503);
+        expect(response.body).toMatchObject({ error: 'work_overloaded', lane: 'export' });
+        expect(response.headers.get('retry-after')).toBe('5');
+      }
+      expect((await webRequest(h, owner, '/api/v1/artifacts/' + slug)).status).toBe(200);
+    } finally {
+      held.release();
+    }
+    expect((await importPortable(h, owner, archive.bytes)).status).toBe(201);
+    expect(gate.snapshot().active).toBe(0);
   });
 
   it('batches preflighted history refs instead of one lookup per version', async () => {
@@ -605,6 +640,136 @@ describe('portable import (REST)', () => {
       observed: MAX_PORTABLE_ARCHIVE_BYTES + 1,
     });
     expect(await destination.repo.listArtifactsForOwner(receiver.userId)).toHaveLength(0);
+  });
+
+  it('stops reading on disconnect and releases the portable import slot', async () => {
+    const h = await harness();
+    const owner = await signIn(h, 'import-disconnect@example.com');
+    const gate = h.curio.deps.workLimits.gate('export');
+    const controller = new AbortController();
+    const cancelled = vi.fn();
+    const upload = h.app.request(BASE + '/api/v1/artifacts/import', {
+      method: 'POST', headers: authHeaders(h, owner, { 'content-type': 'application/zip' }),
+      body: new ReadableStream<Uint8Array>({ cancel: cancelled }), signal: controller.signal,
+      // @ts-expect-error Node fetch requires duplex for a streaming request body.
+      duplex: 'half',
+    });
+    await vi.waitFor(() => expect(gate.snapshot().active).toBe(1));
+    controller.abort();
+    expect((await upload).status).toBe(408);
+    expect(cancelled).toHaveBeenCalledOnce();
+    expect(gate.snapshot().active).toBe(0);
+    expect(await h.repo.listArtifactsForOwner(owner.userId)).toHaveLength(0);
+  });
+
+  it('rejects a valid ZIP above the destination archive limit, with or without a declared length', async () => {
+    const h = await harness();
+    const owner = await signIn(h, 'archive-cap@example.com');
+    const { slug } = await createArtifact(h, owner);
+    const archive = await exportPortable(h, owner, slug);
+    const dest = await harness({ env: { MAX_DOWNLOAD_BYTES: '128' } });
+    const receiver = await signIn(dest, 'limited@example.com');
+    const variants: Record<string, string>[] = [{}, { 'content-length': String(archive.bytes.length) }];
+    for (const headers of variants) {
+      const response = await rawRequest(dest, '/api/v1/artifacts/import', {
+        method: 'POST', body: archive.bytes,
+        headers: authHeaders(dest, receiver, { ...headers, 'content-type': 'application/zip' }),
+      });
+      expect(response.status).toBe(413);
+      expect(response.body).toMatchObject({ limit: 128, observed: archive.bytes.length });
+    }
+    expect(await dest.repo.listArtifactsForOwner(receiver.userId)).toHaveLength(0);
+  });
+
+  it('rolls back the private copy, version and quota on an audit append failure', async () => {
+    const h = await isolatedHarness();
+    const owner = await signIn(h, 'audit-source@example.com');
+    const a = await htmlArtifactWithAsset(h, owner);
+    const archive = await exportPortable(h, owner, a.slug);
+    const dest = await isolatedHarness();
+    const receiver = await signIn(dest, 'audit-target@example.com');
+    const append = Repo.prototype.insertAuditRaw;
+    const spy = vi.spyOn(Repo.prototype, 'insertAuditRaw').mockImplementation(function (this: Repo, entry) {
+      if (entry.action === 'artifact.portable_imported') throw new Error('synthetic audit failure');
+      return append.call(this, entry);
+    });
+    const failed = await importPortable(dest, receiver, archive.bytes);
+    spy.mockRestore();
+    expect(failed.status).toBe(500);
+    expect(await dest.repo.listArtifactsForOwner(receiver.userId)).toHaveLength(0);
+    expect(await dest.repo.userAssetBytes(receiver.userId)).toBe(0);
+    expect(await dest.repo.findAssetById(a.assetId)).toBeUndefined();
+    expect((await importPortable(dest, receiver, archive.bytes)).status).toBe(201);
+    expect(await dest.repo.listAudit({ action: 'artifact.portable_imported' })).toHaveLength(1);
+    expect((await verifyAuditChain(dest.repo)).ok).toBe(true);
+  });
+
+  it.each(['import', 'upload'])('serializes quota when an import races another %s', async (other) => {
+    const h = await isolatedHarness();
+    const owner = await signIn(h, 'quota-source@example.com');
+    const first = await htmlArtifactWithAsset(h, owner);
+    const second = await htmlArtifactWithAsset(h, owner);
+    const one = (await h.repo.listAssets(first.id))[0]!.bytes;
+    const archive = await exportPortable(h, owner, first.slug);
+    const another = await exportPortable(h, owner, second.slug);
+    // The upload preflight checks the input, while quota accounting charges re-encoded bytes.
+    const limit = Math.max(one, (await pngBytes()).byteLength);
+    expect(limit).toBeLessThan(one * 2);
+    const dest = await isolatedHarness({ MAX_USER_ASSET_BYTES: String(limit) });
+    const receiver = await signIn(dest, 'quota-dest@example.com');
+    const service = dest.curio.deps.assets;
+    const store = service.storeImportedBlob.bind(service);
+    let resume!: () => void;
+    const wait = new Promise<void>((resolve) => { resume = resolve; });
+    let staged!: () => void;
+    const ready = new Promise<void>((resolve) => { staged = resolve; });
+    vi.spyOn(service, 'storeImportedBlob').mockImplementationOnce(async (...args) => {
+      const created = await store(...args);
+      staged();
+      await wait;
+      return created;
+    });
+    const pending = importPortable(dest, receiver, archive.bytes);
+    await ready;
+    try {
+      if (other === 'upload') {
+        const target = await createArtifact(dest, receiver);
+        await uploadImage(dest, receiver, target.slug);
+      } else {
+        expect((await importPortable(dest, receiver, another.bytes)).status).toBe(201);
+      }
+    } finally {
+      resume();
+    }
+    const loser = await pending;
+    expect(loser.status).toBe(413);
+    expect(loser.body).toMatchObject({ limit, observed: 2 * one });
+    expect(await dest.repo.userAssetBytes(receiver.userId)).toBe(one);
+    expect(await dest.repo.listArtifactsForOwner(receiver.userId)).toHaveLength(1);
+    expect((await verifyAuditChain(dest.repo)).ok).toBe(true);
+  });
+
+  it('keeps different images with identical filenames distinct across a round trip', async () => {
+    const source = await isolatedHarness();
+    const owner = await signIn(source, 'same-name@example.com');
+    const { slug } = await createArtifact(source, owner);
+    const first = await uploadImage(source, owner, slug);
+    const second = await uploadImage(source, owner, slug, '#bb1133');
+    expect(first.id).not.toBe(second.id);
+    const content = [first, second].map(({ id }) => '![chart](/api/v1/artifacts/' + slug + '/assets/' + id + ')').join('\n\n');
+    expect((await webRequest(source, owner, '/api/v1/artifacts/' + slug, {
+      method: 'PUT', body: { content, parent_version: 1 },
+    })).status).toBe(200);
+    const archive = await exportPortable(source, owner, slug);
+    const target = await isolatedHarness();
+    const receiver = await signIn(target, 'same-name-target@example.com');
+    const result = await importPortable(target, receiver, archive.bytes);
+    expect(result.status).toBe(201);
+    const copy = await target.repo.findArtifactBySlug((result.body as { slug: string }).slug);
+    const images = await target.repo.listAssets(copy!.id);
+    expect(images).toHaveLength(2);
+    expect(new Set(images.map((row) => row.filename)).size).toBe(1);
+    expect(images).toEqual(expect.arrayContaining([first, second].map(({ id, sha256 }) => expect.objectContaining({ id, sha256 }))));
   });
 
   it('keeps a successful import readable when a concurrent import fails', async () => {
