@@ -35,18 +35,11 @@ import {
 import {
   api,
   ApiError,
-  primeRenderDoc,
-  clearRenderDocPrefetch,
-  type AgentProgressPhase,
-  type AgentRunLiveView,
-  type ArtifactView,
   type CommentAnchorView,
-  type CommentView,
   type ExportFormat,
   type FolderView,
   type MeResponse,
   type PendingEditRequestView,
-  type RenderDoc,
   type VersionView,
 } from '../lib/api';
 import type { PdfExportOptions } from '@curio/shared/export';
@@ -54,8 +47,6 @@ import type { SandboxSnapshot } from '../lib/bridge';
 import {
   applyRefreshStatusEvent,
   reconcileRefreshSchedule,
-  type RefreshFreshnessInput,
-  type RefreshStatusEvent,
 } from '../lib/refresh';
 import { RefreshFreshness } from '../components/RefreshFreshness';
 import { BrowserChecks, useBrowserChecksView } from '../components/BrowserChecks';
@@ -70,8 +61,16 @@ import { ErrorPage } from '../components/ErrorPage';
 import { CurioSelect, type CurioSelectOption } from '../components/CurioSelect';
 import { isTypingTarget } from '../lib/keyboard';
 import { continueInAgentPrompt, copyToClipboard } from '../lib/handoff';
-import { commentsReadable, mergeCommentThread, parseReviewTarget, resolveCommentTarget } from '../lib/reviewTargets';
-import { ViewerRequestGate, draftConflictsWithDescriptor, hasLocalDraft, isSandboxViewer, renderDocMatches } from '../lib/viewerLoad';
+import { parseReviewTarget } from '../lib/reviewTargets';
+import { isSandboxViewer } from '../lib/viewerLoad';
+import { useViewerRefs } from './artifact/viewerRefs';
+import { useViewerDocument } from './artifact/useViewerDocument';
+import { useEditorSession } from './artifact/useEditorSession';
+import { useArtifactHistory } from './artifact/useArtifactHistory';
+import { useArtifactComments } from './artifact/useArtifactComments';
+import { useViewerLoader } from './artifact/useViewerLoader';
+import { useArtifactEditorActions } from './artifact/useArtifactEditorActions';
+import { useArtifactLiveEvents } from './artifact/useArtifactLiveEvents';
 
 // Closed-by-default drawers, dialogs, and secondary panes stay out of ArtifactPage's initial chunk.
 const CommentRail = lazy(() =>
@@ -104,8 +103,6 @@ export interface ArtifactPageProps {
 }
 
 const MAX_DOWNLOAD_BYTES = 25 * 1024 * 1024;
-/** Live agent step feed: newest steps kept per active run (the feed is ephemeral). */
-const AGENT_STEP_FEED_MAX = 50;
 
 /** Types that open a live Yjs room (ED-2). */
 const COLLAB_TYPES = new Set([
@@ -162,21 +159,6 @@ function presenceColor(name: string): string {
   return palette[hash % palette.length] ?? palette[0]!;
 }
 
-/**
- * Version history is for people with a role on the artifact. Anonymous public-link
- * viewers may only ever see the current version (AC-4), so their history request would
- * be denied — and a denial must never replace a page that loaded successfully.
- */
-async function loadVersionList(slug: string, view: ArtifactView): Promise<VersionView[]> {
-  if (view.role === null) return [];
-  try {
-    const list = await api.versions(slug);
-    return list.versions;
-  } catch {
-    return [];
-  }
-}
-
 export function ArtifactPage({ me }: ArtifactPageProps) {
   const params = useParams<{ slug: string; version?: string }>();
   const navigate = useNavigate();
@@ -187,43 +169,66 @@ export function ArtifactPage({ me }: ArtifactPageProps) {
   /* UI-UX U5: unified toasts + polite announcements replace inline notice text. */
   const toast = useToast();
   const announce = useAnnounce();
-  const [artifact, setArtifact] = useState<ArtifactView | null>(null);
-  const [version, setVersion] = useState<VersionView | null>(null);
-  /* Exact-version sandbox document delivered with the metadata (HTML/React only). */
-  const [viewerDoc, setViewerDoc] = useState<RenderDoc | null>(null);
-  /* Exact-version file names from the descriptor, preserved even when source is omitted. */
-  const [viewerFiles, setViewerFiles] = useState<string[]>([]);
-  const versionRef = useRef<VersionView | null>(null);
-  versionRef.current = version;
-  const [versions, setVersions] = useState<VersionView[]>([]);
-  const [comments, setComments] = useState<CommentView[]>([]);
+  /* Viewer state is split across focused hooks: the document owns what a descriptor paints,
+     the editor session owns the local draft, history owns the version list and live badge,
+     comments owns the paged thread plus exact-link resolution, and the loader owns every
+     request gate. Shared refs let a late reply be judged against the current slug, draft, and
+     board queue rather than the render its request started in. */
+  const refs = useViewerRefs(slug);
+  const doc = useViewerDocument(refs);
+  const {
+    artifact,
+    setArtifact,
+    version,
+    viewerDoc,
+    viewerFiles,
+    refreshSchedule,
+    setRefreshSchedule,
+    folders,
+    error,
+    setError,
+  } = doc;
+  const editor = useEditorSession();
+  const {
+    editing,
+    draft,
+    setDraft,
+    saveState,
+    conflict,
+    rawOpen,
+    unsavedDialogOpen,
+    setUnsavedDialogOpen,
+    snapshotState,
+    tagDraft,
+    setTagDraft,
+  } = editor;
+  const history = useArtifactHistory();
+  const { versions, liveVersion } = history;
+  const [revoked, setRevoked] = useState(false);
   /* UI-UX U2: comments live in the app's side rail (inline aside on lg+, drawer below). */
   const sideRail = useSideRail();
   const commentsOpen = sideRail !== null && sideRail.isOpen && sideRail.owner === 'artifact:comments';
   /* Exact review links: `?comment=<id>` reveals that comment, `?proposal=<id>` shows that diff. */
   const reviewTarget = useMemo(() => parseReviewTarget(searchParams), [searchParams]);
-  const [focusCommentId, setFocusCommentId] = useState<string | null>(null);
-  const [proposalTargetId, setProposalTargetId] = useState<string | null>(null);
-  // Thread rows fetched for a linked comment beyond the loaded page. They are merged into the raw
-  // page on every refresh (derived below), so the chain survives `comment_activity` refetches.
-  const [linkedThread, setLinkedThread] = useState<CommentView[]>([]);
-  const [revoked, setRevoked] = useState(false);
-  /* Comments are readable only while the artifact is private and the viewer still has access
-   * (CO-3). Rows a link fetched are dropped from every renderer the moment that stops holding,
-   * before any reload confirms it. */
-  const commentsAvailable = commentsReadable(artifact, revoked);
-  const allComments = useMemo(
-    () => (commentsAvailable ? mergeCommentThread(comments, linkedThread) : []),
-    [comments, linkedThread, commentsAvailable],
-  );
-  const handledTargetRef = useRef<string | null>(null);
-  // Sequence of link resolutions: a thread read applies only while it is still the newest request
-  // for this artifact, so a target that was navigated away from, closed, or lost to a public link
-  // can never land late and reopen.
-  const reviewTargetSeqRef = useRef(0);
-  const commentsRef = useRef<CommentView[]>([]);
-  commentsRef.current = comments;
+  const commentsState = useArtifactComments({
+    artifact,
+    revoked,
+    reviewTarget,
+    commentsOpen,
+    openComments: () => sideRail?.open('Comments', 'artifact:comments'),
+    openProposals: () => setProposalsOpen(true),
+    activeSlugRef: refs.activeSlugRef,
+    toast,
+  });
+  const {
+    allComments,
+    focusCommentId,
+    proposalTargetId,
+    setProposalTargetId,
+    refreshCommentsOnly,
+  } = commentsState;
   const [shareOpen, setShareOpen] = useState(false);
+  /* M24: staged proposals drawer (also reachable via ?proposals=1 from agents). */
   /* M24: staged proposals drawer (also reachable via ?proposals=1 from agents). */
   const [proposalsOpen, setProposalsOpen] = useState(false);
   const [proposalCount, setProposalCount] = useState(0);
@@ -231,7 +236,6 @@ export function ArtifactPage({ me }: ArtifactPageProps) {
   /* M25: unified activity timeline drawer. */
   const [activityOpen, setActivityOpen] = useState(false);
   /* M28: living dashboard refresh state. */
-  const [refreshSchedule, setRefreshSchedule] = useState<RefreshFreshnessInput | null>(null);
   const [refreshing, setRefreshing] = useState(false);
   const [refreshNowTick, setRefreshNowTick] = useState<number>(() => Date.now());
   const [proposeIntent, setProposeIntent] = useState(false);
@@ -262,83 +266,6 @@ export function ArtifactPage({ me }: ArtifactPageProps) {
     );
     setProposalsOpen(true);
   }, [searchParams, setSearchParams]);
-  /* Exact review links open the named item — never the first comment or proposal — once the
-   * artifact (and so its role and comments) is on screen. A comment beyond the loaded page has
-   * its thread fetched; a target that is gone is reported and nothing is opened in its place.
-   * Each handling supersedes whatever the previous target still had in flight, and clears the
-   * other surface's target so an old focus or pin never survives navigation. */
-  useEffect(() => {
-    if (!reviewTarget || !artifact) return;
-    const key = `${artifact.slug}:${reviewTarget.kind}:${reviewTarget.id}`;
-    if (handledTargetRef.current === key) return;
-    handledTargetRef.current = key;
-    const seq = ++reviewTargetSeqRef.current;
-    if (reviewTarget.kind === 'proposal') {
-      setFocusCommentId(null);
-      setProposalTargetId(reviewTarget.id);
-      setProposalsOpen(true);
-      return;
-    }
-    setProposalTargetId(null);
-    if (artifact.public) {
-      toast({ title: 'Comments are disabled while this artifact has a public link.', tone: 'warning' });
-      return;
-    }
-    sideRail?.open('Comments', 'artifact:comments');
-    const targetSlug = artifact.slug;
-    void resolveCommentTarget({
-      slug: targetSlug,
-      commentId: reviewTarget.id,
-      loaded: commentsRef.current,
-    }).then((result) => {
-      if (activeSlugRef.current !== targetSlug || seq !== reviewTargetSeqRef.current) return;
-      if (result.status === 'unavailable') {
-        toast({ title: result.message, tone: 'warning' });
-        return;
-      }
-      if (result.status === 'merged') {
-        setLinkedThread((current) => mergeCommentThread(current, result.added));
-      }
-      setFocusCommentId(reviewTarget.id);
-    });
-  }, [reviewTarget, artifact, sideRail, toast]);
-
-  // Closing the comments rail consumes the link: the focused comment is forgotten and a thread
-  // read still in flight for it is dropped, so it never reopens on a later rail open.
-  const railWasOpenRef = useRef(false);
-  useEffect(() => {
-    const wasOpen = railWasOpenRef.current;
-    railWasOpenRef.current = commentsOpen;
-    if (commentsOpen || !wasOpen) return;
-    reviewTargetSeqRef.current += 1;
-    setFocusCommentId(null);
-  }, [commentsOpen]);
-
-  // Enabling the public link (CO-3) or losing access hides comments: every thread row a link
-  // fetched is dropped, together with any read still in flight for one.
-  const commentsWereAvailableRef = useRef(false);
-  useEffect(() => {
-    const wasAvailable = commentsWereAvailableRef.current;
-    commentsWereAvailableRef.current = commentsAvailable;
-    if (commentsAvailable || !wasAvailable) return;
-    reviewTargetSeqRef.current += 1;
-    setLinkedThread([]);
-    setFocusCommentId(null);
-  }, [commentsAvailable]);
-  const [error, setError] = useState<{ status: number; message: string } | null>(null);
-  const [liveVersion, setLiveVersion] = useState<number | null>(null);
-  const [editing, setEditingState] = useState(false);
-  const [draft, setDraft] = useState('');
-  const [saveState, setSaveState] = useState<'idle' | 'saving' | 'saved'>('idle');
-  const [conflict, setConflict] = useState<string | null>(null);
-  const [rawOpen, setRawOpen] = useState(false);
-  const draftRef = useRef(draft);
-  draftRef.current = draft;
-  const editingRef = useRef(editing);
-  editingRef.current = editing;
-  const rawOpenRef = useRef(rawOpen);
-  rawOpenRef.current = rawOpen;
-  const [unsavedDialogOpen, setUnsavedDialogOpen] = useState(false);
   /* UI-UX U5: Focus / full-screen mode and the Inspect drawer. */
   const [focusOverride, setFocusMode] = useState<boolean | null>(null);
   const [savingFocusDefault, setSavingFocusDefault] = useState(false);
@@ -354,44 +281,7 @@ export function ArtifactPage({ me }: ArtifactPageProps) {
   const [actionsMenuOpen, setActionsMenuOpen] = useState(false);
   const [deleteConfirmOpen, setDeleteConfirmOpen] = useState(false);
   const [deletePermanent, setDeletePermanent] = useState(false);
-  const activeSlugRef = useRef<string>(slug);
-  activeSlugRef.current = slug;
-  /* Bumped on every slug/version navigation so a save continuation cannot apply to a new view. */
-  const navigationSeqRef = useRef(0);
-  /* Dropping every response older than the newest navigation/reload is what keeps a stale
-     descriptor or source read from repainting a different artifact or version. */
-  const loadGateRef = useRef<ViewerRequestGate>(new ViewerRequestGate());
-  /* Source reads are independent of the descriptor: editing or opening the raw pane must
-     never invalidate the executable preview that is already on screen. */
-  const sourceGateRef = useRef<ViewerRequestGate>(new ViewerRequestGate());
-  const [sourceLoading, setSourceLoading] = useState(false);
-  /** Close source surfaces without invalidating the descriptor load that is applying state. */
-  const closeSourceSurface = useCallback((): void => {
-    sourceGateRef.current.invalidate();
-    setSourceLoading(false);
-    setEditingState(false);
-    setRawOpen(false);
-    editingRef.current = false;
-    rawOpenRef.current = false;
-    draftRef.current = '';
-    setDraft('');
-  }, []);
-  /** Stop accepting outstanding reads and close source surfaces after navigation or revocation. */
-  const invalidateViewerReads = useCallback((): void => {
-    loadGateRef.current.invalidate();
-    closeSourceSurface();
-  }, [closeSourceSurface]);
-  const boardSaveTimerRef = useRef<number | null>(null);
-  const boardVersionRef = useRef<number>(1);
-  const boardInFlightRef = useRef<boolean>(false);
-  const boardPendingContentRef = useRef<string | null>(null);
-  const boardDirtyRef = useRef<boolean>(false);
-  const isBoardRef = useRef<boolean>(false);
-  const isHistoricalVersionRef = useRef<boolean>(false);
   const [deleting, setDeleting] = useState(false);
-  const [folders, setFolders] = useState<FolderView[]>([]);
-  const [tagDraft, setTagDraft] = useState('');
-  const [snapshotState, setSnapshotState] = useState<'idle' | 'saving'>('idle');
   const [selectedElementIds, setSelectedElementIds] = useState<string[]>([]);
   const handleSelectionChange = useCallback((ids: string[]) => {
     setSelectedElementIds((previous) =>
@@ -422,9 +312,6 @@ export function ArtifactPage({ me }: ArtifactPageProps) {
       lastAnchorRef.current = { kind: 'markdown_range', quote };
     }
   }, []);
-  const eventSourceRef = useRef<EventSource | null>(null);
-  const [agentProgress, setAgentProgress] = useState<Record<string, AgentRunLiveView>>({});
-  const agentProgressTimersRef = useRef<Map<string, ReturnType<typeof setTimeout>>>(new Map());
 
   // Editors can edit directly by default unless the artifact requires proposals (owner & co-owner always edit directly).
   const canEdit = useMemo(
@@ -478,8 +365,8 @@ export function ArtifactPage({ me }: ArtifactPageProps) {
     requestedVersion !== undefined && version && artifact && version.version !== artifact.current_version,
   );
   const isCollab = Boolean(version && COLLAB_TYPES.has(version.type));
-  isBoardRef.current = isBoard;
-  isHistoricalVersionRef.current = isHistoricalVersion;
+  refs.isBoardRef.current = isBoard;
+  refs.isHistoricalVersionRef.current = isHistoricalVersion;
 
   // Browser checks apply to the two sandboxed types and to people with a role on the artifact:
   // anonymous public-link viewers never fetch or see review findings (AC-8).
@@ -492,295 +379,80 @@ export function ArtifactPage({ me }: ArtifactPageProps) {
       : 'Disabled'
     : '';
 
-  /* Monotonic sequence for comment fetches: responses apply only if they are still the newest
-     request for this slug, so an older in-flight `api.comments` result can never clobber fresher
-     reactions, replies, or run summaries. */
-  const commentsRequestSeqRef = useRef(0);
+  const loader = useViewerLoader({
+    slug,
+    requestedVersion,
+    revoked,
+    refs,
+    doc,
+    editor,
+    history,
+    comments: commentsState,
+    toast,
+    setTagDraft,
+    onLoadProposals: loadProposalCount,
+  });
+  const { load, setEditing, invalidateViewerReads, sourceLoading } = loader;
 
-  const refreshCommentsOnly = useCallback(async (targetSlug: string): Promise<void> => {
-    if (!targetSlug) return;
-    const seq = ++commentsRequestSeqRef.current;
-    try {
-      const result = await api.comments(targetSlug);
-      if (activeSlugRef.current !== targetSlug || seq !== commentsRequestSeqRef.current) return;
-      setComments(result.comments);
-    } catch {
-      /* ignore transient comment refresh errors */
-    }
-  }, []);
+  const editorActions = useArtifactEditorActions({
+    slug,
+    me,
+    refs,
+    doc,
+    editor,
+    history,
+    loader,
+    canEdit,
+    isCollab,
+    isBoard,
+    isHistoricalVersion,
+    toast,
+    announce,
+  });
+  const {
+    hasUnsavedChanges,
+    exitEditMode,
+    performExitEditMode,
+    toggleRawSource,
+    save,
+    saveNamedVersion,
+    saveBoardInstant,
+    reloadToLatest,
+    refreshAfterReconnect,
+  } = editorActions;
 
-  /**
-   * Fetch authored source only when an action needs it (raw source, edit). The descriptor
-   * already supplies it for source-driven viewers, so this is a no-op there and for any
-   * executable whose metadata carried no source. The exact version is bound on both sides:
-   * a response for another version is dropped instead of replacing the draft.
-   */
-  const ensureViewerSource = useCallback(async (): Promise<boolean> => {
-    const current = versionRef.current;
-    const currentArtifact = artifact;
-    if (!current || !currentArtifact) return false;
-    if (current.content !== null) return true;
-    if (current.files !== null) {
-      toast({ title: 'Raw source editing is available for single-file artifacts.', tone: 'warning' });
-      return false;
-    }
-    const targetSlug = currentArtifact.slug;
-    const targetVersion = current.version;
-    const gate = sourceGateRef.current;
-    const sequence = gate.next();
-    setSourceLoading(true);
-    try {
-      const full = await api.getArtifact(targetSlug, { version: targetVersion });
-      if (
-        !gate.isCurrent(sequence) ||
-        activeSlugRef.current !== targetSlug ||
-        versionRef.current?.version !== targetVersion ||
-        full.version?.version !== targetVersion
-      ) {
-        return false;
-      }
-      setArtifact(full);
-      setVersion(full.version);
-      setViewerFiles(full.version?.files ? Object.keys(full.version.files) : []);
-      setDraft(full.version?.content ?? '');
-      draftRef.current = full.version?.content ?? '';
-      if (full.version?.content === null) {
-        toast({ title: 'Raw source editing is available for single-file artifacts.', tone: 'warning' });
-        return false;
-      }
-      return true;
-    } catch (err) {
-      if (gate.isCurrent(sequence) && activeSlugRef.current === targetSlug) {
-        toast({
-          title: err instanceof ApiError ? err.message : 'Could not load this version’s source.',
-          tone: 'danger',
-        });
-      }
-      return false;
-    } finally {
-      if (gate.isCurrent(sequence)) setSourceLoading(false);
-    }
-  }, [artifact, toast]);
-
-  /**
-   * Enter edit mode only after the exact version's source is present. Every existing
-   * `setEditing(true)` path (header button, `e` shortcut, command palette, raw pane) therefore
-   * opens on real text rather than a blank draft; exits remain synchronous.
-   */
-  const setEditing = useCallback(
-    (next: boolean): void => {
-      if (!next) {
-        setEditingState(false);
-        return;
-      }
-      void ensureViewerSource().then((ready) => {
-        if (ready) setEditingState(true);
-      });
+  const canSubscribeEvents = Boolean(me?.authenticated || artifact?.public);
+  const { agentProgress } = useArtifactLiveEvents({
+    slug,
+    enabled: canSubscribeEvents,
+    refs,
+    setLiveVersion: history.setLiveVersion,
+    refreshComments: refreshCommentsOnly,
+    onRefreshStatus: (event) => {
+      setRefreshSchedule((current) => applyRefreshStatusEvent(current, event));
+      setRefreshNowTick(Date.now());
     },
-    [ensureViewerSource],
-  );
+    onProposalsChanged: () => void loadProposalCount(),
+    onAccessRevoked: () => {
+      invalidateViewerReads();
+      setError({ status: 403, message: 'Your access to this artifact was revoked.' });
+    },
+    onArtifactDeleted: () => {
+      invalidateViewerReads();
+      setError({ status: 404, message: 'This artifact was deleted.' });
+    },
+    onReconnected: refreshAfterReconnect,
+    announce,
+  });
 
-  const load = useCallback(async (options: { live?: boolean; saved?: { version: number; content: string } } = {}) => {
-    if (!slug) return;
-    const targetSlug = slug;
-    // Pin the acknowledgement, not whatever another writer may publish before this GET.
-    const targetVersion = options.saved?.version ?? requestedVersion;
-    const gate = loadGateRef.current;
-    const sequence = gate.next();
-    // A new descriptor supersedes any source read (and its late reply) for an older state.
-    sourceGateRef.current.invalidate();
-    setSourceLoading(false);
-    // A full load supersedes any comment refresh already in flight.
-    ++commentsRequestSeqRef.current;
-    setError(null);
-    if (!options.live && !options.saved) setSaveState('idle');
-    try {
-      // One round trip is enough to paint: metadata plus, for HTML/React, the exact-version
-      // render document. Comments, history, grants, and refresh state are fetched separately
-      // below and must never delay the executable preview.
-      const descriptor = await api.viewerDescriptor(
-        targetSlug,
-        targetVersion === undefined ? undefined : targetVersion,
-      );
-      if (!gate.isCurrent(sequence) || activeSlugRef.current !== targetSlug) return;
-      let view = descriptor.artifact;
-      const resolvedVersion = view.version?.version;
-      if (options.saved && resolvedVersion !== options.saved.version) {
-        setConflict('Could not confirm the saved version. Your draft is still based on the previous version.');
-        return;
-      }
-      let exactDoc =
-        descriptor.render_doc &&
-        isSandboxViewer(view.version?.type) &&
-        renderDocMatches(descriptor.render_doc, view.slug, resolvedVersion)
-          ? descriptor.render_doc
-          : null;
-
-      // Executable descriptors omit source. If the raw/edit surface is open, fetch the exact
-      // version's source before replacing state, so an open pane is never seeded with the
-      // metadata's empty body. A failed or mismatched read only closes an untouched pane; a
-      // dirty draft keeps its text and current frame until the user resolves the conflict.
-      const sourceActive = editingRef.current || rawOpenRef.current;
-      // Judge a failed (or mismatched) source read against the draft as it stands when the reply
-      // lands: the user may have typed while the live GET was still in flight.
-      const hasDirtySource = (): boolean =>
-        (editingRef.current || rawOpenRef.current) &&
-        draftRef.current !== versionRef.current?.content;
-      if (options.saved && view.version && isSandboxViewer(view.version.type)) {
-        // HTML/React saves commit the submitted source. A metadata-only descriptor must
-        // not replace it with null or make a second read a prerequisite for saving again.
-        view = { ...view, version: { ...view.version, content: options.saved.content } };
-      } else if (
-        sourceActive &&
-        view.version &&
-        isSandboxViewer(view.version.type) &&
-        view.version.content === null
-      ) {
-        try {
-          const sourceView = await api.getArtifact(targetSlug, { version: view.version.version });
-          if (!gate.isCurrent(sequence) || activeSlugRef.current !== targetSlug) return;
-          if (
-            sourceView.version?.version === view.version.version &&
-            sourceView.version.content !== null
-          ) {
-            view = { ...view, version: sourceView.version };
-            exactDoc =
-              descriptor.render_doc &&
-              renderDocMatches(descriptor.render_doc, view.slug, sourceView.version.version)
-                ? descriptor.render_doc
-                : null;
-          } else if (!hasDirtySource()) {
-            // A bundle or a mismatched reply cannot seed the raw editor; close only an untouched
-            // pane rather than showing an empty source over a different version.
-            closeSourceSurface();
-          }
-        } catch {
-          if (!gate.isCurrent(sequence) || activeSlugRef.current !== targetSlug) return;
-          if (!hasDirtySource()) closeSourceSurface();
-        }
-      }
-
-      // Boards autosave in place: a *live* reload must never replace one while it has local
-      // work in flight. Explicit navigation (history → latest) still applies normally.
-      if (
-        options.live &&
-        view.version?.type === 'application/vnd.curio.board+json' &&
-        (boardDirtyRef.current || boardInFlightRef.current || isHistoricalVersionRef.current)
-      ) {
-        return;
-      }
-
-      // An open source surface with a local edit keeps its draft. A draft that already matches
-      // the incoming descriptor (save/reload) or an untouched pane is rehydrated losslessly.
-      const currentVersion = versionRef.current;
-      const preserveDraft = draftConflictsWithDescriptor({
-        active: editingRef.current || rawOpenRef.current,
-        draft: draftRef.current,
-        currentSource: currentVersion?.content,
-        descriptorSource: view.version?.content,
-      });
-      if (!options.saved && preserveDraft) {
-        setArtifact((current) => (current ? { ...view, version: current.version } : view));
-        if (view.version && currentVersion && view.version.version !== currentVersion.version) {
-          setLiveVersion(view.current_version);
-        }
-        if (!view.public) void refreshCommentsOnly(targetSlug);
-        return;
-      }
-
-      boardVersionRef.current = resolvedVersion ?? 1;
-      if (exactDoc && resolvedVersion !== undefined) {
-        // Seed the short-lived cache so opening Inspect or Checks immediately never has to
-        // mint another document for the same exact version.
-        primeRenderDoc(view.slug, resolvedVersion, exactDoc);
-      }
-      setArtifact(view);
-      setVersion(view.version);
-      setViewerDoc(exactDoc);
-      setViewerFiles(
-        view.version?.files ? Object.keys(view.version.files) : (descriptor.file_manifest ?? []),
-      );
-      // Advance the baseline after our PUT even when the user continued typing. Never
-      // overwrite edits made while either the PUT or its exact descriptor was in flight.
-      const continuedEditing = options.saved && draftRef.current !== options.saved.content;
-      if (!continuedEditing) {
-        setDraft(view.version?.content ?? '');
-        draftRef.current = view.version?.content ?? '';
-        if (options.saved) setEditingState(false);
-      }
-      if (options.saved) {
-        const savedVersion = options.saved.version;
-        setLiveVersion((pending) => {
-          const newest = Math.max(view.current_version, pending ?? 0);
-          return newest > savedVersion ? newest : null;
-        });
-      }
-      setTagDraft((view.tags ?? []).join(', '));
-      if (view.public) setComments([]);
-      else void refreshCommentsOnly(targetSlug);
-      // Fire secondary metadata requests in parallel instead of chaining them serially.
-      void loadProposalCount();
-      void loadVersionList(targetSlug, view).then((versionList) => {
-        if (activeSlugRef.current === targetSlug && gate.isCurrent(sequence)) setVersions(versionList);
-      });
-      // Schedule details (connector, target, errors) are for people with a role on the artifact;
-      // anonymous public-link viewers (role null) never fetch or render them (AC-8).
-      if (view.role !== null) {
-        void api
-          .refreshSchedule(targetSlug)
-          .then((result) => {
-            if (activeSlugRef.current === targetSlug && gate.isCurrent(sequence)) {
-              setRefreshSchedule((current) => reconcileRefreshSchedule(result.schedule, current));
-            }
-          })
-          .catch(() => {
-            if (activeSlugRef.current === targetSlug && gate.isCurrent(sequence)) setRefreshSchedule(null);
-          });
-      } else {
-        setRefreshSchedule(null);
-      }
-      if (view.role !== null) {
-        void api
-          .folders()
-          .catch(() => ({ folders: [] as FolderView[] }))
-          .then((owned) => {
-            if (activeSlugRef.current === targetSlug && gate.isCurrent(sequence)) {
-              setFolders(owned.folders.filter((folder) => folder.role === 'owner'));
-            }
-          });
-      }
-    } catch (err) {
-      if (!gate.isCurrent(sequence) || activeSlugRef.current !== targetSlug) return;
-      if (err instanceof ApiError) setError({ status: err.status, message: err.message });
-      else setError({ status: 500, message: 'Could not load this artifact.' });
-    }
-  }, [slug, requestedVersion, loadProposalCount, refreshCommentsOnly]);
-
+  // Page-owned state resets on navigation. The loader separately drops every viewer read and
+  // clears the document, draft, history, and review targets, so an old dialog or selection can
+  // never survive into the next artifact.
   const prevSlugRef = useRef<string>(slug);
   useEffect(() => {
     if (prevSlugRef.current === slug) return;
     prevSlugRef.current = slug;
-    navigationSeqRef.current += 1;
-    setArtifact(null);
-    setVersion(null);
-    setViewerDoc(null);
-    setViewerFiles([]);
-    setVersions([]);
-    setComments([]);
-    setLinkedThread([]);
-    handledTargetRef.current = null;
-    // Any thread read still in flight for the previous artifact is dropped when it lands.
-    reviewTargetSeqRef.current += 1;
-    setFocusCommentId(null);
-    setProposalTargetId(null);
-    // Justified navigation: drop every in-flight viewer/source read and any signed document
-    // cached for the previous mount.
-    invalidateViewerReads();
-    clearRenderDocPrefetch();
-    setUnsavedDialogOpen(false);
     setRevoked(false);
-    setConflict(null);
-    setLiveVersion(null);
     setPendingRequests([]);
     setPendingOpen(false);
     setPendingAnchor(null);
@@ -790,7 +462,6 @@ export function ArtifactPage({ me }: ArtifactPageProps) {
     setCanPropose(false);
     setProposalsOpen(false);
     setActivityOpen(false);
-    setRefreshSchedule(null);
     setInspectOpen(false);
     setShareOpen(false);
     setMaxVersionsOpen(false);
@@ -802,84 +473,7 @@ export function ArtifactPage({ me }: ArtifactPageProps) {
     lastAnchorRef.current = null;
     iframeSelectionRef.current = '';
     setChecksOpen(false);
-    versionRef.current = null;
-  }, [slug, invalidateViewerReads]);
-
-  useEffect(() => {
-    // Navigating to another version closes source surfaces and rehydrates the exact source for
-    // the version that is about to load. Responses from the old version are already invalid.
-    navigationSeqRef.current += 1;
-    invalidateViewerReads();
-    setUnsavedDialogOpen(false);
-    setConflict(null);
-    setLiveVersion(null);
-  }, [requestedVersion, invalidateViewerReads]);
-
-  // A remounting viewer must not inherit a render URL minted for the previous mount.
-  useEffect(() => {
-    return () => {
-      clearRenderDocPrefetch();
-      loadGateRef.current.invalidate();
-      sourceGateRef.current.invalidate();
-    };
-  }, []);
-
-  /** Losing access ends every outstanding read and closes any source surface immediately. */
-  useEffect(() => {
-    if (!revoked) return;
-    invalidateViewerReads();
-  }, [revoked, invalidateViewerReads]);
-
-  useEffect(() => {
-    void load();
-  }, [load]);
-
-  const flushBoardKeepalive = useCallback((targetSlug: string, content: string, parentVersion: number) => {
-    if (!targetSlug) return;
-    void fetch(`/api/v1/artifacts/${encodeURIComponent(targetSlug)}`, {
-      method: 'PUT',
-      credentials: 'same-origin',
-      keepalive: true,
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({
-        content,
-        parent_version: parentVersion,
-        change_note: 'Board update',
-      }),
-    }).catch(() => {});
-  }, []);
-
-  useEffect(() => {
-    const capturedSlug = slug;
-    const onPageHide = (): void => {
-      if (boardSaveTimerRef.current !== null) {
-        window.clearTimeout(boardSaveTimerRef.current);
-        boardSaveTimerRef.current = null;
-      }
-      const pending = boardPendingContentRef.current;
-      if (pending !== null) {
-        boardPendingContentRef.current = null;
-        boardDirtyRef.current = false;
-        flushBoardKeepalive(capturedSlug, pending, boardVersionRef.current);
-      }
-    };
-    window.addEventListener('pagehide', onPageHide);
-    return () => {
-      window.removeEventListener('pagehide', onPageHide);
-      if (boardSaveTimerRef.current !== null) {
-        window.clearTimeout(boardSaveTimerRef.current);
-        boardSaveTimerRef.current = null;
-      }
-      const pending = boardPendingContentRef.current;
-      boardPendingContentRef.current = null;
-      boardDirtyRef.current = false;
-      boardInFlightRef.current = false;
-      if (pending !== null) {
-        flushBoardKeepalive(capturedSlug, pending, boardVersionRef.current);
-      }
-    };
-  }, [slug, flushBoardKeepalive]);
-
+  }, [slug]);
   /* UI-UX U5: Focus mode toggles a class on <html>; CSS hides the app chrome and
      lets the artifact canvas fill the viewport. Esc restores everything. */
   useEffect(() => {
@@ -896,47 +490,6 @@ export function ArtifactPage({ me }: ArtifactPageProps) {
       target?.focus();
     });
   }, []);
-
-  /* Unsaved-edit guard: non-collab edits (CSV grid, raw source) only persist as a new
-     immutable version on Save, so every exit path — Done, the `e` shortcut, the Command
-     Palette, and closing the tab — must offer to save or discard instead of dropping the draft. */
-  const hasUnsavedChanges = hasLocalDraft({ rawOpen, editing, isCollab, version, draft });
-  const performExitEditMode = useCallback((): void => {
-    setUnsavedDialogOpen(false);
-    setConflict(null);
-    setLiveVersion(null);
-    closeSourceSurface();
-    void load();
-  }, [load, closeSourceSurface]);
-  const exitEditMode = useCallback((): void => {
-    if (hasUnsavedChanges) {
-      setUnsavedDialogOpen(true);
-      return;
-    }
-    performExitEditMode();
-  }, [hasUnsavedChanges, performExitEditMode]);
-  const toggleRawSource = useCallback((): void => {
-    if (rawOpen) {
-      if (hasUnsavedChanges && !editing) {
-        setUnsavedDialogOpen(true);
-        return;
-      }
-      setRawOpen(false);
-      return;
-    }
-    void ensureViewerSource().then((ready) => {
-      if (ready) setRawOpen(true);
-    });
-  }, [ensureViewerSource, rawOpen, hasUnsavedChanges, editing]);
-  useEffect(() => {
-    if (!hasUnsavedChanges) return;
-    const onBeforeUnload = (event: BeforeUnloadEvent): void => {
-      event.preventDefault();
-      event.returnValue = '';
-    };
-    window.addEventListener('beforeunload', onBeforeUnload);
-    return () => window.removeEventListener('beforeunload', onBeforeUnload);
-  }, [hasUnsavedChanges]);
 
   /* UI-UX U5 single-key shortcuts (f/c/i/e) — never while typing in a control. */
   const isEditableType = Boolean(
@@ -991,317 +544,6 @@ export function ArtifactPage({ me }: ArtifactPageProps) {
     return () => window.clearInterval(timer);
   }, [hasRefreshSchedule]);
 
-  const canSubscribeEvents = Boolean(me?.authenticated || artifact?.public);
-
-  // Live updates (RD-7): refresh when another writer publishes.
-  useEffect(() => {
-    if (!slug || !canSubscribeEvents) return;
-    const source = new EventSource(`/api/artifacts/${encodeURIComponent(slug)}/events`);
-    eventSourceRef.current = source;
-    source.addEventListener('version_updated', (event) => {
-      try {
-        const data = JSON.parse((event as MessageEvent<string>).data) as {
-          version: number;
-          author_via?: string;
-        };
-        if (isBoardRef.current && data.version <= boardVersionRef.current) {
-          if (data.author_via === 'agent') {
-            void refreshCommentsOnly(slug);
-          }
-          return;
-        }
-        setLiveVersion(data.version);
-        // UI-UX U5: polite screen-reader announcement for live version arrivals.
-        announce(`Updated to version ${data.version}`);
-      } catch {
-        /* ignore malformed frames */
-      }
-    });
-    // M28: push storage updates into the live sandbox without reloading the iframe.
-    source.addEventListener('storage_updated', (event) => {
-      try {
-        const data = JSON.parse((event as MessageEvent<string>).data) as {
-          namespace?: string;
-          key?: string;
-          updated_at?: number;
-        };
-        if (typeof data.key === 'string' && data.key.length > 0) {
-          window.dispatchEvent(
-            new CustomEvent('curio:storage-updated', {
-              detail: {
-                slug,
-                key: data.key,
-                updated_at: typeof data.updated_at === 'number' ? data.updated_at : Date.now(),
-              },
-            }),
-          );
-        }
-      } catch {
-        /* ignore malformed frames */
-      }
-    });
-    source.addEventListener('refresh_status', (event) => {
-      try {
-        const data = JSON.parse((event as MessageEvent<string>).data) as RefreshStatusEvent;
-        // M28: the frame describes the latest attempt only; the remembered last success is kept
-        // across failures so the viewer can always say how old the good data is.
-        setRefreshSchedule((current) => applyRefreshStatusEvent(current, data));
-        setRefreshNowTick(Date.now());
-      } catch {
-        /* ignore malformed frames */
-      }
-    });
-    // M24: a new or resolved proposal refreshes the toolbar badge without a reload.
-    source.addEventListener('proposal_created', () => {
-      void loadProposalCount();
-    });
-    source.addEventListener('proposal_resolved', () => {
-      void loadProposalCount();
-    });
-    // Reactions (👀/✅/❌ from agents, or anyone else) arrive as comment_activity; without this
-    // listener they only showed up after a manual reload.
-    source.addEventListener('comment_activity', (event) => {
-      try {
-        const data = JSON.parse((event as MessageEvent<string>).data) as { comment_id?: unknown };
-        if (typeof data.comment_id !== 'string') return;
-        void refreshCommentsOnly(slug);
-      } catch {
-        /* ignore malformed frames */
-      }
-    });
-    source.addEventListener('agent_progress', (event) => {
-      try {
-        const data = JSON.parse((event as MessageEvent<string>).data) as {
-          comment_id?: string;
-          handle?: string;
-          phase?: AgentProgressPhase;
-          detail?: string | null;
-          ts?: number;
-        };
-        if (
-          typeof data.comment_id !== 'string' ||
-          typeof data.handle !== 'string' ||
-          typeof data.phase !== 'string'
-        ) {
-          return;
-        }
-        const key = `${data.comment_id}:${data.handle}`;
-        const existingTimer = agentProgressTimersRef.current.get(key);
-        if (existingTimer) {
-          clearTimeout(existingTimer);
-          agentProgressTimersRef.current.delete(key);
-        }
-        if (data.phase === 'done' || data.phase === 'cancelled' || data.phase === 'error') {
-          // The live feed is over; the persisted run summary takes over on the next comment refresh.
-          setAgentProgress((current) => {
-            if (!(key in current)) return current;
-            const next = { ...current };
-            delete next[key];
-            return next;
-          });
-          void refreshCommentsOnly(slug);
-          return;
-        }
-        const detail = typeof data.detail === 'string' ? data.detail.trim() : '';
-        const frameTs = typeof data.ts === 'number' ? data.ts : Date.now();
-        setAgentProgress((current) => {
-          // The daemon opens every run with `thinking` / "starting"; later `thinking` frames are
-          // per-turn notices. A new run starts from scratch so a restarted run (no terminal frame
-          // for the previous attempt inside the 120s window) inherits neither its steps nor its
-          // start time.
-          const continuesRun = current[key] !== undefined && !(data.phase === 'thinking' && detail === 'starting');
-          const previous = continuesRun ? current[key] : undefined;
-          // Only tool calls (`working` frames with a detail) become steps; phase notices like
-          // "starting" stay in the header line. Repeated identical steps are collapsed.
-          const steps = previous ? [...previous.steps] : [];
-          // The feed keeps the newest AGENT_STEP_FEED_MAX lines, but the counter shows every step
-          // the run accepted, so it keeps rising after the visible list stops growing.
-          let step_count = previous?.step_count ?? steps.length;
-          if (data.phase === 'working' && detail && steps[steps.length - 1] !== detail) {
-            steps.push(detail);
-            step_count += 1;
-            if (steps.length > AGENT_STEP_FEED_MAX) steps.splice(0, steps.length - AGENT_STEP_FEED_MAX);
-          }
-          const entry: AgentRunLiveView = {
-            comment_id: data.comment_id as string,
-            handle: data.handle as string,
-            phase: data.phase as AgentProgressPhase,
-            steps,
-            step_count,
-            started_at: previous?.started_at ?? frameTs,
-            // Frames can arrive out of order; the run clock must never rewind (it would restart
-            // the elapsed anchor and misreport how long the run has been going).
-            ts: Math.max(previous?.ts ?? frameTs, frameTs),
-          };
-          return { ...current, [key]: entry };
-        });
-        const timer = setTimeout(() => {
-          agentProgressTimersRef.current.delete(key);
-          setAgentProgress((current) => {
-            if (!(key in current)) return current;
-            const next = { ...current };
-            delete next[key];
-            return next;
-          });
-        }, 120_000);
-        agentProgressTimersRef.current.set(key, timer);
-      } catch {
-        /* ignore malformed frames */
-      }
-    });
-    source.addEventListener('access_revoked', () => {
-      source.close();
-      invalidateViewerReads();
-      setError({ status: 403, message: 'Your access to this artifact was revoked.' });
-    });
-    source.addEventListener('artifact_deleted', () => {
-      source.close();
-      invalidateViewerReads();
-      setError({ status: 404, message: 'This artifact was deleted.' });
-    });
-    return () => {
-      source.close();
-      eventSourceRef.current = null;
-      for (const timer of agentProgressTimersRef.current.values()) clearTimeout(timer);
-      agentProgressTimersRef.current.clear();
-      setAgentProgress({});
-    };
-  }, [slug, canSubscribeEvents, loadProposalCount, announce, refreshCommentsOnly, invalidateViewerReads]);
-
-  const reloadToLatest = useCallback(async (): Promise<void> => {
-    const targetSlug = slug;
-    if (!targetSlug) return;
-    setLiveVersion(null);
-    // A board with unsaved local edits must not be replaced underneath the editor.
-    if (isBoardRef.current && (boardDirtyRef.current || boardInFlightRef.current || isHistoricalVersionRef.current)) {
-      return;
-    }
-    // Reuse the lightweight viewer path so an HTML/React live update does not pull authored
-    // source unless a source surface is open; comments arrive independently after the frame.
-    await load({ live: true });
-  }, [slug, load]);
-
-  const flushBoardQueue = useCallback(
-    (targetSlug: string): void => {
-      if (boardSaveTimerRef.current !== null) {
-        window.clearTimeout(boardSaveTimerRef.current);
-        boardSaveTimerRef.current = null;
-      }
-      if (activeSlugRef.current !== targetSlug) return;
-      if (boardInFlightRef.current) return;
-      const nextContent = boardPendingContentRef.current;
-      if (nextContent === null) {
-        boardDirtyRef.current = false;
-        return;
-      }
-      boardPendingContentRef.current = null;
-      boardInFlightRef.current = true;
-      const baseVersion = boardVersionRef.current;
-      setSaveState('saving');
-      void api
-        .updateArtifact(targetSlug, {
-          content: nextContent,
-          parent_version: baseVersion,
-          change_note: 'Board update',
-        })
-        .then((res) => {
-          if (activeSlugRef.current !== targetSlug) return;
-          boardInFlightRef.current = false;
-          if (res.version) {
-            boardVersionRef.current = res.version;
-            setArtifact((cur) => (cur && cur.slug === targetSlug ? { ...cur, current_version: res.version } : cur));
-            setVersion((cur) => (cur ? { ...cur, version: res.version, content: nextContent } : cur));
-            setLiveVersion((cur) => (cur !== null && cur <= res.version ? null : cur));
-            setVersions((prev) => {
-              if (prev.some((entry) => entry.version === res.version)) return prev;
-              const base = prev[0];
-              if (!base) return prev;
-              return [
-                {
-                  ...base,
-                  version: res.version,
-                  change_note: 'Board update',
-                  created_at: Date.now(),
-                },
-                ...prev,
-              ];
-            });
-          }
-          if (boardPendingContentRef.current !== null) {
-            flushBoardQueue(targetSlug);
-          } else {
-            boardDirtyRef.current = false;
-            setSaveState('saved');
-            if (res.version && res.version > baseVersion + 1) {
-              // Server 3-way merged concurrent edits; pull the merged snapshot once the queue is idle.
-              void reloadToLatest();
-            } else {
-              void api
-                .versions(targetSlug)
-                .then((list) => {
-                  if (activeSlugRef.current === targetSlug) {
-                    setVersions(list.versions);
-                  }
-                })
-                .catch(() => {});
-            }
-          }
-        })
-        .catch((err: unknown) => {
-          if (activeSlugRef.current !== targetSlug) return;
-          boardInFlightRef.current = false;
-          if (err instanceof ApiError && err.status === 409) {
-            boardPendingContentRef.current = null;
-            boardDirtyRef.current = false;
-            setSaveState('idle');
-            toast({ title: 'Board updated elsewhere — reloaded latest version.', tone: 'warning' });
-            void reloadToLatest();
-          } else {
-            toast({
-              title: err instanceof ApiError ? err.message : 'Could not save board change.',
-              tone: 'danger',
-            });
-            if (boardPendingContentRef.current !== null) {
-              flushBoardQueue(targetSlug);
-            } else {
-              boardDirtyRef.current = false;
-              setSaveState('idle');
-            }
-          }
-        });
-    },
-    [toast, reloadToLatest],
-  );
-
-  const saveBoardInstant = useCallback(
-    (nextContent: string): void => {
-      if (!canEdit || !artifact || isHistoricalVersion) return;
-      const targetSlug = artifact.slug;
-      setDraft(nextContent);
-      boardPendingContentRef.current = nextContent;
-      boardDirtyRef.current = true;
-      setSaveState('saving');
-      if (boardInFlightRef.current) {
-        return;
-      }
-      if (boardSaveTimerRef.current !== null) window.clearTimeout(boardSaveTimerRef.current);
-      boardSaveTimerRef.current = window.setTimeout(() => {
-        boardSaveTimerRef.current = null;
-        flushBoardQueue(targetSlug);
-      }, 250);
-    },
-    [canEdit, artifact, isHistoricalVersion, flushBoardQueue],
-  );
-
-  // Live updates refresh the viewer automatically as long as nobody is mid-edit (RD-7).
-  useEffect(() => {
-    if (liveVersion === null || editing || hasUnsavedChanges || saveState === 'saving') return;
-    if (isHistoricalVersion) return;
-    if (isBoard && (boardDirtyRef.current || boardInFlightRef.current)) return;
-    void reloadToLatest();
-  }, [liveVersion, editing, hasUnsavedChanges, saveState, isHistoricalVersion, isBoard, reloadToLatest]);
-
-  /** Save the live room content as a named immutable version (VS-5). */
   /** M28: run the configured connector refresh on demand. */
   const runRefresh = async (): Promise<void> => {
     setRefreshing(true);
@@ -1315,65 +557,6 @@ export function ArtifactPage({ me }: ArtifactPageProps) {
       await load();
     } finally {
       setRefreshing(false);
-    }
-  };
-
-  const saveNamedVersion = async (): Promise<void> => {
-    setSnapshotState('saving');
-    try {
-      const result = await api.snapshot(slug);
-      toast({ title: result.message, tone: 'success' });
-      announce(result.message);
-      await load();
-    } catch (err) {
-      const message = err instanceof ApiError ? err.message : 'Could not save a version.';
-      toast({ title: message, tone: 'danger' });
-    } finally {
-      setSnapshotState('idle');
-    }
-  };
-
-  const save = async (): Promise<void> => {
-    if (!artifact || !version) return;
-    const targetSlug = artifact.slug;
-    const targetVersion = version.version;
-    const navigation = navigationSeqRef.current;
-    setSaveState('saving');
-    setConflict(null);
-    try {
-      const result = await api.updateArtifact(targetSlug, {
-        content: draft,
-        parent_version: targetVersion,
-        change_note: `Edited in the browser by ${me?.user?.email ?? 'a teammate'}`,
-      });
-      // The user navigated while the write was in flight: leave the new view alone. The
-      // descriptor that loaded it stays authoritative; never relabel it with this save.
-      if (navigationSeqRef.current !== navigation || activeSlugRef.current !== targetSlug) {
-        if (activeSlugRef.current === targetSlug) setSaveState('idle');
-        return;
-      }
-      const unchanged = result.no_op === true && result.version === targetVersion;
-      if (!Number.isInteger(result.version) || (!unchanged && result.version !== targetVersion + 1)) {
-        setSaveState('idle');
-        setConflict('No new version was confirmed. Your draft has been preserved.');
-        return;
-      }
-      await load({ saved: { version: result.version, content: draft } });
-      if (navigationSeqRef.current === navigation && activeSlugRef.current === targetSlug) {
-        setSaveState('saved');
-      }
-    } catch (err) {
-      setSaveState('idle');
-      if (err instanceof ApiError && err.status === 409) {
-        const payload = err.payload as { current_version?: number; diff?: string };
-        setConflict(
-          `Someone published version ${payload.current_version ?? 'unknown'} while you were editing. Copy the diff below and rebase your change (or continue editing after reloading).\n\n${payload.diff ?? ''}`,
-        );
-      } else if (err instanceof ApiError) {
-        setConflict(err.message);
-      } else {
-        setConflict('Save failed.');
-      }
     }
   };
 

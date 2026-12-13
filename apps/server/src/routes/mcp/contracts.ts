@@ -1,0 +1,75 @@
+/**
+ * Shared MCP contracts: the dependency bundle, tool result envelope and the per-call context
+ * every grouped tool handler receives. These types are the seam between the `/mcp` route,
+ * the registry, resources and the tool handlers.
+ */
+
+import type { CallToolResult } from '@modelcontextprotocol/sdk/types.js';
+import type { Server } from '@modelcontextprotocol/sdk/server/index.js';
+import type { CurioTool } from '@curio/shared';
+import type { Actor } from '../../context.js';
+import type { AppConfig } from '../../config.js';
+import type { Repo } from '../../db/repo.js';
+import type { ArtifactService } from '../../services/artifacts.js';
+import type { SharingService } from '../../services/sharing.js';
+import type { CommentService } from '../../services/comments.js';
+import type { ConfirmationService } from '../../services/confirmations.js';
+import type { PolicyService } from '../../services/policy.js';
+import type { Broker } from '../../services/broker.js';
+import type { StorageService } from '../../services/storage.js';
+import type { PendingEditService } from '../../services/pendingEdits.js';
+import type { ExportService } from '../../services/export.js';
+import type { ProposalService } from '../../services/proposals.js';
+import type { BrowserCheckService } from '../../services/browserChecks.js';
+import type { HandoffService } from '../../services/handoff.js';
+import type { Logger } from '../../logger.js';
+
+export interface McpDeps {
+  config: AppConfig;
+  repo: Repo;
+  policy: PolicyService;
+  artifacts: ArtifactService;
+  sharing: SharingService;
+  comments: CommentService;
+  confirmations: ConfirmationService;
+  broker: Broker;
+  storage: StorageService;
+  pendingEdits: PendingEditService;
+  exports: ExportService;
+  /** M24 staged edit proposals. */
+  proposals: ProposalService;
+  /** Version-specific browser checks surfaced through `curio_get include_checks`. */
+  checks: BrowserCheckService;
+  /** Compact `curio://{slug}/handoff` metadata projection for agents. */
+  handoff: HandoffService;
+  logger: Logger;
+}
+
+/** Text + structured payload; structurally a `CallToolResult` from the MCP SDK. */
+export type McpToolResult = CallToolResult & { content: { type: 'text'; text: string }[] };
+
+export type McpToolName = CurioTool;
+
+/**
+ * Everything a tool handler may use. `actor` is the live session actor (mutated in place when
+ * an OAuth access token rotates, so audit rows keep pointing at the current token row);
+ * `clientName` and `appHost` are resolved per request from the negotiated MCP session.
+ */
+export interface ToolContext {
+  deps: McpDeps;
+  actor: Actor;
+  /** Server-negotiated client name recorded on mutations (LC-6). */
+  clientName: string;
+  /** SEP-1865: the host negotiated the MCP Apps UI extension. */
+  appHost: boolean;
+  /** JSON-RPC request id, used to size byte-bounded responses exactly. */
+  requestId: string | number;
+}
+
+export type ToolHandler = (ctx: ToolContext, args: Record<string, unknown>) => Promise<McpToolResult>;
+
+export interface BuiltServer {
+  server: Server;
+  /** Unsubscribe every resource subscription (session closed). */
+  dispose: () => void;
+}

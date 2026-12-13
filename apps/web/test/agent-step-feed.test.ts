@@ -26,7 +26,15 @@ import type { AgentRunLiveView, AgentRunSummaryView, CommentView } from '../src/
 const webRoot = fileURLToPath(new URL('..', import.meta.url));
 const read = (relative: string): string => readFileSync(`${webRoot}${relative}`, 'utf8');
 
-const artifactPage = read('src/pages/ArtifactPage.tsx');
+const artifactPage = [
+  'src/pages/ArtifactPage.tsx',
+  'src/pages/artifact/agentProgress.ts',
+  'src/pages/artifact/useArtifactLiveEvents.ts',
+  'src/pages/artifact/useArtifactComments.ts',
+  'src/pages/artifact/useViewerLoader.ts',
+]
+  .map(read)
+  .join('\n');
 const rail = read('src/components/CommentRail.tsx');
 const board = read('src/components/viewers/BoardViewer.tsx');
 const viewers = read('src/components/viewers/index.tsx');
@@ -73,8 +81,8 @@ const summary = (patch: Partial<AgentRunSummaryView> = {}): AgentRunSummaryView 
 
 describe('agent step feed (SSE handler)', () => {
   it('keeps at most 50 newest steps per active run and collapses consecutive duplicates', () => {
-    expect(artifactPage).toMatch(/const AGENT_STEP_FEED_MAX = 50;/);
-    expect(artifactPage).toMatch(/if \(data\.phase === 'working' && detail && steps\[steps\.length - 1\] !== detail\)/);
+    expect(artifactPage).toMatch(/export const AGENT_STEP_FEED_MAX = 50;/);
+    expect(artifactPage).toMatch(/if \(frame\.phase === 'working' && detail && steps\[steps\.length - 1\] !== detail\)/);
     expect(artifactPage).toMatch(/steps\.splice\(0, steps\.length - AGENT_STEP_FEED_MAX\)/);
   });
 
@@ -95,15 +103,18 @@ describe('agent step feed (SSE handler)', () => {
   });
 
   it('drops the live feed and refreshes comments on a terminal phase so the stored summary shows', () => {
-    expect(artifactPage).toMatch(/data\.phase === 'done' \|\| data\.phase === 'cancelled' \|\| data\.phase === 'error'/);
-    expect(artifactPage).toMatch(/delete next\[key\];\s*return next;\s*\}\);\s*void refreshCommentsOnly\(slug\);/);
+    expect(artifactPage).toMatch(/return phase === 'done' \|\| phase === 'cancelled' \|\| phase === 'error';/);
+    expect(artifactPage).toMatch(/delete next\[key\];\s*return next;/);
+    expect(artifactPage).toMatch(
+      /setAgentProgress\(\(current\) => removeAgentRun\(current, key\)\);\s*handlers\(\)\.refreshComments\(slug\);/,
+    );
   });
 
   it('starts a restarted run from scratch instead of inheriting the previous attempt', () => {
     // The daemon opens a run with `thinking` / "starting"; later `thinking` frames are turn
     // notices and must keep the run's steps and start time.
     expect(artifactPage).toMatch(
-      /const continuesRun = current\[key\] !== undefined && !\(data\.phase === 'thinking' && detail === 'starting'\);/,
+      /const continuesRun =\s*current\[key\] !== undefined && !\(frame\.phase === 'thinking' && detail === 'starting'\);/,
     );
     expect(artifactPage).toMatch(/const previous = continuesRun \? current\[key\] : undefined;/);
     expect(artifactPage).toMatch(/started_at: previous\?\.started_at \?\? frameTs,/);
@@ -111,17 +122,17 @@ describe('agent step feed (SSE handler)', () => {
 
   it('clears the inactivity timer on a terminal frame and on unmount', () => {
     expect(artifactPage).toMatch(
-      /const existingTimer = agentProgressTimersRef\.current\.get\(key\);\s*if \(existingTimer\) \{\s*clearTimeout\(existingTimer\);\s*agentProgressTimersRef\.current\.delete\(key\);/,
+      /const existingTimer = timersRef\.current\.get\(key\);\s*if \(existingTimer\) \{\s*clearTimeout\(existingTimer\);\s*timersRef\.current\.delete\(key\);/,
     );
     expect(artifactPage).toMatch(
-      /for \(const timer of agentProgressTimersRef\.current\.values\(\)\) clearTimeout\(timer\);\s*agentProgressTimersRef\.current\.clear\(\);/,
+      /for \(const timer of timersRef\.current\.values\(\)\) clearTimeout\(timer\);\s*timersRef\.current\.clear\(\);/,
     );
   });
 
   it('refreshes comments when a reaction lands so agent 👀/✅/❌ show without a reload', () => {
     // Reactions are fanned out as `comment_activity`; replies arrive via `version_updated`.
     expect(artifactPage).toMatch(/source\.addEventListener\('comment_activity',/);
-    expect(artifactPage).toMatch(/typeof data\.comment_id !== 'string'\) return;\s*void refreshCommentsOnly\(slug\);/);
+    expect(artifactPage).toMatch(/typeof data\.comment_id !== 'string'\) return;\s*handlers\(\)\.refreshComments\(slug\);/);
   });
 
   it('invalidates older comment refreshes on a full load and funnels every read through one sequenced refresh', () => {
@@ -134,7 +145,7 @@ describe('agent step feed (SSE handler)', () => {
     // A full load starts a new sequence before it fetches the descriptor, so a refresh already
     // in flight can never land after it.
     expect(artifactPage).toMatch(
-      /\/\/ A full load supersedes any comment refresh already in flight\.\s*\+\+commentsRequestSeqRef\.current;/,
+      /\/\/ A full load supersedes any comment refresh already in flight\.\s*beginCommentLoad\(\);/,
     );
     // Comment reads never block the descriptor: a non-public load refreshes in the background
     // and a public artifact clears the rail instead of requesting comments.
