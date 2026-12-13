@@ -8,4 +8,5 @@ export * from './diff.js';
 export * from './slug.js';
 export * from './slides.js';
 export * from './export.js';
+export * from './portable.js';
 export * from './boardMerge.js';
