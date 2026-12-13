@@ -7,6 +7,7 @@
  */
 
 import { describe, expect, it } from 'vitest';
+import { z } from 'zod';
 import { AjvJsonSchemaValidator } from '@modelcontextprotocol/sdk/validation/ajv';
 import type { Server } from '@modelcontextprotocol/sdk/server/index.js';
 import {
@@ -196,7 +197,10 @@ describe('MCP registry contracts', () => {
 
 describe('curio_get discovery/runtime contract', () => {
   it('advertises exactly the canonical runtime options', () => {
-    const discovery = CURIO_GET_DISCOVERY_SCHEMA.inputSchema;
+    const discovery = CURIO_GET_DISCOVERY_SCHEMA.inputSchema as unknown as {
+      required: string[];
+      properties: Record<string, Record<string, unknown>>;
+    };
     const properties = Object.keys(discovery.properties);
     const runtimeProperties = Object.keys(curioGetRuntimeSchema.shape);
     for (const name of properties) expect(runtimeProperties, name).toContain(name);
@@ -205,6 +209,33 @@ describe('curio_get discovery/runtime contract', () => {
       expect(runtimeProperties, `${alias} must stay accepted`).toContain(alias);
     }
     expect([...discovery.required]).toEqual(['artifact']);
+  });
+
+  it('keeps discovery types and constraints aligned with the runtime validators', () => {
+    const discovery = CURIO_GET_DISCOVERY_SCHEMA.inputSchema as unknown as {
+      properties: Record<string, Record<string, unknown>>;
+    };
+    const zodKind = (schema: z.ZodTypeAny): string => {
+      let current = schema;
+      while (current instanceof z.ZodOptional || current instanceof z.ZodNullable) current = current.unwrap();
+      if (current instanceof z.ZodString) return 'string';
+      if (current instanceof z.ZodNumber) return 'number';
+      if (current instanceof z.ZodBoolean) return 'boolean';
+      return 'unknown';
+    };
+    for (const [name, property] of Object.entries(discovery.properties)) {
+      const runtime = curioGetRuntimeSchema.shape[name as keyof typeof curioGetRuntimeSchema.shape];
+      expect(runtime, name).toBeDefined();
+      const advertised = property.type === 'integer' ? 'number' : property.type;
+      expect(advertised, name).toBe(zodKind(runtime));
+    }
+    // Positive version and nonempty cursor are part of the runtime contract, so discovery
+    // must advertise the same lower bound.
+    expect(discovery.properties.version).toMatchObject({ type: 'integer', minimum: 1 });
+    expect(discovery.properties.cursor).toMatchObject({ type: 'string', minLength: 1 });
+    expect(() => parseCurioGetArguments({ artifact: 'slug', version: 0 })).toThrow();
+    expect(() => parseCurioGetArguments({ artifact: 'slug', version: 1.5 })).toThrow();
+    expect(() => parseCurioGetArguments({ artifact: 'slug', cursor: '' })).toThrow();
   });
 
   it('keeps the advertised defaults identical to runtime normalization', () => {
