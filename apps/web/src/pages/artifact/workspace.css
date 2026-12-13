@@ -1,0 +1,293 @@
+/*
+ * Refined artifact workspace (viewer task).
+ *
+ * Scoped chrome for the /a/:slug workspace only: the compact toolbar that lives in
+ * Layout's sticky header and the content-first shell underneath it. Artifact-authored
+ * content, the sandboxed iframe and the render bridge keep their own styles and
+ * behavior — nothing here reaches into `.prose` or the preview surfaces.
+ *
+ * The toolbar is the scroll-stable part of the workspace: it is portaled into the
+ * app's sticky header, its title cluster is the only flexible child, and every
+ * control after it is `flex: 0 0 auto`, so a 200-character title truncates instead of
+ * pushing Share, focus or review out of reach at any width.
+ */
+
+.workspace-shell {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: calc(100dvh - 3rem);
+}
+
+/* Canvas priority: the viewer owns the remaining height and can never widen the page. */
+.workspace-canvas {
+  display: flex;
+  flex: 1 1 auto;
+  min-width: 0;
+  min-height: 0;
+  flex-direction: column;
+}
+
+/* -------------------------------------------------------------------------- */
+/* Toolbar row                                                                */
+/* -------------------------------------------------------------------------- */
+
+.workspace-toolbar {
+  display: flex;
+  width: 100%;
+  min-width: 0;
+  align-items: center;
+  gap: 0.25rem;
+  font-family: var(--font-sans);
+  font-size: 0.8125rem;
+  color: var(--color-ink);
+}
+
+@media (min-width: 640px) {
+  .workspace-toolbar {
+    gap: 0.5rem;
+  }
+}
+
+/* Title + version cluster: the single shrinking element of the row. */
+.workspace-toolbar__title-group {
+  display: flex;
+  flex: 1 1 auto;
+  min-width: 0;
+  align-items: center;
+  height: 2rem;
+  border: 1px solid transparent;
+  border-radius: var(--radius-control);
+}
+
+.workspace-toolbar__title-group:hover,
+.workspace-toolbar__title-group:focus-within {
+  border-color: var(--color-line);
+  background: var(--color-surface-hover);
+}
+
+@media (min-width: 640px) {
+  .workspace-toolbar__title-group {
+    flex: 0 1 auto;
+    max-width: 28rem;
+  }
+}
+
+.workspace-toolbar__title {
+  display: flex;
+  min-width: 0;
+  align-items: center;
+  gap: 0.375rem;
+  overflow: hidden;
+  padding: 0 0.5rem;
+  font-family: var(--font-sans);
+  font-size: 0.875rem;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+  line-height: 1.25;
+  color: var(--color-ink);
+  cursor: pointer;
+}
+
+.workspace-toolbar__title-text {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* Compact version marker between `sm` and `lg`; wider screens show the full picker. */
+.workspace-toolbar__version-chip {
+  display: none;
+  flex: 0 0 auto;
+  align-items: center;
+  border: 1px solid var(--color-line);
+  border-radius: var(--radius-control);
+  background: var(--color-surface-weak);
+  padding: 0.0625rem 0.25rem;
+  font-family: var(--font-mono);
+  font-size: 0.6875rem;
+  font-variant-numeric: tabular-nums;
+  color: var(--color-muted);
+}
+
+@media (min-width: 640px) and (max-width: 1023.98px) {
+  .workspace-toolbar__version-chip {
+    display: inline-flex;
+  }
+}
+
+.workspace-toolbar__menu-trigger {
+  display: grid;
+  flex: 0 0 auto;
+  place-items: center;
+  width: 1.75rem;
+  height: 2rem;
+  border-radius: var(--radius-control);
+  color: var(--color-muted);
+}
+
+.workspace-toolbar__menu-trigger:hover {
+  background: var(--color-surface);
+  color: var(--color-ink);
+}
+
+/* -------------------------------------------------------------------------- */
+/* Controls                                                                   */
+/* -------------------------------------------------------------------------- */
+
+.workspace-toolbar__actions {
+  display: flex;
+  flex: 0 0 auto;
+  min-width: 0;
+  align-items: center;
+  gap: 0.25rem;
+  margin-left: auto;
+}
+
+@media (min-width: 640px) {
+  .workspace-toolbar__actions {
+    gap: 0.375rem;
+  }
+}
+
+.workspace-toolbar__divider {
+  flex: 0 0 auto;
+  width: 1px;
+  height: 1.25rem;
+  margin: 0 0.125rem;
+  background: var(--color-line);
+}
+
+.workspace-toolbar__control {
+  display: inline-flex;
+  flex: 0 0 auto;
+  align-items: center;
+  justify-content: center;
+  gap: 0.375rem;
+  min-width: 2rem;
+  height: 2rem;
+  padding: 0 0.5rem;
+  border: 1px solid var(--color-line);
+  border-radius: var(--radius-control);
+  background: var(--color-surface);
+  color: var(--color-ink-soft);
+  font-family: var(--font-sans);
+  font-size: 0.8125rem;
+  line-height: 1;
+  white-space: nowrap;
+  cursor: pointer;
+  transition:
+    background-color 120ms ease-out,
+    border-color 120ms ease-out,
+    color 120ms ease-out;
+}
+
+.workspace-toolbar__control:hover {
+  background: var(--color-surface-hover);
+  color: var(--color-ink);
+}
+
+.workspace-toolbar__control:focus-visible {
+  outline: 2px solid var(--color-accent);
+  outline-offset: 2px;
+}
+
+.workspace-toolbar__control:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+/* Open panel (comments, activity, checks): primary tint, never a second filled CTA. */
+.workspace-toolbar__control--pressed {
+  border-color: var(--color-primary);
+  background: var(--color-primary-soft);
+  color: var(--color-primary-strong);
+}
+
+.workspace-toolbar__library {
+  border-color: transparent;
+  background: transparent;
+}
+
+.workspace-toolbar__library:hover {
+  background: var(--color-surface-hover);
+}
+
+.workspace-toolbar__primary {
+  border-color: var(--color-primary);
+  background: var(--color-primary);
+  color: var(--color-on-primary);
+  font-weight: 600;
+}
+
+.workspace-toolbar__primary:hover {
+  border-color: var(--color-primary-strong);
+  background: var(--color-primary-strong);
+  color: var(--color-on-primary);
+}
+
+.workspace-toolbar__icon {
+  display: inline-flex;
+  flex: 0 0 auto;
+  align-items: center;
+  justify-content: center;
+  width: 1rem;
+  height: 1rem;
+}
+
+.workspace-toolbar__icon svg {
+  width: 1rem;
+  height: 1rem;
+}
+
+.workspace-toolbar__label {
+  display: none;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+@media (min-width: 640px) {
+  .workspace-toolbar__label {
+    display: inline;
+  }
+}
+
+/* Metadata-style labels (Activity, Focus, Edit requests) wait for room at `xl`. */
+@media (min-width: 640px) and (max-width: 1279.98px) {
+  .workspace-toolbar__label--wide {
+    display: none;
+  }
+}
+
+.workspace-toolbar__count {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  color: var(--color-muted);
+}
+
+/* Phones: 44px targets, icon-only controls, and full-height menu rows. */
+@media (max-width: 640px) {
+  .workspace-toolbar__control {
+    min-width: 44px;
+    min-height: 44px;
+    height: auto;
+    padding: 0;
+  }
+
+  .workspace-toolbar__title-group {
+    height: auto;
+    min-height: 44px;
+  }
+
+  .workspace-toolbar__title {
+    gap: 0.25rem;
+    padding: 0 0.25rem;
+    font-size: 0.8125rem;
+  }
+
+  .workspace-toolbar__menu-item {
+    min-height: 44px;
+  }
+}
