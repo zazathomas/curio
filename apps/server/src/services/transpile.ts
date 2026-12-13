@@ -7,7 +7,8 @@
  */
 
 import { build, transform, type Plugin } from 'esbuild';
-import type { WorkLaneGate } from './workLimits.js';
+import { AsyncLocalStorage } from 'node:async_hooks';
+import { WorkLaneGate } from './workLimits.js';
 
 /** Bare specifiers provided by `/vendor/*` + the import map (never bundled). */
 export const VENDORED_SPECIFIERS = [
@@ -41,18 +42,22 @@ export const VENDORED_SPECIFIERS = [
 export const VENDORED_MODULES = VENDORED_SPECIFIERS;
 
 /**
- * Admission gate for esbuild work, wired once at composition (`createApp`). Kept as a
- * module-level seam because publishing calls `transpile()` directly; `null` disables the
- * cap for unit tests that only exercise the compiler.
+ * The compilation gate belongs to the app whose request is doing the publishing. An
+ * `AsyncLocalStorage` binding (installed once by `createApp`) keeps two live app instances
+ * in one process from sharing, or overwriting, each other's admission limits and metrics.
+ * Work outside any request (background sweeps) uses a safe default-capped fallback gate.
  */
-let transpileGate: WorkLaneGate | null = null;
+const transpileLimits = new AsyncLocalStorage<WorkLaneGate>();
+const fallbackTranspileGate = WorkLaneGate.create('transpile');
 
-export function setTranspileWorkLimit(gate: WorkLaneGate | null): void {
-  transpileGate = gate;
+/** Run `work` with this app's transpile gate bound to the async call tree. */
+export function runWithTranspileWorkLimit<T>(gate: WorkLaneGate, work: () => T): T {
+  return transpileLimits.run(gate, work);
 }
 
-export function transpileWorkLimit(): WorkLaneGate | null {
-  return transpileGate;
+/** The gate bound to the current request, or the safe shared fallback outside a request. */
+export function transpileWorkLimit(): WorkLaneGate {
+  return transpileLimits.getStore() ?? fallbackTranspileGate;
 }
 
 function isVendored(path: string): boolean {
@@ -605,5 +610,5 @@ export async function transpile(input: TranspileInput): Promise<TranspileResult>
       ? transpileBundle(input.files, input.entrypoint)
       : transpileSingleFile(input.content ?? '');
   // A saturated compiler lane refuses promptly instead of retaining unbounded esbuild work.
-  return transpileGate ? transpileGate.run(compile) : compile();
+  return transpileWorkLimit().run(compile);
 }
