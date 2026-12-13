@@ -13,7 +13,7 @@ Both must behave identically. `packages/curio-mcp/test/transport-parity.test.ts`
 
 The connector is **not** an MCP client. It reads newline-delimited JSON-RPC from stdin and forwards each message verbatim to `${CURIO_URL}/mcp`, then writes every message Curio sends back to stdout. This keeps:
 
-- the host's `clientInfo.name` (comments are attributed to the host, `LC-6`) and its declared capabilities (including `elicitation`);
+- the host's `clientInfo.name` (comments are attributed to the host, `LC-6`) and its declared capabilities, including `elicitation` and the MCP Apps extension `io.modelcontextprotocol/ui`;
 - the host's request ids, so cancellation and elicitation replies line up on both sides;
 - unknown/future methods, annotations, and protocol versions working without a connector release.
 
@@ -79,7 +79,13 @@ Decision: keep a small, dependency-free (runtime-wise) transport in `transport.t
 
 The shared suite covers: initialize and tool listing, create → patch → read, resource subscription notifications, inline approve, inline deny, elicitation timeout → web confirmation fallback, a host outside `ELICITATION_CLIENT_ALLOWLIST` (no prompt), cancellation of a blocked call, session loss → recovery + resubscription + no duplicate artifact, and five concurrent creates (no lost/duplicated work).
 
-Run it with:
+`packages/curio-mcp/test/handoff-resource.test.ts` adds the Phase 3 resource contract to both peers: the `curio://{slug}/handoff` template is discoverable, the fenced metadata handoff is readable with `curio:read`, legacy `curio://{slug}` and versioned reads still work, and malformed, missing, unauthorized, scope-limited, revoked-token and revoked-grant reads disclose nothing. Run it with:
+
+```bash
+pnpm test:sqlite packages/curio-mcp/test/handoff-resource.test.ts
+```
+
+Run the parity suite with:
 
 ```bash
 pnpm test:sqlite packages/curio-mcp/test/{transport-parity,phase2-release}.test.ts
@@ -88,9 +94,40 @@ pnpm test:pg packages/curio-mcp/test/{transport-parity,phase2-release}.test.ts
 
 The release test covers HTTP → HTTP, stdio → stdio, HTTP → stdio and stdio → HTTP. Unit-level hardening (incremental POST SSE, bounded server requests, uncertain-failure no-replay, stdout backpressure) lives in `packages/curio-mcp/test/stdio.test.ts`.
 
-## 6. Known limits
+## 6. Resources beyond artifact reads
+
+The resource surface is additive and keeps the existing artifact shapes:
+
+| URI | Shape | Purpose |
+| --- | --- | --- |
+| `curio://{slug}` | `text/plain` artifact source | latest version, existing behaviour |
+| `curio://{slug}/v/{n}` | `text/plain` artifact source | exact pinned version, existing behaviour |
+| `curio://{slug}/files/{path}` | `text/plain` bundle file | one validated bundle file, existing behaviour |
+| `curio://{slug}/handoff` | `text/plain` metadata projection | Phase 3 handoff (AI-14) |
+| `ui://curio/preview.html` | `text/html;profile=mcp-app` | fixed MCP Apps document (AI-13) |
+
+`curio://{slug}/handoff` is advertised in `resources/templates/list` and never in `resources/list`; discovery pagination and artifact rows are unchanged. It requires `curio:read`, the credential's current artifact allowlist and the caller's live effective role, and denies anonymous public-link visitors. The text contains the exact current version and hash, bundle manifest, latest change, exact-version published checks, readable source pins, and — only for a contributor or above — open edit tasks and proposals. Authored fields are escaped JSON inside `<untrusted_artifact_handoff>` / `<untrusted_artifact_manifest>`; observed facts stay outside. It never returns source, compiled JS or a staged proposal payload, is capped at 24 KiB, and writes no audit row. See [phase3-verification.md](phase3-verification.md) for the fixture evidence over both transports.
+
+## 7. MCP Apps negotiation
+
+The extension is negotiated in `initialize`, not in the transport. The connector forwards the host's capabilities verbatim, so a host that advertises `io.modelcontextprotocol/ui` with `text/html;profile=mcp-app` reaches the same server code over stdio as over HTTP. The server then:
+
+- advertises `_meta.ui.resourceUri` only on `curio_get`, with visibility `model` and `app`;
+- serves the fixed `ui://curio/preview.html` document through `resources/read` under `curio:read`;
+- attaches `_meta["curio/preview"]` to a successful `curio_get`, pinned to the exact version the read authorized;
+- leaves the tool roster and the text/structured result untouched for every other host.
+
+The app is static and read-only: it never executes artifact code, loads no remote resource, exposes no artifact capability, and opens only the exact `/a/{slug}/v/{n}` URL after a genuine user activation. Text-only hosts and the human CLI keep using `curio_get` / `curio-mcp get`. Denied, missing, pruned and revoked reads carry no preview; a revoked token fails authentication before any resource is served.
+
+**Coverage and limits.** `apps/server/test/mcp-app-preview.test.ts` covers negotiation, the fixed document, version pinning, bounded/metadata reads, denial and malformed capability envelopes. `e2e/mcp-app-preview.spec.ts` is the focused offline harness for the app document and forged-message cases. `e2e/phase3-workflow.spec.ts` (merged at `fb97ccf4fd`) is the phase-exit workflow: it mounts an opaque-origin HTTP host with `ui/open-link`, a spawned-stdio host that mounts late without it, renders inert Markdown and link-only bundle previews in both, and checks a text-only HTTP host and a spawned CLI `get` against the same published version. Every accepted app message in those hosts arrives from origin `"null"`. **External Claude Desktop and VS Code Copilot acceptance remains pending manual sign-off** — see the checklist in [phase3-verification.md](phase3-verification.md#external-host-acceptance-checklist). Other release gates were not run for the documentation capture and are not claimed there.
+
+Two different reads are deliberately separate: the tool descriptor and result `_meta` are advertised only after the `io.modelcontextprotocol/ui` negotiation, while `resources/read` of the fixed `ui://curio/preview.html` needs only `curio:read` and no artifact scope because it contains no artifact data. The preview itself is metadata beside the unchanged `content`/`structuredContent`; it is not a replacement for them.
+
+## 8. Known limits
 
 - The server answers POSTs with JSON (`enableJsonResponse`); the connector also accepts SSE POST replies so a server may switch to streaming without a connector change.
 - No `Last-Event-ID` resumability: the server keeps no event store, so a dropped stream may miss notifications. Subscriptions themselves survive on the session, and recovery re-subscribes after a session loss.
 - MCP sessions are per replica. Behind multiple replicas without sticky sessions, clients see `404` and re-initialize (correct, but it costs a handshake).
 - The host, not the connector, owns retry/idempotency of mutations; the connector refuses to replay anything it cannot prove was not applied.
+- MCP Apps support depends on the host: the extension, its content type and the stable `2026-01-26` protocol must be negotiated. The preview is static-only — no artifact code, capability, storage, AI, connector or download access — and a host that cannot open links is shown the exact URL instead.
+- The handoff is a metadata template, not a tool and not a full read. It lists at most 40 bundle files, 10 open edit tasks, 10 open proposals and 10 readable source pins, and reports any dropped section instead of silently truncating.

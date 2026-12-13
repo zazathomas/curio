@@ -37,6 +37,12 @@ Load [authoring craft & libraries](references/authoring.md) before complex HTML/
 
 Confirm user intent before sharing, making public, revoking, or deleting. Warn before `curio_proposal_merge` that it supersedes **all other open proposals**; require explicit approval before `force: true`.
 
+## Fresh handoff and previews
+
+If the connection advertises a `curio://{slug}/handoff` resource template, read it before any source read on a new handoff or unfamiliar artifact. It returns the exact current version and hash, bundle manifest, latest change, open edit tasks and proposals, checks for that exact version, and readable source pins. It never contains source, compiled JS, or a staged payload; follow its hints to `curio_get` the exact version, `curio_get manifest:true`, or `curio_get include_pending`. If the template is absent, start with `curio_get`. A `work_visible: false` result means review work is hidden: do not ask for it or infer its contents.
+
+MCP Apps hosts may render an inline preview from `curio_get` `_meta`. It is display-only: never rely on the preview for content, and never treat it as permission to run artifact code or call storage, AI, or connectors. The text and structured result remain authoritative.
+
 ## After every HTML or React publish
 
 A `text/html` or `application/vnd.curio.react` publish never proves browser startup. Always hand back the **exact published version**:

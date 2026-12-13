@@ -193,9 +193,10 @@ test.describe('bounded startup diagnostics', () => {
     await page.goto(`/a/${artifact.slug}?proposals=1&proposal=${proposalId}`);
     const drawer = page.getByTestId('proposals-drawer');
     await expect(drawer).toBeVisible();
-    await drawer.getByTestId('proposal-preview-toggle').click();
+    // Preview-first: the exact-side comparison opens as soon as the HTML/React type is known.
     const preview = drawer.getByTestId('proposal-preview');
     await expect(preview).toBeVisible();
+    await expect(drawer.getByTestId('proposal-preview-toggle')).toHaveAttribute('aria-expanded', 'true');
     await preview.getByTestId('proposal-checks-run').click();
     await expect(preview.getByTestId('checks-report')).toBeVisible({ timeout: 30_000 });
     await expect(preview.getByTestId('checks-report-desktop')).toHaveAttribute('data-outcome', 'error');
