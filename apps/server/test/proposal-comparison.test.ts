@@ -290,6 +290,36 @@ describe('proposal comparison metadata', () => {
     expect(body.comparison.source.files.length).toBeLessThanOrEqual(100);
   });
 
+  it('lists a late change ahead of unchanged paths and reports totals for the entire bundle', async () => {
+    harness = await createHarness({ env: { MAX_BUNDLE_FILES: '150' } });
+    const owner = await signIn(harness, 'compare-large@example.com');
+    const files: Record<string, string> = { 'index.html': '<p>base</p>', 'z.js': 'const x=1;' };
+    for (let i = 0; i < 99; i++) files['f' + i + '.js'] = '// unchanged';
+    const artifact = await createArtifact(harness, owner, { type: 'text/html', content: undefined, files });
+    const id = await propose(harness, owner, artifact.slug, '', 'Only z changed', { ...files, 'z.js': 'const x=2;' });
+    const { source } = (await diff(harness, owner, artifact.slug, id)).comparison;
+    expect(source.files).toHaveLength(100);
+    expect(source.files[0]).toEqual({ file: 'z.js', status: 'modified' });
+    expect(source).toMatchObject({
+      files_truncated: true, file_totals: { modified: 1, added: 0, removed: 0, unchanged: 100 },
+    });
+  });
+
+  it('signals clipped API locations without implying connector inference was incomplete', async () => {
+    harness = await createHarness();
+    const owner = await signIn(harness, 'compare-locations@example.com');
+    const files: Record<string, string> = { 'index.html': '<p>base</p>' };
+    const artifact = await createArtifact(harness, owner, { type: 'text/html', content: undefined, files });
+    for (let i = 0; i < 13; i++) files['file' + i + '.js'] = 'window.curio.storage.get("sample");';
+    const id = await propose(harness, owner, artifact.slug, '', 'Storage', files);
+    const { inferred } = (await diff(harness, owner, artifact.slug, id)).comparison;
+    expect(inferred.staged_only[0]).toMatchObject({ api: 'storage', total_files: 13, files_truncated: true });
+    expect(inferred.staged_only[0]?.files).toHaveLength(12);
+    expect(inferred.truncated).toBe(true);
+    expect(inferred.connector_tools.truncated).toBe(false);
+    expect(inferred.connector_tools.uncertain).toBe(false);
+  });
+
   it('keeps a 200-character connector tool reference in inference', async () => {
     harness = await createHarness();
     const owner = await signIn(harness, 'compare-long-tool@example.com');

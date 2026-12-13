@@ -79,6 +79,8 @@ server's optional 24-hour key contract:
   current access. Different input returns `409 idempotency_mismatch`; an unfinished
   concurrent claim returns `409 idempotency_conflict`.
 
+For display only, call `curio_get` with `preview_only: true` and an optional version. This returns a fenced summary and a pinned link, plus an inert text excerpt for compatible Apps hosts and text formats. Do not combine it with source or review expansions. Editing reads still contain the requested source.
+
 For large bundles, ask `curio_get` for a manifest, one file, a line window, a bounded
 search or an `if_sha256` unchanged preflight instead of the whole bundle; continuation
 cursors retain the version, file and ending line. Repeat the search query for search pages.

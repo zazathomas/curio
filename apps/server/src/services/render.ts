@@ -555,9 +555,31 @@ export function buildCurioBootstrap(capabilities: Capability[]): string {
   function checkCount(value) {
     return typeof value === "number" && isFinite(value) && value >= 0 ? Math.min(Math.floor(value), 1000000) : 0;
   }
-  function isRendered(element) {
+  // A layout box alone does not mean its contents are painted. Keep the fallback bounded
+  // in browsers without checkVisibility, and never send styles or geometry to the host.
+  function isRendered(element, diagnostics) {
     if (!element || typeof element.getClientRects !== "function") return false;
-    try { return element.getClientRects().length > 0; } catch (err) { return false; }
+    try {
+      if (typeof element.checkVisibility === "function") {
+        if (!element.checkVisibility({ opacityProperty: true, visibilityProperty: true, contentVisibilityAuto: true })) return false;
+        // checkVisibility can report the element's own box while its contents are skipped.
+        if (window.getComputedStyle(element).contentVisibility === "hidden") return false;
+      } else if (typeof window.getComputedStyle === "function") {
+        var ancestor = element;
+        for (var depth = 0; ancestor && depth < 64; depth++, ancestor = ancestor.parentElement) {
+          var style = window.getComputedStyle(ancestor);
+          if (style.display === "none" || style.opacity === "0" || style.contentVisibility === "hidden") return false;
+          if (depth === 0 && (style.visibility === "hidden" || style.visibility === "collapse")) return false;
+        }
+        if (ancestor) { diagnostics.truncated = true; return false; }
+      }
+      var rects = element.getClientRects();
+      for (var i = 0; i < rects.length && i < 16; i++) {
+        if (rects[i].width > 0 && rects[i].height > 0) return true;
+      }
+      if (rects.length > 16) diagnostics.truncated = true;
+    } catch (err) { diagnostics.truncated = true; }
+    return false;
   }
   function hasBoundedText(value) {
     if (!value) return false;
@@ -648,6 +670,7 @@ export function buildCurioBootstrap(capabilities: Capability[]): string {
     var media = { img: true, svg: true, canvas: true, video: true, audio: true, picture: true, iframe: true, object: true, embed: true };
     var sampled = 0;
     var textChars = 0;
+    var inspectedChars = 0;
     var walker = document.createTreeWalker(body, NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT, null);
     var node = walker.nextNode();
     while (node) {
@@ -663,16 +686,13 @@ export function buildCurioBootstrap(capabilities: Capability[]): string {
           continue;
         }
         var raw = String(node.nodeValue || "");
-        var remaining = CHECK_TEXT_MAX - textChars;
+        var remaining = CHECK_TEXT_MAX - inspectedChars;
         if (remaining <= 0) { diagnostics.truncated = true; break; }
-        // Bound the text before trimming it: an oversized node ends the sample rather than
-        // being normalized or scanned in full.
-        if (raw.length > remaining) {
-          textChars = CHECK_TEXT_MAX;
-          diagnostics.truncated = true;
-          break;
-        }
-        if (raw.trim().length > 0 && isRendered(parent)) textChars += raw.length;
+        // Hidden and whitespace text also consume the sample budget, not the visible count.
+        var sample = raw.slice(0, remaining);
+        inspectedChars += sample.length;
+        if (sample.trim().length > 0 && isRendered(parent, diagnostics)) textChars += sample.length;
+        if (raw.length > remaining) { diagnostics.truncated = true; break; }
         node = walker.nextNode();
         continue;
       }
@@ -683,7 +703,7 @@ export function buildCurioBootstrap(capabilities: Capability[]): string {
         node = walker.nextNode();
         continue;
       }
-      if (isRendered(element)) {
+      if (isRendered(element, diagnostics)) {
         if (media[tag]) diagnostics.visible_media += 1;
         // aria-hidden content is not exposed to assistive technology, so it is neither an
         // unnamed control nor an image that needs alt text.

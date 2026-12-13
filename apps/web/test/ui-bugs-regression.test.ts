@@ -3,6 +3,7 @@ import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
 import { countCsvDataRows } from '../src/components/editors/CsvGridEditor';
 import { parseCsv, serializeCsv } from '../src/lib/csv';
+import { hasLocalDraft } from '../src/lib/viewerLoad';
 import { EMPTY_STATE_ACTION_LABELS, emptyStateForScope, type Scope } from '../src/pages/GalleryPage';
 
 /**
@@ -604,10 +605,16 @@ describe('share dialog validation and disabled toggles', () => {
 describe('artifact editor unsaved-edit guard', () => {
   const artifact = read('src/pages/ArtifactPage.tsx');
 
-  it('detects a draft that differs from the saved version', () => {
-    expect(artifact).toMatch(
-      /const hasUnsavedChanges = Boolean\(\s*!isCollab && \(editing \|\| rawOpen\) && version && draft !== \(version\.content \?\? ''\),?\s*\);/,
-    );
+  it('guards raw source independently of collaboration and distinguishes cleared from untouched drafts', () => {
+    expect(artifact).toContain('const hasUnsavedChanges = hasLocalDraft(');
+    const raw = { rawOpen: true, editing: false, isCollab: true, version: { content: 'saved' }, draft: '' };
+    expect(hasLocalDraft(raw)).toBe(true);
+    expect(hasLocalDraft({ ...raw, draft: 'saved' })).toBe(false);
+    expect(hasLocalDraft({ ...raw, isCollab: false })).toBe(true);
+    const inline = { ...raw, rawOpen: false, editing: true };
+    expect(hasLocalDraft(inline)).toBe(false);
+    expect(hasLocalDraft({ ...inline, isCollab: false })).toBe(true);
+    expect(hasLocalDraft({ ...inline, editing: false, isCollab: false })).toBe(false);
   });
 
   it('offers Save & exit, Discard changes, or Keep editing on every exit path', () => {

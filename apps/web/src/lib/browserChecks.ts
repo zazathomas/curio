@@ -513,6 +513,11 @@ export function runCheckFrame(
       });
     }
     for (const symptom of diagnosticSymptoms(message)) record(symptom);
+    if (diagnostics?.truncated && !diagnostics.visible_text_chars && !diagnostics.visible_media && !errorView()) {
+      // A stopped scan without a visible element is evidence of neither success nor failure.
+      finish('inconclusive', null);
+      return;
+    }
     completeFromSymptoms();
   };
   const onMessage = (event: MessageEvent): void => {
@@ -697,7 +702,9 @@ export function describeFrame(frame: CheckFrameResult): FrameDescription {
     default:
       return {
         outcome: 'inconclusive',
-        headline: 'Did not finish starting: the preview never signalled that it was ready.',
+        headline: frame.readyAfterMs === null
+          ? 'Did not finish starting: the preview never signalled that it was ready.'
+          : 'The visibility check reached its sampling limit before confirming visible output.',
         lines,
       };
   }

@@ -309,6 +309,37 @@ describe('proposal merge retries', () => {
     expect(proposals.filter((row) => row.status === 'merged')).toHaveLength(1);
   });
 
+  it.each(['proposal read', 'publish preflight'])('replays a winner committed just before the %s', async (point) => {
+    harness = await createRetryHarness();
+    const h = harness;
+    const owner = await signIn(h, 'merge-interleaving@example.com');
+    const artifact = await createArtifact(h, owner, { content: '# v1' });
+    const actor = await webActor(h, owner);
+    const proposal = await stage(h, actor, artifact.slug, { base_version: 1, content: '# v2' });
+    const merge = () => h.proposals.merge(actor, artifact.slug, proposal.id, {}, 'same-merge');
+    // The outer call has already observed an empty retry ledger. Finish a second call in
+    // the gap before either read, rather than relying on pool or scheduler timing.
+    if (point === 'proposal read') {
+      const find = h.repo.findProposal.bind(h.repo);
+      vi.spyOn(h.repo, 'findProposal').mockImplementationOnce(async (id) => {
+        await merge();
+        return find(id);
+      });
+    } else {
+      const artifacts = h.curio.deps.artifacts;
+      const update = artifacts.update.bind(artifacts);
+      vi.spyOn(artifacts, 'update').mockImplementationOnce(async (...args) => {
+        await merge();
+        return update(...args);
+      });
+    }
+    expect((await merge()).version).toBe(2);
+    expect(await countVersions(h, artifact.id)).toBe(2);
+    expect(await h.repo.listAudit({ artifactId: artifact.id, action: 'proposal.merged' })).toHaveLength(1);
+    await expect(h.proposals.merge(actor, artifact.slug, proposal.id, {}, 'other-merge'))
+      .rejects.toMatchObject({ code: 'proposal_not_open' });
+  });
+
   it('rolls the version, resolution and retry claim back when the proposal cannot be resolved', async () => {
     harness = await createRetryHarness();
     const owner = await signIn(harness, 'proposal-merge-rollback-owner@example.com');

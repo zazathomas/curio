@@ -50,6 +50,11 @@ describe('viewer loading rules', () => {
   it('preserves only a genuinely dirty draft when a descriptor reload lands', () => {
     const base = { active: true, draft: 'edited', currentSource: 'v1', descriptorSource: 'v2' };
     expect(draftConflictsWithDescriptor(base)).toBe(true);
+    for (const draft of ['', '   ', 'local']) {
+      expect(draftConflictsWithDescriptor({ ...base, draft, descriptorSource: null })).toBe(true);
+      expect(draftConflictsWithDescriptor({ ...base, draft, descriptorSource: undefined })).toBe(true);
+    }
+    expect(draftConflictsWithDescriptor({ ...base, draft: '', descriptorSource: '' })).toBe(false);
     // A save/reload whose descriptor already equals the draft is lossless and may rehydrate.
     expect(draftConflictsWithDescriptor({ ...base, descriptorSource: 'edited' })).toBe(false);
     // An untouched pane simply follows the version it was showing.

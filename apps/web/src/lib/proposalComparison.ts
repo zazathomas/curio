@@ -16,6 +16,8 @@ const runtimeUseSchema = z.object({
   api: runtimeApiSchema,
   capability: capabilitySchema,
   files: z.array(z.string().max(512)).max(12),
+  total_files: z.number().int().nonnegative().optional(),
+  files_truncated: z.boolean().optional(),
   confidence: z.literal('inferred'),
 });
 
@@ -43,6 +45,10 @@ export const proposalComparisonSchema = z.object({
     deletions: z.number().int(),
     changed: z.boolean(),
     files: z.array(sourceFileSchema).max(100),
+    file_totals: z.object({
+      modified: z.number().int().nonnegative(), added: z.number().int().nonnegative(),
+      removed: z.number().int().nonnegative(), unchanged: z.number().int().nonnegative(),
+    }).optional(),
     files_truncated: z.boolean(),
   }),
   inferred: z.object({

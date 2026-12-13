@@ -1,5 +1,6 @@
 import { expect, test, type APIRequestContext, type Page } from '@playwright/test';
 import { APP_ORIGIN, createAgentToken, createArtifact, signIn } from './helpers';
+import { previewResourceHtml } from '../apps/server/src/services/mcpApp';
 
 /**
  * MCP Apps static preview (Phase 3, item 3.1) in a browser host.
@@ -274,6 +275,37 @@ function hostState(page: Page): Promise<HostState> {
 }
 
 test.describe('MCP Apps static preview', () => {
+  test('requires the configured link prefix and independently clips CR-separated preview text', async ({ page }) => {
+    const base = APP_ORIGIN + '/team/curio';
+    const expectedUrl = base + '/a/sample/v/3';
+    const blocked = await installOfflineHostRoute(page, previewResourceHtml(base));
+    const result = (url: string) => ({
+      _meta: {
+        ui: { resourceUri: 'ui://curio/preview.html' },
+        'curio/preview': {
+          schema: 1, kind: 'curio.preview', title: 'Sample', slug: 'sample', version: 3,
+          content_sha256: 'a'.repeat(64), type: 'text/markdown', url,
+          preview: { available: true, text: Array.from({ length: 81 }, (_, i) => 'row-' + (i + 1)).join('\r') },
+        },
+      },
+    });
+    await page.setContent(hostDocument({ slug: 'sample', version: 3, expectedUrl, result: result(expectedUrl) }));
+    const frame = page.frameLocator('#app');
+    await expect(frame.locator('#app')).toHaveAttribute('data-state', 'ready');
+    await expect(frame.locator('#preview')).toContainText('row-80');
+    await expect(frame.locator('#preview')).not.toContainText('row-81');
+    await frame.locator('#open').click();
+    await expect.poll(async () => (await hostState(page)).openLinkRequests.map((item) => item.url)).toEqual([expectedUrl]);
+    await page.evaluate((params) => {
+      (window as unknown as { __sendFromHost: (value: unknown) => void }).__sendFromHost({
+        jsonrpc: '2.0', method: 'ui/notifications/tool-result', params,
+      });
+    }, result(APP_ORIGIN + '/a/sample/v/3'));
+    await expect(frame.locator('#app')).toHaveAttribute('data-state', 'error');
+    await expect(frame.locator('#open')).toBeHidden();
+    expect(blocked).toEqual([]);
+  });
+
   test('a genuine Apps handshake renders a version-pinned inert preview and opens the exact Curio link', async ({
     page,
     context,

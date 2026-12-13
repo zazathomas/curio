@@ -433,7 +433,7 @@ export class HandoffService {
         artifact.currentVersion,
         MAX_HANDOFF_MANIFEST_FILES + 1,
       ),
-      this.deps.dependencies.list(actor, slug),
+      this.deps.dependencies.list(actor, slug, MAX_HANDOFF_DEPENDENCIES + 1),
       workVisible
         ? this.deps.repo.listOpenPendingEditsForArtifacts(
             [artifact.id],

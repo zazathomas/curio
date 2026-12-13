@@ -269,6 +269,8 @@ The Proposals drawer previews the selected HTML or React proposal side by side: 
 
 ### Preview, hand off and verify
 
+For display, use `curio_get` with `preview_only: true`. This keeps executable and bundle source out of the entire response. Normal editing reads still carry the requested source, even when a host forwards the result to its app.
+
 A host that advertises the MCP Apps extension receives a fixed, read-only preview document through `ui://curio/preview.html`. It shows the title, exact version, a bounded inert excerpt and a link to `/a/{slug}/v/{N}`; it never executes artifact HTML/React/SVG, loads no remote asset, and receives no storage, AI, connector or download capability. A host that does not negotiate the extension gets the same text result and URL as before; the fixed app resource is readable with `curio:read` alone because it holds no artifact data. The offline phase-exit spec exercises opaque-origin hosts over both Streamable HTTP and the spawned stdio connector, inert Markdown text, a link-only bundle preview, a text-only host and a CLI `get`. **Claude Desktop and VS Code Copilot are still pending manual acceptance** — see the [external host checklist](docs/phase3-verification.md#external-host-acceptance-checklist) before claiming host support.
 
 For a fresh agent, read `curio://{slug}/handoff` (a resource template, not a new tool): it returns the exact version and hash, bundle manifest, latest change, open work, exact-version checks and readable source pins, with authored text fenced. If the connection does not expose the template, start with `curio_get` and use bounded reads from there.

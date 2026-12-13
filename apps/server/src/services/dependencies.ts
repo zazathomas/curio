@@ -100,7 +100,7 @@ export class DependencyService {
   constructor(private readonly deps: DependencyServiceDeps) {}
 
   /** Pins on one artifact, filtered to the sources the caller can read (authenticated readers). */
-  async list(actor: Actor, slug: string): Promise<DependenciesView> {
+  async list(actor: Actor, slug: string, readableLimit = MAX_DEPENDENCIES_PER_ARTIFACT): Promise<DependenciesView> {
     const policy = await this.deps.policy.get();
     const access = await resolveAccess(this.deps.repo, actor, slug, { policy });
     assertCan(access, 'read', policy);
@@ -109,7 +109,10 @@ export class DependencyService {
     const dependencies: DependencyView[] = [];
     for (const row of await this.deps.repo.listDependencies(access.artifact.id)) {
       const source = await this.readableSource(actor, row.sourceArtifactId, policy);
-      if (source) dependencies.push(await this.view(row, source));
+      if (!source) continue;
+      dependencies.push(await this.view(row, source));
+      // Apply the limit after authorization: hidden pins must not affect truncation hints.
+      if (dependencies.length >= readableLimit) break;
     }
     return {
       slug: access.artifact.slug,
@@ -248,7 +251,7 @@ export class DependencyService {
 
   private async view(row: ArtifactDependency, source: Artifact): Promise<DependencyView> {
     const changed = source.currentVersion !== row.sourceVersion;
-    const retained = (await this.deps.repo.findVersion(source.id, row.sourceVersion)) !== undefined;
+    const retained = await this.deps.repo.hasVersion(source.id, row.sourceVersion);
     return {
       id: row.id,
       source: {

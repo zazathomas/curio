@@ -341,6 +341,7 @@ A metadata-only read (`include_content: false`) still transfers the whole versio
 { "artifact": "quiet-harbor-4f2a", "if_sha256": "<64-char sha256 from a previous read>" }
 ```
 
+- For display, call `curio_get` with `{"artifact":"quiet-harbor-4f2a","preview_only":true}`. Add `version` to pin an earlier snapshot. The result contains a summary and, for negotiated Apps hosts, a bounded inert excerpt for text formats. Never forward an editing read as a source-free preview: it still carries the requested source.
 - `manifest: true` lists bundle files with path, size, line count and SHA-256; `file` reads one validated bundle file; `line_start`/`line_end` read a line window; `search` returns case-sensitive literal matches; `cursor` continues the version that produced it.
 - Hard bounds per response: **64 KiB of source**, **2,000 lines**, **50 matching lines** (each clipped to 320 UTF-8 bytes), **200 manifest entries**, and a **256-character** search query. Pages never split a UTF-8 code point or surrogate pair; concatenating a file's pages reproduces it exactly.
 - Successful bounded pages fit 256 KiB of serialized JSON-RPC, including escaping and both representations. Pass `next_cursor` back as `cursor` with the artifact, repeating only the query for search. The cursor retains the file, ending line, position and version; a different explicit version returns `409 read_cursor_conflict`, an unparseable cursor `400 invalid_cursor`, and a pruned version `404`.
@@ -419,7 +420,7 @@ How to read the outcomes:
 
 - `pass` — the preview signalled readiness and nothing failed during a 1.5 s observation window, in that one browser. It is not a guarantee for other browsers or devices and says nothing about interactions or visual quality.
 - `error` — a script error, unhandled rejection, CSP-blocked request, failed resource, or horizontal overflow was observed while starting. `runtime` with a position is the most actionable; `csp` usually means a CDN request that should use a vendored library; `resource` means a `<script>`/`<img>`/other element failed to load.
-- `inconclusive` — the preview never signalled readiness within 8 s (category `timeout`). Re-running is reasonable; an artifact that legitimately takes longer than that to start cannot be checked this way.
+- `inconclusive` — the preview never signalled readiness within 8 s (category `timeout`), or the bounded sample ended before it could establish whether anything was visible. Re-running is reasonable; an artifact that legitimately takes longer than that to start cannot be checked this way.
 
 Findings are pinned to the version: a version outside the rolling retention window answers `404 version_pruned` on `curio_get`, and recording or reading a version that never existed is `404`. Findings never block sharing or merging. If a reviewer shares a version whose latest run is `error`, propose a fix against that exact version; the deployment's `curio_checks_*_total` counter `corrected_before_share` measures how often that happens before the next share.
 

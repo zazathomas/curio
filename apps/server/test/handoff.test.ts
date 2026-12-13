@@ -17,6 +17,7 @@ import { ServiceError } from '../src/services/errors.js';
 import {
   HandoffService,
   MAX_HANDOFF_TEXT_BYTES,
+  MAX_HANDOFF_DEPENDENCIES,
   handoffUri,
 } from '../src/services/handoff.js';
 import { createHarness, type Harness } from './helpers.js';
@@ -461,6 +462,37 @@ describe('handoff service', () => {
     expect(scoped.text).toContain('dependencies: none readable');
     expect(scoped.text).not.toContain(source.slug);
     expect(scoped.text).not.toMatch(/dependencies: \d/);
+  });
+
+  it('checks retention only for the visible dependency page plus one readable pin, without version bodies', async () => {
+    harness = await createHarness();
+    const h = harness;
+    const owner = await signIn(h, 'pin-budget@example.com');
+    const dependent = await create(h, owner, { title: 'Dependent', type: 'text/markdown', content: '# Target' });
+    const slugs: string[] = [];
+    for (let index = 0; index < MAX_HANDOFF_DEPENDENCIES + 2; index++) {
+      const source = await create(h, owner, {
+        title: 'Pin ' + index, type: 'text/markdown', content: 'dependency-body'.repeat(4096),
+      });
+      slugs.push(source.slug);
+      const res = await webRequest(h, owner, '/api/v1/artifacts/' + dependent.slug + '/dependencies', {
+        method: 'PUT', body: { source: source.slug, version: 1 },
+      });
+      expect(res.status).toBe(200);
+    }
+    const fullRead = vi.spyOn(h.repo, 'findVersion');
+    const retention = vi.spyOn(h.repo, 'hasVersion');
+    const result = await service(h).read(await agentFor(h, owner), dependent.slug);
+    expect(result.truncated.dependencies).toBe(true);
+    expect(result.text.match(/source_slug=/g)).toHaveLength(MAX_HANDOFF_DEPENDENCIES);
+    expect(retention).toHaveBeenCalledTimes(MAX_HANDOFF_DEPENDENCIES + 1);
+    retention.mockClear();
+    const subset = await agentFor(h, owner, { artifactScope: [dependent.slug, ...slugs.slice(2)] });
+    const scoped = await service(h).read(subset, dependent.slug);
+    expect(scoped.truncated.dependencies).toBe(false);
+    expect(retention).toHaveBeenCalledTimes(MAX_HANDOFF_DEPENDENCIES);
+    expect(scoped.text).not.toContain('dependency-body');
+    expect(fullRead).not.toHaveBeenCalled();
   });
 
   it('truncates the manifest and enforces the serialized byte cap with indicators', async () => {

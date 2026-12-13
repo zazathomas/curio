@@ -100,6 +100,29 @@ test.describe('bounded startup diagnostics', () => {
     expect(JSON.stringify(runs)).not.toMatch(/visible text|nodes sampled|diagnostics|accessibility/i);
   });
 
+  for (const fallback of [false, true]) {
+    test('does not pass hidden-only output with ' + (fallback ? 'computed style fallback' : 'native visibility'), async ({ page, context }) => {
+      await signIn(context, 'visibility-' + String(fallback) + '@example.com');
+      const html = [
+        '<!doctype html><html lang="en"><body>',
+        fallback ? '<script>Element.prototype.checkVisibility = undefined;</script>' : '',
+        '<h1 style="visibility:hidden">Invisible heading</h1>',
+        '<section style="opacity:0"><p>Invisible child</p></section>',
+        '<section style="content-visibility:hidden;height:40px">Hidden text<p>Hidden child</p></section>',
+        '<canvas style="width:0;height:0"></canvas>',
+        '</body></html>',
+      ].join('');
+      const artifact = await createArtifact(context.request, { title: 'Hidden only', type: HTML, content: html });
+      await openChecks(page, '/a/' + artifact.slug);
+      await runChecks(page);
+      for (const viewport of ['desktop', 'mobile']) {
+        const report = page.getByTestId('checks-report-' + viewport);
+        await expect(report).toHaveAttribute('data-outcome', 'error');
+        await expect(report).toContainText('no visible text or media');
+      }
+    });
+  }
+
   test('distinguishes a missing dependency, a startup error and horizontal overflow', async ({ page, context }) => {
     await signIn(context, 'diagnostics-symptoms@example.com');
     const dependency = await createArtifact(context.request, { title: 'Missing dependency', type: HTML, content: MISSING_DEPENDENCY });

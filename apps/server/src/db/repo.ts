@@ -2097,6 +2097,14 @@ export class Repo {
       VALUES (${version.id}, ${version.artifactId}, ${version.version}, ${version.title}, ${version.type}, ${version.language ?? null}, ${version.content ?? null}, ${version.files ? JSON.stringify(version.files) : null}, ${version.compiledJs ?? null}, ${version.contentSha256}, ${version.byteSize}, ${JSON.stringify(version.capabilities)}, ${version.changeNote ?? null}, ${version.createdBy ?? null}, ${version.createdVia}, ${version.sessionId ?? null}, ${version.createdAt})`);
   }
 
+  /** Retention checks must not load the pinned artifact body or compiled bundle. */
+  async hasVersion(artifactId: string, version: number): Promise<boolean> {
+    const row = await this.query.get<{ present: number }>(
+      sql`SELECT 1 AS present FROM artifact_versions WHERE artifact_id = ${artifactId} AND version = ${version}`,
+    );
+    return row?.present === 1;
+  }
+
   async findVersion(artifactId: string, version: number): Promise<ArtifactVersion | undefined> {
     const row = await this.query.get<Record<string, unknown>>(
       sql`SELECT * FROM artifact_versions WHERE artifact_id = ${artifactId} AND version = ${version}`,

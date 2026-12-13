@@ -520,7 +520,69 @@ describe('MCP Apps negotiated static preview', () => {
     ).toBe(true);
   });
 
-  it('bounds and neutralizes inert text, and never exposes executable source', async () => {
+  it('pins preview links to the deployment path, not the origin root', async () => {
+    harness = await createHarness({ env: { BASE_URL: 'http://localhost:3000/team/curio' } });
+    const owner = await signIn(harness, 'preview-prefix@example.com');
+    const token = await issueToken(harness, owner.userId, ['curio:read', 'curio:write']);
+    const session = await openSession(harness, token, UI_CAPABILITIES);
+    const { slug } = await create(harness, token, session, { title: 'Prefix', type: 'text/html', content: '<p>Hello</p>' });
+    const result = await callRaw(harness, token, session, 'curio_get', { artifact: slug, preview_only: true });
+    const expected = 'http://localhost:3000/team/curio/a/' + slug + '/v/1';
+    expect(result.data.url).toBe(expected);
+    expect(previewOf(result.result).url).toBe(expected);
+  });
+
+  it('keeps the complete preview-only envelope source-free for executables and bundles without changing full reads', async () => {
+    harness = await createHarness();
+    const owner = await signIn(harness, 'preview-envelope@example.com');
+    const token = await issueToken(harness, owner.userId, ['curio:read', 'curio:write']);
+    const session = await openSession(harness, token, UI_CAPABILITIES);
+    const plain = await openSession(harness, token);
+    for (const body of [
+      { type: 'text/html', content: '<h1>BODY_MARKER</h1>' },
+      { type: 'application/vnd.curio.react', content: 'export default function App(){return <main>BODY_MARKER</main>}' },
+      { type: 'image/svg+xml', content: '<svg xmlns="http://www.w3.org/2000/svg"><text>BODY_MARKER</text></svg>' },
+      { type: 'text/html', files: { 'index.html': '<p>BODY_MARKER</p>', 'app.js': 'const x=1;' } },
+    ]) {
+      const { slug } = await create(harness, token, session, { title: 'Only metadata', ...body });
+      const args = { artifact: slug, preview_only: true };
+      const call = await callRaw(harness, token, session, 'curio_get', args);
+      expect(previewOf(call.result).preview).toMatchObject({ available: false, text: null });
+      expect(call.data).toMatchObject({ slug, version: 1, untrusted: true });
+      expect(JSON.stringify(call.result)).not.toMatch(/BODY_MARKER|app\.js/);
+      const fallback = await callRaw(harness, token, plain, 'curio_get', args);
+      expect(fallback.result._meta).toBeUndefined();
+      expect(fallback.data).toEqual(call.data);
+      const full = await callRaw(harness, token, session, 'curio_get', { artifact: slug });
+      expect(JSON.stringify(full.data)).toContain('BODY_MARKER');
+      for (const incompatible of [{ file: 'app.js' }, { include_content: true }, { include_comments: true }]) {
+        const refused = await callRaw(harness, token, session, 'curio_get', { ...args, ...incompatible });
+        expect(refused.data.error).toBe('invalid_request');
+        expect(refused.result._meta).toBeUndefined();
+      }
+    }
+  });
+
+  it.each(['\n', '\r', '\r\n', 'mixed'])('normalizes preview line endings and clips only beyond line 80 (%j)', async (ending) => {
+    harness = await createHarness();
+    const owner = await signIn(harness, 'preview-lines@example.com');
+    const token = await issueToken(harness, owner.userId, ['curio:read', 'curio:write']);
+    const session = await openSession(harness, token, UI_CAPABILITIES);
+    for (const count of [80, 81]) {
+      const content = Array.from({ length: count }, (_, i) =>
+        (i === 0 ? '' : ending === 'mixed' ? ['\r', '\r\n', '\n'][i % 3] : ending) + 'line🌍' + (i + 1),
+      ).join('');
+      const { slug } = await create(harness, token, session, { title: 'Lines', type: 'text/markdown', content });
+      const reply = await callRaw(harness, token, session, 'curio_get', { artifact: slug, preview_only: true });
+      expect(previewOf(reply.result).preview).toMatchObject({
+        lines: 80, truncated: count > 80,
+        text: Array.from({ length: 80 }, (_, index) => 'line🌍' + (index + 1)).join('\n'),
+      });
+      expect(JSON.stringify(reply.result)).not.toContain('line🌍81');
+    }
+  });
+
+  it('bounds and neutralizes inert text, and never exposes executable source in preview metadata', async () => {
     harness = await createHarness();
     const owner = await signIn(harness, 'preview-inert@example.com');
     const token = await issueToken(harness, owner.userId, ['curio:read', 'curio:write']);

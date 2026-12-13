@@ -440,7 +440,9 @@ describe('runCheckFrame', () => {
     truncatedPort.start();
     truncatedPort.postMessage({ type: 'curio:ready' });
     const truncated = await truncatedHandle.result;
-    expect(truncated).toMatchObject({ status: 'completed', outcome: 'pass', error: null, symptoms: [] });
+    expect(truncated).toMatchObject({ status: 'completed', outcome: 'inconclusive', error: null, symptoms: [] });
+    expect(describeFrame(truncated).headline).toContain('sampling limit');
+    expect(buildSubmitInput(1, truncated, { ...truncated, viewport: 'mobile' })?.desktop.outcome).toBe('inconclusive');
     // No confirmation probe is issued for a truncated sample: the first answer is already inconclusive.
     expect(truncatedProbes).toBe(1);
 

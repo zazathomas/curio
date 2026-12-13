@@ -88,6 +88,7 @@ import {
   MCP_APP_RESOURCE_URI,
   appResultMeta,
   attachAppPreview,
+  loadPreviewOnly,
   previewResourceHtml,
   supportsMcpApps,
 } from '../services/mcpApp.js';
@@ -597,6 +598,10 @@ const TOOL_SCHEMAS: Partial<Record<McpToolName, { description: string; inputSche
       properties: {
         artifact: ARTIFACT_PROP,
         version: { type: 'integer' },
+        preview_only: {
+          type: 'boolean', default: false,
+          description: 'Use for display only. Return the exact title, version, hash and link, plus an inert excerpt for safe text in Apps hosts. No executable or bundle source. Omit for editing.',
+        },
         include_content: { type: 'boolean', default: true },
         include_comments: { type: 'boolean', default: false },
         include_pending: { type: 'boolean', default: false, description: 'Phase 2 (selection-bound edit requests).' },
@@ -1331,6 +1336,7 @@ function buildServer(deps: McpDeps, actor: Actor): BuiltServer {
               artifact: z.string(),
               version: z.number().int().positive().optional(),
               include_content: z.boolean().optional(),
+              preview_only: z.boolean().optional(),
               include_comments: z.boolean().optional(),
               include_pending: z.boolean().optional(),
               include_checks: z.boolean().optional(),
@@ -1384,6 +1390,18 @@ function buildServer(deps: McpDeps, actor: Actor): BuiltServer {
             input.version ?? (input.cursor ? parseReadCursor(input.cursor).version : undefined);
           // A trusted static preview is offered only to a host that negotiated MCP Apps.
           const appHost = supportsMcpApps(server.getClientCapabilities());
+
+          if (input.preview_only) {
+            if (bounded || ifSha256 !== undefined || expansions.length > 0 || input.include_content === true) {
+              throw new ServiceError(400, 'invalid_request', 'Use preview_only with artifact and optional version, without source, cursor or expansion arguments.');
+            }
+            const preview = await loadPreviewOnly(deps.artifacts, current, slug, deps.config.baseUrl, {
+              version: requestedVersion,
+              includeText: appHost && input.include_content !== false,
+            });
+            const summary = untrusted('artifact_preview', preview.summary);
+            return appHost ? { ...summary, _meta: preview.meta } : summary;
+          }
 
           if (ifSha256 !== undefined) {
             // Metadata-only projection: an unchanged payload is answered without ever

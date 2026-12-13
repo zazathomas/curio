@@ -235,7 +235,8 @@ test.describe('Phase 3 offline MCP Apps release workflow', () => {
       expect(created.url).toBe(`${APP_ORIGIN}/a/${slug}`);
       expect(created.version).toBe(1);
 
-      const v1 = await http.callTool('curio_get', { artifact: slug });
+      const v1 = await http.callTool('curio_get', { artifact: slug, preview_only: true });
+      expect(JSON.stringify(v1)).not.toContain('app.js');
       const v1Preview = previewMeta(v1);
       expect(v1Preview).toMatchObject({
         schema: 1,
@@ -263,7 +264,7 @@ test.describe('Phase 3 offline MCP Apps release workflow', () => {
         }),
       );
       const runbookSlug = String(runbook.slug);
-      const runbookV1 = await http.callTool('curio_get', { artifact: runbookSlug });
+      const runbookV1 = await http.callTool('curio_get', { artifact: runbookSlug, preview_only: true });
       const runbookPreview = previewMeta(runbookV1);
       expect(runbookPreview).toMatchObject({
         slug: runbookSlug,
@@ -377,6 +378,8 @@ test.describe('Phase 3 offline MCP Apps release workflow', () => {
         preview: { available: false, text: null },
       });
 
+      const stdioPreview = await stdio.callTool('curio_get', { artifact: slug, preview_only: true });
+      expect(JSON.stringify(stdioPreview)).not.toContain('app.js');
       const stdioPage = await context.newPage();
       // stdio host shape: the iframe is mounted late and `openLinks` is withheld.
       const stdioHost = await openLateAppsHost(stdioPage, {
@@ -384,7 +387,7 @@ test.describe('Phase 3 offline MCP Apps release workflow', () => {
         slug,
         version: 1,
         expectedUrl: pinnedUrl(slug, 1),
-        result: oneFile,
+        result: stdioPreview,
       });
       await renderHost(stdioHost, {
         title: DASHBOARD_TITLE,
@@ -398,7 +401,7 @@ test.describe('Phase 3 offline MCP Apps release workflow', () => {
       expect(stdioHost.blocked).toEqual([]);
 
       // The late host also renders a real Markdown excerpt from its own MCP result.
-      const stdioRunbook = await stdio.callTool('curio_get', { artifact: runbookSlug });
+      const stdioRunbook = await stdio.callTool('curio_get', { artifact: runbookSlug, preview_only: true });
       const stdioRunbookPreview = previewMeta(stdioRunbook);
       expect(String((stdioRunbookPreview.preview as Record<string, unknown>).text)).toContain(
         RUNBOOK_MARKER,
@@ -502,7 +505,8 @@ test.describe('Phase 3 offline MCP Apps release workflow', () => {
       expect(historical).toMatchObject({ mode: 'file', version: 1, file: 'app.js' });
       expect(String(historical.source)).toContain('v1');
       expect(String(historical.source)).not.toContain('v2 reviewed');
-      const historicalFull = await handoffClient.callTool('curio_get', { artifact: slug, version: 1 });
+      const historicalFull = await handoffClient.callTool('curio_get', { artifact: slug, version: 1, preview_only: true });
+      expect(JSON.stringify(historicalFull)).not.toContain('app.js');
       expect(previewMeta(historicalFull)).toMatchObject({ version: 1, url: pinnedUrl(slug, 1) });
 
       // A browser host can still pin and display the historical version while v2 is live.

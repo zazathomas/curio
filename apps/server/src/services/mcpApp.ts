@@ -22,7 +22,9 @@
  * result because `_meta` is added only after the client advertises the extension.
  */
 
-import type { ArtifactView } from './artifacts.js';
+import type { Actor } from '../context.js';
+import type { ArtifactService, ArtifactView } from './artifacts.js';
+import { notFound } from './errors.js';
 
 /** Extension identifier negotiated through MCP `initialize` capabilities (SEP-1865). */
 export const MCP_APP_EXTENSION = 'io.modelcontextprotocol/ui';
@@ -145,7 +147,10 @@ export function previewExcerpt(view: ArtifactView): {
   if (!TEXT_PREVIEW_TYPES.has(version.type)) return null;
   if (typeof version.content !== 'string' || version.content.length === 0) return null;
   // Only the prefix that can reach the bounded excerpt needs sanitizing and scanning.
-  return boundText(neutralize(version.content.slice(0, MAX_PREVIEW_CHARS * 4)), MAX_PREVIEW_CHARS, MAX_PREVIEW_LINES);
+  const prefix = version.content.slice(0, MAX_PREVIEW_CHARS * 4);
+  const excerpt = boundText(neutralize(prefix.replace(/\r\n?/g, '\n')), MAX_PREVIEW_CHARS, MAX_PREVIEW_LINES);
+  if (version.content.length > prefix.length) excerpt.truncated = true;
+  return excerpt;
 }
 
 /**
@@ -160,14 +165,16 @@ export function buildAppPreviewMeta(
 ): Record<string, unknown> | null {
   const version = view.version;
   if (!version) return null;
-  const url = new URL(`/a/${view.slug}/v/${version.version}`, baseUrl).toString();
+  const base = new URL(baseUrl);
+  base.pathname = base.pathname.replace(/\/+$/, '') + '/';
+  const url = new URL(`a/${view.slug}/v/${version.version}`, base).toString();
   const excerpt = options.includeText ? previewExcerpt(view) : null;
   return {
     schema: 1,
     kind: 'curio.preview',
     slug: view.slug,
     title: previewTitle(version.title || view.title),
-    type: view.type,
+    type: version.type,
     version: version.version,
     content_sha256: version.content_sha256,
     url,
@@ -180,6 +187,30 @@ export function buildAppPreviewMeta(
           lines: excerpt.lines,
         }
       : { available: false, text: null, truncated: false, chars: 0, lines: 0 },
+  };
+}
+
+/** Only these fields may enter a display-only result: a host can forward the entire tool
+ * response to its iframe. Do not spread an ArtifactView into either representation. */
+export async function loadPreviewOnly(
+  artifacts: Pick<ArtifactService, 'get'>,
+  actor: Actor,
+  slug: string,
+  baseUrl: string,
+  options: { version?: number | undefined; includeText: boolean },
+) {
+  const metadata = await artifacts.get(actor, slug, { version: options.version, includeContent: false });
+  if (!metadata.version) throw notFound('Artifact version not found.');
+  const includeText = options.includeText && TEXT_PREVIEW_TYPES.has(metadata.version.type);
+  const view = includeText
+    ? await artifacts.get(actor, slug, { version: metadata.version.version, includeContent: true })
+    : metadata;
+  const preview = buildAppPreviewMeta(view, baseUrl, { includeText });
+  if (!preview) throw notFound('Artifact version not found.');
+  const { title, type, version, content_sha256, url } = preview;
+  return {
+    summary: { slug: view.slug, title, type, version, content_sha256, url },
+    meta: { ui: { resourceUri: MCP_APP_RESOURCE_URI }, 'curio/preview': preview },
   };
 }
 
@@ -333,6 +364,7 @@ const PREVIEW_APP_TEMPLATE = `<!doctype html>
 
   function clean(value) {
     return value
+      .replace(/\\r\\n?/g, '\\n')
       .replace(/[\\u0000-\\u0008\\u000b\\u000c\\u000e-\\u001f\\u007f]/g, '\\uFFFD')
       .replace(/[\\u200e\\u200f\\u202a-\\u202e\\u2066-\\u2069]/g, '');
   }
@@ -368,7 +400,8 @@ const PREVIEW_APP_TEMPLATE = `<!doctype html>
     if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null;
     if (parsed.username || parsed.password) return null;
     if (parsed.origin !== base.origin) return null;
-    if (parsed.pathname !== '/a/' + slug + '/v/' + version) return null;
+    var prefix = base.pathname.replace(/\\/+$/, '');
+    if (parsed.pathname !== prefix + '/a/' + slug + '/v/' + version) return null;
     if (parsed.search !== '' || parsed.hash !== '') return null;
     return parsed.toString();
   }

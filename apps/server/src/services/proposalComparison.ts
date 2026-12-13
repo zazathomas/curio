@@ -43,6 +43,9 @@ export interface InferredRuntimeUse {
   capability: Capability;
   /** Bounded, sorted source file names that contain the literal reference. */
   files: string[];
+  /** Matching files in the bounded scan; this may be a lower bound when source was clipped. */
+  total_files: number;
+  files_truncated: boolean;
   /** Always inferred: source heuristics cannot prove execution. */
   confidence: 'inferred';
 }
@@ -77,6 +80,7 @@ export interface ProposalComparison {
     deletions: number;
     changed: boolean;
     files: ProposalComparisonSourceFile[];
+    file_totals: Record<ProposalComparisonSourceFile['status'], number>;
     files_truncated: boolean;
   };
   inferred: {
@@ -207,7 +211,8 @@ function scanSide(version: ArtifactVersion): SideScan {
       descriptor.pattern.lastIndex = 0;
       if (!descriptor.pattern.test(entry.text)) continue;
       const files = scan.uses.get(descriptor.api) ?? new Set<string>();
-      if (files.size < MAX_COMPARISON_API_FILES) files.add(entry.file);
+      // sourceEntries already caps the scan. Count all matches before clipping the display list.
+      files.add(entry.file);
       scan.uses.set(descriptor.api, files);
     }
     const connectorCalls = entry.text.match(new RegExp(CONNECTOR_CALL_PATTERN.source, 'g'))?.length ?? 0;
@@ -238,7 +243,9 @@ function inferredUses(scan: SideScan): Map<InferredRuntimeApi, InferredRuntimeUs
     uses.set(descriptor.api, {
       api: descriptor.api,
       capability: descriptor.capability,
-      files: [...files].sort(),
+      files: [...files].sort().slice(0, MAX_COMPARISON_API_FILES),
+      total_files: files.size,
+      files_truncated: files.size > MAX_COMPARISON_API_FILES,
       confidence: 'inferred',
     });
   }
@@ -249,31 +256,26 @@ function sorted(values: Iterable<string>): string[] {
   return [...values].sort();
 }
 
-function changedFiles(base: ArtifactVersion, staged: ArtifactVersion): {
-  files: ProposalComparisonSourceFile[];
-  truncated: boolean;
-} {
-  const files: ProposalComparisonSourceFile[] = [];
+function changedFiles(base: ArtifactVersion, staged: ArtifactVersion) {
+  const totals = { modified: 0, added: 0, removed: 0, unchanged: 0 };
   const baseFiles = base.files;
   const stagedFiles = staged.files;
   const names = new Set<string>([
     ...(baseFiles ? Object.keys(baseFiles) : ['content']),
     ...(stagedFiles ? Object.keys(stagedFiles) : ['content']),
   ]);
-  const ordered = [...names].sort();
-  if (ordered.length > MAX_COMPARISON_CHANGED_FILES) {
-    return {
-      files: ordered.slice(0, MAX_COMPARISON_CHANGED_FILES).map((file) => ({
-        file,
-        status: statusOfFile(base, staged, file),
-      })),
-      truncated: true,
-    };
+  const files = [...names].sort().map((file) => {
+    const status = statusOfFile(base, staged, file);
+    totals[status]++;
+    return { file, status };
+  });
+  const truncated = files.length > MAX_COMPARISON_CHANGED_FILES;
+  if (truncated) {
+    // Preserve alphabetical order inside each group. Unchanged files must never crowd out a change.
+    const priority = { modified: 0, added: 1, removed: 2, unchanged: 3 };
+    files.sort((a, b) => priority[a.status] - priority[b.status]);
   }
-  for (const file of ordered) {
-    files.push({ file, status: statusOfFile(base, staged, file) });
-  }
-  return { files, truncated: false };
+  return { files: files.slice(0, MAX_COMPARISON_CHANGED_FILES), totals, truncated };
 }
 
 function statusOfFile(base: ArtifactVersion, staged: ArtifactVersion, file: string): ProposalComparisonSourceFile['status'] {
@@ -346,6 +348,7 @@ export function buildProposalComparison(input: ProposalComparisonInput): Proposa
       deletions: input.deletions,
       changed: input.base.contentSha256 !== input.staged.contentSha256,
       files: changed.files,
+      file_totals: changed.totals,
       files_truncated: changed.truncated,
     },
     inferred: {
@@ -366,7 +369,8 @@ export function buildProposalComparison(input: ProposalComparisonInput): Proposa
           stagedScan.connectorCalls > stagedScan.literalConnectorCalls,
         truncated: baseScan.truncated || stagedScan.truncated,
       },
-      truncated: baseScan.truncated || stagedScan.truncated,
+      truncated: baseScan.truncated || stagedScan.truncated ||
+        [...baseUses.values(), ...stagedUses.values()].some((use) => use.files_truncated),
       note:
         'Inferred from literal window.curio references in the exact source, not from execution or declarations. Comments, strings, aliases and dynamic tool names can make this incomplete; the inherited declarations below are authoritative.',
     },

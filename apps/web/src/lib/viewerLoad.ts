@@ -55,6 +55,18 @@ export function descriptorVersion(
   return artifact?.version?.version ?? null;
 }
 
+/** Raw panes are local drafts even for formats whose inline editor uses a Yjs room. */
+export function hasLocalDraft(input: {
+  rawOpen: boolean;
+  editing: boolean;
+  isCollab: boolean;
+  draft: string;
+  version: Pick<VersionView, 'content'> | null;
+}): boolean {
+  const local = input.rawOpen || (input.editing && !input.isCollab);
+  return local && input.version !== null && input.draft !== input.version.content;
+}
+
 /**
  * Whether an open source surface holds a local draft that must survive a descriptor reload.
  * A draft that already matches either the version on screen or the incoming descriptor is not
@@ -67,7 +79,8 @@ export function draftConflictsWithDescriptor(input: {
   descriptorSource: string | null | undefined;
 }): boolean {
   if (!input.active) return false;
-  return input.draft !== (input.currentSource ?? '') && input.draft !== (input.descriptorSource ?? '');
+  // Missing source is not evidence that an empty draft has been committed.
+  return input.draft !== input.currentSource && input.draft !== input.descriptorSource;
 }
 
 /**

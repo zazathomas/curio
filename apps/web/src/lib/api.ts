@@ -913,7 +913,7 @@ export const api = {
   updateArtifact: (
     slug: string,
     input: { content?: string; title?: string; parent_version: number; change_note?: string },
-  ): Promise<{ slug: string; version: number }> =>
+  ): Promise<{ slug: string; version: number; no_op?: boolean }> =>
     request(`/api/v1/artifacts/${encodeURIComponent(slug)}`, { method: 'PUT', body: JSON.stringify(input) }),
   versions: (slug: string): Promise<{ versions: VersionView[]; current_version: number }> =>
     request(`/api/v1/artifacts/${encodeURIComponent(slug)}/versions`),

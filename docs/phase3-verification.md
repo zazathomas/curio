@@ -1,6 +1,15 @@
 # Phase 3 verification: static previews, faster viewing, review and handoff
 
-**Status:** the Phase 3 surfaces are implemented and covered by focused automated tests in this capture, including the merged `e2e/phase3-workflow.spec.ts` release workflow at `fb97ccf4fd`. External host acceptance (Claude Desktop and VS Code Copilot) remains **pending manual sign-off**. Other release gates were not run for this capture and are not claimed here. This page separates what the offline simulators proved from what still needs a person and a real host.
+**Status:** the corrective work on top of `61ec79f` passed the local release checks below. Claude Desktop and VS Code Copilot still require **manual sign-off**. The original focused capture and timings below are historical, not a substitute for a run in either product.
+
+## Corrective release checks
+
+- Typecheck, lint, production build, skill mirror and Helm verification passed. SQLite: 1,938 passed, 2 skipped. Postgres 16: 1,940 passed. Chromium: 208 passed, including offline docs, mixed-host workflow and CLI fallback.
+- All five-sample browser gates passed. Cold gallery JS p75 was 170,821 compressed bytes. Warm React time to usable was 379 ms at p75. The server checker passed 11 invariants over 81 metrics and 15 counts.
+- Viewer tests keep cleared drafts on their original parent after failed hydration, stop Markdown reload loops, preserve typing through HTML/React/Markdown/CSV saves and verify a racing third version still causes a genuine conflict.
+- Preview tests inspect the entire display-only response, not just the excerpt. The same tests cover normalized line endings, the 80-line cap and prefixed URLs.
+- Comparison tests cover a change beyond file 100, clipped API location lists, and same-key merges racing before the proposal read or publish preflight. Hidden-only output fails checks on both viewports; truncated empty samples are inconclusive.
+- With 12 readable pins the handoff shows 10, makes 11 existence checks and reads no full dependency versions. Restricted pins do not consume the readable limit.
 
 Phase 3 does not change the 25-tool roster. It adds two resources — `ui://curio/preview.html` for compatible MCP Apps hosts and `curio://{slug}/handoff` for agents — plus a viewer bootstrap, a proposal comparison and bounded diagnostics. The normative contracts are in [PRD](PRD.md) AI-13, AI-14, WEB-10, CO-8 and RD-10; transport behaviour is in [mcp-transport.md](mcp-transport.md#6-resources-beyond-artifact-reads).
 
@@ -50,7 +59,7 @@ Two distinct checks are easy to conflate:
 - **Negotiated advertisement.** `curio_get` advertises `_meta.ui.resourceUri` and its result carries `_meta["curio/preview"]` only for a host that negotiated `io.modelcontextprotocol/ui` with the MCP App MIME type. A host that did not negotiate gets no adapter metadata at all.
 - **Scope-only fixed resource read.** `resources/read` of `ui://curio/preview.html` requires `curio:read` but no artifact scope, because the document contains no artifact data. An artifact-scoped credential can read the fixed app even when the artifact is outside its allowlist; that grant does not make any artifact preview available.
 
-The preview payload lives only in `_meta`. The legacy `content` and `structuredContent` of the same `curio_get` are byte-for-byte identical to a text-only host's result, so the preview cannot silently change what a model or CLI sees.
+Use `curio_get` with `preview_only: true` to display an artifact without including executable or bundle source in the tool result. The summary includes a pinned link. Only negotiated Apps hosts also receive `_meta`. A full editing read still returns requested source in `content` and `structuredContent`; hosts may forward both to the app. The static app reads only preview metadata.
 
 ### Phase-exit offline workflow (HTTP + stdio)
 
@@ -59,7 +68,7 @@ The preview payload lives only in `_meta`. The legacy `content` and `structuredC
 | Stage | Fixture | Expected and observed |
 |---|---|---|
 | HTTP Apps host | Preloaded iframe, `ui/open-link`; multi-file HTML dashboard v1 | Discovery advertises only `curio_get` with the app URI; the fixed document is read over the same session; dashboard preview is link-only (`available: false`); click requests exactly `/a/{slug}/v/1` |
-| stdio Apps host | Spawned `curio-mcp`; late-mounted iframe, no `openLinks`; bounded `curio_get file: "app.js"` | Same app HTML as HTTP; preview pinned to v1; click shows the exact URL and sends no `ui/open-link` request |
+| stdio Apps host | Spawned `curio-mcp`; late-mounted iframe, no `openLinks`; separate bounded edit read and display-only preview | Same app HTML as HTTP; preview pinned to v1; click shows the exact URL and sends no `ui/open-link` request |
 | Opaque-origin isolation | Both hosts | Accepted message origins are exactly `"null"`; frame origin is `"null"`; the app cannot read the parent document; `__pwned` stays false; every host's blocked off-box list is `[]` |
 | Inert Markdown | Both hosts render a real runbook excerpt containing `<img src=x onerror=…>` | The marker and literal markup appear in the inert `<pre>`; nothing executes |
 | Text-only HTTP host | No Apps capability | No tool `_meta`, no result `_meta`; the normal result still carries the current version and canonical URL |
@@ -199,13 +208,12 @@ Observed:
 | three-spec browser batch | 20 passed in 51.2 s |
 | `phase3-workflow.spec.ts` | 1 passed in 11.1 s |
 
-Not run for this capture: the full unit/integration suite, `pnpm test:pg`, `pnpm build`, the full browser suite, the Helm gate and the performance gate. Their status is not claimed by the focused passes above. The external host rows remain deliberately pending manual sign-off.
+These are the original focused results. For the subsequent full runs see [Corrective release checks](#corrective-release-checks).
 
 ## Remaining checks
 
 1. **External host acceptance.** Claude Desktop and VS Code Copilot are untested. Complete the checklist below and record the host version, matrix entry, transport, observations and screenshots. Do not mark a host accepted from the simulated harnesses. The rows stay **Pending manual** by design.
 2. **Security review before interactive execution.** The shipped app is static and read-only. Any proposal to execute artifact code in a trusted host must be reviewed first: webview origin and sandbox, CSP, host bridge capabilities, link/navigation policy, token/cookie exposure, per-action consent and revocation. Until then, artifact code stays in the existing isolated renderer.
-3. **Capture scope.** The full unit/integration suite, `pnpm test:pg`, `pnpm build`, the complete browser suite, the Helm gate and the performance gate were not run for this documentation capture. That is a scope statement, not a finding about those gates.
 
 ## External host acceptance checklist
 
@@ -216,6 +224,7 @@ The only accepted source for current host support is the official [MCP Apps clie
 - [ ] Record the Curio commit/tag, `BASE_URL`, deployment mode (`RENDER_ORIGIN` or `srcdoc`) and whether `ARTIFACT_CHECKS_ENABLED` is on.
 - [ ] Create a dedicated test artifact with a benign Markdown body and a distinct marker per version (v1 and v2), owned by a test account.
 - [ ] Create a `curio:read`-only credential for the preview test; keep a second credential without `curio:read` for the denial test.
+- [ ] Use `{"artifact":"<slug>","version":1,"preview_only":true}` for the display call. Repeat with a harmless HTML marker and confirm the complete result has no HTML body. Test source editing in a separate call without the flag.
 - [ ] Confirm `tools/list` in the host does not gain or lose a tool after the extension is negotiated.
 - [ ] Capture the host name and version, the transport (Streamable HTTP or `npx curio-mcp` stdio), the timestamp and the observed UI.
 - [ ] Abort or observe network: the app must load no remote script, style, font, image or frame.

@@ -71,7 +71,7 @@ import { CurioSelect, type CurioSelectOption } from '../components/CurioSelect';
 import { isTypingTarget } from '../lib/keyboard';
 import { continueInAgentPrompt, copyToClipboard } from '../lib/handoff';
 import { commentsReadable, mergeCommentThread, parseReviewTarget, resolveCommentTarget } from '../lib/reviewTargets';
-import { ViewerRequestGate, draftConflictsWithDescriptor, isSandboxViewer, renderDocMatches } from '../lib/viewerLoad';
+import { ViewerRequestGate, draftConflictsWithDescriptor, hasLocalDraft, isSandboxViewer, renderDocMatches } from '../lib/viewerLoad';
 
 // Closed-by-default drawers, dialogs, and secondary panes stay out of ArtifactPage's initial chunk.
 const CommentRail = lazy(() =>
@@ -580,10 +580,11 @@ export function ArtifactPage({ me }: ArtifactPageProps) {
     [ensureViewerSource],
   );
 
-  const load = useCallback(async (options: { live?: boolean } = {}) => {
+  const load = useCallback(async (options: { live?: boolean; saved?: { version: number; content: string } } = {}) => {
     if (!slug) return;
     const targetSlug = slug;
-    const targetVersion = requestedVersion;
+    // Pin the acknowledgement, not whatever another writer may publish before this GET.
+    const targetVersion = options.saved?.version ?? requestedVersion;
     const gate = loadGateRef.current;
     const sequence = gate.next();
     // A new descriptor supersedes any source read (and its late reply) for an older state.
@@ -592,7 +593,7 @@ export function ArtifactPage({ me }: ArtifactPageProps) {
     // A full load supersedes any comment refresh already in flight.
     ++commentsRequestSeqRef.current;
     setError(null);
-    if (!options.live) setSaveState('idle');
+    if (!options.live && !options.saved) setSaveState('idle');
     try {
       // One round trip is enough to paint: metadata plus, for HTML/React, the exact-version
       // render document. Comments, history, grants, and refresh state are fetched separately
@@ -604,6 +605,10 @@ export function ArtifactPage({ me }: ArtifactPageProps) {
       if (!gate.isCurrent(sequence) || activeSlugRef.current !== targetSlug) return;
       let view = descriptor.artifact;
       const resolvedVersion = view.version?.version;
+      if (options.saved && resolvedVersion !== options.saved.version) {
+        setConflict('Could not confirm the saved version. Your draft is still based on the previous version.');
+        return;
+      }
       let exactDoc =
         descriptor.render_doc &&
         isSandboxViewer(view.version?.type) &&
@@ -620,8 +625,12 @@ export function ArtifactPage({ me }: ArtifactPageProps) {
       // lands: the user may have typed while the live GET was still in flight.
       const hasDirtySource = (): boolean =>
         (editingRef.current || rawOpenRef.current) &&
-        draftRef.current !== (versionRef.current?.content ?? '');
-      if (
+        draftRef.current !== versionRef.current?.content;
+      if (options.saved && view.version && isSandboxViewer(view.version.type)) {
+        // HTML/React saves commit the submitted source. A metadata-only descriptor must
+        // not replace it with null or make a second read a prerequisite for saving again.
+        view = { ...view, version: { ...view.version, content: options.saved.content } };
+      } else if (
         sourceActive &&
         view.version &&
         isSandboxViewer(view.version.type) &&
@@ -670,7 +679,7 @@ export function ArtifactPage({ me }: ArtifactPageProps) {
         currentSource: currentVersion?.content,
         descriptorSource: view.version?.content,
       });
-      if (preserveDraft) {
+      if (!options.saved && preserveDraft) {
         setArtifact((current) => (current ? { ...view, version: current.version } : view));
         if (view.version && currentVersion && view.version.version !== currentVersion.version) {
           setLiveVersion(view.current_version);
@@ -691,8 +700,21 @@ export function ArtifactPage({ me }: ArtifactPageProps) {
       setViewerFiles(
         view.version?.files ? Object.keys(view.version.files) : (descriptor.file_manifest ?? []),
       );
-      setDraft(view.version?.content ?? '');
-      draftRef.current = view.version?.content ?? '';
+      // Advance the baseline after our PUT even when the user continued typing. Never
+      // overwrite edits made while either the PUT or its exact descriptor was in flight.
+      const continuedEditing = options.saved && draftRef.current !== options.saved.content;
+      if (!continuedEditing) {
+        setDraft(view.version?.content ?? '');
+        draftRef.current = view.version?.content ?? '';
+        if (options.saved) setEditingState(false);
+      }
+      if (options.saved) {
+        const savedVersion = options.saved.version;
+        setLiveVersion((pending) => {
+          const newest = Math.max(view.current_version, pending ?? 0);
+          return newest > savedVersion ? newest : null;
+        });
+      }
       setTagDraft((view.tags ?? []).join(', '));
       if (view.public) setComments([]);
       else void refreshCommentsOnly(targetSlug);
@@ -878,15 +900,14 @@ export function ArtifactPage({ me }: ArtifactPageProps) {
   /* Unsaved-edit guard: non-collab edits (CSV grid, raw source) only persist as a new
      immutable version on Save, so every exit path — Done, the `e` shortcut, the Command
      Palette, and closing the tab — must offer to save or discard instead of dropping the draft. */
-  const hasUnsavedChanges = Boolean(
-    !isCollab && (editing || rawOpen) && version && draft !== (version.content ?? ''),
-  );
+  const hasUnsavedChanges = hasLocalDraft({ rawOpen, editing, isCollab, version, draft });
   const performExitEditMode = useCallback((): void => {
     setUnsavedDialogOpen(false);
-    setEditing(false);
-    setDraft(version?.content ?? '');
+    setConflict(null);
+    setLiveVersion(null);
+    closeSourceSurface();
     void load();
-  }, [load, version?.content]);
+  }, [load, closeSourceSurface]);
   const exitEditMode = useCallback((): void => {
     if (hasUnsavedChanges) {
       setUnsavedDialogOpen(true);
@@ -896,13 +917,17 @@ export function ArtifactPage({ me }: ArtifactPageProps) {
   }, [hasUnsavedChanges, performExitEditMode]);
   const toggleRawSource = useCallback((): void => {
     if (rawOpen) {
+      if (hasUnsavedChanges && !editing) {
+        setUnsavedDialogOpen(true);
+        return;
+      }
       setRawOpen(false);
       return;
     }
     void ensureViewerSource().then((ready) => {
       if (ready) setRawOpen(true);
     });
-  }, [ensureViewerSource, rawOpen]);
+  }, [ensureViewerSource, rawOpen, hasUnsavedChanges, editing]);
   useEffect(() => {
     if (!hasUnsavedChanges) return;
     const onBeforeUnload = (event: BeforeUnloadEvent): void => {
@@ -1270,11 +1295,11 @@ export function ArtifactPage({ me }: ArtifactPageProps) {
 
   // Live updates refresh the viewer automatically as long as nobody is mid-edit (RD-7).
   useEffect(() => {
-    if (liveVersion === null || editing) return;
+    if (liveVersion === null || editing || hasUnsavedChanges || saveState === 'saving') return;
     if (isHistoricalVersion) return;
     if (isBoard && (boardDirtyRef.current || boardInFlightRef.current)) return;
     void reloadToLatest();
-  }, [liveVersion, editing, isHistoricalVersion, isBoard, reloadToLatest]);
+  }, [liveVersion, editing, hasUnsavedChanges, saveState, isHistoricalVersion, isBoard, reloadToLatest]);
 
   /** Save the live room content as a named immutable version (VS-5). */
   /** M28: run the configured connector refresh on demand. */
@@ -1316,7 +1341,7 @@ export function ArtifactPage({ me }: ArtifactPageProps) {
     setSaveState('saving');
     setConflict(null);
     try {
-      await api.updateArtifact(targetSlug, {
+      const result = await api.updateArtifact(targetSlug, {
         content: draft,
         parent_version: targetVersion,
         change_note: `Edited in the browser by ${me?.user?.email ?? 'a teammate'}`,
@@ -1327,10 +1352,16 @@ export function ArtifactPage({ me }: ArtifactPageProps) {
         if (activeSlugRef.current === targetSlug) setSaveState('idle');
         return;
       }
-      setSaveState('saved');
-      setEditing(false);
-      setLiveVersion(null);
-      await load();
+      const unchanged = result.no_op === true && result.version === targetVersion;
+      if (!Number.isInteger(result.version) || (!unchanged && result.version !== targetVersion + 1)) {
+        setSaveState('idle');
+        setConflict('No new version was confirmed. Your draft has been preserved.');
+        return;
+      }
+      await load({ saved: { version: result.version, content: draft } });
+      if (navigationSeqRef.current === navigation && activeSlugRef.current === targetSlug) {
+        setSaveState('saved');
+      }
     } catch (err) {
       setSaveState('idle');
       if (err instanceof ApiError && err.status === 409) {
@@ -1711,9 +1742,9 @@ export function ArtifactPage({ me }: ArtifactPageProps) {
   }
 
   // Task boards persist card moves and edits immediately without modal Edit -> Save mode.
-  // Raw source editing covers the direct-source types plus single-file HTML; explicit Edit mode
+  // Raw source editing covers the direct-source types plus single-file HTML/React; explicit Edit mode
   // remains limited to the inline editors (Markdown slides, Excalidraw, CSV).
-  const isEditable = isCollab || version.type === 'text/csv' || version.type === 'text/html';
+  const isEditable = isCollab || version.type === 'text/csv' || isSandboxViewer(version.type);
   const isInlineEditable = isCollab || version.type === 'text/csv';
   // The descriptor preserves exact-version file names without bundle bodies; a loaded source
   // version already has them directly.
@@ -2231,7 +2262,9 @@ export function ArtifactPage({ me }: ArtifactPageProps) {
           <button
             type="button"
             onClick={() => {
-              if (isHistoricalVersion) {
+              if (hasUnsavedChanges) {
+                setUnsavedDialogOpen(true);
+              } else if (isHistoricalVersion) {
                 navigate(`/a/${artifact.slug}`);
               } else {
                 void reloadToLatest();
@@ -2548,7 +2581,7 @@ export function ArtifactPage({ me }: ArtifactPageProps) {
         <div className="border border-[var(--color-warning)] bg-[var(--color-warning-soft)] p-3 text-sm text-[var(--color-warning)]" role="alert">
           <p className="font-medium">Version conflict</p>
           <pre className="mt-2 max-h-48 overflow-auto whitespace-pre-wrap font-mono text-xs">{conflict}</pre>
-          <button type="button" onClick={() => void reloadToLatest()} className="mt-2 border border-[var(--color-warning)] px-2 py-1">
+          <button type="button" onClick={() => hasUnsavedChanges ? setUnsavedDialogOpen(true) : void reloadToLatest()} className="mt-2 border border-[var(--color-warning)] px-2 py-1">
             Reload latest version
           </button>
         </div>

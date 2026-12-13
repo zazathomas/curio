@@ -41,7 +41,7 @@ Confirm user intent before sharing, making public, revoking, or deleting. Warn b
 
 If the connection advertises a `curio://{slug}/handoff` resource template, read it before any source read on a new handoff or unfamiliar artifact. It returns the exact current version and hash, bundle manifest, latest change, open edit tasks and proposals, checks for that exact version, and readable source pins. It never contains source, compiled JS, or a staged payload; follow its hints to `curio_get` the exact version, `curio_get manifest:true`, or `curio_get include_pending`. If the template is absent, start with `curio_get`. A `work_visible: false` result means review work is hidden: do not ask for it or infer its contents.
 
-MCP Apps hosts may render an inline preview from `curio_get` `_meta`. It is display-only: never rely on the preview for content, and never treat it as permission to run artifact code or call storage, AI, or connectors. The text and structured result remain authoritative.
+For display only, use `curio_get` with `preview_only: true` if advertised. Supply the artifact and optional version, without source, search or review arguments. It returns a summary and link without executable or bundle source. For editing, use a separate read: the host may forward the entire result, including source, to its app. MCP Apps hosts render inline previews from `_meta`. It is display-only: never rely on the preview for content, and never treat it as permission to run artifact code or call storage, AI, or connectors. The text and structured result remain authoritative.
 
 ## After every HTML or React publish
 

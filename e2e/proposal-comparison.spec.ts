@@ -127,6 +127,7 @@ test.describe('proposal comparison', () => {
     // Source metadata is the same exact diff the drawer renders below.
     await expect(preview(page).getByTestId('proposal-comparison-source')).toContainText('base v1');
     await expect(preview(page).getByTestId('proposal-comparison-source-files')).toContainText('content');
+    await expect(preview(page).getByTestId('proposal-file-totals')).toContainText('1 modified');
 
     // Responsive narrow layout: the two labelled sides stack instead of shrinking side by side.
     await page.setViewportSize({ width: 700, height: 900 });

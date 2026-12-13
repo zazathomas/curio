@@ -754,13 +754,15 @@ export class ProposalService {
       { proposal_id: proposalId, force: options.force === true },
       idempotencyKey,
     );
-    // A lost-response retry returns the committed resolution and merged version untouched.
-    const replayed = await this.retries.replay(retry, (reference) =>
-      this.replayMergedProposal(access, reference),
-    );
+    // A winner commits its version, resolution and retry record together. It can win
+    // between any two preflight reads, before the version transaction takes its lock.
+    const replay = () => this.retries.replay(retry, (reference) => this.replayMergedProposal(access, reference));
+    const replayed = await replay();
     if (replayed !== null) return replayed;
     const proposal = await this.loadProposal(artifact, proposalId);
     if (proposal.status !== 'open') {
+      const winner = await replay();
+      if (winner !== null) return winner;
       throw new ServiceError(
         409,
         'proposal_not_open',
@@ -770,14 +772,8 @@ export class ProposalService {
     }
 
     if (proposal.baseVersion !== artifact.currentVersion && options.force !== true) {
-      // A concurrent same-key retry commits its replay record with the winning version, so this
-      // replay is authoritative rather than a race with the publish.
-      if (idempotencyKey) {
-        const winner = await this.retries.replay(retry, (reference) =>
-          this.replayMergedProposal(access, reference),
-        );
-        if (winner !== null) return winner;
-      }
+      const winner = await replay();
+      if (winner !== null) return winner;
       const base = await this.deps.repo.findVersion(artifact.id, proposal.baseVersion);
       const current = await this.deps.repo.findVersion(artifact.id, artifact.currentVersion);
       const diff = base && current ? this.deps.artifacts.buildDiff(base, current).unified : '';
@@ -866,6 +862,10 @@ export class ProposalService {
     } catch (error) {
       // The winner's version and replay record committed together, so replaying it now is safe.
       if (error instanceof MergeRetryReplay) return this.replayMergedProposal(access, error.reference);
+      if (error instanceof ServiceError && error.code === 'version_conflict') {
+        const winner = await replay();
+        if (winner !== null) return winner;
+      }
       throw error;
     }
 

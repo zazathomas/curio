@@ -180,10 +180,19 @@ test.describe('viewer critical path', () => {
     await page.getByRole('menuitem', { name: /Raw source/ }).click();
     const source = page.getByLabel('Artifact source');
     await source.fill('# local draft\n');
+    let descriptorReads = 0;
+    page.on('request', (req) => {
+      if (artifactPath(req).endsWith('/viewer-descriptor')) descriptorReads += 1;
+    });
 
     await publish(context.request, artifact.slug, 1, '# second body\n');
     // The late descriptor must not overwrite the local draft; the live badge offers the update.
     await expect(page.getByTestId('live-badge')).toBeVisible({ timeout: 10_000 });
+    // Give a queued reload time to repeat: a visible badge alone did not rule out a fetch loop.
+    await page.waitForTimeout(500);
+    expect(descriptorReads).toBe(0);
+    await page.getByTestId('live-badge').click();
+    await page.getByTestId('unsaved-keep-editing').click();
     await expect(source).toHaveValue('# local draft\n');
     await expect(page.getByTestId('version-select-trigger')).toContainText('v1');
   });
@@ -278,6 +287,101 @@ test.describe('viewer critical path', () => {
     await expect(source).toBeVisible();
     await expect(source).toHaveValue(typed);
     await expect(page.getByTestId('version-select-trigger')).toContainText('v1');
+  });
+
+  test('clearing a draft during failed hydration cannot adopt a competing version as the save parent', async ({ page, context }) => {
+    await signIn(context, 'viewer-empty-parent@example.com');
+    const { slug } = await createArtifact(context.request, { title: 'Empty draft', type: 'text/html', content: HTML_ONE });
+    await page.goto('/a/' + slug);
+    await page.getByTestId('artifact-actions-menu').click();
+    await page.getByRole('menuitem', { name: /Raw source/ }).click();
+    const source = page.getByLabel('Artifact source');
+    await expect(source).toHaveValue(HTML_ONE);
+    const path = '/api/v1/artifacts/' + slug;
+    const failed = page.waitForEvent('requestfailed', (req) => req.url().endsWith(path + '?version=2'));
+    await page.route('**' + path + '?version=2', async (route) => {
+      await source.fill('');
+      await route.abort();
+    });
+    await publish(context.request, slug, 1, HTML_TWO);
+    await failed;
+    await expect(page.getByTestId('live-badge')).toBeVisible();
+    await expect(page.getByTestId('version-select-trigger')).toContainText('v1');
+    await expect(source).toHaveValue('');
+    await source.fill('<p>replacement</p>');
+    const write = page.waitForResponse((res) => res.request().method() === 'PUT' && res.url().endsWith(path));
+    await page.getByRole('button', { name: /Save as v/ }).click();
+    const res = await write;
+    expect(res.request().postDataJSON().parent_version).toBe(1);
+    expect(res.status()).toBe(409);
+    await expect(page.getByText('Version conflict')).toBeVisible();
+  });
+
+  for (const [kind, type, initial] of [
+    ['HTML', 'text/html', HTML_ONE],
+    ['React', 'application/vnd.curio.react', 'export default function App(){return <h1>one</h1>}'],
+    ['Markdown', 'text/markdown', '# one'],
+    ['CSV', 'text/csv', 'label,value\none,1'],
+  ] as const) {
+    test(kind + ' preserves typing during save and advances only to its own committed parent', async ({ page, context }) => {
+      await signIn(context, 'viewer-save-' + kind.toLowerCase() + '@example.com');
+      const { slug } = await createArtifact(context.request, { title: kind + ' save', type, content: initial });
+      await page.goto('/a/' + slug);
+      await page.getByTestId('artifact-actions-menu').click();
+      await page.getByRole('menuitem', { name: /Raw source/ }).click();
+      const source = page.getByLabel('Artifact source');
+      await expect(source).toHaveValue(initial);
+      const submitted = initial.replace('one', 'two');
+      const continued = initial.replace('one', 'three');
+      const path = '/api/v1/artifacts/' + slug;
+      const parents: number[] = [];
+      await page.route('**' + path, async (route) => {
+        if (route.request().method() === 'PUT') {
+          parents.push(route.request().postDataJSON().parent_version);
+          if (parents.length === 1) await source.fill(continued);
+        }
+        await route.continue();
+      });
+      await source.fill(submitted);
+      await page.getByRole('button', { name: 'Save as v2' }).click();
+      await expect(page.getByTestId('version-select-trigger')).toContainText('v2');
+      await expect(source).toHaveValue(continued);
+      await page.getByRole('button', { name: 'Save as v3' }).click();
+      await expect(page.getByTestId('version-select-trigger')).toContainText('v3');
+      expect(parents).toEqual([1, 2]);
+      await expect(source).toHaveValue(continued);
+      await expect(page.getByText('Version conflict')).toHaveCount(0);
+    });
+  }
+
+  test('a second writer during save acknowledgement never becomes the local draft parent', async ({ page, context }) => {
+    await signIn(context, 'viewer-racing-ack@example.com');
+    const { slug } = await createArtifact(context.request, { title: 'Racing writers', type: 'text/html', content: HTML_ONE });
+    await page.goto('/a/' + slug);
+    await page.getByTestId('artifact-actions-menu').click();
+    await page.getByRole('menuitem', { name: /Raw source/ }).click();
+    const source = page.getByLabel('Artifact source');
+    const path = '/api/v1/artifacts/' + slug;
+    const continued = '<p>still editing</p>';
+    await page.route('**' + path + '/viewer-descriptor?version=2', async (route) => {
+      await source.fill(continued);
+      await publish(context.request, slug, 2, '<p>other writer</p>');
+      await route.continue();
+    }, { times: 1 });
+    await source.fill(HTML_TWO);
+    await page.getByRole('button', { name: 'Save as v2' }).click();
+    await expect(page.getByTestId('live-badge')).toContainText('v3');
+    await expect(page.getByTestId('version-select-trigger')).toContainText('v2');
+    await expect(source).toHaveValue(continued);
+    const write = page.waitForResponse((res) => res.request().method() === 'PUT' && res.url().endsWith(path));
+    await page.getByRole('button', { name: /Save as v/ }).click();
+    const res = await write;
+    expect(res.request().postDataJSON().parent_version).toBe(2);
+    expect(res.status()).toBe(409);
+    await page.getByRole('button', { name: 'Reload latest version' }).click();
+    await page.getByTestId('unsaved-discard').click();
+    await expect(page.getByTestId('version-select-trigger')).toContainText('v3');
+    await expect(page.getByText('Version conflict')).toHaveCount(0);
   });
 
   test('an HTML raw save advances the parent version so a second save does not conflict', async ({ page, context }) => {

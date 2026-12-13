@@ -220,6 +220,7 @@ function RuntimeUseList({
             <code>{use.capability}</code>
             {' · '}
             {declared ? 'declared on the artifact' : 'not declared on the artifact — a merge cannot add it'}
+            {use.files_truncated ? <span> · showing {use.files.length} of {use.total_files} matching files</span> : null}
             {use.files.length > 0 ? <span className="text-[var(--color-muted)]"> · {use.files.join(', ')}</span> : null}
           </li>
         );
@@ -547,6 +548,12 @@ export function ProposalComparison({
             +{comparison.source.additions} −{comparison.source.deletions} · base v{comparison.source.base.version} →
             proposed
           </p>
+          {comparison.source.file_totals ? (
+            <p className="mt-1" data-testid="proposal-file-totals">
+              {comparison.source.file_totals.modified} modified · {comparison.source.file_totals.added} added ·{' '}
+              {comparison.source.file_totals.removed} removed · {comparison.source.file_totals.unchanged} unchanged
+            </p>
+          ) : null}
           {comparison.source.files.length > 0 ? (
             <ul className="mt-1 space-y-0.5 text-[var(--color-ink-soft)]" data-testid="proposal-comparison-source-files">
               {comparison.source.files.map((file) => (
@@ -559,7 +566,7 @@ export function ProposalComparison({
             <p className="mt-1 text-[var(--color-muted)]">No textual changes.</p>
           )}
           {comparison.source.files_truncated ? (
-            <p className="mt-1 text-[var(--color-muted)]">Only the first {comparison.source.files.length} files are listed.</p>
+            <p className="mt-1 text-[var(--color-muted)]">Showing {comparison.source.files.length} files, with changes first.</p>
           ) : null}
         </section>
       ) : null}
