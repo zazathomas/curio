@@ -58,7 +58,7 @@ pnpm test:pg apps/server/test/phase4-export-perf.test.ts
 | Postgres 16 | 50 | 50 | 1 + 1 | 3,049 | 3,049 | 14.6 → 1.6 ms |
 | Postgres 16 | 101 | 101 | 3 + 3 | 6,154 | 3,049 | 29.0 → 3.3 ms |
 
-In this fixture, where every eligible row is small and contiguous, the SQL work grows with `2 × ceil(n / 50)` instead of `n`: for the 101-item library that is 6 version statements instead of 101. Production exports page the authorized listing, skip ineligible or pruned rows, and split payload groups by byte size, so the actual statement count can be higher; the durable guarantee is bounded statements per chunk, not a fixed total. The serial and batched rows are compared field by field in the test, so no content, title, order or byte is lost.
+In this fixture, where every eligible row is small and contiguous, the SQL work grows with `2 × ceil(n / 50)` instead of `n`: for the 101-item library that is 6 version statements instead of 101. Production exports may issue additional statements for page boundaries, skipped or pruned rows and byte-aware payload groups; the durable guarantee is bounded statements per chunk, not a fixed total. The serial and batched rows are compared field by field in the test, so no content, title, order or byte is lost.
 
 Two further observations:
 
@@ -69,7 +69,7 @@ Two further observations:
 
 ### What this does and does not compare with Phase 1
 
-- **Unlike measurements.** The fixture compares *version-resolution statements*, not an end-to-end export. The Phase 1 export table in [performance-baselines.md](performance-baselines.md#bulk-export-of-101-artifacts) (109 statements p50 for 101 small artifacts) was captured **before** the release-time permission reauthorization was added; current exports also re-list the included IDs after conversion, so the current whole-export count is higher and was not re-measured here. Those 109 statements also include listing and queue work, not only version reads. The two figures have different denominators; do not subtract them or present a "statements saved" percentage for a whole export.
+- **Unlike measurements.** The fixture compares *version-resolution statements*, not an end-to-end export. The Phase 1 export table in [performance-baselines.md](performance-baselines.md#bulk-export-of-101-artifacts) (109 statements p50 for 101 small artifacts) was captured **before** the release-time permission reauthorization was added. Current exports add a listing of the included IDs after conversion, so the historical total is not directly comparable. Those 109 statements also include listing and queue work, not only version reads, and no current whole-export count was measured here. The two figures have different denominators; do not subtract them or present a "statements saved" percentage for a whole export.
 - **Durable signals.** Statement count per version, the narrow projection, identical ordered payloads and the bounded peak are asserted. The latency column is an observation on one machine; it is not a throughput or capacity claim.
 - **Unchanged contracts.** The 200-artifact refusal, 64 MiB raw cap, 16 MiB inlined-asset cap, `MAX_DOWNLOAD_BYTES` final check, uniform 403 on a lost grant and ZIP path rules all still apply.
 - **Postgres parity.** Both dialect runs passed the same assertions. The fixture uses a real Postgres 16 database through `pnpm test:pg`, not a translation layer.
