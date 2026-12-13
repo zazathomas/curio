@@ -135,15 +135,6 @@ export class ArtifactService {
     return this.publishing.prepareAndScan(actor, artifact, type, language, input);
   }
 
-  /** CM-8: scan the exact source that is about to leave the server (portable export). */
-  scanSecrets(
-    actor: Actor,
-    artifact: Artifact | null,
-    prepared: { content: string | null; files: Record<string, string> | null },
-  ): ReturnType<ArtifactPublishing['scanSecrets']> {
-    return this.publishing.scanSecrets(actor, artifact, prepared);
-  }
-
   /* -------------------------------- write ------------------------------- */
 
   create(actor: Actor, input: CreateArtifactInput, idempotencyKey?: string): Promise<CreateResult> {

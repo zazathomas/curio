@@ -51,9 +51,14 @@ import {
   PortableArchiveError,
   createPortableArchive,
   readPortableArchive,
-  type PortableDecodedAsset,
 } from './portableArchive.js';
-import { loadPortableAssets, preparePortableImportAssets } from './portableAssets.js';
+import {
+  loadPortableAssets,
+  portableAssetName,
+  preparePortableImportAssets,
+  referencedPortableAssetIds,
+} from './portableAssets.js';
+import { scanText } from './secretScan.js';
 import { assertCan, loadVersion, resolveAccess } from './sharing.js';
 
 export interface PortableServiceDeps {
@@ -77,6 +82,44 @@ export interface PortableImportResult {
   url: string;
   version: 1;
   content_sha256: string;
+}
+
+type VersionMetadata = Awaited<ReturnType<Repo['listVersionMetadata']>>[number];
+
+interface PortableScanTarget {
+  label: string;
+  text: string | null | undefined;
+}
+
+/** Signed URL shapes Curio itself mints; they must never travel inside an archive. */
+const SIGNED_URL_PATTERNS: ReadonlyArray<{ rule: string; pattern: RegExp }> = [
+  {
+    rule: 'signed_asset_url',
+    pattern: /(?:\/api\/v1\/render\/assets|\/assets)\/[A-Za-z0-9_-]+\/\d{10,}\.[A-Za-z0-9_-]{20,}/g,
+  },
+  {
+    rule: 'signed_render_url',
+    pattern:
+      /(?:\/r\/|\/api\/v1\/render\/)[^/\s"']+\/(?:v\/\d+|p\/[0-9a-fA-F-]+\/(?:base|staged))\/\d{10,}\.[A-Za-z0-9_-]{20,}/g,
+  },
+  {
+    rule: 'signed_url_query',
+    pattern: /[?&](?:X-Amz-Signature|X-Amz-Credential|Signature|access_token|token|sig)=[A-Za-z0-9%._~-]{16,}/gi,
+  },
+];
+
+function textBytes(value: string | null | undefined): number {
+  return value === null || value === undefined ? 0 : utf8ByteSize(value);
+}
+
+function historyRecordBytes(record: PortableHistoryRecord): number {
+  let bytes = textBytes(record.title) + textBytes(record.language) + textBytes(record.content);
+  if (record.files) {
+    for (const [path, value] of Object.entries(record.files)) {
+      bytes += textBytes(path) + textBytes(value);
+    }
+  }
+  return bytes;
 }
 
 /** Map a codec failure onto the same actionable error contract as every other route. */
@@ -132,34 +175,88 @@ export class PortableService {
 
     const artifact = access.artifact;
     const version = await loadVersion(this.deps.repo, artifact, artifact.currentVersion, policy);
-    // Refuse to move a live secret into another deployment. Even under `SECRET_SCAN_MODE=warn`
-    // an archive is a new copy, so a finding blocks the export instead of traveling with it.
-    const findings = await this.deps.artifacts.scanSecrets(actor, artifact, {
-      content: version.content,
-      files: version.files,
-    });
-    if (findings.length > 0) {
-      throw unprocessable(
-        'secret_detected',
-        `The artifact source contains ${findings.length} pattern(s) that look like credentials; remove them before creating a portable archive.`,
+    // The live download limit and the portable profile both cap how much this export may read.
+    const budget = Math.min(policy.MAX_DOWNLOAD_BYTES, MAX_PORTABLE_ARCHIVE_BYTES);
+    const sourceBytes = version.files
+      ? Object.values(version.files).reduce((total, value) => total + textBytes(value), 0)
+      : textBytes(version.content);
+    if (sourceBytes > budget) {
+      throw payloadTooLarge(
+        `Portable export source is ${sourceBytes} bytes, exceeding the live limit of ${budget} bytes (MAX_DOWNLOAD_BYTES capped by the ${MAX_PORTABLE_ARCHIVE_BYTES}-byte portable profile).`,
         {
-          findings: findings.slice(0, 10).map((finding) => ({
-            rule: finding.rule,
-            file: finding.file,
-            line: finding.line,
-            column: finding.column,
-            redacted_match: finding.redacted_match,
-          })),
+          limit: budget,
+          observed: sourceBytes,
+          max_download_bytes: policy.MAX_DOWNLOAD_BYTES,
+          archive_limit: MAX_PORTABLE_ARCHIVE_BYTES,
         },
       );
     }
 
-    const assets = await loadPortableAssets(this.deps.assets, artifact.id);
-    const history = options.include_history ? await this.historyRecords(artifact.id) : undefined;
+    // Preflight metadata and counts before any history payload or asset blob is retained.
+    const historyPreflight = options.include_history
+      ? await this.preflightHistory(artifact.id)
+      : null;
+    const assetRows = await this.deps.assets.listExportableAssets(artifact.id);
     const comments = options.include_comments
-      ? await this.commentRecords(actor, slug, access.artifact.public)
+      ? await this.commentRecords(actor, slug, artifact.public)
       : undefined;
     const dependencies = await this.dependencyRecords(actor, slug);
+    const commentBytes = comments?.reduce(
+      (total, comment) =>
+        total + textBytes(comment.body) + textBytes(comment.author) + textBytes(comment.anchor),
+      0,
+    ) ?? 0;
+    const dependencyBytes = dependencies.reduce(
+      (total, dependency) => total + textBytes(dependency.name) + textBytes(dependency.version),
+      0,
+    );
+    const fixedBytes = sourceBytes + commentBytes + dependencyBytes;
+    const historyExpectedBytes = historyPreflight?.bytes ?? 0;
+    const assetPreflightBytes = assetRows.reduce((total, asset) => total + asset.bytes, 0);
+    const preflightTotal = fixedBytes + historyExpectedBytes + assetPreflightBytes;
+    if (preflightTotal > budget) {
+      throw payloadTooLarge(
+        `Portable export would read ${preflightTotal} bytes (source, history, assets, comments), exceeding the live limit of ${budget} bytes (MAX_DOWNLOAD_BYTES capped by the ${MAX_PORTABLE_ARCHIVE_BYTES}-byte portable profile).`,
+        {
+          limit: budget,
+          observed: preflightTotal,
+          max_download_bytes: policy.MAX_DOWNLOAD_BYTES,
+          archive_limit: MAX_PORTABLE_ARCHIVE_BYTES,
+        },
+      );
+    }
+
+    const scanTargets = this.exportScanTargets(
+      artifact,
+      version,
+      comments,
+      dependencies,
+      assetRows.map((asset) => asset.filename),
+    );
+    let history: PortableHistoryRecord[] | undefined;
+    let historyBytes = 0;
+    if (historyPreflight) {
+      const loaded = await this.loadHistoryRecords(
+        artifact.id,
+        historyPreflight.metadata,
+        budget - fixedBytes,
+        scanTargets,
+      );
+      history = loaded.records;
+      historyBytes = loaded.bytes;
+    }
+    // Scan everything textual that would travel, independently of SECRET_SCAN_MODE, and never
+    // echo the matched value in the response or audit row.
+    await this.rejectPortableCredentials(actor, artifact.id, scanTargets);
+
+    const assetAllowance = Math.max(0, budget - fixedBytes - historyBytes);
+    const assets = await loadPortableAssets(this.deps.assets, artifact.id, assetAllowance);
+    // The asset list can change between preflight and the read; scan the names actually loaded.
+    await this.rejectPortableCredentials(
+      actor,
+      artifact.id,
+      assets.map((asset) => ({ label: 'asset filename', text: asset.name })),
+    );
 
     let bytes: Uint8Array;
     try {
@@ -182,8 +279,20 @@ export class PortableService {
       throw error;
     }
 
-    // Final reauthorization: the archive is built, so prove the grant and version still stand
-    // right before the bytes leave.
+    if (bytes.byteLength > budget) {
+      throw payloadTooLarge(
+        `Portable archive is ${bytes.byteLength} bytes, exceeding the live limit of ${budget} bytes (MAX_DOWNLOAD_BYTES capped by the ${MAX_PORTABLE_ARCHIVE_BYTES}-byte portable profile).`,
+        {
+          limit: budget,
+          observed: bytes.byteLength,
+          max_download_bytes: policy.MAX_DOWNLOAD_BYTES,
+          archive_limit: MAX_PORTABLE_ARCHIVE_BYTES,
+        },
+      );
+    }
+
+    // Final reauthorization: the archive is built, so prove the grant, optional-record access,
+    // dependency visibility, and clean asset set still stand right before the bytes leave.
     const finalPolicy = await this.deps.policy.get();
     this.assertArtifactScope(actor, slug);
     const finalAccess = await resolveAccess(this.deps.repo, actor, slug, { policy: finalPolicy });
@@ -200,7 +309,35 @@ export class PortableService {
       );
     }
     if (options.include_history) assertCan(finalAccess, 'read_history', finalPolicy);
-    if (options.include_comments) assertCan(finalAccess, 'read_comments', finalPolicy);
+    if (options.include_comments) {
+      assertCan(finalAccess, 'read_comments', finalPolicy);
+      // CO-3 again: a public link created mid-export still suppresses comments.
+      if (finalAccess.artifact.public) throw accessDenied();
+    }
+
+    const finalAssets = await this.deps.assets.listExportableAssets(artifact.id);
+    const exportedAssets = new Map(assets.map((asset) => [asset.name, asset]));
+    const assetsChanged =
+      finalAssets.length !== assets.length ||
+      finalAssets.some((row) => {
+        const exported = exportedAssets.get(portableAssetName(row));
+        return !exported || exported.mime !== row.mime || exported.sha256 !== row.sha256;
+      });
+    if (assetsChanged) {
+      throw new ServiceError(
+        409,
+        'export_changed',
+        'The artifact\'s assets changed while its portable archive was being built. Retry the export.',
+      );
+    }
+    const finalDependencies = await this.dependencyRecords(actor, slug);
+    if (JSON.stringify(finalDependencies) !== JSON.stringify(dependencies)) {
+      throw new ServiceError(
+        409,
+        'export_changed',
+        'Dependency visibility changed while the portable archive was being built. Retry the export.',
+      );
+    }
 
     await recordAudit(this.deps.repo, {
       ts: Date.now(),
@@ -221,6 +358,7 @@ export class PortableService {
         comments_records: comments?.length ?? 0,
         include_history: options.include_history,
         include_comments: options.include_comments,
+        limit: budget,
         client: actor.clientName,
       },
     });
@@ -228,31 +366,171 @@ export class PortableService {
     return { filename: `${slug}.curio.zip`, bytes };
   }
 
-  /** Archive-only version records; never restored by import. */
-  private async historyRecords(artifactId: string): Promise<PortableHistoryRecord[]> {
-    const versions = await this.deps.repo.listVersions(artifactId);
-    if (versions.length > MAX_PORTABLE_ARCHIVE_RECORDS) {
+  /** Metadata-only history check: count and declared bytes before any payload is loaded. */
+  private async preflightHistory(artifactId: string): Promise<{ metadata: VersionMetadata[]; bytes: number }> {
+    const metadata = await this.deps.repo.listVersionMetadata(artifactId);
+    if (metadata.length > MAX_PORTABLE_ARCHIVE_RECORDS) {
       throw payloadTooLarge(
-        `History has ${versions.length} retained versions, exceeding the portable record limit of ${MAX_PORTABLE_ARCHIVE_RECORDS}. Export without --history or reduce retention.`,
-        { limit: MAX_PORTABLE_ARCHIVE_RECORDS, observed: versions.length },
+        `History has ${metadata.length} retained versions, exceeding the portable record limit of ${MAX_PORTABLE_ARCHIVE_RECORDS}. Export without --history or reduce retention.`,
+        { limit: MAX_PORTABLE_ARCHIVE_RECORDS, observed: metadata.length },
       );
     }
-    return versions.map((version) => {
-      this.assertRecordSize(`Version ${version.version} content`, version.content);
-      if (version.files) {
-        for (const [path, value] of Object.entries(version.files)) {
-          this.assertRecordSize(`Version ${version.version} file "${path}"`, value);
+    return {
+      metadata,
+      bytes: metadata.reduce((total, version) => total + version.byteSize, 0),
+    };
+  }
+
+  /** Load preflighted history one version at a time, enforcing the actual byte allowance. */
+  private async loadHistoryRecords(
+    artifactId: string,
+    metadata: readonly VersionMetadata[],
+    allowance: number,
+    scanTargets: PortableScanTarget[],
+  ): Promise<{ records: PortableHistoryRecord[]; bytes: number }> {
+    const records: PortableHistoryRecord[] = [];
+    let bytes = 0;
+    for (const meta of metadata) {
+      // Narrow projection: reads source content/files only, never the compiled React bundle.
+      const [row] = await this.deps.repo.findVersionsByRefs([
+        { artifactId, version: meta.version },
+      ]);
+      if (!row) {
+        throw new ServiceError(
+          409,
+          'artifact_changed',
+          'A history version disappeared while the portable archive was being built. Retry the export.',
+        );
+      }
+      this.assertRecordSize(`Version ${meta.version} content`, row.content);
+      if (row.files) {
+        for (const [path, value] of Object.entries(row.files)) {
+          this.assertRecordSize(`Version ${meta.version} file "${path}"`, value);
         }
       }
-      return {
-        version: version.version,
-        created_at: version.createdAt,
-        title: version.title.slice(0, 200),
-        language: version.language,
-        content: version.content,
-        files: version.files,
+      const record: PortableHistoryRecord = {
+        version: meta.version,
+        created_at: meta.createdAt,
+        title: row.title.slice(0, 200),
+        language: row.language,
+        content: row.content,
+        files: row.files,
       };
+      bytes += historyRecordBytes(record);
+      if (bytes > allowance) {
+        throw payloadTooLarge(
+          `Portable history reads ${bytes} bytes, exceeding the remaining export limit of ${allowance} bytes.`,
+          { limit: allowance, observed: bytes },
+        );
+      }
+      records.push(record);
+      scanTargets.push({ label: `history v${record.version} title`, text: record.title });
+      scanTargets.push({ label: `history v${record.version} language`, text: record.language });
+      if (record.files) {
+        for (const [path, value] of Object.entries(record.files)) {
+          scanTargets.push({ label: `history v${record.version} path "${path}"`, text: path });
+          scanTargets.push({ label: `history v${record.version} file`, text: value });
+        }
+      } else {
+        scanTargets.push({ label: `history v${record.version}`, text: record.content });
+      }
+    }
+    return { records, bytes };
+  }
+
+  /** Every textual field the archive would carry, labeled without echoing values. */
+  private exportScanTargets(
+    artifact: { title: string; type: string },
+    version: { content: string | null; files: Record<string, string> | null; language: string | null },
+    comments: readonly PortableCommentRecord[] | undefined,
+    dependencies: readonly PortableDependency[],
+    assetFilenames: readonly string[],
+  ): PortableScanTarget[] {
+    const targets: PortableScanTarget[] = [
+      { label: 'artifact title', text: artifact.title },
+      { label: 'artifact language', text: version.language },
+    ];
+    if (version.files) {
+      for (const [path, value] of Object.entries(version.files)) {
+        targets.push({ label: `source path "${path}"`, text: path });
+        targets.push({ label: 'source file', text: value });
+      }
+    } else {
+      targets.push({ label: 'source', text: version.content });
+    }
+    for (const comment of comments ?? []) {
+      targets.push({ label: 'comment author', text: comment.author });
+      targets.push({ label: 'comment body', text: comment.body });
+      targets.push({ label: 'comment anchor', text: comment.anchor });
+    }
+    for (const dependency of dependencies) {
+      targets.push({ label: 'dependency name', text: dependency.name });
+      targets.push({ label: 'dependency version', text: dependency.version });
+    }
+    for (const filename of assetFilenames) {
+      targets.push({ label: 'asset filename', text: filename });
+    }
+    return targets;
+  }
+
+  /**
+   * Refuse credentials and signed URLs independently of SECRET_SCAN_MODE. Only rule names
+   * and counts are returned or audited: matched values never reach a response or audit row.
+   */
+  private async rejectPortableCredentials(
+    actor: Actor,
+    artifactId: string,
+    targets: readonly PortableScanTarget[],
+  ): Promise<void> {
+    const rules = new Set<string>();
+    let credentialFindings = 0;
+    let signedUrls = 0;
+    for (const target of targets) {
+      if (typeof target.text !== 'string' || target.text.length === 0) continue;
+      for (const finding of scanText(target.text, target.label)) {
+        credentialFindings += 1;
+        rules.add(finding.rule);
+      }
+      for (const pattern of SIGNED_URL_PATTERNS) {
+        let matches = 0;
+        for (const _match of target.text.matchAll(pattern.pattern)) matches += 1;
+        if (matches > 0) {
+          signedUrls += matches;
+          rules.add(pattern.rule);
+        }
+      }
+    }
+    const total = credentialFindings + signedUrls;
+    if (total === 0) return;
+    const sortedRules = [...rules].sort();
+    await recordAudit(this.deps.repo, {
+      ts: Date.now(),
+      actorType: actor.via === 'agent' ? 'agent' : 'human',
+      actorId: actor.userId,
+      action: 'secret.blocked',
+      artifactId,
+      ip: actor.ip,
+      userAgent: actor.userAgent,
+      sessionId: actor.sessionId,
+      details: {
+        surface: 'portable_export',
+        count: total,
+        credential_findings: credentialFindings,
+        signed_urls: signedUrls,
+        rules: sortedRules,
+        client: actor.clientName,
+      },
     });
+    throw unprocessable(
+      'secret_detected',
+      'The portable archive would contain credential-like data or signed URLs; remove them before creating a portable archive.',
+      {
+        count: total,
+        credential_findings: credentialFindings,
+        signed_urls: signedUrls,
+        rules: sortedRules,
+      },
+    );
   }
 
   /** Archive-only comment records; CO-3 keeps public-link artifacts out entirely. */
@@ -325,7 +603,8 @@ export class PortableService {
    * Import one archive as a fresh private v1. The whole archive is validated first, then
    * source and every asset are prepared under destination policy, blobs are staged, and a
    * single transaction creates the artifact, version, and asset rows. A failure at any
-   * point leaves no artifact and removes only blobs this import created.
+   * point leaves no artifact; blobs staged before the failure are deferred to safe collection
+   * rather than deleted, so another concurrent import cannot lose its shared blob.
    */
   async importArtifact(actor: Actor, archive: Uint8Array): Promise<PortableImportResult> {
     if (!actor.userId) throw authenticationRequired();
@@ -381,7 +660,8 @@ export class PortableService {
       assets: this.deps.assets,
       repo: this.deps.repo,
       userId: actor.userId,
-      decoded: decoded.assets as PortableDecodedAsset[],
+      decoded: decoded.assets,
+      referencedAssetIds: referencedPortableAssetIds(decoded.source),
       policy,
     });
     const slug = await this.uniqueSlug();
@@ -460,7 +740,7 @@ export class PortableService {
       });
       committed = true;
     } finally {
-      if (!committed) await this.releaseStagedBlobs(createdBlobs);
+      if (!committed) await this.deferStagedBlobs(createdBlobs);
     }
 
     await recordAudit(this.deps.repo, {
@@ -494,13 +774,13 @@ export class PortableService {
     };
   }
 
-  /** Delete only blobs this failed import created and no row references. */
-  private async releaseStagedBlobs(shas: ReadonlySet<string>): Promise<void> {
+  /** Defer blobs written by a failed import to safe collection; never delete a shared blob. */
+  private async deferStagedBlobs(shas: ReadonlySet<string>): Promise<void> {
     for (const sha of shas) {
       try {
-        await this.deps.assets.discardImportedBlob(sha);
+        await this.deps.assets.deferImportedBlob(sha);
       } catch (error) {
-        this.deps.logger.warn('portable_import_blob_cleanup_failed', {
+        this.deps.logger.warn('portable_import_blob_defer_failed', {
           sha256: sha,
           message: (error as Error).message,
         });

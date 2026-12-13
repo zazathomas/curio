@@ -1509,9 +1509,18 @@ export function apiRoutes(deps: ApiDeps): Hono<AppEnv> {
    */
   app.post('/api/v1/artifacts/:slug/portable', async (c) => {
     const actor = c.get('actor');
-    const options = parseOrThrow(
-      portableArchiveOptionsSchema.safeParse(await c.req.json().catch(() => ({}))),
-    );
+    // Strict JSON flags: an empty body keeps both opt-ins off, but malformed JSON is a 400
+    // rather than silently defaulting to an archive without requested records.
+    const raw = await c.req.text();
+    let value: unknown = {};
+    if (raw.trim().length > 0) {
+      try {
+        value = JSON.parse(raw);
+      } catch {
+        throw invalidRequest('The portable export request body must be valid JSON.');
+      }
+    }
+    const options = parseOrThrow(portableArchiveOptionsSchema.safeParse(value));
     const result = await portable.exportArtifact(actor, c.req.param('slug'), options);
     return c.body(new Uint8Array(result.bytes), 200, {
       'Content-Type': 'application/zip',

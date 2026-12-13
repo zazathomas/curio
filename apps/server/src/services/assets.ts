@@ -11,6 +11,7 @@
 import { createHash } from 'node:crypto';
 import path from 'node:path';
 import sharp from 'sharp';
+import { MAX_PORTABLE_ASSETS } from '@curio/shared';
 import type { Actor } from '../context.js';
 import type { AppConfig } from '../config.js';
 import type { ArtifactAsset, AssetScanState } from '../db/types.js';
@@ -387,13 +388,11 @@ export class AssetService {
   /* ------------------------ portable archives (Phase 4) ------------------------ */
 
   /**
-   * Every asset of an artifact for a portable export, with verified bytes. A non-clean row
-   * is refused rather than skipped: a copy with silently missing images is worse than a
-   * clear error. The caller has already authorized the artifact for download/export.
+   * Rows of an artifact's assets that may leave in a portable archive. A non-clean row is
+   * refused rather than skipped: a copy with silently missing images is worse than a clear
+   * error. Metadata only; no blob is read here.
    */
-  async readExportableAssets(
-    artifactId: string,
-  ): Promise<{ asset: ArtifactAsset; bytes: Uint8Array }[]> {
+  async listExportableAssets(artifactId: string): Promise<ArtifactAsset[]> {
     const assets = await this.deps.repo.listAssets(artifactId);
     const blocking = assets.filter((asset) => asset.scanState !== 'clean');
     if (blocking.length > 0) {
@@ -404,7 +403,40 @@ export class AssetService {
         { blocking: blocking.length, total: assets.length },
       );
     }
+    if (assets.length > MAX_PORTABLE_ASSETS) {
+      throw new ServiceError(
+        413,
+        'payload_too_large',
+        `Artifact has ${assets.length} assets, exceeding the portable asset limit of ${MAX_PORTABLE_ASSETS}.`,
+        { limit: MAX_PORTABLE_ASSETS, observed: assets.length },
+      );
+    }
+    return assets;
+  }
+
+  /**
+   * Read exportable asset bytes under a caller-supplied cumulative budget. The row metadata
+   * is checked before any blob is read, and the actual byte count is checked again while
+   * reading so a stale row cannot exceed the budget unnoticed.
+   */
+  async readExportableAssets(
+    artifactId: string,
+    maxBytes = Number.MAX_SAFE_INTEGER,
+  ): Promise<{ asset: ArtifactAsset; bytes: Uint8Array }[]> {
+    const assets = await this.listExportableAssets(artifactId);
+    const policy = await this.deps.policy.get();
+    const limit = Math.min(maxBytes, policy.MAX_DOWNLOAD_BYTES);
+    const declared = assets.reduce((total, asset) => total + asset.bytes, 0);
+    if (declared > limit) {
+      throw new ServiceError(
+        413,
+        'payload_too_large',
+        `Portable export assets declare ${declared} bytes, exceeding the live export limit of ${limit} bytes (MAX_DOWNLOAD_BYTES).`,
+        { limit, observed: declared },
+      );
+    }
     const rows: { asset: ArtifactAsset; bytes: Uint8Array }[] = [];
+    let actual = 0;
     for (const asset of assets) {
       let bytes: Uint8Array;
       try {
@@ -415,6 +447,15 @@ export class AssetService {
           'asset_store_failed',
           `Asset ${asset.id} could not be read from the asset store; the portable archive was not created.`,
           { asset_id: asset.id },
+        );
+      }
+      actual += bytes.byteLength;
+      if (actual > limit) {
+        throw new ServiceError(
+          413,
+          'payload_too_large',
+          `Portable export assets read ${actual} bytes, exceeding the live export limit of ${limit} bytes (MAX_DOWNLOAD_BYTES).`,
+          { limit, observed: actual },
         );
       }
       if (sha256Hex(bytes) !== asset.sha256) {
@@ -515,10 +556,16 @@ export class AssetService {
     return true;
   }
 
-  /** Roll back a blob this import created, but never one another artifact still references. */
-  async discardImportedBlob(sha256: string): Promise<void> {
+  /**
+   * A failed import leaves its staged blob for safe collection instead of deleting it here.
+   * Deleting after a count-then-check races another replica or writer staging the same
+   * content-addressed blob and could break a successful import. Unreferenced blobs are an
+   * orphan, exactly like an upload whose row insert failed; a safe sweep can remove them
+   * later without risking live rows.
+   */
+  async deferImportedBlob(sha256: string): Promise<void> {
     if ((await this.deps.repo.countAssetsBySha(sha256)) === 0) {
-      await this.store.delete(sha256);
+      this.deps.logger.warn('asset_orphan_deferred', { sha256 });
     }
   }
 }

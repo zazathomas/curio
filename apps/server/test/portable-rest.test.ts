@@ -18,7 +18,7 @@ import {
 } from '@curio/shared';
 import { Repo } from '../src/db/repo.js';
 import { hashToken } from '../src/services/crypto.js';
-import { readPortableArchive } from '../src/services/portableArchive.js';
+import { createPortableArchive, readPortableArchive } from '../src/services/portableArchive.js';
 import { createHarness, jsonRequest, type Harness } from './helpers.js';
 import {
   createArtifact,
@@ -245,6 +245,81 @@ describe('portable export (REST)', () => {
     expect(blocked.body).toMatchObject({ error: 'asset_not_clean', blocking: 1 });
   });
 
+  it('rejects malformed export JSON instead of defaulting the opt-ins', async () => {
+    const source = await harness();
+    const owner = await signIn(source, 'portable-json@example.com');
+    const artifact = await createArtifact(source, owner, { content: '# json\n' });
+    const malformed = await rawRequest(source, `/api/v1/artifacts/${artifact.slug}/portable`, {
+      method: 'POST',
+      headers: authHeaders(source, owner, { 'content-type': 'application/json' }),
+      body: '{"include_history":',
+    });
+    expect(malformed.status).toBe(400);
+    expect(malformed.body).toMatchObject({ error: 'invalid_request' });
+    expect(await source.repo.listAudit({ action: 'artifact.portable_exported' })).toHaveLength(0);
+  });
+
+  it('refuses signed asset/render URLs even when deployment scanning is off', async () => {
+    const source = await harness({ env: { SECRET_SCAN_MODE: 'off' } });
+    const owner = await signIn(source, 'portable-signed-url@example.com');
+    const signedUrl = `/api/v1/render/assets/${crypto.randomUUID()}/${Date.now() + 60_000}.${'a'.repeat(43)}`;
+    const artifact = await createArtifact(source, owner, {
+      type: 'text/html',
+      content: `<h1>Preview</h1><img src="${signedUrl}">`,
+    });
+    const exported = await exportPortable(source, owner, artifact.slug);
+    expect(exported.status).toBe(422);
+    expect(exported.body).toMatchObject({ error: 'secret_detected', signed_urls: 1 });
+    expect(JSON.stringify(exported.body)).not.toContain('a'.repeat(43));
+  });
+
+  it('preflights history and asset metadata before loading payloads or blobs', async () => {
+    const source = await harness({ env: { MAX_DOWNLOAD_BYTES: '1024' } });
+    const owner = await signIn(source, 'portable-preflight@example.com');
+    const artifact = await createArtifact(source, owner, { content: '# small\n' });
+    await source.repo.insertVersion({
+      id: crypto.randomUUID(),
+      artifactId: artifact.id,
+      version: 2,
+      title: 'Large history',
+      type: 'text/markdown',
+      language: null,
+      content: '# v2\n',
+      files: null,
+      compiledJs: null,
+      contentSha256: 'b'.repeat(64),
+      byteSize: 4096,
+      capabilities: [],
+      changeNote: null,
+      createdBy: owner.userId,
+      createdVia: 'web',
+      sessionId: null,
+      createdAt: Date.now(),
+    });
+    const historySpy = vi.spyOn(source.repo, 'findVersionsByRefs');
+    const historyExport = await exportPortable(source, owner, artifact.slug, { include_history: true });
+    expect(historyExport.status).toBe(413);
+    expect((historyExport.body as { limit: number }).limit).toBe(1024);
+    // The oversized history payload was never loaded; only its metadata was counted.
+    expect(historySpy).not.toHaveBeenCalled();
+
+    const assetArtifact = await createArtifact(source, owner, { content: '# asset\n' });
+    await source.repo.insertAsset({
+      id: crypto.randomUUID(),
+      artifactId: assetArtifact.id,
+      sha256: 'f'.repeat(64),
+      mime: 'image/png',
+      bytes: 8192,
+      filename: 'big.png',
+      scanState: 'clean',
+      createdBy: owner.userId,
+      createdAt: Date.now(),
+    });
+    const assetExport = await exportPortable(source, owner, assetArtifact.slug);
+    expect(assetExport.status).toBe(413);
+    expect(assetExport.body).toMatchObject({ error: 'payload_too_large', limit: 1024 });
+  });
+
   it('includes history and comments only under both explicit opt-ins', async () => {
     const source = await harness();
     const owner = await signIn(source, 'portable-records@example.com');
@@ -419,6 +494,13 @@ describe('portable import (REST)', () => {
       archive_history: true,
       archive_comments: true,
     });
+
+    // A second import into the same store would have to replace an id the source still
+    // references; it refuses atomically instead of producing a broken copy.
+    const second = await importPortable(destination, receiver, exported.bytes);
+    expect(second.status).toBe(422);
+    expect(second.body).toMatchObject({ error: 'asset_id_conflict' });
+    expect(await destination.repo.listArtifactsForOwner(receiver.userId)).toHaveLength(1);
   });
 
   it('rejects malformed bodies, wrong media types, and malformed archives without creating anything', async () => {
@@ -489,6 +571,95 @@ describe('portable import (REST)', () => {
     expect(await destination.repo.listArtifactsForOwner(receiver.userId)).toHaveLength(0);
   });
 
+  it('keeps a successful import readable when a concurrent import fails', async () => {
+    const source = await isolatedHarness();
+    const owner = await signIn(source, 'portable-concurrent-source@example.com');
+    const artifact = await htmlArtifactWithAsset(source, owner);
+    const exported = await exportPortable(source, owner, artifact.slug);
+    expect(exported.status, exported.text).toBe(200);
+
+    const destination = await isolatedHarness();
+    const receiver = await signIn(destination, 'portable-concurrent-dest@example.com');
+    const assets = destination.curio.deps.assets;
+
+    // Deterministic interleaving: A stages (and therefore owns) the blob, then B stages
+    // against the same content-addressed bytes before either commits. A's transaction fails
+    // first; B may only commit after A's rollback finished. If A deleted a blob it created,
+    // B's committed row would point at nothing.
+    let firstStage!: () => void;
+    const firstStaged = new Promise<void>((resolve) => {
+      firstStage = resolve;
+    });
+    let bothStaged!: () => void;
+    const stagedTwice = new Promise<void>((resolve) => {
+      bothStaged = resolve;
+    });
+    let stageCount = 0;
+    const originalStore = assets.storeImportedBlob.bind(assets);
+    const storeSpy = vi.spyOn(assets, 'storeImportedBlob').mockImplementation(async (...args) => {
+      const created = await originalStore(...args);
+      stageCount += 1;
+      if (stageCount === 1) firstStage();
+      if (stageCount === 2) bothStaged();
+      return created;
+    });
+
+    let transactionCalls = 0;
+    let releaseSecondTransaction!: () => void;
+    const secondGate = new Promise<void>((resolve) => {
+      releaseSecondTransaction = resolve;
+    });
+    const originalTransaction = Repo.prototype.transaction;
+    const transactionSpy = vi.spyOn(Repo.prototype, 'transaction').mockImplementation(function (
+      this: Repo,
+      fn,
+      options,
+    ) {
+      transactionCalls += 1;
+      if (transactionCalls === 1) {
+        return stagedTwice.then(() => {
+          throw new Error('synthetic first transaction failure');
+        });
+      }
+      return secondGate.then(() => originalTransaction.call(this, fn, options));
+    });
+
+    const originalDefer = assets.deferImportedBlob.bind(assets);
+    const deferSpy = vi.spyOn(assets, 'deferImportedBlob').mockImplementation(async (sha) => {
+      await originalDefer(sha);
+      releaseSecondTransaction();
+    });
+
+    let first: Awaited<ReturnType<typeof importPortable>>;
+    let second: Awaited<ReturnType<typeof importPortable>>;
+    try {
+      const firstImport = importPortable(destination, receiver, exported.bytes);
+      await firstStaged;
+      const secondImport = importPortable(destination, receiver, exported.bytes);
+      [first, second] = await Promise.all([firstImport, secondImport]);
+    } finally {
+      storeSpy.mockRestore();
+      transactionSpy.mockRestore();
+      // `deferSpy` is restored by afterEach; restoring here would reset its call count.
+    }
+
+    expect(first.status).toBe(500);
+    expect(second.status, second.text).toBe(201);
+    expect(stageCount).toBe(2);
+    expect(deferSpy).toHaveBeenCalledTimes(1);
+    const artifacts = await destination.repo.listArtifactsForOwner(receiver.userId);
+    expect(artifacts).toHaveLength(1);
+    const rows = await destination.repo.listAssets(artifacts[0]!.id);
+    expect(rows).toHaveLength(1);
+    const read = await rawRequest(
+      destination,
+      `/api/v1/artifacts/${artifacts[0]!.slug}/assets/${rows[0]!.id}`,
+      { headers: { cookie: `curio_session=${receiver.cookie}` } },
+    );
+    expect(read.status, read.text).toBe(200);
+    expect(read.bytes.byteLength).toBeGreaterThan(0);
+  });
+
   it('fails the whole import on a failed asset scan or destination policy change', async () => {
     const source = await isolatedHarness();
     const owner = await signIn(source, 'portable-scan-source@example.com');
@@ -512,32 +683,40 @@ describe('portable import (REST)', () => {
     expect(await smallDestination.repo.listArtifactsForOwner(smallReceiver.userId)).toHaveLength(0);
   });
 
-  it('refuses secrets under destination policy without creating an artifact', async () => {
+  it('scans every export and destination policy for secrets without echoing matches', async () => {
+    const secretContent = '# Config\n\nopenai_key = "sk-proj-abcdefghijklmnopqrstuvwxyz0123456789"\n';
     const source = await harness({ env: { SECRET_SCAN_MODE: 'off' } });
     const owner = await signIn(source, 'portable-secret-source@example.com');
-    const artifact = await createArtifact(source, owner, {
-      content: '# Config\n\nopenai_key = "sk-proj-abcdefghijklmnopqrstuvwxyz0123456789"\n',
-    });
-    const exported = await exportPortable(source, owner, artifact.slug);
-    expect(exported.status, exported.text).toBe(200);
+    const artifact = await createArtifact(source, owner, { content: secretContent });
 
+    // Deployment scanning is off, but an archive is a new copy: export still refuses, and the
+    // matched value is never echoed.
+    const refused = await exportPortable(source, owner, artifact.slug);
+    expect(refused.status).toBe(422);
+    expect(refused.body).toMatchObject({ error: 'secret_detected', credential_findings: 1 });
+    expect(JSON.stringify(refused.body)).not.toContain('abcdefghijklmnopqrstuvwxyz0123456789');
+
+    // The same rule applies to a warned source.
+    const warnSource = await harness({ env: { SECRET_SCAN_MODE: 'warn' } });
+    const warnOwner = await signIn(warnSource, 'portable-secret-warn@example.com');
+    const warnArtifact = await createArtifact(warnSource, warnOwner, { content: secretContent });
+    const warnRefused = await exportPortable(warnSource, warnOwner, warnArtifact.slug);
+    expect(warnRefused.status).toBe(422);
+    expect(JSON.stringify(warnRefused.body)).not.toContain('abcdefghijklmnopqrstuvwxyz0123456789');
+
+    // A hand-built archive can still reach a strict destination; normal publish policy blocks it
+    // before any artifact row exists.
+    const archive = createPortableArchive({
+      title: 'Config',
+      type: 'text/markdown',
+      source: { kind: 'single', content: secretContent },
+    });
     const destination = await harness({ env: { SECRET_SCAN_MODE: 'block' } });
     const receiver = await signIn(destination, 'portable-secret-dest@example.com');
-    const imported = await importPortable(destination, receiver, exported.bytes);
+    const imported = await importPortable(destination, receiver, archive.bytes);
     expect(imported.status).toBe(422);
     expect(imported.body).toMatchObject({ error: 'secret_detected' });
     expect(await destination.repo.listArtifactsForOwner(receiver.userId)).toHaveLength(0);
-
-    // `warn` publishes the source, but an archive is a new copy: export still refuses.
-    const warnSource = await harness({ env: { SECRET_SCAN_MODE: 'warn' } });
-    const warnOwner = await signIn(warnSource, 'portable-secret-warn@example.com');
-    const warnArtifact = await createArtifact(warnSource, warnOwner, {
-      content: '# Config\n\nopenai_key = "sk-proj-abcdefghijklmnopqrstuvwxyz0123456789"\n',
-    });
-    const refused = await exportPortable(warnSource, warnOwner, warnArtifact.slug);
-    expect(refused.status).toBe(422);
-    expect(refused.body).toMatchObject({ error: 'secret_detected' });
-    expect(JSON.stringify(refused.body)).not.toContain('abcdefghijklmnopqrstuvwxyz0123456789');
   });
 
   it('rolls back rows and only its own blobs when the transaction or blob store fails', async () => {

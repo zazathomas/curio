@@ -16,7 +16,7 @@ import { uuid } from './crypto.js';
 import { ServiceError, unprocessable } from './errors.js';
 import type { PolicyValues } from './policy.js';
 import type { AssetMime, AssetService } from './assets.js';
-import type { PortableBinaryAsset, PortableDecodedAsset } from './portableArchive.js';
+import type { PortableBinaryAsset, PortableDecodedAsset, PortableDecodedSource } from './portableArchive.js';
 
 /** Separates the preserved asset id from the original filename inside an archive entry. */
 const ASSET_NAME_SEPARATOR = '__';
@@ -56,6 +56,37 @@ export function parsePortableAssetName(name: string): { assetId: string | null; 
   return { assetId: null, filename: name };
 }
 
+/** Artifact-relative asset references exactly as the editor and render pipeline write them. */
+const ARTIFACT_ASSET_REF_RE =
+  /\/api\/v1\/artifacts\/[^/"'\s)\\]+\/assets\/([A-Za-z0-9_-]+)(?:\/[^"'\s)\\]*)?/g;
+/** Signed/relative render-asset references; used only to decide whether an id is load-bearing. */
+const RENDER_ASSET_REF_RE = /(?:\/api\/v1\/render)?\/assets\/([A-Za-z0-9_-]+)(?=[/"'\s)]|$)/g;
+/** A bare relative `assets/<id>` reference written by hand in an HTML/CSS source file. */
+const RELATIVE_ASSET_REF_RE = /["'(]assets\/([A-Za-z0-9_-]+)(?=[/"'\s)]|$)/g;
+
+/**
+ * Asset ids the archive source actually references. A conflicting destination id that is
+ * referenced cannot be silently replaced with a new id, because the imported copy would
+ * then render a broken image.
+ */
+export function referencedPortableAssetIds(source: PortableDecodedSource): Set<string> {
+  const ids = new Set<string>();
+  const scan = (text: string): void => {
+    for (const pattern of [ARTIFACT_ASSET_REF_RE, RENDER_ASSET_REF_RE, RELATIVE_ASSET_REF_RE]) {
+      for (const match of text.matchAll(pattern)) {
+        const id = match[1];
+        if (id) ids.add(id);
+      }
+    }
+  };
+  if (source.kind === 'single') {
+    scan(source.content);
+  } else {
+    for (const value of Object.values(source.files)) scan(value);
+  }
+  return ids;
+}
+
 /**
  * Read every asset of an artifact for export. A non-clean or unreadable asset fails the whole
  * export: silently omitting it would produce a copy whose images are missing.
@@ -63,12 +94,14 @@ export function parsePortableAssetName(name: string): { assetId: string | null; 
 export async function loadPortableAssets(
   assets: AssetService,
   artifactId: string,
-): Promise<PortableBinaryAsset[]> {
-  const rows = await assets.readExportableAssets(artifactId);
+  maxBytes = Number.MAX_SAFE_INTEGER,
+): Promise<(PortableBinaryAsset & { sha256: string })[]> {
+  const rows = await assets.readExportableAssets(artifactId, maxBytes);
   return rows.map(({ asset, bytes }) => ({
     name: portableAssetName(asset),
     mime: asset.mime,
     bytes,
+    sha256: asset.sha256,
   }));
 }
 
@@ -86,6 +119,8 @@ export interface PreparePortableAssetsInput {
   repo: Repo;
   userId: string;
   decoded: readonly PortableDecodedAsset[];
+  /** Ids the archive source references; a colliding referenced id refuses the import. */
+  referencedAssetIds: ReadonlySet<string>;
   policy: PolicyValues;
 }
 
@@ -102,7 +137,7 @@ export async function preparePortableImportAssets(
     ? await input.repo.userAssetBytes(input.userId)
     : 0;
   let total = 0;
-  const ids = new Set<string>();
+  const seenSourceIds = new Set<string>();
   const prepared: PreparedPortableAsset[] = [];
 
   for (const asset of input.decoded) {
@@ -130,20 +165,28 @@ export async function preparePortableImportAssets(
       );
     }
 
-    if (parsed.assetId && ids.has(parsed.assetId)) {
+    if (parsed.assetId && seenSourceIds.has(parsed.assetId)) {
       throw unprocessable(
         'archive_ambiguous',
         `Portable archive repeats asset id "${parsed.assetId}"; import refuses to guess which row it belongs to.`,
         { asset_id: parsed.assetId },
       );
     }
-    // Reuse the source id only on a clean destination. A collision gets a new row id; the
-    // artifact and blob stay independent of the source while the bytes are still local.
-    const id =
-      parsed.assetId && !(await input.repo.findAssetById(parsed.assetId))
-        ? parsed.assetId
-        : uuid();
-    ids.add(id);
+    if (parsed.assetId) seenSourceIds.add(parsed.assetId);
+    let id = parsed.assetId ?? uuid();
+    if (parsed.assetId && (await input.repo.findAssetById(parsed.assetId))) {
+      // An existing id is only harmless when nothing points at it. If the source references
+      // this id, replacing it would silently break offline image resolution, so refuse the
+      // whole import before any blob or row exists.
+      if (input.referencedAssetIds.has(parsed.assetId)) {
+        throw unprocessable(
+          'asset_id_conflict',
+          `Asset id "${parsed.assetId}" already exists on this deployment and the archive source references it; import into a clean destination instead.`,
+          { asset_id: parsed.assetId },
+        );
+      }
+      id = uuid();
+    }
     prepared.push({
       id,
       filename: clean.filename,
