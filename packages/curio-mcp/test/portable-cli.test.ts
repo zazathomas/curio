@@ -31,6 +31,9 @@ const ARCHIVE = Buffer.concat([
   Buffer.from('curio-portable-archive'),
 ]);
 
+// Larger than the CLI's bounded receipt read, so a hostile body is truncated before parsing.
+const RECEIPT_PROBE_BYTES = 20 * 1024;
+
 function sha256(bytes: Buffer): string {
   return createHash('sha256').update(bytes).digest('hex');
 }
@@ -301,9 +304,51 @@ describe('curio export', () => {
 
     const error = await captureFailure(runExport('design-doc', { out }));
     expect(error).toBeInstanceOf(Error);
-    expect(error.message).toContain('Export of "design-doc" failed (HTTP 403): forbidden: You cannot export');
+    expect(error.message).toContain('Export of "design-doc" failed (HTTP 403): forbidden.');
+    // Server error bodies are summarized by code; arbitrary text is never echoed.
+    expect(error.message).not.toContain('You cannot export this artifact.');
     expect(error.message).not.toContain(ACCESS_TOKEN);
     expect(await readdir(outDir)).toEqual([]);
+  });
+
+  it('rejects a partial (206) response instead of keeping it', async () => {
+    await writeCredentials(credentials());
+    state.exportHandler = (_request, response) => {
+      response.writeHead(206, { 'content-type': 'application/zip' });
+      response.end(ARCHIVE.subarray(0, 8));
+    };
+    const out = path.join(outDir, 'partial.zip');
+
+    await expect(runExport('design-doc', { out })).rejects.toThrow(/partial archive \(HTTP 206\)/);
+    expect(await readdir(outDir)).toEqual([]);
+  });
+
+  it('keeps the winning archive when two exports race for the same destination', async () => {
+    await writeCredentials(credentials());
+    const waiting: (() => void)[] = [];
+    state.exportHandler = (_request, response) => {
+      waiting.push(() => {
+        response.writeHead(200, { 'content-type': 'application/zip' });
+        response.end(ARCHIVE);
+      });
+      if (waiting.length === 2) {
+        for (const respond of waiting.splice(0)) respond();
+      }
+    };
+    const out = path.join(outDir, 'raced.zip');
+
+    const results = await Promise.allSettled([
+      runExport('design-doc', { out }),
+      runExport('design-doc', { out }),
+    ]);
+    expect(results.filter((result) => result.status === 'fulfilled')).toHaveLength(1);
+    const rejected = results.find((result) => result.status === 'rejected');
+    expect(String(rejected?.status === 'rejected' ? rejected.reason : '')).toMatch(
+      /Refusing to overwrite existing file/,
+    );
+    // The loser neither clobbers nor unlinks the winner's complete archive.
+    expect(await readFile(out)).toEqual(ARCHIVE);
+    expect(await readdir(outDir)).toEqual(['raced.zip']);
   });
 
   it('refuses a non-zip response instead of writing it to disk', async () => {
@@ -428,8 +473,47 @@ describe('curio import', () => {
     const file = path.join(outDir, 'incoming.zip');
     await writeFile(file, ARCHIVE);
 
-    await expect(runImport(file)).rejects.toThrow(/internal_error: The archive could not be stored/);
+    const error = await captureFailure(runImport(file));
+    expect(error.message).toMatch(/Import failed \(HTTP 500\): internal_error\./);
+    // An arbitrary server message is never echoed back to the terminal.
+    expect(error.message).not.toContain('The archive could not be stored.');
     expect(state.requests).toHaveLength(1);
+  });
+
+  it('requires a 201 receipt and does not treat another success status as an import', async () => {
+    await writeCredentials(credentials());
+    state.importHandler = (_request, response) => {
+      response.writeHead(200, { 'content-type': 'application/json' });
+      response.end(
+        JSON.stringify({
+          slug: 'imported-artifact',
+          url: `${baseUrl}/a/imported-artifact`,
+          version: 1,
+          content_sha256: sha256(ARCHIVE),
+        }),
+      );
+    };
+    const file = path.join(outDir, 'incoming.zip');
+    await writeFile(file, ARCHIVE);
+
+    await expect(runImport(file)).rejects.toThrow(/Import failed \(HTTP 200\)\./);
+    expect(state.requests).toHaveLength(1);
+  });
+
+  it('caps receipt reads so a hostile success body cannot be buffered or echoed whole', async () => {
+    await writeCredentials(credentials());
+    const hostile = `{"slug":"x","padding":"${'A'.repeat(RECEIPT_PROBE_BYTES)}`;
+    state.importHandler = (_request, response) => {
+      response.writeHead(201, { 'content-type': 'application/json' });
+      response.end(hostile);
+    };
+    const file = path.join(outDir, 'incoming.zip');
+    await writeFile(file, ARCHIVE);
+
+    const error = await captureFailure(runImport(file));
+    expect(error.message).toMatch(/not valid JSON/);
+    expect(error.message.length).toBeLessThan(200);
+    expect(error.message).not.toContain('AAAAAAAA');
   });
 
   it('does not retry after a transport failure that may have applied the write', async () => {

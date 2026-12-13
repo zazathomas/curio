@@ -11,7 +11,7 @@
  */
 
 import { createHash, randomUUID } from 'node:crypto';
-import { link, lstat, open, readFile, rm, stat, type FileHandle } from 'node:fs/promises';
+import { link, lstat, open, rm, stat, type FileHandle } from 'node:fs/promises';
 import path from 'node:path';
 import { z } from 'zod';
 import { apiResponse } from './oauth-client.js';
@@ -21,14 +21,16 @@ export const MAX_PORTABLE_BYTES = 25 * 1024 * 1024;
 
 const ZIP_CONTENT_TYPE = 'application/zip';
 const ERROR_BODY_LIMIT = 4 * 1024;
-const ERROR_MESSAGE_LIMIT = 200;
+const RECEIPT_BODY_LIMIT = 16 * 1024;
+// Server error bodies are never echoed: only a short machine-readable code is surfaced.
+const ERROR_CODE_PATTERN = /^[a-z0-9_.-]{1,64}$/i;
 
 export interface PortableExportOptions {
   /** Destination file; must not exist yet. */
   out: string;
   /** Include version history as archive records (requires `curio:read` history access). */
   history?: boolean;
-  /** Include comments as archive records (requires `curio:comment` access). */
+  /** Include comments as archive records (covered by `curio:read`). */
   comments?: boolean;
   json?: boolean;
 }
@@ -80,21 +82,18 @@ async function readTextCapped(response: Response, limit = ERROR_BODY_LIMIT): Pro
   return Buffer.concat(chunks).toString('utf8');
 }
 
-/** Turn an unsuccessful response into an actionable error without echoing its body verbatim. */
+/** Turn an unsuccessful response into an actionable error without echoing its body. */
 async function failureMessage(response: Response, prefix: string): Promise<string> {
   const text = await readTextCapped(response);
-  let detail = '';
+  let code = '';
   try {
-    const parsed = JSON.parse(text) as { error?: unknown; message?: unknown };
-    const parts = [parsed.error, parsed.message].filter((value): value is string => typeof value === 'string');
-    detail = parts.join(': ');
+    const parsed = JSON.parse(text) as { error?: unknown };
+    if (typeof parsed.error === 'string' && ERROR_CODE_PATTERN.test(parsed.error)) code = parsed.error;
   } catch {
-    detail = '';
+    /* a non-JSON error body is summarized by its status code only */
   }
   const status = `HTTP ${response.status}`;
-  return detail
-    ? `${prefix} (${status}): ${detail.slice(0, ERROR_MESSAGE_LIMIT)}`
-    : `${prefix} (${status}).`;
+  return code ? `${prefix} (${status}): ${code}.` : `${prefix} (${status}).`;
 }
 
 async function assertFreshTarget(out: string): Promise<void> {
@@ -117,10 +116,21 @@ interface DownloadedArchive {
   sha256: string;
 }
 
+/** Write every byte of `chunk`; `FileHandle.write` may complete a short write. */
+async function writeAll(handle: FileHandle, chunk: Uint8Array): Promise<void> {
+  let offset = 0;
+  while (offset < chunk.length) {
+    const { bytesWritten } = await handle.write(chunk, offset, chunk.length - offset);
+    if (bytesWritten <= 0) throw new Error('Export failed: could not write the archive to disk.');
+    offset += bytesWritten;
+  }
+}
+
 /** Stream one archive response into `target`, enforcing the byte cap before anything is kept. */
 async function downloadArchive(response: Response, target: string): Promise<DownloadedArchive> {
   const declared = Number(response.headers.get('content-length') ?? Number.NaN);
   if (Number.isFinite(declared) && declared > MAX_PORTABLE_BYTES) {
+    await response.body?.cancel().catch(() => undefined);
     throw new Error(
       `Portable archive is ${declared} bytes, above the ${MAX_PORTABLE_BYTES}-byte limit.`,
     );
@@ -137,13 +147,14 @@ async function downloadArchive(response: Response, target: string): Promise<Down
       if (!value || value.length === 0) continue;
       bytes += value.length;
       if (bytes > MAX_PORTABLE_BYTES) {
+        await reader.cancel().catch(() => undefined);
         throw new Error(
           `Portable archive exceeds the ${MAX_PORTABLE_BYTES}-byte limit ` +
             `(received at least ${bytes} bytes).`,
         );
       }
       digest.update(value);
-      await handle.write(value);
+      await writeAll(handle, value);
     }
     if (bytes === 0) throw new Error('Export failed: the server returned an empty archive.');
     await handle.sync();
@@ -156,30 +167,21 @@ async function downloadArchive(response: Response, target: string): Promise<Down
   return { bytes, sha256: digest.digest('hex') };
 }
 
-/** Move a complete download into place without ever clobbering an existing file. */
+/**
+ * Move a complete download into place without ever clobbering an existing file.
+ *
+ * `link` is atomic and fails with `EEXIST` when another writer won the race; nothing is ever
+ * unlinked here, because only the loser's temporary file is ours to remove.
+ */
 async function commitArchive(tempPath: string, out: string): Promise<void> {
-  const overwriteError = (): Error =>
-    new Error(`Refusing to overwrite existing file "${out}". Choose another --out path.`);
   try {
     await link(tempPath, out);
-    return;
   } catch (error) {
-    const code = (error as NodeJS.ErrnoException).code;
-    if (code === 'EEXIST') throw overwriteError();
-    // Filesystems without hard links fall back to an exclusive create plus a copy.
-    if (!['EPERM', 'ENOTSUP', 'EOPNOTSUPP', 'ENOSYS', 'EXDEV'].includes(code ?? '')) throw error;
-  }
-  let handle: FileHandle | undefined;
-  try {
-    handle = await open(out, 'wx', 0o600);
-    await handle.writeFile(await readFile(tempPath));
-  } catch (error) {
-    await handle?.close().catch(() => undefined);
-    await rm(out, { force: true }).catch(() => undefined);
-    if ((error as NodeJS.ErrnoException).code === 'EEXIST') throw overwriteError();
+    if ((error as NodeJS.ErrnoException).code === 'EEXIST') {
+      throw new Error(`Refusing to overwrite existing file "${out}". Choose another --out path.`);
+    }
     throw error;
   }
-  await handle.close();
 }
 
 /**
@@ -203,6 +205,10 @@ export async function runExport(slug: string, options: PortableExportOptions): P
   });
   if (!response.ok) {
     throw new Error(await failureMessage(response, `Export of "${slug}" failed`));
+  }
+  if (response.status === 206) {
+    await response.body?.cancel().catch(() => undefined);
+    throw new Error(`Export of "${slug}" failed: the server returned a partial archive (HTTP 206).`);
   }
   const contentType = (response.headers.get('content-type') ?? '').split(';')[0]?.trim().toLowerCase();
   if (contentType !== ZIP_CONTENT_TYPE) {
@@ -229,6 +235,38 @@ export async function runExport(slug: string, options: PortableExportOptions): P
 }
 
 /**
+ * Read one archive through a single file descriptor, so a concurrent replacement cannot make
+ * the size check and the read disagree. The allocation is capped by the checked size.
+ */
+async function readArchive(file: string): Promise<Buffer> {
+  const handle = await open(file, 'r').catch(() => null);
+  if (!handle) throw new Error(`Portable archive not found: "${file}".`);
+  try {
+    const info = await handle.stat();
+    if (!info.isFile()) throw new Error(`Portable archive not found: "${file}".`);
+    if (info.size === 0) throw new Error(`Portable archive is empty: "${file}".`);
+    if (info.size > MAX_PORTABLE_BYTES) {
+      throw new Error(
+        `Portable archive is ${info.size} bytes, above the ${MAX_PORTABLE_BYTES}-byte limit.`,
+      );
+    }
+    const archive = Buffer.allocUnsafe(info.size);
+    let offset = 0;
+    while (offset < info.size) {
+      const { bytesRead } = await handle.read(archive, offset, info.size - offset, offset);
+      if (bytesRead === 0) break;
+      offset += bytesRead;
+    }
+    if (offset !== info.size) {
+      throw new Error(`Portable archive changed while reading: "${file}".`);
+    }
+    return archive;
+  } finally {
+    await handle.close().catch(() => undefined);
+  }
+}
+
+/**
  * Upload one archive as a fresh private artifact. The file is read and size-checked before any
  * request is sent; a failed or uncertain upload is never retried (only a `401` from the server
  * is replayed after a token refresh, because none of the write was applied).
@@ -238,20 +276,7 @@ export async function runImport(
   options: { json?: boolean } = {},
 ): Promise<string> {
   if (!file?.trim()) throw new Error('Usage: curio-mcp import <file> [--json]');
-  const info = await stat(file).catch(() => null);
-  if (!info?.isFile()) throw new Error(`Portable archive not found: "${file}".`);
-  if (info.size === 0) throw new Error(`Portable archive is empty: "${file}".`);
-  if (info.size > MAX_PORTABLE_BYTES) {
-    throw new Error(
-      `Portable archive is ${info.size} bytes, above the ${MAX_PORTABLE_BYTES}-byte limit.`,
-    );
-  }
-  const archive = await readFile(file);
-  if (archive.length > MAX_PORTABLE_BYTES) {
-    throw new Error(
-      `Portable archive is ${archive.length} bytes, above the ${MAX_PORTABLE_BYTES}-byte limit.`,
-    );
-  }
+  const archive = await readArchive(file);
 
   const response = await apiResponse('/api/v1/artifacts/import', {
     method: 'POST',
@@ -262,13 +287,13 @@ export async function runImport(
     },
     body: archive,
   });
-  if (!response.ok) {
+  if (response.status !== 201) {
     throw new Error(await failureMessage(response, 'Import failed'));
   }
 
   let body: unknown;
   try {
-    body = JSON.parse(await response.text());
+    body = JSON.parse(await readTextCapped(response, RECEIPT_BODY_LIMIT));
   } catch {
     throw new Error('Import failed: the server response was not valid JSON.');
   }
