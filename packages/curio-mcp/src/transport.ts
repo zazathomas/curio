@@ -39,7 +39,7 @@ export interface SseEvent {
 /** Default cap on concurrent server→client requests awaiting a host reply. */
 export const MAX_OUTSTANDING_SERVER_REQUESTS = 16;
 const DEFAULT_STANDALONE_RETRY_MS = 250;
-const DEFAULT_MAX_STANDALONE_RETRIES = 3;
+const DEFAULT_STANDALONE_RETRY_MAX_MS = 30_000;
 const MAX_EVENT_BYTES = 128 * 1024 * 1024; // Includes both representations of a legacy full artifact.
 const INTERNAL_ID_PREFIX = 'curio-mcp-internal-';
 
@@ -298,6 +298,13 @@ export interface StreamableHttpTransportOptions {
   path?: string;
   maxOutstandingServerRequests?: number;
   standaloneRetryDelayMs?: number;
+  /** Upper bound on the backoff between event-stream reconnect attempts. */
+  standaloneRetryMaxDelayMs?: number;
+  /**
+   * Optional cap on consecutive event-stream reconnect attempts. By default the stream is
+   * retried for as long as the session is open with a capped exponential backoff, so an idle
+   * stream recovers after a replica restart without waiting for the next tool call.
+   */
   maxStandaloneRetries?: number;
 }
 
@@ -766,12 +773,15 @@ export class StreamableHttpTransport {
     if (response.status === 404 && response.headers.get('x-curio-mcp-session') === 'not-found') {
       await discardBody(response);
       if (this.streamAbort === controller) this.streamAbort = null;
-      if (!this.closed && !controller.signal.aborted && this.session === session) {
+      if (this.closed || controller.signal.aborted) return;
+      if (this.session === session) {
         await this.recover().catch((error: unknown) => {
           this.options.diagnostic?.(`Curio session recovery failed: ${describeError(error)}`);
         });
-        this.scheduleStreamRetry(attempt);
       }
+      // Recovery replaces `session`, so schedule the stream with whatever id now exists;
+      // otherwise an idle reconnect would recover the session but never reopen its stream.
+      this.scheduleStreamRetry(attempt);
       return;
     }
     const contentType = response.headers.get('content-type') ?? '';
@@ -803,14 +813,18 @@ export class StreamableHttpTransport {
 
   private scheduleStreamRetry(attempt: number): void {
     if (this.closed || this.streamRetryTimer !== null) return;
-    const max = this.options.maxStandaloneRetries ?? DEFAULT_MAX_STANDALONE_RETRIES;
-    if (attempt >= max) {
+    const max = this.options.maxStandaloneRetries;
+    if (max !== undefined && attempt >= max) {
       this.options.diagnostic?.(
         `Giving up on the Curio event stream after ${max} attempts; tool calls still work, but server requests may be missed.`,
       );
       return;
     }
-    const delay = (this.options.standaloneRetryDelayMs ?? DEFAULT_STANDALONE_RETRY_MS) * (attempt + 1);
+    const base = this.options.standaloneRetryDelayMs ?? DEFAULT_STANDALONE_RETRY_MS;
+    const cap = this.options.standaloneRetryMaxDelayMs ?? DEFAULT_STANDALONE_RETRY_MAX_MS;
+    // Single timer, capped exponential backoff: a long replica replacement is retried
+    // indefinitely without ever having two reconnect attempts in flight.
+    const delay = Math.min(base * 2 ** Math.min(attempt, 16), cap);
     const timer = setTimeout(() => {
       if (this.streamRetryTimer === timer) this.streamRetryTimer = null;
       if (this.closed) return;
@@ -859,26 +873,39 @@ export class StreamableHttpTransport {
     }
     await this.transmitInternal({ jsonrpc: '2.0', method: 'notifications/initialized' }, false);
 
-    // Replay only subscriptions that were authorized before the session was lost; anything
-    // the server refuses now (revoked grant, tightened scope) is dropped silently.
+    // Replay only subscriptions that were authorized before the session was lost. A
+    // definitive server error (revoked grant, tightened scope, unsupported URI) drops the
+    // URI for good; a transport failure is *not* proof of revocation, so the URI stays in
+    // the set and one bounded retry is made (resources/subscribe is idempotent server-side).
     for (const uri of [...this.activeSubscriptions]) {
-      this.recoveryCounter += 1;
       let accepted = false;
-      try {
-        const tracked = await this.transmitInternal(
-          {
-            jsonrpc: '2.0',
-            id: `${INTERNAL_ID_PREFIX}resubscribe-${this.recoveryCounter}`,
-            method: 'resources/subscribe',
-            params: { uri },
-          },
-          false,
-        );
-        accepted = tracked?.settled === true && (tracked.response?.error === undefined || tracked.response?.error === null);
-      } catch {
-        accepted = false;
+      let answered = false;
+      for (let attempt = 0; attempt < 2 && !answered; attempt += 1) {
+        this.recoveryCounter += 1;
+        try {
+          const tracked = await this.transmitInternal(
+            {
+              jsonrpc: '2.0',
+              id: `${INTERNAL_ID_PREFIX}resubscribe-${this.recoveryCounter}`,
+              method: 'resources/subscribe',
+              params: { uri },
+            },
+            false,
+          );
+          if (tracked?.settled === true) {
+            answered = true;
+            accepted = tracked.response?.error === undefined || tracked.response?.error === null;
+          }
+        } catch (error) {
+          // The replacement session itself disappeared: keep the subscription so a later
+          // recovery can replay it instead of silently losing an authorized stream.
+          if (error instanceof TransportClosedError) throw error;
+          this.options.diagnostic?.(
+            `Could not confirm the replay of ${uri}; retrying once before keeping it for the next recovery.`,
+          );
+        }
       }
-      if (!accepted) this.activeSubscriptions.delete(uri);
+      if (answered && !accepted) this.activeSubscriptions.delete(uri);
     }
   }
 }

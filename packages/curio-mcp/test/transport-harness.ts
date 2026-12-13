@@ -32,6 +32,11 @@ export interface ParityServer {
   baseUrl: string;
   token: string;
   curio: CurioApp;
+  /**
+   * Replace the server process on the same port and persistent database, as a rolling
+   * restart or pod replacement does: every in-memory MCP session is gone, DB state stays.
+   */
+  replace: () => Promise<void>;
   /** End a live MCP session server-side (simulates an idle sweep or a replica restart). */
   dropSession: (sessionId: string) => Promise<void>;
   /** Inject a human-side event that publishes `notifications/resources/updated`. */
@@ -64,7 +69,7 @@ export async function startParityServer(env: Record<string, string> = {}): Promi
     ...env,
   });
   const db = await createTestDb();
-  const curio = await createApp({ config, db });
+  let curio = await createApp({ config, db });
   // Observe session assignment server-side: the parity clients must not infer it from
   // transport-private diagnostics (stdio stderr), and this is the same header a real client
   // sees on the initialize response.
@@ -75,7 +80,7 @@ export async function startParityServer(env: Record<string, string> = {}): Promi
     if (session !== null && !sessions.includes(session)) sessions.push(session);
     return response;
   };
-  const server: ServerType = await new Promise((resolve) => {
+  let server: ServerType = await new Promise((resolve) => {
     const listening = serve({ fetch: recordingFetch, port: 0, hostname: '127.0.0.1' }, () => resolve(listening));
   });
   const address = server.address();
@@ -116,7 +121,23 @@ export async function startParityServer(env: Record<string, string> = {}): Promi
   return {
     baseUrl,
     token,
-    curio,
+    get curio() {
+      return curio;
+    },
+    replace: async () => {
+      // Drain first so SSE streams end politely, then close every socket: `server.close()`
+      // otherwise waits forever on the long-lived MCP event streams. The app's drain
+      // listener disposes every MCP session and subscription before the database stays open.
+      curio.deps.readiness.setDraining(true);
+      const previous = server;
+      (previous as ServerType & { closeAllConnections?: () => void }).closeAllConnections?.();
+      await new Promise<void>((resolve) => previous.close(() => resolve()));
+      await curio.close();
+      curio = await createApp({ config, db });
+      server = await new Promise((resolve) => {
+        const listening = serve({ fetch: recordingFetch, port, hostname: '127.0.0.1' }, () => resolve(listening));
+      });
+    },
     dropSession: async (sessionId: string) => {
       const response = await fetch(`${baseUrl}/mcp`, {
         method: 'DELETE',
@@ -171,6 +192,8 @@ export interface ParityClient {
     predicate: (message: JsonRpcMessage) => boolean,
     options?: { timeoutMs?: number; description?: string },
   ) => Promise<JsonRpcMessage>;
+  /** Every server→client message observed so far, in arrival order. */
+  messages: () => JsonRpcMessage[];
   waitForHostRequest: (method: string, options?: { timeoutMs?: number }) => Promise<HostRequest>;
   hostRequests: () => HostRequest[];
   hasResponse: (id: string | number) => boolean;
@@ -308,6 +331,10 @@ abstract class BaseParityClient implements ParityClient {
     options: { timeoutMs?: number } = {},
   ): Promise<JsonRpcMessage> {
     return this.startRequest(method, params, options).response;
+  }
+
+  messages(): JsonRpcMessage[] {
+    return this.inbox.all();
   }
 
   hostRequests(): HostRequest[] {
@@ -765,6 +792,23 @@ export class StdioParityClient extends BaseParityClient {
   stderr(): string {
     return this.stderrText;
   }
+}
+
+/** Wait until the server records a session id different from `previous` (idle recovery). */
+export async function waitForSessionReplacement(
+  server: ParityServer,
+  previous: string,
+  timeoutMs = 10_000,
+): Promise<string> {
+  const replaced = await pollUntil(Date.now() + timeoutMs, () => {
+    const latest = server.latestSession();
+    return latest !== null && latest !== previous;
+  });
+  const latest = server.latestSession();
+  if (!replaced || latest === null) {
+    throw new Error(`The connector did not establish a replacement MCP session within ${timeoutMs}ms.`);
+  }
+  return latest;
 }
 
 export interface TransportParitySuiteOptions {

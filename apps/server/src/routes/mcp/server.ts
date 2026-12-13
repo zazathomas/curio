@@ -15,8 +15,17 @@ import { MCP_INSTRUCTIONS, toolDescriptorsFor } from './registry.js';
 import { registerResourceHandlers } from './resources.js';
 import { callTool } from './tools/index.js';
 import type { BuiltServer, McpDeps, McpToolResult, ToolContext } from './contracts.js';
+import type { SubscribeLimits } from '../../services/broker.js';
+import type { McpSubscriptionGauge } from './sessions.js';
 
-export function buildServer(deps: McpDeps, actor: Actor): BuiltServer {
+export interface BuildServerOptions {
+  /** Subscription admission caps shared with the broker (per artifact, user and replica). */
+  subscriberLimits?: SubscribeLimits | undefined;
+  /** Replica-wide, content-free live-subscription gauge. */
+  subscriptions?: McpSubscriptionGauge | undefined;
+}
+
+export function buildServer(deps: McpDeps, actor: Actor, options: BuildServerOptions = {}): BuiltServer {
   const server = new Server(
     { name: 'curio', version: '1.0.0' },
     { capabilities: { tools: {}, resources: { subscribe: true } }, instructions: MCP_INSTRUCTIONS },
@@ -78,6 +87,8 @@ export function buildServer(deps: McpDeps, actor: Actor): BuiltServer {
       artifacts: deps.artifacts,
       handoff: deps.handoff,
       broker: deps.broker,
+      ...(options.subscriberLimits ? { subscriberLimits: options.subscriberLimits } : {}),
+      ...(options.subscriptions ? { subscriptions: options.subscriptions } : {}),
     },
     actor,
     clientName,

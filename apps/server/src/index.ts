@@ -47,7 +47,7 @@ import { OAuthService } from './services/oauth.js';
 import { ExportService } from './services/export.js';
 import { oauthRoutes } from './routes/oauth.js';
 import { adminRoutes } from './routes/admin.js';
-import { mcpRoutes } from './routes/mcp.js';
+import { mcpRoutes, type McpRouteLimits } from './routes/mcp.js';
 import { AiCompleteService } from './services/aiComplete.js';
 import { ConnectorService } from './services/connectors.js';
 import { GroupService } from './services/groups.js';
@@ -211,6 +211,8 @@ export interface CreateAppOptions {
   peerResolver?: ((c: unknown) => PeerInfo) | undefined;
   /** Test seam: per-lane admission overrides; production uses the documented defaults. */
   workLimitOverrides?: Partial<Record<WorkLane, Partial<WorkLaneConfig>>> | undefined;
+  /** Test seam: MCP session/subscription bounds and sweep cadence; production uses defaults. */
+  mcpLimits?: McpRouteLimits | undefined;
 }
 
 export async function createApp(options: CreateAppOptions): Promise<CurioApp> {
@@ -822,6 +824,10 @@ export async function createApp(options: CreateAppOptions): Promise<CurioApp> {
     checks,
     handoff,
     logger,
+  }, {
+    readiness: deps.readiness,
+    metrics,
+    ...(options.mcpLimits ? { limits: options.mcpLimits } : {}),
   }));
   app.route('/', eventsRoutes({ repo, policy, broker, readiness: deps.readiness, keepaliveMs: config.SSE_KEEPALIVE_MS }));
   app.route('/', signedRenderRoutes({ config, repo, policy, assets }));

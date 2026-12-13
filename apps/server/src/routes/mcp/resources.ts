@@ -14,7 +14,9 @@ import {
 import type { Server } from '@modelcontextprotocol/sdk/server/index.js';
 import { listCursorSchema, TOOL_SCOPES, hasScope } from '@curio/shared';
 import type { Actor } from '../../context.js';
-import type { Broker, SubscriptionHandle } from '../../services/broker.js';
+import type { Broker, SubscribeLimits, SubscriptionHandle } from '../../services/broker.js';
+import { SubscriberLimitError } from '../../services/broker.js';
+import type { McpSubscriptionGauge } from './sessions.js';
 import { assertCan, resolveAccess } from '../../services/sharing.js';
 import {
   MCP_APP_MIME_TYPE,
@@ -36,6 +38,10 @@ export interface ResourceDeps {
   artifacts: ArtifactService;
   handoff: HandoffService;
   broker: Broker;
+  /** Per-artifact/per-principal/per-replica subscription caps, including concurrent initialization. */
+  subscriberLimits?: SubscribeLimits | undefined;
+  /** Content-free live-subscription gauge shared by every session on this replica. */
+  subscriptions?: McpSubscriptionGauge | undefined;
 }
 
 export function registerResourceHandlers(
@@ -46,6 +52,17 @@ export function registerResourceHandlers(
 ): () => void {
   /** uri → live broker subscription (CO-4 / AI-5 resource subscriptions). */
   const subscriptions = new Map<string, SubscriptionHandle>();
+  /** Coalesce concurrent `resources/subscribe` calls for one URI (never two broker entries). */
+  const pending = new Map<string, Promise<void>>();
+  let disposed = false;
+
+  const dropSubscription = (uri: string): void => {
+    const subscription = subscriptions.get(uri);
+    if (!subscription) return;
+    subscription.unsubscribe();
+    subscriptions.delete(uri);
+    deps.subscriptions?.remove();
+  };
 
   server.setRequestHandler(SubscribeRequestSchema, async (request) => {
     if (!hasScope(actor.scopes, TOOL_SCOPES.curio_get)) {
@@ -59,47 +76,74 @@ export function registerResourceHandlers(
         `This token is scoped to ${actor.artifactScope.join(', ')} and cannot subscribe to "curio://${slug}".`,
       );
     }
-    // Access is resolved once, and that single answer decides both whether the slug exists
-    // and whether this credential may read it: a missing slug and a forbidden one fail
-    // with the same error (AC-8 non-enumeration), exactly like tools/call and resources/read.
-    const policy = await deps.policy.get();
-    const access = await resolveAccess(deps.repo, { ...actor, clientName: clientName() }, slug, { policy });
-    assertCan(access, 'read', policy);
-    if (!subscriptions.has(uri)) {
-      const subscription = deps.broker.subscribe({
-        artifactId: access.artifact.id,
-        userId: actor.userId,
-        // Revoking this token ends the subscription (and the MCP session) with every other
-        // stream the credential holds open.
-        tokenId: actor.tokenId,
-        publicLink: false,
-        deliver: (event) => {
-          // A publish changes the resource, so a merge, patch or restore reaches every
-          // still-authorized subscriber exactly like comment activity does. Revocation is
-          // separate: `access_revoked` below drops the subscription for good.
-          if (event.type === 'resource_updated' || event.type === 'version_updated') {
-            void server.sendResourceUpdated({ uri }).catch(() => undefined);
-            return;
-          }
-          // `access_revoked` and `artifact_deleted` are the last events a subscriber gets:
-          // the broker drops it right after a grant is revoked, the artifact is deleted, or
-          // the token is revoked. Forget it here as well, so a later subscribe (after a
-          // re-grant, say) registers a fresh subscription instead of no-op'ing against a
-          // dead entry and silently delivering nothing.
-          if (event.type === 'access_revoked' || event.type === 'artifact_deleted') subscriptions.delete(uri);
-        },
-      });
+    if (subscriptions.has(uri)) return {};
+    const inflight = pending.get(uri);
+    if (inflight) {
+      await inflight;
+      return {};
+    }
+
+    const task = (async (): Promise<void> => {
+      // Access is resolved once, and that single answer decides both whether the slug exists
+      // and whether this credential may read it: a missing slug and a forbidden one fail
+      // with the same error (AC-8 non-enumeration), exactly like tools/call and resources/read.
+      const policy = await deps.policy.get();
+      const access = await resolveAccess(deps.repo, { ...actor, clientName: clientName() }, slug, { policy });
+      assertCan(access, 'read', policy);
+      if (disposed || subscriptions.has(uri)) return;
+
+      let subscription: SubscriptionHandle;
+      try {
+        subscription = deps.broker.subscribe(
+          {
+            artifactId: access.artifact.id,
+            userId: actor.userId,
+            // Revoking this token ends the subscription (and the MCP session) with every other
+            // stream the credential holds open.
+            tokenId: actor.tokenId,
+            publicLink: false,
+            deliver: (event) => {
+              // A publish changes the resource, so a merge, patch or restore reaches every
+              // still-authorized subscriber exactly like comment activity does. Revocation is
+              // separate: `access_revoked` below drops the subscription for good.
+              if (event.type === 'resource_updated' || event.type === 'version_updated') {
+                void server.sendResourceUpdated({ uri }).catch(() => undefined);
+                return;
+              }
+              // `access_revoked` and `artifact_deleted` are the last events a subscriber gets:
+              // the broker drops it right after a grant is revoked, the artifact is deleted, or
+              // the token is revoked. Forget it here as well, so a later subscribe (after a
+              // re-grant, say) registers a fresh subscription instead of no-op'ing against a
+              // dead entry and silently delivering nothing.
+              if (event.type === 'access_revoked' || event.type === 'artifact_deleted') {
+                dropSubscription(uri);
+              }
+            },
+          },
+          deps.subscriberLimits,
+        );
+      } catch (error) {
+        if (!(error instanceof SubscriberLimitError)) throw error;
+        deps.subscriptions?.reject();
+        throw new Error(
+          `Cannot subscribe to "${uri}": ${error.message} Unsubscribe from an unused resource or retry after an idle stream is released.`,
+        );
+      }
       subscriptions.set(uri, subscription);
+      deps.subscriptions?.add();
+    })();
+
+    pending.set(uri, task);
+    try {
+      await task;
+    } finally {
+      pending.delete(uri);
     }
     return {};
   });
 
   server.setRequestHandler(UnsubscribeRequestSchema, async (request) => {
-    const subscription = subscriptions.get(request.params.uri);
-    if (subscription) {
-      subscription.unsubscribe();
-      subscriptions.delete(request.params.uri);
-    }
+    dropSubscription(request.params.uri);
     return {};
   });
 
@@ -246,7 +290,8 @@ export function registerResourceHandlers(
   });
 
   return () => {
-    for (const subscription of subscriptions.values()) subscription.unsubscribe();
-    subscriptions.clear();
+    disposed = true;
+    for (const uri of [...subscriptions.keys()]) dropSubscription(uri);
+    pending.clear();
   };
 }
