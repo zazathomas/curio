@@ -3,8 +3,8 @@ import type { ArtifactSummary } from '../lib/api';
 /**
  * Decorative, type-specific card artwork for the Refined library.
  *
- * The artwork is a *pure function of the artifact summary* — type, title, tags and
- * version — so a gallery card never fetches the artifact body (or author content) just
+ * The artwork is a *pure function of the artifact summary* — its type and title —
+ * so a gallery card never fetches the artifact body (or author content) just
  * to paint itself. It is `aria-hidden`: the card's real title and metadata carry the
  * meaning, and the artwork only shortens visual scanning across the grid.
  */

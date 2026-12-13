@@ -16,10 +16,15 @@ const SEED = [
   { title: 'Reaction map', type: 'application/vnd.curio.react', content: 'export default () => null;' },
 ] as const;
 
-async function seedLibrary(context: BrowserContext, email: string): Promise<{ folderId: string }> {
+async function seedLibrary(
+  context: BrowserContext,
+  email: string,
+): Promise<{ folderId: string; slugs: string[] }> {
   await signIn(context, email);
+  const slugs: string[] = [];
   for (const artifact of SEED) {
-    await createArtifact(context.request, { ...artifact });
+    const created = await createArtifact(context.request, { ...artifact });
+    slugs.push(created.slug);
   }
   const folder = await context.request.post('/api/v1/folders', {
     data: { name: 'Release notes' },
@@ -27,7 +32,7 @@ async function seedLibrary(context: BrowserContext, email: string): Promise<{ fo
   });
   expect(folder.status(), await folder.text()).toBe(201);
   const folderId = ((await folder.json()) as { folder: { id: string } }).folder.id;
-  return { folderId };
+  return { folderId, slugs };
 }
 
 /** Fail loudly on any horizontal overflow (390 includes the mobile folders control). */
@@ -36,23 +41,6 @@ async function expectNoHorizontalOverflow(page: Page): Promise<void> {
     () => document.documentElement.scrollWidth - document.documentElement.clientWidth,
   );
   expect(overflow).toBeLessThanOrEqual(0);
-}
-
-async function cardBoxes(page: Page) {
-  return Promise.all(
-    SEED.map(async (artifact) => {
-      const card = page.getByTestId(`artifact-card-${(await artifactCardSlug(page, artifact.title)) ?? ''}`);
-      return card.boundingBox();
-    }),
-  );
-}
-
-/** Resolve a seeded artifact's slug from its rendered link (summary data only). */
-async function artifactCardSlug(page: Page, title: string): Promise<string | null> {
-  const link = page.getByRole('link', { name: title, exact: true });
-  if ((await link.count()) === 0) return null;
-  const href = await link.first().getAttribute('href');
-  return href?.split('/').pop() ?? null;
 }
 
 test.describe('Refined library at 390, 1024 and 1440', () => {
@@ -105,16 +93,25 @@ test.describe('Refined library at 390, 1024 and 1440', () => {
       const page = await context.newPage();
       await seedLibrary(context, `refined-grid-${width}@example.com`);
       await page.goto('/');
-      await expect(page.getByTestId('library-grid')).toBeVisible();
-      await expect(page.getByTestId(/^artifact-card-/)).toHaveCount(SEED.length);
+      const grid = page.getByTestId('library-grid');
+      await expect(grid).toBeVisible();
+      const cards = grid.locator(':scope > li');
+      await expect(cards).toHaveCount(SEED.length);
 
-      const slugs = await Promise.all(SEED.map((artifact) => artifactCardSlug(page, artifact.title)));
-      const boxes = await Promise.all(
-        slugs.map(async (slug) => page.getByTestId(`artifact-card-${slug}`).boundingBox()),
+      // Measure direct grid items in DOM order; never race card lookups through links.
+      const boxes = await cards.evaluateAll((nodes) =>
+        nodes.map((node) => {
+          const rect = node.getBoundingClientRect();
+          return { x: rect.x, y: rect.y, width: rect.width };
+        }),
       );
+      expect(boxes).toHaveLength(SEED.length);
       const firstRowY = boxes[0]?.y ?? 0;
-      const firstRow = boxes.filter((box) => Math.abs((box?.y ?? 0) - firstRowY) <= 2).length;
+      const firstRow = boxes.filter((box) => Math.abs(box.y - firstRowY) <= 1).length;
       expect(firstRow, `${width}px first row`).toBe(columns);
+      // Every cell in the first row has the same width and a distinct x position.
+      expect(new Set(boxes.slice(0, columns).map((box) => Math.round(box.width))).size).toBe(1);
+      if (columns > 1) expect(boxes[0]!.x).toBeLessThan(boxes[1]!.x);
 
       // Decorative artwork is type-specific and painted from summary data.
       const artwork = page.getByTestId('artifact-artwork');
@@ -168,10 +165,8 @@ test.describe('Refined library at 390, 1024 and 1440', () => {
   }) => {
     const context = await browser.newContext({ viewport: { width: 1280, height: 900 } });
     const page = await context.newPage();
-    const { folderId } = await seedLibrary(context, 'refined-table@example.com');
-    await page.goto('/');
-    const slug = await artifactCardSlug(page, SEED[0].title);
-    expect(slug).toBeTruthy();
+    const { folderId, slugs } = await seedLibrary(context, 'refined-table@example.com');
+    const slug = slugs[0]!;
     const moved = await context.request.patch(`/api/v1/artifacts/${slug}/folder`, {
       data: { folder_id: folderId },
       headers: { origin: APP_ORIGIN },
@@ -229,12 +224,11 @@ test.describe('Refined library at 390, 1024 and 1440', () => {
 
     const context = await browser.newContext({ viewport: { width: 1280, height: 900 } });
     const page = await context.newPage();
-    await seedLibrary(context, 'refined-shell@example.com');
-    await page.goto('/');
-    const slug = await artifactCardSlug(page, SEED[0].title);
-    expect(slug).toBeTruthy();
-    await page.goto(`/a/${slug}`);
-    await expect(page.getByRole('heading', { name: SEED[0].title })).toBeVisible();
+    const { slugs } = await seedLibrary(context, 'refined-shell@example.com');
+    await page.goto(`/a/${slugs[0]}`);
+    await expect(
+      page.getByTestId('artifact-top-bar').getByRole('heading', { name: SEED[0].title }),
+    ).toBeVisible();
     await expect(page.getByTestId('artifact-top-bar')).toBeVisible();
     await expect(page.locator('header[data-app-header]')).toHaveAttribute('data-artifact-full-header', 'true');
     await expect(page.getByTestId('primary-nav-rail')).toHaveCount(0);

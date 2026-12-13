@@ -266,12 +266,6 @@
   min-width: 32px;
 }
 
-@media (max-width: 639px) {
-  .library-page .library-artwork {
-    aspect-ratio: 2.12 / 1;
-  }
-}
-
 @media (prefers-reduced-motion: reduce) {
   .library-card {
     transition: none;
