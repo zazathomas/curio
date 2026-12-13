@@ -1,6 +1,6 @@
 # Phase 3 verification: static previews, faster viewing, review and handoff
 
-**Status:** the Phase 3 surfaces are implemented and covered by focused automated tests on the pinned worktree. External host acceptance, a stdio browser host harness, the full release gates and the Postgres/Helm gates remain **open**. This page separates what a simulated harness proved from what still needs a person and a real host.
+**Status:** the Phase 3 surfaces are implemented and covered by focused automated tests in this capture, including the merged `e2e/phase3-workflow.spec.ts` release workflow at `fb97ccf4fd`. External host acceptance (Claude Desktop and VS Code Copilot) remains **pending manual sign-off**. Other release gates were not run for this capture and are not claimed here. This page separates what the offline simulators proved from what still needs a person and a real host.
 
 Phase 3 does not change the 25-tool roster. It adds two resources — `ui://curio/preview.html` for compatible MCP Apps hosts and `curio://{slug}/handoff` for agents — plus a viewer bootstrap, a proposal comparison and bounded diagnostics. The normative contracts are in [PRD](PRD.md) AI-13, AI-14, WEB-10, CO-8 and RD-10; transport behaviour is in [mcp-transport.md](mcp-transport.md#6-resources-beyond-artifact-reads).
 
@@ -10,7 +10,7 @@ Phase 3 does not change the 25-tool roster. It adds two resources — `ui://curi
 |---|---|
 | **Automated** | A focused test ran here and passed. The command and the observed count are recorded. |
 | **Recorded measurement** | A measurement captured by the repository tooling and stored in [performance-baselines.md](performance-baselines.md). It is not re-run by this documentation change. |
-| **Simulated host** | A genuine MCP Apps handshake and document in Playwright, driven by a synthetic offline host page. It proves protocol and isolation behaviour; it does not prove a commercial host's UI. |
+| **Simulated host** | A genuine MCP Apps handshake and document in Playwright, driven by an offline host page. The phase-exit workflow runs an opaque-origin host over Streamable HTTP and another over the spawned stdio connector; it proves protocol and isolation behaviour, not a commercial host's UI. |
 | **Pending manual** | No evidence yet. It must be performed against the official host and recorded before it can be called accepted. |
 
 Nothing below is a PR number, a CI run, a release sign-off or an external certification. A focused pass is not a full gate.
@@ -19,7 +19,7 @@ Nothing below is a PR number, a CI run, a release sign-off or an external certif
 
 | Item | Surface | Implementation |
 |---|---|---|
-| 3.1 | Trusted static MCP App | Negotiated `io.modelcontextprotocol/ui`; fixed `ui://curio/preview.html`; `_meta` preview pinned to the exact `curio_get` version; exact-version open link; unchanged text-only result. No artifact code executes in the host. |
+| 3.1 | Trusted static MCP App | Negotiated `io.modelcontextprotocol/ui`; fixed `ui://curio/preview.html`; `_meta` preview pinned to the exact `curio_get` version; exact-version open link; unchanged text-only result. HTTP and stdio opaque-origin hosts, plus text-only and CLI fallbacks, are exercised by the phase-exit workflow. No artifact code executes in the host. |
 | 3.2 | Viewer critical path | `GET /api/v1/artifacts/:slug/viewer-descriptor` returns metadata plus the exact-version render document for HTML/React, or the exact source for source-driven viewers; comments, history and grants load separately. |
 | 3.3 | Proposal comparison and diagnostics | Side-by-side exact base and staged frames, inferred runtime use, inherited declarations and live context; authoritative privilege delta on owner confirmation; bounded blank, dependency, startup, overflow and accessibility findings on published checks and proposal checks. |
 | 3.4 | Handoff resource | `curio://{slug}/handoff` template over Streamable HTTP and stdio, metadata-only and bounded. |
@@ -43,9 +43,31 @@ Nothing below is a PR number, a CI run, a release sign-off or an external certif
 
 ### What the simulated host proves and does not prove
 
-The harness is a real MCP Apps handshake against the server's actual document, with the app served under its own synthetic origin and every external request aborted. It proves the negotiated metadata, version pinning, inert rendering, message source check, exact-link validation, fail-closed protocol check and text fallback. It does **not** prove how Claude Desktop, VS Code Copilot or any other commercial host displays, sizes, sandboxes or navigates the app. Those hosts can differ in webview origin, CSP enforcement, link handling and lifecycle.
+The harnesses prove negotiated metadata, version pinning, inert rendering, message source checks, exact-link validation, fail-closed protocol handling and the text fallback. The phase-exit spec additionally drives two **opaque-origin** hosts — one preloaded over Streamable HTTP with `ui/open-link`, one mounted late over the spawned stdio connector without it — and asserts that every accepted app message arrives from origin `"null"`, the frame cannot reach the host document, and no off-box request is attempted. It does **not** prove how Claude Desktop, VS Code Copilot or any other commercial host displays, sizes, sandboxes or navigates the app. Those hosts can differ in webview origin, CSP enforcement, link handling and lifecycle.
 
-The app remains static-only. It does not execute artifact HTML/React/SVG, does not receive a bridge port, a token, a cookie or an artifact capability, and does not call storage, AI or connectors. Interactive artifact execution in a trusted host is not shipped; it would need its own security review before implementation.
+Two distinct checks are easy to conflate:
+
+- **Negotiated advertisement.** `curio_get` advertises `_meta.ui.resourceUri` and its result carries `_meta["curio/preview"]` only for a host that negotiated `io.modelcontextprotocol/ui` with the MCP App MIME type. A host that did not negotiate gets no adapter metadata at all.
+- **Scope-only fixed resource read.** `resources/read` of `ui://curio/preview.html` requires `curio:read` but no artifact scope, because the document contains no artifact data. An artifact-scoped credential can read the fixed app even when the artifact is outside its allowlist; that grant does not make any artifact preview available.
+
+The preview payload lives only in `_meta`. The legacy `content` and `structuredContent` of the same `curio_get` are byte-for-byte identical to a text-only host's result, so the preview cannot silently change what a model or CLI sees.
+
+### Phase-exit offline workflow (HTTP + stdio)
+
+`e2e/phase3-workflow.spec.ts` is the merged demo at `fb97ccf4fd`. One test drives the whole workflow offline:
+
+| Stage | Fixture | Expected and observed |
+|---|---|---|
+| HTTP Apps host | Preloaded iframe, `ui/open-link`; multi-file HTML dashboard v1 | Discovery advertises only `curio_get` with the app URI; the fixed document is read over the same session; dashboard preview is link-only (`available: false`); click requests exactly `/a/{slug}/v/1` |
+| stdio Apps host | Spawned `curio-mcp`; late-mounted iframe, no `openLinks`; bounded `curio_get file: "app.js"` | Same app HTML as HTTP; preview pinned to v1; click shows the exact URL and sends no `ui/open-link` request |
+| Opaque-origin isolation | Both hosts | Accepted message origins are exactly `"null"`; frame origin is `"null"`; the app cannot read the parent document; `__pwned` stays false; every host's blocked off-box list is `[]` |
+| Inert Markdown | Both hosts render a real runbook excerpt containing `<img src=x onerror=…>` | The marker and literal markup appear in the inert `<pre>`; nothing executes |
+| Text-only HTTP host | No Apps capability | No tool `_meta`, no result `_meta`; the normal result still carries the current version and canonical URL |
+| CLI fallback | Spawned `curio-mcp get --json` at v2 | Exits 0; reports slug, current version 2, pinned v2 files and the canonical URL; stdout contains no token |
+| Human approval | Browser Proposals drawer merge | Publishing changes the live version to 2; the dashboard host and its review page remain offline |
+| Handoff and revocation | Fresh stdio session reads `curio://{slug}/handoff` | Handoff names version 2 and the manifest without source/staged bytes; after revoking the contributor, the next bounded read and handoff fail without disclosing titles |
+
+The test passed in **1 test / 11.1 s**. It is a simulator of the protocol and browser isolation, not Claude Desktop or VS Code Copilot acceptance.
 
 ## 3.2 Viewer critical path and measurements
 
@@ -68,7 +90,7 @@ Comments, history, grants and refresh state are absent by design. The render doc
 | Dirty raw draft across descriptor reload or failed rehydration | Draft is preserved; no silent blanking | Preserved | same spec |
 | History → latest on a board | Latest version applies instead of the live-reload guard | Applied | same spec |
 
-The whole browser run of this spec was part of a 20-test batch: **19 passed, 1 failed** in `e2e/startup-diagnostics.spec.ts` (see [Open checks](#open-checks)). The 11 viewer-critical-path cases passed.
+The three-spec browser batch (proposal comparison, startup diagnostics and viewer critical path) passed all **20 cases** in this capture; the 11 viewer-critical-path cases passed. The startup-diagnostics proposal case now asserts the preview-first auto-open instead of clicking it closed.
 
 ### Recorded transfer and timing comparison
 
@@ -117,13 +139,13 @@ These figures are the Phase 3 measurement recorded by the `measure` work in [per
 
 | Fixture | Expected | Observed | Evidence |
 |---|---|---|---|
-| Blank HTML render | Re-measure once; if still blank, error with existing `other` category; no sampled text persisted | Desktop and mobile `error`/`other`; on-screen explanation; recorded JSON contains no `visible`, `diagnostics`, `nodes sampled` or `accessibility` text | `e2e/startup-diagnostics.spec.ts` (4 of 5 passed; see open checks) |
-| Missing script or stylesheet | `dependency` symptom, distinct from a plain resource failure; persisted category follows the actionable error | Dependency message; runtime error fixture records `runtime`; overflow records `layout` | same spec + `apps/web/test/browser-checks.test.ts` (31 of 32 pass; one unrelated source-wiring assertion fails, see open checks) |
+| Blank HTML render | Re-measure once; if still blank, error with existing `other` category; no sampled text persisted | Desktop and mobile `error`/`other`; on-screen explanation; recorded JSON contains no `visible`, `diagnostics`, `nodes sampled` or `accessibility` text | `e2e/startup-diagnostics.spec.ts` (5 tests, passed) |
+| Missing script or stylesheet | `dependency` symptom, distinct from a plain resource failure; persisted category follows the actionable error | Dependency message; runtime error fixture records `runtime`; overflow records `layout` | same spec + `apps/web/test/browser-checks.test.ts` (32 tests, passed) |
 | Startup throw | `runtime` with line/column; not a pass | Recorded `runtime` | same spec |
 | Horizontal overflow | `layout` on both viewports | Recorded `layout` | same spec |
 | Visible page with unnamed controls/missing alt/no `lang` | Advisory accessibility hint; outcome stays `pass`; no hint detail persisted | `pass` with hint; recorded JSON has no accessibility field | same spec |
 | Late-painted content | Not called blank | Passed | same spec |
-| Proposal check with blank output | Same diagnostics on the staged output; recorded on the proposal only; published version has no run | Server equivalent passed; browser case currently fails before the run because the preview toggle closes an auto-opened preview | `apps/server/test/proposal-checks.test.ts` (passed) and the open check below |
+| Proposal check with blank output | Same diagnostics on the staged output; recorded on the proposal only; published version has no run | Preview auto-opens, checks run on the staged output, and only the proposal records the run | `apps/server/test/proposal-checks.test.ts` (7 tests, passed) and `e2e/startup-diagnostics.spec.ts` (5 tests, passed) |
 
 **What persists.** Only the existing sanitized record: version, status, per-viewport outcome and `error: { category, line, column }`. A blank render persists as `other`; diagnostics counts, sampled text, accessible names, selectors, URLs, messages and stacks stay on screen and never cross the bridge or reach the record. Accessibility hints never change an outcome. Up to 12 symptoms are shown per preview; the DOM sample is capped at 500 nodes and reports `truncated`.
 
@@ -147,7 +169,7 @@ Reading requires `curio:read`, the credential's artifact allowlist and the live 
 
 ### Text and CLI fallback
 
-The stdio suite is a real spawned connector, so a terminal-style MCP host reads the same resource text without a UI. The human CLI path remains `curio-mcp get <slug> --out <file>` (or `curio-mcp get` to stdout) for source and `curio-mcp list` for discovery; it uses the same authentication and version rules and is unaffected by the Apps extension. This documentation change did not add a new CLI subcommand and did not separately exercise `curio-mcp get`; the text-only `curio_get` result and the stdio resource suite are the automated fallback evidence.
+The stdio suite is a real spawned connector, so a terminal-style MCP host reads the same resource text without a UI. The human CLI path remains `curio-mcp get <slug> --out <file>` (or `curio-mcp get` to stdout) for source and `curio-mcp list` for discovery; it uses the same authentication and version rules and is unaffected by the Apps extension. The phase-exit workflow exercises `curio-mcp get --json` at a pinned version and checks the returned URL and version without exposing the token. See [the workflow table](#phase-exit-offline-workflow-http--stdio).
 
 ## Commands run for this page
 
@@ -158,7 +180,9 @@ pnpm test:sqlite apps/server/test/mcp-app-preview.test.ts apps/server/test/mcp-h
 pnpm test:sqlite apps/server/test/proposal-checks.test.ts
 pnpm test:sqlite apps/web/test/browser-checks.test.ts
 pnpm exec playwright test e2e/mcp-app-preview.spec.ts
+pnpm exec playwright test e2e/startup-diagnostics.spec.ts
 pnpm exec playwright test e2e/proposal-comparison.spec.ts e2e/startup-diagnostics.spec.ts e2e/viewer-critical-path.spec.ts
+pnpm exec playwright test e2e/phase3-workflow.spec.ts
 ```
 
 Observed:
@@ -169,20 +193,19 @@ Observed:
 | `mcp.test.ts` | 14 passed |
 | six focused Phase 3 suites | 6 files passed, 40 tests passed |
 | `proposal-checks.test.ts` | 7 passed |
-| `apps/web/test/browser-checks.test.ts` | 31 passed, 1 failed (an unrelated source-wiring assertion; see open checks) |
+| `apps/web/test/browser-checks.test.ts` | 32 passed |
 | `mcp-app-preview.spec.ts` | 3 passed in 10.7 s |
-| three-spec browser batch | 19 passed, 1 failed in `startup-diagnostics.spec.ts` (see below) |
+| `startup-diagnostics.spec.ts` | 5 passed in 31.4 s |
+| three-spec browser batch | 20 passed in 51.2 s |
+| `phase3-workflow.spec.ts` | 1 passed in 11.1 s |
 
-Not run here: the full unit/integration suite, `pnpm test:pg`, `pnpm build`, the full browser suite, the Helm gate, the performance gate, and any external host. Their status is not implied by the focused passes above.
+Not run for this capture: the full unit/integration suite, `pnpm test:pg`, `pnpm build`, the full browser suite, the Helm gate and the performance gate. Their status is not claimed by the focused passes above. The external host rows remain deliberately pending manual sign-off.
 
-## Open checks
+## Remaining checks
 
-1. **Proposal-diagnostics browser case.** `e2e/startup-diagnostics.spec.ts` → “runs the same diagnostics on a proposal and never files them against the published version” fails because it clicks `proposal-preview-toggle` and then expects `proposal-preview` to be visible. The comparison work auto-opens an HTML/React proposal preview when the diff type is known, so that click now closes the auto-opened panel and the locator is absent. The server-side proposal-check suite passes and the diagnostics themselves are covered by the other four browser cases. The test needs to be aligned with preview-first behaviour; this docs change did not edit that spec.
-2. **Web diagnostics wiring assertion.** `apps/web/test/browser-checks.test.ts` → “closes the panel when the artifact changes” asserts that `ArtifactPage.tsx` still contains the older `iframeSelectionRef.current = ''` block; that source line is no longer present after the viewer change. The other 31 cases in the file, including every diagnostics case, pass. The assertion needs to be aligned with the current viewer source; this docs change did not edit it.
-3. **Stdio browser host harness.** The offline Apps harness drives Streamable HTTP. Handoff and legacy resources are covered over the spawned stdio connector, and the connector forwards the host's Apps capability verbatim, but no Playwright host over stdio exists in this repository yet.
-4. **External host acceptance.** Claude Desktop and VS Code Copilot are untested. Complete the checklist below and record the host version, matrix entry, transport, observations and screenshots. Do not mark a host accepted from the simulated harness.
-5. **Security review before interactive execution.** The shipped app is static and read-only. Any proposal to execute artifact code in a trusted host must be reviewed first: webview origin and sandbox, CSP, host bridge capabilities, link/navigation policy, token/cookie exposure, per-action consent and revocation. Until then, artifact code stays in the existing isolated renderer.
-6. **Release gates.** Full `pnpm typecheck && pnpm lint && pnpm test`, `pnpm test:pg`, `pnpm build && pnpm test:e2e`, and `./scripts/helm-verify.sh` when the chart changes are still required before a release claim.
+1. **External host acceptance.** Claude Desktop and VS Code Copilot are untested. Complete the checklist below and record the host version, matrix entry, transport, observations and screenshots. Do not mark a host accepted from the simulated harnesses. The rows stay **Pending manual** by design.
+2. **Security review before interactive execution.** The shipped app is static and read-only. Any proposal to execute artifact code in a trusted host must be reviewed first: webview origin and sandbox, CSP, host bridge capabilities, link/navigation policy, token/cookie exposure, per-action consent and revocation. Until then, artifact code stays in the existing isolated renderer.
+3. **Capture scope.** The full unit/integration suite, `pnpm test:pg`, `pnpm build`, the complete browser suite, the Helm gate and the performance gate were not run for this documentation capture. That is a scope statement, not a finding about those gates.
 
 ## External host acceptance checklist
 

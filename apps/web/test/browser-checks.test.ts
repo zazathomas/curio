@@ -1082,6 +1082,8 @@ describe('artifact page wiring', () => {
   });
 
   it('closes the panel when the artifact changes', () => {
-    expect(page).toContain('    iframeSelectionRef.current = \'\';\n    setChecksOpen(false);\n  }, [slug]);');
+    // The slug-change reset effect clears the checks panel together with every other
+    // artifact-scoped surface; the dependency list keeps it tied to the current viewer.
+    expect(page).toContain("    iframeSelectionRef.current = '';\n    setChecksOpen(false);\n    versionRef.current = null;\n  }, [slug, invalidateViewerReads]);");
   });
 });
