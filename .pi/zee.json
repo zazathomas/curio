@@ -30,7 +30,7 @@
       "./scripts/helm-verify.sh",
       "pnpm test:sqlite",
       "pnpm test:pg",
-      "pnpm test:e2e:built"
+      "pnpm test:e2e:sharded"
     ],
     "exclusivePatterns": [
       "e2e",
@@ -41,6 +41,35 @@
     "maxParallel": 3,
     "failFast": true,
     "failedFirstRetries": true,
-    "commandTimeoutMs": 600000
+    "commandTimeoutMs": 600000,
+    "resources": {
+      "pnpm zee:task:e2e": [
+        "worktree:browser"
+      ]
+    },
+    "commandPolicies": [
+      {
+        "command": "pnpm test:e2e:built",
+        "scope": "final-only",
+        "taskAlternative": "pnpm exec playwright test"
+      },
+      {
+        "command": "pnpm test:e2e:sharded",
+        "scope": "final-only",
+        "taskAlternative": "pnpm exec playwright test"
+      },
+      {
+        "command": "pnpm exec playwright test",
+        "resources": [
+          "worktree:browser"
+        ]
+      }
+    ],
+    "infrastructureRetries": {
+      "pnpm test:pg": [
+        "Connection terminated due to connection timeout",
+        "Cannot connect to the Docker daemon"
+      ]
+    }
   }
 }

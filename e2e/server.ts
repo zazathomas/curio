@@ -24,7 +24,11 @@ const port = Number(process.env.E2E_PORT ?? 3210);
  * portable-import destination, so the default suites still run against the primary app.
  */
 const targetPort = port + 4;
-const dataDir = path.resolve('.data');
+// Keep shards inside their own temporary inventory folder, including both
+// deployment databases, both asset trees, fallback assets and generated SPA.
+const shard = process.env.CURIO_E2E_SHARD;
+if (shard && !/^inventory-[A-Za-z0-9]{6}-[1-4]$/.test(shard)) throw new Error('Invalid shard directory');
+const dataDir = shard ? path.resolve('.data', shard.slice(0, -2), shard.slice(-1)) : path.resolve('.data');
 await mkdir(dataDir, { recursive: true });
 
 /**
@@ -68,7 +72,7 @@ if (postgresBaseUrl) {
   }
 }
 
-const sqlitePath = process.env.E2E_SQLITE_PATH ?? path.join(dataDir, 'e2e.db');
+const sqlitePath = (!shard && process.env.E2E_SQLITE_PATH) || path.join(dataDir, 'e2e.db');
 // The portable-import target's database is always this run's own private file; it is never
 // taken from the environment, so an inherited path can never be deleted or seeded here.
 const targetSqlitePath = path.join(dataDir, 'e2e-target.db');

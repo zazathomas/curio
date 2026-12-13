@@ -130,6 +130,8 @@ pnpm typecheck && pnpm lint
 pnpm test:sqlite
 pnpm test:pg     # requires Docker; starts a disposable Postgres 16 instance
 pnpm test:e2e    # requires Playwright Chromium and the built app
+pnpm test:e2e:sharded  # build once; run the full SQLite browser suite in two isolated shards
+node scripts/e2e-shards.mjs --list  # verify inventory and show estimated per-shard load
 ```
 
 [Documentation index](docs/README.md) · [Use cases](docs/use-cases.md) · [Product and API contracts](docs/PRD.md) · [Contributing](CONTRIBUTING.md) · [Engineering guide](AGENTS.md)
