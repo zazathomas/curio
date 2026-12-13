@@ -604,9 +604,10 @@ describe('share dialog validation and disabled toggles', () => {
 
 describe('artifact editor unsaved-edit guard', () => {
   const artifact = read('src/pages/ArtifactPage.tsx');
+  const editorActions = read('src/pages/artifact/useArtifactEditorActions.ts');
 
   it('guards raw source independently of collaboration and distinguishes cleared from untouched drafts', () => {
-    expect(artifact).toContain('const hasUnsavedChanges = hasLocalDraft(');
+    expect(editorActions).toContain('const hasUnsavedChanges = hasLocalDraft(');
     const raw = { rawOpen: true, editing: false, isCollab: true, version: { content: 'saved' }, draft: '' };
     expect(hasLocalDraft(raw)).toBe(true);
     expect(hasLocalDraft({ ...raw, draft: 'saved' })).toBe(false);
@@ -630,7 +631,7 @@ describe('artifact editor unsaved-edit guard', () => {
     expect(dialog).toContain("{saveState === 'saving' ? 'Saving…' : 'Save &amp; exit'}");
 
     // `exitEditMode` opens the dialog instead of dropping the draft…
-    expect(artifact).toMatch(
+    expect(editorActions).toMatch(
       /const exitEditMode = useCallback\(\(\): void => \{\s*if \(hasUnsavedChanges\) \{\s*setUnsavedDialogOpen\(true\);\s*return;\s*\}\s*performExitEditMode\(\);/,
     );
     // …and is the single exit path used by Done, the editor toolbars, the `e` shortcut, and the command palette.
@@ -641,7 +642,7 @@ describe('artifact editor unsaved-edit guard', () => {
   });
 
   it('prompts before leaving the tab while there are unsaved edits', () => {
-    expect(artifact).toMatch(
+    expect(editorActions).toMatch(
       /useEffect\(\(\) => \{\s*if \(!hasUnsavedChanges\) return;\s*const onBeforeUnload = \(event: BeforeUnloadEvent\): void => \{\s*event\.preventDefault\(\);\s*event\.returnValue = '';\s*\};\s*window\.addEventListener\('beforeunload', onBeforeUnload\);\s*return \(\) => window\.removeEventListener\('beforeunload', onBeforeUnload\);\s*\}, \[hasUnsavedChanges\]\);/,
     );
   });

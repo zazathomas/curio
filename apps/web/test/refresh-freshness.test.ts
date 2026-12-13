@@ -376,8 +376,12 @@ describe('RefreshFreshness component (visible status)', () => {
 
   it('only fetches and renders the schedule for viewers with a role on the artifact', () => {
     const page = readFileSync(fileURLToPath(new URL('../src/pages/ArtifactPage.tsx', import.meta.url)), 'utf8');
-    expect(page).toMatch(/if \(view\.role !== null\) \{\s*void api\s*\.refreshSchedule\(targetSlug\)/);
+    const loader = readFileSync(
+      fileURLToPath(new URL('../src/pages/artifact/useViewerLoader.ts', import.meta.url)),
+      'utf8',
+    );
+    expect(loader).toMatch(/if \(view\.role !== null\) \{\s*void api\s*\.refreshSchedule\(targetSlug\)/);
     expect(page).toMatch(/\{refreshSchedule && artifact\.role !== null \? \(/);
-    expect(page).toContain('applyRefreshStatusEvent(current, data)');
+    expect(page).toContain('applyRefreshStatusEvent(current, event)');
   });
 });
