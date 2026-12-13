@@ -593,22 +593,26 @@ describe('share dialog validation and disabled toggles', () => {
     expect(share).toMatch(/<p id="share-group-error" role="alert"/);
     expect(share).toMatch(/setEmail\(event\.target\.value\);\s*setEmailError\(null\);/);
     expect(share).toMatch(/setGroupName\(event\.target\.value\);\s*setGroupError\(null\);/);
-    // An invalid field is outlined in red; a valid one keeps the normal border.
-    expect(share).toContain("emailError ? 'border-[var(--color-danger)]' : 'border-[var(--color-line-strong)]'");
-    expect(share).toContain("groupError ? 'border-[var(--color-danger)]' : 'border-[var(--color-line-strong)]'");
+    // An invalid field is outlined in red; a valid one keeps the normal border. The refined
+    // stylesheet keeps `.rs-input`'s default border and appends the danger modifier only on error.
+    expect(share).toContain("className={`rs-input ${emailError ? '!border-[var(--color-danger)]' : ''}`}");
+    expect(share).toContain("className={`rs-input ${groupError ? '!border-[var(--color-danger)]' : ''}`}");
   });
 
   it('makes disabled checkboxes look disabled', () => {
-    const publicToggle = between(share, 'checked={publicLink}', '/>');
+    const publicToggle = between(share, 'data-disabled={publicLinkDisabled', '/>');
+    expect(publicToggle).toContain('checked={publicLink}');
     expect(publicToggle).toContain('disabled={publicLinkDisabled}');
-    expect(publicToggle).toContain('className="disabled:cursor-not-allowed"');
-    const embedToggle = between(share, 'checked={embedEnabled}', '/>');
+    const embedToggle = between(share, 'data-disabled={embedDisabled', '/>');
+    expect(embedToggle).toContain('checked={embedEnabled}');
     expect(embedToggle).toContain('disabled={embedDisabled}');
-    expect(embedToggle).toContain('className="disabled:cursor-not-allowed"');
-    for (const flag of ['publicLinkDisabled', 'embedDisabled']) {
-      expect(share, flag).toContain(`${flag} ? 'cursor-not-allowed opacity-60' : 'cursor-pointer'`);
-      expect(share, flag).toContain(`<span className={\`font-medium \${${flag} ? 'text-[var(--color-muted)]' : ''}\`}>`);
-    }
+    // The refined option row marks its label with `data-disabled`, and the stylesheet dims the
+    // row and mutes its title so the disabled state is still visible, not only semantic.
+    const shareStyles = read('src/components/review-share.css');
+    expect(shareStyles).toMatch(/\.rs-option\[data-disabled='true'\] \{\s*opacity: 0\.6;\s*\}/);
+    expect(shareStyles).toMatch(
+      /\.rs-option\[data-disabled='true'\] \.rs-option-title \{\s*color: var\(--color-muted\);\s*\}/,
+    );
   });
 });
 
@@ -649,7 +653,11 @@ describe('artifact editor unsaved-edit guard', () => {
       /const exitEditMode = useCallback\(\(\): void => \{\s*if \(hasUnsavedChanges\) \{\s*setUnsavedDialogOpen\(true\);\s*return;\s*\}\s*performExitEditMode\(\);/,
     );
     // …and is the single exit path used by Done, the editor toolbars, the `e` shortcut, and the command palette.
-    expect(artifact).toMatch(/onClick=\{exitEditMode\}\s+aria-label="Done"\s+data-testid="exit-edit-mode"/);
+    // Done moved into the refined `ToolbarPrimaryButton`, which forwards its `label` to the
+    // accessible name and keeps the same `exit-edit-mode` hook and exit handler.
+    expect(artifact).toMatch(
+      /<ToolbarPrimaryButton\s+label="Done"[\s\S]{0,300}?testId="exit-edit-mode"\s+onClick=\{exitEditMode\}/,
+    );
     expect((artifact.match(/onDone: exitEditMode,/g) ?? []).length).toBeGreaterThanOrEqual(2);
     expect(artifact).toMatch(/case 'e':[\s\S]{0,200}if \(editing\) exitEditMode\(\);/);
     expect(artifact).toMatch(/run: \(\) => \(editing \? exitEditMode\(\) : setEditing\(true\)\),/);

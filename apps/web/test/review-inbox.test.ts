@@ -275,7 +275,7 @@ describe('inbox route and navigation', () => {
     // The visible badge keeps its bare number under the preserved test id, is hidden from assistive
     // technology (the name already says it), and repeats the sentence as a tooltip.
     expect(layout).toMatch(
-      /<span\s+aria-hidden="true"\s+className="grid min-w-5 place-items-center bg-\[var\(--color-warning\)\][^"]*"\s+data-testid=\{showTestId \? 'confirmations-badge' : undefined\}\s+title=\{pendingText\}\s*>\s*\{pendingCount\}\s*<\/span>/,
+      /<span\s+aria-hidden="true"\s+className="[^"]*grid min-w-5 place-items-center[^"]*bg-\[var\(--color-warning\)\][^"]*"\s+data-testid=\{showTestId \? 'confirmations-badge' : undefined\}\s+title=\{pendingText\}\s*>\s*\{pendingCount\}\s*<\/span>/,
     );
     // The collapsed rail keeps its corner dot, also purely visual.
     expect(layout).toMatch(

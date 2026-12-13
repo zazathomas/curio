@@ -1056,7 +1056,10 @@ describe('artifact page wiring', () => {
     expect(share).toBeGreaterThan(0);
     expect(checks).toBeGreaterThan(0);
     expect(checks).toBeLessThan(share);
-    expect(page).toContain('data-testid="checks-button"');
+    // The refined toolbar exposes the same hook through `ToolbarButton.testId` (and the
+    // narrow-width overflow menu uses the object form of the same prop).
+    expect(page).toContain('testId="checks-button"');
+    expect(page).toContain("testId: 'checks-button'");
     expect(page).toContain("label: 'Run browser checks'");
     expect(read('src/components/BrowserChecks.tsx')).toContain(
       'Run the previews, read what was observed, then record the findings before sharing.',

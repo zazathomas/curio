@@ -501,7 +501,9 @@ describe('artifact page exact review links', () => {
     expect(page).toContain("if (searchParams.get('proposals') !== '1') return;");
     expect(page).toMatch(/useEffect\(\(\) => \{\s*if \(searchParams\.get\('proposals'\) !== '1'\) return;[\s\S]{0,300}next\.delete\('proposals'\);[\s\S]{0,120}setProposalsOpen\(true\);\s*\}, \[searchParams, setSearchParams\]\);/);
     // Toolbar "Proposals", "Propose edit" (desktop and the mobile menu), and the activity drawer.
-    expect(page).toMatch(/onClick=\{\(\) => setProposalsOpen\(true\)\}\s+disabled=\{artifact\.public\}/);
+    const proposalsButton = between(page, 'testId="proposals-button"', '/>');
+    expect(proposalsButton).toContain('disabled={artifact.public}');
+    expect(proposalsButton).toContain('onClick={() => setProposalsOpen(true)}');
     expect((page.match(/setProposeIntent\(true\);\s+setProposalsOpen\(true\);/g) ?? []).length).toBe(2);
     expect(page).toContain('startInComposer={proposeIntent}');
     expect(page).toContain('<ActivityDrawer slug={artifact.slug} open={activityOpen} onOpenChange={setActivityOpen} />');
