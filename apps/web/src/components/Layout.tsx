@@ -1,4 +1,4 @@
-import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import { createContext, Fragment, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { Link, useLocation } from 'react-router-dom';
 import * as Dialog from '@radix-ui/react-dialog';
 import {
@@ -6,13 +6,18 @@ import {
   Contrast,
   HelpCircle,
   Home,
+  Inbox,
+  LayoutGrid,
   LogOut,
   Menu,
   Monitor,
   Moon,
   PanelLeftClose,
   PanelLeftOpen,
+  Settings,
+  ShieldCheck,
   Sun,
+  type LucideIcon,
 } from 'lucide-react';
 import { api } from '../lib/api';
 import { cycleTheme, THEME_LABELS, useTheme } from '../lib/theme';
@@ -86,8 +91,28 @@ export function useArtifactHeader(): ArtifactHeaderAPI {
   return useContext(ArtifactHeaderContext);
 }
 
+/* ------------------------------------------------------------------ */
+/* Library rail extras: pages portal folder navigation into the rail.  */
+/* ------------------------------------------------------------------ */
+
+interface NavRailExtrasAPI {
+  /** DOM node a page portals extra rail content into (null until mounted). */
+  target: HTMLElement | null;
+}
+
+const NavRailExtrasContext = createContext<NavRailExtrasAPI>({ target: null });
+
+/**
+ * Portal page-specific navigation (the library's folders) into the desktop rail,
+ * so navigation and folders share one collapsible rail instead of a second column.
+ * The rail hides the slot while collapsed, but keeps it mounted for focus and DnD.
+ */
+export function useNavRailExtras(): NavRailExtrasAPI {
+  return useContext(NavRailExtrasContext);
+}
+
 /** Tailwind's `lg` breakpoint (used to decide inline rail vs. drawer). */
-const LG_QUERY = '(min-width: 1024px)';
+export const LG_QUERY = '(min-width: 1024px)';
 
 /** Reactive media query hook (UI-UX U2/U5: responsive layout decisions in React). */
 export function useMediaQuery(query: string): boolean {
@@ -109,6 +134,25 @@ export function useMediaQuery(query: string): boolean {
 interface NavItem {
   to: string;
   label: string;
+}
+
+/** Icon + group for each primary destination (a stable model independent of roles). */
+const NAV_ICON: Record<string, LucideIcon> = {
+  '/': LayoutGrid,
+  '/inbox': Inbox,
+  '/settings': Settings,
+  '/admin': ShieldCheck,
+};
+
+const NAV_GROUP: Record<string, string> = {
+  '/': 'Library',
+  '/inbox': 'Review',
+  '/settings': 'Workspace',
+  '/admin': 'Workspace',
+};
+
+function navGroupFor(to: string): string {
+  return NAV_GROUP[to] ?? 'Workspace';
 }
 
 function useNavItems(isOperator: boolean): NavItem[] {
@@ -210,6 +254,8 @@ export function Layout({
   });
   const [railTarget, setRailTarget] = useState<HTMLElement | null>(null);
   const [artifactHeaderTarget, setArtifactHeaderTarget] = useState<HTMLElement | null>(null);
+  const [navRailExtrasTarget, setNavRailExtrasTarget] = useState<HTMLElement | null>(null);
+  const navRailExtrasAPI = useMemo<NavRailExtrasAPI>(() => ({ target: navRailExtrasTarget }), [navRailExtrasTarget]);
   const isArtifactFullView = /^\/a\/[^/]+(?:\/v\/\d+)?$/.test(location.pathname);
   const artifactHeaderAPI = useMemo<ArtifactHeaderAPI>(
     () => ({ target: isArtifactFullView ? artifactHeaderTarget : null, active: isArtifactFullView }),
@@ -344,6 +390,7 @@ export function Layout({
 
   return (
     <ArtifactHeaderContext.Provider value={artifactHeaderAPI}>
+    <NavRailExtrasContext.Provider value={navRailExtrasAPI}>
     <SideRailContext.Provider value={sideRailAPI}>
       <div className="flex min-h-full flex-col">
         <a className="skip-link" href="#main-canvas">
@@ -488,12 +535,13 @@ export function Layout({
           <nav
             aria-label="Primary"
             data-app-nav
+            data-testid="primary-nav-rail"
             data-collapsed={navCollapsed ? 'true' : undefined}
-            className="group sticky top-24 hidden w-52 shrink-0 self-start transition-[width] duration-150 lg:block data-collapsed:w-14 motion-reduce:transition-none"
+            className="group sticky top-24 hidden max-h-[calc(100dvh-7rem)] w-[195px] shrink-0 self-start overflow-y-auto transition-[width] duration-150 lg:block data-collapsed:w-[66px] curio-scrollbar motion-reduce:transition-none"
           >
             {/* Right-aligned while the rail is wide; `group-data-collapsed:` reads the nav's own
                 `data-collapsed` attribute to recentre it in the narrow strip. */}
-            <div className="mb-1 flex justify-end group-data-collapsed:justify-center">
+            <div className="mb-2 flex justify-end group-data-collapsed:justify-center">
               <button
                 type="button"
                 data-testid="nav-collapse-toggle"
@@ -511,21 +559,74 @@ export function Layout({
                 )}
               </button>
             </div>
-            <ul id="primary-nav-list" className="flex flex-col">
-              {navItems.map((item, index) => (
-                <li key={item.to}>
-                  <IndexNavLink
-                    to={item.to}
-                    label={item.label}
-                    index={index + 1}
-                    active={isNavActive(location.pathname, item.to)}
-                    pendingCount={item.to === '/inbox' ? pendingCount : 0}
-                    collapsed={navCollapsed}
-                    showTestId
-                  />
-                </li>
-              ))}
+            <ul id="primary-nav-list" className="flex flex-col gap-0.5">
+              {navItems.map((item, index) => {
+                const group = navGroupFor(item.to);
+                const previousGroup = index === 0 ? null : navGroupFor(navItems[index - 1]!.to);
+                return (
+                  <Fragment key={item.to}>
+                    {group !== previousGroup ? (
+                      <li role="presentation" className="group-data-collapsed:hidden">
+                        <p className="px-2 pb-1 pt-3 font-mono text-[10px] uppercase tracking-[0.14em] text-[var(--color-faint)] first:pt-0">
+                          {group}
+                        </p>
+                      </li>
+                    ) : null}
+                    <li>
+                      <IndexNavLink
+                        to={item.to}
+                        label={item.label}
+                        index={index + 1}
+                        active={isNavActive(location.pathname, item.to)}
+                        pendingCount={item.to === '/inbox' ? pendingCount : 0}
+                        collapsed={navCollapsed}
+                        showTestId
+                      />
+                    </li>
+                  </Fragment>
+                );
+              })}
             </ul>
+
+            {/* Page-specific navigation (the library's folders) shares this rail. The slot stays
+                mounted while collapsed so portaled content, focus and drag state survive. */}
+            <div
+              ref={setNavRailExtrasTarget}
+              data-testid="nav-rail-extras"
+              className="mt-3 min-h-0 border-t border-[var(--color-line)] pt-3 group-data-collapsed:hidden"
+            />
+
+            {me ? (
+              <div
+                data-testid="nav-account"
+                className="mt-3 flex items-center gap-2 border-t border-[var(--color-line)] pt-3 group-data-collapsed:justify-center"
+              >
+                <span
+                  aria-hidden="true"
+                  className="grid h-7 w-7 shrink-0 place-items-center rounded-[var(--radius-control)] bg-[var(--color-surface)] font-mono text-[11px] uppercase text-[var(--color-ink)]"
+                >
+                  {(me.email.trim()[0] ?? '?').toUpperCase()}
+                </span>
+                <div className="min-w-0 flex-1 group-data-collapsed:hidden">
+                  <p className="truncate text-xs text-[var(--color-ink)]" title={me.email}>
+                    {me.email}
+                  </p>
+                  <p className="font-mono text-[10px] uppercase tracking-[0.12em] text-[var(--color-faint)]">
+                    {me.is_operator ? 'Operator' : 'Member'}
+                  </p>
+                </div>
+                {onSignOut ? (
+                  <button
+                    type="button"
+                    aria-label="Sign out"
+                    className="grid h-7 w-7 shrink-0 place-items-center text-[var(--color-muted)] hover:bg-[var(--color-surface-hover)] hover:text-[var(--color-ink)] group-data-collapsed:hidden"
+                    onClick={onSignOut}
+                  >
+                    <LogOut className="h-3.5 w-3.5" aria-hidden="true" />
+                  </button>
+                ) : null}
+              </div>
+            ) : null}
           </nav>
           ) : null}
 
@@ -590,6 +691,7 @@ export function Layout({
         ) : null}
       </div>
     </SideRailContext.Provider>
+    </NavRailExtrasContext.Provider>
     </ArtifactHeaderContext.Provider>
   );
 }
@@ -678,24 +780,24 @@ function IndexNavLink({
   // The badge is hidden from assistive technology because the name below already carries the
   // count; announcing both would read the number twice.
   const pendingText = `${pendingCount} confirmation${pendingCount === 1 ? '' : 's'} waiting for your review`;
+  const Icon = NAV_ICON[to] ?? LayoutGrid;
   return (
     <Link
       to={to}
       aria-current={active ? 'page' : undefined}
       onClick={onNavigate}
       title={collapsed ? label : undefined}
-      className={`relative flex min-h-[44px] items-center border-l-2 py-1.5 font-mono text-sm ${
-        collapsed ? 'justify-center px-0' : 'gap-2 pl-2.5 pr-2'
+      data-nav-index={index}
+      className={`relative flex min-h-[44px] items-center border-l-2 py-1.5 text-sm ${
+        collapsed ? 'justify-center rounded-[var(--radius-control)] px-0' : 'gap-2.5 rounded-r-[var(--radius-control)] px-2.5'
       } ${
         active
-          ? 'border-[var(--color-ink)] bg-[var(--color-surface-hover)] font-medium text-[var(--color-ink)]'
+          ? 'border-[var(--color-accent)] bg-[var(--color-tint)] font-medium text-[var(--color-accent)]'
           : 'border-transparent text-[var(--color-ink-soft)] hover:bg-[var(--color-surface-hover)] hover:text-[var(--color-ink)] focus-visible:bg-[var(--color-surface-hover)]'
       }`}
     >
-      <span aria-hidden="true" className="text-[var(--color-faint)]">
-        [{index}]
-      </span>
-      <span className={`min-w-0 flex-1 truncate text-[var(--font-sans)] ${collapsed ? 'sr-only' : ''}`}>
+      <Icon className="h-4 w-4 shrink-0" aria-hidden="true" />
+      <span className={`min-w-0 flex-1 truncate ${collapsed ? 'sr-only' : ''}`}>
         {label}
         {showPending ? <span className="sr-only"> ({pendingText})</span> : null}
       </span>
@@ -709,7 +811,7 @@ function IndexNavLink({
         ) : (
           <span
             aria-hidden="true"
-            className="grid min-w-5 place-items-center bg-[var(--color-warning)] px-1.5 py-0.5 font-mono text-xs font-medium text-[var(--color-ink-inverted)]"
+            className="grid min-w-5 place-items-center rounded-[var(--radius-control)] bg-[var(--color-warning)] px-1.5 py-0.5 font-mono text-xs font-medium text-[var(--color-ink-inverted)]"
             data-testid={showTestId ? 'confirmations-badge' : undefined}
             title={pendingText}
           >

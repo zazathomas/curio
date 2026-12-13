@@ -1,0 +1,279 @@
+/*
+ * Refined library (Gallery) surfaces.
+ *
+ * One cool library canvas: a 3/2/1 responsive grid with 17px gaps, white 7px cards,
+ * and 2.12:1 decorative type-specific artwork. The artwork is painted from summary
+ * metadata only (see components/LibraryArtwork.tsx) so it never requests content and
+ * stays fully offline. Folder navigation lives in the shell rail (or a small-screen
+ * drawer), so the page itself keeps the full width for artifacts.
+ */
+
+.library-page {
+  --library-gap: 17px;
+}
+
+.library-grid {
+  align-items: stretch;
+}
+
+.library-card {
+  border-radius: var(--radius-card);
+  background: var(--color-surface);
+  transition:
+    border-color 120ms ease-out,
+    background-color 120ms ease-out;
+}
+
+.library-card:hover {
+  border-color: var(--color-line-strong);
+}
+
+.library-card:focus-within {
+  border-color: var(--color-accent);
+}
+
+.library-card-title {
+  text-underline-offset: 3px;
+}
+
+/* Decorative artwork: a fixed 2.12:1 band, clipped by the card's 7px corners. */
+.library-artwork {
+  position: relative;
+  aspect-ratio: 2.12 / 1;
+  overflow: hidden;
+  border-bottom: 1px solid var(--color-line);
+  background-color: var(--color-surface-weak);
+  background-image:
+    linear-gradient(115deg, color-mix(in srgb, var(--color-accent) 14%, transparent), transparent 58%),
+    repeating-linear-gradient(
+      90deg,
+      transparent 0,
+      transparent 23px,
+      color-mix(in srgb, var(--color-line) 70%, transparent) 23px,
+      color-mix(in srgb, var(--color-line) 70%, transparent) 24px
+    );
+}
+
+.library-artwork-rule {
+  position: absolute;
+  inset: 0;
+  background-image: repeating-linear-gradient(
+    0deg,
+    transparent 0,
+    transparent 17px,
+    color-mix(in srgb, var(--color-line) 55%, transparent) 17px,
+    color-mix(in srgb, var(--color-line) 55%, transparent) 18px
+  );
+  opacity: 0.7;
+}
+
+.library-artwork-monogram {
+  position: absolute;
+  right: 0.65rem;
+  bottom: 0.3rem;
+  font-family: var(--font-mono);
+  font-size: 2.6rem;
+  font-weight: 600;
+  line-height: 1;
+  letter-spacing: -0.08em;
+  color: color-mix(in srgb, var(--color-ink) 85%, transparent);
+  opacity: 0.24;
+}
+
+.library-artwork-glyph {
+  position: absolute;
+  left: 0.75rem;
+  top: 0.6rem;
+  display: grid;
+  height: 1.9rem;
+  min-width: 1.9rem;
+  place-items: center;
+  border: 1px solid color-mix(in srgb, var(--color-line-strong) 70%, transparent);
+  border-radius: var(--radius-control);
+  background: color-mix(in srgb, var(--color-surface) 82%, transparent);
+  font-family: var(--font-mono);
+  font-size: 0.85rem;
+  color: var(--color-ink);
+}
+
+.library-artwork-label {
+  position: absolute;
+  left: 0.8rem;
+  bottom: 0.55rem;
+  font-family: var(--font-mono);
+  font-size: 10px;
+  letter-spacing: 0.14em;
+  text-transform: uppercase;
+  color: var(--color-muted);
+}
+
+/* Type-specific texture. Color + rhythm only: no pixels from the artifact body. */
+.library-artwork[data-artwork-variant='markdown'] {
+  background-image:
+    linear-gradient(115deg, color-mix(in srgb, var(--color-accent) 16%, transparent), transparent 62%),
+    repeating-linear-gradient(
+      0deg,
+      transparent 0,
+      transparent 15px,
+      color-mix(in srgb, var(--color-ink) 10%, transparent) 15px,
+      color-mix(in srgb, var(--color-ink) 10%, transparent) 16px
+    );
+}
+
+.library-artwork[data-artwork-variant='html'] {
+  background-image:
+    linear-gradient(135deg, color-mix(in srgb, var(--color-warning) 18%, transparent), transparent 60%),
+    repeating-linear-gradient(
+      45deg,
+      transparent 0,
+      transparent 11px,
+      color-mix(in srgb, var(--color-ink) 8%, transparent) 11px,
+      color-mix(in srgb, var(--color-ink) 8%, transparent) 12px
+    );
+}
+
+.library-artwork[data-artwork-variant='react'] {
+  background-image:
+    radial-gradient(
+      circle at 22% 48%,
+      color-mix(in srgb, var(--color-info) 30%, transparent) 0 2px,
+      transparent 3px
+    ),
+    radial-gradient(
+      circle at 78% 58%,
+      color-mix(in srgb, var(--color-accent) 26%, transparent) 0 2px,
+      transparent 3px
+    );
+  background-size:
+    34px 34px,
+    46px 46px;
+}
+
+.library-artwork[data-artwork-variant='svg'] {
+  background-image:
+    linear-gradient(130deg, color-mix(in srgb, var(--color-accent) 20%, transparent), transparent 58%),
+    radial-gradient(circle at 80% 30%, color-mix(in srgb, var(--color-ink) 14%, transparent) 0 3px, transparent 4px);
+  background-size: auto, 28px 28px;
+}
+
+.library-artwork[data-artwork-variant='mermaid'] {
+  background-image:
+    linear-gradient(160deg, color-mix(in srgb, var(--color-success) 16%, transparent), transparent 64%),
+    repeating-linear-gradient(
+      -35deg,
+      transparent 0,
+      transparent 13px,
+      color-mix(in srgb, var(--color-ink) 9%, transparent) 13px,
+      color-mix(in srgb, var(--color-ink) 9%, transparent) 14px
+    );
+}
+
+.library-artwork[data-artwork-variant='code'] {
+  background-image:
+    linear-gradient(120deg, color-mix(in srgb, var(--color-code-bg) 22%, transparent), transparent 70%),
+    repeating-linear-gradient(
+      0deg,
+      transparent 0,
+      transparent 13px,
+      color-mix(in srgb, var(--color-ink) 8%, transparent) 13px,
+      color-mix(in srgb, var(--color-ink) 8%, transparent) 14px
+    );
+}
+
+.library-artwork[data-artwork-variant='csv'] {
+  background-image:
+    linear-gradient(115deg, color-mix(in srgb, var(--color-success) 14%, transparent), transparent 60%),
+    repeating-linear-gradient(
+      90deg,
+      transparent 0,
+      transparent 25px,
+      color-mix(in srgb, var(--color-ink) 12%, transparent) 25px,
+      color-mix(in srgb, var(--color-ink) 12%, transparent) 26px
+    ),
+    repeating-linear-gradient(
+      0deg,
+      transparent 0,
+      transparent 15px,
+      color-mix(in srgb, var(--color-ink) 12%, transparent) 15px,
+      color-mix(in srgb, var(--color-ink) 12%, transparent) 16px
+    );
+}
+
+.library-artwork[data-artwork-variant='json'] {
+  background-image:
+    linear-gradient(115deg, color-mix(in srgb, var(--color-accent) 18%, transparent), transparent 58%),
+    repeating-linear-gradient(
+      90deg,
+      transparent 0,
+      transparent 19px,
+      color-mix(in srgb, var(--color-ink) 9%, transparent) 19px,
+      color-mix(in srgb, var(--color-ink) 9%, transparent) 20px
+    );
+}
+
+.library-artwork[data-artwork-variant='slides'] {
+  background-image:
+    linear-gradient(115deg, color-mix(in srgb, var(--color-primary) 18%, transparent), transparent 62%),
+    repeating-linear-gradient(
+      90deg,
+      transparent 0,
+      transparent 31px,
+      color-mix(in srgb, var(--color-ink) 8%, transparent) 31px,
+      color-mix(in srgb, var(--color-ink) 8%, transparent) 32px
+    );
+}
+
+.library-artwork[data-artwork-variant='sketch'],
+.library-artwork[data-artwork-variant='board'] {
+  background-image:
+    linear-gradient(145deg, color-mix(in srgb, var(--color-warning) 15%, transparent), transparent 66%),
+    repeating-linear-gradient(
+      -50deg,
+      transparent 0,
+      transparent 17px,
+      color-mix(in srgb, var(--color-ink) 7%, transparent) 17px,
+      color-mix(in srgb, var(--color-ink) 7%, transparent) 18px
+    );
+}
+
+.library-artwork[data-artwork-variant='document'] {
+  background-image:
+    linear-gradient(115deg, color-mix(in srgb, var(--color-line-strong) 24%, transparent), transparent 62%),
+    repeating-linear-gradient(
+      0deg,
+      transparent 0,
+      transparent 17px,
+      color-mix(in srgb, var(--color-ink) 7%, transparent) 17px,
+      color-mix(in srgb, var(--color-ink) 7%, transparent) 18px
+    );
+}
+
+/*
+ * Folder navigation inside the shell rail: the rail owns the surface, spacing and
+ * width, so the directory tree drops its standalone card chrome there. On small
+ * screens the same tree renders inside the left folders drawer.
+ */
+[data-testid='nav-rail-extras'] [data-testid='folder-tree'] {
+  max-height: none;
+}
+
+[data-testid='nav-rail-extras'] [data-testid='folder-tree'] :is(button, input) {
+  min-height: 32px;
+}
+
+[data-testid='nav-rail-extras'] [data-testid='folder-tree'] [data-touch-target] {
+  min-height: 32px;
+  min-width: 32px;
+}
+
+@media (max-width: 639px) {
+  .library-page .library-artwork {
+    aspect-ratio: 2.12 / 1;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .library-card {
+    transition: none;
+  }
+}

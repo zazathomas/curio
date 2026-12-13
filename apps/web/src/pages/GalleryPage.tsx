@@ -1,4 +1,5 @@
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import { CurioSelect } from '../components/CurioSelect';
 import { Link, useNavigate, useSearchParams } from 'react-router-dom';
 import * as Dialog from '@radix-ui/react-dialog';
@@ -11,17 +12,21 @@ import {
   FolderInput,
   GripVertical,
   LayoutGrid,
+  Search,
   Table2,
   Trash2,
 } from 'lucide-react';
 import { api, ApiError, type ArtifactSummary, type FolderView, type MeResponse } from '../lib/api';
 import { ARTIFACT_DRAG_MIME, FolderTree, type ActiveDrag } from '../components/FolderTree';
 import { EmptyState } from '../components/EmptyState';
+import { ArtifactArtwork } from '../components/LibraryArtwork';
+import { useMediaQuery, useNavRailExtras, LG_QUERY } from '../components/Layout';
 import { HorizontalScrollContainer } from '../components/ScrollArea';
 import { SkeletonCard, SkeletonRow } from '../components/Skeleton';
 import { useToast } from '../components/ToastProvider';
 import { useAnnounce } from '../components/LiveAnnouncer';
 import { preloadArtifactPage } from '../App';
+import './library.css';
 
 const GettingStarted = lazy(() => import('../components/GettingStarted.tsx'));
 
@@ -281,6 +286,9 @@ export function GalleryPage({ me, baseUrl }: PageProps) {
   const [bulkTagDraft, setBulkTagDraft] = useState('');
   const [bulkBusy, setBulkBusy] = useState(false);
   const [activeDrag, setActiveDrag] = useState<ActiveDrag>(null);
+  const isLg = useMediaQuery(LG_QUERY);
+  const navRailExtras = useNavRailExtras();
+  const [foldersOpen, setFoldersOpen] = useState(false);
 
   const filtersActive = Boolean(query.trim() || type || tag.trim() || starredOnly);
 
@@ -746,6 +754,8 @@ export function GalleryPage({ me, baseUrl }: PageProps) {
   }
 
   const showSetup = scope === 'mine' && !filtersActive && ownedLoaded;
+  const selectedFolderPath =
+    scope === 'folder' && selected ? folderPathById.get(selected.id) ?? selected.name : null;
   const tabs: { id: Scope; label: string }[] = [
     { id: 'mine', label: 'Owned' },
     { id: 'shared', label: 'Shared with me' },
@@ -755,36 +765,107 @@ export function GalleryPage({ me, baseUrl }: PageProps) {
     { id: 'session', label: 'This session' },
   ];
 
+  /* One folder tree: portaled into the shell rail on desktop, inside the left drawer below lg.
+     Opening a folder from either closes the small-screen drawer before the scope changes. */
+  const folderNavigation = (
+    <FolderTree
+      folders={folders}
+      selectedFolder={selectedFolder}
+      onOpenFolder={(folderId) => {
+        setFoldersOpen(false);
+        openFolder(folderId);
+      }}
+      newFolderName={newFolderName}
+      onNewFolderName={setNewFolderName}
+      onCreateFolder={(parentId, name) => createFolder(parentId ?? null, name)}
+      selected={selected}
+      grantEmail={grantEmail}
+      onGrantEmail={setGrantEmail}
+      grantRole={grantRole}
+      onGrantRole={setGrantRole}
+      onGrantFolder={() => void grantFolder()}
+      onRevokeFolderGrant={(folderId, principal) => revokeFolderGrant(folderId, principal)}
+      onRenameFolder={(folderId, name) => renameFolder(folderId, name)}
+      onDeleteFolder={(folderId) => deleteFolder(folderId)}
+      activeDrag={activeDrag}
+      onDragChange={setActiveDrag}
+      onDropArtifact={(slug, folderId) => dropArtifactToFolder(slug, folderId)}
+      onDropFolder={(folderId, parentId) => dropFolderToParent(folderId, parentId)}
+    />
+  );
+
   return (
-    <div className="space-y-5">
-      <div className="flex flex-wrap items-center gap-3">
-        <div>
-          <h1 className="font-mono text-2xl text-[var(--color-ink)]">Artifacts</h1>
-          <p className="text-sm text-[var(--color-muted)]">
-            Everything agents and teammates publish, versioned at a stable URL.
-          </p>
-        </div>
-        <div className="ml-auto flex flex-wrap gap-2">
-          {showSetup ? (
-            <button
-              type="button"
-              className="border border-[var(--color-line)] px-3 py-2 text-sm hover:bg-[var(--color-surface-hover)]"
-              ref={guideToggle}
-              aria-expanded={Boolean(guideOpen)}
-              onClick={() => toggleGuide(!guideOpen)}
-            >
-              {guideOpen ? 'Hide guide' : 'Getting started'}
-            </button>
-          ) : null}
+    <div className="library-page space-y-4" data-testid="library-page">
+      {isLg && navRailExtras.target
+        ? createPortal(
+            <div data-testid="library-rail-folders" className="min-w-0">
+              {folderNavigation}
+            </div>,
+            navRailExtras.target,
+          )
+        : null}
+
+      <nav
+        aria-label="Breadcrumb"
+        data-testid="library-breadcrumb"
+        className="flex min-w-0 flex-wrap items-center gap-1.5 font-mono text-[11px] uppercase tracking-[0.12em] text-[var(--color-muted)]"
+      >
+        <Link to="/" className="hover:text-[var(--color-accent)] hover:underline">
+          Library
+        </Link>
+        <span aria-hidden="true">/</span>
+        {selectedFolderPath ? (
+          <span aria-current="page" className="min-w-0 truncate text-[var(--color-ink)]">
+            {selectedFolderPath}
+          </span>
+        ) : (
+          <span aria-current="page" className="text-[var(--color-ink)]">All artifacts</span>
+        )}
+      </nav>
+
+      <div className="flex flex-wrap items-end gap-3">
+        <h1 className="text-[34px] leading-none text-[var(--color-ink)]">Artifacts</h1>
+        <div className="ml-auto flex min-w-0 flex-1 items-center gap-2 sm:flex-none">
+          <div className="relative min-w-0 flex-1 sm:w-64 sm:flex-none">
+            <Search
+              className="pointer-events-none absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-[var(--color-muted)]"
+              aria-hidden="true"
+            />
+            <label className="sr-only" htmlFor="gallery-search">
+              Search artifacts
+            </label>
+            <input
+              id="gallery-search"
+              value={query}
+              onChange={(event) => setQuery(event.target.value)}
+              placeholder="Search title or content"
+              className="h-10 w-full border border-[var(--color-line)] bg-[var(--color-surface)] pl-9 pr-3 text-sm text-[var(--color-ink)]"
+            />
+          </div>
           <button
             type="button"
             onClick={() => setCreating(true)}
-            className="border border-[var(--color-ink)] bg-[var(--color-ink)] px-4 py-2 text-sm font-medium text-[var(--color-ink-inverted)] hover:bg-[var(--color-ink-soft)]"
+            data-testid="library-create"
+            className="inline-flex h-10 shrink-0 items-center gap-1.5 rounded-[var(--radius-control)] border border-[var(--color-primary)] bg-[var(--color-primary)] px-3.5 text-sm font-medium text-[var(--color-on-primary)] hover:bg-[var(--color-primary-strong)]"
           >
             New artifact
           </button>
         </div>
       </div>
+
+      {showSetup ? (
+        <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            className="inline-flex min-h-[36px] items-center border border-[var(--color-line)] bg-[var(--color-surface)] px-3 text-xs text-[var(--color-ink-soft)] hover:bg-[var(--color-surface-hover)] hover:text-[var(--color-ink)]"
+            ref={guideToggle}
+            aria-expanded={Boolean(guideOpen)}
+            onClick={() => toggleGuide(!guideOpen)}
+          >
+            {guideOpen ? 'Hide guide' : 'Getting started'}
+          </button>
+        </div>
+      ) : null}
 
       {sharingChanged && scope !== 'shared' ? (
         <p role="status" className="text-sm">Sharing changed.{' '}
@@ -804,244 +885,232 @@ export function GalleryPage({ me, baseUrl }: PageProps) {
         </Suspense>
       ) : null}
 
-      <div className="grid gap-4 lg:grid-cols-[17rem_minmax(0,1fr)]">
-        <FolderTree
-          folders={folders}
-          selectedFolder={selectedFolder}
-          onOpenFolder={openFolder}
-          newFolderName={newFolderName}
-          onNewFolderName={setNewFolderName}
-          onCreateFolder={(parentId, name) => createFolder(parentId ?? null, name)}
-          selected={selected}
-          grantEmail={grantEmail}
-          onGrantEmail={setGrantEmail}
-          grantRole={grantRole}
-          onGrantRole={setGrantRole}
-          onGrantFolder={() => void grantFolder()}
-          onRevokeFolderGrant={(folderId, principal) => revokeFolderGrant(folderId, principal)}
-          onRenameFolder={(folderId, name) => renameFolder(folderId, name)}
-          onDeleteFolder={(folderId) => deleteFolder(folderId)}
-          activeDrag={activeDrag}
-          onDragChange={setActiveDrag}
-          onDropArtifact={(slug, folderId) => dropArtifactToFolder(slug, folderId)}
-          onDropFolder={(folderId, parentId) => dropFolderToParent(folderId, parentId)}
+      <section className="min-w-0" aria-label="Artifacts">
+        <ScopeTabs
+          tabs={tabs}
+          active={scope}
+          onSelect={setScope}
+          folderLabel={selectedFolderPath}
+          count={items.length}
+          view={view}
+          onView={switchView}
         />
 
-        <div className="min-w-0 border border-[var(--color-line)] bg-[var(--color-surface)]">
-          <ScopeTabs
-            tabs={tabs}
-            active={scope}
-            onSelect={setScope}
-            folderLabel={
-              scope === 'folder' && selected
-                ? (() => {
-                    const byId = new Map(folders.map((f) => [f.id, f]));
-                    const parts: string[] = [selected.name];
-                    let cursor = selected.parent_id;
-                    let guard = 0;
-                    while (cursor && guard < 32) {
-                      const parent = byId.get(cursor);
-                      if (!parent) break;
-                      parts.unshift(parent.name);
-                      cursor = parent.parent_id;
-                      guard += 1;
-                    }
-                    return parts.join(' / ');
-                  })()
-                : null
-            }
-            view={view}
-            onView={switchView}
+        <div className="flex flex-wrap items-center gap-2 border-b border-[var(--color-line)] py-2">
+          <button
+            type="button"
+            className="inline-flex min-h-[36px] items-center gap-1.5 border border-[var(--color-line)] bg-[var(--color-surface)] px-2.5 text-sm text-[var(--color-ink-soft)] hover:bg-[var(--color-surface-hover)] hover:text-[var(--color-ink)] lg:hidden"
+            data-testid="library-folders-toggle"
+            aria-haspopup="dialog"
+            aria-expanded={foldersOpen}
+            onClick={() => setFoldersOpen(true)}
+          >
+            <Folder className="h-3.5 w-3.5" aria-hidden="true" />
+            Folders
+          </button>
+          <label className="sr-only" htmlFor="gallery-type">
+            Filter by type
+          </label>
+          <CurioSelect
+            id="gallery-type"
+            aria-label="Filter by type"
+            value={type}
+            onChange={(val) => setType(val)}
+            options={[
+              { value: '', label: 'All types' },
+              ...Object.entries(TYPE_LABELS).map(([value, label]) => ({ value, label })),
+            ]}
+            className="text-sm"
           />
-
-          <div className="flex flex-wrap items-center gap-2 border-b border-[var(--color-line)] p-2">
-            <label className="sr-only" htmlFor="gallery-search">
-              Search artifacts
-            </label>
-            <input
-              id="gallery-search"
-              value={query}
-              onChange={(event) => setQuery(event.target.value)}
-              placeholder="Search title or content"
-              className="w-56 border border-[var(--color-line)] px-3 py-1.5 text-sm"
-            />
-            <label className="sr-only" htmlFor="gallery-type">
-              Filter by type
-            </label>
-            <CurioSelect
-              id="gallery-type"
-              aria-label="Filter by type"
-              value={type}
-              onChange={(val) => setType(val)}
-              options={[
-                { value: '', label: 'All types' },
-                ...Object.entries(TYPE_LABELS).map(([value, label]) => ({ value, label })),
-              ]}
-              className="text-sm"
-            />
-            <label className="sr-only" htmlFor="gallery-tag">
-              Filter by tag
-            </label>
-            <input
-              id="gallery-tag"
-              list="gallery-tag-options"
-              value={tag}
-              onChange={(event) => setTag(event.target.value)}
-              placeholder="Tag"
-              className="w-28 border border-[var(--color-line)] px-3 py-1.5 text-sm"
-            />
-            <datalist id="gallery-tag-options">
-              {knownTags.map((value) => (
-                <option key={value} value={value} />
-              ))}
-            </datalist>
+          <label className="sr-only" htmlFor="gallery-tag">
+            Filter by tag
+          </label>
+          <input
+            id="gallery-tag"
+            list="gallery-tag-options"
+            value={tag}
+            onChange={(event) => setTag(event.target.value)}
+            placeholder="Tag"
+            className="h-9 w-28 border border-[var(--color-line)] bg-[var(--color-surface)] px-2.5 text-sm"
+          />
+          <datalist id="gallery-tag-options">
+            {knownTags.map((value) => (
+              <option key={value} value={value} />
+            ))}
+          </datalist>
+          <button
+            type="button"
+            aria-pressed={starredOnly}
+            onClick={() => setStarredOnly((current) => !current)}
+            className={`h-9 border px-2.5 text-sm ${
+              starredOnly
+                ? 'border-[var(--color-warning)] bg-[var(--color-warning-soft)] text-[var(--color-warning)]'
+                : 'border-[var(--color-line)] bg-[var(--color-surface)] hover:bg-[var(--color-surface-hover)]'
+            }`}
+          >
+            ★ Starred
+          </button>
+          {filtersActive ? (
             <button
               type="button"
-              aria-pressed={starredOnly}
-              onClick={() => setStarredOnly((current) => !current)}
-              className={`border px-2 py-1.5 text-sm ${
-                starredOnly
-                  ? 'border-[var(--color-warning)] bg-[var(--color-warning-soft)] text-[var(--color-warning)]'
-                  : 'border-[var(--color-line)]'
-              }`}
+              onClick={clearFilters}
+              className="h-9 border border-[var(--color-line)] bg-[var(--color-surface)] px-2.5 text-sm text-[var(--color-ink-soft)] hover:bg-[var(--color-surface-hover)]"
             >
-              ★ Starred
+              Clear filters
             </button>
-            {filtersActive ? (
-              <button
-                type="button"
-                onClick={clearFilters}
-                className="border border-[var(--color-line)] px-2 py-1.5 text-sm text-[var(--color-ink-soft)] hover:bg-[var(--color-surface-hover)]"
-              >
-                Clear filters
-              </button>
-            ) : null}
-          </div>
-
-          {error ? (
-            <p className="p-4 text-sm text-[var(--color-danger)]" role="alert">
-              {error}
-            </p>
           ) : null}
-          {notice ? (
-            <p className="p-4 text-sm text-[var(--color-success)]" role="status">
-              {notice}
-            </p>
-          ) : null}
-
-          {loading && items.length === 0 ? (
-            <div className="p-4">
-              {view === 'grid' ? (
-                <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-3">
-                  <SkeletonCard />
-                  <SkeletonCard />
-                  <SkeletonCard />
-                </div>
-              ) : (
-                <div className="divide-y divide-[var(--color-line)]">
-                  <SkeletonRow />
-                  <SkeletonRow />
-                  <SkeletonRow />
-                  <SkeletonRow />
-                </div>
-              )}
-            </div>
-          ) : items.length === 0 && !loading ? (
-            <div className="p-6">
-              <ScopeEmptyState
-                copy={emptyStateForScope(scope, filtersActive)}
-                onNewArtifact={() => setCreating(true)}
-                onClearFilters={clearFilters}
-                onViewOwned={() => setScope('mine')}
-              />
-            </div>
-          ) : view === 'grid' ? (
-            <ul className="curio-gallery-grid grid gap-3 p-4 sm:grid-cols-2 xl:grid-cols-3">
-              {sortedItems.map((artifact) => (
-                <ArtifactCard
-                  key={artifact.slug}
-                  artifact={artifact}
-                  folderPath={artifact.folder_id ? folderPathById.get(artifact.folder_id) ?? null : null}
-                  onOpenFolder={openFolder}
-                  onToggleStar={() => void toggleStar(artifact)}
-                  onDuplicate={() => void duplicate(artifact.slug)}
-                  onSaveAsTemplate={() => setTemplateSource(artifact)}
-                  moveTargets={ownedFolderTargets}
-                  onMoveToFolder={(slug, folderId) => void dropArtifactToFolder(slug, folderId)}
-                  onDelete={requestDeleteArtifact}
-                  fileTarget={selected && scope !== 'folder' ? selected : null}
-                  onFile={() => void fileSelected(artifact.slug)}
-                  isDragging={activeDrag?.kind === 'artifact' && activeDrag.slug === artifact.slug}
-                  onDragStart={() => setActiveDrag({ kind: 'artifact', slug: artifact.slug, title: artifact.title })}
-                  onDragEnd={() => setActiveDrag(null)}
-                />
-              ))}
-            </ul>
-          ) : (
-            <ArtifactTable
-              items={sortedItems}
-              folderPathById={folderPathById}
-              onOpenFolder={openFolder}
-              sort={sort}
-              onSort={(column) =>
-                setSort((current) =>
-                  current.column === column
-                    ? { column, direction: current.direction === 'asc' ? 'desc' : 'asc' }
-                    : { column, direction: 'asc' },
-                )
-              }
-              selectedSlugs={selectedSlugs}
-              onToggleSelect={(slug) =>
-                setSelectedSlugs((current) => {
-                  const next = new Set(current);
-                  if (next.has(slug)) next.delete(slug);
-                  else next.add(slug);
-                  return next;
-                })
-              }
-              onSelectAll={(selectAll) =>
-                setSelectedSlugs(selectAll ? new Set(items.map((item) => item.slug)) : new Set())
-              }
-              onToggleStar={(artifact) => void toggleStar(artifact)}
-              onDuplicate={(slug) => void duplicate(slug)}
-              onSaveAsTemplate={(artifact) => setTemplateSource(artifact)}
-              moveTargets={ownedFolderTargets}
-              onMoveToFolder={(slug, folderId) => void dropArtifactToFolder(slug, folderId)}
-              onDelete={requestDeleteArtifact}
-              fileTarget={selected && scope !== 'folder' ? selected : null}
-              onFile={(slug) => void fileSelected(slug)}
-              activeDrag={activeDrag}
-              onDragChange={setActiveDrag}
-            />
-          )}
-
-          {selectedSlugs.size > 0 && view === 'table' ? (
-            <BulkActionBar
-              count={selectedSlugs.size}
-              busy={bulkBusy}
-              tagDraft={bulkTagDraft}
-              onTagDraft={setBulkTagDraft}
-              moveTargets={ownedFolderTargets}
-              onMoveToFolder={(folderId) => void bulkMoveToFolder(folderId)}
-              onAddTag={() => void bulkAddTag()}
-              onClear={() => setSelectedSlugs(new Set())}
-            />
-          ) : null}
-
-          <div className="flex items-center justify-between border-t border-[var(--color-line)] p-3 text-sm">
-            <span className="text-[var(--color-muted)]">{loading ? 'Loading…' : `${items.length} shown`}</span>
-            {cursor ? (
-              <button
-                type="button"
-                onClick={() => void load(cursor, true)}
-                className="border border-[var(--color-line)] px-3 py-1.5 hover:bg-[var(--color-surface-hover)]"
-              >
-                Load more
-              </button>
-            ) : null}
-          </div>
         </div>
-      </div>
+
+        {error ? (
+          <p className="p-4 text-sm text-[var(--color-danger)]" role="alert">
+            {error}
+          </p>
+        ) : null}
+        {notice ? (
+          <p className="p-4 text-sm text-[var(--color-success)]" role="status">
+            {notice}
+          </p>
+        ) : null}
+
+        {loading && items.length === 0 ? (
+          <div className="py-4">
+            {view === 'grid' ? (
+              <div className="grid grid-cols-1 gap-[17px] md:grid-cols-2 xl:grid-cols-3">
+                <SkeletonCard />
+                <SkeletonCard />
+                <SkeletonCard />
+              </div>
+            ) : (
+              <div className="divide-y divide-[var(--color-line)]">
+                <SkeletonRow />
+                <SkeletonRow />
+                <SkeletonRow />
+                <SkeletonRow />
+              </div>
+            )}
+          </div>
+        ) : items.length === 0 && !loading ? (
+          <div className="py-6">
+            <ScopeEmptyState
+              copy={emptyStateForScope(scope, filtersActive)}
+              onNewArtifact={() => setCreating(true)}
+              onClearFilters={clearFilters}
+              onViewOwned={() => setScope('mine')}
+            />
+          </div>
+        ) : view === 'grid' ? (
+          <ul
+            className="curio-gallery-grid grid grid-cols-1 gap-[17px] py-4 md:grid-cols-2 xl:grid-cols-3"
+            data-testid="library-grid"
+          >
+            {sortedItems.map((artifact) => (
+              <ArtifactCard
+                key={artifact.slug}
+                artifact={artifact}
+                folderPath={artifact.folder_id ? folderPathById.get(artifact.folder_id) ?? null : null}
+                onOpenFolder={openFolder}
+                onToggleStar={() => void toggleStar(artifact)}
+                onDuplicate={() => void duplicate(artifact.slug)}
+                onSaveAsTemplate={() => setTemplateSource(artifact)}
+                moveTargets={ownedFolderTargets}
+                onMoveToFolder={(slug, folderId) => void dropArtifactToFolder(slug, folderId)}
+                onDelete={requestDeleteArtifact}
+                fileTarget={selected && scope !== 'folder' ? selected : null}
+                onFile={() => void fileSelected(artifact.slug)}
+                isDragging={activeDrag?.kind === 'artifact' && activeDrag.slug === artifact.slug}
+                onDragStart={() => setActiveDrag({ kind: 'artifact', slug: artifact.slug, title: artifact.title })}
+                onDragEnd={() => setActiveDrag(null)}
+              />
+            ))}
+          </ul>
+        ) : (
+          <ArtifactTable
+            items={sortedItems}
+            folderPathById={folderPathById}
+            onOpenFolder={openFolder}
+            sort={sort}
+            onSort={(column) =>
+              setSort((current) =>
+                current.column === column
+                  ? { column, direction: current.direction === 'asc' ? 'desc' : 'asc' }
+                  : { column, direction: 'asc' },
+              )
+            }
+            selectedSlugs={selectedSlugs}
+            onToggleSelect={(slug) =>
+              setSelectedSlugs((current) => {
+                const next = new Set(current);
+                if (next.has(slug)) next.delete(slug);
+                else next.add(slug);
+                return next;
+              })
+            }
+            onSelectAll={(selectAll) =>
+              setSelectedSlugs(selectAll ? new Set(items.map((item) => item.slug)) : new Set())
+            }
+            onToggleStar={(artifact) => void toggleStar(artifact)}
+            onDuplicate={(slug) => void duplicate(slug)}
+            onSaveAsTemplate={(artifact) => setTemplateSource(artifact)}
+            moveTargets={ownedFolderTargets}
+            onMoveToFolder={(slug, folderId) => void dropArtifactToFolder(slug, folderId)}
+            onDelete={requestDeleteArtifact}
+            fileTarget={selected && scope !== 'folder' ? selected : null}
+            onFile={(slug) => void fileSelected(slug)}
+            activeDrag={activeDrag}
+            onDragChange={setActiveDrag}
+          />
+        )}
+
+        {selectedSlugs.size > 0 && view === 'table' ? (
+          <BulkActionBar
+            count={selectedSlugs.size}
+            busy={bulkBusy}
+            tagDraft={bulkTagDraft}
+            onTagDraft={setBulkTagDraft}
+            moveTargets={ownedFolderTargets}
+            onMoveToFolder={(folderId) => void bulkMoveToFolder(folderId)}
+            onAddTag={() => void bulkAddTag()}
+            onClear={() => setSelectedSlugs(new Set())}
+          />
+        ) : null}
+
+        <div className="flex items-center justify-between border-t border-[var(--color-line)] py-3 text-sm">
+          <span className="text-[var(--color-muted)]">{loading ? 'Loading…' : `${items.length} shown`}</span>
+          {cursor ? (
+            <button
+              type="button"
+              onClick={() => void load(cursor, true)}
+              className="border border-[var(--color-line)] bg-[var(--color-surface)] px-3 py-1.5 hover:bg-[var(--color-surface-hover)]"
+            >
+              Load more
+            </button>
+          ) : null}
+        </div>
+      </section>
+
+      {!isLg ? (
+        <Dialog.Root open={foldersOpen} onOpenChange={setFoldersOpen}>
+          <Dialog.Portal>
+            <Dialog.Overlay className="curio-overlay-in fixed inset-0 z-40 bg-black/40" />
+            <Dialog.Content
+              className="curio-drawer-in-left safe-bottom curio-scrollbar fixed inset-y-0 left-0 z-50 flex w-[min(21rem,90vw)] flex-col overflow-y-auto border-r border-[var(--color-line)] bg-[var(--color-surface)] p-4 focus:outline-none"
+              data-testid="library-folder-drawer"
+              aria-describedby={undefined}
+            >
+              <div className="mb-3 flex items-center justify-between border-b border-[var(--color-line)] pb-2">
+                <Dialog.Title className="text-base text-[var(--color-ink)]">Folders</Dialog.Title>
+                <Dialog.Close
+                  className="grid h-8 w-8 place-items-center text-[var(--color-muted)] hover:bg-[var(--color-surface-hover)]"
+                  aria-label="Close folders"
+                >
+                  <span aria-hidden="true">✕</span>
+                </Dialog.Close>
+              </div>
+              {folderNavigation}
+            </Dialog.Content>
+          </Dialog.Portal>
+        </Dialog.Root>
+      ) : null}
 
       {templateSource ? (
         <Suspense fallback={null}>
@@ -1145,6 +1214,7 @@ function ScopeTabs({
   active,
   onSelect,
   folderLabel,
+  count,
   view,
   onView,
 }: {
@@ -1152,6 +1222,7 @@ function ScopeTabs({
   active: Scope;
   onSelect: (scope: Scope) => void;
   folderLabel: string | null;
+  count: number;
   view: GalleryView;
   onView: (view: GalleryView) => void;
 }) {
@@ -1170,7 +1241,7 @@ function ScopeTabs({
   };
 
   return (
-    <div className="flex flex-wrap items-center gap-2 border-b border-[var(--color-line)] p-2">
+    <div className="flex flex-wrap items-center gap-2 border-b border-[var(--color-line)] py-2">
       <div role="tablist" aria-label="Artifact scopes" className="flex flex-wrap items-center gap-1">
         {tabs.map((tab, index) => (
           <button
@@ -1183,10 +1254,10 @@ function ScopeTabs({
             tabIndex={active === tab.id ? 0 : -1}
             onClick={() => onSelect(tab.id)}
             onKeyDown={(event) => onTabKeyDown(event, index)}
-            className={`px-3 py-1.5 text-sm ${
+            className={`rounded-[var(--radius-control)] px-3 py-1.5 text-sm ${
               active === tab.id
-                ? 'bg-[var(--color-ink)] text-[var(--color-ink-inverted)]'
-                : 'text-[var(--color-ink-soft)] hover:bg-[var(--color-surface-hover)]'
+                ? 'bg-[var(--color-tint)] font-medium text-[var(--color-accent)]'
+                : 'text-[var(--color-ink-soft)] hover:bg-[var(--color-surface-hover)] hover:text-[var(--color-ink)]'
             }`}
           >
             {tab.label}
@@ -1196,15 +1267,18 @@ function ScopeTabs({
           <span className="border border-[var(--color-line)] bg-[var(--color-surface-weak)] px-2 py-1 font-mono text-xs text-[var(--color-ink-soft)]">Folder: {folderLabel}</span>
         ) : null}
       </div>
-      <div className="ml-auto flex items-center gap-1" role="group" aria-label="Gallery view">
+      <div className="ml-auto flex items-center gap-2" role="group" aria-label="Gallery view">
+        <span data-testid="library-count" className="font-mono text-[11px] tabular-nums text-[var(--color-muted)]">
+          {count} shown
+        </span>
         <button
           type="button"
           aria-pressed={view === 'grid'}
           aria-label="▦ Grid view"
           onClick={() => onView('grid')}
-          className={`inline-flex items-center gap-1.5 border px-2 py-1.5 text-sm ${
+          className={`inline-flex items-center gap-1.5 rounded-[var(--radius-control)] border px-2 py-1.5 text-sm ${
             view === 'grid'
-              ? 'border-[var(--color-ink)] bg-[var(--color-ink)] font-medium text-[var(--color-ink-inverted)]'
+              ? 'border-[var(--color-accent)] bg-[var(--color-tint)] font-medium text-[var(--color-accent)]'
               : 'border-[var(--color-line)] text-[var(--color-ink-soft)] hover:bg-[var(--color-surface-hover)]'
           }`}
         >
@@ -1216,9 +1290,9 @@ function ScopeTabs({
           aria-pressed={view === 'table'}
           aria-label="☰ Table view"
           onClick={() => onView('table')}
-          className={`inline-flex items-center gap-1.5 border px-2 py-1.5 text-sm ${
+          className={`inline-flex items-center gap-1.5 rounded-[var(--radius-control)] border px-2 py-1.5 text-sm ${
             view === 'table'
-              ? 'border-[var(--color-ink)] bg-[var(--color-ink)] font-medium text-[var(--color-ink-inverted)]'
+              ? 'border-[var(--color-accent)] bg-[var(--color-tint)] font-medium text-[var(--color-accent)]'
               : 'border-[var(--color-line)] text-[var(--color-ink-soft)] hover:bg-[var(--color-surface-hover)]'
           }`}
         >
@@ -1312,6 +1386,7 @@ function ArtifactCard({
   onDragEnd: () => void;
 }) {
   const canDrag = artifact.role === 'owner';
+  const typeLabel = TYPE_LABELS[artifact.type] ?? artifact.type;
   return (
     <li
       draggable={canDrag}
@@ -1329,129 +1404,140 @@ function ArtifactCard({
       }}
       onDragEnd={onDragEnd}
       data-testid={`artifact-card-${artifact.slug}`}
-      className={`flex flex-col gap-2 border border-[var(--color-line)] bg-[var(--color-surface)] p-4 transition-colors hover:border-[var(--color-line-strong)] ${
+      className={`library-card curio-card flex flex-col overflow-hidden border border-[var(--color-line)] ${
         canDrag ? 'cursor-grab active:cursor-grabbing' : ''
       } ${isDragging ? 'opacity-50' : ''}`}
     >
-      {/* Utility row keeps the grip, icon, metadata, and star on one line; the title sits
-          underneath at full card width so long names wrap to two lines instead of being
-          squeezed into a narrow truncating strip between the icon and the star. */}
-      <div className="flex items-center gap-2">
-        {canDrag ? (
-          <GripVertical className="h-3.5 w-3.5 shrink-0 text-[var(--color-faint)]" aria-hidden="true" />
-        ) : null}
-        <span
-          aria-hidden="true"
-          className="grid h-9 w-9 shrink-0 place-items-center border border-[var(--color-line)] bg-[var(--color-surface-weak)] font-mono text-sm text-[var(--color-ink)]"
-        >
-          {artifact.icon ?? typeGlyph(artifact.type)}
-        </span>
-        <p className="min-w-0 flex-1 truncate text-xs text-[var(--color-muted)]">
-          <span className="border border-[var(--color-line)] bg-[var(--color-surface-weak)] px-1.5 py-0.5 font-mono text-[11px] uppercase tracking-wide text-[var(--color-ink-soft)]">
-            {TYPE_LABELS[artifact.type] ?? artifact.type}
-          </span>{' '}
-          · <span className="font-mono">v{artifact.current_version}</span> · {formatRelative(artifact.updated_at)}
-        </p>
+      <div className="relative">
+        <ArtifactArtwork artifact={artifact} glyph={artifact.icon ?? typeGlyph(artifact.type)} />
+        <div className="absolute left-2 top-2 flex items-center gap-1">
+          {canDrag ? (
+            <span
+              aria-hidden="true"
+              className="grid h-7 w-7 place-items-center rounded-[var(--radius-control)] border border-[var(--color-line)] bg-[var(--color-surface)] text-[var(--color-faint)]"
+            >
+              <GripVertical className="h-3.5 w-3.5" />
+            </span>
+          ) : null}
+        </div>
         <button
           type="button"
           onClick={onToggleStar}
           aria-pressed={Boolean(artifact.starred)}
           aria-label={artifact.starred ? `Unstar ${artifact.title}` : `Star ${artifact.title}`}
           data-touch-target
-          className={`grid min-h-[44px] min-w-[44px] shrink-0 place-items-center border text-sm sm:h-9 sm:w-9 sm:min-h-0 sm:min-w-0 ${
+          className={`absolute right-2 top-2 grid min-h-[44px] min-w-[44px] place-items-center rounded-[var(--radius-control)] border text-sm sm:h-9 sm:w-9 sm:min-h-0 sm:min-w-0 ${
             artifact.starred
               ? 'border-[var(--color-warning)] bg-[var(--color-warning-soft)] text-[var(--color-warning)]'
-              : 'border-[var(--color-line)]'
+              : 'border-[var(--color-line)] bg-[var(--color-surface)] text-[var(--color-ink-soft)]'
           }`}
         >
           {artifact.starred ? '★' : '☆'}
         </button>
       </div>
 
-      <Link
-        to={`/a/${artifact.slug}`}
-        title={artifact.title}
-        className="line-clamp-2 break-words font-mono text-sm font-medium text-[var(--color-ink)] hover:underline"
-      >
-        {artifact.title}
-      </Link>
+      <div className="flex flex-1 flex-col gap-2 p-3.5">
+        <Link
+          to={`/a/${artifact.slug}`}
+          title={artifact.title}
+          className="library-card-title line-clamp-2 break-words text-[16px] font-semibold leading-snug text-[var(--color-ink)] hover:text-[var(--color-accent)]"
+        >
+          {artifact.title}
+        </Link>
 
-      {artifact.description ? (
-        <p className="line-clamp-2 text-xs text-[var(--color-muted)]">{artifact.description}</p>
-      ) : null}
+        {artifact.description ? (
+          <p className="line-clamp-2 text-xs text-[var(--color-muted)]">{artifact.description}</p>
+        ) : null}
 
-      <div className="flex flex-wrap items-center gap-1">
-        {folderPath && artifact.folder_id ? (
-          <button
-            type="button"
-            onClick={() => onOpenFolder(artifact.folder_id ?? null)}
-            title={`In folder: ${folderPath}`}
-            data-testid="artifact-folder-badge"
-            className="inline-flex max-w-full items-center gap-1 border border-[var(--color-line-strong)] bg-[var(--color-surface-weak)] px-2 py-0.5 font-mono text-[11px] text-[var(--color-ink)] hover:bg-[var(--color-surface-hover)]"
-          >
-            <Folder className="h-3 w-3 shrink-0 text-[var(--color-muted)]" aria-hidden="true" />
-            <span className="truncate">{folderPath}</span>
-          </button>
-        ) : null}
-        {artifact.is_template ? (
-          <span
-            data-testid="artifact-template-badge"
-            className="border border-[var(--color-line-strong)] bg-[var(--color-surface-weak)] px-2 py-0.5 font-mono text-[11px] uppercase tracking-wide text-[var(--color-ink)]"
-          >
-            {artifact.template_visibility === 'workspace' ? 'Workspace template' : 'Template'}
-            {artifact.template_category ? ` · ${artifact.template_category}` : ''}
-          </span>
-        ) : null}
-        {artifact.public ? (
-          <span className="border border-[var(--color-warning)] bg-[var(--color-warning-soft)] px-2 py-0.5 font-mono text-[11px] uppercase tracking-wide text-[var(--color-warning)]">
-            Public
-          </span>
-        ) : null}
-        {artifact.expires_at ? (
-          <span
-            data-testid="artifact-expiry-badge"
-            className="border border-[var(--color-warning)] bg-[var(--color-warning-soft)] px-2 py-0.5 font-mono text-[11px] uppercase tracking-wide text-[var(--color-warning)]"
-          >
-            Expires {new Date(artifact.expires_at).toLocaleDateString()}
-          </span>
-        ) : null}
-        {artifact.legal_hold ? (
-          <span className="border border-[var(--color-danger)] bg-[var(--color-danger-soft)] px-2 py-0.5 font-mono text-[11px] uppercase tracking-wide text-[var(--color-danger)]">
-            Legal hold
-          </span>
-        ) : null}
-        {artifact.role && artifact.role !== 'owner' ? (
-          <span className="border border-[var(--color-line)] px-2 py-0.5 font-mono text-[11px] uppercase tracking-wide text-[var(--color-ink-soft)]">
-            Shared
-          </span>
-        ) : null}
-        {artifact.forked_from ? (
-          <span className="border border-[var(--color-line)] px-2 py-0.5 font-mono text-[11px] uppercase tracking-wide text-[var(--color-ink-soft)]">
-            fork
-          </span>
-        ) : null}
-        {(artifact.tags ?? []).slice(0, 4).map((value) => (
-          <span
-            key={value}
-            className="border border-[var(--color-line)] bg-[var(--color-surface-weak)] px-2 py-0.5 font-mono text-xs text-[var(--color-ink-soft)]"
-          >
-            #{value}
-          </span>
-        ))}
-      </div>
+        <p className="flex flex-wrap items-center gap-x-1.5 gap-y-1 font-mono text-[11px] text-[var(--color-muted)]">
+          <span className="uppercase tracking-[0.1em] text-[var(--color-ink-soft)]">{typeLabel}</span>
+          <span aria-hidden="true">·</span>
+          <span>v{artifact.current_version}</span>
+          <span aria-hidden="true">·</span>
+          <span>{formatRelative(artifact.updated_at)}</span>
+          {artifact.owner_email ? (
+            <>
+              <span aria-hidden="true">·</span>
+              <span className="min-w-0 truncate" title={artifact.owner_email}>
+                {artifact.role === 'owner' ? 'You' : artifact.owner_email}
+              </span>
+            </>
+          ) : null}
+        </p>
 
-      <div className="mt-auto flex items-center justify-between gap-2 pt-1">
-        <code className="hidden truncate text-xs text-[var(--color-muted)] sm:inline">{artifact.slug}</code>
-        <RowActions
-          artifact={artifact}
-          moveTargets={moveTargets}
-          onMoveToFolder={onMoveToFolder}
-          onDelete={onDelete}
-          onDuplicate={onDuplicate}
-          onSaveAsTemplate={onSaveAsTemplate}
-          fileTarget={fileTarget}
-          onFile={onFile}
-        />
+        <div className="flex flex-wrap items-center gap-1">
+          {folderPath && artifact.folder_id ? (
+            <button
+              type="button"
+              onClick={() => onOpenFolder(artifact.folder_id ?? null)}
+              title={`In folder: ${folderPath}`}
+              data-testid="artifact-folder-badge"
+              className="inline-flex max-w-full items-center gap-1 rounded-[var(--radius-control)] border border-[var(--color-line-strong)] bg-[var(--color-surface-weak)] px-2 py-0.5 font-mono text-[11px] text-[var(--color-ink)] hover:bg-[var(--color-surface-hover)]"
+            >
+              <Folder className="h-3 w-3 shrink-0 text-[var(--color-muted)]" aria-hidden="true" />
+              <span className="truncate">{folderPath}</span>
+            </button>
+          ) : null}
+          {artifact.is_template ? (
+            <span
+              data-testid="artifact-template-badge"
+              className="border border-[var(--color-line-strong)] bg-[var(--color-surface-weak)] px-2 py-0.5 font-mono text-[11px] uppercase tracking-wide text-[var(--color-ink)]"
+            >
+              {artifact.template_visibility === 'workspace' ? 'Workspace template' : 'Template'}
+              {artifact.template_category ? ` · ${artifact.template_category}` : ''}
+            </span>
+          ) : null}
+          {artifact.public ? (
+            <span className="border border-[var(--color-warning)] bg-[var(--color-warning-soft)] px-2 py-0.5 font-mono text-[11px] uppercase tracking-wide text-[var(--color-warning)]">
+              Public
+            </span>
+          ) : null}
+          {artifact.expires_at ? (
+            <span
+              data-testid="artifact-expiry-badge"
+              className="border border-[var(--color-warning)] bg-[var(--color-warning-soft)] px-2 py-0.5 font-mono text-[11px] uppercase tracking-wide text-[var(--color-warning)]"
+            >
+              Expires {new Date(artifact.expires_at).toLocaleDateString()}
+            </span>
+          ) : null}
+          {artifact.legal_hold ? (
+            <span className="border border-[var(--color-danger)] bg-[var(--color-danger-soft)] px-2 py-0.5 font-mono text-[11px] uppercase tracking-wide text-[var(--color-danger)]">
+              Legal hold
+            </span>
+          ) : null}
+          {artifact.role && artifact.role !== 'owner' ? (
+            <span className="border border-[var(--color-line)] px-2 py-0.5 font-mono text-[11px] uppercase tracking-wide text-[var(--color-ink-soft)]">
+              Shared
+            </span>
+          ) : null}
+          {artifact.forked_from ? (
+            <span className="border border-[var(--color-line)] px-2 py-0.5 font-mono text-[11px] uppercase tracking-wide text-[var(--color-ink-soft)]">
+              fork
+            </span>
+          ) : null}
+          {(artifact.tags ?? []).slice(0, 4).map((value) => (
+            <span
+              key={value}
+              className="border border-[var(--color-line)] bg-[var(--color-surface-weak)] px-2 py-0.5 font-mono text-xs text-[var(--color-ink-soft)]"
+            >
+              #{value}
+            </span>
+          ))}
+        </div>
+
+        <div className="mt-auto flex items-center justify-between gap-2 pt-1">
+          <code className="hidden truncate text-xs text-[var(--color-muted)] sm:inline">{artifact.slug}</code>
+          <RowActions
+            artifact={artifact}
+            moveTargets={moveTargets}
+            onMoveToFolder={onMoveToFolder}
+            onDelete={onDelete}
+            onDuplicate={onDuplicate}
+            onSaveAsTemplate={onSaveAsTemplate}
+            fileTarget={fileTarget}
+            onFile={onFile}
+          />
+        </div>
       </div>
     </li>
   );
@@ -1554,6 +1640,8 @@ function ArtifactTable({
           {items.map((artifact) => {
             const canDrag = artifact.role === 'owner';
             const dragging = activeDrag?.kind === 'artifact' && activeDrag.slug === artifact.slug;
+            const folderPath = artifact.folder_id ? folderPathById.get(artifact.folder_id) ?? null : null;
+            const depth = folderPath ? folderPath.split(' / ').length - 1 : 0;
             return (
             <tr
               key={artifact.slug}
@@ -1581,7 +1669,7 @@ function ArtifactTable({
                   className="min-h-[22px] min-w-[22px]"
                 />
               </td>
-              <td className="max-w-[16rem] p-2">
+              <td className="max-w-[18rem] p-2" style={depth > 0 ? { paddingLeft: `${8 + depth * 14}px` } : undefined}>
                 <div className="flex items-center gap-2">
                   <button
                     type="button"
@@ -1597,15 +1685,29 @@ function ArtifactTable({
                   >
                     {artifact.starred ? '★' : '☆'}
                   </button>
-                  <Link
-                    to={`/a/${artifact.slug}`}
-                    title={artifact.title}
-                    onMouseEnter={preloadArtifactPage}
-                    onFocus={preloadArtifactPage}
-                    className="min-w-0 truncate font-mono text-[var(--color-ink)] hover:underline"
-                  >
-                    {artifact.title}
-                  </Link>
+                  <div className="min-w-0">
+                    <Link
+                      to={`/a/${artifact.slug}`}
+                      title={artifact.title}
+                      onMouseEnter={preloadArtifactPage}
+                      onFocus={preloadArtifactPage}
+                      className="block truncate text-[16px] font-semibold text-[var(--color-ink)] hover:text-[var(--color-accent)] hover:underline"
+                    >
+                      {artifact.title}
+                    </Link>
+                    {folderPath ? (
+                      <button
+                        type="button"
+                        onClick={() => onOpenFolder(artifact.folder_id ?? null)}
+                        title={`In folder: ${folderPath}`}
+                        data-testid="artifact-folder-badge"
+                        className="mt-0.5 inline-flex max-w-[14rem] items-center gap-1 rounded-[var(--radius-control)] border border-[var(--color-line)] bg-[var(--color-surface-weak)] px-1.5 py-0.5 font-mono text-[11px] text-[var(--color-ink-soft)] hover:bg-[var(--color-surface-hover)]"
+                      >
+                        <Folder className="h-3 w-3 shrink-0 text-[var(--color-muted)]" aria-hidden="true" />
+                        <span className="truncate">{folderPath}</span>
+                      </button>
+                    ) : null}
+                  </div>
                 </div>
               </td>
               <td className="whitespace-nowrap p-2 font-mono text-xs text-[var(--color-ink-soft)]">{TYPE_LABELS[artifact.type] ?? artifact.type}</td>
@@ -1617,18 +1719,6 @@ function ArtifactTable({
               <td className="whitespace-nowrap p-2 font-mono text-xs text-[var(--color-muted)]">{formatRelative(artifact.updated_at)}</td>
               <td className="p-2">
                 <div className="flex flex-wrap items-center gap-1">
-                  {artifact.folder_id && folderPathById.get(artifact.folder_id) ? (
-                    <button
-                      type="button"
-                      onClick={() => onOpenFolder(artifact.folder_id ?? null)}
-                      title={`In folder: ${folderPathById.get(artifact.folder_id)}`}
-                      data-testid="artifact-folder-badge"
-                      className="inline-flex max-w-[11rem] items-center gap-1 border border-[var(--color-line-strong)] bg-[var(--color-surface-weak)] px-1.5 py-0.5 font-mono text-[11px] text-[var(--color-ink)] hover:bg-[var(--color-surface-hover)]"
-                    >
-                      <Folder className="h-3 w-3 shrink-0 text-[var(--color-muted)]" aria-hidden="true" />
-                      <span className="truncate">{folderPathById.get(artifact.folder_id)}</span>
-                    </button>
-                  ) : null}
                   {artifact.public ? (
                     <span className="border border-[var(--color-warning)] bg-[var(--color-warning-soft)] px-1.5 py-0.5 font-mono text-[10px] uppercase tracking-wide text-[var(--color-warning)]">
                       Public

@@ -203,7 +203,7 @@ export default function GettingStarted({ user, baseUrl, items, refresh, remember
   }
 
   return (
-    <section aria-labelledby={heading} className="grid min-w-0 border border-[var(--color-line)] bg-[var(--color-surface)] text-sm text-[var(--color-ink)] md:grid-cols-[16rem_minmax(0,1fr)]">
+    <section aria-labelledby={heading} className="curio-card grid min-w-0 border border-[var(--color-line)] bg-[var(--color-surface)] text-sm text-[var(--color-ink)] md:grid-cols-[16rem_minmax(0,1fr)]">
       <div className="bg-[var(--color-surface-weak)] p-4">
         <h2 id={heading} className="font-mono text-lg">Getting started</h2>
         <p className="mb-4 mt-1 text-[var(--color-muted)]">Your workspace is ready.</p>
