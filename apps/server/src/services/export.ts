@@ -47,6 +47,7 @@ import {
 import type { ArtifactService } from './artifacts.js';
 import { ExportRetries, type ExportRetryExecution } from './exportRetries.js';
 import { buildStandaloneHtml, sanitizeRenderedHtmlSnapshot } from './standaloneHtml.js';
+import { WorkLaneGate } from './workLimits.js';
 
 export const MAX_BULK_ARTIFACTS = 200;
 export const MAX_BULK_RAW_BYTES = 64 * 1024 * 1024;
@@ -71,6 +72,10 @@ const MAX_STDIO_BYTES = 512 * 1024 * 1024;
 const MAX_STDERR_LOG_CHARS = 1_000;
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const EXPORT_RETRY_AFTER_SECONDS = 5;
+/** Hard cap on jobs waiting in the filesystem queue before submission is refused. */
+export const MAX_EXPORT_QUEUE_JOBS = 64;
+/** Hard cap on bytes retained by queue/outbox files; stale entries are swept before this is enforced. */
+export const MAX_EXPORT_QUEUE_BYTES = 256 * 1024 * 1024;
 
 type WorkerFailureReason = 'timeout' | 'worker_crashed' | 'spawn_failed' | 'unreadable_result';
 
@@ -164,20 +169,60 @@ function killProcessGroup(pid: number | undefined, signal: NodeJS.Signals): void
   }
 }
 
-async function sweepStaleFiles(dir: string, maxAgeMs: number): Promise<void> {
+export interface ExportQueueRetention {
+  jobs: number;
+  bytes: number;
+}
+
+/**
+ * Sweep one queue directory past the worker budget and report what remains. Bounds both the
+ * number of retained jobs and their bytes, so a stuck consumer cannot grow the spool forever.
+ */
+function queueInspectionFailed(dir: string, error: unknown): ServiceError {
+  const code = (error as NodeJS.ErrnoException).code ?? 'unknown';
+  return new ServiceError(
+    503,
+    'export_queue_unavailable',
+    `The export queue directory could not be inspected (${code}). Retry the export shortly or ask the operator to check the export queue volume and its permissions.`,
+    { reason: 'queue_inspection_failed', retry_after: EXPORT_RETRY_AFTER_SECONDS },
+  );
+}
+
+export async function sweepExportQueue(dir: string, maxAgeMs: number): Promise<ExportQueueRetention> {
   const cutoff = Date.now() - maxAgeMs;
-  const entries = await readdir(dir).catch(() => [] as string[]);
+  let entries: string[];
+  try {
+    entries = await readdir(dir);
+  } catch (error) {
+    // A missing queue directory is simply empty; any other failure is unsafe to ignore.
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return { jobs: 0, bytes: 0 };
+    throw queueInspectionFailed(dir, error);
+  }
+  let jobs = 0;
+  let bytes = 0;
   for (const name of entries) {
     const full = path.join(dir, name);
+    let info;
     try {
-      const info = await stat(full);
-      if (info.isFile() && info.mtimeMs < cutoff) {
-        await rm(full, { force: true }).catch(() => undefined);
-      }
-    } catch {
-      // Removed concurrently.
+      info = await stat(full);
+    } catch (error) {
+      // The entry disappeared between readdir and stat; anything else must fail closed.
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') continue;
+      throw queueInspectionFailed(full, error);
     }
+    if (!info.isFile()) continue;
+    if (info.mtimeMs < cutoff) {
+      try {
+        await rm(full, { force: true });
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw queueInspectionFailed(full, error);
+      }
+      continue;
+    }
+    jobs += 1;
+    bytes += info.size;
   }
+  return { jobs, bytes };
 }
 
 export interface ExportServiceDeps {
@@ -192,6 +237,10 @@ export interface ExportServiceDeps {
   vendorDir?: () => string;
   /** Durable spool for idempotent export results; defaults to `<EXPORT_QUEUE_DIR>/retries`. */
   retryDir?: () => string;
+  /** Admission gate for the whole export (preparation through worker completion); wired at composition. */
+  gate?: WorkLaneGate | undefined;
+  /** Test/staging seam for queue retention bounds; defaults to the exported constants. */
+  queueLimits?: { maxJobs?: number; maxBytes?: number } | undefined;
 }
 
 export interface ExportArtifactOptions {
@@ -318,9 +367,17 @@ function parsePdfOptions(value: PdfExportOptions | undefined): PdfExportOptions 
 export class ExportService {
   private readonly assetStore: AssetStore | undefined;
   private readonly retries: ExportRetries;
+  private readonly gate: WorkLaneGate;
+  private readonly maxQueueJobs: number;
+  private readonly maxQueueBytes: number;
+  /** Serializes the per-instance capacity check + job publish so concurrent submitters cannot race. */
+  private queueSubmission: Promise<void> = Promise.resolve();
 
   constructor(private readonly deps: ExportServiceDeps) {
     this.assetStore = deps.assetStore;
+    this.gate = deps.gate ?? WorkLaneGate.create('export');
+    this.maxQueueJobs = deps.queueLimits?.maxJobs ?? MAX_EXPORT_QUEUE_JOBS;
+    this.maxQueueBytes = deps.queueLimits?.maxBytes ?? MAX_EXPORT_QUEUE_BYTES;
     this.retries = new ExportRetries({
       repo: deps.repo,
       dir: () => deps.retryDir?.() ?? path.join(deps.config.EXPORT_QUEUE_DIR, 'retries'),
@@ -506,13 +563,31 @@ export class ExportService {
     await mkdir(outbox, { recursive: true });
 
     const staleAgeMs = Math.max(this.config.EXPORT_WORKER_TIMEOUT_MS * 2, 5 * 60_000);
-    await sweepStaleFiles(outbox, staleAgeMs).catch(() => undefined);
-
     const tmpJobFile = path.join(inbox, `.${job.job_id}.job.json.tmp`);
     const jobFile = path.join(inbox, `${job.job_id}.job.json`);
     const resultFile = path.join(outbox, `${job.job_id}.result.json`);
-    await writeFile(tmpJobFile, JSON.stringify(job), 'utf8');
-    await rename(tmpJobFile, jobFile);
+    const serializedJob = JSON.stringify(job);
+    const incomingBytes = Buffer.byteLength(serializedJob, 'utf8');
+    // One per-instance critical section: sweep, inspect and publish cannot interleave with
+    // another submitter, so the checks include the incoming job and never over-admit.
+    await this.serializeQueueSubmission(async () => {
+      const inboxRetention = await sweepExportQueue(inbox, staleAgeMs);
+      const outboxRetention = await sweepExportQueue(outbox, staleAgeMs);
+      const retainedHandles = inboxRetention.jobs + outboxRetention.jobs;
+      const retainedBytes = inboxRetention.bytes + outboxRetention.bytes;
+      this.gate.reportRetained(retainedBytes);
+      if (retainedHandles + 1 > this.maxQueueJobs || retainedBytes + incomingBytes > this.maxQueueBytes) {
+        throw this.gate.reject('queue_full', {
+          queue_jobs: retainedHandles,
+          queue_bytes: retainedBytes,
+          incoming_job_bytes: incomingBytes,
+          job_limit: this.maxQueueJobs,
+          byte_limit: this.maxQueueBytes,
+        });
+      }
+      await writeFile(tmpJobFile, serializedJob, 'utf8');
+      await rename(tmpJobFile, jobFile);
+    });
     const deadline = Date.now() + this.config.EXPORT_WORKER_TIMEOUT_MS;
     try {
       while (Date.now() < deadline) {
@@ -532,7 +607,19 @@ export class ExportService {
       await rm(tmpJobFile, { force: true }).catch(() => undefined);
       await rm(jobFile, { force: true }).catch(() => undefined);
       await rm(resultFile, { force: true }).catch(() => undefined);
+      const inboxRemaining = await sweepExportQueue(inbox, staleAgeMs).catch(() => null);
+      const outboxRemaining = await sweepExportQueue(outbox, staleAgeMs).catch(() => null);
+      if (inboxRemaining && outboxRemaining) {
+        this.gate.reportRetained(inboxRemaining.bytes + outboxRemaining.bytes);
+      }
     }
+  }
+
+  /** Chain queue submissions per service instance; a failed submission does not block later ones. */
+  private serializeQueueSubmission<T>(work: () => Promise<T>): Promise<T> {
+    const result = this.queueSubmission.then(work, work);
+    this.queueSubmission = result.then(() => undefined, () => undefined);
+    return result;
   }
 
   /** 504 naming the configured limit and the observed duration, with a retry hint (PERF-1, REST-1). */
@@ -632,6 +719,17 @@ export class ExportService {
 
   /** Authorize and export one artifact version (EX-2, EX-3). */
   async exportArtifact(
+    actor: Actor,
+    slug: string,
+    options: ExportArtifactOptions,
+    idempotencyKey?: string,
+  ): Promise<ExportOutput> {
+    // The slot covers preparation, the durable claim and the worker run; it is released on
+    // success, exception, timeout and queued wait alike.
+    return this.gate.run(() => this.exportArtifactOnce(actor, slug, options, idempotencyKey));
+  }
+
+  private async exportArtifactOnce(
     actor: Actor,
     slug: string,
     options: ExportArtifactOptions,
@@ -957,6 +1055,14 @@ export class ExportService {
 
   /** Bulk ZIP of the caller's artifacts (EX-2). Never hold a database transaction over worker I/O. */
   async exportBulk(
+    actor: Actor,
+    options: { scope?: 'mine' | 'shared' } = {},
+    idempotencyKey?: string,
+  ): Promise<ExportOutput> {
+    return this.gate.run(() => this.exportBulkOnce(actor, options, idempotencyKey));
+  }
+
+  private async exportBulkOnce(
     actor: Actor,
     options: { scope?: 'mine' | 'shared' } = {},
     idempotencyKey?: string,

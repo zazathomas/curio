@@ -7,6 +7,8 @@
  */
 
 import { build, transform, type Plugin } from 'esbuild';
+import { AsyncLocalStorage } from 'node:async_hooks';
+import { WorkLaneGate } from './workLimits.js';
 
 /** Bare specifiers provided by `/vendor/*` + the import map (never bundled). */
 export const VENDORED_SPECIFIERS = [
@@ -38,6 +40,25 @@ export const VENDORED_SPECIFIERS = [
 ] as const;
 
 export const VENDORED_MODULES = VENDORED_SPECIFIERS;
+
+/**
+ * The compilation gate belongs to the app whose request is doing the publishing. An
+ * `AsyncLocalStorage` binding (installed once by `createApp`) keeps two live app instances
+ * in one process from sharing, or overwriting, each other's admission limits and metrics.
+ * Work outside any request (background sweeps) uses a safe default-capped fallback gate.
+ */
+const transpileLimits = new AsyncLocalStorage<WorkLaneGate>();
+const fallbackTranspileGate = WorkLaneGate.create('transpile');
+
+/** Run `work` with this app's transpile gate bound to the async call tree. */
+export function runWithTranspileWorkLimit<T>(gate: WorkLaneGate, work: () => T): T {
+  return transpileLimits.run(gate, work);
+}
+
+/** The gate bound to the current request, or the safe shared fallback outside a request. */
+export function transpileWorkLimit(): WorkLaneGate {
+  return transpileLimits.getStore() ?? fallbackTranspileGate;
+}
 
 function isVendored(path: string): boolean {
   return VENDORED_SPECIFIERS.some((spec) => path === spec || path.startsWith(`${spec}/`));
@@ -584,8 +605,10 @@ export async function transpileBundle(
 }
 
 export async function transpile(input: TranspileInput): Promise<TranspileResult> {
-  if (input.files && Object.keys(input.files).length > 0) {
-    return transpileBundle(input.files, input.entrypoint);
-  }
-  return transpileSingleFile(input.content ?? '');
+  const compile = async (): Promise<TranspileResult> =>
+    input.files && Object.keys(input.files).length > 0
+      ? transpileBundle(input.files, input.entrypoint)
+      : transpileSingleFile(input.content ?? '');
+  // A saturated compiler lane refuses promptly instead of retaining unbounded esbuild work.
+  return transpileWorkLimit().run(compile);
 }
