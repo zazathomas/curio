@@ -901,6 +901,9 @@ test.describe('themes + operator console (UI-UX U6)', () => {
     const appearance = page.getByTestId('appearance-section');
     await expect(appearance).toBeVisible();
 
+    // A fresh visitor starts in Refined light before choosing anything.
+    await expect(page.locator('html')).toHaveAttribute('data-theme', 'light');
+
     // Dark theme from the Appearance card applies immediately. The radio input is
     // visually hidden (sr-only), so drive its visible label instead.
     await appearance.locator('label[for="theme-dark"]').click();
@@ -1026,80 +1029,75 @@ test.describe('themes + operator console (UI-UX U6)', () => {
   });
 });
 
-test.describe('OpenCode design language in the browser (D1–D5)', () => {
-  /** Every element with a non-zero corner radius on the current page. */
-  async function roundedOffenders(page: Page): Promise<string[]> {
-    return page.evaluate(() => {
-      // Native widgets (checkbox/radio/file/select) are painted by the browser, not CSS.
-      const skipped = new Set(['input', 'select', 'textarea', 'option', 'iframe', 'svg', 'rect', 'path', 'circle']);
-      const offenders: string[] = [];
-      for (const element of Array.from(document.querySelectorAll('*'))) {
-        const tag = element.tagName.toLowerCase();
-        if (skipped.has(tag)) continue;
-        const radius = getComputedStyle(element).borderRadius;
-        if (radius !== '' && radius !== '0px') {
-          const className = typeof element.className === 'string' ? element.className.slice(0, 60) : '';
-          offenders.push(`${tag} [${className}] => ${radius}`);
-        }
-      }
-      return offenders;
-    });
-  }
+test.describe('Refined design language in the browser', () => {
+  test('a fresh visitor paints Refined light before hydration and invalid values fall back light', async ({ page }) => {
+    await page.goto('/auth/signin');
+    // No stored preference: the static shell, boot script and runtime agree on light.
+    await expect(page.locator('html')).toHaveAttribute('data-theme', 'light');
+    await expect(page.locator('html')).toHaveCSS('color-scheme', 'light');
+    const early = await page.evaluate(
+      () =>
+        new Promise<string | undefined>((resolve) => {
+          requestAnimationFrame(() => resolve(document.documentElement.dataset.theme));
+        }),
+    );
+    expect(early).toBe('light');
 
-  /** Computed style of the first match, read from the live page. */
-  async function styleOf(page: Page, selector: string): Promise<{ radius: string; fontFamily: string; fontWeight: string }> {
-    return page.evaluate((sel) => {
-      const element = document.querySelector(sel);
-      if (!element) throw new Error(`Missing element: ${sel}`);
-      const style = getComputedStyle(element);
-      return { radius: style.borderRadius, fontFamily: style.fontFamily, fontWeight: style.fontWeight };
-    }, selector);
-  }
-
-  test('primary actions are monochrome inverted ink in light and dark', async ({ page }) => {
-    await signIn(page.context(), 'opencode-ink@example.com');
-    await page.goto('/');
-    const cta = page.getByRole('button', { name: 'New artifact' });
-
-    // Default dark: #fafafa fill / #0c0c0c text.
-    await expect(page.locator('html')).toHaveAttribute('data-theme', 'dark');
-    await expect(cta).toHaveCSS('background-color', 'rgb(250, 250, 250)');
-    await expect(cta).toHaveCSS('color', 'rgb(12, 12, 12)');
-    await expect(cta).toHaveCSS('border-radius', '0px');
-
-    // Light: #161616 fill / #ffffff text.
-    await page.evaluate(() => window.localStorage.setItem('curio:theme', 'light'));
+    // An unrecognized stored value falls back to light rather than flashing a stale theme.
+    await page.evaluate(() => window.localStorage.setItem('curio:theme', 'neon'));
     await page.reload();
     await expect(page.locator('html')).toHaveAttribute('data-theme', 'light');
-    await expect(cta).toHaveCSS('background-color', 'rgb(22, 22, 22)');
-    await expect(cta).toHaveCSS('color', 'rgb(255, 255, 255)');
-    await page.evaluate(() => window.localStorage.setItem('curio:theme', 'dark'));
   });
 
-  test('display headings are monospace at weight 400 and nothing is rounded', async ({ page }) => {
-    await signIn(page.context(), 'opencode-type@example.com');
-    await page.goto('/');
-    const heading = await styleOf(page, 'h1');
-    expect(heading.fontFamily.toLowerCase()).toContain('mono');
-    expect(heading.fontWeight).toBe('400');
-    expect(heading.radius).toBe('0px');
-    expect(await roundedOffenders(page)).toEqual([]);
-
-    // Cards, controls, and the dialogs keep sharp 0px corners too.
-    await page.getByRole('button', { name: 'Open command palette (Ctrl+K)' }).click();
-    await expect(page.getByTestId('command-palette')).toBeVisible();
-    await expect(page.getByTestId('command-palette')).toHaveCSS('border-radius', '0px');
-    expect(await roundedOffenders(page)).toEqual([]);
-    await page.keyboard.press('Escape');
-
+  test('primary actions are Refined blue in light and dark', async ({ page }) => {
+    await signIn(page.context(), 'refined-primary@example.com');
     await page.goto('/settings');
-    expect(await roundedOffenders(page)).toEqual([]);
+    const cta = page.getByRole('button', { name: 'Create token' });
+
+    // Light: #2358c9 fill / #ffffff label on 4px control corners.
+    await expect(page.locator('html')).toHaveAttribute('data-theme', 'light');
+    await expect(cta).toHaveCSS('background-color', 'rgb(35, 88, 201)');
+    await expect(cta).toHaveCSS('color', 'rgb(255, 255, 255)');
+    await expect(cta).toHaveCSS('border-radius', '4px');
+
+    // Dark: the same primary family, tuned for the dark canvas.
+    await page.evaluate(() => window.localStorage.setItem('curio:theme', 'dark'));
+    await page.reload();
+    await expect(page.locator('html')).toHaveAttribute('data-theme', 'dark');
+    await expect(cta).toHaveCSS('background-color', 'rgb(91, 140, 255)');
+    await expect(cta).toHaveCSS('color', 'rgb(11, 16, 32)');
+    await page.evaluate(() => window.localStorage.setItem('curio:theme', 'light'));
+  });
+
+  test('headings are semibold sans and cards use the 7px Refined radius', async ({ page }) => {
+    await signIn(page.context(), 'refined-type@example.com');
+    await page.goto('/settings');
+    const heading = await page.locator('h1').first().evaluate((element) => {
+      const style = getComputedStyle(element);
+      return { fontFamily: style.fontFamily, fontWeight: style.fontWeight, letterSpacing: style.letterSpacing };
+    });
+    expect(heading.fontFamily.toLowerCase()).toContain('inter');
+    expect(heading.fontFamily.toLowerCase()).not.toContain('mono');
+    expect(heading.fontWeight).toBe('600');
+    expect(Number.parseFloat(heading.letterSpacing)).toBeLessThan(0);
+
+    // Settings cards and controls share the system geometry.
+    await expect(page.getByTestId('appearance-section')).toHaveCSS('border-radius', '7px');
+    await expect(page.getByRole('button', { name: 'Create token' })).toHaveCSS('border-radius', '4px');
+
+    // The command palette is a card too, with the primary-blue active rail.
+    await page.keyboard.press('Control+k');
+    const palette = page.getByTestId('command-palette');
+    await expect(palette).toBeVisible();
+    await expect(palette).toHaveCSS('border-radius', '7px');
+    await expect(palette.getByRole('option').first()).toHaveCSS('border-left-color', 'rgb(35, 88, 201)');
+    await page.keyboard.press('Escape');
   });
 
   test('loads zero third-party requests across the app shell and pages', async ({ page }) => {
     const blocked: string[] = [];
     await blockExternal(page, blocked);
-    await signIn(page.context(), 'opencode-offline@example.com');
+    await signIn(page.context(), 'refined-offline@example.com');
     const slug = await createArtifact(page.context(), 'Offline shell artifact');
 
     for (const route of ['/', '/settings', '/inbox', `/a/${slug}`, '/admin', '/auth/signin']) {

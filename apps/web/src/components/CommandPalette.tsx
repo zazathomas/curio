@@ -334,7 +334,7 @@ function CommandPaletteDialog({ store }: { store: CommandStore }) {
         <Dialog.Portal>
           <Dialog.Overlay className="curio-overlay-in fixed inset-0 z-50 bg-black/40" />
           <Dialog.Content
-            className="curio-overlay-shadow fixed left-1/2 top-[12vh] z-50 w-[min(36rem,calc(100vw-2rem))] -translate-x-1/2 border border-[var(--color-line-strong)] bg-[var(--color-surface)] focus:outline-none"
+            className="curio-card curio-overlay-shadow fixed left-1/2 top-[12vh] z-50 w-[min(36rem,calc(100vw-2rem))] -translate-x-1/2 border border-[var(--color-line-strong)] bg-[var(--color-surface)] focus:outline-none"
             aria-describedby={undefined}
             data-testid="command-palette"
           >
@@ -393,7 +393,7 @@ function CommandPaletteDialog({ store }: { store: CommandStore }) {
                       tabIndex={-1}
                       className={`flex min-h-[44px] cursor-pointer items-center gap-2 border-l-2 px-4 py-1.5 text-sm ${
                         index === activeIndex
-                          ? 'border-[var(--color-ink)] bg-[var(--color-surface-hover)] text-[var(--color-ink)]'
+                          ? 'border-[var(--color-primary)] bg-[var(--color-tint)] text-[var(--color-ink)]'
                           : 'border-transparent text-[var(--color-ink-soft)]'
                       }`}
                       onMouseEnter={() => setActiveIndex(index)}

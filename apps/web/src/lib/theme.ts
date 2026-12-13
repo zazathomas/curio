@@ -25,11 +25,15 @@ export function cycleTheme(current: ThemePreference): ThemePreference {
   return THEME_CYCLE[(index + 1) % THEME_CYCLE.length] ?? 'system';
 }
 
+/** Matches the Refined canvas color in `styles.css` (and `theme-boot.js`). */
 export const THEME_META_COLORS: Record<ResolvedTheme, string> = {
-  light: '#fbfbfb',
-  dark: '#0c0c0c',
+  light: '#fbfcfe',
+  dark: '#0d1117',
   'high-contrast': '#ffffff',
 };
+
+/** New visitors (and invalid/blocked storage) start in Refined light. */
+export const DEFAULT_THEME_PREFERENCE: ThemePreference = 'light';
 
 function isValidPreference(value: unknown): value is ThemePreference {
   return typeof value === 'string' && (VALID_PREFERENCES as readonly string[]).includes(value);
@@ -38,9 +42,9 @@ function isValidPreference(value: unknown): value is ThemePreference {
 export function readStoredPreference(): ThemePreference {
   try {
     const stored = window.localStorage.getItem(THEME_STORAGE_KEY);
-    return isValidPreference(stored) ? stored : 'dark';
+    return isValidPreference(stored) ? stored : DEFAULT_THEME_PREFERENCE;
   } catch {
-    return 'dark';
+    return DEFAULT_THEME_PREFERENCE;
   }
 }
 

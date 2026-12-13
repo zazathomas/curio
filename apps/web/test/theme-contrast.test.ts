@@ -1,11 +1,18 @@
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
+import {
+  DEFAULT_THEME_PREFERENCE,
+  THEME_CYCLE,
+  THEME_META_COLORS,
+  readStoredPreference,
+} from '../src/lib/theme';
 
 /**
- * UI-UX U1 + OpenCode D1 verification: the semantic theme tokens in apps/web/src/styles.css
- * keep >= 4.5:1 (and >= 7:1 in the high-contrast theme) contrast in every theme, and the
- * pre-paint theme boot behaves (zero flash, localStorage-driven, no external requests).
+ * UI-UX U1 + Refined design verification: the semantic theme tokens in apps/web/src/styles.css
+ * keep >= 4.5:1 (and >= 7:1 in the high-contrast theme) contrast in every theme, every mode
+ * declares the Refined primary/rail tokens, and the pre-paint theme boot behaves (light
+ * first paint, localStorage-driven, no external requests).
  */
 
 const stylesPath = fileURLToPath(new URL('../src/styles.css', import.meta.url));
@@ -64,19 +71,21 @@ describe('theme token contrast (UI-UX U1)', () => {
   it.each(THEMES.map((theme) => [theme.name, theme]))('%s theme keeps muted text readable', (_name, theme) => {
     const surface = token(theme.tokens, 'surface');
     const canvas = token(theme.tokens, 'canvas');
+    const rail = token(theme.tokens, 'rail');
     const muted = token(theme.tokens, 'muted');
     expect(contrastRatio(muted, surface)).toBeGreaterThanOrEqual(theme.min);
     expect(contrastRatio(muted, canvas)).toBeGreaterThanOrEqual(theme.min);
+    expect(contrastRatio(muted, rail)).toBeGreaterThanOrEqual(theme.min);
   });
 
   it.each(THEMES.map((theme) => [theme.name, theme]))('%s theme keeps faint text readable', (_name, theme) => {
     // The numbered nav index markers use --color-faint, including on hover fills.
-    for (const background of ['surface', 'canvas', 'surface-hover'] as const) {
+    for (const background of ['surface', 'canvas', 'rail', 'surface-hover'] as const) {
       expect(contrastRatio(token(theme.tokens, 'faint'), token(theme.tokens, background))).toBeGreaterThanOrEqual(
         theme.min,
       );
     }
-    for (const background of ['surface-weak', 'surface-hover'] as const) {
+    for (const background of ['surface-weak', 'rail', 'surface-hover'] as const) {
       expect(contrastRatio(token(theme.tokens, 'muted'), token(theme.tokens, background))).toBeGreaterThanOrEqual(
         theme.min,
       );
@@ -113,8 +122,24 @@ describe('theme token contrast (UI-UX U1)', () => {
     }
   });
 
+  it.each(THEMES.map((theme) => [theme.name, theme]))('%s theme keeps Refined primary actions readable', (_name, theme) => {
+    // Primary text on the page backgrounds, and the label on the solid fill.
+    for (const background of ['surface', 'canvas'] as const) {
+      expect(contrastRatio(token(theme.tokens, 'primary'), token(theme.tokens, background))).toBeGreaterThanOrEqual(
+        theme.min,
+      );
+    }
+    expect(contrastRatio(token(theme.tokens, 'on-primary'), token(theme.tokens, 'primary'))).toBeGreaterThanOrEqual(
+      theme.min,
+    );
+    // Selected rows sit on the blue tint.
+    expect(contrastRatio(token(theme.tokens, 'primary'), token(theme.tokens, 'primary-soft'))).toBeGreaterThanOrEqual(
+      theme.min,
+    );
+    expect(contrastRatio(token(theme.tokens, 'accent'), token(theme.tokens, 'tint'))).toBeGreaterThanOrEqual(theme.min);
+  });
+
   it.each(THEMES.map((theme) => [theme.name, theme]))('%s theme keeps solid-action text readable', (_name, theme) => {
-    // Primary actions use monochrome inverted ink (OpenCode design language §1.3).
     expect(contrastRatio(token(theme.tokens, 'ink-inverted'), token(theme.tokens, 'ink'))).toBeGreaterThanOrEqual(
       theme.min,
     );
@@ -130,6 +155,34 @@ describe('theme token contrast (UI-UX U1)', () => {
     expect(contrastRatio(token(theme.tokens, 'code-ink'), token(theme.tokens, 'code-bg'))).toBeGreaterThanOrEqual(
       theme.min,
     );
+  });
+
+  it('declares the Refined tokens in every mode', () => {
+    for (const theme of THEMES) {
+      for (const name of ['primary', 'on-primary', 'rail', 'tint'] as const) {
+        const value = token(theme.tokens, name);
+        expect(value, `${theme.name} --color-${name}`).not.toBe('');
+        expect(value, `${theme.name} --color-${name}`).not.toBe('inherit');
+      }
+    }
+  });
+
+  it('declares the Refined light palette from the design reference', () => {
+    const expected: Record<string, string> = {
+      canvas: '#fbfcfe',
+      surface: '#ffffff',
+      rail: '#f1f4f8',
+      line: '#dce1e7',
+      ink: '#1a1f25',
+      muted: '#5d6672',
+      tint: '#eaf1ff',
+      accent: '#254fb7',
+      primary: '#2358c9',
+      'on-primary': '#ffffff',
+    };
+    for (const [name, value] of Object.entries(expected)) {
+      expect(token(light, name), `light --color-${name}`).toBe(value);
+    }
   });
 
   it('high-contrast theme uses pure black/white borders', () => {
@@ -158,97 +211,36 @@ describe('theme token contrast (UI-UX U1)', () => {
     expect(styles).toMatch(/\.safe-bottom\s*\{[^}]*env\(safe-area-inset-bottom/);
   });
 
-  /*
-   * OpenCode D1: the palette is a pure achromatic 11-step neutral ramp — never a
-   * tinted (cool blue-gray) ramp — and primary ink contrasts with the inverted fill.
-   */
-  it('uses the OpenCode achromatic neutral ramp', () => {
-    const expected: Record<'light' | 'dark', Record<string, string>> = {
-      light: {
-        canvas: '#fbfbfb',
-        surface: '#ffffff',
-        'surface-weak': '#f5f5f5',
-        'surface-hover': '#eeeeee',
-        line: '#e0e0e0',
-        'line-strong': '#d2d2d2',
-        faint: '#666666',
-        muted: '#5c5c5c',
-        'ink-soft': '#3a3a3a',
-        ink: '#161616',
-        'ink-inverted': '#ffffff',
-        accent: '#3b5cf6',
-        success: '#157a3c',
-        warning: '#9a5b00',
-        danger: '#c92a2a',
-      },
-      dark: {
-        canvas: '#0c0c0c',
-        surface: '#161616',
-        'surface-weak': '#1a1a1a',
-        'surface-hover': '#242424',
-        line: '#2e2e2e',
-        'line-strong': '#4b4b4b',
-        faint: '#8f8f8f',
-        muted: '#9e9e9e',
-        'ink-soft': '#c7c7cc',
-        ink: '#fafafa',
-        'ink-inverted': '#0c0c0c',
-        accent: '#4f8bff',
-        success: '#30d158',
-        warning: '#ff9f0a',
-        danger: '#ff453a',
-      },
-    };
-    for (const [themeName, tokens] of Object.entries(expected)) {
-      const theme = themeName === 'light' ? light : dark;
-      for (const [name, value] of Object.entries(tokens)) {
-        expect(token(theme, name), `${themeName} --color-${name}`).toBe(value);
-      }
-    }
-  });
-
-  it('keeps light and dark neutrals achromatic (r = g = b)', () => {
-    const neutralTokens = [
-      'canvas',
-      'surface',
-      'surface-weak',
-      'surface-hover',
-      'line',
-      'line-strong',
-      'faint',
-      'muted',
-      'ink-soft',
-      'ink',
-      'ink-inverted',
-    ];
-    for (const theme of [light, dark, highContrast]) {
-      for (const name of neutralTokens) {
-        const [r, g, b] = parseHex(token(theme, name));
-        // Achromatic within a hair (no cool blue-gray/slate tint), never a hue shift.
-        expect(Math.max(r, g, b) - Math.min(r, g, b), `--color-${name} ${token(theme, name)} must be neutral`).toBeLessThanOrEqual(
-          5,
-        );
-      }
-    }
-  });
-
-  it('declares the local monospace/sans stacks and 400-weight mono display headings', () => {
-    expect(light.get('--font-mono')).toMatch(/^ui-monospace, SFMono-Regular, Menlo/);
+  it('declares local-only sans body and monospace metadata stacks', () => {
     expect(light.get('--font-sans')).toMatch(/^Inter, ui-sans-serif, system-ui/);
-    // Display headings are monospace at weight 400; `.prose` (artifact content) is exempt.
+    expect(light.get('--font-mono')).toMatch(/^ui-monospace, SFMono-Regular, Menlo/);
+    // Display headings are semibold sans with tight tracking; `.prose` is exempt.
     expect(styles).toMatch(
-      /:is\(h1, h2, h3\):not\(\.prose h1, \.prose h2, \.prose h3\)\s*\{[^}]*font-family:\s*var\(--font-mono\)[^}]*font-weight:\s*400/,
+      /:is\(h1, h2, h3\):not\(\.prose h1, \.prose h2, \.prose h3\)\s*\{[^}]*font-family:\s*var\(--font-sans\)[^}]*font-weight:\s*600/,
     );
     expect(styles).toMatch(/h1:not\(\.prose h1\)\s*\{[^}]*letter-spacing:\s*-0\.03em/);
+    // Counts and versions use tabular figures.
+    expect(styles).toMatch(/font-variant-numeric:\s*tabular-nums/);
     // Zero external font/CDN requests: the stack is local or system only.
     expect(styles).not.toMatch(/fonts\.(googleapis|gstatic)\.com/);
     expect(styles).not.toMatch(/@import\s+url\(/);
   });
 
-  it('declares razor-sharp 0px geometry outside soft chat bubbles', () => {
-    expect(styles).toMatch(/\*,\s*\n?\*::before,\s*\n?\*::after\s*\{\s*\n?\s*border-radius:\s*0;/);
-    const withoutChatBubbles = styles.replace(/\.curio-chat-[a-z-]+\s*\{[^}]*\}/g, '');
-    expect(withoutChatBubbles).not.toMatch(/border-radius:\s*(?!0;)[\d.]/);
+  it('declares 4px controls and 7px cards without forcing square corners globally', () => {
+    expect(light.get('--radius-control')).toBe('4px');
+    expect(light.get('--radius-card')).toBe('7px');
+    // Controls inherit the shared radius from the base layer (explicit utilities still win).
+    expect(styles).toMatch(/@layer base\s*\{[\s\S]*?button,[\s\S]*?border-radius:\s*var\(--radius-control\)/);
+    expect(styles).toMatch(/\.curio-card\s*\{[^}]*border-radius:\s*var\(--radius-card\)/);
+    // Floating overlays are cards with restrained elevation.
+    expect(styles).toMatch(/\.curio-overlay-shadow\s*\{[^}]*border-radius:\s*var\(--radius-card\)/);
+    expect(styles).toMatch(/\.curio-overlay-shadow\s*\{[^}]*box-shadow:/);
+    // No global `border-radius: 0` reset survives to flatten every control.
+    expect(styles).not.toMatch(/\*::?before[\s\S]{0,60}border-radius:\s*0;/);
+  });
+
+  it('paints the navigation rail on its own surface token', () => {
+    expect(styles).toMatch(/\[data-app-nav\]\s*\{[^}]*background:\s*var\(--color-rail\)/);
   });
 });
 
@@ -293,6 +285,26 @@ function runThemeBoot(options: {
   return { theme: root.dataset.theme, themeColor: metaAttributes.content };
 }
 
+/** Run the runtime reader against a stubbed window (mirrors the boot script's input). */
+function runReadStoredPreference(stored: string | null, storageThrows = false): string {
+  const windowStub = {
+    localStorage: storageThrows
+      ? {
+          getItem: () => {
+            throw new Error('storage denied');
+          },
+        }
+      : { getItem: (key: string) => (key === 'curio:theme' ? stored : null) },
+  };
+  const previous = (globalThis as { window?: unknown }).window;
+  (globalThis as { window?: unknown }).window = windowStub;
+  try {
+    return readStoredPreference();
+  } finally {
+    (globalThis as { window?: unknown }).window = previous;
+  }
+}
+
 describe('pre-paint theme boot (UI-UX U1)', () => {
   it('is a self-contained script with zero external requests', () => {
     expect(boot).not.toMatch(/\bfetch\s*\(/);
@@ -309,32 +321,56 @@ describe('pre-paint theme boot (UI-UX U1)', () => {
     expect(bootTag).toBeGreaterThan(-1);
     expect(moduleTag).toBeGreaterThan(bootTag);
     expect(html).toContain('viewport-fit=cover');
+    // The static document already declares the light canvas (no dark flash before boot).
+    expect(html).toMatch(/<meta name="theme-color" content="#fbfcfe"/);
     // No external origin ever referenced from the document itself.
     expect(html).not.toMatch(/src="https?:\/\//);
     expect(html).not.toMatch(/href="https?:\/\//);
   });
 
   it('applies the stored light/dark/high-contrast preference before paint', () => {
-    expect(runThemeBoot({ stored: 'dark' })).toEqual({ theme: 'dark', themeColor: '#0c0c0c' });
-    expect(runThemeBoot({ stored: 'light' })).toEqual({ theme: 'light', themeColor: '#fbfbfb' });
+    expect(runThemeBoot({ stored: 'dark' })).toEqual({ theme: 'dark', themeColor: '#0d1117' });
+    expect(runThemeBoot({ stored: 'light' })).toEqual({ theme: 'light', themeColor: '#fbfcfe' });
     expect(runThemeBoot({ stored: 'high-contrast' })).toEqual({
       theme: 'high-contrast',
       themeColor: '#ffffff',
     });
   });
 
-  it('defaults to dark when missing and resolves explicit system preference', () => {
-    expect(runThemeBoot({ stored: null, prefersDark: false })).toEqual({ theme: 'dark', themeColor: '#0c0c0c' });
-    expect(runThemeBoot({ stored: null, prefersDark: true })).toEqual({ theme: 'dark', themeColor: '#0c0c0c' });
-    expect(runThemeBoot({ stored: 'system', prefersDark: true })).toEqual({ theme: 'dark', themeColor: '#0c0c0c' });
-    expect(runThemeBoot({ stored: 'system', prefersDark: false })).toEqual({ theme: 'light', themeColor: '#fbfbfb' });
+  it('defaults a fresh visitor to Refined light', () => {
+    expect(runThemeBoot({ stored: null, prefersDark: false })).toEqual({ theme: 'light', themeColor: '#fbfcfe' });
+    // Even a dark OS preference does not override the explicit fresh-visitor default.
+    expect(runThemeBoot({ stored: null, prefersDark: true })).toEqual({ theme: 'light', themeColor: '#fbfcfe' });
   });
 
-  it('ignores invalid stored values and survives storage failures by falling back to dark', () => {
-    expect(runThemeBoot({ stored: 'neon', prefersDark: false })).toEqual({ theme: 'dark', themeColor: '#0c0c0c' });
-    expect(runThemeBoot({ stored: 'light', storageThrows: true, prefersDark: false })).toEqual({
-      theme: 'dark',
-      themeColor: '#0c0c0c',
+  it('resolves an explicit system preference against the OS setting', () => {
+    expect(runThemeBoot({ stored: 'system', prefersDark: true })).toEqual({ theme: 'dark', themeColor: '#0d1117' });
+    expect(runThemeBoot({ stored: 'system', prefersDark: false })).toEqual({ theme: 'light', themeColor: '#fbfcfe' });
+  });
+
+  it('ignores invalid stored values and survives storage failures by falling back to light', () => {
+    expect(runThemeBoot({ stored: 'neon', prefersDark: true })).toEqual({ theme: 'light', themeColor: '#fbfcfe' });
+    expect(runThemeBoot({ stored: 'light', storageThrows: true })).toEqual({
+      theme: 'light',
+      themeColor: '#fbfcfe',
     });
+  });
+
+  it('agrees with the runtime theme module for every preference', () => {
+    for (const preference of THEME_CYCLE) {
+      const resolved = preference === 'system' ? 'light' : preference;
+      const result = runThemeBoot({ stored: preference, prefersDark: false });
+      expect(result.theme, preference).toBe(resolved);
+      expect(result.themeColor, preference).toBe(THEME_META_COLORS[resolved]);
+    }
+  });
+
+  it('keeps the runtime reader and boot fallback on the same light default', () => {
+    expect(DEFAULT_THEME_PREFERENCE).toBe('light');
+    expect(runReadStoredPreference(null)).toBe('light');
+    expect(runReadStoredPreference('neon')).toBe('light');
+    expect(runReadStoredPreference(null, true)).toBe('light');
+    expect(runReadStoredPreference('dark')).toBe('dark');
+    expect(runReadStoredPreference('high-contrast')).toBe('high-contrast');
   });
 });
