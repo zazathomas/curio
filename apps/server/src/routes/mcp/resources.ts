@@ -1,0 +1,252 @@
+/**
+ * MCP resource surface: subscriptions over the broker, paginated discovery, templates, and
+ * `resources/read` for artifacts, versions, bundle files, the handoff projection and the
+ * trusted MCP Apps preview document. Every entry point re-checks scope and artifact scope.
+ */
+
+import {
+  ListResourceTemplatesRequestSchema,
+  ListResourcesRequestSchema,
+  ReadResourceRequestSchema,
+  SubscribeRequestSchema,
+  UnsubscribeRequestSchema,
+} from '@modelcontextprotocol/sdk/types.js';
+import type { Server } from '@modelcontextprotocol/sdk/server/index.js';
+import { listCursorSchema, TOOL_SCOPES, hasScope } from '@curio/shared';
+import type { Actor } from '../../context.js';
+import type { Broker, SubscriptionHandle } from '../../services/broker.js';
+import { assertCan, resolveAccess } from '../../services/sharing.js';
+import {
+  MCP_APP_MIME_TYPE,
+  MCP_APP_RESOURCE_URI,
+  previewResourceHtml,
+} from '../../services/mcpApp.js';
+import type { ArtifactService } from '../../services/artifacts.js';
+import type { HandoffService } from '../../services/handoff.js';
+import type { PolicyService } from '../../services/policy.js';
+import type { Repo } from '../../db/repo.js';
+import { formatZodIssues } from './results.js';
+import { slugFrom } from './uri.js';
+
+export interface ResourceDeps {
+  /** Public base URL for the trusted MCP Apps preview document. */
+  baseUrl: string;
+  repo: Repo;
+  policy: PolicyService;
+  artifacts: ArtifactService;
+  handoff: HandoffService;
+  broker: Broker;
+}
+
+export function registerResourceHandlers(
+  server: Server,
+  deps: ResourceDeps,
+  actor: Actor,
+  clientName: () => string,
+): () => void {
+  /** uri → live broker subscription (CO-4 / AI-5 resource subscriptions). */
+  const subscriptions = new Map<string, SubscriptionHandle>();
+
+  server.setRequestHandler(SubscribeRequestSchema, async (request) => {
+    if (!hasScope(actor.scopes, TOOL_SCOPES.curio_get)) {
+      throw new Error('This token lacks the "curio:read" scope required to subscribe to resources.');
+    }
+    const uri = request.params.uri;
+    const slug = slugFrom(uri);
+    if (!slug) throw new Error(`Unsupported resource URI "${uri}". Subscribe to curio://{slug}.`);
+    if (actor.artifactScope && !actor.artifactScope.includes(slug)) {
+      throw new Error(
+        `This token is scoped to ${actor.artifactScope.join(', ')} and cannot subscribe to "curio://${slug}".`,
+      );
+    }
+    // Access is resolved once, and that single answer decides both whether the slug exists
+    // and whether this credential may read it: a missing slug and a forbidden one fail
+    // with the same error (AC-8 non-enumeration), exactly like tools/call and resources/read.
+    const policy = await deps.policy.get();
+    const access = await resolveAccess(deps.repo, { ...actor, clientName: clientName() }, slug, { policy });
+    assertCan(access, 'read', policy);
+    if (!subscriptions.has(uri)) {
+      const subscription = deps.broker.subscribe({
+        artifactId: access.artifact.id,
+        userId: actor.userId,
+        // Revoking this token ends the subscription (and the MCP session) with every other
+        // stream the credential holds open.
+        tokenId: actor.tokenId,
+        publicLink: false,
+        deliver: (event) => {
+          // A publish changes the resource, so a merge, patch or restore reaches every
+          // still-authorized subscriber exactly like comment activity does. Revocation is
+          // separate: `access_revoked` below drops the subscription for good.
+          if (event.type === 'resource_updated' || event.type === 'version_updated') {
+            void server.sendResourceUpdated({ uri }).catch(() => undefined);
+            return;
+          }
+          // `access_revoked` and `artifact_deleted` are the last events a subscriber gets:
+          // the broker drops it right after a grant is revoked, the artifact is deleted, or
+          // the token is revoked. Forget it here as well, so a later subscribe (after a
+          // re-grant, say) registers a fresh subscription instead of no-op'ing against a
+          // dead entry and silently delivering nothing.
+          if (event.type === 'access_revoked' || event.type === 'artifact_deleted') subscriptions.delete(uri);
+        },
+      });
+      subscriptions.set(uri, subscription);
+    }
+    return {};
+  });
+
+  server.setRequestHandler(UnsubscribeRequestSchema, async (request) => {
+    const subscription = subscriptions.get(request.params.uri);
+    if (subscription) {
+      subscription.unsubscribe();
+      subscriptions.delete(request.params.uri);
+    }
+    return {};
+  });
+
+  // Discovery lists only the caller's own artifacts, 50 per page behind an opaque keyset
+  // cursor (LC-4). `scope: "mine"` and the credential's artifact scope are applied by the
+  // service on every page, so a restricted token never sees an out-of-scope URI.
+  server.setRequestHandler(ListResourcesRequestSchema, async (request) => {
+    if (!hasScope(actor.scopes, TOOL_SCOPES.curio_list)) return { resources: [] };
+    // A cursor that is not the `nextCursor` of a previous page is an error, never a silent
+    // restart at page 1: a client that followed such a cursor would loop over the first page.
+    // The low-level SDK does not validate incoming params, so the value is checked here.
+    const params = listCursorSchema.optional().safeParse(request.params?.cursor);
+    if (!params.success) {
+      throw new Error(
+        `Invalid cursor for resources/list: ${formatZodIssues(params.error.issues)} Omit "cursor" to start from the first page, or pass the "nextCursor" returned by the previous page.`,
+      );
+    }
+    const cursor = params.data;
+    const list = await deps.artifacts.list(
+      { ...actor, clientName: clientName() },
+      { scope: 'mine', limit: 50, ...(cursor ? { cursor } : {}) },
+    );
+    return {
+      resources: list.items.map((item) => ({
+        uri: `curio://${item.slug}`,
+        name: item.title,
+        description: `${item.type} · v${item.currentVersion}`,
+        mimeType: item.type,
+      })),
+      // Omitted on the last page (MCP PaginatedResultSchema): clients stop when it is absent.
+      ...(list.nextCursor ? { nextCursor: list.nextCursor } : {}),
+    };
+  });
+
+  server.setRequestHandler(ListResourceTemplatesRequestSchema, async () => ({
+    resourceTemplates: [
+      {
+        uriTemplate: 'curio://{slug}',
+        name: 'Artifact (current version)',
+        description: 'Read the current version of an artifact.',
+        mimeType: 'text/plain',
+      },
+      {
+        uriTemplate: 'curio://{slug}/v/{version}',
+        name: 'Artifact version',
+        description: 'Read a specific immutable version.',
+        mimeType: 'text/plain',
+      },
+      {
+        uriTemplate: 'curio://{slug}/files/{path}',
+        name: 'Bundle file',
+        description: 'Read one file from a multi-file bundle.',
+        mimeType: 'text/plain',
+      },
+      {
+        uriTemplate: 'curio://{slug}/handoff',
+        name: 'Artifact handoff',
+        description:
+          'Compact metadata handoff: pinned version and hash, manifest, latest change, outstanding work, checks, and dependency freshness.',
+        mimeType: 'text/plain',
+      },
+    ],
+  }));
+
+  server.setRequestHandler(ReadResourceRequestSchema, async (request) => {
+    if (!hasScope(actor.scopes, TOOL_SCOPES.curio_get)) {
+      throw new Error('This token lacks the "curio:read" scope required to read resources.');
+    }
+    const uri = request.params.uri;
+    // SEP-1865: the fixed trusted app document. It is never listed as an artifact (so
+    // discovery pagination is unchanged) and contains no user content, but reading it still
+    // requires the same `curio:read` scope as every other resource.
+    if (uri === MCP_APP_RESOURCE_URI) {
+      return {
+        contents: [
+          {
+            uri,
+            mimeType: MCP_APP_MIME_TYPE,
+            text: previewResourceHtml(deps.baseUrl),
+            // No external origins, no nested frames, no permissions requested.
+            _meta: { ui: { csp: {}, prefersBorder: true } },
+          },
+        ],
+      };
+    }
+    if (uri.includes('?') || uri.includes('#')) {
+      throw new Error(
+        `Invalid resource URI "${uri}": query strings and fragments are not supported. Use curio://{slug}, curio://{slug}/v/{n}, curio://{slug}/files/{path}, or curio://{slug}/handoff.`,
+      );
+    }
+    // The handoff is a metadata projection, not an artifact body: the service re-checks
+    // curio:read, this credential's live artifact allowlist, and the caller's effective role
+    // on every read, and denies a missing slug exactly like a forbidden one (AI-3, AC-8).
+    const handoffMatch = uri.match(/^curio:\/\/([^/]+)\/handoff$/);
+    if (handoffMatch) {
+      const handoff = await deps.handoff.read(
+        { ...actor, clientName: clientName() },
+        handoffMatch[1] ?? '',
+      );
+      return {
+        contents: [{ uri: handoff.uri, mimeType: 'text/plain', text: handoff.text }],
+      };
+    }
+    const match = uri.match(/^curio:\/\/([^/]+)(?:\/v\/(\d+))?(?:\/files\/(.+))?$/);
+    if (!match) throw new Error(`Unsupported resource URI "${uri}". Use curio://{slug}, curio://{slug}/v/{n}, curio://{slug}/files/{path}, or curio://{slug}/handoff.`);
+    const [, slug, versionRaw, filePath] = match;
+    if (actor.artifactScope && !actor.artifactScope.includes(slug ?? '')) {
+      throw new Error(
+        `This token is scoped to ${actor.artifactScope.join(', ')} and cannot read "curio://${slug ?? ''}".`,
+      );
+    }
+    const view = await deps.artifacts.get({ ...actor, clientName: clientName() }, slug ?? '', {
+      version: versionRaw ? Number(versionRaw) : undefined,
+      includeContent: true,
+    });
+    const version = view.version;
+    if (!version) throw new Error('Artifact version not found.');
+    if (filePath) {
+      let decoded: string;
+      try {
+        decoded = decodeURIComponent(filePath);
+      } catch {
+        throw new Error(`Invalid resource file path "${filePath}".`);
+      }
+      const content =
+        version.files && Object.hasOwn(version.files, decoded) ? version.files[decoded] : undefined;
+      if (content === undefined) {
+        throw new Error(
+          `"${decoded}" is not a file in this bundle. Files: ${Object.keys(version.files ?? {}).join(', ') || 'none'}.`,
+        );
+      }
+      return {
+        contents: [{ uri, mimeType: 'text/plain', text: content }],
+      };
+    }
+    const text = version.files
+      ? Object.entries(version.files)
+          .map(([path, value]) => `// curio:file ${path}\n${value}`)
+          .join('\n\n')
+      : version.content ?? '';
+    return {
+      contents: [{ uri, mimeType: version.type, text }],
+    };
+  });
+
+  return () => {
+    for (const subscription of subscriptions.values()) subscription.unsubscribe();
+    subscriptions.clear();
+  };
+}
