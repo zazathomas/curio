@@ -16,6 +16,7 @@
 import { bodyLimit } from 'hono/body-limit';
 import { compress } from 'hono/compress';
 import type { Context, MiddlewareHandler } from 'hono';
+import { MAX_PORTABLE_ARCHIVE_BYTES } from '@curio/shared';
 import type { AppEnv } from '../context.js';
 
 export const DEFAULT_BODY_LIMIT_BYTES = 1024 * 1024;
@@ -26,6 +27,7 @@ const ASSET_MULTIPART_OVERHEAD = 1024 * 1024;
 const BODY_METHODS = new Set(['POST', 'PUT', 'PATCH', 'DELETE']);
 const LIMITED_PREFIXES = ['/api/', '/auth/', '/oauth/', '/scim/', '/admin/'];
 const ARTIFACT_CONTENT_PATH = /^\/api\/v1\/artifacts(?:\/[^/]+(?:\/(?:fork|duplicate|restore|versions|import|proposals(?:\/[^/]+)?|snapshot))?)?\/?$/;
+const PORTABLE_IMPORT_PATH = /^\/api\/v1\/artifacts\/import\/?$/;
 const ASSET_UPLOAD_PATH = /^\/api\/v1\/artifacts\/[^/]+\/assets\/?$/;
 const STORAGE_WRITE_PATH = /^\/api\/v1\/artifacts\/[^/]+\/storage\/[^/]+\/?$/;
 const STORAGE_JSON_OVERHEAD = 256 * 1024;
@@ -36,12 +38,14 @@ export interface BodyLimitPolicy {
   MAX_STORAGE_VALUE_BYTES: number;
 }
 
-export type BodyLimitKind = 'content' | 'asset' | 'storage' | 'default' | null;
+export type BodyLimitKind = 'content' | 'asset' | 'storage' | 'portable' | 'default' | null;
 
 /** Which limit family a request falls into; `null` when no limit applies (no body, or `/mcp`). */
 export function classifyBodyLimit(method: string, path: string): BodyLimitKind {
   if (!BODY_METHODS.has(method.toUpperCase())) return null;
   if (!LIMITED_PREFIXES.some((prefix) => path.startsWith(prefix))) return null;
+  // Raw portable archive uploads carry the ZIP profile's own 25 MiB bound, not JSON overhead.
+  if (PORTABLE_IMPORT_PATH.test(path)) return 'portable';
   if (ASSET_UPLOAD_PATH.test(path)) return 'asset';
   if (STORAGE_WRITE_PATH.test(path)) return 'storage';
   if (ARTIFACT_CONTENT_PATH.test(path)) return 'content';
@@ -56,6 +60,8 @@ export function bodyLimitFor(kind: Exclude<BodyLimitKind, null>, policy: BodyLim
       return { limit: policy.MAX_ASSET_BYTES + ASSET_MULTIPART_OVERHEAD, knob: 'MAX_ASSET_BYTES' };
     case 'storage':
       return { limit: policy.MAX_STORAGE_VALUE_BYTES + STORAGE_JSON_OVERHEAD, knob: 'MAX_STORAGE_VALUE_BYTES' };
+    case 'portable':
+      return { limit: MAX_PORTABLE_ARCHIVE_BYTES, knob: 'MAX_PORTABLE_ARCHIVE_BYTES' };
     default:
       return { limit: DEFAULT_BODY_LIMIT_BYTES, knob: 'request body' };
   }

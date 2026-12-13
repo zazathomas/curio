@@ -3,6 +3,7 @@
  */
 
 import { afterEach, describe, expect, it } from 'vitest';
+import { MAX_PORTABLE_ARCHIVE_BYTES } from '@curio/shared';
 import { bodyLimitFor, classifyBodyLimit, DEFAULT_BODY_LIMIT_BYTES } from '../src/middleware/limits.js';
 import { createHarness, type Harness } from './helpers.js';
 import { createArtifact, signIn } from './support.js';
@@ -26,6 +27,7 @@ describe('request body limits', () => {
     expect(classifyBodyLimit('POST', '/api/v1/artifacts/doc-1/proposals')).toBe('content');
     expect(classifyBodyLimit('POST', '/api/v1/artifacts/doc-1/fork')).toBe('content');
     expect(classifyBodyLimit('POST', '/api/v1/artifacts/doc-1/assets')).toBe('asset');
+    expect(classifyBodyLimit('POST', '/api/v1/artifacts/import')).toBe('portable');
     expect(classifyBodyLimit('PUT', '/api/v1/artifacts/doc-1/storage/key')).toBe('storage');
     expect(classifyBodyLimit('POST', '/api/v1/artifacts/doc-1/comments')).toBe('default');
     expect(classifyBodyLimit('POST', '/auth/local-login')).toBe('default');
@@ -34,6 +36,10 @@ describe('request body limits', () => {
     expect(bodyLimitFor('content', policy)).toEqual({ limit: 12 * 1024 * 1024, knob: 'MAX_CONTENT_BYTES' });
     expect(bodyLimitFor('asset', policy)).toEqual({ limit: 21 * 1024 * 1024, knob: 'MAX_ASSET_BYTES' });
     expect(bodyLimitFor('storage', policy)).toEqual({ limit: 262_144 + 256 * 1024, knob: 'MAX_STORAGE_VALUE_BYTES' });
+    expect(bodyLimitFor('portable', policy)).toEqual({
+      limit: MAX_PORTABLE_ARCHIVE_BYTES,
+      knob: 'MAX_PORTABLE_ARCHIVE_BYTES',
+    });
     expect(bodyLimitFor('default', policy)).toEqual({ limit: DEFAULT_BODY_LIMIT_BYTES, knob: 'request body' });
   });
 
@@ -90,6 +96,43 @@ describe('request body limits', () => {
       body: JSON.stringify({ title: 'Big', type: 'text/markdown', content: `# Big\n\n${'word '.repeat(400_000)}` }),
     });
     expect(big.status, await big.clone().text()).toBe(201);
+  });
+
+  it('cuts off chunked portable imports at the ZIP profile bound', async () => {
+    harness = await createHarness();
+    const owner = await signIn(harness, 'portable-limits@example.com');
+    const chunk = new Uint8Array(256 * 1024);
+    chunk.fill(0x50);
+    // 25 MiB / 256 KiB = 100 chunks; send comfortably past the cap and stop counting when the
+    // server aborts the request.
+    const totalChunks = 120;
+    let sent = 0;
+    const stream = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        if (sent >= totalChunks) {
+          controller.close();
+          return;
+        }
+        sent += 1;
+        controller.enqueue(chunk);
+      },
+    });
+    const res = await harness.app.request('http://localhost:3000/api/v1/artifacts/import', {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/zip',
+        cookie: `curio_session=${owner.cookie}`,
+        origin: 'http://localhost:3000',
+      },
+      body: stream,
+      // @ts-expect-error Node fetch needs duplex for streaming request bodies.
+      duplex: 'half',
+    });
+    expect(res.status).toBe(413);
+    const body = (await res.json()) as { error: string; limit: number; observed?: number };
+    expect(body.error).toBe('payload_too_large');
+    expect(body.limit).toBe(MAX_PORTABLE_ARCHIVE_BYTES);
+    expect(sent).toBeLessThan(totalChunks);
   });
 });
 
