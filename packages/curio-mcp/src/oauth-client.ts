@@ -562,6 +562,45 @@ export async function ensureAccessToken(
   });
 }
 
+export interface ApiResponseInit {
+  method?: string;
+  headers?: Record<string, string>;
+  body?: Uint8Array | string;
+}
+
+/**
+ * Authorized request that returns the raw `Response`, for binary or streamed payloads.
+ *
+ * Only a `401` is replayed (after one coordinated profile refresh): the server rejected the
+ * request before doing any work, so a retry cannot duplicate a write. Network failures,
+ * timeouts and `5xx` responses are returned as-is so callers never retry an uncertain
+ * mutation.
+ */
+export async function apiResponse(
+  path: string,
+  init: ApiResponseInit = {},
+  fetchFn?: FetchLike,
+): Promise<Response> {
+  const call = async (credentials: StoredCredentials): Promise<Response> =>
+    safeFetch(
+      credentials.base_url,
+      `${credentials.base_url}${path}`,
+      {
+        method: init.method ?? 'GET',
+        headers: { ...init.headers, authorization: `Bearer ${credentials.access_token}` },
+        ...(init.body === undefined ? {} : { body: init.body as BodyInit }),
+      },
+      fetchImpl(fetchFn),
+    );
+
+  let credentials = await ensureAccessToken(fetchFn);
+  const response = await call(credentials);
+  if (response.status !== 401) return response;
+  await response.body?.cancel().catch(() => undefined);
+  credentials = await ensureAccessToken(fetchFn, { forceIfToken: credentials.access_token });
+  return call(credentials);
+}
+
 /** Authorized JSON request with one transparent refresh-and-retry on 401. */
 export async function apiRequest<T>(
   path: string,
