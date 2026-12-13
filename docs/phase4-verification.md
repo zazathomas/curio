@@ -47,7 +47,7 @@ pnpm test:pg apps/server/test/phase4-export-perf.test.ts
 
 ### Observed SQL work
 
-`serial` is the Phase 1 shape: one full-row statement per artifact. `batched` is the new path: one size statement plus one payload statement per bounded chunk. Both return the same rows in the same order with the same total payload bytes.
+`serial` is the Phase 1 shape: one full-row statement per artifact. `batched` is the new path: one size statement per chunk and payload statements per byte-aware group (one group per chunk in this small-row fixture). Both return the same rows in the same order with the same total payload bytes.
 
 | Dialect | Fixture | Serial statements | Batched size + payload | Batched payload bytes | Peak payload bytes | Median serial → batched |
 |---|---|---:|---:|---:|---:|---:|
@@ -58,7 +58,7 @@ pnpm test:pg apps/server/test/phase4-export-perf.test.ts
 | Postgres 16 | 50 | 50 | 1 + 1 | 3,049 | 3,049 | 14.6 → 1.6 ms |
 | Postgres 16 | 101 | 101 | 3 + 3 | 6,154 | 3,049 | 29.0 → 3.3 ms |
 
-The SQL work now grows with `2 × ceil(n / 50)` instead of `n`; for the 101-item Phase 1 library that is 6 version statements instead of 101. The serial and batched rows are compared field by field in the test, so no content, title, order or byte is lost.
+In this fixture, where every eligible row is small and contiguous, the SQL work grows with `2 × ceil(n / 50)` instead of `n`: for the 101-item library that is 6 version statements instead of 101. Production exports page the authorized listing, skip ineligible or pruned rows, and split payload groups by byte size, so the actual statement count can be higher; the durable guarantee is bounded statements per chunk, not a fixed total. The serial and batched rows are compared field by field in the test, so no content, title, order or byte is lost.
 
 Two further observations:
 
@@ -69,7 +69,7 @@ Two further observations:
 
 ### What this does and does not compare with Phase 1
 
-- **Unlike measurements.** The fixture compares *version-resolution statements*, not an end-to-end export. The recorded Phase 1 export (109 statements p50 for 101 small artifacts in [performance-baselines.md](performance-baselines.md#bulk-export-of-101-artifacts)) also included listing, queue hand-off/polling and the post-conversion permission recheck, so 109 and 6 are not the same denominator. Do not subtract them or present a "statements saved" percentage for a whole export.
+- **Unlike measurements.** The fixture compares *version-resolution statements*, not an end-to-end export. The Phase 1 export table in [performance-baselines.md](performance-baselines.md#bulk-export-of-101-artifacts) (109 statements p50 for 101 small artifacts) was captured **before** the release-time permission reauthorization was added; current exports also re-list the included IDs after conversion, so the current whole-export count is higher and was not re-measured here. Those 109 statements also include listing and queue work, not only version reads. The two figures have different denominators; do not subtract them or present a "statements saved" percentage for a whole export.
 - **Durable signals.** Statement count per version, the narrow projection, identical ordered payloads and the bounded peak are asserted. The latency column is an observation on one machine; it is not a throughput or capacity claim.
 - **Unchanged contracts.** The 200-artifact refusal, 64 MiB raw cap, 16 MiB inlined-asset cap, `MAX_DOWNLOAD_BYTES` final check, uniform 403 on a lost grant and ZIP path rules all still apply.
 - **Postgres parity.** Both dialect runs passed the same assertions. The fixture uses a real Postgres 16 database through `pnpm test:pg`, not a translation layer.
@@ -149,7 +149,7 @@ A refusal is actionable and stable:
 | Export queue caps | The shared `EXPORT_QUEUE_DIR` filesystem under `EXPORT_WORKER_MODE=queue`; every server replica writing to that directory sees the same files. |
 | Artifact, version, grant, asset and audit state | The shared database (Postgres for multi-replica deployments). |
 | Metrics | In-process. Sum `curio_work_*`, `curio_mcp_*` and `curio_ai_usage_*` across scraped replicas; a dashboard that scrapes one pod shows that pod only. |
-| ClientIP affinity | Not required for correctness. It reduces re-initializations, but recovery works without it, including after pod replacement. |
+| ClientIP affinity | Keeps a multi-request MCP session on one replica. It should remain enabled for multi-replica deployments and is required for predictable multi-request continuity; recovery after a marked 404 is a fallback, not proof that arbitrary replica routing is safe. Without affinity or equivalent sticky routing, a later request can land elsewhere and the old session's in-flight server requests are lost. |
 
 ### Tuning implications
 
@@ -241,7 +241,7 @@ Import never trusts the archive and never restores privileges.
 2. Text is validated, the source is republished through the normal encoding, size, bundle-path, type-schema, transpile, sanitize and destination secret-scan path with **empty capabilities**.
 3. The destination must reproduce the declared `content_sha256`; if normalization would change it, import refuses with `422 source_hash_mismatch` rather than silently altering the copy.
 4. Every asset is re-sniffed by magic bytes, re-encoded (SVG sanitized), scanned, per-file and per-user quota checked under destination policy. A referenced asset id that already exists on the destination refuses the import; an unreferenced collision gets a fresh id.
-5. All assets are prepared and blobs staged before one transaction creates the artifact, version and asset rows. A failure at any point leaves no artifact. Staged blobs are deferred to safe collection, never deleted, so a concurrent import cannot lose a shared blob.
+5. All assets are prepared and blobs staged before one transaction creates the artifact, version and asset rows. A failure at any point leaves no artifact. A blob staged before the failure is an orphan: it is deferred to safe collection rather than deleted inline, because a concurrent import may share the same content hash. Nothing removes it automatically at failure time; an operator sweep must verify that no asset row references the hash before deleting it.
 6. The result is a private v1 owned by the caller: no grants, no capabilities, no connector tools, no history, no comments and no storage, even when the archive carried archive-only records.
 
 Destination policy that applies includes `MAX_DOWNLOAD_BYTES`, `MAX_USER_ASSET_BYTES`, `SECRET_SCAN_MODE`, artifact-type schemas and path validation. A slug-limited or read-only agent credential cannot import; a human session or an unrestricted write credential is required.
@@ -282,13 +282,14 @@ Destination policy that applies includes `MAX_DOWNLOAD_BYTES`, `MAX_USER_ASSET_B
 ## 4.4 Module boundaries and contract tests
 
 - `apps/server/src/routes/mcp/` separates transport (`server.ts`), session lifecycle (`sessions.ts`), resources (`resources.ts`), result serialization (`results.ts`), tool contracts/registry (`contracts.ts`, `registry.ts`, `tools/`) and URI parsing (`uri.ts`). `routes/mcp.ts` remains the composition point, so the advertised roster, scope filtering, error shapes and audit semantics are unchanged; the existing MCP suites plus the Phase 4 session and restart suites are the contract tests.
-- `apps/server/src/services/artifacts/` separates read projections (`reads.ts`, `library.ts`, `versions.ts`), publication (`publishing.ts`), mutations (`mutations.ts`) and shared context/types behind the `ArtifactService` facade. Authorization, validation, scanning, compilation, audit and notification still run through the same service entry points, so REST and MCP share them.
-- `apps/web/src/pages/artifact/` separates viewer loading (`useViewerLoader.ts`, `useViewerDocument.ts`, `viewerState.ts`, `viewerRefs.ts`) from comments, history, live events, editor actions and the editor session. `apps/web/test/viewer-state.test.ts` and the existing viewer suites are the contract tests for the reducer/loading behavior.
-- `services/portable.ts`, `portableArchive.ts` and `portableAssets.ts` own the archive contract, codec and asset staging. The portability spec, codec tests and `packages/curio-mcp/test/portable.test.ts` cover the round trip, refusals and races; the e2e run proves the two-deployment behavior.
-- `services/workLimits.ts` owns lane admission; the overload suite is its contract test, including the per-app isolation case that prevents one app instance from redirecting another's gate or metrics.
-- The MCP session/subscription admission is covered by `phase4-sessions.test.ts`, including in-flight reservation, cancellation and revocation races.
+- `apps/server/src/services/artifacts/` separates read projections (`reads.ts`, `library.ts`, `versions.ts`), publication (`publishing.ts`), mutations (`mutations.ts`) and shared context/types behind the `ArtifactService` facade. Authorization, validation, scanning, compilation, audit and notification still run through the same service entry points, so REST and MCP share them. Contract tests: `apps/server/test/artifact-service-contracts.test.ts` (REST/facade parity, one artifact/version/audit row across retries, failed-claim cleanup, stale-parent refusal, one broker event and audit row per commit, replay reauthorization, per-facade hook isolation).
+- `apps/web/src/pages/artifact/` separates viewer loading (`useViewerLoader.ts`, `useViewerDocument.ts`, `viewerState.ts`, `viewerRefs.ts`) from comments, history, live events, editor actions and the editor session. Race tests: `apps/web/test/viewer-load.test.ts` (a stale descriptor cannot paint, a dirty draft survives reload, every response older than the newest navigation/version is dropped), `apps/web/test/viewer-state.test.ts` (live update versus in-flight local edit, acknowledgement and merge jumps, duplicate/rewind guards) and `apps/server/test/viewer-descriptor.test.ts` (a publish between reads returns `409 viewer_descriptor_race` instead of mixed versions).
+- `services/portable.ts`, `portableArchive.ts` and `portableAssets.ts` own the archive contract, codec and asset staging. Contract and race suites: `apps/server/test/portable-archive.test.ts` (round trip, opt-ins, fail-closed layout/path/digest validation), `apps/server/test/portable-rest.test.ts` (concurrent import survives another import's failure, rollback on transaction/blob/scan failure leaves no partial artifact, policy and authorization rechecks), `packages/curio-mcp/test/portable-cli.test.ts` (two exports racing for one destination, concurrent refresh, single `401` replay, no retry after an uncertain import) and the two-deployment browser spec.
+- `services/workLimits.ts` owns lane admission; `apps/server/test/phase4-overload.test.ts` is its contract test, including the per-app isolation case that prevents one app instance from redirecting another's gate or metrics.
+- `routes/mcp/` keeps the registry contract in `apps/server/test/mcp-registry-contracts.test.ts` (exact roster, schema/scope/annotation coverage, `curio_get` runtime parity, session close/sweep/revoke idempotence) and the admission races in `apps/server/test/phase4-sessions.test.ts`.
+- ZIP path building and idempotent replay stay covered by `apps/server/test/exports.test.ts` and `apps/server/test/export-retries.test.ts`; the Phase 4 read change does not replace those tests.
 
-No new state library or framework was introduced. This capture re-ran the Phase 4 suites above; it did not re-run every web or artifact-service suite, so those splits are reported from their file boundaries and existing tests rather than from a fresh full run.
+No new state library or framework was introduced. **This capture** re-ran the four required Phase 4 suites plus the ten contract/race suites above (150 tests) and the two portability browser runs. It did not run every web, MCP or export suite.
 
 ## Commands run for this page
 
@@ -298,6 +299,7 @@ pnpm test:sqlite apps/server/test/phase4-export-perf.test.ts apps/server/test/ph
 pnpm test:pg apps/server/test/phase4-export-perf.test.ts apps/server/test/phase4-overload.test.ts apps/server/test/phase4-sessions.test.ts packages/curio-mcp/test/phase4-restart.test.ts
 pnpm exec playwright test e2e/phase4-portability.spec.ts
 ./scripts/phase4-postgres-browser.sh e2e/phase4-portability.spec.ts
+pnpm test:sqlite apps/server/test/portable-archive.test.ts apps/server/test/portable-rest.test.ts packages/curio-mcp/test/portable-cli.test.ts apps/server/test/artifact-service-contracts.test.ts apps/server/test/mcp-registry-contracts.test.ts apps/server/test/viewer-descriptor.test.ts apps/web/test/viewer-state.test.ts apps/web/test/viewer-load.test.ts apps/server/test/exports.test.ts apps/server/test/export-retries.test.ts
 ```
 
 Observed:
@@ -309,6 +311,7 @@ Observed:
 | Postgres 16 focused batch | 4 files, 38 tests passed, same assertions |
 | SQLite portability spec | 1 passed in 12.1 s |
 | Postgres portability spec (`scripts/phase4-postgres-browser.sh`) | 1 passed in 11.8 s in a disposable Postgres 16 container |
+| Ten contract/race suites (CLI, artifact service, MCP registry, viewer load/state/descriptor, portable archive/REST, export ZIP/replay) | 10 files passed, 150 tests |
 
 ### Postgres portability result
 
@@ -320,4 +323,4 @@ The disposable Postgres run started a throwaway Postgres 16 container, gave each
 2. **Cross-deployment transfer.** Export from a deployed instance A, import into a separately administered instance B with different storage and policy, and record source hashes, rendered output and audit rows. The local spec uses two isolated processes on one machine.
 3. **Hostile archives and fuzzing.** The codec refuses malformed layouts, but an independent fuzz corpus and a ZIP-bomb test at the 25 MiB ceiling are still pending external validation.
 4. **Archive-record product decision.** History and comments travel as archive records only. Restoring them or exposing them in a UI needs a separate product decision and test.
-5. **ClientIP affinity.** Recovery works without it in the fixtures. Validate proxy timeouts and session drains in the actual ingress before removing affinity.
+5. **ClientIP affinity.** Affinity (the chart sets it on the server Service for multi-replica or autoscaled deployments) keeps a multi-request MCP session on one replica. Validate proxy timeouts, session drains and affinity behavior in the actual ingress; the local fixtures prove replacement recovery, not safe operation under arbitrary replica routing.

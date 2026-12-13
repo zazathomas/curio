@@ -165,7 +165,7 @@ Defaults, all per process: export 4 concurrent / 8 queued / 15 s, transpile 4 / 
           summary: "Clients keep requesting sessions this replica no longer holds"
 ```
 
-A single `mcp_session_recoveries` increment after a rollout is expected; a sustained rate points at a proxy that strips `mcp-session-id`, a load balancer that ignores neither affinity nor recovery, or a replica that keeps restarting. `mcp_revocation_latency_ms` is a high-water mark since startup, not a histogram: use it as a ceiling check, not as a latency distribution.
+A single `mcp_session_recoveries` increment after a rollout is expected; a sustained rate points at a proxy that strips `mcp-session-id`, a load balancer without ClientIP affinity, or a replica that keeps restarting. `mcp_revocation_latency_ms` is a high-water mark since startup, not a histogram: use it as a ceiling check, not as a latency distribution.
 
 ### Prometheus Scrape Config & Kubernetes `ServiceMonitor`
 
