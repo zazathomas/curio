@@ -16,13 +16,13 @@ import { registerResourceHandlers } from './resources.js';
 import { callTool } from './tools/index.js';
 import type { BuiltServer, McpDeps, McpToolResult, ToolContext } from './contracts.js';
 import type { SubscribeLimits } from '../../services/broker.js';
-import type { McpSubscriptionGauge } from './sessions.js';
+import type { McpSubscriptionAdmission } from './sessions.js';
 
 export interface BuildServerOptions {
   /** Subscription admission caps shared with the broker (per artifact, user and replica). */
   subscriberLimits?: SubscribeLimits | undefined;
   /** Replica-wide, content-free live-subscription gauge. */
-  subscriptions?: McpSubscriptionGauge | undefined;
+  subscriptions?: McpSubscriptionAdmission | undefined;
 }
 
 export function buildServer(deps: McpDeps, actor: Actor, options: BuildServerOptions = {}): BuiltServer {

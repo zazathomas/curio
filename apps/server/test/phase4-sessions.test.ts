@@ -361,8 +361,8 @@ describe('bounded MCP resource subscriptions (Phase 4.2)', () => {
       bobSession,
     );
     expect(perReplica.body.error).toBeDefined();
-    expect(errorMessage(perReplica.body)).toContain('replica');
-    expect(errorMessage(perReplica.body)).toContain('limit 3');
+    expect(errorMessage(perReplica.body), JSON.stringify(perReplica.body)).toContain('replica');
+    expect(errorMessage(perReplica.body), JSON.stringify(perReplica.body)).toContain('limit 3');
     expect(harness.curio.deps.broker.count()).toBe(3);
     expect(harness.curio.deps.metrics.snapshot().gauges[MCP_METRICS.subscriptionsActive]).toBe(3);
     expect((await mcpRpc(harness, bobToken, 'tools/list', {}, bobSession)).status).toBe(200);
@@ -374,6 +374,98 @@ describe('bounded MCP resource subscriptions (Phase 4.2)', () => {
       'subscription release on session close',
     );
     expect(harness.curio.deps.broker.count()).toBe(2);
+  });
+
+  it('bounds in-flight subscription reservations before authorization and frees them', async () => {
+    harness = await createLimitedHarness({
+      sessions: { perReplica: 10, perPrincipal: 5 },
+      subscriptions: { perArtifact: 10, perUser: 2, perReplica: 5 },
+      sweepIntervalMs: 60_000,
+    });
+    const owner = await signIn(harness, 'inflight-subs@example.com');
+    const token = await mintToken(harness, owner.userId, ['curio:read']);
+    const artifacts: { slug: string; id: string }[] = [];
+    for (let index = 0; index < 4; index += 1) {
+      artifacts.push(await createArtifact(harness, owner, { title: `Inflight ${index}`, content: `# ${index}\n` }));
+    }
+    const session = await openSession(harness, token);
+
+    // All four handlers start at once. Only two may reserve an admission slot *before*
+    // authorization; the rest fail immediately with the retryable capacity code.
+    const results = await Promise.all(
+      artifacts.map((artifact) =>
+        mcpRpc(harness!, token, 'resources/subscribe', { uri: `curio://${artifact.slug}` }, session),
+      ),
+    );
+    const accepted = results
+      .map((result, index) => ({ result, artifact: artifacts[index]! }))
+      .filter((entry) => entry.result.body.error === undefined);
+    const refused = results.filter((result) => result.body.error !== undefined);
+    expect(accepted).toHaveLength(2);
+    expect(refused).toHaveLength(2);
+    for (const result of refused) {
+      expect((result.body.error as { code?: number }).code).toBe(-32002);
+      expect(errorData(result.body).retryable).toBe(true);
+      expect(errorMessage(result.body)).toContain('limit 2');
+    }
+    const metrics = harness.curio.deps.metrics.snapshot();
+    expect(metrics.gauges[MCP_METRICS.subscriptionsActive]).toBe(2);
+    expect(metrics.gauges[MCP_METRICS.subscriptionsInitializing]).toBe(0);
+    expect(metrics.counters[MCP_METRICS.subscriptionRejected]).toBe(2);
+    expect(harness.curio.deps.broker.count()).toBe(2);
+
+    // Freeing one slot lets a previously refused URI through.
+    const dropped = accepted[0]!.artifact;
+    expect(
+      (
+        await mcpRpc(harness, token, 'resources/unsubscribe', { uri: `curio://${dropped.slug}` }, session)
+      ).body.error,
+    ).toBeUndefined();
+    const retried = artifacts.find((artifact) => artifact.slug !== dropped.slug && !accepted.some((entry) => entry.artifact.slug === artifact.slug));
+    expect(retried).toBeTruthy();
+    expect(
+      (
+        await mcpRpc(harness, token, 'resources/subscribe', { uri: `curio://${retried!.slug}` }, session)
+      ).body.error,
+    ).toBeUndefined();
+    expect(harness.curio.deps.broker.count()).toBe(2);
+    expect(harness.curio.deps.metrics.snapshot().gauges[MCP_METRICS.subscriptionsInitializing]).toBe(0);
+  });
+
+  it('cancels a pending subscription on unsubscribe without leaking a reservation', async () => {
+    harness = await createLimitedHarness({
+      sessions: { perReplica: 10, perPrincipal: 5 },
+      subscriptions: { perArtifact: 10, perUser: 1, perReplica: 2 },
+      sweepIntervalMs: 60_000,
+    });
+    const owner = await signIn(harness, 'pending-unsubscribe@example.com');
+    const token = await mintToken(harness, owner.userId, ['curio:read']);
+    const artifact = await createArtifact(harness, owner, { title: 'Pending unsubscribe', content: '# one\n' });
+    const session = await openSession(harness, token);
+    const uri = `curio://${artifact.slug}`;
+
+    const subscribing = mcpRpc(harness, token, 'resources/subscribe', { uri }, session);
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    const unsubscribed = await mcpRpc(harness, token, 'resources/unsubscribe', { uri }, session);
+    const subscribed = await subscribing;
+    expect(subscribed.body.error).toBeUndefined();
+    expect(unsubscribed.body.error).toBeUndefined();
+
+    // Whether the unsubscribe cancelled the authorization or removed the live entry, the
+    // result is the same: no broker subscriber and no leaked reservation.
+    await waitFor(
+      () =>
+        harness!.curio.deps.metrics.snapshot().gauges[MCP_METRICS.subscriptionsActive] === 0 &&
+        harness!.curio.deps.metrics.snapshot().gauges[MCP_METRICS.subscriptionsInitializing] === 0,
+      'pending subscription cleanup',
+    );
+    expect(harness.curio.deps.broker.count(artifact.id)).toBe(0);
+
+    // A later subscribe must not inherit the cancelled pending entry.
+    const again = await mcpRpc(harness, token, 'resources/subscribe', { uri }, session);
+    expect(again.body.error).toBeUndefined();
+    expect(harness.curio.deps.broker.count(artifact.id)).toBe(1);
+    expect(harness.curio.deps.metrics.snapshot().gauges[MCP_METRICS.subscriptionsActive]).toBe(1);
   });
 
   it('ends the sessions and subscriptions of a revoked token and records content-free metrics', async () => {

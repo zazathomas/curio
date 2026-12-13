@@ -7,6 +7,7 @@
 import {
   ListResourceTemplatesRequestSchema,
   ListResourcesRequestSchema,
+  McpError,
   ReadResourceRequestSchema,
   SubscribeRequestSchema,
   UnsubscribeRequestSchema,
@@ -16,7 +17,11 @@ import { listCursorSchema, TOOL_SCOPES, hasScope } from '@curio/shared';
 import type { Actor } from '../../context.js';
 import type { Broker, SubscribeLimits, SubscriptionHandle } from '../../services/broker.js';
 import { SubscriberLimitError } from '../../services/broker.js';
-import type { McpSubscriptionGauge } from './sessions.js';
+import {
+  McpSubscriptionLimitError,
+  type McpSubscriptionAdmission,
+  type SubscriptionReservation,
+} from './sessions.js';
 import { assertCan, resolveAccess } from '../../services/sharing.js';
 import {
   MCP_APP_MIME_TYPE,
@@ -40,8 +45,32 @@ export interface ResourceDeps {
   broker: Broker;
   /** Per-artifact/per-principal/per-replica subscription caps, including concurrent initialization. */
   subscriberLimits?: SubscribeLimits | undefined;
-  /** Content-free live-subscription gauge shared by every session on this replica. */
-  subscriptions?: McpSubscriptionGauge | undefined;
+  /** Replica-wide admission: bounds in-flight authorization work and mirrors live/initializing state. */
+  subscriptions?: McpSubscriptionAdmission | undefined;
+}
+
+/**
+ * Implementation-defined JSON-RPC code for a capacity refusal that is safe to retry. Kept in
+ * sync with `packages/curio-mcp/src/transport.ts`: a recovery must not drop an authorized
+ * subscription merely because the replica was momentarily full.
+ */
+export const MCP_RETRYABLE_SUBSCRIPTION_CODE = -32002;
+
+function retryableSubscriptionError(
+  uri: string,
+  scope: 'artifact' | 'user' | 'replica' | 'principal',
+  limit: number,
+  observed?: number,
+): McpError {
+  const state =
+    observed === undefined
+      ? `the per-${scope} limit (${limit}) is already met`
+      : `${observed} live or initializing subscription${observed === 1 ? '' : 's'} for the ${scope} scope (limit ${limit})`;
+  return new McpError(
+    MCP_RETRYABLE_SUBSCRIPTION_CODE,
+    `Cannot subscribe to "${uri}": ${state}. Retry after an existing subscription is released.`,
+    { retryable: true, scope, limit, ...(observed !== undefined ? { observed } : {}) },
+  );
 }
 
 export function registerResourceHandlers(
@@ -52,11 +81,15 @@ export function registerResourceHandlers(
 ): () => void {
   /** uri → live broker subscription (CO-4 / AI-5 resource subscriptions). */
   const subscriptions = new Map<string, SubscriptionHandle>();
+  /** URI the host currently wants subscribed; an unsubscribe can cancel a pending check. */
+  const desired = new Set<string>();
   /** Coalesce concurrent `resources/subscribe` calls for one URI (never two broker entries). */
   const pending = new Map<string, Promise<void>>();
   let disposed = false;
+  const principal = actor.userId ?? 'agent';
 
   const dropSubscription = (uri: string): void => {
+    desired.delete(uri);
     const subscription = subscriptions.get(uri);
     if (!subscription) return;
     subscription.unsubscribe();
@@ -76,61 +109,83 @@ export function registerResourceHandlers(
         `This token is scoped to ${actor.artifactScope.join(', ')} and cannot subscribe to "curio://${slug}".`,
       );
     }
+
+    desired.add(uri);
     if (subscriptions.has(uri)) return {};
-    const inflight = pending.get(uri);
-    if (inflight) {
+
+    // Wait for a subscription already being checked. Recheck afterwards: an unsubscribe may
+    // have cancelled it, in which case this newer subscribe starts a fresh check.
+    for (;;) {
+      const inflight = pending.get(uri);
+      if (!inflight) break;
       await inflight;
-      return {};
+      if (subscriptions.has(uri)) return {};
+      if (!desired.has(uri)) return {};
+    }
+    if (disposed || !desired.has(uri)) return {};
+
+    // Reserve before any async authorization: a burst of subscribe calls for different URIs
+    // is bounded here, not after it has already done policy, access and role resolution.
+    let reservation: SubscriptionReservation | undefined;
+    try {
+      reservation = deps.subscriptions?.reserve(principal);
+    } catch (error) {
+      if (error instanceof McpSubscriptionLimitError) {
+        throw retryableSubscriptionError(uri, error.scope, error.limit, error.observed);
+      }
+      throw error;
     }
 
     const task = (async (): Promise<void> => {
-      // Access is resolved once, and that single answer decides both whether the slug exists
-      // and whether this credential may read it: a missing slug and a forbidden one fail
-      // with the same error (AC-8 non-enumeration), exactly like tools/call and resources/read.
-      const policy = await deps.policy.get();
-      const access = await resolveAccess(deps.repo, { ...actor, clientName: clientName() }, slug, { policy });
-      assertCan(access, 'read', policy);
-      if (disposed || subscriptions.has(uri)) return;
-
-      let subscription: SubscriptionHandle;
       try {
-        subscription = deps.broker.subscribe(
-          {
-            artifactId: access.artifact.id,
-            userId: actor.userId,
-            // Revoking this token ends the subscription (and the MCP session) with every other
-            // stream the credential holds open.
-            tokenId: actor.tokenId,
-            publicLink: false,
-            deliver: (event) => {
-              // A publish changes the resource, so a merge, patch or restore reaches every
-              // still-authorized subscriber exactly like comment activity does. Revocation is
-              // separate: `access_revoked` below drops the subscription for good.
-              if (event.type === 'resource_updated' || event.type === 'version_updated') {
-                void server.sendResourceUpdated({ uri }).catch(() => undefined);
-                return;
-              }
-              // `access_revoked` and `artifact_deleted` are the last events a subscriber gets:
-              // the broker drops it right after a grant is revoked, the artifact is deleted, or
-              // the token is revoked. Forget it here as well, so a later subscribe (after a
-              // re-grant, say) registers a fresh subscription instead of no-op'ing against a
-              // dead entry and silently delivering nothing.
-              if (event.type === 'access_revoked' || event.type === 'artifact_deleted') {
-                dropSubscription(uri);
-              }
+        // Access is resolved once, and that single answer decides both whether the slug exists
+        // and whether this credential may read it: a missing slug and a forbidden one fail
+        // with the same error (AC-8 non-enumeration), exactly like tools/call and resources/read.
+        const policy = await deps.policy.get();
+        const access = await resolveAccess(deps.repo, { ...actor, clientName: clientName() }, slug, { policy });
+        assertCan(access, 'read', policy);
+        if (disposed || !desired.has(uri) || subscriptions.has(uri)) return;
+
+        let subscription: SubscriptionHandle;
+        try {
+          subscription = deps.broker.subscribe(
+            {
+              artifactId: access.artifact.id,
+              userId: actor.userId,
+              // Revoking this token ends the subscription (and the MCP session) with every other
+              // stream the credential holds open.
+              tokenId: actor.tokenId,
+              publicLink: false,
+              deliver: (event) => {
+                // A publish changes the resource, so a merge, patch or restore reaches every
+                // still-authorized subscriber exactly like comment activity does. Revocation is
+                // separate: `access_revoked` below drops the subscription for good.
+                if (event.type === 'resource_updated' || event.type === 'version_updated') {
+                  void server.sendResourceUpdated({ uri }).catch(() => undefined);
+                  return;
+                }
+                // `access_revoked` and `artifact_deleted` are the last events a subscriber gets:
+                // the broker drops it right after a grant is revoked, the artifact is deleted, or
+                // the token is revoked. Forget it here as well, so a later subscribe (after a
+                // re-grant, say) registers a fresh subscription instead of no-op'ing against a
+                // dead entry and silently delivering nothing.
+                if (event.type === 'access_revoked' || event.type === 'artifact_deleted') {
+                  dropSubscription(uri);
+                }
+              },
             },
-          },
-          deps.subscriberLimits,
-        );
-      } catch (error) {
-        if (!(error instanceof SubscriberLimitError)) throw error;
-        deps.subscriptions?.reject();
-        throw new Error(
-          `Cannot subscribe to "${uri}": ${error.message} Unsubscribe from an unused resource or retry after an idle stream is released.`,
-        );
+            deps.subscriberLimits,
+          );
+        } catch (error) {
+          if (!(error instanceof SubscriberLimitError)) throw error;
+          deps.subscriptions?.reject();
+          throw retryableSubscriptionError(uri, error.scope, error.limit);
+        }
+        subscriptions.set(uri, subscription);
+        reservation?.commit();
+      } finally {
+        reservation?.release();
       }
-      subscriptions.set(uri, subscription);
-      deps.subscriptions?.add();
     })();
 
     pending.set(uri, task);
@@ -143,6 +198,7 @@ export function registerResourceHandlers(
   });
 
   server.setRequestHandler(UnsubscribeRequestSchema, async (request) => {
+    // Also cancels a pending authorization check so a later subscribe does not inherit it.
     dropSubscription(request.params.uri);
     return {};
   });
@@ -291,6 +347,7 @@ export function registerResourceHandlers(
 
   return () => {
     disposed = true;
+    desired.clear();
     for (const uri of [...subscriptions.keys()]) dropSubscription(uri);
     pending.clear();
   };

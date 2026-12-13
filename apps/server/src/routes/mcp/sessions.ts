@@ -91,6 +91,7 @@ export const MCP_METRICS = {
   sessionRecoveries: 'mcp_session_recoveries',
   revocationLatencyMs: 'mcp_revocation_latency_ms',
   subscriptionsActive: 'mcp_subscriptions_active',
+  subscriptionsInitializing: 'mcp_subscriptions_initializing',
   subscriptionRejected: 'mcp_subscriptions_rejected',
 } as const;
 
@@ -106,6 +107,7 @@ export const MCP_METRIC_HELP = {
   sessionRecoveries: 'Requests for a session id this replica no longer holds (the client must re-initialize).',
   revocationLatencyMs: 'Longest time observed between a credential revocation and closing its MCP sessions, in milliseconds.',
   subscriptionsActive: 'MCP resource subscriptions currently held by sessions on this replica.',
+  subscriptionsInitializing: 'MCP resources/subscribe requests currently holding an admission reservation before authorization completes.',
   subscriptionRejected: 'MCP resources/subscribe requests refused because a subscription cap was reached.',
 } as const;
 
@@ -359,29 +361,103 @@ export class SessionRegistry {
   }
 }
 
-/**
- * Content-free gauge for MCP resource subscriptions, so `/metrics` reports live interest
- * without a per-artifact or per-user label. The authoritative admission count stays in the
- * broker; this only mirrors successful add/remove events.
- */
-export class McpSubscriptionGauge {
-  private active = 0;
+/** Live broker counts used to admit a subscription before its async authorization runs. */
+export interface McpSubscriptionLiveCounts {
+  /** Live artifact subscribers of this replica, whatever the transport. */
+  total: () => number;
+  /** Live artifact subscribers of one principal, whatever the transport. */
+  forPrincipal: (principal: string) => number;
+}
 
-  constructor(private readonly metrics?: McpMetricsSink | undefined) {
+/** Thrown when a subscription is refused before authorization; safe for the connector to retry. */
+export class McpSubscriptionLimitError extends Error {
+  readonly retryable = true;
+
+  constructor(
+    readonly scope: 'principal' | 'replica',
+    readonly limit: number,
+    readonly observed: number,
+  ) {
+    super(
+      `This ${scope === 'principal' ? 'credential' : 'replica'} already has ${observed} live or initializing MCP subscription${observed === 1 ? '' : 's'} (limit ${limit}). Retry after an existing subscription is released.`,
+    );
+    this.name = 'McpSubscriptionLimitError';
+  }
+}
+
+/** A checked in-flight subscription slot; `commit` turns it live, `release` gives it back. */
+export interface SubscriptionReservation {
+  commit(): void;
+  release(): void;
+}
+
+/**
+ * Bounded admission for MCP resource subscriptions. The broker remains authoritative for
+ * live subscribers; this registry reserves a slot *before* the async access check so a burst
+ * of `resources/subscribe` calls cannot pile up unbounded authorization work, and mirrors
+ * active/initializing counts into content-free gauges.
+ */
+export class McpSubscriptionAdmission {
+  private active = 0;
+  private pending = 0;
+  private readonly pendingByPrincipal = new Map<string, number>();
+
+  constructor(
+    private readonly limits: Pick<McpSubscriptionLimits, 'perUser' | 'perReplica'>,
+    private readonly liveCounts: McpSubscriptionLiveCounts,
+    private readonly metrics?: McpMetricsSink | undefined,
+  ) {
     this.metrics?.describe(MCP_METRICS.subscriptionRejected, MCP_METRIC_HELP.subscriptionRejected);
     this.publish();
   }
 
-  add(): void {
-    this.active += 1;
+  reserve(principal: string): SubscriptionReservation {
+    const liveForPrincipal = this.liveCounts.forPrincipal(principal);
+    const pendingForPrincipal = this.pendingByPrincipal.get(principal) ?? 0;
+    if (liveForPrincipal + pendingForPrincipal >= this.limits.perUser) {
+      this.metrics?.increment(MCP_METRICS.subscriptionRejected);
+      throw new McpSubscriptionLimitError(
+        'principal',
+        this.limits.perUser,
+        liveForPrincipal + pendingForPrincipal,
+      );
+    }
+    const liveTotal = this.liveCounts.total();
+    if (liveTotal + this.pending >= this.limits.perReplica) {
+      this.metrics?.increment(MCP_METRICS.subscriptionRejected);
+      throw new McpSubscriptionLimitError('replica', this.limits.perReplica, liveTotal + this.pending);
+    }
+
+    this.pending += 1;
+    this.pendingByPrincipal.set(principal, pendingForPrincipal + 1);
     this.publish();
+
+    let committed = false;
+    let released = false;
+    return {
+      commit: (): void => {
+        if (committed || released) return;
+        committed = true;
+        this.endPending(principal);
+        this.active += 1;
+        this.publish();
+      },
+      release: (): void => {
+        if (committed || released) return;
+        released = true;
+        this.endPending(principal);
+        this.publish();
+      },
+    };
   }
 
+  /** A live MCP subscription was dropped (unsubscribe, access revocation, session close). */
   remove(): void {
     this.active = Math.max(0, this.active - 1);
     this.publish();
   }
 
+  /** Count one refusal by the broker's authoritative live cap. */
   reject(): void {
     this.metrics?.increment(MCP_METRICS.subscriptionRejected);
   }
@@ -390,7 +466,24 @@ export class McpSubscriptionGauge {
     return this.active;
   }
 
+  get initializing(): number {
+    return this.pending;
+  }
+
+  private endPending(principal: string): void {
+    this.pending = Math.max(0, this.pending - 1);
+    const current = this.pendingByPrincipal.get(principal) ?? 0;
+    if (current <= 1) this.pendingByPrincipal.delete(principal);
+    else this.pendingByPrincipal.set(principal, current - 1);
+  }
+
   private publish(): void {
-    this.metrics?.gauge(MCP_METRICS.subscriptionsActive, this.active, MCP_METRIC_HELP.subscriptionsActive);
+    if (!this.metrics) return;
+    this.metrics.gauge(MCP_METRICS.subscriptionsActive, this.active, MCP_METRIC_HELP.subscriptionsActive);
+    this.metrics.gauge(
+      MCP_METRICS.subscriptionsInitializing,
+      this.pending,
+      MCP_METRIC_HELP.subscriptionsInitializing,
+    );
   }
 }

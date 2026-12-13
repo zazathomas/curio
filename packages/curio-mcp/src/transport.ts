@@ -397,7 +397,7 @@ export class StreamableHttpTransport {
    */
   async send(message: JsonRpcMessage, options: TransportSendOptions = {}): Promise<void> {
     if (this.closed) throw new TransportClosedError('The Curio MCP transport is closed.');
-    if (this.recovery) await this.recovery;
+    if (this.recovery) await this.recovery.catch(() => undefined);
     if (message.method === 'initialize') {
       this.initializeParams = message.params ?? {};
     } else if (message.method !== undefined && this.initializeParams === null) {
@@ -405,6 +405,16 @@ export class StreamableHttpTransport {
     } else if (message.method === undefined && message.id !== undefined && message.id !== null) {
       // A reply from the host to a server→client request: no longer outstanding.
       this.outstandingServer.delete(JSON.stringify(message.id));
+    }
+    // A transient failure of the last background re-initialize leaves no session. Recover
+    // before sending this *unsent* message; an already-sent, uncertain call is never replayed.
+    if (
+      this.session === null &&
+      this.initializeParams !== null &&
+      message.method !== undefined &&
+      message.method !== 'initialize'
+    ) {
+      await this.recover();
     }
 
     const tracked = this.trackOutbound(message, false);
@@ -742,8 +752,32 @@ export class StreamableHttpTransport {
   }
 
   private async openStandalone(attempt: number): Promise<void> {
-    if (this.closed || !this.streamRequested || this.session === null || this.recovery !== null || this.streamAbort) return;
+    if (this.closed || !this.streamRequested || this.recovery !== null || this.streamAbort) return;
+    if (this.session === null) {
+      // A previous recovery failed transiently (for example the replacement replica was
+      // still draining) and cleared the session. Retry the handshake through the same
+      // single-flight recovery path; no host request is replayed here.
+      if (this.initializeParams === null) return;
+      try {
+        await this.recover();
+      } catch (error) {
+        if (this.closed) return;
+        if (isDefinitiveAuthFailure(error)) {
+          this.options.diagnostic?.(
+            'Curio rejected the credentials while reconnecting; the event stream will not be retried.',
+          );
+          return;
+        }
+        this.options.diagnostic?.(
+          'Curio could not re-establish the MCP session; retrying the event stream with backoff.',
+        );
+        this.scheduleStreamRetry(attempt);
+        return;
+      }
+      if (this.closed || this.recovery !== null || this.session === null) return;
+    }
     const session = this.session;
+    if (session === null) return;
     const controller = new AbortController();
     this.streamAbort = controller;
     const headers: Record<string, string> = {
@@ -775,12 +809,21 @@ export class StreamableHttpTransport {
       if (this.streamAbort === controller) this.streamAbort = null;
       if (this.closed || controller.signal.aborted) return;
       if (this.session === session) {
-        await this.recover().catch((error: unknown) => {
+        try {
+          await this.recover();
+        } catch (error) {
+          if (this.closed) return;
+          if (isDefinitiveAuthFailure(error)) {
+            this.options.diagnostic?.(
+              'Curio rejected the credentials while reconnecting; the event stream will not be retried.',
+            );
+            return;
+          }
           this.options.diagnostic?.(`Curio session recovery failed: ${describeError(error)}`);
-        });
+        }
       }
       // Recovery replaces `session`, so schedule the stream with whatever id now exists;
-      // otherwise an idle reconnect would recover the session but never reopen its stream.
+      // if it failed transiently the next attempt retries the handshake (session is null).
       this.scheduleStreamRetry(attempt);
       return;
     }
@@ -893,8 +936,20 @@ export class StreamableHttpTransport {
             false,
           );
           if (tracked?.settled === true) {
-            answered = true;
-            accepted = tracked.response?.error === undefined || tracked.response?.error === null;
+            const error = tracked.response?.error;
+            if (error === undefined || error === null) {
+              answered = true;
+              accepted = true;
+            } else if (isRetryableSubscriptionError(error)) {
+              // Momentary overload is not a revocation: retry once, then keep the URI so a
+              // later recovery can still restore this authorized subscription.
+              this.options.diagnostic?.(
+                `The replacement replica is at subscription capacity for ${uri}; retrying without dropping it.`,
+              );
+            } else {
+              answered = true;
+              accepted = false;
+            }
           }
         } catch (error) {
           // The replacement session itself disappeared: keep the subscription so a later
@@ -908,6 +963,29 @@ export class StreamableHttpTransport {
       if (answered && !accepted) this.activeSubscriptions.delete(uri);
     }
   }
+}
+
+/**
+ * Capacity refusal from the Curio subscription admission (kept in sync with
+ * `apps/server/src/routes/mcp/resources.ts`). It is a retryable condition, never proof that
+ * the caller lost access, so a recovery must not drop the subscription URI.
+ */
+const SUBSCRIPTION_RETRYABLE_ERROR_CODE = -32002;
+
+function isRetryableSubscriptionError(error: unknown): boolean {
+  if (!error || typeof error !== 'object') return false;
+  const candidate = error as { code?: unknown; data?: unknown };
+  if (candidate.code === SUBSCRIPTION_RETRYABLE_ERROR_CODE) return true;
+  return Boolean(
+    candidate.data &&
+      typeof candidate.data === 'object' &&
+      (candidate.data as { retryable?: unknown }).retryable === true,
+  );
+}
+
+/** Missing/expired credentials cannot be fixed by retrying the handshake. */
+function isDefinitiveAuthFailure(error: unknown): boolean {
+  return error instanceof TransportHttpError && (error.status === 401 || error.status === 403);
 }
 
 function missingReply(): TransportUncertainError {

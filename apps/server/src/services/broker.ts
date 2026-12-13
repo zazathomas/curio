@@ -731,6 +731,11 @@ export class Broker {
     return this.byArtifact.get(artifactId)?.size ?? 0;
   }
 
+  /** Live artifact subscribers authenticated as `userId` on this instance (indexed). */
+  countForUser(userId: string): number {
+    return this.byUser.get(userId)?.size ?? 0;
+  }
+
   private assertSubscriberCapacity(input: SubscribeInput, limits: SubscribeLimits): void {
     if (limits.perReplica !== undefined && this.subscribers.size >= limits.perReplica) {
       throw new SubscriberLimitError('replica', limits.perReplica);

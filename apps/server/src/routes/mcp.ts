@@ -20,7 +20,7 @@ import {
   MCP_METRICS,
   MCP_METRIC_HELP,
   McpSessionLimitError,
-  McpSubscriptionGauge,
+  McpSubscriptionAdmission,
   SESSION_SWEEP_INTERVAL_MS,
   SESSION_TTL_MS,
   SessionRegistry,
@@ -132,7 +132,14 @@ export function mcpRoutes(deps: McpDeps, options: McpRouteOptions = {}): Hono<Ap
   const sessionTtlMs = options.limits?.sessionTtlMs ?? SESSION_TTL_MS;
   const sweepIntervalMs = options.limits?.sweepIntervalMs ?? SESSION_SWEEP_INTERVAL_MS;
   const sessions = new SessionRegistry(sessionLimits, metrics, sessionTtlMs);
-  const subscriptionGauge = new McpSubscriptionGauge(metrics);
+  const subscriptionAdmission = new McpSubscriptionAdmission(
+    subscriptionLimits,
+    {
+      total: () => deps.broker.count(),
+      forPrincipal: (principal) => deps.broker.countForUser(principal),
+    },
+    metrics,
+  );
 
   // A revoked token can no longer authenticate to /mcp, so nothing can use its sessions
   // again. End them as soon as the revocation is heard (from this replica or over the bus)
@@ -293,7 +300,7 @@ export function mcpRoutes(deps: McpDeps, options: McpRouteOptions = {}): Hono<Ap
     try {
       const built = buildServer(deps, effective, {
         subscriberLimits: subscriptionLimits,
-        subscriptions: subscriptionGauge,
+        subscriptions: subscriptionAdmission,
       });
       await built.server.connect(transport);
       entryRef.current = {
