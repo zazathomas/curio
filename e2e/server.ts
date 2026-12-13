@@ -12,19 +12,72 @@ import { createRequire } from 'node:module';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { loadConfig } from '../apps/server/src/config.js';
+import { createDatabase } from '../apps/server/src/db/index.js';
 import { createApp } from '../apps/server/src/index.js';
 import { createCurioServer } from '../apps/server/src/server.js';
 
 const port = Number(process.env.E2E_PORT ?? 3210);
+/**
+ * Phase 4 portability boots a second, fully isolated deployment: its own database (SQLite
+ * file or Postgres schema), asset directory, session secret and port. It is only used as the
+ * portable-import destination, so the default suites still run against the primary app.
+ */
+const targetPort = port + 4;
 const dataDir = path.resolve('.data');
 await mkdir(dataDir, { recursive: true });
 
+/**
+ * Postgres is opt-in through `E2E_DATABASE_URL` only. `DATABASE_URL`, `TEST_DATABASE_URL` and
+ * `SQLITE_PATH` from the caller are deliberately ignored so an inherited production database
+ * can never be migrated, seeded or written by a browser run.
+ */
+const postgresBaseUrl = process.env.E2E_DATABASE_URL?.trim() || null;
+if (postgresBaseUrl && !/^postgres(ql)?:\/\//.test(postgresBaseUrl)) {
+  process.stderr.write('[e2e] E2E_DATABASE_URL must be a postgres:// connection string\n');
+  process.exit(1);
+}
+
 const sqlitePath = process.env.E2E_SQLITE_PATH ?? path.join(dataDir, 'e2e.db');
-// Fresh database per run so artifact slugs, users and audit chains start clean.
-await rm(sqlitePath, { force: true });
-await rm(path.join(dataDir, 'e2e-assets'), { force: true, recursive: true });
-await rm(`${sqlitePath}-wal`, { force: true });
-await rm(`${sqlitePath}-shm`, { force: true });
+const targetSqlitePath = process.env.E2E_TARGET_SQLITE_PATH ?? path.join(dataDir, 'e2e-target.db');
+
+if (!postgresBaseUrl) {
+  // Fresh SQLite databases per run so artifact slugs, users and audit chains start clean.
+  for (const file of [sqlitePath, targetSqlitePath]) {
+    await rm(file, { force: true });
+    await rm(`${file}-wal`, { force: true });
+    await rm(`${file}-shm`, { force: true });
+  }
+}
+const assetsDir = path.join(dataDir, 'e2e-assets');
+const targetAssetsDir = path.join(dataDir, 'e2e-target-assets');
+await rm(assetsDir, { force: true, recursive: true });
+await rm(targetAssetsDir, { force: true, recursive: true });
+
+/**
+ * Drop and recreate this run's schema in the disposable database, then return a URL whose
+ * `search_path` selects it. Every app instance therefore owns an isolated schema even when
+ * both share one throwaway Postgres container.
+ */
+async function postgresSchemaUrl(label: 'app' | 'target'): Promise<string> {
+  const schema = `curio_e2e_${label}`;
+  const base = postgresBaseUrl as string;
+  const admin = await createDatabase({ databaseUrl: base });
+  try {
+    await admin.exec(`DROP SCHEMA IF EXISTS ${schema} CASCADE`);
+    await admin.exec(`CREATE SCHEMA ${schema}`);
+  } finally {
+    await admin.close();
+  }
+  const url = new URL(base);
+  url.searchParams.set('options', `-csearch_path=${schema}`);
+  return url.toString();
+}
+
+/** Connection settings for one app instance (never more than one database key). */
+async function databaseEnv(label: 'app' | 'target'): Promise<Record<string, string>> {
+  if (!postgresBaseUrl) return { SQLITE_PATH: label === 'app' ? sqlitePath : targetSqlitePath };
+  return { DATABASE_URL: await postgresSchemaUrl(label) };
+}
 
 /**
  * The SPA for this run is built from the current source into a private, gitignored directory next
@@ -167,11 +220,7 @@ await new Promise<void>((resolve) => mcpServer.listen(mcpPort, '127.0.0.1', reso
 
 const testEnv = {
   NODE_ENV: 'test',
-  PORT: String(port),
   HOST: '127.0.0.1',
-  BASE_URL: `http://127.0.0.1:${port}`,
-  RENDER_ORIGIN: process.env.E2E_RENDER_ORIGIN ?? `http://localhost:${port}`,
-  SQLITE_PATH: sqlitePath,
   SESSION_SECRET: 'e2e-session-secret-e2e-session-secret-32bytes',
   AUTH_MODE: 'local',
   LOCAL_DEV_AUTO_LOGIN: 'false',
@@ -179,7 +228,6 @@ const testEnv = {
   POLICY_PUBLIC_LINKS: process.env.E2E_PUBLIC_LINKS ?? 'true',
   LOG_LEVEL: process.env.E2E_LOG_LEVEL ?? 'warn',
   MAX_CONTENT_BYTES: '10485760',
-  ASSETS_DIR: path.join(dataDir, 'e2e-assets'),
   // Phase 2 capabilities exercised by the browser suites.
   CAP_STORAGE: process.env.E2E_CAP_STORAGE ?? 'true',
   // Phase 3 capabilities exercised by the browser suites.
@@ -192,10 +240,33 @@ const testEnv = {
   USER_DAILY_TOKENS: '1000000',
   EMBED_FRAME_ANCESTORS: process.env.E2E_EMBED_FRAME_ANCESTORS ?? 'https://docs.example.com',
 };
-const config = loadConfig(testEnv);
+const config = loadConfig({
+  ...testEnv,
+  PORT: String(port),
+  BASE_URL: `http://127.0.0.1:${port}`,
+  RENDER_ORIGIN: process.env.E2E_RENDER_ORIGIN ?? `http://localhost:${port}`,
+  ...(await databaseEnv('app')),
+  ASSETS_DIR: assetsDir,
+});
 
 const curio = await createApp({ config });
 const server = createCurioServer(curio);
+
+// The isolated portable-import destination (Phase 4). A distinct session secret proves the
+// two deployments never share viewer sessions, and its database is never the primary one.
+const targetConfig = loadConfig({
+  ...testEnv,
+  PORT: String(targetPort),
+  BASE_URL: `http://127.0.0.1:${targetPort}`,
+  RENDER_ORIGIN: process.env.E2E_TARGET_RENDER_ORIGIN ?? `http://localhost:${targetPort}`,
+  SESSION_SECRET: 'e2e-target-session-secret-e2e-target-32b',
+  ...(await databaseEnv('target')),
+  ASSETS_DIR: targetAssetsDir,
+});
+const target = await createApp({ config: targetConfig });
+const targetServer = createCurioServer(target);
+await new Promise<void>((resolve) => targetServer.listen(targetPort, '127.0.0.1', resolve));
+
 // Exercise real inherited CSP in a separate single-host deployment, using the same built SPA.
 const fallbackPort = port + 3;
 const fallback = await createApp({
@@ -213,7 +284,10 @@ await new Promise<void>((resolve) => fallbackServer.listen(fallbackPort, '127.0.
 
 server.listen(port, '127.0.0.1', () => {
   process.stdout.write(
-    `[e2e] curio listening on ${port} (base=${config.baseUrl} render=${config.renderOrigin ?? 'srcdoc'})\n`,
+    `[e2e] curio listening on ${port} (base=${config.baseUrl} render=${config.renderOrigin ?? 'srcdoc'}, db=${config.databaseUrl ? 'postgres' : 'sqlite'})\n`,
+  );
+  process.stdout.write(
+    `[e2e] portable target listening on ${targetPort} (base=${targetConfig.baseUrl}, db=${targetConfig.databaseUrl ? 'postgres' : 'sqlite'})\n`,
   );
 });
 
@@ -221,6 +295,9 @@ const shutdown = async (): Promise<void> => {
   fallbackServer.close();
   await fallback.deps.collab.close();
   await fallback.close();
+  targetServer.close();
+  await target.deps.collab.close();
+  await target.close();
   server.close();
   modelServer.close();
   mcpServer.close();
