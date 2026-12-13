@@ -6,6 +6,7 @@
  */
 
 import { spawn } from 'node:child_process';
+import { randomBytes } from 'node:crypto';
 import { createServer } from 'node:http';
 import { mkdir, rm } from 'node:fs/promises';
 import { createRequire } from 'node:module';
@@ -27,18 +28,50 @@ const dataDir = path.resolve('.data');
 await mkdir(dataDir, { recursive: true });
 
 /**
- * Postgres is opt-in through `E2E_DATABASE_URL` only. `DATABASE_URL`, `TEST_DATABASE_URL` and
- * `SQLITE_PATH` from the caller are deliberately ignored so an inherited production database
- * can never be migrated, seeded or written by a browser run.
+ * Postgres is opt-in through the disposable-run contract only: `E2E_DISPOSABLE_POSTGRES=1`
+ * plus an explicit loopback connection string whose database is named `curio_e2e`. This is
+ * what `scripts/phase4-postgres-browser.sh` provides. `DATABASE_URL`, `TEST_DATABASE_URL` and
+ * `SQLITE_PATH` from the caller are never read, so an inherited production database can not be
+ * migrated, seeded or written by a browser run.
  */
+const disposablePostgres = process.env.E2E_DISPOSABLE_POSTGRES === '1';
 const postgresBaseUrl = process.env.E2E_DATABASE_URL?.trim() || null;
-if (postgresBaseUrl && !/^postgres(ql)?:\/\//.test(postgresBaseUrl)) {
-  process.stderr.write('[e2e] E2E_DATABASE_URL must be a postgres:// connection string\n');
-  process.exit(1);
+
+function disposablePostgresUrl(raw: string): URL {
+  let url: URL;
+  try {
+    url = new URL(raw);
+  } catch {
+    throw new Error('E2E_DATABASE_URL is not a valid connection URL.');
+  }
+  const host = url.hostname.replace(/^\[|\]$/g, '');
+  const database = url.pathname.replace(/^\//, '');
+  const loopback = host === '127.0.0.1' || host === '::1' || host === 'localhost';
+  const scheme = url.protocol === 'postgres:' || url.protocol === 'postgresql:';
+  if (!disposablePostgres || !scheme || !loopback || database !== 'curio_e2e') {
+    throw new Error(
+      'Refusing to use E2E_DATABASE_URL. The browser suite only accepts a disposable Postgres ' +
+        'database created by scripts/phase4-postgres-browser.sh: set E2E_DISPOSABLE_POSTGRES=1 ' +
+        'and point E2E_DATABASE_URL at a loopback server with database "curio_e2e". ' +
+        `Observed scheme=${url.protocol} host=${host || '(none)'} database=${database || '(none)'}.`,
+    );
+  }
+  return url;
+}
+
+if (postgresBaseUrl) {
+  try {
+    disposablePostgresUrl(postgresBaseUrl);
+  } catch (error) {
+    process.stderr.write(`[e2e] ${(error as Error).message}\n`);
+    process.exit(1);
+  }
 }
 
 const sqlitePath = process.env.E2E_SQLITE_PATH ?? path.join(dataDir, 'e2e.db');
-const targetSqlitePath = process.env.E2E_TARGET_SQLITE_PATH ?? path.join(dataDir, 'e2e-target.db');
+// The portable-import target's database is always this run's own private file; it is never
+// taken from the environment, so an inherited path can never be deleted or seeded here.
+const targetSqlitePath = path.join(dataDir, 'e2e-target.db');
 
 if (!postgresBaseUrl) {
   // Fresh SQLite databases per run so artifact slugs, users and audit chains start clean.
@@ -54,16 +87,16 @@ await rm(assetsDir, { force: true, recursive: true });
 await rm(targetAssetsDir, { force: true, recursive: true });
 
 /**
- * Drop and recreate this run's schema in the disposable database, then return a URL whose
- * `search_path` selects it. Every app instance therefore owns an isolated schema even when
- * both share one throwaway Postgres container.
+ * Create a fresh, run-private schema and return a URL whose `search_path` selects it. The
+ * schema name is random and nothing is ever dropped: a schema visible on the server was not
+ * created by this run, so it is not ours to remove.
  */
 async function postgresSchemaUrl(label: 'app' | 'target'): Promise<string> {
-  const schema = `curio_e2e_${label}`;
+  const suffix = `${process.pid.toString(36)}_${randomBytes(6).toString('hex')}`;
+  const schema = `curio_e2e_${label}_${suffix}`;
   const base = postgresBaseUrl as string;
   const admin = await createDatabase({ databaseUrl: base });
   try {
-    await admin.exec(`DROP SCHEMA IF EXISTS ${schema} CASCADE`);
     await admin.exec(`CREATE SCHEMA ${schema}`);
   } finally {
     await admin.close();

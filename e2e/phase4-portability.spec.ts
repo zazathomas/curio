@@ -28,7 +28,7 @@ import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { expect, test, type APIRequestContext } from '@playwright/test';
-import { APP_ORIGIN, blockExternal, createAgentToken, signIn } from './helpers';
+import { APP_ORIGIN, RENDER_ORIGIN, blockExternal, createAgentToken, signIn } from './helpers';
 import {
   HttpMcpClient,
   StdioMcpClient,
@@ -155,13 +155,24 @@ test.describe('Phase 4 portable release workflow', () => {
       });
       await agentB.initialize({ apps: true });
 
+      // The revised file also embeds the uploaded image through the same artifact-relative
+      // reference the editor writes, so the imported copy must resolve it on its own host.
+      const badgeSource = [
+        `const badge = document.createElement('img');`,
+        `badge.id = 'badge';`,
+        `badge.alt = 'portable badge';`,
+        `badge.src = '/api/v1/artifacts/${slug}/assets/${sourceAsset.id}';`,
+        `document.getElementById('dashboard')?.appendChild(badge);`,
+      ].join('\n');
       const staged = structured(
         await agentB.callTool('curio_propose', {
           artifact: slug,
           base_version: 1,
           title: CHANGE_TITLE,
           summary: 'Point the dashboard at the reviewed marker.',
-          patches: [{ file: 'app.js', search: V1_LINE, replace: V2_LINE }],
+          patches: [
+            { file: 'app.js', search: V1_LINE, replace: [V2_LINE, badgeSource].join('\n') },
+          ],
         }),
       );
       expect(staged.status).toBe('proposal_created');
@@ -172,6 +183,10 @@ test.describe('Phase 4 portable release workflow', () => {
       });
 
       // --- The human approves in the real proposal drawer; nothing publishes before that. ---
+      // The approval leg is offline too: no non-local request may be attempted while the human
+      // reviews the pending diff and merges it.
+      const approvalBlocked: string[] = [];
+      await blockExternal(page, approvalBlocked);
       await page.goto(`${APP_ORIGIN}/a/${slug}?proposals=1&proposal=${proposalId}`);
       const drawer = page.getByTestId('proposals-drawer');
       await expect(drawer).toBeVisible();
@@ -181,6 +196,7 @@ test.describe('Phase 4 portable release workflow', () => {
       await expect
         .poll(async () => (await artifactView(context.request, APP_ORIGIN, slug)).current_version)
         .toBe(2);
+      expect(approvalBlocked, 'the approval page made no non-local request').toEqual([]);
 
       // --- A fresh third host resumes solely from the handoff resource. ---
       handoffHost = new StdioMcpClient({
@@ -250,6 +266,10 @@ test.describe('Phase 4 portable release workflow', () => {
       expect(archive.source.kind).toBe('bundle');
       expect(archive.source.kind === 'bundle' ? archive.source.files['app.js'] : '').toContain(
         V2_MARKER,
+      );
+      // The archive source references the uploaded asset, so the import must keep it loadable.
+      expect(archive.source.kind === 'bundle' ? archive.source.files['app.js'] : '').toContain(
+        `/api/v1/artifacts/${slug}/assets/${sourceAsset.id}`,
       );
       expect(archive.assets).toHaveLength(1);
       expect(archive.assets[0]?.mime).toBe('image/png');
@@ -329,11 +349,39 @@ test.describe('Phase 4 portable release workflow', () => {
       // --- Offline browser render of the imported source on instance B. ---
       const targetPage = await targetContext.newPage();
       const blocked: string[] = [];
+      const sourceHostRequests: string[] = [];
       await blockExternal(targetPage, blocked);
+      // Instance A's app and render origins are loopback too, so the offline filter alone would
+      // allow them. The imported copy must render with those request targets forbidden.
+      await targetPage.route('**/*', async (route) => {
+        const url = route.request().url();
+        if (url.startsWith(APP_ORIGIN) || url.startsWith(RENDER_ORIGIN)) {
+          sourceHostRequests.push(url);
+          await route.abort();
+          return;
+        }
+        await route.fallback();
+      });
       await targetPage.goto(`${TARGET_ORIGIN}/a/${receipt.slug}`);
       const frame = targetPage.frameLocator('[data-testid="artifact-frame"]');
       await expect(frame.locator('#headline')).toHaveText(V2_MARKER, { timeout: 30_000 });
+      // The image the imported source references is served by the destination's signed render
+      // path and actually decodes in the sandboxed frame.
+      const badge = frame.locator('#badge');
+      await expect(badge).toBeVisible({ timeout: 30_000 });
+      await expect
+        .poll(
+          () => badge.evaluate((image: HTMLImageElement) => image.complete && image.naturalWidth > 0),
+          { timeout: 30_000 },
+        )
+        .toBe(true);
+      const badgeSrc = await badge.getAttribute('src');
+      expect(badgeSrc, 'the imported image must resolve to a signed destination URL').toBeTruthy();
+      const badgeUrl = new URL(badgeSrc as string);
+      expect(badgeUrl.port).toBe(new URL(TARGET_ORIGIN).port);
+      expect(badgeUrl.pathname).toMatch(/^\/assets\/[^/]+\/[^/]+$/);
       expect(blocked, 'the imported dashboard rendered without any non-local request').toEqual([]);
+      expect(sourceHostRequests, 'the imported copy never requested instance A').toEqual([]);
 
       // --- Independence: editing the imported copy leaves the original untouched. ---
       const copyEdit = await targetContext.request.patch(

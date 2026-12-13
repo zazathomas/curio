@@ -24,9 +24,11 @@ trap 'exit 143' TERM
 port=$(docker port "$container" 5432/tcp)
 for ((i=0; i<60; i++)); do
   if docker exec "$container" pg_isready -q -h 127.0.0.1 -U curio -d curio_e2e; then
-    # E2E_DATABASE_URL is the only Postgres switch e2e/server.ts reads; everything else is
-    # cleared so a developer's configured database can never be migrated or written.
+    # E2E_DATABASE_URL is the only Postgres switch e2e/server.ts reads, and it requires the
+    # explicit disposable-run marker below. Everything else is cleared so a developer's
+    # configured database can never be migrated or written.
     env -u DATABASE_URL -u DATABASE_MIGRATE_URL -u TEST_DATABASE_URL -u SQLITE_PATH \
+      E2E_DISPOSABLE_POSTGRES=1 \
       E2E_DATABASE_URL="postgresql://curio:${password}@127.0.0.1:${port##*:}/curio_e2e" \
       PG_POOL_MAX=5 \
       pnpm exec playwright test "$@"
