@@ -10,6 +10,8 @@
  *   npx -y curio-mcp list [--scope mine|shared|public|session|folder] [--query q] [--json]
  *   npx -y curio-mcp get <slug> [--version N] [--out file] [--json]
  *   npx -y curio-mcp share <slug> --email <addr> [--role viewer|contributor|editor] [--json]
+ *   npx -y curio-mcp export <slug> --out <file> [--history] [--comments] [--json]
+ *   npx -y curio-mcp import <file> [--json]
  *   npx -y curio-mcp doctor [--url <url>] [--json]
  *   npx -y curio-mcp logout
  */
@@ -17,6 +19,7 @@
 import { runProxy } from './proxy.js';
 import { CliAuthError, loginDevice, loginPkce } from './oauth-client.js';
 import { runGet, runList, runShare } from './commands.js';
+import { runExport, runImport } from './portable.js';
 import { clearCredentials, normalizeServerUrl, readCredentials } from './credentials.js';
 import { authorizedFetch, createTokenProvider, type TokenProvider } from './agent/token-provider.js';
 import { runDoctor } from './doctor.js';
@@ -32,6 +35,8 @@ Usage:
   curio-mcp list [--scope mine|shared|public|session|folder] [--query <text>] [--type <mime>] [--json]
   curio-mcp get <slug> [--version N] [--out <file>] [--json]
   curio-mcp share <slug> --email <addr> [--role viewer|contributor|editor] [--json]
+  curio-mcp export <slug> --out <file> [--history] [--comments] [--json]
+  curio-mcp import <file> [--json]
   curio-mcp agent init|add|remove|list|prune|service|start|doctor [options]
 
 Environment:
@@ -58,6 +63,9 @@ const VALUE_FLAGS = new Set([
   'role',
 ]);
 
+// Flags that never take a value, so `curio export --history <slug>` cannot consume the slug.
+const BOOLEAN_FLAGS = new Set(['json', 'history', 'comments', 'device']);
+
 function parseArgs(argv: string[]): ParsedArgs {
   const flags = new Map<string, string | boolean>();
   const positionals: string[] = [];
@@ -74,7 +82,7 @@ function parseArgs(argv: string[]): ParsedArgs {
     }
     const name = argument.slice(2);
     const next = argv[index + 1];
-    if (next !== undefined && (VALUE_FLAGS.has(name) || !next.startsWith('--'))) {
+    if (next !== undefined && !BOOLEAN_FLAGS.has(name) && (VALUE_FLAGS.has(name) || !next.startsWith('--'))) {
       flags.set(name, next);
       index += 1;
     } else {
@@ -188,6 +196,29 @@ async function runCommand(argv: string[]): Promise<number> {
           json: args.flags.get('json') === true,
         }),
       );
+      return 0;
+    }
+    case 'export': {
+      const slug = args.positionals[0];
+      if (!slug) {
+        throw new CliAuthError('Usage: curio export <slug> --out <file> [--history] [--comments] [--json]');
+      }
+      const out = stringFlag(args, 'out');
+      if (!out) throw new CliAuthError('Pass --out <file> to choose where the portable archive is written.');
+      process.stdout.write(
+        await runExport(slug, {
+          out,
+          history: args.flags.get('history') === true,
+          comments: args.flags.get('comments') === true,
+          json: args.flags.get('json') === true,
+        }),
+      );
+      return 0;
+    }
+    case 'import': {
+      const file = args.positionals[0];
+      if (!file) throw new CliAuthError('Usage: curio import <file> [--json]');
+      process.stdout.write(await runImport(file, { json: args.flags.get('json') === true }));
       return 0;
     }
     case 'agent':
