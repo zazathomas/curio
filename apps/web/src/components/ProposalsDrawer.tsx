@@ -22,6 +22,7 @@ import { ReviewItemHandoff } from './ReviewItemHandoff';
 import { SlideProposalDiff } from './SlideProposalDiff';
 import { SLIDES_MIME } from '../lib/slideComparison';
 import { readProposalComparison, type ProposalComparison } from '../lib/proposalComparison';
+import './review-share.css';
 
 /**
  * Proposals review drawer (M24).
@@ -302,15 +303,26 @@ export function ProposalsDrawer({
       <Dialog.Portal>
         <Dialog.Overlay className="curio-overlay-in fixed inset-0 z-40 bg-black/40" />
         <Dialog.Content
-          className="curio-drawer-in-right safe-top safe-bottom curio-overlay-shadow fixed inset-y-0 right-0 z-50 flex w-[min(46rem,96vw)] flex-col border-l border-[var(--color-line-strong)] bg-[var(--color-surface)] focus:outline-none"
+          className="curio-drawer-in-right safe-top safe-bottom curio-overlay-shadow rs-drawer fixed inset-y-0 right-0 z-50 focus:outline-none"
           aria-describedby={undefined}
           data-testid="proposals-drawer"
         >
-          <Dialog.Title className="border-b border-[var(--color-line)] px-4 py-3 font-mono text-sm text-[var(--color-ink)]">
-            Edit proposals
-          </Dialog.Title>
-          <div className="flex flex-wrap items-center gap-2 border-b border-[var(--color-line)] px-4 py-2 text-xs">
-            <fieldset className="flex gap-1 border-0 p-0">
+          <header className="rs-drawer-head">
+            <div className="rs-drawer-head-text">
+              <p className="rs-eyebrow">Review</p>
+              <Dialog.Title className="rs-drawer-title">Edit proposals</Dialog.Title>
+              <p className="rs-drawer-sub" data-testid="proposals-count">
+                {status === 'all' ? 'All proposals' : `${status.charAt(0).toUpperCase()}${status.slice(1)} proposals`}
+                {' · '}
+                {proposals.length}
+              </p>
+            </div>
+            <Dialog.Close className="rs-close" aria-label="Close proposals drawer" data-touch-target>
+              <span aria-hidden="true">✕</span>
+            </Dialog.Close>
+          </header>
+          <div className="rs-toolbar">
+            <fieldset className="rs-tabs border-0 p-0">
               <legend className="sr-only">Proposal status</legend>
               {PROPOSAL_TABS.map((option) => (
                 <button
@@ -319,11 +331,7 @@ export function ProposalsDrawer({
                   onClick={() => setStatus(option)}
                   aria-pressed={status === option}
                   data-touch-target
-                  className={`px-2 py-1 font-mono text-[11px] uppercase tracking-[0.08em] ${
-                    status === option
-                      ? 'border border-[var(--color-ink)] bg-[var(--color-ink)] text-[var(--color-ink-inverted)]'
-                      : 'border border-[var(--color-line)] hover:bg-[var(--color-surface-hover)]'
-                  }`}
+                  className="rs-tab"
                 >
                   {option}
                 </button>
@@ -334,7 +342,7 @@ export function ProposalsDrawer({
                 type="button"
                 onClick={() => setComposerOpen((current) => !current)}
                 aria-expanded={composerOpen}
-                className="ml-auto border border-[var(--color-line)] px-2 py-1 font-mono text-[11px] uppercase tracking-[0.08em] hover:bg-[var(--color-surface-hover)]"
+                className="rs-secondary ml-auto text-xs"
                 data-testid="propose-toggle"
                 data-touch-target
               >
@@ -343,15 +351,15 @@ export function ProposalsDrawer({
             ) : null}
           </div>
 
-          <div className="min-h-0 flex-1 space-y-3 overflow-y-auto p-4">
+          <div className="rs-body curio-scrollbar">
             {error ? (
-              <p className="border border-[var(--color-danger)] bg-[var(--color-danger-soft)] px-3 py-2 text-sm text-[var(--color-danger)]" role="alert">
+              <p className="rs-panel rs-panel-error text-sm" role="alert">
                 {error}
               </p>
             ) : null}
 
             {composerOpen ? (
-              <section className="space-y-2 border border-[var(--color-line)] p-3" aria-labelledby="propose-heading">
+              <section className="rs-panel space-y-2" aria-labelledby="propose-heading">
                 <h3 id="propose-heading" className="font-mono text-[11px] uppercase tracking-[0.12em] text-[var(--color-muted)]">
                   Stage a proposal
                 </h3>
@@ -416,7 +424,7 @@ export function ProposalsDrawer({
                   type="button"
                   onClick={() => void stage()}
                   disabled={busy}
-                  className="border border-[var(--color-ink)] bg-[var(--color-ink)] px-3 py-1.5 text-sm font-medium text-[var(--color-ink-inverted)] hover:bg-[var(--color-ink-soft)] disabled:opacity-60"
+                  className="rs-primary"
                 >
                   Stage proposal
                 </button>
@@ -428,21 +436,17 @@ export function ProposalsDrawer({
                 No {status === 'all' ? '' : status} proposals for this artifact.
               </p>
             ) : (
-              <ul className="divide-y divide-[var(--color-line)] border border-[var(--color-line)]">
+              <ul className="rs-list">
                 {proposals.map((proposal) => (
                   <li key={proposal.id}>
                     <button
                       type="button"
                       onClick={() => selectProposal(proposal.id)}
                       aria-current={proposal.id === selected}
-                      className={`flex w-full flex-wrap items-center gap-2 px-3 py-2 text-left text-sm ${
-                        proposal.id === selected ? 'bg-[var(--color-surface-hover)]' : ''
-                      }`}
+                      className="rs-row"
                     >
-                      <span className="min-w-0 flex-1 truncate">{proposal.title}</span>
-                      <span className="border border-[var(--color-line)] px-2 py-0.5 font-mono text-[11px] text-[var(--color-ink-soft)]">
-                        v{proposal.base_version}
-                      </span>
+                      <span className="rs-row-title">{proposal.title}</span>
+                      <span className="rs-chip">v{proposal.base_version}</span>
                       <span
                         className={`border px-2 py-0.5 font-mono text-[11px] ${
                           proposal.status === 'merged'
@@ -479,21 +483,38 @@ export function ProposalsDrawer({
             ) : null}
 
             {active ? (
-              <section className="space-y-2" aria-labelledby="proposal-detail">
-                <div className="flex flex-wrap items-center gap-2">
-                  <h3 id="proposal-detail" className="font-mono text-sm text-[var(--color-ink)]">
-                    {active.title}
-                  </h3>
-                  <span className="text-xs text-[var(--color-muted)]">
-                    {active.author_email ?? active.author_via} · base v{active.base_version}
-                    {active.merged_version ? ` → merged v${active.merged_version}` : active.status === 'superseded' ? ' → superseded' : ''}
-                    {active.revises_proposal_id
-                      ? ` · ${active.link_kind === 'reapply' ? 'reapplies' : 'revises'} ${proposals.find((proposal) => proposal.id === active.revises_proposal_id)?.title ?? 'an earlier proposal'}`
-                      : ''}
-                  </span>
-                </div>
+              <section className="space-y-3" aria-labelledby="proposal-detail">
+                <div className="rs-summary" data-testid="proposal-summary">
+                  <div className="rs-summary-top">
+                    <div className="min-w-0 flex-1">
+                      <h3 id="proposal-detail" className="rs-summary-title">
+                        {active.title}
+                      </h3>
+                      <p className="rs-meta">
+                        {active.author_email ?? active.author_via} · base v{active.base_version}
+                        {active.merged_version ? ` → merged v${active.merged_version}` : active.status === 'superseded' ? ' → superseded' : ''}
+                        {active.revises_proposal_id
+                          ? ` · ${active.link_kind === 'reapply' ? 'reapplies' : 'revises'} ${proposals.find((proposal) => proposal.id === active.revises_proposal_id)?.title ?? 'an earlier proposal'}`
+                          : ''}
+                      </p>
+                    </div>
+                    <span
+                      className={`border px-2 py-0.5 font-mono text-[11px] ${
+                        active.status === 'merged'
+                          ? 'border-[var(--color-success)] bg-[var(--color-success-soft)] text-[var(--color-success)]'
+                          : active.status === 'rejected'
+                            ? 'border-[var(--color-danger)] bg-[var(--color-danger-soft)] text-[var(--color-danger)]'
+                            : active.status === 'superseded'
+                              ? 'border-[var(--color-line-strong)] bg-[var(--color-surface-weak)] text-[var(--color-ink-soft)]'
+                              : 'border-[var(--color-warning)] bg-[var(--color-warning-soft)] text-[var(--color-warning)]'
+                      }`}
+                      data-status={active.status}
+                    >
+                      {active.status}
+                    </span>
+                  </div>
                 {successorLinks && successorLinks.length > 0 ? (
-                  <p className="text-xs text-[var(--color-muted)]" data-testid="proposal-successors">
+                  <p className="rs-section-note" data-testid="proposal-successors">
                     Followed by{' '}
                     {successorLinks.map((successor, index) => (
                       <span key={successor.id}>
@@ -511,68 +532,18 @@ export function ProposalsDrawer({
                     ))}
                   </p>
                 ) : null}
-                {active.summary ? <p className="text-sm text-[var(--color-ink-soft)]">{active.summary}</p> : null}
+                {active.summary ? <p className="rs-summary-text">{active.summary}</p> : null}
                 {active.rejection_reason ? (
-                  <p className="border border-[var(--color-line)] bg-[var(--color-surface-weak)] px-2 py-1 text-xs text-[var(--color-muted)]">
+                  <p className="rs-section-note" data-testid="proposal-rejection-reason">
                     Rejected: {active.rejection_reason}
                   </p>
                 ) : null}
-
-                {conflict ? (
-                  <div className="border border-[var(--color-warning)] bg-[var(--color-warning-soft)] p-2 text-xs text-[var(--color-warning)]" role="alert">
-                    <p>{conflict.message}</p>
-                    <button
-                      type="button"
-                      onClick={() => void merge(active.id, true)}
-                      className="mt-2 border border-[var(--color-warning)] px-2 py-1 font-mono text-[11px] uppercase tracking-[0.08em]"
-                      data-testid="proposal-force-merge"
-                      data-touch-target
-                    >
-                      Merge anyway
-                    </button>
-                  </div>
-                ) : null}
-
-                <div className="flex flex-wrap items-center gap-2">
-                  {active.status === 'open' && canReview ? (
-                    <>
-                      <button
-                        type="button"
-                        onClick={() => void merge(active.id)}
-                        disabled={busy}
-                        className="border border-[var(--color-ink)] bg-[var(--color-ink)] px-3 py-1.5 text-sm font-medium text-[var(--color-ink-inverted)] hover:bg-[var(--color-ink-soft)] disabled:opacity-60"
-                        data-testid="proposal-accept"
-                        data-touch-target
-                      >
-                        Accept &amp; merge
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => void reject(active.id)}
-                        disabled={busy}
-                        className="border border-[var(--color-danger)] px-3 py-1.5 text-sm text-[var(--color-danger)] hover:bg-[var(--color-danger-soft)] disabled:opacity-60"
-                        data-testid="proposal-reject"
-                        data-touch-target
-                      >
-                        Reject
-                      </button>
-                    </>
-                  ) : null}
-                  {/* Keyed per proposal so an in-flight copy for a row the reviewer left never
-                      lands on the next one's button or clipboard. */}
-                  <ReviewItemHandoff
-                    key={active.id}
-                    slug={slug}
-                    target={{ kind: 'proposal', id: active.id }}
-                    url={reviewItemPath(slug, { kind: 'proposal', id: active.id })}
-                    label={active.title}
-                  />
                 </div>
 
                 {/* Reapplication: an eligible stale or superseded patch proposal, with the live version the reviewer saw. */}
                 {reapplyVersion !== null && active ? (
                   <div
-                    className="flex flex-wrap items-center gap-2 border border-[var(--color-line)] bg-[var(--color-surface-weak)] p-2 text-xs"
+                    className="rs-panel rs-panel-weak flex flex-wrap items-center gap-2 text-xs"
                     data-testid="proposal-reapply-offer"
                   >
                     <span className="min-w-0 flex-1 text-[var(--color-ink-soft)]">
@@ -584,7 +555,7 @@ export function ProposalsDrawer({
                       type="button"
                       onClick={() => void reapply(viewed ?? active, reapplyVersion)}
                       disabled={reapplyBusy}
-                      className="border border-[var(--color-ink)] px-2 py-1 font-mono text-[11px] uppercase tracking-[0.08em] hover:bg-[var(--color-surface-hover)] disabled:opacity-60"
+                      className="rs-secondary text-xs"
                       data-testid="proposal-reapply"
                       data-touch-target
                     >
@@ -662,7 +633,7 @@ export function ProposalsDrawer({
                     type="button"
                     onClick={() => setPreviewOpen((current) => !current)}
                     aria-expanded={previewOpen}
-                    className="border border-[var(--color-line)] px-2 py-1 font-mono text-[11px] uppercase tracking-[0.08em] hover:bg-[var(--color-surface-hover)]"
+                    className="rs-secondary text-xs"
                     data-testid="proposal-preview-toggle"
                     data-touch-target
                   >
@@ -682,6 +653,11 @@ export function ProposalsDrawer({
                 ) : null}
 
                 {/* A stale link is already explained above; its 404 text would only repeat it. */}
+                <div className="rs-section" data-testid="proposal-context">
+                  <div className="rs-section-head">
+                    <h4 className="rs-section-title">Supporting changes</h4>
+                    <span className="rs-section-note">Exact staged diff, separate from the decision below.</span>
+                  </div>
                 {diffError && !targetUnavailable ? (
                   <p className="text-sm text-[var(--color-danger)]">{diffError}</p>
                 ) : diff ? (
@@ -714,16 +690,72 @@ export function ProposalsDrawer({
                 ) : (
                   <p className="text-sm text-[var(--color-muted)]">Loading diff…</p>
                 )}
+                </div>
               </section>
             ) : null}
           </div>
 
-          <Dialog.Close
-            className="absolute right-3 top-2.5 grid h-9 w-9 place-items-center text-[var(--color-muted)] hover:bg-[var(--color-surface-hover)]"
-            aria-label="Close proposals drawer"
-          >
-            <span aria-hidden="true">✕</span>
-          </Dialog.Close>
+          {active ? (
+            <footer className="rs-decisions" data-testid="proposal-decisions">
+              {conflict ? (
+                <div className="rs-panel rs-panel-weak border-[var(--color-warning)] bg-[var(--color-warning-soft)] text-xs text-[var(--color-warning)]" role="alert">
+                  <p>{conflict.message}</p>
+                  <button
+                    type="button"
+                    onClick={() => void merge(active.id, true)}
+                    className="rs-secondary mt-2 text-xs"
+                    data-testid="proposal-force-merge"
+                    data-touch-target
+                  >
+                    Merge anyway
+                  </button>
+                </div>
+              ) : null}
+              <div className="rs-decision-row">
+                {active.status === 'open' && canReview ? (
+                  <>
+                    <button
+                      type="button"
+                      onClick={() => void merge(active.id)}
+                      disabled={busy}
+                      className="rs-primary"
+                      data-testid="proposal-accept"
+                      data-touch-target
+                    >
+                      Accept &amp; merge
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => void reject(active.id)}
+                      disabled={busy}
+                      className="rs-danger"
+                      data-testid="proposal-reject"
+                      data-touch-target
+                    >
+                      Reject
+                    </button>
+                  </>
+                ) : (
+                  <p className="rs-decision-note" data-testid="proposal-decision-note">
+                    {active.status === 'open'
+                      ? 'You need review rights (editor or above) to accept or reject this proposal.'
+                      : `This proposal is ${active.status}; review decisions are closed.`}
+                  </p>
+                )}
+                {/* Keyed per proposal so an in-flight copy for a row the reviewer left never
+                    lands on the next one's button or clipboard. */}
+                <div className="ml-auto">
+                  <ReviewItemHandoff
+                    key={active.id}
+                    slug={slug}
+                    target={{ kind: 'proposal', id: active.id }}
+                    url={reviewItemPath(slug, { kind: 'proposal', id: active.id })}
+                    label={active.title}
+                  />
+                </div>
+              </div>
+            </footer>
+          ) : null}
         </Dialog.Content>
       </Dialog.Portal>
     </Dialog.Root>

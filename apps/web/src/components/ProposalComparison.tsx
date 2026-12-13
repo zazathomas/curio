@@ -351,6 +351,24 @@ export function ProposalComparison({
         </p>
       </div>
 
+      <div className="rs-compare-summary" data-testid="proposal-comparison-summary">
+        {comparison ? (
+          <>
+            <span className="rs-compare-counts">
+              +{comparison.source.additions} −{comparison.source.deletions}
+            </span>
+            <span>
+              {comparison.source.changed
+                ? `${comparison.source.files.length} changed file${comparison.source.files.length === 1 ? '' : 's'}`
+                : 'No textual change between these exact snapshots'}
+            </span>
+            <span>· base v{comparison.source.base.version} → proposed</span>
+          </>
+        ) : (
+          <span>Read the exact snapshots below; comparison details are unavailable on this server.</span>
+        )}
+      </div>
+
       <div className="grid gap-4 lg:grid-cols-2" data-testid="proposal-comparison-sides">
         <ComparisonFrame
           side="base"
@@ -374,7 +392,7 @@ export function ProposalComparison({
 
       <div className="grid gap-3 lg:grid-cols-2" data-testid="proposal-comparison-metadata">
         <section
-          className="min-w-0 border border-[var(--color-line)] p-2"
+          className="rs-panel min-w-0"
           aria-labelledby="proposal-comparison-inferred-heading"
           data-testid="proposal-comparison-inferred"
         >
@@ -455,7 +473,7 @@ export function ProposalComparison({
 
         <div className="min-w-0 space-y-3">
           <section
-            className="border border-[var(--color-line)] p-2"
+            className="rs-panel"
             aria-labelledby="proposal-comparison-inherited-heading"
             data-testid="proposal-comparison-inherited"
           >
@@ -496,7 +514,7 @@ export function ProposalComparison({
           </section>
 
           <section
-            className="border border-[var(--color-line)] p-2"
+            className="rs-panel"
             aria-labelledby="proposal-comparison-live-heading"
             data-testid="proposal-comparison-live"
           >
@@ -534,7 +552,7 @@ export function ProposalComparison({
 
       {comparison ? (
         <section
-          className="border border-[var(--color-line)] p-2 text-xs"
+          className="rs-panel text-xs"
           aria-labelledby="proposal-comparison-source-heading"
           data-testid="proposal-comparison-source"
         >

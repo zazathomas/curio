@@ -201,7 +201,7 @@ export function ProposalPreview({
 
   return (
     <section
-      className="space-y-3 border border-[var(--color-line)] p-3 text-sm text-[var(--color-ink)]"
+      className="rs-preview space-y-3 text-sm text-[var(--color-ink)]"
       aria-labelledby="proposal-preview-heading"
       data-testid="proposal-preview"
     >
