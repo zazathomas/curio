@@ -70,6 +70,8 @@ const bool = (v: unknown): boolean => v === true || v === 1 || v === '1' || v ==
 const num = (v: unknown): number => (typeof v === 'number' ? v : Number(v));
 const numOrNull = (v: unknown): number | null => (v === null || v === undefined ? null : num(v));
 const strOrNull = (v: unknown): string | null => (v === null || v === undefined ? null : String(v));
+/** Stable identity of one exact `(artifact, version)` pair (artifact ids are UUIDs). */
+const versionRefKey = (ref: { artifactId: string; version: number }): string => `${ref.artifactId}:${ref.version}`;
 
 function parseJson<T>(value: unknown, fallback: T): T {
   if (typeof value !== 'string' || value.length === 0) return fallback;
@@ -222,6 +224,33 @@ export interface ArtifactSummaryRow extends Artifact {
   tags?: string[];
   starred?: boolean;
 }
+
+/** One exact `(artifact, version)` pair a bulk read resolves. */
+export interface VersionRef {
+  artifactId: string;
+  version: number;
+}
+
+/**
+ * The narrow projection a bulk export needs from each pinned version: source content and
+ * bundle files, never `compiled_js`, hashes or audit columns. Mirrors the payload the export
+ * worker is given, so a batch read cannot widen what an export holds.
+ */
+export interface ExportVersionRow {
+  artifactId: string;
+  version: number;
+  title: string;
+  type: string;
+  language: string | null;
+  content: string | null;
+  files: Record<string, string> | null;
+}
+
+/**
+ * Maximum exact `(artifact, version)` pairs one lookup statement resolves. Callers chunk
+ * larger sets so a single statement never grows with the size of a library.
+ */
+export const MAX_VERSION_REF_LOOKUP = 50;
 
 export interface AuditFilter {
   artifactId?: string | undefined;
@@ -499,6 +528,13 @@ function mapFolderGrant(row: Record<string, unknown>): FolderGrant {
 const VERSION_METADATA_COLUMNS = sql`id, artifact_id, version, title, type, language, content_sha256, byte_size, capabilities_json, change_note, created_by, created_via, session_id, created_at`;
 
 /**
+ * The bulk-export projection: only the columns an exported payload carries. `compiled_js`,
+ * `content_sha256` and the retention/audit columns are deliberately absent, so a library of
+ * large React bundles never pulls compiled JavaScript out of the database to export source.
+ */
+const EXPORT_VERSION_COLUMNS = sql`artifact_id, version, title, type, language, content, files_json`;
+
+/**
  * Version metadata without its payloads: `content`, `files` and `compiledJs` are null
  * because the row was projected without `content`, `files_json` and `compiled_js`.
  */
@@ -521,6 +557,21 @@ function mapVersionMetadata(row: Record<string, unknown>): ArtifactVersion {
     createdVia: String(row.created_via),
     sessionId: strOrNull(row.session_id),
     createdAt: num(row.created_at),
+  };
+}
+
+function mapExportVersion(row: Record<string, unknown>): ExportVersionRow {
+  return {
+    artifactId: String(row.artifact_id),
+    version: num(row.version),
+    title: String(row.title),
+    type: String(row.type),
+    language: strOrNull(row.language),
+    content: strOrNull(row.content),
+    files:
+      row.files_json === null || row.files_json === undefined
+        ? null
+        : parseJson<Record<string, string>>(row.files_json, {}),
   };
 }
 
@@ -2110,6 +2161,44 @@ export class Repo {
       sql`SELECT * FROM artifact_versions WHERE artifact_id = ${artifactId} AND version = ${version}`,
     );
     return row ? mapVersion(row) : undefined;
+  }
+
+  /**
+   * Resolve exact `(artifact, version)` pairs in one statement instead of one round trip per
+   * pair. Each pair is an ANDed predicate and the pairs are ORed together, so the query is
+   * never a cross product of the artifact list and the version table; `MAX_VERSION_REF_LOOKUP`
+   * bounds the parameter count and callers chunk larger sets. Rows come back in request order
+   * (duplicates collapsed), and a pair with no row is simply absent.
+   */
+  async findVersionsByRefs(refs: readonly VersionRef[]): Promise<ExportVersionRow[]> {
+    const unique: VersionRef[] = [];
+    const seen = new Set<string>();
+    for (const ref of refs) {
+      const key = versionRefKey(ref);
+      if (seen.has(key)) continue;
+      seen.add(key);
+      unique.push(ref);
+    }
+    if (unique.length === 0) return [];
+    if (unique.length > MAX_VERSION_REF_LOOKUP) {
+      throw new RangeError(
+        `Exact version lookup accepts at most ${MAX_VERSION_REF_LOOKUP} pairs per call, received ${unique.length}.`,
+      );
+    }
+    const rows = await this.query.all<Record<string, unknown>>(
+      sql`SELECT ${EXPORT_VERSION_COLUMNS} FROM artifact_versions
+        WHERE ${sql.join(
+          unique.map((ref) => sql`(artifact_id = ${ref.artifactId} AND version = ${ref.version})`),
+          sql` OR `,
+        )}`,
+    );
+    const order = new Map(unique.map((ref, index) => [versionRefKey(ref), index]));
+    return rows
+      .map(mapExportVersion)
+      .sort(
+        (left, right) =>
+          (order.get(versionRefKey(left)) ?? 0) - (order.get(versionRefKey(right)) ?? 0),
+      );
   }
 
   async findVersionById(id: string): Promise<ArtifactVersion | undefined> {

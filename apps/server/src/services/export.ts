@@ -26,7 +26,13 @@ import {
 import type { AppConfig } from '../config.js';
 import type { Actor } from '../context.js';
 import type { ArtifactVersion, AuditInput } from '../db/types.js';
-import type { ArtifactSummaryRow, Repo } from '../db/repo.js';
+import {
+  MAX_VERSION_REF_LOOKUP,
+  type ArtifactSummaryRow,
+  type ExportVersionRow,
+  type Repo,
+  type VersionRef,
+} from '../db/repo.js';
 import type { Logger } from '../logger.js';
 import type { AssetStore } from './assetStore.js';
 import { ServiceError, accessDenied, invalidRequest, payloadTooLarge } from './errors.js';
@@ -47,6 +53,12 @@ export const MAX_BULK_ARTIFACTS = 200;
 export const MAX_BULK_RAW_BYTES = 64 * 1024 * 1024;
 /** Listing page size for bulk exports; the repository never returns more than 100 rows per page. */
 const BULK_EXPORT_PAGE_SIZE = 100;
+/**
+ * Exact version pairs resolved per statement. A bulk export reads its pinned versions in
+ * bounded chunks in candidate order, so SQL work grows by chunk rather than by the size of
+ * the library, and no statement exceeds the repository's parameter cap.
+ */
+export const BULK_VERSION_CHUNK = MAX_VERSION_REF_LOOKUP;
 /** Total bytes of clean uploaded assets inlined into one export; larger blobs are skipped, never fatal. */
 export const MAX_EXPORT_ASSET_BYTES = 16 * 1024 * 1024;
 const MAX_STDIO_BYTES = 512 * 1024 * 1024;
@@ -225,7 +237,7 @@ interface PreparedBulkExport {
   includedIds: Set<string>;
 }
 
-function payloadFor(version: ArtifactVersion, slug: string): ExportArtifactPayload {
+function payloadFor(version: Pick<ArtifactVersion, 'title' | 'type' | 'version' | 'language' | 'content' | 'files'>, slug: string): ExportArtifactPayload {
   return {
     slug,
     title: version.title,
@@ -235,6 +247,11 @@ function payloadFor(version: ArtifactVersion, slug: string): ExportArtifactPaylo
     content: version.content,
     files: version.files,
   };
+}
+
+/** Identity of one exact `(artifact, version)` pair; artifact ids are UUIDs, so `:` is unambiguous. */
+function versionRefKey(artifactId: string, version: number): string {
+  return `${artifactId}:${version}`;
 }
 
 /** Whether the caller may download a shared artifact under `role`; a refusal is a silent skip, never an error. */
@@ -913,38 +930,54 @@ export class ExportService {
     );
   }
 
+  /**
+   * Load one bounded chunk of pinned versions as a lookup keyed by `(artifact, version)`.
+   * Missing pairs are simply absent; the chunk still selects the narrow export projection.
+   */
+  private async loadExportVersions(items: ArtifactSummaryRow[]): Promise<Map<string, ExportVersionRow>> {
+    const refs: VersionRef[] = items.map((item) => ({ artifactId: item.id, version: item.currentVersion }));
+    const rows = await this.deps.repo.findVersionsByRefs(refs);
+    return new Map(rows.map((row) => [versionRefKey(row.artifactId, row.version), row]));
+  }
+
   /** List and pin the exact artifacts and versions a bulk export will contain. */
   private async prepareBulkExport(actor: Actor, scope: 'mine' | 'shared'): Promise<PreparedBulkExport> {
     const downloadable = await this.bulkCandidates(actor, scope);
     const includedIds = new Set<string>();
     const artifacts: ExportArtifactPayload[] = [];
     let totalRawBytes = 0;
-    for (const item of downloadable) {
-      // The current version can be pruned or deleted between listing and loading; skip it quietly.
-      const version = await this.deps.repo.findVersion(item.id, item.currentVersion);
-      if (!version) continue;
-      if (artifacts.length >= MAX_BULK_ARTIFACTS) {
-        // Never a truncated archive: refuse before any worker job is built.
-        throw payloadTooLarge(
-          `Bulk export found ${downloadable.length} downloadable artifacts in this scope, exceeding the limit of ${MAX_BULK_ARTIFACTS} artifacts per export. Remove artifacts you no longer need from this scope, then try again.`,
-          { limit: MAX_BULK_ARTIFACTS, observed: downloadable.length },
-        );
-      }
-      let itemBytes = version.content ? Buffer.byteLength(version.content, 'utf8') : 0;
-      if (version.files) {
-        for (const content of Object.values(version.files)) {
-          itemBytes += Buffer.byteLength(content, 'utf8');
+    // Resolve candidates in bounded chunks and keep only that chunk's payloads live, in the
+    // same authorized order the listing produced, so limits trip on the same item as before.
+    for (let offset = 0; offset < downloadable.length; offset += BULK_VERSION_CHUNK) {
+      const chunk = downloadable.slice(offset, offset + BULK_VERSION_CHUNK);
+      const versions = await this.loadExportVersions(chunk);
+      for (const item of chunk) {
+        // The current version can be pruned or deleted between listing and loading; skip it quietly.
+        const version = versions.get(versionRefKey(item.id, item.currentVersion));
+        if (!version) continue;
+        if (artifacts.length >= MAX_BULK_ARTIFACTS) {
+          // Never a truncated archive: refuse before any worker job is built.
+          throw payloadTooLarge(
+            `Bulk export found ${downloadable.length} downloadable artifacts in this scope, exceeding the limit of ${MAX_BULK_ARTIFACTS} artifacts per export. Remove artifacts you no longer need from this scope, then try again.`,
+            { limit: MAX_BULK_ARTIFACTS, observed: downloadable.length },
+          );
         }
+        let itemBytes = version.content ? Buffer.byteLength(version.content, 'utf8') : 0;
+        if (version.files) {
+          for (const content of Object.values(version.files)) {
+            itemBytes += Buffer.byteLength(content, 'utf8');
+          }
+        }
+        totalRawBytes += itemBytes;
+        if (totalRawBytes > MAX_BULK_RAW_BYTES) {
+          throw payloadTooLarge(
+            `Bulk export input is ${totalRawBytes} bytes, exceeding the configured limit of ${MAX_BULK_RAW_BYTES} bytes (64 MiB).`,
+            { limit: MAX_BULK_RAW_BYTES, observed: totalRawBytes },
+          );
+        }
+        includedIds.add(item.id);
+        artifacts.push(payloadFor(version, item.slug));
       }
-      totalRawBytes += itemBytes;
-      if (totalRawBytes > MAX_BULK_RAW_BYTES) {
-        throw payloadTooLarge(
-          `Bulk export input is ${totalRawBytes} bytes, exceeding the configured limit of ${MAX_BULK_RAW_BYTES} bytes (64 MiB).`,
-          { limit: MAX_BULK_RAW_BYTES, observed: totalRawBytes },
-        );
-      }
-      includedIds.add(item.id);
-      artifacts.push(payloadFor(version, item.slug));
     }
     if (artifacts.length === 0) throw invalidRequest('There are no artifacts to export in that scope.');
     return { scope, artifacts, includedIds };
