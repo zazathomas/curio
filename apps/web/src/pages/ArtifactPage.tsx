@@ -616,7 +616,11 @@ export function ArtifactPage({ me }: ArtifactPageProps) {
       // metadata's empty body. A failed or mismatched read only closes an untouched pane; a
       // dirty draft keeps its text and current frame until the user resolves the conflict.
       const sourceActive = editingRef.current || rawOpenRef.current;
-      const dirtySource = sourceActive && draftRef.current !== (versionRef.current?.content ?? '');
+      // Judge a failed (or mismatched) source read against the draft as it stands when the reply
+      // lands: the user may have typed while the live GET was still in flight.
+      const hasDirtySource = (): boolean =>
+        (editingRef.current || rawOpenRef.current) &&
+        draftRef.current !== (versionRef.current?.content ?? '');
       if (
         sourceActive &&
         view.version &&
@@ -636,14 +640,14 @@ export function ArtifactPage({ me }: ArtifactPageProps) {
               renderDocMatches(descriptor.render_doc, view.slug, sourceView.version.version)
                 ? descriptor.render_doc
                 : null;
-          } else if (!dirtySource) {
+          } else if (!hasDirtySource()) {
             // A bundle or a mismatched reply cannot seed the raw editor; close only an untouched
             // pane rather than showing an empty source over a different version.
             closeSourceSurface();
           }
         } catch {
           if (!gate.isCurrent(sequence) || activeSlugRef.current !== targetSlug) return;
-          if (!dirtySource) closeSourceSurface();
+          if (!hasDirtySource()) closeSourceSurface();
         }
       }
 

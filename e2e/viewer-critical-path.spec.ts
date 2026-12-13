@@ -235,6 +235,51 @@ test.describe('viewer critical path', () => {
     await expect(page.frameLocator('[data-testid="artifact-frame"]').getByTestId('viewer-marker')).toHaveText('one');
   });
 
+  test('an edit typed while a failed live source rehydration is in flight survives the failure', async ({ page, context }) => {
+    await signIn(context, 'viewer-html-raw-failed-inflight@example.com');
+    const artifact = await createArtifact(context.request, {
+      title: 'HTML raw failed in-flight source',
+      type: 'text/html',
+      content: HTML_ONE,
+    });
+    await page.goto(`/a/${artifact.slug}`);
+    await page.getByTestId('artifact-actions-menu').click();
+    await page.getByRole('menuitem', { name: /Raw source/ }).click();
+    const source = page.getByLabel('Artifact source');
+    await expect(source).toHaveValue(HTML_ONE);
+
+    // Hold the live v2 source read open so the draft can be edited while it is in flight, then
+    // fail it. The pane must stay open on the typed text: dirty state is judged when the reply
+    // lands, not before the await.
+    let release: () => void = () => {};
+    const inFlightGate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    let markStarted: () => void = () => {};
+    const started = new Promise<void>((resolve) => {
+      markStarted = resolve;
+    });
+    await page.route(
+      new RegExp(`/api/v1/artifacts/${artifact.slug}\\?version=2$`),
+      async (route) => {
+        markStarted();
+        await inFlightGate;
+        await route.abort();
+      },
+    );
+    await publish(context.request, artifact.slug, 1, HTML_TWO);
+    await started;
+
+    const typed = HTML_ONE.replace('>one<', '>typed while loading<');
+    await source.fill(typed);
+    release();
+
+    await expect(page.getByTestId('live-badge')).toBeVisible({ timeout: 10_000 });
+    await expect(source).toBeVisible();
+    await expect(source).toHaveValue(typed);
+    await expect(page.getByTestId('version-select-trigger')).toContainText('v1');
+  });
+
   test('an HTML raw save advances the parent version so a second save does not conflict', async ({ page, context }) => {
     await signIn(context, 'viewer-html-raw-save@example.com');
     const artifact = await createArtifact(context.request, {

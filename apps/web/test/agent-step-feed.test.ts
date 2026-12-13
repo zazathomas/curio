@@ -124,13 +124,23 @@ describe('agent step feed (SSE handler)', () => {
     expect(artifactPage).toMatch(/typeof data\.comment_id !== 'string'\) return;\s*void refreshCommentsOnly\(slug\);/);
   });
 
-  it('ignores a comment refresh that an older in-flight response would overwrite', () => {
+  it('invalidates older comment refreshes on a full load and funnels every read through one sequenced refresh', () => {
     expect(artifactPage).toMatch(/const commentsRequestSeqRef = useRef\(0\);/);
+    // The one sequence-checked write: an older in-flight response can never overwrite a newer one.
     expect(artifactPage).toMatch(
       /const seq = \+\+commentsRequestSeqRef\.current;\s*try \{\s*const result = await api\.comments\(targetSlug\);\s*if \(activeSlugRef\.current !== targetSlug \|\| seq !== commentsRequestSeqRef\.current\) return;\s*setComments\(result\.comments\);/,
     );
-    // Full loads take part in the same sequence, so a slow refresh cannot clobber them either.
-    expect(artifactPage.match(/if \(seq === commentsRequestSeqRef\.current\) setComments\(/g)?.length).toBe(2);
+    expect(artifactPage.match(/setComments\(result\.comments\)/g)).toHaveLength(1);
+    // A full load starts a new sequence before it fetches the descriptor, so a refresh already
+    // in flight can never land after it.
+    expect(artifactPage).toMatch(
+      /\/\/ A full load supersedes any comment refresh already in flight\.\s*\+\+commentsRequestSeqRef\.current;/,
+    );
+    // Comment reads never block the descriptor: a non-public load refreshes in the background
+    // and a public artifact clears the rail instead of requesting comments.
+    expect(artifactPage).toMatch(/if \(view\.public\) setComments\(\[\]\);\s*else void refreshCommentsOnly\(targetSlug\);/);
+    expect(artifactPage).toMatch(/if \(!view\.public\) void refreshCommentsOnly\(targetSlug\);/);
+    expect(artifactPage).not.toMatch(/await refreshCommentsOnly\(/);
   });
 
   it('validates the frame shape before using it', () => {

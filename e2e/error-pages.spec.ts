@@ -155,7 +155,7 @@ const WEB_SCENARIOS: readonly WebScenario[] = [
     label: '429 when the artifact fetch is rate limited',
     status: '429',
     open: async (page) => {
-      await page.route(/\/api\/v1\/artifacts\/error-429-layout-check(?:\?|$)/, (route) =>
+      await page.route(/\/api\/v1\/artifacts\/error-429-layout-check\/viewer-descriptor(?:\?|$)/, (route) =>
         route.fulfill({
           status: 429,
           contentType: 'application/json',
@@ -172,8 +172,8 @@ const WEB_SCENARIOS: readonly WebScenario[] = [
     label: '500 when the artifact fetch fails',
     status: '500',
     open: async (page) => {
-      // The artifact page fetches `?include_comments=true`, so match the query string too.
-      await page.route(/\/api\/v1\/artifacts\/error-500-layout-check(?:\?|$)/, (route) =>
+      // The artifact page paints from its viewer descriptor, so fail that exact-version read.
+      await page.route(/\/api\/v1\/artifacts\/error-500-layout-check\/viewer-descriptor(?:\?|$)/, (route) =>
         route.fulfill({
           status: 500,
           contentType: 'application/json',
@@ -281,8 +281,14 @@ test.describe('full-width error pages', () => {
         contentType: 'application/json',
         body: JSON.stringify({ error, message }),
       });
-    await page.route(/\/api\/v1\/artifacts\/error-500-layout-check(?:\?|$)/, serviceError(500, 'internal_error', 'Layout check failure.'));
-    await page.route(/\/api\/v1\/artifacts\/error-429-label-check(?:\?|$)/, serviceError(429, 'rate_limited', 'Layout check rate limit.'));
+    await page.route(
+      /\/api\/v1\/artifacts\/error-500-layout-check\/viewer-descriptor(?:\?|$)/,
+      serviceError(500, 'internal_error', 'Layout check failure.'),
+    );
+    await page.route(
+      /\/api\/v1\/artifacts\/error-429-label-check\/viewer-descriptor(?:\?|$)/,
+      serviceError(429, 'rate_limited', 'Layout check rate limit.'),
+    );
     for (const [status, path, variants] of matrix) {
       for (let index = 0; index < variants; index += 1) {
         await page.addInitScript(([key, value]) => localStorage.setItem(key, String(value)), [`curio:error-variant:${status}`, index]);
