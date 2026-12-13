@@ -1,0 +1,349 @@
+/**
+ * Read paths and view construction.
+ *
+ * `ArtifactReads` authorizes once through the shared `resolveAccess`/`assertCan` predicates and
+ * then projects rows into the view shapes REST and MCP both return. Anonymous public-link
+ * readers are clamped to the current version here, before any content is loaded.
+ */
+
+import {
+  diffTargets,
+  extensionForMime,
+  hasRole,
+  maxRole,
+  type ListQuery,
+  type Role,
+} from '@curio/shared';
+import type { Actor } from '../../context.js';
+import { decodeCursor, type ArtifactSummaryRow } from '../../db/repo.js';
+import type { Artifact, ArtifactVersion } from '../../db/types.js';
+import { toAgentRunView } from '../comments.js';
+import { accessDenied, invalidRequest, notFound } from '../errors.js';
+import { aggregateReactions } from '../reactions.js';
+import {
+  assertCan,
+  folderRoleMap,
+  groupIdsForActor,
+  loadVersion,
+  loadVersionMetadata,
+  resolveAccess,
+  type Access,
+} from '../sharing.js';
+import type { ArtifactContext } from './context.js';
+import { resourceUri, versionView, type ArtifactView, type CommentView, type VersionView } from './types.js';
+import { effectiveVersionLimit } from './versions.js';
+
+export interface DiffResult {
+  from: VersionView;
+  to: VersionView;
+  unified: string;
+  files: { file: string; status: string; patch: string }[];
+  additions: number;
+  deletions: number;
+}
+
+/** Unified diff between two stored versions; shared by reads and the stale-write error path. */
+export function buildDiff(fromVersion: ArtifactVersion, toVersion: ArtifactVersion): DiffResult {
+  const diff = diffTargets(
+    fromVersion.files
+      ? { kind: 'bundle', files: fromVersion.files }
+      : { kind: 'single', content: fromVersion.content ?? '' },
+    toVersion.files
+      ? { kind: 'bundle', files: toVersion.files }
+      : { kind: 'single', content: toVersion.content ?? '' },
+    `content.${extensionForMime(toVersion.type)}`,
+  );
+  return {
+    from: versionView(fromVersion),
+    to: versionView(toVersion),
+    unified: diff.patch,
+    files: diff.files.map((file) => ({ file: file.file, status: file.status, patch: file.patch })),
+    additions: diff.additions,
+    deletions: diff.deletions,
+  };
+}
+
+export class ArtifactReads {
+  constructor(private readonly ctx: ArtifactContext) {}
+
+  private async toView(
+    access: Access,
+    version: ArtifactVersion | null,
+    actor?: Actor,
+  ): Promise<ArtifactView> {
+    const { artifact } = access;
+    const [tags, policy] = await Promise.all([this.ctx.repo.listTags(artifact.id), this.ctx.policy.get()]);
+    const starred = actor?.userId ? await this.ctx.repo.isStarred(actor.userId, artifact.id) : false;
+    const effectiveMaxVersions = effectiveVersionLimit(artifact, policy);
+    return {
+      slug: artifact.slug,
+      url: `/a/${artifact.slug}`,
+      resource_uri: resourceUri(artifact.slug),
+      id: artifact.id,
+      title: artifact.title,
+      type: artifact.type,
+      icon: artifact.icon,
+      description: artifact.description,
+      capabilities: artifact.capabilities,
+      connector_tools: artifact.connectorTools,
+      storage_mode: artifact.storageMode,
+      public: artifact.public,
+      public_notice_enabled: artifact.publicNoticeEnabled,
+      focus_mode_default: artifact.focusModeDefault,
+      agent_share_lock: artifact.agentShareLock,
+      agent_proposal_lock: artifact.agentProposalLock,
+      is_template: artifact.isTemplate,
+      template_category: artifact.templateCategory,
+      template_visibility: artifact.templateVisibility,
+      // UI-UX U5: governance status in the Inspect drawer (retention must skip holds).
+      legal_hold: artifact.legalHold,
+      folder_id: artifact.folderId,
+      forked_from: artifact.forkedFrom,
+      forking_disabled: artifact.forkingDisabled,
+      tags,
+      starred,
+      max_versions: artifact.maxVersions,
+      effective_max_versions: effectiveMaxVersions,
+      current_version: artifact.currentVersion,
+      created_at: artifact.createdAt,
+      updated_at: artifact.updatedAt,
+      expires_at: artifact.expiresAt,
+      owned: hasRole(access.role, 'owner'),
+      role: access.role,
+      version: version ? versionView(version) : null,
+    };
+  }
+
+  async get(
+    actor: Actor,
+    slug: string,
+    options: {
+      version?: number | undefined;
+      includeContent?: boolean;
+      includeComments?: boolean;
+    } = {},
+  ): Promise<ArtifactView> {
+    const policy = await this.ctx.policy.get();
+    const access = await resolveAccess(this.ctx.repo, actor, slug, { policy });
+    assertCan(access, 'read', policy);
+    let versionNumber = options.version ?? access.artifact.currentVersion;
+    if (access.anonymous && versionNumber !== access.artifact.currentVersion) {
+      // Public-link visitors only ever see the current version (AC-4).
+      versionNumber = access.artifact.currentVersion;
+    }
+    // A metadata-only read projects the row without its payload columns instead of loading
+    // content, bundle JSON and compiled JS only to drop them.
+    const version =
+      options.includeContent === false
+        ? await loadVersionMetadata(this.ctx.repo, access.artifact, versionNumber, policy)
+        : await loadVersion(this.ctx.repo, access.artifact, versionNumber, policy);
+    const view = await this.toView(access, version, actor);
+
+    if (options.includeComments) {
+      const canReadComments = !access.anonymous && (access.role !== null || !access.artifact.public);
+      if (canReadComments && !access.artifact.public) {
+        view.comments = await this.listComments(access, actor.userId);
+      }
+    }
+    return view;
+  }
+
+  private async listComments(access: Access, viewerId: string | null = null): Promise<CommentView[]> {
+    const comments = await this.ctx.repo.listComments(access.artifact.id);
+    if (comments.length === 0) return [];
+    const commentIds = comments.map((comment) => comment.id);
+    const uniqueAuthorIds = [...new Set(comments.map((comment) => comment.authorId))];
+    const [reactions, allMentions, authorUsers, agentRuns] = await Promise.all([
+      this.ctx.repo.listReactions(commentIds),
+      this.ctx.repo.listMentionsForComments(commentIds),
+      this.ctx.repo.findUsersByIds(uniqueAuthorIds),
+      this.ctx.repo.listAgentRuns(commentIds),
+    ]);
+    const reactionsByComment = new Map<string, typeof reactions>();
+    for (const reaction of reactions) {
+      const bucket = reactionsByComment.get(reaction.commentId);
+      if (bucket) bucket.push(reaction);
+      else reactionsByComment.set(reaction.commentId, [reaction]);
+    }
+    const authors = new Map<string, string | null>(authorUsers.map((user) => [user.id, user.email]));
+
+    const mentionedGroupIds = [
+      ...new Set(allMentions.filter((m) => m.principalKind === 'group').map((m) => m.principal)),
+    ];
+    const groupsById = new Map(
+      (await this.ctx.repo.findGroupsByIds(mentionedGroupIds)).map((group) => [group.id, group.name]),
+    );
+    const mentionsByComment = new Map<string, { principal_kind: 'email' | 'group'; principal: string }[]>();
+    for (const row of allMentions) {
+      const list = mentionsByComment.get(row.commentId) ?? [];
+      list.push({
+        principal_kind: row.principalKind === 'group' ? 'group' : 'email',
+        principal: row.principalKind === 'group' ? (groupsById.get(row.principal) ?? row.principal) : row.principal,
+      });
+      mentionsByComment.set(row.commentId, list);
+    }
+
+    return comments.map((comment) => {
+      const email = authors.get(comment.authorId) ?? null;
+      let anchor: Record<string, unknown> | null = null;
+      if (comment.anchorJson) {
+        try {
+          anchor = JSON.parse(comment.anchorJson) as Record<string, unknown>;
+        } catch {
+          anchor = null;
+        }
+      }
+      return {
+        id: comment.id,
+        author_email: email,
+        author_label: email ? (comment.authorVia === 'agent' ? `agent via ${email}` : email) : comment.authorVia,
+        author_via: comment.authorVia,
+        agent_name: comment.agentName,
+        body: comment.body,
+        parent_id: comment.parentId,
+        version: comment.version,
+        sent_to_agent: comment.sentToAgent,
+        created_at: comment.createdAt,
+        resolved_at: comment.resolvedAt,
+        anchor_kind: comment.anchorKind,
+        anchor,
+        reactions: aggregateReactions(reactionsByComment.get(comment.id) ?? [], viewerId),
+        mentions: mentionsByComment.get(comment.id) ?? [],
+        // Latest persisted daemon run per handle (Live agent step feed); the step feed itself is ephemeral.
+        agent_runs: agentRuns.filter((run) => run.commentId === comment.id).map(toAgentRunView),
+      };
+    });
+  }
+
+  async list(actor: Actor, query: ListQuery): Promise<{ items: ArtifactSummaryRow[]; nextCursor: string | null }> {
+    // The repository ignores a cursor it cannot decode (returning the first page); reject it instead.
+    if (query.cursor !== undefined && decodeCursor(query.cursor) === null) {
+      throw invalidRequest('cursor is malformed; pass the next_cursor returned by a previous page.');
+    }
+    const policy = await this.ctx.policy.get();
+    if (query.scope === 'public' && !policy.POLICY_PUBLIC_LINKS) {
+      return { items: [], nextCursor: null };
+    }
+    if (query.scope === 'templates' && !actor.userId) {
+      // Anonymous visitors may browse public templates when public links are enabled.
+      if (!policy.POLICY_PUBLIC_LINKS) return { items: [], nextCursor: null };
+      return this.ctx.repo.listArtifacts({
+        scope: 'templates',
+        userId: null,
+        publicAllowed: true,
+        ...(query.category ? { category: query.category } : {}),
+        limit: query.limit,
+        cursor: query.cursor,
+      });
+    }
+    if (!actor.userId) {
+      if (query.scope !== 'public') throw accessDenied();
+      return this.ctx.repo.listArtifacts({
+        scope: 'public',
+        userId: null,
+        query: query.query,
+        type: query.type,
+        limit: query.limit,
+        cursor: query.cursor,
+        ...(query.tag ? { tag: query.tag } : {}),
+      });
+    }
+    const emails = await this.ctx.repo.allEmailsForUser(actor.userId);
+    const groupIds = await groupIdsForActor(this.ctx.repo, actor);
+    const folderMap = await folderRoleMap(this.ctx.repo, emails, Date.now(), groupIds);
+
+    // `scope: "folder"` lists one folder; the caller must reach it directly or by grant.
+    if (query.scope === 'folder') {
+      if (!query.folder_id) throw invalidRequest('folder_id is required when scope is "folder".');
+      const folder = await this.ctx.repo.findFolderById(query.folder_id);
+      if (!folder) throw notFound('Folder not found.');
+      if (folder.ownerId !== actor.userId && !folderMap.has(folder.id)) throw accessDenied();
+    }
+
+    const result = await this.ctx.repo.listArtifacts({
+      scope: query.scope,
+      userId: actor.userId,
+      emails,
+      sessionId: actor.clientSessionId ?? actor.sessionId,
+      query: query.query,
+      type: query.type,
+      limit: query.limit,
+      cursor: query.cursor,
+      ...(query.scope === 'folder' && query.folder_id ? { folderId: query.folder_id } : {}),
+      ...(query.scope === 'shared' || query.scope === 'templates' ? { folderIds: [...folderMap.keys()] } : {}),
+      ...(query.scope === 'shared' || query.scope === 'templates' ? { groupIds } : {}),
+      ...(query.starred ? { starredBy: actor.userId } : {}),
+      ...(query.tag ? { tag: query.tag } : {}),
+      ...(query.scope === 'templates' && query.category ? { category: query.category } : {}),
+      ...(query.scope === 'templates' ? { publicAllowed: policy.POLICY_PUBLIC_LINKS } : {}),
+      ...(actor.artifactScope ? { slugs: actor.artifactScope } : {}),
+    });
+
+    const items: ArtifactSummaryRow[] = result.items.map((item) => {
+      if (item.ownerId === actor.userId) return { ...item, role: 'owner' };
+      const folderRole = item.folderId ? (folderMap.get(item.folderId) ?? null) : null;
+      const merged = maxRole(item.role as Role, folderRole);
+      return { ...item, role: merged ?? item.role };
+    });
+
+    // Attach library metadata (tags + star state) for the gallery in one round trip.
+    const tagRows = await this.ctx.repo.listTagRows(items.map((item) => item.id));
+    const tagMap = new Map<string, string[]>();
+    for (const row of tagRows) {
+      const list = tagMap.get(row.artifactId) ?? [];
+      list.push(row.tag);
+      tagMap.set(row.artifactId, list);
+    }
+    const starredIds = new Set(await this.ctx.repo.listStarredArtifactIds(actor.userId));
+    return {
+      items: items.map((item) => ({
+        ...item,
+        tags: tagMap.get(item.id) ?? [],
+        starred: starredIds.has(item.id),
+      })),
+      nextCursor: result.nextCursor,
+    };
+  }
+
+  async versions(actor: Actor, slug: string): Promise<{ artifact: Artifact; versions: VersionView[] }> {
+    const policy = await this.ctx.policy.get();
+    const access = await resolveAccess(this.ctx.repo, actor, slug, { policy });
+    assertCan(access, 'read_history', policy);
+    const versions = await this.ctx.repo.listVersionMetadata(access.artifact.id);
+    return {
+      artifact: access.artifact,
+      versions: versions.map((version) => versionView(version as ArtifactVersion)),
+    };
+  }
+
+  async diff(actor: Actor, slug: string, from: number, to?: number): Promise<DiffResult> {
+    const policy = await this.ctx.policy.get();
+    const access = await resolveAccess(this.ctx.repo, actor, slug, { policy });
+    assertCan(access, 'read_history', policy);
+    const target = to ?? access.artifact.currentVersion;
+    if (access.anonymous && target !== access.artifact.currentVersion) {
+      const fromVersion = await this.ctx.repo.findVersion(access.artifact.id, from);
+      if (!fromVersion || from !== target) throw accessDenied();
+    }
+    const fromVersion = await loadVersion(this.ctx.repo, access.artifact, from, policy);
+    const toVersion = await loadVersion(this.ctx.repo, access.artifact, target, policy);
+    return buildDiff(fromVersion, toVersion);
+  }
+
+  /** Authorize and load the exact version payload used to build a render document. */
+  async loadForRender(
+    actor: Actor,
+    slug: string,
+    version?: number | undefined,
+  ): Promise<{ artifact: Artifact; version: ArtifactVersion }> {
+    const policy = await this.ctx.policy.get();
+    const access = await resolveAccess(this.ctx.repo, actor, slug, { policy });
+    assertCan(access, 'read', policy);
+    let versionNumber = version ?? access.artifact.currentVersion;
+    if (access.anonymous && versionNumber !== access.artifact.currentVersion) {
+      versionNumber = access.artifact.currentVersion;
+    }
+    const loaded = await loadVersion(this.ctx.repo, access.artifact, versionNumber, policy);
+    return { artifact: access.artifact, version: loaded };
+  }
+}
