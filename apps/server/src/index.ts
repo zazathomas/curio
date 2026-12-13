@@ -63,6 +63,8 @@ import { HandoffService } from './services/handoff.js';
 import { BrowserCheckService } from './services/browserChecks.js';
 import { DependencyService } from './services/dependencies.js';
 import { createAssetStore } from './services/assetStore.js';
+import { WorkLimits, type WorkLane, type WorkLaneConfig } from './services/workLimits.js';
+import { runWithTranspileWorkLimit } from './services/transpile.js';
 import { scimRoutes } from './routes/scim.js';
 import { loadIdentityPlugin } from './auth/plugins/loader.js';
 import type { CurioIdentityPlugin } from './auth/plugins/types.js';
@@ -107,6 +109,8 @@ export interface AppDeps {
   limiter: RateLimiter;
   logger: Logger;
   metrics: Metrics;
+  /** Per-instance admission caps for exports, transpilation, AI streams and connectors. */
+  workLimits: WorkLimits;
   startedAt: number;
   ownsDb: boolean;
   /** Flipped by graceful shutdown: fails `/readyz` and ends live SSE streams. */
@@ -205,6 +209,8 @@ export interface CreateAppOptions {
   logger?: Logger;
   /** Test seam: synthesize the socket peer when no real socket exists (AUTH-6). */
   peerResolver?: ((c: unknown) => PeerInfo) | undefined;
+  /** Test seam: per-lane admission overrides; production uses the documented defaults. */
+  workLimitOverrides?: Partial<Record<WorkLane, Partial<WorkLaneConfig>>> | undefined;
 }
 
 export async function createApp(options: CreateAppOptions): Promise<CurioApp> {
@@ -252,6 +258,8 @@ export async function createApp(options: CreateAppOptions): Promise<CurioApp> {
   const identity = identityPlugin ? new IdentityService({ repo, config, logger }) : null;
 
   const metrics = new Metrics();
+  // Bounded per-instance admission: each costly lane gets slots, a wait queue and metrics.
+  const workLimits = WorkLimits.create({ metrics, overrides: options.workLimitOverrides });
   const email = new EmailService(config, logger);
   // AD-2: reconciliation notifies affected owners (SMTP, or the plugin when SMTP is off).
   const broker = new Broker();
@@ -346,6 +354,7 @@ export async function createApp(options: CreateAppOptions): Promise<CurioApp> {
     logger,
     artifacts,
     assetStore,
+    gate: workLimits.gate('export'),
     // Read per export so VENDOR_DIR changes apply without a restart in tests.
     vendorDir: () => process.env.VENDOR_DIR ?? vendorDir,
   });
@@ -375,8 +384,8 @@ export async function createApp(options: CreateAppOptions): Promise<CurioApp> {
       config.BACKUP_DIR ??
       (config.SQLITE_PATH && config.SQLITE_PATH !== ':memory:' ? path.join(path.dirname(config.SQLITE_PATH), 'backups') : null),
   });
-  const aiComplete = new AiCompleteService({ repo, policy, config, logger, metrics });
-  const connectors = new ConnectorService({ repo, policy, config, logger });
+  const aiComplete = new AiCompleteService({ repo, policy, config, logger, metrics, gate: workLimits.gate('ai') });
+  const connectors = new ConnectorService({ repo, policy, config, logger, gate: workLimits.gate('connector') });
   const retention = new RetentionService({
     repo,
     broker,
@@ -659,6 +668,7 @@ export async function createApp(options: CreateAppOptions): Promise<CurioApp> {
     limiter,
     logger,
     metrics,
+    workLimits,
     startedAt: Date.now(),
     ownsDb,
     readiness: new ReadinessGate(),
@@ -672,6 +682,8 @@ export async function createApp(options: CreateAppOptions): Promise<CurioApp> {
     await runWithRequestContext({ requestId }, () => next());
     c.header('X-Request-Id', requestId);
   });
+  // Bind this app's transpile admission to every request's async call tree (never a global).
+  app.use('*', (c, next) => runWithTranspileWorkLimit(workLimits.gate('transpile'), () => next()));
   app.use('*', hostGuard(config));
   // O-06/O-07: bounded request bodies on every JSON/form route, compressed responses.
   app.use('*', requestBodyLimits(() => policy.get()));

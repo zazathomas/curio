@@ -18,6 +18,7 @@ import { uuid } from './crypto.js';
 import { ServiceError, accessDenied, authenticationRequired, capabilityBlocked, invalidRequest, notFound } from './errors.js';
 import type { PolicyService } from './policy.js';
 import { assertCan, loadVersion, resolveAccess } from './sharing.js';
+import type { WorkLaneGate } from './workLimits.js';
 
 export interface ConnectorServiceDeps {
   repo: Repo;
@@ -26,6 +27,8 @@ export interface ConnectorServiceDeps {
   logger: Logger;
   /** Injectable fetch so tests can run a mock upstream MCP server. */
   fetchImpl?: typeof fetch;
+  /** Admission gate for view-time calls; wired at composition with the shared limits. */
+  gate?: WorkLaneGate | undefined;
 }
 
 export interface ConnectorInput {
@@ -53,6 +56,8 @@ export interface ConnectorView {
 
 const MCP_PROTOCOL_VERSION = '2025-06-18';
 const CONNECTOR_TIMEOUT_MS = 20_000;
+/** Hard ceiling for one connector response body; the connector never gets to retain unbounded bytes. */
+export const MAX_CONNECTOR_RESPONSE_BYTES = 1024 * 1024;
 
 function view(connector: Connector): ConnectorView {
   return {
@@ -86,6 +91,7 @@ export async function mcpCall(
   params: Record<string, unknown>,
   headers: Record<string, string>,
   sessionId: string | null,
+  onBytes?: (total: number) => void,
 ): Promise<{ result: unknown; sessionId: string | null }> {
   const id = Math.floor(Math.random() * 1_000_000) + 1;
   const response = await fetchImpl(url, {
@@ -108,7 +114,7 @@ export async function mcpCall(
       { status: response.status },
     );
   }
-  const text = await response.text();
+  const text = await readBoundedResponse(response, method, onBytes);
   const payload = parseRpcPayload(text);
   if (!payload) {
     throw new ServiceError(502, 'connector_protocol_error', `The connector returned an unreadable ${method} response.`);
@@ -121,6 +127,40 @@ export async function mcpCall(
     );
   }
   return { result: payload.result, sessionId: nextSession };
+}
+
+/** Read at most `MAX_CONNECTOR_RESPONSE_BYTES`; a larger body is cancelled, never buffered. */
+async function readBoundedResponse(
+  response: Response,
+  method: string,
+  onBytes?: (total: number) => void,
+): Promise<string> {
+  if (!response.body) return '';
+  const reader = response.body.getReader();
+  const chunks: Buffer[] = [];
+  let total = 0;
+  try {
+    for (;;) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      if (!value) continue;
+      total += value.byteLength;
+      if (total > MAX_CONNECTOR_RESPONSE_BYTES) {
+        throw new ServiceError(
+          502,
+          'connector_response_too_large',
+          `The connector response to ${method} exceeded the ${MAX_CONNECTOR_RESPONSE_BYTES}-byte limit (observed ${total} bytes). Use a tool that pages or filters its results, or ask the operator to check the connector.`,
+          { method, limit: MAX_CONNECTOR_RESPONSE_BYTES, observed: total, retry_after: 5 },
+        );
+      }
+      onBytes?.(total);
+      chunks.push(Buffer.from(value));
+    }
+  } catch (error) {
+    await reader.cancel().catch(() => undefined);
+    throw error;
+  }
+  return Buffer.concat(chunks).toString('utf8');
 }
 
 function parseRpcPayload(text: string): { result?: unknown; error?: { message?: string } } | null {
@@ -396,6 +436,11 @@ export class ConnectorService {
     toolRef: string,
     args: Record<string, unknown>,
   ): Promise<{ connector: string; tool: string; result: unknown }> {
+    // Admit before the live checks so a call that waited for a slot re-reads the viewer's
+    // current grant, capability and connector state before any upstream work starts.
+    const lease = this.deps.gate ? await this.deps.gate.acquire() : null;
+    let succeeded = false;
+    try {
     const policy = await this.deps.policy.get();
     if (!policy.CAP_CONNECTORS) {
       throw capabilityBlocked('connectors', 'CAP_CONNECTORS is disabled by operator policy.');
@@ -452,40 +497,51 @@ export class ConnectorService {
         { name: parts.tool, arguments: args },
         headers,
         session.sessionId,
+        (bytes) => lease?.retain(bytes),
       );
       const result = response.result as { content?: unknown; structuredContent?: unknown; isError?: unknown } | undefined;
       if (result?.isError === true) {
-        ok = false;
         throw new ServiceError(
           502,
           'connector_tool_error',
           `Connector "${connector.name}" reported an error for "${parts.tool}". Nothing was retried.`,
         );
       }
+      succeeded = true;
       return {
         connector: connector.name,
         tool: parts.tool,
         result: result?.structuredContent ?? result?.content ?? null,
       };
+    } catch (error) {
+      ok = false;
+      throw error;
     } finally {
       // Audit the connector + tool only: arguments and responses may hold sensitive data.
-      await recordAudit(this.deps.repo, {
-        ts: Date.now(),
-        actorType: actor.via === 'agent' ? 'agent' : 'human',
-        actorId: actor.userId,
-        action: 'connector.call',
-        artifactId: artifact.id,
-        ip: actor.ip,
-        userAgent: actor.userAgent,
-        sessionId: actor.sessionId,
-        details: {
-          slug: artifact.slug,
-          connector: connector.name,
-          tool: parts.tool,
-          ok,
-          duration_ms: Date.now() - started,
-        },
-      });
+      try {
+        await recordAudit(this.deps.repo, {
+          ts: Date.now(),
+          actorType: actor.via === 'agent' ? 'agent' : 'human',
+          actorId: actor.userId,
+          action: 'connector.call',
+          artifactId: artifact.id,
+          ip: actor.ip,
+          userAgent: actor.userAgent,
+          sessionId: actor.sessionId,
+          details: {
+            slug: artifact.slug,
+            connector: connector.name,
+            tool: parts.tool,
+            ok,
+            duration_ms: Date.now() - started,
+          },
+        });
+      } finally {
+        // The slot and any retained response bytes are released by the outer finally.
+      }
+    }
+    } finally {
+      lease?.release(succeeded ? 'completed' : 'failed');
     }
   }
 

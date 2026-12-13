@@ -52,7 +52,12 @@ export interface HealthDeps {
   repo: Repo;
   config: AppConfig;
   startedAt: number;
-  metrics: () => { counters: Record<string, number>; gauges: Record<string, number>; helps?: Record<string, string> };
+  metrics: () => {
+    counters: Record<string, number>;
+    gauges: Record<string, number>;
+    helps?: Record<string, string>;
+    gaugeHelps?: Record<string, string>;
+  };
   /** Decides whether a non-loopback caller may scrape `/metrics` (operator session or admin-scoped token). */
   admin: Pick<AdminService, 'isOperator'>;
   /** Reports draining (shutdown in progress) as not ready. */
@@ -126,6 +131,9 @@ export function healthRoutes(deps: HealthDeps): Hono<AppEnv> {
       `curio_uptime_seconds ${Math.round((Date.now() - deps.startedAt) / 1000)}`,
     ];
     for (const [name, value] of Object.entries(snap.gauges)) {
+      // Gauges carry HELP text only when the owner described them; never guess at a metric's meaning.
+      const help = snap.gaugeHelps?.[name];
+      if (help) lines.push(`# HELP curio_${name} ${help}`);
       lines.push(`# TYPE curio_${name} gauge`, `curio_${name} ${value}`);
     }
     for (const [name, value] of Object.entries(snap.counters)) {
@@ -159,13 +167,15 @@ export class Metrics {
   private readonly counts = new Map<string, number>();
   private readonly gauges = new Map<string, number>();
   private readonly helps = new Map<string, string>();
+  private readonly gaugeHelps = new Map<string, string>();
 
   increment(name: string, by = 1): void {
     this.counts.set(name, (this.counts.get(name) ?? 0) + by);
   }
 
-  gauge(name: string, value: number): void {
+  gauge(name: string, value: number, help?: string): void {
     this.gauges.set(name, value);
+    if (help) this.gaugeHelps.set(name, help);
   }
 
   /** Set the `# HELP` text of a counter; the last description wins. */
@@ -173,11 +183,17 @@ export class Metrics {
     this.helps.set(name, help);
   }
 
-  snapshot(): { counters: Record<string, number>; gauges: Record<string, number>; helps: Record<string, string> } {
+  snapshot(): {
+    counters: Record<string, number>;
+    gauges: Record<string, number>;
+    helps: Record<string, string>;
+    gaugeHelps: Record<string, string>;
+  } {
     return {
       counters: Object.fromEntries(this.counts),
       gauges: Object.fromEntries(this.gauges),
       helps: Object.fromEntries(this.helps),
+      gaugeHelps: Object.fromEntries(this.gaugeHelps),
     };
   }
 }
