@@ -57,6 +57,7 @@ The [Curio docs](https://curio.z3cyber.dev/a/noble-ridge-4b0185) are themselves 
 | **[Agent & MCP Setup](docs/agents.md)** | `pi`, Claude Code, Codex, opencode, Tailscale Aperture, OAuth 2.1 & `local`/`magic_link` auth, `curio-mcp` CLI, bounded reads, 24-hour idempotency |
 | **[MCP Transport](docs/mcp-transport.md)** | Streamable HTTP and stdio parity, bidirectional messaging, session recovery, MCP Apps negotiation, handoff resources, `curio-mcp doctor`, known limits |
 | **[Phase 3 Verification](docs/phase3-verification.md)** | What the static MCP Apps preview, viewer bootstrap, proposal comparison, diagnostics and `curio://{slug}/handoff` actually prove; measured viewer comparison; open host checklist |
+| **[Phase 4 Verification](docs/phase4-verification.md)** | Batched export reads, per-replica session/subscription and work-lane limits, replica recovery, portable ZIP profile and A-to-B import evidence on SQLite and Postgres 16 |
 | **[ChatGPT & Claude Web](docs/web-connectors.md)** | Add Curio as a custom MCP connection and install the skill in either web app |
 | **[Always-On Agents](docs/always-on-agents.md)** | Run multiple named `pi`, Claude Code, Codex, opencode, or ACP agents against Curio comments with status reactions |
 | **[Multi-Agent Task Board Workflow](docs/multi-agent-workflow.md)** | Chain pm → programmer → qa agents on one board with per-card lanes and hop budgets |
@@ -202,10 +203,15 @@ npx -y curio-mcp login --url https://curio.example.com --device   # headless / S
 npx -y curio-mcp list --scope shared --json
 npx -y curio-mcp get <slug> --out notes.md
 npx -y curio-mcp share <slug> --email teammate@example.com --role editor
+npx -y curio-mcp export <slug> --out artifact.curio.zip
+npx -y curio-mcp export <slug> --out with-records.curio.zip --history --comments
+npx -y curio-mcp import artifact.curio.zip --json
 npx -y curio-mcp doctor --url https://curio.example.com --json
 ```
 
 Credentials are stored in `~/.config/curio/credentials.json` (`0600`). Access tokens expire after 15 minutes and rotate automatically; concurrent refreshes are serialized across processes, and replaying a rotated refresh token revokes the entire token family. `doctor` reports redacted diagnostics as text or JSON and exits nonzero on an error (warnings still exit zero). Pass `--artifact-scope <slug>` to restrict a session to specific artifacts.
+
+**Portable copies.** `curio-mcp export` downloads one artifact as a bounded `curio.portable` v1 ZIP (25 MiB cap) and refuses to overwrite an existing `--out` file; `curio-mcp import` creates a fresh private v1 owned by you, never restoring grants, credentials, capabilities or runtime state. History and comments travel only with `--history` / `--comments` and remain archive records. The same operations are `POST /api/v1/artifacts/:slug/portable` and `POST /api/v1/artifacts/import`. What travels, what stays behind, the ZIP profile and the import policy are in [Phase 4 verification](docs/phase4-verification.md#43-portable-archives).
 
 ---
 
@@ -234,6 +240,7 @@ See [`docs/deployment.md`](docs/deployment.md) for full `.env`, `values-prod.yam
 - **Stateful artifacts**: per-artifact KV storage with per-viewer consent, in-artifact AI through an OpenAI-compatible proxy, operator-allowlisted view-time connectors, scheduled dashboard refreshes with a **freshness bar** (last successful refresh, expected interval, failed or paused attempts, overdue state), scanned assets with optional S3 offload, and no-network exports (PDF, DOCX, PPTX, XLSX, PNG, ZIP).
 - **Correct exports, metering and agent reads**: bulk export walks the library in immutable ID order, rechecks download access before releasing the ZIP and refuses with `413 payload_too_large` above 200 artifacts instead of returning a partial archive; `ai.complete` meters total input plus output tokens, reserves them before the upstream call and settles each call exactly once (the label-free `curio_ai_usage_*_total` counters expose how often the settlement differed); reads can ask for a version's metadata without its content; MCP `resources/list` is paginated with a cursor; and missing and inaccessible artifacts are indistinguishable to an agent.
 - **Bounded reads and safe retries**: `curio_get` can return a file manifest, one bundle file, a line window, bounded search matches, a continuation pinned to its version, file and requested range or an unchanged-payload preflight instead of the whole bundle; `curio_diff summary:true` reports per-file counts without hunk text, and `curio_patch if_sha256` preflights the parent. Source is fenced as untrusted data. Optional 24-hour idempotency (`Idempotency-Key` over REST, `idempotency_key` over MCP) deduplicates create, fork, comments, proposals, sharing and exports while re-checking current authorization on replay; different input is `409 idempotency_mismatch`.
+- **Scale, recovery and portable copies**: bulk export resolves pinned versions in chunks of 50 through a narrow projection (101 artifacts → 6 version statements instead of 101) with the same order, ZIP and limits. MCP sessions are ephemeral per replica and bounded at 1,000 per replica / 50 per principal; subscriptions at 500 per artifact / 25 per principal / 2,000 per replica; every costly lane (export, transpile, AI, connector) has a bounded slot count and wait queue with a `503 work_overloaded` + `Retry-After` refusal. A replacement replica returns a marked 404, and the connector re-initializes, replays only authorized subscriptions and recovers an idle stream on its own. `curio-mcp export` / `import` (or the REST endpoints) move one artifact as a bounded `curio.portable` v1 ZIP with optional archive-only history/comments; import creates a fresh private v1 and restores no privilege. Per-replica limits and measured evidence are in [production readiness](docs/production-readiness.md#bounded-work-and-mcp-state) and [Phase 4 verification](docs/phase4-verification.md).
 - **Identity & compliance**: `local`, `magic_link`, `oidc`, `hybrid`, and `plugin` auth, SCIM 2.0, retention sweeps, publish-time secret scanning, controlled embedding, and custom branding.
 
 Each of these is explained in [Curio Concepts](docs/concepts.md); the knobs that control them are listed in the [Configuration Reference](docs/configuration.md).
@@ -304,6 +311,10 @@ pnpm test:e2e           # Playwright browser E2E & sandbox security suite
 # Phase 2 transport parity and two-agent release workflow (all HTTP/stdio pairings)
 pnpm test:sqlite packages/curio-mcp/test/{transport-parity,phase2-release}.test.ts
 pnpm test:pg packages/curio-mcp/test/{transport-parity,phase2-release}.test.ts
+# Phase 4 bounded export, admission, recovery and portable-copy fixtures
+pnpm test:sqlite apps/server/test/phase4-export-perf.test.ts apps/server/test/phase4-overload.test.ts apps/server/test/phase4-sessions.test.ts packages/curio-mcp/test/phase4-restart.test.ts
+pnpm test:pg apps/server/test/phase4-export-perf.test.ts apps/server/test/phase4-overload.test.ts apps/server/test/phase4-sessions.test.ts packages/curio-mcp/test/phase4-restart.test.ts
+pnpm exec playwright test e2e/phase4-portability.spec.ts
 # Phase 1 performance baselines (docs/performance-baselines.md)
 pnpm exec tsx scripts/capture-phase1-baselines.ts --check
 pnpm exec playwright test e2e/perf-baselines.spec.ts

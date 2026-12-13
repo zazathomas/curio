@@ -97,7 +97,45 @@ npx -y curio-mcp login --url https://curio.example.com \
 npx -y curio-mcp list --scope mine --json
 npx -y curio-mcp get quiet-harbor-4f2a --out design.md
 npx -y curio-mcp share quiet-harbor-4f2a --email teammate@example.com --role editor
+npx -y curio-mcp export quiet-harbor-4f2a --out quiet-harbor.curio.zip
+npx -y curio-mcp export quiet-harbor-4f2a --out with-records.curio.zip --history --comments --json
+npx -y curio-mcp import quiet-harbor.curio.zip --json
 ```
+
+## Portable copies
+
+`curio-mcp export` downloads one artifact as a bounded `curio.portable` v1 ZIP from
+`POST /api/v1/artifacts/:slug/portable`; `curio-mcp import` uploads one to
+`POST /api/v1/artifacts/import` as a fresh private v1.
+
+- **Bounds:** 25 MiB in either direction. Export streams into a temporary file beside
+  `--out`, verifies the declared content type, refuses `206` partial responses, `fsync`s
+  and links the file into place; an existing `--out` is never overwritten and a failed
+  transfer leaves no partial file. Import reads one file descriptor, checks the size before
+  allocating, uploads once, and never retries an uncertain upload.
+- **What travels:** current open-format source, clean image assets, dependency pins as inert
+  metadata, and optional `--history` / `--comments` archive records.
+- **What stays behind:** grants, roles, capabilities, connector tools, storage, proposals,
+  checks, refresh state, credentials, signed URLs and compiled JS. Import restores no
+  privilege: the copy is private, owned by the caller, and republished under destination
+  policy (secret scan, re-encoded assets, quotas, path and hash checks). Archive records are
+  never restored as live history or comments.
+- **Errors:** the CLI reports the HTTP status plus a machine-readable code (for example
+  `413 payload_too_large`, `422 portable_archive_invalid`, `422 source_hash_mismatch`) and
+  never echoes archive bytes or credentials. `--json` prints `{ file, bytes, sha256 }` for an
+  export and `{ slug, url, version, content_sha256 }` for an import.
+
+The ZIP profile is deliberately narrow: STORE-only, UTF-8 regular files, no directories,
+links, encryption, extra fields or comments. The server codec validates every header,
+offset, CRC, size, path and digest before any byte is exposed. See
+[Phase 4 verification](../../docs/phase4-verification.md#43-portable-archives) for the full
+contract and the A-to-B evidence.
+
+When a replica is replaced, the connector sees a marked `404`
+(`X-Curio-Mcp-Session: not-found`), re-initializes, replays only still-authorized
+subscriptions and reopens the event stream. It also recovers an idle event-stream loss on
+its own with capped backoff, and retries a capacity-refused subscription after recovery.
+It never replays a request whose connection failed after sending.
 
 The portable agent skill is [`SKILL.md`](SKILL.md). Connection guides for pi, Claude Code,
 Codex and opencode are in [`docs/agents.md`](../../docs/agents.md).

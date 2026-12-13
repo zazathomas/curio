@@ -7,6 +7,7 @@ The baselines on this page were captured with the two tools in this repository, 
 | `scripts/capture-phase1-baselines.ts` | Server paths over a loopback HTTP listener: gallery and MCP list, metadata-only versus full reads, bulk export through the worker queue, AI ledger reconciliation, SSE and MCP reconnection | `pnpm exec tsx scripts/capture-phase1-baselines.ts` (add `--check` to validate the report, `--json` for raw JSON) |
 | `e2e/perf-baselines.spec.ts` | Browser loads of the real app in Chromium: cold and warm time to a usable view, LCP and INP, and the deltas against the recorded Phase 1 numbers | `CURIO_PERF_SAMPLES=5 pnpm exec playwright test e2e/perf-baselines.spec.ts` |
 | `e2e/gallery-transfer.spec.ts` | The gallery JS the browser actually requests on a cold load, over real HTTP compression: encoded and decoded response sizes from DevTools protocol network events | `CURIO_PERF_SAMPLES=5 pnpm exec playwright test e2e/gallery-transfer.spec.ts` |
+| `apps/server/test/phase4-export-perf.test.ts` | Exact-version SQL work and payload bytes for a 20/50/101-artifact bulk export: the Phase 1 serial read against the Phase 4 chunked read, on SQLite and Postgres 16 | `pnpm test:sqlite apps/server/test/phase4-export-perf.test.ts` or `pnpm test:pg …` |
 
 ## Environment of this capture
 
@@ -222,6 +223,23 @@ Inside the sandbox frame the large bundle's own content appeared at p50/p75/p95 
 
 No proposed target is missed in this capture. INP is reported at the API's 16 ms floor rather than as a true measurement, so it does not demonstrate headroom; the interactions in this fixture are too fast for Event Timing to report. The transfer budget is a cold-load figure: these chunks are content-hashed and cacheable, so a warm reload may serve them from the browser cache, and the transfer fixture does not measure that case. The capture was taken after the prerequisite viewer change, so it is a Phase 3 baseline and not a before/after of one commit.
 
+### Phase 4: batched bulk-export reads
+
+The Phase 4 bulk export reads exact `(artifact, version)` pairs in bounded chunks instead of one statement per artifact. `apps/server/test/phase4-export-perf.test.ts` measures the serial Phase 1 shape (`findVersion` once per artifact) and the batched shape on the same repository: a 3-column size pass, then a payload pass over an `artifact_id, version, title, type, language, content, files_json` projection. Both paths are run three times; the median is printed and never asserted. This capture used Node v26.12.1 on the same macOS arm64 host class as the earlier phases, with SQLite 3.54.1 and a disposable Postgres 16 container started by `pnpm test:pg`.
+
+| Dialect | Fixture | Serial statements | Batched size + payload | Payload bytes (both paths) | Peak payload statement | Median serial → batched |
+|---|---|---:|---:|---:|---:|---:|
+| SQLite | 20 | 20 | 1 + 1 | 1,217 | 1,217 | 0.4 → 0.3 ms |
+| SQLite | 50 | 50 | 1 + 1 | 3,042 | 3,042 | 0.9 → 0.5 ms |
+| SQLite | 101 | 101 | 3 + 3 | 6,154 | 3,051 | 2.3 → 1.1 ms |
+| Postgres 16 | 20 | 20 | 1 + 1 | 1,219 | 1,219 | 6.5 → 1.0 ms |
+| Postgres 16 | 50 | 50 | 1 + 1 | 3,049 | 3,049 | 14.6 → 1.6 ms |
+| Postgres 16 | 101 | 101 | 3 + 3 | 6,154 | 3,049 | 29.0 → 3.3 ms |
+
+The SQL count follows `2 × ceil(n / 50)` rather than `n`: 6 version statements for the 101-item Phase 1 library instead of 101. The test asserts the row order, every field and the total payload bytes are identical between the two paths, so this is a statement-count change, not a different export. Two fixtures show the bounds: 5 React bundles read 385 payload bytes instead of 20,465 because `compiled_js` is never selected, and three 9 MiB versions are each read by themselves (3 payload statements, peak 9,437,184 bytes), so the peak is the largest single row rather than the chunk.
+
+**Unlike measurements.** These are version-resolution statements only. The recorded Phase 1 export of 101 artifacts (109 statements p50, [above](#bulk-export-of-101-artifacts)) also included listing, queue hand-off/polling and the post-conversion permission recheck. The two figures have different denominators and must not be subtracted. Latency here is a loopback median of three runs on one host; it is not a throughput or capacity claim. The behavioral evidence for the chunk bound, byte planner and projection is in [phase4-verification.md](phase4-verification.md#41-batched-exact-version-reads).
+
 ## How to reproduce
 
 ```bash
@@ -234,6 +252,13 @@ Both browser fixtures can also run from one built bundle, which is the command t
 
 ```bash
 CURIO_PERF_SAMPLES=5 pnpm test:e2e:built e2e/perf-baselines.spec.ts e2e/gallery-transfer.spec.ts
+```
+
+Reproduce the Phase 4 export comparison (the fixture prints its own table; timings are observations and the assertions are statement counts, order, projection and bytes):
+
+```bash
+pnpm test:sqlite apps/server/test/phase4-export-perf.test.ts
+pnpm test:pg apps/server/test/phase4-export-perf.test.ts
 ```
 
 The gallery transfer fixture needs its own 101-item library owned by a separate account, so it creates that fixture itself; it does not reuse the timing fixture's artifacts or any `dist/` files.

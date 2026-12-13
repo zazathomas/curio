@@ -55,6 +55,17 @@ Limits, deliberately fail-closed:
 - In-flight server requests from the dead session are discarded; the host's late replies are posted and dropped (the server has already timed out the elicitation).
 - The connector holds no idempotency keys of its own. Retry a create with its original `idempotency_key`; check current state before retrying a patch with `parent_version`.
 
+### Idle-stream recovery and capacity
+
+A replica can also disappear while the connector has nothing to send. The standalone `GET` stream then ends on its own, and the connector reconnects without waiting for a host request:
+
+- It retries the event stream with capped exponential backoff (250 ms base, 30 s cap, one timer, no overlapping attempts). If the retry reaches a marked 404 it runs the same single-flight recovery above; no host request is replayed.
+- It replays only the subscriptions still held. A URI refused for **capacity** (`-32002`, `retryable: true`, for example a replacement replica at its subscription limit) is not treated as revoked: it is kept and retried on the current session with a separate 1 s → 30 s backoff.
+- A definitive `401`/`403` stops both retry loops. `resources/unsubscribe`, host close and a definitive resubscription error remove the URI so a queued timer cannot resurrect it.
+- A transient failure during re-initialization (for example the replacement is still draining and answers `503`) is retried by the stream loop; a definitive authorization failure is not.
+
+Server-side admission is bounded per replica before the SDK starts a handshake: 1,000 live/initializing sessions per replica, 50 per principal, a 30-minute idle TTL with a 60-second sweep timer. Resource subscriptions are bounded at 500 per artifact, 25 per principal and 2,000 per replica (shared with the SSE live streams through the broker). An over-cap session gets `503`/`429` with `Retry-After: 5`; an over-cap subscription gets JSON-RPC `-32002` with `retryable: true`. Drain closes retained sessions and answers new and stale session requests with `503` and `Retry-After` so clients move to another replica instead of re-initializing on a departing one. All of these are **per process**; a deployment's capacity is the sum over replicas. The behavior, per-replica caveat and `/metrics` names are recorded in [phase4-verification.md](phase4-verification.md#42-replica-recovery-bounded-admission-and-measured-limits) and [monitoring.md](monitoring.md#bounded-work-and-mcp-session-metrics-phase-4).
+
 Server-side lifecycle gap fixed with this transport: a `POST`/`GET`/`DELETE` carrying an unknown `mcp-session-id` now returns **404** instead of the SDK transport's generic `400 "Server not initialized"`. `400` is a hard protocol error in compliant clients, so a swept session used to be unrecoverable; `404` lets every client (this connector included) re-initialize.
 
 ## 4. Official SDK evaluation (Node 18+ and transparent forwarding)
@@ -129,7 +140,7 @@ Two different reads are deliberately separate: the tool descriptor and result `_
 
 - The server answers POSTs with JSON (`enableJsonResponse`); the connector also accepts SSE POST replies so a server may switch to streaming without a connector change.
 - No `Last-Event-ID` resumability: the server keeps no event store, so a dropped stream may miss notifications. Subscriptions themselves survive on the session, and recovery re-subscribes after a session loss.
-- MCP sessions are per replica. Behind multiple replicas without sticky sessions, clients see `404` and re-initialize (correct, but it costs a handshake).
+- MCP sessions are per replica and ephemeral. Behind multiple replicas without sticky sessions, clients see a marked `404` (or an idle stream end) and re-initialize; capacity is bounded at 1,000 sessions per replica and 50 per principal, with a 30-minute idle TTL. The `mcp_session_recoveries` counter records replacements. See [phase4-verification.md](phase4-verification.md#42-replica-recovery-bounded-admission-and-measured-limits).
 - The host, not the connector, owns retry/idempotency of mutations; the connector refuses to replay anything it cannot prove was not applied.
 - MCP Apps support depends on the host: the extension, its content type and the stable `2026-01-26` protocol must be negotiated. The preview is static-only — no artifact code, capability, storage, AI, connector or download access — and a host that cannot open links is shown the exact URL instead.
 - The handoff is a metadata template, not a tool and not a full read. It lists at most 40 bundle files, 10 open edit tasks, 10 open proposals and 10 readable source pins, and reports any dropped section instead of silently truncating.

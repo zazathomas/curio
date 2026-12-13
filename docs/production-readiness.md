@@ -8,6 +8,8 @@ This guide covers the controls, infrastructure configuration, and verification g
 - [Database & Audit Log Hardening (Postgres 16)](#database--audit-log-hardening-postgres-16)
 - [Authentication, Secrets & Governance](#authentication-secrets--governance)
 - [Assets, Exports & Multi-Replica Readiness](#assets-exports--multi-replica-readiness)
+- [Bounded Work and MCP State](#bounded-work-and-mcp-state)
+- [Portable Archives](#portable-archives)
 - [Branding, Monitoring & Operations](#branding-monitoring--operations)
 - [Performance Baselines](#performance-baselines)
 - [Pre-Launch Verification Gate](#pre-launch-verification-gate)
@@ -86,6 +88,49 @@ Use **Postgres 16** for production (SQLite is for single-node local or small-tea
 
 ---
 
+## Bounded Work and MCP State
+
+Every costly lane and every MCP session/subscription is admitted against a **per-process** bound. The defaults are conservative for one modest server process; a deployment's capacity is the sum over replicas, not a cluster-wide quota.
+
+| Control | Default (per process) | Refusal |
+|---|---|---|
+| Export lane | 4 concurrent, 8 queued, 15 s wait | `503 work_overloaded`, `Retry-After: 5` |
+| Transpile lane | 4 concurrent, 16 queued, 10 s wait | `503 work_overloaded`, `Retry-After: 2` |
+| AI lane | 8 concurrent, 8 queued, 10 s wait | `503 work_overloaded`, `Retry-After: 5` |
+| Connector lane | 8 concurrent, 16 queued, 10 s wait | `503 work_overloaded`, `Retry-After: 5` |
+| Export queue files | 64 jobs / 256 MiB in `EXPORT_QUEUE_DIR` | `503 work_overloaded`, `reason: queue_full` |
+| MCP sessions | 1,000 per replica, 50 per principal, 30 min TTL, 60 s sweep | `503` (replica) / `429` (principal), `Retry-After: 5` |
+| MCP subscriptions | 500 per artifact, 25 per principal, 2,000 per replica | JSON-RPC `-32002`, `retryable: true` |
+
+- **Export worker** still enforces `EXPORT_WORKER_TIMEOUT_MS` (default `30000`) and `EXPORT_WORKER_MAX_MEMORY_MB` (default `512`). The lane bounds queueing; it does not replace the worker's own caps.
+- **Bulk export** keeps its 200-artifact ceiling, 64 MiB raw-input cap, 16 MiB inlined-asset cap and final `MAX_DOWNLOAD_BYTES` check. Version reads are batched in chunks of 50 with an 8 MiB payload budget; a single larger version is read alone.
+- **Sessions are ephemeral.** ClientIP affinity reduces re-initialization but is not required for correctness: a replacement replica answers a marked 404 (`X-Curio-Mcp-Session: not-found`) and the connector re-initializes, replays authorized subscriptions and reopens the stream. During drain, new sessions and stale session requests get `503` with `Retry-After`, so clients move elsewhere.
+- **Scale by adding replicas**, not by raising a lane's concurrency: each extra slot consumes process memory and upstream connections. Raising MCP caps raises retained state on every replica.
+- **Metrics are per process.** Sum `curio_work_*` and `curio_mcp_*` across scraped replicas; see [monitoring.md](monitoring.md#bounded-work-and-mcp-session-metrics-phase-4) for names and starter alerts. A single `curio_mcp_session_recoveries_total` increment after a rollout is expected; a sustained rate is not.
+
+## Portable Archives
+
+`POST /api/v1/artifacts/:slug/portable` (CLI: `curio-mcp export <slug> --out <file>`) writes one artifact as a bounded `curio.portable` v1 ZIP; `POST /api/v1/artifacts/import` (CLI: `curio-mcp import <file>`) creates a fresh private v1. Export needs live `download` rights and an `export`-scoped credential; `--history` and `--comments` are separate opt-ins, each authorized again, and a public-link artifact never exports comments.
+
+- **What travels:** current open-format source, clean image assets, dependency pins as inert metadata, and optional archive-only history/comment records.
+- **What stays behind:** grants, roles, capabilities, connector tools, storage, proposals, refresh schedules, checks, credentials, signed URLs and compiled JS. Import restores no privileges; the copy is owned by the caller and private.
+- **Bounds:** 25 MiB wire and expanded; 256 entries; 128 source files/assets/dependency pins; 200 history or comment records; 1 MiB per record text; 512-character paths. Import enforces `MAX_DOWNLOAD_BYTES`, `MAX_USER_ASSET_BYTES`, destination secret scanning and path rules, and refuses without creating anything if any validation, re-encode, quota or hash check fails.
+- **ZIP profile:** STORE-only, UTF-8 names, regular files, no directories/symlinks/encryption/data descriptors/comments/extra fields. The codec validates every header, offset, CRC and digest before exposing bytes.
+- **Operations:** keep `EXPORT_QUEUE_DIR` shared if exports run in queue mode; the portable endpoints do not use the worker, but both share the same asset and secret-scanning controls. Archive records are records only; no UI restores them.
+
+**Measured Phase 4 evidence** (one-machine fixtures, not a capacity guarantee): 38 focused tests passed on SQLite and on Postgres 16, including replica replacement, overload and session/subscription admission; the 101-item export resolves its versions in 6 statements instead of 101; and the offline two-deployment portability spec passes on SQLite and Postgres. Reproduce with:
+
+```bash
+pnpm test:sqlite apps/server/test/phase4-export-perf.test.ts apps/server/test/phase4-overload.test.ts apps/server/test/phase4-sessions.test.ts packages/curio-mcp/test/phase4-restart.test.ts
+pnpm test:pg apps/server/test/phase4-export-perf.test.ts apps/server/test/phase4-overload.test.ts apps/server/test/phase4-sessions.test.ts packages/curio-mcp/test/phase4-restart.test.ts
+pnpm exec playwright test e2e/phase4-portability.spec.ts
+./scripts/phase4-postgres-browser.sh e2e/phase4-portability.spec.ts
+```
+
+Results, measurement caveats and still-pending external checks (load/fault testing, hostile-archive fuzzing, cross-operator transfer) are in [phase4-verification.md](phase4-verification.md).
+
+---
+
 ## Branding, Monitoring & Operations
 
 1. **Workspace branding**:
@@ -139,6 +184,8 @@ pnpm test:e2e
 - [ ] `OPERATOR_EMAILS` is configured and tested.
 - [ ] `SECRET_SCAN_MODE=block` is active.
 - [ ] Export worker runs with `EXPORT_WORKER_MODE=queue` and no outbound network access.
+- [ ] Per-replica admission limits and `/metrics` alerts were reviewed; dashboards sum the `curio_work_*` and `curio_mcp_*` series across replicas.
+- [ ] The Phase 4 focused batch passes on SQLite and Postgres 16, and a portable export/import was verified against a separate destination.
 - [ ] `ASSET_STORE=s3` (or shared persistent storage) is configured for multi-replica pods.
 - [ ] `/healthz`, `/readyz`, `/metrics`, and daily `/api/v1/admin/audit/verify` alerts are wired to monitoring.
 - [ ] The Phase 1 baseline runner (`--check`) and the browser performance spec pass on release hardware, and their numbers were compared with [performance-baselines.md](performance-baselines.md).
