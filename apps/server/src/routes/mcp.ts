@@ -13,11 +13,39 @@ import { WebStandardStreamableHTTPServerTransport } from '@modelcontextprotocol/
 import type { AppEnv, Actor } from '../context.js';
 import { CLIENT_NAME_HEADER, MCP_SESSION_HEADER } from '../middleware/auth.js';
 import { buildServer } from './mcp/server.js';
-import { sameMcpCredential, SessionRegistry, type SessionEntry } from './mcp/sessions.js';
+import {
+  DEFAULT_MCP_SESSION_LIMITS,
+  DEFAULT_MCP_SUBSCRIPTION_LIMITS,
+  MCP_LIMIT_RETRY_AFTER_SECONDS,
+  MCP_METRICS,
+  MCP_METRIC_HELP,
+  McpSessionLimitError,
+  McpSubscriptionAdmission,
+  SESSION_SWEEP_INTERVAL_MS,
+  SESSION_TTL_MS,
+  SessionRegistry,
+  sameMcpCredential,
+  type McpMetricsSink,
+  type McpRouteLimits,
+  type SessionAdmission,
+  type SessionEntry,
+} from './mcp/sessions.js';
 import type { McpDeps } from './mcp/contracts.js';
+import type { ReadinessGate } from './health.js';
 
 export type { BuiltServer, McpDeps, McpToolName, McpToolResult } from './mcp/contracts.js';
 export { MCP_INSTRUCTIONS } from './mcp/registry.js';
+export type { McpRouteLimits, McpSessionLimits, McpSubscriptionLimits } from './mcp/sessions.js';
+export { DEFAULT_MCP_SESSION_LIMITS, DEFAULT_MCP_SUBSCRIPTION_LIMITS, MCP_METRICS } from './mcp/sessions.js';
+
+export interface McpRouteOptions {
+  /** Drain coordination: closes every session and refuses new initializations. */
+  readiness?: Pick<ReadinessGate, 'isDraining' | 'onDrain'> | undefined;
+  /** Content-free metrics sink (active/initializing state, rejections, recoveries). */
+  metrics?: McpMetricsSink | undefined;
+  /** Admission bounds and (for tests) the idle TTL/sweep cadence. */
+  limits?: McpRouteLimits | undefined;
+}
 
 /** 12 MiB MCP JSON-RPC body cap (accommodates 10 MiB artifact payloads + JSON escaping/envelope). */
 const MAX_MCP_BODY_BYTES = 12 * 1024 * 1024;
@@ -96,15 +124,49 @@ async function readMcpPostBody(
   }
 }
 
-export function mcpRoutes(deps: McpDeps): Hono<AppEnv> {
+export function mcpRoutes(deps: McpDeps, options: McpRouteOptions = {}): Hono<AppEnv> {
   const app = new Hono<AppEnv>();
-  const sessions = new SessionRegistry();
+  const metrics = options.metrics;
+  const sessionLimits = { ...DEFAULT_MCP_SESSION_LIMITS, ...options.limits?.sessions };
+  const subscriptionLimits = { ...DEFAULT_MCP_SUBSCRIPTION_LIMITS, ...options.limits?.subscriptions };
+  const sessionTtlMs = options.limits?.sessionTtlMs ?? SESSION_TTL_MS;
+  const sweepIntervalMs = options.limits?.sweepIntervalMs ?? SESSION_SWEEP_INTERVAL_MS;
+  const sessions = new SessionRegistry(sessionLimits, metrics, sessionTtlMs);
+  const subscriptionAdmission = new McpSubscriptionAdmission(
+    subscriptionLimits,
+    {
+      total: () => deps.broker.count(),
+      forPrincipal: (principal) => deps.broker.countForUser(principal),
+    },
+    metrics,
+  );
 
   // A revoked token can no longer authenticate to /mcp, so nothing can use its sessions
   // again. End them as soon as the revocation is heard (from this replica or over the bus)
   // instead of leaving them, and their subscriptions, open until the idle sweep.
+  let revocationLatencyMaxMs = -1;
   deps.broker.onTokenRevoked((userId, tokenId) => {
+    const startedAt = performance.now();
     sessions.revokeToken(userId, tokenId);
+    const elapsed = Math.max(0, Math.round(performance.now() - startedAt));
+    if (elapsed > revocationLatencyMaxMs) {
+      revocationLatencyMaxMs = elapsed;
+      metrics?.gauge(MCP_METRICS.revocationLatencyMs, elapsed, MCP_METRIC_HELP.revocationLatencyMs);
+    }
+  });
+
+  // Reclaim idle sessions without requiring traffic; the timer is unref'd so it never keeps
+  // a process alive. Draining closes everything at once and stops the timer.
+  let sweepTimer: ReturnType<typeof setInterval> | null = setInterval(() => {
+    sessions.sweep();
+  }, sweepIntervalMs);
+  sweepTimer.unref?.();
+  options.readiness?.onDrain(() => {
+    sessions.closeAll();
+    if (sweepTimer !== null) {
+      clearInterval(sweepTimer);
+      sweepTimer = null;
+    }
   });
 
   app.all('/mcp', async (c) => {
@@ -125,6 +187,21 @@ export function mcpRoutes(deps: McpDeps): Hono<AppEnv> {
     }
 
     sessions.sweep();
+    if (options.readiness?.isDraining) {
+      c.header('Retry-After', String(MCP_LIMIT_RETRY_AFTER_SECONDS));
+      return c.json(
+        {
+          jsonrpc: '2.0',
+          id: null,
+          error: {
+            code: -32000,
+            message: `This Curio replica is draining and is not accepting MCP sessions. Retry in ${MCP_LIMIT_RETRY_AFTER_SECONDS} seconds; another replica will serve the request.`,
+            data: { reason: 'draining', retry_after: MCP_LIMIT_RETRY_AFTER_SECONDS },
+          },
+        },
+        503,
+      );
+    }
     let parsedBody: unknown = undefined;
     if (c.req.method === 'POST') {
       const parsed = await readMcpPostBody(c.req.raw);
@@ -141,6 +218,7 @@ export function mcpRoutes(deps: McpDeps): Hono<AppEnv> {
       // token). The Streamable HTTP spec tells clients a 404 means "re-initialize"; a fresh
       // transport here would instead answer 400 "Server not initialized", which clients
       // treat as a hard, unrecoverable protocol error.
+      metrics?.increment(MCP_METRICS.sessionRecoveries);
       c.header('X-Curio-Mcp-Session', 'not-found');
       return c.json(
         {
@@ -176,6 +254,29 @@ export function mcpRoutes(deps: McpDeps): Hono<AppEnv> {
       );
     }
 
+    // Admit before touching the SDK: a reservation is synchronous, so concurrent
+    // initializations can never both take the last per-principal/per-replica slot.
+    let admission: SessionAdmission;
+    try {
+      admission = sessions.admit(actor.userId ?? 'agent');
+    } catch (error) {
+      if (!(error instanceof McpSessionLimitError)) throw error;
+      metrics?.increment(MCP_METRICS.sessionRejected);
+      c.header('Retry-After', String(MCP_LIMIT_RETRY_AFTER_SECONDS));
+      return c.json(
+        {
+          jsonrpc: '2.0',
+          id: null,
+          error: {
+            code: -32000,
+            message: error.message,
+            data: { scope: error.scope, limit: error.limit, retry_after: MCP_LIMIT_RETRY_AFTER_SECONDS },
+          },
+        },
+        error.scope === 'principal' ? 429 : 503,
+      );
+    }
+
     // The transport assigns the session id during `initialize`, so the actor is created
     // first and its clientSessionId is filled in as soon as the id exists (LC-6).
     const effective: Actor = {
@@ -190,32 +291,39 @@ export function mcpRoutes(deps: McpDeps): Hono<AppEnv> {
       onsessioninitialized: (sessionId) => {
         // `effective` is shared with the tool handlers and the session entry; mutate, don't copy.
         effective.clientSessionId = sessionId;
-        if (entryRef.current) sessions.register(sessionId, entryRef.current);
+        if (entryRef.current) admission.commit(sessionId, entryRef.current);
       },
       onsessionclosed: (sessionId) => {
         sessions.close(sessionId);
       },
     });
-    const built = buildServer(deps, effective);
-    await built.server.connect(transport);
-    entryRef.current = {
-      server: built.server,
-      transport,
-      actor: effective,
-      lastSeen: Date.now(),
-      dispose: built.dispose,
-    };
+    try {
+      const built = buildServer(deps, effective, {
+        subscriberLimits: subscriptionLimits,
+        subscriptions: subscriptionAdmission,
+      });
+      await built.server.connect(transport);
+      entryRef.current = {
+        server: built.server,
+        transport,
+        actor: effective,
+        lastSeen: Date.now(),
+        dispose: built.dispose,
+      };
 
-    deps.logger.debug('mcp_request', {
-      method: c.req.method,
-      token: actor.tokenName,
-      client: effective.clientName,
-    });
+      deps.logger.debug('mcp_request', {
+        method: c.req.method,
+        token: actor.tokenName,
+        client: effective.clientName,
+      });
 
-    return transport.handleRequest(
-      c.req.raw,
-      parsedBody !== undefined ? { parsedBody } : undefined,
-    );
+      return await transport.handleRequest(
+        c.req.raw,
+        parsedBody !== undefined ? { parsedBody } : undefined,
+      );
+    } finally {
+      admission.release();
+    }
   });
 
   return app;

@@ -39,7 +39,9 @@ export interface SseEvent {
 /** Default cap on concurrent server→client requests awaiting a host reply. */
 export const MAX_OUTSTANDING_SERVER_REQUESTS = 16;
 const DEFAULT_STANDALONE_RETRY_MS = 250;
-const DEFAULT_MAX_STANDALONE_RETRIES = 3;
+const DEFAULT_STANDALONE_RETRY_MAX_MS = 30_000;
+const DEFAULT_SUBSCRIPTION_RETRY_MS = 1_000;
+const DEFAULT_SUBSCRIPTION_RETRY_MAX_MS = 30_000;
 const MAX_EVENT_BYTES = 128 * 1024 * 1024; // Includes both representations of a legacy full artifact.
 const INTERNAL_ID_PREFIX = 'curio-mcp-internal-';
 
@@ -298,6 +300,17 @@ export interface StreamableHttpTransportOptions {
   path?: string;
   maxOutstandingServerRequests?: number;
   standaloneRetryDelayMs?: number;
+  /** Upper bound on the backoff between event-stream reconnect attempts. */
+  standaloneRetryMaxDelayMs?: number;
+  /** Delay before retrying a subscription replay refused for capacity after recovery. */
+  subscriptionRetryDelayMs?: number;
+  /** Upper bound on that subscription replay backoff. */
+  subscriptionRetryMaxDelayMs?: number;
+  /**
+   * Optional cap on consecutive event-stream reconnect attempts. By default the stream is
+   * retried for as long as the session is open with a capped exponential backoff, so an idle
+   * stream recovers after a replica restart without waiting for the next tool call.
+   */
   maxStandaloneRetries?: number;
 }
 
@@ -338,6 +351,11 @@ export class StreamableHttpTransport {
   private streamAbort: AbortController | null = null;
   private streamOpening: Promise<void> | null = null;
   private streamRetryTimer: ReturnType<typeof setTimeout> | null = null;
+  /** Authorized URIs whose post-recovery replay hit capacity; retried on this session. */
+  private readonly pendingResubscriptions = new Set<string>();
+  private subscriptionRetryTimer: ReturnType<typeof setTimeout> | null = null;
+  /** Definitive 401/403 seen while reconnecting: no background loop may retry it. */
+  private authRejected = false;
 
   constructor(options: StreamableHttpTransportOptions) {
     if (!options.authorizedFetch) {
@@ -390,7 +408,7 @@ export class StreamableHttpTransport {
    */
   async send(message: JsonRpcMessage, options: TransportSendOptions = {}): Promise<void> {
     if (this.closed) throw new TransportClosedError('The Curio MCP transport is closed.');
-    if (this.recovery) await this.recovery;
+    if (this.recovery) await this.recovery.catch(() => undefined);
     if (message.method === 'initialize') {
       this.initializeParams = message.params ?? {};
     } else if (message.method !== undefined && this.initializeParams === null) {
@@ -398,6 +416,16 @@ export class StreamableHttpTransport {
     } else if (message.method === undefined && message.id !== undefined && message.id !== null) {
       // A reply from the host to a server→client request: no longer outstanding.
       this.outstandingServer.delete(JSON.stringify(message.id));
+    }
+    // A transient failure of the last background re-initialize leaves no session. Recover
+    // before sending this *unsent* message; an already-sent, uncertain call is never replayed.
+    if (
+      this.session === null &&
+      this.initializeParams !== null &&
+      message.method !== undefined &&
+      message.method !== 'initialize'
+    ) {
+      await this.recover();
     }
 
     const tracked = this.trackOutbound(message, false);
@@ -420,6 +448,11 @@ export class StreamableHttpTransport {
       clearTimeout(this.streamRetryTimer);
       this.streamRetryTimer = null;
     }
+    if (this.subscriptionRetryTimer !== null) {
+      clearTimeout(this.subscriptionRetryTimer);
+      this.subscriptionRetryTimer = null;
+    }
+    this.pendingResubscriptions.clear();
     this.streamAbort?.abort();
     this.streamAbort = null;
     this.outstandingServer.clear();
@@ -636,6 +669,7 @@ export class StreamableHttpTransport {
   private noteSucceeded(pending: PendingClientRequest): void {
     if (pending.method === 'initialize') {
       this.initialized = true;
+      this.authRejected = false;
       const version = (pending.response?.result as { protocolVersion?: unknown } | undefined)?.protocolVersion;
       if (typeof version === 'string') this.protocolVersion = version;
       return;
@@ -653,7 +687,14 @@ export class StreamableHttpTransport {
     }
     if (pending.method === 'resources/unsubscribe') {
       const uri = pending.params?.uri;
-      if (typeof uri === 'string') this.activeSubscriptions.delete(uri);
+      if (typeof uri === 'string') {
+        this.activeSubscriptions.delete(uri);
+        this.pendingResubscriptions.delete(uri);
+        if (this.pendingResubscriptions.size === 0 && this.subscriptionRetryTimer !== null) {
+          clearTimeout(this.subscriptionRetryTimer);
+          this.subscriptionRetryTimer = null;
+        }
+      }
     }
   }
 
@@ -735,8 +776,32 @@ export class StreamableHttpTransport {
   }
 
   private async openStandalone(attempt: number): Promise<void> {
-    if (this.closed || !this.streamRequested || this.session === null || this.recovery !== null || this.streamAbort) return;
+    if (this.closed || !this.streamRequested || this.recovery !== null || this.streamAbort) return;
+    if (this.session === null) {
+      // A previous recovery failed transiently (for example the replacement replica was
+      // still draining) and cleared the session. Retry the handshake through the same
+      // single-flight recovery path; no host request is replayed here.
+      if (this.initializeParams === null) return;
+      try {
+        await this.recover();
+      } catch (error) {
+        if (this.closed) return;
+        if (isDefinitiveAuthFailure(error)) {
+          this.options.diagnostic?.(
+            'Curio rejected the credentials while reconnecting; the event stream will not be retried.',
+          );
+          return;
+        }
+        this.options.diagnostic?.(
+          'Curio could not re-establish the MCP session; retrying the event stream with backoff.',
+        );
+        this.scheduleStreamRetry(attempt);
+        return;
+      }
+      if (this.closed || this.recovery !== null || this.session === null) return;
+    }
     const session = this.session;
+    if (session === null) return;
     const controller = new AbortController();
     this.streamAbort = controller;
     const headers: Record<string, string> = {
@@ -766,18 +831,38 @@ export class StreamableHttpTransport {
     if (response.status === 404 && response.headers.get('x-curio-mcp-session') === 'not-found') {
       await discardBody(response);
       if (this.streamAbort === controller) this.streamAbort = null;
-      if (!this.closed && !controller.signal.aborted && this.session === session) {
-        await this.recover().catch((error: unknown) => {
+      if (this.closed || controller.signal.aborted) return;
+      if (this.session === session) {
+        try {
+          await this.recover();
+        } catch (error) {
+          if (this.closed) return;
+          if (isDefinitiveAuthFailure(error)) {
+            this.options.diagnostic?.(
+              'Curio rejected the credentials while reconnecting; the event stream will not be retried.',
+            );
+            return;
+          }
           this.options.diagnostic?.(`Curio session recovery failed: ${describeError(error)}`);
-        });
-        this.scheduleStreamRetry(attempt);
+        }
       }
+      // Recovery replaces `session`, so schedule the stream with whatever id now exists;
+      // if it failed transiently the next attempt retries the handshake (session is null).
+      this.scheduleStreamRetry(attempt);
       return;
     }
     const contentType = response.headers.get('content-type') ?? '';
     if (!response.ok || !contentType.includes('text/event-stream')) {
       await discardBody(response);
       if (this.streamAbort === controller) this.streamAbort = null;
+      if (response.status === 401 || response.status === 403) {
+        // A rejected credential cannot be fixed by retrying the GET; stop the background loop.
+        this.authRejected = true;
+        this.options.diagnostic?.(
+          `Curio rejected the credentials for the event stream (HTTP ${response.status}); it will not be retried.`,
+        );
+        return;
+      }
       if (response.status !== 409) {
         this.options.diagnostic?.(`Curio refused the event stream (HTTP ${response.status}).`);
         this.scheduleStreamRetry(attempt);
@@ -802,15 +887,19 @@ export class StreamableHttpTransport {
   }
 
   private scheduleStreamRetry(attempt: number): void {
-    if (this.closed || this.streamRetryTimer !== null) return;
-    const max = this.options.maxStandaloneRetries ?? DEFAULT_MAX_STANDALONE_RETRIES;
-    if (attempt >= max) {
+    if (this.closed || this.authRejected || this.streamRetryTimer !== null) return;
+    const max = this.options.maxStandaloneRetries;
+    if (max !== undefined && attempt >= max) {
       this.options.diagnostic?.(
         `Giving up on the Curio event stream after ${max} attempts; tool calls still work, but server requests may be missed.`,
       );
       return;
     }
-    const delay = (this.options.standaloneRetryDelayMs ?? DEFAULT_STANDALONE_RETRY_MS) * (attempt + 1);
+    const base = this.options.standaloneRetryDelayMs ?? DEFAULT_STANDALONE_RETRY_MS;
+    const cap = this.options.standaloneRetryMaxDelayMs ?? DEFAULT_STANDALONE_RETRY_MAX_MS;
+    // Single timer, capped exponential backoff: a long replica replacement is retried
+    // indefinitely without ever having two reconnect attempts in flight.
+    const delay = Math.min(base * 2 ** Math.min(attempt, 16), cap);
     const timer = setTimeout(() => {
       if (this.streamRetryTimer === timer) this.streamRetryTimer = null;
       if (this.closed) return;
@@ -823,11 +912,88 @@ export class StreamableHttpTransport {
     this.streamRetryTimer = timer;
   }
 
+  private scheduleSubscriptionReplay(attempt: number): void {
+    if (
+      this.closed ||
+      this.authRejected ||
+      this.subscriptionRetryTimer !== null ||
+      this.pendingResubscriptions.size === 0
+    ) {
+      return;
+    }
+    const base = this.options.subscriptionRetryDelayMs ?? DEFAULT_SUBSCRIPTION_RETRY_MS;
+    const cap = this.options.subscriptionRetryMaxDelayMs ?? DEFAULT_SUBSCRIPTION_RETRY_MAX_MS;
+    const delay = Math.min(base * 2 ** Math.min(attempt, 16), cap);
+    const timer = setTimeout(() => {
+      if (this.subscriptionRetryTimer === timer) this.subscriptionRetryTimer = null;
+      if (this.closed) return;
+      void this.replayPendingSubscriptions(attempt + 1);
+    }, delay);
+    timer.unref?.();
+    this.subscriptionRetryTimer = timer;
+  }
+
+  /**
+   * Retry still-desired subscription URIs that were refused for capacity during recovery.
+   * Runs on the current session with a single capped timer; a veto (unsubscribe, definitive
+   * revocation, close) removes the URI instead of resurrecting it.
+   */
+  private async replayPendingSubscriptions(attempt: number): Promise<void> {
+    if (this.closed || this.authRejected || this.pendingResubscriptions.size === 0) return;
+    if (this.recovery !== null || this.session === null) {
+      // The event stream/background recovery owns the session right now; try again later.
+      this.scheduleSubscriptionReplay(attempt);
+      return;
+    }
+    for (const uri of [...this.pendingResubscriptions]) {
+      if (this.closed) return;
+      if (!this.activeSubscriptions.has(uri)) {
+        this.pendingResubscriptions.delete(uri);
+        continue;
+      }
+      this.recoveryCounter += 1;
+      try {
+        const tracked = await this.transmitInternal(
+          {
+            jsonrpc: '2.0',
+            id: `${INTERNAL_ID_PREFIX}resubscribe-${this.recoveryCounter}`,
+            method: 'resources/subscribe',
+            params: { uri },
+          },
+          false,
+        );
+        if (tracked?.settled === true) {
+          const error = tracked.response?.error;
+          if (error === undefined || error === null) {
+            this.pendingResubscriptions.delete(uri);
+          } else if (!isRetryableSubscriptionError(error)) {
+            // Definitive revocation: drop the URI for good.
+            this.pendingResubscriptions.delete(uri);
+            this.activeSubscriptions.delete(uri);
+          }
+        }
+      } catch (error) {
+        if (isDefinitiveAuthFailure(error)) {
+          this.authRejected = true;
+          return;
+        }
+        if (error instanceof TransportClosedError) return;
+        // Uncertain: keep it for the next bounded attempt.
+      }
+    }
+    if (this.pendingResubscriptions.size > 0) this.scheduleSubscriptionReplay(attempt);
+  }
+
   private recover(): Promise<void> {
     if (this.recovery !== null) return this.recovery;
-    const run = this.performRecovery().finally(() => {
-      if (this.recovery === run) this.recovery = null;
-    });
+    const run = this.performRecovery()
+      .catch((error: unknown) => {
+        if (isDefinitiveAuthFailure(error)) this.authRejected = true;
+        throw error;
+      })
+      .finally(() => {
+        if (this.recovery === run) this.recovery = null;
+      });
     this.recovery = run;
     return run;
   }
@@ -859,28 +1025,86 @@ export class StreamableHttpTransport {
     }
     await this.transmitInternal({ jsonrpc: '2.0', method: 'notifications/initialized' }, false);
 
-    // Replay only subscriptions that were authorized before the session was lost; anything
-    // the server refuses now (revoked grant, tightened scope) is dropped silently.
+    // Replay only subscriptions that were authorized before the session was lost. A
+    // definitive server error (revoked grant, tightened scope, unsupported URI) drops the
+    // URI for good; a transport failure is *not* proof of revocation, so the URI stays in
+    // the set and one bounded retry is made (resources/subscribe is idempotent server-side).
     for (const uri of [...this.activeSubscriptions]) {
-      this.recoveryCounter += 1;
       let accepted = false;
-      try {
-        const tracked = await this.transmitInternal(
-          {
-            jsonrpc: '2.0',
-            id: `${INTERNAL_ID_PREFIX}resubscribe-${this.recoveryCounter}`,
-            method: 'resources/subscribe',
-            params: { uri },
-          },
-          false,
-        );
-        accepted = tracked?.settled === true && (tracked.response?.error === undefined || tracked.response?.error === null);
-      } catch {
-        accepted = false;
+      let answered = false;
+      for (let attempt = 0; attempt < 2 && !answered; attempt += 1) {
+        this.recoveryCounter += 1;
+        try {
+          const tracked = await this.transmitInternal(
+            {
+              jsonrpc: '2.0',
+              id: `${INTERNAL_ID_PREFIX}resubscribe-${this.recoveryCounter}`,
+              method: 'resources/subscribe',
+              params: { uri },
+            },
+            false,
+          );
+          if (tracked?.settled === true) {
+            const error = tracked.response?.error;
+            if (error === undefined || error === null) {
+              answered = true;
+              accepted = true;
+            } else if (isRetryableSubscriptionError(error)) {
+              // Momentary overload is not a revocation: retry once, then keep the URI so a
+              // later recovery can still restore this authorized subscription.
+              this.options.diagnostic?.(
+                `The replacement replica is at subscription capacity for ${uri}; retrying without dropping it.`,
+              );
+            } else {
+              answered = true;
+              accepted = false;
+            }
+          }
+        } catch (error) {
+          // The replacement session itself disappeared: keep the subscription so a later
+          // recovery can replay it instead of silently losing an authorized stream.
+          if (error instanceof TransportClosedError) throw error;
+          this.options.diagnostic?.(
+            `Could not confirm the replay of ${uri}; retrying once before keeping it for the next recovery.`,
+          );
+        }
       }
-      if (!accepted) this.activeSubscriptions.delete(uri);
+      if (answered && !accepted) {
+        this.activeSubscriptions.delete(uri);
+        this.pendingResubscriptions.delete(uri);
+      } else if (!answered) {
+        // Still authorized but momentarily at capacity: retry on this same session instead
+        // of waiting for another replica loss to replay it.
+        this.pendingResubscriptions.add(uri);
+      } else {
+        this.pendingResubscriptions.delete(uri);
+      }
     }
+    if (this.pendingResubscriptions.size > 0) this.scheduleSubscriptionReplay(0);
   }
+}
+
+/**
+ * Capacity refusal from the Curio subscription admission (kept in sync with
+ * `apps/server/src/routes/mcp/resources.ts`). It is a retryable condition, never proof that
+ * the caller lost access, so a recovery must not drop the subscription URI.
+ */
+const SUBSCRIPTION_RETRYABLE_ERROR_CODE = -32002;
+
+function isRetryableSubscriptionError(error: unknown): boolean {
+  if (!error || typeof error !== 'object') return false;
+  const candidate = error as { code?: unknown; data?: unknown };
+  if (candidate.code === SUBSCRIPTION_RETRYABLE_ERROR_CODE) return true;
+  return Boolean(
+    candidate.data &&
+      typeof candidate.data === 'object' &&
+      (candidate.data as { retryable?: unknown }).retryable === true,
+  );
+}
+
+/** Missing/expired credentials cannot be fixed by retrying the handshake. */
+function isDefinitiveAuthFailure(error: unknown): boolean {
+  return error instanceof TransportHttpError && (error.status === 401 || error.status === 403);
 }
 
 function missingReply(): TransportUncertainError {

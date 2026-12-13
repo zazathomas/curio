@@ -444,12 +444,14 @@ export interface SubscribeLimits {
   perArtifact: number;
   /** Max live subscribers for `userId` across every artifact. */
   perUser: number;
+  /** Optional max live subscribers for this broker instance (replica), whatever their key. */
+  perReplica?: number;
 }
 
 /** Thrown by `subscribe()` before anything is registered when a limit is already met. */
 export class SubscriberLimitError extends Error {
   constructor(
-    readonly scope: 'artifact' | 'user',
+    readonly scope: 'artifact' | 'user' | 'replica',
     readonly limit: number,
   ) {
     super(`Too many concurrent subscribers for this ${scope} (limit ${limit}).`);
@@ -729,7 +731,15 @@ export class Broker {
     return this.byArtifact.get(artifactId)?.size ?? 0;
   }
 
+  /** Live artifact subscribers authenticated as `userId` on this instance (indexed). */
+  countForUser(userId: string): number {
+    return this.byUser.get(userId)?.size ?? 0;
+  }
+
   private assertSubscriberCapacity(input: SubscribeInput, limits: SubscribeLimits): void {
+    if (limits.perReplica !== undefined && this.subscribers.size >= limits.perReplica) {
+      throw new SubscriberLimitError('replica', limits.perReplica);
+    }
     if ((this.byArtifact.get(input.artifactId)?.size ?? 0) >= limits.perArtifact) {
       throw new SubscriberLimitError('artifact', limits.perArtifact);
     }
