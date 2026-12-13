@@ -134,6 +134,15 @@
   padding: 1rem 1.25rem 1.25rem;
 }
 
+/*
+ * Scroll containers shrink flex children by default, and a child with `overflow: hidden`
+ * (the proposal list) collapses to almost nothing, letting later siblings paint over its
+ * rows. Keep every sibling at its content height and let the body scroll instead.
+ */
+.rs-body > * {
+  flex: none;
+}
+
 .rs-panel {
   min-width: 0;
   padding: 0.9rem 1rem;
