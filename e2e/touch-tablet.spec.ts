@@ -28,6 +28,10 @@ async function stroke(page: Page, from: { x: number; y: number }, dx: number, dy
           type: 'touchMove', touchPoints: [{ x: from.x + dx * i / 8, y: from.y + dy * i / 8 }],
         });
       }
+      // Model a deliberate stroke, not a fling: keep the finger stationary at the
+      // endpoint before lift-off. Linux Chromium otherwise consumes the next tap
+      // to stop inertia instead of dispatching a click (even on a non-scrolling canvas).
+      if (!cancel) await page.waitForTimeout(100);
     }
     await cdp.send('Input.dispatchTouchEvent', { type: cancel ? 'touchCancel' : 'touchEnd', touchPoints: [] });
   } finally { await cdp.detach(); }
@@ -38,7 +42,7 @@ async function fits(page: Page) {
 }
 
 test('touch gallery: long press opens actions without navigating; tap to file or open', async ({ page, context }) => {
-  await signIn(context, 'tablet-library@example.com');
+  await signIn(context, `tablet-library-${test.info().repeatEachIndex}@example.com`);
   const { slug } = await createArtifact(context.request, { title: 'Launch metrics', type: 'text/markdown', content: '# Test' });
   const result = await context.request.post('/api/v1/folders', { headers: { origin: APP_ORIGIN }, data: { name: 'Northstar' } });
   const folder = (await result.json()).folder;
@@ -57,7 +61,10 @@ test('touch gallery: long press opens actions without navigating; tap to file or
   await cover.tap();
   await expect(page).toHaveURL(`${APP_ORIGIN}/a/${slug}`);
   await page.getByTestId('workspace-library-link').tap();
+  // The toolbar moves when the Owned results and guide toggle replace the skeleton.
+  await expect(card.getByTestId('artifact-folder-badge')).toHaveText('Northstar');
   await page.getByTestId('library-folders-toggle').tap();
+  await expect(page.getByRole('dialog', { name: 'Folders' })).toBeVisible();
   await page.getByTestId(`folder-actions-${folder.id}`).tap();
   await page.getByRole('menuitem', { name: 'Move folder to…' }).tap();
   await page.getByRole('menuitem', { name: 'Launches', exact: true }).tap();
@@ -233,6 +240,10 @@ test('Excalidraw receives a finger stroke and publishes the resulting shape', as
   }).toContain('rectangle');
   await page.getByTestId('save-named-version').tap();
   await expect(page.getByRole('status').filter({ hasText: 'Saved v2' })).toBeVisible();
+  const saved = await context.request.get(`/api/v1/artifacts/${slug}/versions/2`);
+  expect(saved.status()).toBe(200);
+  const { version } = await saved.json();
+  expect(JSON.parse(version.content).elements).toContainEqual(expect.objectContaining({ type: 'rectangle' }));
   await fits(page);
   expect(blocked).toEqual([]);
 });
