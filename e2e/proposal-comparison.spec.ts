@@ -94,12 +94,14 @@ test.describe('proposal comparison', () => {
     await expect(stagedBody).not.toContainText('live-marker');
 
     // Both captions are labelled and carry the exact digest of their payload.
-    await expect(preview(page).getByTestId('proposal-comparison-base')).toContainText('Base v1');
+    await expect(preview(page).getByTestId('proposal-comparison-base')).toContainText('Current · v1');
     await expect(preview(page).getByTestId('proposal-comparison-staged')).toContainText('Proposed');
     await expect(preview(page).getByTestId('proposal-comparison-digest-base')).toContainText('sha256:');
     await expect(preview(page).getByTestId('proposal-comparison-digest-staged')).toContainText('sha256:');
 
-    // Inferred use is labelled as inference and separated from inherited declarations.
+    // Inferred use is labelled as inference and separated from inherited declarations. The
+    // diagnostics stay collapsed behind one disclosure in the refined review.
+    await preview(page).getByTestId('proposal-technical').locator('summary').click();
     const inferred = preview(page).getByTestId('proposal-comparison-inferred');
     await expect(inferred).toContainText('not a declaration');
     await expect(inferred).toContainText('window.curio.ai.complete');
@@ -131,6 +133,14 @@ test.describe('proposal comparison', () => {
 
     // Responsive narrow layout: the two labelled sides stack instead of shrinking side by side.
     await page.setViewportSize({ width: 700, height: 900 });
+    // The context pane that auto-opened on the wide reader becomes a modal below its breakpoint;
+    // close it so the stacked review stays reachable (the page owns Escape, which leaves dialogs).
+    const commentsDialog = page.getByRole('dialog', { name: 'Comments' });
+    const commentsModalOpen = await commentsDialog.waitFor({ state: 'visible', timeout: 2_000 }).then(() => true).catch(() => false);
+    if (commentsModalOpen) {
+      await commentsDialog.getByRole('button', { name: 'Close Comments' }).click();
+      await expect(commentsDialog).toHaveCount(0);
+    }
     const baseBox = await preview(page).getByTestId('proposal-comparison-base').boundingBox();
     const stagedBox = await preview(page).getByTestId('proposal-comparison-staged').boundingBox();
     expect(baseBox).not.toBeNull();

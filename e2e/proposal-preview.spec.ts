@@ -265,7 +265,7 @@ test.describe('proposal preview and startup checks', () => {
     await expectOpaqueOrigin(stagedBody);
     await expect(preview(page).getByTestId('proposal-comparison-status-base')).toHaveAttribute('data-state', 'ready');
     await expect(preview(page).getByTestId('proposal-comparison-status-staged')).toHaveAttribute('data-state', 'ready');
-    await expect(preview(page)).toContainText('Base v1');
+    await expect(preview(page)).toContainText('Current · v1');
 
     await runAndRecord(page);
     await expect(preview(page).getByTestId('checks-report-desktop')).toHaveAttribute('data-outcome', 'pass');
@@ -442,8 +442,8 @@ test.describe('proposal preview and startup checks', () => {
     await expect(sideBody(page, 'staged', 'origin').getByTestId('quick-marker')).toBeVisible();
     await expect(drawer(page)).not.toContainText('slow-marker');
 
-    // Closing the drawer tears the frames down; reopening starts the exact comparison again.
-    await drawer(page).getByLabel('Close proposals drawer').click();
+    // Closing the review tears the frames down; reopening starts the exact comparison again.
+    await drawer(page).getByRole('button', { name: 'Back to artifact' }).click();
     await expect(drawer(page)).toHaveCount(0);
     await page.getByTestId('proposals-button').click();
     await expect(drawer(page)).toBeVisible();
