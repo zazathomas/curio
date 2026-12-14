@@ -1,0 +1,376 @@
+/*
+ * Refined sharing surfaces (invitations, grants, public access & governance).
+ *
+ * Split out of the combined review/share stylesheet as a pure move. The share view reuses the shared
+ * `.rs-*` action shapes and small primitives defined in `review.css`, so `ShareDialog`
+ * imports both files; everything here references the Refined tokens from `styles.css`.
+ *
+ * Layout intent: the invitation (email, role, duration, primary action, people) sits in the
+ * main column and every advanced control stays available in a labelled, collapsible panel.
+ */
+
+/* ------------------------------------------------------------------------- */
+/* Share dialog                                                               */
+/* ------------------------------------------------------------------------- */
+
+.rs-share {
+  display: flex;
+  flex-direction: column;
+  max-height: 92dvh;
+  overflow: hidden;
+  border: 1px solid var(--color-line-strong);
+  background: var(--color-surface);
+  color: var(--color-ink);
+}
+
+.rs-share-head {
+  display: flex;
+  align-items: flex-start;
+  gap: 1rem;
+  padding: 1.25rem 1.5rem 1rem;
+  border-bottom: 1px solid var(--color-line);
+  background: var(--color-surface);
+}
+
+.rs-share-title {
+  margin: 0.15rem 0 0;
+  font-size: 1.25rem;
+  font-weight: 600;
+  letter-spacing: -0.02em;
+  color: var(--color-ink);
+}
+
+.rs-share-context {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.3rem 0.5rem;
+  margin: 0.45rem 0 0;
+  font-size: 0.8125rem;
+  color: var(--color-muted);
+}
+
+.rs-share-context strong {
+  font-weight: 600;
+  color: var(--color-ink);
+  min-width: 0;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  overflow: hidden;
+}
+
+.rs-share-invitations { max-width: 42rem; margin-inline: auto; }
+.rs-share :is(.rs-error, .rs-notice) { overflow-wrap: anywhere; max-height: 25dvh; overflow-y: auto; }
+.rs-people:empty { display: none; }
+
+.rs-share-body {
+  min-height: 0;
+  overflow-y: auto;
+  padding: 1.25rem 1.5rem 1.5rem;
+}
+
+.rs-share-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 1.25rem;
+  align-items: start;
+}
+
+@media (min-width: 920px) {
+  .rs-share-grid {
+    grid-template-columns: minmax(0, 1.55fr) minmax(18rem, 1fr);
+  }
+}
+
+.rs-share-main,
+.rs-share-side {
+  display: flex;
+  min-width: 0;
+  flex-direction: column;
+  gap: 1rem;
+}
+
+.rs-card {
+  min-width: 0;
+  padding: 1rem 1.1rem;
+  border: 1px solid var(--color-line);
+  border-radius: var(--radius-card);
+  background: var(--color-surface);
+}
+
+.rs-card-title {
+  margin: 0;
+  font-size: 0.9375rem;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+  color: var(--color-ink);
+}
+
+.rs-card-note {
+  margin: 0.3rem 0 0;
+  font-size: 0.75rem;
+  line-height: 1.5;
+  color: var(--color-muted);
+}
+
+.rs-invite-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 0.75rem;
+  margin-top: 0.85rem;
+}
+
+@media (min-width: 600px) {
+  .rs-invite-grid {
+    grid-template-columns: minmax(0, 1.7fr) minmax(7.5rem, 0.7fr) minmax(8.5rem, 0.85fr);
+  }
+
+  .rs-invite-grid > .rs-field-wide {
+    grid-column: 1 / -1;
+  }
+}
+
+.rs-field {
+  display: flex;
+  min-width: 0;
+  flex-direction: column;
+  gap: 0.3rem;
+}
+
+.rs-field > label,
+.rs-field-label {
+  font-size: 0.8125rem;
+  font-weight: 500;
+  color: var(--color-ink);
+}
+
+.rs-input {
+  width: 100%;
+  min-width: 0;
+  padding: 0.5rem 0.65rem;
+  border: 1px solid var(--color-line-strong);
+  border-radius: var(--radius-control);
+  background: var(--color-surface);
+  color: var(--color-ink);
+  font-size: 0.875rem;
+}
+
+.rs-input:focus-visible {
+  outline: 2px solid var(--color-accent);
+  outline-offset: 1px;
+}
+
+.rs-hint {
+  margin: 0;
+  font-size: 0.75rem;
+  line-height: 1.5;
+  color: var(--color-muted);
+}
+
+.rs-role-hint {
+  margin: 0.7rem 0 0;
+  padding: 0.55rem 0.7rem;
+  border-left: 2px solid var(--color-primary);
+  background: var(--color-primary-soft);
+  font-size: 0.8125rem;
+  line-height: 1.5;
+  color: var(--color-ink-soft);
+}
+
+.rs-invite-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.6rem 0.75rem;
+  margin-top: 0.85rem;
+}
+
+.rs-notice,
+.rs-error {
+  margin: 0;
+  padding: 0.6rem 0.75rem;
+  border: 1px solid transparent;
+  border-radius: var(--radius-control);
+  font-size: 0.8125rem;
+  line-height: 1.5;
+}
+
+.rs-notice {
+  border-color: var(--color-success);
+  background: var(--color-success-soft);
+  color: var(--color-success);
+}
+
+.rs-error {
+  border-color: var(--color-danger);
+  background: var(--color-danger-soft);
+  color: var(--color-danger);
+}
+
+.rs-people {
+  margin: 0.75rem 0 0;
+  padding: 0;
+  list-style: none;
+  overflow: hidden;
+  border: 1px solid var(--color-line);
+  border-radius: var(--radius-card);
+}
+
+.rs-people > li {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.4rem 0.6rem;
+  padding: 0.65rem 0.8rem;
+  font-size: 0.875rem;
+}
+
+.rs-people > li + li {
+  border-top: 1px solid var(--color-line);
+}
+
+.rs-people-name {
+  min-width: 0;
+  flex: 1;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.rs-revoke {
+  padding: 0.2rem 0.35rem;
+  border: 0;
+  background: transparent;
+  color: var(--color-danger);
+  font-size: 0.75rem;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
+.rs-advanced {
+  border: 1px solid var(--color-line);
+  border-radius: var(--radius-card);
+  background: var(--color-surface);
+}
+
+.rs-advanced > summary {
+  cursor: pointer;
+  padding: 0.8rem 1rem;
+  font-size: 0.875rem;
+  font-weight: 600;
+  color: var(--color-ink);
+  list-style-position: inside;
+}
+
+.rs-advanced[open] > summary {
+  border-bottom: 1px solid var(--color-line);
+}
+
+.rs-advanced-body {
+  display: flex;
+  flex-direction: column;
+  gap: 0.15rem;
+  padding: 0.35rem 1rem 1rem;
+}
+
+.rs-option {
+  display: flex;
+  align-items: flex-start;
+  gap: 0.55rem;
+  padding: 0.55rem 0;
+  font-size: 0.875rem;
+}
+
+.rs-option + .rs-option {
+  border-top: 1px solid var(--color-line);
+}
+
+.rs-option input[type='checkbox'] {
+  flex: none;
+  width: 1rem;
+  height: 1rem;
+  margin-top: 0.15rem;
+  accent-color: var(--color-primary);
+}
+
+.rs-option-text {
+  min-width: 0;
+}
+
+.rs-option-title {
+  font-weight: 500;
+  color: var(--color-ink);
+}
+
+.rs-option-desc {
+  display: block;
+  margin-top: 0.15rem;
+  font-size: 0.75rem;
+  line-height: 1.5;
+  color: var(--color-muted);
+}
+
+.rs-option[data-disabled='true'] {
+  opacity: 0.6;
+}
+
+.rs-option[data-disabled='true'] .rs-option-title {
+  color: var(--color-muted);
+}
+
+.rs-subfield {
+  margin: 0.6rem 0 0 1.55rem;
+  padding-left: 0.75rem;
+  border-left: 2px solid var(--color-line-strong);
+}
+
+.rs-snippet {
+  max-height: 8rem;
+  margin: 0.5rem 0 0;
+  overflow: auto;
+  padding: 0.5rem;
+  border-radius: var(--radius-control);
+  background: var(--color-surface-weak);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--color-ink);
+}
+
+.rs-capabilities {
+  margin: 0.6rem 0 0;
+  font-size: 0.75rem;
+  line-height: 1.5;
+  color: var(--color-muted);
+}
+
+.rs-storage {
+  margin-top: 0.6rem;
+  padding: 0.55rem 0.7rem;
+  border: 1px solid var(--color-warning);
+  border-radius: var(--radius-control);
+  background: var(--color-warning-soft);
+  font-size: 0.75rem;
+  line-height: 1.5;
+  color: var(--color-warning);
+}
+
+@media (max-width: 640px), (max-height: 500px) {
+  .rs-advanced { margin-top: 0; }
+  .rs-share .rs-input { font-size: 1rem; }
+}
+
+@media (max-height: 500px) {
+  .rs-share-head .rs-eyebrow { display: none; }
+  .rs-share .rs-share-head { padding-block: 0.5rem; }
+}
+
+/* Phones: full-bleed share surface. */
+@media (max-width: 640px) {
+  .rs-share-head {
+    padding: 1rem 1rem 0.85rem;
+  }
+
+  .rs-share-body {
+    padding: 1rem;
+  }
+}
