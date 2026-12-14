@@ -1254,6 +1254,17 @@ export function ArtifactPage({ me }: ArtifactPageProps) {
                 pressed={activityOpen}
                 onSelect={() => setActivityOpen(true)}
               />
+              {!artifact.public ? (
+                <ToolbarMenuEntry
+                  label="Comments"
+                  icon={<MessageSquare className="h-4 w-4" />}
+                  testId="comments-button"
+                  count={openCommentsCount}
+                  pressed={commentsOpen}
+                  shortcut="c"
+                  onSelect={toggleComments}
+                />
+              ) : null}
               <div
                 className="flex items-center gap-2 px-2.5 py-1.5"
                 onClick={(event) => event.stopPropagation()}

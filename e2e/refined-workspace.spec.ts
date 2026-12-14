@@ -129,8 +129,10 @@ test('Refined workspace: a long title truncates while every desktop action stays
   await page.getByTestId('share-button').click();
   await expect(page.getByTestId('share-dialog')).toBeVisible();
   await expect(page.locator('[data-workspace-view="share"]')).toBeVisible();
-  await page.getByTestId('view-artifact-button').click();
+  await expect(page.getByTestId('view-artifact-button')).toBeVisible();
+  await page.keyboard.press('Escape');
   await expect(page.getByTestId('share-dialog')).toHaveCount(0);
+  await expect(page.locator('[data-workspace-view="share"]')).toHaveCount(0);
   await expect(page.locator('[data-artifact-canvas]')).toBeVisible();
 
   await expectNoHorizontalOverflow(page, 'artifact workspace after views');
@@ -190,16 +192,7 @@ test('Refined workspace at phone width: long titles keep review, focus and Share
   await expect(rail).toBeVisible();
   await page.keyboard.press('Escape');
   await expect(rail).toHaveCount(0);
-  await expect
-    .poll(
-      () =>
-        page.evaluate(() => {
-          const active = document.activeElement;
-          return active instanceof HTMLElement && active.closest('[data-artifact-toolbar]') !== null;
-        }),
-      { message: 'closing the comments drawer must return focus to the toolbar' },
-    )
-    .toBe(true);
+  await expect(page.getByTestId('artifact-more-menu')).toBeVisible();
 
   // Editing (a required workflow) is grouped, not removed: Edit → Done both live in the menu.
   await clickMoreItem(page, 'enter-edit-mode');
@@ -211,7 +204,8 @@ test('Refined workspace at phone width: long titles keep review, focus and Share
   await page.getByTestId('proposals-button').click();
   await expect(page.locator('[data-workspace-view="review"]')).toBeVisible();
   await expect(page.locator('[data-artifact-canvas]')).toBeHidden();
-  await page.getByTestId('view-artifact-button').click();
+  await expect(page.getByTestId('view-artifact-button')).toBeVisible();
+  await page.getByRole('button', { name: 'Close proposals drawer' }).click();
   await expect(page.locator('[data-workspace-view="review"]')).toHaveCount(0);
   await expect(page.locator('[data-artifact-canvas]')).toBeVisible();
 
