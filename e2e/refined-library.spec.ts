@@ -3,7 +3,8 @@ import { APP_ORIGIN, createArtifact, signIn } from './helpers';
 
 /**
  * Refined library browser checks: the shell rail (navigation + folders), the 3/2/1
- * grid, the table's folder hierarchy, and responsive reachability at 390/1024/1440.
+ * grid with its design cards, the list view's thumbnail rows, the animated results
+ * region and responsive reachability at 390/1024/1440.
  *
  * The suite seeds artifacts through the API and then asserts on the *live* summaries
  * the gallery already fetched — never on simulated data or per-card content requests.
@@ -35,7 +36,7 @@ async function seedLibrary(
   return { folderId, slugs };
 }
 
-/** Fail loudly on any horizontal overflow (390 includes the mobile folders control). */
+/** Fail loudly on any horizontal overflow (390 includes the mobile chip row). */
 async function expectNoHorizontalOverflow(page: Page): Promise<void> {
   const overflow = await page.evaluate(
     () => document.documentElement.scrollWidth - document.documentElement.clientWidth,
@@ -54,19 +55,23 @@ test.describe('Refined library at 390, 1024 and 1440', () => {
       // Search and Create lead the page, above setup/filters/counts.
       const search = page.getByLabel('Search artifacts');
       await expect(search).toBeVisible();
+      await expect(search).toHaveAttribute('placeholder', 'Find an artifact…');
       await expect(page.getByTestId('library-create')).toBeVisible();
       await expect(page.getByRole('heading', { name: 'Artifacts' })).toBeVisible();
+      await expect(page.getByTestId('library-breadcrumb')).toContainText('Library');
 
       await search.fill('Release brief');
       await expect(page.getByRole('link', { name: 'Release brief', exact: true })).toBeVisible();
-      await expect(page.getByTestId('library-count')).toHaveText('1 shown');
+      await expect(page.getByTestId('library-count')).toContainText('1 artifacts');
+      await expect(page.getByTestId('library-count')).toContainText('1 shown');
       await expectNoHorizontalOverflow(page);
 
       // Folders are reachable: in the rail on desktop, behind a control on small screens.
       if (width >= 1024) {
         await expect(page.getByTestId('folder-tree')).toBeVisible();
-        await expect(page.getByTestId('library-folders-toggle')).toBeHidden();
+        await expect(page.getByTestId('library-folders-toggle')).toHaveCount(0);
       } else {
+        await expect(page.getByTestId('library-filters')).toBeVisible();
         await expect(page.getByTestId('library-folders-toggle')).toBeVisible();
         await page.getByTestId('library-folders-toggle').click();
         const drawer = page.getByRole('dialog', { name: 'Folders' });
@@ -75,7 +80,7 @@ test.describe('Refined library at 390, 1024 and 1440', () => {
         await drawer.getByPlaceholder('New folder name').fill('Small screens');
         await drawer.getByRole('button', { name: 'Create folder' }).click();
         await expect(page).toHaveURL(/\?folder=/);
-        await expect(page.getByTestId('library-breadcrumb')).toContainText('Small screens');
+        await expect(page.getByRole('heading', { name: 'Small screens' })).toBeVisible();
         await expectNoHorizontalOverflow(page);
       }
 
@@ -113,6 +118,14 @@ test.describe('Refined library at 390, 1024 and 1440', () => {
       expect(new Set(boxes.slice(0, columns).map((box) => Math.round(box.width))).size).toBe(1);
       if (columns > 1) expect(boxes[0]!.x).toBeLessThan(boxes[1]!.x);
 
+      // The cards carry the design geometry: 7px corners and a 2.12:1 artwork band.
+      const design = await cards.first().evaluate((node) => ({
+        radius: getComputedStyle(node).borderRadius,
+        artwork: getComputedStyle(node.querySelector('.library-artwork')!).aspectRatio,
+      }));
+      expect(design.radius).toBe('7px');
+      expect(design.artwork).toBe(columns === 1 ? '2.45 / 1' : '2.12 / 1');
+
       // Decorative artwork is type-specific and painted from summary data.
       const artwork = page.getByTestId('artifact-artwork');
       await expect(artwork).toHaveCount(SEED.length);
@@ -120,6 +133,13 @@ test.describe('Refined library at 390, 1024 and 1440', () => {
         nodes.map((node) => node.getAttribute('data-artwork-variant')),
       );
       expect(variants).toEqual(expect.arrayContaining(['markdown', 'csv', 'html', 'react']));
+
+      // Card hover applies the shared lift (shadow + 2px translate) outside reduced motion.
+      const card = cards.first();
+      await card.hover();
+      await expect
+        .poll(() => card.evaluate((node) => getComputedStyle(node).transform))
+        .not.toBe('none');
       await expectNoHorizontalOverflow(page);
       await context.close();
     }
@@ -134,8 +154,9 @@ test.describe('Refined library at 390, 1024 and 1440', () => {
     const nav = page.getByRole('navigation', { name: 'Primary' });
     const toggle = nav.getByTestId('nav-collapse-toggle');
     const railWidth = async (): Promise<number> => (await nav.boundingBox())?.width ?? 0;
-    await expect.poll(railWidth).toBeGreaterThanOrEqual(180);
-    await expect.poll(railWidth).toBeLessThanOrEqual(210);
+    // The Refined rail is 195px at wide widths and 176px in the 900–1130px band.
+    await expect.poll(railWidth).toBeGreaterThanOrEqual(170);
+    await expect.poll(railWidth).toBeLessThanOrEqual(200);
 
     await toggle.click();
     await expect(nav).toHaveAttribute('data-collapsed', 'true');
@@ -155,17 +176,15 @@ test.describe('Refined library at 390, 1024 and 1440', () => {
     await expect(nav).toHaveAttribute('data-collapsed', 'true');
     await expect.poll(railWidth).toBeLessThanOrEqual(70);
     await nav.getByRole('button', { name: 'Expand navigation' }).click();
-    await expect.poll(railWidth).toBeGreaterThanOrEqual(180);
+    await expect.poll(railWidth).toBeGreaterThanOrEqual(170);
     await expectNoHorizontalOverflow(page);
     await context.close();
   });
 
-  test('table view carries folder hierarchy, preserves DnD data, and the view/scope survive reload', async ({
-    browser,
-  }) => {
+  test('list view shows thumbnail rows and keeps selection, bulk actions and sorting', async ({ browser }) => {
     const context = await browser.newContext({ viewport: { width: 1280, height: 900 } });
     const page = await context.newPage();
-    const { folderId, slugs } = await seedLibrary(context, 'refined-table@example.com');
+    const { folderId, slugs } = await seedLibrary(context, 'refined-list@example.com');
     const slug = slugs[0]!;
     const moved = await context.request.patch(`/api/v1/artifacts/${slug}/folder`, {
       data: { folder_id: folderId },
@@ -174,22 +193,99 @@ test.describe('Refined library at 390, 1024 and 1440', () => {
     expect(moved.ok(), await moved.text()).toBeTruthy();
 
     await page.goto('/');
-    await page.getByRole('button', { name: '☰ Table view' }).click();
+    await page.getByRole('button', { name: 'List view' }).click();
     await expect(page.getByTestId('gallery-table')).toBeVisible();
     const row = page.getByTestId(`artifact-row-${slug}`);
     await expect(row).toBeVisible();
+    await expect(row.locator('.fileRow-thumb .library-artwork')).toBeVisible();
     await expect(row.getByTestId('artifact-folder-badge')).toHaveText('Release notes');
     await expect(row).toHaveAttribute('draggable', 'true');
+
+    // Sorting is a compact select in the list toolbar.
+    await page.getByLabel('Sort artifacts').click();
+    await page.getByRole('menuitem', { name: 'Title A–Z' }).click();
+    await expect(page.getByTestId('gallery-table').locator('li.fileRow').first()).toContainText('Launch page');
+
+    // Selection keeps the bulk action bar.
+    await page.getByTestId('gallery-table').getByRole('checkbox', { name: 'Select Release brief' }).check();
+    const bulkBar = page.getByTestId('bulk-action-bar');
+    await expect(bulkBar).toBeVisible();
+    await expect(bulkBar).toContainText('1 selected');
+    await bulkBar.getByRole('button', { name: 'Clear selection' }).click();
+    await expect(bulkBar).toHaveCount(0);
 
     // The view and scope are URL/localStorage-backed, not layout state.
     await page.reload();
     await expect(page.getByTestId('gallery-table')).toBeVisible();
-    await expect(page.getByRole('button', { name: '☰ Table view' })).toHaveAttribute('aria-pressed', 'true');
+    await expect(page.getByRole('button', { name: 'List view' })).toHaveAttribute('aria-pressed', 'true');
 
     await page.goto('/?scope=shared');
     await page.reload();
-    await expect(page.getByRole('tab', { name: 'Shared with me' })).toHaveAttribute('aria-selected', 'true');
+    await expect(page.getByRole('heading', { name: 'Shared with me' })).toBeVisible();
     await expect(page.getByTestId('library-breadcrumb')).toContainText('Library');
+    await context.close();
+  });
+
+  test('rail links drive the gallery state through URL params', async ({ browser }) => {
+    const context = await browser.newContext({ viewport: { width: 1440, height: 900 } });
+    const page = await context.newPage();
+    const { folderId, slugs } = await seedLibrary(context, 'refined-url@example.com');
+
+    // Star one artifact through the API, then land on the rail's Starred link.
+    const starred = await context.request.post(`/api/v1/artifacts/${slugs[1]}/star`, {
+      headers: { origin: APP_ORIGIN },
+    });
+    expect(starred.ok(), await starred.text()).toBeTruthy();
+
+    await page.goto('/?starred=1');
+    await expect(page.getByRole('heading', { name: 'Starred' })).toBeVisible();
+    await expect(page.getByTestId(/^artifact-card-/)).toHaveCount(1);
+    await expect(page.getByTestId(`artifact-card-${slugs[1]}`)).toBeVisible();
+
+    await page.goto('/?scope=shared');
+    await expect(page.getByRole('heading', { name: 'Shared with me' })).toBeVisible();
+
+    await page.goto(`/?folder=${folderId}`);
+    await expect(page.getByRole('heading', { name: 'Release notes' })).toBeVisible();
+    await expect(page.getByTestId('library-breadcrumb')).toContainText('Library');
+
+    // The Filters popover toggles the same starred param.
+    await page.goto('/');
+    await page.getByTestId('gallery-filters-toggle').click();
+    const filters = page.getByRole('dialog', { name: 'Filters' });
+    await expect(filters).toBeVisible();
+    await filters.getByRole('button', { name: 'Starred' }).click();
+    await expect(page).toHaveURL(/starred=1/);
+    await expect(page.getByRole('heading', { name: 'Starred' })).toBeVisible();
+    await page.keyboard.press('Escape');
+    await expect(filters).toHaveCount(0);
+    await context.close();
+  });
+
+  test('the results region replays its enter animation and stops under reduced motion', async ({ browser }) => {
+    const context = await browser.newContext({ viewport: { width: 1440, height: 900 } });
+    const page = await context.newPage();
+    await seedLibrary(context, 'refined-motion@example.com');
+    await page.goto('/');
+
+    const region = page.locator('.curio-screen.library-results');
+    await expect(region).toBeVisible();
+    expect(await region.evaluate((node) => getComputedStyle(node).animationName)).not.toBe('none');
+
+    // A view change re-keys the region, so the animation plays again on a fresh node.
+    await region.evaluate((node) => {
+      (node as HTMLElement).dataset.probe = '1';
+    });
+    await page.getByRole('button', { name: 'List view' }).click();
+    await expect(page.locator('.curio-screen.library-results[data-probe="1"]')).toHaveCount(0);
+    await expect(page.locator('.curio-screen.library-results')).toBeVisible();
+
+    // The reduced-motion kill-switch disables the screen-enter animation outright.
+    await page.emulateMedia({ reducedMotion: 'reduce' });
+    await page.getByRole('button', { name: 'Grid view' }).click();
+    await expect
+      .poll(() => page.locator('.curio-screen.library-results').evaluate((node) => getComputedStyle(node).animationName))
+      .toBe('none');
     await context.close();
   });
 
@@ -208,8 +304,29 @@ test.describe('Refined library at 390, 1024 and 1440', () => {
     await page.goto('/');
     await expect(page.getByTestId(/^artifact-card-/)).toHaveCount(SEED.length);
     await page.evaluate(() => window.scrollTo(0, document.body.scrollHeight));
-    await expect(page.getByTestId('library-count')).toHaveText('4 shown');
+    await expect(page.getByTestId('library-count')).toContainText('4 shown');
     expect(contentRequests).toEqual([]);
+    await context.close();
+  });
+
+  test('small screens get a scrolling chip row instead of the rail', async ({ browser }) => {
+    const context = await browser.newContext({ viewport: { width: 390, height: 844 } });
+    const page = await context.newPage();
+    await seedLibrary(context, 'refined-chips@example.com');
+    await page.goto('/');
+
+    await expect(page.getByTestId('primary-nav-rail')).toBeHidden();
+    const chips = page.getByTestId('library-filters');
+    await expect(chips).toBeVisible();
+    for (const name of ['All', 'Starred', 'Shared', 'In review', 'Release notes']) {
+      await expect(chips.getByRole('link', { name, exact: true })).toBeVisible();
+    }
+    // The chip row scrolls horizontally instead of forcing page-level overflow.
+    expect(await chips.evaluate((node) => getComputedStyle(node).overflowX)).toBe('auto');
+    await chips.getByRole('link', { name: 'Starred', exact: true }).click();
+    await expect(page).toHaveURL(/\?starred=1$/);
+    await expect(page.getByRole('heading', { name: 'Starred' })).toBeVisible();
+    await expectNoHorizontalOverflow(page);
     await context.close();
   });
 

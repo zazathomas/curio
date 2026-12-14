@@ -5,7 +5,8 @@
  *
  * One sample is a fresh browser context (empty HTTP cache) that navigates to `/` with a
  * 101-item library. Through the DevTools protocol we record every same-origin script request
- * the browser had started before the gallery's first page of rows was in the DOM, then:
+ * the browser had started before the Refined grid's first page of cards (20 `artifact-card-*`
+ * nodes) was in the DOM, then:
  *  - `transfer_bytes`: `Network.loadingFinished.encodedDataLength`, the encoded body plus
  *    response headers that crossed the wire (gzip is negotiated from Chromium's
  *    `Accept-Encoding` by the app's own response compression, not by this fixture);
@@ -22,6 +23,7 @@ const OWNER = 'perf-transfer-owner@example.com';
 const LIBRARY_SIZE = 101;
 /** Rows in the first page of gallery results. */
 const USABLE_ROWS = 20;
+/** The gallery's first page is a grid of cards (the list view reuses the same rows). */
 const gate = process.env.CURIO_PERF_GATE === '1';
 const SAMPLES = Number(process.env.CURIO_PERF_SAMPLES ?? (gate ? 5 : 1));
 if (!Number.isSafeInteger(SAMPLES) || SAMPLES < (gate ? 5 : 1)) {
