@@ -91,7 +91,9 @@ test.describe('web flows (WEB-1..WEB-8, ED-1, VS-4, RD-7, HL-2)', () => {
     await expect(page.locator('h1').first()).toHaveText('Rollout plan');
     await expect(page.locator('.prose')).toContainText('First draft.');
 
-    // Enter explicit edit mode to open the live TipTap collaboration editor, then save v2.
+    // Enter explicit edit mode (from the More menu) to open the live TipTap
+    // collaboration editor, then save v2.
+    await page.getByTestId('artifact-more-menu').click();
     await page.getByTestId('enter-edit-mode').click();
     const editor = page.getByRole('textbox', { name: 'Collaborative Markdown editor' });
     await expect(editor).toBeVisible();
@@ -122,7 +124,9 @@ test.describe('web flows (WEB-1..WEB-8, ED-1, VS-4, RD-7, HL-2)', () => {
     await page.getByRole('button', { name: 'Create artifact' }).click();
     await expect(page).toHaveURL(/\/a\//);
 
-    await page.getByRole('button', { name: 'Edit', exact: true }).click();
+    // Edit lives in the single More menu; the grid opens in place.
+    await page.getByTestId('artifact-more-menu').click();
+    await page.getByTestId('enter-edit-mode').click();
     const cell = page.getByLabel('Row 1 column 1');
     await cell.fill('billing');
     await page.getByRole('button', { name: /Save as v2/ }).click();
@@ -255,15 +259,15 @@ test.describe('web flows (WEB-1..WEB-8, ED-1, VS-4, RD-7, HL-2)', () => {
     const alreadyDenied = page.getByText('This request was already denied.');
     const decision = page.getByRole('status');
     await page.goto(confirmationPath);
-    await expect(page.getByRole('button', { name: 'Deny' })).toBeEnabled();
+    await expect(page.getByRole('button', { name: 'Deny', exact: true })).toBeEnabled();
     await expect(alreadyDenied).toHaveCount(0);
 
     await submitDecision(page, confirmationPath.split('/').pop() ?? '', 'Deny');
     await expect(decision).toContainText('Denied. Nothing was changed.');
     // Exactly one outcome is shown: no stacked "already denied" notice and no decision controls.
     await expect(alreadyDenied).toHaveCount(0);
-    await expect(page.getByRole('button', { name: 'Approve' })).toHaveCount(0);
-    await expect(page.getByRole('button', { name: 'Deny' })).toHaveCount(0);
+    await expect(page.getByRole('button', { name: 'Approve', exact: true })).toHaveCount(0);
+    await expect(page.getByRole('button', { name: 'Deny', exact: true })).toHaveCount(0);
 
     // The queued share was never executed: no grant and no open pending invite.
     const sharing = await context.request.get(`/api/v1/artifacts/${slug}/sharing`);
@@ -276,11 +280,12 @@ test.describe('web flows (WEB-1..WEB-8, ED-1, VS-4, RD-7, HL-2)', () => {
     expect(view.pending_invites).toHaveLength(0);
 
     // A fresh visit reports the recorded resolution instead of this browser session's decision.
+    // Name matching stays exact: the rail's account button is "Account menu for owner-deny@…".
     await page.reload();
     await expect(alreadyDenied).toBeVisible();
     await expect(page.getByText('Denied. Nothing was changed.')).toHaveCount(0);
-    await expect(page.getByRole('button', { name: 'Approve' })).toHaveCount(0);
-    await expect(page.getByRole('button', { name: 'Deny' })).toHaveCount(0);
+    await expect(page.getByRole('button', { name: 'Approve', exact: true })).toHaveCount(0);
+    await expect(page.getByRole('button', { name: 'Deny', exact: true })).toHaveCount(0);
   });
 
   test('operator disables public links and the public artifact is reconciled with a verified audit chain', async ({ page, context }) => {
@@ -292,10 +297,21 @@ test.describe('web flows (WEB-1..WEB-8, ED-1, VS-4, RD-7, HL-2)', () => {
     await page.getByRole('button', { name: 'Create artifact' }).click();
     await expect(page).toHaveURL(/\/a\//);
     const slug = new URL(page.url()).pathname.split('/')[2] ?? '';
+    // Share is an in-page view: the invitation leads, and public access sits in the
+    // collapsed "Public access & governance" section.
     await page.getByRole('button', { name: 'Share' }).click();
-    await page.getByLabel('Public link').check();
+    const share = page.getByTestId('share-dialog');
+    await expect(share).toBeVisible();
+    // Inline view: preview card beside the sharing panel, invitation first.
+    await expect(page.locator('[data-workspace-view="share"]')).toBeVisible();
+    await expect(share.getByTestId('share-preview')).toBeVisible();
+    await expect(share.getByTestId('share-panel').getByTestId('share-role-hint')).toContainText('Reads the artifact');
+    await expect(page.getByTestId('share-artifact-context')).toContainText('Private');
+    await share.getByTestId('share-advanced').locator('summary').click();
+    await share.getByLabel('Public link').check();
     await expect(page.getByTestId('share-artifact-context')).toContainText('Public link on');
-    await page.getByRole('button', { name: 'Close' }).click();
+    await page.getByRole('button', { name: 'Close sharing' }).click();
+    await expect(share).toHaveCount(0);
 
     // Anonymous viewer can open the public link.
     const anonContext = await browserAnonymous(context);
