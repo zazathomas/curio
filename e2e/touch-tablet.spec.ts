@@ -142,16 +142,22 @@ test('slide swipes respect cancellation, vertical scrolling, presentation and ed
   await expect(surface).toContainText('First');
   await stroke(page, await center(surface), -140, 6);
   await expect(surface).toContainText('Second');
-  await expect(page).toHaveURL(/#slide-2$/);
+  await expect(page).toHaveURL(`${APP_ORIGIN}/a/${slug}#slide-2`);
+  await expect(page.getByRole('link', { name: '#slide-2', exact: true })).toHaveAttribute('href', '#slide-2');
   await page.getByRole('button', { name: 'Present', exact: true }).tap();
+  const exit = page.getByRole('button', { name: 'Exit present', exact: true });
+  await expect(exit).toBeVisible();
   await stroke(page, await center(surface), 140, 6);
   await expect(surface).toContainText('First');
-  await page.getByRole('button', { name: 'Exit present' }).tap();
+  await expect(page).toHaveURL(`${APP_ORIGIN}/a/${slug}#slide-1`);
+  await exit.tap();
+  await expect(exit).toBeHidden();
   await page.getByTestId('enter-edit-mode').tap();
   const preview = page.getByTestId('slide-preview');
   await expect(preview).toContainText('First');
   await stroke(page, await center(preview), -140, 0);
   await expect(preview).toContainText('Second');
+  await expect(page.getByTestId('anchor-notice')).toHaveCount(0);
 });
 
 test('board grip moves a card, cancelling and panning outside the grip never commit', async ({ page, context }) => {

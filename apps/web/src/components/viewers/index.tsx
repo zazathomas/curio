@@ -82,10 +82,12 @@ function useRenderDoc(
 
 export interface MarkdownViewerProps {
   content: string;
+  /** A slide owns its URL fragment and height, unlike a standalone document. */
+  slide?: boolean;
 }
 
 /** Sanitized GFM with syntax highlighting, KaTeX math and Mermaid diagrams (RD-1). */
-export function MarkdownViewer({ content }: MarkdownViewerProps) {
+export function MarkdownViewer({ content, slide = false }: MarkdownViewerProps) {
   // `marked` is fetched on demand like highlight.js, KaTeX and Mermaid below, so its cost is
   // only paid by Markdown views. The body mounts once the HTML exists, which keeps the
   // heading-id and anchor-jump effects running against rendered content exactly as before.
@@ -101,13 +103,13 @@ export function MarkdownViewer({ content }: MarkdownViewerProps) {
   }, [content]);
 
   return (
-    <div className="print-surface min-h-[calc(100dvh-3rem)] bg-[var(--color-surface)] px-6 py-8 sm:px-10">
-      {html === null ? null : <MarkdownBody html={html} />}
+    <div className={`print-surface ${slide ? '' : 'min-h-[calc(100dvh-3rem)]'} bg-[var(--color-surface)] px-6 py-8 sm:px-10`}>
+      {html === null ? null : <MarkdownBody html={html} slide={slide} />}
     </div>
   );
 }
 
-function MarkdownBody({ html }: { html: string }) {
+function MarkdownBody({ html, slide }: { html: string; slide: boolean }) {
   const resolveImage = useContext(LocalAssetContext);
   const ref = useRef<HTMLDivElement | null>(null);
 
@@ -212,7 +214,7 @@ function MarkdownBody({ html }: { html: string }) {
   }, [html, resolveImage]);
 
   // CM-6: jump to `window.location.hash` on mount and on every hash change.
-  const missingAnchor = useAnchorJump(() => ref.current, { deps: [html], attempts: 2 });
+  const missingAnchor = useAnchorJump(() => ref.current, { deps: [html, slide], attempts: 2, slide });
 
   return (
     <>
@@ -676,7 +678,7 @@ function SlidesReadOnlyViewer({ content }: { content: string }) {
     (next: number) => {
       const target = Math.min(Math.max(next, 1), slides.length);
       setIndex(target);
-      window.history.replaceState(null, '', `#${slideAnchor(target)}`);
+      window.history.replaceState(window.history.state, '', slideAnchor(target));
     },
     [slides.length],
   );
@@ -754,10 +756,10 @@ function SlidesReadOnlyViewer({ content }: { content: string }) {
           Next
         </button>
         <a
-          href={`#${slideAnchor(current.index)}`}
+          href={slideAnchor(current.index)}
           className="font-mono text-[var(--color-muted)] underline"
         >
-          #{slideAnchor(current.index)}
+          {slideAnchor(current.index)}
         </a>
         <button
           type="button"
@@ -768,7 +770,7 @@ function SlidesReadOnlyViewer({ content }: { content: string }) {
         </button>
       </div>
       <div {...swipe} className={`touch-swipe slides-reader-page ${presenting ? 'mx-auto my-auto w-full max-w-4xl' : 'p-4'}`}>
-        <MarkdownViewer content={withMathPlaceholders(current.markdown)} />
+        <MarkdownViewer slide content={withMathPlaceholders(current.markdown)} />
       </div>
       {current.notes && !presenting ? (
         <div className="border-t border-[var(--color-line)] bg-[var(--color-surface-weak)] px-4 py-3 text-xs text-[var(--color-muted)]">

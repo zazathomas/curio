@@ -160,7 +160,7 @@ test('an authorized editor can invite, without owner controls', async ({ browser
 });
 
 test('mobile search, artwork, review filter, stars, breadcrumbs and toolbar focus work together', async ({ context, page }) => {
-  await signIn(context, 'refined-small@example.com');
+  await signIn(context, `refined-small-${test.info().repeatEachIndex}@example.com`);
   const { slug } = await createArtifact(context.request, { title: 'Launch metrics', type: 'text/markdown', content: '# Launch' });
   await propose(context.request, slug, 'Change', '# Updated');
   await createArtifact(context.request, { title: 'Unrelated', type: 'text/plain', content: 'other' });
@@ -187,13 +187,19 @@ test('mobile search, artwork, review filter, stars, breadcrumbs and toolbar focu
   for (const width of [320, 340, 360, 390, 641, 768]) {
     await page.setViewportSize({ width, height: 740 });
     await expect.poll(() => page.locator('.workspace-toolbar__title-text').evaluate(e => e.clientWidth)).toBeGreaterThan(55);
-    await page.getByTestId('artifact-actions-menu').click({ timeout: 2000 });
+    const actions = page.getByTestId('artifact-actions-menu');
+    await actions.click({ timeout: 2000 });
     await expect(page.getByRole('menu')).toBeVisible();
     await page.keyboard.press('Escape');
+    // Radix restores focus asynchronously. Finish closing before resizing or
+    // moving focus, otherwise the delayed restore can steal the next Enter.
+    await expect(page.getByRole('menu')).toBeHidden();
+    await expect(actions).toBeFocused();
   }
   for (const name of ['proposals-button', 'share-button', 'activity-button']) {
     const trigger = page.getByTestId(name);
     await trigger.focus();
+    await expect(trigger).toBeFocused();
     await page.keyboard.press('Enter');
     await expect(page.getByRole('dialog')).toBeVisible();
     await page.keyboard.press('Escape');

@@ -41,6 +41,8 @@ function safeDecode(value: string): string {
 }
 
 export interface AnchorJumpOptions {
+  /** The deck handles #slide-N; it is not a missing heading in the current slide. */
+  slide?: boolean;
   /** How many times to look for the target before declaring it missing. */
   attempts?: number;
   /** Delay between attempts (content can arrive after mount, e.g. over the collab socket). */
@@ -80,7 +82,7 @@ export function useAnchorJump(
     const run = (): void => {
       if (cancelled) return;
       const raw = window.location.hash.replace(/^#/, '');
-      if (raw.length === 0) {
+      if (raw.length === 0 || (options.slide && /^slide-\d+$/.test(raw))) {
         setMissing(null);
         return;
       }

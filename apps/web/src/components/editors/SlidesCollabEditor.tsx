@@ -132,7 +132,7 @@ export function SlidesCollabEditor({ slug, editable, user, onReadOnly, onAccessR
     (next: number) => {
       const clamped = Math.min(Math.max(next, 1), slides.length);
       setIndex(clamped);
-      window.history.replaceState(null, '', slideAnchor(clamped));
+      window.history.replaceState(window.history.state, '', slideAnchor(clamped));
     },
     [slides.length],
   );
@@ -229,7 +229,7 @@ export function SlidesCollabEditor({ slug, editable, user, onReadOnly, onAccessR
             </a>
           </div>
           <div {...swipe} data-testid="slide-preview" className="touch-swipe min-h-[16rem] p-4">
-            <MarkdownViewer content={withMathPlaceholders(current?.markdown ?? '')} />
+            <MarkdownViewer slide content={withMathPlaceholders(current?.markdown ?? '')} />
           </div>
           <div className="border-t border-[var(--color-line)] p-2 text-xs">
             <label className="block font-medium" htmlFor="slide-notes">
@@ -262,7 +262,7 @@ export function SlidesCollabEditor({ slug, editable, user, onReadOnly, onAccessR
             </button>
           </div>
           <div {...swipe} className="touch-swipe print-surface mx-auto w-full max-w-4xl flex-1 overflow-auto bg-[var(--color-surface)] p-8 text-[var(--color-ink)]">
-            <MarkdownViewer content={withMathPlaceholders(current?.markdown ?? '')} />
+            <MarkdownViewer slide content={withMathPlaceholders(current?.markdown ?? '')} />
           </div>
           <div className="flex items-center justify-center gap-3 p-4 text-xs">
             <button type="button" aria-label="Previous slide" disabled={index <= 1} onClick={() => go(index - 1)} className="border border-white/40 px-3 py-1 disabled:opacity-50">
