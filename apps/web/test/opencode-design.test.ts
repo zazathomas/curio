@@ -1,6 +1,7 @@
 import { globSync, readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
+import { avatarInitials, avatarTone } from '../src/components/ui/Avatar';
 
 /**
  * Refined design language verification (Curio app chrome).
@@ -89,9 +90,11 @@ describe('Refined typography', () => {
       /:is\(h1, h2, h3\):not\(\.prose h1, \.prose h2, \.prose h3\)\s*\{[^}]*font-family:\s*var\(--font-sans\)/,
     );
     expect(styles).toMatch(
-      /:is\(h1, h2, h3\):not\(\.prose h1, \.prose h2, \.prose h3\)\s*\{[^}]*font-weight:\s*600/,
+      /:is\(h1, h2, h3\):not\(\.prose h1, \.prose h2, \.prose h3\)\s*\{[^}]*font-weight:\s*650/,
     );
-    expect(styles).toMatch(/h1:not\(\.prose h1\)\s*\{[^}]*letter-spacing:\s*-0\.03em/);
+    expect(styles).toMatch(
+      /:is\(h1, h2, h3\):not\(\.prose h1, \.prose h2, \.prose h3\)\s*\{[^}]*letter-spacing:\s*-0\.04em;[^}]*line-height:\s*1\.1/,
+    );
     // Artifact-authored content keeps its own document typography inside the editor.
     expect(styles).toMatch(/:not\(\.prose h1, \.prose h2, \.prose h3\)/);
   });
@@ -130,6 +133,92 @@ describe('Refined typography', () => {
     expect(read('index.html')).not.toMatch(/<link[^>]+https?:\/\//);
     // The pre-paint boot script stays a same-origin static asset with no imports.
     expect(read('public/theme-boot.js')).not.toMatch(/\bimport\b|\bfetch\s*\(/);
+  });
+});
+
+describe('Refined design system', () => {
+  it('derives a stable avatar tone and initials from the person', () => {
+    const backgrounds = ['#c8e8ee', '#f8cebd', '#d6d6f3', '#d4ecbd', '#f2dca1'];
+    const inks = ['#234a58', '#692e16', '#453a74', '#335527', '#503506'];
+    for (const seed of ['ada@example.com', 'grace@example.com', 'linus@example.com', '', 'Ada Lovelace']) {
+      const tone = avatarTone(seed);
+      expect(avatarTone(seed), `${seed || 'empty'} is deterministic`).toEqual(tone);
+      expect(backgrounds).toContain(tone.background);
+      expect(inks).toContain(tone.color);
+    }
+    // Email matching is case- and whitespace-insensitive, like every other identity lookup.
+    expect(avatarTone('ada@example.com')).toEqual(avatarTone('  ADA@example.com '));
+
+    expect(avatarInitials('Ada Lovelace')).toBe('AL');
+    expect(avatarInitials('', 'grace@example.com')).toBe('GR');
+    expect(avatarInitials('   ')).toBe('?');
+  });
+
+  it('ships the shared primitives as typed, token-based components', () => {
+    const index = read('src/components/ui/index.ts');
+    for (const name of ['Avatar', 'StatusPill', 'SegmentedSwitch', 'SearchBox', 'useSlashFocus']) {
+      expect(index, `ui/index.ts exports ${name}`).toContain(name);
+    }
+
+    const avatar = read('src/components/ui/Avatar.tsx');
+    expect(avatar).toMatch(/aria-hidden="true"[\s\S]*title=\{name\}/);
+    for (const pair of ['#c8e8ee', '#234a58', '#f8cebd', '#692e16', '#d6d6f3', '#453a74', '#d4ecbd', '#335527', '#f2dca1', '#503506']) {
+      expect(avatar, `avatar palette keeps ${pair}`).toContain(pair);
+    }
+
+    const status = read('src/components/ui/StatusPill.tsx');
+    for (const icon of ['GitPullRequest', 'Check', 'X']) expect(status, `status icon ${icon}`).toContain(icon);
+    for (const label of ['Review', 'Merged', 'Declined']) expect(status, `status label ${label}`).toContain(label);
+
+    const segmented = read('src/components/ui/SegmentedSwitch.tsx');
+    expect(segmented).toMatch(/role="group" aria-label=\{label\}/);
+    expect(segmented).toMatch(/aria-pressed=\{value === optionValue\}/);
+
+    const search = read('src/components/ui/SearchBox.tsx');
+    expect(search).toMatch(/aria-label="Clear search"/);
+    expect(search).toMatch(/<kbd aria-hidden="true">\/</);
+    expect(search).toMatch(/event\.key === 'Escape'[\s\S]{0,80}onChange\(''\)/);
+    expect(search).toMatch(/value \? \(/);
+
+    const slash = read('src/components/ui/useSlashFocus.ts');
+    expect(slash).toMatch(/event\.key !== '\/'/);
+    expect(slash).toMatch(/tag === 'INPUT' \|\| tag === 'TEXTAREA'/);
+    expect(slash).toMatch(/isContentEditable/);
+    expect(slash).toMatch(/event\.metaKey \|\| event\.ctrlKey \|\| event\.altKey/);
+  });
+
+  it('splits the shared stylesheets by owner without duplicating rules', () => {
+    const review = read('src/components/review.css');
+    const share = read('src/components/share.css');
+    const comments = read('src/components/comments.css');
+
+    // Each owned rule block is declared exactly once in its new file.
+    const definitions = [
+      [review, '.rs-drawer'],
+      [share, '.rs-share'],
+      [comments, '.curio-chat-card'],
+    ] as const;
+    for (const [text, selector] of definitions) {
+      const pattern = new RegExp(`(?:^|\\n)${selector.replace('.', '\\.')}\\s*\\{`, 'g');
+      expect(text.match(pattern)?.length, `${selector} is defined once`).toBe(1);
+    }
+    // The split is clean: review rules do not leak into the share sheet and vice versa.
+    expect(review).not.toMatch(/^\.rs-share[\s{,]/m);
+    expect(share).not.toMatch(/^\.rs-drawer[\s{,]/m);
+    // The chat card rules moved out of the global sheet entirely.
+    expect(read('src/styles.css')).not.toContain('.curio-chat-');
+
+    // No source still imports the deleted combined file.
+    for (const file of sourceFiles) {
+      expect(read(file), `${file} no longer imports review-share.css`).not.toContain('review-share.css');
+    }
+
+    // The imports moved with the rules.
+    expect(read('src/components/CommentRail.tsx')).toContain("import './comments.css'");
+    expect(read('src/components/ProposalsDrawer.tsx')).toContain("import './review.css'");
+    const shareDialog = read('src/components/ShareDialog.tsx');
+    expect(shareDialog).toContain("import './review.css'");
+    expect(shareDialog).toContain("import './share.css'");
   });
 });
 

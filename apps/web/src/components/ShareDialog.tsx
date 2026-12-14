@@ -6,7 +6,9 @@ import * as Dialog from '@radix-ui/react-dialog';
 import type { InviteDelivery } from '@curio/shared/schemas';
 import { api, ApiError, type ArtifactView, type GrantSummary } from '../lib/api';
 import { expiryBadge, expiryBadgeClass } from '../lib/expiry';
-import './review-share.css';
+// The share view reuses the review surface's shared .rs-* action shapes.
+import './review.css';
+import './share.css';
 
 export interface ShareDialogProps {
   artifact: ArtifactView;

@@ -39,7 +39,7 @@
   /* Surfaces */
   --color-canvas: #fbfcfe;
   --color-surface: #ffffff; /* paper */
-  --color-surface-weak: #f5f7fa;
+  --color-surface-weak: #f1f3f6; /* soft surface */
   --color-surface-hover: #eaeff6;
   --color-surface-elevated: #f1f4f8;
   --color-rail: #f1f4f8; /* app navigation rail */
@@ -71,8 +71,8 @@
   --color-danger: #c92a2a;
   --color-danger-ink: #ffffff;
   --color-danger-soft: #fdf0f0;
-  --color-success: #157a3c;
-  --color-success-soft: #eef7f1;
+  --color-success: #0b6248; /* success pill label */
+  --color-success-soft: #d6f6e8; /* success pill fill */
   --color-warning: #9a5b00;
   --color-warning-soft: #fdf6ea;
   --color-info: #1c4ed8;
@@ -91,7 +91,7 @@
 
   --color-canvas: #0d1117;
   --color-surface: #141a21;
-  --color-surface-weak: #182028;
+  --color-surface-weak: #1a222c;
   --color-surface-hover: #1e2833;
   --color-surface-elevated: #182028;
   --color-rail: #11171e;
@@ -118,8 +118,8 @@
   --color-danger: #ff453a;
   --color-danger-ink: #0d1117;
   --color-danger-soft: #331513;
-  --color-success: #30d158;
-  --color-success-soft: #12291e;
+  --color-success: #7ee2a8;
+  --color-success-soft: #10281c;
   --color-warning: #ff9f0a;
   --color-warning-soft: #33290f;
   --color-info: #8ab6ff;
@@ -186,7 +186,16 @@ body {
   background: var(--color-canvas);
   color: var(--color-ink);
   font-family: var(--font-sans);
+  font-size: 14px;
+  line-height: 1.48;
+  letter-spacing: -0.01em;
+  font-variant-numeric: tabular-nums;
   -webkit-font-smoothing: antialiased;
+}
+
+/* Artifact-authored content keeps its own document rhythm. */
+.prose {
+  line-height: 1.65;
 }
 
 /*
@@ -244,8 +253,9 @@ body {
  */
 :is(h1, h2, h3):not(.prose h1, .prose h2, .prose h3) {
   font-family: var(--font-sans);
-  font-weight: 600;
-  letter-spacing: -0.02em;
+  font-weight: 650;
+  letter-spacing: -0.04em;
+  line-height: 1.1;
 }
 
 /* Tabular figures keep counts, versions and timestamps from jittering. */
@@ -384,15 +394,6 @@ table,
   margin: 1rem 0;
 }
 
-h1:not(.prose h1) {
-  letter-spacing: -0.03em;
-  line-height: 1.15;
-}
-
-h2:not(.prose h2) {
-  letter-spacing: -0.015em;
-}
-
 kbd,
 code,
 pre,
@@ -401,8 +402,278 @@ samp {
 }
 
 *:focus-visible {
-  outline: 2px solid var(--color-accent);
+  outline: 3px solid #5085ee;
   outline-offset: 2px;
+}
+
+/* High-contrast theme: an ink ring on paper white. */
+:root[data-theme='high-contrast'] *:focus-visible {
+  outline: 3px solid var(--color-ink);
+}
+
+/* ------------------------------------------------------------------------- */
+/* Refined design system primitives (shared by every chrome surface).         */
+/* ------------------------------------------------------------------------- */
+
+/* Quiet mono metadata label. */
+.eyebrow {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-family: var(--font-mono);
+  font-weight: 600;
+  font-size: 10.5px;
+  line-height: 1.45;
+  letter-spacing: 0.12em;
+  text-transform: uppercase;
+  color: var(--color-muted);
+}
+
+/* Action buttons: one shared shape, four quiet variants. */
+.btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 7px;
+  border: 1px solid transparent;
+  border-radius: var(--radius-control);
+  font-family: inherit;
+  font-size: 13px;
+  font-weight: 550;
+  line-height: 1.25;
+  cursor: pointer;
+  transition:
+    background-color 0.16s ease,
+    border-color 0.16s ease,
+    color 0.16s ease,
+    transform 0.16s ease;
+}
+
+.btn:active:not(:disabled) {
+  transform: translateY(1px);
+}
+
+.btn:disabled {
+  opacity: 0.48;
+  cursor: not-allowed;
+}
+
+.btn svg {
+  width: 16px;
+  height: 16px;
+  stroke-width: 1.8;
+}
+
+.btn-primary {
+  min-height: 39px;
+  padding: 10px 14px;
+  border-color: var(--color-primary);
+  background: var(--color-primary);
+  color: var(--color-on-primary);
+}
+
+.btn-primary:hover:not(:disabled) {
+  filter: brightness(1.13);
+  box-shadow: 0 3px 10px #18252a16;
+}
+
+.btn-soft {
+  min-height: 39px;
+  padding: 10px 14px;
+  border-color: var(--color-line);
+  background: var(--color-surface);
+  color: var(--color-ink);
+}
+
+.btn-soft:hover:not(:disabled) {
+  background: var(--color-surface-weak);
+}
+
+.btn-ghost {
+  min-height: 34px;
+  padding: 6px 9px;
+  background: transparent;
+  color: var(--color-ink);
+}
+
+.btn-ghost:hover:not(:disabled) {
+  background: var(--color-surface-weak);
+}
+
+.btn-icon {
+  width: 36px;
+  height: 36px;
+  min-height: 36px;
+  padding: 0;
+}
+
+/* Status pill: review / merged / declined. */
+.status {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 5px 8px;
+  border-radius: var(--radius-control);
+  background: var(--color-tint);
+  color: var(--color-accent);
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1.2;
+}
+
+.status svg {
+  width: 13px;
+  height: 13px;
+}
+
+.status-merged {
+  background: var(--color-success-soft);
+  color: var(--color-success);
+}
+
+.status-declined {
+  background: var(--color-surface-weak);
+  color: var(--color-muted);
+}
+
+/* Segmented switch (Comments / History, review tabs, …). */
+.segmented {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 3px;
+  border: 1px solid var(--color-line);
+  border-radius: var(--radius-control);
+  background: var(--color-surface-weak);
+}
+
+.segmented button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  min-height: 28px;
+  padding: 5px 8px;
+  border: 1px solid transparent;
+  border-radius: var(--radius-control);
+  background: transparent;
+  color: var(--color-muted);
+  font-family: inherit;
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1.2;
+  cursor: pointer;
+}
+
+.segmented button:hover {
+  color: var(--color-ink);
+}
+
+.segmented button[aria-pressed='true'] {
+  border-color: var(--color-line);
+  background: var(--color-surface);
+  color: var(--color-ink);
+}
+
+.segmented button svg {
+  width: 14px;
+  height: 14px;
+}
+
+/* Finder search field. */
+.finder {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 245px;
+  max-width: 100%;
+  min-height: 39px;
+  padding: 0 10px 0 13px;
+  border: 1px solid var(--color-line);
+  border-radius: var(--radius-control);
+  background: var(--color-surface);
+  color: var(--color-muted);
+}
+
+.finder:focus-within {
+  box-shadow: 0 0 0 2px var(--color-accent);
+}
+
+.finder input {
+  flex: 1;
+  min-width: 0;
+  border: 0;
+  background: transparent;
+  color: var(--color-ink);
+  font: inherit;
+  font-size: 13px;
+  outline: none;
+}
+
+.finder input::placeholder {
+  color: var(--color-muted);
+}
+
+.finder kbd {
+  flex: none;
+}
+
+.finder .btn-icon {
+  width: 26px;
+  height: 26px;
+  min-height: 26px;
+}
+
+kbd {
+  padding: 1px 6px;
+  border: 1px solid var(--color-line);
+  border-radius: var(--radius-control);
+  background: var(--color-surface-weak);
+  font-size: 11px;
+  line-height: 17px;
+}
+
+/* Deterministic pastel avatar circle; the tone pair is set inline by Avatar. */
+.curio-avatar {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  width: 31px;
+  height: 31px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 650;
+  line-height: 1;
+  letter-spacing: 0;
+  text-transform: uppercase;
+}
+
+/* Screen-enter and card lift motion (both respect the reduced-motion switch). */
+@keyframes curio-show {
+  from {
+    opacity: 0.4;
+    transform: translateY(4px);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+.curio-screen {
+  animation: curio-show 0.2s ease-out;
+}
+
+.curio-lift {
+  transition:
+    box-shadow 0.2s ease,
+    transform 0.2s ease;
+}
+
+.curio-lift:hover {
+  box-shadow: 0 7px 19px #21335414;
+  transform: translateY(-2px);
 }
 
 /*
@@ -494,10 +765,6 @@ input[type='checkbox']:disabled {
   background: linear-gradient(to right, transparent, var(--color-surface));
 }
 
-/* High-contrast theme: thicken the focus ring so it is unmistakable. */
-:root[data-theme='high-contrast'] *:focus-visible {
-  outline-width: 3px;
-}
 
 .skip-link {
   position: absolute;
@@ -650,6 +917,18 @@ html.curio-focus [data-testid='artifact-frame'] {
     transition-duration: 0.01ms !important;
     transition-delay: 0ms !important;
     scroll-behavior: auto !important;
+  }
+
+  /* Belt and braces: the named motion utilities are switched off outright. */
+  .curio-screen,
+  .curio-lift,
+  .toast-in,
+  .skeleton,
+  .curio-overlay-in,
+  .curio-drawer-in-left,
+  .curio-drawer-in-right {
+    animation: none !important;
+    transition: none !important;
   }
 }
 
@@ -823,38 +1102,6 @@ code.language-mermaid {
 }
 .hljs-strong {
   font-weight: 600;
-}
-
-/* Figma / Notion cohesive thread cards (CommentRail). */
-.curio-chat-card {
-  border-radius: var(--radius-card);
-  border: 1px solid var(--color-line-strong);
-  background: var(--color-surface);
-  overflow: hidden;
-}
-
-.curio-chat-card-header {
-  background: var(--color-surface-weak);
-  border-bottom: 1px solid var(--color-line);
-}
-
-.curio-chat-item {
-  border-bottom: 1px solid var(--color-line);
-  background: var(--color-surface);
-}
-
-.curio-chat-item-nested-1 {
-  border-bottom: 1px solid var(--color-line);
-  background: color-mix(in srgb, var(--color-surface-weak) 45%, var(--color-surface));
-}
-
-.curio-chat-item-nested-2 {
-  border-bottom: 1px solid var(--color-line);
-  background: color-mix(in srgb, var(--color-surface-weak) 80%, var(--color-surface));
-}
-
-.curio-chat-pill {
-  border-radius: 999px;
 }
 
 /* Error page architectural dot-grid stage. */

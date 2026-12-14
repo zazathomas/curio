@@ -19,6 +19,7 @@ import { describeAnchor } from '../lib/anchors';
 import { reviewItemPath } from '../lib/handoff';
 import { commentThreadRoot } from '../lib/reviewTargets';
 import { ReviewItemHandoff } from './ReviewItemHandoff';
+import './comments.css';
 
 export interface CommentRailProps {
   slug: string;

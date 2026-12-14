@@ -1,0 +1,39 @@
+/*
+ * Comment rail surfaces (CommentRail).
+ *
+ * Split out of the shared `styles.css` so the comment thread styling ships with the
+ * component that owns it. These are pure moves: every rule still reads the Refined
+ * tokens declared in `styles.css`, so theme switching is unchanged.
+ */
+
+/* Figma / Notion cohesive thread cards (CommentRail). */
+.curio-chat-card {
+  border-radius: var(--radius-card);
+  border: 1px solid var(--color-line-strong);
+  background: var(--color-surface);
+  overflow: hidden;
+}
+
+.curio-chat-card-header {
+  background: var(--color-surface-weak);
+  border-bottom: 1px solid var(--color-line);
+}
+
+.curio-chat-item {
+  border-bottom: 1px solid var(--color-line);
+  background: var(--color-surface);
+}
+
+.curio-chat-item-nested-1 {
+  border-bottom: 1px solid var(--color-line);
+  background: color-mix(in srgb, var(--color-surface-weak) 45%, var(--color-surface));
+}
+
+.curio-chat-item-nested-2 {
+  border-bottom: 1px solid var(--color-line);
+  background: color-mix(in srgb, var(--color-surface-weak) 80%, var(--color-surface));
+}
+
+.curio-chat-pill {
+  border-radius: 999px;
+}

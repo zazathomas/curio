@@ -23,7 +23,7 @@ import { ReviewItemHandoff } from './ReviewItemHandoff';
 import { SlideProposalDiff } from './SlideProposalDiff';
 import { SLIDES_MIME } from '../lib/slideComparison';
 import { readProposalComparison, type ProposalComparison } from '../lib/proposalComparison';
-import './review-share.css';
+import './review.css';
 
 /**
  * Proposals review drawer (M24).
