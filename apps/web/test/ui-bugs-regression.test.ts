@@ -608,7 +608,7 @@ describe('share dialog validation and disabled toggles', () => {
     expect(embedToggle).toContain('disabled={embedDisabled}');
     // The refined option row marks its label with `data-disabled`, and the stylesheet dims the
     // row and mutes its title so the disabled state is still visible, not only semantic.
-    const shareStyles = read('src/components/review-share.css');
+    const shareStyles = read('src/components/share.css');
     expect(shareStyles).toMatch(/\.rs-option\[data-disabled='true'\] \{\s*opacity: 0\.6;\s*\}/);
     expect(shareStyles).toMatch(
       /\.rs-option\[data-disabled='true'\] \.rs-option-title \{\s*color: var\(--color-muted\);\s*\}/,
@@ -653,10 +653,9 @@ describe('artifact editor unsaved-edit guard', () => {
       /const exitEditMode = useCallback\(\(\): void => \{\s*if \(hasUnsavedChanges\) \{\s*setUnsavedDialogOpen\(true\);\s*return;\s*\}\s*performExitEditMode\(\);/,
     );
     // …and is the single exit path used by Done, the editor toolbars, the `e` shortcut, and the command palette.
-    // Done moved into the refined `ToolbarPrimaryButton`, which forwards its `label` to the
-    // accessible name and keeps the same `exit-edit-mode` hook and exit handler.
+    // Edit/Done live in the refined More menu; the row keeps the same `exit-edit-mode` hook and handler.
     expect(artifact).toMatch(
-      /<ToolbarPrimaryButton\s+label="Done"[\s\S]{0,300}?testId="exit-edit-mode"\s+onClick=\{exitEditMode\}/,
+      /label=\{editing \? 'Done editing' : 'Edit artifact'\}[\s\S]{0,400}?testId=\{editing \? 'exit-edit-mode' : 'enter-edit-mode'\}[\s\S]{0,200}?onSelect=\{\(\) => \(editing \? exitEditMode\(\) : setEditing\(true\)\)\}/,
     );
     expect((artifact.match(/onDone: exitEditMode,/g) ?? []).length).toBeGreaterThanOrEqual(2);
     expect(artifact).toMatch(/case 'e':[\s\S]{0,200}if \(editing\) exitEditMode\(\);/);

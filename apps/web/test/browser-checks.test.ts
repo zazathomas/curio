@@ -1050,16 +1050,15 @@ describe('BrowserChecks component', () => {
 describe('artifact page wiring', () => {
   const page = read('src/pages/ArtifactPage.tsx');
 
-  it('is discoverable before sharing: the menu item sits directly above Share and the toolbar has a button', () => {
-    const share = page.indexOf("<DropdownMenu.Item\n                  onSelect={() => setShareOpen(true)}");
-    const checks = page.indexOf('data-testid="browser-checks-menu-item"');
-    expect(share).toBeGreaterThan(0);
+  it('is discoverable before sharing: the Checks entry precedes the Share action in the toolbar', () => {
+    const checks = page.indexOf('testId="checks-button"');
+    const share = page.indexOf('testId="share-button"');
     expect(checks).toBeGreaterThan(0);
+    expect(share).toBeGreaterThan(0);
     expect(checks).toBeLessThan(share);
-    // The refined toolbar exposes the same hook through `ToolbarButton.testId` (and the
-    // narrow-width overflow menu uses the object form of the same prop).
+    // The refined header keeps Checks (with its status) in the single More menu and Share inline.
     expect(page).toContain('testId="checks-button"');
-    expect(page).toContain("testId: 'checks-button'");
+    expect(page).toContain('testId="share-button"');
     expect(page).toContain("label: 'Run browser checks'");
     expect(read('src/components/BrowserChecks.tsx')).toContain(
       'Run the previews, read what was observed, then record the findings before sharing.',

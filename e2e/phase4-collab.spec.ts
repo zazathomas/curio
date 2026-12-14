@@ -135,10 +135,10 @@ test.describe('M24 staged edit proposals', () => {
     await signIn(contributorContext, 'prop-ui-contrib@example.com');
     await contributorPage.goto(`/a/${slug}`);
     await expect(contributorPage.locator('h1').first()).toHaveText('Proposal target');
-    // A contributor never gets the direct publish path.
-    await expect(contributorPage.getByRole('button', { name: 'Propose edit' })).toBeVisible();
-
-    await contributorPage.getByRole('button', { name: 'Propose edit' }).click();
+    // A contributor never gets the direct publish path; proposing lives in the More menu.
+    await contributorPage.getByTestId('artifact-more-menu').click();
+    await expect(contributorPage.getByTestId('propose-edit')).toBeVisible();
+    await contributorPage.getByTestId('propose-edit').click();
     await expect(contributorPage.getByTestId('proposals-drawer')).toBeVisible();
     await contributorPage.getByLabel('Title').last().fill('Sharper opening');
     await contributorPage.getByLabel('Proposed content').fill('# v2 from the proposal\n');
@@ -241,6 +241,7 @@ test.describe('M25 mentions, reactions & activity', () => {
 
     // Activity timeline: newest-first feed with working filter chips.
     await page.goto(`/a/${slug}`);
+    await page.getByTestId('artifact-more-menu').click();
     await page.getByTestId('activity-button').click();
     await expect(page.getByTestId('activity-drawer')).toBeVisible();
     await expect(page.getByTestId('activity-timeline')).toContainText('Added a comment');
@@ -817,6 +818,7 @@ test.describe('M29 responsive OpenCode audit', () => {
       await page.keyboard.press('Escape');
 
       // M25: activity drawer + filter chips.
+      await page.getByTestId('artifact-more-menu').click();
       await page.getByTestId('activity-button').click();
       await expect(page.getByTestId('activity-timeline')).toContainText(/Merged a proposal/);
       await assertNoOverflow('activity drawer');

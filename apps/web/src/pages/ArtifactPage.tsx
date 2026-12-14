@@ -1,28 +1,30 @@
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
-import { TOUCH_QUERY } from '../lib/touch';
 import { Link, useNavigate, useParams, useSearchParams } from 'react-router-dom';
 import * as Dialog from '@radix-ui/react-dialog';
 import * as DropdownMenu from '@radix-ui/react-dropdown-menu';
 import {
   Activity,
+  ArrowLeft,
+  ArrowRight,
   Check,
   ChevronDown,
   ChevronRight,
   Code2,
   Copy,
   Download,
+  Eye,
   FileDown,
   FolderInput,
   GitFork,
   GitPullRequest,
   History,
-  Home,
   Info,
   LayoutTemplate,
   Maximize2,
   MessageSquare,
   MessageSquarePlus,
+  Minimize2,
   MonitorCheck,
   Pencil,
   RefreshCw,
@@ -31,12 +33,13 @@ import {
   Tag,
   Terminal,
   Trash2,
-  Users,
 } from 'lucide-react';
 import {
   api,
   ApiError,
+  type ArtifactSummary,
   type CommentAnchorView,
+  type EditProposalSummary,
   type ExportFormat,
   type FolderView,
   type MeResponse,
@@ -55,7 +58,10 @@ import { checkStatusLabel } from '../lib/browserChecks';
 import { deriveAnchor, describeAnchor, jumpToAnchor } from '../lib/anchors';
 import { ViewerSwitch } from '../components/viewers';
 import { useArtifactHeader, useMediaQuery, useSideRail } from '../components/Layout';
-import { ToolbarButton, ToolbarOverflowMenu, ToolbarPrimaryButton, type ToolbarMenuItem } from '../components/ArtifactToolbar';
+import { ToolbarButton, ToolbarMenuEntry, ToolbarMenuTrigger } from '../components/ArtifactToolbar';
+import { HistoryPane } from '../components/HistoryPane';
+import { SegmentedSwitch, StatusPill } from '../components/ui';
+import { nextArtifactInOrder, workspaceCaption } from './artifact/reader';
 import './artifact/workspace.css';
 import { useCommands, type CommandAction } from '../components/CommandPalette';
 import { useToast } from '../components/ToastProvider';
@@ -210,15 +216,25 @@ export function ArtifactPage({ me }: ArtifactPageProps) {
   const [revoked, setRevoked] = useState(false);
   /* UI-UX U2: comments live in the app's side rail (inline aside on lg+, drawer below). */
   const sideRail = useSideRail();
-  /* Refined toolbar placement: phones keep history, review and Share in the row and group
-     the rest behind one labelled menu; `lg` gains the full review row including checks. */
-  const isWideToolbar = useMediaQuery('(min-width: 1024px)');
-  const touch = useMediaQuery(TOUCH_QUERY);
-  const tabletWidth = useMediaQuery('(min-width: 600px) and (max-width: 1279.98px)');
-  const tablet = touch && tabletWidth;
-  const isCompactToolbar = !useMediaQuery('(min-width: 768px)') && !tablet;
-  const fullControls = isWideToolbar && !tablet;
-  const commentsOpen = sideRail !== null && sideRail.isOpen && sideRail.owner === 'artifact:comments';
+  /* Refined reader: the right context pane (Comments/History) opens itself on wide screens. */
+  const wideReader = useMediaQuery('(min-width: 1130px)');
+  const [paneTab, setPaneTab] = useState<'comments' | 'history'>('comments');
+  const paneOpen = sideRail !== null && sideRail.isOpen && sideRail.owner === 'artifact:comments';
+  const commentsOpen = paneOpen && paneTab === 'comments';
+  const autoOpenedPaneRef = useRef<string | null>(null);
+
+  /** Select a tab, opening the shared right pane if the reader had closed it. */
+  const showPane = useCallback(
+    (tab: 'comments' | 'history'): void => {
+      setPaneTab(tab);
+      sideRail?.open(tab === 'comments' ? 'Comments' : 'History', 'artifact:comments');
+    },
+    [sideRail],
+  );
+  const toggleComments = useCallback((): void => {
+    if (commentsOpen) sideRail?.close();
+    else showPane('comments');
+  }, [commentsOpen, showPane, sideRail]);
   /* Exact review links: `?comment=<id>` reveals that comment, `?proposal=<id>` shows that diff. */
   const reviewTarget = useMemo(() => parseReviewTarget(searchParams), [searchParams]);
   const commentsState = useArtifactComments({
@@ -242,8 +258,12 @@ export function ArtifactPage({ me }: ArtifactPageProps) {
   /* M24: staged proposals drawer (also reachable via ?proposals=1 from agents). */
   /* M24: staged proposals drawer (also reachable via ?proposals=1 from agents). */
   const [proposalsOpen, setProposalsOpen] = useState(false);
+  const [nextFileBusy, setNextFileBusy] = useState(false);
+  const nextFileListRef = useRef<ArtifactSummary[] | null>(null);
   const [proposalCount, setProposalCount] = useState(0);
+  const [openProposals, setOpenProposals] = useState<EditProposalSummary[]>([]);
   const [canPropose, setCanPropose] = useState(false);
+  const [canReview, setCanReview] = useState(false);
   /* M25: unified activity timeline drawer. */
   const [activityOpen, setActivityOpen] = useState(false);
   /* M28: living dashboard refresh state. */
@@ -364,11 +384,15 @@ export function ArtifactPage({ me }: ArtifactPageProps) {
     try {
       const result = await api.proposals(slug, 'open');
       setProposalCount(result.proposals.length);
+      setOpenProposals(result.proposals);
       setCanPropose(result.can_propose);
+      setCanReview(result.can_review === true);
     } catch {
       // Viewers without read access (or anonymous public-link visitors) have no proposals.
       setProposalCount(0);
+      setOpenProposals([]);
       setCanPropose(false);
+      setCanReview(false);
     }
   }, [slug]);
 
@@ -385,11 +409,6 @@ export function ArtifactPage({ me }: ArtifactPageProps) {
   const checksType = Boolean(version && SNAPSHOT_EXPORT_TYPES.has(version.type));
   const checksAvailable = Boolean(artifact && version && checksType && artifact.role !== null);
   const browserChecks = useBrowserChecksView(slug, version?.version ?? null, checksAvailable);
-  const checksMenuStatus = browserChecks.view
-    ? browserChecks.view.enabled
-      ? checkStatusLabel(browserChecks.view.status)
-      : 'Disabled'
-    : '';
 
   const loader = useViewerLoader({
     slug,
@@ -474,8 +493,12 @@ export function ArtifactPage({ me }: ArtifactPageProps) {
     setPendingTargetFile('');
     setPendingInstruction('');
     setProposalCount(0);
+    setOpenProposals([]);
     setCanPropose(false);
+    setCanReview(false);
     setProposalsOpen(false);
+    setPaneTab('comments');
+    autoOpenedPaneRef.current = null;
     setActivityOpen(false);
     setInspectOpen(false);
     setShareOpen(false);
@@ -531,8 +554,7 @@ export function ArtifactPage({ me }: ArtifactPageProps) {
         case 'c':
           if (!artifact || artifact.public) return;
           event.preventDefault();
-          if (commentsOpen) sideRail?.close();
-          else sideRail?.open('Comments', 'artifact:comments');
+          toggleComments();
           break;
         case 'i':
           if (!version) return;
@@ -557,7 +579,7 @@ export function ArtifactPage({ me }: ArtifactPageProps) {
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [artifact, version, commentsOpen, sideRail, canEdit, isEditableType, editing, focusMode, exitFocusMode, exitEditMode, setEditing]);
+  }, [artifact, version, commentsOpen, toggleComments, canEdit, isEditableType, editing, focusMode, exitFocusMode, exitEditMode, setEditing]);
 
   const hasRefreshSchedule = refreshSchedule !== null;
   useEffect(() => {
@@ -862,7 +884,18 @@ export function ArtifactPage({ me }: ArtifactPageProps) {
         label: commentsOpen ? 'Close comments rail' : 'Open comments rail',
         hint: 'c',
         keywords: 'comments rail discussion',
-        run: () => (commentsOpen ? sideRail?.close() : sideRail?.open('Comments', 'artifact:comments')),
+        run: toggleComments,
+      });
+    }
+    if (canPropose) {
+      actions.push({
+        id: 'propose',
+        label: 'Propose an edit',
+        keywords: 'propose edit change review contributor',
+        run: () => {
+          setProposeIntent(true);
+          setProposalsOpen(true);
+        },
       });
     }
     if (checksAvailable) {
@@ -916,8 +949,31 @@ export function ArtifactPage({ me }: ArtifactPageProps) {
     return actions;
     // `copyHandoff` and `runExport` read only the state listed below, so the memo
     // always captures fresh closures whenever any of their inputs change.
-  }, [artifact, version, commentsOpen, sideRail, canEdit, canInvite, editing, focusMode, exitFocusMode, exitEditMode, setEditing, pdfPreset]);
+  }, [artifact, version, commentsOpen, toggleComments, canPropose, canEdit, canInvite, editing, focusMode, exitFocusMode, exitEditMode, setEditing, pdfPreset]);
   useCommands(commandActions);
+
+  /* A linked comment (`?comment=`) always reveals the Comments tab of the shared pane. */
+  useEffect(() => {
+    if (focusCommentId !== null) setPaneTab('comments');
+  }, [focusCommentId]);
+
+  /* One in-page view at a time: opening Review leaves Share, and opening Share leaves Review. */
+  useEffect(() => {
+    if (proposalsOpen) setShareOpen(false);
+  }, [proposalsOpen]);
+  useEffect(() => {
+    if (shareOpen) setProposalsOpen(false);
+  }, [shareOpen]);
+
+  /* Open the reader's context pane on wide screens, once per artifact: an explicit close (or
+     Focus mode) stays the reader's choice and must survive every later render. */
+  useEffect(() => {
+    if (!sideRail || !artifact || artifact.public || artifact.role === null) return;
+    if (!wideReader || focusMode) return;
+    if (autoOpenedPaneRef.current === slug) return;
+    autoOpenedPaneRef.current = slug;
+    if (!sideRail.isOpen) showPane(paneTab);
+  }, [artifact, focusMode, paneTab, showPane, sideRail, slug, wideReader]);
 
   if (error) {
     const status =
@@ -1004,6 +1060,54 @@ export function ArtifactPage({ me }: ArtifactPageProps) {
 
   const openCommentsCount = allComments.filter((comment) => comment.resolved_at === null).length;
 
+  /* In-page Review / Share views replace the canvas; both keep the artifact header. */
+  const reviewPrimary = proposalCount > 0 && canReview;
+  const reviewViewOpen = proposalsOpen && !artifact.public;
+  const shareViewOpen = shareOpen && canInvite;
+  const inPageView: 'review' | 'share' | null = reviewViewOpen ? 'review' : shareViewOpen ? 'share' : null;
+  const latestOpenProposal = openProposals.reduce<EditProposalSummary | null>(
+    (latest, proposal) => (latest === null || proposal.created_at > latest.created_at ? proposal : latest),
+    null,
+  );
+  const captionOwner = artifact.owned
+    ? me?.user?.display_name?.trim() || me?.user?.email || 'You'
+    : 'Shared with you';
+  const historyPrompt = continueInAgentPrompt({
+    slug: artifact.slug,
+    url: `${window.location.origin}/a/${artifact.slug}`,
+    version: version.version,
+  });
+
+  /** "View" and Escape both return from an in-page view to the artifact itself. */
+  const closeInPageView = (): void => {
+    setProposalsOpen(false);
+    setProposeIntent(false);
+    setProposalTargetId(null);
+    setShareOpen(false);
+  };
+
+  /** The caption's "Next file →": load the workspace once, then walk it by updated order. */
+  const openNextArtifact = async (): Promise<void> => {
+    if (nextFileBusy) return;
+    setNextFileBusy(true);
+    try {
+      if (nextFileListRef.current === null) {
+        const result = await api.listArtifacts({ scope: artifact.owned ? 'mine' : 'shared' });
+        nextFileListRef.current = result.artifacts;
+      }
+      const next = nextArtifactInOrder(nextFileListRef.current, artifact.slug);
+      if (!next) {
+        toast({ title: 'No other artifacts in this workspace.', tone: 'info' });
+        return;
+      }
+      navigate(`/a/${next.slug}`);
+    } catch (err) {
+      toast({ title: err instanceof ApiError ? err.message : 'Could not load the next artifact.', tone: 'danger' });
+    } finally {
+      setNextFileBusy(false);
+    }
+  };
+
   // Browser checks replace the preview while open; both show the same exact version.
   const checksPanel = checksOpen ? (
     <BrowserChecks
@@ -1020,76 +1124,10 @@ export function ArtifactPage({ me }: ArtifactPageProps) {
     />
   ) : null;
 
-  /* Secondary workspace controls that do not fit the row at the current width. They stay
-     fully reachable in one labelled menu, never dropped, and each keeps its original hook. */
-  const toolbarOverflowItems: ToolbarMenuItem[] = [
-    ...(isCompactToolbar && canEdit && isInlineEditable
-      ? [
-          {
-            key: 'edit',
-            label: editing ? 'Done editing' : 'Edit artifact',
-            icon: <Pencil className="h-4 w-4" aria-hidden="true" />,
-            testId: editing ? 'exit-edit-mode' : 'enter-edit-mode',
-            onSelect: () => (editing ? exitEditMode() : setEditing(true)),
-          },
-        ]
-      : []),
-    ...(!fullControls && canComment && !artifact.public
-      ? [
-          {
-            key: 'edit-requests',
-            label: 'Edit requests',
-            icon: <MessageSquarePlus className="h-4 w-4" aria-hidden="true" />,
-            testId: 'request-edit',
-            count: pendingRequests.length,
-            pressed: pendingOpen,
-            onSelect: () => (pendingOpen ? setPendingOpen(false) : openPendingComposer()),
-          },
-        ]
-      : []),
-    ...(!fullControls && checksAvailable
-      ? [
-          {
-            key: 'checks',
-            label: 'Browser checks',
-            icon: <MonitorCheck className="h-4 w-4" aria-hidden="true" />,
-            testId: 'checks-button',
-            pressed: checksOpen,
-            onSelect: () => setChecksOpen((open) => !open),
-          },
-        ]
-      : []),
-    ...(isCompactToolbar
-      ? [
-          {
-            key: 'focus',
-            label: focusMode ? 'Exit focus mode' : 'Focus mode',
-            icon: <Maximize2 className="h-4 w-4" aria-hidden="true" />,
-            onSelect: () => (focusMode ? exitFocusMode() : setFocusMode(true)),
-          },
-        ]
-      : []),
-  ];
-
-  const activityControl = (
-    <ToolbarButton
-      label="Activity"
-      title="Activity timeline"
-      icon={<Activity className="h-3.5 w-3.5" aria-hidden="true" />}
-      text="Activity"
-      wideLabel
-      testId="activity-button"
-      pressed={activityOpen}
-      onClick={() => setActivityOpen(true)}
-    />
-  );
-  const moreControl = toolbarOverflowItems.length > 0 ? (
-    <ToolbarOverflowMenu label="More workspace actions" testId="artifact-more-menu" items={toolbarOverflowItems} />
-  ) : null;
-
   /** Keep a separate title row on narrow screens, including at increased zoom. */
   const topBarContent = (
-    <div className="workspace-toolbar" data-print-hide data-artifact-toolbar data-tablet={tablet || undefined}>
+    <DropdownMenu.Root open={actionsMenuOpen} onOpenChange={setActionsMenuOpen}>
+    <div className="workspace-toolbar" data-print-hide data-artifact-toolbar>
       {/* Library return: the artifact always leads back to the gallery in one action. */}
       <Link
         to="/"
@@ -1097,14 +1135,14 @@ export function ArtifactPage({ me }: ArtifactPageProps) {
         title={folderName ? `Back to gallery (${folderName})` : 'Back to gallery'}
         data-testid="workspace-library-link"
         data-touch-target
-        className="workspace-toolbar__control workspace-toolbar__library"
+        className="btn btn-ghost workspace-toolbar__back"
       >
-        <Home className="h-4 w-4" aria-hidden="true" />
+        <ArrowLeft aria-hidden="true" />
+        <span className="workspace-toolbar__back-label">Library</span>
       </Link>
 
-      {/* Title + version: one truncating line; every secondary artifact action stays behind
-          the chevron so a long title can never push the review row out of reach. */}
-      <DropdownMenu.Root open={actionsMenuOpen} onOpenChange={setActionsMenuOpen}>
+      {/* Title + version: one truncating mono line; every secondary artifact action stays behind
+          the chevron or the More trigger so a long title can never push the actions off row. */}
         <div className="workspace-toolbar__title-group">
           <h1
             className="workspace-toolbar__title"
@@ -1114,19 +1152,18 @@ export function ArtifactPage({ me }: ArtifactPageProps) {
             {artifact.icon ? <span aria-hidden="true" className="shrink-0">{artifact.icon}</span> : null}
             <span className="workspace-toolbar__title-text">{artifact.title}</span>
           </h1>
-          {/* The full version picker takes over at lg. */}
-          {!isWideToolbar ? (
-            <span className="workspace-toolbar__version-chip" data-testid="workspace-version">
-              v{version.version}
-            </span>
-          ) : null}
-          <DropdownMenu.Trigger
+          <button
+            type="button"
             className="workspace-toolbar__menu-trigger"
             aria-label="More artifact actions"
+            aria-haspopup="menu"
+            aria-expanded={actionsMenuOpen}
             data-testid="artifact-actions-menu"
+            data-touch-target
+            onClick={() => setActionsMenuOpen((open) => !open)}
           >
             <ChevronDown className="h-3.5 w-3.5" aria-hidden="true" />
-          </DropdownMenu.Trigger>
+          </button>
         </div>
         <DropdownMenu.Portal>
           <DropdownMenu.Content
@@ -1149,31 +1186,74 @@ export function ArtifactPage({ me }: ArtifactPageProps) {
               ) : null}
             </div>
 
-            {/* Group 1: Share, Export, Download, Agent handoff */}
+            {liveVersion !== null ? (
+              <div className="py-1">
+                <ToolbarMenuEntry
+                  label={`New version v${liveVersion} — reload`}
+                  icon={<RefreshCw className="h-4 w-4" />}
+                  testId="live-badge"
+                  onSelect={() => {
+                    if (hasUnsavedChanges) {
+                      setUnsavedDialogOpen(true);
+                    } else if (isHistoricalVersion) {
+                      navigate(`/a/${artifact.slug}`);
+                    } else {
+                      void reloadToLatest();
+                    }
+                  }}
+                />
+              </div>
+            ) : null}
+
+            {/* Group 1: the reader's working actions, then export and the agent handoff. */}
             <div className="py-1">
-              {/* Discoverable right before sharing: findings never gate the share. */}
+              {canEdit && isInlineEditable ? (
+                <ToolbarMenuEntry
+                  label={editing ? 'Done editing' : 'Edit artifact'}
+                  icon={<Pencil className="h-4 w-4" />}
+                  testId={editing ? 'exit-edit-mode' : 'enter-edit-mode'}
+                  pressed={editing}
+                  disabled={!editing && sourceLoading}
+                  onSelect={() => (editing ? exitEditMode() : setEditing(true))}
+                />
+              ) : null}
+              {canPropose && !canEdit ? (
+                <ToolbarMenuEntry
+                  label="Propose edit"
+                  icon={<GitPullRequest className="h-4 w-4" />}
+                  testId="propose-edit"
+                  onSelect={() => {
+                    setProposeIntent(true);
+                    setProposalsOpen(true);
+                  }}
+                />
+              ) : null}
+              {!artifact.public && canComment ? (
+                <ToolbarMenuEntry
+                  label="Edit requests"
+                  icon={<MessageSquarePlus className="h-4 w-4" />}
+                  testId="request-edit"
+                  count={pendingRequests.length}
+                  pressed={pendingOpen}
+                  onSelect={() => (pendingOpen ? setPendingOpen(false) : openPendingComposer())}
+                />
+              ) : null}
               {checksAvailable ? (
-                <DropdownMenu.Item
-                  onSelect={() => setChecksOpen(true)}
-                  data-testid="browser-checks-menu-item"
-                  className="flex cursor-pointer items-center gap-2.5 px-2.5 py-1.5 text-[var(--color-ink)] outline-none data-[highlighted]:bg-[var(--color-surface-hover)]"
-                >
-                  <MonitorCheck className="h-4 w-4 text-[var(--color-muted)]" aria-hidden="true" />
-                  <span>Browser checks…</span>
-                  <span className="ml-auto font-mono text-[11px] text-[var(--color-muted)]" data-testid="browser-checks-menu-status">
-                    {checksMenuStatus}
-                  </span>
-                </DropdownMenu.Item>
+                <ToolbarMenuEntry
+                  label={browserChecks.view?.status ? `Checks (${checkStatusLabel(browserChecks.view.status)})` : 'Checks'}
+                  icon={<MonitorCheck className="h-4 w-4" />}
+                  testId="checks-button"
+                  pressed={checksOpen}
+                  onSelect={() => setChecksOpen((open) => !open)}
+                />
               ) : null}
-              {canInvite ? (
-                <DropdownMenu.Item
-                  onSelect={() => setShareOpen(true)}
-                  className="flex cursor-pointer items-center gap-2.5 px-2.5 py-1.5 text-[var(--color-ink)] outline-none data-[highlighted]:bg-[var(--color-surface-hover)]"
-                >
-                  <Share2 className="h-4 w-4 text-[var(--color-muted)]" aria-hidden="true" />
-                  <span>Share</span>
-                </DropdownMenu.Item>
-              ) : null}
+              <ToolbarMenuEntry
+                label="Activity"
+                icon={<Activity className="h-4 w-4" />}
+                testId="activity-button"
+                pressed={activityOpen}
+                onSelect={() => setActivityOpen(true)}
+              />
               <div
                 className="flex items-center gap-2 px-2.5 py-1.5"
                 onClick={(event) => event.stopPropagation()}
@@ -1262,16 +1342,6 @@ export function ArtifactPage({ me }: ArtifactPageProps) {
 
             {/* Group 2: Organize, History, Source, Refresh, Inspect, Focus */}
             <div className="py-1">
-              <DropdownMenu.Item
-                onSelect={() => void toggleStar()}
-                className="flex cursor-pointer items-center gap-2.5 px-2.5 py-1.5 text-[var(--color-ink)] outline-none data-[highlighted]:bg-[var(--color-surface-hover)]"
-              >
-                <Star
-                  className={`h-4 w-4 ${artifact.starred ? 'fill-current text-[var(--color-warning)]' : 'text-[var(--color-muted)]'}`}
-                  aria-hidden="true"
-                />
-                <span>{artifact.starred ? 'Unstar' : 'Star'}</span>
-              </DropdownMenu.Item>
               {artifact.owned ? (
                 <DropdownMenu.Item
                   onSelect={() => void duplicate()}
@@ -1409,16 +1479,6 @@ export function ArtifactPage({ me }: ArtifactPageProps) {
                 </span>
                 <kbd className="font-mono text-[11px] text-[var(--color-muted)]">i</kbd>
               </DropdownMenu.Item>
-              <DropdownMenu.Item
-                onSelect={() => (focusMode ? exitFocusMode() : setFocusMode(true))}
-                className="flex cursor-pointer items-center justify-between gap-2.5 px-2.5 py-1.5 text-[var(--color-ink)] outline-none data-[highlighted]:bg-[var(--color-surface-hover)]"
-              >
-                <span className="flex items-center gap-2.5">
-                  <Maximize2 className="h-4 w-4 text-[var(--color-muted)]" aria-hidden="true" />
-                  <span>{focusMode ? 'Exit focus mode' : 'Focus mode'}</span>
-                </span>
-                <kbd className="font-mono text-[11px] text-[var(--color-muted)]">f</kbd>
-              </DropdownMenu.Item>
               {(artifact.role === 'owner' || artifact.role === 'co_owner') && (
                 <DropdownMenu.CheckboxItem
                   checked={artifact.focus_mode_default}
@@ -1430,32 +1490,6 @@ export function ArtifactPage({ me }: ArtifactPageProps) {
                   Open in Focus mode by default
                 </DropdownMenu.CheckboxItem>
               )}
-              {!artifact.public && canComment ? (
-                <DropdownMenu.Item
-                  onSelect={() => (pendingOpen ? setPendingOpen(false) : openPendingComposer())}
-                  className="flex cursor-pointer items-center justify-between gap-2.5 px-2.5 py-1.5 text-[var(--color-ink)] outline-none data-[highlighted]:bg-[var(--color-surface-hover)] sm:hidden"
-                >
-                  <span className="flex items-center gap-2.5">
-                    <MessageSquarePlus className="h-4 w-4 text-[var(--color-muted)]" aria-hidden="true" />
-                    <span>Edit requests</span>
-                  </span>
-                  {pendingRequests.length > 0 ? (
-                    <span className="font-mono text-[11px] text-[var(--color-muted)]">({pendingRequests.length})</span>
-                  ) : null}
-                </DropdownMenu.Item>
-              ) : null}
-              {canPropose && !canEdit ? (
-                <DropdownMenu.Item
-                  onSelect={() => {
-                    setProposeIntent(true);
-                    setProposalsOpen(true);
-                  }}
-                  className="flex cursor-pointer items-center gap-2.5 px-2.5 py-1.5 text-[var(--color-ink)] outline-none data-[highlighted]:bg-[var(--color-surface-hover)] sm:hidden"
-                >
-                  <GitPullRequest className="h-4 w-4 text-[var(--color-muted)]" aria-hidden="true" />
-                  <span>Propose edit</span>
-                </DropdownMenu.Item>
-              ) : null}
             </div>
 
             {artifact.owned ? (
@@ -1476,243 +1510,184 @@ export function ArtifactPage({ me }: ArtifactPageProps) {
             ) : null}
           </DropdownMenu.Content>
         </DropdownMenu.Portal>
-      </DropdownMenu.Root>
 
-      {/* Custom version picker dropdown (matching artifact actions dropdown) */}
-      <div className="hidden items-center gap-1.5 lg:flex">
-        <span className="font-mono text-xs text-[var(--color-muted)]">·</span>
-        <DropdownMenu.Root>
-          <DropdownMenu.Trigger asChild>
-            <button
-              type="button"
-              aria-label="Select version"
-              data-testid="version-select-trigger"
-              className="inline-flex h-8 max-w-52 items-center gap-1.5 border border-[var(--color-line)] bg-[var(--color-surface)] px-2.5 font-mono text-xs text-[var(--color-ink-soft)] hover:bg-[var(--color-surface-hover)] hover:text-[var(--color-ink)]"
-            >
-              <span className="shrink-0 font-medium text-[var(--color-ink)]">v{version.version}</span>
-              {version.change_note ? (
-                <span className="truncate text-[var(--color-muted)]">— {version.change_note}</span>
-              ) : null}
-              <ChevronDown className="h-3.5 w-3.5 shrink-0 text-[var(--color-muted)]" aria-hidden="true" />
-            </button>
-          </DropdownMenu.Trigger>
-          <DropdownMenu.Portal>
-            <DropdownMenu.Content
-              align="start"
-              sideOffset={6}
-              data-testid="version-select-menu"
-              className="curio-overlay-shadow z-50 max-h-80 w-72 overflow-y-auto border border-[var(--color-line-strong)] bg-[var(--color-surface)] p-1 text-sm"
-            >
-              <div className="border-b border-[var(--color-line)] px-2.5 py-1.5 font-mono text-[10px] uppercase tracking-[0.12em] text-[var(--color-muted)]">
-                Versions ({versions.length || 1} / {artifact.effective_max_versions ?? 5} max)
-              </div>
-              <div className="py-1">
-                {(versions.length > 0 ? versions : version ? [version] : []).map((option) => {
-                  const active = option.version === version.version;
-                  return (
-                    <DropdownMenu.Item
-                      key={option.version}
-                      onSelect={() => {
-                        if (!active) window.location.assign(`/a/${artifact.slug}/v/${option.version}`);
-                      }}
-                      data-testid={`version-option-${option.version}`}
-                      className="flex cursor-pointer items-start justify-between gap-2 px-2.5 py-1.5 text-xs text-[var(--color-ink)] outline-none data-[highlighted]:bg-[var(--color-surface-hover)]"
-                    >
-                      <span className="min-w-0 flex-1">
-                        <span className="flex items-center gap-1.5 font-mono">
-                          <span className="font-medium">v{option.version}</span>
-                          {option.version === artifact.current_version ? (
-                            <span className="border border-[var(--color-line)] bg-[var(--color-surface-weak)] px-1 py-0 text-[10px] uppercase text-[var(--color-muted)]">
-                              latest
-                            </span>
-                          ) : null}
-                        </span>
-                        {option.change_note ? (
-                          <span className="mt-0.5 block truncate text-[11px] text-[var(--color-muted)]">
-                            {option.change_note}
+      {/* Version marker: the exact snapshot on screen, one click from any other version. */}
+      <DropdownMenu.Root>
+        <DropdownMenu.Trigger asChild>
+          <button
+            type="button"
+            aria-label="Select version"
+            data-testid="version-select-trigger"
+            data-touch-target
+            className="meta workspace-toolbar__version"
+          >
+            v{version.version}
+          </button>
+        </DropdownMenu.Trigger>
+        <DropdownMenu.Portal>
+          <DropdownMenu.Content
+            align="start"
+            sideOffset={6}
+            data-testid="version-select-menu"
+            className="curio-overlay-shadow z-50 max-h-80 w-72 overflow-y-auto border border-[var(--color-line-strong)] bg-[var(--color-surface)] p-1 text-sm"
+          >
+            <div className="border-b border-[var(--color-line)] px-2.5 py-1.5 font-mono text-[10px] uppercase tracking-[0.12em] text-[var(--color-muted)]">
+              Versions ({versions.length || 1} / {artifact.effective_max_versions ?? 5} max)
+            </div>
+            <div className="py-1">
+              {(versions.length > 0 ? versions : version ? [version] : []).map((option) => {
+                const active = option.version === version.version;
+                return (
+                  <DropdownMenu.Item
+                    key={option.version}
+                    onSelect={() => {
+                      if (!active) window.location.assign(`/a/${artifact.slug}/v/${option.version}`);
+                    }}
+                    data-testid={`version-option-${option.version}`}
+                    className="flex cursor-pointer items-start justify-between gap-2 px-2.5 py-1.5 text-xs text-[var(--color-ink)] outline-none data-[highlighted]:bg-[var(--color-surface-hover)]"
+                  >
+                    <span className="min-w-0 flex-1">
+                      <span className="flex items-center gap-1.5 font-mono">
+                        <span className="font-medium">v{option.version}</span>
+                        {option.version === artifact.current_version ? (
+                          <span className="border border-[var(--color-line)] bg-[var(--color-surface-weak)] px-1 py-0 text-[10px] uppercase text-[var(--color-muted)]">
+                            latest
                           </span>
                         ) : null}
                       </span>
-                      {active ? <Check className="mt-0.5 h-3.5 w-3.5 shrink-0 text-[var(--color-ink)]" aria-hidden="true" /> : null}
-                    </DropdownMenu.Item>
-                  );
-                })}
-              </div>
-            </DropdownMenu.Content>
-          </DropdownMenu.Portal>
-        </DropdownMenu.Root>
-        {liveVersion !== null ? (
-          <button
-            type="button"
-            onClick={() => {
-              if (hasUnsavedChanges) {
-                setUnsavedDialogOpen(true);
-              } else if (isHistoricalVersion) {
-                navigate(`/a/${artifact.slug}`);
-              } else {
-                void reloadToLatest();
-              }
-            }}
-            className="inline-flex h-8 items-center gap-1.5 border border-[var(--color-info)] bg-[var(--color-info-soft)] px-2 font-mono text-xs text-[var(--color-info)]"
-            data-testid="live-badge"
-          >
-            <RefreshCw className="h-3 w-3" aria-hidden="true" />
-            v{liveVersion}
-          </button>
-        ) : null}
-      </div>
+                      {option.change_note ? (
+                        <span className="mt-0.5 block truncate text-[11px] text-[var(--color-muted)]">
+                          {option.change_note}
+                        </span>
+                      ) : null}
+                    </span>
+                    {active ? <Check className="mt-0.5 h-3.5 w-3.5 shrink-0 text-[var(--color-ink)]" aria-hidden="true" /> : null}
+                  </DropdownMenu.Item>
+                );
+              })}
+            </div>
+          </DropdownMenu.Content>
+        </DropdownMenu.Portal>
+      </DropdownMenu.Root>
 
-      {/* Review row: Edit, history, review, focus and the primary Share action stay in reach.
-          Phones keep history/review/Share direct and group the rest behind one labelled
-          overflow menu, so a long title never hides a required workflow. */}
-      {isCompactToolbar && activityControl}
-      {(isCompactToolbar || tablet) && moreControl}
+      {/* Star: one inline toggle, independent of every menu. */}
+      <button
+        type="button"
+        onClick={() => void toggleStar()}
+        aria-label={artifact.starred ? 'Unstar artifact' : 'Star artifact'}
+        aria-pressed={artifact.starred}
+        title={artifact.starred ? 'Unstar' : 'Star'}
+        data-testid="toolbar-star"
+        data-touch-target
+        className="btn btn-ghost btn-icon workspace-toolbar__star"
+      >
+        <Star className={artifact.starred ? 'fill-current' : undefined} aria-hidden="true" />
+      </button>
+
+      <span className="workspace-toolbar__spacer" aria-hidden="true" />
+
+      {/* Reader actions: Focus, Review change, Share and the single More menu. */}
       <div className="workspace-toolbar__actions">
-        {!isCompactToolbar && canEdit && isInlineEditable ? (
-          editing ? (
-            <ToolbarPrimaryButton
-              label="Done"
-              icon={<Check className="h-3.5 w-3.5" aria-hidden="true" />}
-              text="Done"
-              testId="exit-edit-mode"
-              onClick={exitEditMode}
+        <ToolbarButton
+          label={focusMode ? 'Exit focus' : 'Focus on artifact'}
+          title={focusMode ? 'Exit focus (f)' : 'Focus on artifact (f)'}
+          icon={focusMode ? <Minimize2 aria-hidden="true" /> : <Maximize2 aria-hidden="true" />}
+          testId="toolbar-focus"
+          variant="ghost"
+          pressed={focusMode}
+          onClick={() => (focusMode ? exitFocusMode() : setFocusMode(true))}
+        />
+
+        {artifact.public || artifact.role === null ? null : reviewViewOpen ? (
+          <ToolbarButton
+            label="View artifact"
+            icon={<Eye aria-hidden="true" />}
+            text="View"
+            testId="view-artifact-button"
+            onClick={closeInPageView}
+          />
+        ) : (
+          <ToolbarButton
+            label={reviewPrimary ? `Review change (${proposalCount} open)` : 'Review'}
+            title="Review change"
+            icon={<GitPullRequest aria-hidden="true" />}
+            text={reviewPrimary ? 'Review change' : 'Review'}
+            count={proposalCount}
+            testId="proposals-button"
+            variant={reviewPrimary ? 'primary' : 'soft'}
+            disabled={artifact.public}
+            onClick={() => setProposalsOpen(true)}
+          />
+        )}
+
+        {canInvite ? (
+          shareViewOpen ? (
+            <ToolbarButton
+              label="View artifact"
+              icon={<Eye aria-hidden="true" />}
+              text="View"
+              testId="view-artifact-button"
+              onClick={closeInPageView}
             />
           ) : (
             <ToolbarButton
-              label="Edit"
-              title="Edit artifact (e)"
-              icon={<Pencil className="h-3.5 w-3.5" aria-hidden="true" />}
-              text="Edit"
-              testId="enter-edit-mode"
-              disabled={sourceLoading}
-              onClick={() => setEditing(true)}
+              label="Share"
+              icon={<Share2 aria-hidden="true" />}
+              text="Share"
+              testId="share-button"
+              variant={proposalCount === 0 ? 'primary' : 'soft'}
+              onClick={() => setShareOpen(true)}
             />
           )
         ) : null}
 
-        {!isCompactToolbar && activityControl}
-        <ToolbarButton
-          label={proposalCount > 0 ? `Proposals (${proposalCount})` : 'Proposals'}
-          icon={<GitPullRequest className="h-3.5 w-3.5" aria-hidden="true" />}
-          text={isCompactToolbar || tablet ? 'Review' : 'Proposals'}
-          count={proposalCount}
-          testId="proposals-button"
-          pressed={proposalsOpen}
-          disabled={artifact.public}
-          onClick={() => setProposalsOpen(true)}
-        />
-
-        {canPropose && !canEdit ? (
-          <button
-            type="button"
-            onClick={() => {
-              setProposeIntent(true);
-              setProposalsOpen(true);
-            }}
-            className="hidden h-8 items-center gap-1.5 border border-[var(--color-line)] px-2.5 text-xs font-medium text-[var(--color-ink)] hover:bg-[var(--color-surface-hover)] sm:inline-flex"
-            data-testid="propose-edit"
-            data-touch-target
-          >
-            <GitPullRequest className="h-3.5 w-3.5" aria-hidden="true" />
-            Propose edit
-          </button>
-        ) : null}
-
-        <span className="workspace-toolbar__divider" aria-hidden="true" />
-
-        {fullControls ? (
-          <ToolbarButton
-            label={pendingRequests.length > 0 ? `Edit requests (${pendingRequests.length})` : 'Edit requests'}
-            title="Edit requests"
-            icon={<MessageSquarePlus className="h-3.5 w-3.5" aria-hidden="true" />}
-            text="Edit requests"
-            wideLabel
-            count={pendingRequests.length}
-            testId="request-edit"
-            pressed={pendingOpen}
-            disabled={artifact.public || !canComment}
-            onClick={() => (pendingOpen ? setPendingOpen(false) : openPendingComposer())}
-          />
-        ) : null}
-
-        {!artifact.public || canComment ? (
-          <ToolbarButton
-            label={openCommentsCount > 0 ? `Comments (${openCommentsCount})` : 'Comments'}
-            title="Review comments (c)"
-            icon={<MessageSquare className="h-3.5 w-3.5" aria-hidden="true" />}
-            text="Comments"
-            count={openCommentsCount}
-            testId="comments-button"
-            pressed={commentsOpen}
-            disabled={artifact.public}
-            onClick={() =>
-              commentsOpen ? sideRail?.close() : sideRail?.open('Comments', 'artifact:comments')
-            }
-          />
-        ) : null}
-
-        {fullControls && checksAvailable ? (
-          <ToolbarButton
-            label={
-              browserChecks.view?.status
-                ? `Checks (${checkStatusLabel(browserChecks.view.status)})`
-                : 'Browser checks'
-            }
-            title="Browser checks: desktop and mobile previews"
-            icon={<MonitorCheck className="h-3.5 w-3.5" aria-hidden="true" />}
-            text="Checks"
-            testId="checks-button"
-            pressed={checksOpen}
-            badge={
-              browserChecks.view?.status ? (
-                <span
-                  aria-hidden="true"
-                  data-testid="checks-status-dot"
-                  className={`h-2 w-2 ${
-                    browserChecks.view.status === 'pass'
-                      ? 'bg-[var(--color-success)]'
-                      : browserChecks.view.status === 'error'
-                        ? 'bg-[var(--color-danger)]'
-                        : 'bg-[var(--color-warning)]'
-                  }`}
-                />
-              ) : undefined
-            }
-            onClick={() => setChecksOpen((open) => !open)}
-          />
-        ) : null}
-
-        {!isCompactToolbar ? (
-          <ToolbarButton
-            label={focusMode ? 'Exit focus mode' : 'Focus mode'}
-            title={focusMode ? 'Exit focus mode (f)' : 'Focus mode (f)'}
-            icon={<Maximize2 className="h-3.5 w-3.5" aria-hidden="true" />}
-            text="Focus"
-            wideLabel
-            testId="toolbar-focus"
-            pressed={focusMode}
-            onClick={() => (focusMode ? exitFocusMode() : setFocusMode(true))}
-          />
-        ) : null}
-
-        {!isCompactToolbar && !tablet && moreControl}
-
-        {canInvite ? (
-          <ToolbarPrimaryButton
-            label="Share"
-            icon={<Users className="h-3.5 w-3.5" aria-hidden="true" />}
-            text="Share"
-            testId="share-button"
-            onClick={() => setShareOpen(true)}
-          />
-        ) : null}
+        <ToolbarMenuTrigger label="More workspace actions" testId="artifact-more-menu" />
       </div>
     </div>
+    </DropdownMenu.Root>
   );
 
   return (
     <div className="workspace-shell">
       {artifactHeader.target ? createPortal(topBarContent, artifactHeader.target) : topBarContent}
+
+      {/* In-page Review / Share views: the canvas stays mounted (hidden) underneath, so opening
+          them never reloads the sandboxed artifact. Escape or "View" returns to the artifact. */}
+      {inPageView ? (
+        <section
+          data-workspace-view={inPageView}
+          aria-label={inPageView === 'review' ? 'Review changes' : 'Share artifact'}
+          className="curio-screen workspace-view"
+        >
+          {reviewViewOpen ? (
+            <Suspense fallback={<p className="workspace-view__loading">Loading review…</p>}>
+              <ProposalsDrawer
+                key={artifact.slug}
+                slug={artifact.slug}
+                open={proposalsOpen}
+                startInComposer={proposeIntent}
+                targetProposalId={proposalTargetId}
+                onOpenChange={(next) => {
+                  setProposalsOpen(next);
+                  if (!next) {
+                    setProposeIntent(false);
+                    // Closing the drawer consumes the link; a stale target must not pin the next open.
+                    setProposalTargetId(null);
+                  }
+                }}
+                onChanged={() => {
+                  void load();
+                }}
+              />
+            </Suspense>
+          ) : null}
+          {shareViewOpen ? (
+            <Suspense fallback={null}>
+              <ShareDialog key={artifact.slug} artifact={artifact} onClose={() => setShareOpen(false)} />
+            </Suspense>
+          ) : null}
+        </section>
+      ) : null}
 
       {artifact.forked_from || showDetailsBar ? (
         <div
@@ -1862,9 +1837,29 @@ export function ArtifactPage({ me }: ArtifactPageProps) {
         </div>
       ) : null}
 
-      {/* UI-UX U5: Raw source + live preview side-by-side with a resizable,
-         keyboard-accessible split pane (stacked below md). */}
-      {rawOpen ? (
+      {/* Reader chrome: caption above the canvas, the artifact itself, then the review callout. */}
+      <div className="workspace-reader" data-hidden={inPageView ? 'true' : undefined}>
+        <div className="workspace-reader__caption" data-print-hide data-focus-hide>
+          <span className="eyebrow" title={artifact.title}>
+            {workspaceCaption(captionOwner, version.type)}
+          </span>
+          {me?.authenticated && artifact.role !== null ? (
+            <button
+              type="button"
+              onClick={() => void openNextArtifact()}
+              disabled={nextFileBusy}
+              title="Open the next artifact by recency"
+              data-testid="workspace-next-file"
+              className="btn btn-ghost workspace-reader__next"
+            >
+              Next file
+              <ArrowRight aria-hidden="true" />
+            </button>
+          ) : null}
+        </div>
+        {/* UI-UX U5: Raw source + live preview side-by-side with a resizable,
+           keyboard-accessible split pane (stacked below md). */}
+        {rawOpen ? (
         <Suspense fallback={null}>
           <SplitPane
             label="Source and preview"
@@ -1966,31 +1961,72 @@ export function ArtifactPage({ me }: ArtifactPageProps) {
             />
           )}
         </div>
-      )}
+        )}
 
-      {/* UI-UX U2: comments portal into the side rail (inline aside on lg+, drawer below) */}
-      {commentsOpen && !artifact.public && sideRail?.target
+        {/* Open proposals callout: one line of context below the canvas, hidden in Focus mode. */}
+        {!focusMode && latestOpenProposal !== null ? (
+          <button
+            type="button"
+            onClick={() => setProposalsOpen(true)}
+            className="workspace-review-callout"
+            data-testid="workspace-review-callout"
+            data-print-hide
+          >
+            <StatusPill state="review" />
+            <span className="workspace-review-callout__text">
+              <span className="workspace-review-callout__title">{latestOpenProposal.title}</span>
+              <span className="workspace-review-callout__meta">
+                {latestOpenProposal.author_email ?? latestOpenProposal.author_via} · Compare before publishing
+              </span>
+            </span>
+            <ArrowRight className="workspace-review-callout__arrow" aria-hidden="true" />
+          </button>
+        ) : null}
+      </div>
+
+      {/* Right context pane: Comments and History share one segmented switch. */}
+      {paneOpen && !artifact.public && sideRail?.target
         ? createPortal(
-            <Suspense fallback={<div className="p-4 text-xs text-[var(--color-muted)]">Loading comments…</div>}>
-              <CommentRail
-                slug={artifact.slug}
-                comments={allComments}
-                canComment={Boolean(canComment)}
-                canReact={!artifact.public}
-                canCancelAnyRun={canCancelAnyRun}
-                currentUserEmail={me?.user?.email}
-                isArtifactOwner={Boolean(artifact.owned)}
-                agentProgress={Object.values(agentProgress)}
-                focusCommentId={focusCommentId}
-                onChange={() => {
-                  lastAnchorRef.current = null;
-                  if (isBoard) void refreshCommentsOnly(artifact.slug);
-                  else void load();
-                }}
-                getAnchor={() => currentAnchor(version.type)}
-                onJump={jump}
+            <div className="workspace-pane" data-testid="workspace-pane">
+              <SegmentedSwitch
+                label="Artifact context"
+                value={paneTab}
+                onChange={showPane}
+                options={[
+                  { value: 'comments', label: `Comments ${openCommentsCount}`, icon: MessageSquare },
+                  { value: 'history', label: 'History', icon: History },
+                ]}
               />
-            </Suspense>,
+              {paneTab === 'comments' ? (
+                <Suspense fallback={<div className="p-4 text-xs text-[var(--color-muted)]">Loading comments…</div>}>
+                  <CommentRail
+                    slug={artifact.slug}
+                    comments={allComments}
+                    canComment={Boolean(canComment)}
+                    canReact={!artifact.public}
+                    canCancelAnyRun={canCancelAnyRun}
+                    currentUserEmail={me?.user?.email}
+                    isArtifactOwner={Boolean(artifact.owned)}
+                    agentProgress={Object.values(agentProgress)}
+                    focusCommentId={focusCommentId}
+                    onChange={() => {
+                      lastAnchorRef.current = null;
+                      if (isBoard) void refreshCommentsOnly(artifact.slug);
+                      else void load();
+                    }}
+                    getAnchor={() => currentAnchor(version.type)}
+                    onJump={jump}
+                  />
+                </Suspense>
+              ) : (
+                <HistoryPane
+                  slug={artifact.slug}
+                  versions={versions}
+                  currentVersion={version.version}
+                  handoffPrompt={historyPrompt}
+                />
+              )}
+            </div>,
             sideRail.target,
           )
         : null}
@@ -2117,12 +2153,6 @@ export function ArtifactPage({ me }: ArtifactPageProps) {
           </Dialog.Content>
         </Dialog.Portal>
       </Dialog.Root>
-
-      {shareOpen && canInvite ? (
-        <Suspense fallback={null}>
-          <ShareDialog key={artifact.slug} artifact={artifact} onClose={() => setShareOpen(false)} />
-        </Suspense>
-      ) : null}
 
       {maxVersionsOpen ? (
         <Suspense fallback={null}>
@@ -2292,29 +2322,7 @@ export function ArtifactPage({ me }: ArtifactPageProps) {
         </Suspense>
       ) : null}
 
-      {/* M24: proposals review drawer. */}
-      {proposalsOpen ? (
-        <Suspense fallback={null}>
-          <ProposalsDrawer
-            key={artifact.slug}
-            slug={artifact.slug}
-            open={proposalsOpen}
-            startInComposer={proposeIntent}
-            targetProposalId={proposalTargetId}
-            onOpenChange={(next) => {
-              setProposalsOpen(next);
-              if (!next) {
-                setProposeIntent(false);
-                // Closing the drawer consumes the link; a stale target must not pin the next open.
-                setProposalTargetId(null);
-              }
-            }}
-            onChanged={() => {
-              void load();
-            }}
-          />
-        </Suspense>
-      ) : null}
+      {/* M24: proposals review drawer is rendered by the in-page review view above. */}
 
       {/* UI-UX U5: the Inspect / trust drawer (i). */}
       {inspectOpen ? (
