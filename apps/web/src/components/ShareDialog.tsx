@@ -1,4 +1,6 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
+import { useMediaQuery } from './Layout';
+import { useWorkspaceFocus } from '../lib/workspaceFocus';
 import { CurioSelect } from './CurioSelect';
 import * as Dialog from '@radix-ui/react-dialog';
 import type { InviteDelivery } from '@curio/shared/schemas';
@@ -7,7 +9,7 @@ import { expiryBadge, expiryBadgeClass } from '../lib/expiry';
 import './review-share.css';
 
 export interface ShareDialogProps {
-  slug: string;
+  artifact: ArtifactView;
   onClose: () => void;
 }
 
@@ -83,9 +85,18 @@ function customExpiryIso(value: string): string | undefined {
 }
 
 /** Share dialog (WEB-4): invites, grant list, public link, agent share lock, capabilities. */
-export function ShareDialog({ slug, onClose }: ShareDialogProps) {
+export function ShareDialog({ artifact, onClose }: ShareDialogProps) {
+  const { slug, storage_mode: storageMode } = artifact;
+  const focus = useWorkspaceFocus('share-button');
+  const desktop = useMediaQuery('(min-width: 920px)');
+  const requestId = useRef(0);
+  const [access, setAccess] = useState<'loading' | 'ready' | 'failed' | 'denied'>('loading');
+  const [inherited, setInherited] = useState(false);
+  const [manage, setManage] = useState(false);
+  const [editorsCanInvite, setEditorsCanInvite] = useState(false);
   const [grants, setGrants] = useState<GrantSummary[]>([]);
   const [publicLink, setPublicLink] = useState(false);
+  const [changingLink, setChangingLink] = useState(false);
   const [embedEnabled, setEmbedEnabled] = useState(false);
   const [publicNoticeEnabled, setPublicNoticeEnabled] = useState(true);
   const [embedAncestors, setEmbedAncestors] = useState<string[]>([]);
@@ -97,8 +108,6 @@ export function ShareDialog({ slug, onClose }: ShareDialogProps) {
   const [templateVisibility, setTemplateVisibility] = useState<'workspace' | 'shared'>('shared');
   const [artifactExpiresAt, setArtifactExpiresAt] = useState<number | null>(null);
   const [capabilities, setCapabilities] = useState<string[]>([]);
-  const [artifact, setArtifact] = useState<ArtifactView | null>(null);
-  const [storageMode, setStorageMode] = useState<'shared' | 'personal' | null>(null);
   const [policyPublicLinks, setPolicyPublicLinks] = useState(false);
   // AUTH-7: delivery ceiling + SSO-only domains; `deliveryChoice` is the sharer's override.
   const [deliveryView, setDeliveryView] = useState<DeliveryView>({ options: [], sso_domains: [], override_allowed: false });
@@ -117,9 +126,20 @@ export function ShareDialog({ slug, onClose }: ShareDialogProps) {
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
 
-  const refresh = async (): Promise<void> => {
+  const refresh = async (keepControls = false): Promise<void> => {
+    const seq = ++requestId.current;
+    if (!keepControls) setAccess('loading');
     try {
       const result = await api.sharing(slug);
+      if (seq !== requestId.current) return;
+      if (!result.can_invite) {
+        setAccess('denied');
+        return;
+      }
+      setManage(result.can_manage === true);
+      setInherited(result.inherited_access === true);
+      setEditorsCanInvite(result.policy_editors_can_invite);
+      if (!result.can_manage && role === 'co_owner') setRole('viewer');
       setGrants(result.grants);
       setPublicLink(result.public);
       setEmbedEnabled(result.embed_enabled);
@@ -134,27 +154,20 @@ export function ShareDialog({ slug, onClose }: ShareDialogProps) {
       setCapabilities(result.capabilities);
       setPolicyPublicLinks(result.policy_public_links);
       setDeliveryView(result.invite_delivery ?? { options: [], sso_domains: [], override_allowed: false });
-    } catch (err) {
-      setError(err instanceof ApiError ? err.message : 'Could not load sharing settings.');
+      setAccess('ready');
+    } catch {
+      if (seq === requestId.current) setAccess('failed');
     }
   };
 
   useEffect(() => {
     void refresh();
-    api
-      .getArtifact(slug)
-      .then((view) => {
-        setArtifact(view);
-        setStorageMode(view.storage_mode);
-      })
-      .catch(() => {
-        setArtifact(null);
-        setStorageMode(null);
-      });
+    return () => { requestId.current += 1; };
   }, [slug]);
 
   /** Shared grant path; the access window applies to email invites and group grants alike. */
   const submitGrant = async (emails: string[], groups: string[]): Promise<void> => {
+    if (access !== 'ready' || busy || (!manage && role === 'co_owner')) return;
     setBusy(true);
     setError(null);
     setNotice(null);
@@ -192,7 +205,7 @@ export function ShareDialog({ slug, onClose }: ShareDialogProps) {
               : '';
         setNotice(
           (preset && preset.hours !== null
-            ? `Invitation ${status === 'updated' ? 'updated' : 'sent'} with a ${preset.label.toLowerCase()} access window.`
+            ? `Invitation ${status === 'updated' ? 'updated' : 'sent'} with access for ${preset.label.toLowerCase()}.`
             : status === 'updated'
               ? 'Invitation updated.'
               : 'Invitation sent.') + how,
@@ -261,19 +274,23 @@ export function ShareDialog({ slug, onClose }: ShareDialogProps) {
     }
   };
 
-  // Optimistic toggles: reflect the intent immediately, then reconcile with the server.
+  // Do not claim the link is private until the server has confirmed the change.
   const togglePublic = async (value: boolean): Promise<void> => {
-    const previous = publicLink;
+    // The checkbox reflects the user's intent; the privacy summary stays unconfirmed.
+    setChangingLink(true);
     setPublicLink(value);
+    setBusy(true);
+    setError(null);
+    setNotice(null);
     try {
-      const result = (await api.setPublic(slug, value)) as { public?: boolean; pending_confirmation?: boolean };
-      if (result.pending_confirmation) {
-        setPublicLink(previous);
-        setNotice('Enabling the public link needs your confirmation. Review it in your Inbox.');
-      }
+      const result = await api.setPublic(slug, value);
+      if (result.pending_confirmation) setNotice('Enabling the public link needs your confirmation. Review it in your Inbox.');
     } catch (err) {
-      setPublicLink(previous);
       setError(err instanceof ApiError ? err.message : 'Could not update the public link.');
+    } finally {
+      await refresh(true);
+      setChangingLink(false);
+      setBusy(false);
     }
   };
 
@@ -373,10 +390,15 @@ export function ShareDialog({ slug, onClose }: ShareDialogProps) {
     }
   };
 
-  const publicLinkDisabled = !policyPublicLinks;
-  const embedDisabled = !publicLink || embedAncestors.length === 0;
-  const activeGrants = grants.filter((grant) => grant.status !== 'revoked');
-  const roleHint = ROLE_HINTS[role] ?? ROLE_HINTS.viewer;
+  const publicLinkDisabled = !policyPublicLinks || busy;
+  const embedDisabled = changingLink || !publicLink || embedAncestors.length === 0;
+  const activeGrants = grants.filter((grant) =>
+    (grant.status === 'active' || grant.status === 'pending') && (grant.expires_at === null || grant.expires_at > Date.now()));
+  const workspace = isTemplate && templateVisibility === 'workspace';
+  const accessLabels = [publicLink && 'Public link on', inherited && 'Inherited folder access', workspace && 'Workspace template'].filter(Boolean);
+  const roleHint = role === 'editor' && !editorsCanInvite
+    ? 'Publishes edits and reviews proposals. Invitations are disabled by policy.'
+    : ROLE_HINTS[role] ?? ROLE_HINTS.viewer;
 
   return (
     <Dialog.Root
@@ -389,6 +411,7 @@ export function ShareDialog({ slug, onClose }: ShareDialogProps) {
         <Dialog.Overlay className="curio-overlay-in fixed inset-0 z-40 bg-black/40" />
         <Dialog.Content
           aria-describedby={undefined}
+          {...focus}
           data-testid="share-dialog"
           className="curio-overlay-shadow rs-share safe-bottom fixed left-1/2 top-1/2 z-50 w-[min(64rem,calc(100vw-1.5rem))] -translate-x-1/2 -translate-y-1/2 focus:outline-none"
         >
@@ -397,17 +420,10 @@ export function ShareDialog({ slug, onClose }: ShareDialogProps) {
               <p className="rs-eyebrow">Access</p>
               <Dialog.Title className="rs-share-title">Share artifact</Dialog.Title>
               <p className="rs-share-context" data-testid="share-artifact-context">
-                {artifact ? (
-                  <>
-                    <strong data-testid="share-artifact-title">{artifact.title}</strong>
-                    <span aria-hidden="true">·</span>
-                    <span>{typeLabel(artifact.type)}</span>
-                    <span aria-hidden="true">·</span>
-                    <span className="rs-chip">current v{artifact.current_version}</span>
-                    <span className="rs-chip">{publicLink ? 'Public link on' : 'Invite only'}</span>
-                  </>
-                ) : (
-                  <span>Artifact details are loading…</span>
+                <strong data-testid="share-artifact-title" title={artifact.title}>{artifact.title}</strong>
+                <span>{typeLabel(artifact.type)} · current v{artifact.current_version}</span>
+                {access === 'ready' && (
+                  <span className="rs-chip">{changingLink ? 'Updating public access…' : accessLabels.join(' · ') || 'Invite only'}</span>
                 )}
               </p>
             </div>
@@ -417,15 +433,24 @@ export function ShareDialog({ slug, onClose }: ShareDialogProps) {
               </button>
             </Dialog.Close>
           </header>
+          {access === 'loading' && <p role="status" className="p-4">Checking access…</p>}
+          {access === 'denied' && <p role="alert" className="p-4">You do not have permission to invite people.</p>}
+          {access === 'failed' && (
+            <div className="rs-error m-4" role="alert">
+              Unable to verify access. <button type="button" className="underline" onClick={() => void refresh()}>Retry</button>
+            </div>
+          )}
+          {access === 'ready' && <>
+            {error ? <p className="rs-error" role="alert">{error}</p> : notice ? <p className="rs-notice" role="status">{notice}</p> : null}
           <div className="rs-share-body curio-scrollbar">
-            <div className="rs-share-grid">
+            <div className={manage ? 'rs-share-grid' : 'rs-share-invitations'}>
               <div className="rs-share-main">
                 <section className="rs-card" aria-labelledby="share-invite-heading">
                   <h2 id="share-invite-heading" className="rs-card-title">
                     Invite people
                   </h2>
                   <p className="rs-card-note">
-                    Invitations are private: choose exactly what the recipient can do and for how long.
+                    Choose a role and access duration for each invitation.
                   </p>
 
         {/* noValidate: an empty or malformed address must surface our inline error,
@@ -468,7 +493,7 @@ export function ShareDialog({ slug, onClose }: ShareDialogProps) {
                 { value: 'viewer', label: 'Viewer' },
                 { value: 'contributor', label: 'Contributor' },
                 { value: 'editor', label: 'Editor' },
-                { value: 'co_owner', label: 'Co-owner' },
+                ...(manage ? [{ value: 'co_owner', label: 'Co-owner' }] : []),
               ]}
               className="w-full py-2 text-sm"
             />
@@ -577,21 +602,15 @@ export function ShareDialog({ slug, onClose }: ShareDialogProps) {
         </form>
                 </section>
 
-        {notice ? <p className="rs-notice" role="status">{notice}</p> : null}
-        {error ? (
-          <p className="rs-error" role="alert">
-            {error}
-          </p>
-        ) : null}
-
                 <section className="rs-card" aria-labelledby="share-people-heading" data-testid="share-people">
                   <h2 id="share-people-heading" className="rs-card-title">
                     People with access
                   </h2>
                   <p className="rs-card-note">
-                    {activeGrants.length === 0
-                      ? 'Only you have access.'
-                      : `${activeGrants.length} ${activeGrants.length === 1 ? 'grant' : 'grants'} on this artifact. Time-bounded grants close automatically when they expire, including any open live streams.`}
+                    {!changingLink && publicLink && 'Anyone with the link can view the current version. '}
+                    {inherited && 'Access is also inherited from a folder. '}
+                    {workspace && 'Signed-in workspace members can read this template. '}
+                    {activeGrants.length ? 'Direct invitations and group grants are listed below.' : 'No direct invitations.'}
                   </p>
         <ul className="rs-people">
           {activeGrants.map((grant) => {
@@ -616,19 +635,18 @@ export function ShareDialog({ slug, onClose }: ShareDialogProps) {
                       {badge.label}
                     </span>
                   ) : null}
-                  <button type="button" onClick={() => void revoke(grant)} className="rs-revoke" data-touch-target>
+                  {manage && <button type="button" onClick={() => void revoke(grant)} className="rs-revoke" data-touch-target>
                     Revoke
-                  </button>
+                  </button>}
                 </li>
               );
             })}
-          {activeGrants.length === 0 ? <li className="text-sm text-[var(--color-muted)]">Only you have access.</li> : null}
         </ul>
                 </section>
               </div>
 
-              <aside className="rs-share-side" aria-label="Advanced access controls">
-                <details className="rs-advanced" data-testid="share-advanced" open>
+              {manage && <aside className="rs-share-side" aria-label="Advanced access controls">
+                <details className="rs-advanced" data-testid="share-advanced" open={desktop}>
                   <summary>Advanced access controls</summary>
         <div className="rs-advanced-body">
           <label className="rs-option" data-disabled={!publicLink || busy ? 'true' : 'false'}>
@@ -824,9 +842,10 @@ export function ShareDialog({ slug, onClose }: ShareDialogProps) {
           ) : null}
         </div>
                 </details>
-              </aside>
+              </aside>}
             </div>
           </div>
+          </>}
         </Dialog.Content>
       </Dialog.Portal>
     </Dialog.Root>

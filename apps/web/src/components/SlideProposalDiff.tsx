@@ -25,7 +25,11 @@ import { SlideThumbnail } from './viewers/SlideThumbnail';
  * reviewer already left never renders. Thumbnails are parsed and attached only up to a budget
  * and "Show more" adds a page at a time, bounding the DOM however long the deck is.
  */
-export function SlideProposalDiff({ slug, proposalId }: { slug: string; proposalId: string }) {
+export function SlideProposalDiff({ slug, proposalId, onAvailability }: {
+  slug: string;
+  proposalId: string;
+  onAvailability: (value: 'loading' | 'ready' | 'failed') => void;
+}) {
   const [comparison, setComparison] = useState<SlideComparison | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [expanded, setExpanded] = useState<ReadonlySet<number>>(() => new Set());
@@ -53,6 +57,10 @@ export function SlideProposalDiff({ slug, proposalId }: { slug: string; proposal
       cancelled = true;
     };
   }, [slug, proposalId]);
+
+  useEffect(() => {
+    onAvailability(error || comparison?.status === 'unavailable' ? 'failed' : comparison ? 'ready' : 'loading');
+  }, [comparison, error, onAvailability]);
 
   const rows = useMemo(
     () =>

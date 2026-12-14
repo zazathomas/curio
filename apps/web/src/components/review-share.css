@@ -26,6 +26,38 @@
   color: var(--color-ink);
 }
 
+.rs-drawer:has(.rs-sides[data-expanded='true']) {
+  width: 100vw;
+}
+
+.rs-drawer:has(.rs-sides[data-expanded='true']) :is(.rs-toolbar, .rs-compare-summary, .rs-list) {
+  display: none;
+}
+.rs-drawer:has(.rs-sides[data-expanded='true']) .rs-drawer-head { display: flex; padding-block: 0.35rem; }
+.rs-drawer:has(.rs-sides[data-expanded='true']) :is(.rs-eyebrow, .rs-drawer-sub) { display: none; }
+.rs-drawer:has(.rs-sides[data-expanded='true']) .rs-preview { border: 0; padding: 0; }
+.rs-drawer:has(.rs-sides[data-expanded='true']) .rs-body { padding-inline: 0.5rem; }
+
+.rs-modes {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 0.25rem;
+}
+
+.rs-modes .rs-tab { letter-spacing: normal; text-transform: none; font: inherit; padding-inline: 0.5rem; }
+.rs-modes [aria-pressed='true'] { background: var(--color-tint); color: var(--color-accent); border-color: currentColor; }
+.rs-sides:not([data-mode='both']) { grid-template-columns: minmax(0, 1fr); }
+.rs-sides[data-mode='changes'],
+.rs-sides[data-mode='base'] > figure:last-child,
+.rs-sides[data-mode='staged'] > figure:first-child { display: none; }
+
+/* Keep wide code and unbroken tokens inside the diff, not the drawer's scrollport. */
+.rs-body :is(td, pre, code), .rs-body { overflow-wrap: anywhere; }
+.rs-body [data-testid='proposal-diff'] { min-width: 0; max-width: 100%; overflow-x: auto; }
+.rs-body [data-testid='proposal-diff'] table { table-layout: fixed; }
+.rs-body [data-testid='proposal-diff'] .w-12 { width: 2.5rem; }
+
 .rs-drawer-head {
   display: flex;
   align-items: flex-start;
@@ -448,8 +480,15 @@
 .rs-share-context strong {
   font-weight: 600;
   color: var(--color-ink);
-  overflow-wrap: anywhere;
+  min-width: 0;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  overflow: hidden;
 }
+
+.rs-share-invitations { max-width: 42rem; margin-inline: auto; }
+.rs-share :is(.rs-error, .rs-notice) { overflow-wrap: anywhere; max-height: 25dvh; overflow-y: auto; }
+.rs-people:empty { display: none; }
 
 .rs-share-body {
   min-height: 0;
@@ -740,6 +779,32 @@
   font-size: 0.75rem;
   line-height: 1.5;
   color: var(--color-warning);
+}
+
+@media (max-width: 640px), (max-height: 500px) {
+  .rs-tabs { min-width: 0; max-width: 100%; flex-wrap: nowrap; overflow-x: auto; }
+  .rs-toolbar { gap: 0.35rem; padding-block: 0.35rem; }
+  .rs-drawer-head { align-items: center; }
+  .rs-preview > :first-child { position: absolute; clip-path: inset(50%); width: 1px; height: 1px; overflow: hidden; }
+  .rs-compare-summary { padding: 0.35rem 0.5rem; font-size: 0.75rem; }
+  .rs-modes { gap: 0.25rem; }
+  .rs-modes .rs-tab { font-size: 0.75rem; padding-inline: 0.32rem; }
+  .rs-modes .rs-secondary { font-size: 0.75rem; padding: 0.3rem 0.5rem; }
+  .rs-tab { padding-inline: 0.5rem; }
+  .rs-drawer-head { padding-block: 0.5rem; }
+  .rs-drawer-head .rs-eyebrow { display: none; }
+  .rs-preview { padding: 0.65rem; }
+  .rs-decisions { max-height: 38dvh; overflow-y: auto; }
+  .rs-advanced { margin-top: 0; }
+  .rs-share .rs-input { font-size: 1rem; }
+}
+
+@media (max-height: 500px) {
+  .rs-drawer-head { padding-block: 0.25rem; }
+  .rs-drawer-sub, .rs-share-head .rs-eyebrow { display: none; }
+  .rs-share .rs-share-head { padding-block: 0.5rem; }
+  .rs-toolbar { flex-wrap: nowrap; }
+  .rs-toolbar > button { flex: none; }
 }
 
 /* Phones: full-bleed share surface and comfortable decision targets. */

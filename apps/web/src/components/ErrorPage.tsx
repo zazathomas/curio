@@ -688,10 +688,7 @@ export function ErrorPage({
           />
           {variant.code}
         </span>
-        <svg className="h-3.5 w-3.5 opacity-45" viewBox="0 0 32 32" fill="none" aria-hidden="true">
-          <polygon points="16,4.5 28.5,11 16,17.5 3.5,11" fill="var(--color-ink)" />
-          <polyline points="4.5,16.75 16,22.75 27.5,16.75" stroke="var(--color-ink)" strokeWidth="2.4" />
-        </svg>
+        <img src="/favicon.svg" alt="" width="16" height="16" />
       </div>
 
       {/* Content stack: aspect-locked illustration, copy, actions. The SVG keeps its

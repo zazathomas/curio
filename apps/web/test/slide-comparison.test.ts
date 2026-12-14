@@ -314,7 +314,7 @@ describe('slide comparison wiring', () => {
     expect(drawer).toContain("import { SLIDES_MIME } from '../lib/slideComparison';");
     expect(drawer).toContain('artifactType: result.artifact_type ?? null,');
     // One instance per selected proposal: its in-flight read is discarded with the instance.
-    expect(drawer).toContain('<SlideProposalDiff key={active.id} slug={slug} proposalId={active.id} />');
+    expect(drawer).toContain('<SlideProposalDiff key={active.id} slug={slug} proposalId={active.id} onAvailability={setAvailability} />');
     expect(drawer.match(/data-testid="proposal-diff"/g)?.length).toBe(2);
     expect(drawer).toContain('data-testid="proposal-source-diff"');
     expect(drawer).toContain('Source diff · +{diff.additions} −{diff.deletions}');

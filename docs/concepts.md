@@ -29,9 +29,21 @@ Operators can set a server-wide retention sweep (`RETENTION_DAYS`) and a restore
 
 ## Library, Folders, Templates & Backlinks
 
+Click a card’s cover or title to open it. Choose **Needs review** to see private artifacts with open changes you can merge in the current scope. The review link opens the proposals drawer. The library shows the latest change note and client when available. A live-room count reflects connections on the serving replica when the list loaded.
+
 - **Folders** are a nested tree with drag-and-drop organization. Access inherits: a user's effective role on an artifact is `max(direct grant, folder grant, group grant)`.
 - **Templates**: any artifact can be published as a categorized organization template. `curio_list(scope: "templates")` lists the ones you can read; a human instantiates one from the gallery and the copy records `forked_from`.
 - **Backlinks**: publishing `curio://<slug>` or `/a/<slug>` text indexes a reference. The target's Inspect drawer shows "Referenced by" only for sources the viewer can read, so private artifacts never leak titles, slugs, or counts.
+
+### Touch and tablet controls
+
+Curio uses larger controls when a touchscreen is available, even if a keyboard or mouse is attached. Rotating the tablet or resizing a split-screen window changes the layout without starting a new session.
+
+- **Library:** Tap a cover to open it. Press and hold it to open the same actions as the three-dot button. Use **Move to folder** to file an artifact or **Move folder to…** to organize folders without dragging.
+- **Proposals:** Swipe left on the comparison strip for Proposed or right for Base. You can also tap the labelled buttons. Touches inside a preview still go to the artifact.
+- **Slides:** Swipe across a slide to go forward or back. The editor accepts swipes on the preview, not the Markdown source. Prev and Next still work.
+- **Boards:** Drag the grip on an editable card. Hold it near the left or right edge to scroll across columns. To move without dragging, tap the card and choose **Status**. Swipe elsewhere to scroll the board.
+- **Editing:** The Markdown selection toolbar sits above the keyboard. Wide CSV grids scroll independently. Excalidraw keeps its own drawing, pen and zoom gestures.
 
 ## Access: Roles, Grants, Groups & Public Links
 
@@ -41,11 +53,15 @@ If you’re already signed in, open **Shared with me** or follow the artifact UR
 
 An email invite creates a **pending grant** and tells the recipient one of two ways. In `magic_link` deployments they get a single-use sign-in link; in `oidc` and `plugin` deployments they get a link-less notice and the grant activates on their first SSO sign-in; `hybrid` deployments pick per domain (`POLICY_SSO_DOMAINS`). Agents always send the policy default. Each session records which path signed it in, visible under **Settings → Active sessions**, and pinning a domain to SSO signs out its existing magic-link sessions and drops verified aliases in it. Revoking a session also closes the live streams it opened. See [Invite Delivery](authentication.md#invite-delivery-magic-link-or-sso-notice).
 
+**Share** distinguishes direct invitations from inherited folder access, workspace templates and public links. If access cannot be verified, retry before making changes. On smaller screens, expand **Advanced access controls** for owner settings. Editors can invite people up to editor when policy allows it.
+
 A **public link** lets anonymous visitors see the current version only. Enabling one hides comments, and anonymous visitors never get storage, `ai.complete`, or connectors. Public links can be disabled server-wide (`POLICY_PUBLIC_LINKS`), and `EMBED_FRAME_ANCESTORS` controls which origins may embed them. Unauthorized requests return uniform denials that do not reveal whether an artifact exists.
 
 See [Human Confirmations & Proposal Lock](agents.md#human-confirmations-hl-2--proposal-lock) for how agent-initiated sharing is gated.
 
 ## Review Loop: Comments, Edit Requests & Proposals
+
+In **Proposals**, switch between **Base**, **Proposed** and **Both** for HTML and React, or choose **Changes** for the source diff. Phones start on **Proposed**. Use **Expand comparison** to make more room. If the comparison fails, retry it before merging. A rejected change is listed under **Rejected** even when opened from a direct link.
 
 - **Comments** are threaded, support `@email` / `@group` / `@agent` mentions and reactions, and can be anchored to a Markdown range, code line, CSV cell, slide, Excalidraw element, or board card. Content returned to agents is wrapped in `<untrusted_*>` fences.
 - **Edit requests** and "Send to agent" queue work for an agent; subscribed MCP hosts receive `notifications/resources/updated`.

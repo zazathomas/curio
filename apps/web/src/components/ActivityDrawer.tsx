@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react';
 import * as Dialog from '@radix-ui/react-dialog';
+import { useWorkspaceFocus } from '../lib/workspaceFocus';
 import { api, ApiError, type ActivityEntry } from '../lib/api';
 
 /**
@@ -58,6 +59,7 @@ export function ActivityDrawer({
     };
   }, [open, slug]);
 
+  const focus = useWorkspaceFocus('activity-button');
   const visible = filter === 'all' ? entries : entries.filter((entry) => entry.kind === filter);
 
   return (
@@ -67,6 +69,7 @@ export function ActivityDrawer({
         <Dialog.Content
           className="curio-drawer-in-right safe-top safe-bottom curio-overlay-shadow fixed inset-y-0 right-0 z-50 flex w-[min(30rem,96vw)] flex-col border-l border-[var(--color-line-strong)] bg-[var(--color-surface)] focus:outline-none"
           aria-describedby={undefined}
+          {...focus}
           data-testid="activity-drawer"
         >
           <Dialog.Title className="border-b border-[var(--color-line)] px-4 py-3 font-mono text-sm text-[var(--color-ink)]">

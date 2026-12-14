@@ -7,6 +7,7 @@
  */
 
 import {
+  canPerform,
   diffTargets,
   extensionForMime,
   hasRole,
@@ -17,6 +18,7 @@ import {
 import type { Actor } from '../../context.js';
 import { decodeCursor, type ArtifactSummaryRow } from '../../db/repo.js';
 import type { Artifact, ArtifactVersion } from '../../db/types.js';
+import { canReviewProposal } from '../reviewInbox.js';
 import { toAgentRunView } from '../comments.js';
 import { accessDenied, invalidRequest, notFound } from '../errors.js';
 import { aggregateReactions } from '../reactions.js';
@@ -109,6 +111,9 @@ export class ArtifactReads {
       updated_at: artifact.updatedAt,
       expires_at: artifact.expiresAt,
       owned: hasRole(access.role, 'owner'),
+      ...(actor?.via === 'web' ? {
+        can_invite: canPerform(access.role, 'invite', { editorsCanInvite: policy.POLICY_EDITORS_CAN_INVITE }),
+      } : {}),
       role: access.role,
       version: version ? versionView(version) : null,
     };
@@ -221,6 +226,8 @@ export class ArtifactReads {
       throw invalidRequest('cursor is malformed; pass the next_cursor returned by a previous page.');
     }
     const policy = await this.ctx.policy.get();
+    const galleryMetadata = actor.via === 'web' && Boolean(actor.userId) && query.scope !== 'public' && query.scope !== 'templates';
+    if (query.needs_review && !galleryMetadata) return { items: [], nextCursor: null };
     if (query.scope === 'public' && !policy.POLICY_PUBLIC_LINKS) {
       return { items: [], nextCursor: null };
     }
@@ -267,6 +274,11 @@ export class ArtifactReads {
       scope: query.scope,
       userId: actor.userId,
       emails,
+      galleryMetadata,
+      ...(query.needs_review ? {
+        reviewFolderIds: [...folderMap].filter(([, role]) => canPerform(role, 'review_proposal')).map(([id]) => id),
+        reviewOwnerFolderIds: [...folderMap].filter(([, role]) => hasRole(role, 'owner')).map(([id]) => id),
+      } : {}),
       sessionId: actor.clientSessionId ?? actor.sessionId,
       query: query.query,
       type: query.type,
@@ -274,7 +286,7 @@ export class ArtifactReads {
       cursor: query.cursor,
       ...(query.scope === 'folder' && query.folder_id ? { folderId: query.folder_id } : {}),
       ...(query.scope === 'shared' || query.scope === 'templates' ? { folderIds: [...folderMap.keys()] } : {}),
-      ...(query.scope === 'shared' || query.scope === 'templates' ? { groupIds } : {}),
+      ...(query.scope === 'shared' || query.scope === 'templates' || query.scope === 'folder' ? { groupIds } : {}),
       ...(query.starred ? { starredBy: actor.userId } : {}),
       ...(query.tag ? { tag: query.tag } : {}),
       ...(query.scope === 'templates' && query.category ? { category: query.category } : {}),
@@ -303,6 +315,10 @@ export class ArtifactReads {
         ...item,
         tags: tagMap.get(item.id) ?? [],
         starred: starredIds.has(item.id),
+        ...(actor.via === 'web' ? {
+          canInvite: canPerform(item.role as Role, 'invite', { editorsCanInvite: policy.POLICY_EDITORS_CAN_INVITE }),
+          ...(galleryMetadata && !canReviewProposal(item, item.role as Role) ? { openProposals: 0 } : {}),
+        } : {}),
       })),
       nextCursor: result.nextCursor,
     };

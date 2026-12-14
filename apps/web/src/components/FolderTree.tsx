@@ -67,6 +67,33 @@ function isSameOrDescendant(folders: FolderView[], ancestorId: string, candidate
   return false;
 }
 
+/** Render only in the open submenu. Walking the tree once also disambiguates
+ * duplicate names and excludes the moved folder's whole subtree. */
+function FolderMoveOptions({ tree, source, move }: {
+  tree: FolderTreeNode[];
+  source: FolderView;
+  move: (targetId: string) => void;
+}) {
+  const options: React.ReactElement[] = [];
+  const visit = (nodes: FolderTreeNode[], prefix: string) => {
+    for (const { folder, children } of nodes) {
+      if (folder.id === source.id) continue;
+      const path = prefix + folder.name;
+      if (folder.role === 'owner' && folder.id !== source.parent_id) {
+        options.push(
+          <DropdownMenu.Item key={folder.id} onSelect={() => move(folder.id)}
+            className="flex cursor-pointer items-center px-2 py-1.5 data-[highlighted]:bg-[var(--color-surface-hover)]">
+            <span className="break-words [overflow-wrap:anywhere]">{path}</span>
+          </DropdownMenu.Item>,
+        );
+      }
+      visit(children, path + ' / ');
+    }
+  };
+  visit(tree, '');
+  return options.length ? <>{options}</> : <DropdownMenu.Item disabled>No other folders</DropdownMenu.Item>;
+}
+
 /** Read drag payload from DataTransfer, falling back to `activeDrag` when needed. */
 function readDropPayload(
   dataTransfer: DataTransfer,
@@ -416,7 +443,7 @@ export function FolderTree({
                 aria-label={`New subfolder in ${folder.name}`}
                 title={`New subfolder in ${folder.name}`}
                 data-touch-target
-                className="grid min-h-[44px] min-w-[44px] shrink-0 place-items-center text-[var(--color-muted)] opacity-100 transition-opacity hover:text-[var(--color-ink)] focus:opacity-100 group-hover:opacity-100 sm:h-5 sm:w-5 sm:min-h-0 sm:min-w-0 sm:opacity-0"
+                className="folder-add-child grid min-h-[44px] min-w-[44px] shrink-0 place-items-center text-[var(--color-muted)] opacity-100 transition-opacity hover:text-[var(--color-ink)] focus:opacity-100 group-hover:opacity-100 sm:h-5 sm:w-5 sm:min-h-0 sm:min-w-0 sm:opacity-0"
               >
                 <FolderPlus className="h-3 w-3" aria-hidden="true" />
               </button>
@@ -465,6 +492,16 @@ export function FolderTree({
                       <Pencil className="h-3.5 w-3.5 text-[var(--color-muted)]" aria-hidden="true" />
                       <span>Rename</span>
                     </DropdownMenu.Item>
+                    <DropdownMenu.Sub>
+                      <DropdownMenu.SubTrigger className="flex cursor-pointer items-center justify-between px-2 py-1.5 data-[state=open]:bg-[var(--color-surface-hover)]">
+                        Move folder to… <ChevronRight className="h-4 w-4" aria-hidden="true" />
+                      </DropdownMenu.SubTrigger>
+                      <DropdownMenu.Portal>
+                        <DropdownMenu.SubContent className="curio-overlay-shadow z-[60] max-h-72 min-w-40 max-w-64 overflow-auto border border-[var(--color-line-strong)] bg-[var(--color-surface)] p-1 text-sm">
+                          <FolderMoveOptions tree={tree} source={folder} move={(target) => void onDropFolder(folder.id, target)} />
+                        </DropdownMenu.SubContent>
+                      </DropdownMenu.Portal>
+                    </DropdownMenu.Sub>
                     {folder.parent_id !== null ? (
                       <DropdownMenu.Item
                         onSelect={() => void onDropFolder(folder.id, null)}
@@ -595,7 +632,7 @@ export function FolderTree({
       </ul>
 
       <p className="font-mono text-[10px] text-[var(--color-faint)]">
-        Drag artifacts or folders to organize.
+        Drag to organize or use the actions menu to move items.
       </p>
 
       <form

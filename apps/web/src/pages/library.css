@@ -16,6 +16,15 @@
   align-items: stretch;
 }
 
+/* Search needs a full line even at 320px; keep the primary action beside the title. */
+@media (width < 640px) {
+  .library-heading { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; }
+  .library-heading > div { display: contents; }
+  .library-heading > div > div { grid-column: 1 / -1; grid-row: 2; }
+  .library-heading #gallery-search { font-size: 1rem; }
+  .library-heading [data-testid='library-create'] { grid-column: 2; grid-row: 1; }
+}
+
 .library-card {
   border-radius: var(--radius-card);
   background: var(--color-surface);

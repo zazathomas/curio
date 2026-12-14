@@ -22,7 +22,7 @@ export interface ToolbarButtonProps {
   icon: ReactNode;
   testId: string;
   onClick: () => void;
-  /** Visible text label. Hidden on phones, shown from `sm` up. */
+  /** Visible text label. Priority actions also show labels on phones. */
   text?: string;
   /** Appended after the visible label when it changes what the action covers. */
   count?: number;
@@ -68,7 +68,7 @@ export function ToolbarButton({
       {text ? (
         <span className={`workspace-toolbar__label${wideLabel ? ' workspace-toolbar__label--wide' : ''}`}>
           {text}
-          {count !== undefined && count > 0 ? <span className="workspace-toolbar__count"> ({count})</span> : null}
+          {count !== undefined && count > 0 ? <span className="workspace-toolbar__count"> ({count > 99 ? '99+' : count})</span> : null}
         </span>
       ) : null}
       {badge}

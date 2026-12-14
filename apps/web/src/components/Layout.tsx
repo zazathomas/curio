@@ -20,6 +20,7 @@ import {
   type LucideIcon,
 } from 'lucide-react';
 import { api } from '../lib/api';
+import { TOUCH_QUERY, useTouchViewport } from '../lib/touch';
 import { cycleTheme, THEME_LABELS, useTheme } from '../lib/theme';
 import { useAnnounce } from './LiveAnnouncer';
 
@@ -234,6 +235,7 @@ export function Layout({
   onSideRailOpenChange,
   sideRailTitle,
 }: LayoutProps) {
+  useTouchViewport();
   const mainRef = useRef<HTMLElement | null>(null);
   const headerRef = useRef<HTMLElement | null>(null);
   const railRef = useRef<HTMLElement | null>(null);
@@ -241,6 +243,10 @@ export function Layout({
   const location = useLocation();
   const announce = useAnnounce();
   const isLg = useMediaQuery(LG_QUERY);
+  // Keep a single portal target across tablet rotations. Moving the composer
+  // between DOM nodes remounts it and discards a partially written reply.
+  const touch = useMediaQuery(TOUCH_QUERY);
+  const inlineRail = isLg && !touch;
 
   /* Mobile navigation drawer (UI-UX U2). */
   const [navOpen, setNavOpen] = useState(false);
@@ -420,7 +426,7 @@ export function Layout({
           {isArtifactFullView ? (
             <div
               ref={setArtifactHeaderTarget}
-              className="safe-x flex h-12 w-full items-center gap-2 px-3"
+              className="safe-x flex min-h-12 w-full items-center gap-2 px-3"
               data-testid="artifact-top-bar"
             >
               {/* Fallback shown only while ArtifactPage is loading its data */}
@@ -566,7 +572,7 @@ export function Layout({
                 return (
                   <Fragment key={item.to}>
                     {group !== previousGroup ? (
-                      <li role="presentation" className="group-data-collapsed:hidden">
+                      <li className="group-data-collapsed:hidden">
                         <p className="px-2 pb-1 pt-3 font-mono text-[10px] uppercase tracking-[0.14em] text-[var(--color-faint)] first:pt-0">
                           {group}
                         </p>
@@ -640,7 +646,7 @@ export function Layout({
           >
             {children}
           </main>
-          {railOpen && isLg ? (
+          {railOpen && inlineRail ? (
             <aside
               data-comment-rail
               data-region="rail"
@@ -659,10 +665,10 @@ export function Layout({
           ) : null}
         </div>
 
-        {/* Side-rail drawer (UI-UX U2, < lg): full keyboard trap + focus restoration.
+        {/* Side-rail drawer (touch or narrow): full keyboard trap + focus restoration.
             Stays mounted while a rail session exists so Radix restores focus cleanly
             on the open → false transition instead of an abrupt unmount. */}
-        {!isLg && railTitle ? (
+        {!inlineRail && railTitle ? (
           <SideRailDrawer
             open={railOpen}
             title={railTitle}
@@ -696,14 +702,11 @@ export function Layout({
   );
 }
 
-/**
- * Geometric brand mark (OpenCode design language §1.4): a sharp nested-frame square
- * glyph drawn as an SVG (16×20 aspect ratio, 0px corners, no  tile, no icon CDN).
- */
+/** Keep operator branding intact; use the Refined tile for unbranded workspaces. */
 function BrandMark({ name, logoUrl }: { name: string; logoUrl?: string | undefined }) {
   const safeLogo = logoUrl && (logoUrl.startsWith('/') || /^https?:\/\//i.test(logoUrl)) ? logoUrl : null;
   return (
-    <Link to="/" className="flex items-center gap-2 text-[var(--color-ink)]">
+    <Link to="/" aria-label={name} className="flex min-w-0 items-center gap-2 text-[var(--color-ink)]">
       {safeLogo ? (
         <img
           src={safeLogo}
@@ -712,35 +715,13 @@ function BrandMark({ name, logoUrl }: { name: string; logoUrl?: string | undefin
           className="h-5 w-auto max-w-[120px] shrink-0 object-contain"
         />
       ) : (
-        <svg
-          aria-hidden="true"
-          focusable="false"
-          width="20"
-          height="20"
-          viewBox="0 0 32 32"
-          className="shrink-0"
-          fill="none"
-        >
-          <polygon points="16,4.5 28.5,11 16,17.5 3.5,11" fill="currentColor" />
-          <polyline
-            points="4.5,16.75 16,22.75 27.5,16.75"
-            stroke="currentColor"
-            strokeWidth="2.4"
-            strokeLinejoin="miter"
-            strokeLinecap="square"
-            opacity="0.88"
-          />
-          <polyline
-            points="4.5,22 16,28 27.5,22"
-            stroke="currentColor"
-            strokeWidth="2.4"
-            strokeLinejoin="miter"
-            strokeLinecap="square"
-            opacity="0.52"
-          />
-        </svg>
+        <img src="/icons/curio.svg" alt="" width="32" height="32" className="shrink-0" />
       )}
-      <span className="truncate font-mono text-[15px] tracking-tight">{name}</span>
+      <span className={safeLogo || name !== 'Curio'
+        ? 'truncate font-mono text-[15px] tracking-tight'
+        : 'truncate font-mono text-[22px] font-bold lowercase leading-none tracking-[-0.075em]'}>
+        {name}
+      </span>
     </Link>
   );
 }
@@ -948,7 +929,7 @@ function SideRailDrawer({
           className="curio-drawer-in-right safe-top safe-bottom fixed inset-y-0 right-0 z-50 flex w-[min(24rem,92vw)] flex-col border-l border-[var(--color-line)] bg-[var(--color-surface)] focus:outline-none"
           aria-describedby={undefined}
         >
-          <Dialog.Title className="border-b border-[var(--color-line)] px-4 py-3 font-mono text-sm">{title}</Dialog.Title>
+          <Dialog.Title className="border-b border-[var(--color-line)] px-4 py-3 pr-16 font-mono text-sm">{title}</Dialog.Title>
           <div
             className="min-h-0 flex-1 overflow-y-auto p-4"
             data-region="rail"

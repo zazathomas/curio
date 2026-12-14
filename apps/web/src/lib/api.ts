@@ -90,6 +90,11 @@ export interface ArtifactSummary {
   expires_at?: number | null;
   owner_email?: string;
   role?: string;
+  can_invite?: boolean;
+  open_proposals?: number;
+  last_change?: string | null;
+  last_client?: string | null;
+  active_editors?: number;
   public: boolean;
   /** Retention hold state (CM-8): shown as a badge in the gallery. */
   legal_hold?: boolean;
@@ -303,6 +308,7 @@ export interface ArtifactView {
   updated_at: number;
   expires_at?: number | null;
   owned: boolean;
+  can_invite?: boolean;
   role: string | null;
   version: VersionView | null;
   comments?: CommentView[];
@@ -709,6 +715,7 @@ export const api = {
     type?: string;
     tag?: string;
     starred?: boolean;
+    needs_review?: boolean;
     folder_id?: string;
     limit?: number;
     cursor?: string | null;
@@ -719,6 +726,7 @@ export const api = {
     if (params.tag) search.set('tag', params.tag);
     if (params.category) search.set('category', params.category);
     if (params.starred) search.set('starred', 'true');
+    if (params.needs_review) search.set('needs_review', 'true');
     if (params.folder_id) search.set('folder_id', params.folder_id);
     if (params.limit) search.set('limit', String(params.limit));
     if (params.cursor) search.set('cursor', params.cursor);
@@ -1178,6 +1186,10 @@ export const api = {
     expires_at: number | null;
     capabilities: string[];
     policy_public_links: boolean;
+    policy_editors_can_invite: boolean;
+    inherited_access?: boolean;
+    can_invite?: boolean;
+    can_manage?: boolean;
     /** AUTH-7: available deliveries, SSO-only domains, and whether the sharer may override. */
     invite_delivery: { options: InviteDelivery[]; sso_domains: string[]; override_allowed: boolean };
   }> =>

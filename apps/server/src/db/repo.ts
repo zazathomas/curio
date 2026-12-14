@@ -232,6 +232,10 @@ export interface ArtifactListFilter {
   folderId?: string | undefined;
   /** Folders the caller reaches through folder grants (drives `shared` inheritance). */
   folderIds?: string[] | undefined;
+  /** Browser library: filter before pagination, including inherited review permissions. */
+  reviewFolderIds?: string[];
+  reviewOwnerFolderIds?: string[];
+  galleryMetadata?: boolean;
   /** Only artifacts the caller starred. */
   starredBy?: string | undefined;
   /** Only artifacts carrying this tag. */
@@ -249,6 +253,10 @@ export interface ArtifactListFilter {
 export interface ArtifactSummaryRow extends Artifact {
   ownerEmail: string;
   role: string;
+  canInvite?: boolean;
+  openProposals?: number;
+  lastChange?: string | null;
+  lastClient?: string | null;
   /** Attached by the artifact service for gallery rendering (WEB-1). */
   tags?: string[];
   starred?: boolean;
@@ -1756,7 +1764,7 @@ export class Repo {
       sql`a.deleted_at IS NULL`,
       sql`(a.expires_at IS NULL OR a.expires_at > ${now} OR a.legal_hold = ${true})`,
     ];
-    const joins = hasQuery
+    const joins = hasQuery || filter.galleryMetadata
       ? sql`LEFT JOIN artifact_versions v ON v.artifact_id = a.id AND v.version = a.current_version JOIN users u ON u.id = a.owner_id`
       : sql`JOIN users u ON u.id = a.owner_id`;
     let grantRank = sql`NULL`;
@@ -1860,6 +1868,17 @@ export class Repo {
       }
     }
 
+    const openCount = sql`(SELECT COUNT(*) FROM edit_proposals ep WHERE ep.artifact_id = a.id AND ep.status = 'open')`;
+    if (filter.reviewFolderIds) {
+      if (!filter.userId || !filter.galleryMetadata) return { items: [], nextCursor: null };
+      const inherited = (ids: string[]) => ids.length
+        ? sql`a.folder_id IN (${sql.join(ids.map((id) => sql`${id}`), sql`, `)})`
+        : sql`FALSE`;
+      clauses.push(sql`a.public = ${false} AND ${openCount} > 0 AND (
+        a.owner_id = ${filter.userId} OR ${grantRank} >= 4 OR ${inherited(filter.reviewOwnerFolderIds ?? [])}
+        OR (a.agent_proposal_lock = ${false} AND (${grantRank} >= 3 OR ${inherited(filter.reviewFolderIds)}))
+      )`);
+    }
     if (filter.type) clauses.push(sql`a.type = ${filter.type}`);
     if (filter.slugs) {
       if (filter.slugs.length === 0) return { items: [], nextCursor: null };
@@ -1897,8 +1916,11 @@ export class Repo {
       );
     }
 
+    const metadata = filter.galleryMetadata
+      ? sql`, ${openCount} AS open_count, substr(v.change_note, 1, 120) AS last_change, v.created_via AS last_client`
+      : sql``;
     const rows = await this.query.all<Record<string, unknown>>(
-      sql`SELECT a.*, u.email AS owner_email, ${grantRank} AS grant_rank FROM artifacts a ${joins}
+      sql`SELECT a.*, u.email AS owner_email, ${grantRank} AS grant_rank ${metadata} FROM artifacts a ${joins}
         WHERE ${sql.join(clauses, sql` AND `)}
         ORDER BY ${filter.orderById ? sql`a.id DESC` : sql`a.updated_at DESC, a.id DESC`}
         LIMIT ${limit + 1}`,
@@ -1922,7 +1944,12 @@ export class Repo {
         const rank = row.grant_rank === null || row.grant_rank === undefined ? null : num(row.grant_rank);
         role = rank === null ? 'viewer' : rankToRole(rank);
       }
-      return { ...mapArtifact(row), ownerEmail: String(row.owner_email), role };
+      return {
+        ...mapArtifact(row), ownerEmail: String(row.owner_email), role,
+        ...(filter.galleryMetadata ? {
+          openProposals: num(row.open_count), lastChange: strOrNull(row.last_change), lastClient: strOrNull(row.last_client),
+        } : {}),
+      };
     });
     const last = page[page.length - 1];
     return {
@@ -1997,6 +2024,16 @@ export class Repo {
       counts.set(String(row.folder_id), num(row.count));
     }
     return counts;
+  }
+
+  /** Report inherited access without disclosing the folder's members or other contents. */
+  async hasInheritedAccess(folderId: string, now: number): Promise<boolean> {
+    const row = await this.query.get(sql`WITH RECURSIVE parents(id, parent_id) AS (
+      SELECT id, parent_id FROM folders WHERE id = ${folderId}
+      UNION SELECT f.id, f.parent_id FROM folders f JOIN parents p ON f.id = p.parent_id
+    ) SELECT 1 FROM folder_grants g JOIN parents p ON p.id = g.folder_id
+      WHERE g.status = 'active' AND (g.expires_at IS NULL OR g.expires_at > ${now}) LIMIT 1`);
+    return Boolean(row);
   }
 
   async listFolderGrantsByFolderIds(folderIds: string[]): Promise<Map<string, FolderGrant[]>> {

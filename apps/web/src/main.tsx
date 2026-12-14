@@ -3,6 +3,7 @@ import { createRoot } from 'react-dom/client';
 import { BrowserRouter } from 'react-router-dom';
 import { App } from './App';
 import './styles.css';
+import './touch.css';
 
 // Keep Excalidraw's fonts/assets local (offline, no CDN fallback). Must be set before the
 // whiteboard module is first imported.

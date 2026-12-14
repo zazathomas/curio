@@ -82,6 +82,7 @@ export function CurioSelect({
           aria-label={ariaLabel}
           data-testid={testId}
           data-value={value}
+          data-touch-target
           className={`inline-flex items-center justify-between gap-2 border border-[var(--color-line-strong)] bg-[var(--color-surface)] px-2.5 py-1.5 text-left text-xs text-[var(--color-ink)] transition-colors hover:border-[var(--color-ink)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--color-accent)] disabled:cursor-not-allowed disabled:opacity-60 ${className}`}
         >
           <span className="min-w-0 truncate">{displayLabel}</span>

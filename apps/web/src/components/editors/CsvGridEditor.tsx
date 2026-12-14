@@ -119,7 +119,7 @@ export function CsvGridEditor({ content, readOnly, onChange }: CsvGridEditorProp
   const cols = rows[0]?.length ?? 0;
 
   return (
-    <div className="border border-[var(--color-line)] bg-[var(--color-surface)]">
+    <div className="csv-editor min-w-0 border border-[var(--color-line)] bg-[var(--color-surface)]">
       <div className="flex flex-wrap items-center gap-2 border-b border-[var(--color-line)] p-2 text-sm" data-print-hide>
         <button type="button" disabled={readOnly} onClick={addRow} className="border px-2 py-1 disabled:opacity-50">
           Add row
@@ -134,7 +134,7 @@ export function CsvGridEditor({ content, readOnly, onChange }: CsvGridEditorProp
           {dataRows} {dataRows === 1 ? 'data row' : 'data rows'} · {cols} {cols === 1 ? 'column' : 'columns'}
         </span>
       </div>
-      <div className="overflow-auto">
+      <div className="csv-scroll overflow-auto" role="region" aria-label="Editable table" tabIndex={0}>
         <table className="w-full border-collapse text-sm">
           <tbody>
             {rows.map((row, rowIndex) => (

@@ -49,6 +49,7 @@ export function ProposalPreview({
   baseVersion,
   canRun,
   comparison,
+  onAvailability,
 }: {
   slug: string;
   proposalId: string;
@@ -58,6 +59,7 @@ export function ProposalPreview({
   canRun: boolean;
   /** Bounded comparison metadata from the same diff read (null when an older server omitted it). */
   comparison: ProposalComparisonData | null;
+  onAvailability: (value: 'loading' | 'ready' | 'failed') => void;
 }) {
   const toast = useToast();
   const announce = useAnnounce();
@@ -211,7 +213,7 @@ export function ProposalPreview({
         </h4>
       </div>
 
-      <ProposalComparison slug={slug} proposalId={proposalId} baseVersion={baseVersion} comparison={comparison} />
+      <ProposalComparison slug={slug} proposalId={proposalId} baseVersion={baseVersion} comparison={comparison} onAvailability={onAvailability} />
 
       <div className="space-y-2 border-t border-[var(--color-line)] pt-3" data-testid="proposal-checks">
         <p className="font-mono text-[11px] uppercase tracking-[0.12em] text-[var(--color-muted)]">Startup checks · proposed output</p>

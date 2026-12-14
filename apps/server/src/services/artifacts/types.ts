@@ -245,6 +245,7 @@ export interface ArtifactView {
   updated_at: number;
   expires_at: number | null;
   owned: boolean;
+  can_invite?: boolean;
   role: string | null;
   version: VersionView | null;
   comments?: CommentView[];

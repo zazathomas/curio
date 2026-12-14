@@ -307,7 +307,10 @@ function Highlight({text,words}:{text:string;words:string[]}) {
   const pattern = new RegExp('(' + words.map(escapeRegExp).join('|') + ')', 'gi');
   return <>{text.split(pattern).map((part,index)=>index % 2 ? <mark key={index}>{part}</mark> : part)}</>;
 }
-function Mark(){return <svg aria-hidden="true" viewBox="0 0 32 32" width="21" height="21" fill="none"><polygon points="16,4.5 28.5,11 16,17.5 3.5,11" fill="currentColor"/><polyline points="4.5,16.75 16,22.75 27.5,16.75" stroke="currentColor" strokeWidth="2.4" opacity=".88"/><polyline points="4.5,22 16,28 27.5,22" stroke="currentColor" strokeWidth="2.4" opacity=".52"/></svg>}
+function Mark(){return <svg aria-hidden="true" viewBox="0 0 32 32" width="26" height="26">
+  <rect width="32" height="32" rx="4" fill="#2358c9" />
+  <path d="M16 7 26 12 16 17 6 12Z M6 16l10 5 10-5 M6 20l10 5 10-5" fill="none" stroke="#fff" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" />
+</svg>}
 export default function App() {
   const [route,setRoute] = useState(currentRoute);
   const [query,setQuery] = useState('');

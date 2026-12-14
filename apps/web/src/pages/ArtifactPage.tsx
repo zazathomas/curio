@@ -1,5 +1,6 @@
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
+import { TOUCH_QUERY } from '../lib/touch';
 import { Link, useNavigate, useParams, useSearchParams } from 'react-router-dom';
 import * as Dialog from '@radix-ui/react-dialog';
 import * as DropdownMenu from '@radix-ui/react-dropdown-menu';
@@ -212,7 +213,11 @@ export function ArtifactPage({ me }: ArtifactPageProps) {
   /* Refined toolbar placement: phones keep history, review and Share in the row and group
      the rest behind one labelled menu; `lg` gains the full review row including checks. */
   const isWideToolbar = useMediaQuery('(min-width: 1024px)');
-  const isCompactToolbar = !useMediaQuery('(min-width: 640px)');
+  const touch = useMediaQuery(TOUCH_QUERY);
+  const tabletWidth = useMediaQuery('(min-width: 600px) and (max-width: 1279.98px)');
+  const tablet = touch && tabletWidth;
+  const isCompactToolbar = !useMediaQuery('(min-width: 768px)') && !tablet;
+  const fullControls = isWideToolbar && !tablet;
   const commentsOpen = sideRail !== null && sideRail.isOpen && sideRail.owner === 'artifact:comments';
   /* Exact review links: `?comment=<id>` reveals that comment, `?proposal=<id>` shows that diff. */
   const reviewTarget = useMemo(() => parseReviewTarget(searchParams), [searchParams]);
@@ -327,6 +332,7 @@ export function ArtifactPage({ me }: ArtifactPageProps) {
       (artifact?.role === 'editor' && !artifact?.agent_proposal_lock),
     [artifact?.role, artifact?.agent_proposal_lock],
   );
+  const canInvite = Boolean(artifact?.owned || artifact?.can_invite);
   const canTag = useMemo(
     () =>
       artifact?.role === 'contributor' ||
@@ -867,7 +873,7 @@ export function ArtifactPage({ me }: ArtifactPageProps) {
         run: () => setChecksOpen(true),
       });
     }
-    if (artifact.owned) {
+    if (canInvite) {
       actions.push({
         id: 'share',
         label: 'Share this artifact',
@@ -910,7 +916,7 @@ export function ArtifactPage({ me }: ArtifactPageProps) {
     return actions;
     // `copyHandoff` and `runExport` read only the state listed below, so the memo
     // always captures fresh closures whenever any of their inputs change.
-  }, [artifact, version, commentsOpen, sideRail, canEdit, editing, focusMode, exitFocusMode, exitEditMode, setEditing, pdfPreset]);
+  }, [artifact, version, commentsOpen, sideRail, canEdit, canInvite, editing, focusMode, exitFocusMode, exitEditMode, setEditing, pdfPreset]);
   useCommands(commandActions);
 
   if (error) {
@@ -1005,7 +1011,7 @@ export function ArtifactPage({ me }: ArtifactPageProps) {
       version={version.version}
       latestVersion={artifact.current_version}
       canRun={canEdit}
-      canShare={artifact.owned}
+      canShare={canInvite}
       view={browserChecks.view}
       viewError={browserChecks.error}
       onReloadView={browserChecks.reload}
@@ -1028,7 +1034,7 @@ export function ArtifactPage({ me }: ArtifactPageProps) {
           },
         ]
       : []),
-    ...(!isWideToolbar && canComment && !artifact.public
+    ...(!fullControls && canComment && !artifact.public
       ? [
           {
             key: 'edit-requests',
@@ -1041,7 +1047,7 @@ export function ArtifactPage({ me }: ArtifactPageProps) {
           },
         ]
       : []),
-    ...(!isWideToolbar && checksAvailable
+    ...(!fullControls && checksAvailable
       ? [
           {
             key: 'checks',
@@ -1065,9 +1071,25 @@ export function ArtifactPage({ me }: ArtifactPageProps) {
       : []),
   ];
 
-  /** Refined workspace bar: one compact hairline row portaled into Layout's header. */
+  const activityControl = (
+    <ToolbarButton
+      label="Activity"
+      title="Activity timeline"
+      icon={<Activity className="h-3.5 w-3.5" aria-hidden="true" />}
+      text="Activity"
+      wideLabel
+      testId="activity-button"
+      pressed={activityOpen}
+      onClick={() => setActivityOpen(true)}
+    />
+  );
+  const moreControl = toolbarOverflowItems.length > 0 ? (
+    <ToolbarOverflowMenu label="More workspace actions" testId="artifact-more-menu" items={toolbarOverflowItems} />
+  ) : null;
+
+  /** Keep a separate title row on narrow screens, including at increased zoom. */
   const topBarContent = (
-    <div className="workspace-toolbar" data-print-hide data-artifact-toolbar>
+    <div className="workspace-toolbar" data-print-hide data-artifact-toolbar data-tablet={tablet || undefined}>
       {/* Library return: the artifact always leads back to the gallery in one action. */}
       <Link
         to="/"
@@ -1092,9 +1114,8 @@ export function ArtifactPage({ me }: ArtifactPageProps) {
             {artifact.icon ? <span aria-hidden="true" className="shrink-0">{artifact.icon}</span> : null}
             <span className="workspace-toolbar__title-text">{artifact.title}</span>
           </h1>
-          {/* Compact marker only between `sm` and `lg`; wider screens show the full picker,
-              so no hidden duplicate version text can precede it in the DOM. */}
-          {!isCompactToolbar && !isWideToolbar ? (
+          {/* The full version picker takes over at lg. */}
+          {!isWideToolbar ? (
             <span className="workspace-toolbar__version-chip" data-testid="workspace-version">
               v{version.version}
             </span>
@@ -1144,7 +1165,7 @@ export function ArtifactPage({ me }: ArtifactPageProps) {
                   </span>
                 </DropdownMenu.Item>
               ) : null}
-              {artifact.owned ? (
+              {canInvite ? (
                 <DropdownMenu.Item
                   onSelect={() => setShareOpen(true)}
                   className="flex cursor-pointer items-center gap-2.5 px-2.5 py-1.5 text-[var(--color-ink)] outline-none data-[highlighted]:bg-[var(--color-surface-hover)]"
@@ -1544,6 +1565,8 @@ export function ArtifactPage({ me }: ArtifactPageProps) {
       {/* Review row: Edit, history, review, focus and the primary Share action stay in reach.
           Phones keep history/review/Share direct and group the rest behind one labelled
           overflow menu, so a long title never hides a required workflow. */}
+      {isCompactToolbar && activityControl}
+      {(isCompactToolbar || tablet) && moreControl}
       <div className="workspace-toolbar__actions">
         {!isCompactToolbar && canEdit && isInlineEditable ? (
           editing ? (
@@ -1567,21 +1590,11 @@ export function ArtifactPage({ me }: ArtifactPageProps) {
           )
         ) : null}
 
-        <ToolbarButton
-          label="Activity"
-          title="Activity timeline"
-          icon={<Activity className="h-3.5 w-3.5" aria-hidden="true" />}
-          text="Activity"
-          wideLabel
-          testId="activity-button"
-          pressed={activityOpen}
-          onClick={() => setActivityOpen(true)}
-        />
-
+        {!isCompactToolbar && activityControl}
         <ToolbarButton
           label={proposalCount > 0 ? `Proposals (${proposalCount})` : 'Proposals'}
           icon={<GitPullRequest className="h-3.5 w-3.5" aria-hidden="true" />}
-          text="Proposals"
+          text={isCompactToolbar || tablet ? 'Review' : 'Proposals'}
           count={proposalCount}
           testId="proposals-button"
           pressed={proposalsOpen}
@@ -1607,7 +1620,7 @@ export function ArtifactPage({ me }: ArtifactPageProps) {
 
         <span className="workspace-toolbar__divider" aria-hidden="true" />
 
-        {isWideToolbar ? (
+        {fullControls ? (
           <ToolbarButton
             label={pendingRequests.length > 0 ? `Edit requests (${pendingRequests.length})` : 'Edit requests'}
             title="Edit requests"
@@ -1638,7 +1651,7 @@ export function ArtifactPage({ me }: ArtifactPageProps) {
           />
         ) : null}
 
-        {isWideToolbar && checksAvailable ? (
+        {fullControls && checksAvailable ? (
           <ToolbarButton
             label={
               browserChecks.view?.status
@@ -1682,11 +1695,9 @@ export function ArtifactPage({ me }: ArtifactPageProps) {
           />
         ) : null}
 
-        {toolbarOverflowItems.length > 0 ? (
-          <ToolbarOverflowMenu label="More workspace actions" testId="artifact-more-menu" items={toolbarOverflowItems} />
-        ) : null}
+        {!isCompactToolbar && !tablet && moreControl}
 
-        {artifact.owned ? (
+        {canInvite ? (
           <ToolbarPrimaryButton
             label="Share"
             icon={<Users className="h-3.5 w-3.5" aria-hidden="true" />}
@@ -2107,9 +2118,9 @@ export function ArtifactPage({ me }: ArtifactPageProps) {
         </Dialog.Portal>
       </Dialog.Root>
 
-      {shareOpen ? (
+      {shareOpen && canInvite ? (
         <Suspense fallback={null}>
-          <ShareDialog slug={artifact.slug} onClose={() => setShareOpen(false)} />
+          <ShareDialog key={artifact.slug} artifact={artifact} onClose={() => setShareOpen(false)} />
         </Suspense>
       ) : null}
 
@@ -2285,6 +2296,7 @@ export function ArtifactPage({ me }: ArtifactPageProps) {
       {proposalsOpen ? (
         <Suspense fallback={null}>
           <ProposalsDrawer
+            key={artifact.slug}
             slug={artifact.slug}
             open={proposalsOpen}
             startInComposer={proposeIntent}

@@ -219,7 +219,7 @@ describe('ErrorPage full-width stage layout', () => {
     expect(errorPageSource).not.toContain('max-w-[380px]');
     // HUD: ERR_xxx code + Curio mark pinned to the outer top corners.
     expect(errorPageSource).toMatch(
-      /className="pointer-events-none absolute inset-x-5 top-4 flex items-center justify-between sm:inset-x-6 sm:top-5">[\s\S]{0,400}\{variant\.code\}[\s\S]{0,200}viewBox="0 0 32 32"/,
+      /className="pointer-events-none absolute inset-x-5 top-4 flex items-center justify-between sm:inset-x-6 sm:top-5">[\s\S]{0,400}\{variant\.code\}[\s\S]{0,200}<img src="\/favicon\.svg" alt=""/,
     );
     expect(errorPageSource).not.toContain('inset-x-4 top-3.5');
   });

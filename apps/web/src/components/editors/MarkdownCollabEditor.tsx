@@ -255,7 +255,7 @@ export function MarkdownCollabEditor({
   const outlineContainer = useCallback(() => (editor?.view.dom as HTMLElement | undefined) ?? null, [editor]);
 
   return (
-    <div className="border border-[var(--color-line)] bg-[var(--color-surface)]">
+    <div className="markdown-editor border border-[var(--color-line)] bg-[var(--color-surface)]">
       <div className="flex flex-wrap items-center gap-2 border-b border-[var(--color-line)] p-2 text-xs" data-print-hide>
         <PresenceBadge status={status} participants={participants} readOnly={readOnly} />
         <CollaboratorChips peers={follow.peers} followingId={follow.following?.clientId ?? null} onFollow={follow.follow} />
@@ -294,7 +294,7 @@ export function MarkdownCollabEditor({
           <AnchorNotice anchor={missingAnchor} />
         </div>
       ) : null}
-      <div className="xl:grid xl:grid-cols-[minmax(0,1fr)_16rem] xl:gap-3 xl:p-3">
+      <div className="markdown-columns xl:grid xl:grid-cols-[minmax(0,1fr)_16rem] xl:gap-3 xl:p-3">
         <div className="min-w-0">
           {editor ? (
             <EditorContent editor={editor} />

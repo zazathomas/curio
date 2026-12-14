@@ -1,5 +1,6 @@
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
+import { useCoverPress } from '../lib/touch';
 import { CurioSelect } from '../components/CurioSelect';
 import { Link, useNavigate, useSearchParams } from 'react-router-dom';
 import * as Dialog from '@radix-ui/react-dialog';
@@ -250,6 +251,9 @@ export function GalleryPage({ me, baseUrl }: PageProps) {
   const [debouncedQuery, setDebouncedQuery] = useState('');
   const [debouncedTag, setDebouncedTag] = useState('');
   const [starredOnly, setStarredOnly] = useState(false);
+  const [reviewFilter, setReviewFilter] = useState(false);
+  const reviewableScope = scope !== 'public' && scope !== 'templates';
+  const needsReview = reviewableScope && reviewFilter;
   const [items, setItems] = useState<ArtifactSummary[]>([]);
   const [folders, setFolders] = useState<FolderView[]>([]);
   const [newFolderName, setNewFolderName] = useState('');
@@ -290,13 +294,14 @@ export function GalleryPage({ me, baseUrl }: PageProps) {
   const navRailExtras = useNavRailExtras();
   const [foldersOpen, setFoldersOpen] = useState(false);
 
-  const filtersActive = Boolean(query.trim() || type || tag.trim() || starredOnly);
+  const filtersActive = Boolean(query.trim() || type || tag.trim() || starredOnly || needsReview);
 
   const clearFilters = (): void => {
     setQuery('');
     setType('');
     setTag('');
     setStarredOnly(false);
+    setReviewFilter(false);
   };
 
   useEffect(() => {
@@ -356,6 +361,7 @@ export function GalleryPage({ me, baseUrl }: PageProps) {
           ...(type ? { type } : {}),
           ...(debouncedTag.trim() ? { tag: debouncedTag.trim().toLowerCase() } : {}),
           ...(starredOnly ? { starred: true } : {}),
+          ...(needsReview ? { needs_review: true } : {}),
           ...(scope === 'folder' && selectedFolder ? { folder_id: selectedFolder } : {}),
         };
         // A background reconciliation must not discard pages the reader already loaded.
@@ -370,7 +376,7 @@ export function GalleryPage({ me, baseUrl }: PageProps) {
         } while (cursor && rows.length < limit);
         setItems((current) => (append ? [...current, ...rows] : rows));
         setCursor(cursor);
-        if (scope === 'mine' && !debouncedQuery.trim() && !debouncedTag.trim() && !type && !starredOnly && !append) {
+        if (scope === 'mine' && !debouncedQuery.trim() && !debouncedTag.trim() && !type && !starredOnly && !needsReview && !append) {
           setOwnedLoaded(true);
           setGuideOpen((current) => current ?? (rows.length === 0));
         }
@@ -382,7 +388,7 @@ export function GalleryPage({ me, baseUrl }: PageProps) {
         if (loadSeqRef.current === seq) setLoading(false);
       }
     },
-    [me, scope, debouncedQuery, type, debouncedTag, starredOnly, selectedFolder],
+    [me, scope, debouncedQuery, type, debouncedTag, starredOnly, needsReview, selectedFolder],
   );
 
   useEffect(() => {
@@ -483,9 +489,10 @@ export function GalleryPage({ me, baseUrl }: PageProps) {
     setError(null);
     try {
       await api.star(artifact.slug, !artifact.starred);
-      setItems((current) =>
-        current.map((item) => (item.slug === artifact.slug ? { ...item, starred: !item.starred } : item)),
-      );
+      setItems((current) => {
+        if (starredOnly && artifact.starred) return current.filter((item) => item.slug !== artifact.slug);
+        return current.map((item) => (item.slug === artifact.slug ? { ...item, starred: !item.starred } : item));
+      });
     } catch {
       setError('Could not update the star.');
     }
@@ -819,11 +826,11 @@ export function GalleryPage({ me, baseUrl }: PageProps) {
             {selectedFolderPath}
           </span>
         ) : (
-          <span aria-current="page" className="text-[var(--color-ink)]">All artifacts</span>
+          <span aria-current="page" className="text-[var(--color-ink)]">{tabs.find((tab) => tab.id === scope)?.label ?? 'Folders'}</span>
         )}
       </nav>
 
-      <div className="flex flex-wrap items-end gap-3">
+      <div className="library-heading flex flex-wrap items-end gap-3">
         <h1 className="text-[34px] leading-none text-[var(--color-ink)]">Artifacts</h1>
         <div className="ml-auto flex min-w-0 flex-1 items-center gap-2 sm:flex-none">
           <div className="relative min-w-0 flex-1 sm:w-64 sm:flex-none">
@@ -872,18 +879,6 @@ export function GalleryPage({ me, baseUrl }: PageProps) {
           <button type="button" className="underline" onClick={() => { clearFilters(); setScope('shared'); }}>View shared artifacts</button>
         </p>
       ) : null}
-      {showSetup && guideOpen && me.user ? (
-        <Suspense fallback={<p role="status">Loading guide…</p>}>
-          <GettingStarted
-            user={me.user}
-            baseUrl={baseUrl}
-            items={items}
-            refresh={load}
-            dismiss={() => { toggleGuide(false); guideToggle.current?.focus(); }}
-            remember={() => toggleGuide(true)}
-          />
-        </Suspense>
-      ) : null}
 
       <section className="min-w-0" aria-label="Artifacts">
         <ScopeTabs
@@ -895,6 +890,19 @@ export function GalleryPage({ me, baseUrl }: PageProps) {
           view={view}
           onView={switchView}
         />
+
+        {showSetup && guideOpen && me.user ? (
+          <Suspense fallback={<p role="status">Loading guide…</p>}>
+            <GettingStarted
+              user={me.user}
+              baseUrl={baseUrl}
+              items={items}
+              refresh={load}
+              dismiss={() => { toggleGuide(false); guideToggle.current?.focus(); }}
+              remember={() => toggleGuide(true)}
+            />
+          </Suspense>
+        ) : null}
 
         <div className="flex flex-wrap items-center gap-2 border-b border-[var(--color-line)] py-2">
           <button
@@ -950,6 +958,12 @@ export function GalleryPage({ me, baseUrl }: PageProps) {
           >
             ★ Starred
           </button>
+          {reviewableScope ? (
+            <button type="button" aria-pressed={needsReview} onClick={() => setReviewFilter(!needsReview)}
+              className="h-9 border border-[var(--color-line)] px-2.5 text-sm hover:bg-[var(--color-surface-hover)] aria-pressed:border-[var(--color-accent)] aria-pressed:bg-[var(--color-tint)] aria-pressed:text-[var(--color-accent)]">
+              Needs review
+            </button>
+          ) : null}
           {filtersActive ? (
             <button
               type="button"
@@ -1385,6 +1399,8 @@ function ArtifactCard({
   onDragStart: () => void;
   onDragEnd: () => void;
 }) {
+  const [actionsOpen, setActionsOpen] = useState(false);
+  const coverPress = useCoverPress(() => setActionsOpen(true));
   const canDrag = artifact.role === 'owner';
   const typeLabel = TYPE_LABELS[artifact.type] ?? artifact.type;
   return (
@@ -1409,7 +1425,9 @@ function ArtifactCard({
       } ${isDragging ? 'opacity-50' : ''}`}
     >
       <div className="relative">
-        <ArtifactArtwork artifact={artifact} glyph={artifact.icon ?? typeGlyph(artifact.type)} />
+        <Link to={`/a/${artifact.slug}`} tabIndex={-1} draggable={false} aria-label={`Open ${artifact.title}`} className="library-cover block" {...coverPress}>
+          <ArtifactArtwork artifact={artifact} glyph={artifact.icon ?? typeGlyph(artifact.type)} />
+        </Link>
         <div className="absolute left-2 top-2 flex items-center gap-1">
           {canDrag ? (
             <span
@@ -1526,8 +1544,10 @@ function ArtifactCard({
         </div>
 
         <div className="mt-auto flex items-center justify-between gap-2 pt-1">
-          <code className="hidden truncate text-xs text-[var(--color-muted)] sm:inline">{artifact.slug}</code>
+          <GalleryActivity artifact={artifact} />
           <RowActions
+            open={actionsOpen}
+            onOpenChange={setActionsOpen}
             artifact={artifact}
             moveTargets={moveTargets}
             onMoveToFolder={onMoveToFolder}
@@ -1546,6 +1566,20 @@ function ArtifactCard({
 /* ------------------------------------------------------------------ */
 /* Table view (UI-UX U4): sortable columns, selection, quick actions.  */
 /* ------------------------------------------------------------------ */
+
+function GalleryActivity({ artifact }: { artifact: ArtifactSummary }) {
+  const review = artifact.open_proposals && ['owner', 'co_owner', 'editor'].includes(artifact.role ?? '');
+  const note = [artifact.last_client, artifact.last_change].filter(Boolean).join(' · ');
+  return (
+    <div className="min-w-0 space-y-1 text-xs text-[var(--color-muted)]">
+      {review ? <Link to={`/a/${artifact.slug}?proposals=1`} className="review-link inline-block py-1 font-medium text-[var(--color-accent)] hover:underline">
+        Review {artifact.open_proposals} {artifact.open_proposals === 1 ? 'proposal' : 'proposals'}
+      </Link> : null}
+      {artifact.active_editors ? <p>{artifact.active_editors} in the live room</p> : null}
+      {note ? <p className="max-w-64 truncate" title={note}>{note}</p> : null}
+    </div>
+  );
+}
 
 function ArtifactTable({
   items,
@@ -1695,6 +1729,7 @@ function ArtifactTable({
                     >
                       {artifact.title}
                     </Link>
+                    <GalleryActivity artifact={artifact} />
                     {folderPath ? (
                       <button
                         type="button"
@@ -1773,6 +1808,8 @@ const MENU_ITEM_CLASS =
   'flex cursor-pointer items-center gap-2 px-2 py-1.5 text-[var(--color-ink)] outline-none data-[highlighted]:bg-[var(--color-surface-hover)]';
 
 function RowActions({
+  open,
+  onOpenChange,
   artifact,
   moveTargets,
   onMoveToFolder,
@@ -1790,10 +1827,12 @@ function RowActions({
   onSaveAsTemplate: () => void;
   fileTarget: FolderView | null;
   onFile: () => void;
+  open?: boolean;
+  onOpenChange?: (open: boolean) => void;
 }) {
   const isOwner = artifact.role === 'owner';
   return (
-    <DropdownMenu.Root>
+    <DropdownMenu.Root {...(open !== undefined && onOpenChange ? { open, onOpenChange } : {})}>
       <DropdownMenu.Trigger
         className="grid min-h-[44px] min-w-[44px] place-items-center border border-[var(--color-line)] text-[var(--color-ink-soft)] hover:bg-[var(--color-surface-hover)] sm:h-9 sm:w-9 sm:min-h-0 sm:min-w-0"
         aria-label={`Actions for ${artifact.title}`}
@@ -1813,7 +1852,7 @@ function RowActions({
               Open
             </Link>
           </DropdownMenu.Item>
-          {isOwner ? (
+          {isOwner || artifact.can_invite ? (
             <DropdownMenu.Item asChild>
               <Link to={`/a/${artifact.slug}?share=1`} className={MENU_ITEM_CLASS}>
                 Share

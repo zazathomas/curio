@@ -388,6 +388,7 @@ export const listQuerySchema = z
     folder_id: z.string().uuid().optional(),
     tag: z.string().trim().min(1).max(32).optional(),
     starred: booleanParam.optional(),
+    needs_review: booleanParam.optional(),
     /** `scope: "templates"` category filter (M27). */
     category: templateCategorySchema.optional(),
   })

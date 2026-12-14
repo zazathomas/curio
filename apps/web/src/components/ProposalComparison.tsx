@@ -1,4 +1,6 @@
 import { useEffect, useLayoutEffect, useRef, useState, type RefObject } from 'react';
+import { useSwipe } from '../lib/touch';
+import { useMediaQuery } from './Layout';
 import { ApiError, api, type ProposalRenderDoc } from '../lib/api';
 import {
   CHECK_VIEWPORTS,
@@ -72,21 +74,23 @@ function ComparisonFrame({
   const { width, height } = CHECK_VIEWPORTS.desktop;
   const wrapperRef = useRef<HTMLDivElement | null>(null);
   const [scale, setScale] = useState(1);
+  const source = state.phase === 'ready' ? state.source : null;
   useLayoutEffect(() => {
     const element = wrapperRef.current;
     if (!element) return;
     const update = (): void => {
       const available = element.clientWidth;
-      setScale(available > 0 ? Math.min(1, available / width) : 1);
+      if (available > 0) setScale(Math.min(1, available / width));
     };
     update();
-    if (typeof ResizeObserver === 'undefined') return;
+    if (typeof ResizeObserver === 'undefined') {
+      window.addEventListener('resize', update);
+      return () => window.removeEventListener('resize', update);
+    }
     const observer = new ResizeObserver(update);
     observer.observe(element);
     return () => observer.disconnect();
-  }, [width]);
-
-  const source = state.phase === 'ready' ? state.source : null;
+  }, [width, source]);
   return (
     <figure
       className="min-w-0 space-y-1"
@@ -136,7 +140,7 @@ function ComparisonFrame({
         <div
           ref={wrapperRef}
           className="overflow-hidden border border-[var(--color-line)] bg-[var(--color-surface-weak)]"
-          style={{ height: Math.max(180, Math.round(height * scale)) }}
+          style={{ height: Math.ceil(height * scale) + 2 }}
         >
           {/* Never add allow-same-origin / allow-top-navigation / allow-popups-to-escape-sandbox. */}
           <iframe
@@ -234,12 +238,19 @@ export function ProposalComparison({
   proposalId,
   baseVersion,
   comparison,
+  onAvailability,
 }: {
   slug: string;
   proposalId: string;
   baseVersion: number;
   comparison: ProposalComparisonData | null;
+  onAvailability: (value: 'loading' | 'ready' | 'failed') => void;
 }) {
+  const singlePreview = useMediaQuery('(max-width: 639px), (any-pointer: coarse) and (max-width: 1023.98px)');
+  const [choice, setChoice] = useState<'both' | 'base' | 'staged' | 'changes' | null>(null);
+  const mode = choice ?? (singlePreview ? 'staged' : 'both');
+  const swipe = useSwipe((direction) => setChoice(direction > 0 ? 'staged' : 'base'));
+  const [expanded, setExpanded] = useState(false);
   const [base, setBase] = useState<SideState>({ phase: 'loading' });
   const [staged, setStaged] = useState<SideState>({ phase: 'loading' });
   const seqRef = useRef(0);
@@ -251,6 +262,20 @@ export function ProposalComparison({
   const [stagedError, setStagedError] = useState<FrameError | null>(null);
   const [baseCsp, setBaseCsp] = useState<string | null>(null);
   const [stagedCsp, setStagedCsp] = useState<string | null>(null);
+
+  // Startup diagnostics remain advisory. A missing descriptor or a frame that never
+  // completes its handshake, however, cannot serve as an exact preview.
+  useEffect(() => {
+    if (base.phase === 'error' || base.phase === 'unavailable' || staged.phase === 'error' || staged.phase === 'unavailable') {
+      onAvailability('failed');
+    } else if (base.phase === 'ready' && staged.phase === 'ready' && baseStatus === 'ready' && stagedStatus === 'ready') {
+      onAvailability('ready');
+    } else {
+      onAvailability('loading');
+      const timer = window.setTimeout(() => onAvailability('failed'), 15_000);
+      return () => window.clearTimeout(timer);
+    }
+  }, [base.phase, staged.phase, baseStatus, stagedStatus, onAvailability]);
 
   // Both exact descriptors load together; identity, proposal and side are validated before use.
   useEffect(() => {
@@ -369,7 +394,34 @@ export function ProposalComparison({
         )}
       </div>
 
-      <div className="grid gap-4 lg:grid-cols-2" data-testid="proposal-comparison-sides">
+      <div className="rs-modes" role="group" aria-label="Comparison view">
+        {(['both', 'base', 'staged', 'changes'] as const).map((value) => (
+          <button type="button" key={value} className="rs-tab" aria-pressed={mode === value}
+            onClick={() => {
+              setChoice(value);
+              if (value === 'changes') {
+                requestAnimationFrame(() => document.getElementById('proposal-source')?.focus());
+              }
+            }}>
+            {{ both: 'Both', base: 'Base', staged: 'Proposed', changes: 'Changes' }[value]}
+          </button>
+        ))}
+        <button type="button" className="rs-secondary" aria-pressed={expanded} onClick={(event) => {
+          const controls = event.currentTarget.parentElement;
+          setExpanded(!expanded);
+          if (mode === 'changes') setChoice('staged');
+          requestAnimationFrame(() => controls?.scrollIntoView({ block: 'start' }));
+        }}>
+          {expanded ? 'Collapse' : 'Expand'} comparison
+        </button>
+      </div>
+      {mode !== 'changes' && (
+        <div {...swipe} className="touch-only compare-swipe touch-swipe" data-testid="comparison-swipe">
+          <span aria-hidden="true">←</span> Swipe here to compare base and proposal <span aria-hidden="true">→</span>
+        </div>
+      )}
+      <div className="rs-sides grid gap-4 lg:grid-cols-2" data-testid="proposal-comparison-sides"
+        data-mode={mode} data-expanded={expanded}>
         <ComparisonFrame
           side="base"
           label={`Base v${baseVersion}`}

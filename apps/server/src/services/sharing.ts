@@ -410,6 +410,9 @@ export interface PendingInviteView {
 }
 
 export interface SharingView {
+  inherited_access?: boolean;
+  can_invite?: boolean;
+  can_manage?: boolean;
   grants: GrantView[];
   pending_invites: PendingInviteView[];
   public: boolean;
@@ -599,6 +602,12 @@ export class SharingService {
       code: row.code,
     }));
     return {
+      ...(actor.via === 'web' && !access.anonymous ? {
+        inherited_access: access.artifact.folderId
+          ? await this.deps.repo.hasInheritedAccess(access.artifact.folderId, Date.now()) : false,
+        can_invite: canPerform(access.role, 'invite', { editorsCanInvite: policy.POLICY_EDITORS_CAN_INVITE }),
+        can_manage: isOwner(access),
+      } : {}),
       grants: named,
       pending_invites: pendingInvites,
       public: access.artifact.public,

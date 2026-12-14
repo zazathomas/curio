@@ -3,6 +3,7 @@ import { slideAnchor, splitSlides, withSlideNotes } from '@curio/shared/slides';
 import { CurioCollabProvider, type CollabStatus } from '../../lib/collab';
 import { ANCHOR_EVENTS, deriveAnchor } from '../../lib/anchors';
 import { MarkdownViewer, withMathPlaceholders } from '../viewers';
+import { useSwipe } from '../../lib/touch';
 import { useFollowPresenter } from '../../lib/follow';
 import { CollaboratorChips, FollowBanner } from '../PresenceChips';
 import { PresenceBadge, type CollabEditorProps } from './MarkdownCollabEditor';
@@ -136,6 +137,7 @@ export function SlidesCollabEditor({ slug, editable, user, onReadOnly, onAccessR
     [slides.length],
   );
 
+  const swipe = useSwipe((direction) => go(index + direction));
   const follow = useFollowPresenter(provider, {
     status,
     user,
@@ -193,7 +195,7 @@ export function SlidesCollabEditor({ slug, editable, user, onReadOnly, onAccessR
   );
 
   return (
-    <div className="space-y-3" ref={containerRef}>
+    <div className="slides-editor space-y-3" ref={containerRef}>
       {follow.following ? <FollowBanner
           peerName={follow.following.name}
           onStop={follow.stop}
@@ -226,7 +228,7 @@ export function SlidesCollabEditor({ slug, editable, user, onReadOnly, onAccessR
               {slideAnchor(index)}
             </a>
           </div>
-          <div data-testid="slide-preview" className="min-h-[16rem] p-4">
+          <div {...swipe} data-testid="slide-preview" className="touch-swipe min-h-[16rem] p-4">
             <MarkdownViewer content={withMathPlaceholders(current?.markdown ?? '')} />
           </div>
           <div className="border-t border-[var(--color-line)] p-2 text-xs">
@@ -259,14 +261,14 @@ export function SlidesCollabEditor({ slug, editable, user, onReadOnly, onAccessR
               Exit present mode
             </button>
           </div>
-          <div className="print-surface mx-auto w-full max-w-4xl flex-1 overflow-auto bg-[var(--color-surface)] p-8 text-[var(--color-ink)]">
+          <div {...swipe} className="touch-swipe print-surface mx-auto w-full max-w-4xl flex-1 overflow-auto bg-[var(--color-surface)] p-8 text-[var(--color-ink)]">
             <MarkdownViewer content={withMathPlaceholders(current?.markdown ?? '')} />
           </div>
           <div className="flex items-center justify-center gap-3 p-4 text-xs">
-            <button type="button" onClick={() => go(index - 1)} className="border border-white/40 px-3 py-1">
+            <button type="button" aria-label="Previous slide" disabled={index <= 1} onClick={() => go(index - 1)} className="border border-white/40 px-3 py-1 disabled:opacity-50">
               ←
             </button>
-            <button type="button" onClick={() => go(index + 1)} className="border border-white/40 px-3 py-1">
+            <button type="button" aria-label="Next slide" disabled={index >= slides.length} onClick={() => go(index + 1)} className="border border-white/40 px-3 py-1 disabled:opacity-50">
               →
             </button>
           </div>

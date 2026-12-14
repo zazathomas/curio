@@ -1,0 +1,17 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 110 32" width="330" height="96" role="img" aria-labelledby="title">
+  <title id="title">Curio</title>
+  <style>
+    .word { color: #172133; }
+    @media (prefers-color-scheme: dark) { .word { color: #f3f6fc; } }
+  </style>
+  <rect width="32" height="32" rx="4" fill="#2358c9" />
+  <path d="M16 7 26 12 16 17 6 12Z M6 16l10 5 10-5 M6 20l10 5 10-5" fill="none" stroke="#fff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" />
+  <g class="word" fill="none" stroke="currentColor" stroke-width="2.8" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M50.7 12.5Q49.4 11 46.9 11C40.3 11 40.3 23 46.9 23Q49.4 23 50.9 21.4" />
+    <path d="M56.5 11.3v7.4q0 4.3 3.7 4.3c2.6 0 5.1-2.2 5.1-5.2m0-6.5v11.4" />
+    <path d="M71.7 22.7V11.3m0 5.6c0-4 3.4-6.8 7.3-5.5" />
+    <path d="M84 11.5h4.5v11H84m4.5 0H93" />
+    <circle cx="88.4" cy="6.3" r="1.75" stroke="none" fill="currentColor" />
+    <ellipse cx="102.1" cy="17" rx="5" ry="6" />
+  </g>
+</svg>

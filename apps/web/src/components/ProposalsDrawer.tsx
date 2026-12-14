@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import * as Dialog from '@radix-ui/react-dialog';
 import { api, ApiError, type EditProposalSummary } from '../lib/api';
+import { useWorkspaceFocus } from '../lib/workspaceFocus';
 import { reviewItemPath } from '../lib/handoff';
 // The exact-target helpers stay on this one line: `apps/web/test/review-targets.test.ts` pins it.
 import { mergePinnedProposal, proposalTabFor, selectProposalOnLoad } from '../lib/reviewTargets';
@@ -64,6 +65,13 @@ export function ProposalsDrawer({
   /** Exact proposal to show (`?proposal=<id>`), even when it is beyond the loaded page. */
   targetProposalId?: string | null | undefined;
 }) {
+  const focus = useWorkspaceFocus('proposals-button');
+  const listRequest = useRef(0);
+  const diffRequest = useRef(0);
+  const [ownerMergeOnly, setOwnerMergeOnly] = useState(false);
+  const [loadingList, setLoadingList] = useState(true);
+  const [retry, setRetry] = useState(0);
+  const [availability, setAvailability] = useState<'loading' | 'ready' | 'failed'>('loading');
   const [proposals, setProposals] = useState<EditProposalSummary[]>([]);
   const [status, setStatus] = useState<ProposalTab>('open');
   const [selected, setSelected] = useState<string | null>(null);
@@ -102,21 +110,30 @@ export function ProposalsDrawer({
 
   /** Load one status tab (the selected one unless a handler says otherwise) and keep the selection while it is still listed. */
   const load = useCallback(async (target: ProposalTab = status): Promise<void> => {
+    const request = ++listRequest.current;
+    setLoadingList(true);
     setError(null);
     try {
       const result = await api.proposals(slug, target);
+      if (request !== listRequest.current) return;
       setCanReview(result.can_review);
+      setOwnerMergeOnly(result.agent_proposal_lock && result.role !== 'owner' && result.role !== 'co_owner');
       setCanPropose(result.can_propose);
       setProposals(mergePinnedProposal(result.proposals, pinnedRef.current));
       setSelected((current) => selectProposalOnLoad(current, result.proposals, pinnedIdRef.current));
     } catch (err) {
+      if (request !== listRequest.current) return;
+      setCanReview(false);
       setError(err instanceof ApiError ? err.message : 'Could not load proposals.');
+    } finally {
+      if (request === listRequest.current) setLoadingList(false);
     }
   }, [slug, status]);
 
   useEffect(() => {
     if (!open) return;
     void load();
+    return () => { listRequest.current += 1; };
   }, [open, load]);
 
   // Every time the drawer opens (or the link target changes while it is open) the visit starts
@@ -135,12 +152,29 @@ export function ProposalsDrawer({
     pinnedRef.current = proposal;
     setPinned(proposal);
     setUnavailableId(null);
-    setProposals((current) => mergePinnedProposal(current, proposal));
     const tab = proposalTabFor(proposal.status);
+    if (tab !== status) listRequest.current += 1;
+    setProposals((current) => tab !== status ? [proposal] : mergePinnedProposal(
+      current.map((row) => row.id === proposal.id ? proposal : row), proposal,
+    ));
     setStatus((current) => (current === tab ? current : tab));
   };
 
-  /** The reviewer picked a row: the link target no longer pins the selection. */
+  /** Explicit tab changes cancel delayed responses and release a deep-link pin. */
+  const switchTab = (next: ProposalTab): void => {
+    if (next === status) return;
+    listRequest.current += 1;
+    pinnedIdRef.current = null;
+    pinnedRef.current = null;
+    setPinned(null);
+    setSelected(null);
+    setDiffError(null);
+    setUnavailableId(null);
+    setProposals([]);
+    setLoadingList(true);
+    setStatus(next);
+  };
+
   const selectProposal = (proposalId: string): void => {
     pinnedIdRef.current = null;
     pinnedRef.current = null;
@@ -160,9 +194,11 @@ export function ProposalsDrawer({
       setDiff(null);
       return;
     }
-    let cancelled = false;
+    const request = ++diffRequest.current;
     setDiff(null);
     setDiffError(null);
+    setUnavailableId(null);
+    setAvailability('loading');
     setDetail(null);
     setConflict(null);
     setPreviewOpen(false);
@@ -171,7 +207,10 @@ export function ProposalsDrawer({
     api
       .proposalDiff(slug, selected)
       .then((result) => {
-        if (cancelled) return;
+        if (request !== diffRequest.current) return;
+        if (result.proposal.id !== selected || typeof result.unified !== 'string') {
+          throw new Error('The comparison did not match this proposal.');
+        }
         setDiff({
           unified: result.unified,
           additions: result.additions,
@@ -186,25 +225,36 @@ export function ProposalsDrawer({
         if (selected === pinnedIdRef.current) pinResolved(result.proposal);
       })
       .catch((err: Error) => {
-        if (cancelled) return;
+        if (request !== diffRequest.current) return;
         setDiffError(err.message);
-        if (selected === pinnedIdRef.current) setUnavailableId(selected);
+        if (err instanceof ApiError && (err.status === 404 || err.status === 403)) {
+          if (selected === pinnedIdRef.current) setUnavailableId(selected);
+        }
       });
     return () => {
-      cancelled = true;
+      diffRequest.current += 1;
     };
-  }, [open, slug, selected]);
+  }, [open, slug, selected, retry]);
+
+  // Replace any pinned open copy immediately, even if the subsequent list read fails.
+  const resolved = (proposal: EditProposalSummary) => {
+    listRequest.current += 1;
+    diffRequest.current += 1;
+    pinnedIdRef.current = proposal.id;
+    setDetail(proposal);
+    setConflict(null);
+    pinResolved(proposal);
+    if (status === proposalTabFor(proposal.status)) void load();
+    onChanged();
+  };
 
   const merge = async (proposalId: string, force = false): Promise<void> => {
+    if (!canMerge || !viewed || viewed.id !== proposalId) return;
     setBusy(true);
     setError(null);
     try {
       const result = await api.mergeProposal(slug, proposalId, force);
-      setConflict(null);
-      await load();
-      onChanged();
-      setStatus('merged');
-      void result;
+      resolved({ ...viewed, status: 'merged', merged_version: result.version, current_version: result.version });
     } catch (err) {
       if (err instanceof ApiError && err.code === 'version_conflict') {
         const payload = err.payload as { current_version?: number; diff?: string };
@@ -224,9 +274,8 @@ export function ProposalsDrawer({
     setBusy(true);
     setError(null);
     try {
-      await api.rejectProposal(slug, proposalId);
-      await load();
-      onChanged();
+      const result = await api.rejectProposal(slug, proposalId);
+      resolved(result.proposal);
     } catch (err) {
       setError(err instanceof ApiError ? err.message : 'Could not reject this proposal.');
     } finally {
@@ -251,9 +300,9 @@ export function ProposalsDrawer({
       // The new proposal is open: list it under that tab and select it exactly. The open tab is
       // reloaded explicitly — a reload of whichever tab the reviewer was reading (superseded,
       // say) would hand the selection back to that tab's first row before the open tab arrived.
-      setStatus('open');
+      switchTab('open');
       selectProposal(result.proposal.id);
-      await load('open');
+      if (status === 'open') await load('open');
       onChanged();
     } catch (err) {
       if (!openRef.current) return;
@@ -271,7 +320,7 @@ export function ProposalsDrawer({
     setBusy(true);
     setError(null);
     try {
-      await api.createProposal(slug, {
+      const result = await api.createProposal(slug, {
         ...(draft.title.trim() ? { title: draft.title.trim() } : {}),
         ...(draft.summary.trim() ? { summary: draft.summary.trim() } : {}),
         content: draft.content,
@@ -280,8 +329,9 @@ export function ProposalsDrawer({
       setDraft({ title: '', summary: '', content: '' });
       setRevisionId('');
       setComposerOpen(false);
-      setStatus('open');
-      await load();
+      switchTab('open');
+      selectProposal(result.proposal.id);
+      if (status === 'open') await load('open');
     } catch (err) {
       setError(err instanceof ApiError ? err.message : 'Could not stage the proposal.');
     } finally {
@@ -293,6 +343,15 @@ export function ProposalsDrawer({
   /* The same proposal as its single read returned it, when that read has landed: lineage and reapply eligibility. */
   const viewed = detail && detail.id === selected ? detail : null;
   const targetUnavailable = selected !== null && unavailableId === selected;
+  const needsPreview = proposalIsPreviewable(diff?.artifactType) || diff?.artifactType === SLIDES_MIME;
+  const canMerge = Boolean(!ownerMergeOnly && !busy && !reapplyBusy && !loadingList && canReview && active?.status === 'open' &&
+    viewed?.status === 'open' && viewed.id === active.id && viewed.content_sha256 === active.content_sha256 &&
+    diff && !diffError && !targetUnavailable && (!needsPreview || availability === 'ready'));
+  const retryComparison = () => {
+    setDiff(null);
+    setAvailability('loading');
+    setRetry((current) => current + 1);
+  };
   const reapplyVersion = active && canPropose ? reapplyTargetVersion(viewed ?? active) : null;
   const revisionCandidates = revisableProposals(proposals);
   const reapplyFeedback = reapplyOutcome && active && reapplyOutcome.targetId === active.id ? reapplyOutcome : null;
@@ -305,6 +364,7 @@ export function ProposalsDrawer({
         <Dialog.Content
           className="curio-drawer-in-right safe-top safe-bottom curio-overlay-shadow rs-drawer fixed inset-y-0 right-0 z-50 focus:outline-none"
           aria-describedby={undefined}
+          {...focus}
           data-testid="proposals-drawer"
         >
           <header className="rs-drawer-head">
@@ -328,7 +388,8 @@ export function ProposalsDrawer({
                 <button
                   key={option}
                   type="button"
-                  onClick={() => setStatus(option)}
+                  disabled={busy || reapplyBusy}
+                  onClick={() => switchTab(option)}
                   aria-pressed={status === option}
                   data-touch-target
                   className="rs-tab"
@@ -431,7 +492,7 @@ export function ProposalsDrawer({
               </section>
             ) : null}
 
-            {proposals.length === 0 ? (
+            {loadingList && proposals.length === 0 ? <p role="status">Loading proposals…</p> : proposals.length === 0 ? (
               <p className="text-sm text-[var(--color-muted)]" data-testid="proposals-empty">
                 No {status === 'all' ? '' : status} proposals for this artifact.
               </p>
@@ -441,6 +502,7 @@ export function ProposalsDrawer({
                   <li key={proposal.id}>
                     <button
                       type="button"
+                      disabled={busy || reapplyBusy}
                       onClick={() => selectProposal(proposal.id)}
                       aria-current={proposal.id === selected}
                       className="rs-row"
@@ -482,6 +544,9 @@ export function ProposalsDrawer({
               </p>
             ) : null}
 
+            {!active && diffError && !targetUnavailable ? (
+              <p role="alert">{diffError} <button type="button" className="underline" onClick={retryComparison}>Retry comparison</button></p>
+            ) : null}
             {active ? (
               <section className="space-y-3" aria-labelledby="proposal-detail">
                 <div className="rs-summary" data-testid="proposal-summary">
@@ -641,19 +706,22 @@ export function ProposalsDrawer({
                   </button>
                 ) : null}
                 {/* Keyed per proposal: a preview or run for a row the reviewer left is torn down with its instance. */}
-                {previewOpen && proposalIsPreviewable(diff?.artifactType) && active ? (
-                  <ProposalPreview
-                    key={active.id}
-                    slug={slug}
-                    proposalId={active.id}
-                    baseVersion={active.base_version}
-                    canRun={canReview}
-                    comparison={diff?.comparison ?? null}
-                  />
+                {viewed && proposalIsPreviewable(diff?.artifactType) ? (
+                  <div hidden={!previewOpen}>
+                    <ProposalPreview
+                      onAvailability={setAvailability}
+                      key={active.id}
+                      slug={slug}
+                      proposalId={active.id}
+                      baseVersion={active.base_version}
+                      canRun={canReview}
+                      comparison={diff?.comparison ?? null}
+                    />
+                  </div>
                 ) : null}
 
                 {/* A stale link is already explained above; its 404 text would only repeat it. */}
-                <div className="rs-section" data-testid="proposal-context">
+                <div className="rs-section" data-testid="proposal-context" id="proposal-source" tabIndex={-1}>
                   <div className="rs-section-head">
                     <h4 className="rs-section-title">Supporting changes</h4>
                     <span className="rs-section-note">Exact staged diff, separate from the decision below.</span>
@@ -665,7 +733,7 @@ export function ProposalsDrawer({
                     {/* Keyed per proposal: an in-flight slide comparison for a row the reviewer left is
                         discarded with the instance instead of landing on the next proposal. */}
                     {diff.artifactType === SLIDES_MIME ? (
-                      <SlideProposalDiff key={active.id} slug={slug} proposalId={active.id} />
+                      <SlideProposalDiff key={active.id} slug={slug} proposalId={active.id} onAvailability={setAvailability} />
                     ) : null}
                     {diff.artifactType === SLIDES_MIME ? (
                       <details className="curio-toggle my-0" data-testid="proposal-source-diff">
@@ -697,11 +765,21 @@ export function ProposalsDrawer({
 
           {active ? (
             <footer className="rs-decisions" data-testid="proposal-decisions">
-              {conflict ? (
+              {active.status === 'open' && ownerMergeOnly && canReview && (
+                <p className="rs-decision-note">Only an owner can merge while the proposal lock is on.</p>
+              )}
+              {active.status === 'open' && canReview && !targetUnavailable && (diffError || (needsPreview && availability === 'failed')) ? (
+                <div role="alert" className="text-sm">
+                  Comparison unavailable. Merge is disabled.{' '}
+                  <button type="button" className="underline" onClick={retryComparison}>Retry comparison</button>
+                </div>
+              ) : null}
+              {conflict && viewed?.id === active.id && active.status === 'open' ? (
                 <div className="rs-panel rs-panel-weak border-[var(--color-warning)] bg-[var(--color-warning-soft)] text-xs text-[var(--color-warning)]" role="alert">
                   <p>{conflict.message}</p>
                   <button
                     type="button"
+                    disabled={!canMerge}
                     onClick={() => void merge(active.id, true)}
                     className="rs-secondary mt-2 text-xs"
                     data-testid="proposal-force-merge"
@@ -717,7 +795,7 @@ export function ProposalsDrawer({
                     <button
                       type="button"
                       onClick={() => void merge(active.id)}
-                      disabled={busy}
+                      disabled={!canMerge}
                       className="rs-primary"
                       data-testid="proposal-accept"
                       data-touch-target
@@ -727,7 +805,7 @@ export function ProposalsDrawer({
                     <button
                       type="button"
                       onClick={() => void reject(active.id)}
-                      disabled={busy}
+                      disabled={busy || reapplyBusy || loadingList || targetUnavailable}
                       className="rs-danger"
                       data-testid="proposal-reject"
                       data-touch-target

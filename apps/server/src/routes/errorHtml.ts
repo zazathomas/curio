@@ -183,9 +183,9 @@ export function renderServerErrorHtml(options: ServerErrorPageOptions): string {
 <body><main>
   <div class="meta">
     <span class="code"><span class="dot" aria-hidden="true"></span>${escapeHtml(options.code)}</span>
-    <svg width="14" height="14" viewBox="0 0 32 32" fill="none" opacity="0.45" aria-hidden="true">
-      <polygon points="16,4.5 28.5,11 16,17.5 3.5,11" fill="var(--color-ink)"/>
-      <polyline points="4.5,16.75 16,22.75 27.5,16.75" stroke="var(--color-ink)" stroke-width="2.4"/>
+    <svg width="16" height="16" viewBox="0 0 16 16" aria-hidden="true">
+      <rect width="16" height="16" rx="2" fill="#2358c9" />
+      <path d="M8 2.5 14 5.5 8 8.5 2 5.5Z M2 8l6 3 6-3 M2 10.5l6 3 6-3" fill="none" stroke="#fff" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round" />
     </svg>
   </div>
   <div class="art">

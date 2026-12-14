@@ -1,0 +1,179 @@
+/* Adapt Curio chrome without capturing input inside previews or the drawing canvas.
+   A connected mouse does not make a tablet stop being a touchscreen. */
+.touch-only, .touch-drag-grip { display: none; }
+
+@media (any-pointer: coarse), (pointer: coarse) {
+  :root { --touch-size: 44px; --touch-height: var(--visible-height, 100dvh); }
+  .touch-only { display: flex; }
+  html { scroll-padding-block: 7rem max(1rem, env(safe-area-inset-bottom)); }
+  html :is([data-touch-target], [role='menuitem'], [role='menuitemradio'],
+    [data-app-header] button, [data-app-nav] :is(a, button), .workspace-toolbar__control,
+    .workspace-toolbar__menu-trigger, .workspace-toolbar__title-group, #gallery-search,
+    .library-page button, .library-page [role='tab'], [data-folder-id] button,
+    .rs-drawer button, .rs-share button, [data-testid='board-viewer'] button,
+    [data-testid='board-card-drawer'] button, [data-testid='activity-drawer'] button,
+    .markdown-editor button, .markdown-editor label:has(input[type='file']),
+    .csv-editor button, .slides-editor button, [data-testid='slides-readonly-viewer'] button,
+    [data-testid='present-mode'] button, [data-comment-rail] button,
+    [data-testid='folder-tree-panel'] button, [data-testid='save-named-version'], [data-new-artifact] button,
+    [data-rail-portal-target] button, .curio-drawer-in-right > button, .curio-drawer-in-left button,
+    .workspace-shell > [data-print-hide] button, [data-testid='exit-focus']):not(.prose *, .excalidraw *) {
+    min-height: var(--touch-size);
+    min-width: var(--touch-size);
+  }
+  html :is(input:not([type='checkbox'],[type='radio'],[type='file'],[type='hidden'],[type='range']), textarea,
+    [contenteditable='true']):not(.excalidraw *, .sr-only) {
+    font-size: 1rem;
+    scroll-margin-block: 1rem;
+  }
+  html :is(.rs-input, .csv-editor input, #gallery-tag, [data-testid='board-search'], #new-folder-name, #selection-toolbar-input) {
+    min-height: var(--touch-size);
+  }
+  html [role='menu'] {
+    max-height: min(var(--radix-dropdown-menu-content-available-height, 80dvh), 80dvh);
+    max-width: calc(100vw - 1rem);
+    overflow: auto;
+    overscroll-behavior: contain;
+  }
+  html [role='menuitem'] { padding-inline: 0.8rem; }
+  [data-testid='artifact-top-bar'] { padding-block: 0.25rem; }
+  .workspace-toolbar[data-tablet] {
+    flex-wrap: wrap;
+    padding-block: 0;
+    gap: 0.35rem;
+  }
+  .workspace-toolbar[data-tablet] .workspace-toolbar__title-group { flex: 1 1 0; max-width: none; }
+  .workspace-toolbar[data-tablet] .workspace-toolbar__title { font-size: 1rem; }
+  .workspace-toolbar[data-tablet] .workspace-toolbar__actions {
+    flex: 1 0 100%;
+    flex-wrap: wrap;
+    gap: 0.35rem;
+  }
+  .workspace-toolbar[data-tablet] .workspace-toolbar__actions .workspace-toolbar__control {
+    flex: 1 1 auto;
+    font-size: 0.875rem;
+    padding-inline: 0.5rem;
+  }
+  .workspace-toolbar[data-tablet] .workspace-toolbar__actions .workspace-toolbar__label { display: block; }
+  .workspace-toolbar[data-tablet] .workspace-toolbar__divider { display: none; }
+  html .workspace-toolbar__control .workspace-toolbar__icon > svg { width: 18px; height: 18px; }
+  html .workspace-toolbar__menu-trigger { width: var(--touch-size); }
+  .workspace-toolbar[data-tablet] [data-testid='version-select-trigger'] { max-width: 11rem; }
+  /* No hover needed to discover folder actions. The menu also contains New subfolder. */
+  [data-app-nav]:not([data-collapsed]) { width: 15rem; }
+  [data-folder-id] [data-touch-target] { opacity: 1; }
+  [data-folder-id] > svg, [data-folder-id] .folder-add-child { display: none; }
+  [data-testid='folder-tree'] [role='group'] { margin-left: 0.35rem; padding-left: 0.25rem; }
+  .library-cover { -webkit-touch-callout: none; user-select: none; -webkit-user-select: none; }
+  .library-card .library-card-title { min-height: var(--touch-size); overflow-wrap: anywhere; }
+  .library-page .review-link { display: inline-flex; align-items: center; min-height: var(--touch-size); }
+  .library-page [role='tablist'] { flex-wrap: nowrap; max-width: 100%; overflow-x: auto; }
+  .library-page [role='tab'] { flex-shrink: 0; }
+  .library-page [aria-label='Gallery view'] { flex-wrap: wrap; }
+
+  /* Dialog chrome follows the usable area above the on-screen keyboard. */
+  html .rs-drawer, html [data-testid='board-card-drawer'], html [data-testid='activity-drawer'],
+  html .curio-drawer-in-left, html .curio-drawer-in-right {
+    top: var(--visible-top, 0px);
+    bottom: auto;
+    height: var(--touch-height);
+    max-height: var(--touch-height);
+  }
+  html :is(.rs-share, [data-new-artifact]) {
+    max-height: calc(var(--touch-height) - 1rem);
+    top: calc(var(--visible-top, 0px) + var(--touch-height) / 2);
+  }
+  html .rs-drawer .rs-tabs { max-width: 100%; min-width: 0; flex-wrap: nowrap; overflow-x: auto; }
+  html .rs-drawer .rs-tab { flex-shrink: 0; }
+  html .rs-share-body, html .rs-body { overscroll-behavior: contain; scroll-padding-block: 1rem; }
+  html .rs-decisions { max-height: calc(var(--touch-height) * .36); overflow-y: auto; }
+  html .rs-advanced > summary { min-height: var(--touch-size); display: flex; align-items: center; }
+  .rs-share .rs-option { min-height: var(--touch-size); }
+  .rs-share .rs-option input[type='checkbox'] { width: 1.25rem; height: 1.25rem; }
+  .touch-swipe { touch-action: pan-y pinch-zoom; }
+  .compare-swipe {
+    align-items: center;
+    justify-content: center;
+    gap: 0.75rem;
+    min-height: var(--touch-size);
+    color: var(--color-ink-soft);
+    background: var(--color-surface-weak);
+    border: 1px solid var(--color-line);
+    font-size: 0.8125rem;
+    user-select: none;
+    -webkit-user-select: none;
+  }
+  .slides-editor [data-testid='slides-source'] { max-height: calc(var(--touch-height) * .55); }
+  .slides-editor [data-testid='slide-preview'], .slides-reader-page { min-height: 16rem; }
+  .slides-present .slides-reader-page { min-height: 0; flex: 1; overflow: auto; }
+  .slides-present, [data-testid='present-mode'] { padding: max(.65rem, env(safe-area-inset-top)) .75rem max(.75rem, env(safe-area-inset-bottom)); }
+  .slides-present .slides-reader-page { display: grid; align-items: center; }
+  .csv-scroll, .csv-reader { max-height: max(11rem, calc(var(--touch-height) - 13rem)); scroll-padding: 0.5rem; }
+  .csv-scroll input, .csv-reader th { min-width: 9rem; }
+  .csv-scroll tr:first-child, .csv-reader thead { position: sticky; top: 0; background: var(--color-surface-weak); z-index: 1; }
+  .csv-scroll { scroll-padding-top: 3.5rem; }
+  .csv-scroll input:focus-visible { outline: 2px solid var(--color-accent); outline-offset: -2px; }
+  .markdown-editor label:has(input[type='file']) { display: inline-flex; align-items: center; }
+  html [data-testid='selection-toolbar'] {
+    left: 50% !important;
+    top: auto !important;
+    bottom: calc(100dvh - var(--visible-top, 0px) - var(--touch-height) + max(0.5rem, env(safe-area-inset-bottom)));
+    max-width: calc(100vw - 1rem);
+    width: max-content;
+    max-height: calc(var(--touch-height) * .5);
+    overflow: auto;
+  }
+  [data-testid='selection-toolbar'] > div { flex-wrap: wrap; justify-content: center; }
+  #selection-toolbar-input { min-width: 0; max-width: 100%; }
+  html [data-testid='excalidraw-host'], html [data-testid='excalidraw-readonly-viewer'] {
+    container-type: inline-size;
+    height: max(18rem, calc(100dvh - 15rem));
+    min-height: 0;
+    overscroll-behavior: contain;
+  }
+  /* Respect the library's own narrow-phone layout and native pen/pinch handlers. */
+  @container (min-width: 600px) {
+    [data-testid='excalidraw-host'] .excalidraw .App-toolbar-container { --lg-button-size: 44px; }
+  }
+  html [data-testid='excalidraw-readonly-viewer'] { height: max(18rem, calc(100dvh - 7rem)); }
+  html.curio-focus [data-testid='excalidraw-readonly-viewer'] { height: 100dvh; }
+  .mouse-grip { display: none; }
+  html .touch-drag-grip {
+    display: inline-grid;
+    place-items: center;
+    touch-action: none;
+    -webkit-touch-callout: none;
+    user-select: none;
+    -webkit-user-select: none;
+    border: 1px solid var(--color-line);
+    background: var(--color-surface-weak);
+    color: var(--color-ink-soft);
+    cursor: grab;
+  }
+  [data-touch-dragging] .touch-drag-grip { color: var(--color-accent); }
+  [data-testid='board-kanban-view'] { overscroll-behavior-x: contain; }
+  .curio-board-column { width: min(19rem, 85vw); }
+  .curio-board-column header { flex-wrap: wrap; }
+  [data-testid='board-viewer'] input { max-width: 100%; min-width: 0; }
+  [data-testid='board-viewer'] > div:first-child > div { max-width: 100%; }
+}
+
+@media (any-pointer: coarse) and (min-width: 760px) and (max-width: 1279.98px) {
+  .markdown-columns { display: grid; grid-template-columns: minmax(0, 1fr) 15rem; gap: 0.5rem; }
+  [data-testid='markdown-formatting-sidebar'] { position: sticky; top: 7rem; max-height: max(12rem, calc(var(--touch-height) - 8rem)); overflow: auto; }
+}
+
+@media (any-pointer: coarse) and (max-width: 919.98px) {
+  html :is(.rs-share, [data-new-artifact]) {
+    top: calc(var(--visible-top, 0px) + var(--touch-height));
+    translate: -50% -100%;
+    width: min(100%, 43rem);
+    max-height: calc(var(--touch-height) - max(0.5rem, env(safe-area-inset-top)));
+    border-bottom: 0;
+    border-radius: 1rem 1rem 0 0;
+  }
+  [data-new-artifact] { padding: 1rem 1rem max(1rem, env(safe-area-inset-bottom)); overscroll-behavior: contain; }
+  .rs-share .rs-share-head { padding-block: 0.75rem; }
+  .rs-share .rs-share-head .rs-eyebrow { display: none; }
+  html .rs-share-body { padding: 0.75rem; }
+}

@@ -294,6 +294,7 @@ test.describe('web flows (WEB-1..WEB-8, ED-1, VS-4, RD-7, HL-2)', () => {
     const slug = new URL(page.url()).pathname.split('/')[2] ?? '';
     await page.getByRole('button', { name: 'Share' }).click();
     await page.getByLabel('Public link').check();
+    await expect(page.getByTestId('share-artifact-context')).toContainText('Public link on');
     await page.getByRole('button', { name: 'Close' }).click();
 
     // Anonymous viewer can open the public link.
@@ -303,18 +304,26 @@ test.describe('web flows (WEB-1..WEB-8, ED-1, VS-4, RD-7, HL-2)', () => {
     await expect(anonPage.getByText('Unverified user-generated content')).toBeVisible();
     await anonContext.close();
 
-    // Operator panel: disable public links (reconciliation + audit).
-    await page.goto('/admin');
-    await expect(page.getByRole('heading', { name: 'Operator panel' })).toBeVisible();
-    await page.getByLabel('Public links').uncheck();
-    await expect(page.getByRole('status').first()).toContainText(/Public link|Policy updated/i);
-    await page.getByRole('button', { name: 'Verify chain' }).click();
-    await expect(page.getByTestId('chain-status')).toContainText('Chain verified');
+    try {
+      // Operator panel: disable public links (reconciliation + audit).
+      await page.goto('/admin');
+      await expect(page.getByRole('heading', { name: 'Operator panel' })).toBeVisible();
+      await page.getByLabel('Public links').uncheck();
+      await expect(page.getByRole('status').first()).toContainText(/Public link|Policy updated/i);
+      await page.getByRole('button', { name: 'Verify chain' }).click();
+      await expect(page.getByTestId('chain-status')).toContainText('Chain verified');
 
-    // Reconcile check via API: artifact is private again.
-    const state = await page.request.get(`/api/v1/artifacts/${slug}`);
-    const body = (await state.json()) as { public?: boolean };
-    expect(body.public).toBe(false);
+      // Reconcile check via API: artifact is private again.
+      const state = await page.request.get(`/api/v1/artifacts/${slug}`);
+      const body = (await state.json()) as { public?: boolean };
+      expect(body.public).toBe(false);
+    } finally {
+      // Keep subsequent tests and repeated runs on the fixture's default policy.
+      const restored = await context.request.put('/api/v1/admin/policies', {
+        data: { POLICY_PUBLIC_LINKS: true }, headers: { origin: APP_ORIGIN },
+      });
+      expect(restored.ok()).toBe(true);
+    }
   });
 });
 

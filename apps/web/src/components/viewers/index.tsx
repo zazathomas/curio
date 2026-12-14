@@ -1,5 +1,6 @@
 import { LocalAssetContext, localImageResolver } from '../../lib/localAssets';
 import { lazy, Suspense, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactElement } from 'react';
+import { useSwipe } from '../../lib/touch';
 import { slideAnchor, splitSlides } from '@curio/shared/slides';
 import type { ExcalidrawImperativeAPI, ExcalidrawProps } from '@excalidraw/excalidraw/types';
 import { api, type AgentRunLiveView, type ArtifactView, type CommentView, type VersionView, type RenderDoc } from '../../lib/api';
@@ -266,7 +267,7 @@ export function CsvViewer({ content }: { content: string }) {
   const rows = useMemo(() => parseCsv(content), [content]);
   const [header, ...body] = rows;
   return (
-    <div className="print-surface overflow-auto border border-[var(--color-line)] bg-[var(--color-surface)]">
+    <div className="csv-reader print-surface overflow-auto border border-[var(--color-line)] bg-[var(--color-surface)]" role="region" aria-label="Data table" tabIndex={0}>
       <table className="w-full border-collapse text-sm">
         {header ? (
           <thead>
@@ -680,6 +681,8 @@ function SlidesReadOnlyViewer({ content }: { content: string }) {
     [slides.length],
   );
 
+  const swipe = useSwipe((direction) => go(current.index + direction));
+
   useEffect(() => {
     const fromHash = (): void => {
       const match = window.location.hash.match(/^#slide-(\d+)$/);
@@ -728,7 +731,7 @@ function SlidesReadOnlyViewer({ content }: { content: string }) {
   return (
     <div
       data-testid="slides-readonly-viewer"
-      className={`border border-[var(--color-line)] bg-[var(--color-surface)] ${presenting ? 'fixed inset-0 z-50 flex flex-col p-8' : ''}`}
+      className={`border border-[var(--color-line)] bg-[var(--color-surface)] ${presenting ? 'slides-present fixed inset-0 z-50 flex flex-col p-8' : ''}`}
     >
       <div className="flex flex-wrap items-center gap-2 border-b border-[var(--color-line)] p-2 text-xs" data-print-hide>
         <button
@@ -764,7 +767,7 @@ function SlidesReadOnlyViewer({ content }: { content: string }) {
           {presenting ? 'Exit present' : 'Present'}
         </button>
       </div>
-      <div className={presenting ? 'mx-auto my-auto w-full max-w-4xl' : 'p-4'}>
+      <div {...swipe} className={`touch-swipe slides-reader-page ${presenting ? 'mx-auto my-auto w-full max-w-4xl' : 'p-4'}`}>
         <MarkdownViewer content={withMathPlaceholders(current.markdown)} />
       </div>
       {current.notes && !presenting ? (

@@ -1,8 +1,6 @@
-<p align="center">
-  <img src="apps/web/public/icons/curio.svg" alt="" width="80" height="80" />
-</p>
-
-# Curio
+<h1 align="center">
+  <img src="docs/assets/curio-wordmark.svg" alt="Curio" width="275" height="80" />
+</h1>
 
 **Start a dashboard in Claude Code, review it in your browser, and keep working on it in Codex. One link, one version history.**
 
@@ -19,7 +17,7 @@ Codex can read the current version, open requests, and file list without the ori
 | When you want to… | What Curio gives you |
 |---|---|
 | Switch agents without starting over | A [handoff](docs/mcp-transport.md#6-resources-beyond-artifact-reads) with the current version, recent change, relevant files, open work, and check results the next agent is allowed to see. |
-| Review before publishing | Anchored comments, proposed edits, source diffs, and side-by-side HTML or React previews. Run desktop and mobile startup checks before you share. |
+| Review before publishing | Use **Needs review** to find open changes, compare the exact base and proposal, and inspect the source diff. Run desktop and mobile startup checks before you share. |
 | Work together | Follow Markdown, slide and Excalidraw edits live without entering Edit mode. Edit CSVs and task boards directly. New invitations appear in **Shared with me** without another login. |
 | Keep a dashboard current | [Live data updates](docs/live-artifacts.md) through shared storage or scheduled connectors, with a freshness indicator when a refresh is late or fails. |
 | Take your work elsewhere | Download source, export a standalone HTML page or supported document format, or [move a private copy](#move-an-artifact-between-servers) with its images to another Curio server. |
@@ -130,6 +128,7 @@ pnpm typecheck && pnpm lint
 pnpm test:sqlite
 pnpm test:pg     # requires Docker; starts a disposable Postgres 16 instance
 pnpm test:e2e    # requires Playwright Chromium and the built app
+pnpm test:tablets  # eight touch profiles; install browsers with pnpm exec playwright install chromium webkit
 pnpm test:e2e:sharded  # build once; run the full SQLite browser suite in two isolated shards
 node scripts/e2e-shards.mjs --list  # verify inventory and show estimated per-shard load
 ```

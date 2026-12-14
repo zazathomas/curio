@@ -1,4 +1,5 @@
 import { memo, useCallback, useEffect, useMemo, useRef, useState, type ReactElement } from 'react';
+import { useBoardDrag } from './useBoardDrag';
 import { CurioSelect } from '../CurioSelect';
 import { Link, useSearchParams } from 'react-router-dom';
 import * as Dialog from '@radix-ui/react-dialog';
@@ -837,6 +838,23 @@ export function BoardViewer({
     [editable, moveCard, clearDragState],
   );
 
+  const dragGrip = useBoardDrag({
+    editable: editable && view === 'kanban' && !error,
+    start: setDraggingCardId,
+    highlight: (columnId, target) => {
+      setDragOverColumnId(columnId);
+      setCardDropTarget((prev) => prev?.columnId === target?.columnId && prev?.cardId === target?.cardId &&
+        prev?.position === target?.position ? prev : target);
+    },
+    move: (id, columnId, anchor, position) => {
+      const destination = boardRef.current.columns.find((column) => column.id === columnId);
+      if (!destination) return;
+      moveCard(id, columnId, anchor, position);
+      announce(`Card moved to ${destination.title}`);
+    },
+    clear: clearDragState,
+  });
+
   if (error) {
     return (
       <div className="p-6 text-sm text-[var(--color-danger)]" role="alert">
@@ -979,7 +997,8 @@ export function BoardViewer({
 
       {/* Kanban View */}
       {view === 'kanban' ? (
-        <div className="flex flex-1 gap-3 overflow-x-auto p-4" data-testid="board-kanban-view">
+        <div className="flex flex-1 gap-3 overflow-x-auto p-4" data-testid="board-kanban-view" data-kanban
+          data-touch-dragging={draggingCardId || undefined}>
           {board.columns.map((col, colIndex) => {
             const colCards = cardsByColumn.get(col.id) ?? EMPTY_CARDS;
             const isCardDropCol = dragOverColumnId === col.id && Boolean(draggingCardId);
@@ -989,6 +1008,7 @@ export function BoardViewer({
               <section
                 key={col.id}
                 data-testid={`board-column-${col.id}`}
+                data-drop-column={col.id}
                 onDragOver={(e) => {
                   if (!editable) return;
                   if (draggingColumnId && draggingColumnId !== col.id) {
@@ -1135,6 +1155,7 @@ export function BoardViewer({
                         dropPosition={dropPosition}
                         onSelect={setSelectedCardId}
                         onKeyMove={handleCardKeyMove}
+                        onGripDown={dragGrip}
                         onDragStart={handleCardDragStart}
                         onDragOver={handleCardDragOver}
                         onDrop={handleCardDrop}
@@ -1295,6 +1316,7 @@ export function BoardViewer({
                       dropPosition={null}
                       onSelect={setSelectedCardId}
                       onKeyMove={handleCardKeyMove}
+                      onGripDown={dragGrip}
                       onDragStart={handleCardDragStart}
                       onDragOver={handleCardDragOver}
                       onDrop={handleCardDrop}
@@ -1456,6 +1478,7 @@ interface KanbanCardItemProps {
   dropPosition: 'before' | 'after' | null;
   onSelect: (cardId: string) => void;
   onKeyMove: (e: React.KeyboardEvent, card: BoardCard) => void;
+  onGripDown: ReturnType<typeof useBoardDrag>;
   onDragStart: (cardId: string, e: React.DragEvent) => void;
   onDragOver: (colId: string, cardId: string, e: React.DragEvent<HTMLElement>) => void;
   onDrop: (colId: string, cardId: string, e: React.DragEvent) => void;
@@ -1473,6 +1496,7 @@ const KanbanCardItem = memo(function KanbanCardItem({
   dropPosition,
   onSelect,
   onKeyMove,
+  onGripDown,
   onDragStart,
   onDragOver,
   onDrop,
@@ -1495,6 +1519,7 @@ const KanbanCardItem = memo(function KanbanCardItem({
         onDragEnd={onDragEnd}
         onClick={() => onSelect(card.id)}
         data-testid={`board-card-${card.id}`}
+        data-drop-card={card.id}
         className={`group border p-3 text-sm transition-all focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--color-accent)] ${
           editable ? 'cursor-grab active:cursor-grabbing' : 'cursor-pointer'
         } ${
@@ -1505,10 +1530,21 @@ const KanbanCardItem = memo(function KanbanCardItem({
       >
         <div className="mb-1.5 flex flex-wrap items-center gap-1.5 text-[10px]">
           {editable ? (
-            <GripVertical
-              className="h-3 w-3 shrink-0 text-[var(--color-muted)] opacity-40 transition-opacity group-hover:opacity-100"
-              aria-hidden="true"
-            />
+            <>
+              <GripVertical className="mouse-grip h-3 w-3 shrink-0 text-[var(--color-muted)] opacity-40 transition-opacity group-hover:opacity-100" aria-hidden="true" />
+              <button
+                type="button"
+                className="touch-drag-grip"
+                aria-label={`Move ${card.title}: drag or tap to change status`}
+                onPointerDown={(event) => onGripDown(event, card.id)}
+                onContextMenu={(event) => event.preventDefault()}
+                onClick={(event) => {
+                  if (event.detail && event.currentTarget.dataset.dragged) event.stopPropagation();
+                }}
+              >
+                <GripVertical className="h-5 w-5" aria-hidden="true" />
+              </button>
+            </>
           ) : null}
           <span className={`border px-1 py-0.5 font-mono uppercase ${typeMeta.className}`}>
             {typeMeta.label}

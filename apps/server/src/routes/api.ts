@@ -906,6 +906,13 @@ export function apiRoutes(deps: ApiDeps): Hono<AppEnv> {
         expires_at: item.expiresAt,
         owner_email: item.ownerEmail,
         role: item.role,
+        can_invite: item.canInvite,
+        ...(item.openProposals !== undefined && !item.public ? {
+          open_proposals: item.openProposals,
+          last_change: item.lastChange,
+          last_client: item.lastClient,
+          active_editors: deps.collab.roomFor(item.id)?.participants ?? 0,
+        } : {}),
         public: item.public,
         // UI-UX U4: gallery hold badge; retention sweeps must skip held artifacts (CM-8).
         legal_hold: item.legalHold,

@@ -198,9 +198,16 @@ test.describe('Refined review and invitation flows', () => {
     await expect(drawer.getByTestId('proposal-summary')).toContainText('Phone summary.');
     await expectNoHorizontalOverflow(page, 'phone proposals drawer');
 
-    // The two exact sides stack instead of shrinking side by side.
+    // Start with one readable side, then switch to the stacked comparison.
     const base = drawer.getByTestId('proposal-comparison-base');
     const staged = drawer.getByTestId('proposal-comparison-staged');
+    await expect(staged).toBeVisible();
+    await expect(base).toBeHidden();
+    const modes = drawer.getByRole('group', { name: 'Comparison view' });
+    await modes.getByRole('button', { name: 'Base', exact: true }).click();
+    await expect(staged).toBeHidden();
+    await expect(base).toBeVisible();
+    await modes.getByRole('button', { name: 'Both' }).click();
     await expect(base).toBeVisible();
     await expect(staged).toBeVisible();
     const baseBox = await base.boundingBox();
@@ -234,6 +241,8 @@ test.describe('Refined review and invitation flows', () => {
     const advanced = dialog.getByTestId('share-advanced');
     await advanced.scrollIntoViewIfNeeded();
     await expect(advanced).toBeVisible();
+    await expect(dialog.getByLabel('Public link')).toBeHidden();
+    await advanced.locator('summary').click();
     await expect(dialog.getByLabel('Public link')).toBeVisible();
 
     await page.keyboard.press('Escape');

@@ -262,8 +262,30 @@
   color: var(--color-muted);
 }
 
-/* Phones: 44px targets, icon-only controls, and full-height menu rows. */
-@media (max-width: 640px) {
+/* Reserve an entire row for the title and menus. No overlap at 320px. */
+@media (width < 768px) {
+  .workspace-toolbar {
+    flex-wrap: wrap;
+    gap: 0.25rem;
+    padding-block: 0.25rem;
+  }
+  .workspace-toolbar__title-group { flex: 1 1 0; max-width: none; }
+  .workspace-toolbar__menu-trigger { width: 44px; height: 44px; }
+  .workspace-toolbar__actions {
+    flex: 1 0 100%;
+    gap: 0.25rem;
+    flex-wrap: wrap;
+  }
+  .workspace-toolbar__actions .workspace-toolbar__control {
+    flex: 1 1 auto;
+    min-width: 0;
+    gap: 0.25rem;
+    padding-inline: 0.25rem;
+    font-size: 0.75rem;
+  }
+  .workspace-toolbar__actions .workspace-toolbar__label { display: block; }
+  .workspace-toolbar__actions .workspace-toolbar__divider { display: none; }
+  .workspace-toolbar > .workspace-toolbar__control .workspace-toolbar__label { display: none; }
   .workspace-toolbar__control {
     min-width: 44px;
     min-height: 44px;

@@ -131,11 +131,9 @@ export function SelectionToolbar({ slug, editor, getAnchor, onPosted }: Selectio
   const button = (label: string, action: () => void, pressed = false): React.ReactElement => (
     <button
       type="button"
-      onMouseDown={(event) => {
-        // Keep the selection: preventDefault on mousedown stops the browser from collapsing it.
-        event.preventDefault();
-        action();
-      }}
+      // Preserve the selection on pointer down, activate only on a completed tap or keyboard click.
+      onMouseDown={(event) => event.preventDefault()}
+      onClick={action}
       aria-pressed={pressed}
       data-touch-target
       className={`h-8 min-w-8 border px-1.5 font-mono text-xs ${

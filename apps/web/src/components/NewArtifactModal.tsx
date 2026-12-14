@@ -222,6 +222,7 @@ export function NewArtifactModal({ onClose, onCreated }: NewArtifactModalProps) 
       <Dialog.Portal>
         <Dialog.Overlay className="fixed inset-0 z-40 bg-black/30" />
         <Dialog.Content
+          data-new-artifact
           aria-describedby={undefined}
           onOpenAutoFocus={(event) => {
             event.preventDefault();

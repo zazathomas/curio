@@ -20,6 +20,44 @@
       "pnpm test:pg:preflight"
     ],
     "autoDetectTaskCommands": false,
+    "testImpact": {
+      "unitCommand": "pnpm test:sqlite",
+      "browserCommand": "pnpm exec playwright test",
+      "browserSuite": "pnpm test:e2e:sharded",
+      "roots": [
+        "apps/web/test",
+        "apps/server/test",
+        "packages/shared/test",
+        "packages/curio-mcp/test",
+        "e2e"
+      ],
+      "maxUnitFiles": 6,
+      "maxBrowserFiles": 2,
+      "rollingSetupCommands": [
+        "pnpm install --frozen-lockfile --prefer-offline",
+        "pnpm --filter @curio/shared build && pnpm build:vendor"
+      ],
+      "related": {
+        "apps/web/src/pages/ArtifactPage.tsx": [
+          "apps/web/test/browser-checks.test.ts",
+          "apps/web/test/review-targets.test.ts",
+          "apps/web/test/ui-bugs-regression.test.ts",
+          "e2e/phase4-collab.spec.ts",
+          "e2e/review-loop.spec.ts"
+        ],
+        "apps/web/src/components/Layout.tsx": [
+          "apps/web/test/review-inbox.test.ts"
+        ],
+        "apps/web/src/components/ShareDialog.tsx": [
+          "apps/web/test/ui-bugs-regression.test.ts",
+          "e2e/review-loop.spec.ts"
+        ],
+        "apps/web/src/components/ArtifactToolbar*.tsx": [
+          "e2e/refined-workspace.spec.ts",
+          "e2e/review-loop.spec.ts"
+        ]
+      }
+    },
     "taskCommands": [
       "pnpm typecheck",
       "pnpm zee:task:e2e"
