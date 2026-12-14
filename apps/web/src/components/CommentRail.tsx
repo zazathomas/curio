@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import * as Dialog from '@radix-ui/react-dialog';
-import { SmilePlus } from 'lucide-react';
+import { Check, Pencil, Reply, Send, SmilePlus, Trash2 } from 'lucide-react';
 import {
   REACTION_EMOJI_CATALOG,
   REACTION_EMOJI_CATEGORIES,
@@ -19,6 +19,7 @@ import { describeAnchor } from '../lib/anchors';
 import { reviewItemPath } from '../lib/handoff';
 import { commentThreadRoot } from '../lib/reviewTargets';
 import { ReviewItemHandoff } from './ReviewItemHandoff';
+import { Avatar } from './ui/Avatar';
 import './comments.css';
 
 export interface CommentRailProps {
@@ -163,15 +164,9 @@ export function AgentStepFeed({
   // `step_count` is the run's true progress and keeps counting once `steps` reaches its cap.
   const stepCount = entry.step_count ?? entry.steps.length;
   return (
-    <div
-      className="border border-[var(--color-info)] bg-[var(--color-info-soft)] px-2 py-1.5 font-mono text-[11px] text-[var(--color-info)]"
-      data-testid="agent-step-feed"
-    >
-      <p className="flex items-center gap-1.5">
-        <span
-          className="inline-block h-1.5 w-1.5 shrink-0 animate-pulse bg-[var(--color-info)]"
-          aria-hidden="true"
-        />
+    <div className="comment-run-feed" data-testid="agent-step-feed">
+      <p className="eyebrow comment-run-head">
+        <span className="comment-run-dot animate-pulse" aria-hidden="true" />
         <span className="min-w-0 flex-1 truncate">
           @{entry.handle} is {entry.phase}… ·{' '}
           {/* `role="timer"` is a silent live region: the ticking counter must not be re-announced every second. */}
@@ -186,7 +181,7 @@ export function AgentStepFeed({
             title={cancelRequested ? 'Cancel requested: the agent stops at its next step' : 'Stop this run (adds the 🚫 reaction)'}
             data-testid="agent-run-cancel"
             data-cancel-requested={cancelRequested ? 'true' : undefined}
-            className="shrink-0 border border-[var(--color-danger)] px-2 py-0.5 font-mono text-[11px] text-[var(--color-danger)] hover:bg-[var(--color-danger-soft)] disabled:cursor-default disabled:border-[var(--color-line)] disabled:text-[var(--color-muted)]"
+            className="comment-run-cancel"
           >
             {cancelRequested ? 'Cancelling…' : 'Cancel run'}
           </button>
@@ -198,8 +193,8 @@ export function AgentStepFeed({
           live region, so this line must not declare one of its own (nested live regions are
           announced unreliably). */}
       {entry.steps.length > 0 ? (
-        <p className="mt-1 flex gap-1.5 text-[var(--color-ink)]" data-testid="agent-step">
-          <span aria-hidden="true" className="shrink-0 text-[var(--color-muted)]">
+        <p className="comment-run-step" data-testid="agent-step">
+          <span aria-hidden="true" className="comment-run-step-count">
             {String(stepCount).padStart(2, '0')}
           </span>
           <span className="min-w-0 flex-1 break-words">{entry.steps[entry.steps.length - 1]}</span>
@@ -226,7 +221,7 @@ export function AgentRunSummaries({
   if (!runs || runs.length === 0) return null;
   const retry = canRetry && onRetry ? onRetry : undefined;
   return (
-    <ul className="mt-1.5 space-y-1" data-testid="agent-run-summaries">
+    <ul className="comment-run-summaries" data-testid="agent-run-summaries">
       {runs.map((run) => (
         <AgentRunSummaryRow key={run.handle} run={run} onRetry={retry} retrying={retrying} />
       ))}
@@ -249,14 +244,14 @@ function AgentRunSummaryRow({
   const canRetryNow = onRetry !== undefined && (run.status === 'error' || run.status === 'cancelled');
   return (
     <li
-      className="border border-[var(--color-line)] bg-[var(--color-surface-weak)] px-2 py-1 font-mono text-[11px] text-[var(--color-ink-soft)]"
       data-testid="agent-run-summary"
       data-run-status={run.status}
+      className="comment-run-summary"
     >
-      <div className="flex flex-wrap items-center gap-x-1.5 gap-y-1">
+      <div className="eyebrow comment-run-line">
         <span className="min-w-0 flex-1 break-words">
           <span aria-hidden="true">{run.status === 'done' ? '✅' : run.status === 'error' ? '❌' : '🚫'}</span>{' '}
-          <span className="text-[var(--color-ink)]">@{run.handle}</span> {runStatusLabel(run.status)} in{' '}
+          <span className="comment-run-handle">@{run.handle}</span> {runStatusLabel(run.status)} in{' '}
           {formatRunDuration(run.duration_ms)} · {run.step_count} step{run.step_count === 1 ? '' : 's'}
           {tokens ? (
             <>
@@ -268,7 +263,7 @@ function AgentRunSummaryRow({
         {/* The model name is agent-reported metadata; rendered as text only. */}
         {run.model ? (
           <span
-            className="max-w-full truncate border border-[var(--color-line)] px-1 py-0 text-[10px] text-[var(--color-muted)]"
+            className="status comment-run-model"
             title={run.model}
             data-testid="agent-run-model"
           >
@@ -282,7 +277,7 @@ function AgentRunSummaryRow({
             disabled={retrying}
             title="Ask the agent to work on this comment again"
             data-testid="retry-agent-run"
-            className="shrink-0 border border-[var(--color-line-strong)] px-1.5 py-0 font-mono text-[10px] uppercase tracking-wide text-[var(--color-ink)] hover:bg-[var(--color-surface-hover)] disabled:cursor-default disabled:border-[var(--color-line)] disabled:text-[var(--color-muted)]"
+            className="comment-run-retry"
           >
             {retrying ? 'Retrying…' : 'Retry'}
           </button>
@@ -290,7 +285,7 @@ function AgentRunSummaryRow({
       </div>
       {/* Error text comes from the agent process; rendered as text only. */}
       {run.status === 'error' && run.error ? (
-        <span className="mt-0.5 block break-words text-[var(--color-danger)]" data-testid="agent-run-error">
+        <span className="comment-run-error" data-testid="agent-run-error">
           {run.error}
         </span>
       ) : null}
@@ -407,6 +402,23 @@ export function isCancelRequested(comment: CommentView, cancelling: boolean): bo
   return (
     cancelling || (comment.reactions ?? []).some((r) => r.emoji === CANCEL_RUN_EMOJI && r.count > 0)
   );
+}
+
+/**
+ * Compact relative timestamp for a comment's metadata line: `just now`, `4m ago`, `3h ago`,
+ * `2d ago`, then an absolute date. Comment threads stay readable without a wall clock
+ * repeated on every row, while `just now` still acknowledges a comment posted a second ago.
+ */
+export function commentTimeAgo(createdAt: number, now = Date.now()): string {
+  const diff = Math.max(0, now - createdAt);
+  const minutes = Math.floor(diff / 60_000);
+  if (minutes < 1) return 'just now';
+  if (minutes < 60) return `${minutes}m ago`;
+  const hours = Math.floor(minutes / 60);
+  if (hours < 24) return `${hours}h ago`;
+  const days = Math.floor(hours / 24);
+  if (days < 30) return `${days}d ago`;
+  return new Date(createdAt).toLocaleDateString();
 }
 
 /** Live runs attached to one comment: the shared step feeds plus their 1s elapsed tick. */
@@ -785,17 +797,14 @@ export function CommentRail({
     return () => document.removeEventListener('pointerdown', onPointerDown);
   }, [reactionPickerFor]);
 
-  const reactionRow = (comment: CommentView, mineAlignment: boolean): React.ReactElement | null => {
+  const reactionRow = (comment: CommentView): React.ReactElement | null => {
     const active = (comment.reactions ?? []).filter((entry) => entry.count > 0);
     const pickerOpen = reactionPickerFor === comment.id;
     if (active.length === 0 && !pickerOpen) return null;
     return (
-      <div
-        className={`mt-1.5 flex w-full flex-col gap-1.5 ${mineAlignment ? 'items-end' : 'items-start'}`}
-        data-testid="comment-reactions"
-      >
+      <div className="comment-reactions" data-testid="comment-reactions">
         {active.length > 0 ? (
-          <div className={`flex flex-wrap items-center gap-1 ${mineAlignment ? 'justify-end' : 'justify-start'}`}>
+          <div className="comment-reaction-chips">
             {active.map((reaction) => (
               <button
                 key={reaction.emoji}
@@ -805,11 +814,7 @@ export function CommentRail({
                 onClick={() => void toggleReaction(comment, reaction.emoji)}
                 aria-pressed={reaction.mine}
                 aria-label={`${reaction.emoji} ${reaction.count} reaction(s)`}
-                className={`curio-chat-pill flex h-6 min-w-6 items-center justify-center gap-1 border px-1.5 font-mono text-[11px] ${
-                  reaction.mine
-                    ? 'border-[var(--color-accent)] bg-[var(--color-accent-soft)] font-medium text-[var(--color-ink)]'
-                    : 'border-[var(--color-line-strong)] bg-[var(--color-surface)] text-[var(--color-ink)]'
-                }`}
+                className={`curio-chat-pill comment-reaction${reaction.mine ? ' comment-reaction-mine' : ''}`}
                 data-testid={`reaction-${reaction.emoji}`}
                 data-touch-target
               >
@@ -886,11 +891,11 @@ export function CommentRail({
     const mentions = comment.mentions ?? [];
     if (mentions.length === 0) return null;
     return (
-      <p className="mt-1 flex flex-wrap gap-1 text-[11px] text-[var(--color-muted)]">
+      <p className="comment-mentions">
         {mentions.map((entry) => (
           <span
             key={`${entry.principal_kind}:${entry.principal}`}
-            className="border border-[var(--color-line)] bg-[var(--color-surface-weak)] px-1.5 py-0.5 font-mono"
+            className="comment-mention"
           >
             {entry.principal_kind === 'group' ? `group:${entry.principal}` : `@${entry.principal}`}
           </span>
@@ -900,6 +905,12 @@ export function CommentRail({
   };
 
   const replyingToThread = replyTo ? comments.find((comment) => comment.id === replyTo) ?? null : null;
+  // The composer names the thread root's author, so a reply deep in a thread still reads clearly.
+  const replyRoot = replyTo ? commentThreadRoot(comments, replyTo) : null;
+  const replyAuthor =
+    (replyRoot ?? replyingToThread)?.author_label ??
+    (replyRoot ?? replyingToThread)?.author_email ??
+    'this thread';
   // Advisory only: an offline `@mention`, or nothing online to answer "Send to agent".
   const agentNotice = offlineAgentNotice(body, mentionables.agents);
 
@@ -907,21 +918,14 @@ export function CommentRail({
     const mine = isOwnComment(comment);
     const author = comment.author_label ?? comment.author_email ?? 'unknown';
     const isFocusTarget = comment.id === focusCommentId;
-    const bandClass =
-      depth === 0
-        ? 'curio-chat-item px-3.5 py-2.5'
-        : depth === 1
-          ? 'curio-chat-item-nested-1 py-2.5 pl-6 pr-3.5'
-          : 'curio-chat-item-nested-2 py-2.5 pl-9 pr-3.5';
-
     return (
       <div
-        className={`${bandClass} text-sm ${
+        className={`comment-entry${depth > 0 ? ' comment-entry-reply' : ''} ${
           isFocusTarget
             ? 'outline-none ring-2 ring-inset ring-[var(--color-accent)]'
             : ''
         }`}
-        // `.curio-chat-item*` set the background outside any layer, so the highlight goes inline.
+        // Soft reply boxes are painted by CSS, so the focus highlight goes inline.
         style={isFocusTarget ? { backgroundColor: 'var(--color-accent-soft)' } : undefined}
         data-testid={depth > 0 ? 'comment-reply-bubble' : 'comment-bubble'}
         data-comment-id={comment.id}
@@ -931,31 +935,37 @@ export function CommentRail({
         // Programmatic focus target for the reveal; never an extra tab stop.
         tabIndex={isFocusTarget ? -1 : undefined}
       >
-        <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-[var(--color-muted)]">
-          <span className="font-semibold text-[var(--color-ink)]">{author}</span>
-          {comment.author_via === 'agent' ? (
-            <span
-              data-testid={comment.agent_name ? 'comment-agent-name-pill' : 'comment-agent-badge'}
-              className={`curio-chat-pill border border-[var(--color-info)] bg-[var(--color-info-soft)] px-1.5 py-0.5 font-mono text-[10px] tracking-wide text-[var(--color-info)] ${
-                comment.agent_name ? '' : 'uppercase'
-              }`}
-            >
-              {comment.agent_name ? `@${comment.agent_name}` : 'agent'}
+        <div className="person">
+          <Avatar name={author} email={comment.author_email} />
+          <div className="person-body">
+            <div className="person-line">
+              <span className="person-name">{author}</span>
+              {comment.author_via === 'agent' ? (
+                <span
+                  data-testid={comment.agent_name ? 'comment-agent-name-pill' : 'comment-agent-badge'}
+                  className={`status comment-agent-pill${comment.agent_name ? '' : ' comment-agent-generic'}`}
+                >
+                  {comment.agent_name ? `@${comment.agent_name}` : 'agent'}
+                </span>
+              ) : null}
+              {comment.author_via !== 'agent' &&
+              (comment.sent_to_agent || /(^|\s)@(agent|pi)\b/i.test(comment.body)) ? (
+                <span
+                  data-testid="comment-sent-to-agent-badge"
+                  title="Sent to connected agent"
+                  className="status comment-sent-pill"
+                >
+                  sent to agent
+                </span>
+              ) : null}
+            </div>
+            <span className="person-when">
+              <time dateTime={new Date(comment.created_at).toISOString()}>
+                {commentTimeAgo(comment.created_at)}
+              </time>
+              {' · '}v{comment.version}
             </span>
-          ) : null}
-          {comment.author_via !== 'agent' &&
-          (comment.sent_to_agent || /(^|\s)@(agent|pi)\b/i.test(comment.body)) ? (
-            <span
-              data-testid="comment-sent-to-agent-badge"
-              title="Sent to connected agent"
-              className="curio-chat-pill border border-[var(--color-warning)] bg-[var(--color-warning-soft)] px-1.5 py-0.5 font-mono text-[10px] uppercase tracking-wide text-[var(--color-warning)]"
-            >
-              sent to agent
-            </span>
-          ) : null}
-          <time dateTime={new Date(comment.created_at).toISOString()}>
-            {new Date(comment.created_at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
-          </time>
+          </div>
         </div>
 
         {editingId === comment.id ? (
@@ -964,7 +974,7 @@ export function CommentRail({
               event.preventDefault();
               void saveEdit(comment.id);
             }}
-            className="mt-1.5 space-y-1.5"
+            className="comment-edit"
           >
             <textarea
               autoFocus
@@ -982,9 +992,9 @@ export function CommentRail({
               }}
               aria-label="Edit comment"
               data-testid="edit-comment-input"
-              className="w-full border border-[var(--color-line-strong)] bg-[var(--color-surface)] px-2 py-1 text-sm text-[var(--color-ink)]"
+              className="comment-input comment-edit-input"
             />
-            <div className="flex items-center justify-end gap-1.5">
+            <div className="comment-edit-actions">
               <button
                 type="button"
                 disabled={savingEdit}
@@ -993,7 +1003,7 @@ export function CommentRail({
                   setEditingId(null);
                   setEditDraft('');
                 }}
-                className="border border-[var(--color-line)] bg-[var(--color-surface)] px-2 py-0.5 text-xs text-[var(--color-ink-soft)] hover:bg-[var(--color-surface-hover)]"
+                className="btn btn-ghost"
               >
                 Cancel
               </button>
@@ -1001,20 +1011,20 @@ export function CommentRail({
                 type="submit"
                 disabled={savingEdit || editDraft.trim().length === 0}
                 data-testid="edit-comment-save"
-                className="border border-[var(--color-ink)] bg-[var(--color-ink)] px-2 py-0.5 text-xs font-medium text-[var(--color-ink-inverted)] hover:bg-[var(--color-ink-soft)] disabled:opacity-50"
+                className="btn btn-soft"
               >
                 {savingEdit ? 'Saving…' : 'Save'}
               </button>
             </div>
           </form>
         ) : (
-          <p className="mt-1 whitespace-pre-wrap break-words text-[var(--color-ink-soft)] leading-relaxed">
+          <p className="comment-body">
             {comment.body}
           </p>
         )}
 
         {mentionChipList(comment)}
-        {reactionRow(comment, false)}
+        {reactionRow(comment)}
         {/* Retrying a failed or cancelled run needs the same permission as cancelling a live one. */}
         <AgentRunSummaries
           runs={comment.agent_runs}
@@ -1037,7 +1047,7 @@ export function CommentRail({
           );
         })()}
 
-        <div className="mt-1.5 flex items-center gap-2.5 text-xs">
+        <div className="comment-actions">
           {canReact ? (
             <button
               type="button"
@@ -1045,21 +1055,22 @@ export function CommentRail({
               title="Add reaction"
               data-testid="add-reaction-trigger"
               onClick={() => togglePickerFor(comment.id)}
-              className="grid h-5 w-5 place-items-center text-[var(--color-muted)] hover:text-[var(--color-ink)]"
+              className="btn btn-ghost comment-action"
             >
-              <SmilePlus className="h-3.5 w-3.5" aria-hidden="true" />
+              <SmilePlus aria-hidden="true" />
             </button>
           ) : null}
           {canComment ? (
             <button
               type="button"
               data-testid={`reply-to-${comment.id}`}
-              className="text-[var(--color-muted)] hover:text-[var(--color-ink)] hover:underline"
+              className="btn btn-ghost comment-action"
               onClick={() => {
                 setReplyTo(comment.id);
                 textareaRef.current?.focus();
               }}
             >
+              <Reply aria-hidden="true" />
               Reply
             </button>
           ) : null}
@@ -1067,12 +1078,13 @@ export function CommentRail({
             <button
               type="button"
               data-testid={`edit-comment-${comment.id}`}
-              className="text-[var(--color-muted)] hover:text-[var(--color-ink)] hover:underline"
+              className="btn btn-ghost comment-action"
               onClick={() => {
                 setEditingId(comment.id);
                 setEditDraft(comment.body);
               }}
             >
+              <Pencil aria-hidden="true" />
               Edit
             </button>
           ) : null}
@@ -1080,9 +1092,10 @@ export function CommentRail({
             <button
               type="button"
               data-testid={`delete-comment-${comment.id}`}
-              className="text-[var(--color-danger)] hover:underline"
+              className="btn btn-ghost comment-action comment-action-danger"
               onClick={() => setPendingDelete(comment)}
             >
+              <Trash2 aria-hidden="true" />
               Delete
             </button>
           ) : null}
@@ -1095,7 +1108,7 @@ export function CommentRail({
     const childReplies = replies(parentId);
     if (childReplies.length === 0) return null;
     return (
-      <ul data-testid="comment-replies" data-depth={depth} className="m-0 list-none p-0">
+      <ul data-testid="comment-replies" data-depth={depth} className="comment-replies">
         {childReplies.map((child) => {
           if (visited.has(child.id)) return null;
           const nextVisited = new Set(visited);
@@ -1114,59 +1127,45 @@ export function CommentRail({
   const renderThreadCard = (thread: CommentView): React.ReactElement => {
     const visited = new Set<string>([thread.id]);
     return (
-      <li key={thread.id} className="curio-chat-card text-sm">
-        <div className="curio-chat-card-header flex flex-wrap items-center justify-between gap-2 px-3 py-2 text-xs">
+      <li key={thread.id} className="curio-chat-card comment-thread">
+        <div className="comment-thread-head">
           {thread.anchor ? (
             <button
               type="button"
               onClick={() => onJump?.(thread.anchor as CommentAnchorView)}
-              className="min-w-0 flex-1 truncate text-left font-mono text-[11px] text-[var(--color-ink-soft)] underline decoration-dotted hover:text-[var(--color-ink)]"
+              className="comment-anchor"
               data-testid="comment-anchor"
             >
               ↳ {describeAnchor(thread.anchor)}
             </button>
-          ) : (
-            <span className="font-mono text-[11px] text-[var(--color-muted)]">v{thread.version}</span>
-          )}
-          {thread.resolved_at ? (
-            <span className="curio-chat-pill shrink-0 border border-[var(--color-success)] bg-[var(--color-success-soft)] px-1.5 py-0.5 font-mono text-[10px] uppercase tracking-wide text-[var(--color-success)]">
-              resolved
-            </span>
-          ) : canComment ? (
-            <button
-              type="button"
-              className="shrink-0 font-medium text-[var(--color-muted)] hover:text-[var(--color-ink)]"
-              onClick={() => void resolve(thread.id)}
-            >
-              ✓ Resolve
-            </button>
           ) : null}
-          {/* Exact handoff of this thread (fetched afresh on click); separate from "Send to agent",
-              which posts a new comment addressed to connected agents. */}
-          <ReviewItemHandoff
-            slug={slug}
-            target={{ kind: 'comment', id: thread.id }}
-            url={reviewItemPath(slug, { kind: 'comment', id: thread.id })}
-            label={`comment by ${thread.author_label ?? thread.author_email ?? 'unknown'}`}
-            className="shrink-0"
-          />
+          <div className="comment-thread-tools">
+            {thread.resolved_at ? (
+              <span className="status status-merged comment-resolved-pill">resolved</span>
+            ) : canComment ? (
+              <button
+                type="button"
+                className="btn btn-ghost comment-action"
+                onClick={() => void resolve(thread.id)}
+              >
+                <Check aria-hidden="true" />
+                Resolve
+              </button>
+            ) : null}
+            {/* Exact handoff of this thread (fetched afresh on click); separate from "Send to agent",
+                which posts a new comment addressed to connected agents. */}
+            <ReviewItemHandoff
+              slug={slug}
+              target={{ kind: 'comment', id: thread.id }}
+              url={reviewItemPath(slug, { kind: 'comment', id: thread.id })}
+              label={`comment by ${thread.author_label ?? thread.author_email ?? 'unknown'}`}
+              className="shrink-0"
+            />
+          </div>
         </div>
 
         {renderCardEntry(thread, 0)}
         {renderNestedList(thread.id, 1, visited)}
-
-        {canComment ? (
-          <button
-            type="button"
-            onClick={() => {
-              setReplyTo(thread.id);
-              textareaRef.current?.focus();
-            }}
-            className="block w-full bg-[var(--color-surface)] px-3.5 py-2 text-left text-xs text-[var(--color-muted)] hover:bg-[var(--color-surface-hover)] hover:text-[var(--color-ink)]"
-          >
-            Reply to thread…
-          </button>
-        ) : null}
       </li>
     );
   };
@@ -1175,44 +1174,41 @@ export function CommentRail({
     <section
       ref={sectionRef}
       aria-label="Comments"
-      className="border border-[var(--color-line)] bg-[var(--color-surface)]"
+      className="comment-pane"
     >
-      <div className="flex items-center gap-2 border-b border-[var(--color-line)] p-3">
-        <h2 className="font-mono text-[11px] uppercase tracking-[0.12em] text-[var(--color-muted)]">Comments</h2>
-        <label className="ml-auto flex items-center gap-1 text-xs text-[var(--color-muted)]">
+      <div className="comment-pane-head">
+        <h3 className="comment-pane-title">Discussion</h3>
+        <label className="comment-resolved-toggle">
           <input type="checkbox" checked={showResolved} onChange={(event) => setShowResolved(event.target.checked)} />
           show resolved
         </label>
       </div>
 
-      <ul className="max-h-[28rem] space-y-3 overflow-auto p-3">
+      <ul className="comment-thread-list">
         {threads
           .filter((thread) => showResolved || thread.resolved_at === null)
           .map((thread) => renderThreadCard(thread))}
-        {threads.length === 0 ? <li className="p-2 text-sm text-[var(--color-muted)]">No comments yet.</li> : null}
+        {threads.length === 0 ? <li className="comment-empty">No comments yet.</li> : null}
       </ul>
 
       {canComment ? (
         <form
-          className="border-t border-[var(--color-line)] p-3"
+          className="commentBox"
           onSubmit={(event) => {
             event.preventDefault();
             void submit(replyTo);
           }}
         >
           {replyingToThread ? (
-            <p className="mb-1.5 flex items-center justify-between border border-[var(--color-line)] bg-[var(--color-surface-weak)] px-2 py-1 text-xs text-[var(--color-muted)]">
+            <p className="comment-reply-banner">
               <span className="truncate">
-                Replying to <strong className="text-[var(--color-ink)]">{replyingToThread.author_label ?? replyingToThread.author_email ?? 'thread'}</strong>
+                Replying to <strong>{replyingToThread.author_label ?? replyingToThread.author_email ?? 'thread'}</strong>
               </span>
-              <button type="button" onClick={() => setReplyTo(null)} className="ml-2 underline">
-                Cancel
-              </button>
             </p>
           ) : null}
           {replyTo === null && getAnchor ? (
-            <div className="mb-1 flex flex-wrap items-center gap-2 text-xs text-[var(--color-muted)]">
-              <label className="flex items-center gap-1">
+            <div className="comment-anchor-row">
+              <label className="comment-anchor-toggle">
                 <input
                   type="checkbox"
                   checked={anchorSelection}
@@ -1221,12 +1217,12 @@ export function CommentRail({
                 Anchor to my current selection
               </label>
               {composerAnchor ? (
-                <span className="border border-[var(--color-line)] bg-[var(--color-surface-weak)] px-2 py-0.5 font-mono text-[var(--color-ink-soft)]" data-testid="composer-anchor">
+                <span className="comment-anchor-chip" data-testid="composer-anchor">
                   ↳ {describeAnchor(composerAnchor)}
                   <button
                     type="button"
                     onClick={() => setComposerAnchor(null)}
-                    className="ml-1 underline"
+                    className="comment-anchor-clear"
                     aria-label="Clear anchor"
                   >
                     ×
@@ -1266,9 +1262,9 @@ export function CommentRail({
                 setBody(event.target.value);
                 syncMention(event.target.value, event.target.selectionStart ?? event.target.value.length);
               }}
-              rows={3}
-              className="w-full border border-[var(--color-line-strong)] bg-[var(--color-surface)] px-2 py-1.5 text-sm text-[var(--color-ink)]"
-              placeholder="Leave a comment for the team or the next agent… Type @ to mention someone."
+              rows={2}
+              className="comment-input"
+              placeholder={replyTo ? `Reply to ${replyAuthor}…` : 'Add a comment…'}
               aria-autocomplete="list"
               aria-expanded={mention !== null && candidates.length > 0}
             />
@@ -1312,34 +1308,39 @@ export function CommentRail({
           </div>
           {agentNotice ? (
             <p
-              className="mt-1.5 border border-[var(--color-line)] bg-[var(--color-surface-weak)] px-2 py-1 text-xs text-[var(--color-muted)]"
+              className="comment-agent-notice"
               data-testid="offline-agent-notice"
             >
               {agentNotice}
             </p>
           ) : null}
-          <div className="mt-2 flex items-center gap-2">
-            <button type="submit" disabled={busy} className="border border-[var(--color-ink)] bg-[var(--color-ink)] px-3 py-1.5 text-sm font-medium text-[var(--color-ink-inverted)] hover:bg-[var(--color-ink-soft)] disabled:opacity-60">
+          <div className="commentBox-actions">
+            <button
+              type="submit"
+              disabled={busy || body.trim().length === 0}
+              className="btn btn-soft"
+            >
+              <Send aria-hidden="true" />
               {busy ? 'Posting…' : 'Post comment'}
             </button>
             <button
               type="button"
               disabled={busy}
               onClick={() => void submit(replyTo, true)}
-              className="border border-[var(--color-line)] px-3 py-1.5 text-sm text-[var(--color-ink)] hover:bg-[var(--color-surface-hover)] disabled:opacity-60"
+              className="btn btn-ghost"
               data-testid="send-to-agent"
             >
               Send to agent
             </button>
             {replyTo ? (
-              <button type="button" onClick={() => setReplyTo(null)} className="text-xs text-[var(--color-muted)] underline">
+              <button type="button" onClick={() => setReplyTo(null)} className="btn btn-ghost">
                 Cancel reply
               </button>
             ) : null}
           </div>
         </form>
       ) : (
-        <p className="border-t border-[var(--color-line)] p-3 text-xs text-[var(--color-muted)]">
+        <p className="comment-disabled">
           Comments are disabled here. Contributors and above can comment on private artifacts.
         </p>
       )}
@@ -1349,7 +1350,7 @@ export function CommentRail({
         <p
           role="alert"
           data-testid="comment-rail-error"
-          className={`text-xs text-[var(--color-danger)] ${canComment ? 'px-3 pb-3' : 'border-t border-[var(--color-line)] p-3'}`}
+          className={`comment-error ${canComment ? '' : 'comment-error-standalone'}`}
         >
           {error}
         </p>

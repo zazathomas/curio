@@ -8,6 +8,7 @@ import {
   AgentStepFeed,
   CANCEL_RUN_EMOJI,
   canCancelRun,
+  commentTimeAgo,
   elapsedLabel,
   formatRunDuration,
   formatRunTokens,
@@ -205,6 +206,75 @@ describe('run labels (pure helpers)', () => {
     // Without input tokens the share has no denominator.
     expect(formatRunTokens({ input_tokens: 0, cache_read_tokens: 500 })).toBe('0 tok');
     expect(formatRunTokens({ output_tokens: 500, cache_read_tokens: 500 })).toBe('500 tok');
+  });
+});
+
+describe('discussion pane', () => {
+  it('titles the pane Discussion while keeping the Comments region and its toggle', () => {
+    expect(rail).toMatch(/aria-label="Comments"/);
+    expect(rail).toContain('<h3 className="comment-pane-title">Discussion</h3>');
+    expect(rail).toContain('checked={showResolved}');
+    expect(rail).toContain('show resolved');
+  });
+
+  it('renders each comment as an avatar row with relative time and version, not a bordered chat card', () => {
+    expect(rail).toContain("import { Avatar } from './ui/Avatar';");
+    expect(rail).toMatch(/<Avatar name=\{author\} email=\{comment\.author_email\} \/>/);
+    expect(rail).toMatch(/<span className="person-when">[\s\S]{0,220}v\{comment\.version\}/);
+    expect(rail).toContain('{commentTimeAgo(comment.created_at)}');
+    const css = read('src/components/comments.css');
+    expect(css).toMatch(/\.person\s*\{[^}]*display:\s*flex;[^}]*gap:\s*9px;[^}]*font-size:\s*13px/);
+    expect(css).toMatch(/\.comment-body\s*\{[^}]*font-size:\s*14px;[^}]*line-height:\s*1\.6;[^}]*overflow-wrap:\s*anywhere/);
+    expect(css).toMatch(/\.comment-thread-list\s*\{[^}]*display:\s*grid;[^}]*gap:\s*14px/);
+    // No banded nesting or heavy chat-card chrome survives.
+    expect(rail).not.toContain('curio-chat-item');
+  });
+
+  it('keeps the relative time compact and stable', () => {
+    expect(commentTimeAgo(0, 0)).toBe('just now');
+    expect(commentTimeAgo(0, 59_000)).toBe('just now');
+    expect(commentTimeAgo(0, 60_000)).toBe('1m ago');
+    expect(commentTimeAgo(0, 59 * 60_000)).toBe('59m ago');
+    expect(commentTimeAgo(0, 60 * 60_000)).toBe('1h ago');
+    expect(commentTimeAgo(0, 24 * 60 * 60_000)).toBe('1d ago');
+    // A future timestamp never reads as a negative age.
+    expect(commentTimeAgo(10_000, 0)).toBe('just now');
+  });
+
+  it('paints replies in soft boxes with a subtly indented nested list', () => {
+    expect(rail).toContain("depth > 0 ? ' comment-entry-reply' : ''");
+    expect(rail).toContain('className="comment-replies"');
+    const css = read('src/components/comments.css');
+    expect(css).toMatch(
+      /\.comment-entry-reply\s*\{[^}]*padding:\s*12px;[^}]*border-radius:\s*4px;[^}]*background:\s*var\(--color-surface-weak\)/,
+    );
+    expect(css).toMatch(/\.comment-entry-reply \.comment-body\s*\{[^}]*margin-top:\s*8px/);
+    expect(css).toMatch(/\.comment-replies\[data-depth\]:not\(\[data-depth='1'\]\)\s*\{[^}]*margin-left:\s*12px/);
+  });
+
+  it('reveals compact ghost actions on hover/focus and keeps them visible on coarse pointers', () => {
+    const css = read('src/components/comments.css');
+    expect(css).toMatch(/\.comment-actions,\s*\.comment-thread-head \.comment-action\s*\{\s*opacity:\s*0/);
+    expect(css).toMatch(/\.comment-entry:hover > \.comment-actions,[\s\S]{0,200}opacity:\s*1/);
+    expect(css).toMatch(/@media \(pointer: coarse\)\s*\{[\s\S]{0,200}opacity:\s*1/);
+    expect(rail).toContain('data-testid={`reply-to-${comment.id}`}');
+    expect(rail).toContain('data-testid={`edit-comment-${comment.id}`}');
+    expect(rail).toContain('data-testid={`delete-comment-${comment.id}`}');
+  });
+
+  it('disables Post comment while blank or busy and keeps the older posting controls', () => {
+    expect(rail).toMatch(/<button\s+type="submit"\s+disabled=\{busy \|\| body\.trim\(\)\.length === 0\}\s+className="btn btn-soft"/);
+    expect(rail).toContain('<Send aria-hidden="true" />');
+    expect(rail).toContain('data-testid="send-to-agent"');
+    expect(rail).toContain('onClick={() => void submit(replyTo, true)}');
+    expect(rail).toMatch(/placeholder=\{replyTo \? `Reply to \$\{replyAuthor\}…` : 'Add a comment…'\}/);
+    expect(rail).toMatch(/<textarea\s+id="comment-body"[\s\S]{0,2000}rows=\{2\}[\s\S]{0,200}className="comment-input"/);
+    const css = read('src/components/comments.css');
+    expect(css).toMatch(
+      /\.comment-input\s*\{[^}]*padding:\s*12px;[^}]*border:\s*1px solid var\(--color-line\);[^}]*background:\s*var\(--color-canvas\)/,
+    );
+    expect(css).toMatch(/\.comment-input\s*\{[^}]*resize:\s*vertical/);
+    expect(css).toMatch(/@media \(max-width: 720px\)[\s\S]{0,160}font-size:\s*16px/);
   });
 });
 
@@ -470,7 +540,7 @@ describe('cancel run authorization', () => {
 
   it('surfaces reaction and cancel failures to viewers who cannot comment, and clears them on success', () => {
     // The rail's error used to live inside the composer, which is hidden for non-commenters.
-    const formStart = rail.indexOf('<form\n          className="border-t border-[var(--color-line)] p-3"');
+    const formStart = rail.indexOf('<form\n          className="commentBox"');
     const formEnd = rail.indexOf('</form>', formStart);
     expect(formStart).toBeGreaterThan(-1);
     expect(rail.slice(formStart, formEnd)).not.toContain('comment-rail-error');
