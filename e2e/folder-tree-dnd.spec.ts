@@ -65,9 +65,9 @@ test.describe('Vertical directory folder tree & drag-and-drop', () => {
     await expect(page.getByTestId(`artifact-card-${rfc.slug}`)).toBeVisible();
     await expect(page.getByTestId(`artifact-card-${spec.slug}`)).toHaveCount(0);
 
-    // 4. Switch to Table view, drag UI Spec row into Design, then unfile back to root.
+    // 4. Switch to List view, drag UI Spec row into Design, then unfile back to root.
     await page.getByTestId('folder-root-drop').getByRole('button', { name: 'All my artifacts', exact: true }).click();
-    await page.getByRole('button', { name: /Table view/ }).click();
+    await page.getByRole('button', { name: 'List view' }).click();
     const specRow = page.getByTestId(`artifact-row-${spec.slug}`);
     await expect(specRow).toBeVisible();
     await specRow.dragTo(designNode);

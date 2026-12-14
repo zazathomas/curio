@@ -1,12 +1,15 @@
 import { createContext, Fragment, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { Link, useLocation } from 'react-router-dom';
 import * as Dialog from '@radix-ui/react-dialog';
+import * as DropdownMenu from '@radix-ui/react-dropdown-menu';
 import {
+  Check,
+  ChevronRight,
   Command,
   Contrast,
   HelpCircle,
-  Home,
   Inbox,
+  Layers,
   LayoutGrid,
   LogOut,
   Menu,
@@ -16,12 +19,15 @@ import {
   PanelLeftOpen,
   Settings,
   ShieldCheck,
+  Star,
   Sun,
+  Users,
   type LucideIcon,
 } from 'lucide-react';
 import { api } from '../lib/api';
 import { TOUCH_QUERY, useTouchViewport } from '../lib/touch';
-import { cycleTheme, THEME_LABELS, useTheme } from '../lib/theme';
+import { THEME_CYCLE, THEME_LABELS, useTheme, type ResolvedTheme, type ThemePreference } from '../lib/theme';
+import { Avatar } from './ui';
 import { useAnnounce } from './LiveAnnouncer';
 
 export interface Branding {
@@ -112,8 +118,11 @@ export function useNavRailExtras(): NavRailExtrasAPI {
   return useContext(NavRailExtrasContext);
 }
 
-/** Tailwind's `lg` breakpoint (used to decide inline rail vs. drawer). */
-export const LG_QUERY = '(min-width: 1024px)';
+/**
+ * Breakpoint for the Refined rail (the design's `LG`, 900px): above it the fixed rail
+ * carries navigation, below it the compact header's hamburger opens the drawer.
+ */
+export const LG_QUERY = '(min-width: 900px)';
 
 /** Reactive media query hook (UI-UX U2/U5: responsive layout decisions in React). */
 export function useMediaQuery(query: string): boolean {
@@ -137,16 +146,21 @@ interface NavItem {
   label: string;
 }
 
-/** Icon + group for each primary destination (a stable model independent of roles). */
+/** Icon per destination (a stable model independent of roles). */
 const NAV_ICON: Record<string, LucideIcon> = {
   '/': LayoutGrid,
+  '/?starred=1': Star,
+  '/?scope=shared': Users,
   '/inbox': Inbox,
   '/settings': Settings,
   '/admin': ShieldCheck,
 };
 
+/** Compact-drawer group headings; the desktop rail uses the Refined sections instead. */
 const NAV_GROUP: Record<string, string> = {
   '/': 'Library',
+  '/?starred=1': 'Library',
+  '/?scope=shared': 'Library',
   '/inbox': 'Review',
   '/settings': 'Workspace',
   '/admin': 'Workspace',
@@ -156,21 +170,42 @@ function navGroupFor(to: string): string {
   return NAV_GROUP[to] ?? 'Workspace';
 }
 
-function useNavItems(isOperator: boolean): NavItem[] {
+/**
+ * The Refined workspace filters: every library scope plus the single review queue
+ * (`/inbox`, which owns the live pending-confirmation count).
+ */
+function useNavItems(): NavItem[] {
   return useMemo(
     () => [
-      { to: '/', label: 'Gallery' },
-      { to: '/inbox', label: 'Inbox' },
-      { to: '/settings', label: 'Settings' },
-      ...(isOperator ? [{ to: '/admin', label: 'Operator' }] : []),
+      { to: '/', label: 'All artifacts' },
+      { to: '/?starred=1', label: 'Starred' },
+      { to: '/?scope=shared', label: 'Shared' },
+      { to: '/inbox', label: 'In review' },
     ],
-    [isOperator],
+    [],
   );
 }
 
-function isNavActive(pathname: string, to: string): boolean {
-  if (to === '/') return pathname === '/';
-  return pathname === to || pathname.startsWith(`${to}/`);
+/** Scope params that define which workspace filter is current. */
+const NAV_SCOPE_PARAMS = ['scope', 'starred'] as const;
+
+/**
+ * Active state from the route *and* its query: `/` (All artifacts) must not light up
+ * while a starred/shared scope is selected. `folder` is read too, but a folder lives
+ * under All artifacts, so selecting one keeps that filter current.
+ */
+export function isNavActive(pathname: string, to: string, search: string): boolean {
+  const [targetPath = '/', targetSearch = ''] = to.split('?');
+  if (targetPath !== '/') {
+    return pathname === targetPath || pathname.startsWith(`${targetPath}/`);
+  }
+  if (pathname !== '/') return false;
+  const current = new URLSearchParams(search);
+  const wanted = new URLSearchParams(targetSearch);
+  for (const key of NAV_SCOPE_PARAMS) {
+    if ((current.get(key) ?? null) !== (wanted.get(key) ?? null)) return false;
+  }
+  return true;
 }
 
 /* ------------------------------------------------------------------ */
@@ -215,14 +250,29 @@ const BANNER_TONE_CLASS: Record<Branding['banner_tone'], string> = {
   warning: 'bg-[var(--color-warning-soft)] text-[var(--color-warning)]',
 };
 
+/** The Refined workspace rail's width/section geometry, shared by the rail markup. */
+const RAIL_CLASS = [
+  'group sticky top-0 hidden h-dvh max-h-dvh w-[195px] shrink-0 flex-col self-start overflow-y-auto',
+  'border-r border-[var(--color-line)] px-4 pb-[18px] pt-[26px] transition-[width] duration-150',
+  'max-[1130px]:w-[176px] max-[1130px]:px-[11px] max-[1130px]:pt-5',
+  'data-collapsed:px-2 data-collapsed:w-[66px] data-collapsed:max-[1130px]:w-[66px]',
+  'min-[900px]:flex curio-scrollbar motion-reduce:transition-none',
+].join(' ');
+
 /**
- * OpenCode-style shell (WEB-8 + UI-UX U2 + OPENCODE-DESIGN-PLAN.md §1.4):
- * minimal 1px-hairline top bar with a geometric brand mark, a quiet numbered
- * primary nav docked as a sticky left rail on desktop, an accessible Radix hamburger
- * drawer below `lg`,
- * skip link, ARIA landmarks, F6 / Shift+F6 region cycling across
- * header → main → side rail, `aria-current="page"` nav, and the live
- * pending-confirmation count on the Inbox link, the single review queue.
+ * Refined app shell (WEB-8 + UI-UX U2 + OPENCODE-DESIGN-PLAN.md §1.4):
+ *
+ * - Desktop (≥900px): a fixed, full-height 195px navigation rail — wordmark, collapse
+ *   toggle, WORKSPACE filters, the library's FOLDERS slot and a user-block menu. Desktop
+ *   library routes have no global top header at all.
+ * - Below 900px: a compact header (wordmark + hamburger) opening the same navigation rail
+ *   content in a Radix drawer; the side rail becomes a right slide-over drawer too.
+ * - The artifact workspace keeps a neutral full-width top-bar slot for the viewer's own
+ *   toolbar and renders its comment rail as the context-pane card.
+ *
+ * Accessibility is unchanged: skip link, ARIA landmarks, F6 / Shift+F6 region cycling
+ * across header → rail → main → side rail, `aria-current="page"` nav, and the live
+ * pending-confirmation count on In review.
  */
 export function Layout({
   me,
@@ -239,6 +289,7 @@ export function Layout({
   const mainRef = useRef<HTMLElement | null>(null);
   const headerRef = useRef<HTMLElement | null>(null);
   const railRef = useRef<HTMLElement | null>(null);
+  const navRailRef = useRef<HTMLElement | null>(null);
   const [focusedRegion, setFocusedRegion] = useState<string | null>(null);
   const location = useLocation();
   const announce = useAnnounce();
@@ -320,9 +371,10 @@ export function Layout({
     setNavOpen(false);
   }, [location.pathname]);
 
-  /* Live pending-confirmation count (UI-UX U2), rendered on the Inbox link: the single queue,
-     since the standalone Confirmations list was retired. It counts live HL-2 requests only (never
-     mentions or proposals) and refreshes on route change, window focus, and a 30s poll. */
+  /* Live pending-confirmation count (UI-UX U2), rendered on the In review link: the single
+     queue, since the standalone Confirmations list was retired. It counts live HL-2 requests
+     only (never mentions or proposals) and refreshes on route change, window focus, and a
+     30s poll. */
   const [pendingCount, setPendingCount] = useState(0);
   const prevPendingCountRef = useRef(0);
   const refreshConfirmations = useCallback(async () => {
@@ -355,19 +407,21 @@ export function Layout({
     };
   }, [refreshConfirmations]);
 
-  /* F6 / Shift+F6 region cycling across header → main → side rail. */
+  /* F6 / Shift+F6 region cycling. Hidden regions (the desktop header on library routes,
+     the mobile rail) are skipped, so desktop cycles rail → main → side rail and small
+     screens cycle header → main → side rail. */
   const regions = useCallback(() => {
-    return [headerRef.current, mainRef.current, railRef.current].filter(
-      (element): element is HTMLElement => element !== null,
+    return [headerRef.current, navRailRef.current, mainRef.current, railRef.current].filter(
+      (element): element is HTMLElement => element !== null && element.getClientRects().length > 0,
     );
   }, []);
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent): void => {
       if (event.key !== 'F6') return;
-      event.preventDefault();
       const list = regions();
       if (list.length === 0) return;
+      event.preventDefault();
       const active = document.activeElement;
       const currentIndex = list.findIndex((element) => element === active || element.contains(active));
       const delta = event.shiftKey ? -1 : 1;
@@ -385,10 +439,10 @@ export function Layout({
     setFocusedRegion(null);
   }, [location.pathname]);
 
-  const navItems = useNavItems(Boolean(me?.is_operator));
+  const navItems = useNavItems();
   const [navCollapsed, toggleNavCollapsed] = useNavCollapsed();
-  /* Primary nav is a signed-in surface (WEB-8): anonymous visitors only get the
-     brand mark and the Sign in action, never the nav rail or the hamburger. */
+  /* Primary nav is a signed-in surface (WEB-8): anonymous visitors only get the brand
+     mark and the Sign in action, never the nav rail or the hamburger. */
   const showPrimaryNav = me !== null;
   const brandName = branding?.name?.trim() || 'Curio';
   const bannerText = branding?.banner_text?.trim() ?? '';
@@ -414,6 +468,9 @@ export function Layout({
           </div>
         ) : null}
 
+        {/* The artifact viewer portals its own toolbar into this neutral full-width slot
+            (no padding, no background), so the workspace chrome styles itself. Every other
+            route gets the compact header only below 900px. */}
         <header
           data-app-header
           data-artifact-full-header={isArtifactFullView ? 'true' : undefined}
@@ -421,103 +478,55 @@ export function Layout({
           data-region-focused={focusedRegion === 'header'}
           ref={headerRef}
           tabIndex={-1}
-          className="sticky top-0 z-20 border-b border-[var(--color-line)] bg-[var(--color-surface)]"
+          className={
+            isArtifactFullView
+              ? 'sticky top-0 z-20 w-full'
+              : `sticky top-0 z-20 border-b border-[var(--color-line)] bg-[var(--color-surface)]${showPrimaryNav ? ' max-[899px]:block min-[900px]:hidden' : ''}`
+          }
         >
           {isArtifactFullView ? (
-            <div
-              ref={setArtifactHeaderTarget}
-              className="safe-x flex min-h-12 w-full items-center gap-2 px-3"
-              data-testid="artifact-top-bar"
-            >
-              {/* Fallback shown only while ArtifactPage is loading its data */}
-              <Link
-                to="/"
-                aria-label="Back to gallery"
-                className="hidden h-8 w-8 shrink-0 place-items-center border border-[var(--color-line)] text-[var(--color-ink-soft)] hover:bg-[var(--color-surface-hover)] hover:text-[var(--color-ink)] only:grid"
-              >
-                <Home className="h-4 w-4" aria-hidden="true" />
-              </Link>
-            </div>
+            <div ref={setArtifactHeaderTarget} data-testid="artifact-top-bar" className="w-full" />
           ) : (
-          <div className="safe-x mx-auto flex h-14 w-full max-w-[110rem] items-center gap-3 px-4 lg:h-16">
-            {showPrimaryNav ? (
-              <button
-                type="button"
-                className="grid min-h-[44px] min-w-[44px] place-items-center border border-[var(--color-line)] text-[var(--color-ink)] hover:bg-[var(--color-surface-hover)] lg:hidden"
-                aria-label="Open navigation menu"
-                aria-expanded={navOpen}
-                onClick={() => setNavOpen(true)}
-              >
-                <Menu className="h-4 w-4" aria-hidden="true" />
-              </button>
-            ) : null}
-            <BrandMark name={brandName} logoUrl={branding?.logo_url} />
-            <div className="ml-auto flex items-center gap-2 text-sm">
-              {headerActions}
-              {/* Header utilities (UI-UX U2): palette, theme, shortcuts. */}
-              <button
-                type="button"
-                className="hidden min-h-[44px] items-center gap-1.5 border border-[var(--color-line)] px-2.5 font-mono text-xs text-[var(--color-muted)] hover:bg-[var(--color-surface-hover)] sm:inline-flex"
-                aria-label="Open command palette (Ctrl+K)"
-                onClick={() => window.dispatchEvent(new CustomEvent('curio:open-palette'))}
-              >
-                <Command className="h-3.5 w-3.5" aria-hidden="true" />K
-              </button>
-              <ThemeCycleButton />
-              <button
-                type="button"
-                className="hidden min-h-[44px] min-w-[44px] place-items-center border border-[var(--color-line)] font-mono text-xs text-[var(--color-muted)] hover:bg-[var(--color-surface-hover)] sm:grid"
-                aria-label="Keyboard shortcuts (press question mark)"
-                onClick={() => window.dispatchEvent(new CustomEvent('curio:open-shortcuts'))}
-              >
-                <HelpCircle className="h-4 w-4" aria-hidden="true" />
-              </button>
-              {me ? (
-                <>
-                  {authSource === 'plugin' ? (
-                    <span
-                      className="hidden border border-[var(--color-success)] bg-[var(--color-success-soft)] px-1.5 py-0.5 font-mono text-xs uppercase tracking-wide text-[var(--color-success)] sm:inline"
-                      data-testid="identity-provider-badge"
-                    >
-                      gateway identity
-                    </span>
-                  ) : null}
-                  <span className="hidden max-w-48 truncate text-[var(--color-muted)] lg:inline" title={me.email}>
-                    {me.email}
-                  </span>
-                  {onSignOut ? (
-                    <button
-                      type="button"
-                      className="inline-flex min-h-[44px] items-center gap-1.5 border border-[var(--color-line)] px-3 py-1.5 text-[var(--color-ink)] hover:bg-[var(--color-surface-hover)]"
-                      onClick={onSignOut}
-                    >
-                      <LogOut className="h-3.5 w-3.5" aria-hidden="true" />
-                      Sign out
-                    </button>
-                  ) : null}
-                </>
-              ) : (
-                <Link
-                  className="inline-flex min-h-[44px] items-center border border-[var(--color-ink)] bg-[var(--color-ink)] px-3 py-1.5 font-medium text-[var(--color-ink-inverted)] hover:bg-[var(--color-ink-soft)]"
-                  to="/auth/signin"
-                >
-                  Sign in
-                </Link>
-              )}
+            <div className="safe-x flex h-14 w-full items-center gap-3 px-4">
+              <BrandMark name={brandName} logoUrl={branding?.logo_url} />
+              <div className="ml-auto flex items-center gap-2 text-sm">
+                {headerActions}
+                {showPrimaryNav ? (
+                  <button
+                    type="button"
+                    className="grid h-11 w-11 place-items-center rounded-[var(--radius-control)] text-[var(--color-ink)] hover:bg-[var(--color-surface-hover)]"
+                    aria-label="Open navigation menu"
+                    aria-expanded={navOpen}
+                    onClick={() => setNavOpen(true)}
+                  >
+                    <Menu className="h-5 w-5" aria-hidden="true" />
+                  </button>
+                ) : (
+                  <Link
+                    className="inline-flex min-h-[44px] items-center rounded-[var(--radius-control)] border border-[var(--color-primary)] bg-[var(--color-primary)] px-3 py-1.5 font-medium text-[var(--color-on-primary)] hover:bg-[var(--color-primary-strong)]"
+                    to="/auth/signin"
+                  >
+                    Sign in
+                  </Link>
+                )}
+              </div>
             </div>
-          </div>
           )}
         </header>
 
-        {/* Mobile navigation drawer (UI-UX U2, < lg): same numbered monospace links. */}
+        {/* Mobile navigation drawer (UI-UX U2, < 900px): the same rail content. */}
         {showPrimaryNav ? (
           <MobileNavDrawer
             open={navOpen}
             onOpenChange={setNavOpen}
             pathname={location.pathname}
+            search={location.search}
             navItems={navItems}
             pendingCount={pendingCount}
             me={me}
+            brandName={brandName}
+            logoUrl={branding?.logo_url}
+            authSource={authSource}
             onSignOut={onSignOut}
           />
         ) : null}
@@ -527,36 +536,38 @@ export function Layout({
           data-artifact-full-content={isArtifactFullView ? 'true' : undefined}
           className={
             isArtifactFullView
-              ? 'flex w-full flex-1 items-stretch gap-0 p-0'
-              : 'mx-auto flex w-full max-w-[110rem] flex-1 items-start gap-8 px-4 py-6'
+              ? 'flex w-full flex-1 items-stretch gap-0 pr-0 min-[900px]:gap-[26px] min-[900px]:pr-[26px]'
+              : 'flex w-full flex-1 items-start gap-[26px]'
           }
         >
-          {/* Primary navigation as a sticky left rail (desktop lg+): the first item in the content
-              row, so it sits to the left of <main> and stays in view while the page scrolls. The
-              collapse toggle is the rail's first child, above the links, so the rail owns its own
-              control and `aria-controls` always names a list on the page. Collapsed, the rail is a
-              narrow strip of index markers. Hidden on full-mode artifact views and for anonymous
-              visitors (who only get the header's Sign in). */}
+          {/* Refined navigation rail (desktop ≥900px): wordmark + collapse toggle, the four
+              WORKSPACE filters, the library's FOLDERS slot, and the user menu. Hidden on
+              full-mode artifact views and for anonymous visitors. */}
           {!isArtifactFullView && showPrimaryNav ? (
           <nav
             aria-label="Primary"
             data-app-nav
             data-testid="primary-nav-rail"
+            data-region="rail"
             data-collapsed={navCollapsed ? 'true' : undefined}
-            className="group sticky top-24 hidden max-h-[calc(100dvh-7rem)] w-[195px] shrink-0 self-start overflow-y-auto transition-[width] duration-150 lg:block data-collapsed:w-[66px] curio-scrollbar motion-reduce:transition-none"
+            ref={navRailRef}
+            tabIndex={-1}
+            // The collapsed strip is a fixed 66px at every width, independent of the
+            // responsive expanded width; inline style keeps the media rule from winning.
+            style={navCollapsed ? { width: '66px' } : undefined}
+            className={RAIL_CLASS}
           >
-            {/* Right-aligned while the rail is wide; `group-data-collapsed:` reads the nav's own
-                `data-collapsed` attribute to recentre it in the narrow strip. */}
-            <div className="mb-2 flex justify-end group-data-collapsed:justify-center">
+            <div className="mb-[18px] flex items-center justify-between gap-2 group-data-collapsed:justify-center">
+              <BrandMark name={brandName} logoUrl={branding?.logo_url} />
               <button
                 type="button"
                 data-testid="nav-collapse-toggle"
-                className="grid min-h-[36px] min-w-[36px] place-items-center border border-transparent text-[var(--color-muted)] hover:bg-[var(--color-surface-hover)] hover:text-[var(--color-ink)] focus-visible:border-[var(--color-line)]"
                 aria-expanded={!navCollapsed}
                 aria-controls="primary-nav-list"
                 aria-label={navCollapsed ? 'Expand navigation' : 'Collapse navigation'}
                 title={navCollapsed ? 'Expand navigation' : 'Collapse navigation'}
                 onClick={toggleNavCollapsed}
+                className="grid h-9 w-9 shrink-0 place-items-center rounded-[var(--radius-control)] text-[var(--color-muted)] hover:bg-[var(--color-surface-hover)] hover:text-[var(--color-ink)]"
               >
                 {navCollapsed ? (
                   <PanelLeftOpen className="h-4 w-4" aria-hidden="true" />
@@ -565,73 +576,43 @@ export function Layout({
                 )}
               </button>
             </div>
+
+            <p className="eyebrow mx-[9px] mb-[10px] mt-8 group-data-collapsed:hidden">Workspace</p>
             <ul id="primary-nav-list" className="flex flex-col gap-0.5">
-              {navItems.map((item, index) => {
-                const group = navGroupFor(item.to);
-                const previousGroup = index === 0 ? null : navGroupFor(navItems[index - 1]!.to);
-                return (
-                  <Fragment key={item.to}>
-                    {group !== previousGroup ? (
-                      <li className="group-data-collapsed:hidden">
-                        <p className="px-2 pb-1 pt-3 font-mono text-[10px] uppercase tracking-[0.14em] text-[var(--color-faint)] first:pt-0">
-                          {group}
-                        </p>
-                      </li>
-                    ) : null}
-                    <li>
-                      <IndexNavLink
-                        to={item.to}
-                        label={item.label}
-                        index={index + 1}
-                        active={isNavActive(location.pathname, item.to)}
-                        pendingCount={item.to === '/inbox' ? pendingCount : 0}
-                        collapsed={navCollapsed}
-                        showTestId
-                      />
-                    </li>
-                  </Fragment>
-                );
-              })}
+              {navItems.map((item, index) => (
+                <li key={item.to}>
+                  <IndexNavLink
+                    to={item.to}
+                    label={item.label}
+                    index={index + 1}
+                    active={isNavActive(location.pathname, item.to, location.search)}
+                    pendingCount={item.to === '/inbox' ? pendingCount : 0}
+                    collapsed={navCollapsed}
+                    showTestId
+                  />
+                </li>
+              ))}
             </ul>
 
-            {/* Page-specific navigation (the library's folders) shares this rail. The slot stays
-                mounted while collapsed so portaled content, focus and drag state survive. */}
+            <p className="eyebrow mx-[9px] mb-[10px] mt-8 group-data-collapsed:hidden">Folders</p>
+            {/* The rail eyebrow replaces FolderTree's own heading. The slot stays mounted
+                while collapsed so portaled content, focus and drag state survive. */}
             <div
               ref={setNavRailExtrasTarget}
               data-testid="nav-rail-extras"
-              className="mt-3 min-h-0 border-t border-[var(--color-line)] pt-3 group-data-collapsed:hidden"
+              className="min-h-0 group-data-collapsed:hidden"
             />
 
-            {me ? (
-              <div
-                data-testid="nav-account"
-                className="mt-3 flex items-center gap-2 border-t border-[var(--color-line)] pt-3 group-data-collapsed:justify-center"
-              >
-                <span
-                  aria-hidden="true"
-                  className="grid h-7 w-7 shrink-0 place-items-center rounded-[var(--radius-control)] bg-[var(--color-surface)] font-mono text-[11px] uppercase text-[var(--color-ink)]"
-                >
-                  {(me.email.trim()[0] ?? '?').toUpperCase()}
-                </span>
-                <div className="min-w-0 flex-1 group-data-collapsed:hidden">
-                  <p className="truncate text-xs text-[var(--color-ink)]" title={me.email}>
-                    {me.email}
-                  </p>
-                  <p className="font-mono text-[10px] uppercase tracking-[0.12em] text-[var(--color-faint)]">
-                    {me.is_operator ? 'Operator' : 'Member'}
-                  </p>
-                </div>
-                {onSignOut ? (
-                  <button
-                    type="button"
-                    aria-label="Sign out"
-                    className="grid h-7 w-7 shrink-0 place-items-center text-[var(--color-muted)] hover:bg-[var(--color-surface-hover)] hover:text-[var(--color-ink)] group-data-collapsed:hidden"
-                    onClick={onSignOut}
-                  >
-                    <LogOut className="h-3.5 w-3.5" aria-hidden="true" />
-                  </button>
-                ) : null}
-              </div>
+            {/* The rail's account menu is desktop-only: below 900px the drawer renders the
+                same block, so only one `nav-account` trigger is ever in the document. */}
+            {me && isLg ? (
+              <AccountMenu
+                email={me.email}
+                isOperator={me.is_operator}
+                authSource={authSource}
+                onSignOut={onSignOut}
+                className="mt-auto px-1 pb-1 pt-5"
+              />
             ) : null}
           </nav>
           ) : null}
@@ -642,23 +623,27 @@ export function Layout({
             data-region="main"
             data-region-focused={focusedRegion === 'main'}
             tabIndex={-1}
-            className="min-w-0 flex-1"
+            className={`min-w-0 flex-1 ${
+              isArtifactFullView
+                ? ''
+                : 'px-[clamp(22px,2.7vw,44px)] py-[clamp(22px,2.7vw,44px)] max-[1130px]:p-[23px] max-[720px]:px-4 max-[720px]:py-5'
+            }`}
           >
             {children}
           </main>
+
+          {/* Comment rail as the Refined context-pane card: paper surface, hairline frame,
+              4px corners, 18px padding, 26px clear of the canvas (the row gap). */}
           {railOpen && inlineRail ? (
             <aside
               data-comment-rail
+              data-context-pane
               data-region="rail"
               data-region-focused={focusedRegion === 'rail'}
               ref={railRef}
               tabIndex={-1}
               aria-label={railTitle}
-              className={
-                isArtifactFullView
-                  ? 'hidden w-80 shrink-0 border-l border-[var(--color-line)] bg-[var(--color-surface)] lg:block'
-                  : 'hidden w-80 shrink-0 border border-[var(--color-line)] bg-[var(--color-surface)] lg:block'
-              }
+              className="hidden w-[29%] min-w-[270px] max-w-[38rem] shrink-0 rounded-[var(--radius-control)] border border-[var(--color-line)] bg-[var(--color-surface)] p-[18px] min-[900px]:block"
             >
               <div ref={setRailTarget} className="min-h-0" data-rail-portal-target="inline" />
             </aside>
@@ -686,7 +671,7 @@ export function Layout({
           data-print-hide
           className="safe-bottom border-t border-[var(--color-line)] px-4 py-4 font-mono text-xs text-[var(--color-muted)]"
         >
-          <div className="mx-auto flex w-full max-w-[110rem] flex-wrap items-center gap-2">
+          <div className="mx-auto flex w-full flex-wrap items-center gap-2">
             <span>{brandName} — agent artifacts platform</span>
             <span aria-hidden="true">·</span>
             <span>Local-first, self-hosted, no third-party requests.</span>
@@ -702,24 +687,40 @@ export function Layout({
   );
 }
 
-/** Keep operator branding intact; use the Refined tile for unbranded workspaces. */
+/**
+ * Wordmark: a primary-fill tile with a white Layers glyph and the lowercase mono
+ * `curio` lockup. A configured branding logo/name overrides the tile and the lockup
+ * in both the rail and the compact header. Collapsed into the 66px rail it hides.
+ */
 function BrandMark({ name, logoUrl }: { name: string; logoUrl?: string | undefined }) {
   const safeLogo = logoUrl && (logoUrl.startsWith('/') || /^https?:\/\//i.test(logoUrl)) ? logoUrl : null;
+  const custom = Boolean(safeLogo) || name !== 'Curio';
   return (
-    <Link to="/" aria-label={name} className="flex min-w-0 items-center gap-2 text-[var(--color-ink)]">
+    <Link
+      to="/"
+      aria-label={name}
+      className="flex min-w-0 items-center gap-2 text-[var(--color-ink)] group-data-collapsed:hidden"
+    >
       {safeLogo ? (
         <img
           src={safeLogo}
           alt=""
           data-testid="custom-brand-logo"
-          className="h-5 w-auto max-w-[120px] shrink-0 object-contain"
+          className="h-[31px] w-auto max-w-[120px] shrink-0 object-contain"
         />
       ) : (
-        <img src="/icons/curio.svg" alt="" width="32" height="32" className="shrink-0" />
+        <span className="grid h-[31px] w-[31px] shrink-0 place-items-center rounded-[var(--radius-control)] bg-[var(--color-primary)] text-[var(--color-on-primary)]">
+          <Layers className="h-[18px] w-[18px]" aria-hidden="true" />
+        </span>
       )}
-      <span className={safeLogo || name !== 'Curio'
-        ? 'truncate font-mono text-[15px] tracking-tight'
-        : 'truncate font-mono text-[22px] font-bold lowercase leading-none tracking-[-0.075em]'}>
+      <span
+        className={
+          custom
+            ? 'truncate font-mono text-[15px] tracking-tight'
+            : 'truncate font-mono text-[22px] lowercase leading-none tracking-[-0.075em]'
+        }
+        style={custom ? undefined : { fontWeight: 720 }}
+      >
         {name}
       </span>
     </Link>
@@ -727,16 +728,14 @@ function BrandMark({ name, logoUrl }: { name: string; logoUrl?: string | undefin
 }
 
 /**
- * Numbered monospace index link (OpenCode design language §1.4): muted bracketed
- * index marker, ink text on the active route, and a 2px ink bar on the left edge marking
- * the active route (shared by the desktop rail and the mobile drawer). 44px minimum
- * touch target. When `collapsed` (desktop rail), only the index marker stays visible: the
- * label becomes screen-reader-only and the pending badge shrinks to a corner dot, so the
- * accessible name and the live count survive the narrow strip.
+ * Workspace filter row: icon + label + right-aligned count, 40px tall with the Refined
+ * 4px control radius. The active filter is accent text on the tint fill and carries
+ * `aria-current="page"`; collapsed into the 66px rail only the icon (and a corner dot
+ * for pending confirmations) remains, with the label screen-reader-only.
  *
- * `pendingCount` is the number of live confirmations waiting on the viewer and is passed for the
- * Inbox link only. The link's accessible name spells out what the number counts in both rail
- * states; the visible badge keeps its bare number, with the same sentence as a tooltip.
+ * `pendingCount` is passed for the In review link only. Its accessible name spells out
+ * what the number counts in both rail states; the visible badge keeps its bare number,
+ * with the same sentence as a tooltip.
  */
 function IndexNavLink({
   to,
@@ -769,8 +768,8 @@ function IndexNavLink({
       onClick={onNavigate}
       title={collapsed ? label : undefined}
       data-nav-index={index}
-      className={`relative flex min-h-[44px] items-center border-l-2 py-1.5 text-sm ${
-        collapsed ? 'justify-center rounded-[var(--radius-control)] px-0' : 'gap-2.5 rounded-r-[var(--radius-control)] px-2.5'
+      className={`relative flex min-h-10 w-full items-center border py-1.5 text-[13px] transition-colors ${
+        collapsed ? 'justify-center rounded-[var(--radius-control)] px-0' : 'gap-2.5 rounded-[var(--radius-control)] px-2.5'
       } ${
         active
           ? 'border-[var(--color-accent)] bg-[var(--color-tint)] font-medium text-[var(--color-accent)]'
@@ -792,7 +791,7 @@ function IndexNavLink({
         ) : (
           <span
             aria-hidden="true"
-            className="grid min-w-5 place-items-center rounded-[var(--radius-control)] bg-[var(--color-warning)] px-1.5 py-0.5 font-mono text-xs font-medium text-[var(--color-ink-inverted)]"
+            className="grid min-w-5 place-items-center rounded-[var(--radius-control)] bg-[var(--color-warning)] px-1 py-0.5 font-mono text-[11px] font-medium text-[var(--color-ink-inverted)]"
             data-testid={showTestId ? 'confirmations-badge' : undefined}
             title={pendingText}
           >
@@ -804,49 +803,184 @@ function IndexNavLink({
   );
 }
 
-/** Compact theme cycle button for the header (UI-UX U2): System → Light → Dark → High contrast. */
-function ThemeCycleButton() {
+/** Small glyph for the current theme on the user menu's Theme trigger. */
+function themeGlyph(preference: ThemePreference, resolved: ResolvedTheme): LucideIcon {
+  if (preference === 'system') return Monitor;
+  if (resolved === 'dark') return Moon;
+  if (resolved === 'high-contrast') return Contrast;
+  return Sun;
+}
+
+/**
+ * User block at the foot of the rail (and in the mobile drawer): avatar, display name
+ * (the email's local part) and role. A Radix dropdown holds the account utilities that
+ * used to crowd the top header: Settings, Operator (operators only), Command palette,
+ * Keyboard shortcuts, the four-way theme choice and Sign out.
+ */
+function AccountMenu({
+  email,
+  isOperator,
+  authSource,
+  onSignOut,
+  className = '',
+}: {
+  email: string;
+  isOperator: boolean;
+  authSource?: string | undefined;
+  onSignOut?: (() => void) | undefined;
+  className?: string;
+}) {
   const { preference, resolved, setPreference } = useTheme();
-  const next = cycleTheme(preference);
+  const displayName = email.split('@')[0]?.trim() || email;
+  const ThemeGlyph = themeGlyph(preference, resolved);
+  const itemClass =
+    'flex cursor-pointer items-center gap-2 rounded-[var(--radius-control)] px-2 py-1.5 text-[13px] text-[var(--color-ink)] outline-none data-[highlighted]:bg-[var(--color-surface-hover)]';
   return (
-    <button
-      type="button"
-      data-testid="theme-cycle-button"
-      className="hidden min-h-[44px] items-center gap-1.5 border border-[var(--color-line)] px-2.5 font-mono text-xs text-[var(--color-ink)] hover:bg-[var(--color-surface-hover)] sm:inline-flex"
-      aria-label={`Switch theme (current: ${THEME_LABELS[preference]})`}
-      title={`Theme: ${THEME_LABELS[preference]} — switches to ${THEME_LABELS[next]}`}
-      onClick={() => setPreference(next)}
-    >
-      {preference === 'system' ? (
-        <Monitor className="h-4 w-4 shrink-0" aria-hidden="true" />
-      ) : resolved === 'dark' ? (
-        <Moon className="h-4 w-4 shrink-0" aria-hidden="true" />
-      ) : resolved === 'high-contrast' ? (
-        <Contrast className="h-4 w-4 shrink-0" aria-hidden="true" />
-      ) : (
-        <Sun className="h-4 w-4 shrink-0" aria-hidden="true" />
-      )}
-      <span className="hidden md:inline">{THEME_LABELS[preference]}</span>
-    </button>
+    <div className={className}>
+      <DropdownMenu.Root>
+        <DropdownMenu.Trigger asChild>
+          <button
+            type="button"
+            data-testid="nav-account"
+            aria-label={`Account menu for ${email}`}
+            title={email}
+            className="flex w-full min-h-10 items-center gap-2 rounded-[var(--radius-control)] px-1 py-1 text-left hover:bg-[var(--color-surface-hover)] data-[state=open]:bg-[var(--color-surface-hover)] group-data-collapsed:justify-center"
+          >
+            <Avatar name={displayName} email={email} />
+            <span className="min-w-0 flex-1 group-data-collapsed:hidden">
+              <span className="block truncate text-[13px] font-medium text-[var(--color-ink)]">{displayName}</span>
+              <span className="block font-mono text-[10px] uppercase tracking-[0.12em] text-[var(--color-faint)]">
+                {isOperator ? 'Operator' : 'Member'}
+              </span>
+            </span>
+          </button>
+        </DropdownMenu.Trigger>
+        <DropdownMenu.Portal>
+          <DropdownMenu.Content
+            side="top"
+            align="start"
+            sideOffset={6}
+            className="curio-overlay-shadow z-50 min-w-[13.5rem] border border-[var(--color-line-strong)] bg-[var(--color-surface)] p-1 text-[13px]"
+          >
+            <DropdownMenu.Label className="px-2 py-1.5">
+              <span className="block truncate font-mono text-[11px] text-[var(--color-muted)]">{email}</span>
+              {authSource === 'plugin' ? (
+                <span
+                  className="mt-1 inline-block border border-[var(--color-success)] bg-[var(--color-success-soft)] px-1.5 py-0.5 font-mono text-[10px] uppercase tracking-wide text-[var(--color-success)]"
+                  data-testid="identity-provider-badge"
+                >
+                  gateway identity
+                </span>
+              ) : null}
+            </DropdownMenu.Label>
+            <DropdownMenu.Separator className="my-1 h-px bg-[var(--color-line)]" />
+            <DropdownMenu.Item asChild className={itemClass}>
+              <Link to="/settings">
+                <Settings className="h-4 w-4 shrink-0 text-[var(--color-muted)]" aria-hidden="true" />
+                <span className="flex-1">Settings</span>
+              </Link>
+            </DropdownMenu.Item>
+            {isOperator ? (
+              <DropdownMenu.Item asChild className={itemClass}>
+                <Link to="/admin">
+                  <ShieldCheck className="h-4 w-4 shrink-0 text-[var(--color-muted)]" aria-hidden="true" />
+                  <span className="flex-1">Operator</span>
+                </Link>
+              </DropdownMenu.Item>
+            ) : null}
+            <DropdownMenu.Item
+              className={itemClass}
+              onSelect={() => window.dispatchEvent(new CustomEvent('curio:open-palette'))}
+            >
+              <Command className="h-4 w-4 shrink-0 text-[var(--color-muted)]" aria-hidden="true" />
+              <span className="flex-1">Command palette</span>
+              <kbd className="font-mono text-[10px] text-[var(--color-muted)]">⌘K</kbd>
+            </DropdownMenu.Item>
+            <DropdownMenu.Item
+              className={itemClass}
+              onSelect={() => window.dispatchEvent(new CustomEvent('curio:open-shortcuts'))}
+            >
+              <HelpCircle className="h-4 w-4 shrink-0 text-[var(--color-muted)]" aria-hidden="true" />
+              <span className="flex-1">Keyboard shortcuts</span>
+            </DropdownMenu.Item>
+            <DropdownMenu.Sub>
+              <DropdownMenu.SubTrigger
+                data-testid="theme-cycle-button"
+                aria-label={`Switch theme (current: ${THEME_LABELS[preference]})`}
+                className={`${itemClass} w-full data-[state=open]:bg-[var(--color-surface-hover)]`}
+              >
+                <ThemeGlyph className="h-4 w-4 shrink-0 text-[var(--color-muted)]" aria-hidden="true" />
+                <span className="flex-1">Theme</span>
+                <span className="font-mono text-[10px] uppercase tracking-[0.12em] text-[var(--color-muted)]">
+                  {THEME_LABELS[preference]}
+                </span>
+                <ChevronRight className="h-3.5 w-3.5 shrink-0 text-[var(--color-muted)]" aria-hidden="true" />
+              </DropdownMenu.SubTrigger>
+              <DropdownMenu.Portal>
+                <DropdownMenu.SubContent
+                  sideOffset={4}
+                  className="curio-overlay-shadow z-50 min-w-[11rem] border border-[var(--color-line-strong)] bg-[var(--color-surface)] p-1 text-[13px]"
+                >
+                  <DropdownMenu.RadioGroup value={preference} onValueChange={(next) => setPreference(next as ThemePreference)}>
+                    {THEME_CYCLE.map((option) => (
+                      <DropdownMenu.RadioItem
+                        key={option}
+                        value={option}
+                        data-testid={`theme-option-${option}`}
+                        className={`${itemClass} data-[state=checked]:font-medium`}
+                      >
+                        <span className="grid h-4 w-4 shrink-0 place-items-center text-[var(--color-accent)]">
+                          <DropdownMenu.ItemIndicator>
+                            <Check className="h-3.5 w-3.5" aria-hidden="true" />
+                          </DropdownMenu.ItemIndicator>
+                        </span>
+                        <span className="flex-1">{THEME_LABELS[option]}</span>
+                      </DropdownMenu.RadioItem>
+                    ))}
+                  </DropdownMenu.RadioGroup>
+                </DropdownMenu.SubContent>
+              </DropdownMenu.Portal>
+            </DropdownMenu.Sub>
+            {onSignOut ? (
+              <>
+                <DropdownMenu.Separator className="my-1 h-px bg-[var(--color-line)]" />
+                <DropdownMenu.Item className={itemClass} onSelect={() => onSignOut()}>
+                  <LogOut className="h-4 w-4 shrink-0 text-[var(--color-muted)]" aria-hidden="true" />
+                  <span className="flex-1">Sign out</span>
+                </DropdownMenu.Item>
+              </>
+            ) : null}
+          </DropdownMenu.Content>
+        </DropdownMenu.Portal>
+      </DropdownMenu.Root>
+    </div>
   );
 }
 
-/** Mobile navigation drawer (UI-UX U2): left slide-over for primary nav + account. */
+/** Mobile navigation drawer (UI-UX U2, < 900px): the rail content in a left slide-over. */
 function MobileNavDrawer({
   open,
   onOpenChange,
   pathname,
+  search,
   navItems,
   pendingCount,
   me,
+  brandName,
+  logoUrl,
+  authSource,
   onSignOut,
 }: {
   open: boolean;
   onOpenChange: (open: boolean) => void;
   pathname: string;
+  search: string;
   navItems: NavItem[];
   pendingCount: number;
   me: { email: string; is_operator: boolean } | null;
+  brandName: string;
+  logoUrl?: string | undefined;
+  authSource?: string | undefined;
   onSignOut?: () => void;
 }) {
   return (
@@ -854,45 +988,52 @@ function MobileNavDrawer({
       <Dialog.Portal>
         <Dialog.Overlay className="curio-overlay-in fixed inset-0 z-40 bg-black/40" />
         <Dialog.Content
-          className="curio-drawer-in-left safe-bottom fixed inset-y-0 left-0 z-50 flex w-72 max-w-[85vw] flex-col border-r border-[var(--color-line)] bg-[var(--color-surface)] p-4 focus:outline-none lg:hidden"
+          className="curio-drawer-in-left safe-bottom fixed inset-y-0 left-0 z-50 flex w-72 max-w-[85vw] flex-col overflow-y-auto border-r border-[var(--color-line)] bg-[var(--color-rail)] px-4 pb-4 pt-5 focus:outline-none min-[900px]:hidden"
           aria-describedby={undefined}
         >
-          <Dialog.Title className="mb-3 border-b border-[var(--color-line)] pb-2 font-mono text-xs uppercase tracking-wider text-[var(--color-muted)]">
-            Navigation
-          </Dialog.Title>
-          <nav aria-label="Primary" className="flex flex-col">
-            {navItems.map((item, index) => (
-              <IndexNavLink
-                key={item.to}
-                to={item.to}
-                label={item.label}
-                index={index + 1}
-                active={isNavActive(pathname, item.to)}
-                pendingCount={item.to === '/inbox' ? pendingCount : 0}
-                onNavigate={() => onOpenChange(false)}
-              />
-            ))}
+          <Dialog.Title className="sr-only">Navigation</Dialog.Title>
+          <div className="mb-4 flex items-center justify-between gap-2">
+            <BrandMark name={brandName} logoUrl={logoUrl} />
+            <Dialog.Close
+              className="grid h-9 w-9 place-items-center rounded-[var(--radius-control)] text-[var(--color-muted)] hover:bg-[var(--color-surface-hover)]"
+              aria-label="Close navigation"
+            >
+              <span aria-hidden="true">✕</span>
+            </Dialog.Close>
+          </div>
+          <nav aria-label="Primary" className="flex flex-col gap-0.5">
+            {navItems.map((item, index) => {
+              const group = navGroupFor(item.to);
+              const previousGroup = index === 0 ? null : navGroupFor(navItems[index - 1]!.to);
+              return (
+                <Fragment key={item.to}>
+                  {group !== previousGroup ? (
+                    <p className="eyebrow mx-[9px] mb-[10px] mt-5 first:mt-0">{group}</p>
+                  ) : null}
+                  <IndexNavLink
+                    to={item.to}
+                    label={item.label}
+                    index={index + 1}
+                    active={isNavActive(pathname, item.to, search)}
+                    pendingCount={item.to === '/inbox' ? pendingCount : 0}
+                    onNavigate={() => onOpenChange(false)}
+                  />
+                </Fragment>
+              );
+            })}
           </nav>
-          <div className="mt-auto space-y-2 border-t border-[var(--color-line)] pt-3 text-sm">
+          <div className="mt-auto space-y-2 pt-4">
             {me ? (
-              <>
-                <p className="truncate font-mono text-xs text-[var(--color-muted)]">{me.email}</p>
-                {onSignOut ? (
-                  <button
-                    type="button"
-                    className="min-h-[44px] w-full border border-[var(--color-line)] px-3 py-1.5 text-[var(--color-ink)] hover:bg-[var(--color-surface-hover)]"
-                    onClick={() => {
-                      onOpenChange(false);
-                      onSignOut();
-                    }}
-                  >
-                    Sign out
-                  </button>
-                ) : null}
-              </>
+              <AccountMenu
+                email={me.email}
+                isOperator={me.is_operator}
+                authSource={authSource}
+                onSignOut={onSignOut}
+                className="px-1"
+              />
             ) : (
               <Link
-                className="flex min-h-[44px] items-center justify-center border border-[var(--color-ink)] bg-[var(--color-ink)] px-3 py-1.5 text-center font-medium text-[var(--color-ink-inverted)]"
+                className="flex min-h-[44px] items-center justify-center rounded-[var(--radius-control)] border border-[var(--color-primary)] bg-[var(--color-primary)] px-3 py-1.5 text-center font-medium text-[var(--color-on-primary)]"
                 to="/auth/signin"
                 onClick={() => onOpenChange(false)}
               >
@@ -906,7 +1047,7 @@ function MobileNavDrawer({
   );
 }
 
-/** Side-rail drawer (UI-UX U2, < lg): right slide-over with keyboard trap + focus restore. */
+/** Side-rail drawer (UI-UX U2, < 900px): right slide-over with keyboard trap + focus restore. */
 function SideRailDrawer({
   open,
   title,

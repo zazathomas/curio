@@ -73,6 +73,10 @@ test.describe('live agent step feed', () => {
     await openWithLiveStream(page, slug);
     await page.getByRole('button', { name: /Comments/ }).click();
     const rail = page.getByRole('region', { name: 'Comments' });
+    await expect(rail.getByRole('heading', { name: 'Discussion' })).toBeVisible();
+    // The design composer only offers to post once there is something to say.
+    await expect(rail.getByRole('button', { name: 'Post comment' })).toBeDisabled();
+    await expect(rail.getByTestId('send-to-agent')).toBeEnabled();
     await expect(rail).toContainText('@zee please check this');
 
     const postProgress = (phase: string, detail?: string) =>

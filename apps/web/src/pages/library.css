@@ -5,44 +5,357 @@
  * and 2.12:1 decorative type-specific artwork. The artwork is painted from summary
  * metadata only (see components/LibraryArtwork.tsx) so it never requests content and
  * stays fully offline. Folder navigation lives in the shell rail (or a small-screen
- * drawer), so the page itself keeps the full width for artifacts.
+ * drawer + chip row), so the page itself keeps the full width for artifacts.
  */
 
 .library-page {
   --library-gap: 17px;
 }
 
-.library-grid {
-  align-items: stretch;
+/* ------------------------------------------------------------------ */
+/* Header: workspace crumb, page title and the finder                  */
+/* ------------------------------------------------------------------ */
+
+.library-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: 12px 20px;
 }
 
-/* Search needs a full line even at 320px; keep the primary action beside the title. */
-@media (width < 640px) {
-  .library-heading { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; }
-  .library-heading > div { display: contents; }
-  .library-heading > div > div { grid-column: 1 / -1; grid-row: 2; }
-  .library-heading #gallery-search { font-size: 1rem; }
-  .library-heading [data-testid='library-create'] { grid-column: 2; grid-row: 1; }
+.library-head-text {
+  min-width: 0;
 }
 
-.library-card {
+.library-crumb {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin-bottom: 6px;
+  font-family: var(--font-mono);
+  font-size: 12px;
+  line-height: 1.4;
+  color: var(--color-muted);
+}
+
+.library-crumb a {
+  color: inherit;
+  text-underline-offset: 3px;
+}
+
+.library-crumb a:hover {
+  color: var(--color-ink);
+  text-decoration: underline;
+}
+
+.library-crumb [aria-current='page'] {
+  color: var(--color-ink-soft);
+}
+
+.library-title {
+  margin: 0;
+  font-size: 34px;
+  font-weight: 650;
+  line-height: 1.08;
+  letter-spacing: -0.035em;
+  color: var(--color-ink);
+}
+
+.library-search {
+  display: flex;
+  flex: 0 1 245px;
+  justify-content: flex-end;
+  min-width: 0;
+}
+
+.library-search .finder {
+  width: 245px;
+}
+
+@media (width <= 720px) {
+  .library-title {
+    font-size: 29px;
+  }
+
+  .library-search,
+  .library-search .finder {
+    width: 100%;
+    flex-basis: 100%;
+    max-width: none;
+  }
+}
+
+/* ------------------------------------------------------------------ */
+/* Small-screen workspace chips (the rail is a drawer below 900px)     */
+/* ------------------------------------------------------------------ */
+
+.library-page .filters {
+  display: flex;
+  gap: 6px;
+  margin-top: 16px;
+  padding-bottom: 2px;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+
+.library-page .filters::-webkit-scrollbar {
+  display: none;
+}
+
+.library-page .filters > a,
+.library-page .filters > button {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-height: 30px;
+  padding: 5px 10px;
+  border: 1px solid transparent;
+  border-radius: var(--radius-control);
+  background: transparent;
+  color: var(--color-muted);
+  font: inherit;
+  font-size: 12px;
+  font-weight: 500;
+  text-decoration: none;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.library-page .filters > a:hover,
+.library-page .filters > button:hover {
+  color: var(--color-ink);
+}
+
+.library-page .filters > [aria-current='page'],
+.library-page .filters > [aria-pressed='true'] {
+  border-color: var(--color-line);
+  background: var(--color-surface-weak);
+  color: var(--color-ink);
+  font-weight: 600;
+}
+
+/* ------------------------------------------------------------------ */
+/* Topline: count, filters, scope, view switch, primary action         */
+/* ------------------------------------------------------------------ */
+
+.library-page .meta {
+  margin: 0;
+  font-family: var(--font-mono);
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--color-muted);
+}
+
+.library-page .topline {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-top: 22px;
+  padding: 19px 0 16px;
+  border-top: 1px solid var(--color-line);
+}
+
+.library-page .topline-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.library-page .filter-badge {
+  display: inline-grid;
+  min-width: 17px;
+  height: 17px;
+  place-items: center;
+  padding: 0 4px;
+  border-radius: 999px;
+  background: var(--color-ink);
+  color: var(--color-ink-inverted);
+  font-family: var(--font-mono);
+  font-size: 10px;
+  font-weight: 600;
+}
+
+/* Compact Filters popover: a positioned card, dismissed by Escape/outside click. */
+.library-page .filter-wrap {
+  position: relative;
+}
+
+.library-page .filter-pop {
+  position: absolute;
+  right: 0;
+  top: calc(100% + 6px);
+  z-index: 40;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  width: min(20rem, calc(100vw - 2rem));
+  padding: 14px;
+  border: 1px solid var(--color-line-strong);
+  background: var(--color-surface);
+  outline: none;
+}
+
+.library-page .filter-field {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.library-page .filter-label {
+  font-family: var(--font-mono);
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: 0.12em;
+  text-transform: uppercase;
+  color: var(--color-muted);
+}
+
+.library-page .filter-input {
+  min-height: 34px;
+  padding: 6px 9px;
+  border: 1px solid var(--color-line-strong);
+  border-radius: var(--radius-control);
+  background: var(--color-surface);
+  color: var(--color-ink);
+  font: inherit;
+  font-size: 13px;
+}
+
+.library-page .filter-toggles {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.library-page .filter-toggles button {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-height: 32px;
+  padding: 5px 9px;
+  border: 1px solid var(--color-line);
+  border-radius: var(--radius-control);
+  background: var(--color-surface);
+  color: var(--color-ink-soft);
+  font: inherit;
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.library-page .filter-toggles button:hover {
+  background: var(--color-surface-weak);
+  color: var(--color-ink);
+}
+
+.library-page .filter-toggles button[aria-pressed='true'] {
+  border-color: var(--color-accent);
+  background: var(--color-tint);
+  color: var(--color-accent);
+}
+
+.library-page .filter-toggles svg {
+  width: 14px;
+  height: 14px;
+}
+
+.library-page .filter-pop-foot {
+  display: flex;
+  justify-content: flex-end;
+  padding-top: 4px;
+  border-top: 1px solid var(--color-line);
+}
+
+/* On narrow screens the Filters trigger starts the actions row, so anchor the panel
+   to its left edge instead of hanging it off the right of a 90px button. */
+@media (width <= 720px) {
+  .library-page .filter-pop {
+    left: 0;
+    right: auto;
+  }
+}
+
+/* ------------------------------------------------------------------ */
+/* Results region: enter animation keyed by view/scope/folder/filters  */
+/* ------------------------------------------------------------------ */
+
+.library-page .library-results {
+  min-height: 8rem;
+}
+
+.library-page .library-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 12px 0;
+  border-top: 1px solid var(--color-line);
+}
+
+/* ------------------------------------------------------------------ */
+/* Grid: 3 / 2 / 1 columns with 17px gaps and 7px white cards          */
+/* ------------------------------------------------------------------ */
+
+.library-page .curio-gallery-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: var(--library-gap);
+  margin: 16px 0;
+  padding: 0;
+  list-style: none;
+}
+
+@media (width <= 1130px) {
+  .library-page .curio-gallery-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+@media (width <= 540px) {
+  .library-page .curio-gallery-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+.library-page .library-skeletons {
+  display: grid;
+  gap: var(--library-gap);
+  margin: 16px 0;
+}
+
+.filecard {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  border: 1px solid var(--color-line);
   border-radius: var(--radius-card);
   background: var(--color-surface);
-  transition:
-    border-color 120ms ease-out,
-    background-color 120ms ease-out;
 }
 
-.library-card:hover {
+.filecard:hover {
   border-color: var(--color-line-strong);
 }
 
-.library-card:focus-within {
+.filecard:focus-within {
   border-color: var(--color-accent);
 }
 
-.library-card-title {
-  text-underline-offset: 3px;
+.filecard.is-dragging,
+.fileRow.is-dragging {
+  opacity: 0.5;
+}
+
+.filecard-link {
+  position: relative;
+  display: block;
+  color: inherit;
+  text-decoration: none;
 }
 
 /* Decorative artwork: a fixed 2.12:1 band, clipped by the card's 7px corners. */
@@ -51,210 +364,558 @@
   aspect-ratio: 2.12 / 1;
   overflow: hidden;
   border-bottom: 1px solid var(--color-line);
-  background-color: var(--color-surface-weak);
-  background-image:
-    linear-gradient(115deg, color-mix(in srgb, var(--color-accent) 14%, transparent), transparent 58%),
-    repeating-linear-gradient(
-      90deg,
-      transparent 0,
-      transparent 23px,
-      color-mix(in srgb, var(--color-line) 70%, transparent) 23px,
-      color-mix(in srgb, var(--color-line) 70%, transparent) 24px
-    );
+  background-color: #e7edcf;
+  font-family: var(--font-sans);
 }
 
-.library-artwork-rule {
-  position: absolute;
-  inset: 0;
-  background-image: repeating-linear-gradient(
-    0deg,
-    transparent 0,
-    transparent 17px,
-    color-mix(in srgb, var(--color-line) 55%, transparent) 17px,
-    color-mix(in srgb, var(--color-line) 55%, transparent) 18px
-  );
-  opacity: 0.7;
+.filecard .library-artwork {
+  border-bottom: 0;
 }
 
-.library-artwork-monogram {
-  position: absolute;
-  right: 0.65rem;
-  bottom: 0.3rem;
-  font-family: var(--font-mono);
-  font-size: 2.6rem;
-  font-weight: 600;
-  line-height: 1;
-  letter-spacing: -0.08em;
-  color: color-mix(in srgb, var(--color-ink) 85%, transparent);
-  opacity: 0.24;
-}
-
-.library-artwork-glyph {
-  position: absolute;
-  left: 0.75rem;
-  top: 0.6rem;
-  display: grid;
-  height: 1.9rem;
-  min-width: 1.9rem;
-  place-items: center;
-  border: 1px solid color-mix(in srgb, var(--color-line-strong) 70%, transparent);
-  border-radius: var(--radius-control);
-  background: color-mix(in srgb, var(--color-surface) 82%, transparent);
-  font-family: var(--font-mono);
-  font-size: 0.85rem;
-  color: var(--color-ink);
+@media (width <= 540px) {
+  .filecard .library-artwork {
+    aspect-ratio: 2.45 / 1;
+  }
 }
 
 .library-artwork-label {
   position: absolute;
-  left: 0.8rem;
-  bottom: 0.55rem;
+  left: 10px;
+  bottom: 8px;
+  z-index: 2;
   font-family: var(--font-mono);
-  font-size: 10px;
+  font-size: 9.5px;
   letter-spacing: 0.14em;
   text-transform: uppercase;
+  color: color-mix(in srgb, var(--color-ink) 58%, transparent);
+}
+
+/* Dashboard: deep teal with a miniature line chart. */
+.library-artwork[data-artwork-scene='dashboard'] {
+  background-color: #103f3a;
+  background-image: linear-gradient(#ffffff0f 1px, transparent 1px);
+  background-size: 100% 11px;
+}
+
+.library-artwork-chart {
+  position: absolute;
+  inset: 16% 9% 26% 9%;
+  width: 82%;
+  height: 58%;
+}
+
+.library-artwork-chart polyline {
+  fill: none;
+  stroke: #5fd6a8;
+  stroke-width: 1.7;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+  vector-effect: non-scaling-stroke;
+}
+
+.library-artwork-chart polyline + polyline {
+  stroke: #8fe3c4;
+  opacity: 0.4;
+}
+
+.library-artwork[data-artwork-scene='dashboard'] .library-artwork-label {
+  color: #cfe9de;
+}
+
+/* Slides: navy stage with one big serif title. */
+.library-artwork[data-artwork-scene='slides'] {
+  background-color: #161938;
+  background-image: linear-gradient(115deg, #2b2f63 0%, transparent 62%);
+}
+
+.library-artwork-headline {
+  position: absolute;
+  left: 10%;
+  right: 10%;
+  top: 24%;
+  display: -webkit-box;
+  overflow: hidden;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  font-family: Georgia, 'Times New Roman', 'Iowan Old Style', serif;
+  font-size: 20px;
+  font-weight: 600;
+  line-height: 1.14;
+  letter-spacing: -0.015em;
+  color: #f7f2e5;
+}
+
+.library-artwork[data-artwork-scene='slides'] .library-artwork-label {
+  color: #c8c6e4;
+}
+
+/* Document: warm gold field with a white paper sheet. */
+.library-artwork[data-artwork-scene='document'] {
+  background-color: #ffdf9d;
+  background-image: linear-gradient(125deg, #ffe9b8 0%, transparent 70%);
+}
+
+.library-artwork-sheet {
+  position: absolute;
+  left: 12%;
+  right: 13%;
+  top: 11%;
+  bottom: 24%;
+  border-radius: 2px;
+  background: #fffdf6;
+  box-shadow: 0 2px 6px #7a5c1421;
+}
+
+.library-artwork-lines {
+  position: absolute;
+  left: 19%;
+  right: 22%;
+  top: 26%;
+  height: 42%;
+  background-image: repeating-linear-gradient(
+    0deg,
+    #c9b487 0,
+    #c9b487 1.5px,
+    transparent 1.5px,
+    transparent 9px
+  );
+}
+
+.library-artwork[data-artwork-scene='document'] .library-artwork-label {
+  color: #6f5418;
+}
+
+/* Whiteboard: pale blue field with connected flow nodes. */
+.library-artwork[data-artwork-scene='whiteboard'] {
+  background-color: #dceafa;
+  background-image: radial-gradient(#9cbcdd66 1px, transparent 1px);
+  background-size: 12px 12px;
+}
+
+.library-artwork-flow {
+  position: absolute;
+  inset: 14% 8% 22% 8%;
+  width: 84%;
+  height: 64%;
+}
+
+.library-artwork-flow rect {
+  fill: #ffffff;
+  stroke: #3f6fa8;
+  stroke-width: 1.4;
+  vector-effect: non-scaling-stroke;
+}
+
+.library-artwork-flow path {
+  fill: none;
+  stroke: #3f6fa8;
+  stroke-width: 1.4;
+  stroke-linecap: round;
+  vector-effect: non-scaling-stroke;
+}
+
+.library-artwork[data-artwork-scene='whiteboard'] .library-artwork-label {
+  color: #365675;
+}
+
+/* Board: lavender field with three soft columns. */
+.library-artwork[data-artwork-scene='board'] {
+  background-color: #e3e0f5;
+  background-image: linear-gradient(115deg, #f0eefb 0%, transparent 68%);
+}
+
+.library-artwork-column {
+  position: absolute;
+  top: 15%;
+  bottom: 22%;
+  width: 23%;
+  border: 1px solid #a99fd8;
+  border-radius: 4px;
+  background-color: #ffffffd9;
+  background-image: repeating-linear-gradient(
+    0deg,
+    #c9c2ea 0,
+    #c9c2ea 1.5px,
+    transparent 1.5px,
+    transparent 11px
+  );
+  background-position: 6px 8px;
+  background-size: calc(100% - 12px) 100%;
+  background-repeat: no-repeat;
+}
+
+.library-artwork-column:nth-child(1) {
+  left: 8%;
+}
+
+.library-artwork-column:nth-child(2) {
+  left: 38.5%;
+}
+
+.library-artwork-column:nth-child(3) {
+  left: 69%;
+}
+
+.library-artwork[data-artwork-scene='board'] .library-artwork-label {
+  color: #4b4273;
+}
+
+/* Everything else: a quiet sage field with concentric rings. */
+.library-artwork[data-artwork-scene='other'] {
+  background-color: #e7edcf;
+  background-image: linear-gradient(120deg, #f2f5e3 0%, transparent 66%);
+}
+
+.library-artwork-orbit {
+  position: absolute;
+  left: 50%;
+  top: 46%;
+  width: 58px;
+  height: 58px;
+  transform: translate(-50%, -50%);
+  border: 1.5px dashed #8b9a68;
+  border-radius: 50%;
+}
+
+.library-artwork-orbit::before,
+.library-artwork-orbit::after {
+  content: '';
+  position: absolute;
+  border-radius: 50%;
+}
+
+.library-artwork-orbit::before {
+  inset: 12px;
+  border: 1.5px solid #8b9a68;
+}
+
+.library-artwork-orbit::after {
+  inset: 24px;
+  background: #6b7a49;
+}
+
+.library-artwork[data-artwork-scene='other'] .library-artwork-label {
+  color: #55613a;
+}
+
+/* Type-specific accent rules keep the palette tied to the MIME family. */
+.library-artwork[data-artwork-variant='markdown'] {
+  border-bottom-color: #e2c98d;
+}
+
+.library-artwork[data-artwork-variant='csv'],
+.library-artwork[data-artwork-variant='json'] {
+  background-color: #e7edcf;
+}
+
+/* Name, metadata, badges and the star. */
+.filecard-name {
+  display: -webkit-box;
+  overflow: hidden;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  margin: 15px 36px 4px 15px;
+  font-size: 16px;
+  font-weight: 650;
+  line-height: 1.3;
+  letter-spacing: -0.03em;
+  color: var(--color-ink);
+  overflow-wrap: anywhere;
+}
+
+.filecard-link:hover .filecard-name {
+  color: var(--color-accent);
+}
+
+.filecard-sub {
+  display: block;
+  margin: 0 14px 14px;
+  font-family: var(--font-mono);
+  font-size: 12px;
+  line-height: 1.5;
   color: var(--color-muted);
 }
 
-/* Type-specific texture. Color + rhythm only: no pixels from the artifact body. */
-.library-artwork[data-artwork-variant='markdown'] {
-  background-image:
-    linear-gradient(115deg, color-mix(in srgb, var(--color-accent) 16%, transparent), transparent 62%),
-    repeating-linear-gradient(
-      0deg,
-      transparent 0,
-      transparent 15px,
-      color-mix(in srgb, var(--color-ink) 10%, transparent) 15px,
-      color-mix(in srgb, var(--color-ink) 10%, transparent) 16px
-    );
+.filecard-badges {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  margin: -6px 14px 12px;
 }
 
-.library-artwork[data-artwork-variant='html'] {
-  background-image:
-    linear-gradient(135deg, color-mix(in srgb, var(--color-warning) 18%, transparent), transparent 60%),
-    repeating-linear-gradient(
-      45deg,
-      transparent 0,
-      transparent 11px,
-      color-mix(in srgb, var(--color-ink) 8%, transparent) 11px,
-      color-mix(in srgb, var(--color-ink) 8%, transparent) 12px
-    );
+.filecard-badges > * {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  max-width: 100%;
+  padding: 1px 6px;
+  border: 1px solid var(--color-line);
+  border-radius: var(--radius-control);
+  background: var(--color-surface-weak);
+  color: var(--color-ink-soft);
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  line-height: 1.6;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
 }
 
-.library-artwork[data-artwork-variant='react'] {
-  background-image:
-    radial-gradient(
-      circle at 22% 48%,
-      color-mix(in srgb, var(--color-info) 30%, transparent) 0 2px,
-      transparent 3px
-    ),
-    radial-gradient(
-      circle at 78% 58%,
-      color-mix(in srgb, var(--color-accent) 26%, transparent) 0 2px,
-      transparent 3px
-    );
-  background-size:
-    34px 34px,
-    46px 46px;
+.filecard-badges > * > span {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
-.library-artwork[data-artwork-variant='svg'] {
-  background-image:
-    linear-gradient(130deg, color-mix(in srgb, var(--color-accent) 20%, transparent), transparent 58%),
-    radial-gradient(circle at 80% 30%, color-mix(in srgb, var(--color-ink) 14%, transparent) 0 3px, transparent 4px);
-  background-size: auto, 28px 28px;
+.filecard-badges .badge-warning {
+  border-color: var(--color-warning);
+  background: var(--color-warning-soft);
+  color: var(--color-warning);
 }
 
-.library-artwork[data-artwork-variant='mermaid'] {
-  background-image:
-    linear-gradient(160deg, color-mix(in srgb, var(--color-success) 16%, transparent), transparent 64%),
-    repeating-linear-gradient(
-      -35deg,
-      transparent 0,
-      transparent 13px,
-      color-mix(in srgb, var(--color-ink) 9%, transparent) 13px,
-      color-mix(in srgb, var(--color-ink) 9%, transparent) 14px
-    );
+.filecard-badges .badge-danger {
+  border-color: var(--color-danger);
+  background: var(--color-danger-soft);
+  color: var(--color-danger);
 }
 
-.library-artwork[data-artwork-variant='code'] {
-  background-image:
-    linear-gradient(120deg, color-mix(in srgb, var(--color-code-bg) 22%, transparent), transparent 70%),
-    repeating-linear-gradient(
-      0deg,
-      transparent 0,
-      transparent 13px,
-      color-mix(in srgb, var(--color-ink) 8%, transparent) 13px,
-      color-mix(in srgb, var(--color-ink) 8%, transparent) 14px
-    );
+.file-star {
+  display: grid;
+  width: 32px;
+  height: 32px;
+  flex: none;
+  place-items: center;
+  padding: 0;
+  border: 1px solid var(--color-line);
+  border-radius: var(--radius-control);
+  background: color-mix(in srgb, var(--color-surface) 93%, transparent);
+  color: var(--color-muted);
+  cursor: pointer;
 }
 
-.library-artwork[data-artwork-variant='csv'] {
-  background-image:
-    linear-gradient(115deg, color-mix(in srgb, var(--color-success) 14%, transparent), transparent 60%),
-    repeating-linear-gradient(
-      90deg,
-      transparent 0,
-      transparent 25px,
-      color-mix(in srgb, var(--color-ink) 12%, transparent) 25px,
-      color-mix(in srgb, var(--color-ink) 12%, transparent) 26px
-    ),
-    repeating-linear-gradient(
-      0deg,
-      transparent 0,
-      transparent 15px,
-      color-mix(in srgb, var(--color-ink) 12%, transparent) 15px,
-      color-mix(in srgb, var(--color-ink) 12%, transparent) 16px
-    );
+.file-star svg {
+  width: 16px;
+  height: 16px;
 }
 
-.library-artwork[data-artwork-variant='json'] {
-  background-image:
-    linear-gradient(115deg, color-mix(in srgb, var(--color-accent) 18%, transparent), transparent 58%),
-    repeating-linear-gradient(
-      90deg,
-      transparent 0,
-      transparent 19px,
-      color-mix(in srgb, var(--color-ink) 9%, transparent) 19px,
-      color-mix(in srgb, var(--color-ink) 9%, transparent) 20px
-    );
+.file-star:hover {
+  border-color: var(--color-line-strong);
+  color: var(--color-ink);
 }
 
-.library-artwork[data-artwork-variant='slides'] {
-  background-image:
-    linear-gradient(115deg, color-mix(in srgb, var(--color-primary) 18%, transparent), transparent 62%),
-    repeating-linear-gradient(
-      90deg,
-      transparent 0,
-      transparent 31px,
-      color-mix(in srgb, var(--color-ink) 8%, transparent) 31px,
-      color-mix(in srgb, var(--color-ink) 8%, transparent) 32px
-    );
+.file-star[aria-pressed='true'] {
+  border-color: var(--color-accent);
+  background: var(--color-tint);
+  color: var(--color-accent);
 }
 
-.library-artwork[data-artwork-variant='sketch'],
-.library-artwork[data-artwork-variant='board'] {
-  background-image:
-    linear-gradient(145deg, color-mix(in srgb, var(--color-warning) 15%, transparent), transparent 66%),
-    repeating-linear-gradient(
-      -50deg,
-      transparent 0,
-      transparent 17px,
-      color-mix(in srgb, var(--color-ink) 7%, transparent) 17px,
-      color-mix(in srgb, var(--color-ink) 7%, transparent) 18px
-    );
+.filecard-star {
+  position: absolute;
+  top: 8px;
+  right: 8px;
 }
 
-.library-artwork[data-artwork-variant='document'] {
-  background-image:
-    linear-gradient(115deg, color-mix(in srgb, var(--color-line-strong) 24%, transparent), transparent 62%),
-    repeating-linear-gradient(
-      0deg,
-      transparent 0,
-      transparent 17px,
-      color-mix(in srgb, var(--color-ink) 7%, transparent) 17px,
-      color-mix(in srgb, var(--color-ink) 7%, transparent) 18px
-    );
+.filecard-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-top: auto;
+  padding: 9px 13px;
+  border-top: 1px solid var(--color-line);
+  font-size: 12px;
+  color: var(--color-muted);
+}
+
+.filecard-owner {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+}
+
+.filecard-owner-label {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.filecard-foot-actions {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 4px;
+}
+
+.filecard-open {
+  display: grid;
+  width: 26px;
+  height: 26px;
+  place-items: center;
+  border-radius: var(--radius-control);
+  color: var(--color-muted);
+}
+
+.filecard-open:hover {
+  background: var(--color-surface-weak);
+  color: var(--color-ink);
+}
+
+.filecard-open svg {
+  width: 15px;
+  height: 15px;
+}
+
+.filecard-status {
+  display: inline-flex;
+  text-decoration: none;
+}
+
+/* ------------------------------------------------------------------ */
+/* List view: compact design rows with thumbnails                      */
+/* ------------------------------------------------------------------ */
+
+.library-page .listbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 12px;
+  padding: 12px 0;
+}
+
+.library-page .listbar-select {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  color: var(--color-muted);
+  cursor: pointer;
+}
+
+.library-page .listbar-meta {
+  margin-left: auto;
+}
+
+.library-page .curio-gallery-rows {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.fileRow {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  padding: 11px 0;
+  border-top: 1px solid var(--color-line);
+}
+
+.fileRow-check {
+  flex: none;
+  min-width: 20px;
+  min-height: 20px;
+}
+
+.fileRow-thumb {
+  display: block;
+  flex: none;
+  width: 83px;
+  overflow: hidden;
+  border: 1px solid var(--color-line);
+  border-radius: 4px;
+}
+
+.fileRow-thumb .library-artwork {
+  border-bottom: 0;
+  aspect-ratio: 1.55 / 1;
+}
+
+.fileRow-thumb .library-artwork-label {
+  display: none;
+}
+
+.fileRow-thumb .library-artwork-headline {
+  font-size: 11px;
+}
+
+.fileRow-main {
+  flex: 1;
+  min-width: 0;
+}
+
+.fileRow-name {
+  display: block;
+  overflow: hidden;
+  font-size: 15px;
+  font-weight: 650;
+  letter-spacing: -0.02em;
+  color: var(--color-ink);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  text-decoration: none;
+}
+
+.fileRow-name:hover {
+  color: var(--color-accent);
+}
+
+.fileRow-sub {
+  margin: 1px 0 0;
+  font-family: var(--font-mono);
+  font-size: 12px;
+  color: var(--color-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.fileRow-sub .artifact-folder-badge {
+  margin-left: 6px;
+}
+
+.fileRow-status {
+  display: inline-flex;
+  flex: none;
+  text-decoration: none;
+}
+
+.fileRow-chevron {
+  width: 17px;
+  height: 17px;
+  flex: none;
+  color: var(--color-faint);
+}
+
+/* Row quick-actions trigger stays a small menu button in both views. */
+.library-page .row-actions-trigger {
+  width: 30px;
+  height: 30px;
+  border: 1px solid transparent;
+  border-radius: var(--radius-control);
+  color: var(--color-muted);
+}
+
+.library-page .row-actions-trigger:hover {
+  border-color: var(--color-line);
+  background: var(--color-surface-weak);
+  color: var(--color-ink);
+}
+
+/* ------------------------------------------------------------------ */
+/* Offscreen deferral for long libraries (sizes follow the new cards)  */
+/* ------------------------------------------------------------------ */
+
+@media (prefers-reduced-motion: no-preference) {
+  .curio-gallery-grid > li:nth-child(n + 13) {
+    content-visibility: auto;
+    contain-intrinsic-block-size: auto 17rem;
+  }
+
+  .curio-gallery-rows > li:nth-child(n + 21) {
+    content-visibility: auto;
+    contain-intrinsic-block-size: auto 4.5rem;
+  }
 }
 
 /*
@@ -276,7 +937,7 @@
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .library-card {
+  .filecard {
     transition: none;
   }
 }

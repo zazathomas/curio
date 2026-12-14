@@ -247,6 +247,7 @@ test.describe('exact review-item handoff', () => {
     await page.goto(`/a/${doc.slug}?comment=${comment.id}`);
     const rail = page.getByRole('region', { name: 'Comments' });
     await expect(rail).toBeVisible();
+    await expect(rail.getByRole('heading', { name: 'Discussion' })).toBeVisible();
     const railButton = rail.locator(`[data-testid="review-item-handoff"][data-target-id="${comment.id}"]`);
     await expect(railButton).toHaveText('Copy for agent');
     await railButton.click();
