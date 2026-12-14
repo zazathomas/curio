@@ -581,6 +581,23 @@ export function ArtifactPage({ me }: ArtifactPageProps) {
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [artifact, version, commentsOpen, toggleComments, canEdit, isEditableType, editing, focusMode, exitFocusMode, exitEditMode, setEditing]);
 
+  /* Escape leaves an in-page Review/Share view, unless a dialog or menu inside it is open.
+     Declared before the page's early returns so the hook order never changes. */
+  useEffect(() => {
+    if (!proposalsOpen && !shareOpen) return;
+    const onKeyDown = (event: KeyboardEvent): void => {
+      if (event.key !== 'Escape') return;
+      if (document.querySelector('[role="dialog"], [role="menu"]')) return;
+      event.preventDefault();
+      setProposalsOpen(false);
+      setProposeIntent(false);
+      setProposalTargetId(null);
+      setShareOpen(false);
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [proposalsOpen, shareOpen, setProposalTargetId]);
+
   const hasRefreshSchedule = refreshSchedule !== null;
   useEffect(() => {
     if (!hasRefreshSchedule) return;
@@ -1678,6 +1695,10 @@ export function ArtifactPage({ me }: ArtifactPageProps) {
                 open={proposalsOpen}
                 startInComposer={proposeIntent}
                 targetProposalId={proposalTargetId}
+                onOpenComments={() => {
+                  closeInPageView();
+                  sideRail?.open('Comments', 'artifact:comments');
+                }}
                 onOpenChange={(next) => {
                   setProposalsOpen(next);
                   if (!next) {

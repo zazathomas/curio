@@ -4,6 +4,8 @@ export interface DiffViewProps {
   unified: string;
   view?: 'unified' | 'side-by-side';
   file?: string;
+  /** `table` (default) is the dense inline diff; `patch` renders the coloured review patch lines. */
+  variant?: 'table' | 'patch';
 }
 
 interface DiffRow {
@@ -49,7 +51,7 @@ function parseUnifiedPatch(patch: string): DiffRow[] {
 }
 
 /** Unified and side-by-side diff renderer (VS-4). */
-export function DiffView({ unified, view = 'unified', file }: DiffViewProps) {
+export function DiffView({ unified, view = 'unified', file, variant = 'table' }: DiffViewProps) {
   const [mode, setMode] = useState<'unified' | 'side-by-side'>(view);
   const rows = useMemo(() => parseUnifiedPatch(unified), [unified]);
 
@@ -81,6 +83,30 @@ export function DiffView({ unified, view = 'unified', file }: DiffViewProps) {
     }
     return out;
   }, [rows]);
+
+  if (variant === 'patch') {
+    if (unified.trim().length === 0) {
+      return <p className="review-patch__empty">No textual changes.</p>;
+    }
+    return (
+      <div className="review-patch__lines">
+        {rows.map((row, index) =>
+          row.kind === 'header' ? (
+            <p key={index} className="review-patch__hunk">
+              {row.text}
+            </p>
+          ) : (
+            <pre key={index} className="review-patch__line" data-kind={row.kind}>
+              <span aria-hidden="true" className="review-patch__sign">
+                {row.kind === 'add' ? '+' : row.kind === 'remove' ? '-' : ' '}
+              </span>
+              {row.text || ' '}
+            </pre>
+          ),
+        )}
+      </div>
+    );
+  }
 
   if (unified.trim().length === 0) {
     return <p className="border border-[var(--color-line)] bg-[var(--color-surface)] p-4 text-sm text-[var(--color-muted)]">No textual changes.</p>;

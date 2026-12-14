@@ -1,6 +1,5 @@
 import { useEffect, useLayoutEffect, useRef, useState, type RefObject } from 'react';
 import { useSwipe } from '../lib/touch';
-import { useMediaQuery } from './Layout';
 import { ApiError, api, type ProposalRenderDoc } from '../lib/api';
 import {
   CHECK_VIEWPORTS,
@@ -34,6 +33,9 @@ import {
 
 type Side = 'base' | 'staged';
 
+/** How the review shows a proposal: both rendered sides, one side, or the textual changes. */
+export type ProposalViewMode = 'both' | 'current' | 'proposed' | 'changes';
+
 type SideState =
   | { phase: 'loading' }
   | { phase: 'ready'; source: CheckFrameSource; contentSha256: string }
@@ -57,6 +59,7 @@ function position(value: number | undefined): number | null {
 function ComparisonFrame({
   side,
   label,
+  tone = 'muted',
   state,
   frameStatus,
   frameError,
@@ -65,6 +68,8 @@ function ComparisonFrame({
 }: {
   side: Side;
   label: string;
+  /** `accent` marks the proposed/merged side; the current side stays quiet. */
+  tone?: 'muted' | 'accent';
   state: SideState;
   frameStatus: 'starting' | 'ready';
   frameError: FrameError | null;
@@ -93,16 +98,18 @@ function ComparisonFrame({
   }, [width, source]);
   return (
     <figure
-      className="min-w-0 space-y-1"
+      className="review-frame min-w-0 space-y-1"
       aria-labelledby={`proposal-comparison-${side}-heading`}
       data-testid={`proposal-comparison-${side}`}
+      data-side={side}
       data-state={state.phase}
     >
       <figcaption
         id={`proposal-comparison-${side}-heading`}
-        className="flex flex-wrap items-baseline justify-between gap-x-2 gap-y-0.5"
+        className="review-figcaption flex flex-wrap items-baseline justify-between gap-x-2 gap-y-0.5"
+        data-tone={tone}
       >
-        <span className="font-mono text-[11px] uppercase tracking-[0.12em] text-[var(--color-ink)]">{label}</span>
+        <span className="review-figcaption__label">{label}</span>
         {state.phase === 'ready' ? (
           <span className="font-mono text-[11px] text-[var(--color-muted)]" data-testid={`proposal-comparison-digest-${side}`}>
             sha256:{shortDigest(state.contentSha256)}
@@ -239,18 +246,27 @@ export function ProposalComparison({
   baseVersion,
   comparison,
   onAvailability,
+  mode = 'both',
+  onModeChange,
+  currentLabel = 'Current',
+  proposedLabel = 'Proposed',
 }: {
   slug: string;
   proposalId: string;
   baseVersion: number;
   comparison: ProposalComparisonData | null;
   onAvailability: (value: 'loading' | 'ready' | 'failed') => void;
+  /** Controlled by the review intro's Both / Current / Proposed / Changes switch. */
+  mode?: ProposalViewMode;
+  onModeChange?: (mode: ProposalViewMode) => void;
+  /** `Original` once the proposal is decided; the base version is immutable then. */
+  currentLabel?: string;
+  /** `Merged · vN` on a merged proposal. */
+  proposedLabel?: string;
 }) {
-  const singlePreview = useMediaQuery('(max-width: 639px), (any-pointer: coarse) and (max-width: 1023.98px)');
-  const [choice, setChoice] = useState<'both' | 'base' | 'staged' | 'changes' | null>(null);
-  const mode = choice ?? (singlePreview ? 'staged' : 'both');
-  const swipe = useSwipe((direction) => setChoice(direction > 0 ? 'staged' : 'base'));
-  const [expanded, setExpanded] = useState(false);
+  const resolvedMode: 'both' | 'base' | 'staged' | 'changes' =
+    mode === 'current' ? 'base' : mode === 'proposed' ? 'staged' : mode;
+  const swipe = useSwipe((direction) => onModeChange?.(direction > 0 ? 'proposed' : 'current'));
   const [base, setBase] = useState<SideState>({ phase: 'loading' });
   const [staged, setStaged] = useState<SideState>({ phase: 'loading' });
   const seqRef = useRef(0);
@@ -368,11 +384,11 @@ export function ProposalComparison({
           id="proposal-comparison-heading"
           className="font-mono text-[11px] uppercase tracking-[0.12em] text-[var(--color-muted)]"
         >
-          Exact base vs proposed output
+          Current vs proposed output
         </h4>
         <p className="text-xs text-[var(--color-muted)]">
           Both sides are the exact stored snapshots, rendered together in separate sandboxes. The live version is never
-          substituted for the base. {DENIED_CAPABILITIES_NOTE}
+          substituted for the current version. {DENIED_CAPABILITIES_NOTE}
         </p>
       </div>
 
@@ -394,37 +410,16 @@ export function ProposalComparison({
         )}
       </div>
 
-      <div className="rs-modes" role="group" aria-label="Comparison view">
-        {(['both', 'base', 'staged', 'changes'] as const).map((value) => (
-          <button type="button" key={value} className="rs-tab" aria-pressed={mode === value}
-            onClick={() => {
-              setChoice(value);
-              if (value === 'changes') {
-                requestAnimationFrame(() => document.getElementById('proposal-source')?.focus());
-              }
-            }}>
-            {{ both: 'Both', base: 'Base', staged: 'Proposed', changes: 'Changes' }[value]}
-          </button>
-        ))}
-        <button type="button" className="rs-secondary" aria-pressed={expanded} onClick={(event) => {
-          const controls = event.currentTarget.parentElement;
-          setExpanded(!expanded);
-          if (mode === 'changes') setChoice('staged');
-          requestAnimationFrame(() => controls?.scrollIntoView({ block: 'start' }));
-        }}>
-          {expanded ? 'Collapse' : 'Expand'} comparison
-        </button>
-      </div>
-      {mode !== 'changes' && (
+      {resolvedMode !== 'changes' ? (
         <div {...swipe} className="touch-only compare-swipe touch-swipe" data-testid="comparison-swipe">
-          <span aria-hidden="true">←</span> Swipe here to compare base and proposal <span aria-hidden="true">→</span>
+          <span aria-hidden="true">←</span> Swipe here to compare current and proposed <span aria-hidden="true">→</span>
         </div>
-      )}
-      <div className="rs-sides grid gap-4 lg:grid-cols-2" data-testid="proposal-comparison-sides"
-        data-mode={mode} data-expanded={expanded}>
+      ) : null}
+      <div className="review-compare" data-testid="proposal-comparison-sides" data-mode={resolvedMode}>
         <ComparisonFrame
           side="base"
-          label={`Base v${baseVersion}`}
+          label={`${currentLabel} · v${baseVersion}`}
+          tone="muted"
           state={base}
           frameStatus={baseStatus}
           frameError={baseError}
@@ -433,7 +428,8 @@ export function ProposalComparison({
         />
         <ComparisonFrame
           side="staged"
-          label="Proposed"
+          label={proposedLabel}
+          tone="accent"
           state={staged}
           frameStatus={stagedStatus}
           frameError={stagedError}
@@ -442,6 +438,9 @@ export function ProposalComparison({
         />
       </div>
 
+      <details className="review-technical" data-testid="proposal-technical">
+        <summary>Technical details</summary>
+        <div className="review-technical__body">
       <div className="grid gap-3 lg:grid-cols-2" data-testid="proposal-comparison-metadata">
         <section
           className="rs-panel min-w-0"
@@ -640,6 +639,8 @@ export function ProposalComparison({
           ) : null}
         </section>
       ) : null}
+        </div>
+      </details>
     </section>
   );
 }

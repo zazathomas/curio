@@ -587,3 +587,52 @@ describe('proposals drawer linked proposal', () => {
     expect(drawer).toContain("if (targetProposalId) setSelected(targetProposalId);");
   });
 });
+
+describe('in-page proposals review', () => {
+  const view = read('src/components/ProposalsDrawer.tsx');
+  const css = read('src/components/review.css');
+  const comparison = read('src/components/ProposalComparison.tsx');
+
+  it('renders inline in the workspace view: no dialog, portal or overlay', () => {
+    expect(view).not.toMatch(/Dialog\.(?:Root|Portal|Overlay|Content|Close|Title)/);
+    expect(view).not.toContain('@radix-ui/react-dialog');
+    expect(view).toContain('data-testid="proposals-drawer"');
+    expect(view).not.toMatch(/curio-drawer-in-right|curio-overlay-in/);
+  });
+
+  it('keeps the back control, compact selector and composer toggle', () => {
+    expect(view).toContain('Back to artifact');
+    expect(view).toContain('onClick={() => onOpenChange(false)}');
+    expect(view).toContain('data-testid="proposals-count"');
+    expect(view).toContain('data-testid="propose-toggle"');
+    expect(view).toContain('className="review-proposal-list"');
+  });
+
+  it('renders the intro, the Both/Current/Proposed/Changes switch, the patch and the decision bar', () => {
+    expect(view).toContain('className="reviewIntro"');
+    expect(view).toContain('label="Comparison view"');
+    expect(view).toContain("{ value: 'both', label: 'Both' }");
+    expect(view).toContain("{ value: 'changes', label: 'Changes' }");
+    expect(view).toContain("const currentLabel = decided ? 'Original' : 'Current';");
+    expect(view).toContain('data-testid="proposal-diff"');
+    expect(view).toContain('variant="patch"');
+    expect(view).toContain('className="decision"');
+    expect(view).toContain('Your decision');
+    expect(view).toContain('Accept &amp; merge');
+    expect(view).toContain('data-testid="proposal-discussion"');
+    // Metadata stays behind one collapsed technical-details disclosure.
+    expect(comparison).toContain('data-testid="proposal-technical"');
+    expect(comparison).not.toContain('aria-label="Comparison view"');
+  });
+
+  it('draws the exact patch and the responsive comparison from the review stylesheet', () => {
+    for (const tint of ['#ddf4e4', '#135532', '#fce4df', '#80250e']) {
+      expect(css).toContain(tint);
+    }
+    expect(css).toContain(":root[data-theme='dark'] .review-patch");
+    expect(css).toContain(":root[data-theme='high-contrast'] .review-patch");
+    expect(css).toMatch(/\.review-compare\[data-mode='both'\]\s*\{[^}]*grid-template-columns:\s*repeat\(2, minmax\(0, 1fr\)\)/);
+    expect(css).toMatch(/@media \(max-width: 720px\)[\s\S]{0,200}\.review-compare\[data-mode='both'\]/);
+    expect(css).toMatch(/\.review-compare\[data-mode='base'\][\s\S]{0,200}max-width: 760px/);
+  });
+});

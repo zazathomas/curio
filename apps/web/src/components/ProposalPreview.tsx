@@ -15,7 +15,7 @@ import {
 import { CHECK_PRIMARY, CHECK_SECONDARY, CheckPreview, CheckReport, RecordedRunRow } from './BrowserChecks';
 import { useToast } from './ToastProvider';
 import { useAnnounce } from './LiveAnnouncer';
-import { ProposalComparison } from './ProposalComparison';
+import { ProposalComparison, type ProposalViewMode } from './ProposalComparison';
 import type { ProposalComparison as ProposalComparisonData } from '../lib/proposalComparison';
 
 /**
@@ -50,16 +50,25 @@ export function ProposalPreview({
   canRun,
   comparison,
   onAvailability,
+  mode = 'both',
+  onModeChange,
+  currentLabel = 'Current',
+  proposedLabel = 'Proposed',
 }: {
   slug: string;
   proposalId: string;
-  /** The proposal's base version, labelled on the base side so the reviewer sees which exact version it is. */
+  /** The proposal's base version, labelled on the current side so the reviewer sees which exact version it is. */
   baseVersion: number;
   /** Reviewers (editor or above) may run and record; the server enforces the same rule. */
   canRun: boolean;
   /** Bounded comparison metadata from the same diff read (null when an older server omitted it). */
   comparison: ProposalComparisonData | null;
   onAvailability: (value: 'loading' | 'ready' | 'failed') => void;
+  /** The intro switch's rendered-comparison mode, shared with the review view. */
+  mode?: ProposalViewMode;
+  onModeChange?: (mode: ProposalViewMode) => void;
+  currentLabel?: string;
+  proposedLabel?: string;
 }) {
   const toast = useToast();
   const announce = useAnnounce();
@@ -213,7 +222,17 @@ export function ProposalPreview({
         </h4>
       </div>
 
-      <ProposalComparison slug={slug} proposalId={proposalId} baseVersion={baseVersion} comparison={comparison} onAvailability={onAvailability} />
+      <ProposalComparison
+        slug={slug}
+        proposalId={proposalId}
+        baseVersion={baseVersion}
+        comparison={comparison}
+        onAvailability={onAvailability}
+        mode={mode}
+        onModeChange={onModeChange}
+        currentLabel={currentLabel}
+        proposedLabel={proposedLabel}
+      />
 
       <div className="space-y-2 border-t border-[var(--color-line)] pt-3" data-testid="proposal-checks">
         <p className="font-mono text-[11px] uppercase tracking-[0.12em] text-[var(--color-muted)]">Startup checks · proposed output</p>
