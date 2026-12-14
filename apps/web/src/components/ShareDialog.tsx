@@ -1,12 +1,12 @@
-import { useEffect, useRef, useState } from 'react';
-import { useMediaQuery } from './Layout';
-import { useWorkspaceFocus } from '../lib/workspaceFocus';
+import { useEffect, useMemo, useRef, useState } from 'react';
+import { ArrowUpRight, Lock, Send, X } from 'lucide-react';
 import { CurioSelect } from './CurioSelect';
-import * as Dialog from '@radix-ui/react-dialog';
+import { Avatar } from './ui';
+import { ArtifactArtwork } from './LibraryArtwork';
 import type { InviteDelivery } from '@curio/shared/schemas';
 import { api, ApiError, type ArtifactView, type GrantSummary } from '../lib/api';
 import { expiryBadge, expiryBadgeClass } from '../lib/expiry';
-// The share view reuses the review surface's shared .rs-* action shapes.
+// The share view reuses the review surface's shared design tokens and `.rs-*` chrome.
 import './review.css';
 import './share.css';
 
@@ -46,7 +46,7 @@ const ROLE_HINTS: Record<string, string> = {
   co_owner: 'Full control: public link, locks, grants and deletion.',
 };
 
-/** Human label for the artifact type shown in the share context header. */
+/** Human label for the artifact type shown on the preview card. */
 const TYPE_LABELS: Record<string, string> = {
   'text/html': 'HTML',
   'application/vnd.curio.react': 'React',
@@ -58,13 +58,20 @@ const TYPE_LABELS: Record<string, string> = {
   'application/json': 'JSON',
   'text/plain': 'Text',
   'application/vnd.curio.slides': 'Slides',
-  'application/vnd.excalidraw+json': 'Excalidraw',
+  'application/vnd.curio.excalidraw+json': 'Excalidraw',
   'application/vnd.curio.board+json': 'Board',
 };
 
 function typeLabel(type: string | null | undefined): string {
   if (!type) return 'Artifact';
   return TYPE_LABELS[type] ?? type;
+}
+
+/** Display name for an address: the local part's first word, capitalised. */
+function personFirstName(email: string): string {
+  const local = email.trim().split('@')[0] ?? email;
+  const first = local.split(/[._-]+/).find((part) => part.length > 0) ?? local;
+  return first.charAt(0).toUpperCase() + first.slice(1);
 }
 
 /** Mirror of the server's default: SSO-only domains and SSO-only modes get the notice. */
@@ -86,12 +93,19 @@ function customExpiryIso(value: string): string | undefined {
   return parsed.toISOString();
 }
 
-/** Share dialog (WEB-4): invites, grant list, public link, agent share lock, capabilities. */
+/**
+ * Share view (WEB-4): invites, grant list, public link and governance.
+ *
+ * Rendered inline in the artifact workspace (`data-workspace-view="share"`), so the reader
+ * keeps the artifact header and returns with View, Close sharing or Escape. The invitation
+ * leads; public access and the remaining governance controls live in a separate collapsed
+ * section that only owners/co-owners (the `manage` capability) ever receive.
+ */
 export function ShareDialog({ artifact, onClose }: ShareDialogProps) {
   const { slug, storage_mode: storageMode } = artifact;
-  const focus = useWorkspaceFocus('share-button');
-  const desktop = useMediaQuery('(min-width: 920px)');
   const requestId = useRef(0);
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
   const [access, setAccess] = useState<'loading' | 'ready' | 'failed' | 'denied'>('loading');
   const [inherited, setInherited] = useState(false);
   const [manage, setManage] = useState(false);
@@ -167,6 +181,18 @@ export function ShareDialog({ artifact, onClose }: ShareDialogProps) {
     return () => { requestId.current += 1; };
   }, [slug]);
 
+  /* Escape returns to the artifact, exactly like the dialog this view replaced. A Radix
+     popup (role/duration menus) marks the event as handled, so it closes only the popup. */
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent): void => {
+      if (event.key !== 'Escape' || event.defaultPrevented) return;
+      event.preventDefault();
+      onCloseRef.current();
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, []);
+
   /** Shared grant path; the access window applies to email invites and group grants alike. */
   const submitGrant = async (emails: string[], groups: string[]): Promise<void> => {
     if (access !== 'ready' || busy || (!manage && role === 'co_owner')) return;
@@ -231,16 +257,6 @@ export function ShareDialog({ artifact, onClose }: ShareDialogProps) {
   const emailDomain = email.trim().toLowerCase().split('@')[1] ?? '';
   const emailSsoOnly = emailDomain.length > 0 && deliveryView.sso_domains.includes(emailDomain);
   const deliverySelectable = deliveryView.options.length > 1 && deliveryView.override_allowed && !emailSsoOnly;
-  const deliveryHint =
-    emailDefaultDelivery === null
-      ? null
-      : emailSsoOnly
-        ? `${emailDomain} accounts sign in with single sign-on; no link is emailed.`
-        : deliverySelectable
-          ? null
-          : emailDefaultDelivery === 'sso'
-            ? 'Invitees sign in with single sign-on; no link is emailed.'
-            : 'Invitees receive a single-use sign-in link by email.';
 
   const inviteEmail = async (event: React.FormEvent): Promise<void> => {
     event.preventDefault();
@@ -397,459 +413,541 @@ export function ShareDialog({ artifact, onClose }: ShareDialogProps) {
   const activeGrants = grants.filter((grant) =>
     (grant.status === 'active' || grant.status === 'pending') && (grant.expires_at === null || grant.expires_at > Date.now()));
   const workspace = isTemplate && templateVisibility === 'workspace';
-  const accessLabels = [publicLink && 'Public link on', inherited && 'Inherited folder access', workspace && 'Workspace template'].filter(Boolean);
   const roleHint = role === 'editor' && !editorsCanInvite
     ? 'Publishes edits and reviews proposals. Invitations are disabled by policy.'
     : ROLE_HINTS[role] ?? ROLE_HINTS.viewer;
 
+  /* Quick picks: people already on the artifact, minus the address being typed. Inviting one
+     again is how their role or access window is changed. */
+  const suggestions = useMemo(() => {
+    const typed = email.trim().toLowerCase();
+    const seen = new Set<string>();
+    return activeGrants
+      .filter((grant) => grant.principal_kind === 'email')
+      .map((grant) => grant.principal.trim().toLowerCase())
+      .filter((address) => {
+        if (!address || address === typed || seen.has(address)) return false;
+        seen.add(address);
+        return true;
+      })
+      .slice(0, 5)
+      .map((address) => ({ email: address, name: personFirstName(address) }));
+  }, [activeGrants, email]);
+
+  const eyebrowLabel =
+    access !== 'ready'
+      ? 'Access unavailable'
+      : changingLink
+        ? 'Updating public access'
+        : publicLink
+          ? 'Public link on'
+          : 'Private';
+  const headNote =
+    access !== 'ready'
+      ? 'Access details could not be confirmed yet.'
+      : changingLink
+        ? 'Confirming the new public access setting…'
+        : publicLink
+          ? 'Anyone with the link can open this artifact.'
+          : inherited
+            ? 'Only invited people and everyone with folder access can open this artifact.'
+            : 'Only invited people can open this artifact.';
+
+  /* AUTH-7 delivery override: owners pick it in governance; a non-manager who may still
+     override gets the same control beside the invitation instead. */
+  const deliveryField = deliverySelectable ? (
+    <div className="share-field">
+      <label htmlFor="share-delivery">Recipient signs in with</label>
+      <CurioSelect
+        id="share-delivery"
+        aria-label="Recipient signs in with"
+        value={deliveryChoice ?? emailDefaultDelivery ?? 'sso'}
+        onChange={(val) => setDeliveryChoice(val as InviteDelivery)}
+        data-testid="share-delivery"
+        options={deliveryView.options.map((option) => ({ value: option, label: DELIVERY_LABELS[option] }))}
+        className="w-full text-sm"
+      />
+    </div>
+  ) : null;
+
   return (
-    <Dialog.Root
-      open={true}
-      onOpenChange={(next) => {
-        if (!next) onClose();
-      }}
-    >
-      <Dialog.Portal>
-        <Dialog.Overlay className="curio-overlay-in fixed inset-0 z-40 bg-black/40" />
-        <Dialog.Content
-          aria-describedby={undefined}
-          {...focus}
-          data-testid="share-dialog"
-          className="curio-overlay-shadow rs-share safe-bottom fixed left-1/2 top-1/2 z-50 w-[min(64rem,calc(100vw-1.5rem))] -translate-x-1/2 -translate-y-1/2 focus:outline-none"
-        >
-          <header className="rs-share-head">
-            <div className="rs-drawer-head-text">
-              <p className="rs-eyebrow">Access</p>
-              <Dialog.Title className="rs-share-title">Share artifact</Dialog.Title>
-              <p className="rs-share-context" data-testid="share-artifact-context">
-                <strong data-testid="share-artifact-title" title={artifact.title}>{artifact.title}</strong>
-                <span>{typeLabel(artifact.type)} · current v{artifact.current_version}</span>
-                {access === 'ready' && (
-                  <span className="rs-chip">{changingLink ? 'Updating public access…' : accessLabels.join(' · ') || 'Invite only'}</span>
-                )}
-              </p>
-            </div>
-            <Dialog.Close asChild>
-              <button type="button" className="rs-secondary" data-touch-target>
-                Close
-              </button>
-            </Dialog.Close>
-          </header>
-          {access === 'loading' && <p role="status" className="p-4">Checking access…</p>}
-          {access === 'denied' && <p role="alert" className="p-4">You do not have permission to invite people.</p>}
-          {access === 'failed' && (
-            <div className="rs-error m-4" role="alert">
-              Unable to verify access. <button type="button" className="underline" onClick={() => void refresh()}>Retry</button>
-            </div>
-          )}
-          {access === 'ready' && <>
-            {error ? <p className="rs-error" role="alert">{error}</p> : notice ? <p className="rs-notice" role="status">{notice}</p> : null}
-          <div className="rs-share-body curio-scrollbar">
-            <div className={manage ? 'rs-share-grid' : 'rs-share-invitations'}>
-              <div className="rs-share-main">
-                <section className="rs-card" aria-labelledby="share-invite-heading">
-                  <h2 id="share-invite-heading" className="rs-card-title">
-                    Invite people
-                  </h2>
-                  <p className="rs-card-note">
-                    Choose a role and access duration for each invitation.
-                  </p>
-
-        {/* noValidate: an empty or malformed address must surface our inline error,
-            not the browser's tooltip, so the feedback is identical in every theme. */}
-        <form id="share-invite-form" className="rs-invite-grid" noValidate onSubmit={(event) => void inviteEmail(event)}>
-          <div className="rs-field rs-field-wide">
-            <label htmlFor="share-email">
-              Invite by email
-            </label>
-            <input
-              id="share-email"
-              type="email"
-              value={email}
-              onChange={(event) => {
-                setEmail(event.target.value);
-                setEmailError(null);
-              }}
-              placeholder="teammate@example.com"
-              aria-invalid={emailError ? true : undefined}
-              aria-describedby={emailError ? 'share-email-error' : undefined}
-              autoFocus
-              className={`rs-input ${emailError ? '!border-[var(--color-danger)]' : ''}`}
-            />
-            {emailError ? (
-              <p id="share-email-error" role="alert" className="rs-hint !text-[var(--color-danger)]">
-                {emailError}
-              </p>
-            ) : null}
-          </div>
-          <div className="rs-field">
-            <label htmlFor="share-role">
-              Role
-            </label>
-            <CurioSelect
-              id="share-role"
-              aria-label="Role"
-              value={role}
-              onChange={(val) => setRole(val)}
-              options={[
-                { value: 'viewer', label: 'Viewer' },
-                { value: 'contributor', label: 'Contributor' },
-                { value: 'editor', label: 'Editor' },
-                ...(manage ? [{ value: 'co_owner', label: 'Co-owner' }] : []),
-              ]}
-              className="w-full py-2 text-sm"
-            />
-          </div>
-          <div className="rs-field">
-            <label htmlFor="share-duration">
-              Access duration
-            </label>
-            <CurioSelect
-              id="share-duration"
-              aria-label="Access duration"
-              value={duration}
-              onChange={(val) => setDuration(val)}
-              data-testid="share-duration"
-              options={[
-                ...DURATIONS.map((option) => ({ value: option.id, label: option.label })),
-                { value: 'custom', label: 'Custom date…' },
-              ]}
-              className="w-full py-2 text-sm"
-            />
-          </div>
-          {duration === 'custom' ? (
-            <div className="rs-field rs-field-wide">
-              <label htmlFor="share-expiry">
-                Expires at
-              </label>
-              <input
-                id="share-expiry"
-                type="datetime-local"
-                value={customExpiry}
-                onChange={(event) => setCustomExpiry(event.target.value)}
-                data-testid="share-expiry-custom"
-                className="rs-input"
-              />
-            </div>
-          ) : null}
-          {deliverySelectable ? (
-            <div className="rs-field rs-field-wide">
-              <label htmlFor="share-delivery">
-                Recipient signs in with
-              </label>
-              <CurioSelect
-                id="share-delivery"
-                aria-label="Recipient signs in with"
-                value={deliveryChoice ?? emailDefaultDelivery ?? 'sso'}
-                onChange={(val) => setDeliveryChoice(val as InviteDelivery)}
-                data-testid="share-delivery"
-                options={deliveryView.options.map((option) => ({ value: option, label: DELIVERY_LABELS[option] }))}
-                className="w-full py-2 text-sm"
-              />
-            </div>
-          ) : null}
-        </form>
-        <p className="rs-role-hint" data-testid="share-role-hint">
-          <strong>{role === 'co_owner' ? 'Co-owner' : role.charAt(0).toUpperCase() + role.slice(1)}:</strong> {roleHint}
-        </p>
-        <div className="rs-invite-actions">
-          <button
-            type="submit"
-            form="share-invite-form"
-            disabled={busy}
-            className="rs-primary"
-            data-touch-target
-          >
-            Invite
-          </button>
-          <p className="rs-hint">
-            Time-bounded grants close automatically when they expire, including any open live streams.
-            {deliveryHint ? ` ${deliveryHint}` : ''}
+    <div className="rs-share" data-testid="share-dialog">
+      <div className="shareStage">
+        <div className="shareSample" data-testid="share-preview">
+          <ArtifactArtwork artifact={artifact} />
+          <h2 className="shareSample__title" title={artifact.title}>{artifact.title}</h2>
+          <p className="shareSample__desc">
+            {typeLabel(artifact.type)} artifact · version {artifact.current_version}
           </p>
-        </div>
-                </section>
-
-                <section className="rs-card" aria-labelledby="share-group-heading">
-                  <h2 id="share-group-heading" className="rs-card-title">
-                    Share with a group
-                  </h2>
-                  <p className="rs-card-note">
-                    Every current and future member of the group gets this role; removing a member revokes
-                    access immediately.
-                  </p>
-        <form className="mt-3 flex flex-col gap-2 sm:flex-row sm:items-end" onSubmit={(event) => void inviteGroup(event)}>
-          <div className="rs-field flex-1">
-            <label htmlFor="share-group">Group name</label>
-            <input
-              id="share-group"
-              value={groupName}
-              onChange={(event) => {
-                setGroupName(event.target.value);
-                setGroupError(null);
-              }}
-              placeholder="engineering"
-              aria-invalid={groupError ? true : undefined}
-              aria-describedby={groupError ? 'share-group-error' : undefined}
-              className={`rs-input ${groupError ? '!border-[var(--color-danger)]' : ''}`}
-            />
-            {groupError ? (
-              <p id="share-group-error" role="alert" className="rs-hint !text-[var(--color-danger)]">
-                {groupError}
-              </p>
-            ) : null}
-          </div>
-          <button type="submit" disabled={busy} className="rs-secondary" data-touch-target>
-            Add group
+          <button type="button" className="btn btn-soft shareSample__view" onClick={onClose} data-touch-target>
+            View v{artifact.current_version}
+            <ArrowUpRight aria-hidden="true" />
           </button>
-        </form>
-                </section>
+        </div>
 
-                <section className="rs-card" aria-labelledby="share-people-heading" data-testid="share-people">
-                  <h2 id="share-people-heading" className="rs-card-title">
-                    People with access
-                  </h2>
-                  <p className="rs-card-note">
-                    {!changingLink && publicLink && 'Anyone with the link can view the current version. '}
-                    {inherited && 'Access is also inherited from a folder. '}
-                    {workspace && 'Signed-in workspace members can read this template. '}
-                    {activeGrants.length ? 'Direct invitations and group grants are listed below.' : 'No direct invitations.'}
-                  </p>
-        <ul className="rs-people">
-          {activeGrants.map((grant) => {
-              const badge = expiryBadge(grant.expires_at);
-              return (
-                <li key={grant.id}>
-                  <span className="rs-people-name">
-                    {grant.principal_kind === 'group'
-                      ? `group: ${grant.principal_name}`
-                      : grant.principal}
-                  </span>
-                  <span className="rs-chip">{grant.role}</span>
-                  <span className={`border px-2 py-0.5 font-mono text-xs ${grant.status === 'active' ? 'border-[var(--color-success)] bg-[var(--color-success-soft)] text-[var(--color-success)]' : grant.status === 'expired' ? 'border-[var(--color-danger)] bg-[var(--color-danger-soft)] text-[var(--color-danger)]' : 'border-[var(--color-warning)] bg-[var(--color-warning-soft)] text-[var(--color-warning)]'}`}>
-                    {grant.status}
-                  </span>
-                  {badge ? (
-                    <span
-                      className={`border px-2 py-0.5 font-mono text-xs ${expiryBadgeClass(badge.tone)}`}
-                      title={badge.title}
-                      data-testid="grant-expiry-badge"
-                    >
-                      {badge.label}
-                    </span>
-                  ) : null}
-                  {manage && <button type="button" onClick={() => void revoke(grant)} className="rs-revoke" data-touch-target>
-                    Revoke
-                  </button>}
-                </li>
-              );
-            })}
-        </ul>
-                </section>
-              </div>
-
-              {manage && <aside className="rs-share-side" aria-label="Advanced access controls">
-                <details className="rs-advanced" data-testid="share-advanced" open={desktop}>
-                  <summary>Advanced access controls</summary>
-        <div className="rs-advanced-body">
-          <label className="rs-option" data-disabled={!publicLink || busy ? 'true' : 'false'}>
-            <input
-              type="checkbox"
-              checked={publicNoticeEnabled}
-              disabled={!publicLink || busy}
-              data-testid="public-notice-toggle"
-              onChange={async (event) => {
-                const next = event.target.checked;
-                const previous = publicNoticeEnabled;
-                setPublicNoticeEnabled(next);
-                setError(null);
-                try {
-                  await api.setPublicNotice(slug, next);
-                } catch (err) {
-                  setPublicNoticeEnabled(previous);
-                  setError(err instanceof ApiError ? err.message : 'Could not update the public safety notice.');
-                }
-              }}
-            />
-            <span className="rs-option-text">
-              <span className="rs-option-title">Show public safety notice</span>
-              <span className="rs-option-desc">
-                Display the unverified-content and sandbox notice to visitors of this public artifact.
-              </span>
-            </span>
-          </label>
-          <label className="rs-option" data-disabled={publicLinkDisabled ? 'true' : 'false'}>
-            <input
-              type="checkbox"
-              checked={publicLink}
-              disabled={publicLinkDisabled}
-              onChange={(event) => void togglePublic(event.target.checked)}
-            />
-            <span className="rs-option-text">
-              <span className="rs-option-title">Public link</span>
-              <span className="rs-option-desc">
-                {policyPublicLinks
-                  ? 'Anyone with the link can view the current version. Comments and downloads are limited.'
-                  : 'Disabled by operator policy (POLICY_PUBLIC_LINKS=false).'}
-              </span>
-            </span>
-          </label>
-          <label className="rs-option" data-disabled={embedDisabled ? 'true' : 'false'}>
-            <input
-              type="checkbox"
-              checked={embedEnabled}
-              disabled={embedDisabled}
-              data-testid="embed-toggle"
-              onChange={(event) => void toggleEmbed(event.target.checked)}
-            />
-            <span className="rs-option-text">
-              <span className="rs-option-title">Allow embedding on approved sites</span>
-              <span className="rs-option-desc">
-                {embedAncestors.length === 0
-                  ? 'Disabled by the operator (EMBED_FRAME_ANCESTORS is empty).'
-                  : publicLink
-                    ? `Widens frame-ancestors to ${embedAncestors.join(', ')} for this public artifact. Sandbox flags and CSP stay unchanged.`
-                    : 'Turn on public access for this artifact first.'}
-              </span>
-            </span>
-          </label>
-          <div>
+        <section className="sharing" aria-labelledby="share-view-title" data-testid="share-panel">
+          <header className="shareHead">
+            <div className="shareHead__text">
+              <p className="eyebrow" data-testid="share-artifact-context">
+                <Lock aria-hidden="true" />
+                {eyebrowLabel} · v{artifact.current_version}
+              </p>
+              <h2 id="share-view-title" className="shareHead__title">
+                Share{' '}
+                <span className="shareHead__title-text" data-testid="share-artifact-title" title={artifact.title}>
+                  {artifact.title}
+                </span>
+              </h2>
+              <p className="shareHead__note">{headNote}</p>
+            </div>
             <button
               type="button"
-              disabled={!embedEnabled}
-              onClick={() => void copyEmbedSnippet()}
-              data-testid="embed-copy"
-              className="rs-secondary mt-1 text-xs"
+              className="btn btn-icon btn-ghost shareHead__close"
+              aria-label="Close sharing"
+              title="Close sharing"
+              onClick={onClose}
               data-touch-target
             >
-              Copy embed snippet
+              <X aria-hidden="true" />
             </button>
-            {embedSnippet ? (
-              <pre className="rs-snippet">{embedSnippet}</pre>
-            ) : null}
-          </div>
-          <label className="rs-option">
-            <input type="checkbox" checked={shareLock} onChange={(event) => void toggleLock(event.target.checked)} />
-            <span className="rs-option-text">
-              <span className="rs-option-title">Require confirmation for agent shares</span>
-              <span className="rs-option-desc">
-                Every agent-initiated share on this artifact creates a pending confirmation.
-              </span>
-            </span>
-          </label>
-          <label className="rs-option">
-            <input
-              type="checkbox"
-              checked={proposalLock}
-              data-testid="proposal-lock-toggle"
-              onChange={(event) => void toggleProposalLock(event.target.checked)}
-            />
-            <span className="rs-option-text">
-              <span className="rs-option-title">Require proposals for edits</span>
-              <span className="rs-option-desc">
-                Non-owner editors and agent <code className="font-mono">curio_patch</code>/<code className="font-mono">curio_update</code> calls
-                are staged as proposals for owner review instead of publishing directly.
-              </span>
-            </span>
-          </label>
-          <label className="rs-option">
-            <input
-              type="checkbox"
-              checked={isTemplate}
-              data-testid="template-toggle"
-              onChange={(event) => void saveTemplate(event.target.checked)}
-            />
-            <span className="rs-option-text">
-              <span className="rs-option-title">Use as an organization template</span>
-              <span className="rs-option-desc">
-                Teammates who can read this artifact can start a new one from it under Gallery → Templates.
-              </span>
-            </span>
-          </label>
-          {isTemplate ? (
-            <div className="rs-subfield space-y-2">
-              <div>
-                <label className="block text-xs font-medium" htmlFor="template-category">
-                  Template category
-                </label>
-                <input
-                  id="template-category"
-                  value={templateCategory}
-                  placeholder="Runbooks"
-                  onChange={(event) => setTemplateCategory(event.target.value)}
-                  onBlur={() => void saveTemplate(true, templateCategory, templateVisibility)}
-                  className="rs-input"
-                  data-testid="template-category"
-                />
-              </div>
-              <div>
-                <label className="block text-xs font-medium" htmlFor="template-visibility">
-                  Template visibility
-                </label>
-                <CurioSelect
-                  id="template-visibility"
-                  aria-label="Template visibility"
-                  value={templateVisibility}
-                  onChange={(val) => void saveTemplate(true, templateCategory, val as 'workspace' | 'shared')}
-                  options={[
-                    { value: 'workspace', label: 'Everyone in workspace (all signed-in users & agents)' },
-                    { value: 'shared', label: 'Only people / groups shared with this template' },
-                  ]}
-                  className="mt-1 w-full text-sm"
-                  data-testid="template-visibility-select"
-                />
-              </div>
+          </header>
+
+          {access === 'loading' ? (
+            <p className="shareState" role="status">Checking access…</p>
+          ) : null}
+          {access === 'denied' ? (
+            <p className="shareState" role="alert">You do not have permission to invite people.</p>
+          ) : null}
+          {access === 'failed' ? (
+            <div className="shareState shareState--error" role="alert">
+              Unable to verify access.
+              <button type="button" className="shareState__retry" onClick={() => void refresh()}>Retry</button>
             </div>
           ) : null}
-          <div className="rs-field mt-2">
-            <label htmlFor="artifact-expiry-select">
-              Artifact auto-expiry (TTL)
-            </label>
-            <div className="flex items-center gap-2">
-              <CurioSelect
-                id="artifact-expiry-select"
-                aria-label="Artifact auto-expiry (TTL)"
-                value={artifactExpiresAt ? 'custom' : 'never'}
-                onChange={(val) => {
-                  if (val !== 'custom') void updateArtifactExpiry(val);
-                }}
-                data-testid="artifact-expiry-select"
-                options={[
-                  ...(artifactExpiresAt
-                    ? [{ value: 'custom', label: `Expires ${new Date(artifactExpiresAt).toLocaleString()}` }]
-                    : []),
-                  { value: 'never', label: 'Never expire' },
-                  { value: '1', label: 'Expire in 1 hour' },
-                  { value: '24', label: 'Expire in 24 hours' },
-                  { value: '168', label: 'Expire in 7 days' },
-                  { value: '720', label: 'Expire in 30 days' },
-                ]}
-                className="flex-1 text-sm"
-              />
-            </div>
-          </div>
-          <p className="rs-capabilities">
-            Declared capabilities: {capabilities.length > 0 ? capabilities.join(', ') : 'none'}
-          </p>
-          {capabilities.includes('storage') ? (
-            <div className="rs-storage" data-testid="storage-mode-badge">
-              <p className="font-medium">
-                Storage: {storageMode === 'personal' ? 'personal (per viewer account)' : 'shared (one dataset for all grantees)'}
-              </p>
-              <p className="mt-1">
-                {storageMode === 'personal'
-                  ? 'Every signed-in viewer reads and writes their own namespace; viewers are prompted for consent once per artifact version.'
-                  : 'Viewers can read this dataset, contributors and above can write it, and only the owner can clear it. Each viewer is prompted for consent once per version.'}
-              </p>
-            </div>
-          ) : null}
-        </div>
+
+          {access === 'ready' ? (
+            <>
+              {error ? <p className="rs-error shareAlert" role="alert">{error}</p> : null}
+
+              <div className="inviteBox">
+                {/* noValidate: an empty or malformed address must surface our inline error,
+                    not the browser's tooltip, so the feedback is identical in every theme. */}
+                <form id="share-invite-form" className="inviteBox__form" noValidate onSubmit={(event) => void inviteEmail(event)}>
+                  <div className="share-field">
+                    <label htmlFor="share-email">
+                      Teammate’s email
+                      <span className="sr-only"> — invite by email</span>
+                    </label>
+                    <input
+                      id="share-email"
+                      type="email"
+                      value={email}
+                      onChange={(event) => {
+                        setEmail(event.target.value);
+                        setEmailError(null);
+                      }}
+                      placeholder="teammate@example.com"
+                      aria-invalid={emailError ? true : undefined}
+                      aria-describedby={emailError ? 'share-email-error' : undefined}
+                      autoFocus
+                      className={`rs-input ${emailError ? '!border-[var(--color-danger)]' : ''}`}
+                    />
+                    {emailError ? (
+                      <p id="share-email-error" role="alert" className="share-hint !text-[var(--color-danger)]">
+                        {emailError}
+                      </p>
+                    ) : null}
+                  </div>
+                </form>
+
+                {suggestions.length > 0 ? (
+                  <div className="suggestions" data-testid="share-suggestions">
+                    <span className="suggestions__label">Suggested</span>
+                    {suggestions.map((person) => (
+                      <button
+                        key={person.email}
+                        type="button"
+                        className="suggestion"
+                        title={person.email}
+                        data-testid="share-suggestion"
+                        onClick={() => {
+                          setEmail(person.email);
+                          setEmailError(null);
+                        }}
+                      >
+                        <Avatar name={person.name} email={person.email} size={21} />
+                        <span className="suggestion__name">{person.name}</span>
+                      </button>
+                    ))}
+                  </div>
+                ) : null}
+
+                <div className="fields">
+                  <div className="share-field">
+                    <label htmlFor="share-role">Role</label>
+                    <CurioSelect
+                      id="share-role"
+                      aria-label="Role"
+                      value={role}
+                      onChange={(val) => setRole(val)}
+                      options={[
+                        { value: 'viewer', label: 'Viewer' },
+                        { value: 'contributor', label: 'Contributor' },
+                        { value: 'editor', label: 'Editor' },
+                        ...(manage ? [{ value: 'co_owner', label: 'Co-owner' }] : []),
+                      ]}
+                      className="w-full text-sm"
+                    />
+                  </div>
+                  <div className="share-field">
+                    <label htmlFor="share-duration">Access duration</label>
+                    <CurioSelect
+                      id="share-duration"
+                      aria-label="Access duration"
+                      value={duration}
+                      onChange={(val) => setDuration(val)}
+                      data-testid="share-duration"
+                      options={[
+                        ...DURATIONS.map((option) => ({ value: option.id, label: option.label })),
+                        { value: 'custom', label: 'Custom date…' },
+                      ]}
+                      className="w-full text-sm"
+                    />
+                  </div>
+                  {duration === 'custom' ? (
+                    <div className="share-field share-field--wide">
+                      <label htmlFor="share-expiry">Expires at</label>
+                      <input
+                        id="share-expiry"
+                        type="datetime-local"
+                        value={customExpiry}
+                        onChange={(event) => setCustomExpiry(event.target.value)}
+                        data-testid="share-expiry-custom"
+                        className="rs-input"
+                      />
+                    </div>
+                  ) : null}
+                  {!manage ? deliveryField : null}
+                </div>
+
+                <p className="role-hint" data-testid="share-role-hint">
+                  <strong>{role === 'co_owner' ? 'Co-owner' : role.charAt(0).toUpperCase() + role.slice(1)}:</strong>{' '}
+                  {roleHint}
+                </p>
+
+                <button
+                  type="submit"
+                  form="share-invite-form"
+                  disabled={busy}
+                  aria-label="Invite"
+                  className="btn btn-primary shareSend"
+                  data-touch-target
+                >
+                  <Send aria-hidden="true" />
+                  Send invite
+                </button>
+                {/* Exactly one live status line: notices, and the immutable expiry reminder. */}
+                <p className="share-status" role="status">
+                  {notice ?? 'Time-bounded grants close automatically when they expire, including open live streams.'}
+                </p>
+              </div>
+
+              <section className="sharePeople" aria-labelledby="share-people-heading" data-testid="share-people">
+                <h3 id="share-people-heading" className="shareSectionTitle">People with access</h3>
+                {activeGrants.length > 0 ? (
+                  <ul className="people">
+                    {activeGrants.map((grant) => {
+                      const badge = expiryBadge(grant.expires_at);
+                      const isGroup = grant.principal_kind === 'group';
+                      const personName = isGroup ? grant.principal_name : personFirstName(grant.principal);
+                      return (
+                        <li key={grant.id} className="person">
+                          <Avatar
+                            name={personName}
+                            email={isGroup ? null : grant.principal}
+                            size={31}
+                          />
+                          <div className="person__body">
+                            <p className="person__name">
+                              {personName}
+                              {isGroup ? <span className="person__kind">group</span> : null}
+                            </p>
+                            <p className="person__email">{isGroup ? 'Group grant' : grant.principal}</p>
+                            {badge ? (
+                              <span
+                                className={`person__expiry border px-2 py-0.5 font-mono text-[10px] ${expiryBadgeClass(badge.tone)}`}
+                                title={badge.title}
+                                data-testid="grant-expiry-badge"
+                              >
+                                {badge.label}
+                              </span>
+                            ) : null}
+                          </div>
+                          <span className="person__role">{grant.role.replace('_', ' ')}</span>
+                          {manage ? (
+                            <button
+                              type="button"
+                              className="person__remove"
+                              aria-label={`Remove ${isGroup ? grant.principal_name : grant.principal}`}
+                              title="Remove access"
+                              data-touch-target
+                              onClick={() => void revoke(grant)}
+                            >
+                              <X aria-hidden="true" />
+                            </button>
+                          ) : null}
+                        </li>
+                      );
+                    })}
+                  </ul>
+                ) : (
+                  <p className="people__empty">No direct invitations. People you invite appear here.</p>
+                )}
+                {publicLink ? (
+                  <p className="share-hint sharePeople__note">Anyone with the link can view the current version.</p>
+                ) : null}
+                {inherited ? (
+                  <p className="share-hint sharePeople__note">Access is also inherited from a folder.</p>
+                ) : null}
+                {workspace ? (
+                  <p className="share-hint sharePeople__note">Signed-in workspace members can read this template.</p>
+                ) : null}
+              </section>
+
+              {manage ? (
+                <details className="governance" data-testid="share-advanced">
+                  <summary className="governance__summary">Public access &amp; governance</summary>
+                  <div className="governance__body">
+                    <label className="rs-option" data-disabled={publicLinkDisabled ? 'true' : 'false'}>
+                      <input
+                        type="checkbox"
+                        checked={publicLink}
+                        disabled={publicLinkDisabled}
+                        onChange={(event) => void togglePublic(event.target.checked)}
+                      />
+                      <span className="rs-option-text">
+                        <span className="rs-option-title">Public link</span>
+                        <span className="rs-option-desc">
+                          {policyPublicLinks
+                            ? 'Anyone with the link can view the current version. Comments and downloads are limited.'
+                            : 'Disabled by operator policy (POLICY_PUBLIC_LINKS=false).'}
+                        </span>
+                      </span>
+                    </label>
+                    <label className="rs-option" data-disabled={!publicLink || busy ? 'true' : 'false'}>
+                      <input
+                        type="checkbox"
+                        checked={publicNoticeEnabled}
+                        disabled={!publicLink || busy}
+                        data-testid="public-notice-toggle"
+                        onChange={async (event) => {
+                          const next = event.target.checked;
+                          const previous = publicNoticeEnabled;
+                          setPublicNoticeEnabled(next);
+                          setError(null);
+                          try {
+                            await api.setPublicNotice(slug, next);
+                          } catch (err) {
+                            setPublicNoticeEnabled(previous);
+                            setError(err instanceof ApiError ? err.message : 'Could not update the public safety notice.');
+                          }
+                        }}
+                      />
+                      <span className="rs-option-text">
+                        <span className="rs-option-title">Show public safety notice</span>
+                        <span className="rs-option-desc">
+                          Display the unverified-content and sandbox notice to visitors of this public artifact.
+                        </span>
+                      </span>
+                    </label>
+                    <label className="rs-option" data-disabled={embedDisabled ? 'true' : 'false'}>
+                      <input
+                        type="checkbox"
+                        checked={embedEnabled}
+                        disabled={embedDisabled}
+                        data-testid="embed-toggle"
+                        onChange={(event) => void toggleEmbed(event.target.checked)}
+                      />
+                      <span className="rs-option-text">
+                        <span className="rs-option-title">Allow embedding on approved sites</span>
+                        <span className="rs-option-desc">
+                          {embedAncestors.length === 0
+                            ? 'Disabled by the operator (EMBED_FRAME_ANCESTORS is empty).'
+                            : publicLink
+                              ? `Widens frame-ancestors to ${embedAncestors.join(', ')} for this public artifact. Sandbox flags and CSP stay unchanged.`
+                              : 'Turn on public access for this artifact first.'}
+                        </span>
+                      </span>
+                    </label>
+                    <div className="governance__action">
+                      <button
+                        type="button"
+                        disabled={!embedEnabled}
+                        onClick={() => void copyEmbedSnippet()}
+                        data-testid="embed-copy"
+                        className="btn btn-soft"
+                        data-touch-target
+                      >
+                        Copy embed snippet
+                      </button>
+                      {embedSnippet ? (
+                        <pre className="share-snippet">{embedSnippet}</pre>
+                      ) : null}
+                    </div>
+
+                    <div className="governance__group" data-testid="share-group">
+                      <h4 className="governance__title">Share with a group</h4>
+                      <p className="share-hint">
+                        Every current and future member of the group gets this role; removing a member revokes
+                        access immediately.
+                      </p>
+                      <form className="governance__group-form" noValidate onSubmit={(event) => void inviteGroup(event)}>
+                        <div className="share-field">
+                          <label htmlFor="share-group">Group name</label>
+                          <input
+                            id="share-group"
+                            value={groupName}
+                            onChange={(event) => {
+                              setGroupName(event.target.value);
+                              setGroupError(null);
+                            }}
+                            placeholder="engineering"
+                            aria-invalid={groupError ? true : undefined}
+                            aria-describedby={groupError ? 'share-group-error' : undefined}
+                            className={`rs-input ${groupError ? '!border-[var(--color-danger)]' : ''}`}
+                          />
+                          {groupError ? (
+                            <p id="share-group-error" role="alert" className="share-hint !text-[var(--color-danger)]">
+                              {groupError}
+                            </p>
+                          ) : null}
+                        </div>
+                        <button type="submit" disabled={busy} className="btn btn-soft" data-touch-target>
+                          Add group
+                        </button>
+                      </form>
+                    </div>
+
+                    {deliveryField}
+
+                    <label className="rs-option">
+                      <input type="checkbox" checked={shareLock} onChange={(event) => void toggleLock(event.target.checked)} />
+                      <span className="rs-option-text">
+                        <span className="rs-option-title">Require confirmation for agent shares</span>
+                        <span className="rs-option-desc">
+                          Every agent-initiated share on this artifact creates a pending confirmation.
+                        </span>
+                      </span>
+                    </label>
+                    <label className="rs-option">
+                      <input
+                        type="checkbox"
+                        checked={proposalLock}
+                        data-testid="proposal-lock-toggle"
+                        onChange={(event) => void toggleProposalLock(event.target.checked)}
+                      />
+                      <span className="rs-option-text">
+                        <span className="rs-option-title">Require proposals for edits</span>
+                        <span className="rs-option-desc">
+                          Non-owner editors and agent <code className="font-mono">curio_patch</code>/<code className="font-mono">curio_update</code> calls
+                          are staged as proposals for owner review instead of publishing directly.
+                        </span>
+                      </span>
+                    </label>
+                    <label className="rs-option">
+                      <input
+                        type="checkbox"
+                        checked={isTemplate}
+                        data-testid="template-toggle"
+                        onChange={(event) => void saveTemplate(event.target.checked)}
+                      />
+                      <span className="rs-option-text">
+                        <span className="rs-option-title">Use as an organization template</span>
+                        <span className="rs-option-desc">
+                          Teammates who can read this artifact can start a new one from it under Gallery → Templates.
+                        </span>
+                      </span>
+                    </label>
+                    {isTemplate ? (
+                      <div className="governance__sub">
+                        <div className="share-field">
+                          <label className="share-field__label" htmlFor="template-category">
+                            Template category
+                          </label>
+                          <input
+                            id="template-category"
+                            value={templateCategory}
+                            placeholder="Runbooks"
+                            onChange={(event) => setTemplateCategory(event.target.value)}
+                            onBlur={() => void saveTemplate(true, templateCategory, templateVisibility)}
+                            className="rs-input"
+                            data-testid="template-category"
+                          />
+                        </div>
+                        <div className="share-field">
+                          <label className="share-field__label" htmlFor="template-visibility">
+                            Template visibility
+                          </label>
+                          <CurioSelect
+                            id="template-visibility"
+                            aria-label="Template visibility"
+                            value={templateVisibility}
+                            onChange={(val) => void saveTemplate(true, templateCategory, val as 'workspace' | 'shared')}
+                            options={[
+                              { value: 'workspace', label: 'Everyone in workspace (all signed-in users & agents)' },
+                              { value: 'shared', label: 'Only people / groups shared with this template' },
+                            ]}
+                            className="w-full text-sm"
+                            data-testid="template-visibility-select"
+                          />
+                        </div>
+                      </div>
+                    ) : null}
+                    <div className="share-field">
+                      <label htmlFor="artifact-expiry-select">Artifact auto-expiry (TTL)</label>
+                      <CurioSelect
+                        id="artifact-expiry-select"
+                        aria-label="Artifact auto-expiry (TTL)"
+                        value={artifactExpiresAt ? 'custom' : 'never'}
+                        onChange={(val) => {
+                          if (val !== 'custom') void updateArtifactExpiry(val);
+                        }}
+                        data-testid="artifact-expiry-select"
+                        options={[
+                          ...(artifactExpiresAt
+                            ? [{ value: 'custom', label: `Expires ${new Date(artifactExpiresAt).toLocaleString()}` }]
+                            : []),
+                          { value: 'never', label: 'Never expire' },
+                          { value: '1', label: 'Expire in 1 hour' },
+                          { value: '24', label: 'Expire in 24 hours' },
+                          { value: '168', label: 'Expire in 7 days' },
+                          { value: '720', label: 'Expire in 30 days' },
+                        ]}
+                        className="w-full text-sm"
+                      />
+                    </div>
+                    <p className="share-capabilities">
+                      Declared capabilities: {capabilities.length > 0 ? capabilities.join(', ') : 'none'}
+                    </p>
+                    {capabilities.includes('storage') ? (
+                      <div className="share-storage" data-testid="storage-mode-badge">
+                        <p className="share-storage__title">
+                          Storage: {storageMode === 'personal' ? 'personal (per viewer account)' : 'shared (one dataset for all grantees)'}
+                        </p>
+                        <p>
+                          {storageMode === 'personal'
+                            ? 'Every signed-in viewer reads and writes their own namespace; viewers are prompted for consent once per artifact version.'
+                            : 'Viewers can read this dataset, contributors and above can write it, and only the owner can clear it. Each viewer is prompted for consent once per version.'}
+                        </p>
+                      </div>
+                    ) : null}
+                  </div>
                 </details>
-              </aside>}
-            </div>
-          </div>
-          </>}
-        </Dialog.Content>
-      </Dialog.Portal>
-    </Dialog.Root>
+              ) : null}
+            </>
+          ) : null}
+        </section>
+      </div>
+    </div>
   );
 }
