@@ -304,14 +304,14 @@ describe('offline-agent notice under the composers', () => {
     expect(rail).toContain('const agentNotice = offlineAgentNotice(body, mentionables.agents);');
     expect(rail).toMatch(/<p\s+className="[^"]*"\s+data-testid="offline-agent-notice"\s*>\s*\{agentNotice\}/);
     // The notice sits inside the composer form, between the textarea and the buttons.
-    const formStart = rail.indexOf('<form\n          className="border-t border-[var(--color-line)] p-3"');
+    const formStart = rail.indexOf('<form\n          className="commentBox"');
     const formEnd = rail.indexOf('</form>', formStart);
     const form = rail.slice(formStart, formEnd);
     expect(form.indexOf('id="comment-body"')).toBeLessThan(form.indexOf('offline-agent-notice'));
     expect(form.indexOf('offline-agent-notice')).toBeLessThan(form.indexOf('data-testid="send-to-agent"'));
     // Posting controls are untouched: neither submit nor "Send to agent" consults the notice.
     expect(form).not.toMatch(/disabled=\{[^}]*agentNotice/);
-    expect(form).toContain('<button type="submit" disabled={busy}');
+    expect(form).toContain('disabled={busy || body.trim().length === 0}');
     expect(form).toContain('onClick={() => void submit(replyTo, true)}');
   });
 

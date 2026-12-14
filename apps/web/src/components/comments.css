@@ -1,39 +1,660 @@
 /*
- * Comment rail surfaces (CommentRail).
+ * Discussion pane (CommentRail).
  *
  * Split out of the shared `styles.css` so the comment thread styling ships with the
- * component that owns it. These are pure moves: every rule still reads the Refined
- * tokens declared in `styles.css`, so theme switching is unchanged.
+ * component that owns it. Every rule reads the Refined tokens declared in
+ * `styles.css`, so theme switching (light / dark / high-contrast) is unchanged.
+ *
+ * The pane is a quiet discussion list, not a chat transcript: plain rows separated by a
+ * 14px grid gap, avatars with relative time, and soft reply boxes. Interactive rows use
+ * the shared `.btn-ghost` control family.
  */
 
-/* Figma / Notion cohesive thread cards (CommentRail). */
+.comment-pane {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+}
+
+.comment-pane-head {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 14px 16px;
+  border-bottom: 1px solid var(--color-line);
+}
+
+.comment-pane-title {
+  margin: 0;
+  font-size: 18px;
+  font-weight: 650;
+  letter-spacing: -0.04em;
+  line-height: 1.15;
+  color: var(--color-ink);
+}
+
+/* The "show resolved" control is a small muted toggle, not a header action. */
+.comment-resolved-toggle {
+  margin-left: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  color: var(--color-muted);
+  cursor: pointer;
+}
+
+.comment-resolved-toggle:hover {
+  color: var(--color-ink);
+}
+
+.comment-resolved-toggle input {
+  accent-color: var(--color-primary);
+}
+
+/* Thread list: plain rows separated by a 14px grid gap (no cards, no bands). */
+.comment-thread-list {
+  display: grid;
+  gap: 14px;
+  margin: 0;
+  padding: 14px 16px;
+  max-height: 28rem;
+  overflow: auto;
+  list-style: none;
+}
+
+/* Kept as the thread container hook (and the documented CSS split anchor). */
 .curio-chat-card {
-  border-radius: var(--radius-card);
+  display: grid;
+  gap: 10px;
+  min-width: 0;
+}
+
+.comment-thread-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 24px;
+}
+
+.comment-thread-tools {
+  margin-left: auto;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.comment-anchor {
+  min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  padding: 1px 0;
+  border: 0;
+  background: transparent;
+  color: var(--color-ink-soft);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  text-align: left;
+  text-decoration: underline dotted;
+  text-underline-offset: 2px;
+  cursor: pointer;
+}
+
+.comment-anchor:hover {
+  color: var(--color-ink);
+}
+
+.status.comment-resolved-pill {
+  padding: 2px 7px;
+  font-size: 10px;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+}
+
+/* One comment: an avatar row, its body, then quiet actions. */
+.comment-entry {
+  display: grid;
+  gap: 6px;
+  min-width: 0;
+}
+
+.comment-entry-reply {
+  padding: 12px;
+  border-radius: 4px;
+  background: var(--color-surface-weak);
+}
+
+.comment-entry-reply .comment-body {
+  margin-top: 8px;
+}
+
+.person {
+  display: flex;
+  align-items: flex-start;
+  gap: 9px;
+  font-size: 13px;
+}
+
+.person-body {
+  display: grid;
+  gap: 1px;
+  min-width: 0;
+}
+
+.person-line {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+}
+
+.person-name {
+  font-weight: 650;
+  color: var(--color-ink);
+  overflow-wrap: anywhere;
+}
+
+.person-when {
+  font-size: 11.5px;
+  line-height: 1.4;
+  color: var(--color-muted);
+}
+
+/* Agent and "sent to agent" pills reuse the shared status pill shape. */
+.status.comment-agent-pill {
+  padding: 2px 6px;
+  background: var(--color-info-soft);
+  color: var(--color-info);
+  font-family: var(--font-mono);
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  text-transform: none;
+}
+
+.comment-agent-generic {
+  text-transform: uppercase;
+  letter-spacing: 0.08em;
+}
+
+.status.comment-sent-pill {
+  padding: 2px 6px;
+  background: var(--color-warning-soft);
+  color: var(--color-warning);
+  font-family: var(--font-mono);
+  font-size: 10px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+}
+
+.comment-body {
+  margin: 0;
+  font-size: 14px;
+  line-height: 1.6;
+  color: var(--color-ink);
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
+
+/* Inline editing keeps the composer's field shape. */
+.comment-edit {
+  display: grid;
+  gap: 6px;
+}
+
+.comment-edit-input {
+  min-height: 4.5rem;
+}
+
+.comment-edit-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 6px;
+}
+
+.comment-edit-actions .btn {
+  min-height: 30px;
+  padding: 4px 10px;
+  font-size: 12px;
+}
+
+.comment-mentions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  margin: 2px 0 0;
+  font-size: 11px;
+  color: var(--color-muted);
+}
+
+.comment-mention {
+  padding: 1px 5px;
+  border: 1px solid var(--color-line);
+  border-radius: var(--radius-control);
+  background: var(--color-surface-weak);
+  font-family: var(--font-mono);
+}
+
+/* Reactions: allowlisted emoji chips, aligned with the body. */
+.comment-reactions {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 6px;
+  margin-top: 2px;
+}
+
+.comment-reaction-chips {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+}
+
+.comment-reaction {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  min-width: 26px;
+  height: 24px;
+  padding: 0 7px;
   border: 1px solid var(--color-line-strong);
   background: var(--color-surface);
-  overflow: hidden;
+  color: var(--color-ink);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  line-height: 1;
 }
 
-.curio-chat-card-header {
+.comment-reaction-mine {
+  border-color: var(--color-accent);
+  background: var(--color-accent-soft);
+  font-weight: 600;
+}
+
+.comment-reaction:disabled {
+  opacity: 0.6;
+  cursor: default;
+}
+
+/*
+ * Compact ghost actions, revealed on hover/focus. On coarse pointers (and for keyboard
+ * focus) they are always visible so nothing is undiscoverable on touch devices.
+ */
+.comment-actions,
+.comment-thread-head .comment-action {
+  opacity: 0;
+  transition: opacity 0.14s ease;
+}
+
+.comment-entry:hover > .comment-actions,
+.comment-entry:focus-within > .comment-actions,
+.comment-thread-head:hover .comment-action,
+.comment-thread-head:focus-within .comment-action {
+  opacity: 1;
+}
+
+.comment-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 2px;
+  margin-top: -2px;
+}
+
+.comment-action {
+  min-height: 28px;
+  padding: 3px 6px;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--color-muted);
+}
+
+.comment-action:hover:not(:disabled) {
+  color: var(--color-ink);
+}
+
+.comment-action-danger {
+  color: var(--color-danger);
+}
+
+.comment-action-danger:hover:not(:disabled) {
+  color: var(--color-danger);
+}
+
+@media (pointer: coarse) {
+  .comment-actions,
+  .comment-thread-head .comment-action {
+    opacity: 1;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .comment-actions,
+  .comment-thread-head .comment-action {
+    transition: none;
+  }
+}
+
+/* Nested replies: soft boxes indented one subtle step per level. */
+.comment-replies {
+  display: grid;
+  gap: 10px;
+  margin: 10px 0 0;
+  padding: 0;
+  list-style: none;
+}
+
+.comment-replies[data-depth]:not([data-depth='1']) {
+  margin-left: 12px;
+}
+
+/* Live agent run feed: eyebrow metadata over the newest command. */
+.comment-run-feed {
+  display: grid;
+  gap: 6px;
+  padding: 9px 10px;
+  border: 1px solid var(--color-info);
+  border-radius: var(--radius-control);
+  background: var(--color-info-soft);
+  color: var(--color-info);
+}
+
+.eyebrow.comment-run-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  margin: 0;
+  color: var(--color-info);
+}
+
+.comment-run-dot {
+  width: 6px;
+  height: 6px;
+  flex: none;
+  background: var(--color-info);
+}
+
+.comment-run-cancel {
+  flex: none;
+  min-height: 24px;
+  padding: 2px 7px;
+  border: 1px solid var(--color-danger);
+  border-radius: var(--radius-control);
+  background: transparent;
+  color: var(--color-danger);
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  line-height: 1.2;
+  text-transform: none;
+  letter-spacing: 0;
+  cursor: pointer;
+}
+
+.comment-run-cancel:hover:not(:disabled) {
+  background: var(--color-danger-soft);
+}
+
+.comment-run-cancel:disabled {
+  border-color: var(--color-line);
+  color: var(--color-muted);
+  cursor: default;
+}
+
+.comment-run-step {
+  display: flex;
+  gap: 6px;
+  margin: 0;
+  color: var(--color-ink);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  line-height: 1.5;
+  text-transform: none;
+  letter-spacing: 0;
+  overflow-wrap: anywhere;
+}
+
+.comment-run-step-count {
+  flex: none;
+  color: var(--color-muted);
+}
+
+/* Persisted run summaries sit beside the ✅/❌ reaction. */
+.comment-run-summaries {
+  display: grid;
+  gap: 4px;
+  margin: 4px 0 0;
+  padding: 0;
+  list-style: none;
+}
+
+.comment-run-summary {
+  display: grid;
+  gap: 2px;
+  padding: 5px 8px;
+  border: 1px solid var(--color-line);
+  border-radius: var(--radius-control);
   background: var(--color-surface-weak);
-  border-bottom: 1px solid var(--color-line);
+  color: var(--color-ink-soft);
 }
 
-.curio-chat-item {
-  border-bottom: 1px solid var(--color-line);
+.eyebrow.comment-run-line {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 2px 6px;
+  width: 100%;
+  color: var(--color-ink-soft);
+}
+
+.comment-run-handle {
+  color: var(--color-ink);
+}
+
+.status.comment-run-model {
+  max-width: 100%;
+  overflow: hidden;
+  padding: 1px 5px;
+  border: 1px solid var(--color-line);
   background: var(--color-surface);
+  color: var(--color-muted);
+  font-size: 10px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  text-transform: none;
+  letter-spacing: 0;
 }
 
-.curio-chat-item-nested-1 {
-  border-bottom: 1px solid var(--color-line);
-  background: color-mix(in srgb, var(--color-surface-weak) 45%, var(--color-surface));
+.comment-run-retry {
+  flex: none;
+  padding: 1px 6px;
+  border: 1px solid var(--color-line-strong);
+  border-radius: var(--radius-control);
+  background: transparent;
+  color: var(--color-ink);
+  font-family: var(--font-mono);
+  font-size: 10px;
+  line-height: 1.4;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  cursor: pointer;
 }
 
-.curio-chat-item-nested-2 {
-  border-bottom: 1px solid var(--color-line);
-  background: color-mix(in srgb, var(--color-surface-weak) 80%, var(--color-surface));
+.comment-run-retry:hover:not(:disabled) {
+  background: var(--color-surface-hover);
 }
 
+.comment-run-retry:disabled {
+  border-color: var(--color-line);
+  color: var(--color-muted);
+  cursor: default;
+}
+
+.comment-run-error {
+  margin-top: 2px;
+  color: var(--color-danger);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+
+/* Composer: a quiet field on canvas with right-aligned controls under it. */
+.commentBox {
+  display: grid;
+  gap: 8px;
+  padding: 12px 16px 14px;
+  border-top: 1px solid var(--color-line);
+}
+
+.comment-input {
+  width: 100%;
+  min-height: 4.25rem;
+  padding: 12px;
+  border: 1px solid var(--color-line);
+  border-radius: var(--radius-control);
+  background: var(--color-canvas);
+  color: var(--color-ink);
+  font: inherit;
+  font-size: 14px;
+  line-height: 1.5;
+  resize: vertical;
+}
+
+.comment-input::placeholder {
+  color: var(--color-muted);
+}
+
+.commentBox-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 6px;
+}
+
+.commentBox-actions .btn {
+  min-height: 32px;
+  padding: 6px 12px;
+  font-size: 13px;
+}
+
+.commentBox-actions .btn-ghost {
+  padding: 6px 9px;
+}
+
+.comment-reply-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin: 0;
+  padding: 6px 10px;
+  border-radius: var(--radius-control);
+  background: var(--color-surface-weak);
+  color: var(--color-muted);
+  font-size: 12px;
+}
+
+.comment-reply-banner strong {
+  color: var(--color-ink);
+}
+
+.comment-anchor-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+  color: var(--color-muted);
+}
+
+.comment-anchor-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  cursor: pointer;
+}
+
+.comment-anchor-toggle input {
+  accent-color: var(--color-primary);
+}
+
+.comment-anchor-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 7px;
+  border: 1px solid var(--color-line);
+  border-radius: var(--radius-control);
+  background: var(--color-surface-weak);
+  color: var(--color-ink-soft);
+  font-family: var(--font-mono);
+  font-size: 11px;
+}
+
+.comment-anchor-clear {
+  padding: 0 2px;
+  border: 0;
+  background: transparent;
+  color: var(--color-muted);
+  cursor: pointer;
+}
+
+.comment-anchor-clear:hover {
+  color: var(--color-ink);
+}
+
+.comment-agent-notice {
+  margin: 0;
+  padding: 6px 10px;
+  border-radius: var(--radius-control);
+  background: var(--color-surface-weak);
+  color: var(--color-muted);
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+.comment-disabled {
+  margin: 0;
+  padding: 14px 16px;
+  border-top: 1px solid var(--color-line);
+  color: var(--color-muted);
+  font-size: 12px;
+}
+
+.comment-empty {
+  padding: 8px 0;
+  color: var(--color-muted);
+  font-size: 13px;
+}
+
+.comment-error {
+  padding: 0 16px 14px;
+  color: var(--color-danger);
+  font-size: 12px;
+}
+
+.comment-error-standalone {
+  padding-top: 12px;
+  border-top: 1px solid var(--color-line);
+}
+
+/* The compact reaction chip keeps its pill shape from the shared chat primitive. */
 .curio-chat-pill {
   border-radius: 999px;
+}
+
+@media (max-width: 720px) {
+  /* 16px keeps iOS from zooming the composer when it takes focus. */
+  .comment-input {
+    font-size: 16px;
+  }
 }
