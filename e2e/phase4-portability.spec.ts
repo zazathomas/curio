@@ -148,6 +148,7 @@ test.describe('Phase 4 portable release workflow', () => {
           expect(await standalone.text()).toContain('data:image/png;base64,');
           const destPath = '/api/v1/artifacts/' + copy.slug + '/assets/' + asset.id;
           await expect(badge).toHaveAttribute('src', destPath);
+          await page.getByTestId('artifact-more-menu').click();
           await page.getByTestId('enter-edit-mode').click();
           const editor = page.getByTestId(label === 'Markdown' ? 'markdown-collab-editor' : 'slide-preview');
           const edited = editor.locator(selector);

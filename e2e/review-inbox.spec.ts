@@ -135,7 +135,7 @@ test.describe('personal review inbox', () => {
     await page.goto('/inbox');
     await expect(page.getByRole('heading', { name: 'Inbox' })).toBeVisible();
     const nav = page.getByRole('navigation', { name: 'Primary' });
-    await expect(nav.getByRole('link', { name: 'Inbox' })).toHaveAttribute('aria-current', 'page');
+    await expect(nav.getByRole('link', { name: 'In review' })).toHaveAttribute('aria-current', 'page');
 
     // Mention, two reviewable proposals, one confirmation — nothing else.
     await expect(page.getByTestId('inbox-item')).toHaveCount(4);
@@ -217,7 +217,7 @@ test.describe('personal review inbox', () => {
     await expect(page).toHaveURL(/\/inbox$/);
     await expect(inboxRow(page, 'confirmation', pending.id)).toBeVisible();
     await expect(nav.getByRole('link', { name: /Confirmations/ })).toHaveCount(0);
-    const inboxLink = nav.getByRole('link', { name: /Inbox/ });
+    const inboxLink = nav.getByRole('link', { name: /In review/ });
     await expect(inboxLink).toHaveAttribute('aria-current', 'page');
     await expect(inboxLink).toContainText('1 confirmation waiting for your review');
     const badge = inboxLink.getByTestId('confirmations-badge');
@@ -338,7 +338,7 @@ test.describe('personal review inbox', () => {
         body: JSON.stringify(firstPage),
       });
     });
-    await page.getByRole('navigation', { name: 'Primary' }).getByRole('link', { name: 'Inbox' }).click();
+    await page.getByRole('navigation', { name: 'Primary' }).getByRole('link', { name: 'In review' }).click();
     const alert = page.getByRole('alert');
     await expect(alert).toContainText('Backend temporarily unavailable.');
     await expect(page.getByTestId('empty-state')).toHaveCount(0);

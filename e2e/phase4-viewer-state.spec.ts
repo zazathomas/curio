@@ -1,5 +1,5 @@
 import { expect, test, type APIRequestContext, type Page } from '@playwright/test';
-import { APP_ORIGIN, createArtifact, signIn } from './helpers';
+import { APP_ORIGIN, closeArtifactMenu, createArtifact, expectArtifactMenuEntry, signIn } from './helpers';
 
 /**
  * Phase 4 viewer state boundaries.
@@ -255,12 +255,16 @@ test.describe('viewer state boundaries', () => {
     await publish(context.request, artifact.slug, 1, '# second body\n');
     // The retry is held, so no live frame is delivered; the reconnect is what refreshes state.
     await stream.retryStarted;
+    await page.getByTestId('artifact-more-menu').click();
     await expect(page.getByTestId('live-badge')).toHaveCount(0);
+    await closeArtifactMenu(page);
 
     // Reconnecting must re-read the descriptor: the dirty draft and its v1 parent stay, and the
     // missed version shows as a badge.
     stream.releaseRetry();
-    await expect(page.getByTestId('live-badge')).toContainText('v2', { timeout: 30_000 });
+    const liveBadge = await expectArtifactMenuEntry(page, 'live-badge', 30_000);
+    await expect(liveBadge).toContainText('v2');
+    await closeArtifactMenu(page);
     await expect(source).toHaveValue(draft);
     await expect(page.getByTestId('version-select-trigger')).toContainText('v1');
 

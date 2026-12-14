@@ -277,30 +277,33 @@ describe('Refined library', () => {
     expect(gallery).toMatch(/onCreateFolder=\{\(parentId, name\) => createFolder\(parentId \?\? null, name\)\}/);
   });
 
-  it('puts the breadcrumb, 34px title, search and Create ahead of setup, filters and counts', () => {
+  it('puts the breadcrumb, title and finder ahead of filters, count and Create', () => {
     const breadcrumb = gallery.indexOf('data-testid="library-breadcrumb"');
-    const title = gallery.indexOf('text-[34px]');
+    const title = gallery.indexOf('className="library-title"');
     const search = gallery.indexOf('id="gallery-search"');
+    const count = gallery.indexOf('data-testid="library-count"');
+    const filters = gallery.indexOf('data-testid="gallery-filters-toggle"');
     const create = gallery.indexOf('data-testid="library-create"');
     const setup = gallery.indexOf("'Hide guide' : 'Getting started'");
-    const filters = gallery.indexOf('data-testid="library-folders-toggle"');
-    const count = gallery.indexOf('data-testid="library-count"');
     expect(breadcrumb).toBeGreaterThan(-1);
     expect(breadcrumb).toBeLessThan(title);
     expect(title).toBeLessThan(search);
-    expect(search).toBeLessThan(create);
+    expect(search).toBeLessThan(count);
+    expect(count).toBeLessThan(filters);
+    expect(filters).toBeLessThan(create);
     expect(create).toBeLessThan(setup);
-    expect(setup).toBeLessThan(filters);
-    expect(filters).toBeLessThan(count);
     // The search input keeps its id and accessible name for deep links and shortcuts.
     expect(gallery).toMatch(/<label className="sr-only" htmlFor="gallery-search">\s*Search artifacts\s*<\/label>/);
   });
 
-  it('renders the 3/2/1 grid with 17px gaps and 7px white cards', () => {
-    expect(gallery).toMatch(/grid grid-cols-1 gap-\[17px\] py-4 md:grid-cols-2 xl:grid-cols-3/);
-    expect(gallery).toMatch(/data-testid="library-grid"/);
-    expect(gallery).toMatch(/library-card curio-card flex flex-col overflow-hidden border/);
-    expect(libraryCss).toMatch(/\.library-card\s*\{[^}]*border-radius:\s*var\(--radius-card\);[^}]*background:\s*var\(--color-surface\)/);
+  it('renders the 3/2/1 grid with 17px gaps and 7px paper cards', () => {
+    expect(libraryCss).toMatch(/--library-gap:\s*17px/);
+    expect(libraryCss).toMatch(/\n\.library-page \.curio-gallery-grid\s*\{[^}]*grid-template-columns:\s*repeat\(3,/);
+    expect(libraryCss).toMatch(/@media \(width <= 1130px\)[\s\S]{0,220}grid-template-columns:\s*repeat\(2,/);
+    expect(libraryCss).toMatch(/@media \(width <= 540px\)[\s\S]{0,220}grid-template-columns:\s*minmax\(0, 1fr\)/);
+    expect(gallery).toMatch(/<ul className="curio-gallery-grid" data-testid="library-grid">/);
+    expect(gallery).toMatch(/className=\{`filecard curio-lift/);
+    expect(libraryCss).toMatch(/\.filecard\s*\{[^}]*border-radius:\s*var\(--radius-card\);[^}]*background:\s*var\(--color-surface\)/);
   });
 
   it('paints 2.12:1 decorative type artwork from summary metadata only', () => {
@@ -316,22 +319,23 @@ describe('Refined library', () => {
     expect(artwork).toMatch(/Pick<ArtifactSummary, 'type' \| 'title'>/);
   });
 
-  it('keeps 16px card titles, the star, and real summary metadata', () => {
+  it('keeps 16px card titles at 650, the star, and real summary metadata', () => {
+    expect(libraryCss).toMatch(/\.filecard-name\s*\{[^}]*font-size:\s*16px;[^}]*font-weight:\s*650/);
     const card = gallery.slice(gallery.indexOf('function ArtifactCard('), gallery.indexOf('function ArtifactTable('));
-    expect(card).toMatch(/text-\[16px\] font-semibold/);
     expect(card).toContain('aria-label={artifact.starred ? `Unstar ${artifact.title}` : `Star ${artifact.title}`}');
     expect(card).toMatch(/v\{artifact\.current_version\}/);
     expect(card).toContain('formatRelative(artifact.updated_at)');
     expect(card).toContain('artifact.owner_email');
   });
 
-  it('carries folder hierarchy into the table and preserves DnD and bulk actions', () => {
-    const table = gallery.slice(gallery.indexOf('function ArtifactTable('));
-    expect(table).toMatch(/const depth = folderPath \? folderPath\.split\(' \/ '\)\.length - 1 : 0;/);
-    expect(table).toContain('paddingLeft: `${8 + depth * 14}px`');
-    expect(table).toMatch(/data-testid="artifact-folder-badge"/);
+  it('carries folder context into the list rows and preserves DnD and bulk actions', () => {
+    const table = gallery.slice(gallery.indexOf('function ArtifactList('));
+    expect(table).toMatch(/data-testid="gallery-table"/);
+    expect(table).toMatch(/className={`fileRow/);
+    expect(table).toContain('data-testid="artifact-folder-badge"');
     expect(table).toContain('ARTIFACT_DRAG_MIME');
     expect(gallery).toContain('<BulkActionBar');
+    expect(libraryCss).toMatch(/\.fileRow\s*\{[^}]*display:\s*flex/);
   });
 });
 
@@ -418,12 +422,21 @@ describe('Review fixes: 403 hint, local sessions, SCIM revoke', () => {
 });
 
 describe('Phase 4 surfaces (nonvisual guards)', () => {
-  it('keeps dialog semantics, live regions, and Escape dismissal on the new drawers', () => {
-    for (const file of ['src/components/ProposalsDrawer.tsx', 'src/components/ActivityDrawer.tsx']) {
-      const source = read(file);
-      expect(source, `${file} is a modal dialog`).toMatch(/<Dialog\.Content[\s\S]*aria-describedby/);
-      expect(source, `${file} names its close control`).toMatch(/aria-label="Close [a-z ]+drawer"/);
-    }
+  it('keeps dialog semantics on the surviving drawers and the in-page review frame on the canvas', () => {
+    // Activity is still a modal drawer.
+    const activity = read('src/components/ActivityDrawer.tsx');
+    expect(activity).toMatch(/<Dialog\.Content[\s\S]*aria-describedby/);
+    expect(activity).toMatch(/aria-label="Close [a-z ]+drawer"/);
+    // Review is an in-page view: no modal, a visible return control, and the canvas stays
+    // mounted (hidden) underneath so opening it never reloads the sandboxed artifact.
+    const review = read('src/components/ProposalsDrawer.tsx');
+    expect(review).not.toContain('<Dialog.Content');
+    expect(review).toMatch(/<div className="review-view" data-testid="proposals-drawer">/);
+    expect(review).toContain('Back to artifact');
+    const artifactPage = read('src/pages/ArtifactPage.tsx');
+    expect(artifactPage).toMatch(/data-workspace-view=\{inPageView\}/);
+    expect(artifactPage).toMatch(/className="workspace-reader" data-hidden=\{inPageView \? 'true' : undefined\}/);
+    expect(artifactPage).toMatch(/testId="view-artifact-button"/);
     // The outline marks the active section and the follow banner announces politely.
     expect(read('src/components/DocumentOutline.tsx')).toMatch(/aria-current=/);
     expect(read('src/components/PresenceChips.tsx')).toMatch(/aria-live="polite"/);

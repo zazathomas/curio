@@ -34,12 +34,10 @@ test('comparison fits late frames, resizes and confines long source lines to the
   await page.goto(`/a/${slug}?proposals=1`);
   await checkFrame(page, 'base');
   await checkFrame(page, 'staged');
-  await page.getByRole('button', { name: 'Expand comparison' }).click();
-  await checkFrame(page, 'staged');
   for (const width of [390, 320]) {
     await page.setViewportSize({ width, height: 844 });
     await checkFrame(page, 'staged');
-    const body = page.locator('.rs-body');
+    const body = page.locator('[data-workspace-view="review"]');
     await expect.poll(() => body.evaluate((e) => e.scrollWidth - e.clientWidth)).toBeLessThanOrEqual(1);
   }
   expect(external).toEqual([]);
@@ -170,39 +168,48 @@ test('mobile search, artwork, review filter, stars, breadcrumbs and toolbar focu
   await expect(search).toBeVisible();
   expect(await search.evaluate((e) => e.clientWidth)).toBeGreaterThan(190);
   await page.getByRole('button', { name: 'Needs review' }).click();
-  await expect(page.getByTestId('library-count')).toHaveText('1 shown');
+  await expect(page.getByTestId('library-count')).toContainText('1 shown');
   const card = page.getByTestId('artifact-card-' + slug);
   await expect(card.getByRole('link', { name: 'Review 1 proposal' })).toBeVisible();
   await card.getByRole('button', { name: 'Star Launch metrics' }).click();
   await expect(card.getByRole('button', { name: 'Unstar Launch metrics' })).toBeVisible();
-  await page.getByRole('button', { name: /Starred/ }).click();
+  await page.getByRole('link', { name: 'Starred' }).click();
   await card.getByRole('button', { name: 'Unstar Launch metrics' }).click();
   await expect(card).toHaveCount(0);
   await page.getByRole('button', { name: 'Clear filters' }).first().click();
-  await page.getByRole('tab', { name: 'Shared with me' }).click();
+  await page.getByRole('link', { name: 'Shared' }).click();
   await expect(page.getByTestId('library-breadcrumb')).toContainText('Shared with me');
-  await page.getByRole('tab', { name: 'Owned' }).click();
+  await page.getByRole('link', { name: 'All' }).click();
   await card.getByTestId('artifact-artwork').click();
   await expect(page).toHaveURL(new RegExp(`/a/${slug}$`));
   for (const width of [320, 340, 360, 390, 641, 768]) {
     await page.setViewportSize({ width, height: 740 });
     await expect.poll(() => page.locator('.workspace-toolbar__title-text').evaluate(e => e.clientWidth)).toBeGreaterThan(55);
-    const actions = page.getByTestId('artifact-actions-menu');
-    await actions.click({ timeout: 2000 });
+    const more = page.getByTestId('artifact-more-menu');
+    await more.click({ timeout: 2000 });
     await expect(page.getByRole('menu')).toBeVisible();
     await page.keyboard.press('Escape');
     // Radix restores focus asynchronously. Finish closing before resizing or
     // moving focus, otherwise the delayed restore can steal the next Enter.
     await expect(page.getByRole('menu')).toBeHidden();
-    await expect(actions).toBeFocused();
+    await expect(more).toBeFocused();
   }
-  for (const name of ['proposals-button', 'share-button', 'activity-button']) {
-    const trigger = page.getByTestId(name);
-    await trigger.focus();
-    await expect(trigger).toBeFocused();
-    await page.keyboard.press('Enter');
-    await expect(page.getByRole('dialog')).toBeVisible();
-    await page.keyboard.press('Escape');
-    await expect(trigger).toBeFocused();
-  }
+  // The header actions are reachable by keyboard and open their in-page views.
+  await page.getByTestId('proposals-button').focus();
+  await expect(page.getByTestId('proposals-button')).toBeFocused();
+  await page.keyboard.press('Enter');
+  await expect(page.locator('[data-workspace-view="review"]')).toBeVisible();
+  await page.keyboard.press('Escape');
+  await expect(page.locator('[data-workspace-view="review"]')).toHaveCount(0);
+  await page.getByTestId('share-button').focus();
+  await page.keyboard.press('Enter');
+  await expect(page.locator('[data-workspace-view="share"]')).toBeVisible();
+  await page.keyboard.press('Escape');
+  await expect(page.locator('[data-workspace-view="share"]')).toHaveCount(0);
+  // Activity is grouped in the More menu and stays a modal drawer.
+  await page.getByTestId('artifact-more-menu').click();
+  await page.getByTestId('activity-button').click();
+  await expect(page.getByTestId('activity-drawer')).toBeVisible();
+  await page.keyboard.press('Escape');
+  await expect(page.getByTestId('activity-drawer')).toHaveCount(0);
 });
