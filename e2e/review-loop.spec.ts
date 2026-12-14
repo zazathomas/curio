@@ -94,7 +94,7 @@ test.describe('anchored comments (CO-2)', () => {
     await page.goto(`/a/${artifact.slug}`);
     await clickMoreItem(page, 'enter-edit-mode');
     await expect(page.getByTestId('slide-counter')).toHaveText('Slide 1 / 2');
-    await page.getByRole('button', { name: 'Next' }).click();
+    await page.getByRole('button', { name: 'Next', exact: true }).click();
     await expect(page.getByTestId('slide-counter')).toHaveText('Slide 2 / 2');
 
     await page.getByRole('button', { name: /Comments/ }).click();
@@ -104,7 +104,7 @@ test.describe('anchored comments (CO-2)', () => {
 
     const chip = page.getByTestId('comment-anchor').first();
     await expect(chip).toContainText('slide 2');
-    await page.getByRole('button', { name: 'Prev' }).click();
+    await page.getByRole('button', { name: 'Prev', exact: true }).click();
     await expect(page.getByTestId('slide-counter')).toHaveText('Slide 1 / 2');
     await chip.click();
     await expect(page.getByTestId('slide-counter')).toHaveText('Slide 2 / 2');

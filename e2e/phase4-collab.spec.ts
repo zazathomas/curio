@@ -866,7 +866,7 @@ test.describe('M29 responsive OpenCode audit', () => {
     expect(marked.ok(), await marked.text()).toBeTruthy();
 
     await page.goto('/?scope=templates');
-    await expect(page.getByRole('tab', { name: 'Templates' })).toBeVisible();
+    await expect(page.getByRole('heading', { name: 'Templates' })).toBeVisible();
     const overflow = await page.evaluate(() => ({
       scrollWidth: document.documentElement.scrollWidth,
       clientWidth: document.documentElement.clientWidth,
