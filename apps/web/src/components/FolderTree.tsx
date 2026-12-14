@@ -350,12 +350,12 @@ export function FolderTree({
           data-folder-name={folder.name}
           data-depth={depth}
           data-drop-active={isDropActive ? 'true' : 'false'}
-          className={`group flex items-center gap-1 border border-l-2 px-1.5 py-1 text-sm transition-colors ${
+          className={`group flex min-h-10 items-center gap-1 rounded-[var(--radius-control)] border px-1.5 py-1 text-[13px] transition-colors ${
             isDropActive
-              ? 'border-[var(--color-accent)] border-l-[var(--color-accent)] bg-[var(--color-accent-soft)] text-[var(--color-ink)]'
+              ? 'border-[var(--color-accent)] bg-[var(--color-accent-soft)] text-[var(--color-ink)]'
               : isSelected
-                ? 'border-transparent border-l-[var(--color-ink)] bg-[var(--color-surface-hover)] font-medium text-[var(--color-ink)]'
-                : 'border-transparent border-l-transparent text-[var(--color-ink-soft)] hover:bg-[var(--color-surface-hover)] hover:text-[var(--color-ink)]'
+                ? 'border-transparent bg-[var(--color-tint)] font-medium text-[var(--color-accent)]'
+                : 'border-transparent text-[var(--color-ink-soft)] hover:bg-[var(--color-surface-hover)] hover:text-[var(--color-ink)]'
           } ${isDraggingThis ? 'opacity-40' : ''} ${folder.role === 'owner' ? 'cursor-grab active:cursor-grabbing' : ''}`}
         >
           {hasChildren ? (
@@ -415,9 +415,9 @@ export function FolderTree({
               className="flex min-w-0 flex-1 items-center gap-1.5 text-left"
             >
               {isSelected || (hasChildren && isExpanded) ? (
-                <FolderOpen className="h-3.5 w-3.5 shrink-0 text-[var(--color-ink)]" aria-hidden="true" />
+                <FolderOpen className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
               ) : (
-                <Folder className="h-3.5 w-3.5 shrink-0 text-[var(--color-muted)]" aria-hidden="true" />
+                <Folder className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
               )}
               <span className="min-w-0 flex-1 truncate">{folder.name}</span>
             </button>
@@ -593,13 +593,10 @@ export function FolderTree({
   const rootDropActive = dropTargetId === '__root__';
 
   return (
+    // No heading here: the rail's FOLDERS eyebrow labels this panel (and the small-screen
+    // drawer supplies its own dialog title), so the tree starts straight at the rows.
     <aside className="min-w-0 space-y-3" aria-label="Folders" data-testid="folder-tree-panel">
-      <div className="flex items-center justify-between">
-        <h2 className="text-[11px] uppercase tracking-[0.12em] text-[var(--color-muted)]">Folders</h2>
-        <span className="font-mono text-[10px] text-[var(--color-faint)]">{folders.length}</span>
-      </div>
-
-      <ul role="tree" aria-label="Folder directory" className="space-y-0.5 text-sm" data-testid="folder-tree">
+      <ul role="tree" aria-label="Folder directory" className="space-y-0.5" data-testid="folder-tree">
         <li role="treeitem" aria-selected={selectedFolder === null}>
           <div
             onDragOver={(event) => handleDragOver(event, '__root__', null)}
@@ -608,22 +605,22 @@ export function FolderTree({
             data-testid="folder-root-drop"
             data-folder-id="root"
             data-drop-active={rootDropActive ? 'true' : 'false'}
-            className={`border border-l-2 transition-colors ${
+            className={`rounded-[var(--radius-control)] border transition-colors ${
               rootDropActive
-                ? 'border-[var(--color-accent)] border-l-[var(--color-accent)] bg-[var(--color-accent-soft)]'
+                ? 'border-[var(--color-accent)] bg-[var(--color-accent-soft)]'
                 : selectedFolder === null
-                  ? 'border-transparent border-l-[var(--color-ink)] bg-[var(--color-surface-hover)] font-medium text-[var(--color-ink)]'
-                  : 'border-transparent border-l-transparent hover:bg-[var(--color-surface-hover)]'
+                  ? 'border-transparent bg-[var(--color-tint)] font-medium text-[var(--color-accent)]'
+                  : 'border-transparent text-[var(--color-ink-soft)] hover:bg-[var(--color-surface-hover)] hover:text-[var(--color-ink)]'
             }`}
           >
             <button
               type="button"
               onClick={() => onOpenFolder(null)}
               aria-pressed={selectedFolder === null}
-              className="flex w-full items-center gap-1.5 px-2 py-1.5 text-left text-sm"
+              className="flex min-h-10 w-full items-center gap-1.5 rounded-[var(--radius-control)] px-1.5 py-1 text-left text-[13px]"
             >
-              <FolderOpen className="h-3.5 w-3.5 shrink-0 text-[var(--color-ink)]" aria-hidden="true" />
-              <span className="truncate">All my artifacts</span>
+              <FolderOpen className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+              <span className="min-w-0 flex-1 truncate">All my artifacts</span>
             </button>
           </div>
         </li>
