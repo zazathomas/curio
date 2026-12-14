@@ -24,36 +24,31 @@ export interface EmptyStateProps {
 }
 
 /**
- * Empty state with icon, title, explanation, optional CTA, and an optional
- * collapsible quick-copy snippet (UI-UX U1).
+ * Refined empty state: a centered quiet icon, a bold short title, one line of
+ * explanation, an optional primary CTA, and an optional collapsible quick-copy
+ * snippet (UI-UX U1). Secondary controls (Clear filters, View owned) sit directly
+ * under the CTA as soft buttons.
  */
 export function EmptyState({ icon, title, description, action, snippet, secondary }: EmptyStateProps) {
   const [copied, setCopied] = useState(false);
 
   return (
-    <div className="curio-card border border-[var(--color-line)] bg-[var(--color-surface)] p-10 text-center" data-testid="empty-state">
+    <div className="mx-auto max-w-md px-4 py-10 text-center" data-testid="empty-state">
       {icon ? (
-        <div
-          aria-hidden="true"
-          className="mx-auto grid h-12 w-12 place-items-center border border-[var(--color-line)] bg-[var(--color-surface-weak)] font-mono text-xl text-[var(--color-ink)]"
-        >
+        <div aria-hidden="true" className="mx-auto mb-4 grid h-11 w-11 place-items-center text-[var(--color-muted)]">
           {icon}
         </div>
       ) : null}
-      <h2 className="mt-4 font-mono text-base text-[var(--color-ink)]">{title}</h2>
-      <p className="mx-auto mt-2 max-w-md text-sm text-[var(--color-muted)]">{description}</p>
+      <h2 className="text-base font-semibold tracking-[-0.02em] text-[var(--color-ink)]">{title}</h2>
+      <p className="mx-auto mt-2 max-w-sm text-sm leading-relaxed text-[var(--color-muted)]">{description}</p>
       {action ? (
-        <button
-          type="button"
-          onClick={action.onClick}
-          className="mt-5 border border-[var(--color-ink)] bg-[var(--color-ink)] px-4 py-2 text-sm font-medium text-[var(--color-ink-inverted)] hover:bg-[var(--color-ink-soft)]"
-        >
+        <button type="button" onClick={action.onClick} className="btn btn-primary mt-5">
           {action.label}
         </button>
       ) : null}
-      {secondary ? <div className="mt-3 text-sm">{secondary}</div> : null}
+      {secondary ? <div className="mt-3 flex flex-wrap justify-center gap-2 text-sm">{secondary}</div> : null}
       {snippet ? (
-        <details className="mx-auto mt-6 max-w-lg border border-[var(--color-line)] bg-[var(--color-surface-weak)] p-3 text-left">
+        <details className="mx-auto mt-6 max-w-md border border-[var(--color-line)] bg-[var(--color-surface-weak)] p-3 text-left">
           <summary className="cursor-pointer font-mono text-sm text-[var(--color-ink)]">{snippet.summary}</summary>
           <div className="mt-2 flex items-start gap-2">
             <code className="min-w-0 flex-1 overflow-x-auto bg-[var(--color-code-bg)] px-2 py-1.5 font-mono text-xs text-[var(--color-code-ink)]">
@@ -61,7 +56,7 @@ export function EmptyState({ icon, title, description, action, snippet, secondar
             </code>
             <button
               type="button"
-              className="shrink-0 border border-[var(--color-line)] px-2 py-1 text-xs text-[var(--color-ink)] hover:bg-[var(--color-surface-hover)]"
+              className="btn btn-soft shrink-0"
               onClick={() => {
                 void copyToClipboard(snippet.code).then((ok) => setCopied(ok));
               }}
