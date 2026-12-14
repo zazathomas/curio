@@ -59,8 +59,11 @@
   html .workspace-toolbar__control .workspace-toolbar__icon > svg { width: 18px; height: 18px; }
   html .workspace-toolbar__menu-trigger { width: var(--touch-size); }
   .workspace-toolbar[data-tablet] [data-testid='version-select-trigger'] { max-width: 11rem; }
-  /* No hover needed to discover folder actions. The menu also contains New subfolder. */
+  /* No hover needed to discover folder actions. The menu also contains New subfolder. The
+     Refined rail keeps its 44px touch targets: wider while expanded, and in the collapsed
+     66px strip the horizontal padding shrinks so a 44px control still fits. */
   [data-app-nav]:not([data-collapsed]) { width: 15rem; }
+  [data-app-nav][data-collapsed] { padding-inline: 0.5rem; }
   [data-folder-id] [data-touch-target] { opacity: 1; }
   [data-folder-id] > svg, [data-folder-id] .folder-add-child { display: none; }
   [data-testid='folder-tree'] [role='group'] { margin-left: 0.35rem; padding-left: 0.25rem; }

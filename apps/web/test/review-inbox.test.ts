@@ -14,6 +14,7 @@ import { existsSync, readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { ApiError, api, type InboxItem, type InboxPage } from '../src/lib/api';
+import { isNavActive } from '../src/components/Layout';
 import {
   INBOX_PAGE_SIZE,
   formatInboxTime,
@@ -240,18 +241,18 @@ describe('inbox route and navigation', () => {
 
   it('lists Inbox as the only queue in the primary navigation, which is shown to signed-in users only', () => {
     const layout = read('src/components/Layout.tsx');
-    expect(layout).toContain("{ to: '/inbox', label: 'Inbox' },");
+    expect(layout).toContain("{ to: '/inbox', label: 'In review' },");
     // No second queue: neither the desktop rail nor the mobile drawer offers Confirmations.
     expect(layout).not.toContain("to: '/confirmations'");
     expect(layout).not.toContain("label: 'Confirmations'");
     // The nav model feeds both the desktop rail and the mobile drawer through one list.
-    expect(layout).toContain('const navItems = useNavItems(Boolean(me?.is_operator));');
+    expect(layout).toContain('const navItems = useNavItems();');
     expect(layout).toContain('const showPrimaryNav = me !== null;');
     expect(layout.match(/navItems\.map\(\(item, index\)/g)?.length).toBe(2);
     expect(layout).toContain('navItems={navItems}');
   });
 
-  it('moves the pending-confirmation count onto the Inbox link in both the rail and the drawer', () => {
+  it('moves the pending-confirmation count onto the In review link in both the rail and the drawer', () => {
     const layout = read('src/components/Layout.tsx');
     expect(layout.match(/pendingCount=\{item\.to === '\/inbox' \? pendingCount : 0\}/g)?.length).toBe(2);
     expect(layout).not.toMatch(/pendingCount=\{item\.to === '(?!\/inbox)/);
@@ -304,6 +305,104 @@ describe('inbox route and navigation', () => {
       "setNotice('Enabling the public link needs your confirmation. Review it in your Inbox.');",
     );
     expect(share).not.toMatch(/Confirmations/);
+  });
+});
+
+/* ------------------------------------------------------------------ */
+/* Refined shell: rail, user menu, artifact chrome                     */
+/* ------------------------------------------------------------------ */
+
+describe('refined workspace rail', () => {
+  it('marks the current workspace filter from the path and its scope query, not just the path', () => {
+    expect(isNavActive('/', '/', '')).toBe(true);
+    // Starred and Shared are their own filters: All artifacts must not stay current.
+    expect(isNavActive('/', '/?starred=1', '')).toBe(false);
+    expect(isNavActive('/', '/?starred=1', '?starred=1')).toBe(true);
+    expect(isNavActive('/', '/', '?starred=1')).toBe(false);
+    expect(isNavActive('/', '/?scope=shared', '?scope=shared')).toBe(true);
+    expect(isNavActive('/', '/?scope=shared', '?scope=owned&starred=1')).toBe(false);
+    // A folder lives under All artifacts, so filing context keeps that filter current.
+    expect(isNavActive('/', '/', '?folder=abc')).toBe(true);
+    // Route destinations ignore the query and match nested paths.
+    expect(isNavActive('/inbox', '/inbox', '')).toBe(true);
+    expect(isNavActive('/settings', '/settings', '?tab=1')).toBe(true);
+    expect(isNavActive('/', '/inbox', '')).toBe(false);
+  });
+
+  it('renders the wordmark, both Refined sections and the collapsible 195px rail', () => {
+    const layout = read('src/components/Layout.tsx');
+    expect(layout).toContain("const LG_QUERY = '(min-width: 900px)';");
+    expect(layout).toContain("'curio.nav.collapsed'");
+    // Wordmark: primary-fill tile with a white Layers glyph and the mono 22px lockup.
+    expect(layout).toMatch(/bg-\[var\(--color-primary\)\][^`]*Layers/);
+    expect(layout).toMatch(/text-\[22px\] lowercase leading-none tracking-\[-0\.075em\]/);
+    expect(layout).toMatch(/fontWeight: 720/);
+    // Sections: WORKSPACE (four filters) above FOLDERS (the page portal slot).
+    expect(layout).toContain('>Workspace</p>');
+    expect(layout).toContain('>Folders</p>');
+    expect(layout.match(/className="eyebrow mx-\[9px\] mb-\[10px\] mt-8 group-data-collapsed:hidden"/g)?.length).toBe(2);
+    expect(layout).toContain('data-testid="nav-rail-extras"');
+    // Geometry: 195px (176px at <= 1130px), 66px collapsed, persisted preference.
+    expect(layout).toMatch(/w-\[195px\][^"]*max-\[1130px\]:w-\[176px\]/);
+    expect(layout).toMatch(/data-collapsed:w-\[66px\]/);
+    // No desktop top header for signed-in library routes: the compact header is < 900px only.
+    expect(layout).toContain("' max-[899px]:block min-[900px]:hidden'");
+    // Counts only where data already exists: the In review link only.
+    expect(layout.match(/pendingCount=\{item\.to === '\/inbox' \? pendingCount : 0\}/g)?.length).toBe(2);
+  });
+
+  it('reaches every account utility from the user block menu', () => {
+    const layout = read('src/components/Layout.tsx');
+    const account = between(layout, 'function AccountMenu(', 'function MobileNavDrawer(');
+    expect(account).toContain('data-testid="nav-account"');
+    expect(account).toContain('Settings');
+    expect(account).toContain('Command palette');
+    expect(account).toContain('Keyboard shortcuts');
+    expect(account).toContain('Sign out');
+    // Theme is a four-way radio group, with the preserved trigger-item test id.
+    expect(account).toContain('data-testid="theme-cycle-button"');
+    expect(account).toMatch(/THEME_CYCLE\.map/);
+    expect(account).toMatch(/<DropdownMenu\.RadioGroup value=\{preference\}/);
+    // Operator and Sign out are gated, never rendered unconditionally.
+    expect(account).toMatch(/\{isOperator \? \(/);
+    expect(account).toContain('<Link to="/admin">');
+    expect(account).toMatch(/\{onSignOut \? \(/);
+    expect(account).toMatch(/isOperator \? 'Operator' : 'Member'/);
+  });
+
+  it('keeps the artifact top-bar slot neutral and paints the comment aside as the context pane', () => {
+    const layout = read('src/components/Layout.tsx');
+    expect(layout).toContain('data-testid="artifact-top-bar" className="w-full"');
+    expect(layout).toMatch(
+      /data-context-pane[\s\S]{0,400}w-\[29%\] min-w-\[270px\][^`]*rounded-\[var\(--radius-control\)\] border border-\[var\(--color-line\)\] bg-\[var\(--color-surface\)\] p-\[18px\]/,
+    );
+    expect(layout).toContain('gap-[26px]');
+    // Below 900px the same rail content still opens in the slide-over drawer.
+    expect(layout).toContain('<SideRailDrawer');
+  });
+});
+
+describe('refined folder tree', () => {
+  it('drops its own heading and matches the workspace rows while keeping DnD and test ids', () => {
+    const tree = read('src/components/FolderTree.tsx');
+    // The rail's FOLDERS eyebrow (and the small-screen drawer title) labels the panel.
+    expect(tree).not.toMatch(/<h2[^>]*>\s*Folders\s*<\/h2>/);
+    expect(tree).toContain('data-testid="folder-tree"');
+    expect(tree).toContain('data-testid="folder-root-drop"');
+    expect(tree).toContain('data-folder-name={folder.name}');
+    expect(tree).toContain('aria-label="Folders"');
+    // Rows: 40px, 13px label, mono 11px count, tint fill for the current folder.
+    expect(tree).toMatch(/min-h-10[^`]*rounded-\[var\(--radius-control\)\][^`]*text-\[13px\]/);
+    expect(tree).toMatch(/bg-\[var\(--color-tint\)\] font-medium text-\[var\(--color-accent\)\]/);
+    expect(tree).toMatch(/font-mono text-\[11px\] text-\[var\(--color-muted\)\]/);
+    expect(tree).toContain('ARTIFACT_DRAG_MIME');
+    expect(tree).toContain('FOLDER_DRAG_MIME');
+  });
+
+  it('keeps the collapsed coarse-pointer rail wide enough for 44px targets', () => {
+    const touch = read('src/touch.css');
+    expect(touch).toMatch(/\[data-app-nav\]:not\(\[data-collapsed\]\) \{ width: 15rem; \}/);
+    expect(touch).toMatch(/\[data-app-nav\]\[data-collapsed\] \{ padding-inline: 0\.5rem; \}/);
   });
 });
 
