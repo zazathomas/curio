@@ -42,6 +42,12 @@ async function selectText(page: Page, phrase: string): Promise<void> {
   expect(selected, `selected "${phrase}"`).toBe(true);
 }
 
+/** Grouped toolbar controls live behind the single More menu. */
+async function clickMoreItem(page: Page, testId: string): Promise<void> {
+  await page.getByTestId('artifact-more-menu').click();
+  await page.getByTestId(testId).click();
+}
+
 test.describe('anchored comments (CO-2)', () => {
   test('anchors a comment to the current selection and jumps back to it', async ({ page, context }) => {
     await signIn(context, 'anchors@example.com');
@@ -52,7 +58,7 @@ test.describe('anchored comments (CO-2)', () => {
     });
 
     await page.goto(`/a/${artifact.slug}`);
-    await page.getByTestId('enter-edit-mode').click();
+    await clickMoreItem(page, 'enter-edit-mode');
     await expect(page.locator('.ProseMirror')).toContainText('billing export');
 
     await page.getByRole('button', { name: /Comments/ }).click();
@@ -86,9 +92,9 @@ test.describe('anchored comments (CO-2)', () => {
     });
 
     await page.goto(`/a/${artifact.slug}`);
-    await page.getByTestId('enter-edit-mode').click();
+    await clickMoreItem(page, 'enter-edit-mode');
     await expect(page.getByTestId('slide-counter')).toHaveText('Slide 1 / 2');
-    await page.getByRole('button', { name: 'Next' }).click();
+    await page.getByRole('button', { name: 'Next', exact: true }).click();
     await expect(page.getByTestId('slide-counter')).toHaveText('Slide 2 / 2');
 
     await page.getByRole('button', { name: /Comments/ }).click();
@@ -98,7 +104,7 @@ test.describe('anchored comments (CO-2)', () => {
 
     const chip = page.getByTestId('comment-anchor').first();
     await expect(chip).toContainText('slide 2');
-    await page.getByRole('button', { name: 'Prev' }).click();
+    await page.getByRole('button', { name: 'Prev', exact: true }).click();
     await expect(page.getByTestId('slide-counter')).toHaveText('Slide 1 / 2');
     await chip.click();
     await expect(page.getByTestId('slide-counter')).toHaveText('Slide 2 / 2');
@@ -116,10 +122,10 @@ test.describe('pending edit requests (ED-4)', () => {
     });
 
     await page.goto(`/a/${artifact.slug}`);
-    await page.getByTestId('enter-edit-mode').click();
+    await clickMoreItem(page, 'enter-edit-mode');
     await expect(page.locator('.ProseMirror')).toContainText('rollout starts');
     await selectText(page, 'rollout starts on Monday');
-    await page.getByTestId('request-edit').click();
+    await clickMoreItem(page, 'request-edit');
     await expect(page.getByTestId('pending-edits')).toBeVisible();
     await page.getByRole('button', { name: 'Use current selection' }).click();
     await page.getByLabel('What should the agent change?').fill('Add the concrete date and owner.');
@@ -127,7 +133,11 @@ test.describe('pending edit requests (ED-4)', () => {
 
     await expect(page.getByTestId('pending-edits')).toContainText('Add the concrete date and owner.');
     await expect(page.getByTestId('pending-edits')).toContainText('rollout starts on Monday');
+    // The grouped control carries the open-request count once the drawer is closed.
+    await page.getByRole('button', { name: 'Close edit requests drawer' }).click();
+    await page.getByTestId('artifact-more-menu').click();
     await expect(page.getByTestId('request-edit')).toContainText('(1)');
+    await page.getByTestId('request-edit').click();
 
     // The queue is visible to agents over MCP (checked in Vitest); dismiss removes it here.
     await page.getByRole('button', { name: 'Dismiss' }).click();

@@ -5,16 +5,18 @@ import { Check, Ellipsis } from 'lucide-react';
 /**
  * Refined artifact workspace toolbar controls (viewer task).
  *
- * The artifact workspace keeps its content first: one hairline row with a library
- * return, a truncating title/version cluster, and the controls people actually need
- * while reviewing or editing. Every control here shares the same 4px geometry,
- * white paper surface and hairline rule from the design tokens; phones grow the
- * controls to the 44px touch floor and secondary actions collapse into
- * `ToolbarOverflowMenu` instead of wrapping or overflowing the header.
+ * The workspace header is content first: a library return, a truncating monospace title with its
+ * version marker and star, then the three actions people reach for while reading (Focus, Review,
+ * Share). Everything else lives in one `ToolbarMenuEntry` list behind the More trigger. Every
+ * control is a foundation `.btn` so the header, gallery and dialogs share one action family;
+ * phones grow the controls to the 44px touch floor and wrap the action row instead of
+ * overflowing.
  *
- * These are presentational only: `ArtifactPage` owns every permission check,
- * shortcut and request, so the toolbar can never invent an action.
+ * These are presentational only: `ArtifactPage` owns every permission check, shortcut and
+ * request, so the toolbar can never invent an action.
  */
+
+export type ToolbarButtonVariant = 'primary' | 'soft' | 'ghost';
 
 export interface ToolbarButtonProps {
   /** Accessible name (and default tooltip). Counts belong here too. */
@@ -22,7 +24,7 @@ export interface ToolbarButtonProps {
   icon: ReactNode;
   testId: string;
   onClick: () => void;
-  /** Visible text label. Priority actions also show labels on phones. */
+  /** Visible text label. Icon-only buttons omit it. */
   text?: string;
   /** Appended after the visible label when it changes what the action covers. */
   count?: number;
@@ -32,11 +34,11 @@ export interface ToolbarButtonProps {
   pressed?: boolean;
   disabled?: boolean;
   title?: string;
-  /** Keep the text label for wide screens only (metadata-style controls). */
-  wideLabel?: boolean;
+  /** Shared action family; defaults to the quiet `btn-soft` secondary. */
+  variant?: ToolbarButtonVariant;
 }
 
-/** A single hairline icon/label control in the artifact toolbar. */
+/** One foundation-styled action in the artifact header. */
 export function ToolbarButton({
   label,
   icon,
@@ -48,7 +50,7 @@ export function ToolbarButton({
   pressed,
   disabled,
   title,
-  wideLabel,
+  variant = 'soft',
 }: ToolbarButtonProps) {
   return (
     <button
@@ -60,13 +62,13 @@ export function ToolbarButton({
       title={title ?? label}
       data-testid={testId}
       data-touch-target
-      className={`workspace-toolbar__control${pressed ? ' workspace-toolbar__control--pressed' : ''}`}
+      className={`btn btn-${variant}${text ? '' : ' btn-icon'}${pressed ? ' is-pressed' : ''}`}
     >
       <span className="workspace-toolbar__icon" aria-hidden="true">
         {icon}
       </span>
       {text ? (
-        <span className={`workspace-toolbar__label${wideLabel ? ' workspace-toolbar__label--wide' : ''}`}>
+        <span className="workspace-toolbar__label">
           {text}
           {count !== undefined && count > 0 ? <span className="workspace-toolbar__count"> ({count > 99 ? '99+' : count})</span> : null}
         </span>
@@ -76,39 +78,25 @@ export function ToolbarButton({
   );
 }
 
-/**
- * The single filled primary control in the toolbar (Share, and Done while editing).
- * Uses the shared primary tokens so every route paints the same blue action family.
- */
-export function ToolbarPrimaryButton({
-  label,
-  icon,
-  testId,
-  onClick,
-  text,
-  disabled,
-}: Omit<ToolbarButtonProps, 'pressed' | 'wideLabel' | 'count' | 'badge'>) {
+/** The one overflow trigger; both it and the title chevron open the same menu root. */
+export function ToolbarMenuTrigger({ label, testId }: { label: string; testId: string }) {
   return (
-    <button
-      type="button"
-      onClick={onClick}
-      aria-label={label}
-      disabled={disabled}
-      title={label}
-      data-testid={testId}
-      data-touch-target
-      className="workspace-toolbar__control workspace-toolbar__primary"
-    >
-      <span className="workspace-toolbar__icon" aria-hidden="true">
-        {icon}
-      </span>
-      {text ? <span className="workspace-toolbar__label">{text}</span> : null}
-    </button>
+    <DropdownMenu.Trigger asChild>
+      <button
+        type="button"
+        aria-label={label}
+        title={label}
+        data-testid={testId}
+        data-touch-target
+        className="btn btn-soft btn-icon workspace-toolbar__more"
+      >
+        <Ellipsis aria-hidden="true" />
+      </button>
+    </DropdownMenu.Trigger>
   );
 }
 
-export interface ToolbarMenuItem {
-  key: string;
+export interface ToolbarMenuEntryProps {
   label: string;
   icon: ReactNode;
   onSelect: () => void;
@@ -117,63 +105,44 @@ export interface ToolbarMenuItem {
   /** Renders a check mark for a control that is currently open/active. */
   pressed?: boolean;
   count?: number;
+  /** Right-aligned shortcut hint (e.g. `f`, `i`). */
+  shortcut?: string;
+  /** Destructive rows keep the danger ink of the rest of the app. */
+  danger?: boolean;
 }
 
 /**
- * Secondary controls grouped behind one labelled menu. Phones use it so long
- * titles keep their room and the primary Share button never leaves the row;
- * nothing is dropped — every workflow stays one tap away.
+ * One row of the shared More menu. Secondary workspace controls live here so the header can keep
+ * its three primary actions without dropping a workflow: nothing is removed, only grouped.
  */
-export function ToolbarOverflowMenu({
+export function ToolbarMenuEntry({
   label,
+  icon,
+  onSelect,
   testId,
-  items,
-}: {
-  label: string;
-  testId: string;
-  items: ToolbarMenuItem[];
-}) {
+  disabled,
+  pressed,
+  count,
+  shortcut,
+  danger,
+}: ToolbarMenuEntryProps) {
   return (
-    <DropdownMenu.Root>
-      <DropdownMenu.Trigger asChild>
-        <button
-          type="button"
-          aria-label={label}
-          title={label}
-          data-testid={testId}
-          data-touch-target
-          className="workspace-toolbar__control"
-        >
-          <Ellipsis className="workspace-toolbar__icon" aria-hidden="true" />
-        </button>
-      </DropdownMenu.Trigger>
-      <DropdownMenu.Portal>
-        <DropdownMenu.Content
-          align="end"
-          sideOffset={6}
-          className="curio-overlay-shadow z-50 w-60 border border-[var(--color-line-strong)] bg-[var(--color-surface)] p-1.5 text-sm"
-          data-testid={`${testId}-content`}
-        >
-          {items.map((item) => (
-            <DropdownMenu.Item
-              key={item.key}
-              disabled={item.disabled}
-              onSelect={item.onSelect}
-              {...(item.testId ? { 'data-testid': item.testId } : {})}
-              className="workspace-toolbar__menu-item flex cursor-pointer items-center gap-2.5 px-2.5 py-2 text-[var(--color-ink)] outline-none data-[highlighted]:bg-[var(--color-surface-hover)] data-[disabled]:opacity-50"
-            >
-              <span className="text-[var(--color-muted)]" aria-hidden="true">
-                {item.icon}
-              </span>
-              <span className="min-w-0 flex-1 truncate">
-                {item.label}
-                {item.count !== undefined && item.count > 0 ? ` (${item.count})` : ''}
-              </span>
-              {item.pressed ? <Check className="h-4 w-4 shrink-0 text-[var(--color-ink)]" aria-hidden="true" /> : null}
-            </DropdownMenu.Item>
-          ))}
-        </DropdownMenu.Content>
-      </DropdownMenu.Portal>
-    </DropdownMenu.Root>
+    <DropdownMenu.Item
+      disabled={disabled}
+      onSelect={onSelect}
+      aria-label={label}
+      {...(testId ? { 'data-testid': testId } : {})}
+      className={`workspace-menu__item${danger ? ' workspace-menu__item--danger' : ''}`}
+    >
+      <span className="workspace-menu__icon" aria-hidden="true">
+        {icon}
+      </span>
+      <span className="workspace-menu__label">
+        {label}
+        {count !== undefined && count > 0 ? ` (${count})` : ''}
+      </span>
+      {shortcut ? <kbd className="workspace-menu__shortcut">{shortcut}</kbd> : null}
+      {pressed ? <Check className="workspace-menu__check" aria-hidden="true" /> : null}
+    </DropdownMenu.Item>
   );
 }

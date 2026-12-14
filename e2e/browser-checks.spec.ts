@@ -22,6 +22,8 @@ const HTML_THROWS =
 
 async function openChecks(page: Page, path: string): Promise<void> {
   await page.goto(path);
+  // Checks is grouped inside the refined More menu.
+  await page.getByTestId('artifact-more-menu').click();
   await page.getByTestId('checks-button').click();
   await expect(page.getByTestId('browser-checks')).toBeVisible();
   await expect(page.getByTestId('checks-run')).toBeEnabled();
@@ -146,6 +148,7 @@ test.describe('browser checks in the reviewer’s browser', () => {
           await expect(preview.locator('body')).toContainText('ok');
           expect(await preview.locator('body').evaluate(() => self.origin)).toBe('null');
         }
+        await page.getByTestId('artifact-more-menu').click();
         await page.getByTestId('checks-button').click();
         await page.getByTestId('checks-run').click();
         for (const size of ['desktop', 'mobile']) {
@@ -187,7 +190,9 @@ test.describe('browser checks in the reviewer’s browser', () => {
     expect(JSON.stringify(runs)).not.toContain('immediate failure');
     // The toolbar shows the outcome so it is visible before sharing.
     await page.getByTestId('checks-close').click();
+    await page.getByTestId('artifact-more-menu').click();
     await expect(page.getByTestId('checks-button')).toHaveAttribute('aria-label', 'Checks (Error)');
+    await page.keyboard.press('Escape');
     await expect(page.getByTestId('artifact-frame')).toBeVisible();
   });
 

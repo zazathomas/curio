@@ -160,7 +160,7 @@ describe('gallery empty-state copy per scope', () => {
   it('prefers "no matches" over the scope copy whenever filters are active', () => {
     for (const scope of SCOPES) {
       expect(emptyStateForScope(scope, true), scope).toEqual({
-        title: 'No matches for these filters',
+        title: 'No matching artifacts',
         description: expect.stringContaining('clear the filters'),
         secondary: 'clear-filters',
       });
@@ -210,7 +210,7 @@ describe('gallery folder delete', () => {
 
 describe('gallery move, download, and delete affordances', () => {
   it('offers "No folder (root)" in the bulk move menu and unfiles on it', () => {
-    const bar = between(gallery, 'function BulkActionBar(', 'function typeGlyph(');
+    const bar = between(gallery, 'function BulkActionBar(', '\n}\n');
     expect(bar).toContain('placeholder="Move to folder…"');
     expect(bar).toContain("{ value: ROOT_FOLDER_VALUE, label: 'No folder (root)' }");
     expect(bar).toContain('onMoveToFolder(val === ROOT_FOLDER_VALUE ? null : val)');
@@ -255,10 +255,11 @@ describe('gallery move, download, and delete affordances', () => {
   });
 
   it('lets grid card titles use the full card width over two lines with a tooltip', () => {
-    const card = between(gallery, 'data-testid={`artifact-card-${artifact.slug}`}', 'function ArtifactTable(');
+    const card = between(gallery, 'data-testid={`artifact-card-${artifact.slug}`}', '{hasBadges ? (');
     expect(card).toMatch(
-      /<Link\s+to=\{`\/a\/\$\{artifact\.slug\}`\}\s+title=\{artifact\.title\}\s+className="library-card-title line-clamp-2 break-words text-\[16px\] font-semibold leading-snug text-\[var\(--color-ink\)\] hover:text-\[var\(--color-accent\)\]"\s*>\s*\{artifact\.title\}\s*<\/Link>/,
+      /<Link\s+to=\{`\/a\/\$\{artifact\.slug\}`\}\s+title=\{artifact\.title\}\s+aria-label=\{artifact\.title\}/,
     );
+    expect(card).toContain('<span className="filecard-name">{artifact.title}</span>');
     // The old layout squeezed the title between the icon and the star button.
     expect(card).not.toContain('block truncate font-mono text-sm');
   });
@@ -276,10 +277,11 @@ describe('gallery move, download, and delete affordances', () => {
     expect(monogramFor('Ünicode artifact')).toBe('ÜA');
   });
 
-  it('scrolls the table view inside the shared horizontal scroll container', () => {
-    expect(gallery).toContain("import { HorizontalScrollContainer } from '../components/ScrollArea';");
-    expect(gallery).toContain('<HorizontalScrollContainer data-testid="gallery-table">');
-    expect(gallery).toContain('</HorizontalScrollContainer>');
+  it('keeps the list view inside its own scroll-safe gallery table region', () => {
+    expect(gallery).toContain('<div data-testid="gallery-table">');
+    expect(gallery).toContain('<ul className="curio-gallery-rows">');
+    // The refined list is a row list, never a wide table that could overflow the page.
+    expect(gallery).not.toContain('<table');
   });
 });
 
@@ -608,7 +610,7 @@ describe('share dialog validation and disabled toggles', () => {
     expect(embedToggle).toContain('disabled={embedDisabled}');
     // The refined option row marks its label with `data-disabled`, and the stylesheet dims the
     // row and mutes its title so the disabled state is still visible, not only semantic.
-    const shareStyles = read('src/components/review-share.css');
+    const shareStyles = read('src/components/share.css');
     expect(shareStyles).toMatch(/\.rs-option\[data-disabled='true'\] \{\s*opacity: 0\.6;\s*\}/);
     expect(shareStyles).toMatch(
       /\.rs-option\[data-disabled='true'\] \.rs-option-title \{\s*color: var\(--color-muted\);\s*\}/,
@@ -653,10 +655,9 @@ describe('artifact editor unsaved-edit guard', () => {
       /const exitEditMode = useCallback\(\(\): void => \{\s*if \(hasUnsavedChanges\) \{\s*setUnsavedDialogOpen\(true\);\s*return;\s*\}\s*performExitEditMode\(\);/,
     );
     // …and is the single exit path used by Done, the editor toolbars, the `e` shortcut, and the command palette.
-    // Done moved into the refined `ToolbarPrimaryButton`, which forwards its `label` to the
-    // accessible name and keeps the same `exit-edit-mode` hook and exit handler.
+    // Edit/Done live in the refined More menu; the row keeps the same `exit-edit-mode` hook and handler.
     expect(artifact).toMatch(
-      /<ToolbarPrimaryButton\s+label="Done"[\s\S]{0,300}?testId="exit-edit-mode"\s+onClick=\{exitEditMode\}/,
+      /label=\{editing \? 'Done editing' : 'Edit artifact'\}[\s\S]{0,400}?testId=\{editing \? 'exit-edit-mode' : 'enter-edit-mode'\}[\s\S]{0,200}?onSelect=\{\(\) => \(editing \? exitEditMode\(\) : setEditing\(true\)\)\}/,
     );
     expect((artifact.match(/onDone: exitEditMode,/g) ?? []).length).toBeGreaterThanOrEqual(2);
     expect(artifact).toMatch(/case 'e':[\s\S]{0,200}if \(editing\) exitEditMode\(\);/);
