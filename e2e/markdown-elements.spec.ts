@@ -1,5 +1,5 @@
 import { expect, test } from '@playwright/test';
-import { blockExternal, createArtifact, signIn } from './helpers';
+import { blockExternal, clickArtifactMenuItem, createArtifact, signIn } from './helpers';
 
 const ALL_MARKDOWN_ELEMENTS = [
   '# Heading One',
@@ -163,7 +163,7 @@ test.describe('Complete Markdown element rendering & round-trip', () => {
     await assertReadOnlyElements();
 
     // 2. Enter edit mode, make a minor edit, save v2, return to read-only, and re-validate every element!
-    await page.getByTestId('enter-edit-mode').click();
+    await clickArtifactMenuItem(page, 'enter-edit-mode');
     const editor = page.getByTestId('markdown-collab-editor');
     await expect(editor).toBeVisible();
     await expect(editor.locator('pre code .hljs-keyword').first()).toBeVisible({ timeout: 10_000 });
@@ -173,7 +173,7 @@ test.describe('Complete Markdown element rendering & round-trip', () => {
     await page.keyboard.type(' (v2)');
     await page.getByTestId('save-named-version').click();
     await expect(page.getByRole('status').filter({ hasText: 'Saved v' })).toBeVisible({ timeout: 15_000 });
-    await page.getByTestId('exit-edit-mode').click();
+    await clickArtifactMenuItem(page, 'exit-edit-mode');
 
     await assertReadOnlyElements();
   });
@@ -355,11 +355,11 @@ test.describe('Markdown HTML sanitization (UI-1, SEC-8)', () => {
     await expect(page.locator('body')).toBeVisible();
     expect(blocked).toEqual([]);
 
-    // App chrome stays on top: the header and its Edit button are hit-testable at their centres.
+    // App chrome stays on top: the header and its More menu trigger are hit-testable at their centres.
     const header = page.locator('[data-app-header]');
-    const editButton = page.getByTestId('enter-edit-mode');
-    await expect(editButton).toBeVisible();
-    for (const target of [header, editButton]) {
+    const moreButton = page.getByTestId('artifact-more-menu');
+    await expect(moreButton).toBeVisible();
+    for (const target of [header, moreButton]) {
       const box = await target.boundingBox();
       if (!box) throw new Error('chrome element has no layout box');
       const centre: [number, number] = [box.x + box.width / 2, box.y + box.height / 2];

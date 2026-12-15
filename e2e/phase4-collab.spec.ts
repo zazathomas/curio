@@ -170,8 +170,9 @@ test.describe('M24 staged edit proposals', () => {
     const slug = await newMarkdown(page, 'Locked brief', '# locked v1\n');
 
     await page.getByRole('button', { name: 'Share', exact: true }).click();
+    await page.getByTestId('share-advanced').locator('summary').click();
     await page.getByTestId('proposal-lock-toggle').check();
-    await page.getByRole('button', { name: 'Close' }).click();
+    await page.getByTestId('view-artifact-button').click();
 
     const token = await tokenFor(page, ['curio:read', 'curio:write']);
     const mcp = mcpClient(APP_ORIGIN, token);
@@ -627,11 +628,12 @@ test.describe('M27 templates & backlinks', () => {
     const slug = await newMarkdown(page, 'Runbook template', '# Runbook\n\n## Steps\n');
 
     await page.getByRole('button', { name: 'Share', exact: true }).click();
+    await page.getByTestId('share-advanced').locator('summary').click();
     await page.getByTestId('template-toggle').check();
     await page.getByTestId('template-category').fill('Runbooks');
     await page.getByTestId('template-category').blur();
     await expect(page.getByTestId('template-toggle')).toBeChecked();
-    await page.getByRole('button', { name: 'Close' }).click();
+    await page.getByTestId('view-artifact-button').click();
 
     const sharing = await context.request.get(`/api/v1/artifacts/${slug}/sharing`);
     expect(((await sharing.json()) as { is_template: boolean }).is_template).toBe(true);
@@ -855,7 +857,7 @@ test.describe('M29 responsive OpenCode audit', () => {
       await page.getByRole('button', { name: 'Invite', exact: true }).click();
       await expect(page.getByTestId('grant-expiry-badge').first()).toContainText(/EXPIRES IN/);
       await assertTouchTargets('share dialog');
-      await page.getByRole('button', { name: 'Close' }).click();
+      await page.getByTestId('view-artifact-button').click();
 
       await context.close();
     });

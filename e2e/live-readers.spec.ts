@@ -1,5 +1,5 @@
 import { expect, test } from '@playwright/test';
-import { APP_ORIGIN, createArtifact, signIn } from './helpers';
+import { APP_ORIGIN, clickArtifactMenuItem, createArtifact, signIn } from './helpers';
 
 const headers = { origin: APP_ORIGIN };
 
@@ -52,7 +52,7 @@ for (const format of ['markdown', 'slides']) {
     });
     const editor = await owner.newPage();
     await editor.goto(`/a/${slug}`);
-    await editor.getByTestId('enter-edit-mode').click();
+    await clickArtifactMenuItem(editor, 'enter-edit-mode');
     if (format === 'markdown') {
       const doc = editor.locator('.ProseMirror');
       await expect(doc).toContainText('Original');

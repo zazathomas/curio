@@ -1,5 +1,5 @@
 import { expect, test } from '@playwright/test';
-import { APP_ORIGIN, createArtifact, signIn } from './helpers';
+import { APP_ORIGIN, clickArtifactMenuItem, createArtifact, signIn } from './helpers';
 
 /**
  * Milestone 13 browser flow: upload an image through the asset pipeline, insert it into the
@@ -21,7 +21,7 @@ test.describe('image assets (CM-7)', () => {
     });
 
     await page.goto(`/a/${artifact.slug}`);
-    await page.getByTestId('enter-edit-mode').click();
+    await clickArtifactMenuItem(page, 'enter-edit-mode');
     const editor = page.getByRole('textbox', { name: 'Collaborative Markdown editor' });
     await expect(editor).toBeVisible();
 
@@ -67,7 +67,7 @@ test.describe('image assets (CM-7)', () => {
       content: '# Doc\n',
     });
     await page.goto(`/a/${artifact.slug}`);
-    await page.getByTestId('enter-edit-mode').click();
+    await clickArtifactMenuItem(page, 'enter-edit-mode');
     await page.getByTestId('upload-image-input').setInputFiles({
       name: 'evil.png',
       mimeType: 'image/png',
