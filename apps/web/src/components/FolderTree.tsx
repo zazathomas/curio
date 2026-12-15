@@ -350,7 +350,7 @@ export function FolderTree({
           data-folder-name={folder.name}
           data-depth={depth}
           data-drop-active={isDropActive ? 'true' : 'false'}
-          className={`group relative flex min-h-10 items-center gap-1 rounded-[var(--radius-control)] border px-2 py-1 text-[13px] transition-colors ${
+          className={`group/folder relative flex min-h-10 items-center gap-1 rounded-[var(--radius-control)] border px-2 py-1 text-[13px] transition-colors ${
             isDropActive
               ? 'border-[var(--color-accent)] bg-[var(--color-accent-soft)] text-[var(--color-ink)]'
               : isSelected
@@ -423,14 +423,14 @@ export function FolderTree({
           )}
 
           <span
-            className="shrink-0 font-mono text-[11px] text-[var(--color-muted)] sm:group-hover:hidden sm:group-focus-within:hidden"
+            className="shrink-0 font-mono text-[11px] text-[var(--color-muted)] sm:group-hover/folder:hidden sm:group-focus-within/folder:hidden"
             title={`${folder.artifact_count} artifact(s) · ${folder.role}`}
           >
             {folder.artifact_count}
           </span>
 
           {folder.role === 'owner' ? (
-            <span className="folder-row-actions flex shrink-0 items-center gap-0.5 sm:hidden sm:group-hover:flex sm:group-focus-within:flex sm:has-[[data-state=open]]:flex">
+            <span className="folder-row-actions flex shrink-0 items-center gap-0.5 sm:hidden sm:group-hover/folder:flex sm:group-focus-within/folder:flex sm:has-[[data-state=open]]:flex">
               <button
                 type="button"
                 onClick={(event) => {
