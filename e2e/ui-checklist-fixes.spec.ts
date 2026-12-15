@@ -54,12 +54,12 @@ test.describe('UI checklist regression fixes (#2, #5, #6, #7, #8, #9, #10, #11, 
     await page.goto('/');
     await page.getByRole('button', { name: 'New artifact' }).first().click();
 
-    await page.getByLabel('Title').fill('   ');
+    await page.getByLabel('Title', { exact: true }).fill('   ');
     await page.getByRole('button', { name: 'Create artifact' }).click();
     await expect(page.getByRole('dialog').getByRole('alert')).toHaveText('Title is required.');
     await expect(page).toHaveURL(/\/$/);
 
-    await page.getByLabel('Title').fill('Explicitly Titled');
+    await page.getByLabel('Title', { exact: true }).fill('Explicitly Titled');
     await page.getByRole('button', { name: 'Create artifact' }).click();
     await expect(page).toHaveURL(/\/a\/[a-z0-9-]+/);
     await expect(page.locator('h1').first()).toHaveText('Explicitly Titled');

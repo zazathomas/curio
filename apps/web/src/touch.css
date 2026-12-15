@@ -10,7 +10,7 @@
     [data-app-header] button, [data-app-nav] :is(a, button), .workspace-toolbar__control,
     .workspace-toolbar__menu-trigger, .workspace-toolbar__title-group, #gallery-search,
     .library-page button, .library-page [role='tab'], [data-folder-id] button,
-    .rs-drawer button, .rs-share button, [data-testid='board-viewer'] button,
+    .review-view button, .rs-share button, [data-testid='board-viewer'] button,
     [data-testid='board-card-drawer'] button, [data-testid='activity-drawer'] button,
     .markdown-editor button, .markdown-editor label:has(input[type='file']),
     .csv-editor button, .slides-editor button, [data-testid='slides-readonly-viewer'] button,
