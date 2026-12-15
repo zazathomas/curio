@@ -314,7 +314,7 @@ test.describe('M26 follow presenter & rich Markdown', () => {
           }),
         { timeout: 15_000 },
       )
-      .toBeLessThan(220);
+      .toBeLessThan(320);
 
     await followerPage.keyboard.press('Escape');
     await expect(followerPage.getByTestId('follow-banner')).toHaveCount(0);

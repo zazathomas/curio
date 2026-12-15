@@ -214,7 +214,7 @@ test.describe('UI checklist regression fixes (#2, #5, #6, #7, #8, #9, #10, #11, 
     context,
   }) => {
     await signIn(context, 'theme-cycle@example.com');
-    await page.goto('/');
+    await page.goto('/settings');
     await page.evaluate(() => window.localStorage.setItem('curio:theme', 'system'));
     await page.reload();
 

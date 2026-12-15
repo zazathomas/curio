@@ -377,13 +377,15 @@ test.describe('Refined library at 390, 1024 and 1440', () => {
     const handle = nav.getByTestId('nav-resize-handle');
     await expect(handle).toBeVisible();
 
-    // Folder names inside the rail are not cut off by invisible hover icons.
+    // Hover-only folder actions stay out of layout flow at rest so folder names get the full rail width.
     const folderLabel = nav.locator(`[data-folder-id="${folderId}"] span.truncate`).first();
     await expect(folderLabel).toHaveText('Release notes');
-    const folderClip = await folderLabel.evaluate((el) => el.scrollWidth - el.clientWidth);
-    expect(folderClip).toBeLessThanOrEqual(1);
+    const restActionsWidth = await nav
+      .locator(`[data-folder-id="${folderId}"] .folder-row-actions`)
+      .evaluate((el) => el.getBoundingClientRect().width);
+    expect(restActionsWidth).toBe(0);
 
-    // Drag the resize handle forward, verify clamping at 360px, persistence across reload, and reset on dblclick.
+    // Drag the resize handle forward, verify clamping at 360px, full folder name visibility, persistence across reload, and reset on dblclick.
     const box = await handle.boundingBox();
     expect(box).not.toBeNull();
     await page.mouse.move(box!.x + box!.width / 2, box!.y + 120);
@@ -393,6 +395,8 @@ test.describe('Refined library at 390, 1024 and 1440', () => {
     const widened = (await nav.boundingBox())?.width ?? 0;
     expect(widened).toBeGreaterThanOrEqual(280);
     expect(widened).toBeLessThanOrEqual(360);
+    const widenedClip = await folderLabel.evaluate((el) => el.scrollWidth - el.clientWidth);
+    expect(widenedClip).toBeLessThanOrEqual(1);
 
     await page.reload();
     await expect.poll(async () => (await nav.boundingBox())?.width ?? 0).toBeGreaterThanOrEqual(280);

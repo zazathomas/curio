@@ -17,7 +17,7 @@ test('an open Shared tab receives an invite and revocation without signing in ag
     headers, data: { emails: [email], ...(action === 'share' ? { role: 'viewer' } : {}) },
   });
   expect((await post('share')).ok()).toBe(true);
-  await expect(page.getByText('Road trip', { exact: true })).toBeVisible({ timeout: 5000 });
+  await expect(page.getByRole('link', { name: 'Road trip', exact: true })).toBeVisible({ timeout: 5000 });
   expect((await context.request.get(`/api/v1/artifacts/${slug}`)).status()).toBe(200);
   expect((await post('revoke')).ok()).toBe(true);
   await expect(page.getByText('Nothing shared with you yet')).toBeVisible({ timeout: 5000 });
