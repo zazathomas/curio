@@ -100,6 +100,13 @@ export async function closeArtifactMenu(page: Page): Promise<void> {
   await expect(page.getByRole('menu')).toBeHidden();
 }
 
+/** Open the artifact More menu and select one of its rows (grouped actions live there). */
+export async function clickArtifactMenuItem(page: Page, testId: string): Promise<void> {
+  await openArtifactMenu(page);
+  await page.getByTestId(testId).click();
+  await expect(page.getByRole('menu')).toBeHidden();
+}
+
 /** True when the sandboxed frame can reach its parent document (must always be false). */
 export async function frameCanReachParent(page: Page): Promise<boolean> {
   const frame = page.frameLocator('[data-testid="artifact-frame"]');

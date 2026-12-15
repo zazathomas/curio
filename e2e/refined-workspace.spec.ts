@@ -205,7 +205,7 @@ test('Refined workspace at phone width: long titles keep review, focus and Share
   await expect(page.locator('[data-workspace-view="review"]')).toBeVisible();
   await expect(page.locator('[data-artifact-canvas]')).toBeHidden();
   await expect(page.getByTestId('view-artifact-button')).toBeVisible();
-  await page.getByRole('button', { name: 'Close proposals drawer' }).click();
+  await page.getByTestId('view-artifact-button').click();
   await expect(page.locator('[data-workspace-view="review"]')).toHaveCount(0);
   await expect(page.locator('[data-artifact-canvas]')).toBeVisible();
 

@@ -1,5 +1,5 @@
 import { expect, test, type APIRequestContext, type Browser, type BrowserContext, type Page } from '@playwright/test';
-import { APP_ORIGIN, createArtifact, signIn } from './helpers';
+import { APP_ORIGIN, clickArtifactMenuItem, closeArtifactMenu, createArtifact, openArtifactMenu, signIn } from './helpers';
 
 /**
  * Milestone 11: two browser contexts co-edit Markdown, slides (with present mode), and an
@@ -39,8 +39,8 @@ test.describe('collaborative Markdown (ED-2)', () => {
 
     await page.goto(`/a/${artifact.slug}`);
     await editorPage.goto(`/a/${artifact.slug}`);
-    await page.getByTestId('enter-edit-mode').click();
-    await editorPage.getByTestId('enter-edit-mode').click();
+    await clickArtifactMenuItem(page, 'enter-edit-mode');
+    await clickArtifactMenuItem(editorPage, 'enter-edit-mode');
 
     const ownerEditor = page.locator('.ProseMirror');
     const guestEditor = editorPage.locator('.ProseMirror');
@@ -100,8 +100,8 @@ test.describe('collaborative slides (VS-5, CM-6)', () => {
 
     await page.goto(`/a/${artifact.slug}`);
     await editorPage.goto(`/a/${artifact.slug}`);
-    await page.getByTestId('enter-edit-mode').click();
-    await editorPage.getByTestId('enter-edit-mode').click();
+    await clickArtifactMenuItem(page, 'enter-edit-mode');
+    await clickArtifactMenuItem(editorPage, 'enter-edit-mode');
 
     const source = page.getByTestId('slides-source');
     const guestSource = editorPage.getByTestId('slides-source');
@@ -111,7 +111,7 @@ test.describe('collaborative slides (VS-5, CM-6)', () => {
     await expect(page.getByTestId('slide-counter')).toHaveText('Slide 1 / 2');
 
     // Deep link + keyboard navigation in present mode.
-    await page.getByRole('button', { name: 'Next' }).click();
+    await page.getByRole('button', { name: 'Next', exact: true }).click();
     await expect(page.getByTestId('slide-counter')).toHaveText('Slide 2 / 2');
     expect(page.url()).toContain('#slide-2');
     await expect(page.getByRole('textbox', { name: 'Speaker notes' })).toHaveValue('say hello');
@@ -155,8 +155,8 @@ test.describe('collaborative Excalidraw (ED-2)', () => {
 
     await page.goto(`/a/${artifact.slug}`);
     await editorPage.goto(`/a/${artifact.slug}`);
-    await page.getByTestId('enter-edit-mode').click();
-    await editorPage.getByTestId('enter-edit-mode').click();
+    await clickArtifactMenuItem(page, 'enter-edit-mode');
+    await clickArtifactMenuItem(editorPage, 'enter-edit-mode');
 
     await expect(page.getByTestId('excalidraw-host')).toBeVisible();
     // Loading the whiteboard bundle (and its fonts) is the heaviest step in the suite.
@@ -197,7 +197,10 @@ test.describe('collaborative Excalidraw (ED-2)', () => {
     // No Edit mode, named snapshot or navigation: the existing canvas must actually repaint.
     await expect(passive).toHaveAccessibleName('Whiteboard: 1 visible element');
     expect(await original!.evaluate((node) => node.isConnected)).toBe(true);
+    // The read-only viewer has no edit affordance in its More menu either.
+    await openArtifactMenu(reader.page);
     await expect(reader.page.getByTestId('enter-edit-mode')).toHaveCount(0);
+    await closeArtifactMenu(reader.page);
 
     await page.getByRole('button', { name: 'Save named version' }).click();
     await expect(page.getByRole('status').filter({ hasText: 'Saved v' })).toBeVisible({ timeout: 10_000 });

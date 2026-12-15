@@ -1402,6 +1402,11 @@ export function ArtifactPage({ me }: ArtifactPageProps) {
                 <DropdownMenu.Sub>
                   <DropdownMenu.SubTrigger
                     data-testid="move-to-folder-trigger"
+                    // Keep the submenu anchored when the pointer leaves the trigger towards the
+                    // submenu. Without this, Radix moves focus back to the parent menu when the
+                    // pointer jumps straight onto a submenu item, and the focus-out closes the
+                    // submenu before the item can be clicked.
+                    onPointerLeave={(event) => event.preventDefault()}
                     className="flex cursor-pointer items-center justify-between gap-2.5 px-2.5 py-1.5 text-[var(--color-ink)] outline-none data-[highlighted]:bg-[var(--color-surface-hover)] data-[state=open]:bg-[var(--color-surface-hover)]"
                   >
                     <span className="flex min-w-0 items-center gap-2.5">

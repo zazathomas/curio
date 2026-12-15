@@ -614,10 +614,12 @@ export function Layout({
             data-region="main"
             data-region-focused={focusedRegion === 'main'}
             tabIndex={-1}
+            // Error stages (404/401/403/…) must stay full-bleed inside <main>, so the
+            // library padding is dropped whenever the stage is <main>'s direct child.
             className={`min-w-0 flex-1 ${
               isArtifactFullView
                 ? ''
-                : 'px-[clamp(22px,2.7vw,44px)] py-[clamp(22px,2.7vw,44px)] max-[1130px]:p-[23px] max-[720px]:px-4 max-[720px]:py-5'
+                : 'px-[clamp(22px,2.7vw,44px)] py-[clamp(22px,2.7vw,44px)] max-[1130px]:p-[23px] max-[720px]:px-4 max-[720px]:py-5 has-[>_.curio-error-stage]:p-0'
             }`}
           >
             {children}

@@ -1876,6 +1876,10 @@ function RowActions({
             <DropdownMenu.Sub>
               <DropdownMenu.SubTrigger
                 data-testid={`row-move-to-folder-trigger-${artifact.slug}`}
+                // Keep the submenu anchored when the pointer leaves the trigger towards the
+                // submenu; otherwise Radix focuses the parent menu and the submenu closes
+                // before a submenu item can be clicked.
+                onPointerLeave={(event) => event.preventDefault()}
                 className={`${MENU_ITEM_CLASS} data-[state=open]:bg-[var(--color-surface-hover)]`}
               >
                 <FolderInput className="h-3.5 w-3.5 shrink-0 text-[var(--color-muted)]" aria-hidden="true" />
