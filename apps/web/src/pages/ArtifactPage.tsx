@@ -586,7 +586,10 @@ export function ArtifactPage({ me }: ArtifactPageProps) {
   useEffect(() => {
     if (!proposalsOpen && !shareOpen) return;
     const onKeyDown = (event: KeyboardEvent): void => {
-      if (event.key !== 'Escape') return;
+      if (event.key !== 'Escape' || event.defaultPrevented) return;
+      // A Radix popup (version picker, move-to-folder, role menu) owns Escape while it is open;
+      // closing the whole in-page view under it would discard the draft it holds.
+      if (event.target instanceof Element && event.target.closest('[role="menu"], [role="dialog"], [data-radix-popper-content-wrapper]')) return;
       if (document.querySelector('[role="dialog"], [role="menu"]')) return;
       event.preventDefault();
       setProposalsOpen(false);

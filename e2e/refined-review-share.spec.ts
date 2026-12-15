@@ -96,13 +96,9 @@ test.describe('Refined review and invitation flows', () => {
     await expect(drawer.getByTestId('proposal-comparison-frame-base')).toHaveAttribute('sandbox', 'allow-scripts');
     await expect(drawer.getByTestId('proposal-comparison-frame-staged')).toHaveAttribute('sandbox', 'allow-scripts');
 
-    // The supporting diff sits between the comparison and the decision bar. HTML proposals open
-    // the exact comparison first; the patch is one segmented-switch click away.
+    // The supporting diff sits between the comparison and the decision bar.
     const contextSection = drawer.getByTestId('proposal-context');
     await expect(contextSection).toContainText('Supporting changes');
-    await expect(contextSection).toContainText('The exact patch is in Changes.');
-    await drawer.getByRole('group', { name: 'Comparison view' }).getByRole('button', { name: 'Changes' }).click();
-    await expect(drawer.getByTestId('proposal-diff')).toContainText('staged-marker');
 
     // The decision bar is clearly separated and both decisions are reachable.
     const decisions = drawer.getByTestId('proposal-decisions');
@@ -130,6 +126,11 @@ test.describe('Refined review and invitation flows', () => {
         );
       }),
     ).toBe(true);
+
+    // HTML proposals open the exact comparison first; the patch is one segmented-switch click away.
+    await expect(contextSection).toContainText('The exact patch is in Changes.');
+    await drawer.getByRole('group', { name: 'Comparison view' }).getByRole('button', { name: 'Changes' }).click();
+    await expect(drawer.getByTestId('proposal-diff')).toContainText('staged-marker');
 
     // Keyboard dismissal: Escape closes the drawer without deciding anything.
     await page.keyboard.press('Escape');
@@ -203,13 +204,13 @@ test.describe('Refined review and invitation flows', () => {
     await expect(drawer.getByTestId('proposal-summary')).toContainText('Phone summary.');
     await expectNoHorizontalOverflow(page, 'phone proposals drawer');
 
-    // Start with one readable side, then switch to the stacked comparison.
+    // The comparison starts stacked (Both), then narrows to one readable side.
     const base = drawer.getByTestId('proposal-comparison-base');
     const staged = drawer.getByTestId('proposal-comparison-staged');
     await expect(staged).toBeVisible();
-    await expect(base).toBeHidden();
+    await expect(base).toBeVisible();
     const modes = drawer.getByRole('group', { name: 'Comparison view' });
-    await modes.getByRole('button', { name: 'Base', exact: true }).click();
+    await modes.getByRole('button', { name: 'Current', exact: true }).click();
     await expect(staged).toBeHidden();
     await expect(base).toBeVisible();
     await modes.getByRole('button', { name: 'Both' }).click();

@@ -181,10 +181,12 @@ test('mobile search, artwork, review filter, stars, breadcrumbs and toolbar focu
   await expect(card).toHaveCount(0);
   await page.getByRole('button', { name: 'Clear filters' }).first().click();
   await page.getByRole('link', { name: 'Shared' }).click();
-  await expect(page.getByTestId('library-breadcrumb')).toContainText('Shared with me');
+  await expect(page.getByRole('heading', { name: 'Shared with me' })).toBeVisible();
+  await expect(page.getByTestId('library-breadcrumb')).toContainText('Library');
   await page.getByRole('link', { name: 'All' }).click();
   await card.getByTestId('artifact-artwork').click();
   await expect(page).toHaveURL(new RegExp(`/a/${slug}$`));
+  await expect(page.getByTestId('workspace-library-link')).toBeVisible();
   for (const width of [320, 340, 360, 390, 641, 768]) {
     await page.setViewportSize({ width, height: 740 });
     await expect.poll(() => page.locator('.workspace-toolbar__title-text').evaluate(e => e.clientWidth)).toBeGreaterThan(55);

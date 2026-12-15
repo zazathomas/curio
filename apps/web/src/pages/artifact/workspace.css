@@ -216,9 +216,15 @@
     font-size: 14px;
   }
 
+  /* Keep the title legible once the action row wraps: the spacer adds nothing there, and a
+     6.5rem basis keeps a readable truncated title instead of collapsing it to a few pixels. */
   .workspace-toolbar__title-group {
-    flex: 1 1 0;
+    flex: 1 0 6.5rem;
     max-width: none;
+  }
+
+  .workspace-toolbar__spacer {
+    display: none;
   }
 
   .workspace-toolbar__actions {
