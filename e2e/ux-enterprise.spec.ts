@@ -121,11 +121,17 @@ test.describe('responsive shell (UI-UX U2)', () => {
     await hamburger.click();
     const drawer = page.getByRole('dialog');
     await expect(drawer).toBeVisible();
-    await expect(drawer.getByRole('link', { name: 'Settings' })).toBeVisible();
+    await expect(drawer.getByRole('link', { name: 'In review' })).toBeVisible();
+    // Account utilities moved out of the desktop header into the rail user block; the mobile
+    // drawer renders the same user menu.
+    await drawer.getByTestId('nav-account').click();
+    await expect(page.getByRole('menuitem', { name: 'Settings' })).toBeVisible();
+    await page.keyboard.press('Escape');
+    await expect(page.getByRole('menuitem', { name: 'Settings' })).toHaveCount(0);
 
     // Drawer link navigates and closes the drawer.
-    await drawer.getByRole('link', { name: 'Settings' }).click();
-    await expect(page).toHaveURL(/\/settings$/);
+    await drawer.getByRole('link', { name: 'In review' }).click();
+    await expect(page).toHaveURL(/\/inbox$/);
     await expect(page.getByRole('dialog')).toHaveCount(0);
     await expectNoHorizontalOverflow(page);
 
@@ -143,10 +149,11 @@ test.describe('responsive shell (UI-UX U2)', () => {
     const slug = await createArtifact(context, 'Mobile rail artifact');
     await page.goto(`/a/${slug}`);
     await expect(page.getByRole('heading', { name: 'Mobile rail artifact' })).toBeVisible();
-    await expect(page.getByRole('button', { name: /Comments/ })).toBeVisible();
 
-    // On mobile the Comments button opens the slide-over side-rail drawer.
-    await page.getByRole('button', { name: /Comments/ }).click();
+    // Comments are reached through the More menu on small screens and open the slide-over
+    // context-pane drawer.
+    await page.getByTestId('artifact-more-menu').click();
+    await page.getByTestId('comments-button').click();
     const rail = page.getByRole('dialog', { name: 'Comments' });
     await expect(rail).toBeVisible();
 
@@ -156,34 +163,41 @@ test.describe('responsive shell (UI-UX U2)', () => {
     await expect(rail.getByText('Posted from a phone.')).toBeVisible();
     await expectNoHorizontalOverflow(page);
 
-    // Escape closes the drawer with focus restored to the Comments button.
+    // Escape closes the drawer; the More trigger stays reachable for the next action.
     await page.keyboard.press('Escape');
     await expect(page.getByRole('dialog')).toHaveCount(0);
-    await expect(page.getByRole('button', { name: /Comments/ })).toBeFocused();
+    await expect(page.getByTestId('artifact-more-menu')).toBeVisible();
 
-    // Desktop: the same button renders the rail inline instead of a dialog.
+    // Desktop: the wide reader opens the context pane inline instead of a drawer.
     await page.setViewportSize({ width: 1280, height: 800 });
-    await page.getByRole('button', { name: /Comments/ }).click();
     await expect(page.getByRole('region', { name: 'Comments' })).toBeVisible();
+    await expect(page.getByTestId('workspace-pane')).toBeVisible();
     await expect(page.getByRole('dialog')).toHaveCount(0);
+    // The grouped entry reflects the open pane and can close/reopen it in place.
+    await page.getByTestId('artifact-more-menu').click();
+    await expect(page.getByTestId('comments-button').locator('.workspace-menu__check')).toBeVisible();
+    await page.keyboard.press('Escape');
     await context.close();
   });
 
-  test('desktop nav sets aria-current="page" on the active route', async ({ page }) => {
+  test('desktop rail sets aria-current="page" on the active workspace filter', async ({ page }) => {
     await signIn(page.context(), 'nav-current@example.com');
-    await page.goto('/settings');
-    const settingsLink = page.getByRole('navigation', { name: 'Primary' }).getByRole('link', {
-      name: 'Settings',
-    });
-    await expect(settingsLink).toHaveAttribute('aria-current', 'page');
-    const galleryLink = page.getByRole('navigation', { name: 'Primary' }).getByRole('link', {
-      name: 'Gallery',
-    });
-    await expect(galleryLink).not.toHaveAttribute('aria-current', 'page');
+    await page.goto('/?starred=1');
+    const nav = page.getByRole('navigation', { name: 'Primary' });
+    const starred = nav.getByRole('link', { name: 'Starred' });
+    const all = nav.getByRole('link', { name: 'All artifacts' });
+    await expect(starred).toHaveAttribute('aria-current', 'page');
+    await expect(all).not.toHaveAttribute('aria-current', 'page');
 
-    await galleryLink.click();
-    await expect(galleryLink).toHaveAttribute('aria-current', 'page');
-    await expect(settingsLink).not.toHaveAttribute('aria-current', 'page');
+    await all.click();
+    await expect(all).toHaveAttribute('aria-current', 'page');
+    await expect(starred).not.toHaveAttribute('aria-current', 'page');
+
+    // Settings lives in the user block, not in the workspace filters.
+    await expect(nav.getByRole('link', { name: 'Settings' })).toHaveCount(0);
+    await page.getByTestId('nav-account').click();
+    await page.getByRole('menuitem', { name: 'Settings' }).click();
+    await expect(page).toHaveURL(/\/settings$/);
   });
 
   test('desktop nav is a sticky left rail that collapses to index markers and remembers the state', async ({
@@ -197,7 +211,7 @@ test.describe('responsive shell (UI-UX U2)', () => {
     // The collapse toggle is the first thing in the rail, above its link list, and never in the
     // header. (Anchor it by test id: its accessible name flips with the state.)
     const toggle = nav.getByTestId('nav-collapse-toggle');
-    const firstLink = nav.getByRole('link').first();
+    const firstLink = nav.getByRole('link', { name: 'All artifacts' });
     await expect(toggle).toHaveAttribute('aria-controls', 'primary-nav-list');
     await expect(header.getByTestId('nav-collapse-toggle')).toHaveCount(0);
     await expect(nav.locator('#primary-nav-list')).toBeVisible();
@@ -239,9 +253,9 @@ test.describe('responsive shell (UI-UX U2)', () => {
         : Number.POSITIVE_INFINITY;
     };
     const railWidth = async (): Promise<number> => (await nav.boundingBox())?.width ?? 0;
-    /** Width of the Settings label: ~1px while screen-reader-only, wider once shown. */
-    const settingsLabelWidth = async (): Promise<number> =>
-      (await nav.getByRole('link', { name: 'Settings' }).getByText('Settings').boundingBox())?.width ?? 0;
+    /** Width of the All artifacts label: ~1px while screen-reader-only, wider once shown. */
+    const firstLabelWidth = async (): Promise<number> =>
+      (await nav.getByRole('link', { name: 'All artifacts' }).getByText('All artifacts').boundingBox())?.width ?? 0;
 
     // Expanded by default: a ~195px rail in the content row to the left of <main>, with visible
     // labels and a "collapse" toggle showing a left-panel glyph, flush with the rail's right
@@ -251,15 +265,15 @@ test.describe('responsive shell (UI-UX U2)', () => {
     await expect.poll(railWidth).toBeGreaterThanOrEqual(180);
     await expect.poll(railWidth).toBeLessThanOrEqual(210);
     expect(await gapToMain()).toBeGreaterThanOrEqual(-1);
-    await expect(nav.getByRole('link', { name: 'Settings' })).toBeVisible();
-    await expect(nav.getByRole('link', { name: 'Settings' })).toHaveAttribute('aria-current', 'page');
+    await expect(nav.getByRole('link', { name: 'All artifacts' })).toBeVisible();
     expect(await gapToggleToFirstLink()).toBeGreaterThanOrEqual(-1);
-    expect(await toggleRightEdgeOffset()).toBeLessThanOrEqual(1);
+    // The Refined rail pads its header: the toggle sits one 16px gutter in from the edge.
+    expect(await toggleRightEdgeOffset()).toBeLessThanOrEqual(18);
     await expect(toggle.locator('svg')).toHaveClass(/lucide-panel-left-close/);
 
-    // Sticky: the rail keeps its top edge 6rem below the viewport top while the page scrolls
-    // under it (a short viewport makes the settings page scrollable).
-    const stickyTop = 96;
+    // Sticky and full height: the rail's top edge stays at the viewport top while the page
+    // scrolls under it (a short viewport makes the settings page scrollable).
+    const stickyTop = 0;
     await page.setViewportSize({ width: 1280, height: 560 });
     await expect
       .poll(async () => page.evaluate(() => document.documentElement.scrollHeight - window.innerHeight))
@@ -268,6 +282,7 @@ test.describe('responsive shell (UI-UX U2)', () => {
     await expect
       .poll(async () => Math.abs(((await nav.boundingBox())?.y ?? 0) - stickyTop))
       .toBeLessThanOrEqual(1);
+    await expect.poll(async () => Math.round((await nav.boundingBox())?.height ?? 0)).toBe(560);
     await page.evaluate(() => window.scrollTo(0, 0));
     await page.setViewportSize({ width: 1280, height: 720 });
 
@@ -281,10 +296,9 @@ test.describe('responsive shell (UI-UX U2)', () => {
     await expect(expandToggle).toHaveAttribute('aria-controls', 'primary-nav-list');
     await expect.poll(railWidth).toBeLessThan(80);
     expect(await gapToMain()).toBeGreaterThanOrEqual(-1);
-    await expect(nav.getByRole('link', { name: 'Settings' })).toBeVisible();
-    await expect(nav.getByRole('link', { name: 'Settings' })).toHaveAttribute('aria-current', 'page');
+    await expect(nav.getByRole('link', { name: 'All artifacts' })).toBeVisible();
     // The label is screen-reader-only (a ~1px clipped box) rather than gone.
-    await expect.poll(settingsLabelWidth).toBeLessThan(2);
+    await expect.poll(firstLabelWidth).toBeLessThan(2);
     await expect.poll(gapToggleToFirstLink).toBeGreaterThanOrEqual(-1);
     await expect.poll(toggleCentreOffset).toBeLessThanOrEqual(1);
     await expectNoHorizontalOverflow(page);
@@ -303,9 +317,9 @@ test.describe('responsive shell (UI-UX U2)', () => {
     await expect(nav).not.toHaveAttribute('data-collapsed', 'true');
     await expect.poll(railWidth).toBeGreaterThanOrEqual(180);
     await expect.poll(railWidth).toBeLessThanOrEqual(210);
-    await expect.poll(toggleRightEdgeOffset).toBeLessThanOrEqual(1);
+    await expect.poll(toggleRightEdgeOffset).toBeLessThanOrEqual(18);
     await expect.poll(gapToggleToFirstLink).toBeGreaterThanOrEqual(-1);
-    await expect.poll(settingsLabelWidth).toBeGreaterThan(20);
+    await expect.poll(firstLabelWidth).toBeGreaterThan(20);
     await expect(toggle).toHaveAttribute('aria-expanded', 'true');
     await expect(toggle).toHaveAttribute('aria-label', 'Collapse navigation');
     await expect(toggle.locator('svg')).toHaveClass(/lucide-panel-left-close/);
@@ -353,10 +367,10 @@ test.describe('responsive shell (UI-UX U2)', () => {
     // Signing in restores the rail with the numbered links, and puts the collapse toggle at the
     // top of the rail (never in the header).
     await signIn(desktop, 'nav-gated@example.com');
-    await page.goto('/settings');
+    await page.goto('/');
     const nav = page.getByRole('navigation', { name: 'Primary' });
     await expect(nav).toBeVisible();
-    await expect(nav.getByRole('link', { name: 'Settings' })).toHaveAttribute('aria-current', 'page');
+    await expect(nav.getByRole('link', { name: 'All artifacts' })).toHaveAttribute('aria-current', 'page');
     const toggle = nav.getByTestId('nav-collapse-toggle');
     await expect(toggle).toBeVisible();
     await expect(toggle).toHaveAttribute('aria-controls', 'primary-nav-list');
@@ -375,7 +389,7 @@ test.describe('responsive shell (UI-UX U2)', () => {
     // The Inbox is the single queue: no Confirmations link exists, and with nothing pending the
     // Inbox link carries no badge and says nothing about confirmations.
     const nav = page.getByRole('navigation', { name: 'Primary' });
-    const inboxLink = nav.getByRole('link', { name: /Inbox/ });
+    const inboxLink = nav.getByRole('link', { name: /In review/ });
     await expect(nav.getByRole('link', { name: /Confirmations/ })).toHaveCount(0);
     await expect(inboxLink).toBeVisible();
     await expect(page.getByTestId('confirmations-badge')).toHaveCount(0);
@@ -428,7 +442,7 @@ test.describe('responsive shell (UI-UX U2)', () => {
     const banner = page.locator('[data-branding-banner]');
     await expect(banner).toBeVisible();
     await expect(banner).toHaveText('INTERNAL — Engineering workspace');
-    await expect(page.getByRole('link', { name: 'Acme Artifacts' })).toBeVisible();
+    await expect(page.getByRole('navigation', { name: 'Primary' }).getByRole('link', { name: 'Acme Artifacts' })).toBeVisible();
 
     // /auth/config exposes the same branding as public metadata.
     const config = await context.request.get('/auth/config');
@@ -516,8 +530,9 @@ test.describe('command palette + shortcuts (UI-UX U3)', () => {
     await signIn(context, 'palette-keys@example.com');
     await page.goto('/');
 
-    // The header trigger opens the palette too.
-    await page.getByRole('button', { name: 'Open command palette (Ctrl+K)' }).click();
+    // The rail user menu opens the palette too (the desktop header is gone).
+    await page.getByTestId('nav-account').click();
+    await page.getByRole('menuitem', { name: /Command palette/ }).click();
     const palette = page.getByTestId('command-palette');
     await expect(palette).toBeVisible();
     const input = palette.getByRole('combobox');
@@ -550,9 +565,10 @@ test.describe('command palette + shortcuts (UI-UX U3)', () => {
     await palette.getByRole('combobox').fill('Shared with me');
     await palette.getByRole('option', { name: 'Go to Shared with me' }).click();
     await expect(page).toHaveURL(/\?scope=shared$/);
+    await expect(page.getByRole('heading', { name: 'Shared with me' })).toBeVisible();
     await expect(
-      page.getByRole('tab', { name: 'Shared with me' }),
-    ).toHaveAttribute('aria-selected', 'true');
+      page.getByRole('navigation', { name: 'Primary' }).getByRole('link', { name: 'Shared' }),
+    ).toHaveAttribute('aria-current', 'page');
 
     // Appearance commands switch the theme live.
     await page.keyboard.press('Control+k');
@@ -566,11 +582,10 @@ test.describe('command palette + shortcuts (UI-UX U3)', () => {
   test('Ctrl+K is ignored while another modal is capturing input', async ({ page }) => {
     const context = page.context();
     await signIn(context, 'palette-modal@example.com');
-    const slug = await createArtifact(context, 'Palette modal artifact');
-    await page.goto(`/a/${slug}`);
+    await page.goto('/');
 
-    // Open the share dialog (a modal capturing input).
-    await page.getByRole('button', { name: 'Share', exact: true }).click();
+    // Open the new-artifact dialog (a real modal capturing input).
+    await page.getByRole('button', { name: 'New artifact' }).first().click();
     await expect(page.getByRole('dialog')).toBeVisible();
 
     // Ctrl+K must not open the palette behind the modal.
@@ -603,7 +618,7 @@ test.describe('command palette + shortcuts (UI-UX U3)', () => {
 });
 
 test.describe('enterprise gallery (UI-UX U4)', () => {
-  test('table view: sort by title, multi-select, bulk move to folder, persistence', async ({ page }) => {
+  test('list view: sort by title, multi-select, bulk move to folder, persistence', async ({ page }) => {
     const context = page.context();
     await signIn(context, 'gallery-bulk@example.com');
 
@@ -618,20 +633,18 @@ test.describe('enterprise gallery (UI-UX U4)', () => {
     const folderId = ((await folderResponse.json()) as { folder: { id: string } }).folder.id;
 
     await page.goto('/');
-    await page.getByRole('button', { name: '☰ Table view' }).click();
+    await page.getByRole('button', { name: 'List view' }).click();
     const table = page.getByTestId('gallery-table');
     await expect(table).toBeVisible();
 
-    // Sorting by title re-orders the rows (desc by default "updated" first; click Title).
-    await page.getByRole('button', { name: 'Title' }).click();
-    const titleHeader = page.getByRole('columnheader', { name: /Title/ });
-    await expect(titleHeader).toHaveAttribute('aria-sort', 'ascending');
-    const firstRow = table.locator('tbody tr').first();
+    // Sorting is one compact choice (title ascending/descending) instead of column headers.
+    const sort = table.getByLabel('Sort artifacts');
+    const firstRow = table.locator('[data-testid^="artifact-row-"]').first();
+    await sort.click();
+    await page.getByRole('menuitem', { name: 'Title A–Z' }).click();
     await expect(firstRow).toContainText('Alpha bulk artifact');
-
-    // Toggle the sort direction with a second click.
-    await page.getByRole('button', { name: 'Title' }).click();
-    await expect(titleHeader).toHaveAttribute('aria-sort', 'descending');
+    await sort.click();
+    await page.getByRole('menuitem', { name: 'Title Z–A' }).click();
     await expect(firstRow).toContainText('Beta bulk artifact');
 
     // Select both artifacts and bulk-move them into the folder.
@@ -650,57 +663,55 @@ test.describe('enterprise gallery (UI-UX U4)', () => {
     await expect(page.getByRole('link', { name: 'Alpha bulk artifact' })).toBeVisible();
     await expect(page.getByRole('link', { name: 'Beta bulk artifact' })).toBeVisible();
 
-    // The table view preference persists across a reload.
+    // The list preference persists across a reload.
     await page.reload();
     await expect(page.getByTestId('gallery-table')).toBeVisible();
-    await expect(page.getByRole('button', { name: '☰ Table view' })).toHaveAttribute('aria-pressed', 'true');
+    await expect(page.getByRole('button', { name: 'List view' })).toHaveAttribute('aria-pressed', 'true');
   });
 
-  test('table view: bulk add a tag to selected artifacts', async ({ page }) => {
+  test('list view: bulk add a tag to selected artifacts', async ({ page }) => {
     const context = page.context();
     await signIn(context, 'gallery-tag@example.com');
-    const slug = await createArtifact(context, 'Tagged artifact', '# Tag me');
+    await createArtifact(context, 'Tagged artifact', '# Tag me');
 
     await page.goto('/');
-    await page.getByRole('button', { name: '☰ Table view' }).click();
+    await page.getByRole('button', { name: 'List view' }).click();
     await page.getByRole('checkbox', { name: 'Select Tagged artifact' }).check();
     await page.getByTestId('bulk-action-bar').getByLabel('Add tag to selection').fill('enterprise');
     await page.getByTestId('bulk-action-bar').getByRole('button', { name: 'Add tag' }).click();
 
     await expect(page.getByTestId('toast').first()).toContainText('Tagged 1 artifact with #enterprise');
-    await expect(page.getByRole('cell', { name: '#enterprise' })).toBeVisible();
 
-    // The tag filter finds it too.
-    await page.getByLabel('Filter by tag').fill('enterprise');
+    // The filter popover finds it by tag too.
+    await page.getByTestId('gallery-filters-toggle').click();
+    const filters = page.getByRole('dialog', { name: 'Filters' });
+    await filters.getByLabel('Filter by tag').fill('enterprise');
     await expect(page.getByRole('link', { name: 'Tagged artifact' })).toBeVisible();
-    expect(slug).toBeTruthy();
+    await expect(filters.getByRole('button', { name: 'Clear filters' })).toBeEnabled();
   });
 
-  test('scope tabs support roving tabindex with ArrowRight/ArrowLeft', async ({ page }) => {
+  test('workspace filters are rail links that set aria-current and update the scope', async ({ page }) => {
     const context = page.context();
     await signIn(context, 'gallery-tabs@example.com');
     await page.goto('/');
 
-    const tablist = page.getByRole('tablist', { name: 'Artifact scopes' });
-    const owned = tablist.getByRole('tab', { name: 'Owned' });
-    const shared = tablist.getByRole('tab', { name: 'Shared with me' });
+    const nav = page.getByRole('navigation', { name: 'Primary' });
+    const all = nav.getByRole('link', { name: 'All artifacts' });
+    const starred = nav.getByRole('link', { name: 'Starred' });
+    const shared = nav.getByRole('link', { name: 'Shared' });
+    await expect(all).toHaveAttribute('aria-current', 'page');
 
-    await owned.focus();
-    await expect(owned).toBeFocused();
-    await expect(owned).toHaveAttribute('aria-selected', 'true');
-    await expect(shared).toHaveAttribute('tabIndex', '-1');
+    await starred.click();
+    await expect(page).toHaveURL(/starred=1/);
+    await expect(starred).toHaveAttribute('aria-current', 'page');
+    await expect(all).not.toHaveAttribute('aria-current', 'page');
+    await expect(page.getByRole('heading', { name: 'Starred' })).toBeVisible();
 
-    // ArrowRight moves focus and selects the next tab (selection follows focus).
-    await page.keyboard.press('ArrowRight');
-    await expect(shared).toBeFocused();
-    await expect(shared).toHaveAttribute('aria-selected', 'true');
-    await expect(owned).toHaveAttribute('aria-selected', 'false');
+    await shared.click();
     await expect(page).toHaveURL(/scope=shared/);
-
-    // ArrowLeft wraps back to the first tab.
-    await page.keyboard.press('ArrowLeft');
-    await expect(owned).toBeFocused();
-    await expect(owned).toHaveAttribute('aria-selected', 'true');
+    await expect(shared).toHaveAttribute('aria-current', 'page');
+    await expect(starred).not.toHaveAttribute('aria-current', 'page');
+    await expect(page.getByRole('heading', { name: 'Shared with me' })).toBeVisible();
   });
 
   test('empty gallery shows onboarding with an MCP snippet; filters show a clear action', async ({ page }) => {
@@ -724,7 +735,7 @@ test.describe('enterprise gallery (UI-UX U4)', () => {
 
     // With an active filter, the empty state offers "Clear filters" instead.
     await page.getByLabel('Search artifacts').fill('does-not-exist-anywhere');
-    await expect(empty).toContainText('No matches for these filters');
+    await expect(empty).toContainText('No matching artifacts');
     await empty.getByRole('button', { name: 'Clear filters' }).click();
     await expect(page.getByLabel('Search artifacts')).toHaveValue('');
     await expect(empty).toContainText('Nothing published yet');
@@ -736,7 +747,7 @@ test.describe('enterprise gallery (UI-UX U4)', () => {
     await createArtifact(context, 'Grid card artifact', '# Grid card');
     await page.goto('/');
 
-    await expect(page.getByRole('button', { name: '▦ Grid view' })).toHaveAttribute('aria-pressed', 'true');
+    await expect(page.getByRole('button', { name: 'Grid view' })).toHaveAttribute('aria-pressed', 'true');
     const card = page.locator('li', { hasText: 'Grid card artifact' }).first();
     await expect(card).toBeVisible();
     await expect(card).toContainText('Markdown');
@@ -759,8 +770,8 @@ test.describe('enterprise gallery (UI-UX U4)', () => {
     // The real content replaces the skeletons once the response lands.
     await expect(page.getByTestId('skeleton-card')).toHaveCount(0, { timeout: 10_000 });
 
-    // Table view shows skeleton rows instead.
-    await page.getByRole('button', { name: '☰ Table view' }).click();
+    // List view shows skeleton rows instead.
+    await page.getByRole('button', { name: 'List view' }).click();
     await page.route('**/api/v1/artifacts?*', async (route) => {
       await new Promise((resolve) => setTimeout(resolve, 400));
       await route.continue();
@@ -1020,7 +1031,7 @@ test.describe('themes + operator console (UI-UX U6)', () => {
 
     await page.goto('/');
     await expect(page.locator('[data-branding-banner]')).toHaveText('INTERNAL — Ops console check');
-    await expect(page.getByRole('link', { name: 'Acme Artifacts' })).toBeVisible();
+    await expect(page.getByRole('navigation', { name: 'Primary' }).getByRole('link', { name: 'Acme Artifacts' })).toBeVisible();
 
     // Reset branding for the remaining suites.
     const reset = await context.request.put('/api/v1/admin/policies', {
@@ -1069,7 +1080,7 @@ test.describe('Refined design language in the browser', () => {
     await expect(galleryCta).toHaveCSS('background-color', 'rgb(35, 88, 201)');
     await expect(galleryCta).toHaveCSS('color', 'rgb(255, 255, 255)');
     await galleryCta.hover();
-    await expect(galleryCta).toHaveCSS('background-color', 'rgb(28, 70, 164)');
+    await expect(galleryCta).toHaveCSS('filter', 'brightness(1.13)');
 
     // Dark: the same primary family, tuned for the dark canvas.
     await page.evaluate(() => window.localStorage.setItem('curio:theme', 'dark'));
@@ -1092,7 +1103,7 @@ test.describe('Refined design language in the browser', () => {
     });
     expect(heading.fontFamily.toLowerCase()).toContain('inter');
     expect(heading.fontFamily.toLowerCase()).not.toContain('mono');
-    expect(heading.fontWeight).toBe('600');
+    expect(heading.fontWeight).toBe('650');
     expect(Number.parseFloat(heading.letterSpacing)).toBeLessThan(0);
 
     // Settings cards and controls share the system geometry.

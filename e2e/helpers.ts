@@ -1,4 +1,4 @@
-import { expect, type APIRequestContext, type BrowserContext, type Page } from '@playwright/test';
+import { expect, type APIRequestContext, type BrowserContext, type Locator, type Page } from '@playwright/test';
 
 const PORT = Number(process.env.E2E_PORT ?? 3210);
 export const APP_ORIGIN = `http://127.0.0.1:${PORT}`;
@@ -56,6 +56,48 @@ export async function blockExternal(page: Page, blocked: string[]): Promise<void
 export async function openArtifact(page: Page, slug: string): Promise<void> {
   await page.goto(`/a/${slug}`);
   await expect(page.getByTestId('artifact-frame')).toBeVisible();
+}
+
+/**
+ * Open the artifact workspace's single More menu. Both triggers (the title chevron and the
+ * ellipsis) open the same menu root; the ellipsis is stable at every width.
+ */
+export async function openArtifactMenu(page: Page): Promise<void> {
+  await page.getByTestId('artifact-more-menu').click();
+  await expect(page.getByRole('menu')).toBeVisible();
+}
+
+/** Open the rail user menu (Settings, theme, palette, sign-out) on desktop or in the drawer. */
+export async function openAccountMenu(page: Page): Promise<void> {
+  await page.getByTestId('nav-account').click();
+  await expect(page.getByRole('menu')).toBeVisible();
+}
+
+/**
+ * The workspace's single More menu carries the secondary state (live-version badge, checks,
+ * comments, export). Wait for `testId` to appear inside it — opening the menu on each poll —
+ * and leave the menu open on the located row.
+ */
+export async function expectArtifactMenuEntry(
+  page: Page,
+  testId: string,
+  timeout = 10_000,
+): Promise<Locator> {
+  const menu = page.getByRole('menu');
+  const trigger = page.getByTestId('artifact-more-menu');
+  await expect
+    .poll(async () => {
+      if (!(await menu.isVisible().catch(() => false))) await trigger.click();
+      return page.getByTestId(testId).isVisible().catch(() => false);
+    }, { timeout })
+    .toBe(true);
+  return page.getByTestId(testId);
+}
+
+/** Close the More menu when a test only needed to inspect one of its rows. */
+export async function closeArtifactMenu(page: Page): Promise<void> {
+  if (await page.getByRole('menu').isVisible().catch(() => false)) await page.keyboard.press('Escape');
+  await expect(page.getByRole('menu')).toBeHidden();
 }
 
 /** True when the sandboxed frame can reach its parent document (must always be false). */

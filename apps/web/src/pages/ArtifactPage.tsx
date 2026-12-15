@@ -58,6 +58,7 @@ import { checkStatusLabel } from '../lib/browserChecks';
 import { deriveAnchor, describeAnchor, jumpToAnchor } from '../lib/anchors';
 import { ViewerSwitch } from '../components/viewers';
 import { useArtifactHeader, useMediaQuery, useSideRail } from '../components/Layout';
+import { TOUCH_QUERY } from '../lib/touch';
 import { ToolbarButton, ToolbarMenuEntry, ToolbarMenuTrigger } from '../components/ArtifactToolbar';
 import { HistoryPane } from '../components/HistoryPane';
 import { SegmentedSwitch, StatusPill } from '../components/ui';
@@ -216,8 +217,12 @@ export function ArtifactPage({ me }: ArtifactPageProps) {
   const [revoked, setRevoked] = useState(false);
   /* UI-UX U2: comments live in the app's side rail (inline aside on lg+, drawer below). */
   const sideRail = useSideRail();
-  /* Refined reader: the right context pane (Comments/History) opens itself on wide screens. */
+  /* Refined reader: the right context pane (Comments/History) opens itself on wide screens.
+     A touch-width layout renders that pane as a slide-over drawer, which must never open on its
+     own over the reader. */
   const wideReader = useMediaQuery('(min-width: 1130px)');
+  const touchViewport = useMediaQuery(TOUCH_QUERY);
+  const inlineReader = wideReader && !touchViewport;
   const [paneTab, setPaneTab] = useState<'comments' | 'history'>('comments');
   const paneOpen = sideRail !== null && sideRail.isOpen && sideRail.owner === 'artifact:comments';
   const commentsOpen = paneOpen && paneTab === 'comments';
@@ -586,7 +591,10 @@ export function ArtifactPage({ me }: ArtifactPageProps) {
   useEffect(() => {
     if (!proposalsOpen && !shareOpen) return;
     const onKeyDown = (event: KeyboardEvent): void => {
-      if (event.key !== 'Escape') return;
+      if (event.key !== 'Escape' || event.defaultPrevented) return;
+      // A Radix popup (version picker, move-to-folder, role menu) owns Escape while it is open;
+      // closing the whole in-page view under it would discard the draft it holds.
+      if (event.target instanceof Element && event.target.closest('[role="menu"], [role="dialog"], [data-radix-popper-content-wrapper]')) return;
       if (document.querySelector('[role="dialog"], [role="menu"]')) return;
       event.preventDefault();
       setProposalsOpen(false);
@@ -986,11 +994,11 @@ export function ArtifactPage({ me }: ArtifactPageProps) {
      Focus mode) stays the reader's choice and must survive every later render. */
   useEffect(() => {
     if (!sideRail || !artifact || artifact.public || artifact.role === null) return;
-    if (!wideReader || focusMode) return;
+    if (!inlineReader || focusMode) return;
     if (autoOpenedPaneRef.current === slug) return;
     autoOpenedPaneRef.current = slug;
     if (!sideRail.isOpen) showPane(paneTab);
-  }, [artifact, focusMode, paneTab, showPane, sideRail, slug, wideReader]);
+  }, [artifact, focusMode, paneTab, showPane, sideRail, slug, inlineReader]);
 
   if (error) {
     const status =
@@ -1160,7 +1168,7 @@ export function ArtifactPage({ me }: ArtifactPageProps) {
 
       {/* Title + version: one truncating mono line; every secondary artifact action stays behind
           the chevron or the More trigger so a long title can never push the actions off row. */}
-        <div className="workspace-toolbar__title-group">
+        <div className="workspace-toolbar__title-group" style={{ minWidth: '7.5rem' }}>
           <h1
             className="workspace-toolbar__title"
             title={artifact.title}

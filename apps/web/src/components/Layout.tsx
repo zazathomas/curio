@@ -250,15 +250,6 @@ const BANNER_TONE_CLASS: Record<Branding['banner_tone'], string> = {
   warning: 'bg-[var(--color-warning-soft)] text-[var(--color-warning)]',
 };
 
-/** The Refined workspace rail's width/section geometry, shared by the rail markup. */
-const RAIL_CLASS = [
-  'group sticky top-0 hidden h-dvh max-h-dvh w-[195px] shrink-0 flex-col self-start overflow-y-auto',
-  'border-r border-[var(--color-line)] px-4 pb-[18px] pt-[26px] transition-[width] duration-150',
-  'max-[1130px]:w-[176px] max-[1130px]:px-[11px] max-[1130px]:pt-5',
-  'data-collapsed:px-2 data-collapsed:w-[66px] data-collapsed:max-[1130px]:w-[66px]',
-  'min-[900px]:flex curio-scrollbar motion-reduce:transition-none',
-].join(' ');
-
 /**
  * Refined app shell (WEB-8 + UI-UX U2 + OPENCODE-DESIGN-PLAN.md §1.4):
  *
@@ -547,6 +538,7 @@ export function Layout({
           <nav
             aria-label="Primary"
             data-app-nav
+            className="group sticky top-0 hidden h-dvh max-h-dvh w-[195px] shrink-0 flex-col self-start overflow-y-auto border-r border-[var(--color-line)] px-4 pb-[18px] pt-[26px] transition-[width] duration-150 max-[1130px]:w-[176px] max-[1130px]:px-[11px] max-[1130px]:pt-5 data-collapsed:px-2 data-collapsed:w-[66px] data-collapsed:max-[1130px]:w-[66px] min-[900px]:flex curio-scrollbar motion-reduce:transition-none"
             data-testid="primary-nav-rail"
             data-region="rail"
             data-collapsed={navCollapsed ? 'true' : undefined}
@@ -555,7 +547,6 @@ export function Layout({
             // The collapsed strip is a fixed 66px at every width, independent of the
             // responsive expanded width; inline style keeps the media rule from winning.
             style={navCollapsed ? { width: '66px' } : undefined}
-            className={RAIL_CLASS}
           >
             <div className="mb-[18px] flex items-center justify-between gap-2 group-data-collapsed:justify-center">
               <BrandMark name={brandName} logoUrl={branding?.logo_url} />

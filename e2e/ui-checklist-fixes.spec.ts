@@ -54,12 +54,12 @@ test.describe('UI checklist regression fixes (#2, #5, #6, #7, #8, #9, #10, #11, 
     await page.goto('/');
     await page.getByRole('button', { name: 'New artifact' }).first().click();
 
-    await page.getByLabel('Title').fill('   ');
+    await page.getByLabel('Title', { exact: true }).fill('   ');
     await page.getByRole('button', { name: 'Create artifact' }).click();
     await expect(page.getByRole('dialog').getByRole('alert')).toHaveText('Title is required.');
     await expect(page).toHaveURL(/\/$/);
 
-    await page.getByLabel('Title').fill('Explicitly Titled');
+    await page.getByLabel('Title', { exact: true }).fill('Explicitly Titled');
     await page.getByRole('button', { name: 'Create artifact' }).click();
     await expect(page).toHaveURL(/\/a\/[a-z0-9-]+/);
     await expect(page.locator('h1').first()).toHaveText('Explicitly Titled');
@@ -209,7 +209,7 @@ test.describe('UI checklist regression fixes (#2, #5, #6, #7, #8, #9, #10, #11, 
     await expect(drawer).toContainText('<img src=x onerror=alert(1)>');
   });
 
-  test('#9 Header theme toggle cycles all 4 themes (system -> light -> dark -> high-contrast -> system)', async ({
+  test('#9 user-menu theme picker offers all 4 themes (system -> light -> dark -> high-contrast)', async ({
     page,
     context,
   }) => {
@@ -218,28 +218,35 @@ test.describe('UI checklist regression fixes (#2, #5, #6, #7, #8, #9, #10, #11, 
     await page.evaluate(() => window.localStorage.setItem('curio:theme', 'system'));
     await page.reload();
 
-    const btn = page.getByTestId('theme-cycle-button');
-    await expect(btn).toHaveAttribute('aria-label', 'Switch theme (current: System)');
-    await expect(btn).toContainText('System');
+    // The four-way choice lives in the rail user menu (the old header cycle button is gone).
+    const openTheme = async (): Promise<void> => {
+      await page.getByTestId('nav-account').click();
+      await page.getByTestId('theme-cycle-button').click();
+    };
+    await openTheme();
+    const trigger = page.getByTestId('theme-cycle-button');
+    await expect(trigger).toHaveAttribute('aria-label', 'Switch theme (current: System)');
+    await expect(page.getByTestId('theme-option-system')).toBeChecked();
 
-    await btn.click();
-    await expect(btn).toHaveAttribute('aria-label', 'Switch theme (current: Light)');
-    await expect(btn).toContainText('Light');
+    await page.getByTestId('theme-option-light').click();
     await expect(page.locator('html')).toHaveAttribute('data-theme', 'light');
 
-    await btn.click();
-    await expect(btn).toHaveAttribute('aria-label', 'Switch theme (current: Dark)');
-    await expect(btn).toContainText('Dark');
+    await openTheme();
+    await expect(page.getByTestId('theme-cycle-button')).toHaveAttribute('aria-label', 'Switch theme (current: Light)');
+    await expect(page.getByTestId('theme-option-light')).toBeChecked();
+    await page.getByTestId('theme-option-dark').click();
     await expect(page.locator('html')).toHaveAttribute('data-theme', 'dark');
 
-    await btn.click();
-    await expect(btn).toHaveAttribute('aria-label', 'Switch theme (current: High contrast)');
-    await expect(btn).toContainText('High contrast');
+    await openTheme();
+    await page.getByTestId('theme-option-high-contrast').click();
     await expect(page.locator('html')).toHaveAttribute('data-theme', 'high-contrast');
 
-    await btn.click();
-    await expect(btn).toHaveAttribute('aria-label', 'Switch theme (current: System)');
-    await expect(btn).toContainText('System');
+    await openTheme();
+    await expect(page.getByTestId('theme-option-high-contrast')).toBeChecked();
+    await page.getByTestId('theme-option-system').click();
+    await expect(page.locator('html')).toHaveAttribute('data-theme', 'light');
+    await openTheme();
+    await expect(page.getByTestId('theme-option-system')).toBeChecked();
   });
 
   test('#12b SettingsPage hides revoked sessions from the Active sessions list', async ({ page, context }) => {

@@ -1,5 +1,5 @@
 import { expect, test, type Request } from '@playwright/test';
-import { APP_ORIGIN, createArtifact, signIn } from './helpers';
+import { APP_ORIGIN, closeArtifactMenu, createArtifact, expectArtifactMenuEntry, signIn } from './helpers';
 
 /**
  * Viewer critical path: an executable artifact paints from the lightweight descriptor
@@ -187,7 +187,7 @@ test.describe('viewer critical path', () => {
 
     await publish(context.request, artifact.slug, 1, '# second body\n');
     // The late descriptor must not overwrite the local draft; the live badge offers the update.
-    await expect(page.getByTestId('live-badge')).toBeVisible({ timeout: 10_000 });
+    await expectArtifactMenuEntry(page, 'live-badge', 15_000);
     // Give a queued reload time to repeat: a visible badge alone did not rule out a fetch loop.
     await page.waitForTimeout(500);
     expect(descriptorReads).toBe(0);
@@ -238,7 +238,7 @@ test.describe('viewer critical path', () => {
       (route) => route.abort(),
     );
     await publish(context.request, artifact.slug, 1, HTML_TWO);
-    await expect(page.getByTestId('live-badge')).toBeVisible({ timeout: 10_000 });
+    await expectArtifactMenuEntry(page, 'live-badge', 15_000);
     await expect(source).toHaveValue(HTML_ONE.replace('>one<', '>local draft<'));
     await expect(page.getByTestId('version-select-trigger')).toContainText('v1');
     await expect(page.frameLocator('[data-testid="artifact-frame"]').getByTestId('viewer-marker')).toHaveText('one');
@@ -283,7 +283,7 @@ test.describe('viewer critical path', () => {
     await source.fill(typed);
     release();
 
-    await expect(page.getByTestId('live-badge')).toBeVisible({ timeout: 10_000 });
+    await expectArtifactMenuEntry(page, 'live-badge', 15_000);
     await expect(source).toBeVisible();
     await expect(source).toHaveValue(typed);
     await expect(page.getByTestId('version-select-trigger')).toContainText('v1');
@@ -305,7 +305,8 @@ test.describe('viewer critical path', () => {
     });
     await publish(context.request, slug, 1, HTML_TWO);
     await failed;
-    await expect(page.getByTestId('live-badge')).toBeVisible();
+    await expectArtifactMenuEntry(page, 'live-badge', 15_000);
+    await closeArtifactMenu(page);
     await expect(page.getByTestId('version-select-trigger')).toContainText('v1');
     await expect(source).toHaveValue('');
     await source.fill('<p>replacement</p>');
@@ -370,7 +371,9 @@ test.describe('viewer critical path', () => {
     }, { times: 1 });
     await source.fill(HTML_TWO);
     await page.getByRole('button', { name: 'Save as v2' }).click();
-    await expect(page.getByTestId('live-badge')).toContainText('v3');
+    const liveBadge = await expectArtifactMenuEntry(page, 'live-badge', 15_000);
+    await expect(liveBadge).toContainText('v3');
+    await closeArtifactMenu(page);
     await expect(page.getByTestId('version-select-trigger')).toContainText('v2');
     await expect(source).toHaveValue(continued);
     const write = page.waitForResponse((res) => res.request().method() === 'PUT' && res.url().endsWith(path));

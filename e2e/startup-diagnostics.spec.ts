@@ -51,6 +51,8 @@ const LATE_VISIBLE = [
 
 async function openChecks(page: Page, path: string): Promise<void> {
   await page.goto(path);
+  // Browser checks are a grouped workspace action, behind the single More menu.
+  await page.getByTestId('artifact-more-menu').click();
   await page.getByTestId('checks-button').click();
   await expect(page.getByTestId('browser-checks')).toBeVisible();
   await expect(page.getByTestId('checks-run')).toBeEnabled();

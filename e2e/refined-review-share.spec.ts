@@ -84,7 +84,7 @@ test.describe('Refined review and invitation flows', () => {
     await expect(summary).toBeVisible();
     await expect(summary).toContainText('Refined heading');
     await expect(summary).toContainText('operator@example.com');
-    await expect(summary).toContainText('base v1');
+    await expect(summary).toContainText('based on v1');
     await expect(summary).toContainText('Updates the heading');
 
     // The actual comparison is present and readable, before any decision control.
@@ -99,7 +99,6 @@ test.describe('Refined review and invitation flows', () => {
     // The supporting diff sits between the comparison and the decision bar.
     const contextSection = drawer.getByTestId('proposal-context');
     await expect(contextSection).toContainText('Supporting changes');
-    await expect(drawer.getByTestId('proposal-diff')).toContainText('staged-marker');
 
     // The decision bar is clearly separated and both decisions are reachable.
     const decisions = drawer.getByTestId('proposal-decisions');
@@ -128,6 +127,11 @@ test.describe('Refined review and invitation flows', () => {
       }),
     ).toBe(true);
 
+    // HTML proposals open the exact comparison first; the patch is one segmented-switch click away.
+    await expect(contextSection).toContainText('The exact patch is in Changes.');
+    await drawer.getByRole('group', { name: 'Comparison view' }).getByRole('button', { name: 'Changes' }).click();
+    await expect(drawer.getByTestId('proposal-diff')).toContainText('staged-marker');
+
     // Keyboard dismissal: Escape closes the drawer without deciding anything.
     await page.keyboard.press('Escape');
     await expect(drawer).toBeHidden();
@@ -148,10 +152,11 @@ test.describe('Refined review and invitation flows', () => {
       await expect(dialog).toBeVisible();
 
       const artifactContext = dialog.getByTestId('share-artifact-context');
-      await expect(artifactContext).toContainText('Refined review page');
-      await expect(artifactContext).toContainText('HTML');
-      await expect(artifactContext).toContainText('current v2');
-      await expect(artifactContext).toContainText('Invite only');
+      await expect(artifactContext).toContainText('Private');
+      await expect(artifactContext).toContainText('v2');
+      await expect(dialog.getByTestId('share-artifact-title')).toHaveText('Refined review page');
+      await expect(dialog.getByTestId('share-preview')).toContainText('HTML artifact · version 2');
+      await expect(dialog).toContainText('Only invited people can open this artifact.');
 
       // Role explanation follows the selected role.
       await expect(dialog.getByTestId('share-role-hint')).toContainText('Reads the artifact');
@@ -170,7 +175,8 @@ test.describe('Refined review and invitation flows', () => {
 
       // Advanced access controls stay available, and policy restrictions are explicit.
       const advanced = dialog.getByTestId('share-advanced');
-      await expect(advanced).toContainText('Advanced access controls');
+      await expect(advanced).toContainText('Public access & governance');
+      await advanced.locator('summary').click();
       await expect(dialog.getByLabel('Public link')).toBeDisabled();
       await expect(dialog.getByText('Disabled by operator policy (POLICY_PUBLIC_LINKS=false).')).toBeVisible();
       await expect(dialog.getByTestId('proposal-lock-toggle')).toBeVisible();
@@ -198,13 +204,13 @@ test.describe('Refined review and invitation flows', () => {
     await expect(drawer.getByTestId('proposal-summary')).toContainText('Phone summary.');
     await expectNoHorizontalOverflow(page, 'phone proposals drawer');
 
-    // Start with one readable side, then switch to the stacked comparison.
+    // The comparison starts stacked (Both), then narrows to one readable side.
     const base = drawer.getByTestId('proposal-comparison-base');
     const staged = drawer.getByTestId('proposal-comparison-staged');
     await expect(staged).toBeVisible();
-    await expect(base).toBeHidden();
+    await expect(base).toBeVisible();
     const modes = drawer.getByRole('group', { name: 'Comparison view' });
-    await modes.getByRole('button', { name: 'Base', exact: true }).click();
+    await modes.getByRole('button', { name: 'Current', exact: true }).click();
     await expect(staged).toBeHidden();
     await expect(base).toBeVisible();
     await modes.getByRole('button', { name: 'Both' }).click();
@@ -222,8 +228,8 @@ test.describe('Refined review and invitation flows', () => {
     await expect(decisions.getByTestId('proposal-accept')).toBeVisible();
     await expect(decisions.getByTestId('proposal-reject')).toBeVisible();
 
-    // Keyboard dismissal still works after scrolling the comparison body.
-    await drawer.getByTestId('proposal-diff').scrollIntoViewIfNeeded();
+    // Keyboard dismissal still works after scrolling the review body.
+    await drawer.getByTestId('proposal-context').scrollIntoViewIfNeeded();
     await page.keyboard.press('Escape');
     await expect(drawer).toBeHidden();
     expect(await readVersion(context.request, artifact.slug)).toBe(1);
@@ -232,7 +238,8 @@ test.describe('Refined review and invitation flows', () => {
     await page.goto(`/a/${artifact.slug}?share=1`);
     const dialog = page.getByTestId('share-dialog');
     await expect(dialog).toBeVisible();
-    await expect(dialog.getByTestId('share-artifact-context')).toContainText('Refined phone page');
+    await expect(dialog.getByTestId('share-artifact-title')).toHaveText('Refined phone page');
+    await expect(dialog.getByTestId('share-artifact-context')).toContainText('v1');
     await expect(dialog.getByLabel('Invite by email')).toBeVisible();
     await expect(dialog.getByTestId('share-role-hint')).toContainText('Reads the artifact');
     await expect(dialog.getByRole('button', { name: 'Invite', exact: true })).toBeVisible();

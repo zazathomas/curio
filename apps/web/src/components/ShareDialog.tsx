@@ -186,6 +186,14 @@ export function ShareDialog({ artifact, onClose }: ShareDialogProps) {
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent): void => {
       if (event.key !== 'Escape' || event.defaultPrevented) return;
+      // A Radix popup (role/duration/delivery menus) owns Escape while it is open. Check both
+      // the live menu and the event target: Radix can unmount the menu before this listener
+      // runs, and closing the whole share view under it would discard the draft invitation.
+      const target = event.target;
+      if (document.querySelector('[role="menu"]')) return;
+      if (target instanceof Element && !target.closest('.rs-share') && target !== document.body && target !== document.documentElement) {
+        return;
+      }
       event.preventDefault();
       onCloseRef.current();
     };

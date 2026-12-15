@@ -10,7 +10,7 @@
     [data-app-header] button, [data-app-nav] :is(a, button), .workspace-toolbar__control,
     .workspace-toolbar__menu-trigger, .workspace-toolbar__title-group, #gallery-search,
     .library-page button, .library-page [role='tab'], [data-folder-id] button,
-    .rs-drawer button, .rs-share button, [data-testid='board-viewer'] button,
+    .review-view button, .rs-share button, [data-testid='board-viewer'] button,
     [data-testid='board-card-drawer'] button, [data-testid='activity-drawer'] button,
     .markdown-editor button, .markdown-editor label:has(input[type='file']),
     .csv-editor button, .slides-editor button, [data-testid='slides-readonly-viewer'] button,
@@ -37,28 +37,24 @@
   }
   html [role='menuitem'] { padding-inline: 0.8rem; }
   [data-testid='artifact-top-bar'] { padding-block: 0.25rem; }
-  .workspace-toolbar[data-tablet] {
-    flex-wrap: wrap;
-    padding-block: 0;
-    gap: 0.35rem;
+  /* Tablets wrap the header actions onto their own row instead of narrowing the title past
+     legibility. The Refined header no longer carries a `data-tablet` marker: this is the
+     coarse-pointer geometry at every width. */
+  .workspace-toolbar {
+    row-gap: 0.35rem;
+    padding-block: 0.5rem;
   }
-  .workspace-toolbar[data-tablet] .workspace-toolbar__title-group { flex: 1 1 0; max-width: none; }
-  .workspace-toolbar[data-tablet] .workspace-toolbar__title { font-size: 1rem; }
-  .workspace-toolbar[data-tablet] .workspace-toolbar__actions {
+  .workspace-toolbar__title-group { flex: 1 1 0; max-width: none; }
+  .workspace-toolbar__title { font-size: 1rem; }
+  .workspace-toolbar__actions {
     flex: 1 0 100%;
     flex-wrap: wrap;
     gap: 0.35rem;
   }
-  .workspace-toolbar[data-tablet] .workspace-toolbar__actions .workspace-toolbar__control {
-    flex: 1 1 auto;
-    font-size: 0.875rem;
-    padding-inline: 0.5rem;
-  }
-  .workspace-toolbar[data-tablet] .workspace-toolbar__actions .workspace-toolbar__label { display: block; }
-  .workspace-toolbar[data-tablet] .workspace-toolbar__divider { display: none; }
+  .workspace-toolbar__actions .workspace-toolbar__label { display: block; }
   html .workspace-toolbar__control .workspace-toolbar__icon > svg { width: 18px; height: 18px; }
   html .workspace-toolbar__menu-trigger { width: var(--touch-size); }
-  .workspace-toolbar[data-tablet] [data-testid='version-select-trigger'] { max-width: 11rem; }
+  .workspace-toolbar [data-testid='version-select-trigger'] { max-width: 11rem; }
   /* No hover needed to discover folder actions. The menu also contains New subfolder. The
      Refined rail keeps its 44px touch targets: wider while expanded, and in the collapsed
      66px strip the horizontal padding shrinks so a 44px control still fits. */
@@ -82,15 +78,17 @@
     height: var(--touch-height);
     max-height: var(--touch-height);
   }
-  html :is(.rs-share, [data-new-artifact]) {
+  html [data-new-artifact] {
     max-height: calc(var(--touch-height) - 1rem);
     top: calc(var(--visible-top, 0px) + var(--touch-height) / 2);
   }
-  html .rs-drawer .rs-tabs { max-width: 100%; min-width: 0; flex-wrap: nowrap; overflow-x: auto; }
-  html .rs-drawer .rs-tab { flex-shrink: 0; }
-  html .rs-share-body, html .rs-body { overscroll-behavior: contain; scroll-padding-block: 1rem; }
-  html .rs-decisions { max-height: calc(var(--touch-height) * .36); overflow-y: auto; }
-  html .rs-advanced > summary { min-height: var(--touch-size); display: flex; align-items: center; }
+  /* Review is an in-page view now: the proposal tabs scroll sideways, while the decision
+     bar keeps its own bounded scroll so it is never pushed off a short viewport. */
+  html .review-selector .rs-tabs { max-width: 100%; min-width: 0; flex-wrap: nowrap; overflow-x: auto; }
+  html .review-selector .rs-tab { flex-shrink: 0; }
+  html .review-compare, html .review-patch__lines { overscroll-behavior: contain; scroll-padding-block: 1rem; }
+  html .decision { max-height: calc(var(--touch-height) * .36); overflow-y: auto; }
+  html .governance > summary { min-height: var(--touch-size); display: flex; align-items: center; }
   .rs-share .rs-option { min-height: var(--touch-size); }
   .rs-share .rs-option input[type='checkbox'] { width: 1.25rem; height: 1.25rem; }
   .touch-swipe { touch-action: pan-y pinch-zoom; }
@@ -167,7 +165,7 @@
 }
 
 @media (any-pointer: coarse) and (max-width: 919.98px) {
-  html :is(.rs-share, [data-new-artifact]) {
+  html [data-new-artifact] {
     top: calc(var(--visible-top, 0px) + var(--touch-height));
     translate: -50% -100%;
     width: min(100%, 43rem);
@@ -176,7 +174,4 @@
     border-radius: 1rem 1rem 0 0;
   }
   [data-new-artifact] { padding: 1rem 1rem max(1rem, env(safe-area-inset-bottom)); overscroll-behavior: contain; }
-  .rs-share .rs-share-head { padding-block: 0.75rem; }
-  .rs-share .rs-share-head .rs-eyebrow { display: none; }
-  html .rs-share-body { padding: 0.75rem; }
 }
