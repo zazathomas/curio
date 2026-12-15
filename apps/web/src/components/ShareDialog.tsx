@@ -186,6 +186,8 @@ export function ShareDialog({ artifact, onClose }: ShareDialogProps) {
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent): void => {
       if (event.key !== 'Escape' || event.defaultPrevented) return;
+      // A Radix popup (role/duration/delivery menus) owns Escape while it is open.
+      if (document.querySelector('[role="menu"]')) return;
       event.preventDefault();
       onCloseRef.current();
     };

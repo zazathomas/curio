@@ -85,7 +85,7 @@ test('failed diff and missing preview block merge until retry loads the exact co
   await page.route(`**/proposals/${id}/diff`, (route) => route.fulfill(unavailable), { times: 1 });
   await page.route(`**/proposals/${id}/render?side=staged`, (route) => route.fulfill(unavailable), { times: 1 });
   await page.goto(`/a/${slug}?proposals=1`);
-  const retry = page.getByRole('button', { name: 'Retry comparison' });
+  const retry = page.getByRole('button', { name: 'Retry comparison' }).first();
   await expect(retry).toBeVisible();
   await expect(page.getByTestId('proposal-accept')).toBeDisabled();
   await retry.click();
@@ -167,7 +167,10 @@ test('mobile search, artwork, review filter, stars, breadcrumbs and toolbar focu
   const search = page.getByLabel('Search artifacts');
   await expect(search).toBeVisible();
   expect(await search.evaluate((e) => e.clientWidth)).toBeGreaterThan(190);
-  await page.getByRole('button', { name: 'Needs review' }).click();
+  await page.getByTestId('gallery-filters-toggle').click();
+  const filters = page.getByRole('dialog', { name: 'Filters' });
+  await filters.getByRole('button', { name: 'Needs review' }).click();
+  await page.getByTestId('gallery-filters-toggle').click();
   await expect(page.getByTestId('library-count')).toContainText('1 shown');
   const card = page.getByTestId('artifact-card-' + slug);
   await expect(card.getByRole('link', { name: 'Review 1 proposal' })).toBeVisible();

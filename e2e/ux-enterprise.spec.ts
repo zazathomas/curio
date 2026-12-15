@@ -125,7 +125,9 @@ test.describe('responsive shell (UI-UX U2)', () => {
     // Account utilities moved out of the desktop header into the rail user block; the mobile
     // drawer renders the same user menu.
     await drawer.getByTestId('nav-account').click();
-    await expect(drawer.getByRole('menuitem', { name: 'Settings' })).toBeVisible();
+    await expect(page.getByRole('menuitem', { name: 'Settings' })).toBeVisible();
+    await page.keyboard.press('Escape');
+    await expect(page.getByRole('menuitem', { name: 'Settings' })).toHaveCount(0);
 
     // Drawer link navigates and closes the drawer.
     await drawer.getByRole('link', { name: 'In review' }).click();
@@ -166,13 +168,15 @@ test.describe('responsive shell (UI-UX U2)', () => {
     await expect(page.getByRole('dialog')).toHaveCount(0);
     await expect(page.getByTestId('artifact-more-menu')).toBeVisible();
 
-    // Desktop: the same entry renders the pane inline instead of a drawer.
+    // Desktop: the wide reader opens the context pane inline instead of a drawer.
     await page.setViewportSize({ width: 1280, height: 800 });
-    await page.getByTestId('artifact-more-menu').click();
-    await page.getByTestId('comments-button').click();
     await expect(page.getByRole('region', { name: 'Comments' })).toBeVisible();
     await expect(page.getByTestId('workspace-pane')).toBeVisible();
     await expect(page.getByRole('dialog')).toHaveCount(0);
+    // The grouped entry reflects the open pane and can close/reopen it in place.
+    await page.getByTestId('artifact-more-menu').click();
+    await expect(page.getByTestId('comments-button').locator('.workspace-menu__check')).toBeVisible();
+    await page.keyboard.press('Escape');
     await context.close();
   });
 
@@ -207,7 +211,7 @@ test.describe('responsive shell (UI-UX U2)', () => {
     // The collapse toggle is the first thing in the rail, above its link list, and never in the
     // header. (Anchor it by test id: its accessible name flips with the state.)
     const toggle = nav.getByTestId('nav-collapse-toggle');
-    const firstLink = nav.getByRole('link').first();
+    const firstLink = nav.getByRole('link', { name: 'All artifacts' });
     await expect(toggle).toHaveAttribute('aria-controls', 'primary-nav-list');
     await expect(header.getByTestId('nav-collapse-toggle')).toHaveCount(0);
     await expect(nav.locator('#primary-nav-list')).toBeVisible();
@@ -263,7 +267,8 @@ test.describe('responsive shell (UI-UX U2)', () => {
     expect(await gapToMain()).toBeGreaterThanOrEqual(-1);
     await expect(nav.getByRole('link', { name: 'All artifacts' })).toBeVisible();
     expect(await gapToggleToFirstLink()).toBeGreaterThanOrEqual(-1);
-    expect(await toggleRightEdgeOffset()).toBeLessThanOrEqual(1);
+    // The Refined rail pads its header: the toggle sits one 16px gutter in from the edge.
+    expect(await toggleRightEdgeOffset()).toBeLessThanOrEqual(18);
     await expect(toggle.locator('svg')).toHaveClass(/lucide-panel-left-close/);
 
     // Sticky and full height: the rail's top edge stays at the viewport top while the page
@@ -312,7 +317,7 @@ test.describe('responsive shell (UI-UX U2)', () => {
     await expect(nav).not.toHaveAttribute('data-collapsed', 'true');
     await expect.poll(railWidth).toBeGreaterThanOrEqual(180);
     await expect.poll(railWidth).toBeLessThanOrEqual(210);
-    await expect.poll(toggleRightEdgeOffset).toBeLessThanOrEqual(1);
+    await expect.poll(toggleRightEdgeOffset).toBeLessThanOrEqual(18);
     await expect.poll(gapToggleToFirstLink).toBeGreaterThanOrEqual(-1);
     await expect.poll(firstLabelWidth).toBeGreaterThan(20);
     await expect(toggle).toHaveAttribute('aria-expanded', 'true');
@@ -437,7 +442,7 @@ test.describe('responsive shell (UI-UX U2)', () => {
     const banner = page.locator('[data-branding-banner]');
     await expect(banner).toBeVisible();
     await expect(banner).toHaveText('INTERNAL — Engineering workspace');
-    await expect(page.getByRole('link', { name: 'Acme Artifacts' })).toBeVisible();
+    await expect(page.getByRole('navigation', { name: 'Primary' }).getByRole('link', { name: 'Acme Artifacts' })).toBeVisible();
 
     // /auth/config exposes the same branding as public metadata.
     const config = await context.request.get('/auth/config');
@@ -525,8 +530,9 @@ test.describe('command palette + shortcuts (UI-UX U3)', () => {
     await signIn(context, 'palette-keys@example.com');
     await page.goto('/');
 
-    // The header trigger opens the palette too.
-    await page.getByRole('button', { name: 'Open command palette (Ctrl+K)' }).click();
+    // The rail user menu opens the palette too (the desktop header is gone).
+    await page.getByTestId('nav-account').click();
+    await page.getByRole('menuitem', { name: /Command palette/ }).click();
     const palette = page.getByTestId('command-palette');
     await expect(palette).toBeVisible();
     const input = palette.getByRole('combobox');
@@ -559,9 +565,10 @@ test.describe('command palette + shortcuts (UI-UX U3)', () => {
     await palette.getByRole('combobox').fill('Shared with me');
     await palette.getByRole('option', { name: 'Go to Shared with me' }).click();
     await expect(page).toHaveURL(/\?scope=shared$/);
+    await expect(page.getByRole('heading', { name: 'Shared with me' })).toBeVisible();
     await expect(
-      page.getByRole('tab', { name: 'Shared with me' }),
-    ).toHaveAttribute('aria-selected', 'true');
+      page.getByRole('navigation', { name: 'Primary' }).getByRole('link', { name: 'Shared' }),
+    ).toHaveAttribute('aria-current', 'page');
 
     // Appearance commands switch the theme live.
     await page.keyboard.press('Control+k');
@@ -728,7 +735,7 @@ test.describe('enterprise gallery (UI-UX U4)', () => {
 
     // With an active filter, the empty state offers "Clear filters" instead.
     await page.getByLabel('Search artifacts').fill('does-not-exist-anywhere');
-    await expect(empty).toContainText('No matches for these filters');
+    await expect(empty).toContainText('No matching artifacts');
     await empty.getByRole('button', { name: 'Clear filters' }).click();
     await expect(page.getByLabel('Search artifacts')).toHaveValue('');
     await expect(empty).toContainText('Nothing published yet');
@@ -1024,7 +1031,7 @@ test.describe('themes + operator console (UI-UX U6)', () => {
 
     await page.goto('/');
     await expect(page.locator('[data-branding-banner]')).toHaveText('INTERNAL — Ops console check');
-    await expect(page.getByRole('link', { name: 'Acme Artifacts' })).toBeVisible();
+    await expect(page.getByRole('navigation', { name: 'Primary' }).getByRole('link', { name: 'Acme Artifacts' })).toBeVisible();
 
     // Reset branding for the remaining suites.
     const reset = await context.request.put('/api/v1/admin/policies', {
@@ -1073,7 +1080,7 @@ test.describe('Refined design language in the browser', () => {
     await expect(galleryCta).toHaveCSS('background-color', 'rgb(35, 88, 201)');
     await expect(galleryCta).toHaveCSS('color', 'rgb(255, 255, 255)');
     await galleryCta.hover();
-    await expect(galleryCta).toHaveCSS('background-color', 'rgb(28, 70, 164)');
+    await expect(galleryCta).toHaveCSS('filter', 'brightness(1.13)');
 
     // Dark: the same primary family, tuned for the dark canvas.
     await page.evaluate(() => window.localStorage.setItem('curio:theme', 'dark'));

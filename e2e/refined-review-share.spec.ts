@@ -84,7 +84,7 @@ test.describe('Refined review and invitation flows', () => {
     await expect(summary).toBeVisible();
     await expect(summary).toContainText('Refined heading');
     await expect(summary).toContainText('operator@example.com');
-    await expect(summary).toContainText('base v1');
+    await expect(summary).toContainText('based on v1');
     await expect(summary).toContainText('Updates the heading');
 
     // The actual comparison is present and readable, before any decision control.
