@@ -5,8 +5,10 @@ import type { OrderedExcalidrawElement } from '@excalidraw/excalidraw/element/ty
 import { CurioCollabProvider, type CollabStatus } from '../../lib/collab';
 import { ANCHOR_EVENTS } from '../../lib/anchors';
 import { useFollowPresenter } from '../../lib/follow';
+import { useTheme } from '../../lib/theme';
 import { CollaboratorChips, FollowBanner } from '../PresenceChips';
 import { PresenceBadge, type CollabEditorProps } from './MarkdownCollabEditor';
+import '../viewers/media-viewers.css';
 
 /** Excalidraw scenes are serialized by the library itself; only `id` is relied on here. */
 interface SceneElement extends Record<string, unknown> {
@@ -47,6 +49,8 @@ export function ExcalidrawCollabEditor({
   onSelectionChange,
 }: CollabEditorProps) {
   const [status, setStatus] = useState<CollabStatus>('connecting');
+  const { resolved } = useTheme();
+  const excalidrawTheme = resolved === 'dark' ? 'dark' : 'light';
   const [participants, setParticipants] = useState(1);
   const [readOnly, setReadOnly] = useState(!editable);
   const [Excalidraw, setExcalidraw] = useState<ComponentType<ExcalidrawProps> | null>(null);
@@ -299,15 +303,19 @@ export function ExcalidrawCollabEditor({
           Could not load the whiteboard: {loadError}
         </p>
       ) : null}
-      <div className="h-[70vh] min-h-[420px] w-full" data-testid="excalidraw-host">
+      <div className="diagram-canvas diagram-canvas--excalidraw h-[70vh] min-h-[420px] w-full rounded-none border-0" data-testid="excalidraw-host">
         {Excalidraw ? (
-          <Excalidraw
-            initialData={initialData}
-            excalidrawAPI={handleExcalidrawApi}
-            onChange={(elements, appState) => onChange(elements, appState.selectedElementIds)}
-            viewModeEnabled={readOnly}
-            UIOptions={EXCALIDRAW_UI_OPTIONS}
-          />
+          <>
+            <Excalidraw
+              initialData={initialData}
+              theme={excalidrawTheme}
+              excalidrawAPI={handleExcalidrawApi}
+              onChange={(elements, appState) => onChange(elements, appState.selectedElementIds)}
+              viewModeEnabled={readOnly}
+              UIOptions={EXCALIDRAW_UI_OPTIONS}
+            />
+            <div className="diagram-dots-overlay" aria-hidden="true" data-print-hide />
+          </>
         ) : (
           <div className="p-6 text-sm text-[var(--color-muted)]">Loading whiteboard…</div>
         )}

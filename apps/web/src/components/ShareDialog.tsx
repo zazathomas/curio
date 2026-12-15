@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { ArrowUpRight, Lock, Send, X } from 'lucide-react';
+import { Link } from 'react-router-dom';
+import { ArrowRight, ArrowUpRight, Lock, Send, X } from 'lucide-react';
 import { CurioSelect } from './CurioSelect';
 import { Avatar } from './ui';
 import { ArtifactArtwork } from './LibraryArtwork';
@@ -952,6 +953,16 @@ export function ShareDialog({ artifact, onClose }: ShareDialogProps) {
                   </div>
                 </details>
               ) : null}
+
+              <Link
+                to="/"
+                className="btn btn-soft shareBack"
+                data-testid="share-back-to-gallery"
+                data-touch-target
+              >
+                Back to gallery
+                <ArrowRight aria-hidden="true" />
+              </Link>
             </>
           ) : null}
         </section>

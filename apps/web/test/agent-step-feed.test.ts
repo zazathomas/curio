@@ -483,10 +483,10 @@ describe('cancel run authorization', () => {
     expect(artifactPage).toMatch(
       /const canCancelAnyRun = Boolean\(\s*artifact &&\s*!artifact\.public &&\s*\(artifact\.owned \|\| artifact\.role === 'owner' \|\| artifact\.role === 'editor'\),?\s*\);/,
     );
-    // Both the rail and (through ViewerSwitch) the board drawer receive the same gates.
-    expect(artifactPage.match(/canCancelAnyRun=\{canCancelAnyRun\}/g)?.length).toBe(3);
-    expect(artifactPage.match(/canReact=\{!artifact\.public\}/g)?.length).toBe(3);
-    expect(artifactPage.match(/currentUserEmail=\{me\?\.user\?\.email\}/g)?.length).toBe(3);
+    // The context pane, Review's inline discussion, and (through ViewerSwitch) the board drawer receive the same gates.
+    expect(artifactPage.match(/canCancelAnyRun=\{canCancelAnyRun\}/g)?.length).toBe(4);
+    expect(artifactPage.match(/canReact=\{!artifact\.public\}/g)?.length).toBe(4);
+    expect(artifactPage.match(/currentUserEmail=\{me\?\.user\?\.email\}/g)?.length).toBe(4);
     expect(viewers).toMatch(/canReact\?: boolean \| undefined;/);
     expect(viewers).toMatch(/canCancelAnyRun\?: boolean \| undefined;/);
     expect(viewers).toMatch(/currentUserEmail\?: string \| null \| undefined;/);

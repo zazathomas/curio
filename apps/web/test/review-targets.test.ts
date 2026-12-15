@@ -445,8 +445,8 @@ describe('artifact page exact review links', () => {
     );
     expect(comments).not.toMatch(/setComments\(mergeCommentThread\(/);
     expect(comments).toContain('setComments(result.comments);');
-    // Every surface that renders comments reads the merged list.
-    expect(page.match(/comments=\{allComments\}/g)?.length).toBe(3);
+    // Every surface that renders comments (viewers, context pane, Review discussion) reads the merged list.
+    expect(page.match(/comments=\{allComments\}/g)?.length).toBe(4);
     expect(page).not.toMatch(/comments=\{comments\}/);
     expect(page).toContain(
       'const openCommentsCount = allComments.filter((comment) => comment.resolved_at === null).length;',
@@ -478,9 +478,9 @@ describe('artifact page exact review links', () => {
   it('drops linked thread rows and pending reads when a public link is enabled or access is revoked', () => {
     // The gate is the server rule (CO-3): comments only on a private artifact the viewer can still read.
     expect(comments).toContain('const commentsAvailable = commentsReadable(artifact, revoked);');
-    // Every renderer (viewer, rail, unread count) reads the gated list: nothing is handed down while
+    // Every renderer (viewers, context pane, Review discussion, unread count) reads the gated list: nothing is handed down while
     // comments are disabled, even before the reload that confirms the public link has emptied the page.
-    expect(page.match(/comments=\{allComments\}/g)?.length).toBe(3);
+    expect(page.match(/comments=\{allComments\}/g)?.length).toBe(4);
     expect(page).toContain(
       'const openCommentsCount = allComments.filter((comment) => comment.resolved_at === null).length;',
     );

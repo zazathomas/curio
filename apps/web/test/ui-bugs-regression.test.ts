@@ -196,7 +196,7 @@ describe('gallery folder delete', () => {
     expect(viewingBranch).toContain('await loadFolders();');
     expect(viewingBranch).not.toMatch(/\bload\(/);
     // Any other folder: refresh the folder tree and the visible list as before.
-    expect(otherBranch).toContain('await Promise.all([loadFolders(), load(null, false)]);');
+    expect(otherBranch).toContain('await Promise.all([loadFolders(), load()]);');
   });
 
   it('reports the result with a toast only (no duplicate inline banner)', () => {

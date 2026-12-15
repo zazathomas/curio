@@ -8,7 +8,7 @@
 
 import { createHash, randomUUID } from 'node:crypto';
 import { sql, type SQL } from 'drizzle-orm';
-import { browserCheckViewportResultSchema, parseScopesJson, proposalPatchSchema, type Capability, type PatchHunk } from '@curio/shared';
+import { browserCheckViewportResultSchema, extractArtifactPreview, parseScopesJson, proposalPatchSchema, type ArtifactPreview, type Capability, type PatchHunk } from '@curio/shared';
 import type { Db, DbBackupResult, DbHealth, Queryable } from './index.js';
 import type {
   ApiToken,
@@ -248,6 +248,10 @@ export interface ArtifactListFilter {
   category?: string | undefined;
   /** False when POLICY_PUBLIC_LINKS is off, so public templates are not discoverable. */
   publicAllowed?: boolean | undefined;
+  /** Attach safe, bounded, inert thumbnail previews for web gallery cards. */
+  includePreview?: boolean | undefined;
+  /** Zero-based row offset for page-numbered pagination (returns `total` count alongside `items`). */
+  offset?: number | undefined;
 }
 
 export interface ArtifactSummaryRow extends Artifact {
@@ -260,6 +264,8 @@ export interface ArtifactSummaryRow extends Artifact {
   /** Attached by the artifact service for gallery rendering (WEB-1). */
   tags?: string[];
   starred?: boolean;
+  /** Safe, bounded, inert summary preview for gallery card thumbnails. */
+  preview?: ArtifactPreview | null;
 }
 
 /** One exact `(artifact, version)` pair a bulk read resolves. */
@@ -1756,7 +1762,7 @@ export class Repo {
    * keyset pagination (LC-4, AC-7, WEB-1). Joins the current version so search covers text
    * content and bundle file contents.
    */
-  async listArtifacts(filter: ArtifactListFilter): Promise<{ items: ArtifactSummaryRow[]; nextCursor: string | null }> {
+  async listArtifacts(filter: ArtifactListFilter): Promise<{ items: ArtifactSummaryRow[]; nextCursor: string | null; total?: number }> {
     const limit = Math.min(Math.max(filter.limit ?? 20, 1), 100);
     const now = Date.now();
     const hasQuery = Boolean(filter.query && filter.query.trim().length > 0);
@@ -1764,7 +1770,8 @@ export class Repo {
       sql`a.deleted_at IS NULL`,
       sql`(a.expires_at IS NULL OR a.expires_at > ${now} OR a.legal_hold = ${true})`,
     ];
-    const joins = hasQuery || filter.galleryMetadata
+    const needsVersionJoin = Boolean(hasQuery || filter.galleryMetadata || filter.includePreview);
+    const joins = needsVersionJoin
       ? sql`LEFT JOIN artifact_versions v ON v.artifact_id = a.id AND v.version = a.current_version JOIN users u ON u.id = a.owner_id`
       : sql`JOIN users u ON u.id = a.owner_id`;
     let grantRank = sql`NULL`;
@@ -1907,6 +1914,14 @@ export class Repo {
       );
     }
 
+    let total: number | undefined;
+    if (filter.offset !== undefined) {
+      const countRow = await this.query.get<{ total: unknown }>(
+        sql`SELECT COUNT(*) AS total FROM artifacts a ${joins} WHERE ${sql.join(clauses, sql` AND `)}`,
+      );
+      total = num(countRow?.total ?? 0);
+    }
+
     const cursor = filter.cursor ? decodeCursor(filter.cursor) : null;
     if (cursor) {
       clauses.push(
@@ -1916,14 +1931,22 @@ export class Repo {
       );
     }
 
-    const metadata = filter.galleryMetadata
-      ? sql`, ${openCount} AS open_count, substr(v.change_note, 1, 120) AS last_change, v.created_via AS last_client`
-      : sql``;
+    const wantPreview = Boolean(filter.includePreview);
+    const metadata = sql`${
+      filter.galleryMetadata
+        ? sql`, ${openCount} AS open_count, substr(v.change_note, 1, 120) AS last_change, v.created_via AS last_client`
+        : sql``
+    }${
+      wantPreview
+        ? sql`, substr(v.content, 1, 65536) AS preview_source, substr(v.files_json, 1, 4096) AS preview_files`
+        : sql``
+    }`;
+    const offsetClause = filter.offset !== undefined && !cursor ? sql` OFFSET ${filter.offset}` : sql``;
     const rows = await this.query.all<Record<string, unknown>>(
       sql`SELECT a.*, u.email AS owner_email, ${grantRank} AS grant_rank ${metadata} FROM artifacts a ${joins}
         WHERE ${sql.join(clauses, sql` AND `)}
         ORDER BY ${filter.orderById ? sql`a.id DESC` : sql`a.updated_at DESC, a.id DESC`}
-        LIMIT ${limit + 1}`,
+        LIMIT ${limit + 1}${offsetClause}`,
     );
 
     const hasMore = rows.length > limit;
@@ -1944,10 +1967,21 @@ export class Repo {
         const rank = row.grant_rank === null || row.grant_rank === undefined ? null : num(row.grant_rank);
         role = rank === null ? 'viewer' : rankToRole(rank);
       }
+      const mapped = mapArtifact(row);
       return {
-        ...mapArtifact(row), ownerEmail: String(row.owner_email), role,
+        ...mapped, ownerEmail: String(row.owner_email), role,
         ...(filter.galleryMetadata ? {
-          openProposals: num(row.open_count), lastChange: strOrNull(row.last_change), lastClient: strOrNull(row.last_client),
+          openProposals: num(row.open_count),
+          lastChange: strOrNull(row.last_change),
+          lastClient: strOrNull(row.last_client),
+        } : {}),
+        ...(wantPreview ? {
+          preview: extractArtifactPreview(
+            mapped.type,
+            mapped.title,
+            strOrNull(row.preview_source),
+            strOrNull(row.preview_files),
+          ),
         } : {}),
       };
     });
@@ -1955,6 +1989,7 @@ export class Repo {
     return {
       items,
       nextCursor: hasMore && last ? encodeCursor(num(last.updated_at), String(last.id)) : null,
+      ...(total !== undefined ? { total } : {}),
     };
   }
 

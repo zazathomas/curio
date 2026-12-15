@@ -8,6 +8,7 @@ import * as DropdownMenu from '@radix-ui/react-dropdown-menu';
 import {
   ArrowUpRight,
   Check,
+  ChevronLeft,
   ChevronRight,
   Columns3,
   Download,
@@ -52,6 +53,7 @@ type SortDirection = 'asc' | 'desc';
 type SortState = { column: SortColumn; direction: SortDirection };
 
 const GALLERY_VIEW_KEY = 'curio:gallery-view';
+const PAGE_SIZE = 10;
 
 /** Sentinel option value for the "Move to folder…" selects: unfile back to the library root. */
 const ROOT_FOLDER_VALUE = '__root__';
@@ -299,9 +301,23 @@ export function GalleryPage({ me, baseUrl }: PageProps) {
   /* The rail's Starred link, the small-screen chip row and the Filters popover all
      drive one URL-backed starred filter (?starred=1). */
   const starredOnly = searchParams.get('starred') === '1';
+  const rawPage = Number(searchParams.get('page'));
+  const page = Number.isInteger(rawPage) && rawPage >= 1 ? rawPage : 1;
+  const setPage = useCallback(
+    (nextPage: number) => {
+      const clamped = Math.max(1, Math.floor(nextPage));
+      const params = new URLSearchParams(searchParams);
+      if (clamped <= 1) params.delete('page');
+      else params.set('page', String(clamped));
+      setSearchParams(params, { replace: false });
+      window.scrollTo({ top: 0, behavior: 'smooth' });
+    },
+    [searchParams, setSearchParams],
+  );
   const setStarredOnly = useCallback(
     (next: boolean) => {
       const params = new URLSearchParams(searchParams);
+      params.delete('page');
       if (next) params.set('starred', '1');
       else params.delete('starred');
       setSearchParams(params, { replace: true });
@@ -312,11 +328,11 @@ export function GalleryPage({ me, baseUrl }: PageProps) {
   const reviewableScope = scope !== 'public' && scope !== 'templates';
   const needsReview = reviewableScope && reviewFilter;
   const [items, setItems] = useState<ArtifactSummary[]>([]);
+  const [totalItems, setTotalItems] = useState(0);
   const [folders, setFolders] = useState<FolderView[]>([]);
   const [newFolderName, setNewFolderName] = useState('');
   const [grantEmail, setGrantEmail] = useState('');
   const [grantRole, setGrantRole] = useState('viewer');
-  const [cursor, setCursor] = useState<string | null>(null);
   const [sharingChanged, setSharingChanged] = useState(false);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -382,7 +398,8 @@ export function GalleryPage({ me, baseUrl }: PageProps) {
   const navRailExtras = useNavRailExtras();
   const [foldersOpen, setFoldersOpen] = useState(false);
 
-  const filtersActive = Boolean(query.trim() || type || tag.trim() || starredOnly || needsReview);
+  const scopeFilterActive = scope === 'public' || scope === 'session';
+  const filtersActive = Boolean(query.trim() || type || tag.trim() || starredOnly || needsReview || scopeFilterActive);
 
   const clearFilters = (): void => {
     setQuery('');
@@ -390,6 +407,7 @@ export function GalleryPage({ me, baseUrl }: PageProps) {
     setTag('');
     setStarredOnly(false);
     setReviewFilter(false);
+    if (scopeFilterActive) setScope('mine');
   };
 
   useEffect(() => {
@@ -436,8 +454,25 @@ export function GalleryPage({ me, baseUrl }: PageProps) {
     void loadFolders();
   }, [loadFolders]);
 
+  /* Reset to page 1 whenever local search/type/tag/review filters change. */
+  const filterSignatureRef = useRef<string | null>(null);
+  const filterSignature = `${debouncedQuery.trim()}|${type}|${debouncedTag.trim()}|${needsReview ? '1' : '0'}`;
+  useEffect(() => {
+    if (filterSignatureRef.current === null) {
+      filterSignatureRef.current = filterSignature;
+      return;
+    }
+    if (filterSignatureRef.current === filterSignature) return;
+    filterSignatureRef.current = filterSignature;
+    if (page !== 1) {
+      const params = new URLSearchParams(searchParams);
+      params.delete('page');
+      setSearchParams(params, { replace: true });
+    }
+  }, [filterSignature, page, searchParams, setSearchParams]);
+
   const load = useCallback(
-    async (nextCursor: string | null = null, append = false, limit = 20) => {
+    async () => {
       if (!me?.authenticated) return;
       const seq = ++loadSeqRef.current;
       setLoading(true);
@@ -452,21 +487,36 @@ export function GalleryPage({ me, baseUrl }: PageProps) {
           ...(needsReview ? { needs_review: true } : {}),
           ...(scope === 'folder' && selectedFolder ? { folder_id: selectedFolder } : {}),
         };
-        // A background reconciliation must not discard pages the reader already loaded.
-        const rows: ArtifactSummary[] = [];
-        let cursor = nextCursor;
-        do {
-          const result = await api.listArtifacts({ ...filters, limit: Math.min(100, limit - rows.length), cursor });
-          if (loadSeqRef.current !== seq) return;
-          rows.push(...result.artifacts);
-          cursor = result.next_cursor;
-          if (!result.artifacts.length) break;
-        } while (cursor && rows.length < limit);
-        setItems((current) => (append ? [...current, ...rows] : rows));
-        setCursor(cursor);
-        if (scope === 'mine' && !debouncedQuery.trim() && !debouncedTag.trim() && !type && !starredOnly && !needsReview && !append) {
+        const result = await api.listArtifacts({
+          ...filters,
+          include_preview: true,
+          limit: PAGE_SIZE,
+          offset: (page - 1) * PAGE_SIZE,
+        });
+        if (loadSeqRef.current !== seq) return;
+        const rows = result.artifacts;
+        const count = result.total ?? rows.length;
+        // If items were deleted and the current page is now empty beyond page 1, step back.
+        const maxPage = Math.max(1, Math.ceil(count / PAGE_SIZE));
+        if (page > maxPage) {
+          const params = new URLSearchParams(searchParams);
+          if (maxPage <= 1) params.delete('page');
+          else params.set('page', String(maxPage));
+          setSearchParams(params, { replace: true });
+          return;
+        }
+        setItems(rows);
+        setTotalItems(count);
+        if (scope === 'mine' && !debouncedQuery.trim() && !debouncedTag.trim() && !type && !starredOnly && !needsReview) {
           setOwnedLoaded(true);
-          setGuideOpen((current) => current ?? (rows.length === 0));
+          setGuideOpen((current) => current ?? (count === 0));
+          navRailExtras.updateCounts({ all: count });
+        } else if (scope === 'templates' && !debouncedQuery.trim() && !debouncedTag.trim() && !type && !starredOnly && !needsReview) {
+          navRailExtras.updateCounts({ templates: count });
+        } else if (scope === 'shared' && !debouncedQuery.trim() && !debouncedTag.trim() && !type && !starredOnly && !needsReview) {
+          navRailExtras.updateCounts({ shared: count });
+        } else if (starredOnly && scope === 'mine' && !debouncedQuery.trim() && !debouncedTag.trim() && !type && !needsReview) {
+          navRailExtras.updateCounts({ starred: count });
         }
       } catch (err) {
         if (loadSeqRef.current !== seq) return;
@@ -476,20 +526,19 @@ export function GalleryPage({ me, baseUrl }: PageProps) {
         if (loadSeqRef.current === seq) setLoading(false);
       }
     },
-    [me, scope, debouncedQuery, type, debouncedTag, starredOnly, needsReview, selectedFolder],
+    [me, scope, debouncedQuery, type, debouncedTag, starredOnly, needsReview, selectedFolder, page, searchParams, setSearchParams, navRailExtras.updateCounts],
   );
 
   useEffect(() => {
     setItems([]);
-    setCursor(null);
     setOwnedLoaded(false);
-    void load(null, false);
+    void load();
   }, [load]);
 
   // A user stream carries invalidations only. Re-run the current authorized query,
   // including filters, rather than inserting an unverified row into the gallery.
-  const library = useRef({ scope, load, loadFolders, count: items.length });
-  library.current = { scope, load, loadFolders, count: items.length };
+  const library = useRef({ scope, load, loadFolders });
+  library.current = { scope, load, loadFolders };
   useEffect(() => {
     if (scope === 'shared') setSharingChanged(false);
   }, [scope]);
@@ -502,7 +551,7 @@ export function GalleryPage({ me, baseUrl }: PageProps) {
       timer = window.setTimeout(() => {
         const current = library.current;
         if (current.scope !== 'shared' && current.scope !== 'folder') return;
-        void current.load(null, false, Math.max(20, current.count));
+        void current.load();
         void current.loadFolders();
       }, 80);
     };
@@ -581,6 +630,9 @@ export function GalleryPage({ me, baseUrl }: PageProps) {
         if (starredOnly && artifact.starred) return current.filter((item) => item.slug !== artifact.slug);
         return current.map((item) => (item.slug === artifact.slug ? { ...item, starred: !item.starred } : item));
       });
+      void api.listArtifacts({ scope: 'mine', starred: true, limit: 1, offset: 0 }).then((res) => {
+        navRailExtras.updateCounts({ starred: res.total ?? res.artifacts.length });
+      }).catch(() => {});
     } catch {
       setError('Could not update the star.');
     }
@@ -614,7 +666,7 @@ export function GalleryPage({ me, baseUrl }: PageProps) {
       const summary = target ? `Moved "${label}" to "${target.name}"` : `Moved "${label}" out of folder`;
       toast({ title: summary, tone: 'success' });
       announce(summary);
-      await Promise.all([loadFolders(), load(null, false)]);
+      await Promise.all([loadFolders(), load()]);
     } catch (err) {
       const message = err instanceof ApiError ? err.message : 'Could not move the artifact.';
       toast({ title: 'Move failed', description: message, tone: 'danger' });
@@ -698,7 +750,7 @@ export function GalleryPage({ me, baseUrl }: PageProps) {
         openFolder(null);
         await loadFolders();
       } else {
-        await Promise.all([loadFolders(), load(null, false)]);
+        await Promise.all([loadFolders(), load()]);
       }
       const summary = `Folder deleted; ${result.unfiled_artifacts} artifact(s) moved back to the library.`;
       toast({ title: summary, tone: 'info' });
@@ -716,7 +768,7 @@ export function GalleryPage({ me, baseUrl }: PageProps) {
     try {
       await api.moveToFolder(slug, selected ? selected.id : null);
       setNotice(selected ? 'Artifact filed into the folder.' : 'Artifact moved out of the folder.');
-      await load(null, false);
+      await load();
     } catch (err) {
       setError(err instanceof ApiError ? err.message : 'Could not file the artifact.');
     }
@@ -745,7 +797,7 @@ export function GalleryPage({ me, baseUrl }: PageProps) {
       });
       announce(summary);
       setSelectedSlugs(new Set());
-      await Promise.all([loadFolders(), load(null, false)]);
+      await Promise.all([loadFolders(), load()]);
     } finally {
       setBulkBusy(false);
     }
@@ -771,7 +823,7 @@ export function GalleryPage({ me, baseUrl }: PageProps) {
       announce(summary);
       setBulkTagDraft('');
       setSelectedSlugs(new Set());
-      await load(null, false);
+      await load();
     } finally {
       setBulkBusy(false);
     }
@@ -815,7 +867,7 @@ export function GalleryPage({ me, baseUrl }: PageProps) {
         next.delete(target.slug);
         return next;
       });
-      await Promise.all([loadFolders(), load(null, false)]);
+      await Promise.all([loadFolders(), load()]);
     } catch (err) {
       toast({
         title: 'Could not delete artifact',
@@ -857,15 +909,20 @@ export function GalleryPage({ me, baseUrl }: PageProps) {
     : scope === 'folder'
       ? selected?.name ?? SCOPE_LABELS.folder
       : SCOPE_LABELS[scope];
-  /* Only the scopes the rail cannot express live in the topline select. */
-  const secondaryScope = scope === 'templates' || scope === 'public' || scope === 'session' ? scope : '';
-  const activeFilterCount = [Boolean(query.trim()), Boolean(type), Boolean(tag.trim()), starredOnly, needsReview].filter(
-    Boolean,
-  ).length;
+  /* Scopes not in the primary rail live inside the Filters popover. */
+  const activeFilterCount = [
+    Boolean(query.trim()),
+    Boolean(type),
+    Boolean(tag.trim()),
+    starredOnly,
+    needsReview,
+    scopeFilterActive,
+  ].filter(Boolean).length;
   /* Re-key the animated results region so scope/folder/filter changes re-enter cleanly. */
   const resultKey = [
     view,
     scope,
+    page,
     selectedFolder ?? '',
     debouncedQuery.trim(),
     type,
@@ -873,6 +930,9 @@ export function GalleryPage({ me, baseUrl }: PageProps) {
     starredOnly ? 'starred' : '',
     needsReview ? 'review' : '',
   ].join('|');
+  const totalPages = Math.max(1, Math.ceil(totalItems / PAGE_SIZE));
+  const pageStart = totalItems === 0 ? 0 : (page - 1) * PAGE_SIZE + 1;
+  const pageEnd = Math.min(totalItems, (page - 1) * PAGE_SIZE + items.length);
 
   /* One folder tree: portaled into the shell rail on desktop, inside the left drawer below lg.
      Opening a folder from either closes the small-screen drawer before the scope changes. */
@@ -948,6 +1008,9 @@ export function GalleryPage({ me, baseUrl }: PageProps) {
           <Link to="/?starred=1" aria-current={starredOnly ? 'page' : undefined}>
             Starred
           </Link>
+          <Link to="/?scope=templates" aria-current={scope === 'templates' ? 'page' : undefined}>
+            Templates
+          </Link>
           <Link to="/?scope=shared" aria-current={scope === 'shared' ? 'page' : undefined}>
             Shared
           </Link>
@@ -984,8 +1047,10 @@ export function GalleryPage({ me, baseUrl }: PageProps) {
       <section className="min-w-0" aria-label="Artifacts">
         <div className="topline">
           <p className="meta" data-testid="library-count">
-            <span aria-hidden="true">{items.length} artifacts · Recently updated</span>
-            <span className="sr-only">{items.length} shown</span>
+            <span aria-hidden="true">
+              {totalItems} {totalItems === 1 ? 'artifact' : 'artifacts'} · Recently updated
+            </span>
+            <span className="sr-only">{totalItems} shown</span>
           </p>
           <div className="topline-actions">
             <div className="filter-wrap">
@@ -1046,6 +1111,36 @@ export function GalleryPage({ me, baseUrl }: PageProps) {
                       ))}
                     </datalist>
                   </div>
+                  {scope === 'mine' || scope === 'public' || scope === 'session' ? (
+                    <div className="filter-field">
+                      <span className="filter-label">Scope</span>
+                      <div className="filter-toggles" role="group" aria-label="Filter by scope">
+                        <button
+                          type="button"
+                          aria-pressed={scope === 'mine'}
+                          onClick={() => setScope('mine')}
+                        >
+                          All
+                        </button>
+                        <button
+                          type="button"
+                          aria-pressed={scope === 'session'}
+                          onClick={() => setScope(scope === 'session' ? 'mine' : 'session')}
+                        >
+                          This session
+                        </button>
+                        {publicAllowed ? (
+                          <button
+                            type="button"
+                            aria-pressed={scope === 'public'}
+                            onClick={() => setScope(scope === 'public' ? 'mine' : 'public')}
+                          >
+                            Public
+                          </button>
+                        ) : null}
+                      </div>
+                    </div>
+                  ) : null}
                   <div className="filter-toggles">
                     <button type="button" aria-pressed={starredOnly} onClick={() => setStarredOnly(!starredOnly)}>
                       <Star aria-hidden="true" fill={starredOnly ? 'currentColor' : 'none'} />
@@ -1070,21 +1165,6 @@ export function GalleryPage({ me, baseUrl }: PageProps) {
                 </div>
               ) : null}
             </div>
-            <CurioSelect
-              id="gallery-scope"
-              aria-label="Scope"
-              value={secondaryScope}
-              onChange={(value) => {
-                if (value) setScope(value as Scope);
-              }}
-              placeholder="Scope"
-              options={[
-                { value: 'templates', label: 'Templates' },
-                ...(publicAllowed ? [{ value: 'public', label: 'Public' }] : []),
-                { value: 'session', label: 'This session' },
-              ]}
-              className="text-sm"
-            />
             <div className="segmented" role="group" aria-label="Gallery view">
               <button
                 type="button"
@@ -1240,11 +1320,39 @@ export function GalleryPage({ me, baseUrl }: PageProps) {
         ) : null}
 
         <div className="library-foot">
-          <span className="meta">{loading ? 'Loading…' : `${items.length} shown`}</span>
-          {cursor ? (
-            <button type="button" onClick={() => void load(cursor, true)} className="btn btn-soft">
-              Load more
-            </button>
+          <span className="meta" data-testid="gallery-range">
+            {loading
+              ? 'Loading…'
+              : totalItems > PAGE_SIZE
+                ? `Showing ${pageStart}–${pageEnd} of ${totalItems}`
+                : `${totalItems} shown`}
+          </span>
+          {totalPages > 1 ? (
+            <nav aria-label="Pagination" data-testid="gallery-pagination" className="library-pagination">
+              <button
+                type="button"
+                className="btn btn-soft library-page-btn"
+                disabled={loading || page <= 1}
+                data-testid="gallery-prev-page"
+                onClick={() => setPage(page - 1)}
+              >
+                <ChevronLeft aria-hidden="true" />
+                Previous
+              </button>
+              <span className="meta library-page-indicator" data-testid="gallery-page-indicator">
+                Page {page} of {totalPages}
+              </span>
+              <button
+                type="button"
+                className="btn btn-soft library-page-btn"
+                disabled={loading || page >= totalPages}
+                data-testid="gallery-next-page"
+                onClick={() => setPage(page + 1)}
+              >
+                Next
+                <ChevronRight aria-hidden="true" />
+              </button>
+            </nav>
           ) : null}
         </div>
       </section>
@@ -1284,7 +1392,7 @@ export function GalleryPage({ me, baseUrl }: PageProps) {
             initialTitle={templateSource.title}
             onCreated={(result) => {
               toast({ title: `Saved "${result.title}" as a template.`, tone: 'success' });
-              if (scope === 'templates') void load(null, false);
+              if (scope === 'templates') void load();
             }}
           />
         </Suspense>
@@ -1296,7 +1404,7 @@ export function GalleryPage({ me, baseUrl }: PageProps) {
             onClose={() => setCreating(false)}
             onCreated={(slug) => {
               setCreating(false);
-              void load(null, false);
+              void load();
               window.location.assign(`/a/${slug}`);
             }}
           />

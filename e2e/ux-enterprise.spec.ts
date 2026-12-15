@@ -106,6 +106,7 @@ test.describe('responsive shell (UI-UX U2)', () => {
     const context = await mobileContext(browser);
     const page = await context.newPage();
     await signIn(context, 'mobile-nav@example.com');
+    await createArtifact(context, 'Mobile nav seed');
     await page.goto('/');
 
     // The primary nav rail and its collapse toggle are desktop-only: on small screens the links
@@ -168,8 +169,10 @@ test.describe('responsive shell (UI-UX U2)', () => {
     await expect(page.getByRole('dialog')).toHaveCount(0);
     await expect(page.getByTestId('artifact-more-menu')).toBeVisible();
 
-    // Desktop: the wide reader opens the context pane inline instead of a drawer.
+    // Desktop: comments stay hidden by default until opened from the toolbar button, then render inline.
     await page.setViewportSize({ width: 1280, height: 800 });
+    await expect(page.getByTestId('workspace-pane')).toHaveCount(0);
+    await page.getByTestId('toolbar-comments-button').click();
     await expect(page.getByRole('region', { name: 'Comments' })).toBeVisible();
     await expect(page.getByTestId('workspace-pane')).toBeVisible();
     await expect(page.getByRole('dialog')).toHaveCount(0);
@@ -720,6 +723,11 @@ test.describe('enterprise gallery (UI-UX U4)', () => {
     // Headless Chromium needs explicit clipboard permission for the snippet copy button.
     await context.grantPermissions(['clipboard-read', 'clipboard-write'], { origin: APP_ORIGIN });
     await page.goto('/');
+    // Dismiss the auto-opened Getting Started popup for this empty workspace.
+    const guideModal = page.getByTestId('getting-started-modal');
+    await expect(guideModal).toBeVisible();
+    await page.keyboard.press('Escape');
+    await expect(guideModal).toHaveCount(0);
 
     // A brand-new user sees the rich empty state, not a blank list.
     const empty = page.getByTestId('empty-state');
@@ -769,6 +777,10 @@ test.describe('enterprise gallery (UI-UX U4)', () => {
     await expect(page.getByTestId('skeleton-card').first()).toBeVisible();
     // The real content replaces the skeletons once the response lands.
     await expect(page.getByTestId('skeleton-card')).toHaveCount(0, { timeout: 10_000 });
+    // Dismiss the empty-workspace Getting Started popup before switching to List view.
+    if (await page.getByTestId('getting-started-modal').isVisible()) {
+      await page.keyboard.press('Escape');
+    }
 
     // List view shows skeleton rows instead.
     await page.getByRole('button', { name: 'List view' }).click();
@@ -914,33 +926,33 @@ test.describe('themes + operator console (UI-UX U6)', () => {
     const appearance = page.getByTestId('appearance-section');
     await expect(appearance).toBeVisible();
 
-    // A fresh visitor starts in Refined light before choosing anything.
-    await expect(page.locator('html')).toHaveAttribute('data-theme', 'light');
-
-    // Dark theme from the Appearance card applies immediately. The radio input is
-    // visually hidden (sr-only), so drive its visible label instead.
-    await appearance.locator('label[for="theme-dark"]').click();
+    // A fresh visitor starts in Refined dark before choosing anything.
     await expect(page.locator('html')).toHaveAttribute('data-theme', 'dark');
-    await expect(page.locator('html')).toHaveCSS('color-scheme', 'dark');
 
-    // High contrast, then light, verifying each applies.
-    await appearance.locator('label[for="theme-high-contrast"]').click();
-    await expect(page.locator('html')).toHaveAttribute('data-theme', 'high-contrast');
+    // Light theme from the Appearance card applies immediately. The radio input is
+    // visually hidden (sr-only), so drive its visible label instead.
     await appearance.locator('label[for="theme-light"]').click();
     await expect(page.locator('html')).toHaveAttribute('data-theme', 'light');
+    await expect(page.locator('html')).toHaveCSS('color-scheme', 'light');
 
-    // Reload with dark stored: the boot script applies it before hydration (no flash).
+    // High contrast, then dark, verifying each applies.
+    await appearance.locator('label[for="theme-high-contrast"]').click();
+    await expect(page.locator('html')).toHaveAttribute('data-theme', 'high-contrast');
     await appearance.locator('label[for="theme-dark"]').click();
-    await page.reload();
     await expect(page.locator('html')).toHaveAttribute('data-theme', 'dark');
+
+    // Reload with light stored: the boot script applies it before hydration (no flash).
+    await appearance.locator('label[for="theme-light"]').click();
+    await page.reload();
+    await expect(page.locator('html')).toHaveAttribute('data-theme', 'light');
     const early = await page.evaluate(
       () =>
         new Promise<string | undefined>((resolve) => {
           requestAnimationFrame(() => resolve(document.documentElement.dataset.theme));
         }),
     );
-    expect(early).toBe('dark');
-    await expect(page.getByTestId('appearance-section').getByRole('radio', { name: 'Dark' })).toBeChecked();
+    expect(early).toBe('light');
+    await expect(page.getByTestId('appearance-section').getByRole('radio', { name: 'Light' })).toBeChecked();
   });
 
   test('operator console: SCIM token list drops revoked tokens', async ({ page }) => {
@@ -1043,23 +1055,23 @@ test.describe('themes + operator console (UI-UX U6)', () => {
 });
 
 test.describe('Refined design language in the browser', () => {
-  test('a fresh visitor paints Refined light before hydration and invalid values fall back light', async ({ page }) => {
+  test('a fresh visitor paints Refined dark before hydration and invalid values fall back dark', async ({ page }) => {
     await page.goto('/auth/signin');
-    // No stored preference: the static shell, boot script and runtime agree on light.
-    await expect(page.locator('html')).toHaveAttribute('data-theme', 'light');
-    await expect(page.locator('html')).toHaveCSS('color-scheme', 'light');
+    // No stored preference: the static shell, boot script and runtime agree on dark.
+    await expect(page.locator('html')).toHaveAttribute('data-theme', 'dark');
+    await expect(page.locator('html')).toHaveCSS('color-scheme', 'dark');
     const early = await page.evaluate(
       () =>
         new Promise<string | undefined>((resolve) => {
           requestAnimationFrame(() => resolve(document.documentElement.dataset.theme));
         }),
     );
-    expect(early).toBe('light');
+    expect(early).toBe('dark');
 
-    // An unrecognized stored value falls back to light rather than flashing a stale theme.
+    // An unrecognized stored value falls back to dark rather than flashing a stale theme.
     await page.evaluate(() => window.localStorage.setItem('curio:theme', 'neon'));
     await page.reload();
-    await expect(page.locator('html')).toHaveAttribute('data-theme', 'light');
+    await expect(page.locator('html')).toHaveAttribute('data-theme', 'dark');
   });
 
   test('primary actions are Refined blue in light and dark, including untouched legacy routes', async ({ page }) => {
@@ -1067,31 +1079,29 @@ test.describe('Refined design language in the browser', () => {
     await page.goto('/settings');
     const cta = page.getByRole('button', { name: 'Create token' });
 
-    // Light: #2358c9 fill / #ffffff label on 4px control corners.
-    await expect(page.locator('html')).toHaveAttribute('data-theme', 'light');
-    await expect(cta).toHaveCSS('background-color', 'rgb(35, 88, 201)');
-    await expect(cta).toHaveCSS('color', 'rgb(255, 255, 255)');
+    // Default dark: #5b8cff fill / #0b1020 label on 4px control corners.
+    await expect(page.locator('html')).toHaveAttribute('data-theme', 'dark');
+    await expect(cta).toHaveCSS('background-color', 'rgb(91, 140, 255)');
+    await expect(cta).toHaveCSS('color', 'rgb(11, 16, 32)');
     await expect(cta).toHaveCSS('border-radius', '4px');
 
-    // The gallery keeps its own legacy inverted-ink button; shared styles normalize the
-    // complete (fill + label + hover) primary pair without touching selected toggles.
     await page.goto('/');
     const galleryCta = page.getByRole('button', { name: 'New artifact' }).first();
+    await expect(galleryCta).toHaveCSS('background-color', 'rgb(91, 140, 255)');
+    await expect(galleryCta).toHaveCSS('color', 'rgb(11, 16, 32)');
+
+    // Light: #2358c9 fill / #ffffff label, including legacy inverted-ink pairs.
+    await page.evaluate(() => window.localStorage.setItem('curio:theme', 'light'));
+    await page.reload();
+    await expect(page.locator('html')).toHaveAttribute('data-theme', 'light');
     await expect(galleryCta).toHaveCSS('background-color', 'rgb(35, 88, 201)');
     await expect(galleryCta).toHaveCSS('color', 'rgb(255, 255, 255)');
     await galleryCta.hover();
     await expect(galleryCta).toHaveCSS('filter', 'brightness(1.13)');
-
-    // Dark: the same primary family, tuned for the dark canvas.
-    await page.evaluate(() => window.localStorage.setItem('curio:theme', 'dark'));
-    await page.reload();
-    await expect(page.locator('html')).toHaveAttribute('data-theme', 'dark');
-    await expect(galleryCta).toHaveCSS('background-color', 'rgb(91, 140, 255)');
-    await expect(galleryCta).toHaveCSS('color', 'rgb(11, 16, 32)');
     await page.goto('/settings');
-    await expect(cta).toHaveCSS('background-color', 'rgb(91, 140, 255)');
-    await expect(cta).toHaveCSS('color', 'rgb(11, 16, 32)');
-    await page.evaluate(() => window.localStorage.setItem('curio:theme', 'light'));
+    await expect(cta).toHaveCSS('background-color', 'rgb(35, 88, 201)');
+    await expect(cta).toHaveCSS('color', 'rgb(255, 255, 255)');
+    await page.evaluate(() => window.localStorage.setItem('curio:theme', 'dark'));
   });
 
   test('headings are semibold sans and cards use the 7px Refined radius', async ({ page }) => {
@@ -1115,7 +1125,7 @@ test.describe('Refined design language in the browser', () => {
     const palette = page.getByTestId('command-palette');
     await expect(palette).toBeVisible();
     await expect(palette).toHaveCSS('border-radius', '7px');
-    await expect(palette.getByRole('option').first()).toHaveCSS('border-left-color', 'rgb(35, 88, 201)');
+    await expect(palette.getByRole('option').first()).toHaveCSS('border-left-color', 'rgb(91, 140, 255)');
     await page.keyboard.press('Escape');
   });
 

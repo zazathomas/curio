@@ -1,0 +1,421 @@
+/*
+ * Redesigned studio canvases for Diagrams (Mermaid, Excalidraw), SVG, and CSV spreadsheets.
+ *
+ * Mirrors the gallery thumbnail visual language across Dark, Light, and High-Contrast themes
+ * while keeping exports and Print-to-PDF completely plain and native.
+ */
+
+/* -------------------------------------------------------------------------- */
+/* Dotted diagram & vector canvases (Mermaid, Excalidraw, SVG)                */
+/* -------------------------------------------------------------------------- */
+
+.diagram-canvas {
+  --diagram-bg: #e8f1fc;
+  --diagram-dot: rgba(78, 126, 178, 0.36);
+  --diagram-border: #bfd5ee;
+
+  position: relative;
+  border: 1px solid var(--diagram-border);
+  border-radius: var(--radius-card);
+  background-color: var(--diagram-bg);
+  background-image: radial-gradient(var(--diagram-dot) 1.15px, transparent 1.15px);
+  background-size: 18px 18px;
+  overflow: hidden;
+}
+
+:root[data-theme='dark'] .diagram-canvas {
+  --diagram-bg: #101724;
+  --diagram-dot: rgba(132, 174, 219, 0.24);
+  --diagram-border: #24354e;
+}
+
+:root[data-theme='high-contrast'] .diagram-canvas {
+  --diagram-bg: #ffffff;
+  --diagram-dot: transparent;
+  --diagram-border: #000000;
+}
+
+/* Mermaid diagram stage */
+.diagram-canvas--mermaid {
+  display: grid;
+  min-height: 22rem;
+  place-items: center;
+  overflow: auto;
+  padding: 28px;
+}
+
+.diagram-canvas--mermaid svg {
+  max-width: 100%;
+  height: auto;
+}
+
+/* Excalidraw stage: dotted pattern is painted on an inert overlay so Excalidraw's own
+   scene JSON and PNG/SVG export stay completely stock without baked dots. */
+.diagram-canvas--excalidraw {
+  position: relative;
+  background-image: none;
+}
+
+.diagram-dots-overlay {
+  pointer-events: none;
+  position: absolute;
+  inset: 0;
+  z-index: 1;
+  background-image: radial-gradient(var(--diagram-dot) 1.15px, transparent 1.15px);
+  background-size: 18px 18px;
+}
+
+/* Keep Excalidraw's interactive chrome above the passive dot grid. */
+.diagram-canvas--excalidraw .excalidraw .Island,
+.diagram-canvas--excalidraw .excalidraw .App-toolbar-container,
+.diagram-canvas--excalidraw .excalidraw .App-menu,
+.diagram-canvas--excalidraw .excalidraw .layer-ui__wrapper__top-right,
+.diagram-canvas--excalidraw .excalidraw .layer-ui__wrapper__footer {
+  position: relative;
+  z-index: 3;
+}
+
+/* SVG artboard stage: warm dotted grid echoing the SVG thumbnail preview. */
+.diagram-canvas--svg {
+  --diagram-bg: #f6ede6;
+  --diagram-dot: rgba(164, 114, 86, 0.36);
+  --diagram-border: #e0c9ba;
+
+  display: grid;
+  min-height: 22rem;
+  place-items: center;
+  overflow: auto;
+  padding: 32px;
+}
+
+:root[data-theme='dark'] .diagram-canvas--svg {
+  --diagram-bg: #17151c;
+  --diagram-dot: rgba(213, 178, 156, 0.24);
+  --diagram-border: #362e3e;
+}
+
+:root[data-theme='high-contrast'] .diagram-canvas--svg {
+  --diagram-bg: #ffffff;
+  --diagram-dot: transparent;
+  --diagram-border: #000000;
+}
+
+.diagram-canvas--svg img {
+  position: relative;
+  z-index: 1;
+  max-height: 70vh;
+  max-width: 100%;
+}
+
+/* -------------------------------------------------------------------------- */
+/* Excel-style CSV spreadsheet (CsvViewer & CsvGridEditor)                    */
+/* -------------------------------------------------------------------------- */
+
+.csv-sheet {
+  --csv-border: #b4d8c4;
+  --csv-grid-line: #d6e9de;
+  --csv-bar-bg: #e7f5ed;
+  --csv-bar-ink: #144330;
+  --csv-badge-bg: #176948;
+  --csv-badge-ink: #ffffff;
+  --csv-colhead-bg: #f1f9f4;
+  --csv-colhead-ink: #3d6d58;
+  --csv-rowhead-bg: #edf7f1;
+  --csv-cell-bg: #ffffff;
+  --csv-cell-alt: #f9fcfa;
+  --csv-cell-hover: #eef8f2;
+  --csv-active-ring: #176948;
+  --csv-active-bg: #e4f4eb;
+
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  border: 1px solid var(--csv-border);
+  border-radius: var(--radius-card);
+  background: var(--csv-cell-bg);
+  color: var(--color-ink);
+}
+
+:root[data-theme='dark'] .csv-sheet {
+  --csv-border: #244437;
+  --csv-grid-line: #1f382e;
+  --csv-bar-bg: #10211a;
+  --csv-bar-ink: #cbe9db;
+  --csv-badge-bg: #1b7a54;
+  --csv-badge-ink: #f0fff8;
+  --csv-colhead-bg: #13261e;
+  --csv-colhead-ink: #84baa1;
+  --csv-rowhead-bg: #152b22;
+  --csv-cell-bg: #0e1613;
+  --csv-cell-alt: #111b17;
+  --csv-cell-hover: #172720;
+  --csv-active-ring: #34d399;
+  --csv-active-bg: #153427;
+}
+
+:root[data-theme='high-contrast'] .csv-sheet {
+  --csv-border: #000000;
+  --csv-grid-line: #000000;
+  --csv-bar-bg: #ffffff;
+  --csv-bar-ink: #000000;
+  --csv-badge-bg: #000000;
+  --csv-badge-ink: #ffffff;
+  --csv-colhead-bg: #f2f2f2;
+  --csv-colhead-ink: #000000;
+  --csv-rowhead-bg: #f2f2f2;
+  --csv-cell-bg: #ffffff;
+  --csv-cell-alt: #ffffff;
+  --csv-cell-hover: #e5e5e5;
+  --csv-active-ring: #0000ee;
+  --csv-active-bg: #ffffff;
+}
+
+.csv-sheet__bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 12px;
+  padding: 9px 14px;
+  border-bottom: 1px solid var(--csv-border);
+  background: var(--csv-bar-bg);
+  color: var(--csv-bar-ink);
+  font-size: 12px;
+}
+
+.csv-sheet__lead {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.csv-sheet__badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 7px;
+  border-radius: var(--radius-control);
+  background: var(--csv-badge-bg);
+  color: var(--csv-badge-ink);
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+}
+
+.csv-sheet__meta {
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  color: var(--csv-colhead-ink);
+}
+
+.csv-sheet__formula {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 14px;
+  border-bottom: 1px solid var(--csv-grid-line);
+  background: var(--csv-colhead-bg);
+  font-size: 12px;
+}
+
+.csv-sheet__cellref {
+  display: inline-grid;
+  min-width: 44px;
+  place-items: center;
+  padding: 2px 6px;
+  border: 1px solid var(--csv-border);
+  border-radius: var(--radius-control);
+  background: var(--csv-cell-bg);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--csv-colhead-ink);
+}
+
+.csv-sheet__fx {
+  font-family: Georgia, serif;
+  font-style: italic;
+  font-size: 12px;
+  color: var(--csv-colhead-ink);
+  user-select: none;
+}
+
+.csv-sheet__formula-val {
+  min-width: 0;
+  flex: 1 1 auto;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-family: var(--font-mono);
+  font-size: 12px;
+  color: var(--color-ink);
+}
+
+.csv-sheet__formula-input {
+  min-width: 0;
+  flex: 1 1 auto;
+  border: 0;
+  background: transparent;
+  font-family: var(--font-mono);
+  font-size: 12px;
+  color: var(--color-ink);
+  outline: none;
+}
+
+.csv-sheet__scroll {
+  overflow: auto;
+  max-height: 70vh;
+}
+
+.csv-sheet__table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
+}
+
+.csv-sheet__letters th {
+  position: sticky;
+  top: 0;
+  z-index: 2;
+  padding: 5px 10px;
+  border-right: 1px solid var(--csv-grid-line);
+  border-bottom: 1px solid var(--csv-border);
+  background: var(--csv-colhead-bg);
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  font-weight: 600;
+  text-align: center;
+  letter-spacing: 0.06em;
+  color: var(--csv-colhead-ink);
+  user-select: none;
+}
+
+.csv-sheet__gutter {
+  position: sticky;
+  left: 0;
+  z-index: 1;
+  width: 40px;
+  min-width: 40px;
+  padding: 6px 8px;
+  border-right: 1px solid var(--csv-border);
+  border-bottom: 1px solid var(--csv-grid-line);
+  background: var(--csv-colhead-bg);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  text-align: right;
+  color: var(--csv-colhead-ink);
+  user-select: none;
+}
+
+.csv-sheet__corner {
+  position: sticky;
+  top: 0;
+  left: 0;
+  z-index: 3;
+  width: 40px;
+  min-width: 40px;
+  border-right: 1px solid var(--csv-border);
+  border-bottom: 1px solid var(--csv-border);
+  background: var(--csv-bar-bg);
+}
+
+.csv-sheet__header-row th {
+  padding: 8px 11px;
+  border-right: 1px solid var(--csv-grid-line);
+  border-bottom: 1.5px solid var(--csv-border);
+  background: var(--csv-rowhead-bg);
+  font-weight: 650;
+  text-align: left;
+  color: var(--color-ink);
+}
+
+.csv-sheet__body tr {
+  background: var(--csv-cell-bg);
+  transition: background-color 0.1s ease;
+}
+
+.csv-sheet__body tr:nth-child(even) {
+  background: var(--csv-cell-alt);
+}
+
+.csv-sheet__body tr:hover {
+  background: var(--csv-cell-hover);
+}
+
+.csv-sheet__cell {
+  padding: 7px 11px;
+  border-right: 1px solid var(--csv-grid-line);
+  border-bottom: 1px solid var(--csv-grid-line);
+  color: var(--color-ink);
+  cursor: cell;
+  white-space: nowrap;
+}
+
+.csv-sheet__cell.is-numeric {
+  text-align: right;
+  font-family: var(--font-mono);
+  font-size: 12.5px;
+}
+
+.csv-sheet__cell.is-selected {
+  background: var(--csv-active-bg);
+  box-shadow: inset 0 0 0 1.5px var(--csv-active-ring);
+}
+
+.csv-sheet__edit-cell {
+  border-right: 1px solid var(--csv-grid-line);
+  border-bottom: 1px solid var(--csv-grid-line);
+  padding: 0;
+}
+
+.csv-sheet__edit-input {
+  width: 100%;
+  min-width: 7rem;
+  padding: 7px 10px;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  color: var(--color-ink);
+  font-size: 13px;
+  outline: none;
+}
+
+.csv-sheet__edit-input:focus {
+  background: var(--csv-active-bg);
+  box-shadow: inset 0 0 0 1.5px var(--csv-active-ring);
+}
+
+.csv-sheet__remove {
+  width: 32px;
+  padding: 2px;
+  border-bottom: 1px solid var(--csv-grid-line);
+  text-align: center;
+}
+
+/* Exports & browser print: always plain without dotted backgrounds or spreadsheet chrome. */
+@media print {
+  .diagram-canvas,
+  .diagram-canvas--mermaid,
+  .diagram-canvas--excalidraw,
+  .diagram-canvas--svg {
+    background: #ffffff !important;
+    background-image: none !important;
+    border: 0 !important;
+  }
+
+  .diagram-dots-overlay,
+  .csv-sheet__bar,
+  .csv-sheet__formula,
+  .csv-sheet__letters,
+  .csv-sheet__gutter {
+    display: none !important;
+  }
+
+  .csv-sheet {
+    border: 0 !important;
+    background: #ffffff !important;
+  }
+}

@@ -9,10 +9,12 @@ import { renderSanitizedInto, sanitizedSvgNode } from '../../lib/safeDom';
 import { SandboxFrame } from '../SandboxFrame';
 import type { SandboxSnapshot } from '../../lib/bridge';
 import { DocumentOutline } from '../DocumentOutline';
-import { parseCsv } from '../../lib/csv';
+import { excelColumnLabel, isNumericCell, parseCsv } from '../../lib/csv';
+import { useTheme } from '../../lib/theme';
 import { AnchorNotice, assignHeadingIds, slugifyHeading, useAnchorJump } from '../../lib/headingAnchors';
 import { calloutClass, detectCallout } from '../../lib/callouts';
 import { renderDocMatches } from '../../lib/viewerLoad';
+import './media-viewers.css';
 
 const LazyBoardViewer = lazy(() =>
   import('./BoardViewer').then((module) => ({ default: module.BoardViewer })),
@@ -268,37 +270,90 @@ export function withMathPlaceholders(content: string): string {
 export function CsvViewer({ content }: { content: string }) {
   const rows = useMemo(() => parseCsv(content), [content]);
   const [header, ...body] = rows;
+  const colCount = useMemo(
+    () => rows.reduce((max, row) => Math.max(max, row.length), 0),
+    [rows],
+  );
+  const [selected, setSelected] = useState<{ row: number; col: number }>({ row: 0, col: 0 });
+  const activeValue = rows[selected.row]?.[selected.col] ?? '';
+  const activeRef = `${excelColumnLabel(selected.col)}${selected.row + 1}`;
+
   return (
-    <div className="csv-reader print-surface overflow-auto border border-[var(--color-line)] bg-[var(--color-surface)]" role="region" aria-label="Data table" tabIndex={0}>
-      <table className="w-full border-collapse text-sm">
-        {header ? (
+    <div className="csv-sheet csv-reader print-surface" data-testid="csv-sheet-viewer">
+      <div className="csv-sheet__bar" data-print-hide>
+        <span className="csv-sheet__lead">
+          <span className="csv-sheet__badge">CSV</span>
+          <span className="csv-sheet__meta">
+            {body.length} {body.length === 1 ? 'row' : 'rows'} · {colCount} {colCount === 1 ? 'column' : 'columns'}
+          </span>
+        </span>
+      </div>
+      <div className="csv-sheet__formula" data-print-hide>
+        <span className="csv-sheet__cellref" data-testid="csv-cell-ref">{activeRef}</span>
+        <span className="csv-sheet__fx" aria-hidden="true">fx</span>
+        <span className="csv-sheet__formula-val" title={activeValue}>
+          {activeValue || '—'}
+        </span>
+      </div>
+      <div className="csv-sheet__scroll curio-scrollbar" role="region" aria-label="Data table" tabIndex={0}>
+        <table className="csv-sheet__table">
           <thead>
-            <tr>
-              {header.map((cell, index) => (
-                <th key={index} scope="col" className="border-b border-[var(--color-line)] bg-[var(--color-canvas)] p-2 text-left font-semibold">
-                  {cell}
-                </th>
-              ))}
-            </tr>
+            {colCount > 0 ? (
+              <tr className="csv-sheet__letters" data-print-hide>
+                <th className="csv-sheet__corner" aria-hidden="true" />
+                {Array.from({ length: colCount }, (_, index) => (
+                  <th key={index} scope="col">
+                    {excelColumnLabel(index)}
+                  </th>
+                ))}
+              </tr>
+            ) : null}
+            {header ? (
+              <tr className="csv-sheet__header-row">
+                <th className="csv-sheet__gutter" scope="row" data-print-hide>1</th>
+                {Array.from({ length: colCount }, (_, index) => {
+                  const cell = header[index] ?? '';
+                  const isSelected = selected.row === 0 && selected.col === index;
+                  return (
+                    <th
+                      key={index}
+                      scope="col"
+                      onClick={() => setSelected({ row: 0, col: index })}
+                      className={isSelected ? 'is-selected' : undefined}
+                    >
+                      {cell}
+                    </th>
+                  );
+                })}
+              </tr>
+            ) : null}
           </thead>
-        ) : null}
-        <tbody>
-          {body.map((row, rowIndex) => (
-            <tr key={rowIndex} className="odd:bg-[var(--color-surface)] even:bg-[var(--color-canvas)]">
-              {row.map((cell, cellIndex) => (
-                <td
-                  key={cellIndex}
-                  data-row={rowIndex}
-                  data-col={cellIndex}
-                  className="border-b border-[var(--color-line)] p-2"
-                >
-                  {cell}
-                </td>
-              ))}
-            </tr>
-          ))}
-        </tbody>
-      </table>
+          <tbody className="csv-sheet__body">
+            {body.map((row, rowIndex) => (
+              <tr key={rowIndex}>
+                <th className="csv-sheet__gutter" scope="row" data-print-hide>
+                  {rowIndex + 2}
+                </th>
+                {Array.from({ length: colCount }, (_, cellIndex) => {
+                  const cell = row[cellIndex] ?? '';
+                  const isSelected = selected.row === rowIndex + 1 && selected.col === cellIndex;
+                  return (
+                    <td
+                      key={cellIndex}
+                      data-row={rowIndex}
+                      data-col={cellIndex}
+                      onClick={() => setSelected({ row: rowIndex + 1, col: cellIndex })}
+                      className={`csv-sheet__cell${isNumericCell(cell) ? ' is-numeric' : ''}${isSelected ? ' is-selected' : ''}`}
+                    >
+                      {cell}
+                    </td>
+                  );
+                })}
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
     </div>
   );
 }
@@ -500,25 +555,32 @@ export function JsonViewer({ content }: { content: string }) {
   return <CodeViewer content={formatted} language="json" />;
 }
 
+let lastMermaidTheme: 'dark' | 'neutral' | null = null;
+
 export function MermaidViewer({ content }: { content: string }) {
   const ref = useRef<HTMLDivElement | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const { resolved } = useTheme();
+  const mermaidTheme = resolved === 'dark' ? 'dark' : 'neutral';
+
   useEffect(() => {
     const container = ref.current;
     if (!container) return;
     let cancelled = false;
+    setError(null);
     void (async () => {
       try {
         const mermaid = (await import('mermaid')).default;
-        if (!mermaidInitialized) {
+        if (!mermaidInitialized || lastMermaidTheme !== mermaidTheme) {
           mermaid.initialize({
             startOnLoad: false,
-            theme: 'neutral',
+            theme: mermaidTheme,
             securityLevel: 'strict',
             htmlLabels: false,
             flowchart: { htmlLabels: false },
           });
           mermaidInitialized = true;
+          lastMermaidTheme = mermaidTheme;
         }
         const rendered = await mermaid.render(nextMermaidId('curio-diagram'), content);
         const node = sanitizedSvgNode(rendered.svg);
@@ -530,13 +592,13 @@ export function MermaidViewer({ content }: { content: string }) {
     return () => {
       cancelled = true;
     };
-  }, [content]);
+  }, [content, mermaidTheme]);
   if (error) return <CodeViewer content={content} language={null} />;
   return (
     <div
       ref={ref}
       data-testid="mermaid-figure"
-      className="print-surface grid place-items-center overflow-auto border border-[var(--color-line)] bg-[var(--color-surface)] p-6"
+      className="diagram-canvas diagram-canvas--mermaid print-surface"
     />
   );
 }
@@ -545,8 +607,8 @@ export function SvgViewer({ content }: { content: string }) {
   // Server-side sanitized on publish and again on render (RD-1).
   const dataUrl = `data:image/svg+xml;utf8,${encodeURIComponent(content)}`;
   return (
-    <div className="print-surface grid place-items-center overflow-auto border border-[var(--color-line)] bg-[var(--color-surface)] p-6">
-      <img src={dataUrl} alt="SVG artifact" className="max-h-[70vh] max-w-full" />
+    <div data-testid="svg-viewer" className="diagram-canvas diagram-canvas--svg print-surface">
+      <img src={dataUrl} alt="SVG artifact" />
     </div>
   );
 }
@@ -788,6 +850,8 @@ function ExcalidrawReadOnlyViewer({ content }: { content: string }) {
   const Excalidraw = library?.Excalidraw;
   const [visibleCount, setVisibleCount] = useState(0);
   const [loadError, setLoadError] = useState<string | null>(null);
+  const { resolved } = useTheme();
+  const excalidrawTheme = resolved === 'dark' ? 'dark' : 'light';
 
   useEffect(() => {
     let cancelled = false;
@@ -807,8 +871,21 @@ function ExcalidrawReadOnlyViewer({ content }: { content: string }) {
   const initialData = useMemo(() => {
     try {
       const parsed = JSON.parse(content) as { elements?: unknown[]; appState?: Record<string, unknown> };
+      const rawElements = Array.isArray(parsed.elements) ? parsed.elements : [];
+      // Excalidraw's `restoreElements` reads `el.points.length` on linear elements without
+      // guarding for missing `points`; normalize minimal agent-authored elements defensively.
+      const elements = rawElements.map((entry) => {
+        if (!entry || typeof entry !== 'object') return entry;
+        const el = entry as Record<string, unknown>;
+        if ((el.type === 'arrow' || el.type === 'line' || el.type === 'freedraw') && !Array.isArray(el.points)) {
+          const w = typeof el.width === 'number' ? el.width : 1;
+          const h = typeof el.height === 'number' ? el.height : 0;
+          return { ...el, points: [[0, 0], [w, h]] };
+        }
+        return el;
+      });
       return {
-        elements: Array.isArray(parsed.elements) ? parsed.elements : [],
+        elements,
         appState: { ...(parsed.appState ?? {}), viewModeEnabled: true },
       };
     } catch {
@@ -844,13 +921,15 @@ function ExcalidrawReadOnlyViewer({ content }: { content: string }) {
       data-testid="excalidraw-readonly-viewer"
       role="region"
       aria-label={`Whiteboard: ${visibleCount} visible ${visibleCount === 1 ? 'element' : 'elements'}`}
-      className="h-[calc(100dvh-3rem)] bg-[var(--color-surface)]"
+      className="diagram-canvas diagram-canvas--excalidraw h-[calc(100dvh-3rem)]"
     >
       <Excalidraw
         excalidrawAPI={setCanvas}
+        theme={excalidrawTheme}
         viewModeEnabled
         initialData={initialData as ExcalidrawProps['initialData']}
       />
+      <div className="diagram-dots-overlay" aria-hidden="true" data-print-hide />
     </div>
   );
 }

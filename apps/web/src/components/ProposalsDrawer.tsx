@@ -1,5 +1,5 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
-import { ArrowLeft, Check, SquareCode } from 'lucide-react';
+import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
+import { ArrowLeft, Check, Share2, SquareCode } from 'lucide-react';
 import { api, ApiError, type EditProposalSummary } from '../lib/api';
 import { reviewItemPath } from '../lib/handoff';
 // The exact-target helpers stay on this one line: `apps/web/test/review-targets.test.ts` pins it.
@@ -56,6 +56,9 @@ export function ProposalsDrawer({
   onChanged,
   startInComposer = false,
   targetProposalId = null,
+  commentCount = 0,
+  discussion,
+  onShare,
   onOpenComments,
 }: {
   slug: string;
@@ -68,6 +71,12 @@ export function ProposalsDrawer({
   startInComposer?: boolean;
   /** Exact proposal to show (`?proposal=<id>`), even when it is beyond the loaded page. */
   targetProposalId?: string | null | undefined;
+  /** Open comment count shown on the Discussion disclosure summary. */
+  commentCount?: number | undefined;
+  /** Inline discussion component rendered inside the Discussion disclosure when opened. */
+  discussion?: ReactNode | undefined;
+  /** Opens the in-page Share view from a decided proposal bar. */
+  onShare?: (() => void) | undefined;
   /** Opens the artifact's Comments pane from the review's discussion section. */
   onOpenComments?: () => void;
 }) {
@@ -112,6 +121,7 @@ export function ProposalsDrawer({
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [composerOpen, setComposerOpen] = useState(false);
+  const [discussionOpen, setDiscussionOpen] = useState(false);
   const [draft, setDraft] = useState({ title: '', summary: '', content: '' });
 
   /** Load one status tab (the selected one unless a handler says otherwise) and keep the selection while it is still listed. */
@@ -831,7 +841,7 @@ export function ProposalsDrawer({
                     type="button"
                     onClick={() => void reject(active.id)}
                     disabled={busy || reapplyBusy || loadingList || targetUnavailable}
-                    className="rs-danger decision__decline"
+                    className="btn btn-soft decision__decline"
                     data-testid="proposal-reject"
                     data-touch-target
                   >
@@ -841,7 +851,7 @@ export function ProposalsDrawer({
                     type="button"
                     onClick={() => void merge(active.id)}
                     disabled={!canMerge}
-                    className="rs-primary decision__accept"
+                    className="btn btn-primary decision__accept"
                     data-testid="proposal-accept"
                     data-touch-target
                   >
@@ -865,20 +875,42 @@ export function ProposalsDrawer({
                       ? 'You need review rights (editor or above) to accept or decline this proposal.'
                       : `This proposal is ${active.status}; review decisions are closed.`}
                   </p>
+                  {decided && onShare ? (
+                    <button
+                      type="button"
+                      onClick={onShare}
+                      className="btn btn-primary decision__share"
+                      data-testid="proposal-share-version"
+                      data-touch-target
+                    >
+                      <Share2 aria-hidden="true" />
+                      Share v{active.status === 'merged' ? (active.merged_version ?? currentVersion) : currentVersion}
+                    </button>
+                  ) : null}
                 </div>
               )}
             </div>
           </footer>
 
-          <details className="thread" data-testid="proposal-discussion">
-            <summary>Discussion ({0})</summary>
-            <p className="rs-section-note">
-              Comments on this change live in the Comments pane. Nothing here is posted to an agent.
-            </p>
-            {onOpenComments ? (
-              <button type="button" className="review-link" onClick={onOpenComments}>
-                Open comments
-              </button>
+          <details
+            className="thread"
+            data-testid="proposal-discussion"
+            onToggle={(event) => setDiscussionOpen(event.currentTarget.open)}
+          >
+            <summary>Discussion ({commentCount})</summary>
+            {discussionOpen && discussion ? (
+              <div className="thread__body">{discussion}</div>
+            ) : !discussion ? (
+              <>
+                <p className="rs-section-note">
+                  Comments on this change live in the Comments pane. Nothing here is posted to an agent.
+                </p>
+                {onOpenComments ? (
+                  <button type="button" className="review-link" onClick={onOpenComments}>
+                    Open comments
+                  </button>
+                ) : null}
+              </>
             ) : null}
           </details>
         </section>

@@ -140,6 +140,13 @@ export default defineConfig({
         bypass: (request) => (SPA_AUTH_PATHS.has(pathnameOf(request.url)) ? '/index.html' : undefined),
       },
       '/vendor': 'http://127.0.0.1:3000',
+      '/sandbox': 'http://127.0.0.1:3000',
+      '/r': 'http://127.0.0.1:3000',
+      '/assets': 'http://127.0.0.1:3000',
+      '/ws': {
+        target: 'ws://127.0.0.1:3000',
+        ws: true,
+      },
       '/mcp': 'http://127.0.0.1:3000',
       '/healthz': 'http://127.0.0.1:3000',
     },

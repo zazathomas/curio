@@ -220,12 +220,13 @@ export class ArtifactReads {
     });
   }
 
-  async list(actor: Actor, query: ListQuery): Promise<{ items: ArtifactSummaryRow[]; nextCursor: string | null }> {
+  async list(actor: Actor, query: ListQuery): Promise<{ items: ArtifactSummaryRow[]; nextCursor: string | null; total?: number }> {
     // The repository ignores a cursor it cannot decode (returning the first page); reject it instead.
     if (query.cursor !== undefined && decodeCursor(query.cursor) === null) {
       throw invalidRequest('cursor is malformed; pass the next_cursor returned by a previous page.');
     }
     const policy = await this.ctx.policy.get();
+    const includePreview = actor.via === 'web' && query.include_preview === true;
     const galleryMetadata = actor.via === 'web' && Boolean(actor.userId) && query.scope !== 'public' && query.scope !== 'templates';
     if (query.needs_review && !galleryMetadata) return { items: [], nextCursor: null };
     if (query.scope === 'public' && !policy.POLICY_PUBLIC_LINKS) {
@@ -238,8 +239,10 @@ export class ArtifactReads {
         scope: 'templates',
         userId: null,
         publicAllowed: true,
+        includePreview,
         ...(query.category ? { category: query.category } : {}),
         limit: query.limit,
+        ...(query.offset !== undefined ? { offset: query.offset } : {}),
         cursor: query.cursor,
       });
     }
@@ -248,9 +251,11 @@ export class ArtifactReads {
       return this.ctx.repo.listArtifacts({
         scope: 'public',
         userId: null,
+        includePreview,
         query: query.query,
         type: query.type,
         limit: query.limit,
+        ...(query.offset !== undefined ? { offset: query.offset } : {}),
         cursor: query.cursor,
         ...(query.tag ? { tag: query.tag } : {}),
       });
@@ -275,6 +280,7 @@ export class ArtifactReads {
       userId: actor.userId,
       emails,
       galleryMetadata,
+      includePreview,
       ...(query.needs_review ? {
         reviewFolderIds: [...folderMap].filter(([, role]) => canPerform(role, 'review_proposal')).map(([id]) => id),
         reviewOwnerFolderIds: [...folderMap].filter(([, role]) => hasRole(role, 'owner')).map(([id]) => id),
@@ -283,6 +289,7 @@ export class ArtifactReads {
       query: query.query,
       type: query.type,
       limit: query.limit,
+      ...(query.offset !== undefined ? { offset: query.offset } : {}),
       cursor: query.cursor,
       ...(query.scope === 'folder' && query.folder_id ? { folderId: query.folder_id } : {}),
       ...(query.scope === 'shared' || query.scope === 'templates' ? { folderIds: [...folderMap.keys()] } : {}),
@@ -321,6 +328,7 @@ export class ArtifactReads {
         } : {}),
       })),
       nextCursor: result.nextCursor,
+      ...(result.total !== undefined ? { total: result.total } : {}),
     };
   }
 

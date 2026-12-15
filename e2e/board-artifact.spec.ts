@@ -1,5 +1,5 @@
 import { expect, test } from '@playwright/test';
-import { APP_ORIGIN, clickArtifactMenuItem, createArtifact, signIn } from './helpers';
+import { APP_ORIGIN, createArtifact, signIn } from './helpers';
 
 /** Description of `card-sec` in `INITIAL_BOARD`; several drafts below revert to it. */
 const CARD_SEC_DESCRIPTION = 'Verify connect-src none and SRI hashes.';
@@ -107,10 +107,6 @@ test.describe('Task board artifact (application/vnd.curio.board+json)', () => {
     await page.locator('[data-testid^="board-reply-send-agent-"]').first().click();
     await expect(page.getByTestId('board-card-drawer')).toContainText('Also double-check frame-ancestors.');
     await page.getByRole('button', { name: 'Close card' }).click();
-
-    // The wide reader opens the right context pane by default; close it before dragging so the
-    // To Do and Done columns fit on screen together (a drag needs both endpoints visible).
-    await clickArtifactMenuItem(page, 'comments-button');
 
     // Direct instant editing (no modal Edit -> Save dance): add a card and verify it persists across reload.
     await page.getByTestId('board-add-card-todo').click();

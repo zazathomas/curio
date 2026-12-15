@@ -384,11 +384,13 @@ export const listQuerySchema = z
     query: z.string().trim().max(200).optional(),
     type: artifactTypeSchema.optional(),
     limit: z.coerce.number().int().min(1).max(100).default(20),
+    offset: z.coerce.number().int().min(0).max(100_000).optional(),
     cursor: listCursorSchema.optional(),
     folder_id: z.string().uuid().optional(),
     tag: z.string().trim().min(1).max(32).optional(),
     starred: booleanParam.optional(),
     needs_review: booleanParam.optional(),
+    include_preview: booleanParam.optional(),
     /** `scope: "templates"` category filter (M27). */
     category: templateCategorySchema.optional(),
   })

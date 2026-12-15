@@ -28,6 +28,7 @@ export function TipTapMarkdownEditor({ content, onChange, readOnly = false, slug
   const [mode, setMode] = useState<'wysiwyg' | 'source'>('wysiwyg');
   const [uploadNotice, setUploadNotice] = useState<string | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const slashKeyDownRef = useRef<(event: KeyboardEvent) => boolean>(() => false);
   const resolveImage = useContext(LocalAssetContext);
   const editor = useEditor({
     extensions: [
@@ -41,6 +42,8 @@ export function TipTapMarkdownEditor({ content, onChange, readOnly = false, slug
     contentType: 'markdown',
     editable: !readOnly,
     editorProps: {
+      // M26: intercept `/` menu keys inside ProseMirror before Enter/arrow keymaps fire.
+      handleKeyDown: (_view, event) => slashKeyDownRef.current(event),
       attributes: {
         class:
           'prose prose-slate max-w-none min-h-[320px] p-6 outline-none [&_pre]:bg-[var(--color-code-bg)] [&_pre]:p-3 [&_pre]:text-sm [&_pre]:text-[var(--color-code-ink)] [&_h1]:text-2xl [&_h1]:font-semibold [&_h2]:text-xl [&_h2]:font-semibold [&_h3]:text-lg [&_h3]:font-semibold',
@@ -56,17 +59,7 @@ export function TipTapMarkdownEditor({ content, onChange, readOnly = false, slug
 
   const openImagePicker = useCallback(() => fileInputRef.current?.click(), []);
   const slash = useSlashCommands(editor, openImagePicker);
-
-  // M26: `/` menu keys are consumed before ProseMirror handles Enter/arrows.
-  useEffect(() => {
-    if (!editor) return;
-    const dom = editor.view.dom;
-    const onKeyDown = (event: KeyboardEvent): void => {
-      if (slash.onKeyDown(event)) event.stopPropagation();
-    };
-    dom.addEventListener('keydown', onKeyDown);
-    return () => dom.removeEventListener('keydown', onKeyDown);
-  }, [editor, slash]);
+  slashKeyDownRef.current = slash.onKeyDown;
 
   const getAnchor = useCallback((): CommentAnchorView | null => {
     if (!editor) return null;

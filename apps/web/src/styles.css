@@ -42,7 +42,9 @@
   --color-surface-weak: #f1f3f6; /* soft surface */
   --color-surface-hover: #eaeff6;
   --color-surface-elevated: #f1f4f8;
+  --color-toolbar: #f4f6fa; /* artifact fileTop surface */
   --color-rail: #f1f4f8; /* app navigation rail */
+  --color-rail-active: #dee9fd; /* active rail filter fill */
   --color-tint: #eaf1ff; /* selected rows, quiet blue bands */
 
   /* Lines */
@@ -94,7 +96,9 @@
   --color-surface-weak: #1a222c;
   --color-surface-hover: #1e2833;
   --color-surface-elevated: #182028;
+  --color-toolbar: #161d26;
   --color-rail: #11171e;
+  --color-rail-active: #17253f;
   --color-tint: #17253f;
 
   --color-line: #283341;
@@ -138,7 +142,9 @@
   --color-surface-weak: #f2f2f2;
   --color-surface-hover: #e5e5e5;
   --color-surface-elevated: #f2f2f2;
+  --color-toolbar: #ffffff;
   --color-rail: #ffffff;
+  --color-rail-active: #ffffff;
   --color-tint: #ffffff;
 
   /* Pure black/white borders and >= 7:1 text contrast (verified by unit test). */
@@ -269,6 +275,54 @@ table,
 [data-app-nav] {
   background: var(--color-rail);
   border-radius: 0;
+}
+
+/* Unlayered `.eyebrow` (`display: inline-flex`) beats `@layer utilities`, so explicitly
+   hide eyebrows, brand, folder tree and account text whenever the rail is collapsed. */
+[data-app-nav][data-collapsed] .eyebrow,
+[data-app-nav][data-collapsed] [data-testid='nav-rail-extras'],
+[data-app-nav][data-collapsed] [data-collapsed-hide] {
+  display: none;
+}
+
+/* Draggable right-edge resize handle on the expanded desktop navigation rail. */
+.nav-resize-handle {
+  position: absolute;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  z-index: 20;
+  width: 8px;
+  cursor: col-resize;
+  touch-action: none;
+  background: transparent;
+  transition: background-color 0.14s ease;
+}
+
+.nav-resize-handle::after {
+  content: '';
+  position: absolute;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  width: 2px;
+  background: transparent;
+  transition: background-color 0.14s ease;
+}
+
+[data-app-nav][data-resizing='true'] {
+  transition: none;
+}
+
+.nav-resize-handle:hover::after,
+.nav-resize-handle:focus-visible::after,
+[data-app-nav][data-resizing='true'] .nav-resize-handle::after {
+  background: var(--color-accent);
+}
+
+/* High-contrast keeps a crisp black border on active nav items since background stays white. */
+:root[data-theme='high-contrast'] [data-app-nav] a[aria-current='page'] {
+  border-color: var(--color-line);
 }
 
 .prose p {
@@ -877,6 +931,57 @@ input[type='checkbox']:disabled {
   animation: curio-drawer-in-right 200ms ease-out;
 }
 
+/* Interactive Getting Started popup animations (respect prefers-reduced-motion).
+   Keep `transform` independent of Tailwind v4's `translate: -50% -50%` centering so the
+   dialog pops smoothly in place without jumping from the top-left corner. */
+@keyframes curio-dialog-pop {
+  from {
+    opacity: 0;
+    transform: translateY(10px) scale(0.97);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+@keyframes curio-step-enter {
+  from {
+    opacity: 0;
+    transform: translateX(10px);
+  }
+  to {
+    opacity: 1;
+    transform: translateX(0);
+  }
+}
+
+@keyframes curio-check-pop {
+  0% {
+    opacity: 0;
+    transform: scale(0.5);
+  }
+  70% {
+    transform: scale(1.15);
+  }
+  100% {
+    opacity: 1;
+    transform: scale(1);
+  }
+}
+
+.curio-dialog-pop {
+  animation: curio-dialog-pop 200ms cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+.curio-step-enter {
+  animation: curio-step-enter 220ms cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+.curio-check-pop {
+  animation: curio-check-pop 260ms cubic-bezier(0.16, 1, 0.3, 1);
+}
+
 /*
  * Focus / full-screen mode (UI-UX U5): hide the app chrome so the artifact canvas
  * fills the viewport. Toggled as a class on <html> by ArtifactPage.
@@ -926,7 +1031,10 @@ html.curio-focus [data-testid='artifact-frame'] {
   .skeleton,
   .curio-overlay-in,
   .curio-drawer-in-left,
-  .curio-drawer-in-right {
+  .curio-drawer-in-right,
+  .curio-dialog-pop,
+  .curio-step-enter,
+  .curio-check-pop {
     animation: none !important;
     transition: none !important;
   }

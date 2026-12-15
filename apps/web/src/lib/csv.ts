@@ -59,3 +59,22 @@ export function serializeCsv(rows: string[][]): string {
     )
     .join('\n');
 }
+
+/** Excel-style column letter for a 0-based index: 0 → A, 25 → Z, 26 → AA. */
+export function excelColumnLabel(index: number): string {
+  let n = index + 1;
+  let label = '';
+  while (n > 0) {
+    const rem = (n - 1) % 26;
+    label = String.fromCharCode(65 + rem) + label;
+    n = Math.floor((n - 1) / 26);
+  }
+  return label || 'A';
+}
+
+const NUMERIC_CELL_RE = /^[+-]?(?:\$)?\d[\d,]*(?:\.\d+)?%?$/;
+
+export function isNumericCell(value: string): boolean {
+  const trimmed = value.trim();
+  return trimmed.length > 0 && NUMERIC_CELL_RE.test(trimmed);
+}

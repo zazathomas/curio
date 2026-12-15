@@ -566,8 +566,16 @@
 }
 
 .decision__result {
-  max-width: 20rem;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 8px;
+  max-width: 22rem;
   text-align: right;
+}
+
+.decision__share {
+  margin-top: 2px;
 }
 
 .decision__outcome {
@@ -582,14 +590,16 @@
 /* ------------------------------------------------------------------------- */
 
 .thread {
-  margin-top: 18px;
-  padding: 0;
-  border-top: 1px solid var(--color-line);
+  margin-top: 16px;
+  padding: 15px 20px;
+  border: 1px solid var(--color-line);
+  border-radius: var(--radius-control);
+  background: var(--color-surface);
 }
 
 .thread > summary {
-  padding: 14px 2px 0;
-  font-size: 13px;
+  padding: 0;
+  font-size: 14px;
   font-weight: 600;
   color: var(--color-ink);
   cursor: pointer;
@@ -597,6 +607,11 @@
 
 .thread > summary::marker {
   color: var(--color-muted);
+}
+
+.thread__body {
+  margin-top: 20px;
+  max-width: 650px;
 }
 
 .thread .rs-section-note {
@@ -855,7 +870,12 @@
 
   .decision__result {
     max-width: none;
+    align-items: flex-start;
     text-align: left;
+  }
+
+  .thread {
+    padding-inline: 14px;
   }
 }
 

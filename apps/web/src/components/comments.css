@@ -11,8 +11,8 @@
  */
 
 .comment-pane {
-  display: flex;
-  flex-direction: column;
+  display: grid;
+  gap: 14px;
   min-height: 0;
 }
 
@@ -20,8 +20,7 @@
   display: flex;
   align-items: center;
   gap: 10px;
-  padding: 14px 16px;
-  border-bottom: 1px solid var(--color-line);
+  padding: 0;
 }
 
 .comment-pane-title {
@@ -57,9 +56,7 @@
   display: grid;
   gap: 14px;
   margin: 0;
-  padding: 14px 16px;
-  max-height: 28rem;
-  overflow: auto;
+  padding: 0;
   list-style: none;
 }
 
@@ -510,8 +507,7 @@
 .commentBox {
   display: grid;
   gap: 8px;
-  padding: 12px 16px 14px;
-  border-top: 1px solid var(--color-line);
+  padding: 0;
 }
 
 .comment-input {
@@ -624,26 +620,25 @@
 
 .comment-disabled {
   margin: 0;
-  padding: 14px 16px;
-  border-top: 1px solid var(--color-line);
+  padding: 4px 0 0;
   color: var(--color-muted);
   font-size: 12px;
 }
 
 .comment-empty {
-  padding: 8px 0;
+  padding: 4px 0;
   color: var(--color-muted);
   font-size: 13px;
 }
 
 .comment-error {
-  padding: 0 16px 14px;
+  padding: 0;
   color: var(--color-danger);
   font-size: 12px;
 }
 
 .comment-error-standalone {
-  padding-top: 12px;
+  padding-top: 8px;
   border-top: 1px solid var(--color-line);
 }
 

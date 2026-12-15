@@ -185,8 +185,10 @@ test('guide is scoped to this account and unfiltered Owned, with mobile and clip
   await page.reload();
   await page.getByRole('button', { name: 'Getting started' }).click();
   await expect(guide).toBeVisible();
-  await page.getByLabel('Search artifacts').fill('filtered');
+  await page.keyboard.press('Escape');
   await expect(guide).toHaveCount(0);
+  await page.getByLabel('Search artifacts').fill('filtered');
+  await expect(page.getByRole('button', { name: 'Getting started' })).toHaveCount(0);
   await page.goto('/?scope=shared');
   await expect(page.getByTestId('empty-state')).toBeVisible();
   await expect(guide).toHaveCount(0);

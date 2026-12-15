@@ -924,9 +924,11 @@ export function apiRoutes(deps: ApiDeps): Hono<AppEnv> {
         template_visibility: item.templateVisibility,
         tags: item.tags ?? [],
         starred: item.starred ?? false,
+        ...(item.preview ? { preview: item.preview } : {}),
         url: absoluteUrl(deps.config, item.slug),
       })),
       next_cursor: result.nextCursor,
+      ...(result.total !== undefined ? { total: result.total } : {}),
     });
   });
 

@@ -1,5 +1,6 @@
 import { memo, useCallback, useEffect, useRef, useState } from 'react';
-import { parseCsv, serializeCsv } from '../../lib/csv.ts';
+import { excelColumnLabel, parseCsv, serializeCsv } from '../../lib/csv.ts';
+import '../viewers/media-viewers.css';
 
 export interface CsvGridEditorProps {
   content: string;
@@ -20,32 +21,37 @@ interface CsvRowProps {
   rowIndex: number;
   readOnly: boolean;
   onCellChange: (rowIndex: number, cellIndex: number, value: string) => void;
+  onFocusCell: (rowIndex: number, cellIndex: number) => void;
   onRemoveRow: (rowIndex: number) => void;
 }
 
-const CsvRow = memo(function CsvRow({ row, rowIndex, readOnly, onCellChange, onRemoveRow }: CsvRowProps) {
+const CsvRow = memo(function CsvRow({ row, rowIndex, readOnly, onCellChange, onFocusCell, onRemoveRow }: CsvRowProps) {
   return (
     <tr className={rowIndex === 0 ? 'bg-[var(--color-surface-weak)] font-medium' : undefined}>
+      <th className="csv-sheet__gutter" scope="row" data-print-hide>
+        {rowIndex + 1}
+      </th>
       {row.map((cell, cellIndex) => (
-        <td key={cellIndex} className="border border-[var(--color-line)] p-0">
+        <td key={cellIndex} className="csv-sheet__edit-cell">
           <input
             aria-label={
               rowIndex === 0 ? `Header column ${cellIndex + 1}` : `Row ${rowIndex} column ${cellIndex + 1}`
             }
-            className="w-full bg-transparent p-2 outline-none focus:bg-[var(--color-info-soft)]"
+            className={`csv-sheet__edit-input${rowIndex === 0 ? ' font-semibold' : ''}`}
             value={cell}
             readOnly={readOnly}
+            onFocus={() => onFocusCell(rowIndex, cellIndex)}
             onChange={(event) => onCellChange(rowIndex, cellIndex, event.target.value)}
           />
         </td>
       ))}
-      <td className="p-1" data-print-hide>
+      <td className="csv-sheet__remove" data-print-hide>
         <button
           type="button"
           aria-label={`Remove row ${rowIndex + 1}`}
           disabled={readOnly}
           onClick={() => onRemoveRow(rowIndex)}
-          className="px-1 text-xs text-[var(--color-muted)] disabled:opacity-40"
+          className="px-1 text-xs text-[var(--color-muted)] hover:text-[var(--color-danger)] disabled:opacity-40"
         >
           ×
         </button>
@@ -115,28 +121,63 @@ export function CsvGridEditor({ content, readOnly, onChange }: CsvGridEditorProp
     [commit],
   );
 
+  const [activeCell, setActiveCell] = useState<{ row: number; col: number }>({ row: 0, col: 0 });
+  const focusCell = useCallback((rowIndex: number, cellIndex: number) => {
+    setActiveCell({ row: rowIndex, col: cellIndex });
+  }, []);
+
   const dataRows = countCsvDataRows(rows);
   const cols = rows[0]?.length ?? 0;
+  const activeValue = rows[activeCell.row]?.[activeCell.col] ?? '';
+  const activeRef = `${excelColumnLabel(activeCell.col)}${activeCell.row + 1}`;
 
   return (
-    <div className="csv-editor min-w-0 border border-[var(--color-line)] bg-[var(--color-surface)]">
-      <div className="flex flex-wrap items-center gap-2 border-b border-[var(--color-line)] p-2 text-sm" data-print-hide>
-        <button type="button" disabled={readOnly} onClick={addRow} className="border px-2 py-1 disabled:opacity-50">
-          Add row
-        </button>
-        <button type="button" disabled={readOnly} onClick={addColumn} className="border px-2 py-1 disabled:opacity-50">
-          Add column
-        </button>
-        <button type="button" disabled={readOnly} onClick={removeColumn} className="border px-2 py-1 disabled:opacity-50">
-          Remove column
-        </button>
-        <span className="ml-auto text-xs text-[var(--color-muted)]" data-testid="csv-row-count">
+    <div className="csv-editor csv-sheet min-w-0">
+      <div className="csv-sheet__bar" data-print-hide>
+        <div className="flex flex-wrap items-center gap-2">
+          <span className="csv-sheet__badge">CSV</span>
+          <button type="button" disabled={readOnly} onClick={addRow} className="btn btn-soft !min-h-0 px-2.5 py-1 text-xs">
+            Add row
+          </button>
+          <button type="button" disabled={readOnly} onClick={addColumn} className="btn btn-soft !min-h-0 px-2.5 py-1 text-xs">
+            Add column
+          </button>
+          <button type="button" disabled={readOnly} onClick={removeColumn} className="btn btn-soft !min-h-0 px-2.5 py-1 text-xs">
+            Remove column
+          </button>
+        </div>
+        <span className="csv-sheet__meta" data-testid="csv-row-count">
           {dataRows} {dataRows === 1 ? 'data row' : 'data rows'} · {cols} {cols === 1 ? 'column' : 'columns'}
         </span>
       </div>
-      <div className="csv-scroll overflow-auto" role="region" aria-label="Editable table" tabIndex={0}>
-        <table className="w-full border-collapse text-sm">
-          <tbody>
+      <div className="csv-sheet__formula" data-print-hide>
+        <span className="csv-sheet__cellref">{activeRef}</span>
+        <span className="csv-sheet__fx" aria-hidden="true">fx</span>
+        <input
+          type="text"
+          aria-label={`Formula bar for ${activeRef}`}
+          className="csv-sheet__formula-input"
+          value={activeValue}
+          readOnly={readOnly}
+          onChange={(event) => setCell(activeCell.row, activeCell.col, event.target.value)}
+        />
+      </div>
+      <div className="csv-scroll csv-sheet__scroll curio-scrollbar" role="region" aria-label="Editable table" tabIndex={0}>
+        <table className="csv-sheet__table">
+          {cols > 0 ? (
+            <thead>
+              <tr className="csv-sheet__letters" data-print-hide>
+                <th className="csv-sheet__corner" aria-hidden="true" />
+                {Array.from({ length: cols }, (_, index) => (
+                  <th key={index} scope="col">
+                    {excelColumnLabel(index)}
+                  </th>
+                ))}
+                <th className="csv-sheet__remove" aria-hidden="true" />
+              </tr>
+            </thead>
+          ) : null}
+          <tbody className="csv-sheet__body">
             {rows.map((row, rowIndex) => (
               <CsvRow
                 key={rowIndex}
@@ -144,6 +185,7 @@ export function CsvGridEditor({ content, readOnly, onChange }: CsvGridEditorProp
                 rowIndex={rowIndex}
                 readOnly={readOnly}
                 onCellChange={setCell}
+                onFocusCell={focusCell}
                 onRemoveRow={removeRow}
               />
             ))}

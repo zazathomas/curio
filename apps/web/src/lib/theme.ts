@@ -32,8 +32,8 @@ export const THEME_META_COLORS: Record<ResolvedTheme, string> = {
   'high-contrast': '#ffffff',
 };
 
-/** New visitors (and invalid/blocked storage) start in Refined light. */
-export const DEFAULT_THEME_PREFERENCE: ThemePreference = 'light';
+/** New visitors (and invalid/blocked storage) start in Refined dark. */
+export const DEFAULT_THEME_PREFERENCE: ThemePreference = 'dark';
 
 function isValidPreference(value: unknown): value is ThemePreference {
   return typeof value === 'string' && (VALID_PREFERENCES as readonly string[]).includes(value);
@@ -56,7 +56,7 @@ function systemPrefersDark(): boolean {
 export function applyResolvedTheme(theme: ResolvedTheme): void {
   document.documentElement.dataset.theme = theme;
   const meta = document.querySelector('meta[name="theme-color"]');
-  if (meta) meta.setAttribute('content', THEME_META_COLORS[theme] ?? THEME_META_COLORS.light);
+  if (meta) meta.setAttribute('content', THEME_META_COLORS[theme] ?? THEME_META_COLORS.dark);
 }
 
 export interface UseThemeResult {

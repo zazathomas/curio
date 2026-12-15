@@ -258,7 +258,7 @@ export function useSlashCommands(editor: Editor | null, onImageUpload?: () => vo
     setState((current) => ({
       open: filtered.length > 0,
       query,
-      index: Math.min(current.index, Math.max(filtered.length - 1, 0)),
+      index: current.open ? Math.min(current.index, Math.max(filtered.length - 1, 0)) : 0,
       items: filtered,
       left: coords.left,
       top: coords.top,
@@ -397,7 +397,9 @@ export function SlashCommandMenu({
             type="button"
             role="option"
             aria-selected={index === state.index}
-            onMouseEnter={() => onHover(index)}
+            onMouseMove={() => {
+              if (index !== state.index) onHover(index);
+            }}
             // mousedown keeps the editor selection alive so the command applies in place.
             onMouseDown={(event) => {
               event.preventDefault();

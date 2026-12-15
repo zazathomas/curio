@@ -442,8 +442,8 @@ describe('pre-paint theme boot (UI-UX U1)', () => {
     expect(bootTag).toBeGreaterThan(-1);
     expect(moduleTag).toBeGreaterThan(bootTag);
     expect(html).toContain('viewport-fit=cover');
-    // The static document already declares the light canvas (no dark flash before boot).
-    expect(html).toMatch(/<meta name="theme-color" content="#fbfcfe"/);
+    // The static document already declares the dark canvas (no light flash before boot).
+    expect(html).toMatch(/<meta name="theme-color" content="#0d1117"/);
     // No external origin ever referenced from the document itself.
     expect(html).not.toMatch(/src="https?:\/\//);
     expect(html).not.toMatch(/href="https?:\/\//);
@@ -458,10 +458,10 @@ describe('pre-paint theme boot (UI-UX U1)', () => {
     });
   });
 
-  it('defaults a fresh visitor to Refined light', () => {
-    expect(runThemeBoot({ stored: null, prefersDark: false })).toEqual({ theme: 'light', themeColor: '#fbfcfe' });
-    // Even a dark OS preference does not override the explicit fresh-visitor default.
-    expect(runThemeBoot({ stored: null, prefersDark: true })).toEqual({ theme: 'light', themeColor: '#fbfcfe' });
+  it('defaults a fresh visitor to Refined dark', () => {
+    expect(runThemeBoot({ stored: null, prefersDark: false })).toEqual({ theme: 'dark', themeColor: '#0d1117' });
+    // Even a light OS preference does not override the explicit fresh-visitor default.
+    expect(runThemeBoot({ stored: null, prefersDark: true })).toEqual({ theme: 'dark', themeColor: '#0d1117' });
   });
 
   it('resolves an explicit system preference against the OS setting', () => {
@@ -469,11 +469,11 @@ describe('pre-paint theme boot (UI-UX U1)', () => {
     expect(runThemeBoot({ stored: 'system', prefersDark: false })).toEqual({ theme: 'light', themeColor: '#fbfcfe' });
   });
 
-  it('ignores invalid stored values and survives storage failures by falling back to light', () => {
-    expect(runThemeBoot({ stored: 'neon', prefersDark: true })).toEqual({ theme: 'light', themeColor: '#fbfcfe' });
+  it('ignores invalid stored values and survives storage failures by falling back to dark', () => {
+    expect(runThemeBoot({ stored: 'neon', prefersDark: false })).toEqual({ theme: 'dark', themeColor: '#0d1117' });
     expect(runThemeBoot({ stored: 'light', storageThrows: true })).toEqual({
-      theme: 'light',
-      themeColor: '#fbfcfe',
+      theme: 'dark',
+      themeColor: '#0d1117',
     });
   });
 
@@ -486,12 +486,12 @@ describe('pre-paint theme boot (UI-UX U1)', () => {
     }
   });
 
-  it('keeps the runtime reader and boot fallback on the same light default', () => {
-    expect(DEFAULT_THEME_PREFERENCE).toBe('light');
-    expect(runReadStoredPreference(null)).toBe('light');
-    expect(runReadStoredPreference('neon')).toBe('light');
-    expect(runReadStoredPreference(null, true)).toBe('light');
-    expect(runReadStoredPreference('dark')).toBe('dark');
+  it('keeps the runtime reader and boot fallback on the same dark default', () => {
+    expect(DEFAULT_THEME_PREFERENCE).toBe('dark');
+    expect(runReadStoredPreference(null)).toBe('dark');
+    expect(runReadStoredPreference('neon')).toBe('dark');
+    expect(runReadStoredPreference(null, true)).toBe('dark');
+    expect(runReadStoredPreference('light')).toBe('light');
     expect(runReadStoredPreference('high-contrast')).toBe('high-contrast');
   });
 });

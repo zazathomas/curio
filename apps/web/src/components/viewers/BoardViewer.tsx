@@ -1,6 +1,8 @@
-import { memo, useCallback, useEffect, useMemo, useRef, useState, type ReactElement } from 'react';
+import { memo, useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type ReactElement } from 'react';
 import { useBoardDrag } from './useBoardDrag';
 import { CurioSelect } from '../CurioSelect';
+import { Avatar } from '../ui';
+import './board.css';
 import { Link, useSearchParams } from 'react-router-dom';
 import * as Dialog from '@radix-ui/react-dialog';
 import {
@@ -142,6 +144,8 @@ const boardDocumentShape = z.object({
   columns: z.array(boardColumnShape).min(1).optional(),
   cards: z.array(boardCardShape).optional(),
 });
+
+const COLUMN_ACCENTS = ['#fba37e', '#8c80da', '#62bca0', '#60a5fa', '#f59e0b', '#f472b6'] as const;
 
 const PRIORITY_STYLES: Record<BoardPriority, string> = {
   urgent: 'border-[var(--color-danger)] bg-[var(--color-danger-soft)] text-[var(--color-danger)]',
@@ -864,21 +868,16 @@ export function BoardViewer({
   }
 
   return (
-    <div className="flex min-h-full flex-col bg-[var(--color-surface)] text-[var(--color-ink)]" data-testid="board-viewer">
+    <div className="board-shell" data-testid="board-viewer">
       {/* Toolbar */}
-      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--color-line)] bg-[var(--color-surface-weak)] px-4 py-2.5 text-xs">
-        <div className="flex flex-wrap items-center gap-2">
-          <div className="inline-flex border border-[var(--color-line-strong)] bg-[var(--color-surface)]">
+      <div className="board-toolbar">
+        <div className="board-toolbar__controls">
+          <div className="segmented" role="group" aria-label="Board view">
             <button
               type="button"
               onClick={() => setView('kanban')}
               aria-pressed={view === 'kanban'}
               data-testid="board-view-kanban"
-              className={`inline-flex items-center gap-1.5 px-2.5 py-1 font-mono text-[11px] ${
-                view === 'kanban'
-                  ? 'bg-[var(--color-ink)] text-[var(--color-ink-inverted)]'
-                  : 'text-[var(--color-ink)] hover:bg-[var(--color-surface-hover)]'
-              }`}
             >
               <Columns3 className="h-3.5 w-3.5" aria-hidden="true" />
               Kanban
@@ -888,11 +887,6 @@ export function BoardViewer({
               onClick={() => setView('list')}
               aria-pressed={view === 'list'}
               data-testid="board-view-list"
-              className={`inline-flex items-center gap-1.5 border-l border-[var(--color-line-strong)] px-2.5 py-1 font-mono text-[11px] ${
-                view === 'list'
-                  ? 'bg-[var(--color-ink)] text-[var(--color-ink-inverted)]'
-                  : 'text-[var(--color-ink)] hover:bg-[var(--color-surface-hover)]'
-              }`}
             >
               <List className="h-3.5 w-3.5" aria-hidden="true" />
               List
@@ -906,7 +900,7 @@ export function BoardViewer({
             onChange={(e) => setQuery(e.target.value)}
             placeholder="Filter cards…"
             data-testid="board-search"
-            className="w-44 border border-[var(--color-line-strong)] bg-[var(--color-surface)] px-2.5 py-1 text-xs text-[var(--color-ink)] outline-none focus:border-[var(--color-ink)]"
+            className="board-search"
           />
 
           <CurioSelect
@@ -967,12 +961,12 @@ export function BoardViewer({
               role="status"
               aria-live="polite"
               data-testid="board-save-status"
-              className="border border-[var(--color-line)] bg-[var(--color-surface)] px-2 py-0.5 font-mono text-[11px] text-[var(--color-muted)]"
+              className="board-count-pill"
             >
               {saveState === 'saving' ? 'Saving…' : 'Saved'}
             </span>
           ) : null}
-          <span className="font-mono text-[11px] text-[var(--color-muted)]">
+          <span className="board-count-pill">
             {filteredCards.length} / {board.cards.length} cards
           </span>
         </div>
@@ -988,7 +982,7 @@ export function BoardViewer({
           <button
             type="button"
             onClick={clearFilters}
-            className="border border-[var(--color-line-strong)] bg-[var(--color-surface)] px-2 py-0.5 font-mono text-[11px] text-[var(--color-ink)] hover:bg-[var(--color-surface-hover)]"
+            className="btn btn-soft !min-h-0 px-2.5 py-1 text-xs"
           >
             Clear filters
           </button>
@@ -997,10 +991,11 @@ export function BoardViewer({
 
       {/* Kanban View */}
       {view === 'kanban' ? (
-        <div className="flex flex-1 gap-3 overflow-x-auto p-4" data-testid="board-kanban-view" data-kanban
+        <div className="board-stage curio-scrollbar" data-testid="board-kanban-view" data-kanban
           data-touch-dragging={draggingCardId || undefined}>
           {board.columns.map((col, colIndex) => {
             const colCards = cardsByColumn.get(col.id) ?? EMPTY_CARDS;
+            const colAccent = COLUMN_ACCENTS[colIndex % COLUMN_ACCENTS.length]!;
             const isCardDropCol = dragOverColumnId === col.id && Boolean(draggingCardId);
             const isColBefore = columnDropTarget?.columnId === col.id && columnDropTarget.position === 'before';
             const isColAfter = columnDropTarget?.columnId === col.id && columnDropTarget.position === 'after';
@@ -1009,6 +1004,10 @@ export function BoardViewer({
                 key={col.id}
                 data-testid={`board-column-${col.id}`}
                 data-drop-column={col.id}
+                style={{
+                  ['--board-col-accent' as string]: colAccent,
+                  animationDelay: `${Math.min(colIndex, 6) * 45}ms`,
+                } as CSSProperties}
                 onDragOver={(e) => {
                   if (!editable) return;
                   if (draggingColumnId && draggingColumnId !== col.id) {
@@ -1053,24 +1052,24 @@ export function BoardViewer({
                   }
                   clearDragState();
                 }}
-                className={`curio-board-column relative flex w-72 shrink-0 flex-col border transition-colors ${
+                className={`curio-board-column board-col${
                   draggingColumnId === col.id
-                    ? 'border-dashed border-[var(--color-line-strong)] bg-[var(--color-surface-weak)] opacity-50'
+                    ? ' is-dragging-col'
                     : isCardDropCol
-                      ? 'border-[var(--color-ink)] bg-[var(--color-surface-hover)]'
-                      : 'border-[var(--color-line)] bg-[var(--color-surface-weak)]'
+                      ? ' is-drop-active'
+                      : ''
                 }`}
               >
                 {isColBefore ? (
                   <div
                     aria-hidden="true"
-                    className="pointer-events-none absolute -left-2 bottom-0 top-0 z-10 w-0.5 bg-[var(--color-ink)]"
+                    className="pointer-events-none absolute -left-2 bottom-2 top-2 z-10 w-1 rounded-full bg-[var(--color-primary)]"
                   />
                 ) : null}
                 {isColAfter ? (
                   <div
                     aria-hidden="true"
-                    className="pointer-events-none absolute -right-2 bottom-0 top-0 z-10 w-0.5 bg-[var(--color-ink)]"
+                    className="pointer-events-none absolute -right-2 bottom-2 top-2 z-10 w-1 rounded-full bg-[var(--color-primary)]"
                   />
                 ) : null}
 
@@ -1083,13 +1082,12 @@ export function BoardViewer({
                     e.dataTransfer.effectAllowed = 'move';
                   }}
                   onDragEnd={clearDragState}
-                  className={`flex items-center justify-between gap-1 border-b border-[var(--color-line)] px-3 py-2 ${
-                    editable ? 'cursor-grab active:cursor-grabbing' : ''
-                  }`}
+                  className={`board-col__head ${editable ? 'cursor-grab active:cursor-grabbing' : ''}`}
                 >
-                  <span className="inline-flex min-w-0 items-center gap-1.5 font-mono text-xs font-semibold uppercase tracking-wide">
+                  <span className="board-col__title-wrap">
+                    <span className="board-col__dot" aria-hidden="true" />
                     {editable ? (
-                      <GripVertical className="h-3.5 w-3.5 shrink-0 text-[var(--color-muted)]" aria-hidden="true" />
+                      <GripVertical className="h-3.5 w-3.5 shrink-0 text-[var(--color-muted)] opacity-60" aria-hidden="true" />
                     ) : null}
                     <span className="truncate">{col.title}</span>
                   </span>
@@ -1105,7 +1103,7 @@ export function BoardViewer({
                             const prevCol = board.columns[colIndex - 1];
                             if (prevCol) reorderColumn(col.id, prevCol.id, 'before');
                           }}
-                          className="grid h-5 w-5 place-items-center border border-[var(--color-line)] bg-[var(--color-surface)] text-[var(--color-muted)] hover:text-[var(--color-ink)] disabled:opacity-30"
+                          className="board-col__move"
                         >
                           <ArrowLeft className="h-3 w-3" aria-hidden="true" />
                         </button>
@@ -1118,19 +1116,17 @@ export function BoardViewer({
                             const nextCol = board.columns[colIndex + 1];
                             if (nextCol) reorderColumn(col.id, nextCol.id, 'after');
                           }}
-                          className="grid h-5 w-5 place-items-center border border-[var(--color-line)] bg-[var(--color-surface)] text-[var(--color-muted)] hover:text-[var(--color-ink)] disabled:opacity-30"
+                          className="board-col__move"
                         >
                           <ArrowRight className="h-3 w-3" aria-hidden="true" />
                         </button>
                       </>
                     ) : null}
-                    <span className="border border-[var(--color-line)] bg-[var(--color-surface)] px-1.5 py-0.5 font-mono text-[11px] text-[var(--color-muted)]">
-                      {colCards.length}
-                    </span>
+                    <span className="board-col__count">{colCards.length}</span>
                   </div>
                 </header>
 
-                <div className="flex flex-1 flex-col gap-2 p-2">
+                <div className="board-col__cards">
                   {colCards.map((card) => {
                     const cardComments = commentsByCard.get(card.id) ?? EMPTY_COMMENTS;
                     const parentCard = card.parent_id ? cardById.get(card.parent_id) : undefined;
@@ -1167,7 +1163,7 @@ export function BoardViewer({
                   {isCardDropCol && colCards.length === 0 ? (
                     <div
                       data-testid={`board-drop-empty-${col.id}`}
-                      className="border border-dashed border-[var(--color-ink)] bg-[var(--color-surface)] px-3 py-4 text-center font-mono text-[11px] text-[var(--color-muted)]"
+                      className="board-drop-empty"
                     >
                       Drop card here
                     </div>
@@ -1187,7 +1183,7 @@ export function BoardViewer({
                             cancelAddingCard();
                           }
                         }}
-                        className="space-y-1.5 border border-[var(--color-line-strong)] bg-[var(--color-surface)] p-2"
+                        className="board-add-form"
                       >
                         <input
                           type="text"
@@ -1249,18 +1245,18 @@ export function BoardViewer({
                             className="min-w-0 flex-1 border border-[var(--color-line)] bg-[var(--color-surface)] px-2 py-1 font-mono text-xs outline-none focus:border-[var(--color-ink)]"
                           />
                         </div>
-                        <div className="flex items-center gap-1.5">
+                        <div className="flex items-center gap-1.5 pt-1">
                           <button
                             type="submit"
                             disabled={atCardLimit || !newCardTitle.trim()}
-                            className="border border-[var(--color-ink)] bg-[var(--color-ink)] px-2 py-1 text-xs text-[var(--color-ink-inverted)] disabled:opacity-50"
+                            className="btn btn-primary !min-h-0 px-3 py-1 text-xs"
                           >
                             Add
                           </button>
                           <button
                             type="button"
                             onClick={cancelAddingCard}
-                            className="border border-[var(--color-line)] px-2 py-1 text-xs"
+                            className="btn btn-soft !min-h-0 px-2.5 py-1 text-xs"
                           >
                             Cancel
                           </button>
@@ -1273,7 +1269,7 @@ export function BoardViewer({
                         title={atCardLimit ? `Board card limit (${MAX_CARDS}) reached` : undefined}
                         onClick={() => startAddingInColumn(col.id)}
                         data-testid={`board-add-card-${col.id}`}
-                        className="mt-1 inline-flex items-center gap-1 border border-dashed border-[var(--color-line-strong)] px-2.5 py-1.5 text-xs text-[var(--color-muted)] hover:border-[var(--color-ink)] hover:text-[var(--color-ink)] disabled:opacity-40"
+                        className="board-add-btn disabled:opacity-40"
                       >
                         <Plus className="h-3.5 w-3.5" aria-hidden="true" />
                         {atCardLimit ? `Card limit (${MAX_CARDS})` : 'Add card'}
@@ -1330,9 +1326,9 @@ export function BoardViewer({
         </div>
       ) : (
         /* List View */
-        <div className="flex-1 overflow-auto p-4" data-testid="board-list-view">
-          <table className="w-full border-collapse border border-[var(--color-line)] text-left text-xs">
-            <thead className="border-b border-[var(--color-line-strong)] bg-[var(--color-surface-weak)] font-mono uppercase tracking-wide text-[var(--color-muted)]">
+        <div className="board-list-wrap" data-testid="board-list-view">
+          <table className="board-list-table text-left">
+            <thead>
               <tr>
                 <th className="px-3 py-2">Type</th>
                 <th className="px-3 py-2">Card</th>
@@ -1520,18 +1516,15 @@ const KanbanCardItem = memo(function KanbanCardItem({
         onClick={() => onSelect(card.id)}
         data-testid={`board-card-${card.id}`}
         data-drop-card={card.id}
-        className={`group border p-3 text-sm transition-all focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--color-accent)] ${
+        className={`group board-card focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--color-accent)] ${
           editable ? 'cursor-grab active:cursor-grabbing' : 'cursor-pointer'
-        } ${
-          isDragging
-            ? 'border-dashed border-[var(--color-line-strong)] bg-[var(--color-surface-weak)] opacity-40'
-            : 'border-[var(--color-line)] bg-[var(--color-surface)] hover:border-[var(--color-line-strong)]'
-        }`}
+        } ${isDragging ? 'is-dragging' : ''}`}
       >
-        <div className="mb-1.5 flex flex-wrap items-center gap-1.5 text-[10px]">
+        <div className="board-card__top text-[10px]">
+          <span className="board-card__accent" aria-hidden="true" />
           {editable ? (
             <>
-              <GripVertical className="mouse-grip h-3 w-3 shrink-0 text-[var(--color-muted)] opacity-40 transition-opacity group-hover:opacity-100" aria-hidden="true" />
+              <GripVertical className="mouse-grip h-3 w-3 shrink-0 text-[var(--color-muted)] opacity-35 transition-opacity group-hover:opacity-100" aria-hidden="true" />
               <button
                 type="button"
                 className="touch-drag-grip"
@@ -1546,9 +1539,11 @@ const KanbanCardItem = memo(function KanbanCardItem({
               </button>
             </>
           ) : null}
-          <span className={`border px-1 py-0.5 font-mono uppercase ${typeMeta.className}`}>
-            {typeMeta.label}
-          </span>
+          {cType !== 'task' ? (
+            <span className={`rounded-[3px] border px-1.5 py-0.5 font-mono uppercase ${typeMeta.className}`}>
+              {typeMeta.label}
+            </span>
+          ) : null}
           {parentTitle ? (
             <span className="inline-flex max-w-[10rem] items-center gap-0.5 truncate font-mono text-[var(--color-muted)]">
               <CornerDownRight className="h-2.5 w-2.5 shrink-0" aria-hidden="true" />
@@ -1568,33 +1563,28 @@ const KanbanCardItem = memo(function KanbanCardItem({
             </span>
           ) : null}
         </div>
-        <p className="font-medium leading-snug text-[var(--color-ink)]">{card.title}</p>
+        <p className="board-card__title">{card.title}</p>
         {card.description ? (
-          <p className="mt-1 line-clamp-2 text-xs text-[var(--color-muted)]">{card.description}</p>
+          <p className="board-card__desc line-clamp-2">{card.description}</p>
         ) : null}
-        <div className="mt-2.5 flex flex-wrap items-center gap-1.5 text-[11px]">
+        <div className="board-card__meta">
           {card.assignee ? (
-            <span
-              className={`inline-flex items-center gap-1 border px-1.5 py-0.5 font-mono ${
-                agent
-                  ? 'border-[var(--color-info)] bg-[var(--color-info-soft)] text-[var(--color-info)]'
-                  : 'border-[var(--color-line)] bg-[var(--color-surface-weak)] text-[var(--color-ink-soft)]'
-              }`}
-            >
-              {agent ? <Bot className="h-3 w-3" aria-hidden="true" /> : <User className="h-3 w-3" aria-hidden="true" />}
-              {card.assignee}
+            <span className={`board-card__assignee${agent ? ' is-agent' : ''}`}>
+              {agent ? (
+                <Bot className="h-3 w-3 shrink-0" aria-hidden="true" />
+              ) : (
+                <Avatar name={card.assignee} email={card.assignee.includes('@') ? card.assignee : null} size={18} />
+              )}
+              <span className="truncate">{card.assignee}</span>
             </span>
           ) : null}
           {card.priority ? (
-            <span className={`border px-1.5 py-0.5 font-mono uppercase ${PRIORITY_STYLES[card.priority]}`}>
+            <span className={`rounded-[4px] border px-1.5 py-0.5 font-mono text-[10px] uppercase ${PRIORITY_STYLES[card.priority]}`}>
               {card.priority}
             </span>
           ) : null}
           {(card.tags ?? []).slice(0, 3).map((tag) => (
-            <span
-              key={tag}
-              className="border border-[var(--color-line)] bg-[var(--color-surface-weak)] px-1.5 py-0.5 font-mono text-[var(--color-muted)]"
-            >
+            <span key={tag} className="board-card__tag">
               #{tag}
             </span>
           ))}
@@ -2878,12 +2868,8 @@ function DropInsertionLine() {
     <div
       aria-hidden="true"
       data-testid="board-drop-indicator"
-      className="pointer-events-none my-1 flex items-center"
-    >
-      <span className="h-1.5 w-1.5 shrink-0 bg-[var(--color-ink)]" />
-      <span className="h-0.5 w-full flex-1 bg-[var(--color-ink)]" />
-      <span className="h-1.5 w-1.5 shrink-0 bg-[var(--color-ink)]" />
-    </div>
+      className="board-drop-line pointer-events-none"
+    />
   );
 }
 

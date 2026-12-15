@@ -3,6 +3,7 @@
  */
 
 import type { PdfExportOptions } from '@curio/shared/export';
+import type { ArtifactPreview } from '@curio/shared/preview';
 import type {
   BrowserCheckOutcome,
   BrowserCheckViewportResult,
@@ -106,6 +107,8 @@ export interface ArtifactSummary {
   template_visibility?: 'workspace' | 'shared';
   tags?: string[];
   starred?: boolean;
+  /** Safe, bounded, inert summary preview for gallery card thumbnails. */
+  preview?: ArtifactPreview | null;
   url?: string;
 }
 
@@ -716,10 +719,12 @@ export const api = {
     tag?: string;
     starred?: boolean;
     needs_review?: boolean;
+    include_preview?: boolean;
     folder_id?: string;
     limit?: number;
+    offset?: number;
     cursor?: string | null;
-  }): Promise<{ artifacts: ArtifactSummary[]; next_cursor: string | null }> => {
+  }): Promise<{ artifacts: ArtifactSummary[]; next_cursor: string | null; total?: number }> => {
     const search = new URLSearchParams({ scope: params.scope });
     if (params.query) search.set('query', params.query);
     if (params.type) search.set('type', params.type);
@@ -727,8 +732,10 @@ export const api = {
     if (params.category) search.set('category', params.category);
     if (params.starred) search.set('starred', 'true');
     if (params.needs_review) search.set('needs_review', 'true');
+    if (params.include_preview) search.set('include_preview', 'true');
     if (params.folder_id) search.set('folder_id', params.folder_id);
     if (params.limit) search.set('limit', String(params.limit));
+    if (params.offset !== undefined) search.set('offset', String(params.offset));
     if (params.cursor) search.set('cursor', params.cursor);
     return request(`/api/v1/artifacts?${search.toString()}`);
   },

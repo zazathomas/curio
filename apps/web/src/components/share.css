@@ -97,7 +97,7 @@
   min-width: 0;
   flex-direction: column;
   padding: clamp(20px, 2.5vw, 36px);
-  border: 1px solid var(--color-line-strong);
+  border: 1px solid var(--color-line);
   border-radius: 4px;
   background: var(--color-surface);
 }
@@ -220,13 +220,13 @@
 .rs-input {
   width: 100%;
   min-width: 0;
-  padding: 9px 11px;
-  border: 1px solid var(--color-line-strong);
+  padding: 12px;
+  border: 1px solid var(--color-line);
   border-radius: var(--radius-control);
-  background: var(--color-surface);
+  background: var(--color-canvas);
   color: var(--color-ink);
-  font-family: var(--font-mono);
-  font-size: 13px;
+  font-family: var(--font-sans);
+  font-size: 14px;
 }
 
 .rs-input::placeholder {
@@ -624,6 +624,12 @@
 
 .share-storage__title {
   font-weight: 600;
+}
+
+.shareBack {
+  align-self: flex-start;
+  margin-top: 16px;
+  text-decoration: none;
 }
 
 /* ------------------------------------------------------------------------- */

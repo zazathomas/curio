@@ -8,18 +8,18 @@
  * Reads the visitor's stored preference from localStorage ("curio:theme":
  * "system" | "light" | "dark" | "high-contrast") and resolves "system" against
  * prefers-color-scheme. A new visitor, an invalid value or unavailable storage all
- * resolve to Refined light (the default) so first paint matches the app.
+ * resolve to Refined dark (the default) so first paint matches the app.
  */
 (function () {
   'use strict';
-  var preference = 'light';
+  var preference = 'dark';
   try {
     var stored = window.localStorage.getItem('curio:theme');
     if (stored === 'light' || stored === 'dark' || stored === 'high-contrast' || stored === 'system') {
       preference = stored;
     }
   } catch {
-    /* Private mode or storage disabled: fall back to light. */
+    /* Private mode or storage disabled: fall back to dark. */
   }
 
   var resolved = preference;
@@ -34,6 +34,6 @@
   var meta = window.document.querySelector('meta[name="theme-color"]');
   if (meta) {
     var colors = { light: '#fbfcfe', dark: '#0d1117', 'high-contrast': '#ffffff' };
-    meta.setAttribute('content', colors[resolved] || colors.light);
+    meta.setAttribute('content', colors[resolved] || colors.dark);
   }
 })();

@@ -350,7 +350,7 @@ export function FolderTree({
           data-folder-name={folder.name}
           data-depth={depth}
           data-drop-active={isDropActive ? 'true' : 'false'}
-          className={`group flex min-h-10 items-center gap-1 rounded-[var(--radius-control)] border px-1.5 py-1 text-[13px] transition-colors ${
+          className={`group relative flex min-h-10 items-center gap-1 rounded-[var(--radius-control)] border px-2 py-1 text-[13px] transition-colors ${
             isDropActive
               ? 'border-[var(--color-accent)] bg-[var(--color-accent-soft)] text-[var(--color-ink)]'
               : isSelected
@@ -366,7 +366,7 @@ export function FolderTree({
                 toggleExpanded(folder.id);
               }}
               aria-label={isExpanded ? `Collapse ${folder.name}` : `Expand ${folder.name}`}
-              className="grid h-5 w-5 shrink-0 place-items-center text-[var(--color-muted)] hover:text-[var(--color-ink)]"
+              className="grid h-4 w-4 shrink-0 place-items-center text-[var(--color-muted)] hover:text-[var(--color-ink)]"
             >
               {isExpanded ? (
                 <ChevronDown className="h-3.5 w-3.5" aria-hidden="true" />
@@ -374,9 +374,7 @@ export function FolderTree({
                 <ChevronRight className="h-3.5 w-3.5" aria-hidden="true" />
               )}
             </button>
-          ) : (
-            <span className="h-5 w-5 shrink-0" aria-hidden="true" />
-          )}
+          ) : null}
 
           {renamingId === folder.id ? (
             <form
@@ -412,26 +410,27 @@ export function FolderTree({
                 setRenameDraft(folder.name);
               }}
               aria-pressed={isSelected}
-              className="flex min-w-0 flex-1 items-center gap-1.5 text-left"
+              title={folder.name}
+              className="flex min-w-0 flex-1 items-center gap-2 text-left"
             >
               {isSelected || (hasChildren && isExpanded) ? (
-                <FolderOpen className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                <FolderOpen className="h-4 w-4 shrink-0" aria-hidden="true" />
               ) : (
-                <Folder className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                <Folder className="h-4 w-4 shrink-0" aria-hidden="true" />
               )}
               <span className="min-w-0 flex-1 truncate">{folder.name}</span>
             </button>
           )}
 
           <span
-            className="shrink-0 font-mono text-[11px] text-[var(--color-muted)]"
+            className="shrink-0 font-mono text-[11px] text-[var(--color-muted)] sm:group-hover:hidden sm:group-focus-within:hidden"
             title={`${folder.artifact_count} artifact(s) · ${folder.role}`}
           >
             {folder.artifact_count}
           </span>
 
           {folder.role === 'owner' ? (
-            <>
+            <span className="folder-row-actions flex shrink-0 items-center gap-0.5 sm:hidden sm:group-hover:flex sm:group-focus-within:flex sm:has-[[data-state=open]]:flex">
               <button
                 type="button"
                 onClick={(event) => {
@@ -443,9 +442,9 @@ export function FolderTree({
                 aria-label={`New subfolder in ${folder.name}`}
                 title={`New subfolder in ${folder.name}`}
                 data-touch-target
-                className="folder-add-child grid min-h-[44px] min-w-[44px] shrink-0 place-items-center text-[var(--color-muted)] opacity-100 transition-opacity hover:text-[var(--color-ink)] focus:opacity-100 group-hover:opacity-100 sm:h-5 sm:w-5 sm:min-h-0 sm:min-w-0 sm:opacity-0"
+                className="folder-add-child grid min-h-[44px] min-w-[44px] shrink-0 place-items-center text-[var(--color-muted)] hover:text-[var(--color-ink)] sm:h-5 sm:w-5 sm:min-h-0 sm:min-w-0"
               >
-                <FolderPlus className="h-3 w-3" aria-hidden="true" />
+                <FolderPlus className="h-3.5 w-3.5" aria-hidden="true" />
               </button>
               <DropdownMenu.Root>
                 <DropdownMenu.Trigger
@@ -453,7 +452,7 @@ export function FolderTree({
                   aria-label={`Actions for folder ${folder.name}`}
                   data-testid={`folder-actions-${folder.id}`}
                   data-touch-target
-                  className="grid min-h-[44px] min-w-[44px] shrink-0 place-items-center text-[var(--color-muted)] opacity-100 transition-opacity hover:text-[var(--color-ink)] focus:opacity-100 group-hover:opacity-100 data-[state=open]:opacity-100 sm:h-5 sm:w-5 sm:min-h-0 sm:min-w-0 sm:opacity-0"
+                  className="grid min-h-[44px] min-w-[44px] shrink-0 place-items-center text-[var(--color-muted)] hover:text-[var(--color-ink)] sm:h-5 sm:w-5 sm:min-h-0 sm:min-w-0"
                 >
                   <MoreHorizontal className="h-3.5 w-3.5" aria-hidden="true" />
                 </DropdownMenu.Trigger>
@@ -524,10 +523,10 @@ export function FolderTree({
                 </DropdownMenu.Portal>
               </DropdownMenu.Root>
               <GripVertical
-                className="h-3 w-3 shrink-0 text-[var(--color-faint)] opacity-0 transition-opacity group-hover:opacity-100"
+                className="h-3 w-3 shrink-0 text-[var(--color-faint)]"
                 aria-hidden="true"
               />
-            </>
+            </span>
           ) : null}
         </div>
 

@@ -91,6 +91,7 @@ export function MarkdownCollabEditor({
   const [uploadState, setUploadState] = useState<'idle' | 'uploading'>('idle');
   const [uploadNotice, setUploadNotice] = useState<string | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const slashKeyDownRef = useRef<(event: KeyboardEvent) => boolean>(() => false);
 
   // Callbacks are held in a ref so the provider (and its Y.Doc) survives parent re-renders;
   // recreating it would tear down the editor DOM and the WebSocket on every render.
@@ -145,6 +146,8 @@ export function MarkdownCollabEditor({
       ],
       editable: !readOnly,
       editorProps: {
+        // M26: intercept `/` menu keys inside ProseMirror before Enter/arrow keymaps fire.
+        handleKeyDown: (_view, event) => slashKeyDownRef.current(event),
         handleClick(_view, _pos, event) {
           const anchor = (event.target as HTMLElement | null)?.closest('a[href]');
           if (!anchor) return false;
@@ -216,17 +219,7 @@ export function MarkdownCollabEditor({
 
   const openImagePicker = useCallback(() => fileInputRef.current?.click(), []);
   const slash = useSlashCommands(editor, openImagePicker);
-
-  // `/` menu keys are consumed before ProseMirror handles Enter/arrows.
-  useEffect(() => {
-    if (!editor) return;
-    const dom = editor.view.dom;
-    const onKeyDown = (event: KeyboardEvent): void => {
-      if (slash.onKeyDown(event)) event.stopPropagation();
-    };
-    dom.addEventListener('keydown', onKeyDown);
-    return () => dom.removeEventListener('keydown', onKeyDown);
-  }, [editor, slash]);
+  slashKeyDownRef.current = slash.onKeyDown;
 
   // M26 follow mode: publish our viewport, replay a followed peer's heading/scroll.
   const follow = useFollowPresenter(provider, {

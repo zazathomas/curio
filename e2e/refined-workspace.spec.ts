@@ -63,15 +63,23 @@ test('Refined workspace: a long title truncates while every desktop action stays
   await expectTitleTruncated(page, LONG_TITLE);
   await expectNoHorizontalOverflow(page, 'artifact workspace');
 
-  // fileTop: Library, title menu, version marker, star, Focus, Review, Share, More.
+  // fileTop: Library, title menu, version marker, star, Focus, Review, Comments, Share, More.
   await expect(page.getByTestId('workspace-library-link')).toContainText('Library');
   await expect(page.getByTestId('artifact-actions-menu')).toBeVisible();
   await expect(page.getByTestId('version-select-trigger')).toContainText('v1');
   await expect(page.getByTestId('toolbar-star')).toBeVisible();
   await expect(page.getByTestId('toolbar-focus')).toBeVisible();
   await expect(page.getByTestId('proposals-button')).toBeVisible();
+  await expect(page.getByTestId('toolbar-comments-button')).toBeVisible();
   await expect(page.getByRole('button', { name: 'Share', exact: true })).toBeVisible();
   await expect(page.getByTestId('artifact-more-menu')).toBeVisible();
+
+  // Comments button sits between Review and Share in the action bar.
+  const actionOrder = await page
+    .locator('.workspace-toolbar__actions > button')
+    .evaluateAll((buttons) => buttons.map((b) => b.getAttribute('data-testid')));
+  expect(actionOrder.indexOf('toolbar-comments-button')).toBeGreaterThan(actionOrder.indexOf('proposals-button'));
+  expect(actionOrder.indexOf('toolbar-comments-button')).toBeLessThan(actionOrder.indexOf('share-button'));
 
   // The star is an inline toggle, independent of every menu.
   const star = page.getByTestId('toolbar-star');
@@ -79,9 +87,13 @@ test('Refined workspace: a long title truncates while every desktop action stays
   await star.click();
   await expect(star).toHaveAttribute('aria-pressed', 'true');
 
-  // Caption above the canvas, and the context pane open by default on a wide screen.
+  // Caption above the canvas; the comments/history context pane starts hidden by default.
   await expect(page.locator('.workspace-reader__caption .eyebrow')).toContainText('/ Markdown');
   await expect(page.getByTestId('workspace-next-file')).toBeVisible();
+  await expect(page.getByTestId('workspace-pane')).toHaveCount(0);
+
+  // Clicking the toolbar Comments button opens the context pane.
+  await page.getByTestId('toolbar-comments-button').click();
   await expect(page.getByTestId('workspace-pane')).toBeVisible();
   await expect(page.getByRole('region', { name: 'Comments' })).toBeVisible();
 
@@ -283,6 +295,8 @@ test('Refined workspace: historical and public views keep the toolbar actions re
   await expect(page.getByTestId('version-select-trigger')).toContainText('v1');
   await expect(page.getByRole('button', { name: 'Share', exact: true })).toBeVisible();
   await expect(page.getByTestId('toolbar-star')).toBeVisible();
+  await expect(page.getByTestId('toolbar-comments-button')).toBeVisible();
+  await page.getByTestId('toolbar-comments-button').click();
   await expect(page.getByTestId('workspace-pane')).toBeVisible();
   await expectNoHorizontalOverflow(page, 'historical workspace');
 
@@ -307,4 +321,238 @@ test('Refined workspace: historical and public views keep the toolbar actions re
     await visitor.close();
     await owner.close();
   }
+});
+
+test('Refined workspace: Review and Share suspend the context pane, keep View leading, and surface inline discussion', async ({
+  browser,
+}) => {
+  const context = await browser.newContext({ viewport: DESKTOP });
+  const page = await context.newPage();
+  await signIn(context, 'refined-polish@example.com');
+  const artifact = await createArtifact(context.request, {
+    title: 'Launch metrics',
+    type: 'text/markdown',
+    content: '# Launch metrics\n\nOverall 36%.\n',
+  });
+  const headers = { origin: APP_ORIGIN };
+  expect(
+    (
+      await context.request.post(`/api/v1/artifacts/${artifact.slug}/comments`, {
+        data: { body: 'Can we split activation by channel?' },
+        headers,
+      })
+    ).ok(),
+  ).toBe(true);
+  expect(
+    (
+      await context.request.post(`/api/v1/artifacts/${artifact.slug}/proposals`, {
+        data: {
+          title: 'Split by channel',
+          summary: 'Show organic and paid separately.',
+          content: '# Launch metrics\n\nOrganic 44% · Paid 28% · Overall 36%.\n',
+        },
+        headers,
+      })
+    ).ok(),
+  ).toBe(true);
+
+  // Desktop rail shows workspace counts on library load.
+  await page.goto('/');
+  await expect(page.getByTestId('nav-count-1')).toHaveText('1');
+
+  await page.goto(`/a/${artifact.slug}`);
+  const pane = page.locator('aside[data-context-pane]');
+  // Context pane starts hidden by default; the toolbar Comments button shows the count (1) and opens it.
+  await expect(pane).toHaveCount(0);
+  await expect(page.getByTestId('toolbar-comments-button')).toContainText('(1)');
+  await page.getByTestId('toolbar-comments-button').click();
+  await expect(pane).toBeVisible();
+  await expect(page.locator('.comment-pane-title')).toBeVisible();
+  // Context pane keeps single 18px outer padding (no triple nested horizontal inset).
+  const commentLeftInset = await page.evaluate(() => {
+    const aside = document.querySelector('aside[data-context-pane]');
+    const title = document.querySelector('.comment-pane-title');
+    if (!aside || !title) return -1;
+    return Math.round(title.getBoundingClientRect().left - aside.getBoundingClientRect().left);
+  });
+  expect(commentLeftInset).toBeGreaterThanOrEqual(16);
+  expect(commentLeftInset).toBeLessThanOrEqual(24);
+
+  // Opening Review hides the context pane and Focus, places View first, and renders live Discussion (1).
+  await page.getByTestId('proposals-button').click();
+  await expect(page.locator('[data-workspace-view="review"]')).toBeVisible();
+  await expect(pane).toHaveCount(0);
+  await expect(page.getByTestId('toolbar-focus')).toHaveCount(0);
+  const firstReviewAction = await page
+    .locator('.workspace-toolbar__actions > button')
+    .first()
+    .getAttribute('data-testid');
+  expect(firstReviewAction).toBe('view-artifact-button');
+
+  const discussion = page.getByTestId('proposal-discussion');
+  await expect(discussion.locator('summary')).toHaveText('Discussion (1)');
+  await discussion.locator('summary').click();
+  await expect(discussion).toContainText('Can we split activation by channel?');
+
+  // Merging shows Share v2 in the decision bar and transitions cleanly to Share (still without context pane).
+  await page.getByTestId('proposal-accept').click();
+  const shareAfterMerge = page.getByTestId('proposal-share-version');
+  await expect(shareAfterMerge).toContainText('Share v2');
+  await shareAfterMerge.click();
+
+  await expect(page.locator('[data-workspace-view="share"]')).toBeVisible();
+  await expect(pane).toHaveCount(0);
+  await expect(page.getByTestId('toolbar-focus')).toHaveCount(0);
+  const firstShareAction = await page
+    .locator('.workspace-toolbar__actions > button')
+    .first()
+    .getAttribute('data-testid');
+  expect(firstShareAction).toBe('view-artifact-button');
+  await expect(page.getByTestId('share-back-to-gallery')).toContainText('Back to gallery');
+
+  // Returning to View restores the previously open context pane automatically.
+  await page.getByTestId('view-artifact-button').click();
+  await expect(pane).toBeVisible();
+  await expect(page.getByTestId('toolbar-focus')).toBeVisible();
+
+  // Direct close button on the pane closes it, and the toolbar Comments button toggles it back open.
+  await page.getByTestId('pane-hide-button').click();
+  await expect(pane).toHaveCount(0);
+  await page.getByTestId('toolbar-comments-button').click();
+  await expect(pane).toBeVisible();
+
+  // A teammate mention lights up the blue notification dot until the user replies.
+  const teammate = await browser.newContext({ viewport: DESKTOP });
+  await signIn(teammate, 'mina-mention@example.com');
+  expect(
+    (
+      await context.request.post(`/api/v1/artifacts/${artifact.slug}/share`, {
+        data: { emails: ['mina-mention@example.com'], role: 'contributor' },
+        headers,
+      })
+    ).ok(),
+  ).toBe(true);
+  expect(
+    (
+      await teammate.request.post(`/api/v1/artifacts/${artifact.slug}/comments`, {
+        data: { body: 'Hey @refined-polish can you double check this?' },
+        headers,
+      })
+    ).ok(),
+  ).toBe(true);
+  await teammate.close();
+
+  await page.reload();
+  await expect(page.getByTestId('toolbar-comments-button')).toContainText('(2)');
+  await expect(page.getByTestId('comments-attention-dot')).toBeVisible();
+
+  // The More menu keeps comfortable clearance from the right edge of the browser viewport.
+  await page.getByTestId('artifact-more-menu').click();
+  const menuBox = await page.getByRole('menu').boundingBox();
+  expect(menuBox).not.toBeNull();
+  expect(DESKTOP.width - (menuBox!.x + menuBox!.width)).toBeGreaterThanOrEqual(12);
+  await page.keyboard.press('Escape');
+  await context.close();
+});
+
+test('Refined media viewers: dotted Mermaid/Excalidraw/SVG canvases and Excel-style CSV with plain/native exports', async ({
+  browser,
+}) => {
+  const context = await browser.newContext({ viewport: DESKTOP });
+  const page = await context.newPage();
+  await signIn(context, 'refined-media@example.com');
+  const headers = { origin: APP_ORIGIN };
+
+  const mermaidArt = await createArtifact(context.request, {
+    title: 'Pipeline flow',
+    type: 'application/vnd.curio.mermaid',
+    content: 'flowchart LR\n  A[Start] --> B[Finish]\n',
+  });
+  const svgArt = await createArtifact(context.request, {
+    title: 'Vector badge',
+    type: 'image/svg+xml',
+    content: '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 80 80"><circle cx="40" cy="40" r="30" fill="#2358c9"/></svg>',
+  });
+  const excalidrawArt = await createArtifact(context.request, {
+    title: 'System sketch',
+    type: 'application/vnd.excalidraw+json',
+    content: JSON.stringify({
+      type: 'excalidraw',
+      version: 2,
+      elements: [
+        { id: 'r1', type: 'rectangle', x: 40, y: 40, width: 120, height: 60, strokeColor: '#1e3a8a', backgroundColor: '#dbeafe', isDeleted: false },
+      ],
+    }),
+  });
+  const csvContent = 'Name,Channel,Minutes\nAda,Organic,4\nGrace,Paid,12\n';
+  const csvArt = await createArtifact(context.request, {
+    title: 'Signup cohort',
+    type: 'text/csv',
+    content: csvContent,
+  });
+
+  // 1. Mermaid: dotted canvas adapts to dark/light mode, and raw export stays plain.
+  await page.goto(`/a/${mermaidArt.slug}`);
+  const mermaidEl = page.getByTestId('mermaid-figure');
+  await expect(mermaidEl.locator('svg')).toBeVisible({ timeout: 10_000 });
+  const mermaidBg = await mermaidEl.evaluate((el) => getComputedStyle(el).backgroundImage);
+  expect(mermaidBg).toContain('radial-gradient');
+  const mermaidRaw = await context.request.post(`/api/v1/artifacts/${mermaidArt.slug}/export`, {
+    data: { format: 'raw' },
+    headers,
+  });
+  expect(mermaidRaw.ok()).toBe(true);
+  expect(await mermaidRaw.text()).toContain('flowchart LR');
+
+  // 2. SVG: warm dotted artboard canvas, and raw export stays plain SVG without dots.
+  await page.goto(`/a/${svgArt.slug}`);
+  const svgEl = page.getByTestId('svg-viewer');
+  await expect(svgEl.locator('img')).toBeVisible();
+  const svgBg = await svgEl.evaluate((el) => getComputedStyle(el).backgroundImage);
+  expect(svgBg).toContain('radial-gradient');
+  const svgRaw = await context.request.post(`/api/v1/artifacts/${svgArt.slug}/export`, {
+    data: { format: 'raw' },
+    headers,
+  });
+  expect(svgRaw.ok()).toBe(true);
+  const svgText = await svgRaw.text();
+  expect(svgText).toContain('<circle');
+  expect(svgText).not.toContain('radial-gradient');
+
+  // 3. Excalidraw: dotted passive overlay, and raw export stays plain Excalidraw JSON.
+  await page.goto(`/a/${excalidrawArt.slug}`);
+  const excalEl = page.getByTestId('excalidraw-readonly-viewer');
+  await expect(excalEl).toBeVisible({ timeout: 10_000 });
+  await expect(excalEl.locator('.diagram-dots-overlay')).toBeVisible();
+  const excalRaw = await context.request.post(`/api/v1/artifacts/${excalidrawArt.slug}/export`, {
+    data: { format: 'raw' },
+    headers,
+  });
+  expect(excalRaw.ok()).toBe(true);
+  expect(await excalRaw.text()).toContain('"type":"excalidraw"');
+
+  // 4. CSV: Excel-style grid (A/B/C headers, row numbers, interactive formula bar) + native CSV export default.
+  await page.goto(`/a/${csvArt.slug}`);
+  const sheet = page.getByTestId('csv-sheet-viewer');
+  await expect(sheet).toBeVisible();
+  await expect(sheet.locator('.csv-sheet__letters')).toContainText('A');
+  await expect(sheet.locator('.csv-sheet__letters')).toContainText('B');
+  await expect(sheet.locator('.csv-sheet__letters')).toContainText('C');
+  await sheet.locator('td[data-row="0"][data-col="1"]').click();
+  await expect(sheet.getByTestId('csv-cell-ref')).toHaveText('B2');
+  await expect(sheet.locator('.csv-sheet__formula-val')).toHaveText('Organic');
+
+  // Export dropdown defaults to native CSV (`raw`), and exported CSV has zero viewer chrome.
+  await page.getByTestId('artifact-more-menu').click();
+  await expect(page.getByTestId('export-format')).toHaveAttribute('data-value', 'raw');
+  await expect(page.getByTestId('export-format')).toContainText('CSV (native .csv)');
+  await page.keyboard.press('Escape');
+
+  const csvRaw = await context.request.post(`/api/v1/artifacts/${csvArt.slug}/export`, {
+    data: { format: 'raw' },
+    headers,
+  });
+  expect(csvRaw.ok()).toBe(true);
+  expect(await csvRaw.text()).toBe(csvContent);
+  await context.close();
 });

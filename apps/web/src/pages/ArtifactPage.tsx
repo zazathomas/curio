@@ -33,6 +33,7 @@ import {
   Tag,
   Terminal,
   Trash2,
+  X,
 } from 'lucide-react';
 import {
   api,
@@ -57,12 +58,11 @@ import { BrowserChecks, useBrowserChecksView } from '../components/BrowserChecks
 import { checkStatusLabel } from '../lib/browserChecks';
 import { deriveAnchor, describeAnchor, jumpToAnchor } from '../lib/anchors';
 import { ViewerSwitch } from '../components/viewers';
-import { useArtifactHeader, useMediaQuery, useSideRail } from '../components/Layout';
-import { TOUCH_QUERY } from '../lib/touch';
+import { useArtifactHeader, useSideRail } from '../components/Layout';
 import { ToolbarButton, ToolbarMenuEntry, ToolbarMenuTrigger } from '../components/ArtifactToolbar';
 import { HistoryPane } from '../components/HistoryPane';
 import { SegmentedSwitch, StatusPill } from '../components/ui';
-import { nextArtifactInOrder, workspaceCaption } from './artifact/reader';
+import { hasUnansweredCommentActivity, nextArtifactInOrder, workspaceCaption } from './artifact/reader';
 import './artifact/workspace.css';
 import { useCommands, type CommandAction } from '../components/CommandPalette';
 import { useToast } from '../components/ToastProvider';
@@ -215,18 +215,12 @@ export function ArtifactPage({ me }: ArtifactPageProps) {
   const history = useArtifactHistory();
   const { versions, liveVersion } = history;
   const [revoked, setRevoked] = useState(false);
-  /* UI-UX U2: comments live in the app's side rail (inline aside on lg+, drawer below). */
+  /* UI-UX U2: comments live in the app's side rail (inline aside on lg+, drawer below),
+     hidden by default until opened from the toolbar Comments button, `c`, or `?comment=`. */
   const sideRail = useSideRail();
-  /* Refined reader: the right context pane (Comments/History) opens itself on wide screens.
-     A touch-width layout renders that pane as a slide-over drawer, which must never open on its
-     own over the reader. */
-  const wideReader = useMediaQuery('(min-width: 1130px)');
-  const touchViewport = useMediaQuery(TOUCH_QUERY);
-  const inlineReader = wideReader && !touchViewport;
   const [paneTab, setPaneTab] = useState<'comments' | 'history'>('comments');
   const paneOpen = sideRail !== null && sideRail.isOpen && sideRail.owner === 'artifact:comments';
   const commentsOpen = paneOpen && paneTab === 'comments';
-  const autoOpenedPaneRef = useRef<string | null>(null);
 
   /** Select a tab, opening the shared right pane if the reader had closed it. */
   const showPane = useCallback(
@@ -332,6 +326,11 @@ export function ArtifactPage({ me }: ArtifactPageProps) {
   const [exportFormat, setExportFormat] = useState<ExportFormat>('pdf');
   const [pdfPreset, setPdfPreset] = useState<PdfPreset>('auto');
   const [exportState, setExportState] = useState<'idle' | 'running'>('idle');
+  // Default CSV artifacts directly to native CSV export (`raw`) without extra viewer chrome.
+  useEffect(() => {
+    if (!version?.type) return;
+    setExportFormat(version.type === 'text/csv' ? 'raw' : 'pdf');
+  }, [slug, version?.type]);
   // EX-2: the sandboxed HTML/React frame registers its snapshot capturer here once connected.
   const snapshotCapturerRef = useRef<(() => Promise<SandboxSnapshot>) | null>(null);
   const handleRegisterSnapshot = useCallback((capture: (() => Promise<SandboxSnapshot>) | null) => {
@@ -503,7 +502,6 @@ export function ArtifactPage({ me }: ArtifactPageProps) {
     setCanReview(false);
     setProposalsOpen(false);
     setPaneTab('comments');
-    autoOpenedPaneRef.current = null;
     setActivityOpen(false);
     setInspectOpen(false);
     setShareOpen(false);
@@ -990,15 +988,13 @@ export function ArtifactPage({ me }: ArtifactPageProps) {
     if (shareOpen) setProposalsOpen(false);
   }, [shareOpen]);
 
-  /* Open the reader's context pane on wide screens, once per artifact: an explicit close (or
-     Focus mode) stays the reader's choice and must survive every later render. */
+  /* Suspend the right context pane while an in-page Review or Share view takes the full stage,
+     so neither two-column view gets squeezed beside the Comments/History aside. */
+  const inPageViewActive = Boolean((proposalsOpen && !artifact?.public) || (shareOpen && canInvite));
   useEffect(() => {
-    if (!sideRail || !artifact || artifact.public || artifact.role === null) return;
-    if (!inlineReader || focusMode) return;
-    if (autoOpenedPaneRef.current === slug) return;
-    autoOpenedPaneRef.current = slug;
-    if (!sideRail.isOpen) showPane(paneTab);
-  }, [artifact, focusMode, paneTab, showPane, sideRail, slug, inlineReader]);
+    sideRail?.setSuspended(inPageViewActive);
+    return () => sideRail?.setSuspended(false);
+  }, [sideRail, inPageViewActive]);
 
   if (error) {
     const status =
@@ -1084,6 +1080,7 @@ export function ArtifactPage({ me }: ArtifactPageProps) {
   };
 
   const openCommentsCount = allComments.filter((comment) => comment.resolved_at === null).length;
+  const needsCommentReply = hasUnansweredCommentActivity(allComments, me?.user?.email);
 
   /* In-page Review / Share views replace the canvas; both keep the artifact header. */
   const reviewPrimary = proposalCount > 0 && canReview;
@@ -1192,8 +1189,9 @@ export function ArtifactPage({ me }: ArtifactPageProps) {
         </div>
         <DropdownMenu.Portal>
           <DropdownMenu.Content
-            align="start"
-            sideOffset={6}
+            align="end"
+            sideOffset={8}
+            collisionPadding={16}
             className="curio-overlay-shadow z-50 w-64 border border-[var(--color-line-strong)] bg-[var(--color-surface)] p-1.5 text-sm"
           >
             {/* Header metadata block */}
@@ -1313,7 +1311,7 @@ export function ArtifactPage({ me }: ArtifactPageProps) {
                       { value: 'xlsx', label: 'Excel (.xlsx)' },
                       { value: 'png', label: 'PNG' },
                       { value: 'zip', label: 'Zip' },
-                      { value: 'raw', label: 'Raw' },
+                      { value: 'raw', label: version.type === 'text/csv' ? 'CSV (native .csv)' : 'Raw' },
                     ]}
                     className="min-w-0 flex-1 border-r-0 px-1.5 py-1 font-mono"
                     data-testid="export-format"
@@ -1420,7 +1418,8 @@ export function ArtifactPage({ me }: ArtifactPageProps) {
                   </DropdownMenu.SubTrigger>
                   <DropdownMenu.Portal>
                     <DropdownMenu.SubContent
-                      sideOffset={4}
+                      sideOffset={6}
+                      collisionPadding={16}
                       data-testid="move-to-folder-menu"
                       className="curio-overlay-shadow z-50 max-h-72 min-w-48 overflow-y-auto border border-[var(--color-line-strong)] bg-[var(--color-surface)] p-1 text-sm"
                     >
@@ -1568,7 +1567,8 @@ export function ArtifactPage({ me }: ArtifactPageProps) {
         <DropdownMenu.Portal>
           <DropdownMenu.Content
             align="start"
-            sideOffset={6}
+            sideOffset={8}
+            collisionPadding={16}
             data-testid="version-select-menu"
             className="curio-overlay-shadow z-50 max-h-80 w-72 overflow-y-auto border border-[var(--color-line-strong)] bg-[var(--color-surface)] p-1 text-sm"
           >
@@ -1627,19 +1627,20 @@ export function ArtifactPage({ me }: ArtifactPageProps) {
 
       <span className="workspace-toolbar__spacer" aria-hidden="true" />
 
-      {/* Reader actions: Focus, Review change, Share and the single More menu. */}
+      {/* Reader actions: Focus (Artifact view only), View (when in Review/Share), Review change,
+          Comments (with count + blue attention dot), Share and the single More menu. */}
       <div className="workspace-toolbar__actions">
-        <ToolbarButton
-          label={focusMode ? 'Exit focus' : 'Focus on artifact'}
-          title={focusMode ? 'Exit focus (f)' : 'Focus on artifact (f)'}
-          icon={focusMode ? <Minimize2 aria-hidden="true" /> : <Maximize2 aria-hidden="true" />}
-          testId="toolbar-focus"
-          variant="ghost"
-          pressed={focusMode}
-          onClick={() => (focusMode ? exitFocusMode() : setFocusMode(true))}
-        />
-
-        {artifact.public || artifact.role === null ? null : reviewViewOpen ? (
+        {inPageView === null ? (
+          <ToolbarButton
+            label={focusMode ? 'Exit focus' : 'Focus on artifact'}
+            title={focusMode ? 'Exit focus (f)' : 'Focus on artifact (f)'}
+            icon={focusMode ? <Minimize2 aria-hidden="true" /> : <Maximize2 aria-hidden="true" />}
+            testId="toolbar-focus"
+            variant="ghost"
+            pressed={focusMode}
+            onClick={() => (focusMode ? exitFocusMode() : setFocusMode(true))}
+          />
+        ) : (
           <ToolbarButton
             label="View artifact"
             icon={<Eye aria-hidden="true" />}
@@ -1647,7 +1648,9 @@ export function ArtifactPage({ me }: ArtifactPageProps) {
             testId="view-artifact-button"
             onClick={closeInPageView}
           />
-        ) : (
+        )}
+
+        {artifact.public || artifact.role === null || reviewViewOpen ? null : (
           <ToolbarButton
             label={reviewPrimary ? `Review change (${proposalCount} open)` : 'Review'}
             title="Review change"
@@ -1655,31 +1658,40 @@ export function ArtifactPage({ me }: ArtifactPageProps) {
             text={reviewPrimary ? 'Review change' : 'Review'}
             count={proposalCount}
             testId="proposals-button"
-            variant={reviewPrimary ? 'primary' : 'soft'}
+            variant={inPageView === null && reviewPrimary ? 'primary' : 'soft'}
             disabled={artifact.public}
             onClick={() => setProposalsOpen(true)}
           />
         )}
 
-        {canInvite ? (
-          shareViewOpen ? (
-            <ToolbarButton
-              label="View artifact"
-              icon={<Eye aria-hidden="true" />}
-              text="View"
-              testId="view-artifact-button"
-              onClick={closeInPageView}
-            />
-          ) : (
-            <ToolbarButton
-              label="Share"
-              icon={<Share2 aria-hidden="true" />}
-              text="Share"
-              testId="share-button"
-              variant={proposalCount === 0 ? 'primary' : 'soft'}
-              onClick={() => setShareOpen(true)}
-            />
-          )
+        {!artifact.public && artifact.role !== null && inPageView === null ? (
+          <ToolbarButton
+            label={`Comments${openCommentsCount > 0 ? ` (${openCommentsCount})` : ''}${needsCommentReply ? ' — needs your reply' : ''}`}
+            title={needsCommentReply ? 'Comments — unread reply or mention (c)' : 'Comments (c)'}
+            icon={<MessageSquare aria-hidden="true" />}
+            text="Comments"
+            count={openCommentsCount}
+            badge={
+              needsCommentReply ? (
+                <span className="workspace-toolbar__dot" data-testid="comments-attention-dot" aria-hidden="true" />
+              ) : undefined
+            }
+            testId="toolbar-comments-button"
+            variant="soft"
+            pressed={paneOpen}
+            onClick={() => (paneOpen ? sideRail?.close() : showPane('comments'))}
+          />
+        ) : null}
+
+        {canInvite && !shareViewOpen ? (
+          <ToolbarButton
+            label="Share"
+            icon={<Share2 aria-hidden="true" />}
+            text="Share"
+            testId="share-button"
+            variant={proposalCount === 0 ? 'primary' : 'soft'}
+            onClick={() => setShareOpen(true)}
+          />
         ) : null}
 
         <ToolbarMenuTrigger label="More workspace actions" testId="artifact-more-menu" />
@@ -1708,9 +1720,30 @@ export function ArtifactPage({ me }: ArtifactPageProps) {
                 open={proposalsOpen}
                 startInComposer={proposeIntent}
                 targetProposalId={proposalTargetId}
+                commentCount={openCommentsCount}
+                discussion={
+                  <Suspense fallback={<div className="p-2 text-xs text-[var(--color-muted)]">Loading comments…</div>}>
+                    <CommentRail
+                      slug={artifact.slug}
+                      comments={allComments}
+                      canComment={Boolean(canComment)}
+                      canReact={!artifact.public}
+                      canCancelAnyRun={canCancelAnyRun}
+                      currentUserEmail={me?.user?.email}
+                      isArtifactOwner={Boolean(artifact.owned)}
+                      agentProgress={Object.values(agentProgress)}
+                      onChange={() => {
+                        lastAnchorRef.current = null;
+                        if (isBoard) void refreshCommentsOnly(artifact.slug);
+                        else void load();
+                      }}
+                    />
+                  </Suspense>
+                }
+                {...(canInvite ? { onShare: () => setShareOpen(true) } : {})}
                 onOpenComments={() => {
                   closeInPageView();
-                  sideRail?.open('Comments', 'artifact:comments');
+                  showPane('comments');
                 }}
                 onOpenChange={(next) => {
                   setProposalsOpen(next);
@@ -2029,19 +2062,32 @@ export function ArtifactPage({ me }: ArtifactPageProps) {
         ) : null}
       </div>
 
-      {/* Right context pane: Comments and History share one segmented switch. */}
+      {/* Right context pane: Comments and History share one segmented switch with a direct hide button. */}
       {paneOpen && !artifact.public && sideRail?.target
         ? createPortal(
             <div className="workspace-pane" data-testid="workspace-pane">
-              <SegmentedSwitch
-                label="Artifact context"
-                value={paneTab}
-                onChange={showPane}
-                options={[
-                  { value: 'comments', label: `Comments ${openCommentsCount}`, icon: MessageSquare },
-                  { value: 'history', label: 'History', icon: History },
-                ]}
-              />
+              <div className="workspace-pane__bar">
+                <SegmentedSwitch
+                  label="Artifact context"
+                  value={paneTab}
+                  onChange={showPane}
+                  options={[
+                    { value: 'comments', label: `Comments ${openCommentsCount}`, icon: MessageSquare },
+                    { value: 'history', label: 'History', icon: History },
+                  ]}
+                />
+                <button
+                  type="button"
+                  onClick={() => sideRail?.close()}
+                  aria-label="Close comments and history pane"
+                  title="Close (c)"
+                  data-testid="pane-hide-button"
+                  data-touch-target
+                  className="btn btn-ghost btn-icon workspace-pane__hide"
+                >
+                  <X aria-hidden="true" />
+                </button>
+              </div>
               {paneTab === 'comments' ? (
                 <Suspense fallback={<div className="p-4 text-xs text-[var(--color-muted)]">Loading comments…</div>}>
                   <CommentRail

@@ -247,8 +247,8 @@ describe('Refined shell', () => {
     expect(layout).toMatch(/const NAV_ICON: Record<string, LucideIcon>/);
     expect(layout).toMatch(/const NAV_GROUP: Record<string, string> = \{\s*'\/': 'Library'/);
     expect(layout).toMatch(/aria-current=\{active \? 'page' : undefined\}/);
-    // The active destination owns the blue tint, never the primary action fill.
-    expect(layout).toMatch(/active\s*\? 'border-\[var\(--color-accent\)\] bg-\[var\(--color-tint\)\] font-medium text-\[var\(--color-accent\)\]'/);
+    // The active destination owns the borderless soft blue fill, never the primary action fill.
+    expect(layout).toMatch(/active\s*\? 'border-transparent bg-\[var\(--color-rail-active\)\] font-medium text-\[var\(--color-accent\)\]'/);
   });
 
   it('draws the one cool library rail at ~195px and ~66px collapsed', () => {

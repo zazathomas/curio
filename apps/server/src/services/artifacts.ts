@@ -234,7 +234,7 @@ export class ArtifactService {
     return this.reads.get(actor, slug, options);
   }
 
-  list(actor: Actor, query: ListQuery): Promise<{ items: ArtifactSummaryRow[]; nextCursor: string | null }> {
+  list(actor: Actor, query: ListQuery): Promise<{ items: ArtifactSummaryRow[]; nextCursor: string | null; total?: number }> {
     return this.reads.list(actor, query);
   }
 

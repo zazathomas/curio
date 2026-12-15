@@ -62,7 +62,7 @@ test.describe('Refined library at 390, 1024 and 1440', () => {
 
       await search.fill('Release brief');
       await expect(page.getByRole('link', { name: 'Release brief', exact: true })).toBeVisible();
-      await expect(page.getByTestId('library-count')).toContainText('1 artifacts');
+      await expect(page.getByTestId('library-count')).toContainText(/1 artifacts?/);
       await expect(page.getByTestId('library-count')).toContainText('1 shown');
       await expectNoHorizontalOverflow(page);
 
@@ -354,6 +354,139 @@ test.describe('Refined library at 390, 1024 and 1440', () => {
     await page.getByRole('button', { name: /Comments/ }).click();
     await expect(page.getByRole('region', { name: 'Comments' })).toBeVisible();
     await expect(page.locator('[data-rail-portal-target="inline"]')).toHaveCount(1);
+    await context.close();
+  });
+
+  test('rail resizes by dragging within limits, hides eyebrows when collapsed, keeps folder names readable, and aligns cards', async ({
+    browser,
+  }) => {
+    const context = await browser.newContext({ viewport: { width: 1440, height: 900 } });
+    const page = await context.newPage();
+    const { folderId, slugs } = await seedLibrary(context, 'refined-rail-resize@example.com');
+    expect(
+      (
+        await context.request.patch(`/api/v1/artifacts/${slugs[0]}/folder`, {
+          data: { folder_id: folderId },
+          headers: { origin: APP_ORIGIN },
+        })
+      ).ok(),
+    ).toBeTruthy();
+
+    await page.goto('/');
+    const nav = page.getByRole('navigation', { name: 'Primary' });
+    const handle = nav.getByTestId('nav-resize-handle');
+    await expect(handle).toBeVisible();
+
+    // Folder names inside the rail are not cut off by invisible hover icons.
+    const folderLabel = nav.locator(`[data-folder-id="${folderId}"] span.truncate`).first();
+    await expect(folderLabel).toHaveText('Release notes');
+    const folderClip = await folderLabel.evaluate((el) => el.scrollWidth - el.clientWidth);
+    expect(folderClip).toBeLessThanOrEqual(1);
+
+    // Drag the resize handle forward, verify clamping at 360px, persistence across reload, and reset on dblclick.
+    const box = await handle.boundingBox();
+    expect(box).not.toBeNull();
+    await page.mouse.move(box!.x + box!.width / 2, box!.y + 120);
+    await page.mouse.down();
+    await page.mouse.move(box!.x + 110, box!.y + 120);
+    await page.mouse.up();
+    const widened = (await nav.boundingBox())?.width ?? 0;
+    expect(widened).toBeGreaterThanOrEqual(280);
+    expect(widened).toBeLessThanOrEqual(360);
+
+    await page.reload();
+    await expect.poll(async () => (await nav.boundingBox())?.width ?? 0).toBeGreaterThanOrEqual(280);
+
+    // Double-click resets to the default 195px width.
+    await handle.dblclick();
+    await expect.poll(async () => (await nav.boundingBox())?.width ?? 0).toBeLessThanOrEqual(205);
+
+    // Collapsing hides the Workspace/Folders eyebrows completely while keeping the Curio logo visible.
+    await nav.getByTestId('nav-collapse-toggle').click();
+    const visibleEyebrows = await nav
+      .locator('.eyebrow')
+      .evaluateAll((nodes) => nodes.filter((node) => getComputedStyle(node).display !== 'none').length);
+    expect(visibleEyebrows).toBe(0);
+    await expect(nav.getByTestId('nav-brand-logo')).toBeVisible();
+    await nav.getByTestId('nav-collapse-toggle').click();
+
+    // Templates sits right after Starred in the rail, and secondary scopes live inside Filters.
+    const railLabels = await nav
+      .locator('#primary-nav-list a')
+      .evaluateAll((links) => links.map((link) => link.textContent?.replace(/\d+$/, '').trim()));
+    expect(railLabels.slice(0, 4)).toEqual(['All artifacts', 'Starred', 'Templates', 'Shared']);
+    await expect(page.locator('#gallery-scope')).toHaveCount(0);
+    await page.getByTestId('gallery-filters-toggle').click();
+    await expect(page.getByRole('group', { name: 'Filter by scope' })).toBeVisible();
+    await page.keyboard.press('Escape');
+
+    // Card title, type/version line, and folder badge align on the same 16px left edge, and
+    // each dynamic HTML thumbnail previews real content from the artifact.
+    const card = page.getByTestId(`artifact-card-${slugs[0]}`);
+    await expect(card.getByTestId('artifact-artwork')).toContainText('Release brief');
+    const csvCard = page.getByTestId(`artifact-card-${slugs[1]}`);
+    await expect(csvCard.getByTestId('artifact-artwork')).toContainText('name');
+    await expect(csvCard.getByTestId('artifact-artwork')).toContainText('row');
+    const alignment = await card.evaluate((node) => {
+      const cardLeft = node.getBoundingClientRect().left;
+      const nameLeft = node.querySelector('.filecard-name')!.getBoundingClientRect().left - cardLeft;
+      const subLeft = node.querySelector('.filecard-sub')!.getBoundingClientRect().left - cardLeft;
+      const badgeLeft = node.querySelector('.filecard-badges')!.getBoundingClientRect().left - cardLeft;
+      return { nameLeft: Math.round(nameLeft), subLeft: Math.round(subLeft), badgeLeft: Math.round(badgeLeft) };
+    });
+    expect(alignment.nameLeft).toBeGreaterThanOrEqual(14);
+    expect(Math.abs(alignment.nameLeft - alignment.subLeft)).toBeLessThanOrEqual(1);
+    expect(Math.abs(alignment.nameLeft - alignment.badgeLeft)).toBeLessThanOrEqual(1);
+    await context.close();
+  });
+
+  test('paginates at 10 per page with Previous/Next while search indexes all pages', async ({ browser }) => {
+    const context = await browser.newContext({ viewport: { width: 1440, height: 900 } });
+    const page = await context.newPage();
+    await signIn(context, 'refined-pagination@example.com');
+
+    // Seed 12 artifacts so page 1 has 10 and page 2 has 2 (oldest two live on page 2).
+    const oldest = await createArtifact(context.request, {
+      title: 'Zebra archive needle',
+      type: 'text/markdown',
+      content: '# Zebra archive\n\nDeep index searchable body.\n',
+    });
+    for (let i = 1; i <= 11; i += 1) {
+      await createArtifact(context.request, {
+        title: `Paged artifact ${String(i).padStart(2, '0')}`,
+        type: 'text/plain',
+        content: `Item ${i}`,
+      });
+    }
+
+    await page.goto('/');
+    await expect(page.getByTestId('library-count')).toContainText('12 artifacts');
+    await expect(page.getByTestId(/^artifact-card-/)).toHaveCount(10);
+    await expect(page.getByTestId('gallery-range')).toHaveText('Showing 1–10 of 12');
+    await expect(page.getByTestId('gallery-page-indicator')).toHaveText('Page 1 of 2');
+    await expect(page.getByTestId('gallery-prev-page')).toBeDisabled();
+    await expect(page.getByTestId('gallery-next-page')).toBeEnabled();
+    await expect(page.getByTestId(`artifact-card-${oldest.slug}`)).toHaveCount(0);
+
+    // Next page advances to ?page=2 and displays the remaining 2 items including the oldest.
+    await page.getByTestId('gallery-next-page').click();
+    await expect(page).toHaveURL(/\?page=2$/);
+    await expect(page.getByTestId(/^artifact-card-/)).toHaveCount(2);
+    await expect(page.getByTestId('gallery-range')).toHaveText('Showing 11–12 of 12');
+    await expect(page.getByTestId('gallery-page-indicator')).toHaveText('Page 2 of 2');
+    await expect(page.getByTestId('gallery-next-page')).toBeDisabled();
+    await expect(page.getByTestId(`artifact-card-${oldest.slug}`)).toBeVisible();
+
+    // Previous returns to page 1.
+    await page.getByTestId('gallery-prev-page').click();
+    await expect(page).not.toHaveURL(/page=2/);
+    await expect(page.getByTestId(/^artifact-card-/)).toHaveCount(10);
+
+    // Search from page 1 finds the artifact that sits on page 2 (full-index search).
+    await page.getByLabel('Search artifacts').fill('Zebra archive');
+    await expect(page.getByTestId(`artifact-card-${oldest.slug}`)).toBeVisible();
+    await expect(page.getByTestId(/^artifact-card-/)).toHaveCount(1);
+    await expect(page.getByTestId('gallery-pagination')).toHaveCount(0);
     await context.close();
   });
 });

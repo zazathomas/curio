@@ -378,4 +378,37 @@ test.describe('Markdown HTML sanitization (UI-1, SEC-8)', () => {
     });
     expect(containment).toEqual({ position: 'relative', zIndex: '0', isolation: 'isolate', contain: 'layout style' });
   });
+
+  test('typing "/" then Enter in the Markdown editor applies the selected formatting without leaving "/" behind', async ({
+    page,
+    context,
+  }) => {
+    await signIn(context, 'md-slash-enter@example.com');
+    const artifact = await createArtifact(context.request, {
+      title: 'Slash command Enter test',
+      type: 'text/markdown',
+      content: 'Intro paragraph\n',
+    });
+
+    await page.goto(`/a/${artifact.slug}`);
+    await page.getByTestId('artifact-more-menu').click();
+    await page.getByTestId('enter-edit-mode').click();
+
+    const editor = page.getByTestId('markdown-collab-editor');
+    await expect(editor).toBeVisible();
+    await editor.click();
+    await page.keyboard.press('End');
+    await page.keyboard.press('Enter');
+    await page.keyboard.type('/');
+
+    const menu = page.getByTestId('slash-menu');
+    await expect(menu).toBeVisible();
+    // Press Enter to pick Heading 1 (first item), then type heading text.
+    await page.keyboard.press('Enter');
+    await expect(menu).toHaveCount(0);
+    await page.keyboard.type('Fresh Heading');
+
+    await expect(editor.locator('h1')).toHaveText('Fresh Heading');
+    await expect(editor).not.toContainText('/');
+  });
 });

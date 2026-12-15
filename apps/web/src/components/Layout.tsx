@@ -11,6 +11,7 @@ import {
   Inbox,
   Layers,
   LayoutGrid,
+  LayoutTemplate,
   LogOut,
   Menu,
   Monitor,
@@ -64,6 +65,8 @@ interface SideRailAPI {
   /** Open the side rail (comments, ...) with a title and an optional owner key. */
   open: (title: string, owner?: string | null) => void;
   close: () => void;
+  /** Temporarily hide the rail (e.g. while an in-page Review/Share view takes the stage) without losing its state or stealing focus. */
+  setSuspended: (suspended: boolean) => void;
   /** True while the rail is open (inline aside on lg+, drawer below lg). */
   isOpen: boolean;
   /** Owner key passed to `open()` (lets pages tell "is this my rail?"). */
@@ -102,12 +105,22 @@ export function useArtifactHeader(): ArtifactHeaderAPI {
 /* Library rail extras: pages portal folder navigation into the rail.  */
 /* ------------------------------------------------------------------ */
 
+export interface WorkspaceCounts {
+  all?: number;
+  starred?: number;
+  templates?: number;
+  shared?: number;
+  review?: number;
+}
+
 interface NavRailExtrasAPI {
   /** DOM node a page portals extra rail content into (null until mounted). */
   target: HTMLElement | null;
+  /** Update the workspace filter counts shown along the right edge of the rail. */
+  updateCounts: (patch: WorkspaceCounts) => void;
 }
 
-const NavRailExtrasContext = createContext<NavRailExtrasAPI>({ target: null });
+const NavRailExtrasContext = createContext<NavRailExtrasAPI>({ target: null, updateCounts: () => {} });
 
 /**
  * Portal page-specific navigation (the library's folders) into the desktop rail,
@@ -150,6 +163,7 @@ interface NavItem {
 const NAV_ICON: Record<string, LucideIcon> = {
   '/': LayoutGrid,
   '/?starred=1': Star,
+  '/?scope=templates': LayoutTemplate,
   '/?scope=shared': Users,
   '/inbox': Inbox,
   '/settings': Settings,
@@ -160,6 +174,7 @@ const NAV_ICON: Record<string, LucideIcon> = {
 const NAV_GROUP: Record<string, string> = {
   '/': 'Library',
   '/?starred=1': 'Library',
+  '/?scope=templates': 'Library',
   '/?scope=shared': 'Library',
   '/inbox': 'Review',
   '/settings': 'Workspace',
@@ -179,6 +194,7 @@ function useNavItems(): NavItem[] {
     () => [
       { to: '/', label: 'All artifacts' },
       { to: '/?starred=1', label: 'Starred' },
+      { to: '/?scope=templates', label: 'Templates' },
       { to: '/?scope=shared', label: 'Shared' },
       { to: '/inbox', label: 'In review' },
     ],
@@ -214,6 +230,46 @@ export function isNavActive(pathname: string, to: string, search: string): boole
 
 /** localStorage key for the desktop nav rail's collapsed state. */
 const NAV_COLLAPSED_KEY = 'curio.nav.collapsed';
+/** localStorage key and bounds (px) for the user-resized desktop nav rail width. */
+const NAV_WIDTH_KEY = 'curio.nav.width';
+const NAV_MIN_WIDTH = 176;
+const NAV_MAX_WIDTH = 360;
+const NAV_DEFAULT_WIDTH = 195;
+
+function clampNavWidth(width: number): number {
+  return Math.max(NAV_MIN_WIDTH, Math.min(NAV_MAX_WIDTH, Math.round(width)));
+}
+
+function readNavWidth(): number | null {
+  try {
+    const raw = window.localStorage.getItem(NAV_WIDTH_KEY);
+    if (!raw) return null;
+    const parsed = Number(raw);
+    return Number.isFinite(parsed) ? clampNavWidth(parsed) : null;
+  } catch {
+    return null;
+  }
+}
+
+function writeNavWidth(width: number | null): void {
+  try {
+    if (width === null) window.localStorage.removeItem(NAV_WIDTH_KEY);
+    else window.localStorage.setItem(NAV_WIDTH_KEY, String(clampNavWidth(width)));
+  } catch {
+    /* Storage unavailable: the resize still works for this page load. */
+  }
+}
+
+function useNavWidth(): [number | null, (next: number | null) => void] {
+  const [width, setWidth] = useState<number | null>(readNavWidth);
+  useEffect(() => {
+    writeNavWidth(width);
+  }, [width]);
+  const update = useCallback((next: number | null) => {
+    setWidth(next === null ? null : clampNavWidth(next));
+  }, []);
+  return [width, update];
+}
 
 function readNavCollapsed(): boolean {
   try {
@@ -301,9 +357,17 @@ export function Layout({
     owner: null,
   });
   const [railTarget, setRailTarget] = useState<HTMLElement | null>(null);
+  const [railSuspended, setRailSuspended] = useState(false);
   const [artifactHeaderTarget, setArtifactHeaderTarget] = useState<HTMLElement | null>(null);
   const [navRailExtrasTarget, setNavRailExtrasTarget] = useState<HTMLElement | null>(null);
-  const navRailExtrasAPI = useMemo<NavRailExtrasAPI>(() => ({ target: navRailExtrasTarget }), [navRailExtrasTarget]);
+  const [workspaceCounts, setWorkspaceCounts] = useState<WorkspaceCounts>({});
+  const updateCounts = useCallback((patch: WorkspaceCounts) => {
+    setWorkspaceCounts((current) => ({ ...current, ...patch }));
+  }, []);
+  const navRailExtrasAPI = useMemo<NavRailExtrasAPI>(
+    () => ({ target: navRailExtrasTarget, updateCounts }),
+    [navRailExtrasTarget, updateCounts],
+  );
   const isArtifactFullView = /^\/a\/[^/]+(?:\/v\/\d+)?$/.test(location.pathname);
   const artifactHeaderAPI = useMemo<ArtifactHeaderAPI>(
     () => ({ target: isArtifactFullView ? artifactHeaderTarget : null, active: isArtifactFullView }),
@@ -316,6 +380,7 @@ export function Layout({
 
   const railOpen = sideRailOpen ?? internalRail.open;
   const railTitle = sideRailTitle ?? internalRail.title;
+  const showInlineAside = railOpen && inlineRail && !railSuspended;
   const setRailOpen = useCallback(
     (open: boolean) => {
       setInternalRail((current) => ({ ...current, open }));
@@ -336,11 +401,12 @@ export function Layout({
         setInternalRail((current) => ({ ...current, open: false }));
         onSideRailOpenChange?.(false);
       },
+      setSuspended: (suspended: boolean) => setRailSuspended(suspended),
       isOpen: railOpen,
       owner: internalRail.open ? internalRail.owner : null,
-      target: railOpen ? railTarget : null,
+      target: railOpen && !railSuspended ? railTarget : null,
     }),
-    [railOpen, internalRail, railTarget, onSideRailOpenChange],
+    [railOpen, railSuspended, internalRail, railTarget, onSideRailOpenChange],
   );
 
   /* Restore focus to the rail's trigger whenever the rail closes. */
@@ -359,8 +425,44 @@ export function Layout({
   /* Close the rail and mobile drawer when navigating (the artifact context changed). */
   useEffect(() => {
     setInternalRail((current) => ({ ...current, open: false, owner: null }));
+    setRailSuspended(false);
     setNavOpen(false);
   }, [location.pathname]);
+
+  /* Workspace filter counts for the desktop rail (summary queries only, never artifact bodies). */
+  useEffect(() => {
+    if (!me || isArtifactFullView) return;
+    let active = true;
+    void Promise.allSettled([
+      api.listArtifacts({ scope: 'mine', limit: 1, offset: 0 }),
+      api.listArtifacts({ scope: 'mine', starred: true, limit: 1, offset: 0 }),
+      api.listArtifacts({ scope: 'templates', limit: 1, offset: 0 }),
+      api.listArtifacts({ scope: 'shared', limit: 1, offset: 0 }),
+      api.inbox({ limit: 50 }),
+    ]).then(([mineRes, starredRes, templatesRes, sharedRes, inboxRes]) => {
+      if (!active) return;
+      const patch: WorkspaceCounts = {};
+      if (mineRes.status === 'fulfilled') {
+        patch.all = mineRes.value.total ?? mineRes.value.artifacts.length;
+      }
+      if (starredRes.status === 'fulfilled') {
+        patch.starred = starredRes.value.total ?? starredRes.value.artifacts.length;
+      }
+      if (templatesRes.status === 'fulfilled') {
+        patch.templates = templatesRes.value.total ?? templatesRes.value.artifacts.length;
+      }
+      if (sharedRes.status === 'fulfilled') {
+        patch.shared = sharedRes.value.total ?? sharedRes.value.artifacts.length;
+      }
+      if (inboxRes.status === 'fulfilled') {
+        patch.review = inboxRes.value.items.length;
+      }
+      setWorkspaceCounts((current) => ({ ...current, ...patch }));
+    });
+    return () => {
+      active = false;
+    };
+  }, [me, isArtifactFullView, location.pathname]);
 
   /* Live pending-confirmation count (UI-UX U2), rendered on the In review link: the single
      queue, since the standalone Confirmations list was retired. It counts live HL-2 requests
@@ -432,6 +534,33 @@ export function Layout({
 
   const navItems = useNavItems();
   const [navCollapsed, toggleNavCollapsed] = useNavCollapsed();
+  const [navWidth, setNavWidth] = useNavWidth();
+  const [navResizing, setNavResizing] = useState(false);
+
+  const startNavResize = useCallback(
+    (event: React.PointerEvent<HTMLDivElement>) => {
+      if (navCollapsed) return;
+      event.preventDefault();
+      const handle = event.currentTarget;
+      handle.setPointerCapture?.(event.pointerId);
+      const startX = event.clientX;
+      const startWidth = navRailRef.current?.getBoundingClientRect().width ?? navWidth ?? NAV_DEFAULT_WIDTH;
+      setNavResizing(true);
+      const onMove = (moveEvent: PointerEvent): void => {
+        setNavWidth(clampNavWidth(startWidth + (moveEvent.clientX - startX)));
+      };
+      const onStop = (): void => {
+        setNavResizing(false);
+        window.removeEventListener('pointermove', onMove);
+        window.removeEventListener('pointerup', onStop);
+        window.removeEventListener('pointercancel', onStop);
+      };
+      window.addEventListener('pointermove', onMove);
+      window.addEventListener('pointerup', onStop);
+      window.addEventListener('pointercancel', onStop);
+    },
+    [navCollapsed, navWidth, setNavWidth],
+  );
   /* Primary nav is a signed-in surface (WEB-8): anonymous visitors only get the brand
      mark and the Sign in action, never the nav rail or the hamburger. */
   const showPrimaryNav = me !== null;
@@ -527,8 +656,10 @@ export function Layout({
           data-artifact-full-content={isArtifactFullView ? 'true' : undefined}
           className={
             isArtifactFullView
-              ? 'flex w-full flex-1 items-stretch gap-0 pr-0 min-[900px]:gap-[26px] min-[900px]:pr-[26px]'
-              : 'flex w-full flex-1 items-start gap-[26px]'
+              ? showInlineAside
+                ? 'flex w-full flex-1 items-start gap-0 pr-0 min-[900px]:gap-[26px] min-[900px]:pr-[26px]'
+                : 'flex w-full flex-1 items-stretch'
+              : 'flex w-full flex-1 items-start'
           }
         >
           {/* Refined navigation rail (desktop ≥900px): wordmark + collapse toggle, the four
@@ -538,17 +669,18 @@ export function Layout({
           <nav
             aria-label="Primary"
             data-app-nav
-            className="group sticky top-0 hidden h-dvh max-h-dvh w-[195px] shrink-0 flex-col self-start overflow-y-auto border-r border-[var(--color-line)] px-4 pb-[18px] pt-[26px] transition-[width] duration-150 max-[1130px]:w-[176px] max-[1130px]:px-[11px] max-[1130px]:pt-5 data-collapsed:px-2 data-collapsed:w-[66px] data-collapsed:max-[1130px]:w-[66px] min-[900px]:flex curio-scrollbar motion-reduce:transition-none"
+            className="group sticky top-0 hidden h-dvh max-h-dvh w-[195px] shrink-0 flex-col self-start overflow-y-auto overflow-x-hidden border-r border-[var(--color-line)] px-4 pb-[18px] pt-[26px] transition-[width] duration-150 max-[1130px]:w-[176px] max-[1130px]:px-[11px] max-[1130px]:pt-5 data-collapsed:px-2 data-collapsed:w-[66px] data-collapsed:max-[1130px]:w-[66px] min-[900px]:flex curio-scrollbar motion-reduce:transition-none"
             data-testid="primary-nav-rail"
             data-region="rail"
             data-collapsed={navCollapsed ? 'true' : undefined}
+            data-resizing={navResizing ? 'true' : undefined}
             ref={navRailRef}
             tabIndex={-1}
-            // The collapsed strip is a fixed 66px at every width, independent of the
-            // responsive expanded width; inline style keeps the media rule from winning.
-            style={navCollapsed ? { width: '66px' } : undefined}
+            // The collapsed strip is a fixed 66px at every width; when expanded and user-resized,
+            // honour the clamped drag width.
+            style={navCollapsed ? { width: '66px' } : navWidth !== null ? { width: `${navWidth}px` } : undefined}
           >
-            <div className="mb-[18px] flex items-center justify-between gap-2 group-data-collapsed:justify-center">
+            <div className="mb-[18px] flex items-center justify-between gap-2 group-data-collapsed:flex-col group-data-collapsed:items-center group-data-collapsed:gap-2">
               <BrandMark name={brandName} logoUrl={branding?.logo_url} />
               <button
                 type="button"
@@ -570,19 +702,34 @@ export function Layout({
 
             <p className="eyebrow mx-[9px] mb-[10px] mt-8 group-data-collapsed:hidden">Workspace</p>
             <ul id="primary-nav-list" className="flex flex-col gap-0.5">
-              {navItems.map((item, index) => (
-                <li key={item.to}>
-                  <IndexNavLink
-                    to={item.to}
-                    label={item.label}
-                    index={index + 1}
-                    active={isNavActive(location.pathname, item.to, location.search)}
-                    pendingCount={item.to === '/inbox' ? pendingCount : 0}
-                    collapsed={navCollapsed}
-                    showTestId
-                  />
-                </li>
-              ))}
+              {navItems.map((item, index) => {
+                const count =
+                  item.to === '/'
+                    ? workspaceCounts.all
+                    : item.to === '/?starred=1'
+                      ? workspaceCounts.starred
+                      : item.to === '/?scope=templates'
+                        ? workspaceCounts.templates
+                        : item.to === '/?scope=shared'
+                          ? workspaceCounts.shared
+                          : item.to === '/inbox'
+                            ? workspaceCounts.review
+                            : undefined;
+                return (
+                  <li key={item.to}>
+                    <IndexNavLink
+                      to={item.to}
+                      label={item.label}
+                      index={index + 1}
+                      active={isNavActive(location.pathname, item.to, location.search)}
+                      pendingCount={item.to === '/inbox' ? pendingCount : 0}
+                      itemCount={count}
+                      collapsed={navCollapsed}
+                      showTestId
+                    />
+                  </li>
+                );
+              })}
             </ul>
 
             <p className="eyebrow mx-[9px] mb-[10px] mt-8 group-data-collapsed:hidden">Folders</p>
@@ -603,6 +750,40 @@ export function Layout({
                 authSource={authSource}
                 onSignOut={onSignOut}
                 className="mt-auto px-1 pb-1 pt-5"
+              />
+            ) : null}
+
+            {/* Drag handle on the rail's right edge to widen/narrow between 176px and 360px. */}
+            {!navCollapsed ? (
+              <div
+                role="separator"
+                aria-orientation="vertical"
+                aria-label="Resize navigation sidebar"
+                aria-valuemin={NAV_MIN_WIDTH}
+                aria-valuemax={NAV_MAX_WIDTH}
+                aria-valuenow={navWidth ?? NAV_DEFAULT_WIDTH}
+                tabIndex={0}
+                title="Drag to resize navigation (double-click to reset)"
+                data-testid="nav-resize-handle"
+                onPointerDown={startNavResize}
+                onDoubleClick={() => setNavWidth(null)}
+                onKeyDown={(event) => {
+                  const base = navRailRef.current?.getBoundingClientRect().width ?? navWidth ?? NAV_DEFAULT_WIDTH;
+                  if (event.key === 'ArrowRight') {
+                    event.preventDefault();
+                    setNavWidth(base + 16);
+                  } else if (event.key === 'ArrowLeft') {
+                    event.preventDefault();
+                    setNavWidth(base - 16);
+                  } else if (event.key === 'Home') {
+                    event.preventDefault();
+                    setNavWidth(NAV_MIN_WIDTH);
+                  } else if (event.key === 'End') {
+                    event.preventDefault();
+                    setNavWidth(NAV_MAX_WIDTH);
+                  }
+                }}
+                className="nav-resize-handle"
               />
             ) : null}
           </nav>
@@ -626,8 +807,9 @@ export function Layout({
           </main>
 
           {/* Comment rail as the Refined context-pane card: paper surface, hairline frame,
-              4px corners, 18px padding, 26px clear of the canvas (the row gap). */}
-          {railOpen && inlineRail ? (
+              4px corners, 18px padding, 26px clear of the canvas (the row gap). Hidden while
+              an in-page Review or Share view owns the workspace stage. */}
+          {showInlineAside ? (
             <aside
               data-comment-rail
               data-context-pane
@@ -636,7 +818,7 @@ export function Layout({
               ref={railRef}
               tabIndex={-1}
               aria-label={railTitle}
-              className="hidden w-[29%] min-w-[270px] max-w-[38rem] shrink-0 rounded-[var(--radius-control)] border border-[var(--color-line)] bg-[var(--color-surface)] p-[18px] min-[900px]:block"
+              className="hidden w-[29%] min-w-[270px] max-w-[38rem] shrink-0 rounded-[var(--radius-control)] border border-[var(--color-line)] bg-[var(--color-surface)] p-[18px] self-start sticky top-[76px] my-4 max-h-[calc(100dvh-5.5rem)] overflow-y-auto curio-scrollbar min-[900px]:block"
             >
               <div ref={setRailTarget} className="min-h-0" data-rail-portal-target="inline" />
             </aside>
@@ -648,7 +830,7 @@ export function Layout({
             on the open → false transition instead of an abrupt unmount. */}
         {!inlineRail && railTitle ? (
           <SideRailDrawer
-            open={railOpen}
+            open={railOpen && !railSuspended}
             title={railTitle}
             onClose={() => setRailOpen(false)}
             setRailNode={(node) => {
@@ -656,22 +838,6 @@ export function Layout({
             }}
             setPortalTarget={setRailTarget}
           />
-        ) : null}
-
-        {!isArtifactFullView ? (
-        <footer
-          data-app-footer
-          data-print-hide
-          className="safe-bottom border-t border-[var(--color-line)] px-4 py-4 font-mono text-xs text-[var(--color-muted)]"
-        >
-          <div className="mx-auto flex w-full flex-wrap items-center gap-2">
-            <span>{brandName} — agent artifacts platform</span>
-            <span aria-hidden="true">·</span>
-            <span>Local-first, self-hosted, no third-party requests.</span>
-            <kbd className="ml-auto border border-[var(--color-line)] px-1.5 py-0.5">F6</kbd>
-            <span>cycles regions</span>
-          </div>
-        </footer>
         ) : null}
       </div>
     </SideRailContext.Provider>
@@ -692,14 +858,16 @@ function BrandMark({ name, logoUrl }: { name: string; logoUrl?: string | undefin
     <Link
       to="/"
       aria-label={name}
-      className="flex min-w-0 items-center gap-2 text-[var(--color-ink)] group-data-collapsed:hidden"
+      title={name}
+      data-testid="nav-brand-logo"
+      className="flex min-w-0 items-center gap-2 text-[var(--color-ink)] group-data-collapsed:justify-center"
     >
       {safeLogo ? (
         <img
           src={safeLogo}
           alt=""
           data-testid="custom-brand-logo"
-          className="h-[31px] w-auto max-w-[120px] shrink-0 object-contain"
+          className="h-[31px] w-auto max-w-[120px] shrink-0 object-contain group-data-collapsed:max-w-[36px]"
         />
       ) : (
         <span className="grid h-[31px] w-[31px] shrink-0 place-items-center rounded-[var(--radius-control)] bg-[var(--color-primary)] text-[var(--color-on-primary)]">
@@ -707,11 +875,12 @@ function BrandMark({ name, logoUrl }: { name: string; logoUrl?: string | undefin
         </span>
       )}
       <span
-        className={
+        data-collapsed-hide
+        className={`${
           custom
             ? 'truncate font-mono text-[15px] tracking-tight'
             : 'truncate font-mono text-[22px] lowercase leading-none tracking-[-0.075em]'
-        }
+        } group-data-collapsed:hidden`}
         style={custom ? undefined : { fontWeight: 720 }}
       >
         {name}
@@ -736,6 +905,7 @@ function IndexNavLink({
   index,
   active,
   pendingCount,
+  itemCount,
   onNavigate,
   showTestId = false,
   collapsed = false,
@@ -745,6 +915,7 @@ function IndexNavLink({
   index: number;
   active: boolean;
   pendingCount?: number;
+  itemCount?: number | undefined;
   onNavigate?: () => void;
   showTestId?: boolean;
   collapsed?: boolean;
@@ -765,7 +936,7 @@ function IndexNavLink({
         collapsed ? 'justify-center rounded-[var(--radius-control)] px-0' : 'gap-2.5 rounded-[var(--radius-control)] px-2.5'
       } ${
         active
-          ? 'border-[var(--color-accent)] bg-[var(--color-tint)] font-medium text-[var(--color-accent)]'
+          ? 'border-transparent bg-[var(--color-rail-active)] font-medium text-[var(--color-accent)]'
           : 'border-transparent text-[var(--color-ink-soft)] hover:bg-[var(--color-surface-hover)] hover:text-[var(--color-ink)] focus-visible:bg-[var(--color-surface-hover)]'
       }`}
     >
@@ -791,6 +962,14 @@ function IndexNavLink({
             {pendingCount}
           </span>
         )
+      ) : !collapsed && itemCount !== undefined ? (
+        <span
+          aria-hidden="true"
+          className="ml-auto font-mono text-[11px] text-[var(--color-muted)]"
+          data-testid={showTestId ? `nav-count-${index}` : undefined}
+        >
+          {itemCount}
+        </span>
       ) : null}
     </Link>
   );
@@ -840,7 +1019,7 @@ function AccountMenu({
             className="flex w-full min-h-10 items-center gap-2 rounded-[var(--radius-control)] px-1 py-1 text-left hover:bg-[var(--color-surface-hover)] data-[state=open]:bg-[var(--color-surface-hover)] group-data-collapsed:justify-center"
           >
             <Avatar name={displayName} email={email} />
-            <span className="min-w-0 flex-1 group-data-collapsed:hidden">
+            <span data-collapsed-hide className="min-w-0 flex-1 group-data-collapsed:hidden">
               <span className="block truncate text-[13px] font-medium text-[var(--color-ink)]">{displayName}</span>
               <span className="block font-mono text-[10px] uppercase tracking-[0.12em] text-[var(--color-faint)]">
                 {isOperator ? 'Operator' : 'Member'}
