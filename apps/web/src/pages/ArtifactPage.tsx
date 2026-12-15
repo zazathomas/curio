@@ -1168,7 +1168,7 @@ export function ArtifactPage({ me }: ArtifactPageProps) {
 
       {/* Title + version: one truncating mono line; every secondary artifact action stays behind
           the chevron or the More trigger so a long title can never push the actions off row. */}
-        <div className="workspace-toolbar__title-group">
+        <div className="workspace-toolbar__title-group" style={{ minWidth: '7.5rem' }}>
           <h1
             className="workspace-toolbar__title"
             title={artifact.title}
