@@ -90,13 +90,12 @@ export function describeBrokenChain(result: AuditVerifyResponse): { headline: st
 /** Refined console primitives: shared button/field shapes from styles.css + console.css. */
 const BUTTON_PRIMARY = 'btn btn-primary';
 const BUTTON_DEFAULT = 'btn btn-soft border border-[var(--color-line)] bg-[var(--color-surface)]';
-const BUTTON_DANGER =
-  'btn border border-[var(--color-danger)] bg-[var(--color-danger)] px-3 py-1.5 font-medium text-[var(--color-danger-ink)]';
+const BUTTON_DANGER = 'btn btn-danger';
 const BUTTON_DANGER_OUTLINE = 'btn btn-soft border border-[var(--color-danger)] text-[var(--color-danger)]';
 const INPUT = 'console-input';
 const SEARCH_INPUT = 'console-input console-input-search';
-const BUTTON_SMALL = 'btn btn-ghost border border-[var(--color-line)] bg-[var(--color-surface)]';
-const BUTTON_SMALL_DANGER = 'btn btn-ghost border border-[var(--color-danger)] text-[var(--color-danger)]';
+const BUTTON_SMALL = 'btn btn-ghost btn-sm border border-[var(--color-line)] bg-[var(--color-surface)]';
+const BUTTON_SMALL_DANGER = 'btn btn-ghost btn-sm border border-[var(--color-danger)] text-[var(--color-danger)]';
 
 type NoticeTone = 'success' | 'danger';
 
@@ -123,11 +122,7 @@ function LoadError({ message, onRetry, testId }: { message: string; onRetry: () 
       className="console-feedback flex flex-wrap items-center gap-2 border border-[var(--color-danger)] bg-[var(--color-danger-soft)] px-3 py-2 text-sm text-[var(--color-danger)]"
     >
       <span>{message}</span>
-      <button
-        type="button"
-        onClick={onRetry}
-        className="border border-[var(--color-danger)] bg-[var(--color-surface)] px-2 py-1 text-xs font-medium text-[var(--color-danger)] hover:bg-[var(--color-surface-hover)]"
-      >
+      <button type="button" onClick={onRetry} className={BUTTON_SMALL_DANGER}>
         Retry
       </button>
     </div>
@@ -1104,7 +1099,7 @@ export function AdminPage({ me }: AdminPageProps) {
           data-testid="admin-load-error"
         >
           <span>{loadError}</span>
-          <button type="button" onClick={() => void refresh()} className="btn btn-soft border border-[var(--color-danger)] text-[var(--color-danger)]">
+          <button type="button" onClick={() => void refresh()} className={BUTTON_SMALL_DANGER}>
             Retry
           </button>
         </div>
@@ -1366,30 +1361,34 @@ export function AdminPage({ me }: AdminPageProps) {
           <p className="console-hint mt-0.5">
             The name and banner appear in the header and on the sign-in page for everyone.
           </p>
-          <div className="mt-2 grid gap-2 text-sm md:grid-cols-3">
-            <label className="console-label" htmlFor="brand-name">
-              Name
+          <div className="mt-2 grid items-start gap-2 text-sm md:grid-cols-3">
+            <div className="console-field">
+              <label className="console-label" htmlFor="brand-name">
+                Name
+              </label>
               <input
                 id="brand-name"
                 value={brandNameDraft}
                 onChange={(event) => setBrandNameDraft(event.target.value)}
                 placeholder="Curio"
-                className="console-input mt-1"
+                className="console-input"
               />
-            </label>
-            <label className="console-label" htmlFor="brand-banner-text">
-              Banner text (empty hides it)
+            </div>
+            <div className="console-field">
+              <label className="console-label" htmlFor="brand-banner-text">
+                Banner text (empty hides it)
+              </label>
               <input
                 id="brand-banner-text"
                 value={brandBannerTextDraft}
                 onChange={(event) => setBrandBannerTextDraft(event.target.value)}
                 placeholder="INTERNAL — Engineering"
                 maxLength={200}
-                className="console-input mt-1"
+                className="console-input"
               />
-            </label>
-            <div className="console-label">
-              <label className="block" htmlFor="brand-banner-tone">
+            </div>
+            <div className="console-field">
+              <label className="console-label" htmlFor="brand-banner-tone">
                 Banner tone
               </label>
               <CurioSelect
@@ -1402,31 +1401,35 @@ export function AdminPage({ me }: AdminPageProps) {
                   { value: 'info', label: 'info' },
                   { value: 'warning', label: 'warning' },
                 ]}
-                className="mt-1 w-full font-normal"
+                className="w-full"
               />
             </div>
-            <label className="console-label" htmlFor="brand-logo-url">
-              Custom logo URL (optional)
+            <div className="console-field">
+              <label className="console-label" htmlFor="brand-logo-url">
+                Custom logo URL (optional)
+              </label>
               <input
                 id="brand-logo-url"
                 value={brandLogoUrlDraft}
                 onChange={(event) => setBrandLogoUrlDraft(event.target.value)}
                 placeholder="/custom-logo.svg or https://…"
                 maxLength={500}
-                className="console-input mt-1 font-mono text-xs"
+                className="console-input font-mono text-xs"
               />
-            </label>
-            <label className="console-label" htmlFor="brand-favicon-url">
-              Custom favicon URL (optional)
+            </div>
+            <div className="console-field">
+              <label className="console-label" htmlFor="brand-favicon-url">
+                Custom favicon URL (optional)
+              </label>
               <input
                 id="brand-favicon-url"
                 value={brandFaviconUrlDraft}
                 onChange={(event) => setBrandFaviconUrlDraft(event.target.value)}
                 placeholder="/favicon.svg or https://…"
                 maxLength={500}
-                className="console-input mt-1 font-mono text-xs"
+                className="console-input font-mono text-xs"
               />
-            </label>
+            </div>
           </div>
           <button type="button" onClick={() => void saveBranding()} className={`${BUTTON_PRIMARY} mt-2`}>
             Save branding
@@ -1448,7 +1451,7 @@ export function AdminPage({ me }: AdminPageProps) {
           </div>
         </div>
         <div className="console-card-body">
-        <div className="grid gap-6 text-sm md:grid-cols-2">
+        <div className="grid items-start gap-6 text-sm md:grid-cols-2">
           <div className="space-y-3" data-testid="offboarding-panel">
             <h3 className="console-subhead">Offboard a user</h3>
             <p className="console-hint">
@@ -1462,7 +1465,7 @@ export function AdminPage({ me }: AdminPageProps) {
                 {offboardError}
               </SectionNotice>
             ) : null}
-            <div className="space-y-1">
+            <div className="console-field">
               <label className="console-label" htmlFor="offboard-target">
                 User to offboard
               </label>
@@ -1479,7 +1482,7 @@ export function AdminPage({ me }: AdminPageProps) {
                 Your own account is never offered: operators cannot offboard themselves.
               </p>
             </div>
-            <div className="space-y-1">
+            <div className="console-field">
               <label className="console-label" htmlFor="offboard-transfer">
                 Transfer owned artifacts to (optional)
               </label>
@@ -1549,8 +1552,10 @@ export function AdminPage({ me }: AdminPageProps) {
                 {takedownNotice}
               </SectionNotice>
             ) : null}
-            <label className="console-label" htmlFor="takedown-slug">
-              Takedown artifact slug
+            <div className="console-field">
+              <label className="console-label" htmlFor="takedown-slug">
+                Takedown artifact slug
+              </label>
               <input
                 id="takedown-slug"
                 value={takedownSlug}
@@ -1558,22 +1563,24 @@ export function AdminPage({ me }: AdminPageProps) {
                   setTakedownSlug(event.target.value);
                   if (takedownError) setTakedownError(null);
                 }}
-                className={`mt-1 ${INPUT}`}
+                className={INPUT}
                 placeholder="quiet-harbor-4f2a"
                 disabled={pendingBusy}
               />
-            </label>
-            <label className="console-label" htmlFor="takedown-reason">
-              Reason
+            </div>
+            <div className="console-field">
+              <label className="console-label" htmlFor="takedown-reason">
+                Reason
+              </label>
               <input
                 id="takedown-reason"
                 value={takedownReason}
                 onChange={(event) => setTakedownReason(event.target.value)}
-                className={`mt-1 ${INPUT}`}
+                className={INPUT}
                 placeholder="policy violation"
                 disabled={pendingBusy}
               />
-            </label>
+            </div>
             <button
               type="button"
               onClick={requestTakedown}
@@ -1612,8 +1619,10 @@ export function AdminPage({ me }: AdminPageProps) {
           </SectionNotice>
         ) : null}
         <div className="console-actions items-end text-sm">
-          <label className="console-label" htmlFor="hold-slug">
-            Artifact slug
+          <div className="console-field min-w-44 flex-1">
+            <label className="console-label" htmlFor="hold-slug">
+              Artifact slug
+            </label>
             <input
               id="hold-slug"
               value={holdSlug}
@@ -1622,21 +1631,23 @@ export function AdminPage({ me }: AdminPageProps) {
                 if (holdError) setHoldError(null);
               }}
               placeholder="quiet-harbor-4f2a"
-              className={`mt-1 ${INPUT}`}
+              className={INPUT}
               disabled={pendingBusy}
             />
-          </label>
-          <label className="console-label" htmlFor="hold-reason">
-            Reason
+          </div>
+          <div className="console-field min-w-44 flex-1">
+            <label className="console-label" htmlFor="hold-reason">
+              Reason
+            </label>
             <input
               id="hold-reason"
               value={holdReason}
               onChange={(event) => setHoldReason(event.target.value)}
               placeholder="litigation hold #42"
-              className={`mt-1 ${INPUT}`}
+              className={INPUT}
               disabled={pendingBusy}
             />
-          </label>
+          </div>
           <button
             type="button"
             onClick={() => requestHold(true)}
@@ -1790,7 +1801,7 @@ export function AdminPage({ me }: AdminPageProps) {
                         onClick={() => void revokeScimToken()}
                         disabled={revokingScimId !== null}
                         data-testid="scim-token-revoke-confirm"
-                        className="border border-[var(--color-danger)] bg-[var(--color-danger)] btn px-2 py-0.5 text-[var(--color-danger-ink)] disabled:opacity-50"
+                        className="btn btn-danger btn-sm"
                       >
                         {revokingScimId !== null ? 'Revoking…' : 'Revoke'}
                       </button>
@@ -1798,7 +1809,7 @@ export function AdminPage({ me }: AdminPageProps) {
                         type="button"
                         onClick={() => setPendingRevokeScim(null)}
                         disabled={revokingScimId !== null}
-                        className={`${BUTTON_SMALL} disabled:opacity-50`}
+                        className={BUTTON_SMALL}
                       >
                         Cancel
                       </button>
@@ -1810,7 +1821,7 @@ export function AdminPage({ me }: AdminPageProps) {
                       disabled={revokingScimId !== null}
                       aria-label={`Revoke SCIM token ${token.name}`}
                       data-testid="scim-token-revoke"
-                      className="btn btn-ghost ml-auto text-[var(--color-danger)] disabled:opacity-50"
+                      className={`${BUTTON_SMALL_DANGER} ml-auto`}
                     >
                       Revoke
                     </button>
@@ -1949,12 +1960,14 @@ export function AdminPage({ me }: AdminPageProps) {
           ))}
         </ul>
         <form
-          className="grid gap-2 text-sm md:grid-cols-2"
+          className="grid items-start gap-2 text-sm md:grid-cols-2"
           onSubmit={(event) => void createConnector(event)}
           data-testid="connector-form"
         >
-          <label className="console-label" htmlFor="connector-name">
-            Name
+          <div className="console-field">
+            <label className="console-label" htmlFor="connector-name">
+              Name
+            </label>
             <input
               id="connector-name"
               value={connectorName}
@@ -1963,12 +1976,14 @@ export function AdminPage({ me }: AdminPageProps) {
                 if (connectorFormError) setConnectorFormError(null);
               }}
               placeholder="github"
-              className={`mt-1 ${INPUT}`}
+              className={INPUT}
               disabled={addingConnector}
             />
-          </label>
-          <label className="console-label" htmlFor="connector-url">
-            MCP endpoint
+          </div>
+          <div className="console-field">
+            <label className="console-label" htmlFor="connector-url">
+              MCP endpoint
+            </label>
             <input
               id="connector-url"
               value={connectorUrl}
@@ -1977,12 +1992,12 @@ export function AdminPage({ me }: AdminPageProps) {
                 if (connectorFormError) setConnectorFormError(null);
               }}
               placeholder="https://mcp.example.com/mcp"
-              className={`mt-1 ${INPUT}`}
+              className={INPUT}
               disabled={addingConnector}
             />
-          </label>
-          <div className="console-label">
-            <label className="block" htmlFor="connector-auth">
+          </div>
+          <div className="console-field">
+            <label className="console-label" htmlFor="connector-auth">
               Auth
             </label>
             <CurioSelect
@@ -1995,31 +2010,35 @@ export function AdminPage({ me }: AdminPageProps) {
                 { value: 'bearer', label: 'bearer (env secret)' },
                 { value: 'forward_user_jwt', label: 'forward user JWT' },
               ]}
-              className="mt-1 w-full font-normal"
+              className="w-full"
             />
           </div>
-          <label className="console-label" htmlFor="connector-secret">
-            Secret env var (bearer only)
+          <div className="console-field">
+            <label className="console-label" htmlFor="connector-secret">
+              Secret env var (bearer only)
+            </label>
             <input
               id="connector-secret"
               value={connectorSecretRef}
               onChange={(event) => setConnectorSecretRef(event.target.value)}
               placeholder="CONNECTOR_GITHUB_TOKEN"
-              className={`mt-1 ${INPUT}`}
+              className={INPUT}
               disabled={addingConnector}
             />
-          </label>
-          <label className="console-label md:col-span-2" htmlFor="connector-allowed">
-            Allowed tools (comma separated)
+          </div>
+          <div className="console-field md:col-span-2">
+            <label className="console-label" htmlFor="connector-allowed">
+              Allowed tools (comma separated)
+            </label>
             <input
               id="connector-allowed"
               value={connectorTools}
               onChange={(event) => setConnectorTools(event.target.value)}
               placeholder="search_issues, comment_on_issue"
-              className={`mt-1 ${INPUT}`}
+              className={INPUT}
               disabled={addingConnector}
             />
-          </label>
+          </div>
           {connectorFormError ? (
             <p
               className="console-feedback border border-[var(--color-danger)] bg-[var(--color-danger-soft)] px-3 py-2 text-sm text-[var(--color-danger)] md:col-span-2"
@@ -2131,7 +2150,7 @@ export function AdminPage({ me }: AdminPageProps) {
           ))}
         </div>
 
-        <div className="console-actions text-sm">
+        <div className="console-actions items-end text-sm">
           <input
             aria-label="Filter audit by action"
             value={actionFilter}
@@ -2146,24 +2165,30 @@ export function AdminPage({ me }: AdminPageProps) {
             placeholder="actor id"
             className="console-input console-input-inline"
           />
-          <label className="console-row text-xs text-[var(--color-muted)]">
-            From
+          <div className="console-field">
+            <label className="console-label" htmlFor="audit-date-from">
+              From
+            </label>
             <input
+              id="audit-date-from"
               type="date"
               value={dateFrom}
               onChange={(event) => setDateFrom(event.target.value)}
               className="console-input console-input-inline"
             />
-          </label>
-          <label className="console-row text-xs text-[var(--color-muted)]">
-            To
+          </div>
+          <div className="console-field">
+            <label className="console-label" htmlFor="audit-date-to">
+              To
+            </label>
             <input
+              id="audit-date-to"
               type="date"
               value={dateTo}
               onChange={(event) => setDateTo(event.target.value)}
               className="console-input console-input-inline"
             />
-          </label>
+          </div>
           <span className="console-hint" data-testid="audit-shown-count">
             {filteredEntries.length} of {entries.length} shown
           </span>
@@ -2176,7 +2201,11 @@ export function AdminPage({ me }: AdminPageProps) {
             data-testid="chain-error"
           >
             <span>Could not verify the audit chain. {verifyError}</span>
-            <button type="button" onClick={() => void verifyChain()} className={`${BUTTON_SMALL} border-[var(--color-warning)] text-[var(--color-warning)]`}>
+            <button
+              type="button"
+              onClick={() => void verifyChain()}
+              className="btn btn-ghost btn-sm border border-[var(--color-warning)] bg-[var(--color-surface)] text-[var(--color-warning)]"
+            >
               Retry
             </button>
           </div>
