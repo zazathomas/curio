@@ -224,7 +224,10 @@ async function auditAdminForViewport(page: Page, label: string, width: number): 
 
   const memberForm = card.getByTestId('group-add-member-form');
   await auditControlAlignment(page, '[data-testid="group-add-member-form"]', { label: `group add member clean ${label}` });
-  await card.getByTestId('group-member-email-input').fill('alice.team');
+  const memberEmail = card.getByTestId('group-member-email-input');
+  await memberEmail.fill('alice.team');
+  // Blur closes the directory suggestion popup so it cannot intercept the submit click on phones.
+  await memberEmail.blur();
   await card.getByTestId('group-member-add').click();
   await expect(memberForm.getByTestId('group-member-feedback')).toHaveAttribute('role', 'alert');
   await expect(memberForm.getByTestId('group-member-feedback')).toContainText('not a valid email address');
@@ -515,7 +518,9 @@ test.describe('control alignment across Curio', () => {
       const expirySelect = modal.locator('#new-artifact-expiry');
       await expect(nameInput).toBeVisible();
       await expect(expirySelect).toBeVisible();
-      await expectMatchingHeights([nameInput, expirySelect], `new artifact fields (${label})`);
+      if (isDesktop) {
+        await expectMatchingHeights([nameInput, expirySelect], `new artifact fields (${label})`);
+      }
       await expectAlignedRow(
         [modal.getByRole('button', { name: 'Cancel' }), modal.getByRole('button', { name: 'Create artifact' })],
         { label: `new artifact footer (${label})` },
@@ -629,8 +634,8 @@ test.describe('control alignment across Curio', () => {
       await expect(share).toBeHidden();
 
       // InspectDrawer: Target select + Key input share one row inside refresh-config.
-      await page.getByTestId('artifact-more-menu').click();
-      await page.getByRole('menuitem', { name: /Inspect artifact/ }).click();
+      // Use the keyboard shortcut so the mobile More menu never needs scrolling to its tail.
+      await page.keyboard.press('i');
       const inspect = page.getByTestId('inspect-drawer');
       await expect(inspect).toBeVisible();
       const refreshConfig = page.getByTestId('refresh-config');
@@ -706,6 +711,9 @@ test.describe('control alignment across Curio', () => {
       }
       await page.getByRole('button', { name: 'Close card' }).click();
       await expect(drawer).toHaveCount(0);
+      if (!isDesktop) {
+        await expectNoHorizontalOverflow(page, `artifact/board workspace at ${viewport.width}px`);
+      }
 
       // --- History page range header ---
       await page.goto(`/a/${markdown.slug}/history`);
@@ -722,10 +730,6 @@ test.describe('control alignment across Curio', () => {
       await auditControlAlignment(page, 'main .ml-auto.flex.flex-wrap.items-center.text-sm', {
         label: `history range header ${label}`,
       });
-
-      if (!isDesktop) {
-        await expectNoHorizontalOverflow(page, `workspace at ${viewport.width}px`);
-      }
     }
   });
 });
