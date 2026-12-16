@@ -1,8 +1,7 @@
-import { useEffect, useId, useRef, useState } from 'react';
+import { memo, useEffect, useId, useMemo, useRef, useState } from 'react';
 import type { ArtifactPreview } from '@curio/shared/preview';
 import type { ArtifactSummary } from '../lib/api';
-import { sanitizedSvgNode } from '../lib/safeDom';
-import { LiveThumbnail, hasLiveThumbnail } from './thumbnails/LiveThumbnail';
+import { LiveThumbnail, hasLiveThumbnail, renderThumbnailMermaid } from './thumbnails/LiveThumbnail';
 import { useAdaptiveEdge } from '../lib/useAdaptiveEdge';
 
 /**
@@ -110,10 +109,8 @@ function thumbFileSlug(title: string, ext: string): string {
   return `${base || 'artifact'}.${ext}`;
 }
 
-let mermaidThumbReady = false;
-
 /** Lazy-loaded, sanitized mini Mermaid diagram capped cleanly inside the card bounds. */
-function MiniMermaid({ source, nodes }: { source: string; nodes: string[] }) {
+const MiniMermaid = memo(function MiniMermaid({ source, nodes }: { source: string; nodes: string[] }) {
   const hostRef = useRef<HTMLDivElement | null>(null);
   const rawId = useId();
   const [rendered, setRendered] = useState(false);
@@ -124,20 +121,8 @@ function MiniMermaid({ source, nodes }: { source: string; nodes: string[] }) {
     if (!host || !source.trim()) return;
     void (async () => {
       try {
-        const mermaid = (await import('mermaid')).default;
-        if (!mermaidThumbReady) {
-          mermaid.initialize({
-            startOnLoad: false,
-            theme: 'neutral',
-            securityLevel: 'strict',
-            htmlLabels: false,
-            flowchart: { htmlLabels: false },
-          });
-          mermaidThumbReady = true;
-        }
         const safeId = `curio-thumb-mmd-${rawId.replace(/[^a-zA-Z0-9_-]/g, '')}`;
-        const { svg } = await mermaid.render(safeId, source);
-        const node = sanitizedSvgNode(svg);
+        const node = await renderThumbnailMermaid(source, 'neutral', safeId);
         if (!cancelled && node && hostRef.current) {
           hostRef.current.replaceChildren(node);
           setRendered(true);
@@ -166,11 +151,11 @@ function MiniMermaid({ source, nodes }: { source: string; nodes: string[] }) {
       ) : null}
     </div>
   );
-}
+});
 
 const BOARD_ACCENTS = ['#fba37e', '#8c80da', '#62bca0'] as const;
 
-function HtmlThumbnail({
+const HtmlThumbnail = memo(function HtmlThumbnail({
   variant,
   title,
   preview,
@@ -703,36 +688,46 @@ function HtmlThumbnail({
       );
     }
   }
-}
+});
 
 /** What a live thumbnail visibly paints: the reader's stage (or the diagram canvas). */
 function thumbnailPaint(host: HTMLElement): Element | null {
   return host.querySelector('.live-thumb__page > *, .live-thumb > :not(.live-thumb__viewport)');
 }
 
-export function ArtifactArtwork({
+export const ArtifactArtwork = memo(function ArtifactArtwork({
   artifact,
 }: {
   artifact: Pick<ArtifactSummary, 'type' | 'title' | 'preview'> &
     Partial<Pick<ArtifactSummary, 'slug' | 'current_version' | 'thumbnail_source' | 'thumbnail_language'>>;
 }) {
-  const spec = artworkFor(artifact);
+  const spec = useMemo(() => artworkFor(artifact), [artifact.type, artifact.title]);
   const scene = SCENE_BY_VARIANT[spec.variant];
   const artworkRef = useRef<HTMLDivElement | null>(null);
   const [appBackground, setAppBackground] = useState<string | null>(null);
   // The real reader, scaled down, whenever there is something to render; the stylized
   // per-type artwork only remains as the fallback (unsupported, empty or oversized sources).
-  const live =
-    artifact.slug !== undefined && artifact.current_version !== undefined && hasLiveThumbnail(artifact)
-      ? {
-          slug: artifact.slug,
-          type: artifact.type,
-          title: artifact.title,
-          current_version: artifact.current_version,
-          thumbnail_source: artifact.thumbnail_source ?? null,
-          thumbnail_language: artifact.thumbnail_language ?? null,
-        }
-      : null;
+  const live = useMemo(
+    () =>
+      artifact.slug !== undefined && artifact.current_version !== undefined && hasLiveThumbnail(artifact)
+        ? {
+            slug: artifact.slug,
+            type: artifact.type,
+            title: artifact.title,
+            current_version: artifact.current_version,
+            thumbnail_source: artifact.thumbnail_source ?? null,
+            thumbnail_language: artifact.thumbnail_language ?? null,
+          }
+        : null,
+    [
+      artifact.slug,
+      artifact.type,
+      artifact.title,
+      artifact.current_version,
+      artifact.thumbnail_source,
+      artifact.thumbnail_language,
+    ],
+  );
   const sandboxed = artifact.type === 'text/html' || artifact.type === 'application/vnd.curio.react';
   useAdaptiveEdge(artworkRef, {
     artifact: thumbnailPaint,
@@ -755,4 +750,4 @@ export function ArtifactArtwork({
       {live ? <LiveThumbnail artifact={live} onAppearance={setAppBackground} /> : <HtmlThumbnail variant={spec.variant} title={artifact.title} preview={artifact.preview} />}
     </div>
   );
-}
+});
