@@ -95,10 +95,15 @@ describe('compileOidcGroupPattern', () => {
     }
   });
 
-  it('allows bounded nesting that is not catastrophic', () => {
+  it('allows bounded nesting and optional groups that are not catastrophic', () => {
     const pattern = compileOidcGroupPattern('/^(\\d{1,3}\\.){3}$/');
     expect(pattern.matches('12.34.56.')).toBe(true);
     expect(pattern.matches('12.34.56')).toBe(false);
+
+    const optional = compileOidcGroupPattern('/^eng(?:-[a-z]+)?$/i');
+    expect(optional.matches('ENG')).toBe(true);
+    expect(optional.matches('eng-core')).toBe(true);
+    expect(optional.matches('eng-core-extra')).toBe(false);
   });
 
   it('compiles pattern lists and treats unset/blank as empty', () => {
@@ -192,6 +197,9 @@ describe('extractOidcGroupClaim', () => {
     const dangerous = JSON.parse(
       '{"__proto__":{"polluted":["x"]},"constructor":{"prototype":{"roles":["y"]}}}',
     ) as Record<string, unknown>;
+    expect(extractOidcGroupClaim(dangerous, '__proto__')).toEqual(missingClaim);
+    expect(extractOidcGroupClaim(dangerous, 'constructor')).toEqual(missingClaim);
+    expect(extractOidcGroupClaim({ prototype: ['x'] }, 'prototype')).toEqual(missingClaim);
     expect(extractOidcGroupClaim(dangerous, '__proto__.polluted')).toEqual(missingClaim);
     expect(extractOidcGroupClaim(dangerous, 'constructor.prototype.roles')).toEqual(missingClaim);
     expect(extractOidcGroupClaim(claims, 'a.__proto__.b')).toEqual(missingClaim);

@@ -74,20 +74,27 @@ export function splitOidcGroupPatterns(raw: string): string[] {
   return result;
 }
 
-function parseQuantifier(source: string, index: number): { end: number; unbounded: boolean } | null {
+function parseQuantifier(
+  source: string,
+  index: number,
+): { end: number; unbounded: boolean; repeatable: boolean } | null {
   const ch = source[index];
   if (ch === '*' || ch === '+' || ch === '?') {
     let end = index + 1;
     if (source[end] === '?') end += 1;
-    return { end, unbounded: ch === '*' || ch === '+' };
+    return { end, unbounded: ch === '*' || ch === '+', repeatable: ch === '*' || ch === '+' };
   }
   if (ch === '{') {
     const match = /^\{(\d+)(?:,(\d*))?\}/.exec(source.slice(index));
     if (!match) return null;
     let end = index + match[0].length;
     if (source[end] === '?') end += 1;
-    const unbounded = match[2] === '';
-    return { end, unbounded };
+    const hasComma = match[2] !== undefined;
+    const unbounded = hasComma && match[2] === '';
+    const repeatable = unbounded
+      ? true
+      : Number(hasComma ? match[2] : match[1]) >= 2;
+    return { end, unbounded, repeatable };
   }
   return null;
 }
@@ -174,7 +181,8 @@ function hasCatastrophicNestedQuantifier(source: string): boolean {
       if (quantifier && lastAtom) {
         if (
           lastAtom.kind === 'group' &&
-          ((lastAtom.hasQuantifier && quantifier.unbounded) || lastAtom.hasUnboundedQuantifier)
+          ((lastAtom.hasQuantifier && quantifier.unbounded) ||
+            (quantifier.repeatable && lastAtom.hasUnboundedQuantifier))
         ) {
           return true;
         }
@@ -308,6 +316,9 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
 }
 
 function readClaimPath(claims: Record<string, unknown>, claimPath: string): unknown {
+  if (FORBIDDEN_CLAIM_SEGMENTS.has(claimPath)) {
+    return undefined;
+  }
   if (Object.prototype.hasOwnProperty.call(claims, claimPath)) {
     return claims[claimPath];
   }
