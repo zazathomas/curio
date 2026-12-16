@@ -39,6 +39,64 @@ export async function createAgentToken(
   return body.token;
 }
 
+/** Create an API token bound to the current browser session's user. */
+export async function tokenFor(
+  source: Pick<Page, 'request'> | Pick<BrowserContext, 'request'>,
+  scopes: string[],
+  name = 'e2e token',
+): Promise<string> {
+  const response = await source.request.post('/api/v1/tokens', {
+    data: { name, scopes },
+    headers: { origin: APP_ORIGIN },
+  });
+  expect(response.status(), await response.text()).toBe(201);
+  return ((await response.json()) as { token: string }).token;
+}
+
+/** Minimal MCP client (initialize + tools/call) for agent-side assertions. */
+export function mcpClient(baseUrl: string, token: string) {
+  let sessionId: string | null = null;
+  let nextId = 0;
+  return {
+    async call(method: string, params: Record<string, unknown> = {}): Promise<Record<string, unknown>> {
+      nextId += 1;
+      const headers: Record<string, string> = {
+        authorization: `Bearer ${token}`,
+        'content-type': 'application/json',
+        accept: 'application/json, text/event-stream',
+      };
+      if (sessionId) headers['mcp-session-id'] = sessionId;
+      const response = await fetch(`${baseUrl}/mcp`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({ jsonrpc: '2.0', id: nextId, method, params }),
+      });
+      const newSession = response.headers.get('mcp-session-id');
+      if (newSession) sessionId = newSession;
+      const text = await response.text();
+      const parsed = text ? (JSON.parse(text) as { result?: Record<string, unknown>; error?: unknown }) : {};
+      if (parsed.error) throw new Error(`MCP error: ${JSON.stringify(parsed.error)}`);
+      return parsed.result ?? {};
+    },
+    async init(clientName = 'playwright'): Promise<void> {
+      await this.call('initialize', {
+        protocolVersion: '2025-06-18',
+        capabilities: {},
+        clientInfo: { name: clientName, version: '1.0.0' },
+      });
+      await fetch(`${baseUrl}/mcp`, {
+        method: 'POST',
+        headers: {
+          authorization: `Bearer ${token}`,
+          'content-type': 'application/json',
+          ...(sessionId ? { 'mcp-session-id': sessionId } : {}),
+        },
+        body: JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' }),
+      });
+    },
+  };
+}
+
 /** Block every non-local request so offline rendering is provable (RD-4). */
 export async function blockExternal(page: Page, blocked: string[]): Promise<void> {
   await page.route('**/*', async (route) => {

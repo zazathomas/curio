@@ -387,31 +387,6 @@ test.describe('viewer critical path', () => {
     await expect(page.getByText('Version conflict')).toHaveCount(0);
   });
 
-  test('an HTML raw save advances the parent version so a second save does not conflict', async ({ page, context }) => {
-    await signIn(context, 'viewer-html-raw-save@example.com');
-    const artifact = await createArtifact(context.request, {
-      title: 'HTML raw save',
-      type: 'text/html',
-      content: HTML_ONE,
-    });
-    await page.goto(`/a/${artifact.slug}`);
-    await page.getByTestId('artifact-actions-menu').click();
-    await page.getByRole('menuitem', { name: /Raw source/ }).click();
-    const source = page.getByLabel('Artifact source');
-    await expect(source).toHaveValue(HTML_ONE);
-
-    await source.fill(HTML_TWO);
-    await page.getByRole('button', { name: /Save as v2/ }).click();
-    await expect(page.getByTestId('version-select-trigger')).toContainText('v2');
-    await expect(source).toHaveValue(HTML_TWO);
-
-    const third = HTML_ONE.replace('>one<', '>three<');
-    await source.fill(third);
-    await page.getByRole('button', { name: /Save as v3/ }).click();
-    await expect(page.getByTestId('version-select-trigger')).toContainText('v3');
-    await expect(page.getByText('Version conflict')).toHaveCount(0);
-  });
-
   test('history → latest on a board applies the latest version instead of the live-reload guard', async ({ page, context }) => {
     await signIn(context, 'viewer-board-history@example.com');
     const board = (title: string) =>

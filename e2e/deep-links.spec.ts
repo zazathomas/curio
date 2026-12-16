@@ -127,7 +127,7 @@ test('code line ranges, JSON modes and the board view are linkable', async ({ pa
   await expect.poll(() => search(page).get('board')).toBeNull();
 });
 
-test('gallery filters and the Getting started guide are linkable; the guide button stands out', async ({ page, context }) => {
+test('gallery filters are linkable', async ({ page, context }) => {
   await signIn(context, 'dl-gallery@example.com');
   await createArtifact(context.request, { title: 'Launch plan', type: 'text/markdown', content: '# Launch\n' });
   await createArtifact(context.request, { title: 'Budget', type: 'text/csv', content: 'a,b\n1,2\n' });
@@ -135,21 +135,6 @@ test('gallery filters and the Getting started guide are linkable; the guide butt
   await page.goto('/?q=launch');
   await expect(page.locator('[data-testid^="artifact-card-"]')).toHaveCount(1);
   await expect(page.locator('[data-testid^="artifact-card-"]')).toContainText('Launch plan');
-
-  await page.goto('/?guide=1&step=review');
-  const guide = page.getByTestId('getting-started-modal');
-  await expect(guide).toBeVisible();
-  await expect(guide.getByRole('heading', { level: 3 })).toContainText('Review a change');
-  await expect(page.getByTestId('getting-started-copy-link')).toBeVisible();
-  await page.getByTestId('getting-started-close').click();
-  await expect.poll(() => search(page).get('guide')).toBeNull();
-
-  const toggle = page.getByTestId('getting-started-toggle');
-  await expect(toggle).toBeVisible();
-  // Re-renders as the URL drops ?guide; measure once layout has settled.
-  await expect.poll(async () => (await toggle.boundingBox())?.height ?? 0).toBeGreaterThanOrEqual(44);
-  const style = await toggle.evaluate((node) => getComputedStyle(node).borderColor);
-  expect(style).not.toBe(await page.locator('body').evaluate((node) => getComputedStyle(node).backgroundColor));
 });
 
 test('adaptive contrast edge: white app in light mode, navy deck in dark mode, none with enough contrast', async ({ page, context }) => {

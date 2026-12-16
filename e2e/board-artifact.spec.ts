@@ -331,6 +331,7 @@ test.describe('Task board artifact (application/vnd.curio.board+json)', () => {
     page,
     context,
   }) => {
+    await page.clock.install();
     await signIn(context, 'board-explicit-edit@example.com');
     const board = await createArtifact(context.request, {
       title: 'Explicit edit board',
@@ -340,6 +341,10 @@ test.describe('Task board artifact (application/vnd.curio.board+json)', () => {
     const versionOf = async (): Promise<number> =>
       (await (await context.request.get(`/api/v1/artifacts/${board.slug}`)).json()).current_version as number;
     const initialVersion = await versionOf();
+    const putRequests: string[] = [];
+    page.on('request', (request) => {
+      if (request.method() === 'PUT') putRequests.push(request.url());
+    });
 
     // Card editing requires the artifact page's Edit mode (same as every other board edit).
     await page.goto(`/a/${board.slug}`);
@@ -362,12 +367,20 @@ test.describe('Task board artifact (application/vnd.curio.board+json)', () => {
     await expect(drawer.getByLabel('Description')).toHaveValue(CARD_SEC_DESCRIPTION);
     await description.fill('');
     await description.pressSequentially('Verify ', { delay: 120 });
-    await page.waitForTimeout(900);
+    // Advance past the old 600ms debounce: drafts stay local, with no save status or PUT.
+    await page.clock.fastForward(900);
+    await expect(drawer.getByTestId('board-card-unsaved')).toHaveText('Unsaved changes');
+    await expect(page.getByTestId('board-save-status')).toHaveCount(0);
+    expect(putRequests).toEqual([]);
+    expect(await versionOf()).toBe(initialVersion);
     await description.pressSequentially('connect-src', { delay: 120 });
     await drawer.getByLabel(/Assignee/).click(); // blur the textarea
-    await page.waitForTimeout(900);
-    expect(await versionOf()).toBe(initialVersion);
+    await page.clock.fastForward(900);
+    await expect(description).toHaveValue('Verify connect-src');
     await expect(drawer.getByTestId('board-card-unsaved')).toHaveText('Unsaved changes');
+    await expect(page.getByTestId('board-save-status')).toHaveCount(0);
+    expect(putRequests).toEqual([]);
+    expect(await versionOf()).toBe(initialVersion);
 
     // Save commits all three fields in a single new version.
     await drawer.getByLabel(/Assignee/).fill('@pi-sec');
