@@ -32,7 +32,8 @@ cd "$root"
 password=$(openssl rand -hex 24)
 container=$(POSTGRES_PASSWORD="$password" docker run --detach --rm --publish 127.0.0.1::5432 \
   --tmpfs /var/lib/postgresql/data:rw,size=4g \
-  --env POSTGRES_USER=curio --env POSTGRES_DB=curio_test --env POSTGRES_PASSWORD postgres:16)
+  --env POSTGRES_USER=curio --env POSTGRES_DB=curio_test --env POSTGRES_PASSWORD \
+  postgres:16 -c fsync=off -c synchronous_commit=off -c full_page_writes=off)
 trap 'docker rm -f "$container" >/dev/null 2>&1 || :' EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM

@@ -215,6 +215,14 @@ export interface CreateAppOptions {
   workLimitOverrides?: Partial<Record<WorkLane, Partial<WorkLaneConfig>>> | undefined;
   /** Test seam: MCP session/subscription bounds and sweep cadence; production uses defaults. */
   mcpLimits?: McpRouteLimits | undefined;
+  /** Test seam: skip migrations for an already-migrated supplied DB (never when DATABASE_MIGRATE_URL is set). */
+  skipMigrations?: boolean | undefined;
+  /** Test seam: skip attaching the Postgres LISTEN/NOTIFY broker bus. */
+  skipPostgresBus?: boolean | undefined;
+  /** Test seam: skip the synchronous startup orphan-asset inventory sweep. */
+  skipStartupOrphanSweep?: boolean | undefined;
+  /** Test seam: per-artifact interactive refresh floor; production uses REFRESH_RATE_LIMIT_MS. */
+  refreshRateLimitMs?: number | undefined;
 }
 
 export async function createApp(options: CreateAppOptions): Promise<CurioApp> {
@@ -238,7 +246,7 @@ export async function createApp(options: CreateAppOptions): Promise<CurioApp> {
     } finally {
       await migrateDb.close();
     }
-  } else {
+  } else if (!(options.skipMigrations && options.db !== undefined)) {
     await runMigrations(db);
   }
   if (db.dialect === 'sqlite' && config.SQLITE_STARTUP_CHECK) {
@@ -416,7 +424,7 @@ export async function createApp(options: CreateAppOptions): Promise<CurioApp> {
       logger.warn('asset_inventory_failed');
     }
   };
-  await observeOrphans();
+  if (!options.skipStartupOrphanSweep) await observeOrphans();
   const inventoryTimer = setInterval(() => void observeOrphans(), 3600_000);
   inventoryTimer.unref();
 
@@ -437,6 +445,7 @@ export async function createApp(options: CreateAppOptions): Promise<CurioApp> {
     storage,
     broker,
     baseUrl: config.baseUrl,
+    rateLimitMs: options.refreshRateLimitMs,
   });
   refresh.start();
   artifacts.setConnectorToolsValidator((tools) => connectors.validateDeclaredTools(tools));
@@ -948,7 +957,7 @@ export async function createApp(options: CreateAppOptions): Promise<CurioApp> {
     return c.json({ error: 'internal_error', request_id: c.get('requestId') }, 500);
   });
 
-  if (db.dialect === 'postgres' && config.databaseUrl) {
+  if (!options.skipPostgresBus && db.dialect === 'postgres' && config.databaseUrl) {
     await broker.attachPostgresBus(config.databaseUrl, logger);
   }
 
