@@ -35,6 +35,8 @@ export interface RefreshServiceDeps {
   storage: StorageService;
   broker: Broker;
   baseUrl: string;
+  /** Test seam: per-artifact interactive refresh floor; production uses REFRESH_RATE_LIMIT_MS. */
+  rateLimitMs?: number | undefined;
 }
 
 export interface RefreshView {
@@ -276,14 +278,15 @@ export class RefreshService {
     }
 
     const now = Date.now();
-    this.pruneInteractiveRuns(now);
+    const rateLimitMs = this.deps.rateLimitMs ?? REFRESH_RATE_LIMIT_MS;
+    this.pruneInteractiveRuns(now, rateLimitMs);
     const last = this.lastInteractiveRun.get(artifact.id) ?? 0;
-    if (now - last < REFRESH_RATE_LIMIT_MS) {
-      const retryAfter = Math.ceil((REFRESH_RATE_LIMIT_MS - (now - last)) / 1000);
+    if (now - last < rateLimitMs) {
+      const retryAfter = Math.ceil((rateLimitMs - (now - last)) / 1000);
       throw new ServiceError(
         429,
         'rate_limited',
-        `A refresh already ran in the last ${Math.round(REFRESH_RATE_LIMIT_MS / 1000)} seconds; retry in ${retryAfter}s.`,
+        `A refresh already ran in the last ${Math.round(rateLimitMs / 1000)} seconds; retry in ${retryAfter}s.`,
         { retry_after: retryAfter },
       );
     }
@@ -291,9 +294,9 @@ export class RefreshService {
     return this.execute(actor, artifact.id, schedule, 'manual');
   }
 
-  private pruneInteractiveRuns(now: number): void {
+  private pruneInteractiveRuns(now: number, rateLimitMs: number): void {
     for (const [artifactId, ts] of this.lastInteractiveRun) {
-      if (now - ts >= REFRESH_RATE_LIMIT_MS) {
+      if (now - ts >= rateLimitMs) {
         this.lastInteractiveRun.delete(artifactId);
       }
     }

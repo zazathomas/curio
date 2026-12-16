@@ -3,14 +3,17 @@
  * TEST_DATABASE_URL is set, so every suite runs on both dialects (Section 6.4 parity).
  */
 
+import { sql } from 'drizzle-orm';
+import { rmSync } from 'node:fs';
+import { rm } from 'node:fs/promises';
 import { loadConfig, type AppConfig } from '../src/config.js';
 import { createDatabase, runMigrations, type Db } from '../src/db/index.js';
 import { Repo } from '../src/db/repo.js';
 import { createApp, type CurioApp } from '../src/index.js';
 import { createLogger, type Logger } from '../src/logger.js';
-import { rm } from 'node:fs/promises';
 
 export const TEST_POSTGRES_URL = process.env.TEST_DATABASE_URL;
+const workerAssetsDir = new URL(`../../../.data/test-assets-${process.pid}`, import.meta.url).pathname;
 
 export interface HarnessOptions {
   workLimitOverrides?: Parameters<typeof createApp>[0]['workLimitOverrides'];
@@ -36,7 +39,7 @@ export function testEnv(extra: Record<string, string | undefined> = {}): NodeJS.
     LOG_LEVEL: 'silent',
     // Content-addressed asset writes need a writable directory in tests; isolate per fork
     // so parallel test files never delete each other's shared blobs.
-    ASSETS_DIR: new URL(`../../../.data/test-assets-${process.pid}`, import.meta.url).pathname,
+    ASSETS_DIR: workerAssetsDir,
     // Non-SMTP mail (sign-in links included) spools to the local sink: one fresh directory per
     // config so no test reads another's messages. createHarness() removes its own on close().
     EMAIL_SINK_DIR: new URL(
@@ -77,19 +80,25 @@ function postgresAdmin(): Promise<Db> {
   return admin.promise;
 }
 
-process.once('beforeExit', () => {
-  const current = admin;
-  if (!current) return;
-  current.closed = true;
-  void current.promise.then((db) => db.close()).catch(() => undefined);
-});
-
 /**
  * Postgres test isolation: every harness gets its own schema (selected through the
  * connection `search_path`) instead of dropping `public`. Parallel files, leftover pools,
  * and abrupt teardown then cannot pull the schema out from under a running test.
  */
 const schemaByDb = new WeakMap<Db, string>();
+
+interface PooledPostgresDb {
+  db: Db;
+  schema: string;
+  /** User tables present after migrations (excluding `_migrations`), sorted. */
+  tables: string[];
+  /** Non-internal triggers present after migrations, sorted. */
+  triggers: string[];
+}
+
+const pooledByDb = new WeakMap<Db, PooledPostgresDb>();
+const idlePooledDbs: PooledPostgresDb[] = [];
+const activePooledDbs = new Set<PooledPostgresDb>();
 
 function uniqueSchema(): string {
   return `curio_t_${process.pid.toString(36)}_${Math.random().toString(36).slice(2, 10)}`;
@@ -101,7 +110,116 @@ function withSearchPath(url: string, schema: string): string {
   return parsed.toString();
 }
 
-/** Fresh, empty Postgres schema with no migrations applied. */
+function quoteIdent(name: string): string {
+  return `"${name.replaceAll('"', '""')}"`;
+}
+
+async function listUserTables(db: Db): Promise<string[]> {
+  const rows = await db.all<{ tablename: string }>(
+    sql`SELECT tablename FROM pg_tables WHERE schemaname = current_schema() AND tablename <> '_migrations' ORDER BY tablename`,
+  );
+  return rows.map((row) => row.tablename);
+}
+
+async function listTriggers(db: Db): Promise<string[]> {
+  const rows = await db.all<{ tgname: string }>(sql`
+    SELECT t.tgname
+    FROM pg_trigger t
+    JOIN pg_class c ON c.oid = t.tgrelid
+    JOIN pg_namespace n ON n.oid = c.relnamespace
+    WHERE n.nspname = current_schema() AND NOT t.tgisinternal
+    ORDER BY t.tgname`);
+  return rows.map((row) => row.tgname);
+}
+
+function sameList(a: string[], b: string[]): boolean {
+  return a.length === b.length && a.every((value, index) => value === b[index]);
+}
+
+async function dropSchema(schema: string): Promise<void> {
+  const current = admin;
+  // A worker that is already shutting down has closed the shared pool; nothing left to drop.
+  if (!current || current.closed) return;
+  const adminDb = await current.promise;
+  await adminDb.exec(`DROP SCHEMA IF EXISTS ${schema} CASCADE`);
+}
+
+async function hasCrossSchemaReferences(db: Db): Promise<boolean> {
+  const row = await db.get<{ present: boolean }>(sql`
+    SELECT EXISTS (
+      SELECT 1
+      FROM pg_constraint con
+      JOIN pg_class child ON child.oid = con.conrelid
+      JOIN pg_namespace child_ns ON child_ns.oid = child.relnamespace
+      JOIN pg_class parent ON parent.oid = con.confrelid
+      JOIN pg_namespace parent_ns ON parent_ns.oid = parent.relnamespace
+      WHERE con.contype = 'f'
+        AND parent_ns.nspname = current_schema()
+        AND child_ns.nspname <> current_schema()
+    ) AS present`);
+  return Boolean(row?.present);
+}
+
+async function acquirePooledPostgresDb(): Promise<PooledPostgresDb> {
+  const idle = idlePooledDbs.pop();
+  if (idle) {
+    activePooledDbs.add(idle);
+    pooledByDb.set(idle.db, idle);
+    return idle;
+  }
+  const baseUrl = postgresBaseUrl();
+  const schema = uniqueSchema();
+  const adminDb = await postgresAdmin();
+  await adminDb.exec(`CREATE SCHEMA ${schema}`);
+  let db: Db | undefined;
+  try {
+    db = await createDatabase({ databaseUrl: withSearchPath(baseUrl, schema), allowExitOnIdle: true });
+    await runMigrations(db);
+    const entry: PooledPostgresDb = {
+      db,
+      schema,
+      tables: await listUserTables(db),
+      triggers: await listTriggers(db),
+    };
+    activePooledDbs.add(entry);
+    pooledByDb.set(db, entry);
+    return entry;
+  } catch (error) {
+    if (db) await db.close().catch(() => undefined);
+    await dropSchema(schema).catch(() => undefined);
+    throw error;
+  }
+}
+
+async function resetPooledPostgresDb(entry: PooledPostgresDb): Promise<void> {
+  if (!entry.db.health().ok) throw new Error('Postgres test database is closed.');
+  // Tests that alter the schema (extra tables, dropped triggers) must not leak that DDL
+  // into the next harness: discard the schema and let the next acquire replay migrations.
+  const tables = await listUserTables(entry.db);
+  const triggers = await listTriggers(entry.db);
+  if (!sameList(tables, entry.tables) || !sameList(triggers, entry.triggers)) {
+    throw new Error('Postgres test schema changed outside migrations.');
+  }
+  // CASCADE walks foreign keys across schemas; never let one harness truncate another's rows.
+  if (await hasCrossSchemaReferences(entry.db)) {
+    throw new Error('Postgres test schema is referenced by a foreign key from another schema.');
+  }
+  if (tables.length === 0) return;
+  await entry.db.exec(`TRUNCATE ${tables.map(quoteIdent).join(', ')} RESTART IDENTITY CASCADE`);
+}
+
+async function releasePooledPostgresDb(entry: PooledPostgresDb): Promise<void> {
+  activePooledDbs.delete(entry);
+  try {
+    await resetPooledPostgresDb(entry);
+    idlePooledDbs.push(entry);
+  } catch {
+    await entry.db.close().catch(() => undefined);
+    await dropSchema(entry.schema).catch(() => undefined);
+  }
+}
+
+/** Fresh, empty Postgres schema with no migrations applied (never pooled). */
 export async function createEmptyPostgresDb(): Promise<Db> {
   const baseUrl = postgresBaseUrl();
   const schema = uniqueSchema();
@@ -112,18 +230,53 @@ export async function createEmptyPostgresDb(): Promise<Db> {
   return db;
 }
 
-/** Close a test database and drop the schema it owned (Postgres only). */
+/** Close a test database and return pooled schemas to the idle pool (or drop unpooled ones). */
 export async function closeTestDb(db: Db): Promise<void> {
+  const pooled = pooledByDb.get(db);
+  if (pooled) {
+    pooledByDb.delete(db);
+    await releasePooledPostgresDb(pooled);
+    return;
+  }
   const schema = schemaByDb.get(db);
-  await db.close();
+  await db.close().catch(() => undefined);
   if (!schema) return;
   schemaByDb.delete(db);
-  const current = admin;
-  // A worker that is already shutting down has closed the shared pool; nothing left to drop.
-  if (!current || current.closed) return;
-  const adminDb = await current.promise;
-  await adminDb.exec(`DROP SCHEMA IF EXISTS ${schema} CASCADE`);
+  await dropSchema(schema).catch(() => undefined);
 }
+
+let workerShutdown: Promise<void> | undefined;
+
+function shutdownWorker(): Promise<void> {
+  workerShutdown ??= (async () => {
+    const entries = [...activePooledDbs, ...idlePooledDbs.splice(0)];
+    activePooledDbs.clear();
+    for (const entry of entries) {
+      await entry.db.close().catch(() => undefined);
+      await dropSchema(entry.schema).catch(() => undefined);
+    }
+    const current = admin;
+    if (!current) return;
+    current.closed = true;
+    const adminDb = await current.promise.catch(() => undefined);
+    if (adminDb) await adminDb.close().catch(() => undefined);
+  })();
+  return workerShutdown;
+}
+
+function cleanupWorkerAssets(): void {
+  try {
+    rmSync(workerAssetsDir, { recursive: true, force: true });
+  } catch {
+    /* best effort: the worker is exiting */
+  }
+}
+
+process.once('beforeExit', () => {
+  cleanupWorkerAssets();
+  void shutdownWorker();
+});
+process.once('exit', cleanupWorkerAssets);
 
 /**
  * Migrated SQLite template, serialized once per worker process. Every harness starts from
@@ -152,9 +305,7 @@ function sqliteTemplate(): Promise<Buffer> {
 export async function createTestDb(dialect?: 'sqlite' | 'postgres'): Promise<Db> {
   const usePostgres = (dialect ?? (TEST_POSTGRES_URL ? 'postgres' : 'sqlite')) === 'postgres';
   if (usePostgres) {
-    const db = await createEmptyPostgresDb();
-    await runMigrations(db);
-    return db;
+    return (await acquirePooledPostgresDb()).db;
   }
   return createDatabase({ sqliteInitialData: await sqliteTemplate() });
 }
@@ -173,6 +324,9 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
   if (options.dialect === 'postgres' || (!options.dialect && TEST_POSTGRES_URL)) {
     env.DATABASE_URL = TEST_POSTGRES_URL ?? 'postgres://curio:curio@localhost:55432/curio_test';
   }
+  // Harness DBs are :memory:/templated snapshots that cannot be corrupt at startup; tests
+  // exercising the default-on quick_check use createApp directly (sqlite-durability.test.ts).
+  if (!('SQLITE_STARTUP_CHECK' in env)) env.SQLITE_STARTUP_CHECK = 'false';
   const config = loadConfig(testEnv(env));
   const db = await createTestDb(options.dialect);
   const curio = await createApp({
@@ -180,6 +334,9 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
     db,
     logger: options.logger ?? createLogger('silent'),
     workLimitOverrides: options.workLimitOverrides,
+    skipMigrations: true,
+    skipPostgresBus: true,
+    skipStartupOrphanSweep: true,
     ...(options.peer ? { peerResolver: () => options.peer ?? { address: null, port: null } } : {}),
   });
   return {
