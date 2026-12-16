@@ -67,7 +67,10 @@ describe('artifact viewer reload and responsiveness wiring', () => {
     expect(page).not.toContain('onCommentPosted={isBoard ?');
     expect(page).not.toContain('onCommentPosted: () => void load()');
     expect(page).not.toContain('if (isBoard) void refreshCommentsOnly(artifact.slug);');
-    expect(page).toMatch(/onChanged=\{\(\) => \{\s*void refreshCommentsOnly\(artifact\.slug\);\s*\}\}/);
+    // ProposalsDrawer publishes a new version and updates proposal counts, so its onChanged
+    // still reloads the artifact rather than refreshing comments only.
+    expect(page).toMatch(/onChanged=\{\(\) => \{\s*void load\(\);\s*\}\}/);
+    expect(page).not.toMatch(/onChanged=\{\(\) => \{\s*void refreshCommentsOnly/);
     expect(page).toContain("navigate(`/a/${artifact.slug}/v/${option.version}`)");
     expect(page).toContain("navigate(`/a/${result.slug}`)");
   });

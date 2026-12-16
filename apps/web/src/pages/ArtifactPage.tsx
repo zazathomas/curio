@@ -1942,7 +1942,7 @@ export function ArtifactPage({ me }: ArtifactPageProps) {
                   }
                 }}
                 onChanged={() => {
-                  void refreshCommentsOnly(artifact.slug);
+                  void load();
                 }}
               />
             </Suspense>
