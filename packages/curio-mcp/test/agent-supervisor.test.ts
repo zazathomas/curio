@@ -13,7 +13,7 @@ import type { AddressInfo } from 'node:net';
 import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import { serve, type ServerType } from '@hono/node-server';
 import { loadConfig } from '../../../apps/server/src/config.js';
 import { createApp, type CurioApp } from '../../../apps/server/src/index.js';
@@ -41,6 +41,7 @@ let baseUrl = '';
 let cookie = '';
 let tempDir = '';
 let supervisor: AgentSupervisor | undefined;
+let sharedServer = false;
 
 async function freePort(): Promise<number> {
   return new Promise<number>((resolve) => {
@@ -52,7 +53,7 @@ async function freePort(): Promise<number> {
   });
 }
 
-async function bootServer(): Promise<void> {
+async function startServer(): Promise<void> {
   const port = await freePort();
   const config = loadConfig({
     NODE_ENV: 'test',
@@ -76,9 +77,29 @@ async function bootServer(): Promise<void> {
     body: JSON.stringify({ email: 'agent-owner@example.com' }),
   });
   cookie = (login.headers.get('set-cookie') ?? '').match(/curio_session=([^;]+)/)?.[1] ?? '';
+}
+
+async function prepareTempEnv(): Promise<void> {
   tempDir = await mkdtemp(path.join(tmpdir(), 'curio-agent-sup-'));
   process.env.CURIO_CONFIG_DIR = tempDir;
   process.env.CURIO_URL = baseUrl;
+}
+
+async function bootServer(): Promise<void> {
+  await startServer();
+  await prepareTempEnv();
+}
+
+async function closeServer(): Promise<void> {
+  if (server) {
+    (server as ServerType & { closeAllConnections?: () => void }).closeAllConnections?.();
+    server.close();
+    server = undefined;
+  }
+  if (curio) {
+    await curio.close();
+    curio = undefined;
+  }
 }
 
 async function approveInBrowser(authorizeUrl: string): Promise<void> {
@@ -112,7 +133,7 @@ async function waitFor<T>(fn: () => Promise<T | null | undefined | false>, timeo
   while (Date.now() < deadline) {
     const value = await fn();
     if (value) return value;
-    await new Promise((resolve) => setTimeout(resolve, 40));
+    await new Promise((resolve) => setTimeout(resolve, 15));
   }
   throw new Error(`Condition not met within ${timeoutMs}ms`);
 }
@@ -246,14 +267,7 @@ afterEach(async () => {
     await supervisor.stop();
     supervisor = undefined;
   }
-  if (server) {
-    server.close();
-    server = undefined;
-  }
-  if (curio) {
-    await curio.close();
-    curio = undefined;
-  }
+  if (!sharedServer) await closeServer();
   if (tempDir) {
     await rm(tempDir, { recursive: true, force: true });
     tempDir = '';
@@ -520,9 +534,22 @@ describe('comment routing (shouldAgentHandleComment / agentHandleOfComment)', ()
 });
 
 describe('AgentSupervisor SSE + 🚫 cancellation & CLI commands', () => {
-  it('cancels an in-flight agent run immediately on 🚫 reaction over SSE', async () => {
-    await bootServer();
+  describe('shared-server flows', () => {
+    beforeAll(async () => {
+      sharedServer = true;
+      await startServer();
+    });
 
+    beforeEach(async () => {
+      await prepareTempEnv();
+    });
+
+    afterAll(async () => {
+      sharedServer = false;
+      await closeServer();
+    });
+
+  it('cancels an in-flight agent run immediately on 🚫 reaction over SSE', async () => {
     // Sign in with OAuth so the supervisor uses an OAuth-backed token with curio:comment.
     const creds = await loginPkce({ baseUrl, openUrl: approveInBrowser, timeoutMs: 10_000 });
     const artifactRes = await fetch(`${baseUrl}/api/v1/artifacts`, {
@@ -628,7 +655,6 @@ describe('AgentSupervisor SSE + 🚫 cancellation & CLI commands', () => {
   });
 
   it('supports `curio-mcp agent init` and `curio-mcp agent doctor --json`', async () => {
-    await bootServer();
     await loginPkce({ baseUrl, openUrl: approveInBrowser, timeoutMs: 10_000 });
 
     const cfgPath = path.join(tempDir, 'agents.json');
@@ -689,7 +715,6 @@ describe('AgentSupervisor SSE + 🚫 cancellation & CLI commands', () => {
   });
 
   it('runs a worktree: true agent inside its own git worktree of cwd', async () => {
-    await bootServer();
     const creds = await loginPkce({ baseUrl, openUrl: approveInBrowser, timeoutMs: 10_000 });
     const doc = await createDoc('Worktree Doc');
 
@@ -754,8 +779,6 @@ describe('AgentSupervisor SSE + 🚫 cancellation & CLI commands', () => {
   });
 
   it('fences malicious board cardTitle and sanitizes malicious cardId when AgentSupervisor dispatches a board comment', async () => {
-    await bootServer();
-
     const creds = await loginPkce({ baseUrl, openUrl: approveInBrowser, timeoutMs: 10_000 });
     const boardDoc = {
       version: 1,
@@ -911,6 +934,8 @@ describe('AgentSupervisor SSE + 🚫 cancellation & CLI commands', () => {
     expect(() => parseDaemonArgs(['--bogus'])).toThrow(/Unknown option/);
   });
 
+  });
+
   it('strips host secrets and CURIO_TOKEN via buildChildEnv while respecting passthrough_env, fences pending edit requests, and aborts reconnect backoff immediately in stop()', async () => {
     await bootServer();
 
@@ -958,6 +983,7 @@ describe('AgentSupervisor SSE + 🚫 cancellation & CLI commands', () => {
         ],
       });
 
+      const logs: SupervisorLogEntry[] = [];
       let editHandled = false;
       supervisor = new AgentSupervisor({
         config,
@@ -967,6 +993,7 @@ describe('AgentSupervisor SSE + 🚫 cancellation & CLI commands', () => {
         reconnectMaxMs: 30_000,
         keepAwake: false,
         onLog: (entry) => {
+          logs.push(entry);
           if (entry.msg === 'edit_request_handled') editHandled = true;
         },
       });
@@ -1011,9 +1038,16 @@ describe('AgentSupervisor SSE + 🚫 cancellation & CLI commands', () => {
 
       // Shut down server while supervisor is running so SSE enters 30s reconnect backoff,
       // then verify supervisor.stop() finishes immediately (< 2s) via backoffAbort.
-      server?.close();
+      const activeServer = server;
       server = undefined;
-      await new Promise((resolve) => setTimeout(resolve, 100));
+      if (activeServer) {
+        (activeServer as ServerType & { closeAllConnections?: () => void }).closeAllConnections?.();
+        activeServer.close();
+      }
+      await waitFor(
+        async () => logs.some((entry) => entry.msg === 'sse_closed' || entry.msg === 'sse_disconnected'),
+        5_000,
+      );
       const stopStarted = Date.now();
       await supervisor.stop();
       supervisor = undefined;
@@ -1033,8 +1067,21 @@ describe('AgentSupervisor SSE + 🚫 cancellation & CLI commands', () => {
 });
 
 describe('AgentSupervisor resilience: live feed, sessions, restart recovery, lease loss, SSE watchdog', () => {
+  beforeAll(async () => {
+    sharedServer = true;
+    await startServer();
+  });
+
+  beforeEach(async () => {
+    await prepareTempEnv();
+  });
+
+  afterAll(async () => {
+    sharedServer = false;
+    await closeServer();
+  });
+
   it('publishes a live step feed, persists a run summary, resumes sessions with delta thread context, and rotates sessions', async () => {
-    await bootServer();
     const creds = await loginPkce({ baseUrl, openUrl: approveInBrowser, timeoutMs: 10_000 });
     const doc = await createDoc('Feed Doc');
 
@@ -1141,7 +1188,6 @@ describe('AgentSupervisor resilience: live feed, sessions, restart recovery, lea
   });
 
   it('re-drives a run interrupted by a daemon restart instead of dropping it', async () => {
-    await bootServer();
     const creds = await loginPkce({ baseUrl, openUrl: approveInBrowser, timeoutMs: 10_000 });
     const doc = await createDoc('Recovery Doc');
     const stateDir = path.join(tempDir, 'state-recover');
@@ -1214,7 +1260,6 @@ describe('AgentSupervisor resilience: live feed, sessions, restart recovery, lea
   });
 
   it('exits with code 1 after losing its handle lease to another daemon (3 consecutive 409s)', async () => {
-    await bootServer();
     const creds = await loginPkce({ baseUrl, openUrl: approveInBrowser, timeoutMs: 10_000 });
     const config = parseAgentsConfig({
       url: baseUrl,
@@ -1257,7 +1302,6 @@ describe('AgentSupervisor resilience: live feed, sessions, restart recovery, lea
   });
 
   it('reconnects the SSE stream when it goes idle and keeps handling comments', async () => {
-    await bootServer();
     const creds = await loginPkce({ baseUrl, openUrl: approveInBrowser, timeoutMs: 10_000 });
     const doc = await createDoc('Watchdog Doc');
     const promptCapture = path.join(tempDir, 'wd-prompt.txt');
@@ -1294,7 +1338,6 @@ describe('AgentSupervisor resilience: live feed, sessions, restart recovery, lea
   });
 
   it('reclaims its own host-bound lease after an unclean exit while still blocking concurrent daemons', async () => {
-    await bootServer();
     const creds = await loginPkce({ baseUrl, openUrl: approveInBrowser, timeoutMs: 10_000 });
     const stateDir = path.join(tempDir, 'state-reclaim');
     const mkConfig = (dir: string) =>
@@ -1390,7 +1433,6 @@ describe('AgentSupervisor resilience: live feed, sessions, restart recovery, lea
   });
 
   it('stays alive as a standalone daemon and reconnects across proxy FIN and RST SSE disconnects', async () => {
-    tempDir = await mkdtemp(path.join(tmpdir(), 'curio-agent-sup-'));
     let sseConnections = 0;
     let heartbeats = 0;
     const mockServer = createServer((req, res) => {
@@ -1426,15 +1468,15 @@ describe('AgentSupervisor resilience: live feed, sessions, restart recovery, lea
         res.write(`event: ready\ndata: ${JSON.stringify({ user_id: 'u-1', since: 0, ts: Date.now(), keepalive_ms: 10_000 })}\n\n`);
         if (conn === 1) {
           // Simulate clean proxy FIN after short idle.
-          setTimeout(() => res.end(), 120);
+          setTimeout(() => res.end(), 20);
         } else if (conn === 2) {
           // Simulate abrupt proxy RST / socket drop.
-          setTimeout(() => res.socket?.destroy(), 120);
+          setTimeout(() => res.socket?.destroy(), 20);
         } else {
           // Keep connection #3 open with keepalives.
           const ka = setInterval(() => {
             if (!res.writableEnded) res.write(': keepalive\n\n');
-          }, 100);
+          }, 20);
           ka.unref();
           res.on('close', () => clearInterval(ka));
         }
@@ -1533,6 +1575,20 @@ describe('AgentSupervisor resilience: live feed, sessions, restart recovery, lea
 });
 
 describe('AgentSupervisor multi-agent Task Board workflow', () => {
+  beforeAll(async () => {
+    sharedServer = true;
+    await startServer();
+  });
+
+  beforeEach(async () => {
+    await prepareTempEnv();
+  });
+
+  afterAll(async () => {
+    sharedServer = false;
+    await closeServer();
+  });
+
   async function createBoard(title: string, cards: { id: string; title: string }[]): Promise<{ slug: string; id: string }> {
     const boardDoc = {
       version: 1,
@@ -1567,7 +1623,6 @@ describe('AgentSupervisor multi-agent Task Board workflow', () => {
   }
 
   it('chains programmer -> qa -> programmer hand-offs on one card, stops at max_agent_hops with a notice, and keeps per-card sessions', async () => {
-    await bootServer();
     const creds = await loginPkce({ baseUrl, openUrl: approveInBrowser, timeoutMs: 10_000 });
     const board = await createBoard('Handoff Board', [{ id: 'card-1', title: 'Add login' }]);
     const stateDir = path.join(tempDir, 'state-handoff');
@@ -1656,7 +1711,6 @@ describe('AgentSupervisor multi-agent Task Board workflow', () => {
   });
 
   it('runs different cards of one board in parallel while serializing work within a card', async () => {
-    await bootServer();
     const creds = await loginPkce({ baseUrl, openUrl: approveInBrowser, timeoutMs: 10_000 });
     const board = await createBoard('Parallel Board', [
       { id: 'card-a', title: 'A' },
@@ -1664,13 +1718,48 @@ describe('AgentSupervisor multi-agent Task Board workflow', () => {
     ]);
     const timeline = path.join(tempDir, 'timeline.jsonl');
     const runner = path.join(tempDir, 'slow-card-runner.mjs');
-    await writeFakePiRpcRunner(runner, {
-      promptCapture: path.join(tempDir, 'par-prompt.txt'),
-      argvCapture: path.join(tempDir, 'par-argv.json'),
-      reply: 'Done.',
-      delayMs: 1_200,
-      timeline,
-    });
+    const cardBStarted = path.join(tempDir, 'card-b-started');
+    await writeFile(
+      runner,
+      [
+        `#!${process.execPath}`,
+        'import { appendFileSync, existsSync, writeFileSync } from "node:fs";',
+        `writeFileSync(${JSON.stringify(path.join(tempDir, 'par-argv.json'))}, JSON.stringify(process.argv.slice(2)));`,
+        'const startedAt = Date.now();',
+        'const session = process.argv[process.argv.indexOf("--session") + 1];',
+        'let buf = "";',
+        'process.stdin.setEncoding("utf8");',
+        'process.stdin.on("data", (chunk) => {',
+        '  buf += chunk;',
+        '  const nl = buf.indexOf("\\n");',
+        '  if (nl < 0) return;',
+        '  const msg = JSON.parse(buf.slice(0, nl));',
+        `  writeFileSync(${JSON.stringify(path.join(tempDir, 'par-prompt.txt'))}, String(msg.message ?? ""));`,
+        '  const emit = (o) => process.stdout.write(JSON.stringify(o) + "\\n");',
+        '  emit({ type: "agent_start" });',
+        '  emit({ type: "tool_execution_start", toolCallId: "t1", toolName: "bash", args: { command: "ls -la" } });',
+        '  emit({ type: "tool_execution_end", toolCallId: "t1", isError: false });',
+        '  const finish = () => {',
+        `    appendFileSync(${JSON.stringify(timeline)}, JSON.stringify({ startedAt, endedAt: Date.now(), session }) + "\\n");`,
+        '    emit({ type: "message_end", message: { role: "assistant", stopReason: "stop", content: [{ type: "text", text: "Done." }] } });',
+        '    emit({ type: "agent_settled", aborted: false });',
+        '    process.exit(0);',
+        '  };',
+        '  const prompt = String(msg.message ?? "");',
+        '  if (prompt.includes("work on A")) {',
+        '    const deadline = Date.now() + 5_000;',
+        '    const wait = setInterval(() => {',
+        `      if (existsSync(${JSON.stringify(cardBStarted)}) || Date.now() > deadline) { clearInterval(wait); finish(); }`,
+        '    }, 15);',
+        '  } else {',
+        `    if (prompt.includes("work on B")) writeFileSync(${JSON.stringify(cardBStarted)}, "started");`,
+        '    finish();',
+        '  }',
+        '});',
+      ].join('\n'),
+      'utf8',
+    );
+    await chmod(runner, 0o755);
     const config = parseAgentsConfig({
       url: baseUrl,
       keep_awake: false,

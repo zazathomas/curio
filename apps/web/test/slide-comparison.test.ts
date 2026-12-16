@@ -3,11 +3,9 @@
  * around their unchanged slides so an insertion or a removal never shifts the rest of the deck,
  * the alignment becomes rows with collapsed unchanged runs, the wire payload is read defensively,
  * and the rows are planned against a thumbnail budget so the DOM work stays bounded. The drawer
- * and component wiring is pinned as source-level invariants in the style of `review-targets.test.ts`.
+ * and component wiring is covered by the browser suite (`e2e/slide-proposal-review.spec.ts`).
  */
 
-import { readFileSync } from 'node:fs';
-import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
 import {
   SLIDE_THUMBNAIL_PAGE,
@@ -20,12 +18,6 @@ import {
   type SlideChange,
   type SlideDiffSlide,
 } from '../src/lib/slideComparison';
-
-const webRoot = fileURLToPath(new URL('..', import.meta.url));
-
-function read(relativePath: string): string {
-  return readFileSync(`${webRoot}${relativePath}`, 'utf8');
-}
 
 function slide(index: number, text: string, key = text, extra: Partial<SlideDiffSlide> = {}): SlideDiffSlide {
   return { index, markdown: text, notes: null, key, truncated: false, notes_truncated: false, ...extra };
@@ -303,58 +295,3 @@ describe('planSlideRows', () => {
   });
 });
 
-/* ------------------------------------------------------------------ */
-/* Wiring: drawer, comparison component, thumbnail                    */
-/* ------------------------------------------------------------------ */
-
-describe('slide comparison wiring', () => {
-  it('shows the slide comparison only for slide decks, keyed per proposal, and keeps the source diff', () => {
-    const drawer = read('src/components/ProposalsDrawer.tsx');
-    expect(drawer).toContain("import { SlideProposalDiff } from './SlideProposalDiff';");
-    expect(drawer).toContain("import { SLIDES_MIME } from '../lib/slideComparison';");
-    expect(drawer).toContain('artifactType: result.artifact_type ?? null,');
-    // One instance per selected proposal: its in-flight read is discarded with the instance.
-    expect(drawer).toContain('<SlideProposalDiff key={active.id} slug={slug} proposalId={active.id} onAvailability={setAvailability} />');
-    expect(drawer.match(/data-testid="proposal-diff"/g)?.length).toBe(2);
-    expect(drawer).toContain('data-testid="proposal-source-diff"');
-    expect(drawer).toContain('Source diff · +{diff.additions} −{diff.deletions}');
-  });
-
-  it('reads the exact proposal through the permission-checked route and drops late responses', () => {
-    const component = read('src/components/SlideProposalDiff.tsx');
-    expect(component).toContain('api.proposalSlideDiff(slug, proposalId)');
-    expect(component).toContain('const parsed = parseSlideComparison(payload);');
-    expect(component).toContain('if (cancelled) return;');
-    // Every cancel check is preceded by the effect's own flag being armed.
-    const effect = component.slice(component.indexOf('api.proposalSlideDiff(slug, proposalId)'), component.indexOf('const rows = useMemo('));
-    expect(effect.match(/if \(cancelled\) return;/g)?.length).toBe(2);
-    expect(component).toContain('}, [slug, proposalId]);');
-    expect(component).toContain('data-testid="slide-comparison-unavailable"');
-    expect(component).toContain('data-testid="slide-comparison-truncated"');
-    expect(component).toContain('data-testid="slide-change-row" data-kind={change.kind}');
-    expect(component).toContain('data-testid="slide-unchanged-run"');
-    // Unchanged runs render their thumbnails only while open, within the planned budget.
-    expect(component).toContain('{isOpen ? (');
-    expect(component).toContain('slides.slice(0, planned.thumbnails)');
-    expect(component).toContain('setBudget((current) => current + SLIDE_THUMBNAIL_PAGE)');
-    // The Markdown parser load is also cancelled, and only visible thumbnails are parsed.
-    const parser = component.slice(component.indexOf('function useSlideHtml('));
-    expect(parser).toContain('if (cancelled) return;');
-    expect(parser).toContain("const { marked } = await import('marked');");
-  });
-
-  it('renders thumbnails through the single sanitizer, scaled and inert', () => {
-    const thumbnail = read('src/components/viewers/SlideThumbnail.tsx');
-    expect(thumbnail).toContain("import { renderSanitizedInto } from '../../lib/safeDom';");
-    expect(thumbnail).toContain('renderSanitizedInto(body, html);');
-    expect(thumbnail).not.toMatch(/dangerouslySetInnerHTML|innerHTML/);
-    expect(thumbnail).toContain('data-testid="slide-thumbnail"');
-    expect(thumbnail).toContain('data-side={side}');
-    expect(thumbnail).toContain('data-slide-index={slideIndex ?? undefined}');
-    expect(thumbnail).toContain('inert');
-    expect(thumbnail).toContain('role="img"');
-    expect(thumbnail).toContain('aria-label={label}');
-    expect(read('src/components/SlideProposalDiff.tsx')).not.toMatch(/dangerouslySetInnerHTML|innerHTML/);
-    expect(read('src/lib/api.ts')).toContain('`/api/v1/artifacts/${encodeURIComponent(slug)}/proposals/${encodeURIComponent(id)}/slide-diff`');
-  });
-});

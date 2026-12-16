@@ -2,8 +2,9 @@
  * Browser checks in the reviewer's browser (checks-view): the per-frame MessageChannel that
  * only counts bounded startup telemetry and denies every capability call; fail-closed outcomes
  * (no readiness, cancellation, another version); the sanitized submit body; wording limited to
- * what was observed; the bootstrap's bounded early-failure capture; and the ArtifactPage wiring
- * that keeps the surface discoverable before sharing and obedient to the server switch.
+ * what was observed; the bootstrap's bounded early-failure capture; and the bounds shared with
+ * the parent schema. The ArtifactPage wiring is covered by the browser suite
+ * (`e2e/browser-checks.spec.ts`).
  */
 
 import { readFileSync } from 'node:fs';
@@ -35,12 +36,6 @@ import {
   type CheckFrameResult,
 } from '../src/lib/browserChecks';
 import { BrowserChecks, CheckPreview, CheckReport } from '../src/components/BrowserChecks';
-
-const webRoot = fileURLToPath(new URL('..', import.meta.url));
-
-function read(relativePath: string): string {
-  return readFileSync(`${webRoot}${relativePath}`, 'utf8');
-}
 
 function jsonResponse(status: number, payload: unknown): Response {
   return new Response(JSON.stringify(payload), { status, headers: { 'content-type': 'application/json' } });
@@ -1043,51 +1038,3 @@ describe('BrowserChecks component', () => {
   });
 });
 
-/* ------------------------------------------------------------------ */
-/* ArtifactPage wiring                                                 */
-/* ------------------------------------------------------------------ */
-
-describe('artifact page wiring', () => {
-  const page = read('src/pages/ArtifactPage.tsx');
-
-  it('is discoverable before sharing: the Checks entry precedes the Share action in the toolbar', () => {
-    const checks = page.indexOf('testId="checks-button"');
-    const share = page.indexOf('testId="share-button"');
-    expect(checks).toBeGreaterThan(0);
-    expect(share).toBeGreaterThan(0);
-    expect(checks).toBeLessThan(share);
-    // The refined header keeps Checks (with its status) in the single More menu and Share inline.
-    expect(page).toContain('testId="checks-button"');
-    expect(page).toContain('testId="share-button"');
-    expect(page).toContain("label: 'Run browser checks'");
-    expect(read('src/components/BrowserChecks.tsx')).toContain(
-      'Run the previews, read what was observed, then record the findings before sharing.',
-    );
-  });
-
-  it('replaces the preview with the checks panel for the same exact version and only for sandboxed types', () => {
-    expect(page).toContain('const checksPanel = checksOpen ? (\n    <BrowserChecks');
-    expect(page).toContain('version={version.version}');
-    expect(page).toContain('latestVersion={artifact.current_version}');
-    expect(page).toContain('canRun={canEdit}');
-    // Both viewer usages stay in place beside the panel, one per layout branch.
-    expect(page.match(/\{checksPanel \?\? \(/g)?.length).toBe(2);
-    expect(page.match(/<ViewerSwitch\n/g)?.length).toBe(2);
-    expect(page).not.toContain('rounded-');
-    expect(page).toContain('const checksAvailable = Boolean(artifact && version && checksType && artifact.role !== null);');
-    expect(page).toContain('SNAPSHOT_EXPORT_TYPES.has(version.type)');
-    // The run is offered only to editors and recording is bound to the version on screen.
-    const component = read('src/components/BrowserChecks.tsx');
-    expect(component).toContain('const submittable = input !== null && run?.version === version && canRun && enabled;');
-    expect(component).toContain('if (previous && previous.phase === \'running\') {');
-    expect(component).toContain('setNotice(\'Run cancelled. Nothing was recorded.\');');
-    // Anonymous public-link visitors never fetch findings.
-    expect(component).toContain('if (!allowed || !slug || version === null) {');
-  });
-
-  it('closes the panel when the artifact changes', () => {
-    // The slug-change reset effect clears the checks panel together with every other
-    // artifact-scoped surface; the dependency list keeps it tied to the current viewer.
-    expect(page).toContain("    iframeSelectionRef.current = '';\n    setChecksOpen(false);\n  }, [slug]);");
-  });
-});
