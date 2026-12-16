@@ -149,11 +149,34 @@ describe('P2-2: PNG export across SVG, Excalidraw, and HTML-renderable artifact 
     expect(output.data.byteLength).toBeGreaterThan(200);
   });
 
-  it('Bug #5 regression: convertPng returns valid PNG magic bytes for image/svg+xml', async () => {
-    const artifact = makeArtifact({
-      type: 'image/svg+xml',
-      content: '<svg xmlns="http://www.w3.org/2000/svg" width="80" height="40"><rect width="80" height="40" fill="#2563eb"/></svg>',
-    });
+  it.each([
+    {
+      label: 'text/html (multi-file bundle)',
+      artifact: makeArtifact({
+        type: 'text/html',
+        content: null,
+        files: {
+          'index.html':
+            '<!doctype html><html><head><link rel="stylesheet" href="./styles.css"></head><body><main class="card">Bundled HTML</main></body></html>',
+          'styles.css': '.card { padding: 20px; border: 1px solid #cbd5e1; }',
+        },
+      }),
+    },
+    {
+      label: 'text/html (zero-height body fallback)',
+      artifact: makeArtifact({
+        type: 'text/html',
+        content: '<!doctype html><html><body style="height:0;max-height:0;margin:0;overflow:hidden"></body></html>',
+      }),
+    },
+    {
+      label: 'image/svg+xml (valid SVG)',
+      artifact: makeArtifact({
+        type: 'image/svg+xml',
+        content: '<svg xmlns="http://www.w3.org/2000/svg" width="80" height="40"><rect width="80" height="40" fill="#2563eb"/></svg>',
+      }),
+    },
+  ])('Bug #5 regression: convertPng returns valid PNG magic bytes for $label', async ({ artifact }) => {
     const output = await convertPng(artifact);
     expect(output.mime).toBe('image/png');
     expect(output.filename).toBe(`${artifact.slug}-v${artifact.version}.png`);
