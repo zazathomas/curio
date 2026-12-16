@@ -165,11 +165,17 @@ test('adaptive contrast edge: white app in light mode, navy deck in dark mode, n
   await page.addInitScript(() => {
     if (window.top === window) localStorage.setItem('curio:theme', 'light');
   });
+  const canvas = page.getByTestId('artifact-canvas');
   await page.goto(`/a/${white.slug}`);
-  await expect(page.getByTestId('artifact-canvas')).toHaveAttribute('data-edge', 'on-light', { timeout: 10_000 });
-  await page.goto(`/a/${teal.slug}`);
-  await page.waitForTimeout(1600);
-  await expect(page.getByTestId('artifact-canvas')).not.toHaveAttribute('data-edge', /.+/);
+  await expect(canvas).toHaveAttribute('data-edge', 'on-light', { timeout: 10_000 });
+  // Navigate within the app so the same canvas survives the artifact switch carrying its old
+  // `on-light` edge. The removed attribute is the observable; no settle delay is needed.
+  await page.evaluate((next) => {
+    window.history.pushState({}, '', next);
+    window.dispatchEvent(new PopStateEvent('popstate'));
+  }, `/a/${teal.slug}`);
+  await expect(page.frameLocator('[data-testid="artifact-frame"]').locator('h1')).toHaveText('Teal');
+  await expect.poll(() => canvas.getAttribute('data-edge')).toBeNull();
 
   // Gallery card: the white app's thumbnail gets the edge inside its white card.
   await page.goto('/');

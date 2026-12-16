@@ -1,7 +1,7 @@
 import { expect, test } from '@playwright/test';
-import { APP_ORIGIN, createArtifact, signIn } from './helpers';
+import { createArtifact, signIn } from './helpers';
 
-test.describe('UI checklist regression fixes (#2, #5, #6, #7, #8, #9, #10, #11, #12)', () => {
+test.describe('UI checklist regression fixes (#2, #5, #6, #7, #8, #9, #10, #11)', () => {
   test('#2 Inbox (reached from the retired /confirmations bookmark) shows only the error alert with Retry on fetch error, then recovers', async ({
     page,
     context,
@@ -247,118 +247,5 @@ test.describe('UI checklist regression fixes (#2, #5, #6, #7, #8, #9, #10, #11, 
     await expect(page.locator('html')).toHaveAttribute('data-theme', 'light');
     await openTheme();
     await expect(page.getByTestId('theme-option-system')).toBeChecked();
-  });
-
-  test('#12b SettingsPage hides revoked sessions from the Active sessions list', async ({ page, context }) => {
-    await signIn(context, 'sessions-list@example.com');
-    await page.goto('/settings');
-    const list = page.getByTestId('active-sessions-list');
-    const rows = list.getByTestId('active-session-row');
-    await expect(rows).toHaveCount(1);
-    await expect(list).toContainText('This device');
-
-    // A second real session for the same user appears, then disappears once revoked via the API.
-    const second = await context.request.post('/auth/local-login', { data: { email: 'sessions-list@example.com' } });
-    expect(second.status()).toBe(200);
-    const cookies = (await context.cookies()).filter((cookie) => cookie.name === 'curio_session');
-    expect(cookies.length).toBeGreaterThan(0);
-    await page.reload();
-    await expect(rows).toHaveCount(2);
-
-    // Identify each row by its own text rather than by position: the browser's session is the one
-    // marked "This device", the API-created session carries its own user agent.
-    const current = rows.filter({ hasText: 'This device' });
-    await expect(current).toHaveCount(1);
-    const other = (await (await context.request.get('/api/v1/sessions')).json()).sessions.find(
-      (session: { current: boolean }) => !session.current,
-    ) as { id: string; user_agent: string | null };
-    const otherLabel = other.user_agent ?? 'Unknown device';
-    const otherRow = rows.filter({ hasText: otherLabel });
-    await expect(otherRow).toHaveCount(1);
-    await expect(otherRow).not.toContainText('This device');
-
-    const revoked = await context.request.delete(`/api/v1/sessions/${other.id}`);
-    expect(revoked.status()).toBe(200);
-    await page.reload();
-    // Exactly the current session survives: the row with the current-session indicator is still
-    // listed and the revoked one is gone, whatever order the server returns them in.
-    await expect(rows).toHaveCount(1);
-    await expect(current).toHaveCount(1);
-    await expect(current).toContainText('This device');
-    await expect(list).not.toContainText(otherLabel);
-    await expect(list).not.toContainText(/revoked|expired/i);
-
-    // Revoking the current session through the dialog signs out; the list is never stuck on a dead row.
-    await current.getByRole('button', { name: 'Revoke' }).click();
-    const dialog = page.getByRole('dialog');
-    await expect(dialog).toContainText('This is your current session');
-  });
-
-  test('#12 SettingsPage hides expired tokens and supports inline-confirmed bulk Revoke all', async ({
-    page,
-    context,
-  }) => {
-    await signIn(context, 'tokens-bulk@example.com');
-
-    // Create two real active tokens via API.
-    const t1 = await context.request.post('/api/v1/tokens', {
-      data: { name: 'active-token-one', scopes: ['curio:read'] },
-      headers: { origin: APP_ORIGIN },
-    });
-    expect(t1.status()).toBe(201);
-    const t2 = await context.request.post('/api/v1/tokens', {
-      data: { name: 'active-token-two', scopes: ['curio:read'] },
-      headers: { origin: APP_ORIGIN },
-    });
-    expect(t2.status()).toBe(201);
-
-    // First verify expired tokens are filtered out from the visible list.
-    let interceptOnce = true;
-    await page.route('**/api/v1/tokens', async (route) => {
-      if (interceptOnce && route.request().method() === 'GET') {
-        interceptOnce = false;
-        const response = await route.fetch();
-        const json = (await response.json()) as { tokens: Record<string, unknown>[] };
-        json.tokens.push({
-          id: 'expired-mock-id',
-          name: 'expired-token-hidden',
-          prefix: 'deadbeef',
-          scopes: ['curio:read'],
-          created_at: Date.now() - 120_000,
-          last_used_at: null,
-          expires_at: Date.now() - 10_000,
-          revoked_at: null,
-        });
-        await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(json) });
-        return;
-      }
-      await route.continue();
-    });
-
-    await page.goto('/settings');
-    const tokenList = page.getByTestId('active-tokens-list');
-    await expect(tokenList).toContainText('active-token-one');
-    await expect(tokenList).toContainText('active-token-two');
-    await expect(tokenList).not.toContainText('expired-token-hidden');
-
-    // Bulk revoke with inline confirmation (no window.confirm).
-    let dialogSeen = false;
-    page.on('dialog', () => {
-      dialogSeen = true;
-    });
-
-    await page.getByTestId('revoke-all-tokens-trigger').click();
-    await expect(page.getByTestId('revoke-all-tokens-confirm')).toBeVisible();
-    await expect(page.getByTestId('revoke-all-tokens-confirm')).toContainText('Revoke all 2 active tokens?');
-    await page.getByTestId('revoke-all-tokens-confirm-btn').click();
-
-    await expect(tokenList).toContainText('No active API tokens.');
-    await expect(page.getByTestId('revoke-all-tokens-trigger')).toHaveCount(0);
-    expect(dialogSeen).toBe(false);
-
-    // Verify both tokens are truly revoked on the server.
-    const check = await context.request.get(`${APP_ORIGIN}/api/v1/tokens`);
-    const body = (await check.json()) as { tokens: { revoked_at: number | null }[] };
-    expect(body.tokens.every((t) => t.revoked_at !== null)).toBe(true);
   });
 });

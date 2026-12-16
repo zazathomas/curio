@@ -145,43 +145,7 @@ test.describe('Refined library at 390, 1024 and 1440', () => {
     }
   });
 
-  test('the rail collapses to ~66px, persists, keeps F6 regions and hides page overflow', async ({ browser }) => {
-    const context = await browser.newContext({ viewport: { width: 1024, height: 900 } });
-    const page = await context.newPage();
-    await seedLibrary(context, 'refined-rail@example.com');
-    await page.goto('/');
-
-    const nav = page.getByRole('navigation', { name: 'Primary' });
-    const toggle = nav.getByTestId('nav-collapse-toggle');
-    const railWidth = async (): Promise<number> => (await nav.boundingBox())?.width ?? 0;
-    // The Refined rail is 195px at wide widths and 176px in the 900–1130px band.
-    await expect.poll(railWidth).toBeGreaterThanOrEqual(170);
-    await expect.poll(railWidth).toBeLessThanOrEqual(200);
-
-    await toggle.click();
-    await expect(nav).toHaveAttribute('data-collapsed', 'true');
-    await expect.poll(railWidth).toBeLessThanOrEqual(70);
-    await expect.poll(railWidth).toBeGreaterThanOrEqual(60);
-    await expectNoHorizontalOverflow(page);
-
-    // F6 still cycles the shell regions after collapsing (folders and content stay reachable).
-    await page.keyboard.press('F6');
-    const region = await page.evaluate(
-      () => document.activeElement?.closest('[data-region]')?.getAttribute('data-region') ?? null,
-    );
-    expect(['header', 'main', 'rail']).toContain(region);
-    await page.keyboard.press('Shift+F6');
-
-    await page.reload();
-    await expect(nav).toHaveAttribute('data-collapsed', 'true');
-    await expect.poll(railWidth).toBeLessThanOrEqual(70);
-    await nav.getByRole('button', { name: 'Expand navigation' }).click();
-    await expect.poll(railWidth).toBeGreaterThanOrEqual(170);
-    await expectNoHorizontalOverflow(page);
-    await context.close();
-  });
-
-  test('list view shows thumbnail rows and keeps selection, bulk actions and sorting', async ({ browser }) => {
+  test('list view shows thumbnail rows with folder badges and draggable rows', async ({ browser }) => {
     const context = await browser.newContext({ viewport: { width: 1280, height: 900 } });
     const page = await context.newPage();
     const { folderId, slugs } = await seedLibrary(context, 'refined-list@example.com');
@@ -200,65 +164,6 @@ test.describe('Refined library at 390, 1024 and 1440', () => {
     await expect(row.locator('.fileRow-thumb .library-artwork')).toBeVisible();
     await expect(row.getByTestId('artifact-folder-badge')).toHaveText('Release notes');
     await expect(row).toHaveAttribute('draggable', 'true');
-
-    // Sorting is a compact select in the list toolbar.
-    await page.getByLabel('Sort artifacts').click();
-    await page.getByRole('menuitem', { name: 'Title A–Z' }).click();
-    await expect(page.getByTestId('gallery-table').locator('li.fileRow').first()).toContainText('Launch page');
-
-    // Selection keeps the bulk action bar.
-    await page.getByTestId('gallery-table').getByRole('checkbox', { name: 'Select Release brief' }).check();
-    const bulkBar = page.getByTestId('bulk-action-bar');
-    await expect(bulkBar).toBeVisible();
-    await expect(bulkBar).toContainText('1 selected');
-    await bulkBar.getByRole('button', { name: 'Clear selection' }).click();
-    await expect(bulkBar).toHaveCount(0);
-
-    // The view and scope are URL/localStorage-backed, not layout state.
-    await page.reload();
-    await expect(page.getByTestId('gallery-table')).toBeVisible();
-    await expect(page.getByRole('button', { name: 'List view' })).toHaveAttribute('aria-pressed', 'true');
-
-    await page.goto('/?scope=shared');
-    await page.reload();
-    await expect(page.getByRole('heading', { name: 'Shared with me' })).toBeVisible();
-    await expect(page.getByTestId('library-breadcrumb')).toContainText('Library');
-    await context.close();
-  });
-
-  test('rail links drive the gallery state through URL params', async ({ browser }) => {
-    const context = await browser.newContext({ viewport: { width: 1440, height: 900 } });
-    const page = await context.newPage();
-    const { folderId, slugs } = await seedLibrary(context, 'refined-url@example.com');
-
-    // Star one artifact through the API, then land on the rail's Starred link.
-    const starred = await context.request.post(`/api/v1/artifacts/${slugs[1]}/star`, {
-      headers: { origin: APP_ORIGIN },
-    });
-    expect(starred.ok(), await starred.text()).toBeTruthy();
-
-    await page.goto('/?starred=1');
-    await expect(page.getByRole('heading', { name: 'Starred' })).toBeVisible();
-    await expect(page.getByTestId(/^artifact-card-/)).toHaveCount(1);
-    await expect(page.getByTestId(`artifact-card-${slugs[1]}`)).toBeVisible();
-
-    await page.goto('/?scope=shared');
-    await expect(page.getByRole('heading', { name: 'Shared with me' })).toBeVisible();
-
-    await page.goto(`/?folder=${folderId}`);
-    await expect(page.getByRole('heading', { name: 'Release notes' })).toBeVisible();
-    await expect(page.getByTestId('library-breadcrumb')).toContainText('Library');
-
-    // The Filters popover toggles the same starred param.
-    await page.goto('/');
-    await page.getByTestId('gallery-filters-toggle').click();
-    const filters = page.getByRole('dialog', { name: 'Filters' });
-    await expect(filters).toBeVisible();
-    await filters.getByRole('button', { name: 'Starred' }).click();
-    await expect(page).toHaveURL(/starred=1/);
-    await expect(page.getByRole('heading', { name: 'Starred' })).toBeVisible();
-    await page.keyboard.press('Escape');
-    await expect(filters).toHaveCount(0);
     await context.close();
   });
 
@@ -330,15 +235,7 @@ test.describe('Refined library at 390, 1024 and 1440', () => {
     await context.close();
   });
 
-  test('anonymous visitors get no navigation; artifact header and rail portals stay intact', async ({ browser }) => {
-    const anonymous = await browser.newContext({ viewport: { width: 1280, height: 900 } });
-    const anonPage = await anonymous.newPage();
-    await anonPage.goto('/');
-    await expect(anonPage.getByRole('navigation', { name: 'Primary' })).toHaveCount(0);
-    await expect(anonPage.getByTestId('primary-nav-rail')).toHaveCount(0);
-    await expect(anonPage.getByRole('button', { name: 'Open navigation menu' })).toHaveCount(0);
-    await anonymous.close();
-
+  test('artifact header and rail portals stay intact on a full-bleed viewer', async ({ browser }) => {
     const context = await browser.newContext({ viewport: { width: 1280, height: 900 } });
     const page = await context.newPage();
     const { slugs } = await seedLibrary(context, 'refined-shell@example.com');

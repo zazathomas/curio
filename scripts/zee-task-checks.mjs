@@ -1,9 +1,26 @@
 // Compare against Zee's current task base, including staged, unstaged, and new files.
 import { execFileSync } from 'node:child_process';
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync } from 'node:fs';
 
 const base = process.env.ZEE_TASK_BASE;
 if (!base || !/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(base)) throw new Error('ZEE_TASK_BASE must be the task base commit SHA');
+
+// E2E sharding weights must stay in lockstep with the spec directory: a deleted spec leaves a
+// stale key behind, and a new spec without a weight silently unbalances the CI shards.
+const e2eSpecs = readdirSync(new URL('../e2e/', import.meta.url))
+  .filter((name) => name.endsWith('.spec.ts'))
+  .map((name) => `e2e/${name}`);
+const e2eWeights = JSON.parse(readFileSync(new URL('./e2e-weights.json', import.meta.url), 'utf8'));
+const staleWeights = Object.keys(e2eWeights).filter((key) => !e2eSpecs.includes(key));
+const missingWeights = e2eSpecs.filter((spec) => !(spec in e2eWeights));
+if (staleWeights.length || missingWeights.length) {
+  throw new Error(
+    'e2e-weights.json is out of sync with e2e/*.spec.ts' +
+      (staleWeights.length ? `; stale: ${staleWeights.join(', ')}` : '') +
+      (missingWeights.length ? `; missing: ${missingWeights.join(', ')}` : ''),
+  );
+}
+
 const files = (...args) => execFileSync('git', args, { encoding: 'utf8' }).split('\0').filter(Boolean);
 const changed = [...files('diff', '--name-only', '--no-renames', '-z', base, '--'), ...files('ls-files', '--others', '--exclude-standard', '-z')];
 const run = (cmd, ...args) => execFileSync(cmd, args, { stdio: 'inherit' });
