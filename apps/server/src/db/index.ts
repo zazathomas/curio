@@ -54,6 +54,11 @@ export interface Db extends Queryable {
    * writes continue). Postgres deployments use `pg_dump`; the method rejects there.
    */
   backup(destPath: string): Promise<DbBackupResult>;
+  /**
+   * Whole-database snapshot as a buffer (SQLite only). Test helpers use it to clone an already
+   * migrated in-memory database instead of replaying every migration for each harness.
+   */
+  serialize?(): Buffer;
 }
 
 function toQuery(dialect: PgDialect | SQLiteSyncDialect, query: SQL): { sql: string; params: unknown[] } {
@@ -69,8 +74,8 @@ class SqliteDb implements Db {
   private closed = false;
   private corruptDetail: string | null = null;
 
-  constructor(filename: string) {
-    this.client = new Database(filename);
+  constructor(source: string | Buffer) {
+    this.client = new Database(source);
     this.client.pragma('journal_mode = WAL');
     this.client.pragma('foreign_keys = ON');
     this.client.pragma('busy_timeout = 5000');
@@ -208,6 +213,19 @@ class SqliteDb implements Db {
     return { path: destPath, bytes: info.size, durationMs: Date.now() - startedAt };
   }
 
+  /** Snapshot the database (SQLite's serialization API) so a test template can be cloned. */
+  serialize(): Buffer {
+    if (this.closed) throw new Error('Database is closed.');
+    if (this.client.memory) return this.client.serialize();
+    // Fold the WAL into the main file first: a WAL-only page would otherwise be missing from the copy.
+    try {
+      this.client.pragma('wal_checkpoint(TRUNCATE)');
+    } catch {
+      // Best effort: serialize still copies committed pages.
+    }
+    return this.client.serialize();
+  }
+
   async close(): Promise<void> {
     if (this.closed) return;
     this.closed = true;
@@ -258,6 +276,7 @@ class PostgresDb implements Db {
       connectionTimeoutMillis: options.connectionTimeoutMillis ?? envPositiveInt('PG_CONNECTION_TIMEOUT_MS', 10_000),
       idleTimeoutMillis: options.idleTimeoutMillis ?? envPositiveInt('PG_IDLE_TIMEOUT_MS', 30_000),
       statement_timeout: options.statementTimeoutMs ?? envPositiveInt('PG_STATEMENT_TIMEOUT_MS', 30_000),
+      ...(options.allowExitOnIdle ? { allowExitOnIdle: true } : {}),
     });
     this.pool.on('error', (err) => {
       if (options.onPoolError) {
@@ -348,15 +367,19 @@ export interface PostgresPoolOptions {
   idleTimeoutMillis?: number | undefined;
   statementTimeoutMs?: number | undefined;
   onPoolError?: ((err: Error) => void) | undefined;
+  /** Do not keep the event loop alive for idle connections (short-lived admin/test pools). */
+  allowExitOnIdle?: boolean | undefined;
 }
 
 export interface DatabaseOptions extends PostgresPoolOptions {
   sqlitePath?: string | undefined;
   databaseUrl?: string | undefined;
+  /** Open a SQLite database from an in-memory snapshot (see `Db.serialize`). */
+  sqliteInitialData?: Buffer | undefined;
 }
 
 export async function createDatabase(options: DatabaseOptions): Promise<Db> {
-  if (options.databaseUrl && options.sqlitePath) {
+  if (options.databaseUrl && (options.sqlitePath || options.sqliteInitialData)) {
     throw new Error(
       'Both DATABASE_URL and SQLITE_PATH are set. Configure exactly one database: DATABASE_URL for Postgres 16, or SQLITE_PATH for SQLite.',
     );
@@ -366,6 +389,7 @@ export async function createDatabase(options: DatabaseOptions): Promise<Db> {
     await db.exec('SELECT 1');
     return db;
   }
+  if (options.sqliteInitialData) return new SqliteDb(options.sqliteInitialData);
   if (options.sqlitePath) {
     const dir = path.dirname(options.sqlitePath);
     if (dir && dir !== '.' && dir !== ':memory:') {
@@ -378,6 +402,38 @@ export async function createDatabase(options: DatabaseOptions): Promise<Db> {
 }
 
 const migrationsDir = fileURLToPath(new URL('./migrations', import.meta.url));
+
+interface MigrationSet {
+  /** Sorted `*.sql` filenames for the dialect, in apply order. */
+  files: string[];
+  /** Raw file text keyed by filename (before any dialect-specific rewrite). */
+  text: Map<string, string>;
+}
+
+/**
+ * Migration filenames and SQL text never change during a process, and a test suite boots
+ * hundreds of databases: read the directory and files once per dialect.
+ */
+const migrationCache = new Map<Dialect, Promise<MigrationSet>>();
+
+function migrationsFor(dialect: Dialect): Promise<MigrationSet> {
+  const cached = migrationCache.get(dialect);
+  if (cached) return cached;
+  const pending = (async (): Promise<MigrationSet> => {
+    const dir = path.join(migrationsDir, dialect === 'sqlite' ? 'sqlite' : 'pg');
+    const files = (await readdir(dir)).filter((f) => f.endsWith('.sql')).sort();
+    const contents = await Promise.all(files.map((file) => readFile(path.join(dir, file), 'utf8')));
+    const text = new Map<string, string>();
+    files.forEach((file, index) => text.set(file, contents[index] ?? ''));
+    return { files, text };
+  })();
+  migrationCache.set(dialect, pending);
+  // A transient read failure must not poison every later boot in this process.
+  void pending.catch(() => {
+    if (migrationCache.get(dialect) === pending) migrationCache.delete(dialect);
+  });
+  return pending;
+}
 
 /** Single-line `ALTER TABLE t ADD COLUMN c ...;`: the one statement form that is not idempotent. */
 const ADD_COLUMN_PATTERN = /^[ \t]*ALTER\s+TABLE\s+"?(\w+)"?\s+ADD\s+COLUMN\s+"?(\w+)"?[^;\n]*;/gim;
@@ -410,9 +466,7 @@ async function withoutExistingColumns(db: Db, text: string): Promise<string> {
  * older runner still starts.
  */
 export async function runMigrations(db: Db): Promise<void> {
-  const dialectDir = db.dialect === 'sqlite' ? 'sqlite' : 'pg';
-  const dir = path.join(migrationsDir, dialectDir);
-  const files = (await readdir(dir)).filter((f) => f.endsWith('.sql')).sort();
+  const { files, text } = await migrationsFor(db.dialect);
 
   await db.exec(
     'CREATE TABLE IF NOT EXISTS _migrations (name TEXT PRIMARY KEY, applied_at BIGINT NOT NULL)',
@@ -422,10 +476,11 @@ export async function runMigrations(db: Db): Promise<void> {
 
   for (const file of files) {
     if (done.has(file)) continue;
-    const raw = await readFile(path.join(dir, file), 'utf8');
-    const text = db.dialect === 'sqlite' ? await withoutExistingColumns(db, raw) : raw;
+    const raw = text.get(file);
+    if (raw === undefined) throw new Error(`Migration file ${file} is missing from the ${db.dialect} migration set.`);
+    const body = db.dialect === 'sqlite' ? await withoutExistingColumns(db, raw) : raw;
     await db.transaction(async (tx) => {
-      await tx.exec(text);
+      await tx.exec(body);
       await tx.run(sql`INSERT INTO _migrations (name, applied_at) VALUES (${file}, ${Date.now()})`);
     });
   }
