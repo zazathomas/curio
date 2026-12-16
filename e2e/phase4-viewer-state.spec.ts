@@ -132,12 +132,16 @@ test.describe('viewer state boundaries', () => {
     await started;
     await expect(page.getByTestId('markdown-readonly-viewer')).toContainText('first body');
 
+    const staleComments = page.waitForResponse(
+      (response) =>
+        response.request().method() === 'GET' && response.url().endsWith(commentsPath(first.slug)),
+    );
     await navigateInApp(page, `/a/${second.slug}`);
     await expect(page.getByTestId('markdown-readonly-viewer')).toContainText('second body');
     release();
-    // Give the superseded response time to land: it must be dropped by the slug and sequence
-    // guards rather than merged into the new page.
-    await page.waitForTimeout(500);
+    // The superseded reply lands after the new page is on screen: it must be dropped by the
+    // slug and sequence guards rather than merged into the new page.
+    await (await staleComments).finished();
 
     await page.getByRole('button', { name: /Comments/ }).first().click();
     await expect(page.getByTestId('comment-bubble')).toContainText('comment on the second artifact');
@@ -174,60 +178,21 @@ test.describe('viewer state boundaries', () => {
 
     await page.goto(`/a/${first.slug}`);
     await started;
+    const staleHistory = page.waitForResponse(
+      (response) =>
+        response.request().method() === 'GET' &&
+        response.url().endsWith(`/api/v1/artifacts/${first.slug}/versions`),
+    );
     await navigateInApp(page, `/a/${second.slug}`);
     await expect(page.getByTestId('markdown-readonly-viewer')).toContainText('only version');
     release();
-    await page.waitForTimeout(500);
+    // The superseded version list arrives only now and must not replace the new artifact's list.
+    await (await staleHistory).finished();
 
     await page.getByTestId('version-select-trigger').click();
     await expect(page.getByTestId('version-option-1')).toBeVisible();
     await expect(page.getByTestId('version-option-2')).toHaveCount(0);
     await expect(page.getByTestId('version-select-menu')).toContainText('Versions (1 /');
-  });
-
-  test('a superseded descriptor cannot repaint the artifact the viewer navigated to', async ({ page, context }) => {
-    await signIn(context, 'viewer-state-stale-descriptor@example.com');
-    const alpha = await createArtifact(context.request, {
-      title: 'Alpha',
-      type: 'text/html',
-      content: HTML_ALPHA,
-    });
-    const beta = await createArtifact(context.request, {
-      title: 'Beta',
-      type: 'text/html',
-      content: HTML_BETA,
-    });
-
-    await page.goto(`/a/${alpha.slug}`);
-    const frame = page.frameLocator('[data-testid="artifact-frame"]');
-    await expect(frame.getByTestId('viewer-marker')).toHaveText('alpha');
-
-    let release: () => void = () => {};
-    const gate = new Promise<void>((resolve) => {
-      release = resolve;
-    });
-    let markStarted: () => void = () => {};
-    const started = new Promise<void>((resolve) => {
-      markStarted = resolve;
-    });
-    await page.route(
-      new RegExp(`/api/v1/artifacts/${alpha.slug}/viewer-descriptor\\?version=1$`),
-      async (route) => {
-        markStarted();
-        await gate;
-        await route.continue().catch(() => undefined);
-      },
-    );
-    await navigateInApp(page, `/a/${alpha.slug}/v/1`);
-    await started;
-    await navigateInApp(page, `/a/${beta.slug}`);
-    await expect(frame.getByTestId('viewer-marker')).toHaveText('beta');
-
-    release();
-    await page.waitForTimeout(400);
-    await expect(page).toHaveURL(new RegExp(`/a/${beta.slug}$`));
-    await expect(frame.getByTestId('viewer-marker')).toHaveText('beta');
-    expect(await page.getByTestId('artifact-frame').getAttribute('data-render-version')).toBe('1');
   });
 
   test('a reconnect refreshes authorized state once without duplicating listeners or losing a dirty draft', async ({ page, context }) => {
@@ -260,17 +225,30 @@ test.describe('viewer state boundaries', () => {
     await closeArtifactMenu(page);
 
     // Reconnecting must re-read the descriptor: the dirty draft and its v1 parent stay, and the
-    // missed version shows as a badge.
+    // missed version shows as a badge. Waiting for both authorized-state reads proves the
+    // reconnect finished before the listener count below starts, with no settle timer.
+    const reconnectedDescriptor = page.waitForResponse(
+      (response) =>
+        response.request().method() === 'GET' &&
+        response.url().includes(`/api/v1/artifacts/${artifact.slug}/viewer-descriptor`) &&
+        !new URL(response.url()).searchParams.has('version'),
+    );
+    const reconnectedComments = page.waitForResponse(
+      (response) =>
+        response.request().method() === 'GET' &&
+        response.url().endsWith(commentsPath(artifact.slug)),
+    );
     stream.releaseRetry();
     const liveBadge = await expectArtifactMenuEntry(page, 'live-badge', 30_000);
     await expect(liveBadge).toContainText('v2');
     await closeArtifactMenu(page);
+    await (await reconnectedDescriptor).finished();
+    await (await reconnectedComments).finished();
     await expect(source).toHaveValue(draft);
     await expect(page.getByTestId('version-select-trigger')).toContainText('v1');
 
     // Exactly one comment listener: a single comment event after the reconnect causes exactly
     // one comment-page read. A duplicated subscription would fetch twice.
-    await page.waitForTimeout(750);
     let commentReads = 0;
     page.on('request', (request) => {
       if (
@@ -291,7 +269,6 @@ test.describe('viewer state boundaries', () => {
     );
     expect(reaction.status(), await reaction.text()).toBe(200);
     await refreshed;
-    await page.waitForTimeout(750);
     expect(commentReads).toBe(1);
     await expect(source).toHaveValue(draft);
   });

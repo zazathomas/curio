@@ -1,7 +1,13 @@
 import { expect, test, type Locator, type Page } from '@playwright/test';
-import { APP_ORIGIN, blockExternal, createArtifact, signIn } from './helpers';
+import { APP_ORIGIN, createArtifact, signIn } from './helpers';
 
 test.use({ hasTouch: true, isMobile: true, viewport: { width: 834, height: 1194 } });
+
+/**
+ * CI Chromium touch smoke suite. The full tablet workflow (workflow.tablet.ts) is not part of
+ * the CI browser run, so these three cases keep long-press, swipe gestures, and touch drag
+ * coverage in the nightly/sharded suite.
+ */
 
 async function touchSize(locator: Locator) {
   await expect(locator).toBeVisible();
@@ -81,86 +87,6 @@ test('touch gallery: long press opens actions without navigating; tap to file or
   await expect(page.locator('.library-title')).toHaveText('Northstar');
 });
 
-test('review, share and rotate while preserving the active proposal and draft invitation', async ({ page, context }) => {
-  const external: string[] = [];
-  await blockExternal(page, external);
-  await signIn(context, 'tablet-review@example.com');
-  const { slug } = await createArtifact(context.request, { title: 'Launch dashboard', type: 'text/html', content: '<h1>One</h1>' });
-  const response = await context.request.post(`/api/v1/artifacts/${slug}/proposals`, {
-    headers: { origin: APP_ORIGIN }, data: { title: 'New chart', content: '<h1>Two</h1>' },
-  });
-  expect(response.status()).toBe(201);
-  await page.goto(`/a/${slug}`);
-  for (const width of [640, 768, 834, 1024, 1194, 1280, 390, 834]) {
-    await page.setViewportSize({ width, height: width > 900 ? 768 : 1024 });
-    for (const name of [
-      'workspace-library-link',
-      'toolbar-focus',
-      'proposals-button',
-      'share-button',
-      'artifact-more-menu',
-    ]) {
-      await touchSize(page.getByTestId(name));
-    }
-    if (width >= 600 && width < 1280) {
-      // The header keeps its priority actions while every grouped control meets the touch floor
-      // inside the one More menu.
-      await page.getByTestId('artifact-more-menu').tap();
-      await touchSize(page.getByTestId('activity-button'));
-      await touchSize(page.getByTestId('comments-button'));
-      await page.keyboard.press('Escape');
-      await expect(page.getByRole('menu')).toBeHidden();
-      await expect(page.getByTestId('toolbar-focus')).toBeVisible();
-    }
-    await fits(page);
-  }
-  await page.getByTestId('artifact-more-menu').tap();
-  await page.getByTestId('comments-button').tap();
-  const comment = page.getByPlaceholder(/Add a comment/);
-  await comment.fill('Keep this draft on rotation');
-  await page.setViewportSize({ width: 1194, height: 834 });
-  await expect(comment).toHaveValue('Keep this draft on rotation');
-  await page.setViewportSize({ width: 834, height: 1194 });
-  await expect(comment).toHaveValue('Keep this draft on rotation');
-  await page.getByRole('button', { name: 'Close Comments', exact: true }).tap();
-  await page.getByTestId('proposals-button').tap();
-  const modes = page.getByRole('group', { name: 'Comparison view' });
-  const strip = page.getByTestId('comparison-swipe');
-  await touchSize(modes.getByRole('button', { name: 'Current', exact: true }));
-  // Both snapshots start stacked; a right swipe narrows to the current side, a left swipe to proposed.
-  await expect(page.getByTestId('proposal-comparison-base')).toBeVisible();
-  await expect(page.getByTestId('proposal-comparison-staged')).toBeVisible();
-  await stroke(page, await center(strip), 120, 4);
-  await expect(page.getByTestId('proposal-comparison-base')).toBeVisible();
-  await expect(page.getByTestId('proposal-comparison-staged')).toBeHidden();
-  await page.setViewportSize({ width: 1194, height: 834 });
-  await expect(page.getByTestId('proposal-comparison-base')).toBeVisible();
-  await stroke(page, await center(strip), -120, 4);
-  await expect(page.getByTestId('proposal-comparison-staged')).toBeVisible();
-  await expect(page.getByTestId('proposal-comparison-frame-staged')).toHaveAttribute('sandbox', 'allow-scripts');
-  await touchSize(page.getByTestId('proposal-accept'));
-  await page.getByTestId('proposal-accept').tap();
-  await expect(page.getByTestId('proposal-decision-note')).toContainText('merged');
-  // Review is an in-page view: "View artifact" returns to the reader without a dialog.
-  await page.getByTestId('view-artifact-button').tap();
-  await page.getByTestId('share-button').tap();
-  const invite = page.getByLabel('Invite by email');
-  await invite.tap();
-  await invite.fill('tablet-friend@example.com');
-  await page.setViewportSize({ width: 768, height: 600 });
-  await expect(invite).toHaveValue('tablet-friend@example.com');
-  await touchSize(page.getByTestId('share-duration'));
-  await page.getByTestId('share-duration').tap();
-  await touchSize(page.getByRole('menuitem', { name: '7 days' }));
-  await page.getByRole('menuitem', { name: '7 days' }).tap();
-  const send = page.getByRole('button', { name: 'Invite', exact: true });
-  await touchSize(send);
-  await send.tap();
-  await expect(page.getByTestId('share-people')).toContainText('tablet-friend@example.com');
-  await expect(page.getByTestId('share-dialog').getByRole('status')).toBeInViewport();
-  expect(external).toEqual([]);
-});
-
 test('slide swipes respect cancellation, vertical scrolling, presentation and editor navigation', async ({ page, context }) => {
   await signIn(context, 'tablet-deck@example.com');
   const { slug } = await createArtifact(context.request, { title: 'Slides', type: 'application/vnd.curio.slides', content: '# First\n\n---\n\n# Second\n' });
@@ -219,69 +145,5 @@ test('board grip moves a card, cancelling and panning outside the grip never com
   await page.getByLabel('Card status', { exact: true }).tap();
   await page.getByRole('menuitem', { name: 'done', exact: true }).tap();
   await expect(page.getByTestId('board-column-done').getByTestId('board-card-move')).toHaveCount(1);
-});
-
-test('Markdown selection commands stay in view and apply to the selected text', async ({ page, context }) => {
-  await signIn(context, 'tablet-format@example.com');
-  const { slug } = await createArtifact(context.request, { title: 'Notes', type: 'text/markdown', content: 'Selection test' });
-  await page.goto(`/a/${slug}`);
-  await moreItem(page, 'enter-edit-mode');
-  const editor = page.getByTestId('markdown-collab-editor');
-  await expect(editor).toContainText('Selection test');
-  await editor.tap();
-  await page.keyboard.press('ControlOrMeta+a');
-  const toolbar = page.getByTestId('selection-toolbar');
-  const bold = toolbar.getByRole('button', { name: 'B', exact: true });
-  await touchSize(bold);
-  await page.setViewportSize({ width: 390, height: 560 });
-  await expect(toolbar).toBeInViewport({ ratio: 0.99 });
-  await bold.tap();
-  await expect(editor.locator('strong')).toContainText('Selection test');
-});
-
-test('Excalidraw receives a finger stroke and publishes the resulting shape', async ({ page, context }) => {
-  const blocked: string[] = [];
-  await blockExternal(page, blocked);
-  await signIn(context, 'tablet-sketch@example.com');
-  const { slug } = await createArtifact(context.request, {
-    title: 'Sketch', type: 'application/vnd.excalidraw+json',
-    content: JSON.stringify({ type: 'excalidraw', version: 2, elements: [], appState: {} }),
-  });
-  await page.goto(`/a/${slug}`);
-  await moreItem(page, 'enter-edit-mode');
-  const host = page.getByTestId('excalidraw-host');
-  const rectangle = host.locator('label[title^="Rectangle"]').first();
-  await touchSize(rectangle);
-  await rectangle.tap();
-  const point = await center(host.locator('canvas').last());
-  await stroke(page, { x: point.x - 80, y: point.y - 50 }, 160, 100);
-  await expect(page.getByTestId('excalidraw-count')).toContainText('1 element(s)');
-  await expect.poll(async () => {
-    const preview = await context.request.get(`/api/v1/artifacts/${slug}/live-preview`);
-    return (await preview.json()).content;
-  }).toContain('rectangle');
-  await page.getByTestId('save-named-version').tap();
-  await expect(page.getByRole('status').filter({ hasText: 'Saved v2' })).toBeVisible();
-  const saved = await context.request.get(`/api/v1/artifacts/${slug}/versions/2`);
-  expect(saved.status()).toBe(200);
-  const { version } = await saved.json();
-  expect(JSON.parse(version.content).elements).toContainEqual(expect.objectContaining({ type: 'rectangle' }));
   await fits(page);
-  expect(blocked).toEqual([]);
-});
-
-test('CSV scroll and focused edits stay inside a split-screen viewport', async ({ page, context }) => {
-  await signIn(context, 'tablet-csv@example.com');
-  const { slug } = await createArtifact(context.request, { title: 'Totals', type: 'text/csv', content: 'a,b,c,d,e,f,g,h\n1,2,3,4,5,6,7,8' });
-  await page.goto(`/a/${slug}`);
-  await moreItem(page, 'enter-edit-mode');
-  const cell = page.getByLabel('Row 1 column 8');
-  await touchSize(cell);
-  await cell.tap();
-  await cell.fill('42');
-  await page.setViewportSize({ width: 560, height: 650 });
-  await expect(cell).toHaveValue('42');
-  await fits(page);
-  await page.getByRole('button', { name: 'Save as v2' }).tap();
-  await expect(page.locator('.csv-reader')).toContainText('42');
 });

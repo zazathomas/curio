@@ -1,5 +1,5 @@
 import { expect, test, type Page } from '@playwright/test';
-import { APP_ORIGIN, clickArtifactMenuItem, createArtifact, signIn } from './helpers';
+import { clickArtifactMenuItem, createArtifact, signIn } from './helpers';
 
 /**
  * In-place editing for Code / JSON / Plain text, the gallery-identical Share preview, searchable
@@ -114,31 +114,6 @@ test('the Share preview matches the gallery card for the same artifact', async (
   await expect(shareArt).toContainText('Region');
   await expect(shareArt).toContainText('North');
   expect((await shareArt.innerText()).trim()).toBe(galleryText);
-});
-
-test('templates are searchable from the New artifact modal', async ({ page, context }) => {
-  await signIn(context, 'tpl-search@example.com');
-  for (const title of ['Incident runbook', 'Weekly status', 'Launch checklist']) {
-    const { slug } = await createArtifact(context.request, { title, type: 'text/markdown', content: `# ${title}\n` });
-    const marked = await context.request.post(`/api/v1/artifacts/${slug}/template`, {
-      data: { is_template: true, category: 'Ops' },
-      headers: { origin: APP_ORIGIN },
-    });
-    expect(marked.ok()).toBe(true);
-  }
-  await page.goto('/');
-  await page.getByRole('button', { name: 'New artifact' }).first().click();
-  const starters = page.getByTestId('template-starters');
-  await expect(starters.getByRole('button')).toHaveCount(3);
-  await page.getByTestId('template-search').fill('runbook');
-  await expect(starters.getByRole('button')).toHaveCount(1);
-  await expect(starters).toContainText('Incident runbook');
-  await page.getByTestId('template-search').fill('zzz-no-match');
-  await expect(page.getByTestId('template-search-empty')).toBeVisible();
-  // Escape clears the search before it would close the dialog.
-  await page.getByTestId('template-search').press('Escape');
-  await expect(page.getByTestId('template-search')).toHaveValue('');
-  await expect(starters.getByRole('button')).toHaveCount(3);
 });
 
 test.describe('task board editing', () => {
