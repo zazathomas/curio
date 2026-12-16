@@ -2305,7 +2305,19 @@ export class Repo {
     return rows.map((row) => String(row.tag));
   }
 
-  async listStarredArtifactIds(userId: string): Promise<string[]> {
+  async listStarredArtifactIds(userId: string, artifactIds?: string[]): Promise<string[]> {
+    if (artifactIds !== undefined) {
+      const unique = [...new Set(artifactIds)];
+      if (unique.length === 0) return [];
+      const idList = sql.join(
+        unique.map((id) => sql`${id}`),
+        sql`, `,
+      );
+      const rows = await this.query.all<Record<string, unknown>>(
+        sql`SELECT artifact_id FROM artifact_stars WHERE user_id = ${userId} AND artifact_id IN (${idList}) ORDER BY created_at DESC`,
+      );
+      return rows.map((row) => String(row.artifact_id));
+    }
     const rows = await this.query.all<Record<string, unknown>>(
       sql`SELECT artifact_id FROM artifact_stars WHERE user_id = ${userId} ORDER BY created_at DESC`,
     );
@@ -4207,6 +4219,20 @@ export class Repo {
       sql`SELECT * FROM groups WHERE lower(name) = ${name.trim().toLowerCase()}`,
     );
     return row ? mapGroup(row) : undefined;
+  }
+
+  /** Batched case-insensitive group name lookup (empty/duplicate names are deduplicated). */
+  async findGroupsByNames(names: string[]): Promise<Group[]> {
+    const normalized = [...new Set(names.map((name) => name.trim().toLowerCase()))];
+    if (normalized.length === 0) return [];
+    const nameList = sql.join(
+      normalized.map((name) => sql`${name}`),
+      sql`, `,
+    );
+    const rows = await this.query.all<Record<string, unknown>>(
+      sql`SELECT * FROM groups WHERE lower(name) IN (${nameList}) ORDER BY name ASC`,
+    );
+    return rows.map(mapGroup);
   }
 
   async findGroupByExternalId(externalId: string): Promise<Group | undefined> {
