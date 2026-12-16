@@ -199,7 +199,7 @@ export function HistoryPage({ me }: HistoryPageProps) {
               type="button"
               onClick={() => setMaxVersionsOpen(true)}
               data-testid="history-max-versions-button"
-              className="border border-[var(--color-line-strong)] bg-[var(--color-surface)] px-2.5 py-1.5 font-mono text-xs text-[var(--color-ink)] hover:bg-[var(--color-surface-hover)]"
+              className="curio-control-sm inline-flex items-center border border-[var(--color-line-strong)] bg-[var(--color-surface)] px-2.5 py-1 font-mono text-xs text-[var(--color-ink)] hover:bg-[var(--color-surface-hover)]"
             >
               Limit: {versions.length} / {artifact.effective_max_versions ?? 5} max
             </button>
@@ -212,6 +212,7 @@ export function HistoryPage({ me }: HistoryPageProps) {
             onChange={(val) => selectRange({ from: Number(val), to: range?.to ?? Number(val) })}
             options={versions.map((v) => ({ value: String(v.version), label: `v${v.version}` }))}
             placeholder={range ? `v${range.from}` : 'Select…'}
+            size="sm"
             className="min-w-[4.5rem]"
           />
           <label htmlFor="to-version">To</label>
@@ -222,6 +223,7 @@ export function HistoryPage({ me }: HistoryPageProps) {
             onChange={(val) => selectRange({ from: range?.from ?? Number(val), to: Number(val) })}
             options={versions.map((v) => ({ value: String(v.version), label: `v${v.version}` }))}
             placeholder={range ? `v${range.to}` : 'Select…'}
+            size="sm"
             className="min-w-[4.5rem]"
           />
         </div>

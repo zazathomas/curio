@@ -1984,7 +1984,7 @@ const ArtifactList = memo(function ArtifactList({
             onSort({ column: column as SortColumn, direction: direction as SortDirection });
           }}
           options={SORT_OPTIONS}
-          className="text-sm"
+          size="sm"
         />
         <span className="meta listbar-meta">{items.length} shown</span>
       </div>
@@ -2316,6 +2316,7 @@ function BulkActionBar({
         value=""
         placeholder="Move to folder…"
         disabled={busy}
+        size="sm"
         onChange={(val) => {
           if (!val) return;
           onMoveToFolder(val === ROOT_FOLDER_VALUE ? null : val);
@@ -2334,20 +2335,20 @@ function BulkActionBar({
         disabled={busy}
         onChange={(event) => onTagDraft(event.target.value)}
         placeholder="tag"
-        className="w-24 border border-[var(--color-line)] px-2 py-1.5"
+        className="curio-control-sm w-24 border border-[var(--color-line)] px-2 py-1.5 text-xs"
       />
       <button
         type="button"
         disabled={busy || tagDraft.trim().length === 0}
         onClick={onAddTag}
-        className="border border-[var(--color-line)] px-2 py-1.5 hover:bg-[var(--color-surface-hover)] disabled:opacity-50"
+        className="curio-control-sm inline-flex items-center border border-[var(--color-line)] px-2 py-1.5 text-xs hover:bg-[var(--color-surface-hover)] disabled:opacity-50"
       >
         Add tag
       </button>
       <button
         type="button"
         onClick={onClear}
-        className="ml-auto border border-[var(--color-line)] px-2 py-1.5 text-[var(--color-ink-soft)] hover:bg-[var(--color-surface-hover)]"
+        className="curio-control-sm ml-auto inline-flex items-center border border-[var(--color-line)] px-2 py-1.5 text-xs text-[var(--color-ink-soft)] hover:bg-[var(--color-surface-hover)]"
       >
         Clear selection
       </button>
