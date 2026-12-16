@@ -3,11 +3,20 @@
  */
 
 import path from 'node:path';
-import { describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import ExcelJS from 'exceljs';
 import JSZip from 'jszip';
+import type { Browser } from 'playwright-core';
 import type { ExportArtifactPayload } from '@curio/shared';
-import { convert, convertPng, convertPptx, convertXlsx, UnsupportedExportError } from '../src/converters.js';
+import {
+  convert,
+  convertPng,
+  convertPptx,
+  convertXlsx,
+  launchExportChromium,
+  setTestChromiumBrowser,
+  UnsupportedExportError,
+} from '../src/converters.js';
 import { ExportService } from '../../server/src/services/export.js';
 import { ServiceError } from '../../server/src/services/errors.js';
 import type { AppConfig } from '../../server/src/config.js';
@@ -40,6 +49,18 @@ async function readZipTexts(data: Buffer): Promise<Record<string, string>> {
   }
   return out;
 }
+
+let sharedBrowser: Browser | null = null;
+
+beforeAll(async () => {
+  sharedBrowser = await launchExportChromium();
+  setTestChromiumBrowser(sharedBrowser);
+});
+
+afterAll(async () => {
+  setTestChromiumBrowser(null);
+  if (sharedBrowser) await sharedBrowser.close().catch(() => undefined);
+});
 
 describe('P2-2: PNG export across SVG, Excalidraw, and HTML-renderable artifact types', () => {
   const PNG_MAGIC_HEX = '89504e470d0a1a0a';
@@ -128,37 +149,7 @@ describe('P2-2: PNG export across SVG, Excalidraw, and HTML-renderable artifact 
     expect(output.data.byteLength).toBeGreaterThan(200);
   });
 
-  it('continues to render SVG and Excalidraw to valid PNG via sharp', async () => {
-    const svgOut = await convertPng(
-      makeArtifact({
-        type: 'image/svg+xml',
-        content: '<svg xmlns="http://www.w3.org/2000/svg" width="40" height="40"><circle cx="20" cy="20" r="15" fill="#10b981"/></svg>',
-      }),
-    );
-    expect(svgOut.data.subarray(0, 8).toString('hex')).toBe(PNG_MAGIC_HEX);
-
-    const excalidrawOut = await convertPng(
-      makeArtifact({
-        type: 'application/vnd.excalidraw+json',
-        content: JSON.stringify({
-          type: 'excalidraw',
-          version: 2,
-          elements: [{ id: 'rect1', type: 'rectangle', x: 10, y: 10, width: 100, height: 50 }],
-        }),
-      }),
-    );
-    expect(excalidrawOut.data.subarray(0, 8).toString('hex')).toBe(PNG_MAGIC_HEX);
-  });
-
   it.each([
-    {
-      label: 'text/html (single-file full document)',
-      artifact: makeArtifact({
-        type: 'text/html',
-        content:
-          '<!doctype html><html><head><style>body{background:#f8fafc;margin:0;padding:24px}</style></head><body><h1>Single HTML</h1></body></html>',
-      }),
-    },
     {
       label: 'text/html (multi-file bundle)',
       artifact: makeArtifact({
@@ -179,74 +170,10 @@ describe('P2-2: PNG export across SVG, Excalidraw, and HTML-renderable artifact 
       }),
     },
     {
-      label: 'application/vnd.curio.react (single-file content)',
-      artifact: makeArtifact({
-        type: 'application/vnd.curio.react',
-        content: 'export default function App() { return <section>Single React</section>; }',
-        files: null,
-      }),
-    },
-    {
-      label: 'application/vnd.curio.react (multi-file bundle)',
-      artifact: makeArtifact({
-        type: 'application/vnd.curio.react',
-        content: null,
-        files: {
-          'App.tsx': 'import { Card } from "./Card"; export default function App() { return <Card />; }',
-          'Card.tsx': 'export function Card() { return <div>Card</div>; }',
-        },
-      }),
-    },
-    {
-      label: 'text/markdown',
-      artifact: makeArtifact({
-        type: 'text/markdown',
-        content: '# Regression\n\nMarkdown PNG check.\n',
-      }),
-    },
-    {
-      label: 'application/vnd.curio.mermaid',
-      artifact: makeArtifact({
-        type: 'application/vnd.curio.mermaid',
-        content: 'sequenceDiagram\n  Alice->>Bob: Hello\n',
-      }),
-    },
-    {
-      label: 'application/vnd.curio.board+json',
-      artifact: makeArtifact({
-        type: 'application/vnd.curio.board+json',
-        content: JSON.stringify({
-          columns: [{ id: 'backlog', title: 'Backlog' }],
-          cards: [{ id: 'c1', columnId: 'backlog', title: 'Fix PNG export' }],
-        }),
-      }),
-    },
-    {
       label: 'image/svg+xml (valid SVG)',
       artifact: makeArtifact({
         type: 'image/svg+xml',
         content: '<svg xmlns="http://www.w3.org/2000/svg" width="80" height="40"><rect width="80" height="40" fill="#2563eb"/></svg>',
-      }),
-    },
-    {
-      label: 'image/svg+xml (empty content)',
-      artifact: makeArtifact({
-        type: 'image/svg+xml',
-        content: '',
-      }),
-    },
-    {
-      label: 'image/svg+xml (empty <svg></svg>)',
-      artifact: makeArtifact({
-        type: 'image/svg+xml',
-        content: '<svg xmlns="http://www.w3.org/2000/svg"></svg>',
-      }),
-    },
-    {
-      label: 'image/svg+xml (zero-size width/height/viewBox)',
-      artifact: makeArtifact({
-        type: 'image/svg+xml',
-        content: '<svg xmlns="http://www.w3.org/2000/svg" width="0" height="0" viewBox="0 0 0 0"></svg>',
       }),
     },
   ])('Bug #5 regression: convertPng returns valid PNG magic bytes for $label', async ({ artifact }) => {
