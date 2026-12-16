@@ -23,7 +23,7 @@ export interface SplitPaneProps {
 
 export function SplitPane({ left, right, label, initialLeft = 50, minLeft = 20, maxLeft = 80 }: SplitPaneProps) {
   const [leftPercent, setLeftPercent] = useState(initialLeft);
-  const dragRef = useRef<{ pointerId: number; left: number; width: number } | null>(null);
+  const dragRef = useRef<{ pointerId: number; left: number; width: number; startX: number; moved: boolean } | null>(null);
   const frameRef = useRef<number | null>(null);
   const pendingXRef = useRef<number | null>(null);
   const isDesktop = useMediaQuery('(min-width: 768px)');
@@ -69,13 +69,21 @@ export function SplitPane({ left, right, label, initialLeft = 50, minLeft = 20, 
     if (!container) return;
     const rect = container.getBoundingClientRect();
     if (rect.width === 0) return;
-    dragRef.current = { pointerId: event.pointerId, left: rect.left, width: rect.width };
+    dragRef.current = {
+      pointerId: event.pointerId,
+      left: rect.left,
+      width: rect.width,
+      startX: event.clientX,
+      moved: false,
+    };
     event.currentTarget.setPointerCapture(event.pointerId);
   };
 
   const onPointerMove = (event: React.PointerEvent<HTMLDivElement>): void => {
     const drag = dragRef.current;
     if (!drag || drag.pointerId !== event.pointerId) return;
+    if (event.clientX !== drag.startX) drag.moved = true;
+    if (!drag.moved) return;
     pendingXRef.current = event.clientX;
     if (frameRef.current !== null) return;
     frameRef.current = window.requestAnimationFrame(() => {
@@ -84,20 +92,30 @@ export function SplitPane({ left, right, label, initialLeft = 50, minLeft = 20, 
     });
   };
 
-  const onPointerUp = (event: React.PointerEvent<HTMLDivElement>): void => {
+  const endDrag = (event: React.PointerEvent<HTMLDivElement>, flush: boolean): void => {
     const drag = dragRef.current;
     if (!drag || drag.pointerId !== event.pointerId) return;
     if (frameRef.current !== null) {
       window.cancelAnimationFrame(frameRef.current);
       frameRef.current = null;
     }
-    pendingXRef.current = event.clientX;
-    applyPending();
+    if (flush && drag.moved) {
+      pendingXRef.current = event.clientX;
+      applyPending();
+    }
     dragRef.current = null;
     pendingXRef.current = null;
     if (event.currentTarget.hasPointerCapture(event.pointerId)) {
       event.currentTarget.releasePointerCapture(event.pointerId);
     }
+  };
+
+  const onPointerUp = (event: React.PointerEvent<HTMLDivElement>): void => {
+    endDrag(event, true);
+  };
+
+  const onPointerCancel = (event: React.PointerEvent<HTMLDivElement>): void => {
+    endDrag(event, false);
   };
 
   const onKeyDown = (event: React.KeyboardEvent<HTMLDivElement>): void => {
@@ -142,7 +160,7 @@ export function SplitPane({ left, right, label, initialLeft = 50, minLeft = 20, 
         onPointerDown={onPointerDown}
         onPointerMove={onPointerMove}
         onPointerUp={onPointerUp}
-        onPointerCancel={onPointerUp}
+        onPointerCancel={onPointerCancel}
         onLostPointerCapture={onPointerUp}
         onKeyDown={onKeyDown}
         onDoubleClick={() => setLeftPercent(50)}
