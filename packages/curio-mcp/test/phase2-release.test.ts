@@ -180,6 +180,14 @@ async function mergeProposalAsHuman(
   return JSON.parse(text) as { version: number };
 }
 
+async function waitFor(check: () => boolean, label: string, timeoutMs = 10_000): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (!check()) {
+    if (Date.now() > deadline) throw new Error(`Timed out waiting for ${label}.`);
+    await delay(20);
+  }
+}
+
 async function waitForNotifications(
   client: ReleaseClient,
   uri: string,
@@ -245,6 +253,8 @@ function defineReleaseSuite(options: ReleaseSuiteOptions): void {
         'create artifact',
       );
       const slug = String(created.data.slug);
+      const artifactRow = await server.curio.deps.repo.findArtifactBySlug(slug);
+      expect(artifactRow).toBeTruthy();
       const uri = `curio://${slug}`;
       const subscribed = await agentA.request('resources/subscribe', { uri });
       expect(subscribed.error, JSON.stringify(subscribed.error)).toBeUndefined();
@@ -342,6 +352,12 @@ function defineReleaseSuite(options: ReleaseSuiteOptions): void {
       expect((revoked.data.results as { status: string }[])[0]?.status).toBe('revoked');
 
       const bNotifications = agentB.notificationCount(uri);
+      // Wait until the revoked subscriber is actually torn down server-side; only then is the
+      // follow-up publish guaranteed to target A alone, with no fixed settle sleep.
+      await waitFor(
+        () => server.curio.deps.broker.count(artifactRow!.id) === 1,
+        'revoked subscriber teardown',
+      );
       const denied = await callTool(agentB, 'curio_get', { artifact: slug, file: 'app.js' });
       expect(denied.isError).toBe(true);
       expect(denied.data.error).toBe('access_denied');
@@ -364,7 +380,6 @@ function defineReleaseSuite(options: ReleaseSuiteOptions): void {
       expect(followUp.data.version).toBe(4);
       await waitForNotifications(agentA, uri, 3);
       expect(agentA.notificationCount(uri)).toBe(3);
-      await delay(500);
       expect(agentB.notificationCount(uri)).toBe(bNotifications);
 
       const stillRead = okTool(

@@ -885,8 +885,9 @@ test('Refined Excalidraw: chrome stays inside the dotted stage in read-only and 
 
     const drawn = await (async (): Promise<boolean> => {
       for (let attempt = 0; attempt < 3; attempt += 1) {
-        await host.locator('label[title^="Rectangle"]').click();
-        await page.waitForTimeout(400);
+        const rectangleTool = host.locator('label[title^="Rectangle"]');
+        await rectangleTool.click();
+        await expect(rectangleTool.locator('input')).toBeChecked();
         const box = await host.locator('canvas').last().boundingBox();
         if (!box) continue;
         const startX = box.x + box.width / 2 - 90;

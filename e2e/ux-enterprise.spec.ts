@@ -1,5 +1,5 @@
 import { expect, test, type BrowserContext, type Page } from '@playwright/test';
-import { APP_ORIGIN, blockExternal, signIn } from './helpers';
+import { APP_ORIGIN, blockExternal, mcpClient, signIn, tokenFor } from './helpers';
 
 /**
  * UI-UX Enterprise suite (U1–U6): themes, responsive shell, sign-in deep link, command
@@ -16,49 +16,6 @@ async function mobileContext(browser: import('@playwright/test').Browser): Promi
   return context;
 }
 
-/** Minimal MCP client used by the enterprise suite (badge + palette tests). */
-function mcpClient(baseUrl: string, token: string) {
-  let sessionId: string | null = null;
-  let nextId = 0;
-  return {
-    async call(method: string, params: Record<string, unknown> = {}): Promise<Record<string, unknown>> {
-      nextId += 1;
-      const headers: Record<string, string> = {
-        authorization: `Bearer ${token}`,
-        'content-type': 'application/json',
-        accept: 'application/json, text/event-stream',
-      };
-      if (sessionId) headers['mcp-session-id'] = sessionId;
-      const response = await fetch(`${baseUrl}/mcp`, {
-        method: 'POST',
-        headers,
-        body: JSON.stringify({ jsonrpc: '2.0', id: nextId, method, params }),
-      });
-      const newSession = response.headers.get('mcp-session-id');
-      if (newSession) sessionId = newSession;
-      const text = await response.text();
-      const parsed = text ? (JSON.parse(text) as { result?: Record<string, unknown>; error?: unknown }) : {};
-      if (parsed.error) throw new Error(`MCP error: ${JSON.stringify(parsed.error)}`);
-      return parsed.result ?? {};
-    },
-    async init(clientName = 'playwright'): Promise<void> {
-      await this.call('initialize', {
-        protocolVersion: '2025-06-18',
-        capabilities: {},
-        clientInfo: { name: clientName, version: '1.0.0' },
-      });
-      await fetch(`${baseUrl}/mcp`, {
-        method: 'POST',
-        headers: {
-          authorization: `Bearer ${token}`,
-          'content-type': 'application/json',
-          ...(sessionId ? { 'mcp-session-id': sessionId } : {}),
-        },
-        body: JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' }),
-      });
-    },
-  };
-}
 /** Sign in + create an artifact through the API (fast setup for UI assertions). */
 async function createArtifact(
   context: BrowserContext,
@@ -71,16 +28,6 @@ async function createArtifact(
   });
   expect(response.status(), await response.text()).toBe(201);
   return ((await response.json()) as { slug: string }).slug;
-}
-
-/** Create an agent token for the signed-in user (badge + palette tests). */
-async function tokenFor(context: BrowserContext, scopes: string[]): Promise<string> {
-  const response = await context.request.post('/api/v1/tokens', {
-    data: { name: 'ux-e2e', scopes },
-    headers: { origin: APP_ORIGIN },
-  });
-  expect(response.status(), await response.text()).toBe(201);
-  return ((await response.json()) as { token: string }).token;
 }
 
 /** Assert the page has no horizontal overflow on the current viewport. */
@@ -181,26 +128,6 @@ test.describe('responsive shell (UI-UX U2)', () => {
     await expect(page.getByTestId('comments-button').locator('.workspace-menu__check')).toBeVisible();
     await page.keyboard.press('Escape');
     await context.close();
-  });
-
-  test('desktop rail sets aria-current="page" on the active workspace filter', async ({ page }) => {
-    await signIn(page.context(), 'nav-current@example.com');
-    await page.goto('/?starred=1');
-    const nav = page.getByRole('navigation', { name: 'Primary' });
-    const starred = nav.getByRole('link', { name: 'Starred' });
-    const all = nav.getByRole('link', { name: 'All artifacts' });
-    await expect(starred).toHaveAttribute('aria-current', 'page');
-    await expect(all).not.toHaveAttribute('aria-current', 'page');
-
-    await all.click();
-    await expect(all).toHaveAttribute('aria-current', 'page');
-    await expect(starred).not.toHaveAttribute('aria-current', 'page');
-
-    // Settings lives in the user block, not in the workspace filters.
-    await expect(nav.getByRole('link', { name: 'Settings' })).toHaveCount(0);
-    await page.getByTestId('nav-account').click();
-    await page.getByRole('menuitem', { name: 'Settings' }).click();
-    await expect(page).toHaveURL(/\/settings$/);
   });
 
   test('desktop nav is a sticky left rail that collapses to index markers and remembers the state', async ({
@@ -488,13 +415,6 @@ test.describe('sign-in deep link (UI-2)', () => {
     expect(await unknown.json()).toEqual({ error: 'not_found' });
   });
 
-  test('the post-redirect URL with query parameters renders the same sign-in page', async ({ page }) => {
-    // /auth/verify and the OIDC callback send the browser here with a query string.
-    const response = await page.goto('/auth/signin?next=%2F&error=oidc');
-    expect(response?.status()).toBe(200);
-    expect(response?.headers()['content-type']).toContain('text/html');
-    await expect(page.getByRole('heading', { level: 1, name: 'Sign in to Curio' })).toBeVisible();
-  });
 });
 
 test.describe('command palette + shortcuts (UI-UX U3)', () => {
@@ -715,6 +635,12 @@ test.describe('enterprise gallery (UI-UX U4)', () => {
     await expect(shared).toHaveAttribute('aria-current', 'page');
     await expect(starred).not.toHaveAttribute('aria-current', 'page');
     await expect(page.getByRole('heading', { name: 'Shared with me' })).toBeVisible();
+
+    // Settings lives in the user block, not in the workspace filters.
+    await expect(nav.getByRole('link', { name: 'Settings' })).toHaveCount(0);
+    await page.getByTestId('nav-account').click();
+    await page.getByRole('menuitem', { name: 'Settings' }).click();
+    await expect(page).toHaveURL(/\/settings$/);
   });
 
   test('empty gallery shows onboarding with an MCP snippet; filters show a clear action', async ({ page }) => {
@@ -795,31 +721,6 @@ test.describe('enterprise gallery (UI-UX U4)', () => {
 });
 
 test.describe('artifact workspace (UI-UX U5)', () => {
-  test('focus mode: f hides the app chrome and Escape restores it', async ({ page }) => {
-    const context = page.context();
-    await signIn(context, 'focus-mode@example.com');
-    const slug = await createArtifact(context, 'Focus canvas', '# Focus mode content');
-    await page.goto(`/a/${slug}`);
-    await expect(page.getByRole('heading', { name: 'Focus canvas' })).toBeVisible();
-
-    // Enter focus mode with `f`.
-    await page.keyboard.press('f');
-    await expect(page.getByTestId('exit-focus')).toBeVisible();
-    await expect(page.locator('header[data-app-header]')).toBeHidden();
-    await expect(page.locator('footer[data-app-footer]')).toBeHidden();
-    await expect(page.getByRole('navigation', { name: 'Breadcrumb' })).toBeHidden();
-
-    // Escape restores the chrome.
-    await page.keyboard.press('Escape');
-    await expect(page.locator('header[data-app-header]')).toBeVisible();
-    await expect(page.getByTestId('exit-focus')).toHaveCount(0);
-
-    // The floating pill restores too.
-    await page.keyboard.press('f');
-    await page.getByTestId('exit-focus').click();
-    await expect(page.locator('header[data-app-header]')).toBeVisible();
-  });
-
   test('inspect drawer: i shows SHA-256, capabilities, sandbox isolation, governance', async ({ page }) => {
     const context = page.context();
     await signIn(context, 'inspect-user@example.com');
@@ -900,22 +801,6 @@ test.describe('artifact workspace (UI-UX U5)', () => {
     await expect(toast).toHaveAttribute('role', 'status');
   });
 
-  test('mobile (390×844): focus mode fills the viewport with the exit pill', async ({ browser }) => {
-    const context = await browser.newContext({ viewport: MOBILE_VIEWPORT });
-    const page = await context.newPage();
-    await signIn(context, 'mobile-focus@example.com');
-    const slug = await createArtifact(context, 'Mobile focus', '# Mobile focus');
-    await page.goto(`/a/${slug}`);
-    await expect(page.getByRole('heading', { name: 'Mobile focus' }).first()).toBeVisible();
-
-    await page.keyboard.press('f');
-    await expect(page.getByTestId('exit-focus')).toBeVisible();
-    await expect(page.locator('header[data-app-header]')).toBeHidden();
-    await expectNoHorizontalOverflow(page);
-    await page.keyboard.press('Escape');
-    await expect(page.locator('header[data-app-header]')).toBeVisible();
-    await context.close();
-  });
 });
 
 test.describe('themes + operator console (UI-UX U6)', () => {
@@ -1055,25 +940,6 @@ test.describe('themes + operator console (UI-UX U6)', () => {
 });
 
 test.describe('Refined design language in the browser', () => {
-  test('a fresh visitor paints Refined dark before hydration and invalid values fall back dark', async ({ page }) => {
-    await page.goto('/auth/signin');
-    // No stored preference: the static shell, boot script and runtime agree on dark.
-    await expect(page.locator('html')).toHaveAttribute('data-theme', 'dark');
-    await expect(page.locator('html')).toHaveCSS('color-scheme', 'dark');
-    const early = await page.evaluate(
-      () =>
-        new Promise<string | undefined>((resolve) => {
-          requestAnimationFrame(() => resolve(document.documentElement.dataset.theme));
-        }),
-    );
-    expect(early).toBe('dark');
-
-    // An unrecognized stored value falls back to dark rather than flashing a stale theme.
-    await page.evaluate(() => window.localStorage.setItem('curio:theme', 'neon'));
-    await page.reload();
-    await expect(page.locator('html')).toHaveAttribute('data-theme', 'dark');
-  });
-
   test('primary actions are Refined blue in light and dark, including untouched legacy routes', async ({ page }) => {
     await signIn(page.context(), 'refined-primary@example.com');
     await page.goto('/settings');

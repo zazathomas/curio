@@ -48,7 +48,7 @@ async function waitFor(check: () => boolean, label: string, timeoutMs = 10_000):
   const deadline = Date.now() + timeoutMs;
   while (!check()) {
     if (Date.now() > deadline) throw new Error(`Timed out waiting for ${label}.`);
-    await delay(25);
+    await delay(15);
   }
 }
 
@@ -149,9 +149,10 @@ describe('MCP replica replacement (Phase 4.2)', () => {
     await waitFor(() => server!.curio.deps.broker.count(artifact!.id) === 1, 'stdio resubscription');
     expect(server.curio.deps.broker.count(artifact!.id)).toBe(1);
 
-    // Wait for the recovered standalone stream to be open before publishing the one update
-    // under test; the connector reopens it after resubscribing.
-    await delay(1_000);
+    // The connector holds a host request while its recovered standalone stream opens, so a
+    // harmless request is a deterministic readiness barrier before publishing the one update.
+    const ready = await client.request('tools/list', {});
+    expect(ready.error).toBeUndefined();
     const beforePatch = notificationsFor(client, uri).length;
     const patched = await client.request('tools/call', {
       name: 'curio_patch',
@@ -552,8 +553,8 @@ describe('MCP replica replacement (Phase 4.2)', () => {
       endpoint: 'https://curio.example.com/mcp',
       deliver: () => undefined,
       fetchImpl,
-      subscriptionRetryDelayMs: 100,
-      subscriptionRetryMaxDelayMs: 100,
+      subscriptionRetryDelayMs: 20,
+      subscriptionRetryMaxDelayMs: 20,
     });
     await transport.send({
       jsonrpc: '2.0',
@@ -569,7 +570,7 @@ describe('MCP replica replacement (Phase 4.2)', () => {
 
     await transport.send({ jsonrpc: '2.0', id: 4, method: 'resources/unsubscribe', params: { uri: 'curio://a' } });
     expect([...transport.subscriptions()]).toEqual([]);
-    await delay(150);
+    await delay(50);
     // The queued replay timer must not resurrect a URI the host unsubscribed.
     expect(subscribedA).toBe(2);
     expect([...transport.subscriptions()]).toEqual([]);
@@ -621,8 +622,8 @@ describe('MCP replica replacement (Phase 4.2)', () => {
       endpoint: 'https://curio.example.com/mcp',
       deliver: () => undefined,
       fetchImpl,
-      subscriptionRetryDelayMs: 100,
-      subscriptionRetryMaxDelayMs: 100,
+      subscriptionRetryDelayMs: 20,
+      subscriptionRetryMaxDelayMs: 20,
     });
     await transport.send({
       jsonrpc: '2.0',
@@ -636,7 +637,7 @@ describe('MCP replica replacement (Phase 4.2)', () => {
     expect(subscribedA).toBe(2);
 
     await transport.close();
-    await delay(150);
+    await delay(50);
     expect(subscribedA).toBe(2);
   });
 
