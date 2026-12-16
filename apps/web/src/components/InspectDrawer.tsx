@@ -329,13 +329,13 @@ export function InspectDrawer({
                     placeholder="5 (default)"
                     aria-label="Max versions (1 to 20)"
                     data-testid="max-versions-input"
-                    className="w-28 border border-[var(--color-line)] bg-[var(--color-surface)] px-2 py-1 font-mono text-xs text-[var(--color-ink)]"
+                    className="curio-control-sm w-28 border border-[var(--color-line)] bg-[var(--color-surface)] px-2 py-1 font-mono text-xs text-[var(--color-ink)]"
                   />
                   <button
                     type="submit"
                     disabled={maxVersionsSaving}
                     data-testid="max-versions-save"
-                    className="border border-[var(--color-line-strong)] px-2.5 py-1 text-xs text-[var(--color-ink)] hover:bg-[var(--color-surface-hover)] disabled:opacity-50"
+                    className="curio-control-sm inline-flex items-center border border-[var(--color-line-strong)] px-2.5 py-1 text-xs text-[var(--color-ink)] hover:bg-[var(--color-surface-hover)] disabled:opacity-50"
                   >
                     {maxVersionsSaving ? 'Saving…' : 'Save'}
                   </button>
@@ -416,12 +416,12 @@ export function InspectDrawer({
                     value={refreshDraft.connector_tool}
                     onChange={(event) => setRefreshDraft((current) => ({ ...current, connector_tool: event.target.value }))}
                     placeholder="github/search_issues"
-                    className="w-full border border-[var(--color-line-strong)] px-2 py-1 text-xs"
+                    className="curio-control-sm w-full border border-[var(--color-line-strong)] px-2 py-1 text-xs"
                     data-testid="refresh-tool"
                   />
                   <div className="flex gap-2">
-                    <div className="flex-1 text-xs font-medium">
-                      <label className="block" htmlFor="refresh-kind">
+                    <div className="flex flex-1 flex-col gap-1 text-xs font-medium">
+                      <label htmlFor="refresh-kind">
                         Target
                       </label>
                       <CurioSelect
@@ -438,19 +438,22 @@ export function InspectDrawer({
                           { value: 'bundle_file', label: 'Bundle file' },
                           { value: 'storage_key', label: 'Shared storage key' },
                         ]}
-                        className="mt-1 w-full font-normal"
+                        size="sm"
+                        className="w-full font-normal"
                       />
                     </div>
-                    <label className="flex-1 text-xs font-medium" htmlFor="refresh-key">
-                      Key
+                    <div className="flex flex-1 flex-col gap-1 text-xs font-medium">
+                      <label htmlFor="refresh-key">
+                        Key
+                      </label>
                       <input
                         id="refresh-key"
                         value={refreshDraft.target_key}
                         onChange={(event) => setRefreshDraft((current) => ({ ...current, target_key: event.target.value }))}
-                        className="mt-1 w-full border border-[var(--color-line-strong)] px-2 py-1 text-xs"
+                        className="curio-control-sm w-full border border-[var(--color-line-strong)] px-2 py-1 text-xs font-normal"
                         data-testid="refresh-key"
                       />
-                    </label>
+                    </div>
                   </div>
                   <label className="block text-xs font-medium" htmlFor="refresh-interval">
                     Interval (seconds)
@@ -462,7 +465,7 @@ export function InspectDrawer({
                       onChange={(event) =>
                         setRefreshDraft((current) => ({ ...current, interval_seconds: Number(event.target.value) }))
                       }
-                      className="mt-1 w-full border border-[var(--color-line-strong)] px-2 py-1 text-xs"
+                      className="curio-control-sm mt-1 w-full border border-[var(--color-line-strong)] px-2 py-1 text-xs"
                       data-testid="refresh-interval"
                     />
                   </label>
@@ -506,7 +509,7 @@ export function InspectDrawer({
                             setRefreshError(err instanceof ApiError ? err.message : 'Could not save the schedule.');
                           });
                       }}
-                      className="border border-[var(--color-ink)] bg-[var(--color-ink)] px-2 py-1 text-xs font-medium text-[var(--color-ink-inverted)]"
+                      className="curio-control-sm inline-flex items-center border border-[var(--color-ink)] bg-[var(--color-ink)] px-2 py-1 text-xs font-medium text-[var(--color-ink-inverted)]"
                       data-testid="refresh-save"
                     >
                       Save schedule
@@ -524,7 +527,7 @@ export function InspectDrawer({
                             })
                             .catch(() => setRefreshError('Could not remove the schedule.'));
                         }}
-                        className="border border-[var(--color-line)] px-2 py-1 text-xs"
+                        className="curio-control-sm inline-flex items-center border border-[var(--color-line)] px-2 py-1 text-xs"
                         data-testid="refresh-clear"
                       >
                         Remove
@@ -586,7 +589,8 @@ export function InspectDrawer({
                       { value: '', label: 'No folder' },
                       ...folders.map((folder) => ({ value: folder.id, label: folder.name })),
                     ]}
-                    className="mt-1 w-full text-sm"
+                    size="sm"
+                    className="mt-1 w-full"
                   />
                 </div>
               ) : null}

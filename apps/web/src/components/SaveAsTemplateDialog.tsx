@@ -133,14 +133,14 @@ export function SaveAsTemplateDialog({
                 <button
                   type="button"
                   onClick={() => onOpenChange(false)}
-                  className="border border-[var(--color-line)] px-3 py-1.5 text-xs hover:bg-[var(--color-surface-hover)]"
+                  className="btn btn-soft"
                 >
                   Done
                 </button>
                 <Link
                   to="/?scope=templates"
                   onClick={() => onOpenChange(false)}
-                  className="border border-[var(--color-line-strong)] px-3 py-1.5 text-xs hover:bg-[var(--color-surface-hover)]"
+                  className="btn btn-soft"
                 >
                   Browse Templates
                 </Link>
@@ -148,7 +148,7 @@ export function SaveAsTemplateDialog({
                   to={`/a/${created.slug}`}
                   onClick={() => onOpenChange(false)}
                   data-testid="open-saved-template"
-                  className="border border-[var(--color-ink)] bg-[var(--color-ink)] px-3 py-1.5 text-xs font-medium text-[var(--color-ink-inverted)] hover:bg-[var(--color-ink-soft)]"
+                  className="btn btn-primary"
                 >
                   Open template
                 </Link>
@@ -173,7 +173,7 @@ export function SaveAsTemplateDialog({
                   maxLength={200}
                   required
                   data-testid="save-template-title"
-                  className="mt-1 w-full border border-[var(--color-line-strong)] bg-[var(--color-surface)] px-2.5 py-1.5 text-sm text-[var(--color-ink)] outline-none focus:border-[var(--color-ink)]"
+                  className="curio-control mt-1 w-full border border-[var(--color-line-strong)] bg-[var(--color-surface)] px-2.5 py-1.5 text-sm text-[var(--color-ink)] outline-none focus:border-[var(--color-ink)]"
                 />
               </div>
 
@@ -189,7 +189,7 @@ export function SaveAsTemplateDialog({
                   maxLength={40}
                   placeholder="e.g. RFC, Dashboard, Runbook"
                   data-testid="save-template-category"
-                  className="mt-1 w-full border border-[var(--color-line-strong)] bg-[var(--color-surface)] px-2.5 py-1.5 text-sm text-[var(--color-ink)] outline-none focus:border-[var(--color-ink)]"
+                  className="curio-control mt-1 w-full border border-[var(--color-line-strong)] bg-[var(--color-surface)] px-2.5 py-1.5 text-sm text-[var(--color-ink)] outline-none focus:border-[var(--color-ink)]"
                 />
                 <div className="mt-1.5 flex flex-wrap gap-1">
                   {QUICK_CATEGORIES.map((preset) => (
@@ -279,7 +279,7 @@ export function SaveAsTemplateDialog({
                   type="button"
                   disabled={saving}
                   onClick={() => onOpenChange(false)}
-                  className="border border-[var(--color-line)] px-3 py-1.5 text-xs hover:bg-[var(--color-surface-hover)]"
+                  className="btn btn-soft"
                 >
                   Cancel
                 </button>
@@ -287,7 +287,7 @@ export function SaveAsTemplateDialog({
                   type="submit"
                   disabled={saving || !title.trim()}
                   data-testid="confirm-save-as-template"
-                  className="border border-[var(--color-ink)] bg-[var(--color-ink)] px-3 py-1.5 text-xs font-medium text-[var(--color-ink-inverted)] hover:bg-[var(--color-ink-soft)] disabled:opacity-50"
+                  className="btn btn-primary"
                 >
                   {saving ? 'Saving…' : 'Save template copy'}
                 </button>
