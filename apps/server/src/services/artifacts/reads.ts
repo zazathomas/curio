@@ -19,8 +19,9 @@ import {
   type Role,
 } from '@curio/shared';
 import type { Actor } from '../../context.js';
-import { decodeCursor, type ArtifactSummaryRow } from '../../db/repo.js';
+import { decodeCursor, type ArtifactSummaryRow, type Repo } from '../../db/repo.js';
 import type { Artifact, ArtifactVersion } from '../../db/types.js';
+import type { PolicyService } from '../policy.js';
 import { canReviewProposal } from '../reviewInbox.js';
 import { toAgentRunView } from '../comments.js';
 import { accessDenied, invalidRequest, notFound } from '../errors.js';
@@ -65,6 +66,78 @@ export function buildDiff(fromVersion: ArtifactVersion, toVersion: ArtifactVersi
     files: diff.files.map((file) => ({ file: file.file, status: file.status, patch: file.patch })),
     additions: diff.additions,
     deletions: diff.deletions,
+  };
+}
+
+/** Nav-rail counts: shared authz context, exact list semantics for each library scope. */
+export async function artifactCountsForActor(
+  repo: Repo,
+  policyService: PolicyService,
+  actor: Actor,
+): Promise<{ all: number; starred: number; templates: number; shared: number }> {
+  if (!actor.userId) throw accessDenied();
+  const policy = await policyService.get();
+  const emails = await repo.allEmailsForUser(actor.userId);
+  const groupIds = await groupIdsForActor(repo, actor);
+  const now = Date.now();
+  if (actor.via === 'web' && (actor.sessionId || actor.authSource === 'local_dev')) {
+    await repo.activateGrantsForEmails(emails, now);
+  }
+  const folderMap = await folderRoleMap(repo, emails, now, groupIds);
+  const userId = actor.userId;
+  const base = {
+    userId,
+    emails,
+    galleryMetadata: actor.via === 'web',
+    includePreview: false,
+    sessionId: actor.clientSessionId ?? actor.sessionId,
+    limit: 1,
+    offset: 0,
+    ...(actor.artifactScope ? { slugs: actor.artifactScope } : {}),
+  };
+  const folderIds = [...folderMap.keys()];
+  const [mine, starred, templates, shared] = await Promise.all([
+    repo.listArtifacts({ ...base, scope: 'mine' }),
+    repo.listArtifacts({ ...base, scope: 'mine', starredBy: userId }),
+    repo.listArtifacts({
+      ...base,
+      scope: 'templates',
+      galleryMetadata: false,
+      folderIds,
+      groupIds,
+      publicAllowed: policy.POLICY_PUBLIC_LINKS,
+    }),
+    repo.listArtifacts({ ...base, scope: 'shared', folderIds, groupIds }),
+  ]);
+  const count = (result: { total?: number; items: unknown[] }): number => result.total ?? result.items.length;
+  return {
+    all: count(mine),
+    starred: count(starred),
+    templates: count(templates),
+    shared: count(shared),
+  };
+}
+
+/** Authorize a read and derive its ETag from metadata columns before any body is loaded. */
+export async function loadArtifactVersionMetadataForRead(
+  repo: Repo,
+  policyService: PolicyService,
+  actor: Actor,
+  slug: string,
+  requestedVersion?: number,
+): Promise<{ access: Access; version: ArtifactVersion; entityTag: string }> {
+  const policy = await policyService.get();
+  const access = await resolveAccess(repo, actor, slug, { policy });
+  assertCan(access, 'read', policy);
+  let versionNumber = requestedVersion ?? access.artifact.currentVersion;
+  if (access.anonymous && versionNumber !== access.artifact.currentVersion) {
+    versionNumber = access.artifact.currentVersion;
+  }
+  const version = await loadVersionMetadata(repo, access.artifact, versionNumber, policy);
+  return {
+    access,
+    version,
+    entityTag: `${version.contentSha256}-v${version.version}-f${Number(access.artifact.focusModeDefault)}`,
   };
 }
 
@@ -202,6 +275,12 @@ export class ArtifactReads {
       else reactionsByComment.set(reaction.commentId, [reaction]);
     }
     const authors = new Map<string, string | null>(authorUsers.map((user) => [user.id, user.email]));
+    const agentRunsByComment = new Map<string, typeof agentRuns>();
+    for (const run of agentRuns) {
+      const bucket = agentRunsByComment.get(run.commentId);
+      if (bucket) bucket.push(run);
+      else agentRunsByComment.set(run.commentId, [run]);
+    }
 
     const mentionedGroupIds = [
       ...new Set(allMentions.filter((m) => m.principalKind === 'group').map((m) => m.principal)),
@@ -246,7 +325,7 @@ export class ArtifactReads {
         reactions: aggregateReactions(reactionsByComment.get(comment.id) ?? [], viewerId),
         mentions: mentionsByComment.get(comment.id) ?? [],
         // Latest persisted daemon run per handle (Live agent step feed); the step feed itself is ephemeral.
-        agent_runs: agentRuns.filter((run) => run.commentId === comment.id).map(toAgentRunView),
+        agent_runs: (agentRunsByComment.get(comment.id) ?? []).map(toAgentRunView),
       };
     });
   }
@@ -348,7 +427,7 @@ export class ArtifactReads {
       list.push(row.tag);
       tagMap.set(row.artifactId, list);
     }
-    const starredIds = new Set(await this.ctx.repo.listStarredArtifactIds(actor.userId));
+    const starredIds = new Set(await this.ctx.repo.listStarredArtifactIds(actor.userId, items.map((item) => item.id)));
     return {
       items: items.map((item) => ({
         ...item,
