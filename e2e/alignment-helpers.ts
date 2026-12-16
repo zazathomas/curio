@@ -224,7 +224,7 @@ export async function auditControlAlignment(
       if (!root) return { violations: [], checkedControls: 0, checkedBands: 0 };
 
       const round = (value: number): number => Math.round(value * 100) / 100;
-      const toRect = (rect: DOMRect | ClientRect): ControlRect => ({
+      const toRect = (rect: DOMRectReadOnly): ControlRect => ({
         x: round(rect.x),
         y: round(rect.y),
         width: round(rect.width),
@@ -300,7 +300,14 @@ export async function auditControlAlignment(
           ariaLabel: element.getAttribute('aria-label'),
           text: text ? text.slice(0, 60) : placeholder ? `[placeholder] ${placeholder}` : null,
           kind,
-          rect: { x: rect.x, y: rect.y, width: rect.width, height: rect.height },
+          rect: {
+            x: rect.x,
+            y: rect.y,
+            width: rect.width,
+            height: rect.height,
+            right: rect.right,
+            bottom: rect.bottom,
+          },
         };
       };
 

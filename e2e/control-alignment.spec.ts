@@ -186,17 +186,31 @@ async function auditAdminForViewport(page: Page, label: string, width: number): 
   const groups = page.getByTestId('groups-manager');
   await groups.scrollIntoViewIfNeeded();
   await expect(page.getByTestId('group-list')).not.toHaveAttribute('aria-busy', 'true');
+  const createGroupRow = [
+    groups.getByTestId('group-name-input'),
+    groups.getByTestId('group-source-select'),
+    groups.getByTestId('group-create-submit'),
+  ];
+  if (isDesktop) {
+    await expectAlignedRow(createGroupRow, { label: `group create row clean (${label})` });
+  }
   await auditControlAlignment(page, '[data-testid="group-create-form"]', { label: `group create clean ${label}` });
 
   const sourceSelect = groups.getByTestId('group-source-select');
   await sourceSelect.selectOption('oidc');
   await expect(groups.getByTestId('group-source-hint')).toContainText('IdP claims');
+  if (isDesktop) {
+    await expectAlignedRow(createGroupRow, { label: `group create row with oidc hint (${label})` });
+  }
   await auditControlAlignment(page, '[data-testid="group-create-form"]', { label: `group create oidc hint ${label}` });
   await sourceSelect.selectOption('local');
 
   await groups.getByTestId('group-create-submit').click();
   await expect(groups.getByTestId('group-create-error')).toHaveText('Enter a group name.');
   await dismissToasts(page);
+  if (isDesktop) {
+    await expectAlignedRow(createGroupRow, { label: `group create row error state (${label})` });
+  }
   await auditControlAlignment(page, '[data-testid="group-create-form"]', { label: `group create error ${label}` });
 
   const groupName = `Alignment ${label} ${Date.now()}`;
@@ -212,17 +226,32 @@ async function auditAdminForViewport(page: Page, label: string, width: number): 
 
   await card.getByTestId('group-rename-start').click();
   await expect(card.getByTestId('group-rename-form')).toBeVisible();
+  const renameRow = [
+    card.getByTestId('group-rename-input'),
+    card.getByTestId('group-rename-save'),
+    card.getByTestId('group-rename-cancel'),
+  ];
+  if (isDesktop) {
+    await expectAlignedRow(renameRow, { label: `group rename row clean (${label})` });
+  }
   await auditControlAlignment(page, '[data-testid="group-rename-form"]', { label: `group rename clean ${label}` });
   const renameInput = card.getByTestId('group-rename-input');
   await renameInput.fill('bad/name');
   await card.getByTestId('group-rename-save').click();
   await expect(card.getByTestId('group-rename-error')).toContainText('Group names are 1–64 characters');
   await dismissToasts(page);
+  if (isDesktop) {
+    await expectAlignedRow(renameRow, { label: `group rename row error state (${label})` });
+  }
   await auditControlAlignment(page, '[data-testid="group-rename-form"]', { label: `group rename error ${label}` });
   await card.getByTestId('group-rename-cancel').click();
   await expect(card.getByTestId('group-rename-form')).toHaveCount(0);
 
   const memberForm = card.getByTestId('group-add-member-form');
+  const memberRow = [card.getByTestId('group-member-email-input'), card.getByTestId('group-member-add')];
+  if (isDesktop) {
+    await expectAlignedRow(memberRow, { label: `group add member row clean (${label})` });
+  }
   await auditControlAlignment(page, '[data-testid="group-add-member-form"]', { label: `group add member clean ${label}` });
   const memberEmail = card.getByTestId('group-member-email-input');
   await memberEmail.fill('alice.team');
@@ -232,6 +261,9 @@ async function auditAdminForViewport(page: Page, label: string, width: number): 
   await expect(memberForm.getByTestId('group-member-feedback')).toHaveAttribute('role', 'alert');
   await expect(memberForm.getByTestId('group-member-feedback')).toContainText('not a valid email address');
   await dismissToasts(page);
+  if (isDesktop) {
+    await expectAlignedRow(memberRow, { label: `group add member row error state (${label})` });
+  }
   await auditControlAlignment(page, '[data-testid="group-add-member-form"]', { label: `group add member error ${label}` });
 
   if (!isDesktop) {
@@ -656,6 +688,7 @@ test.describe('control alignment across Curio', () => {
       const boardToolbar = page.locator('.board-toolbar__controls');
       await expect(page.getByTestId('board-clear-filters')).toBeVisible();
       const toolbarControls = [
+        page.locator('.board-toolbar .segmented'),
         page.getByTestId('board-search'),
         page.getByTestId('board-assignee-filter'),
         page.getByTestId('board-priority-filter'),
