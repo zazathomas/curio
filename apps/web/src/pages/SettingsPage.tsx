@@ -106,8 +106,7 @@ const PRIMARY_BUTTON_CLASS =
   'btn btn-primary border border-[var(--color-primary)] bg-[var(--color-primary)] font-medium text-[var(--color-on-primary)] disabled:opacity-60';
 const NEUTRAL_BUTTON_CLASS =
   'btn btn-soft border border-[var(--color-line)] bg-[var(--color-surface)] text-[var(--color-ink)] disabled:opacity-60';
-const DANGER_BUTTON_CLASS =
-  'border border-[var(--color-danger)] bg-[var(--color-danger)] btn px-2.5 py-1 font-medium text-[var(--color-danger-ink)] disabled:opacity-60';
+const DANGER_BUTTON_CLASS = 'btn btn-danger btn-sm font-medium disabled:opacity-60';
 
 /** The server's message when it sent one (`ApiError.message`); otherwise a fallback naming the action. */
 function describeError(err: unknown, fallback: string): string {
@@ -1071,7 +1070,7 @@ export function SettingsPage({ me }: SettingsPageProps) {
                         type="button"
                         onClick={() => copyAgentCommand(index)}
                         data-testid={`copy-agent-command-${index}`}
-                        className="btn btn-soft border border-[var(--color-line-strong)] bg-[var(--color-surface)] text-[var(--color-ink)]"
+                        className={NEUTRAL_BUTTON_CLASS}
                       >
                         {copiedCommand === index ? 'Copied' : 'Copy'}
                       </button>
@@ -1079,7 +1078,7 @@ export function SettingsPage({ me }: SettingsPageProps) {
                   </li>
                 ))}
               </ol>
-              <div className="flex flex-wrap items-center gap-2">
+              <div className="flex flex-wrap items-start gap-2">
                 <button
                   type="button"
                   onClick={prepareAgentToken}
@@ -1165,8 +1164,8 @@ export function SettingsPage({ me }: SettingsPageProps) {
           {/* The text fields share one grid row so their labels and inputs line up. The artifact-scope
               hint is a grid item of its own, in the row beneath that field, so it never makes its
               column taller and lifts that field above the others (stacked in a single column below md). */}
-          <div className="grid grid-cols-1 items-end gap-x-2 gap-y-2 md:grid-cols-[auto_auto_minmax(16rem,1fr)] md:gap-y-1">
-            <div>
+          <div className="grid grid-cols-1 items-start gap-x-2 gap-y-2 md:grid-cols-[auto_auto_minmax(16rem,1fr)] md:gap-y-1">
+            <div className="console-field">
               <label className="console-label" htmlFor="token-name">
                 Label
               </label>
@@ -1177,7 +1176,7 @@ export function SettingsPage({ me }: SettingsPageProps) {
                 placeholder="claude-code laptop"
                 aria-invalid={tokenErrors.name ? true : undefined}
                 aria-describedby={tokenErrors.name ? 'token-name-error' : undefined}
-                className={`mt-1 ${tokenErrors.name ? INVALID_INPUT_CLASS : INPUT_CLASS}`}
+                className={tokenErrors.name ? INVALID_INPUT_CLASS : INPUT_CLASS}
               />
               {tokenErrors.name ? (
                 <p id="token-name-error" role="alert" className={FIELD_ERROR_CLASS}>
@@ -1185,7 +1184,7 @@ export function SettingsPage({ me }: SettingsPageProps) {
                 </p>
               ) : null}
             </div>
-            <div>
+            <div className="console-field">
               <label className="console-label" htmlFor="token-expiry">
                 Expires (optional)
               </label>
@@ -1196,7 +1195,7 @@ export function SettingsPage({ me }: SettingsPageProps) {
                 onChange={(event) => setExpiresAt(event.target.value)}
                 aria-invalid={tokenErrors.expiry ? true : undefined}
                 aria-describedby={tokenErrors.expiry ? 'token-expiry-error' : undefined}
-                className={`mt-1 ${tokenErrors.expiry ? INVALID_INPUT_CLASS : INPUT_CLASS}`}
+                className={tokenErrors.expiry ? INVALID_INPUT_CLASS : INPUT_CLASS}
               />
               {tokenErrors.expiry ? (
                 <p id="token-expiry-error" role="alert" className={FIELD_ERROR_CLASS}>
@@ -1204,7 +1203,7 @@ export function SettingsPage({ me }: SettingsPageProps) {
                 </p>
               ) : null}
             </div>
-            <div>
+            <div className="console-field">
               <label className="console-label" htmlFor="token-artifact-scope">
                 Only these artifacts (optional)
               </label>
@@ -1215,7 +1214,7 @@ export function SettingsPage({ me }: SettingsPageProps) {
                 placeholder="quiet-harbor-4f2a, https://…/a/other-slug"
                 aria-invalid={tokenErrors.scope ? true : undefined}
                 aria-describedby={tokenErrors.scope ? 'token-artifact-scope-help token-artifact-scope-error' : 'token-artifact-scope-help'}
-                className={`mt-1 w-full ${tokenErrors.scope ? INVALID_INPUT_CLASS : INPUT_CLASS}`}
+                className={tokenErrors.scope ? INVALID_INPUT_CLASS : INPUT_CLASS}
               />
             </div>
             <p id="token-artifact-scope-help" className="console-hint md:col-start-3">
@@ -1228,23 +1227,25 @@ export function SettingsPage({ me }: SettingsPageProps) {
             ) : null}
           </div>
           {/* Scopes and the submit button wrap together below the fields. */}
-          <div className="mt-2 flex flex-wrap items-end gap-2">
-            <fieldset className="flex flex-wrap gap-2">
-              <legend className="console-label mb-1">Scopes</legend>
-              {ALL_SCOPES.map((scope) => (
-                <label key={scope} className="console-scope">
-                  <input
-                    type="checkbox"
-                    checked={scopes.includes(scope)}
-                    onChange={(event) =>
-                      setScopes(event.target.checked ? [...scopes, scope] : scopes.filter((item) => item !== scope))
-                    }
-                  />
-                  <code className="text-xs">{scope}</code>
-                </label>
-              ))}
+          <div className="mt-3 flex flex-wrap items-start gap-x-4 gap-y-3">
+            <fieldset className="min-w-0">
+              <legend className="console-label mb-1.5">Scopes</legend>
+              <div className="flex flex-wrap gap-2">
+                {ALL_SCOPES.map((scope) => (
+                  <label key={scope} className="console-scope">
+                    <input
+                      type="checkbox"
+                      checked={scopes.includes(scope)}
+                      onChange={(event) =>
+                        setScopes(event.target.checked ? [...scopes, scope] : scopes.filter((item) => item !== scope))
+                      }
+                    />
+                    <code className="text-xs">{scope}</code>
+                  </label>
+                ))}
+              </div>
             </fieldset>
-            <button type="submit" disabled={creatingToken} className={PRIMARY_BUTTON_CLASS}>
+            <button type="submit" disabled={creatingToken} className={`${PRIMARY_BUTTON_CLASS} self-end`}>
               {creatingToken ? 'Creating…' : 'Create token'}
             </button>
           </div>
@@ -1316,7 +1317,7 @@ export function SettingsPage({ me }: SettingsPageProps) {
                   type="button"
                   disabled={revokingAll}
                   onClick={() => setConfirmRevokeAll(false)}
-                  className="btn btn-soft border border-[var(--color-line)] bg-[var(--color-surface)] text-[var(--color-ink)]"
+                  className="btn btn-soft btn-sm border border-[var(--color-line)] bg-[var(--color-surface)] text-[var(--color-ink)] disabled:opacity-60"
                 >
                   Cancel
                 </button>
@@ -1455,7 +1456,6 @@ export function SettingsPage({ me }: SettingsPageProps) {
               { value: 'mine', label: 'Owned by me' },
               { value: 'shared', label: 'Shared with me' },
             ]}
-            className="text-sm"
           />
           <button
             type="button"
@@ -1570,33 +1570,35 @@ export function SettingsPage({ me }: SettingsPageProps) {
             testId="aliases-load-error"
           />
         ) : null}
-        <form className="console-actions items-end text-sm" onSubmit={(event) => void addAlias(event)} noValidate>
-          <div className="console-field min-w-0 flex-1 basis-64 max-w-md">
+        <form className="text-sm" onSubmit={(event) => void addAlias(event)} noValidate>
+          <div className="console-field min-w-0 max-w-xl">
             <label className="console-label" htmlFor="alias-email">
               Add alias
             </label>
-            <input
-              id="alias-email"
-              type="email"
-              value={aliasEmail}
-              onChange={(event) => {
-                setAliasEmail(event.target.value);
-                setAliasEmailError(null);
-              }}
-              aria-invalid={aliasEmailError ? true : undefined}
-              aria-describedby={aliasEmailError ? 'alias-email-error' : undefined}
-              className={`mt-1 w-full ${aliasEmailError ? INVALID_INPUT_CLASS : INPUT_CLASS}`}
-              placeholder="also-me@example.com"
-            />
+            <div className="console-input-action">
+              <input
+                id="alias-email"
+                type="email"
+                value={aliasEmail}
+                onChange={(event) => {
+                  setAliasEmail(event.target.value);
+                  setAliasEmailError(null);
+                }}
+                aria-invalid={aliasEmailError ? true : undefined}
+                aria-describedby={aliasEmailError ? 'alias-email-error' : undefined}
+                className={`${aliasEmailError ? INVALID_INPUT_CLASS : INPUT_CLASS} flex-1 min-w-0`}
+                placeholder="also-me@example.com"
+              />
+              <button type="submit" disabled={addingAlias} className={NEUTRAL_BUTTON_CLASS}>
+                {addingAlias ? 'Sending…' : 'Send verification'}
+              </button>
+            </div>
             {aliasEmailError ? (
               <p id="alias-email-error" role="alert" className={FIELD_ERROR_CLASS}>
                 {aliasEmailError}
               </p>
             ) : null}
           </div>
-          <button type="submit" disabled={addingAlias} className={NEUTRAL_BUTTON_CLASS}>
-            {addingAlias ? 'Sending…' : 'Send verification'}
-          </button>
         </form>
         {feedback.aliases ? <SectionFeedback feedback={feedback.aliases} testId="aliases-feedback" /> : null}
         {aliasesListMissing ? null : (
