@@ -88,6 +88,7 @@ import type { EmailService } from '../services/email.js';
 import type { Logger } from '../logger.js';
 import { clientIp } from '../middleware/auth.js';
 import type { ArtifactService } from '../services/artifacts.js';
+import { artifactCountsForActor, loadArtifactVersionMetadataForRead } from '../services/artifacts/reads.js';
 import { ServiceError, authenticationRequired, invalidRequest } from '../services/errors.js';
 import { cacheHeaders, attachmentHeaders, ifNoneMatchMatches } from '../middleware/security.js';
 import { buildRenderDocument, cleanAssetIds } from '../services/render.js';
@@ -251,6 +252,8 @@ const HUMAN_ONLY_PREFIXES = [
   // The personal review inbox is a browser surface; agents reconcile through
   // `/api/v1/agents/inbox` instead.
   '/api/v1/inbox',
+  // Nav-rail counts include the personal review inbox and pending confirmations.
+  '/api/v1/workspace',
 ];
 
 const SHARE_ACTIONS = new Set(['share', 'revoke', 'public', 'share-lock']);
@@ -934,25 +937,63 @@ export function apiRoutes(deps: ApiDeps): Hono<AppEnv> {
     });
   });
 
+  /** Nav-rail counts: one authenticated request instead of per-scope list/inbox storms. */
+  app.get('/api/v1/workspace/counts', async (c) => {
+    c.header('Cache-Control', 'no-store');
+    const actor = requireActor(c);
+    const [artifactCounts, inbox, confirmations] = await Promise.all([
+      artifactCountsForActor(deps.repo, deps.policy, actor),
+      deps.reviewInbox.list(actor, { limit: 50 }),
+      deps.confirmations.list(actor),
+    ]);
+    return c.json({
+      ...artifactCounts,
+      review: inbox.items.length,
+      pending_confirmations: confirmations.filter((item) => item.resolved_at === null).length,
+    });
+  });
+
   app.get('/api/v1/artifacts/:slug', async (c) => {
     const actor = c.get('actor');
+    const slug = c.req.param('slug');
     const params = new URL(c.req.url).searchParams;
     const query = parseOrThrow(getArtifactQuerySchema.safeParse(Object.fromEntries(params)));
-    const view = await deps.artifacts.get(actor, c.req.param('slug'), {
+    // The view carries mutable comments when include_comments=true, so it must not be
+    // revalidated against a content-hash ETag (a 304 would replay a comment-less body).
+    if (query.include_comments === true) {
+      const view = await deps.artifacts.get(actor, slug, {
+        version: query.version,
+        includeContent: query.include_content !== false,
+        includeComments: true,
+      });
+      return c.json({ ...view, url: absoluteUrl(deps.config, view.slug) }, 200, { 'Cache-Control': 'no-store' });
+    }
+    const ifNoneMatch = c.req.header('if-none-match');
+    if (ifNoneMatch && ifNoneMatch.trim().length > 0) {
+      // Validate access and build the ETag from metadata columns only: a matching validator
+      // answers 304 without ever reading content, files_json or compiled_js.
+      const { entityTag } = await loadArtifactVersionMetadataForRead(
+        deps.repo,
+        deps.policy,
+        actor,
+        slug,
+        query.version,
+      );
+      const headers = cacheHeaders(entityTag);
+      if (ifNoneMatchMatches(ifNoneMatch, entityTag)) {
+        return c.body(null, 304, headers);
+      }
+    }
+    const view = await deps.artifacts.get(actor, slug, {
       version: query.version,
       includeContent: query.include_content !== false,
-      includeComments: query.include_comments === true,
+      includeComments: false,
     });
     // Include the version and the mutable Focus mode default in the validator (RD-9).
     // Restoring an old body or changing the default must invalidate the cached representation.
     const entityTag = `${view.version?.content_sha256 ?? ''}-v${view.version?.version ?? ''}-f${Number(view.focus_mode_default)}`;
-    // The view carries mutable comments when include_comments=true, so it must not be
-    // revalidated against a content-hash ETag (a 304 would replay a comment-less body).
-    if (query.include_comments === true) {
-      return c.json({ ...view, url: absoluteUrl(deps.config, view.slug) }, 200, { 'Cache-Control': 'no-store' });
-    }
     const headers = cacheHeaders(entityTag);
-    if (ifNoneMatchMatches(c.req.header('if-none-match'), entityTag)) {
+    if (ifNoneMatchMatches(ifNoneMatch, entityTag)) {
       return c.body(null, 304, headers);
     }
     return c.json({ ...view, url: absoluteUrl(deps.config, view.slug) }, 200, headers);
@@ -977,12 +1018,32 @@ export function apiRoutes(deps: ApiDeps): Hono<AppEnv> {
 
   app.get('/api/v1/artifacts/:slug/versions/:n', async (c) => {
     const actor = c.get('actor');
+    const slug = c.req.param('slug');
     const version = Number(c.req.param('n'));
     if (!Number.isInteger(version) || version < 1) throw invalidRequest('Version must be a positive integer.');
-    const view = await deps.artifacts.get(actor, c.req.param('slug'), { version, includeContent: true });
+    const includeComments = new URL(c.req.url).searchParams.get('include_comments') === 'true';
+    if (includeComments) {
+      const view = await deps.artifacts.get(actor, slug, { version, includeContent: true });
+      return c.json({ ...view, url: absoluteUrl(deps.config, view.slug) }, 200, { 'Cache-Control': 'no-store' });
+    }
+    const ifNoneMatch = c.req.header('if-none-match');
+    if (ifNoneMatch && ifNoneMatch.trim().length > 0) {
+      const { entityTag } = await loadArtifactVersionMetadataForRead(
+        deps.repo,
+        deps.policy,
+        actor,
+        slug,
+        version,
+      );
+      const headers = cacheHeaders(entityTag);
+      if (ifNoneMatchMatches(ifNoneMatch, entityTag)) {
+        return c.body(null, 304, headers);
+      }
+    }
+    const view = await deps.artifacts.get(actor, slug, { version, includeContent: true });
     const entityTag = `${view.version?.content_sha256 ?? ''}-v${view.version?.version ?? ''}-f${Number(view.focus_mode_default)}`;
     const headers = cacheHeaders(entityTag);
-    if (ifNoneMatchMatches(c.req.header('if-none-match'), entityTag)) {
+    if (ifNoneMatchMatches(ifNoneMatch, entityTag)) {
       return c.body(null, 304, headers);
     }
     return c.json({ ...view, url: absoluteUrl(deps.config, view.slug) }, 200, headers);

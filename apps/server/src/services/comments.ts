@@ -596,10 +596,10 @@ export class CommentService {
     while (cursor && seen.size < 16 && !seen.has(cursor.id)) {
       seen.add(cursor.id);
       chain.unshift(cursor);
+      // Stop before an unnecessary 17th read (depth cap) or a parent already visited (cycle).
+      if (seen.size >= 16 || !cursor.parentId || seen.has(cursor.parentId)) break;
       // A parent on another artifact is corrupt data; the chain simply stops there.
-      const parent: Comment | undefined = cursor.parentId
-        ? await this.deps.repo.findComment(cursor.parentId)
-        : undefined;
+      const parent: Comment | undefined = await this.deps.repo.findComment(cursor.parentId);
       cursor = parent && parent.artifactId === access.artifact.id ? parent : undefined;
     }
     return { comments: await this.views(chain, actor.userId) };
