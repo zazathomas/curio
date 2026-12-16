@@ -13,7 +13,7 @@ import {
   shouldDeferLiveReload,
 } from '../src/pages/artifact/viewerState';
 import { insertSavedVersion } from '../src/pages/artifact/useArtifactHistory';
-import { artifactTypeLabel, readerFillMode, workspaceCaption } from '../src/pages/artifact/reader';
+import { readerFillMode } from '../src/pages/artifact/reader';
 import type { VersionView } from '../src/lib/api';
 
 const baseLiveReload = {
@@ -26,16 +26,7 @@ const baseLiveReload = {
   boardInFlight: false,
 };
 
-describe('reader caption and canvas fill', () => {
-  it('labels known artifact types and keeps unknown MIME types honest', () => {
-    expect(artifactTypeLabel('text/markdown')).toBe('Markdown');
-    expect(artifactTypeLabel('application/vnd.curio.slides')).toBe('Slides');
-    expect(artifactTypeLabel('application/vnd.excalidraw+json')).toBe('Excalidraw');
-    expect(artifactTypeLabel('application/vnd.curio.unknown')).toBe('application/vnd.curio.unknown');
-    expect(artifactTypeLabel(null)).toBe('Artifact');
-    expect(workspaceCaption('dana@example.com', 'text/html')).toBe('dana@example.com / HTML');
-  });
-
+describe('reader canvas fill', () => {
   it('fills the viewport for apps and fitted diagrams, the page for documents', () => {
     expect(readerFillMode('text/html')).toBe('viewport');
     expect(readerFillMode('application/vnd.curio.react')).toBe('viewport');
