@@ -231,12 +231,16 @@ export function ExcalidrawCollabEditor({
         window.cancelAnimationFrame(sceneFrameRef.current);
         sceneFrameRef.current = null;
       }
+      // The collab effect may not have populated the incremental cache yet when Excalidraw
+      // reports ready; fall back to a full read instead of painting an empty scene.
+      const elements =
+        parsedCacheRef.current.size === 0 && elementsMap.size > 0 ? readScene() : elementsFromCache();
       // SAFETY: the cached scene values are Excalidraw elements (written by onChange).
-      api.updateScene({ elements: elementsFromCache() as unknown as OrderedExcalidrawElement[] });
+      api.updateScene({ elements: elements as unknown as OrderedExcalidrawElement[] });
       if (!fittedRef.current) fittedRef.current = fitExcalidrawScene(api, () => setRevealed(true));
       finishApplyingRemote();
     },
-    [elementsFromCache, finishApplyingRemote],
+    [elementsMap, elementsFromCache, readScene, finishApplyingRemote],
   );
 
   useEffect(() => {

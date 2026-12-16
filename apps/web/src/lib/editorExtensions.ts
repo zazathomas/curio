@@ -60,10 +60,15 @@ export function transactionTouchesNodes(
   };
   for (let index = 0; index < maps.length && !touched; index += 1) {
     const map = maps[index]!;
+    const before = tr.mapping.slice(0, index).invert();
     const rest = tr.mapping.slice(index + 1);
     map.forEach((oldStart, oldEnd, newStart, newEnd) => {
       if (touched) return;
-      if (check(oldDoc, oldStart, oldEnd)) return;
+      // `oldStart`/`oldEnd` are positions in the document after earlier steps, so map them
+      // back through the inverted prefix before checking the original document.
+      const oldFrom = before.map(oldStart, -1);
+      const oldTo = before.map(oldEnd, 1);
+      if (check(oldDoc, Math.min(oldFrom, oldTo), Math.max(oldFrom, oldTo))) return;
       const newFrom = rest.map(newStart, 1);
       const newTo = rest.map(newEnd, -1);
       check(newDoc, Math.min(newFrom, newTo), Math.max(newFrom, newTo));

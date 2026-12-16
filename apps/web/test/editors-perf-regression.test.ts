@@ -1,7 +1,10 @@
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
+import { Schema, type Node as ProseMirrorNode } from '@tiptap/pm/model';
+import { EditorState } from '@tiptap/pm/state';
 import { scrollBehaviorFor, smoothScrollBehavior } from '../src/lib/follow';
+import { transactionTouchesNodes } from '../src/lib/editorExtensions';
 import { CSV_SERIALIZE_DEBOUNCE_MS } from '../src/components/editors/CsvGridEditor';
 
 /**
@@ -41,6 +44,40 @@ describe('editor/viewer performance regressions', () => {
   });
 
   it('maps unaffected ProseMirror decoration sets and keeps decoration-only semantics', () => {
+    const schema = new Schema({
+      nodes: {
+        doc: { content: 'block+' },
+        paragraph: { content: 'inline*', group: 'block' },
+        heading: { content: 'inline*', group: 'block', attrs: { level: { default: 1 } } },
+        text: { group: 'inline' },
+      },
+    });
+    const doc = schema.node('doc', null, [
+      schema.node('paragraph', null, [schema.text('intro')]),
+      schema.node('heading', { level: 1 }, [schema.text('Title')]),
+      schema.node('paragraph', null, [schema.text('body')]),
+    ]);
+    const state = EditorState.create({ schema, doc });
+    const tr = state.tr.insertText('hello world ', 1);
+    let headingPos = -1;
+    let headingSize = 0;
+    tr.doc.descendants((node: ProseMirrorNode, pos: number) => {
+      if (node.type.name === 'heading') {
+        headingPos = pos;
+        headingSize = node.nodeSize;
+        return false;
+      }
+      return undefined;
+    });
+    expect(headingPos).toBeGreaterThanOrEqual(0);
+    tr.delete(headingPos, headingPos + headingSize);
+    expect(transactionTouchesNodes(tr, state.doc, tr.doc, (node) => node.type.name === 'heading')).toBe(true);
+
+    const plain = EditorState.create({ schema, doc });
+    const bodyTr = plain.tr.insertText('!', doc.content.size - 2);
+    expect(transactionTouchesNodes(bodyTr, plain.doc, bodyTr.doc, (node) => node.type.name === 'heading')).toBe(
+      false,
+    );
     const extensions = read('src/lib/editorExtensions.ts');
     expect(extensions).toContain('export function transactionTouchesNodes');
     expect(extensions.match(/old\.map\(tr\.mapping, tr\.doc\)/g)?.length ?? 0).toBeGreaterThanOrEqual(3);
@@ -118,6 +155,7 @@ describe('editor/viewer performance regressions', () => {
     const excalidraw = read('src/components/editors/ExcalidrawCollabEditor.tsx');
     expect(excalidraw).toContain('parsedCacheRef');
     expect(excalidraw).toContain('event.keysChanged');
+    expect(excalidraw).toContain('parsedCacheRef.current.size === 0 && elementsMap.size > 0');
     expect(excalidraw).toContain('scheduleRemoteSceneUpdate');
     expect(excalidraw).toContain('requestAnimationFrame');
     expect(excalidraw).toContain("window.EXCALIDRAW_ASSET_PATH = '/vendor/excalidraw/'");
