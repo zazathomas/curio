@@ -67,8 +67,9 @@ export function ShortcutsModal() {
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent): void => {
       if (event.key !== '?') return;
-      // Only outside text entry controls (UI-UX U3).
+      // Only outside text entry controls (UI-UX U3) and open modal dialogs.
       if (isTypingTarget(event.target)) return;
+      if (document.querySelector('[role="dialog"]')) return;
       event.preventDefault();
       setOpen(true);
     };

@@ -26,7 +26,8 @@ import {
   type LucideIcon,
 } from 'lucide-react';
 import { api } from '../lib/api';
-import { TOUCH_QUERY, useTouchViewport } from '../lib/touch';
+import { TOUCH_QUERY } from '../lib/touch';
+import { preloadAdminPage, preloadReviewInboxPage, preloadSettingsPage } from '../App';
 import { THEME_CYCLE, THEME_LABELS, useTheme, type ResolvedTheme, type ThemePreference } from '../lib/theme';
 import { useDialogFocusRestore } from '../lib/workspaceFocus';
 import { Avatar } from './ui';
@@ -151,6 +152,50 @@ export function useMediaQuery(query: string): boolean {
   return matches;
 }
 
+/**
+ * Reactive touch-viewport state plus the visual-viewport CSS variables, driven by one
+ * TOUCH_QUERY media listener instead of a duplicate per feature.
+ */
+function useTouchViewportMatch(): boolean {
+  const [matches, setMatches] = useState(() => window.matchMedia(TOUCH_QUERY).matches);
+  useEffect(() => {
+    const media = window.matchMedia(TOUCH_QUERY);
+    const viewport = window.visualViewport;
+    const root = document.documentElement;
+    let frame = 0;
+    const clear = (): void => {
+      root.style.removeProperty('--visible-height');
+      root.style.removeProperty('--visible-top');
+    };
+    const update = (): void => {
+      cancelAnimationFrame(frame);
+      frame = requestAnimationFrame(() => {
+        if (!media.matches || viewport?.scale !== 1) return clear();
+        if (!viewport) return;
+        root.style.setProperty('--visible-height', `${viewport.height}px`);
+        root.style.setProperty('--visible-top', `${viewport.offsetTop}px`);
+      });
+    };
+    const onChange = (event: MediaQueryListEvent): void => {
+      setMatches(event.matches);
+      update();
+    };
+    setMatches(media.matches);
+    update();
+    viewport?.addEventListener('resize', update);
+    viewport?.addEventListener('scroll', update);
+    media.addEventListener('change', onChange);
+    return () => {
+      cancelAnimationFrame(frame);
+      viewport?.removeEventListener('resize', update);
+      viewport?.removeEventListener('scroll', update);
+      media.removeEventListener('change', onChange);
+      clear();
+    };
+  }, []);
+  return matches;
+}
+
 /* ------------------------------------------------------------------ */
 /* Navigation model                                                    */
 /* ------------------------------------------------------------------ */
@@ -185,6 +230,20 @@ const NAV_GROUP: Record<string, string> = {
 function navGroupFor(to: string): string {
   return NAV_GROUP[to] ?? 'Workspace';
 }
+
+/** Leaving a confirmation detail can resolve a pending action; refresh counts then, never on ordinary navigation. */
+export function shouldRefreshCountsOnNavigate(previousPathname: string, pathname: string): boolean {
+  return previousPathname !== pathname && /^\/confirm\//.test(previousPathname);
+}
+
+/** Route-chunk preloaders warmed on hover/focus from the shell navigation. Wrapped so
+ * module evaluation never touches the App module bindings while App↔Layout circular imports
+ * are still initializing. */
+const NAV_PRELOAD: Record<string, () => void> = {
+  '/inbox': () => preloadReviewInboxPage(),
+  '/settings': () => preloadSettingsPage(),
+  '/admin': () => preloadAdminPage(),
+};
 
 /**
  * The Refined workspace filters: every library scope plus the single review queue
@@ -261,15 +320,23 @@ function writeNavWidth(width: number | null): void {
   }
 }
 
-function useNavWidth(): [number | null, (next: number | null) => void] {
+function useNavWidth(): [
+  number | null,
+  (next: number | null) => void,
+  (next: number | null) => void,
+] {
   const [width, setWidth] = useState<number | null>(readNavWidth);
-  useEffect(() => {
-    writeNavWidth(width);
-  }, [width]);
-  const update = useCallback((next: number | null) => {
+  /** Commit a width and persist it once (keyboard, double-click, or drag end). */
+  const commit = useCallback((next: number | null) => {
+    const clamped = next === null ? null : clampNavWidth(next);
+    setWidth(clamped);
+    writeNavWidth(clamped);
+  }, []);
+  /** Update the live width without touching localStorage (per-frame drag preview). */
+  const preview = useCallback((next: number | null) => {
     setWidth(next === null ? null : clampNavWidth(next));
   }, []);
-  return [width, update];
+  return [width, commit, preview];
 }
 
 function readNavCollapsed(): boolean {
@@ -333,7 +400,6 @@ export function Layout({
   onSideRailOpenChange,
   sideRailTitle,
 }: LayoutProps) {
-  useTouchViewport();
   const mainRef = useRef<HTMLElement | null>(null);
   const headerRef = useRef<HTMLElement | null>(null);
   const railRef = useRef<HTMLElement | null>(null);
@@ -344,7 +410,7 @@ export function Layout({
   const isLg = useMediaQuery(LG_QUERY);
   // Keep a single portal target across tablet rotations. Moving the composer
   // between DOM nodes remounts it and discards a partially written reply.
-  const touch = useMediaQuery(TOUCH_QUERY);
+  const touch = useTouchViewportMatch();
   const inlineRail = isLg && !touch;
 
   /* Mobile navigation drawer (UI-UX U2). */
@@ -369,6 +435,10 @@ export function Layout({
     () => ({ target: navRailExtrasTarget, updateCounts }),
     [navRailExtrasTarget, updateCounts],
   );
+  const announceRef = useRef(announce);
+  announceRef.current = announce;
+  const onSideRailOpenChangeRef = useRef(onSideRailOpenChange);
+  onSideRailOpenChangeRef.current = onSideRailOpenChange;
   const isArtifactFullView = /^\/a\/[^/]+(?:\/v\/\d+)?$/.test(location.pathname);
   const artifactHeaderAPI = useMemo<ArtifactHeaderAPI>(
     () => ({ target: isArtifactFullView ? artifactHeaderTarget : null, active: isArtifactFullView }),
@@ -382,32 +452,35 @@ export function Layout({
   const railOpen = sideRailOpen ?? internalRail.open;
   const railTitle = sideRailTitle ?? internalRail.title;
   const showInlineAside = railOpen && inlineRail && !railSuspended;
-  const setRailOpen = useCallback(
-    (open: boolean) => {
-      setInternalRail((current) => ({ ...current, open }));
-      onSideRailOpenChange?.(open);
-    },
-    [onSideRailOpenChange],
-  );
+  const setRailOpen = useCallback((open: boolean) => {
+    setInternalRail((current) => ({ ...current, open }));
+    onSideRailOpenChangeRef.current?.(open);
+  }, []);
+
+  /* Stable callbacks: rail toggles change the context state, but never re-create the
+     open/close/setSuspended functions (pages close over them in effects and handlers). */
+  const openSideRail = useCallback((title: string, owner: string | null = null) => {
+    railReturnFocusRef.current =
+      document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    setInternalRail({ open: true, title, owner });
+    onSideRailOpenChangeRef.current?.(true);
+  }, []);
+  const closeSideRail = useCallback(() => {
+    setInternalRail((current) => ({ ...current, open: false }));
+    onSideRailOpenChangeRef.current?.(false);
+  }, []);
+  const suspendSideRail = useCallback((suspended: boolean) => setRailSuspended(suspended), []);
 
   const sideRailAPI = useMemo<SideRailAPI>(
     () => ({
-      open: (title, owner = null) => {
-        railReturnFocusRef.current =
-          document.activeElement instanceof HTMLElement ? document.activeElement : null;
-        setInternalRail({ open: true, title, owner });
-        onSideRailOpenChange?.(true);
-      },
-      close: () => {
-        setInternalRail((current) => ({ ...current, open: false }));
-        onSideRailOpenChange?.(false);
-      },
-      setSuspended: (suspended: boolean) => setRailSuspended(suspended),
+      open: openSideRail,
+      close: closeSideRail,
+      setSuspended: suspendSideRail,
       isOpen: railOpen,
       owner: internalRail.open ? internalRail.owner : null,
       target: railOpen && !railSuspended ? railTarget : null,
     }),
-    [railOpen, railSuspended, internalRail, railTarget, onSideRailOpenChange],
+    [openSideRail, closeSideRail, suspendSideRail, railOpen, internalRail.open, internalRail.owner, railSuspended, railTarget],
   );
 
   /* Restore focus to the rail's trigger whenever the rail closes. */
@@ -430,76 +503,85 @@ export function Layout({
     setNavOpen(false);
   }, [location.pathname]);
 
-  /* Workspace filter counts for the desktop rail (summary queries only, never artifact bodies). */
+  /* Approving or denying a confirmation lives on /confirm/:id; refresh the nav counts when
+     leaving it (a lightweight event, so ordinary route switches stay request-free). */
+  const previousPathnameRef = useRef(location.pathname);
+  useEffect(() => {
+    const previous = previousPathnameRef.current;
+    previousPathnameRef.current = location.pathname;
+    if (shouldRefreshCountsOnNavigate(previous, location.pathname)) {
+      window.dispatchEvent(new CustomEvent('curio:counts-dirty'));
+    }
+  }, [location.pathname]);
+
+  /* Workspace filter counts + live pending-confirmation count (UI-UX U2): one coalesced
+     `/api/v1/workspace/counts` request instead of per-scope list/inbox storms. It refreshes
+     on mount/auth change/leaving artifact view, throttled window focus, a hidden-aware 30s
+     poll, and a lightweight `curio:counts-dirty` event — never on every pathname change. */
+  const [pendingCount, setPendingCount] = useState(0);
+  const prevPendingCountRef = useRef(0);
   useEffect(() => {
     if (!me || isArtifactFullView) return;
     let active = true;
-    void Promise.allSettled([
-      api.listArtifacts({ scope: 'mine', limit: 1, offset: 0 }),
-      api.listArtifacts({ scope: 'mine', starred: true, limit: 1, offset: 0 }),
-      api.listArtifacts({ scope: 'templates', limit: 1, offset: 0 }),
-      api.listArtifacts({ scope: 'shared', limit: 1, offset: 0 }),
-      api.inbox({ limit: 50 }),
-    ]).then(([mineRes, starredRes, templatesRes, sharedRes, inboxRes]) => {
-      if (!active) return;
-      const patch: WorkspaceCounts = {};
-      if (mineRes.status === 'fulfilled') {
-        patch.all = mineRes.value.total ?? mineRes.value.artifacts.length;
-      }
-      if (starredRes.status === 'fulfilled') {
-        patch.starred = starredRes.value.total ?? starredRes.value.artifacts.length;
-      }
-      if (templatesRes.status === 'fulfilled') {
-        patch.templates = templatesRes.value.total ?? templatesRes.value.artifacts.length;
-      }
-      if (sharedRes.status === 'fulfilled') {
-        patch.shared = sharedRes.value.total ?? sharedRes.value.artifacts.length;
-      }
-      if (inboxRes.status === 'fulfilled') {
-        patch.review = inboxRes.value.items.length;
-      }
-      setWorkspaceCounts((current) => ({ ...current, ...patch }));
-    });
+    let inFlight: AbortController | null = null;
+    let lastFetchAt = 0;
+
+    const loadCounts = (reason: 'init' | 'focus' | 'interval' | 'dirty'): void => {
+      if (!active || inFlight) return;
+      const now = Date.now();
+      if (reason === 'focus' && now - lastFetchAt < 5_000) return;
+      lastFetchAt = now;
+      const controller = new AbortController();
+      inFlight = controller;
+      void api
+        .workspaceCounts(controller.signal)
+        .then((counts) => {
+          if (!active || controller.signal.aborted) return;
+          const patch: WorkspaceCounts = {};
+          if (typeof counts.all === 'number') patch.all = counts.all;
+          if (typeof counts.starred === 'number') patch.starred = counts.starred;
+          if (typeof counts.templates === 'number') patch.templates = counts.templates;
+          if (typeof counts.shared === 'number') patch.shared = counts.shared;
+          if (typeof counts.review === 'number') patch.review = counts.review;
+          if (Object.keys(patch).length > 0) {
+            setWorkspaceCounts((current) => ({ ...current, ...patch }));
+          }
+          if (typeof counts.pending_confirmations === 'number') {
+            const pending = counts.pending_confirmations;
+            const previous = prevPendingCountRef.current;
+            prevPendingCountRef.current = pending;
+            setPendingCount(pending);
+            if (pending > previous && pending > 0) {
+              announceRef.current(
+                `${pending} confirmation${pending === 1 ? '' : 's'} waiting for review`,
+              );
+            }
+          }
+        })
+        .catch(() => {
+          /* Signed out or rate limited: keep the last known counts. */
+        })
+        .finally(() => {
+          if (inFlight === controller) inFlight = null;
+        });
+    };
+
+    loadCounts('init');
+    const onFocus = (): void => loadCounts('focus');
+    const onDirty = (): void => loadCounts('dirty');
+    const interval = window.setInterval(() => {
+      if (!document.hidden) loadCounts('interval');
+    }, 30_000);
+    window.addEventListener('focus', onFocus);
+    window.addEventListener('curio:counts-dirty', onDirty);
     return () => {
       active = false;
-    };
-  }, [me, isArtifactFullView, location.pathname]);
-
-  /* Live pending-confirmation count (UI-UX U2), rendered on the In review link: the single
-     queue, since the standalone Confirmations list was retired. It counts live HL-2 requests
-     only (never mentions or proposals) and refreshes on route change, window focus, and a
-     30s poll. */
-  const [pendingCount, setPendingCount] = useState(0);
-  const prevPendingCountRef = useRef(0);
-  const refreshConfirmations = useCallback(async () => {
-    if (!me) return;
-    try {
-      const result = await api.confirmations();
-      const pending = result.confirmations.filter((item) => item.resolved_at === null).length;
-      const previous = prevPendingCountRef.current;
-      prevPendingCountRef.current = pending;
-      setPendingCount(pending);
-      if (pending > previous && pending > 0) {
-        announce(`${pending} confirmation${pending === 1 ? '' : 's'} waiting for review`);
-      }
-    } catch {
-      /* Signed out or rate limited: keep the last known count. */
-    }
-  }, [me, announce]);
-
-  useEffect(() => {
-    void refreshConfirmations();
-  }, [refreshConfirmations, location.pathname]);
-
-  useEffect(() => {
-    const onFocus = (): void => void refreshConfirmations();
-    window.addEventListener('focus', onFocus);
-    const interval = window.setInterval(() => void refreshConfirmations(), 30_000);
-    return () => {
       window.removeEventListener('focus', onFocus);
+      window.removeEventListener('curio:counts-dirty', onDirty);
       window.clearInterval(interval);
+      inFlight?.abort();
     };
-  }, [refreshConfirmations]);
+  }, [me, isArtifactFullView]);
 
   /* F6 / Shift+F6 region cycling. Hidden regions (the desktop header on library routes,
      the mobile rail) are skipped, so desktop cycles rail → main → side rail and small
@@ -513,6 +595,8 @@ export function Layout({
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent): void => {
       if (event.key !== 'F6') return;
+      // Never steal F6 from an open modal dialog.
+      if (document.querySelector('[role="dialog"]')) return;
       const list = regions();
       if (list.length === 0) return;
       event.preventDefault();
@@ -535,32 +619,96 @@ export function Layout({
 
   const navItems = useNavItems();
   const [navCollapsed, toggleNavCollapsed] = useNavCollapsed();
-  const [navWidth, setNavWidth] = useNavWidth();
+  const [navWidth, setNavWidth, previewNavWidth] = useNavWidth();
   const [navResizing, setNavResizing] = useState(false);
+  const navResizeCleanupRef = useRef<(() => void) | null>(null);
+
+  // Unmounting mid-drag must cancel the active rAF and window listeners without persisting.
+  useEffect(() => {
+    return () => {
+      navResizeCleanupRef.current?.();
+      navResizeCleanupRef.current = null;
+    };
+  }, []);
 
   const startNavResize = useCallback(
     (event: React.PointerEvent<HTMLDivElement>) => {
       if (navCollapsed) return;
       event.preventDefault();
+      navResizeCleanupRef.current?.();
       const handle = event.currentTarget;
-      handle.setPointerCapture?.(event.pointerId);
+      const pointerId = event.pointerId;
+      try {
+        handle.setPointerCapture?.(pointerId);
+      } catch {
+        /* Capture is best-effort (synthetic events may not own an active pointer). */
+      }
       const startX = event.clientX;
       const startWidth = navRailRef.current?.getBoundingClientRect().width ?? navWidth ?? NAV_DEFAULT_WIDTH;
+      let latestX = startX;
+      let moved = false;
+      let frame = 0;
+      let stopped = false;
       setNavResizing(true);
-      const onMove = (moveEvent: PointerEvent): void => {
-        setNavWidth(clampNavWidth(startWidth + (moveEvent.clientX - startX)));
-      };
-      const onStop = (): void => {
-        setNavResizing(false);
+
+      const widthAt = (clientX: number): number => clampNavWidth(startWidth + (clientX - startX));
+
+      function cleanup(persist: boolean, updateState: boolean): void {
+        if (stopped) return;
+        stopped = true;
+        if (frame !== 0) {
+          cancelAnimationFrame(frame);
+          frame = 0;
+        }
         window.removeEventListener('pointermove', onMove);
         window.removeEventListener('pointerup', onStop);
-        window.removeEventListener('pointercancel', onStop);
-      };
+        window.removeEventListener('pointercancel', onCancel);
+        handle.removeEventListener('lostpointercapture', onLostPointerCapture);
+        navResizeCleanupRef.current = null;
+        try {
+          if (handle.hasPointerCapture?.(pointerId)) handle.releasePointerCapture?.(pointerId);
+        } catch {
+          /* Capture already released. */
+        }
+        if (!updateState) return;
+        if (persist && moved) setNavWidth(widthAt(latestX));
+        setNavResizing(false);
+      }
+
+      function onMove(moveEvent: PointerEvent): void {
+        if (moveEvent.pointerId !== pointerId) return;
+        moved = true;
+        latestX = moveEvent.clientX;
+        if (frame !== 0) return;
+        frame = requestAnimationFrame(() => {
+          frame = 0;
+          if (stopped) return;
+          previewNavWidth(widthAt(latestX));
+        });
+      }
+
+      function onStop(stopEvent: PointerEvent): void {
+        if (stopEvent.pointerId !== pointerId) return;
+        cleanup(true, true);
+      }
+
+      function onCancel(cancelEvent: PointerEvent): void {
+        if (cancelEvent.pointerId !== pointerId) return;
+        cleanup(true, true);
+      }
+
+      function onLostPointerCapture(lostEvent: PointerEvent): void {
+        if (lostEvent.pointerId !== pointerId) return;
+        cleanup(true, true);
+      }
+
+      navResizeCleanupRef.current = () => cleanup(false, false);
       window.addEventListener('pointermove', onMove);
       window.addEventListener('pointerup', onStop);
-      window.addEventListener('pointercancel', onStop);
+      window.addEventListener('pointercancel', onCancel);
+      handle.addEventListener('lostpointercapture', onLostPointerCapture);
     },
-    [navCollapsed, navWidth, setNavWidth],
+    [navCollapsed, navWidth, previewNavWidth, setNavWidth],
   );
   /* Primary nav is a signed-in surface (WEB-8): anonymous visitors only get the brand
      mark and the Sign in action, never the nav rail or the hamburger. */
@@ -670,7 +818,7 @@ export function Layout({
           <nav
             aria-label="Primary"
             data-app-nav
-            className="group sticky top-0 hidden h-dvh max-h-dvh w-[195px] shrink-0 flex-col self-start overflow-y-auto overflow-x-hidden border-r border-[var(--color-line)] px-4 pb-[18px] pt-[26px] transition-[width] duration-150 max-[1130px]:w-[176px] max-[1130px]:px-[11px] max-[1130px]:pt-5 data-collapsed:px-2 data-collapsed:w-[66px] data-collapsed:max-[1130px]:w-[66px] min-[900px]:flex curio-scrollbar motion-reduce:transition-none"
+            className={`group sticky top-0 hidden h-dvh max-h-dvh w-[195px] shrink-0 flex-col self-start overflow-y-auto overflow-x-hidden border-r border-[var(--color-line)] px-4 pb-[18px] pt-[26px] max-[1130px]:w-[176px] max-[1130px]:px-[11px] max-[1130px]:pt-5 data-collapsed:px-2 data-collapsed:w-[66px] data-collapsed:max-[1130px]:w-[66px] min-[900px]:flex curio-scrollbar ${navResizing ? 'transition-none' : 'transition-[width] duration-150 motion-reduce:transition-none'}`}
             data-testid="primary-nav-rail"
             data-region="rail"
             data-collapsed={navCollapsed ? 'true' : undefined}
@@ -726,6 +874,7 @@ export function Layout({
                       pendingCount={item.to === '/inbox' ? pendingCount : 0}
                       itemCount={count}
                       collapsed={navCollapsed}
+                      onPreload={NAV_PRELOAD[item.to]}
                       showTestId
                     />
                   </li>
@@ -908,6 +1057,7 @@ function IndexNavLink({
   pendingCount,
   itemCount,
   onNavigate,
+  onPreload,
   showTestId = false,
   collapsed = false,
 }: {
@@ -918,6 +1068,7 @@ function IndexNavLink({
   pendingCount?: number;
   itemCount?: number | undefined;
   onNavigate?: () => void;
+  onPreload?: (() => void) | undefined;
   showTestId?: boolean;
   collapsed?: boolean;
 }) {
@@ -931,6 +1082,8 @@ function IndexNavLink({
       to={to}
       aria-current={active ? 'page' : undefined}
       onClick={onNavigate}
+      onMouseEnter={onPreload}
+      onFocus={onPreload}
       title={collapsed ? label : undefined}
       data-nav-index={index}
       className={`relative flex min-h-10 w-full items-center border py-1.5 text-[13px] transition-colors ${
@@ -1048,14 +1201,14 @@ function AccountMenu({
             </DropdownMenu.Label>
             <DropdownMenu.Separator className="my-1 h-px bg-[var(--color-line)]" />
             <DropdownMenu.Item asChild className={itemClass}>
-              <Link to="/settings">
+              <Link to="/settings" onMouseEnter={preloadSettingsPage} onFocus={preloadSettingsPage}>
                 <Settings className="h-4 w-4 shrink-0 text-[var(--color-muted)]" aria-hidden="true" />
                 <span className="flex-1">Settings</span>
               </Link>
             </DropdownMenu.Item>
             {isOperator ? (
               <DropdownMenu.Item asChild className={itemClass}>
-                <Link to="/admin">
+                <Link to="/admin" onMouseEnter={preloadAdminPage} onFocus={preloadAdminPage}>
                   <ShieldCheck className="h-4 w-4 shrink-0 text-[var(--color-muted)]" aria-hidden="true" />
                   <span className="flex-1">Operator</span>
                 </Link>
@@ -1193,6 +1346,7 @@ function MobileNavDrawer({
                     active={isNavActive(pathname, item.to, search)}
                     pendingCount={item.to === '/inbox' ? pendingCount : 0}
                     onNavigate={() => onOpenChange(false)}
+                    onPreload={NAV_PRELOAD[item.to]}
                   />
                 </Fragment>
               );

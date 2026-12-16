@@ -465,7 +465,7 @@ export default function GettingStarted({ user, baseUrl, items, refresh, remember
       }}
     >
       <Dialog.Portal>
-        <Dialog.Overlay className="curio-overlay-in fixed inset-0 z-40 bg-black/55 backdrop-blur-[2px]" />
+        <Dialog.Overlay className="curio-overlay-in fixed inset-0 z-40 bg-black/65" />
         <Dialog.Content
           aria-labelledby={heading}
           aria-describedby={undefined}
