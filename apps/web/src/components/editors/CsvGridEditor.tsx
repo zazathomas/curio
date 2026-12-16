@@ -1,6 +1,11 @@
 import { memo, useCallback, useEffect, useRef, useState } from 'react';
 import { excelColumnLabel, isNumericCell, parseCsv, serializeCsv } from '../../lib/csv.ts';
 import { useCsvFillerRows } from '../viewers/useCsvFillerRows';
+import {
+  EDITOR_ACTION_COL_WIDTH,
+  GUTTER_COL_WIDTH,
+  useCsvColumnWidths,
+} from '../viewers/useCsvColumnWidths';
 import '../viewers/media-viewers.css';
 
 export interface CsvGridEditorProps {
@@ -17,6 +22,23 @@ export function countCsvDataRows(rows: string[][]): number {
   return Math.max(0, rows.length - 1);
 }
 
+/**
+ * Append empty rows through `targetRow` (0-based, inclusive) so clicking or keyboard-moving into
+ * an empty grid row materializes it. Appended rows are padded to the widest row, the clicked
+ * column and at least one cell, so the new row can hold the clicked column without going ragged.
+ * A target that is already a real row returns the same array, so React can skip the update.
+ */
+export function appendRowsThrough(rows: string[][], targetRow: number, targetCol: number): string[][] {
+  if (targetRow < rows.length || targetRow < 0) return rows;
+  const width = Math.max(
+    rows.reduce((max, row) => Math.max(max, row.length), 0),
+    targetCol + 1,
+    1,
+  );
+  const appended = Array.from({ length: targetRow - rows.length + 1 }, () => new Array<string>(width).fill(''));
+  return [...rows, ...appended];
+}
+
 interface CsvRowProps {
   row: string[];
   rowIndex: number;
@@ -25,6 +47,8 @@ interface CsvRowProps {
   headerLocked: boolean;
   onCellChange: (rowIndex: number, cellIndex: number, value: string) => void;
   onFocusCell: (rowIndex: number, cellIndex: number) => void;
+  /** ArrowDown / Enter: move down one row, materializing it when the cell is the last real row. */
+  onTraverseDown: (rowIndex: number, cellIndex: number) => void;
   onRemoveRow: (rowIndex: number) => void;
 }
 
@@ -35,6 +59,7 @@ const CsvRow = memo(function CsvRow({
   headerLocked,
   onCellChange,
   onFocusCell,
+  onTraverseDown,
   onRemoveRow,
 }: CsvRowProps) {
   return (
@@ -62,6 +87,8 @@ const CsvRow = memo(function CsvRow({
               <textarea
                 aria-label={cellLabel}
                 className="csv-sheet__edit-input resize-none overflow-hidden"
+                data-cell-row={rowIndex}
+                data-cell-col={cellIndex}
                 value={cell}
                 rows={cell.split('\n').length}
                 readOnly={readOnly}
@@ -72,10 +99,19 @@ const CsvRow = memo(function CsvRow({
               <input
                 aria-label={cellLabel}
                 className="csv-sheet__edit-input"
+                data-cell-row={rowIndex}
+                data-cell-col={cellIndex}
                 value={cell}
                 readOnly={readOnly}
                 onFocus={() => onFocusCell(rowIndex, cellIndex)}
                 onChange={(event) => onCellChange(rowIndex, cellIndex, event.target.value)}
+                onKeyDown={(event) => {
+                  // Enter/ArrowDown continue the column downwards, creating the next row when the
+                  // caret is already on the last real one (Excel's behaviour).
+                  if (event.key !== 'ArrowDown' && event.key !== 'Enter') return;
+                  event.preventDefault();
+                  onTraverseDown(rowIndex, cellIndex);
+                }}
               />
             )}
           </td>
@@ -139,6 +175,11 @@ export function CsvGridEditor({ content, readOnly, onChange }: CsvGridEditorProp
     [commit],
   );
 
+  const cols = rows.reduce((max, row) => Math.max(max, row.length), 0);
+  const { scrollRef, tableRef, fillerRows } = useCsvFillerRows([rows]);
+  const columnWidths = useCsvColumnWidths({ columns: cols, tableRef, actionColumn: true });
+  const { dropColumn } = columnWidths;
+
   const addRow = useCallback((): void => {
     commit((prev) => {
       // Pad to the widest row, not the header: a ragged CSV would otherwise add a row that cannot
@@ -154,13 +195,15 @@ export function CsvGridEditor({ content, readOnly, onChange }: CsvGridEditorProp
 
   const removeColumn = useCallback((): void => {
     commit((prev) => prev.map((row) => row.slice(0, Math.max(0, row.length - 1))));
-  }, [commit]);
+    if (cols > 0) dropColumn(cols - 1);
+  }, [commit, cols, dropColumn]);
 
   const removeColumnAt = useCallback(
     (cellIndex: number): void => {
       commit((prev) => prev.map((row) => row.filter((_cell, index) => index !== cellIndex)));
+      dropColumn(cellIndex);
     },
-    [commit],
+    [commit, dropColumn],
   );
 
   const removeRow = useCallback(
@@ -176,11 +219,59 @@ export function CsvGridEditor({ content, readOnly, onChange }: CsvGridEditorProp
     setActiveCell({ row: rowIndex, col: cellIndex });
   }, []);
 
+  /**
+   * Keyboard and empty-row activation focus a cell that may only mount on the next render. The
+   * request is parked in a ref and redeemed by the effect below, so focus always lands on the
+   * cell the user picked instead of whichever input React happened to reuse.
+   */
+  const pendingFocusRef = useRef<{ row: number; col: number } | null>(null);
+  const [focusNonce, setFocusNonce] = useState(0);
+
+  const requestFocus = useCallback((row: number, col: number): void => {
+    pendingFocusRef.current = { row, col };
+    setActiveCell({ row, col });
+    setFocusNonce((nonce) => nonce + 1);
+  }, []);
+
+  /** Materialize every empty row down to `targetRow`, then edit `targetCol` in it. */
+  const createRowsThrough = useCallback(
+    (targetRow: number, targetCol: number): void => {
+      commit((prev) => appendRowsThrough(prev, targetRow, targetCol));
+      requestFocus(targetRow, targetCol);
+    },
+    [commit, requestFocus],
+  );
+
+  const traverseDown = useCallback(
+    (rowIndex: number, cellIndex: number): void => {
+      const targetRow = rowIndex + 1;
+      if (targetRow >= rows.length) {
+        createRowsThrough(targetRow, cellIndex);
+        return;
+      }
+      requestFocus(targetRow, Math.min(cellIndex, Math.max(cols - 1, 0)));
+    },
+    [rows.length, cols, createRowsThrough, requestFocus],
+  );
+
+  useEffect(() => {
+    const pending = pendingFocusRef.current;
+    if (!pending) return;
+    pendingFocusRef.current = null;
+    // A pending row that is not rendered yet (still inside the same commit) is dropped rather
+    // than focusing a cell from a different row.
+    if (!rows[pending.row]) return;
+    const input = tableRef.current?.querySelector<HTMLInputElement | HTMLTextAreaElement>(
+      `.csv-sheet__edit-input[data-cell-row="${pending.row}"][data-cell-col="${pending.col}"]`,
+    );
+    if (!input) return;
+    input.focus();
+    if (input instanceof HTMLInputElement) input.select();
+  }, [focusNonce, rows, tableRef]);
+
   const dataRows = countCsvDataRows(rows);
-  const cols = rows[0]?.length ?? 0;
   const activeValue = rows[activeCell.row]?.[activeCell.col] ?? '';
   const activeRef = `${excelColumnLabel(activeCell.col)}${activeCell.row + 1}`;
-  const { scrollRef, tableRef, fillerRows } = useCsvFillerRows([rows]);
 
   return (
     <div className="csv-editor csv-sheet min-w-0">
@@ -214,13 +305,26 @@ export function CsvGridEditor({ content, readOnly, onChange }: CsvGridEditorProp
         />
       </div>
       <div ref={scrollRef} className="csv-scroll csv-sheet__scroll curio-scrollbar" role="region" aria-label="Editable table" tabIndex={0}>
-        <table ref={tableRef} className="csv-sheet__table">
+        <table
+          ref={tableRef}
+          className={`csv-sheet__table${columnWidths.resized ? ' is-resized' : ''}`}
+          style={columnWidths.tableStyle}
+        >
+          {columnWidths.resized ? (
+            <colgroup>
+              <col style={{ width: `${GUTTER_COL_WIDTH}px` }} />
+              {Array.from({ length: cols }, (_, index) => (
+                <col key={index} style={{ width: `${columnWidths.widthFor(index)}px` }} />
+              ))}
+              <col style={{ width: `${EDITOR_ACTION_COL_WIDTH}px` }} />
+            </colgroup>
+          ) : null}
           {cols > 0 ? (
             <thead>
               <tr className="csv-sheet__letters" data-print-hide>
                 <th className="csv-sheet__corner" aria-hidden="true" />
                 {Array.from({ length: cols }, (_, index) => (
-                  <th key={index} scope="col">
+                  <th key={index} scope="col" data-col-index={index}>
                     <span className="inline-flex items-center gap-1">
                       {excelColumnLabel(index)}
                       <button
@@ -235,6 +339,7 @@ export function CsvGridEditor({ content, readOnly, onChange }: CsvGridEditorProp
                         ×
                       </button>
                     </span>
+                    <span className="csv-sheet__resize" {...columnWidths.handleProps(index)} />
                   </th>
                 ))}
                 <th className="csv-sheet__remove" aria-hidden="true" />
@@ -251,19 +356,53 @@ export function CsvGridEditor({ content, readOnly, onChange }: CsvGridEditorProp
                 headerLocked={rowIndex === 0 && rows.length > 1}
                 onCellChange={setCell}
                 onFocusCell={focusCell}
+                onTraverseDown={traverseDown}
                 onRemoveRow={removeRow}
               />
             ))}
-            {Array.from({ length: fillerRows }, (_, index) => (
-              <tr key={`filler-${index}`} className="csv-sheet__filler" aria-hidden="true" data-print-hide>
-                <th className="csv-sheet__gutter" scope="row">
-                  {rows.length + index + 1}
-                </th>
-                {Array.from({ length: Math.max(cols, 1) + 1 }, (_, cellIndex) => (
-                  <td key={cellIndex} />
-                ))}
-              </tr>
-            ))}
+            {readOnly
+              ? Array.from({ length: fillerRows }, (_, index) => (
+                  <tr key={`filler-${index}`} className="csv-sheet__filler" aria-hidden="true" data-print-hide>
+                    <th className="csv-sheet__gutter" scope="row">
+                      {rows.length + index + 1}
+                    </th>
+                    {Array.from({ length: Math.max(cols, 1) + 1 }, (_, cellIndex) => (
+                      <td key={cellIndex} />
+                    ))}
+                  </tr>
+                ))
+              : // Edit mode always keeps at least one empty row, even when the grid already
+                // overflows the viewport: it is the sheet's "click here to add a row" affordance.
+                Array.from({ length: Math.max(fillerRows, 1) }, (_, index) => {
+                  const rowIndex = rows.length + index;
+                  return (
+                    <tr key={`filler-${index}`} className="csv-sheet__filler csv-sheet__filler--interactive" data-print-hide>
+                      <th className="csv-sheet__gutter" scope="row">
+                        <button
+                          type="button"
+                          className="csv-sheet__filler-hit"
+                          aria-label={`Add and edit row ${rowIndex + 1}`}
+                          data-testid={`csv-empty-row-${rowIndex + 1}`}
+                          onClick={() => createRowsThrough(rowIndex, 0)}
+                        >
+                          {rowIndex + 1}
+                        </button>
+                      </th>
+                      {Array.from({ length: Math.max(cols, 1) }, (_, cellIndex) => (
+                        <td key={cellIndex} className="csv-sheet__filler-cell">
+                          <button
+                            type="button"
+                            className="csv-sheet__filler-hit"
+                            aria-label={`Add and edit row ${rowIndex + 1} column ${excelColumnLabel(cellIndex)}`}
+                            data-testid={`csv-empty-cell-${rowIndex + 1}-${excelColumnLabel(cellIndex)}`}
+                            onClick={() => createRowsThrough(rowIndex, cellIndex)}
+                          />
+                        </td>
+                      ))}
+                      <td className="csv-sheet__remove" />
+                    </tr>
+                  );
+                })}
           </tbody>
         </table>
       </div>

@@ -296,13 +296,40 @@
 .csv-sheet__scroll {
   overflow: auto;
   max-height: 70vh;
+  min-width: 0;
 }
 
+/* The table is as wide as its content (so resized/wide sheets scroll horizontally) but never
+   narrower than the card; sticky column letters, row gutter and corner stay pinned either way. */
 .csv-sheet__table {
-  width: 100%;
+  width: max-content;
+  min-width: 100%;
   border-collapse: collapse;
   font-size: 13px;
   font-variant-numeric: tabular-nums;
+}
+
+/* Resized sheets are pinned to the snapshot pixel widths: the dragged column alone changes. */
+.csv-sheet__table.is-resized {
+  table-layout: fixed;
+  min-width: 0;
+}
+
+.csv-sheet__table.is-resized .csv-sheet__cell,
+.csv-sheet__table.is-resized .csv-sheet__header-row th {
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.csv-sheet__table.is-resized .csv-sheet__edit-cell {
+  overflow: hidden;
+}
+
+/* Wide values in a resized cell scroll horizontally inside the input, as they do in auto layout. */
+.csv-sheet__table.is-resized .csv-sheet__edit-input {
+  overflow-x: auto;
+  text-overflow: clip;
 }
 
 .csv-sheet__letters th {
@@ -471,6 +498,41 @@
   cursor: pointer;
 }
 
+/* Column resize handle: a fixed-width, focusable target on the right edge of each column letter.
+   The letter cell is already `position: sticky`, so it anchors this absolute child. */
+.csv-sheet__resize {
+  position: absolute;
+  top: 0;
+  right: -3px;
+  bottom: 0;
+  z-index: 1;
+  width: 7px;
+  cursor: col-resize;
+  touch-action: none;
+  user-select: none;
+  outline: none;
+}
+
+.csv-sheet__resize::after {
+  position: absolute;
+  top: 4px;
+  bottom: 4px;
+  left: 3px;
+  width: 1px;
+  background: transparent;
+  content: '';
+}
+
+.csv-sheet__resize:hover::after,
+.csv-sheet__resize:focus-visible::after {
+  background: var(--csv-active-ring);
+}
+
+.csv-sheet__resize:focus-visible {
+  outline: 2px solid var(--csv-active-ring);
+  outline-offset: -1px;
+}
+
 .csv-sheet__letters th.is-ref-head,
 .csv-sheet__gutter.is-ref-head {
   background: var(--csv-active-bg);
@@ -514,8 +576,9 @@
   height: 13px;
 }
 
-/* Artifact workspace: the sheet reaches the page bottom (empty grid rows fill the rest) and
-   the page scrolls with long sheets; wide sheets keep horizontal scrolling. */
+/* Page fill (kept for any page-height host): the sheet reaches the page bottom and the page
+   scrolls with long sheets; wide sheets keep horizontal scrolling. CSV readers themselves use
+   the viewport fill below. */
 .workspace-reader[data-reader-fill='page'] .csv-sheet {
   flex: 1 0 auto;
 }
@@ -525,15 +588,72 @@
   max-height: none;
 }
 
+/* Viewport fill: the sheet is exactly the canvas, and only .csv-sheet__scroll scrolls, so the
+   toolbar, formula bar, column letters and row numbers stay pinned in both directions. */
+.workspace-reader[data-reader-fill='viewport'] .csv-sheet {
+  flex: 1 1 auto;
+  min-width: 0;
+  min-height: 0;
+  width: 100%;
+  max-width: 100%;
+}
+
+.workspace-reader[data-reader-fill='viewport'] .csv-sheet__scroll {
+  flex: 1 1 auto;
+  min-width: 0;
+  min-height: 0;
+  max-height: none;
+  overflow: auto;
+}
+
 .csv-sheet__filler th,
 .csv-sheet__filler td {
   pointer-events: none;
+}
+
+/* Edit mode: the trailing empty rows are a real "click here to add a row" affordance, so they
+   must accept pointer input; the read-only viewer's filler rows stay inert. */
+.csv-sheet__filler--interactive th,
+.csv-sheet__filler--interactive td {
+  pointer-events: auto;
 }
 
 .csv-sheet__filler td {
   padding: 7px 11px;
   border-right: 1px solid var(--csv-grid-line);
   border-bottom: 1px solid var(--csv-grid-line);
+}
+
+.csv-sheet__filler--interactive .csv-sheet__gutter,
+.csv-sheet__filler--interactive .csv-sheet__filler-cell {
+  padding: 0;
+}
+
+.csv-sheet__filler-hit {
+  display: block;
+  width: 100%;
+  height: 100%;
+  padding: 7px 11px;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: inherit;
+  cursor: cell;
+}
+
+.csv-sheet__filler--interactive .csv-sheet__gutter .csv-sheet__filler-hit {
+  padding: 6px 8px;
+  text-align: right;
+}
+
+.csv-sheet__filler-hit:hover {
+  background: var(--csv-cell-hover);
+}
+
+.csv-sheet__filler-hit:focus-visible {
+  outline: 2px solid var(--csv-active-ring);
+  outline-offset: -2px;
 }
 
 /* Focus mode: sheets and diagram canvases run edge to edge, with no frame at the viewport edge. */

@@ -18,6 +18,7 @@ import { CodeViewer, JsonViewer, PlainViewer } from './DocViewers';
 import { EXCALIDRAW_REVEAL_TIMEOUT_MS, fitExcalidrawScene, naturalSizeMermaidSvg } from '../../lib/diagramFit';
 import { SlideCanvas, SlideFilmstrip, usePresentKeys, useSlidePresenter } from './SlideDeck';
 import { useCsvFillerRows } from './useCsvFillerRows';
+import { GUTTER_COL_WIDTH, useCsvColumnWidths } from './useCsvColumnWidths';
 import { Check, Link2 } from 'lucide-react';
 import { formatSheetRef, linkWithHash, parseSheetRef, replaceHash, sheetRefContains, type SheetRef } from '../../lib/deepLinks';
 import { copyToClipboard } from '../../lib/handoff';
@@ -313,6 +314,7 @@ export function CsvViewer({ content }: { content: string }) {
   const anchor = sheetAnchor(ref);
   const activeValue = ref.kind === 'cell' || ref.kind === 'range' ? sheetRows[anchor.row]?.[anchor.col] ?? '' : '';
   const { scrollRef, tableRef, fillerRows } = useCsvFillerRows([sheetRows]);
+  const columnWidths = useCsvColumnWidths({ columns: colCount, tableRef });
 
   useEffect(() => {
     const onHash = (): void => {
@@ -420,7 +422,19 @@ export function CsvViewer({ content }: { content: string }) {
         </span>
       </div>
       <div ref={scrollRef} className="csv-sheet__scroll curio-scrollbar" role="region" aria-label="Data table" tabIndex={0}>
-        <table ref={tableRef} className="csv-sheet__table">
+        <table
+          ref={tableRef}
+          className={`csv-sheet__table${columnWidths.resized ? ' is-resized' : ''}`}
+          style={columnWidths.tableStyle}
+        >
+          {columnWidths.resized ? (
+            <colgroup>
+              <col style={{ width: `${GUTTER_COL_WIDTH}px` }} />
+              {Array.from({ length: colCount }, (_, index) => (
+                <col key={index} style={{ width: `${columnWidths.widthFor(index)}px` }} />
+              ))}
+            </colgroup>
+          ) : null}
           <thead>
             {colCount > 0 ? (
               <tr className="csv-sheet__letters" data-print-hide>
@@ -429,12 +443,14 @@ export function CsvViewer({ content }: { content: string }) {
                   <th
                     key={index}
                     scope="col"
+                    data-col-index={index}
                     className={`${colInRef(index) ? 'is-ref-head' : ''}`}
                     onClick={() => select({ kind: 'col', col: index })}
                     onContextMenu={(event) => onContext(event, { kind: 'col', col: index })}
                     data-testid={`csv-col-${excelColumnLabel(index)}`}
                   >
                     {excelColumnLabel(index)}
+                    <span className="csv-sheet__resize" {...columnWidths.handleProps(index)} />
                   </th>
                 ))}
               </tr>
