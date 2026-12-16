@@ -846,9 +846,19 @@ export function ArtifactPage({ me }: ArtifactPageProps) {
       if (frame !== null) return;
       frame = window.requestAnimationFrame(measure);
     };
+    const flushPending = (): void => {
+      if (frame !== null) window.cancelAnimationFrame(frame);
+      measure();
+    };
     document.addEventListener('selectionchange', onSelectionChange);
+    document.addEventListener('pointerdown', flushPending, true);
+    document.addEventListener('mousedown', flushPending, true);
+    document.addEventListener('mouseup', flushPending, true);
     return () => {
       document.removeEventListener('selectionchange', onSelectionChange);
+      document.removeEventListener('pointerdown', flushPending, true);
+      document.removeEventListener('mousedown', flushPending, true);
+      document.removeEventListener('mouseup', flushPending, true);
       if (frame !== null) window.cancelAnimationFrame(frame);
     };
   }, [liveAnchor, version?.type]);

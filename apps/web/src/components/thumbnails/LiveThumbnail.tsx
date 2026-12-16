@@ -582,9 +582,9 @@ export function fetchThumbnailRenderDoc(
 }
 
 /**
- * The running app, scaled: the same opaque `sandbox="allow-scripts"` frame and transport as
- * the viewer (RD-2, RD-6), with zero capabilities, so storage, AI and connectors are refused
- * without prompting. Never `allow-same-origin`; never focusable; pointer events off.
+ * The running app, scaled: the same opaque `sandbox="allow-scripts"` frame and opaque-origin
+ * MessageChannel transport as the viewer, with zero capabilities, so storage, AI and connectors
+ * are refused without prompting. Never `allow-same-origin`; never focusable; pointer events off.
  */
 const SandboxThumb = memo(function SandboxThumb({ slug, version, onAppearance }: { slug: string; version: number; onAppearance?: ((bg: string) => void) | undefined }) {
   const onAppearanceRef = useRef(onAppearance);

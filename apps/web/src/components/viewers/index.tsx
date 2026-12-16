@@ -114,7 +114,7 @@ function parseMarkdownHtml(marked: MarkedApi, content: string): string {
 export function MarkdownViewer({ content, slide = false }: MarkdownViewerProps) {
   // `marked` is fetched on demand like highlight.js, KaTeX and Mermaid below, so its cost is
   // only paid by Markdown views. Once loaded, later renders parse synchronously in useMemo.
-  const [markedApi, setMarkedApi] = useState<MarkedApi | null>(markedApiCache);
+  const [markedApi, setMarkedApi] = useState<MarkedApi | null>(() => markedApiCache);
   useEffect(() => {
     if (markedApi) return;
     let cancelled = false;
