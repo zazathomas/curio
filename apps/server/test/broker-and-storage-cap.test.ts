@@ -364,11 +364,11 @@ describe('configurable MAX_STORAGE_VALUE_BYTES', () => {
     expect(policy.MAX_STORAGE_VALUE_BYTES).toBe(262_144);
 
     // 100 KiB JSON dashboard dataset (would have failed under the old 64 KiB cap).
-    const rows = Array.from({ length: 1000 }, (_, index) => ({
+    const rows = Array.from({ length: 120 }, (_, index) => ({
       id: index,
       metric: `service-${index}`,
       value: index * 1.5,
-      note: 'x'.repeat(55),
+      note: 'x'.repeat(800),
     }));
     const payloadBytes = Buffer.byteLength(JSON.stringify({ rows }), 'utf8');
     expect(payloadBytes).toBeGreaterThan(95 * 1024);

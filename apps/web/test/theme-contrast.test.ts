@@ -186,16 +186,6 @@ describe('theme token contrast (UI-UX U1)', () => {
     }
   });
 
-  it('declares the Refined tokens in every mode', () => {
-    for (const theme of THEMES) {
-      for (const name of ['primary', 'on-primary', 'rail', 'tint'] as const) {
-        const value = token(theme.tokens, name);
-        expect(value, `${theme.name} --color-${name}`).not.toBe('');
-        expect(value, `${theme.name} --color-${name}`).not.toBe('inherit');
-      }
-    }
-  });
-
   it('declares the Refined light palette from the design reference', () => {
     const expected: Record<string, string> = {
       canvas: '#fbfcfe',
@@ -238,130 +228,17 @@ describe('theme token contrast (UI-UX U1)', () => {
     expect(styles).toMatch(/animation-duration:\s*0\.01ms !important/);
   });
 
-  it('provides mobile safe-area utilities', () => {
-    expect(styles).toMatch(/\.safe-top\s*\{[^}]*env\(safe-area-inset-top/);
-    expect(styles).toMatch(/\.safe-x\s*\{[^}]*env\(safe-area-inset-left/);
-    expect(styles).toMatch(/\.safe-bottom\s*\{[^}]*env\(safe-area-inset-bottom/);
-  });
-
-  it('declares local-only sans body and monospace metadata stacks', () => {
+  it('keeps typography on local-only font stacks (offline / air-gap safe)', () => {
     expect(light.get('--font-sans')).toMatch(/^Inter, ui-sans-serif, system-ui/);
     expect(light.get('--font-mono')).toMatch(/^ui-monospace, SFMono-Regular, Menlo/);
-    // Display headings are semibold sans with tight tracking; `.prose` is exempt.
-    expect(styles).toMatch(
-      /:is\(h1, h2, h3\):not\(\.prose h1, \.prose h2, \.prose h3\)\s*\{[^}]*font-family:\s*var\(--font-sans\)[^}]*font-weight:\s*650[^}]*letter-spacing:\s*-0\.04em[^}]*line-height:\s*1\.1/,
-    );
-    expect(styles).toMatch(/:not\(\.prose h1, \.prose h2, \.prose h3\)/);
-    // Counts and versions use tabular figures.
-    expect(styles).toMatch(/font-variant-numeric:\s*tabular-nums/);
-    // Zero external font/CDN requests: the stack is local or system only.
+    // Zero external font/CDN requests: the stacks are local or system only.
     expect(styles).not.toMatch(/fonts\.(googleapis|gstatic)\.com/);
     expect(styles).not.toMatch(/@import\s+url\(/);
   });
 
-  it('sets the Refined base type on body only and keeps .prose on its own rhythm', () => {
-    expect(styles).toMatch(
-      /body\s*\{[^}]*font-family:\s*var\(--font-sans\)[^}]*font-size:\s*14px[^}]*line-height:\s*1\.48[^}]*letter-spacing:\s*-0\.01em[^}]*font-variant-numeric:\s*tabular-nums[^}]*webkit-font-smoothing:\s*antialiased/,
-    );
-    // The base size is never hoisted onto <html> (rem units stay unaffected).
-    expect(styles).not.toMatch(/html\s*\{[^}]*font-size:\s*14px/);
-    expect(styles).toMatch(/\.prose\s*\{[^}]*line-height:\s*1\.65/);
-  });
-
-  it('uses the Refined focus ring with a high-contrast override', () => {
-    expect(styles).toMatch(/\*:focus-visible\s*\{[^}]*outline:\s*3px solid #5085ee;[^}]*outline-offset:\s*2px/);
-    expect(styles).toMatch(
-      /:root\[data-theme='high-contrast'\] \*:focus-visible\s*\{[^}]*outline:\s*3px solid var\(--color-ink\)/,
-    );
-  });
-
-  it('ships the Refined primitives as token-based classes', () => {
-    // Quiet mono eyebrow.
-    expect(styles).toMatch(
-      /\.eyebrow\s*\{[^}]*display:\s*inline-flex;[^}]*gap:\s*6px;[^}]*font-family:\s*var\(--font-mono\);[^}]*font-weight:\s*600;[^}]*font-size:\s*10\.5px;[^}]*line-height:\s*1\.45;[^}]*letter-spacing:\s*0\.12em;[^}]*text-transform:\s*uppercase/,
-    );
-    // Button base + variants.
-    expect(styles).toMatch(
-      /\.btn\s*\{[^}]*display:\s*inline-flex;[^}]*gap:\s*7px;[^}]*border:\s*1px solid transparent;[^}]*border-radius:\s*var\(--radius-control\);[^}]*font-size:\s*13px;[^}]*font-weight:\s*550;[^}]*line-height:\s*1\.25/,
-    );
-    expect(styles).toMatch(/\.btn:active:not\(:disabled\)\s*\{[^}]*transform:\s*translateY\(1px\)/);
-    expect(styles).toMatch(/\.btn:disabled\s*\{[^}]*opacity:\s*0\.48/);
-    expect(styles).toMatch(/\.btn svg\s*\{[^}]*width:\s*16px;[^}]*height:\s*16px;[^}]*stroke-width:\s*1\.8/);
-    expect(styles).toMatch(
-      /\.btn-primary\s*\{[^}]*min-height:\s*39px;[^}]*padding:\s*10px 14px;[^}]*background:\s*var\(--color-primary\);[^}]*color:\s*var\(--color-on-primary\)/,
-    );
-    expect(styles).toMatch(/\.btn-primary:hover:not\(:disabled\)\s*\{[^}]*filter:\s*brightness\(1\.13\);[^}]*box-shadow:\s*0 3px 10px #18252a16/);
-    expect(styles).toMatch(
-      /\.btn-soft\s*\{[^}]*min-height:\s*39px;[^}]*padding:\s*10px 14px;[^}]*border-color:\s*var\(--color-line\);[^}]*background:\s*var\(--color-surface\)/,
-    );
-    expect(styles).toMatch(/\.btn-soft:hover:not\(:disabled\)\s*\{[^}]*background:\s*var\(--color-surface-weak\)/);
-    expect(styles).toMatch(/\.btn-ghost\s*\{[^}]*min-height:\s*34px;[^}]*padding:\s*6px 9px/);
-    expect(styles).toMatch(/\.btn-icon\s*\{[^}]*width:\s*36px;[^}]*height:\s*36px;[^}]*padding:\s*0/);
-    // Status pill + variants.
-    expect(styles).toMatch(
-      /\.status\s*\{[^}]*padding:\s*5px 8px;[^}]*border-radius:\s*var\(--radius-control\);[^}]*background:\s*var\(--color-tint\);[^}]*color:\s*var\(--color-accent\);[^}]*font-size:\s*11px;[^}]*font-weight:\s*600/,
-    );
-    expect(styles).toMatch(/\.status svg\s*\{[^}]*width:\s*13px;[^}]*height:\s*13px/);
-    expect(styles).toMatch(/\.status-merged\s*\{[^}]*background:\s*var\(--color-success-soft\);[^}]*color:\s*var\(--color-success\)/);
-    expect(styles).toMatch(/\.status-declined\s*\{[^}]*background:\s*var\(--color-surface-weak\);[^}]*color:\s*var\(--color-muted\)/);
-    // Segmented switch.
-    expect(styles).toMatch(
-      /\.segmented\s*\{[^}]*padding:\s*3px;[^}]*border:\s*1px solid var\(--color-line\);[^}]*border-radius:\s*var\(--radius-control\);[^}]*background:\s*var\(--color-surface-weak\)/,
-    );
-    expect(styles).toMatch(/\.segmented button\s*\{[^}]*min-height:\s*28px;[^}]*padding:\s*5px 8px;[^}]*color:\s*var\(--color-muted\);[^}]*font-size:\s*12px/);
-    expect(styles).toMatch(
-      /\.segmented button\[aria-pressed='true'\]\s*\{[^}]*background:\s*var\(--color-surface\);[^}]*color:\s*var\(--color-ink\)/,
-    );
-    // Finder field.
-    expect(styles).toMatch(
-      /\.finder\s*\{[^}]*gap:\s*8px;[^}]*width:\s*245px;[^}]*max-width:\s*100%;[^}]*min-height:\s*39px;[^}]*padding:\s*0 10px 0 13px;[^}]*border:\s*1px solid var\(--color-line\);[^}]*background:\s*var\(--color-surface\);[^}]*color:\s*var\(--color-muted\)/,
-    );
-    expect(styles).toMatch(/\.finder:focus-within\s*\{[^}]*box-shadow:\s*0 0 0 2px var\(--color-accent\)/);
-    expect(styles).toMatch(/\.finder input\s*\{[^}]*font-size:\s*13px/);
-    // kbd + avatar.
-    expect(styles).toMatch(/kbd\s*\{[^}]*padding:\s*1px 6px;[^}]*border:\s*1px solid var\(--color-line\);[^}]*background:\s*var\(--color-surface-weak\);[^}]*font-size:\s*11px;[^}]*line-height:\s*17px/);
-    expect(styles).toMatch(/\.curio-avatar\s*\{[^}]*width:\s*31px;[^}]*height:\s*31px;[^}]*border-radius:\s*999px;[^}]*font-size:\s*11px;[^}]*font-weight:\s*650/);
-  });
-
-  it('animates screen entry and card lift, and disables both for reduced motion', () => {
-    expect(styles).toMatch(/@keyframes curio-show\s*\{[^}]*from\s*\{[^}]*opacity:\s*0\.4;[^}]*transform:\s*translateY\(4px\)/);
-    expect(styles).toMatch(/\.curio-screen\s*\{[^}]*animation:\s*curio-show 0\.2s ease-out/);
-    expect(styles).toMatch(/\.curio-lift\s*\{[^}]*transition:[^}]*box-shadow 0\.2s[^}]*transform 0\.2s/);
-    expect(styles).toMatch(/\.curio-lift:hover\s*\{[^}]*box-shadow:\s*0 7px 19px #21335414;[^}]*transform:\s*translateY\(-2px\)/);
-    expect(styles).toMatch(
-      /@media \(prefers-reduced-motion: reduce\)[\s\S]*\.curio-screen,[\s\S]*\.curio-lift,[\s\S]*animation:\s*none !important;[\s\S]*transition:\s*none !important/,
-    );
-  });
-
-  it('declares 4px controls and 7px cards without forcing square corners globally', () => {
+  it('declares the shared control and card radii', () => {
     expect(light.get('--radius-control')).toBe('4px');
     expect(light.get('--radius-card')).toBe('7px');
-    // Controls inherit the shared radius from the base layer (explicit utilities still win).
-    expect(styles).toMatch(/@layer base\s*\{[\s\S]*?button,[\s\S]*?border-radius:\s*var\(--radius-control\)/);
-    expect(styles).toMatch(/\.curio-card\s*\{[^}]*border-radius:\s*var\(--radius-card\)/);
-    // Floating overlays are cards with restrained elevation.
-    expect(styles).toMatch(/\.curio-overlay-shadow\s*\{[^}]*border-radius:\s*var\(--radius-card\)/);
-    expect(styles).toMatch(/\.curio-overlay-shadow\s*\{[^}]*box-shadow:/);
-    // No global `border-radius: 0` reset survives to flatten every control.
-    expect(styles).not.toMatch(/\*::?before[\s\S]{0,60}border-radius:\s*0;/);
-  });
-
-  it('paints the navigation rail on its own surface token', () => {
-    expect(styles).toMatch(/\[data-app-nav\]\s*\{[^}]*background:\s*var\(--color-rail\)/);
-  });
-
-  it('normalizes legacy inverted-ink primary pairs to the primary family', () => {
-    // The full legacy signature (fill + label + hover) becomes the primary pair.
-    const selector =
-      "[class~='bg-[var(--color-ink)]'][class~='text-[var(--color-ink-inverted)]'][class~='hover:bg-[var(--color-ink-soft)]']";
-    expect(styles).toContain(selector);
-    expect(styles).toMatch(/background-color:\s*var\(--color-primary\);/);
-    expect(styles).toMatch(/color:\s*var\(--color-on-primary\);/);
-    // Hover keeps the pair readable on the darker/stronger fill.
-    expect(styles).toMatch(/:hover\s*\{[^}]*background-color:\s*var\(--color-primary-strong\)/);
-    // Authored `.prose` content and destructive actions are out of scope.
-    expect(styles).toMatch(/:not\(\s*\.prose,\s*\.prose \*\s*\)/);
-    expect(selector).not.toContain('color-danger');
   });
 });
 

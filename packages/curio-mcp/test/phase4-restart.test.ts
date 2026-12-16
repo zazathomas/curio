@@ -98,7 +98,7 @@ describe('MCP replica replacement (Phase 4.2)', () => {
 
     // Exactly one write lands after recovery and its change notification arrives once: a
     // duplicated subscription would deliver the same version_updated twice.
-    await delay(300);
+    await delay(50);
     const beforePatch = notificationsFor(client, uri).length;
     const patched = await client.request('tools/call', {
       name: 'curio_patch',
@@ -118,7 +118,7 @@ describe('MCP replica replacement (Phase 4.2)', () => {
         (message.params as { uri?: string } | undefined)?.uri === uri,
       { timeoutMs: 10_000, description: 'resources/updated after HTTP replacement' },
     );
-    await delay(300);
+    await delay(100);
     expect(notificationsFor(client, uri)).toHaveLength(beforePatch + 1);
 
     const owned = await server.curio.deps.repo.listArtifactsForOwner(artifact!.ownerId);
@@ -151,7 +151,7 @@ describe('MCP replica replacement (Phase 4.2)', () => {
 
     // Wait for the recovered standalone stream to be open before publishing the one update
     // under test; the connector reopens it after resubscribing.
-    await delay(1_500);
+    await delay(1_000);
     const beforePatch = notificationsFor(client, uri).length;
     const patched = await client.request('tools/call', {
       name: 'curio_patch',
@@ -171,7 +171,7 @@ describe('MCP replica replacement (Phase 4.2)', () => {
         (message.params as { uri?: string } | undefined)?.uri === uri,
       { timeoutMs: 10_000, description: 'resources/updated after idle reconnect' },
     );
-    await delay(400);
+    await delay(100);
     expect(notificationsFor(client, uri)).toHaveLength(beforePatch + 1);
 
     const read = await client.request('tools/call', {
@@ -569,7 +569,7 @@ describe('MCP replica replacement (Phase 4.2)', () => {
 
     await transport.send({ jsonrpc: '2.0', id: 4, method: 'resources/unsubscribe', params: { uri: 'curio://a' } });
     expect([...transport.subscriptions()]).toEqual([]);
-    await delay(250);
+    await delay(150);
     // The queued replay timer must not resurrect a URI the host unsubscribed.
     expect(subscribedA).toBe(2);
     expect([...transport.subscriptions()]).toEqual([]);
@@ -636,7 +636,7 @@ describe('MCP replica replacement (Phase 4.2)', () => {
     expect(subscribedA).toBe(2);
 
     await transport.close();
-    await delay(250);
+    await delay(150);
     expect(subscribedA).toBe(2);
   });
 

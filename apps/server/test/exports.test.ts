@@ -1712,7 +1712,7 @@ describe('bulk export pagination and limits (EX-2)', () => {
     harness = await createHarness({ env: exportEnv() });
     const h = harness;
     const owner = await signIn(h, 'export-bulk-chunks@example.com');
-    const slugs = Array.from({ length: 120 }, (_, index) => `bulk-chunk-${String(index + 1).padStart(3, '0')}`);
+    const slugs = Array.from({ length: 60 }, (_, index) => `bulk-chunk-${String(index + 1).padStart(3, '0')}`);
     for (const slug of slugs) await seedMarkdown(h, owner.userId, slug);
 
     const chunks: string[][] = [];
@@ -1724,7 +1724,7 @@ describe('bulk export pagination and limits (EX-2)', () => {
 
     const response = await bulkExport(h, owner, 'mine');
     expect(response.status, JSON.stringify(response.json)).toBe(200);
-    // 120 candidates: whole chunks plus a remainder, never one statement per artifact.
+    // 60 candidates: whole chunks plus a remainder, never one statement per artifact.
     const expectedChunkSizes = Array.from(
       { length: Math.ceil(slugs.length / BULK_VERSION_CHUNK) },
       (_, index) => Math.min(BULK_VERSION_CHUNK, slugs.length - index * BULK_VERSION_CHUNK),
@@ -1765,7 +1765,7 @@ describe('bulk export pagination and limits (EX-2)', () => {
     harness = await createHarness({ env: { EXPORT_WORKER_ENTRY: worker.entry } });
     const h = harness;
     const owner = await signIn(harness, 'export-bulk-shift@example.com');
-    const slugs = Array.from({ length: 150 }, (_, index) => `bulk-shift-${String(index + 1).padStart(3, '0')}`);
+    const slugs = Array.from({ length: 105 }, (_, index) => `bulk-shift-${String(index + 1).padStart(3, '0')}`);
     const ids: string[] = [];
     for (const slug of slugs) ids.push(await seedMarkdown(harness, owner.userId, slug));
 
@@ -1791,7 +1791,7 @@ describe('bulk export pagination and limits (EX-2)', () => {
 
     const response = await bulkExport(harness, owner, 'mine');
     expect(response.status, JSON.stringify(response.json)).toBe(200);
-    // Two listing pages of 100 and 50, the second reached through the repository's keyset cursor.
+    // Two listing pages of 100 and 5, the second reached through the repository's keyset cursor.
     expect(cursors).toHaveLength(2);
     expect(cursors[0]).toBeUndefined();
     expect(cursors[1]).toBeTruthy();

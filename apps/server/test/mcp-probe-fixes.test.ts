@@ -222,41 +222,8 @@ describe('Bug #2: no-op curio_patch short-circuit', () => {
     });
     expect(v2.status).toBe(200);
 
-    // No-op REST PATCH: replaces 'beta-2' with 'beta-2'.
-    const restPatch = await webRequest(harness, owner, `/api/v1/artifacts/${artifact.slug}`, {
-      method: 'PATCH',
-      body: {
-        parent_version: 2,
-        patches: [{ search: 'beta-2', replace: 'beta-2' }],
-      },
-    });
-    expect(restPatch.status).toBe(200);
-    expect(restPatch.body).toMatchObject({ version: 2, applied_hunks: 1, no_op: true });
-
-    // No-op via ArtifactService.patch directly and via MCP curio_patch keeps version at 2 and preserves v1.
-    const ownerUser = await harness.repo.findUserById(owner.userId);
-    const serviceNoOp = await harness.curio.deps.artifacts.patch(
-      {
-        kind: 'agent',
-        userId: owner.userId,
-        email: ownerUser!.email,
-        user: ownerUser!,
-        scopes: ['curio:read', 'curio:write'],
-        artifactScope: null,
-        tokenId: null,
-        tokenName: null,
-        sessionId: null,
-        clientSessionId: null,
-        clientName: 'probe-test',
-        via: 'agent',
-        ip: null,
-        userAgent: null,
-      },
-      artifact.slug,
-      { parent_version: 2, patches: [{ search: 'gamma', replace: 'gamma' }] },
-    );
-    expect(serviceNoOp).toMatchObject({ version: 2, applied_hunks: 1, no_op: true });
-
+    // No-op via MCP curio_patch (the REST/service short-circuit is covered by
+    // artifact-service-contracts.test.ts) keeps the version at 2 and preserves v1.
     const token = await mintToken(harness, owner.userId, ['curio:read', 'curio:write']);
     const mcpResult = await mcpCall(harness, token, 'curio_patch', {
       artifact: artifact.slug,

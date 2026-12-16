@@ -1,5 +1,3 @@
-import { readFileSync } from 'node:fs';
-import { fileURLToPath } from 'node:url';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { api, type AdminUserSummary, type OffboardResult } from '../src/lib/api';
 import {
@@ -14,17 +12,9 @@ import {
  * Operator / Settings UI helpers (web-api-and-primitives).
  *
  * The pure helpers exported by `UserEmailPicker` and the admin API client are exercised
- * directly (the client against a stubbed `fetch`). The three shared primitives are DOM-bound
- * and there is no DOM test environment, so — like `opencode-design.test.ts` — their contract
- * (ARIA combobox, sticky scroll-spy nav, accessible confirmation dialog) is pinned as
- * source-level invariants.
+ * directly (the client against a stubbed `fetch`). The shared primitives are DOM-bound and are
+ * covered by the browser suite (`e2e/admin-groups-offboard.spec.ts`, `e2e/settings.spec.ts`).
  */
-
-const webRoot = fileURLToPath(new URL('..', import.meta.url));
-
-function read(relativePath: string): string {
-  return readFileSync(`${webRoot}${relativePath}`, 'utf8');
-}
 
 function user(overrides: Partial<AdminUserSummary> = {}): AdminUserSummary {
   return {
@@ -265,115 +255,9 @@ describe('admin API client', () => {
   });
 });
 
-/* ------------------------------------------------------------------ */
-/* Shared primitives: source-level contract                            */
-/* ------------------------------------------------------------------ */
-
-describe('UserEmailPicker ARIA combobox contract', () => {
-  const source = read('src/components/UserEmailPicker.tsx');
-
-  it('debounces directory searches by ~180ms, capped at 10 suggestions', () => {
+describe('UserEmailPicker search constants', () => {
+  it('debounces directory searches by ~180ms and caps them at 10 suggestions', () => {
     expect(USER_SEARCH_DEBOUNCE_MS).toBe(180);
     expect(USER_SEARCH_LIMIT).toBe(10);
-    expect(source).toMatch(/api\s*\.adminUsers\(query, USER_SEARCH_LIMIT\)/);
-    // A newer keystroke cancels the pending timer and ignores any late response.
-    expect(source).toMatch(/cancelled = true;\s*window\.clearTimeout\(timer\);/);
-  });
-
-  it('implements the ARIA 1.2 combobox + listbox pattern with keyboard selection', () => {
-    expect(source).toContain('role="combobox"');
-    expect(source).toContain('aria-expanded={open}');
-    expect(source).toContain('aria-controls={listboxId}');
-    expect(source).toContain('aria-activedescendant=');
-    expect(source).toContain('aria-autocomplete="list"');
-    expect(source).toContain('role="listbox"');
-    expect(source).toContain('role="option"');
-    expect(source).toContain('aria-selected={active}');
-    // Clicking an option keeps focus in the input; Enter picks the highlighted option.
-    expect(source).toContain('onMouseDown={(event) => event.preventDefault()}');
-    expect(source).toMatch(/event\.key === 'Enter'/);
-    expect(source).toMatch(/event\.key === 'ArrowDown'/);
-    expect(source).toMatch(/event\.key === 'ArrowUp'/);
-    expect(source).toMatch(/event\.key === 'Escape'/);
-  });
-
-  it('exposes inline loading, empty, and error states plus aria-invalid / aria-describedby', () => {
-    expect(source).toContain("'Searching…'");
-    expect(source).toContain("'No matching users'");
-    expect(source).toContain('Could not search users:');
-    expect(source).toContain('aria-invalid={ariaInvalid ? true : undefined}');
-    expect(source).toContain('aria-describedby={describedBy}');
-    expect(source).toContain('role="alert"');
-    expect(source).toContain('filterExcludedUsers(result.users, exclusions)');
-  });
-
-  it('supports both the selection chip and the free-text modes', () => {
-    expect(source).toContain('data-testid={`${testIdPrefix}-chip`}');
-    expect(source).toContain('data-testid={`${testIdPrefix}-clear`}');
-    expect(source).toContain("chip.aliases.join(', ')");
-    expect(source).toContain('free.onChange(user.email)');
-    expect(source).toContain('free.onSelectUser?.(user)');
-    expect(source).toContain('selection?.onSelectUser(null)');
-  });
-});
-
-describe('SectionJumpNav sticky scroll-spy contract', () => {
-  const source = read('src/components/SectionJumpNav.tsx');
-  const consoleCss = read('src/pages/console.css');
-
-  it('is a sticky, labelled bar of real in-page links', () => {
-    expect(source).toMatch(/className=\{`console-jump /);
-    expect(consoleCss).toMatch(/\.console-jump\s*\{[\s\S]*?position:\s*sticky;[\s\S]*?top:\s*0;[\s\S]*?z-index:\s*20;/);
-    expect(source).toContain('<nav');
-    expect(source).toContain('aria-label={ariaLabel}');
-    expect(source).toContain('href={`#${item.id}`}');
-    expect(source).toContain("aria-current={active ? 'location' : undefined}");
-    expect(source).toContain("console-jump-link${active ? ' is-active' : ''}");
-    expect(consoleCss).toMatch(/\.console-jump-link\.is-active\s*\{[\s\S]*?background:\s*var\(--color-tint\)/);
-  });
-
-  it('tracks the active section with an IntersectionObserver and the URL hash', () => {
-    expect(source).toContain('new IntersectionObserver(');
-    expect(source).toContain("window.history.pushState(null, '', `#${id}`)");
-    expect(source).toContain('hashTargetId(window.location.hash)');
-    // Smooth scroll that honours reduced motion and clears the sticky chrome height.
-    expect(source).toContain("behavior: reduceMotion ? 'auto' : 'smooth'");
-    expect(source).toContain('scrollY - chrome');
-  });
-
-  it('keeps native behaviour for modifier and middle clicks', () => {
-    expect(source).toContain(
-      'if (event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;',
-    );
-  });
-});
-
-describe('ConfirmActionDialog accessible confirmation contract', () => {
-  const source = read('src/components/ConfirmActionDialog.tsx');
-
-  it('is a Radix dialog with explicit Cancel and Confirm controls disabled while busy', () => {
-    expect(source).toContain('<Dialog.Root');
-    expect(source).toContain('<Dialog.Close asChild>');
-    expect(source).toContain('<Dialog.Title');
-    expect(source).toContain('<Dialog.Description');
-    expect(source).toContain('aria-busy={busy || undefined}');
-    expect(source.match(/disabled=\{busy\}/g)?.length).toBeGreaterThanOrEqual(2);
-    expect(source).toContain("if (busy) return;");
-    expect(source).toContain('onClick={() => void onConfirm()}');
-    expect(source).toContain("busy ? busyLabel ?? `${confirmLabel}…` : confirmLabel");
-  });
-
-  it('never talks to the API itself', () => {
-    expect(source).not.toMatch(/from '\.\.\/lib\/api'/);
-    expect(source).not.toMatch(/\bapi\./);
-  });
-
-  it('offers danger and inverted-ink confirm tones', () => {
-    expect(source).toContain(
-      "'border border-[var(--color-ink)] bg-[var(--color-ink)] px-3 py-1.5 text-xs font-medium text-[var(--color-ink-inverted)]",
-    );
-    expect(source).toContain('bg-[var(--color-danger)] px-3 py-1.5 text-xs font-medium text-[var(--color-danger-ink)]');
-    expect(source).toContain('data-testid={`${testIdPrefix}-confirm`}');
-    expect(source).toContain('data-testid={`${testIdPrefix}-cancel`}');
   });
 });
