@@ -3,6 +3,7 @@ import { Link } from 'react-router-dom';
 import * as Dialog from '@radix-ui/react-dialog';
 import { Check, Globe, LayoutTemplate, Lock, X } from 'lucide-react';
 import { api, ApiError } from '../lib/api';
+import { useDialogFocusRestore } from '../lib/workspaceFocus';
 
 const QUICK_CATEGORIES = ['RFC', 'Dashboard', 'Design Doc', 'Slides', 'Diagram', 'Runbook', 'Tracker'];
 
@@ -41,6 +42,12 @@ export function SaveAsTemplateDialog({
     template_category: string | null;
     template_visibility: 'workspace' | 'shared';
   } | null>(null);
+  // Openers live in dropdown menus that unmount on select; fall back to the menu launcher.
+  const focus = useDialogFocusRestore(
+    '[data-testid="save-as-template-menu-item"]',
+    '[data-testid="artifact-more-menu"]',
+    '[data-testid="library-create"]',
+  );
 
   useEffect(() => {
     if (open) {
@@ -83,6 +90,8 @@ export function SaveAsTemplateDialog({
       <Dialog.Portal>
         <Dialog.Overlay className="fixed inset-0 z-40 bg-black/40" />
         <Dialog.Content
+          {...focus}
+          aria-describedby={undefined}
           data-testid="save-as-template-dialog"
           className="curio-overlay-shadow fixed left-1/2 top-1/2 z-50 w-[min(30rem,calc(100vw-2rem))] -translate-x-1/2 -translate-y-1/2 border border-[var(--color-line-strong)] bg-[var(--color-surface)] p-5 text-sm text-[var(--color-ink)] outline-none"
         >

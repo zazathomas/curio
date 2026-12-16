@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useMemo, useState } from 'react';
 
 export interface DiffViewProps {
   unified: string;
@@ -8,11 +8,51 @@ export interface DiffViewProps {
   variant?: 'table' | 'patch';
 }
 
-interface DiffRow {
+export interface DiffRow {
   kind: 'context' | 'add' | 'remove' | 'header';
   text: string;
   oldLine: number | null;
   newLine: number | null;
+}
+
+export interface SideBySidePair {
+  left: DiffRow | null;
+  right: DiffRow | null;
+}
+
+/** Side-by-side pairing is only built for the split table view, never for unified or patch output. */
+export function diffViewNeedsPairs(mode: 'unified' | 'side-by-side', variant: 'table' | 'patch'): boolean {
+  return variant !== 'patch' && mode === 'side-by-side';
+}
+
+/** Pair removed and added rows into left/right cells for the side-by-side table. */
+export function buildSideBySidePairs(rows: readonly DiffRow[]): SideBySidePair[] {
+  const out: SideBySidePair[] = [];
+  let index = 0;
+  while (index < rows.length) {
+    const row = rows[index];
+    if (!row) break;
+    if (row.kind === 'context' || row.kind === 'header') {
+      out.push({ left: row, right: row });
+      index += 1;
+      continue;
+    }
+    const removals: DiffRow[] = [];
+    while (index < rows.length && rows[index]?.kind === 'remove') {
+      removals.push(rows[index] as DiffRow);
+      index += 1;
+    }
+    const additions: DiffRow[] = [];
+    while (index < rows.length && rows[index]?.kind === 'add') {
+      additions.push(rows[index] as DiffRow);
+      index += 1;
+    }
+    const total = Math.max(removals.length, additions.length);
+    for (let i = 0; i < total; i++) {
+      out.push({ left: removals[i] ?? null, right: additions[i] ?? null });
+    }
+  }
+  return out;
 }
 
 function parseUnifiedPatch(patch: string): DiffRow[] {
@@ -55,34 +95,10 @@ export function DiffView({ unified, view = 'unified', file, variant = 'table' }:
   const [mode, setMode] = useState<'unified' | 'side-by-side'>(view);
   const rows = useMemo(() => parseUnifiedPatch(unified), [unified]);
 
-  const pairs = useMemo(() => {
-    const out: { left: DiffRow | null; right: DiffRow | null }[] = [];
-    let index = 0;
-    while (index < rows.length) {
-      const row = rows[index];
-      if (!row) break;
-      if (row.kind === 'context' || row.kind === 'header') {
-        out.push({ left: row, right: row });
-        index += 1;
-        continue;
-      }
-      const removals: DiffRow[] = [];
-      while (index < rows.length && rows[index]?.kind === 'remove') {
-        removals.push(rows[index] as DiffRow);
-        index += 1;
-      }
-      const additions: DiffRow[] = [];
-      while (index < rows.length && rows[index]?.kind === 'add') {
-        additions.push(rows[index] as DiffRow);
-        index += 1;
-      }
-      const total = Math.max(removals.length, additions.length);
-      for (let i = 0; i < total; i++) {
-        out.push({ left: removals[i] ?? null, right: additions[i] ?? null });
-      }
-    }
-    return out;
-  }, [rows]);
+  const pairs = useMemo(
+    () => (diffViewNeedsPairs(mode, variant) ? buildSideBySidePairs(rows) : []),
+    [mode, variant, rows],
+  );
 
   if (variant === 'patch') {
     if (unified.trim().length === 0) {
@@ -200,26 +216,3 @@ export function DiffView({ unified, view = 'unified', file, variant = 'table' }:
   );
 }
 
-export function useDiffLoader(slug: string, from: number, to: number | null) {
-  const [state, setState] = useState<{ unified: string; files: { file: string; patch: string; status: string }[]; error: string | null }>({
-    unified: '',
-    files: [],
-    error: null,
-  });
-  useEffect(() => {
-    let cancelled = false;
-    void (async () => {
-      try {
-        const { api } = await import('../lib/api');
-        const result = await api.diff(slug, from, to ?? undefined);
-        if (!cancelled) setState({ unified: result.unified, files: result.files, error: null });
-      } catch (err) {
-        if (!cancelled) setState({ unified: '', files: [], error: (err as Error).message });
-      }
-    })();
-    return () => {
-      cancelled = true;
-    };
-  }, [slug, from, to]);
-  return state;
-}

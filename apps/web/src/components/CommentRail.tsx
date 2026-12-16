@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
 import * as Dialog from '@radix-ui/react-dialog';
 import { Check, Pencil, Reply, Send, SmilePlus, Trash2 } from 'lucide-react';
 import {
@@ -14,8 +14,10 @@ import {
   type CommentAnchorView,
   type CommentView,
   type ConnectedAgentView,
+  type ReactionView,
 } from '../lib/api';
-import { describeAnchor } from '../lib/anchors';
+import { describeAnchor, prefersReducedMotion } from '../lib/anchors';
+import { useDialogFocusRestore } from '../lib/workspaceFocus';
 import { reviewItemPath } from '../lib/handoff';
 import { commentThreadRoot } from '../lib/reviewTargets';
 import { ReviewItemHandoff } from './ReviewItemHandoff';
@@ -114,38 +116,96 @@ function runKey(entry: AgentRunLiveView): string {
   return `${entry.comment_id}:${entry.handle}`;
 }
 
+/** Pre-group live runs by comment so the rail adds each comment's feeds in one linear pass. */
+export function groupAgentProgress(
+  entries: readonly AgentRunLiveView[],
+): Map<string, AgentRunLiveView[]> {
+  const byComment = new Map<string, AgentRunLiveView[]>();
+  for (const entry of entries) {
+    const list = byComment.get(entry.comment_id);
+    if (list) list.push(entry);
+    else byComment.set(entry.comment_id, [entry]);
+  }
+  return byComment;
+}
+
+/** Apply one optimistic reaction toggle to a comment's aggregated reactions. */
+export function applyReactionToggle(
+  reactions: readonly ReactionView[],
+  emoji: string,
+  mine: boolean,
+): ReactionView[] {
+  const existing = reactions.find((reaction) => reaction.emoji === emoji);
+  if (!existing) {
+    return mine ? [...reactions, { emoji, count: 1, mine: true }] : [...reactions];
+  }
+  if (existing.mine === mine) return [...reactions];
+  const count = Math.max(0, existing.count + (mine ? 1 : -1));
+  if (count === 0) return reactions.filter((reaction) => reaction.emoji !== emoji);
+  return reactions.map((reaction) =>
+    reaction.emoji === emoji ? { ...reaction, count, mine } : { ...reaction },
+  );
+}
+
+const EMPTY_RUNS: AgentRunLiveView[] = [];
+
+/** Shared per-rail clock for live run headers; only the step feeds consume its ticks. */
+const RunNowContext = createContext<((entry: AgentRunLiveView) => number) | null>(null);
+
 /**
  * Server-clock "now" for live run headers, refreshed once a second while any run is active.
- * The interval is cleared as soon as no run is live or the caller unmounts. Each run's clock is
- * projected from its newest frame (`ts` plus the client time elapsed since that frame arrived), so
- * a skewed browser clock can neither flatten nor inflate the counter.
+ * Anchors are captured in an effect (never mutated during render) and `Date.now()` is only read
+ * by effects/timers, so StrictMode renders stay pure. Each run's clock is projected from its
+ * newest frame (`ts` plus client time elapsed since that frame arrived), so a skewed browser
+ * clock can neither flatten nor inflate the counter.
  */
 export function useAgentRunNow(entries: AgentRunLiveView[]): (entry: AgentRunLiveView) => number {
   const active = entries.length > 0;
-  const [, setTick] = useState(0);
+  const [clientNow, setClientNow] = useState(0);
   useEffect(() => {
     if (!active) return;
-    const timer = window.setInterval(() => setTick((tick) => tick + 1), 1_000);
+    setClientNow(Date.now());
+    const timer = window.setInterval(() => setClientNow(Date.now()), 1_000);
     return () => window.clearInterval(timer);
   }, [active]);
 
   const anchorsRef = useRef(new Map<string, { ts: number; receivedAt: number }>());
-  const receivedAt = Date.now();
-  const liveKeys = new Set<string>();
-  for (const entry of entries) {
-    const key = runKey(entry);
-    liveKeys.add(key);
-    const anchor = anchorsRef.current.get(key);
-    if (!anchor || anchor.ts !== entry.ts) anchorsRef.current.set(key, { ts: entry.ts, receivedAt });
-  }
-  for (const key of anchorsRef.current.keys()) {
-    if (!liveKeys.has(key)) anchorsRef.current.delete(key);
-  }
+  useEffect(() => {
+    const receivedAt = Date.now();
+    const anchors = anchorsRef.current;
+    const liveKeys = new Set<string>();
+    for (const entry of entries) {
+      const key = runKey(entry);
+      liveKeys.add(key);
+      const anchor = anchors.get(key);
+      if (!anchor || anchor.ts !== entry.ts) anchors.set(key, { ts: entry.ts, receivedAt });
+    }
+    for (const key of Array.from(anchors.keys())) {
+      if (!liveKeys.has(key)) anchors.delete(key);
+    }
+  }, [entries]);
 
-  return (entry) => {
-    const anchor = anchorsRef.current.get(runKey(entry));
-    return anchor ? anchor.ts + Math.max(0, Date.now() - anchor.receivedAt) : entry.ts;
-  };
+  return useCallback(
+    (entry: AgentRunLiveView): number => {
+      const anchor = anchorsRef.current.get(runKey(entry));
+      if (!anchor) return entry.ts;
+      const client = clientNow > 0 ? clientNow : anchor.receivedAt;
+      return anchor.ts + Math.max(0, client - anchor.receivedAt);
+    },
+    [clientNow],
+  );
+}
+
+/** One shared 1s ticker per rail; only the live step feeds subscribe to its ticks. */
+function RunClockProvider({
+  entries,
+  children,
+}: {
+  entries: AgentRunLiveView[];
+  children: React.ReactNode;
+}) {
+  const nowFor = useAgentRunNow(entries);
+  return <RunNowContext.Provider value={nowFor}>{children}</RunNowContext.Provider>;
 }
 
 /** One live run: phase header with the ticking elapsed time and the newest step. */
@@ -435,7 +495,9 @@ function LiveAgentRuns({
   cancelling: boolean;
   onCancel: (comment: CommentView) => void;
 }) {
-  const nowFor = useAgentRunNow(entries);
+  const sharedNowFor = useContext(RunNowContext);
+  const localNowFor = useAgentRunNow(sharedNowFor ? EMPTY_RUNS : entries);
+  const nowFor = sharedNowFor ?? localNowFor;
   // The daemon cancels a run when it sees a 🚫 reaction on the comment, so "Cancel run" is that
   // reaction applied for the viewer; once it is requested the control shows the pending state.
   const cancelRequested = isCancelRequested(comment, cancelling);
@@ -463,6 +525,303 @@ export function activeMentionToken(text: string, caret: number): { start: number
 }
 
 /**
+ * Comment composer kept separate from the thread tree so typing only re-renders the draft
+ * controls, mention popover, and offline-agent hint — never the threads underneath.
+ */
+function CommentComposer({
+  slug,
+  comments,
+  replyTo,
+  setReplyTo,
+  getAnchor,
+  onChange,
+  onError,
+  textareaRef,
+}: {
+  slug: string;
+  comments: CommentView[];
+  replyTo: string | null;
+  setReplyTo: (next: string | null) => void;
+  getAnchor?: (() => CommentAnchorView | null) | undefined;
+  onChange: () => void;
+  onError: (message: string | null) => void;
+  textareaRef: React.RefObject<HTMLTextAreaElement | null>;
+}) {
+  const [body, setBody] = useState('');
+  const [composerAnchor, setComposerAnchor] = useState<CommentAnchorView | null>(null);
+  const composerAnchorRef = useRef<CommentAnchorView | null>(null);
+  const [anchorSelection, setAnchorSelection] = useState(true);
+  const [mentionables, setMentionables] = useState<{
+    emails: string[];
+    groups: string[];
+    /** `undefined` until the list has loaded (or on an older server that omits it), so nothing guesses whether an agent is online. */
+    agents: ConnectedAgentView[] | undefined;
+  }>({
+    emails: [],
+    groups: [],
+    agents: undefined,
+  });
+  const [mention, setMention] = useState<{ start: number; query: string } | null>(null);
+  const [mentionIndex, setMentionIndex] = useState(0);
+  const [busy, setBusy] = useState(false);
+  const rafRef = useRef<number | null>(null);
+
+  // Cancel a pending caret-placement frame when the composer unmounts first.
+  useEffect(() => {
+    return () => {
+      if (rafRef.current !== null) cancelAnimationFrame(rafRef.current);
+    };
+  }, []);
+
+  const loadMentionables = useCallback(async (): Promise<void> => {
+    try {
+      const result = await api.mentionables(slug);
+      // An absent `agents` key stays `undefined`: the composer must not claim no agent is online
+      // merely because the server does not list them.
+      setMentionables({ emails: result.emails, groups: result.groups, agents: result.agents });
+    } catch {
+      setMentionables({ emails: [], groups: [], agents: undefined });
+    }
+  }, [slug]);
+
+  useEffect(() => {
+    void loadMentionables();
+  }, [loadMentionables]);
+
+  const candidates = useMemo<MentionCandidate[]>(() => {
+    const query = (mention?.query ?? '').toLowerCase();
+    const all: MentionCandidate[] = [
+      ...(mentionables.agents ?? []).map((agent) => ({
+        kind: 'agent' as const,
+        value: agent.handle,
+        online: agent.online,
+      })),
+      ...mentionables.groups.map((value) => ({ kind: 'group' as const, value })),
+      ...mentionables.emails.map((value) => ({ kind: 'email' as const, value })),
+    ];
+    if (query.length === 0) return all.slice(0, 8);
+    return all.filter((candidate) => candidate.value.toLowerCase().includes(query)).slice(0, 8);
+  }, [mention, mentionables]);
+
+  const captureAnchor = (): void => {
+    if (composerAnchorRef.current) return;
+    const anchor = getAnchor?.();
+    if (anchor) {
+      composerAnchorRef.current = anchor;
+      setComposerAnchor(anchor);
+    }
+  };
+
+  const clearAnchor = (): void => {
+    composerAnchorRef.current = null;
+    setComposerAnchor(null);
+  };
+
+  const insertMention = (candidate: MentionCandidate): void => {
+    if (!mention) return;
+    const caret = textareaRef.current?.selectionStart ?? body.length;
+    const next = `${body.slice(0, mention.start)}@${candidate.value} ${body.slice(caret)}`;
+    setBody(next);
+    setMention(null);
+    setMentionIndex(0);
+    if (rafRef.current !== null) cancelAnimationFrame(rafRef.current);
+    rafRef.current = requestAnimationFrame(() => {
+      rafRef.current = null;
+      const position = mention.start + candidate.value.length + 2;
+      textareaRef.current?.focus();
+      textareaRef.current?.setSelectionRange(position, position);
+    });
+  };
+
+  const syncMention = (value: string, caret: number): void => {
+    setMention(activeMentionToken(value, caret));
+    setMentionIndex(0);
+  };
+
+  const submit = async (parentId: string | null, sendToAgent = false): Promise<void> => {
+    if (body.trim().length === 0 || busy) return;
+    setBusy(true);
+    onError(null);
+    try {
+      const captured = composerAnchorRef.current ?? getAnchor?.() ?? null;
+      const anchor = parentId === null && anchorSelection ? captured ?? undefined : undefined;
+      await api.addComment(slug, body.trim(), parentId ?? undefined, {
+        ...(anchor ? { anchor } : {}),
+        ...(sendToAgent ? { send_to_agent: true } : {}),
+      });
+      setBody('');
+      setReplyTo(null);
+      clearAnchor();
+      onChange();
+    } catch (err) {
+      onError(err instanceof ApiError ? err.message : 'Could not post the comment.');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const replyingToThread = replyTo ? comments.find((comment) => comment.id === replyTo) ?? null : null;
+  // The composer names the thread root's author, so a reply deep in a thread still reads clearly.
+  const replyRoot = replyTo ? commentThreadRoot(comments, replyTo) : null;
+  const replyAuthor =
+    (replyRoot ?? replyingToThread)?.author_label ??
+    (replyRoot ?? replyingToThread)?.author_email ??
+    'this thread';
+  // Advisory only: an offline `@mention`, or nothing online to answer "Send to agent".
+  const agentNotice = offlineAgentNotice(body, mentionables.agents);
+
+  return (
+    <form
+      className="commentBox"
+      onSubmit={(event) => {
+        event.preventDefault();
+        void submit(replyTo);
+      }}
+    >
+      {replyingToThread ? (
+        <p className="comment-reply-banner">
+          <span className="truncate">
+            Replying to <strong>{replyingToThread.author_label ?? replyingToThread.author_email ?? 'thread'}</strong>
+          </span>
+        </p>
+      ) : null}
+      {replyTo === null && getAnchor ? (
+        <div className="comment-anchor-row">
+          <label className="comment-anchor-toggle">
+            <input
+              type="checkbox"
+              checked={anchorSelection}
+              onChange={(event) => setAnchorSelection(event.target.checked)}
+            />
+            Anchor to my current selection
+          </label>
+          {composerAnchor ? (
+            <span className="comment-anchor-chip" data-testid="composer-anchor">
+              ↳ {describeAnchor(composerAnchor)}
+              <button
+                type="button"
+                onClick={clearAnchor}
+                className="comment-anchor-clear"
+                aria-label="Clear anchor"
+              >
+                ×
+              </button>
+            </span>
+          ) : null}
+        </div>
+      ) : null}
+      <label className="sr-only" htmlFor="comment-body">
+        Comment
+      </label>
+      <div className="relative">
+        <textarea
+          id="comment-body"
+          ref={textareaRef}
+          value={body}
+          onFocus={captureAnchor}
+          onKeyDown={(event) => {
+            if (!mention || candidates.length === 0) return;
+            if (event.key === 'ArrowDown') {
+              event.preventDefault();
+              setMentionIndex((current) => (current + 1) % candidates.length);
+            } else if (event.key === 'ArrowUp') {
+              event.preventDefault();
+              setMentionIndex((current) => (current - 1 + candidates.length) % candidates.length);
+            } else if (event.key === 'Enter' || event.key === 'Tab') {
+              event.preventDefault();
+              const candidate = candidates[mentionIndex];
+              if (candidate) insertMention(candidate);
+            } else if (event.key === 'Escape') {
+              event.preventDefault();
+              setMention(null);
+            }
+          }}
+          onChange={(event) => {
+            captureAnchor();
+            setBody(event.target.value);
+            syncMention(event.target.value, event.target.selectionStart ?? event.target.value.length);
+          }}
+          rows={2}
+          className="comment-input"
+          placeholder={replyTo ? `Reply to ${replyAuthor}…` : 'Add a comment…'}
+          aria-autocomplete="list"
+          aria-expanded={mention !== null && candidates.length > 0}
+        />
+        {mention && candidates.length > 0 ? (
+          <ul
+            role="listbox"
+            aria-label="Mention a teammate or group"
+            data-testid="mention-popover"
+            className="curio-overlay-shadow absolute left-0 top-full z-30 mt-1 max-h-52 w-full overflow-auto border border-[var(--color-line-strong)] bg-[var(--color-surface)] p-1 text-sm"
+          >
+            {candidates.map((candidate, index) => (
+              <li key={`${candidate.kind}:${candidate.value}`}>
+                <button
+                  type="button"
+                  role="option"
+                  aria-selected={index === mentionIndex}
+                  data-touch-target
+                  onMouseDown={(event) => {
+                    event.preventDefault();
+                    insertMention(candidate);
+                  }}
+                  className={`flex w-full items-center gap-2 px-2 py-1 text-left ${
+                    index === mentionIndex ? 'bg-[var(--color-surface-hover)]' : ''
+                  }`}
+                >
+                  <span
+                    className={`border px-1.5 py-0.5 font-mono text-[10px] uppercase tracking-wide ${
+                      candidate.kind === 'agent'
+                        ? 'border-[var(--color-info)] bg-[var(--color-info-soft)] text-[var(--color-info)]'
+                        : 'border-[var(--color-line)] text-[var(--color-muted)]'
+                    }`}
+                  >
+                    {candidate.kind === 'agent' ? (candidate.online ? 'agent · on' : 'agent') : candidate.kind}
+                  </span>
+                  <span className="min-w-0 flex-1 truncate">{candidate.value}</span>
+                </button>
+              </li>
+            ))}
+          </ul>
+        ) : null}
+      </div>
+      {agentNotice ? (
+        <p
+          className="comment-agent-notice"
+          data-testid="offline-agent-notice"
+        >
+          {agentNotice}
+        </p>
+      ) : null}
+      <div className="commentBox-actions">
+        <button
+          type="submit"
+          disabled={busy || body.trim().length === 0}
+          className="btn btn-soft"
+        >
+          <Send aria-hidden="true" />
+          {busy ? 'Posting…' : 'Post comment'}
+        </button>
+        <button
+          type="button"
+          disabled={busy}
+          onClick={() => void submit(replyTo, true)}
+          className="btn btn-ghost"
+          data-testid="send-to-agent"
+        >
+          Send to agent
+        </button>
+        {replyTo ? (
+          <button type="button" onClick={() => setReplyTo(null)} className="btn btn-ghost">
+            Cancel reply
+          </button>
+        ) : null}
+      </div>
+    </form>
+  );
+}
+
+/**
  * Anchored comment threads (CO-1..CO-4) with `@mention` autocomplete and allowlisted emoji
  * reactions (M25). Every chip is `0px` with a `1px` hairline; the mention popover is keyboard
  * driven (ArrowUp/ArrowDown/Enter/Tab/Escape) and announces the active option.
@@ -481,7 +840,6 @@ export function CommentRail({
   agentProgress = [],
   focusCommentId = null,
 }: CommentRailProps) {
-  const [body, setBody] = useState('');
   const [replyTo, setReplyTo] = useState<string | null>(null);
   const [reactionPickerFor, setReactionPickerFor] = useState<string | null>(null);
   const [emojiSearch, setEmojiSearch] = useState('');
@@ -498,66 +856,23 @@ export function CommentRail({
   const revealedRef = useRef<string | null>(null);
   const focusRoot = focusCommentId ? commentThreadRoot(comments, focusCommentId) : null;
   const focusThreadResolved = focusRoot !== null && focusRoot.resolved_at !== null;
-  const [busy, setBusy] = useState(false);
   // Comment ids with a 🚫 cancel request in flight; a second click on one of them is ignored so
   // the reaction is only ever added, never toggled back off, and never sent twice.
   const [cancellingComments, setCancellingComments] = useState<ReadonlySet<string>>(() => new Set());
   // Comment ids with a retry in flight; the Retry control there stays disabled meanwhile so a
   // double click never queues the run twice.
   const [retryingComments, setRetryingComments] = useState<ReadonlySet<string>>(() => new Set());
-  const [anchorSelection, setAnchorSelection] = useState(true);
-  // Captured before focus moves to the buttons, so the selection survives posting (CO-2).
-  const [composerAnchor, setComposerAnchor] = useState<CommentAnchorView | null>(null);
-  const [mentionables, setMentionables] = useState<{
-    emails: string[];
-    groups: string[];
-    /** `undefined` until the list has loaded (or on an older server that omits it), so nothing guesses whether an agent is online. */
-    agents: ConnectedAgentView[] | undefined;
-  }>({
-    emails: [],
-    groups: [],
-    agents: undefined,
-  });
-  const [mention, setMention] = useState<{ start: number; query: string } | null>(null);
-  const [mentionIndex, setMentionIndex] = useState(0);
+  // Optimistic reaction totals, keyed by comment; the base comment reference keeps an override
+  // from outliving the server snapshot it was derived from.
+  const [reactionOverrides, setReactionOverrides] = useState<
+    Record<string, { base: CommentView; reactions: ReactionView[] }>
+  >({});
+  const [reactionBusy, setReactionBusy] = useState<ReadonlySet<string>>(() => new Set());
+  const reactionBusyRef = useRef(new Set<string>());
+  const [resolvingIds, setResolvingIds] = useState<ReadonlySet<string>>(() => new Set());
+  const resolvingRef = useRef(new Set<string>());
+  const deleteDialogFocus = useDialogFocusRestore('#discussion-heading');
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
-
-  const captureAnchor = (): void => {
-    if (composerAnchor) return;
-    const anchor = getAnchor?.();
-    if (anchor) setComposerAnchor(anchor);
-  };
-
-  const loadMentionables = useCallback(async (): Promise<void> => {
-    try {
-      const result = await api.mentionables(slug);
-      // An absent `agents` key stays `undefined`: the composer must not claim no agent is online
-      // merely because the server does not list them.
-      setMentionables({ emails: result.emails, groups: result.groups, agents: result.agents });
-    } catch {
-      setMentionables({ emails: [], groups: [], agents: undefined });
-    }
-  }, [slug]);
-
-  useEffect(() => {
-    if (!canComment) return;
-    void loadMentionables();
-  }, [canComment, loadMentionables]);
-
-  const candidates = useMemo<MentionCandidate[]>(() => {
-    const query = (mention?.query ?? '').toLowerCase();
-    const all: MentionCandidate[] = [
-      ...(mentionables.agents ?? []).map((agent) => ({
-        kind: 'agent' as const,
-        value: agent.handle,
-        online: agent.online,
-      })),
-      ...mentionables.groups.map((value) => ({ kind: 'group' as const, value })),
-      ...mentionables.emails.map((value) => ({ kind: 'email' as const, value })),
-    ];
-    if (query.length === 0) return all.slice(0, 8);
-    return all.filter((candidate) => candidate.value.toLowerCase().includes(query)).slice(0, 8);
-  }, [mention, mentionables]);
 
   const childrenByParent = useMemo(() => {
     const byId = new Set(comments.map((comment) => comment.id));
@@ -571,6 +886,7 @@ export function CommentRail({
     return map;
   }, [comments]);
 
+  const progressByComment = useMemo(() => groupAgentProgress(agentProgress), [agentProgress]);
   const threads = childrenByParent.get(null) ?? [];
   const replies = (parentId: string): CommentView[] => childrenByParent.get(parentId) ?? [];
 
@@ -584,15 +900,24 @@ export function CommentRail({
     [canReact, canCancelAnyRun, isOwnComment],
   );
 
-  const countDescendants = (commentId: string, seen = new Set<string>()): number => {
-    if (seen.has(commentId)) return 0;
-    seen.add(commentId);
-    let total = 0;
-    for (const child of replies(commentId)) {
-      total += 1 + countDescendants(child.id, seen);
-    }
-    return total;
-  };
+  const countDescendants = useCallback((commentId: string): number => {
+    const walk = (id: string, seen: Set<string>): number => {
+      if (seen.has(id)) return 0;
+      seen.add(id);
+      let total = 0;
+      for (const child of childrenByParent.get(id) ?? []) {
+        total += 1 + walk(child.id, seen);
+      }
+      return total;
+    };
+    return walk(commentId, new Set());
+  }, [childrenByParent]);
+
+  // Counted once while the delete dialog names one comment, never on every rail render.
+  const pendingDeleteDescendantCount = useMemo(
+    () => (pendingDelete ? countDescendants(pendingDelete.id) : 0),
+    [pendingDelete, countDescendants],
+  );
 
   useEffect(() => {
     if (!focusCommentId || revealedRef.current === `${slug}:${focusCommentId}`) return;
@@ -608,30 +933,12 @@ export function CommentRail({
     );
     if (!element) return;
     revealedRef.current = `${slug}:${focusCommentId}`;
-    element.scrollIntoView({ block: 'center', behavior: 'smooth' });
+    element.scrollIntoView({
+      block: 'center',
+      behavior: prefersReducedMotion() ? 'auto' : 'smooth',
+    });
     element.focus({ preventScroll: true });
   }, [slug, focusCommentId, focusRoot, focusThreadResolved, showResolved]);
-
-  const insertMention = (candidate: MentionCandidate): void => {
-    if (!mention) return;
-    const caret = textareaRef.current?.selectionStart ?? body.length;
-    const next = `${body.slice(0, mention.start)}@${candidate.value} ${body.slice(caret)}`;
-    setBody(next);
-    setMention(null);
-    setMentionIndex(0);
-    requestAnimationFrame(() => {
-      const position = mention.start + candidate.value.length + 2;
-      textareaRef.current?.focus();
-      textareaRef.current?.setSelectionRange(position, position);
-    });
-  };
-
-  const syncMention = (value: string, caret: number): void => {
-    if (!canComment) return;
-    const active = activeMentionToken(value, caret);
-    setMention(active);
-    setMentionIndex(0);
-  };
 
   const cancelRun = async (comment: CommentView): Promise<void> => {
     if (cancellingComments.has(comment.id)) return;
@@ -672,51 +979,80 @@ export function CommentRail({
     }
   };
 
+  const reactionsFor = (comment: CommentView): ReactionView[] => {
+    const override = reactionOverrides[comment.id];
+    return override && override.base === comment ? override.reactions : comment.reactions ?? [];
+  };
+
   const toggleReaction = async (comment: CommentView, emoji: string): Promise<void> => {
     // 🚫 is the cancel control, so it goes through the guarded add-only path instead of toggling.
     if (emoji === CANCEL_RUN_EMOJI) {
       await cancelRun(comment);
       return;
     }
-    const existing = (comment.reactions ?? []).find((reaction) => reaction.emoji === emoji);
-    try {
-      if (existing?.mine) await api.unreact(slug, comment.id, emoji);
-      else await api.react(slug, comment.id, emoji);
-      setError(null);
-      onChange();
-    } catch (err) {
-      setError(err instanceof ApiError ? err.message : 'Could not update the reaction.');
-    }
-  };
-
-  const submit = async (parentId: string | null, sendToAgent = false): Promise<void> => {
-    if (body.trim().length === 0) return;
-    setBusy(true);
+    const busyKey = `${comment.id}:${emoji}`;
+    if (reactionBusyRef.current.has(busyKey)) return;
+    const current = reactionsFor(comment);
+    const existing = current.find((reaction) => reaction.emoji === emoji);
+    const mine = !(existing?.mine ?? false);
+    reactionBusyRef.current.add(busyKey);
+    setReactionBusy((prev) => new Set(prev).add(busyKey));
+    setReactionOverrides((prev) => ({
+      ...prev,
+      [comment.id]: { base: comment, reactions: applyReactionToggle(current, emoji, mine) },
+    }));
     setError(null);
     try {
-      const captured = composerAnchor ?? getAnchor?.() ?? null;
-      const anchor = parentId === null && anchorSelection ? captured ?? undefined : undefined;
-      await api.addComment(slug, body.trim(), parentId ?? undefined, {
-        ...(anchor ? { anchor } : {}),
-        ...(sendToAgent ? { send_to_agent: true } : {}),
+      const result = mine
+        ? await api.react(slug, comment.id, emoji)
+        : await api.unreact(slug, comment.id, emoji);
+      setReactionOverrides((prev) => {
+        const override = prev[comment.id];
+        if (!override || override.base !== comment) return prev;
+        const reactions = Array.isArray(result?.reactions)
+          ? result.reactions
+          : applyReactionToggle(current, emoji, mine);
+        return { ...prev, [comment.id]: { base: comment, reactions } };
       });
-      setBody('');
-      setReplyTo(null);
-      setComposerAnchor(null);
       onChange();
     } catch (err) {
-      setError(err instanceof ApiError ? err.message : 'Could not post the comment.');
+      // Roll the optimistic chip back to the server snapshot from before this action.
+      setReactionOverrides((prev) => {
+        if (!prev[comment.id]) return prev;
+        const next = { ...prev };
+        delete next[comment.id];
+        return next;
+      });
+      setError(err instanceof ApiError ? err.message : 'Could not update the reaction.');
     } finally {
-      setBusy(false);
+      reactionBusyRef.current.delete(busyKey);
+      setReactionBusy((prev) => {
+        if (!prev.has(busyKey)) return prev;
+        const next = new Set(prev);
+        next.delete(busyKey);
+        return next;
+      });
     }
   };
 
   const resolve = async (id: string): Promise<void> => {
+    if (resolvingRef.current.has(id)) return;
+    resolvingRef.current.add(id);
+    setResolvingIds((prev) => new Set(prev).add(id));
+    setError(null);
     try {
       await api.resolveComment(slug, id);
       onChange();
     } catch {
       setError('Could not resolve the thread.');
+    } finally {
+      resolvingRef.current.delete(id);
+      setResolvingIds((prev) => {
+        if (!prev.has(id)) return prev;
+        const next = new Set(prev);
+        next.delete(id);
+        return next;
+      });
     }
   };
 
@@ -753,11 +1089,17 @@ export function CommentRail({
     }
   };
 
+  const pickerComment = useMemo(
+    () => (reactionPickerFor === null ? undefined : comments.find((comment) => comment.id === reactionPickerFor)),
+    [reactionPickerFor, comments],
+  );
+  const pickerCanCancel = useMemo(
+    () => pickerComment !== undefined && canCancelComment(pickerComment),
+    [pickerComment, canCancelComment],
+  );
+
   const filteredEmojis = useMemo(() => {
     const q = emojiSearch.trim().toLowerCase();
-    const pickerComment =
-      reactionPickerFor === null ? undefined : comments.find((comment) => comment.id === reactionPickerFor);
-    const pickerCanCancel = pickerComment !== undefined && canCancelComment(pickerComment);
     return REACTION_EMOJI_CATALOG.filter((entry) => {
       // 🚫 cancels the agent run, so it is only offered where cancelling is allowed.
       if (entry.emoji === CANCEL_RUN_EMOJI && !pickerCanCancel) return false;
@@ -769,15 +1111,16 @@ export function CommentRail({
         entry.emoji === q
       );
     });
-  }, [emojiCategory, emojiSearch, reactionPickerFor, comments, canCancelComment]);
+  }, [emojiCategory, emojiSearch, pickerCanCancel]);
 
   const togglePickerFor = (commentId: string): void => {
-    setReactionPickerFor((current) => {
-      if (current === commentId) return null;
-      setEmojiSearch('');
-      setEmojiCategory('All');
-      return commentId;
-    });
+    if (reactionPickerFor === commentId) {
+      setReactionPickerFor(null);
+      return;
+    }
+    setEmojiSearch('');
+    setEmojiCategory('All');
+    setReactionPickerFor(commentId);
   };
 
   useEffect(() => {
@@ -798,7 +1141,7 @@ export function CommentRail({
   }, [reactionPickerFor]);
 
   const reactionRow = (comment: CommentView): React.ReactElement | null => {
-    const active = (comment.reactions ?? []).filter((entry) => entry.count > 0);
+    const active = reactionsFor(comment).filter((entry) => entry.count > 0);
     const pickerOpen = reactionPickerFor === comment.id;
     if (active.length === 0 && !pickerOpen) return null;
     return (
@@ -810,7 +1153,11 @@ export function CommentRail({
                 key={reaction.emoji}
                 type="button"
                 // 🚫 is the cancel control: it stays disabled wherever cancelling is not allowed.
-                disabled={!canReact || (reaction.emoji === CANCEL_RUN_EMOJI && !canCancelComment(comment))}
+                disabled={
+                  !canReact ||
+                  (reaction.emoji === CANCEL_RUN_EMOJI && !canCancelComment(comment)) ||
+                  reactionBusy.has(`${comment.id}:${reaction.emoji}`)
+                }
                 onClick={() => void toggleReaction(comment, reaction.emoji)}
                 aria-pressed={reaction.mine}
                 aria-label={`${reaction.emoji} ${reaction.count} reaction(s)`}
@@ -903,16 +1250,6 @@ export function CommentRail({
       </p>
     );
   };
-
-  const replyingToThread = replyTo ? comments.find((comment) => comment.id === replyTo) ?? null : null;
-  // The composer names the thread root's author, so a reply deep in a thread still reads clearly.
-  const replyRoot = replyTo ? commentThreadRoot(comments, replyTo) : null;
-  const replyAuthor =
-    (replyRoot ?? replyingToThread)?.author_label ??
-    (replyRoot ?? replyingToThread)?.author_email ??
-    'this thread';
-  // Advisory only: an offline `@mention`, or nothing online to answer "Send to agent".
-  const agentNotice = offlineAgentNotice(body, mentionables.agents);
 
   const renderCardEntry = (comment: CommentView, depth = 0): React.ReactElement => {
     const mine = isOwnComment(comment);
@@ -1034,7 +1371,7 @@ export function CommentRail({
         />
 
         {(() => {
-          const active = agentProgress.filter((entry) => entry.comment_id === comment.id);
+          const active = progressByComment.get(comment.id) ?? [];
           if (active.length === 0) return null;
           return (
             <LiveAgentRuns
@@ -1146,6 +1483,7 @@ export function CommentRail({
               <button
                 type="button"
                 className="btn btn-ghost comment-action"
+                disabled={resolvingIds.has(thread.id)}
                 onClick={() => void resolve(thread.id)}
               >
                 <Check aria-hidden="true" />
@@ -1171,13 +1509,14 @@ export function CommentRail({
   };
 
   return (
-    <section
-      ref={sectionRef}
-      aria-label="Comments"
-      className="comment-pane"
-    >
-      <div className="comment-pane-head">
-        <h3 className="comment-pane-title">Discussion</h3>
+    <RunClockProvider entries={agentProgress}>
+      <section
+        ref={sectionRef}
+        aria-label="Comments"
+        className="comment-pane"
+      >
+        <div className="comment-pane-head">
+          <h3 id="discussion-heading" tabIndex={-1} className="comment-pane-title">Discussion</h3>
         <label className="comment-resolved-toggle">
           <input type="checkbox" checked={showResolved} onChange={(event) => setShowResolved(event.target.checked)} />
           show resolved
@@ -1191,215 +1530,80 @@ export function CommentRail({
         {threads.length === 0 ? <li className="comment-empty">No comments yet.</li> : null}
       </ul>
 
-      {canComment ? (
-        <form
-          className="commentBox"
-          onSubmit={(event) => {
-            event.preventDefault();
-            void submit(replyTo);
+        {canComment ? (
+          <CommentComposer
+            slug={slug}
+            comments={comments}
+            replyTo={replyTo}
+            setReplyTo={setReplyTo}
+            getAnchor={getAnchor}
+            onChange={onChange}
+            onError={setError}
+            textareaRef={textareaRef}
+          />
+        ) : (
+          <p className="comment-disabled">
+            Comments are disabled here. Contributors and above can comment on private artifacts.
+          </p>
+        )}
+
+        {/* Reaction and cancel failures are shown to everyone who can react, not only commenters. */}
+        {error ? (
+          <p
+            role="alert"
+            data-testid="comment-rail-error"
+            className={`comment-error ${canComment ? '' : 'comment-error-standalone'}`}
+          >
+            {error}
+          </p>
+        ) : null}
+
+        <Dialog.Root
+          open={pendingDelete !== null}
+          onOpenChange={(next) => {
+            if (!next && !deleting) setPendingDelete(null);
           }}
         >
-          {replyingToThread ? (
-            <p className="comment-reply-banner">
-              <span className="truncate">
-                Replying to <strong>{replyingToThread.author_label ?? replyingToThread.author_email ?? 'thread'}</strong>
-              </span>
-            </p>
-          ) : null}
-          {replyTo === null && getAnchor ? (
-            <div className="comment-anchor-row">
-              <label className="comment-anchor-toggle">
-                <input
-                  type="checkbox"
-                  checked={anchorSelection}
-                  onChange={(event) => setAnchorSelection(event.target.checked)}
-                />
-                Anchor to my current selection
-              </label>
-              {composerAnchor ? (
-                <span className="comment-anchor-chip" data-testid="composer-anchor">
-                  ↳ {describeAnchor(composerAnchor)}
+          <Dialog.Portal>
+            <Dialog.Overlay className="fixed inset-0 z-40 bg-black/40" />
+            <Dialog.Content
+              {...deleteDialogFocus}
+              data-testid="delete-comment-dialog"
+              className="curio-overlay-shadow fixed left-1/2 top-1/2 z-50 w-[min(26rem,calc(100vw-2rem))] -translate-x-1/2 -translate-y-1/2 border border-[var(--color-line-strong)] bg-[var(--color-surface)] p-5 text-sm text-[var(--color-ink)] outline-none"
+            >
+              <Dialog.Title className="font-mono text-base font-medium text-[var(--color-ink)]">
+                Delete comment
+              </Dialog.Title>
+              <Dialog.Description className="mt-2 text-sm text-[var(--color-muted)]">
+                {pendingDelete && pendingDeleteDescendantCount > 0
+                  ? `Delete this comment and its ${pendingDeleteDescendantCount} nested ${pendingDeleteDescendantCount === 1 ? 'reply' : 'replies'}? This cannot be undone.`
+                  : 'Delete this comment? This cannot be undone.'}
+              </Dialog.Description>
+              <div className="mt-5 flex items-center justify-end gap-2">
+                <Dialog.Close asChild>
                   <button
                     type="button"
-                    onClick={() => setComposerAnchor(null)}
-                    className="comment-anchor-clear"
-                    aria-label="Clear anchor"
+                    disabled={deleting}
+                    data-testid="delete-comment-cancel"
+                    className="border border-[var(--color-line)] bg-[var(--color-surface)] px-3 py-1.5 text-sm text-[var(--color-ink-soft)] hover:bg-[var(--color-surface-hover)] disabled:opacity-50"
                   >
-                    ×
+                    Cancel
                   </button>
-                </span>
-              ) : null}
-            </div>
-          ) : null}
-          <label className="sr-only" htmlFor="comment-body">
-            Comment
-          </label>
-          <div className="relative">
-            <textarea
-              id="comment-body"
-              ref={textareaRef}
-              value={body}
-              onFocus={captureAnchor}
-              onKeyDown={(event) => {
-                if (!mention || candidates.length === 0) return;
-                if (event.key === 'ArrowDown') {
-                  event.preventDefault();
-                  setMentionIndex((current) => (current + 1) % candidates.length);
-                } else if (event.key === 'ArrowUp') {
-                  event.preventDefault();
-                  setMentionIndex((current) => (current - 1 + candidates.length) % candidates.length);
-                } else if (event.key === 'Enter' || event.key === 'Tab') {
-                  event.preventDefault();
-                  const candidate = candidates[mentionIndex];
-                  if (candidate) insertMention(candidate);
-                } else if (event.key === 'Escape') {
-                  event.preventDefault();
-                  setMention(null);
-                }
-              }}
-              onChange={(event) => {
-                captureAnchor();
-                setBody(event.target.value);
-                syncMention(event.target.value, event.target.selectionStart ?? event.target.value.length);
-              }}
-              rows={2}
-              className="comment-input"
-              placeholder={replyTo ? `Reply to ${replyAuthor}…` : 'Add a comment…'}
-              aria-autocomplete="list"
-              aria-expanded={mention !== null && candidates.length > 0}
-            />
-            {mention && candidates.length > 0 ? (
-              <ul
-                role="listbox"
-                aria-label="Mention a teammate or group"
-                data-testid="mention-popover"
-                className="curio-overlay-shadow absolute left-0 top-full z-30 mt-1 max-h-52 w-full overflow-auto border border-[var(--color-line-strong)] bg-[var(--color-surface)] p-1 text-sm"
-              >
-                {candidates.map((candidate, index) => (
-                  <li key={`${candidate.kind}:${candidate.value}`}>
-                    <button
-                      type="button"
-                      role="option"
-                      aria-selected={index === mentionIndex}
-                      data-touch-target
-                      onMouseDown={(event) => {
-                        event.preventDefault();
-                        insertMention(candidate);
-                      }}
-                      className={`flex w-full items-center gap-2 px-2 py-1 text-left ${
-                        index === mentionIndex ? 'bg-[var(--color-surface-hover)]' : ''
-                      }`}
-                    >
-                      <span
-                        className={`border px-1.5 py-0.5 font-mono text-[10px] uppercase tracking-wide ${
-                          candidate.kind === 'agent'
-                            ? 'border-[var(--color-info)] bg-[var(--color-info-soft)] text-[var(--color-info)]'
-                            : 'border-[var(--color-line)] text-[var(--color-muted)]'
-                        }`}
-                      >
-                        {candidate.kind === 'agent' ? (candidate.online ? 'agent · on' : 'agent') : candidate.kind}
-                      </span>
-                      <span className="min-w-0 flex-1 truncate">{candidate.value}</span>
-                    </button>
-                  </li>
-                ))}
-              </ul>
-            ) : null}
-          </div>
-          {agentNotice ? (
-            <p
-              className="comment-agent-notice"
-              data-testid="offline-agent-notice"
-            >
-              {agentNotice}
-            </p>
-          ) : null}
-          <div className="commentBox-actions">
-            <button
-              type="submit"
-              disabled={busy || body.trim().length === 0}
-              className="btn btn-soft"
-            >
-              <Send aria-hidden="true" />
-              {busy ? 'Posting…' : 'Post comment'}
-            </button>
-            <button
-              type="button"
-              disabled={busy}
-              onClick={() => void submit(replyTo, true)}
-              className="btn btn-ghost"
-              data-testid="send-to-agent"
-            >
-              Send to agent
-            </button>
-            {replyTo ? (
-              <button type="button" onClick={() => setReplyTo(null)} className="btn btn-ghost">
-                Cancel reply
-              </button>
-            ) : null}
-          </div>
-        </form>
-      ) : (
-        <p className="comment-disabled">
-          Comments are disabled here. Contributors and above can comment on private artifacts.
-        </p>
-      )}
-
-      {/* Reaction and cancel failures are shown to everyone who can react, not only commenters. */}
-      {error ? (
-        <p
-          role="alert"
-          data-testid="comment-rail-error"
-          className={`comment-error ${canComment ? '' : 'comment-error-standalone'}`}
-        >
-          {error}
-        </p>
-      ) : null}
-
-      <Dialog.Root
-        open={pendingDelete !== null}
-        onOpenChange={(next) => {
-          if (!next && !deleting) setPendingDelete(null);
-        }}
-      >
-        <Dialog.Portal>
-          <Dialog.Overlay className="fixed inset-0 z-40 bg-black/40" />
-          <Dialog.Content
-            data-testid="delete-comment-dialog"
-            className="curio-overlay-shadow fixed left-1/2 top-1/2 z-50 w-[min(26rem,calc(100vw-2rem))] -translate-x-1/2 -translate-y-1/2 border border-[var(--color-line-strong)] bg-[var(--color-surface)] p-5 text-sm text-[var(--color-ink)] outline-none"
-          >
-            <Dialog.Title className="font-mono text-base font-medium text-[var(--color-ink)]">
-              Delete comment
-            </Dialog.Title>
-            <Dialog.Description className="mt-2 text-sm text-[var(--color-muted)]">
-              {pendingDelete && countDescendants(pendingDelete.id) > 0
-                ? `Delete this comment and its ${countDescendants(pendingDelete.id)} nested ${countDescendants(pendingDelete.id) === 1 ? 'reply' : 'replies'}? This cannot be undone.`
-                : 'Delete this comment? This cannot be undone.'}
-            </Dialog.Description>
-            <div className="mt-5 flex items-center justify-end gap-2">
-              <Dialog.Close asChild>
+                </Dialog.Close>
                 <button
                   type="button"
                   disabled={deleting}
-                  data-testid="delete-comment-cancel"
-                  className="border border-[var(--color-line)] bg-[var(--color-surface)] px-3 py-1.5 text-sm text-[var(--color-ink-soft)] hover:bg-[var(--color-surface-hover)] disabled:opacity-50"
+                  onClick={() => void confirmDelete()}
+                  data-testid="delete-comment-confirm"
+                  className="border border-[var(--color-danger)] bg-[var(--color-danger)] px-3 py-1.5 text-sm font-medium text-[var(--color-danger-ink)] hover:opacity-90 disabled:opacity-50"
                 >
-                  Cancel
+                  {deleting ? 'Deleting…' : 'Delete comment'}
                 </button>
-              </Dialog.Close>
-              <button
-                type="button"
-                disabled={deleting}
-                onClick={() => void confirmDelete()}
-                data-testid="delete-comment-confirm"
-                className="border border-[var(--color-danger)] bg-[var(--color-danger)] px-3 py-1.5 text-sm font-medium text-[var(--color-danger-ink)] hover:opacity-90 disabled:opacity-50"
-              >
-                {deleting ? 'Deleting…' : 'Delete comment'}
-              </button>
-            </div>
-          </Dialog.Content>
-        </Dialog.Portal>
-      </Dialog.Root>
-    </section>
+              </div>
+            </Dialog.Content>
+          </Dialog.Portal>
+        </Dialog.Root>
+      </section>
+    </RunClockProvider>
   );
 }

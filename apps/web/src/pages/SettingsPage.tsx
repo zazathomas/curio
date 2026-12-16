@@ -1,4 +1,4 @@
-import { useEffect, useState, type FormEvent, type ReactNode } from 'react';
+import { useEffect, useMemo, useRef, useState, type FormEvent, type ReactNode } from 'react';
 import { Link } from 'react-router-dom';
 import * as Dialog from '@radix-ui/react-dialog';
 import { Search, X } from 'lucide-react';
@@ -284,6 +284,25 @@ function ListSkeleton({ label }: { label: string }) {
   );
 }
 
+/** Live, unrevoked tokens whose optional expiry has not passed. */
+export function filterActiveTokens(tokens: readonly TokenSummary[] | null, now: number): TokenSummary[] {
+  return (tokens ?? []).filter(
+    (token) => !token.revoked_at && !(token.expires_at && token.expires_at <= now),
+  );
+}
+
+/**
+ * Live sessions only (WEB-6): the server already filters, this guards stale responses. Local and
+ * plugin auth have no session row, so the server synthesizes `current-local` with
+ * `expires_at === now`; honouring `active` keeps the current browser listed instead of hiding it
+ * behind an expiry comparison that loses to clock skew by a few milliseconds.
+ */
+export function filterActiveSessions(sessions: readonly SessionSummary[] | null, now: number): SessionSummary[] {
+  return (sessions ?? []).filter(
+    (session) => !session.revoked_at && (session.active || session.expires_at > now),
+  );
+}
+
 /** Live search input for a list, with a match count and a one-tap reset. */
 function ListFilter({
   id,
@@ -376,6 +395,16 @@ export function SettingsPage({ me }: SettingsPageProps) {
   const [aliases, setAliases] = useState<{ email: string; verified_at: number }[] | null>(null);
   const [primary, setPrimary] = useState<string | null>(null);
   const [requests, setRequests] = useState<Record<RequestKey, RequestState>>(IDLE_REQUESTS);
+  // Per-section monotonic sequence numbers: newer requests supersede older responses.
+  const requestSeqRef = useRef<Record<RequestKey, number>>({
+    agents: 0,
+    aliases: 0,
+    preferences: 0,
+    sessions: 0,
+    tokens: 0,
+  });
+  // Blob URLs are revoked after the click has had time to start the download; cleaned on unmount.
+  const exportTimersRef = useRef(new Map<number, string>());
   // The page-level banner reports only a failed first load; later failures stay inside their section.
   const [firstLoadFailed, setFirstLoadFailed] = useState(false);
   const [name, setName] = useState('');
@@ -438,13 +467,21 @@ export function SettingsPage({ me }: SettingsPageProps) {
    * instead of rejecting, so the requests sharing a `Promise.all` still land their data. A 401 is
    * left alone: the shell notices the ended session and swaps in the signed-out page.
    */
-  const trackRequest = async <T,>(key: RequestKey, request: Promise<T>, fallback: string): Promise<{ ok: true; value: T } | { ok: false }> => {
+  const trackRequest = async <T,>(
+    key: RequestKey,
+    request: Promise<T>,
+    fallback: string,
+  ): Promise<{ ok: true; value: T } | { ok: false; stale?: boolean }> => {
+    const seq = (requestSeqRef.current[key] ?? 0) + 1;
+    requestSeqRef.current[key] = seq;
     setRequests((current) => ({ ...current, [key]: { loading: true, error: current[key].error } }));
     try {
       const value = await request;
+      if (requestSeqRef.current[key] !== seq) return { ok: false, stale: true };
       setRequests((current) => ({ ...current, [key]: { loading: false, error: null } }));
       return { ok: true, value };
     } catch (err) {
+      if (requestSeqRef.current[key] !== seq) return { ok: false, stale: true };
       const signedOut = err instanceof ApiError && err.status === 401;
       setRequests((current) => ({
         ...current,
@@ -457,13 +494,13 @@ export function SettingsPage({ me }: SettingsPageProps) {
   const loadTokens = async (): Promise<boolean> => {
     const outcome = await trackRequest('tokens', api.tokens(), 'Could not load API tokens.');
     if (outcome.ok) setTokens(outcome.value.tokens);
-    return outcome.ok;
+    return outcome.ok || outcome.stale === true;
   };
 
   const loadSessions = async (): Promise<boolean> => {
     const outcome = await trackRequest('sessions', api.sessions(), 'Could not load active sessions.');
     if (outcome.ok) setSessions(outcome.value.sessions);
-    return outcome.ok;
+    return outcome.ok || outcome.stale === true;
   };
 
   const loadAliases = async (): Promise<boolean> => {
@@ -472,25 +509,25 @@ export function SettingsPage({ me }: SettingsPageProps) {
       setAliases(outcome.value.aliases);
       setPrimary(outcome.value.primary);
     }
-    return outcome.ok;
+    return outcome.ok || outcome.stale === true;
   };
 
   const loadAgents = async (): Promise<boolean> => {
     const outcome = await trackRequest('agents', api.agents(), 'Could not load connected agents.');
     if (outcome.ok) setConnectedAgents(outcome.value.agents);
-    return outcome.ok;
+    return outcome.ok || outcome.stale === true;
   };
 
   const loadPreferences = async (): Promise<boolean> => {
     const outcome = await trackRequest('preferences', api.preferences(), 'Could not load your notification preference.');
     if (outcome.ok) setCommentNotifications(outcome.value.comment_notifications);
-    return outcome.ok;
+    return outcome.ok || outcome.stale === true;
   };
 
   /** Reload every list; resolves to the requests that failed this time. */
   const refresh = async (): Promise<RequestKey[]> => {
     const outcomes = await Promise.all([loadTokens(), loadSessions(), loadAliases(), loadAgents(), loadPreferences()]);
-    return REQUEST_KEYS.filter((_, index) => !outcomes[index]);
+    return REQUEST_KEYS.filter((_, index) => outcomes[index] === false);
   };
 
   useEffect(() => {
@@ -561,6 +598,17 @@ export function SettingsPage({ me }: SettingsPageProps) {
     return () => observer.disconnect();
   }, []);
 
+  useEffect(() => {
+    const timers = exportTimersRef.current;
+    return () => {
+      for (const [timer, url] of timers) {
+        window.clearTimeout(timer);
+        URL.revokeObjectURL(url);
+      }
+      timers.clear();
+    };
+  }, []);
+
   /** Report a failed mutation the same way everywhere: toast, screen-reader announcement, inline alert. */
   const reportFailure = (key: FeedbackKey, title: string, message: string): void => {
     toast({ title, description: message, tone: 'danger' });
@@ -579,29 +627,28 @@ export function SettingsPage({ me }: SettingsPageProps) {
     return <ErrorPage status={401} authenticated={false} />;
   }
 
-  const now = Date.now();
-  const activeTokens = (tokens ?? []).filter(
-    (token) => !token.revoked_at && !(token.expires_at && token.expires_at <= now),
-  );
-  // Live sessions only (WEB-6): the server already filters, this guards stale responses.
-  // Local and plugin auth have no session row, so the server synthesizes `current-local`
-  // with `expires_at === now`; honouring `active` keeps the current browser listed instead
-  // of hiding it behind an expiry comparison that loses to clock skew by a few milliseconds.
-  const activeSessions = (sessions ?? []).filter(
-    (session) => !session.revoked_at && (session.active || session.expires_at > now),
-  );
+  const activeTokens = useMemo(() => filterActiveTokens(tokens, Date.now()), [tokens]);
+  const activeSessions = useMemo(() => filterActiveSessions(sessions, Date.now()), [sessions]);
   // Live filters narrow the lists by name, prefix, scope, device, sign-in method, or IP.
-  const visibleTokens = activeTokens.filter((token) =>
-    matchesFilter(
-      [token.name, token.prefix, `curio_${token.prefix}_…`, ...token.scopes, ...(token.artifact_scope ?? [])],
-      tokenQuery,
-    ),
+  const visibleTokens = useMemo(
+    () =>
+      activeTokens.filter((token) =>
+        matchesFilter(
+          [token.name, token.prefix, `curio_${token.prefix}_…`, ...token.scopes, ...(token.artifact_scope ?? [])],
+          tokenQuery,
+        ),
+      ),
+    [activeTokens, tokenQuery],
   );
-  const visibleSessions = activeSessions.filter((session) =>
-    matchesFilter(
-      [sessionLabel(session), session.user_agent, session.auth_method, authMethodLabel(session.auth_method), session.ip],
-      sessionQuery,
-    ),
+  const visibleSessions = useMemo(
+    () =>
+      activeSessions.filter((session) =>
+        matchesFilter(
+          [sessionLabel(session), session.user_agent, session.auth_method, authMethodLabel(session.auth_method), session.ip],
+          sessionQuery,
+        ),
+      ),
+    [activeSessions, sessionQuery],
   );
 
   /** A list that has never loaded and is in error has nothing to show, so its frame is not drawn. */
@@ -824,7 +871,11 @@ export function SettingsPage({ me }: SettingsPageProps) {
       document.body.appendChild(anchor);
       anchor.click();
       anchor.remove();
-      window.setTimeout(() => URL.revokeObjectURL(url), 10_000);
+      const timer = window.setTimeout(() => {
+        URL.revokeObjectURL(url);
+        exportTimersRef.current.delete(timer);
+      }, 10_000);
+      exportTimersRef.current.set(timer, url);
       const summary = `Exported ${filename}.`;
       toast({ title: 'Library exported.', description: summary, tone: 'success' });
       announce(summary);

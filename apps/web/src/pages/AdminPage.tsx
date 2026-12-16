@@ -1,4 +1,4 @@
-import { Fragment, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import { Fragment, useDeferredValue, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { CurioSelect } from '../components/CurioSelect';
 import { HorizontalScrollContainer } from '../components/ScrollArea';
 import { SkeletonAdminPage } from '../components/Skeleton';
@@ -303,6 +303,16 @@ function failureMessage(err: unknown, fallback: string): string {
   return err instanceof ApiError ? err.message : fallback;
 }
 
+/** Overlay still-pending optimistic policy intents on a canonical server policy payload. */
+export function mergePolicyWithPending(
+  serverPolicy: Record<string, unknown>,
+  pending: ReadonlyMap<string, unknown>,
+): Record<string, unknown> {
+  const merged: Record<string, unknown> = { ...serverPolicy };
+  for (const [key, value] of pending) merged[key] = value;
+  return merged;
+}
+
 /** Operator panel: runtime policy, offboarding, retention, groups, connectors, and the audit log. */
 export function AdminPage({ me }: AdminPageProps) {
   const toast = useToast();
@@ -388,13 +398,42 @@ export function AdminPage({ me }: AdminPageProps) {
   const [pendingAction, setPendingAction] = useState<PendingAction | null>(null);
   const [pendingBusy, setPendingBusy] = useState(false);
   const [pendingError, setPendingError] = useState<string | null>(null);
+  // Monotonic guards keep late responses from older refreshes/loaders overwriting newer state.
+  const refreshSeqRef = useRef(0);
+  const auditSeqRef = useRef(0);
+  const storageSeqRef = useRef(0);
+  const connectorsSeqRef = useRef(0);
+  const groupsSeqRef = useRef(0);
+  const scimSeqRef = useRef(0);
+  // Policy toggles are serialized per key and merged with any newer optimistic intent.
+  const policyRef = useRef<Record<string, unknown>>({});
+  const serverPolicyRef = useRef<Record<string, unknown>>({});
+  const policyQueuesRef = useRef(new Map<string, Promise<void>>());
+  const policyPendingRef = useRef(new Map<string, unknown>());
+  const policyIntentSeqRef = useRef(new Map<string, number>());
+  // Blob URLs are revoked after a delay (Safari/Firefox need the URL alive through the click);
+  // the timers are cleared on unmount.
+  const exportRevokeTimersRef = useRef(new Map<number, string>());
+  const [connectorBusy, setConnectorBusy] = useState<ReadonlySet<string>>(() => new Set());
+  const connectorBusyRef = useRef(new Set<string>());
+  const [dryRunBusy, setDryRunBusy] = useState(false);
+  const dryRunBusyRef = useRef(false);
+  const [mintingScim, setMintingScim] = useState(false);
+  const mintingScimRef = useRef(false);
+  // Audit text filters render from a deferred value so typing stays responsive on a long window.
+  const deferredActionFilter = useDeferredValue(actionFilter);
+  const deferredActorFilter = useDeferredValue(actorFilter);
 
   /** Reload only the SCIM token list; a failure is reported in place, never as an empty list. */
   const loadScimTokens = async (): Promise<void> => {
+    const seq = ++scimSeqRef.current;
     try {
-      setScimTokens((await api.scimTokens()).tokens);
+      const result = await api.scimTokens();
+      if (seq !== scimSeqRef.current) return;
+      setScimTokens(result.tokens);
       setScimTokensError(null);
     } catch (err) {
+      if (seq !== scimSeqRef.current) return;
       setScimTokensError(
         err instanceof ApiError ? `Could not load SCIM tokens: ${err.message}` : 'Could not load SCIM tokens.',
       );
@@ -405,42 +444,96 @@ export function AdminPage({ me }: AdminPageProps) {
      retry. A failure keeps the last loaded rows on screen instead of replacing them with []. */
 
   const loadStorage = async (): Promise<void> => {
+    const seq = ++storageSeqRef.current;
     setStorageLoading(true);
     try {
-      setStorage(await api.adminStorage());
+      const result = await api.adminStorage();
+      if (seq !== storageSeqRef.current) return;
+      setStorage(result);
       setStorageError(null);
     } catch (err) {
+      if (seq !== storageSeqRef.current) return;
       setStorageError(err instanceof ApiError ? err.message : 'The storage service did not answer.');
     } finally {
-      setStorageLoading(false);
+      if (seq === storageSeqRef.current) setStorageLoading(false);
     }
   };
 
   const loadConnectors = async (): Promise<void> => {
+    const seq = ++connectorsSeqRef.current;
     setConnectorsLoading(true);
     try {
-      setConnectors((await api.connectors()).connectors);
+      const result = await api.connectors();
+      if (seq !== connectorsSeqRef.current) return;
+      setConnectors(result.connectors);
       setConnectorsError(null);
     } catch (err) {
+      if (seq !== connectorsSeqRef.current) return;
       setConnectorsError(err instanceof ApiError ? err.message : 'The connector service did not answer.');
     } finally {
-      setConnectorsLoading(false);
+      if (seq === connectorsSeqRef.current) setConnectorsLoading(false);
     }
   };
 
   const loadGroups = async (): Promise<void> => {
+    const seq = ++groupsSeqRef.current;
     setGroupsLoading(true);
     try {
-      setGroups((await api.groups()).groups);
+      const result = await api.groups();
+      if (seq !== groupsSeqRef.current) return;
+      setGroups(result.groups);
       setGroupsError(null);
     } catch (err) {
+      if (seq !== groupsSeqRef.current) return;
       setGroupsError(err instanceof ApiError ? err.message : 'The group service did not answer.');
     } finally {
-      setGroupsLoading(false);
+      if (seq === groupsSeqRef.current) setGroupsLoading(false);
     }
   };
 
+  /** Reload only the audit window (used after mutations instead of re-fetching every section). */
+  const loadAudit = async (): Promise<void> => {
+    const seq = ++auditSeqRef.current;
+    try {
+      const result = await api.audit({ limit: 200 });
+      if (seq !== auditSeqRef.current) return;
+      setEntries(result.entries as AuditEntryView[]);
+    } catch {
+      // Keep the loaded audit window; the mutation outcome is already reported.
+    }
+  };
+
+  const adoptPolicy = (nextPolicy: Record<string, unknown>): void => {
+    serverPolicyRef.current = nextPolicy;
+    policyRef.current = nextPolicy;
+    setPolicy(nextPolicy);
+  };
+
+  /** Seed the policy inputs and branding editor from a canonical policy payload. */
+  const seedPolicyDrafts = (nextPolicy: Record<string, unknown>): void => {
+    setBrandNameDraft(String(nextPolicy.BRAND_NAME ?? 'Curio'));
+    setBrandBannerTextDraft(String(nextPolicy.BRAND_BANNER_TEXT ?? ''));
+    const tone = nextPolicy.BRAND_BANNER_TONE;
+    setBrandBannerToneDraft(tone === 'info' || tone === 'warning' ? tone : 'neutral');
+    setBrandLogoUrlDraft(String(nextPolicy.BRAND_LOGO_URL ?? ''));
+    setBrandFaviconUrlDraft(String(nextPolicy.BRAND_FAVICON_URL ?? ''));
+    setMaxVersionsDraft(String(nextPolicy.MAX_VERSIONS_PER_ARTIFACT ?? 0));
+    setPurgeGraceDaysDraft(String(nextPolicy.RETENTION_PURGE_GRACE_DAYS ?? 7));
+    setDomainsDraft(
+      Array.isArray(nextPolicy.POLICY_EMAIL_DOMAINS)
+        ? (nextPolicy.POLICY_EMAIL_DOMAINS as string[]).join(',')
+        : '',
+    );
+    setSsoDomainsDraft(
+      Array.isArray(nextPolicy.POLICY_SSO_DOMAINS)
+        ? (nextPolicy.POLICY_SSO_DOMAINS as string[]).join(',')
+        : '',
+    );
+  };
+
   const refresh = async (): Promise<void> => {
+    const seq = ++refreshSeqRef.current;
+    const auditSeq = ++auditSeqRef.current;
     // A full refresh invalidates the two-step confirmation along with the rows it names.
     setPendingRevokeScim(null);
     setLoadError(null);
@@ -453,33 +546,18 @@ export function AdminPage({ me }: AdminPageProps) {
         loadConnectors(),
         loadGroups(),
       ]);
-      setPolicy(policyResult.policy);
+      if (seq !== refreshSeqRef.current) return;
+      adoptPolicy(policyResult.policy);
       setReconcileNotes(policyResult.reconcile_notes ?? []);
-      setEntries(auditResult.entries as AuditEntryView[]);
-      await loadScimTokens();
+      if (auditSeq === auditSeqRef.current) setEntries(auditResult.entries as AuditEntryView[]);
       // UI-UX U6: seed the branding editor with the live values.
-      setBrandNameDraft(String(policyResult.policy.BRAND_NAME ?? 'Curio'));
-      setBrandBannerTextDraft(String(policyResult.policy.BRAND_BANNER_TEXT ?? ''));
-      const tone = policyResult.policy.BRAND_BANNER_TONE;
-      setBrandBannerToneDraft(tone === 'info' || tone === 'warning' ? tone : 'neutral');
-      setBrandLogoUrlDraft(String(policyResult.policy.BRAND_LOGO_URL ?? ''));
-      setBrandFaviconUrlDraft(String(policyResult.policy.BRAND_FAVICON_URL ?? ''));
-      setMaxVersionsDraft(String(policyResult.policy.MAX_VERSIONS_PER_ARTIFACT ?? 0));
-      setPurgeGraceDaysDraft(String(policyResult.policy.RETENTION_PURGE_GRACE_DAYS ?? 7));
-      setDomainsDraft(
-        Array.isArray(policyResult.policy.POLICY_EMAIL_DOMAINS)
-          ? (policyResult.policy.POLICY_EMAIL_DOMAINS as string[]).join(',')
-          : '',
-      );
-      setSsoDomainsDraft(
-        Array.isArray(policyResult.policy.POLICY_SSO_DOMAINS)
-          ? (policyResult.policy.POLICY_SSO_DOMAINS as string[]).join(',')
-          : '',
-      );
+      seedPolicyDrafts(policyResult.policy);
+      await loadScimTokens();
     } catch (err) {
+      if (seq !== refreshSeqRef.current) return;
       setLoadError(err instanceof ApiError ? err.message : 'Could not load operator data.');
     } finally {
-      setLoading(false);
+      if (seq === refreshSeqRef.current) setLoading(false);
     }
   };
 
@@ -505,6 +583,17 @@ export function AdminPage({ me }: AdminPageProps) {
     if (pendingRevokeScim) scimRevokeConfirmRef.current?.focus();
   }, [pendingRevokeScim]);
 
+  useEffect(() => {
+    const timers = exportRevokeTimersRef.current;
+    return () => {
+      for (const [timer, url] of timers) {
+        window.clearTimeout(timer);
+        URL.revokeObjectURL(url);
+      }
+      timers.clear();
+    };
+  }, []);
+
   /* UI-UX U6: the KPI strip verifies the chain once on mount. */
   useEffect(() => {
     if (!me?.user?.is_operator) return;
@@ -514,8 +603,8 @@ export function AdminPage({ me }: AdminPageProps) {
   /* UI-UX U6: client-side chip/text/actor/date filtering over the loaded window. */
   const filteredEntries = useMemo<AuditEntryView[]>(() => {
     const chip = AUDIT_CHIPS.find((candidate) => candidate.id === auditChip) ?? AUDIT_CHIPS[0]!;
-    const text = actionFilter.trim().toLowerCase();
-    const actor = actorFilter.trim().toLowerCase();
+    const text = deferredActionFilter.trim().toLowerCase();
+    const actor = deferredActorFilter.trim().toLowerCase();
     const fromMs = dateFrom ? new Date(`${dateFrom}T00:00:00`).getTime() : null;
     const toMs = dateTo ? new Date(`${dateTo}T23:59:59.999`).getTime() : null;
     return entries.filter((entry) => {
@@ -535,7 +624,7 @@ export function AdminPage({ me }: AdminPageProps) {
       if (toMs !== null && entry.ts > toMs) return false;
       return true;
     });
-  }, [entries, auditChip, actionFilter, actorFilter, dateFrom, dateTo]);
+  }, [entries, auditChip, deferredActionFilter, deferredActorFilter, dateFrom, dateTo]);
 
   /* Live connector search: name, endpoint, auth, or any allowed tool. */
   const filteredConnectors = useMemo<ConnectorSummary[]>(() => {
@@ -581,26 +670,57 @@ export function AdminPage({ me }: AdminPageProps) {
   const togglePolicy = async (key: string, value: unknown): Promise<void> => {
     setPolicyError(null);
     setPolicyNotice(null);
-    const previous = policy[key];
     // Optimistic: reflect the toggle immediately so the control stays in sync.
-    setPolicy((current) => ({ ...current, [key]: value }));
-    try {
-      const result = await api.updatePolicies({ [key]: value });
-      setPolicy(result.policy);
-      const reconciliation = result.reconciliation as { notes?: string[]; publicArtifactsUnpublished?: number };
-      const summary =
-        reconciliation.notes && reconciliation.notes.length > 0
-          ? `Policy updated. Reconciliation: ${reconciliation.notes.join('; ')}`
-          : 'Policy updated.';
-      setPolicyNotice(summary);
-      toast({ title: 'Policy updated', description: String(key), tone: 'success' });
-      await refresh();
-    } catch (err) {
-      setPolicy((current) => ({ ...current, [key]: previous }));
-      const message = failureMessage(err, 'Could not update the policy.');
-      setPolicyError(message);
-      toast({ title: 'Policy not updated', description: message, tone: 'danger' });
-    }
+    const seq = (policyIntentSeqRef.current.get(key) ?? 0) + 1;
+    policyIntentSeqRef.current.set(key, seq);
+    policyPendingRef.current.set(key, value);
+    const optimistic = { ...policyRef.current, [key]: value };
+    policyRef.current = optimistic;
+    setPolicy(optimistic);
+    const queue = policyQueuesRef.current.get(key) ?? Promise.resolve();
+    const run = async (): Promise<void> => {
+      try {
+        const result = await api.updatePolicies({ [key]: value });
+        serverPolicyRef.current = result.policy;
+        // Check against the latest intent *after* the response: a newer toggle may have queued
+        // while this request was in flight and must keep its optimistic value.
+        const isLatest = policyIntentSeqRef.current.get(key) === seq;
+        if (isLatest) policyPendingRef.current.delete(key);
+        // Keep newer optimistic intents for every key still in flight.
+        const merged = mergePolicyWithPending(result.policy, policyPendingRef.current);
+        policyRef.current = merged;
+        setPolicy(merged);
+        if (isLatest) {
+          seedPolicyDrafts(merged);
+          const reconciliation = result.reconciliation as { notes?: string[]; publicArtifactsUnpublished?: number };
+          const notes = Array.isArray(reconciliation.notes) ? reconciliation.notes : [];
+          setReconcileNotes(notes);
+          const summary =
+            notes.length > 0
+              ? `Policy updated. Reconciliation: ${notes.join('; ')}`
+              : 'Policy updated.';
+          setPolicyNotice(summary);
+          toast({ title: 'Policy updated', description: String(key), tone: 'success' });
+          // Only the audit slice can have changed with this toggle.
+          await loadAudit();
+        }
+      } catch (err) {
+        if (policyIntentSeqRef.current.get(key) !== seq) return;
+        policyPendingRef.current.delete(key);
+        const reverted = { ...policyRef.current };
+        const fallback = serverPolicyRef.current[key];
+        if (fallback === undefined) delete reverted[key];
+        else reverted[key] = fallback;
+        policyRef.current = reverted;
+        setPolicy(reverted);
+        const message = failureMessage(err, 'Could not update the policy.');
+        setPolicyError(message);
+        toast({ title: 'Policy not updated', description: message, tone: 'danger' });
+      }
+    };
+    const next = queue.catch(() => undefined).then(run);
+    policyQueuesRef.current.set(key, next);
+    await next;
   };
 
   /* UI-UX U6: save workspace branding under Policies. */
@@ -615,7 +735,10 @@ export function AdminPage({ me }: AdminPageProps) {
         BRAND_LOGO_URL: brandLogoUrlDraft.trim().slice(0, 500),
         BRAND_FAVICON_URL: brandFaviconUrlDraft.trim().slice(0, 500),
       });
-      setPolicy(result.policy);
+      serverPolicyRef.current = result.policy;
+      const merged = mergePolicyWithPending(result.policy, policyPendingRef.current);
+      policyRef.current = merged;
+      setPolicy(merged);
       setPolicyNotice('Workspace branding updated.');
       toast({ title: 'Branding saved', description: 'The workspace name and banner now appear for everyone.', tone: 'success' });
     } catch (err) {
@@ -636,7 +759,12 @@ export function AdminPage({ me }: AdminPageProps) {
       document.body.appendChild(anchor);
       anchor.click();
       anchor.remove();
-      URL.revokeObjectURL(url);
+      // Safari/Firefox may abort the download if the blob URL is revoked synchronously.
+      const timer = window.setTimeout(() => {
+        URL.revokeObjectURL(url);
+        exportRevokeTimersRef.current.delete(timer);
+      }, 10_000);
+      exportRevokeTimersRef.current.set(timer, url);
     } catch (err) {
       toast({ title: 'Export failed', description: failureMessage(err, 'Could not export the audit log.'), tone: 'danger' });
     }
@@ -717,6 +845,9 @@ export function AdminPage({ me }: AdminPageProps) {
 
   /** Dry run: previews the sweep without changing anything, so it needs no confirmation. */
   const dryRunRetention = async (): Promise<void> => {
+    if (dryRunBusyRef.current) return;
+    dryRunBusyRef.current = true;
+    setDryRunBusy(true);
     setRetentionError(null);
     try {
       const summary = describeRetentionReport(await api.runRetention(true), true);
@@ -726,10 +857,16 @@ export function AdminPage({ me }: AdminPageProps) {
       const message = failureMessage(err, 'Could not run the retention sweep.');
       setRetentionError(message);
       toast({ title: 'Dry run failed', description: message, tone: 'danger' });
+    } finally {
+      dryRunBusyRef.current = false;
+      setDryRunBusy(false);
     }
   };
 
   const mintScimToken = async (): Promise<void> => {
+    if (mintingScimRef.current) return;
+    mintingScimRef.current = true;
+    setMintingScim(true);
     setScimError(null);
     setScimNotice(null);
     try {
@@ -744,6 +881,9 @@ export function AdminPage({ me }: AdminPageProps) {
       const message = failureMessage(err, 'Could not mint a SCIM token.');
       setScimError(message);
       toast({ title: 'SCIM token not minted', description: message, tone: 'danger' });
+    } finally {
+      mintingScimRef.current = false;
+      setMintingScim(false);
     }
   };
 
@@ -815,35 +955,56 @@ export function AdminPage({ me }: AdminPageProps) {
     }
   };
 
-  const toggleConnector = async (connector: ConnectorSummary): Promise<void> => {
-    setConnectorNotice(null);
-    setConnectorError(null);
-    const next = !connector.enabled;
+  const guardConnectorAction = async (busyKey: string, action: () => Promise<void>): Promise<void> => {
+    if (connectorBusyRef.current.has(busyKey)) return;
+    connectorBusyRef.current.add(busyKey);
+    setConnectorBusy((prev) => new Set(prev).add(busyKey));
     try {
-      await api.updateConnector(connector.id, { enabled: next });
-      setConnectorNotice(`Connector "${connector.name}" ${next ? 'enabled' : 'disabled'}.`);
-      toast({ title: 'Connector updated', description: `"${connector.name}" is now ${next ? 'enabled' : 'disabled'}.`, tone: 'success' });
-      await loadConnectors();
-    } catch (err) {
-      const message = failureMessage(err, 'Could not update the connector.');
-      setConnectorError(message);
-      toast({ title: 'Connector not updated', description: message, tone: 'danger' });
+      await action();
+    } finally {
+      connectorBusyRef.current.delete(busyKey);
+      setConnectorBusy((prev) => {
+        if (!prev.has(busyKey)) return prev;
+        const next = new Set(prev);
+        next.delete(busyKey);
+        return next;
+      });
     }
   };
 
+  const toggleConnector = async (connector: ConnectorSummary): Promise<void> => {
+    await guardConnectorAction(`toggle:${connector.id}`, async () => {
+      setConnectorNotice(null);
+      setConnectorError(null);
+      const next = !connector.enabled;
+      try {
+        await api.updateConnector(connector.id, { enabled: next });
+        setConnectorNotice(`Connector "${connector.name}" ${next ? 'enabled' : 'disabled'}.`);
+        toast({ title: 'Connector updated', description: `"${connector.name}" is now ${next ? 'enabled' : 'disabled'}.`, tone: 'success' });
+        await loadConnectors();
+      } catch (err) {
+        const message = failureMessage(err, 'Could not update the connector.');
+        setConnectorError(message);
+        toast({ title: 'Connector not updated', description: message, tone: 'danger' });
+      }
+    });
+  };
+
   const probeConnector = async (id: string): Promise<void> => {
-    setConnectorNotice(null);
-    setConnectorError(null);
-    try {
-      const result = await api.probeConnector(id);
-      const summary = `Connector advertises: ${result.tools.join(', ') || 'no tools'}${result.server ? ` (${result.server})` : ''}`;
-      setConnectorNotice(summary);
-      toast({ title: 'Probe complete', description: summary, tone: 'info' });
-    } catch (err) {
-      const message = failureMessage(err, 'Could not probe the connector.');
-      setConnectorError(message);
-      toast({ title: 'Probe failed', description: message, tone: 'danger' });
-    }
+    await guardConnectorAction(`probe:${id}`, async () => {
+      setConnectorNotice(null);
+      setConnectorError(null);
+      try {
+        const result = await api.probeConnector(id);
+        const summary = `Connector advertises: ${result.tools.join(', ') || 'no tools'}${result.server ? ` (${result.server})` : ''}`;
+        setConnectorNotice(summary);
+        toast({ title: 'Probe complete', description: summary, tone: 'info' });
+      } catch (err) {
+        const message = failureMessage(err, 'Could not probe the connector.');
+        setConnectorError(message);
+        toast({ title: 'Probe failed', description: message, tone: 'danger' });
+      }
+    });
   };
 
   /** Runs the confirmed action. A refusal keeps the dialog open (with the reason inside it). */
@@ -896,8 +1057,12 @@ export function AdminPage({ me }: AdminPageProps) {
         toast({ title: 'Connector deleted', description: `"${pending.connector.name}" can no longer be called.`, tone: 'success' });
       }
       setPendingAction(null);
-      // These actions write audit rows and may change groups or storage; reload everything.
-      await refresh();
+      // Reload only the slices this action can have changed; every action writes an audit row.
+      const refreshTasks: Promise<unknown>[] = [loadAudit()];
+      if (pending.kind === 'offboard') refreshTasks.push(loadGroups(), loadStorage());
+      else if (pending.kind === 'delete-connector') refreshTasks.push(loadConnectors());
+      else if (pending.kind === 'sweep') refreshTasks.push(loadStorage());
+      await Promise.all(refreshTasks);
     } catch (err) {
       reportPendingFailure(pending, failureMessage(err, 'The request failed.'));
     } finally {
@@ -1495,7 +1660,7 @@ export function AdminPage({ me }: AdminPageProps) {
           <button
             type="button"
             onClick={() => void dryRunRetention()}
-            disabled={pendingBusy}
+            disabled={pendingBusy || dryRunBusy}
             className={BUTTON_DEFAULT}
             data-testid="retention-dry-run"
           >
@@ -1559,7 +1724,13 @@ export function AdminPage({ me }: AdminPageProps) {
             created there appear in Curio immediately; deactivating a user revokes sessions, tokens, and group
             memberships.
           </p>
-          <button type="button" onClick={() => void mintScimToken()} className={`${BUTTON_SMALL} mt-2`}>
+          <button
+            type="button"
+            onClick={() => void mintScimToken()}
+            disabled={mintingScim}
+            aria-busy={mintingScim || undefined}
+            className={`${BUTTON_SMALL} mt-2`}
+          >
             Mint SCIM token
           </button>
           {scimToken ? (
@@ -1746,6 +1917,7 @@ export function AdminPage({ me }: AdminPageProps) {
                 <button
                   type="button"
                   className={BUTTON_SMALL}
+                  disabled={connectorBusy.has(`probe:${connector.id}`)}
                   onClick={() => void probeConnector(connector.id)}
                   data-testid="connector-probe"
                 >
@@ -1754,6 +1926,7 @@ export function AdminPage({ me }: AdminPageProps) {
                 <button
                   type="button"
                   className={BUTTON_SMALL}
+                  disabled={connectorBusy.has(`toggle:${connector.id}`)}
                   onClick={() => void toggleConnector(connector)}
                   data-testid="connector-toggle"
                 >

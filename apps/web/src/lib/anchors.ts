@@ -250,10 +250,28 @@ function jumpToHeading(container: HTMLElement, heading: string): boolean {
   return true;
 }
 
+/** True when the visitor asked the OS/browser to reduce non-essential motion. */
+export function prefersReducedMotion(): boolean {
+  return (
+    typeof window !== 'undefined' &&
+    typeof window.matchMedia === 'function' &&
+    window.matchMedia('(prefers-reduced-motion: reduce)').matches
+  );
+}
+
+/** Pending class-removal timer per highlighted element, so a re-jump never leaves a stale timer. */
+const flashTimers = new WeakMap<HTMLElement, number>();
+
 function flash(element: HTMLElement): void {
+  const previous = flashTimers.get(element);
+  if (previous !== undefined) window.clearTimeout(previous);
   element.classList.add('curio-anchor-flash');
-  element.scrollIntoView({ block: 'center', behavior: 'smooth' });
-  window.setTimeout(() => element.classList.remove('curio-anchor-flash'), 1600);
+  element.scrollIntoView({ block: 'center', behavior: prefersReducedMotion() ? 'auto' : 'smooth' });
+  const timer = window.setTimeout(() => {
+    element.classList.remove('curio-anchor-flash');
+    flashTimers.delete(element);
+  }, 1600);
+  flashTimers.set(element, timer);
 }
 
 /** Scroll to and highlight an anchored target; returns true when it was located. */

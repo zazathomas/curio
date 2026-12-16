@@ -113,7 +113,16 @@ export function ShareDialog({ artifact, onClose }: ShareDialogProps) {
   const { slug, storage_mode: storageMode } = artifact;
   const requestId = useRef(0);
   const onCloseRef = useRef(onClose);
-  onCloseRef.current = onClose;
+  const roleRef = useRef('viewer');
+  const savedTemplateRef = useRef<{ category: string; visibility: 'workspace' | 'shared' }>({
+    category: '',
+    visibility: 'shared',
+  });
+  const revokingRef = useRef(new Set<string>());
+  const [revokingIds, setRevokingIds] = useState<ReadonlySet<string>>(() => new Set());
+  useEffect(() => {
+    onCloseRef.current = onClose;
+  }, [onClose]);
   const [access, setAccess] = useState<'loading' | 'ready' | 'failed' | 'denied'>('loading');
   // The sample card paints the same inert thumbnail as the artifact's gallery card, built by the
   // server from the artifact's current version (never a generic placeholder).
@@ -167,6 +176,9 @@ export function ShareDialog({ artifact, onClose }: ShareDialogProps) {
   const [emailError, setEmailError] = useState<string | null>(null);
   const [groupError, setGroupError] = useState<string | null>(null);
   const [role, setRole] = useState('viewer');
+  useEffect(() => {
+    roleRef.current = role;
+  }, [role]);
   // M23: time-bounded (JIT) grants.
   const [duration, setDuration] = useState<string>('none');
   const [customExpiry, setCustomExpiry] = useState('');
@@ -187,7 +199,7 @@ export function ShareDialog({ artifact, onClose }: ShareDialogProps) {
       setManage(result.can_manage === true);
       setInherited(result.inherited_access === true);
       setEditorsCanInvite(result.policy_editors_can_invite);
-      if (!result.can_manage && role === 'co_owner') setRole('viewer');
+      if (!result.can_manage && roleRef.current === 'co_owner') setRole('viewer');
       setGrants(result.grants);
       setPublicLink(result.public);
       setEmbedEnabled(result.embed_enabled);
@@ -198,6 +210,10 @@ export function ShareDialog({ artifact, onClose }: ShareDialogProps) {
       setIsTemplate(result.is_template);
       setTemplateCategory(result.template_category ?? '');
       setTemplateVisibility(result.template_visibility ?? 'shared');
+      savedTemplateRef.current = {
+        category: result.template_category ?? '',
+        visibility: result.template_visibility ?? 'shared',
+      };
       setArtifactExpiresAt(result.expires_at ?? null);
       setCapabilities(result.capabilities);
       setPolicyPublicLinks(result.policy_public_links);
@@ -323,17 +339,30 @@ export function ShareDialog({ artifact, onClose }: ShareDialogProps) {
   };
 
   const revoke = async (grant: GrantSummary): Promise<void> => {
+    if (revokingRef.current.has(grant.id)) return;
+    revokingRef.current.add(grant.id);
+    setRevokingIds((prev) => new Set(prev).add(grant.id));
+    setError(null);
     try {
       if (grant.principal_kind === 'group') await api.revoke(slug, [], [grant.principal_name]);
       else await api.revoke(slug, [grant.principal]);
       await refresh();
     } catch {
       setError('Could not revoke access.');
+    } finally {
+      revokingRef.current.delete(grant.id);
+      setRevokingIds((prev) => {
+        if (!prev.has(grant.id)) return prev;
+        const next = new Set(prev);
+        next.delete(grant.id);
+        return next;
+      });
     }
   };
 
   // Do not claim the link is private until the server has confirmed the change.
   const togglePublic = async (value: boolean): Promise<void> => {
+    const previous = publicLink;
     // The checkbox reflects the user's intent; the privacy summary stays unconfirmed.
     setChangingLink(true);
     setPublicLink(value);
@@ -342,42 +371,58 @@ export function ShareDialog({ artifact, onClose }: ShareDialogProps) {
     setNotice(null);
     try {
       const result = await api.setPublic(slug, value);
-      if (result.pending_confirmation) setNotice('Enabling the public link needs your confirmation. Review it in your Inbox.');
+      if (result.pending_confirmation) {
+        // Nothing changed server-side until the queued action is confirmed.
+        setPublicLink(previous);
+        setNotice('Enabling the public link needs your confirmation. Review it in your Inbox.');
+        return;
+      }
+      await refresh(true);
     } catch (err) {
+      setPublicLink(previous);
       setError(err instanceof ApiError ? err.message : 'Could not update the public link.');
     } finally {
-      await refresh(true);
       setChangingLink(false);
       setBusy(false);
     }
   };
 
+  const fetchEmbedSnippet = async (): Promise<string | null> => {
+    if (embedSnippet) return embedSnippet;
+    const snippet = (await api.embedSnippet(slug)).snippet;
+    if (snippet) setEmbedSnippet(snippet);
+    return snippet;
+  };
+
   const toggleEmbed = async (value: boolean): Promise<void> => {
     const previous = embedEnabled;
     setEmbedEnabled(value);
+    setError(null);
+    let saved = false;
     try {
       const result = await api.setEmbed(slug, value);
+      saved = true;
+      setEmbedEnabled(result.embed_enabled);
       setEmbedAncestors(result.allowed_origins);
       if (result.embed_enabled) {
-        const snippet = await api.embedSnippet(slug);
-        setEmbedSnippet(snippet.snippet);
+        // The toggle already succeeded; a snippet-load failure must not roll it back.
+        await fetchEmbedSnippet();
       } else {
         setEmbedSnippet(null);
       }
     } catch (err) {
-      setEmbedEnabled(previous);
+      if (!saved) setEmbedEnabled(previous);
       setError(err instanceof ApiError ? err.message : 'Could not update embedding.');
     }
   };
 
   const copyEmbedSnippet = async (): Promise<void> => {
     try {
-      const snippet = embedSnippet ?? (await api.embedSnippet(slug)).snippet;
+      const snippet = await fetchEmbedSnippet();
       if (!snippet) {
         setError('Embedding needs RENDER_ORIGIN configured on this deployment (BASE_URL never serves executable HTML).');
         return;
       }
-      setEmbedSnippet(snippet);
       await navigator.clipboard.writeText(snippet);
       setNotice('Embed snippet copied.');
     } catch {
@@ -415,6 +460,10 @@ export function ShareDialog({ artifact, onClose }: ShareDialogProps) {
       setIsTemplate(result.is_template);
       setTemplateCategory(result.template_category ?? '');
       setTemplateVisibility(result.template_visibility ?? 'shared');
+      savedTemplateRef.current = {
+        category: result.template_category ?? '',
+        visibility: result.template_visibility ?? 'shared',
+      };
     } catch (err) {
       setIsTemplate(previous.flag);
       setTemplateCategory(previous.category);
@@ -450,8 +499,15 @@ export function ShareDialog({ artifact, onClose }: ShareDialogProps) {
 
   const publicLinkDisabled = !policyPublicLinks || busy;
   const embedDisabled = changingLink || !publicLink || embedAncestors.length === 0;
-  const activeGrants = grants.filter((grant) =>
-    (grant.status === 'active' || grant.status === 'pending') && (grant.expires_at === null || grant.expires_at > Date.now()));
+  const activeGrants = useMemo(
+    () =>
+      grants.filter(
+        (grant) =>
+          (grant.status === 'active' || grant.status === 'pending') &&
+          (grant.expires_at === null || grant.expires_at > Date.now()),
+      ),
+    [grants],
+  );
   const workspace = isTemplate && templateVisibility === 'workspace';
   const roleHint = role === 'editor' && !editorsCanInvite
     ? 'Publishes edits and reviews proposals. Invitations are disabled by policy.'
@@ -740,6 +796,7 @@ export function ShareDialog({ artifact, onClose }: ShareDialogProps) {
                               className="person__remove"
                               aria-label={`Remove ${isGroup ? grant.principal_name : grant.principal}`}
                               title="Remove access"
+                              disabled={revokingIds.has(grant.id)}
                               data-touch-target
                               onClick={() => void revoke(grant)}
                             >
@@ -929,7 +986,10 @@ export function ShareDialog({ artifact, onClose }: ShareDialogProps) {
                             value={templateCategory}
                             placeholder="Runbooks"
                             onChange={(event) => setTemplateCategory(event.target.value)}
-                            onBlur={() => void saveTemplate(true, templateCategory, templateVisibility)}
+                            onBlur={() => {
+                              if (templateCategory === savedTemplateRef.current.category) return;
+                              void saveTemplate(true, templateCategory, templateVisibility);
+                            }}
                             className="rs-input"
                             data-testid="template-category"
                           />
