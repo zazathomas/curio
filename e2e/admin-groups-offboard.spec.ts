@@ -113,8 +113,14 @@ interface CreatedGroup {
 }
 
 /** Create a group through the form; resolves once its card is on screen. */
-async function createGroup(page: Page, manager: Locator, name: string): Promise<CreatedGroup> {
+async function createGroup(
+  page: Page,
+  manager: Locator,
+  name: string,
+  source: 'local' | 'oidc' = 'local',
+): Promise<CreatedGroup> {
   await manager.getByTestId('group-name-input').fill(name);
+  await manager.getByTestId('group-source-select').selectOption(source);
   await manager.getByTestId('group-create-submit').click();
   await expect(manager.getByTestId('group-create-notice')).toHaveText(`Group "${name}" created.`);
   const named = manager.locator(`[data-testid="group-card"]:has([data-testid="group-name"]:text-is(${JSON.stringify(name)}))`);
@@ -380,6 +386,36 @@ test.describe('operator panel: groups, offboarding, and clean copy', () => {
     const groups = await page.context().request.get('/api/v1/admin/groups');
     expect(groups.status()).toBe(200);
     expect(((await groups.json()) as { groups: { id: string }[] }).groups.map((group) => group.id)).not.toContain(design.id);
+  });
+
+  test('groups: OIDC groups can be pre-created, badged, and filtered by source', async ({ page }) => {
+    const nav = await openOperatorPanel(page);
+    await nav.getByTestId('section-jump-nav-groups-heading').click();
+    const manager = page.getByTestId('groups-manager');
+    const list = manager.getByTestId('group-list');
+    await expect(list).not.toHaveAttribute('aria-busy', 'true');
+
+    const sourceSelect = manager.getByTestId('group-source-select');
+    await expect(sourceSelect).toHaveValue('local');
+    await expect(manager.getByTestId('group-source-hint')).toHaveCount(0);
+    await sourceSelect.selectOption('oidc');
+    await expect(manager.getByTestId('group-source-hint')).toContainText('IdP claims');
+
+    const synced = await createGroup(page, manager, 'OIDC Preboarding', 'oidc');
+    await expect(sourceSelect).toHaveValue('local');
+    await expect(synced.card.getByTestId('group-source')).toHaveText('OIDC');
+    await expect(synced.card.getByTestId('group-source')).toHaveClass(/is-positive/);
+
+    const local = await createGroup(page, manager, 'OIDC Local Decoy');
+    await expect(local.card.getByTestId('group-source')).toHaveText('Local');
+
+    const oidcFilter = manager.getByTestId('group-filter-oidc');
+    await oidcFilter.click();
+    await expect(oidcFilter).toHaveAttribute('aria-pressed', 'true');
+    await expect(synced.card).toBeVisible();
+    await expect(local.card).toHaveCount(0);
+    await manager.getByTestId('group-filter-all').click();
+    await expect(local.card).toBeVisible();
   });
 
   test('offboarding: email-picked target and transfer owner, confirmed, with group memberships cleared', async ({

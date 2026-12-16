@@ -51,6 +51,7 @@ export const GROUP_SOURCE_LABELS: Record<GroupSummary['source'], string> = {
   local: 'Local',
   scim: 'SCIM',
   plugin: 'Plugin',
+  oidc: 'OIDC',
 };
 
 export const GROUP_SOURCE_FILTERS: readonly { id: GroupSourceFilter; label: string }[] = [
@@ -58,6 +59,7 @@ export const GROUP_SOURCE_FILTERS: readonly { id: GroupSourceFilter; label: stri
   { id: 'local', label: 'Local' },
   { id: 'scim', label: 'SCIM' },
   { id: 'plugin', label: 'Plugin' },
+  { id: 'oidc', label: 'OIDC' },
 ];
 
 /** Returns the problem with a group name, or null when the server will accept it. */
@@ -122,6 +124,7 @@ const SOURCE_BADGE_CLASS: Record<GroupSummary['source'], string> = {
   local: 'console-pill is-plain',
   scim: 'console-pill is-info',
   plugin: 'console-pill is-warning',
+  oidc: 'console-pill is-positive',
 };
 
 interface Roster {
@@ -154,6 +157,7 @@ export function GroupsManager({ groups, loading, loadError, onRetryLoad, onGroup
   const [query, setQuery] = useState('');
   const [sourceFilter, setSourceFilter] = useState<GroupSourceFilter>('all');
   const [newGroupName, setNewGroupName] = useState('');
+  const [newGroupSource, setNewGroupSource] = useState<'local' | 'oidc'>('local');
   const [createError, setCreateError] = useState<string | null>(null);
   const [createNotice, setCreateNotice] = useState<string | null>(null);
   const [creating, setCreating] = useState(false);
@@ -232,8 +236,9 @@ export function GroupsManager({ groups, loading, loadError, onRetryLoad, onGroup
     setCreating(true);
     const name = newGroupName.trim();
     try {
-      await api.createGroup(name);
+      await api.createGroup(name, newGroupSource === 'oidc' ? 'oidc' : undefined);
       setNewGroupName('');
+      setNewGroupSource('local');
       setCreateNotice(`Group "${name}" created.`);
       toast({ title: 'Group created', description: `"${name}" is ready for members.`, tone: 'success' });
       await syncGroups();
@@ -863,6 +868,27 @@ export function GroupsManager({ groups, loading, loadError, onRetryLoad, onGroup
           {createNotice ? (
             <p role="status" className="mt-1 text-xs text-[var(--color-success)]" data-testid="group-create-notice">
               {createNotice}
+            </p>
+          ) : null}
+        </div>
+        <div className="min-w-36">
+          <label className="console-label" htmlFor="group-source">
+            Source
+          </label>
+          <select
+            id="group-source"
+            value={newGroupSource}
+            onChange={(event) => setNewGroupSource(event.target.value === 'oidc' ? 'oidc' : 'local')}
+            data-testid="group-source-select"
+            className={`mt-1 ${INPUT}`}
+            aria-describedby={newGroupSource === 'oidc' ? 'group-source-hint' : undefined}
+          >
+            <option value="local">Local</option>
+            <option value="oidc">OIDC</option>
+          </select>
+          {newGroupSource === 'oidc' ? (
+            <p id="group-source-hint" className={`mt-1 ${FIELD_HINT}`} data-testid="group-source-hint">
+              OIDC groups sync from IdP claims on sign-in. Pre-create one here so shares take effect on the first login.
             </p>
           ) : null}
         </div>
