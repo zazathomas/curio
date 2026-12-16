@@ -1618,7 +1618,7 @@ export function AdminPage({ me }: AdminPageProps) {
             {holdNotice}
           </SectionNotice>
         ) : null}
-        <div className="console-actions items-end text-sm">
+        <div className="flex flex-wrap items-end gap-2 text-sm">
           <div className="console-field min-w-44 flex-1">
             <label className="console-label" htmlFor="hold-slug">
               Artifact slug
@@ -2150,7 +2150,7 @@ export function AdminPage({ me }: AdminPageProps) {
           ))}
         </div>
 
-        <div className="console-actions items-end text-sm">
+        <div className="flex flex-wrap items-end gap-2 text-sm">
           <input
             aria-label="Filter audit by action"
             value={actionFilter}
@@ -2189,7 +2189,7 @@ export function AdminPage({ me }: AdminPageProps) {
               className="console-input console-input-inline"
             />
           </div>
-          <span className="console-hint" data-testid="audit-shown-count">
+          <span className="console-hint leading-[var(--control-height)]" data-testid="audit-shown-count">
             {filteredEntries.length} of {entries.length} shown
           </span>
         </div>
