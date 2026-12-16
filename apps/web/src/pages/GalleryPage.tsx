@@ -35,6 +35,13 @@ import { preloadArtifactPage } from '../App';
 import './library.css';
 
 const GettingStarted = lazy(() => import('../components/GettingStarted.tsx'));
+let gettingStartedPreloaded = false;
+/** Warm the guide chunk on hover/focus of its toggle so opening the modal never waits on a fetch. */
+function preloadGettingStarted(): void {
+  if (gettingStartedPreloaded) return;
+  gettingStartedPreloaded = true;
+  void import('../components/GettingStarted.tsx');
+}
 import { GUIDE_STEP_IDS, guideStepFromParam } from '../components/guideSteps';
 import { replaceSearchParams, withParam } from '../lib/deepLinks';
 import { useDialogFocusRestore } from '../lib/workspaceFocus';
@@ -1280,6 +1287,8 @@ export function GalleryPage({ me, baseUrl }: PageProps) {
               ref={guideToggle}
               aria-expanded={Boolean(guideOpen)}
               onClick={() => toggleGuide(!guideOpen)}
+              onPointerEnter={preloadGettingStarted}
+              onFocus={preloadGettingStarted}
               data-testid="getting-started-toggle"
             >
               <span className="guide-toggle__icon" aria-hidden="true">
@@ -1295,7 +1304,7 @@ export function GalleryPage({ me, baseUrl }: PageProps) {
         ) : null}
 
         {showSetup && guideOpen && me.user ? (
-          <Suspense fallback={<p role="status">Loading guide…</p>}>
+          <Suspense fallback={null}>
             <GettingStarted
               user={me.user}
               baseUrl={baseUrl}

@@ -205,6 +205,7 @@ export default function GettingStarted({ user, baseUrl, items, refresh, remember
   const previousSlug = useRef(slug);
   const mounted = useRef(false);
   const panelTitle = useRef<HTMLHeadingElement>(null);
+  const panelScroll = useRef<HTMLDivElement>(null);
   const previousStep = useRef(step);
 
   useEffect(() => {
@@ -213,7 +214,10 @@ export default function GettingStarted({ user, baseUrl, items, refresh, remember
   }, []);
 
   useEffect(() => {
-    if (step !== previousStep.current) panelTitle.current?.focus();
+    if (step === previousStep.current) return;
+    // `preventScroll` keeps the heading focus from scrolling the freshly animated pane mid-transition.
+    panelTitle.current?.focus({ preventScroll: true });
+    if (panelScroll.current) panelScroll.current.scrollTop = 0;
     previousStep.current = step;
   }, [step]);
 
@@ -292,7 +296,7 @@ export default function GettingStarted({ user, baseUrl, items, refresh, remember
           aria-labelledby={heading}
           aria-describedby={undefined}
           data-testid="getting-started-modal"
-          className="curio-card curio-overlay-shadow curio-dialog-pop fixed left-1/2 top-1/2 z-50 flex max-h-[min(88dvh,42rem)] w-[min(52rem,calc(100vw-1.5rem))] -translate-x-1/2 -translate-y-1/2 flex-col overflow-hidden border border-[var(--color-line-strong)] bg-[var(--color-surface)] text-sm text-[var(--color-ink)] outline-none"
+          className="curio-card curio-overlay-shadow curio-dialog-pop fixed left-1/2 top-1/2 z-50 flex max-h-[min(88dvh,42rem)] w-[min(52rem,calc(100vw-1.5rem))] -translate-x-1/2 -translate-y-1/2 flex-col overflow-hidden border border-[var(--color-line-strong)] bg-[var(--color-surface)] text-sm text-[var(--color-ink)] outline-none md:h-[min(82dvh,40rem)]"
         >
           <section aria-labelledby={heading} className="flex min-h-0 flex-1 flex-col overflow-hidden">
             {/* Modal header + animated progress bar */}
@@ -336,8 +340,8 @@ export default function GettingStarted({ user, baseUrl, items, refresh, remember
             </div>
 
             {/* Interactive two-column wizard body */}
-            <div className="grid min-h-0 flex-1 overflow-y-auto md:grid-cols-[16.5rem_minmax(0,1fr)] curio-scrollbar">
-              <div className="border-b border-[var(--color-line)] bg-[var(--color-surface-weak)] p-3.5 md:border-b-0 md:border-r">
+            <div className="curio-scrollbar grid min-h-0 flex-1 overflow-y-auto md:grid-cols-[16.5rem_minmax(0,1fr)] md:overflow-hidden">
+              <div className="border-b border-[var(--color-line)] bg-[var(--color-surface-weak)] p-3.5 md:min-h-0 md:overflow-y-auto md:border-b-0 md:border-r">
                 <ol className="space-y-1.5">
                   {STEPS.map((entry, index) => {
                     const isCurrent = step === index;
@@ -352,9 +356,9 @@ export default function GettingStarted({ user, baseUrl, items, refresh, remember
                             remember();
                             setStep(index);
                           }}
-                          className={`group flex w-full items-start gap-2.5 rounded-[var(--radius-control)] border px-2.5 py-2.5 text-left transition-all duration-150 ${
+                          className={`group flex w-full items-start gap-2.5 rounded-[var(--radius-control)] border px-2.5 py-2.5 text-left font-medium transition-colors duration-150 ${
                             isCurrent
-                              ? 'border-[var(--color-accent)] bg-[var(--color-surface)] font-semibold text-[var(--color-ink)] shadow-[inset_3px_0_0_var(--color-primary)]'
+                              ? 'border-[var(--color-accent)] bg-[var(--color-surface)] text-[var(--color-ink)] shadow-[inset_3px_0_0_var(--color-primary)]'
                               : 'border-transparent text-[var(--color-ink-soft)] hover:bg-[var(--color-surface-hover)] hover:text-[var(--color-ink)]'
                           }`}
                         >
@@ -391,7 +395,8 @@ export default function GettingStarted({ user, baseUrl, items, refresh, remember
 
               <div
                 key={step}
-                className="curio-step-enter flex min-w-0 flex-col justify-between gap-4 p-5 leading-6 [overflow-wrap:anywhere] md:p-6"
+                ref={panelScroll}
+                className="curio-step-enter flex min-h-0 min-w-0 flex-col justify-between gap-4 overflow-y-auto p-5 leading-6 [overflow-wrap:anywhere] [scrollbar-gutter:stable] md:p-6"
               >
                 <div className="space-y-3.5">
                   <div className="flex items-center gap-2">
@@ -412,7 +417,7 @@ export default function GettingStarted({ user, baseUrl, items, refresh, remember
                         </button>
                       </div>
                       {base ? <AgentSetup base={base} email={user.email} userId={user.id} /> : <p className="m-0">Server URL unavailable. Reload to retry or try the sample without an agent.</p>}
-                      <div role="status"><AccountChecks status={status} /></div>
+                      <div role="status" className="min-h-[4.5rem]"><AccountChecks status={status} /></div>
                       <div className="flex flex-wrap gap-2 pt-1">
                         <button type="button" className={button} onClick={retry}>Check again</button>
                         <button type="button" className={primary} onClick={() => { remember(); setStep(1); }}>
