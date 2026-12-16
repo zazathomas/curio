@@ -7,6 +7,7 @@ Curio supports pluggable authentication behind one internal `users` table (keyed
 - [Local Dev Mode (`AUTH_MODE=local`)](#local-dev-mode-auth_modelocal)
 - [Magic Links (`AUTH_MODE=magic_link`)](#magic-links-auth_modemagic_link)
 - [OIDC / SSO (`AUTH_MODE=oidc` or `hybrid`)](#oidc--sso-auth_modeoidc-or-hybrid)
+  - [OIDC Group Claims](#oidc-group-claims)
   - [Okta Example](#okta-example)
   - [Keycloak Example](#keycloak-example)
 - [External Identity & Gateway Auth Plugins (`AUTH_MODE=plugin`)](#external-identity--gateway-auth-plugins-auth_modeplugin)
@@ -88,7 +89,24 @@ OPERATOR_EMAILS=admin@example.com
 
 - Register **`${BASE_URL}/auth/oidc/callback`** as the redirect URI in your identity provider.
 - Curio verifies the ID token and `email_verified`, maps the normalized email to `users` (or verified `user_aliases`), activates pending email grants, and creates a server-side session. If your IdP omits the `email_verified` claim from its ID tokens, set `OIDC_REQUIRE_EMAIL_VERIFIED=false` (an explicit `email_verified: false` is still rejected).
-- Native OIDC requests `openid email profile` and maps `email`, `email_verified`, and `name`. To sync IdP groups automatically, pair OIDC with **SCIM 2.0** (see [Email Aliases & SCIM 2.0 Provisioning](#email-aliases--scim-20-provisioning)) or manage groups in `/admin`.
+- Native OIDC requests `openid email profile` and maps `email`, `email_verified`, and `name`. Groups can be synced from OIDC claims (see [OIDC Group Claims](#oidc-group-claims)), paired with **SCIM 2.0** (see [Email Aliases & SCIM 2.0 Provisioning](#email-aliases--scim-20-provisioning)), or managed in `/admin`.
+
+### OIDC Group Claims
+
+Deployments using `AUTH_MODE=oidc` or `hybrid` can sync IdP groups without SCIM:
+
+| Variable | Default | Purpose |
+|---|---|---|
+| `OIDC_SCOPES` | `openid email profile` | Space/comma-separated scopes requested at sign-in. When `OIDC_GROUP_PATTERNS` is set, Curio automatically adds `groups` unless `OIDC_SCOPES` is set explicitly. |
+| `OIDC_GROUP_CLAIM` | `groups` | ID token claim carrying the user's group names (array of strings). |
+| `OIDC_GROUP_PATTERNS` | empty | Comma- or newline-separated allowlist of group names to sync. Empty disables OIDC group sync. |
+| `OIDC_FETCH_USERINFO` | `true` | When the group claim is absent from the ID token, query the IdP's UserInfo endpoint for it. |
+
+Patterns match the full group name case-insensitively: a glob such as `curio-*` (with `*`, `?`, and `[...]`), or a `/regex/[i]` pattern such as `/^eng-(platform|web)$/i`. Regex patterns are compiled and validated at startup with ReDoS guards; an invalid pattern fails startup.
+
+Incoming group names must also pass Curio's strict group name rule (`^[a-z0-9][a-z0-9 _.-]{0,63}$/i`). Invalid claim values are skipped without logging the raw claim string.
+
+Matching groups are synced on every OIDC login, including the first sign-in, **before** the session is created. New groups are auto-created with `source: "oidc"`; operators can also pre-create `oidc` groups in **Operator → Groups** (or `POST /api/v1/admin/groups`) so artifacts and folders shared to a group are accessible on a member's very first login. On later logins, memberships for `oidc`-sourced groups that no longer match are removed and their live streams are revoked immediately (within 1 s), matching the grant revocation guarantee. `local`, `scim`, and `plugin` groups and memberships are never modified by OIDC sync.
 
 ### Okta Example
 
@@ -107,7 +125,7 @@ OIDC_CLIENT_SECRET=...
 OPERATOR_EMAILS=admin@company.com
 ```
 
-Okta emits `email_verified: true` by default on the default authorization server. For group-based sharing, enable **SCIM 2.0** provisioning on the Okta app pointing at `${BASE_URL}/scim/v2`.
+Okta emits `email_verified: true` by default on the default authorization server. For group-based sharing, either enable **SCIM 2.0** provisioning on the Okta app pointing at `${BASE_URL}/scim/v2`, or configure `OIDC_GROUP_PATTERNS` (and add a `groups` claim mapping to your authorization server).
 
 ### Keycloak Example
 
@@ -314,6 +332,7 @@ The same sweep drops any **verified alias** in the added domain (`ssoAliasesRemo
 ## Email Aliases & SCIM 2.0 Provisioning
 
 - **Email Aliases (`AUTH-5`)**: Users can add and verify secondary emails in **Settings → Email aliases**. Grants targeting any verified alias attach to the same `user_id`, and personal KV storage stays bound to `user_id`.
+- **OIDC group sync (`AC-7`)**: `OIDC_GROUP_PATTERNS`, `OIDC_GROUP_CLAIM`, and `OIDC_SCOPES` sync matching IdP groups on every sign-in into `oidc`-sourced groups, without disturbing `local`, `scim`, or `plugin` groups. See [OIDC Group Claims](#oidc-group-claims).
 - **SCIM 2.0 (`AC-7`)**: Mint a SCIM bearer token in **Operator → Groups & SCIM** and point your IdP (Okta, Entra ID, Authentik) at `${BASE_URL}/scim/v2`:
   - `GET /scim/v2/ServiceProviderConfig`
   - `GET/POST/PUT/PATCH/DELETE /scim/v2/Users` (deactivating a user immediately revokes sessions, tokens, pending invites, and group memberships)
