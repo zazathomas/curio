@@ -1,5 +1,5 @@
-import { Component, lazy, Suspense, type ErrorInfo, type ReactNode, useCallback, useEffect, useMemo, useState } from 'react';
-import { Navigate, Route, Routes, useNavigate, useParams } from 'react-router-dom';
+import { Component, lazy, Suspense, type ErrorInfo, type ReactNode, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Navigate, Route, Routes, useLocation, useNavigate, useParams } from 'react-router-dom';
 import { api, type MeResponse } from './lib/api';
 import { Layout, type Branding } from './components/Layout';
 import { ToastProvider } from './components/ToastProvider';
@@ -20,15 +20,25 @@ const loadSettingsPage = () => import('./pages/SettingsPage').then((m) => ({ def
 const loadAdminPage = () => import('./pages/AdminPage').then((m) => ({ default: m.AdminPage }));
 const loadConfirmActionPage = () => import('./pages/ConfirmActionPage').then((m) => ({ default: m.ConfirmActionPage }));
 
+const loadReviewInboxPage = () =>
+  import('./pages/ReviewInboxPage').then((m) => ({ default: m.ReviewInboxPage }));
+
 const SignInPage = lazy(loadSignInPage);
 const ArtifactPage = lazy(loadArtifactPage);
 const HistoryPage = lazy(loadHistoryPage);
 const SettingsPage = lazy(loadSettingsPage);
 const AdminPage = lazy(loadAdminPage);
 const ConfirmActionPage = lazy(loadConfirmActionPage);
-const ReviewInboxPage = lazy(() =>
-  import('./pages/ReviewInboxPage').then((m) => ({ default: m.ReviewInboxPage })),
-);
+const ReviewInboxPage = lazy(loadReviewInboxPage);
+
+function once(preload: () => unknown): () => void {
+  let started = false;
+  return () => {
+    if (started) return;
+    started = true;
+    void preload();
+  };
+}
 
 let artifactPreloaded = false;
 /** Warm the ArtifactPage chunk on hover/focus from gallery links so navigation feels instant. */
@@ -38,20 +48,26 @@ export function preloadArtifactPage(): void {
   void loadArtifactPage();
 }
 
+/** Per-route chunk preloaders for hover/focus warming from the shell navigation. */
+export const preloadHistoryPage = once(loadHistoryPage);
+export const preloadSettingsPage = once(loadSettingsPage);
+export const preloadAdminPage = once(loadAdminPage);
+export const preloadConfirmActionPage = once(loadConfirmActionPage);
+export const preloadSignInPage = once(loadSignInPage);
+export const preloadReviewInboxPage = once(loadReviewInboxPage);
+
 const ROUTE_PRELOADERS: readonly [RegExp, () => unknown][] = [
-  [/^\/a\/[^/]+\/history\/?$/, loadHistoryPage],
+  [/^\/a\/[^/]+\/history\/?$/, preloadHistoryPage],
   [/^\/a\/[^/]+/, preloadArtifactPage],
-  [/^\/settings(?:\/|$)/, loadSettingsPage],
-  [/^\/admin(?:\/|$)/, loadAdminPage],
-  [/^\/(?:inbox|confirmations)(?:\/|$)/, () => import('./pages/ReviewInboxPage')],
-  [/^\/confirm\//, loadConfirmActionPage],
-  [/^\/auth\//, loadSignInPage],
+  [/^\/settings(?:\/|$)/, preloadSettingsPage],
+  [/^\/admin(?:\/|$)/, preloadAdminPage],
+  [/^\/(?:inbox|confirmations)(?:\/|$)/, preloadReviewInboxPage],
+  [/^\/confirm\//, preloadConfirmActionPage],
+  [/^\/auth\//, preloadSignInPage],
 ];
 
 /** Kick off the matched lazy route chunk immediately alongside `api.me()` to eliminate waterfalling. */
-function preloadCurrentRouteChunk(): void {
-  if (typeof window === 'undefined') return;
-  const pathname = window.location.pathname;
+export function preloadRouteChunk(pathname: string): void {
   for (const [pattern, preload] of ROUTE_PRELOADERS) {
     if (pattern.test(pathname)) {
       preload();
@@ -59,7 +75,8 @@ function preloadCurrentRouteChunk(): void {
     }
   }
 }
-preloadCurrentRouteChunk();
+
+if (typeof window !== 'undefined') preloadRouteChunk(window.location.pathname);
 
 function ArtifactRoute({ me }: { me: MeResponse | null }) {
   const { slug = '' } = useParams<{ slug: string }>();
@@ -72,13 +89,33 @@ export interface SessionState {
   refresh: () => Promise<void>;
 }
 
-class AppErrorBoundary extends Component<
-  { authenticated: boolean; children: ReactNode },
-  { hasError: boolean }
-> {
-  override state = { hasError: false };
+interface AppErrorBoundaryProps {
+  authenticated: boolean;
+  /** `${location.pathname}${location.search}`: a new destination clears a previous crash. */
+  resetKey: string;
+  children: ReactNode;
+}
 
-  static getDerivedStateFromError(): { hasError: boolean } {
+interface AppErrorBoundaryState {
+  hasError: boolean;
+  resetKey: string;
+}
+
+export class AppErrorBoundary extends Component<AppErrorBoundaryProps, AppErrorBoundaryState> {
+  override state: AppErrorBoundaryState = { hasError: false, resetKey: '' };
+
+  /** Reset on navigation (pathname or query) in the same render pass, without remounting the shell. */
+  static getDerivedStateFromProps(
+    props: AppErrorBoundaryProps,
+    state: AppErrorBoundaryState,
+  ): Partial<AppErrorBoundaryState> | null {
+    if (props.resetKey !== state.resetKey) {
+      return { resetKey: props.resetKey, hasError: false };
+    }
+    return null;
+  }
+
+  static getDerivedStateFromError(): Partial<AppErrorBoundaryState> {
     return { hasError: true };
   }
 
@@ -103,29 +140,44 @@ class AppErrorBoundary extends Component<
   }
 }
 
+function RoutedErrorBoundary({ authenticated, children }: { authenticated: boolean; children: ReactNode }) {
+  const location = useLocation();
+  return (
+    <AppErrorBoundary authenticated={authenticated} resetKey={`${location.pathname}${location.search}`}>
+      {children}
+    </AppErrorBoundary>
+  );
+}
+
 export function App() {
   const [me, setMe] = useState<MeResponse | null>(null);
   const [baseUrl, setBaseUrl] = useState<string>();
   const [branding, setBranding] = useState<Branding | undefined>(undefined);
   const [loading, setLoading] = useState(true);
   const navigate = useNavigate();
+  const refreshSeqRef = useRef(0);
 
   const refresh = useCallback(async () => {
+    const seq = ++refreshSeqRef.current;
     // UI-UX U2: branding is public metadata; fetch in parallel without blocking route render.
     void api
       .authConfig()
       .then((authConfig) => {
+        if (seq !== refreshSeqRef.current) return;
         setBaseUrl(authConfig.base_url);
-        if (authConfig?.branding) setBranding(authConfig.branding);
+        // Clear branding when the server omits it so stale customization never lingers.
+        setBranding(authConfig?.branding ?? undefined);
       })
       .catch(() => null);
     try {
       const session = await api.me();
+      if (seq !== refreshSeqRef.current) return;
       setMe(session);
     } catch {
+      if (seq !== refreshSeqRef.current) return;
       setMe({ authenticated: false, auth_mode: 'magic_link' });
     } finally {
-      setLoading(false);
+      if (seq === refreshSeqRef.current) setLoading(false);
     }
   }, []);
 
@@ -173,7 +225,7 @@ export function App() {
             </div>
           ) : (
             <Layout me={user} authSource={me?.auth_source} branding={branding} onSignOut={user ? onSignOut : undefined}>
-              <AppErrorBoundary authenticated={Boolean(me?.authenticated)}>
+              <RoutedErrorBoundary authenticated={Boolean(me?.authenticated)}>
                 <Suspense fallback={<SkeletonPage />}>
                   <Routes>
                     <Route path="/" element={<GalleryPage key={me?.user?.id} me={me} baseUrl={baseUrl} />} />
@@ -193,7 +245,7 @@ export function App() {
                     <Route path="*" element={<ErrorPage status={404} authenticated={Boolean(me?.authenticated)} />} />
                   </Routes>
                 </Suspense>
-              </AppErrorBoundary>
+              </RoutedErrorBoundary>
             </Layout>
           )}
           <ShortcutsModal />

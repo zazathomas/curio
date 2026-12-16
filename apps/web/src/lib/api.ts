@@ -50,12 +50,17 @@ async function requestFile(path: string, body: unknown): Promise<{ blob: Blob; f
   return { blob: await response.blob(), filename };
 }
 
-async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
+async function request<T>(path: string, init: RequestInit = {}, signal?: AbortSignal): Promise<T> {
   const headers = new Headers(init.headers);
   if (init.body && typeof init.body === 'string' && !headers.has('content-type')) {
     headers.set('content-type', 'application/json');
   }
-  const response = await fetch(path, { ...init, headers, credentials: 'same-origin' });
+  const response = await fetch(path, {
+    ...init,
+    headers,
+    credentials: 'same-origin',
+    ...(signal ? { signal } : {}),
+  });
   if (response.status === 204) return undefined as T;
   const contentType = response.headers.get('content-type') ?? '';
   const payload = contentType.includes('application/json')
@@ -644,6 +649,16 @@ export interface AuditVerifyResponse {
   actual_prev_hash?: string | null;
 }
 
+/** `GET /api/v1/workspace/counts`: the nav-rail filter counts in one response. */
+export interface WorkspaceCountsResponse {
+  all: number;
+  starred: number;
+  templates: number;
+  shared: number;
+  review: number;
+  pending_confirmations: number;
+}
+
 const RENDER_DOC_PREFETCH_TTL_MS = 5_000;
 const prefetchedRenderDocs = new Map<string, { promise: Promise<RenderDoc>; expiresAt: number }>();
 
@@ -713,21 +728,24 @@ export const api = {
     request('/auth/local-login', { method: 'POST', body: JSON.stringify(email ? { email } : {}) }),
   logout: (): Promise<{ ok: boolean }> => request('/auth/logout', { method: 'POST' }),
 
-  listArtifacts: (params: {
-    scope: 'mine' | 'shared' | 'public' | 'session' | 'folder' | 'templates';
-    /** M27 template category filter (scope=templates). */
-    category?: string;
-    query?: string;
-    type?: string;
-    tag?: string;
-    starred?: boolean;
-    needs_review?: boolean;
-    include_preview?: boolean;
-    folder_id?: string;
-    limit?: number;
-    offset?: number;
-    cursor?: string | null;
-  }): Promise<{ artifacts: ArtifactSummary[]; next_cursor: string | null; total?: number }> => {
+  listArtifacts: (
+    params: {
+      scope: 'mine' | 'shared' | 'public' | 'session' | 'folder' | 'templates';
+      /** M27 template category filter (scope=templates). */
+      category?: string;
+      query?: string;
+      type?: string;
+      tag?: string;
+      starred?: boolean;
+      needs_review?: boolean;
+      include_preview?: boolean;
+      folder_id?: string;
+      limit?: number;
+      offset?: number;
+      cursor?: string | null;
+    },
+    signal?: AbortSignal,
+  ): Promise<{ artifacts: ArtifactSummary[]; next_cursor: string | null; total?: number }> => {
     const search = new URLSearchParams({ scope: params.scope });
     if (params.query) search.set('query', params.query);
     if (params.type) search.set('type', params.type);
@@ -740,8 +758,11 @@ export const api = {
     if (params.limit) search.set('limit', String(params.limit));
     if (params.offset !== undefined) search.set('offset', String(params.offset));
     if (params.cursor) search.set('cursor', params.cursor);
-    return request(`/api/v1/artifacts?${search.toString()}`);
+    return request(`/api/v1/artifacts?${search.toString()}`, {}, signal);
   },
+  /** Nav-rail counts: one authenticated request instead of per-scope list/inbox storms. */
+  workspaceCounts: (signal?: AbortSignal): Promise<WorkspaceCountsResponse> =>
+    request('/api/v1/workspace/counts', {}, signal),
 
   folders: (): Promise<{ folders: FolderView[] }> => request('/api/v1/folders'),
   createFolder: (input: { name: string; parent_id?: string | null }): Promise<{ folder: FolderView }> =>

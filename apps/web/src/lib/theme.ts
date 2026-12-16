@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useSyncExternalStore } from 'react';
 
 /** Theme preference stored in localStorage and applied pre-paint by theme-boot.js. */
 export type ThemePreference = 'system' | 'light' | 'dark' | 'high-contrast';
@@ -8,6 +8,7 @@ export type ResolvedTheme = 'light' | 'dark' | 'high-contrast';
 
 export const THEME_STORAGE_KEY = 'curio:theme';
 const THEME_CHANGE_EVENT = 'curio:theme-change';
+const SYSTEM_DARK_QUERY = '(prefers-color-scheme: dark)';
 
 const VALID_PREFERENCES: readonly ThemePreference[] = ['system', 'light', 'dark', 'high-contrast'];
 
@@ -49,14 +50,132 @@ export function readStoredPreference(): ThemePreference {
 }
 
 function systemPrefersDark(): boolean {
-  return window.matchMedia('(prefers-color-scheme: dark)').matches;
+  try {
+    return typeof window !== 'undefined' && typeof window.matchMedia === 'function'
+      ? window.matchMedia(SYSTEM_DARK_QUERY).matches
+      : false;
+  } catch {
+    return false;
+  }
 }
 
 /** Apply the resolved theme to <html> and keep <meta name="theme-color"> in sync. */
 export function applyResolvedTheme(theme: ResolvedTheme): void {
+  if (typeof document === 'undefined') return;
   document.documentElement.dataset.theme = theme;
   const meta = document.querySelector('meta[name="theme-color"]');
   if (meta) meta.setAttribute('content', THEME_META_COLORS[theme] ?? THEME_META_COLORS.dark);
+}
+
+export interface ThemeSnapshot {
+  /** The stored preference ("system" follows the OS setting). */
+  preference: ThemePreference;
+  /** The theme currently rendered. */
+  resolved: ResolvedTheme;
+}
+
+function resolveTheme(preference: ThemePreference, dark: boolean): ResolvedTheme {
+  return preference === 'system' ? (dark ? 'dark' : 'light') : preference;
+}
+
+/*
+ * One module-level store owns every theme listener (localStorage `storage`,
+ * `curio:theme-change`, and the prefers-color-scheme media query). Consumers subscribe
+ * through useSyncExternalStore and share one referentially stable snapshot.
+ */
+let snapshot: ThemeSnapshot | null = null;
+let systemDark: boolean | null = null;
+let listenersAttached = false;
+const listeners = new Set<() => void>();
+
+function computeSnapshot(): ThemeSnapshot {
+  if (systemDark === null) systemDark = systemPrefersDark();
+  const preference = readStoredPreference();
+  return { preference, resolved: resolveTheme(preference, systemDark) };
+}
+
+/** Current theme snapshot. Stable between actual preference/resolution changes. */
+export function getThemeSnapshot(): ThemeSnapshot {
+  if (!snapshot) snapshot = computeSnapshot();
+  return snapshot;
+}
+
+function notify(): void {
+  for (const listener of [...listeners]) listener();
+}
+
+function syncFromEnvironment(shouldNotify: boolean): void {
+  const previous = snapshot;
+  const next = computeSnapshot();
+  if (previous && previous.preference === next.preference && previous.resolved === next.resolved) {
+    snapshot = previous;
+    return;
+  }
+  snapshot = next;
+  applyResolvedTheme(next.resolved);
+  if (shouldNotify) notify();
+}
+
+function attachListeners(): void {
+  if (listenersAttached || typeof window === 'undefined') return;
+  listenersAttached = true;
+
+  let media: MediaQueryList | null = null;
+  try {
+    media = typeof window.matchMedia === 'function' ? window.matchMedia(SYSTEM_DARK_QUERY) : null;
+  } catch {
+    media = null;
+  }
+  systemDark = media ? media.matches : false;
+  if (media) {
+    media.addEventListener('change', (event: MediaQueryListEvent) => {
+      systemDark = event.matches;
+      syncFromEnvironment(true);
+    });
+  }
+
+  window.addEventListener('storage', (event: StorageEvent) => {
+    if (event.key !== null && event.key !== THEME_STORAGE_KEY) return;
+    syncFromEnvironment(true);
+  });
+  window.addEventListener(THEME_CHANGE_EVENT, () => {
+    syncFromEnvironment(true);
+  });
+}
+
+/** Subscribe to the shared theme store (useSyncExternalStore contract). */
+export function subscribeTheme(listener: () => void): () => void {
+  listeners.add(listener);
+  attachListeners();
+  // Re-sync in case the OS or another tab changed the theme before this subscriber mounted.
+  if (snapshot) syncFromEnvironment(true);
+  else {
+    snapshot = computeSnapshot();
+    applyResolvedTheme(snapshot.resolved);
+  }
+  return () => {
+    listeners.delete(listener);
+  };
+}
+
+/** Persist a preference, apply it immediately, and notify same-tab listeners. */
+export function setThemePreference(next: ThemePreference): void {
+  if (!isValidPreference(next)) return;
+  attachListeners();
+  try {
+    window.localStorage.setItem(THEME_STORAGE_KEY, next);
+  } catch {
+    /* Storage unavailable: still apply it for this tab. */
+  }
+  if (systemDark === null) systemDark = systemPrefersDark();
+  const resolved = resolveTheme(next, systemDark);
+  if (!snapshot || snapshot.preference !== next || snapshot.resolved !== resolved) {
+    snapshot = { preference: next, resolved };
+    applyResolvedTheme(resolved);
+    notify();
+  }
+  // Preserve the window contract for non-React listeners.
+  if (typeof window !== 'undefined') window.dispatchEvent(new CustomEvent(THEME_CHANGE_EVENT));
 }
 
 export interface UseThemeResult {
@@ -72,59 +191,10 @@ export interface UseThemeResult {
  * Theme state for the appearance switcher (UI-UX U1).
  *
  * theme-boot.js applies the stored preference before first paint; this hook keeps
- * React state in sync, follows OS changes while on "system", and mirrors changes made
- * in other tabs via the `storage` event.
+ * React state in sync through the shared external store, follows OS changes while on
+ * "system", and mirrors changes made in other tabs via the `storage` event.
  */
 export function useTheme(): UseThemeResult {
-  const [preference, setPreferenceState] = useState<ThemePreference>(() => readStoredPreference());
-  const [systemDark, setSystemDark] = useState<boolean>(() => systemPrefersDark());
-
-  // Follow the OS light/dark setting while the preference is "system".
-  useEffect(() => {
-    const media = window.matchMedia('(prefers-color-scheme: dark)');
-    const onChange = (event: MediaQueryListEvent): void => setSystemDark(event.matches);
-    media.addEventListener('change', onChange);
-    return () => media.removeEventListener('change', onChange);
-  }, []);
-
-  // Cross-tab and same-tab sync: another tab or another useTheme() consumer
-  // writing the theme preference updates this instance live.
-  useEffect(() => {
-    const onStorage = (event: StorageEvent): void => {
-      if (event.key !== THEME_STORAGE_KEY) return;
-      setPreferenceState(readStoredPreference());
-    };
-    const onThemeChange = (): void => {
-      setPreferenceState(readStoredPreference());
-    };
-    window.addEventListener('storage', onStorage);
-    window.addEventListener(THEME_CHANGE_EVENT, onThemeChange);
-    return () => {
-      window.removeEventListener('storage', onStorage);
-      window.removeEventListener(THEME_CHANGE_EVENT, onThemeChange);
-    };
-  }, []);
-
-  const resolved: ResolvedTheme = useMemo(
-    () => (preference === 'system' ? (systemDark ? 'dark' : 'light') : preference),
-    [preference, systemDark],
-  );
-
-  // Keep the DOM in sync with the resolved theme (boot script already did the first one).
-  useEffect(() => {
-    applyResolvedTheme(resolved);
-  }, [resolved]);
-
-  const setPreference = useCallback((next: ThemePreference) => {
-    if (!isValidPreference(next)) return;
-    try {
-      window.localStorage.setItem(THEME_STORAGE_KEY, next);
-    } catch {
-      /* Storage unavailable: still apply it for this tab. */
-    }
-    setPreferenceState(next);
-    window.dispatchEvent(new CustomEvent(THEME_CHANGE_EVENT));
-  }, []);
-
-  return { preference, resolved, setPreference };
+  const current = useSyncExternalStore(subscribeTheme, getThemeSnapshot, getThemeSnapshot);
+  return { preference: current.preference, resolved: current.resolved, setPreference: setThemePreference };
 }

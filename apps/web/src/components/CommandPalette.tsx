@@ -133,47 +133,14 @@ export function CommandPaletteProvider({ children }: { children: ReactNode }) {
   const storeRef = useRef<CommandStore | null>(null);
   if (!storeRef.current) storeRef.current = createCommandStore();
   const store = storeRef.current;
+  const [open, setOpen] = useState(false);
 
   // Keep the context value permanently stable so registering page commands or typing in
   // the palette never re-renders the wrapped application tree.
   const setCommands = useCallback<SetCommands>((actions) => store.set(actions), [store]);
+  const close = useCallback(() => setOpen(false), []);
 
-  return (
-    <CommandListContext.Provider value={setCommands}>
-      {children}
-      <CommandPaletteDialog store={store} />
-    </CommandListContext.Provider>
-  );
-}
-
-function CommandPaletteDialog({ store }: { store: CommandStore }) {
-  const navigate = useNavigate();
-  const { setPreference } = useTheme();
-  const [open, setOpen] = useState(false);
-  const [commands, setCommands] = useState<CommandAction[]>(() => store.get());
-  const [query, setQuery] = useState('');
-  const [artifacts, setArtifacts] = useState<ArtifactSummary[]>([]);
-  const [searching, setSearching] = useState(false);
-  const [recents, setRecents] = useState<RecentArtifact[]>(() => readRecents());
-  const [activeIndex, setActiveIndex] = useState(0);
-  const listRef = useRef<HTMLDivElement | null>(null);
-
-  useEffect(() => {
-    setCommands(store.get());
-    return store.subscribe(() => setCommands(store.get()));
-  }, [store]);
-
-  const openArtifact = useCallback(
-    (slug: string, title: string) => {
-      rememberArtifact(slug, title);
-      setRecents(readRecents());
-      setOpen(false);
-      navigate(`/a/${slug}`);
-    },
-    [navigate],
-  );
-
-  /* Keyboard + header trigger. */
+  /* Keyboard + header trigger live outside the dialog so closing unmounts its tree. */
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent): void => {
       if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'k') {
@@ -195,42 +162,71 @@ function CommandPaletteDialog({ store }: { store: CommandStore }) {
     };
   }, []);
 
-  /* Reset the query whenever the palette opens. */
-  useEffect(() => {
-    if (open) {
-      setQuery('');
-      setActiveIndex(0);
-    }
-  }, [open]);
+  return (
+    <CommandListContext.Provider value={setCommands}>
+      {children}
+      {open ? <CommandPaletteDialog store={store} onClose={close} /> : null}
+    </CommandListContext.Provider>
+  );
+}
 
-  /* Debounced artifact search (authenticated users only). */
+function CommandPaletteDialog({ store, onClose }: { store: CommandStore; onClose: () => void }) {
+  const navigate = useNavigate();
+  const { setPreference } = useTheme();
+  const [commands, setCommands] = useState<CommandAction[]>(() => store.get());
+  const [query, setQuery] = useState('');
+  const [artifacts, setArtifacts] = useState<ArtifactSummary[]>([]);
+  const [searching, setSearching] = useState(false);
+  // Mounted fresh on every open, so recents are re-read from localStorage each time.
+  const [recents, setRecents] = useState<RecentArtifact[]>(() => readRecents());
+  const [activeIndex, setActiveIndex] = useState(0);
+  const listRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    setCommands(store.get());
+    return store.subscribe(() => setCommands(store.get()));
+  }, [store]);
+
+  const openArtifact = useCallback(
+    (slug: string, title: string) => {
+      rememberArtifact(slug, title);
+      setRecents(readRecents());
+      onClose();
+      navigate(`/a/${slug}`);
+    },
+    [navigate, onClose],
+  );
+
+  /* Debounced artifact search (authenticated users only), aborting superseded requests. */
   useEffect(() => {
     const trimmed = query.trim();
-    if (!open || trimmed.length === 0) {
+    if (trimmed.length === 0) {
       setArtifacts([]);
       setSearching(false);
       return;
     }
+    const controller = new AbortController();
     let cancelled = false;
     setSearching(true);
     const timer = window.setTimeout(() => {
       void api
-        .listArtifacts({ scope: 'mine', query: trimmed, limit: 8 })
+        .listArtifacts({ scope: 'mine', query: trimmed, limit: 8 }, controller.signal)
         .then((result) => {
-          if (!cancelled) setArtifacts(result.artifacts);
+          if (!cancelled && !controller.signal.aborted) setArtifacts(result.artifacts);
         })
         .catch(() => {
-          if (!cancelled) setArtifacts([]);
+          if (!cancelled && !controller.signal.aborted) setArtifacts([]);
         })
         .finally(() => {
-          if (!cancelled) setSearching(false);
+          if (!cancelled && !controller.signal.aborted) setSearching(false);
         });
     }, 150);
     return () => {
       cancelled = true;
       window.clearTimeout(timer);
+      controller.abort();
     };
-  }, [open, query]);
+  }, [query]);
 
   const items = useMemo<PaletteItem[]>(() => {
     const list: PaletteItem[] = [];
@@ -275,18 +271,18 @@ function CommandPaletteDialog({ store }: { store: CommandStore }) {
     ];
     for (const nav of navigation) {
       const item = { id: `nav:${nav.to}`, group: 'Navigation', label: nav.label, keywords: nav.keywords };
-      if (matches(item)) list.push({ ...item, run: () => (setOpen(false), navigate(nav.to)) });
+      if (matches(item)) list.push({ ...item, run: () => (onClose(), navigate(nav.to)) });
     }
 
     for (const theme of THEME_PREFERENCES) {
       const item = { id: `theme:${theme.value}`, group: 'Appearance', label: theme.label, keywords: 'theme dark light contrast system' };
       if (matches(item)) {
-        list.push({ ...item, run: () => (setOpen(false), setPreference(theme.value)) });
+        list.push({ ...item, run: () => (onClose(), setPreference(theme.value)) });
       }
     }
 
     return list;
-  }, [commands, query, artifacts, recents, navigate, openArtifact, setPreference]);
+  }, [commands, query, artifacts, recents, navigate, openArtifact, onClose, setPreference]);
 
   /* Keep the active index valid as the list changes. */
   useEffect(() => {
@@ -322,15 +318,15 @@ function CommandPaletteDialog({ store }: { store: CommandStore }) {
   /* Scroll the active option into view. */
   useEffect(() => {
     const list = listRef.current;
-    if (!list || !open) return;
+    if (!list) return;
     const active = list.querySelector('[aria-selected="true"]');
     active?.scrollIntoView({ block: 'nearest' });
-  }, [activeIndex, open]);
+  }, [activeIndex]);
 
   let lastGroup = '';
 
   return (
-    <Dialog.Root open={open} onOpenChange={setOpen}>
+    <Dialog.Root open onOpenChange={(next) => { if (!next) onClose(); }}>
         <Dialog.Portal>
           <Dialog.Overlay className="curio-overlay-in fixed inset-0 z-50 bg-black/40" />
           <Dialog.Content

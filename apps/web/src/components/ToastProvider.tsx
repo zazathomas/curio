@@ -57,6 +57,8 @@ const TONE_ICON: Record<ToastTone, string> = {
 };
 
 const DEFAULT_DURATION_MS = 6000;
+/** Cap the stack so a burst cannot bury the page in overlays; oldest evicted first. */
+export const MAX_STACKED_TOASTS = 5;
 
 export function ToastProvider({ children }: { children: ReactNode }) {
   const pushRef = useRef<PushToast | null>(null);
@@ -87,7 +89,10 @@ function ToastViewport({ pushRef }: { pushRef: RefObject<PushToast | null> }) {
         action: options.action,
         durationMs: options.durationMs ?? DEFAULT_DURATION_MS,
       };
-      setToasts((current) => [...current, item]);
+      setToasts((current) => {
+        const next = [...current, item];
+        return next.length > MAX_STACKED_TOASTS ? next.slice(next.length - MAX_STACKED_TOASTS) : next;
+      });
     };
     return () => {
       pushRef.current = null;
@@ -120,12 +125,29 @@ function ToastRow({ toast, onDismiss }: { toast: ToastItem; onDismiss: (id: numb
   useEffect(() => {
     if (toast.durationMs <= 0) return;
     if (paused) {
-      remainingRef.current = Math.max(0, remainingRef.current - (Date.now() - startedAtRef.current));
+      return;
+    }
+    const remaining = Math.max(0, remainingRef.current);
+    if (remaining <= 0) {
+      onDismiss(toast.id);
       return;
     }
     startedAtRef.current = Date.now();
-    const timer = window.setTimeout(() => onDismiss(toast.id), remainingRef.current);
-    return () => window.clearTimeout(timer);
+    const timer = window.setTimeout(() => {
+      startedAtRef.current = 0;
+      remainingRef.current = 0;
+      onDismiss(toast.id);
+    }, remaining);
+    return () => {
+      window.clearTimeout(timer);
+      // Stop the clock once on cleanup (pause, duration change, or unmount), so repeated
+      // hover/focus transitions never subtract the same interval twice.
+      if (startedAtRef.current > 0) {
+        const elapsed = Math.max(0, Date.now() - startedAtRef.current);
+        remainingRef.current = Math.max(0, remainingRef.current - elapsed);
+        startedAtRef.current = 0;
+      }
+    };
   }, [paused, toast.id, toast.durationMs, onDismiss]);
 
   const tone = toast.tone;

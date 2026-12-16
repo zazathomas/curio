@@ -529,6 +529,8 @@ samp {
 .btn-primary:hover:not(:disabled) {
   filter: brightness(1.13);
   box-shadow: 0 3px 10px #18252a16;
+  /* Hover paint is applied once: never transition filter/box-shadow on the primary CTA. */
+  transition-property: background-color, border-color, color, transform;
 }
 
 .btn-soft {
@@ -720,9 +722,8 @@ kbd {
 }
 
 .curio-lift {
-  transition:
-    box-shadow 0.2s ease,
-    transform 0.2s ease;
+  /* Animate only the compositor-friendly transform; the hover shadow paints once. */
+  transition: transform 0.2s ease;
 }
 
 .curio-lift:hover {
@@ -1020,6 +1021,8 @@ html.curio-focus [data-testid='artifact-frame'] {
     transition-duration: 0.01ms !important;
     transition-delay: 0ms !important;
     scroll-behavior: auto !important;
+    backdrop-filter: none !important;
+    filter: none !important;
   }
 
   /* Belt and braces: the named motion utilities are switched off outright. */
