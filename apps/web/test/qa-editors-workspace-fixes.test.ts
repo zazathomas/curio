@@ -27,9 +27,11 @@ import { pipeTableRowKind } from '../src/components/editors/pipeTableDecorations
 
 /**
  * QA pass for the web lane (Markdown/TipTap, deep links, CSV, workspace chrome and the sandbox
- * frame). Behaviour lives in exported helpers and is exercised directly; wiring that only exists
- * inside a React render tree is pinned as a source-level invariant, in the style of
- * `ui-bugs-regression.test.ts`, and each assertion names the line that would bring the bug back.
+ * frame). Behaviour lives in exported helpers and is exercised directly, except for the unique
+ * render-token redaction wiring in `SandboxFrame` (not covered elsewhere). The UI wiring is
+ * covered by the browser suite (`e2e/csv-editor.spec.ts`, `e2e/anchors.spec.ts`,
+ * `e2e/deep-links.spec.ts`, `e2e/markdown-elements.spec.ts`, `e2e/viewer-critical-path.spec.ts`,
+ * `e2e/refined-workspace.spec.ts`).
  */
 
 const webRoot = fileURLToPath(new URL('..', import.meta.url));
@@ -107,61 +109,8 @@ describe('CSV column sort and row filter', () => {
     expect(isNumericCell(' 8 ')).toBe(true);
   });
 
-  it('renders a per-column sort control next to the preserved column and row test ids', () => {
-    const viewer = read('src/components/viewers/index.tsx');
-    expect(viewer).toContain('data-testid={`csv-sort-${excelColumnLabel(index)}`}');
-    expect(viewer).toContain('data-testid="csv-filter"');
-    expect(viewer).toContain('const [sort, setSort] = useState<{ column: number; direction: CsvSortDirection } | null>(null);');
-    // Ascending → descending → unsorted, per column.
-    expect(viewer).toMatch(
-      /if \(current\?\.column !== column\) return \{ column, direction: 'asc' \};\s*return current\.direction === 'asc' \? \{ column, direction: 'desc' \} : null;/,
-    );
-    // The sort button is its own target so clicking the header still selects the column.
-    expect(viewer).toMatch(
-      /data-testid=\{`csv-sort-\$\{excelColumnLabel\(index\)\}`\}\s+onClick=\{\(event\) => \{\s*event\.stopPropagation\(\);\s*cycleSort\(index\);/,
-    );
-    // Every existing deep-link/test hook survives.
-    for (const id of ['csv-sheet-viewer', 'csv-cell-ref', 'csv-copy-link']) {
-      expect(viewer).toContain(`data-testid="${id}"`);
-    }
-    expect(viewer).toContain('data-testid={`csv-col-${excelColumnLabel(index)}`}');
-    expect(viewer).toContain('data-testid="csv-row-1"');
-    expect(viewer).toContain('data-testid={`csv-row-${sheetRow + 1}`}');
-    // The visible grid is the addressed grid: addresses, values and filler rows follow the sort.
-    expect(viewer).toContain('sheetRows[anchor.row]?.[anchor.col] ??');
-    expect(viewer).toContain('{displayBody.map((row, rowIndex) => {');
-  });
-});
-
-/* ------------------------------------------------------------------ */
-/* CSV grid editor                                                     */
-/* ------------------------------------------------------------------ */
-
-describe('CSV grid editor row, column and newline handling', () => {
-  const editor = read('src/components/editors/CsvGridEditor.tsx');
-
-  it('pads a new row to the widest row instead of the header', () => {
-    expect(editor).toContain('const width = Math.max(...prev.map((row) => row.length), 1);');
-    expect(editor).not.toContain('const width = prev[0]?.length ?? 1;');
-  });
-
-  it('edits a cell that contains a newline in a textarea', () => {
-    expect(editor).toContain("const multiline = cell.includes('\\n');");
-    expect(editor).toContain('<textarea');
-    expect(editor).toContain("rows={cell.split('\\n').length}");
-    // Both controls keep the exact accessible names the header/data rows already had.
-    expect(editor).toContain('rowIndex === 0 ? `Header column ${cellIndex + 1}` : `Row ${rowIndex} column ${cellIndex + 1}`');
-  });
-
-  it('protects the header row and offers a per-column remove control', () => {
-    expect(editor).toContain('headerLocked={rowIndex === 0 && rows.length > 1}');
-    expect(editor).toMatch(/commit\(\(prev\) => \(rowIndex === 0 && prev\.length > 1 \? prev : prev\.filter/);
-    expect(editor).toContain('disabled={readOnly || headerLocked}');
-    expect(editor).toContain('data-testid={`csv-remove-col-${excelColumnLabel(index)}`}');
-    expect(editor).toContain('data-testid={`csv-remove-row-${rowIndex + 1}`}');
-    // The safe "Remove column" toolbar action stays.
-    expect(editor).toContain('Remove column');
-  });
+  // The viewer's sort control and the grid editor's row/column/newline wiring are covered by
+  // the browser suite (`e2e/csv-editor.spec.ts`, `e2e/refined-workspace.spec.ts`).
 });
 
 /* ------------------------------------------------------------------ */
@@ -188,24 +137,8 @@ describe('internal link interception while a draft is unsaved', () => {
     expect(internalNavigationPath('javascript:alert(1)', base, current)).toBeNull();
   });
 
-  it('captures the target, opens the unsaved dialog, and follows it on discard', () => {
-    const actions = read('src/pages/artifact/useArtifactEditorActions.ts');
-    expect(actions).toContain('document.addEventListener(\'click\', onCaptureClick, true);');
-    expect(actions).toContain('if (event.defaultPrevented || event.button !== 0) return;');
-    expect(actions).toContain('if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;');
-    expect(actions).toContain("if (anchor.hasAttribute('download')) return;");
-    expect(actions).toMatch(/pendingNavigationRef\.current = path;\s*setUnsavedDialogOpen\(true\);/);
-    // Discard changes leaves through the router; Keep editing forgets the captured path.
-    expect(actions).toMatch(
-      /const pending = pendingNavigationRef\.current;\s*pendingNavigationRef\.current = null;\s*setUnsavedDialogOpen\(false\);/,
-    );
-    expect(actions).toMatch(/if \(pending !== null\) \{[\s\S]{0,160}navigate\(pending\);\s*return;\s*\}/);
-    expect(actions).toContain('clearPendingNavigation,');
-    const page = read('src/pages/ArtifactPage.tsx');
-    expect(page).toContain('onClick={performExitEditMode}');
-    expect(page).toContain('data-testid="unsaved-keep-editing"');
-    expect(page).toMatch(/if \(!open\) clearPendingNavigation\(\);/);
-  });
+  // The unsaved-dialog click interception wiring is covered by the browser suite
+  // (`e2e/viewer-critical-path.spec.ts`).
 });
 
 /* ------------------------------------------------------------------ */
@@ -213,8 +146,6 @@ describe('internal link interception while a draft is unsaved', () => {
 /* ------------------------------------------------------------------ */
 
 describe('deep-link anchor re-alignment', () => {
-  const source = read('src/lib/headingAnchors.tsx');
-
   it('re-aligns only when late layout actually moved the target', () => {
     expect(anchorNeedsRealign(0, 0)).toBe(false);
     expect(anchorNeedsRealign(2, 0)).toBe(false);
@@ -222,22 +153,10 @@ describe('deep-link anchor re-alignment', () => {
     // Mermaid/KaTeX growing above the heading pushes it down; a negative drift counts too.
     expect(anchorNeedsRealign(0, 180)).toBe(true);
     expect(anchorNeedsRealign(-120, 0)).toBe(true);
+    expect(ANCHOR_REALIGN_WINDOW_MS).toBe(1500);
   });
 
-  it('watches layout for a bounded window and stops on the first reader gesture', () => {
-    expect(ANCHOR_REALIGN_WINDOW_MS).toBe(1500);
-    expect(source).toContain('const observer = new ResizeObserver(schedule);');
-    expect(source).toContain('if (container) observer.observe(container);');
-    expect(source).toContain('observer.observe(target);');
-    expect(source).toContain('const windowTimer = window.setTimeout(() => stop(), ANCHOR_REALIGN_WINDOW_MS);');
-    expect(source).toContain("const INTERACTION_EVENT_TYPES = ['wheel', 'touchstart', 'keydown', 'pointerdown'] as const;");
-    expect(source).toMatch(/for \(const type of INTERACTION_EVENT_TYPES\) \{\s*window\.addEventListener\(type, stop, true\);/);
-    expect(source).toContain('observer.disconnect();');
-    // The jump itself is unchanged, and the watch follows it.
-    expect(source).toContain("target.scrollIntoView({ block: 'start' });\n        settle(target);");
-    // A new hash (or unmount) cancels the previous watch instead of stacking promises.
-    expect(source).toContain('stopSettling?.();');
-  });
+  // The bounded layout-observer wiring is covered by the browser suite (`e2e/anchors.spec.ts`).
 });
 
 /* ------------------------------------------------------------------ */
@@ -320,14 +239,8 @@ describe('Markdown serialization keeps LaTeX and GFM alerts literal', () => {
     expect(restoreAlertMarkers('- \\[ \\] todo')).toBe('- \\[ \\] todo');
   });
 
-  it('is applied wherever the TipTap editor serializes its content', () => {
-    const editor = read('src/components/editors/TipTapMarkdownEditor.tsx');
-    expect(editor).not.toContain('onChange(instance.getMarkdown());');
-    expect(editor).toContain('onChange(restoreMarkdownLiterals(instance.getMarkdown()));');
-    expect(editor).toContain('const current = restoreMarkdownLiterals(editor.getMarkdown()).trim();');
-    expect(editor).toContain('value={restoreMarkdownLiterals(editor.getMarkdown())}');
-    expect((editor.match(/restoreMarkdownLiterals\(editor\.getMarkdown\(\)\)/g) ?? []).length).toBe(4);
-  });
+  // The TipTap serialization wiring is covered by the browser suite
+  // (`e2e/markdown-elements.spec.ts`).
 });
 
 /* ------------------------------------------------------------------ */
@@ -345,61 +258,13 @@ describe('pipe-table rows stay paragraphs and read as tables', () => {
     expect(pipeTableRowKind('|')).toBeNull();
   });
 
-  it('decorates both editors without touching the shared document', () => {
-    const decorations = read('src/components/editors/pipeTableDecorations.ts');
-    expect(decorations).toContain("Decoration.node(pos, pos + node.nodeSize, {");
-    expect(decorations).toContain("name: 'curioPipeTableDecorations'");
-    // Decoration-only: no schema change, no document/attribute write.
-    expect(decorations).not.toContain('addNodeView');
-    expect(decorations).not.toContain('setNodeMarkup');
-
-    for (const path of [
-      'src/components/editors/MarkdownCollabEditor.tsx',
-      'src/components/editors/TipTapMarkdownEditor.tsx',
-    ]) {
-      const editor = read(path);
-      expect(editor).toContain('PipeTableDecorations');
-      expect(editor).toContain('[&_p.curio-pipe-row]:font-mono');
-      expect(editor).toContain('[&_p.curio-pipe-delimiter]:text-[var(--color-muted)]');
-    }
-  });
-
-  it('names the pipe syntax in the slash-menu table hint', () => {
-    const menu = read('src/components/editors/SlashCommandMenu.tsx');
-    expect(menu).toMatch(/id: 'table',\s*label: 'Table',[\s\S]{0,240}hint: '\| a \| b \|'/);
-    expect(menu).toContain("keywords: 'table grid rows columns gfm pipe'");
-    // The inserted block stays plain pipe Markdown so the save is lossless.
-    expect(menu).toContain("insertLines(editor, ['| Column | Column |', '| --- | --- |', '| Cell | Cell |'])");
-  });
+  // The editor decorations and slash-menu table hint are covered by the browser suite
+  // (`e2e/markdown-elements.spec.ts`).
 });
 
 /* ------------------------------------------------------------------ */
 /* Workspace chrome                                                    */
 /* ------------------------------------------------------------------ */
 
-describe('workspace More menu gating', () => {
-  const page = read('src/pages/ArtifactPage.tsx');
-
-  it('explains and disables raw source on a multi-file bundle instead of failing on click', () => {
-    expect(page).toContain('const rawSourceUnsupported = version.content === null && version.files !== null;');
-    expect(page).toContain('disabled={rawSourceUnsupported && !rawOpen}');
-    expect(page).toContain('data-testid="raw-source-unavailable-hint"');
-    expect(page).toContain('Raw source edits a single text file; this artifact is a multi-file bundle.');
-  });
-
-  it('says which actions a read-only viewer does not have', () => {
-    expect(page).toMatch(/!canEdit && !canComment \? \(/);
-    expect(page).toContain('data-testid="menu-readonly-note"');
-    expect(page).toContain('Read-only access: editing, comments and edit requests are unavailable.');
-  });
-
-  it('keeps one RawSourceEditor implementation, with a testable textarea', () => {
-    const editor = read('src/components/editors/RawSourceEditor.tsx');
-    expect(editor).toContain('data-testid="raw-source-textarea"');
-    expect(editor).toContain('aria-label="Artifact source"');
-    // The page imports the shared editor instead of defining its own copy.
-    expect(page).toContain("import { RawSourceEditor } from '../components/editors/RawSourceEditor';");
-    expect((page.match(/function RawSourceEditor/g) ?? []).length).toBe(0);
-    expect((page.match(/aria-label="Artifact source"/g) ?? []).length).toBe(0);
-  });
-});
+// The More menu gating and shared RawSourceEditor wiring are covered by the browser suite
+// (`e2e/viewer-critical-path.spec.ts`, `e2e/refined-workspace.spec.ts`).

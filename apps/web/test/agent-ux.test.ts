@@ -1,22 +1,13 @@
-import { readFileSync } from 'node:fs';
-import { fileURLToPath } from 'node:url';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { ApiError, api, type ConnectedAgentView } from '../src/lib/api';
 import { offlineAgentNotice } from '../src/components/CommentRail';
 
 /**
- * Always-on agent UX (web): the offline-agent composer notice, the two API client calls the
- * settings page and the run summaries use, the "Connect an agent" panel, and the wiring that
- * renders the notice under every composer without ever blocking a post.
+ * Always-on agent UX (web): the offline-agent composer notice and the API client calls the
+ * settings page and run summaries use. The settings panel and composer wiring are covered by
+ * the browser suite (`e2e/settings.spec.ts`, `e2e/agent-step-feed.spec.ts`,
+ * `e2e/board-artifact.spec.ts`, `e2e/review-inbox.spec.ts`).
  */
-
-const webRoot = fileURLToPath(new URL('..', import.meta.url));
-const read = (relative: string): string => readFileSync(`${webRoot}${relative}`, 'utf8');
-
-const apiSource = read('src/lib/api.ts');
-const rail = read('src/components/CommentRail.tsx');
-const board = read('src/components/viewers/BoardViewer.tsx');
-const settings = read('src/pages/SettingsPage.tsx');
 
 /* ------------------------------------------------------------------ */
 /* offlineAgentNotice (pure helper)                                    */
@@ -133,32 +124,6 @@ afterEach(() => {
 });
 
 describe('api client: connected agents and run retry', () => {
-  it('keeps the new presence and telemetry fields optional so the UI degrades on older servers', () => {
-    const connectedAgentView = apiSource.slice(
-      apiSource.indexOf('export interface ConnectedAgentView {'),
-      apiSource.indexOf('export type AgentProgressPhase'),
-    );
-    for (const field of ['model?: string | null;', 'host?: string | null;', 'active_runs?: number;', 'daemon_version?: string | null;']) {
-      expect(connectedAgentView).toContain(field);
-    }
-    const runSummaryView = apiSource.slice(
-      apiSource.indexOf('export interface AgentRunSummaryView {'),
-      apiSource.indexOf('export interface CommentView {'),
-    );
-    for (const field of [
-      'model?: string | null;',
-      'input_tokens?: number | null;',
-      'output_tokens?: number | null;',
-      'cache_read_tokens?: number | null;',
-    ]) {
-      expect(runSummaryView).toContain(field);
-    }
-    // Nothing that was there before changes: the existing fields keep their required shape.
-    for (const field of ['handle: string;', 'status: \'done\' | \'error\' | \'cancelled\';', 'duration_ms: number;', 'step_count: number;', 'error: string | null;']) {
-      expect(runSummaryView).toContain(field);
-    }
-  });
-
   it('forgets a connected agent with DELETE /api/v1/agents/:handle, encoding the handle', async () => {
     const fetchMock = stubJsonResponse(200, { removed: true });
     await expect(api.disconnectAgent('pi-sec')).resolves.toEqual({ removed: true });
@@ -203,163 +168,5 @@ describe('api client: connected agents and run retry', () => {
     const failure = await api.retryCommentAgentRun('quiet-harbor', 'c-1').catch((err: unknown) => err);
     expect(failure).toBeInstanceOf(ApiError);
     expect(failure).toMatchObject({ status: 409, code: 'run_in_progress' });
-  });
-});
-
-/* ------------------------------------------------------------------ */
-/* Settings → Connected agents                                         */
-/* ------------------------------------------------------------------ */
-
-describe('settings: connect-an-agent panel and connected agent rows', () => {
-  it('lists ready-to-copy commands for this Curio origin', () => {
-    // One line each, pre-filled with the origin the page is served from.
-    expect(settings).toMatch(/function agentConnectCommands\(origin: string\): string\[\]/);
-    expect(settings).toMatch(/`npx -y curio-mcp login --url \$\{origin\}`/);
-    expect(settings).toMatch(/`npx -y curio-mcp agent init --url \$\{origin\}`/);
-    expect(settings).toMatch(/'npx -y curio-mcp agent start'/);
-    expect(settings).toContain('const agentOrigin = window.location.origin;');
-    expect(settings).toContain('const agentCommands = agentConnectCommands(agentOrigin);');
-    // Every command has its own Copy button with "Copied" feedback that fades again.
-    expect(settings).toMatch(
-      /data-testid=\{`copy-agent-command-\$\{index\}`\}[\s\S]{0,400}\{copiedCommand === index \? 'Copied' : 'Copy'\}/,
-    );
-    expect(settings).toMatch(/copyToClipboard\(command\)\.then\(\(ok\) => setCopiedCommand\(ok \? index : null\)\)/);
-    expect(settings).toContain('window.setTimeout(() => setCopiedCommand(null), 2000)');
-    expect(settings).toMatch(/<span aria-live="polite">[\s\S]{0,200}data-testid=\{`copy-agent-command-\$\{index\}`\}/);
-  });
-
-  it('expands the panel by itself only once an empty list has loaded, and keeps the viewer\'s choice after', () => {
-    // Closed while loading; open when the list has loaded empty; `null` hands the choice back.
-    expect(settings).toContain(
-      'const connectPanelOpen = connectPanelOverride ?? (connectedAgents !== null && connectedAgents.length === 0);',
-    );
-    expect(settings).toContain('useState<boolean | null>(null)');
-    expect(settings).toMatch(/aria-expanded=\{connectPanelOpen\}/);
-    expect(settings).toMatch(/aria-controls="connect-agent-steps"/);
-    expect(settings).toMatch(/onClick=\{\(\) => setConnectPanelOverride\(!connectPanelOpen\)\}/);
-    expect(settings).toMatch(/data-testid="connect-agent-toggle"[\s\S]{0,200}Connect an agent/);
-    // The steps render only while open, under the id the toggle controls.
-    expect(settings).toMatch(/\{connectPanelOpen \? \(\s*<div\s+id="connect-agent-steps"/);
-    // The pre-existing empty-state hint stays.
-    expect(settings).toContain('No always-on agents connected yet.');
-  });
-
-  it('pre-selects exactly the three daemon scopes and a suggested label, then jumps to the token form', () => {
-    expect(settings).toContain(
-      "const AGENT_TOKEN_SCOPES: readonly string[] = ['curio:read', 'curio:write', 'curio:comment'];",
-    );
-    expect(settings).toContain("const AGENT_TOKEN_LABEL = 'agent-daemon';");
-    const handler = settings.slice(settings.indexOf('const prepareAgentToken = (): void => {'), settings.indexOf('const exportLibrary'));
-    // Scopes are replaced, not added to whatever was checked.
-    expect(handler).toContain('setScopes([...AGENT_TOKEN_SCOPES]);');
-    // A label the viewer already typed is kept.
-    expect(handler).toContain('setName((current) => (current.trim() ? current : AGENT_TOKEN_LABEL));');
-    // Jump: the section scrolls below the sticky chrome, the label field takes focus without scrolling again.
-    expect(handler).toContain("document.getElementById(SECTION_IDS.tokens)?.scrollIntoView({ block: 'start' });");
-    expect(handler).toContain("document.getElementById('token-name')?.focus({ preventScroll: true });");
-    expect(settings).toMatch(/onClick=\{prepareAgentToken\}[\s\S]{0,200}data-testid="prepare-agent-token"/);
-  });
-
-  it('removes a connected agent through the API with in-flight and error handling, then refreshes the list', () => {
-    expect(apiSource).toMatch(
-      /disconnectAgent: \(handle: string\): Promise<\{ removed: boolean \}> =>\s*request\(`\/api\/v1\/agents\/\$\{encodeURIComponent\(handle\)\}`, \{ method: 'DELETE' \}\),/,
-    );
-    const handler = settings.slice(settings.indexOf('const removeAgent = async (handle: string)'), settings.indexOf('const copyAgentCommand ='));
-    expect(handler).toContain('if (removingAgent !== null) return;');
-    expect(handler).toContain('setRemovingAgent(handle);');
-    expect(handler).toContain('await api.disconnectAgent(handle);');
-    // The outcome is reported inline in the agents section; so is a failure, with the server's message.
-    expect(handler).toContain("reportOutcome(\n        'agents',\n        'Agent removed.',");
-    expect(handler).toContain("reportFailure('agents', 'Agent not removed.', describeError(err, 'Could not remove the agent.'));");
-    expect(handler).toContain('await loadAgents();');
-    expect(handler).toContain('setRemovingAgent(null);');
-    expect(settings).toContain("type FeedbackKey = 'agents' | 'aliases'");
-    expect(settings).toContain('<SectionFeedback feedback={feedback.agents} testId="agents-feedback" />');
-    // The row's Remove button is disabled while any removal is in flight and labels the wait.
-    expect(settings).toMatch(
-      /disabled=\{removingAgent !== null\}\s+onClick=\{\(\) => void removeAgent\(agent\.handle\)\}[\s\S]{0,200}data-testid="remove-connected-agent"/,
-    );
-    expect(settings).toContain("{removingAgent === agent.handle ? 'Removing…' : 'Remove'}");
-  });
-
-  it('shows the optional model, host, and a busy badge for running work on each row', () => {
-    const row = settings.slice(settings.indexOf('{connectedAgents?.map((agent) => ('), settings.indexOf('{connectedAgents?.length === 0 ? ('));
-    expect(row).toContain('data-testid="connected-agent-row"');
-    expect(row).toMatch(/\{\(agent\.active_runs \?\? 0\) > 0 \? \([\s\S]{0,400}data-testid="agent-busy-badge"[\s\S]{0,200}\{agent\.active_runs\} running/);
-    expect(row).toMatch(/\{agent\.model \? \([\s\S]{0,400}data-testid="agent-model"[\s\S]{0,200}\{agent\.model\}/);
-    expect(row).toMatch(/\{agent\.host \? \([\s\S]{0,200}data-testid="agent-host"[\s\S]{0,100}on \{agent\.host\}/);
-    // Nothing new replaces the existing handle, online state, runner, catch-all, and description.
-    for (const kept of ['@{agent.handle}', "agent.online ? 'online' : 'offline'", '{agent.runner}', 'catch-all', '{agent.description}']) {
-      expect(row).toContain(kept);
-    }
-  });
-});
-
-/* ------------------------------------------------------------------ */
-/* Composer wiring                                                    */
-/* ------------------------------------------------------------------ */
-
-describe('offline-agent notice under the composers', () => {
-  it('renders the notice under the comment rail composer without ever blocking the post', () => {
-    expect(rail).toContain('const agentNotice = offlineAgentNotice(body, mentionables.agents);');
-    expect(rail).toMatch(/<p\s+className="[^"]*"\s+data-testid="offline-agent-notice"\s*>\s*\{agentNotice\}/);
-    // The notice sits inside the composer form, between the textarea and the buttons.
-    const formStart = rail.indexOf('<form\n          className="commentBox"');
-    const formEnd = rail.indexOf('</form>', formStart);
-    const form = rail.slice(formStart, formEnd);
-    expect(form.indexOf('id="comment-body"')).toBeLessThan(form.indexOf('offline-agent-notice'));
-    expect(form.indexOf('offline-agent-notice')).toBeLessThan(form.indexOf('data-testid="send-to-agent"'));
-    // Posting controls are untouched: neither submit nor "Send to agent" consults the notice.
-    expect(form).not.toMatch(/disabled=\{[^}]*agentNotice/);
-    expect(form).toContain('disabled={busy || body.trim().length === 0}');
-    expect(form).toContain('onClick={() => void submit(replyTo, true)}');
-  });
-
-  it('does not guess about agent presence before the mentionables have loaded', () => {
-    // `agents` starts `undefined` and stays so on a failed request or an older server that omits the key.
-    expect(rail).toContain('agents: ConnectedAgentView[] | undefined;');
-    expect(rail).toMatch(/const \[mentionables, setMentionables\] = useState<\{[\s\S]*?agents: ConnectedAgentView\[\] \| undefined;\s*\}>\(\{\s*emails: \[\],\s*groups: \[\],\s*agents: undefined,\s*\}\);/);
-    expect(rail).toContain('setMentionables({ emails: result.emails, groups: result.groups, agents: result.agents });');
-    expect(rail).toContain('setMentionables({ emails: [], groups: [], agents: undefined });');
-    // Autocomplete still works from whatever the server did list.
-    expect(rail).toContain('...(mentionables.agents ?? []).map((agent) => ({');
-  });
-
-  it('renders the notice on the board drawer\'s three agent-facing controls, each from its own draft', () => {
-    expect(board).toContain('const commentNotice = offlineAgentNotice(commentBody, connectedAgents);');
-    expect(board).toContain('const replyNotice = offlineAgentNotice(replyBody, connectedAgents);');
-    // "Send card to agent" is addressed to the assignee when that is an agent handle, else `@agent`.
-    expect(board).toContain('const dispatchNotice = offlineAgentNotice(dispatchHandle, connectedAgents);');
-    expect(board).toContain("function dispatchHandleFor(assignee: string | null | undefined): string");
-    expect(board).toContain("return isAgentAssignee(assignee) ? assignee.trim() : '@agent';");
-    expect(board).toContain('const dispatchHandle = dispatchHandleFor(activeAssignee);');
-    expect(board).toContain("const handle = dispatchHandleFor(draftsRef.current.assignee.trim() || card.assignee);");
-    expect(board).toContain('Notifies {dispatchHandle} to work on this card.');
-    // Each composer shows its notice below its own textarea, before its buttons.
-    const rootComposer = board.slice(board.indexOf('aria-label="Comment on card"'), board.indexOf('data-testid="board-card-comment-error"'));
-    expect(rootComposer.indexOf('board-card-comment-input')).toBeLessThan(rootComposer.indexOf('board-offline-agent-notice'));
-    expect(rootComposer.indexOf('board-offline-agent-notice')).toBeLessThan(rootComposer.indexOf('onClick={() => void postCardComment(commentBody, true)}'));
-    const replyComposer = board.slice(board.indexOf('aria-label="Reply in thread"'), board.indexOf('board-reply-send-agent-'));
-    expect(replyComposer.indexOf('board-reply-input-')).toBeLessThan(replyComposer.indexOf('board-offline-agent-notice'));
-    // Dispatch box: under the "Notifies …" line, above the Send button.
-    expect(board).toMatch(/Notifies \{dispatchHandle\} to work on this card\.<\/p>\s*\{dispatchNotice \? \([\s\S]{0,300}data-testid="board-offline-agent-notice"/);
-    expect(board.match(/data-testid="board-offline-agent-notice"/g)?.length).toBe(3);
-  });
-
-  it('never disables posting on the board because of the notice', () => {
-    expect(board).not.toMatch(/disabled=\{[^}]*(commentNotice|replyNotice|dispatchNotice)/);
-    // The existing gates are the only ones on these controls.
-    expect(board).toContain('disabled={posting || !commentBody.trim()}');
-    expect(board).toContain('disabled={posting || !replyBody.trim()}');
-    expect(board).toContain('disabled={posting}');
-  });
-
-  it('loads the board\'s agent list only on editable boards and treats "not loaded" as unknown', () => {
-    expect(board).toContain('const [connectedAgents, setConnectedAgents] = useState<ConnectedAgentView[] | undefined>(undefined);');
-    expect(board).toMatch(/useEffect\(\(\) => \{\s*if \(!editable\) \{\s*setConnectedAgents\(undefined\);/);
-    expect(board).toContain('if (!cancelled) setConnectedAgents(res.agents);');
-    // The assignee picker still lists whatever is loaded.
-    expect(board).toContain('const EMPTY_AGENTS: ConnectedAgentView[] = [];');
-    expect(board).toContain('{(connectedAgents ?? EMPTY_AGENTS).map((a) => (');
   });
 });

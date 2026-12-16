@@ -1,9 +1,8 @@
 /**
  * Exact review-item handoff ("Copy for agent"): the pure text builders and the copy flow in
  * `src/lib/handoff.ts`, exercised directly with `fetch` and the clipboard stubbed at their
- * boundaries, plus the wiring on the three surfaces that offer the copy (inbox rows, the
- * comments rail, the proposals drawer) pinned as source-level invariants in the style of
- * `review-targets.test.ts`.
+ * boundaries. The inbox, comments-rail and proposals-drawer wiring is covered by the browser
+ * suite (`e2e/review-handoff.spec.ts`).
  *
  * The copy must name the selected item exactly — its id, canonical link, slug, the immutable
  * version or base it refers to, a human-readable anchor, and its content fenced as untrusted
@@ -11,8 +10,6 @@
  * supersedes it, or when the clipboard is refused.
  */
 
-import { readFileSync } from 'node:fs';
-import { fileURLToPath } from 'node:url';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { ApiError, type CommentView, type EditProposalSummary } from '../src/lib/api';
 import { describeAnchor, type Anchor } from '../src/lib/anchors';
@@ -26,14 +23,6 @@ import {
   reviewItemHandoffPrompt,
   reviewItemPath,
 } from '../src/lib/handoff';
-import { inboxHandoffTarget } from '../src/pages/ReviewInboxPage';
-
-const webRoot = fileURLToPath(new URL('..', import.meta.url));
-
-function read(relativePath: string): string {
-  return readFileSync(`${webRoot}${relativePath}`, 'utf8');
-}
-
 const SLUG = 'roadmap';
 const COMMENT_ID = '0a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d';
 const REPLY_ID = '1b2c3d4e-5f6a-4b7c-8d9e-0f1a2b3c4d5e';
@@ -535,84 +524,3 @@ describe('copyReviewItem', () => {
   });
 });
 
-/* ------------------------------------------------------------------ */
-/* Wiring: inbox, comments rail, proposals drawer, button              */
-/* ------------------------------------------------------------------ */
-
-describe('review-item handoff wiring', () => {
-  it('offers the copy on inbox mention and proposal rows only, with the server-authored link', () => {
-    const page = read('src/pages/ReviewInboxPage.tsx');
-    expect(page).toContain("import { ReviewItemHandoff } from '../components/ReviewItemHandoff';");
-    const row = page.slice(page.indexOf('function InboxRow('));
-    expect(row).toContain('<ReviewItemHandoff slug={handoff.slug} target={handoff.target} url={item.url} label={item.label} />');
-    expect(page).toContain('to={item.url}');
-    expect(page).not.toMatch(/`\/a\/\$\{/);
-    // The target follows the row kind; a confirmation, or a row whose artifact is gone, has none.
-    const base = {
-      created_at: 1,
-      artifact_title: 'Roadmap',
-      label: 'Roadmap',
-      reason: '',
-      url: '/a/roadmap',
-      actor_email: null,
-      actor_via: null,
-      expires_at: null,
-    };
-    expect(inboxHandoffTarget({ ...base, kind: 'mention', id: COMMENT_ID, artifact_slug: SLUG })).toEqual({
-      slug: SLUG,
-      target: { kind: 'comment', id: COMMENT_ID },
-    });
-    expect(inboxHandoffTarget({ ...base, kind: 'proposal', id: PROPOSAL_ID, artifact_slug: SLUG })).toEqual({
-      slug: SLUG,
-      target: { kind: 'proposal', id: PROPOSAL_ID },
-    });
-    expect(inboxHandoffTarget({ ...base, kind: 'confirmation', id: 'p-1', artifact_slug: SLUG })).toBeNull();
-    expect(inboxHandoffTarget({ ...base, kind: 'mention', id: COMMENT_ID, artifact_slug: null })).toBeNull();
-    // Dismissal stays a mention-only write that changes the list only after the server accepted it.
-    expect(page).toContain("if (item.kind !== 'mention') return;");
-    expect(page).toContain('await api.dismissInboxMention(item.id);');
-  });
-
-  it('offers the copy on every comments-rail thread root and keeps "Send to agent" as it was', () => {
-    const rail = read('src/components/CommentRail.tsx');
-    expect(rail).toContain("import { ReviewItemHandoff } from './ReviewItemHandoff';");
-    expect(rail).toContain("import { reviewItemPath } from '../lib/handoff';");
-    const card = rail.slice(rail.indexOf('const renderThreadCard = '), rail.indexOf('  return (\n    <section'));
-    expect(card).toContain("target={{ kind: 'comment', id: thread.id }}");
-    expect(card).toContain("url={reviewItemPath(slug, { kind: 'comment', id: thread.id })}");
-    // "Send to agent" still posts the comment with the notification flag; the copy is separate.
-    expect(rail).toContain('data-testid="send-to-agent"');
-    expect(rail).toContain('...(sendToAgent ? { send_to_agent: true } : {})');
-    expect(rail).toContain('onClick={() => void submit(replyTo, true)}');
-  });
-
-  it('offers the copy on the selected proposal, keyed per proposal so state never leaks between rows', () => {
-    const drawer = read('src/components/ProposalsDrawer.tsx');
-    expect(drawer).toContain("import { ReviewItemHandoff } from './ReviewItemHandoff';");
-    expect(drawer).toContain('key={active.id}');
-    expect(drawer).toContain("target={{ kind: 'proposal', id: active.id }}");
-    expect(drawer).toContain("url={reviewItemPath(slug, { kind: 'proposal', id: active.id })}");
-    expect(drawer).toContain('label={active.title}');
-    // Accept and reject are unchanged.
-    expect(drawer).toContain('data-testid="proposal-accept"');
-    expect(drawer).toContain('data-testid="proposal-reject"');
-  });
-
-  it('copies nothing on failure, reports it inline, and resets the copied state', () => {
-    const button = read('src/components/ReviewItemHandoff.tsx');
-    expect(button).toContain('const result = await copyReviewItem({ slug, target, url, alive: () => aliveRef.current });');
-    expect(button).toContain("case 'superseded':");
-    expect(button).toContain("case 'clipboard_refused':");
-    expect(button).toContain("case 'unavailable':");
-    expect(button).toContain('setCopy({ state: \'failed\', message: result.message ?? \'Could not copy this item.\' });');
-    expect(button).toContain('data-testid="review-item-handoff-error"');
-    expect(button).toContain('role="alert"');
-    expect(button).toContain('role="status" aria-live="polite"');
-    // The copied label is transient, and the button is disabled while its read is in flight.
-    expect(button).toContain('resetTimerRef.current = window.setTimeout(() => setCopy({ state: \'idle\' }), COPIED_RESET_MS);');
-    expect(button).toContain('disabled={busy}');
-    expect(button).toContain("if (copy.state === 'copying') return;");
-    // The surface going away unmounts the button, which abandons an in-flight copy.
-    expect(button).toContain('aliveRef.current = false;');
-  });
-});

@@ -9,7 +9,7 @@ import { mkdtemp, readdir, readFile, rm, stat } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterAll, afterEach, describe, expect, it } from 'vitest';
 import { serve, type ServerType } from '@hono/node-server';
 import { loadConfig } from '../../../apps/server/src/config.js';
 import { createApp, type CurioApp } from '../../../apps/server/src/index.js';
@@ -38,7 +38,9 @@ async function freePort(): Promise<number> {
   });
 }
 
-async function boot(): Promise<void> {
+let serverBooted = false;
+
+async function startServer(): Promise<void> {
   // Pin the real port so OAuth metadata/redirect URIs match the listening socket.
   const port = await freePort();
   const config = loadConfig({
@@ -63,19 +65,36 @@ async function boot(): Promise<void> {
     body: JSON.stringify({ email: 'cli@example.com' }),
   });
   cookie = (login.headers.get('set-cookie') ?? '').match(/curio_session=([^;]+)/)?.[1] ?? '';
+}
+
+/** One shared HTTP server; each test gets its own config directory and credentials. */
+async function boot(): Promise<void> {
+  if (!serverBooted) {
+    await startServer();
+    serverBooted = true;
+  }
   configDir = await mkdtemp(path.join(tmpdir(), 'curio-cli-'));
   process.env.CURIO_CONFIG_DIR = configDir;
   process.env.CURIO_URL = baseUrl;
 }
 
 afterEach(async () => {
-  if (server) server.close();
+  if (configDir) {
+    await rm(configDir, { recursive: true, force: true });
+    configDir = '';
+  }
+  delete process.env.CURIO_CONFIG_DIR;
+  delete process.env.CURIO_URL;
+});
+
+afterAll(async () => {
+  if (server) {
+    (server as ServerType & { closeAllConnections?: () => void }).closeAllConnections?.();
+    server.close();
+  }
   if (curio) await curio.close();
   server = undefined;
   curio = undefined;
-  if (configDir) await rm(configDir, { recursive: true, force: true });
-  delete process.env.CURIO_CONFIG_DIR;
-  delete process.env.CURIO_URL;
 });
 
 async function createArtifact(title: string, content: string): Promise<string> {
