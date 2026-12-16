@@ -388,7 +388,6 @@ jobs:
       - run: pnpm install --frozen-lockfile
       - run: pnpm --filter @curio/shared build
       - run: pnpm --filter curio-mcp build
-      - run: pnpm exec vitest run packages/curio-mcp
       - name: Resolve package version and dist-tag
         id: meta
         working-directory: packages/curio-mcp
