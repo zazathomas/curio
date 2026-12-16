@@ -49,6 +49,30 @@
   margin: 0 auto;
 }
 
+/* Artifact workspace: the read-only deck is the visible canvas below the toolbar, so the navy
+   gradient reaches the bottom of the viewport and the stage takes the remaining height while
+   the controls, filmstrip and notes keep their natural height. Presentation keeps its own
+   full-window layout. */
+.workspace-reader[data-reader-fill='viewport'] .slides-deck:not(.is-presenting) {
+  flex: 1 1 auto;
+  min-width: 0;
+  min-height: 0;
+  width: 100%;
+  max-width: 100%;
+  overflow: hidden;
+}
+
+.workspace-reader[data-reader-fill='viewport'] .slides-deck:not(.is-presenting) .slides-deck__stage {
+  flex: 1 1 auto;
+  min-height: 0;
+}
+
+/* Focus mode: the filled deck runs edge to edge with no frame at the viewport edge. */
+html.curio-focus .workspace-reader[data-reader-fill] .slides-deck:not(.is-presenting) {
+  border: 0;
+  border-radius: 0;
+}
+
 .slides-deck__controls {
   display: flex;
   flex-wrap: wrap;
@@ -505,6 +529,12 @@
     border: 0;
     background: #ffffff;
     color: #000000;
+  }
+
+  /* Print owns the page height: the filled deck stops flexing and never clips a slide. */
+  .workspace-reader[data-reader-fill='viewport'] .slides-deck:not(.is-presenting) {
+    flex: 0 0 auto;
+    overflow: visible;
   }
 
   .curio-slide-sizer {

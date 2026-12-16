@@ -49,6 +49,60 @@ async function clickMoreItem(page: Page, testId: string): Promise<void> {
 }
 
 /**
+ * A viewport-filled canvas reaches the browser's bottom edge in normal mode: the shell is
+ * `100dvh - chrome` tall, so only the reader's 20px bottom gutter separates the surface from
+ * the viewport bottom. It must never grow the page or overflow sideways.
+ */
+async function expectViewportFilled(surface: Locator, label: string): Promise<void> {
+  const bottomGap = (): Promise<number> =>
+    surface.evaluate((element) => Math.round(window.innerHeight - element.getBoundingClientRect().bottom));
+  const height = (): Promise<number> =>
+    surface.evaluate((element) => Math.round(element.getBoundingClientRect().height));
+  await expect.poll(height, { message: `${label} must fill the canvas height` }).toBeGreaterThan(600);
+  await expect.poll(bottomGap, { message: `${label} must reach the viewport bottom` }).toBeLessThanOrEqual(24);
+
+  const box = await surface.evaluate((element) => {
+    const rect = element.getBoundingClientRect();
+    return {
+      width: rect.width,
+      viewportWidth: window.innerWidth,
+      viewportHeight: window.innerHeight,
+      scrollHeight: document.documentElement.scrollHeight,
+      scrollWidth: document.documentElement.scrollWidth,
+    };
+  });
+  expect(box.width, `${label} must keep the reader width`).toBeGreaterThan(0);
+  expect(box.scrollHeight, `${label} must not scroll the page`).toBeLessThanOrEqual(box.viewportHeight + 1);
+  expect(box.scrollWidth, `${label} must not overflow horizontally`).toBeLessThanOrEqual(box.viewportWidth + 1);
+}
+
+/** Focus mode: the filled surface is square and spans the whole browser viewport. */
+async function expectEdgeToEdge(surface: Locator, label: string): Promise<void> {
+  const box = await surface.evaluate((element) => {
+    const rect = element.getBoundingClientRect();
+    const style = getComputedStyle(element);
+    return {
+      left: Math.round(rect.left),
+      right: Math.round(rect.right),
+      top: Math.round(rect.top),
+      bottom: Math.round(rect.bottom),
+      borderTop: Number.parseFloat(style.borderTopWidth),
+      borderLeft: Number.parseFloat(style.borderLeftWidth),
+      radius: style.borderTopLeftRadius,
+      viewportWidth: window.innerWidth,
+      viewportHeight: window.innerHeight,
+    };
+  });
+  expect(box.left, `${label} must sit at the left edge`).toBe(0);
+  expect(box.right, `${label} must reach the right edge`).toBe(box.viewportWidth);
+  expect(box.top, `${label} must sit at the top edge`).toBe(0);
+  expect(box.bottom, `${label} must reach the bottom edge`).toBeGreaterThanOrEqual(box.viewportHeight - 1);
+  expect(box.borderTop, `${label} must be borderless`).toBe(0);
+  expect(box.borderLeft, `${label} must be borderless`).toBe(0);
+  expect(box.radius, `${label} must be square`).toBe('0px');
+}
+
+/**
  * Assert Excalidraw's chrome regions render inside the dotted stage: the top toolbar, the left
  * menu and properties panel, the top-right actions and the bottom zoom/undo/help footer.
  * `.diagram-canvas` is `overflow: hidden`, so a region that overhangs an edge is sliced by the
@@ -648,6 +702,82 @@ test('Refined media viewers: dotted Mermaid/Excalidraw/SVG canvases and Excel-st
   });
   expect(csvRaw.ok()).toBe(true);
   expect(await csvRaw.text()).toBe(csvContent);
+  await context.close();
+});
+
+test('Refined SVG and slide viewers fill the viewport, then go edge-to-edge in Focus mode', async ({
+  browser,
+}) => {
+  const context = await browser.newContext({ viewport: DESKTOP });
+  const page = await context.newPage();
+  await signIn(context, 'refined-fill@example.com');
+
+  const svgArt = await createArtifact(context.request, {
+    title: 'Viewport vector',
+    type: 'image/svg+xml',
+    content: '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 80 80"><circle cx="40" cy="40" r="30" fill="#2358c9"/></svg>',
+  });
+  const slidesArt = await createArtifact(context.request, {
+    title: 'Viewport deck',
+    type: 'application/vnd.curio.slides',
+    content: '# Viewport cover\n\nOpening slide.\n\n---\n\n## Viewport second\n\nSecond slide.\n',
+  });
+
+  // SVG: the warm dotted artboard fills the canvas below the toolbar (no 22rem card).
+  await page.goto(`/a/${svgArt.slug}`);
+  await expect(page.locator('.workspace-reader')).toHaveAttribute('data-reader-fill', 'viewport');
+  const svgEl = page.getByTestId('svg-viewer');
+  await expect(svgEl.locator('img')).toBeVisible();
+  await expectViewportFilled(svgEl, 'SVG artboard');
+
+  await page.getByTestId('toolbar-focus').click();
+  await expect(page.getByTestId('exit-focus')).toBeVisible();
+  await expect
+    .poll(() => page.evaluate(() => document.documentElement.classList.contains('curio-focus')))
+    .toBe(true);
+  await expectEdgeToEdge(svgEl, 'SVG artboard in Focus mode');
+  await page.keyboard.press('Escape');
+  await expect(page.getByTestId('exit-focus')).toHaveCount(0);
+
+  // Slides: the deck gradient fills the canvas and the stage scales with `contain`, so the
+  // controls and filmstrip stay whole inside the viewport instead of being clipped below it.
+  await page.goto(`/a/${slidesArt.slug}`);
+  await expect(page.locator('.workspace-reader')).toHaveAttribute('data-reader-fill', 'viewport');
+  const deck = page.getByTestId('slides-readonly-viewer');
+  await expect(deck.locator('.slides-deck__stage .curio-slide-sizer')).toBeVisible();
+  await expectViewportFilled(deck, 'Slide deck');
+  for (const part of ['.slides-deck__controls', '.curio-filmstrip']) {
+    await expect(deck.locator(part), `${part} must render`).toBeVisible();
+    const box = await deck.locator(part).boundingBox();
+    expect(box).not.toBeNull();
+    expect(box!.y + box!.height, `${part} must stay inside the viewport`).toBeLessThanOrEqual(DESKTOP.height + 1);
+  }
+  expect(
+    await deck.locator('.curio-filmstrip__face').first().evaluate((face) => face.getBoundingClientRect().height),
+  ).toBeGreaterThan(20);
+
+  // Presenting keeps its own full-window overlay and is not clipped by the filled deck.
+  await deck.getByRole('button', { name: 'Present' }).click();
+  await expect(deck).toHaveClass(/is-presenting/);
+  const presented = await deck.boundingBox();
+  expect(presented).not.toBeNull();
+  expect(Math.round(presented!.x)).toBe(0);
+  expect(Math.round(presented!.y)).toBe(0);
+  expect(Math.round(presented!.width)).toBe(DESKTOP.width);
+  expect(Math.round(presented!.height)).toBe(DESKTOP.height);
+  await deck.getByRole('button', { name: 'Exit present' }).click();
+  await expect(deck).not.toHaveClass(/is-presenting/);
+
+  await page.getByTestId('toolbar-focus').click();
+  await expect(page.getByTestId('exit-focus')).toBeVisible();
+  await expect
+    .poll(() => page.evaluate(() => document.documentElement.classList.contains('curio-focus')))
+    .toBe(true);
+  await expectEdgeToEdge(deck, 'Slide deck in Focus mode');
+  await expect(deck.locator('.slides-deck__controls')).toBeVisible();
+  await expect(deck.locator('.curio-filmstrip')).toBeVisible();
+  await page.keyboard.press('Escape');
+  await expect(page.getByTestId('exit-focus')).toHaveCount(0);
   await context.close();
 });
 
