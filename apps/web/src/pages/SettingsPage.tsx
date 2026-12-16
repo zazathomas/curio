@@ -1,11 +1,12 @@
 import { useEffect, useState, type FormEvent, type ReactNode } from 'react';
+import { Link } from 'react-router-dom';
 import * as Dialog from '@radix-ui/react-dialog';
 import { Search, X } from 'lucide-react';
 import { api, ApiError, type ConnectedAgentView, type MeResponse, type SessionSummary, type TokenSummary } from '../lib/api';
 import { MAX_ARTIFACT_SCOPE, parseArtifactScopeInput } from '../lib/artifactScope';
 import { ErrorPage } from '../components/ErrorPage';
 import { CurioSelect } from '../components/CurioSelect';
-import { SectionJumpNav } from '../components/SectionJumpNav';
+import { SectionJumpNav, useWorkspaceName } from '../components/SectionJumpNav';
 import { useAnnounce } from '../components/LiveAnnouncer';
 import { useToast } from '../components/ToastProvider';
 import { isPlausibleEmail } from '../components/UserEmailPicker';
@@ -13,6 +14,7 @@ import { listAiConsents, listStorageConsents, revokeAiConsent, revokeStorageCons
 import { copyToClipboard } from '../lib/handoff';
 import { useTheme, type ThemePreference } from '../lib/theme';
 import { useDialogFocusRestore } from '../lib/workspaceFocus';
+import './console.css';
 
 /** UI-UX U6: radio-card options for the Appearance section. */
 const THEME_OPTIONS: { value: ThemePreference; label: string; description: string; icon: string }[] = [
@@ -92,16 +94,20 @@ const FEEDBACK_STYLES: Record<FeedbackTone, string> = {
   danger: 'border-[var(--color-danger)] bg-[var(--color-danger-soft)] text-[var(--color-danger)]',
 };
 
-const INPUT_CLASS = 'border bg-[var(--color-surface)] px-2 py-1.5 text-[var(--color-ink)]';
-const INPUT_BORDER_CLASS = 'border-[var(--color-line-strong)]';
-const INVALID_BORDER_CLASS = 'border-[var(--color-danger)]';
-const FIELD_ERROR_CLASS = 'mt-1 text-xs text-[var(--color-danger)]';
+const INPUT_CLASS = 'console-input';
+/** The invalid state is a modifier, so the danger border never races a utility class. */
+const INVALID_INPUT_CLASS = 'console-input is-invalid';
+const FIELD_ERROR_CLASS = 'console-error';
+/**
+ * Shared button primitives. The token utilities are the Refined primary/danger pairs the
+ * design guard in `test/opencode-design.test.ts` asserts; `.btn` supplies the shape.
+ */
 const PRIMARY_BUTTON_CLASS =
-  'border border-[var(--color-primary)] bg-[var(--color-primary)] px-3 py-1.5 font-medium text-[var(--color-on-primary)] hover:bg-[var(--color-primary-strong)] disabled:opacity-60';
+  'btn btn-primary border border-[var(--color-primary)] bg-[var(--color-primary)] font-medium text-[var(--color-on-primary)] disabled:opacity-60';
 const NEUTRAL_BUTTON_CLASS =
-  'border border-[var(--color-line)] bg-[var(--color-surface)] px-3 py-1.5 text-[var(--color-ink)] hover:bg-[var(--color-surface-hover)] disabled:opacity-60';
+  'btn btn-soft border border-[var(--color-line)] bg-[var(--color-surface)] text-[var(--color-ink)] disabled:opacity-60';
 const DANGER_BUTTON_CLASS =
-  'border border-[var(--color-danger)] bg-[var(--color-danger)] px-2.5 py-1 font-medium text-[var(--color-danger-ink)] disabled:opacity-60';
+  'border border-[var(--color-danger)] bg-[var(--color-danger)] btn px-2.5 py-1 font-medium text-[var(--color-danger-ink)] disabled:opacity-60';
 
 /** The server's message when it sent one (`ApiError.message`); otherwise a fallback naming the action. */
 function describeError(err: unknown, fallback: string): string {
@@ -186,13 +192,14 @@ function sessionLabel(session: SessionSummary): string {
   return session.current ? 'This device' : (session.user_agent ?? 'Unknown device');
 }
 
-/** Shared section chrome: hairline border, monospace heading, and an anchor id for the jump nav. */
+/** Shared console card: structured header bar, muted description and a hairline anchor target. */
 function SettingsSection({
   id,
   headingId,
   anchorOffset,
   testId,
   title,
+  description,
   children,
 }: {
   id: string;
@@ -201,20 +208,27 @@ function SettingsSection({
   anchorOffset: number;
   testId?: string;
   title: string;
+  /** One line of context under the heading, like a library card's lead copy. */
+  description?: ReactNode;
   children: ReactNode;
 }) {
   return (
     <section
       id={id}
       data-testid={testId}
-      className="curio-card border border-[var(--color-line)] bg-[var(--color-surface)] p-5"
+      className="console-card curio-card border border-[var(--color-line)] bg-[var(--color-surface)]"
       aria-labelledby={headingId}
       style={anchorOffset > 0 ? { scrollMarginTop: anchorOffset } : undefined}
     >
-      <h2 id={headingId} tabIndex={-1} className="text-base text-[var(--color-ink)]">
-        {title}
-      </h2>
-      {children}
+      <div className="console-card-head">
+        <div className="console-card-heading">
+          <h2 id={headingId} tabIndex={-1} className="console-card-title">
+            {title}
+          </h2>
+          {description ? <p className="console-card-desc">{description}</p> : null}
+        </div>
+      </div>
+      <div className="console-card-body">{children}</div>
     </section>
   );
 }
@@ -228,7 +242,7 @@ function SectionFeedback({ feedback, testId }: { feedback: Feedback; testId: str
     <p
       role={feedback.tone === 'danger' ? 'alert' : undefined}
       aria-live={feedback.tone === 'danger' ? undefined : 'polite'}
-      className={`mt-3 border px-3 py-2 text-sm ${FEEDBACK_STYLES[feedback.tone]}`}
+      className={`console-feedback mt-3 border px-3 py-2 text-sm ${FEEDBACK_STYLES[feedback.tone]}`}
       data-testid={testId}
     >
       {feedback.message}
@@ -241,7 +255,7 @@ function LoadError({ message, retrying, onRetry, testId }: { message: string; re
   return (
     <div
       role="alert"
-      className="mt-3 flex flex-wrap items-center gap-2 border border-[var(--color-danger)] bg-[var(--color-danger-soft)] px-3 py-2 text-sm text-[var(--color-danger)]"
+      className="console-feedback mt-3 flex flex-wrap items-center gap-2 border border-[var(--color-danger)] bg-[var(--color-danger-soft)] px-3 py-2 text-sm text-[var(--color-danger)]"
       data-testid={testId}
     >
       <span className="min-w-0 flex-1">{message}</span>
@@ -249,7 +263,7 @@ function LoadError({ message, retrying, onRetry, testId }: { message: string; re
         type="button"
         disabled={retrying}
         onClick={onRetry}
-        className="border border-[var(--color-danger)] px-2 py-1 font-mono text-xs uppercase tracking-wide text-[var(--color-danger)] hover:bg-[var(--color-danger)] hover:text-[var(--color-danger-ink)] disabled:opacity-60"
+        className="btn btn-soft border border-[var(--color-danger)] text-[var(--color-danger)]"
       >
         {retrying ? 'Retrying…' : 'Retry'}
       </button>
@@ -260,7 +274,7 @@ function LoadError({ message, retrying, onRetry, testId }: { message: string; re
 /** Placeholder rows while a list is on its first load, so no empty state flashes first. */
 function ListSkeleton({ label }: { label: string }) {
   return (
-    <li className="p-3" aria-busy="true">
+    <li aria-busy="true">
       <span className="sr-only">{label}</span>
       <div aria-hidden="true" className="space-y-2">
         <div className="skeleton h-4 w-2/5 max-w-xs" />
@@ -310,14 +324,14 @@ function ListFilter({
           value={value}
           onChange={(event) => onChange(event.target.value)}
           placeholder={placeholder}
-          className={`${INPUT_CLASS} ${INPUT_BORDER_CLASS} w-full pl-8 ${filtered ? 'pr-8' : ''}`}
+          className={`${INPUT_CLASS} has-icon${filtered ? ' has-clear' : ''}`}
         />
         {filtered ? (
           <button
             type="button"
             aria-label={`Clear the ${noun} filter`}
             onClick={() => onChange('')}
-            className="absolute right-1 top-1/2 grid h-7 w-7 -translate-y-1/2 place-items-center text-[var(--color-muted)] hover:bg-[var(--color-surface-hover)] hover:text-[var(--color-ink)]"
+            className="absolute right-1 top-1/2 grid h-7 w-7 -translate-y-1/2 place-items-center rounded-[var(--radius-control)] text-[var(--color-muted)] hover:bg-[var(--color-surface-hover)] hover:text-[var(--color-ink)]"
           >
             <X className="h-4 w-4" aria-hidden="true" />
           </button>
@@ -335,12 +349,12 @@ function ListFilter({
 /** Row shown when a filter excludes every item: names the query and offers a one-click reset. */
 function NoMatchRow({ query, noun, onClear }: { query: string; noun: string; onClear: () => void }) {
   return (
-    <li className="p-3 text-sm text-[var(--color-muted)]">
+    <li className="console-empty">
       No {noun}s match <q className="break-all font-mono text-[var(--color-ink)]">{query.trim()}</q>.
       <button
         type="button"
         onClick={onClear}
-        className="ml-2 border border-[var(--color-line-strong)] px-2 py-0.5 text-xs text-[var(--color-ink)] hover:bg-[var(--color-surface-hover)]"
+        className="btn btn-ghost ml-2"
       >
         Clear filter
       </button>
@@ -864,15 +878,24 @@ export function SettingsPage({ me }: SettingsPageProps) {
     { id: SECTION_IDS.aliases, label: 'Aliases', badge: aliases?.length || undefined },
   ];
 
+  const workspaceName = useWorkspaceName();
+
   return (
-    <div className="space-y-6">
-      <h1 className="text-2xl text-[var(--color-ink)]">Settings</h1>
+    <div className="console-page">
+      <header className="console-head">
+        <div className="console-head-text">
+          <nav aria-label="Breadcrumb" className="console-crumb" data-testid="settings-breadcrumb">
+            <Link to="/">{workspaceName}</Link>
+            <span aria-hidden="true">/</span>
+            <span aria-current="page">Settings</span>
+          </nav>
+          <h1 className="console-title">Settings</h1>
+          <p className="console-lead">Your sign-in, connected agents, tokens, notification preferences, and saved approvals.</p>
+        </div>
+      </header>
       {me?.auth_source === 'plugin' ? (
-        <p
-          className="border border-[var(--color-line)] bg-[var(--color-surface)] px-3 py-2 text-sm"
-          data-testid="identity-provider-badge"
-        >
-          <span className="font-medium">External identity</span> — signed in via{' '}
+        <p className="console-note" data-testid="identity-provider-badge">
+          <span className="font-medium text-[var(--color-ink)]">External identity</span> — signed in via{' '}
           <code>{me.via === 'agent' ? 'gateway (MCP)' : 'gateway/plugin'}</code>. Curio keeps its own
           roles, grants, and audit trail; your provider owns the password.
         </p>
@@ -883,7 +906,7 @@ export function SettingsPage({ me }: SettingsPageProps) {
       {firstLoadFailed && failedRequests.length > 0 ? (
         <div
           role="alert"
-          className="flex flex-wrap items-center gap-3 border border-[var(--color-danger)] bg-[var(--color-danger-soft)] px-3 py-2 text-sm text-[var(--color-danger)]"
+          className="console-feedback flex flex-wrap items-center gap-3 border border-[var(--color-danger)] bg-[var(--color-danger-soft)] px-3 py-2 text-sm text-[var(--color-danger)]"
           data-testid="settings-load-error"
         >
           <span className="min-w-0 flex-1">
@@ -894,7 +917,7 @@ export function SettingsPage({ me }: SettingsPageProps) {
             type="button"
             disabled={retrying}
             onClick={() => void refresh()}
-            className="border border-[var(--color-danger)] px-2.5 py-1 font-medium text-[var(--color-danger)] hover:bg-[var(--color-danger)] hover:text-[var(--color-danger-ink)] disabled:opacity-60"
+            className="btn btn-soft border border-[var(--color-danger)] text-[var(--color-danger)]"
           >
             {retrying ? 'Retrying…' : 'Retry everything'}
           </button>
@@ -902,20 +925,20 @@ export function SettingsPage({ me }: SettingsPageProps) {
       ) : null}
 
       {/* UI-UX U6: appearance — theme preference persisted in localStorage. */}
-      <SettingsSection id={SECTION_IDS.appearance} anchorOffset={anchorOffset} headingId="appearance-heading" testId="appearance-section" title="Appearance">
-        <p className="mt-1 text-sm text-[var(--color-muted)]">
-          The theme applies instantly, before the first paint, and persists on this device.
-        </p>
-        <div role="radiogroup" aria-label="Theme" className="mt-3 grid gap-2 sm:grid-cols-2 xl:grid-cols-4">
+      <SettingsSection
+        id={SECTION_IDS.appearance}
+        anchorOffset={anchorOffset}
+        headingId="appearance-heading"
+        testId="appearance-section"
+        title="Appearance"
+        description="The theme applies instantly, before the first paint, and persists on this device."
+      >
+        <div role="radiogroup" aria-label="Theme" className="console-option-grid">
           {THEME_OPTIONS.map((option) => (
             <div
               key={option.value}
               onClick={() => setThemePreference(option.value)}
-              className={`flex cursor-pointer flex-col gap-1 p-3 text-sm ${
-                themePreference === option.value
-                  ? 'border-2 border-[var(--color-primary)] bg-[var(--color-tint)] text-[var(--color-ink)]'
-                  : 'border border-[var(--color-line)] text-[var(--color-ink-soft)] hover:bg-[var(--color-surface-hover)]'
-              }`}
+              className={`console-option${themePreference === option.value ? ' is-selected' : ''}`}
             >
               {/* The label wraps only the title so the radio's accessible name
                   stays a clean "Dark" / "High contrast" for tests and screen readers. */}
@@ -928,24 +951,31 @@ export function SettingsPage({ me }: SettingsPageProps) {
                 onChange={() => setThemePreference(option.value)}
                 className="sr-only"
               />
-              <label
-                htmlFor={`theme-${option.value}`}
-                className="flex min-h-[44px] w-fit cursor-pointer items-center gap-2 px-1 font-medium"
-              >
-                <span aria-hidden="true">{option.icon}</span>
+              <label htmlFor={`theme-${option.value}`} className="console-option-label cursor-pointer">
+                <span className="console-option-icon" aria-hidden="true">
+                  {option.icon}
+                </span>
                 {option.label}
               </label>
-              <span className="text-xs text-[var(--color-muted)]">{option.description}</span>
+              <span className="console-option-desc">{option.description}</span>
             </div>
           ))}
         </div>
       </SettingsSection>
 
-      <SettingsSection id={SECTION_IDS.agents} anchorOffset={anchorOffset} headingId="connected-agents-heading" testId="connected-agents-section" title="Connected agents">
-        <p className="text-xs text-[var(--color-muted)]">
-          Always-on daemons pinging Curio appear automatically here, in comment <code>@</code> autocomplete, and in Task Board assignees.
-          If started without <code>--name</code>, a daemon uses its API token label as its <code>@handle</code>.
-        </p>
+      <SettingsSection
+        id={SECTION_IDS.agents}
+        anchorOffset={anchorOffset}
+        headingId="connected-agents-heading"
+        testId="connected-agents-section"
+        title="Connected agents"
+        description={
+          <>
+            Always-on daemons pinging Curio appear automatically here, in comment <code>@</code> autocomplete, and in Task Board assignees.
+            If started without <code>--name</code>, a daemon uses its API token label as its <code>@handle</code>.
+          </>
+        }
+      >
         {requests.agents.error ? (
           <LoadError
             message={`Connected agents did not load. ${requests.agents.error}`}
@@ -956,13 +986,13 @@ export function SettingsPage({ me }: SettingsPageProps) {
         ) : null}
         {feedback.agents ? <SectionFeedback feedback={feedback.agents} testId="agents-feedback" /> : null}
         {/* Opens by itself once the list has loaded and is empty; the toggle keeps the viewer's choice. */}
-        <div className="mt-3 border border-[var(--color-line)] bg-[var(--color-surface-weak)]" data-testid="connect-agent-panel">
+        <div className="console-panel" data-testid="connect-agent-panel">
           <button
             type="button"
             aria-expanded={connectPanelOpen}
             aria-controls="connect-agent-steps"
             onClick={() => setConnectPanelOverride(!connectPanelOpen)}
-            className="flex w-full items-center justify-between gap-2 px-3 py-2 text-left text-sm font-medium text-[var(--color-ink)] hover:bg-[var(--color-surface-hover)]"
+            className="console-panel-toggle"
             data-testid="connect-agent-toggle"
           >
             <span>Connect an agent</span>
@@ -971,10 +1001,7 @@ export function SettingsPage({ me }: SettingsPageProps) {
             </span>
           </button>
           {connectPanelOpen ? (
-            <div
-              id="connect-agent-steps"
-              className="space-y-2 border-t border-[var(--color-line)] p-3 text-xs text-[var(--color-muted)]"
-            >
+            <div id="connect-agent-steps" className="console-panel-body">
               <p>
                 Run these on the machine the daemon runs on. The first opens a sign-in page in your
                 browser; the other two register the daemon with{' '}
@@ -986,15 +1013,13 @@ export function SettingsPage({ me }: SettingsPageProps) {
                     <span className="font-mono text-[11px] text-[var(--color-muted)]" aria-hidden="true">
                       {index + 1}.
                     </span>
-                    <code className="min-w-0 flex-1 basis-64 break-all border border-[var(--color-line)] bg-[var(--color-surface)] px-2 py-1 font-mono text-xs text-[var(--color-ink)]">
-                      {command}
-                    </code>
+                    <code className="console-command basis-64 break-all">{command}</code>
                     <span aria-live="polite">
                       <button
                         type="button"
                         onClick={() => copyAgentCommand(index)}
                         data-testid={`copy-agent-command-${index}`}
-                        className="border border-[var(--color-line-strong)] bg-[var(--color-surface)] px-2 py-1 font-mono text-xs text-[var(--color-ink)] hover:bg-[var(--color-surface-hover)]"
+                        className="btn btn-soft border border-[var(--color-line-strong)] bg-[var(--color-surface)] text-[var(--color-ink)]"
                       >
                         {copiedCommand === index ? 'Copied' : 'Copy'}
                       </button>
@@ -1007,7 +1032,7 @@ export function SettingsPage({ me }: SettingsPageProps) {
                   type="button"
                   onClick={prepareAgentToken}
                   data-testid="prepare-agent-token"
-                  className="border border-[var(--color-line-strong)] bg-[var(--color-surface)] px-2.5 py-1 text-xs text-[var(--color-ink)] hover:bg-[var(--color-surface-hover)]"
+                  className="btn btn-soft border border-[var(--color-line-strong)] bg-[var(--color-surface)] text-[var(--color-ink)]"
                 >
                   Prepare agent token
                 </button>
@@ -1021,41 +1046,23 @@ export function SettingsPage({ me }: SettingsPageProps) {
           ) : null}
         </div>
         {agentsListMissing ? null : (
-          <ul
-            className="mt-3 divide-y divide-[var(--color-line)] border border-[var(--color-line)] text-sm"
-            aria-busy={connectedAgents === null || undefined}
-          >
+          <ul className="console-list text-sm" aria-busy={connectedAgents === null || undefined}>
             {connectedAgents === null ? <ListSkeleton label="Loading connected agents…" /> : null}
             {connectedAgents?.map((agent) => (
-              <li key={agent.handle} className="flex flex-wrap items-center gap-2 p-3" data-testid="connected-agent-row">
+              <li key={agent.handle} className="console-row" data-testid="connected-agent-row">
                 <span className="font-mono font-medium text-[var(--color-ink)]">@{agent.handle}</span>
-                <span
-                  className={`border px-1.5 py-0.5 font-mono text-[11px] uppercase tracking-wide ${
-                    agent.online
-                      ? 'border-[var(--color-info)] bg-[var(--color-info-soft)] text-[var(--color-info)]'
-                      : 'border-[var(--color-line)] text-[var(--color-muted)]'
-                  }`}
-                >
+                <span className={`console-pill ${agent.online ? 'is-positive' : ''}`}>
                   {agent.online ? 'online' : 'offline'}
                 </span>
                 {/* Presence metadata from the daemon's heartbeat; each piece is optional. */}
                 {(agent.active_runs ?? 0) > 0 ? (
-                  <span
-                    className="border border-[var(--color-ink)] bg-[var(--color-surface-hover)] px-1.5 py-0.5 font-mono text-[11px] text-[var(--color-ink)]"
-                    data-testid="agent-busy-badge"
-                  >
+                  <span className="console-pill is-info" data-testid="agent-busy-badge">
                     {agent.active_runs} running
                   </span>
                 ) : null}
-                <span className="border border-[var(--color-line)] px-1.5 py-0.5 font-mono text-[11px] text-[var(--color-muted)]">
-                  {agent.runner}
-                </span>
+                <span className="console-pill">{agent.runner}</span>
                 {agent.model ? (
-                  <span
-                    className="max-w-full truncate border border-[var(--color-line)] px-1.5 py-0.5 font-mono text-[11px] text-[var(--color-ink-soft)]"
-                    title={agent.model}
-                    data-testid="agent-model"
-                  >
+                  <span className="console-pill is-plain max-w-full truncate" title={agent.model} data-testid="agent-model">
                     {agent.model}
                   </span>
                 ) : null}
@@ -1064,11 +1071,7 @@ export function SettingsPage({ me }: SettingsPageProps) {
                     on {agent.host}
                   </span>
                 ) : null}
-                {agent.catch_all ? (
-                  <span className="border border-[var(--color-line)] px-1.5 py-0.5 font-mono text-[11px] text-[var(--color-muted)]">
-                    catch-all
-                  </span>
-                ) : null}
+                {agent.catch_all ? <span className="console-pill">catch-all</span> : null}
                 {agent.description ? (
                   <span className="text-xs text-[var(--color-muted)]">{agent.description}</span>
                 ) : null}
@@ -1079,7 +1082,7 @@ export function SettingsPage({ me }: SettingsPageProps) {
                   type="button"
                   disabled={removingAgent !== null}
                   onClick={() => void removeAgent(agent.handle)}
-                  className="text-xs text-[var(--color-danger)] underline disabled:opacity-60"
+                  className="btn btn-ghost text-[var(--color-danger)]"
                   data-testid="remove-connected-agent"
                 >
                   {removingAgent === agent.handle ? 'Removing…' : 'Remove'}
@@ -1087,7 +1090,7 @@ export function SettingsPage({ me }: SettingsPageProps) {
               </li>
             ))}
             {connectedAgents?.length === 0 ? (
-              <li className="p-3 text-xs text-[var(--color-muted)]">
+              <li className="console-empty">
                 No always-on agents connected yet. Start one with <code>npx -y curio-mcp agent start</code>.
               </li>
             ) : null}
@@ -1095,17 +1098,24 @@ export function SettingsPage({ me }: SettingsPageProps) {
         )}
       </SettingsSection>
 
-      <SettingsSection id={SECTION_IDS.tokens} anchorOffset={anchorOffset} headingId="tokens-heading" title="API tokens">
-        <p className="text-xs text-[var(--color-muted)]">
-          Agents authenticate with <code>Authorization: Bearer curio_…</code>. Scopes hide tools they cannot use.
-        </p>
-        <form className="mt-3 text-sm" onSubmit={(event) => void createToken(event)} noValidate>
+      <SettingsSection
+        id={SECTION_IDS.tokens}
+        anchorOffset={anchorOffset}
+        headingId="tokens-heading"
+        title="API tokens"
+        description={
+          <>
+            Agents authenticate with <code>Authorization: Bearer curio_…</code>. Scopes hide tools they cannot use.
+          </>
+        }
+      >
+        <form className="text-sm" onSubmit={(event) => void createToken(event)} noValidate>
           {/* The text fields share one grid row so their labels and inputs line up. The artifact-scope
               hint is a grid item of its own, in the row beneath that field, so it never makes its
               column taller and lifts that field above the others (stacked in a single column below md). */}
           <div className="grid grid-cols-1 items-end gap-x-2 gap-y-2 md:grid-cols-[auto_auto_minmax(16rem,1fr)] md:gap-y-1">
             <div>
-              <label className="block font-medium" htmlFor="token-name">
+              <label className="console-label" htmlFor="token-name">
                 Label
               </label>
               <input
@@ -1115,7 +1125,7 @@ export function SettingsPage({ me }: SettingsPageProps) {
                 placeholder="claude-code laptop"
                 aria-invalid={tokenErrors.name ? true : undefined}
                 aria-describedby={tokenErrors.name ? 'token-name-error' : undefined}
-                className={`mt-1 ${INPUT_CLASS} ${tokenErrors.name ? INVALID_BORDER_CLASS : INPUT_BORDER_CLASS}`}
+                className={`mt-1 ${tokenErrors.name ? INVALID_INPUT_CLASS : INPUT_CLASS}`}
               />
               {tokenErrors.name ? (
                 <p id="token-name-error" role="alert" className={FIELD_ERROR_CLASS}>
@@ -1124,7 +1134,7 @@ export function SettingsPage({ me }: SettingsPageProps) {
               ) : null}
             </div>
             <div>
-              <label className="block font-medium" htmlFor="token-expiry">
+              <label className="console-label" htmlFor="token-expiry">
                 Expires (optional)
               </label>
               <input
@@ -1134,7 +1144,7 @@ export function SettingsPage({ me }: SettingsPageProps) {
                 onChange={(event) => setExpiresAt(event.target.value)}
                 aria-invalid={tokenErrors.expiry ? true : undefined}
                 aria-describedby={tokenErrors.expiry ? 'token-expiry-error' : undefined}
-                className={`mt-1 ${INPUT_CLASS} ${tokenErrors.expiry ? INVALID_BORDER_CLASS : INPUT_BORDER_CLASS}`}
+                className={`mt-1 ${tokenErrors.expiry ? INVALID_INPUT_CLASS : INPUT_CLASS}`}
               />
               {tokenErrors.expiry ? (
                 <p id="token-expiry-error" role="alert" className={FIELD_ERROR_CLASS}>
@@ -1143,7 +1153,7 @@ export function SettingsPage({ me }: SettingsPageProps) {
               ) : null}
             </div>
             <div>
-              <label className="block font-medium" htmlFor="token-artifact-scope">
+              <label className="console-label" htmlFor="token-artifact-scope">
                 Only these artifacts (optional)
               </label>
               <input
@@ -1153,10 +1163,10 @@ export function SettingsPage({ me }: SettingsPageProps) {
                 placeholder="quiet-harbor-4f2a, https://…/a/other-slug"
                 aria-invalid={tokenErrors.scope ? true : undefined}
                 aria-describedby={tokenErrors.scope ? 'token-artifact-scope-help token-artifact-scope-error' : 'token-artifact-scope-help'}
-                className={`mt-1 w-full ${INPUT_CLASS} ${tokenErrors.scope ? INVALID_BORDER_CLASS : INPUT_BORDER_CLASS}`}
+                className={`mt-1 w-full ${tokenErrors.scope ? INVALID_INPUT_CLASS : INPUT_CLASS}`}
               />
             </div>
-            <p id="token-artifact-scope-help" className="text-xs text-[var(--color-muted)] md:col-start-3">
+            <p id="token-artifact-scope-help" className="console-hint md:col-start-3">
               Slugs, <code>curio://</code> URIs, or artifact URLs, separated by commas. Leave empty for all artifacts you can access.
             </p>
             {tokenErrors.scope ? (
@@ -1168,9 +1178,9 @@ export function SettingsPage({ me }: SettingsPageProps) {
           {/* Scopes and the submit button wrap together below the fields. */}
           <div className="mt-2 flex flex-wrap items-end gap-2">
             <fieldset className="flex flex-wrap gap-2">
-              <legend className="block font-medium">Scopes</legend>
+              <legend className="console-label mb-1">Scopes</legend>
               {ALL_SCOPES.map((scope) => (
-                <label key={scope} className="flex items-center gap-1 border border-[var(--color-line)] px-2 py-1 text-[var(--color-ink)]">
+                <label key={scope} className="console-scope">
                   <input
                     type="checkbox"
                     checked={scopes.includes(scope)}
@@ -1199,21 +1209,21 @@ export function SettingsPage({ me }: SettingsPageProps) {
         ) : null}
 
         {newToken ? (
-          <div className="mt-3 border border-[var(--color-warning)] bg-[var(--color-warning-soft)] p-3 text-sm" role="alert">
+          <div className="console-feedback border border-[var(--color-warning)] bg-[var(--color-warning-soft)] p-3 text-sm" role="alert">
             <p className="font-medium">Copy this token now — it is shown once.</p>
-            <code className="mt-1 block break-all bg-[var(--color-surface)] px-2 py-1 font-mono text-xs text-[var(--color-ink)]">{newToken}</code>
-            <div className="mt-2 flex flex-wrap items-center gap-2">
+            <code className="console-command mt-2 flex break-all">{newToken}</code>
+            <div className="console-actions mt-2">
               <span aria-live="polite">
                 <button
                   type="button"
                   data-testid="copy-new-token"
                   onClick={() => void copyToClipboard(newToken).then((ok) => setCopiedToken(ok))}
-                  className="border border-[var(--color-primary)] bg-[var(--color-primary)] px-2 py-1 text-xs font-medium text-[var(--color-on-primary)] hover:bg-[var(--color-primary-strong)]"
+                  className="btn btn-primary"
                 >
                   {copiedToken ? 'Copied' : 'Copy'}
                 </button>
               </span>
-              <button type="button" className="border border-[var(--color-warning)] px-2 py-1 text-xs" onClick={() => setNewToken(null)}>
+              <button type="button" className="btn btn-soft border border-[var(--color-warning)]" onClick={() => setNewToken(null)}>
                 I saved it
               </button>
             </div>
@@ -1232,10 +1242,10 @@ export function SettingsPage({ me }: SettingsPageProps) {
         />
 
         {activeTokens.length > 1 ? (
-          <div className="mt-3 flex flex-wrap items-center justify-end gap-2 text-xs">
+          <div className="flex flex-wrap items-center justify-end gap-2 text-xs">
             {confirmRevokeAll ? (
               <div
-                className="flex flex-wrap items-center gap-2 border border-[var(--color-danger)] bg-[var(--color-danger-soft)] px-3 py-1.5"
+                className="console-feedback flex flex-wrap items-center gap-2 border border-[var(--color-danger)] bg-[var(--color-danger-soft)] px-3 py-1.5"
                 data-testid="revoke-all-tokens-confirm"
               >
                 <span className="font-medium text-[var(--color-danger)]">
@@ -1254,7 +1264,7 @@ export function SettingsPage({ me }: SettingsPageProps) {
                   type="button"
                   disabled={revokingAll}
                   onClick={() => setConfirmRevokeAll(false)}
-                  className="border border-[var(--color-line)] bg-[var(--color-surface)] px-2.5 py-1 text-[var(--color-ink)] hover:bg-[var(--color-surface-hover)]"
+                  className="btn btn-soft border border-[var(--color-line)] bg-[var(--color-surface)] text-[var(--color-ink)]"
                 >
                   Cancel
                 </button>
@@ -1264,7 +1274,7 @@ export function SettingsPage({ me }: SettingsPageProps) {
                 type="button"
                 onClick={() => setConfirmRevokeAll(true)}
                 data-testid="revoke-all-tokens-trigger"
-                className="border border-[var(--color-danger)] px-3 py-1 text-[var(--color-danger)] hover:bg-[var(--color-danger-soft)]"
+                className="btn btn-soft border border-[var(--color-danger)] text-[var(--color-danger)]"
               >
                 Revoke all
               </button>
@@ -1273,23 +1283,15 @@ export function SettingsPage({ me }: SettingsPageProps) {
         ) : null}
 
         {tokensListMissing ? null : (
-          <ul
-            className="mt-3 divide-y divide-[var(--color-line)] border border-[var(--color-line)] text-sm"
-            data-testid="active-tokens-list"
-            aria-busy={tokens === null || undefined}
-          >
+          <ul className="console-list text-sm" data-testid="active-tokens-list" aria-busy={tokens === null || undefined}>
             {tokens === null ? <ListSkeleton label="Loading API tokens…" /> : null}
             {visibleTokens.map((token) => (
-              <li key={token.id} className="flex flex-wrap items-center gap-2 p-3" data-testid="active-token-row">
+              <li key={token.id} className="console-row" data-testid="active-token-row">
                 <span className="font-medium">{token.name}</span>
                 <code className="text-xs text-[var(--color-muted)]">curio_{token.prefix}_…</code>
-                <span className="text-xs">{token.scopes.join(', ')}</span>
+                <span className="text-xs text-[var(--color-ink-soft)]">{token.scopes.join(', ')}</span>
                 {token.artifact_scope ? (
-                  <span
-                    className="border border-[var(--color-line)] px-1.5 py-0.5 text-xs text-[var(--color-ink)]"
-                    title={token.artifact_scope.join(', ')}
-                    data-testid="token-artifact-scope"
-                  >
+                  <span className="console-pill" title={token.artifact_scope.join(', ')} data-testid="token-artifact-scope">
                     {token.artifact_scope.length === 1
                       ? `only ${token.artifact_scope[0]}`
                       : `only ${token.artifact_scope.length} artifacts`}
@@ -1298,7 +1300,11 @@ export function SettingsPage({ me }: SettingsPageProps) {
                 <span className="text-xs text-[var(--color-muted)]">
                   {token.last_used_at ? `last used ${new Date(token.last_used_at).toLocaleString()}` : 'never used'}
                 </span>
-                <button type="button" onClick={() => setPendingRevokeToken(token)} className="ml-auto text-xs text-[var(--color-danger)] underline">
+                <button
+                  type="button"
+                  onClick={() => setPendingRevokeToken(token)}
+                  className="btn btn-ghost ml-auto text-[var(--color-danger)]"
+                >
                   Revoke
                 </button>
               </li>
@@ -1307,14 +1313,20 @@ export function SettingsPage({ me }: SettingsPageProps) {
               tokenQuery.trim() ? (
                 <NoMatchRow query={tokenQuery} noun="token" onClear={() => setTokenQuery('')} />
               ) : (
-                <li className="p-3 text-[var(--color-muted)]">No active API tokens.</li>
+                <li className="console-empty">No active API tokens.</li>
               )
             ) : null}
           </ul>
         )}
       </SettingsSection>
 
-      <SettingsSection id={SECTION_IDS.sessions} anchorOffset={anchorOffset} headingId="sessions-heading" title="Active sessions">
+      <SettingsSection
+        id={SECTION_IDS.sessions}
+        anchorOffset={anchorOffset}
+        headingId="sessions-heading"
+        title="Active sessions"
+        description="Every browser and device signed in to this account. Revoking one signs that device out immediately."
+      >
         {requests.sessions.error ? (
           <LoadError
             message={`Active sessions did not load. ${requests.sessions.error}`}
@@ -1335,26 +1347,22 @@ export function SettingsPage({ me }: SettingsPageProps) {
           noun="session"
         />
         {sessionsListMissing ? null : (
-          <ul
-            className="mt-3 divide-y divide-[var(--color-line)] border border-[var(--color-line)] text-sm"
-            aria-labelledby="sessions-heading"
-            data-testid="active-sessions-list"
-            aria-busy={sessions === null || undefined}
-          >
+          <ul className="console-list text-sm" aria-labelledby="sessions-heading" data-testid="active-sessions-list" aria-busy={sessions === null || undefined}>
             {sessions === null ? <ListSkeleton label="Loading active sessions…" /> : null}
             {visibleSessions.map((session) => (
-              <li key={session.id} className="flex flex-wrap items-center gap-2 p-3" data-testid="active-session-row">
+              <li key={session.id} className="console-row" data-testid="active-session-row">
                 <span>{sessionLabel(session)}</span>
-                <span
-                  className="border border-[var(--color-line)] px-1.5 py-0.5 text-xs text-[var(--color-muted)]"
-                  data-testid="session-auth-method"
-                >
+                <span className="console-pill" data-testid="session-auth-method">
                   {authMethodLabel(session.auth_method)}
                 </span>
                 <span className="text-xs text-[var(--color-muted)]">
                   {new Date(session.last_seen_at).toLocaleString()} · {session.ip ?? 'no ip'}
                 </span>
-                <button type="button" onClick={() => setPendingRevokeSession(session)} className="ml-auto text-xs text-[var(--color-danger)] underline">
+                <button
+                  type="button"
+                  onClick={() => setPendingRevokeSession(session)}
+                  className="btn btn-ghost ml-auto text-[var(--color-danger)]"
+                >
                   Revoke
                 </button>
               </li>
@@ -1363,23 +1371,26 @@ export function SettingsPage({ me }: SettingsPageProps) {
               sessionQuery.trim() ? (
                 <NoMatchRow query={sessionQuery} noun="session" onClear={() => setSessionQuery('')} />
               ) : (
-                <li className="p-3 text-[var(--color-muted)]" data-testid="active-sessions-empty">No active sessions.</li>
+                <li className="console-empty" data-testid="active-sessions-empty">No active sessions.</li>
               )
             ) : null}
           </ul>
         )}
       </SettingsSection>
 
-      <SettingsSection id={SECTION_IDS.export} anchorOffset={anchorOffset} headingId="export-heading" title="Export my library">
-        <p className="mt-1 text-sm text-[var(--color-muted)]">
-          Builds a ZIP with fixed safe paths inside the no-network export worker. Every export is audited.
-        </p>
-        <p className="mt-2 text-xs text-[var(--color-muted)]" data-testid="bulk-export-limits">
+      <SettingsSection
+        id={SECTION_IDS.export}
+        anchorOffset={anchorOffset}
+        headingId="export-heading"
+        title="Export my library"
+        description="Builds a ZIP with fixed safe paths inside the no-network export worker. Every export is audited."
+      >
+        <p className="console-hint" data-testid="bulk-export-limits">
           One export can contain at most {BULK_EXPORT_MAX_ARTIFACTS} artifacts and 64 MiB of content. “Owned by me” holds
           the artifacts you own. “Shared with me” holds the artifacts other people shared with you that you can
           download; view-only artifacts are never included.
         </p>
-        <div className="mt-3 flex flex-wrap items-center gap-2 text-sm">
+        <div className="console-actions text-sm">
           <label className="sr-only" htmlFor="bulk-export-scope">
             Export scope
           </label>
@@ -1407,46 +1418,43 @@ export function SettingsPage({ me }: SettingsPageProps) {
         {feedback.export ? <SectionFeedback feedback={feedback.export} testId="export-feedback" /> : null}
       </SettingsSection>
 
-      <SettingsSection id={SECTION_IDS.approvals} anchorOffset={anchorOffset} headingId="approvals-heading" title="Capability approvals">
-        <p className="mt-1 text-sm text-[var(--color-muted)]">
-          Artifacts you allowed to use browser storage or <code>ai.complete</code>. Approvals are per artifact and
-          version and bound to this browser.
-        </p>
+      <SettingsSection
+        id={SECTION_IDS.approvals}
+        anchorOffset={anchorOffset}
+        headingId="approvals-heading"
+        title="Capability approvals"
+        description={
+          <>
+            Artifacts you allowed to use browser storage or <code>ai.complete</code>. Approvals are per artifact and
+            version and bound to this browser.
+          </>
+        }
+      >
         {feedback.approvals ? <SectionFeedback feedback={feedback.approvals} testId="approvals-feedback" /> : null}
         {approvals.length === 0 ? (
-          <p className="mt-3 text-sm text-[var(--color-muted)]" data-testid="approvals-empty">
+          <p className="console-empty" data-testid="approvals-empty">
             No saved approvals.
           </p>
         ) : (
-          <ul
-            className="mt-3 divide-y divide-[var(--color-line)] border border-[var(--color-line)]"
-            data-testid="approval-list"
-          >
+          <ul className="console-list" data-testid="approval-list">
             {approvals.map((entry) => (
               <li
                 key={`${entry.capability}-${entry.slug}-${entry.version}`}
-                className="flex items-center gap-2 p-3 text-sm"
+                className="console-row text-sm"
                 data-testid="approval-row"
                 data-capability={entry.capability}
               >
                 <a className="min-w-0 flex-1 truncate underline" href={`/a/${entry.slug}/v/${entry.version}`}>
                   {entry.slug}
                 </a>
-                <span className="border border-[var(--color-line)] px-2 py-0.5 text-xs">v{entry.version}</span>
-                <span
-                  className={`px-2 py-0.5 text-xs ${
-                    entry.capability === 'ai.complete'
-                      ? 'border border-[var(--color-info)] bg-[var(--color-info-soft)] text-[var(--color-info)]'
-                      : 'border border-[var(--color-info)] bg-[var(--color-info-soft)] text-[var(--color-info)]'
-                  }`}
-                  data-testid="approval-capability"
-                >
+                <span className="console-pill is-plain">v{entry.version}</span>
+                <span className="console-pill is-info" data-testid="approval-capability">
                   {entry.capability}
                 </span>
                 <button
                   type="button"
                   onClick={() => revokeApproval(entry)}
-                  className="text-xs text-[var(--color-danger)] underline"
+                  className="btn btn-ghost text-[var(--color-danger)]"
                 >
                   Revoke
                 </button>
@@ -1456,7 +1464,13 @@ export function SettingsPage({ me }: SettingsPageProps) {
         )}
       </SettingsSection>
 
-      <SettingsSection id={SECTION_IDS.notifications} anchorOffset={anchorOffset} headingId="notifications-heading" title="Notifications">
+      <SettingsSection
+        id={SECTION_IDS.notifications}
+        anchorOffset={anchorOffset}
+        headingId="notifications-heading"
+        title="Notifications"
+        description="Email notifications name the artifact and the commenter only — never the comment text."
+      >
         {requests.preferences.error ? (
           <LoadError
             message={`Your notification preference did not load. ${requests.preferences.error}`}
@@ -1466,7 +1480,7 @@ export function SettingsPage({ me }: SettingsPageProps) {
           />
         ) : null}
         {feedback.notifications ? <SectionFeedback feedback={feedback.notifications} testId="notifications-feedback" /> : null}
-        <label className="mt-3 flex items-start gap-2 text-sm">
+        <label className="console-row items-start text-sm">
           <input
             type="checkbox"
             checked={commentNotifications}
@@ -1484,10 +1498,18 @@ export function SettingsPage({ me }: SettingsPageProps) {
         </label>
       </SettingsSection>
 
-      <SettingsSection id={SECTION_IDS.aliases} anchorOffset={anchorOffset} headingId="aliases-heading" title="Email aliases">
-        <p className="text-xs text-[var(--color-muted)]">
-          Primary: <strong>{primary}</strong>. Grants sent to a verified alias reach this account.
-        </p>
+      <SettingsSection
+        id={SECTION_IDS.aliases}
+        anchorOffset={anchorOffset}
+        headingId="aliases-heading"
+        title="Email aliases"
+        description={
+          <>
+            Primary: <strong className="text-[var(--color-ink)]">{primary}</strong>. Grants sent to a verified alias
+            reach this account.
+          </>
+        }
+      >
         {requests.aliases.error ? (
           <LoadError
             message={`Email aliases did not load. ${requests.aliases.error}`}
@@ -1496,9 +1518,9 @@ export function SettingsPage({ me }: SettingsPageProps) {
             testId="aliases-load-error"
           />
         ) : null}
-        <form className="mt-3 flex flex-wrap items-end gap-2 text-sm" onSubmit={(event) => void addAlias(event)} noValidate>
-          <div className="min-w-0 flex-1 basis-64 max-w-md">
-            <label className="block font-medium" htmlFor="alias-email">
+        <form className="console-actions items-end text-sm" onSubmit={(event) => void addAlias(event)} noValidate>
+          <div className="console-field min-w-0 flex-1 basis-64 max-w-md">
+            <label className="console-label" htmlFor="alias-email">
               Add alias
             </label>
             <input
@@ -1511,7 +1533,7 @@ export function SettingsPage({ me }: SettingsPageProps) {
               }}
               aria-invalid={aliasEmailError ? true : undefined}
               aria-describedby={aliasEmailError ? 'alias-email-error' : undefined}
-              className={`mt-1 w-full ${INPUT_CLASS} ${aliasEmailError ? INVALID_BORDER_CLASS : INPUT_BORDER_CLASS}`}
+              className={`mt-1 w-full ${aliasEmailError ? INVALID_INPUT_CLASS : INPUT_CLASS}`}
               placeholder="also-me@example.com"
             />
             {aliasEmailError ? (
@@ -1526,23 +1548,23 @@ export function SettingsPage({ me }: SettingsPageProps) {
         </form>
         {feedback.aliases ? <SectionFeedback feedback={feedback.aliases} testId="aliases-feedback" /> : null}
         {aliasesListMissing ? null : (
-          <ul className="mt-3 space-y-2 text-sm" aria-busy={aliases === null || undefined}>
+          <ul className="console-list text-sm" aria-busy={aliases === null || undefined}>
             {aliases === null ? <ListSkeleton label="Loading email aliases…" /> : null}
             {aliases?.map((alias) => (
-              <li key={alias.email} className="flex flex-wrap items-center gap-2">
+              <li key={alias.email} className="console-row">
                 <code className="break-all text-xs">{alias.email}</code>
                 <span className="text-xs text-[var(--color-muted)]">verified {new Date(alias.verified_at).toLocaleDateString()}</span>
                 <button
                   type="button"
                   disabled={removingAlias !== null}
                   onClick={() => void removeAlias(alias.email)}
-                  className="ml-auto text-xs text-[var(--color-danger)] underline disabled:opacity-60"
+                  className="btn btn-ghost ml-auto text-[var(--color-danger)]"
                 >
                   {removingAlias === alias.email ? 'Removing…' : 'Remove'}
                 </button>
               </li>
             ))}
-            {aliases?.length === 0 ? <li className="text-[var(--color-muted)]">No aliases.</li> : null}
+            {aliases?.length === 0 ? <li className="console-empty">No aliases.</li> : null}
           </ul>
         )}
       </SettingsSection>

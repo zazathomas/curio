@@ -10,6 +10,7 @@
     [data-app-header] button, [data-app-nav] :is(a, button), .workspace-toolbar__control,
     .workspace-toolbar__menu-trigger, .workspace-toolbar__title-group, #gallery-search,
     .library-page button, .library-page [role='tab'], [data-folder-id] button,
+    .console-page :is(button, [role='button']), .console-page [role='tab'],
     .review-view button, .rs-share button, [data-testid='board-viewer'] button,
     [data-testid='board-card-drawer'] button, [data-testid='activity-drawer'] button,
     .markdown-editor button, .markdown-editor label:has(input[type='file']),
@@ -26,7 +27,7 @@
     font-size: 1rem;
     scroll-margin-block: 1rem;
   }
-  html :is(.rs-input, .csv-editor input, #gallery-tag, [data-testid='board-search'], #new-folder-name, #selection-toolbar-input) {
+  html :is(.rs-input, .csv-editor input, #gallery-tag, [data-testid='board-search'], #new-folder-name, #selection-toolbar-input, .console-input) {
     min-height: var(--touch-size);
   }
   html [role='menu'] {

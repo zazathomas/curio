@@ -4,7 +4,7 @@ import { HorizontalScrollContainer } from '../components/ScrollArea';
 import { SkeletonAdminPage } from '../components/Skeleton';
 import { ConfirmActionDialog } from '../components/ConfirmActionDialog';
 import { GroupsManager } from '../components/GroupsManager';
-import { SectionJumpNav } from '../components/SectionJumpNav';
+import { SectionJumpNav, useWorkspaceName } from '../components/SectionJumpNav';
 import { UserEmailPicker } from '../components/UserEmailPicker';
 import { useToast } from '../components/ToastProvider';
 import {
@@ -20,6 +20,7 @@ import {
   type ScimTokenSummary,
 } from '../lib/api';
 import { ErrorPage } from '../components/ErrorPage';
+import './console.css';
 
 /** UI-UX U6: audit explorer chips over common action prefixes (client-side). */
 const AUDIT_CHIPS: { id: string; label: string; prefixes: string[] }[] = [
@@ -86,22 +87,16 @@ export function describeBrokenChain(result: AuditVerifyResponse): { headline: st
   };
 }
 
-const BUTTON_PRIMARY =
-  'border border-[var(--color-ink)] bg-[var(--color-ink)] px-3 py-1.5 text-sm font-medium text-[var(--color-ink-inverted)] hover:bg-[var(--color-ink-soft)] disabled:opacity-50';
-const BUTTON_DEFAULT =
-  'border border-[var(--color-line)] bg-[var(--color-surface)] px-3 py-1.5 text-sm text-[var(--color-ink)] hover:bg-[var(--color-surface-hover)] disabled:opacity-50';
+/** Refined console primitives: shared button/field shapes from styles.css + console.css. */
+const BUTTON_PRIMARY = 'btn btn-primary';
+const BUTTON_DEFAULT = 'btn btn-soft border border-[var(--color-line)] bg-[var(--color-surface)]';
 const BUTTON_DANGER =
-  'border border-[var(--color-danger)] bg-[var(--color-danger)] px-3 py-1.5 text-sm font-medium text-[var(--color-danger-ink)] hover:opacity-90 disabled:opacity-50';
-const BUTTON_DANGER_OUTLINE =
-  'border border-[var(--color-danger)] bg-[var(--color-surface)] px-3 py-1.5 text-sm text-[var(--color-danger)] hover:bg-[var(--color-danger-soft)] disabled:opacity-50';
-const INPUT =
-  'w-full border border-[var(--color-line-strong)] bg-[var(--color-surface)] px-2.5 py-1.5 text-sm text-[var(--color-ink)] placeholder:text-[var(--color-muted)]';
-const SEARCH_INPUT =
-  'min-w-48 flex-1 border border-[var(--color-line-strong)] bg-[var(--color-surface)] px-2.5 py-1 text-sm text-[var(--color-ink)] placeholder:text-[var(--color-muted)]';
-const BUTTON_SMALL =
-  'border border-[var(--color-line)] bg-[var(--color-surface)] px-2 py-1 text-xs text-[var(--color-ink)] hover:bg-[var(--color-surface-hover)]';
-const BUTTON_SMALL_DANGER =
-  'border border-[var(--color-danger)] bg-[var(--color-surface)] px-2 py-1 text-xs text-[var(--color-danger)] hover:bg-[var(--color-danger-soft)]';
+  'btn border border-[var(--color-danger)] bg-[var(--color-danger)] px-3 py-1.5 font-medium text-[var(--color-danger-ink)]';
+const BUTTON_DANGER_OUTLINE = 'btn btn-soft border border-[var(--color-danger)] text-[var(--color-danger)]';
+const INPUT = 'console-input';
+const SEARCH_INPUT = 'console-input console-input-search';
+const BUTTON_SMALL = 'btn btn-ghost border border-[var(--color-line)] bg-[var(--color-surface)]';
+const BUTTON_SMALL_DANGER = 'btn btn-ghost border border-[var(--color-danger)] text-[var(--color-danger)]';
 
 type NoticeTone = 'success' | 'danger';
 
@@ -113,7 +108,7 @@ const NOTICE_CLASS: Record<NoticeTone, string> = {
 /** Inline feedback inside a section: an error is announced assertively, an outcome politely. */
 function SectionNotice({ tone, testId, children }: { tone: NoticeTone; testId: string; children: ReactNode }) {
   return (
-    <p role={tone === 'danger' ? 'alert' : 'status'} data-testid={testId} className={NOTICE_CLASS[tone]}>
+    <p role={tone === 'danger' ? 'alert' : 'status'} data-testid={testId} className={`console-feedback ${NOTICE_CLASS[tone]}`}>
       {children}
     </p>
   );
@@ -125,7 +120,7 @@ function LoadError({ message, onRetry, testId }: { message: string; onRetry: () 
     <div
       role="alert"
       data-testid={testId}
-      className="flex flex-wrap items-center gap-2 border border-[var(--color-danger)] bg-[var(--color-danger-soft)] px-3 py-2 text-sm text-[var(--color-danger)]"
+      className="console-feedback flex flex-wrap items-center gap-2 border border-[var(--color-danger)] bg-[var(--color-danger-soft)] px-3 py-2 text-sm text-[var(--color-danger)]"
     >
       <span>{message}</span>
       <button
@@ -554,6 +549,7 @@ export function AdminPage({ me }: AdminPageProps) {
   }, [connectors, connectorSearch]);
 
   const operator = me?.user ?? null;
+  const workspaceName = useWorkspaceName();
   const enabledPolicies = POLICY_TOGGLES.filter((toggle) => Boolean(policy[toggle.key])).length;
   const jumpItems = [
     { id: 'policies-heading', label: 'Policies', badge: `${enabledPolicies}/${POLICY_TOGGLES.length}` },
@@ -918,35 +914,38 @@ export function AdminPage({ me }: AdminPageProps) {
   const brokenChain = verification && !verification.ok ? describeBrokenChain(verification) : null;
 
   return (
-    <div className="space-y-6">
-      <div>
-        <h1 className="font-mono text-2xl text-[var(--color-ink)]">Operator panel</h1>
-        <p className="text-sm text-[var(--color-muted)]">
-          Runtime policy, reconciliation, offboarding, takedown, and the hash-chained audit log.
-        </p>
-      </div>
+    <div className="console-page">
+      <header className="console-head">
+        <div className="console-head-text">
+          <nav aria-label="Breadcrumb" className="console-crumb" data-testid="admin-breadcrumb">
+            <span>{workspaceName}</span>
+            <span aria-hidden="true">/</span>
+            <span aria-current="page">Operator</span>
+          </nav>
+          <h1 className="console-title">Operator panel</h1>
+          <p className="console-lead">
+            Runtime policy, reconciliation, offboarding, takedown, and the hash-chained audit log.
+          </p>
+        </div>
+      </header>
 
       {/* Jump nav for every operator section, with a live count where the section has one. */}
       <SectionJumpNav items={jumpItems} ariaLabel="Operator sections" />
 
       {loadError ? (
         <div
-          className="flex flex-wrap items-center gap-2 border border-[var(--color-danger)] bg-[var(--color-danger-soft)] px-3 py-2 text-sm text-[var(--color-danger)]"
+          className="console-feedback flex flex-wrap items-center gap-2 border border-[var(--color-danger)] bg-[var(--color-danger-soft)] px-3 py-2 text-sm text-[var(--color-danger)]"
           role="alert"
           data-testid="admin-load-error"
         >
           <span>{loadError}</span>
-          <button
-            type="button"
-            onClick={() => void refresh()}
-            className="border border-[var(--color-danger)] bg-[var(--color-surface)] px-2 py-1 text-xs font-medium text-[var(--color-danger)] hover:bg-[var(--color-surface-hover)]"
-          >
+          <button type="button" onClick={() => void refresh()} className="btn btn-soft border border-[var(--color-danger)] text-[var(--color-danger)]">
             Retry
           </button>
         </div>
       ) : null}
       {reconcileNotes.length > 0 ? (
-        <ul className="border border-[var(--color-warning)] bg-[var(--color-warning-soft)] px-3 py-2 text-sm text-[var(--color-warning)]">
+        <ul className="console-feedback border border-[var(--color-warning)] bg-[var(--color-warning-soft)] px-3 py-2 text-sm text-[var(--color-warning)]">
           {reconcileNotes.map((note) => (
             <li key={note}>Reconciliation: {note}</li>
           ))}
@@ -954,49 +953,40 @@ export function AdminPage({ me }: AdminPageProps) {
       ) : null}
 
       {/* UI-UX U6: overview KPI strip. */}
-      <section aria-label="Overview" className="grid gap-3 sm:grid-cols-2 xl:grid-cols-4" data-testid="kpi-strip">
-        <div className="border border-[var(--color-line)] bg-[var(--color-surface)] p-4">
-          <p className="font-mono text-[11px] uppercase tracking-[0.12em] text-[var(--color-muted)]">Audit chain</p>
+      <section aria-label="Overview" className="console-kpi-grid" data-testid="kpi-strip">
+        <div className="console-kpi curio-card">
+          <p className="console-kpi-label">Audit chain</p>
           {verifyError ? (
             <>
-              <p
-                className="mt-1 inline-flex items-center gap-1.5 border border-[var(--color-warning)] bg-[var(--color-warning-soft)] px-2 py-0.5 font-mono text-[11px] uppercase tracking-wide text-[var(--color-warning)]"
-                data-testid="kpi-chain-error"
-              >
+              <p className="console-pill is-warning mt-1 w-fit" data-testid="kpi-chain-error">
                 Verify error
               </p>
-              <p className="mt-1 break-words text-sm text-[var(--color-muted)]">{verifyError}</p>
-              <button
-                type="button"
-                onClick={() => void verifyChain()}
-                className="mt-2 border border-[var(--color-line)] px-2 py-1 text-xs text-[var(--color-ink)] hover:bg-[var(--color-surface-hover)]"
-              >
+              <p className="console-kpi-note break-words">{verifyError}</p>
+              <button type="button" onClick={() => void verifyChain()} className="btn btn-ghost mt-1 w-fit">
                 Retry verify
               </button>
             </>
           ) : verification ? (
             <>
               <p
-                className={`mt-1 inline-flex items-center gap-1.5 border px-2 py-0.5 font-mono text-[11px] uppercase tracking-wide ${
-                  verification.ok
-                    ? 'border-[var(--color-success)] bg-[var(--color-success-soft)] text-[var(--color-success)]'
-                    : 'border-[var(--color-danger)] bg-[var(--color-danger-soft)] text-[var(--color-danger)]'
-                }`}
+                className={`console-pill mt-1 w-fit ${verification.ok ? 'is-positive' : 'is-danger'}`}
                 data-testid="kpi-chain-status"
               >
                 {verification.ok ? 'Verified' : 'Failed'}
               </p>
-              <p className="mt-1 font-mono text-xl text-[var(--color-ink)]">{verification.rows} <span className="text-xs text-[var(--color-muted)]">rows</span></p>
+              <p className="console-kpi-value">
+                {verification.rows} <small>rows</small>
+              </p>
             </>
           ) : (
-            <p className="mt-1 text-sm text-[var(--color-muted)]">Checking…</p>
+            <p className="console-kpi-note">Checking…</p>
           )}
         </div>
-        <div className="border border-[var(--color-line)] bg-[var(--color-surface)] p-4">
-          <p className="font-mono text-[11px] uppercase tracking-[0.12em] text-[var(--color-muted)]">Asset storage</p>
+        <div className="console-kpi curio-card">
+          <p className="console-kpi-label">Asset storage</p>
           {storage ? (
             <>
-              <p className="mt-1 font-mono text-lg text-[var(--color-ink)]" data-testid="kpi-storage">
+              <p className="console-kpi-value" data-testid="kpi-storage">
                 {storage.total_assets} files · {(storage.total_bytes / (1024 * 1024)).toFixed(2)} MiB
               </p>
               {Number(policy.MAX_USER_ASSET_BYTES ?? 0) > 0 && storage.by_user.length > 0 ? (
@@ -1005,51 +995,54 @@ export function AdminPage({ me }: AdminPageProps) {
                   const heaviest = [...storage.by_user].sort((a, b) => b.bytes - a.bytes)[0]!;
                   const ratio = Math.min(100, Math.round((heaviest.bytes / quota) * 100));
                   return (
-                    <div className="mt-2">
+                    <div className="mt-1">
                       <div
                         role="progressbar"
                         aria-valuenow={ratio}
                         aria-valuemin={0}
                         aria-valuemax={100}
                         aria-label="Heaviest user asset usage"
-                        className="h-1.5 overflow-hidden border border-[var(--color-line)] bg-[var(--color-surface-weak)]"
+                        className="console-progress"
                       >
-                        <div className="h-full bg-[var(--color-ink)]" style={{ width: `${ratio}%` }} />
+                        <div className="console-progress-fill" style={{ width: `${ratio}%` }} />
                       </div>
-                      <p className="mt-1 text-xs text-[var(--color-muted)]">
-                        Top user at {ratio}% of the per-user quota
-                      </p>
+                      <p className="console-kpi-note">Top user at {ratio}% of the per-user quota</p>
                     </div>
                   );
                 })()
               ) : null}
             </>
           ) : (
-            <p className="mt-1 text-sm text-[var(--color-muted)]">No metrics</p>
+            <p className="console-kpi-note">No metrics</p>
           )}
         </div>
-        <div className="border border-[var(--color-line)] bg-[var(--color-surface)] p-4">
-          <p className="font-mono text-[11px] uppercase tracking-[0.12em] text-[var(--color-muted)]">Active connectors</p>
-          <p className="mt-1 font-mono text-xl text-[var(--color-ink)]" data-testid="kpi-connectors">
-            {connectors.filter((connector) => connector.enabled).length} of {connectors.length} enabled
+        <div className="console-kpi curio-card">
+          <p className="console-kpi-label">Active connectors</p>
+          <p className="console-kpi-value" data-testid="kpi-connectors">
+            {connectors.filter((connector) => connector.enabled).length} <small>of {connectors.length} enabled</small>
           </p>
         </div>
-        <div className="border border-[var(--color-line)] bg-[var(--color-surface)] p-4">
-          <p className="font-mono text-[11px] uppercase tracking-[0.12em] text-[var(--color-muted)]">Groups</p>
-          <p className="mt-1 font-mono text-xl text-[var(--color-ink)]" data-testid="kpi-groups">
-            {groups.length} group{groups.length === 1 ? '' : 's'}
+        <div className="console-kpi curio-card">
+          <p className="console-kpi-label">Groups</p>
+          <p className="console-kpi-value" data-testid="kpi-groups">
+            {groups.length} <small>group{groups.length === 1 ? '' : 's'}</small>
           </p>
         </div>
       </section>
 
-      <section className="border border-[var(--color-line)] bg-[var(--color-surface)] p-5" aria-labelledby="policies-heading">
-        <h2 id="policies-heading" className="scroll-mt-28 font-mono text-base text-[var(--color-ink)]">
-          Policy
-        </h2>
-        <p className="text-xs text-[var(--color-muted)]">
-          Tightening a policy reconciles existing state (public links disabled, disallowed invites expired) with audit entries.
-        </p>
-        <div className="mt-3 space-y-2">
+      <section className="console-card curio-card" aria-labelledby="policies-heading">
+        <div className="console-card-head">
+          <div className="console-card-heading">
+            <h2 id="policies-heading" className="console-card-title scroll-mt-28">
+              Policy
+            </h2>
+            <p className="console-card-desc">
+              Tightening a policy reconciles existing state (public links disabled, disallowed invites expired) with audit entries.
+            </p>
+          </div>
+        </div>
+        <div className="console-card-body">
+        <div className="space-y-2">
           {policyNotice ? (
             <SectionNotice tone="success" testId="policy-notice">
               {policyNotice}
@@ -1071,13 +1064,13 @@ export function AdminPage({ me }: AdminPageProps) {
                 onChange={(event) => void togglePolicy(toggle.key, event.target.checked)}
               />
               <label htmlFor={`policy-${toggle.key}`}>
-                <span className="font-medium">{toggle.label}</span>
-                <span className="block text-xs text-[var(--color-muted)]">{toggle.hint}</span>
+                <span className="console-label">{toggle.label}</span>
+                <span className="console-hint mt-0.5 block">{toggle.hint}</span>
               </label>
             </li>
           ))}
           <li className="flex flex-wrap items-center gap-2">
-            <label className="font-medium" htmlFor="policy-agent-share">
+            <label className="console-label" htmlFor="policy-agent-share">
               Agent share confirmation
             </label>
             <CurioSelect
@@ -1093,7 +1086,7 @@ export function AdminPage({ me }: AdminPageProps) {
             />
           </li>
           <li className="flex flex-wrap items-center gap-2">
-            <label className="font-medium" htmlFor="policy-max-versions">
+            <label className="console-label" htmlFor="policy-max-versions">
               Max versions per artifact
             </label>
             <input
@@ -1111,13 +1104,13 @@ export function AdminPage({ me }: AdminPageProps) {
                 if (next === Number(policy.MAX_VERSIONS_PER_ARTIFACT ?? 0)) return;
                 void togglePolicy('MAX_VERSIONS_PER_ARTIFACT', next);
               }}
-              className="w-24 border border-[var(--color-line)] px-2 py-1"
+              className="console-input console-input-w-sm"
               data-testid="policy-max-versions"
             />
-            <span className="text-xs text-[var(--color-muted)]">0 = default (5 rolling versions per artifact; ceiling 20)</span>
+            <span className="console-hint">0 = default (5 rolling versions per artifact; ceiling 20)</span>
           </li>
           <li className="flex flex-wrap items-center gap-2">
-            <label className="font-medium" htmlFor="policy-purge-grace-days">
+            <label className="console-label" htmlFor="policy-purge-grace-days">
               Soft-delete grace period (days)
             </label>
             <input
@@ -1136,13 +1129,13 @@ export function AdminPage({ me }: AdminPageProps) {
                 if (next === Number(policy.RETENTION_PURGE_GRACE_DAYS ?? 7)) return;
                 void togglePolicy('RETENTION_PURGE_GRACE_DAYS', next);
               }}
-              className="w-24 border border-[var(--color-line)] px-2 py-1"
+              className="console-input console-input-w-sm"
               data-testid="policy-purge-grace-days"
             />
-            <span className="text-xs text-[var(--color-muted)]">Default 7 days before permanent purge (owners can also delete immediately)</span>
+            <span className="console-hint">Default 7 days before permanent purge (owners can also delete immediately)</span>
           </li>
           <li className="flex flex-wrap items-center gap-2">
-            <label className="font-medium" htmlFor="policy-domains">
+            <label className="console-label" htmlFor="policy-domains">
               Allowed invite domains
             </label>
             <input
@@ -1166,11 +1159,11 @@ export function AdminPage({ me }: AdminPageProps) {
                 void togglePolicy('POLICY_EMAIL_DOMAINS', nextDomains);
               }}
               placeholder="example.com, subsidiary.example"
-              className="min-w-64 flex-1 border border-[var(--color-line)] px-2 py-1"
+              className="console-input console-input-inline min-w-64 flex-1"
             />
           </li>
           <li className="flex flex-wrap items-center gap-2">
-            <label className="font-medium" htmlFor="policy-sso-domains">
+            <label className="console-label" htmlFor="policy-sso-domains">
               SSO-only domains
             </label>
             <input
@@ -1194,32 +1187,32 @@ export function AdminPage({ me }: AdminPageProps) {
                 void togglePolicy('POLICY_SSO_DOMAINS', nextDomains);
               }}
               placeholder="company.com"
-              className="min-w-64 flex-1 border border-[var(--color-line)] px-2 py-1"
+              className="console-input console-input-inline min-w-64 flex-1"
             />
-            <span className="text-xs text-[var(--color-muted)]">
+            <span className="console-hint">
               Users at these domains sign in with OIDC or the identity plugin only; invites are link-less and magic links are never issued.
             </span>
           </li>
         </ul>
 
         {/* UI-UX U6: workspace branding (public metadata, persisted under Policies). */}
-        <div className="mt-4 border border-dashed border-[var(--color-line)] p-3" data-testid="branding-editor">
-          <p className="text-sm font-medium">Workspace branding</p>
-          <p className="text-xs text-[var(--color-muted)]">
+        <div className="mt-2 border border-dashed border-[var(--color-line)] p-3" data-testid="branding-editor">
+          <p className="console-subhead">Workspace branding</p>
+          <p className="console-hint mt-0.5">
             The name and banner appear in the header and on the sign-in page for everyone.
           </p>
           <div className="mt-2 grid gap-2 text-sm md:grid-cols-3">
-            <label className="block font-medium" htmlFor="brand-name">
+            <label className="console-label" htmlFor="brand-name">
               Name
               <input
                 id="brand-name"
                 value={brandNameDraft}
                 onChange={(event) => setBrandNameDraft(event.target.value)}
                 placeholder="Curio"
-                className="mt-1 w-full border border-[var(--color-line)] px-2 py-1.5"
+                className="console-input mt-1"
               />
             </label>
-            <label className="block font-medium" htmlFor="brand-banner-text">
+            <label className="console-label" htmlFor="brand-banner-text">
               Banner text (empty hides it)
               <input
                 id="brand-banner-text"
@@ -1227,10 +1220,10 @@ export function AdminPage({ me }: AdminPageProps) {
                 onChange={(event) => setBrandBannerTextDraft(event.target.value)}
                 placeholder="INTERNAL — Engineering"
                 maxLength={200}
-                className="mt-1 w-full border border-[var(--color-line)] px-2 py-1.5"
+                className="console-input mt-1"
               />
             </label>
-            <div className="block font-medium">
+            <div className="console-label">
               <label className="block" htmlFor="brand-banner-tone">
                 Banner tone
               </label>
@@ -1247,7 +1240,7 @@ export function AdminPage({ me }: AdminPageProps) {
                 className="mt-1 w-full font-normal"
               />
             </div>
-            <label className="block font-medium" htmlFor="brand-logo-url">
+            <label className="console-label" htmlFor="brand-logo-url">
               Custom logo URL (optional)
               <input
                 id="brand-logo-url"
@@ -1255,10 +1248,10 @@ export function AdminPage({ me }: AdminPageProps) {
                 onChange={(event) => setBrandLogoUrlDraft(event.target.value)}
                 placeholder="/custom-logo.svg or https://…"
                 maxLength={500}
-                className="mt-1 w-full border border-[var(--color-line)] px-2 py-1.5 font-mono text-xs"
+                className="console-input mt-1 font-mono text-xs"
               />
             </label>
-            <label className="block font-medium" htmlFor="brand-favicon-url">
+            <label className="console-label" htmlFor="brand-favicon-url">
               Custom favicon URL (optional)
               <input
                 id="brand-favicon-url"
@@ -1266,28 +1259,34 @@ export function AdminPage({ me }: AdminPageProps) {
                 onChange={(event) => setBrandFaviconUrlDraft(event.target.value)}
                 placeholder="/favicon.svg or https://…"
                 maxLength={500}
-                className="mt-1 w-full border border-[var(--color-line)] px-2 py-1.5 font-mono text-xs"
+                className="console-input mt-1 font-mono text-xs"
               />
             </label>
           </div>
-          <button
-            type="button"
-            onClick={() => void saveBranding()}
-            className="mt-2 border border-[var(--color-ink)] bg-[var(--color-ink)] px-3 py-1.5 text-sm font-medium text-[var(--color-ink-inverted)] hover:bg-[var(--color-ink-soft)]"
-          >
+          <button type="button" onClick={() => void saveBranding()} className={`${BUTTON_PRIMARY} mt-2`}>
             Save branding
           </button>
         </div>
+        </div>
       </section>
 
-      <section className="border border-[var(--color-line)] bg-[var(--color-surface)] p-5" aria-labelledby="offboarding-heading">
-        <h2 id="offboarding-heading" className="scroll-mt-28 font-mono text-base text-[var(--color-ink)]">
-          User offboarding & artifact takedown
-        </h2>
-        <div className="mt-3 grid gap-6 text-sm md:grid-cols-2">
+      <section className="console-card curio-card" aria-labelledby="offboarding-heading">
+        <div className="console-card-head">
+          <div className="console-card-heading">
+            <h2 id="offboarding-heading" className="console-card-title scroll-mt-28">
+              User offboarding & artifact takedown
+            </h2>
+            <p className="console-card-desc">
+              Sign a person out everywhere, re-home or delete what they own, and take down a single artifact with a
+              recorded reason.
+            </p>
+          </div>
+        </div>
+        <div className="console-card-body">
+        <div className="grid gap-6 text-sm md:grid-cols-2">
           <div className="space-y-3" data-testid="offboarding-panel">
-            <h3 className="text-sm font-medium text-[var(--color-ink)]">Offboard a user</h3>
-            <p className="text-xs text-[var(--color-muted)]">
+            <h3 className="console-subhead">Offboard a user</h3>
+            <p className="console-hint">
               Pick the account from the user directory. Offboarding signs the user out everywhere, revokes their
               tokens and pending invites, removes every group membership, and re-homes or deletes the artifacts
               they own.
@@ -1299,7 +1298,7 @@ export function AdminPage({ me }: AdminPageProps) {
               </SectionNotice>
             ) : null}
             <div className="space-y-1">
-              <label className="block text-xs font-medium" htmlFor="offboard-target">
+              <label className="console-label" htmlFor="offboard-target">
                 User to offboard
               </label>
               <UserEmailPicker
@@ -1311,12 +1310,12 @@ export function AdminPage({ me }: AdminPageProps) {
                 excludeUserIds={operator ? [operator.id] : []}
                 disabled={pendingBusy}
               />
-              <p className="text-xs text-[var(--color-muted)]">
+              <p className="console-hint">
                 Your own account is never offered: operators cannot offboard themselves.
               </p>
             </div>
             <div className="space-y-1">
-              <label className="block text-xs font-medium" htmlFor="offboard-transfer">
+              <label className="console-label" htmlFor="offboard-transfer">
                 Transfer owned artifacts to (optional)
               </label>
               <UserEmailPicker
@@ -1332,7 +1331,7 @@ export function AdminPage({ me }: AdminPageProps) {
                 excludeEmails={offboardTarget ? [offboardTarget.email, ...offboardTarget.aliases] : []}
                 disabled={pendingBusy}
               />
-              <p className="text-xs text-[var(--color-muted)]">
+              <p className="console-hint">
                 Leave empty to delete the owned artifacts instead. Artifacts under legal hold stay in place either
                 way.
               </p>
@@ -1348,10 +1347,10 @@ export function AdminPage({ me }: AdminPageProps) {
             </button>
             {offboardResult ? (
               <div
-                className="border border-[var(--color-line)] bg-[var(--color-surface-weak)] p-3 text-xs"
+                className="console-feedback border border-[var(--color-line)] bg-[var(--color-surface-weak)] p-3 text-xs"
                 data-testid="offboard-result"
               >
-                <p className="font-mono text-[11px] uppercase tracking-[0.12em] text-[var(--color-muted)]">Offboarding summary</p>
+                <p className="console-kpi-label">Offboarding summary</p>
                 <dl className="mt-2 grid grid-cols-2 gap-x-4 gap-y-2 sm:grid-cols-3">
                   <ResultStat label="Sessions revoked" value={offboardResult.sessionsRevoked} />
                   <ResultStat label="Tokens revoked" value={offboardResult.tokensRevoked} />
@@ -1370,8 +1369,8 @@ export function AdminPage({ me }: AdminPageProps) {
             ) : null}
           </div>
           <div className="space-y-3" data-testid="takedown-panel">
-            <h3 className="text-sm font-medium text-[var(--color-ink)]">Take down an artifact</h3>
-            <p className="text-xs text-[var(--color-muted)]">
+            <h3 className="console-subhead">Take down an artifact</h3>
+            <p className="console-hint">
               Soft-deletes the artifact and records the reason in the audit log. An artifact under legal hold is
               refused until the hold is released.
             </p>
@@ -1385,7 +1384,7 @@ export function AdminPage({ me }: AdminPageProps) {
                 {takedownNotice}
               </SectionNotice>
             ) : null}
-            <label className="block font-medium" htmlFor="takedown-slug">
+            <label className="console-label" htmlFor="takedown-slug">
               Takedown artifact slug
               <input
                 id="takedown-slug"
@@ -1399,7 +1398,7 @@ export function AdminPage({ me }: AdminPageProps) {
                 disabled={pendingBusy}
               />
             </label>
-            <label className="block font-medium" htmlFor="takedown-reason">
+            <label className="console-label" htmlFor="takedown-reason">
               Reason
               <input
                 id="takedown-reason"
@@ -1414,23 +1413,29 @@ export function AdminPage({ me }: AdminPageProps) {
               type="button"
               onClick={requestTakedown}
               disabled={pendingBusy}
-              className={BUTTON_DANGER_OUTLINE}
+              className={`${BUTTON_DANGER_OUTLINE} w-fit`}
               data-testid="takedown-submit"
             >
               Take down
             </button>
           </div>
         </div>
+        </div>
       </section>
 
-      <section className="border border-[var(--color-line)] bg-[var(--color-surface)] p-5" aria-labelledby="retention-heading">
-        <h2 id="retention-heading" className="scroll-mt-28 font-mono text-base text-[var(--color-ink)]">
-          Retention & legal hold
-        </h2>
-        <p className="mt-1 text-sm text-[var(--color-muted)]">
-          Sweeps honour <code>RETENTION_DAYS</code>; an artifact under legal hold is never soft-deleted or purged, and
-          its owner is notified before any automated deletion.
-        </p>
+      <section className="console-card curio-card" aria-labelledby="retention-heading">
+        <div className="console-card-head">
+          <div className="console-card-heading">
+            <h2 id="retention-heading" className="console-card-title scroll-mt-28">
+              Retention & legal hold
+            </h2>
+            <p className="console-card-desc">
+              Sweeps honour <code>RETENTION_DAYS</code>; an artifact under legal hold is never soft-deleted or purged, and
+              its owner is notified before any automated deletion.
+            </p>
+          </div>
+        </div>
+        <div className="console-card-body">
         {holdError && pendingAction === null ? (
           <SectionNotice tone="danger" testId="legal-hold-error">
             {holdError}
@@ -1441,8 +1446,8 @@ export function AdminPage({ me }: AdminPageProps) {
             {holdNotice}
           </SectionNotice>
         ) : null}
-        <div className="mt-3 flex flex-wrap items-end gap-2 text-sm">
-          <label className="block font-medium" htmlFor="hold-slug">
+        <div className="console-actions items-end text-sm">
+          <label className="console-label" htmlFor="hold-slug">
             Artifact slug
             <input
               id="hold-slug"
@@ -1456,7 +1461,7 @@ export function AdminPage({ me }: AdminPageProps) {
               disabled={pendingBusy}
             />
           </label>
-          <label className="block font-medium" htmlFor="hold-reason">
+          <label className="console-label" htmlFor="hold-reason">
             Reason
             <input
               id="hold-reason"
@@ -1486,7 +1491,7 @@ export function AdminPage({ me }: AdminPageProps) {
             Release hold
           </button>
         </div>
-        <div className="mt-3 flex flex-wrap items-center gap-2 text-sm">
+        <div className="console-actions text-sm">
           <button
             type="button"
             onClick={() => void dryRunRetention()}
@@ -1509,30 +1514,36 @@ export function AdminPage({ me }: AdminPageProps) {
             Run sweep now
           </button>
           {retentionReport ? (
-            <span className="text-xs text-[var(--color-muted)]" role="status" data-testid="retention-report">
+            <span className="console-hint" role="status" data-testid="retention-report">
               {retentionReport}
             </span>
           ) : null}
         </div>
         {retentionError && pendingAction === null ? (
-          <div className="mt-3">
+          <div>
             <SectionNotice tone="danger" testId="retention-error">
               {retentionError}
             </SectionNotice>
           </div>
         ) : null}
+        </div>
       </section>
 
-      <section className="border border-[var(--color-line)] bg-[var(--color-surface)] p-5" aria-labelledby="groups-heading">
-        <h2 id="groups-heading" className="scroll-mt-28 font-mono text-base text-[var(--color-ink)]">
-          Groups & SCIM 2.0
-        </h2>
-        <p className="mt-1 text-sm text-[var(--color-muted)]">
-          Groups are grant principals: effective role is the strongest of direct, folder, and group grants.
-          Removing a member revokes inherited access on their next request and drops live streams within a second.
-        </p>
+      <section className="console-card curio-card" aria-labelledby="groups-heading">
+        <div className="console-card-head">
+          <div className="console-card-heading">
+            <h2 id="groups-heading" className="console-card-title scroll-mt-28">
+              Groups & SCIM 2.0
+            </h2>
+            <p className="console-card-desc">
+              Groups are grant principals: effective role is the strongest of direct, folder, and group grants.
+              Removing a member revokes inherited access on their next request and drops live streams within a second.
+            </p>
+          </div>
+        </div>
+        <div className="console-card-body">
         {/* Groups manager: search, filters, creation, rename, rosters, and confirmed destructive actions. */}
-        <div className="mt-3">
+        <div>
           <GroupsManager
             groups={groups}
             loading={groupsLoading}
@@ -1541,18 +1552,18 @@ export function AdminPage({ me }: AdminPageProps) {
             onGroupsChanged={loadGroups}
           />
         </div>
-        <div className="mt-4 border border-dashed border-[var(--color-line)] p-3 text-sm">
+        <div className="border border-dashed border-[var(--color-line)] p-3 text-sm">
           <h3 className="text-[var(--color-ink)]">SCIM 2.0 provisioning</h3>
-          <p className="text-xs text-[var(--color-muted)]">
+          <p className="console-hint mt-1">
             Point your IdP at <code>{window.location.origin}/scim/v2</code> with a bearer token. Users and groups
             created there appear in Curio immediately; deactivating a user revokes sessions, tokens, and group
             memberships.
           </p>
-          <button type="button" onClick={() => void mintScimToken()} className="mt-2 border border-[var(--color-line)] px-3 py-1.5 text-xs">
+          <button type="button" onClick={() => void mintScimToken()} className={`${BUTTON_SMALL} mt-2`}>
             Mint SCIM token
           </button>
           {scimToken ? (
-            <p className="mt-2 break-all border border-[var(--color-line)] bg-[var(--color-surface-weak)] p-2 font-mono text-xs text-[var(--color-ink)]" data-testid="scim-token">
+            <p className="console-command mt-2 flex break-all" data-testid="scim-token">
               {scimToken}
             </p>
           ) : null}
@@ -1587,13 +1598,9 @@ export function AdminPage({ me }: AdminPageProps) {
             </p>
           ) : null}
           {scimTokens.length > 0 || !scimTokensError ? (
-            <ul
-              className="mt-3 divide-y divide-[var(--color-line)] border border-[var(--color-line)] text-xs"
-              aria-label="SCIM tokens"
-              data-testid="scim-token-list"
-            >
+            <ul className="console-list mt-3 text-xs" aria-label="SCIM tokens" data-testid="scim-token-list">
               {scimTokens.map((token) => (
-                <li key={token.id} className="flex flex-wrap items-center gap-2 p-2" data-testid="scim-token-row">
+                <li key={token.id} className="console-row" data-testid="scim-token-row">
                   <span className="font-medium text-[var(--color-ink)]">{token.name}</span>
                   <code className="font-mono text-[var(--color-muted)]">{token.prefix}…</code>
                   <span className="text-[var(--color-muted)]">
@@ -1611,7 +1618,7 @@ export function AdminPage({ me }: AdminPageProps) {
                         onClick={() => void revokeScimToken()}
                         disabled={revokingScimId !== null}
                         data-testid="scim-token-revoke-confirm"
-                        className="border border-[var(--color-danger)] bg-[var(--color-danger)] px-2 py-0.5 text-[var(--color-ink-inverted)] disabled:opacity-50"
+                        className="border border-[var(--color-danger)] bg-[var(--color-danger)] btn px-2 py-0.5 text-[var(--color-danger-ink)] disabled:opacity-50"
                       >
                         {revokingScimId !== null ? 'Revoking…' : 'Revoke'}
                       </button>
@@ -1619,7 +1626,7 @@ export function AdminPage({ me }: AdminPageProps) {
                         type="button"
                         onClick={() => setPendingRevokeScim(null)}
                         disabled={revokingScimId !== null}
-                        className="border border-[var(--color-line)] px-2 py-0.5 text-[var(--color-ink)] disabled:opacity-50"
+                        className={`${BUTTON_SMALL} disabled:opacity-50`}
                       >
                         Cancel
                       </button>
@@ -1631,7 +1638,7 @@ export function AdminPage({ me }: AdminPageProps) {
                       disabled={revokingScimId !== null}
                       aria-label={`Revoke SCIM token ${token.name}`}
                       data-testid="scim-token-revoke"
-                      className="ml-auto text-[var(--color-danger)] underline disabled:opacity-50"
+                      className="btn btn-ghost ml-auto text-[var(--color-danger)] disabled:opacity-50"
                     >
                       Revoke
                     </button>
@@ -1639,24 +1646,30 @@ export function AdminPage({ me }: AdminPageProps) {
                 </li>
               ))}
               {scimTokens.length === 0 ? (
-                <li className="p-2 text-[var(--color-muted)]" data-testid="scim-token-list-empty">
+                <li className="console-empty" data-testid="scim-token-list-empty">
                   No active SCIM tokens.
                 </li>
               ) : null}
             </ul>
           ) : null}
         </div>
+        </div>
       </section>
 
-      <section className="border border-[var(--color-line)] bg-[var(--color-surface)] p-5" aria-labelledby="connectors-heading">
-        <h2 id="connectors-heading" className="scroll-mt-28 font-mono text-base text-[var(--color-ink)]">
-          MCP connectors
-        </h2>
-        <p className="mt-1 text-sm text-[var(--color-muted)]">
-          Artifacts may only call the tools listed here, and every call asks the viewer first. Bearer
-          secrets are read from the named environment variable and never displayed.
-        </p>
-        <div className="mt-3 space-y-2">
+      <section className="console-card curio-card" aria-labelledby="connectors-heading">
+        <div className="console-card-head">
+          <div className="console-card-heading">
+            <h2 id="connectors-heading" className="console-card-title scroll-mt-28">
+              MCP connectors
+            </h2>
+            <p className="console-card-desc">
+              Artifacts may only call the tools listed here, and every call asks the viewer first. Bearer
+              secrets are read from the named environment variable and never displayed.
+            </p>
+          </div>
+        </div>
+        <div className="console-card-body">
+        <div className="space-y-2">
           {connectorNotice ? (
             <SectionNotice tone="success" testId="connector-notice">
               {connectorNotice}
@@ -1668,7 +1681,7 @@ export function AdminPage({ me }: AdminPageProps) {
             </SectionNotice>
           ) : null}
         </div>
-        <div className="mt-3 flex flex-wrap items-center gap-2 text-sm">
+        <div className="console-actions text-sm">
           <input
             type="text"
             inputMode="search"
@@ -1679,11 +1692,11 @@ export function AdminPage({ me }: AdminPageProps) {
             data-testid="connector-search-input"
             className={SEARCH_INPUT}
           />
-          <span className="text-xs text-[var(--color-muted)]" data-testid="connector-shown-count">
+          <span className="console-hint" data-testid="connector-shown-count">
             {filteredConnectors.length} of {connectors.length} shown
           </span>
         </div>
-        <ul className="mt-3 space-y-2 text-sm" data-testid="connector-list" aria-busy={connectorsLoading || undefined}>
+        <ul className="mt-1 space-y-2 text-sm" data-testid="connector-list" aria-busy={connectorsLoading || undefined}>
           {connectorsLoading && connectors.length === 0 ? (
             <li role="status" aria-busy="true" data-testid="connector-list-loading">
               <span className="sr-only">Loading connectors…</span>
@@ -1703,29 +1716,33 @@ export function AdminPage({ me }: AdminPageProps) {
             </li>
           ) : null}
           {!connectorsLoading && !connectorsError && connectors.length === 0 ? (
-            <li className="text-[var(--color-muted)]" data-testid="connector-list-empty">
+            <li className="console-empty" data-testid="connector-list-empty">
               No connectors configured.
             </li>
           ) : null}
           {connectors.length > 0 && filteredConnectors.length === 0 ? (
-            <li className="text-[var(--color-muted)]" data-testid="connector-list-no-match">
+            <li className="console-empty" data-testid="connector-list-no-match">
               No connectors match &quot;{connectorSearch.trim()}&quot;.
             </li>
           ) : null}
           {filteredConnectors.map((connector) => (
-            <li key={connector.id} className="border border-[var(--color-line)] p-3" data-testid="connector-card">
+            <li
+              key={connector.id}
+              className="console-feedback border border-[var(--color-line)] bg-[var(--color-surface)] p-3"
+              data-testid="connector-card"
+            >
               <div className="flex flex-wrap items-center gap-2">
                 <strong>{connector.name}</strong>
                 <span className="break-all text-xs text-[var(--color-muted)]">{connector.url}</span>
-                <span className="border border-[var(--color-line)] px-2 py-0.5 text-xs">
+                <span className="console-pill is-plain">
                   {connector.auth_kind} · {connector.secret_configured ? 'secret set' : 'no secret'}
                 </span>
-                <span className="border border-[var(--color-line)] px-2 py-0.5 text-xs">
+                <span className={`console-pill ${connector.enabled ? 'is-positive' : ''}`}>
                   {connector.enabled ? 'enabled' : 'disabled'}
                 </span>
               </div>
-              <p className="mt-1 text-xs text-[var(--color-muted)]">allowed tools: {connector.allowed_tools.join(', ') || 'none'}</p>
-              <div className="mt-2 flex flex-wrap gap-2">
+              <p className="console-hint mt-1">allowed tools: {connector.allowed_tools.join(', ') || 'none'}</p>
+              <div className="console-actions mt-2">
                 <button
                   type="button"
                   className={BUTTON_SMALL}
@@ -1758,11 +1775,11 @@ export function AdminPage({ me }: AdminPageProps) {
           ))}
         </ul>
         <form
-          className="mt-4 grid gap-2 text-sm md:grid-cols-2"
+          className="grid gap-2 text-sm md:grid-cols-2"
           onSubmit={(event) => void createConnector(event)}
           data-testid="connector-form"
         >
-          <label className="block font-medium" htmlFor="connector-name">
+          <label className="console-label" htmlFor="connector-name">
             Name
             <input
               id="connector-name"
@@ -1776,7 +1793,7 @@ export function AdminPage({ me }: AdminPageProps) {
               disabled={addingConnector}
             />
           </label>
-          <label className="block font-medium" htmlFor="connector-url">
+          <label className="console-label" htmlFor="connector-url">
             MCP endpoint
             <input
               id="connector-url"
@@ -1790,7 +1807,7 @@ export function AdminPage({ me }: AdminPageProps) {
               disabled={addingConnector}
             />
           </label>
-          <div className="block font-medium">
+          <div className="console-label">
             <label className="block" htmlFor="connector-auth">
               Auth
             </label>
@@ -1807,7 +1824,7 @@ export function AdminPage({ me }: AdminPageProps) {
               className="mt-1 w-full font-normal"
             />
           </div>
-          <label className="block font-medium" htmlFor="connector-secret">
+          <label className="console-label" htmlFor="connector-secret">
             Secret env var (bearer only)
             <input
               id="connector-secret"
@@ -1818,7 +1835,7 @@ export function AdminPage({ me }: AdminPageProps) {
               disabled={addingConnector}
             />
           </label>
-          <label className="block font-medium md:col-span-2" htmlFor="connector-allowed">
+          <label className="console-label md:col-span-2" htmlFor="connector-allowed">
             Allowed tools (comma separated)
             <input
               id="connector-allowed"
@@ -1831,7 +1848,7 @@ export function AdminPage({ me }: AdminPageProps) {
           </label>
           {connectorFormError ? (
             <p
-              className="border border-[var(--color-danger)] bg-[var(--color-danger-soft)] px-3 py-2 text-sm text-[var(--color-danger)] md:col-span-2"
+              className="console-feedback border border-[var(--color-danger)] bg-[var(--color-danger-soft)] px-3 py-2 text-sm text-[var(--color-danger)] md:col-span-2"
               role="alert"
               data-testid="connector-form-error"
             >
@@ -1848,17 +1865,23 @@ export function AdminPage({ me }: AdminPageProps) {
             {addingConnector ? 'Adding…' : 'Add connector'}
           </button>
         </form>
+        </div>
       </section>
 
-      <section className="border border-[var(--color-line)] bg-[var(--color-surface)] p-5" aria-labelledby="storage-heading">
-        <h2 id="storage-heading" className="scroll-mt-28 font-mono text-base text-[var(--color-ink)]">
-          Asset storage
-        </h2>
-        <p className="mt-1 text-sm text-[var(--color-muted)]">
-          Uploaded images are content-addressed and re-encoded; anything not scanned clean blocks external sharing.
-        </p>
+      <section className="console-card curio-card" aria-labelledby="storage-heading">
+        <div className="console-card-head">
+          <div className="console-card-heading">
+            <h2 id="storage-heading" className="console-card-title scroll-mt-28">
+              Asset storage
+            </h2>
+            <p className="console-card-desc">
+              Uploaded images are content-addressed and re-encoded; anything not scanned clean blocks external sharing.
+            </p>
+          </div>
+        </div>
+        <div className="console-card-body">
         {storageError && storage === null ? (
-          <div className="mt-3">
+          <div>
             <LoadError
               message={`Could not load storage metrics: ${storageError}`}
               onRetry={() => void loadStorage()}
@@ -1867,20 +1890,20 @@ export function AdminPage({ me }: AdminPageProps) {
           </div>
         ) : null}
         {storageLoading && storage === null ? (
-          <p className="mt-3 text-sm text-[var(--color-muted)]" role="status" data-testid="storage-loading">
+          <p className="console-hint" role="status" data-testid="storage-loading">
             Loading storage metrics…
           </p>
         ) : null}
         {storage ? (
-          <div className="mt-3 space-y-2 text-sm">
+          <div className="space-y-2 text-sm">
             <p data-testid="asset-usage">
               {storage.total_assets} asset(s) · {(storage.total_bytes / (1024 * 1024)).toFixed(2)} MiB ·{' '}
               {storage.non_clean} not clean
             </p>
             {storage.by_user.length > 0 ? (
-              <ul className="divide-y divide-[var(--color-line)] border border-[var(--color-line)] text-xs">
+              <ul className="console-list text-xs">
                 {storage.by_user.map((row) => (
-                  <li key={row.user_id ?? row.email ?? 'unknown'} className="flex items-center gap-2 p-2">
+                  <li key={row.user_id ?? row.email ?? 'unknown'} className="console-row">
                     <span className="min-w-0 flex-1 truncate">{row.email ?? 'deleted user'}</span>
                     <span>{row.assets} file(s)</span>
                     <span>{(row.bytes / 1024).toFixed(1)} KiB</span>
@@ -1890,102 +1913,102 @@ export function AdminPage({ me }: AdminPageProps) {
             ) : null}
           </div>
         ) : !storageError && !storageLoading ? (
-          <p className="mt-3 text-sm text-[var(--color-muted)]">No storage metrics available.</p>
+          <p className="console-empty">No storage metrics available.</p>
         ) : null}
+        </div>
       </section>
 
       {/* UI-UX U6: audit log explorer — chips, text/actor/date filters, expandable rows. */}
-      <section className="border border-[var(--color-line)] bg-[var(--color-surface)] p-5" aria-labelledby="audit-heading">
-        <div className="flex flex-wrap items-center gap-2">
-          <h2 id="audit-heading" className="scroll-mt-28 font-mono text-base text-[var(--color-ink)]">
-            Audit log
-          </h2>
-          <button type="button" onClick={() => void verifyChain()} className="border border-[var(--color-line)] px-2 py-1 text-sm text-[var(--color-ink)] hover:bg-[var(--color-surface-hover)]">
-            Verify chain
-          </button>
-          <button type="button" onClick={() => void exportChain()} className="border border-[var(--color-line)] px-2 py-1 text-sm text-[var(--color-ink)] hover:bg-[var(--color-surface-hover)]">
-            Export JSONL
-          </button>
-          <button type="button" onClick={() => void refresh()} className="border border-[var(--color-line)] px-2 py-1 text-sm text-[var(--color-ink)] hover:bg-[var(--color-surface-hover)]">
-            Refresh
-          </button>
+      <section className="console-card curio-card" aria-labelledby="audit-heading">
+        <div className="console-card-head">
+          <div className="console-card-heading">
+            <h2 id="audit-heading" className="console-card-title scroll-mt-28">
+              Audit log
+            </h2>
+            <p className="console-card-desc">
+              Every entry is hash-chained: verify the chain, filter by action or actor, and export the raw JSONL.
+            </p>
+          </div>
+          <div className="console-card-tools">
+            <button type="button" onClick={() => void verifyChain()} className={BUTTON_SMALL}>
+              Verify chain
+            </button>
+            <button type="button" onClick={() => void exportChain()} className={BUTTON_SMALL}>
+              Export JSONL
+            </button>
+            <button type="button" onClick={() => void refresh()} className={BUTTON_SMALL}>
+              Refresh
+            </button>
+          </div>
         </div>
-
+        <div className="console-card-body">
         {/* Filter chips for common action prefixes. */}
-        <div className="mt-3 flex flex-wrap items-center gap-1.5" role="group" aria-label="Audit action filters" data-testid="audit-chips">
+        <div className="flex flex-wrap items-center gap-1.5" role="group" aria-label="Audit action filters" data-testid="audit-chips">
           {AUDIT_CHIPS.map((chip) => (
             <button
               key={chip.id}
               type="button"
               aria-pressed={auditChip === chip.id}
               onClick={() => setAuditChip(chip.id)}
-              className={`border px-2.5 py-1 font-mono text-xs ${
-                auditChip === chip.id
-                  ? 'border-[var(--color-ink)] bg-[var(--color-ink)] font-medium text-[var(--color-ink-inverted)]'
-                  : 'border-[var(--color-line)] text-[var(--color-ink-soft)] hover:bg-[var(--color-surface-hover)]'
-              }`}
+              className={`console-jump-link${auditChip === chip.id ? ' is-active' : ''}`}
             >
               {chip.label}
             </button>
           ))}
         </div>
 
-        <div className="mt-2 flex flex-wrap items-center gap-2 text-sm">
+        <div className="console-actions text-sm">
           <input
             aria-label="Filter audit by action"
             value={actionFilter}
             onChange={(event) => setActionFilter(event.target.value)}
             placeholder="filter action text"
-            className="min-w-40 border border-[var(--color-line-strong)] bg-[var(--color-surface)] px-2 py-1 text-[var(--color-ink)]"
+            className="console-input console-input-inline"
           />
           <input
             aria-label="Filter audit by actor id"
             value={actorFilter}
             onChange={(event) => setActorFilter(event.target.value)}
             placeholder="actor id"
-            className="min-w-40 border border-[var(--color-line-strong)] bg-[var(--color-surface)] px-2 py-1 text-[var(--color-ink)]"
+            className="console-input console-input-inline"
           />
-          <label className="flex items-center gap-1 text-xs text-[var(--color-muted)]">
+          <label className="console-row text-xs text-[var(--color-muted)]">
             From
             <input
               type="date"
               value={dateFrom}
               onChange={(event) => setDateFrom(event.target.value)}
-              className="border border-[var(--color-line-strong)] bg-[var(--color-surface)] px-2 py-1 text-[var(--color-ink)]"
+              className="console-input console-input-inline"
             />
           </label>
-          <label className="flex items-center gap-1 text-xs text-[var(--color-muted)]">
+          <label className="console-row text-xs text-[var(--color-muted)]">
             To
             <input
               type="date"
               value={dateTo}
               onChange={(event) => setDateTo(event.target.value)}
-              className="border border-[var(--color-line-strong)] bg-[var(--color-surface)] px-2 py-1 text-[var(--color-ink)]"
+              className="console-input console-input-inline"
             />
           </label>
-          <span className="text-xs text-[var(--color-muted)]" data-testid="audit-shown-count">
+          <span className="console-hint" data-testid="audit-shown-count">
             {filteredEntries.length} of {entries.length} shown
           </span>
         </div>
 
         {verifyError ? (
           <div
-            className="mt-3 flex flex-wrap items-center gap-2 border border-[var(--color-warning)] bg-[var(--color-warning-soft)] px-3 py-2 text-sm text-[var(--color-warning)]"
+            className="console-feedback flex flex-wrap items-center gap-2 border border-[var(--color-warning)] bg-[var(--color-warning-soft)] px-3 py-2 text-sm text-[var(--color-warning)]"
             role="alert"
             data-testid="chain-error"
           >
             <span>Could not verify the audit chain. {verifyError}</span>
-            <button
-              type="button"
-              onClick={() => void verifyChain()}
-              className="border border-[var(--color-warning)] bg-[var(--color-surface)] px-2 py-1 text-xs font-medium text-[var(--color-warning)] hover:bg-[var(--color-surface-hover)]"
-            >
+            <button type="button" onClick={() => void verifyChain()} className={`${BUTTON_SMALL} border-[var(--color-warning)] text-[var(--color-warning)]`}>
               Retry
             </button>
           </div>
         ) : verification ? (
           <p
-            className={`mt-3 border px-3 py-2 text-sm ${
+            className={`console-feedback border px-3 py-2 text-sm ${
               verification.ok ? 'border-[var(--color-success)] bg-[var(--color-success-soft)] text-[var(--color-success)]' : 'border-[var(--color-danger)] bg-[var(--color-danger-soft)] text-[var(--color-danger)]'
             }`}
             role="status"
@@ -2004,29 +2027,29 @@ export function AdminPage({ me }: AdminPageProps) {
           </p>
         ) : null}
 
-        <HorizontalScrollContainer className="mt-3" data-testid="audit-table" aria-label="Audit log table">
-          <table className="w-full border-collapse text-xs">
+        <HorizontalScrollContainer data-testid="audit-table" aria-label="Audit log table">
+          <table className="console-table">
             <thead>
-              <tr className="bg-[var(--color-surface-weak)] text-left font-mono text-[11px] uppercase tracking-[0.12em] text-[var(--color-muted)]">
-                <th scope="col" className="p-2">id</th>
-                <th scope="col" className="p-2">when</th>
-                <th scope="col" className="p-2">actor</th>
-                <th scope="col" className="p-2">action</th>
-                <th scope="col" className="p-2">artifact</th>
-                <th scope="col" className="p-2">target</th>
-                <th scope="col" className="p-2">details</th>
+              <tr>
+                <th scope="col">id</th>
+                <th scope="col">when</th>
+                <th scope="col">actor</th>
+                <th scope="col">action</th>
+                <th scope="col">artifact</th>
+                <th scope="col">target</th>
+                <th scope="col">details</th>
               </tr>
             </thead>
             <tbody>
               {filteredEntries.map((entry) => (
                 <Fragment key={entry.id}>
                   <tr
-                    className={`cursor-pointer border-t border-[var(--color-line)] ${
+                    className={`cursor-pointer ${
                       expandedAuditId === entry.id ? 'bg-[var(--color-surface-hover)]' : 'hover:bg-[var(--color-surface-hover)]'
                     }`}
                     onClick={() => setExpandedAuditId((current) => (current === entry.id ? null : entry.id))}
                   >
-                    <td className="p-2">
+                    <td>
                       <button
                         type="button"
                         aria-expanded={expandedAuditId === entry.id}
@@ -2035,24 +2058,22 @@ export function AdminPage({ me }: AdminPageProps) {
                           event.stopPropagation();
                           setExpandedAuditId((current) => (current === entry.id ? null : entry.id));
                         }}
-                        className="font-mono underline decoration-dotted hover:text-[var(--color-ink)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--color-accent)]"
+                        className="btn btn-ghost font-mono underline decoration-dotted"
                       >
                         {entry.id}
                       </button>
                     </td>
-                    <td className="p-2">{new Date(entry.ts).toLocaleString()}</td>
-                    <td className="p-2" data-testid="audit-actor-cell">
+                    <td>{new Date(entry.ts).toLocaleString()}</td>
+                    <td data-testid="audit-actor-cell">
                       <span className="font-medium text-[var(--color-ink)]">
                         {entry.actor_email ?? entry.actor_id?.slice(0, 8) ?? entry.actor_type}
                       </span>{' '}
-                      <span className="border border-[var(--color-line)] bg-[var(--color-surface-weak)] px-1 py-0.5 font-mono text-[10px] uppercase text-[var(--color-muted)]">
-                        {entry.actor_type}
-                      </span>
+                      <span className="console-pill">{entry.actor_type}</span>
                     </td>
-                    <td className="p-2 font-mono">{entry.action}</td>
-                    <td className="p-2 font-mono">{entry.artifact_id?.slice(0, 8) ?? '—'}</td>
-                    <td className="p-2">{entry.target_email ?? '—'}</td>
-                    <td className="p-2 font-mono">
+                    <td className="font-mono">{entry.action}</td>
+                    <td className="font-mono">{entry.artifact_id?.slice(0, 8) ?? '—'}</td>
+                    <td>{entry.target_email ?? '—'}</td>
+                    <td className="font-mono">
                       <div
                         className="max-w-[18rem] truncate"
                         title={entry.details ? JSON.stringify(entry.details) : undefined}
@@ -2062,14 +2083,14 @@ export function AdminPage({ me }: AdminPageProps) {
                     </td>
                   </tr>
                   {expandedAuditId === entry.id ? (
-                    <tr className="border-t border-[var(--color-line)] bg-[var(--color-surface-weak)]" data-testid="audit-detail-row">
-                      <td colSpan={7} className="p-3">
-                        <p className="font-mono text-[11px] uppercase tracking-[0.12em] text-[var(--color-muted)]">details_json</p>
-                        <pre className="mt-1 max-h-56 overflow-auto border border-[var(--color-line)] bg-[var(--color-code-bg)] p-2 font-mono text-xs text-[var(--color-code-ink)]">
+                    <tr className="bg-[var(--color-surface-weak)]" data-testid="audit-detail-row">
+                      <td colSpan={7}>
+                        <p className="console-kpi-label">details_json</p>
+                        <pre className="console-command mt-1 max-h-56 overflow-auto p-2 text-xs">
                           {entry.details ? JSON.stringify(entry.details, null, 2) : 'null'}
                         </pre>
-                        <p className="mt-2 font-mono text-[11px] uppercase tracking-[0.12em] text-[var(--color-muted)]">prev_hash</p>
-                        <code className="mt-1 block break-all border border-[var(--color-line)] bg-[var(--color-code-bg)] p-2 font-mono text-xs text-[var(--color-code-ink)]">
+                        <p className="console-kpi-label mt-2">prev_hash</p>
+                        <code className="console-command mt-1 block break-all p-2 text-xs">
                           {entry.prev_hash}
                         </code>
                       </td>
@@ -2080,6 +2101,7 @@ export function AdminPage({ me }: AdminPageProps) {
             </tbody>
           </table>
         </HorizontalScrollContainer>
+        </div>
       </section>
 
       {/* One confirmation dialog for every destructive operator action. */}

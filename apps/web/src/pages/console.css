@@ -1,0 +1,762 @@
+/*
+ * Refined console surfaces: Settings and Operator share one shell.
+ *
+ * The library keeps the canvas for artifacts; the console pages are working
+ * documents, so they use the same 34px header, 7px paper cards, 4px controls and
+ * cool hairlines as `library.css` but with a readable single column instead of the
+ * 3/2/1 gallery grid. Tokens come from `styles.css`, so every rule follows the
+ * Light, Dark and High-Contrast themes without a per-theme override.
+ *
+ * The section jump navigation lives here too: it is the only shared chrome both
+ * console pages render between their header and their cards.
+ */
+
+.console-page {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  width: 100%;
+  max-width: 1100px;
+  margin-inline: auto;
+  padding-bottom: 3rem;
+}
+
+/* ------------------------------------------------------------------ */
+/* Header: workspace crumb, page title, lead copy                      */
+/* ------------------------------------------------------------------ */
+
+.console-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: 12px 20px;
+}
+
+.console-head-text {
+  min-width: 0;
+}
+
+.console-crumb {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin-bottom: 6px;
+  font-family: var(--font-mono);
+  font-size: 12px;
+  line-height: 1.4;
+  color: var(--color-muted);
+}
+
+.console-crumb a {
+  color: inherit;
+  text-underline-offset: 3px;
+}
+
+.console-crumb a:hover {
+  color: var(--color-ink);
+  text-decoration: underline;
+}
+
+.console-crumb [aria-current='page'] {
+  color: var(--color-ink-soft);
+}
+
+.console-head .console-title {
+  margin: 0;
+  font-size: 34px;
+  font-weight: 650;
+  line-height: 1.08;
+  letter-spacing: -0.035em;
+  color: var(--color-ink);
+}
+
+.console-lead {
+  max-width: 68ch;
+  margin: 7px 0 0;
+  font-size: 13.5px;
+  line-height: 1.5;
+  color: var(--color-muted);
+}
+
+/* A quiet inline notice under the header (identity source, reconciliation notes). */
+.console-note {
+  max-width: 78ch;
+  margin: 0;
+  padding: 10px 12px;
+  border: 1px solid var(--color-line);
+  border-radius: var(--radius-control);
+  background: var(--color-surface);
+  color: var(--color-ink-soft);
+  font-size: 12.5px;
+  line-height: 1.5;
+}
+
+.console-note code {
+  font-size: 0.92em;
+}
+
+/* ------------------------------------------------------------------ */
+/* Cards: structured header bar + body, 7px corners, hairline frame    */
+/* ------------------------------------------------------------------ */
+
+.console-card {
+  overflow: hidden;
+  border: 1px solid var(--color-line);
+  border-radius: var(--radius-card);
+  background: var(--color-surface);
+}
+
+.console-card-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px 16px;
+  padding: 16px 20px 13px;
+  border-bottom: 1px solid var(--color-line);
+}
+
+.console-card-heading {
+  min-width: min(100%, 46ch);
+}
+
+.console-card .console-card-title {
+  margin: 0;
+  font-size: 17px;
+  font-weight: 650;
+  line-height: 1.25;
+  letter-spacing: -0.02em;
+  color: var(--color-ink);
+}
+
+.console-card-desc {
+  margin: 5px 0 0;
+  font-size: 12.5px;
+  line-height: 1.55;
+  color: var(--color-muted);
+}
+
+.console-card-desc code {
+  font-size: 0.94em;
+  color: var(--color-ink-soft);
+}
+
+/* Right-aligned card actions (audit toolbar, section shortcuts). */
+.console-card-tools {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.console-card-body {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 16px 20px 20px;
+}
+
+.console-subhead {
+  margin: 0;
+  font-size: 13.5px;
+  font-weight: 650;
+  letter-spacing: -0.01em;
+  color: var(--color-ink);
+}
+
+/* ------------------------------------------------------------------ */
+/* KPI strip: eyebrow label, tabular metric, quiet note                */
+/* ------------------------------------------------------------------ */
+
+.console-kpi-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(205px, 1fr));
+  gap: 12px;
+}
+
+.console-kpi {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 14px 16px 15px;
+  border: 1px solid var(--color-line);
+  border-radius: var(--radius-card);
+  background: var(--color-surface);
+}
+
+.console-kpi-label {
+  margin: 0;
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  font-weight: 600;
+  line-height: 1.45;
+  letter-spacing: 0.12em;
+  text-transform: uppercase;
+  color: var(--color-muted);
+}
+
+.console-kpi-value {
+  margin: 2px 0 0;
+  font-size: 22px;
+  font-weight: 650;
+  line-height: 1.2;
+  letter-spacing: -0.03em;
+  font-variant-numeric: tabular-nums;
+  color: var(--color-ink);
+}
+
+.console-kpi-value small {
+  font-size: 12px;
+  font-weight: 500;
+  letter-spacing: 0;
+  color: var(--color-muted);
+}
+
+.console-kpi-note {
+  margin: 2px 0 0;
+  font-size: 11.5px;
+  line-height: 1.45;
+  color: var(--color-muted);
+}
+
+.console-progress {
+  height: 4px;
+  margin-top: 6px;
+  overflow: hidden;
+  border-radius: 999px;
+  background: var(--color-surface-weak);
+}
+
+.console-progress-fill {
+  height: 100%;
+  border-radius: inherit;
+  background: var(--color-primary);
+}
+
+/* ------------------------------------------------------------------ */
+/* Pills: status, source and capability badges                         */
+/* ------------------------------------------------------------------ */
+
+.console-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 3px 7px;
+  border: 1px solid var(--color-line);
+  border-radius: var(--radius-control);
+  background: var(--color-surface-weak);
+  color: var(--color-ink-soft);
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  font-weight: 600;
+  line-height: 1.45;
+  letter-spacing: 0.05em;
+  text-transform: uppercase;
+  white-space: nowrap;
+}
+
+/* Neutral technical values (versions, model names) keep their own casing. */
+.console-pill.is-plain {
+  color: var(--color-ink-soft);
+  font-weight: 500;
+  letter-spacing: 0;
+  text-transform: none;
+}
+
+.console-pill.is-positive {
+  border-color: color-mix(in srgb, var(--color-success) 42%, var(--color-line));
+  background: var(--color-success-soft);
+  color: var(--color-success);
+}
+
+.console-pill.is-info {
+  border-color: color-mix(in srgb, var(--color-info) 42%, var(--color-line));
+  background: var(--color-info-soft);
+  color: var(--color-info);
+}
+
+.console-pill.is-warning {
+  border-color: color-mix(in srgb, var(--color-warning) 42%, var(--color-line));
+  background: var(--color-warning-soft);
+  color: var(--color-warning);
+}
+
+.console-pill.is-danger {
+  border-color: color-mix(in srgb, var(--color-danger) 42%, var(--color-line));
+  background: var(--color-danger-soft);
+  color: var(--color-danger);
+}
+
+/* ------------------------------------------------------------------ */
+/* Inputs and field rhythm                                             */
+/* ------------------------------------------------------------------ */
+
+.console-input {
+  width: 100%;
+  min-height: 34px;
+  padding: 6px 9px;
+  border: 1px solid var(--color-line-strong);
+  border-radius: var(--radius-control);
+  background: var(--color-surface);
+  color: var(--color-ink);
+  font: inherit;
+  font-size: 13px;
+  line-height: 1.35;
+}
+
+.console-input::placeholder {
+  color: var(--color-muted);
+}
+
+.console-input:hover:not(:disabled) {
+  border-color: color-mix(in srgb, var(--color-line-strong) 65%, var(--color-ink-soft));
+}
+
+.console-input:disabled {
+  opacity: 0.6;
+}
+
+.console-input.is-invalid {
+  border-color: var(--color-danger);
+}
+
+/* Icon-padded variants: the search glyph and its clear button overlay the field. */
+.console-input.has-icon {
+  padding-left: 2rem;
+}
+
+.console-input.has-clear {
+  padding-right: 2rem;
+}
+
+/* Inline variants used beside labels in a row (filters, numeric policy values). */
+.console-input-inline {
+  width: auto;
+  min-width: 10rem;
+}
+
+.console-input-search {
+  width: auto;
+  min-width: 12rem;
+  flex: 1;
+}
+
+.console-input-w-sm {
+  width: 6rem;
+  min-width: 0;
+}
+
+.console-field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.console-label {
+  font-size: 12.5px;
+  font-weight: 550;
+  color: var(--color-ink-soft);
+}
+
+.console-hint {
+  margin: 0;
+  font-size: 11.5px;
+  line-height: 1.45;
+  color: var(--color-muted);
+}
+
+.console-error {
+  margin: 0;
+  font-size: 11.5px;
+  line-height: 1.45;
+  color: var(--color-danger);
+}
+
+.console-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+/* Scope / capability checkbox chips. */
+.console-scope {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-height: 28px;
+  padding: 3px 8px;
+  border: 1px solid var(--color-line);
+  border-radius: var(--radius-control);
+  background: var(--color-surface);
+  color: var(--color-ink-soft);
+  font-size: 11.5px;
+  cursor: pointer;
+}
+
+.console-scope:hover {
+  border-color: var(--color-line-strong);
+  background: var(--color-surface-weak);
+}
+
+.console-scope:has(input:checked) {
+  border-color: color-mix(in srgb, var(--color-primary) 45%, var(--color-line));
+  background: var(--color-tint);
+  color: var(--color-primary);
+}
+
+/* Copyable setup commands and secret previews. */
+.console-command {
+  min-width: 0;
+  flex: 1;
+  padding: 6px 9px;
+  border: 1px solid var(--color-line);
+  border-radius: var(--radius-control);
+  background: var(--color-surface-weak);
+  color: var(--color-ink);
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+
+/* Collapsible inset panel inside a card body (agent setup steps). */
+.console-panel {
+  overflow: hidden;
+  border: 1px solid var(--color-line);
+  border-radius: var(--radius-control);
+  background: var(--color-surface-weak);
+}
+
+.console-panel-toggle {
+  display: flex;
+  width: 100%;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 9px 12px;
+  border: 0;
+  background: transparent;
+  color: var(--color-ink);
+  font: inherit;
+  font-size: 13px;
+  font-weight: 600;
+  text-align: left;
+  cursor: pointer;
+}
+
+.console-panel-toggle:hover {
+  background: var(--color-surface-hover);
+}
+
+.console-panel-body {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 12px;
+  border-top: 1px solid var(--color-line);
+  color: var(--color-muted);
+  font-size: 12px;
+  line-height: 1.55;
+}
+
+/* ------------------------------------------------------------------ */
+/* Lists and tables                                                    */
+/* ------------------------------------------------------------------ */
+
+.console-list {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  overflow: hidden;
+  border: 1px solid var(--color-line);
+  border-radius: var(--radius-control);
+  background: var(--color-surface);
+}
+
+.console-list > li + li {
+  border-top: 1px solid var(--color-line);
+}
+
+.console-list > li {
+  padding: 10px 12px;
+  transition: background-color 0.15s ease;
+}
+
+.console-list > li:hover {
+  background: var(--color-surface-weak);
+}
+
+.console-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.console-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 12px;
+}
+
+.console-table thead th {
+  padding: 8px 10px;
+  border-bottom: 1px solid var(--color-line);
+  background: var(--color-surface-weak);
+  color: var(--color-muted);
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  font-weight: 600;
+  letter-spacing: 0.1em;
+  text-align: left;
+  text-transform: uppercase;
+}
+
+.console-table tbody td {
+  padding: 8px 10px;
+  border-bottom: 1px solid var(--color-line);
+  vertical-align: top;
+}
+
+.console-table tbody tr:last-child td {
+  border-bottom: 0;
+}
+
+.console-table tbody tr:hover {
+  background: var(--color-surface-weak);
+}
+
+/* Nested cards inside a console card body (one group, one connector). */
+.console-subcard {
+  border: 1px solid var(--color-line);
+  border-radius: var(--radius-card);
+  background: var(--color-surface);
+  padding: 12px 14px;
+}
+
+/* Empty and no-match copy inside a list frame. */
+.console-empty {
+  margin: 0;
+  padding: 10px 12px;
+  color: var(--color-muted);
+  font-size: 12.5px;
+  line-height: 1.5;
+}
+
+/* Inline outcome/error banners sit inside a card body. */
+.console-feedback {
+  border-radius: var(--radius-control);
+  font-size: 12.5px;
+  line-height: 1.5;
+}
+
+/* ------------------------------------------------------------------ */
+/* Appearance options (radio cards)                                    */
+/* ------------------------------------------------------------------ */
+
+.console-option-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(170px, 1fr));
+  gap: 10px;
+}
+
+.console-option {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 12px 14px;
+  border: 1px solid var(--color-line);
+  border-radius: var(--radius-control);
+  background: var(--color-surface);
+  color: var(--color-ink-soft);
+  cursor: pointer;
+  transition:
+    border-color 0.15s ease,
+    background-color 0.15s ease;
+}
+
+.console-option:hover {
+  border-color: var(--color-line-strong);
+  background: var(--color-surface-weak);
+}
+
+/* The selected ring is an inset shadow, so choosing a theme never nudges the grid. */
+.console-option.is-selected {
+  border-color: var(--color-primary);
+  background: var(--color-tint);
+  box-shadow: inset 0 0 0 1px var(--color-primary);
+  color: var(--color-ink);
+}
+
+.console-option-label {
+  display: flex;
+  min-height: 44px;
+  width: fit-content;
+  align-items: center;
+  gap: 8px;
+  padding-inline: 2px;
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.console-option-icon {
+  font-size: 15px;
+  line-height: 1;
+}
+
+.console-option-desc {
+  font-size: 11.5px;
+  line-height: 1.45;
+  color: var(--color-muted);
+}
+
+/* ------------------------------------------------------------------ */
+/* Section jump navigation: sticky pill bar                            */
+/* ------------------------------------------------------------------ */
+
+.console-jump {
+  position: sticky;
+  top: 0;
+  z-index: 20;
+  margin: 0;
+  padding: 6px;
+  border: 1px solid var(--color-line);
+  border-radius: var(--radius-card);
+  background: var(--color-surface);
+}
+
+.console-jump-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  scrollbar-width: none;
+}
+
+.console-jump-list::-webkit-scrollbar {
+  display: none;
+}
+
+.console-jump-item {
+  min-width: 0;
+}
+
+.console-jump-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 30px;
+  padding: 5px 10px;
+  border: 1px solid transparent;
+  border-radius: var(--radius-control);
+  color: var(--color-muted);
+  font-size: 12.5px;
+  font-weight: 500;
+  line-height: 1.2;
+  text-decoration: none;
+  white-space: nowrap;
+  transition:
+    background-color 0.15s ease,
+    border-color 0.15s ease,
+    color 0.15s ease;
+}
+
+.console-jump-link:hover {
+  background: var(--color-surface-weak);
+  color: var(--color-ink);
+}
+
+.console-jump-link:focus-visible {
+  outline: 2px solid var(--color-accent);
+  outline-offset: 2px;
+}
+
+.console-jump-link.is-active {
+  border-color: color-mix(in srgb, var(--color-primary) 32%, transparent);
+  background: var(--color-tint);
+  color: var(--color-primary);
+  font-weight: 600;
+}
+
+.console-jump-badge {
+  display: inline-grid;
+  min-width: 17px;
+  height: 17px;
+  place-items: center;
+  padding: 0 4px;
+  border-radius: 999px;
+  background: var(--color-surface-weak);
+  color: var(--color-muted);
+  font-family: var(--font-mono);
+  font-size: 10px;
+  font-weight: 600;
+  line-height: 1;
+  font-variant-numeric: tabular-nums;
+}
+
+.console-jump-link.is-active .console-jump-badge {
+  background: color-mix(in srgb, var(--color-primary) 16%, var(--color-surface));
+  color: var(--color-primary);
+}
+
+/* ------------------------------------------------------------------ */
+/* Responsive rhythm and theme guards                                  */
+/* ------------------------------------------------------------------ */
+
+@media (width <= 900px) {
+  .console-page {
+    gap: 12px;
+  }
+
+  .console-card-head {
+    padding: 14px 16px 11px;
+  }
+
+  .console-card-body {
+    padding: 14px 16px 16px;
+    gap: 10px;
+  }
+}
+
+@media (width <= 720px) {
+  .console-head .console-title {
+    font-size: 29px;
+  }
+
+  /* Below 720px the tabs scroll sideways instead of stacking into two tall rows. */
+  .console-jump-list {
+    flex-wrap: nowrap;
+    overflow-x: auto;
+    overscroll-behavior-x: contain;
+  }
+
+  .console-jump-item {
+    flex: none;
+  }
+}
+
+:root[data-theme='high-contrast'] .console-card,
+:root[data-theme='high-contrast'] .console-kpi,
+:root[data-theme='high-contrast'] .console-jump,
+:root[data-theme='high-contrast'] .console-list {
+  border-width: 2px;
+}
+
+:root[data-theme='high-contrast'] .console-jump-link.is-active,
+:root[data-theme='high-contrast'] .console-option.is-selected {
+  border-color: var(--color-primary);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .console-option,
+  .console-jump-link,
+  .console-list > li {
+    transition: none;
+  }
+}

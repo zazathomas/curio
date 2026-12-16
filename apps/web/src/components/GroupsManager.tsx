@@ -108,20 +108,20 @@ export function memberAddErrorMessage(err: unknown, email: string): string {
   return serverMessage(err, 'Could not add the member.');
 }
 
-const BUTTON = 'border border-[var(--color-line)] bg-[var(--color-surface)] px-2.5 py-1 text-xs text-[var(--color-ink)] hover:bg-[var(--color-surface-hover)] disabled:opacity-50';
-const BUTTON_PRIMARY =
-  'border border-[var(--color-ink)] bg-[var(--color-ink)] px-3 py-1.5 text-xs font-medium text-[var(--color-ink-inverted)] hover:bg-[var(--color-ink-soft)] disabled:opacity-50';
+const BUTTON =
+  'btn btn-ghost border border-[var(--color-line)] bg-[var(--color-surface)] text-[var(--color-ink)] disabled:opacity-50';
+const BUTTON_PRIMARY = 'btn btn-primary disabled:opacity-50';
 const BUTTON_DANGER =
-  'border border-[var(--color-danger)] bg-[var(--color-surface)] px-2.5 py-1 text-xs text-[var(--color-danger)] hover:bg-[var(--color-danger-soft)] disabled:opacity-50';
+  'btn btn-ghost border border-[var(--color-danger)] text-[var(--color-danger)] disabled:opacity-50';
 const INPUT =
-  'w-full border border-[var(--color-line-strong)] bg-[var(--color-surface)] px-2.5 py-1.5 text-sm text-[var(--color-ink)] placeholder:text-[var(--color-muted)] disabled:opacity-60';
-const INPUT_INVALID = 'w-full border border-[var(--color-danger)] bg-[var(--color-surface)] px-2.5 py-1.5 text-sm text-[var(--color-ink)] placeholder:text-[var(--color-muted)]';
-const FIELD_HINT = 'text-xs text-[var(--color-muted)]';
+  'console-input text-sm disabled:opacity-60';
+const INPUT_INVALID = 'console-input is-invalid text-sm disabled:opacity-60';
+const FIELD_HINT = 'console-hint';
 
 const SOURCE_BADGE_CLASS: Record<GroupSummary['source'], string> = {
-  local: 'border border-[var(--color-line)] bg-[var(--color-surface-weak)] text-[var(--color-ink-soft)]',
-  scim: 'border border-[var(--color-info)] bg-[var(--color-info-soft)] text-[var(--color-info)]',
-  plugin: 'border border-[var(--color-warning)] bg-[var(--color-warning-soft)] text-[var(--color-warning)]',
+  local: 'console-pill is-plain',
+  scim: 'console-pill is-info',
+  plugin: 'console-pill is-warning',
 };
 
 interface Roster {
@@ -487,7 +487,7 @@ export function GroupsManager({ groups, loading, loadError, onRetryLoad, onGroup
   };
 
   const renderToolbar = () => (
-    <div className="flex flex-wrap items-center gap-2">
+    <div className="console-actions">
       <input
         type="text"
         inputMode="search"
@@ -496,7 +496,7 @@ export function GroupsManager({ groups, loading, loadError, onRetryLoad, onGroup
         value={query}
         onChange={(event) => setQuery(event.target.value)}
         data-testid="group-search-input"
-        className="min-w-56 flex-1 border border-[var(--color-line-strong)] bg-[var(--color-surface)] px-2.5 py-1.5 text-sm text-[var(--color-ink)] placeholder:text-[var(--color-muted)]"
+        className="console-input console-input-search text-sm"
       />
       <div className="flex flex-wrap items-center gap-1" role="group" aria-label="Filter groups by source">
         {GROUP_SOURCE_FILTERS.map((option) => {
@@ -508,18 +508,14 @@ export function GroupsManager({ groups, loading, loadError, onRetryLoad, onGroup
               aria-pressed={active}
               onClick={() => setSourceFilter(option.id)}
               data-testid={`group-filter-${option.id}`}
-              className={`border px-2.5 py-1 font-mono text-xs ${
-                active
-                  ? 'border-[var(--color-ink)] bg-[var(--color-ink)] font-medium text-[var(--color-ink-inverted)]'
-                  : 'border-[var(--color-line)] text-[var(--color-ink-soft)] hover:bg-[var(--color-surface-hover)]'
-              }`}
+              className={`console-jump-link${active ? ' is-active' : ''}`}
             >
               {option.label}
             </button>
           );
         })}
       </div>
-      <span className="text-xs text-[var(--color-muted)]" data-testid="group-shown-count">
+      <span className="console-hint" data-testid="group-shown-count">
         {filtered.length} of {groups.length} shown
       </span>
     </div>
@@ -550,25 +546,25 @@ export function GroupsManager({ groups, loading, loadError, onRetryLoad, onGroup
             <button
               type="button"
               onClick={() => void loadMembers(group)}
-              className="border border-[var(--color-danger)] bg-[var(--color-surface)] px-2 py-0.5 font-mono text-[10px] uppercase tracking-wide text-[var(--color-danger)] hover:bg-[var(--color-surface-hover)]"
+              className={BUTTON}
             >
               Retry
             </button>
           </div>
         ) : null}
         {roster.status === 'ready' && roster.members.length === 0 ? (
-          <p className="text-xs text-[var(--color-muted)]" data-testid="group-members-empty">
+          <p className="console-hint" data-testid="group-members-empty">
             No members yet. Add the first one below.
           </p>
         ) : null}
         {roster.members.length > 0 ? (
           <ul
-            className="divide-y divide-[var(--color-line)] border border-[var(--color-line)] text-xs"
+            className="console-list mt-2 text-xs"
             aria-label={`Members of ${group.name}`}
             data-testid="group-members-list"
           >
             {roster.members.map((member) => (
-              <li key={member.user_id} className="flex flex-wrap items-center gap-2 p-2" data-testid="group-member-row">
+              <li key={member.user_id} className="console-row" data-testid="group-member-row">
                 <span className="min-w-0 flex-1 truncate font-mono text-[var(--color-ink)]">{member.email}</span>
                 <span className="text-[var(--color-muted)]">{formatMemberAddedAt(member.added_at)}</span>
                 {isPlausibleEmail(member.email) ? (
@@ -585,9 +581,7 @@ export function GroupsManager({ groups, loading, loadError, onRetryLoad, onGroup
                     Remove
                   </button>
                 ) : (
-                  <span className="border border-[var(--color-line)] px-1.5 py-0.5 font-mono text-[10px] uppercase tracking-wide text-[var(--color-muted)]">
-                    deleted account
-                  </span>
+                  <span className="console-pill">deleted account</span>
                 )}
               </li>
             ))}
@@ -608,21 +602,15 @@ export function GroupsManager({ groups, loading, loadError, onRetryLoad, onGroup
     const picked = pickedUsers[group.id];
 
     return (
-      <li key={group.id} className="border border-[var(--color-line)] bg-[var(--color-surface)] p-3" data-testid="group-card">
-        <div className="flex flex-wrap items-center gap-2">
-          <strong className="font-mono text-sm font-medium text-[var(--color-ink)]" data-testid="group-name">
+      <li key={group.id} className="console-subcard curio-card" data-testid="group-card">
+        <div className="console-row">
+          <strong className="text-sm font-semibold text-[var(--color-ink)]" data-testid="group-name">
             {group.name}
           </strong>
-          <span
-            className={`px-2 py-0.5 font-mono text-[10px] uppercase tracking-wide ${SOURCE_BADGE_CLASS[group.source]}`}
-            data-testid="group-source"
-          >
+          <span className={SOURCE_BADGE_CLASS[group.source]} data-testid="group-source">
             {GROUP_SOURCE_LABELS[group.source]}
           </span>
-          <span
-            className="border border-[var(--color-line)] px-2 py-0.5 text-xs text-[var(--color-ink-soft)]"
-            data-testid="group-member-count"
-          >
+          <span className="console-pill is-plain" data-testid="group-member-count">
             {formatMemberCount(group.member_count)}
           </span>
           <code className="break-all font-mono text-[11px] text-[var(--color-muted)]" data-testid="group-id">
@@ -697,7 +685,7 @@ export function GroupsManager({ groups, loading, loadError, onRetryLoad, onGroup
                   {rename.error}
                 </p>
               ) : (
-                <p id={`group-rename-hint-${group.id}`} className={`mt-1 ${FIELD_HINT}`}>
+                <p id={`group-rename-hint-${group.id}`} className="console-hint mt-1">
                   {GROUP_NAME_RULE}
                 </p>
               )}
@@ -725,7 +713,7 @@ export function GroupsManager({ groups, loading, loadError, onRetryLoad, onGroup
         {renderMembers(group)}
 
         <form
-          className="mt-3 flex flex-wrap items-start gap-2"
+          className="console-actions mt-3 items-start"
           onSubmit={(event) => void addMember(group, event)}
           aria-label={`Add a member to ${group.name}`}
           data-testid="group-add-member-form"
@@ -743,7 +731,7 @@ export function GroupsManager({ groups, loading, loadError, onRetryLoad, onGroup
               {...fieldAria(feedback?.tone === 'error' ? feedback.message : null, feedbackId, '')}
             />
             {picked && text === picked.email ? (
-              <p className="mt-1 text-xs text-[var(--color-muted)]" data-testid="group-member-picked">
+              <p className="console-hint mt-1" data-testid="group-member-picked">
                 Matched: {picked.display_name?.trim() || picked.email}
               </p>
             ) : null}
@@ -790,16 +778,12 @@ export function GroupsManager({ groups, loading, loadError, onRetryLoad, onGroup
     if (loadError && groups.length === 0) {
       return (
         <li
-          className="flex flex-wrap items-center gap-2 border border-[var(--color-danger)] bg-[var(--color-danger-soft)] px-3 py-2 text-sm text-[var(--color-danger)]"
+          className="console-feedback flex flex-wrap items-center gap-2 border border-[var(--color-danger)] bg-[var(--color-danger-soft)] px-3 py-2 text-sm text-[var(--color-danger)]"
           role="alert"
           data-testid="group-load-error"
         >
           <span>{loadError}</span>
-          <button
-            type="button"
-            onClick={onRetryLoad}
-            className="border border-[var(--color-danger)] bg-[var(--color-surface)] px-2 py-1 text-xs font-medium text-[var(--color-danger)] hover:bg-[var(--color-surface-hover)]"
-          >
+          <button type="button" onClick={onRetryLoad} className={BUTTON}>
             Retry
           </button>
         </li>
@@ -807,17 +791,17 @@ export function GroupsManager({ groups, loading, loadError, onRetryLoad, onGroup
     }
     if (groups.length === 0) {
       return (
-        <li className="text-[var(--color-muted)]" data-testid="group-list-empty">
+        <li className="console-empty" data-testid="group-list-empty">
           No groups yet. Create the first one below.
         </li>
       );
     }
     return (
-      <li className="text-[var(--color-muted)]" data-testid="group-list-no-match">
+      <li className="console-empty" data-testid="group-list-no-match">
         No groups match these filters.{' '}
         <button
           type="button"
-          className="underline hover:text-[var(--color-ink)]"
+          className="btn btn-ghost"
           onClick={() => {
             setQuery('');
             setSourceFilter('all');
@@ -834,16 +818,12 @@ export function GroupsManager({ groups, loading, loadError, onRetryLoad, onGroup
       {renderToolbar()}
       {loadError && groups.length > 0 ? (
         <div
-          className="mt-3 flex flex-wrap items-center gap-2 border border-[var(--color-warning)] bg-[var(--color-warning-soft)] px-3 py-2 text-sm text-[var(--color-warning)]"
+          className="console-feedback mt-2 flex flex-wrap items-center gap-2 border border-[var(--color-warning)] bg-[var(--color-warning-soft)] px-3 py-2 text-sm text-[var(--color-warning)]"
           role="alert"
           data-testid="group-load-error"
         >
           <span>{loadError} The list below may be stale.</span>
-          <button
-            type="button"
-            onClick={onRetryLoad}
-            className="border border-[var(--color-warning)] bg-[var(--color-surface)] px-2 py-1 text-xs font-medium text-[var(--color-warning)] hover:bg-[var(--color-surface-hover)]"
-          >
+          <button type="button" onClick={onRetryLoad} className={`${BUTTON} border-[var(--color-warning)] text-[var(--color-warning)]`}>
             Retry
           </button>
         </div>
@@ -853,9 +833,9 @@ export function GroupsManager({ groups, loading, loadError, onRetryLoad, onGroup
         {filtered.length === 0 ? emptyState() : filtered.map(renderGroup)}
       </ul>
 
-      <form className="mt-4 flex flex-wrap items-start gap-2" onSubmit={(event) => void createGroup(event)} data-testid="group-create-form">
+      <form className="console-actions mt-4 items-start" onSubmit={(event) => void createGroup(event)} data-testid="group-create-form">
         <div className="min-w-56 flex-1">
-          <label className="block font-medium" htmlFor="group-name">
+          <label className="console-label" htmlFor="group-name">
             New group
           </label>
           <input
@@ -872,7 +852,7 @@ export function GroupsManager({ groups, loading, loadError, onRetryLoad, onGroup
             {...fieldAria(createError, 'group-create-error', 'group-name-hint')}
           />
           {createError ? (
-            <p id="group-create-error" role="alert" className="mt-1 text-xs text-[var(--color-danger)]" data-testid="group-create-error">
+            <p id="group-create-error" role="alert" className="console-error mt-1" data-testid="group-create-error">
               {createError}
             </p>
           ) : (
