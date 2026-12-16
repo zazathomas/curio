@@ -9,6 +9,7 @@
   "e2e/browser-checks.spec.ts": 24000,
   "e2e/collab.spec.ts": 3449,
   "e2e/connectors.spec.ts": 2800,
+  "e2e/control-alignment.spec.ts": 18000,
   "e2e/csv-editor.spec.ts": 2600,
   "e2e/deep-links.spec.ts": 10500,
   "e2e/editing-and-board.spec.ts": 17100,
