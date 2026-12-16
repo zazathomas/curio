@@ -174,9 +174,9 @@ export interface Artifact {
   purgeAfter: number | null;
 }
 
-export type GroupSource = 'local' | 'scim' | 'plugin';
+export type GroupSource = 'local' | 'scim' | 'plugin' | 'oidc';
 
-/** Local, SCIM, or plugin-asserted group used as a grant principal (AC-7). */
+/** Local, SCIM, plugin-asserted, or OIDC-claimed group used as a grant principal (AC-7). */
 export interface Group {
   id: string;
   name: string;

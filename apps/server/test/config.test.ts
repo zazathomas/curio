@@ -170,4 +170,118 @@ describe('config guards', () => {
     expect(config.CAP_STORAGE).toBe(false);
     expect(config.POLICY_AGENT_SHARE_CONFIRMATION).toBe('all');
   });
+
+  it('parses OIDC group settings and treats empty OIDC strings as unset', () => {
+    const defaults = loadConfig({
+      ...base,
+      OIDC_ISSUER: '',
+      OIDC_CLIENT_ID: '   ',
+      OIDC_CLIENT_SECRET: '',
+      OIDC_SCOPES: '',
+      OIDC_GROUP_CLAIM: '',
+      OIDC_GROUP_PATTERNS: '',
+    });
+    expect(defaults.OIDC_ISSUER).toBeUndefined();
+    expect(defaults.OIDC_CLIENT_ID).toBeUndefined();
+    expect(defaults.OIDC_CLIENT_SECRET).toBeUndefined();
+    expect(defaults.OIDC_SCOPES).toBeUndefined();
+    expect(defaults.OIDC_GROUP_PATTERNS).toBeUndefined();
+    expect(defaults.OIDC_GROUP_CLAIM).toBe('groups');
+    expect(defaults.OIDC_FETCH_USERINFO).toBe(true);
+    expect(defaults.oidcScopes).toBe('openid email profile');
+    expect(defaults.oidcGroupPatterns).toEqual([]);
+    expect(defaults.oidcGroupsEnabled).toBe(false);
+
+    expect(() =>
+      loadConfig({ ...base, AUTH_MODE: 'oidc', OIDC_ISSUER: '  ', OIDC_CLIENT_ID: 'client' }),
+    ).toThrow(/OIDC_ISSUER/);
+
+    const configured = loadConfig({
+      ...base,
+      AUTH_MODE: 'oidc',
+      OIDC_ISSUER: ' https://issuer.example.com ',
+      OIDC_CLIENT_ID: ' client ',
+      OIDC_CLIENT_SECRET: ' secret ',
+      OIDC_GROUP_CLAIM: ' cognito:groups ',
+      OIDC_GROUP_PATTERNS: 'eng-*, /^ops-[0-9]+$/i',
+    });
+    expect(configured.OIDC_ISSUER).toBe('https://issuer.example.com');
+    expect(configured.OIDC_CLIENT_ID).toBe('client');
+    expect(configured.OIDC_CLIENT_SECRET).toBe('secret');
+    expect(configured.OIDC_GROUP_CLAIM).toBe('cognito:groups');
+    expect(configured.OIDC_FETCH_USERINFO).toBe(true);
+    expect(
+      loadConfig({
+        ...base,
+        OIDC_FETCH_USERINFO: 'false',
+      }).OIDC_FETCH_USERINFO,
+    ).toBe(false);
+    expect(configured.oidcScopes).toBe('openid email profile groups');
+    expect(configured.oidcGroupsEnabled).toBe(true);
+    expect(configured.oidcGroupPatterns.map((pattern) => [pattern.raw, pattern.kind])).toEqual([
+      ['eng-*', 'glob'],
+      ['/^ops-[0-9]+$/i', 'regex'],
+    ]);
+  });
+
+  it('resolves explicit OIDC_SCOPES and rejects missing openid', () => {
+    const oidcBase = {
+      ...base,
+      AUTH_MODE: 'oidc',
+      OIDC_ISSUER: 'https://issuer.example.com',
+      OIDC_CLIENT_ID: 'client',
+      OIDC_GROUP_PATTERNS: 'eng-*',
+    };
+    expect(loadConfig({ ...oidcBase, OIDC_SCOPES: 'openid, email openid profile' }).oidcScopes).toBe(
+      'openid email profile',
+    );
+    expect(() => loadConfig({ ...oidcBase, OIDC_SCOPES: 'email profile' })).toThrow(/openid/);
+    expect(() => loadConfig({ ...oidcBase, OIDC_GROUP_CLAIM: 'x'.repeat(129) })).toThrow(
+      /OIDC_GROUP_CLAIM/,
+    );
+    expect(() =>
+      loadConfig({ ...base, AUTH_MODE: 'oidc', OIDC_ISSUER: 'https://issuer.example.com', OIDC_CLIENT_ID: 'client', OIDC_GROUP_PATTERNS: '/(a+)+$/' }),
+    ).toThrow(/Invalid OIDC group pattern/);
+  });
+
+  it('warns when OIDC group patterns are set outside oidc/hybrid mode', () => {
+    const warnings: string[] = [];
+    const warn = vi.spyOn(console, 'warn').mockImplementation((...args: unknown[]) => {
+      warnings.push(args.map(String).join(' '));
+    });
+    try {
+      const config = loadConfig({
+        ...base,
+        AUTH_MODE: 'magic_link',
+        SMTP_HOST: 'smtp.test',
+        OIDC_GROUP_PATTERNS: 'eng-*',
+      });
+      expect(config.oidcGroupsEnabled).toBe(true);
+      expect(config.oidcScopes).toBe('openid email profile groups');
+    } finally {
+      warn.mockRestore();
+    }
+    expect(
+      warnings.some(
+        (line) => line.includes('OIDC_GROUP_PATTERNS') && line.includes('AUTH_MODE=magic_link'),
+      ),
+    ).toBe(true);
+
+    const oidcWarnings: string[] = [];
+    const oidcWarn = vi.spyOn(console, 'warn').mockImplementation((...args: unknown[]) => {
+      oidcWarnings.push(args.map(String).join(' '));
+    });
+    try {
+      loadConfig({
+        ...base,
+        AUTH_MODE: 'oidc',
+        OIDC_ISSUER: 'https://issuer.example.com',
+        OIDC_CLIENT_ID: 'client',
+        OIDC_GROUP_PATTERNS: 'eng-*',
+      });
+    } finally {
+      oidcWarn.mockRestore();
+    }
+    expect(oidcWarnings.some((line) => line.includes('OIDC_GROUP_PATTERNS'))).toBe(false);
+  });
 });

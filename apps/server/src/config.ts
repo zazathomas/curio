@@ -7,6 +7,11 @@ import { randomBytes } from 'node:crypto';
 import path from 'node:path';
 import { z } from 'zod';
 import { localEmailSchema, type InviteDelivery } from '@curio/shared';
+import {
+  compileOidcGroupPatterns,
+  resolveOidcScopes,
+  type OidcGroupPattern,
+} from './services/oidcGroups.js';
 
 const boolFromEnv = (defaultValue: boolean) =>
   z
@@ -153,9 +158,15 @@ const envSchema = z.object({
     .refine((v) => v === '' || v.startsWith('/') || /^https?:\/\//i.test(v), {
       message: 'BRAND_FAVICON_URL must be empty, a same-origin /path, or an http(s) URL.',
     }),
-  OIDC_ISSUER: z.string().optional(),
-  OIDC_CLIENT_ID: z.string().optional(),
-  OIDC_CLIENT_SECRET: z.string().optional(),
+  OIDC_ISSUER: optionalNonEmptyString,
+  OIDC_CLIENT_ID: optionalNonEmptyString,
+  OIDC_CLIENT_SECRET: optionalNonEmptyString,
+  OIDC_SCOPES: optionalNonEmptyString,
+  OIDC_GROUP_CLAIM: nonEmptyOrDefault('groups').pipe(
+    z.string().max(128, 'OIDC_GROUP_CLAIM must be at most 128 characters.'),
+  ),
+  OIDC_GROUP_PATTERNS: optionalNonEmptyString,
+  OIDC_FETCH_USERINFO: boolFromEnv(true),
   OIDC_REQUIRE_EMAIL_VERIFIED: boolFromEnv(true),
   SMTP_HOST: z.string().optional(),
   SMTP_PORT: intFromEnv(587, 1),
@@ -290,6 +301,12 @@ export interface AppConfig extends Omit<Env, 'HOST' | 'SESSION_SECRET'> {
   retentionDays: number;
   /** Resolved local mail sink directory (`EMAIL_SINK_DIR`, or `mail/` beside `ASSETS_DIR`). */
   emailSinkDir: string;
+  /** Effective OIDC scopes; auto-includes `groups` when OIDC group patterns are set. */
+  oidcScopes: string;
+  /** Compiled OIDC group allowlist patterns (startup-validated). */
+  oidcGroupPatterns: OidcGroupPattern[];
+  /** True when OIDC group patterns are configured and group sync should run. */
+  oidcGroupsEnabled: boolean;
   supabase?: never;
 }
 
@@ -378,6 +395,15 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     }
   }
 
+  const oidcGroupPatterns = compileOidcGroupPatterns(values.OIDC_GROUP_PATTERNS);
+  const oidcGroupsEnabled = oidcGroupPatterns.length > 0;
+  const oidcScopes = resolveOidcScopes(values.OIDC_SCOPES, oidcGroupsEnabled);
+  if (oidcGroupsEnabled && values.AUTH_MODE !== 'oidc' && values.AUTH_MODE !== 'hybrid') {
+    console.warn(
+      `[curio] WARNING: OIDC_GROUP_PATTERNS is configured, but AUTH_MODE=${values.AUTH_MODE} does not sign users in through OIDC; OIDC group sync is inactive.`,
+    );
+  }
+
   // AUTH-6: plugin auth is active for AUTH_MODE=plugin, or alongside a built-in mode
   // when AUTH_PLUGIN_HYBRID=true.
   const authPlugin = resolveAuthPlugin(values.AUTH_MODE, values.AUTH_PLUGIN, values.AUTH_PLUGIN_HYBRID);
@@ -435,6 +461,9 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     modelModel: values.MODEL_MODEL ?? 'gpt-4o-mini',
     retentionDays: values.RETENTION_DAYS,
     emailSinkDir,
+    oidcScopes,
+    oidcGroupPatterns,
+    oidcGroupsEnabled,
     gatewayMcpDefaultScopes: values.GATEWAY_MCP_DEFAULT_SCOPES.split(',')
       .map((scope) => scope.trim().toLowerCase())
       .filter((scope) => scope.length > 0),

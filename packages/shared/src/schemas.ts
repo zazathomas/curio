@@ -1269,10 +1269,12 @@ export const connectorCreateSchema = z
 
 export const connectorUpdateSchema = connectorCreateSchema.partial().strict();
 
+export const groupSourceSchema = z.enum(['local', 'scim', 'plugin', 'oidc']);
+
 export const groupCreateSchema = z
   .object({
     name: groupNameSchema,
-    source: z.enum(['local', 'scim', 'plugin']).optional(),
+    source: groupSourceSchema.optional(),
   })
   .strict();
 
