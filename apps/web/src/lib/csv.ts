@@ -1,5 +1,10 @@
 /** RFC 4180 CSV parse/serialize used by the viewer, grid editor, and round-trip tests. */
 
+/**
+ * RFC 4180 quote handling only starts a quoted field at its first character, so a quote that
+ * appears mid-field (`he said "hi",x`) stays a literal character instead of swallowing the rest
+ * of the row.
+ */
 export function parseCsv(input: string): string[][] {
   const rows: string[][] = [];
   let row: string[] = [];
@@ -20,7 +25,7 @@ export function parseCsv(input: string): string[][] {
       }
       continue;
     }
-    if (char === '"') {
+    if (char === '"' && field.length === 0) {
       inQuotes = true;
       continue;
     }
@@ -77,4 +82,37 @@ const NUMERIC_CELL_RE = /^[+-]?(?:\$)?\d[\d,]*(?:\.\d+)?%?$/;
 export function isNumericCell(value: string): boolean {
   const trimmed = value.trim();
   return trimmed.length > 0 && NUMERIC_CELL_RE.test(trimmed);
+}
+
+/** Display value of a numeric-formatted cell (currency signs, thousands separators, percent). */
+function numericCellValue(value: string): number {
+  return Number.parseFloat(value.replace(/[\s$,%]/g, ''));
+}
+
+/** Numeric-aware cell comparison: numbers by value, everything else case-insensitive text. */
+export function compareCsvCells(left: string, right: string): number {
+  if (isNumericCell(left) && isNumericCell(right)) {
+    return numericCellValue(left) - numericCellValue(right);
+  }
+  return left.localeCompare(right, undefined, { numeric: true, sensitivity: 'base' });
+}
+
+export type CsvSortDirection = 'asc' | 'desc';
+
+/**
+ * Sort rows by one column. Array#sort is stable, so rows with an equal key keep sheet order; the
+ * caller only re-renders the sorted view and never re-serializes it.
+ */
+export function sortCsvRows(rows: string[][], column: number, direction: CsvSortDirection): string[][] {
+  const factor = direction === 'desc' ? -1 : 1;
+  return [...rows].sort(
+    (left, right) => factor * compareCsvCells(left[column] ?? '', right[column] ?? ''),
+  );
+}
+
+/** Case-insensitive substring filter across every cell of a row (blank query keeps all rows). */
+export function filterCsvRows(rows: string[][], query: string): string[][] {
+  const needle = query.trim().toLowerCase();
+  if (needle.length === 0) return rows;
+  return rows.filter((row) => row.some((cell) => cell.toLowerCase().includes(needle)));
 }

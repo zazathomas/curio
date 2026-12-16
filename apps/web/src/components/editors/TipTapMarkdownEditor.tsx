@@ -9,6 +9,8 @@ import { CalloutDecorations } from '../../lib/editorExtensions';
 import { deriveAnchor } from '../../lib/anchors';
 import { SlashCommandMenu, useSlashCommands } from './SlashCommandMenu';
 import { SelectionToolbar } from './SelectionToolbar';
+import { PipeTableDecorations } from './pipeTableDecorations';
+import { restoreMarkdownLiterals } from './markdownRoundTrip';
 import '../viewers/doc-viewers.css';
 
 export interface TipTapMarkdownEditorProps {
@@ -38,6 +40,8 @@ export function TipTapMarkdownEditor({ content, onChange, readOnly = false, slug
       Markdown,
       // M26: `> [!NOTE]` callouts render inline while editing.
       CalloutDecorations,
+      // P2 #10: pipe-table rows stay paragraphs (lossless Markdown), styled as monospace.
+      PipeTableDecorations,
     ],
     content,
     contentType: 'markdown',
@@ -47,14 +51,15 @@ export function TipTapMarkdownEditor({ content, onChange, readOnly = false, slug
       handleKeyDown: (_view, event) => slashKeyDownRef.current(event),
       attributes: {
         class:
-          'prose prose-slate max-w-none min-h-[320px] p-6 outline-none [&_pre]:bg-[var(--color-code-bg)] [&_pre]:p-3 [&_pre]:text-sm [&_pre]:text-[var(--color-code-ink)] [&_h1]:text-2xl [&_h1]:font-semibold [&_h2]:text-xl [&_h2]:font-semibold [&_h3]:text-lg [&_h3]:font-semibold',
+          'prose prose-slate max-w-none min-h-[320px] p-6 outline-none [&_pre]:bg-[var(--color-code-bg)] [&_pre]:p-3 [&_pre]:text-sm [&_pre]:text-[var(--color-code-ink)] [&_h1]:text-2xl [&_h1]:font-semibold [&_h2]:text-xl [&_h2]:font-semibold [&_h3]:text-lg [&_h3]:font-semibold [&_p.curio-pipe-row]:font-mono [&_p.curio-pipe-row]:text-[0.86em] [&_p.curio-pipe-row]:tracking-tight [&_p.curio-pipe-delimiter]:font-mono [&_p.curio-pipe-delimiter]:text-[0.8em] [&_p.curio-pipe-delimiter]:text-[var(--color-muted)]',
         'aria-label': 'Markdown editor',
         role: 'textbox',
         'aria-multiline': 'true',
       },
     },
     onUpdate: ({ editor: instance }) => {
-      onChange(instance.getMarkdown());
+      // P1 #1: undo the serializer's escaping of LaTeX and GFM alert markers.
+      onChange(restoreMarkdownLiterals(instance.getMarkdown()));
     },
   });
 
@@ -70,7 +75,7 @@ export function TipTapMarkdownEditor({ content, onChange, readOnly = false, slug
   // Reload content when the version changes (skip while the user is typing).
   useEffect(() => {
     if (!editor) return;
-    const current = editor.getMarkdown().trim();
+    const current = restoreMarkdownLiterals(editor.getMarkdown()).trim();
     if (content.trim() !== current) {
       editor.commands.setContent(content, { contentType: 'markdown' });
     }
@@ -124,7 +129,7 @@ export function TipTapMarkdownEditor({ content, onChange, readOnly = false, slug
                   try {
                     const { asset } = await api.uploadAsset(slug, file);
                     editor.chain().focus().setImage({ src: asset.url, alt: asset.filename }).run();
-                    onChange(editor.getMarkdown());
+                    onChange(restoreMarkdownLiterals(editor.getMarkdown()));
                     setUploadNotice(`Inserted ${asset.filename}.`);
                   } catch (err) {
                     setUploadNotice(err instanceof ApiError ? err.message : 'Could not upload that image.');
@@ -166,7 +171,7 @@ export function TipTapMarkdownEditor({ content, onChange, readOnly = false, slug
         <textarea
           aria-label="Markdown source"
           className="min-h-[320px] w-full resize-y  bg-[var(--color-code-bg)] p-4 font-mono text-xs text-[var(--color-code-ink)] outline-none"
-          value={editor.getMarkdown()}
+          value={restoreMarkdownLiterals(editor.getMarkdown())}
           readOnly={readOnly}
           onChange={(event) => {
             editor.commands.setContent(event.target.value, { contentType: 'markdown' });
@@ -189,7 +194,7 @@ export function TipTapMarkdownEditor({ content, onChange, readOnly = false, slug
               try {
                 const { asset } = await api.uploadAsset(slug, file);
                 editor.chain().focus().setImage({ src: asset.url, alt: asset.filename }).run();
-                onChange(editor.getMarkdown());
+                onChange(restoreMarkdownLiterals(editor.getMarkdown()));
                 setUploadNotice(`Inserted ${asset.filename}.`);
               } catch (err) {
                 setUploadNotice(err instanceof ApiError ? err.message : 'Could not upload that image.');

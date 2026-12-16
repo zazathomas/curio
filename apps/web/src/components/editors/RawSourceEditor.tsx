@@ -16,6 +16,7 @@ export function RawSourceEditor({ content, readOnly, onChange, language, rows = 
       </div>
       <textarea
         aria-label="Artifact source"
+        data-testid="raw-source-textarea"
         value={content}
         readOnly={readOnly}
         onChange={(event) => onChange(event.target.value)}

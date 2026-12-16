@@ -175,9 +175,9 @@ export function normalizeScopes(input: readonly string[]): Scope[] {
 }
 
 export function hasScope(granted: readonly string[] | null | undefined, required: Scope | null): boolean {
-  // A scope-free tool needs authentication only, which the caller already proved.
+  if (!granted || granted.length === 0) return false;
+  // A scope-free tool (curio_whoami) is available to any scoped credential so write/share-only tokens can self-diagnose.
   if (required === null) return true;
-  if (!granted) return false;
   return granted.includes(required);
 }
 

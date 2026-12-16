@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react';
 import * as Dialog from '@radix-ui/react-dialog';
+import { useDialogFocusRestore } from '../lib/workspaceFocus';
 
 /**
  * Keyboard shortcuts sheet (UI-UX U3): press `?` outside of text inputs, or use the
@@ -60,6 +61,8 @@ function isTypingTarget(target: EventTarget | null): boolean {
 export function ShortcutsModal() {
   const [open, setOpen] = useState(false);
   const groups = shortcutGroups(MOD);
+  // Opened by `?` or from the account menu, so there is no Dialog.Trigger to restore focus to.
+  const focus = useDialogFocusRestore('[data-testid="nav-account"]');
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent): void => {
@@ -83,6 +86,7 @@ export function ShortcutsModal() {
       <Dialog.Portal>
         <Dialog.Overlay className="curio-overlay-in fixed inset-0 z-50 bg-black/40" />
         <Dialog.Content
+          {...focus}
           className="curio-overlay-shadow fixed left-1/2 top-1/2 z-50 max-h-[85vh] w-[min(32rem,calc(100vw-2rem))] -translate-x-1/2 -translate-y-1/2 overflow-y-auto border border-[var(--color-line-strong)] bg-[var(--color-surface)] p-6 focus:outline-none"
           aria-describedby={undefined}
           data-testid="shortcuts-modal"

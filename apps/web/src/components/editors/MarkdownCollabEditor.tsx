@@ -23,6 +23,7 @@ import '../viewers/doc-viewers.css';
 import { SlashCommandMenu, useSlashCommands } from './SlashCommandMenu';
 import { SelectionToolbar } from './SelectionToolbar';
 import { MarkdownFormattingSidebar } from './MarkdownFormattingSidebar';
+import { PipeTableDecorations } from './pipeTableDecorations';
 
 export interface CollabEditorProps {
   slug: string;
@@ -42,7 +43,7 @@ export interface CollabEditorProps {
 }
 
 const EDITOR_CLASS =
-  'prose prose-slate max-w-none min-h-[320px] p-6 outline-none [&_pre]:bg-[var(--color-code-bg)] [&_pre]:p-3 [&_pre]:text-sm [&_pre]:text-[var(--color-code-ink)] [&_h1]:text-2xl [&_h1]:font-semibold [&_h2]:text-xl [&_h2]:font-semibold [&_h3]:text-lg [&_h3]:font-semibold';
+  'prose prose-slate max-w-none min-h-[320px] p-6 outline-none [&_pre]:bg-[var(--color-code-bg)] [&_pre]:p-3 [&_pre]:text-sm [&_pre]:text-[var(--color-code-ink)] [&_h1]:text-2xl [&_h1]:font-semibold [&_h2]:text-xl [&_h2]:font-semibold [&_h3]:text-lg [&_h3]:font-semibold [&_p.curio-pipe-row]:font-mono [&_p.curio-pipe-row]:text-[0.86em] [&_p.curio-pipe-row]:tracking-tight [&_p.curio-pipe-delimiter]:font-mono [&_p.curio-pipe-delimiter]:text-[0.8em] [&_p.curio-pipe-delimiter]:text-[var(--color-muted)]';
 
 /** Live presence badge shared by the collaborative editors (ED-2). */
 export function PresenceBadge({ status, participants, readOnly }: { status: CollabStatus; participants: number; readOnly: boolean }) {
@@ -144,6 +145,8 @@ export function MarkdownCollabEditor({
         // Live syntax highlighting in code blocks + Enter continuation on checklists.
         CodeBlockHighlight,
         ChecklistContinuation,
+        // P2 #10: pipe-table rows stay paragraphs (lossless Markdown), styled as monospace.
+        PipeTableDecorations,
       ],
       editable: !readOnly,
       editorProps: {

@@ -4,7 +4,9 @@
  * - A JSON body that is valid JSON but not a valid JSON-RPC message answers `-32600`; a
  *   `params` value that is not an object answers `-32602`; only broken JSON is `-32700`.
  * - `resources/*` answers `-32602` for a malformed URI or cursor and the uniform `-32002`
- *   "resource not found" for a missing *or* forbidden artifact (AC-8).
+ *   "resource not found" for a missing *or* forbidden artifact (AC-8). A refusal is never
+ *   marked `data.retryable`, which is the only thing that tells it apart from the `-32002`
+ *   capacity refusal the connector is allowed to replay (PRD AI-15).
  * - Tool input errors point at the argument that is wrong (`curio_fork.artifact`,
  *   `curio_diff.from_version`, an unknown `curio_get` key).
  * - `curio_whoami` needs no scope, so a share-only credential can diagnose itself.
@@ -202,8 +204,10 @@ describe('resources/* JSON-RPC error codes', () => {
     );
     expect(badSubscribe.body.error?.code).toBe(-32602);
 
-    // A denied subscribe stays definitive: `-32002` is the connector's retryable *capacity*
-    // signal, so a revoked grant must never answer with it (or the URI would be replayed).
+    // A denied subscribe is the same definitive not-found answer as a denied read: `-32002` is
+    // both the specification's "resource not found" and the capacity refusal the connector may
+    // replay, so the two are told apart by `data.retryable` alone (PRD AI-15). A revoked grant
+    // must never carry the flag, or the connector would replay the URI forever.
     const deniedSubscribe = await rpc(
       harness,
       strangerToken,
@@ -211,7 +215,9 @@ describe('resources/* JSON-RPC error codes', () => {
       { uri: `curio://${artifact.slug}` },
       strangerSession,
     );
-    expect(deniedSubscribe.body.error?.code).not.toBe(-32002);
+    expect(deniedSubscribe.body.error?.code).toBe(-32002);
+    expect(deniedSubscribe.body.error?.message).toBe(missing.body.error?.message);
+    expect(deniedSubscribe.body.error?.data?.retryable).not.toBe(true);
   });
 });
 

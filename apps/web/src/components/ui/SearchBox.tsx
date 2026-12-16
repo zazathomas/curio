@@ -11,6 +11,9 @@ export interface SearchBoxProps {
   inputRef?: RefObject<HTMLInputElement | null>;
 }
 
+/** Longest query the finder accepts; matches the server's `query` bound for library search. */
+const SEARCH_QUERY_MAX_LENGTH = 200;
+
 /**
  * Refined finder field: search icon, quiet placeholder, a `/` hint while empty and a
  * labelled clear button once there is a query. Escape always clears.
@@ -32,6 +35,7 @@ export function SearchBox({
         type="text"
         value={value}
         placeholder={placeholder}
+        maxLength={SEARCH_QUERY_MAX_LENGTH}
         onChange={(event) => onChange(event.target.value)}
         onKeyDown={(event) => {
           if (event.key === 'Enter') {

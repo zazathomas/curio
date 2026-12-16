@@ -1,5 +1,7 @@
+import { readFile } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
-import { defineConfig, type Rollup } from 'vite';
+import { defineConfig, type Plugin, type Rollup } from 'vite';
+import type { PluginBuild } from 'esbuild';
 import react from '@vitejs/plugin-react';
 import { skillDownloads } from './skillDownloads';
 import tailwindcss from '@tailwindcss/vite';
@@ -107,8 +109,84 @@ const manualChunks: Rollup.GetManualChunk = (id) => {
   return undefined;
 };
 
+/** Vendored Excalidraw assets; the app sets `window.EXCALIDRAW_ASSET_PATH` to the same path. */
+const EXCALIDRAW_ASSET_PATH = '/vendor/excalidraw/';
+
+/**
+ * `@excalidraw/excalidraw`'s prebuilt bundles (Bun builds `dist/prod`, Vite's dev optimizer
+ * resolves `dist/dev`) hard-code
+ * `ASSETS_FALLBACK_URL = https://esm.sh/@excalidraw/excalidraw@<version>/dist/<mode>/`, and
+ * `Fonts.createUrls()` appends it to *every* font URL list even when
+ * `window.EXCALIDRAW_ASSET_PATH` already points at our vendored copy. The whiteboard therefore
+ * requests esm.sh on every view, which the render CSP (`font-src 'self' data:`) blocks.
+ *
+ * Rewrite that template literal to the vendored directory: every font URL then stays
+ * same-origin (the fallback becomes a second copy of the primary URL, so an unset
+ * `EXCALIDRAW_ASSET_PATH` still resolves offline instead of failing closed).
+ */
+const EXCALIDRAW_ESM_SH_FALLBACK = /`https:\/\/esm\.sh\/[\s\S]*?\/dist\/(?:dev|prod)\/`/;
+
+/** Any remaining esm.sh asset URL, as opposed to an unrelated `esm/…` module path. */
+const ESM_SH_URL = /https?:\/\/esm\.sh\//;
+
+/** Rewrite Excalidraw's esm.sh asset fallback in one prebuilt chunk's source. */
+export function rewriteExcalidrawAssetFallback(code: string): string {
+  return code.replace(EXCALIDRAW_ESM_SH_FALLBACK, `\`\${window.location.origin}${EXCALIDRAW_ASSET_PATH}\``);
+}
+
+/** True for the prebuilt Excalidraw chunks (`dist/dev` and `dist/prod`) that carry the fallback. */
+function isExcalidrawBundleChunk(modulePath: string): boolean {
+  return /\/@excalidraw\/excalidraw\/dist\/(?:dev|prod)\//.test(modulePath) && modulePath.endsWith('.js');
+}
+
+/**
+ * esbuild twin of `excalidrawOfflineAssets` for Vite's dev-time dependency pre-bundling, which
+ * serves optimized deps without running plugin `transform` hooks. Without it, `vite dev` keeps
+ * fetching fonts from esm.sh while the production build is clean.
+ */
+const excalidrawOfflineAssetsPrebundle: { name: string; setup: (build: PluginBuild) => void } = {
+  name: 'curio:excalidraw-offline-assets',
+  setup(build) {
+    build.onLoad({ filter: /@excalidraw[\\/]excalidraw[\\/]dist[\\/](?:dev|prod)[\\/].*\.js$/ }, async (args) => {
+      const source = await readFile(args.path, 'utf8');
+      return {
+        contents: source.includes('esm.sh') ? rewriteExcalidrawAssetFallback(source) : source,
+        loader: 'js',
+      };
+    });
+  },
+};
+
+/**
+ * Keep Excalidraw fully offline (RD-2): strip the esm.sh asset fallback in dev and build, and
+ * fail the build if any emitted chunk still references a third-party asset host.
+ */
+function excalidrawOfflineAssets(): Plugin {
+  return {
+    name: 'curio:excalidraw-offline-assets',
+    enforce: 'pre',
+    transform(code, id) {
+      const modulePath = id.replaceAll('\\', '/').replace(/\?.*$/, '');
+      if (!isExcalidrawBundleChunk(modulePath) || !code.includes('esm.sh')) return null;
+      const rewritten = rewriteExcalidrawAssetFallback(code);
+      // A dependency bump that reworded the fallback must never silently reintroduce the request.
+      if (ESM_SH_URL.test(rewritten)) {
+        this.error(`${modulePath} still references esm.sh after the asset rewrite; update EXCALIDRAW_ESM_SH_FALLBACK.`);
+      }
+      return { code: rewritten, map: null };
+    },
+    generateBundle(_options, bundle) {
+      for (const output of Object.values(bundle)) {
+        if (output.type !== 'chunk' || !ESM_SH_URL.test(output.code)) continue;
+        this.error(`${output.fileName} references esm.sh; Excalidraw assets must stay same-origin.`);
+      }
+    },
+  };
+}
+
 export default defineConfig({
-  plugins: [react(), tailwindcss(), skillDownloads()],
+  plugins: [react(), tailwindcss(), skillDownloads(), excalidrawOfflineAssets()],
+  optimizeDeps: { esbuildOptions: { plugins: [excalidrawOfflineAssetsPrebundle] } },
   resolve: {
     alias: [
       // Bundle @curio/shared from source so the web build never needs a prior shared build.

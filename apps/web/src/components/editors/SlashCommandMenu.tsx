@@ -145,8 +145,10 @@ export function buildSlashItems(onImageUpload?: (() => void) | undefined): Slash
     {
       id: 'table',
       label: 'Table',
-      hint: '| |',
-      keywords: 'table grid rows columns',
+      // Pipe text stays pipe text: the editors have no table node, so the rows remain portable
+      // Markdown and the two delimiter-adjacent rows read as monospace while editing.
+      hint: '| a | b |',
+      keywords: 'table grid rows columns gfm pipe',
       run: (editor) =>
         insertLines(editor, ['| Column | Column |', '| --- | --- |', '| Cell | Cell |']),
     },

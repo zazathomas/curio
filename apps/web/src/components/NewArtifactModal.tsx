@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import { CurioSelect } from './CurioSelect';
 import * as Dialog from '@radix-ui/react-dialog';
 import { api, ApiError, type ArtifactSummary } from '../lib/api';
+import { useDialogFocusRestore } from '../lib/workspaceFocus';
 
 /** Templates shown at once; search narrows across all of them on the server. */
 const TEMPLATE_RESULTS = 24;
@@ -143,6 +144,8 @@ export function NewArtifactModal({ onClose, onCreated }: NewArtifactModalProps) 
   const [templateQuery, setTemplateQuery] = useState('');
   const [templatesLoading, setTemplatesLoading] = useState(false);
   const titleRef = useRef<HTMLInputElement | null>(null);
+  // Mounted by GalleryPage from state, so there is no Dialog.Trigger to restore focus to.
+  const focus = useDialogFocusRestore('[data-testid="library-create"]');
 
   // M27: templates the caller can read become one-click starting points. Search runs on the
   // server across every template the caller can read (title and content index), not just the
@@ -256,9 +259,12 @@ export function NewArtifactModal({ onClose, onCreated }: NewArtifactModalProps) 
             }
           }}
           onOpenAutoFocus={(event) => {
+            // Capture the launcher before the title field takes focus.
+            focus.onOpenAutoFocus();
             event.preventDefault();
             titleRef.current?.focus();
           }}
+          onCloseAutoFocus={focus.onCloseAutoFocus}
           className="curio-card curio-overlay-shadow fixed left-1/2 top-1/2 z-50 max-h-[90dvh] w-[min(42rem,calc(100vw-2rem))] -translate-x-1/2 -translate-y-1/2 overflow-y-auto border border-[var(--color-line-strong)] bg-[var(--color-surface)] p-6 outline-none"
         >
           <Dialog.Title className="text-lg text-[var(--color-ink)]">

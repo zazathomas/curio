@@ -1,4 +1,4 @@
-import { useCallback, useEffect } from 'react';
+import { useCallback, useEffect, useRef } from 'react';
 import { api, ApiError, type MeResponse } from '../../lib/api';
 import { hasLocalDraft } from '../../lib/viewerLoad';
 import type { ToastOptions } from '../../components/ToastProvider';
@@ -26,6 +26,8 @@ export interface ArtifactEditorActionsInput {
   isCollab: boolean;
   isBoard: boolean;
   isHistoricalVersion: boolean;
+  /** Router push, used to follow a link click the unsaved-edit guard intercepted. */
+  navigate: (path: string) => void;
   toast: (options: ToastOptions) => void;
   announce: (message: string) => void;
 }
@@ -34,6 +36,8 @@ export interface ArtifactEditorActions {
   hasUnsavedChanges: boolean;
   exitEditMode: () => void;
   performExitEditMode: () => void;
+  /** Drop a navigation captured by the unsaved-edit guard (dismissed with Keep editing). */
+  clearPendingNavigation: () => void;
   toggleRawSource: () => void;
   save: () => Promise<void>;
   saveNamedVersion: () => Promise<void>;
@@ -46,6 +50,26 @@ export interface ArtifactEditorActions {
 }
 
 /**
+ * Router path a click on `href` would open, or `null` when the click keeps the reader on the page
+ * (fragment jump, external origin, non-navigating scheme, or the page already on screen). `base` is
+ * the document URL and `current` is this page's `pathname + search + hash`.
+ */
+export function internalNavigationPath(href: string, base: string, current: string): string | null {
+  const trimmed = href.trim();
+  if (trimmed.length === 0 || trimmed.startsWith('#')) return null;
+  let url: URL;
+  try {
+    url = new URL(trimmed, base);
+  } catch {
+    return null;
+  }
+  if (url.protocol !== 'http:' && url.protocol !== 'https:') return null;
+  if (url.origin !== new URL(base).origin) return null;
+  const path = `${url.pathname}${url.search}${url.hash}`;
+  return path === current ? null : path;
+}
+
+/**
  * Save, exit-edit, board autosave, and live-reload continuation for the current draft.
  *
  * Drafts are never replaced by a save acknowledgement that did not commit the exact parent the
@@ -54,7 +78,7 @@ export interface ArtifactEditorActions {
  * newest pending content flushed next, `pagehide` as the last-chance keepalive.
  */
 export function useArtifactEditorActions(input: ArtifactEditorActionsInput): ArtifactEditorActions {
-  const { slug, me, refs, doc, editor, history, loader, canEdit, isCollab, isBoard, isHistoricalVersion, toast, announce } = input;
+  const { slug, me, refs, doc, editor, history, loader, canEdit, isCollab, isBoard, isHistoricalVersion, navigate, toast, announce } = input;
   const { artifact, setArtifact, version, setVersion } = doc;
   const {
     editing,
@@ -81,6 +105,8 @@ export function useArtifactEditorActions(input: ArtifactEditorActionsInput): Art
      immutable version on Save, so every exit path — Done, the `e` shortcut, the Command
      Palette, and closing the tab — must offer to save or discard instead of dropping the draft. */
   const hasUnsavedChanges = hasLocalDraft({ rawOpen, editing, isCollab, version, draft });
+  /** Router target captured when the unsaved-edit guard intercepted an internal link click. */
+  const pendingNavigationRef = useRef<string | null>(null);
 
   const reloadToLatest = useCallback(async (): Promise<void> => {
     const targetSlug = refs.activeSlugRef.current;
@@ -272,12 +298,19 @@ export function useArtifactEditorActions(input: ArtifactEditorActionsInput): Art
   ]);
 
   const performExitEditMode = useCallback((): void => {
+    const pending = pendingNavigationRef.current;
+    pendingNavigationRef.current = null;
     setUnsavedDialogOpen(false);
     setConflict(null);
     setLiveVersion(null);
     closeSourceSurface();
+    if (pending !== null) {
+      // The reader chose to discard: finish the navigation the guard intercepted.
+      navigate(pending);
+      return;
+    }
     void load();
-  }, [closeSourceSurface, load, setConflict, setLiveVersion, setUnsavedDialogOpen]);
+  }, [closeSourceSurface, load, navigate, setConflict, setLiveVersion, setUnsavedDialogOpen]);
 
   const exitEditMode = useCallback((): void => {
     if (hasUnsavedChanges) {
@@ -310,6 +343,41 @@ export function useArtifactEditorActions(input: ArtifactEditorActionsInput): Art
     window.addEventListener('beforeunload', onBeforeUnload);
     return () => window.removeEventListener('beforeunload', onBeforeUnload);
   }, [hasUnsavedChanges]);
+
+  /**
+   * Unsaved-edit guard for in-app navigation (P2 #6). A Raw Source or CSV draft exists only in this
+   * component, so an internal link click (the sidebar Library link, a breadcrumb, …) would drop it
+   * without a word. Capture the target at the document in the capture phase, cancel the navigation,
+   * and let the existing unsaved-changes dialog decide: Keep editing stays, Discard changes follows
+   * the captured path through the router. Modified clicks (new tab/window) are left alone.
+   */
+  useEffect(() => {
+    if (!hasUnsavedChanges) return;
+    const onCaptureClick = (event: MouseEvent): void => {
+      if (event.defaultPrevented || event.button !== 0) return;
+      if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+      const anchor = (event.target as Element | null)?.closest?.('a[href]');
+      if (!(anchor instanceof HTMLAnchorElement)) return;
+      if (anchor.target !== '' && anchor.target !== '_self') return;
+      if (anchor.hasAttribute('download')) return;
+      const path = internalNavigationPath(
+        anchor.getAttribute('href') ?? '',
+        window.location.href,
+        `${window.location.pathname}${window.location.search}${window.location.hash}`,
+      );
+      if (path === null) return;
+      event.preventDefault();
+      event.stopPropagation();
+      pendingNavigationRef.current = path;
+      setUnsavedDialogOpen(true);
+    };
+    document.addEventListener('click', onCaptureClick, true);
+    return () => document.removeEventListener('click', onCaptureClick, true);
+  }, [hasUnsavedChanges, setUnsavedDialogOpen]);
+
+  const clearPendingNavigation = useCallback((): void => {
+    pendingNavigationRef.current = null;
+  }, []);
 
   /**
    * A reconnected live stream re-reads authorized state once. The descriptor loader keeps a dirty
@@ -385,6 +453,7 @@ export function useArtifactEditorActions(input: ArtifactEditorActionsInput): Art
     hasUnsavedChanges,
     exitEditMode,
     performExitEditMode,
+    clearPendingNavigation,
     toggleRawSource,
     save,
     saveNamedVersion,

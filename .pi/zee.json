@@ -20,6 +20,10 @@
       "pnpm test:pg:preflight"
     ],
     "autoDetectTaskCommands": false,
+    "hermeticCommands": [
+      "pnpm typecheck",
+      "pnpm test:sqlite"
+    ],
     "testImpact": {
       "unitCommand": "pnpm test:sqlite",
       "browserCommand": "pnpm exec playwright test",

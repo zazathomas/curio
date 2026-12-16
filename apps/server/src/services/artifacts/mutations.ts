@@ -306,7 +306,7 @@ export class ArtifactMutations {
       return new ServiceError(
         409,
         'version_conflict',
-        `Version conflict: parent_version ${basedOn} does not exist. \"${artifact.title}\" is at version ${fresh.currentVersion}; read it and pass that version as parent_version.`,
+        `Version conflict: parent_version ${basedOn} does not exist. "${artifact.title}" is at version ${fresh.currentVersion}; read it and pass that version as parent_version.`,
         { current_version: fresh.currentVersion, parent_version: basedOn, diff: '' },
       );
     }

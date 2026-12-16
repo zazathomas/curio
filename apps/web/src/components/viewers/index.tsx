@@ -9,7 +9,7 @@ import { renderSanitizedInto, sanitizedSvgNode } from '../../lib/safeDom';
 import { SandboxFrame } from '../SandboxFrame';
 import type { SandboxSnapshot } from '../../lib/bridge';
 import { DocumentOutline } from '../DocumentOutline';
-import { excelColumnLabel, isNumericCell, parseCsv } from '../../lib/csv';
+import { excelColumnLabel, filterCsvRows, isNumericCell, parseCsv, sortCsvRows, type CsvSortDirection } from '../../lib/csv';
 import { useTheme } from '../../lib/theme';
 import { AnchorNotice, assignHeadingIds, slugifyHeading, useAnchorJump } from '../../lib/headingAnchors';
 import { calloutClass, detectCallout } from '../../lib/callouts';
@@ -301,9 +301,18 @@ export function CsvViewer({ content }: { content: string }) {
   );
   const [ref, setRef] = useState<SheetRef>(() => parseSheetRef(window.location.hash) ?? { kind: 'cell', row: 0, col: 0 });
   const [copied, setCopied] = useState(false);
+  const [sort, setSort] = useState<{ column: number; direction: CsvSortDirection } | null>(null);
+  const [filter, setFilter] = useState('');
+  /* Sorting and filtering are display-only: the sheet is read-only and never re-serializes, so
+     the visible grid is the one every reference, row number and cell address points at. */
+  const displayBody = useMemo(() => {
+    const matched = filterCsvRows(body, filter);
+    return sort ? sortCsvRows(matched, sort.column, sort.direction) : matched;
+  }, [body, filter, sort]);
+  const sheetRows = useMemo(() => (header ? [header, ...displayBody] : displayBody), [header, displayBody]);
   const anchor = sheetAnchor(ref);
-  const activeValue = ref.kind === 'cell' || ref.kind === 'range' ? rows[anchor.row]?.[anchor.col] ?? '' : '';
-  const { scrollRef, tableRef, fillerRows } = useCsvFillerRows([rows]);
+  const activeValue = ref.kind === 'cell' || ref.kind === 'range' ? sheetRows[anchor.row]?.[anchor.col] ?? '' : '';
+  const { scrollRef, tableRef, fillerRows } = useCsvFillerRows([sheetRows]);
 
   useEffect(() => {
     const onHash = (): void => {
@@ -356,16 +365,39 @@ export function CsvViewer({ content }: { content: string }) {
   const colInRef = (col: number): boolean => (ref.kind === 'col' && ref.col === col) || (ref.kind === 'range' && col >= ref.col && col <= ref.col2) || (ref.kind === 'cell' && ref.col === col);
   const rowInRef = (row: number): boolean => (ref.kind === 'row' && ref.row === row) || (ref.kind === 'range' && row >= ref.row && row <= ref.row2) || (ref.kind === 'cell' && ref.row === row);
 
+  /** Header sort cycles ascending → descending → unsorted, and never clears the row filter. */
+  const cycleSort = (column: number): void => {
+    setSort((current) => {
+      if (current?.column !== column) return { column, direction: 'asc' };
+      return current.direction === 'asc' ? { column, direction: 'desc' } : null;
+    });
+  };
+  const sortLabel = (column: number): string => {
+    if (sort?.column !== column) return `\u2195 ${excelColumnLabel(column)}`;
+    return sort.direction === 'asc' ? `\u2191 ${excelColumnLabel(column)}` : `\u2193 ${excelColumnLabel(column)}`;
+  };
+
   return (
     <div className="csv-sheet csv-reader print-surface" data-testid="csv-sheet-viewer">
       <div className="csv-sheet__bar" data-print-hide>
         <span className="csv-sheet__lead">
           <span className="csv-sheet__badge">CSV</span>
           <span className="csv-sheet__meta">
-            {body.length} {body.length === 1 ? 'row' : 'rows'} · {colCount} {colCount === 1 ? 'column' : 'columns'}
+            {displayBody.length} {displayBody.length === 1 ? 'row' : 'rows'}
+            {displayBody.length === body.length ? '' : ` of ${body.length}`} · {colCount}{' '}
+            {colCount === 1 ? 'column' : 'columns'}
           </span>
+          <input
+            type="search"
+            aria-label="Filter rows"
+            placeholder="Filter rows"
+            data-testid="csv-filter"
+            value={filter}
+            onChange={(event) => setFilter(event.target.value)}
+            className="min-w-0 max-w-44 border border-[var(--csv-border)] bg-[var(--color-surface)] px-2 py-0.5 font-mono text-[11px] text-[var(--color-ink)] outline-none"
+          />
         </span>
-        <span className="csv-sheet__hint">Click to select · Shift+click for a range · right-click to copy a link</span>
+        <span className="csv-sheet__hint">Click to select · Shift+click for a range · right-click to copy a link · the header arrow sorts</span>
       </div>
       <div className="csv-sheet__formula" data-print-hide>
         <span className="csv-sheet__cellref" data-testid="csv-cell-ref">{sheetRefLabel(ref)}</span>
@@ -427,14 +459,31 @@ export function CsvViewer({ content }: { content: string }) {
                     onContextMenu={(event) => onContext(event, { kind: 'cell', row: 0, col: index })}
                     className={cellClass(0, index).trim() || undefined}
                   >
-                    {header[index] ?? ''}
+                    <span className="flex items-center justify-between gap-1">
+                      <span className="min-w-0 truncate">{header[index] ?? ''}</span>
+                      {/* Its own target: a click on the header label still selects the cell. */}
+                      <button
+                        type="button"
+                        aria-label={`Sort by ${excelColumnLabel(index)}`}
+                        aria-pressed={sort?.column === index}
+                        title={`Sort by ${excelColumnLabel(index)}: ascending, descending, unsorted`}
+                        data-testid={`csv-sort-${excelColumnLabel(index)}`}
+                        onClick={(event) => {
+                          event.stopPropagation();
+                          cycleSort(index);
+                        }}
+                        className="shrink-0 border-0 bg-transparent px-0.5 font-mono text-[10px] text-[var(--color-muted)] hover:text-[var(--color-ink)]"
+                      >
+                        {sortLabel(index)}
+                      </button>
+                    </span>
                   </th>
                 ))}
               </tr>
             ) : null}
           </thead>
           <tbody className="csv-sheet__body">
-            {body.map((row, rowIndex) => {
+            {displayBody.map((row, rowIndex) => {
               const sheetRow = rowIndex + 1;
               return (
                 <tr key={rowIndex} className={ref.kind === 'row' && ref.row === sheetRow ? 'is-ref-row' : undefined}>
@@ -470,7 +519,7 @@ export function CsvViewer({ content }: { content: string }) {
             {Array.from({ length: fillerRows }, (_, index) => (
               <tr key={`filler-${index}`} className="csv-sheet__filler" aria-hidden="true" data-print-hide>
                 <th className="csv-sheet__gutter" scope="row">
-                  {body.length + index + 2}
+                  {displayBody.length + index + 2}
                 </th>
                 {Array.from({ length: colCount }, (_, cellIndex) => (
                   <td key={cellIndex} />

@@ -55,6 +55,20 @@ function linkOrigin(url: string | null): string {
   }
 }
 
+/** `/r/<slug>/v/<n>/<token>` — the short-lived HMAC render token minted for a sandboxed document. */
+const RENDER_TOKEN_RE = /\/r\/[^/\s]+\.?\/v\/\d+\/([^/\s]+)/g;
+
+/**
+ * Strip signed render tokens from text that leaves the app: a runtime error stack contains the
+ * document URL, and the token in it is a capability that must never reach a copy buffer or a
+ * screenshot. The route shape stays readable so the report is still actionable.
+ */
+export function redactRenderTokens(text: string): string {
+  return text.replace(RENDER_TOKEN_RE, (_match, token: string) =>
+    token.length === 0 ? _match : _match.replace(token, '<redacted>'),
+  );
+}
+
 /**
  * Sandboxed artifact frame (RD-2, RD-6).
  *
@@ -194,9 +208,9 @@ export function SandboxFrame({
       slug: doc.slug,
       url,
       version: doc.version,
-      message: error.message,
-      stack: error.stack,
-      source: error.source,
+      message: redactRenderTokens(error.message),
+      stack: error.stack === undefined ? undefined : redactRenderTokens(error.stack),
+      source: error.source === undefined ? undefined : redactRenderTokens(error.source),
       line: error.line,
       column: error.column,
     });
@@ -244,9 +258,9 @@ export function SandboxFrame({
       {error ? (
         <div role="alert" className="border border-[var(--color-danger)] bg-[var(--color-danger-soft)] p-3 text-sm text-[var(--color-danger)]" data-testid="runtime-error">
           <p className="font-medium">Runtime error in artifact</p>
-          <p className="mt-1 font-mono text-xs">{error.message}</p>
+          <p className="mt-1 font-mono text-xs">{redactRenderTokens(error.message)}</p>
           {error.stack ? (
-            <pre className="mt-2 max-h-40 overflow-auto whitespace-pre-wrap font-mono text-xs opacity-80">{error.stack}</pre>
+            <pre className="mt-2 max-h-40 overflow-auto whitespace-pre-wrap font-mono text-xs opacity-80">{redactRenderTokens(error.stack)}</pre>
           ) : null}
           <div className="mt-2 flex items-center gap-2">
             <button

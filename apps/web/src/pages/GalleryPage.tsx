@@ -37,6 +37,7 @@ import './library.css';
 const GettingStarted = lazy(() => import('../components/GettingStarted.tsx'));
 import { GUIDE_STEP_IDS, guideStepFromParam } from '../components/guideSteps';
 import { replaceSearchParams, withParam } from '../lib/deepLinks';
+import { useDialogFocusRestore } from '../lib/workspaceFocus';
 
 const LazyNewArtifactModal = lazy(() =>
   import('../components/NewArtifactModal').then((m) => ({ default: m.NewArtifactModal })),
@@ -419,6 +420,8 @@ export function GalleryPage({ me, baseUrl }: PageProps) {
   const [pendingDeleteArtifact, setPendingDeleteArtifact] = useState<ArtifactSummary | null>(null);
   const [deletePermanent, setDeletePermanent] = useState(false);
   const [deletingArtifact, setDeletingArtifact] = useState(false);
+  // Deleting a card detaches the row menu that opened the dialog, so fall back to the finder.
+  const deleteArtifactFocus = useDialogFocusRestore('#gallery-search');
   const loadSeqRef = useRef(0);
 
   /* UI-UX U4: persisted grid/table view toggle. */
@@ -593,7 +596,7 @@ export function GalleryPage({ me, baseUrl }: PageProps) {
         }
       } catch (err) {
         if (loadSeqRef.current !== seq) return;
-        if (err instanceof ApiError && err.status === 403) setError('You do not have access to this view.');
+        if (err instanceof ApiError) setError(err.message || 'Could not load artifacts.');
         else setError('Could not load artifacts.');
       } finally {
         if (loadSeqRef.current === seq) setLoading(false);
@@ -1006,6 +1009,13 @@ export function GalleryPage({ me, baseUrl }: PageProps) {
   const totalPages = Math.max(1, Math.ceil(totalItems / PAGE_SIZE));
   const pageStart = totalItems === 0 ? 0 : (page - 1) * PAGE_SIZE + 1;
   const pageEnd = Math.min(totalItems, (page - 1) * PAGE_SIZE + items.length);
+  /* One range sentence for both the visible pager and the screen-reader count, so the announced
+     number can never contradict `Page 2 of N` by repeating the library total. */
+  const rangeLabel = loading
+    ? 'Loading…'
+    : totalItems > PAGE_SIZE
+      ? `Showing ${pageStart}–${pageEnd} of ${totalItems}`
+      : `${totalItems} shown`;
 
   /* One folder tree: portaled into the shell rail on desktop, inside the left drawer below lg.
      Opening a folder from either closes the small-screen drawer before the scope changes. */
@@ -1123,7 +1133,7 @@ export function GalleryPage({ me, baseUrl }: PageProps) {
             <span aria-hidden="true">
               {totalItems} {totalItems === 1 ? 'artifact' : 'artifacts'} · Recently updated
             </span>
-            <span className="sr-only">{totalItems} shown</span>
+            <span className="sr-only">{rangeLabel}</span>
           </p>
           <div className="topline-actions">
             <div className="filter-wrap">
@@ -1327,13 +1337,17 @@ export function GalleryPage({ me, baseUrl }: PageProps) {
               </div>
             )
           ) : items.length === 0 ? (
-            <ScopeEmptyState
-              filtered={filtersActive}
-              copy={emptyStateForScope(scope, filtersActive)}
-              onNewArtifact={() => setCreating(true)}
-              onClearFilters={clearFilters}
-              onViewOwned={() => setScope('mine')}
-            />
+            // The error banner above already explains the empty view; "No matching artifacts"
+            // next to it would read as "your filters found nothing" instead of "the load failed".
+            error ? null : (
+              <ScopeEmptyState
+                filtered={filtersActive}
+                copy={emptyStateForScope(scope, filtersActive)}
+                onNewArtifact={() => setCreating(true)}
+                onClearFilters={clearFilters}
+                onViewOwned={() => setScope('mine')}
+              />
+            )
           ) : view === 'grid' ? (
             <ul className="curio-gallery-grid" data-testid="library-grid">
               {sortedItems.map((artifact) => (
@@ -1404,11 +1418,7 @@ export function GalleryPage({ me, baseUrl }: PageProps) {
 
         <div className="library-foot">
           <span className="meta" data-testid="gallery-range">
-            {loading
-              ? 'Loading…'
-              : totalItems > PAGE_SIZE
-                ? `Showing ${pageStart}–${pageEnd} of ${totalItems}`
-                : `${totalItems} shown`}
+            {rangeLabel}
           </span>
           {totalPages > 1 ? (
             <nav aria-label="Pagination" data-testid="gallery-pagination" className="library-pagination">
@@ -1505,6 +1515,7 @@ export function GalleryPage({ me, baseUrl }: PageProps) {
         <Dialog.Portal>
           <Dialog.Overlay className="fixed inset-0 z-40 bg-black/40" />
           <Dialog.Content
+            {...deleteArtifactFocus}
             data-testid="gallery-delete-artifact-dialog"
             className="curio-overlay-shadow fixed left-1/2 top-1/2 z-50 w-[min(28rem,calc(100vw-2rem))] -translate-x-1/2 -translate-y-1/2 border border-[var(--color-line-strong)] bg-[var(--color-surface)] p-5 text-sm text-[var(--color-ink)] outline-none"
           >

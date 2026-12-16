@@ -17,9 +17,15 @@ export interface ShareDialogProps {
   onClose: () => void;
 }
 
-/** Access-duration presets offered by the JIT grant selector (M23). */
+/**
+ * Access-duration presets offered by the JIT grant selector (M23). The first preset sends no JIT
+ * window, so `SharingService.grantExpiry` falls back to the workspace invite window
+ * (`INVITE_EXPIRY_DAYS`, 30 days unless an operator changes it) and the new grant immediately
+ * shows an `EXPIRES IN 29D` badge, so the preset must name that window rather than claim the
+ * invitation never lapses.
+ */
 const DURATIONS = [
-  { id: 'none', label: 'No expiry', hours: null },
+  { id: 'none', label: 'Standard invite window', hours: null },
   { id: '24h', label: '24 hours', hours: 24 },
   { id: '7d', label: '7 days', hours: 24 * 7 },
   { id: '30d', label: '30 days', hours: 24 * 30 },

@@ -21,44 +21,75 @@ interface CsvRowProps {
   row: string[];
   rowIndex: number;
   readOnly: boolean;
+  /** The header row is kept whenever other rows exist, so its remove control is inert. */
+  headerLocked: boolean;
   onCellChange: (rowIndex: number, cellIndex: number, value: string) => void;
   onFocusCell: (rowIndex: number, cellIndex: number) => void;
   onRemoveRow: (rowIndex: number) => void;
 }
 
-const CsvRow = memo(function CsvRow({ row, rowIndex, readOnly, onCellChange, onFocusCell, onRemoveRow }: CsvRowProps) {
+const CsvRow = memo(function CsvRow({
+  row,
+  rowIndex,
+  readOnly,
+  headerLocked,
+  onCellChange,
+  onFocusCell,
+  onRemoveRow,
+}: CsvRowProps) {
   return (
     <tr className={rowIndex === 0 ? 'csv-sheet__edit-header' : undefined}>
       <th className="csv-sheet__gutter" scope="row" data-print-hide>
         {rowIndex + 1}
       </th>
-      {row.map((cell, cellIndex) => (
-        <td
-          key={cellIndex}
-          className={`csv-sheet__edit-cell${rowIndex > 0 && isNumericCell(cell) ? ' is-numeric' : ''}`}
-        >
-          {/* Invisible copy of the value: the table sizes columns from it exactly like the
-              read-only sheet, and the input is laid over it with the same padding and font. */}
-          <span className="csv-sheet__edit-sizer" aria-hidden="true">
-            {cell || '\u00a0'}
-          </span>
-          <input
-            aria-label={
-              rowIndex === 0 ? `Header column ${cellIndex + 1}` : `Row ${rowIndex} column ${cellIndex + 1}`
-            }
-            className="csv-sheet__edit-input"
-            value={cell}
-            readOnly={readOnly}
-            onFocus={() => onFocusCell(rowIndex, cellIndex)}
-            onChange={(event) => onCellChange(rowIndex, cellIndex, event.target.value)}
-          />
-        </td>
-      ))}
+      {row.map((cell, cellIndex) => {
+        const cellLabel =
+          rowIndex === 0 ? `Header column ${cellIndex + 1}` : `Row ${rowIndex} column ${cellIndex + 1}`;
+        // A cell that contains a newline edits as a textarea: an <input> strips the line breaks
+        // from its value, which would silently flatten the field on the first keystroke.
+        const multiline = cell.includes('\n');
+        return (
+          <td
+            key={cellIndex}
+            className={`csv-sheet__edit-cell${rowIndex > 0 && isNumericCell(cell) ? ' is-numeric' : ''}`}
+          >
+            {/* Invisible copy of the value: the table sizes columns from it exactly like the
+                read-only sheet, and the input is laid over it with the same padding and font. */}
+            <span className="csv-sheet__edit-sizer" aria-hidden="true">
+              {cell || '\u00a0'}
+            </span>
+            {multiline ? (
+              <textarea
+                aria-label={cellLabel}
+                className="csv-sheet__edit-input resize-none overflow-hidden"
+                value={cell}
+                rows={cell.split('\n').length}
+                readOnly={readOnly}
+                onFocus={() => onFocusCell(rowIndex, cellIndex)}
+                onChange={(event) => onCellChange(rowIndex, cellIndex, event.target.value)}
+              />
+            ) : (
+              <input
+                aria-label={cellLabel}
+                className="csv-sheet__edit-input"
+                value={cell}
+                readOnly={readOnly}
+                onFocus={() => onFocusCell(rowIndex, cellIndex)}
+                onChange={(event) => onCellChange(rowIndex, cellIndex, event.target.value)}
+              />
+            )}
+          </td>
+        );
+      })}
       <td className="csv-sheet__remove" data-print-hide>
         <button
           type="button"
           aria-label={`Remove row ${rowIndex + 1}`}
-          disabled={readOnly}
+          title={
+            headerLocked ? 'The header row is kept while the table has data rows.' : `Remove row ${rowIndex + 1}`
+          }
+          data-testid={`csv-remove-row-${rowIndex + 1}`}
+          disabled={readOnly || headerLocked}
           onClick={() => onRemoveRow(rowIndex)}
           className="px-1 text-xs text-[var(--color-muted)] hover:text-[var(--color-danger)] disabled:opacity-40"
         >
@@ -110,7 +141,9 @@ export function CsvGridEditor({ content, readOnly, onChange }: CsvGridEditorProp
 
   const addRow = useCallback((): void => {
     commit((prev) => {
-      const width = prev[0]?.length ?? 1;
+      // Pad to the widest row, not the header: a ragged CSV would otherwise add a row that cannot
+      // hold the values every other row already has.
+      const width = Math.max(...prev.map((row) => row.length), 1);
       return [...prev, new Array<string>(width).fill('')];
     });
   }, [commit]);
@@ -123,9 +156,17 @@ export function CsvGridEditor({ content, readOnly, onChange }: CsvGridEditorProp
     commit((prev) => prev.map((row) => row.slice(0, Math.max(0, row.length - 1))));
   }, [commit]);
 
+  const removeColumnAt = useCallback(
+    (cellIndex: number): void => {
+      commit((prev) => prev.map((row) => row.filter((_cell, index) => index !== cellIndex)));
+    },
+    [commit],
+  );
+
   const removeRow = useCallback(
     (rowIndex: number): void => {
-      commit((prev) => prev.filter((_row, index) => index !== rowIndex));
+      // Row 0 is the header: keep it while the table still has data rows.
+      commit((prev) => (rowIndex === 0 && prev.length > 1 ? prev : prev.filter((_row, index) => index !== rowIndex)));
     },
     [commit],
   );
@@ -180,7 +221,20 @@ export function CsvGridEditor({ content, readOnly, onChange }: CsvGridEditorProp
                 <th className="csv-sheet__corner" aria-hidden="true" />
                 {Array.from({ length: cols }, (_, index) => (
                   <th key={index} scope="col">
-                    {excelColumnLabel(index)}
+                    <span className="inline-flex items-center gap-1">
+                      {excelColumnLabel(index)}
+                      <button
+                        type="button"
+                        aria-label={`Remove column ${excelColumnLabel(index)}`}
+                        title={`Remove column ${excelColumnLabel(index)}`}
+                        data-testid={`csv-remove-col-${excelColumnLabel(index)}`}
+                        disabled={readOnly}
+                        onClick={() => removeColumnAt(index)}
+                        className="px-0.5 text-[var(--color-muted)] hover:text-[var(--color-danger)] disabled:opacity-40"
+                      >
+                        ×
+                      </button>
+                    </span>
                   </th>
                 ))}
                 <th className="csv-sheet__remove" aria-hidden="true" />
@@ -194,6 +248,7 @@ export function CsvGridEditor({ content, readOnly, onChange }: CsvGridEditorProp
                 row={row}
                 rowIndex={rowIndex}
                 readOnly={readOnly}
+                headerLocked={rowIndex === 0 && rows.length > 1}
                 onCellChange={setCell}
                 onFocusCell={focusCell}
                 onRemoveRow={removeRow}

@@ -28,6 +28,7 @@ import {
 import { api } from '../lib/api';
 import { TOUCH_QUERY, useTouchViewport } from '../lib/touch';
 import { THEME_CYCLE, THEME_LABELS, useTheme, type ResolvedTheme, type ThemePreference } from '../lib/theme';
+import { useDialogFocusRestore } from '../lib/workspaceFocus';
 import { Avatar } from './ui';
 import { useAnnounce } from './LiveAnnouncer';
 
@@ -1155,11 +1156,14 @@ function MobileNavDrawer({
   authSource?: string | undefined;
   onSignOut?: () => void;
 }) {
+  // State-driven dialog without a Dialog.Trigger: Radix would restore focus to BODY.
+  const focus = useDialogFocusRestore('[data-testid="nav-account"]');
   return (
     <Dialog.Root open={open} onOpenChange={onOpenChange}>
       <Dialog.Portal>
         <Dialog.Overlay className="curio-overlay-in fixed inset-0 z-40 bg-black/40" />
         <Dialog.Content
+          {...focus}
           className="curio-drawer-in-left safe-bottom fixed inset-y-0 left-0 z-50 flex w-72 max-w-[85vw] flex-col overflow-y-auto border-r border-[var(--color-line)] bg-[var(--color-rail)] px-4 pb-4 pt-5 focus:outline-none min-[900px]:hidden"
           aria-describedby={undefined}
         >
@@ -1234,11 +1238,13 @@ function SideRailDrawer({
   /** Receives the DOM node pages portal rail content into. */
   setPortalTarget: (node: HTMLElement | null) => void;
 }) {
+  const focus = useDialogFocusRestore('[data-testid="nav-collapse-toggle"]');
   return (
     <Dialog.Root open={open} onOpenChange={(next) => (next ? undefined : onClose())}>
       <Dialog.Portal>
         <Dialog.Overlay className="curio-overlay-in fixed inset-0 z-40 bg-black/40" />
         <Dialog.Content
+          {...focus}
           className="curio-drawer-in-right safe-top safe-bottom fixed inset-y-0 right-0 z-50 flex w-[min(24rem,92vw)] flex-col border-l border-[var(--color-line)] bg-[var(--color-surface)] focus:outline-none"
           aria-describedby={undefined}
         >

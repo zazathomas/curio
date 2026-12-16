@@ -12,6 +12,7 @@ import { isPlausibleEmail } from '../components/UserEmailPicker';
 import { listAiConsents, listStorageConsents, revokeAiConsent, revokeStorageConsent } from '../lib/bridge';
 import { copyToClipboard } from '../lib/handoff';
 import { useTheme, type ThemePreference } from '../lib/theme';
+import { useDialogFocusRestore } from '../lib/workspaceFocus';
 
 /** UI-UX U6: radio-card options for the Appearance section. */
 const THEME_OPTIONS: { value: ThemePreference; label: string; description: string; icon: string }[] = [
@@ -210,7 +211,7 @@ function SettingsSection({
       aria-labelledby={headingId}
       style={anchorOffset > 0 ? { scrollMarginTop: anchorOffset } : undefined}
     >
-      <h2 id={headingId} className="text-base text-[var(--color-ink)]">
+      <h2 id={headingId} tabIndex={-1} className="text-base text-[var(--color-ink)]">
         {title}
       </h2>
       {children}
@@ -401,6 +402,9 @@ export function SettingsPage({ me }: SettingsPageProps) {
   // Single token / session revokes go through a Radix confirmation dialog first.
   const [pendingRevokeToken, setPendingRevokeToken] = useState<TokenSummary | null>(null);
   const [pendingRevokeSession, setPendingRevokeSession] = useState<SessionSummary | null>(null);
+  // A successful revoke detaches the row that opened the dialog, so focus returns to the section.
+  const revokeTokenFocus = useDialogFocusRestore('#tokens-heading');
+  const revokeSessionFocus = useDialogFocusRestore('#sessions-heading');
   const [revokingItem, setRevokingItem] = useState(false);
   // A failed revoke is reported inside the open dialog, next to the control that caused it.
   const [revokeError, setRevokeError] = useState<string | null>(null);
@@ -1552,6 +1556,7 @@ export function SettingsPage({ me }: SettingsPageProps) {
         <Dialog.Portal>
           <Dialog.Overlay className="fixed inset-0 z-40 bg-black/40" />
           <Dialog.Content
+            {...revokeTokenFocus}
             data-testid="revoke-token-dialog"
             className="curio-overlay-shadow fixed left-1/2 top-1/2 z-50 w-[min(28rem,calc(100vw-2rem))] -translate-x-1/2 -translate-y-1/2 border border-[var(--color-line-strong)] bg-[var(--color-surface)] p-5 text-sm text-[var(--color-ink)] outline-none"
           >
@@ -1605,6 +1610,7 @@ export function SettingsPage({ me }: SettingsPageProps) {
         <Dialog.Portal>
           <Dialog.Overlay className="fixed inset-0 z-40 bg-black/40" />
           <Dialog.Content
+            {...revokeSessionFocus}
             data-testid="revoke-session-dialog"
             className="curio-overlay-shadow fixed left-1/2 top-1/2 z-50 w-[min(28rem,calc(100vw-2rem))] -translate-x-1/2 -translate-y-1/2 border border-[var(--color-line-strong)] bg-[var(--color-surface)] p-5 text-sm text-[var(--color-ink)] outline-none"
           >

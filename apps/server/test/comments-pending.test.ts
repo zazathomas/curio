@@ -639,8 +639,11 @@ describe('MCP resource subscriptions (AI-5)', () => {
     const session = await openSession(harness, token);
 
     // Neither answer may reveal that the private slug exists, so both are the one denial
-    // every read path uses — never "was not found".
-    const denial = { code: -32603, message: 'You do not have access to this artifact.' };
+    // every read path uses — never revealing existence.
+    const denial = {
+      code: -32002,
+      message: 'MCP error -32002: Resource not found or you do not have access to it.',
+    };
     const missing = await rpc(
       harness,
       token,

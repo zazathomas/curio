@@ -63,6 +63,7 @@ import { HistoryPane } from '../components/HistoryPane';
 import { SegmentedSwitch, StatusPill } from '../components/ui';
 import { hasUnansweredCommentActivity, readerFillMode, workspaceCaption } from './artifact/reader';
 import { jsonDraftError } from '../components/viewers/DocViewers';
+import { RawSourceEditor } from '../components/editors/RawSourceEditor';
 import './artifact/workspace.css';
 import { useCommands, type CommandAction } from '../components/CommandPalette';
 import { useToast } from '../components/ToastProvider';
@@ -430,6 +431,7 @@ export function ArtifactPage({ me }: ArtifactPageProps) {
     isCollab,
     isBoard,
     isHistoricalVersion,
+    navigate,
     toast,
     announce,
   });
@@ -437,6 +439,7 @@ export function ArtifactPage({ me }: ArtifactPageProps) {
     hasUnsavedChanges,
     exitEditMode,
     performExitEditMode,
+    clearPendingNavigation,
     toggleRawSource,
     save,
     saveNamedVersion,
@@ -1107,6 +1110,9 @@ export function ArtifactPage({ me }: ArtifactPageProps) {
   // remains limited to the inline editors (Markdown slides, Excalidraw, CSV).
   const isSourceEditable = SOURCE_EDIT_TYPES.has(version.type);
   const isEditable = isCollab || version.type === 'text/csv' || isSourceEditable || isSandboxViewer(version.type);
+  /* A bundle authors several files while the raw pane edits one text body, so the loader refuses
+     it after the click. Say so up front instead of firing an error toast. */
+  const rawSourceUnsupported = version.content === null && version.files !== null;
   const isInlineEditable = isCollab || version.type === 'text/csv' || isSourceEditable;
   // JSON drafts must parse before they can be saved (line/column shown in the editor).
   const draftJsonError =
@@ -1302,6 +1308,14 @@ export function ArtifactPage({ me }: ArtifactPageProps) {
 
             {/* Group 1: the reader's working actions, then export and the agent handoff. */}
             <div className="py-1">
+              {!canEdit && !canComment ? (
+                <p
+                  data-testid="menu-readonly-note"
+                  className="px-2.5 py-1 text-[11px] leading-snug text-[var(--color-muted)]"
+                >
+                  Read-only access: editing, comments and edit requests are unavailable.
+                </p>
+              ) : null}
               {canEdit && isInlineEditable ? (
                 <ToolbarMenuEntry
                   label={editing ? 'Done editing' : 'Edit artifact'}
@@ -1555,13 +1569,22 @@ export function ArtifactPage({ me }: ArtifactPageProps) {
                 </DropdownMenu.Item>
               ) : null}
               {isEditable ? (
-                <DropdownMenu.Item
-                  onSelect={() => toggleRawSource()}
-                  className="flex cursor-pointer items-center gap-2.5 px-2.5 py-1.5 text-[var(--color-ink)] outline-none data-[highlighted]:bg-[var(--color-surface-hover)]"
-                >
-                  <Code2 className="h-4 w-4 text-[var(--color-muted)]" aria-hidden="true" />
-                  <span>{rawOpen ? 'Hide raw source' : 'Raw source + preview'}</span>
-                </DropdownMenu.Item>
+                <>
+                  {rawSourceUnsupported && !rawOpen ? (
+                    <p
+                      data-testid="raw-source-unavailable-hint"
+                      className="px-2.5 py-1 text-[11px] leading-snug text-[var(--color-muted)]"
+                    >
+                      Raw source edits a single text file; this artifact is a multi-file bundle.
+                    </p>
+                  ) : null}
+                  <ToolbarMenuEntry
+                    label={rawOpen ? 'Hide raw source' : 'Raw source + preview'}
+                    icon={<Code2 className="h-4 w-4 text-[var(--color-muted)]" aria-hidden="true" />}
+                    disabled={rawSourceUnsupported && !rawOpen}
+                    onSelect={() => toggleRawSource()}
+                  />
+                </>
               ) : null}
               {refreshSchedule && canEdit ? (
                 <DropdownMenu.Item
@@ -2372,7 +2395,14 @@ export function ArtifactPage({ me }: ArtifactPageProps) {
       ) : null}
 
       {/* Unsaved-edit guard: leaving Edit mode with a draft that differs from the current version. */}
-      <Dialog.Root open={unsavedDialogOpen} onOpenChange={setUnsavedDialogOpen}>
+      <Dialog.Root
+        open={unsavedDialogOpen}
+        onOpenChange={(open) => {
+          // Dismissed with Keep editing: forget the link the guard intercepted.
+          if (!open) clearPendingNavigation();
+          setUnsavedDialogOpen(open);
+        }}
+      >
         <Dialog.Portal>
           <Dialog.Overlay className="fixed inset-0 z-40 bg-black/40" />
           <Dialog.Content
@@ -2522,33 +2552,6 @@ export function ArtifactPage({ me }: ArtifactPageProps) {
           Exit focus (Esc)
         </button>
       ) : null}
-    </div>
-  );
-}
-
-function RawSourceEditor({
-  content,
-  readOnly,
-  onChange,
-}: {
-  content: string;
-  readOnly: boolean;
-  onChange: (next: string) => void;
-}) {
-  return (
-    <div className="border border-[var(--color-line)] bg-[var(--color-surface)]">
-      <div className="border-b border-[var(--color-line)] px-3 py-2 font-mono text-xs text-[var(--color-muted)]">
-        Raw source {readOnly ? '(read-only)' : '(editing updates the preview on save)'}
-      </div>
-      <textarea
-        aria-label="Artifact source"
-        value={content}
-        readOnly={readOnly}
-        onChange={(event) => onChange(event.target.value)}
-        rows={20}
-        spellCheck={false}
-        className="w-full resize-y bg-[var(--color-code-bg)] px-3 py-2 font-mono text-xs text-[var(--color-code-ink)] outline-none"
-      />
     </div>
   );
 }

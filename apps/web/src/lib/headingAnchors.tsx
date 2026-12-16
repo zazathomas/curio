@@ -52,6 +52,28 @@ export interface AnchorJumpOptions {
 }
 
 /**
+ * How far (px) a heading may drift from the top of the viewport before the jump re-scrolls it.
+ * Async Mermaid/KaTeX layout above the target grows the document after `scrollIntoView()`, which
+ * pushes the heading off the anchor it just landed on.
+ */
+export const ANCHOR_REALIGN_TOLERANCE_PX = 4;
+
+/** How long late layout may keep re-aligning the target before the reader is assumed settled. */
+export const ANCHOR_REALIGN_WINDOW_MS = 1500;
+
+/** True when late layout moved the target away from the place the jump put it. */
+export function anchorNeedsRealign(
+  targetTop: number,
+  landedTop: number,
+  tolerance = ANCHOR_REALIGN_TOLERANCE_PX,
+): boolean {
+  return Math.abs(targetTop - landedTop) > tolerance;
+}
+
+/** Reader gestures that mean "I am scrolling now": the post-jump watch stops immediately. */
+const INTERACTION_EVENT_TYPES = ['wheel', 'touchstart', 'keydown', 'pointerdown'] as const;
+
+/**
  * Scroll to `window.location.hash` inside `getContainer()` on mount and on `hashchange`.
  * Returns the anchor that could not be found (rendered as a non-blocking notice).
  */
@@ -68,6 +90,8 @@ export function useAnchorJump(
     let cancelled = false;
     let timer: number | null = null;
     let attemptsUsed = 0;
+    /** Teardown for the post-jump layout watch, if a jump landed on a real target. */
+    let stopSettling: (() => void) | null = null;
 
     const locate = (anchor: string): HTMLElement | null => {
       const container = containerGetter.current();
@@ -77,6 +101,48 @@ export function useAnchorJump(
           (element) => element.id === anchor,
         ) ?? null
       );
+    };
+
+    /**
+     * Keep the heading under the reader after late layout growth. Bounded to a short window and
+     * cancelled the moment the reader scrolls, touches or types, so it never fights them.
+     */
+    const settle = (target: HTMLElement): void => {
+      stopSettling?.();
+      stopSettling = null;
+      if (typeof ResizeObserver !== 'function') return;
+      const container = containerGetter.current();
+      const landedTop = target.getBoundingClientRect().top;
+      let frame = 0;
+      const realign = (): void => {
+        frame = 0;
+        if (cancelled) return;
+        if (anchorNeedsRealign(target.getBoundingClientRect().top, landedTop)) {
+          target.scrollIntoView({ block: 'start' });
+        }
+      };
+      const schedule = (): void => {
+        if (frame !== 0) return;
+        frame = window.requestAnimationFrame(realign);
+      };
+      const observer = new ResizeObserver(schedule);
+      if (container) observer.observe(container);
+      observer.observe(target);
+      const windowTimer = window.setTimeout(() => stop(), ANCHOR_REALIGN_WINDOW_MS);
+      const stop = (): void => {
+        if (stopSettling === null) return;
+        stopSettling = null;
+        window.clearTimeout(windowTimer);
+        if (frame !== 0) window.cancelAnimationFrame(frame);
+        observer.disconnect();
+        for (const type of INTERACTION_EVENT_TYPES) {
+          window.removeEventListener(type, stop, true);
+        }
+      };
+      stopSettling = stop;
+      for (const type of INTERACTION_EVENT_TYPES) {
+        window.addEventListener(type, stop, true);
+      }
     };
 
     const run = (): void => {
@@ -91,6 +157,7 @@ export function useAnchorJump(
       if (target) {
         setMissing(null);
         target.scrollIntoView({ block: 'start' });
+        settle(target);
         return;
       }
       attemptsUsed += 1;
@@ -107,6 +174,7 @@ export function useAnchorJump(
       if (timer !== null) window.clearTimeout(timer);
       timer = null;
       attemptsUsed = 0;
+      stopSettling?.();
       run();
     };
 
@@ -115,6 +183,7 @@ export function useAnchorJump(
     return () => {
       cancelled = true;
       if (timer !== null) window.clearTimeout(timer);
+      stopSettling?.();
       window.removeEventListener('hashchange', onHashChange);
     };
     // Callers pass the exact value deps the jump should react to.
