@@ -130,6 +130,27 @@ describe('diagram fit and full-height canvas', () => {
     expect(mediaCss).toMatch(/\.diagram-canvas--mermaid svg \{[^}]*max-height: 100%/);
   });
 
+  it("leaves Excalidraw's own chrome positioning to the library so controls never clip", () => {
+    // Excalidraw anchors its chrome itself: `.App-menu_bottom` is `position: absolute;
+    // bottom: 1rem`, and `.App-top-bar`/`.layer-ui__wrapper` already paint at
+    // `--zIndex-layerUI` (4) above the dot overlay (1). Any rule touching those classes here
+    // reintroduces the override that pushed the bottom zoom/undo/help bar under the clip.
+    const rules = [...mediaCss.replace(/\/\*[\s\S]*?\*\//g, '').matchAll(/([^{}]+)\{([^{}]*)\}/g)].map(
+      ([, selector, body]) => ({ selector: selector!.trim(), body: body ?? '' }),
+    );
+    const chrome = rules.filter((rule) =>
+      /\.(?:App-menu|Island|App-toolbar-container|layer-ui__wrapper_[a-z-]+)\b/.test(rule.selector),
+    );
+    expect(chrome.map((rule) => rule.selector)).toEqual([]);
+    expect(mediaCss).toMatch(/\.diagram-dots-overlay \{[^}]*z-index: 1;/);
+  });
+
+  it('renders no owner/type caption above any artifact view', () => {
+    expect(workspaceCss).not.toMatch(/workspace-reader__caption/);
+    expect(page).not.toMatch(/workspaceCaption|captionOwner|workspace-reader__caption/);
+    expect(read('../src/pages/artifact/reader.ts')).not.toMatch(/workspaceCaption|artifactTypeLabel/);
+  });
+
   it('HTML/React run edge to edge, and the canvas tracks the live chrome height', () => {
     expect(workspaceCss).toMatch(/\.workspace-reader\[data-reader-type='text\/html'\],\n\.workspace-reader\[data-reader-type='application\/vnd\.curio\.react'\] \{\n\s+padding: 0;/);
     expect(workspaceCss).toMatch(/height: max\(420px, calc\(100dvh - var\(--workspace-top, 3rem\)\)\)/);

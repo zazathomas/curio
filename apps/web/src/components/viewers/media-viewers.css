@@ -96,15 +96,13 @@
   }
 }
 
-/* Keep Excalidraw's interactive chrome above the passive dot grid. */
-.diagram-canvas--excalidraw .excalidraw .Island,
-.diagram-canvas--excalidraw .excalidraw .App-toolbar-container,
-.diagram-canvas--excalidraw .excalidraw .App-menu,
-.diagram-canvas--excalidraw .excalidraw .layer-ui__wrapper__top-right,
-.diagram-canvas--excalidraw .excalidraw .layer-ui__wrapper__footer {
-  position: relative;
-  z-index: 3;
-}
+/* The passive dot grid sits at `z-index: 1`; Excalidraw's own chrome already paints above it
+   (`.App-top-bar` and `.layer-ui__wrapper` are absolutely positioned stacking contexts at
+   `z-index: var(--zIndex-layerUI)` = 4). Do not re-declare `position` or `z-index` for
+   `.Island`, `.App-menu`, `.App-toolbar-container` or the `layer-ui__wrapper` children here:
+   the library anchors them itself, and a `position: relative` override dropped
+   `.App-menu_bottom`'s `position: absolute; bottom: 1rem`, pushing the zoom/undo/help footer to
+   y = -1rem where `.diagram-canvas`'s overflow clip sliced it in half. */
 
 /* SVG artboard stage: warm dotted grid echoing the SVG thumbnail preview. */
 .diagram-canvas--svg {

@@ -1,37 +1,11 @@
 /**
  * Pure reader-chrome rules for the artifact workspace (viewer task).
  *
- * The caption above the canvas names the artifact in one glance, `readerFillMode` decides how
- * the canvas fills the page per type, and `hasUnansweredCommentActivity` drives the blue
- * notification dot on the toolbar Comments button.
+ * `readerFillMode` decides how the canvas fills the page per type, and
+ * `hasUnansweredCommentActivity` drives the blue notification dot on the toolbar Comments button.
  */
 
 import type { CommentView } from '../../lib/api';
-
-/** Human label for the artifact MIME type (the caption's `<owner> / <Type>` half). */
-const TYPE_LABELS: Record<string, string> = {
-  'text/markdown': 'Markdown',
-  'text/plain': 'Text',
-  'text/html': 'HTML',
-  'text/csv': 'CSV',
-  'application/vnd.curio.slides': 'Slides',
-  'application/vnd.curio.react': 'React',
-  'application/vnd.curio.excalidraw+json': 'Excalidraw',
-  'application/vnd.excalidraw+json': 'Excalidraw',
-  'application/vnd.curio.board+json': 'Board',
-  'application/vnd.curio.code': 'Code',
-};
-
-/** `text/markdown` → `Markdown`; an unknown type keeps its raw MIME type rather than a guess. */
-export function artifactTypeLabel(type: string | null | undefined): string {
-  if (!type) return 'Artifact';
-  return TYPE_LABELS[type] ?? type;
-}
-
-/** The caption line: an owner (or workspace) label and the artifact type. */
-export function workspaceCaption(ownerLabel: string, type: string | null | undefined): string {
-  return `${ownerLabel} / ${artifactTypeLabel(type)}`;
-}
 
 /**
  * How the reader canvas fills the page for an artifact type.

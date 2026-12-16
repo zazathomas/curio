@@ -61,7 +61,7 @@ import { useArtifactHeader, useSideRail } from '../components/Layout';
 import { ToolbarButton, ToolbarMenuEntry, ToolbarMenuTrigger } from '../components/ArtifactToolbar';
 import { HistoryPane } from '../components/HistoryPane';
 import { SegmentedSwitch, StatusPill } from '../components/ui';
-import { hasUnansweredCommentActivity, readerFillMode, workspaceCaption } from './artifact/reader';
+import { hasUnansweredCommentActivity, readerFillMode } from './artifact/reader';
 import { jsonDraftError } from '../components/viewers/DocViewers';
 import { RawSourceEditor } from '../components/editors/RawSourceEditor';
 import './artifact/workspace.css';
@@ -1191,9 +1191,6 @@ export function ArtifactPage({ me }: ArtifactPageProps) {
     (latest, proposal) => (latest === null || proposal.created_at > latest.created_at ? proposal : latest),
     null,
   );
-  const captionOwner = artifact.owned
-    ? me?.user?.display_name?.trim() || me?.user?.email || 'You'
-    : 'Shared with you';
   const historyPrompt = continueInAgentPrompt({
     slug: artifact.slug,
     url: `${window.location.origin}/a/${artifact.slug}`,
@@ -2018,18 +2015,13 @@ export function ArtifactPage({ me }: ArtifactPageProps) {
         </div>
       ) : null}
 
-      {/* Reader chrome: caption above the canvas, the artifact itself, then the review callout. */}
+      {/* Reader chrome: the artifact canvas, then the review callout. */}
       <div
         className="workspace-reader"
         data-hidden={inPageView ? 'true' : undefined}
         data-reader-fill={readerFill}
         data-reader-type={version.type}
       >
-        <div className="workspace-reader__caption" data-print-hide data-focus-hide>
-          <span className="eyebrow" title={artifact.title}>
-            {workspaceCaption(captionOwner, version.type)}
-          </span>
-        </div>
         {/* UI-UX U5: Raw source + live preview side-by-side with a resizable,
            keyboard-accessible split pane (stacked below md). */}
         {rawOpen ? (

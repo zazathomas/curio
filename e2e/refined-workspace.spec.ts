@@ -1,16 +1,17 @@
-import { expect, test, type Page } from '@playwright/test';
-import { APP_ORIGIN, createArtifact, signIn } from './helpers';
+import { expect, test, type Locator, type Page } from '@playwright/test';
+import { APP_ORIGIN, clickArtifactMenuItem, createArtifact, signIn } from './helpers';
 
 /**
  * Refined artifact workspace (viewer task).
  *
  * The header is content first: a Library return, a truncating monospace title with its version
- * marker and star, then Focus, Review change, Share and one More menu. The reader adds a caption
- * above the canvas and a review callout below it, while the right context pane switches between
- * Comments and History. These specs pin the two things a chrome rewrite can silently break — a
- * long title never pushes an action out of the row (at any width, for signed-in, historical and
- * public views), and every grouped control stays reachable exactly once — plus the in-page
- * Review/Share views that replace the canvas without ever unmounting it.
+ * marker and star, then Focus, Review change, Share and one More menu. The reader drops the old
+ * owner/type caption and goes straight to the canvas, with a review callout below it, while the
+ * right context pane switches between Comments and History. These specs pin the two things a
+ * chrome rewrite can silently break — a long title never pushes an action out of the row (at any
+ * width, for signed-in, historical and public views), and every grouped control stays reachable
+ * exactly once — plus the in-page Review/Share views that replace the canvas without ever
+ * unmounting it.
  */
 
 const DESKTOP = { width: 1440, height: 900 } as const;
@@ -45,6 +46,99 @@ async function expectTitleTruncated(page: Page, title: string): Promise<void> {
 async function clickMoreItem(page: Page, testId: string): Promise<void> {
   await page.getByTestId('artifact-more-menu').click();
   await page.getByTestId(testId).click();
+}
+
+/**
+ * Assert Excalidraw's chrome regions render inside the dotted stage: the top toolbar, the left
+ * menu and properties panel, the top-right actions and the bottom zoom/undo/help footer.
+ * `.diagram-canvas` is `overflow: hidden`, so a region that overhangs an edge is sliced by the
+ * viewer. Only regions are measured: Excalidraw's panels scroll their own content, so their
+ * children may legitimately sit outside a scrolled panel's visible box.
+ */
+async function expectExcalidrawChromeContained(host: Locator, label: string): Promise<void> {
+  const regions = await host.evaluate((canvas) => {
+    const bounds = canvas.getBoundingClientRect();
+    const selectors = [
+      '.App-menu_top',
+      '.App-toolbar-container',
+      '.App-menu__left',
+      '.layer-ui__wrapper__top-right',
+      '.layer-ui__wrapper__footer',
+      '.App-bottom-bar',
+      '.App-bottom-bar .App-toolbar',
+    ];
+    return selectors.map((selector) => {
+      const node = canvas.querySelector<HTMLElement>(selector);
+      const rect = node?.getBoundingClientRect();
+      if (!rect || rect.width === 0 || rect.height === 0) return { selector, rendered: false, overhang: null };
+      return {
+        selector,
+        rendered: true,
+        overhang: {
+          top: Math.round(bounds.top - rect.top),
+          left: Math.round(bounds.left - rect.left),
+          right: Math.round(rect.right - bounds.right),
+          bottom: Math.round(rect.bottom - bounds.bottom),
+        },
+      };
+    });
+  });
+
+  // Excalidraw swaps to a mobile layout on narrow stages (bottom bar instead of the top menu),
+  // so require a toolbar and a footer region rather than one fixed set of classes.
+  const rendered = regions.filter((region) => region.rendered).map((region) => region.selector);
+  expect(rendered.length, `${label}: Excalidraw must render its chrome regions`).toBeGreaterThanOrEqual(2);
+  expect(
+    rendered.some((selector) => ['.App-menu_top', '.App-toolbar-container', '.App-bottom-bar'].includes(selector)),
+    `${label}: the Excalidraw toolbar must render`,
+  ).toBe(true);
+  expect(
+    rendered.some((selector) =>
+      ['.layer-ui__wrapper__footer', '.App-bottom-bar', '.App-bottom-bar .App-toolbar'].includes(selector),
+    ),
+    `${label}: the Excalidraw footer must render`,
+  ).toBe(true);
+
+  const clipped = regions
+    .filter((region) => region.rendered)
+    .filter((region) => Math.max(...Object.values(region.overhang!)) > 1)
+    .map((region) => ({ selector: region.selector, overhang: region.overhang }));
+  expect(clipped, `${label}: every Excalidraw chrome region must stay inside the dotted stage`).toEqual([]);
+}
+
+/**
+ * The dotted overlay is passive decoration: at a footer control's centre the chrome has to
+ * paint above it. `elementsFromPoint` is ordered topmost first and skips `pointer-events: none`
+ * elements, so the overlay is made hit-testable for the duration of the probe.
+ */
+async function expectDotsBehindChrome(host: Locator, label: string): Promise<void> {
+  const order = await host.evaluate((canvas) => {
+    const overlay = canvas.querySelector<HTMLElement>('.diagram-dots-overlay');
+    // Excalidraw renders its footer inside `.layer-ui__wrapper` on wide stages and as the
+    // mobile bottom bar on narrow ones; probe whichever is on screen.
+    const footer =
+      ['.layer-ui__wrapper__footer', '.App-bottom-bar', '.App-toolbar-content']
+        .map((selector) => canvas.querySelector<HTMLElement>(selector))
+        .find((node) => node !== null && node.getBoundingClientRect().height > 0) ?? null;
+    const control =
+      [...(footer?.querySelectorAll<HTMLElement>('button, .ToolIcon, label') ?? [])].find((node) => {
+        const box = node.getBoundingClientRect();
+        return box.width > 0 && box.height > 0;
+      }) ?? null;
+    if (!overlay || !footer || !control) return null;
+    const rect = control.getBoundingClientRect();
+    overlay.style.setProperty('pointer-events', 'auto', 'important');
+    const stack = document.elementsFromPoint(rect.left + rect.width / 2, rect.top + rect.height / 2);
+    overlay.style.removeProperty('pointer-events');
+    return {
+      overlay: stack.indexOf(overlay),
+      chrome: stack.findIndex((node) => footer.contains(node)),
+    };
+  });
+
+  expect(order, `${label}: the dot overlay and the Excalidraw footer must both render`).not.toBeNull();
+  expect(order!.chrome, `${label}: the footer control must be under the pointer`).toBeGreaterThanOrEqual(0);
+  expect(order!.overlay, `${label}: the dot overlay must paint behind Excalidraw chrome`).toBeGreaterThan(order!.chrome);
 }
 
 test('Refined workspace: a long title truncates while every desktop action stays reachable', async ({
@@ -87,8 +181,8 @@ test('Refined workspace: a long title truncates while every desktop action stays
   await star.click();
   await expect(star).toHaveAttribute('aria-pressed', 'true');
 
-  // Caption above the canvas; the comments/history context pane starts hidden by default.
-  await expect(page.locator('.workspace-reader__caption .eyebrow')).toContainText('/ Markdown');
+  // The canvas has no owner/type caption above it; the comments/history pane starts hidden.
+  await expect(page.locator('.workspace-reader__caption')).toHaveCount(0);
   await expect(page.getByTestId('workspace-next-file')).toHaveCount(0);
   await expect(page.getByTestId('workspace-pane')).toHaveCount(0);
 
@@ -255,11 +349,11 @@ test('Refined workspace: the review callout opens Review and hides under focus m
   await expect(page.getByTestId('proposal-diff')).toContainText('Sharper copy');
   await page.keyboard.press('Escape');
 
-  // Focus mode strips the reader chrome (caption and callout) but keeps the canvas.
+  // Focus mode strips the reader chrome (the callout) but keeps the canvas.
   await page.getByTestId('toolbar-focus').click();
   await expect(page.getByTestId('exit-focus')).toBeVisible();
   await expect(callout).toBeHidden();
-  await expect(page.locator('.workspace-reader__caption')).toBeHidden();
+  await expect(page.locator('.workspace-reader__caption')).toHaveCount(0);
   await page.keyboard.press('Escape');
   await expect(callout).toBeVisible();
 
@@ -555,4 +649,140 @@ test('Refined media viewers: dotted Mermaid/Excalidraw/SVG canvases and Excel-st
   expect(csvRaw.ok()).toBe(true);
   expect(await csvRaw.text()).toBe(csvContent);
   await context.close();
+});
+
+const TABLET = { width: 768, height: 1024 } as const;
+
+test('Refined workspace: no artifact view renders an owner/type caption', async ({ browser }) => {
+  const context = await browser.newContext({ viewport: DESKTOP });
+  const page = await context.newPage();
+  await signIn(context, 'refined-caption@example.com');
+  const views = [
+    { title: 'Caption free notes', type: 'text/markdown', content: '# Caption free\n\nBody copy.\n' },
+    { title: 'Caption free sheet', type: 'text/csv', content: 'Name,Minutes\nAda,4\n' },
+    {
+      title: 'Caption free board',
+      type: 'application/vnd.excalidraw+json',
+      content: JSON.stringify({ type: 'excalidraw', version: 2, elements: [], appState: {} }),
+    },
+    { title: 'Caption free app', type: 'text/html', content: '<h1>Caption free app</h1>' },
+  ];
+
+  let firstSlug = '';
+  for (const view of views) {
+    const artifact = await createArtifact(context.request, view);
+    if (!firstSlug) firstSlug = artifact.slug;
+    await page.goto(`/a/${artifact.slug}`);
+    // The canvas itself has to render, otherwise the count assertions below prove nothing.
+    await expect(page.locator('[data-artifact-canvas]')).toBeVisible();
+    await expect(page.locator('.workspace-reader__caption')).toHaveCount(0);
+    await expect(page.locator('.workspace-reader .eyebrow')).toHaveCount(0);
+    // The toolbar still names the artifact, so the reader loses only the duplicate line.
+    await expect(page.getByRole('heading', { name: view.title })).toBeVisible();
+  }
+
+  // Focus mode keeps the canvas and still renders no caption strip.
+  await page.goto(`/a/${firstSlug}`);
+  await page.getByTestId('toolbar-focus').click();
+  await expect(page.getByTestId('exit-focus')).toBeVisible();
+  await expect(page.locator('[data-artifact-canvas]')).toBeVisible();
+  await expect(page.locator('.workspace-reader__caption')).toHaveCount(0);
+  await page.keyboard.press('Escape');
+
+  // Public viewers get the same caption-free reader.
+  expect(
+    (
+      await context.request.post(`/api/v1/artifacts/${firstSlug}/public`, {
+        headers: { origin: APP_ORIGIN },
+        data: { public: true },
+      })
+    ).ok(),
+  ).toBe(true);
+  const visitor = await browser.newContext({ viewport: PHONE });
+  try {
+    const publicPage = await visitor.newPage();
+    await publicPage.goto(`/a/${firstSlug}`);
+    await expect(publicPage.locator('[data-artifact-canvas]')).toBeVisible();
+    await expect(publicPage.locator('.workspace-reader__caption')).toHaveCount(0);
+    await expect(publicPage.locator('.workspace-reader .eyebrow')).toHaveCount(0);
+  } finally {
+    await visitor.close();
+    await context.close();
+  }
+});
+
+test('Refined Excalidraw: chrome stays inside the dotted stage in read-only and edit modes', async ({
+  browser,
+}) => {
+  for (const viewport of [DESKTOP, TABLET]) {
+    const label = `${viewport.width}x${viewport.height}`;
+    const context = await browser.newContext({ viewport });
+    const page = await context.newPage();
+    await signIn(context, `excalidraw-chrome-${viewport.width}@example.com`);
+    const artifact = await createArtifact(context.request, {
+      title: 'Control chrome',
+      type: 'application/vnd.excalidraw+json',
+      content: JSON.stringify({ type: 'excalidraw', version: 2, elements: [], appState: {} }),
+    });
+    await page.goto(`/a/${artifact.slug}`);
+
+    // Read-only: the passive viewer's toolbar, top-right actions and zoom/undo/help footer.
+    const readOnly = page.getByTestId('excalidraw-readonly-viewer');
+    await expect(readOnly.locator('canvas').first()).toBeVisible({ timeout: 40_000 });
+    // The fit transition must be over: chrome has to be measured once the stage is revealed.
+    await expect(readOnly).not.toHaveAttribute('data-fitting', 'true', { timeout: 20_000 });
+    await expectExcalidrawChromeContained(readOnly, `${label} read-only`);
+    await expectDotsBehindChrome(readOnly, `${label} read-only`);
+
+    if (viewport.width >= 1024) {
+      // Stacking must not depend on the theme: repeat the probe on the light canvas.
+      await page.evaluate(() => window.localStorage.setItem('curio:theme', 'light'));
+      await page.reload();
+      await expect(readOnly.locator('canvas').first()).toBeVisible({ timeout: 40_000 });
+      expect(await page.evaluate(() => document.documentElement.dataset.theme)).toBe('light');
+      await expectExcalidrawChromeContained(readOnly, `${label} read-only (light)`);
+      await expectDotsBehindChrome(readOnly, `${label} read-only (light)`);
+      await page.evaluate(() => window.localStorage.removeItem('curio:theme'));
+      await page.reload();
+      await expect(readOnly.locator('canvas').first()).toBeVisible({ timeout: 40_000 });
+    }
+
+    // Edit mode: the same chrome, plus the left properties panel once a shape is selected.
+    await clickArtifactMenuItem(page, 'enter-edit-mode');
+    const host = page.getByTestId('excalidraw-host');
+    await expect(host.locator('canvas').first()).toBeVisible({ timeout: 40_000 });
+    await expectExcalidrawChromeContained(host, `${label} edit`);
+
+    const drawn = await (async (): Promise<boolean> => {
+      for (let attempt = 0; attempt < 3; attempt += 1) {
+        await host.locator('label[title^="Rectangle"]').click();
+        await page.waitForTimeout(400);
+        const box = await host.locator('canvas').last().boundingBox();
+        if (!box) continue;
+        const startX = box.x + box.width / 2 - 90;
+        const startY = box.y + box.height / 2 - 60;
+        await page.mouse.move(startX, startY);
+        await page.mouse.down();
+        await page.mouse.move(startX + 180, startY + 120, { steps: 10 });
+        await page.mouse.up();
+        try {
+          await expect(page.getByTestId('excalidraw-count')).toContainText('1 element(s)', { timeout: 4000 });
+          return true;
+        } catch {
+          /* retry with a fresh measurement */
+        }
+      }
+      return false;
+    })();
+    expect(drawn, `${label}: the rectangle gesture must create an element`).toBe(true);
+
+    // Selecting the new shape opens the left properties panel on the wide layout; its controls
+    // must stay inside the stage too.
+    if (viewport.width >= 1024) {
+      await expect(host.locator('.App-menu__left')).toBeVisible({ timeout: 10_000 });
+    }
+    await expectExcalidrawChromeContained(host, `${label} edit with a shape selected`);
+    await expectDotsBehindChrome(host, `${label} edit`);
+    await context.close();
+  }
 });
