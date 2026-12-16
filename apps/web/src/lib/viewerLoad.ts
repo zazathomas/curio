@@ -48,6 +48,46 @@ export function renderDocMatches(
   return Boolean(doc && version !== undefined && version !== null && doc.slug === slug && doc.version === version);
 }
 
+function renderOriginPath(src: string | undefined): string | null {
+  if (!src) return null;
+  try {
+    const url = new URL(src, 'http://curio.invalid');
+    // Origin documents live at `/r/:slug/v/:n/:token/...`; the refreshed token segment and query
+    // are capabilities, not document identity, while the origin and version path stay binding.
+    const match = /^(\/r\/[^/]+\/v\/\d+)\/[^/]+(\/.*)?$/.exec(url.pathname);
+    const pathname = match ? `${match[1]}${match[2] ?? ''}` : url.pathname;
+    return `${url.origin}${pathname}`;
+  } catch {
+    return null;
+  }
+}
+
+function sameCapabilities(current: readonly string[], next: readonly string[]): boolean {
+  return current.length === next.length && current.every((capability, index) => capability === next[index]);
+}
+
+/**
+ * Whether a newly fetched render document describes the exact immutable view already on screen.
+ *
+ * Origin-mode tokens are refreshed on every descriptor reload, so the same origin+pathname is the
+ * same document despite the new query token. srcdoc documents carry their full markup inline and
+ * are identical only when that markup is byte-for-byte equal.
+ */
+export function shouldReuseRenderDoc(
+  current: RenderDoc | null | undefined,
+  next: RenderDoc | null | undefined,
+): boolean {
+  if (!current || !next) return false;
+  if (current.slug !== next.slug || current.version !== next.version) return false;
+  if (current.mode !== next.mode || current.title !== next.title) return false;
+  if ((current.byok_allowed === true) !== (next.byok_allowed === true)) return false;
+  if (!sameCapabilities(current.capabilities, next.capabilities)) return false;
+  if (current.mode === 'srcdoc') return current.html === next.html;
+  const currentPath = renderOriginPath(current.src);
+  const nextPath = renderOriginPath(next.src);
+  return currentPath !== null && currentPath === nextPath;
+}
+
 /** The exact version a descriptor painted, or null when it carries no version. */
 export function descriptorVersion(
   artifact: Pick<ArtifactView, 'version'> | null | undefined,

@@ -87,6 +87,24 @@ export function SandboxFrame({
 }: SandboxFrameProps) {
   const onAppearanceRef = useRef(onAppearance);
   onAppearanceRef.current = onAppearance;
+  const capabilitiesRef = useRef(doc.capabilities);
+  capabilitiesRef.current = doc.capabilities;
+  const capabilitiesKey = doc.capabilities.join('\0');
+  const mountIdentity = [
+    doc.mode,
+    doc.slug,
+    doc.version,
+    doc.src ?? doc.html ?? '',
+    capabilitiesKey,
+    storageMode ?? '',
+    maxDownloadBytes,
+    doc.byok_allowed === true ? '1' : '0',
+  ].join('\0');
+  const docMode = doc.mode;
+  const docSlug = doc.slug;
+  const docVersion = doc.version;
+  const byokAllowed = doc.byok_allowed === true;
+  const srcdoc = docMode === 'srcdoc' ? doc.html : undefined;
   const iframeRef = useRef<HTMLIFrameElement | null>(null);
   const bridgeRef = useRef<BridgeHandle | null>(null);
   const onSelectionRef = useRef(onSelectionQuote);
@@ -130,11 +148,11 @@ export function SandboxFrame({
     // A link request belongs to the document that produced it; a reload or new version discards it.
     setPendingLink(null);
     const handle = connectBridge(iframe, {
-      srcdoc: doc.mode === 'srcdoc' ? doc.html : undefined,
-      capabilities: doc.capabilities as never,
+      srcdoc,
+      capabilities: capabilitiesRef.current as never,
       maxDownloadBytes,
-      slug: doc.slug,
-      version: doc.version,
+      slug: docSlug,
+      version: docVersion,
       storageMode,
       requestStorageConsent: () =>
         new Promise<boolean>((resolve) => setConsent({ resolve })),
@@ -145,7 +163,7 @@ export function SandboxFrame({
         }),
       requestConnectorConsent: (request) =>
         new Promise<boolean>((resolve) => setConnectorConsent({ ...request, resolve })),
-      byokAllowed: doc.byok_allowed === true,
+      byokAllowed,
       onError: (info) => setError(info),
       onCspViolation: (info) => setCsp(info),
       onReady: () => {
@@ -173,7 +191,7 @@ export function SandboxFrame({
     const onStorageUpdated = (event: Event): void => {
       const detail = (event as CustomEvent<{ slug?: string; key?: string; updated_at?: number }>).detail;
       if (!detail || typeof detail.key !== 'string' || detail.key.length === 0) return;
-      if (detail.slug && detail.slug !== doc.slug) return;
+      if (detail.slug && detail.slug !== docSlug) return;
       bridgeRef.current?.notifyStorageUpdated({
         key: detail.key,
         updated_at: typeof detail.updated_at === 'number' ? detail.updated_at : Date.now(),
@@ -200,7 +218,17 @@ export function SandboxFrame({
       handle.dispose();
       bridgeRef.current = null;
     };
-  }, [doc.html, doc.src, doc.capabilities, doc.slug, doc.version, maxDownloadBytes, storageMode, doc.byok_allowed]);
+  }, [
+    mountIdentity,
+    srcdoc,
+    docMode,
+    docSlug,
+    docVersion,
+    capabilitiesKey,
+    maxDownloadBytes,
+    storageMode,
+    byokAllowed,
+  ]);
 
   const copyForAgent = async (): Promise<void> => {
     if (!error) return;
@@ -536,7 +564,7 @@ export function SandboxFrame({
           // Never add allow-same-origin / allow-top-navigation / allow-popups-to-escape-sandbox.
           sandbox="allow-scripts"
           referrerPolicy="no-referrer"
-          key={doc.src ?? doc.html}
+          key={mountIdentity}
           src={doc.mode === 'origin' ? doc.src : SRCDOC_HOST_PATH}
           className={`block w-full border-0 ${
             showStatusBar ? 'h-[calc(100dvh-6rem)]' : 'h-[calc(100dvh-3rem)]'
