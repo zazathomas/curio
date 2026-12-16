@@ -1,7 +1,12 @@
 import { useCallback, useEffect, useRef, useState, type Dispatch, type SetStateAction } from 'react';
 import { api, ApiError, clearRenderDocPrefetch, primeRenderDoc, type FolderView } from '../../lib/api';
 import { reconcileRefreshSchedule } from '../../lib/refresh';
-import { draftConflictsWithDescriptor, isSandboxViewer, renderDocMatches } from '../../lib/viewerLoad';
+import {
+  draftConflictsWithDescriptor,
+  isSandboxViewer,
+  renderDocMatches,
+  shouldReuseRenderDoc,
+} from '../../lib/viewerLoad';
 import type { ToastOptions } from '../../components/ToastProvider';
 import { loadVersionList } from './useArtifactHistory';
 import { liveVersionAfterSave } from './viewerState';
@@ -14,6 +19,8 @@ import type { ViewerRefs } from './viewerRefs';
 export interface ViewerLoaderInput {
   slug: string;
   requestedVersion: number | undefined;
+  /** Stable identity for the signed-in viewer; owned folders are static per user. */
+  userKey?: string | null;
   /** True once the viewer's access was revoked (live room, SSE, or a failed re-check). */
   revoked: boolean;
   refs: ViewerRefs;
@@ -29,7 +36,7 @@ export interface ViewerLoaderInput {
 
 export interface ViewerLoader {
   /** Paint the descriptor for the current slug/version (or the exact version a save committed). */
-  load: (options?: { live?: boolean; saved?: { version: number; content: string } }) => Promise<void>;
+  load: (options?: { live?: boolean; saved?: { version: number; content: string }; forceReload?: boolean }) => Promise<void>;
   /** Fetch authored source only when a source surface needs it. */
   ensureViewerSource: () => Promise<boolean>;
   /** Enter edit mode only after the exact version's source is present. */
@@ -51,7 +58,20 @@ export interface ViewerLoader {
  * screen, and a board with local work never has a live reload applied underneath it.
  */
 export function useViewerLoader(input: ViewerLoaderInput): ViewerLoader {
-  const { slug, requestedVersion, revoked, refs, doc, editor, history, comments, toast, setTagDraft, onLoadProposals } = input;
+  const {
+    slug,
+    requestedVersion,
+    userKey = null,
+    revoked,
+    refs,
+    doc,
+    editor,
+    history,
+    comments,
+    toast,
+    setTagDraft,
+    onLoadProposals,
+  } = input;
   const {
     setArtifact,
     setVersion,
@@ -72,6 +92,10 @@ export function useViewerLoader(input: ViewerLoaderInput): ViewerLoader {
   const { setVersions, setLiveVersion } = history;
   const { setComments, refreshCommentsOnly, beginLoad: beginCommentLoad, resetForNavigation } = comments;
   const [sourceLoading, setSourceLoading] = useState(false);
+  const viewerDocRef = useRef(doc.viewerDoc);
+  viewerDocRef.current = doc.viewerDoc;
+  const foldersLoadedForRef = useRef<string | null>(null);
+  const foldersRequestKeyRef = useRef<string | null>(null);
 
   const closeSourceSurface = useCallback((): void => {
     refs.sourceGateRef.current.invalidate();
@@ -156,7 +180,7 @@ export function useViewerLoader(input: ViewerLoaderInput): ViewerLoader {
   );
 
   const load = useCallback(
-    async (options: { live?: boolean; saved?: { version: number; content: string } } = {}) => {
+    async (options: { live?: boolean; saved?: { version: number; content: string }; forceReload?: boolean } = {}) => {
       if (!slug) return;
       const targetSlug = slug;
       // Pin the acknowledgement, not whatever another writer may publish before this GET.
@@ -267,14 +291,18 @@ export function useViewerLoader(input: ViewerLoaderInput): ViewerLoader {
         }
 
         refs.boardVersionRef.current = resolvedVersion ?? 1;
-        if (exactDoc && resolvedVersion !== undefined) {
+        const previousDoc = viewerDocRef.current;
+        const nextViewerDoc =
+          !options.forceReload && shouldReuseRenderDoc(previousDoc, exactDoc) ? previousDoc : exactDoc;
+        if (nextViewerDoc && resolvedVersion !== undefined) {
           // Seed the short-lived cache so opening Inspect or Checks immediately never has to
           // mint another document for the same exact version.
-          primeRenderDoc(view.slug, resolvedVersion, exactDoc);
+          primeRenderDoc(view.slug, resolvedVersion, nextViewerDoc);
         }
         setArtifact(view);
         setVersion(view.version);
-        setViewerDoc(exactDoc);
+        setViewerDoc(nextViewerDoc);
+        viewerDocRef.current = nextViewerDoc;
         setViewerFiles(
           view.version?.files ? Object.keys(view.version.files) : (descriptor.file_manifest ?? []),
         );
@@ -319,14 +347,26 @@ export function useViewerLoader(input: ViewerLoaderInput): ViewerLoader {
           setRefreshSchedule(null);
         }
         if (view.role !== null) {
-          void api
-            .folders()
-            .catch(() => ({ folders: [] as FolderView[] }))
-            .then((owned) => {
-              if (refs.activeSlugRef.current === targetSlug && gate.isCurrent(sequence)) {
-                setFolders(owned.folders.filter((folder) => folder.role === 'owner'));
-              }
-            });
+          const foldersKey = userKey ?? '';
+          if (foldersLoadedForRef.current !== foldersKey && foldersRequestKeyRef.current !== foldersKey) {
+            const switchingUser = foldersLoadedForRef.current !== null;
+            foldersLoadedForRef.current = null;
+            foldersRequestKeyRef.current = foldersKey;
+            if (switchingUser) setFolders([]);
+            void api
+              .folders()
+              .then((owned) => {
+                if (foldersRequestKeyRef.current !== foldersKey) return;
+                foldersRequestKeyRef.current = null;
+                foldersLoadedForRef.current = foldersKey;
+                const ownedFolders: FolderView[] = owned.folders.filter((folder) => folder.role === 'owner');
+                if (refs.activeSlugRef.current === targetSlug) setFolders(ownedFolders);
+              })
+              .catch(() => {
+                // Allow the next reload to retry a static folder list that failed to load.
+                if (foldersRequestKeyRef.current === foldersKey) foldersRequestKeyRef.current = null;
+              });
+          }
         }
       } catch (err) {
         if (!gate.isCurrent(sequence) || refs.activeSlugRef.current !== targetSlug) return;
@@ -337,6 +377,7 @@ export function useViewerLoader(input: ViewerLoaderInput): ViewerLoader {
     [
       slug,
       requestedVersion,
+      userKey,
       onLoadProposals,
       setTagDraft,
       refs,
@@ -368,6 +409,9 @@ export function useViewerLoader(input: ViewerLoaderInput): ViewerLoader {
     setArtifact(null);
     setVersion(null);
     setViewerDoc(null);
+    viewerDocRef.current = null;
+    foldersLoadedForRef.current = null;
+    foldersRequestKeyRef.current = null;
     setViewerFiles([]);
     setVersions([]);
     setLiveVersion(null);

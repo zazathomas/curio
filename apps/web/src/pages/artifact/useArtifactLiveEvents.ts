@@ -244,6 +244,12 @@ export function useArtifactLiveEvents(input: ArtifactLiveEventsInput): ArtifactL
       }
     });
 
+    source.addEventListener('error', () => {
+      // A terminal failure (401/403/404 or a non-SSE response) closes the EventSource for good;
+      // an explicit close releases its listeners. Transient drops stay CONNECTING so the browser
+      // keeps its normal reconnect behavior.
+      if (source.readyState === EventSource.CLOSED) source.close();
+    });
     source.addEventListener('access_revoked', () => {
       source.close();
       handlers().onAccessRevoked();

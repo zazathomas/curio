@@ -14,6 +14,8 @@ import {
 } from '../lib/api';
 import { copyToClipboard } from '../lib/handoff';
 import { expiringSoon, expiryBadge, expiryBadgeClass } from '../lib/expiry';
+import { isSandboxViewer } from '../lib/viewerLoad';
+import { useDialogFocusRestore } from '../lib/workspaceFocus';
 
 /**
  * Artifact Inspect / Trust drawer (UI-UX U5).
@@ -30,6 +32,7 @@ export function InspectDrawer({
   artifact,
   version,
   folders,
+  renderMode: knownRenderMode = null,
   onMoveToFolder,
   onRefreshChanged,
 }: {
@@ -38,11 +41,15 @@ export function InspectDrawer({
   artifact: ArtifactView;
   version: VersionView;
   folders: FolderView[];
+  /** Exact-version render mode already painted by the viewer, when known. */
+  renderMode?: 'origin' | 'srcdoc' | null | undefined;
   onMoveToFolder: (folderId: string) => void;
   /** M28: lets the artifact page update its refresh pill without a full reload. */
   onRefreshChanged?: (() => void) | undefined;
 }) {
-  const [renderMode, setRenderMode] = useState<'origin' | 'srcdoc' | null>(null);
+  const [resolvedRenderMode, setResolvedRenderMode] = useState<'origin' | 'srcdoc' | null>(null);
+  const renderMode = knownRenderMode ?? resolvedRenderMode;
+  const focus = useDialogFocusRestore('[data-testid="artifact-actions-menu"]');
   const [copied, setCopied] = useState(false);
   const [grants, setGrants] = useState<GrantSummary[]>([]);
   const [backlinks, setBacklinks] = useState<BacklinkSummary[]>([]);
@@ -92,17 +99,28 @@ export function InspectDrawer({
     }
   };
   useEffect(() => {
-    if (!open) return;
+    if (!open || knownRenderMode !== null || !isSandboxViewer(version.type)) {
+      setResolvedRenderMode(null);
+      return;
+    }
     let cancelled = false;
-    setRenderMode(null);
+    setResolvedRenderMode(null);
     api
       .renderDoc(artifact.slug, version.version)
       .then((doc) => {
-        if (!cancelled) setRenderMode(doc.mode);
+        if (!cancelled) setResolvedRenderMode(doc.mode);
       })
       .catch(() => {
-        if (!cancelled) setRenderMode(null);
+        if (!cancelled) setResolvedRenderMode(null);
       });
+    return () => {
+      cancelled = true;
+    };
+  }, [open, knownRenderMode, artifact.slug, version.version, version.type]);
+
+  useEffect(() => {
+    if (!open) return;
+    let cancelled = false;
     // M23: JIT grants are summarized here so an owner can see what lapses this week.
     api
       .sharing(artifact.slug)
@@ -154,6 +172,7 @@ export function InspectDrawer({
       <Dialog.Portal>
         <Dialog.Overlay className="curio-overlay-in fixed inset-0 z-40 bg-black/40" />
         <Dialog.Content
+          {...focus}
           className="curio-drawer-in-right safe-top safe-bottom fixed inset-y-0 right-0 z-50 flex w-[min(26rem,92vw)] flex-col border-l border-[var(--color-line-strong)] bg-[var(--color-surface)] curio-overlay-shadow focus:outline-none"
           aria-describedby={undefined}
           data-testid="inspect-drawer"
@@ -363,8 +382,10 @@ export function InspectDrawer({
                     <span className="font-medium">RENDER_ORIGIN (dedicated origin)</span>
                   ) : renderMode === 'srcdoc' ? (
                     <span className="font-medium">srcdoc iframe (opaque origin)</span>
-                  ) : (
+                  ) : isSandboxViewer(version.type) ? (
                     <span className="text-[var(--color-muted)]">loading…</span>
+                  ) : (
+                    <span className="text-[var(--color-muted)]">not applicable (source-rendered viewer)</span>
                   )}
                 </li>
                 <li>

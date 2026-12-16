@@ -1,13 +1,28 @@
 import { describe, expect, it } from 'vitest';
+import type { RenderDoc } from '../src/lib/api';
 import {
   ViewerRequestGate,
   descriptorVersion,
   draftConflictsWithDescriptor,
   isSandboxViewer,
   renderDocMatches,
+  shouldReuseRenderDoc,
   versionHasSource,
   viewerNeedsSource,
 } from '../src/lib/viewerLoad';
+
+function renderDoc(overrides: Partial<RenderDoc> = {}): RenderDoc {
+  return {
+    mode: 'srcdoc',
+    slug: 'alpha',
+    version: 3,
+    title: 'Alpha',
+    capabilities: ['storage'],
+    byok_allowed: false,
+    html: '<p>hello</p>',
+    ...overrides,
+  };
+}
 
 describe('viewer loading rules', () => {
   it('treats only HTML and React as source-free executable viewers', () => {
@@ -61,6 +76,50 @@ describe('viewer loading rules', () => {
     expect(draftConflictsWithDescriptor({ ...base, draft: 'v1' })).toBe(false);
     // Closed source surfaces never block a descriptor reload.
     expect(draftConflictsWithDescriptor({ ...base, active: false })).toBe(false);
+  });
+
+  it('reuses a render document only for the identical immutable view', () => {
+    const srcdoc = renderDoc();
+    expect(shouldReuseRenderDoc(srcdoc, { ...srcdoc, capabilities: ['storage'] })).toBe(true);
+    expect(shouldReuseRenderDoc(srcdoc, { ...srcdoc, byok_allowed: undefined })).toBe(true);
+    expect(shouldReuseRenderDoc(srcdoc, { ...srcdoc, html: '<p>changed</p>' })).toBe(false);
+    for (const patch of [
+      { slug: 'beta' },
+      { version: 4 },
+      { mode: 'origin' as const, src: 'https://render.example/r/alpha/v/3/tok' },
+      { title: 'Renamed' },
+      { byok_allowed: true },
+      { capabilities: ['storage', 'downloads'] },
+      { capabilities: [] },
+    ]) {
+      expect(shouldReuseRenderDoc(srcdoc, { ...srcdoc, ...patch }), JSON.stringify(patch)).toBe(false);
+    }
+    expect(shouldReuseRenderDoc(null, srcdoc)).toBe(false);
+    expect(shouldReuseRenderDoc(srcdoc, null)).toBe(false);
+  });
+
+  it('ignores refreshed render tokens for the same origin-mode document', () => {
+    const current = renderDoc({
+      mode: 'origin',
+      html: undefined,
+      src: 'https://render.example/r/alpha/v/3/token-one',
+    });
+    const refreshed = { ...current, src: 'https://render.example/r/alpha/v/3/token-two' };
+    expect(shouldReuseRenderDoc(current, refreshed)).toBe(true);
+    // Query strings are tokens, not a different document; origin and pathname still bind it.
+    expect(
+      shouldReuseRenderDoc(
+        { ...current, src: 'https://render.example/r/alpha/v/3/token?theme=dark' },
+        current,
+      ),
+    ).toBe(true);
+    expect(
+      shouldReuseRenderDoc(current, { ...current, src: 'https://render.example/r/alpha/v/4/token-two' }),
+    ).toBe(false);
+    expect(
+      shouldReuseRenderDoc(current, { ...current, src: 'https://other.example/r/alpha/v/3/token-two' }),
+    ).toBe(false);
+    expect(shouldReuseRenderDoc(current, { ...current, src: undefined })).toBe(false);
   });
 
   it('drops every response older than the newest navigation or version change', () => {
