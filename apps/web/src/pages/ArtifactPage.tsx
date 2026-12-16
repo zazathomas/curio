@@ -143,12 +143,18 @@ const COLLAB_TYPES = new Set([
 /** Types whose PDF/PNG exports are captured from the live sandboxed preview (EX-2). */
 const SNAPSHOT_EXPORT_TYPES = new Set(['application/vnd.curio.react', 'text/html']);
 
-/** Keeps a crashing viewer from blanking the artifact shell; remounts per artifact/version. */
-class ViewerErrorBoundary extends Component<{ children: ReactNode }, { hasError: boolean }> {
+/** Keeps a crashing viewer from blanking the artifact shell; resets on artifact/version changes. */
+class ViewerErrorBoundary extends Component<{ children: ReactNode; resetKey: string }, { hasError: boolean }> {
   override state = { hasError: false };
 
   static getDerivedStateFromError(): { hasError: boolean } {
     return { hasError: true };
+  }
+
+  override componentDidUpdate(prevProps: { resetKey: string }): void {
+    if (this.state.hasError && prevProps.resetKey !== this.props.resetKey) {
+      this.setState({ hasError: false });
+    }
   }
 
   override componentDidCatch(_error: Error): void {
@@ -2146,7 +2152,7 @@ export function ArtifactPage({ me }: ArtifactPageProps) {
             right={
               <div ref={viewerRef} data-artifact-canvas className="workspace-canvas" data-testid="artifact-canvas">
                 {checksPanel ?? (
-                  <ViewerErrorBoundary key={`${slug}:${version?.version}`}>
+                  <ViewerErrorBoundary key={slug} resetKey={`${slug}:${version?.version}`}>
                     <ViewerSwitch
                       artifact={artifact}
                       version={isCollab && !editing ? { ...version, content: draft } : version}
@@ -2197,7 +2203,7 @@ export function ArtifactPage({ me }: ArtifactPageProps) {
             <p className="px-3 py-1 text-xs text-[var(--color-muted)]" data-print-hide>Live edits · not yet published as a version</p>
           ) : null}
           {checksPanel ?? (
-            <ViewerErrorBoundary key={`${slug}:${version?.version}`}>
+            <ViewerErrorBoundary key={slug} resetKey={`${slug}:${version?.version}`}>
               <ViewerSwitch
                 artifact={artifact}
                 version={preview === null ? version : { ...version, content: preview }}

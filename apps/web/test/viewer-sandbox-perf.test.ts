@@ -98,7 +98,8 @@ describe('artifact viewer reload and responsiveness wiring', () => {
 
   it('bounds viewer crashes and restores focus for state-driven dialogs', () => {
     expect(page).toContain('class ViewerErrorBoundary');
-    expect(page).toContain('key={`${slug}:${version?.version}`}');
+    expect(page).toContain('resetKey={`${slug}:${version?.version}`}');
+    expect(page).toContain('componentDidUpdate');
     expect(page).toContain('data-testid="viewer-retry"');
     expect(page).toContain('useDialogFocusRestore');
     expect(page).toContain('{...pendingEditFocus}');
