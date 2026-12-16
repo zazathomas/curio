@@ -1508,6 +1508,7 @@ export function ArtifactPage({ me }: ArtifactPageProps) {
                       { value: 'zip', label: 'Zip' },
                       { value: 'raw', label: version.type === 'text/csv' ? 'CSV (native .csv)' : 'Raw' },
                     ]}
+                    size="sm"
                     className="min-w-0 flex-1 border-r-0 px-1.5 py-1 font-mono"
                     data-testid="export-format"
                   />
@@ -1518,7 +1519,7 @@ export function ArtifactPage({ me }: ArtifactPageProps) {
                       void runExport();
                     }}
                     disabled={exportState === 'running'}
-                    className="border border-[var(--color-ink)] bg-[var(--color-ink)] px-2 py-1 font-mono text-xs text-[var(--color-ink-inverted)] hover:bg-[var(--color-ink-soft)] disabled:opacity-60"
+                    className="curio-control-sm inline-flex items-center border border-[var(--color-ink)] bg-[var(--color-ink)] px-2 py-1 font-mono text-xs text-[var(--color-ink-inverted)] hover:bg-[var(--color-ink-soft)] disabled:opacity-60"
                     data-testid="export-run"
                   >
                     {exportState === 'running' ? '…' : 'Export'}
@@ -1543,6 +1544,7 @@ export function ArtifactPage({ me }: ArtifactPageProps) {
                     value={pdfPreset}
                     onChange={(val) => setPdfPreset(val as PdfPreset)}
                     options={pdfPresetOptions(version)}
+                    size="sm"
                     className="min-w-0 flex-1 font-mono"
                     data-testid="export-pdf-layout"
                   />
@@ -2000,12 +2002,12 @@ export function ArtifactPage({ me }: ArtifactPageProps) {
                     value={tagDraft}
                     onChange={(event) => setTagDraft(event.target.value)}
                     placeholder="tags, comma separated"
-                    className="w-48 border border-[var(--color-line)] px-2 py-1"
+                    className="curio-control-sm w-48 border border-[var(--color-line)] px-2 py-1 text-xs"
                   />
                   <button
                     type="button"
                     onClick={() => void saveTags()}
-                    className="border border-[var(--color-line)] px-2 py-1"
+                    className="curio-control-sm inline-flex items-center border border-[var(--color-line)] px-2 py-1 text-xs"
                   >
                     Save tags
                   </button>
@@ -2363,7 +2365,7 @@ export function ArtifactPage({ me }: ArtifactPageProps) {
                 <button
                   type="button"
                   onClick={() => setPendingAnchor(currentAnchor(version.type))}
-                  className="ml-auto border border-[var(--color-line)] px-2 py-1 text-xs text-[var(--color-ink-soft)] hover:bg-[var(--color-surface-hover)]"
+                  className="curio-control-sm ml-auto inline-flex items-center border border-[var(--color-line)] px-2 py-1 text-xs text-[var(--color-ink-soft)] hover:bg-[var(--color-surface-hover)]"
                 >
                   Use current selection
                 </button>
@@ -2382,6 +2384,7 @@ export function ArtifactPage({ me }: ArtifactPageProps) {
                       { value: '', label: 'Whole artifact' },
                       ...versionFileNames.map((file) => ({ value: file, label: file })),
                     ]}
+                    size="sm"
                     className="flex-1 font-mono"
                   />
                 </div>

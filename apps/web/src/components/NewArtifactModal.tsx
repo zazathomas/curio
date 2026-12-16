@@ -298,7 +298,7 @@ export function NewArtifactModal({ onClose, onCreated }: NewArtifactModalProps) 
                 aria-label="Search templates"
                 aria-controls="template-starters"
                 data-testid="template-search"
-                className="min-w-0 flex-1 border border-[var(--color-line)] bg-[var(--color-surface)] px-2 py-1 text-xs outline-none focus:border-[var(--color-accent)] sm:max-w-60"
+                className="curio-control-sm min-w-0 flex-1 border border-[var(--color-line)] bg-[var(--color-surface)] px-2 py-1 text-xs outline-none focus:border-[var(--color-accent)] sm:max-w-60"
               />
             </div>
             <p className="sr-only" role="status" aria-live="polite">
@@ -367,7 +367,7 @@ export function NewArtifactModal({ onClose, onCreated }: NewArtifactModalProps) 
                   setError(null);
                 }
               }}
-              className="mt-1 w-full border border-[var(--color-line-strong)] bg-[var(--color-surface)] px-3 py-2 text-sm text-[var(--color-ink)]"
+              className="curio-control mt-1 w-full border border-[var(--color-line-strong)] bg-[var(--color-surface)] px-2.5 py-1.5 text-sm text-[var(--color-ink)]"
               placeholder="Deploy review"
             />
           </div>
@@ -458,10 +458,10 @@ export function NewArtifactModal({ onClose, onCreated }: NewArtifactModalProps) 
           ) : null}
 
           <div className="flex justify-end gap-2">
-            <button type="button" onClick={onClose} className="border border-[var(--color-line)] px-3 py-2 text-sm text-[var(--color-ink)] hover:bg-[var(--color-surface-hover)]">
+            <button type="button" onClick={onClose} className="btn btn-soft">
               Cancel
             </button>
-            <button type="submit" disabled={busy} className="border border-[var(--color-primary)] bg-[var(--color-primary)] px-4 py-2 text-sm font-medium text-[var(--color-on-primary)] hover:bg-[var(--color-primary-strong)] disabled:opacity-60">
+            <button type="submit" disabled={busy} className="btn btn-primary">
               {busy ? 'Creating…' : 'Create artifact'}
             </button>
           </div>

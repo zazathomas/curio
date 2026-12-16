@@ -138,7 +138,7 @@ export function MaxVersionsDialog({
                   disabled={saving}
                   data-testid="max-versions-cancel-truncate"
                   onClick={() => setWarning(null)}
-                  className="border border-[var(--color-line-strong)] bg-[var(--color-surface)] px-3 py-1.5 text-xs text-[var(--color-ink)] hover:bg-[var(--color-surface-hover)] disabled:opacity-50"
+                  className="btn btn-soft"
                 >
                   Back
                 </button>
@@ -147,7 +147,7 @@ export function MaxVersionsDialog({
                   disabled={saving}
                   data-testid="max-versions-confirm-truncate"
                   onClick={() => void submit(true)}
-                  className="border border-[var(--color-danger)] bg-[var(--color-danger)] px-3 py-1.5 text-xs font-medium text-[var(--color-danger-ink)] hover:opacity-90 disabled:opacity-50"
+                  className="btn btn-danger"
                 >
                   {saving ? 'Truncating…' : 'Truncate & save'}
                 </button>
@@ -172,7 +172,7 @@ export function MaxVersionsDialog({
                   onChange={(event) => setDraft(event.target.value)}
                   placeholder="5 (default)"
                   data-testid="max-versions-modal-input"
-                  className="mt-1.5 w-full border border-[var(--color-line-strong)] bg-[var(--color-surface)] px-2.5 py-2 font-mono text-sm text-[var(--color-ink)]"
+                  className="curio-control mt-1.5 w-full border border-[var(--color-line-strong)] bg-[var(--color-surface)] px-2.5 py-1.5 font-mono text-sm text-[var(--color-ink)]"
                 />
               </label>
 
@@ -187,7 +187,7 @@ export function MaxVersionsDialog({
                   <button
                     type="button"
                     disabled={saving}
-                    className="border border-[var(--color-line)] bg-[var(--color-surface)] px-3 py-1.5 text-xs text-[var(--color-ink-soft)] hover:bg-[var(--color-surface-hover)]"
+                    className="btn btn-soft"
                   >
                     Cancel
                   </button>
@@ -196,7 +196,7 @@ export function MaxVersionsDialog({
                   type="submit"
                   disabled={saving}
                   data-testid="max-versions-modal-save"
-                  className="border border-[var(--color-ink)] bg-[var(--color-ink)] px-3 py-1.5 text-xs font-medium text-[var(--color-ink-inverted)] hover:bg-[var(--color-ink-soft)] disabled:opacity-50"
+                  className="btn btn-primary"
                 >
                   {saving ? 'Saving…' : 'Save limit'}
                 </button>
