@@ -231,6 +231,11 @@ function navGroupFor(to: string): string {
   return NAV_GROUP[to] ?? 'Workspace';
 }
 
+/** Leaving a confirmation detail can resolve a pending action; refresh counts then, never on ordinary navigation. */
+export function shouldRefreshCountsOnNavigate(previousPathname: string, pathname: string): boolean {
+  return previousPathname !== pathname && /^\/confirm\//.test(previousPathname);
+}
+
 /** Route-chunk preloaders warmed on hover/focus from the shell navigation. Wrapped so
  * module evaluation never touches the App module bindings while App↔Layout circular imports
  * are still initializing. */
@@ -498,6 +503,17 @@ export function Layout({
     setNavOpen(false);
   }, [location.pathname]);
 
+  /* Approving or denying a confirmation lives on /confirm/:id; refresh the nav counts when
+     leaving it (a lightweight event, so ordinary route switches stay request-free). */
+  const previousPathnameRef = useRef(location.pathname);
+  useEffect(() => {
+    const previous = previousPathnameRef.current;
+    previousPathnameRef.current = location.pathname;
+    if (shouldRefreshCountsOnNavigate(previous, location.pathname)) {
+      window.dispatchEvent(new CustomEvent('curio:counts-dirty'));
+    }
+  }, [location.pathname]);
+
   /* Workspace filter counts + live pending-confirmation count (UI-UX U2): one coalesced
      `/api/v1/workspace/counts` request instead of per-scope list/inbox storms. It refreshes
      on mount/auth change/leaving artifact view, throttled window focus, a hidden-aware 30s
@@ -647,7 +663,7 @@ export function Layout({
         window.removeEventListener('pointermove', onMove);
         window.removeEventListener('pointerup', onStop);
         window.removeEventListener('pointercancel', onCancel);
-        window.removeEventListener('lostpointercapture', onLostPointerCapture);
+        handle.removeEventListener('lostpointercapture', onLostPointerCapture);
         navResizeCleanupRef.current = null;
         try {
           if (handle.hasPointerCapture?.(pointerId)) handle.releasePointerCapture?.(pointerId);
@@ -671,15 +687,18 @@ export function Layout({
         });
       }
 
-      function onStop(): void {
+      function onStop(stopEvent: PointerEvent): void {
+        if (stopEvent.pointerId !== pointerId) return;
         cleanup(true, true);
       }
 
-      function onCancel(): void {
+      function onCancel(cancelEvent: PointerEvent): void {
+        if (cancelEvent.pointerId !== pointerId) return;
         cleanup(true, true);
       }
 
-      function onLostPointerCapture(): void {
+      function onLostPointerCapture(lostEvent: PointerEvent): void {
+        if (lostEvent.pointerId !== pointerId) return;
         cleanup(true, true);
       }
 
@@ -687,7 +706,7 @@ export function Layout({
       window.addEventListener('pointermove', onMove);
       window.addEventListener('pointerup', onStop);
       window.addEventListener('pointercancel', onCancel);
-      window.addEventListener('lostpointercapture', onLostPointerCapture);
+      handle.addEventListener('lostpointercapture', onLostPointerCapture);
     },
     [navCollapsed, navWidth, previewNavWidth, setNavWidth],
   );

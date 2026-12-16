@@ -3,6 +3,7 @@ import { fileURLToPath } from 'node:url';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { ApiError, api } from '../src/lib/api';
 import { AppErrorBoundary } from '../src/App';
+import { shouldRefreshCountsOnNavigate } from '../src/components/Layout';
 import {
   THEME_STORAGE_KEY,
   getThemeSnapshot,
@@ -160,6 +161,22 @@ describe('AppErrorBoundary navigation reset', () => {
       resetKey: '/settings',
       hasError: false,
     });
+  });
+});
+
+/* ------------------------------------------------------------------ */
+/* Navigation-triggered count refresh                                  */
+/* ------------------------------------------------------------------ */
+
+describe('shouldRefreshCountsOnNavigate', () => {
+  it('refreshes only when leaving a /confirm/:id route', () => {
+    expect(shouldRefreshCountsOnNavigate('/confirm/abc', '/inbox')).toBe(true);
+    expect(shouldRefreshCountsOnNavigate('/confirm/abc', '/')).toBe(true);
+    expect(shouldRefreshCountsOnNavigate('/confirm/abc', '/a/roadmap')).toBe(true);
+    expect(shouldRefreshCountsOnNavigate('/', '/inbox')).toBe(false);
+    expect(shouldRefreshCountsOnNavigate('/settings', '/admin')).toBe(false);
+    expect(shouldRefreshCountsOnNavigate('/confirm/abc', '/confirm/abc')).toBe(false);
+    expect(shouldRefreshCountsOnNavigate('/confirmations', '/inbox')).toBe(false);
   });
 });
 
