@@ -1,40 +1,18 @@
-import { globSync, readFileSync } from 'node:fs';
-import { fileURLToPath } from 'node:url';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import config, { rewriteExcalidrawAssetFallback } from '../vite.config';
 import { safeNextPath } from '../src/pages/SignInPage';
 import { restoreOverlayFocus } from '../src/lib/workspaceFocus';
 
 /**
- * Regression coverage for the navigation / a11y QA pass:
+ * Runtime checks for the navigation / a11y QA pass:
  *
  * 1. Excalidraw must never request a third-party asset host (offline fonts, RD-2).
- * 2. Sign-in must honour `?next=` and explain the server's refusal instead of swallowing it.
- * 3. The gallery must surface the API error, never pair it with a "no matches" empty state, and
- *    announce the page range it actually renders.
- * 4. Every state-driven Radix dialog must return focus to a real control on Esc/close.
- * 5. The invite duration preset must not promise "No expiry" for a grant that does expire.
+ * 2. Sign-in must honour `?next=` without ever redirecting off-origin.
+ * 3. Every state-driven Radix dialog must return focus to a real control on Esc/close.
  *
- * The pure helpers (`safeNextPath`, `restoreOverlayFocus`, `rewriteExcalidrawAssetFallback`) and
- * the Vite config itself are exercised directly; the remaining fixes are wiring, so — like
- * `ui-bugs-regression.test.ts` — they are pinned as source-level invariants naming the exact line
- * that would bring each bug back.
+ * The pure helpers and the Vite config are exercised directly; the remaining fixes are wiring
+ * and are covered by the browser suite (`e2e/deep-links.spec.ts`, `e2e/refined-regressions.spec.ts`).
  */
-
-const webRoot = fileURLToPath(new URL('..', import.meta.url));
-
-function read(relativePath: string): string {
-  return readFileSync(`${webRoot}${relativePath}`, 'utf8');
-}
-
-const signIn = read('src/pages/SignInPage.tsx');
-const gallery = read('src/pages/GalleryPage.tsx');
-const searchBox = read('src/components/ui/SearchBox.tsx');
-const layout = read('src/components/Layout.tsx');
-const shortcuts = read('src/components/ShortcutsModal.tsx');
-const newArtifact = read('src/components/NewArtifactModal.tsx');
-const settings = read('src/pages/SettingsPage.tsx');
-const share = read('src/components/ShareDialog.tsx');
 
 type TransformHook = (
   this: { error(message: string): never },
@@ -135,7 +113,7 @@ describe('Excalidraw offline assets', () => {
 });
 
 /* ------------------------------------------------------------------ */
-/* 2. Sign-in: ?next= redirect and server errors                        */
+/* 2. Sign-in: ?next= stays same-origin                                */
 /* ------------------------------------------------------------------ */
 
 describe('Sign-in redirect', () => {
@@ -150,57 +128,10 @@ describe('Sign-in redirect', () => {
     expect(safeNextPath('?next=/\\evil.example.com')).toBe('/');
     expect(safeNextPath('?next=settings')).toBe('/');
   });
-
-  it('navigates to the requested destination instead of racing to "/"', () => {
-    // The authenticated effect used to overwrite the requested path with `/`.
-    expect(signIn).toMatch(/if \(me\?\.authenticated\) navigate\(nextPath, \{ replace: true \}\)/);
-    expect(signIn).not.toMatch(/navigate\('\/', \{ replace: true \}\)/);
-    expect(signIn).toMatch(/await onSignedIn\(\);\s*navigate\(nextPath, \{ replace: true \}\)/);
-  });
-
-  it('surfaces the server message when local sign-in is refused', () => {
-    expect(signIn).toMatch(/err instanceof ApiError && err\.message\s*\? err\.message/);
-    expect(signIn).toMatch(/Local sign-in is not available in this browser session\./);
-  });
-
-  it('validates the magic-link address inline instead of via the native bubble', () => {
-    expect(signIn).toMatch(/noValidate/);
-    expect(signIn).toMatch(/aria-invalid=\{emailError \? true : undefined\}/);
-    expect(signIn).toMatch(/aria-describedby=\{emailError \? 'signin-email-error' : undefined\}/);
-    expect(signIn).toMatch(/id="signin-email-error" role="alert"/);
-    expect(signIn).toMatch(/EMAIL_RE\.test\(address\)/);
-  });
 });
 
 /* ------------------------------------------------------------------ */
-/* 3. Gallery error surface and announced page range                   */
-/* ------------------------------------------------------------------ */
-
-describe('Gallery error and count', () => {
-  it('reports the API error message', () => {
-    expect(gallery).toMatch(/setError\(err\.message \|\| 'Could not load artifacts\.'\)/);
-    expect(gallery).not.toMatch(/if \(err instanceof ApiError && err\.status === 403\) setError/);
-  });
-
-  it('never shows "No matching artifacts" next to the error banner', () => {
-    expect(gallery).toMatch(/error \? null : \(\s*<ScopeEmptyState/);
-  });
-
-  it('announces the rendered page range rather than the library total', () => {
-    expect(gallery).toMatch(/const rangeLabel = loading/);
-    expect(gallery).toMatch(/<span className="sr-only">\{rangeLabel\}<\/span>/);
-    expect(gallery).toMatch(/data-testid="gallery-range">\s*\{rangeLabel\}/);
-    expect(gallery).not.toMatch(/sr-only">\{totalItems\} shown/);
-  });
-
-  it('caps the finder query at the server bound', () => {
-    expect(searchBox).toMatch(/SEARCH_QUERY_MAX_LENGTH = 200/);
-    expect(searchBox).toMatch(/maxLength=\{SEARCH_QUERY_MAX_LENGTH\}/);
-  });
-});
-
-/* ------------------------------------------------------------------ */
-/* 4. Focus restoration for state-driven dialogs                       */
+/* 3. Focus restoration for state-driven dialogs                       */
 /* ------------------------------------------------------------------ */
 
 describe('Overlay focus restoration', () => {
@@ -225,57 +156,5 @@ describe('Overlay focus restoration', () => {
     restoreOverlayFocus(hidden as unknown as HTMLElement, '#fallback');
     expect(hidden.focused).toBe(false);
     expect(fallback.focused).toBe(true);
-  });
-
-  it('is wired into every state-driven dialog', () => {
-    // Radix cancels its own unmount restore for DialogContent, so each dialog needs the handlers.
-    for (const [name, source, count] of [
-      ['Layout.tsx', layout, 2],
-      ['ShortcutsModal.tsx', shortcuts, 1],
-      ['NewArtifactModal.tsx', newArtifact, 1],
-      ['SettingsPage.tsx', settings, 2],
-      ['GalleryPage.tsx', gallery, 1],
-    ] as const) {
-      expect(source.match(/useDialogFocusRestore\(/g), name).toHaveLength(count);
-    }
-    expect(layout).toMatch(/\{\.\.\.focus\}/);
-    expect(shortcuts).toMatch(/\{\.\.\.focus\}/);
-    expect(newArtifact).toMatch(/onCloseAutoFocus=\{focus\.onCloseAutoFocus\}/);
-    expect(newArtifact).toMatch(/focus\.onOpenAutoFocus\(\);/);
-    expect(gallery).toMatch(/\{\.\.\.deleteArtifactFocus\}/);
-  });
-
-  it('gives the revoke dialogs a real fallback, since the revoked row disappears', () => {
-    expect(settings).toMatch(/useDialogFocusRestore\('#tokens-heading'\)/);
-    expect(settings).toMatch(/useDialogFocusRestore\('#sessions-heading'\)/);
-    // A heading can only take programmatic focus when it is a tab stop of its own.
-    expect(settings).toMatch(/<h2 id=\{headingId\} tabIndex=\{-1\}/);
-  });
-});
-
-/* ------------------------------------------------------------------ */
-/* 5. Invite duration copy                                             */
-/* ------------------------------------------------------------------ */
-
-describe('Invite duration presets', () => {
-  it('does not promise "No expiry" for an invite that expires', () => {
-    expect(share).not.toContain('No expiry');
-    expect(share).toMatch(/\{ id: 'none', label: 'Standard invite window', hours: null \}/);
-    // No JIT window key is sent for the default, so the server's invite window applies.
-    expect(share).toMatch(/preset && preset\.hours !== null/);
-  });
-
-  it('keeps the other presets and the custom option', () => {
-    for (const preset of ["24 hours", "7 days", "30 days", "Custom date…"]) {
-      expect(share, preset).toContain(preset);
-    }
-  });
-
-  it('leaves no end-to-end selector pointing at the removed label', () => {
-    const specs = globSync('e2e/**/*.ts', { cwd: fileURLToPath(new URL('../..', import.meta.url)) });
-    const offenders = specs.filter((file) =>
-      readFileSync(fileURLToPath(new URL(`../../${file}`, import.meta.url)), 'utf8').includes('No expiry'),
-    );
-    expect(offenders).toEqual([]);
   });
 });

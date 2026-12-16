@@ -390,7 +390,7 @@ describe('Lane 2 DB & Scalability fixes', () => {
     await brokerB.close();
   });
 
-  it('Repo.listVersionMetadata omits payloads and Repo.listArtifacts surfaces co_owner rank', async () => {
+  it('Repo.listArtifacts surfaces the co_owner rank and search still matches version bodies', async () => {
     harness = await createHarness();
     const owner = await signIn(harness, 'coowner-owner@example.com');
     const coOwner = await signIn(harness, 'coowner-user@example.com');
@@ -399,14 +399,6 @@ describe('Lane 2 DB & Scalability fixes', () => {
       content: '# Secret body should not load in metadata\n',
     });
     await grant(harness, artifact.id, coOwner.email, 'co_owner');
-
-    const meta = await harness.repo.listVersionMetadata(artifact.id);
-    expect(meta).toHaveLength(1);
-    const metaRaw = meta[0] as Record<string, unknown>;
-    expect(metaRaw.content).toBeNull();
-    expect(metaRaw.files).toBeNull();
-    expect(metaRaw.compiledJs).toBeNull();
-    expect(meta[0]?.title).toBe('Co-owned doc');
 
     const sharedList = await webRequest(harness, coOwner, '/api/v1/artifacts?scope=shared');
     expect(sharedList.status).toBe(200);

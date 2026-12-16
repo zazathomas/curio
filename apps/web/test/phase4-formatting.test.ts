@@ -5,6 +5,7 @@
  */
 
 import { describe, expect, it } from 'vitest';
+import { avatarInitials, avatarTone } from '../src/components/ui/Avatar';
 import { clampRatio, followBannerLabel, monogram, PRESENCE_PUBLISH_MS } from '../src/lib/follow';
 import { detectCallout } from '../src/lib/callouts';
 import { buildSlashItems, filterSlashItems } from '../src/components/editors/SlashCommandMenu';
@@ -28,6 +29,25 @@ describe('follow presenter helpers', () => {
     expect(clampRatio(Number.NaN)).toBe(0);
     expect(clampRatio(9)).toBe(1);
     expect(PRESENCE_PUBLISH_MS).toBe(200);
+  });
+});
+
+describe('avatar tone', () => {
+  it('derives a stable tone and initials from the person', () => {
+    const backgrounds = ['#c8e8ee', '#f8cebd', '#d6d6f3', '#d4ecbd', '#f2dca1'];
+    const inks = ['#234a58', '#692e16', '#453a74', '#335527', '#503506'];
+    for (const seed of ['ada@example.com', 'grace@example.com', 'linus@example.com', '', 'Ada Lovelace']) {
+      const tone = avatarTone(seed);
+      expect(avatarTone(seed), `${seed || 'empty'} is deterministic`).toEqual(tone);
+      expect(backgrounds).toContain(tone.background);
+      expect(inks).toContain(tone.color);
+    }
+    // Email matching is case- and whitespace-insensitive, like every other identity lookup.
+    expect(avatarTone('ada@example.com')).toEqual(avatarTone('  ADA@example.com '));
+
+    expect(avatarInitials('Ada Lovelace')).toBe('AL');
+    expect(avatarInitials('', 'grace@example.com')).toBe('GR');
+    expect(avatarInitials('   ')).toBe('?');
   });
 });
 

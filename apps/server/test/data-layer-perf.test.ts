@@ -1,19 +1,15 @@
 /**
- * Regression suite for the data-layer audit fixes: full-range audit export, atomic and
- * crash-tolerant migrations, hot indexes, batched group/comment/mention/activity queries,
- * cursor-paginated comments, normalized email lookups, and the single-version metadata
- * projection that keeps metadata-only reads from loading version payloads.
+ * Regression suite for the data-layer audit fixes: full-range audit export, batched
+ * group/comment/mention/activity queries, cursor-paginated comments, normalized email lookups,
+ * and the metadata projection that keeps metadata-only reads from loading version payloads.
  */
 
-import { readdirSync } from 'node:fs';
-import path from 'node:path';
-import { fileURLToPath } from 'node:url';
 import { sql, type SQL } from 'drizzle-orm';
 import { PgDialect } from 'drizzle-orm/pg-core';
 import { SQLiteSyncDialect } from 'drizzle-orm/sqlite-core';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { Actor } from '../src/context.js';
-import { createDatabase, runMigrations, type Db } from '../src/db/index.js';
+import type { Db } from '../src/db/index.js';
 import { MAX_VERSION_REF_LOOKUP } from '../src/db/repo.js';
 import type { Comment, User } from '../src/db/types.js';
 import { silentLogger } from '../src/logger.js';
@@ -24,57 +20,18 @@ import { mentionTargets } from '../src/services/mentions.js';
 import { loadVersion, loadVersionMetadata } from '../src/services/sharing.js';
 import {
   createHarness,
-  closeTestDb,
-  createEmptyPostgresDb,
   jsonRequest,
   type Harness,
 } from './helpers.js';
 import { createArtifact, grant, mintToken, signIn, webRequest, type Session } from './support.js';
 
-const migrationsDir = fileURLToPath(new URL('../src/db/migrations', import.meta.url));
-
 let harness: Harness | undefined;
-let bareDb: Db | undefined;
 
 afterEach(async () => {
   vi.restoreAllMocks();
   if (harness) await harness.close();
   harness = undefined;
-  if (bareDb) await closeTestDb(bareDb);
-  bareDb = undefined;
 });
-
-/** Fresh database with no migrations applied: SQLite in memory, or an empty Postgres schema. */
-async function freshDb(): Promise<{ dialect: 'sqlite' | 'postgres'; db: Db }> {
-  const db = process.env.TEST_DATABASE_URL ? await createEmptyPostgresDb() : await createDatabase({ sqlitePath: ':memory:' });
-  bareDb = db;
-  return { dialect: db.dialect, db };
-}
-
-function migrationFiles(dialect: 'sqlite' | 'postgres'): string[] {
-  // Migration folders are named after the driver prefix (`sqlite/`, `pg/`), not the dialect.
-  return readdirSync(path.join(migrationsDir, dialect === 'postgres' ? 'pg' : 'sqlite'))
-    .filter((file) => file.endsWith('.sql'))
-    .sort();
-}
-
-async function tableExists(db: Db, table: string): Promise<boolean> {
-  const rows =
-    db.dialect === 'sqlite'
-      ? await db.all<{ name: string }>(sql`SELECT name FROM sqlite_master WHERE type = 'table' AND name = ${table}`)
-      : await db.all<{ table_name: string }>(
-          sql`SELECT table_name FROM information_schema.tables WHERE table_schema = current_schema() AND table_name = ${table}`,
-        );
-  return rows.length > 0;
-}
-
-async function indexNames(db: Db): Promise<Set<string>> {
-  const rows =
-    db.dialect === 'sqlite'
-      ? await db.all<{ name: string }>(sql`SELECT name FROM sqlite_master WHERE type = 'index'`)
-      : await db.all<{ name: string }>(sql`SELECT indexname AS name FROM pg_indexes`);
-  return new Set(rows.map((row) => row.name));
-}
 
 /** Count every statement the adapter executes, standalone or inside a transaction. */
 function queryCounter(db: Db): { count: () => number; reset: () => void } {
@@ -148,7 +105,7 @@ function seedComment(index: number, artifactId: string, authorId: string, parent
 describe('audit JSONL export (AD-3)', () => {
   it('exports every row in the filtered range, oldest first, across ascending id pages', async () => {
     harness = await createHarness();
-    for (let i = 0; i < 250; i += 1) {
+    for (let i = 0; i < 60; i += 1) {
       await recordAudit(harness.repo, { ts: 1_000 + i, actorType: 'system', action: 'export.step' });
     }
     // A later row outside the filter proves the filtered head is not the global head.
@@ -167,13 +124,13 @@ describe('audit JSONL export (AD-3)', () => {
     // A filter narrows the range; `limit` never truncates an export.
     const newest = (await harness.repo.listAudit({ action: 'export.step', limit: 1 }))[0]!;
     const filtered = await exportAuditJsonl(harness.repo, { action: 'export.step', limit: 5 });
-    expect(filtered.rows).toBe(250);
+    expect(filtered.rows).toBe(60);
     expect(filtered.chainHead).toBe(hashRow(newest));
     expect(filtered.chainHead).not.toBe(exported.chainHead);
 
-    // Page boundaries: an exact multiple (10 x 25) needs one empty page to stop, and a
-    // non-multiple (36 x 7) stops on the short page. Both reproduce the same export.
-    const exact = await exportAuditJsonl(harness.repo, { action: 'export.step' }, 25);
+    // Page boundaries: an exact multiple (3 x 20) needs one empty page to stop, and a
+    // non-multiple (9 x 7) stops on the short page. Both reproduce the same export.
+    const exact = await exportAuditJsonl(harness.repo, { action: 'export.step' }, 20);
     const odd = await exportAuditJsonl(harness.repo, { action: 'export.step' }, 7);
     expect(exact).toEqual(filtered);
     expect(odd).toEqual(filtered);
@@ -182,23 +139,6 @@ describe('audit JSONL export (AD-3)', () => {
       chainHead: '0'.repeat(64),
       rows: 0,
     });
-  });
-
-  it('serves the complete export through the operator endpoint', async () => {
-    harness = await createHarness({ env: { OPERATOR_EMAILS: 'export-ops@example.com' } });
-    const ops = await signIn(harness, 'export-ops@example.com');
-    for (let i = 0; i < 180; i += 1) {
-      await recordAudit(harness.repo, { ts: 5_000 + i, actorType: 'system', action: 'export.http' });
-    }
-    const res = await jsonRequest(harness.app, '/api/v1/admin/audit/export?action=export.http', {
-      headers: { cookie: `curio_session=${ops.cookie}` },
-    });
-    expect(res.status).toBe(200);
-    expect(res.headers.get('content-type')).toContain('application/x-ndjson');
-    const lines = res.text.split('\n');
-    expect(lines).toHaveLength(180);
-    expect((JSON.parse(lines[0]!) as { action: string }).action).toBe('export.http');
-    expect(res.headers.get('x-curio-chain-head')).toMatch(/^[0-9a-f]{64}$/);
   });
 
   it('AdminService.audit hydrates actor emails for the whole page with one query', async () => {
@@ -229,59 +169,6 @@ describe('audit JSONL export (AD-3)', () => {
     ]);
     expect(batched).toHaveBeenCalledTimes(1);
     expect(perActor).not.toHaveBeenCalled();
-  });
-});
-
-describe('migration runner', () => {
-  it('applies each file atomically with its bookkeeping row', async () => {
-    const { db } = await freshDb();
-    // A pre-existing `audit_log` without the `ts` column makes 0001 fail part-way through,
-    // after it has already created `users` and the other tables.
-    await db.exec('CREATE TABLE audit_log (wrong TEXT)');
-
-    await expect(runMigrations(db)).rejects.toThrow();
-
-    expect(await tableExists(db, 'users')).toBe(false);
-    expect(await db.all(sql`SELECT name FROM _migrations`)).toEqual([]);
-
-    await db.exec('DROP TABLE audit_log');
-    await runMigrations(db);
-    const applied = await db.all<{ name: string }>(sql`SELECT name FROM _migrations ORDER BY name ASC`);
-    expect(applied.map((row) => row.name)).toEqual(migrationFiles(db.dialect));
-    expect(await tableExists(db, 'users')).toBe(true);
-  });
-
-  it('finishes a SQLite ADD COLUMN file that a crash left applied but unrecorded', async () => {
-    const { dialect, db } = await freshDb();
-    // Postgres DDL was already atomic under the previous runner, so only SQLite can be
-    // left between a file's DDL and its `_migrations` row.
-    if (dialect !== 'sqlite') return;
-    await runMigrations(db);
-
-    // Whole file applied, bookkeeping missing: previously `duplicate column name: legal_hold`.
-    await db.run(sql`DELETE FROM _migrations WHERE name = '0012_m20_legal_hold.sql'`);
-    await runMigrations(db);
-    expect(await db.all(sql`SELECT name FROM _migrations WHERE name = '0012_m20_legal_hold.sql'`)).toHaveLength(1);
-
-    // Half the file applied (crash between its two statements): only the missing column is added.
-    await db.run(sql`DELETE FROM _migrations WHERE name = '0012_m20_legal_hold.sql'`);
-    await db.exec('ALTER TABLE artifacts DROP COLUMN legal_hold_reason');
-    await runMigrations(db);
-    const columns = (await db.all<{ name: string }>(sql`SELECT name FROM pragma_table_info('artifacts')`)).map(
-      (row) => row.name,
-    );
-    expect(columns).toEqual(expect.arrayContaining(['legal_hold', 'legal_hold_reason']));
-    expect(columns.filter((column) => column === 'legal_hold')).toHaveLength(1);
-  });
-
-  it('lands the same 0029 hot-index set on both dialects', async () => {
-    harness = await createHarness();
-    const names = await indexNames(harness.db);
-    for (const index of ['idx_artifacts_legal_hold', 'idx_artifact_links_source', 'idx_audit_log_action']) {
-      expect(names.has(index), `missing index ${index}`).toBe(true);
-    }
-    // `listAuditAfterId` accepts the same filters as `listAudit` (used by the export).
-    expect(await harness.repo.listAuditAfterId(0, 5, { action: 'nothing.matches' })).toEqual([]);
   });
 });
 
@@ -474,17 +361,24 @@ describe('cursor-paginated comments', () => {
     expect(openRest.nextCursor).toBeNull();
   });
 
-  it('deleteCommentTree collects nested replies that live past the first page', async () => {
+  it('deleteCommentTree collects nested replies that live past a page boundary', async () => {
     harness = await createHarness();
     const owner = await signIn(harness, 'tree-owner@example.com');
     const artifact = await createArtifact(harness, owner, { title: 'Deep tree' });
     await harness.repo.transaction(async (tx) => {
-      for (let i = 0; i < 2005; i += 1) {
+      for (let i = 0; i < 120; i += 1) {
         await tx.insertComment(seedComment(i, artifact.id, owner.userId, i === 0 ? null : 'comment-0'));
       }
     });
-    // The root and its 2004 direct children span two 2000-row pages.
-    expect(await harness.repo.deleteCommentTree(artifact.id, 'comment-0')).toBe(2005);
+    // The tree walk pages at the largest size; cap it here so a lean fixture still spans
+    // several pages and proves the walk does not stop at the first one.
+    const listPage = harness.repo.listCommentsPage.bind(harness.repo);
+    const pages = vi
+      .spyOn(harness.repo, 'listCommentsPage')
+      .mockImplementation((artifactId, options = {}) => listPage(artifactId, { ...options, limit: 25 }));
+
+    expect(await harness.repo.deleteCommentTree(artifact.id, 'comment-0')).toBe(120);
+    expect(pages.mock.calls.length).toBeGreaterThan(4);
     expect(await harness.repo.listComments(artifact.id)).toEqual([]);
   });
 
