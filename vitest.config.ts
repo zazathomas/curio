@@ -1,7 +1,14 @@
 import { defineConfig } from 'vitest/config';
+import { availableParallelism } from 'node:os';
 import { fileURLToPath } from 'node:url';
 
 const r = (p: string): string => fileURLToPath(new URL(p, import.meta.url));
+
+// Each fork boots its own app, SQLite template and (optionally) Postgres schema, so keep some
+// headroom for the runner and CI shared runners, but stop serializing the whole suite at 2.
+const maxForks = process.env.CI
+  ? Math.max(2, Math.min(4, availableParallelism()))
+  : Math.min(6, Math.max(2, availableParallelism() - 1));
 
 export default defineConfig({
   resolve: {
@@ -29,12 +36,11 @@ export default defineConfig({
     testTimeout: 60_000,
     pool: 'forks',
     // SQLite uses :memory: and Postgres isolates every harness in its own schema
-    // (apps/server/test/helpers.ts). Cap at 2 forks so latency-sensitive tests
-    // (e.g. collab.test.ts p95 < 150ms) are not starved of CPU on CI runners.
+    // (apps/server/test/helpers.ts), so files are safe to run concurrently.
     fileParallelism: true,
     poolOptions: {
       forks: {
-        maxForks: 2,
+        maxForks,
       },
     },
   },

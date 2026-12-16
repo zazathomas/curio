@@ -54,6 +54,36 @@ export function testConfig(extra: Record<string, string | undefined> = {}): AppC
   return loadConfig(testEnv(extra));
 }
 
+function postgresBaseUrl(): string {
+  return TEST_POSTGRES_URL ?? 'postgres://curio:curio@localhost:55432/curio_test';
+}
+
+/**
+ * Postgres schema administration connection, one per worker process. Opening a pool per
+ * harness lifecycle (one to `CREATE SCHEMA`, a second to `DROP SCHEMA`) dominated PG test
+ * runtime; `allowExitOnIdle` keeps these admin sockets from holding the worker open.
+ */
+let admin: { promise: Promise<Db>; closed: boolean } | undefined;
+
+function postgresAdmin(): Promise<Db> {
+  if (admin?.closed) return Promise.reject(new Error('The Postgres admin connection for this test worker is closed.'));
+  admin ??= {
+    promise: createDatabase({ databaseUrl: postgresBaseUrl(), allowExitOnIdle: true }).catch((error: unknown) => {
+      admin = undefined;
+      throw error;
+    }),
+    closed: false,
+  };
+  return admin.promise;
+}
+
+process.once('beforeExit', () => {
+  const current = admin;
+  if (!current) return;
+  current.closed = true;
+  void current.promise.then((db) => db.close()).catch(() => undefined);
+});
+
 /**
  * Postgres test isolation: every harness gets its own schema (selected through the
  * connection `search_path`) instead of dropping `public`. Parallel files, leftover pools,
@@ -73,11 +103,10 @@ function withSearchPath(url: string, schema: string): string {
 
 /** Fresh, empty Postgres schema with no migrations applied. */
 export async function createEmptyPostgresDb(): Promise<Db> {
-  const baseUrl = TEST_POSTGRES_URL ?? 'postgres://curio:curio@localhost:55432/curio_test';
+  const baseUrl = postgresBaseUrl();
   const schema = uniqueSchema();
-  const admin = await createDatabase({ databaseUrl: baseUrl });
-  await admin.exec(`CREATE SCHEMA ${schema}`);
-  await admin.close();
+  const adminDb = await postgresAdmin();
+  await adminDb.exec(`CREATE SCHEMA ${schema}`);
   const db = await createDatabase({ databaseUrl: withSearchPath(baseUrl, schema) });
   schemaByDb.set(db, schema);
   return db;
@@ -89,13 +118,35 @@ export async function closeTestDb(db: Db): Promise<void> {
   await db.close();
   if (!schema) return;
   schemaByDb.delete(db);
-  const baseUrl = TEST_POSTGRES_URL ?? 'postgres://curio:curio@localhost:55432/curio_test';
-  const admin = await createDatabase({ databaseUrl: baseUrl });
-  try {
-    await admin.exec(`DROP SCHEMA IF EXISTS ${schema} CASCADE`);
-  } finally {
-    await admin.close();
-  }
+  const current = admin;
+  // A worker that is already shutting down has closed the shared pool; nothing left to drop.
+  if (!current || current.closed) return;
+  const adminDb = await current.promise;
+  await adminDb.exec(`DROP SCHEMA IF EXISTS ${schema} CASCADE`);
+}
+
+/**
+ * Migrated SQLite template, serialized once per worker process. Every harness starts from
+ * this snapshot: schema and `_migrations` are identical to a fresh boot, but the 40+ files
+ * are not replayed (and not re-read from disk) per test.
+ */
+let sqliteTemplatePromise: Promise<Buffer> | undefined;
+
+function sqliteTemplate(): Promise<Buffer> {
+  sqliteTemplatePromise ??= (async () => {
+    const template = await createDatabase({ sqlitePath: ':memory:' });
+    try {
+      await runMigrations(template);
+      if (!template.serialize) throw new Error('SQLite database cannot be serialized for the test template.');
+      return template.serialize();
+    } finally {
+      await template.close();
+    }
+  })().catch((error: unknown) => {
+    sqliteTemplatePromise = undefined;
+    throw error;
+  });
+  return sqliteTemplatePromise;
 }
 
 export async function createTestDb(dialect?: 'sqlite' | 'postgres'): Promise<Db> {
@@ -105,9 +156,7 @@ export async function createTestDb(dialect?: 'sqlite' | 'postgres'): Promise<Db>
     await runMigrations(db);
     return db;
   }
-  const db = await createDatabase({ sqlitePath: ':memory:' });
-  await runMigrations(db);
-  return db;
+  return createDatabase({ sqliteInitialData: await sqliteTemplate() });
 }
 
 export interface Harness {
