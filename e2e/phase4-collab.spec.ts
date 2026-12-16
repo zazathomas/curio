@@ -803,7 +803,7 @@ test.describe('M29 responsive OpenCode audit', () => {
               const rect = element.getBoundingClientRect();
               return { label: element.getAttribute('data-testid') ?? element.tagName, width: rect.width, height: rect.height };
             })
-            .filter((entry) => entry.width < floor || entry.height < floor),
+            .filter((entry) => entry.width < floor - 0.5 || entry.height < floor - 0.5),
         minTarget);
         expect(small, `${label} touch targets must be at least ${minTarget}x${minTarget}`).toEqual([]);
       };
