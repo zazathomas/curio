@@ -2027,7 +2027,7 @@ export function AdminPage({ me }: AdminPageProps) {
           </p>
         ) : null}
 
-        <HorizontalScrollContainer data-testid="audit-table" aria-label="Audit log table">
+        <HorizontalScrollContainer className="mt-3" data-testid="audit-table" aria-label="Audit log table">
           <table className="console-table">
             <thead>
               <tr>
@@ -2086,7 +2086,7 @@ export function AdminPage({ me }: AdminPageProps) {
                     <tr className="bg-[var(--color-surface-weak)]" data-testid="audit-detail-row">
                       <td colSpan={7}>
                         <p className="console-kpi-label">details_json</p>
-                        <pre className="console-command mt-1 max-h-56 overflow-auto p-2 text-xs">
+                        <pre className="mt-1 max-h-56 overflow-auto console-command p-2 text-xs">
                           {entry.details ? JSON.stringify(entry.details, null, 2) : 'null'}
                         </pre>
                         <p className="console-kpi-label mt-2">prev_hash</p>

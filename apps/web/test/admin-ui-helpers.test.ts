@@ -319,14 +319,17 @@ describe('UserEmailPicker ARIA combobox contract', () => {
 
 describe('SectionJumpNav sticky scroll-spy contract', () => {
   const source = read('src/components/SectionJumpNav.tsx');
+  const consoleCss = read('src/pages/console.css');
 
   it('is a sticky, labelled bar of real in-page links', () => {
-    expect(source).toMatch(/className=\{`sticky top-0 z-20 /);
+    expect(source).toMatch(/className=\{`console-jump /);
+    expect(consoleCss).toMatch(/\.console-jump\s*\{[\s\S]*?position:\s*sticky;[\s\S]*?top:\s*0;[\s\S]*?z-index:\s*20;/);
     expect(source).toContain('<nav');
     expect(source).toContain('aria-label={ariaLabel}');
     expect(source).toContain('href={`#${item.id}`}');
     expect(source).toContain("aria-current={active ? 'location' : undefined}");
-    expect(source).toContain('bg-[var(--color-ink)] font-medium text-[var(--color-ink-inverted)]');
+    expect(source).toContain("console-jump-link${active ? ' is-active' : ''}");
+    expect(consoleCss).toMatch(/\.console-jump-link\.is-active\s*\{[\s\S]*?background:\s*var\(--color-tint\)/);
   });
 
   it('tracks the active section with an IntersectionObserver and the URL hash', () => {
