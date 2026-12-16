@@ -3,7 +3,7 @@
  * app wiring, and graceful shutdown.
  */
 
-import { Hono } from 'hono';
+import { Hono, type Context } from 'hono';
 import { serveStatic } from '@hono/node-server/serve-static';
 import { fileURLToPath } from 'node:url';
 import { readFile } from 'node:fs/promises';
@@ -231,6 +231,18 @@ export async function createApp(options: CreateAppOptions): Promise<CurioApp> {
   const ownsDb = options.db === undefined;
   // Resolved per app (not at import time) so tests can point WEB_DIST_PATH at a fixture.
   const webDist = process.env.WEB_DIST_PATH ?? defaultWebDist;
+  // Non-dev builds serve a stable index.html; cache it per app so every navigation does not
+  // touch the filesystem. Development keeps reading the file so edits appear on reload.
+  let cachedSpaHtml: string | null = null;
+  const loadSpaHtml = async (): Promise<string> => {
+    if (config.NODE_ENV !== 'development') {
+      if (cachedSpaHtml !== null) return cachedSpaHtml;
+      const html = await readFile(path.join(webDist, 'index.html'), 'utf8');
+      cachedSpaHtml = html;
+      return html;
+    }
+    return readFile(path.join(webDist, 'index.html'), 'utf8');
+  };
   const db =
     options.db ??
     (await createDatabase({
@@ -898,6 +910,31 @@ export async function createApp(options: CreateAppOptions): Promise<CurioApp> {
 
   // Web application (WEB-1..WEB-8): static assets + SPA deep-link fallback.
   // Only our own bundle is ever served as text/html from BASE_URL.
+  const serveSpaShell = async (c: Context<AppEnv>) => {
+    // RENDER_ORIGIN only ever serves render documents, the vendor bundle, and build assets;
+    // its catch-all must never return the app shell (RD-2).
+    if (c.get('isRenderHost') || !servesSpaShell(c.req.path)) {
+      return c.json({ error: 'not_found' }, 404);
+    }
+    try {
+      const html = await loadSpaHtml();
+      c.header('Content-Type', 'text/html; charset=utf-8');
+      c.header('Cache-Control', 'no-store');
+      return c.body(html);
+    } catch {
+      return c.json(
+        {
+          error: 'web_build_missing',
+          message: 'The web app has not been built. Run `pnpm --filter @curio/web build` (or `pnpm build`).',
+        },
+        503,
+      );
+    }
+  };
+  // Root and the literal index path use the same cached shell rather than serveStatic's
+  // uncached index.html fallback, keeping Cache-Control: no-store on every navigation.
+  app.get('/', serveSpaShell);
+  app.get('/index.html', serveSpaShell);
   app.use(
     '/*',
     serveStatic({
@@ -920,27 +957,7 @@ export async function createApp(options: CreateAppOptions): Promise<CurioApp> {
       },
     }),
   );
-  app.get('*', async (c) => {
-    // RENDER_ORIGIN only ever serves render documents, the vendor bundle, and build assets;
-    // its catch-all must never return the app shell (RD-2).
-    if (c.get('isRenderHost') || !servesSpaShell(c.req.path)) {
-      return c.json({ error: 'not_found' }, 404);
-    }
-    try {
-      const html = await readFile(path.join(webDist, 'index.html'), 'utf8');
-      c.header('Content-Type', 'text/html; charset=utf-8');
-      c.header('Cache-Control', 'no-store');
-      return c.body(html);
-    } catch {
-      return c.json(
-        {
-          error: 'web_build_missing',
-          message: 'The web app has not been built. Run `pnpm --filter @curio/web build` (or `pnpm build`).',
-        },
-        503,
-      );
-    }
-  });
+  app.get('*', serveSpaShell);
 
   app.notFound((c) => c.json({ error: 'not_found' }, 404));
   app.onError((err, c) => {
