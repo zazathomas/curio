@@ -407,6 +407,12 @@ html.curio-focus .workspace-shell[data-reader-fill='viewport'] {
   height: 100dvh;
 }
 
+/* Focus mode is edge to edge: the adaptive contrast ring and shadow never frame the canvas. */
+html.curio-focus .workspace-reader[data-reader-fill] .workspace-canvas[data-edge] > :last-child {
+  outline: 0;
+  box-shadow: none;
+}
+
 /* HTML / React: the running app is always edge to edge and borderless, with no chrome above it;
    Focus mode additionally removes the toolbar. */
 .workspace-reader[data-reader-type='text/html'],

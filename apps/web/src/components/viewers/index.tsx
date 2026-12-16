@@ -744,10 +744,31 @@ function MarkdownReadOnlySurface({ content }: { content: string }) {
   );
 }
 
+/**
+ * True while the nearest artifact reader is viewport-filled. The slide stage then scales with
+ * `contain`, so the deck's gradient reaches the viewport bottom without pushing the controls,
+ * filmstrip or notes off the page.
+ */
+function useReaderViewportFill(ref: { readonly current: HTMLElement | null }): boolean {
+  const [filled, setFilled] = useState(false);
+  useEffect(() => {
+    const reader = ref.current?.closest<HTMLElement>('.workspace-reader[data-reader-fill]');
+    if (!reader) return;
+    const sync = (): void => setFilled(reader.dataset.readerFill === 'viewport');
+    sync();
+    if (typeof MutationObserver === 'undefined') return;
+    const observer = new MutationObserver(sync);
+    observer.observe(reader, { attributeFilter: ['data-reader-fill'] });
+    return () => observer.disconnect();
+  }, [ref]);
+  return filled;
+}
+
 function SlidesReadOnlyViewer({ content }: { content: string }) {
   const slides = useMemo(() => splitSlides(content), [content]);
   const [index, setIndex] = useState(1);
   const { targetRef, presenting, start, stop } = useSlidePresenter();
+  const viewportFill = useReaderViewportFill(targetRef);
 
   const clampedIndex = Math.min(Math.max(index, 1), slides.length);
   const current = slides[clampedIndex - 1] ?? slides[0] ?? { index: 1, markdown: '', notes: '' };
@@ -801,7 +822,11 @@ function SlidesReadOnlyViewer({ content }: { content: string }) {
       {...(presenting ? { role: 'dialog', 'aria-modal': true, 'aria-label': 'Presentation' } : {})}
     >
       <div {...swipe} className="touch-swipe slides-reader-page slides-deck__stage">
-        <SlideCanvas index={current.index} contentKey={current.markdown} fit={presenting ? 'contain' : 'width'}>
+        <SlideCanvas
+          index={current.index}
+          contentKey={current.markdown}
+          fit={presenting || viewportFill ? 'contain' : 'width'}
+        >
           <MarkdownViewer slide content={withMathPlaceholders(current.markdown)} />
         </SlideCanvas>
       </div>

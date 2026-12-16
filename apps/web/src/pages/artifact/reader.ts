@@ -11,11 +11,12 @@ import type { CommentView } from '../../lib/api';
  * How the reader canvas fills the page for an artifact type.
  *
  * - `viewport`: the canvas is exactly the space below the toolbar (no page scroll). Running
- *   apps (HTML/React) render edge to edge; Mermaid, read-only Excalidraw and spreadsheet grids
- *   fit their content into it, centered, and scroll inside it when it overflows.
+ *   apps (HTML/React) render edge to edge; Mermaid, SVG artboards, read-only Excalidraw, slide
+ *   decks and spreadsheet grids fit their content into it, centered, and scroll inside it when
+ *   it overflows.
  * - `page`: document-like viewers paint their background at least to the bottom of the page
  *   and grow with their content, so the page scrolls as one continuous surface.
- * - `undefined`: the viewer keeps its own layout (slides, SVG, edit surfaces).
+ * - `undefined`: the viewer keeps its own layout (edit surfaces and split source).
  */
 export type ReaderFill = 'viewport' | 'page';
 
@@ -38,6 +39,11 @@ export function readerFillMode(
   // and row numbers, instead of growing the page and scrolling the sticky chrome away.
   if (type === 'text/csv') return 'viewport';
   if (type === 'application/vnd.curio.mermaid') return 'viewport';
+  // SVG artboards and slide decks fill the viewport too, so their own background reaches the
+  // bottom of the page; their edit surfaces and split source keep the viewer layout.
+  if (type === 'image/svg+xml' || type === 'application/vnd.curio.slides') {
+    return options.editing ? undefined : 'viewport';
+  }
   if (type === 'application/vnd.excalidraw+json') return options.editing ? undefined : 'viewport';
   return PAGE_FILL_TYPES.has(type) ? 'page' : undefined;
 }

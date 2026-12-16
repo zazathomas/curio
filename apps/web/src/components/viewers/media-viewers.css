@@ -136,6 +136,25 @@
   max-width: 100%;
 }
 
+/* Artifact workspace: the SVG artboard is the visible canvas below the toolbar, so the warm
+   dotted grid reaches the bottom of the page and the drawing is fitted inside it. */
+.workspace-reader[data-reader-fill='viewport'] .diagram-canvas--svg {
+  flex: 1 1 auto;
+  min-width: 0;
+  min-height: 0;
+  width: 100%;
+  max-width: 100%;
+  grid-template-columns: minmax(0, 1fr);
+  grid-template-rows: minmax(0, 1fr);
+}
+
+/* The 70vh cap belongs to the standalone card; inside the filled canvas the artboard's own
+   single-cell grid is the ceiling, so the drawing scales to the available height. */
+.workspace-reader[data-reader-fill='viewport'] .diagram-canvas--svg img {
+  max-height: 100%;
+  max-width: 100%;
+}
+
 /* -------------------------------------------------------------------------- */
 /* Excel-style CSV spreadsheet (CsvViewer & CsvGridEditor)                    */
 /* -------------------------------------------------------------------------- */
@@ -675,6 +694,11 @@ html.curio-focus .workspace-reader[data-reader-fill] :is(.csv-sheet, .diagram-ca
     background: #ffffff !important;
     background-image: none !important;
     border: 0 !important;
+  }
+
+  /* Print owns the page height: the filled artboard stops flexing and keeps its natural box. */
+  .workspace-reader[data-reader-fill='viewport'] .diagram-canvas--svg {
+    flex: 0 0 auto;
   }
 
   .diagram-dots-overlay,

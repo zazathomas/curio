@@ -27,27 +27,34 @@ const baseLiveReload = {
 };
 
 describe('reader canvas fill', () => {
-  it('fills the viewport for apps, fitted diagrams and scrollable sheets, the page for documents', () => {
+  it('fills the viewport for apps, diagrams, slides and scrollable sheets, the page for documents', () => {
     expect(readerFillMode('text/html')).toBe('viewport');
     expect(readerFillMode('application/vnd.curio.react')).toBe('viewport');
     expect(readerFillMode('application/vnd.curio.mermaid')).toBe('viewport');
     expect(readerFillMode('application/vnd.excalidraw+json')).toBe('viewport');
     // Spreadsheets scroll inside the canvas in both modes, keeping their chrome pinned.
     expect(readerFillMode('text/csv')).toBe('viewport');
+    // SVG artboards and slide decks paint their own background to the bottom of the viewport.
+    expect(readerFillMode('image/svg+xml')).toBe('viewport');
+    expect(readerFillMode('application/vnd.curio.slides')).toBe('viewport');
     for (const type of ['text/plain', 'text/markdown', 'application/json', 'application/vnd.curio.code', 'application/vnd.curio.board+json']) {
       expect(readerFillMode(type)).toBe('page');
     }
-    // Slides and SVG keep their own layout.
-    expect(readerFillMode('application/vnd.curio.slides')).toBeUndefined();
-    expect(readerFillMode('image/svg+xml')).toBeUndefined();
     expect(readerFillMode(null)).toBeUndefined();
   });
 
-  it('falls back to the viewer layout for split source, browser checks and whiteboard editing', () => {
+  it('falls back to the viewer layout for split source, browser checks and edit surfaces', () => {
     expect(readerFillMode('text/html', { rawOpen: true })).toBeUndefined();
     expect(readerFillMode('text/csv', { rawOpen: true })).toBeUndefined();
+    expect(readerFillMode('image/svg+xml', { rawOpen: true })).toBeUndefined();
+    expect(readerFillMode('application/vnd.curio.slides', { rawOpen: true })).toBeUndefined();
     expect(readerFillMode('text/html', { checksOpen: true })).toBeUndefined();
+    expect(readerFillMode('image/svg+xml', { checksOpen: true })).toBeUndefined();
+    expect(readerFillMode('application/vnd.curio.slides', { checksOpen: true })).toBeUndefined();
     expect(readerFillMode('application/vnd.excalidraw+json', { editing: true })).toBeUndefined();
+    // The slides editor keeps the collab surface's own layout instead of the fitted deck.
+    expect(readerFillMode('application/vnd.curio.slides', { editing: true })).toBeUndefined();
+    expect(readerFillMode('image/svg+xml', { editing: true })).toBeUndefined();
     expect(readerFillMode('text/csv', { editing: true })).toBe('viewport');
   });
 });
