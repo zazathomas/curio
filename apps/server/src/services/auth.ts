@@ -17,6 +17,71 @@ import { hashToken, randomToken, safeEqualHex, uuid } from './crypto.js';
 import type { EmailService } from './email.js';
 import { emailRequiresSso, type PolicyService } from './policy.js';
 import type { Broker } from './broker.js';
+import type { GroupService } from './groups.js';
+import { extractOidcGroupClaim, filterOidcGroupNames } from './oidcGroups.js';
+
+const FORBIDDEN_CLAIM_SEGMENTS = new Set(['__proto__', 'constructor', 'prototype']);
+const PROTECTED_IDENTITY_CLAIMS = new Set(['email', 'email_verified', 'sub', 'name']);
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  if (typeof value !== 'object' || value === null) return false;
+  const proto = Object.getPrototypeOf(value);
+  return proto === Object.prototype || proto === null;
+}
+
+function readClaimValue(claims: Record<string, unknown>, claimPath: string): unknown {
+  if (FORBIDDEN_CLAIM_SEGMENTS.has(claimPath)) return undefined;
+  if (Object.prototype.hasOwnProperty.call(claims, claimPath)) return claims[claimPath];
+  const segments = claimPath.split('.');
+  if (segments.some((segment) => FORBIDDEN_CLAIM_SEGMENTS.has(segment))) return undefined;
+  let current: unknown = claims;
+  for (const segment of segments) {
+    if (!isPlainObject(current) || !Object.prototype.hasOwnProperty.call(current, segment)) {
+      return undefined;
+    }
+    current = current[segment];
+  }
+  return current;
+}
+
+/**
+ * Inject a UserInfo-derived group claim into a copy of the ID token claims. Never touches
+ * `email`, `email_verified`, `sub`, or `name`, even when the configured claim key collides
+ * with one of those identity claims.
+ */
+function injectGroupClaim(
+  claims: Record<string, unknown>,
+  claimPath: string,
+  value: unknown,
+): Record<string, unknown> {
+  if (FORBIDDEN_CLAIM_SEGMENTS.has(claimPath)) return claims;
+  const exact = Object.prototype.hasOwnProperty.call(claims, claimPath);
+  if (PROTECTED_IDENTITY_CLAIMS.has(claimPath)) return claims;
+  const segments = claimPath.split('.');
+  if (segments.some((segment) => FORBIDDEN_CLAIM_SEGMENTS.has(segment))) return claims;
+  if (!exact && PROTECTED_IDENTITY_CLAIMS.has(segments[0] as string)) return claims;
+
+  const copy: Record<string, unknown> = { ...claims };
+  if (exact || segments.length === 1) {
+    copy[claimPath] = value;
+    return copy;
+  }
+  let target = copy;
+  let source: unknown = claims;
+  for (let i = 0; i < segments.length - 1; i++) {
+    const segment = segments[i] as string;
+    const sourceChild =
+      isPlainObject(source) && Object.prototype.hasOwnProperty.call(source, segment)
+        ? source[segment]
+        : undefined;
+    const child: Record<string, unknown> = isPlainObject(sourceChild) ? { ...sourceChild } : {};
+    target[segment] = child;
+    target = child;
+    source = sourceChild;
+  }
+  target[segments[segments.length - 1] as string] = value;
+  return copy;
+}
 
 export type MagicLinkPurpose = 'signin' | 'invite' | 'alias';
 
@@ -90,6 +155,8 @@ export class AuthService {
   private localDevUser: User | null = null;
   /** Wired after construction (the broker is built later in createApp); closes live streams on revocation. */
   private broker: Broker | null = null;
+  /** Wired after construction (groups are built later in createApp); syncs OIDC memberships on login. */
+  private groups: GroupService | null = null;
 
   constructor(
     private readonly repo: Repo,
@@ -102,6 +169,10 @@ export class AuthService {
 
   setBroker(broker: Broker): void {
     this.broker = broker;
+  }
+
+  setGroups(groups: GroupService): void {
+    this.groups = groups;
   }
 
   /** AUTH-7: a magic link may never stand in for SSO on an SSO-only domain. */
@@ -452,7 +523,7 @@ export class AuthService {
     const nonce = client.randomNonce();
     const url = client.buildAuthorizationUrl(config, {
       redirect_uri: `${this.config.baseUrl}/auth/oidc/callback`,
-      scope: 'openid email profile',
+      scope: this.config.oidcScopes,
       code_challenge: codeChallenge,
       code_challenge_method: 'S256',
       state,
@@ -485,6 +556,31 @@ export class AuthService {
       // SAFETY: IDToken is a JWT payload (string-keyed claims object); the fields we read
       // (email, email_verified, name) are re-validated below before use.
       claims = (tokens.claims() ?? {}) as unknown as Record<string, unknown>;
+      const claimPath = this.config.OIDC_GROUP_CLAIM;
+      const userinfoEndpoint = config.serverMetadata().userinfo_endpoint;
+      if (
+        this.config.oidcGroupsEnabled &&
+        this.config.OIDC_FETCH_USERINFO &&
+        extractOidcGroupClaim(claims, claimPath).found === false &&
+        typeof tokens.access_token === 'string' &&
+        tokens.access_token.length > 0 &&
+        typeof claims.sub === 'string' &&
+        claims.sub.length > 0 &&
+        typeof userinfoEndpoint === 'string' &&
+        userinfoEndpoint.length > 0
+      ) {
+        try {
+          const userinfo = await client.fetchUserInfo(config, tokens.access_token, claims.sub);
+          const info = userinfo as unknown as Record<string, unknown>;
+          if (extractOidcGroupClaim(info, claimPath).found) {
+            const value = readClaimValue(info, claimPath);
+            if (value !== undefined) claims = injectGroupClaim(claims, claimPath, value);
+          }
+        } catch (error) {
+          this.logger.warn('oidc_userinfo_failed', { message: (error as Error).message });
+          return { ok: false, reason: 'userinfo_failed' };
+        }
+      }
     } catch (error) {
       this.logger.warn('oidc_callback_failed', { message: (error as Error).message });
       return { ok: false, reason: 'invalid_grant' };
@@ -503,6 +599,30 @@ export class AuthService {
     const displayName = typeof claims.name === 'string' ? claims.name : null;
     const user = await this.provisionUser(email, displayName);
     if (user.deactivatedAt !== null) return { ok: false, reason: 'deactivated' };
+    if (this.config.oidcGroupsEnabled && this.groups) {
+      const extracted = extractOidcGroupClaim(claims, this.config.OIDC_GROUP_CLAIM);
+      if (extracted.invalidType) {
+        this.logger.warn('oidc_group_claim_invalid_type', {
+          skipped_non_string: extracted.skippedNonString,
+        });
+      } else if (extracted.skippedNonString > 0) {
+        this.logger.warn('oidc_group_claim_non_string_values', {
+          skipped_non_string: extracted.skippedNonString,
+        });
+      }
+      const filtered = filterOidcGroupNames(extracted.values, this.config.oidcGroupPatterns);
+      if (filtered.skippedInvalid > 0) {
+        this.logger.warn('oidc_group_names_invalid', {
+          skipped_invalid: filtered.skippedInvalid,
+          skipped_unmatched: filtered.skippedUnmatched,
+        });
+      }
+      await this.groups.syncOidcMemberships(user, filtered.matched, {
+        ip: meta.ip ?? null,
+        userAgent: meta.userAgent ?? null,
+        sessionId: null,
+      });
+    }
     const emails = await this.repo.allEmailsForUser(user.id);
     await this.repo.activateGrantsForEmails(emails, Date.now());
     await this.repo.activateFolderGrantsForEmails(emails, Date.now());

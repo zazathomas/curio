@@ -397,6 +397,7 @@ export async function createApp(options: CreateAppOptions): Promise<CurioApp> {
   const storage = new StorageService({ repo, policy, logger });
   const collab = new CollabService({ repo, policy, broker, logger, config });
   const groups = new GroupService({ repo, broker, policy, logger });
+  auth.setGroups(groups);
   const admin = new AdminService({
     repo,
     policy,
