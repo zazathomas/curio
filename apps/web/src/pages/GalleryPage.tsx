@@ -442,8 +442,9 @@ export function GalleryPage({ me, baseUrl }: PageProps) {
   const [grantEmail, setGrantEmail] = useState('');
   const [grantRole, setGrantRole] = useState('viewer');
   const [sharingChanged, setSharingChanged] = useState(false);
-  // Starts true so an authenticated mount shows the skeleton instead of flashing ScopeEmptyState.
-  const [loading, setLoading] = useState(true);
+  // Starts true only for authenticated mounts so the first fetch shows the skeleton instead of
+  // flashing ScopeEmptyState; unauthenticated views never get stuck on a skeleton.
+  const [loading, setLoading] = useState(() => Boolean(me?.authenticated));
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [creating, setCreating] = useState(false);
@@ -463,6 +464,8 @@ export function GalleryPage({ me, baseUrl }: PageProps) {
   const starredCountRef = useRef<number | null>(null);
   const itemsRef = useRef<ArtifactSummary[]>([]);
   itemsRef.current = items;
+  const foldersRef = useRef<FolderView[]>(folders);
+  foldersRef.current = folders;
 
   /* UI-UX U4: persisted grid/table view toggle. */
   const [view, setView] = useState<GalleryView>(() => readGalleryView());
@@ -617,7 +620,10 @@ export function GalleryPage({ me, baseUrl }: PageProps) {
 
   const load = useCallback(
     async () => {
-      if (!me?.authenticated) return;
+      if (!me?.authenticated) {
+        setLoading(false);
+        return;
+      }
       const seq = ++loadSeqRef.current;
       setLoading(true);
       setError(null);
@@ -837,8 +843,8 @@ export function GalleryPage({ me, baseUrl }: PageProps) {
 
   const dropArtifactToFolder = useCallback(
     async (slug: string, folderId: string | null): Promise<void> => {
-      const artifact = items.find((item) => item.slug === slug);
-      const target = folderId ? folders.find((folder) => folder.id === folderId) : null;
+      const artifact = itemsRef.current.find((item) => item.slug === slug);
+      const target = folderId ? foldersRef.current.find((folder) => folder.id === folderId) : null;
       setError(null);
       try {
         await api.moveToFolder(slug, folderId);
@@ -853,7 +859,7 @@ export function GalleryPage({ me, baseUrl }: PageProps) {
         setError(message);
       }
     },
-    [items, folders, toast, announce, loadFolders, load],
+    [toast, announce, loadFolders, load],
   );
 
   const dropFolderToParent = async (folderId: string, parentId: string | null): Promise<void> => {
