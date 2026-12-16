@@ -358,6 +358,25 @@ describe('OIDC UserInfo fallback', () => {
     }
   });
 
+  it('injects dotted literal UserInfo claim keys without splitting them into nested objects', async () => {
+    harness = await createOidcHarness({
+      OIDC_GROUP_PATTERNS: 'eng-*',
+      OIDC_GROUP_CLAIM: 'https://example.com/groups',
+    });
+    oidcMock.userinfo = { 'https://example.com/groups': ['eng-dotted-literal'] };
+    const result = await callbackWithClaims(harness, {
+      sub: 'sub-dotted',
+      email: 'dotted-literal@example.com',
+      email_verified: true,
+    });
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(oidcMock.fetchCalls).toHaveLength(1);
+    expect((await harness.repo.listGroupsForUser(result.user.id)).map((group) => group.name)).toEqual([
+      'eng-dotted-literal',
+    ]);
+  });
+
   it('never overwrites identity claims when the configured group claim key collides', async () => {
     harness = await createOidcHarness({
       OIDC_GROUP_PATTERNS: '*',

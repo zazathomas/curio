@@ -54,33 +54,10 @@ function injectGroupClaim(
   claimPath: string,
   value: unknown,
 ): Record<string, unknown> {
-  if (FORBIDDEN_CLAIM_SEGMENTS.has(claimPath)) return claims;
-  const exact = Object.prototype.hasOwnProperty.call(claims, claimPath);
-  if (PROTECTED_IDENTITY_CLAIMS.has(claimPath)) return claims;
-  const segments = claimPath.split('.');
-  if (segments.some((segment) => FORBIDDEN_CLAIM_SEGMENTS.has(segment))) return claims;
-  if (!exact && PROTECTED_IDENTITY_CLAIMS.has(segments[0] as string)) return claims;
-
-  const copy: Record<string, unknown> = { ...claims };
-  if (exact || segments.length === 1) {
-    copy[claimPath] = value;
-    return copy;
+  if (FORBIDDEN_CLAIM_SEGMENTS.has(claimPath) || PROTECTED_IDENTITY_CLAIMS.has(claimPath)) {
+    return claims;
   }
-  let target = copy;
-  let source: unknown = claims;
-  for (let i = 0; i < segments.length - 1; i++) {
-    const segment = segments[i] as string;
-    const sourceChild =
-      isPlainObject(source) && Object.prototype.hasOwnProperty.call(source, segment)
-        ? source[segment]
-        : undefined;
-    const child: Record<string, unknown> = isPlainObject(sourceChild) ? { ...sourceChild } : {};
-    target[segment] = child;
-    target = child;
-    source = sourceChild;
-  }
-  target[segments[segments.length - 1] as string] = value;
-  return copy;
+  return { ...claims, [claimPath]: value };
 }
 
 export type MagicLinkPurpose = 'signin' | 'invite' | 'alias';
