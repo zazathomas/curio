@@ -999,6 +999,7 @@ export function BoardViewer({
             value={assigneeFilter}
             onChange={(val) => setAssigneeFilter(val)}
             data-testid="board-assignee-filter"
+            size="sm"
             options={[
               { value: 'all', label: 'All assignees' },
               { value: 'agents', label: 'Agents (@)' },
@@ -1012,6 +1013,7 @@ export function BoardViewer({
             value={priorityFilter}
             onChange={(val) => setPriorityFilter(val as 'all' | BoardPriority)}
             data-testid="board-priority-filter"
+            size="sm"
             options={[
               { value: 'all', label: 'All priorities' },
               { value: 'urgent', label: 'Urgent' },
@@ -1026,6 +1028,7 @@ export function BoardViewer({
             value={typeFilter}
             onChange={(val) => setTypeFilter(val as 'all' | BoardCardType)}
             data-testid="board-type-filter"
+            size="sm"
             options={[
               { value: 'all', label: 'All types' },
               { value: 'epic', label: 'Epic' },
@@ -1039,7 +1042,7 @@ export function BoardViewer({
               type="button"
               onClick={clearFilters}
               data-testid="board-clear-filters"
-              className="border border-[var(--color-line-strong)] bg-[var(--color-surface)] px-2 py-1 font-mono text-[11px] text-[var(--color-ink)] hover:bg-[var(--color-surface-hover)]"
+              className="curio-control-sm inline-flex items-center border border-[var(--color-line-strong)] bg-[var(--color-surface)] px-2 py-1 font-mono text-[11px] text-[var(--color-ink)] hover:bg-[var(--color-surface-hover)]"
             >
               Clear filters
             </button>
@@ -2324,6 +2327,7 @@ function CardDetailDrawer({
                   value={cType}
                   data-testid="board-card-type-select"
                   onChange={(val) => handleTypeChange(val as BoardCardType)}
+                  size="sm"
                   options={[
                     { value: 'epic', label: 'Epic' },
                     { value: 'task', label: 'Task' },
@@ -2340,6 +2344,7 @@ function CardDetailDrawer({
                   aria-label="Card status"
                   value={card.column_id}
                   onChange={(val) => commitWithDrafts({ column_id: val })}
+                  size="sm"
                   options={[
                     ...(!columnById.has(card.column_id)
                       ? [{ value: card.column_id, label: `Unassigned (${card.column_id})` }]
@@ -2359,6 +2364,7 @@ function CardDetailDrawer({
                   onChange={(val) =>
                     commitWithDrafts({ priority: (val || null) as BoardPriority | null })
                   }
+                  size="sm"
                   options={[
                     { value: '', label: 'None' },
                     { value: 'urgent', label: 'Urgent' },
@@ -2381,6 +2387,7 @@ function CardDetailDrawer({
                     value={card.parent_id ?? ''}
                     data-testid="board-card-parent-select"
                     onChange={(val) => commitWithDrafts({ parent_id: val || null })}
+                    size="sm"
                     options={[
                       { value: '', label: 'None' },
                       ...eligibleParents.map((p) => ({
@@ -2405,7 +2412,7 @@ function CardDetailDrawer({
                     setAssigneeDraft(e.target.value);
                   }}
                   placeholder="@pi-sec or teammate@company.com"
-                  className="mt-1 w-full border border-[var(--color-line-strong)] bg-[var(--color-surface)] px-2 py-1.5 font-mono text-xs disabled:opacity-70"
+                  className="curio-control-sm mt-1 w-full border border-[var(--color-line-strong)] bg-[var(--color-surface)] px-2 py-1.5 font-mono text-xs disabled:opacity-70"
                 />
                 <datalist id="curio-connected-agents">
                   {(connectedAgents ?? EMPTY_AGENTS).map((a) => (
@@ -2499,7 +2506,7 @@ function CardDetailDrawer({
                     e.preventDefault();
                     handleAddTag();
                   }}
-                  className="mt-2 flex gap-1.5"
+                  className="mt-2 flex items-center gap-1.5"
                 >
                   <input
                     type="text"
@@ -2512,12 +2519,12 @@ function CardDetailDrawer({
                     }}
                     placeholder="Add tag (e.g. security)…"
                     data-testid="board-add-tag-input"
-                    className="flex-1 border border-[var(--color-line)] px-2 py-1 font-mono text-xs"
+                    className="curio-control-sm flex-1 border border-[var(--color-line)] px-2 py-1 font-mono text-xs"
                   />
                   <button
                     type="submit"
                     data-testid="board-add-tag-submit"
-                    className="border border-[var(--color-line-strong)] px-2.5 py-1 text-xs"
+                    className="curio-control-sm inline-flex items-center border border-[var(--color-line-strong)] px-2.5 py-1 text-xs"
                   >
                     Add
                   </button>
@@ -2576,7 +2583,7 @@ function CardDetailDrawer({
                       onAddChild(newChildTitle, activeAssignee ?? undefined);
                       setNewChildTitle('');
                     }}
-                    className="mt-2 flex gap-1.5"
+                    className="mt-2 flex items-center gap-1.5"
                   >
                     <input
                       type="text"
@@ -2587,13 +2594,13 @@ function CardDetailDrawer({
                       onChange={(e) => setNewChildTitle(e.target.value)}
                       placeholder={cType === 'epic' ? 'Add task to epic…' : 'Add subtask…'}
                       data-testid="board-add-child-input"
-                      className="flex-1 border border-[var(--color-line)] px-2 py-1 text-xs disabled:opacity-50"
+                      className="curio-control-sm flex-1 border border-[var(--color-line)] px-2 py-1 text-xs disabled:opacity-50"
                     />
                     <button
                       type="submit"
                       disabled={atCardLimit || !newChildTitle.trim()}
                       data-testid="board-add-child-submit"
-                      className="border border-[var(--color-line-strong)] px-2.5 py-1 text-xs disabled:opacity-50"
+                      className="curio-control-sm inline-flex items-center border border-[var(--color-line-strong)] px-2.5 py-1 text-xs disabled:opacity-50"
                     >
                       Add
                     </button>
@@ -2651,7 +2658,7 @@ function CardDetailDrawer({
                     e.preventDefault();
                     void handleAddLink();
                   }}
-                  className="mt-2 flex gap-1.5"
+                  className="mt-2 flex items-center gap-1.5"
                 >
                   <input
                     type="text"
@@ -2665,13 +2672,13 @@ function CardDetailDrawer({
                     }}
                     placeholder="curio://artifact-slug"
                     data-testid="board-add-link-input"
-                    className="flex-1 border border-[var(--color-line)] px-2 py-1 font-mono text-xs disabled:opacity-60"
+                    className="curio-control-sm flex-1 border border-[var(--color-line)] px-2 py-1 font-mono text-xs disabled:opacity-60"
                   />
                   <button
                     type="submit"
                     disabled={validatingLink}
                     data-testid="board-add-link-submit"
-                    className="border border-[var(--color-line-strong)] px-2.5 py-1 text-xs disabled:opacity-60"
+                    className="curio-control-sm inline-flex items-center border border-[var(--color-line-strong)] px-2.5 py-1 text-xs disabled:opacity-60"
                   >
                     {validatingLink ? 'Checking…' : 'Link'}
                   </button>

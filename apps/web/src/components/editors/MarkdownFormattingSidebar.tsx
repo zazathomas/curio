@@ -254,12 +254,12 @@ export function MarkdownFormattingSidebar({
               placeholder="https://example.com"
               aria-label="Link URL"
               data-testid="fmt-link-input"
-              className="min-w-0 flex-1 border border-[var(--color-line)] bg-[var(--color-surface)] px-2 py-1 text-xs"
+              className="curio-control-sm min-w-0 flex-1 border border-[var(--color-line)] bg-[var(--color-surface)] px-2 py-1 text-xs"
             />
             <button
               type="submit"
               data-testid="fmt-link-apply"
-              className="border border-[var(--color-ink)] bg-[var(--color-ink)] px-2 py-1 text-xs text-[var(--color-ink-inverted)]"
+              className="curio-control-sm inline-flex items-center border border-[var(--color-ink)] bg-[var(--color-ink)] px-2 py-1 text-xs text-[var(--color-ink-inverted)]"
             >
               Set
             </button>

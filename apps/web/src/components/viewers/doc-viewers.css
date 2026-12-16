@@ -750,12 +750,20 @@
   flex: 1 1 14rem;
   min-width: 0;
   max-width: 22rem;
-  min-height: 28px;
+  min-height: var(--control-height-sm);
+  height: var(--control-height-sm);
+  box-sizing: border-box;
   padding: 3px 9px;
   border: 1px solid var(--color-line-strong);
   background: var(--color-surface);
   color: var(--color-ink);
   font: 12px var(--font-mono);
+}
+
+.json-tree-bar .snippet-btn {
+  min-height: var(--control-height-sm);
+  height: var(--control-height-sm);
+  box-sizing: border-box;
 }
 
 .json-tree {

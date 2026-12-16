@@ -558,13 +558,13 @@ export function FolderTree({
                 aria-invalid={Boolean(subfolderError)}
                 aria-describedby={subfolderError ? 'subfolder-name-error' : undefined}
                 placeholder="Subfolder name"
-                className={`min-w-0 flex-1 border bg-[var(--color-surface)] px-2 py-1 text-xs ${
+                className={`curio-control-sm min-w-0 flex-1 border bg-[var(--color-surface)] px-2 py-1 text-xs ${
                   subfolderError ? 'border-[var(--color-danger)]' : 'border-[var(--color-line)]'
                 }`}
               />
               <button
                 type="submit"
-                className="border border-[var(--color-line)] px-2 py-1 text-xs hover:bg-[var(--color-surface-hover)]"
+                className="curio-control-sm inline-flex items-center border border-[var(--color-line)] px-2 py-1 text-xs hover:bg-[var(--color-surface-hover)]"
               >
                 Add
               </button>
@@ -652,7 +652,7 @@ export function FolderTree({
           aria-invalid={Boolean(createError)}
           aria-describedby={createError ? 'new-folder-error' : undefined}
           placeholder="New folder name"
-          className={`w-full border px-2 py-1.5 text-sm ${
+          className={`curio-control w-full border px-2 py-1.5 text-sm ${
             createError ? 'border-[var(--color-danger)]' : 'border-[var(--color-line)]'
           }`}
         />
@@ -663,7 +663,7 @@ export function FolderTree({
         ) : null}
         <button
           type="submit"
-          className="w-full border border-[var(--color-line)] px-2 py-1.5 text-sm hover:bg-[var(--color-surface-hover)]"
+          className="btn btn-soft w-full"
         >
           Create folder
         </button>
@@ -697,7 +697,7 @@ export function FolderTree({
               aria-invalid={Boolean(grantError)}
               aria-describedby={grantError ? 'folder-grant-error' : undefined}
               placeholder="teammate@example.com"
-              className={`w-full border px-2 py-1.5 ${
+              className={`curio-control w-full border px-2.5 py-1.5 ${
                 grantError ? 'border-[var(--color-danger)]' : 'border-[var(--color-line)]'
               }`}
             />
@@ -724,7 +724,7 @@ export function FolderTree({
             />
             <button
               type="submit"
-              className="w-full border border-[var(--color-line)] px-2 py-1.5 hover:bg-[var(--color-surface-hover)]"
+              className="btn btn-soft w-full"
             >
               Grant access
             </button>
@@ -752,7 +752,7 @@ export function FolderTree({
           <button
             type="button"
             onClick={() => setPendingDelete(selected)}
-            className="w-full border border-[var(--color-danger)] px-2 py-1.5 text-[var(--color-danger)] hover:bg-[var(--color-danger-soft)]"
+            className="curio-control inline-flex w-full items-center justify-center border border-[var(--color-danger)] px-2 py-1.5 text-[var(--color-danger)] hover:bg-[var(--color-danger-soft)]"
           >
             Delete folder
           </button>
@@ -783,7 +783,7 @@ export function FolderTree({
                   type="button"
                   disabled={deleting}
                   data-testid="delete-folder-cancel"
-                  className="border border-[var(--color-line)] bg-[var(--color-surface)] px-3 py-1.5 text-sm text-[var(--color-ink-soft)] hover:bg-[var(--color-surface-hover)] disabled:opacity-50"
+                  className="btn btn-soft"
                 >
                   Cancel
                 </button>
@@ -793,7 +793,7 @@ export function FolderTree({
                 disabled={deleting}
                 onClick={() => void confirmDelete()}
                 data-testid="delete-folder-confirm"
-                className="border border-[var(--color-danger)] bg-[var(--color-danger)] px-3 py-1.5 text-sm font-medium text-[var(--color-danger-ink)] hover:opacity-90 disabled:opacity-50"
+                className="btn btn-danger"
               >
                 {deleting ? 'Deleting…' : 'Delete folder'}
               </button>

@@ -552,7 +552,7 @@ export function ShareDialog({ artifact, onClose }: ShareDialogProps) {
   /* AUTH-7 delivery override: owners pick it in governance; a non-manager who may still
      override gets the same control beside the invitation instead. */
   const deliveryField = deliverySelectable ? (
-    <div className="share-field">
+    <div className="share-field share-field--wide">
       <label htmlFor="share-delivery">Recipient signs in with</label>
       <CurioSelect
         id="share-delivery"
@@ -909,8 +909,8 @@ export function ShareDialog({ artifact, onClose }: ShareDialogProps) {
                         access immediately.
                       </p>
                       <form className="governance__group-form" noValidate onSubmit={(event) => void inviteGroup(event)}>
-                        <div className="share-field">
-                          <label htmlFor="share-group">Group name</label>
+                        <label htmlFor="share-group">Group name</label>
+                        <div className="governance__group-row">
                           <input
                             id="share-group"
                             value={groupName}
@@ -923,15 +923,15 @@ export function ShareDialog({ artifact, onClose }: ShareDialogProps) {
                             aria-describedby={groupError ? 'share-group-error' : undefined}
                             className={`rs-input ${groupError ? '!border-[var(--color-danger)]' : ''}`}
                           />
-                          {groupError ? (
-                            <p id="share-group-error" role="alert" className="share-hint !text-[var(--color-danger)]">
-                              {groupError}
-                            </p>
-                          ) : null}
+                          <button type="submit" disabled={busy} className="btn btn-soft" data-touch-target>
+                            Add group
+                          </button>
                         </div>
-                        <button type="submit" disabled={busy} className="btn btn-soft" data-touch-target>
-                          Add group
-                        </button>
+                        {groupError ? (
+                          <p id="share-group-error" role="alert" className="share-hint !text-[var(--color-danger)]">
+                            {groupError}
+                          </p>
+                        ) : null}
                       </form>
                     </div>
 
