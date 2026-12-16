@@ -623,10 +623,7 @@ export function SettingsPage({ me }: SettingsPageProps) {
     notifySection(key, 'info', message);
   };
 
-  if (!me?.authenticated) {
-    return <ErrorPage status={401} authenticated={false} />;
-  }
-
+  // Hooks stay above the auth guard so the hook order is identical while signed in or out.
   const activeTokens = useMemo(() => filterActiveTokens(tokens, Date.now()), [tokens]);
   const activeSessions = useMemo(() => filterActiveSessions(sessions, Date.now()), [sessions]);
   // Live filters narrow the lists by name, prefix, scope, device, sign-in method, or IP.
@@ -650,6 +647,10 @@ export function SettingsPage({ me }: SettingsPageProps) {
       ),
     [activeSessions, sessionQuery],
   );
+
+  if (!me?.authenticated) {
+    return <ErrorPage status={401} authenticated={false} />;
+  }
 
   /** A list that has never loaded and is in error has nothing to show, so its frame is not drawn. */
   const tokensListMissing = tokens === null && requests.tokens.error !== null;
