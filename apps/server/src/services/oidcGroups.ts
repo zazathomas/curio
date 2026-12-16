@@ -91,9 +91,11 @@ function parseQuantifier(
     if (source[end] === '?') end += 1;
     const hasComma = match[2] !== undefined;
     const unbounded = hasComma && match[2] === '';
-    const repeatable = unbounded
-      ? true
-      : Number(hasComma ? match[2] : match[1]) >= 2;
+    let repeatable = true;
+    if (!unbounded) {
+      const upperBound = hasComma ? match[2] : match[1];
+      repeatable = Number(upperBound) >= 2;
+    }
     return { end, unbounded, repeatable };
   }
   return null;
@@ -315,27 +317,6 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
   return proto === Object.prototype || proto === null;
 }
 
-function readClaimPath(claims: Record<string, unknown>, claimPath: string): unknown {
-  if (FORBIDDEN_CLAIM_SEGMENTS.has(claimPath)) {
-    return undefined;
-  }
-  if (Object.prototype.hasOwnProperty.call(claims, claimPath)) {
-    return claims[claimPath];
-  }
-  const segments = claimPath.split('.');
-  if (segments.some((segment) => FORBIDDEN_CLAIM_SEGMENTS.has(segment))) {
-    return undefined;
-  }
-  let current: unknown = claims;
-  for (const segment of segments) {
-    if (!isPlainObject(current) || !Object.prototype.hasOwnProperty.call(current, segment)) {
-      return undefined;
-    }
-    current = current[segment];
-  }
-  return current;
-}
-
 const MISSING_CLAIM: ExtractedOidcGroupClaim = {
   found: false,
   values: [],
@@ -351,7 +332,27 @@ export function extractOidcGroupClaim(
   claims: Record<string, unknown>,
   claimPath: string,
 ): ExtractedOidcGroupClaim {
-  const value = readClaimPath(claims, claimPath);
+  if (FORBIDDEN_CLAIM_SEGMENTS.has(claimPath)) {
+    return { ...MISSING_CLAIM, values: [] };
+  }
+  let value: unknown;
+  if (Object.prototype.hasOwnProperty.call(claims, claimPath)) {
+    value = claims[claimPath];
+  } else {
+    const segments = claimPath.split('.');
+    if (segments.some((segment) => FORBIDDEN_CLAIM_SEGMENTS.has(segment))) {
+      return { ...MISSING_CLAIM, values: [] };
+    }
+    let current: unknown = claims;
+    for (const segment of segments) {
+      if (!isPlainObject(current) || !Object.prototype.hasOwnProperty.call(current, segment)) {
+        current = undefined;
+        break;
+      }
+      current = current[segment];
+    }
+    value = current;
+  }
   if (value === undefined || value === null) {
     return { ...MISSING_CLAIM, values: [] };
   }

@@ -886,11 +886,6 @@ export function GroupsManager({ groups, loading, loadError, onRetryLoad, onGroup
             <option value="local">Local</option>
             <option value="oidc">OIDC</option>
           </select>
-          {newGroupSource === 'oidc' ? (
-            <p id="group-source-hint" className={`mt-1 ${FIELD_HINT}`} data-testid="group-source-hint">
-              OIDC groups sync from IdP claims on sign-in. Pre-create one here so shares take effect on the first login.
-            </p>
-          ) : null}
         </div>
         <button
           type="submit"
@@ -901,6 +896,11 @@ export function GroupsManager({ groups, loading, loadError, onRetryLoad, onGroup
         >
           {creating ? 'Creating…' : 'Create group'}
         </button>
+        {newGroupSource === 'oidc' ? (
+          <p id="group-source-hint" className={`basis-full ${FIELD_HINT}`} data-testid="group-source-hint">
+            OIDC groups sync from IdP claims on sign-in. Pre-create one here so shares take effect on the first login.
+          </p>
+        ) : null}
       </form>
 
       <ConfirmActionDialog

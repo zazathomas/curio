@@ -854,6 +854,27 @@ describe('OIDC group claim parsing and membership sync', () => {
     // while the conflicting SCIM group never gained a membership or a created audit.
     expect(await harness.repo.listGroupsForUser(user.id)).toEqual([]);
     expect(await harness.repo.findGroupByName('eng-race')).toMatchObject({ source: 'oidc' });
+
+    // Wrapped Postgres `23505` errors (e.g. driver error nested under `error.cause`) also
+    // recover cleanly when a racing insert created the same OIDC group.
+    let wrappedInjected = false;
+    const wrappedSpy = vi.spyOn(harness.repo, 'insertGroup').mockImplementation(async (group) => {
+      if (!wrappedInjected && group.source === 'oidc' && group.name === 'eng-wrapped') {
+        wrappedInjected = true;
+        await originalInsert({ ...group, id: crypto.randomUUID(), source: 'oidc' });
+        const pgErr = Object.assign(new Error('duplicate key value violates unique constraint'), {
+          code: '23505',
+        });
+        throw new Error('Failed query: insert into groups', { cause: pgErr });
+      }
+      await originalInsert(group);
+    });
+    const wrappedRace = await groups.syncOidcMemberships(user, ['eng-wrapped']);
+    wrappedSpy.mockRestore();
+    expect(wrappedRace).toMatchObject({ created: [], added: ['eng-wrapped'], skippedConflicts: 0 });
+    expect((await harness.repo.listGroupsForUser(user.id)).map((group) => group.name)).toEqual([
+      'eng-wrapped',
+    ]);
     expect((await verifyAuditChain(harness.repo)).ok).toBe(true);
   });
 

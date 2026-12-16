@@ -18,47 +18,14 @@ import type { EmailService } from './email.js';
 import { emailRequiresSso, type PolicyService } from './policy.js';
 import type { Broker } from './broker.js';
 import type { GroupService } from './groups.js';
-import { extractOidcGroupClaim, filterOidcGroupNames } from './oidcGroups.js';
+import {
+  extractOidcGroupClaim,
+  filterOidcGroupNames,
+  type ExtractedOidcGroupClaim,
+} from './oidcGroups.js';
 
-const FORBIDDEN_CLAIM_SEGMENTS = new Set(['__proto__', 'constructor', 'prototype']);
+/** Identity claims that UserInfo group fallback may never read or stand in for. */
 const PROTECTED_IDENTITY_CLAIMS = new Set(['email', 'email_verified', 'sub', 'name']);
-
-function isPlainObject(value: unknown): value is Record<string, unknown> {
-  if (typeof value !== 'object' || value === null) return false;
-  const proto = Object.getPrototypeOf(value);
-  return proto === Object.prototype || proto === null;
-}
-
-function readClaimValue(claims: Record<string, unknown>, claimPath: string): unknown {
-  if (FORBIDDEN_CLAIM_SEGMENTS.has(claimPath)) return undefined;
-  if (Object.prototype.hasOwnProperty.call(claims, claimPath)) return claims[claimPath];
-  const segments = claimPath.split('.');
-  if (segments.some((segment) => FORBIDDEN_CLAIM_SEGMENTS.has(segment))) return undefined;
-  let current: unknown = claims;
-  for (const segment of segments) {
-    if (!isPlainObject(current) || !Object.prototype.hasOwnProperty.call(current, segment)) {
-      return undefined;
-    }
-    current = current[segment];
-  }
-  return current;
-}
-
-/**
- * Inject a UserInfo-derived group claim into a copy of the ID token claims. Never touches
- * `email`, `email_verified`, `sub`, or `name`, even when the configured claim key collides
- * with one of those identity claims.
- */
-function injectGroupClaim(
-  claims: Record<string, unknown>,
-  claimPath: string,
-  value: unknown,
-): Record<string, unknown> {
-  if (FORBIDDEN_CLAIM_SEGMENTS.has(claimPath) || PROTECTED_IDENTITY_CLAIMS.has(claimPath)) {
-    return claims;
-  }
-  return { ...claims, [claimPath]: value };
-}
 
 export type MagicLinkPurpose = 'signin' | 'invite' | 'alias';
 
@@ -523,6 +490,7 @@ export class AuthService {
     const client = await import('openid-client');
     const config = await this.oidcClient();
     let claims: Record<string, unknown>;
+    let userInfoGroupClaim: ExtractedOidcGroupClaim | undefined;
     try {
       const tokens = await client.authorizationCodeGrant(config, new URL(currentUrl), {
         // SAFETY: the signed state cookie is created by oidcAuthorizationUrl with these exact keys.
@@ -548,10 +516,12 @@ export class AuthService {
       ) {
         try {
           const userinfo = await client.fetchUserInfo(config, tokens.access_token, claims.sub);
+          // SAFETY: UserInfoResponse is a JSON claims object; only the configured group claim
+          // is extracted via extractOidcGroupClaim, leaving ID-token identity claims untouched.
           const info = userinfo as unknown as Record<string, unknown>;
-          if (extractOidcGroupClaim(info, claimPath).found) {
-            const value = readClaimValue(info, claimPath);
-            if (value !== undefined) claims = injectGroupClaim(claims, claimPath, value);
+          if (!PROTECTED_IDENTITY_CLAIMS.has(claimPath)) {
+            const extracted = extractOidcGroupClaim(info, claimPath);
+            if (extracted.found) userInfoGroupClaim = extracted;
           }
         } catch (error) {
           this.logger.warn('oidc_userinfo_failed', { message: (error as Error).message });
@@ -562,13 +532,14 @@ export class AuthService {
       this.logger.warn('oidc_callback_failed', { message: (error as Error).message });
       return { ok: false, reason: 'invalid_grant' };
     }
-    return this.completeOidcClaims(claims, meta);
+    return this.completeOidcClaims(claims, meta, userInfoGroupClaim);
   }
 
   /** Validate OIDC ID token claims, provision/match the user, and mint an OIDC session. */
   async completeOidcClaims(
     claims: Record<string, unknown>,
     meta: RequestMeta,
+    preExtractedGroups?: ExtractedOidcGroupClaim,
   ): Promise<{ ok: true; user: User; session: Session; token: string } | { ok: false; reason: string }> {
     const email = typeof claims.email === 'string' ? claims.email.trim().toLowerCase() : null;
     const emailVerified = isOidcEmailVerified(claims.email_verified, this.config.OIDC_REQUIRE_EMAIL_VERIFIED);
@@ -577,7 +548,7 @@ export class AuthService {
     const user = await this.provisionUser(email, displayName);
     if (user.deactivatedAt !== null) return { ok: false, reason: 'deactivated' };
     if (this.config.oidcGroupsEnabled && this.groups) {
-      const extracted = extractOidcGroupClaim(claims, this.config.OIDC_GROUP_CLAIM);
+      const extracted = preExtractedGroups ?? extractOidcGroupClaim(claims, this.config.OIDC_GROUP_CLAIM);
       if (extracted.invalidType) {
         this.logger.warn('oidc_group_claim_invalid_type', {
           skipped_non_string: extracted.skippedNonString,

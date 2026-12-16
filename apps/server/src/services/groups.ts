@@ -55,15 +55,16 @@ function view(group: Group, memberCount: number): GroupView {
 
 export const GROUP_NAME_PATTERN = /^[a-z0-9][a-z0-9 _.-]{0,63}$/i;
 
-function isUniqueConstraintError(error: unknown): boolean {
-  if (typeof error !== 'object' || error === null) return false;
+function isUniqueConstraintError(error: unknown, depth = 0): boolean {
+  if (typeof error !== 'object' || error === null || depth > 3) return false;
   const code = (error as { code?: unknown }).code;
   if (code === 'SQLITE_CONSTRAINT_UNIQUE' || code === '23505') return true;
   if (typeof code === 'string' && code.startsWith('SQLITE_CONSTRAINT')) {
     const message = (error as { message?: unknown }).message;
-    return typeof message === 'string' && /UNIQUE/i.test(message);
+    if (typeof message === 'string' && /UNIQUE/i.test(message)) return true;
   }
-  return false;
+  const cause = (error as { cause?: unknown }).cause;
+  return cause !== undefined && cause !== error ? isUniqueConstraintError(cause, depth + 1) : false;
 }
 
 export interface SyncOidcMembershipsResult {

@@ -53,7 +53,7 @@ Every environment variable the Curio server reads, grouped by area, with the def
 | `OIDC_ISSUER` / `OIDC_CLIENT_ID` / `OIDC_CLIENT_SECRET` | unset | OIDC provider settings for `oidc` and `hybrid`. |
 | `OIDC_REQUIRE_EMAIL_VERIFIED` | `true` | Require `email_verified: true` in the OIDC ID token. Set to `false` for IdPs that omit the claim; an explicit `email_verified: false` is still rejected. |
 | `OIDC_SCOPES` | `openid email profile` | Space/comma-separated OIDC scopes. When `OIDC_GROUP_PATTERNS` is set, `groups` is added automatically unless `OIDC_SCOPES` is explicitly set. |
-| `OIDC_GROUP_CLAIM` | `groups` | ID token claim containing the user's group names. |
+| `OIDC_GROUP_CLAIM` | `groups` | ID token (or UserInfo) claim containing the user's group names (checks the exact key first, then dot-separated nested paths). |
 | `OIDC_GROUP_PATTERNS` | empty | Comma/newline-separated glob or `/regex/[i]` allowlist for OIDC group sync; empty disables sync. Regexes are validated at startup with ReDoS guards. |
 | `OIDC_FETCH_USERINFO` | `true` | Fall back to the OIDC UserInfo endpoint when the group claim is absent from the ID token. |
 | `MAGIC_LINK_TTL_MINUTES` | `15` | Magic link lifetime. |
