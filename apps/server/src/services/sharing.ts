@@ -110,9 +110,14 @@ export async function groupIdsForActor(repo: Repo, actor: Actor): Promise<string
   if (actor.userId) {
     for (const group of await repo.listGroupsForUser(actor.userId)) ids.add(group.id);
   }
-  for (const name of actor.groups ?? []) {
-    const group = await repo.findGroupByName(name);
-    if (group) ids.add(group.id);
+  const names = actor.groups ?? [];
+  if (names.length > 0) {
+    const groups = await repo.findGroupsByNames(names);
+    const byName = new Map(groups.map((group) => [group.name.trim().toLowerCase(), group]));
+    for (const name of names) {
+      const group = byName.get(name.trim().toLowerCase());
+      if (group) ids.add(group.id);
+    }
   }
   return [...ids];
 }
@@ -850,16 +855,20 @@ export class SharingService {
       throw new ServiceError(400, 'invalid_expiry', 'Grant expiry must be in the future.');
     }
     const groups = [];
-    for (const name of groupNames) {
-      const group = await this.deps.repo.findGroupByName(name);
-      if (!group) {
-        const known = (await this.deps.repo.listGroups()).map((entry) => entry.name);
-        throw invalidRequest(
-          `Group "${name}" does not exist. Known groups: ${known.join(', ') || '(none)'}.`,
-          { groups: known },
-        );
+    if (groupNames.length > 0) {
+      const foundGroups = await this.deps.repo.findGroupsByNames(groupNames);
+      const byName = new Map(foundGroups.map((group) => [group.name.trim().toLowerCase(), group]));
+      for (const name of groupNames) {
+        const group = byName.get(name.trim().toLowerCase());
+        if (!group) {
+          const known = (await this.deps.repo.listGroups()).map((entry) => entry.name);
+          throw invalidRequest(
+            `Group "${name}" does not exist. Known groups: ${known.join(', ') || '(none)'}.`,
+            { groups: known },
+          );
+        }
+        groups.push(group);
       }
-      groups.push(group);
     }
 
     // CM-7: an artifact with pending/failed assets must not leave the deployment.
