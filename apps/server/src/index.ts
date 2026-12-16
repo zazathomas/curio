@@ -171,9 +171,11 @@ const SPA_SHELL_PATHS = new Set(['/auth/signin', '/auth/signin/']);
 
 /**
  * Prefixes that never fall through to the SPA shell: an unknown API, auth, or SCIM route
- * must stay a JSON `404` rather than return the app's HTML.
+ * must stay a JSON `404` rather than return the app's HTML, and a missing bundle file is a
+ * `404` too — answering `index.html` with a JS or CSS content type makes the browser parse
+ * markup as code (and on RENDER_ORIGIN it would hand the sandbox frame an app document).
  */
-const JSON_ONLY_PREFIXES = ['/api/', '/auth/', '/scim/'];
+const JSON_ONLY_PREFIXES = ['/api/', '/auth/', '/scim/', '/vendor/', '/assets/'];
 
 /** True when `pathname` should be served the SPA `index.html` by the catch-all route. */
 function servesSpaShell(pathname: string): boolean {
@@ -910,7 +912,9 @@ export async function createApp(options: CreateAppOptions): Promise<CurioApp> {
     }),
   );
   app.get('*', async (c) => {
-    if (!servesSpaShell(c.req.path)) {
+    // RENDER_ORIGIN only ever serves render documents, the vendor bundle, and build assets;
+    // its catch-all must never return the app shell (RD-2).
+    if (c.get('isRenderHost') || !servesSpaShell(c.req.path)) {
       return c.json({ error: 'not_found' }, 404);
     }
     try {

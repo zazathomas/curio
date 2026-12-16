@@ -95,13 +95,16 @@ export function verifyPage(token: string, valid: boolean, message?: string): str
 </main></body></html>`;
 }
 
-type LinkFailureReason = 'invalid' | 'used' | 'expired' | 'sso_required';
+type LinkFailureReason = 'invalid' | 'used' | 'expired' | 'sso_required' | 'deactivated';
 
 const LINK_FAILURE_MESSAGES: Record<LinkFailureReason, string> = {
   invalid: 'This sign-in link is invalid. Request a new one.',
   used: 'This sign-in link has already been used. Request a new one.',
   expired: 'This sign-in link has expired. Request a new one.',
   sso_required: 'This address signs in with your organization account. Go to the sign-in page and choose single sign-on.',
+  // The holder of a live link owns the inbox, so naming the deactivation reveals nothing
+  // they do not already know, and it tells them who to ask for access.
+  deactivated: 'This account was deactivated by an administrator. Ask an operator to reactivate it.',
 };
 
 function linkFailureMessage(reason: LinkFailureReason): string {
@@ -188,6 +191,10 @@ export function authRoutes(deps: AuthRouteDeps): Hono<AppEnv> {
     }
     const policyValues = await deps.policy.get();
     if (emailRequiresSso(email, policyValues.POLICY_SSO_DOMAINS)) {
+      return c.json({ ok: true, message: 'Check your email for a sign-in link.' });
+    }
+    // A deactivated account gets no link and the same answer as every other address (AC-7/AC-8).
+    if (await auth.isAccountDeactivated(email)) {
       return c.json({ ok: true, message: 'Check your email for a sign-in link.' });
     }
 

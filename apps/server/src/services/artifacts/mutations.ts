@@ -300,7 +300,17 @@ export class ArtifactMutations {
     if (!fresh) throw accessDenied();
     const base = await this.ctx.repo.findVersion(artifact.id, basedOn);
     const current = await this.ctx.repo.findVersion(artifact.id, fresh.currentVersion);
-    const diff = base && current ? buildDiff(base, current).unified : '';
+    if (!base) {
+      // A parent_version that was never published has no diff to rebase from, so name the
+      // missing version instead of telling the caller to rebase using an empty diff.
+      return new ServiceError(
+        409,
+        'version_conflict',
+        `Version conflict: parent_version ${basedOn} does not exist. \"${artifact.title}\" is at version ${fresh.currentVersion}; read it and pass that version as parent_version.`,
+        { current_version: fresh.currentVersion, parent_version: basedOn, diff: '' },
+      );
+    }
+    const diff = current ? buildDiff(base, current).unified : '';
     return versionConflict(fresh.currentVersion, basedOn, diff);
   }
 

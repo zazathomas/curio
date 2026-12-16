@@ -1,0 +1,527 @@
+/*
+ * Navy "Stage + filmstrip" slide deck (read-only viewer, collab editor preview, presentation).
+ *
+ * Slides are a fixed 960×540 canvas scaled by `SlideDeck.tsx`. The navy deck theme is the
+ * same in light and dark app themes (a deck is authored content, not app chrome); the stage
+ * background around it follows the app theme. High contrast swaps to black on white.
+ * Print and PDF export render each slide plainly without the navy theme or decorations.
+ */
+
+.slides-deck {
+  --deck-stage-bg: radial-gradient(ellipse at 50% 0%, #262c5e 0%, #12152d 70%);
+  --deck-ink: #cfd2f5;
+  --deck-ctrl-border: rgba(255, 255, 255, 0.22);
+  --deck-ctrl-bg: rgba(255, 255, 255, 0.07);
+  --deck-ctrl-hover: rgba(255, 255, 255, 0.14);
+  --deck-accent: #ff7953;
+
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  padding: 26px 26px 18px;
+  border: 1px solid var(--color-line);
+  border-radius: var(--radius-card);
+  background: var(--deck-stage-bg);
+  color: var(--deck-ink);
+}
+
+:root[data-theme='light'] .slides-deck {
+  --deck-stage-bg: radial-gradient(ellipse at 50% 0%, #e7e8f7 0%, #d4d6ec 70%);
+  --deck-ink: #33386a;
+  --deck-ctrl-border: rgba(51, 56, 106, 0.24);
+  --deck-ctrl-bg: rgba(255, 255, 255, 0.6);
+  --deck-ctrl-hover: #ffffff;
+}
+
+:root[data-theme='high-contrast'] .slides-deck {
+  --deck-stage-bg: #ffffff;
+  --deck-ink: #000000;
+  --deck-ctrl-border: #000000;
+  --deck-ctrl-bg: #ffffff;
+  --deck-ctrl-hover: #e5e5e5;
+  --deck-accent: #0000ee;
+}
+
+.slides-deck__stage {
+  width: 100%;
+  max-width: 880px;
+  margin: 0 auto;
+}
+
+.slides-deck__controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  font: 12px var(--font-mono);
+}
+
+.slides-deck__round {
+  display: inline-grid;
+  place-items: center;
+  width: 32px;
+  height: 32px;
+  border: 1px solid var(--deck-ctrl-border);
+  border-radius: 999px;
+  background: var(--deck-ctrl-bg);
+  color: inherit;
+  font-size: 16px;
+  line-height: 1;
+  transition: background-color 0.15s ease;
+}
+
+.slides-deck__round:hover:not(:disabled) {
+  background: var(--deck-ctrl-hover);
+}
+
+.slides-deck__round:disabled {
+  opacity: 0.4;
+}
+
+.slides-deck__anchor {
+  color: inherit;
+  opacity: 0.75;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
+.slides-deck__present {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 32px;
+  padding: 0 14px;
+  border: 1px solid var(--deck-accent);
+  border-radius: 999px;
+  background: var(--deck-accent);
+  color: #1d0f0a;
+  font: 600 12px var(--font-sans);
+  transition: filter 0.15s ease;
+}
+
+:root[data-theme='high-contrast'] .slides-deck__present {
+  color: #ffffff;
+}
+
+.slides-deck__present:hover {
+  filter: brightness(1.08);
+}
+
+.slides-deck__notes {
+  width: 100%;
+  max-width: 880px;
+  margin: 0 auto;
+  padding: 10px 14px;
+  border: 1px solid var(--deck-ctrl-border);
+  border-radius: 6px;
+  background: var(--deck-ctrl-bg);
+  font-size: 12.5px;
+}
+
+.slides-deck__notes-label {
+  display: block;
+  margin-bottom: 2px;
+  font: 600 10px var(--font-mono);
+  letter-spacing: 0.12em;
+  text-transform: uppercase;
+  opacity: 0.7;
+}
+
+/* ------------------------------------------------------------------ */
+/* Presentation: fullscreen (or a full-window overlay fallback)        */
+/* ------------------------------------------------------------------ */
+
+.slides-deck.is-presenting {
+  position: fixed;
+  inset: 0;
+  z-index: 70;
+  gap: 10px;
+  padding: max(14px, env(safe-area-inset-top)) 18px max(14px, env(safe-area-inset-bottom));
+  border: 0;
+  border-radius: 0;
+  background: #07081a;
+  color: #cfd2f5;
+  --deck-ctrl-border: rgba(255, 255, 255, 0.22);
+  --deck-ctrl-bg: rgba(255, 255, 255, 0.07);
+  --deck-ctrl-hover: rgba(255, 255, 255, 0.14);
+}
+
+.slides-deck.is-presenting .slides-deck__stage {
+  flex: 1 1 auto;
+  min-height: 0;
+  max-width: none;
+}
+
+.slides-deck.is-presenting .slides-deck__controls {
+  opacity: 0.55;
+  transition: opacity 0.2s ease;
+}
+
+.slides-deck.is-presenting .slides-deck__controls:hover,
+.slides-deck.is-presenting .slides-deck__controls:focus-within {
+  opacity: 1;
+}
+
+.slides-deck.is-presenting .curio-slide-sizer {
+  box-shadow: none;
+}
+
+/* ------------------------------------------------------------------ */
+/* Slide canvas                                                         */
+/* ------------------------------------------------------------------ */
+
+.curio-slide-host {
+  position: relative;
+  width: 100%;
+}
+
+.curio-slide-host.is-contain {
+  display: grid;
+  place-items: center;
+  height: 100%;
+}
+
+.curio-slide-sizer {
+  position: relative;
+  overflow: hidden;
+  border-radius: 6px;
+  box-shadow: 0 18px 50px rgba(0, 0, 0, 0.38);
+}
+
+.curio-slide {
+  --slide-ink: #f2f3ff;
+  --slide-soft: #cfd2f5;
+  --slide-accent: #ff7953;
+  --slide-line: rgba(255, 255, 255, 0.18);
+  --slide-code-bg: rgba(5, 7, 22, 0.55);
+
+  position: absolute;
+  top: 0;
+  left: 0;
+  overflow: hidden;
+  transform-origin: top left;
+  background: linear-gradient(130deg, #1d224c 0%, #141734 100%);
+  color: var(--slide-soft);
+  font-family: var(--font-sans);
+}
+
+:root[data-theme='high-contrast'] .curio-slide {
+  --slide-ink: #000000;
+  --slide-soft: #000000;
+  --slide-accent: #0000ee;
+  --slide-line: #000000;
+  --slide-code-bg: #f2f2f2;
+  background: #ffffff;
+  outline: 2px solid #000000;
+  outline-offset: -2px;
+}
+
+.curio-slide__orb {
+  position: absolute;
+  right: -56px;
+  top: 50%;
+  width: 360px;
+  height: 360px;
+  transform: translateY(-50%);
+  border-radius: 50%;
+  background: #ff7953;
+  opacity: 0.92;
+}
+
+.curio-slide__ring {
+  position: absolute;
+  right: -130px;
+  top: 50%;
+  width: 540px;
+  height: 208px;
+  transform: translateY(-50%) rotate(-24deg);
+  border-radius: 50%;
+  border: 1.5px solid rgba(241, 219, 255, 0.5);
+}
+
+:root[data-theme='high-contrast'] .curio-slide__orb,
+:root[data-theme='high-contrast'] .curio-slide__ring {
+  display: none;
+}
+
+.curio-slide__frame {
+  position: absolute;
+  inset: 0;
+  z-index: 1;
+  display: flex;
+  flex-direction: column;
+  justify-content: flex-start;
+  padding: 56px 72px;
+}
+
+.curio-slide.is-cover .curio-slide__frame {
+  justify-content: center;
+  padding-right: 340px;
+}
+
+.curio-slide__content {
+  transform-origin: top left;
+}
+
+.curio-slide__num {
+  position: absolute;
+  right: 22px;
+  bottom: 16px;
+  z-index: 2;
+  font: 13px var(--font-mono);
+  color: var(--slide-soft);
+  opacity: 0.6;
+}
+
+.curio-slide.is-cover .curio-slide__num {
+  color: #1d0f0a;
+}
+
+/* Authored Markdown inside the slide: override the light prose defaults. */
+.curio-slide .print-surface {
+  min-height: 0;
+  padding: 0;
+  background: transparent;
+}
+
+.curio-slide .prose {
+  --tw-prose-body: var(--slide-soft);
+  --tw-prose-headings: var(--slide-ink);
+  --tw-prose-links: var(--slide-accent);
+  --tw-prose-bold: var(--slide-ink);
+  --tw-prose-counters: var(--slide-accent);
+  --tw-prose-bullets: var(--slide-accent);
+  --tw-prose-quotes: var(--slide-ink);
+  --tw-prose-quote-borders: var(--slide-accent);
+  --tw-prose-code: var(--slide-ink);
+  --tw-prose-hr: var(--slide-line);
+  --tw-prose-th-borders: var(--slide-line);
+  --tw-prose-td-borders: var(--slide-line);
+
+  max-width: none;
+  color: var(--slide-soft);
+  font-size: 24px;
+  line-height: 1.5;
+}
+
+.curio-slide .prose :is(h1, h2, h3, h4) {
+  margin: 0 0 18px;
+  color: var(--slide-ink);
+  font-family: Georgia, 'Iowan Old Style', serif;
+  font-weight: 600;
+  letter-spacing: -0.02em;
+  line-height: 1.08;
+}
+
+.curio-slide .prose h1 {
+  font-size: 60px;
+}
+
+.curio-slide .prose h2 {
+  font-size: 44px;
+}
+
+.curio-slide .prose h3 {
+  font-size: 32px;
+}
+
+.curio-slide .prose h4 {
+  font-size: 26px;
+}
+
+.curio-slide.is-cover .prose h1 {
+  font-size: 72px;
+}
+
+.curio-slide:not(.is-cover) .prose :is(h1, h2):first-child::after {
+  content: '';
+  display: block;
+  width: 56px;
+  height: 4px;
+  margin-top: 16px;
+  border-radius: 2px;
+  background: var(--slide-accent);
+}
+
+.curio-slide .prose p {
+  margin: 0 0 16px;
+}
+
+.curio-slide .prose :is(ul, ol) {
+  margin: 0 0 16px;
+  padding-left: 1.2em;
+}
+
+.curio-slide .prose ul {
+  list-style: disc;
+}
+
+.curio-slide .prose ol {
+  list-style: decimal;
+}
+
+.curio-slide .prose li {
+  margin: 6px 0;
+}
+
+.curio-slide .prose li::marker {
+  color: var(--slide-accent);
+}
+
+.curio-slide .prose :is(strong, b) {
+  color: var(--slide-ink);
+}
+
+.curio-slide .prose a {
+  color: var(--slide-accent);
+}
+
+.curio-slide .prose :not(pre) > code {
+  padding: 2px 7px;
+  border-radius: 4px;
+  background: var(--slide-code-bg);
+  color: var(--slide-ink);
+  font-size: 0.85em;
+}
+
+.curio-slide .prose pre {
+  padding: 16px 20px;
+  border: 1px solid var(--slide-line);
+  border-radius: 6px;
+  background: var(--slide-code-bg);
+  font-size: 17px;
+}
+
+.curio-slide .prose blockquote {
+  margin: 0 0 16px;
+  padding-left: 20px;
+  border-left: 3px solid var(--slide-accent);
+  color: var(--slide-ink);
+  font-family: Georgia, serif;
+  font-style: italic;
+}
+
+.curio-slide .prose table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 19px;
+}
+
+.curio-slide .prose :is(th, td) {
+  padding: 8px 12px;
+  border: 1px solid var(--slide-line);
+  background: transparent;
+}
+
+.curio-slide .prose th {
+  color: var(--slide-ink);
+  background: rgba(255, 255, 255, 0.06);
+}
+
+.curio-slide .prose img {
+  max-height: 360px;
+  border-radius: 6px;
+}
+
+.curio-slide .prose .mermaid-figure {
+  display: inline-block;
+  padding: 12px;
+  border-radius: 6px;
+  background: #ffffff;
+}
+
+/* ------------------------------------------------------------------ */
+/* Filmstrip                                                            */
+/* ------------------------------------------------------------------ */
+
+.curio-filmstrip {
+  display: flex;
+  gap: 10px;
+  justify-content: safe center;
+  overflow-x: auto;
+  padding: 4px 2px 6px;
+}
+
+.curio-filmstrip__item {
+  flex: none;
+  width: 128px;
+  padding: 0;
+  border: 2px solid transparent;
+  border-radius: 7px;
+  background: none;
+  opacity: 0.62;
+  transition:
+    opacity 0.15s ease,
+    border-color 0.15s ease;
+}
+
+.curio-filmstrip__item:hover,
+.curio-filmstrip__item:focus-visible {
+  opacity: 0.9;
+}
+
+.curio-filmstrip__item.is-active {
+  border-color: var(--deck-accent, #ff7953);
+  opacity: 1;
+}
+
+.curio-filmstrip__face {
+  display: block;
+  pointer-events: none;
+}
+
+.curio-filmstrip__face .curio-slide-sizer {
+  border-radius: 4px;
+  box-shadow: none;
+}
+
+/* ------------------------------------------------------------------ */
+/* Collab editor preview pane                                           */
+/* ------------------------------------------------------------------ */
+
+.slides-editor .slides-deck {
+  padding: 16px;
+  border: 0;
+  border-radius: 0;
+}
+
+/* Presentation inside the editor reuses the deck overlay. */
+.slides-editor .slides-deck.is-presenting {
+  padding: max(14px, env(safe-area-inset-top)) 18px max(14px, env(safe-area-inset-bottom));
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .slides-deck *,
+  .curio-filmstrip__item {
+    transition: none;
+  }
+}
+
+@media print {
+  .slides-deck {
+    padding: 0;
+    border: 0;
+    background: #ffffff;
+    color: #000000;
+  }
+
+  .curio-slide-sizer {
+    box-shadow: none;
+  }
+
+  .curio-slide {
+    --slide-ink: #000000;
+    --slide-soft: #000000;
+    --slide-accent: #000000;
+    --slide-line: #999999;
+    --slide-code-bg: #f2f2f2;
+    background: #ffffff;
+  }
+
+  .curio-slide__orb,
+  .curio-slide__ring {
+    display: none;
+  }
+}

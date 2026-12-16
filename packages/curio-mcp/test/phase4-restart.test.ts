@@ -674,6 +674,15 @@ describe('MCP replica replacement (Phase 4.2)', () => {
         if (uri === 'curio://revoked') {
           return jsonRpc({ jsonrpc: '2.0', id: body.id, error: { code: -32601, message: 'not authorized' } });
         }
+        if (uri === 'curio://not-found') {
+          // The server's `-32002` access denial is not marked retryable, so it is definitive
+          // even though the capacity refusal uses the same code.
+          return jsonRpc({
+            jsonrpc: '2.0',
+            id: body.id,
+            error: { code: -32002, message: 'MCP error -32002: Resource not found or you do not have access to it.' },
+          });
+        }
         if (uri === 'curio://flaky') {
           flakyAttempts += 1;
           // An uncertain transport failure is not proof of revocation: retry once.
@@ -704,7 +713,12 @@ describe('MCP replica replacement (Phase 4.2)', () => {
       params: { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'restart', version: '1' } },
     });
     await transport.send({ jsonrpc: '2.0', method: 'notifications/initialized' });
-    for (const [id, uri] of [[2, 'curio://authorized'], [3, 'curio://revoked'], [4, 'curio://flaky']] as const) {
+    for (const [id, uri] of [
+      [2, 'curio://authorized'],
+      [3, 'curio://revoked'],
+      [4, 'curio://flaky'],
+      [7, 'curio://not-found'],
+    ] as const) {
       const response = await transport.send({ jsonrpc: '2.0', id, method: 'resources/subscribe', params: { uri } });
       expect(response).toBeUndefined();
     }
@@ -719,15 +733,19 @@ describe('MCP replica replacement (Phase 4.2)', () => {
     const replayed = calls
       .filter((message) => message.method === 'resources/subscribe' && String(message.id ?? '').startsWith('curio-mcp-internal-'))
       .map((message) => message.params?.uri);
-    expect(replayed).toEqual(['curio://authorized', 'curio://revoked', 'curio://flaky', 'curio://flaky']);
+    // Each URI is replayed once, except the uncertain (`curio://flaky`) one, which is retried.
+    expect(replayed.filter((uri) => uri === 'curio://authorized')).toHaveLength(1);
+    expect(replayed.filter((uri) => uri === 'curio://revoked')).toHaveLength(1);
+    expect(replayed.filter((uri) => uri === 'curio://not-found')).toHaveLength(1);
+    expect(replayed.filter((uri) => uri === 'curio://flaky')).toHaveLength(2);
 
-    // A later request must not replay the revoked URI again.
+    // A later request must not replay the revoked or not-found URIs again.
     await transport.send({ jsonrpc: '2.0', id: 6, method: 'tools/list' });
     expect(
       calls.filter(
         (message) => message.method === 'resources/subscribe' && String(message.id ?? '').startsWith('curio-mcp-internal-'),
       ),
-    ).toHaveLength(4);
+    ).toHaveLength(5);
     await transport.close();
   });
 });

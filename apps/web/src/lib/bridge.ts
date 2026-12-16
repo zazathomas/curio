@@ -69,6 +69,8 @@ export interface BridgeOptions {
   onError?: (info: BridgeErrorInfo) => void;
   onCspViolation?: (info: CspViolationInfo) => void;
   onReady?: () => void;
+  /** Opaque edge colour the artifact reported (presentational; for the adaptive contrast edge). */
+  onAppearance?: (background: string) => void;
   onDownload?: (info: { filename: string; bytes: number }) => void;
   onStorageActivity?: (info: { op: string; key?: string | undefined }) => void;
   onSelection?: (quote: string) => void;
@@ -649,6 +651,10 @@ export function connectBridge(iframe: HTMLIFrameElement, options: BridgeOptions)
       if (message.type === 'curio:ready') {
         connected = true;
         options.onReady?.();
+        return;
+      }
+      if (message.type === 'curio:appearance') {
+        options.onAppearance?.(message.background);
         return;
       }
       if (message.type === 'curio:fragment:subscribe') {

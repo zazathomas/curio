@@ -1088,13 +1088,19 @@ export class StreamableHttpTransport {
  * Capacity refusal from the Curio subscription admission (kept in sync with
  * `apps/server/src/routes/mcp/resources.ts`). It is a retryable condition, never proof that
  * the caller lost access, so a recovery must not drop the subscription URI.
+ *
+ * The server also uses `-32002` for the specification's "resource not found" answer (a
+ * revoked grant, a tightened scope, a deleted artifact). Only the capacity refusal carries
+ * `data.retryable: true`, so the flag — never the code alone — decides whether a URI stays
+ * desired; otherwise a denial would be replayed forever.
  */
 const SUBSCRIPTION_RETRYABLE_ERROR_CODE = -32002;
 
 function isRetryableSubscriptionError(error: unknown): boolean {
   if (!error || typeof error !== 'object') return false;
   const candidate = error as { code?: unknown; data?: unknown };
-  if (candidate.code === SUBSCRIPTION_RETRYABLE_ERROR_CODE) return true;
+  if (candidate.code !== SUBSCRIPTION_RETRYABLE_ERROR_CODE) return false;
+  // The capacity refusal always marks itself; the not-found answer never does.
   return Boolean(
     candidate.data &&
       typeof candidate.data === 'object' &&

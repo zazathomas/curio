@@ -53,6 +53,10 @@
     "./preview": {
       "types": "./dist/preview.d.ts",
       "default": "./dist/preview.js"
+    },
+    "./thumbnail": {
+      "types": "./dist/thumbnail.d.ts",
+      "default": "./dist/thumbnail.js"
     }
   },
   "scripts": {

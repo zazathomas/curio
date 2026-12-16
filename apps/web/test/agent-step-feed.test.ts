@@ -698,12 +698,15 @@ describe('board card deep links', () => {
 
   it('keeps other deep-link params when the share dialog or proposals drawer closes', () => {
     expect(artifactPage).not.toMatch(/setSearchParams\(\{\}, \{ replace: true \}\)/);
-    // Functional updates read the latest params, so a concurrent ?card= change is never dropped.
+    // Functional updates read the latest params, so a concurrent ?card= change is never dropped:
+    // the page mirrors its views through writeArtifactLink, which copies the latest params and
+    // removes only its own keys (including the legacy ?share=1 / ?proposals=1 flags).
     expect(artifactPage).toMatch(
-      /setSearchParams\(\s*\(prev\) => \{\s*const next = new URLSearchParams\(prev\);\s*next\.delete\('share'\);\s*return next;\s*\},\s*\{ replace: true \},?\s*\);/,
+      /replaceSearchParams\(setSearchParams, \(prev\) => \{\s*const next = writeArtifactLink\(prev, \{[^}]*\}\);\s*return next;\s*\}\);/,
     );
-    expect(artifactPage).toMatch(
-      /setSearchParams\(\s*\(prev\) => \{\s*const next = new URLSearchParams\(prev\);\s*next\.delete\('proposals'\);\s*return next;\s*\},\s*\{ replace: true \},?\s*\);/,
-    );
+    const links = readFileSync(fileURLToPath(new URL('../src/lib/deepLinks.ts', import.meta.url)), 'utf8');
+    expect(links).toMatch(/const next = new URLSearchParams\(search\);\s*next\.delete\('share'\);\s*next\.delete\('proposals'\);/);
+    // The writer starts from the live address bar and never navigates when nothing changed.
+    expect(links).toMatch(/const prev = new URLSearchParams\(window\.location\.search\);\s*const next = update\(prev\);\s*if \(!sameParams\(prev, next\)\) set\(next, \{ replace: true \}\);/);
   });
 });

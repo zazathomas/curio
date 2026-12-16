@@ -3,6 +3,10 @@ import { useBoardDrag } from './useBoardDrag';
 import { CurioSelect } from '../CurioSelect';
 import { Avatar } from '../ui';
 import './board.css';
+import { COLUMN_ACCENTS } from './boardPalette';
+import { replaceSearchParams, withParam } from '../../lib/deepLinks';
+import { AddCardDialog, AddColumnTray, ColumnMenu, ColumnTitleInput, DeleteColumnDialog, type NewCardDraft } from './BoardDialogs';
+import { addColumn, deleteColumn, renameColumn } from './boardColumns';
 import { Link, useSearchParams } from 'react-router-dom';
 import * as Dialog from '@radix-ui/react-dialog';
 import {
@@ -145,7 +149,6 @@ const boardDocumentShape = z.object({
   cards: z.array(boardCardShape).optional(),
 });
 
-const COLUMN_ACCENTS = ['#fba37e', '#8c80da', '#62bca0', '#60a5fa', '#f59e0b', '#f472b6'] as const;
 
 const PRIORITY_STYLES: Record<BoardPriority, string> = {
   urgent: 'border-[var(--color-danger)] bg-[var(--color-danger-soft)] text-[var(--color-danger)]',
@@ -341,7 +344,6 @@ export function BoardViewer({
   const boardRef = useRef(board);
   boardRef.current = board;
 
-  const [view, setView] = useState<'kanban' | 'list'>('kanban');
   const [query, setQuery] = useState('');
   const [assigneeFilter, setAssigneeFilter] = useState<'all' | 'agents' | 'people' | string>('all');
   const [priorityFilter, setPriorityFilter] = useState<'all' | BoardPriority>('all');
@@ -350,6 +352,11 @@ export function BoardViewer({
      so the drawer survives reloads, follows Back/Forward, and every card has a clickable URL.
      Selection writes go through `setSelectedCardId` below (push on open, replace on close). */
   const [searchParams, setSearchParams] = useSearchParams();
+  // Deep link: `?board=list` opens the List view (Kanban is the default and leaves no key).
+  const view: 'kanban' | 'list' = searchParams.get('board') === 'list' ? 'list' : 'kanban';
+  const setView = (next: 'kanban' | 'list'): void => {
+    replaceSearchParams(setSearchParams, (prev) => withParam(prev, 'board', next, 'kanban'));
+  };
   const selectedCardId = searchParams.get(BOARD_CARD_PARAM);
   const setSelectedCardId = useCallback(
     (update: string | null | ((current: string | null) => string | null)) => {
@@ -372,11 +379,8 @@ export function BoardViewer({
     [selectedCardId, setSearchParams],
   );
   const [addingColumnId, setAddingColumnId] = useState<string | null>(null);
-  const [newCardTitle, setNewCardTitle] = useState('');
-  const [newCardAssignee, setNewCardAssignee] = useState('');
-  const [newCardType, setNewCardType] = useState<BoardCardType>('task');
-  const [newCardPriority, setNewCardPriority] = useState<'' | BoardPriority>('');
-  const [newCardTags, setNewCardTags] = useState('');
+  const [renamingColumnId, setRenamingColumnId] = useState<string | null>(null);
+  const [deletingColumnId, setDeletingColumnId] = useState<string | null>(null);
   const [draggingCardId, setDraggingCardId] = useState<string | null>(null);
   const [dragOverColumnId, setDragOverColumnId] = useState<string | null>(null);
   const [cardDropTarget, setCardDropTarget] = useState<{
@@ -698,33 +702,31 @@ export function BoardViewer({
 
   const startAddingInColumn = useCallback((columnId: string) => {
     setAddingColumnId(columnId);
-    setNewCardTitle('');
-    setNewCardAssignee('');
-    setNewCardType('task');
-    setNewCardPriority('');
-    setNewCardTags('');
   }, []);
 
   const cancelAddingCard = useCallback(() => {
     setAddingColumnId(null);
-    setNewCardTitle('');
-    setNewCardAssignee('');
-    setNewCardType('task');
-    setNewCardPriority('');
-    setNewCardTags('');
   }, []);
 
   const atCardLimit = board.cards.length >= MAX_CARDS;
 
-  const addCard = (columnId: string) => {
-    if (atCardLimit) return;
-    const title = newCardTitle.trim().slice(0, MAX_TITLE_LENGTH);
+  /** Create a card from the Add card popup; the same limits the drawer enforces apply. */
+  const addCard = (draft: NewCardDraft) => {
+    const currentBoard = boardRef.current;
+    if (currentBoard.cards.length >= MAX_CARDS) return;
+    const title = draft.title.trim().slice(0, MAX_TITLE_LENGTH);
     if (!title) return;
-    const existingIds = new Set(board.cards.map((c) => c.id));
-    const assignee = newCardAssignee.trim().slice(0, MAX_ASSIGNEE_LENGTH);
+    const columnId = currentBoard.columns.some((c) => c.id === draft.column_id)
+      ? draft.column_id
+      : currentBoard.columns[0]?.id;
+    if (!columnId) return;
+    const existingIds = new Set(currentBoard.cards.map((c) => c.id));
+    const assignee = draft.assignee.trim().slice(0, MAX_ASSIGNEE_LENGTH);
+    const description = draft.description.trim().slice(0, MAX_DESCRIPTION_LENGTH);
+    const parentId = draft.parent_id && existingIds.has(draft.parent_id) ? draft.parent_id : '';
     const parsedTags = [
       ...new Set(
-        newCardTags
+        draft.tags
           .split(',')
           .map((t) => t.trim().replace(/^#+/, '').toLowerCase())
           .filter((t) => t.length > 0 && t.length <= MAX_TAG_LENGTH),
@@ -734,13 +736,45 @@ export function BoardViewer({
       id: newId('card', existingIds),
       column_id: columnId,
       title,
-      type: newCardType,
+      type: draft.type,
+      ...(parentId ? { parent_id: parentId } : {}),
       ...(assignee ? { assignee } : {}),
-      ...(newCardPriority ? { priority: newCardPriority } : {}),
+      ...(draft.priority ? { priority: draft.priority } : {}),
       ...(parsedTags.length > 0 ? { tags: parsedTags } : {}),
+      ...(description ? { description } : {}),
     };
-    commit({ ...board, cards: [...board.cards, card] });
+    commit({ ...currentBoard, cards: [...currentBoard.cards, card] });
     cancelAddingCard();
+    const column = currentBoard.columns.find((c) => c.id === columnId);
+    announce(`Added "${title}" to ${column?.title ?? 'the board'}`);
+  };
+
+  /** Column management: add, rename and delete (cards move, never vanish). */
+  const handleAddColumn = (title: string): string | null => {
+    const result = addColumn(boardRef.current, title);
+    if (!result.ok) return result.error;
+    commit(result.board);
+    announce(`Added column "${title.trim()}"`);
+    return null;
+  };
+
+  const handleRenameColumn = (columnId: string, title: string) => {
+    const result = renameColumn(boardRef.current, columnId, title);
+    setRenamingColumnId(null);
+    if (result.ok) commit(result.board);
+  };
+
+  const handleDeleteColumn = (columnId: string, moveToId: string | null) => {
+    const currentBoard = boardRef.current;
+    const removed = currentBoard.columns.find((c) => c.id === columnId);
+    const result = deleteColumn(currentBoard, columnId, moveToId);
+    setDeletingColumnId(null);
+    if (!result.ok) {
+      announce(result.error);
+      return;
+    }
+    commit(result.board);
+    announce(`Deleted column "${removed?.title ?? columnId}"`);
   };
 
   const addChildCard = useCallback(
@@ -869,6 +903,34 @@ export function BoardViewer({
 
   return (
     <div className="board-shell" data-testid="board-viewer">
+      {editable && addingColumnId !== null ? (
+        <AddCardDialog
+          columns={board.columns}
+          initialColumnId={addingColumnId}
+          parents={board.cards
+            .filter((c) => cardTypeOf(c) !== 'subtask')
+            .map((c) => ({ id: c.id, title: c.title, type: cardTypeOf(c) }))}
+          limits={{ title: MAX_TITLE_LENGTH, assignee: MAX_ASSIGNEE_LENGTH, description: MAX_DESCRIPTION_LENGTH }}
+          atCardLimit={atCardLimit}
+          onAdd={addCard}
+          onClose={cancelAddingCard}
+        />
+      ) : null}
+      {editable && deletingColumnId !== null
+        ? (() => {
+            const column = board.columns.find((c) => c.id === deletingColumnId);
+            if (!column) return null;
+            return (
+              <DeleteColumnDialog
+                column={column}
+                columns={board.columns}
+                cardCount={board.cards.filter((c) => c.column_id === column.id).length}
+                onConfirm={(moveToId) => handleDeleteColumn(column.id, moveToId)}
+                onClose={() => setDeletingColumnId(null)}
+              />
+            );
+          })()
+        : null}
       {/* Toolbar */}
       <div className="board-toolbar">
         <div className="board-toolbar__controls">
@@ -1074,7 +1136,7 @@ export function BoardViewer({
                 ) : null}
 
                 <header
-                  draggable={editable}
+                  draggable={editable && renamingColumnId !== col.id}
                   onDragStart={(e) => {
                     if (!editable) return;
                     setDraggingColumnId(col.id);
@@ -1089,7 +1151,22 @@ export function BoardViewer({
                     {editable ? (
                       <GripVertical className="h-3.5 w-3.5 shrink-0 text-[var(--color-muted)] opacity-60" aria-hidden="true" />
                     ) : null}
-                    <span className="truncate">{col.title}</span>
+                    {renamingColumnId === col.id ? (
+                      <ColumnTitleInput
+                        columnId={col.id}
+                        initial={col.title}
+                        onSubmit={(title) => handleRenameColumn(col.id, title)}
+                        onCancel={() => setRenamingColumnId(null)}
+                      />
+                    ) : (
+                      <span
+                        className="truncate"
+                        onDoubleClick={editable ? () => setRenamingColumnId(col.id) : undefined}
+                        title={editable ? 'Double-click to rename' : undefined}
+                      >
+                        {col.title}
+                      </span>
+                    )}
                   </span>
                   <div className="flex shrink-0 items-center gap-1">
                     {editable && board.columns.length > 1 ? (
@@ -1123,6 +1200,25 @@ export function BoardViewer({
                       </>
                     ) : null}
                     <span className="board-col__count">{colCards.length}</span>
+                    {editable ? (
+                      <ColumnMenu
+                        title={col.title}
+                        columnId={col.id}
+                        canMoveLeft={colIndex > 0}
+                        canMoveRight={colIndex < board.columns.length - 1}
+                        canDelete={board.columns.length > 1}
+                        onRename={() => setRenamingColumnId(col.id)}
+                        onMoveLeft={() => {
+                          const prevCol = board.columns[colIndex - 1];
+                          if (prevCol) reorderColumn(col.id, prevCol.id, 'before');
+                        }}
+                        onMoveRight={() => {
+                          const nextCol = board.columns[colIndex + 1];
+                          if (nextCol) reorderColumn(col.id, nextCol.id, 'after');
+                        }}
+                        onDelete={() => setDeletingColumnId(col.id)}
+                      />
+                    ) : null}
                   </div>
                 </header>
 
@@ -1170,99 +1266,7 @@ export function BoardViewer({
                   ) : null}
 
                   {editable ? (
-                    addingColumnId === col.id ? (
-                      <form
-                        onSubmit={(e) => {
-                          e.preventDefault();
-                          addCard(col.id);
-                        }}
-                        onKeyDown={(e) => {
-                          if (e.key === 'Escape') {
-                            e.preventDefault();
-                            e.stopPropagation();
-                            cancelAddingCard();
-                          }
-                        }}
-                        className="board-add-form"
-                      >
-                        <input
-                          type="text"
-                          aria-label="New card title"
-                          maxLength={MAX_TITLE_LENGTH}
-                          value={newCardTitle}
-                          onChange={(e) => setNewCardTitle(e.target.value)}
-                          placeholder="Card title…"
-                          autoFocus
-                          data-testid={`board-new-card-title-${col.id}`}
-                          className="w-full border border-[var(--color-line)] bg-[var(--color-surface)] px-2 py-1 text-xs outline-none focus:border-[var(--color-ink)]"
-                        />
-                        <div className="flex gap-1.5">
-                          <CurioSelect
-                            aria-label="Card type"
-                            value={newCardType}
-                            onChange={(val) => setNewCardType(val as BoardCardType)}
-                            data-testid={`board-new-card-type-${col.id}`}
-                            options={[
-                              { value: 'task', label: 'Task' },
-                              { value: 'epic', label: 'Epic' },
-                              { value: 'subtask', label: 'Subtask' },
-                            ]}
-                            className="font-mono"
-                          />
-                          <input
-                            type="text"
-                            aria-label="New card assignee"
-                            maxLength={MAX_ASSIGNEE_LENGTH}
-                            value={newCardAssignee}
-                            onChange={(e) => setNewCardAssignee(e.target.value)}
-                            placeholder="Assignee (@pi-sec or email)"
-                            data-testid={`board-new-card-assignee-${col.id}`}
-                            className="min-w-0 flex-1 border border-[var(--color-line)] bg-[var(--color-surface)] px-2 py-1 font-mono text-xs outline-none focus:border-[var(--color-ink)]"
-                          />
-                        </div>
-                        <div className="flex gap-1.5">
-                          <CurioSelect
-                            aria-label="New card priority"
-                            value={newCardPriority}
-                            onChange={(val) => setNewCardPriority(val as '' | BoardPriority)}
-                            data-testid={`board-new-card-priority-${col.id}`}
-                            options={[
-                              { value: '', label: 'None' },
-                              { value: 'urgent', label: 'Urgent' },
-                              { value: 'high', label: 'High' },
-                              { value: 'medium', label: 'Medium' },
-                              { value: 'low', label: 'Low' },
-                            ]}
-                            className="shrink-0 font-mono"
-                          />
-                          <input
-                            type="text"
-                            aria-label="New card tags"
-                            value={newCardTags}
-                            onChange={(e) => setNewCardTags(e.target.value)}
-                            placeholder="Tags (e.g. security, docs)"
-                            data-testid={`board-new-card-tags-${col.id}`}
-                            className="min-w-0 flex-1 border border-[var(--color-line)] bg-[var(--color-surface)] px-2 py-1 font-mono text-xs outline-none focus:border-[var(--color-ink)]"
-                          />
-                        </div>
-                        <div className="flex items-center gap-1.5 pt-1">
-                          <button
-                            type="submit"
-                            disabled={atCardLimit || !newCardTitle.trim()}
-                            className="btn btn-primary !min-h-0 px-3 py-1 text-xs"
-                          >
-                            Add
-                          </button>
-                          <button
-                            type="button"
-                            onClick={cancelAddingCard}
-                            className="btn btn-soft !min-h-0 px-2.5 py-1 text-xs"
-                          >
-                            Cancel
-                          </button>
-                        </div>
-                      </form>
-                    ) : (
+                    (
                       <button
                         type="button"
                         disabled={atCardLimit}
@@ -1280,6 +1284,8 @@ export function BoardViewer({
               </section>
             );
           })}
+
+          {editable ? <AddColumnTray count={board.columns.length} onAdd={handleAddColumn} /> : null}
 
           {unassignedCards.length > 0 ? (
             <section
@@ -2078,6 +2084,9 @@ function CardDetailDrawer({
   const dispatchNotice = offlineAgentNotice(dispatchHandle, connectedAgents);
   const commentNotice = offlineAgentNotice(commentBody, connectedAgents);
   const replyNotice = offlineAgentNotice(replyBody, connectedAgents);
+  // The drawer's status chip uses the card's column accent, like the column header dot.
+  const drawerColumnIndex = columns.findIndex((col) => col.id === card.column_id);
+  const drawerAccent = drawerColumnIndex === -1 ? null : COLUMN_ACCENTS[drawerColumnIndex % COLUMN_ACCENTS.length] ?? null;
 
   return (
     <Dialog.Root
@@ -2104,7 +2113,8 @@ function CardDetailDrawer({
             }
           }}
           data-testid="board-card-drawer"
-          className="curio-overlay-shadow fixed right-0 top-0 z-50 flex h-full w-[min(32rem,100vw)] flex-col border-l border-[var(--color-line-strong)] bg-[var(--color-surface)] text-sm text-[var(--color-ink)] outline-none"
+          className="board-themed board-drawer fixed right-0 top-0 z-50 flex h-full w-[min(32rem,100vw)] flex-col border-l text-sm text-[var(--color-ink)] outline-none"
+          style={drawerAccent ? ({ '--board-col-accent': drawerAccent } as CSSProperties) : undefined}
         >
           <div className="flex items-start justify-between gap-3 border-b border-[var(--color-line)] p-4">
             <div className="min-w-0 flex-1">
@@ -2160,6 +2170,10 @@ function CardDetailDrawer({
               <Dialog.Description className="mt-0.5 font-mono text-[11px] text-[var(--color-muted)]">
                 {card.id}
               </Dialog.Description>
+              <span className="board-drawer__status" data-testid="board-card-status-chip">
+                <i aria-hidden="true" />
+                {columnById.get(card.column_id)?.title ?? 'Unassigned'}
+              </span>
             </div>
             {editable ? (
               editing ? (

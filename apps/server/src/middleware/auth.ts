@@ -280,6 +280,8 @@ async function resolveViaPlugin(
   const assertion = await plugin.authenticate(request, peer);
   if (!assertion) return null;
   const resolved = await deps.identity.resolve(assertion);
+  // A disabled account never authenticates, even while its IdP keeps asserting it (AC-7).
+  if (resolved.user.deactivatedAt !== null) return null;
   const isMcp = requestPath === '/mcp' || requestPath.startsWith('/mcp/');
   if (isMcp) {
     const scopes = normalizeScopes(assertion.mcpScopes ?? deps.config.gatewayMcpDefaultScopes);

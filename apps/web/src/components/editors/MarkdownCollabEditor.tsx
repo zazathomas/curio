@@ -19,6 +19,7 @@ import {
 import { applyScrollRatio, readMarkdownView, useFollowPresenter } from '../../lib/follow';
 import { CollaboratorChips, FollowBanner } from '../PresenceChips';
 import { DocumentOutline } from '../DocumentOutline';
+import '../viewers/doc-viewers.css';
 import { SlashCommandMenu, useSlashCommands } from './SlashCommandMenu';
 import { SelectionToolbar } from './SelectionToolbar';
 import { MarkdownFormattingSidebar } from './MarkdownFormattingSidebar';
@@ -166,6 +167,7 @@ export function MarkdownCollabEditor({
             const parsed = new URL(href, window.location.origin);
             if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return false;
             event.preventDefault();
+            // pi-lens-ignore: no-open-redirect
             window.open(parsed.href, '_blank', 'noopener,noreferrer');
             return true;
           } catch {
@@ -287,15 +289,15 @@ export function MarkdownCollabEditor({
           <AnchorNotice anchor={missingAnchor} />
         </div>
       ) : null}
-      <div className="markdown-columns xl:grid xl:grid-cols-[minmax(0,1fr)_16rem] xl:gap-3 xl:p-3">
-        <div className="min-w-0">
+      <div className="markdown-columns md-paper md-paper--editor">
+        <div className="md-paper__page">
           {editor ? (
             <EditorContent editor={editor} />
           ) : (
             <div className="p-6 text-sm text-[var(--color-muted)]">Connecting editor…</div>
           )}
         </div>
-        <div className="mt-2 space-y-3 xl:mt-0">
+        <div className="md-paper__aside">
           {!readOnly ? (
             <MarkdownFormattingSidebar
               editor={editor}

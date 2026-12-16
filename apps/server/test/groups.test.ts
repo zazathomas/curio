@@ -747,6 +747,7 @@ async function seedUsers(h: Harness, count: number): Promise<void> {
       lastSeenAt: null,
       isOperator: false,
       commentNotifications: false,
+      deactivatedAt: null,
     };
     await h.repo.insertUser(user);
   }

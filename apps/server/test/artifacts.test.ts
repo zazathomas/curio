@@ -569,6 +569,75 @@ describe('listing (LC-4)', () => {
   });
 });
 
+describe('conditional reads (RD-9, P2 #14)', () => {
+  it('revalidates with a weak validator, a list, and `*` on the live and version views', async () => {
+    harness = await createHarness();
+    const cookie = await signIn(harness);
+    const created = await createArtifact(harness, cookie, {
+      title: 'Revalidation', type: 'text/markdown', content: '# One',
+    });
+    expect(created.status).toBe(201);
+    const slug = String(created.body.slug);
+    const get = (path: string, ifNoneMatch: string) =>
+      jsonRequest(harness!.app, path, {
+        headers: { cookie: `curio_session=${cookie}`, 'if-none-match': ifNoneMatch },
+      });
+
+    const live = await jsonRequest(harness.app, `/api/v1/artifacts/${slug}`, { headers: { cookie: `curio_session=${cookie}` } });
+    const etag = live.headers.get('etag') ?? '';
+    expect(etag).toMatch(/^"[0-9a-f]{64}-v1-f0"$/);
+
+    // A gzip-encoding intermediary downgrades the validator to `W/"..."`; RFC 9110 compares weakly.
+    expect((await get(`/api/v1/artifacts/${slug}`, `W/${etag}`)).status).toBe(304);
+    expect((await get(`/api/v1/artifacts/${slug}`, `"stale", ${etag}`)).status).toBe(304);
+    expect((await get(`/api/v1/artifacts/${slug}`, '*')).status).toBe(304);
+    expect((await get(`/api/v1/artifacts/${slug}`, 'W/"other"')).status).toBe(200);
+
+    // The historical view revalidates too, against its own version-scoped tag.
+    const version = await jsonRequest(harness.app, `/api/v1/artifacts/${slug}/versions/1`, {
+      headers: { cookie: `curio_session=${cookie}` },
+    });
+    const versionTag = version.headers.get('etag') ?? '';
+    expect(versionTag).toBe(etag);
+    const revalidated = await get(`/api/v1/artifacts/${slug}/versions/1`, `W/${versionTag}`);
+    expect(revalidated.status).toBe(304);
+    expect(revalidated.text).toBe('');
+
+    // A newer version invalidates the old tag on both endpoints.
+    await jsonRequest(harness.app, `/api/v1/artifacts/${slug}`, {
+      method: 'PUT',
+      headers: { cookie: `curio_session=${cookie}`, origin: harness.config.baseUrl },
+      body: JSON.stringify({ content: '# Two', parent_version: 1 }),
+    });
+    expect((await get(`/api/v1/artifacts/${slug}`, `W/${etag}`)).status).toBe(200);
+    // The pinned historical view of version 1 is still revalidatable against its old tag.
+    expect((await get(`/api/v1/artifacts/${slug}/versions/1`, `W/${versionTag}`)).status).toBe(304);
+  });
+});
+
+describe('library search escaping (P2 #3)', () => {
+  it('treats `%` and `_` as literal characters, never as LIKE wildcards', async () => {
+    harness = await createHarness();
+    const cookie = await signIn(harness);
+    for (const title of ['Progress 100% done', 'snake_case notes', 'plain notes']) {
+      const created = await createArtifact(harness, cookie, { title, type: 'text/markdown', content: 'body' });
+      expect(created.status, JSON.stringify(created.body)).toBe(201);
+    }
+    // A lone `%` used to match every artifact in the library.
+    const search = async (needle: string): Promise<string[]> => {
+      const res = await jsonRequest(harness!.app, `/api/v1/artifacts?scope=mine&query=${encodeURIComponent(needle)}`, {
+        headers: { cookie: `curio_session=${cookie}` },
+      });
+      expect(res.status).toBe(200);
+      return (res.body as { artifacts: { title: string }[] }).artifacts.map((artifact) => artifact.title);
+    };
+    expect(await search('%')).toEqual(['Progress 100% done']);
+    expect(await search('_')).toEqual(['snake_case notes']);
+    expect(await search('100% done')).toEqual(['Progress 100% done']);
+    expect(await search('snake_case')).toEqual(['snake_case notes']);
+  });
+});
+
 describe('delete and downloads (LC-3, EX-1)', () => {
   it('soft deletes for the owner and hides the artifact afterwards', async () => {
     harness = await createHarness();

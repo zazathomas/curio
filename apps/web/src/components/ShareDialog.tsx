@@ -5,6 +5,7 @@ import { CurioSelect } from './CurioSelect';
 import { Avatar } from './ui';
 import { ArtifactArtwork } from './LibraryArtwork';
 import type { InviteDelivery } from '@curio/shared/schemas';
+import type { ArtifactPreview } from '@curio/shared/preview';
 import { api, ApiError, type ArtifactView, type GrantSummary } from '../lib/api';
 import { expiryBadge, expiryBadgeClass } from '../lib/expiry';
 // The share view reuses the review surface's shared design tokens and `.rs-*` chrome.
@@ -108,6 +109,30 @@ export function ShareDialog({ artifact, onClose }: ShareDialogProps) {
   const onCloseRef = useRef(onClose);
   onCloseRef.current = onClose;
   const [access, setAccess] = useState<'loading' | 'ready' | 'failed' | 'denied'>('loading');
+  // The sample card paints the same inert thumbnail as the artifact's gallery card, built by the
+  // server from the artifact's current version (never a generic placeholder).
+  const [preview, setPreview] = useState<ArtifactPreview | null>(null);
+  const [thumbnailSource, setThumbnailSource] = useState<string | null>(null);
+  const [thumbnailLanguage, setThumbnailLanguage] = useState<string | null>(null);
+  useEffect(() => {
+    let cancelled = false;
+    setPreview(null);
+    setThumbnailSource(null);
+    api
+      .artifactPreview(slug)
+      .then((result) => {
+        if (cancelled) return;
+        setPreview(result.preview);
+        setThumbnailSource(result.thumbnail_source);
+        setThumbnailLanguage(result.thumbnail_language);
+      })
+      .catch(() => {
+        /* Keep the type artwork; the preview is decorative. */
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [slug, artifact.current_version]);
   const [inherited, setInherited] = useState(false);
   const [manage, setManage] = useState(false);
   const [editorsCanInvite, setEditorsCanInvite] = useState(false);
@@ -483,7 +508,17 @@ export function ShareDialog({ artifact, onClose }: ShareDialogProps) {
     <div className="rs-share" data-testid="share-dialog">
       <div className="shareStage">
         <div className="shareSample" data-testid="share-preview">
-          <ArtifactArtwork artifact={artifact} />
+          <ArtifactArtwork
+            artifact={{
+              type: artifact.type,
+              title: artifact.title,
+              preview,
+              slug: artifact.slug,
+              current_version: artifact.current_version,
+              thumbnail_source: thumbnailSource,
+              thumbnail_language: thumbnailLanguage,
+            }}
+          />
           <h2 className="shareSample__title" title={artifact.title}>{artifact.title}</h2>
           <p className="shareSample__desc">
             {typeLabel(artifact.type)} artifact · version {artifact.current_version}

@@ -1,12 +1,12 @@
 /**
  * Human CLI subcommands (AI-3): `curio list`, `curio get`, and `curio share`.
  *
- * These reuse the stored OAuth credentials and the documented REST API, so scripts and
- * terminals get the same contract agents use.
+ * These use the documented REST API through the same credential path as the stdio proxy: an
+ * explicit `CURIO_TOKEN`/`--token` + `CURIO_URL`/`--url` pair, or a saved OAuth profile.
  */
 
 import { writeFile } from 'node:fs/promises';
-import { apiRequest } from './oauth-client.js';
+import { apiRequest, type ApiCredentials } from './cli-api.js';
 
 export interface ArtifactSummaryRow {
   slug: string;
@@ -44,7 +44,14 @@ function formatDate(ms: number): string {
 }
 
 export async function runList(
-  options: { scope?: string; query?: string; type?: string; limit?: number; json?: boolean } = {},
+  options: {
+    scope?: string;
+    query?: string;
+    type?: string;
+    limit?: number;
+    json?: boolean;
+    credentials?: ApiCredentials;
+  } = {},
 ): Promise<string> {
   const search = new URLSearchParams({ scope: options.scope ?? 'mine' });
   if (options.query) search.set('query', options.query);
@@ -52,6 +59,8 @@ export async function runList(
   if (options.limit) search.set('limit', String(options.limit));
   const body = await apiRequest<{ artifacts: ArtifactSummaryRow[]; next_cursor: string | null }>(
     `/api/v1/artifacts?${search.toString()}`,
+    {},
+    options.credentials,
   );
   if (options.json) return `${JSON.stringify(body, null, 2)}\n`;
   if (body.artifacts.length === 0) return `No artifacts in scope "${options.scope ?? 'mine'}".\n`;
@@ -78,12 +87,16 @@ export async function runList(
 
 export async function runGet(
   slug: string,
-  options: { version?: number; out?: string; json?: boolean } = {},
+  options: { version?: number; out?: string; json?: boolean; credentials?: ApiCredentials } = {},
 ): Promise<string> {
   const search = new URLSearchParams();
   if (options.version) search.set('version', String(options.version));
   const suffix = search.toString() ? `?${search.toString()}` : '';
-  const artifact = await apiRequest<ArtifactDetail>(`/api/v1/artifacts/${encodeURIComponent(slug)}${suffix}`);
+  const artifact = await apiRequest<ArtifactDetail>(
+    `/api/v1/artifacts/${encodeURIComponent(slug)}${suffix}`,
+    {},
+    options.credentials,
+  );
   const version = artifact.version;
   if (!version) throw new Error(`Artifact "${slug}" has no version to print.`);
   if (options.out) {
@@ -106,16 +119,17 @@ export async function runGet(
 
 export async function runShare(
   slug: string,
-  options: { email?: string; emails?: string[]; role?: string; json?: boolean },
+  options: { email?: string; emails?: string[]; role?: string; json?: boolean; credentials?: ApiCredentials },
 ): Promise<string> {
   const emails = [...(options.email ? [options.email] : []), ...(options.emails ?? [])]
     .map((value) => value.trim().toLowerCase())
     .filter((value) => value.length > 0);
   if (emails.length === 0) throw new Error('Provide at least one --email address.');
-  const result = await apiRequest<ShareResult>(`/api/v1/artifacts/${encodeURIComponent(slug)}/share`, {
-    method: 'POST',
-    body: { emails, role: options.role ?? 'viewer' },
-  });
+  const result = await apiRequest<ShareResult>(
+    `/api/v1/artifacts/${encodeURIComponent(slug)}/share`,
+    { method: 'POST', body: { emails, role: options.role ?? 'viewer' } },
+    options.credentials,
+  );
   if (options.json) return `${JSON.stringify(result, null, 2)}\n`;
   const lines = result.results.map((entry) =>
     entry.status === 'blocked'

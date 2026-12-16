@@ -8,7 +8,7 @@
 
 import { createHash, randomUUID } from 'node:crypto';
 import { sql, type SQL } from 'drizzle-orm';
-import { browserCheckViewportResultSchema, extractArtifactPreview, parseScopesJson, proposalPatchSchema, type ArtifactPreview, type Capability, type PatchHunk } from '@curio/shared';
+import { browserCheckViewportResultSchema, extractArtifactPreview, extractThumbnailSource, parseScopesJson, proposalPatchSchema, type ArtifactPreview, type Capability, type PatchHunk } from '@curio/shared';
 import type { Db, DbBackupResult, DbHealth, Queryable } from './index.js';
 import type {
   ApiToken,
@@ -266,6 +266,10 @@ export interface ArtifactSummaryRow extends Artifact {
   starred?: boolean;
   /** Safe, bounded, inert summary preview for gallery card thumbnails. */
   preview?: ArtifactPreview | null;
+  /** Web gallery live-thumbnail source (see extractThumbnailSource); same gate as `preview`. */
+  thumbnailSource?: string | null;
+  /** Code language for the live thumbnail's highlighting and file name. */
+  thumbnailLanguage?: string | null;
 }
 
 /** One exact `(artifact, version)` pair a bulk read resolves. */
@@ -376,6 +380,7 @@ function mapUser(row: Record<string, unknown>): User {
     lastSeenAt: numOrNull(row.last_seen_at),
     isOperator: bool(row.is_operator),
     commentNotifications: bool(row.comment_notifications),
+    deactivatedAt: numOrNull(row.deactivated_at),
   };
 }
 
@@ -921,6 +926,15 @@ export class Repo {
 
   async setUserOperator(id: string, isOperator: boolean): Promise<void> {
     await this.query.run(sql`UPDATE users SET is_operator = ${isOperator} WHERE id = ${id}`);
+  }
+
+  /**
+   * Durable deactivation (SCIM `active: false`): every sign-in path refuses a user whose
+   * `deactivated_at` is set, so revoking sessions and tokens is not undone by the next OIDC
+   * assertion or magic link. `null` reactivates the account.
+   */
+  async setUserDeactivatedAt(userId: string, timestamp: number | null): Promise<void> {
+    await this.query.run(sql`UPDATE users SET deactivated_at = ${timestamp} WHERE id = ${userId}`);
   }
 
   /* -------------------------- external identities -------------------------- */
@@ -1908,9 +1922,11 @@ export class Repo {
     }
 
     if (hasQuery) {
-      const like = `%${filter.query!.trim().toLowerCase()}%`;
+      // A literal `%` or `_` in the search box must not widen into a wildcard (AC-8: no
+      // over-broad reads), so the needle is escaped and matched with an explicit ESCAPE.
+      const like = `%${escapeLike(filter.query!.trim().toLowerCase())}%`;
       clauses.push(
-        sql`(LOWER(a.title) LIKE ${like} OR LOWER(COALESCE(v.content, '')) LIKE ${like} OR LOWER(COALESCE(v.files_json, '')) LIKE ${like})`,
+        sql`(LOWER(a.title) LIKE ${like} ESCAPE '\\' OR LOWER(COALESCE(v.content, '')) LIKE ${like} ESCAPE '\\' OR LOWER(COALESCE(v.files_json, '')) LIKE ${like} ESCAPE '\\')`,
       );
     }
 
@@ -1938,7 +1954,7 @@ export class Repo {
         : sql``
     }${
       wantPreview
-        ? sql`, substr(v.content, 1, 65536) AS preview_source, substr(v.files_json, 1, 4096) AS preview_files`
+        ? sql`, substr(v.content, 1, 65536) AS preview_source, substr(v.files_json, 1, 4096) AS preview_files, v.language AS preview_language`
         : sql``
     }`;
     const offsetClause = filter.offset !== undefined && !cursor ? sql` OFFSET ${filter.offset}` : sql``;
@@ -1982,6 +1998,8 @@ export class Repo {
             strOrNull(row.preview_source),
             strOrNull(row.preview_files),
           ),
+          thumbnailSource: extractThumbnailSource(mapped.type, strOrNull(row.preview_source)),
+          thumbnailLanguage: strOrNull(row.preview_language),
         } : {}),
       };
     });

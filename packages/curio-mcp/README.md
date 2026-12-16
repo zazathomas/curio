@@ -101,7 +101,14 @@ npx -y curio-mcp share quiet-harbor-4f2a --email teammate@example.com --role edi
 npx -y curio-mcp export quiet-harbor-4f2a --out quiet-harbor.curio.zip
 npx -y curio-mcp export quiet-harbor-4f2a --out with-records.curio.zip --history --comments --json
 npx -y curio-mcp import quiet-harbor.curio.zip --json
+# No saved profile? Every command also takes --url and --token.
+CURIO_URL=https://curio.example.com CURIO_TOKEN=curio_xxx_yyy npx -y curio-mcp list --json
+npx -y curio-mcp get quiet-harbor-4f2a --url https://curio.example.com --token curio_xxx_yyy
 ```
+
+`list`, `get`, `share`, `export`, `import`, `whoami` and `doctor` share one credential path
+with the stdio proxy. An unknown option (for example `--tokn`) exits `1` and names the
+accepted options instead of being ignored.
 
 ## Portable copies
 

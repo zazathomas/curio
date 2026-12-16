@@ -153,6 +153,28 @@ describe('storage limits (ST-2, ST-5)', () => {
   });
 });
 
+describe('storage key validation (AI-7 / QA-UX-01)', () => {
+  it('names both the 256-character limit and the observed key length', async () => {
+    harness = await createHarness({ env: STORAGE_ENV });
+    const owner = await signIn(harness, 'key-limit@example.com');
+    const artifact = await storageArtifact(harness, owner);
+
+    const tooLong = 'k'.repeat(257);
+    const rejected = await setValue(harness, owner, artifact.slug, tooLong, { ok: true });
+    expect(rejected.status).toBe(400);
+    const message = String((rejected.body as { message: string }).message);
+    expect(message).toContain('257');
+    expect(message).toContain('256');
+
+    const slash = await setValue(harness, owner, artifact.slug, 'a/b', { ok: true });
+    expect(slash.status).toBe(400);
+    expect(String((slash.body as { message: string }).message)).toContain('256');
+
+    const atLimit = await setValue(harness, owner, artifact.slug, 'k'.repeat(256), { ok: true });
+    expect(atLimit.status).toBe(200);
+  });
+});
+
 describe('storage authorization (ST-3, ST-4)', () => {
   it('lets viewers read but not write the shared namespace, and lets contributors write', async () => {
     harness = await createHarness({ env: STORAGE_ENV });

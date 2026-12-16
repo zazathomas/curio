@@ -44,9 +44,24 @@
   padding: 28px;
 }
 
+/* One cell spanning the canvas, so percentage max sizes resolve against the visible stage:
+   diagrams are centered and shrink to fit, never enlarged past their natural size. */
+.diagram-canvas--mermaid {
+  grid-template-columns: minmax(0, 1fr);
+  grid-template-rows: minmax(0, 1fr);
+}
+
 .diagram-canvas--mermaid svg {
-  max-width: 100%;
+  width: auto;
   height: auto;
+  max-width: 100%;
+  max-height: 100%;
+}
+
+/* Artifact workspace: the diagram stage is the visible canvas below the toolbar. */
+.workspace-reader[data-reader-fill='viewport'] .diagram-canvas--mermaid {
+  min-height: 0;
+  overflow: hidden;
 }
 
 /* Excalidraw stage: dotted pattern is painted on an inert overlay so Excalidraw's own
@@ -63,6 +78,22 @@
   z-index: 1;
   background-image: radial-gradient(var(--diagram-dot) 1.15px, transparent 1.15px);
   background-size: 18px 18px;
+}
+
+/* The drawing stays invisible until it has been centered and fitted, then fades in, so it never
+   jumps from its saved scroll position. The dotted stage is visible meanwhile. */
+.diagram-canvas--excalidraw .excalidraw {
+  transition: opacity 160ms ease-out;
+}
+
+.diagram-canvas--excalidraw[data-fitting] .excalidraw {
+  opacity: 0;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .diagram-canvas--excalidraw .excalidraw {
+    transition: none;
+  }
 }
 
 /* Keep Excalidraw's interactive chrome above the passive dot grid. */
@@ -365,27 +396,57 @@
   box-shadow: inset 0 0 0 1.5px var(--csv-active-ring);
 }
 
+/* Editing keeps the read-only sheet's exact metrics: same padding, font and nowrap sizing (an
+   invisible copy of each value sizes the column), with the input laid over it. */
 .csv-sheet__edit-cell {
+  position: relative;
+  min-width: 4.5rem;
+  padding: 7px 11px;
   border-right: 1px solid var(--csv-grid-line);
   border-bottom: 1px solid var(--csv-grid-line);
-  padding: 0;
+  color: var(--color-ink);
+  white-space: nowrap;
+}
+
+.csv-sheet__edit-cell.is-numeric {
+  font-family: var(--font-mono);
+  font-size: 12.5px;
+  text-align: right;
+}
+
+.csv-sheet__edit-sizer {
+  display: block;
+  visibility: hidden;
+  white-space: pre;
 }
 
 .csv-sheet__edit-input {
+  position: absolute;
+  inset: 0;
   width: 100%;
-  min-width: 7rem;
-  padding: 7px 10px;
+  min-width: 0;
+  padding: inherit;
   border: 0;
   border-radius: 0;
   background: transparent;
-  color: var(--color-ink);
-  font-size: 13px;
+  color: inherit;
+  font: inherit;
+  letter-spacing: inherit;
+  text-align: inherit;
   outline: none;
 }
 
 .csv-sheet__edit-input:focus {
   background: var(--csv-active-bg);
   box-shadow: inset 0 0 0 1.5px var(--csv-active-ring);
+}
+
+/* Header row in the editor mirrors .csv-sheet__header-row in the reader. */
+.csv-sheet__edit-header .csv-sheet__edit-cell {
+  padding: 8px 11px;
+  border-bottom: 1.5px solid var(--csv-border);
+  background: var(--csv-rowhead-bg);
+  font-weight: 650;
 }
 
 .csv-sheet__remove {
@@ -395,8 +456,100 @@
   text-align: center;
 }
 
+/* Shareable references (#B4, #row-5, #col-C, #B2:D6): range fill, header highlight, link button. */
+.csv-sheet__hint {
+  color: var(--csv-colhead-ink);
+  font-size: 11px;
+}
+
+@media (max-width: 720px) {
+  .csv-sheet__hint {
+    display: none;
+  }
+}
+
+.csv-sheet__letters th,
+.csv-sheet__gutter {
+  cursor: pointer;
+}
+
+.csv-sheet__letters th.is-ref-head,
+.csv-sheet__gutter.is-ref-head {
+  background: var(--csv-active-bg);
+  color: var(--csv-active-ring);
+  font-weight: 700;
+}
+
+.csv-sheet__cell.is-in-ref,
+.csv-sheet__header-row th.is-in-ref,
+.csv-sheet__body tr.is-ref-row .csv-sheet__cell {
+  background: color-mix(in srgb, var(--csv-active-bg) 70%, transparent);
+}
+
+.csv-sheet__header-row th.is-selected {
+  box-shadow: inset 0 0 0 1.5px var(--csv-active-ring);
+}
+
+.csv-sheet__link {
+  display: inline-grid;
+  width: 24px;
+  height: 24px;
+  flex: none;
+  place-items: center;
+  border: 1px solid var(--csv-border);
+  border-radius: var(--radius-control);
+  background: var(--csv-cell-bg);
+  color: var(--csv-colhead-ink);
+}
+
+.csv-sheet__link:hover {
+  color: var(--csv-active-ring);
+}
+
+.csv-sheet__link.is-copied {
+  border-color: var(--csv-active-ring);
+  color: var(--csv-active-ring);
+}
+
+.csv-sheet__link svg {
+  width: 13px;
+  height: 13px;
+}
+
+/* Artifact workspace: the sheet reaches the page bottom (empty grid rows fill the rest) and
+   the page scrolls with long sheets; wide sheets keep horizontal scrolling. */
+.workspace-reader[data-reader-fill='page'] .csv-sheet {
+  flex: 1 0 auto;
+}
+
+.workspace-reader[data-reader-fill='page'] .csv-sheet__scroll {
+  flex: 1 0 auto;
+  max-height: none;
+}
+
+.csv-sheet__filler th,
+.csv-sheet__filler td {
+  pointer-events: none;
+}
+
+.csv-sheet__filler td {
+  padding: 7px 11px;
+  border-right: 1px solid var(--csv-grid-line);
+  border-bottom: 1px solid var(--csv-grid-line);
+}
+
+/* Focus mode: sheets and diagram canvases run edge to edge, with no frame at the viewport edge. */
+html.curio-focus .workspace-reader[data-reader-fill] :is(.csv-sheet, .diagram-canvas) {
+  border: 0;
+  border-radius: 0;
+}
+
 /* Exports & browser print: always plain without dotted backgrounds or spreadsheet chrome. */
 @media print {
+  .csv-sheet__filler {
+    display: none;
+  }
+
   .diagram-canvas,
   .diagram-canvas--mermaid,
   .diagram-canvas--excalidraw,

@@ -63,3 +63,57 @@ it('filters reviewable work before pagination, respects proposal locks and omits
   expect(agent.status).toBe(200);
   expect(agent.text).not.toMatch(/open_proposals|active_editors|last_change|can_invite/);
 });
+
+it('serves the Share view a gallery-identical preview only to authorized web readers', async () => {
+  const h = app = await createHarness();
+  const owner = await signIn(h, 'preview-owner@example.com');
+  const stranger = await signIn(h, 'preview-stranger@example.com');
+  const doc = await createArtifact(h, owner, { title: 'Field notes', type: 'text/markdown', content: '# Field notes\n\nFirst finding.\n' });
+
+  const single = await webRequest(h, owner, `/api/v1/artifacts/${doc.slug}/preview`);
+  expect(single.status).toBe(200);
+  const list = await webRequest(h, owner, '/api/v1/artifacts?scope=mine&include_preview=true');
+  const card = (list.body as { artifacts: { slug: string; preview: unknown }[] }).artifacts.find((a) => a.slug === doc.slug);
+  expect(card?.preview).toBeTruthy();
+  // Same extractor and source limits as the grid card.
+  expect((single.body as { preview: unknown }).preview).toEqual(card?.preview);
+
+  // Uniform no-access response for someone without a grant (AC-8).
+  expect((await webRequest(h, stranger, `/api/v1/artifacts/${doc.slug}/preview`)).status).toBe(403);
+
+  // Agents never receive body excerpts from this UI helper.
+  const token = await mintToken(h, owner.userId, ['curio:read']);
+  const agent = await agentRequest(h, token, `/api/v1/artifacts/${doc.slug}/preview`);
+  expect(agent.status).toBe(200);
+  expect(agent.body).toMatchObject({ slug: doc.slug, preview: null });
+  expect(agent.text).not.toContain('First finding');
+});
+
+it('gives web gallery readers a trimmed live-thumbnail source with the code language, never agents', async () => {
+  const h = app = await createHarness();
+  const owner = await signIn(h, 'thumb-owner@example.com');
+  const code = await createArtifact(h, owner, {
+    title: 'Verifier', type: 'application/vnd.curio.code', language: 'typescript', content: 'export const ok = true;\n',
+  });
+  const html = await createArtifact(h, owner, { title: 'App', type: 'text/html', content: '<h1>App</h1>' });
+
+  const list = await webRequest(h, owner, '/api/v1/artifacts?scope=mine&include_preview=true');
+  const rows = (list.body as { artifacts: { slug: string; thumbnail_source?: string; thumbnail_language?: string }[] }).artifacts;
+  const codeRow = rows.find((row) => row.slug === code.slug);
+  expect(codeRow).toMatchObject({ thumbnail_source: 'export const ok = true;\n', thumbnail_language: 'typescript' });
+  // Running apps render from their sandboxed render document instead of a source excerpt.
+  expect(rows.find((row) => row.slug === html.slug)?.thumbnail_source).toBeUndefined();
+
+  // Without include_preview there is no source at all.
+  const plain = await webRequest(h, owner, '/api/v1/artifacts?scope=mine');
+  expect(plain.text).not.toContain('thumbnail_source');
+
+  const single = await webRequest(h, owner, `/api/v1/artifacts/${code.slug}/preview`);
+  expect(single.body).toMatchObject({ thumbnail_source: 'export const ok = true;\n', thumbnail_language: 'typescript' });
+
+  const token = await mintToken(h, owner.userId, ['curio:read']);
+  const agentList = await agentRequest(h, token, '/api/v1/artifacts?scope=mine&include_preview=true');
+  expect(agentList.text).not.toContain('thumbnail_source');
+  const agentPreview = await agentRequest(h, token, `/api/v1/artifacts/${code.slug}/preview`);
+  expect(agentPreview.body).toMatchObject({ preview: null, thumbnail_source: null });
+});

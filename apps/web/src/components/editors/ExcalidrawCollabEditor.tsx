@@ -9,6 +9,7 @@ import { useTheme } from '../../lib/theme';
 import { CollaboratorChips, FollowBanner } from '../PresenceChips';
 import { PresenceBadge, type CollabEditorProps } from './MarkdownCollabEditor';
 import '../viewers/media-viewers.css';
+import { EXCALIDRAW_REVEAL_TIMEOUT_MS, fitExcalidrawScene } from '../../lib/diagramFit';
 
 /** Excalidraw scenes are serialized by the library itself; only `id` is relied on here. */
 interface SceneElement extends Record<string, unknown> {
@@ -57,6 +58,14 @@ export function ExcalidrawCollabEditor({
   const [loadError, setLoadError] = useState<string | null>(null);
   const [elementCount, setElementCount] = useState(0);
   const apiRef = useRef<ExcalidrawImperativeAPI | null>(null);
+  const fittedRef = useRef(false);
+  // Hidden until the first fit has painted (or the room turns out empty), so it never jumps.
+  const [revealed, setRevealed] = useState(false);
+  useEffect(() => {
+    if (revealed) return;
+    const timer = window.setTimeout(() => setRevealed(true), EXCALIDRAW_REVEAL_TIMEOUT_MS);
+    return () => window.clearTimeout(timer);
+  }, [revealed]);
   const applyingRemote = useRef(false);
   const sceneReadyRef = useRef(false);
   const resetTimerRef = useRef<number | null>(null);
@@ -158,6 +167,7 @@ export function ExcalidrawCollabEditor({
       if (resetTimerRef.current !== null) window.clearTimeout(resetTimerRef.current);
       // SAFETY: the serialized scene values are Excalidraw elements (written by onChange).
       api.updateScene({ elements: readScene() as unknown as OrderedExcalidrawElement[] });
+      if (!fittedRef.current) fittedRef.current = fitExcalidrawScene(api, () => setRevealed(true));
       resetTimerRef.current = window.setTimeout(() => {
         resetTimerRef.current = null;
         applyingRemote.current = false;
@@ -177,6 +187,8 @@ export function ExcalidrawCollabEditor({
       if (resetTimerRef.current !== null) window.clearTimeout(resetTimerRef.current);
       // SAFETY: the serialized scene values are Excalidraw elements (written by onChange).
       api.updateScene({ elements: readScene() as unknown as OrderedExcalidrawElement[] });
+      // The room's first sync can arrive after mount: center on the scene once it exists.
+      if (!fittedRef.current) fittedRef.current = fitExcalidrawScene(api, () => setRevealed(true));
       resetTimerRef.current = window.setTimeout(() => {
         resetTimerRef.current = null;
         applyingRemote.current = false;
@@ -303,7 +315,11 @@ export function ExcalidrawCollabEditor({
           Could not load the whiteboard: {loadError}
         </p>
       ) : null}
-      <div className="diagram-canvas diagram-canvas--excalidraw h-[70vh] min-h-[420px] w-full rounded-none border-0" data-testid="excalidraw-host">
+      <div
+        className="diagram-canvas diagram-canvas--excalidraw h-[70vh] min-h-[420px] w-full rounded-none border-0"
+        data-testid="excalidraw-host"
+        data-fitting={revealed ? undefined : 'true'}
+      >
         {Excalidraw ? (
           <>
             <Excalidraw

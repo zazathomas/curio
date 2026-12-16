@@ -260,6 +260,12 @@ export function rewriteAssetUrls(
 }
 
 /**
+ * Capabilities that need a signed-in viewer: `storage` and `connectors` are per-viewer state,
+ * and `ai.complete` spends the account's daily token budget (RT-4, RT-6).
+ */
+const SIGNED_IN_CAPABILITIES: ReadonlySet<Capability> = new Set<Capability>(['storage', 'ai.complete', 'connectors']);
+
+/**
  * Capabilities active under the current operator policy (AD-2 reconciliation, RT-1).
  * Disabling a capability must stop already-published artifacts from using it, so the
  * filter runs at render time rather than only at publish time.
@@ -270,6 +276,7 @@ export function effectiveCapabilities(
     PolicyValues,
     'CAP_DOWNLOADS' | 'CAP_STORAGE' | 'CAP_AI_COMPLETE' | 'CAP_CONNECTORS' | 'AI_COMPLETE_AVAILABLE'
   >,
+  options: { anonymousViewer?: boolean } = {},
 ): Capability[] {
   const enabled: Record<Capability, boolean> = {
     downloads: policy.CAP_DOWNLOADS,
@@ -277,7 +284,10 @@ export function effectiveCapabilities(
     'ai.complete': policy.CAP_AI_COMPLETE && policy.AI_COMPLETE_AVAILABLE,
     connectors: policy.CAP_CONNECTORS,
   };
-  return capabilities.filter((capability) => enabled[capability] !== false);
+  return capabilities.filter(
+    (capability) =>
+      enabled[capability] !== false && !(options.anonymousViewer === true && SIGNED_IN_CAPABILITIES.has(capability)),
+  );
 }
 
 /**
@@ -817,6 +827,50 @@ export function buildCurioBootstrap(capabilities: Capability[]): string {
     // Tell the parent the channel is live so its status badge stops saying "connecting".
     try { port.postMessage({ type: "curio:ready" }); } catch (err) { /* bridge unavailable */ }
     window.dispatchEvent(new CustomEvent("curio:ready"));
+    watchAppearance();
+  }
+  // Report the opaque colour at the page edges (presentational only) so the host can add an
+  // adaptive contrast edge when an edge-to-edge app blends into its chrome. Sampled at the
+  // edges, because apps often paint a full-size root element over a transparent body.
+  var lastAppearance = "";
+  function edgeBackground() {
+    var w = window.innerWidth || 0;
+    var h = window.innerHeight || 0;
+    if (!w || !h || !document.elementFromPoint) return "";
+    var points = [[2, 2], [w - 3, 2], [2, h - 3], [w - 3, h - 3], [Math.floor(w / 2), 2]];
+    var counts = {};
+    var best = "";
+    for (var i = 0; i < points.length; i++) {
+      var el = document.elementFromPoint(points[i][0], points[i][1]);
+      var color = "";
+      while (el && el.nodeType === 1) {
+        var bg = getComputedStyle(el).backgroundColor;
+        if (bg && bg !== "transparent" && !/rgba\\([^)]*,\\s*0(?:\\.0+)?\\s*\\)$/.test(bg)) { color = bg; break; }
+        el = el.parentElement;
+      }
+      if (!color) {
+        var rootBg = getComputedStyle(document.documentElement).backgroundColor;
+        color = rootBg && rootBg !== "rgba(0, 0, 0, 0)" ? rootBg : "transparent";
+      }
+      counts[color] = (counts[color] || 0) + 1;
+      if (!best || counts[color] > counts[best]) best = color;
+    }
+    return best;
+  }
+  function reportAppearance() {
+    try {
+      var bg = edgeBackground();
+      if (!bg || bg === lastAppearance || bg.length > 64) return;
+      lastAppearance = bg;
+      if (port) port.postMessage({ type: "curio:appearance", background: bg });
+    } catch (err) { /* presentational only */ }
+  }
+  function watchAppearance() {
+    reportAppearance();
+    window.addEventListener("load", reportAppearance);
+    window.addEventListener("resize", reportAppearance);
+    setTimeout(reportAppearance, 400);
+    setTimeout(reportAppearance, 1500);
   }
   function jumpToQuote(quote) {
     if (!document.body) return;
@@ -1310,6 +1364,11 @@ export interface RenderDocumentInput {
    * proposal previews pass their own `/r/:slug/p/:id/:side/:token` prefix instead.
    */
   resourceBase?: string | undefined;
+  /**
+   * True for a public-link visitor with no actor. They never get `storage`, `ai.complete`,
+   * or `connectors`: those spend an account's budget or read per-viewer state (CO-3, RT-4).
+   */
+  anonymousViewer?: boolean;
 }
 
 export interface RenderDocumentResult {
@@ -1330,7 +1389,9 @@ function absoluteAssetBase(config: AppConfig): string {
 /** Build the render document for an artifact version in whichever mode is configured. */
 export function buildRenderDocument(input: RenderDocumentInput): RenderDocumentResult {
   const { config, policy, artifact, version } = input;
-  const capabilities = effectiveCapabilities(version.capabilities, policy);
+  const capabilities = effectiveCapabilities(version.capabilities, policy, {
+    anonymousViewer: input.anonymousViewer === true,
+  });
   const cdnAllowlist = cdnSources(policy.CDN_ALLOWLIST);
 
   if (config.renderOrigin) {
@@ -1405,7 +1466,9 @@ export function buildOriginDocument(input: RenderDocumentInput): string {
   const sourceText = bundleTextForHint(version);
   const options: ShellOptions = {
     title: version.title || artifact.title,
-    capabilities: effectiveCapabilities(version.capabilities, policy),
+    capabilities: effectiveCapabilities(version.capabilities, policy, {
+      anonymousViewer: input.anonymousViewer === true,
+    }),
     assetBase: renderOrigin,
     appUrl: `${base}/app.js`,
     cspMeta: undefined,

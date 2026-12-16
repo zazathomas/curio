@@ -113,6 +113,8 @@ export async function loadViewerDescriptor(
     artifact: loaded.artifact,
     version: loaded.version,
     assetIds: await cleanAssetIds(deps.repo, loaded.artifact.id),
+    // A public-link visitor never receives a privileged sandbox capability (CO-3, RT-4).
+    anonymousViewer: !actor.userId,
   });
 
   let resolved = metadata;

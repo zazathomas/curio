@@ -1041,8 +1041,12 @@ describe('8. Uniform denial of missing and inaccessible artifacts over MCP (AC-8
       expect(await callDenied(name, { artifact: forbidden, ...extra }), name).toEqual(missingResult);
     }
 
-    // resources/read and resources/subscribe report the same JSON-RPC error for both.
-    const readDenied = { code: -32603, message: ACCESS_DENIED.message };
+    // resources/read and resources/subscribe answer the JSON-RPC "resource not found" code
+    // (-32002, never marked retryable) and are byte-identical for both slugs.
+    const readDenied = {
+      code: -32002,
+      message: 'MCP error -32002: Resource not found or you do not have access to it.',
+    };
     for (const method of ['resources/read', 'resources/subscribe']) {
       const missingResponse = await mcpRpc(h, token, method, { uri: missing }, sessionId);
       const forbiddenResponse = await mcpRpc(h, token, method, { uri: forbidden }, sessionId);

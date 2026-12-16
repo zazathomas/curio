@@ -68,6 +68,21 @@ export function storageKeyValid(key: string): boolean {
   return !/[\u0000-\u001f\u007f]/.test(key);
 }
 
+/** Reject a malformed key, naming the limit and the observed length (AI-7). */
+function assertStorageKey(key: string): void {
+  if (storageKeyValid(key)) return;
+  const observed = key.length === 0 ? '0 characters' : `${key.length} characters (limit ${STORAGE_MAX_KEY_LENGTH})`;
+  if (key.length > STORAGE_MAX_KEY_LENGTH) {
+    throw invalidRequest(
+      `Storage key is ${key.length} characters; the limit is ${STORAGE_MAX_KEY_LENGTH} characters. ` +
+        'Shorten the key and try again.',
+    );
+  }
+  throw invalidRequest(
+    `Storage keys must be 1-${STORAGE_MAX_KEY_LENGTH} characters without "/" or control characters; received ${observed}.`,
+  );
+}
+
 function decodeValue(json: string): JsonValue {
   try {
     return JSON.parse(json) as JsonValue;
@@ -105,7 +120,14 @@ export class StorageService {
     }
     const artifact = access.artifact;
     if (!artifact.capabilities.includes('storage')) {
-      throw capabilityBlocked('storage', 'This artifact does not declare the storage capability.');
+      // ST-2: storage is opt-in per artifact, so a read/write is not an attempt to enable the
+      // capability. Name the missing declaration and how to add it (AI-7).
+      throw new ServiceError(
+        422,
+        'capability_blocked',
+        'This artifact does not declare the storage capability. Add "storage" to the artifact capabilities (curio_update with capabilities) and try again.',
+        { capability: 'storage' },
+      );
     }
     if (!policy.CAP_STORAGE) {
       throw capabilityBlocked('storage', 'CAP_STORAGE is disabled by operator policy.');
@@ -126,7 +148,7 @@ export class StorageService {
   }
 
   async get(actor: Actor, slug: string, key: string): Promise<StorageEntryView> {
-    if (!storageKeyValid(key)) throw invalidRequest('Storage keys must be 1-256 characters without "/" or control characters.');
+    assertStorageKey(key);
     const scope = await this.scope(actor, slug, 'read');
     const record = await this.deps.repo.readStorage(scope.artifact.id, scope.namespace, scope.ownerId, key);
     if (!record) {
@@ -163,7 +185,7 @@ export class StorageService {
     value: unknown,
     options: { ifUpdatedAt?: number | null } = {},
   ): Promise<StorageEntryView> {
-    if (!storageKeyValid(key)) throw invalidRequest('Storage keys must be 1-256 characters without "/" or control characters.');
+    assertStorageKey(key);
     if (value === undefined) throw invalidRequest('Provide a JSON value to store.');
     let valueJson: string;
     try {
@@ -249,7 +271,7 @@ export class StorageService {
   }
 
   async remove(actor: Actor, slug: string, key: string): Promise<{ key: string; deleted: boolean }> {
-    if (!storageKeyValid(key)) throw invalidRequest('Storage keys must be 1-256 characters without "/" or control characters.');
+    assertStorageKey(key);
     const scope = await this.scope(actor, slug, 'write');
     const deleted = await this.deps.repo.deleteStorage(scope.artifact.id, scope.namespace, scope.ownerId, key);
     if (deleted) {

@@ -89,7 +89,7 @@ import type { Logger } from '../logger.js';
 import { clientIp } from '../middleware/auth.js';
 import type { ArtifactService } from '../services/artifacts.js';
 import { ServiceError, authenticationRequired, invalidRequest } from '../services/errors.js';
-import { cacheHeaders, attachmentHeaders } from '../middleware/security.js';
+import { cacheHeaders, attachmentHeaders, ifNoneMatchMatches } from '../middleware/security.js';
 import { buildRenderDocument, cleanAssetIds } from '../services/render.js';
 import { loadViewerDescriptor, parseViewerVersion } from '../services/viewerDescriptor.js';
 import type { SharingService } from '../services/sharing.js';
@@ -925,6 +925,8 @@ export function apiRoutes(deps: ApiDeps): Hono<AppEnv> {
         tags: item.tags ?? [],
         starred: item.starred ?? false,
         ...(item.preview ? { preview: item.preview } : {}),
+        ...(item.thumbnailSource ? { thumbnail_source: item.thumbnailSource } : {}),
+        ...(item.thumbnailSource && item.thumbnailLanguage ? { thumbnail_language: item.thumbnailLanguage } : {}),
         url: absoluteUrl(deps.config, item.slug),
       })),
       next_cursor: result.nextCursor,
@@ -950,10 +952,17 @@ export function apiRoutes(deps: ApiDeps): Hono<AppEnv> {
       return c.json({ ...view, url: absoluteUrl(deps.config, view.slug) }, 200, { 'Cache-Control': 'no-store' });
     }
     const headers = cacheHeaders(entityTag);
-    if (c.req.header('if-none-match') === `"${entityTag}"`) {
+    if (ifNoneMatchMatches(c.req.header('if-none-match'), entityTag)) {
       return c.body(null, 304, headers);
     }
     return c.json({ ...view, url: absoluteUrl(deps.config, view.slug) }, 200, headers);
+  });
+
+  /** Gallery-identical inert thumbnail summary for the Share view (web sessions only). */
+  app.get('/api/v1/artifacts/:slug/preview', async (c) => {
+    const actor = c.get('actor');
+    const result = await deps.artifacts.preview(actor, c.req.param('slug'));
+    return c.json(result, 200, { 'Cache-Control': 'no-store' });
   });
 
   app.get('/api/v1/artifacts/:slug/versions', async (c) => {
@@ -971,11 +980,12 @@ export function apiRoutes(deps: ApiDeps): Hono<AppEnv> {
     const version = Number(c.req.param('n'));
     if (!Number.isInteger(version) || version < 1) throw invalidRequest('Version must be a positive integer.');
     const view = await deps.artifacts.get(actor, c.req.param('slug'), { version, includeContent: true });
-    return c.json(
-      { ...view, url: absoluteUrl(deps.config, view.slug) },
-      200,
-      cacheHeaders(`${view.version?.content_sha256 ?? ''}-v${view.version?.version ?? ''}-f${Number(view.focus_mode_default)}`),
-    );
+    const entityTag = `${view.version?.content_sha256 ?? ''}-v${view.version?.version ?? ''}-f${Number(view.focus_mode_default)}`;
+    const headers = cacheHeaders(entityTag);
+    if (ifNoneMatchMatches(c.req.header('if-none-match'), entityTag)) {
+      return c.body(null, 304, headers);
+    }
+    return c.json({ ...view, url: absoluteUrl(deps.config, view.slug) }, 200, headers);
   });
 
   app.get('/api/v1/artifacts/:slug/diff', async (c) => {
@@ -1053,6 +1063,8 @@ export function apiRoutes(deps: ApiDeps): Hono<AppEnv> {
       version: loaded.version,
       // Uploaded images become signed, cookie-less URLs; only this artifact's own clean assets.
       assetIds: await cleanAssetIds(deps.repo, loaded.artifact.id),
+      // Public-link visitors get no privileged sandbox capability (CO-3, RT-4).
+      anonymousViewer: !actor.userId,
     });
     c.header('Cache-Control', 'no-store');
     c.header('X-Content-Type-Options', 'nosniff');

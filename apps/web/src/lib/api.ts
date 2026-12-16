@@ -109,6 +109,9 @@ export interface ArtifactSummary {
   starred?: boolean;
   /** Safe, bounded, inert summary preview for gallery card thumbnails. */
   preview?: ArtifactPreview | null;
+  /** Trimmed current-version source for the gallery's live thumbnail (web gallery only). */
+  thumbnail_source?: string | null;
+  thumbnail_language?: string | null;
   url?: string;
 }
 
@@ -933,6 +936,11 @@ export const api = {
       body: JSON.stringify(input),
     }),
   /** PUT with the `parent_version` optimistic lock (LC-3); a stale version gets 409 `version_conflict`. */
+  /** Gallery-identical inert thumbnail summary for the Share view preview. */
+  artifactPreview: (
+    slug: string,
+  ): Promise<{ slug: string; version: number; preview: ArtifactPreview | null; thumbnail_source: string | null; thumbnail_language: string | null }> =>
+    request(`/api/v1/artifacts/${encodeURIComponent(slug)}/preview`),
   updateArtifact: (
     slug: string,
     input: { content?: string; title?: string; parent_version: number; change_note?: string },

@@ -13,7 +13,7 @@ import {
   shouldDeferLiveReload,
 } from '../src/pages/artifact/viewerState';
 import { insertSavedVersion } from '../src/pages/artifact/useArtifactHistory';
-import { artifactTypeLabel, nextArtifactInOrder, workspaceCaption } from '../src/pages/artifact/reader';
+import { artifactTypeLabel, readerFillMode, workspaceCaption } from '../src/pages/artifact/reader';
 import type { VersionView } from '../src/lib/api';
 
 const baseLiveReload = {
@@ -26,7 +26,7 @@ const baseLiveReload = {
   boardInFlight: false,
 };
 
-describe('reader caption and next-file walk', () => {
+describe('reader caption and canvas fill', () => {
   it('labels known artifact types and keeps unknown MIME types honest', () => {
     expect(artifactTypeLabel('text/markdown')).toBe('Markdown');
     expect(artifactTypeLabel('application/vnd.curio.slides')).toBe('Slides');
@@ -36,29 +36,26 @@ describe('reader caption and next-file walk', () => {
     expect(workspaceCaption('dana@example.com', 'text/html')).toBe('dana@example.com / HTML');
   });
 
-  it('walks artifacts by updated order and stops at the last one', () => {
-    const rows = [
-      { slug: 'older', updated_at: 10 },
-      { slug: 'newest', updated_at: 30 },
-      { slug: 'middle', updated_at: 20 },
-    ];
-    expect(nextArtifactInOrder(rows, 'newest')?.slug).toBe('middle');
-    expect(nextArtifactInOrder(rows, 'middle')?.slug).toBe('older');
-    expect(nextArtifactInOrder(rows, 'older')).toBeNull();
-    // An artifact the list does not contain has no successor to invent.
-    expect(nextArtifactInOrder(rows, 'missing')).toBeNull();
-    expect(nextArtifactInOrder([], 'newest')).toBeNull();
+  it('fills the viewport for apps and fitted diagrams, the page for documents', () => {
+    expect(readerFillMode('text/html')).toBe('viewport');
+    expect(readerFillMode('application/vnd.curio.react')).toBe('viewport');
+    expect(readerFillMode('application/vnd.curio.mermaid')).toBe('viewport');
+    expect(readerFillMode('application/vnd.excalidraw+json')).toBe('viewport');
+    for (const type of ['text/plain', 'text/markdown', 'text/csv', 'application/json', 'application/vnd.curio.code', 'application/vnd.curio.board+json']) {
+      expect(readerFillMode(type)).toBe('page');
+    }
+    // Slides and SVG keep their own layout.
+    expect(readerFillMode('application/vnd.curio.slides')).toBeUndefined();
+    expect(readerFillMode('image/svg+xml')).toBeUndefined();
+    expect(readerFillMode(null)).toBeUndefined();
   });
 
-  it('breaks identical timestamps by slug so the walk stays deterministic', () => {
-    const rows = [
-      { slug: 'b', updated_at: 5 },
-      { slug: 'a', updated_at: 5 },
-      { slug: 'c', updated_at: 9 },
-    ];
-    expect(nextArtifactInOrder(rows, 'c')?.slug).toBe('a');
-    expect(nextArtifactInOrder(rows, 'a')?.slug).toBe('b');
-    expect(nextArtifactInOrder(rows, 'b')).toBeNull();
+  it('falls back to the viewer layout for split source, browser checks and whiteboard editing', () => {
+    expect(readerFillMode('text/html', { rawOpen: true })).toBeUndefined();
+    expect(readerFillMode('text/csv', { rawOpen: true })).toBeUndefined();
+    expect(readerFillMode('text/html', { checksOpen: true })).toBeUndefined();
+    expect(readerFillMode('application/vnd.excalidraw+json', { editing: true })).toBeUndefined();
+    expect(readerFillMode('text/csv', { editing: true })).toBe('page');
   });
 });
 

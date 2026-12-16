@@ -3,6 +3,9 @@ import { CurioSelect } from './CurioSelect';
 import * as Dialog from '@radix-ui/react-dialog';
 import { api, ApiError, type ArtifactSummary } from '../lib/api';
 
+/** Templates shown at once; search narrows across all of them on the server. */
+const TEMPLATE_RESULTS = 24;
+
 export interface NewArtifactModalProps {
   onClose: () => void;
   onCreated: (slug: string) => void;
@@ -135,23 +138,43 @@ export function NewArtifactModal({ onClose, onCreated }: NewArtifactModalProps) 
   const [uploadNotice, setUploadNotice] = useState<string | null>(null);
   /** M27: organization templates the caller can start from. */
   const [templates, setTemplates] = useState<ArtifactSummary[]>([]);
+  /** Whether any template exists at all, so the section stays visible while a search is empty. */
+  const [hasTemplates, setHasTemplates] = useState(false);
+  const [templateQuery, setTemplateQuery] = useState('');
+  const [templatesLoading, setTemplatesLoading] = useState(false);
   const titleRef = useRef<HTMLInputElement | null>(null);
 
-  // M27: templates the caller can read become one-click starting points.
+  // M27: templates the caller can read become one-click starting points. Search runs on the
+  // server across every template the caller can read (title and content index), not just the
+  // first page, debounced so typing stays responsive.
   useEffect(() => {
     let cancelled = false;
-    api
-      .listArtifacts({ scope: 'templates', limit: 12 })
-      .then((result) => {
-        if (!cancelled) setTemplates(result.artifacts);
-      })
-      .catch(() => {
-        if (!cancelled) setTemplates([]);
-      });
+    const query = templateQuery.trim();
+    setTemplatesLoading(true);
+    const timer = window.setTimeout(
+      () => {
+        api
+          .listArtifacts({ scope: 'templates', limit: TEMPLATE_RESULTS, ...(query ? { query } : {}) })
+          .then((result) => {
+            if (cancelled) return;
+            setTemplates(result.artifacts);
+            if (!query) setHasTemplates(result.artifacts.length > 0);
+            else if (result.artifacts.length > 0) setHasTemplates(true);
+          })
+          .catch(() => {
+            if (!cancelled) setTemplates([]);
+          })
+          .finally(() => {
+            if (!cancelled) setTemplatesLoading(false);
+          });
+      },
+      query ? 200 : 0,
+    );
     return () => {
       cancelled = true;
+      window.clearTimeout(timer);
     };
-  }, []);
+  }, [templateQuery]);
 
   const submit = async (event: React.FormEvent): Promise<void> => {
     event.preventDefault();
@@ -224,6 +247,14 @@ export function NewArtifactModal({ onClose, onCreated }: NewArtifactModalProps) 
         <Dialog.Content
           data-new-artifact
           aria-describedby={undefined}
+          onEscapeKeyDown={(event) => {
+            // Escape in a non-empty template search clears it instead of closing the dialog.
+            const target = document.activeElement as HTMLElement | null;
+            if (templateQuery && target?.dataset.testid === 'template-search') {
+              event.preventDefault();
+              setTemplateQuery('');
+            }
+          }}
           onOpenAutoFocus={(event) => {
             event.preventDefault();
             titleRef.current?.focus();
@@ -236,15 +267,43 @@ export function NewArtifactModal({ onClose, onCreated }: NewArtifactModalProps) 
         <p className="mt-1 text-sm text-[var(--color-muted)]">
           Create a document directly. Agents publish richer artifacts (React, bundles) through MCP.
         </p>
-        {templates.length > 0 ? (
+        {hasTemplates ? (
           <section className="mt-4 border border-[var(--color-line)] p-3" aria-labelledby="start-from-template">
-            <h3
-              id="start-from-template"
-              className="font-mono text-[11px] uppercase tracking-[0.12em] text-[var(--color-muted)]"
-            >
-              Start from a template
-            </h3>
-            <ul className="mt-2 flex flex-wrap gap-2" data-testid="template-starters">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <h3
+                id="start-from-template"
+                className="font-mono text-[11px] uppercase tracking-[0.12em] text-[var(--color-muted)]"
+              >
+                Start from a template
+              </h3>
+              <input
+                type="search"
+                value={templateQuery}
+                onChange={(event) => setTemplateQuery(event.target.value)}
+                onKeyDown={(event) => {
+                  // Escape clears the search first instead of closing the dialog.
+                  if (event.key === 'Escape' && templateQuery) {
+                    event.preventDefault();
+                    event.stopPropagation();
+                    setTemplateQuery('');
+                  }
+                }}
+                placeholder="Search templates…"
+                aria-label="Search templates"
+                aria-controls="template-starters"
+                data-testid="template-search"
+                className="min-w-0 flex-1 border border-[var(--color-line)] bg-[var(--color-surface)] px-2 py-1 text-xs outline-none focus:border-[var(--color-accent)] sm:max-w-60"
+              />
+            </div>
+            <p className="sr-only" role="status" aria-live="polite">
+              {templatesLoading ? '' : `${templates.length} ${templates.length === 1 ? 'template' : 'templates'}`}
+            </p>
+            {templates.length === 0 && !templatesLoading ? (
+              <p className="mt-2 text-xs text-[var(--color-muted)]" data-testid="template-search-empty">
+                No templates match “{templateQuery.trim()}”.
+              </p>
+            ) : null}
+            <ul id="template-starters" className="mt-2 flex max-h-48 flex-wrap gap-2 overflow-y-auto" data-testid="template-starters">
               {templates.map((template) => (
                 <li key={template.slug}>
                   <button

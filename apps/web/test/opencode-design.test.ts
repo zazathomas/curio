@@ -435,7 +435,7 @@ describe('Phase 4 surfaces (nonvisual guards)', () => {
     expect(review).toContain('Back to artifact');
     const artifactPage = read('src/pages/ArtifactPage.tsx');
     expect(artifactPage).toMatch(/data-workspace-view=\{inPageView\}/);
-    expect(artifactPage).toMatch(/className="workspace-reader" data-hidden=\{inPageView \? 'true' : undefined\}/);
+    expect(artifactPage).toMatch(/className="workspace-reader"\s+data-hidden=\{inPageView \? 'true' : undefined\}/);
     expect(artifactPage).toMatch(/testId="view-artifact-button"/);
     // The outline marks the active section and the follow banner announces politely.
     expect(read('src/components/DocumentOutline.tsx')).toMatch(/aria-current=/);

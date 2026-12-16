@@ -3,6 +3,7 @@ import { slideAnchor, splitSlides, withSlideNotes } from '@curio/shared/slides';
 import { CurioCollabProvider, type CollabStatus } from '../../lib/collab';
 import { ANCHOR_EVENTS, deriveAnchor } from '../../lib/anchors';
 import { MarkdownViewer, withMathPlaceholders } from '../viewers';
+import { SlideCanvas, SlideFilmstrip, usePresentKeys, useSlidePresenter } from '../viewers/SlideDeck';
 import { useSwipe } from '../../lib/touch';
 import { useFollowPresenter } from '../../lib/follow';
 import { CollaboratorChips, FollowBanner } from '../PresenceChips';
@@ -21,7 +22,7 @@ export function SlidesCollabEditor({ slug, editable, user, onReadOnly, onAccessR
   const [readOnly, setReadOnly] = useState(!editable);
   const [value, setValue] = useState('');
   const [index, setIndex] = useState(1);
-  const [presenting, setPresenting] = useState(false);
+  const { targetRef: deckRef, presenting, start: startPresenting, stop: stopPresenting } = useSlidePresenter();
   const containerRef = useRef<HTMLDivElement | null>(null);
 
   // Stable provider: callbacks live in a ref so the Y.Doc and socket are not recreated.
@@ -150,22 +151,7 @@ export function SlidesCollabEditor({ slug, editable, user, onReadOnly, onAccessR
   });
   goRef.current = go;
 
-  useEffect(() => {
-    if (!presenting) return;
-    const onKey = (event: KeyboardEvent): void => {
-      if (event.key === 'ArrowRight' || event.key === ' ' || event.key === 'PageDown') {
-        event.preventDefault();
-        go(index + 1);
-      } else if (event.key === 'ArrowLeft' || event.key === 'PageUp') {
-        event.preventDefault();
-        go(index - 1);
-      } else if (event.key === 'Escape') {
-        setPresenting(false);
-      }
-    };
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
-  }, [presenting, index, go]);
+  usePresentKeys(presenting, index, go, stopPresenting);
 
   const editorPane = (
     <div className="flex min-h-0 flex-col">
@@ -175,7 +161,7 @@ export function SlidesCollabEditor({ slug, editable, user, onReadOnly, onAccessR
         <span className="text-[var(--color-muted)]">{slides.length} slides</span>
         <button
           type="button"
-          onClick={() => setPresenting(true)}
+          onClick={startPresenting}
           className="ml-auto border border-[var(--color-line)] px-2 py-1"
         >
           Present
@@ -228,8 +214,34 @@ export function SlidesCollabEditor({ slug, editable, user, onReadOnly, onAccessR
               {slideAnchor(index)}
             </a>
           </div>
-          <div {...swipe} data-testid="slide-preview" className="touch-swipe min-h-[16rem] p-4">
-            <MarkdownViewer slide content={withMathPlaceholders(current?.markdown ?? '')} />
+          <div
+            ref={deckRef}
+            className={`slides-deck ${presenting ? 'is-presenting' : ''}`}
+            {...(presenting ? { role: 'dialog', 'aria-modal': true, 'aria-label': 'Presentation', 'data-testid': 'present-mode' } : {})}
+          >
+            <div {...swipe} data-testid="slide-preview" className="touch-swipe slides-deck__stage">
+              <SlideCanvas index={index} contentKey={current?.markdown ?? ''} fit={presenting ? 'contain' : 'width'}>
+                <MarkdownViewer slide content={withMathPlaceholders(current?.markdown ?? '')} />
+              </SlideCanvas>
+            </div>
+            {presenting ? (
+              <div className="slides-deck__controls">
+                <button type="button" className="slides-deck__round" aria-label="Previous slide" disabled={index <= 1} onClick={() => go(index - 1)}>
+                  ‹
+                </button>
+                <span>
+                  {index} / {slides.length}
+                </span>
+                <button type="button" className="slides-deck__round" aria-label="Next slide" disabled={index >= slides.length} onClick={() => go(index + 1)}>
+                  ›
+                </button>
+                <button type="button" className="slides-deck__present" onClick={stopPresenting}>
+                  Exit present mode
+                </button>
+              </div>
+            ) : (
+              <SlideFilmstrip slides={slides} current={index} onSelect={go} />
+            )}
           </div>
           <div className="border-t border-[var(--color-line)] p-2 text-xs">
             <label className="block font-medium" htmlFor="slide-notes">
@@ -247,33 +259,6 @@ export function SlidesCollabEditor({ slug, editable, user, onReadOnly, onAccessR
         </div>
       </div>
 
-      {presenting ? (
-        <div className="fixed inset-0 z-50 flex flex-col bg-[var(--color-code-bg)] text-[var(--color-code-ink)]" role="dialog" aria-modal="true" data-testid="present-mode">
-          <div className="flex items-center gap-2 p-3 text-xs">
-            <span>
-              Slide {index} / {slides.length}
-            </span>
-            <button
-              type="button"
-              onClick={() => setPresenting(false)}
-              className="ml-auto border border-white/40 px-2 py-1"
-            >
-              Exit present mode
-            </button>
-          </div>
-          <div {...swipe} className="touch-swipe print-surface mx-auto w-full max-w-4xl flex-1 overflow-auto bg-[var(--color-surface)] p-8 text-[var(--color-ink)]">
-            <MarkdownViewer slide content={withMathPlaceholders(current?.markdown ?? '')} />
-          </div>
-          <div className="flex items-center justify-center gap-3 p-4 text-xs">
-            <button type="button" aria-label="Previous slide" disabled={index <= 1} onClick={() => go(index - 1)} className="border border-white/40 px-3 py-1 disabled:opacity-50">
-              ←
-            </button>
-            <button type="button" aria-label="Next slide" disabled={index >= slides.length} onClick={() => go(index + 1)} className="border border-white/40 px-3 py-1 disabled:opacity-50">
-              →
-            </button>
-          </div>
-        </div>
-      ) : null}
     </div>
   );
 }

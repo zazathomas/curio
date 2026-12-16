@@ -200,6 +200,11 @@ export const readHandlers: Partial<Record<McpToolName, ToolHandler>> = {
         summary: z.boolean().optional(),
         file: z.string().optional(),
       })
+      // A diff is always forward in time: the older version must be `from_version`.
+      .refine((value) => value.to_version === undefined || value.from_version <= value.to_version, {
+        path: ['from_version'],
+        message: 'from_version must be <= to_version; pass the older version as from_version.',
+      })
       .parse(args);
     const result = await ctx.deps.artifacts.diff(
       ctx.actor,

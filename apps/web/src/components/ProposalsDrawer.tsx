@@ -1,4 +1,7 @@
 import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
+import { useSearchParams } from 'react-router-dom';
+import { readReviewLink, replaceSearchParams, writeReviewLink } from '../lib/deepLinks';
+import { CopyLinkButton } from './ui/CopyLinkButton';
 import { ArrowLeft, Check, Share2, SquareCode } from 'lucide-react';
 import { api, ApiError, type EditProposalSummary } from '../lib/api';
 import { reviewItemPath } from '../lib/handoff';
@@ -60,6 +63,7 @@ export function ProposalsDrawer({
   discussion,
   onShare,
   onOpenComments,
+  onProposalLink,
 }: {
   slug: string;
   open: boolean;
@@ -73,6 +77,8 @@ export function ProposalsDrawer({
   targetProposalId?: string | null | undefined;
   /** Open comment count shown on the Discussion disclosure summary. */
   commentCount?: number | undefined;
+  /** Called before the URL mirrors a proposal this view selected itself (not a new link). */
+  onProposalLink?: ((proposalId: string | null) => void) | undefined;
   /** Inline discussion component rendered inside the Discussion disclosure when opened. */
   discussion?: ReactNode | undefined;
   /** Opens the in-page Share view from a decided proposal bar. */
@@ -168,7 +174,8 @@ export function ProposalsDrawer({
     pinnedRef.current = proposal;
     setPinned(proposal);
     setUnavailableId(null);
-    const tab = proposalTabFor(proposal.status);
+    // The All tab lists every status, so a linked proposal can stay under it.
+    const tab = status === 'all' ? 'all' : proposalTabFor(proposal.status);
     if (tab !== status) listRequest.current += 1;
     setProposals((current) => tab !== status ? [proposal] : mergePinnedProposal(
       current.map((row) => row.id === proposal.id ? proposal : row), proposal,
@@ -202,6 +209,41 @@ export function ProposalsDrawer({
   useEffect(() => {
     if (open && startInComposer) setComposerOpen(true);
   }, [open, startInComposer]);
+
+  /* Deep links: `?tab=` and `?compare=` restore the status tab and comparison view when the
+     review opens (`?proposal=` is the existing exact-target link), and the URL follows the
+     reviewer's tab, comparison and selection afterwards. */
+  const [searchParams, setSearchParams] = useSearchParams();
+  const pendingCompareRef = useRef<ProposalViewMode | null>(null);
+  const linkAppliedRef = useRef(false);
+  useEffect(() => {
+    if (!open) {
+      linkAppliedRef.current = false;
+      return;
+    }
+    if (linkAppliedRef.current) return;
+    linkAppliedRef.current = true;
+    const link = readReviewLink(searchParams);
+    pendingCompareRef.current = link.compare;
+    if (link.tab && link.tab !== status) {
+      // A linked proposal stays pinned: only the tab changes (switchTab would release the pin).
+      if (targetProposalId) setStatus(link.tab);
+      else switchTab(link.tab);
+    }
+    // Applied once per opening; later URL changes come from this view itself.
+  }, [open]);
+  // Only a comparison the reviewer chose is linked: the type's own default (rendered comparison
+  // for HTML/React, the exact patch otherwise) leaves no key.
+  const defaultCompare: ProposalViewMode = proposalIsPreviewable(diff?.artifactType) ? 'both' : 'changes';
+  const linkedCompare = viewMode === defaultCompare ? 'both' : viewMode;
+  useEffect(() => {
+    if (!open || !linkAppliedRef.current) return;
+    onProposalLink?.(selected);
+    replaceSearchParams(setSearchParams, (prev) => {
+        const next = writeReviewLink(prev, { tab: status, compare: linkedCompare, proposal: selected });
+      return next;
+    });
+  }, [open, status, linkedCompare, selected, onProposalLink, setSearchParams]);
 
   useEffect(() => {
     // Right after opening on a link target the selection is about to snap to it; the previous
@@ -242,6 +284,11 @@ export function ProposalsDrawer({
         } else {
           // There is no rendered comparison to switch between: start on the exact patch.
           setViewMode('changes');
+        }
+        // A linked comparison view wins once, for the first proposal this review shows.
+        if (pendingCompareRef.current) {
+          setViewMode(pendingCompareRef.current);
+          pendingCompareRef.current = null;
         }
         setDetail(result.proposal);
         if (selected === pinnedIdRef.current) pinResolved(result.proposal);
@@ -403,6 +450,7 @@ export function ProposalsDrawer({
           <p className="rs-eyebrow">Review</p>
           <h1 id="proposals-heading">Edit proposals</h1>
         </div>
+        <CopyLinkButton className="review-view__link" testId="review-copy-link" />
       </div>
 
       <div className="review-selector">
@@ -707,8 +755,9 @@ export function ProposalsDrawer({
             )
           ) : null}
 
-          {/* Sandbox preview with startup checks, for the HTML/React types that render in the sandbox. */}
-          {comparisonAvailable && active ? (
+          {/* Sandbox preview with startup checks, for the HTML/React types that render in the sandbox.
+              The Changes view is the exact patch alone, so there is no preview to show or hide there. */}
+          {comparisonAvailable && active && viewMode !== 'changes' ? (
             <button
               type="button"
               onClick={() => setPreviewOpen((current) => !current)}

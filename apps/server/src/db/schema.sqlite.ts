@@ -21,6 +21,7 @@ export const users = sqliteTable('users', {
   lastSeenAt: integer('last_seen_at'),
   isOperator: integer('is_operator').notNull().default(0),
   commentNotifications: integer('comment_notifications').notNull().default(0),
+  deactivatedAt: integer('deactivated_at'),
 });
 
 export const userAliases = sqliteTable(

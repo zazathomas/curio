@@ -1,0 +1,142 @@
+/*
+ * Live gallery thumbnails: the real readers, scaled and cropped into the card's artwork band.
+ * Reader styles come from their own stylesheets; this file only handles framing and scaling.
+ */
+
+.live-thumb {
+  position: absolute;
+  inset: 0;
+  z-index: 1;
+  overflow: hidden;
+  background: var(--color-canvas);
+  pointer-events: none;
+  user-select: none;
+}
+
+.live-thumb__viewport {
+  position: absolute;
+  inset: 0;
+  overflow: hidden;
+}
+
+.live-thumb__page {
+  transform-origin: top left;
+}
+
+/* Readers fill at least the visible crop, so short artifacts still look like an opened page. */
+.live-thumb__page > :is(.gist-stage, .notepad-stage, .md-paper, .csv-sheet, .board-shell) {
+  min-height: 900px;
+}
+
+.live-thumb__page .md-paper {
+  padding-top: 24px;
+}
+
+.live-thumb__page .csv-sheet,
+.live-thumb__page .board-shell {
+  border-radius: 0;
+}
+
+.live-thumb__page .gist-card__body,
+.live-thumb__page .notepad__sheet,
+.live-thumb__page .csv-sheet__scroll {
+  max-height: none;
+  overflow: hidden;
+}
+
+/* Slides: the deck stage around slide 1, filling the band. */
+.live-thumb__deck {
+  position: absolute;
+  inset: 0;
+  display: grid;
+  place-items: center;
+  gap: 0;
+  padding: 10px 14%;
+  border: 0;
+  border-radius: 0;
+}
+
+.live-thumb__deck .curio-slide-sizer {
+  box-shadow: 0 6px 18px rgba(0, 0, 0, 0.35);
+}
+
+/* Diagrams: centered and shrunk to the band, on the reader's dotted canvas. */
+.live-thumb__diagram {
+  position: absolute;
+  inset: 0;
+  display: grid;
+  min-height: 0;
+  place-items: center;
+  padding: 14px;
+  border: 0;
+  border-radius: 0;
+}
+
+.live-thumb__figure {
+  display: grid;
+  width: 100%;
+  height: 100%;
+  min-height: 0;
+  place-items: center;
+}
+
+.live-thumb__figure svg,
+.live-thumb__diagram img {
+  width: auto;
+  height: auto;
+  max-width: 100%;
+  max-height: 100%;
+}
+
+/* HTML / React: the running app in its sandboxed frame, scaled from a desktop viewport. */
+.live-thumb__frame {
+  display: block;
+  border: 0;
+  background: #ffffff;
+  pointer-events: none;
+}
+
+.live-thumb__app-placeholder {
+  position: absolute;
+  inset: 0;
+  background: var(--color-surface-weak);
+}
+
+.live-thumb__type,
+.live-thumb__priority {
+  padding: 1px 5px;
+  border: 1px solid var(--board-pill-border);
+  border-radius: 3px;
+  background: var(--board-pill-bg);
+  color: var(--color-muted);
+  font-family: var(--font-mono);
+  font-size: 10px;
+  text-transform: uppercase;
+}
+
+/* The card's star button and focus ring stay above the live render. */
+.library-artwork:has(.live-thumb) {
+  background: var(--color-canvas);
+}
+
+/* Adaptive contrast edge on gallery cards and the Share preview (lib/contrastEdge). */
+.library-artwork[data-edge]::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  z-index: 2;
+  border-radius: inherit;
+  pointer-events: none;
+}
+
+.library-artwork[data-edge='on-light']::after {
+  box-shadow:
+    inset 0 0 0 1px rgba(26, 31, 37, 0.14),
+    inset 0 -14px 18px -16px rgba(26, 31, 37, 0.22);
+}
+
+.library-artwork[data-edge='on-dark']::after {
+  box-shadow:
+    inset 0 0 0 1px rgba(255, 255, 255, 0.14),
+    inset 0 -16px 20px -16px rgba(0, 0, 0, 0.6);
+}

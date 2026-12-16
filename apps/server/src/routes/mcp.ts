@@ -10,6 +10,7 @@
 
 import { Hono } from 'hono';
 import { WebStandardStreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js';
+import { JSONRPCMessageSchema } from '@modelcontextprotocol/sdk/types.js';
 import type { AppEnv, Actor } from '../context.js';
 import { CLIENT_NAME_HEADER, MCP_SESSION_HEADER } from '../middleware/auth.js';
 import { buildServer } from './mcp/server.js';
@@ -49,6 +50,51 @@ export interface McpRouteOptions {
 
 /** 12 MiB MCP JSON-RPC body cap (accommodates 10 MiB artifact payloads + JSON escaping/envelope). */
 const MAX_MCP_BODY_BYTES = 12 * 1024 * 1024;
+
+const JSON_RPC_VERSION = '2.0';
+
+/**
+ * Structural JSON-RPC validation for a body that already parsed as JSON.
+ *
+ * The SDK answers every schema failure with `-32700` "Parse error", which hides a client bug
+ * behind "invalid JSON". JSON-RPC separates the two: a body that is not a valid message is
+ * Invalid Request (`-32600`), and a `params` value that is not an object is Invalid Params
+ * (`-32602`). Anything else the SDK's own message schema rejects is also `-32600`, so this
+ * route never reports a protocol error as a syntax error.
+ */
+function invalidEnvelope(parsed: unknown): { code: number; message: string } | null {
+  const messages = Array.isArray(parsed) ? parsed : [parsed];
+  if (messages.length === 0) {
+    return { code: -32600, message: 'Invalid Request: an empty JSON-RPC batch is not a request.' };
+  }
+  for (const message of messages) {
+    if (message === null || typeof message !== 'object' || Array.isArray(message)) {
+      return { code: -32600, message: 'Invalid Request: each JSON-RPC message must be a JSON object.' };
+    }
+    const record = message as Record<string, unknown>;
+    if (record.jsonrpc !== JSON_RPC_VERSION) {
+      return {
+        code: -32600,
+        message: `Invalid Request: "jsonrpc" must be exactly "${JSON_RPC_VERSION}".`,
+      };
+    }
+    // MCP arguments are always named, so an array, `null` or a scalar is a parameter error,
+    // not a malformed envelope.
+    const params = record.params;
+    if (params !== undefined && (params === null || typeof params !== 'object' || Array.isArray(params))) {
+      const method = typeof record.method === 'string' ? ` for "${record.method}"` : '';
+      return { code: -32602, message: `Invalid params: "params"${method} must be a JSON object.` };
+    }
+    if (!JSONRPCMessageSchema.safeParse(message).success) {
+      return {
+        code: -32600,
+        message:
+          'Invalid Request: a JSON-RPC message needs a string "method" (request or notification), or a "result"/"error" reply with a matching "id".',
+      };
+    }
+  }
+  return null;
+}
 
 async function readMcpPostBody(
   req: Request,
@@ -109,8 +155,9 @@ async function readMcpPostBody(
   }
   const raw = new TextDecoder('utf-8').decode(combined);
   if (!raw.trim()) return { ok: true, parsedBody: undefined };
+  let parsed: unknown;
   try {
-    return { ok: true, parsedBody: JSON.parse(raw) };
+    parsed = JSON.parse(raw);
   } catch {
     return {
       ok: false,
@@ -122,6 +169,11 @@ async function readMcpPostBody(
       },
     };
   }
+  const envelopeError = invalidEnvelope(parsed);
+  if (envelopeError) {
+    return { ok: false, status: 400, body: { jsonrpc: '2.0', id: null, error: envelopeError } };
+  }
+  return { ok: true, parsedBody: parsed };
 }
 
 export function mcpRoutes(deps: McpDeps, options: McpRouteOptions = {}): Hono<AppEnv> {

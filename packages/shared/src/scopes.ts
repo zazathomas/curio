@@ -88,8 +88,12 @@ export type GovernanceTool = (typeof GOVERNANCE_TOOLS)[number];
 export const ALL_TOOLS = [...PHASE1_TOOLS, ...PHASE2_TOOLS, ...PHASE4_TOOLS, ...GOVERNANCE_TOOLS] as const;
 export type CurioTool = (typeof ALL_TOOLS)[number];
 
-/** Required scope per MCP tool (AI-3, PRD 5.1). */
-export const TOOL_SCOPES: Record<CurioTool, Scope> = {
+/**
+ * Required scope per MCP tool (AI-3, PRD 5.1). `null` means any authenticated credential may
+ * call and discover the tool: `curio_whoami` only reports the caller's own credential, so a
+ * write- or share-only token must still be able to self-diagnose.
+ */
+export const TOOL_SCOPES: Record<CurioTool, Scope | null> = {
   curio_create: SCOPE.WRITE,
   curio_update: SCOPE.WRITE,
   curio_patch: SCOPE.WRITE,
@@ -101,7 +105,7 @@ export const TOOL_SCOPES: Record<CurioTool, Scope> = {
   curio_share: SCOPE.SHARE,
   curio_revoke: SCOPE.SHARE,
   curio_sharing: SCOPE.READ,
-  curio_whoami: SCOPE.READ,
+  curio_whoami: null,
   curio_comments_list: SCOPE.READ,
   curio_comment_add: SCOPE.COMMENT,
   curio_restore: SCOPE.WRITE,
@@ -170,7 +174,9 @@ export function normalizeScopes(input: readonly string[]): Scope[] {
   return out;
 }
 
-export function hasScope(granted: readonly string[] | null | undefined, required: Scope): boolean {
+export function hasScope(granted: readonly string[] | null | undefined, required: Scope | null): boolean {
+  // A scope-free tool needs authentication only, which the caller already proved.
+  if (required === null) return true;
   if (!granted) return false;
   return granted.includes(required);
 }

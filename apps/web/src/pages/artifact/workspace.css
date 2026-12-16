@@ -383,16 +383,98 @@ html.curio-focus [data-focus-hide] {
   white-space: nowrap;
 }
 
-.workspace-reader__next {
-  flex: 0 0 auto;
-  margin-left: auto;
-  color: var(--color-muted);
-  font-family: var(--font-mono);
-  font-size: 12px;
+/* -------------------------------------------------------------------------- */
+/* Reader fill modes (see readerFillMode in ./reader.ts)                       */
+/*                                                                             */
+/* --workspace-top is the shell's live distance from the page top (sticky      */
+/* header + toolbar + banner), published by ArtifactPage; 0 in Focus mode.      */
+/* -------------------------------------------------------------------------- */
+
+/* page: the viewer's background reaches the bottom of the page and grows with content. */
+.workspace-shell[data-reader-fill='page'] {
+  min-height: calc(100dvh - var(--workspace-top, 3rem));
 }
 
-.workspace-reader__next:hover:not(:disabled) {
-  color: var(--color-ink);
+/* viewport: the canvas is exactly the space below the chrome; the page never scrolls. */
+.workspace-shell[data-reader-fill='viewport'] {
+  height: max(420px, calc(100dvh - var(--workspace-top, 3rem)));
+  min-height: 0;
+}
+
+.workspace-reader[data-reader-fill] .workspace-canvas {
+  min-height: 0;
+}
+
+.workspace-reader[data-reader-fill='page'] .workspace-canvas > :last-child {
+  flex: 1 0 auto;
+}
+
+.workspace-reader[data-reader-fill='viewport'] .workspace-canvas > :last-child {
+  flex: 1 1 auto;
+  min-height: 0;
+}
+
+/* Focus mode: the canvas is the whole viewport, edge to edge. */
+html.curio-focus .workspace-shell[data-reader-fill] {
+  min-height: 100dvh;
+}
+
+html.curio-focus .workspace-shell[data-reader-fill='viewport'] {
+  height: 100dvh;
+}
+
+/* HTML / React: the running app is always edge to edge and borderless. Only the caption sits
+   above it; Focus mode additionally removes the toolbar and caption. */
+.workspace-reader[data-reader-type='text/html'],
+.workspace-reader[data-reader-type='application/vnd.curio.react'] {
+  padding: 0;
+}
+
+.workspace-reader[data-reader-type='text/html'] .workspace-reader__caption,
+.workspace-reader[data-reader-type='application/vnd.curio.react'] .workspace-reader__caption {
+  margin-bottom: 0;
+  padding: 8px 24px;
+  border-bottom: 1px solid var(--color-line);
+}
+
+@media (max-width: 1130px) {
+  .workspace-reader[data-reader-type='text/html'] .workspace-reader__caption,
+  .workspace-reader[data-reader-type='application/vnd.curio.react'] .workspace-reader__caption {
+    padding: 8px 18px;
+  }
+}
+
+.workspace-reader[data-reader-fill='viewport'] .sandbox-shell {
+  flex: 1 1 auto;
+  min-height: 0;
+}
+
+.workspace-reader[data-reader-fill='viewport'] .sandbox-viewport {
+  display: flex;
+  flex: 1 1 auto;
+  min-height: 0;
+  flex-direction: column;
+}
+
+.workspace-reader[data-reader-fill='viewport'] [data-testid='artifact-frame'] {
+  flex: 1 1 auto;
+  height: auto;
+  min-height: 0;
+}
+
+/* The open-proposals callout under a running app is a flush strip, not an inset card. */
+.workspace-reader[data-reader-type='text/html'] .workspace-review-callout,
+.workspace-reader[data-reader-type='application/vnd.curio.react'] .workspace-review-callout {
+  flex: 0 0 auto;
+  margin-top: 0;
+  padding: 12px 24px;
+  border-width: 1px 0 0;
+  border-radius: 0;
+}
+
+/* Read-only Excalidraw fills the viewport canvas instead of a fixed 100dvh - 3rem box. */
+.workspace-reader[data-reader-fill='viewport'] [data-testid='excalidraw-readonly-viewer'] {
+  height: auto;
 }
 
 .workspace-review-callout {
@@ -600,4 +682,44 @@ html.curio-focus [data-focus-hide] {
 
 .workspace-pane__copy {
   align-self: flex-start;
+}
+
+/* -------------------------------------------------------------------------- */
+/* Adaptive contrast edge (lib/contrastEdge): only when the artifact's own      */
+/* background blends into the page around it. The outline is painted above the  */
+/* content (even an iframe); the shadow lifts it where there is room for one.   */
+/* -------------------------------------------------------------------------- */
+
+.workspace-canvas[data-edge] > :last-child {
+  outline-offset: -1px;
+  transition: box-shadow 0.2s ease, outline-color 0.2s ease;
+}
+
+.workspace-canvas[data-edge='on-light'] > :last-child {
+  outline: 1px solid rgba(26, 31, 37, 0.16);
+  box-shadow: 0 1px 2px rgba(26, 31, 37, 0.05), 0 6px 20px rgba(26, 31, 37, 0.07);
+}
+
+.workspace-canvas[data-edge='on-dark'] > :last-child {
+  outline: 1px solid rgba(255, 255, 255, 0.16);
+  box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.35), 0 10px 28px rgba(0, 0, 0, 0.5);
+}
+
+/* Edge-to-edge apps keep their flush layout: just the hairline, no outer shadow. */
+.workspace-reader[data-reader-type='text/html'] .workspace-canvas[data-edge] > :last-child,
+.workspace-reader[data-reader-type='application/vnd.curio.react'] .workspace-canvas[data-edge] > :last-child {
+  box-shadow: none;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .workspace-canvas[data-edge] > :last-child {
+    transition: none;
+  }
+}
+
+@media print {
+  .workspace-canvas[data-edge] > :last-child {
+    outline: 0;
+    box-shadow: none;
+  }
 }

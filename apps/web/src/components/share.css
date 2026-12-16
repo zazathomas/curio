@@ -57,10 +57,11 @@
   align-content: center;
 }
 
+/* Same 2.12:1 band and inner layout as the gallery card, so both show the same miniature. */
 .shareSample .library-artwork {
   width: 100%;
-  aspect-ratio: 4 / 3;
-  min-height: 210px;
+  aspect-ratio: 2.12 / 1;
+  border: 1px solid var(--color-line);
   border-radius: var(--radius-card);
 }
 

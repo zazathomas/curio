@@ -1,0 +1,232 @@
+/*
+ * In-place source editor (Code, JSON, Plain text).
+ *
+ * A transparent textarea sits exactly over a highlighted <pre> of the same text: both share the
+ * font, size, line height, padding, tab size and wrapping below, so the caret and selection line
+ * up with the coloured glyphs. Variables keep the gutter, overlay and error band in lock-step.
+ */
+
+.source-area {
+  /* Reader metrics for the Gist card (see .gist-card__body / .snippet-lines in doc-viewers.css). */
+  --src-font: 13.5px;
+  --src-lh: 1.75;
+  --src-pad-top: 14px;
+  --src-pad-bottom: 14px;
+  --src-num-font: inherit;
+  --src-num-pad-l: 12px;
+  --src-num-pad-r: 14px;
+  --src-code-pad-l: 4px;
+  --src-code-pad-r: 18px;
+  --src-gutter: max(3.25rem, calc(var(--src-digits, 1) * 1ch + var(--src-num-pad-l) + var(--src-num-pad-r)));
+
+  min-height: 18rem;
+  font-family: var(--font-mono);
+  font-size: var(--src-font);
+  line-height: var(--src-lh);
+  tab-size: 2;
+}
+
+.source-area__scroll {
+  min-width: 0;
+  overflow-x: auto;
+  overflow-y: hidden;
+}
+
+.source-area__inner {
+  position: relative;
+  display: inline-block;
+  min-width: 100%;
+  vertical-align: top;
+}
+
+.source-area.is-wrapped .source-area__inner {
+  display: block;
+}
+
+.source-area__rows {
+  padding: var(--src-pad-top) 0 var(--src-pad-bottom);
+}
+
+.source-row {
+  display: grid;
+  grid-template-columns: var(--src-gutter) minmax(max-content, 1fr);
+}
+
+.source-area.is-wrapped .source-row {
+  grid-template-columns: var(--src-gutter) minmax(0, 1fr);
+}
+
+.source-row__num {
+  position: sticky;
+  left: 0;
+  z-index: 1;
+  padding: 0 var(--src-num-pad-r) 0 var(--src-num-pad-l);
+  background: var(--src-gutter-bg, var(--gist-code-bg, transparent));
+  color: var(--gist-gutter, var(--color-muted));
+  font-size: var(--src-num-font);
+  text-align: right;
+  user-select: none;
+  white-space: nowrap;
+}
+
+.source-row__code,
+.source-area__input {
+  font-family: inherit;
+  font-size: var(--src-font);
+  font-weight: inherit;
+  line-height: var(--src-lh);
+  letter-spacing: inherit;
+  word-spacing: inherit;
+  font-variant-numeric: inherit;
+  font-feature-settings: inherit;
+  tab-size: inherit;
+  white-space: pre;
+  overflow-wrap: normal;
+  word-break: normal;
+}
+
+.source-row__code {
+  display: block;
+  min-width: 0;
+  padding: 0 var(--src-code-pad-r) 0 var(--src-code-pad-l);
+  background: transparent;
+  color: inherit;
+}
+
+.source-area.is-wrapped :is(.source-row__code, .source-area__input) {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.source-row.is-error {
+  background: color-mix(in srgb, var(--color-danger) 16%, transparent);
+  box-shadow: inset 3px 0 0 var(--color-danger);
+}
+
+.source-row.is-error .source-row__num {
+  color: var(--color-danger);
+  font-weight: 700;
+}
+
+.source-area__input {
+  position: absolute;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  left: var(--src-gutter);
+  z-index: 2;
+  width: calc(100% - var(--src-gutter));
+  height: 100%;
+  margin: 0;
+  padding: var(--src-pad-top) var(--src-code-pad-r) var(--src-pad-bottom) var(--src-code-pad-l);
+  overflow: hidden;
+  resize: none;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  color: transparent;
+  caret-color: var(--gist-code-ink, var(--color-ink));
+  outline: none;
+  -webkit-text-fill-color: transparent;
+}
+
+.source-area__input::selection {
+  background: color-mix(in srgb, var(--color-accent) 32%, transparent);
+  -webkit-text-fill-color: transparent;
+}
+
+/* Gist card editing surface: no inner max height (the page scrolls), focus ring on the card. */
+.source-editor .gist-card__body.source-editor__body {
+  max-height: none;
+  padding: 0;
+}
+
+.source-editor .gist-card:focus-within {
+  border-color: var(--color-accent);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--color-accent) 18%, transparent);
+}
+
+.source-editor__pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 0 7px;
+  border: 1px solid color-mix(in srgb, var(--color-accent) 45%, transparent);
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--color-accent) 12%, transparent);
+  color: var(--color-accent);
+  font: 600 10.5px var(--font-mono);
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+}
+
+.source-editor__pill i {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: currentColor;
+  animation: source-editor-pulse 1.6s ease-in-out infinite;
+}
+
+.source-editor__valid {
+  padding: 6px 16px;
+  border-bottom: 1px solid var(--color-line);
+  background: var(--color-success-soft);
+  color: var(--color-success);
+  font: 12px var(--font-mono);
+}
+
+.source-editor__hint {
+  margin: 8px 0 0;
+  color: var(--note-muted, var(--color-muted));
+  font: 11px var(--font-mono);
+}
+
+/* Notepad editing: the reader's notepad metrics (14px/28px rows on the ruled lines, line numbers
+   left of the red margin rule at 3.6rem, text 16px after it). */
+.source-editor__sheet {
+  padding: 0;
+}
+
+.source-editor__sheet .source-area {
+  --src-font: 14px;
+  --src-lh: 28px;
+  --src-pad-top: 20px;
+  --src-pad-bottom: 40px;
+  --src-num-font: 11px;
+  --src-num-pad-l: 8px;
+  --src-num-pad-r: 12px;
+  --src-code-pad-l: 16px;
+  --src-code-pad-r: 28px;
+  --src-gutter: max(3.6rem, calc(var(--src-digits, 1) * 7px + 20px));
+  --src-gutter-bg: transparent;
+
+  min-height: 100%;
+  color: var(--note-ink);
+}
+
+.source-editor__sheet .source-row__num {
+  color: var(--note-muted);
+  opacity: 0.75;
+}
+
+.source-editor__sheet .source-area__input {
+  caret-color: var(--note-ink);
+}
+
+.source-editor.notepad-stage .notepad__sheet:focus-within {
+  outline: 2px solid color-mix(in srgb, var(--color-accent) 45%, transparent);
+  outline-offset: -2px;
+}
+
+@keyframes source-editor-pulse {
+  50% {
+    opacity: 0.35;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .source-editor__pill i {
+    animation: none;
+  }
+}

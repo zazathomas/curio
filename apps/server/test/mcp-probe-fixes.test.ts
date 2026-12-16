@@ -570,10 +570,12 @@ describe('Storage capability error clarity', () => {
     const res = await webRequest(harness, owner, `/api/v1/artifacts/${artifact.slug}/storage?key=k`);
     expect(res.status).toBe(422);
     expect(res.body).toMatchObject({ error: 'capability_blocked', capability: 'storage' });
-    expect(String((res.body as { message: string }).message)).toContain(
-      'This artifact does not declare the storage capability.',
-    );
-    expect(String((res.body as { message: string }).message)).not.toContain('CAP_STORAGE');
+    const message = String((res.body as { message: string }).message);
+    expect(message).toContain('This artifact does not declare the storage capability.');
+    expect(message).not.toContain('CAP_STORAGE');
+    // A read/write is not an attempt to enable the capability: it names the fix instead.
+    expect(message).toContain('capabilities');
+    expect(message).not.toContain('cannot be enabled');
 
     // Direct service check with anonymous on a non-public artifact preserves non-enumeration (access_denied).
     await expect(harness.curio.deps.storage.list(ANONYMOUS, artifact.slug)).rejects.toMatchObject({

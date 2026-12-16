@@ -16,11 +16,24 @@ export interface Slide {
 const SLIDE_SEPARATOR = /^---\s*$/m;
 const NOTES_COMMENT = /<!--\s*notes?\s*:([\s\S]*?)-->/i;
 const ANY_COMMENT = /<!--([\s\S]*?)-->/g;
+/**
+ * Leading Marp YAML frontmatter (`---` fence, directives, closing `---`). It configures the
+ * whole deck (`theme`, `paginate`, `size`, ...) and is never a slide, but it is fenced with the
+ * same `---` line that separates slides, so it has to be lifted off before splitting
+ * (same pattern as `extractSlidesPreview` in `preview.ts`).
+ */
+const YAML_FRONTMATTER = /^---\r?\n[\s\S]*?\r?\n---\r?\n?/;
+
+/** Split the leading Marp YAML frontmatter off a deck, keeping its exact bytes. */
+function splitFrontmatter(markdown: string): { frontmatter: string; body: string } {
+  const frontmatter = YAML_FRONTMATTER.exec(markdown)?.[0] ?? '';
+  return { frontmatter, body: frontmatter ? markdown.slice(frontmatter.length) : markdown };
+}
 
 /** Split a Marp/Reveal-style Markdown document into slides plus speaker notes. */
 export function splitSlides(markdown: string): Slide[] {
   const normalized = markdown.replace(/\r\n/g, '\n');
-  const parts = normalized.split(SLIDE_SEPARATOR);
+  const parts = splitFrontmatter(normalized).body.split(SLIDE_SEPARATOR);
   const slides: Slide[] = [];
   for (const raw of parts) {
     const body = raw.trim();
@@ -47,15 +60,19 @@ export function splitSlides(markdown: string): Slide[] {
  */
 export function withSlideNotes(markdown: string, index: number, notes: string): string {
   const normalized = markdown.replace(/\r\n/g, '\n');
-  const parts = normalized.split(SLIDE_SEPARATOR);
+  // Deck directives stay attached to the deck, not to slide 1 (their `---` fences would
+  // otherwise be treated as slide separators and rewritten away).
+  const { frontmatter, body: deck } = splitFrontmatter(normalized);
+  const parts = deck.split(SLIDE_SEPARATOR);
   const target = parts[index - 1];
   if (target === undefined) return markdown;
   const stripped = target.replace(/<!--\s*notes?\s*:[\s\S]*?-->/i, '').replace(/<!--[\s\S]*?-->/g, '');
   const body = stripped.trim();
   const note = notes.trim();
   const rebuilt = note.length > 0 ? `${body}\n\n<!-- notes: ${note} -->` : body;
-  parts[index - 1] = `\n${rebuilt}\n`;
-  return parts.join('\n---\n');
+  // Slide 1 keeps the document's opening byte: no blank line is inserted above it.
+  parts[index - 1] = index === 1 ? `${rebuilt}\n` : `\n${rebuilt}\n`;
+  return frontmatter + parts.join('\n---\n');
 }
 
 /** `#slide-3` anchor for the present-mode deep link (CM-6). */

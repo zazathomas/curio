@@ -84,7 +84,7 @@ test.describe('UI checklist regression fixes (#2, #5, #6, #7, #8, #9, #10, #11, 
         title: 'Preset Slide Deck',
         assertion: async () => {
           await expect(page.locator('h1').first()).toHaveText('Preset Slide Deck');
-          await expect(page.getByText('Slide 1 / 2')).toBeVisible();
+          await expect(page.getByTestId('slides-reader-counter')).toHaveText('1 / 2');
         },
       },
       {
@@ -159,7 +159,7 @@ test.describe('UI checklist regression fixes (#2, #5, #6, #7, #8, #9, #10, #11, 
     await page.getByTestId('board-new-card-priority-todo').click();
     await page.getByRole('menuitem', { name: 'High' }).click();
     await page.getByTestId('board-new-card-tags-todo').fill('security, docs');
-    await page.getByRole('button', { name: 'Add', exact: true }).click();
+    await page.getByTestId('board-new-card-submit').click();
 
     const newCard = page.locator('[data-testid^="board-card-"]', { hasText: 'Quick prioritized card' });
     await expect(newCard).toBeVisible();

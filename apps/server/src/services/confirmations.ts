@@ -30,6 +30,43 @@ export const MAX_PENDING_PRIVILEGE_ENTRIES = 50;
 /** Shared `connectorToolRefSchema` upper bound; never silently drop a valid declared tool. */
 export const MAX_CONNECTOR_TOOL_REF_LENGTH = 200;
 
+type CanonicalJson =
+  | null
+  | boolean
+  | number
+  | string
+  | readonly CanonicalJson[]
+  | { readonly [key: string]: CanonicalJson };
+
+/**
+ * Canonical form of a queued payload for HL-2 deduplication: object keys are sorted and
+ * primitive arrays are order-insensitive, so two requests that ask for exactly the same thing
+ * compare equal even when an agent lists emails or capabilities in a different order.
+ */
+function canonicalPendingPayload(value: unknown): string {
+  return JSON.stringify(canonicalize(value));
+}
+
+function canonicalize(value: unknown): CanonicalJson {
+  if (Array.isArray(value)) {
+    const items = value.map((item) => canonicalize(item));
+    if (items.every((item) => item === null || typeof item !== 'object')) {
+      return [...items].sort((left, right) => JSON.stringify(left).localeCompare(JSON.stringify(right)));
+    }
+    return items;
+  }
+  if (value === null || typeof value === 'string' || typeof value === 'boolean') return value;
+  if (typeof value === 'number') return Number.isFinite(value) ? value : null;
+  // Payloads come from validated tool input; anything JSON cannot represent (undefined, a
+  // function) is recorded as null on both sides of the comparison instead of silently
+  // differing between the request and its stored row.
+  if (typeof value !== 'object') return null;
+  const entries = Object.entries(value as Record<string, unknown>)
+    .map(([key, item]) => [key, canonicalize(item)] as const)
+    .sort(([left], [right]) => (left < right ? -1 : left > right ? 1 : 0));
+  return Object.fromEntries(entries);
+}
+
 export interface PendingDecision {
   id: string;
   confirmation_url: string;
@@ -156,6 +193,12 @@ export class ConfirmationService {
   /** Request-scoped elicitor, set by the MCP tool handler when the client supports it. */
   private readonly elicitorStorage = new AsyncLocalStorage<Elicitor>();
 
+  /**
+   * Decisions that reused an already-open action. Only the request that queued a row audits,
+   * prompts and mails it, so `resume` and the inline prompt must not repeat that work.
+   */
+  private readonly reusedDecisions = new WeakSet<PendingDecision>();
+
   /** Run one MCP tool call with inline elicitation available to the HL-2 gate. */
   runWithElicitor<T>(elicitor: Elicitor, fn: () => Promise<T>): Promise<T> {
     return this.elicitorStorage.run(elicitor, fn);
@@ -177,7 +220,8 @@ export class ConfirmationService {
    * Share: `POLICY_AGENT_SHARE_CONFIRMATION=all` → always; `external` → only when a target
    * domain differs from the actor's; `off` → only when `agent_share_lock` is set.
    * Public links always confirm; delete confirms when other grantees exist; privileged
-   * capabilities on a shared artifact confirm (HL-2, RT-5).
+   * capabilities on a shared artifact confirm (HL-2, RT-5). An identical still-open
+   * confirmation is reused rather than queued twice.
    */
   gate: PendingGate = Object.assign(
     async (request: PendingRequest): Promise<PendingDecision | null> => {
@@ -196,10 +240,12 @@ export class ConfirmationService {
         });
       }
       if (elicitor && hostMayElicit) {
-        const pending = await this.create(request, { notify: false });
-        return this.promptInline(request, pending);
+        const { decision, reused } = await this.create(request, { notify: false });
+        // A duplicate of an already-queued action was prompted the first time; asking again
+        // would let one action consume two answers.
+        return reused ? decision : this.promptInline(request, decision);
       }
-      return this.create(request);
+      return (await this.create(request)).decision;
     },
     {
       /**
@@ -222,7 +268,8 @@ export class ConfirmationService {
       stage: async (request: PendingRequest, tx: Repo): Promise<PendingDecision | null> => {
         if (request.actor.via !== 'agent') return null;
         if (!(await this.confirmationRequired(request))) return null;
-        return this.create(request, { notify: false, audit: false, tx });
+        const { decision } = await this.create(request, { notify: false, audit: false, tx });
+        return decision;
       },
       /**
        * Finish a staged action after the caller committed: ask inline when the host supports
@@ -231,6 +278,8 @@ export class ConfirmationService {
        * the human declined inline.
        */
       resume: async (request: PendingRequest, pending: PendingDecision): Promise<PendingDecision | null> => {
+        // A reused row was audited and noticed by the request that queued it.
+        if (this.reusedDecisions.delete(pending)) return pending;
         // The staged row skipped its audit (it may not write inside the caller's transaction),
         // so record `confirmation.requested` before asking anyone.
         await this.auditRequested(request, pending);
@@ -450,16 +499,39 @@ Approve this action? Code: ${pending.code}`,
     }
   }
 
+  /**
+   * Queue a pending action, or reuse the identical one that is still open.
+   *
+   * The returned `reused` flag tells the caller that this request must not audit, prompt or
+   * mail again: the request that queued the row already did. Matching covers the same
+   * artifact, kind, requester and canonical payload, so an agent that retries a gated
+   * capability update, public-link toggle, delete or share with a fresh idempotency key finds
+   * the original confirmation instead of flooding the owner with duplicates.
+   */
   private async create(
     request: PendingRequest,
     options: { notify?: boolean; audit?: boolean; tx?: Repo } = {},
-  ): Promise<PendingDecision> {
+  ): Promise<{ decision: PendingDecision; reused: boolean }> {
     const actor = request.actor;
     if (!actor.userId) throw accessDenied();
+    const repo = options.tx ?? this.deps.repo;
     // A staged action is rate-limited by `preflight` before the caller's transaction opens;
     // enforcing here again would audit inside that transaction (nested transactions are not
-    // supported) and charge a retry twice.
+    // supported) and charge a retry twice. A duplicate still spends its HL-4 budget, so an
+    // agent cannot use identical retries to keep a rate limit from ever tripping.
     if (!options.tx) await this.enforceRateLimits(actor, request.artifact);
+
+    const duplicate = await this.findOpenDuplicate(request, repo);
+    if (duplicate) {
+      const decision: PendingDecision = {
+        id: duplicate.id,
+        confirmation_url: `${this.deps.baseUrl}/confirm/${duplicate.id}`,
+        code: duplicate.code,
+        expires_at: duplicate.expiresAt,
+      };
+      this.reusedDecisions.add(decision);
+      return { decision, reused: true };
+    }
 
     const now = Date.now();
     const action: PendingAction = {
@@ -485,7 +557,24 @@ Approve this action? Code: ${pending.code}`,
     };
     if (options.audit !== false) await this.auditRequested(request, decision);
     if (options.notify !== false) await this.notifyPending(request, decision);
-    return decision;
+    return { decision, reused: false };
+  }
+
+  /** The identical open confirmation for this request, if one is still pending (HL-2). */
+  private async findOpenDuplicate(request: PendingRequest, repo: Repo): Promise<PendingAction | undefined> {
+    const userId = request.actor.userId;
+    if (!userId) return undefined;
+    const now = Date.now();
+    const open = (await repo.listPendingActionsForUser(userId)).filter(
+      (action) =>
+        action.artifactId === request.artifact.id &&
+        action.kind === request.kind &&
+        action.resolvedAt === null &&
+        action.expiresAt > now,
+    );
+    if (open.length === 0) return undefined;
+    const wanted = canonicalPendingPayload({ ...request.payload, summary: request.summary });
+    return open.find((action) => canonicalPendingPayload(action.payload) === wanted);
   }
 
   /** Append the HL-2 `confirmation.requested` audit row (never inside a write transaction). */

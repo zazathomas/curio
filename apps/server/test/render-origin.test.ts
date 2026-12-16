@@ -167,6 +167,39 @@ describe('RENDER_ORIGIN requires a render token (RD-5)', () => {
     expect((await renderFetch(harness, valid.path)).status).toBe(200);
   });
 
+  it('answers an unknown bundle path with 404, never the SPA shell (P3 #23)', async () => {
+    harness = await createHarness({ env: { RENDER_ORIGIN } });
+    // Both prefixes are allowed on the render host, so a miss must stay a miss: serving
+    // index.html would hand the sandbox frame an app document as a module/stylesheet.
+    for (const path of ['/vendor/missing-lib.js', '/assets/missing-chunk.js', '/nope']) {
+      const res = await renderFetch(harness, path);
+      expect(res.status, path).toBe(404);
+      expect(res.headers.get('content-type') ?? '', path).not.toContain('text/html');
+      expect(await res.text(), path).not.toContain('<div id="root">');
+    }
+    // The same exclusion holds on the app origin, so a typo in a chunk URL fails loudly.
+    for (const path of ['/vendor/missing-lib.js', '/assets/missing-chunk.js']) {
+      const res = await jsonRequest(harness.app, path);
+      expect(res.status, path).toBe(404);
+      expect(res.headers.get('content-type') ?? '', path).not.toContain('text/html');
+    }
+  });
+
+  it('sends no retired Permissions-Policy on render documents (P3 #5)', async () => {
+    harness = await createHarness({ env: { RENDER_ORIGIN } });
+    const owner = await signIn(harness, 'render-headers@example.com');
+    const artifact = await createArtifact(harness, owner);
+    const doc = await jsonRequest(harness.app, `/api/v1/artifacts/${artifact.slug}/render-doc`, {
+      headers: { cookie: `curio_session=${owner.cookie}` },
+    });
+    const { path } = tokenFromSrc((doc.body as { src: string }).src);
+    const shell = await renderFetch(harness, path);
+    expect(shell.status).toBe(200);
+    expect(shell.headers.get('permissions-policy')).toBeNull();
+    expect(shell.headers.get('x-content-type-options')).toBe('nosniff');
+    expect(shell.headers.get('referrer-policy')).toBe('no-referrer');
+  });
+
   it('keeps /r/* off the app origin', async () => {
     harness = await createHarness({ env: { RENDER_ORIGIN } });
     const owner = await signIn(harness, 'render-base@example.com');

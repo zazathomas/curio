@@ -88,9 +88,10 @@ describe('CSV grid editor data-row count', () => {
     expect(editor).toMatch(
       /data-testid="csv-row-count">\s*\{dataRows\} \{dataRows === 1 \? 'data row' : 'data rows'\} · \{cols\} \{cols === 1 \? 'column' : 'columns'\}/,
     );
-    expect(editor).toContain(
-      "className={rowIndex === 0 ? 'bg-[var(--color-surface-weak)] font-medium' : undefined}",
-    );
+    // The header row uses the read-only sheet's header band (same fill, weight and rule).
+    expect(editor).toContain("className={rowIndex === 0 ? 'csv-sheet__edit-header' : undefined}");
+    const sheetCss = read('src/components/viewers/media-viewers.css');
+    expect(sheetCss).toMatch(/\.csv-sheet__edit-header \.csv-sheet__edit-cell \{[^}]*background: var\(--csv-rowhead-bg\);[^}]*font-weight: 650;/);
     expect(editor).toContain('rowIndex === 0 ? `Header column ${cellIndex + 1}`');
   });
 });
@@ -646,7 +647,7 @@ describe('artifact editor unsaved-edit guard', () => {
     expect(dialog).toMatch(/onClick=\{performExitEditMode\}\s+data-testid="unsaved-discard"/);
     expect(dialog).toContain('Discard changes');
     expect(dialog).toMatch(
-      /setUnsavedDialogOpen\(false\);\s*void save\(\);\s*\}\}\s+disabled=\{saveState === 'saving'\}\s+data-testid="unsaved-save-exit"/,
+      /setUnsavedDialogOpen\(false\);\s*guardedSave\(\);\s*\}\}\s+disabled=\{saveState === 'saving' \|\| draftJsonError !== null\}\s+data-testid="unsaved-save-exit"/,
     );
     expect(dialog).toContain("{saveState === 'saving' ? 'Saving…' : 'Save &amp; exit'}");
 

@@ -194,8 +194,12 @@ function buildDiscoveryInputSchema(): Record<string, unknown> {
   };
 }
 
-/** Runtime parser; accepts every advertised option plus the documented legacy aliases. */
-export const curioGetRuntimeSchema = z.object(buildRuntimeShape());
+/**
+ * Runtime parser; accepts every advertised option plus the documented legacy aliases, and
+ * rejects unknown keys so a typo (`include_comment`) fails as `unrecognized_keys` up front
+ * instead of silently reading without the intended option.
+ */
+export const curioGetRuntimeSchema = z.object(buildRuntimeShape()).strict();
 
 export type CurioGetInput = z.infer<typeof curioGetRuntimeSchema>;
 

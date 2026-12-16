@@ -146,10 +146,12 @@ export const artifactWriteHandlers: Partial<Record<McpToolName, ToolHandler>> = 
 
   async curio_fork(ctx, args) {
     const { idempotencyKey, rest } = takeIdempotencyKey(args);
-    const { artifact, ...options } = rest;
+    // Validate the identifier inside an object so a missing argument reports
+    // `path: ["artifact"]` / `artifact: Required` instead of a root-level Zod issue.
+    const { artifact, ...options } = z.object({ artifact: z.string() }).passthrough().parse(rest);
     const result = await ctx.deps.artifacts.fork(
       ctx.actor,
-      slugFrom(z.string().parse(artifact)),
+      slugFrom(artifact),
       forkSchema.parse(options),
       idempotencyKey,
     );

@@ -29,6 +29,8 @@ export interface SandboxFrameProps {
    * exports while a React/HTML preview is on screen.
    */
   onRegisterSnapshot?: ((capture: (() => Promise<SandboxSnapshot>) | null) => void) | undefined;
+  /** The app's reported edge colour (presentational), for the adaptive contrast edge. */
+  onAppearance?: ((background: string) => void) | undefined;
 }
 
 function statusClass(ready: boolean): string {
@@ -67,7 +69,10 @@ export function SandboxFrame({
   showStatusBar = false,
   onSelectionQuote,
   onRegisterSnapshot,
+  onAppearance,
 }: SandboxFrameProps) {
+  const onAppearanceRef = useRef(onAppearance);
+  onAppearanceRef.current = onAppearance;
   const iframeRef = useRef<HTMLIFrameElement | null>(null);
   const bridgeRef = useRef<BridgeHandle | null>(null);
   const onSelectionRef = useRef(onSelectionQuote);
@@ -134,6 +139,7 @@ export function SandboxFrame({
         onRegisterSnapshotRef.current?.(capture);
       },
       onSelection: (quote) => onSelectionRef.current?.(quote),
+      onAppearance: (background) => onAppearanceRef.current?.(background),
       // An open confirmation can never be swapped for a different URL while the viewer reads it.
       onOpenLink: (href) => setPendingLink((current) => current ?? href),
     });
@@ -198,7 +204,7 @@ export function SandboxFrame({
   };
 
   return (
-    <div className="flex min-h-0 flex-col">
+    <div className="sandbox-shell flex min-h-0 flex-col">
       {showStatusBar ? (
         <div
           className="flex flex-wrap items-center gap-2 border-b border-[var(--color-line)] bg-[var(--color-surface)] px-4 py-2 text-xs text-[var(--color-muted)]"
@@ -506,7 +512,7 @@ export function SandboxFrame({
         </Dialog.Portal>
       </Dialog.Root>
 
-      <div className="print-surface overflow-hidden bg-[var(--color-surface)]">
+      <div className="sandbox-viewport print-surface overflow-hidden bg-[var(--color-surface)]">
         <iframe
           ref={iframeRef}
           title={`Artifact: ${doc.title}`}

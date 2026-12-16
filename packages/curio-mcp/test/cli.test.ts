@@ -253,8 +253,8 @@ async function initializeOverStdio(
   return { result: response?.result ?? null, error: response?.error ?? null, stderr, code };
 }
 
-async function mintStaticToken(scopes: string[]): Promise<string> {
-  const user = await curio!.deps.auth.provisionUser('cli-static@example.com');
+async function mintStaticToken(scopes: string[], email = 'cli-static@example.com'): Promise<string> {
+  const user = await curio!.deps.auth.provisionUser(email);
   const token = `curio_${'clistatic'.slice(0, 8)}_${'s'.repeat(32)}`;
   const record: ApiToken = {
     id: crypto.randomUUID(),
@@ -262,6 +262,29 @@ async function mintStaticToken(scopes: string[]): Promise<string> {
     kind: 'static',
     name: 'cli-static',
     prefix: 'clistatic',
+    tokenHash: hashToken(token),
+    scopes: scopes as ApiToken['scopes'],
+    artifactScopeJson: null,
+    oauthClientId: null,
+    createdAt: Date.now(),
+    lastUsedAt: null,
+    expiresAt: null,
+    revokedAt: null,
+  };
+  await curio!.deps.repo.insertToken(record);
+  return token;
+}
+
+/** A fresh static token per call, so tests never share (or re-insert) one hash. */
+async function mintUniqueToken(scopes: string[], email = 'cli-static@example.com'): Promise<string> {
+  const user = await curio!.deps.auth.provisionUser(email);
+  const token = `curio_${crypto.randomUUID().slice(0, 8)}_${crypto.randomUUID().replace(/-/g, '')}`;
+  const record: ApiToken = {
+    id: crypto.randomUUID(),
+    userId: user.id,
+    kind: 'static',
+    name: 'cli-env-token',
+    prefix: token.slice(6, 14),
     tokenHash: hashToken(token),
     scopes: scopes as ApiToken['scopes'],
     artifactScopeJson: null,
@@ -451,6 +474,64 @@ describe('curio CLI subcommands', () => {
     const parsed = JSON.parse(stdout) as { artifacts: { slug: string }[] };
     expect(parsed.artifacts.map((artifact) => artifact.slug)).toContain(slug);
     void readCredentials;
+  });
+
+  it('uses CURIO_URL + CURIO_TOKEN with no saved OAuth profile', async () => {
+    await boot();
+    const slug = await createArtifact('Env token doc', '# env token\n\nFrom an API token.\n');
+    const token = await mintUniqueToken(['curio:read', 'curio:write', 'curio:share'], 'cli@example.com');
+    const previous = process.env.CURIO_TOKEN;
+    process.env.CURIO_TOKEN = token;
+    try {
+      // `boot()` wrote no credentials file, so the API token is the only credential.
+      expect((await readdir(configDir)).length).toBe(0);
+      const list = await runList({ scope: 'mine', json: true });
+      expect(JSON.parse(list).artifacts.map((artifact: { slug: string }) => artifact.slug)).toContain(slug);
+      expect(await runGet(slug)).toContain('From an API token.');
+
+      const shared = await runShare(slug, { emails: ['env-teammate@example.com'], role: 'viewer', json: true });
+      expect(JSON.parse(shared).results[0].email).toBe('env-teammate@example.com');
+    } finally {
+      if (previous === undefined) delete process.env.CURIO_TOKEN;
+      else process.env.CURIO_TOKEN = previous;
+    }
+  });
+
+  it('accepts --url and --token instead of a saved profile', async () => {
+    await boot();
+    const slug = await createArtifact('Flag token doc', '# flag token\n');
+    const token = await mintUniqueToken(['curio:read', 'curio:write', 'curio:export'], 'cli@example.com');
+    // No saved credentials: the flags alone must authenticate.
+    const env = withoutEnv({ ...process.env, CURIO_CONFIG_DIR: configDir }, 'CURIO_URL', 'CURIO_TOKEN');
+
+    const listed = await runCli(['list', '--url', baseUrl, '--token', token, '--json'], env);
+    expect(listed.code, listed.stderr).toBe(0);
+    expect(JSON.parse(listed.stdout).artifacts.map((artifact: { slug: string }) => artifact.slug)).toContain(slug);
+
+    const fetched = await runCli(['get', slug, '--url', baseUrl, '--token', token], env);
+    expect(fetched.code, fetched.stderr).toBe(0);
+    expect(fetched.stdout).toContain('# flag token');
+
+    const exported = path.join(configDir, 'flag-token.zip');
+    const exportRun = await runCli(
+      ['export', slug, '--url', baseUrl, '--token', token, '--out', exported],
+      env,
+    );
+    expect(exportRun.code, exportRun.stderr).toBe(0);
+    expect((await stat(exported)).size).toBeGreaterThan(0);
+  }, 60_000);
+
+  it('rejects an unknown option instead of silently ignoring it', async () => {
+    await boot();
+    const result = await runCli(['list', '--tokn', 'not-a-token'], {
+      ...process.env,
+      CURIO_CONFIG_DIR: configDir,
+      CURIO_URL: baseUrl,
+    });
+    expect(result.code).toBe(1);
+    expect(result.stderr).toContain('Unknown option --tokn');
+    expect(result.stderr).toContain('Accepted options: --url, --token, --scope, --query, --type, --limit, --json');
+    expect(result.stdout).toBe('');
   });
 
   it('keeps skills/curio/SKILL.md in sync with packages/curio-mcp/SKILL.md', async () => {

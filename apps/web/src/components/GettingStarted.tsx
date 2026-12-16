@@ -1,4 +1,5 @@
 import { useEffect, useId, useRef, useState } from 'react';
+import { CopyLinkButton } from './ui/CopyLinkButton';
 import { Link } from 'react-router-dom';
 import * as Dialog from '@radix-ui/react-dialog';
 import {
@@ -167,6 +168,10 @@ interface GuideProps {
   refresh: () => Promise<void>;
   remember: () => void;
   dismiss: () => void;
+  /** Deep link: start on this step (`?step=connect|publish|review|invite`). */
+  initialStep?: number | null | undefined;
+  /** Called whenever the visible step changes, so the URL can follow. */
+  onStepChange?: ((step: number) => void) | undefined;
 }
 
 const STEPS: readonly { label: string; hint: string; icon: LucideIcon }[] = [
@@ -176,7 +181,7 @@ const STEPS: readonly { label: string; hint: string; icon: LucideIcon }[] = [
   { label: 'Invite a teammate', hint: 'Private role-based share', icon: Users },
 ];
 
-export default function GettingStarted({ user, baseUrl, items, refresh, remember, dismiss }: GuideProps) {
+export default function GettingStarted({ user, baseUrl, items, refresh, remember, dismiss, initialStep, onStepChange }: GuideProps) {
   const heading = useId();
   const base = deploymentUrl(baseUrl);
   const targetKey = `curio:setup-target:${user.id}`;
@@ -186,7 +191,12 @@ export default function GettingStarted({ user, baseUrl, items, refresh, remember
   // Local preferences may only select a currently authorized Owned result.
   const target = items.find((item) => item.slug === selected) ?? items[0];
   const slug = target?.slug;
-  const [step, setStep] = useState(slug ? 2 : 0);
+  const [step, setStep] = useState(() => initialStep ?? (slug ? 2 : 0));
+  const onStepChangeRef = useRef(onStepChange);
+  onStepChangeRef.current = onStepChange;
+  useEffect(() => {
+    onStepChangeRef.current?.(step);
+  }, [step]);
   const { status, retry } = useConnection(step === 0);
   const [progress, setProgress] = useState<Progress>();
   const [busy, setBusy] = useState(false);
@@ -302,6 +312,8 @@ export default function GettingStarted({ user, baseUrl, items, refresh, remember
                   </p>
                 </div>
               </div>
+              <div className="flex shrink-0 items-center gap-1.5">
+              <CopyLinkButton compact label="Copy link to this step" testId="getting-started-copy-link" />
               <button
                 type="button"
                 onClick={dismiss}
@@ -312,6 +324,7 @@ export default function GettingStarted({ user, baseUrl, items, refresh, remember
               >
                 <X aria-hidden="true" />
               </button>
+              </div>
             </header>
 
             {/* Smooth animated progress strip */}

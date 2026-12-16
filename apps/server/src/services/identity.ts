@@ -122,6 +122,7 @@ export class IdentityService {
       lastSeenAt: now,
       isOperator: identity.isOperator === true || this.deps.config.OPERATOR_EMAILS.includes(email),
       commentNotifications: false,
+      deactivatedAt: null,
     };
     await this.deps.repo.insertUser(user);
     await recordAudit(this.deps.repo, {

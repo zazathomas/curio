@@ -1,9 +1,9 @@
 /**
  * Pure reader-chrome rules for the artifact workspace (viewer task).
  *
- * The caption above the canvas names the artifact in one glance, "Next file →" walks the
- * workspace by the same recency order the gallery shows, and `hasUnansweredCommentActivity`
- * drives the blue notification dot on the toolbar Comments button.
+ * The caption above the canvas names the artifact in one glance, `readerFillMode` decides how
+ * the canvas fills the page per type, and `hasUnansweredCommentActivity` drives the blue
+ * notification dot on the toolbar Comments button.
  */
 
 import type { CommentView } from '../../lib/api';
@@ -34,21 +34,36 @@ export function workspaceCaption(ownerLabel: string, type: string | null | undef
 }
 
 /**
- * The artifact after `slug` in the gallery's updated-first order, or null when the current
- * artifact is last (or missing from the list). Ties break by slug so the walk is deterministic
- * across identical timestamps.
+ * How the reader canvas fills the page for an artifact type.
+ *
+ * - `viewport`: the canvas is exactly the space below the toolbar (no page scroll). Running
+ *   apps (HTML/React) render edge to edge; Mermaid and read-only Excalidraw fit their content
+ *   into it, centered.
+ * - `page`: document-like viewers paint their background at least to the bottom of the page
+ *   and grow with their content, so the page scrolls as one continuous surface.
+ * - `undefined`: the viewer keeps its own layout (slides, SVG, edit surfaces).
  */
-export function nextArtifactInOrder<T extends { slug: string; updated_at: number }>(
-  artifacts: readonly T[],
-  slug: string,
-): T | null {
-  const ordered = [...artifacts].sort((left, right) => {
-    if (right.updated_at !== left.updated_at) return right.updated_at - left.updated_at;
-    return left.slug.localeCompare(right.slug);
-  });
-  const index = ordered.findIndex((entry) => entry.slug === slug);
-  if (index < 0 || index + 1 >= ordered.length) return null;
-  return ordered[index + 1] ?? null;
+export type ReaderFill = 'viewport' | 'page';
+
+const PAGE_FILL_TYPES = new Set([
+  'text/plain',
+  'text/markdown',
+  'text/csv',
+  'application/json',
+  'application/vnd.curio.code',
+  'application/vnd.curio.board+json',
+]);
+
+export function readerFillMode(
+  type: string | null | undefined,
+  options: { editing?: boolean; rawOpen?: boolean; checksOpen?: boolean } = {},
+): ReaderFill | undefined {
+  if (!type || options.checksOpen) return undefined;
+  if (type === 'text/html' || type === 'application/vnd.curio.react') return options.rawOpen ? undefined : 'viewport';
+  if (options.rawOpen) return undefined;
+  if (type === 'application/vnd.curio.mermaid') return 'viewport';
+  if (type === 'application/vnd.excalidraw+json') return options.editing ? undefined : 'viewport';
+  return PAGE_FILL_TYPES.has(type) ? 'page' : undefined;
 }
 
 function hasMentionToken(body: string, token: string, allowAtAfter: boolean): boolean {

@@ -10,8 +10,11 @@ import {
   canPerform,
   diffTargets,
   extensionForMime,
+  extractArtifactPreview,
+  extractThumbnailSource,
   hasRole,
   maxRole,
+  type ArtifactPreview,
   type ListQuery,
   type Role,
 } from '@curio/shared';
@@ -153,6 +156,34 @@ export class ArtifactReads {
     return view;
   }
 
+  /**
+   * The inert gallery thumbnail summary for one artifact's current version (web UI only).
+   *
+   * Uses the same extractor and the same source limits as the gallery list query
+   * (`include_preview=true`: 64 KiB of content, 4 KiB of bundle JSON), so the Share view's
+   * preview matches the artifact's grid card exactly. Authorization is the normal read check;
+   * non-web callers get `null`, keeping excerpts out of the API/MCP contract like the list.
+   */
+  async preview(
+    actor: Actor,
+    slug: string,
+  ): Promise<{ slug: string; version: number; preview: ArtifactPreview | null; thumbnail_source: string | null; thumbnail_language: string | null }> {
+    const view = await this.get(actor, slug);
+    const version = view.version;
+    if (actor.via !== 'web' || !version) {
+      return { slug: view.slug, version: version?.version ?? view.current_version, preview: null, thumbnail_source: null, thumbnail_language: null };
+    }
+    const content = typeof version.content === 'string' ? version.content.slice(0, 65536) : null;
+    const files = version.files ? JSON.stringify(version.files).slice(0, 4096) : null;
+    return {
+      slug: view.slug,
+      version: version.version,
+      preview: extractArtifactPreview(version.type, view.title, content, files),
+      thumbnail_source: extractThumbnailSource(version.type, content),
+      thumbnail_language: version.language ?? null,
+    };
+  }
+
   private async listComments(access: Access, viewerId: string | null = null): Promise<CommentView[]> {
     const comments = await this.ctx.repo.listComments(access.artifact.id);
     if (comments.length === 0) return [];
@@ -240,6 +271,7 @@ export class ArtifactReads {
         userId: null,
         publicAllowed: true,
         includePreview,
+        query: query.query,
         ...(query.category ? { category: query.category } : {}),
         limit: query.limit,
         ...(query.offset !== undefined ? { offset: query.offset } : {}),

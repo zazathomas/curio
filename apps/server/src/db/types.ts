@@ -15,6 +15,8 @@ export interface User {
   isOperator: boolean;
   /** EM-2 opt-in: receive metadata-only comment notification emails. */
   commentNotifications: boolean;
+  /** Durable deactivation (SCIM `active: false`); null while the account may sign in. */
+  deactivatedAt: number | null;
 }
 
 /** A provider subject bound to a Curio user (AUTH-6 `external_identities`). */

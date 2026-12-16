@@ -53,7 +53,8 @@ export async function callTool(
     return failure(new ServiceError(404, 'unknown_tool', `Unknown tool "${rawName}".`));
   }
   const required = MCP_TOOL_SCOPES[name];
-  if (!hasScope(ctx.actor.scopes, required)) {
+  // `null` is a scope-free tool (curio_whoami): any authenticated credential may call it.
+  if (required !== null && !hasScope(ctx.actor.scopes, required)) {
     return failure(
       new ServiceError(
         403,

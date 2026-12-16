@@ -1,4 +1,7 @@
 import { useEffect, useState } from 'react';
+import { useSearchParams } from 'react-router-dom';
+import { readActivityFilter, replaceSearchParams, withParam } from '../lib/deepLinks';
+import { CopyLinkButton } from './ui/CopyLinkButton';
 import * as Dialog from '@radix-ui/react-dialog';
 import { useWorkspaceFocus } from '../lib/workspaceFocus';
 import { api, ApiError, type ActivityEntry } from '../lib/api';
@@ -31,7 +34,12 @@ export function ActivityDrawer({
 }) {
   const [entries, setEntries] = useState<ActivityEntry[]>([]);
   const [counts, setCounts] = useState<Record<string, number>>({});
-  const [filter, setFilter] = useState<FilterId>('all');
+  // Deep link: `?view=activity&filter=<kind>` (lib/deepLinks); the chips keep the URL in sync.
+  const [searchParams, setSearchParams] = useSearchParams();
+  const filter: FilterId = readActivityFilter(searchParams);
+  const setFilter = (next: FilterId): void => {
+    replaceSearchParams(setSearchParams, (prev) => withParam(prev, 'filter', next, 'all'));
+  };
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
 
@@ -72,9 +80,10 @@ export function ActivityDrawer({
           {...focus}
           data-testid="activity-drawer"
         >
-          <Dialog.Title className="border-b border-[var(--color-line)] px-4 py-3 font-mono text-sm text-[var(--color-ink)]">
-            Activity
-          </Dialog.Title>
+          <div className="flex items-center gap-2 border-b border-[var(--color-line)] py-2 pl-4 pr-14">
+            <Dialog.Title className="flex-1 font-mono text-sm text-[var(--color-ink)]">Activity</Dialog.Title>
+            <CopyLinkButton testId="activity-copy-link" />
+          </div>
           <div className="flex flex-wrap gap-1 border-b border-[var(--color-line)] px-4 py-2">
             {FILTERS.map((chip) => (
               <button

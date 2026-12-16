@@ -1268,3 +1268,46 @@ main:has(> .curio-error-stage) {
   content-visibility: auto;
   contain-intrinsic-block-size: auto 3.25rem;
 }
+
+/* Deep-link "Copy link" button (components/ui/CopyLinkButton). */
+.copy-link-btn {
+  display: inline-flex;
+  min-height: 30px;
+  flex: none;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 10px;
+  border: 1px solid var(--color-line-strong);
+  background: var(--color-surface);
+  color: var(--color-ink-soft);
+  font: 500 12px var(--font-sans);
+  white-space: nowrap;
+  transition: background-color 0.12s ease, color 0.12s ease, border-color 0.12s ease;
+}
+
+.copy-link-btn:hover {
+  background: var(--color-surface-hover);
+  color: var(--color-ink);
+}
+
+.copy-link-btn svg {
+  width: 14px;
+  height: 14px;
+}
+
+.copy-link-btn.is-compact {
+  width: 30px;
+  justify-content: center;
+  padding: 0;
+}
+
+.copy-link-btn[data-state='copied'] {
+  border-color: var(--color-success);
+  color: var(--color-success);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .copy-link-btn {
+    transition: none;
+  }
+}

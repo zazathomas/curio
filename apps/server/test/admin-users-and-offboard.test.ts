@@ -38,6 +38,7 @@ async function seedUser(
     lastSeenAt: null,
     isOperator: false,
     commentNotifications: false,
+    deactivatedAt: null,
   };
   await h.repo.insertUser(user);
   for (const alias of options.aliases ?? []) {

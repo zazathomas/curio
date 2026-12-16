@@ -2,6 +2,8 @@ import { useEffect, useId, useRef, useState } from 'react';
 import type { ArtifactPreview } from '@curio/shared/preview';
 import type { ArtifactSummary } from '../lib/api';
 import { sanitizedSvgNode } from '../lib/safeDom';
+import { LiveThumbnail, hasLiveThumbnail } from './thumbnails/LiveThumbnail';
+import { useAdaptiveEdge } from '../lib/useAdaptiveEdge';
 
 /**
  * Dynamic, type-specific HTML thumbnail artwork for the Refined library.
@@ -703,22 +705,54 @@ function HtmlThumbnail({
   }
 }
 
+/** What a live thumbnail visibly paints: the reader's stage (or the diagram canvas). */
+function thumbnailPaint(host: HTMLElement): Element | null {
+  return host.querySelector('.live-thumb__page > *, .live-thumb > :not(.live-thumb__viewport)');
+}
+
 export function ArtifactArtwork({
   artifact,
 }: {
-  artifact: Pick<ArtifactSummary, 'type' | 'title' | 'preview'>;
+  artifact: Pick<ArtifactSummary, 'type' | 'title' | 'preview'> &
+    Partial<Pick<ArtifactSummary, 'slug' | 'current_version' | 'thumbnail_source' | 'thumbnail_language'>>;
 }) {
   const spec = artworkFor(artifact);
   const scene = SCENE_BY_VARIANT[spec.variant];
+  const artworkRef = useRef<HTMLDivElement | null>(null);
+  const [appBackground, setAppBackground] = useState<string | null>(null);
+  // The real reader, scaled down, whenever there is something to render; the stylized
+  // per-type artwork only remains as the fallback (unsupported, empty or oversized sources).
+  const live =
+    artifact.slug !== undefined && artifact.current_version !== undefined && hasLiveThumbnail(artifact)
+      ? {
+          slug: artifact.slug,
+          type: artifact.type,
+          title: artifact.title,
+          current_version: artifact.current_version,
+          thumbnail_source: artifact.thumbnail_source ?? null,
+          thumbnail_language: artifact.thumbnail_language ?? null,
+        }
+      : null;
+  const sandboxed = artifact.type === 'text/html' || artifact.type === 'application/vnd.curio.react';
+  useAdaptiveEdge(artworkRef, {
+    artifact: thumbnailPaint,
+    reported: live && sandboxed ? appBackground ?? 'transparent' : null,
+    enabled: Boolean(live),
+    key: `${artifact.type}:${artifact.current_version ?? ''}`,
+    // In a card, a thumbnail the exact colour of the card is the white-on-white case itself.
+    seamlessIsIntentional: false,
+  });
   return (
     <div
+      ref={artworkRef}
       className="library-artwork"
       data-testid="artifact-artwork"
       data-artwork-variant={spec.variant}
       data-artwork-scene={scene}
+      data-artwork-live={live ? 'true' : undefined}
       aria-hidden="true"
     >
-      <HtmlThumbnail variant={spec.variant} title={artifact.title} preview={artifact.preview} />
+      {live ? <LiveThumbnail artifact={live} onAppearance={setAppBackground} /> : <HtmlThumbnail variant={spec.variant} title={artifact.title} preview={artifact.preview} />}
     </div>
   );
 }

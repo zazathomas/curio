@@ -1,4 +1,4 @@
-import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { Link, useNavigate, useParams, useSearchParams } from 'react-router-dom';
 import * as Dialog from '@radix-ui/react-dialog';
@@ -38,7 +38,6 @@ import {
 import {
   api,
   ApiError,
-  type ArtifactSummary,
   type CommentAnchorView,
   type EditProposalSummary,
   type ExportFormat,
@@ -62,7 +61,8 @@ import { useArtifactHeader, useSideRail } from '../components/Layout';
 import { ToolbarButton, ToolbarMenuEntry, ToolbarMenuTrigger } from '../components/ArtifactToolbar';
 import { HistoryPane } from '../components/HistoryPane';
 import { SegmentedSwitch, StatusPill } from '../components/ui';
-import { hasUnansweredCommentActivity, nextArtifactInOrder, workspaceCaption } from './artifact/reader';
+import { hasUnansweredCommentActivity, readerFillMode, workspaceCaption } from './artifact/reader';
+import { jsonDraftError } from '../components/viewers/DocViewers';
 import './artifact/workspace.css';
 import { useCommands, type CommandAction } from '../components/CommandPalette';
 import { useToast } from '../components/ToastProvider';
@@ -72,6 +72,8 @@ import { CurioSelect, type CurioSelectOption } from '../components/CurioSelect';
 import { isTypingTarget } from '../lib/keyboard';
 import { continueInAgentPrompt, copyToClipboard } from '../lib/handoff';
 import { parseReviewTarget } from '../lib/reviewTargets';
+import { readArtifactLink, replaceSearchParams, writeArtifactLink, type ArtifactLinkView } from '../lib/deepLinks';
+import { useAdaptiveEdge } from '../lib/useAdaptiveEdge';
 import { isSandboxViewer } from '../lib/viewerLoad';
 import { useViewerRefs } from './artifact/viewerRefs';
 import { useViewerDocument } from './artifact/useViewerDocument';
@@ -115,6 +117,9 @@ export interface ArtifactPageProps {
 const MAX_DOWNLOAD_BYTES = 25 * 1024 * 1024;
 
 /** Types that open a live Yjs room (ED-2). */
+/** Edited in place with the source editor (Gist card / notepad), saved like CSV drafts. */
+const SOURCE_EDIT_TYPES = new Set(['application/vnd.curio.code', 'application/json', 'text/plain']);
+
 const COLLAB_TYPES = new Set([
   'text/markdown',
   'application/vnd.curio.slides',
@@ -230,6 +235,12 @@ export function ArtifactPage({ me }: ArtifactPageProps) {
     },
     [sideRail],
   );
+  const showPaneRef = useRef(showPane);
+  showPaneRef.current = showPane;
+  /** Slug whose link has been applied; the URL is only written for that artifact afterwards. */
+  const linkSlugRef = useRef<string | null>(null);
+  /** `?source=1` waits for the version to load (the split pane needs its source). */
+  const pendingSourceLinkRef = useRef(false);
   const toggleComments = useCallback((): void => {
     if (commentsOpen) sideRail?.close();
     else showPane('comments');
@@ -257,8 +268,6 @@ export function ArtifactPage({ me }: ArtifactPageProps) {
   /* M24: staged proposals drawer (also reachable via ?proposals=1 from agents). */
   /* M24: staged proposals drawer (also reachable via ?proposals=1 from agents). */
   const [proposalsOpen, setProposalsOpen] = useState(false);
-  const [nextFileBusy, setNextFileBusy] = useState(false);
-  const nextFileListRef = useRef<ArtifactSummary[] | null>(null);
   const [proposalCount, setProposalCount] = useState(0);
   const [openProposals, setOpenProposals] = useState<EditProposalSummary[]>([]);
   const [canPropose, setCanPropose] = useState(false);
@@ -269,39 +278,19 @@ export function ArtifactPage({ me }: ArtifactPageProps) {
   const [refreshing, setRefreshing] = useState(false);
   const [refreshNowTick, setRefreshNowTick] = useState<number>(() => Date.now());
   const [proposeIntent, setProposeIntent] = useState(false);
-  /* UI-UX U4: the gallery row menu deep-links with ?share=1 to open the share dialog. */
-  useEffect(() => {
-    if (searchParams.get('share') !== '1') return;
-    // Drop only this flag, reading the latest params so a concurrent ?card= update is never lost.
-    setSearchParams(
-      (prev) => {
-        const next = new URLSearchParams(prev);
-        next.delete('share');
-        return next;
-      },
-      { replace: true },
-    );
-    setShareOpen(true);
-  }, [searchParams, setSearchParams]);
-  /* M24: agent tool results link to `?proposals=1` so the reviewer lands on the diff. */
-  useEffect(() => {
-    if (searchParams.get('proposals') !== '1') return;
-    setSearchParams(
-      (prev) => {
-        const next = new URLSearchParams(prev);
-        next.delete('proposals');
-        return next;
-      },
-      { replace: true },
-    );
-    setProposalsOpen(true);
-  }, [searchParams, setSearchParams]);
+  /* Deep links (lib/deepLinks): `?view=` (review/share/checks/activity, plus the legacy
+     `?share=1` / `?proposals=1`), `?pane=`, `?focus=1` and `?source=1` restore the reader's state
+     on load, and the URL follows the reader afterwards (replacing history). */
   /* UI-UX U5: Focus / full-screen mode and the Inspect drawer. */
   const [focusOverride, setFocusMode] = useState<boolean | null>(null);
   const [savingFocusDefault, setSavingFocusDefault] = useState(false);
   const focusMode = focusOverride ?? (artifact?.focus_mode_default === true);
   // The viewer's override lasts only for this open artifact version, not for the next visit.
-  useEffect(() => setFocusMode(null), [slug, requestedVersion]);
+  // A `?focus=1` link keeps Focus on for the version it opens (lib/deepLinks).
+  useEffect(
+    () => setFocusMode(readArtifactLink(new URLSearchParams(window.location.search)).focus ? true : null),
+    [slug, requestedVersion],
+  );
   const [inspectOpen, setInspectOpen] = useState(false);
   const [maxVersionsOpen, setMaxVersionsOpen] = useState(false);
   const [saveAsTemplateOpen, setSaveAsTemplateOpen] = useState(false);
@@ -515,6 +504,19 @@ export function ArtifactPage({ me }: ArtifactPageProps) {
     iframeSelectionRef.current = '';
     setChecksOpen(false);
   }, [slug]);
+  // Deep links: on first load and on every navigation (after the reset above), restore whatever
+  // this artifact's link names. Permissions are applied when rendering (see `linkView`).
+  useEffect(() => {
+    if (linkSlugRef.current === slug) return;
+    const link = readArtifactLink(new URLSearchParams(window.location.search));
+    if (link.view === 'review') setProposalsOpen(true);
+    else if (link.view === 'share') setShareOpen(true);
+    else if (link.view === 'checks') setChecksOpen(true);
+    else if (link.view === 'activity') setActivityOpen(true);
+    if (link.pane) showPaneRef.current(link.pane);
+    pendingSourceLinkRef.current = link.source;
+    linkSlugRef.current = slug;
+  }, [slug]);
   // Set when Escape/Exit leaves focus mode, so the toolbar can regain focus only once
   // the `curio-focus` class is gone (the toolbar is `display: none` until then).
   const restoreToolbarFocusRef = useRef(false);
@@ -542,7 +544,7 @@ export function ArtifactPage({ me }: ArtifactPageProps) {
 
   /* UI-UX U5 single-key shortcuts (f/c/i/e) — never while typing in a control. */
   const isEditableType = Boolean(
-    version && (COLLAB_TYPES.has(version.type) || version.type === 'text/csv'),
+    version && (COLLAB_TYPES.has(version.type) || version.type === 'text/csv' || SOURCE_EDIT_TYPES.has(version.type)),
   );
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent): void => {
@@ -940,7 +942,7 @@ export function ArtifactPage({ me }: ArtifactPageProps) {
     if (
       version &&
       canEdit &&
-      (COLLAB_TYPES.has(version.type) || version.type === 'text/csv')
+      (COLLAB_TYPES.has(version.type) || version.type === 'text/csv' || SOURCE_EDIT_TYPES.has(version.type))
     ) {
       actions.push({
         id: 'edit',
@@ -996,6 +998,82 @@ export function ArtifactPage({ me }: ArtifactPageProps) {
     return () => sideRail?.setSuspended(false);
   }, [sideRail, inPageViewActive]);
 
+  /* Deep links: mirror the open view, pane, Focus and raw-source state into the URL. Only once
+     this artifact has loaded (its permissions decide which views are really open) and its link
+     has been applied, so a loading page never erases the link it was opened with. */
+  const linkView: ArtifactLinkView | null =
+    !artifact
+      ? null
+      : proposalsOpen && !artifact.public
+        ? 'review'
+        : shareOpen && canInvite
+          ? 'share'
+          : checksOpen && checksAvailable
+            ? 'checks'
+            : activityOpen
+              ? 'activity'
+              : null;
+  const linkPane = paneOpen ? paneTab : null;
+  const linkFocus = Boolean(artifact) && focusMode && artifact?.focus_mode_default !== true;
+  const artifactLoaded = Boolean(artifact && version && artifact.slug === slug);
+  useEffect(() => {
+    if (!artifactLoaded || linkSlugRef.current !== slug) return;
+    if (pendingSourceLinkRef.current) {
+      pendingSourceLinkRef.current = false;
+      if (!rawOpen) toggleRawSource();
+      return;
+    }
+    replaceSearchParams(setSearchParams, (prev) => {
+        const next = writeArtifactLink(prev, { view: linkView, pane: linkPane, focus: linkFocus, source: rawOpen });
+      return next;
+    });
+  }, [artifactLoaded, slug, linkView, linkPane, linkFocus, rawOpen, setSearchParams, toggleRawSource]);
+
+  const { acknowledgeProposalLink } = commentsState;
+  const onProposalLink = useCallback(
+    (proposalId: string | null) => acknowledgeProposalLink(slug ?? '', proposalId),
+    [acknowledgeProposalLink, slug],
+  );
+
+  /* Adaptive contrast edge: when the artifact's own background blends into the page around it
+     (white on the light theme, navy on the dark one), the canvas gets a hairline + soft shadow
+     in the opposite tone. HTML/React report their edge colour over the bridge. */
+  const [appBackground, setAppBackground] = useState<string | null>(null);
+  const sandboxed = version ? version.type === 'text/html' || version.type === 'application/vnd.curio.react' : false;
+  useEffect(() => setAppBackground(null), [slug, version?.version]);
+  const canvasArtifact = useCallback((host: HTMLElement) => host.lastElementChild, []);
+  useAdaptiveEdge(viewerRef, {
+    artifact: canvasArtifact,
+    reported: sandboxed ? appBackground ?? 'transparent' : null,
+    enabled: Boolean(version) && !focusMode && !checksOpen,
+    key: `${version?.type ?? ''}:${version?.version ?? ''}:${editing ? 'edit' : 'read'}:${rawOpen ? 'raw' : ''}`,
+  });
+
+  /* Reader fill: how the canvas fills the page for this type (see `readerFillMode`). */
+  const readerFill = readerFillMode(version?.type, { editing, rawOpen, checksOpen });
+  const shellRef = useRef<HTMLDivElement | null>(null);
+  // Publish the shell's distance from the top of the page as `--workspace-top`, so a
+  // viewport-filling canvas is exactly the space below the sticky header/toolbar/banner,
+  // whatever their wrapped height. Focus mode hides that chrome, so the offset drops to 0.
+  useLayoutEffect(() => {
+    const shell = shellRef.current;
+    if (!shell) return;
+    const measure = (): void => {
+      const top = Math.max(0, Math.round(shell.getBoundingClientRect().top + window.scrollY));
+      shell.style.setProperty('--workspace-top', `${top}px`);
+    };
+    measure();
+    const header = document.querySelector('[data-app-header]');
+    const observer = typeof ResizeObserver === 'undefined' ? null : new ResizeObserver(measure);
+    if (header) observer?.observe(header);
+    observer?.observe(document.body);
+    window.addEventListener('resize', measure);
+    return () => {
+      observer?.disconnect();
+      window.removeEventListener('resize', measure);
+    };
+  }, [focusMode, readerFill, artifact?.slug]);
+
   if (error) {
     const status =
       error.status === 401
@@ -1027,8 +1105,24 @@ export function ArtifactPage({ me }: ArtifactPageProps) {
   // Task boards persist card moves and edits immediately without modal Edit -> Save mode.
   // Raw source editing covers the direct-source types plus single-file HTML/React; explicit Edit mode
   // remains limited to the inline editors (Markdown slides, Excalidraw, CSV).
-  const isEditable = isCollab || version.type === 'text/csv' || isSandboxViewer(version.type);
-  const isInlineEditable = isCollab || version.type === 'text/csv';
+  const isSourceEditable = SOURCE_EDIT_TYPES.has(version.type);
+  const isEditable = isCollab || version.type === 'text/csv' || isSourceEditable || isSandboxViewer(version.type);
+  const isInlineEditable = isCollab || version.type === 'text/csv' || isSourceEditable;
+  // JSON drafts must parse before they can be saved (line/column shown in the editor).
+  const draftJsonError =
+    version.type === 'application/json' && (editing || rawOpen) && draft !== (version.content ?? '')
+      ? jsonDraftError(draft)
+      : null;
+  const guardedSave = (): void => {
+    if (draftJsonError) {
+      toast({
+        title: `Fix the JSON first: line ${draftJsonError.line}, column ${draftJsonError.column}.`,
+        tone: 'warning',
+      });
+      return;
+    }
+    void save();
+  };
   // The descriptor preserves exact-version file names without bundle bodies; a loaded source
   // version already has them directly.
   const versionFileNames =
@@ -1106,28 +1200,6 @@ export function ArtifactPage({ me }: ArtifactPageProps) {
     setProposeIntent(false);
     setProposalTargetId(null);
     setShareOpen(false);
-  };
-
-  /** The caption's "Next file →": load the workspace once, then walk it by updated order. */
-  const openNextArtifact = async (): Promise<void> => {
-    if (nextFileBusy) return;
-    setNextFileBusy(true);
-    try {
-      if (nextFileListRef.current === null) {
-        const result = await api.listArtifacts({ scope: artifact.owned ? 'mine' : 'shared' });
-        nextFileListRef.current = result.artifacts;
-      }
-      const next = nextArtifactInOrder(nextFileListRef.current, artifact.slug);
-      if (!next) {
-        toast({ title: 'No other artifacts in this workspace.', tone: 'info' });
-        return;
-      }
-      navigate(`/a/${next.slug}`);
-    } catch (err) {
-      toast({ title: err instanceof ApiError ? err.message : 'Could not load the next artifact.', tone: 'danger' });
-    } finally {
-      setNextFileBusy(false);
-    }
   };
 
   // Browser checks replace the preview while open; both show the same exact version.
@@ -1701,7 +1773,7 @@ export function ArtifactPage({ me }: ArtifactPageProps) {
   );
 
   return (
-    <div className="workspace-shell">
+    <div ref={shellRef} className="workspace-shell" data-reader-fill={inPageView ? undefined : readerFill}>
       {artifactHeader.target ? createPortal(topBarContent, artifactHeader.target) : topBarContent}
 
       {/* In-page Review / Share views: the canvas stays mounted (hidden) underneath, so opening
@@ -1720,6 +1792,7 @@ export function ArtifactPage({ me }: ArtifactPageProps) {
                 open={proposalsOpen}
                 startInComposer={proposeIntent}
                 targetProposalId={proposalTargetId}
+                onProposalLink={onProposalLink}
                 commentCount={openCommentsCount}
                 discussion={
                   <Suspense fallback={<div className="p-2 text-xs text-[var(--color-muted)]">Loading comments…</div>}>
@@ -1888,12 +1961,19 @@ export function ArtifactPage({ me }: ArtifactPageProps) {
         >
           <button
             type="button"
-            onClick={() => void save()}
-            disabled={saveState === 'saving'}
+            onClick={guardedSave}
+            disabled={saveState === 'saving' || draftJsonError !== null}
+            title={draftJsonError ? `Invalid JSON at line ${draftJsonError.line}, column ${draftJsonError.column}` : undefined}
+            data-testid="save-draft"
             className="border border-[var(--color-ink)] bg-[var(--color-ink)] px-3 py-1.5 font-medium text-[var(--color-ink-inverted)] hover:bg-[var(--color-ink-soft)] disabled:opacity-60"
           >
             {saveState === 'saving' ? 'Saving…' : `Save as v${artifact.current_version + 1}`}
           </button>
+          {draftJsonError ? (
+            <span className="text-xs text-[var(--color-danger)]" role="status" data-testid="save-blocked-json">
+              Invalid JSON: line {draftJsonError.line}, column {draftJsonError.column}
+            </span>
+          ) : null}
           <button
             type="button"
             onClick={() => toggleRawSource()}
@@ -1916,24 +1996,16 @@ export function ArtifactPage({ me }: ArtifactPageProps) {
       ) : null}
 
       {/* Reader chrome: caption above the canvas, the artifact itself, then the review callout. */}
-      <div className="workspace-reader" data-hidden={inPageView ? 'true' : undefined}>
+      <div
+        className="workspace-reader"
+        data-hidden={inPageView ? 'true' : undefined}
+        data-reader-fill={readerFill}
+        data-reader-type={version.type}
+      >
         <div className="workspace-reader__caption" data-print-hide data-focus-hide>
           <span className="eyebrow" title={artifact.title}>
             {workspaceCaption(captionOwner, version.type)}
           </span>
-          {me?.authenticated && artifact.role !== null ? (
-            <button
-              type="button"
-              onClick={() => void openNextArtifact()}
-              disabled={nextFileBusy}
-              title="Open the next artifact by recency"
-              data-testid="workspace-next-file"
-              className="btn btn-ghost workspace-reader__next"
-            >
-              Next file
-              <ArrowRight aria-hidden="true" />
-            </button>
-          ) : null}
         </div>
         {/* UI-UX U5: Raw source + live preview side-by-side with a resizable,
            keyboard-accessible split pane (stacked below md). */}
@@ -1952,7 +2024,7 @@ export function ArtifactPage({ me }: ArtifactPageProps) {
               />
             }
             right={
-              <div ref={viewerRef} data-artifact-canvas className="workspace-canvas">
+              <div ref={viewerRef} data-artifact-canvas className="workspace-canvas" data-testid="artifact-canvas">
                 {checksPanel ?? (
                   <ViewerSwitch
                     artifact={artifact}
@@ -1973,6 +2045,8 @@ export function ArtifactPage({ me }: ArtifactPageProps) {
                     onSandboxSelection={handleSandboxSelection}
                     onRegisterSnapshot={handleRegisterSnapshot}
                     renderDoc={viewerDoc}
+                    onAppearance={setAppBackground}
+                    onSaveShortcut={canEdit && editing ? guardedSave : undefined}
                     onEditContent={isBoard ? saveBoardInstant : (next) => setDraft(next)}
                     collab={
                       isCollab && editing && me?.authenticated
@@ -1996,7 +2070,7 @@ export function ArtifactPage({ me }: ArtifactPageProps) {
           />
         </Suspense>
       ) : (
-        <div ref={viewerRef} data-artifact-canvas className="workspace-canvas">
+        <div ref={viewerRef} data-artifact-canvas className="workspace-canvas" data-testid="artifact-canvas">
           {preview !== null && preview !== version.content ? (
             <p className="px-3 py-1 text-xs text-[var(--color-muted)]" data-print-hide>Live edits · not yet published as a version</p>
           ) : null}
@@ -2020,6 +2094,8 @@ export function ArtifactPage({ me }: ArtifactPageProps) {
               onSandboxSelection={handleSandboxSelection}
               onRegisterSnapshot={handleRegisterSnapshot}
               renderDoc={viewerDoc}
+              onAppearance={setAppBackground}
+              onSaveShortcut={canEdit && editing ? guardedSave : undefined}
               onEditContent={isBoard ? saveBoardInstant : (next) => setDraft(next)}
               collab={
                 isCollab && editing && me?.authenticated
@@ -2332,9 +2408,9 @@ export function ArtifactPage({ me }: ArtifactPageProps) {
                 type="button"
                 onClick={() => {
                   setUnsavedDialogOpen(false);
-                  void save();
+                  guardedSave();
                 }}
-                disabled={saveState === 'saving'}
+                disabled={saveState === 'saving' || draftJsonError !== null}
                 data-testid="unsaved-save-exit"
                 className="border border-[var(--color-ink)] bg-[var(--color-ink)] px-3 py-1.5 text-xs font-medium text-[var(--color-ink-inverted)] hover:bg-[var(--color-ink-soft)] disabled:opacity-50"
               >

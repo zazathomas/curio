@@ -116,7 +116,8 @@ export const RENDER_SECURITY_HEADERS: Record<string, string> = {
   'Cross-Origin-Opener-Policy': 'same-origin',
   'Cross-Origin-Resource-Policy': 'cross-origin',
   // No X-Frame-Options: framing by BASE_URL is intentional and governed by frame-ancestors.
-  'Permissions-Policy': 'interest-cohort=()',
+  // No Permissions-Policy: `interest-cohort=()` was retired with the FLoC origin trial, so
+  // naming it only advertises a feature browsers no longer implement.
 };
 
 function parseHostHeader(raw: string): { hostname: string; port: string | null } {
@@ -200,6 +201,25 @@ export function cacheHeaders(etag?: string): Record<string, string> {
   };
   if (etag) headers.ETag = `"${etag}"`;
   return headers;
+}
+
+/**
+ * RFC 9110 §13.1.2 `If-None-Match` comparison.
+ *
+ * The list form (`"a", "b"`) and `*` are legal, and a validator becomes weak (`W/"..."`)
+ * whenever a transforming intermediary gzip-encodes the response, so a byte-for-byte string
+ * comparison against our strong tag would revalidate to `200` forever (RD-9 revalidation).
+ * Weak comparison is therefore required here: the opaque tag is what we compare.
+ */
+export function ifNoneMatchMatches(header: string | undefined, etag: string): boolean {
+  if (!header) return false;
+  // `cacheHeaders` wraps the opaque tag in quotes, and only the `W/` prefix is dropped for a
+  // weak comparison, so the quoted entity-tag is what gets compared.
+  const target = `"${etag}"`;
+  return header.split(',').some((candidate) => {
+    const value = candidate.trim();
+    return value === '*' || value.replace(/^W\//, '') === target;
+  });
 }
 
 /** Raw download headers: always an attachment and never sniffed (RD-2, EX-1). */

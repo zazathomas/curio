@@ -24,6 +24,7 @@ import type { McpDeps, McpToolResult, ToolContext } from '../src/routes/mcp/cont
 import {
   IMPLEMENTED_TOOLS,
   MCP_INSTRUCTIONS,
+  VENDORED_LIBRARIES,
   MCP_TOOL_ANNOTATIONS,
   MCP_TOOL_SCOPES,
   TOOL_SCHEMAS,
@@ -35,6 +36,7 @@ import {
   visibleToolNames,
 } from '../src/routes/mcp/registry.js';
 import { callTool, TOOL_HANDLERS, assertHandlersCovered } from '../src/routes/mcp/tools/index.js';
+import { VENDORED_SPECIFIERS } from '../src/services/transpile.js';
 import {
   CURIO_GET_DEFAULTS,
   CURIO_GET_DISCOVERY_SCHEMA,
@@ -183,6 +185,8 @@ describe('MCP registry contracts', () => {
 
     for (const tool of IMPLEMENTED_TOOLS) {
       const required = MCP_TOOL_SCOPES[tool];
+      // `null` marks a scope-free tool: any authenticated credential may call it.
+      if (required === null) continue;
       const withoutScope = makeActor({ scopes: ALL_SCOPES.filter((scope) => scope !== required) });
       const result = await callTool(context(withoutScope), tool, {});
       expect(result.isError, tool).toBe(true);
@@ -192,6 +196,41 @@ describe('MCP registry contracts', () => {
         tool,
       });
     }
+  });
+
+  it('keeps curio_whoami callable by a credential with any single scope', async () => {
+    expect(MCP_TOOL_SCOPES.curio_whoami).toBeNull();
+    for (const scope of ALL_SCOPES) {
+      const actor = makeActor({ scopes: [scope] });
+      expect(visibleToolNames(actor), scope).toContain('curio_whoami');
+      expect(
+        toolDescriptorsFor(actor, false).map((tool) => tool.name),
+        scope,
+      ).toContain('curio_whoami');
+    }
+    const shareOnly = makeActor({ scopes: [SCOPE.SHARE] });
+    expect(visibleToolNames(shareOnly)).not.toContain('curio_get');
+    expect(visibleToolNames(shareOnly)).not.toContain('curio_create');
+  });
+
+  it('advertises only vendored libraries the sandbox can actually resolve', () => {
+    // Actionable 422s quote `VENDORED_SPECIFIERS`, so discovery must not list anything the
+    // transpiler would reject.
+    for (const library of VENDORED_LIBRARIES) {
+      if (library === 'tailwindcss (runtime)') continue;
+      expect(
+        VENDORED_SPECIFIERS.some((specifier) => library === specifier || library.startsWith(`${specifier}/`)),
+        library,
+      ).toBe(true);
+    }
+    for (const added of ['@curio/ui', '@tanstack/react-table', '@xyflow/react', 'marked', 'dompurify', 'motion/react']) {
+      expect(VENDORED_LIBRARIES as readonly string[]).toContain(added);
+      expect(toolSchemaFor('curio_create').description).toContain(added);
+      expect(MCP_INSTRUCTIONS).toContain(added);
+    }
+    expect(toolSchemaFor('curio_storage_write').inputSchema.properties).toMatchObject({
+      value: { description: expect.stringContaining('256 KiB') },
+    });
   });
 });
 

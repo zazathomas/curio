@@ -14,12 +14,16 @@
  *   npx -y curio-mcp import <file> [--json]
  *   npx -y curio-mcp doctor [--url <url>] [--json]
  *   npx -y curio-mcp logout
+ *
+ * `list`, `get`, `share`, `export`, `import`, `whoami` and `doctor` accept `--url` and
+ * `--token`, so an API token works without `curio-mcp login`.
  */
 
 import { runProxy } from './proxy.js';
 import { CliAuthError, loginDevice, loginPkce } from './oauth-client.js';
 import { runGet, runList, runShare } from './commands.js';
 import { runExport, runImport } from './portable.js';
+import type { ApiCredentials } from './cli-api.js';
 import { clearCredentials, normalizeServerUrl, readCredentials } from './credentials.js';
 import { authorizedFetch, createTokenProvider, type TokenProvider } from './agent/token-provider.js';
 import { runDoctor } from './doctor.js';
@@ -32,15 +36,16 @@ Usage:
   curio-mcp login [--url <url>] [--device] [--scope "<scopes>"] [--artifact-scope <slug>]
   curio-mcp logout
   curio-mcp doctor [--url <url>] [--json]
-  curio-mcp list [--scope mine|shared|public|session|folder] [--query <text>] [--type <mime>] [--json]
-  curio-mcp get <slug> [--version N] [--out <file>] [--json]
+  curio-mcp list [--url <url>] [--token <token>] [--scope mine|shared|public|session|folder] [--query <text>] [--type <mime>] [--json]
+  curio-mcp get <slug> [--url <url>] [--token <token>] [--version N] [--out <file>] [--json]
   curio-mcp share <slug> --email <addr> [--role viewer|contributor|editor] [--json]
   curio-mcp export <slug> --out <file> [--history] [--comments] [--json]
   curio-mcp import <file> [--json]
+  curio-mcp whoami [--url <url>] [--token <token>] [--json]
   curio-mcp agent init|add|remove|list|prune|service|start|doctor [options]
 
 Environment:
-  CURIO_URL       server base URL used by login/list/get/share/doctor (required with CURIO_TOKEN)
+  CURIO_URL       server base URL used by login/list/get/share/export/import/doctor (required with CURIO_TOKEN)
   CURIO_TOKEN     explicit API token (requires CURIO_URL; wins over saved OAuth credentials)
   CURIO_CONFIG_DIR override for ~/.config/curio
 `;
@@ -52,6 +57,7 @@ interface ParsedArgs {
 
 const VALUE_FLAGS = new Set([
   'url',
+  'token',
   'scope',
   'artifact-scope',
   'query',
@@ -65,6 +71,35 @@ const VALUE_FLAGS = new Set([
 
 // Flags that never take a value, so `curio export --history <slug>` cannot consume the slug.
 const BOOLEAN_FLAGS = new Set(['json', 'history', 'comments', 'device']);
+
+/**
+ * Accepted flags per command, in help order. Anything else is a usage error instead of a
+ * silently ignored typo (`--tokn` must not fall back to the saved OAuth profile).
+ */
+const COMMAND_FLAGS: Record<string, readonly string[]> = {
+  login: ['url', 'device', 'scope', 'artifact-scope'],
+  logout: [],
+  list: ['url', 'token', 'scope', 'query', 'type', 'limit', 'json'],
+  get: ['url', 'token', 'version', 'out', 'json'],
+  share: ['url', 'token', 'email', 'role', 'json'],
+  export: ['url', 'token', 'out', 'history', 'comments', 'json'],
+  import: ['url', 'token', 'json'],
+  doctor: ['url', 'token', 'json'],
+  whoami: ['url', 'token', 'json'],
+};
+
+function assertKnownFlags(command: string, args: ParsedArgs): void {
+  const allowed = COMMAND_FLAGS[command];
+  // `agent` owns its subcommand flags and parses `rest` itself.
+  if (!allowed) return;
+  const unknown = [...args.flags.keys()].filter((name) => !allowed.includes(name));
+  if (unknown.length === 0) return;
+  const names = unknown.map((name) => `--${name}`).join(', ');
+  throw new CliAuthError(
+    `Unknown option ${names} for \`curio-mcp ${command}\`. ` +
+      `Accepted options: ${allowed.map((name) => `--${name}`).join(', ') || 'none'}. Run \`curio-mcp help\`.`,
+  );
+}
 
 function parseArgs(argv: string[]): ParsedArgs {
   const flags = new Map<string, string | boolean>();
@@ -107,6 +142,16 @@ function stringFlag(args: ParsedArgs, name: string): string | undefined {
   return typeof value === 'string' ? value : undefined;
 }
 
+/** Credential flags for one command: `--token`/`--url` beat the environment, which beats the saved profile. */
+function credentialsFrom(args: ParsedArgs): ApiCredentials {
+  const token = stringFlag(args, 'token');
+  const baseUrl = stringFlag(args, 'url');
+  return {
+    ...(token === undefined ? {} : { token }),
+    ...(baseUrl === undefined ? {} : { baseUrl }),
+  };
+}
+
 function baseUrlFrom(args: ParsedArgs): string {
   const url = stringFlag(args, 'url') ?? process.env.CURIO_URL?.trim();
   if (!url) {
@@ -137,6 +182,12 @@ async function runLogin(args: ParsedArgs): Promise<number> {
 async function runCommand(argv: string[]): Promise<number> {
   const [command = 'help', ...rest] = argv;
   const args = parseArgs(rest);
+  // `curio-mcp <command> --help` prints the same usage instead of failing the flag check.
+  if (args.flags.has('help')) {
+    process.stdout.write(HELP);
+    return 0;
+  }
+  assertKnownFlags(command, args);
 
   switch (command) {
     case 'help':
@@ -165,6 +216,7 @@ async function runCommand(argv: string[]): Promise<number> {
           ...(stringFlag(args, 'type') ? { type: stringFlag(args, 'type') } : {}),
           ...(limit !== undefined ? { limit } : {}),
           json: args.flags.get('json') === true,
+          credentials: credentialsFrom(args),
         }),
       );
       return 0;
@@ -178,6 +230,7 @@ async function runCommand(argv: string[]): Promise<number> {
           ...(version !== undefined ? { version } : {}),
           ...(stringFlag(args, 'out') ? { out: stringFlag(args, 'out') } : {}),
           json: args.flags.get('json') === true,
+          credentials: credentialsFrom(args),
         }),
       );
       return 0;
@@ -194,6 +247,7 @@ async function runCommand(argv: string[]): Promise<number> {
           emails,
           ...(stringFlag(args, 'role') ? { role: stringFlag(args, 'role') } : {}),
           json: args.flags.get('json') === true,
+          credentials: credentialsFrom(args),
         }),
       );
       return 0;
@@ -211,6 +265,7 @@ async function runCommand(argv: string[]): Promise<number> {
           history: args.flags.get('history') === true,
           comments: args.flags.get('comments') === true,
           json: args.flags.get('json') === true,
+          credentials: credentialsFrom(args),
         }),
       );
       return 0;
@@ -218,14 +273,16 @@ async function runCommand(argv: string[]): Promise<number> {
     case 'import': {
       const file = args.positionals[0];
       if (!file) throw new CliAuthError('Usage: curio import <file> [--json]');
-      process.stdout.write(await runImport(file, { json: args.flags.get('json') === true }));
+      process.stdout.write(
+        await runImport(file, { json: args.flags.get('json') === true, credentials: credentialsFrom(args) }),
+      );
       return 0;
     }
     case 'agent':
       return runAgentCommand(rest);
     case 'doctor': {
       const url = stringFlag(args, 'url') ?? process.env.CURIO_URL?.trim();
-      const token = process.env.CURIO_TOKEN?.trim();
+      const token = stringFlag(args, 'token') ?? process.env.CURIO_TOKEN?.trim();
       return runDoctor({
         ...(url ? { baseUrl: url } : {}),
         ...(token ? { token } : {}),
@@ -234,7 +291,11 @@ async function runCommand(argv: string[]): Promise<number> {
     }
     case 'whoami': {
       // Reuse the proxy credential path so `whoami` exercises the same profile match/refresh.
-      const provider = await createTokenProvider();
+      const override = credentialsFrom(args);
+      const provider = await createTokenProvider({
+        ...(override.token === undefined ? {} : { token: override.token }),
+        ...(override.baseUrl === undefined ? {} : { baseUrl: override.baseUrl }),
+      });
       await provider.getToken();
       const credentials = await readCredentials();
       if (!credentials || provider.mode !== 'oauth') {

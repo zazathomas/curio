@@ -175,9 +175,10 @@ test.describe('live agent step feed', () => {
     await expect(summary).toContainText('@zee failed in 42s · 12 steps');
     await expect(summary.getByTestId('agent-run-error')).toHaveText('pi exited with code 1: 1 failed');
 
-    // The summary survives a reload; the steps never do.
+    // The summary survives a reload; the steps never do. The open Comments pane is part of the
+    // URL (?pane=comments), so the reload restores it.
     await page.reload();
-    await page.getByRole('button', { name: /Comments/ }).click();
+    await expect(page.getByTestId('toolbar-comments-button')).toHaveAttribute('aria-pressed', 'true');
     await expect(rail.getByTestId('agent-step-feed')).toHaveCount(0);
     await expect(rail.getByTestId('agent-run-summary')).toContainText('failed in 42s · 12 steps');
   });

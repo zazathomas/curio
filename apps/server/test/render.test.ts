@@ -5,7 +5,13 @@ import { createContext, runInContext } from 'node:vm';
 import { afterEach, describe, expect, it } from 'vitest';
 import { bridgeMessageSchema, MAX_BRIDGE_LINK_URL_LENGTH, type Capability } from '@curio/shared';
 import { createHarness, jsonRequest, type Harness } from './helpers.js';
-import { buildCurioBootstrap, buildRenderDocument, buildSrcdocCsp, resetVendorManifestCache } from '../src/services/render.js';
+import {
+  buildCurioBootstrap,
+  buildRenderDocument,
+  buildSrcdocCsp,
+  effectiveCapabilities,
+  resetVendorManifestCache,
+} from '../src/services/render.js';
 import { buildRenderCsp } from '../src/middleware/security.js';
 import { loadConfig } from '../src/config.js';
 
@@ -26,7 +32,7 @@ async function createArtifact(h: Harness, cookie: string, body: Record<string, u
     headers: { cookie: `curio_session=${cookie}`, origin: h.config.baseUrl },
     body: JSON.stringify(body),
   });
-  expect(res.status).toBe(201);
+  expect(res.status, JSON.stringify(res.body)).toBe(201);
   return String((res.body as { slug: string }).slug);
 }
 
@@ -69,6 +75,40 @@ describe('render documents (RD-2 fallback vs RENDER_ORIGIN)', () => {
     expect(doc.html.indexOf('curio:init')).toBeLessThan(doc.html.indexOf('./app.js'));
     // Never expresses itself as a navigable BASE_URL HTML route: the API returns JSON.
     expect(res.headers.get('content-type')).toContain('application/json');
+  });
+
+  it('strips privileged capabilities for anonymous public-link viewers (P3 #24)', async () => {
+    harness = await createHarness({ env: { POLICY_PUBLIC_LINKS: 'true', CAP_STORAGE: 'true' } });
+    const owner = await signIn(harness, 'public-caps@example.com');
+    const slug = await createArtifact(harness, owner, {
+      title: 'Public app',
+      type: 'text/html',
+      capabilities: ['downloads', 'storage'],
+      content: '<!doctype html><html><body><p id="ok">public</p></body></html>',
+    });
+    const share = await jsonRequest(harness.app, `/api/v1/artifacts/${slug}/public`, {
+      method: 'POST',
+      headers: { cookie: `curio_session=${owner}`, origin: harness.config.baseUrl },
+      body: JSON.stringify({ public: true }),
+    });
+    expect(share.status).toBe(200);
+
+    const signedIn = await jsonRequest(harness.app, `/api/v1/artifacts/${slug}/render-doc`, {
+      headers: { cookie: `curio_session=${owner}` },
+    });
+    expect((signedIn.body as { capabilities: string[] }).capabilities).toEqual(['downloads', 'storage']);
+
+    // No cookie: a public-link visitor never receives storage, ai.complete, or connectors.
+    const anonymous = await jsonRequest(harness.app, `/api/v1/artifacts/${slug}/render-doc`);
+    expect(anonymous.status).toBe(200);
+    const doc = anonymous.body as { capabilities: string[]; html: string };
+    expect(doc.capabilities).toEqual(['downloads']);
+    expect(doc.html).toContain('api.download');
+    expect(doc.html).not.toContain('api.storage');
+
+    // The viewer descriptor carries the same reduced contract.
+    const descriptor = await jsonRequest(harness.app, `/api/v1/artifacts/${slug}/viewer-descriptor`);
+    expect((descriptor.body as { render_doc: { capabilities: string[] } }).render_doc.capabilities).toEqual(['downloads']);
   });
 
   it('rewrites bundle asset references to signed, short-lived URLs in fallback mode', async () => {
@@ -690,5 +730,21 @@ describe('sandbox bootstrap: host-mediated external links (RD-6 curio:open-link)
     for (const relaxation of ['allow-popups', 'allow-top-navigation', 'allow-same-origin', 'link.href']) {
       expect(bootstrap).not.toContain(relaxation);
     }
+  });
+});
+
+describe('anonymous viewer capability matrix (P3 #24)', () => {
+  it('drops every privileged capability for public-link visitors and keeps downloads', () => {
+    const policy = {
+      CAP_DOWNLOADS: true,
+      CAP_STORAGE: true,
+      CAP_AI_COMPLETE: true,
+      CAP_CONNECTORS: true,
+      AI_COMPLETE_AVAILABLE: true,
+    };
+    const all: Capability[] = ['downloads', 'storage', 'ai.complete', 'connectors'];
+    expect(effectiveCapabilities(all, policy)).toEqual(all);
+    expect(effectiveCapabilities(all, policy, { anonymousViewer: true })).toEqual(['downloads']);
+    expect(effectiveCapabilities(all, policy, { anonymousViewer: false })).toEqual(all);
   });
 });

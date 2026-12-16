@@ -1649,6 +1649,21 @@ export const bridgeDownloadSchema = z
 
 export const bridgeReadySchema = z.object({ type: z.literal('curio:ready') }).strict();
 
+/**
+ * The opaque colour at the artifact's edges (rgb()/rgba() from getComputedStyle, or
+ * `transparent`). Lets the host add an adaptive contrast edge when an edge-to-edge app's
+ * background blends into the surrounding chrome. Purely presentational; never content.
+ */
+export const bridgeAppearanceSchema = z
+  .object({
+    type: z.literal('curio:appearance'),
+    background: z
+      .string()
+      .max(64)
+      .regex(/^(?:rgba?\(\s*\d{1,3}(?:\.\d+)?\s*,\s*\d{1,3}(?:\.\d+)?\s*,\s*\d{1,3}(?:\.\d+)?\s*(?:,\s*(?:0|1|0?\.\d+)\s*)?\)|transparent)$/),
+  })
+  .strict();
+
 // Artifact-local URL state, not a navigation target or other page state.
 export const artifactFragmentSchema = z.string().max(512).regex(/^(?:[\w/-]|%[\da-fA-F]{2})*$/);
 const bridgeFragmentSubscribeSchema = z.object({ type: z.literal('curio:fragment:subscribe') }).strict();
@@ -1818,6 +1833,7 @@ export const bridgeSnapshotResultSchema = z
 
 export const bridgeMessageSchema = z.discriminatedUnion('type', [
   bridgeReadySchema,
+  bridgeAppearanceSchema,
   bridgeFragmentSubscribeSchema,
   bridgeFragmentSetSchema,
   bridgeDownloadSchema,

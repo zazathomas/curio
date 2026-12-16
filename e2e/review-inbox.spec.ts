@@ -187,7 +187,11 @@ test.describe('personal review inbox', () => {
 
     // Follow the proposal link: the artifact page opens the drawer on exactly that diff.
     await agentRow.getByRole('link', { name: 'Agent tidy' }).click();
-    await expect(page).toHaveURL(new RegExp(`/a/${artifact.slug}\\?proposal=${agentProposal.id}$`));
+    // The link names exactly that proposal; the page then records the open review view itself.
+    await expect.poll(() => {
+      const url = new URL(page.url());
+      return `${url.pathname} ${[...url.searchParams].map(([k, v]) => `${k}=${v}`).sort().join("&")}`;
+    }).toBe(`/a/${artifact.slug} proposal=${agentProposal.id}&view=review`);
     await expect(page.getByTestId('proposals-drawer')).toBeVisible();
     await expect(page.getByTestId('proposals-drawer')).toContainText('Agent tidy');
     await expect(page.getByTestId('proposal-diff')).toContainText('agent-body-marker');

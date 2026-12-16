@@ -78,7 +78,7 @@ export type RedeemResult =
       activatedGrants: number;
       purpose: MagicLinkPurpose;
     }
-  | { ok: false; reason: 'invalid' | 'used' | 'expired' | 'sso_required' };
+  | { ok: false; reason: 'invalid' | 'used' | 'expired' | 'sso_required' | 'deactivated' };
 
 export interface RequestMeta {
   ip?: string | null;
@@ -192,6 +192,16 @@ export class AuthService {
     return this.repo.findMagicLinkByTokenHash(hashToken(token));
   }
 
+  /**
+   * True when the address belongs to an account an operator or SCIM disabled.
+   * Callers answer with the same uniform response they give any other address (AC-8), so this
+   * only ever suppresses delivery — it never becomes an existence oracle.
+   */
+  async isAccountDeactivated(email: string): Promise<boolean> {
+    const user = await this.repo.findUserByAnyEmail(email);
+    return user !== undefined && user.deactivatedAt !== null;
+  }
+
   /** Atomically redeem a magic link (POST /auth/verify only). */
   async redeemMagicLink(token: string, meta: RequestMeta, existingSessionId?: string | null): Promise<RedeemResult> {
     if (!token) return { ok: false, reason: 'invalid' };
@@ -208,7 +218,13 @@ export class AuthService {
       return { ok: false, reason: 'sso_required' };
     }
     if (await this.requiresSso(found.email)) return { ok: false, reason: 'sso_required' };
-
+    // Deactivation is checked before the token is consumed, so a disabled account cannot
+    // convert a live link into a session (and a later reactivation leaves the link unused).
+    if (await this.isAccountDeactivated(found.email)) return { ok: false, reason: 'deactivated' };
+    if (found.purpose === 'alias' && found.createdBy) {
+      const owner = await this.repo.findUserById(found.createdBy);
+      if (owner?.deactivatedAt != null) return { ok: false, reason: 'deactivated' };
+    }
     const redeemed = await this.repo.redeemMagicLink(tokenHash, now);
     if (!redeemed) return { ok: false, reason: 'used' };
 
@@ -295,6 +311,7 @@ export class AuthService {
       lastSeenAt: now,
       isOperator,
       commentNotifications: false,
+      deactivatedAt: null,
     };
     await this.repo.insertUser(user);
     await recordAudit(this.repo, {
@@ -354,6 +371,8 @@ export class AuthService {
     if (session.revokedAt !== null || session.expiresAt <= now) return null;
     const user = await this.repo.findUserById(session.userId);
     if (!user) return null;
+    // A deactivated account holds no live session, even if a cookie survived the revocation (AC-7).
+    if (user.deactivatedAt !== null) return null;
     if (now - session.lastSeenAt > 60_000) {
       await this.repo.touchSession(session.id, now);
       await this.repo.updateUserLastSeen(user.id, now);
@@ -483,6 +502,7 @@ export class AuthService {
     if (!email || !emailVerified) return { ok: false, reason: 'email_unverified' };
     const displayName = typeof claims.name === 'string' ? claims.name : null;
     const user = await this.provisionUser(email, displayName);
+    if (user.deactivatedAt !== null) return { ok: false, reason: 'deactivated' };
     const emails = await this.repo.allEmailsForUser(user.id);
     await this.repo.activateGrantsForEmails(emails, Date.now());
     await this.repo.activateFolderGrantsForEmails(emails, Date.now());
@@ -511,6 +531,13 @@ export class AuthService {
       throw invalidRequest('Enter a valid email address, or name@localhost for local development.');
     }
     const user = await this.provisionLocalIdentity(parsed.data, 'Local developer');
+    if (user.deactivatedAt !== null) {
+      throw new ServiceError(
+        403,
+        'account_deactivated',
+        'This account was deactivated by an administrator. Ask an operator to reactivate it.',
+      );
+    }
     const emails = await this.repo.allEmailsForUser(user.id);
     await this.repo.activateGrantsForEmails(emails, Date.now());
     await this.repo.activateFolderGrantsForEmails(emails, Date.now());

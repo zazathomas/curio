@@ -14,24 +14,25 @@ import { useTheme } from '../../lib/theme';
 import { AnchorNotice, assignHeadingIds, slugifyHeading, useAnchorJump } from '../../lib/headingAnchors';
 import { calloutClass, detectCallout } from '../../lib/callouts';
 import { renderDocMatches } from '../../lib/viewerLoad';
+import { CodeViewer, JsonViewer, PlainViewer } from './DocViewers';
+import { EXCALIDRAW_REVEAL_TIMEOUT_MS, fitExcalidrawScene, naturalSizeMermaidSvg } from '../../lib/diagramFit';
+import { SlideCanvas, SlideFilmstrip, usePresentKeys, useSlidePresenter } from './SlideDeck';
+import { useCsvFillerRows } from './useCsvFillerRows';
+import { Check, Link2 } from 'lucide-react';
+import { formatSheetRef, linkWithHash, parseSheetRef, replaceHash, sheetRefContains, type SheetRef } from '../../lib/deepLinks';
+import { copyToClipboard } from '../../lib/handoff';
 import './media-viewers.css';
+import './doc-viewers.css';
 
 const LazyBoardViewer = lazy(() =>
   import('./BoardViewer').then((module) => ({ default: module.BoardViewer })),
 );
+const LazySourceEditor = lazy(() =>
+  import('../editors/SourceEditor').then((module) => ({ default: module.SourceEditor })),
+);
 const LazyCsvGridEditor = lazy(() =>
   import('../editors/CsvGridEditor').then((module) => ({ default: module.CsvGridEditor })),
 );
-
-/** Yield to the main thread during heavy highlighting so user interactions stay snappy (INP). */
-async function yieldToMain(): Promise<void> {
-  const sched = (globalThis as { scheduler?: { yield?: () => Promise<void> } }).scheduler;
-  if (typeof sched?.yield === 'function') {
-    await sched.yield();
-    return;
-  }
-  await new Promise<void>((resolve) => window.setTimeout(resolve, 0));
-}
 
 const MERMAID_DIRECTIVE_RE =
   /^(graph|flowchart|sequenceDiagram|classDiagram|stateDiagram|erDiagram|gantt|pie|journey|mindmap|timeline|quadrantChart)\b/;
@@ -45,6 +46,7 @@ function nextMermaidId(prefix: string): string {
 }
 
 export { slugifyHeading };
+export { CodeViewer, JsonViewer, PlainViewer };
 
 function useRenderDoc(
   slug: string,
@@ -267,6 +269,29 @@ export function withMathPlaceholders(content: string): string {
     .replace(/\$([^$\n]+)\$/g, (_match, expr: string) => `<span data-math="inline">${expr.trim()}</span>`);
 }
 
+/** Anchor cell of a reference (the cell the formula bar shows). */
+function sheetAnchor(ref: SheetRef): { row: number; col: number } {
+  switch (ref.kind) {
+    case 'cell':
+    case 'range':
+      return { row: ref.row, col: ref.col };
+    case 'row':
+      return { row: ref.row, col: 0 };
+    case 'col':
+      return { row: 0, col: ref.col };
+  }
+}
+
+function sheetRefLabel(ref: SheetRef): string {
+  return formatSheetRef(ref).slice(1);
+}
+
+/**
+ * Excel-style read-only sheet with shareable references: click a cell, column letter or row
+ * number to select it (Shift+click extends to a range); the URL hash follows (`#B4`, `#col-C`,
+ * `#row-5`, `#B2:D6`), a link scrolls to and highlights its reference, and right-click or the
+ * link button copies a link to it.
+ */
 export function CsvViewer({ content }: { content: string }) {
   const rows = useMemo(() => parseCsv(content), [content]);
   const [header, ...body] = rows;
@@ -274,9 +299,62 @@ export function CsvViewer({ content }: { content: string }) {
     () => rows.reduce((max, row) => Math.max(max, row.length), 0),
     [rows],
   );
-  const [selected, setSelected] = useState<{ row: number; col: number }>({ row: 0, col: 0 });
-  const activeValue = rows[selected.row]?.[selected.col] ?? '';
-  const activeRef = `${excelColumnLabel(selected.col)}${selected.row + 1}`;
+  const [ref, setRef] = useState<SheetRef>(() => parseSheetRef(window.location.hash) ?? { kind: 'cell', row: 0, col: 0 });
+  const [copied, setCopied] = useState(false);
+  const anchor = sheetAnchor(ref);
+  const activeValue = ref.kind === 'cell' || ref.kind === 'range' ? rows[anchor.row]?.[anchor.col] ?? '' : '';
+  const { scrollRef, tableRef, fillerRows } = useCsvFillerRows([rows]);
+
+  useEffect(() => {
+    const onHash = (): void => {
+      const next = parseSheetRef(window.location.hash);
+      if (next) setRef(next);
+    };
+    window.addEventListener('hashchange', onHash);
+    return () => window.removeEventListener('hashchange', onHash);
+  }, []);
+
+  // Bring a linked reference into view once the table is on screen.
+  const linkedOnLoad = useRef(parseSheetRef(window.location.hash) !== null);
+  useEffect(() => {
+    if (!linkedOnLoad.current) return;
+    linkedOnLoad.current = false;
+    const target = tableRef.current?.querySelector<HTMLElement>('.is-ref-anchor, .is-in-ref, .is-ref-head');
+    target?.scrollIntoView({ block: 'center', inline: 'center' });
+  }, [rows, tableRef]);
+
+  const select = (next: SheetRef): void => {
+    setRef(next);
+    replaceHash(formatSheetRef(next));
+  };
+  const selectCell = (row: number, col: number, extend: boolean): void => {
+    if (extend && (ref.kind === 'cell' || ref.kind === 'range')) {
+      const from = sheetAnchor(ref);
+      if (from.row !== row || from.col !== col) {
+        select({ kind: 'range', row: Math.min(from.row, row), col: Math.min(from.col, col), row2: Math.max(from.row, row), col2: Math.max(from.col, col) });
+        return;
+      }
+    }
+    select({ kind: 'cell', row, col });
+  };
+  const copyLink = (target: SheetRef = ref): void => {
+    void copyToClipboard(linkWithHash(formatSheetRef(target))).then((ok) => {
+      setCopied(ok);
+      if (ok) window.setTimeout(() => setCopied(false), 1600);
+    });
+  };
+  const onContext = (event: React.MouseEvent, target: SheetRef): void => {
+    event.preventDefault();
+    select(target);
+    copyLink(target);
+  };
+  const cellClass = (row: number, col: number): string => {
+    const inRef = ref.kind !== 'cell' && sheetRefContains(ref, row, col);
+    const isAnchor = (ref.kind === 'cell' || ref.kind === 'range') && anchor.row === row && anchor.col === col;
+    return `${inRef ? ' is-in-ref' : ''}${isAnchor ? ' is-selected is-ref-anchor' : ''}`;
+  };
+  const colInRef = (col: number): boolean => (ref.kind === 'col' && ref.col === col) || (ref.kind === 'range' && col >= ref.col && col <= ref.col2) || (ref.kind === 'cell' && ref.col === col);
+  const rowInRef = (row: number): boolean => (ref.kind === 'row' && ref.row === row) || (ref.kind === 'range' && row >= ref.row && row <= ref.row2) || (ref.kind === 'cell' && ref.row === row);
 
   return (
     <div className="csv-sheet csv-reader print-surface" data-testid="csv-sheet-viewer">
@@ -287,22 +365,43 @@ export function CsvViewer({ content }: { content: string }) {
             {body.length} {body.length === 1 ? 'row' : 'rows'} · {colCount} {colCount === 1 ? 'column' : 'columns'}
           </span>
         </span>
+        <span className="csv-sheet__hint">Click to select · Shift+click for a range · right-click to copy a link</span>
       </div>
       <div className="csv-sheet__formula" data-print-hide>
-        <span className="csv-sheet__cellref" data-testid="csv-cell-ref">{activeRef}</span>
+        <span className="csv-sheet__cellref" data-testid="csv-cell-ref">{sheetRefLabel(ref)}</span>
         <span className="csv-sheet__fx" aria-hidden="true">fx</span>
         <span className="csv-sheet__formula-val" title={activeValue}>
           {activeValue || '—'}
         </span>
+        <button
+          type="button"
+          className={`csv-sheet__link${copied ? ' is-copied' : ''}`}
+          onClick={() => copyLink()}
+          aria-label={copied ? 'Link copied' : `Copy link to ${sheetRefLabel(ref)}`}
+          title={copied ? 'Link copied' : `Copy link to ${sheetRefLabel(ref)}`}
+          data-testid="csv-copy-link"
+        >
+          {copied ? <Check aria-hidden="true" /> : <Link2 aria-hidden="true" />}
+        </button>
+        <span className="sr-only" role="status" aria-live="polite">
+          {copied ? `Link to ${sheetRefLabel(ref)} copied` : ''}
+        </span>
       </div>
-      <div className="csv-sheet__scroll curio-scrollbar" role="region" aria-label="Data table" tabIndex={0}>
-        <table className="csv-sheet__table">
+      <div ref={scrollRef} className="csv-sheet__scroll curio-scrollbar" role="region" aria-label="Data table" tabIndex={0}>
+        <table ref={tableRef} className="csv-sheet__table">
           <thead>
             {colCount > 0 ? (
               <tr className="csv-sheet__letters" data-print-hide>
                 <th className="csv-sheet__corner" aria-hidden="true" />
                 {Array.from({ length: colCount }, (_, index) => (
-                  <th key={index} scope="col">
+                  <th
+                    key={index}
+                    scope="col"
+                    className={`${colInRef(index) ? 'is-ref-head' : ''}`}
+                    onClick={() => select({ kind: 'col', col: index })}
+                    onContextMenu={(event) => onContext(event, { kind: 'col', col: index })}
+                    data-testid={`csv-col-${excelColumnLabel(index)}`}
+                  >
                     {excelColumnLabel(index)}
                   </th>
                 ))}
@@ -310,45 +409,72 @@ export function CsvViewer({ content }: { content: string }) {
             ) : null}
             {header ? (
               <tr className="csv-sheet__header-row">
-                <th className="csv-sheet__gutter" scope="row" data-print-hide>1</th>
-                {Array.from({ length: colCount }, (_, index) => {
-                  const cell = header[index] ?? '';
-                  const isSelected = selected.row === 0 && selected.col === index;
-                  return (
-                    <th
-                      key={index}
-                      scope="col"
-                      onClick={() => setSelected({ row: 0, col: index })}
-                      className={isSelected ? 'is-selected' : undefined}
-                    >
-                      {cell}
-                    </th>
-                  );
-                })}
+                <th
+                  className={`csv-sheet__gutter${rowInRef(0) ? ' is-ref-head' : ''}`}
+                  scope="row"
+                  data-print-hide
+                  onClick={() => select({ kind: 'row', row: 0 })}
+                  onContextMenu={(event) => onContext(event, { kind: 'row', row: 0 })}
+                  data-testid="csv-row-1"
+                >
+                  1
+                </th>
+                {Array.from({ length: colCount }, (_, index) => (
+                  <th
+                    key={index}
+                    scope="col"
+                    onClick={(event) => selectCell(0, index, event.shiftKey)}
+                    onContextMenu={(event) => onContext(event, { kind: 'cell', row: 0, col: index })}
+                    className={cellClass(0, index).trim() || undefined}
+                  >
+                    {header[index] ?? ''}
+                  </th>
+                ))}
               </tr>
             ) : null}
           </thead>
           <tbody className="csv-sheet__body">
-            {body.map((row, rowIndex) => (
-              <tr key={rowIndex}>
-                <th className="csv-sheet__gutter" scope="row" data-print-hide>
-                  {rowIndex + 2}
+            {body.map((row, rowIndex) => {
+              const sheetRow = rowIndex + 1;
+              return (
+                <tr key={rowIndex} className={ref.kind === 'row' && ref.row === sheetRow ? 'is-ref-row' : undefined}>
+                  <th
+                    className={`csv-sheet__gutter${rowInRef(sheetRow) ? ' is-ref-head' : ''}`}
+                    scope="row"
+                    data-print-hide
+                    onClick={() => select({ kind: 'row', row: sheetRow })}
+                    onContextMenu={(event) => onContext(event, { kind: 'row', row: sheetRow })}
+                    data-testid={`csv-row-${sheetRow + 1}`}
+                  >
+                    {sheetRow + 1}
+                  </th>
+                  {Array.from({ length: colCount }, (_, cellIndex) => {
+                    const cell = row[cellIndex] ?? '';
+                    return (
+                      <td
+                        key={cellIndex}
+                        data-row={rowIndex}
+                        data-col={cellIndex}
+                        data-ref={`${excelColumnLabel(cellIndex)}${sheetRow + 1}`}
+                        onClick={(event) => selectCell(sheetRow, cellIndex, event.shiftKey)}
+                        onContextMenu={(event) => onContext(event, { kind: 'cell', row: sheetRow, col: cellIndex })}
+                        className={`csv-sheet__cell${isNumericCell(cell) ? ' is-numeric' : ''}${cellClass(sheetRow, cellIndex)}`}
+                      >
+                        {cell}
+                      </td>
+                    );
+                  })}
+                </tr>
+              );
+            })}
+            {Array.from({ length: fillerRows }, (_, index) => (
+              <tr key={`filler-${index}`} className="csv-sheet__filler" aria-hidden="true" data-print-hide>
+                <th className="csv-sheet__gutter" scope="row">
+                  {body.length + index + 2}
                 </th>
-                {Array.from({ length: colCount }, (_, cellIndex) => {
-                  const cell = row[cellIndex] ?? '';
-                  const isSelected = selected.row === rowIndex + 1 && selected.col === cellIndex;
-                  return (
-                    <td
-                      key={cellIndex}
-                      data-row={rowIndex}
-                      data-col={cellIndex}
-                      onClick={() => setSelected({ row: rowIndex + 1, col: cellIndex })}
-                      className={`csv-sheet__cell${isNumericCell(cell) ? ' is-numeric' : ''}${isSelected ? ' is-selected' : ''}`}
-                    >
-                      {cell}
-                    </td>
-                  );
-                })}
+                {Array.from({ length: colCount }, (_, cellIndex) => (
+                  <td key={cellIndex} />
+                ))}
               </tr>
             ))}
           </tbody>
@@ -356,203 +482,6 @@ export function CsvViewer({ content }: { content: string }) {
       </div>
     </div>
   );
-}
-
-function formatBytesShort(bytes: number): string {
-  if (bytes < 1024) return `${bytes} B`;
-  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
-  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
-}
-
-function parseLineHash(): number | null {
-  const match = /^#L(\d+)$/i.exec(window.location.hash);
-  if (!match) return null;
-  const num = Number(match[1]);
-  return Number.isInteger(num) && num >= 1 ? num : null;
-}
-
-/**
- * Shared pastebin/snippet viewer for `application/vnd.curio.code` and `text/plain`:
- * toolbar (language pill, line count, byte size, Wrap toggle, Copy), clickable `#L<n>`
- * line-number gutter, active-line highlight, and optional highlight.js syntax coloring.
- */
-function SnippetSurface({
-  content,
-  language,
-  highlight,
-}: {
-  content: string;
-  language: string | null;
-  highlight: boolean;
-}) {
-  const [wrap, setWrap] = useState(!highlight);
-  const [copied, setCopied] = useState(false);
-  const [activeLine, setActiveLine] = useState<number | null>(() => parseLineHash());
-  const codeRef = useRef<HTMLDivElement | null>(null);
-  const lines = useMemo(() => content.replace(/\r\n/g, '\n').split('\n'), [content]);
-  const byteSize = useMemo(() => new TextEncoder().encode(content).byteLength, [content]);
-
-  useEffect(() => {
-    const onHash = () => setActiveLine(parseLineHash());
-    window.addEventListener('hashchange', onHash);
-    return () => window.removeEventListener('hashchange', onHash);
-  }, []);
-
-  useEffect(() => {
-    if (!activeLine) return;
-    const row = document.getElementById(`L${activeLine}`);
-    row?.scrollIntoView({ block: 'center' });
-  }, [activeLine]);
-
-  useEffect(() => {
-    const container = codeRef.current;
-    if (!container || !highlight) return;
-    let cancelled = false;
-    void (async () => {
-      const hljs = (await import('highlight.js/lib/common')).default;
-      if (cancelled || !codeRef.current) return;
-      const lineNodes = codeRef.current.querySelectorAll<HTMLElement>('[data-snippet-code]');
-      const lang = language && hljs.getLanguage(language) ? language : null;
-      const CHUNK_SIZE = 60;
-      for (let idx = 0; idx < lineNodes.length; idx += 1) {
-        if (cancelled) return;
-        const node = lineNodes[idx];
-        if (!node) continue;
-        const lineText = lines[idx] ?? '';
-        if (!lineText) {
-          node.textContent = '';
-          continue;
-        }
-        node.removeAttribute('data-highlighted');
-        node.className = lang ? `language-${lang}` : '';
-        node.textContent = lineText;
-        hljs.highlightElement(node);
-        if ((idx + 1) % CHUNK_SIZE === 0 && idx + 1 < lineNodes.length) {
-          await yieldToMain();
-        }
-      }
-    })();
-    return () => {
-      cancelled = true;
-    };
-  }, [lines, language, highlight]);
-
-  const copyAll = async () => {
-    try {
-      await navigator.clipboard.writeText(content);
-      setCopied(true);
-      window.setTimeout(() => setCopied(false), 1500);
-    } catch {
-      // Clipboard API unavailable in restricted contexts.
-    }
-  };
-
-  const selectLine = (lineNum: number) => {
-    setActiveLine(lineNum);
-    window.history.replaceState(null, '', `#L${lineNum}`);
-  };
-
-  return (
-    <div
-      className="print-surface flex min-h-full flex-col bg-[var(--color-code-bg)] text-[var(--color-code-ink)]"
-      data-testid="snippet-viewer"
-    >
-      <div
-        className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--color-line)] bg-[var(--color-surface-weak)] px-4 py-2 text-xs text-[var(--color-ink)]"
-        data-testid="snippet-toolbar"
-        data-print-hide
-      >
-        <div className="flex items-center gap-2 font-mono">
-          <span
-            className="border border-[var(--color-line-strong)] bg-[var(--color-surface)] px-2 py-0.5 text-[11px] uppercase tracking-wide"
-            data-testid="snippet-language-badge"
-          >
-            {language ? language : 'plain text'}
-          </span>
-          <span className="text-[var(--color-muted)]">
-            {lines.length} {lines.length === 1 ? 'line' : 'lines'} · {formatBytesShort(byteSize)}
-          </span>
-        </div>
-        <div className="flex items-center gap-1.5">
-          <button
-            type="button"
-            aria-pressed={wrap}
-            onClick={() => setWrap((w) => !w)}
-            data-testid="snippet-wrap-toggle"
-            className={`border px-2.5 py-1 font-mono text-[11px] ${
-              wrap
-                ? 'border-[var(--color-ink)] bg-[var(--color-ink)] text-[var(--color-ink-inverted)]'
-                : 'border-[var(--color-line-strong)] bg-[var(--color-surface)] text-[var(--color-ink)] hover:bg-[var(--color-surface-hover)]'
-            }`}
-          >
-            {wrap ? 'Wrap: on' : 'Wrap: off'}
-          </button>
-          <button
-            type="button"
-            onClick={() => void copyAll()}
-            data-testid="snippet-copy-button"
-            className="border border-[var(--color-line-strong)] bg-[var(--color-surface)] px-2.5 py-1 font-mono text-[11px] text-[var(--color-ink)] hover:bg-[var(--color-surface-hover)]"
-          >
-            {copied ? 'Copied' : 'Copy'}
-          </button>
-        </div>
-      </div>
-
-      <div ref={codeRef} className="flex-1 overflow-auto py-3 font-mono text-sm leading-6">
-        <table className="w-full border-collapse">
-          <tbody>
-            {lines.map((lineText, idx) => {
-              const lineNum = idx + 1;
-              const isSelected = activeLine === lineNum;
-              return (
-                <tr
-                  key={lineNum}
-                  id={`L${lineNum}`}
-                  data-line={lineNum}
-                  data-selected={isSelected ? 'true' : undefined}
-                  className={isSelected ? 'bg-white/15' : undefined}
-                >
-                  <td className="w-12 select-none border-r border-white/15 pr-3 pl-3 text-right align-top text-xs text-neutral-400">
-                    <a
-                      href={`#L${lineNum}`}
-                      onClick={(event) => {
-                        event.preventDefault();
-                        selectLine(lineNum);
-                      }}
-                      data-testid={`snippet-line-link-${lineNum}`}
-                      className="block hover:text-[var(--color-code-ink)] hover:underline"
-                    >
-                      {lineNum}
-                    </a>
-                  </td>
-                  <td
-                    className={`px-4 align-top ${wrap ? 'whitespace-pre-wrap break-words' : 'whitespace-pre'}`}
-                  >
-                    <code data-snippet-code>{lineText || '\u00A0'}</code>
-                  </td>
-                </tr>
-              );
-            })}
-          </tbody>
-        </table>
-      </div>
-    </div>
-  );
-}
-
-export function CodeViewer({ content, language }: { content: string; language: string | null }) {
-  return <SnippetSurface content={content} language={language} highlight={true} />;
-}
-
-export function JsonViewer({ content }: { content: string }) {
-  const formatted = useMemo(() => {
-    try {
-      return JSON.stringify(JSON.parse(content), null, 2);
-    } catch {
-      return content;
-    }
-  }, [content]);
-  return <CodeViewer content={formatted} language="json" />;
 }
 
 let lastMermaidTheme: 'dark' | 'neutral' | null = null;
@@ -584,7 +513,10 @@ export function MermaidViewer({ content }: { content: string }) {
         }
         const rendered = await mermaid.render(nextMermaidId('curio-diagram'), content);
         const node = sanitizedSvgNode(rendered.svg);
-        if (!cancelled && node) container.replaceChildren(node);
+        if (!cancelled && node) {
+          naturalSizeMermaidSvg(node);
+          container.replaceChildren(node);
+        }
       } catch (err) {
         if (!cancelled) setError((err as Error).message);
       }
@@ -611,10 +543,6 @@ export function SvgViewer({ content }: { content: string }) {
       <img src={dataUrl} alt="SVG artifact" />
     </div>
   );
-}
-
-export function PlainViewer({ content }: { content: string }) {
-  return <SnippetSurface content={content} language={null} highlight={false} />;
 }
 
 export interface CollabSurfaceProps {
@@ -662,6 +590,10 @@ export interface ViewerSwitchProps {
   onRegisterSnapshot?: ((capture: (() => Promise<SandboxSnapshot>) | null) => void) | undefined;
   /** Exact-version render document carried by the viewer descriptor (avoids a second request). */
   renderDoc?: RenderDoc | null | undefined;
+  /** ⌘/Ctrl+S inside an inline source editor (Code, JSON, Plain text). */
+  onSaveShortcut?: (() => void) | undefined;
+  /** HTML/React: the app's reported edge colour, for the adaptive contrast edge. */
+  onAppearance?: ((background: string) => void) | undefined;
 }
 
 const loadMarkdownCollab = () =>
@@ -710,20 +642,39 @@ function ExcalidrawCollabSurface({ slug, ...rest }: CollabSurfaceProps & { slug:
   return <Component slug={slug} {...rest} />;
 }
 
+/** Reading time + word count for the paper outline rail (Markdown syntax stripped roughly). */
+export function readingStats(content: string): { words: number; minutes: number } {
+  const text = content
+    .replace(/```[\s\S]*?```/g, ' ')
+    .replace(/!?\[([^\]]*)\]\([^)]*\)/g, '$1')
+    .replace(/[#>*_`~|-]+/g, ' ');
+  const words = text.split(/\s+/).filter((word) => /[\p{L}\p{N}]/u.test(word)).length;
+  return { words, minutes: Math.max(1, Math.round(words / 220)) };
+}
+
+function ReadingMeta({ content }: { content: string }) {
+  const { words, minutes } = useMemo(() => readingStats(content), [content]);
+  return (
+    <div className="md-paper__meta" data-testid="markdown-reading-meta">
+      {minutes} min read
+      <br />
+      {words.toLocaleString()} {words === 1 ? 'word' : 'words'}
+    </div>
+  );
+}
+
 function MarkdownReadOnlySurface({ content }: { content: string }) {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const getContainer = useCallback(() => containerRef.current, []);
   return (
-    <div
-      data-testid="markdown-readonly-viewer"
-      className="min-h-[calc(100dvh-3rem)] bg-[var(--color-surface)] xl:grid xl:grid-cols-[minmax(0,1fr)_15rem] xl:gap-4"
-    >
-      <div ref={containerRef} className="min-w-0">
+    <div data-testid="markdown-readonly-viewer" className="md-paper">
+      <article ref={containerRef} className="md-paper__page">
         <MarkdownViewer content={withMathPlaceholders(content)} />
-      </div>
-      <div className="px-4 pb-6 xl:py-6 xl:pr-4 xl:pl-0">
+      </article>
+      <aside className="md-paper__aside" data-print-hide>
         <DocumentOutline getContainer={getContainer} deps={[content]} />
-      </div>
+        <ReadingMeta content={content} />
+      </aside>
     </div>
   );
 }
@@ -731,7 +682,7 @@ function MarkdownReadOnlySurface({ content }: { content: string }) {
 function SlidesReadOnlyViewer({ content }: { content: string }) {
   const slides = useMemo(() => splitSlides(content), [content]);
   const [index, setIndex] = useState(1);
-  const [presenting, setPresenting] = useState(false);
+  const { targetRef, presenting, start, stop } = useSlidePresenter();
 
   const clampedIndex = Math.min(Math.max(index, 1), slides.length);
   const current = slides[clampedIndex - 1] ?? slides[0] ?? { index: 1, markdown: '', notes: '' };
@@ -775,69 +726,62 @@ function SlidesReadOnlyViewer({ content }: { content: string }) {
     };
   }, []);
 
-  useEffect(() => {
-    if (!presenting) return;
-    const onKey = (event: KeyboardEvent): void => {
-      if (event.key === 'ArrowRight' || event.key === ' ') {
-        event.preventDefault();
-        go(index + 1);
-      } else if (event.key === 'ArrowLeft') {
-        event.preventDefault();
-        go(index - 1);
-      } else if (event.key === 'Escape') {
-        setPresenting(false);
-      }
-    };
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
-  }, [presenting, index, go]);
+  usePresentKeys(presenting, current.index, go, stop);
 
   return (
     <div
+      ref={targetRef}
       data-testid="slides-readonly-viewer"
-      className={`border border-[var(--color-line)] bg-[var(--color-surface)] ${presenting ? 'slides-present fixed inset-0 z-50 flex flex-col p-8' : ''}`}
+      className={`slides-deck ${presenting ? 'slides-present is-presenting' : ''}`}
+      {...(presenting ? { role: 'dialog', 'aria-modal': true, 'aria-label': 'Presentation' } : {})}
     >
-      <div className="flex flex-wrap items-center gap-2 border-b border-[var(--color-line)] p-2 text-xs" data-print-hide>
+      <div {...swipe} className="touch-swipe slides-reader-page slides-deck__stage">
+        <SlideCanvas index={current.index} contentKey={current.markdown} fit={presenting ? 'contain' : 'width'}>
+          <MarkdownViewer slide content={withMathPlaceholders(current.markdown)} />
+        </SlideCanvas>
+      </div>
+      <div className="slides-deck__controls" data-print-hide>
         <button
           type="button"
+          className="slides-deck__round"
+          aria-label="Previous slide"
           onClick={() => go(current.index - 1)}
           disabled={current.index <= 1}
-          className="border border-[var(--color-line)] px-2 py-1 disabled:opacity-40"
         >
-          Prev
+          ‹
         </button>
-        <span className="font-mono text-[var(--color-muted)]">
-          Slide {current.index} / {slides.length}
+        <span data-testid="slides-reader-counter">
+          {current.index} / {slides.length}
         </span>
         <button
           type="button"
+          className="slides-deck__round"
+          aria-label="Next slide"
           onClick={() => go(current.index + 1)}
           disabled={current.index >= slides.length}
-          className="border border-[var(--color-line)] px-2 py-1 disabled:opacity-40"
         >
-          Next
+          ›
         </button>
-        <a
-          href={slideAnchor(current.index)}
-          className="font-mono text-[var(--color-muted)] underline"
-        >
-          {slideAnchor(current.index)}
-        </a>
-        <button
-          type="button"
-          onClick={() => setPresenting((p) => !p)}
-          className="ml-auto border border-[var(--color-line)] px-2 py-1 hover:bg-[var(--color-surface-hover)]"
-        >
-          {presenting ? 'Exit present' : 'Present'}
+        {presenting ? null : (
+          <a href={slideAnchor(current.index)} className="slides-deck__anchor">
+            {slideAnchor(current.index)}
+          </a>
+        )}
+        <button type="button" className="slides-deck__present" onClick={presenting ? stop : start}>
+          {presenting ? (
+            'Exit present'
+          ) : (
+            <>
+              <span aria-hidden="true">▶</span>Present
+            </>
+          )}
         </button>
       </div>
-      <div {...swipe} className={`touch-swipe slides-reader-page ${presenting ? 'mx-auto my-auto w-full max-w-4xl' : 'p-4'}`}>
-        <MarkdownViewer slide content={withMathPlaceholders(current.markdown)} />
-      </div>
+      {presenting ? null : <SlideFilmstrip slides={slides} current={current.index} onSelect={go} />}
       {current.notes && !presenting ? (
-        <div className="border-t border-[var(--color-line)] bg-[var(--color-surface-weak)] px-4 py-3 text-xs text-[var(--color-muted)]">
-          <p className="font-mono uppercase tracking-[0.12em]">Speaker notes</p>
-          <p className="mt-1 whitespace-pre-wrap text-[var(--color-ink-soft)]">{current.notes}</p>
+        <div className="slides-deck__notes">
+          <span className="slides-deck__notes-label">Speaker notes</span>
+          <p className="m-0 whitespace-pre-wrap">{current.notes}</p>
         </div>
       ) : null}
     </div>
@@ -895,11 +839,24 @@ function ExcalidrawReadOnlyViewer({ content }: { content: string }) {
 
   // Excalidraw consumes initialData once. Update the mounted scene in place so
   // remote changes (including deletions) do not reset the reader's pan or zoom.
+  const fittedRef = useRef(false);
+  // Hidden until the first fit has painted, so the drawing opens centered instead of jumping there.
+  const [revealed, setRevealed] = useState(false);
+  useEffect(() => {
+    if (revealed) return;
+    const timer = window.setTimeout(() => setRevealed(true), EXCALIDRAW_REVEAL_TIMEOUT_MS);
+    return () => window.clearTimeout(timer);
+  }, [revealed]);
   useEffect(() => {
     if (!library || !canvas) return;
     const elements = library.restoreElements(initialData.elements as Parameters<typeof library.restoreElements>[0], null);
     canvas.updateScene({ elements });
     setVisibleCount(canvas.getSceneElements().length);
+    // Open centered and fitted once; later live updates keep the reader's own pan and zoom.
+    if (!fittedRef.current) {
+      fittedRef.current = true;
+      fitExcalidrawScene(canvas, () => setRevealed(true));
+    }
   }, [library, canvas, initialData]);
 
   if (loadError) {
@@ -922,6 +879,7 @@ function ExcalidrawReadOnlyViewer({ content }: { content: string }) {
       role="region"
       aria-label={`Whiteboard: ${visibleCount} visible ${visibleCount === 1 ? 'element' : 'elements'}`}
       className="diagram-canvas diagram-canvas--excalidraw h-[calc(100dvh-3rem)]"
+      data-fitting={revealed ? undefined : 'true'}
     >
       <Excalidraw
         excalidrawAPI={setCanvas}
@@ -944,6 +902,7 @@ function SandboxViewerSurface({
   onSandboxSelection,
   onRegisterSnapshot,
   renderDoc,
+  onAppearance,
 }: {
   slug: string;
   version: number;
@@ -954,6 +913,7 @@ function SandboxViewerSurface({
   onSandboxSelection?: ((quote: string) => void) | undefined;
   onRegisterSnapshot?: ((capture: (() => Promise<SandboxSnapshot>) | null) => void) | undefined;
   renderDoc?: RenderDoc | null | undefined;
+  onAppearance?: ((background: string) => void) | undefined;
 }) {
   const { doc, error } = useRenderDoc(slug, version, renderDoc);
   if (error) return <div className="border border-[var(--color-danger)] bg-[var(--color-danger-soft)] p-4 text-sm text-[var(--color-danger)]">{error}</div>;
@@ -967,6 +927,7 @@ function SandboxViewerSurface({
       showStatusBar={showSandboxStatus}
       onSelectionQuote={onSandboxSelection}
       onRegisterSnapshot={onRegisterSnapshot}
+      onAppearance={onAppearance}
     />
   );
 }
@@ -1003,6 +964,8 @@ function ViewerContent({
   currentUserEmail,
   onRegisterSnapshot,
   renderDoc,
+  onSaveShortcut,
+  onAppearance,
 }: ViewerSwitchProps) {
   if (collab && version.type === 'text/markdown') {
     return <MarkdownCollabSurface slug={artifact.slug} {...collab} />;
@@ -1052,6 +1015,7 @@ function ViewerContent({
         onSandboxSelection={onSandboxSelection}
         onRegisterSnapshot={onRegisterSnapshot}
         renderDoc={renderDoc}
+        onAppearance={onAppearance}
       />
     );
   }
@@ -1107,11 +1071,33 @@ function ViewerContent({
     }
     return <CsvViewer content={content} />;
   }
+  const sourceKind =
+    type === 'application/vnd.curio.code' ? 'code' : type === 'application/json' ? 'json' : type === 'text/plain' ? 'text' : null;
+  if (sourceKind && editing && onEditContent) {
+    return (
+      <Suspense
+        fallback={
+          <div className="border border-[var(--color-line)] bg-[var(--color-surface)] p-6 text-sm text-[var(--color-muted)]">
+            Loading editor…
+          </div>
+        }
+      >
+        <LazySourceEditor
+          kind={sourceKind}
+          content={draftContent !== undefined ? draftContent : content}
+          onChange={onEditContent}
+          language={version.language}
+          title={artifact.title}
+          {...(onSaveShortcut ? { onSave: onSaveShortcut } : {})}
+        />
+      </Suspense>
+    );
+  }
   if (type === 'image/svg+xml') return <SvgViewer content={content} />;
   if (type === 'application/vnd.curio.mermaid') return <MermaidViewer key={`${artifact.slug}:${version.version}`} content={content} />;
-  if (type === 'application/json') return <JsonViewer content={content} />;
-  if (type === 'application/vnd.curio.code') return <CodeViewer content={content} language={version.language} />;
-  return <PlainViewer content={content} />;
+  if (type === 'application/json') return <JsonViewer content={content} title={artifact.title} />;
+  if (type === 'application/vnd.curio.code') return <CodeViewer content={content} language={version.language} title={artifact.title} />;
+  return <PlainViewer content={content} title={artifact.title} />;
 }
 
 /** Lazy import wrapper so the TipTap bundle stays out of the initial payload. */

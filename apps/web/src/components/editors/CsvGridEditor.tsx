@@ -1,5 +1,6 @@
 import { memo, useCallback, useEffect, useRef, useState } from 'react';
-import { excelColumnLabel, parseCsv, serializeCsv } from '../../lib/csv.ts';
+import { excelColumnLabel, isNumericCell, parseCsv, serializeCsv } from '../../lib/csv.ts';
+import { useCsvFillerRows } from '../viewers/useCsvFillerRows';
 import '../viewers/media-viewers.css';
 
 export interface CsvGridEditorProps {
@@ -27,17 +28,25 @@ interface CsvRowProps {
 
 const CsvRow = memo(function CsvRow({ row, rowIndex, readOnly, onCellChange, onFocusCell, onRemoveRow }: CsvRowProps) {
   return (
-    <tr className={rowIndex === 0 ? 'bg-[var(--color-surface-weak)] font-medium' : undefined}>
+    <tr className={rowIndex === 0 ? 'csv-sheet__edit-header' : undefined}>
       <th className="csv-sheet__gutter" scope="row" data-print-hide>
         {rowIndex + 1}
       </th>
       {row.map((cell, cellIndex) => (
-        <td key={cellIndex} className="csv-sheet__edit-cell">
+        <td
+          key={cellIndex}
+          className={`csv-sheet__edit-cell${rowIndex > 0 && isNumericCell(cell) ? ' is-numeric' : ''}`}
+        >
+          {/* Invisible copy of the value: the table sizes columns from it exactly like the
+              read-only sheet, and the input is laid over it with the same padding and font. */}
+          <span className="csv-sheet__edit-sizer" aria-hidden="true">
+            {cell || '\u00a0'}
+          </span>
           <input
             aria-label={
               rowIndex === 0 ? `Header column ${cellIndex + 1}` : `Row ${rowIndex} column ${cellIndex + 1}`
             }
-            className={`csv-sheet__edit-input${rowIndex === 0 ? ' font-semibold' : ''}`}
+            className="csv-sheet__edit-input"
             value={cell}
             readOnly={readOnly}
             onFocus={() => onFocusCell(rowIndex, cellIndex)}
@@ -130,6 +139,7 @@ export function CsvGridEditor({ content, readOnly, onChange }: CsvGridEditorProp
   const cols = rows[0]?.length ?? 0;
   const activeValue = rows[activeCell.row]?.[activeCell.col] ?? '';
   const activeRef = `${excelColumnLabel(activeCell.col)}${activeCell.row + 1}`;
+  const { scrollRef, tableRef, fillerRows } = useCsvFillerRows([rows]);
 
   return (
     <div className="csv-editor csv-sheet min-w-0">
@@ -162,8 +172,8 @@ export function CsvGridEditor({ content, readOnly, onChange }: CsvGridEditorProp
           onChange={(event) => setCell(activeCell.row, activeCell.col, event.target.value)}
         />
       </div>
-      <div className="csv-scroll csv-sheet__scroll curio-scrollbar" role="region" aria-label="Editable table" tabIndex={0}>
-        <table className="csv-sheet__table">
+      <div ref={scrollRef} className="csv-scroll csv-sheet__scroll curio-scrollbar" role="region" aria-label="Editable table" tabIndex={0}>
+        <table ref={tableRef} className="csv-sheet__table">
           {cols > 0 ? (
             <thead>
               <tr className="csv-sheet__letters" data-print-hide>
@@ -188,6 +198,16 @@ export function CsvGridEditor({ content, readOnly, onChange }: CsvGridEditorProp
                 onFocusCell={focusCell}
                 onRemoveRow={removeRow}
               />
+            ))}
+            {Array.from({ length: fillerRows }, (_, index) => (
+              <tr key={`filler-${index}`} className="csv-sheet__filler" aria-hidden="true" data-print-hide>
+                <th className="csv-sheet__gutter" scope="row">
+                  {rows.length + index + 1}
+                </th>
+                {Array.from({ length: Math.max(cols, 1) + 1 }, (_, cellIndex) => (
+                  <td key={cellIndex} />
+                ))}
+              </tr>
             ))}
           </tbody>
         </table>

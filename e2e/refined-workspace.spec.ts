@@ -89,7 +89,7 @@ test('Refined workspace: a long title truncates while every desktop action stays
 
   // Caption above the canvas; the comments/history context pane starts hidden by default.
   await expect(page.locator('.workspace-reader__caption .eyebrow')).toContainText('/ Markdown');
-  await expect(page.getByTestId('workspace-next-file')).toBeVisible();
+  await expect(page.getByTestId('workspace-next-file')).toHaveCount(0);
   await expect(page.getByTestId('workspace-pane')).toHaveCount(0);
 
   // Clicking the toolbar Comments button opens the context pane.

@@ -30,7 +30,7 @@ import { slugFrom } from './uri.js';
 import { CURIO_GET_DISCOVERY_SCHEMA } from './tools/curioGet.js';
 
 /** Scope and annotation tables come from `@curio/shared` so every consumer sees the same 25 tools. */
-export const MCP_TOOL_SCOPES: Record<McpToolName, Scope> = TOOL_SCOPES;
+export const MCP_TOOL_SCOPES: Record<McpToolName, Scope | null> = TOOL_SCOPES;
 export const MCP_TOOL_ANNOTATIONS: Record<McpToolName, ToolAnnotations> = TOOL_ANNOTATIONS;
 
 /** Tools this release implements; anything else is never advertised in `tools/list`. */
@@ -96,10 +96,45 @@ const IDEMPOTENCY_PROP = {
     'Optional 24-hour idempotency key. Reusing it with identical input replays the committed result without repeating side effects; different input returns 409 idempotency_mismatch. Omit to opt out.',
 } as const;
 
+/**
+ * Libraries a rendered artifact may import by bare specifier, reported by `curio_whoami` and
+ * quoted in `curio_create`. Every entry resolves offline through the render import map
+ * (`scripts/build-vendor.ts` → `vendor/manifest.json`); the transpiler allowlist in
+ * `services/transpile.ts` stays in sync with it. `tailwindcss (runtime)` is the separate
+ * `/vendor/tailwind-browser.js` runtime rather than an import-map specifier.
+ */
+export const VENDORED_LIBRARIES = [
+  'react',
+  'react-dom',
+  'lucide-react',
+  'recharts',
+  'chart.js',
+  'd3',
+  'mermaid',
+  'katex',
+  'highlight.js',
+  '@curio/ui',
+  '@tanstack/react-table',
+  '@xyflow/react',
+  'marked',
+  'dompurify',
+  'clsx',
+  'tailwind-merge',
+  'date-fns',
+  'papaparse',
+  'motion/react',
+  'tailwindcss (runtime)',
+] as const;
+
+/** Bare import-map specifiers only (the Tailwind runtime is loaded by the document). */
+export const VENDORED_IMPORT_SPECIFIERS = VENDORED_LIBRARIES.filter(
+  (library) => library !== 'tailwindcss (runtime)',
+);
+
 export const TOOL_SCHEMAS: Partial<Record<McpToolName, { description: string; inputSchema: Record<string, unknown> }>> = {
   curio_create: {
     description:
-      'Create a new artifact (version 1) and return its slug, URL, capabilities and resource URI. Use for substantial, self-contained, iterative output. Vendored offline libraries: react, react-dom, lucide-react, recharts, chart.js, d3, mermaid, katex, highlight.js, Tailwind.',
+      `Create a new artifact (version 1) and return its slug, URL, capabilities and resource URI. Use for substantial, self-contained, iterative output. Vendored offline libraries: ${VENDORED_IMPORT_SPECIFIERS.join(', ')}, plus a Tailwind runtime.`,
     inputSchema: {
       type: 'object',
       required: ['title', 'type'],
@@ -299,7 +334,8 @@ export const TOOL_SCHEMAS: Partial<Record<McpToolName, { description: string; in
     inputSchema: { type: 'object', required: ['artifact'], properties: { artifact: ARTIFACT_PROP } },
   },
   curio_whoami: {
-    description: 'Return the calling user, token label/scopes, server URL, enabled capabilities, and vendored libraries.',
+    description:
+      'Return the calling user, token label/scopes, server URL, enabled capabilities, and vendored libraries. Needs no scope: any authenticated credential can self-diagnose.',
     inputSchema: { type: 'object', properties: {} },
   },
   curio_restore: {
@@ -585,7 +621,7 @@ export const TOOL_SCHEMAS: Partial<Record<McpToolName, { description: string; in
         artifact: ARTIFACT_PROP,
         op: { type: 'string', enum: ['set', 'delete'] },
         key: { type: 'string' },
-        value: { description: 'JSON value for op=set (max 64 KiB serialized).' },
+        value: { description: 'JSON value for op=set (max 256 KiB serialized, MAX_STORAGE_VALUE_BYTES).' },
         if_updated_at: { type: 'integer', description: 'Optimistic precondition; mismatch returns 409.' },
       },
     },
@@ -683,23 +719,10 @@ export function artifactScopeFailure(
   return null;
 }
 
-export const VENDORED_LIBRARIES = [
-  'react',
-  'react-dom',
-  'lucide-react',
-  'recharts',
-  'chart.js',
-  'd3',
-  'mermaid',
-  'katex',
-  'highlight.js',
-  'tailwindcss (runtime)',
-];
-
 export const MCP_INSTRUCTIONS = [
   'Curio is an artifacts platform for agent output: publish substantial, self-contained, reusable pages, docs, diagrams, and tables instead of dumping them into chat.',
   'Prefer curio_patch (search-and-replace hunks with parent_version) over curio_update for incremental edits; each hunk must match exactly once.',
-  'Vendored libraries work offline through an import map: react, react-dom, lucide-react, recharts, chart.js, d3, mermaid, katex, highlight.js, and Tailwind. External CDN requests are blocked by CSP.',
+  `Vendored libraries work offline through an import map: ${VENDORED_IMPORT_SPECIFIERS.join(', ')}, plus a Tailwind runtime. External CDN requests are blocked by CSP.`,
   'Limits: 10 MiB per version (MAX_CONTENT_BYTES), 16 MiB rendered output, 50 files per bundle. Errors name the limit and observed size.',
   'Large bundles do not need a full read: curio_get manifest:true lists files with sizes and hashes, then file reads one file and line_start/line_end read a bounded window; search returns matching lines. Continuations carry a version-pinned cursor and if_sha256 skips an unchanged payload.',
   'Slow down on destructive actions: curio_share, curio_revoke, and curio_delete may require human confirmation and will return a confirmation URL plus code.',

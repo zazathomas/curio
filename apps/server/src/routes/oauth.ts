@@ -425,6 +425,7 @@ export function oauthRoutes(deps: OAuthRouteDeps): Hono<AppEnv> {
         lastSeenAt: null,
         isOperator: false,
         commentNotifications: false,
+        deactivatedAt: null,
       });
       const artifactScope = deps.oauth.parseArtifactScope(params.artifact_scope);
       const device = await deps.oauth.startDevice({ clientId: client.id, scopes, artifactScope });

@@ -51,7 +51,13 @@ export class CurioCollabProvider {
   status: CollabStatus = 'disconnected';
 
   private ws: WebSocket | null = null;
+  /** Socket closed by the owner; reconnects stop until `connect()` is called again. */
   private destroyed = false;
+  /** Access was revoked or the artifact deleted: never reconnect. */
+  private revoked = false;
+  /** Y.Doc and awareness freed; the provider can no longer be used. */
+  private disposed = false;
+  private teardownTimer: number | null = null;
   private retries = 0;
   private reconnectTimer: number | null = null;
   private readonly options: CollabProviderOptions;
@@ -88,7 +94,15 @@ export class CurioCollabProvider {
   }
 
   connect(): void {
-    if (this.destroyed) return;
+    // React StrictMode runs effect cleanup and setup back to back in development; a connect
+    // in the same commit cancels the deferred teardown so the editor keeps a live document.
+    if (this.teardownTimer !== null) {
+      window.clearTimeout(this.teardownTimer);
+      this.teardownTimer = null;
+    }
+    if (this.revoked || this.disposed) return;
+    this.destroyed = false;
+    if (this.ws) return;
     this.setStatus('connecting');
     const protocol = window.location.protocol === 'https:' ? 'wss' : 'ws';
     const url = `${protocol}://${window.location.host}/ws/collab/${encodeURIComponent(this.options.slug)}`;
@@ -117,8 +131,8 @@ export class CurioCollabProvider {
     });
 
     socket.addEventListener('close', () => {
-      this.ws = null;
-      if (this.destroyed) return;
+      if (this.ws === socket) this.ws = null;
+      if (this.destroyed || this.revoked) return;
       this.setStatus('disconnected');
       this.scheduleReconnect();
     });
@@ -170,6 +184,7 @@ export class CurioCollabProvider {
       }
       if (control.type === 'access_revoked' || control.type === 'artifact_deleted') {
         this.destroyed = true;
+        this.revoked = true;
         this.options.onAccessRevoked?.(control.type);
         this.ws?.close();
       }
@@ -204,14 +219,30 @@ export class CurioCollabProvider {
     this.options.onStatus?.(status);
   }
 
+  /**
+   * Close the socket now and free the Y.Doc/awareness on the next tick. A `connect()` before
+   * then (StrictMode's immediate re-run of the effect) cancels the teardown.
+   */
   destroy(): void {
     this.destroyed = true;
     if (this.reconnectTimer !== null) window.clearTimeout(this.reconnectTimer);
     this.reconnectTimer = null;
+    const socket = this.ws;
+    this.ws = null;
+    socket?.close();
+    if (this.disposed || this.teardownTimer !== null) return;
+    this.teardownTimer = window.setTimeout(() => {
+      this.teardownTimer = null;
+      this.dispose();
+    }, 0);
+  }
+
+  private dispose(): void {
+    if (this.disposed) return;
+    this.disposed = true;
+    this.destroyed = true;
     awarenessProtocol.removeAwarenessStates(this.awareness, [...this.awareness.getStates().keys()], 'destroy');
     this.awareness.destroy();
-    this.ws?.close();
-    this.ws = null;
     this.doc.destroy();
   }
 

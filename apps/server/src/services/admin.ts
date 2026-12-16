@@ -164,6 +164,9 @@ export class AdminService {
     const user = await this.deps.repo.findUserById(userId);
     if (!user) throw notFound('User not found.');
     const now = Date.now();
+    // The durable flag comes first: every sign-in path checks it, so a session minted in a
+    // race (or a later OIDC assertion) can never resurrect a deactivated account.
+    await this.deps.repo.setUserDeactivatedAt(userId, now);
     const sessions = await this.deps.repo.revokeAllSessions(userId, now);
     // AUTH-3: close the live SSE / collab / inbox streams those sessions were holding open.
     this.deps.broker.sessionRevoked(userId, null);

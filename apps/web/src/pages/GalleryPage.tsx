@@ -6,6 +6,7 @@ import { Link, useNavigate, useSearchParams } from 'react-router-dom';
 import * as Dialog from '@radix-ui/react-dialog';
 import * as DropdownMenu from '@radix-ui/react-dropdown-menu';
 import {
+  ArrowRight,
   ArrowUpRight,
   Check,
   ChevronLeft,
@@ -17,6 +18,7 @@ import {
   Grid2X2,
   Search,
   SlidersHorizontal,
+  Sparkles,
   Star,
   Trash2,
 } from 'lucide-react';
@@ -33,6 +35,8 @@ import { preloadArtifactPage } from '../App';
 import './library.css';
 
 const GettingStarted = lazy(() => import('../components/GettingStarted.tsx'));
+import { GUIDE_STEP_IDS, guideStepFromParam } from '../components/guideSteps';
+import { replaceSearchParams, withParam } from '../lib/deepLinks';
 
 const LazyNewArtifactModal = lazy(() =>
   import('../components/NewArtifactModal').then((m) => ({ default: m.NewArtifactModal })),
@@ -248,10 +252,15 @@ export function emptyStateForScope(scope: Scope, filtersActive: boolean): EmptyS
   }
 }
 
+/** Delay before an empty workspace offers the Getting started guide (cancelled by any interaction). */
+const GUIDE_OFFER_DELAY_MS = 700;
+
 /** Gallery: tabs, folders, grid/table views, bulk actions, starring, and tags (WEB-1, AC-7, UI-UX U4). */
 export function GalleryPage({ me, baseUrl }: PageProps) {
   const guideKey = `curio:setup:${me?.user?.id}`;
   const [guideOpen, setGuideOpen] = useState<boolean | null>(() => {
+    // Deep link: `/?guide=1` opens the guide whatever was remembered.
+    if (new URLSearchParams(window.location.search).get('guide') === '1') return true;
     try {
       const saved = localStorage.getItem(guideKey);
       return saved === null ? null : saved === 'open';
@@ -259,6 +268,36 @@ export function GalleryPage({ me, baseUrl }: PageProps) {
   });
   const [ownedLoaded, setOwnedLoaded] = useState(false);
   const guideToggle = useRef<HTMLButtonElement>(null);
+  // An empty workspace offers the guide once the page has settled, and only if the person has
+  // not started doing something (a click or key press): it never lands on top of their action.
+  // The Getting started button stays available either way.
+  const userActedRef = useRef(false);
+  const guideOfferTimer = useRef<number | null>(null);
+  useEffect(() => {
+    const acted = () => {
+      userActedRef.current = true;
+      if (guideOfferTimer.current !== null) window.clearTimeout(guideOfferTimer.current);
+      guideOfferTimer.current = null;
+    };
+    window.addEventListener('pointerdown', acted, true);
+    window.addEventListener('keydown', acted, true);
+    return () => {
+      window.removeEventListener('pointerdown', acted, true);
+      window.removeEventListener('keydown', acted, true);
+      if (guideOfferTimer.current !== null) window.clearTimeout(guideOfferTimer.current);
+    };
+  }, []);
+  const offerGuide = useCallback((empty: boolean) => {
+    if (!empty) {
+      setGuideOpen((current) => current ?? false);
+      return;
+    }
+    if (userActedRef.current || guideOfferTimer.current !== null) return;
+    guideOfferTimer.current = window.setTimeout(() => {
+      guideOfferTimer.current = null;
+      if (!userActedRef.current) setGuideOpen((current) => current ?? true);
+    }, GUIDE_OFFER_DELAY_MS);
+  }, []);
   const toggleGuide = useCallback((open: boolean) => {
     setGuideOpen(open);
     try { localStorage.setItem(guideKey, open ? 'open' : 'closed'); } catch { /* In-memory only. */ }
@@ -281,23 +320,59 @@ export function GalleryPage({ me, baseUrl }: PageProps) {
         ? scopeParam
         : 'mine';
   const selectedFolder = folderIdParam;
+  /** Search, type and tag survive scope/folder switches (they are their own deep-link keys). */
+  const keepFilterParams = (prev: URLSearchParams, extra: Record<string, string>): URLSearchParams => {
+    const next = new URLSearchParams(extra);
+    for (const key of ['q', 'type', 'tag', 'guide', 'step']) {
+      const value = prev.get(key);
+      if (value) next.set(key, value);
+    }
+    return next;
+  };
   const setScope = useCallback(
     (next: Scope) => {
-      setSearchParams(next === 'mine' ? {} : { scope: next }, { replace: true });
+      setSearchParams((prev) => keepFilterParams(prev, next === 'mine' ? {} : { scope: next }), { replace: true });
     },
     [setSearchParams],
   );
   const openFolder = useCallback(
     (folderId: string | null) => {
-      setSearchParams(folderId ? { folder: folderId } : {}, { replace: true });
+      setSearchParams((prev) => keepFilterParams(prev, folderId ? { folder: folderId } : {}), { replace: true });
     },
     [setSearchParams],
   );
-  const [query, setQuery] = useState('');
-  const [type, setType] = useState('');
-  const [tag, setTag] = useState('');
-  const [debouncedQuery, setDebouncedQuery] = useState('');
-  const [debouncedTag, setDebouncedTag] = useState('');
+  // Deep links: `?q=`, `?type=` and `?tag=` restore the filters and follow them (debounced).
+  const [query, setQuery] = useState(() => searchParams.get('q') ?? '');
+  const [type, setType] = useState(() => searchParams.get('type') ?? '');
+  const [tag, setTag] = useState(() => searchParams.get('tag') ?? '');
+  const [debouncedQuery, setDebouncedQuery] = useState(() => searchParams.get('q') ?? '');
+  const [debouncedTag, setDebouncedTag] = useState(() => searchParams.get('tag') ?? '');
+  useEffect(() => {
+    replaceSearchParams(setSearchParams, (prev) => {
+        let next = withParam(prev, 'q', debouncedQuery.trim() || null);
+        next = withParam(next, 'type', type || null);
+        next = withParam(next, 'tag', debouncedTag.trim() || null);
+        return next;
+    });
+  }, [debouncedQuery, type, debouncedTag, setSearchParams]);
+  // Deep link: `?guide=1&step=<id>` mirrors the Getting started guide.
+  useEffect(() => {
+    replaceSearchParams(setSearchParams, (prev) => {
+        const next = guideOpen ? withParam(prev, 'guide', '1') : withParam(withParam(prev, 'guide', null), 'step', null);
+        return next;
+    });
+  }, [guideOpen, setSearchParams]);
+  const guideInitialStep = useMemo(() => guideStepFromParam(searchParams.get('step')), []);
+  const onGuideStep = useCallback(
+    (step: number) => {
+      replaceSearchParams(setSearchParams, (prev) => {
+          if (prev.get('guide') !== '1') return prev;
+          const next = withParam(prev, 'step', GUIDE_STEP_IDS[step] ?? null);
+          return next;
+      });
+    },
+    [setSearchParams],
+  );
   /* The rail's Starred link, the small-screen chip row and the Filters popover all
      drive one URL-backed starred filter (?starred=1). */
   const starredOnly = searchParams.get('starred') === '1';
@@ -396,6 +471,10 @@ export function GalleryPage({ me, baseUrl }: PageProps) {
   const [activeDrag, setActiveDrag] = useState<ActiveDrag>(null);
   const isLg = useMediaQuery(LG_QUERY);
   const navRailExtras = useNavRailExtras();
+  // React Router gives setSearchParams a new identity on every URL change. The load reads it
+  // through a ref so following state in the URL (?guide, ?step, ?q) never resets and refetches.
+  const setSearchParamsRef = useRef(setSearchParams);
+  setSearchParamsRef.current = setSearchParams;
   const [foldersOpen, setFoldersOpen] = useState(false);
 
   const scopeFilterActive = scope === 'public' || scope === 'session';
@@ -464,12 +543,8 @@ export function GalleryPage({ me, baseUrl }: PageProps) {
     }
     if (filterSignatureRef.current === filterSignature) return;
     filterSignatureRef.current = filterSignature;
-    if (page !== 1) {
-      const params = new URLSearchParams(searchParams);
-      params.delete('page');
-      setSearchParams(params, { replace: true });
-    }
-  }, [filterSignature, page, searchParams, setSearchParams]);
+    if (page !== 1) replaceSearchParams(setSearchParams, (prev) => withParam(prev, 'page', null));
+  }, [filterSignature, page, setSearchParams]);
 
   const load = useCallback(
     async () => {
@@ -499,17 +574,15 @@ export function GalleryPage({ me, baseUrl }: PageProps) {
         // If items were deleted and the current page is now empty beyond page 1, step back.
         const maxPage = Math.max(1, Math.ceil(count / PAGE_SIZE));
         if (page > maxPage) {
-          const params = new URLSearchParams(searchParams);
-          if (maxPage <= 1) params.delete('page');
-          else params.set('page', String(maxPage));
-          setSearchParams(params, { replace: true });
+          // Reads the live URL, so unrelated keys (?guide, ?step, ?q) never re-run the load.
+          replaceSearchParams(setSearchParamsRef.current, (prev) => withParam(prev, 'page', maxPage <= 1 ? null : String(maxPage)));
           return;
         }
         setItems(rows);
         setTotalItems(count);
         if (scope === 'mine' && !debouncedQuery.trim() && !debouncedTag.trim() && !type && !starredOnly && !needsReview) {
           setOwnedLoaded(true);
-          setGuideOpen((current) => current ?? (count === 0));
+          offerGuide(count === 0);
           navRailExtras.updateCounts({ all: count });
         } else if (scope === 'templates' && !debouncedQuery.trim() && !debouncedTag.trim() && !type && !starredOnly && !needsReview) {
           navRailExtras.updateCounts({ templates: count });
@@ -526,7 +599,7 @@ export function GalleryPage({ me, baseUrl }: PageProps) {
         if (loadSeqRef.current === seq) setLoading(false);
       }
     },
-    [me, scope, debouncedQuery, type, debouncedTag, starredOnly, needsReview, selectedFolder, page, searchParams, setSearchParams, navRailExtras.updateCounts],
+    [me, scope, debouncedQuery, type, debouncedTag, starredOnly, needsReview, selectedFolder, page, navRailExtras.updateCounts, offerGuide],
   );
 
   useEffect(() => {
@@ -1193,12 +1266,20 @@ export function GalleryPage({ me, baseUrl }: PageProps) {
           <div className="mt-4 flex flex-wrap items-center gap-2">
             <button
               type="button"
-              className="inline-flex min-h-[36px] items-center border border-[var(--color-line)] bg-[var(--color-surface)] px-3 text-xs text-[var(--color-ink-soft)] hover:bg-[var(--color-surface-hover)] hover:text-[var(--color-ink)]"
+              className="guide-toggle"
               ref={guideToggle}
               aria-expanded={Boolean(guideOpen)}
               onClick={() => toggleGuide(!guideOpen)}
+              data-testid="getting-started-toggle"
             >
-              {guideOpen ? 'Hide guide' : 'Getting started'}
+              <span className="guide-toggle__icon" aria-hidden="true">
+                <Sparkles />
+              </span>
+              <span className="guide-toggle__text">
+                <span className="guide-toggle__label">{guideOpen ? 'Hide guide' : 'Getting started'}</span>
+                <span className="guide-toggle__sub">Connect an agent, publish, review and share</span>
+              </span>
+              <ArrowRight className="guide-toggle__arrow" aria-hidden="true" />
             </button>
           </div>
         ) : null}
@@ -1212,6 +1293,8 @@ export function GalleryPage({ me, baseUrl }: PageProps) {
               refresh={load}
               dismiss={() => { toggleGuide(false); guideToggle.current?.focus(); }}
               remember={() => toggleGuide(true)}
+              initialStep={guideInitialStep}
+              onStepChange={onGuideStep}
             />
           </Suspense>
         ) : null}

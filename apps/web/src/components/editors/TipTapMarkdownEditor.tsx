@@ -9,6 +9,7 @@ import { CalloutDecorations } from '../../lib/editorExtensions';
 import { deriveAnchor } from '../../lib/anchors';
 import { SlashCommandMenu, useSlashCommands } from './SlashCommandMenu';
 import { SelectionToolbar } from './SelectionToolbar';
+import '../viewers/doc-viewers.css';
 
 export interface TipTapMarkdownEditorProps {
   content: string;
@@ -156,7 +157,11 @@ export function TipTapMarkdownEditor({ content, onChange, readOnly = false, slug
       </div>
 
       {mode === 'wysiwyg' ? (
-        <EditorContent editor={editor} />
+        <div className="md-paper md-paper--editor md-paper--single">
+          <div className="md-paper__page">
+            <EditorContent editor={editor} />
+          </div>
+        </div>
       ) : (
         <textarea
           aria-label="Markdown source"

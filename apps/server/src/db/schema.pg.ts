@@ -21,6 +21,7 @@ export const users = pgTable('users', {
   lastSeenAt: bigint('last_seen_at', { mode: 'number' }),
   isOperator: boolean('is_operator').notNull().default(false),
   commentNotifications: boolean('comment_notifications').notNull().default(false),
+  deactivatedAt: bigint('deactivated_at', { mode: 'number' }),
 });
 
 export const userAliases = pgTable(

@@ -14,7 +14,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { link, lstat, open, rm, stat, type FileHandle } from 'node:fs/promises';
 import path from 'node:path';
 import { z } from 'zod';
-import { apiResponse } from './oauth-client.js';
+import { apiResponse, type ApiCredentials } from './cli-api.js';
 
 /** Maximum portable archive size accepted in either direction. */
 export const MAX_PORTABLE_BYTES = 25 * 1024 * 1024;
@@ -28,6 +28,8 @@ const ERROR_CODE_PATTERN = /^[a-z0-9_.-]{1,64}$/i;
 export interface PortableExportOptions {
   /** Destination file; must not exist yet. */
   out: string;
+  /** Credential override (`--token`/`--url`), or the saved OAuth profile when omitted. */
+  credentials?: ApiCredentials;
   /** Include version history as archive records (requires `curio:read` history access). */
   history?: boolean;
   /** Include comments as archive records (covered by `curio:read`). */
@@ -195,14 +197,18 @@ export async function runExport(slug: string, options: PortableExportOptions): P
   }
   await assertFreshTarget(options.out);
 
-  const response = await apiResponse(`/api/v1/artifacts/${encodeURIComponent(slug)}/portable`, {
-    method: 'POST',
-    headers: { accept: ZIP_CONTENT_TYPE, 'content-type': 'application/json' },
-    body: JSON.stringify({
-      include_history: options.history === true,
-      include_comments: options.comments === true,
-    }),
-  });
+  const response = await apiResponse(
+    `/api/v1/artifacts/${encodeURIComponent(slug)}/portable`,
+    {
+      method: 'POST',
+      headers: { accept: ZIP_CONTENT_TYPE, 'content-type': 'application/json' },
+      body: JSON.stringify({
+        include_history: options.history === true,
+        include_comments: options.comments === true,
+      }),
+    },
+    options.credentials,
+  );
   if (!response.ok) {
     throw new Error(await failureMessage(response, `Export of "${slug}" failed`));
   }
@@ -273,20 +279,24 @@ async function readArchive(file: string): Promise<Buffer> {
  */
 export async function runImport(
   file: string,
-  options: { json?: boolean } = {},
+  options: { json?: boolean; credentials?: ApiCredentials } = {},
 ): Promise<string> {
   if (!file?.trim()) throw new Error('Usage: curio-mcp import <file> [--json]');
   const archive = await readArchive(file);
 
-  const response = await apiResponse('/api/v1/artifacts/import', {
-    method: 'POST',
-    headers: {
-      accept: 'application/json',
-      'content-type': ZIP_CONTENT_TYPE,
-      'content-length': String(archive.length),
+  const response = await apiResponse(
+    '/api/v1/artifacts/import',
+    {
+      method: 'POST',
+      headers: {
+        accept: 'application/json',
+        'content-type': ZIP_CONTENT_TYPE,
+        'content-length': String(archive.length),
+      },
+      body: archive,
     },
-    body: archive,
-  });
+    options.credentials,
+  );
   if (response.status !== 201) {
     throw new Error(await failureMessage(response, 'Import failed'));
   }

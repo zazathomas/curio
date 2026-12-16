@@ -1,4 +1,5 @@
 import { SRCDOC_HOST_PATH } from '../lib/sandboxMount';
+import { CopyLinkButton } from './ui/CopyLinkButton';
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, type RefObject } from 'react';
 import { ApiError, api } from '../lib/api';
 import {
@@ -264,6 +265,7 @@ export function BrowserChecks({
             <span aria-hidden="true" className={`h-1.5 w-1.5 ${TONE_DOT[tone]}`} />
             {view ? (view.enabled ? `Latest: ${checkStatusLabel(status).toLowerCase()}` : 'Disabled') : 'Unavailable'}
           </span>
+          <CopyLinkButton testId="checks-copy-link" />
           <button type="button" onClick={onClose} className={CHECK_SECONDARY} data-testid="checks-close">
             Back to preview
           </button>

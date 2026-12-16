@@ -234,6 +234,11 @@ export class ArtifactService {
     return this.reads.get(actor, slug, options);
   }
 
+  /** Gallery-identical thumbnail summary for one artifact (Share view preview; web only). */
+  preview(actor: Actor, slug: string): ReturnType<ArtifactReads['preview']> {
+    return this.reads.preview(actor, slug);
+  }
+
   list(actor: Actor, query: ListQuery): Promise<{ items: ArtifactSummaryRow[]; nextCursor: string | null; total?: number }> {
     return this.reads.list(actor, query);
   }

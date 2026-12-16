@@ -914,3 +914,7 @@
     min-width: 44px;
   }
 }
+
+.review-view__link {
+  margin-left: auto;
+}

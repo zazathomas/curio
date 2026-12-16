@@ -85,7 +85,11 @@ function scimError(c: Context<AppEnv>, status: 400 | 401 | 403 | 404 | 409, deta
   );
 }
 
-function userResource(user: { id: string; email: string; displayName: string | null }, baseUrl: string): Record<string, unknown> {
+/** `active` mirrors the durable deactivation flag, so an IdP sees the state it requested. */
+function userResource(
+  user: { id: string; email: string; displayName: string | null; deactivatedAt: number | null },
+  baseUrl: string,
+): Record<string, unknown> {
   return {
     schemas: [SCIM_USER_SCHEMA],
     id: user.id,
@@ -94,7 +98,7 @@ function userResource(user: { id: string; email: string; displayName: string | n
     name: { formatted: user.displayName ?? user.email },
     displayName: user.displayName ?? user.email,
     emails: [{ value: user.email, primary: true }],
-    active: true,
+    active: user.deactivatedAt === null,
     meta: { resourceType: 'User', location: `${baseUrl}/scim/v2/Users/${user.id}` },
   };
 }
@@ -347,6 +351,20 @@ export function scimRoutes(deps: ScimDeps): Hono<AppEnv> {
     };
   };
 
+  /** `active: true`: clear the durable flag and audit the transition (RFC 7643 §4.1.1). */
+  const reactivate = async (actor: Actor, user: { id: string; email: string; deactivatedAt: number | null }) => {
+    if (user.deactivatedAt === null) return;
+    await deps.repo.setUserDeactivatedAt(user.id, null);
+    await recordAudit(deps.repo, {
+      ts: Date.now(),
+      actorType: 'agent',
+      actorId: actor.tokenId,
+      action: 'scim.user_reactivated',
+      targetEmail: user.email,
+      details: { user_id: user.id },
+    });
+  };
+
   app.get('/scim/v2/ServiceProviderConfig', async (c) => {
     const actor = await authenticate(c);
     if (actor instanceof Response) return actor;
@@ -414,7 +432,8 @@ export function scimRoutes(deps: ScimDeps): Hono<AppEnv> {
       details: { external_id: parsed.data.externalId ?? null },
     });
     if (parsed.data.active === false) await deps.admin.deactivate(actor, user.id);
-    return c.json(userResource(user, deps.baseUrl), 201);
+    const stored = await deps.repo.findUserById(user.id);
+    return c.json(userResource(stored ?? user, deps.baseUrl), 201);
   });
 
   app.put('/scim/v2/Users/:id', async (c) => {
@@ -426,10 +445,11 @@ export function scimRoutes(deps: ScimDeps): Hono<AppEnv> {
     if (!parsed.success) return scimError(c, 400, 'Invalid SCIM user payload.', 'invalidValue');
     if (parsed.data.active === false) {
       await deps.admin.deactivate(actor, user.id);
-      return c.json(userResource(user, deps.baseUrl));
-    }
-    if (parsed.data.displayName || parsed.data.name?.formatted) {
-      await deps.repo.updateUserDisplayName(user.id, parsed.data.displayName ?? parsed.data.name?.formatted ?? null);
+    } else {
+      if (parsed.data.active === true) await reactivate(actor, user);
+      if (parsed.data.displayName || parsed.data.name?.formatted) {
+        await deps.repo.updateUserDisplayName(user.id, parsed.data.displayName ?? parsed.data.name?.formatted ?? null);
+      }
     }
     const updated = await deps.repo.findUserById(user.id);
     return c.json(userResource(updated ?? user, deps.baseUrl));
@@ -443,11 +463,12 @@ export function scimRoutes(deps: ScimDeps): Hono<AppEnv> {
     const parsed = scimPatchSchema.safeParse(await c.req.json().catch(() => ({})));
     if (!parsed.success) return scimError(c, 400, 'Invalid SCIM PatchOp payload.', 'invalidSyntax');
     const operations = parsed.data.Operations ?? parsed.data.operations ?? [];
-    let deactivate = false;
+    // `null` means no operation touched `active`; the last one wins, as for any PATCH.
+    let active: boolean | null = null;
     for (const operation of operations) {
       const path = (operation.path ?? '').toLowerCase();
       if (path === 'active' && operation.op !== 'remove') {
-        deactivate = operation.value === false || operation.value === 'false';
+        active = operation.value !== false && operation.value !== 'false';
       } else if (path === 'username' && typeof operation.value === 'string') {
         const next = operation.value.trim().toLowerCase();
         if (next !== user.email) {
@@ -459,7 +480,8 @@ export function scimRoutes(deps: ScimDeps): Hono<AppEnv> {
         await deps.repo.updateUserDisplayName(user.id, operation.value);
       }
     }
-    if (deactivate) await deps.admin.deactivate(actor, user.id);
+    if (active === false) await deps.admin.deactivate(actor, user.id);
+    if (active === true) await reactivate(actor, user);
     const updated = await deps.repo.findUserById(user.id);
     return c.json(userResource(updated ?? user, deps.baseUrl));
   });

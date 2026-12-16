@@ -1903,3 +1903,98 @@
     transition: none;
   }
 }
+
+/* Getting started entry point: an accent-tinted card button, easy to spot in both themes. */
+.guide-toggle {
+  display: inline-flex;
+  max-width: 100%;
+  align-items: center;
+  gap: 12px;
+  padding: 9px 14px 9px 10px;
+  border: 1px solid color-mix(in srgb, var(--color-primary) 45%, var(--color-line));
+  border-radius: var(--radius-card);
+  background: linear-gradient(120deg, color-mix(in srgb, var(--color-primary) 14%, var(--color-surface)) 0%, var(--color-surface) 75%);
+  color: var(--color-ink);
+  text-align: left;
+  box-shadow: 0 1px 0 color-mix(in srgb, var(--color-primary) 12%, transparent);
+  transition:
+    border-color 0.15s ease,
+    box-shadow 0.15s ease,
+    transform 0.15s ease;
+}
+
+.guide-toggle:hover {
+  border-color: var(--color-primary);
+  box-shadow: 0 6px 18px color-mix(in srgb, var(--color-primary) 18%, transparent);
+  transform: translateY(-1px);
+}
+
+.guide-toggle:focus-visible {
+  outline: 2px solid var(--color-accent);
+  outline-offset: 2px;
+}
+
+.guide-toggle__icon {
+  display: grid;
+  width: 32px;
+  height: 32px;
+  flex: none;
+  place-items: center;
+  border-radius: var(--radius-control);
+  background: var(--color-primary);
+  color: var(--color-on-primary);
+}
+
+.guide-toggle__icon svg {
+  width: 16px;
+  height: 16px;
+}
+
+.guide-toggle__text {
+  display: flex;
+  min-width: 0;
+  flex-direction: column;
+}
+
+.guide-toggle__label {
+  font-size: 13.5px;
+  font-weight: 650;
+  letter-spacing: -0.01em;
+}
+
+.guide-toggle__sub {
+  overflow: hidden;
+  color: var(--color-muted);
+  font-size: 12px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.guide-toggle__arrow {
+  width: 16px;
+  height: 16px;
+  flex: none;
+  color: var(--color-primary);
+  transition: transform 0.15s ease;
+}
+
+.guide-toggle:hover .guide-toggle__arrow {
+  transform: translateX(2px);
+}
+
+:root[data-theme='high-contrast'] .guide-toggle {
+  border: 2px solid #000000;
+  background: #ffffff;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .guide-toggle,
+  .guide-toggle__arrow {
+    transition: none;
+  }
+
+  .guide-toggle:hover,
+  .guide-toggle:hover .guide-toggle__arrow {
+    transform: none;
+  }
+}

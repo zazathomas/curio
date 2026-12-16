@@ -112,7 +112,7 @@ test.describe('Task board artifact (application/vnd.curio.board+json)', () => {
     await page.getByTestId('board-add-card-todo').click();
     await page.getByTestId('board-new-card-title-todo').fill('Write deployment runbook');
     await page.getByTestId('board-new-card-assignee-todo').fill('@pi-docs');
-    await page.getByRole('button', { name: 'Add', exact: true }).click();
+    await page.getByTestId('board-new-card-submit').click();
     await expect(page.getByText('Write deployment runbook')).toBeVisible();
     // Drag card-sec into the Done column and confirm both the new card and drag move persist across reload.
     await page.getByTestId('board-card-card-sec').dragTo(page.getByTestId('board-column-done'));

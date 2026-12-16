@@ -33,6 +33,7 @@ function actorFor(userId: string, email: string): Actor {
       lastSeenAt: null,
       isOperator: false,
       commentNotifications: false,
+      deactivatedAt: null,
     },
     via: 'web',
     clientName: 'web',

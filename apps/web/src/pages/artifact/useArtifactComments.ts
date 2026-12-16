@@ -23,6 +23,8 @@ export interface ArtifactCommentsInput {
 
 export interface ArtifactCommentsState {
   comments: CommentView[];
+  /** Mark a proposal the review view selected itself, so its `?proposal=` mirror is not a new link. */
+  acknowledgeProposalLink: (slug: string, proposalId: string | null) => void;
   setComments: Dispatch<SetStateAction<CommentView[]>>;
   linkedThread: CommentView[];
   /** The loaded page merged with the thread a link fetched, gated by `commentsAvailable`. */
@@ -165,8 +167,14 @@ export function useArtifactComments(input: ArtifactCommentsInput): ArtifactComme
     setFocusCommentId(null);
   }, [commentsAvailable]);
 
+  /** The review view selected this proposal itself: its `?proposal=` mirror is not a new link. */
+  const acknowledgeProposalLink = useCallback((slug: string, proposalId: string | null): void => {
+    if (proposalId) handledTargetRef.current = `${slug}:proposal:${proposalId}`;
+  }, []);
+
   return {
     comments,
+    acknowledgeProposalLink,
     setComments,
     linkedThread,
     allComments,

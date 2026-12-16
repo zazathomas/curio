@@ -498,8 +498,10 @@ describe('artifact page exact review links', () => {
 
   it('preserves the existing unqualified drawer entry points', () => {
     // `?proposals=1` from agent tool results still opens the drawer on its default selection.
-    expect(page).toContain("if (searchParams.get('proposals') !== '1') return;");
-    expect(page).toMatch(/useEffect\(\(\) => \{\s*if \(searchParams\.get\('proposals'\) !== '1'\) return;[\s\S]{0,300}next\.delete\('proposals'\);[\s\S]{0,120}setProposalsOpen\(true\);\s*\}, \[searchParams, setSearchParams\]\);/);
+    // (now read with every other view by readArtifactLink and rewritten to ?view=review).
+    const links = read('src/lib/deepLinks.ts');
+    expect(links).toContain("if (!view && search.get('proposals') === '1') view = 'review';");
+    expect(page).toMatch(/const link = readArtifactLink\(new URLSearchParams\(window\.location\.search\)\);\s*if \(link\.view === 'review'\) setProposalsOpen\(true\);/);
     // Toolbar "Proposals", "Propose edit" (desktop and the mobile menu), and the activity drawer.
     const proposalsButton = between(page, 'testId="proposals-button"', '/>');
     expect(proposalsButton).toContain('disabled={artifact.public}');
@@ -550,7 +552,8 @@ describe('proposals drawer linked proposal', () => {
     expect(drawer).toContain('if (targetProposalId) setSelected(targetProposalId);');
     // The same request that renders the diff also supplies the target's metadata and tab.
     expect(drawer).toContain('if (selected === pinnedIdRef.current) pinResolved(result.proposal);');
-    expect(drawer).toContain('const tab = proposalTabFor(proposal.status);');
+    // A linked proposal lands under its own status tab, unless the All tab (which lists it) is open.
+    expect(drawer).toContain("const tab = status === 'all' ? 'all' : proposalTabFor(proposal.status);");
     expect(drawer).toContain('setStatus((current) => (current === tab ? current : tab));');
   });
 
