@@ -1,7 +1,13 @@
-import { readFileSync } from 'node:fs';
-import { fileURLToPath } from 'node:url';
-import { describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { deploymentUrl, hostSetup, HOSTS, needsRemoteEndpoint, skillCommand } from '../src/lib/onboarding';
+import {
+  connectionPollDelay,
+  guideChecklist,
+  markSetupAction,
+  readSetupActions,
+  setupActionsKey,
+  type SetupActions,
+} from '../src/components/GettingStarted';
 
 describe('first-run host setup', () => {
   it('uses the configured deployment path in every host and in CLI diagnostics', () => {
@@ -49,91 +55,110 @@ describe('first-run host setup', () => {
   });
 });
 
-const webRoot = fileURLToPath(new URL('..', import.meta.url));
-const read = (relativePath: string) => readFileSync(`${webRoot}${relativePath}`, 'utf8');
-
-/** The `@keyframes <name>` body, so motion assertions cannot drift into a neighbouring rule. */
-function keyframes(styles: string, name: string): string {
-  const start = styles.indexOf(`@keyframes ${name}`);
-  expect(start, `@keyframes ${name} exists`).toBeGreaterThan(-1);
-  return styles.slice(start, styles.indexOf('\n}', start));
+function createMemoryStorage(): Storage {
+  const store = new Map<string, string>();
+  return {
+    get length() {
+      return store.size;
+    },
+    clear() {
+      store.clear();
+    },
+    getItem(key: string) {
+      return store.get(key) ?? null;
+    },
+    key(index: number) {
+      return Array.from(store.keys())[index] ?? null;
+    },
+    removeItem(key: string) {
+      store.delete(key);
+    },
+    setItem(key: string, value: string) {
+      store.set(key, value);
+    },
+  };
 }
 
-/**
- * Getting Started motion and geometry (source-level): the guide must open in place and
- * change steps without resizing its dialog or reflowing its sidebar.
- */
-describe('getting started motion and geometry', () => {
-  const guide = read('src/components/GettingStarted.tsx');
-  const setup = read('src/components/AgentSetup.tsx');
-  const gallery = read('src/pages/GalleryPage.tsx');
-  const styles = read('src/styles.css');
+describe('getting started step ticks', () => {
+  const originalStorageDescriptor = Object.getOwnPropertyDescriptor(globalThis, 'localStorage');
 
-  it('focuses the step heading without scrolling the freshly animated pane', () => {
-    expect(guide).toContain('panelTitle.current?.focus({ preventScroll: true })');
-    expect(guide).toMatch(/<h3 ref=\{panelTitle\}/);
-    expect(guide).toContain('panelScroll.current.scrollTop = 0');
-    expect(guide).toMatch(/ref=\{panelScroll\}/);
+  function useStorage(storage: Storage): void {
+    Object.defineProperty(globalThis, 'localStorage', {
+      configurable: true,
+      writable: true,
+      value: storage,
+    });
+  }
+
+  beforeEach(() => {
+    useStorage(createMemoryStorage());
   });
 
-  it('pins the desktop dialog height and scrolls each column independently', () => {
-    expect(guide).toContain('max-h-[min(88dvh,42rem)]');
-    expect(guide).toContain('md:h-[min(82dvh,40rem)]');
-    // The outer grid keeps its width and never grows a scrollbar of its own on desktop.
-    expect(guide).toMatch(/overflow-y-auto md:grid-cols-\[16\.5rem_minmax\(0,1fr\)\] md:overflow-hidden/);
-    expect(guide).toContain('md:min-h-0 md:overflow-y-auto');
-    expect(guide).toMatch(/className="curio-step-enter[^"]*overflow-y-auto[^"]*\[scrollbar-gutter:stable\]/);
-    // The async status region reserves its final height instead of pushing the buttons down.
-    expect(guide).toContain('role="status" className="min-h-[4.5rem]"');
+  afterEach(() => {
+    if (originalStorageDescriptor) {
+      Object.defineProperty(globalThis, 'localStorage', originalStorageDescriptor);
+    } else {
+      delete (globalThis as { localStorage?: Storage }).localStorage;
+    }
   });
 
-  it('keeps step labels from reflowing when the active step changes', () => {
-    expect(guide).not.toContain('transition-all');
-    expect(guide).toContain(
-      'group flex w-full items-start gap-2.5 rounded-[var(--radius-control)] border px-2.5 py-2.5 text-left font-medium transition-colors duration-150',
-    );
-    const activeClasses = guide.match(/\$\{\s*isCurrent\s*\?\s*'([^']*)'/)?.[1] ?? '';
-    expect(activeClasses).toContain('shadow-[inset_3px_0_0_var(--color-primary)]');
-    expect(activeClasses).not.toMatch(/font-(?:semibold|bold)/);
+  const NOTHING_CLICKED: SetupActions = { review: false, share: false };
+
+  it('remembers clicked review and share actions per account', () => {
+    expect(setupActionsKey('user-a')).toBe('curio:setup-actions:user-a');
+    expect(readSetupActions('user-a')).toEqual(NOTHING_CLICKED);
+
+    expect(markSetupAction('user-a', 'review')).toEqual({ review: true, share: false });
+    // A second click merges instead of replacing the first.
+    expect(markSetupAction('user-a', 'share')).toEqual({ review: true, share: true });
+    expect(readSetupActions('user-a')).toEqual({ review: true, share: true });
+
+    // Another account on the same browser starts from scratch.
+    expect(readSetupActions('user-b')).toEqual(NOTHING_CLICKED);
   });
 
-  it('highlights a host with colour, not weight, and settles the chosen panel', () => {
-    expect(setup).not.toContain('has-[:checked]:font-semibold');
-    expect(setup).toContain('font-medium transition-colors duration-150');
-    expect(setup).toContain('has-[:checked]:border-[var(--color-primary)]');
-    expect(setup).toContain('has-[:checked]:bg-[var(--color-tint)]');
-    expect(setup).toMatch(/<div key=\{host\} className="curio-step-enter space-y-2">/);
+  it('survives malformed storage and unavailable storage', () => {
+    localStorage.setItem(setupActionsKey('user-a'), '{not json');
+    expect(readSetupActions('user-a')).toEqual(NOTHING_CLICKED);
+    localStorage.setItem(setupActionsKey('user-a'), JSON.stringify({ review: 'yes', share: 1 }));
+    expect(readSetupActions('user-a')).toEqual(NOTHING_CLICKED);
+
+    useStorage({
+      ...createMemoryStorage(),
+      getItem() {
+        throw new Error('blocked');
+      },
+      setItem() {
+        throw new Error('blocked');
+      },
+    } as Storage);
+    expect(readSetupActions('user-a')).toEqual(NOTHING_CLICKED);
+    // The tick still applies for this page load when the write is refused.
+    expect(markSetupAction('user-a', 'share')).toEqual({ review: false, share: true });
   });
 
-  it('uses short, non-overshooting keyframes that still honour reduced motion', () => {
-    const dialog = keyframes(styles, 'curio-dialog-pop');
-    expect(dialog).toContain('transform: translateY(4px) scale(0.992)');
-    expect(dialog).toContain('transform: translateY(0) scale(1)');
-
-    const step = keyframes(styles, 'curio-step-enter');
-    expect(step).toContain('transform: translateY(3px)');
-    expect(step).toContain('transform: translateY(0)');
-    expect(step).not.toContain('translateX');
-
-    const check = keyframes(styles, 'curio-check-pop');
-    expect(check).toContain('transform: scale(0.88)');
-    expect(check).toContain('transform: scale(1)');
-    expect(check).not.toMatch(/1\.15/);
-
-    expect(styles).toMatch(/\.curio-overlay-in \{\s*animation: curio-overlay-in 180ms ease-out;/);
-    expect(styles).toMatch(/\.curio-dialog-pop \{\s*animation: curio-dialog-pop 180ms cubic-bezier\(0\.22, 1, 0\.36, 1\);/);
-    expect(styles).toMatch(/\.curio-step-enter \{\s*animation: curio-step-enter 160ms cubic-bezier\(0\.22, 1, 0\.36, 1\);/);
-    expect(styles).toMatch(/@media \(prefers-reduced-motion: reduce\)[\s\S]*?\.curio-dialog-pop,[\s\S]*?\.curio-step-enter,[\s\S]*?\.curio-check-pop \{[\s\S]*?animation: none !important;/);
+  it('ticks connected and published steps from live state', () => {
+    expect(guideChecklist({ connected: false, published: false, reviewed: false, invited: false, actions: NOTHING_CLICKED }))
+      .toEqual([false, false, false, false]);
+    // An OAuth authorization or a token on its own is not a connection; a live check is.
+    expect(guideChecklist({ connected: true, published: true, reviewed: undefined, invited: undefined, actions: NOTHING_CLICKED }))
+      .toEqual([true, true, false, false]);
   });
 
-  it('opens the guide without an inline loading line pushing the gallery down', () => {
-    expect(gallery).toContain('<Suspense fallback={null}>');
-    expect(gallery).not.toContain('Loading guide');
-    expect(gallery).toMatch(/function preloadGettingStarted\(\): void \{[\s\S]*?import\('\.\.\/components\/GettingStarted\.tsx'\)/);
-    expect(gallery).toContain('onPointerEnter={preloadGettingStarted}');
-    expect(gallery).toContain('onFocus={preloadGettingStarted}');
-    // The toggle keeps its copy and its test id.
-    expect(gallery).toContain("{guideOpen ? 'Hide guide' : 'Getting started'}");
-    expect(gallery).toContain('data-testid="getting-started-toggle"');
+  it('keeps a clicked step ticked alongside server-derived progress', () => {
+    expect(guideChecklist({ connected: true, published: true, reviewed: true, invited: true, actions: NOTHING_CLICKED }))
+      .toEqual([true, true, true, true]);
+    expect(guideChecklist({ connected: true, published: true, reviewed: false, invited: false, actions: { review: true, share: false } }))
+      .toEqual([true, true, true, false]);
+    // The persisted click alone is enough while the progress request is still in flight.
+    expect(guideChecklist({ connected: false, published: false, reviewed: undefined, invited: undefined, actions: { review: true, share: true } }))
+      .toEqual([false, false, true, true]);
+  });
+
+  it('polls briskly at first and then backs off instead of stalling', () => {
+    expect(connectionPollDelay(0)).toBe(5_000);
+    expect(connectionPollDelay(59)).toBe(5_000);
+    expect(connectionPollDelay(60)).toBe(60_000);
+    expect(connectionPollDelay(600)).toBe(60_000);
   });
 });

@@ -30,6 +30,8 @@ async function issueToken(
   scopes: string[],
   /** Artifact-scoped sub-token allowlist (AI-3); omit for an unrestricted token. */
   artifactScope?: string[],
+  /** Explicit epoch-ms expiry (defaults to none), for revocation/expiry coverage. */
+  expiresAt: number | null = null,
 ): Promise<string> {
   const token = `curio_${Math.random().toString(16).slice(2, 10)}_${Math.random().toString(36).slice(2, 20)}`;
   const record: ApiToken = {
@@ -44,7 +46,7 @@ async function issueToken(
     oauthClientId: null,
     createdAt: Date.now(),
     lastUsedAt: null,
-    expiresAt: null,
+    expiresAt,
     revokedAt: null,
   };
   await h.repo.insertToken(record);
@@ -209,34 +211,57 @@ async function seedOwnedRange(h: Harness, ownerId: string, prefix: string, total
 }
 
 describe('MCP server (AI-1..AI-8)', () => {
-  it('reports only recent MCP identity checks for the browser account and live credential', async () => {
+  it('reports a live MCP connection for the checked credential, never for token creation', async () => {
     const h = harness = await createHarness();
     const owner = await signIn(h, 'setup@example.com');
     const other = await signIn(h, 'other@example.com');
     const path = '/api/v1/tokens/connection';
     const check = (cookie: string) => jsonRequest(h.app, path, { headers: { cookie: `curio_session=${cookie}` } });
-    // Another active token has write permission, but it did not perform the check.
+    // A sibling credential already has write scope, but minting tokens is not a connection.
     await issueToken(h, owner.userId, ['curio:read', 'curio:write']);
     const token = await issueToken(h, owner.userId, ['curio:read']);
-    const headers = { authorization: `Bearer ${token}` };
-    expect((await jsonRequest(h.app, path, { headers })).status).toBe(403);
-    const session = await openSession(h, token);
-    await rpc(h, token, 'tools/list', {}, session);
+    expect((await jsonRequest(h.app, path, { headers: { authorization: `Bearer ${token}` } })).status).toBe(403);
     expect((await check(owner.cookie)).body).toEqual({ oauth_authorized: false, check: null });
-    const result = await call(h, token, session, 'curio_whoami');
-    expect(result.isError).toBe(false);
+
+    // The initialize handshake is real agent traffic, so it counts before `curio_whoami`.
+    const session = await openSession(h, token);
     const status = await check(owner.cookie);
     expect(status.headers.get('cache-control')).toContain('no-store');
+    // `can_create` stays tied to the credential that connected, not the sibling write token.
     expect(status.body).toEqual({ oauth_authorized: false, check: { method: 'static', at: expect.any(Number), can_create: false } });
+    // Another signed-in account never sees this user's connection state.
     expect((await check(other.cookie)).body).toEqual({ oauth_authorized: false, check: null });
+
     const row = await h.repo.findTokenByHash(hashToken(token));
-    await h.repo.recordMcpCheck(owner.userId, row!.id, Date.now() - 601_000);
+    const stale = Date.now() - 601_000;
+    await h.repo.recordMcpCheck(owner.userId, row!.id, stale);
     expect((await check(owner.cookie)).body).toEqual({ oauth_authorized: false, check: null });
-    await call(h, token, session, 'curio_whoami');
+    // Tool discovery and tool calls on the existing session count too.
+    expect((await rpc(h, token, 'tools/list', {}, session)).status).toBe(200);
+    expect((await check(owner.cookie)).body).toMatchObject({ check: { method: 'static', can_create: false } });
+    await h.repo.recordMcpCheck(owner.userId, row!.id, stale);
+    expect((await call(h, token, session, 'curio_whoami')).isError).toBe(false);
+    expect((await check(owner.cookie)).body).toMatchObject({ check: { method: 'static' } });
+
+    // Revocation clears the connection immediately.
     await h.repo.revokeToken(owner.userId, row!.id, Date.now());
     expect((await check(owner.cookie)).body).toEqual({ oauth_authorized: false, check: null });
+
+    // An expired credential neither authenticates nor overwrites the record.
+    const expired = await issueToken(h, owner.userId, ['curio:read'], undefined, Date.now() - 1_000);
+    const expiredRow = await h.repo.findTokenByHash(hashToken(expired));
+    await h.repo.recordMcpCheck(owner.userId, expiredRow!.id, Date.now());
+    const denied = await rpc(h, expired, 'initialize', {
+      protocolVersion: '2025-06-18',
+      capabilities: {},
+      clientInfo: { name: 'expired', version: '1.0.0' },
+    });
+    expect(denied.status).toBe(401);
+    expect((await check(owner.cookie)).body).toEqual({ oauth_authorized: false, check: null });
+
+    // An artifact-restricted credential connects but still may not create artifacts.
     const restricted = await issueToken(h, owner.userId, ['curio:read', 'curio:write'], ['existing-artifact']);
-    await call(h, restricted, await openSession(h, restricted), 'curio_whoami');
+    await openSession(h, restricted);
     expect((await check(owner.cookie)).body).toMatchObject({ check: { can_create: false } });
   });
 
