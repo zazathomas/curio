@@ -8,7 +8,7 @@
  */
 
 import type { Actor } from '../context.js';
-import type { Group, GroupSource } from '../db/types.js';
+import type { Group, GroupSource, User } from '../db/types.js';
 import type { Repo } from '../db/repo.js';
 import type { Logger } from '../logger.js';
 import type { Broker } from './broker.js';
@@ -54,6 +54,31 @@ function view(group: Group, memberCount: number): GroupView {
 }
 
 export const GROUP_NAME_PATTERN = /^[a-z0-9][a-z0-9 _.-]{0,63}$/i;
+
+function isUniqueConstraintError(error: unknown): boolean {
+  if (typeof error !== 'object' || error === null) return false;
+  const code = (error as { code?: unknown }).code;
+  if (code === 'SQLITE_CONSTRAINT_UNIQUE' || code === '23505') return true;
+  if (typeof code === 'string' && code.startsWith('SQLITE_CONSTRAINT')) {
+    const message = (error as { message?: unknown }).message;
+    return typeof message === 'string' && /UNIQUE/i.test(message);
+  }
+  return false;
+}
+
+export interface SyncOidcMembershipsResult {
+  created: string[];
+  added: string[];
+  removed: string[];
+  skippedConflicts: number;
+  revokedStreams: number;
+}
+
+export interface SyncOidcMembershipsMeta {
+  ip?: string | null;
+  userAgent?: string | null;
+  sessionId?: string | null;
+}
 
 export function normalizeGroupName(input: string): string {
   const name = input.trim();
@@ -269,6 +294,154 @@ export class GroupService {
     return revoked;
   }
 
+  /**
+   * Reconcile one user's OIDC group memberships on login. Only `source: 'oidc'` groups and
+   * memberships are touched: local/SCIM/plugin groups are never hijacked or mutated, and
+   * pre-created `oidc` groups let operators share before a member's first sign-in.
+   */
+  async syncOidcMemberships(
+    user: User,
+    matchedGroupNames: readonly string[],
+    meta: SyncOidcMembershipsMeta = {},
+  ): Promise<SyncOidcMembershipsResult> {
+    const result: SyncOidcMembershipsResult = {
+      created: [],
+      added: [],
+      removed: [],
+      skippedConflicts: 0,
+      revokedStreams: 0,
+    };
+    const desiredNames: string[] = [];
+    const seenNames = new Set<string>();
+    for (const raw of matchedGroupNames) {
+      const name = raw.trim();
+      if (name.length === 0 || !GROUP_NAME_PATTERN.test(name)) continue;
+      const key = name.toLowerCase();
+      if (seenNames.has(key)) continue;
+      seenNames.add(key);
+      desiredNames.push(name);
+    }
+
+    const existing = await this.deps.repo.findGroupsByNames(desiredNames);
+    const existingByKey = new Map(existing.map((group) => [group.name.trim().toLowerCase(), group]));
+    const targetGroups: Group[] = [];
+
+    for (const name of desiredNames) {
+      const key = name.toLowerCase();
+      const found = existingByKey.get(key);
+      if (found) {
+        if (found.source !== 'oidc') {
+          result.skippedConflicts += 1;
+          this.deps.logger.warn('oidc_group_source_conflict', {
+            groupId: found.id,
+            existingSource: found.source,
+          });
+          continue;
+        }
+        targetGroups.push(found);
+        continue;
+      }
+
+      const now = Date.now();
+      const group: Group = {
+        id: uuid(),
+        name,
+        externalId: null,
+        source: 'oidc',
+        createdAt: now,
+        updatedAt: now,
+      };
+      try {
+        await this.deps.repo.insertGroup(group);
+      } catch (error) {
+        if (!isUniqueConstraintError(error)) throw error;
+        // Another login (or admin request) created the group first. Re-check the source so a
+        // race into a local/SCIM/plugin group is treated as a conflict rather than a hijack.
+        const raced = await this.deps.repo.findGroupByName(name);
+        if (!raced) throw error;
+        if (raced.source !== 'oidc') {
+          result.skippedConflicts += 1;
+          this.deps.logger.warn('oidc_group_source_conflict', {
+            groupId: raced.id,
+            existingSource: raced.source,
+          });
+          continue;
+        }
+        existingByKey.set(key, raced);
+        targetGroups.push(raced);
+        continue;
+      }
+      existingByKey.set(key, group);
+      targetGroups.push(group);
+      result.created.push(group.name);
+      await this.systemAudit(
+        user,
+        'group.created',
+        { group: group.name, source: 'oidc' },
+        meta,
+      );
+    }
+
+    const desiredIds = new Set(targetGroups.map((group) => group.id));
+    const currentOidc = (await this.deps.repo.listGroupsForUser(user.id)).filter(
+      (group) => group.source === 'oidc',
+    );
+    const currentOidcIds = new Set(currentOidc.map((group) => group.id));
+
+    for (const group of targetGroups) {
+      if (currentOidcIds.has(group.id)) continue;
+      const inserted = await this.deps.repo.addGroupMember({
+        groupId: group.id,
+        userId: user.id,
+        addedAt: Date.now(),
+      });
+      if (!inserted) continue;
+      result.added.push(group.name);
+      await this.systemAudit(
+        user,
+        'group.member_added',
+        { group: group.name, target_email: user.email, source: 'oidc' },
+        meta,
+      );
+    }
+
+    for (const group of currentOidc) {
+      if (desiredIds.has(group.id)) continue;
+      const existingMember = await this.deps.repo.findGroupMember(group.id, user.id);
+      const removed = await this.deps.repo.removeGroupMember(group.id, user.id);
+      if (!removed) continue;
+      let revoked = 0;
+      try {
+        revoked = await this.revokeGroupAccess(group.id, [user.id]);
+      } catch (error) {
+        // Keep the stale membership retryable if stream revocation fails after the delete.
+        await this.deps.repo
+          .addGroupMember({
+            groupId: group.id,
+            userId: user.id,
+            addedAt: existingMember?.addedAt ?? Date.now(),
+          })
+          .catch(() => undefined);
+        throw error;
+      }
+      result.removed.push(group.name);
+      result.revokedStreams += revoked;
+      await this.systemAudit(
+        user,
+        'group.member_removed',
+        {
+          group: group.name,
+          target_email: user.email,
+          source: 'oidc',
+          revoked_streams: revoked,
+        },
+        meta,
+      );
+    }
+
+    return result;
+  }
+
   /** Offboarding/SCIM deactivation: drop every membership, then revoke live access. */
   async removeAllMemberships(actor: Actor, userId: string): Promise<{ groups: number; revoked_streams: number }> {
     const memberships = await this.deps.repo.listGroupsForUser(userId);
@@ -281,6 +454,24 @@ export class GroupService {
       await this.audit(actor, 'group.memberships_cleared', { user_id: userId, groups: memberships.length });
     }
     return { groups: memberships.length, revoked_streams: revoked };
+  }
+
+  private async systemAudit(
+    user: User,
+    action: string,
+    details: Record<string, unknown>,
+    meta: SyncOidcMembershipsMeta,
+  ): Promise<void> {
+    await recordAudit(this.deps.repo, {
+      ts: Date.now(),
+      actorType: 'system',
+      actorId: user.id,
+      action,
+      ip: meta.ip ?? null,
+      userAgent: meta.userAgent ?? null,
+      sessionId: meta.sessionId ?? null,
+      details,
+    });
   }
 
   private async audit(actor: Actor, action: string, details: Record<string, unknown>): Promise<void> {

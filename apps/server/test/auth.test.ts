@@ -158,6 +158,51 @@ describe('OIDC_REQUIRE_EMAIL_VERIFIED', () => {
   });
 });
 
+describe('OIDC group sync gating', () => {
+  it('does not create or sync groups when OIDC_GROUP_PATTERNS is unset', async () => {
+    harness = await createHarness({
+      env: {
+        AUTH_MODE: 'oidc',
+        BASE_URL: 'https://curio.example.com',
+        OIDC_ISSUER: 'https://issuer.example.com',
+        OIDC_CLIENT_ID: 'curio',
+      },
+    });
+    const result = await harness.curio.deps.auth.completeOidcClaims(
+      { email: 'no-patterns@example.com', email_verified: true, groups: ['engineering'] },
+      {},
+    );
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(await harness.repo.listGroups()).toEqual([]);
+    expect(await harness.repo.listGroupsForUser(result.user.id)).toEqual([]);
+    expect(await harness.repo.listAudit({ action: 'group.created' })).toEqual([]);
+  });
+
+  it('rejects a deactivated user before any group mutation', async () => {
+    harness = await createHarness({
+      env: {
+        AUTH_MODE: 'oidc',
+        BASE_URL: 'https://curio.example.com',
+        OIDC_ISSUER: 'https://issuer.example.com',
+        OIDC_CLIENT_ID: 'curio',
+        OIDC_GROUP_PATTERNS: 'eng-*',
+      },
+    });
+    const user = await harness.curio.deps.auth.provisionUser('disabled-oidc@example.com');
+    await harness.repo.setUserDeactivatedAt(user.id, Date.now());
+    const result = await harness.curio.deps.auth.completeOidcClaims(
+      { email: 'disabled-oidc@example.com', email_verified: true, groups: ['eng-team'] },
+      {},
+    );
+    expect(result).toEqual({ ok: false, reason: 'deactivated' });
+    expect(await harness.repo.listGroups()).toEqual([]);
+    expect(await harness.repo.listGroupsForUser(user.id)).toEqual([]);
+    expect(await harness.repo.listAudit({ action: 'group.created' })).toEqual([]);
+    expect(await harness.repo.listAudit({ action: 'group.member_added' })).toEqual([]);
+  });
+});
+
 describe('magic links (AUTH-1, AUTH-2)', () => {
   it('never consumes a token on GET and redeems exactly once on POST', async () => {
     harness = await createHarness({ env: { AUTH_MODE: 'magic_link', SMTP_HOST: 'smtp.test' } });
