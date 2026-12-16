@@ -124,7 +124,7 @@ export function AgentSetup({ base, email, userId }: { base: string; email: strin
             <div className="mb-1 text-xs text-[var(--color-muted)]">{label}</div>
             <div className={`grid grid-cols-2 gap-1 ${hosts.length === 4 ? '' : 'xl:grid-cols-1'}`}>
               {hosts.map((name) => (
-                <label key={name} className="flex cursor-pointer items-center gap-2 border border-[var(--color-line)] p-2 has-[:checked]:border-[var(--color-ink)] has-[:checked]:bg-[var(--color-surface-weak)] has-[:checked]:font-semibold">
+                <label key={name} className="flex cursor-pointer items-center gap-2 border border-[var(--color-line)] p-2 font-medium transition-colors duration-150 has-[:checked]:border-[var(--color-primary)] has-[:checked]:bg-[var(--color-tint)] has-[:checked]:text-[var(--color-ink)]">
                   <input type="radio" name={groupId} value={name} checked={name === host} onChange={() => {
                     setHost(name);
                     try { localStorage.setItem(key, name); } catch { /* In-memory only. */ }
@@ -136,7 +136,7 @@ export function AgentSetup({ base, email, userId }: { base: string; email: strin
           </div>
         ))}
       </fieldset>
-      <div key={host} className="space-y-2">
+      <div key={host} className="curio-step-enter space-y-2">
         <h4 className="font-semibold">1. Connect Curio to {host}</h4>
         {web ? <WebConnection host={host} base={base} /> : null}
         {host === 'Stdio host' ? (
