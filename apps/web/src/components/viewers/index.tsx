@@ -1,5 +1,5 @@
 import { LocalAssetContext, localImageResolver } from '../../lib/localAssets';
-import { lazy, Suspense, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactElement } from 'react';
+import { lazy, memo, Suspense, useCallback, useContext, useDeferredValue, useEffect, useMemo, useRef, useState, type ReactElement } from 'react';
 import { useSwipe } from '../../lib/touch';
 import { slideAnchor, splitSlides } from '@curio/shared/slides';
 import type { ExcalidrawImperativeAPI, ExcalidrawProps } from '@excalidraw/excalidraw/types';
@@ -91,21 +91,44 @@ export interface MarkdownViewerProps {
   slide?: boolean;
 }
 
+type MarkedApi = typeof import('marked').marked;
+let markedApiCache: MarkedApi | null = null;
+let markedApiPromise: Promise<MarkedApi> | null = null;
+
+function loadMarkedApi(): Promise<MarkedApi> {
+  if (markedApiCache) return Promise.resolve(markedApiCache);
+  if (!markedApiPromise) {
+    markedApiPromise = import('marked').then(({ marked }) => {
+      markedApiCache = marked;
+      return marked;
+    });
+  }
+  return markedApiPromise;
+}
+
+function parseMarkdownHtml(marked: MarkedApi, content: string): string {
+  return marked.parse(content, { gfm: true, async: false, breaks: false }) as string;
+}
+
 /** Sanitized GFM with syntax highlighting, KaTeX math and Mermaid diagrams (RD-1). */
 export function MarkdownViewer({ content, slide = false }: MarkdownViewerProps) {
   // `marked` is fetched on demand like highlight.js, KaTeX and Mermaid below, so its cost is
-  // only paid by Markdown views. The body mounts once the HTML exists, which keeps the
-  // heading-id and anchor-jump effects running against rendered content exactly as before.
-  const [html, setHtml] = useState<string | null>(null);
+  // only paid by Markdown views. Once loaded, later renders parse synchronously in useMemo.
+  const [markedApi, setMarkedApi] = useState<MarkedApi | null>(markedApiCache);
   useEffect(() => {
+    if (markedApi) return;
     let cancelled = false;
-    void import('marked').then(({ marked }) => {
-      if (!cancelled) setHtml(marked.parse(content, { gfm: true, async: false, breaks: false }) as string);
+    void loadMarkedApi().then((marked) => {
+      if (!cancelled) setMarkedApi(() => marked);
     });
     return () => {
       cancelled = true;
     };
-  }, [content]);
+  }, [markedApi]);
+  const html = useMemo(
+    () => (markedApi ? parseMarkdownHtml(markedApi, content) : null),
+    [content, markedApi],
+  );
 
   return (
     <div className={`print-surface ${slide ? '' : 'min-h-[calc(100dvh-3rem)]'} bg-[var(--color-surface)] px-6 py-8 sm:px-10`}>
@@ -263,11 +286,22 @@ export function decorateDetails(container: HTMLElement): void {
   }
 }
 
+const MAX_MATH_PLACEHOLDER_CACHE = 100;
+const mathPlaceholderCache = new Map<string, string>();
+
 /** Render math placeholders for `$...$` / `$$...$$` blocks into the sanitized markdown HTML. */
 export function withMathPlaceholders(content: string): string {
-  return content
+  const cached = mathPlaceholderCache.get(content);
+  if (cached !== undefined) return cached;
+  const rendered = content
     .replace(/\$\$([^$]+)\$\$/g, (_match, expr: string) => `<span data-math="block">${expr.trim()}</span>`)
     .replace(/\$([^$\n]+)\$/g, (_match, expr: string) => `<span data-math="inline">${expr.trim()}</span>`);
+  if (mathPlaceholderCache.size >= MAX_MATH_PLACEHOLDER_CACHE) {
+    const oldest = mathPlaceholderCache.keys().next().value;
+    if (oldest !== undefined) mathPlaceholderCache.delete(oldest);
+  }
+  mathPlaceholderCache.set(content, rendered);
+  return rendered;
 }
 
 /** Anchor cell of a reference (the cell the formula bar shows). */
@@ -293,23 +327,102 @@ function sheetRefLabel(ref: SheetRef): string {
  * `#row-5`, `#B2:D6`), a link scrolls to and highlights its reference, and right-click or the
  * link button copies a link to it.
  */
+interface CsvViewerRowProps {
+  row: string[];
+  rowIndex: number;
+  sheetRow: number;
+  colCount: number;
+  numeric: readonly boolean[] | undefined;
+  inRefRow: boolean;
+  isRefRow: boolean;
+  cellRefFrom: number;
+  cellRefTo: number;
+  anchorCol: number;
+  onSelect: (target: SheetRef) => void;
+  onSelectCell: (row: number, col: number, extend: boolean) => void;
+  onContext: (event: React.MouseEvent, target: SheetRef) => void;
+}
+
+const CsvViewerRow = memo(function CsvViewerRow({
+  row,
+  rowIndex,
+  sheetRow,
+  colCount,
+  numeric,
+  inRefRow,
+  isRefRow,
+  cellRefFrom,
+  cellRefTo,
+  anchorCol,
+  onSelect,
+  onSelectCell,
+  onContext,
+}: CsvViewerRowProps) {
+  return (
+    <tr className={isRefRow ? 'is-ref-row' : undefined}>
+      <th
+        className={`csv-sheet__gutter${inRefRow ? ' is-ref-head' : ''}`}
+        scope="row"
+        data-print-hide
+        onClick={() => onSelect({ kind: 'row', row: sheetRow })}
+        onContextMenu={(event) => onContext(event, { kind: 'row', row: sheetRow })}
+        data-testid={`csv-row-${sheetRow + 1}`}
+      >
+        {sheetRow + 1}
+      </th>
+      {Array.from({ length: colCount }, (_, cellIndex) => {
+        const cell = row[cellIndex] ?? '';
+        const inRef = cellRefFrom <= cellIndex && cellIndex <= cellRefTo;
+        const isAnchor = cellIndex === anchorCol;
+        return (
+          <td
+            key={cellIndex}
+            data-row={rowIndex}
+            data-col={cellIndex}
+            data-ref={`${excelColumnLabel(cellIndex)}${sheetRow + 1}`}
+            onClick={(event) => onSelectCell(sheetRow, cellIndex, event.shiftKey)}
+            onContextMenu={(event) => onContext(event, { kind: 'cell', row: sheetRow, col: cellIndex })}
+            className={`csv-sheet__cell${numeric?.[cellIndex] ? ' is-numeric' : ''}${inRef ? ' is-in-ref' : ''}${
+              isAnchor ? ' is-selected is-ref-anchor' : ''
+            }`}
+          >
+            {cell}
+          </td>
+        );
+      })}
+    </tr>
+  );
+});
+
 export function CsvViewer({ content }: { content: string }) {
   const rows = useMemo(() => parseCsv(content), [content]);
-  const [header, ...body] = rows;
+  const header = rows[0];
+  const body = useMemo(() => (rows.length > 0 ? rows.slice(1) : rows), [rows]);
   const colCount = useMemo(
     () => rows.reduce((max, row) => Math.max(max, row.length), 0),
     [rows],
   );
+  // Numeric styling is a property of each parsed cell, computed once per parse instead of
+  // running the regex for every rendered cell on selection/sort/filter updates.
+  const numericFlags = useMemo(() => {
+    const flags = new WeakMap<string[], boolean[]>();
+    for (const row of rows) flags.set(row, row.map((cell) => isNumericCell(cell)));
+    return flags;
+  }, [rows]);
   const [ref, setRef] = useState<SheetRef>(() => parseSheetRef(window.location.hash) ?? { kind: 'cell', row: 0, col: 0 });
+  const refRef = useRef(ref);
+  refRef.current = ref;
   const [copied, setCopied] = useState(false);
+  const copyTimerRef = useRef<number | null>(null);
   const [sort, setSort] = useState<{ column: number; direction: CsvSortDirection } | null>(null);
   const [filter, setFilter] = useState('');
+  const deferredFilter = useDeferredValue(filter);
   /* Sorting and filtering are display-only: the sheet is read-only and never re-serializes, so
      the visible grid is the one every reference, row number and cell address points at. */
   const displayBody = useMemo(() => {
-    const matched = filterCsvRows(body, filter);
+    const matched = filterCsvRows(body, deferredFilter);
     return sort ? sortCsvRows(matched, sort.column, sort.direction) : matched;
-  }, [body, filter, sort]);
+  }, [body, deferredFilter, sort]);
   const sheetRows = useMemo(() => (header ? [header, ...displayBody] : displayBody), [header, displayBody]);
   const anchor = sheetAnchor(ref);
   const activeValue = ref.kind === 'cell' || ref.kind === 'range' ? sheetRows[anchor.row]?.[anchor.col] ?? '' : '';
@@ -325,6 +438,13 @@ export function CsvViewer({ content }: { content: string }) {
     return () => window.removeEventListener('hashchange', onHash);
   }, []);
 
+  useEffect(
+    () => () => {
+      if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
+    },
+    [],
+  );
+
   // Bring a linked reference into view once the table is on screen.
   const linkedOnLoad = useRef(parseSheetRef(window.location.hash) !== null);
   useEffect(() => {
@@ -334,31 +454,51 @@ export function CsvViewer({ content }: { content: string }) {
     target?.scrollIntoView({ block: 'center', inline: 'center' });
   }, [rows, tableRef]);
 
-  const select = (next: SheetRef): void => {
+  const select = useCallback((next: SheetRef): void => {
     setRef(next);
     replaceHash(formatSheetRef(next));
-  };
-  const selectCell = (row: number, col: number, extend: boolean): void => {
-    if (extend && (ref.kind === 'cell' || ref.kind === 'range')) {
-      const from = sheetAnchor(ref);
-      if (from.row !== row || from.col !== col) {
-        select({ kind: 'range', row: Math.min(from.row, row), col: Math.min(from.col, col), row2: Math.max(from.row, row), col2: Math.max(from.col, col) });
-        return;
+  }, []);
+  const selectCell = useCallback(
+    (row: number, col: number, extend: boolean): void => {
+      const current = refRef.current;
+      if (extend && (current.kind === 'cell' || current.kind === 'range')) {
+        const from = sheetAnchor(current);
+        if (from.row !== row || from.col !== col) {
+          select({
+            kind: 'range',
+            row: Math.min(from.row, row),
+            col: Math.min(from.col, col),
+            row2: Math.max(from.row, row),
+            col2: Math.max(from.col, col),
+          });
+          return;
+        }
       }
-    }
-    select({ kind: 'cell', row, col });
-  };
-  const copyLink = (target: SheetRef = ref): void => {
-    void copyToClipboard(linkWithHash(formatSheetRef(target))).then((ok) => {
+      select({ kind: 'cell', row, col });
+    },
+    [select],
+  );
+  const copyLink = useCallback((target?: SheetRef): void => {
+    const next = target ?? refRef.current;
+    void copyToClipboard(linkWithHash(formatSheetRef(next))).then((ok) => {
+      if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
       setCopied(ok);
-      if (ok) window.setTimeout(() => setCopied(false), 1600);
+      if (ok) {
+        copyTimerRef.current = window.setTimeout(() => {
+          copyTimerRef.current = null;
+          setCopied(false);
+        }, 1600);
+      }
     });
-  };
-  const onContext = (event: React.MouseEvent, target: SheetRef): void => {
-    event.preventDefault();
-    select(target);
-    copyLink(target);
-  };
+  }, []);
+  const onContext = useCallback(
+    (event: React.MouseEvent, target: SheetRef): void => {
+      event.preventDefault();
+      select(target);
+      copyLink(target);
+    },
+    [select, copyLink],
+  );
   const cellClass = (row: number, col: number): string => {
     const inRef = ref.kind !== 'cell' && sheetRefContains(ref, row, col);
     const isAnchor = (ref.kind === 'cell' || ref.kind === 'range') && anchor.row === row && anchor.col === col;
@@ -501,35 +641,37 @@ export function CsvViewer({ content }: { content: string }) {
           <tbody className="csv-sheet__body">
             {displayBody.map((row, rowIndex) => {
               const sheetRow = rowIndex + 1;
+              let cellRefFrom = -1;
+              let cellRefTo = -1;
+              if (ref.kind === 'row' && ref.row === sheetRow) {
+                cellRefFrom = 0;
+                cellRefTo = colCount - 1;
+              } else if (ref.kind === 'col') {
+                cellRefFrom = ref.col;
+                cellRefTo = ref.col;
+              } else if (ref.kind === 'range' && sheetRow >= ref.row && sheetRow <= ref.row2) {
+                cellRefFrom = ref.col;
+                cellRefTo = ref.col2;
+              }
+              const anchorCol =
+                (ref.kind === 'cell' || ref.kind === 'range') && anchor.row === sheetRow ? anchor.col : -1;
               return (
-                <tr key={rowIndex} className={ref.kind === 'row' && ref.row === sheetRow ? 'is-ref-row' : undefined}>
-                  <th
-                    className={`csv-sheet__gutter${rowInRef(sheetRow) ? ' is-ref-head' : ''}`}
-                    scope="row"
-                    data-print-hide
-                    onClick={() => select({ kind: 'row', row: sheetRow })}
-                    onContextMenu={(event) => onContext(event, { kind: 'row', row: sheetRow })}
-                    data-testid={`csv-row-${sheetRow + 1}`}
-                  >
-                    {sheetRow + 1}
-                  </th>
-                  {Array.from({ length: colCount }, (_, cellIndex) => {
-                    const cell = row[cellIndex] ?? '';
-                    return (
-                      <td
-                        key={cellIndex}
-                        data-row={rowIndex}
-                        data-col={cellIndex}
-                        data-ref={`${excelColumnLabel(cellIndex)}${sheetRow + 1}`}
-                        onClick={(event) => selectCell(sheetRow, cellIndex, event.shiftKey)}
-                        onContextMenu={(event) => onContext(event, { kind: 'cell', row: sheetRow, col: cellIndex })}
-                        className={`csv-sheet__cell${isNumericCell(cell) ? ' is-numeric' : ''}${cellClass(sheetRow, cellIndex)}`}
-                      >
-                        {cell}
-                      </td>
-                    );
-                  })}
-                </tr>
+                <CsvViewerRow
+                  key={rowIndex}
+                  row={row}
+                  rowIndex={rowIndex}
+                  sheetRow={sheetRow}
+                  colCount={colCount}
+                  numeric={numericFlags.get(row)}
+                  inRefRow={rowInRef(sheetRow)}
+                  isRefRow={ref.kind === 'row' && ref.row === sheetRow}
+                  cellRefFrom={cellRefFrom}
+                  cellRefTo={cellRefTo}
+                  anchorCol={anchorCol}
+                  onSelect={select}
+                  onSelectCell={selectCell}
+                  onContext={onContext}
+                />
               );
             })}
             {Array.from({ length: fillerRows }, (_, index) => (
@@ -1194,9 +1336,13 @@ function ViewerContent({
 function MarkdownEditorSurface({ content, onChange }: { content: string; onChange: (next: string) => void }) {
   const [Editor, setEditor] = useState<null | ((props: { content: string; onChange: (next: string) => void }) => ReactElement)>(null);
   useEffect(() => {
+    let cancelled = false;
     void import('../editors/TipTapMarkdownEditor').then((mod) => {
-      setEditor(() => mod.TipTapMarkdownEditor);
+      if (!cancelled) setEditor(() => mod.TipTapMarkdownEditor);
     });
+    return () => {
+      cancelled = true;
+    };
   }, []);
   if (!Editor) return <MarkdownViewer content={withMathPlaceholders(content)} />;
   return <Editor content={content} onChange={onChange} />;

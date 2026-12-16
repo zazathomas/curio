@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useDeferredValue, useEffect, useMemo, useRef, useState } from 'react';
 import { slideAnchor, splitSlides, withSlideNotes } from '@curio/shared/slides';
 import { CurioCollabProvider, type CollabStatus } from '../../lib/collab';
 import { ANCHOR_EVENTS, deriveAnchor } from '../../lib/anchors';
@@ -48,13 +48,19 @@ export function SlidesCollabEditor({ slug, editable, user, onReadOnly, onAccessR
   useEffect(() => {
     provider.connect();
     const sync = (): void => setValue(text.toString());
+    // Local edits already called setValue optimistically; skip the redundant observer sync.
+    // Remote transactions and undo (any other origin) still flow through.
+    const observe = (_event: unknown, transaction: { origin: unknown }): void => {
+      if (transaction.origin === 'local') return;
+      sync();
+    };
     const updateParticipants = (): void => setParticipants(provider.participantCount());
     sync();
     updateParticipants();
-    text.observe(sync);
+    text.observe(observe);
     const unsubscribe = provider.onAwarenessChange(updateParticipants);
     return () => {
-      text.unobserve(sync);
+      text.unobserve(observe);
       unsubscribe();
       provider.destroy();
     };
@@ -124,19 +130,21 @@ export function SlidesCollabEditor({ slug, editable, user, onReadOnly, onAccessR
     [provider.doc, readOnly, text],
   );
 
-  const slides = useMemo(() => splitSlides(value), [value]);
+  // Keep typing in the source textarea immediate while slide splitting and Markdown/KaTeX/
+  // Mermaid rendering run against the deferred deck value.
+  const deferredValue = useDeferredValue(value);
+  const slides = useMemo(() => splitSlides(deferredValue), [deferredValue]);
   const current = slides.find((slide) => slide.index === index) ?? slides[0];
 
+  const slideCountRef = useRef(slides.length);
+  slideCountRef.current = slides.length;
   const goRef = useRef<(next: number) => void>(() => undefined);
 
-  const go = useCallback(
-    (next: number) => {
-      const clamped = Math.min(Math.max(next, 1), slides.length);
-      setIndex(clamped);
-      window.history.replaceState(window.history.state, '', slideAnchor(clamped));
-    },
-    [slides.length],
-  );
+  const go = useCallback((next: number) => {
+    const clamped = Math.min(Math.max(next, 1), slideCountRef.current);
+    setIndex(clamped);
+    window.history.replaceState(window.history.state, '', slideAnchor(clamped));
+  }, []);
 
   const swipe = useSwipe((direction) => go(index + direction));
   const follow = useFollowPresenter(provider, {

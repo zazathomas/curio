@@ -29,6 +29,10 @@ export interface TipTapMarkdownEditorProps {
  */
 export function TipTapMarkdownEditor({ content, onChange, readOnly = false, slug }: TipTapMarkdownEditorProps) {
   const [mode, setMode] = useState<'wysiwyg' | 'source'>('wysiwyg');
+  const modeRef = useRef(mode);
+  modeRef.current = mode;
+  const [sourceDraft, setSourceDraft] = useState<string | null>(null);
+  const sourceDraftRef = useRef<string | null>(null);
   const [uploadNotice, setUploadNotice] = useState<string | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const slashKeyDownRef = useRef<(event: KeyboardEvent) => boolean>(() => false);
@@ -72,14 +76,53 @@ export function TipTapMarkdownEditor({ content, onChange, readOnly = false, slug
     return deriveAnchor(editor.view.dom as HTMLElement, { type: 'text/markdown' });
   }, [editor]);
 
-  // Reload content when the version changes (skip while the user is typing).
+  // Keep ProseMirror's editable flag in sync when the parent flips readOnly after mount.
   useEffect(() => {
     if (!editor) return;
+    editor.setEditable(!readOnly);
+  }, [editor, readOnly]);
+
+  // Reload content when the version changes (skip while source mode owns the draft).
+  useEffect(() => {
+    if (!editor) return;
+    if (modeRef.current === 'source') return;
     const current = restoreMarkdownLiterals(editor.getMarkdown()).trim();
     if (content.trim() !== current) {
-      editor.commands.setContent(content, { contentType: 'markdown' });
+      editor.commands.setContent(content, { contentType: 'markdown', emitUpdate: false });
     }
   }, [content, editor]);
+
+  // A version reload while in source mode updates the textarea without re-parsing ProseMirror.
+  useEffect(() => {
+    if (mode !== 'source') return;
+    if (sourceDraftRef.current === null) return;
+    if (content === sourceDraftRef.current) return;
+    sourceDraftRef.current = content;
+    setSourceDraft(content);
+  }, [content, mode]);
+
+  const flushSourceDraft = useCallback((): void => {
+    if (!editor) return;
+    const draft = sourceDraftRef.current;
+    if (draft === null) return;
+    if (restoreMarkdownLiterals(editor.getMarkdown()) === draft) return;
+    editor.commands.setContent(draft, { contentType: 'markdown', emitUpdate: false });
+  }, [editor]);
+
+  const enterSourceMode = useCallback((): void => {
+    if (!editor || modeRef.current === 'source') return;
+    const current = restoreMarkdownLiterals(editor.getMarkdown());
+    sourceDraftRef.current = current;
+    setSourceDraft(current);
+    setMode('source');
+  }, [editor]);
+
+  const leaveSourceMode = useCallback((): void => {
+    flushSourceDraft();
+    sourceDraftRef.current = null;
+    setSourceDraft(null);
+    setMode('wysiwyg');
+  }, [flushSourceDraft]);
 
   if (!editor) {
     return <div className="border border-[var(--color-line)] bg-[var(--color-surface)] p-6 text-sm">Loading editor…</div>;
@@ -144,7 +187,7 @@ export function TipTapMarkdownEditor({ content, onChange, readOnly = false, slug
           <legend className="sr-only">Editor mode</legend>
           <button
             type="button"
-            onClick={() => setMode('wysiwyg')}
+            onClick={leaveSourceMode}
             aria-pressed={mode === 'wysiwyg'}
             className={`px-2 py-1 text-xs ${mode === 'wysiwyg' ? 'bg-[var(--color-ink)] text-[var(--color-ink-inverted)]' : 'border border-[var(--color-line)]'}`}
           >
@@ -152,7 +195,7 @@ export function TipTapMarkdownEditor({ content, onChange, readOnly = false, slug
           </button>
           <button
             type="button"
-            onClick={() => setMode('source')}
+            onClick={enterSourceMode}
             aria-pressed={mode === 'source'}
             className={`px-2 py-1 text-xs ${mode === 'source' ? 'bg-[var(--color-ink)] text-[var(--color-ink-inverted)]' : 'border border-[var(--color-line)]'}`}
           >
@@ -171,12 +214,15 @@ export function TipTapMarkdownEditor({ content, onChange, readOnly = false, slug
         <textarea
           aria-label="Markdown source"
           className="min-h-[320px] w-full resize-y  bg-[var(--color-code-bg)] p-4 font-mono text-xs text-[var(--color-code-ink)] outline-none"
-          value={restoreMarkdownLiterals(editor.getMarkdown())}
+          value={sourceDraft ?? ''}
           readOnly={readOnly}
           onChange={(event) => {
-            editor.commands.setContent(event.target.value, { contentType: 'markdown' });
-            onChange(event.target.value);
+            const next = event.target.value;
+            sourceDraftRef.current = next;
+            setSourceDraft(next);
+            onChange(next);
           }}
+          onBlur={flushSourceDraft}
         />
       )}
       {slug && !readOnly ? (

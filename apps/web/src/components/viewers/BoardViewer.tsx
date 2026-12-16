@@ -37,6 +37,8 @@ import {
   type ConnectedAgentView,
 } from '../../lib/api';
 import { ANCHOR_EVENTS } from '../../lib/anchors';
+import { smoothScrollBehavior } from '../../lib/follow';
+import { useDialogFocusRestore } from '../../lib/workspaceFocus';
 import { useAnnounce } from '../LiveAnnouncer';
 import {
   AgentRunSummaries,
@@ -358,12 +360,16 @@ export function BoardViewer({
     replaceSearchParams(setSearchParams, (prev) => withParam(prev, 'board', next, 'kanban'));
   };
   const selectedCardId = searchParams.get(BOARD_CARD_PARAM);
+  const selectedCardIdRef = useRef(selectedCardId);
+  selectedCardIdRef.current = selectedCardId;
   const setSelectedCardId = useCallback(
     (update: string | null | ((current: string | null) => string | null)) => {
-      const nextId = typeof update === 'function' ? update(selectedCardId) : update;
+      const current = selectedCardIdRef.current;
+      const nextId = typeof update === 'function' ? update(current) : update;
       // `setSearchParams` always navigates, even to the URL it was given: re-selecting the card that
       // is already open must bail out here or it pushes a duplicate history entry.
-      if (nextId === selectedCardId) return;
+      if (nextId === current) return;
+      selectedCardIdRef.current = nextId;
       const closing = nextId === null;
       setSearchParams(
         (prev) => {
@@ -376,7 +382,7 @@ export function BoardViewer({
         { replace: closing },
       );
     },
-    [selectedCardId, setSearchParams],
+    [setSearchParams],
   );
   const [addingColumnId, setAddingColumnId] = useState<string | null>(null);
   const [renamingColumnId, setRenamingColumnId] = useState<string | null>(null);
@@ -422,6 +428,9 @@ export function BoardViewer({
     };
   }, [editable]);
 
+  const openCardFrameRef = useRef<number | null>(null);
+  const focusCardFrameRef = useRef<number | null>(null);
+
   // Listen for `curio:open-board-card` anchor jump events from CommentRail (UX-3).
   useEffect(() => {
     const onOpenBoardCard = (event: Event): void => {
@@ -430,15 +439,33 @@ export function BoardViewer({
       if (!cardId) return;
       if (boardRef.current.cards.some((c) => c.id === cardId)) {
         setSelectedCardId(cardId);
-        window.requestAnimationFrame(() => {
+        if (openCardFrameRef.current !== null) window.cancelAnimationFrame(openCardFrameRef.current);
+        openCardFrameRef.current = window.requestAnimationFrame(() => {
+          openCardFrameRef.current = null;
           const el = document.querySelector<HTMLElement>(`[data-testid="board-card-${cardId}"]`);
-          el?.scrollIntoView({ block: 'center', behavior: 'smooth' });
+          el?.scrollIntoView({ block: 'center', behavior: smoothScrollBehavior() });
         });
       }
     };
     window.addEventListener(ANCHOR_EVENTS.openBoardCard, onOpenBoardCard);
-    return () => window.removeEventListener(ANCHOR_EVENTS.openBoardCard, onOpenBoardCard);
-  }, []);
+    return () => {
+      window.removeEventListener(ANCHOR_EVENTS.openBoardCard, onOpenBoardCard);
+      if (openCardFrameRef.current !== null) {
+        window.cancelAnimationFrame(openCardFrameRef.current);
+        openCardFrameRef.current = null;
+      }
+    };
+  }, [setSelectedCardId]);
+
+  useEffect(
+    () => () => {
+      if (openCardFrameRef.current !== null) window.cancelAnimationFrame(openCardFrameRef.current);
+      if (focusCardFrameRef.current !== null) window.cancelAnimationFrame(focusCardFrameRef.current);
+      openCardFrameRef.current = null;
+      focusCardFrameRef.current = null;
+    },
+    [],
+  );
 
   // A stale link (deleted card, unknown id) is cleaned up instead of leaving a dead ?card= behind.
   // Only a board that parsed cleanly may do this: an unparsable payload falls back to the empty
@@ -670,7 +697,9 @@ export function BoardViewer({
       const currentBoard = boardRef.current;
       const focusAfterMove = (message: string) => {
         announce(message);
-        window.requestAnimationFrame(() => {
+        if (focusCardFrameRef.current !== null) window.cancelAnimationFrame(focusCardFrameRef.current);
+        focusCardFrameRef.current = window.requestAnimationFrame(() => {
+          focusCardFrameRef.current = null;
           document.querySelector<HTMLElement>(`[data-testid="board-card-${card.id}"]`)?.focus();
         });
       };
@@ -697,7 +726,7 @@ export function BoardViewer({
         }
       }
     },
-    [editable, cardsByColumn, moveCard, announce],
+    [editable, cardsByColumn, moveCard, announce, setSelectedCardId],
   );
 
   const startAddingInColumn = useCallback((columnId: string) => {
@@ -821,7 +850,7 @@ export function BoardViewer({
       });
       setSelectedCardId((current) => (current === cardId ? null : current));
     },
-    [commit],
+    [commit, setSelectedCardId],
   );
 
   const handleCardDragStart = useCallback(
@@ -1364,70 +1393,17 @@ export function BoardViewer({
               ) : (
                 filteredCards.map((card) => {
                   const colTitle = columnById.get(card.column_id)?.title ?? `Unassigned (${card.column_id})`;
-                  const agent = isAgentAssignee(card.assignee);
                   const count = (commentsByCard.get(card.id) ?? EMPTY_COMMENTS).length;
-                  const typeMeta = TYPE_STYLES[cardTypeOf(card)];
                   const parentCard = card.parent_id ? cardById.get(card.parent_id) : undefined;
                   return (
-                    <tr
+                    <BoardListRow
                       key={card.id}
-                      onClick={() => setSelectedCardId(card.id)}
-                      data-testid={`board-list-row-${card.id}`}
-                      className="cursor-pointer hover:bg-[var(--color-surface-hover)]"
-                    >
-                      <td className="px-3 py-2">
-                        <span className={`border px-1 py-0.5 font-mono text-[10px] uppercase ${typeMeta.className}`}>
-                          {typeMeta.label}
-                        </span>
-                      </td>
-                      <td className="px-3 py-2 font-medium text-[var(--color-ink)]">
-                        <button
-                          type="button"
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            setSelectedCardId(card.id);
-                          }}
-                          className="text-left font-medium text-[var(--color-ink)] hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--color-accent)]"
-                        >
-                          {card.title}
-                        </button>
-                        {parentCard ? (
-                          <span className="ml-2 font-mono text-[11px] font-normal text-[var(--color-muted)]">
-                            ↳ {parentCard.title}
-                          </span>
-                        ) : null}
-                      </td>
-                      <td className="px-3 py-2 font-mono">{colTitle}</td>
-                      <td className="px-3 py-2">
-                        {card.assignee ? (
-                          <span
-                            className={`inline-flex items-center gap-1 border px-1.5 py-0.5 font-mono ${
-                              agent
-                                ? 'border-[var(--color-info)] bg-[var(--color-info-soft)] text-[var(--color-info)]'
-                                : 'border-[var(--color-line)] bg-[var(--color-surface-weak)] text-[var(--color-ink-soft)]'
-                            }`}
-                          >
-                            {agent ? <Bot className="h-3 w-3" aria-hidden="true" /> : <User className="h-3 w-3" aria-hidden="true" />}
-                            {card.assignee}
-                          </span>
-                        ) : (
-                          <span className="text-[var(--color-muted)]">—</span>
-                        )}
-                      </td>
-                      <td className="px-3 py-2">
-                        {card.priority ? (
-                          <span className={`border px-1.5 py-0.5 font-mono uppercase ${PRIORITY_STYLES[card.priority]}`}>
-                            {card.priority}
-                          </span>
-                        ) : (
-                          <span className="text-[var(--color-muted)]">—</span>
-                        )}
-                      </td>
-                      <td className="px-3 py-2 font-mono text-[var(--color-muted)]">
-                        {(card.tags ?? []).map((t) => `#${t}`).join(' ') || '—'}
-                      </td>
-                      <td className="px-3 py-2 font-mono text-[var(--color-muted)]">{count}</td>
-                    </tr>
+                      card={card}
+                      columnTitle={colTitle}
+                      commentCount={count}
+                      parentTitle={parentCard?.title}
+                      onSelect={setSelectedCardId}
+                    />
                   );
                 })
               )}
@@ -1604,6 +1580,85 @@ const KanbanCardItem = memo(function KanbanCardItem({
       </article>
       {dropPosition === 'after' ? <DropInsertionLine /> : null}
     </div>
+  );
+});
+
+interface BoardListRowProps {
+  card: BoardCard;
+  columnTitle: string;
+  commentCount: number;
+  parentTitle: string | undefined;
+  onSelect: (cardId: string) => void;
+}
+
+const BoardListRow = memo(function BoardListRow({
+  card,
+  columnTitle,
+  commentCount,
+  parentTitle,
+  onSelect,
+}: BoardListRowProps) {
+  const agent = isAgentAssignee(card.assignee);
+  const typeMeta = TYPE_STYLES[cardTypeOf(card)];
+  return (
+    <tr
+      onClick={() => onSelect(card.id)}
+      data-testid={`board-list-row-${card.id}`}
+      className="cursor-pointer hover:bg-[var(--color-surface-hover)]"
+    >
+      <td className="px-3 py-2">
+        <span className={`border px-1 py-0.5 font-mono text-[10px] uppercase ${typeMeta.className}`}>
+          {typeMeta.label}
+        </span>
+      </td>
+      <td className="px-3 py-2 font-medium text-[var(--color-ink)]">
+        <button
+          type="button"
+          onClick={(e) => {
+            e.stopPropagation();
+            onSelect(card.id);
+          }}
+          className="text-left font-medium text-[var(--color-ink)] hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--color-accent)]"
+        >
+          {card.title}
+        </button>
+        {parentTitle ? (
+          <span className="ml-2 font-mono text-[11px] font-normal text-[var(--color-muted)]">
+            ↳ {parentTitle}
+          </span>
+        ) : null}
+      </td>
+      <td className="px-3 py-2 font-mono">{columnTitle}</td>
+      <td className="px-3 py-2">
+        {card.assignee ? (
+          <span
+            className={`inline-flex items-center gap-1 border px-1.5 py-0.5 font-mono ${
+              agent
+                ? 'border-[var(--color-info)] bg-[var(--color-info-soft)] text-[var(--color-info)]'
+                : 'border-[var(--color-line)] bg-[var(--color-surface-weak)] text-[var(--color-ink-soft)]'
+            }`}
+          >
+            {agent ? <Bot className="h-3 w-3" aria-hidden="true" /> : <User className="h-3 w-3" aria-hidden="true" />}
+            {card.assignee}
+          </span>
+        ) : (
+          <span className="text-[var(--color-muted)]">—</span>
+        )}
+      </td>
+      <td className="px-3 py-2">
+        {card.priority ? (
+          <span className={`border px-1.5 py-0.5 font-mono uppercase ${PRIORITY_STYLES[card.priority]}`}>
+            {card.priority}
+          </span>
+        ) : (
+          <span className="text-[var(--color-muted)]">—</span>
+        )}
+      </td>
+      <td className="px-3 py-2 font-mono text-[var(--color-muted)]">
+        {(card.tags ?? []).map((t) => `#${t}`).join(' ') || '—'}
+      </td>
+      <td className="px-3 py-2 font-mono text-[var(--color-muted)]">{commentCount}</td>
+    </tr>
   );
 });
 
@@ -2077,6 +2132,7 @@ function CardDetailDrawer({
   };
 
   const drawerContentRef = useRef<HTMLDivElement | null>(null);
+  const focusRestore = useDialogFocusRestore('[data-testid="board-search"]');
   const activeAssignee = assigneeDraft.trim() || card.assignee;
   const dispatchHandle = dispatchHandleFor(activeAssignee);
   // Advisory only, never a reason to disable posting: an offline `@mention` in a composer, or an
@@ -2101,9 +2157,11 @@ function CardDetailDrawer({
           ref={drawerContentRef}
           tabIndex={-1}
           onOpenAutoFocus={(e) => {
+            focusRestore.onOpenAutoFocus();
             e.preventDefault();
             drawerContentRef.current?.focus();
           }}
+          onCloseAutoFocus={focusRestore.onCloseAutoFocus}
           onEscapeKeyDown={(e) => {
             // Escape while editing discards the drafts; it must never save them or close the
             // drawer. Radix only dismisses when the event is left un-prevented.

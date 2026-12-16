@@ -1,4 +1,4 @@
-import { useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useContext, useEffect, useMemo, useRef, useState, type RefObject } from 'react';
 import { EditorContent, useEditor } from '@tiptap/react';
 import StarterKit from '@tiptap/starter-kit';
 import { LocalAssetContext } from '../../lib/localAssets';
@@ -16,7 +16,7 @@ import {
   CodeBlockHighlight,
   HeadingAnchors,
 } from '../../lib/editorExtensions';
-import { applyScrollRatio, readMarkdownView, useFollowPresenter } from '../../lib/follow';
+import { applyScrollRatio, readMarkdownView, smoothScrollBehavior, useFollowPresenter } from '../../lib/follow';
 import { CollaboratorChips, FollowBanner } from '../PresenceChips';
 import { DocumentOutline } from '../DocumentOutline';
 import '../viewers/doc-viewers.css';
@@ -68,6 +68,96 @@ export function PresenceBadge({ status, participants, readOnly }: { status: Coll
   );
 }
 
+function MarkdownPresenceHeader({
+  provider,
+  status,
+  readOnly,
+  user,
+  editor,
+  uploadState,
+  uploadNotice,
+  fileInputRef,
+  onUploadFile,
+}: {
+  provider: CurioCollabProvider;
+  status: CollabStatus;
+  readOnly: boolean;
+  user: { name: string; color: string };
+  editor: ReturnType<typeof useEditor>;
+  uploadState: 'idle' | 'uploading';
+  uploadNotice: string | null;
+  fileInputRef: RefObject<HTMLInputElement | null>;
+  onUploadFile: (file: File | undefined) => void;
+}) {
+  const [participants, setParticipants] = useState(1);
+
+  // Awareness (cursor, viewport, presence) updates live only inside this header component so
+  // remote cursor ticks never re-render EditorContent or DocumentOutline.
+  useEffect(() => {
+    const updateParticipants = (): void => setParticipants(provider.participantCount());
+    updateParticipants();
+    return provider.onAwarenessChange(updateParticipants);
+  }, [provider]);
+
+  const follow = useFollowPresenter(provider, {
+    status,
+    user,
+    publish: () => readMarkdownView(editor?.view.dom ?? null),
+    apply: (view) => {
+      if (view.kind !== 'markdown') return;
+      if (view.headingId) {
+        const target = document.getElementById(view.headingId);
+        if (target) {
+          target.scrollIntoView({ block: 'start', behavior: smoothScrollBehavior() });
+          return;
+        }
+      }
+      applyScrollRatio((editor?.view.dom as HTMLElement | undefined) ?? null, view.scrollRatio);
+    },
+    stopOn: 'wheel',
+  });
+
+  return (
+    <>
+      <div className="flex flex-wrap items-center gap-2 border-b border-[var(--color-line)] p-2 text-xs" data-print-hide>
+        <PresenceBadge status={status} participants={participants} readOnly={readOnly} />
+        <CollaboratorChips peers={follow.peers} followingId={follow.following?.clientId ?? null} onFollow={follow.follow} />
+        <span className="text-[var(--color-muted)]">
+          {readOnly ? 'You can follow along; edits are disabled.' : 'Changes sync live and autosave as a snapshot.'}
+        </span>
+        {!readOnly ? (
+          <label className="ml-auto cursor-pointer border border-[var(--color-line)] px-2 py-1">
+            {uploadState === 'uploading' ? 'Uploading…' : 'Insert image'}
+            <input
+              ref={fileInputRef}
+              type="file"
+              accept="image/png,image/jpeg,image/webp,image/gif,image/svg+xml"
+              className="sr-only"
+              data-testid="upload-image-input"
+              onChange={(event) => {
+                onUploadFile(event.target.files?.[0]);
+                event.target.value = '';
+              }}
+            />
+          </label>
+        ) : null}
+        {uploadNotice ? (
+          <span className="text-[var(--color-muted)]" role="status">
+            {uploadNotice}
+          </span>
+        ) : null}
+      </div>
+      {follow.following ? (
+        <FollowBanner
+          peerName={follow.following.name}
+          onStop={follow.stop}
+          view={(follow.following.view ?? null) as Record<string, unknown> | null}
+        />
+      ) : null}
+    </>
+  );
+}
+
 /**
  * Collaborative Markdown editor (ED-2): TipTap binds to the room's ProseMirror Y.XmlFragment
  * through the Yjs collaboration extension, with cursor awareness from the caret extension.
@@ -88,7 +178,6 @@ export function MarkdownCollabEditor({
   onDone,
 }: CollabEditorProps) {
   const [status, setStatus] = useState<CollabStatus>('connecting');
-  const [participants, setParticipants] = useState(1);
   const [readOnly, setReadOnly] = useState(!editable);
   const [uploadState, setUploadState] = useState<'idle' | 'uploading'>('idle');
   const [uploadNotice, setUploadNotice] = useState<string | null>(null);
@@ -117,11 +206,7 @@ export function MarkdownCollabEditor({
 
   useEffect(() => {
     provider.connect();
-    const updateParticipants = (): void => setParticipants(provider.participantCount());
-    updateParticipants();
-    const unsubscribe = provider.onAwarenessChange(updateParticipants);
     return () => {
-      unsubscribe();
       provider.destroy();
     };
   }, [provider]);
@@ -161,7 +246,7 @@ export function MarkdownCollabEditor({
             const target = document.getElementById(href.slice(1));
             if (target) {
               event.preventDefault();
-              target.scrollIntoView({ behavior: 'smooth', block: 'start' });
+              target.scrollIntoView({ behavior: smoothScrollBehavior(), block: 'start' });
               return true;
             }
             return false;
@@ -226,25 +311,6 @@ export function MarkdownCollabEditor({
   const slash = useSlashCommands(editor, openImagePicker);
   slashKeyDownRef.current = slash.onKeyDown;
 
-  // M26 follow mode: publish our viewport, replay a followed peer's heading/scroll.
-  const follow = useFollowPresenter(provider, {
-    status,
-    user,
-    publish: () => readMarkdownView(editor?.view.dom ?? null),
-    apply: (view) => {
-      if (view.kind !== 'markdown') return;
-      if (view.headingId) {
-        const target = document.getElementById(view.headingId);
-        if (target) {
-          target.scrollIntoView({ block: 'start', behavior: 'smooth' });
-          return;
-        }
-      }
-      applyScrollRatio(editor?.view.dom as HTMLElement | undefined ?? null, view.scrollRatio);
-    },
-    stopOn: 'wheel',
-  });
-
   const getAnchor = useCallback((): CommentAnchorView | null => {
     if (!editor) return null;
     return deriveAnchor(editor.view.dom as HTMLElement, { type: 'text/markdown' });
@@ -254,39 +320,19 @@ export function MarkdownCollabEditor({
 
   return (
     <div className="markdown-editor border border-[var(--color-line)] bg-[var(--color-surface)]">
-      <div className="flex flex-wrap items-center gap-2 border-b border-[var(--color-line)] p-2 text-xs" data-print-hide>
-        <PresenceBadge status={status} participants={participants} readOnly={readOnly} />
-        <CollaboratorChips peers={follow.peers} followingId={follow.following?.clientId ?? null} onFollow={follow.follow} />
-        <span className="text-[var(--color-muted)]">
-          {readOnly ? 'You can follow along; edits are disabled.' : 'Changes sync live and autosave as a snapshot.'}
-        </span>
-        {!readOnly ? (
-          <label className="ml-auto cursor-pointer border border-[var(--color-line)] px-2 py-1">
-            {uploadState === 'uploading' ? 'Uploading…' : 'Insert image'}
-            <input
-              ref={fileInputRef}
-              type="file"
-              accept="image/png,image/jpeg,image/webp,image/gif,image/svg+xml"
-              className="sr-only"
-              data-testid="upload-image-input"
-              onChange={(event) => {
-                void uploadImage(event.target.files?.[0]);
-                event.target.value = '';
-              }}
-            />
-          </label>
-        ) : null}
-        {uploadNotice ? (
-          <span className="text-[var(--color-muted)]" role="status">
-            {uploadNotice}
-          </span>
-        ) : null}
-      </div>
-      {follow.following ? <FollowBanner
-          peerName={follow.following.name}
-          onStop={follow.stop}
-          view={(follow.following.view ?? null) as Record<string, unknown> | null}
-        /> : null}
+      <MarkdownPresenceHeader
+        provider={provider}
+        status={status}
+        readOnly={readOnly}
+        user={user}
+        editor={editor}
+        uploadState={uploadState}
+        uploadNotice={uploadNotice}
+        fileInputRef={fileInputRef}
+        onUploadFile={(file) => {
+          void uploadImage(file);
+        }}
+      />
       {missingAnchor ? (
         <div className="p-2">
           <AnchorNotice anchor={missingAnchor} />

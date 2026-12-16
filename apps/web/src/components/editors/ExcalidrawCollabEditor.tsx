@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type ComponentType } from 'react';
 import type * as Y from 'yjs';
 import type { ExcalidrawImperativeAPI, ExcalidrawProps } from '@excalidraw/excalidraw/types';
-import type { OrderedExcalidrawElement } from '@excalidraw/excalidraw/element/types';
+import type { ExcalidrawElement, OrderedExcalidrawElement } from '@excalidraw/excalidraw/element/types';
 import { CurioCollabProvider, type CollabStatus } from '../../lib/collab';
 import { ANCHOR_EVENTS } from '../../lib/anchors';
 import { useFollowPresenter } from '../../lib/follow';
@@ -10,14 +10,6 @@ import { CollaboratorChips, FollowBanner } from '../PresenceChips';
 import { PresenceBadge, type CollabEditorProps } from './MarkdownCollabEditor';
 import '../viewers/media-viewers.css';
 import { EXCALIDRAW_REVEAL_TIMEOUT_MS, fitExcalidrawScene } from '../../lib/diagramFit';
-
-/** Excalidraw scenes are serialized by the library itself; only `id` is relied on here. */
-interface SceneElement extends Record<string, unknown> {
-  id: string;
-  isDeleted?: boolean;
-  version?: number;
-  versionNonce?: number;
-}
 
 const EXCALIDRAW_UI_OPTIONS: ExcalidrawProps['UIOptions'] = {
   canvasActions: { loadScene: false },
@@ -69,9 +61,12 @@ export function ExcalidrawCollabEditor({
   const applyingRemote = useRef(false);
   const sceneReadyRef = useRef(false);
   const resetTimerRef = useRef<number | null>(null);
+  const sceneFrameRef = useRef<number | null>(null);
   // Tracks the last synced `version:versionNonce` per element id so Excalidraw's 60Hz
   // pointer-move `onChange` skips `JSON.stringify` on unchanged shapes.
   const syncedVersionRef = useRef<Map<string, string>>(new Map());
+  // Incremental parsed-element cache: remote Y.Map updates only re-parse changed keys.
+  const parsedCacheRef = useRef<Map<string, ExcalidrawElement>>(new Map());
 
   // Stable provider: callbacks live in a ref so the Y.Doc and socket are not recreated.
   const callbacks = useRef({ onReadOnly, onAccessRevoked });
@@ -125,23 +120,87 @@ export function ExcalidrawCollabEditor({
     };
   }, []);
 
-  const readScene = useCallback((): SceneElement[] => {
-    const elements: SceneElement[] = [];
+  const elementsFromCache = useCallback((): ExcalidrawElement[] => {
+    const elements: ExcalidrawElement[] = [];
+    parsedCacheRef.current.forEach((parsed) => {
+      if (parsed.isDeleted !== true) elements.push(parsed);
+    });
+    return elements;
+  }, []);
+
+  const readScene = useCallback((): ExcalidrawElement[] => {
+    const cache = parsedCacheRef.current;
+    cache.clear();
     const versions = new Map<string, string>();
     elementsMap.forEach((value, key) => {
       try {
         // SAFETY: values are written from Excalidraw's own element objects (see onChange).
-        const parsed = JSON.parse(value) as SceneElement;
+        const parsed = JSON.parse(value) as ExcalidrawElement;
         const vKey = elementVersionKey(parsed);
         if (vKey !== null) versions.set(key, vKey);
-        if (parsed.isDeleted !== true) elements.push(parsed);
+        cache.set(key, parsed);
       } catch {
         /* skip malformed element */
       }
     });
     syncedVersionRef.current = versions;
-    return elements;
-  }, [elementsMap]);
+    return elementsFromCache();
+  }, [elementsMap, elementsFromCache]);
+
+  const updateCacheForKey = useCallback(
+    (key: string): void => {
+      const cache = parsedCacheRef.current;
+      const versions = syncedVersionRef.current;
+      const raw = elementsMap.get(key);
+      if (raw === undefined) {
+        cache.delete(key);
+        versions.delete(key);
+        return;
+      }
+      try {
+        // SAFETY: values are written from Excalidraw's own element objects (see onChange).
+        const parsed = JSON.parse(raw) as ExcalidrawElement;
+        cache.set(key, parsed);
+        const vKey = elementVersionKey(parsed);
+        if (vKey !== null) versions.set(key, vKey);
+        else versions.delete(key);
+      } catch {
+        cache.delete(key);
+        versions.delete(key);
+      }
+    },
+    [elementsMap],
+  );
+
+  const finishApplyingRemote = useCallback((): void => {
+    if (resetTimerRef.current !== null) window.clearTimeout(resetTimerRef.current);
+    resetTimerRef.current = window.setTimeout(() => {
+      resetTimerRef.current = null;
+      applyingRemote.current = false;
+      sceneReadyRef.current = true;
+    }, 0);
+  }, []);
+
+  const scheduleRemoteSceneUpdate = useCallback((): void => {
+    applyingRemote.current = true;
+    if (resetTimerRef.current !== null) {
+      window.clearTimeout(resetTimerRef.current);
+      resetTimerRef.current = null;
+    }
+    if (sceneFrameRef.current !== null) return;
+    sceneFrameRef.current = window.requestAnimationFrame(() => {
+      sceneFrameRef.current = null;
+      const api = apiRef.current;
+      if (!api) {
+        applyingRemote.current = false;
+        return;
+      }
+      // SAFETY: the cached scene values are Excalidraw elements (written by onChange).
+      api.updateScene({ elements: elementsFromCache() as unknown as OrderedExcalidrawElement[] });
+      if (!fittedRef.current) fittedRef.current = fitExcalidrawScene(api, () => setRevealed(true));
+      finishApplyingRemote();
+    });
+  }, [elementsFromCache, finishApplyingRemote]);
 
   useEffect(() => {
     const publishCount = (): void => setElementCount(elementsMap.size);
@@ -164,47 +223,53 @@ export function ExcalidrawCollabEditor({
     (api: ExcalidrawImperativeAPI) => {
       apiRef.current = api;
       applyingRemote.current = true;
-      if (resetTimerRef.current !== null) window.clearTimeout(resetTimerRef.current);
-      // SAFETY: the serialized scene values are Excalidraw elements (written by onChange).
-      api.updateScene({ elements: readScene() as unknown as OrderedExcalidrawElement[] });
-      if (!fittedRef.current) fittedRef.current = fitExcalidrawScene(api, () => setRevealed(true));
-      resetTimerRef.current = window.setTimeout(() => {
+      if (resetTimerRef.current !== null) {
+        window.clearTimeout(resetTimerRef.current);
         resetTimerRef.current = null;
-        applyingRemote.current = false;
-        sceneReadyRef.current = true;
-      }, 0);
+      }
+      if (sceneFrameRef.current !== null) {
+        window.cancelAnimationFrame(sceneFrameRef.current);
+        sceneFrameRef.current = null;
+      }
+      // The collab effect may not have populated the incremental cache yet when Excalidraw
+      // reports ready; fall back to a full read instead of painting an empty scene.
+      const elements =
+        parsedCacheRef.current.size === 0 && elementsMap.size > 0 ? readScene() : elementsFromCache();
+      // SAFETY: the cached scene values are Excalidraw elements (written by onChange).
+      api.updateScene({ elements: elements as unknown as OrderedExcalidrawElement[] });
+      if (!fittedRef.current) fittedRef.current = fitExcalidrawScene(api, () => setRevealed(true));
+      finishApplyingRemote();
     },
-    [readScene],
+    [elementsMap, elementsFromCache, readScene, finishApplyingRemote],
   );
 
   useEffect(() => {
     sceneReadyRef.current = false;
     const applyRemote = (event?: Y.YMapEvent<string>): void => {
       if (event && event.transaction.local) return;
-      const api = apiRef.current;
-      if (!api) return;
-      applyingRemote.current = true;
-      if (resetTimerRef.current !== null) window.clearTimeout(resetTimerRef.current);
-      // SAFETY: the serialized scene values are Excalidraw elements (written by onChange).
-      api.updateScene({ elements: readScene() as unknown as OrderedExcalidrawElement[] });
-      // The room's first sync can arrive after mount: center on the scene once it exists.
-      if (!fittedRef.current) fittedRef.current = fitExcalidrawScene(api, () => setRevealed(true));
-      resetTimerRef.current = window.setTimeout(() => {
-        resetTimerRef.current = null;
-        applyingRemote.current = false;
-        sceneReadyRef.current = true;
-      }, 0);
+      if (event) {
+        if (event.keysChanged.size === 0) return;
+        for (const key of event.keysChanged) updateCacheForKey(key);
+      } else {
+        readScene();
+      }
+      if (!apiRef.current) return;
+      scheduleRemoteSceneUpdate();
     };
     applyRemote();
     elementsMap.observe(applyRemote);
     return () => {
       elementsMap.unobserve(applyRemote);
+      if (sceneFrameRef.current !== null) {
+        window.cancelAnimationFrame(sceneFrameRef.current);
+        sceneFrameRef.current = null;
+      }
       if (resetTimerRef.current !== null) {
         window.clearTimeout(resetTimerRef.current);
         resetTimerRef.current = null;
       }
     };
-  }, [elementsMap, Excalidraw, readScene]);
+  }, [elementsMap, Excalidraw, readScene, updateCacheForKey, scheduleRemoteSceneUpdate]);
 
   // M26 follow mode: publish the board viewport, replay a followed peer's pan/zoom.
   const follow = useFollowPresenter(provider, {
@@ -261,7 +326,7 @@ export function ExcalidrawCollabEditor({
     }
     if (!sceneReadyRef.current || applyingRemote.current || readOnly) return;
     const versionCache = syncedVersionRef.current;
-    const changed: { id: string; json: string; versionKey: string | null }[] = [];
+    const changed: { id: string; json: string; versionKey: string | null; snapshot: ExcalidrawElement }[] = [];
     const seen = new Set<string>();
     for (const element of elements) {
       seen.add(element.id);
@@ -271,7 +336,12 @@ export function ExcalidrawCollabEditor({
       }
       const json = JSON.stringify(element);
       if (elementsMap.get(element.id) !== json) {
-        changed.push({ id: element.id, json, versionKey: vKey });
+        changed.push({
+          id: element.id,
+          json,
+          versionKey: vKey,
+          snapshot: JSON.parse(json) as ExcalidrawElement,
+        });
       } else if (vKey !== null) {
         versionCache.set(element.id, vKey);
       }
@@ -284,10 +354,12 @@ export function ExcalidrawCollabEditor({
     provider.doc.transact(() => {
       for (const entry of changed) {
         elementsMap.set(entry.id, entry.json);
+        parsedCacheRef.current.set(entry.id, entry.snapshot);
         if (entry.versionKey !== null) versionCache.set(entry.id, entry.versionKey);
       }
       for (const key of removed) {
         elementsMap.delete(key);
+        parsedCacheRef.current.delete(key);
         versionCache.delete(key);
       }
     }, 'local');

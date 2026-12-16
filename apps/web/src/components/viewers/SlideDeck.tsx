@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
+import { memo, useCallback, useEffect, useLayoutEffect, useRef, useState, type ReactNode, type RefObject } from 'react';
 import { renderSanitizedInto } from '../../lib/safeDom';
 import './slide-deck.css';
 
@@ -125,20 +125,62 @@ export function SlideCanvas({ index, children, fit = 'width', contentKey, classN
   );
 }
 
+type MarkedApi = typeof import('marked').marked;
+let liteMarked: MarkedApi | null = null;
+let liteMarkedPromise: Promise<MarkedApi> | null = null;
+const LITE_HTML_CACHE_LIMIT = 100;
+const liteHtmlCache = new Map<string, string>();
+
+function loadLiteMarked(): Promise<MarkedApi> {
+  if (liteMarked) return Promise.resolve(liteMarked);
+  if (!liteMarkedPromise) {
+    liteMarkedPromise = import('marked').then(({ marked }) => {
+      liteMarked = marked;
+      return marked;
+    });
+  }
+  return liteMarkedPromise;
+}
+
+function parseLiteHtml(marked: MarkedApi, markdown: string): string {
+  const cached = liteHtmlCache.get(markdown);
+  if (cached !== undefined) return cached;
+  const html = marked.parse(markdown, { gfm: true, async: false, breaks: false }) as string;
+  if (liteHtmlCache.size >= LITE_HTML_CACHE_LIMIT) {
+    const oldest = liteHtmlCache.keys().next().value;
+    if (oldest !== undefined) liteHtmlCache.delete(oldest);
+  }
+  liteHtmlCache.set(markdown, html);
+  return html;
+}
+
 /** Lightweight sanitized Markdown for thumbnails (no Mermaid/KaTeX/highlight passes). */
 export function LiteSlideBody({ markdown }: { markdown: string }) {
   const ref = useRef<HTMLDivElement | null>(null);
+  const [html, setHtml] = useState<string | null>(() => liteHtmlCache.get(markdown) ?? null);
   useEffect(() => {
     let cancelled = false;
-    void import('marked').then(({ marked }) => {
-      const node = ref.current;
-      if (cancelled || !node) return;
-      renderSanitizedInto(node, marked.parse(markdown, { gfm: true, async: false, breaks: false }) as string);
+    const cached = liteHtmlCache.get(markdown);
+    if (cached !== undefined) {
+      setHtml(cached);
+      return;
+    }
+    if (liteMarked) {
+      setHtml(parseLiteHtml(liteMarked, markdown));
+      return;
+    }
+    void loadLiteMarked().then((marked) => {
+      if (!cancelled) setHtml(parseLiteHtml(marked, markdown));
     });
     return () => {
       cancelled = true;
     };
   }, [markdown]);
+  useEffect(() => {
+    const node = ref.current;
+    if (!node || html === null) return;
+    renderSanitizedInto(node, html);
+  }, [html]);
   return <div ref={ref} className="prose max-w-none" />;
 }
 
@@ -146,6 +188,35 @@ export interface FilmstripSlide {
   index: number;
   markdown: string;
 }
+
+const FilmstripSlideItem = memo(function FilmstripSlideItem({
+  slide,
+  active,
+  onSelect,
+  buttonRef,
+}: {
+  slide: FilmstripSlide;
+  active: boolean;
+  onSelect: (index: number) => void;
+  buttonRef: RefObject<HTMLButtonElement | null> | null;
+}) {
+  return (
+    <button
+      ref={buttonRef ?? undefined}
+      type="button"
+      className={`curio-filmstrip__item ${active ? 'is-active' : ''}`}
+      aria-label={`Go to slide ${slide.index}`}
+      aria-current={active ? 'true' : undefined}
+      onClick={() => onSelect(slide.index)}
+    >
+      <span className="curio-filmstrip__face" aria-hidden="true" inert>
+        <SlideCanvas index={slide.index} contentKey={slide.markdown}>
+          <LiteSlideBody markdown={slide.markdown} />
+        </SlideCanvas>
+      </span>
+    </button>
+  );
+});
 
 /** Clickable row of slide thumbnails; faces are inert and hidden from the accessibility tree. */
 export function SlideFilmstrip({
@@ -164,26 +235,15 @@ export function SlideFilmstrip({
   if (slides.length <= 1) return null;
   return (
     <div className="curio-filmstrip curio-scrollbar" data-testid="slide-filmstrip" data-print-hide>
-      {slides.map((slide) => {
-        const active = slide.index === current;
-        return (
-          <button
-            key={slide.index}
-            ref={active ? activeRef : undefined}
-            type="button"
-            className={`curio-filmstrip__item ${active ? 'is-active' : ''}`}
-            aria-label={`Go to slide ${slide.index}`}
-            aria-current={active ? 'true' : undefined}
-            onClick={() => onSelect(slide.index)}
-          >
-            <span className="curio-filmstrip__face" aria-hidden="true" inert>
-              <SlideCanvas index={slide.index} contentKey={slide.markdown}>
-                <LiteSlideBody markdown={slide.markdown} />
-              </SlideCanvas>
-            </span>
-          </button>
-        );
-      })}
+      {slides.map((slide) => (
+        <FilmstripSlideItem
+          key={slide.index}
+          slide={slide}
+          active={slide.index === current}
+          onSelect={onSelect}
+          buttonRef={slide.index === current ? activeRef : null}
+        />
+      ))}
     </div>
   );
 }

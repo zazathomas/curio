@@ -36,6 +36,24 @@ export function clampRatio(value: number): number {
   return Math.min(Math.max(value, 0), 1);
 }
 
+/** True when the user asked the OS/browser to minimize motion. */
+export function prefersReducedMotion(): boolean {
+  return (
+    typeof window !== 'undefined' &&
+    typeof window.matchMedia === 'function' &&
+    window.matchMedia('(prefers-reduced-motion: reduce)').matches
+  );
+}
+
+/** Scroll behavior for JavaScript scrolls: instant when the user prefers reduced motion. */
+export function scrollBehaviorFor(reducedMotion: boolean): ScrollBehavior {
+  return reducedMotion ? 'auto' : 'smooth';
+}
+
+export function smoothScrollBehavior(): ScrollBehavior {
+  return scrollBehaviorFor(prefersReducedMotion());
+}
+
 export interface UseFollowOptions {
   /** Identity published on awareness so peers can render a chip and follow us. */
   user: { name: string; color: string };
@@ -187,7 +205,7 @@ export function applyScrollRatio(container: HTMLElement | null, ratio: number): 
   const scroller = resolveScrollContainer(container);
   if (!scroller) return;
   const scrollable = scroller.scrollHeight - scroller.clientHeight;
-  scroller.scrollTo({ top: Math.max(0, clampRatio(ratio) * scrollable), behavior: 'smooth' });
+  scroller.scrollTo({ top: Math.max(0, clampRatio(ratio) * scrollable), behavior: smoothScrollBehavior() });
 }
 
 /** Publish the document scroll ratio and the heading nearest the top of the viewport. */
