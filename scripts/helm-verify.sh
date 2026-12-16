@@ -22,6 +22,8 @@ echo "[helm-verify] helm template (full feature set)"
 helm template "${RELEASE}" "${CHART}" \
   --set secrets.create=true \
   --set secrets.sessionSecret=0123456789abcdef0123456789abcdef \
+  --set config.oidcScopes="openid email profile groups" \
+  --set config.oidcGroupPatterns="curio-*" \
   --set secrets.databaseUrl='postgres://curio:curio@db:5432/curio' \
   --set autoscaling.enabled=true \
   --set ingress.renderOrigin.enabled=true \
@@ -56,6 +58,13 @@ render_check() {
 
 render_check /tmp/curio-helm-default.yaml
 render_check /tmp/curio-helm-full.yaml
+
+for key in OIDC_GROUP_CLAIM OIDC_GROUP_PATTERNS OIDC_FETCH_USERINFO OIDC_SCOPES; do
+  if ! grep -q -- "  ${key}:" /tmp/curio-helm-full.yaml; then
+    echo "[helm-verify] MISSING in /tmp/curio-helm-full.yaml: ${key}" >&2
+    exit 1
+  fi
+done
 
 if grep -q 'value: /api' /tmp/curio-helm-full.yaml; then
   echo "[helm-verify] RENDER_ORIGIN ingress must never expose /api" >&2

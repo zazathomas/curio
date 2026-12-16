@@ -31,6 +31,15 @@ config:
   nodeEnv: production
   authMode: magic_link
   oidcRequireEmailVerified: true
+  # Comma/space-separated OIDC scopes; empty uses Curio's default
+  # (adds "groups" automatically when oidcGroupPatterns is set).
+  oidcScopes: ""
+  # ID token claim containing group names.
+  oidcGroupClaim: "groups"
+  # Comma/newline-separated glob or /regex/[i] allowlist for OIDC groups.
+  oidcGroupPatterns: ""
+  # Query the UserInfo endpoint when the ID token omits the group claim.
+  oidcFetchUserinfo: true
   logLevel: info
   policyPublicLinks: false
   policyEmailDomains: ""
