@@ -281,11 +281,17 @@
 }
 
 /* ------------------------------------------------------------------ */
-/* Results region: enter animation keyed by view/scope/folder/filters  */
+/* Results region: enter animation keyed by view                      */
 /* ------------------------------------------------------------------ */
 
 .library-page .library-results {
   min-height: 8rem;
+}
+
+/* Background refreshes keep the previous cards visible with a subtle busy treatment. */
+.library-page .library-results[aria-busy='true'] {
+  opacity: 0.72;
+  transition: opacity 0.12s ease;
 }
 
 .library-page .library-foot {
@@ -1808,16 +1814,16 @@
 /* Offscreen deferral for long libraries (sizes follow the new cards)  */
 /* ------------------------------------------------------------------ */
 
-@media (prefers-reduced-motion: no-preference) {
-  .curio-gallery-grid > li:nth-child(n + 13) {
-    content-visibility: auto;
-    contain-intrinsic-block-size: auto 17rem;
-  }
+/* Offscreen deferral applies in both motion modes; descendants stay cheap without altering
+   the intrinsic size of cards already on screen. */
+.curio-gallery-grid > li:nth-child(n + 13) {
+  content-visibility: auto;
+  contain-intrinsic-block-size: auto 17rem;
+}
 
-  .curio-gallery-rows > li:nth-child(n + 21) {
-    content-visibility: auto;
-    contain-intrinsic-block-size: auto 4.5rem;
-  }
+.curio-gallery-rows > li:nth-child(n + 21) {
+  content-visibility: auto;
+  contain-intrinsic-block-size: auto 4.5rem;
 }
 
 /*
@@ -1899,7 +1905,8 @@
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .filecard {
+  .filecard,
+  .library-page .library-results[aria-busy='true'] {
     transition: none;
   }
 }

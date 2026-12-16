@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useId, useRef, useState } from 'react';
+import { memo, useCallback, useEffect, useId, useRef, useState } from 'react';
 import { Link, useLocation } from 'react-router-dom';
 import { Inbox as InboxIcon } from 'lucide-react';
 import { EmptyState } from '../components/EmptyState';
@@ -66,8 +66,9 @@ export function inboxSurface(input: {
   loadMoreError: string | null;
 }): 'error' | 'loading' | 'filling' | 'empty' | 'list' | 'none' {
   if (input.error) return 'error';
-  if (input.loading) return 'loading';
+  // Existing rows stay on screen while a background refresh runs; skeletons only fill an empty list.
   if (input.count > 0) return 'list';
+  if (input.loading) return 'loading';
   if (!input.hasMore) return 'empty';
   return input.loadMoreError ? 'none' : 'filling';
 }
@@ -150,7 +151,7 @@ export function ReviewInboxPage({ me }: ReviewInboxPageProps) {
     void load();
   }, [me?.authenticated, load, location.key]);
 
-  const dismiss = async (item: InboxItem): Promise<void> => {
+  const dismiss = useCallback(async (item: InboxItem): Promise<void> => {
     if (item.kind !== 'mention') return;
     setDismissing((current) => new Set(current).add(item.id));
     setDismissErrors((current) => {
@@ -176,7 +177,7 @@ export function ReviewInboxPage({ me }: ReviewInboxPageProps) {
         return next;
       });
     }
-  };
+  }, [announce]);
 
   const hasMore = nextCursor !== null;
   const surface = inboxSurface({ loading, error, count: items.length, hasMore, loadMoreError });
@@ -220,7 +221,8 @@ export function ReviewInboxPage({ me }: ReviewInboxPageProps) {
             Retry
           </button>
         </div>
-      ) : loading || surface === 'filling' ? (
+      ) : null}
+      {items.length === 0 && (loading || surface === 'filling') ? (
         <ul
           className="divide-y divide-[var(--color-line)] border border-[var(--color-line)] bg-[var(--color-surface)]"
           role="status"
@@ -234,7 +236,8 @@ export function ReviewInboxPage({ me }: ReviewInboxPageProps) {
             </li>
           ))}
         </ul>
-      ) : items.length === 0 && !hasMore ? (
+      ) : null}
+      {!error && !loading && items.length === 0 && !hasMore ? (
         <EmptyState
           icon={<InboxIcon className="h-6 w-6" aria-hidden="true" />}
           title="Nothing is waiting for you"
@@ -245,10 +248,12 @@ export function ReviewInboxPage({ me }: ReviewInboxPageProps) {
             </Link>
           }
         />
-      ) : items.length > 0 ? (
+      ) : null}
+      {items.length > 0 ? (
         <ul
           className="divide-y divide-[var(--color-line)] border border-[var(--color-line)] bg-[var(--color-surface)]"
           aria-labelledby="inbox-heading"
+          aria-busy={loading || undefined}
           data-testid="inbox-list"
         >
           {items.map((item) => (
@@ -257,7 +262,7 @@ export function ReviewInboxPage({ me }: ReviewInboxPageProps) {
               item={item}
               dismissing={dismissing.has(item.id)}
               dismissError={dismissErrors[item.id] ?? null}
-              onDismiss={() => void dismiss(item)}
+              onDismiss={dismiss}
             />
           ))}
         </ul>
@@ -317,7 +322,7 @@ export function inboxHandoffTarget(item: InboxItem): { slug: string; target: Rev
  * arrived, and why it is here. Only a mention offers a dismissal; a confirmation is decided on
  * its own page, never from here. Mentions and proposals offer an exact "Copy for agent".
  */
-function InboxRow({
+const InboxRow = memo(function InboxRow({
   item,
   dismissing,
   dismissError,
@@ -326,7 +331,7 @@ function InboxRow({
   item: InboxItem;
   dismissing: boolean;
   dismissError: string | null;
-  onDismiss: () => void;
+  onDismiss: (item: InboxItem) => void | Promise<void>;
 }) {
   const reasonId = useId();
   const isMention = item.kind === 'mention';
@@ -379,7 +384,7 @@ function InboxRow({
             {dismissError}{' '}
             <button
               type="button"
-              onClick={onDismiss}
+              onClick={() => void onDismiss(item)}
               disabled={dismissing}
               className="ml-2 border border-[var(--color-danger)] bg-[var(--color-surface)] px-3 py-1 text-xs font-medium text-[var(--color-danger)] hover:bg-[var(--color-surface-hover)] disabled:opacity-60"
             >
@@ -397,7 +402,7 @@ function InboxRow({
           aria-busy={dismissing}
           aria-label={`Dismiss mention on ${item.label}`}
           title="Hide this mention from your inbox only; the comment stays."
-          onClick={onDismiss}
+          onClick={() => void onDismiss(item)}
           className="border border-[var(--color-line)] px-3 py-1.5 text-[var(--color-ink)] hover:bg-[var(--color-surface-hover)] disabled:opacity-60"
         >
           {dismissing ? 'Dismissing…' : 'Dismiss'}
@@ -410,4 +415,4 @@ function InboxRow({
       ) : null}
     </li>
   );
-}
+});
