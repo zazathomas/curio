@@ -5,10 +5,17 @@
  */
 
 import sharp from 'sharp';
-import { chromium, type BrowserContextOptions, type PDFOptions } from 'playwright-core';
-import { describe, expect, it, vi } from 'vitest';
+import { chromium, type Browser, type BrowserContextOptions, type PDFOptions } from 'playwright-core';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import type { ExportArtifactPayload, ExportAssetPayload, PdfExportOptions } from '@curio/shared';
-import { convert, convertPdf, convertPng, exportHtml } from '../src/converters.js';
+import {
+  convert,
+  convertPdf,
+  convertPng,
+  exportHtml,
+  launchExportChromium,
+  setTestChromiumBrowser,
+} from '../src/converters.js';
 
 const JOB_ID = '0b1f3c2a-5d4e-4f60-8a71-9283c4d5e6f7';
 const SLUG = 'viz-dash-7c1e';
@@ -102,7 +109,57 @@ function markdownArtifact(): ExportArtifactPayload {
   };
 }
 
-async function withInstrumentedChromium<T>(run: () => Promise<T>): Promise<{ result: T; trace: ChromiumTrace }> {
+function instrumentBrowser(browser: Browser, trace: ChromiumTrace): () => void {
+  const originalNewContext = browser.newContext.bind(browser);
+  browser.newContext = async (contextOptions?: BrowserContextOptions) => {
+    trace.contextOptions = contextOptions;
+    const context = await originalNewContext(contextOptions);
+    const originalNewPage = context.newPage.bind(context);
+    context.newPage = async () => {
+      const page = await originalNewPage();
+      page.on('request', (request) => trace.requested.push(request.url()));
+      page.on('requestfailed', (request) =>
+        trace.failed.push({ url: request.url(), errorText: request.failure()?.errorText ?? '' }),
+      );
+      page.on('response', (response) => trace.responded.push(response.url()));
+      const originalEmulateMedia = page.emulateMedia.bind(page);
+      page.emulateMedia = async (mediaOptions) => {
+        trace.mediaCalls.push(mediaOptions);
+        return originalEmulateMedia(mediaOptions);
+      };
+      const originalPdf = page.pdf.bind(page);
+      page.pdf = async (pdfOptions?: PDFOptions) => {
+        trace.pdfOptions.push(pdfOptions);
+        trace.scriptRan.push(
+          await page.evaluate(() => document.documentElement.getAttribute('data-curio-js-ran')),
+        );
+        return originalPdf(pdfOptions);
+      };
+      return page;
+    };
+    return context;
+  };
+  return () => {
+    browser.newContext = originalNewContext;
+  };
+}
+
+let sharedBrowser: Browser | null = null;
+
+beforeAll(async () => {
+  sharedBrowser = await launchExportChromium();
+  setTestChromiumBrowser(sharedBrowser);
+});
+
+afterAll(async () => {
+  setTestChromiumBrowser(null);
+  if (sharedBrowser) await sharedBrowser.close().catch(() => undefined);
+});
+
+async function withInstrumentedChromium<T>(
+  run: () => Promise<T>,
+  options: { freshBrowser?: boolean } = {},
+): Promise<{ result: T; trace: ChromiumTrace }> {
   const trace: ChromiumTrace = {
     launchArgs: [],
     contextOptions: undefined,
@@ -113,45 +170,29 @@ async function withInstrumentedChromium<T>(run: () => Promise<T>): Promise<{ res
     failed: [],
     responded: [],
   };
+  if (sharedBrowser && !options.freshBrowser) {
+    const restore = instrumentBrowser(sharedBrowser, trace);
+    try {
+      return { result: await run(), trace };
+    } finally {
+      restore();
+    }
+  }
+  const previous = sharedBrowser;
+  // Launch-option coverage goes through a direct, instrumented `chromium.launch`, not the shared browser.
+  if (options.freshBrowser) setTestChromiumBrowser(null);
   const originalLaunch = chromium.launch.bind(chromium);
-  const launch = vi.spyOn(chromium, 'launch').mockImplementation(async (options) => {
-    trace.launchArgs = options?.args ?? [];
-    const browser = await originalLaunch(options);
-    const originalNewContext = browser.newContext.bind(browser);
-    browser.newContext = async (contextOptions?: BrowserContextOptions) => {
-      trace.contextOptions = contextOptions;
-      const context = await originalNewContext(contextOptions);
-      const originalNewPage = context.newPage.bind(context);
-      context.newPage = async () => {
-        const page = await originalNewPage();
-        page.on('request', (request) => trace.requested.push(request.url()));
-        page.on('requestfailed', (request) =>
-          trace.failed.push({ url: request.url(), errorText: request.failure()?.errorText ?? '' }),
-        );
-        page.on('response', (response) => trace.responded.push(response.url()));
-        const originalEmulateMedia = page.emulateMedia.bind(page);
-        page.emulateMedia = async (mediaOptions) => {
-          trace.mediaCalls.push(mediaOptions);
-          return originalEmulateMedia(mediaOptions);
-        };
-        const originalPdf = page.pdf.bind(page);
-        page.pdf = async (pdfOptions?: PDFOptions) => {
-          trace.pdfOptions.push(pdfOptions);
-          trace.scriptRan.push(
-            await page.evaluate(() => document.documentElement.getAttribute('data-curio-js-ran')),
-          );
-          return originalPdf(pdfOptions);
-        };
-        return page;
-      };
-      return context;
-    };
+  const launch = vi.spyOn(chromium, 'launch').mockImplementation(async (launchOptions) => {
+    trace.launchArgs = launchOptions?.args ?? [];
+    const browser = await originalLaunch(launchOptions);
+    instrumentBrowser(browser, trace);
     return browser;
   });
   try {
     return { result: await run(), trace };
   } finally {
     launch.mockRestore();
+    if (options.freshBrowser) setTestChromiumBrowser(previous);
   }
 }
 
@@ -191,8 +232,9 @@ describe('visual snapshot PDF and PNG export (JS-free worker)', () => {
     const asset = await solidPng('#22c55e', 32, 32);
     const artifact = snapshotArtifact({ assets: { [ASSET_ID]: asset } });
 
-    const { result: pdf, trace } = await withInstrumentedChromium(() =>
-      convert({ job_id: JOB_ID, format: 'pdf', artifacts: [artifact] }),
+    const { result: pdf, trace } = await withInstrumentedChromium(
+      () => convert({ job_id: JOB_ID, format: 'pdf', artifacts: [artifact] }),
+      { freshBrowser: true },
     );
     expect(pdf.mime).toBe('application/pdf');
     expect(pdf.data.subarray(0, 5).toString('latin1')).toBe('%PDF-');

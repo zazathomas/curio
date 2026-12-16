@@ -10,7 +10,7 @@ import path from 'node:path';
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import JSZip from 'jszip';
 import ExcelJS from 'exceljs';
-import { chromium, type Page } from 'playwright-core';
+import { chromium, type Browser, type Page } from 'playwright-core';
 import {
   neutralizeSpreadsheetValue,
   parseCsvRows,
@@ -36,21 +36,28 @@ import {
   inlineExportAssets,
   isRendererCrash,
   isRendererFailure,
+  launchExportChromium,
   pdfFidelityCss,
   resolvePdfLayout,
   sanitizeSvgForExport,
+  setTestChromiumBrowser,
   stripExecutableMarkup,
   toExportFailure,
 } from '../src/converters.js';
 
 let workDir = '';
+let sharedBrowser: Browser | null = null;
 
 beforeAll(async () => {
   workDir = await mkdtemp(path.join(tmpdir(), 'curio-export-'));
   process.env.TMPDIR = workDir;
+  sharedBrowser = await launchExportChromium();
+  setTestChromiumBrowser(sharedBrowser);
 });
 
 afterAll(async () => {
+  setTestChromiumBrowser(null);
+  if (sharedBrowser) await sharedBrowser.close().catch(() => undefined);
   if (workDir) await rm(workDir, { recursive: true, force: true });
 });
 
@@ -439,6 +446,8 @@ async function withFakeBrowser<T>(
       browserClosed = true;
     },
   };
+  const previous = sharedBrowser;
+  setTestChromiumBrowser(null);
   const launch = vi.spyOn(chromium, 'launch').mockImplementation(async (options) => {
     fake.launchOptions = options;
     return browser as never;
@@ -447,6 +456,7 @@ async function withFakeBrowser<T>(
     return { result: await run(), browserClosed, ...fake };
   } finally {
     launch.mockRestore();
+    setTestChromiumBrowser(previous);
   }
 }
 

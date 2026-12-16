@@ -5,7 +5,7 @@
  */
 
 import { marked } from 'marked';
-import { chromium, type Page } from 'playwright-core';
+import { chromium, type Browser, type BrowserContext, type Page } from 'playwright-core';
 import {
   AlignmentType,
   Document,
@@ -109,6 +109,34 @@ export function configuredMemoryLimitMb(): number | undefined {
 
 /** Pages whose renderer crashed. A crashed page is never reused for fallback rendering. */
 const crashedPages = new WeakSet<Page>();
+
+/** Original `chromium.launch` captured at module load, so tests can tell when it has been mocked. */
+const originalChromiumLaunch = chromium.launch;
+
+let testChromiumBrowser: Browser | null = null;
+
+/**
+ * Opt-in test seam: register one already-launched browser to reuse across renders in a test file.
+ * Production workers never call this, and a mocked/spied `chromium.launch` always wins over it.
+ */
+export function setTestChromiumBrowser(browser: Browser | null): void {
+  testChromiumBrowser = browser;
+}
+
+/** Launch Chromium with the worker's hardened no-network, no-sandbox flags (EX-2). */
+export async function launchExportChromium(): Promise<Browser> {
+  const executablePath = process.env.CHROMIUM_PATH?.trim() || undefined;
+  return chromium.launch({
+    ...(executablePath ? { executablePath } : {}),
+    args: [
+      '--no-sandbox',
+      '--disable-dev-shm-usage',
+      '--disable-gpu',
+      '--host-resolver-rules=MAP * ~NOTFOUND',
+      '--proxy-server=127.0.0.1:9',
+    ],
+  });
+}
 
 // Playwright reports renderer deaths as a `crash` event plus one of these messages; the
 // browser-wide variant appears when Chromium itself (not just a tab) is torn down.
@@ -503,27 +531,25 @@ async function renderWithChromium<T>(
     throw new Error('Export aborted before launch.');
   }
   const startedAt = Date.now();
-  const executablePath = process.env.CHROMIUM_PATH?.trim() || undefined;
   const format = options.label === 'PDF' ? 'pdf' : 'png';
-  const browser = await chromium.launch({
-    ...(executablePath ? { executablePath } : {}),
-    args: [
-      '--no-sandbox',
-      '--disable-dev-shm-usage',
-      '--disable-gpu',
-      '--host-resolver-rules=MAP * ~NOTFOUND',
-      '--proxy-server=127.0.0.1:9',
-    ],
-  });
+  const sharedBrowser = chromium.launch === originalChromiumLaunch ? testChromiumBrowser : null;
+  const usesSharedBrowser = sharedBrowser !== null;
+  const browser = sharedBrowser ?? (await launchExportChromium());
   let timer: ReturnType<typeof setTimeout> | undefined;
+  let context: BrowserContext | undefined;
   let page: Page | undefined;
-  const abortAndClose = (): void => {
+  /** Close/retire the browser so a hung or crashed browser is never reused. */
+  const closeBrowser = (): void => {
+    if (usesSharedBrowser && testChromiumBrowser === browser) {
+      testChromiumBrowser = null;
+    }
     void browser.close().catch(() => undefined);
   };
+  const abortAndClose = closeBrowser;
   options.signal?.addEventListener('abort', abortAndClose, { once: true });
   try {
     const work = (async (): Promise<T> => {
-      const context = await browser.newContext({
+      context = await browser.newContext({
         javaScriptEnabled: false,
         viewport: { width: 1280, height: 800 },
       });
@@ -537,6 +563,8 @@ async function renderWithChromium<T>(
       // Chromium reports renderer crashes (typically OOM kills) here first; the page is unusable afterwards.
       page.on('crash', () => {
         if (page) crashedPages.add(page);
+        // A shared browser that crashed is retired rather than handed to the next render.
+        if (usesSharedBrowser) closeBrowser();
       });
       page.setDefaultTimeout(timeoutMs);
       const html = exportHtml(artifact);
@@ -547,7 +575,9 @@ async function renderWithChromium<T>(
       await settleImages(page);
       return await renderPage(page);
     })().catch((error: unknown): never => {
-      throw classifyRenderError(error, page, format);
+      const classified = classifyRenderError(error, page, format);
+      if (usesSharedBrowser && classified instanceof RendererCrashedError) closeBrowser();
+      throw classified;
     });
 
     const timeoutPromise = new Promise<never>((_, reject) => {
@@ -577,7 +607,10 @@ async function renderWithChromium<T>(
   } finally {
     if (timer) clearTimeout(timer);
     options.signal?.removeEventListener('abort', abortAndClose);
-    await browser.close().catch(() => undefined);
+    if (context && typeof context.close === 'function') {
+      await context.close().catch(() => undefined);
+    }
+    if (!usesSharedBrowser) await browser.close().catch(() => undefined);
   }
 }
 
