@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react';
 import * as Dialog from '@radix-ui/react-dialog';
 import { AlertTriangle } from 'lucide-react';
 import { api, ApiError } from '../lib/api';
+import { useDialogFocusRestore } from '../lib/workspaceFocus';
 
 export interface MaxVersionsDialogProps {
   open: boolean;
@@ -40,6 +41,12 @@ export function MaxVersionsDialog({
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [warning, setWarning] = useState<TruncationWarning | null>(null);
+  // Opened from a state-driven dropdown/picker, so there is no Dialog.Trigger to restore focus to.
+  const focus = useDialogFocusRestore(
+    '[data-testid="open-max-versions-dialog"]',
+    '[data-testid="artifact-actions-menu"]',
+    '[data-testid="history-max-versions-button"]',
+  );
 
   useEffect(() => {
     if (!open) return;
@@ -93,6 +100,7 @@ export function MaxVersionsDialog({
       <Dialog.Portal>
         <Dialog.Overlay className="fixed inset-0 z-40 bg-black/40" />
         <Dialog.Content
+          {...focus}
           data-testid="max-versions-dialog"
           className="curio-overlay-shadow fixed left-1/2 top-1/2 z-50 w-[min(28rem,calc(100vw-2rem))] -translate-x-1/2 -translate-y-1/2 border border-[var(--color-line-strong)] bg-[var(--color-surface)] p-5 text-sm text-[var(--color-ink)] outline-none"
         >

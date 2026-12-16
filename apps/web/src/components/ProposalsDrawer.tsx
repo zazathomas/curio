@@ -94,6 +94,16 @@ export function ProposalsDrawer({
   const [availability, setAvailability] = useState<'loading' | 'ready' | 'failed'>('loading');
   const [proposals, setProposals] = useState<EditProposalSummary[]>([]);
   const [status, setStatus] = useState<ProposalTab>('open');
+  // Mirror the active tab so async handlers never read a stale render closure.
+  const statusRef = useRef<ProposalTab>('open');
+  useEffect(() => {
+    statusRef.current = status;
+  }, [status]);
+  // Keep the URL-sync effect from re-running whenever the parent passes a fresh callback.
+  const onProposalLinkRef = useRef(onProposalLink);
+  useEffect(() => {
+    onProposalLinkRef.current = onProposalLink;
+  }, [onProposalLink]);
   const [selected, setSelected] = useState<string | null>(null);
   const [viewMode, setViewMode] = useState<ProposalViewMode>('both');
   const [diff, setDiff] = useState<{
@@ -175,17 +185,21 @@ export function ProposalsDrawer({
     setPinned(proposal);
     setUnavailableId(null);
     // The All tab lists every status, so a linked proposal can stay under it.
-    const tab = status === 'all' ? 'all' : proposalTabFor(proposal.status);
-    if (tab !== status) listRequest.current += 1;
-    setProposals((current) => tab !== status ? [proposal] : mergePinnedProposal(
+    const currentStatus = statusRef.current;
+    const tab = currentStatus === 'all' ? 'all' : proposalTabFor(proposal.status);
+    if (tab !== currentStatus) listRequest.current += 1;
+    setProposals((current) => tab !== currentStatus ? [proposal] : mergePinnedProposal(
       current.map((row) => row.id === proposal.id ? proposal : row), proposal,
     ));
-    setStatus((current) => (current === tab ? current : tab));
+    if (tab !== currentStatus) {
+      statusRef.current = tab;
+      setStatus(tab);
+    }
   };
 
   /** Explicit tab changes cancel delayed responses and release a deep-link pin. */
   const switchTab = (next: ProposalTab): void => {
-    if (next === status) return;
+    if (next === statusRef.current) return;
     listRequest.current += 1;
     pinnedIdRef.current = null;
     pinnedRef.current = null;
@@ -195,6 +209,7 @@ export function ProposalsDrawer({
     setUnavailableId(null);
     setProposals([]);
     setLoadingList(true);
+    statusRef.current = next;
     setStatus(next);
   };
 
@@ -227,8 +242,10 @@ export function ProposalsDrawer({
     pendingCompareRef.current = link.compare;
     if (link.tab && link.tab !== status) {
       // A linked proposal stays pinned: only the tab changes (switchTab would release the pin).
-      if (targetProposalId) setStatus(link.tab);
-      else switchTab(link.tab);
+      if (targetProposalId) {
+        statusRef.current = link.tab;
+        setStatus(link.tab);
+      } else switchTab(link.tab);
     }
     // Applied once per opening; later URL changes come from this view itself.
   }, [open]);
@@ -238,12 +255,12 @@ export function ProposalsDrawer({
   const linkedCompare = viewMode === defaultCompare ? 'both' : viewMode;
   useEffect(() => {
     if (!open || !linkAppliedRef.current) return;
-    onProposalLink?.(selected);
+    onProposalLinkRef.current?.(selected);
     replaceSearchParams(setSearchParams, (prev) => {
         const next = writeReviewLink(prev, { tab: status, compare: linkedCompare, proposal: selected });
       return next;
     });
-  }, [open, status, linkedCompare, selected, onProposalLink, setSearchParams]);
+  }, [open, status, linkedCompare, selected, setSearchParams]);
 
   useEffect(() => {
     // Right after opening on a link target the selection is about to snap to it; the previous
@@ -313,7 +330,7 @@ export function ProposalsDrawer({
     setDetail(proposal);
     setConflict(null);
     pinResolved(proposal);
-    if (status === proposalTabFor(proposal.status)) void load();
+    if (statusRef.current === proposalTabFor(proposal.status)) void load();
     onChanged();
   };
 
@@ -367,11 +384,12 @@ export function ProposalsDrawer({
         message: `Reapplied ${result.applied_hunks} hunk${result.applied_hunks === 1 ? '' : 's'} onto v${result.version} as a new, open proposal. The original is unchanged and nothing was merged.`,
       });
       // The new proposal is open: list it under that tab and select it exactly. The open tab is
-      // reloaded explicitly — a reload of whichever tab the reviewer was reading (superseded,
-      // say) would hand the selection back to that tab's first row before the open tab arrived.
+      // reloaded explicitly only when it was already active — switching tabs triggers the load
+      // through the load callback, and doing both would fetch the list twice.
+      const wasOpenTab = statusRef.current === 'open';
       switchTab('open');
       selectProposal(result.proposal.id);
-      if (status === 'open') await load('open');
+      if (wasOpenTab) await load('open');
       onChanged();
     } catch (err) {
       if (!openRef.current) return;
@@ -398,9 +416,10 @@ export function ProposalsDrawer({
       setDraft({ title: '', summary: '', content: '' });
       setRevisionId('');
       setComposerOpen(false);
+      const wasOpenTab = statusRef.current === 'open';
       switchTab('open');
       selectProposal(result.proposal.id);
-      if (status === 'open') await load('open');
+      if (wasOpenTab) await load('open');
     } catch (err) {
       setError(err instanceof ApiError ? err.message : 'Could not stage the proposal.');
     } finally {

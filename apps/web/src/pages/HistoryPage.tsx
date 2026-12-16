@@ -50,6 +50,11 @@ function sameRange(a: HistoryRange | null, b: HistoryRange): boolean {
   return a !== null && a.from === b.from && a.to === b.to;
 }
 
+/** A version-limit update only changes stored version rows when it actually truncated some. */
+export function shouldRefreshVersionsAfterLimitUpdate(result: { truncated_versions: number[] }): boolean {
+  return result.truncated_versions.length > 0;
+}
+
 /**
  * Version history with unified and side-by-side diffs (VS-4).
  *
@@ -63,6 +68,8 @@ export function HistoryPage({ me }: HistoryPageProps) {
   const requested = useMemo(() => parseHistoryRange(searchParams), [searchParams]);
   const requestedRef = useRef(requested);
   requestedRef.current = requested;
+  // Monotonic guard for follow-up version refreshes after restores/limit changes.
+  const versionsSeqRef = useRef(0);
 
   const [artifact, setArtifact] = useState<ArtifactView | null>(null);
   const [maxVersionsOpen, setMaxVersionsOpen] = useState(false);
@@ -157,8 +164,9 @@ export function HistoryPage({ me }: HistoryPageProps) {
     try {
       const result = await api.restore(slug, version);
       setNotice(`Restored version ${version} as v${result.version}. History is unchanged.`);
+      const seq = ++versionsSeqRef.current;
       const refreshed = await api.versions(slug);
-      setVersions(refreshed.versions);
+      if (seq === versionsSeqRef.current) setVersions(refreshed.versions);
       selectRange({ from: version, to: result.version });
     } catch (err) {
       setError(err instanceof ApiError ? err.message : 'Could not restore that version.');
@@ -249,15 +257,26 @@ export function HistoryPage({ me }: HistoryPageProps) {
                   }
                 : current,
             );
-            void api.versions(slug).then((refreshed) => {
-              setVersions(refreshed.versions);
-              // The previous selection may have been truncated; fall back to the latest two only then.
-              if (range && !refreshed.versions.some((v) => v.version === range.from)) {
-                const latest = refreshed.versions[0];
-                const previous = refreshed.versions[1] ?? refreshed.versions[0];
-                if (latest && previous) selectRange({ from: previous.version, to: latest.version });
-              }
-            });
+            // Only a truncation changes the stored version rows; a raise/retype needs no fetch.
+            if (shouldRefreshVersionsAfterLimitUpdate(result)) {
+              const seq = ++versionsSeqRef.current;
+              void api
+                .versions(slug)
+                .then((refreshed) => {
+                  if (seq !== versionsSeqRef.current) return;
+                  setVersions(refreshed.versions);
+                  // The previous selection may have been truncated; fall back to the latest two only then.
+                  if (range && !refreshed.versions.some((v) => v.version === range.from)) {
+                    const latest = refreshed.versions[0];
+                    const previous = refreshed.versions[1] ?? refreshed.versions[0];
+                    if (latest && previous) selectRange({ from: previous.version, to: latest.version });
+                  }
+                })
+                .catch((err: unknown) => {
+                  if (seq !== versionsSeqRef.current) return;
+                  setError(err instanceof ApiError ? err.message : 'Could not refresh versions.');
+                });
+            }
             setNotice(
               result.truncated_versions.length > 0
                 ? `Version limit updated to ${result.effective_max_versions}; removed ${result.truncated_versions.map((v) => `v${v}`).join(', ')}.`

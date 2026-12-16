@@ -38,6 +38,11 @@ function readPrivilegeChange(confirmation: PendingConfirmation): PrivilegeChange
   return parsed.success ? parsed.data.privilege_changes : null;
 }
 
+/** Cookie-less plugin identities must echo the confirmation code; browser sessions may omit it. */
+export function confirmationCodeRequired(me: MeResponse | null): boolean {
+  return me?.auth_source === 'plugin';
+}
+
 /**
  * Server-side confirmation page (HL-2): approve or deny a queued agent action.
  *
@@ -59,10 +64,12 @@ export function ConfirmActionPage({ me }: ConfirmActionPageProps) {
   // A failed decide() request, shown inline so the card and the code input stay usable.
   const [actionError, setActionError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  // Client clock for the expiry countdown; a single timeout flips this when expires_at passes.
+  const [now, setNow] = useState(() => Date.now());
   // AUTH-6/HL-2: under cookie-less gateway/plugin sign-in the browser must echo the
   // human-readable code, so a local agent cannot approve its own queued action.
   const [code, setCode] = useState('');
-  const needsCode = (me?.via === 'web' && me?.auth_source === 'plugin') || me?.auth_source === 'plugin';
+  const needsCode = confirmationCodeRequired(me);
   // The confirmation currently on screen. A decision that settles after the route has moved on
   // to another confirmation is dropped instead of being reported against the wrong one.
   const activeIdRef = useRef(id);
@@ -76,6 +83,8 @@ export function ConfirmActionPage({ me }: ConfirmActionPageProps) {
     setError(null);
     setErrorStatus(null);
     setCode('');
+    setBusy(false);
+    setNow(Date.now());
     activeIdRef.current = id;
     if (!id || !me?.authenticated) return;
     let cancelled = false;
@@ -93,6 +102,18 @@ export function ConfirmActionPage({ me }: ConfirmActionPageProps) {
       cancelled = true;
     };
   }, [id, me?.authenticated]);
+
+  // Flip the expired notice exactly when the open confirmation passes expires_at.
+  useEffect(() => {
+    if (!confirmation || confirmation.resolved_at !== null) return;
+    const remaining = confirmation.expires_at - Date.now();
+    if (remaining <= 0) {
+      setNow(Date.now());
+      return;
+    }
+    const timer = window.setTimeout(() => setNow(Date.now()), remaining + 50);
+    return () => window.clearTimeout(timer);
+  }, [confirmation]);
 
   const decide = async (decision: 'approve' | 'deny'): Promise<void> => {
     setBusy(true);
@@ -113,7 +134,9 @@ export function ConfirmActionPage({ me }: ConfirmActionPageProps) {
       // Best-effort refresh: a transient refetch failure must never turn a recorded decision
       // into an error, so the local state updated above is kept when this request fails.
       try {
-        setConfirmation(await api.confirmation(id));
+        const refreshed = await api.confirmation(id);
+        if (activeIdRef.current !== id) return;
+        setConfirmation(refreshed);
       } catch {
         // Keep the locally recorded resolution.
       }
@@ -121,7 +144,7 @@ export function ConfirmActionPage({ me }: ConfirmActionPageProps) {
       if (activeIdRef.current !== id) return;
       setActionError(err instanceof ApiError ? err.message : 'Could not record your decision.');
     } finally {
-      setBusy(false);
+      if (activeIdRef.current === id) setBusy(false);
     }
   };
 
@@ -152,9 +175,11 @@ export function ConfirmActionPage({ me }: ConfirmActionPageProps) {
     return <SkeletonConfirmationCard />;
   }
 
-  const expired = confirmation.expires_at < Date.now();
+  const expired = confirmation.expires_at <= now;
   const resolved = confirmation.resolved_at !== null;
   const privilegeChange = readPrivilegeChange(confirmation);
+  // Server enforcement is unchanged; the disabled buttons make a required-but-empty code clear.
+  const missingRequiredCode = needsCode && code.trim().length === 0;
 
   return (
     <div className="mx-auto max-w-xl space-y-4">
@@ -326,7 +351,7 @@ export function ConfirmActionPage({ me }: ConfirmActionPageProps) {
           <div className="flex gap-2">
             <button
               type="button"
-              disabled={busy}
+              disabled={busy || missingRequiredCode}
               onClick={() => void decide('approve')}
               className="border border-[var(--color-ink)] bg-[var(--color-ink)] px-4 py-2 text-sm font-medium text-[var(--color-ink-inverted)] hover:bg-[var(--color-ink-soft)] disabled:opacity-60"
             >
@@ -334,7 +359,7 @@ export function ConfirmActionPage({ me }: ConfirmActionPageProps) {
             </button>
             <button
               type="button"
-              disabled={busy}
+              disabled={busy || missingRequiredCode}
               onClick={() => void decide('deny')}
               className="border border-[var(--color-line)] px-4 py-2 text-sm font-medium text-[var(--color-ink)] hover:bg-[var(--color-surface-hover)] disabled:opacity-60"
             >
