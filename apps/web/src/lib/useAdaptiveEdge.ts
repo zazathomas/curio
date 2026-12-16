@@ -1,6 +1,47 @@
 import { useEffect, type RefObject } from 'react';
 import { adaptiveEdge, paintedBackground, surroundingBackground } from './contrastEdge';
 
+type ThemeListener = () => void;
+
+const themeListeners = new Set<ThemeListener>();
+let sharedThemeObserver: MutationObserver | null = null;
+let observedThemeTarget: Element | null = null;
+
+/**
+ * One shared `document.documentElement` mutation observer for every adaptive-edge card and
+ * viewer. Each card subscribes a lightweight callback and unsubscribes on cleanup; the single
+ * observer disconnects once the last subscriber leaves so no per-card observers linger.
+ */
+export function subscribeThemeChanges(listener: ThemeListener): () => void {
+  themeListeners.add(listener);
+  const target = document.documentElement;
+  const ObserverCtor = globalThis.MutationObserver;
+  if (ObserverCtor) {
+    if (!sharedThemeObserver) {
+      sharedThemeObserver = new ObserverCtor(() => {
+        for (const current of [...themeListeners]) current();
+      });
+      observedThemeTarget = target;
+      sharedThemeObserver.observe(target, { attributes: true, attributeFilter: ['data-theme', 'class'] });
+    } else if (observedThemeTarget !== target) {
+      sharedThemeObserver.disconnect();
+      observedThemeTarget = target;
+      sharedThemeObserver.observe(target, { attributes: true, attributeFilter: ['data-theme', 'class'] });
+    }
+  }
+  let active = true;
+  return () => {
+    if (!active) return;
+    active = false;
+    themeListeners.delete(listener);
+    if (themeListeners.size === 0) {
+      sharedThemeObserver?.disconnect();
+      sharedThemeObserver = null;
+      observedThemeTarget = null;
+    }
+  };
+}
+
 /**
  * Keep `data-edge="on-light" | "on-dark"` on `ref` while the artifact inside it blends into its
  * surroundings (lib/contrastEdge), and remove it otherwise. CSS draws the edge from the attribute.
@@ -29,9 +70,11 @@ export function useAdaptiveEdge(
       host.removeAttribute('data-edge');
       return;
     }
+    let active = true;
     let frame = 0;
     const measure = (): void => {
       frame = 0;
+      if (!active) return;
       const theme = document.documentElement.dataset.theme;
       const target = artifact(host);
       const edge =
@@ -45,19 +88,23 @@ export function useAdaptiveEdge(
       else host.removeAttribute('data-edge');
     };
     const schedule = (): void => {
+      if (!active) return;
       if (frame === 0) frame = window.requestAnimationFrame(measure);
     };
     schedule();
     // Lazy viewers paint a moment after mount; check again once they have settled.
     const late = [window.setTimeout(schedule, 350), window.setTimeout(schedule, 1200)];
-    const themeObserver = new MutationObserver(schedule);
-    themeObserver.observe(document.documentElement, { attributes: true, attributeFilter: ['data-theme', 'class'] });
+    const unsubscribe = subscribeThemeChanges(schedule);
     const resize = typeof ResizeObserver === 'undefined' ? null : new ResizeObserver(schedule);
     resize?.observe(host);
     return () => {
-      if (frame !== 0) window.cancelAnimationFrame(frame);
+      active = false;
+      if (frame !== 0) {
+        window.cancelAnimationFrame(frame);
+        frame = 0;
+      }
       for (const timer of late) window.clearTimeout(timer);
-      themeObserver.disconnect();
+      unsubscribe();
       resize?.disconnect();
     };
   }, [ref, artifact, reported, enabled, key, seamlessIsIntentional]);

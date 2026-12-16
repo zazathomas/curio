@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from 'react';
+import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from 'react';
 import { api, type RenderDoc } from '../../lib/api';
 import { connectBridge } from '../../lib/bridge';
 import { excelColumnLabel, isNumericCell, parseCsv } from '../../lib/csv';
@@ -246,7 +246,7 @@ function NotepadThumb({ title, source }: { title: string; source: string }) {
   );
 }
 
-function MarkdownThumb({ source }: { source: string }) {
+const MarkdownThumb = memo(function MarkdownThumb({ source }: { source: string }) {
   return (
     <div className="md-paper md-paper--single">
       <article className="md-paper__page">
@@ -256,7 +256,7 @@ function MarkdownThumb({ source }: { source: string }) {
       </article>
     </div>
   );
-}
+});
 
 function CsvThumb({ source }: { source: string }) {
   const rows = useMemo(() => parseCsv(source).slice(0, MAX_CSV_ROWS + 1), [source]);
@@ -323,16 +323,24 @@ interface SlimBoard {
   total?: number;
 }
 
-function BoardThumb({ source }: { source: string }) {
-  const board = useMemo((): SlimBoard | null => {
+const BoardThumb = memo(function BoardThumb({ source }: { source: string }) {
+  const parsed = useMemo((): { board: SlimBoard; byColumn: Map<string, SlimBoard['cards']> } | null => {
     try {
-      return JSON.parse(source) as SlimBoard;
+      const board = JSON.parse(source) as SlimBoard;
+      const byColumn = new Map<string, SlimBoard['cards']>();
+      for (const card of board.cards ?? []) {
+        const columnCards = byColumn.get(card.column_id);
+        if (columnCards) columnCards.push(card);
+        else byColumn.set(card.column_id, [card]);
+      }
+      return { board, byColumn };
     } catch {
       return null;
     }
   }, [source]);
-  if (!board) return null;
-  const total = board.total ?? board.cards.length;
+  if (!parsed) return null;
+  const { board, byColumn } = parsed;
+  const total = board.total ?? (board.cards?.length ?? 0);
   return (
     <div className="board-shell">
       <div className="board-toolbar">
@@ -352,8 +360,8 @@ function BoardThumb({ source }: { source: string }) {
         </span>
       </div>
       <div className="board-stage">
-        {board.columns.map((col, index) => {
-          const cards = board.cards.filter((card) => card.column_id === col.id);
+        {(board.columns ?? []).map((col, index) => {
+          const cards = byColumn.get(col.id) ?? [];
           return (
             <section
               key={col.id}
@@ -399,9 +407,9 @@ function BoardThumb({ source }: { source: string }) {
       </div>
     </div>
   );
-}
+});
 
-function SlidesThumb({ source }: { source: string }) {
+const SlidesThumb = memo(function SlidesThumb({ source }: { source: string }) {
   return (
     <div className="slides-deck live-thumb__deck">
       <div className="slides-deck__stage">
@@ -411,10 +419,54 @@ function SlidesThumb({ source }: { source: string }) {
       </div>
     </div>
   );
+});
+
+export type MermaidTheme = 'dark' | 'neutral';
+
+/** Run async tasks strictly one at a time, continuing after a rejection. */
+export function createSerialQueue(): <T>(task: () => Promise<T>) => Promise<T> {
+  let tail: Promise<unknown> = Promise.resolve();
+  return function enqueue<T>(task: () => Promise<T>): Promise<T> {
+    const run = tail.then(task, task);
+    tail = run.then(
+      () => undefined,
+      () => undefined,
+    );
+    return run;
+  };
 }
 
-let mermaidThemeReady: 'dark' | 'neutral' | null = null;
+const enqueueMermaidRender = createSerialQueue();
+let mermaidThemeReady: MermaidTheme | null = null;
 let mermaidThumbId = 0;
+
+/**
+ * Render a Mermaid diagram with the shared theme state and a serialized render queue.
+ * Mermaid's global configuration cannot be mutated while another render is running, so
+ * concurrent cards and theme switches must share one queue and one initialized theme.
+ */
+export function renderThumbnailMermaid(
+  source: string,
+  theme: MermaidTheme,
+  idPrefix = 'curio-live-thumb',
+): Promise<Element | null> {
+  return enqueueMermaidRender(async () => {
+    const mermaid = (await import('mermaid')).default;
+    if (mermaidThemeReady !== theme) {
+      mermaid.initialize({
+        startOnLoad: false,
+        theme,
+        securityLevel: 'strict',
+        htmlLabels: false,
+        flowchart: { htmlLabels: false },
+      });
+      mermaidThemeReady = theme;
+    }
+    mermaidThumbId += 1;
+    const { svg } = await mermaid.render(`${idPrefix}-${mermaidThumbId}`, source);
+    return sanitizedSvgNode(svg);
+  });
+}
 
 /** A rendered diagram (Mermaid or Excalidraw SVG), centered and shrunk to the card. */
 function DiagramFrame({ variant, render }: { variant: 'mermaid' | 'excalidraw'; render: (dark: boolean) => Promise<Element | null> }) {
@@ -441,25 +493,17 @@ function DiagramFrame({ variant, render }: { variant: 'mermaid' | 'excalidraw'; 
   );
 }
 
-function MermaidThumb({ source }: { source: string }) {
+const MermaidThumb = memo(function MermaidThumb({ source }: { source: string }) {
   const render = useMemo(
     () => async (dark: boolean) => {
-      const mermaid = (await import('mermaid')).default;
-      const theme = dark ? 'dark' : 'neutral';
-      if (mermaidThemeReady !== theme) {
-        mermaid.initialize({ startOnLoad: false, theme, securityLevel: 'strict', htmlLabels: false, flowchart: { htmlLabels: false } });
-        mermaidThemeReady = theme;
-      }
-      mermaidThumbId += 1;
-      const { svg } = await mermaid.render(`curio-live-thumb-${mermaidThumbId}`, source);
-      const node = sanitizedSvgNode(svg);
+      const node = await renderThumbnailMermaid(source, dark ? 'dark' : 'neutral');
       if (node) naturalSizeMermaidSvg(node);
       return node;
     },
     [source],
   );
   return <DiagramFrame variant="mermaid" render={render} />;
-}
+});
 
 function ExcalidrawThumb({ source }: { source: string }) {
   const render = useMemo(
@@ -482,13 +526,59 @@ function ExcalidrawThumb({ source }: { source: string }) {
   return <DiagramFrame variant="excalidraw" render={render} />;
 }
 
-function SvgThumb({ source }: { source: string }) {
+const SvgThumb = memo(function SvgThumb({ source }: { source: string }) {
   // Sanitized on publish (RD-1); an <img> of a data URL never runs script.
+  const src = useMemo(() => `data:image/svg+xml;utf8,${encodeURIComponent(source)}`, [source]);
   return (
     <div className="diagram-canvas diagram-canvas--svg live-thumb__diagram">
-      <img src={`data:image/svg+xml;utf8,${encodeURIComponent(source)}`} alt="" />
+      <img src={src} alt="" />
     </div>
   );
+});
+
+/** Short-lived dedupe for card render-doc fetches (concurrent cards never repeat a request). */
+export const THUMBNAIL_RENDER_DOC_TTL_MS = 5_000;
+interface RenderDocCacheEntry {
+  doc: RenderDoc;
+  expiresAt: number;
+}
+const thumbnailRenderDocs = new Map<string, RenderDocCacheEntry>();
+const thumbnailRenderRequests = new Map<string, Promise<RenderDoc>>();
+
+/** Fetch a render doc once per slug/version for concurrent cards and a short TTL. */
+export function fetchThumbnailRenderDoc(
+  slug: string,
+  version: number,
+  loader: (slug: string, version: number) => Promise<RenderDoc> = api.renderDoc,
+): Promise<RenderDoc> {
+  const key = `${slug}@${version}`;
+  const now = Date.now();
+  const cached = thumbnailRenderDocs.get(key);
+  if (cached) {
+    if (cached.expiresAt > now) return Promise.resolve(cached.doc);
+    thumbnailRenderDocs.delete(key);
+  }
+  const pending = thumbnailRenderRequests.get(key);
+  if (pending) return pending;
+  if (thumbnailRenderDocs.size >= 64) {
+    for (const [entryKey, entry] of thumbnailRenderDocs) {
+      if (entry.expiresAt <= now) thumbnailRenderDocs.delete(entryKey);
+    }
+    if (thumbnailRenderDocs.size >= 64) {
+      const oldest = thumbnailRenderDocs.keys().next().value;
+      if (oldest !== undefined) thumbnailRenderDocs.delete(oldest);
+    }
+  }
+  const request = loader(slug, version)
+    .then((doc) => {
+      thumbnailRenderDocs.set(key, { doc, expiresAt: Date.now() + THUMBNAIL_RENDER_DOC_TTL_MS });
+      return doc;
+    })
+    .finally(() => {
+      thumbnailRenderRequests.delete(key);
+    });
+  thumbnailRenderRequests.set(key, request);
+  return request;
 }
 
 /**
@@ -496,7 +586,7 @@ function SvgThumb({ source }: { source: string }) {
  * the viewer (RD-2, RD-6), with zero capabilities, so storage, AI and connectors are refused
  * without prompting. Never `allow-same-origin`; never focusable; pointer events off.
  */
-function SandboxThumb({ slug, version, onAppearance }: { slug: string; version: number; onAppearance?: ((bg: string) => void) | undefined }) {
+const SandboxThumb = memo(function SandboxThumb({ slug, version, onAppearance }: { slug: string; version: number; onAppearance?: ((bg: string) => void) | undefined }) {
   const onAppearanceRef = useRef(onAppearance);
   onAppearanceRef.current = onAppearance;
   const [doc, setDoc] = useState<RenderDoc | null>(null);
@@ -504,8 +594,9 @@ function SandboxThumb({ slug, version, onAppearance }: { slug: string; version: 
   const frameRef = useRef<HTMLIFrameElement | null>(null);
   useEffect(() => {
     let cancelled = false;
-    api
-      .renderDoc(slug, version)
+    setDoc(null);
+    setFailed(false);
+    fetchThumbnailRenderDoc(slug, version)
       .then((next) => {
         if (!cancelled) setDoc(next);
       })
@@ -547,7 +638,7 @@ function SandboxThumb({ slug, version, onAppearance }: { slug: string; version: 
       />
     </ScaledPage>
   );
-}
+});
 
 function ThumbBody({ artifact, onAppearance }: { artifact: LiveThumbnailArtifact; onAppearance?: ((bg: string) => void) | undefined }) {
   const source = artifact.thumbnail_source ?? '';
@@ -604,7 +695,7 @@ function ThumbBody({ artifact, onAppearance }: { artifact: LiveThumbnailArtifact
   }
 }
 
-export function LiveThumbnail({
+export const LiveThumbnail = memo(function LiveThumbnail({
   artifact,
   onAppearance,
 }: {
@@ -625,4 +716,4 @@ export function LiveThumbnail({
       {near ? <ThumbBody artifact={artifact} onAppearance={onAppearance} /> : null}
     </div>
   );
-}
+});

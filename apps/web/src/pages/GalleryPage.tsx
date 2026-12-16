@@ -1,4 +1,4 @@
-import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { lazy, memo, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { useCoverPress } from '../lib/touch';
 import { CurioSelect } from '../components/CurioSelect';
@@ -260,6 +260,28 @@ export function emptyStateForScope(scope: Scope, filtersActive: boolean): EmptyS
   }
 }
 
+/** Apply one optimistic star toggle to the visible rows; unstarring a starred-only row removes it. */
+export function applyOptimisticStar(
+  items: readonly ArtifactSummary[],
+  slug: string,
+  starred: boolean,
+  starredOnly: boolean,
+): { items: ArtifactSummary[]; totalDelta: number } {
+  if (starredOnly && !starred) {
+    return { items: items.filter((item) => item.slug !== slug), totalDelta: -1 };
+  }
+  return {
+    items: items.map((item) => (item.slug === slug ? { ...item, starred } : item)),
+    totalDelta: 0,
+  };
+}
+
+/** Move a known starred count by a toggle delta, never below zero. Unknown stays unknown. */
+export function adjustStarredCount(current: number | null | undefined, delta: number): number | null {
+  if (typeof current !== 'number' || !Number.isFinite(current)) return null;
+  return Math.max(0, current + delta);
+}
+
 /** Delay before an empty workspace offers the Getting started guide (cancelled by any interaction). */
 const GUIDE_OFFER_DELAY_MS = 700;
 
@@ -370,7 +392,8 @@ export function GalleryPage({ me, baseUrl }: PageProps) {
         return next;
     });
   }, [guideOpen, setSearchParams]);
-  const guideInitialStep = useMemo(() => guideStepFromParam(searchParams.get('step')), []);
+  const guideStepParam = searchParams.get('step');
+  const guideInitialStep = useMemo(() => guideStepFromParam(guideStepParam), [guideStepParam]);
   const onGuideStep = useCallback(
     (step: number) => {
       replaceSearchParams(setSearchParams, (prev) => {
@@ -393,7 +416,9 @@ export function GalleryPage({ me, baseUrl }: PageProps) {
       if (clamped <= 1) params.delete('page');
       else params.set('page', String(clamped));
       setSearchParams(params, { replace: false });
-      window.scrollTo({ top: 0, behavior: 'smooth' });
+      const reduceMotion =
+        typeof window.matchMedia === 'function' && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+      window.scrollTo({ top: 0, behavior: reduceMotion ? 'auto' : 'smooth' });
     },
     [searchParams, setSearchParams],
   );
@@ -417,7 +442,9 @@ export function GalleryPage({ me, baseUrl }: PageProps) {
   const [grantEmail, setGrantEmail] = useState('');
   const [grantRole, setGrantRole] = useState('viewer');
   const [sharingChanged, setSharingChanged] = useState(false);
-  const [loading, setLoading] = useState(false);
+  // Starts true only for authenticated mounts so the first fetch shows the skeleton instead of
+  // flashing ScopeEmptyState; unauthenticated views never get stuck on a skeleton.
+  const [loading, setLoading] = useState(() => Boolean(me?.authenticated));
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [creating, setCreating] = useState(false);
@@ -429,7 +456,16 @@ export function GalleryPage({ me, baseUrl }: PageProps) {
   const [deletingArtifact, setDeletingArtifact] = useState(false);
   // Deleting a card detaches the row menu that opened the dialog, so fall back to the finder.
   const deleteArtifactFocus = useDialogFocusRestore('#gallery-search');
+  const foldersFocus = useDialogFocusRestore('[data-testid="library-folders-toggle"]');
   const loadSeqRef = useRef(0);
+  const folderLoadSeqRef = useRef(0);
+  const policySeqRef = useRef(0);
+  const starInFlightRef = useRef(new Set<string>());
+  const starredCountRef = useRef<number | null>(null);
+  const itemsRef = useRef<ArtifactSummary[]>([]);
+  itemsRef.current = items;
+  const foldersRef = useRef<FolderView[]>(folders);
+  foldersRef.current = folders;
 
   /* UI-UX U4: persisted grid/table view toggle. */
   const [view, setView] = useState<GalleryView>(() => readGalleryView());
@@ -481,6 +517,23 @@ export function GalleryPage({ me, baseUrl }: PageProps) {
   const [activeDrag, setActiveDrag] = useState<ActiveDrag>(null);
   const isLg = useMediaQuery(LG_QUERY);
   const navRailExtras = useNavRailExtras();
+  const updateNavCounts = navRailExtras.updateCounts;
+  const readStarredCount = useCallback((): number | null => {
+    if (starredCountRef.current !== null) return starredCountRef.current;
+    if (typeof document === 'undefined') return null;
+    const raw = document.querySelector('[data-testid="nav-count-1"]')?.textContent ?? '';
+    const parsed = Number.parseInt(raw.replace(/[^\d]/g, ''), 10);
+    return Number.isFinite(parsed) ? parsed : null;
+  }, []);
+  const applyStarredDelta = useCallback(
+    (delta: number): void => {
+      const next = adjustStarredCount(readStarredCount(), delta);
+      if (next === null) return;
+      starredCountRef.current = next;
+      updateNavCounts({ starred: next });
+    },
+    [readStarredCount, updateNavCounts],
+  );
   // React Router gives setSearchParams a new identity on every URL change. The load reads it
   // through a ref so following state in the URL (?guide, ?step, ?q) never resets and refetches.
   const setSearchParamsRef = useRef(setSearchParams);
@@ -518,6 +571,7 @@ export function GalleryPage({ me, baseUrl }: PageProps) {
   }, [tag]);
 
   useEffect(() => {
+    const seq = ++policySeqRef.current;
     if (!me?.user?.is_operator) {
       setPublicAllowed(false);
       return;
@@ -525,17 +579,25 @@ export function GalleryPage({ me, baseUrl }: PageProps) {
     // The public tab is only offered when operator policy enables public links.
     api
       .policies()
-      .then((result) => setPublicAllowed(Boolean((result.policy as Record<string, unknown>).POLICY_PUBLIC_LINKS)))
-      .catch(() => setPublicAllowed(false));
+      .then((result) => {
+        if (policySeqRef.current === seq) {
+          setPublicAllowed(Boolean((result.policy as Record<string, unknown>).POLICY_PUBLIC_LINKS));
+        }
+      })
+      .catch(() => {
+        if (policySeqRef.current === seq) setPublicAllowed(false);
+      });
   }, [me?.user?.is_operator]);
 
   const loadFolders = useCallback(async () => {
     if (!me?.authenticated) return;
+    const seq = ++folderLoadSeqRef.current;
     try {
       const result = await api.folders();
+      if (folderLoadSeqRef.current !== seq) return;
       setFolders(result.folders);
     } catch {
-      setFolders([]);
+      if (folderLoadSeqRef.current === seq) setFolders([]);
     }
   }, [me?.authenticated]);
 
@@ -558,7 +620,10 @@ export function GalleryPage({ me, baseUrl }: PageProps) {
 
   const load = useCallback(
     async () => {
-      if (!me?.authenticated) return;
+      if (!me?.authenticated) {
+        setLoading(false);
+        return;
+      }
       const seq = ++loadSeqRef.current;
       setLoading(true);
       setError(null);
@@ -593,13 +658,14 @@ export function GalleryPage({ me, baseUrl }: PageProps) {
         if (scope === 'mine' && !debouncedQuery.trim() && !debouncedTag.trim() && !type && !starredOnly && !needsReview) {
           setOwnedLoaded(true);
           offerGuide(count === 0);
-          navRailExtras.updateCounts({ all: count });
+          updateNavCounts({ all: count });
         } else if (scope === 'templates' && !debouncedQuery.trim() && !debouncedTag.trim() && !type && !starredOnly && !needsReview) {
-          navRailExtras.updateCounts({ templates: count });
+          updateNavCounts({ templates: count });
         } else if (scope === 'shared' && !debouncedQuery.trim() && !debouncedTag.trim() && !type && !starredOnly && !needsReview) {
-          navRailExtras.updateCounts({ shared: count });
+          updateNavCounts({ shared: count });
         } else if (starredOnly && scope === 'mine' && !debouncedQuery.trim() && !debouncedTag.trim() && !type && !needsReview) {
-          navRailExtras.updateCounts({ starred: count });
+          starredCountRef.current = count;
+          updateNavCounts({ starred: count });
         }
       } catch (err) {
         if (loadSeqRef.current !== seq) return;
@@ -609,12 +675,10 @@ export function GalleryPage({ me, baseUrl }: PageProps) {
         if (loadSeqRef.current === seq) setLoading(false);
       }
     },
-    [me, scope, debouncedQuery, type, debouncedTag, starredOnly, needsReview, selectedFolder, page, navRailExtras.updateCounts, offerGuide],
+    [me, scope, debouncedQuery, type, debouncedTag, starredOnly, needsReview, selectedFolder, page, updateNavCounts, offerGuide],
   );
 
   useEffect(() => {
-    setItems([]);
-    setOwnedLoaded(false);
     void load();
   }, [load]);
 
@@ -629,6 +693,8 @@ export function GalleryPage({ me, baseUrl }: PageProps) {
     if (!me?.authenticated) return;
     const source = new EventSource('/api/v1/inbox/library-events');
     let timer: number | undefined;
+    let initialReady = true;
+    let connectionFailed = false;
     const reconcile = () => {
       window.clearTimeout(timer);
       timer = window.setTimeout(() => {
@@ -638,12 +704,26 @@ export function GalleryPage({ me, baseUrl }: PageProps) {
         void current.loadFolders();
       }, 80);
     };
+    const onReady = () => {
+      // The first `ready` fires right after mount, duplicating the initial load. Reconcile only
+      // after reconnects (a failed connection) or library changes; focus also reconciles.
+      if (initialReady && !connectionFailed) {
+        initialReady = false;
+        return;
+      }
+      initialReady = false;
+      connectionFailed = false;
+      reconcile();
+    };
     const changed = () => {
       if (library.current.scope !== 'shared') setSharingChanged(true);
       if (library.current.scope !== 'shared' && library.current.scope !== 'folder') void library.current.loadFolders();
       reconcile();
     };
-    source.addEventListener('ready', reconcile);
+    source.addEventListener('error', () => {
+      connectionFailed = true;
+    });
+    source.addEventListener('ready', onReady);
     source.addEventListener('library_changed', changed);
     window.addEventListener('focus', reconcile);
     const fallback = window.setInterval(() => {
@@ -705,21 +785,43 @@ export function GalleryPage({ me, baseUrl }: PageProps) {
     [folders, folderPathById],
   );
 
-  const toggleStar = async (artifact: ArtifactSummary): Promise<void> => {
-    setError(null);
-    try {
-      await api.star(artifact.slug, !artifact.starred);
-      setItems((current) => {
-        if (starredOnly && artifact.starred) return current.filter((item) => item.slug !== artifact.slug);
-        return current.map((item) => (item.slug === artifact.slug ? { ...item, starred: !item.starred } : item));
-      });
-      void api.listArtifacts({ scope: 'mine', starred: true, limit: 1, offset: 0 }).then((res) => {
-        navRailExtras.updateCounts({ starred: res.total ?? res.artifacts.length });
-      }).catch(() => {});
-    } catch {
-      setError('Could not update the star.');
-    }
-  };
+  const toggleStar = useCallback(
+    async (artifact: ArtifactSummary): Promise<void> => {
+      const slug = artifact.slug;
+      if (starInFlightRef.current.has(slug)) return;
+      starInFlightRef.current.add(slug);
+      const wasStarred = Boolean(artifact.starred);
+      const nextStarred = !wasStarred;
+      const delta = nextStarred ? 1 : -1;
+      const removeRow = starredOnly && wasStarred;
+      const originalIndex = itemsRef.current.findIndex((item) => item.slug === slug);
+      setError(null);
+      // Optimistic update: flip the row (or remove it from Starred) before the write lands.
+      setItems((current) => applyOptimisticStar(current, slug, nextStarred, starredOnly).items);
+      if (removeRow) setTotalItems((current) => Math.max(0, current - 1));
+      applyStarredDelta(delta);
+      try {
+        await api.star(slug, nextStarred);
+      } catch {
+        setItems((current) => {
+          if (removeRow) {
+            if (current.some((item) => item.slug === slug)) return current;
+            const restored = [...current];
+            const at = originalIndex < 0 ? restored.length : Math.min(originalIndex, restored.length);
+            restored.splice(at, 0, artifact);
+            return restored;
+          }
+          return current.map((item) => (item.slug === slug ? { ...item, starred: wasStarred } : item));
+        });
+        if (removeRow) setTotalItems((current) => current + 1);
+        applyStarredDelta(-delta);
+        setError('Could not update the star.');
+      } finally {
+        starInFlightRef.current.delete(slug);
+      }
+    },
+    [starredOnly, applyStarredDelta],
+  );
 
   const createFolder = async (parentId: string | null = null, explicitName?: string): Promise<void> => {
     const name = (explicitName ?? newFolderName).trim();
@@ -739,23 +841,26 @@ export function GalleryPage({ me, baseUrl }: PageProps) {
     }
   };
 
-  const dropArtifactToFolder = async (slug: string, folderId: string | null): Promise<void> => {
-    const artifact = items.find((item) => item.slug === slug);
-    const target = folderId ? folders.find((folder) => folder.id === folderId) : null;
-    setError(null);
-    try {
-      await api.moveToFolder(slug, folderId);
-      const label = artifact?.title ?? slug;
-      const summary = target ? `Moved "${label}" to "${target.name}"` : `Moved "${label}" out of folder`;
-      toast({ title: summary, tone: 'success' });
-      announce(summary);
-      await Promise.all([loadFolders(), load()]);
-    } catch (err) {
-      const message = err instanceof ApiError ? err.message : 'Could not move the artifact.';
-      toast({ title: 'Move failed', description: message, tone: 'danger' });
-      setError(message);
-    }
-  };
+  const dropArtifactToFolder = useCallback(
+    async (slug: string, folderId: string | null): Promise<void> => {
+      const artifact = itemsRef.current.find((item) => item.slug === slug);
+      const target = folderId ? foldersRef.current.find((folder) => folder.id === folderId) : null;
+      setError(null);
+      try {
+        await api.moveToFolder(slug, folderId);
+        const label = artifact?.title ?? slug;
+        const summary = target ? `Moved "${label}" to "${target.name}"` : `Moved "${label}" out of folder`;
+        toast({ title: summary, tone: 'success' });
+        announce(summary);
+        await Promise.all([loadFolders(), load()]);
+      } catch (err) {
+        const message = err instanceof ApiError ? err.message : 'Could not move the artifact.';
+        toast({ title: 'Move failed', description: message, tone: 'danger' });
+        setError(message);
+      }
+    },
+    [toast, announce, loadFolders, load],
+  );
 
   const dropFolderToParent = async (folderId: string, parentId: string | null): Promise<void> => {
     const dragged = folders.find((folder) => folder.id === folderId);
@@ -845,17 +950,20 @@ export function GalleryPage({ me, baseUrl }: PageProps) {
     }
   };
 
-  const fileSelected = async (slug: string | null): Promise<void> => {
-    if (!slug) return;
-    setError(null);
-    try {
-      await api.moveToFolder(slug, selected ? selected.id : null);
-      setNotice(selected ? 'Artifact filed into the folder.' : 'Artifact moved out of the folder.');
-      await load();
-    } catch (err) {
-      setError(err instanceof ApiError ? err.message : 'Could not file the artifact.');
-    }
-  };
+  const fileSelected = useCallback(
+    async (slug: string | null): Promise<void> => {
+      if (!slug) return;
+      setError(null);
+      try {
+        await api.moveToFolder(slug, selected ? selected.id : null);
+        setNotice(selected ? 'Artifact filed into the folder.' : 'Artifact moved out of the folder.');
+        await Promise.all([load(), loadFolders()]);
+      } catch (err) {
+        setError(err instanceof ApiError ? err.message : 'Could not file the artifact.');
+      }
+    },
+    [selected, load, loadFolders],
+  );
 
   /* UI-UX U4: bulk move to folder, in parallel, for the selected owned artifacts.
      `null` is the "No folder (root)" choice and unfiles every selected artifact. */
@@ -912,26 +1020,49 @@ export function GalleryPage({ me, baseUrl }: PageProps) {
     }
   };
 
-  const duplicate = async (slug: string): Promise<void> => {
-    try {
-      const result = await api.duplicateArtifact(slug);
-      toast({ title: 'Artifact duplicated', tone: 'success' });
-      navigate(`/a/${result.slug}`);
-    } catch (err) {
-      toast({
-        title: 'Could not duplicate',
-        description: err instanceof ApiError ? err.message : 'Duplicate failed.',
-        tone: 'danger',
-      });
-    }
-  };
+  const duplicate = useCallback(
+    async (slug: string): Promise<void> => {
+      try {
+        const result = await api.duplicateArtifact(slug);
+        toast({ title: 'Artifact duplicated', tone: 'success' });
+        navigate(`/a/${result.slug}`);
+      } catch (err) {
+        toast({
+          title: 'Could not duplicate',
+          description: err instanceof ApiError ? err.message : 'Duplicate failed.',
+          tone: 'danger',
+        });
+      }
+    },
+    [toast, navigate],
+  );
 
   /* Row menu → Delete opens the Radix confirm dialog; the legal-hold state disables the item
      at the source, and the dialog re-checks nothing else because the API enforces it too. */
-  const requestDeleteArtifact = (artifact: ArtifactSummary): void => {
+  const requestDeleteArtifact = useCallback((artifact: ArtifactSummary): void => {
     setDeletePermanent(false);
     setPendingDeleteArtifact(artifact);
-  };
+  }, []);
+  const saveAsTemplate = useCallback((artifact: ArtifactSummary): void => {
+    setTemplateSource(artifact);
+  }, []);
+  const startArtifactDrag = useCallback((artifact: ArtifactSummary): void => {
+    setActiveDrag({ kind: 'artifact', slug: artifact.slug, title: artifact.title });
+  }, []);
+  const endArtifactDrag = useCallback((): void => {
+    setActiveDrag(null);
+  }, []);
+  const toggleSelect = useCallback((slug: string): void => {
+    setSelectedSlugs((current) => {
+      const next = new Set(current);
+      if (next.has(slug)) next.delete(slug);
+      else next.add(slug);
+      return next;
+    });
+  }, []);
+  const selectAll = useCallback((selectAllRows: boolean): void => {
+    setSelectedSlugs(selectAllRows ? new Set(itemsRef.current.map((item) => item.slug)) : new Set());
+  }, []);
 
   const confirmDeleteArtifact = async (): Promise<void> => {
     const target = pendingDeleteArtifact;
@@ -1001,18 +1132,9 @@ export function GalleryPage({ me, baseUrl }: PageProps) {
     needsReview,
     scopeFilterActive,
   ].filter(Boolean).length;
-  /* Re-key the animated results region so scope/folder/filter changes re-enter cleanly. */
-  const resultKey = [
-    view,
-    scope,
-    page,
-    selectedFolder ?? '',
-    debouncedQuery.trim(),
-    type,
-    debouncedTag.trim(),
-    starredOnly ? 'starred' : '',
-    needsReview ? 'review' : '',
-  ].join('|');
+  /* Re-key only the animated results region when the layout view swaps so the enter animation
+     replays; filter/scope/page/SSE updates keep the existing cards mounted and visible. */
+  const resultKey = view;
   const totalPages = Math.max(1, Math.ceil(totalItems / PAGE_SIZE));
   const pageStart = totalItems === 0 ? 0 : (page - 1) * PAGE_SIZE + 1;
   const pageEnd = Math.min(totalItems, (page - 1) * PAGE_SIZE + items.length);
@@ -1329,7 +1451,7 @@ export function GalleryPage({ me, baseUrl }: PageProps) {
           </p>
         ) : null}
 
-        <div className="curio-screen library-results" key={resultKey}>
+        <div className="curio-screen library-results" key={resultKey} aria-busy={loading || undefined}>
           {loading && items.length === 0 ? (
             view === 'grid' ? (
               <div className="curio-gallery-grid">
@@ -1365,17 +1487,17 @@ export function GalleryPage({ me, baseUrl }: PageProps) {
                   artifact={artifact}
                   folderPath={artifact.folder_id ? folderPathById.get(artifact.folder_id) ?? null : null}
                   onOpenFolder={openFolder}
-                  onToggleStar={() => void toggleStar(artifact)}
-                  onDuplicate={() => void duplicate(artifact.slug)}
-                  onSaveAsTemplate={() => setTemplateSource(artifact)}
+                  onToggleStar={toggleStar}
+                  onDuplicate={duplicate}
+                  onSaveAsTemplate={saveAsTemplate}
                   moveTargets={ownedFolderTargets}
-                  onMoveToFolder={(slug, folderId) => void dropArtifactToFolder(slug, folderId)}
+                  onMoveToFolder={dropArtifactToFolder}
                   onDelete={requestDeleteArtifact}
                   fileTarget={selected && scope !== 'folder' ? selected : null}
-                  onFile={() => void fileSelected(artifact.slug)}
+                  onFile={fileSelected}
                   isDragging={activeDrag?.kind === 'artifact' && activeDrag.slug === artifact.slug}
-                  onDragStart={() => setActiveDrag({ kind: 'artifact', slug: artifact.slug, title: artifact.title })}
-                  onDragEnd={() => setActiveDrag(null)}
+                  onDragStart={startArtifactDrag}
+                  onDragEnd={endArtifactDrag}
                 />
               ))}
             </ul>
@@ -1387,25 +1509,16 @@ export function GalleryPage({ me, baseUrl }: PageProps) {
               sort={sort}
               onSort={setSort}
               selectedSlugs={selectedSlugs}
-              onToggleSelect={(slug) =>
-                setSelectedSlugs((current) => {
-                  const next = new Set(current);
-                  if (next.has(slug)) next.delete(slug);
-                  else next.add(slug);
-                  return next;
-                })
-              }
-              onSelectAll={(selectAll) =>
-                setSelectedSlugs(selectAll ? new Set(items.map((item) => item.slug)) : new Set())
-              }
-              onToggleStar={(artifact) => void toggleStar(artifact)}
-              onDuplicate={(slug) => void duplicate(slug)}
-              onSaveAsTemplate={(artifact) => setTemplateSource(artifact)}
+              onToggleSelect={toggleSelect}
+              onSelectAll={selectAll}
+              onToggleStar={toggleStar}
+              onDuplicate={duplicate}
+              onSaveAsTemplate={saveAsTemplate}
               moveTargets={ownedFolderTargets}
-              onMoveToFolder={(slug, folderId) => void dropArtifactToFolder(slug, folderId)}
+              onMoveToFolder={dropArtifactToFolder}
               onDelete={requestDeleteArtifact}
               fileTarget={selected && scope !== 'folder' ? selected : null}
-              onFile={(slug) => void fileSelected(slug)}
+              onFile={fileSelected}
               activeDrag={activeDrag}
               onDragChange={setActiveDrag}
             />
@@ -1464,6 +1577,7 @@ export function GalleryPage({ me, baseUrl }: PageProps) {
           <Dialog.Portal>
             <Dialog.Overlay className="curio-overlay-in fixed inset-0 z-40 bg-black/40" />
             <Dialog.Content
+              {...foldersFocus}
               className="curio-drawer-in-left safe-bottom curio-scrollbar fixed inset-y-0 left-0 z-50 flex w-[min(21rem,90vw)] flex-col overflow-y-auto border-r border-[var(--color-line)] bg-[var(--color-surface)] p-4 focus:outline-none"
               data-testid="library-folder-drawer"
               aria-describedby={undefined}
@@ -1622,7 +1736,7 @@ function ScopeEmptyState({
 /* Grid card: one body link, a star, and a quiet owner/status footer   */
 /* ------------------------------------------------------------------ */
 
-function ArtifactCard({
+const ArtifactCard = memo(function ArtifactCard({
   artifact,
   folderPath,
   onOpenFolder,
@@ -1641,16 +1755,16 @@ function ArtifactCard({
   artifact: ArtifactSummary;
   folderPath: string | null;
   onOpenFolder: (folderId: string | null) => void;
-  onToggleStar: () => void;
-  onDuplicate: () => void;
-  onSaveAsTemplate: () => void;
+  onToggleStar: (artifact: ArtifactSummary) => void;
+  onDuplicate: (slug: string) => void;
+  onSaveAsTemplate: (artifact: ArtifactSummary) => void;
   moveTargets: FolderMoveTarget[];
   onMoveToFolder: (slug: string, folderId: string | null) => void;
   onDelete: (artifact: ArtifactSummary) => void;
   fileTarget: FolderView | null;
-  onFile: () => void;
+  onFile: (slug: string) => void;
   isDragging: boolean;
-  onDragStart: () => void;
+  onDragStart: (artifact: ArtifactSummary) => void;
   onDragEnd: () => void;
 }) {
   const [actionsOpen, setActionsOpen] = useState(false);
@@ -1684,7 +1798,7 @@ function ArtifactCard({
         event.dataTransfer.setData(ARTIFACT_DRAG_MIME, artifact.slug);
         event.dataTransfer.setData('text/plain', `artifact:${artifact.slug}`);
         event.dataTransfer.effectAllowed = 'move';
-        onDragStart();
+        onDragStart(artifact);
       }}
       onDragEnd={onDragEnd}
       data-testid={`artifact-card-${artifact.slug}`}
@@ -1709,7 +1823,9 @@ function ArtifactCard({
 
       <button
         type="button"
-        onClick={onToggleStar}
+        onClick={() => {
+          void onToggleStar(artifact);
+        }}
         aria-pressed={Boolean(artifact.starred)}
         aria-label={artifact.starred ? `Unstar ${artifact.title}` : `Star ${artifact.title}`}
         data-touch-target
@@ -1788,13 +1904,13 @@ function ArtifactCard({
       </div>
     </li>
   );
-}
+});
 
 /* ------------------------------------------------------------------ */
 /* List view: compact design rows with thumbnails                      */
 /* ------------------------------------------------------------------ */
 
-function ArtifactList({
+const ArtifactList = memo(function ArtifactList({
   items,
   folderPathById,
   onOpenFolder,
@@ -1947,7 +2063,9 @@ function ArtifactList({
               </div>
               <button
                 type="button"
-                onClick={() => onToggleStar(artifact)}
+                onClick={() => {
+                  void onToggleStar(artifact);
+                }}
                 aria-pressed={Boolean(artifact.starred)}
                 aria-label={artifact.starred ? `Unstar ${artifact.title}` : `Star ${artifact.title}`}
                 data-touch-target
@@ -1973,10 +2091,10 @@ function ArtifactList({
                 moveTargets={moveTargets}
                 onMoveToFolder={onMoveToFolder}
                 onDelete={onDelete}
-                onDuplicate={() => onDuplicate(artifact.slug)}
-                onSaveAsTemplate={() => onSaveAsTemplate(artifact)}
+                onDuplicate={onDuplicate}
+                onSaveAsTemplate={onSaveAsTemplate}
                 fileTarget={fileTarget}
-                onFile={() => onFile(artifact.slug)}
+                onFile={onFile}
               />
             </li>
           );
@@ -1984,7 +2102,7 @@ function ArtifactList({
       </ul>
     </div>
   );
-}
+});
 
 /* ------------------------------------------------------------------ */
 /* Row quick-action menu (UI-UX U4): Open, Share, History, Download,    */
@@ -2001,7 +2119,7 @@ export interface FolderMoveTarget {
 const MENU_ITEM_CLASS =
   'flex cursor-pointer items-center gap-2 px-2 py-1.5 text-[var(--color-ink)] outline-none data-[highlighted]:bg-[var(--color-surface-hover)]';
 
-function RowActions({
+const RowActions = memo(function RowActions({
   open,
   onOpenChange,
   artifact,
@@ -2017,10 +2135,10 @@ function RowActions({
   moveTargets: FolderMoveTarget[];
   onMoveToFolder: (slug: string, folderId: string | null) => void;
   onDelete: (artifact: ArtifactSummary) => void;
-  onDuplicate: () => void;
-  onSaveAsTemplate: () => void;
+  onDuplicate: (slug: string) => void;
+  onSaveAsTemplate: (artifact: ArtifactSummary) => void;
   fileTarget: FolderView | null;
-  onFile: () => void;
+  onFile: (slug: string) => void;
   open?: boolean;
   onOpenChange?: (open: boolean) => void;
 }) {
@@ -2070,13 +2188,13 @@ function RowActions({
             </a>
           </DropdownMenu.Item>
           {isOwner ? (
-            <DropdownMenu.Item onSelect={onDuplicate} className={MENU_ITEM_CLASS}>
+            <DropdownMenu.Item onSelect={() => onDuplicate(artifact.slug)} className={MENU_ITEM_CLASS}>
               Duplicate
             </DropdownMenu.Item>
           ) : null}
           {!artifact.forking_disabled || isOwner ? (
             <DropdownMenu.Item
-              onSelect={onSaveAsTemplate}
+              onSelect={() => onSaveAsTemplate(artifact)}
               data-testid={`save-as-template-row-${artifact.slug}`}
               className={MENU_ITEM_CLASS}
             >
@@ -2134,7 +2252,7 @@ function RowActions({
             </DropdownMenu.Sub>
           ) : null}
           {fileTarget ? (
-            <DropdownMenu.Item onSelect={onFile} className={MENU_ITEM_CLASS}>
+            <DropdownMenu.Item onSelect={() => onFile(artifact.slug)} className={MENU_ITEM_CLASS}>
               File into {fileTarget.name}
             </DropdownMenu.Item>
           ) : null}
@@ -2156,7 +2274,7 @@ function RowActions({
       </DropdownMenu.Portal>
     </DropdownMenu.Root>
   );
-}
+});
 
 /* ------------------------------------------------------------------ */
 /* Bulk action bar (UI-UX U4).                                         */
