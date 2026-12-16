@@ -98,11 +98,11 @@ Deployments using `AUTH_MODE=oidc` or `hybrid` can sync IdP groups without SCIM:
 | Variable | Default | Purpose |
 |---|---|---|
 | `OIDC_SCOPES` | `openid email profile` | Space/comma-separated scopes requested at sign-in. When `OIDC_GROUP_PATTERNS` is set, Curio automatically adds `groups` unless `OIDC_SCOPES` is set explicitly. |
-| `OIDC_GROUP_CLAIM` | `groups` | ID token claim carrying the user's group names (array of strings). |
+| `OIDC_GROUP_CLAIM` | `groups` | Claim carrying the user's group names, accepting a string array or a single string. Curio checks the exact claim key first (e.g. `cognito:groups`), then falls back to dot-separated nested paths (e.g. `realm_access.roles`). |
 | `OIDC_GROUP_PATTERNS` | empty | Comma- or newline-separated allowlist of group names to sync. Empty disables OIDC group sync. |
 | `OIDC_FETCH_USERINFO` | `true` | When the group claim is absent from the ID token, query the IdP's UserInfo endpoint for it. |
 
-Patterns match the full group name case-insensitively: a glob such as `curio-*` (with `*`, `?`, and `[...]`), or a `/regex/[i]` pattern such as `/^eng-(platform|web)$/i`. Regex patterns are compiled and validated at startup with ReDoS guards; an invalid pattern fails startup.
+Patterns are either globs — `*` and `?` only (brackets are literal), matched case-insensitively against the full group name, e.g. `curio-*` — or `/regex/[i]` patterns such as `/^eng-(platform|web)$/i`, matched with regex semantics (full match; case-insensitive when the `i` flag is present). Regex patterns are compiled and validated at startup with ReDoS guards; an invalid pattern fails startup.
 
 Incoming group names must also pass Curio's strict group name rule (`^[a-z0-9][a-z0-9 _.-]{0,63}$/i`). Invalid claim values are skipped without logging the raw claim string.
 
