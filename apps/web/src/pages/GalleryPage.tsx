@@ -2335,20 +2335,20 @@ function BulkActionBar({
         disabled={busy}
         onChange={(event) => onTagDraft(event.target.value)}
         placeholder="tag"
-        className="curio-control-sm w-24 border border-[var(--color-line)] px-2 py-1.5 text-xs"
+        className="curio-control-sm w-24 border border-[var(--color-line)] px-2 py-1 text-xs"
       />
       <button
         type="button"
         disabled={busy || tagDraft.trim().length === 0}
         onClick={onAddTag}
-        className="curio-control-sm inline-flex items-center border border-[var(--color-line)] px-2 py-1.5 text-xs hover:bg-[var(--color-surface-hover)] disabled:opacity-50"
+        className="curio-control-sm inline-flex items-center border border-[var(--color-line)] px-2 py-1 text-xs hover:bg-[var(--color-surface-hover)] disabled:opacity-50"
       >
         Add tag
       </button>
       <button
         type="button"
         onClick={onClear}
-        className="curio-control-sm ml-auto inline-flex items-center border border-[var(--color-line)] px-2 py-1.5 text-xs text-[var(--color-ink-soft)] hover:bg-[var(--color-surface-hover)]"
+        className="curio-control-sm ml-auto inline-flex items-center border border-[var(--color-line)] px-2 py-1 text-xs text-[var(--color-ink-soft)] hover:bg-[var(--color-surface-hover)]"
       >
         Clear selection
       </button>

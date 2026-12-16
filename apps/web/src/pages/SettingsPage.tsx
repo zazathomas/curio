@@ -1060,7 +1060,7 @@ export function SettingsPage({ me }: SettingsPageProps) {
               </p>
               <ol className="space-y-1.5">
                 {agentCommands.map((command, index) => (
-                  <li key={command} className="flex flex-wrap items-start gap-2">
+                  <li key={command} className="flex flex-wrap items-center gap-2">
                     <span className="font-mono text-[11px] text-[var(--color-muted)]" aria-hidden="true">
                       {index + 1}.
                     </span>
@@ -1078,7 +1078,7 @@ export function SettingsPage({ me }: SettingsPageProps) {
                   </li>
                 ))}
               </ol>
-              <div className="flex flex-wrap items-center gap-2">
+              <div className="flex flex-wrap items-start gap-2">
                 <button
                   type="button"
                   onClick={prepareAgentToken}
@@ -1571,7 +1571,7 @@ export function SettingsPage({ me }: SettingsPageProps) {
           />
         ) : null}
         <form className="text-sm" onSubmit={(event) => void addAlias(event)} noValidate>
-          <div className="console-field min-w-0 max-w-md">
+          <div className="console-field min-w-0 max-w-xl">
             <label className="console-label" htmlFor="alias-email">
               Add alias
             </label>
