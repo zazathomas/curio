@@ -1,4 +1,4 @@
-import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type KeyboardEvent } from 'react';
+import { memo, useCallback, useDeferredValue, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type KeyboardEvent } from 'react';
 import {
   formatBytesShort,
   jsonDraftError,
@@ -276,7 +276,12 @@ export function SourceEditor({ content, onChange, kind, language = null, title, 
   const [wrap, setWrap] = useState(kind === 'text');
   const lines = useMemo(() => content.split('\n').length, [content]);
   const bytes = useMemo(() => new TextEncoder().encode(content).byteLength, [content]);
-  const jsonError: JsonDraftError | null = useMemo(() => (kind === 'json' ? jsonDraftError(content) : null), [kind, content]);
+  // JSON validation walks the whole draft; defer it so typing stays immediate on large files.
+  const deferredContent = useDeferredValue(content);
+  const jsonError: JsonDraftError | null = useMemo(
+    () => (kind === 'json' ? jsonDraftError(deferredContent) : null),
+    [kind, deferredContent],
+  );
 
   const format = (): void => {
     if (kind !== 'json' || jsonError) return;

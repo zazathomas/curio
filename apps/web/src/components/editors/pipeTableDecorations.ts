@@ -12,6 +12,7 @@ import { Extension } from '@tiptap/react';
 import { Plugin, PluginKey } from '@tiptap/pm/state';
 import { Decoration, DecorationSet } from '@tiptap/pm/view';
 import type { Node as ProseMirrorNode } from '@tiptap/pm/model';
+import { transactionTouchesNodes } from '../../lib/editorExtensions';
 
 export const PIPE_TABLE_ROW_CLASS = 'curio-pipe-row';
 export const PIPE_TABLE_DELIMITER_CLASS = 'curio-pipe-delimiter';
@@ -59,8 +60,14 @@ export const PipeTableDecorations = Extension.create({
         key: PIPE_TABLE_KEY,
         state: {
           init: (_, state) => pipeTableDecorations(state.doc),
-          apply(tr, old, _oldState, newState) {
-            return tr.docChanged ? pipeTableDecorations(newState.doc) : old;
+          apply(tr, old, oldState, newState) {
+            if (!tr.docChanged) return old;
+            const affectsPipeTable = (node: ProseMirrorNode): boolean =>
+              node.type.name === 'paragraph' && pipeTableRowKind(node.textContent) !== null;
+            if (!transactionTouchesNodes(tr, oldState.doc, newState.doc, affectsPipeTable)) {
+              return old.map(tr.mapping, tr.doc);
+            }
+            return pipeTableDecorations(newState.doc);
           },
         },
         props: {

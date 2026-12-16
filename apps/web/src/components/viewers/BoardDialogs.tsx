@@ -3,6 +3,7 @@ import * as Dialog from '@radix-ui/react-dialog';
 import * as DropdownMenu from '@radix-ui/react-dropdown-menu';
 import { ArrowLeft, ArrowRight, MoreHorizontal, Pencil, Plus, Trash2, X } from 'lucide-react';
 import { CurioSelect } from '../CurioSelect';
+import { useDialogFocusRestore } from '../../lib/workspaceFocus';
 import { MAX_COLUMNS, MAX_COLUMN_TITLE_LENGTH, defaultReassignTarget } from './boardColumns';
 
 /**
@@ -74,6 +75,7 @@ export function AddCardDialog({
   });
   const [touched, setTouched] = useState(false);
   const titleRef = useRef<HTMLInputElement | null>(null);
+  const focusRestore = useDialogFocusRestore('[data-testid="board-search"]');
   const set = <K extends keyof NewCardDraft>(field: K, value: NewCardDraft[K]) =>
     setDraft((current) => ({ ...current, [field]: value }));
   const titleMissing = draft.title.trim().length === 0;
@@ -107,9 +109,11 @@ export function AddCardDialog({
           className="board-themed board-dialog"
           data-testid="board-add-card-dialog"
           onOpenAutoFocus={(event) => {
+            focusRestore.onOpenAutoFocus();
             event.preventDefault();
             titleRef.current?.focus();
           }}
+          onCloseAutoFocus={focusRestore.onCloseAutoFocus}
         >
           <form onSubmit={submit} noValidate>
             <header className="board-dialog__head">
@@ -415,11 +419,17 @@ export function DeleteColumnDialog({
 }) {
   const others = columns.filter((col) => col.id !== column.id);
   const [target, setTarget] = useState<string>(() => defaultReassignTarget(columns, column.id) ?? others[0]?.id ?? '');
+  const focusRestore = useDialogFocusRestore('[data-testid="board-search"]');
   return (
     <Dialog.Root open onOpenChange={(open) => (open ? undefined : onClose())}>
       <Dialog.Portal>
         <Dialog.Overlay className="board-dialog-overlay" />
-        <Dialog.Content className="board-themed board-dialog board-dialog--narrow" data-testid="board-delete-column-dialog">
+        <Dialog.Content
+          className="board-themed board-dialog board-dialog--narrow"
+          data-testid="board-delete-column-dialog"
+          onOpenAutoFocus={focusRestore.onOpenAutoFocus}
+          onCloseAutoFocus={focusRestore.onCloseAutoFocus}
+        >
           <header className="board-dialog__head">
             <div>
               <Dialog.Title className="board-dialog__title">Delete “{column.title}”?</Dialog.Title>

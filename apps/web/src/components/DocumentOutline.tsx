@@ -9,6 +9,7 @@
 
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import * as Dialog from '@radix-ui/react-dialog';
+import { smoothScrollBehavior } from '../lib/follow';
 
 export interface OutlineHeading {
   id: string;
@@ -35,11 +36,11 @@ export function readHeadings(container: HTMLElement | null): OutlineHeading[] {
     .filter((heading) => heading.id.length > 0 && heading.text.length > 0);
 }
 
-/** Scroll an element into view (smooth when the browser supports it). */
+/** Scroll an element into view (smooth unless the user prefers reduced motion). */
 export function jumpToHeading(id: string): boolean {
   const target = document.getElementById(id);
   if (!target) return false;
-  target.scrollIntoView({ block: 'start', behavior: 'smooth' });
+  target.scrollIntoView({ block: 'start', behavior: smoothScrollBehavior() });
   return true;
 }
 

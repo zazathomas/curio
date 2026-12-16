@@ -39,6 +39,9 @@ export function appendRowsThrough(rows: string[][], targetRow: number, targetCol
   return [...rows, ...appended];
 }
 
+/** Debounce window for propagating cell edits to the parent draft. */
+export const CSV_SERIALIZE_DEBOUNCE_MS = 150;
+
 interface CsvRowProps {
   row: string[];
   rowIndex: number;
@@ -47,6 +50,7 @@ interface CsvRowProps {
   headerLocked: boolean;
   onCellChange: (rowIndex: number, cellIndex: number, value: string) => void;
   onFocusCell: (rowIndex: number, cellIndex: number) => void;
+  onBlurCell: () => void;
   /** ArrowDown / Enter: move down one row, materializing it when the cell is the last real row. */
   onTraverseDown: (rowIndex: number, cellIndex: number) => void;
   onRemoveRow: (rowIndex: number) => void;
@@ -59,6 +63,7 @@ const CsvRow = memo(function CsvRow({
   headerLocked,
   onCellChange,
   onFocusCell,
+  onBlurCell,
   onTraverseDown,
   onRemoveRow,
 }: CsvRowProps) {
@@ -93,6 +98,7 @@ const CsvRow = memo(function CsvRow({
                 rows={cell.split('\n').length}
                 readOnly={readOnly}
                 onFocus={() => onFocusCell(rowIndex, cellIndex)}
+                onBlur={onBlurCell}
                 onChange={(event) => onCellChange(rowIndex, cellIndex, event.target.value)}
               />
             ) : (
@@ -104,6 +110,7 @@ const CsvRow = memo(function CsvRow({
                 value={cell}
                 readOnly={readOnly}
                 onFocus={() => onFocusCell(rowIndex, cellIndex)}
+                onBlur={onBlurCell}
                 onChange={(event) => onCellChange(rowIndex, cellIndex, event.target.value)}
                 onKeyDown={(event) => {
                   // Enter/ArrowDown continue the column downwards, creating the next row when the
@@ -139,26 +146,63 @@ const CsvRow = memo(function CsvRow({
 /** Editable CSV grid that serializes back to RFC 4180 (ED-1). */
 export function CsvGridEditor({ content, readOnly, onChange }: CsvGridEditorProps) {
   const [rows, setRows] = useState<string[][]>(() => parseCsv(content));
+  const rowsRef = useRef(rows);
+  rowsRef.current = rows;
   const lastSerializedRef = useRef<string>(content);
   const onChangeRef = useRef(onChange);
   onChangeRef.current = onChange;
+  const pendingTimerRef = useRef<number | null>(null);
+  const dirtyRef = useRef(false);
+
+  const flushNow = useCallback((): void => {
+    if (pendingTimerRef.current !== null) {
+      window.clearTimeout(pendingTimerRef.current);
+      pendingTimerRef.current = null;
+    }
+    if (!dirtyRef.current) return;
+    dirtyRef.current = false;
+    const serialized = serializeCsv(rowsRef.current);
+    lastSerializedRef.current = serialized;
+    onChangeRef.current(serialized);
+  }, []);
+
+  const scheduleFlush = useCallback((): void => {
+    if (pendingTimerRef.current !== null) window.clearTimeout(pendingTimerRef.current);
+    pendingTimerRef.current = window.setTimeout(() => {
+      pendingTimerRef.current = null;
+      flushNow();
+    }, CSV_SERIALIZE_DEBOUNCE_MS);
+  }, [flushNow]);
 
   useEffect(() => {
     if (content === lastSerializedRef.current) return;
+    if (pendingTimerRef.current !== null) {
+      window.clearTimeout(pendingTimerRef.current);
+      pendingTimerRef.current = null;
+    }
+    dirtyRef.current = false;
     lastSerializedRef.current = content;
-    setRows(parseCsv(content));
+    const parsed = parseCsv(content);
+    rowsRef.current = parsed;
+    setRows(parsed);
   }, [content]);
 
-  const commit = useCallback((updater: (prev: string[][]) => string[][]): void => {
-    setRows((prev) => {
+  // Flush any pending cell edit if the editor unmounts (e.g. leaving edit mode).
+  useEffect(() => () => flushNow(), [flushNow]);
+
+  const commit = useCallback(
+    (updater: (prev: string[][]) => string[][], immediate = false): void => {
+      const prev = rowsRef.current;
       const next = updater(prev);
-      if (next === prev) return prev;
-      const serialized = serializeCsv(next);
-      lastSerializedRef.current = serialized;
-      onChangeRef.current(serialized);
-      return next;
-    });
-  }, []);
+      if (next === prev) return;
+      rowsRef.current = next;
+      setRows(next);
+      dirtyRef.current = true;
+      if (immediate) flushNow();
+      else scheduleFlush();
+    },
+    [flushNow, scheduleFlush],
+  );
 
   const setCell = useCallback(
     (rowIndex: number, cellIndex: number, value: string): void => {
@@ -186,21 +230,21 @@ export function CsvGridEditor({ content, readOnly, onChange }: CsvGridEditorProp
       // hold the values every other row already has.
       const width = Math.max(...prev.map((row) => row.length), 1);
       return [...prev, new Array<string>(width).fill('')];
-    });
+    }, true);
   }, [commit]);
 
   const addColumn = useCallback((): void => {
-    commit((prev) => prev.map((row) => [...row, '']));
+    commit((prev) => prev.map((row) => [...row, '']), true);
   }, [commit]);
 
   const removeColumn = useCallback((): void => {
-    commit((prev) => prev.map((row) => row.slice(0, Math.max(0, row.length - 1))));
+    commit((prev) => prev.map((row) => row.slice(0, Math.max(0, row.length - 1))), true);
     if (cols > 0) dropColumn(cols - 1);
   }, [commit, cols, dropColumn]);
 
   const removeColumnAt = useCallback(
     (cellIndex: number): void => {
-      commit((prev) => prev.map((row) => row.filter((_cell, index) => index !== cellIndex)));
+      commit((prev) => prev.map((row) => row.filter((_cell, index) => index !== cellIndex)), true);
       dropColumn(cellIndex);
     },
     [commit, dropColumn],
@@ -209,7 +253,7 @@ export function CsvGridEditor({ content, readOnly, onChange }: CsvGridEditorProp
   const removeRow = useCallback(
     (rowIndex: number): void => {
       // Row 0 is the header: keep it while the table still has data rows.
-      commit((prev) => (rowIndex === 0 && prev.length > 1 ? prev : prev.filter((_row, index) => index !== rowIndex)));
+      commit((prev) => (rowIndex === 0 && prev.length > 1 ? prev : prev.filter((_row, index) => index !== rowIndex)), true);
     },
     [commit],
   );
@@ -236,7 +280,7 @@ export function CsvGridEditor({ content, readOnly, onChange }: CsvGridEditorProp
   /** Materialize every empty row down to `targetRow`, then edit `targetCol` in it. */
   const createRowsThrough = useCallback(
     (targetRow: number, targetCol: number): void => {
-      commit((prev) => appendRowsThrough(prev, targetRow, targetCol));
+      commit((prev) => appendRowsThrough(prev, targetRow, targetCol), true);
       requestFocus(targetRow, targetCol);
     },
     [commit, requestFocus],
@@ -274,7 +318,12 @@ export function CsvGridEditor({ content, readOnly, onChange }: CsvGridEditorProp
   const activeRef = `${excelColumnLabel(activeCell.col)}${activeCell.row + 1}`;
 
   return (
-    <div className="csv-editor csv-sheet min-w-0">
+    <div
+      className="csv-editor csv-sheet min-w-0"
+      onKeyDownCapture={(event) => {
+        if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 's') flushNow();
+      }}
+    >
       <div className="csv-sheet__bar" data-print-hide>
         <div className="flex flex-wrap items-center gap-2">
           <span className="csv-sheet__badge">CSV</span>
@@ -301,6 +350,7 @@ export function CsvGridEditor({ content, readOnly, onChange }: CsvGridEditorProp
           className="csv-sheet__formula-input"
           value={activeValue}
           readOnly={readOnly}
+          onBlur={flushNow}
           onChange={(event) => setCell(activeCell.row, activeCell.col, event.target.value)}
         />
       </div>
@@ -356,6 +406,7 @@ export function CsvGridEditor({ content, readOnly, onChange }: CsvGridEditorProp
                 headerLocked={rowIndex === 0 && rows.length > 1}
                 onCellChange={setCell}
                 onFocusCell={focusCell}
+                onBlurCell={flushNow}
                 onTraverseDown={traverseDown}
                 onRemoveRow={removeRow}
               />

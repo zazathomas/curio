@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import { memo, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { useSearchParams } from 'react-router-dom';
 import { formatLineRange, parseLineRange, readJsonMode, replaceSearchParams, withParam } from '../../lib/deepLinks';
 import './doc-viewers.css';
@@ -94,12 +94,23 @@ function downloadText(content: string, fileName: string): void {
 
 function useCopy(content: string): { copied: boolean; copy: () => void } {
   const [copied, setCopied] = useState(false);
+  const timerRef = useRef<number | null>(null);
+  useEffect(
+    () => () => {
+      if (timerRef.current !== null) window.clearTimeout(timerRef.current);
+    },
+    [],
+  );
   const copy = useCallback(() => {
     void navigator.clipboard
       ?.writeText(content)
       .then(() => {
+        if (timerRef.current !== null) window.clearTimeout(timerRef.current);
         setCopied(true);
-        window.setTimeout(() => setCopied(false), 1500);
+        timerRef.current = window.setTimeout(() => {
+          timerRef.current = null;
+          setCopied(false);
+        }, 1500);
       })
       .catch(() => {
         /* Clipboard API unavailable in restricted contexts. */
@@ -137,6 +148,38 @@ function useActiveLines(): [LineRange | null, (line: number, extend: boolean) =>
   }, []);
   return [range, select];
 }
+
+const SnippetLineRow = memo(function SnippetLineRow({
+  lineNum,
+  lineText,
+  selected,
+  onSelectLine,
+}: {
+  lineNum: number;
+  lineText: string;
+  selected: boolean;
+  onSelectLine: (line: number, extend: boolean) => void;
+}) {
+  return (
+    <tr id={`L${lineNum}`} data-line={lineNum} data-selected={selected ? 'true' : undefined}>
+      <td className="snippet-lines__num">
+        <a
+          href={`#L${lineNum}`}
+          onClick={(event) => {
+            event.preventDefault();
+            onSelectLine(lineNum, event.shiftKey);
+          }}
+          data-testid={`snippet-line-link-${lineNum}`}
+        >
+          {lineNum}
+        </a>
+      </td>
+      <td className="snippet-lines__code">
+        <code data-snippet-code>{lineText || '\u00A0'}</code>
+      </td>
+    </tr>
+  );
+});
 
 /** Line-numbered table with clickable `#L<n>` gutter links and optional highlighting. */
 function SnippetLines({
@@ -186,23 +229,13 @@ function SnippetLines({
           const lineNum = idx + 1;
           const selected = activeRange !== null && lineNum >= activeRange.start && lineNum <= activeRange.end;
           return (
-            <tr key={lineNum} id={`L${lineNum}`} data-line={lineNum} data-selected={selected ? 'true' : undefined}>
-              <td className="snippet-lines__num">
-                <a
-                  href={`#L${lineNum}`}
-                  onClick={(event) => {
-                    event.preventDefault();
-                    selectLine(lineNum, event.shiftKey);
-                  }}
-                  data-testid={`snippet-line-link-${lineNum}`}
-                >
-                  {lineNum}
-                </a>
-              </td>
-              <td className="snippet-lines__code">
-                <code data-snippet-code>{lineText || '\u00A0'}</code>
-              </td>
-            </tr>
+            <SnippetLineRow
+              key={lineNum}
+              lineNum={lineNum}
+              lineText={lineText}
+              selected={selected}
+              onSelectLine={selectLine}
+            />
           );
         })}
       </tbody>

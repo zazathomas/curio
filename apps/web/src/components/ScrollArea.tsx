@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState, type ReactNode } from 'react';
+import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
 import { ChevronLeft, ChevronRight } from 'lucide-react';
 
 export interface HorizontalScrollContainerProps {
@@ -33,28 +33,47 @@ export function HorizontalScrollContainer({
   const [scrollElement, setScrollElement] = useState<HTMLDivElement | null>(null);
   const [canScrollLeft, setCanScrollLeft] = useState(false);
   const [canScrollRight, setCanScrollRight] = useState(false);
+  const frameRef = useRef<number | null>(null);
 
   const measure = useCallback(() => {
     const element = scrollElement;
     if (!element) return;
     const maxScrollLeft = element.scrollWidth - element.clientWidth;
-    setCanScrollLeft(element.scrollLeft > OVERFLOW_EPSILON);
-    setCanScrollRight(element.scrollLeft < maxScrollLeft - OVERFLOW_EPSILON);
+    const left = element.scrollLeft > OVERFLOW_EPSILON;
+    const right = element.scrollLeft < maxScrollLeft - OVERFLOW_EPSILON;
+    setCanScrollLeft((prev) => (prev === left ? prev : left));
+    setCanScrollRight((prev) => (prev === right ? prev : right));
   }, [scrollElement]);
 
-  // Deliberately dependency-free: rows and columns arrive asynchronously without resizing
-  // the scrollport, so every commit re-measures and a stale cue never outlives its content.
-  useEffect(() => {
-    measure();
-  });
+  const scheduleMeasure = useCallback(() => {
+    if (frameRef.current !== null) return;
+    frameRef.current = window.requestAnimationFrame(() => {
+      frameRef.current = null;
+      measure();
+    });
+  }, [measure]);
 
-  // Viewport resizes and sidebar toggles change the port width with no React render at all.
+  // Viewport resizes, sidebar toggles, content updates and scrolling all coalesce into one
+  // rAF measurement per frame instead of reading layout on every render event.
   useEffect(() => {
-    if (!scrollElement || typeof ResizeObserver === 'undefined') return;
-    const observer = new ResizeObserver(measure);
-    observer.observe(scrollElement);
-    return () => observer.disconnect();
-  }, [scrollElement, measure]);
+    if (!scrollElement) return;
+    scheduleMeasure();
+    const observer = typeof ResizeObserver === 'undefined' ? null : new ResizeObserver(scheduleMeasure);
+    observer?.observe(scrollElement);
+    const content = scrollElement.firstElementChild;
+    if (content) observer?.observe(content);
+    const mutations =
+      typeof MutationObserver === 'undefined' ? null : new MutationObserver(scheduleMeasure);
+    mutations?.observe(scrollElement, { childList: true, subtree: true });
+    scrollElement.addEventListener('scroll', scheduleMeasure, { passive: true });
+    return () => {
+      observer?.disconnect();
+      mutations?.disconnect();
+      scrollElement.removeEventListener('scroll', scheduleMeasure);
+      if (frameRef.current !== null) window.cancelAnimationFrame(frameRef.current);
+      frameRef.current = null;
+    };
+  }, [scrollElement, scheduleMeasure]);
 
   const overflows = canScrollLeft || canScrollRight;
   // The tab sits on the side that still has content; when both do, the right wins.
@@ -70,7 +89,6 @@ export function HorizontalScrollContainer({
         role={ariaLabel ? 'region' : undefined}
         aria-label={ariaLabel}
         tabIndex={ariaLabel && overflows ? 0 : undefined}
-        onScroll={measure}
         className="curio-scrollbar overflow-x-auto"
       >
         {children}

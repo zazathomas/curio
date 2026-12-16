@@ -98,7 +98,7 @@
   color: var(--color-ink);
   font-size: 12.5px;
   outline: none;
-  transition: border-color 0.15s ease, box-shadow 0.15s ease;
+  transition: border-color 0.15s ease;
 }
 
 .board-search::placeholder {
@@ -145,7 +145,6 @@
   transition:
     border-color 0.18s ease,
     background-color 0.18s ease,
-    box-shadow 0.18s ease,
     opacity 0.18s ease;
 }
 
@@ -247,7 +246,6 @@
   animation: board-card-in 210ms cubic-bezier(0.16, 1, 0.3, 1) both;
   transition:
     transform 0.18s cubic-bezier(0.16, 1, 0.3, 1),
-    box-shadow 0.18s ease,
     border-color 0.18s ease,
     opacity 0.15s ease;
 }
@@ -560,7 +558,6 @@
   inset: 0;
   z-index: 60;
   background: rgba(18, 16, 40, 0.42);
-  backdrop-filter: blur(2px);
   animation: board-fade-in 160ms ease-out;
 }
 
@@ -709,7 +706,7 @@
   color: var(--color-ink);
   font-size: 13px;
   outline: none;
-  transition: border-color 0.15s ease, box-shadow 0.15s ease;
+  transition: border-color 0.15s ease;
 }
 
 .board-input::placeholder {

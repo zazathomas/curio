@@ -1,5 +1,5 @@
 import { Extension } from '@tiptap/react';
-import { Plugin, PluginKey } from '@tiptap/pm/state';
+import { Plugin, PluginKey, type Transaction } from '@tiptap/pm/state';
 import { Decoration, DecorationSet } from '@tiptap/pm/view';
 import type { Node as ProseMirrorNode } from '@tiptap/pm/model';
 import { slugifyHeading } from './headingAnchors';
@@ -28,6 +28,49 @@ const CALLOUT_DECORATIONS_KEY = new PluginKey<DecorationSet>('curioCalloutDecora
 
 const MAX_HIGHLIGHT_CACHE = 200;
 const highlightSpanCache = new Map<string, HighlightSpan[]>();
+
+/**
+ * True when a transaction's changed ranges overlap a node matching `predicate` in either the
+ * old or the new document. Decoration plugins use this to `old.map(tr.mapping, tr.doc)` for
+ * unrelated edits instead of rebuilding the whole decoration set on every keystroke.
+ */
+export function transactionTouchesNodes(
+  tr: Transaction,
+  oldDoc: ProseMirrorNode,
+  newDoc: ProseMirrorNode,
+  predicate: (node: ProseMirrorNode) => boolean,
+): boolean {
+  if (!tr.docChanged) return false;
+  const maps = tr.mapping.maps;
+  let touched = false;
+  const check = (doc: ProseMirrorNode, from: number, to: number): boolean => {
+    if (touched) return true;
+    const start = Math.max(0, from - 1);
+    const end = Math.min(doc.content.size, to + 1);
+    if (start > end) return false;
+    doc.nodesBetween(start, end, (node) => {
+      if (touched) return false;
+      if (predicate(node)) {
+        touched = true;
+        return false;
+      }
+      return undefined;
+    });
+    return touched;
+  };
+  for (let index = 0; index < maps.length && !touched; index += 1) {
+    const map = maps[index]!;
+    const rest = tr.mapping.slice(index + 1);
+    map.forEach((oldStart, oldEnd, newStart, newEnd) => {
+      if (touched) return;
+      if (check(oldDoc, oldStart, oldEnd)) return;
+      const newFrom = rest.map(newStart, 1);
+      const newTo = rest.map(newEnd, -1);
+      check(newDoc, Math.min(newFrom, newTo), Math.max(newFrom, newTo));
+    });
+  }
+  return touched;
+}
 
 /**
  * Parse highlight.js HTML output (`<span class="hljs-keyword">const</span>`) into
@@ -113,6 +156,10 @@ function buildHighlightDecorations(doc: ProseMirrorNode): DecorationSet {
   return DecorationSet.create(doc, decorations);
 }
 
+function isHeadingNode(node: ProseMirrorNode): boolean {
+  return node.type.name === 'heading';
+}
+
 function headingDecorations(doc: ProseMirrorNode): DecorationSet {
   const seen = new Map<string, number>();
   const decorations: Decoration[] = [];
@@ -140,8 +187,12 @@ export const HeadingAnchors = Extension.create({
         key: HEADING_ANCHORS_KEY,
         state: {
           init: (_, state) => headingDecorations(state.doc),
-          apply(tr, old, _oldState, newState) {
-            return tr.docChanged ? headingDecorations(newState.doc) : old;
+          apply(tr, old, oldState, newState) {
+            if (!tr.docChanged) return old;
+            if (!transactionTouchesNodes(tr, oldState.doc, newState.doc, isHeadingNode)) {
+              return old.map(tr.mapping, tr.doc);
+            }
+            return headingDecorations(newState.doc);
           },
         },
         props: {
@@ -151,6 +202,10 @@ export const HeadingAnchors = Extension.create({
     ];
   },
 });
+
+function isBlockquoteNode(node: ProseMirrorNode): boolean {
+  return node.type.name === 'blockquote';
+}
 
 function calloutDecorations(doc: ProseMirrorNode): DecorationSet {
   const decorations: Decoration[] = [];
@@ -176,8 +231,12 @@ export const CalloutDecorations = Extension.create({
         key: CALLOUT_DECORATIONS_KEY,
         state: {
           init: (_, state) => calloutDecorations(state.doc),
-          apply(tr, old, _oldState, newState) {
-            return tr.docChanged ? calloutDecorations(newState.doc) : old;
+          apply(tr, old, oldState, newState) {
+            if (!tr.docChanged) return old;
+            if (!transactionTouchesNodes(tr, oldState.doc, newState.doc, isBlockquoteNode)) {
+              return old.map(tr.mapping, tr.doc);
+            }
+            return calloutDecorations(newState.doc);
           },
         },
         props: {
@@ -200,11 +259,16 @@ export const CodeBlockHighlight = Extension.create({
         key: HIGHLIGHT_KEY,
         state: {
           init: (_, state) => buildHighlightDecorations(state.doc),
-          apply(tr, old, _oldState, newState) {
-            if (tr.docChanged || tr.getMeta(HIGHLIGHT_KEY)) {
-              return buildHighlightDecorations(newState.doc);
+          apply(tr, old, oldState, newState) {
+            if (!tr.docChanged && !tr.getMeta(HIGHLIGHT_KEY)) return old;
+            if (
+              tr.docChanged &&
+              !tr.getMeta(HIGHLIGHT_KEY) &&
+              !transactionTouchesNodes(tr, oldState.doc, newState.doc, (node) => node.type.name === 'codeBlock')
+            ) {
+              return old.map(tr.mapping, tr.doc);
             }
-            return old.map(tr.mapping, tr.doc);
+            return buildHighlightDecorations(newState.doc);
           },
         },
         view(editorView) {

@@ -109,6 +109,7 @@ export interface CsvResizeHandleProps {
   onPointerMove: (event: PointerEvent<HTMLElement>) => void;
   onPointerUp: (event: PointerEvent<HTMLElement>) => void;
   onPointerCancel: (event: PointerEvent<HTMLElement>) => void;
+  onLostPointerCapture: (event: PointerEvent<HTMLElement>) => void;
   onKeyDown: (event: KeyboardEvent<HTMLElement>) => void;
 }
 
@@ -146,6 +147,16 @@ export function useCsvColumnWidths({
   const naturalRef = useRef<CsvColumnWidths | null>(null);
   const dragRef = useRef<{ column: number; pointerId: number; startX: number; startWidth: number } | null>(null);
   const dragBaseRef = useRef<CsvColumnWidths | null>(null);
+  const dragFrameRef = useRef<number | null>(null);
+  const pendingClientXRef = useRef<number | null>(null);
+
+  useEffect(
+    () => () => {
+      if (dragFrameRef.current !== null) window.cancelAnimationFrame(dragFrameRef.current);
+      dragFrameRef.current = null;
+    },
+    [],
+  );
 
   const resized = Object.keys(widths).length > 0;
 
@@ -240,15 +251,41 @@ export function useCsvColumnWidths({
     if (!drag || !base || event.pointerId !== drag.pointerId) return;
     event.preventDefault();
     event.stopPropagation();
-    const width = clampColumnWidth(drag.startWidth + (event.clientX - drag.startX));
-    if (base[drag.column] === width) return;
-    base[drag.column] = width;
-    setWidths({ ...base });
+    pendingClientXRef.current = event.clientX;
+    if (dragFrameRef.current !== null) return;
+    dragFrameRef.current = window.requestAnimationFrame(() => {
+      dragFrameRef.current = null;
+      const currentDrag = dragRef.current;
+      const currentBase = dragBaseRef.current;
+      const clientX = pendingClientXRef.current;
+      pendingClientXRef.current = null;
+      if (!currentDrag || !currentBase || clientX === null) return;
+      const width = clampColumnWidth(currentDrag.startWidth + (clientX - currentDrag.startX));
+      if (currentBase[currentDrag.column] === width) return;
+      currentBase[currentDrag.column] = width;
+      setWidths({ ...currentBase });
+    });
   }, []);
 
+  // `lostpointercapture` can arrive without a pointerup; clear dragRef in either case so a
+  // subsequent hover can never keep resizing the column.
   const endDrag = useCallback((event: PointerEvent<HTMLElement>): void => {
     const drag = dragRef.current;
     if (!drag || event.pointerId !== drag.pointerId) return;
+    if (dragFrameRef.current !== null) {
+      window.cancelAnimationFrame(dragFrameRef.current);
+      dragFrameRef.current = null;
+    }
+    const pendingX = pendingClientXRef.current;
+    pendingClientXRef.current = null;
+    const base = dragBaseRef.current;
+    if (pendingX !== null && base) {
+      const width = clampColumnWidth(drag.startWidth + (pendingX - drag.startX));
+      if (base[drag.column] !== width) {
+        base[drag.column] = width;
+        setWidths({ ...base });
+      }
+    }
     try {
       event.currentTarget.releasePointerCapture(drag.pointerId);
     } catch {
@@ -306,6 +343,7 @@ export function useCsvColumnWidths({
         onPointerMove,
         onPointerUp: endDrag,
         onPointerCancel: endDrag,
+        onLostPointerCapture: endDrag,
         onKeyDown,
       };
     },
