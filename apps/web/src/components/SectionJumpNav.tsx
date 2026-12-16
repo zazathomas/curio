@@ -1,8 +1,10 @@
 import { useEffect, useRef, useState, type MouseEvent } from 'react';
+import { api } from '../lib/api';
 
 /**
- * Sticky section jump navigation shared by long operator/settings pages (flat design: hairline
- * borders, monospace labels, inverted ink for the active item).
+ * Sticky section jump navigation shared by long operator/settings pages (Refined console
+ * styling: a paper pill bar, 4px control corners, a quiet tint/primary active pill and soft
+ * count badges — see `pages/console.css`).
  *
  * Place it as a direct child of the page's outermost wrapper so it stays stuck for the whole
  * page. The active item follows the scroll position (IntersectionObserver over the band just
@@ -10,6 +12,35 @@ import { useEffect, useRef, useState, type MouseEvent } from 'react';
  * link stays a real `<a href="#id">`, so keyboard, context-menu, and open-in-new-tab behaviour
  * are untouched.
  */
+
+/**
+ * Public workspace name for the shared console breadcrumb (`{workspace} / Settings`). The
+ * branding name is public metadata from `/auth/config`, so the promise is cached for the
+ * session and both console pages share one request (and never touch artifact content).
+ */
+let workspaceNamePromise: Promise<string> | null = null;
+
+function loadWorkspaceName(): Promise<string> {
+  workspaceNamePromise ??= api
+    .authConfig()
+    .then((config) => config?.branding?.name?.trim() || 'Curio')
+    .catch(() => 'Curio');
+  return workspaceNamePromise;
+}
+
+export function useWorkspaceName(): string {
+  const [name, setName] = useState('Curio');
+  useEffect(() => {
+    let active = true;
+    void loadWorkspaceName().then((value) => {
+      if (active) setName(value);
+    });
+    return () => {
+      active = false;
+    };
+  }, []);
+  return name;
+}
 
 export interface SectionJumpNavItem {
   /** Document id of the target section (or its heading). */
@@ -153,35 +184,25 @@ export function SectionJumpNav({ items, ariaLabel, className = '' }: SectionJump
       ref={navRef}
       aria-label={ariaLabel}
       data-testid="section-jump-nav"
-      className={`sticky top-0 z-20 border-b border-[var(--color-line)] bg-[var(--color-surface)] ${className}`}
+      className={`console-jump ${className}`}
       style={headerHeight > 0 ? { top: headerHeight } : undefined}
     >
-      <ul className="flex flex-wrap gap-1 px-1 py-2">
+      <ul className="console-jump-list">
         {items.map((item) => {
           const active = item.id === activeId;
           return (
-            <li key={item.id}>
+            <li key={item.id} className="console-jump-item">
               <a
                 href={`#${item.id}`}
                 data-testid={`section-jump-nav-${item.id}`}
                 aria-current={active ? 'location' : undefined}
                 onClick={(event) => jump(item.id, event)}
                 data-touch-target
-                className={`inline-flex min-h-8 items-center gap-1.5 border px-2.5 font-mono text-xs ${
-                  active
-                    ? 'border-[var(--color-ink)] bg-[var(--color-ink)] font-medium text-[var(--color-ink-inverted)]'
-                    : 'border-[var(--color-line)] text-[var(--color-ink-soft)] hover:bg-[var(--color-surface-hover)] hover:text-[var(--color-ink)]'
-                }`}
+                className={`console-jump-link${active ? ' is-active' : ''}`}
               >
                 <span>{item.label}</span>
                 {item.badge !== undefined ? (
-                  <span
-                    className={`px-1 py-0.5 font-mono text-[10px] ${
-                      active
-                        ? 'bg-[var(--color-ink-inverted)] text-[var(--color-ink)]'
-                        : 'bg-[var(--color-surface-weak)] text-[var(--color-muted)]'
-                    }`}
-                  >
+                  <span className="console-jump-badge" data-testid={`section-jump-nav-badge-${item.id}`}>
                     {item.badge}
                   </span>
                 ) : null}

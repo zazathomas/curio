@@ -339,6 +339,101 @@ describe('Refined library', () => {
   });
 });
 
+describe('Refined console (Settings + Operator)', () => {
+  const consoleCss = read('src/pages/console.css');
+  const settings = read('src/pages/SettingsPage.tsx');
+  const admin = read('src/pages/AdminPage.tsx');
+  const jumpNav = read('src/components/SectionJumpNav.tsx');
+  const groupsManager = read('src/components/GroupsManager.tsx');
+
+  it('ships one shared console stylesheet for both pages', () => {
+    expect(settings).toContain("import './console.css'");
+    expect(admin).toContain("import './console.css'");
+    // The shell, header, card, KPI and jump-nav primitives live in that one file.
+    for (const selector of ['.console-page', '.console-head', '.console-card', '.console-kpi', '.console-jump-link']) {
+      expect(consoleCss, `${selector} is defined`).toContain(`${selector} {`);
+    }
+    // Header parity with the library: 34px, 650, tight tracking, muted lead copy.
+    expect(consoleCss).toMatch(/\.console-head \.console-title\s*\{[^}]*font-size:\s*34px/);
+    expect(consoleCss).toMatch(/\.console-head \.console-title\s*\{[^}]*font-weight:\s*650/);
+    expect(consoleCss).toMatch(/\.console-head \.console-title\s*\{[^}]*letter-spacing:\s*-0\.035em/);
+    expect(consoleCss).toMatch(/\.console-lead\s*\{[^}]*color:\s*var\(--color-muted\)/);
+    // Cards are the 7px Refined surface, not square hairline boxes.
+    expect(consoleCss).toMatch(/\.console-card\s*\{[^}]*border-radius:\s*var\(--radius-card\)/);
+    expect(consoleCss).toMatch(/\.console-kpi\s*\{[^}]*border-radius:\s*var\(--radius-card\)/);
+    expect(consoleCss).toMatch(/\.console-card-head\s*\{[^}]*border-bottom:\s*1px solid var\(--color-line\)/);
+    // The KPI metric is tabular and the status/progress accents ride the primary token.
+    expect(consoleCss).toMatch(/\.console-kpi-value\s*\{[^}]*font-variant-numeric:\s*tabular-nums/);
+    expect(consoleCss).toMatch(/\.console-progress-fill\s*\{[^}]*background:\s*var\(--color-primary\)/);
+    expect(consoleCss).toMatch(/\.console-jump-link\.is-active\s*\{[^}]*background:\s*var\(--color-tint\)/);
+    // Narrow viewports scroll the tabs sideways instead of stacking them.
+    expect(consoleCss).toMatch(/@media \(width <= 720px\)[\s\S]{0,400}flex-wrap:\s*nowrap[\s\S]{0,200}overflow-x:\s*auto/);
+  });
+
+  it('gives Settings the library header hierarchy without losing its testids and tokens', () => {
+    expect(settings).toMatch(/<div className="console-page">/);
+    expect(settings).toMatch(/className="console-head"/);
+    expect(settings).toMatch(/data-testid="settings-breadcrumb"/);
+    expect(settings).toMatch(/<span aria-current="page">Settings<\/span>/);
+    expect(settings).toMatch(/<h1 className="console-title">Settings<\/h1>/);
+    expect(settings).toMatch(/className="console-card curio-card border border-\[var\(--color-line\)\]/);
+    expect(settings).toMatch(/className="console-option-grid"/);
+    expect(settings).toMatch(/console-option\$\{themePreference === option\.value \? ' is-selected' : ''\}/);
+    // Every preserved section id/testid still reaches SettingsSection.
+    expect(settings).toMatch(/testId="appearance-section"/);
+    expect(settings).toMatch(/testId="connected-agents-section"/);
+    expect(settings).toMatch(/data-testid="active-sessions-list"/);
+    expect(settings).toMatch(/anchorOffset > 0 \? \{ scrollMarginTop: anchorOffset \}/);
+  });
+
+  it('renders every Operator section and KPI on the Refined card surface', () => {
+    expect(admin).toMatch(/<div className="console-page">/);
+    expect(admin).toMatch(/<h1 className="console-title">Operator panel<\/h1>/);
+    expect(admin).not.toMatch(/<h1[^>]*font-mono/);
+    expect(admin).toMatch(/data-testid="operator-breadcrumb"|data-testid="admin-breadcrumb"/);
+    // Jump-nav ids are unchanged: policies/offboarding/retention/groups/connectors/storage/audit.
+    for (const section of ['policies', 'offboarding', 'retention', 'groups', 'connectors', 'storage', 'audit']) {
+      expect(admin, `#${section}-heading stays the anchor`).toContain(`id="${section}-heading"`);
+    }
+    // Seven operator sections (plus the KPI cards) use the 7px card surface.
+    expect(admin.match(/className="console-card curio-card"/g)?.length).toBeGreaterThanOrEqual(7);
+    expect(admin).toMatch(/className="console-kpi-grid"/);
+    expect(admin).toMatch(/className="console-kpi curio-card"/);
+    expect(admin).toMatch(/className="console-card-title scroll-mt-28"/);
+    expect(admin).toMatch(/className="console-progress"/);
+    // The embedded manager and its rows are console surfaces too.
+    expect(groupsManager).toMatch(/className="console-subcard curio-card"/);
+    expect(groupsManager).toMatch(/className="console-input console-input-search text-sm"/);
+    expect(groupsManager).toMatch(/className="console-list mt-2 text-xs"/);
+    // No square inverted-ink filter tabs remain in the embedded manager.
+    expect(groupsManager).not.toContain('bg-[var(--color-ink)]');
+  });
+
+  it('keeps the jump nav a real anchor list with Refined pill styling', () => {
+    for (const preserved of [
+      'data-testid="section-jump-nav"',
+      'data-testid={`section-jump-nav-${item.id}`}',
+      'href={`#${item.id}`}',
+      "aria-current={active ? 'location' : undefined}",
+      'data-touch-target',
+      'window.scrollTo({ top, behavior: reduceMotion ? auto : smooth })',
+    ]) {
+      expect(jumpNav, `${preserved} is preserved`).toContain(preserved.replace('reduceMotion ? auto : smooth', "reduceMotion ? 'auto' : 'smooth'"));
+    }
+    expect(jumpNav).toMatch(/className={`console-jump/);
+    expect(jumpNav).toMatch(/console-jump-link\$\{active \? ' is-active' : ''\}/);
+    expect(jumpNav).not.toContain('bg-[var(--color-ink)]');
+    // Sticky height measurement still drives both the bar and the section anchors.
+    expect(jumpNav).toContain('headerHeight + (navRef.current?.offsetHeight ?? 0)');
+  });
+
+  it('keeps 44px coarse-pointer targets for console controls', () => {
+    const touch = read('src/touch.css');
+    expect(touch).toMatch(/\.console-page :is\(button, \[role='button'\]\)/);
+    expect(touch).toMatch(/, \.console-input\) \{\s*min-height: var\(--touch-size\)/);
+  });
+});
+
 describe('Behavioral + accessibility guards', () => {
   it('styles the command palette as a keyboard-first ARIA combobox', () => {
     const palette = read('src/components/CommandPalette.tsx');
