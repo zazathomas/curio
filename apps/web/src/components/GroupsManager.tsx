@@ -113,8 +113,13 @@ export function memberAddErrorMessage(err: unknown, email: string): string {
 const BUTTON =
   'btn btn-ghost border border-[var(--color-line)] bg-[var(--color-surface)] text-[var(--color-ink)] disabled:opacity-50';
 const BUTTON_PRIMARY = 'btn btn-primary disabled:opacity-50';
-const BUTTON_DANGER =
-  'btn btn-ghost border border-[var(--color-danger)] text-[var(--color-danger)] disabled:opacity-50';
+const BUTTON_DANGER = 'btn btn-danger disabled:opacity-50';
+const BUTTON_SMALL =
+  'btn btn-ghost btn-sm border border-[var(--color-line)] bg-[var(--color-surface)] text-[var(--color-ink)] disabled:opacity-50';
+const BUTTON_SMALL_DANGER =
+  'btn btn-ghost btn-sm border border-[var(--color-danger)] text-[var(--color-danger)] disabled:opacity-50';
+const BUTTON_SMALL_WARNING =
+  'btn btn-ghost btn-sm border border-[var(--color-warning)] bg-[var(--color-surface)] text-[var(--color-warning)] disabled:opacity-50';
 const INPUT =
   'console-input text-sm disabled:opacity-60';
 const INPUT_INVALID = 'console-input is-invalid text-sm disabled:opacity-60';
@@ -551,7 +556,7 @@ export function GroupsManager({ groups, loading, loadError, onRetryLoad, onGroup
             <button
               type="button"
               onClick={() => void loadMembers(group)}
-              className={BUTTON}
+              className={BUTTON_SMALL_DANGER}
             >
               Retry
             </button>
@@ -581,7 +586,7 @@ export function GroupsManager({ groups, loading, loadError, onRetryLoad, onGroup
                       setRemoveError(null);
                       setPendingRemove({ group, member });
                     }}
-                    className={BUTTON_DANGER}
+                    className={BUTTON_SMALL_DANGER}
                   >
                     Remove
                   </button>
@@ -658,14 +663,14 @@ export function GroupsManager({ groups, loading, loadError, onRetryLoad, onGroup
 
         {rename ? (
           <form
-            className="mt-2 flex flex-wrap items-start gap-2"
+            className="mt-2"
             onSubmit={(event) => {
               event.preventDefault();
               void saveRename(group);
             }}
             data-testid="group-rename-form"
           >
-            <div className="min-w-56 flex-1">
+            <div className="console-input-action">
               <label className="sr-only" htmlFor={`group-rename-input-${group.id}`}>
                 New name for {group.name}
               </label>
@@ -677,92 +682,94 @@ export function GroupsManager({ groups, loading, loadError, onRetryLoad, onGroup
                 placeholder={group.name}
                 spellCheck={false}
                 data-testid="group-rename-input"
-                className={rename.error ? INPUT_INVALID : INPUT}
+                className={`${rename.error ? INPUT_INVALID : INPUT} min-w-56 flex-1`}
                 {...fieldAria(rename.error, `group-rename-error-${group.id}`, `group-rename-hint-${group.id}`)}
               />
-              {rename.error ? (
-                <p
-                  id={`group-rename-error-${group.id}`}
-                  role="alert"
-                  className={`mt-1 text-xs text-[var(--color-danger)]`}
-                  data-testid="group-rename-error"
-                >
-                  {rename.error}
-                </p>
-              ) : (
-                <p id={`group-rename-hint-${group.id}`} className="console-hint mt-1">
-                  {GROUP_NAME_RULE}
-                </p>
-              )}
+              <button
+                type="submit"
+                className={BUTTON_PRIMARY}
+                disabled={savingRenameId !== null}
+                data-testid="group-rename-save"
+              >
+                {savingRenameId === group.id ? 'Saving…' : 'Save'}
+              </button>
+              <button
+                type="button"
+                className={BUTTON}
+                onClick={() => setRenaming(null)}
+                disabled={savingRenameId !== null}
+                data-testid="group-rename-cancel"
+              >
+                Cancel
+              </button>
             </div>
-            <button
-              type="submit"
-              className={BUTTON_PRIMARY}
-              disabled={savingRenameId !== null}
-              data-testid="group-rename-save"
-            >
-              {savingRenameId === group.id ? 'Saving…' : 'Save'}
-            </button>
-            <button
-              type="button"
-              className={BUTTON}
-              onClick={() => setRenaming(null)}
-              disabled={savingRenameId !== null}
-              data-testid="group-rename-cancel"
-            >
-              Cancel
-            </button>
+            {rename.error ? (
+              <p
+                id={`group-rename-error-${group.id}`}
+                role="alert"
+                className="mt-1 text-xs text-[var(--color-danger)]"
+                data-testid="group-rename-error"
+              >
+                {rename.error}
+              </p>
+            ) : (
+              <p id={`group-rename-hint-${group.id}`} className="console-hint mt-1">
+                {GROUP_NAME_RULE}
+              </p>
+            )}
           </form>
         ) : null}
 
         {renderMembers(group)}
 
         <form
-          className="console-actions mt-3 items-start"
+          className="mt-3"
           onSubmit={(event) => void addMember(group, event)}
           aria-label={`Add a member to ${group.name}`}
           data-testid="group-add-member-form"
         >
-          <div className="min-w-56 flex-1">
-            <UserEmailPicker
-              ariaLabel={`Add a member to ${group.name}`}
-              placeholder="member@example.com"
-              value={text}
-              onChange={(value) => setMemberText(group.id, value)}
-              onSelectUser={(user) => setPickedUsers((current) => ({ ...current, [group.id]: user }))}
-              excludeEmails={memberEmails}
-              disabled={addingMemberId !== null}
-              testIdPrefix="group-member-email"
-              {...fieldAria(feedback?.tone === 'error' ? feedback.message : null, feedbackId, '')}
-            />
-            {picked && text === picked.email ? (
-              <p className="console-hint mt-1" data-testid="group-member-picked">
-                Matched: {picked.display_name?.trim() || picked.email}
-              </p>
-            ) : null}
-            {feedback ? (
-              <p
-                id={feedbackId}
-                role={feedback.tone === 'error' ? 'alert' : 'status'}
-                data-tone={feedback.tone}
-                data-testid="group-member-feedback"
-                className={`mt-1 text-xs ${
-                  feedback.tone === 'error' ? 'text-[var(--color-danger)]' : 'text-[var(--color-muted)]'
-                }`}
-              >
-                {feedback.message}
-              </p>
-            ) : null}
+          <div className="console-input-action">
+            <div className="min-w-56 flex-1">
+              <UserEmailPicker
+                ariaLabel={`Add a member to ${group.name}`}
+                placeholder="member@example.com"
+                value={text}
+                onChange={(value) => setMemberText(group.id, value)}
+                onSelectUser={(user) => setPickedUsers((current) => ({ ...current, [group.id]: user }))}
+                excludeEmails={memberEmails}
+                disabled={addingMemberId !== null}
+                testIdPrefix="group-member-email"
+                {...fieldAria(feedback?.tone === 'error' ? feedback.message : null, feedbackId, '')}
+              />
+            </div>
+            <button
+              type="submit"
+              className={BUTTON_PRIMARY}
+              disabled={text.trim().length === 0 || addingMemberId !== null}
+              aria-busy={addingMemberId === group.id || undefined}
+              data-testid="group-member-add"
+            >
+              {addingMemberId === group.id ? 'Adding…' : 'Add member'}
+            </button>
           </div>
-          <button
-            type="submit"
-            className={BUTTON_PRIMARY}
-            disabled={text.trim().length === 0 || addingMemberId !== null}
-            aria-busy={addingMemberId === group.id || undefined}
-            data-testid="group-member-add"
-          >
-            {addingMemberId === group.id ? 'Adding…' : 'Add member'}
-          </button>
+          {picked && text === picked.email ? (
+            <p className="console-hint mt-1" data-testid="group-member-picked">
+              Matched: {picked.display_name?.trim() || picked.email}
+            </p>
+          ) : null}
+          {feedback ? (
+            <p
+              id={feedbackId}
+              role={feedback.tone === 'error' ? 'alert' : 'status'}
+              data-tone={feedback.tone}
+              data-testid="group-member-feedback"
+              className={`mt-1 text-xs ${
+                feedback.tone === 'error' ? 'text-[var(--color-danger)]' : 'text-[var(--color-muted)]'
+              }`}
+            >
+              {feedback.message}
+            </p>
+          ) : null}
         </form>
       </li>
     );
@@ -788,7 +795,7 @@ export function GroupsManager({ groups, loading, loadError, onRetryLoad, onGroup
           data-testid="group-load-error"
         >
           <span>{loadError}</span>
-          <button type="button" onClick={onRetryLoad} className={BUTTON}>
+          <button type="button" onClick={onRetryLoad} className={BUTTON_SMALL_DANGER}>
             Retry
           </button>
         </li>
@@ -806,7 +813,7 @@ export function GroupsManager({ groups, loading, loadError, onRetryLoad, onGroup
         No groups match these filters.{' '}
         <button
           type="button"
-          className="btn btn-ghost"
+          className={BUTTON_SMALL}
           onClick={() => {
             setQuery('');
             setSourceFilter('all');
@@ -828,7 +835,7 @@ export function GroupsManager({ groups, loading, loadError, onRetryLoad, onGroup
           data-testid="group-load-error"
         >
           <span>{loadError} The list below may be stale.</span>
-          <button type="button" onClick={onRetryLoad} className={`${BUTTON} border-[var(--color-warning)] text-[var(--color-warning)]`}>
+          <button type="button" onClick={onRetryLoad} className={BUTTON_SMALL_WARNING}>
             Retry
           </button>
         </div>
@@ -838,8 +845,12 @@ export function GroupsManager({ groups, loading, loadError, onRetryLoad, onGroup
         {filtered.length === 0 ? emptyState() : filtered.map(renderGroup)}
       </ul>
 
-      <form className="console-actions mt-4 items-start" onSubmit={(event) => void createGroup(event)} data-testid="group-create-form">
-        <div className="min-w-56 flex-1">
+      <form
+        className="mt-4 grid grid-cols-1 gap-x-2 gap-y-1.5 md:grid-cols-[minmax(14rem,1fr)_9.5rem_auto] md:items-end"
+        onSubmit={(event) => void createGroup(event)}
+        data-testid="group-create-form"
+      >
+        <div className="console-field">
           <label className="console-label" htmlFor="group-name">
             New group
           </label>
@@ -853,15 +864,42 @@ export function GroupsManager({ groups, loading, loadError, onRetryLoad, onGroup
             placeholder="engineering"
             spellCheck={false}
             data-testid="group-name-input"
-            className={`mt-1 ${createError ? INPUT_INVALID : INPUT}`}
+            className={createError ? INPUT_INVALID : INPUT}
             {...fieldAria(createError, 'group-create-error', 'group-name-hint')}
           />
+        </div>
+        <div className="console-field">
+          <label className="console-label" htmlFor="group-source">
+            Source
+          </label>
+          <select
+            id="group-source"
+            value={newGroupSource}
+            onChange={(event) => setNewGroupSource(event.target.value === 'oidc' ? 'oidc' : 'local')}
+            data-testid="group-source-select"
+            className={INPUT}
+            aria-describedby={newGroupSource === 'oidc' ? 'group-source-hint' : undefined}
+          >
+            <option value="local">Local</option>
+            <option value="oidc">OIDC</option>
+          </select>
+        </div>
+        <button
+          type="submit"
+          className={BUTTON_PRIMARY}
+          disabled={creating}
+          aria-busy={creating || undefined}
+          data-testid="group-create-submit"
+        >
+          {creating ? 'Creating…' : 'Create group'}
+        </button>
+        <div className="md:col-start-1">
           {createError ? (
-            <p id="group-create-error" role="alert" className="console-error mt-1" data-testid="group-create-error">
+            <p id="group-create-error" role="alert" className="console-error" data-testid="group-create-error">
               {createError}
             </p>
           ) : (
-            <p id="group-name-hint" className={`mt-1 ${FIELD_HINT}`}>
+            <p id="group-name-hint" className={FIELD_HINT}>
               {GROUP_NAME_RULE}
             </p>
           )}
@@ -871,33 +909,8 @@ export function GroupsManager({ groups, loading, loadError, onRetryLoad, onGroup
             </p>
           ) : null}
         </div>
-        <div className="min-w-36">
-          <label className="console-label" htmlFor="group-source">
-            Source
-          </label>
-          <select
-            id="group-source"
-            value={newGroupSource}
-            onChange={(event) => setNewGroupSource(event.target.value === 'oidc' ? 'oidc' : 'local')}
-            data-testid="group-source-select"
-            className={`mt-1 ${INPUT}`}
-            aria-describedby={newGroupSource === 'oidc' ? 'group-source-hint' : undefined}
-          >
-            <option value="local">Local</option>
-            <option value="oidc">OIDC</option>
-          </select>
-        </div>
-        <button
-          type="submit"
-          className={`mt-6 ${BUTTON_PRIMARY}`}
-          disabled={creating}
-          aria-busy={creating || undefined}
-          data-testid="group-create-submit"
-        >
-          {creating ? 'Creating…' : 'Create group'}
-        </button>
         {newGroupSource === 'oidc' ? (
-          <p id="group-source-hint" className={`basis-full ${FIELD_HINT}`} data-testid="group-source-hint">
+          <p id="group-source-hint" className={`md:col-span-full ${FIELD_HINT}`} data-testid="group-source-hint">
             OIDC groups sync from IdP claims on sign-in. Pre-create one here so shares take effect on the first login.
           </p>
         ) : null}
