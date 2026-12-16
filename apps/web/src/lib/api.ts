@@ -691,7 +691,7 @@ export const api = {
   connectionStatus: (signal: AbortSignal): Promise<{
     oauth_authorized: boolean;
     check: { method: 'oauth' | 'static'; at: number; can_create: boolean } | null;
-  }> => request('/api/v1/tokens/connection', { signal }),
+  }> => request('/api/v1/tokens/connection', { signal, cache: 'no-store' }),
   authConfig: (): Promise<{
     base_url: string;
     auth_mode: string;

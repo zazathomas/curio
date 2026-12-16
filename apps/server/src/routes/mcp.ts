@@ -13,6 +13,7 @@ import { WebStandardStreamableHTTPServerTransport } from '@modelcontextprotocol/
 import { JSONRPCMessageSchema } from '@modelcontextprotocol/sdk/types.js';
 import type { AppEnv, Actor } from '../context.js';
 import { CLIENT_NAME_HEADER, MCP_SESSION_HEADER } from '../middleware/auth.js';
+import { recordMcpCheck } from '../services/tokens.js';
 import { buildServer } from './mcp/server.js';
 import {
   DEFAULT_MCP_SESSION_LIMITS,
@@ -311,10 +312,15 @@ export function mcpRoutes(deps: McpDeps, options: McpRouteOptions = {}): Hono<Ap
         existing.actor.tokenId = actor.tokenId;
         existing.actor.tokenName = actor.tokenName;
       }
-      return existing.transport.handleRequest(
+      const response = await existing.transport.handleRequest(
         c.req.raw,
         parsedBody !== undefined ? { parsedBody } : undefined,
       );
+      // Any authenticated request that the transport served is real agent traffic, so the
+      // browser's live connection check can stop waiting for `curio_whoami` (AI-3). Failures
+      // (4xx/5xx) prove nothing and never count.
+      if (response.status < 400) await recordMcpCheck(deps.repo, existing.actor);
+      return response;
     }
 
     // Admit before touching the SDK: a reservation is synchronous, so concurrent
@@ -397,6 +403,9 @@ export function mcpRoutes(deps: McpDeps, options: McpRouteOptions = {}): Hono<Ap
         if (options.readiness?.isDraining) return drainingResponse();
         return c.json({ jsonrpc: '2.0', id: null, error: { code: -32001, message: 'Authentication required.' } }, 401);
       }
+      // The `initialize` handshake is a live connection: record it against the credential that
+      // authenticated, so a guide stops waiting as soon as an agent connects.
+      if (response.status < 400) await recordMcpCheck(deps.repo, effective);
       return response;
     } finally {
       admission.release();

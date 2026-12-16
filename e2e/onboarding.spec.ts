@@ -31,7 +31,7 @@ async function authorize(request: APIRequestContext) {
   return (await exchange.json() as { access_token: string }).access_token;
 }
 
-test('setup checks OAuth and a real MCP call separately, then finds the first agent publication', async ({ page, context }) => {
+test('setup requires a live MCP request before it reports a connected agent, then finds the first agent publication', async ({ page, context }) => {
   await signIn(context, 'setup-oauth@example.com');
   await context.grantPermissions(['clipboard-read', 'clipboard-write'], { origin: APP_ORIGIN });
   await page.goto('/');
@@ -43,19 +43,25 @@ test('setup checks OAuth and a real MCP call separately, then finds the first ag
   await expect(guide).toContainText('codex mcp login curio');
   await expect(guide).toContainText('npx skills add zazathomas/curio --skill curio --agent codex');
   const host = new HttpMcpClient(context.request, await authorize(context.request), 'setup-test');
-  await host.initialize();
+  // OAuth consent alone is not a connection: the guide keeps waiting and step 1 stays unticked.
+  await guide.getByRole('button', { name: 'Check again' }).click();
+  await expect(guide).toContainText('OAuth authorized, waiting for the first MCP request.');
+  await expect(guide).toContainText('Publishing access not checked.');
+  await expect(guide.getByRole('button', { name: 'Done: Connect an agent' })).toHaveCount(0);
   try {
+    // The initialize handshake is live agent traffic, so a manual check sees it at once.
+    await host.initialize();
     await guide.getByRole('button', { name: 'Check again' }).click();
-    await expect(guide).toContainText('OAuth authorized.');
-    await expect(guide).toContainText('Waiting for curio_whoami.');
-    await expect(guide).toContainText('Publishing access not checked.');
-    await host.callTool('curio_whoami');
-    await expect(guide).toContainText('MCP verified via OAuth', { timeout: 12_000 });
+    await expect(guide).toContainText('MCP verified via OAuth');
     await expect(guide).toContainText('Curio permits new artifacts');
+    await expect(guide.getByRole('button', { name: 'Done: Connect an agent' })).toBeVisible();
     await guide.getByRole('button', { name: 'Continue to publishing' }).click();
     await expect(guide).toContainText('curio_create');
     await host.callTool('curio_create', { title: 'First publication', type: 'text/markdown', content: '# Test' });
+    // "Check for artifacts" queries Owned directly, ticks publishing and advances to review.
     await guide.getByRole('button', { name: 'Check for artifacts' }).click();
+    await expect(guide.getByRole('button', { name: 'Done: Publish your first artifact' })).toBeVisible();
+    await expect(guide).toContainText('Found “First publication”.');
     await expect(guide.getByRole('link', { name: /First publication/ })).toBeVisible();
     await expect(guide).toContainText('curio_propose');
   } finally {
@@ -133,6 +139,11 @@ test('a browser-only user can review a private sample, invite explicitly and fin
   expect(await sharing.json()).toMatchObject({ public: false, grants: [] });
   await guide.getByRole('link', { name: 'Open proposals' }).click();
   await expect(page.getByTestId('proposals-drawer')).toContainText('Add a release readiness check');
+  // Opening proposals ticks step 3 at once and the tick survives navigating back to the guide.
+  await page.goBack();
+  await expect(guide.getByRole('button', { name: 'Done: Review a change' })).toBeVisible();
+  await guide.getByRole('link', { name: 'Open proposals' }).click();
+  await expect(page.getByTestId('proposals-drawer')).toContainText('Add a release readiness check');
   const merged = page.waitForResponse((r) => r.url().endsWith('/merge') && r.request().method() === 'POST');
   await page.getByTestId('proposal-accept').click();
   expect((await merged).ok()).toBe(true);
@@ -140,6 +151,10 @@ test('a browser-only user can review a private sample, invite explicitly and fin
   await expect(guide).toContainText('A review decision was recorded.');
   await expect(guide).toContainText('Release brief · Sample · v2');
   await guide.getByRole('button', { name: 'Continue to sharing' }).click();
+  await guide.getByRole('link', { name: 'Open sharing' }).click();
+  // Opening sharing ticks step 4 at once and the tick survives navigating back to the guide.
+  await page.goBack();
+  await expect(guide.getByRole('button', { name: 'Done: Invite a teammate' })).toBeVisible();
   await guide.getByRole('link', { name: 'Open sharing' }).click();
   await page.getByLabel('Invite by email').fill('setup-reader@example.com');
   await page.getByRole('button', { name: 'Invite', exact: true }).click();

@@ -1,4 +1,4 @@
-import { useEffect, useId, useRef, useState } from 'react';
+import { useCallback, useEffect, useId, useRef, useState } from 'react';
 import { CopyLinkButton } from './ui/CopyLinkButton';
 import { Link } from 'react-router-dom';
 import * as Dialog from '@radix-ui/react-dialog';
@@ -24,41 +24,152 @@ const primary = 'btn btn-primary';
 
 type Connection = Awaited<ReturnType<typeof api.connectionStatus>>;
 
-/** One outstanding check per visible guide. Never infer an MCP connection from token creation. */
-function useConnection(watching: boolean) {
-  const [status, setStatus] = useState<Connection | null>();
-  const [attempt, setAttempt] = useState(0);
-  useEffect(() => {
-    const controller = new AbortController();
-    let timer: number | undefined;
-    let pending = false;
-    let polls = 0;
-    async function check() {
-      if (document.hidden || pending) return;
-      window.clearTimeout(timer);
-      pending = true;
-      try {
-        const signal = typeof AbortSignal.any === 'function' && typeof AbortSignal.timeout === 'function'
-          ? AbortSignal.any([controller.signal, AbortSignal.timeout(10_000)])
-          : controller.signal;
-        const result = await api.connectionStatus(signal);
-        if (!controller.signal.aborted) setStatus(result);
-      } catch {
-        if (!controller.signal.aborted) setStatus(null);
-      } finally {
-        pending = false;
-        // Back off on a guide left open. Focus and manual checks always run immediately.
-        if (watching && !controller.signal.aborted) timer = window.setTimeout(check, ++polls < 60 ? 5000 : 60_000);
-      }
-    }
-    void check();
-    document.addEventListener('visibilitychange', check, { signal: controller.signal });
-    return () => { controller.abort(); window.clearTimeout(timer); };
-  }, [watching, attempt]);
-  return { status, retry: () => setAttempt((n) => n + 1) };
+/** Fast polling while an agent is expected, then a slow keep-alive once a guide is left open. */
+const FAST_POLL_MS = 5_000;
+const SLOW_POLL_MS = 60_000;
+const FAST_POLLS = 60;
+
+/** Poll cadence for the live connection check. */
+export function connectionPollDelay(polls: number): number {
+  return polls < FAST_POLLS ? FAST_POLL_MS : SLOW_POLL_MS;
 }
 
-function AccountChecks({ status }: { status: Connection | null | undefined }) {
+/** Guide actions this browser already completed, remembered per account. */
+export interface SetupActions {
+  /** Opened the proposal comparison from the guide (step 3). */
+  review: boolean;
+  /** Opened sharing from the guide (step 4). */
+  share: boolean;
+}
+
+const NO_SETUP_ACTIONS: SetupActions = { review: false, share: false };
+
+/** `localStorage` key for one account's clicked guide actions, so a tick survives navigation. */
+export function setupActionsKey(userId: string): string {
+  return `curio:setup-actions:${userId}`;
+}
+
+/** Read the persisted actions; unreadable or malformed storage degrades to "nothing clicked". */
+export function readSetupActions(userId: string): SetupActions {
+  try {
+    const raw = localStorage.getItem(setupActionsKey(userId));
+    if (!raw) return NO_SETUP_ACTIONS;
+    const parsed: unknown = JSON.parse(raw);
+    if (parsed === null || typeof parsed !== 'object') return NO_SETUP_ACTIONS;
+    const record = parsed as Record<string, unknown>;
+    return { review: record.review === true, share: record.share === true };
+  } catch {
+    return NO_SETUP_ACTIONS;
+  }
+}
+
+/** Persist one completed action and return the merged record so it renders immediately. */
+export function markSetupAction(userId: string, action: keyof SetupActions): SetupActions {
+  const next = { ...readSetupActions(userId), [action]: true };
+  try {
+    localStorage.setItem(setupActionsKey(userId), JSON.stringify(next));
+  } catch {
+    /* Storage unavailable: the tick still applies for this page load. */
+  }
+  return next;
+}
+
+/**
+ * The four sidebar ticks. Server-derived review/share progress is authoritative, and an action
+ * this browser already took counts too, so clicking through the guide never loses the tick.
+ */
+export function guideChecklist(input: {
+  connected: boolean;
+  published: boolean;
+  reviewed: boolean | undefined;
+  invited: boolean | undefined;
+  actions: SetupActions;
+}): boolean[] {
+  return [
+    input.connected,
+    input.published,
+    Boolean(input.reviewed) || input.actions.review,
+    Boolean(input.invited) || input.actions.share,
+  ];
+}
+
+/**
+ * One outstanding connection check for the open guide. A token minted in Settings or an OAuth
+ * authorization is not a connection, so the guide keeps polling until a real `/mcp` request
+ * lands and never drops its timer when the tab is hidden or a response is still in flight.
+ */
+function useConnection() {
+  const [status, setStatus] = useState<Connection | null>();
+  const [checking, setChecking] = useState(true);
+  const inFlight = useRef<AbortController | null>(null);
+  const timer = useRef<number | null>(null);
+  const polls = useRef(0);
+  const connected = useRef(false);
+
+  const check = useCallback(async () => {
+    if (timer.current !== null) {
+      window.clearTimeout(timer.current);
+      timer.current = null;
+    }
+    // A manual re-check, window focus, or a slow poll supersedes a stale in-flight request
+    // instead of waiting behind it, so the button always answers with a fresh result.
+    inFlight.current?.abort();
+    const controller = new AbortController();
+    inFlight.current = controller;
+    setChecking(true);
+    try {
+      const signal = typeof AbortSignal.any === 'function' && typeof AbortSignal.timeout === 'function'
+        ? AbortSignal.any([controller.signal, AbortSignal.timeout(10_000)])
+        : controller.signal;
+      const result = await api.connectionStatus(signal);
+      if (controller.signal.aborted) return;
+      connected.current = Boolean(result.check);
+      setStatus(result);
+    } catch {
+      if (!controller.signal.aborted) {
+        // A failed poll is not proof of a connection: keep ticking and keep polling.
+        connected.current = false;
+        setStatus(null);
+      }
+    } finally {
+      // Only the newest request owns the loop: a superseded one never schedules or clears it.
+      if (inFlight.current === controller) {
+        inFlight.current = null;
+        if (!controller.signal.aborted) {
+          setChecking(false);
+          // Keep polling while the guide is open and the agent is not verified yet. A hidden
+          // tab still reschedules (the browser throttles the timer), so the loop never stalls.
+          if (!connected.current) {
+            timer.current = window.setTimeout(() => { void check(); }, connectionPollDelay(++polls.current));
+          }
+        }
+      }
+    }
+  }, []);
+
+  useEffect(() => {
+    void check();
+    // Returning to the tab or the window re-checks immediately, whatever the poll timer says.
+    const onVisibility = () => {
+      if (!document.hidden) void check();
+    };
+    document.addEventListener('visibilitychange', onVisibility);
+    window.addEventListener('focus', check);
+    return () => {
+      document.removeEventListener('visibilitychange', onVisibility);
+      window.removeEventListener('focus', check);
+      const controller = inFlight.current;
+      inFlight.current = null;
+      controller?.abort();
+      if (timer.current !== null) window.clearTimeout(timer.current);
+      timer.current = null;
+    };
+  }, [check]);
+
+  return { status, checking, retry: check };
+}
+
+function AccountChecks({ status, checking }: { status: Connection | null | undefined; checking: boolean }) {
   if (status === undefined) {
     return (
       <div className="flex items-center gap-2 rounded-[var(--radius-control)] border border-[var(--color-line)] bg-[var(--color-surface-weak)] px-3 py-2.5 text-xs text-[var(--color-muted)]">
@@ -79,17 +190,17 @@ function AccountChecks({ status }: { status: Connection | null | undefined }) {
     <div className="space-y-1.5 rounded-[var(--radius-control)] border border-[var(--color-line)] bg-[var(--color-surface-weak)] px-3.5 py-3 text-xs">
       <div className="flex items-center gap-2">
         <span
-          className={`h-2 w-2 shrink-0 rounded-full ${check ? 'bg-[var(--color-success)]' : 'animate-pulse bg-[var(--color-warning)]'}`}
+          className={`h-2 w-2 shrink-0 rounded-full ${check ? 'bg-[var(--color-success)]' : checking ? 'animate-pulse bg-[var(--color-info)]' : 'animate-pulse bg-[var(--color-warning)]'}`}
           aria-hidden="true"
         />
         <span className="font-mono text-[10.5px] uppercase tracking-[0.12em] text-[var(--color-muted)]">
-          {check ? 'Agent verified' : 'Live connection check'}
+          {check ? 'Agent verified' : checking ? 'Checking connection' : 'Live connection check'}
         </span>
       </div>
       <p className="m-0 text-[var(--color-ink-soft)]">{authorized ? 'OAuth authorized.' : 'No active OAuth authorization.'}</p>
       <p className="m-0 text-[var(--color-ink-soft)]">{check
         ? `MCP verified via ${check.method === 'oauth' ? 'OAuth' : 'API token'} at ${new Date(check.at).toLocaleTimeString()}.`
-        : authorized ? 'Waiting for curio_whoami.' : 'Waiting for an MCP check.'}</p>
+        : checking ? 'Checking now…' : authorized ? 'OAuth authorized, waiting for the first MCP request.' : 'Waiting for an MCP check.'}</p>
       <p className="m-0 text-[var(--color-muted)]">{!check ? 'Publishing access not checked.' : check.can_create
         ? 'Curio permits new artifacts with the checked credential. Host policies may still restrict tools.'
         : 'This credential cannot create new artifacts. Check curio:write and artifact restrictions.'}</p>
@@ -105,23 +216,26 @@ interface Progress {
   failed: boolean;
 }
 
-function Review({ path, base, progress, next }: {
+function Review({ path, base, reviewed, open, onOpen, next }: {
   path: string;
   base: string | null;
-  progress: Progress | undefined;
+  reviewed: boolean;
+  open: boolean;
+  /** Opens the comparison and ticks the step immediately, for this account. */
+  onOpen: () => void;
   next: () => void;
 }) {
   return (
     <>
-      {progress?.reviewed ? (
+      {reviewed ? (
         <div className="flex items-center gap-2 rounded-[var(--radius-control)] border border-[var(--color-success)] bg-[var(--color-success-soft)] px-3 py-2 text-xs text-[var(--color-success)]">
           <Check className="curio-check-pop h-4 w-4 shrink-0" aria-hidden="true" />
           <p className="m-0 font-medium">A review decision was recorded.</p>
         </div>
       ) : null}
-      {progress?.open ? (
+      {open ? (
         <p className="m-0 text-[var(--color-ink-soft)]">Compare the suggestion with the current version. Merge it to publish a new version, or reject it to keep the original. Return to Owned to continue.</p>
-      ) : !progress?.reviewed && base ? (
+      ) : !reviewed && base ? (
         <p className="m-0 text-[var(--color-ink-soft)]">Give this prompt to your agent, then open Proposals to compare the change before publishing.</p>
       ) : null}
       {base ? (
@@ -129,7 +243,7 @@ function Review({ path, base, progress, next }: {
           value={`Read ${base}${path} with curio_get. Use curio_propose to suggest one improvement. Do not publish or share.`} />
       ) : null}
       <div className="flex flex-wrap gap-2 pt-1">
-        <Link className={primary} to={`${path}?proposals=1`}>
+        <Link className={primary} to={`${path}?proposals=1`} onClick={onOpen}>
           Open proposals
           <ArrowRight aria-hidden="true" />
         </Link>
@@ -139,7 +253,13 @@ function Review({ path, base, progress, next }: {
   );
 }
 
-function Invite({ path, invited, dismiss }: { path: string; invited: boolean; dismiss: () => void }) {
+function Invite({ path, invited, onOpen, dismiss }: {
+  path: string;
+  invited: boolean;
+  /** Opens sharing and ticks the step immediately, for this account. */
+  onOpen: () => void;
+  dismiss: () => void;
+}) {
   return (
     <>
       {invited ? (
@@ -151,7 +271,7 @@ function Invite({ path, invited, dismiss }: { path: string; invited: boolean; di
         <p className="m-0 text-[var(--color-ink-soft)]">Sharing is optional. In Share, enter a teammate’s email and choose a role. Use Viewer if they only need to read.</p>
       )}
       <div className="flex flex-wrap gap-2 pt-1">
-        <Link className={button} to={`${path}?share=1`}>Open sharing</Link>
+        <Link className={button} to={`${path}?share=1`} onClick={onOpen}>Open sharing</Link>
         <button type="button" className={primary} onClick={dismiss}>
           <Check aria-hidden="true" />
           Finish guide
@@ -188,8 +308,15 @@ export default function GettingStarted({ user, baseUrl, items, refresh, remember
   const [selected, setSelected] = useState(() => {
     try { return localStorage.getItem(targetKey); } catch { return null; }
   });
+  // Artifacts found by this guide's own check, so a fresh publication ticks the step even when
+  // the gallery's current page has not caught up yet.
+  const [discovered, setDiscovered] = useState<ArtifactSummary[]>([]);
+  const candidates = [
+    ...items,
+    ...discovered.filter((item) => !items.some((known) => known.slug === item.slug)),
+  ];
   // Local preferences may only select a currently authorized Owned result.
-  const target = items.find((item) => item.slug === selected) ?? items[0];
+  const target = candidates.find((item) => item.slug === selected) ?? candidates[0];
   const slug = target?.slug;
   const [step, setStep] = useState(() => initialStep ?? (slug ? 2 : 0));
   const onStepChangeRef = useRef(onStepChange);
@@ -197,9 +324,12 @@ export default function GettingStarted({ user, baseUrl, items, refresh, remember
   useEffect(() => {
     onStepChangeRef.current?.(step);
   }, [step]);
-  const { status, retry } = useConnection(step === 0);
+  const { status, checking, retry } = useConnection();
+  const [actions, setActions] = useState(() => readSetupActions(user.id));
   const [progress, setProgress] = useState<Progress>();
   const [busy, setBusy] = useState(false);
+  const [checkingArtifacts, setCheckingArtifacts] = useState(false);
+  const [artifactNotice, setArtifactNotice] = useState('');
   const [justCreated, setJustCreated] = useState(false);
   const [error, setError] = useState('');
   const previousSlug = useRef(slug);
@@ -213,6 +343,11 @@ export default function GettingStarted({ user, baseUrl, items, refresh, remember
     return () => { mounted.current = false; };
   }, []);
 
+  // Switching accounts in place must not inherit another person's clicked ticks.
+  useEffect(() => {
+    setActions(readSetupActions(user.id));
+  }, [user.id]);
+
   useEffect(() => {
     if (step === previousStep.current) return;
     // `preventScroll` keeps the heading focus from scrolling the freshly animated pane mid-transition.
@@ -222,7 +357,9 @@ export default function GettingStarted({ user, baseUrl, items, refresh, remember
   }, [step]);
 
   const current = progress?.slug === slug ? progress : undefined;
-  const done = [Boolean(status?.check), Boolean(slug), Boolean(current?.reviewed), Boolean(current?.invited)];
+  const reviewed = Boolean(current?.reviewed) || actions.review;
+  const invited = Boolean(current?.invited) || actions.share;
+  const done = guideChecklist({ connected: Boolean(status?.check), published: Boolean(slug), reviewed: current?.reviewed, invited: current?.invited, actions });
   const completedCount = done.filter(Boolean).length;
   const progressPct = Math.round((completedCount / STEPS.length) * 100);
   const path = `/a/${encodeURIComponent(slug ?? '')}`;
@@ -230,6 +367,11 @@ export default function GettingStarted({ user, baseUrl, items, refresh, remember
   function choose(value: string) {
     setSelected(value);
     try { localStorage.setItem(targetKey, value); } catch { /* In-memory only. */ }
+  }
+
+  /** Remember a guide action the browser performed, so its tick survives navigating away. */
+  function markAction(action: keyof SetupActions) {
+    setActions(markSetupAction(user.id, action));
   }
 
   useEffect(() => {
@@ -261,6 +403,7 @@ export default function GettingStarted({ user, baseUrl, items, refresh, remember
   async function createSample() {
     setBusy(true);
     setError('');
+    setArtifactNotice('');
     remember();
     try {
       const created = await api.createArtifact(SAMPLE);
@@ -277,6 +420,37 @@ export default function GettingStarted({ user, baseUrl, items, refresh, remember
       // Never let a late sample response replace another tab's results with Owned.
       if (mounted.current) await refresh();
       if (mounted.current) setBusy(false);
+    }
+  }
+
+  /**
+   * Query Owned directly rather than trusting the gallery's page, scope or filters: an agent's
+   * publication anywhere in the library must tick the step on the first press.
+   */
+  async function checkForArtifacts() {
+    setCheckingArtifacts(true);
+    setArtifactNotice('');
+    setError('');
+    try {
+      const [owned] = await Promise.all([
+        api.listArtifacts({ scope: 'mine', limit: 20, offset: 0 }),
+        refresh().catch(() => undefined),
+      ]);
+      const found = owned.artifacts ?? [];
+      if (!mounted.current) return;
+      if (found.length === 0) {
+        setArtifactNotice('No artifacts found yet. Publish one with your agent or create the sample.');
+        return;
+      }
+      setDiscovered(found);
+      choose(found.find((item) => item.slug === selected)?.slug ?? found[0]!.slug);
+      setArtifactNotice(found.length === 1
+        ? `Found “${found[0]!.title}”.`
+        : `Found ${found.length} owned artifacts.`);
+    } catch {
+      if (mounted.current) setArtifactNotice('Could not check for artifacts. Try again.');
+    } finally {
+      if (mounted.current) setCheckingArtifacts(false);
     }
   }
 
@@ -417,9 +591,11 @@ export default function GettingStarted({ user, baseUrl, items, refresh, remember
                         </button>
                       </div>
                       {base ? <AgentSetup base={base} email={user.email} userId={user.id} /> : <p className="m-0">Server URL unavailable. Reload to retry or try the sample without an agent.</p>}
-                      <div role="status" className="min-h-[4.5rem]"><AccountChecks status={status} /></div>
+                      <div role="status" className="min-h-[4.5rem]"><AccountChecks status={status} checking={checking} /></div>
                       <div className="flex flex-wrap gap-2 pt-1">
-                        <button type="button" className={button} onClick={retry}>Check again</button>
+                        <button type="button" className={button} aria-busy={checking} disabled={checking} onClick={() => void retry()}>
+                          {checking ? 'Checking…' : 'Check again'}
+                        </button>
                         <button type="button" className={primary} onClick={() => { remember(); setStep(1); }}>
                           Continue to publishing
                           <ArrowRight aria-hidden="true" />
@@ -444,7 +620,10 @@ export default function GettingStarted({ user, baseUrl, items, refresh, remember
                             {busy ? 'Creating…' : 'Create private sample'}
                           </button>
                         ) : null}
-                        <button type="button" className={button} disabled={busy} onClick={() => void refresh()}>Check for artifacts</button>
+                        <button type="button" className={button} disabled={busy || checkingArtifacts} aria-busy={checkingArtifacts}
+                          onClick={() => void checkForArtifacts()}>
+                          {checkingArtifacts ? 'Checking…' : 'Check for artifacts'}
+                        </button>
                         {target ? (
                           <button type="button" className={primary} onClick={() => setStep(2)}>
                             Continue to review
@@ -452,6 +631,7 @@ export default function GettingStarted({ user, baseUrl, items, refresh, remember
                           </button>
                         ) : null}
                       </div>
+                      <p role="status" aria-live="polite" className="m-0 min-h-[1.25rem] text-xs text-[var(--color-muted)]">{artifactNotice}</p>
                     </>
                   ) : null}
 
@@ -463,11 +643,11 @@ export default function GettingStarted({ user, baseUrl, items, refresh, remember
 
                   {step >= 2 && target ? (
                     <>
-                      {items.length > 1 ? (
+                      {items.length > 1 || candidates.length > 1 ? (
                         <div className="flex flex-wrap items-center gap-2 text-xs text-[var(--color-muted)]">
                           <span>Recent owned artifacts</span>
                           <CurioSelect aria-label="Recent owned artifacts" className="max-w-full" value={target.slug} onChange={choose}
-                            options={items.map((item) => ({ value: item.slug, label: item.title }))} />
+                            options={candidates.map((item) => ({ value: item.slug, label: item.title }))} />
                         </div>
                       ) : null}
                       <Link
@@ -477,14 +657,18 @@ export default function GettingStarted({ user, baseUrl, items, refresh, remember
                         {target.title} · v{target.current_version}
                       </Link>
                       {step === 2 ? (
-                        <Review key={slug} path={path} base={base} progress={current} next={() => setStep(3)} />
+                        <Review key={slug} path={path} base={base} reviewed={reviewed} open={Boolean(current?.open)}
+                          onOpen={() => markAction('review')} next={() => setStep(3)} />
                       ) : (
-                        <Invite path={path} invited={Boolean(current?.invited)} dismiss={dismiss} />
+                        <Invite path={path} invited={invited} onOpen={() => markAction('share')} dismiss={dismiss} />
                       )}
                       {current?.failed ? (
                         <button type="button" className={button} onClick={() => void refresh()}>
                           Could not load progress. Retry
                         </button>
+                      ) : null}
+                      {artifactNotice ? (
+                        <p role="status" aria-live="polite" className="m-0 text-xs text-[var(--color-muted)]">{artifactNotice}</p>
                       ) : null}
                     </>
                   ) : null}

@@ -71,7 +71,11 @@ export function normalizeArtifactScope(raw: string[] | undefined): string[] | nu
   return slugs;
 }
 
-/** Record a real MCP identity check, not a login, tool discovery or REST token use. */
+/**
+ * Record real `/mcp` traffic for the credential that made it: an `initialize` handshake, a
+ * `tools/list`, or a tool call. Token creation, OAuth authorization, and unauthenticated or
+ * failed requests are not connections and never touch the column.
+ */
 export async function recordMcpCheck(repo: Repo, actor: Actor): Promise<void> {
   if (actor.via === 'agent' && actor.userId && actor.tokenId) {
     await repo.recordMcpCheck(actor.userId, actor.tokenId, Date.now());
