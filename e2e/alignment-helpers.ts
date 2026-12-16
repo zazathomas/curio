@@ -283,7 +283,7 @@ export async function auditControlAlignment(
         const id = element.getAttribute('id');
         if (id) return `${tag}#${id}`;
         const ariaLabel = element.getAttribute('aria-label');
-        if (ariaLabel) return `${tag}[aria-label="${ariaLabel.replace(/"/g, '\\"')}"]`;
+        if (ariaLabel) return `${tag}[aria-label=${JSON.stringify(ariaLabel)}]`;
         const classes = Array.from(element.classList)
           .slice(0, 3)
           .map((name) => `.${name}`)
@@ -371,7 +371,8 @@ export async function auditControlAlignment(
           const flexRow = display.includes('flex') && !style.flexDirection.startsWith('column');
           const isGrid = display.includes('grid');
           if ((flexRow || isGrid) && current !== element) {
-            const inside = controls.filter((control) => current.contains(control.element));
+            const candidate = current;
+            const inside = controls.filter((control) => candidate.contains(control.element));
             if (inside.length >= 2) {
               // A grid/flex region whose direct child holds multiple controls is a layout
               // region (e.g. two side-by-side panels), not a single control row.
@@ -402,24 +403,6 @@ export async function auditControlAlignment(
       const addViolation = (rule: string, detail: string, members: RawControl[]): void => {
         const unique = Array.from(new Set(members));
         violations.push({ rule, detail, controls: unique.map((member) => member.descriptor) });
-      };
-
-      /* On phone widths the design system deliberately raises [data-touch-target] controls to
-         44px while ordinary controls stay 36/30px. A mixed touch-target pair can only align its
-         top, center, or bottom edge; accept any of those while still rejecting drift. */
-      const narrowTouchTargets = window.innerWidth <= 640;
-      const isTouchTarget = (control: RawControl): boolean =>
-        narrowTouchTargets && control.element.matches('[data-touch-target]');
-      const mixedTouchPair = (a: RawControl, b: RawControl): boolean =>
-        isTouchTarget(a) !== isTouchTarget(b) &&
-        Math.abs(a.rect.height - b.rect.height) > tolerance;
-      const touchPairAligned = (a: RawControl, b: RawControl): boolean => {
-        const topDiff = Math.abs(a.rect.top - b.rect.top);
-        const bottomDiff = Math.abs(a.rect.bottom - b.rect.bottom);
-        const centerDiff = Math.abs(
-          a.rect.top + a.rect.height / 2 - (b.rect.top + b.rect.height / 2),
-        );
-        return Math.min(topDiff, bottomDiff, centerDiff) <= tolerance;
       };
 
       const bandsFor = (items: RawControl[]): RawControl[][] => {
@@ -454,42 +437,32 @@ export async function auditControlAlignment(
           const reference = band[0]!;
           for (let index = 1; index < band.length; index += 1) {
             const current = band[index]!;
-            if (mixedTouchPair(reference, current)) {
-              if (!touchPairAligned(reference, current)) {
-                addViolation(
-                  'top-mismatch',
-                  `Single-line controls in one band are not top-, center-, or bottom-aligned (tolerance ${tolerance}px)`,
-                  [reference, current],
-                );
-              }
-            } else {
-              if (Math.abs(current.rect.height - reference.rect.height) > tolerance) {
-                addViolation(
-                  'height-mismatch',
-                  `Single-line controls in one band differ in height by ${Math.abs(
-                    current.rect.height - reference.rect.height,
-                  ).toFixed(1)}px (tolerance ${tolerance}px)`,
-                  [reference, current],
-                );
-              }
-              if (Math.abs(current.rect.top - reference.rect.top) > tolerance) {
-                addViolation(
-                  'top-mismatch',
-                  `Single-line controls in one band differ in top edge by ${Math.abs(
-                    current.rect.top - reference.rect.top,
-                  ).toFixed(1)}px (tolerance ${tolerance}px)`,
-                  [reference, current],
-                );
-              }
-              if (Math.abs(current.rect.bottom - reference.rect.bottom) > tolerance) {
-                addViolation(
-                  'bottom-mismatch',
-                  `Single-line controls in one band differ in bottom edge by ${Math.abs(
-                    current.rect.bottom - reference.rect.bottom,
-                  ).toFixed(1)}px (tolerance ${tolerance}px)`,
-                  [reference, current],
-                );
-              }
+            if (Math.abs(current.rect.height - reference.rect.height) > tolerance) {
+              addViolation(
+                'height-mismatch',
+                `Single-line controls in one band differ in height by ${Math.abs(
+                  current.rect.height - reference.rect.height,
+                ).toFixed(1)}px (tolerance ${tolerance}px)`,
+                [reference, current],
+              );
+            }
+            if (Math.abs(current.rect.top - reference.rect.top) > tolerance) {
+              addViolation(
+                'top-mismatch',
+                `Single-line controls in one band differ in top edge by ${Math.abs(
+                  current.rect.top - reference.rect.top,
+                ).toFixed(1)}px (tolerance ${tolerance}px)`,
+                [reference, current],
+              );
+            }
+            if (Math.abs(current.rect.bottom - reference.rect.bottom) > tolerance) {
+              addViolation(
+                'bottom-mismatch',
+                `Single-line controls in one band differ in bottom edge by ${Math.abs(
+                  current.rect.bottom - reference.rect.bottom,
+                ).toFixed(1)}px (tolerance ${tolerance}px)`,
+                [reference, current],
+              );
             }
           }
           const byX = [...band].sort((a, b) => a.rect.x - b.rect.x);
@@ -608,25 +581,23 @@ export async function auditControlAlignment(
             const refControl = reference.control!;
             const curControl = current.control!;
             if (curControl.kind === 'single' && refControl.kind === 'single') {
-              if (!mixedTouchPair(refControl, curControl)) {
-                if (Math.abs(curControl.rect.top - refControl.rect.top) > tolerance) {
-                  addViolation(
-                    'field-control-top-mismatch',
-                    `Field controls on one row differ in top edge by ${Math.abs(
-                      curControl.rect.top - refControl.rect.top,
-                    ).toFixed(1)}px (tolerance ${tolerance}px)`,
-                    [refControl, curControl],
-                  );
-                }
-                if (Math.abs(curControl.rect.bottom - refControl.rect.bottom) > tolerance) {
-                  addViolation(
-                    'field-control-bottom-mismatch',
-                    `Field controls on one row differ in bottom edge by ${Math.abs(
-                      curControl.rect.bottom - refControl.rect.bottom,
-                    ).toFixed(1)}px (tolerance ${tolerance}px)`,
-                    [refControl, curControl],
-                  );
-                }
+              if (Math.abs(curControl.rect.top - refControl.rect.top) > tolerance) {
+                addViolation(
+                  'field-control-top-mismatch',
+                  `Field controls on one row differ in top edge by ${Math.abs(
+                    curControl.rect.top - refControl.rect.top,
+                  ).toFixed(1)}px (tolerance ${tolerance}px)`,
+                  [refControl, curControl],
+                );
+              }
+              if (Math.abs(curControl.rect.bottom - refControl.rect.bottom) > tolerance) {
+                addViolation(
+                  'field-control-bottom-mismatch',
+                  `Field controls on one row differ in bottom edge by ${Math.abs(
+                    curControl.rect.bottom - refControl.rect.bottom,
+                  ).toFixed(1)}px (tolerance ${tolerance}px)`,
+                  [refControl, curControl],
+                );
               }
             }
           }

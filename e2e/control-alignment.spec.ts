@@ -105,9 +105,7 @@ async function auditAdminForViewport(page: Page, label: string, width: number): 
     page.locator('#policy-domains'),
     page.locator('#policy-sso-domains'),
   ];
-  if (isDesktop) {
-    await expectMatchingHeights(policyControls, `policy rows (${label})`);
-  }
+  await expectMatchingHeights(policyControls, `policy rows (${label})`);
 
   // Offboarding/takedown grid: the picker inputs and plain console inputs share one control height.
   const offboardPicker = page.getByTestId('offboard-target-picker-input');
@@ -118,12 +116,10 @@ async function auditAdminForViewport(page: Page, label: string, width: number): 
   await expect(offboardTransfer).toBeVisible();
   await expect(takedownSlug).toBeVisible();
   await expect(takedownReason).toBeVisible();
-  if (isDesktop) {
-    await expectMatchingHeights(
-      [offboardPicker, offboardTransfer, takedownSlug, takedownReason],
-      `offboarding/takedown controls (${label})`,
-    );
-  }
+  await expectMatchingHeights(
+    [offboardPicker, offboardTransfer, takedownSlug, takedownReason],
+    `offboarding/takedown controls (${label})`,
+  );
 
   // Retention hold row: two fields and two action buttons share one bottom-aligned row.
   const holdControls = [
@@ -168,7 +164,8 @@ async function auditAdminForViewport(page: Page, label: string, width: number): 
     label: `audit section ${label}`,
   });
 
-  // SCIM token revoke confirmation pair: mint one token, open the inline confirm, compare buttons.
+  // SCIM token revoke confirmation pair: mint one token, open the inline confirm, compare buttons,
+  // then confirm revocation so the shared E2E DB does not leak live SCIM tokens to later specs.
   await page.getByRole('button', { name: 'Mint SCIM token' }).click();
   await expect(page.getByTestId('scim-token')).toBeVisible();
   const scimRow = page.locator('[data-testid="scim-token-row"]').first();
@@ -179,8 +176,9 @@ async function auditAdminForViewport(page: Page, label: string, width: number): 
   await expect(confirmRevoke).toBeVisible();
   await expectAlignedRow([confirmRevoke, cancelRevoke], { label: `SCIM revoke pair (${label})` });
   await auditControlAlignment(page, '[data-testid="scim-token-row"]', { label: `SCIM row ${label}` });
-  await cancelRevoke.click();
+  await confirmRevoke.click();
   await expect(confirmRevoke).toHaveCount(0);
+  await dismissToasts(page);
 
   // GroupsManager: clean create row, OIDC hint, empty-submit error, then rename and add-member states.
   const groups = page.getByTestId('groups-manager');
@@ -513,12 +511,10 @@ test.describe('control alignment across Curio', () => {
       await expect(filterPopover).toBeVisible();
       await expect(filterPopover.locator('[data-curio-select]')).toBeVisible();
       await expect(filterPopover.locator('.filter-input')).toBeVisible();
-      if (isDesktop) {
-        await expectMatchingHeights(
-          [filterPopover.locator('[data-curio-select]'), filterPopover.locator('.filter-input')],
-          `filter fields (${label})`,
-        );
-      }
+      await expectMatchingHeights(
+        [filterPopover.locator('[data-curio-select]'), filterPopover.locator('.filter-input')],
+        `filter fields (${label})`,
+      );
       await auditControlAlignment(page, '#gallery-filters', { label: `filter popover ${label}` });
       await page.keyboard.press('Escape');
       await expect(filterPopover).toHaveCount(0);
@@ -550,9 +546,7 @@ test.describe('control alignment across Curio', () => {
       const expirySelect = modal.locator('#new-artifact-expiry');
       await expect(nameInput).toBeVisible();
       await expect(expirySelect).toBeVisible();
-      if (isDesktop) {
-        await expectMatchingHeights([nameInput, expirySelect], `new artifact fields (${label})`);
-      }
+      await expectMatchingHeights([nameInput, expirySelect], `new artifact fields (${label})`);
       await expectAlignedRow(
         [modal.getByRole('button', { name: 'Cancel' }), modal.getByRole('button', { name: 'Create artifact' })],
         { label: `new artifact footer (${label})` },
@@ -614,9 +608,7 @@ test.describe('control alignment across Curio', () => {
       await expect(menu).toBeVisible();
       const exportSelect = page.getByTestId('export-format');
       const exportButton = page.getByTestId('export-run');
-      if (isDesktop) {
-        await expectAlignedRow([exportSelect, exportButton], { label: `export menu row (${label})` });
-      }
+      await expectAlignedRow([exportSelect, exportButton], { label: `export menu row (${label})` });
       await auditControlAlignment(page, '[role="menu"]', { label: `actions menu ${label}` });
       await page.keyboard.press('Escape');
       await expect(menu).toBeHidden();
@@ -650,15 +642,11 @@ test.describe('control alignment across Curio', () => {
       await expect(groupForm).toBeVisible();
       const groupInput = groupForm.locator('#share-group');
       const addGroup = groupForm.getByRole('button', { name: 'Add group' });
-      if (isDesktop) {
-        await expectAlignedRow([groupInput, addGroup], { label: `share group form clean (${label})` });
-      }
+      await expectAlignedRow([groupInput, addGroup], { label: `share group form clean (${label})` });
       await auditControlAlignment(page, '.governance__group-form', { label: `share group form ${label}` });
       await addGroup.click();
       await expect(groupForm.locator('#share-group-error')).toHaveText('Enter a group name.');
-      if (isDesktop) {
-        await expectAlignedRow([groupInput, addGroup], { label: `share group form error state (${label})` });
-      }
+      await expectAlignedRow([groupInput, addGroup], { label: `share group form error state (${label})` });
       await auditControlAlignment(page, '.governance__group-form', {
         label: `share group form after error ${label}`,
       });
@@ -674,9 +662,7 @@ test.describe('control alignment across Curio', () => {
       await expect(refreshConfig).toBeVisible();
       const targetSelect = page.locator('#refresh-kind');
       const keyInput = page.getByTestId('refresh-key');
-      if (isDesktop) {
-        await expectAlignedRow([targetSelect, keyInput], { label: `inspect target/key row (${label})` });
-      }
+      await expectAlignedRow([targetSelect, keyInput], { label: `inspect target/key row (${label})` });
       await auditControlAlignment(page, '[data-testid="refresh-config"]', { label: `inspect refresh config ${label}` });
       await page.getByRole('button', { name: 'Close inspect drawer' }).click();
       await expect(inspect).toBeHidden();

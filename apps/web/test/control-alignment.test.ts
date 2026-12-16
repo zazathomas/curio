@@ -70,6 +70,17 @@ describe('shared control height tokens', () => {
     expect(root.get('--control-height-sm')).toBe('30px');
   });
 
+  it('overrides both tiers to 44px on phone viewports alongside [data-touch-target]', () => {
+    const narrow = styles.match(/@media \(max-width: 640px\)\s*\{([\s\S]*?)\n\}/);
+    expect(narrow?.[1]).toBeTruthy();
+    const media = narrow?.[1] ?? '';
+    const rootBlock = media.match(/:root\s*\{([^}]*)\}/)?.[1] ?? '';
+    const root = declarations(rootBlock);
+    expect(root.get('--control-height')).toBe('44px');
+    expect(root.get('--control-height-sm')).toBe('44px');
+    expect(media).toContain('min-height: 36px;');
+  });
+
   it('overrides both tiers to the 44px touch size under coarse pointers', () => {
     const coarse = touch.match(/@media \(any-pointer: coarse\), \(pointer: coarse\)\s*\{([\s\S]*?)\n\}/);
     expect(coarse?.[1]).toBeTruthy();

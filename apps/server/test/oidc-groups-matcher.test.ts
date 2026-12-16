@@ -86,11 +86,18 @@ describe('compileOidcGroupPattern', () => {
       '/(a*)*$/',
       '/(?:a+){1,}$/',
       '/(a+){2}/',
+      '/(a|aa)+$/',
+      '/([a-z]|[a-z0-9])+$/',
+      '/(?:foo|foobar)*/',
+      '/((a|b))+$/',
+      '/(.+)\\1+$/',
+      '/(?<g>a)\\k<g>+$/',
+      '/.*a.*a.*a.*a.*a.*b/',
     ];
     for (const entry of invalid) {
       expect(() => compileOidcGroupPattern(entry), entry).toThrow(/Invalid OIDC group pattern/);
       if (entry.trim().length > 0) {
-        expect(() => compileOidcGroupPattern(entry), entry).toThrow(entry.trim());
+        expect(() => compileOidcGroupPattern(entry), entry).toThrow(JSON.stringify(entry.trim()));
       }
     }
   });
@@ -104,6 +111,23 @@ describe('compileOidcGroupPattern', () => {
     expect(optional.matches('ENG')).toBe(true);
     expect(optional.matches('eng-core')).toBe(true);
     expect(optional.matches('eng-core-extra')).toBe(false);
+
+    const alternation = compileOidcGroupPattern('/^(eng|ops)-[a-z0-9-]+$/i');
+    expect(alternation.matches('eng-core')).toBe(true);
+    expect(alternation.matches('OPS-sec')).toBe(true);
+    expect(alternation.matches('sales-core')).toBe(false);
+
+    const optionalAlternation = compileOidcGroupPattern('/^(?:eng|ops)?-team$/i');
+    expect(optionalAlternation.matches('eng-team')).toBe(true);
+    expect(optionalAlternation.matches('-team')).toBe(true);
+
+    // Multi-wildcard globs evaluate in linear time even on long non-matching strings.
+    const multiStarGlob = compileOidcGroupPattern('*a*a*a*a*a*a*a*a*b');
+    const started = performance.now();
+    expect(multiStarGlob.matches(`${'a'.repeat(255)}!`)).toBe(false);
+    expect(performance.now() - started).toBeLessThan(20);
+    expect(multiStarGlob.matches('aaaaaaaaab')).toBe(true);
+    expect(multiStarGlob.matches('aaaaaaaaa\nb')).toBe(false);
   });
 
   it('compiles pattern lists and treats unset/blank as empty', () => {

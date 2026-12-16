@@ -1187,8 +1187,20 @@ code.language-mermaid {
   border-radius: 0;
 }
 
-/* M29: Phase 4 controls meet the 44x44 touch-target floor on phones. */
+/* M29: Phase 4 controls meet the 44x44 touch-target floor on phones.
+   Raise both control-height tiers alongside [data-touch-target] so sibling inputs,
+   selects, segmented toggles, and buttons stay aligned at 44px on phone viewports. */
 @media (max-width: 640px) {
+  :root {
+    --control-height: 44px;
+    --control-height-sm: 44px;
+  }
+
+  .segmented button,
+  .board-toolbar .segmented button {
+    min-height: 36px;
+  }
+
   [data-touch-target] {
     min-height: 44px;
     min-width: 44px;

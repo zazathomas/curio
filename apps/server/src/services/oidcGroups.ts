@@ -101,80 +101,95 @@ function parseQuantifier(
   return null;
 }
 
+const MAX_UNBOUNDED_QUANTIFIERS = 4;
+
+function skipCharClass(source: string, start: number): number {
+  let i = start + 1;
+  if (source[i] === '^') i += 1;
+  if (source[i] === ']') i += 1;
+  while (i < source.length) {
+    if (source[i] === '\\') i += 2;
+    else if (source[i] === ']') return i + 1;
+    else i += 1;
+  }
+  return i;
+}
+
+function skipGroupHeader(source: string, start: number): number {
+  const i = start + 1;
+  if (source[i] !== '?') return i;
+  const next = source[i + 1];
+  if (next === ':' || next === '=' || next === '!') return i + 2;
+  if (next === '<') {
+    const third = source[i + 2];
+    if (third === '=' || third === '!') return i + 3;
+    const close = source.indexOf('>', i + 2);
+    return close === -1 ? source.length : close + 1;
+  }
+  return i;
+}
+
+function isBackreferenceEscape(next: string | undefined): boolean {
+  return next !== undefined && ((next >= '1' && next <= '9') || next === 'k');
+}
+
+const CHAR_ATOM = {
+  kind: 'char' as const,
+  hasQuantifier: false,
+  hasUnboundedQuantifier: false,
+  hasAlternation: false,
+};
+
 /**
- * Conservative catastrophic-backtracking guard for the nested-quantifier shape
- * `(a+)+`, `(a*)*`, `(?:a+){2,}`, etc. Bounded nesting such as `(\d{1,3}\.){3}` is allowed.
+ * Conservative ReDoS guard for operator-configured `/regex/[i]` patterns.
+ * Rejects backreferences, nested quantifiers (`(a+)+`), repeatable quantified
+ * alternations (`(a|aa)+`, `([a-z]|[a-z0-9])+`), and excessive unbounded quantifiers,
+ * while allowing safe patterns such as `(\d{1,3}\.){3}` and `^(eng|ops)-[a-z0-9-]+$`.
  */
-function hasCatastrophicNestedQuantifier(source: string): boolean {
+function findUnsafeRegexReason(source: string): string | null {
   interface Frame {
     hasQuantifier: boolean;
     hasUnboundedQuantifier: boolean;
+    hasAlternation: boolean;
   }
   interface Atom {
     kind: 'char' | 'group';
     hasQuantifier: boolean;
     hasUnboundedQuantifier: boolean;
+    hasAlternation: boolean;
   }
 
-  const stack: Frame[] = [{ hasQuantifier: false, hasUnboundedQuantifier: false }];
+  const stack: Frame[] = [{ hasQuantifier: false, hasUnboundedQuantifier: false, hasAlternation: false }];
   let lastAtom: Atom | null = null;
+  let unboundedQuantifiers = 0;
   let i = 0;
-  const n = source.length;
 
-  while (i < n) {
+  while (i < source.length) {
     const ch = source[i] as string;
     if (ch === '\\') {
+      if (isBackreferenceEscape(source[i + 1])) return 'pattern contains a backreference';
       i += 2;
-      lastAtom = { kind: 'char', hasQuantifier: false, hasUnboundedQuantifier: false };
+      lastAtom = CHAR_ATOM;
       continue;
     }
     if (ch === '[') {
-      i += 1;
-      if (source[i] === '^') i += 1;
-      if (source[i] === ']') i += 1;
-      while (i < n) {
-        if (source[i] === '\\') {
-          i += 2;
-        } else if (source[i] === ']') {
-          i += 1;
-          break;
-        } else {
-          i += 1;
-        }
-      }
-      lastAtom = { kind: 'char', hasQuantifier: false, hasUnboundedQuantifier: false };
+      i = skipCharClass(source, i);
+      lastAtom = CHAR_ATOM;
       continue;
     }
     if (ch === '(') {
-      i += 1;
-      if (source[i] === '?') {
-        const next = source[i + 1];
-        if (next === ':' || next === '=' || next === '!') {
-          i += 2;
-        } else if (next === '<') {
-          const third = source[i + 2];
-          if (third === '=' || third === '!') {
-            i += 3;
-          } else {
-            const close = source.indexOf('>', i + 2);
-            i = close === -1 ? n : close + 1;
-          }
-        }
-      }
-      stack.push({ hasQuantifier: false, hasUnboundedQuantifier: false });
+      i = skipGroupHeader(source, i);
+      stack.push({ hasQuantifier: false, hasUnboundedQuantifier: false, hasAlternation: false });
       lastAtom = null;
       continue;
     }
     if (ch === ')') {
       const popped = stack.length > 1 ? (stack.pop() as Frame) : (stack[0] as Frame);
       const parent = stack[stack.length - 1] as Frame;
-      if (popped.hasQuantifier) parent.hasQuantifier = true;
-      if (popped.hasUnboundedQuantifier) parent.hasUnboundedQuantifier = true;
-      lastAtom = {
-        kind: 'group',
-        hasQuantifier: popped.hasQuantifier,
-        hasUnboundedQuantifier: popped.hasUnboundedQuantifier,
-      };
+      parent.hasQuantifier ||= popped.hasQuantifier;
+      parent.hasUnboundedQuantifier ||= popped.hasUnboundedQuantifier;
+      parent.hasAlternation ||= popped.hasAlternation;
+      lastAtom = { kind: 'group', ...popped };
       i += 1;
       continue;
     }
@@ -186,30 +201,68 @@ function hasCatastrophicNestedQuantifier(source: string): boolean {
           ((lastAtom.hasQuantifier && quantifier.unbounded) ||
             (quantifier.repeatable && lastAtom.hasUnboundedQuantifier))
         ) {
-          return true;
+          return 'pattern contains a catastrophic nested quantifier';
+        }
+        if (lastAtom.kind === 'group' && lastAtom.hasAlternation && quantifier.repeatable) {
+          return 'pattern contains a repeatable quantified alternation';
         }
         const frame = stack[stack.length - 1] as Frame;
         frame.hasQuantifier = true;
-        if (quantifier.unbounded) frame.hasUnboundedQuantifier = true;
+        if (quantifier.unbounded) {
+          frame.hasUnboundedQuantifier = true;
+          unboundedQuantifiers += 1;
+          if (unboundedQuantifiers > MAX_UNBOUNDED_QUANTIFIERS) {
+            return `pattern contains too many unbounded quantifiers (max ${MAX_UNBOUNDED_QUANTIFIERS})`;
+          }
+        }
         i = quantifier.end;
         lastAtom = null;
         continue;
       }
     }
     if (ch === '|') {
+      (stack[stack.length - 1] as Frame).hasAlternation = true;
       lastAtom = null;
       i += 1;
       continue;
     }
-    if (ch === '^' || ch === '$') {
-      lastAtom = null;
-      i += 1;
-      continue;
-    }
-    lastAtom = { kind: 'char', hasQuantifier: false, hasUnboundedQuantifier: false };
+    lastAtom = ch === '^' || ch === '$' ? null : CHAR_ATOM;
     i += 1;
   }
-  return false;
+  return null;
+}
+
+/**
+ * Linear-time case-insensitive full-string glob matcher (`*` = 0+ non-line-terminator chars,
+ * `?` = 1 non-line-terminator char). Avoids RegExp backtracking regardless of wildcard count.
+ */
+function matchesGlob(pattern: string, value: string): boolean {
+  if (/[\r\n\u2028\u2029]/.test(value)) return false;
+  const p = pattern.toLowerCase();
+  const s = value.toLowerCase();
+  let pi = 0;
+  let si = 0;
+  let starIdx = -1;
+  let matchIdx = 0;
+
+  while (si < s.length) {
+    if (pi < p.length && (p[pi] === '?' || p[pi] === s[si])) {
+      pi += 1;
+      si += 1;
+    } else if (pi < p.length && p[pi] === '*') {
+      starIdx = pi;
+      matchIdx = si;
+      pi += 1;
+    } else if (starIdx !== -1) {
+      pi = starIdx + 1;
+      matchIdx += 1;
+      si = matchIdx;
+    } else {
+      return false;
+    }
+  }
+  while (pi < p.length && p[pi] === '*') pi += 1;
+  return pi === p.length;
 }
 
 /** Compile one allowlist entry; throws an actionable startup error when invalid. */
@@ -255,8 +308,9 @@ export function compileOidcGroupPattern(raw: string): OidcGroupPattern {
     } catch (error) {
       throw invalidPattern(entry, `invalid regular expression: ${(error as Error).message}`);
     }
-    if (hasCatastrophicNestedQuantifier(source)) {
-      throw invalidPattern(entry, 'pattern contains a catastrophic nested quantifier');
+    const unsafeReason = findUnsafeRegexReason(source);
+    if (unsafeReason) {
+      throw invalidPattern(entry, unsafeReason);
     }
     return {
       raw: entry,
@@ -265,18 +319,10 @@ export function compileOidcGroupPattern(raw: string): OidcGroupPattern {
     };
   }
 
-  let glob = '^';
-  for (const ch of entry) {
-    if (ch === '*') glob += '.*';
-    else if (ch === '?') glob += '.';
-    else glob += ch.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-  }
-  glob += '$';
-  const regex = new RegExp(glob, 'i');
   return {
     raw: entry,
     kind: 'glob',
-    matches: (value: string) => regex.test(value),
+    matches: (value: string) => matchesGlob(entry, value),
   };
 }
 
