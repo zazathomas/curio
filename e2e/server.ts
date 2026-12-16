@@ -8,7 +8,7 @@
 import { spawn } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { createServer } from 'node:http';
-import { mkdir, rm } from 'node:fs/promises';
+import { mkdir, rm, stat } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -27,7 +27,7 @@ const targetPort = port + 4;
 // Keep shards inside their own temporary inventory folder, including both
 // deployment databases, both asset trees, fallback assets and generated SPA.
 const shard = process.env.CURIO_E2E_SHARD;
-if (shard && !/^inventory-[A-Za-z0-9]{6}-[1-4]$/.test(shard)) throw new Error('Invalid shard directory');
+if (shard && !/^inventory-[A-Za-z0-9]{6}-[1-8]$/.test(shard)) throw new Error('Invalid shard directory');
 const dataDir = shard ? path.resolve('.data', shard.slice(0, -2), shard.slice(-1)) : path.resolve('.data');
 await mkdir(dataDir, { recursive: true });
 
@@ -124,17 +124,17 @@ async function databaseEnv(label: 'app' | 'target'): Promise<Record<string, stri
  * `webDist` on every build, so it never holds a stale bundle.
  */
 const WEB_ROOT = fileURLToPath(new URL('../apps/web', import.meta.url));
-const webDist = path.join(dataDir, 'e2e-web-dist');
+const providedWebDist = process.env.E2E_WEB_DIST_PATH?.trim();
 
-/** Run `vite build` for the web app with `WEB_ROOT` as the project root. */
-async function buildWebApp(): Promise<void> {
+/** Run `vite build` for the web app with `WEB_ROOT` as the project root into `outDir`. */
+async function buildWebApp(outDir: string): Promise<void> {
   // `vite` is a dependency of `@curio/web`, not of the repository root, so resolve it from there.
   const vitePackage = createRequire(path.join(WEB_ROOT, 'package.json')).resolve('vite/package.json');
   const viteBin = path.join(path.dirname(vitePackage), 'bin', 'vite.js');
   await new Promise<void>((resolve, reject) => {
     const build = spawn(
       process.execPath,
-      [viteBin, 'build', '--outDir', webDist, '--emptyOutDir'],
+      [viteBin, 'build', '--outDir', outDir, '--emptyOutDir'],
       // Inherited so Vite's progress and build errors reach this process's output unchanged.
       { cwd: WEB_ROOT, stdio: 'inherit' },
     );
@@ -146,10 +146,21 @@ async function buildWebApp(): Promise<void> {
   });
 }
 
-await buildWebApp().catch((error: Error) => {
-  process.stderr.write(`[e2e] building the web app failed: ${error.message}\n`);
-  return process.exit(1);
-});
+let webDist: string;
+if (providedWebDist) {
+  webDist = path.resolve(providedWebDist);
+  const index = await stat(path.join(webDist, 'index.html')).catch(() => null);
+  if (!index?.isFile()) {
+    process.stderr.write(`[e2e] E2E_WEB_DIST_PATH does not contain index.html: ${webDist}\n`);
+    process.exit(1);
+  }
+} else {
+  webDist = path.join(dataDir, 'e2e-web-dist');
+  await buildWebApp(webDist).catch((error: Error) => {
+    process.stderr.write(`[e2e] building the web app failed: ${error.message}\n`);
+    return process.exit(1);
+  });
+}
 process.env.WEB_DIST_PATH = webDist;
 process.stdout.write(`[e2e] serving the web app from ${webDist}\n`);
 
@@ -255,6 +266,19 @@ const mcpServer = createServer((req, res) => {
 });
 await new Promise<void>((resolve) => mcpServer.listen(mcpPort, '127.0.0.1', resolve));
 
+/** Opt-in test seam: E2E lowers the refresh floor so the freshness spec needs no 15 s sleep. */
+function e2eRefreshRateLimitMs(): number {
+  const raw = process.env.E2E_REFRESH_RATE_LIMIT_MS?.trim();
+  if (!raw) return 150;
+  const value = Number(raw);
+  if (!Number.isFinite(value) || value <= 0) {
+    process.stderr.write(`[e2e] E2E_REFRESH_RATE_LIMIT_MS must be a positive number, received ${JSON.stringify(raw)}\n`);
+    process.exit(1);
+  }
+  return value;
+}
+const refreshRateLimitMs = e2eRefreshRateLimitMs();
+
 const testEnv = {
   NODE_ENV: 'test',
   HOST: '127.0.0.1',
@@ -286,7 +310,7 @@ const config = loadConfig({
   ASSETS_DIR: assetsDir,
 });
 
-const curio = await createApp({ config });
+const curio = await createApp({ config, refreshRateLimitMs, skipStartupOrphanSweep: true });
 const server = createCurioServer(curio);
 
 // The isolated portable-import destination (Phase 4). A distinct session secret proves the
@@ -300,13 +324,15 @@ const targetConfig = loadConfig({
   ...(await databaseEnv('target')),
   ASSETS_DIR: targetAssetsDir,
 });
-const target = await createApp({ config: targetConfig });
+const target = await createApp({ config: targetConfig, refreshRateLimitMs, skipStartupOrphanSweep: true });
 const targetServer = createCurioServer(target);
 await new Promise<void>((resolve) => targetServer.listen(targetPort, '127.0.0.1', resolve));
 
 // Exercise real inherited CSP in a separate single-host deployment, using the same built SPA.
 const fallbackPort = port + 3;
 const fallback = await createApp({
+  refreshRateLimitMs,
+  skipStartupOrphanSweep: true,
   config: loadConfig({
     ...testEnv,
     PORT: String(fallbackPort),
