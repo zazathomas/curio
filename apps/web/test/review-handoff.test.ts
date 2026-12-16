@@ -23,6 +23,8 @@ import {
   reviewItemHandoffPrompt,
   reviewItemPath,
 } from '../src/lib/handoff';
+import { inboxHandoffTarget } from '../src/pages/ReviewInboxPage';
+
 const SLUG = 'roadmap';
 const COMMENT_ID = '0a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d';
 const REPLY_ID = '1b2c3d4e-5f6a-4b7c-8d9e-0f1a2b3c4d5e';
@@ -102,6 +104,32 @@ describe('reviewItemPath / absoluteUrl', () => {
     stubBrowser();
     expect(absoluteUrl(`/a/${SLUG}?comment=${COMMENT_ID}`)).toBe(`${ORIGIN}/a/${SLUG}?comment=${COMMENT_ID}`);
     expect(absoluteUrl('https://other.example/a/x?comment=1')).toBe('https://other.example/a/x?comment=1');
+  });
+});
+
+describe('inboxHandoffTarget', () => {
+  const base = {
+    created_at: 1,
+    artifact_title: 'Roadmap',
+    label: 'Roadmap',
+    reason: '',
+    url: '/a/roadmap',
+    actor_email: null,
+    actor_via: null,
+    expires_at: null,
+  };
+
+  it('follows the row kind and omits targets without an artifact', () => {
+    expect(inboxHandoffTarget({ ...base, kind: 'mention', id: COMMENT_ID, artifact_slug: SLUG })).toEqual({
+      slug: SLUG,
+      target: { kind: 'comment', id: COMMENT_ID },
+    });
+    expect(inboxHandoffTarget({ ...base, kind: 'proposal', id: PROPOSAL_ID, artifact_slug: SLUG })).toEqual({
+      slug: SLUG,
+      target: { kind: 'proposal', id: PROPOSAL_ID },
+    });
+    expect(inboxHandoffTarget({ ...base, kind: 'confirmation', id: 'p-1', artifact_slug: SLUG })).toBeNull();
+    expect(inboxHandoffTarget({ ...base, kind: 'mention', id: COMMENT_ID, artifact_slug: null })).toBeNull();
   });
 });
 
