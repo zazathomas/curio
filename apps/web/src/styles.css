@@ -36,6 +36,10 @@
   --radius-control: 4px;
   --radius-card: 7px;
 
+  /* Shared control heights: 36px standard forms, 30px compact toolbars/drawers. */
+  --control-height: 36px;
+  --control-height-sm: 30px;
+
   /* Surfaces */
   --color-canvas: #fbfcfe;
   --color-surface: #ffffff; /* paper */
@@ -485,6 +489,7 @@ samp {
 
 /* Action buttons: one shared shape, four quiet variants. */
 .btn {
+  box-sizing: border-box;
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -519,8 +524,8 @@ samp {
 }
 
 .btn-primary {
-  min-height: 39px;
-  padding: 10px 14px;
+  min-height: var(--control-height);
+  padding: 7px 14px;
   border-color: var(--color-primary);
   background: var(--color-primary);
   color: var(--color-on-primary);
@@ -534,8 +539,8 @@ samp {
 }
 
 .btn-soft {
-  min-height: 39px;
-  padding: 10px 14px;
+  min-height: var(--control-height);
+  padding: 7px 14px;
   border-color: var(--color-line);
   background: var(--color-surface);
   color: var(--color-ink);
@@ -546,8 +551,8 @@ samp {
 }
 
 .btn-ghost {
-  min-height: 34px;
-  padding: 6px 9px;
+  min-height: var(--control-height);
+  padding: 7px 10px;
   background: transparent;
   color: var(--color-ink);
 }
@@ -556,10 +561,30 @@ samp {
   background: var(--color-surface-weak);
 }
 
+.btn-danger {
+  min-height: var(--control-height);
+  padding: 7px 14px;
+  border-color: var(--color-danger);
+  background: var(--color-danger);
+  color: var(--color-danger-ink);
+}
+
+.btn-danger:hover:not(:disabled) {
+  filter: brightness(1.08);
+}
+
+/* Compact variant stays after the base variants so it wins the cascade. */
+.btn-sm {
+  min-height: var(--control-height-sm);
+  padding: 4px 10px;
+  font-size: 12px;
+  line-height: 1.25;
+}
+
 .btn-icon {
-  width: 36px;
-  height: 36px;
-  min-height: 36px;
+  width: var(--control-height);
+  height: var(--control-height);
+  min-height: var(--control-height);
   padding: 0;
 }
 
@@ -643,7 +668,7 @@ samp {
   gap: 8px;
   width: 245px;
   max-width: 100%;
-  min-height: 39px;
+  min-height: var(--control-height);
   padding: 0 10px 0 13px;
   border: 1px solid var(--color-line);
   border-radius: var(--radius-control);
@@ -678,6 +703,31 @@ samp {
   width: 26px;
   height: 26px;
   min-height: 26px;
+}
+
+/* Shared control-height contract for custom form primitives. */
+.curio-control {
+  min-height: var(--control-height);
+  height: var(--control-height);
+  box-sizing: border-box;
+}
+
+.curio-control-sm {
+  min-height: var(--control-height-sm);
+  height: var(--control-height-sm);
+  box-sizing: border-box;
+}
+
+/* Wrapped button labels grow vertically instead of clipping; textareas keep auto height. */
+button.curio-control,
+button.curio-control-sm {
+  height: auto;
+}
+
+textarea.curio-control,
+textarea.curio-control-sm {
+  height: auto;
+  resize: vertical;
 }
 
 kbd {

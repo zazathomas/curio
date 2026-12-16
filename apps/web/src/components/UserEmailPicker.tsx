@@ -257,7 +257,7 @@ export function UserEmailPicker({
     }
   };
 
-  const inputClass = `w-full border bg-[var(--color-surface)] px-2.5 py-2 font-mono text-sm text-[var(--color-ink)] placeholder:text-[var(--color-muted)] disabled:opacity-60 ${
+  const inputClass = `box-border h-[var(--control-height)] min-h-[var(--control-height)] w-full border bg-[var(--color-surface)] px-2.5 py-1.5 font-mono text-[13px] leading-[1.35] text-[var(--color-ink)] placeholder:text-[var(--color-muted)] disabled:opacity-60 ${
     error ? 'border-[var(--color-danger)]' : 'border-[var(--color-line-strong)]'
   }`;
 
