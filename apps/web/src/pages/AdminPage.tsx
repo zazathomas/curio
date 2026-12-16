@@ -1702,6 +1702,7 @@ export function AdminPage({ me }: AdminPageProps) {
             </h2>
             <p className="console-card-desc">
               Groups are grant principals: effective role is the strongest of direct, folder, and group grants.
+              Manage groups locally, provision them via SCIM 2.0, or sync them from OIDC group claims.
               Removing a member revokes inherited access on their next request and drops live streams within a second.
             </p>
           </div>

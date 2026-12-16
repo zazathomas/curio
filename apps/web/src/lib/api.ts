@@ -354,7 +354,7 @@ export interface GroupSummary {
   id: string;
   name: string;
   external_id: string | null;
-  source: 'local' | 'scim' | 'plugin';
+  source: 'local' | 'scim' | 'plugin' | 'oidc';
   created_at: number;
   updated_at: number;
   member_count: number;
@@ -1358,8 +1358,11 @@ export const api = {
     const suffix = search.toString() ? `?${search.toString()}` : '';
     return request(`/api/v1/admin/users${suffix}`);
   },
-  createGroup: (name: string): Promise<{ group: GroupSummary }> =>
-    request('/api/v1/admin/groups', { method: 'POST', body: JSON.stringify({ name }) }),
+  createGroup: (name: string, source?: GroupSummary['source']): Promise<{ group: GroupSummary }> =>
+    request('/api/v1/admin/groups', {
+      method: 'POST',
+      body: JSON.stringify({ name, ...(source ? { source } : {}) }),
+    }),
   renameGroup: (id: string, name: string): Promise<{ group: GroupSummary }> =>
     request(`/api/v1/admin/groups/${encodeURIComponent(id)}`, {
       method: 'PATCH',

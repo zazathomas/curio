@@ -1,6 +1,12 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { api, type AdminUserSummary, type OffboardResult } from '../src/lib/api';
 import {
+  GROUP_SOURCE_FILTERS,
+  GROUP_SOURCE_LABELS,
+  filterGroups,
+} from '../src/components/GroupsManager';
+import type { GroupSummary } from '../src/lib/api';
+import {
   USER_SEARCH_DEBOUNCE_MS,
   USER_SEARCH_LIMIT,
   filterExcludedUsers,
@@ -160,6 +166,16 @@ describe('admin API client', () => {
     expect(calls[1]?.url).toBe('/api/v1/admin/users');
   });
 
+  it('creates a local group with just a name and sends source for an OIDC group', async () => {
+    respond = () => jsonResponse({ group: { id: 'g1', name: 'Platform', external_id: null, source: 'local', created_at: 1, updated_at: 2, member_count: 0 } }, 201);
+    await api.createGroup('Platform');
+    expect(calls[0]).toEqual({ url: '/api/v1/admin/groups', method: 'POST', body: { name: 'Platform' } });
+    respond = () => jsonResponse({ group: { id: 'g2', name: 'Design', external_id: null, source: 'oidc', created_at: 1, updated_at: 2, member_count: 0 } }, 201);
+    const result = await api.createGroup('Design', 'oidc');
+    expect(result.group.source).toBe('oidc');
+    expect(calls[1]).toEqual({ url: '/api/v1/admin/groups', method: 'POST', body: { name: 'Design', source: 'oidc' } });
+  });
+
   it('renames a group through PATCH /api/v1/admin/groups/:id', async () => {
     respond = () => jsonResponse({ group: { id: 'g1', name: 'Platform', external_id: null, source: 'local', created_at: 1, updated_at: 2, member_count: 3 } });
     const result = await api.renameGroup('g1', 'Platform');
@@ -252,6 +268,20 @@ describe('admin API client', () => {
         code: 'cannot_offboard_self',
       });
     });
+  });
+});
+
+describe('group source helpers', () => {
+  function group(name: string, source: GroupSummary['source']): GroupSummary {
+    return { id: `id-${name}`, name, external_id: null, source, created_at: 1, updated_at: 1, member_count: 0 };
+  }
+
+  it('labels and filters OIDC groups alongside the other sources', () => {
+    expect(GROUP_SOURCE_LABELS.oidc).toBe('OIDC');
+    expect(GROUP_SOURCE_FILTERS).toContainEqual({ id: 'oidc', label: 'OIDC' });
+    const groups = [group('Engineering', 'oidc'), group('Platform', 'local'), group('Design', 'scim')];
+    expect(filterGroups(groups, '', 'oidc').map((entry) => entry.name)).toEqual(['Engineering']);
+    expect(filterGroups(groups, 'oidc', 'all').map((entry) => entry.name)).toEqual(['Engineering']);
   });
 });
 
