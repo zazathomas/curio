@@ -195,21 +195,21 @@ export function SelectionToolbar({ slug, editor, getAnchor, onPosted }: Selectio
                   ? 'https://example.com'
                   : 'Comment on this selection…'
             }
-            className="w-56 border border-[var(--color-line-strong)] px-2 py-1 text-xs"
+            className="curio-control-sm w-56 border border-[var(--color-line-strong)] px-2 py-1 text-xs"
             data-testid="selection-toolbar-input"
             data-touch-target
           />
           <button
             type="submit"
             disabled={busy}
-            className="border border-[var(--color-ink)] bg-[var(--color-ink)] px-2 py-1 font-mono text-[11px] uppercase tracking-[0.08em] text-[var(--color-ink-inverted)] disabled:opacity-60"
+            className="curio-control-sm inline-flex items-center border border-[var(--color-ink)] bg-[var(--color-ink)] px-2 py-1 font-mono text-[11px] uppercase tracking-[0.08em] text-[var(--color-ink-inverted)] disabled:opacity-60"
           >
             {mode === 'agent' ? 'Queue' : mode === 'link' ? 'Apply' : 'Post'}
           </button>
           <button
             type="button"
             onClick={close}
-            className="border border-[var(--color-line)] px-2 py-1 font-mono text-[11px] uppercase tracking-[0.08em]"
+            className="curio-control-sm inline-flex items-center border border-[var(--color-line)] px-2 py-1 font-mono text-[11px] uppercase tracking-[0.08em]"
           >
             Cancel
           </button>

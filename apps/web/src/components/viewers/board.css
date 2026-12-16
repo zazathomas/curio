@@ -88,9 +88,16 @@
   gap: 8px;
 }
 
+.board-toolbar .segmented button {
+  min-height: 22px;
+  padding: 0 9px;
+}
+
 .board-search {
   width: 12.5rem;
-  min-height: 32px;
+  min-height: var(--control-height-sm);
+  height: var(--control-height-sm);
+  box-sizing: border-box;
   padding: 5px 10px;
   border: 1px solid var(--board-col-border);
   border-radius: var(--radius-control);
@@ -698,7 +705,9 @@
 
 .board-input {
   width: 100%;
-  min-height: 34px;
+  min-height: var(--control-height);
+  height: var(--control-height);
+  box-sizing: border-box;
   padding: 6px 10px;
   border: 1px solid var(--board-col-border);
   border-radius: 8px;
@@ -728,15 +737,15 @@
 }
 
 .board-textarea {
+  height: auto;
   min-height: 6rem;
   resize: vertical;
   line-height: 1.5;
 }
 
 /* CurioSelect triggers inside board popups share the input look. */
-.board-dialog [role='combobox'],
-.board-dialog button[aria-haspopup='listbox'] {
-  min-height: 34px;
+.board-dialog [data-curio-select] {
+  min-height: var(--control-height);
   border-color: var(--board-col-border);
   border-radius: 8px;
   background: var(--board-card-bg);
@@ -845,6 +854,7 @@
 
 /* Inline column rename */
 .board-col__title-input {
+  height: auto;
   min-height: 26px;
   padding: 2px 7px;
   font-size: 13px;
