@@ -34,7 +34,7 @@
   "e2e/refined-regressions.spec.ts": 5200,
   "e2e/refined-review-share.spec.ts": 2400,
   "e2e/refined-workspace.spec.ts": 9000,
-  "e2e/refresh-freshness.spec.ts": 17700,
+  "e2e/refresh-freshness.spec.ts": 3500,
   "e2e/review-handoff.spec.ts": 7000,
   "e2e/review-inbox.spec.ts": 7900,
   "e2e/review-loop.spec.ts": 5700,

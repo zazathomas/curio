@@ -1,17 +1,24 @@
 // Build once before invoking. File groups keep beforeAll and serial suites together.
 import { spawn } from 'node:child_process';
 import { createRequire } from 'node:module';
-import { mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:net';
-import { basename, resolve } from 'node:path';
+import { availableParallelism } from 'node:os';
+import { basename, dirname, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 
 const cli = createRequire(import.meta.url).resolve('@playwright/test/cli');
 let base = Number(process.env.E2E_PORT ?? 3210);
 // `--shard=N/M` runs only bin N of M (1-indexed) and is what CI uses, one job per bin.
-// Without it the whole suite is split locally into CURIO_E2E_SHARDS bins (default 2).
+// Without it the whole suite is split locally into an auto-scaled bin count (2-4) or
+// CURIO_E2E_SHARDS when explicitly set.
 const shardArg = process.argv.find((arg) => arg.startsWith('--shard='));
+const reuseWebDist = process.argv.includes('--reuse-web-dist');
+if (reuseWebDist && process.env.E2E_WEB_DIST_PATH?.trim()) {
+  throw new Error('--reuse-web-dist cannot be combined with E2E_WEB_DIST_PATH');
+}
 let shard = null;
-let count = Number(process.env.CURIO_E2E_SHARDS ?? 2);
+let count;
 if (shardArg !== undefined) {
   const match = /^--shard=(\d+)\/(\d+)$/.exec(shardArg);
   if (!match) throw new Error('Expected --shard=N/M with 1 <= N <= M');
@@ -20,6 +27,9 @@ if (shardArg !== undefined) {
   if (!Number.isInteger(shard) || shard < 1 || shard > count) {
     throw new Error(`Expected shard 1-${count}, received ${match[1]}`);
   }
+} else {
+  const countEnv = process.env.CURIO_E2E_SHARDS?.trim();
+  count = countEnv ? Number(countEnv) : Math.min(4, Math.max(2, Math.floor(availableParallelism() / 2)));
 }
 if (!Number.isInteger(count) || count < 1 || count > 8 || !Number.isInteger(base) || base < 1024 || base + 10 * count > 65536) {
   throw new Error('Expected 1-8 shards and ten available ports per shard');
@@ -64,6 +74,50 @@ for (const signal of ['SIGINT', 'SIGTERM']) {
 }
 mkdirSync('.data', { recursive: true });
 const dir = mkdtempSync(resolve('.data', 'inventory-'));
+const WEB_ROOT = fileURLToPath(new URL('../apps/web', import.meta.url));
+let webDistPath = dry ? undefined : process.env.E2E_WEB_DIST_PATH?.trim() || undefined;
+
+/** Run `vite build` once for the web app into `outDir`. */
+async function buildWebAppOnce(outDir) {
+  const vitePackage = createRequire(resolve(WEB_ROOT, 'package.json')).resolve('vite/package.json');
+  const viteBin = resolve(dirname(vitePackage), 'bin', 'vite.js');
+  await new Promise((ok, fail) => {
+    const build = spawn(process.execPath, [viteBin, 'build', '--outDir', outDir, '--emptyOutDir'], {
+      cwd: WEB_ROOT,
+      stdio: 'inherit',
+    });
+    build.on('error', fail);
+    build.on('close', (code, signal) => {
+      if (code === 0) ok();
+      else fail(new Error(`vite build exited with ${signal ?? `code ${code}`}`));
+    });
+  });
+}
+
+if (!dry) {
+  // Every shard serves one immutable, run-private snapshot instead of rebuilding the SPA N times.
+  const snapshot = resolve(dir, 'web-dist');
+  if (reuseWebDist) {
+    const source = resolve(WEB_ROOT, 'dist');
+    if (!existsSync(resolve(source, 'index.html'))) {
+      throw new Error('--reuse-web-dist requires a completed @curio/web build at apps/web/dist');
+    }
+    rmSync(snapshot, { recursive: true, force: true });
+    cpSync(source, snapshot, { recursive: true });
+    webDistPath = snapshot;
+  } else if (!shard && !webDistPath) {
+    rmSync(snapshot, { recursive: true, force: true });
+    await buildWebAppOnce(snapshot);
+    webDistPath = snapshot;
+  }
+  if (webDistPath) {
+    webDistPath = resolve(webDistPath);
+    if (!existsSync(resolve(webDistPath, 'index.html'))) {
+      throw new Error(`Web dist snapshot is missing index.html: ${webDistPath}`);
+    }
+  }
+}
+
 const history = resolve('.data', 'e2e-durations.json');
 const weights = new Map();
 for (const file of [new URL('e2e-weights.json', import.meta.url), history]) {
@@ -85,6 +139,7 @@ async function collect(index, files = []) {
     const port = base + 10 * (index - 1);
     env.E2E_PORT = String(port);
     env.CURIO_E2E_SHARD = basename(dir) + '-' + index;
+    if (webDistPath) env.E2E_WEB_DIST_PATH = webDistPath;
     args.push('--output=test-results/' + env.CURIO_E2E_SHARD);
     for (const name of files) args.push('(?:^|/)' + name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '$');
   }

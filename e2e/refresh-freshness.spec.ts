@@ -17,8 +17,10 @@ export default function App() {
 }
 `;
 
-/** One manual refresh per artifact per 15 s (REFRESH_RATE_LIMIT_MS). */
-const RUN_RATE_LIMIT_MS = 15_000;
+/** E2E lowers the 15 s production refresh floor via E2E_REFRESH_RATE_LIMIT_MS (default 150 ms). */
+const configuredRateLimit = Number(process.env.E2E_REFRESH_RATE_LIMIT_MS?.trim() || 150);
+const RUN_RATE_LIMIT_MS =
+  (Number.isFinite(configuredRateLimit) && configuredRateLimit > 0 ? configuredRateLimit : 150) + 50;
 
 test.describe('scheduled data freshness in the artifact viewer', () => {
   test('explains on-demand and scheduled freshness, keeps the last success after a failure, and hides the schedule from anonymous visitors', async ({
