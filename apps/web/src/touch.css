@@ -3,7 +3,12 @@
 .touch-only, .touch-drag-grip { display: none; }
 
 @media (any-pointer: coarse), (pointer: coarse) {
-  :root { --touch-size: 44px; --touch-height: var(--visible-height, 100dvh); }
+  :root {
+    --touch-size: 44px;
+    --touch-height: var(--visible-height, 100dvh);
+    --control-height: var(--touch-size);
+    --control-height-sm: var(--touch-size);
+  }
   .touch-only { display: flex; }
   html { scroll-padding-block: 7rem max(1rem, env(safe-area-inset-bottom)); }
   html :is([data-touch-target], [role='menuitem'], [role='menuitemradio'],
@@ -27,7 +32,7 @@
     font-size: 1rem;
     scroll-margin-block: 1rem;
   }
-  html :is(.rs-input, .csv-editor input, #gallery-tag, [data-testid='board-search'], #new-folder-name, #selection-toolbar-input, .console-input) {
+  html :is(.rs-input, .csv-editor input, #gallery-tag, [data-testid='board-search'], #new-folder-name, #selection-toolbar-input, .console-input, [data-curio-select], .curio-control, .curio-control-sm) {
     min-height: var(--touch-size);
   }
   html [role='menu'] {

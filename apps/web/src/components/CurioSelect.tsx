@@ -19,6 +19,7 @@ export interface CurioSelectProps {
   'data-testid'?: string;
   className?: string;
   align?: 'start' | 'center' | 'end';
+  size?: 'default' | 'sm';
 }
 
 /** Sub-pixel leftovers are not worth a cue; only real overflow is. */
@@ -42,6 +43,7 @@ export function CurioSelect({
   'data-testid': testId,
   className = '',
   align = 'start',
+  size = 'default',
 }: CurioSelectProps) {
   const selected = options.find((opt) => opt.value === value);
   const displayLabel = selected?.label ?? placeholder;
@@ -82,8 +84,13 @@ export function CurioSelect({
           aria-label={ariaLabel}
           data-testid={testId}
           data-value={value}
+          data-curio-select=""
           data-touch-target
-          className={`inline-flex items-center justify-between gap-2 border border-[var(--color-line-strong)] bg-[var(--color-surface)] px-2.5 py-1.5 text-left text-xs text-[var(--color-ink)] transition-colors hover:border-[var(--color-ink)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--color-accent)] disabled:cursor-not-allowed disabled:opacity-60 ${className}`}
+          className={`inline-flex items-center justify-between gap-2 border border-[var(--color-line-strong)] bg-[var(--color-surface)] text-left text-[var(--color-ink)] transition-colors hover:border-[var(--color-ink)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--color-accent)] disabled:cursor-not-allowed disabled:opacity-60 ${
+            size === 'sm'
+              ? 'box-border min-h-[var(--control-height-sm)] px-2 py-1 text-xs leading-[1.25]'
+              : 'box-border min-h-[var(--control-height)] px-2.5 py-1.5 text-[13px] leading-[1.35]'
+          } ${className}`}
         >
           <span className="min-w-0 truncate">{displayLabel}</span>
           <ChevronDown className="h-3.5 w-3.5 shrink-0 text-[var(--color-muted)]" aria-hidden="true" />

@@ -295,7 +295,9 @@
 
 .console-input {
   width: 100%;
-  min-height: 34px;
+  min-height: var(--control-height);
+  height: var(--control-height);
+  box-sizing: border-box;
   padding: 6px 9px;
   border: 1px solid var(--color-line-strong);
   border-radius: var(--radius-control);
@@ -304,6 +306,12 @@
   font: inherit;
   font-size: 13px;
   line-height: 1.35;
+}
+
+textarea.console-input {
+  height: auto;
+  min-height: 5.5rem;
+  resize: vertical;
 }
 
 .console-input::placeholder {
@@ -382,6 +390,14 @@
   gap: 8px;
 }
 
+/* A single labeled field beside its action button(s); feedback and errors sit below the row. */
+.console-input-action {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
 /* Scope / capability checkbox chips. */
 .console-scope {
   display: inline-flex;
@@ -412,6 +428,9 @@
 .console-command {
   min-width: 0;
   flex: 1;
+  min-height: var(--control-height);
+  display: inline-flex;
+  align-items: center;
   padding: 6px 9px;
   border: 1px solid var(--color-line);
   border-radius: var(--radius-control);
