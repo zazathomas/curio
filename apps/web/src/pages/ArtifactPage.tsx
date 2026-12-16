@@ -1,4 +1,16 @@
-import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import {
+  Component,
+  lazy,
+  Suspense,
+  useCallback,
+  useDeferredValue,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  type ReactNode,
+} from 'react';
 import { createPortal } from 'react-dom';
 import { Link, useNavigate, useParams, useSearchParams } from 'react-router-dom';
 import * as Dialog from '@radix-ui/react-dialog';
@@ -75,6 +87,7 @@ import { continueInAgentPrompt, copyToClipboard } from '../lib/handoff';
 import { parseReviewTarget } from '../lib/reviewTargets';
 import { readArtifactLink, replaceSearchParams, writeArtifactLink, type ArtifactLinkView } from '../lib/deepLinks';
 import { useAdaptiveEdge } from '../lib/useAdaptiveEdge';
+import { useDialogFocusRestore } from '../lib/workspaceFocus';
 import { isSandboxViewer } from '../lib/viewerLoad';
 import { useViewerRefs } from './artifact/viewerRefs';
 import { useViewerDocument } from './artifact/useViewerDocument';
@@ -129,6 +142,39 @@ const COLLAB_TYPES = new Set([
 
 /** Types whose PDF/PNG exports are captured from the live sandboxed preview (EX-2). */
 const SNAPSHOT_EXPORT_TYPES = new Set(['application/vnd.curio.react', 'text/html']);
+
+/** Keeps a crashing viewer from blanking the artifact shell; remounts per artifact/version. */
+class ViewerErrorBoundary extends Component<{ children: ReactNode }, { hasError: boolean }> {
+  override state = { hasError: false };
+
+  static getDerivedStateFromError(): { hasError: boolean } {
+    return { hasError: true };
+  }
+
+  override componentDidCatch(_error: Error): void {
+    // The fallback below keeps the artifact shell and toolbar usable.
+  }
+
+  override render(): ReactNode {
+    if (this.state.hasError) {
+      return (
+        <div role="alert" data-testid="viewer-error" className="border border-[var(--color-danger)] bg-[var(--color-danger-soft)] p-4 text-sm text-[var(--color-danger)]">
+          <p className="font-medium">This viewer crashed.</p>
+          <p className="mt-1 text-xs">The rest of the artifact page is still available.</p>
+          <button
+            type="button"
+            data-testid="viewer-retry"
+            onClick={() => this.setState({ hasError: false })}
+            className="mt-3 border border-[var(--color-danger)] px-3 py-1.5 text-xs font-medium"
+          >
+            Retry viewer
+          </button>
+        </div>
+      );
+    }
+    return this.props.children;
+  }
+}
 
 /** Export menu presets for the visual-fidelity PDF layout (EX-2). */
 type PdfPreset = 'auto' | 'continuous' | 'a4-portrait' | 'a4-landscape' | 'letter-portrait' | 'letter-landscape';
@@ -242,6 +288,17 @@ export function ArtifactPage({ me }: ArtifactPageProps) {
   const linkSlugRef = useRef<string | null>(null);
   /** `?source=1` waits for the version to load (the split pane needs its source). */
   const pendingSourceLinkRef = useRef(false);
+  const pendingEditFocus = useDialogFocusRestore('[data-testid="artifact-actions-menu"]');
+  const unsavedEditsFocus = useDialogFocusRestore('[data-testid="artifact-actions-menu"]');
+  const deleteArtifactFocus = useDialogFocusRestore('[data-testid="artifact-actions-menu"]');
+  /** Export object URLs are revoked on a timer; clear any pending timer on unmount. */
+  const exportRevokeTimersRef = useRef<number[]>([]);
+  useEffect(() => {
+    return () => {
+      for (const timer of exportRevokeTimersRef.current) window.clearTimeout(timer);
+      exportRevokeTimersRef.current = [];
+    };
+  }, []);
   const toggleComments = useCallback((): void => {
     if (commentsOpen) sideRail?.close();
     else showPane('comments');
@@ -407,6 +464,7 @@ export function ArtifactPage({ me }: ArtifactPageProps) {
   const loader = useViewerLoader({
     slug,
     requestedVersion,
+    userKey: me?.user?.id ?? me?.user?.email ?? null,
     revoked,
     refs,
     doc,
@@ -448,12 +506,12 @@ export function ArtifactPage({ me }: ArtifactPageProps) {
     refreshAfterReconnect,
   } = editorActions;
 
-  const canSubscribeEvents = Boolean(me?.authenticated || artifact?.public);
-  const { agentProgress, preview } = useArtifactLiveEvents({
+  const canSubscribeEvents = Boolean(!error && (me?.authenticated || artifact?.public));
+  const { agentProgress, preview: livePreview } = useArtifactLiveEvents({
     slug,
     enabled: canSubscribeEvents,
     previewVersion: isCollab && me?.authenticated && artifact?.role && artifact.slug === slug &&
-      requestedVersion === undefined && !editing && !rawOpen && !error && !revoked
+      requestedVersion === undefined && !error && !revoked
       ? version?.version ?? null : null,
     refs,
     setLiveVersion: history.setLiveVersion,
@@ -474,6 +532,52 @@ export function ArtifactPage({ me }: ArtifactPageProps) {
     onReconnected: refreshAfterReconnect,
     announce,
   });
+  // Editing/raw-pane toggles hide the in-progress preview without rebuilding the SSE/preview poll.
+  const preview = editing || rawOpen ? null : livePreview;
+
+  // Heavy derived render state stays memoized before the early error/loading returns so hook
+  // order is stable and typing in a large JSON draft does not rewalk trees or reparse source.
+  const deferredDraft = useDeferredValue(draft);
+  const draftJsonError = useMemo(() => {
+    if (version?.type !== 'application/json' || (!editing && !rawOpen)) return null;
+    if (deferredDraft === (version.content ?? '')) return null;
+    return jsonDraftError(deferredDraft);
+  }, [version?.type, version?.content, editing, rawOpen, deferredDraft]);
+  const folderOptions = useMemo(() => {
+    const byId = new Map(folders.map((folder) => [folder.id, folder]));
+    const pathFor = (folder: FolderView): string => {
+      const parts = [folder.name];
+      let cursor = folder.parent_id;
+      let guard = 0;
+      while (cursor && guard < 32) {
+        const parent = byId.get(cursor);
+        if (!parent) break;
+        parts.unshift(parent.name);
+        cursor = parent.parent_id;
+        guard += 1;
+      }
+      return parts.join(' / ');
+    };
+    return folders
+      .map((folder) => ({ id: folder.id, label: pathFor(folder) }))
+      .sort((a, b) => a.label.localeCompare(b.label, undefined, { sensitivity: 'base' }));
+  }, [folders]);
+  const openCommentsCount = useMemo(
+    () => allComments.filter((comment) => comment.resolved_at === null).length,
+    [allComments],
+  );
+  const needsCommentReply = useMemo(
+    () => hasUnansweredCommentActivity(allComments, me?.user?.email),
+    [allComments, me?.user?.email],
+  );
+  const historyPrompt = useMemo(() => {
+    if (!artifact || !version) return '';
+    return continueInAgentPrompt({
+      slug: artifact.slug,
+      url: `${window.location.origin}/a/${artifact.slug}`,
+      version: version.version,
+    });
+  }, [artifact, version]);
 
   // Page-owned state resets on navigation. The loader separately drops every viewer read and
   // clears the document, draft, history, and review targets, so an old dialog or selection can
@@ -553,6 +657,8 @@ export function ArtifactPage({ me }: ArtifactPageProps) {
     const onKeyDown = (event: KeyboardEvent): void => {
       if (isTypingTarget(event.target)) return;
       if (event.metaKey || event.ctrlKey || event.altKey) return;
+      const dialogOpen = document.querySelector('[role="dialog"]') !== null;
+      if (dialogOpen && event.key !== 'Escape') return;
       switch (event.key) {
         case 'f':
           event.preventDefault();
@@ -577,7 +683,7 @@ export function ArtifactPage({ me }: ArtifactPageProps) {
           break;
         case 'Escape':
           // Esc first dismisses open dialogs; only then exits focus mode.
-          if (focusMode && !document.querySelector('[role="dialog"]')) {
+          if (focusMode && !dialogOpen) {
             exitFocusMode();
           }
           break;
@@ -587,7 +693,7 @@ export function ArtifactPage({ me }: ArtifactPageProps) {
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [artifact, version, commentsOpen, toggleComments, canEdit, isEditableType, editing, focusMode, exitFocusMode, exitEditMode, setEditing]);
+  }, [artifact, version, toggleComments, canEdit, isEditableType, editing, focusMode, exitFocusMode, exitEditMode, setEditing]);
 
   /* Escape leaves an in-page Review/Share view, unless a dialog or menu inside it is open.
      Declared before the page's early returns so the hook order never changes. */
@@ -679,7 +785,7 @@ export function ArtifactPage({ me }: ArtifactPageProps) {
     if (!artifact) return;
     try {
       const result = await api.fork(artifact.slug);
-      window.location.assign(`/a/${result.slug}`);
+      navigate(`/a/${result.slug}`);
     } catch (err) {
       toast({ title: err instanceof ApiError ? err.message : 'Could not fork this artifact.', tone: 'danger' });
     }
@@ -690,7 +796,7 @@ export function ArtifactPage({ me }: ArtifactPageProps) {
     if (!artifact) return;
     try {
       const result = await api.duplicateArtifact(artifact.slug);
-      window.location.assign(`/a/${result.slug}`);
+      navigate(`/a/${result.slug}`);
     } catch (err) {
       toast({ title: err instanceof ApiError ? err.message : 'Could not duplicate this artifact.', tone: 'danger' });
     }
@@ -730,12 +836,21 @@ export function ArtifactPage({ me }: ArtifactPageProps) {
     liveAnchor(type, slideIndexHint) ?? lastAnchorRef.current;
 
   useEffect(() => {
-    const onSelectionChange = (): void => {
+    let frame: number | null = null;
+    const measure = (): void => {
+      frame = null;
       const anchor = liveAnchor(version?.type);
       if (anchor) lastAnchorRef.current = anchor;
     };
+    const onSelectionChange = (): void => {
+      if (frame !== null) return;
+      frame = window.requestAnimationFrame(measure);
+    };
     document.addEventListener('selectionchange', onSelectionChange);
-    return () => document.removeEventListener('selectionchange', onSelectionChange);
+    return () => {
+      document.removeEventListener('selectionchange', onSelectionChange);
+      if (frame !== null) window.cancelAnimationFrame(frame);
+    };
   }, [liveAnchor, version?.type]);
 
   const jump = (anchor: CommentAnchorView): void => {
@@ -860,7 +975,11 @@ export function ArtifactPage({ me }: ArtifactPageProps) {
       document.body.appendChild(anchor);
       anchor.click();
       anchor.remove();
-      window.setTimeout(() => URL.revokeObjectURL(url), 10_000);
+      const timer = window.setTimeout(() => {
+        URL.revokeObjectURL(url);
+        exportRevokeTimersRef.current = exportRevokeTimersRef.current.filter((entry) => entry !== timer);
+      }, 10_000);
+      exportRevokeTimersRef.current.push(timer);
       toast({ title: `Exported ${filename}.`, tone: 'success' });
       announce(`Exported ${filename}.`);
     } catch (err) {
@@ -1061,15 +1180,19 @@ export function ArtifactPage({ me }: ArtifactPageProps) {
   useLayoutEffect(() => {
     const shell = shellRef.current;
     if (!shell) return;
+    let previousTop: number | null = null;
     const measure = (): void => {
       const top = Math.max(0, Math.round(shell.getBoundingClientRect().top + window.scrollY));
+      if (previousTop === top) return;
+      previousTop = top;
       shell.style.setProperty('--workspace-top', `${top}px`);
     };
     measure();
-    const header = document.querySelector('[data-app-header]');
     const observer = typeof ResizeObserver === 'undefined' ? null : new ResizeObserver(measure);
+    const header = document.querySelector<HTMLElement>('[data-app-header]');
     if (header) observer?.observe(header);
-    observer?.observe(document.body);
+    const toolbar = document.querySelector<HTMLElement>('[data-artifact-toolbar]');
+    if (toolbar && toolbar !== header) observer?.observe(toolbar);
     window.addEventListener('resize', measure);
     return () => {
       observer?.disconnect();
@@ -1115,14 +1238,15 @@ export function ArtifactPage({ me }: ArtifactPageProps) {
   const rawSourceUnsupported = version.content === null && version.files !== null;
   const isInlineEditable = isCollab || version.type === 'text/csv' || isSourceEditable;
   // JSON drafts must parse before they can be saved (line/column shown in the editor).
-  const draftJsonError =
-    version.type === 'application/json' && (editing || rawOpen) && draft !== (version.content ?? '')
-      ? jsonDraftError(draft)
-      : null;
   const guardedSave = (): void => {
-    if (draftJsonError) {
+    const jsonError =
+      draftJsonError ??
+      (version.type === 'application/json' && (editing || rawOpen) && draft !== (version.content ?? '')
+        ? jsonDraftError(draft)
+        : null);
+    if (jsonError) {
       toast({
-        title: `Fix the JSON first: line ${draftJsonError.line}, column ${draftJsonError.column}.`,
+        title: `Fix the JSON first: line ${jsonError.line}, column ${jsonError.column}.`,
         tone: 'warning',
       });
       return;
@@ -1139,25 +1263,6 @@ export function ArtifactPage({ me }: ArtifactPageProps) {
   };
 
   const folderName = folders.find((folder) => folder.id === artifact.folder_id)?.name ?? null;
-  const folderOptions = (() => {
-    const byId = new Map(folders.map((folder) => [folder.id, folder]));
-    const pathFor = (folder: FolderView): string => {
-      const parts = [folder.name];
-      let cursor = folder.parent_id;
-      let guard = 0;
-      while (cursor && guard < 32) {
-        const parent = byId.get(cursor);
-        if (!parent) break;
-        parts.unshift(parent.name);
-        cursor = parent.parent_id;
-        guard += 1;
-      }
-      return parts.join(' / ');
-    };
-    return folders
-      .map((folder) => ({ id: folder.id, label: pathFor(folder) }))
-      .sort((a, b) => a.label.localeCompare(b.label, undefined, { sensitivity: 'base' }));
-  })();
 
   const deleteCurrentArtifact = async (): Promise<void> => {
     if (!artifact.owned || deleting) return;
@@ -1179,9 +1284,6 @@ export function ArtifactPage({ me }: ArtifactPageProps) {
     }
   };
 
-  const openCommentsCount = allComments.filter((comment) => comment.resolved_at === null).length;
-  const needsCommentReply = hasUnansweredCommentActivity(allComments, me?.user?.email);
-
   /* In-page Review / Share views replace the canvas; both keep the artifact header. */
   const reviewPrimary = proposalCount > 0 && canReview;
   const reviewViewOpen = proposalsOpen && !artifact.public;
@@ -1191,12 +1293,6 @@ export function ArtifactPage({ me }: ArtifactPageProps) {
     (latest, proposal) => (latest === null || proposal.created_at > latest.created_at ? proposal : latest),
     null,
   );
-  const historyPrompt = continueInAgentPrompt({
-    slug: artifact.slug,
-    url: `${window.location.origin}/a/${artifact.slug}`,
-    version: version.version,
-  });
-
   /** "View" and Escape both return from an in-page view to the artifact itself. */
   const closeInPageView = (): void => {
     setProposalsOpen(false);
@@ -1674,7 +1770,7 @@ export function ArtifactPage({ me }: ArtifactPageProps) {
                   <DropdownMenu.Item
                     key={option.version}
                     onSelect={() => {
-                      if (!active) window.location.assign(`/a/${artifact.slug}/v/${option.version}`);
+                      if (!active) navigate(`/a/${artifact.slug}/v/${option.version}`);
                     }}
                     data-testid={`version-option-${option.version}`}
                     className="flex cursor-pointer items-start justify-between gap-2 px-2.5 py-1.5 text-xs text-[var(--color-ink)] outline-none data-[highlighted]:bg-[var(--color-surface-hover)]"
@@ -1827,8 +1923,7 @@ export function ArtifactPage({ me }: ArtifactPageProps) {
                       agentProgress={Object.values(agentProgress)}
                       onChange={() => {
                         lastAnchorRef.current = null;
-                        if (isBoard) void refreshCommentsOnly(artifact.slug);
-                        else void load();
+                        void refreshCommentsOnly(artifact.slug);
                       }}
                     />
                   </Suspense>
@@ -2041,44 +2136,46 @@ export function ArtifactPage({ me }: ArtifactPageProps) {
             right={
               <div ref={viewerRef} data-artifact-canvas className="workspace-canvas" data-testid="artifact-canvas">
                 {checksPanel ?? (
-                  <ViewerSwitch
-                    artifact={artifact}
-                    version={isCollab && !editing ? { ...version, content: draft } : version}
-                    url={`${window.location.origin}/a/${artifact.slug}`}
-                    maxDownloadBytes={MAX_DOWNLOAD_BYTES}
-                    editing={isBoard ? Boolean(canEdit && !isHistoricalVersion) : editing}
-                    draftContent={draft}
-                    comments={allComments}
-                    canComment={Boolean(canComment)}
-                    onCommentPosted={isBoard ? () => void refreshCommentsOnly(artifact.slug) : () => void load()}
-                    saveState={saveState}
-                    agentProgress={Object.values(agentProgress)}
-                    canReact={!artifact.public}
-                    canCancelAnyRun={canCancelAnyRun}
-                    currentUserEmail={me?.user?.email}
-                    showSandboxStatus={showDetailsBar}
-                    onSandboxSelection={handleSandboxSelection}
-                    onRegisterSnapshot={handleRegisterSnapshot}
-                    renderDoc={viewerDoc}
-                    onAppearance={setAppBackground}
-                    onSaveShortcut={canEdit && editing ? guardedSave : undefined}
-                    onEditContent={isBoard ? saveBoardInstant : (next) => setDraft(next)}
-                    collab={
-                      isCollab && editing && me?.authenticated
-                        ? {
-                            editable: Boolean(canEdit),
-                            user: collabUser,
-                            onAccessRevoked: () => setRevoked(true),
-                            onReadOnly: () => toast({ title: 'An owner downgraded your role; this session is read-only now.', tone: 'warning' }),
-                            onSelectionChange: handleSelectionChange,
-                            onCommentPosted: () => void load(),
-                            onSave: () => void saveNamedVersion(),
-                            saving: snapshotState === 'saving',
-                            onDone: exitEditMode,
-                          }
-                        : undefined
-                    }
-                  />
+                  <ViewerErrorBoundary key={`${slug}:${version?.version}`}>
+                    <ViewerSwitch
+                      artifact={artifact}
+                      version={isCollab && !editing ? { ...version, content: draft } : version}
+                      url={`${window.location.origin}/a/${artifact.slug}`}
+                      maxDownloadBytes={MAX_DOWNLOAD_BYTES}
+                      editing={isBoard ? Boolean(canEdit && !isHistoricalVersion) : editing}
+                      draftContent={draft}
+                      comments={allComments}
+                      canComment={Boolean(canComment)}
+                      onCommentPosted={() => void refreshCommentsOnly(artifact.slug)}
+                      saveState={saveState}
+                      agentProgress={Object.values(agentProgress)}
+                      canReact={!artifact.public}
+                      canCancelAnyRun={canCancelAnyRun}
+                      currentUserEmail={me?.user?.email}
+                      showSandboxStatus={showDetailsBar}
+                      onSandboxSelection={handleSandboxSelection}
+                      onRegisterSnapshot={handleRegisterSnapshot}
+                      renderDoc={viewerDoc}
+                      onAppearance={setAppBackground}
+                      onSaveShortcut={canEdit && editing ? guardedSave : undefined}
+                      onEditContent={isBoard ? saveBoardInstant : (next) => setDraft(next)}
+                      collab={
+                        isCollab && editing && me?.authenticated
+                          ? {
+                              editable: Boolean(canEdit),
+                              user: collabUser,
+                              onAccessRevoked: () => setRevoked(true),
+                              onReadOnly: () => toast({ title: 'An owner downgraded your role; this session is read-only now.', tone: 'warning' }),
+                              onSelectionChange: handleSelectionChange,
+                              onCommentPosted: () => void refreshCommentsOnly(artifact.slug),
+                              onSave: () => void saveNamedVersion(),
+                              saving: snapshotState === 'saving',
+                              onDone: exitEditMode,
+                            }
+                          : undefined
+                      }
+                    />
+                  </ViewerErrorBoundary>
                 )}
               </div>
             }
@@ -2090,44 +2187,46 @@ export function ArtifactPage({ me }: ArtifactPageProps) {
             <p className="px-3 py-1 text-xs text-[var(--color-muted)]" data-print-hide>Live edits · not yet published as a version</p>
           ) : null}
           {checksPanel ?? (
-            <ViewerSwitch
-              artifact={artifact}
-              version={preview === null ? version : { ...version, content: preview }}
-              url={`${window.location.origin}/a/${artifact.slug}`}
-              maxDownloadBytes={MAX_DOWNLOAD_BYTES}
-              editing={isBoard ? Boolean(canEdit && !isHistoricalVersion) : editing}
-              draftContent={draft}
-              comments={allComments}
-              canComment={Boolean(canComment)}
-              onCommentPosted={isBoard ? () => void refreshCommentsOnly(artifact.slug) : () => void load()}
-              saveState={saveState}
-              agentProgress={Object.values(agentProgress)}
-              canReact={!artifact.public}
-              canCancelAnyRun={canCancelAnyRun}
-              currentUserEmail={me?.user?.email}
-              showSandboxStatus={showDetailsBar}
-              onSandboxSelection={handleSandboxSelection}
-              onRegisterSnapshot={handleRegisterSnapshot}
-              renderDoc={viewerDoc}
-              onAppearance={setAppBackground}
-              onSaveShortcut={canEdit && editing ? guardedSave : undefined}
-              onEditContent={isBoard ? saveBoardInstant : (next) => setDraft(next)}
-              collab={
-                isCollab && editing && me?.authenticated
-                  ? {
-                      editable: Boolean(canEdit),
-                      user: collabUser,
-                      onAccessRevoked: () => setRevoked(true),
-                      onReadOnly: () => toast({ title: 'An owner downgraded your role; this session is read-only now.', tone: 'warning' }),
-                      onSelectionChange: handleSelectionChange,
-                      onCommentPosted: () => void load(),
-                      onSave: () => void saveNamedVersion(),
-                      saving: snapshotState === 'saving',
-                      onDone: exitEditMode,
-                    }
-                  : undefined
-              }
-            />
+            <ViewerErrorBoundary key={`${slug}:${version?.version}`}>
+              <ViewerSwitch
+                artifact={artifact}
+                version={preview === null ? version : { ...version, content: preview }}
+                url={`${window.location.origin}/a/${artifact.slug}`}
+                maxDownloadBytes={MAX_DOWNLOAD_BYTES}
+                editing={isBoard ? Boolean(canEdit && !isHistoricalVersion) : editing}
+                draftContent={draft}
+                comments={allComments}
+                canComment={Boolean(canComment)}
+                onCommentPosted={() => void refreshCommentsOnly(artifact.slug)}
+                saveState={saveState}
+                agentProgress={Object.values(agentProgress)}
+                canReact={!artifact.public}
+                canCancelAnyRun={canCancelAnyRun}
+                currentUserEmail={me?.user?.email}
+                showSandboxStatus={showDetailsBar}
+                onSandboxSelection={handleSandboxSelection}
+                onRegisterSnapshot={handleRegisterSnapshot}
+                renderDoc={viewerDoc}
+                onAppearance={setAppBackground}
+                onSaveShortcut={canEdit && editing ? guardedSave : undefined}
+                onEditContent={isBoard ? saveBoardInstant : (next) => setDraft(next)}
+                collab={
+                  isCollab && editing && me?.authenticated
+                    ? {
+                        editable: Boolean(canEdit),
+                        user: collabUser,
+                        onAccessRevoked: () => setRevoked(true),
+                        onReadOnly: () => toast({ title: 'An owner downgraded your role; this session is read-only now.', tone: 'warning' }),
+                        onSelectionChange: handleSelectionChange,
+                        onCommentPosted: () => void refreshCommentsOnly(artifact.slug),
+                        onSave: () => void saveNamedVersion(),
+                        saving: snapshotState === 'saving',
+                        onDone: exitEditMode,
+                      }
+                    : undefined
+                }
+              />
+            </ViewerErrorBoundary>
           )}
         </div>
         )}
@@ -2193,8 +2292,7 @@ export function ArtifactPage({ me }: ArtifactPageProps) {
                     focusCommentId={focusCommentId}
                     onChange={() => {
                       lastAnchorRef.current = null;
-                      if (isBoard) void refreshCommentsOnly(artifact.slug);
-                      else void load();
+                      void refreshCommentsOnly(artifact.slug);
                     }}
                     getAnchor={() => currentAnchor(version.type)}
                     onJump={jump}
@@ -2217,6 +2315,7 @@ export function ArtifactPage({ me }: ArtifactPageProps) {
         <Dialog.Portal>
           <Dialog.Overlay className="curio-overlay-in fixed inset-0 z-40 bg-black/30" />
           <Dialog.Content
+            {...pendingEditFocus}
             aria-labelledby="pending-edits-heading"
             data-testid="pending-edits"
             className="curio-drawer-in-right curio-overlay-shadow fixed inset-y-0 right-0 z-50 flex w-[min(28rem,100vw)] flex-col border-l border-[var(--color-line-strong)] bg-[var(--color-surface)] text-sm text-[var(--color-ink)] outline-none"
@@ -2398,6 +2497,7 @@ export function ArtifactPage({ me }: ArtifactPageProps) {
         <Dialog.Portal>
           <Dialog.Overlay className="fixed inset-0 z-40 bg-black/40" />
           <Dialog.Content
+            {...unsavedEditsFocus}
             data-testid="unsaved-edits-dialog"
             className="curio-overlay-shadow fixed left-1/2 top-1/2 z-50 w-[min(28rem,calc(100vw-2rem))] -translate-x-1/2 -translate-y-1/2 border border-[var(--color-line-strong)] bg-[var(--color-surface)] p-5 text-sm text-[var(--color-ink)] outline-none"
           >
@@ -2455,6 +2555,7 @@ export function ArtifactPage({ me }: ArtifactPageProps) {
         <Dialog.Portal>
           <Dialog.Overlay className="fixed inset-0 z-40 bg-black/40" />
           <Dialog.Content
+            {...deleteArtifactFocus}
             data-testid="delete-artifact-dialog"
             className="curio-overlay-shadow fixed left-1/2 top-1/2 z-50 w-[min(28rem,calc(100vw-2rem))] -translate-x-1/2 -translate-y-1/2 border border-[var(--color-line-strong)] bg-[var(--color-surface)] p-5 text-sm text-[var(--color-ink)] outline-none"
           >
@@ -2522,6 +2623,7 @@ export function ArtifactPage({ me }: ArtifactPageProps) {
             artifact={artifact}
             version={version}
             folders={folders}
+            renderMode={viewerDoc?.mode ?? null}
             onMoveToFolder={(folderId) => void moveToFolder(folderId)}
             onRefreshChanged={() => {
               void api
