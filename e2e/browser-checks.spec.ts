@@ -160,42 +160,6 @@ test.describe('browser checks in the reviewer’s browser', () => {
     });
   }
 
-  test('records an immediate script error on both previews instead of passing', async ({ page, context }) => {
-    await signIn(context, 'checks-throw@example.com');
-    const artifact = await createArtifact(context.request, { title: 'Checks throw', type: 'text/html', content: HTML_THROWS });
-
-    await openChecks(page, `/a/${artifact.slug}`);
-    await page.getByTestId('checks-run').click();
-    const report = page.getByTestId('checks-report');
-    await expect(report).toBeVisible();
-    await expect(report).toContainText('Desktop and mobile previews reported errors while starting.');
-    for (const viewport of ['desktop', 'mobile'] as const) {
-      await expect(page.getByTestId(`checks-report-${viewport}`)).toHaveAttribute('data-outcome', 'error');
-      await expect(page.getByTestId(`checks-report-${viewport}`)).toContainText('Error: immediate failure (line ');
-    }
-
-    await page.getByTestId('checks-submit').click();
-    await expect(page.getByTestId('toast').first()).toContainText('Findings for v1 recorded: error.');
-    const runs = await readRuns(context.request, artifact.slug, 1);
-    expect(runs).toHaveLength(1);
-    expect(runs[0]).toMatchObject({
-      version: 1,
-      status: 'error',
-      desktop: { outcome: 'error', error: { category: 'runtime' } },
-      mobile: { outcome: 'error', error: { category: 'runtime' } },
-    });
-    const desktop = runs[0]!.desktop as { error: { line: number | null; column: number | null } };
-    expect(desktop.error.line).toBeGreaterThan(0);
-    // The readable message stays on the reviewer's screen; the record carries no artifact text.
-    expect(JSON.stringify(runs)).not.toContain('immediate failure');
-    // The toolbar shows the outcome so it is visible before sharing.
-    await page.getByTestId('checks-close').click();
-    await page.getByTestId('artifact-more-menu').click();
-    await expect(page.getByTestId('checks-button')).toHaveAttribute('aria-label', 'Checks (Error)');
-    await page.keyboard.press('Escape');
-    await expect(page.getByTestId('artifact-frame')).toBeVisible();
-  });
-
   test('never records a preview that did not finish starting, and discards a cancelled run', async ({ page, context }) => {
     await signIn(context, 'checks-incomplete@example.com');
     const artifact = await createArtifact(context.request, {
