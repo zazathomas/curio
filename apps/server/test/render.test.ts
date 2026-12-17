@@ -271,7 +271,7 @@ describe('vendored library subresource integrity (RD-4)', () => {
         expect(res.status).toBe(200);
         const html = (res.body as { html: string }).html;
 
-        expect(html).toContain(`<script src="http://localhost:3000/vendor/tailwind-browser.js" integrity="${TAILWIND_SRI}" crossorigin="anonymous"></script>`);
+        expect(html).toContain(`<script defer src="http://localhost:3000/vendor/tailwind-browser.js" integrity="${TAILWIND_SRI}" crossorigin="anonymous"></script>`);
         // Import map integrity dictionary keys are the resolved absolute URLs (HTML spec).
         expect(html).toContain('"integrity"');
         expect(html).toContain(`"http://localhost:3000/vendor/react-stack.js":"${REACT_SRI}"`);

@@ -593,9 +593,6 @@ export function fetchThumbnailRenderDoc(
   return request;
 }
 
-/** Max time to keep a sandbox thumbnail hidden before revealing it if `load` stalls. */
-const SANDBOX_THUMB_REVEAL_FALLBACK_MS = 1500;
-
 /**
  * The running app, scaled: the same opaque `sandbox="allow-scripts"` frame and opaque-origin
  * MessageChannel transport as the viewer, with zero capabilities, so storage, AI and connectors
@@ -644,43 +641,33 @@ const SandboxThumb = memo(function SandboxThumb({
     const frame = frameRef.current;
     if (!frame || !doc) return;
     setReady(false);
-    const fallbackTimer = window.setTimeout(() => setReady(true), SANDBOX_THUMB_REVEAL_FALLBACK_MS);
     const handle = connectBridge(frame, {
       srcdoc: doc.mode === 'srcdoc' ? doc.html : undefined,
       capabilities: [],
       maxDownloadBytes: 0,
       slug: doc.slug,
       version: doc.version,
-      onReady: () => {
-        window.clearTimeout(fallbackTimer);
-        setReady(true);
-      },
+      onReady: () => setReady(true),
       onOpenLink: () => undefined,
       onAppearance: (background) => onAppearanceRef.current?.(background),
     });
-    return () => {
-      window.clearTimeout(fallbackTimer);
-      handle.dispose();
-    };
+    return () => handle.dispose();
   }, [doc]);
   if (failed || !doc) return <div className={`live-thumb__app-placeholder${failed ? '' : ' skeleton'}`} />;
   return (
-    <>
-      {!ready ? <div className="live-thumb__app-placeholder skeleton" /> : null}
-      <ScaledPage width={APP_WIDTH} className="live-thumb__viewport--app">
-        <iframe
-          ref={frameRef}
-          title=""
-          aria-hidden="true"
-          tabIndex={-1}
-          sandbox="allow-scripts"
-          referrerPolicy="no-referrer"
-          src={doc.mode === 'origin' ? doc.src : SRCDOC_HOST_PATH}
-          className={`live-thumb__frame${ready ? ' is-ready' : ''}`}
-          style={{ width: APP_WIDTH, height: APP_HEIGHT }}
-        />
-      </ScaledPage>
-    </>
+    <ScaledPage width={APP_WIDTH} className="live-thumb__viewport--app">
+      <iframe
+        ref={frameRef}
+        title=""
+        aria-hidden="true"
+        tabIndex={-1}
+        sandbox="allow-scripts"
+        referrerPolicy="no-referrer"
+        src={doc.mode === 'origin' ? doc.src : SRCDOC_HOST_PATH}
+        className={`live-thumb__frame${ready ? '' : ' sandbox-loading'}`}
+        style={{ width: APP_WIDTH, height: APP_HEIGHT }}
+      />
+    </ScaledPage>
   );
 });
 

@@ -995,6 +995,13 @@ input[type='checkbox']:disabled {
   }
 }
 
+/* Paint behind, never over, a progressively rendering sandbox. Keep the backing
+ * light for transparent pages that rely on the browser's default black text. */
+iframe.sandbox-loading {
+  background: linear-gradient(90deg, transparent, var(--color-accent, #64748b), transparent)
+    top center / 100% 4px no-repeat, #f1f3f6;
+}
+
 /*
  * Loading skeletons (UI-UX U1): subtle pulse; the global reduced-motion rule below
  * stops the animation for people who ask for less motion.

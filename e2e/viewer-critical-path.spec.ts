@@ -1,5 +1,5 @@
-import { expect, test, type Request } from '@playwright/test';
-import { APP_ORIGIN, closeArtifactMenu, createArtifact, expectArtifactMenuEntry, signIn } from './helpers';
+import { expect, test, type Locator, type Request } from '@playwright/test';
+import { APP_ORIGIN, blockExternal, closeArtifactMenu, createArtifact, expectArtifactMenuEntry, signIn } from './helpers';
 
 /**
  * Viewer critical path: an executable artifact paints from the lightweight descriptor
@@ -32,6 +32,38 @@ async function publish(
 }
 
 test.describe('viewer critical path', () => {
+  test('grid and viewer show static content before the sandbox finishes loading', async ({ page, context }) => {
+    await signIn(context, 'progressive-paint@example.com');
+    const artifact = await createArtifact(context.request, {
+      title: 'Progressive paint', type: 'text/html', content: HTML_ONE,
+    });
+    await blockExternal(page, []);
+    let release!: () => void;
+    const pending = new Promise<void>((resolve) => { release = resolve; });
+    await page.route('**/vendor/tailwind-browser.js', async (route) => {
+      await pending;
+      await route.continue();
+    });
+    try {
+      await page.goto('/', { waitUntil: 'domcontentloaded' });
+      const card = page.getByTestId(`artifact-card-${artifact.slug}`);
+      const expectProgressivePaint = async (frame: Locator): Promise<void> => {
+        await expect(frame).toHaveAttribute('sandbox', 'allow-scripts');
+        const host = frame.contentFrame();
+        const content = (await frame.getAttribute('src')) === '/sandbox/srcdoc-host' ? host.frameLocator('iframe') : host;
+        await expect(content.getByTestId('viewer-marker')).toBeVisible();
+        await expect(frame).toHaveCSS('opacity', '1');
+        await expect(frame).toHaveClass(/sandbox-loading/);
+      };
+      await expectProgressivePaint(card.locator('iframe'));
+      await card.locator('a.filecard-link').click();
+      await expectProgressivePaint(page.getByTestId('artifact-frame'));
+    } finally {
+      release();
+    }
+    await expect(page.getByTestId('artifact-frame')).not.toHaveClass(/sandbox-loading/);
+  });
+
   test('HTML paints while comments and history are blocked, from metadata plus one exact render document', async ({ page, context }) => {
     await signIn(context, 'viewer-fast-html@example.com');
     const artifact = await createArtifact(context.request, {

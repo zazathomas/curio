@@ -1178,7 +1178,7 @@ export interface ShellOptions {
   preloadReactApp?: boolean | undefined;
   /** Additional vendored module paths imported by the compiled bundle to modulepreload in parallel. */
   preloadVendorPaths?: readonly string[] | undefined;
-  /** Defer `/vendor/tailwind-browser.js` when the body mounts asynchronously (React shell). */
+  /** Let static HTML and React shells parse while the Tailwind runtime downloads. */
   deferTailwind?: boolean | undefined;
   /** Use the minimal read-only thumbnail bootstrap (ready + appearance only). */
   thumbnail?: boolean | undefined;
@@ -1316,6 +1316,13 @@ ${headCommon(reactOptions)}
   body { margin: 0; font-family: ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif; }
   #root { min-height: 100%; }
 </style>
+<style id="curio-app-loading">
+  /* Keep the root empty for startup checks while the module graph downloads. */
+  #root:empty {
+    background: linear-gradient(#dce2ea 0 0) 5vw 6vh / 34% 1.5rem no-repeat,
+      linear-gradient(#e6ebf1 0 0) 5vw 16vh / 78% 0.8rem no-repeat, #f5f7fa;
+  }
+</style>
 </head>
 <body>
 <div id="root"></div>
@@ -1323,6 +1330,7 @@ ${headCommon(reactOptions)}
   import React from 'react';
   import { createRoot } from 'react-dom/client';
   import App from ${JSON.stringify(options.appUrl)};
+  document.getElementById('curio-app-loading')?.remove();
   const container = document.getElementById('root');
   const element = typeof App === 'function' || (App && typeof App === 'object') ? React.createElement(App) : null;
   createRoot(container).render(
@@ -1416,7 +1424,9 @@ function hasOnlyPrologueBefore(prefix: string): boolean {
  * preserving their markup, CSS and scripts.
  */
 export function buildHtmlDocument(options: ShellOptions, userHtml: string): string {
-  const head = headCommon(options);
+  // Static pages can paint while the Tailwind runtime downloads. Preserve parser order
+  // for authored scripts that may measure Tailwind styles during initialisation.
+  const head = headCommon({ ...options, deferTailwind: options.deferTailwind ?? !/<script\b/i.test(userHtml) });
   const html = userHtml.slice();
   const headTag = findRealOpenTag(html, 'head');
   if (headTag && hasOnlyPrologueBefore(html.slice(0, headTag.start))) {
