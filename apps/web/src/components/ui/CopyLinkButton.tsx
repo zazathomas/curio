@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
-import { Check, Link2 } from 'lucide-react';
+import { Link2 } from 'lucide-react';
 import { copyToClipboard } from '../../lib/handoff';
+import { AnimatedCheckIcon } from './MotionPrimitives';
 
 /**
  * Copies a deep link to the current view. By default it copies the address bar as it is right
@@ -44,7 +45,7 @@ export function CopyLinkButton({
       data-state={state}
       data-testid={testId}
     >
-      {state === 'copied' ? <Check aria-hidden="true" /> : <Link2 aria-hidden="true" />}
+      {state === 'copied' ? <AnimatedCheckIcon /> : <Link2 aria-hidden="true" />}
       {compact ? null : <span>{text}</span>}
       <span className="sr-only" role="status" aria-live="polite">
         {state === 'copied' ? 'Link copied to clipboard' : ''}

@@ -118,13 +118,13 @@ test.describe('Refined library at 390, 1024 and 1440', () => {
       expect(new Set(boxes.slice(0, columns).map((box) => Math.round(box.width))).size).toBe(1);
       if (columns > 1) expect(boxes[0]!.x).toBeLessThan(boxes[1]!.x);
 
-      // The cards carry the design geometry: 7px corners and a 2.12:1 artwork band.
+      // The cards carry the Tactile Precision geometry: 7px corners and a proportional 1.85:1 / 2.1:1 artwork band.
       const design = await cards.first().evaluate((node) => ({
         radius: getComputedStyle(node).borderRadius,
         artwork: getComputedStyle(node.querySelector('.library-artwork')!).aspectRatio,
       }));
       expect(design.radius).toBe('7px');
-      expect(design.artwork).toBe(columns === 1 ? '2.45 / 1' : '2.12 / 1');
+      expect(design.artwork).toBe(columns === 1 ? '2.1 / 1' : '1.85 / 1');
 
       // Decorative artwork is type-specific and painted from summary data.
       const artwork = page.getByTestId('artifact-artwork');
@@ -321,23 +321,46 @@ test.describe('Refined library at 390, 1024 and 1440', () => {
     await expect(page.getByRole('group', { name: 'Filter by scope' })).toBeVisible();
     await page.keyboard.press('Escape');
 
-    // Card title, type/version line, and folder badge align on the same 16px left edge, and
-    // each dynamic HTML thumbnail previews real content from the artifact.
+    // Card title and type pill align on the same 12px left edge, folder & star sit on the
+    // bottom-right meta row keeping the card compact, and type filter chips filter the grid.
+    const typeChips = page.getByTestId('library-type-chips');
+    await expect(typeChips).toBeVisible();
+    await expect(typeChips.getByRole('button', { name: 'All types' })).toHaveAttribute('aria-pressed', 'true');
+    await expect(typeChips.getByRole('button', { name: 'Markdown' })).toBeVisible();
+    await expect(typeChips.getByRole('button', { name: 'CSV' })).toBeVisible();
+
     const card = page.getByTestId(`artifact-card-${slugs[0]}`);
     await expect(card.getByTestId('artifact-artwork')).toContainText('Release brief');
     const csvCard = page.getByTestId(`artifact-card-${slugs[1]}`);
     await expect(csvCard.getByTestId('artifact-artwork')).toContainText('name');
     await expect(csvCard.getByTestId('artifact-artwork')).toContainText('row');
     const alignment = await card.evaluate((node) => {
-      const cardLeft = node.getBoundingClientRect().left;
-      const nameLeft = node.querySelector('.filecard-name')!.getBoundingClientRect().left - cardLeft;
-      const subLeft = node.querySelector('.filecard-sub')!.getBoundingClientRect().left - cardLeft;
-      const badgeLeft = node.querySelector('.filecard-badges')!.getBoundingClientRect().left - cardLeft;
-      return { nameLeft: Math.round(nameLeft), subLeft: Math.round(subLeft), badgeLeft: Math.round(badgeLeft) };
+      const cardRect = node.getBoundingClientRect();
+      const nameRect = node.querySelector('.filecard-name')!.getBoundingClientRect();
+      const typeRect = node.querySelector('.filecard-type-pill')!.getBoundingClientRect();
+      const folderRect = node.querySelector('[data-testid="artifact-folder-badge"]')!.getBoundingClientRect();
+      const starRect = node.querySelector('.filecard-star')!.getBoundingClientRect();
+      return {
+        cardHeight: Math.round(cardRect.height),
+        nameLeft: Math.round(nameRect.left - cardRect.left),
+        typeLeft: Math.round(typeRect.left - cardRect.left),
+        folderOnRight: folderRect.left > typeRect.right,
+        starOnBottomRow: Math.abs(starRect.top + starRect.height / 2 - (typeRect.top + typeRect.height / 2)) <= 6,
+      };
     });
-    expect(alignment.nameLeft).toBeGreaterThanOrEqual(14);
-    expect(Math.abs(alignment.nameLeft - alignment.subLeft)).toBeLessThanOrEqual(1);
-    expect(Math.abs(alignment.nameLeft - alignment.badgeLeft)).toBeLessThanOrEqual(1);
+    expect(alignment.cardHeight).toBeLessThanOrEqual(310);
+    expect(alignment.nameLeft).toBeGreaterThanOrEqual(13);
+    expect(Math.abs(alignment.nameLeft - alignment.typeLeft)).toBeLessThanOrEqual(1);
+    expect(alignment.folderOnRight).toBe(true);
+    expect(alignment.starOnBottomRow).toBe(true);
+
+    // Clicking a type chip filters the grid while keeping the other workspace type chips visible.
+    await typeChips.getByRole('button', { name: 'CSV' }).click();
+    await expect(page.getByTestId(`artifact-card-${slugs[1]}`)).toBeVisible();
+    await expect(page.getByTestId(`artifact-card-${slugs[0]}`)).toHaveCount(0);
+    await expect(typeChips.getByRole('button', { name: 'Markdown' })).toBeVisible();
+    await typeChips.getByRole('button', { name: 'All types' }).click();
+    await expect(page.getByTestId(`artifact-card-${slugs[0]}`)).toBeVisible();
     await context.close();
   });
 

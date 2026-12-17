@@ -17,11 +17,70 @@
 /* ------------------------------------------------------------------ */
 
 .library-head {
+  position: sticky;
+  top: 0;
+  z-index: 20;
   display: flex;
   flex-wrap: wrap;
   align-items: flex-end;
   justify-content: space-between;
   gap: 12px 20px;
+  padding: 6px 0 12px;
+  background: color-mix(in srgb, var(--color-bg) 92%, transparent);
+  backdrop-filter: blur(10px);
+  border-bottom: 1px solid transparent;
+  transition:
+    border-color 180ms ease,
+    box-shadow 180ms ease,
+    padding 180ms ease;
+}
+
+.library-head[data-scrolled='true'] {
+  padding-top: 8px;
+  padding-bottom: 8px;
+  border-bottom-color: var(--color-line);
+  box-shadow: 0 6px 18px -12px rgb(15 23 42 / 0.16);
+}
+
+:root[data-theme='dark'] .library-head[data-scrolled='true'] {
+  box-shadow: 0 8px 22px -10px rgb(0 0 0 / 0.55);
+}
+
+.library-head[data-scrolled='true'] .library-title {
+  transform: scale(0.86);
+}
+
+@supports ((animation-timeline: scroll()) and (animation-range: 0% 100%)) {
+  @media (prefers-reduced-motion: no-preference) {
+    .library-head {
+      animation: curio-library-head-scroll linear both;
+      animation-timeline: scroll(block root);
+      animation-range: 0px 110px;
+    }
+
+    .library-head .library-title {
+      animation: curio-library-title-scroll linear both;
+      animation-timeline: scroll(block root);
+      animation-range: 0px 110px;
+    }
+  }
+}
+
+@keyframes curio-library-head-scroll {
+  from {
+    border-bottom-color: transparent;
+    box-shadow: none;
+  }
+  to {
+    border-bottom-color: var(--color-line);
+    box-shadow: 0 6px 18px -12px rgb(15 23 42 / 0.16);
+  }
+}
+
+@keyframes curio-library-title-scroll {
+  to {
+    transform: scale(0.86);
+  }
 }
 
 .library-head-text {
@@ -61,6 +120,8 @@
   line-height: 1.08;
   letter-spacing: -0.035em;
   color: var(--color-ink);
+  transform-origin: left center;
+  transition: transform 180ms ease-out;
 }
 
 .library-search {
@@ -88,6 +149,81 @@
 }
 
 /* ------------------------------------------------------------------ */
+/* Quick artifact type boxes directly below the library heading        */
+/* ------------------------------------------------------------------ */
+
+.library-page .library-type-chips {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-top: 8px;
+  padding-bottom: 2px;
+  overflow-x: auto;
+  scrollbar-width: none;
+  scroll-padding-inline: 1.75rem;
+  --fade-size: 1.75rem;
+  mask:
+    linear-gradient(black, black) no-clip subtract,
+    linear-gradient(to right, black, transparent) 0 0 / var(--fade-start) 100% no-repeat no-clip,
+    linear-gradient(to right, transparent, black) 100% 0 / var(--fade-end) 100% no-repeat no-clip;
+}
+
+.library-page .library-type-chips::-webkit-scrollbar {
+  display: none;
+}
+
+@supports ((animation-timeline: scroll()) and (animation-range: 0% 100%)) {
+  .library-page .library-type-chips {
+    animation:
+      curio-filters-fade-start linear both,
+      curio-filters-fade-end linear both;
+    animation-timeline: scroll(self inline);
+    animation-range:
+      0 var(--fade-size),
+      calc(100% - var(--fade-size)) 100%;
+  }
+}
+
+.library-page .library-type-chip {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  min-height: 27px;
+  padding: 3px 10px;
+  border: 1px solid var(--color-line);
+  border-radius: var(--radius-control);
+  background: var(--color-surface);
+  color: var(--color-muted);
+  font: inherit;
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1.25;
+  white-space: nowrap;
+  cursor: pointer;
+  transition:
+    background-color 140ms ease,
+    border-color 140ms ease,
+    color 140ms ease,
+    transform 160ms ease-out;
+}
+
+.library-page .library-type-chip:hover {
+  border-color: var(--color-line-strong);
+  color: var(--color-ink);
+}
+
+.library-page .library-type-chip:active {
+  transform: scale(0.97);
+}
+
+.library-page .library-type-chip[aria-pressed='true'] {
+  border-color: var(--color-accent);
+  background: var(--color-tint);
+  color: var(--color-accent);
+  font-weight: 600;
+}
+
+/* ------------------------------------------------------------------ */
 /* Small-screen workspace chips (the rail is a drawer below 900px)     */
 /* ------------------------------------------------------------------ */
 
@@ -98,6 +234,36 @@
   padding-bottom: 2px;
   overflow-x: auto;
   scrollbar-width: none;
+  scroll-padding-inline: 1.75rem;
+  --fade-size: 1.75rem;
+  mask:
+    linear-gradient(black, black) no-clip subtract,
+    linear-gradient(to right, black, transparent) 0 0 / var(--fade-start) 100% no-repeat no-clip,
+    linear-gradient(to right, transparent, black) 100% 0 / var(--fade-end) 100% no-repeat no-clip;
+}
+
+@supports ((animation-timeline: scroll()) and (animation-range: 0% 100%)) {
+  .library-page .filters {
+    animation:
+      curio-filters-fade-start linear both,
+      curio-filters-fade-end linear both;
+    animation-timeline: scroll(self inline);
+    animation-range:
+      0 var(--fade-size),
+      calc(100% - var(--fade-size)) 100%;
+  }
+}
+
+@keyframes curio-filters-fade-start {
+  to {
+    --fade-start: var(--fade-size);
+  }
+}
+
+@keyframes curio-filters-fade-end {
+  from {
+    --fade-end: var(--fade-size);
+  }
 }
 
 .library-page .filters::-webkit-scrollbar {
@@ -155,8 +321,8 @@
   align-items: center;
   justify-content: space-between;
   gap: 12px;
-  margin-top: 22px;
-  padding: 19px 0 16px;
+  margin-top: 14px;
+  padding: 14px 0 12px;
   border-top: 1px solid var(--color-line);
 }
 
@@ -199,6 +365,7 @@
   border: 1px solid var(--color-line-strong);
   background: var(--color-surface);
   outline: none;
+  transform-origin: top right;
 }
 
 .library-page .filter-field {
@@ -279,6 +446,7 @@
   .library-page .filter-pop {
     left: 0;
     right: auto;
+    transform-origin: top left;
   }
 }
 
@@ -361,6 +529,40 @@
   border: 1px solid var(--color-line);
   border-radius: var(--radius-card);
   background: var(--color-surface);
+  --curio-mx: 50%;
+  --curio-my: 50%;
+  --curio-stagger-step: 16ms;
+}
+
+/* Pointer-tracked 1px radial hairline border spotlight (Tactile Precision). */
+.filecard::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  padding: 1px;
+  background: radial-gradient(
+    240px circle at var(--curio-mx) var(--curio-my),
+    color-mix(in srgb, var(--color-accent) 82%, white),
+    transparent 68%
+  );
+  mask:
+    linear-gradient(#000 0 0) content-box,
+    linear-gradient(#000 0 0);
+  mask-composite: exclude;
+  opacity: 0;
+  pointer-events: none;
+  z-index: 4;
+  transition: opacity 190ms ease;
+}
+
+.filecard:hover::after,
+.filecard:focus-within::after {
+  opacity: 0.9;
+}
+
+:root[data-theme='high-contrast'] .filecard::after {
+  display: none;
 }
 
 .filecard:hover {
@@ -369,6 +571,32 @@
 
 .filecard:focus-within {
   border-color: var(--color-accent);
+}
+
+/* Subtle micro-stagger on initial card grid entry using sibling-index() + literal @supports fallback.
+   Uses opacity + geometric clip-path reveal so outer grid coordinates stay rock-steady from frame 0. */
+@media (prefers-reduced-motion: no-preference) {
+  .curio-gallery-grid > .filecard {
+    animation: curio-card-stagger 240ms cubic-bezier(0.2, 0.85, 0.25, 1) backwards;
+    animation-delay: calc(var(--sibling-index, 1) * var(--curio-stagger-step));
+  }
+
+  @supports (animation-delay: calc(sibling-index() * 0.1s)) {
+    .curio-gallery-grid > .filecard {
+      animation-delay: calc(sibling-index() * var(--curio-stagger-step));
+    }
+  }
+}
+
+@keyframes curio-card-stagger {
+  from {
+    opacity: 0.01;
+    clip-path: inset(0 0 10% 0 round var(--radius-card));
+  }
+  to {
+    opacity: 1;
+    clip-path: inset(0 0 0 0 round var(--radius-card));
+  }
 }
 
 .filecard.is-dragging,
@@ -383,7 +611,8 @@
   text-decoration: none;
 }
 
-/* Decorative artwork: a fixed 2.12:1 band, clipped by the card's 7px corners. */
+/* Decorative artwork: proportional 1.85:1 band so total card height matches curio.z3cyber.dev
+   at every viewport width while keeping all the extra height in the live preview. */
 .library-artwork {
   position: relative;
   aspect-ratio: 2.12 / 1;
@@ -395,12 +624,14 @@
 }
 
 .filecard .library-artwork {
-  border-bottom: 0;
+  aspect-ratio: 1.85 / 1;
+  height: auto;
+  border-bottom: 1px solid var(--color-line);
 }
 
 @media (width <= 540px) {
   .filecard .library-artwork {
-    aspect-ratio: 2.45 / 1;
+    aspect-ratio: 2.1 / 1;
   }
 }
 
@@ -422,7 +653,6 @@
   align-items: center;
   gap: 7px;
   min-width: 0;
-  padding-right: 30px; /* stay clear of the floating top-right star button */
 }
 
 .thumb-dots {
@@ -1519,79 +1749,182 @@
   display: none;
 }
 
-/* Name, metadata, badges and the star — aligned cleanly on a 16px horizontal grid. */
+/* Compact Tactile Precision card body: 1-line title + single meta/actions row. */
 .filecard-name {
-  display: -webkit-box;
+  display: block;
   overflow: hidden;
-  -webkit-box-orient: vertical;
-  -webkit-line-clamp: 2;
-  margin: 14px 16px 4px;
-  font-size: 16px;
-  font-weight: 650;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  width: fit-content;
+  max-width: calc(100% - 28px);
+  margin: 12px 14px 6px;
+  font-size: 14px;
+  font-weight: 600;
   line-height: 1.3;
-  letter-spacing: -0.03em;
+  letter-spacing: -0.015em;
   color: var(--color-ink);
-  overflow-wrap: anywhere;
 }
 
 .filecard-link:hover .filecard-name {
   color: var(--color-accent);
 }
 
-.library-page .filecard-sub {
-  display: block;
-  margin: 0 16px 12px;
-  font-family: var(--font-mono);
-  font-size: 12px;
-  line-height: 1.5;
-  color: var(--color-muted);
-}
-
-.filecard-badges {
+/* Floating top-left status badges over the artwork band (Review, Public, Template, Legal hold…). */
+.filecard-overlay-badges {
+  position: absolute;
+  top: 7px;
+  left: 7px;
+  right: 7px;
+  z-index: 3;
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 6px;
-  margin: 0 16px 12px;
+  gap: 4px;
+  pointer-events: none;
 }
 
-.filecard-badges > * {
+.filecard-overlay-badges > * {
+  pointer-events: auto;
+}
+
+.filecard-overlay-badges > span {
   display: inline-flex;
   align-items: center;
   gap: 4px;
   max-width: 100%;
-  padding: 2px 7px;
+  padding: 1px 6px;
+  border: 1px solid var(--color-line-strong);
+  border-radius: 3px;
+  background: color-mix(in srgb, var(--color-surface) 92%, transparent);
+  backdrop-filter: blur(8px);
+  color: var(--color-ink-soft);
+  font-family: var(--font-mono);
+  font-size: 10px;
+  font-weight: 600;
+  line-height: 1.45;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+}
+
+.filecard-overlay-badges .badge-warning {
+  border-color: var(--color-warning);
+  background: color-mix(in srgb, var(--color-warning-soft) 94%, var(--color-surface));
+  color: var(--color-warning);
+}
+
+.filecard-overlay-badges .badge-danger {
+  border-color: var(--color-danger);
+  background: color-mix(in srgb, var(--color-danger-soft) 94%, var(--color-surface));
+  color: var(--color-danger);
+}
+
+.filecard-overlay-badges .filecard-status {
+  display: inline-flex;
+  text-decoration: none;
+}
+
+.filecard-overlay-badges .status {
+  padding: 2px 6px;
+  font-size: 10.5px;
+  border: 1px solid color-mix(in srgb, var(--color-accent) 35%, transparent);
+  background: color-mix(in srgb, var(--color-surface) 92%, var(--color-tint));
+  backdrop-filter: blur(8px);
+}
+
+/* Bottom compact row: [Type box] vN · age on left; Folder + Star + ⋯ on right. */
+.filecard-meta-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  min-width: 0;
+  padding: 0 12px 11px 14px;
+}
+
+.filecard-meta-left {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  overflow: hidden;
+}
+
+.filecard-type-pill {
+  flex: none;
+  padding: 1px 6px;
   border: 1px solid var(--color-line);
-  border-radius: var(--radius-control);
+  border-radius: 3px;
   background: var(--color-surface-weak);
   color: var(--color-ink-soft);
   font-family: var(--font-mono);
   font-size: 10.5px;
+  font-weight: 500;
   line-height: 1.45;
-  text-transform: uppercase;
-  letter-spacing: 0.06em;
+  white-space: nowrap;
 }
 
-.filecard-badges > * > span {
+.library-page .filecard-sub {
+  min-width: 0;
+  margin: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  line-height: 1.45;
+  color: var(--color-muted);
+}
+
+.filecard-meta-right {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 2px;
+}
+
+.filecard-folder-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  max-width: 98px;
+  min-height: 24px;
+  padding: 1px 6px;
+  border: 1px solid var(--color-line);
+  border-radius: 3px;
+  background: var(--color-surface-weak);
+  color: var(--color-ink-soft);
+  font-family: var(--font-mono);
+  font-size: 10px;
+  line-height: 1.35;
+  cursor: pointer;
+  transition:
+    border-color 140ms ease,
+    background-color 140ms ease,
+    color 140ms ease;
+}
+
+.filecard-folder-pill:hover {
+  border-color: var(--color-line-strong);
+  background: var(--color-surface-hover);
+  color: var(--color-ink);
+}
+
+.filecard-folder-pill svg {
+  width: 11px;
+  height: 11px;
+  flex: none;
+  color: var(--color-muted);
+}
+
+.filecard-folder-pill span {
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 
-.filecard-badges .badge-warning {
-  border-color: var(--color-warning);
-  background: var(--color-warning-soft);
-  color: var(--color-warning);
-}
-
-.filecard-badges .badge-danger {
-  border-color: var(--color-danger);
-  background: var(--color-danger-soft);
-  color: var(--color-danger);
-}
-
 .file-star {
+  position: relative;
   display: grid;
   width: 32px;
   height: 32px;
@@ -1603,6 +1936,164 @@
   background: color-mix(in srgb, var(--color-surface) 93%, transparent);
   color: var(--color-muted);
   cursor: pointer;
+  transition:
+    background-color 140ms ease,
+    color 140ms ease,
+    transform 220ms ease-out;
+  transition-timing-function: ease, ease, linear(0, 0.34 12%, 0.94 36%, 1.08 58%, 1);
+}
+
+.file-star:active {
+  transform: scale(0.9);
+}
+
+/* ========================================================================= */
+/* Living Hover Thumbnails (compositor-only, opted in under no-preference)   */
+/* ========================================================================= */
+
+.library-artwork::before {
+  content: '';
+  position: absolute;
+  inset: 0;
+  z-index: 3;
+  background: linear-gradient(115deg, transparent 36%, rgb(255 255 255 / 0.14) 50%, transparent 64%);
+  translate: -115% 0;
+  opacity: 0;
+  pointer-events: none;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .filecard:hover .library-artwork::before {
+    opacity: 1;
+    animation: curio-thumb-sheen 600ms ease-out forwards;
+  }
+
+  /* React bar chart springs subtly upward on hover. */
+  .thumb-bar-row i {
+    transform-origin: bottom center;
+    transition: transform 340ms ease-out;
+    transition-timing-function: linear(0, 0.32 12%, 0.92 34%, 1.09 56%, 0.98 78%, 1);
+  }
+
+  .thumb-bar-row i:nth-child(2) { transition-delay: 30ms; }
+  .thumb-bar-row i:nth-child(3) { transition-delay: 60ms; }
+  .thumb-bar-row i:nth-child(4) { transition-delay: 90ms; }
+  .thumb-bar-row i:nth-child(5) { transition-delay: 120ms; }
+
+  .filecard:hover .thumb-bar-row i,
+  .filecard:focus-within .thumb-bar-row i {
+    transform: scaleY(1.14);
+  }
+
+  /* HTML dashboard KPI cards gently lift and bars widen. */
+  .thumb-kpi {
+    transition: transform 240ms ease-out;
+  }
+  .thumb-kpi:nth-child(2) { transition-delay: 30ms; }
+  .thumb-kpi:nth-child(3) { transition-delay: 60ms; }
+
+  .thumb-kpi-bar {
+    transform-origin: left center;
+    transition: transform 260ms ease-out;
+  }
+
+  .filecard:hover .thumb-kpi,
+  .filecard:focus-within .thumb-kpi {
+    transform: translateY(-2px);
+  }
+
+  .filecard:hover .thumb-kpi-bar,
+  .filecard:focus-within .thumb-kpi-bar {
+    transform: scaleX(1.12);
+  }
+
+  /* Kanban board top cards gently elevate. */
+  .thumb-board-card {
+    transition: transform 280ms ease-out, box-shadow 220ms ease;
+    transition-timing-function: linear(0, 0.32 12%, 0.92 35%, 1.08 58%, 1), ease;
+  }
+
+  .thumb-board-col:nth-child(2) .thumb-board-card:first-of-type { transition-delay: 45ms; }
+  .thumb-board-col:nth-child(3) .thumb-board-card:first-of-type { transition-delay: 90ms; }
+
+  .filecard:hover .thumb-board-card:first-of-type,
+  .filecard:focus-within .thumb-board-card:first-of-type {
+    transform: translateY(-3px);
+    box-shadow: 0 4px 10px -4px rgb(52 48 90 / 0.25);
+  }
+
+  /* Markdown document sheet straightens slightly and quote seal breathes. */
+  .thumb-doc-page,
+  .thumb-doc-quote {
+    transition: transform 280ms cubic-bezier(0.22, 1, 0.36, 1);
+  }
+
+  .filecard:hover .thumb-doc-page,
+  .filecard:focus-within .thumb-doc-page {
+    transform: rotate(-0.6deg) translateY(-2px);
+  }
+
+  .filecard:hover .thumb-doc-quote,
+  .filecard:focus-within .thumb-doc-quote {
+    transform: scale(1.06);
+  }
+
+  /* Slides orb & ring drift gently. */
+  .thumb-slides-orb,
+  .thumb-slides-ring {
+    transition: transform 360ms cubic-bezier(0.22, 1, 0.36, 1);
+  }
+
+  .filecard:hover .thumb-slides-orb,
+  .filecard:focus-within .thumb-slides-orb {
+    transform: translate(-3px, -50%) scale(1.04);
+  }
+
+  .filecard:hover .thumb-slides-ring,
+  .filecard:focus-within .thumb-slides-ring {
+    transform: translateY(-50%) rotate(-19deg);
+  }
+
+  /* Mermaid/Excalidraw/CSV/Note micro-lift. */
+  .thumb-flow-node,
+  .thumb-sticky,
+  .thumb-sketch-box,
+  .thumb-csv-window,
+  .thumb-note-sheet {
+    transition: transform 260ms cubic-bezier(0.22, 1, 0.36, 1);
+  }
+
+  .filecard:hover .thumb-flow-node.is-mint,
+  .filecard:focus-within .thumb-flow-node.is-mint,
+  .filecard:hover .thumb-csv-window,
+  .filecard:focus-within .thumb-csv-window,
+  .filecard:hover .thumb-note-sheet,
+  .filecard:focus-within .thumb-note-sheet {
+    transform: translateY(-2px);
+  }
+
+  .filecard:hover .thumb-sticky,
+  .filecard:focus-within .thumb-sticky {
+    transform: rotate(-2deg) translateY(-2px);
+  }
+
+  .filecard:hover .thumb-sketch-box,
+  .filecard:focus-within .thumb-sketch-box {
+    transform: rotate(1deg) translateY(-2px);
+  }
+}
+
+@keyframes curio-thumb-sheen {
+  from {
+    translate: -115% 0;
+  }
+  to {
+    translate: 120% 0;
+  }
+}
+
+:root[data-theme='high-contrast'] .library-artwork::before {
+  display: none;
 }
 
 .file-star svg {
@@ -1620,66 +2111,19 @@
 }
 
 .filecard-star {
-  position: absolute;
-  top: 8px;
-  right: 8px;
-}
-
-.filecard-foot {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  margin-top: auto;
-  padding: 10px 16px;
-  border-top: 1px solid var(--color-line);
-  font-size: 12px;
-  color: var(--color-muted);
-}
-
-.filecard-owner {
-  display: flex;
-  align-items: center;
-  gap: 7px;
-  min-width: 0;
-}
-
-.filecard-owner-label {
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.filecard-foot-actions {
-  display: flex;
-  flex: none;
-  align-items: center;
-  gap: 4px;
-}
-
-.filecard-open {
-  display: grid;
   width: 26px;
   height: 26px;
-  place-items: center;
-  border-radius: var(--radius-control);
-  color: var(--color-muted);
+  background: transparent;
 }
 
-.filecard-open:hover {
-  background: var(--color-surface-weak);
-  color: var(--color-ink);
+.filecard-star svg {
+  width: 14px;
+  height: 14px;
 }
 
-.filecard-open svg {
-  width: 15px;
-  height: 15px;
-}
-
-.filecard-status {
-  display: inline-flex;
-  text-decoration: none;
+.filecard-meta-right .row-actions-trigger {
+  width: 26px;
+  height: 26px;
 }
 
 /* ------------------------------------------------------------------ */
@@ -1820,7 +2264,7 @@
    the intrinsic size of cards already on screen. */
 .curio-gallery-grid > li:nth-child(n + 13) {
   content-visibility: auto;
-  contain-intrinsic-block-size: auto 17rem;
+  contain-intrinsic-block-size: auto 18rem;
 }
 
 .curio-gallery-rows > li:nth-child(n + 21) {
@@ -1875,10 +2319,6 @@
     justify-content: space-between;
   }
 
-  .filecard-owner .curio-avatar {
-    display: none;
-  }
-
   .fileRow {
     gap: 9px;
   }
@@ -1897,12 +2337,6 @@
 
   .fileRow-status .status svg {
     display: none;
-  }
-}
-
-@media (width <= 540px) {
-  .filecard-owner .curio-avatar {
-    display: inline-flex;
   }
 }
 

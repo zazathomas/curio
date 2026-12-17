@@ -209,7 +209,7 @@ test.describe('UI checklist regression fixes (#2, #5, #6, #7, #8, #9, #10, #11)'
     await expect(drawer).toContainText('<img src=x onerror=alert(1)>');
   });
 
-  test('#9 user-menu theme picker offers all 4 themes (system -> light -> dark -> high-contrast)', async ({
+  test('#9 rail theme switcher offers all 4 themes (system -> light -> dark -> high-contrast) and collapses cleanly', async ({
     page,
     context,
   }) => {
@@ -218,34 +218,66 @@ test.describe('UI checklist regression fixes (#2, #5, #6, #7, #8, #9, #10, #11)'
     await page.evaluate(() => window.localStorage.setItem('curio:theme', 'system'));
     await page.reload();
 
-    // The four-way choice lives in the rail user menu (the old header cycle button is gone).
-    const openTheme = async (): Promise<void> => {
-      await page.getByTestId('nav-account').click();
-      await page.getByTestId('theme-cycle-button').click();
-    };
-    await openTheme();
-    const trigger = page.getByTestId('theme-cycle-button');
-    await expect(trigger).toHaveAttribute('aria-label', 'Switch theme (current: System)');
-    await expect(page.getByTestId('theme-option-system')).toBeChecked();
+    // The four-way choice lives directly at the bottom of the navigation rail above the account block.
+    const switcher = page.getByTestId('nav-theme-switcher');
+    await expect(switcher).toBeVisible();
+    await expect(page.getByTestId('nav-theme-label')).toHaveText('System · Light');
+    await expect(page.getByTestId('theme-option-system')).toHaveAttribute('aria-pressed', 'true');
+
+    // Confirm the Theme submenu was removed from the account dropdown.
+    await page.getByTestId('nav-account').click();
+    await expect(page.getByRole('menuitem', { name: /Theme/ })).toHaveCount(0);
+    await page.keyboard.press('Escape');
 
     await page.getByTestId('theme-option-light').click();
     await expect(page.locator('html')).toHaveAttribute('data-theme', 'light');
+    await expect(page.getByTestId('nav-theme-label')).toHaveText('Light');
+    await expect(page.getByTestId('theme-option-light')).toHaveAttribute('aria-pressed', 'true');
 
-    await openTheme();
-    await expect(page.getByTestId('theme-cycle-button')).toHaveAttribute('aria-label', 'Switch theme (current: Light)');
-    await expect(page.getByTestId('theme-option-light')).toBeChecked();
     await page.getByTestId('theme-option-dark').click();
     await expect(page.locator('html')).toHaveAttribute('data-theme', 'dark');
+    await expect(page.getByTestId('nav-theme-label')).toHaveText('Dark');
+    await expect(page.getByTestId('theme-option-dark')).toHaveAttribute('aria-pressed', 'true');
 
-    await openTheme();
     await page.getByTestId('theme-option-high-contrast').click();
     await expect(page.locator('html')).toHaveAttribute('data-theme', 'high-contrast');
+    await expect(page.getByTestId('nav-theme-label')).toHaveText('High contrast');
+    await expect(page.getByTestId('theme-option-high-contrast')).toHaveAttribute('aria-pressed', 'true');
 
-    await openTheme();
-    await expect(page.getByTestId('theme-option-high-contrast')).toBeChecked();
     await page.getByTestId('theme-option-system').click();
     await expect(page.locator('html')).toHaveAttribute('data-theme', 'light');
-    await openTheme();
-    await expect(page.getByTestId('theme-option-system')).toBeChecked();
+    await expect(page.getByTestId('theme-option-system')).toHaveAttribute('aria-pressed', 'true');
+
+    // Collapsing the desktop rail replaces the segmented bar with a single cycle icon button.
+    await page.getByTestId('nav-collapse-toggle').click();
+    await expect(switcher).toHaveCount(0);
+    const cycleBtn = page.getByTestId('theme-cycle-button');
+    await expect(cycleBtn).toBeVisible();
+    await cycleBtn.click();
+    await expect(page.locator('html')).toHaveAttribute('data-theme', 'light');
+    await cycleBtn.click();
+    await expect(page.locator('html')).toHaveAttribute('data-theme', 'dark');
+    await page.getByTestId('nav-collapse-toggle').click();
+    await expect(switcher).toBeVisible();
+
+    // Verify switcher sits cleanly above the account row and fits within the rail at 1024px (176px rail).
+    await page.setViewportSize({ width: 1024, height: 768 });
+    const [accountBox, switcherBox, railBox] = await Promise.all([
+      page.getByTestId('nav-account').boundingBox(),
+      switcher.boundingBox(),
+      page.getByTestId('primary-nav-rail').boundingBox(),
+    ]);
+    expect(accountBox && switcherBox && railBox).toBeTruthy();
+    expect(accountBox!.y).toBeGreaterThanOrEqual(switcherBox!.y + switcherBox!.height);
+    expect(switcherBox!.x + switcherBox!.width).toBeLessThanOrEqual(railBox!.x + railBox!.width);
+
+    // Mobile (< 900px) renders the same 4-way switcher at the bottom of the slide-out drawer.
+    await page.setViewportSize({ width: 390, height: 844 });
+    await page.getByRole('button', { name: 'Open navigation menu' }).click();
+    const drawer = page.getByRole('dialog');
+    await expect(drawer.getByTestId('nav-theme-switcher')).toBeVisible();
+    await drawer.getByTestId('theme-option-light').click();
+    await expect(page.locator('html')).toHaveAttribute('data-theme', 'light');
+    await expect(drawer.getByTestId('nav-theme-label')).toHaveText('Light');
   });
 });

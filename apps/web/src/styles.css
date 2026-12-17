@@ -1,5 +1,18 @@
 @import 'tailwindcss';
 
+/* Registered custom properties for smooth scroll-driven mask fades (scrollability-affordance-hints). */
+@property --fade-start {
+  syntax: '<length>';
+  inherits: false;
+  initial-value: 0px;
+}
+
+@property --fade-end {
+  syntax: '<length>';
+  inherits: false;
+  initial-value: 0px;
+}
+
 /*
  * Refined design language tokens (Curio app chrome).
  *
@@ -505,11 +518,12 @@ samp {
     background-color 0.16s ease,
     border-color 0.16s ease,
     color 0.16s ease,
-    transform 0.16s ease;
+    transform 0.24s ease-out;
+  transition-timing-function: ease, ease, ease, linear(0, 0.32 12%, 0.9 35%, 1.07 58%, 0.99 80%, 1);
 }
 
 .btn:active:not(:disabled) {
-  transform: translateY(1px);
+  transform: translateY(1px) scale(0.975);
 }
 
 .btn:disabled {
@@ -619,6 +633,7 @@ samp {
 
 /* Segmented switch (Comments / History, review tabs, …). */
 .segmented {
+  position: relative;
   display: inline-flex;
   align-items: center;
   gap: 2px;
@@ -628,7 +643,35 @@ samp {
   background: var(--color-surface-weak);
 }
 
+.segmented-thumb {
+  position: absolute;
+  top: 3px;
+  bottom: 3px;
+  left: 3px;
+  z-index: 0;
+  border: 1px solid var(--color-line);
+  border-radius: var(--radius-control);
+  background: var(--color-surface);
+  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.06);
+  pointer-events: none;
+}
+
+:root[data-theme='dark'] .segmented-thumb {
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.35);
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .segmented-thumb {
+    transition:
+      translate 360ms ease-out,
+      width 220ms ease-out;
+    transition-timing-function: linear(0, 0.26 10%, 0.82 30%, 1.07 54%, 0.985 77%, 1), ease-out;
+  }
+}
+
 .segmented button {
+  position: relative;
+  z-index: 1;
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -644,6 +687,7 @@ samp {
   font-weight: 500;
   line-height: 1.2;
   cursor: pointer;
+  transition: color 140ms ease;
 }
 
 .segmented button:hover {
@@ -656,9 +700,53 @@ samp {
   color: var(--color-ink);
 }
 
+.segmented.has-thumb button[aria-pressed='true'] {
+  border-color: transparent;
+  background: transparent;
+}
+
 .segmented button svg {
   width: 14px;
   height: 14px;
+}
+
+/* Equal 2-column segmented switch (e.g. Gallery Grid/List). */
+.segmented-grid-2 {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 0;
+}
+
+.segmented-grid-2 > .segmented-thumb {
+  width: calc((100% - 6px) / 2);
+  translate: calc(var(--seg-index, 0) * 100%) 0;
+}
+
+/* Full-width 4-way theme switcher in the navigation rail footer. */
+.rail-theme-segmented {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 0;
+  width: 100%;
+}
+
+.rail-theme-segmented > .segmented-thumb {
+  width: calc((100% - 6px) / 4);
+  translate: calc(var(--seg-index, 0) * 100%) 0;
+}
+
+.rail-theme-segmented button {
+  padding: 4px 0;
+}
+
+.rail-theme-segmented button[aria-pressed='true'] {
+  color: var(--color-accent);
+}
+
+@media (pointer: coarse) {
+  .rail-theme-segmented button {
+    min-height: 44px;
+  }
 }
 
 /* Finder search field. */
@@ -926,20 +1014,349 @@ input[type='checkbox']:disabled {
   animation: curio-skeleton-pulse 1.6s ease-in-out infinite;
 }
 
-/* Toast entrance (UI-UX U1). */
-@keyframes curio-toast-in {
-  from {
+/* Toast entrance & discrete exit (@starting-style + linear() spring, UI-UX U1). */
+.toast-in {
+  opacity: 1;
+  translate: 0 0;
+  scale: 1;
+  transition:
+    opacity 180ms ease-out,
+    translate 300ms ease-out,
+    scale 240ms ease-out;
+  transition-timing-function: ease-out, linear(0, 0.3 12%, 0.88 34%, 1.05 58%, 0.99 80%, 1), ease-out;
+}
+
+@starting-style {
+  .toast-in {
     opacity: 0;
-    transform: translateY(8px);
-  }
-  to {
-    opacity: 1;
-    transform: none;
+    translate: 14px 8px;
+    scale: 0.96;
   }
 }
 
-.toast-in {
-  animation: curio-toast-in 160ms ease-out;
+.toast-in[data-closing='true'] {
+  opacity: 0;
+  translate: 18px 0;
+  scale: 0.97;
+  transition-duration: 150ms;
+  transition-timing-function: ease-in;
+}
+
+/* ========================================================================= */
+/* Tactile Precision Motion & Craft Primitives                               */
+/* ========================================================================= */
+
+/* Reserve room for sticky headers when keyboard focus scrolls items into view (WCAG 2.4.11). */
+html {
+  scroll-padding-top: 84px;
+}
+
+/* Keep View Transitions scoped to shared elements so non-transitioned chrome stays interactive. */
+:root {
+  view-transition-name: none;
+}
+
+::view-transition {
+  pointer-events: none;
+}
+
+::view-transition-old(curio-artifact-hero),
+::view-transition-new(curio-artifact-hero) {
+  height: 100%;
+  object-fit: cover;
+}
+
+::view-transition-group(curio-artifact-hero),
+::view-transition-group(curio-artifact-title) {
+  animation-duration: 320ms;
+  animation-timing-function: cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+/* Trigger-anchored spring popover/dropdown entrance (@starting-style + inline linear() spring). */
+.curio-spring-pop {
+  opacity: 1;
+  scale: 1;
+  translate: 0 0;
+  transform-origin: var(--radix-dropdown-menu-content-transform-origin, top right);
+  transition:
+    display 170ms,
+    opacity 150ms ease-out,
+    scale 260ms ease-out,
+    translate 220ms ease-out;
+  transition-timing-function: ease-out, ease-out, linear(0, 0.34 12%, 0.92 34%, 1.07 58%, 0.99 80%, 1), ease-out;
+  transition-behavior: allow-discrete;
+}
+
+@starting-style {
+  .curio-spring-pop {
+    opacity: 0;
+    scale: 0.93;
+    translate: 0 -5px;
+  }
+}
+
+.curio-spring-pop:where([hidden], [data-closing='true'], [data-state='closed']) {
+  opacity: 0;
+  scale: 0.95;
+  translate: 0 -4px;
+  transition-duration: 130ms;
+  transition-timing-function: ease-in;
+}
+
+/* Floating bulk action dock entrance & exit (@starting-style + inline linear() spring). */
+.curio-bulk-dock {
+  opacity: 1;
+  translate: 0 0;
+  scale: 1;
+  transition:
+    opacity 170ms ease-out,
+    translate 300ms ease-out,
+    scale 260ms ease-out;
+  transition-timing-function: ease-out, linear(0, 0.3 11%, 0.88 33%, 1.06 56%, 0.99 78%, 1), ease-out;
+}
+
+@starting-style {
+  .curio-bulk-dock {
+    opacity: 0;
+    translate: 0 14px;
+    scale: 0.97;
+  }
+}
+
+.curio-bulk-dock[data-closing='true'] {
+  opacity: 0;
+  translate: 0 12px;
+  scale: 0.98;
+  transition-duration: 140ms;
+  transition-timing-function: ease-in;
+}
+
+/* Scrollability edge shadow hints (container-type: scroll-state + scroll-driven fallback). */
+.curio-scroll-shadows {
+  container-type: scroll-state;
+}
+
+.curio-scroll-shadows::before,
+.curio-scroll-shadows::after {
+  content: '';
+  display: block;
+  position: sticky;
+  flex: none;
+  block-size: 12px;
+  z-index: 4;
+  pointer-events: none;
+  opacity: 0;
+  transition: opacity 200ms ease;
+}
+
+.curio-scroll-shadows::before {
+  inset-block-start: 0;
+  margin-block-end: -12px;
+  background: radial-gradient(farthest-side at 50% 0, rgb(15 23 42 / 0.13), transparent);
+}
+
+.curio-scroll-shadows::after {
+  inset-block-end: 0;
+  margin-block-start: -12px;
+  background: radial-gradient(farthest-side at 50% 100%, rgb(15 23 42 / 0.13), transparent);
+}
+
+:root[data-theme='dark'] .curio-scroll-shadows::before {
+  background: radial-gradient(farthest-side at 50% 0, rgb(0 0 0 / 0.42), transparent);
+}
+
+:root[data-theme='dark'] .curio-scroll-shadows::after {
+  background: radial-gradient(farthest-side at 50% 100%, rgb(0 0 0 / 0.42), transparent);
+}
+
+:root[data-theme='high-contrast'] .curio-scroll-shadows::before,
+:root[data-theme='high-contrast'] .curio-scroll-shadows::after {
+  display: none;
+}
+
+@container scroll-state(scrollable: block-start) {
+  .curio-scroll-shadows::before {
+    opacity: 1;
+  }
+}
+
+@container scroll-state(scrollable: block-end) {
+  .curio-scroll-shadows::after {
+    opacity: 1;
+  }
+}
+
+@supports not (container-type: scroll-state) {
+  @supports ((animation-timeline: scroll()) and (animation-range: 0% 100%)) {
+    .curio-scroll-shadows::before,
+    .curio-scroll-shadows::after {
+      animation: curio-scroll-shadow-in linear both;
+      animation-timeline: scroll();
+    }
+    .curio-scroll-shadows::before {
+      animation-range: 0px 24px;
+    }
+    .curio-scroll-shadows::after {
+      animation-direction: reverse;
+      animation-range: calc(100% - 24px) 100%;
+    }
+  }
+}
+
+@keyframes curio-scroll-shadow-in {
+  to {
+    opacity: 1;
+  }
+}
+
+/* Animated SVG stroke-dashoffset checkmark confirmation for Copy actions. */
+.curio-check-draw path {
+  stroke-dasharray: 24;
+  stroke-dashoffset: 0;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .curio-check-draw path {
+    animation: curio-draw-check 280ms cubic-bezier(0.2, 0.9, 0.2, 1) both;
+  }
+}
+
+@keyframes curio-draw-check {
+  from {
+    stroke-dashoffset: 24;
+  }
+  to {
+    stroke-dashoffset: 0;
+  }
+}
+
+/* 6-dot radial spark burst + spring icon pop when starring an artifact. */
+.curio-star-host {
+  position: relative;
+}
+
+.curio-star-burst {
+  position: absolute;
+  inset: -6px;
+  pointer-events: none;
+}
+
+.curio-star-burst span {
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  width: 4px;
+  height: 4px;
+  margin: -2px 0 0 -2px;
+  border-radius: 999px;
+  background: var(--color-accent);
+  opacity: 0;
+}
+
+.curio-star-burst span:nth-child(1) { --ang: 0deg; }
+.curio-star-burst span:nth-child(2) { --ang: 60deg; }
+.curio-star-burst span:nth-child(3) { --ang: 120deg; }
+.curio-star-burst span:nth-child(4) { --ang: 180deg; }
+.curio-star-burst span:nth-child(5) { --ang: 240deg; }
+.curio-star-burst span:nth-child(6) { --ang: 300deg; }
+
+@media (prefers-reduced-motion: no-preference) {
+  .curio-star-burst span {
+    animation: curio-star-spark 390ms ease-out forwards;
+  }
+
+  .curio-star-pop {
+    animation: curio-star-pop 340ms ease-out;
+    animation-timing-function: linear(0, 0.35 14%, 1.18 42%, 0.96 72%, 1);
+  }
+}
+
+@keyframes curio-star-spark {
+  0% {
+    transform: rotate(var(--ang)) translateX(2px) scale(0.4);
+    opacity: 0.95;
+  }
+  65% {
+    opacity: 0.9;
+  }
+  100% {
+    transform: rotate(var(--ang)) translateX(17px) scale(0);
+    opacity: 0;
+  }
+}
+
+@keyframes curio-star-pop {
+  0% {
+    scale: 0.85;
+  }
+  50% {
+    scale: 1.18;
+  }
+  100% {
+    scale: 1;
+  }
+}
+
+/* Precision drafting L-bracket corner reticles (appear on parent hover / focus-within). */
+.curio-reticle {
+  position: absolute;
+  width: 8px;
+  height: 8px;
+  pointer-events: none;
+  z-index: 3;
+  border-color: var(--color-accent);
+  border-style: solid;
+  border-width: 0;
+  opacity: 0;
+  transition:
+    opacity 150ms ease,
+    translate 190ms cubic-bezier(0.2, 0.9, 0.2, 1);
+}
+
+.curio-reticle--tl {
+  top: 5px;
+  left: 5px;
+  border-top-width: 1.5px;
+  border-left-width: 1.5px;
+  border-top-left-radius: 3px;
+  translate: -3px -3px;
+}
+
+.curio-reticle--tr {
+  top: 5px;
+  right: 5px;
+  border-top-width: 1.5px;
+  border-right-width: 1.5px;
+  border-top-right-radius: 3px;
+  translate: 3px -3px;
+}
+
+.curio-reticle--bl {
+  bottom: 5px;
+  left: 5px;
+  border-bottom-width: 1.5px;
+  border-left-width: 1.5px;
+  border-bottom-left-radius: 3px;
+  translate: -3px 3px;
+}
+
+.curio-reticle--br {
+  bottom: 5px;
+  right: 5px;
+  border-bottom-width: 1.5px;
+  border-right-width: 1.5px;
+  border-bottom-right-radius: 3px;
+  translate: 3px 3px;
+}
+
+:is(.filecard, .curio-reticle-surface):hover > .curio-reticle,
+:is(.filecard, .curio-reticle-surface):focus-within > .curio-reticle {
+  opacity: 0.85;
+  translate: 0 0;
+}
+
+:root[data-theme='high-contrast'] .curio-reticle {
+  border-color: var(--color-ink);
 }
 
 /* Drawer entrances (UI-UX U2): mobile nav from the left, side rail from the right. */
@@ -1079,6 +1496,13 @@ html.curio-focus [data-testid='artifact-frame'] {
   .curio-screen,
   .curio-lift,
   .toast-in,
+  .curio-spring-pop,
+  .curio-bulk-dock,
+  .segmented-thumb,
+  .curio-reticle,
+  .curio-check-draw path,
+  .curio-star-burst span,
+  .curio-star-pop,
   .skeleton,
   .curio-overlay-in,
   .curio-drawer-in-left,
@@ -1088,6 +1512,12 @@ html.curio-focus [data-testid='artifact-frame'] {
   .curio-check-pop {
     animation: none !important;
     transition: none !important;
+  }
+
+  ::view-transition-group(*),
+  ::view-transition-old(*),
+  ::view-transition-new(*) {
+    animation: none !important;
   }
 }
 

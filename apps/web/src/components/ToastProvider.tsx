@@ -8,6 +8,7 @@ import {
   type ReactNode,
   type RefObject,
 } from 'react';
+import { prefersReducedMotion } from '../lib/motion';
 
 export type ToastTone = 'info' | 'success' | 'warning' | 'danger';
 
@@ -31,6 +32,7 @@ interface ToastItem extends Required<Pick<ToastOptions, 'title'>> {
   tone: ToastTone;
   action?: ToastAction;
   durationMs: number;
+  closing?: boolean;
 }
 
 type PushToast = (options: ToastOptions) => void;
@@ -100,7 +102,16 @@ function ToastViewport({ pushRef }: { pushRef: RefObject<PushToast | null> }) {
   }, [pushRef]);
 
   const dismiss = useCallback((id: number) => {
-    setToasts((current) => current.filter((toast) => toast.id !== id));
+    if (prefersReducedMotion()) {
+      setToasts((current) => current.filter((toast) => toast.id !== id));
+      return;
+    }
+    setToasts((current) =>
+      current.map((toast) => (toast.id === id ? { ...toast, closing: true } : toast)),
+    );
+    window.setTimeout(() => {
+      setToasts((current) => current.filter((toast) => toast.id !== id));
+    }, 160);
   }, []);
 
   return (
@@ -155,10 +166,14 @@ function ToastRow({ toast, onDismiss }: { toast: ToastItem; onDismiss: (id: numb
 
   return (
     <div
-      role={isAlert ? 'alert' : 'status'}
-      data-testid="toast"
+      role={toast.closing ? undefined : isAlert ? 'alert' : 'status'}
+      aria-hidden={toast.closing ? true : undefined}
+      data-testid={toast.closing ? undefined : 'toast'}
       data-tone={tone}
-      className="toast-in curio-overlay-shadow pointer-events-auto relative w-full max-w-sm border border-[var(--color-line-strong)] bg-[var(--color-surface)] p-3"
+      data-closing={toast.closing ? 'true' : undefined}
+      className={`toast-in curio-overlay-shadow relative w-full max-w-sm border border-[var(--color-line-strong)] bg-[var(--color-surface)] p-3 ${
+        toast.closing ? 'pointer-events-none' : 'pointer-events-auto'
+      }`}
       onMouseEnter={() => setPaused(true)}
       onMouseLeave={() => setPaused(false)}
       onFocusCapture={() => setPaused(true)}

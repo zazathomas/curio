@@ -12,6 +12,7 @@ import {
   type RefreshScheduleSummary,
   type VersionView,
 } from '../lib/api';
+import { AnimatedCheckIcon, DraftingReticles } from './ui/MotionPrimitives';
 import { copyToClipboard } from '../lib/handoff';
 import { expiringSoon, expiryBadge, expiryBadgeClass } from '../lib/expiry';
 import { isSandboxViewer } from '../lib/viewerLoad';
@@ -180,7 +181,7 @@ export function InspectDrawer({
           <Dialog.Title className="border-b border-[var(--color-line)] px-4 py-3 font-mono text-sm text-[var(--color-ink)]">
             Inspect artifact
           </Dialog.Title>
-          <div className="min-h-0 flex-1 space-y-5 overflow-y-auto p-4 text-sm">
+          <div className="curio-scroll-shadows curio-scrollbar min-h-0 flex-1 space-y-5 overflow-y-auto p-4 text-sm">
             <section aria-labelledby="inspect-version">
               <h3 id="inspect-version" className="font-mono text-[11px] uppercase tracking-[0.12em] text-[var(--color-muted)]">
                 Version {version.version}
@@ -189,17 +190,24 @@ export function InspectDrawer({
                 <div className="flex items-start gap-2">
                   <dt className="w-20 shrink-0 text-[var(--color-muted)]">SHA-256</dt>
                   <dd className="min-w-0 flex-1">
-                    <code className="block break-all bg-[var(--color-code-bg)] px-2 py-1 font-mono text-xs text-[var(--color-code-ink)]">
-                      {version.content_sha256}
-                    </code>
+                    <div className="curio-reticle-surface relative">
+                      <DraftingReticles />
+                      <code className="block break-all bg-[var(--color-code-bg)] px-2 py-1 font-mono text-xs text-[var(--color-code-ink)]">
+                        {version.content_sha256}
+                      </code>
+                    </div>
                     <button
                       type="button"
-                      className="mt-1 border border-[var(--color-line)] px-2 py-1 font-mono text-xs text-[var(--color-ink)] hover:bg-[var(--color-surface-hover)]"
+                      className="mt-1 inline-flex items-center gap-1.5 border border-[var(--color-line)] px-2 py-1 font-mono text-xs text-[var(--color-ink)] hover:bg-[var(--color-surface-hover)]"
                       onClick={() => {
-                        void copyToClipboard(version.content_sha256).then((ok) => setCopied(ok));
+                        void copyToClipboard(version.content_sha256).then((ok) => {
+                          setCopied(ok);
+                          if (ok) window.setTimeout(() => setCopied(false), 1800);
+                        });
                       }}
                     >
-                      {copied ? 'Copied' : 'Copy SHA-256'}
+                      {copied ? <AnimatedCheckIcon className="h-3.5 w-3.5 text-[var(--color-success)]" /> : null}
+                      <span>{copied ? 'Copied' : 'Copy SHA-256'}</span>
                     </button>
                   </dd>
                 </div>

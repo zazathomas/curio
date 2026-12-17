@@ -3,8 +3,6 @@ import { Link, useLocation } from 'react-router-dom';
 import * as Dialog from '@radix-ui/react-dialog';
 import * as DropdownMenu from '@radix-ui/react-dropdown-menu';
 import {
-  Check,
-  ChevronRight,
   Command,
   Contrast,
   HelpCircle,
@@ -28,7 +26,7 @@ import {
 import { api } from '../lib/api';
 import { TOUCH_QUERY } from '../lib/touch';
 import { preloadAdminPage, preloadReviewInboxPage, preloadSettingsPage } from '../App';
-import { THEME_CYCLE, THEME_LABELS, useTheme, type ResolvedTheme, type ThemePreference } from '../lib/theme';
+import { cycleTheme, THEME_CYCLE, THEME_LABELS, useTheme, type ResolvedTheme, type ThemePreference } from '../lib/theme';
 import { useDialogFocusRestore } from '../lib/workspaceFocus';
 import { Avatar } from './ui';
 import { useAnnounce } from './LiveAnnouncer';
@@ -822,7 +820,7 @@ export function Layout({
           <nav
             aria-label="Primary"
             data-app-nav
-            className={`group sticky top-0 hidden h-dvh max-h-dvh w-[195px] shrink-0 flex-col self-start overflow-y-auto overflow-x-hidden border-r border-[var(--color-line)] px-4 pb-[18px] pt-[26px] max-[1130px]:w-[176px] max-[1130px]:px-[11px] max-[1130px]:pt-5 data-collapsed:px-2 data-collapsed:w-[66px] data-collapsed:max-[1130px]:w-[66px] min-[900px]:flex curio-scrollbar ${navResizing ? 'transition-none' : 'transition-[width] duration-150 motion-reduce:transition-none'}`}
+            className={`group sticky top-0 hidden h-dvh max-h-dvh w-[195px] shrink-0 flex-col self-start overflow-y-auto overflow-x-hidden border-r border-[var(--color-line)] px-4 pb-[18px] pt-[26px] max-[1130px]:w-[176px] max-[1130px]:px-[11px] max-[1130px]:pt-5 data-collapsed:px-2 data-collapsed:w-[66px] data-collapsed:max-[1130px]:w-[66px] min-[900px]:flex curio-scrollbar curio-scroll-shadows ${navResizing ? 'transition-none' : 'transition-[width] duration-150 motion-reduce:transition-none'}`}
             data-testid="primary-nav-rail"
             data-region="rail"
             data-collapsed={navCollapsed ? 'true' : undefined}
@@ -895,16 +893,22 @@ export function Layout({
               className="min-h-0 group-data-collapsed:hidden"
             />
 
-            {/* The rail's account menu is desktop-only: below 900px the drawer renders the
-                same block, so only one `nav-account` trigger is ever in the document. */}
-            {me && isLg ? (
-              <AccountMenu
-                email={me.email}
-                isOperator={me.is_operator}
-                authSource={authSource}
-                onSignOut={onSignOut}
-                className="mt-auto px-1 pb-1 pt-5"
-              />
+            {/* The rail footer (theme switcher + account menu) is desktop-only: below 900px
+                the mobile drawer renders the same footer, so only one `nav-account` and one
+                `nav-theme-switcher` are ever mounted in the document. */}
+            {isLg ? (
+              <div className="mt-auto pt-4">
+                <RailThemeSwitcher collapsed={navCollapsed} />
+                {me ? (
+                  <AccountMenu
+                    email={me.email}
+                    isOperator={me.is_operator}
+                    authSource={authSource}
+                    onSignOut={onSignOut}
+                    className="border-t border-[var(--color-line)] px-1 pb-1 pt-2.5 group-data-collapsed:px-0 group-data-collapsed:pt-2"
+                  />
+                ) : null}
+              </div>
             ) : null}
 
             {/* Drag handle on the rail's right edge to widen/narrow between 176px and 360px. */}
@@ -972,7 +976,7 @@ export function Layout({
               ref={railRef}
               tabIndex={-1}
               aria-label={railTitle}
-              className="hidden w-[29%] min-w-[270px] max-w-[38rem] shrink-0 rounded-[var(--radius-control)] border border-[var(--color-line)] bg-[var(--color-surface)] p-[18px] self-start sticky top-[76px] my-4 max-h-[calc(100dvh-5.5rem)] overflow-y-auto curio-scrollbar min-[900px]:block"
+              className="hidden w-[29%] min-w-[270px] max-w-[38rem] shrink-0 rounded-[var(--radius-control)] border border-[var(--color-line)] bg-[var(--color-surface)] p-[18px] self-start sticky top-[76px] my-4 max-h-[calc(100dvh-5.5rem)] overflow-y-auto curio-scrollbar curio-scroll-shadows min-[900px]:block"
             >
               <div ref={setRailTarget} className="min-h-0" data-rail-portal-target="inline" />
             </aside>
@@ -1133,7 +1137,7 @@ function IndexNavLink({
   );
 }
 
-/** Small glyph for the current theme on the user menu's Theme trigger. */
+/** Small glyph for the current theme on the collapsed rail's theme cycle trigger. */
 function themeGlyph(preference: ThemePreference, resolved: ResolvedTheme): LucideIcon {
   if (preference === 'system') return Monitor;
   if (resolved === 'dark') return Moon;
@@ -1141,11 +1145,98 @@ function themeGlyph(preference: ThemePreference, resolved: ResolvedTheme): Lucid
   return Sun;
 }
 
+const THEME_OPTION_ICONS: Record<ThemePreference, LucideIcon> = {
+  system: Monitor,
+  light: Sun,
+  dark: Moon,
+  'high-contrast': Contrast,
+};
+
+/**
+ * Refined 4-way theme switcher pinned at the foot of the navigation rail (and mobile
+ * drawer). Mirrors the docs artifact's rail footer: uppercase mono eyebrow + live resolved
+ * mode label above a full-width `.segmented` icon group (`System`, `Light`, `Dark`,
+ * `High contrast`). Collapses into a single cycle icon button in the 66px desktop strip.
+ */
+function RailThemeSwitcher({ collapsed = false }: { collapsed?: boolean }) {
+  const { preference, resolved, setPreference } = useTheme();
+  const modeLabel =
+    preference === 'system'
+      ? `System · ${resolved === 'dark' ? 'Dark' : 'Light'}`
+      : THEME_LABELS[preference];
+
+  if (collapsed) {
+    const ActiveIcon = themeGlyph(preference, resolved);
+    const cycleLabel = `Switch theme (current: ${modeLabel})`;
+    return (
+      <div className="flex justify-center border-t border-[var(--color-line)] py-2.5">
+        <button
+          type="button"
+          data-testid="theme-cycle-button"
+          aria-label={cycleLabel}
+          title={cycleLabel}
+          onClick={() => setPreference(cycleTheme(preference))}
+          className="grid h-9 w-9 place-items-center rounded-[var(--radius-control)] text-[var(--color-muted)] hover:bg-[var(--color-surface-hover)] hover:text-[var(--color-ink)]"
+        >
+          <ActiveIcon className="h-4 w-4" aria-hidden="true" />
+        </button>
+      </div>
+    );
+  }
+
+  const activeIndex = Math.max(0, THEME_CYCLE.indexOf(preference));
+
+  return (
+    <div
+      className="flex flex-col gap-1.5 border-t border-[var(--color-line)] px-1 py-3"
+      data-testid="nav-theme-switcher"
+    >
+      <div className="flex items-center justify-between gap-2">
+        <span className="eyebrow">Theme</span>
+        <span
+          className="truncate font-mono text-[11px] text-[var(--color-muted)]"
+          data-testid="nav-theme-label"
+        >
+          {modeLabel}
+        </span>
+      </div>
+      <div
+        className="segmented rail-theme-segmented has-thumb"
+        role="group"
+        aria-label="Color theme"
+        style={{ ['--seg-index' as string]: activeIndex }}
+      >
+        <span className="segmented-thumb" aria-hidden="true" />
+        {THEME_CYCLE.map((option) => {
+          const Icon = THEME_OPTION_ICONS[option];
+          const label =
+            option === 'system'
+              ? `System (currently ${resolved === 'dark' ? 'dark' : 'light'})`
+              : THEME_LABELS[option];
+          return (
+            <button
+              key={option}
+              type="button"
+              data-testid={`theme-option-${option}`}
+              aria-pressed={preference === option}
+              aria-label={label}
+              title={label}
+              onClick={() => setPreference(option)}
+            >
+              <Icon aria-hidden="true" />
+            </button>
+          );
+        })}
+      </div>
+    </div>
+  );
+}
+
 /**
  * User block at the foot of the rail (and in the mobile drawer): avatar, display name
  * (the email's local part) and role. A Radix dropdown holds the account utilities that
  * used to crowd the top header: Settings, Operator (operators only), Command palette,
- * Keyboard shortcuts, the four-way theme choice and Sign out.
+ * Keyboard shortcuts, and Sign out.
  */
 function AccountMenu({
   email,
@@ -1160,9 +1251,7 @@ function AccountMenu({
   onSignOut?: (() => void) | undefined;
   className?: string;
 }) {
-  const { preference, resolved, setPreference } = useTheme();
   const displayName = email.split('@')[0]?.trim() || email;
-  const ThemeGlyph = themeGlyph(preference, resolved);
   const itemClass =
     'flex cursor-pointer items-center gap-2 rounded-[var(--radius-control)] px-2 py-1.5 text-[13px] text-[var(--color-ink)] outline-none data-[highlighted]:bg-[var(--color-surface-hover)]';
   return (
@@ -1190,7 +1279,7 @@ function AccountMenu({
             side="top"
             align="start"
             sideOffset={6}
-            className="curio-overlay-shadow z-50 min-w-[13.5rem] border border-[var(--color-line-strong)] bg-[var(--color-surface)] p-1 text-[13px]"
+            className="curio-overlay-shadow curio-spring-pop z-50 min-w-[13.5rem] border border-[var(--color-line-strong)] bg-[var(--color-surface)] p-1 text-[13px]"
           >
             <DropdownMenu.Label className="px-2 py-1.5">
               <span className="block truncate font-mono text-[11px] text-[var(--color-muted)]">{email}</span>
@@ -1233,44 +1322,6 @@ function AccountMenu({
               <HelpCircle className="h-4 w-4 shrink-0 text-[var(--color-muted)]" aria-hidden="true" />
               <span className="flex-1">Keyboard shortcuts</span>
             </DropdownMenu.Item>
-            <DropdownMenu.Sub>
-              <DropdownMenu.SubTrigger
-                data-testid="theme-cycle-button"
-                aria-label={`Switch theme (current: ${THEME_LABELS[preference]})`}
-                className={`${itemClass} w-full data-[state=open]:bg-[var(--color-surface-hover)]`}
-              >
-                <ThemeGlyph className="h-4 w-4 shrink-0 text-[var(--color-muted)]" aria-hidden="true" />
-                <span className="flex-1">Theme</span>
-                <span className="font-mono text-[10px] uppercase tracking-[0.12em] text-[var(--color-muted)]">
-                  {THEME_LABELS[preference]}
-                </span>
-                <ChevronRight className="h-3.5 w-3.5 shrink-0 text-[var(--color-muted)]" aria-hidden="true" />
-              </DropdownMenu.SubTrigger>
-              <DropdownMenu.Portal>
-                <DropdownMenu.SubContent
-                  sideOffset={4}
-                  className="curio-overlay-shadow z-50 min-w-[11rem] border border-[var(--color-line-strong)] bg-[var(--color-surface)] p-1 text-[13px]"
-                >
-                  <DropdownMenu.RadioGroup value={preference} onValueChange={(next) => setPreference(next as ThemePreference)}>
-                    {THEME_CYCLE.map((option) => (
-                      <DropdownMenu.RadioItem
-                        key={option}
-                        value={option}
-                        data-testid={`theme-option-${option}`}
-                        className={`${itemClass} data-[state=checked]:font-medium`}
-                      >
-                        <span className="grid h-4 w-4 shrink-0 place-items-center text-[var(--color-accent)]">
-                          <DropdownMenu.ItemIndicator>
-                            <Check className="h-3.5 w-3.5" aria-hidden="true" />
-                          </DropdownMenu.ItemIndicator>
-                        </span>
-                        <span className="flex-1">{THEME_LABELS[option]}</span>
-                      </DropdownMenu.RadioItem>
-                    ))}
-                  </DropdownMenu.RadioGroup>
-                </DropdownMenu.SubContent>
-              </DropdownMenu.Portal>
-            </DropdownMenu.Sub>
             {onSignOut ? (
               <>
                 <DropdownMenu.Separator className="my-1 h-px bg-[var(--color-line)]" />
@@ -1356,24 +1407,27 @@ function MobileNavDrawer({
               );
             })}
           </nav>
-          <div className="mt-auto space-y-2 pt-4">
-            {me ? (
-              <AccountMenu
-                email={me.email}
-                isOperator={me.is_operator}
-                authSource={authSource}
-                onSignOut={onSignOut}
-                className="px-1"
-              />
-            ) : (
-              <Link
-                className="flex min-h-[44px] items-center justify-center rounded-[var(--radius-control)] border border-[var(--color-primary)] bg-[var(--color-primary)] px-3 py-1.5 text-center font-medium text-[var(--color-on-primary)]"
-                to="/auth/signin"
-                onClick={() => onOpenChange(false)}
-              >
-                Sign in
-              </Link>
-            )}
+          <div className="mt-auto pt-4">
+            <RailThemeSwitcher />
+            <div className="border-t border-[var(--color-line)] pt-2.5">
+              {me ? (
+                <AccountMenu
+                  email={me.email}
+                  isOperator={me.is_operator}
+                  authSource={authSource}
+                  onSignOut={onSignOut}
+                  className="px-1"
+                />
+              ) : (
+                <Link
+                  className="flex min-h-[44px] items-center justify-center rounded-[var(--radius-control)] border border-[var(--color-primary)] bg-[var(--color-primary)] px-3 py-1.5 text-center font-medium text-[var(--color-on-primary)]"
+                  to="/auth/signin"
+                  onClick={() => onOpenChange(false)}
+                >
+                  Sign in
+                </Link>
+              )}
+            </div>
           </div>
         </Dialog.Content>
       </Dialog.Portal>

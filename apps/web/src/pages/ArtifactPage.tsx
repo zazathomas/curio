@@ -73,6 +73,8 @@ import { useArtifactHeader, useSideRail } from '../components/Layout';
 import { ToolbarButton, ToolbarMenuEntry, ToolbarMenuTrigger } from '../components/ArtifactToolbar';
 import { HistoryPane } from '../components/HistoryPane';
 import { SegmentedSwitch, StatusPill } from '../components/ui';
+import { StarBurst } from '../components/ui/MotionPrimitives';
+import { prefersReducedMotion, startAppViewTransition, useHeroTransitionSlug } from '../lib/motion';
 import { hasUnansweredCommentActivity, readerFillMode } from './artifact/reader';
 import { jsonDraftError } from '../components/viewers/DocViewers';
 import { RawSourceEditor } from '../components/editors/RawSourceEditor';
@@ -760,11 +762,24 @@ export function ArtifactPage({ me }: ArtifactPageProps) {
     }
   };
 
+  const heroTransitionSlug = useHeroTransitionSlug();
+  const [starBurst, setStarBurst] = useState(false);
+  const starBurstTimerRef = useRef<number | null>(null);
+  useEffect(() => () => {
+    if (starBurstTimerRef.current !== null) window.clearTimeout(starBurstTimerRef.current);
+  }, []);
+
   const toggleStar = async (): Promise<void> => {
     if (!artifact) return;
+    const nextStarred = !artifact.starred;
+    if (nextStarred && !prefersReducedMotion()) {
+      setStarBurst(true);
+      if (starBurstTimerRef.current !== null) window.clearTimeout(starBurstTimerRef.current);
+      starBurstTimerRef.current = window.setTimeout(() => setStarBurst(false), 460);
+    }
     try {
-      await api.star(artifact.slug, !artifact.starred);
-      setArtifact({ ...artifact, starred: !artifact.starred });
+      await api.star(artifact.slug, nextStarred);
+      setArtifact({ ...artifact, starred: nextStarred });
     } catch {
       toast({ title: 'Could not update the star.', tone: 'danger' });
     }
@@ -1353,6 +1368,11 @@ export function ArtifactPage({ me }: ArtifactPageProps) {
         data-testid="workspace-library-link"
         data-touch-target
         className="btn btn-ghost workspace-toolbar__back"
+        onClick={(event) => {
+          if (event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+          event.preventDefault();
+          startAppViewTransition(() => navigate('/'), { heroSlug: artifact.slug });
+        }}
       >
         <ArrowLeft aria-hidden="true" />
         <span className="workspace-toolbar__back-label">Library</span>
@@ -1367,7 +1387,16 @@ export function ArtifactPage({ me }: ArtifactPageProps) {
             onClick={() => setActionsMenuOpen((open) => !open)}
           >
             {artifact.icon ? <span aria-hidden="true" className="shrink-0">{artifact.icon}</span> : null}
-            <span className="workspace-toolbar__title-text">{artifact.title}</span>
+            <span
+              className="workspace-toolbar__title-text"
+              style={
+                heroTransitionSlug === artifact.slug
+                  ? { viewTransitionName: 'curio-artifact-title', width: 'fit-content' }
+                  : undefined
+              }
+            >
+              {artifact.title}
+            </span>
           </h1>
           <button
             type="button"
@@ -1387,7 +1416,7 @@ export function ArtifactPage({ me }: ArtifactPageProps) {
             align="end"
             sideOffset={8}
             collisionPadding={16}
-            className="curio-overlay-shadow z-50 w-64 border border-[var(--color-line-strong)] bg-[var(--color-surface)] p-1.5 text-sm"
+            className="curio-overlay-shadow curio-spring-pop z-50 w-64 border border-[var(--color-line-strong)] bg-[var(--color-surface)] p-1.5 text-sm"
           >
             {/* Header metadata block */}
             <div className="border-b border-[var(--color-line)] px-2.5 py-2">
@@ -1784,7 +1813,7 @@ export function ArtifactPage({ me }: ArtifactPageProps) {
             sideOffset={8}
             collisionPadding={16}
             data-testid="version-select-menu"
-            className="curio-overlay-shadow z-50 max-h-80 w-72 overflow-y-auto border border-[var(--color-line-strong)] bg-[var(--color-surface)] p-1 text-sm"
+            className="curio-overlay-shadow curio-spring-pop z-50 max-h-80 w-72 overflow-y-auto border border-[var(--color-line-strong)] bg-[var(--color-surface)] p-1 text-sm"
           >
             <div className="border-b border-[var(--color-line)] px-2.5 py-1.5 font-mono text-[10px] uppercase tracking-[0.12em] text-[var(--color-muted)]">
               Versions ({versions.length || 1} / {artifact.effective_max_versions ?? 5} max)
@@ -1834,9 +1863,13 @@ export function ArtifactPage({ me }: ArtifactPageProps) {
         title={artifact.starred ? 'Unstar' : 'Star'}
         data-testid="toolbar-star"
         data-touch-target
-        className="btn btn-ghost btn-icon workspace-toolbar__star"
+        className="btn btn-ghost btn-icon workspace-toolbar__star curio-star-host"
       >
-        <Star className={artifact.starred ? 'fill-current' : undefined} aria-hidden="true" />
+        <Star
+          className={[artifact.starred ? 'fill-current' : '', starBurst ? 'curio-star-pop' : ''].filter(Boolean).join(' ') || undefined}
+          aria-hidden="true"
+        />
+        <StarBurst active={starBurst} />
       </button>
 
       <span className="workspace-toolbar__spacer" aria-hidden="true" />

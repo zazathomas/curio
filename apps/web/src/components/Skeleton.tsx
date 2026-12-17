@@ -12,20 +12,23 @@ import { Fragment } from 'react';
 export function SkeletonCard() {
   return (
     <div
-      className="border border-[var(--color-line)] bg-[var(--color-surface)] p-4"
+      className="overflow-hidden rounded-[var(--radius-card)] border border-[var(--color-line)] bg-[var(--color-surface)]"
       aria-hidden="true"
       data-testid="skeleton-card"
     >
-      <div className="flex items-center gap-3">
-        <div className="skeleton h-9 w-9" />
-        <div className="flex-1 space-y-2">
-          <div className="skeleton h-4 w-2/3" />
-          <div className="skeleton h-3 w-1/2" />
+      <div className="skeleton aspect-[1.85/1] w-full" />
+      <div className="space-y-2.5 px-3.5 py-3">
+        <div className="skeleton h-4 w-3/4" />
+        <div className="flex items-center justify-between gap-2">
+          <div className="flex items-center gap-1.5">
+            <div className="skeleton h-4 w-14" />
+            <div className="skeleton h-3 w-16" />
+          </div>
+          <div className="flex items-center gap-1">
+            <div className="skeleton h-5 w-5" />
+            <div className="skeleton h-5 w-5" />
+          </div>
         </div>
-      </div>
-      <div className="mt-4 space-y-2">
-        <div className="skeleton h-3 w-full" />
-        <div className="skeleton h-3 w-5/6" />
       </div>
     </div>
   );

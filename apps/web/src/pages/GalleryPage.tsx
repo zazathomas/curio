@@ -7,7 +7,6 @@ import * as Dialog from '@radix-ui/react-dialog';
 import * as DropdownMenu from '@radix-ui/react-dropdown-menu';
 import {
   ArrowRight,
-  ArrowUpRight,
   Check,
   ChevronLeft,
   ChevronRight,
@@ -28,7 +27,17 @@ import { EmptyState } from '../components/EmptyState';
 import { ArtifactArtwork } from '../components/LibraryArtwork';
 import { useMediaQuery, useNavRailExtras, LG_QUERY } from '../components/Layout';
 import { SkeletonCard, SkeletonRow } from '../components/Skeleton';
-import { Avatar, SearchBox, StatusPill, useSlashFocus } from '../components/ui';
+import { SearchBox, StatusPill, useSlashFocus } from '../components/ui';
+import { DraftingReticles, StarBurst } from '../components/ui/MotionPrimitives';
+import {
+  prefersReducedMotion,
+  startAppViewTransition,
+  supportsNativeSiblingIndex,
+  supportsScrollDriven,
+  updateSpotlightCoords,
+  useDiscretePresence,
+  useHeroTransitionSlug,
+} from '../lib/motion';
 import { useToast } from '../components/ToastProvider';
 import { useAnnounce } from '../components/LiveAnnouncer';
 import { preloadArtifactPage } from '../App';
@@ -71,19 +80,21 @@ const PAGE_SIZE = 10;
 const ROOT_FOLDER_VALUE = '__root__';
 
 const TYPE_LABELS: Record<string, string> = {
-  'text/html': 'HTML',
-  'application/vnd.curio.react': 'React',
   'text/markdown': 'Markdown',
-  'image/svg+xml': 'SVG',
-  'application/vnd.curio.mermaid': 'Mermaid',
-  'application/vnd.curio.code': 'Code',
-  'text/csv': 'CSV',
-  'application/json': 'JSON',
-  'text/plain': 'Text',
-  'application/vnd.curio.slides': 'Slides',
-  'application/vnd.excalidraw+json': 'Excalidraw',
+  'application/vnd.curio.react': 'React',
+  'text/html': 'HTML',
   'application/vnd.curio.board+json': 'Board',
+  'application/vnd.curio.slides': 'Slides',
+  'application/vnd.curio.mermaid': 'Mermaid',
+  'application/vnd.excalidraw+json': 'Excalidraw',
+  'text/csv': 'CSV',
+  'application/vnd.curio.code': 'Code',
+  'application/json': 'JSON',
+  'image/svg+xml': 'SVG',
+  'text/plain': 'Text',
 };
+
+const TYPE_ORDER = Object.keys(TYPE_LABELS);
 
 /** The list view's compact sort control: one row per useful column/direction pair. */
 const SORT_OPTIONS: { value: string; label: string }[] = [
@@ -436,6 +447,7 @@ export function GalleryPage({ me, baseUrl }: PageProps) {
   const reviewableScope = scope !== 'public' && scope !== 'templates';
   const needsReview = reviewableScope && reviewFilter;
   const [items, setItems] = useState<ArtifactSummary[]>([]);
+  const [knownTypes, setKnownTypes] = useState<string[]>([]);
   const [totalItems, setTotalItems] = useState(0);
   const [folders, setFolders] = useState<FolderView[]>([]);
   const [newFolderName, setNewFolderName] = useState('');
@@ -467,13 +479,47 @@ export function GalleryPage({ me, baseUrl }: PageProps) {
   const foldersRef = useRef<FolderView[]>(folders);
   foldersRef.current = folders;
 
-  /* UI-UX U4: persisted grid/table view toggle. */
+  /* UI-UX U4: persisted grid/table view toggle (smooth View Transition when supported). */
   const [view, setView] = useState<GalleryView>(() => readGalleryView());
   const switchView = useCallback((next: GalleryView) => {
     writeGalleryView(next);
-    setView(next);
-    setSelectedSlugs(new Set());
+    startAppViewTransition(() => {
+      setView(next);
+      setSelectedSlugs(new Set());
+    });
   }, []);
+
+  /* Scroll-driven header fallback for browsers without animation-timeline: scroll(). */
+  const [headScrolled, setHeadScrolled] = useState(false);
+  useEffect(() => {
+    if (supportsScrollDriven()) return;
+    const onScroll = (): void => {
+      setHeadScrolled(window.scrollY > 24);
+    };
+    onScroll();
+    window.addEventListener('scroll', onScroll, { passive: true });
+    return () => window.removeEventListener('scroll', onScroll);
+  }, []);
+
+  const heroTransitionSlug = useHeroTransitionSlug();
+  const nativeSiblingSupported = useMemo(() => supportsNativeSiblingIndex(), []);
+  const [starBurstSlug, setStarBurstSlug] = useState<string | null>(null);
+  const starBurstTimerRef = useRef<number | null>(null);
+  useEffect(() => () => {
+    if (starBurstTimerRef.current !== null) window.clearTimeout(starBurstTimerRef.current);
+  }, []);
+
+  const openArtifactWithTransition = useCallback(
+    (targetSlug: string) => {
+      startAppViewTransition(
+        () => {
+          navigate(`/a/${targetSlug}`);
+        },
+        { heroSlug: targetSlug },
+      );
+    },
+    [navigate],
+  );
 
   /* `/` focuses the finder; `?` and typing inside fields are unaffected. */
   const searchRef = useRef<HTMLInputElement | null>(null);
@@ -481,6 +527,7 @@ export function GalleryPage({ me, baseUrl }: PageProps) {
 
   /* Compact Filters popover: Escape or an outside click closes it and returns focus. */
   const [filtersOpen, setFiltersOpen] = useState(false);
+  const filtersPresence = useDiscretePresence(filtersOpen, 140);
   const filtersPanelRef = useRef<HTMLDivElement | null>(null);
   const filtersTriggerRef = useRef<HTMLButtonElement | null>(null);
   useEffect(() => {
@@ -512,6 +559,9 @@ export function GalleryPage({ me, baseUrl }: PageProps) {
     direction: 'desc',
   });
   const [selectedSlugs, setSelectedSlugs] = useState<Set<string>>(new Set());
+  const bulkPresence = useDiscretePresence(selectedSlugs.size > 0 && view === 'table', 150);
+  const lastBulkCountRef = useRef(0);
+  if (selectedSlugs.size > 0) lastBulkCountRef.current = selectedSlugs.size;
   const [bulkTagDraft, setBulkTagDraft] = useState('');
   const [bulkBusy, setBulkBusy] = useState(false);
   const [activeDrag, setActiveDrag] = useState<ActiveDrag>(null);
@@ -655,6 +705,17 @@ export function GalleryPage({ me, baseUrl }: PageProps) {
         }
         setItems(rows);
         setTotalItems(count);
+        setKnownTypes((current) => {
+          // On an unfiltered load for the active scope/folder, refresh from visible rows so
+          // stale types disappear; when filtered by type/query, keep previously seen workspace types.
+          const base =
+            !type && !debouncedQuery.trim() && !debouncedTag.trim() && !starredOnly && !needsReview && page === 1
+              ? new Set<string>()
+              : new Set(current);
+          for (const row of rows) base.add(row.type);
+          const next = [...base];
+          return next.length === current.length && next.every((v, idx) => v === current[idx]) ? current : next;
+        });
         if (scope === 'mine' && !debouncedQuery.trim() && !debouncedTag.trim() && !type && !starredOnly && !needsReview) {
           setOwnedLoaded(true);
           offerGuide(count === 0);
@@ -753,6 +814,20 @@ export function GalleryPage({ me, baseUrl }: PageProps) {
     return [...tags].sort();
   }, [items]);
 
+  /* Workspace artifact types shown in the quick type-chip row below the heading. */
+  const availableTypes = useMemo(() => {
+    const present = new Set(knownTypes);
+    if (type) present.add(type);
+    return [...present].sort((a, b) => {
+      const ia = TYPE_ORDER.indexOf(a);
+      const ib = TYPE_ORDER.indexOf(b);
+      if (ia !== -1 && ib !== -1) return ia - ib;
+      if (ia !== -1) return -1;
+      if (ib !== -1) return 1;
+      return (TYPE_LABELS[a] ?? a).localeCompare(TYPE_LABELS[b] ?? b);
+    });
+  }, [knownTypes, type]);
+
   const selected = folders.find((folder) => folder.id === selectedFolder) ?? null;
 
   const folderPathById = useMemo(() => {
@@ -796,6 +871,13 @@ export function GalleryPage({ me, baseUrl }: PageProps) {
       const removeRow = starredOnly && wasStarred;
       const originalIndex = itemsRef.current.findIndex((item) => item.slug === slug);
       setError(null);
+      if (nextStarred && !prefersReducedMotion()) {
+        setStarBurstSlug(slug);
+        if (starBurstTimerRef.current !== null) window.clearTimeout(starBurstTimerRef.current);
+        starBurstTimerRef.current = window.setTimeout(() => {
+          setStarBurstSlug((current) => (current === slug ? null : current));
+        }, 460);
+      }
       // Optimistic update: flip the row (or remove it from Starred) before the write lands.
       setItems((current) => applyOptimisticStar(current, slug, nextStarred, starredOnly).items);
       if (removeRow) setTotalItems((current) => Math.max(0, current - 1));
@@ -1186,7 +1268,7 @@ export function GalleryPage({ me, baseUrl }: PageProps) {
           )
         : null}
 
-      <header className="library-head">
+      <header className="library-head" data-scrolled={headScrolled ? 'true' : undefined}>
         <div className="library-head-text">
           <nav aria-label="Breadcrumb" data-testid="library-breadcrumb" className="library-crumb">
             <Link to="/">{workspaceName}</Link>
@@ -1208,6 +1290,35 @@ export function GalleryPage({ me, baseUrl }: PageProps) {
           />
         </div>
       </header>
+
+      {availableTypes.length > 0 ? (
+        <div
+          className="library-type-chips"
+          role="group"
+          aria-label="Filter by artifact type"
+          data-testid="library-type-chips"
+        >
+          <button
+            type="button"
+            className="library-type-chip"
+            aria-pressed={type === ''}
+            onClick={() => startAppViewTransition(() => setType(''))}
+          >
+            All types
+          </button>
+          {availableTypes.map((mime) => (
+            <button
+              key={mime}
+              type="button"
+              className="library-type-chip"
+              aria-pressed={type === mime}
+              onClick={() => startAppViewTransition(() => setType(type === mime ? '' : mime))}
+            >
+              {TYPE_LABELS[mime] ?? mime}
+            </button>
+          ))}
+        </div>
+      ) : null}
 
       {!isLg ? (
         <nav className="filters" aria-label="Library filters" data-testid="library-filters">
@@ -1279,14 +1390,15 @@ export function GalleryPage({ me, baseUrl }: PageProps) {
                 Filters
                 {activeFilterCount > 0 ? <span className="filter-badge">{activeFilterCount}</span> : null}
               </button>
-              {filtersOpen ? (
+              {filtersPresence.mounted ? (
                 <div
                   ref={filtersPanelRef}
                   id="gallery-filters"
                   role="dialog"
                   aria-label="Filters"
                   tabIndex={-1}
-                  className="filter-pop curio-overlay-shadow"
+                  data-closing={filtersPresence.closing ? 'true' : undefined}
+                  className="filter-pop curio-overlay-shadow curio-spring-pop"
                 >
                   <div className="filter-field">
                     <label className="filter-label" htmlFor="gallery-type">
@@ -1377,7 +1489,13 @@ export function GalleryPage({ me, baseUrl }: PageProps) {
                 </div>
               ) : null}
             </div>
-            <div className="segmented" role="group" aria-label="Gallery view">
+            <div
+              className="segmented segmented-grid-2 has-thumb"
+              role="group"
+              aria-label="Gallery view"
+              style={{ ['--seg-index' as string]: view === 'table' ? 1 : 0 }}
+            >
+              <span className="segmented-thumb" aria-hidden="true" />
               <button
                 type="button"
                 aria-pressed={view === 'grid'}
@@ -1485,7 +1603,12 @@ export function GalleryPage({ me, baseUrl }: PageProps) {
                 <ArtifactCard
                   key={artifact.slug}
                   artifact={artifact}
+                  index={index}
                   eager={index < 6}
+                  nativeSiblingSupported={nativeSiblingSupported}
+                  isHeroTransition={heroTransitionSlug === artifact.slug}
+                  starBursting={starBurstSlug === artifact.slug}
+                  onOpenArtifact={openArtifactWithTransition}
                   folderPath={artifact.folder_id ? folderPathById.get(artifact.folder_id) ?? null : null}
                   onOpenFolder={openFolder}
                   onToggleStar={toggleStar}
@@ -1513,6 +1636,8 @@ export function GalleryPage({ me, baseUrl }: PageProps) {
               onToggleSelect={toggleSelect}
               onSelectAll={selectAll}
               onToggleStar={toggleStar}
+              starBurstSlug={starBurstSlug}
+              onOpenArtifact={openArtifactWithTransition}
               onDuplicate={duplicate}
               onSaveAsTemplate={saveAsTemplate}
               moveTargets={ownedFolderTargets}
@@ -1526,9 +1651,10 @@ export function GalleryPage({ me, baseUrl }: PageProps) {
           )}
         </div>
 
-        {selectedSlugs.size > 0 && view === 'table' ? (
+        {bulkPresence.mounted ? (
           <BulkActionBar
-            count={selectedSlugs.size}
+            count={selectedSlugs.size || lastBulkCountRef.current}
+            closing={bulkPresence.closing}
             busy={bulkBusy}
             tagDraft={bulkTagDraft}
             onTagDraft={setBulkTagDraft}
@@ -1749,7 +1875,12 @@ function warmArtifactOnPointerDown(
 
 const ArtifactCard = memo(function ArtifactCard({
   artifact,
+  index,
   eager = false,
+  nativeSiblingSupported,
+  isHeroTransition,
+  starBursting,
+  onOpenArtifact,
   folderPath,
   onOpenFolder,
   onToggleStar,
@@ -1765,7 +1896,12 @@ const ArtifactCard = memo(function ArtifactCard({
   onDragEnd,
 }: {
   artifact: ArtifactSummary;
+  index: number;
   eager?: boolean;
+  nativeSiblingSupported: boolean;
+  isHeroTransition: boolean;
+  starBursting: boolean;
+  onOpenArtifact: (slug: string) => void;
   folderPath: string | null;
   onOpenFolder: (folderId: string | null) => void;
   onToggleStar: (artifact: ArtifactSummary) => void;
@@ -1788,8 +1924,8 @@ const ArtifactCard = memo(function ArtifactCard({
     Boolean(artifact.open_proposals) && ['owner', 'co_owner', 'editor'].includes(artifact.role ?? '');
   const ownerLabel = artifact.role === 'owner' ? 'You' : artifact.owner_email ?? 'Owner';
   const folderId = artifact.folder_id ?? null;
-  const hasBadges = Boolean(
-    (folderId && folderPath) ||
+  const hasStatusOverlay = Boolean(
+    reviewable ||
       artifact.is_template ||
       artifact.public ||
       artifact.expires_at ||
@@ -1803,6 +1939,7 @@ const ArtifactCard = memo(function ArtifactCard({
       draggable={canDrag}
       onMouseEnter={preloadArtifactPage}
       onFocus={preloadArtifactPage}
+      onPointerMove={updateSpotlightCoords}
       onDragStart={(event) => {
         if (!canDrag) {
           event.preventDefault();
@@ -1815,54 +1952,29 @@ const ArtifactCard = memo(function ArtifactCard({
       }}
       onDragEnd={onDragEnd}
       data-testid={`artifact-card-${artifact.slug}`}
+      style={
+        !nativeSiblingSupported
+          ? ({ ['--sibling-index' as string]: Math.min(index + 1, 12) } as React.CSSProperties)
+          : undefined
+      }
       className={`filecard curio-lift ${canDrag ? 'cursor-grab active:cursor-grabbing' : ''} ${
         isDragging ? 'is-dragging' : ''
       }`}
     >
-      <Link
-        to={`/a/${artifact.slug}`}
-        title={artifact.title}
-        aria-label={artifact.title}
-        draggable={false}
-        className="filecard-link"
-        {...coverPress}
-        onPointerDown={(event) => {
-          coverPress.onPointerDown(event);
-          warmArtifactOnPointerDown(event, artifact.slug);
-        }}
-      >
-        <ArtifactArtwork artifact={artifact} eager={eager} />
-        <span className="filecard-name">{artifact.title}</span>
-        <span className="meta filecard-sub">
-          {typeLabel} · v{artifact.current_version} · {formatRelative(artifact.updated_at)}
-        </span>
-      </Link>
+      <DraftingReticles />
 
-      <button
-        type="button"
-        onClick={() => {
-          void onToggleStar(artifact);
-        }}
-        aria-pressed={Boolean(artifact.starred)}
-        aria-label={artifact.starred ? `Unstar ${artifact.title}` : `Star ${artifact.title}`}
-        data-touch-target
-        className="file-star filecard-star"
-      >
-        <Star aria-hidden="true" fill={artifact.starred ? 'currentColor' : 'none'} />
-      </button>
-
-      {hasBadges ? (
-        <div className="filecard-badges">
-          {folderId && folderPath ? (
-            <button
-              type="button"
-              onClick={() => onOpenFolder(folderId)}
-              title={`In folder: ${folderPath}`}
-              data-testid="artifact-folder-badge"
+      {hasStatusOverlay ? (
+        <div className="filecard-overlay-badges">
+          {reviewable ? (
+            <Link
+              to={`/a/${artifact.slug}?proposals=1`}
+              className="filecard-status"
+              aria-label={`Review ${artifact.open_proposals} ${
+                artifact.open_proposals === 1 ? 'proposal' : 'proposals'
+              }`}
             >
-              <Folder className="h-3 w-3" aria-hidden="true" />
-              <span>{folderPath}</span>
-            </button>
+              <StatusPill state="review" />
+            </Link>
           ) : null}
           {artifact.is_template ? (
             <span data-testid="artifact-template-badge">
@@ -1882,34 +1994,86 @@ const ArtifactCard = memo(function ArtifactCard({
         </div>
       ) : null}
 
-      <div className="filecard-foot">
-        <span className="filecard-owner">
-          <Avatar name={ownerLabel} email={artifact.owner_email} size={23} />
-          <span className="filecard-owner-label" title={ownerLabel}>
-            {ownerLabel}
-          </span>
+      <Link
+        to={`/a/${artifact.slug}`}
+        title={artifact.title}
+        aria-label={artifact.title}
+        draggable={false}
+        className="filecard-link"
+        {...coverPress}
+        onClick={(event) => {
+          coverPress.onClick(event);
+          if (
+            event.defaultPrevented ||
+            event.button !== 0 ||
+            event.metaKey ||
+            event.ctrlKey ||
+            event.shiftKey ||
+            event.altKey
+          ) {
+            return;
+          }
+          event.preventDefault();
+          onOpenArtifact(artifact.slug);
+        }}
+        onPointerDown={(event) => {
+          coverPress.onPointerDown(event);
+          warmArtifactOnPointerDown(event, artifact.slug);
+        }}
+      >
+        <div style={isHeroTransition ? { viewTransitionName: 'curio-artifact-hero' } : undefined}>
+          <ArtifactArtwork artifact={artifact} eager={eager} />
+        </div>
+        <span
+          className="filecard-name"
+          style={isHeroTransition ? { viewTransitionName: 'curio-artifact-title' } : undefined}
+        >
+          {artifact.title}
         </span>
-        <span className="filecard-foot-actions">
-          {reviewable ? (
-            <Link
-              to={`/a/${artifact.slug}?proposals=1`}
-              className="filecard-status"
-              aria-label={`Review ${artifact.open_proposals} ${
-                artifact.open_proposals === 1 ? 'proposal' : 'proposals'
-              }`}
+      </Link>
+
+      <div className="filecard-meta-row">
+        <div className="filecard-meta-left" title={`${typeLabel} · v${artifact.current_version} · ${ownerLabel}`}>
+          <span className="filecard-type-pill" data-testid="artifact-type-badge">
+            {typeLabel}
+          </span>
+          <span className="meta filecard-sub">
+            v{artifact.current_version} · {formatRelative(artifact.updated_at)}
+          </span>
+        </div>
+
+        <div className="filecard-meta-right">
+          {folderId && folderPath ? (
+            <button
+              type="button"
+              onClick={() => onOpenFolder(folderId)}
+              title={`In folder: ${folderPath}`}
+              data-testid="artifact-folder-badge"
+              className="filecard-folder-pill"
             >
-              <StatusPill state="review" />
-            </Link>
-          ) : (
-            <Link
-              to={`/a/${artifact.slug}`}
-              onPointerDown={(event) => warmArtifactOnPointerDown(event, artifact.slug)}
-              className="filecard-open"
-              aria-label={`Open ${artifact.title}`}
-            >
-              <ArrowUpRight aria-hidden="true" />
-            </Link>
-          )}
+              <Folder aria-hidden="true" />
+              <span>{folderPath}</span>
+            </button>
+          ) : null}
+
+          <button
+            type="button"
+            onClick={() => {
+              void onToggleStar(artifact);
+            }}
+            aria-pressed={Boolean(artifact.starred)}
+            aria-label={artifact.starred ? `Unstar ${artifact.title}` : `Star ${artifact.title}`}
+            data-touch-target
+            className="file-star filecard-star curio-star-host"
+          >
+            <Star
+              aria-hidden="true"
+              className={starBursting ? 'curio-star-pop' : undefined}
+              fill={artifact.starred ? 'currentColor' : 'none'}
+            />
+            <StarBurst active={starBursting} />
+          </button>
+
           <RowActions
             open={actionsOpen}
             onOpenChange={setActionsOpen}
@@ -1922,7 +2086,7 @@ const ArtifactCard = memo(function ArtifactCard({
             fileTarget={fileTarget}
             onFile={onFile}
           />
-        </span>
+        </div>
       </div>
     </li>
   );
@@ -1942,6 +2106,8 @@ const ArtifactList = memo(function ArtifactList({
   onToggleSelect,
   onSelectAll,
   onToggleStar,
+  starBurstSlug,
+  onOpenArtifact,
   onDuplicate,
   onSaveAsTemplate,
   moveTargets,
@@ -1961,6 +2127,8 @@ const ArtifactList = memo(function ArtifactList({
   onToggleSelect: (slug: string) => void;
   onSelectAll: (selectAll: boolean) => void;
   onToggleStar: (artifact: ArtifactSummary) => void;
+  starBurstSlug: string | null;
+  onOpenArtifact: (slug: string) => void;
   onDuplicate: (slug: string) => void;
   onSaveAsTemplate: (artifact: ArtifactSummary) => void;
   moveTargets: FolderMoveTarget[];
@@ -2064,6 +2232,11 @@ const ArtifactList = memo(function ArtifactList({
                   onMouseEnter={preloadArtifactPage}
                   onFocus={preloadArtifactPage}
                   onPointerDown={(event) => warmArtifactOnPointerDown(event, artifact.slug)}
+                  onClick={(event) => {
+                    if (event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+                    event.preventDefault();
+                    onOpenArtifact(artifact.slug);
+                  }}
                   className="fileRow-name"
                 >
                   {artifact.title}
@@ -2093,9 +2266,14 @@ const ArtifactList = memo(function ArtifactList({
                 aria-pressed={Boolean(artifact.starred)}
                 aria-label={artifact.starred ? `Unstar ${artifact.title}` : `Star ${artifact.title}`}
                 data-touch-target
-                className="file-star fileRow-star"
+                className="file-star fileRow-star curio-star-host"
               >
-                <Star aria-hidden="true" fill={artifact.starred ? 'currentColor' : 'none'} />
+                <Star
+                  aria-hidden="true"
+                  className={starBurstSlug === artifact.slug ? 'curio-star-pop' : undefined}
+                  fill={artifact.starred ? 'currentColor' : 'none'}
+                />
+                <StarBurst active={starBurstSlug === artifact.slug} />
               </button>
               {reviewable ? (
                 <Link
@@ -2181,7 +2359,7 @@ const RowActions = memo(function RowActions({
         <DropdownMenu.Content
           align="end"
           sideOffset={4}
-          className="curio-overlay-shadow z-50 min-w-44 border border-[var(--color-line-strong)] bg-[var(--color-surface)] p-1 text-sm"
+          className="curio-overlay-shadow curio-spring-pop z-50 min-w-44 border border-[var(--color-line-strong)] bg-[var(--color-surface)] p-1 text-sm"
         >
           <DropdownMenu.Item asChild>
             <Link to={`/a/${artifact.slug}`} className={MENU_ITEM_CLASS}>
@@ -2306,6 +2484,7 @@ const RowActions = memo(function RowActions({
 
 function BulkActionBar({
   count,
+  closing = false,
   moveTargets,
   busy,
   tagDraft,
@@ -2315,6 +2494,7 @@ function BulkActionBar({
   onClear,
 }: {
   count: number;
+  closing?: boolean;
   moveTargets: FolderMoveTarget[];
   busy: boolean;
   tagDraft: string;
@@ -2325,8 +2505,9 @@ function BulkActionBar({
 }) {
   return (
     <div
-      className="sticky bottom-0 flex flex-wrap items-center gap-2 border-t border-[var(--color-line-strong)] bg-[var(--color-surface-weak)] p-3 text-sm"
+      className="curio-bulk-dock curio-overlay-shadow sticky bottom-3 z-20 flex flex-wrap items-center gap-2 border border-[var(--color-line-strong)] bg-[var(--color-surface)] p-3 text-sm"
       data-testid="bulk-action-bar"
+      data-closing={closing ? 'true' : undefined}
       role="region"
       aria-label="Bulk actions"
     >
