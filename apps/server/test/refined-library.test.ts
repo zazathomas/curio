@@ -1,4 +1,5 @@
 import { afterEach, expect, it } from 'vitest';
+import { THUMBNAIL_RENDER_DOC_MAX_HTML_BYTES } from '../src/services/viewerDescriptor.js';
 import { createHarness, type Harness } from './helpers.js';
 import { agentRequest, createArtifact, grant, mintToken, signIn, webRequest } from './support.js';
 
@@ -116,4 +117,74 @@ it('gives web gallery readers a trimmed live-thumbnail source with the code lang
   expect(agentList.text).not.toContain('thumbnail_source');
   const agentPreview = await agentRequest(h, token, `/api/v1/artifacts/${code.slug}/preview`);
   expect(agentPreview.body).toMatchObject({ preview: null, thumbnail_source: null });
+});
+
+it('bundles zero-capability thumbnail_render_doc on web gallery reads only, with bounded inline HTML size', async () => {
+  const h = app = await createHarness({ env: { CAP_STORAGE: 'true' } });
+  const owner = await signIn(h, 'thumb-render-doc@example.com');
+  const reactApp = await createArtifact(h, owner, {
+    title: 'Widget',
+    type: 'application/vnd.curio.react',
+    capabilities: ['downloads', 'storage'],
+    content: 'export default function App() { return <h1>Widget</h1>; }',
+  });
+  const htmlApp = await createArtifact(h, owner, {
+    title: 'Small HTML',
+    type: 'text/html',
+    capabilities: ['downloads'],
+    content: '<!doctype html><html><body><h1>Small</h1></body></html>',
+  });
+  const hugeHtml = await createArtifact(h, owner, {
+    title: 'Huge HTML',
+    type: 'text/html',
+    content: `<!doctype html><html><body><p>${'x'.repeat(THUMBNAIL_RENDER_DOC_MAX_HTML_BYTES + 1024)}</p></body></html>`,
+  });
+
+  const list = await webRequest(h, owner, '/api/v1/artifacts?scope=mine&include_preview=true');
+  expect(list.status).toBe(200);
+  expect(list.headers.get('cache-control')).toBe('no-store');
+  const rows = (
+    list.body as {
+      artifacts: {
+        slug: string;
+        thumbnail_render_doc?: {
+          mode: string;
+          html?: string;
+          slug: string;
+          version: number;
+          capabilities: string[];
+          byok_allowed: boolean;
+        };
+      }[];
+    }
+  ).artifacts;
+
+  const reactRow = rows.find((row) => row.slug === reactApp.slug);
+  expect(reactRow?.thumbnail_render_doc).toMatchObject({
+    mode: 'srcdoc',
+    slug: reactApp.slug,
+    version: 1,
+    capabilities: [],
+    byok_allowed: false,
+  });
+  expect(reactRow?.thumbnail_render_doc?.html).toContain('curio:ready');
+  expect(reactRow?.thumbnail_render_doc?.html).not.toContain('collectCheckDiagnostics');
+
+  const htmlRow = rows.find((row) => row.slug === htmlApp.slug);
+  expect(htmlRow?.thumbnail_render_doc).toMatchObject({
+    mode: 'srcdoc',
+    slug: htmlApp.slug,
+    version: 1,
+    capabilities: [],
+    byok_allowed: false,
+  });
+  // Oversized inline HTML stays out of the list payload and falls back to /render-doc.
+  expect(rows.find((row) => row.slug === hugeHtml.slug)?.thumbnail_render_doc).toBeUndefined();
+
+  // Plain list requests and agent tokens never receive thumbnail_render_doc.
+  const plain = await webRequest(h, owner, '/api/v1/artifacts?scope=mine');
+  expect(plain.text).not.toContain('thumbnail_render_doc');
+  const token = await mintToken(h, owner.userId, ['curio:read']);
+  const agentList = await agentRequest(h, token, '/api/v1/artifacts?scope=mine&include_preview=true');
+  expect(agentList.text).not.toContain('thumbnail_render_doc');
 });

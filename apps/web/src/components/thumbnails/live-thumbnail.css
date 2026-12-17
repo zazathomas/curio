@@ -92,8 +92,21 @@
 .live-thumb__frame {
   display: block;
   border: 0;
-  background: #ffffff;
+  background: transparent;
+  opacity: 0;
+  transition: opacity 120ms ease-out;
   pointer-events: none;
+}
+
+.live-thumb__frame.is-ready {
+  background: #ffffff;
+  opacity: 1;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .live-thumb__frame {
+    transition: none;
+  }
 }
 
 .live-thumb__app-placeholder {

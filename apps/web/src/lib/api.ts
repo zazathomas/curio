@@ -50,7 +50,10 @@ async function requestFile(path: string, body: unknown): Promise<{ blob: Blob; f
   return { blob: await response.blob(), filename };
 }
 
-async function request<T>(path: string, init: RequestInit = {}, signal?: AbortSignal): Promise<T> {
+type FetchPriority = 'high' | 'low' | 'auto';
+type CurioRequestInit = RequestInit & { priority?: FetchPriority };
+
+async function request<T>(path: string, init: CurioRequestInit = {}, signal?: AbortSignal): Promise<T> {
   const headers = new Headers(init.headers);
   if (init.body && typeof init.body === 'string' && !headers.has('content-type')) {
     headers.set('content-type', 'application/json');
@@ -60,7 +63,7 @@ async function request<T>(path: string, init: RequestInit = {}, signal?: AbortSi
     headers,
     credentials: 'same-origin',
     ...(signal ? { signal } : {}),
-  });
+  } as RequestInit);
   if (response.status === 204) return undefined as T;
   const contentType = response.headers.get('content-type') ?? '';
   const payload = contentType.includes('application/json')
@@ -117,6 +120,8 @@ export interface ArtifactSummary {
   /** Trimmed current-version source for the gallery's live thumbnail (web gallery only). */
   thumbnail_source?: string | null;
   thumbnail_language?: string | null;
+  /** Zero-capability sandbox render doc bundled on gallery list reads (eliminates per-card render-doc waterfalls). */
+  thumbnail_render_doc?: RenderDoc | null;
   url?: string;
 }
 
@@ -660,10 +665,181 @@ export interface WorkspaceCountsResponse {
 }
 
 const RENDER_DOC_PREFETCH_TTL_MS = 5_000;
+const AUTH_CONFIG_DEDUPE_TTL_MS = 5_000;
+const AUTHED_BOOT_HINT_KEY = 'curio:authed';
+const GALLERY_BOOT_PAGE_SIZE = 10;
+
 const prefetchedRenderDocs = new Map<string, { promise: Promise<RenderDoc>; expiresAt: number }>();
+const prefetchedViewerDescriptors = new Map<string, { promise: Promise<ViewerDescriptor>; expiresAt: number }>();
+let prefetchedBootMe: { promise: Promise<MeResponse>; expiresAt: number } | null = null;
+let prefetchedListArtifacts: {
+  path: string;
+  promise: Promise<{ artifacts: ArtifactSummary[]; next_cursor: string | null; total?: number }>;
+  expiresAt: number;
+} | null = null;
+
+type AuthConfigResponse = {
+  base_url: string;
+  auth_mode: string;
+  modes: string[];
+  local_auto_login: boolean;
+  plugin_name?: string | null;
+  plugin_hybrid?: boolean;
+  branding?: {
+    name: string;
+    banner_text: string;
+    banner_tone: 'neutral' | 'info' | 'warning';
+    logo_url?: string;
+    favicon_url?: string;
+  };
+};
+let cachedAuthConfig: { promise: Promise<AuthConfigResponse>; expiresAt: number } | null = null;
 
 function renderDocCacheKey(slug: string, version?: number): string {
   return `${slug}@${version ?? 'latest'}`;
+}
+
+/** Remember whether this tab had an authenticated session so refreshes can prefetch `/` in parallel with `/api/v1/me`. */
+export function setAuthedBootHint(authenticated: boolean): void {
+  try {
+    if (authenticated) window.sessionStorage.setItem(AUTHED_BOOT_HINT_KEY, '1');
+    else window.sessionStorage.removeItem(AUTHED_BOOT_HINT_KEY);
+  } catch {
+    /* sessionStorage unavailable */
+  }
+}
+
+function hasAuthedBootHint(): boolean {
+  try {
+    return window.sessionStorage.getItem(AUTHED_BOOT_HINT_KEY) === '1';
+  } catch {
+    return false;
+  }
+}
+
+/** Start `/api/v1/me` and `/auth/config` at module boot so they overlap with React mount. */
+export function prefetchBootSession(): void {
+  const now = Date.now();
+  if (!prefetchedBootMe || prefetchedBootMe.expiresAt <= now) {
+    const promise = request<MeResponse>('/api/v1/me');
+    prefetchedBootMe = { promise, expiresAt: now + RENDER_DOC_PREFETCH_TTL_MS };
+    void promise.catch(() => {
+      if (prefetchedBootMe?.promise === promise) prefetchedBootMe = null;
+    });
+  }
+  void api.authConfig().catch(() => null);
+}
+
+/** Consume the boot-prefetched `/api/v1/me` once; subsequent calls hit the server fresh. */
+export function consumeBootMe(): Promise<MeResponse> {
+  const cached = prefetchedBootMe;
+  prefetchedBootMe = null;
+  if (cached && cached.expiresAt > Date.now()) return cached.promise;
+  return api.me();
+}
+
+function buildListArtifactsPath(params: {
+  scope: 'mine' | 'shared' | 'public' | 'session' | 'folder' | 'templates';
+  category?: string;
+  query?: string;
+  type?: string;
+  tag?: string;
+  starred?: boolean;
+  needs_review?: boolean;
+  include_preview?: boolean;
+  folder_id?: string;
+  limit?: number;
+  offset?: number;
+  cursor?: string | null;
+}): string {
+  const search = new URLSearchParams({ scope: params.scope });
+  if (params.query) search.set('query', params.query);
+  if (params.type) search.set('type', params.type);
+  if (params.tag) search.set('tag', params.tag);
+  if (params.category) search.set('category', params.category);
+  if (params.starred) search.set('starred', 'true');
+  if (params.needs_review) search.set('needs_review', 'true');
+  if (params.include_preview) search.set('include_preview', 'true');
+  if (params.folder_id) search.set('folder_id', params.folder_id);
+  if (params.limit) search.set('limit', String(params.limit));
+  if (params.offset !== undefined) search.set('offset', String(params.offset));
+  if (params.cursor) search.set('cursor', params.cursor);
+  return `/api/v1/artifacts?${search.toString()}`;
+}
+
+type GalleryScope = 'mine' | 'shared' | 'public' | 'session' | 'folder' | 'templates';
+const GALLERY_SCOPES = new Set<string>(['shared', 'public', 'session', 'templates']);
+
+function initialGalleryPath(search: string): string {
+  const sp = new URLSearchParams(search);
+  const folderId = sp.get('folder');
+  const scopeParam = sp.get('scope');
+  const scope: GalleryScope =
+    folderId !== null ? 'folder' : scopeParam && GALLERY_SCOPES.has(scopeParam) ? (scopeParam as GalleryScope) : 'mine';
+  const rawPage = Number(sp.get('page'));
+  const page = Number.isInteger(rawPage) && rawPage >= 1 ? rawPage : 1;
+  const query = (sp.get('q') ?? '').trim();
+  const type = sp.get('type') ?? '';
+  const tag = (sp.get('tag') ?? '').trim().toLowerCase();
+  return buildListArtifactsPath({
+    scope,
+    ...(query ? { query } : {}),
+    ...(type ? { type } : {}),
+    ...(tag ? { tag } : {}),
+    ...(sp.get('starred') === '1' ? { starred: true } : {}),
+    ...(scope === 'folder' && folderId ? { folder_id: folderId } : {}),
+    include_preview: true,
+    limit: GALLERY_BOOT_PAGE_SIZE,
+    offset: (page - 1) * GALLERY_BOOT_PAGE_SIZE,
+  });
+}
+
+/**
+ * Speculatively start the initial gallery list fetch in parallel with `/api/v1/me` on `/`
+ * reloads for already-authenticated tabs. Never fires for fresh unauthenticated visits.
+ */
+export function prefetchInitialGallery(search: string): void {
+  if (!hasAuthedBootHint()) return;
+  const path = initialGalleryPath(search);
+  const now = Date.now();
+  if (prefetchedListArtifacts && prefetchedListArtifacts.path === path && prefetchedListArtifacts.expiresAt > now) {
+    return;
+  }
+  const promise = request<{ artifacts: ArtifactSummary[]; next_cursor: string | null; total?: number }>(path);
+  prefetchedListArtifacts = { path, promise, expiresAt: now + RENDER_DOC_PREFETCH_TTL_MS };
+  void promise.catch(() => {
+    if (prefetchedListArtifacts?.promise === promise) prefetchedListArtifacts = null;
+  });
+}
+
+export function clearInitialGalleryPrefetch(): void {
+  prefetchedListArtifacts = null;
+}
+
+/**
+ * Start fetching an artifact's viewer descriptor ahead of `<ArtifactPage>` mount (either at
+ * page boot for `/a/:slug` reloads, or on pointerdown of a gallery card link).
+ */
+export function prefetchViewerDescriptor(slug: string, version?: number): void {
+  if (!slug) return;
+  const key = renderDocCacheKey(slug, version);
+  const now = Date.now();
+  const existing = prefetchedViewerDescriptors.get(key);
+  if (existing && existing.expiresAt > now) return;
+  const suffix = version ? `?version=${version}` : '';
+  const promise = request<ViewerDescriptor>(
+    `/api/v1/artifacts/${encodeURIComponent(slug)}/viewer-descriptor${suffix}`,
+  );
+  prefetchedViewerDescriptors.set(key, { promise, expiresAt: now + RENDER_DOC_PREFETCH_TTL_MS });
+  void promise.catch(() => {
+    const current = prefetchedViewerDescriptors.get(key);
+    if (current?.promise === promise) prefetchedViewerDescriptors.delete(key);
+  });
+}
+
+/** Drop prefetched viewer descriptors so a remounting or reloaded viewer never reuses stale data. */
+export function clearViewerDescriptorPrefetch(): void {
+  prefetchedViewerDescriptors.clear();
 }
 
 /** Seed the short-lived render-doc cache with a descriptor already fetched for this exact version. */
@@ -681,6 +857,7 @@ export function primeRenderDoc(slug: string, version: number, doc: RenderDoc): v
  */
 export function clearRenderDocPrefetch(): void {
   prefetchedRenderDocs.clear();
+  prefetchedViewerDescriptors.clear();
 }
 
 /**
@@ -707,21 +884,16 @@ export const api = {
     oauth_authorized: boolean;
     check: { method: 'oauth' | 'static'; at: number; can_create: boolean } | null;
   }> => request('/api/v1/tokens/connection', { signal, cache: 'no-store' }),
-  authConfig: (): Promise<{
-    base_url: string;
-    auth_mode: string;
-    modes: string[];
-    local_auto_login: boolean;
-    plugin_name?: string | null;
-    plugin_hybrid?: boolean;
-    branding?: {
-      name: string;
-      banner_text: string;
-      banner_tone: 'neutral' | 'info' | 'warning';
-      logo_url?: string;
-      favicon_url?: string;
-    };
-  }> => request('/auth/config'),
+  authConfig: (): Promise<AuthConfigResponse> => {
+    const now = Date.now();
+    if (cachedAuthConfig && cachedAuthConfig.expiresAt > now) return cachedAuthConfig.promise;
+    const promise = request<AuthConfigResponse>('/auth/config', { priority: 'low' });
+    cachedAuthConfig = { promise, expiresAt: now + AUTH_CONFIG_DEDUPE_TTL_MS };
+    void promise.catch(() => {
+      if (cachedAuthConfig?.promise === promise) cachedAuthConfig = null;
+    });
+    return promise;
+  },
   requestMagicLink: (email: string): Promise<{ ok: boolean }> =>
     request('/auth/magic-link', { method: 'POST', body: JSON.stringify({ email }) }),
   localLogin: (email?: string): Promise<{ ok: boolean }> =>
@@ -746,25 +918,21 @@ export const api = {
     },
     signal?: AbortSignal,
   ): Promise<{ artifacts: ArtifactSummary[]; next_cursor: string | null; total?: number }> => {
-    const search = new URLSearchParams({ scope: params.scope });
-    if (params.query) search.set('query', params.query);
-    if (params.type) search.set('type', params.type);
-    if (params.tag) search.set('tag', params.tag);
-    if (params.category) search.set('category', params.category);
-    if (params.starred) search.set('starred', 'true');
-    if (params.needs_review) search.set('needs_review', 'true');
-    if (params.include_preview) search.set('include_preview', 'true');
-    if (params.folder_id) search.set('folder_id', params.folder_id);
-    if (params.limit) search.set('limit', String(params.limit));
-    if (params.offset !== undefined) search.set('offset', String(params.offset));
-    if (params.cursor) search.set('cursor', params.cursor);
-    return request(`/api/v1/artifacts?${search.toString()}`, {}, signal);
+    const path = buildListArtifactsPath(params);
+    if (!signal && prefetchedListArtifacts) {
+      const cached = prefetchedListArtifacts;
+      prefetchedListArtifacts = null;
+      if (cached.path === path && cached.expiresAt > Date.now()) {
+        return cached.promise;
+      }
+    }
+    return request(path, {}, signal);
   },
   /** Nav-rail counts: one authenticated request instead of per-scope list/inbox storms. */
   workspaceCounts: (signal?: AbortSignal): Promise<WorkspaceCountsResponse> =>
-    request('/api/v1/workspace/counts', {}, signal),
+    request('/api/v1/workspace/counts', { priority: 'low' }, signal),
 
-  folders: (): Promise<{ folders: FolderView[] }> => request('/api/v1/folders'),
+  folders: (): Promise<{ folders: FolderView[] }> => request('/api/v1/folders', { priority: 'low' }),
   createFolder: (input: { name: string; parent_id?: string | null }): Promise<{ folder: FolderView }> =>
     request('/api/v1/folders', { method: 'POST', body: JSON.stringify(input) }),
   updateFolder: (id: string, input: { name?: string; parent_id?: string | null }): Promise<{ folder: FolderView }> =>
@@ -809,7 +977,7 @@ export const api = {
     }),
   /* M28 living dashboard refresh. */
   refreshSchedule: (slug: string): Promise<{ schedule: RefreshScheduleSummary | null; can_configure: boolean }> =>
-    request(`/api/v1/artifacts/${encodeURIComponent(slug)}/refresh`),
+    request(`/api/v1/artifacts/${encodeURIComponent(slug)}/refresh`, { priority: 'low' }),
   configureRefresh: (
     slug: string,
     input: {
@@ -920,7 +1088,17 @@ export const api = {
    */
   livePreview: (slug: string, signal: AbortSignal): Promise<{ version: number; content: string | null }> =>
     request(`/api/v1/artifacts/${encodeURIComponent(slug)}/live-preview`, { signal, cache: 'no-store' }),
-  viewerDescriptor: (slug: string, version?: number): Promise<ViewerDescriptor> => {
+  viewerDescriptor: (
+    slug: string,
+    version?: number,
+    options?: { usePrefetch?: boolean },
+  ): Promise<ViewerDescriptor> => {
+    const key = renderDocCacheKey(slug, version);
+    const cached = prefetchedViewerDescriptors.get(key);
+    prefetchedViewerDescriptors.delete(key);
+    if (options?.usePrefetch && cached && cached.expiresAt > Date.now()) {
+      return cached.promise;
+    }
     const suffix = version ? `?version=${version}` : '';
     return request<ViewerDescriptor>(
       `/api/v1/artifacts/${encodeURIComponent(slug)}/viewer-descriptor${suffix}`,
@@ -968,7 +1146,7 @@ export const api = {
   ): Promise<{ slug: string; version: number; no_op?: boolean }> =>
     request(`/api/v1/artifacts/${encodeURIComponent(slug)}`, { method: 'PUT', body: JSON.stringify(input) }),
   versions: (slug: string): Promise<{ versions: VersionView[]; current_version: number }> =>
-    request(`/api/v1/artifacts/${encodeURIComponent(slug)}/versions`),
+    request(`/api/v1/artifacts/${encodeURIComponent(slug)}/versions`, { priority: 'low' }),
   diff: (slug: string, from: number, to?: number): Promise<{ unified: string; files: { file: string; status: string; patch: string }[]; additions: number; deletions: number; from: VersionView; to: VersionView }> => {
     const search = new URLSearchParams({ from: String(from) });
     if (to) search.set('to', String(to));
@@ -997,7 +1175,7 @@ export const api = {
     can_review: boolean;
     can_propose: boolean;
     agent_proposal_lock: boolean;
-  }> => request(`/api/v1/artifacts/${encodeURIComponent(slug)}/proposals?status=${status}`),
+  }> => request(`/api/v1/artifacts/${encodeURIComponent(slug)}/proposals?status=${status}`, { priority: 'low' }),
   createProposal: (
     slug: string,
     input: {
@@ -1088,7 +1266,7 @@ export const api = {
     }),
 
   comments: (slug: string): Promise<{ comments: CommentView[] }> =>
-    request(`/api/v1/artifacts/${encodeURIComponent(slug)}/comments`),
+    request(`/api/v1/artifacts/${encodeURIComponent(slug)}/comments`, { priority: 'low' }),
   addComment: (
     slug: string,
     body: string,

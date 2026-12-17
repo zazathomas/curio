@@ -1,5 +1,7 @@
 import { LocalAssetContext, localImageResolver } from '../../lib/localAssets';
-import { lazy, memo, Suspense, useCallback, useContext, useDeferredValue, useEffect, useMemo, useRef, useState, type ReactElement } from 'react';
+import { lazy, memo, Suspense, useCallback, useContext, useDeferredValue, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactElement } from 'react';
+import { marked } from 'marked';
+import { lazyWithPreload } from '../../lib/lazyWithPreload';
 import { useSwipe } from '../../lib/touch';
 import { slideAnchor, splitSlides } from '@curio/shared/slides';
 import type { ExcalidrawImperativeAPI, ExcalidrawProps } from '@excalidraw/excalidraw/types';
@@ -25,9 +27,11 @@ import { copyToClipboard } from '../../lib/handoff';
 import './media-viewers.css';
 import './doc-viewers.css';
 
-const LazyBoardViewer = lazy(() =>
-  import('./BoardViewer').then((module) => ({ default: module.BoardViewer })),
-);
+const boardViewerRoute = lazyWithPreload(() => import('./BoardViewer'), (module) => module.BoardViewer);
+const LazyBoardViewer = boardViewerRoute.Component;
+export const preloadBoardViewer = (): void => {
+  void boardViewerRoute.preload();
+};
 const LazySourceEditor = lazy(() =>
   import('../editors/SourceEditor').then((module) => ({ default: module.SourceEditor })),
 );
@@ -91,48 +95,20 @@ export interface MarkdownViewerProps {
   slide?: boolean;
 }
 
-type MarkedApi = typeof import('marked').marked;
-let markedApiCache: MarkedApi | null = null;
-let markedApiPromise: Promise<MarkedApi> | null = null;
+type MarkedApi = typeof marked;
+const markedApiCache: MarkedApi = marked;
 
-function loadMarkedApi(): Promise<MarkedApi> {
-  if (markedApiCache) return Promise.resolve(markedApiCache);
-  if (!markedApiPromise) {
-    markedApiPromise = import('marked').then(({ marked }) => {
-      markedApiCache = marked;
-      return marked;
-    });
-  }
-  return markedApiPromise;
-}
-
-function parseMarkdownHtml(marked: MarkedApi, content: string): string {
-  return marked.parse(content, { gfm: true, async: false, breaks: false }) as string;
+function parseMarkdownHtml(markedApi: MarkedApi, content: string): string {
+  return markedApi.parse(content, { gfm: true, async: false, breaks: false }) as string;
 }
 
 /** Sanitized GFM with syntax highlighting, KaTeX math and Mermaid diagrams (RD-1). */
 export function MarkdownViewer({ content, slide = false }: MarkdownViewerProps) {
-  // `marked` is fetched on demand like highlight.js, KaTeX and Mermaid below, so its cost is
-  // only paid by Markdown views. Once loaded, later renders parse synchronously in useMemo.
-  const [markedApi, setMarkedApi] = useState<MarkedApi | null>(() => markedApiCache);
-  useEffect(() => {
-    if (markedApi) return;
-    let cancelled = false;
-    void loadMarkedApi().then((marked) => {
-      if (!cancelled) setMarkedApi(() => marked);
-    });
-    return () => {
-      cancelled = true;
-    };
-  }, [markedApi]);
-  const html = useMemo(
-    () => (markedApi ? parseMarkdownHtml(markedApi, content) : null),
-    [content, markedApi],
-  );
+  const html = useMemo(() => parseMarkdownHtml(markedApiCache, content), [content]);
 
   return (
     <div className={`print-surface ${slide ? '' : 'min-h-[calc(100dvh-3rem)]'} bg-[var(--color-surface)] px-6 py-8 sm:px-10`}>
-      {html === null ? null : <MarkdownBody html={html} slide={slide} />}
+      <MarkdownBody html={html} slide={slide} />
     </div>
   );
 }
@@ -141,10 +117,10 @@ function MarkdownBody({ html, slide }: { html: string; slide: boolean }) {
   const resolveImage = useContext(LocalAssetContext);
   const ref = useRef<HTMLDivElement | null>(null);
 
-  useEffect(() => {
+  // Paint sanitized Markdown synchronously before first paint (eliminates blank-white flash).
+  useLayoutEffect(() => {
     const node = ref.current;
     if (!node) return;
-    let cancelled = false;
     renderSanitizedInto(node, html, resolveImage);
     // Links open in a new tab unless they target a heading anchor in the same document.
     for (const anchor of Array.from(node.querySelectorAll<HTMLAnchorElement>('a[href]'))) {
@@ -162,6 +138,14 @@ function MarkdownBody({ html, slide }: { html: string; slide: boolean }) {
     // from untrusted input.
     decorateCallouts(node);
     decorateDetails(node);
+    // CM-6: headings get stable, slugified ids so `/a/:slug#heading` works on Markdown.
+    assignHeadingIds(node);
+  }, [html, resolveImage]);
+
+  useEffect(() => {
+    const node = ref.current;
+    if (!node) return;
+    let cancelled = false;
     const run = async (): Promise<void> => {
       // M26: detect Mermaid blocks BEFORE syntax highlighting so Mermaid fences are never
       // passed through highlight.js (and Mermaid-only docs skip loading highlight.js entirely).
@@ -234,11 +218,6 @@ function MarkdownBody({ html, slide }: { html: string; slide: boolean }) {
     return () => {
       cancelled = true;
     };
-  }, [html, resolveImage]);
-
-  // CM-6: headings get stable, slugified ids so `/a/:slug#heading` works on Markdown.
-  useEffect(() => {
-    if (ref.current) assignHeadingIds(ref.current);
   }, [html, resolveImage]);
 
   // CM-6: jump to `window.location.hash` on mount and on every hash change.

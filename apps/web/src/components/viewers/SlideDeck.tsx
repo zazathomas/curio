@@ -1,4 +1,5 @@
-import { memo, useCallback, useEffect, useLayoutEffect, useRef, useState, type ReactNode, type RefObject } from 'react';
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode, type RefObject } from 'react';
+import { marked } from 'marked';
 import { renderSanitizedInto } from '../../lib/safeDom';
 import './slide-deck.css';
 
@@ -125,27 +126,14 @@ export function SlideCanvas({ index, children, fit = 'width', contentKey, classN
   );
 }
 
-type MarkedApi = typeof import('marked').marked;
-let liteMarked: MarkedApi | null = null;
-let liteMarkedPromise: Promise<MarkedApi> | null = null;
+type MarkedApi = typeof marked;
 const LITE_HTML_CACHE_LIMIT = 100;
 const liteHtmlCache = new Map<string, string>();
 
-function loadLiteMarked(): Promise<MarkedApi> {
-  if (liteMarked) return Promise.resolve(liteMarked);
-  if (!liteMarkedPromise) {
-    liteMarkedPromise = import('marked').then(({ marked }) => {
-      liteMarked = marked;
-      return marked;
-    });
-  }
-  return liteMarkedPromise;
-}
-
-function parseLiteHtml(marked: MarkedApi, markdown: string): string {
+function parseLiteHtml(markedApi: MarkedApi, markdown: string): string {
   const cached = liteHtmlCache.get(markdown);
   if (cached !== undefined) return cached;
-  const html = marked.parse(markdown, { gfm: true, async: false, breaks: false }) as string;
+  const html = markedApi.parse(markdown, { gfm: true, async: false, breaks: false }) as string;
   if (liteHtmlCache.size >= LITE_HTML_CACHE_LIMIT) {
     const oldest = liteHtmlCache.keys().next().value;
     if (oldest !== undefined) liteHtmlCache.delete(oldest);
@@ -157,28 +145,11 @@ function parseLiteHtml(marked: MarkedApi, markdown: string): string {
 /** Lightweight sanitized Markdown for thumbnails (no Mermaid/KaTeX/highlight passes). */
 export function LiteSlideBody({ markdown }: { markdown: string }) {
   const ref = useRef<HTMLDivElement | null>(null);
-  const [html, setHtml] = useState<string | null>(() => liteHtmlCache.get(markdown) ?? null);
-  useEffect(() => {
-    let cancelled = false;
-    const cached = liteHtmlCache.get(markdown);
-    if (cached !== undefined) {
-      setHtml(cached);
-      return;
-    }
-    if (liteMarked) {
-      setHtml(parseLiteHtml(liteMarked, markdown));
-      return;
-    }
-    void loadLiteMarked().then((marked) => {
-      if (!cancelled) setHtml(parseLiteHtml(marked, markdown));
-    });
-    return () => {
-      cancelled = true;
-    };
-  }, [markdown]);
-  useEffect(() => {
+  const html = useMemo(() => parseLiteHtml(marked, markdown), [markdown]);
+  // Populate before first paint so Markdown/Slides thumbnails never flash a blank white page.
+  useLayoutEffect(() => {
     const node = ref.current;
-    if (!node || html === null) return;
+    if (!node) return;
     renderSanitizedInto(node, html);
   }, [html]);
   return <div ref={ref} className="prose max-w-none" />;

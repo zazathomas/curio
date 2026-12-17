@@ -1238,8 +1238,16 @@ export function ArtifactPage({ me }: ArtifactPageProps) {
 
   if (!artifact || !version) {
     return (
-      <div className="border border-[var(--color-line)] bg-[var(--color-surface)] p-8 text-sm text-[var(--color-muted)]" role="status">
-        Loading artifact…
+      <div
+        className="flex min-h-[calc(100dvh-3rem)] flex-col gap-4 bg-[var(--color-canvas)] p-6 sm:p-10"
+        role="status"
+      >
+        <span className="sr-only">Loading artifact…</span>
+        <div aria-hidden="true" className="mx-auto flex w-full max-w-5xl flex-1 flex-col gap-4">
+          <div className="skeleton h-7 w-56 max-w-[60%]" />
+          <div className="skeleton h-4 w-80 max-w-[80%]" />
+          <div className="skeleton mt-2 min-h-[280px] flex-1 w-full" />
+        </div>
       </div>
     );
   }

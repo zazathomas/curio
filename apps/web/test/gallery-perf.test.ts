@@ -5,7 +5,17 @@
  */
 
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import type { ArtifactSummary, RenderDoc } from '../src/lib/api';
+import {
+  api,
+  clearInitialGalleryPrefetch,
+  clearViewerDescriptorPrefetch,
+  prefetchInitialGallery,
+  prefetchViewerDescriptor,
+  setAuthedBootHint,
+  type ArtifactSummary,
+  type RenderDoc,
+} from '../src/lib/api';
+import { lazyWithPreload } from '../src/lib/lazyWithPreload';
 import { adjustStarredCount, applyOptimisticStar } from '../src/pages/GalleryPage';
 import { inboxSurface } from '../src/pages/ReviewInboxPage';
 import { subscribeThemeChanges } from '../src/lib/useAdaptiveEdge';
@@ -198,5 +208,90 @@ describe('review inbox keep-previous-data surface', () => {
     expect(inboxSurface({ ...base, loading: true, count: 3 })).toBe('list');
     expect(inboxSurface({ ...base, loading: false, count: 3 })).toBe('list');
     expect(inboxSurface({ ...base, loading: true, count: 3, error: 'Backend down.' })).toBe('error');
+  });
+});
+
+describe('lazyWithPreload synchronous resolution', () => {
+  it('renders synchronously after preload resolves without suspending', async () => {
+    const Sample = ({ label }: { label: string }) => label;
+    const loader = vi.fn(async () => ({ Sample }));
+    const route = lazyWithPreload(loader, (mod) => mod.Sample);
+
+    await route.preload();
+    expect(loader).toHaveBeenCalledTimes(1);
+    const element = route.Component({ label: 'instant' }) as { type: unknown; props: { label: string } };
+    // Once preloaded, Component renders Sample directly instead of the React.lazy wrapper.
+    expect(element.type).toBe(Sample);
+    expect(element.props).toEqual({ label: 'instant' });
+  });
+});
+
+describe('boot and pointerdown prefetch helpers', () => {
+  afterEach(() => {
+    clearInitialGalleryPrefetch();
+    clearViewerDescriptorPrefetch();
+  });
+
+  it('consumes a prefetched viewerDescriptor once when opted in and bypasses on reload', async () => {
+    const descriptor = { artifact: { slug: 'alpha' }, render_doc: null, file_manifest: [] };
+    const fetchSpy = vi.fn(
+      async () =>
+        new Response(JSON.stringify(descriptor), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        }),
+    );
+    vi.stubGlobal('fetch', fetchSpy);
+
+    prefetchViewerDescriptor('alpha');
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
+    await expect(api.viewerDescriptor('alpha', undefined, { usePrefetch: true })).resolves.toEqual(descriptor);
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
+
+    // Consumed once: a subsequent call fetches fresh.
+    await expect(api.viewerDescriptor('alpha', undefined, { usePrefetch: true })).resolves.toEqual(descriptor);
+    expect(fetchSpy).toHaveBeenCalledTimes(2);
+
+    // Explicit reloads (usePrefetch omitted/false) drop any prefetched entry and hit the server.
+    prefetchViewerDescriptor('alpha');
+    expect(fetchSpy).toHaveBeenCalledTimes(3);
+    await expect(api.viewerDescriptor('alpha')).resolves.toEqual(descriptor);
+    expect(fetchSpy).toHaveBeenCalledTimes(4);
+  });
+
+  it('only speculatively prefetches the gallery list when the authed boot hint is set', async () => {
+    const storage = new Map<string, string>();
+    vi.stubGlobal('window', {
+      sessionStorage: {
+        getItem: (key: string) => storage.get(key) ?? null,
+        setItem: (key: string, value: string) => storage.set(key, value),
+        removeItem: (key: string) => storage.delete(key),
+      },
+    });
+    const payload = { artifacts: [], next_cursor: null, total: 0 };
+    const fetchSpy = vi.fn(
+      async () =>
+        new Response(JSON.stringify(payload), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        }),
+    );
+    vi.stubGlobal('fetch', fetchSpy);
+
+    // Without the hint (fresh unauthenticated tab), nothing is requested.
+    prefetchInitialGallery('');
+    expect(fetchSpy).not.toHaveBeenCalled();
+
+    // With the hint (signed-in tab refreshing `/`), the initial list starts immediately and is consumed once.
+    setAuthedBootHint(true);
+    prefetchInitialGallery('');
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
+    await expect(
+      api.listArtifacts({ scope: 'mine', include_preview: true, limit: 10, offset: 0 }),
+    ).resolves.toEqual(payload);
+    expect(fetchSpy).toHaveBeenCalledTimes(1);
+
+    setAuthedBootHint(false);
+    clearInitialGalleryPrefetch();
   });
 });

@@ -34,6 +34,18 @@ import { cdnSources } from '../middleware/security.js';
 export { VENDOR_IMPORT_MAP };
 
 export const RENDER_TOKEN_TTL_MS = 10 * 60 * 1000;
+/**
+ * Bucket token expiries onto 2-minute boundaries inside `RENDER_TOKEN_TTL_MS` (remaining TTL
+ * stays strictly within 8–10 minutes) so immutable version assets (`app.js`, bundle files,
+ * uploaded images) hit the browser's `private, max-age=300` HTTP cache across gallery-to-
+ * viewer transitions and refreshes without ever extending token lifetime.
+ */
+export const RENDER_TOKEN_BUCKET_MS = 2 * 60 * 1000;
+
+function bucketedRenderExpiry(now: number): number {
+  const raw = now + RENDER_TOKEN_TTL_MS;
+  return Math.floor(raw / RENDER_TOKEN_BUCKET_MS) * RENDER_TOKEN_BUCKET_MS;
+}
 
 /* ------------------------- vendored library SRI (RD-4) ------------------------- */
 
@@ -113,7 +125,7 @@ export function verifyRenderToken(
 
 /** Signed asset path for RENDER_ORIGIN (short-lived; no cookies on the render host). */
 export function issueAssetToken(secret: string, assetId: string, now = Date.now()): string {
-  const expiresAt = now + RENDER_TOKEN_TTL_MS;
+  const expiresAt = bucketedRenderExpiry(now);
   return `${expiresAt}.${hmac(secret, `asset:${assetId}:${expiresAt}`)}`;
 }
 
@@ -138,7 +150,7 @@ export function issueRenderToken(
   secret: string,
   input: { slug: string; version: number; now?: number },
 ): string {
-  const expiresAt = (input.now ?? Date.now()) + RENDER_TOKEN_TTL_MS;
+  const expiresAt = bucketedRenderExpiry(input.now ?? Date.now());
   return `${expiresAt}.${signRenderToken(secret, { ...input, expiresAt })}`;
 }
 
@@ -1075,6 +1087,70 @@ ${connectorsApi}
 </script>`;
 }
 
+/**
+ * Minimal in-sandbox runtime for read-only gallery thumbnails (`capabilities: []`).
+ * Preserves `curio:ready`, `curio:appearance` (adaptive edge), and the frozen `window.curio`
+ * stub while omitting viewer-only snapshot, check-diagnostic, selection, shortcut, and link
+ * machinery (~1.4 KB instead of ~34 KB per card).
+ */
+export function buildThumbnailBootstrap(): string {
+  return `<script>
+(function () {
+  "use strict";
+  var port = null;
+  var lastAppearance = "";
+  function edgeBackground() {
+    var w = window.innerWidth || 0;
+    var h = window.innerHeight || 0;
+    if (!w || !h || !document.elementFromPoint) return "";
+    var points = [[2, 2], [w - 3, 2], [2, h - 3], [w - 3, h - 3], [Math.floor(w / 2), 2]];
+    var counts = {};
+    var best = "";
+    for (var i = 0; i < points.length; i++) {
+      var el = document.elementFromPoint(points[i][0], points[i][1]);
+      var color = "";
+      while (el && el.nodeType === 1) {
+        var bg = getComputedStyle(el).backgroundColor;
+        if (bg && bg !== "transparent" && !/rgba\\([^)]*,\\s*0(?:\\.0+)?\\s*\\)$/.test(bg)) { color = bg; break; }
+        el = el.parentElement;
+      }
+      if (!color) {
+        var rootBg = getComputedStyle(document.documentElement).backgroundColor;
+        color = rootBg && rootBg !== "rgba(0, 0, 0, 0)" ? rootBg : "transparent";
+      }
+      counts[color] = (counts[color] || 0) + 1;
+      if (!best || counts[color] > counts[best]) best = color;
+    }
+    return best;
+  }
+  function reportAppearance() {
+    try {
+      var bg = edgeBackground();
+      if (!bg || bg === lastAppearance || bg.length > 64) return;
+      lastAppearance = bg;
+      if (port) port.postMessage({ type: "curio:appearance", background: bg });
+    } catch (err) { /* presentational only */ }
+  }
+  window.addEventListener("message", function (event) {
+    var data = event && event.data;
+    if (!data || data.type !== "curio:init") return;
+    var transferred = event.ports && event.ports[0];
+    if (!transferred) return;
+    port = transferred;
+    if (port.start) port.start();
+    try { port.postMessage({ type: "curio:ready" }); } catch (err) { /* bridge unavailable */ }
+    window.dispatchEvent(new CustomEvent("curio:ready"));
+    reportAppearance();
+    window.addEventListener("load", reportAppearance);
+    setTimeout(reportAppearance, 400);
+  });
+  var api = { fragment: Object.freeze({ subscribe: function () { return function () {}; }, set: function () {} }) };
+  Object.freeze(api);
+  Object.defineProperty(window, "curio", { value: api, writable: false, configurable: false, enumerable: true });
+})();
+</script>`;
+}
+
 function escapeHtmlAttribute(value: string): string {
   return value.replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
 }
@@ -1099,16 +1175,62 @@ export interface ShellOptions {
   includeXyflowCss?: boolean | undefined;
   /** Emit `<link rel="modulepreload">` for React and `appUrl` so React artifacts fetch in parallel. */
   preloadReactApp?: boolean | undefined;
+  /** Additional vendored module paths imported by the compiled bundle to modulepreload in parallel. */
+  preloadVendorPaths?: readonly string[] | undefined;
+  /** Defer `/vendor/tailwind-browser.js` when the body mounts asynchronously (React shell). */
+  deferTailwind?: boolean | undefined;
+  /** Use the minimal read-only thumbnail bootstrap (ready + appearance only). */
+  thumbnail?: boolean | undefined;
 }
 
 const XYFLOW_USAGE_RE = /(?:@xyflow\/react|reactflow|xyflow)/i;
 const REACT_USAGE_RE =
   /(?:['"`](?:react|react-dom|react-dom\/client|react\/jsx-runtime|lucide-react|recharts|@curio\/ui|@tanstack\/react-table|@xyflow\/react|reactflow|motion(?:\/react)?|framer-motion)['"`]|__curioReact)/;
+const VENDOR_IMPORT_SPEC_RE = /(?:from\s*|import\s*\(\s*)['"]([^'"]+)['"]/g;
+const MAX_VENDOR_PRELOADS = 6;
+
+function preloadVendorPathsFor(sourceText: string): string[] {
+  const reactPath = VENDOR_IMPORT_MAP.react;
+  const paths = new Set<string>();
+  for (const match of sourceText.matchAll(VENDOR_IMPORT_SPEC_RE)) {
+    const specifier = match[1];
+    if (!specifier) continue;
+    const vendorPath = VENDOR_IMPORT_MAP[specifier];
+    if (!vendorPath || vendorPath === reactPath || vendorPath === '/vendor/noop-css.js') continue;
+    paths.add(vendorPath);
+    if (paths.size >= MAX_VENDOR_PRELOADS) break;
+  }
+  return [...paths];
+}
 
 function bundleTextForHint(version: ArtifactVersion): string {
   if (version.compiledJs) return version.compiledJs;
   if (version.files) return Object.values(version.files).join('\n');
   return version.content ?? '';
+}
+
+function modulePreloadLink(href: string, sri?: string): string {
+  const integrity = sri ? ` integrity="${sri}"` : '';
+  return `<link rel="modulepreload" href="${escapeHtmlAttribute(href)}"${integrity} crossorigin="anonymous">`;
+}
+
+function buildModulePreloads(
+  options: ShellOptions,
+  integrityFor: (vendorPath: string) => string | undefined,
+): string[] {
+  if (!options.preloadReactApp) return [];
+  const links: string[] = [];
+  const reactStackPath = VENDOR_IMPORT_MAP.react;
+  if (reactStackPath) {
+    links.push(modulePreloadLink(`${options.assetBase}${reactStackPath}`, integrityFor(reactStackPath)));
+  }
+  if (options.appUrl) {
+    links.push(modulePreloadLink(options.appUrl));
+  }
+  for (const vendorPath of options.preloadVendorPaths ?? []) {
+    links.push(modulePreloadLink(`${options.assetBase}${vendorPath}`, integrityFor(vendorPath)));
+  }
+  return links;
 }
 
 function headCommon(options: ShellOptions): string {
@@ -1141,18 +1263,7 @@ function headCommon(options: ShellOptions): string {
     ? `<link rel="stylesheet" href="${escapeHtmlAttribute(`${options.assetBase}${xyflowCssPath}`)}" integrity="${xyflowCssSri}" crossorigin="anonymous">`
     : '';
   const includeReactShim = options.includeReactShim !== false;
-  const reactStackPath = VENDOR_IMPORT_MAP.react;
-  const reactStackSri = reactStackPath ? integrityFor(reactStackPath) : undefined;
-  const reactPreload =
-    options.preloadReactApp && reactStackPath
-      ? `<link rel="modulepreload" href="${escapeHtmlAttribute(`${options.assetBase}${reactStackPath}`)}"${
-          reactStackSri ? ` integrity="${reactStackSri}"` : ''
-        } crossorigin="anonymous">`
-      : '';
-  const appPreload =
-    options.preloadReactApp && options.appUrl
-      ? `<link rel="modulepreload" href="${escapeHtmlAttribute(options.appUrl)}" crossorigin="anonymous">`
-      : '';
+  const preloadLinks = buildModulePreloads(options, integrityFor);
   const reactShimScript = includeReactShim
     ? `<script type="module">
   import * as __reactNs from 'react';
@@ -1165,6 +1276,7 @@ function headCommon(options: ShellOptions): string {
   globalThis.__curioReactJsx = __reactJsxNs;
 </script>`
     : '';
+  const tailwindDefer = options.deferTailwind ? ' defer' : '';
   return [
     '<meta charset="utf-8">',
     '<meta name="viewport" content="width=device-width, initial-scale=1">',
@@ -1172,16 +1284,15 @@ function headCommon(options: ShellOptions): string {
     '<meta name="referrer" content="no-referrer">',
     `<title>${escapeHtmlText(options.title)}</title>`,
     `<script type="importmap">${importMap}</script>`,
-    reactPreload,
-    appPreload,
+    ...preloadLinks,
     // Single React instance shared by the artifact and every vendored library (RD-4).
     reactShimScript,
     xyflowCssLink,
-    `<script src="${escapeHtmlAttribute(`${options.assetBase}${tailwindPath}`)}"${tailwindAttributes}></script>`,
+    `<script${tailwindDefer} src="${escapeHtmlAttribute(`${options.assetBase}${tailwindPath}`)}"${tailwindAttributes}></script>`,
     options.cdnAllowlist.length > 0
       ? `<!-- CDN_ALLOWLIST: ${escapeHtmlText(options.cdnAllowlist.join(', '))} -->`
       : '<!-- offline: vendored libraries only (no external CDN requests) -->',
-    buildCurioBootstrap(options.capabilities),
+    options.thumbnail ? buildThumbnailBootstrap() : buildCurioBootstrap(options.capabilities),
   ]
     .filter(Boolean)
     .join('\n');
@@ -1193,6 +1304,7 @@ export function buildReactDocument(options: ShellOptions): string {
     ...options,
     includeReactShim: true,
     preloadReactApp: options.preloadReactApp ?? true,
+    deferTailwind: options.deferTailwind ?? true,
   };
   return `<!doctype html>
 <html lang="en">
@@ -1369,6 +1481,8 @@ export interface RenderDocumentInput {
    * or `connectors`: those spend an account's budget or read per-viewer state (CO-3, RT-4).
    */
   anonymousViewer?: boolean;
+  /** True for read-only gallery thumbnails (omits viewer-only snapshot/check/shortcut bootstrap). */
+  thumbnail?: boolean;
 }
 
 export interface RenderDocumentResult {
@@ -1428,6 +1542,8 @@ export function buildRenderDocument(input: RenderDocumentInput): RenderDocumentR
     cdnAllowlist,
     includeXyflowCss: XYFLOW_USAGE_RE.test(sourceText),
     includeReactShim: version.type === MIME.REACT || REACT_USAGE_RE.test(sourceText),
+    preloadVendorPaths: version.type === MIME.REACT ? preloadVendorPathsFor(sourceText) : undefined,
+    thumbnail: input.thumbnail,
   };
 
   if (version.type === MIME.REACT) {
@@ -1475,6 +1591,7 @@ export function buildOriginDocument(input: RenderDocumentInput): string {
     cdnAllowlist: cdnSources(policy.CDN_ALLOWLIST),
     includeXyflowCss: XYFLOW_USAGE_RE.test(sourceText),
     includeReactShim: version.type === MIME.REACT || REACT_USAGE_RE.test(sourceText),
+    preloadVendorPaths: version.type === MIME.REACT ? preloadVendorPathsFor(sourceText) : undefined,
   };
   if (version.type === MIME.REACT) return buildReactDocument(options);
   const entry = version.files?.['index.html'] ?? version.content ?? '';

@@ -697,9 +697,12 @@ function thumbnailPaint(host: HTMLElement): Element | null {
 
 export const ArtifactArtwork = memo(function ArtifactArtwork({
   artifact,
+  eager = false,
 }: {
   artifact: Pick<ArtifactSummary, 'type' | 'title' | 'preview'> &
-    Partial<Pick<ArtifactSummary, 'slug' | 'current_version' | 'thumbnail_source' | 'thumbnail_language'>>;
+    Partial<Pick<ArtifactSummary, 'slug' | 'current_version' | 'thumbnail_source' | 'thumbnail_language' | 'thumbnail_render_doc'>>;
+  /** Mount live thumbnails immediately without waiting for IntersectionObserver on above-the-fold cards. */
+  eager?: boolean | undefined;
 }) {
   const spec = useMemo(() => artworkFor(artifact), [artifact.type, artifact.title]);
   const scene = SCENE_BY_VARIANT[spec.variant];
@@ -717,6 +720,7 @@ export const ArtifactArtwork = memo(function ArtifactArtwork({
             current_version: artifact.current_version,
             thumbnail_source: artifact.thumbnail_source ?? null,
             thumbnail_language: artifact.thumbnail_language ?? null,
+            thumbnail_render_doc: artifact.thumbnail_render_doc ?? null,
           }
         : null,
     [
@@ -726,6 +730,7 @@ export const ArtifactArtwork = memo(function ArtifactArtwork({
       artifact.current_version,
       artifact.thumbnail_source,
       artifact.thumbnail_language,
+      artifact.thumbnail_render_doc,
     ],
   );
   const sandboxed = artifact.type === 'text/html' || artifact.type === 'application/vnd.curio.react';
@@ -747,7 +752,7 @@ export const ArtifactArtwork = memo(function ArtifactArtwork({
       data-artwork-live={live ? 'true' : undefined}
       aria-hidden="true"
     >
-      {live ? <LiveThumbnail artifact={live} onAppearance={setAppBackground} /> : <HtmlThumbnail variant={spec.variant} title={artifact.title} preview={artifact.preview} />}
+      {live ? <LiveThumbnail artifact={live} eager={eager} onAppearance={setAppBackground} /> : <HtmlThumbnail variant={spec.variant} title={artifact.title} preview={artifact.preview} />}
     </div>
   );
 });

@@ -201,6 +201,7 @@ export function useViewerLoader(input: ViewerLoaderInput): ViewerLoader {
         const descriptor = await api.viewerDescriptor(
           targetSlug,
           targetVersion === undefined ? undefined : targetVersion,
+          { usePrefetch: !options.live && !options.saved && !options.forceReload },
         );
         if (!gate.isCurrent(sequence) || refs.activeSlugRef.current !== targetSlug) return;
         let view = descriptor.artifact;

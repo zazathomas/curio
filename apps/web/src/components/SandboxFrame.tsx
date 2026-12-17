@@ -119,6 +119,7 @@ export function SandboxFrame({
   const [csp, setCsp] = useState<CspViolationInfo | null>(null);
   const [copyState, setCopyState] = useState<'idle' | 'copied' | 'failed'>('idle');
   const [ready, setReady] = useState(false);
+  const [revealFallback, setRevealFallback] = useState(false);
   // Per-viewer consent for the storage capability (RT-4): paused promise + modal.
   const [consent, setConsent] = useState<{ resolve: (allowed: boolean) => void } | null>(null);
   // RT-6 consent (plus optional BYOK key) and RT-7 per-action connector consent.
@@ -145,6 +146,8 @@ export function SandboxFrame({
     setError(null);
     setCsp(null);
     setReady(false);
+    setRevealFallback(false);
+    const revealTimer = window.setTimeout(() => setRevealFallback(true), 1500);
     // A link request belongs to the document that produced it; a reload or new version discards it.
     setPendingLink(null);
     const handle = connectBridge(iframe, {
@@ -167,6 +170,7 @@ export function SandboxFrame({
       onError: (info) => setError(info),
       onCspViolation: (info) => setCsp(info),
       onReady: () => {
+        window.clearTimeout(revealTimer);
         setReady(true);
         onRegisterSnapshotRef.current?.(capture);
       },
@@ -200,6 +204,7 @@ export function SandboxFrame({
     window.addEventListener('curio:jump-sandbox', onJump);
     window.addEventListener('curio:storage-updated', onStorageUpdated);
     return () => {
+      window.clearTimeout(revealTimer);
       window.removeEventListener('curio:jump-sandbox', onJump);
       window.removeEventListener('curio:storage-updated', onStorageUpdated);
       if (consentRef.current) {
@@ -244,6 +249,8 @@ export function SandboxFrame({
     });
     setCopyState((await copyToClipboard(text)) ? 'copied' : 'failed');
   };
+
+  const revealed = ready || revealFallback || error !== null || csp !== null;
 
   return (
     <div className="sandbox-shell flex min-h-0 flex-col">
@@ -554,7 +561,17 @@ export function SandboxFrame({
         </Dialog.Portal>
       </Dialog.Root>
 
-      <div className="sandbox-viewport print-surface overflow-hidden bg-[var(--color-surface)]">
+      <div className="sandbox-viewport print-surface relative overflow-hidden bg-[var(--color-canvas)]">
+        {!revealed ? (
+          <div
+            aria-hidden="true"
+            className="pointer-events-none absolute inset-0 z-10 flex flex-col gap-4 bg-[var(--color-canvas)] p-6 sm:p-10"
+          >
+            <div className="skeleton h-7 w-56 max-w-[60%]" />
+            <div className="skeleton h-4 w-80 max-w-[80%]" />
+            <div className="skeleton mt-2 min-h-[280px] flex-1 w-full" />
+          </div>
+        ) : null}
         <iframe
           ref={iframeRef}
           title={`Artifact: ${doc.title}`}
@@ -566,7 +583,9 @@ export function SandboxFrame({
           referrerPolicy="no-referrer"
           key={mountIdentity}
           src={doc.mode === 'origin' ? doc.src : SRCDOC_HOST_PATH}
-          className={`block w-full border-0 ${
+          className={`block w-full border-0 transition-opacity duration-100 motion-reduce:transition-none ${
+            revealed ? 'opacity-100' : 'opacity-0'
+          } ${
             showStatusBar ? 'h-[calc(100dvh-6rem)]' : 'h-[calc(100dvh-3rem)]'
           } min-h-[520px]`}
         />

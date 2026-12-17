@@ -92,7 +92,7 @@ import { artifactCountsForActor, loadArtifactVersionMetadataForRead } from '../s
 import { ServiceError, authenticationRequired, invalidRequest } from '../services/errors.js';
 import { cacheHeaders, attachmentHeaders, ifNoneMatchMatches } from '../middleware/security.js';
 import { buildRenderDocument, cleanAssetIds } from '../services/render.js';
-import { loadViewerDescriptor, parseViewerVersion } from '../services/viewerDescriptor.js';
+import { loadThumbnailRenderDocs, loadViewerDescriptor, parseViewerVersion } from '../services/viewerDescriptor.js';
 import type { SharingService } from '../services/sharing.js';
 import type { CommentService } from '../services/comments.js';
 import type { ConfirmationService } from '../services/confirmations.js';
@@ -895,43 +895,58 @@ export function apiRoutes(deps: ApiDeps): Hono<AppEnv> {
     const actor = c.get('actor');
     const query = parseOrThrow(listQuerySchema.safeParse(Object.fromEntries(new URL(c.req.url).searchParams)));
     const result = await deps.artifacts.list(actor, query);
+    const thumbnailRenderDocs =
+      actor.via === 'web' && actor.userId && query.include_preview === true
+        ? await loadThumbnailRenderDocs(
+            { config: deps.config, repo: deps.repo, policy: deps.policy },
+            result.items,
+          )
+        : null;
+    if (thumbnailRenderDocs && thumbnailRenderDocs.size > 0) {
+      c.header('Cache-Control', 'no-store');
+      c.header('X-Content-Type-Options', 'nosniff');
+    }
     return c.json({
-      artifacts: result.items.map((item) => ({
-        slug: item.slug,
-        title: item.title,
-        type: item.type,
-        icon: item.icon,
-        description: item.description,
-        capabilities: item.capabilities,
-        current_version: item.currentVersion,
-        updated_at: item.updatedAt,
-        created_at: item.createdAt,
-        expires_at: item.expiresAt,
-        owner_email: item.ownerEmail,
-        role: item.role,
-        can_invite: item.canInvite,
-        ...(item.openProposals !== undefined && !item.public ? {
-          open_proposals: item.openProposals,
-          last_change: item.lastChange,
-          last_client: item.lastClient,
-          active_editors: deps.collab.roomFor(item.id)?.participants ?? 0,
-        } : {}),
-        public: item.public,
-        // UI-UX U4: gallery hold badge; retention sweeps must skip held artifacts (CM-8).
-        legal_hold: item.legalHold,
-        folder_id: item.folderId,
-        forked_from: item.forkedFrom,
-        forking_disabled: item.forkingDisabled,
-        is_template: item.isTemplate,
-        template_category: item.templateCategory,
-        template_visibility: item.templateVisibility,
-        tags: item.tags ?? [],
-        starred: item.starred ?? false,
-        ...(item.preview ? { preview: item.preview } : {}),
-        ...(item.thumbnailSource ? { thumbnail_source: item.thumbnailSource } : {}),
-        ...(item.thumbnailSource && item.thumbnailLanguage ? { thumbnail_language: item.thumbnailLanguage } : {}),
-        url: absoluteUrl(deps.config, item.slug),
-      })),
+      artifacts: result.items.map((item) => {
+        const thumbnailRenderDoc = thumbnailRenderDocs?.get(item.slug);
+        return {
+          slug: item.slug,
+          title: item.title,
+          type: item.type,
+          icon: item.icon,
+          description: item.description,
+          capabilities: item.capabilities,
+          current_version: item.currentVersion,
+          updated_at: item.updatedAt,
+          created_at: item.createdAt,
+          expires_at: item.expiresAt,
+          owner_email: item.ownerEmail,
+          role: item.role,
+          can_invite: item.canInvite,
+          ...(item.openProposals !== undefined && !item.public ? {
+            open_proposals: item.openProposals,
+            last_change: item.lastChange,
+            last_client: item.lastClient,
+            active_editors: deps.collab.roomFor(item.id)?.participants ?? 0,
+          } : {}),
+          public: item.public,
+          // UI-UX U4: gallery hold badge; retention sweeps must skip held artifacts (CM-8).
+          legal_hold: item.legalHold,
+          folder_id: item.folderId,
+          forked_from: item.forkedFrom,
+          forking_disabled: item.forkingDisabled,
+          is_template: item.isTemplate,
+          template_category: item.templateCategory,
+          template_visibility: item.templateVisibility,
+          tags: item.tags ?? [],
+          starred: item.starred ?? false,
+          ...(item.preview ? { preview: item.preview } : {}),
+          ...(item.thumbnailSource ? { thumbnail_source: item.thumbnailSource } : {}),
+          ...(item.thumbnailSource && item.thumbnailLanguage ? { thumbnail_language: item.thumbnailLanguage } : {}),
+          ...(thumbnailRenderDoc ? { thumbnail_render_doc: thumbnailRenderDoc } : {}),
+          url: absoluteUrl(deps.config, item.slug),
+        };
+      }),
       next_cursor: result.nextCursor,
       ...(result.total !== undefined ? { total: result.total } : {}),
     });

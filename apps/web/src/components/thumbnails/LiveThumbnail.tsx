@@ -32,6 +32,7 @@ export interface LiveThumbnailArtifact {
   current_version: number;
   thumbnail_source?: string | null | undefined;
   thumbnail_language?: string | null | undefined;
+  thumbnail_render_doc?: RenderDoc | null | undefined;
 }
 
 /** Virtual page width the document readers lay out at before scaling into the card. */
@@ -49,10 +50,14 @@ export function hasLiveThumbnail(artifact: Pick<LiveThumbnailArtifact, 'type' | 
   return SANDBOX_TYPES.has(artifact.type) || Boolean(artifact.thumbnail_source);
 }
 
-function useNearViewport<T extends Element>(): [React.RefObject<T | null>, boolean] {
+function useNearViewport<T extends Element>(eager = false): [React.RefObject<T | null>, boolean] {
   const ref = useRef<T | null>(null);
-  const [near, setNear] = useState(false);
+  const [near, setNear] = useState(eager);
   useEffect(() => {
+    if (eager) {
+      setNear(true);
+      return;
+    }
     const node = ref.current;
     if (!node || near) return;
     if (typeof IntersectionObserver === 'undefined') {
@@ -67,7 +72,7 @@ function useNearViewport<T extends Element>(): [React.RefObject<T | null>, boole
     );
     observer.observe(node);
     return () => observer.disconnect();
-  }, [near]);
+  }, [eager, near]);
   return [ref, near];
 }
 
@@ -473,14 +478,20 @@ function DiagramFrame({ variant, render }: { variant: 'mermaid' | 'excalidraw'; 
   const ref = useRef<HTMLDivElement | null>(null);
   const { resolved } = useTheme();
   const dark = resolved === 'dark';
+  const [ready, setReady] = useState(false);
   useEffect(() => {
     let cancelled = false;
+    setReady(false);
     void render(dark)
       .then((node) => {
-        if (!cancelled && node && ref.current) ref.current.replaceChildren(node);
+        if (!cancelled && node && ref.current) {
+          ref.current.replaceChildren(node);
+          setReady(true);
+        }
       })
       .catch(() => {
         /* Leave the empty canvas: the drawing could not be rendered. */
+        if (!cancelled) setReady(true);
       });
     return () => {
       cancelled = true;
@@ -488,6 +499,7 @@ function DiagramFrame({ variant, render }: { variant: 'mermaid' | 'excalidraw'; 
   }, [render, dark]);
   return (
     <div className={`diagram-canvas live-thumb__diagram live-thumb__diagram--${variant}`}>
+      {!ready ? <div className="live-thumb__app-placeholder skeleton" /> : null}
       <div ref={ref} className="live-thumb__figure" />
     </div>
   );
@@ -581,18 +593,39 @@ export function fetchThumbnailRenderDoc(
   return request;
 }
 
+/** Max time to keep a sandbox thumbnail hidden before revealing it if `load` stalls. */
+const SANDBOX_THUMB_REVEAL_FALLBACK_MS = 1500;
+
 /**
  * The running app, scaled: the same opaque `sandbox="allow-scripts"` frame and opaque-origin
  * MessageChannel transport as the viewer, with zero capabilities, so storage, AI and connectors
  * are refused without prompting. Never `allow-same-origin`; never focusable; pointer events off.
  */
-const SandboxThumb = memo(function SandboxThumb({ slug, version, onAppearance }: { slug: string; version: number; onAppearance?: ((bg: string) => void) | undefined }) {
+const SandboxThumb = memo(function SandboxThumb({
+  slug,
+  version,
+  initialDoc,
+  onAppearance,
+}: {
+  slug: string;
+  version: number;
+  initialDoc?: RenderDoc | null | undefined;
+  onAppearance?: ((bg: string) => void) | undefined;
+}) {
   const onAppearanceRef = useRef(onAppearance);
   onAppearanceRef.current = onAppearance;
-  const [doc, setDoc] = useState<RenderDoc | null>(null);
+  const matchedInitial =
+    initialDoc && initialDoc.slug === slug && initialDoc.version === version ? initialDoc : null;
+  const [doc, setDoc] = useState<RenderDoc | null>(matchedInitial);
   const [failed, setFailed] = useState(false);
+  const [ready, setReady] = useState(false);
   const frameRef = useRef<HTMLIFrameElement | null>(null);
   useEffect(() => {
+    if (matchedInitial) {
+      setDoc(matchedInitial);
+      setFailed(false);
+      return;
+    }
     let cancelled = false;
     setDoc(null);
     setFailed(false);
@@ -606,37 +639,48 @@ const SandboxThumb = memo(function SandboxThumb({ slug, version, onAppearance }:
     return () => {
       cancelled = true;
     };
-  }, [slug, version]);
+  }, [slug, version, matchedInitial]);
   useLayoutEffect(() => {
     const frame = frameRef.current;
     if (!frame || !doc) return;
+    setReady(false);
+    const fallbackTimer = window.setTimeout(() => setReady(true), SANDBOX_THUMB_REVEAL_FALLBACK_MS);
     const handle = connectBridge(frame, {
       srcdoc: doc.mode === 'srcdoc' ? doc.html : undefined,
       capabilities: [],
       maxDownloadBytes: 0,
       slug: doc.slug,
       version: doc.version,
+      onReady: () => {
+        window.clearTimeout(fallbackTimer);
+        setReady(true);
+      },
       onOpenLink: () => undefined,
       onAppearance: (background) => onAppearanceRef.current?.(background),
     });
-    return () => handle.dispose();
+    return () => {
+      window.clearTimeout(fallbackTimer);
+      handle.dispose();
+    };
   }, [doc]);
-  if (failed || !doc) return <div className="live-thumb__app-placeholder" />;
+  if (failed || !doc) return <div className={`live-thumb__app-placeholder${failed ? '' : ' skeleton'}`} />;
   return (
-    <ScaledPage width={APP_WIDTH} className="live-thumb__viewport--app">
-      <iframe
-        ref={frameRef}
-        title=""
-        aria-hidden="true"
-        tabIndex={-1}
-        sandbox="allow-scripts"
-        referrerPolicy="no-referrer"
-        loading="lazy"
-        src={doc.mode === 'origin' ? doc.src : SRCDOC_HOST_PATH}
-        className="live-thumb__frame"
-        style={{ width: APP_WIDTH, height: APP_HEIGHT }}
-      />
-    </ScaledPage>
+    <>
+      {!ready ? <div className="live-thumb__app-placeholder skeleton" /> : null}
+      <ScaledPage width={APP_WIDTH} className="live-thumb__viewport--app">
+        <iframe
+          ref={frameRef}
+          title=""
+          aria-hidden="true"
+          tabIndex={-1}
+          sandbox="allow-scripts"
+          referrerPolicy="no-referrer"
+          src={doc.mode === 'origin' ? doc.src : SRCDOC_HOST_PATH}
+          className={`live-thumb__frame${ready ? ' is-ready' : ''}`}
+          style={{ width: APP_WIDTH, height: APP_HEIGHT }}
+        />
+      </ScaledPage>
+    </>
   );
 });
 
@@ -645,7 +689,14 @@ function ThumbBody({ artifact, onAppearance }: { artifact: LiveThumbnailArtifact
   switch (artifact.type) {
     case 'text/html':
     case 'application/vnd.curio.react':
-      return <SandboxThumb slug={artifact.slug} version={artifact.current_version} onAppearance={onAppearance} />;
+      return (
+        <SandboxThumb
+          slug={artifact.slug}
+          version={artifact.current_version}
+          initialDoc={artifact.thumbnail_render_doc}
+          onAppearance={onAppearance}
+        />
+      );
     case 'text/plain':
       return (
         <ScaledPage width={PAGE_WIDTH}>
@@ -697,13 +748,16 @@ function ThumbBody({ artifact, onAppearance }: { artifact: LiveThumbnailArtifact
 
 export const LiveThumbnail = memo(function LiveThumbnail({
   artifact,
+  eager = false,
   onAppearance,
 }: {
   artifact: LiveThumbnailArtifact;
+  /** Skip the initial IntersectionObserver tick for above-the-fold cards. */
+  eager?: boolean | undefined;
   /** HTML/React: the running app's reported edge colour (adaptive contrast edge). */
   onAppearance?: ((background: string) => void) | undefined;
 }) {
-  const [ref, near] = useNearViewport<HTMLDivElement>();
+  const [ref, near] = useNearViewport<HTMLDivElement>(Boolean(eager));
   return (
     <div
       ref={ref}

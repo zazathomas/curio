@@ -5,7 +5,8 @@ import type { Repo } from '../db/repo.js';
 import type { ArtifactService, ArtifactView } from './artifacts.js';
 import type { PolicyService } from './policy.js';
 import { invalidRequest, ServiceError } from './errors.js';
-import { buildRenderDocument, cleanAssetIds, type RenderDocumentResult } from './render.js';
+import { buildRenderDocument, cleanAssetIds, issueRenderToken, type RenderDocumentResult } from './render.js';
+import { MIME } from '@curio/shared';
 
 /**
  * Lightweight viewer bootstrap.
@@ -51,6 +52,90 @@ export interface ViewerDescriptorDeps {
   repo: Pick<Repo, 'listAssets'>;
   artifacts: Pick<ArtifactService, 'get' | 'loadForRender'>;
   policy: Pick<PolicyService, 'get'>;
+}
+
+export interface ThumbnailRenderDocDeps {
+  config: AppConfig;
+  repo: Pick<Repo, 'findVersion' | 'listAssets'>;
+  policy: Pick<PolicyService, 'get'>;
+}
+
+export interface ThumbnailRenderDocItem {
+  id: string;
+  slug: string;
+  title: string;
+  type: string;
+  currentVersion: number;
+}
+
+/** Max inline HTML byte size embedded in gallery list `thumbnail_render_doc`; larger pages fall back to `/render-doc`. */
+export const THUMBNAIL_RENDER_DOC_MAX_HTML_BYTES = 131_072;
+const THUMBNAIL_RENDER_DOC_MAX_ITEMS = 20;
+
+/**
+ * Assemble zero-capability render documents for sandboxed gallery cards already authorized
+ * by `ArtifactService.list`. Eliminates per-card `/render-doc` waterfalls on gallery loads.
+ *
+ * In `RENDER_ORIGIN` mode this performs zero extra database queries (one HMAC per card).
+ * In `srcdoc` mode React shells and bounded HTML documents (<= 128 KiB) are assembled in
+ * parallel with `capabilities: []` and `anonymousViewer: true`; oversized HTML cards are
+ * omitted and fall back to the per-card `/render-doc` route on demand.
+ */
+export async function loadThumbnailRenderDocs(
+  deps: ThumbnailRenderDocDeps,
+  items: readonly ThumbnailRenderDocItem[],
+): Promise<Map<string, ViewerRenderDoc>> {
+  const result = new Map<string, ViewerRenderDoc>();
+  const sandboxItems = items
+    .filter((item) => SANDBOX_VIEW_TYPES.has(item.type))
+    .slice(0, THUMBNAIL_RENDER_DOC_MAX_ITEMS);
+  if (sandboxItems.length === 0) return result;
+
+  if (deps.config.renderOrigin) {
+    for (const item of sandboxItems) {
+      const token = issueRenderToken(deps.config.sessionSecret, {
+        slug: item.slug,
+        version: item.currentVersion,
+      });
+      result.set(item.slug, {
+        mode: 'origin',
+        src: `${deps.config.renderOrigin}/r/${item.slug}/v/${item.currentVersion}/${token}/`,
+        version: item.currentVersion,
+        capabilities: [],
+        type: item.type,
+        slug: item.slug,
+        title: item.title,
+        byok_allowed: false,
+      });
+    }
+    return result;
+  }
+
+  const policy = await deps.policy.get();
+  await Promise.all(
+    sandboxItems.map(async (item) => {
+      const version = await deps.repo.findVersion(item.id, item.currentVersion);
+      if (!version || !SANDBOX_VIEW_TYPES.has(version.type)) return;
+      if (version.type === MIME.HTML && version.byteSize > THUMBNAIL_RENDER_DOC_MAX_HTML_BYTES) return;
+      const entryHtml =
+        version.type === MIME.HTML ? (version.files?.['index.html'] ?? version.content ?? '') : '';
+      const assetIds =
+        version.type === MIME.HTML && entryHtml.includes('/assets/')
+          ? await cleanAssetIds(deps.repo, item.id)
+          : new Set<string>();
+      const doc = buildRenderDocument({
+        config: deps.config,
+        policy,
+        artifact: { slug: item.slug, title: item.title, type: item.type },
+        version: { ...version, capabilities: [] },
+        assetIds,
+        anonymousViewer: true,
+        thumbnail: true,
+      });
+      result.set(item.slug, { ...doc, slug: item.slug, title: item.title });
+    }),
+  );
+  return result;
 }
 
 function absoluteUrl(config: AppConfig, slug: string): string {

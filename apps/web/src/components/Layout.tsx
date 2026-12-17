@@ -1,4 +1,4 @@
-import { createContext, Fragment, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import { createContext, Fragment, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { Link, useLocation } from 'react-router-dom';
 import * as Dialog from '@radix-ui/react-dialog';
 import * as DropdownMenu from '@radix-ui/react-dropdown-menu';
@@ -496,8 +496,12 @@ export function Layout({
     if (target && target.isConnected) target.focus();
   }, [railOpen]);
 
-  /* Close the rail and mobile drawer when navigating (the artifact context changed). */
-  useEffect(() => {
+  /* Close the rail and mobile drawer when navigating to a different pathname, before child
+     route effects apply deep links (`?pane=history`, `?comment=`) for the new destination. */
+  const railPathnameRef = useRef(location.pathname);
+  useLayoutEffect(() => {
+    if (railPathnameRef.current === location.pathname) return;
+    railPathnameRef.current = location.pathname;
     setInternalRail((current) => ({ ...current, open: false, owner: null }));
     setRailSuspended(false);
     setNavOpen(false);

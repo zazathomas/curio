@@ -1,6 +1,17 @@
-import { Component, lazy, Suspense, type ErrorInfo, type ReactNode, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Component, Suspense, type ErrorInfo, type ReactNode, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Navigate, Route, Routes, useLocation, useNavigate, useParams } from 'react-router-dom';
-import { api, type MeResponse } from './lib/api';
+import {
+  api,
+  clearInitialGalleryPrefetch,
+  clearViewerDescriptorPrefetch,
+  consumeBootMe,
+  prefetchBootSession,
+  prefetchInitialGallery,
+  prefetchViewerDescriptor,
+  setAuthedBootHint,
+  type MeResponse,
+} from './lib/api';
+import { lazyWithPreload } from './lib/lazyWithPreload';
 import { Layout, type Branding } from './components/Layout';
 import { ToastProvider } from './components/ToastProvider';
 import { LiveAnnouncer } from './components/LiveAnnouncer';
@@ -11,72 +22,81 @@ import { SkeletonPage } from './components/Skeleton';
 import { GalleryPage } from './pages/GalleryPage';
 
 // The gallery is the landing route and stays in the entry chunk so its own loading
-// skeletons render synchronously on first paint; every other route is lazy and the
-// Suspense skeleton below covers the (brief) chunk fetch.
-const loadSignInPage = () => import('./pages/SignInPage').then((m) => ({ default: m.SignInPage }));
-const loadArtifactPage = () => import('./pages/ArtifactPage').then((m) => ({ default: m.ArtifactPage }));
-const loadHistoryPage = () => import('./pages/HistoryPage').then((m) => ({ default: m.HistoryPage }));
-const loadSettingsPage = () => import('./pages/SettingsPage').then((m) => ({ default: m.SettingsPage }));
-const loadAdminPage = () => import('./pages/AdminPage').then((m) => ({ default: m.AdminPage }));
-const loadConfirmActionPage = () => import('./pages/ConfirmActionPage').then((m) => ({ default: m.ConfirmActionPage }));
+// skeletons render synchronously on first paint; every other route is lazy and renders
+// synchronously once preloaded (zero Suspense fallback flash / 300ms throttle).
+const signInRoute = lazyWithPreload(() => import('./pages/SignInPage'), (m) => m.SignInPage);
+const artifactRoute = lazyWithPreload(() => import('./pages/ArtifactPage'), (m) => m.ArtifactPage);
+const historyRoute = lazyWithPreload(() => import('./pages/HistoryPage'), (m) => m.HistoryPage);
+const settingsRoute = lazyWithPreload(() => import('./pages/SettingsPage'), (m) => m.SettingsPage);
+const adminRoute = lazyWithPreload(() => import('./pages/AdminPage'), (m) => m.AdminPage);
+const confirmActionRoute = lazyWithPreload(() => import('./pages/ConfirmActionPage'), (m) => m.ConfirmActionPage);
+const reviewInboxRoute = lazyWithPreload(() => import('./pages/ReviewInboxPage'), (m) => m.ReviewInboxPage);
 
-const loadReviewInboxPage = () =>
-  import('./pages/ReviewInboxPage').then((m) => ({ default: m.ReviewInboxPage }));
+const SignInPage = signInRoute.Component;
+const ArtifactPage = artifactRoute.Component;
+const HistoryPage = historyRoute.Component;
+const SettingsPage = settingsRoute.Component;
+const AdminPage = adminRoute.Component;
+const ConfirmActionPage = confirmActionRoute.Component;
+const ReviewInboxPage = reviewInboxRoute.Component;
 
-const SignInPage = lazy(loadSignInPage);
-const ArtifactPage = lazy(loadArtifactPage);
-const HistoryPage = lazy(loadHistoryPage);
-const SettingsPage = lazy(loadSettingsPage);
-const AdminPage = lazy(loadAdminPage);
-const ConfirmActionPage = lazy(loadConfirmActionPage);
-const ReviewInboxPage = lazy(loadReviewInboxPage);
-
-function once(preload: () => unknown): () => void {
-  let started = false;
-  return () => {
-    if (started) return;
-    started = true;
-    void preload();
-  };
-}
-
-let artifactPreloaded = false;
-/** Warm the ArtifactPage chunk on hover/focus from gallery links so navigation feels instant. */
+/** Warm the ArtifactPage chunk on hover/focus from gallery links so navigation renders synchronously. */
 export function preloadArtifactPage(): void {
-  if (artifactPreloaded) return;
-  artifactPreloaded = true;
-  void loadArtifactPage();
+  void artifactRoute.preload();
 }
 
 /** Per-route chunk preloaders for hover/focus warming from the shell navigation. */
-export const preloadHistoryPage = once(loadHistoryPage);
-export const preloadSettingsPage = once(loadSettingsPage);
-export const preloadAdminPage = once(loadAdminPage);
-export const preloadConfirmActionPage = once(loadConfirmActionPage);
-export const preloadSignInPage = once(loadSignInPage);
-export const preloadReviewInboxPage = once(loadReviewInboxPage);
+export const preloadHistoryPage = (): void => { void historyRoute.preload(); };
+export const preloadSettingsPage = (): void => { void settingsRoute.preload(); };
+export const preloadAdminPage = (): void => { void adminRoute.preload(); };
+export const preloadConfirmActionPage = (): void => { void confirmActionRoute.preload(); };
+export const preloadSignInPage = (): void => { void signInRoute.preload(); };
+export const preloadReviewInboxPage = (): void => { void reviewInboxRoute.preload(); };
 
-const ROUTE_PRELOADERS: readonly [RegExp, () => unknown][] = [
-  [/^\/a\/[^/]+\/history\/?$/, preloadHistoryPage],
-  [/^\/a\/[^/]+/, preloadArtifactPage],
-  [/^\/settings(?:\/|$)/, preloadSettingsPage],
-  [/^\/admin(?:\/|$)/, preloadAdminPage],
-  [/^\/(?:inbox|confirmations)(?:\/|$)/, preloadReviewInboxPage],
-  [/^\/confirm\//, preloadConfirmActionPage],
-  [/^\/auth\//, preloadSignInPage],
+const ROUTE_PRELOADERS: readonly [RegExp, () => Promise<void>][] = [
+  [/^\/a\/[^/]+\/history\/?$/, historyRoute.preload],
+  [/^\/a\/[^/]+/, artifactRoute.preload],
+  [/^\/settings(?:\/|$)/, settingsRoute.preload],
+  [/^\/admin(?:\/|$)/, adminRoute.preload],
+  [/^\/(?:inbox|confirmations)(?:\/|$)/, reviewInboxRoute.preload],
+  [/^\/confirm\//, confirmActionRoute.preload],
+  [/^\/auth\//, signInRoute.preload],
 ];
 
 /** Kick off the matched lazy route chunk immediately alongside `api.me()` to eliminate waterfalling. */
-export function preloadRouteChunk(pathname: string): void {
+export function preloadRouteChunk(pathname: string): Promise<void> | null {
   for (const [pattern, preload] of ROUTE_PRELOADERS) {
     if (pattern.test(pathname)) {
-      preload();
-      return;
+      return preload();
+    }
+  }
+  return null;
+}
+
+const ARTIFACT_VIEW_PATH_RE = /^\/a\/([^/]+)(?:\/v\/(\d+))?\/?$/;
+
+let initialRouteChunkPromise: Promise<void> | null = null;
+
+if (typeof window !== 'undefined') {
+  const { pathname, search } = window.location;
+  initialRouteChunkPromise = preloadRouteChunk(pathname);
+  // Start session + branding + route-critical data before React mounts (no serial waterfall).
+  prefetchBootSession();
+  if (pathname === '/') {
+    prefetchInitialGallery(search);
+  } else {
+    const match = ARTIFACT_VIEW_PATH_RE.exec(pathname);
+    if (match && match[1]) {
+      try {
+        const slug = decodeURIComponent(match[1]);
+        const version = match[2] ? Number(match[2]) : undefined;
+        prefetchViewerDescriptor(slug, version);
+      } catch {
+        /* Malformed percent-encoding falls through to normal route handling. */
+      }
     }
   }
 }
-
-if (typeof window !== 'undefined') preloadRouteChunk(window.location.pathname);
 
 function ArtifactRoute({ me }: { me: MeResponse | null }) {
   const { slug = '' } = useParams<{ slug: string }>();
@@ -159,6 +179,7 @@ export function App() {
 
   const refresh = useCallback(async () => {
     const seq = ++refreshSeqRef.current;
+    const isInitialBoot = seq === 1;
     // UI-UX U2: branding is public metadata; fetch in parallel without blocking route render.
     void api
       .authConfig()
@@ -170,11 +191,18 @@ export function App() {
       })
       .catch(() => null);
     try {
-      const session = await api.me();
+      const sessionPromise = isInitialBoot ? consumeBootMe() : api.me();
+      const chunkPromise = isInitialBoot ? initialRouteChunkPromise : null;
+      if (isInitialBoot) initialRouteChunkPromise = null;
+      const [session] = chunkPromise
+        ? await Promise.all([sessionPromise, chunkPromise.catch(() => undefined)])
+        : [await sessionPromise];
       if (seq !== refreshSeqRef.current) return;
+      setAuthedBootHint(Boolean(session.authenticated));
       setMe(session);
     } catch {
       if (seq !== refreshSeqRef.current) return;
+      setAuthedBootHint(false);
       setMe({ authenticated: false, auth_mode: 'magic_link' });
     } finally {
       if (seq === refreshSeqRef.current) setLoading(false);
@@ -205,6 +233,9 @@ export function App() {
   }, [branding?.name, branding?.favicon_url, branding?.logo_url]);
 
   const onSignOut = useCallback(async () => {
+    setAuthedBootHint(false);
+    clearInitialGalleryPrefetch();
+    clearViewerDescriptorPrefetch();
     await api.logout().catch(() => undefined);
     await refresh();
     navigate('/auth/signin');

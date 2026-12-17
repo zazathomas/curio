@@ -10,7 +10,13 @@ import {
   buildRenderDocument,
   buildSrcdocCsp,
   effectiveCapabilities,
+  issueAssetToken,
+  issueRenderToken,
+  RENDER_TOKEN_BUCKET_MS,
+  RENDER_TOKEN_TTL_MS,
   resetVendorManifestCache,
+  verifyAssetToken,
+  verifyRenderToken,
 } from '../src/services/render.js';
 import { buildRenderCsp } from '../src/middleware/security.js';
 import { loadConfig } from '../src/config.js';
@@ -349,6 +355,81 @@ describe('vendored library subresource integrity (RD-4)', () => {
         expect((flowRes.body as { html: string }).html).toContain('/vendor/xyflow.css');
       },
     );
+  });
+
+  it('preloads imported vendor modules, defers Tailwind on React shells, and uses lean thumbnail bootstrap', async () => {
+    const RECHARTS_SRI = `sha384-${'r'.repeat(64)}`;
+    const LUCIDE_SRI = `sha384-${'l'.repeat(64)}`;
+    await withVendorDir(
+      {
+        'manifest.json': {
+          tailwind: { path: '/vendor/tailwind-browser.js', sri: TAILWIND_SRI },
+          files: {
+            'tailwind-browser.js': { path: '/vendor/tailwind-browser.js', sri: TAILWIND_SRI, bytes: 10 },
+            'react-stack.js': { path: '/vendor/react-stack.js', sri: REACT_SRI, bytes: 20 },
+            'recharts.js': { path: '/vendor/recharts.js', sri: RECHARTS_SRI, bytes: 30 },
+            'lucide-react.js': { path: '/vendor/lucide-react.js', sri: LUCIDE_SRI, bytes: 25 },
+          },
+        },
+      },
+      async () => {
+        harness = await createHarness();
+        const cookie = await signIn(harness, 'preload-vendors@example.com');
+        const slug = await createArtifact(harness, cookie, {
+          title: 'Chart App',
+          type: 'application/vnd.curio.react',
+          content:
+            "import { BarChart } from 'recharts'; import { Star } from 'lucide-react'; export default function App() { return <div><Star /><BarChart /></div>; }",
+        });
+        const res = await jsonRequest(harness.app, `/api/v1/artifacts/${slug}/render-doc`, {
+          headers: { cookie: `curio_session=${cookie}` },
+        });
+        const html = (res.body as { html: string }).html;
+        expect(html).toContain(
+          `<link rel="modulepreload" href="http://localhost:3000/vendor/recharts.js" integrity="${RECHARTS_SRI}" crossorigin="anonymous">`,
+        );
+        expect(html).toContain(
+          `<link rel="modulepreload" href="http://localhost:3000/vendor/lucide-react.js" integrity="${LUCIDE_SRI}" crossorigin="anonymous">`,
+        );
+        expect(html).toContain(
+          `<script defer src="http://localhost:3000/vendor/tailwind-browser.js" integrity="${TAILWIND_SRI}" crossorigin="anonymous"></script>`,
+        );
+
+        const loaded = await harness.repo.findArtifactBySlug(slug);
+        const version = await harness.repo.findVersion(loaded!.id, 1);
+        const policy = await harness.curio.deps.policy.get();
+        const thumb = buildRenderDocument({
+          config: harness.config,
+          policy,
+          artifact: loaded!,
+          version: { ...version!, capabilities: [] },
+          anonymousViewer: true,
+          thumbnail: true,
+        });
+        expect(thumb.html).toContain('curio:ready');
+        expect(thumb.html).toContain('curio:appearance');
+        expect(thumb.html).not.toContain('collectCheckDiagnostics');
+        expect(thumb.html!.length).toBeLessThan(html.length);
+      },
+    );
+  });
+
+  it('buckets render and asset tokens within RENDER_TOKEN_BUCKET_MS without extending RENDER_TOKEN_TTL_MS', () => {
+    const secret = 'test-secret-for-bucketed-render-tokens-32b';
+    const base = Math.floor(1_700_000_000_000 / RENDER_TOKEN_BUCKET_MS) * RENDER_TOKEN_BUCKET_MS;
+    const t1 = issueRenderToken(secret, { slug: 'demo', version: 1, now: base + 1_000 });
+    const t2 = issueRenderToken(secret, { slug: 'demo', version: 1, now: base + 30_000 });
+    expect(t1).toBe(t2);
+    expect(verifyRenderToken(secret, { slug: 'demo', version: 1, token: t1, now: base + 30_000 })).toBe(true);
+    expect(verifyRenderToken(secret, { slug: 'demo', version: 1, token: t1, now: base + RENDER_TOKEN_TTL_MS })).toBe(
+      false,
+    );
+
+    const a1 = issueAssetToken(secret, 'asset-1', base + 1_000);
+    const a2 = issueAssetToken(secret, 'asset-1', base + 30_000);
+    expect(a1).toBe(a2);
+    expect(verifyAssetToken(secret, { assetId: 'asset-1', token: a1, now: base + 30_000 })).toBe(true);
+    expect(verifyAssetToken(secret, { assetId: 'asset-1', token: a1, now: base + RENDER_TOKEN_TTL_MS })).toBe(false);
   });
 });
 

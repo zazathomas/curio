@@ -22,7 +22,7 @@ import {
   Star,
   Trash2,
 } from 'lucide-react';
-import { api, ApiError, type ArtifactSummary, type FolderView, type MeResponse } from '../lib/api';
+import { api, ApiError, prefetchViewerDescriptor, type ArtifactSummary, type FolderView, type MeResponse } from '../lib/api';
 import { ARTIFACT_DRAG_MIME, FolderTree, type ActiveDrag } from '../components/FolderTree';
 import { EmptyState } from '../components/EmptyState';
 import { ArtifactArtwork } from '../components/LibraryArtwork';
@@ -1481,10 +1481,11 @@ export function GalleryPage({ me, baseUrl }: PageProps) {
             )
           ) : view === 'grid' ? (
             <ul className="curio-gallery-grid" data-testid="library-grid">
-              {sortedItems.map((artifact) => (
+              {sortedItems.map((artifact, index) => (
                 <ArtifactCard
                   key={artifact.slug}
                   artifact={artifact}
+                  eager={index < 6}
                   folderPath={artifact.folder_id ? folderPathById.get(artifact.folder_id) ?? null : null}
                   onOpenFolder={openFolder}
                   onToggleStar={toggleStar}
@@ -1736,8 +1737,19 @@ function ScopeEmptyState({
 /* Grid card: one body link, a star, and a quiet owner/status footer   */
 /* ------------------------------------------------------------------ */
 
+/** Warm the artifact route chunk and viewer descriptor on primary pointerdown (before click completes). */
+function warmArtifactOnPointerDown(
+  event: React.PointerEvent<HTMLElement>,
+  slug: string,
+): void {
+  if (event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+  preloadArtifactPage();
+  prefetchViewerDescriptor(slug);
+}
+
 const ArtifactCard = memo(function ArtifactCard({
   artifact,
+  eager = false,
   folderPath,
   onOpenFolder,
   onToggleStar,
@@ -1753,6 +1765,7 @@ const ArtifactCard = memo(function ArtifactCard({
   onDragEnd,
 }: {
   artifact: ArtifactSummary;
+  eager?: boolean;
   folderPath: string | null;
   onOpenFolder: (folderId: string | null) => void;
   onToggleStar: (artifact: ArtifactSummary) => void;
@@ -1813,8 +1826,12 @@ const ArtifactCard = memo(function ArtifactCard({
         draggable={false}
         className="filecard-link"
         {...coverPress}
+        onPointerDown={(event) => {
+          coverPress.onPointerDown(event);
+          warmArtifactOnPointerDown(event, artifact.slug);
+        }}
       >
-        <ArtifactArtwork artifact={artifact} />
+        <ArtifactArtwork artifact={artifact} eager={eager} />
         <span className="filecard-name">{artifact.title}</span>
         <span className="meta filecard-sub">
           {typeLabel} · v{artifact.current_version} · {formatRelative(artifact.updated_at)}
@@ -1884,7 +1901,12 @@ const ArtifactCard = memo(function ArtifactCard({
               <StatusPill state="review" />
             </Link>
           ) : (
-            <Link to={`/a/${artifact.slug}`} className="filecard-open" aria-label={`Open ${artifact.title}`}>
+            <Link
+              to={`/a/${artifact.slug}`}
+              onPointerDown={(event) => warmArtifactOnPointerDown(event, artifact.slug)}
+              className="filecard-open"
+              aria-label={`Open ${artifact.title}`}
+            >
               <ArrowUpRight aria-hidden="true" />
             </Link>
           )}
@@ -1989,7 +2011,7 @@ const ArtifactList = memo(function ArtifactList({
         <span className="meta listbar-meta">{items.length} shown</span>
       </div>
       <ul className="curio-gallery-rows">
-        {items.map((artifact) => {
+        {items.map((artifact, index) => {
           const canDrag = artifact.role === 'owner';
           const dragging = activeDrag?.kind === 'artifact' && activeDrag.slug === artifact.slug;
           const folderPath = artifact.folder_id ? folderPathById.get(artifact.folder_id) ?? null : null;
@@ -2029,9 +2051,10 @@ const ArtifactList = memo(function ArtifactList({
                 tabIndex={-1}
                 draggable={false}
                 onMouseEnter={preloadArtifactPage}
+                onPointerDown={(event) => warmArtifactOnPointerDown(event, artifact.slug)}
                 className="fileRow-thumb"
               >
-                <ArtifactArtwork artifact={artifact} />
+                <ArtifactArtwork artifact={artifact} eager={index < 6} />
               </Link>
               <div className="fileRow-main">
                 <Link
@@ -2040,6 +2063,7 @@ const ArtifactList = memo(function ArtifactList({
                   aria-label={artifact.title}
                   onMouseEnter={preloadArtifactPage}
                   onFocus={preloadArtifactPage}
+                  onPointerDown={(event) => warmArtifactOnPointerDown(event, artifact.slug)}
                   className="fileRow-name"
                 >
                   {artifact.title}

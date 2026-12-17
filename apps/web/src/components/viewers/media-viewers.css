@@ -80,20 +80,11 @@
   background-size: 18px 18px;
 }
 
-/* The drawing stays invisible until it has been centered and fitted, then fades in, so it never
-   jumps from its saved scroll position. The dotted stage is visible meanwhile. */
-.diagram-canvas--excalidraw .excalidraw {
-  transition: opacity 160ms ease-out;
-}
-
+/* The drawing stays invisible until it has been centered and fitted, then reveals
+   immediately so it never jumps from its saved scroll position and never holds an
+   intermediate `opacity < 1` stacking context that would paint the dot overlay over chrome. */
 .diagram-canvas--excalidraw[data-fitting] .excalidraw {
   opacity: 0;
-}
-
-@media (prefers-reduced-motion: reduce) {
-  .diagram-canvas--excalidraw .excalidraw {
-    transition: none;
-  }
 }
 
 /* The passive dot grid sits at `z-index: 1`; Excalidraw's own chrome already paints above it

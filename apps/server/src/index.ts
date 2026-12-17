@@ -747,6 +747,9 @@ export async function createApp(options: CreateAppOptions): Promise<CurioApp> {
 
   // Static and credential-free. Even navigated directly, the response has an opaque origin
   // and contains no artifact bytes. Do not apply this policy to any other app document.
+  // Short-lived private caching lets concurrent gallery cards and subsequent artifact views
+  // reuse the static shell without repeating the round trip; the inner srcdoc document still
+  // carries a fresh policy CSP meta tag on every render.
   app.get('/sandbox/srcdoc-host', async (c) => {
     if (config.renderOrigin) return c.notFound();
     const renderPolicy = buildSrcdocCsp(config, await policy.get());
@@ -754,7 +757,7 @@ export async function createApp(options: CreateAppOptions): Promise<CurioApp> {
     c.header('X-Frame-Options', 'SAMEORIGIN');
     c.header('Referrer-Policy', 'no-referrer');
     c.header('X-Content-Type-Options', 'nosniff');
-    c.header('Cache-Control', 'no-store');
+    c.header('Cache-Control', 'private, max-age=60');
     return c.html(SRCDOC_HOST);
   });
 
