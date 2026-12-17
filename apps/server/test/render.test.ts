@@ -414,11 +414,17 @@ describe('vendored library subresource integrity (RD-4)', () => {
     );
   });
 
-  it('buckets render and asset tokens within RENDER_TOKEN_BUCKET_MS without extending RENDER_TOKEN_TTL_MS', () => {
+  it('buckets srcdoc render and asset tokens within RENDER_TOKEN_BUCKET_MS without extending RENDER_TOKEN_TTL_MS', () => {
     const secret = 'test-secret-for-bucketed-render-tokens-32b';
     const base = Math.floor(1_700_000_000_000 / RENDER_TOKEN_BUCKET_MS) * RENDER_TOKEN_BUCKET_MS;
-    const t1 = issueRenderToken(secret, { slug: 'demo', version: 1, now: base + 1_000 });
-    const t2 = issueRenderToken(secret, { slug: 'demo', version: 1, now: base + 30_000 });
+    // Default render-origin tokens stay distinct per timestamp so re-running checks mints a new URL.
+    const fresh1 = issueRenderToken(secret, { slug: 'demo', version: 1, now: base + 1_000 });
+    const fresh2 = issueRenderToken(secret, { slug: 'demo', version: 1, now: base + 2_000 });
+    expect(fresh1).not.toBe(fresh2);
+
+    // Bucketed tokens stay deterministic within RENDER_TOKEN_BUCKET_MS for cacheable bundle assets.
+    const t1 = issueRenderToken(secret, { slug: 'demo', version: 1, now: base + 1_000, bucketed: true });
+    const t2 = issueRenderToken(secret, { slug: 'demo', version: 1, now: base + 30_000, bucketed: true });
     expect(t1).toBe(t2);
     expect(verifyRenderToken(secret, { slug: 'demo', version: 1, token: t1, now: base + 30_000 })).toBe(true);
     expect(verifyRenderToken(secret, { slug: 'demo', version: 1, token: t1, now: base + RENDER_TOKEN_TTL_MS })).toBe(

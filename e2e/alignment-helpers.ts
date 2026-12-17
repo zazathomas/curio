@@ -51,10 +51,22 @@ interface AuditViolation {
   controls: ControlDescriptor[];
 }
 
-/** Bounding rectangle of a locator (waits for it to be visible first). */
+/** Bounding rectangle of a locator (waits for it to be visible and finish any enter animation first). */
 export async function rectOf(locator: Locator): Promise<Rect> {
   await expect(locator).toBeVisible();
-  return locator.evaluate((element) => {
+  return locator.evaluate(async (element) => {
+    const running: Animation[] = [];
+    for (let node: Element | null = element; node; node = node.parentElement) {
+      if (typeof node.getAnimations !== 'function') continue;
+      for (const animation of node.getAnimations()) {
+        if (animation.playState !== 'running') continue;
+        const timing = animation.effect?.getComputedTiming();
+        if (timing && Number.isFinite(timing.iterations)) running.push(animation);
+      }
+    }
+    if (running.length > 0) {
+      await Promise.all(running.map((animation) => animation.finished.catch(() => undefined)));
+    }
     const { x, y, width, height, right, bottom } = element.getBoundingClientRect();
     return { x, y, width, height, right, bottom };
   });

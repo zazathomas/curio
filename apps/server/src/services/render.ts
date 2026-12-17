@@ -148,9 +148,10 @@ export function verifyAssetToken(
 
 export function issueRenderToken(
   secret: string,
-  input: { slug: string; version: number; now?: number },
+  input: { slug: string; version: number; now?: number; bucketed?: boolean },
 ): string {
-  const expiresAt = bucketedRenderExpiry(input.now ?? Date.now());
+  const now = input.now ?? Date.now();
+  const expiresAt = input.bucketed ? bucketedRenderExpiry(now) : now + RENDER_TOKEN_TTL_MS;
   return `${expiresAt}.${signRenderToken(secret, { ...input, expiresAt })}`;
 }
 
@@ -1526,7 +1527,8 @@ export function buildRenderDocument(input: RenderDocumentInput): RenderDocumentR
 
   const assetBase = absoluteAssetBase(config);
   const token =
-    input.token ?? issueRenderToken(config.sessionSecret, { slug: artifact.slug, version: version.version });
+    input.token ??
+    issueRenderToken(config.sessionSecret, { slug: artifact.slug, version: version.version, bucketed: true });
   const resourceBase =
     input.resourceBase ?? `${assetBase}/api/v1/render/${artifact.slug}/v/${version.version}/${token}`;
   const assetUrlFor = (file: string): string => `${resourceBase}/${file}`;

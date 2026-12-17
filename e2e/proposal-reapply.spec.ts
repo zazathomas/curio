@@ -225,7 +225,7 @@ test.describe('proposal reapply from the drawer', () => {
     // Merging the replacement supersedes the original, which stays listed under its own tab.
     await drawer(page).getByRole('button', { name: /Replacement/ }).first().click();
     await drawer(page).getByTestId('proposal-accept').click();
-    await expect(drawer(page).getByRole('button', { name: /^merged$/ })).toBeVisible();
+    await expect(drawer(page).getByRole('button', { name: /^merged$/ })).toHaveAttribute('aria-pressed', 'true');
     await drawer(page).getByRole('button', { name: /^superseded$/ }).click();
     const supersededRow = drawer(page).getByRole('button', { name: /Tighten alpha/ }).first();
     await expect(supersededRow).toContainText('superseded');

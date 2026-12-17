@@ -11,6 +11,20 @@ test.use({ hasTouch: true, isMobile: true, viewport: { width: 834, height: 1194 
 
 async function touchSize(locator: Locator) {
   await expect(locator).toBeVisible();
+  await locator.evaluate(async (element) => {
+    const running: Animation[] = [];
+    for (let node: Element | null = element; node; node = node.parentElement) {
+      if (typeof node.getAnimations !== 'function') continue;
+      for (const animation of node.getAnimations()) {
+        if (animation.playState !== 'running') continue;
+        const timing = animation.effect?.getComputedTiming();
+        if (timing && Number.isFinite(timing.iterations)) running.push(animation);
+      }
+    }
+    if (running.length > 0) {
+      await Promise.all(running.map((animation) => animation.finished.catch(() => undefined)));
+    }
+  });
   const box = await locator.boundingBox();
   // Device scaling can report the 44px floor a hair under; allow sub-pixel rounding.
   expect(box!.height, `${locator} height`).toBeGreaterThanOrEqual(43.5);

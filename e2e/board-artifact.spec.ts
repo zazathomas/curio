@@ -113,7 +113,7 @@ test.describe('Task board artifact (application/vnd.curio.board+json)', () => {
     await page.getByTestId('board-new-card-title-todo').fill('Write deployment runbook');
     await page.getByTestId('board-new-card-assignee-todo').fill('@pi-docs');
     await page.getByTestId('board-new-card-submit').click();
-    await expect(page.getByText('Write deployment runbook')).toBeVisible();
+    await expect(page.getByTestId('board-kanban-view').getByText('Write deployment runbook')).toBeVisible();
     // Drag card-sec into the Done column and confirm both the new card and drag move persist across reload.
     await page.getByTestId('board-card-card-sec').dragTo(page.getByTestId('board-column-done'));
     await expect(page.getByTestId('board-column-done').getByTestId('board-card-card-sec')).toBeVisible();
@@ -121,7 +121,7 @@ test.describe('Task board artifact (application/vnd.curio.board+json)', () => {
     // Wait for debounced auto-save, then reload to confirm persistence.
     await expect(page.getByTestId('board-save-status')).toHaveText('Saved');
     await page.reload();
-    await expect(page.getByText('Write deployment runbook')).toBeVisible();
+    await expect(page.getByTestId('board-kanban-view').getByText('Write deployment runbook')).toBeVisible();
     await expect(page.getByTestId('board-column-done').getByTestId('board-card-card-sec')).toBeVisible();
   });
 
