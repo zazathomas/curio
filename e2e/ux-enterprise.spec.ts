@@ -1,4 +1,4 @@
-import { expect, test, type BrowserContext, type Page } from '@playwright/test';
+import { expect, test, type BrowserContext, type Locator, type Page, type Route } from '@playwright/test';
 import { APP_ORIGIN, blockExternal, mcpClient, signIn, tokenFor } from './helpers';
 
 /**
@@ -44,6 +44,27 @@ interface Box {
   y: number;
   width: number;
   height: number;
+}
+
+/** Bounding rect of an element's first non-empty descendant text node. */
+async function firstTextRect(locator: Locator): Promise<Box> {
+  return locator.evaluate((element) => {
+    const walker = document.createTreeWalker(element, NodeFilter.SHOW_TEXT);
+    let textNode: Text | null = null;
+    let current = walker.nextNode();
+    while (current) {
+      if (current.textContent && current.textContent.trim().length > 0) {
+        textNode = current as Text;
+        break;
+      }
+      current = walker.nextNode();
+    }
+    const range = document.createRange();
+    if (textNode) range.selectNodeContents(textNode);
+    else range.selectNodeContents(element);
+    const rect = range.getBoundingClientRect();
+    return { x: rect.x, y: rect.y, width: rect.width, height: rect.height };
+  });
 }
 
 test.describe('responsive shell (UI-UX U2)', () => {
@@ -997,6 +1018,180 @@ test.describe('themes + operator console (UI-UX U6)', () => {
     await expect(indicator).toHaveText(page2Multi);
     await prev.click();
     await expect(indicator).toHaveText(page1Multi);
+  });
+
+  test('operator audit log: ID toggle aligns with column header and sibling cells', async ({ page }) => {
+    const context = page.context();
+    await signIn(context, 'operator@example.com');
+    await createArtifact(context, 'Audit alignment seed', '# Align');
+    await page.goto('/admin');
+    await expect(page.getByRole('heading', { name: 'Operator panel' })).toBeVisible();
+
+    const table = page.getByTestId('audit-table');
+    const headers = table.locator('thead th');
+    const firstRow = table.locator('tbody tr').first();
+    await expect(firstRow).toBeVisible();
+    await expect(headers).toHaveCount(7);
+    await expect(firstRow.locator('td')).toHaveCount(7);
+
+    // Every column header's text left edge lines up with the first row's cell content left edge.
+    for (let column = 0; column < 7; column += 1) {
+      const headerRect = await firstTextRect(headers.nth(column));
+      const cellRect = await firstTextRect(firstRow.locator('td').nth(column));
+      expect(
+        Math.abs(headerRect.x - cellRect.x),
+        `column ${column} header/cell left edge (header ${headerRect.x}, cell ${cellRect.x})`,
+      ).toBeLessThanOrEqual(2);
+    }
+
+    // The ID toggle text is flush with the `id` header (no extra .btn inset).
+    const idHeaderRect = await firstTextRect(headers.nth(0));
+    const idButtonRect = await firstTextRect(firstRow.locator('td').nth(0).locator('button'));
+    expect(
+      Math.abs(idHeaderRect.x - idButtonRect.x),
+      `id header/toggle left edge (header ${idHeaderRect.x}, button ${idButtonRect.x})`,
+    ).toBeLessThanOrEqual(2);
+
+    // The ID toggle text top edge shares the row line with every sibling cell.
+    for (let column = 1; column < 7; column += 1) {
+      const cellRect = await firstTextRect(firstRow.locator('td').nth(column));
+      expect(
+        Math.abs(idButtonRect.y - cellRect.y),
+        `column ${column} row top alignment (id ${idButtonRect.y}, cell ${cellRect.y})`,
+      ).toBeLessThanOrEqual(2);
+    }
+  });
+
+  test('operator audit log: overflowing details_json starts unclipped at the top of its scrollport', async ({ page }) => {
+    const context = page.context();
+    await signIn(context, 'operator@example.com');
+
+    // Intercept the audit feed with a tall multi-key payload that overflows max-h-56.
+    const details: Record<string, string> = {};
+    const longValue = 'wrap-me-'.repeat(12);
+    for (let index = 1; index <= 24; index += 1) {
+      details[`field_${String(index).padStart(2, '0')}`] = `${longValue}${index}`;
+    }
+    const entries = [
+      {
+        id: 999999,
+        ts: Date.now(),
+        actor_type: 'user',
+        actor_id: null,
+        actor_email: 'operator@example.com',
+        action: 'artifact.create',
+        artifact_id: 'abc12345',
+        target_email: null,
+        details,
+        prev_hash: 'a'.repeat(64),
+      },
+    ];
+    const auditRoute = /\/api\/v1\/admin\/audit\?/;
+    const handler = async (route: Route): Promise<void> => {
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({ entries, next_before_id: 999999, total: 1 }),
+      });
+    };
+    await page.route(auditRoute, handler);
+
+    try {
+      await page.goto('/admin');
+      await expect(page.getByRole('heading', { name: 'Operator panel' })).toBeVisible();
+      const firstRow = page.getByTestId('audit-table').locator('tbody tr').first();
+      await expect(firstRow).toBeVisible();
+      await firstRow.locator('button').first().click();
+
+      const detail = page.getByTestId('audit-detail-row').first();
+      await expect(detail).toBeVisible();
+      const pre = detail.locator('pre');
+      await expect(pre).toBeVisible();
+
+      const metrics = await pre.evaluate((element) => {
+        const style = getComputedStyle(element);
+        const preRect = element.getBoundingClientRect();
+        const text = element.firstChild;
+        if (!text || text.nodeType !== Node.TEXT_NODE) throw new Error('details pre has no text node');
+        const content = text.textContent ?? '';
+        const firstIndex = content.search(/\S/);
+        const lastIndex = content.search(/\S(?=\s*$)/);
+        if (firstIndex === -1 || lastIndex === -1) throw new Error('details pre is empty');
+        const range = document.createRange();
+        range.setStart(text, firstIndex);
+        range.setEnd(text, firstIndex + 1);
+        const firstChar = range.getBoundingClientRect();
+        range.setStart(text, lastIndex);
+        range.setEnd(text, lastIndex + 1);
+        const lastChar = range.getBoundingClientRect();
+        return {
+          display: style.display,
+          overflowY: style.overflowY,
+          scrollTop: element.scrollTop,
+          scrollHeight: element.scrollHeight,
+          clientHeight: element.clientHeight,
+          preTop: preRect.top,
+          preBottom: preRect.bottom,
+          firstChar: content[firstIndex],
+          firstTop: firstChar.top,
+          firstBottom: firstChar.bottom,
+          lastTop: lastChar.top,
+          lastBottom: lastChar.bottom,
+        };
+      });
+
+      expect(metrics.display).toBe('block');
+      expect(metrics.scrollHeight).toBeGreaterThan(metrics.clientHeight);
+      expect(['auto', 'scroll']).toContain(metrics.overflowY);
+      expect(metrics.scrollTop).toBe(0);
+      expect(metrics.firstChar).toBe('{');
+      expect(metrics.firstTop).toBeGreaterThanOrEqual(metrics.preTop);
+      expect(metrics.firstBottom).toBeLessThanOrEqual(metrics.preBottom);
+      expect(metrics.firstTop).toBeLessThan(metrics.preTop + metrics.clientHeight / 2);
+
+      // Scrolling to the end still keeps the last character inside the scrollport.
+      const scrolled = await pre.evaluate((element) => {
+        element.scrollTop = element.scrollHeight;
+        const preRect = element.getBoundingClientRect();
+        const text = element.firstChild;
+        if (!text || text.nodeType !== Node.TEXT_NODE) throw new Error('details pre has no text node');
+        const content = text.textContent ?? '';
+        const lastIndex = content.search(/\S(?=\s*$)/);
+        if (lastIndex === -1) throw new Error('details pre is empty');
+        const range = document.createRange();
+        range.setStart(text, lastIndex);
+        range.setEnd(text, lastIndex + 1);
+        const lastChar = range.getBoundingClientRect();
+        return {
+          scrollTop: element.scrollTop,
+          lastTop: lastChar.top,
+          lastBottom: lastChar.bottom,
+          preTop: preRect.top,
+          preBottom: preRect.bottom,
+        };
+      });
+      expect(scrolled.scrollTop).toBeGreaterThan(0);
+      expect(scrolled.lastTop).toBeGreaterThanOrEqual(scrolled.preTop);
+      expect(scrolled.lastBottom).toBeLessThanOrEqual(scrolled.preBottom);
+
+      // prev_hash renders as a full-width block inside the detail cell.
+      const code = detail.locator('code');
+      await expect(code).toHaveCSS('display', 'block');
+      const [codeBox, cellBox] = await Promise.all([code.boundingBox(), detail.locator('td').boundingBox()]);
+      expect(codeBox).not.toBeNull();
+      expect(cellBox).not.toBeNull();
+      if (codeBox && cellBox) {
+        // The td has 10px horizontal padding on each side, so the block fills the inner width.
+        expect(Math.abs(codeBox.width - (cellBox.width - 20))).toBeLessThanOrEqual(1);
+      }
+    } finally {
+      await page.unroute(auditRoute, handler);
+    }
+
+    // The interceptor is gone: reloading renders the real audit rows again.
+    await page.reload();
+    await expect(page.getByTestId('audit-table').locator('tbody tr').first()).toBeVisible();
+    await expect(page.getByTestId('audit-table')).not.toContainText('field_01');
   });
 });
 
