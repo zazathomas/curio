@@ -795,6 +795,18 @@ export function buildCurioBootstrap(capabilities: Capability[]): string {
         captureSnapshot(payload.request_id);
         return;
       }
+      if (payload.type === "curio:resolve-region" && typeof payload.request_id === "string" && payload.rect) {
+        resolveRegion(payload.request_id, payload.rect);
+        return;
+      }
+      if (payload.type === "curio:track-regions" && Array.isArray(payload.regions)) {
+        trackRegions(payload.regions);
+        return;
+      }
+      if (payload.type === "curio:jump-region" && payload.region) {
+        jumpToRegion(payload.region);
+        return;
+      }
       // Browser checks: one bounded layout measure (content extent against the viewport) so the
       // parent can report a page that is wider than the mobile preview. Nothing else is read.
       if (payload.type === "curio:check-layout" && typeof payload.request_id === "string") {
@@ -937,6 +949,7 @@ export function buildCurioBootstrap(capabilities: Capability[]): string {
     } catch (err) { /* selection range failed */ }
   }
 ${snapshotApi}
+${buildRegionBridgeScript()}
   var selTimer = null;
   var lastQuote = "";
   document.addEventListener("selectionchange", function () {
@@ -968,7 +981,7 @@ ${snapshotApi}
     }
     if (event.metaKey || event.ctrlKey) return;
     if (isEditableTarget(event.target)) return;
-    if (key !== "Escape" && key !== "f" && key !== "c" && key !== "i" && key !== "?") return;
+    if (key !== "Escape" && key !== "f" && key !== "c" && key !== "i" && key !== "?" && key !== "a") return;
     // Defer to a macrotask so every artifact keydown listener (including ones registered
     // later on window) finishes before we check event.defaultPrevented; a microtask drains
     // between individual native listeners on the same target.
@@ -1094,6 +1107,351 @@ ${connectorsApi}
  * stub while omitting viewer-only snapshot, check-diagnostic, selection, shortcut, and link
  * machinery (~1.4 KB instead of ~34 KB per card).
  */
+function buildRegionBridgeScript(): string {
+  return `  function clampRegionUnit(n) {
+    if (typeof n !== "number" || !isFinite(n)) return 0;
+    return n < 0 ? 0 : n > 1 ? 1 : n;
+  }
+  function roundRegionUnit(n) {
+    return Math.round(n * 10000) / 10000;
+  }
+  function regionDocMetrics() {
+    var root = document.documentElement;
+    var body = document.body;
+    var vw = Math.max(1, window.innerWidth || 0);
+    var vh = Math.max(1, window.innerHeight || 0);
+    var docW = Math.max(vw, root ? root.scrollWidth : 0, body ? body.scrollWidth : 0);
+    var docH = Math.max(vh, root ? root.scrollHeight : 0, body ? body.scrollHeight : 0);
+    var scrollX = window.scrollX || window.pageXOffset || 0;
+    var scrollY = window.scrollY || window.pageYOffset || 0;
+    return { vw: vw, vh: vh, docW: docW, docH: docH, scrollX: scrollX, scrollY: scrollY };
+  }
+  function cssEscapeIdent(value) {
+    if (typeof CSS !== "undefined" && typeof CSS.escape === "function") return CSS.escape(value);
+    return String(value).replace(/[^a-zA-Z0-9_-]/g, function (ch) { return "\\\\" + ch; });
+  }
+  function regionUniqueSelector(el) {
+    if (!el || el.nodeType !== 1 || el === document.body || el === document.documentElement) return null;
+    try {
+      var id = el.getAttribute("id");
+      if (id && id.length <= 120) {
+        var idSel = "#" + cssEscapeIdent(id);
+        if (document.querySelectorAll(idSel).length === 1) return idSel;
+      }
+      var testId = el.getAttribute("data-testid");
+      if (testId && testId.length <= 120 && testId.indexOf("\\"") === -1 && testId.indexOf("\\\\") === -1) {
+        var tidSel = "[data-testid=\\"" + testId + "\\"]";
+        if (document.querySelectorAll(tidSel).length === 1) return tidSel;
+      }
+      var parts = [];
+      var cursor = el;
+      var depth = 0;
+      while (cursor && cursor.nodeType === 1 && cursor !== document.body && cursor !== document.documentElement && depth < 12) {
+        var cid = cursor.getAttribute("id");
+        if (cid && cid.length <= 120) {
+          var anchorSel = "#" + cssEscapeIdent(cid);
+          if (document.querySelectorAll(anchorSel).length === 1) {
+            parts.unshift(anchorSel);
+            break;
+          }
+        }
+        var tag = cursor.tagName ? cursor.tagName.toLowerCase() : "";
+        if (!tag || /[^a-z0-9-]/.test(tag)) break;
+        var nth = 1;
+        var sib = cursor.previousElementSibling;
+        while (sib) {
+          if (sib.tagName && sib.tagName.toLowerCase() === tag) nth += 1;
+          sib = sib.previousElementSibling;
+        }
+        parts.unshift(tag + ":nth-of-type(" + nth + ")");
+        cursor = cursor.parentElement;
+        depth += 1;
+      }
+      if (parts.length === 0) return null;
+      var sel = parts.join(" > ");
+      if (sel.length > 500) return null;
+      return document.querySelector(sel) === el ? sel : null;
+    } catch (err) {
+      return null;
+    }
+  }
+  function rectOverlapArea(ax, ay, aw, ah, bx, by, bw, bh) {
+    var ix = Math.max(0, Math.min(ax + aw, bx + bw) - Math.max(ax, bx));
+    var iy = Math.max(0, Math.min(ay + ah, by + bh) - Math.max(ay, by));
+    return ix * iy;
+  }
+  function findRegionTarget(rx, ry, rw, rh) {
+    var boxArea = rw * rh;
+    if (boxArea <= 0 || !document.elementsFromPoint) return null;
+    var points = [
+      [rx + rw * 0.5, ry + rh * 0.5],
+      [rx + rw * 0.25, ry + rh * 0.25],
+      [rx + rw * 0.75, ry + rh * 0.25],
+      [rx + rw * 0.25, ry + rh * 0.75],
+      [rx + rw * 0.75, ry + rh * 0.75]
+    ];
+    var seen = [];
+    for (var i = 0; i < points.length; i += 1) {
+      var stack = document.elementsFromPoint(points[i][0], points[i][1]) || [];
+      for (var j = 0; j < stack.length; j += 1) {
+        var el = stack[j];
+        if (!el || el === document.body || el === document.documentElement) continue;
+        if (seen.indexOf(el) === -1) seen.push(el);
+      }
+    }
+    var best = null;
+    var bestArea = Infinity;
+    for (var k = 0; k < seen.length; k += 1) {
+      var cand = seen[k];
+      var cr = cand.getBoundingClientRect();
+      if (cr.width < 4 || cr.height < 4) continue;
+      var overlap = rectOverlapArea(rx, ry, rw, rh, cr.left, cr.top, cr.width, cr.height);
+      if (overlap / boxArea < 0.85) continue;
+      var area = cr.width * cr.height;
+      if (area < bestArea) {
+        var sel = regionUniqueSelector(cand);
+        if (sel) {
+          bestArea = area;
+          best = { el: cand, rect: cr, selector: sel };
+        }
+      }
+    }
+    if (!best) return null;
+    var er = best.rect;
+    var ox = clampRegionUnit((rx - er.left) / er.width);
+    var oy = clampRegionUnit((ry - er.top) / er.height);
+    var ow = Math.max(0.0001, Math.min(1 - ox, clampRegionUnit(rw / er.width)));
+    var oh = Math.max(0.0001, Math.min(1 - oy, clampRegionUnit(rh / er.height)));
+    var tag = best.el.tagName ? best.el.tagName.toLowerCase().slice(0, 32) : "";
+    return {
+      selector: best.selector,
+      tag: tag || undefined,
+      offsetX: roundRegionUnit(ox),
+      offsetY: roundRegionUnit(oy),
+      offsetW: roundRegionUnit(ow),
+      offsetH: roundRegionUnit(oh)
+    };
+  }
+  function extractRegionContext(rx, ry, rw, rh) {
+    var root = document.body;
+    if (!root) return { excerpt: undefined, label: undefined, tag: undefined };
+    var mediaLabel = "";
+    var mediaTag = "";
+    var mediaOverlap = 0;
+    var boxArea = Math.max(1, rw * rh);
+    var els = root.querySelectorAll("img, svg, canvas, video, table, figure, pre, blockquote, button, h1, h2, h3, h4, h5, h6");
+    var limit = Math.min(els.length, 400);
+    for (var i = 0; i < limit; i += 1) {
+      var el = els[i];
+      var er = el.getBoundingClientRect();
+      if (er.width < 2 || er.height < 2) continue;
+      var ov = rectOverlapArea(rx, ry, rw, rh, er.left, er.top, er.width, er.height);
+      if (ov <= 0) continue;
+      var t = el.tagName ? el.tagName.toLowerCase() : "";
+      if ((t === "img" || t === "svg" || t === "canvas" || t === "video" || t === "table") && ov > mediaOverlap) {
+        mediaOverlap = ov;
+        mediaTag = t;
+        var alt = (el.getAttribute("alt") || el.getAttribute("aria-label") || "").trim();
+        if (!alt && t === "svg") {
+          var titleEl = el.querySelector("title");
+          if (titleEl && titleEl.textContent) alt = titleEl.textContent.trim();
+        }
+        var kindName = t === "img" ? "Image" : t === "svg" ? "Diagram" : t === "canvas" ? "Chart" : t === "video" ? "Video" : "Table";
+        mediaLabel = alt ? (kindName + ": " + alt) : kindName;
+      }
+    }
+    var texts = [];
+    var textLen = 0;
+    var walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+    var node = walker.nextNode();
+    var visited = 0;
+    while (node && visited < 500 && textLen < 520) {
+      visited += 1;
+      var raw = (node.textContent || "").replace(/\\s+/g, " ").trim();
+      if (raw.length > 0 && node.parentElement) {
+        var pr = node.parentElement.getBoundingClientRect();
+        if (pr.width > 0 && pr.height > 0 && rectOverlapArea(rx, ry, rw, rh, pr.left, pr.top, pr.width, pr.height) > 0) {
+          try {
+            var rng = document.createRange();
+            rng.selectNodeContents(node);
+            var rr = rng.getBoundingClientRect();
+            if (rr.width > 0 && rr.height > 0 && rectOverlapArea(rx, ry, rw, rh, rr.left, rr.top, rr.width, rr.height) > 0) {
+              texts.push(raw);
+              textLen += raw.length + 1;
+            }
+          } catch (err) { /* ignore detached text node */ }
+        }
+      }
+      node = walker.nextNode();
+    }
+    var excerpt = texts.join(" ").replace(/\\s+/g, " ").trim().slice(0, 500);
+    var label = "";
+    if (mediaLabel && (mediaOverlap / boxArea >= 0.25 || !excerpt)) {
+      label = mediaLabel.slice(0, 200);
+    } else if (excerpt) {
+      label = excerpt.slice(0, 80);
+    } else if (mediaLabel) {
+      label = mediaLabel.slice(0, 200);
+    }
+    return {
+      excerpt: excerpt || (mediaLabel ? mediaLabel.slice(0, 500) : undefined),
+      label: label || undefined,
+      tag: mediaTag || undefined
+    };
+  }
+  function resolveRegion(requestId, rect) {
+    try {
+      var m = regionDocMetrics();
+      var rx = typeof rect.x === "number" && isFinite(rect.x) ? rect.x : 0;
+      var ry = typeof rect.y === "number" && isFinite(rect.y) ? rect.y : 0;
+      var rw = typeof rect.width === "number" && isFinite(rect.width) ? Math.max(1, rect.width) : 1;
+      var rh = typeof rect.height === "number" && isFinite(rect.height) ? Math.max(1, rect.height) : 1;
+      var nx = clampRegionUnit((rx + m.scrollX) / m.docW);
+      var ny = clampRegionUnit((ry + m.scrollY) / m.docH);
+      var nw = Math.max(0.0001, Math.min(1 - nx, clampRegionUnit(rw / m.docW)));
+      var nh = Math.max(0.0001, Math.min(1 - ny, clampRegionUnit(rh / m.docH)));
+      var target = findRegionTarget(rx, ry, rw, rh);
+      var ctx = extractRegionContext(rx, ry, rw, rh);
+      if (target && !target.tag && ctx.tag) target.tag = ctx.tag;
+      var region = {
+        kind: "region",
+        x: roundRegionUnit(nx),
+        y: roundRegionUnit(ny),
+        width: roundRegionUnit(nw),
+        height: roundRegionUnit(nh),
+        viewportWidth: Math.min(20000, Math.max(1, Math.round(m.vw))),
+        viewportHeight: Math.min(20000, Math.max(1, Math.round(m.vh)))
+      };
+      if (target) region.target = target;
+      if (ctx.excerpt) region.excerpt = ctx.excerpt;
+      if (ctx.label) region.label = ctx.label;
+      send({ type: "curio:region-resolved", request_id: requestId, ok: true, region: region });
+    } catch (err) {
+      send({ type: "curio:region-resolved", request_id: requestId, ok: false, error: "Could not resolve region." });
+    }
+  }
+  var trackedRegions = [];
+  var trackActive = false;
+  var trackRaf = 0;
+  var trackResizeObserver = null;
+  var trackMutationObserver = null;
+  var trackMutationTimer = null;
+  var lastRegionSignature = "";
+  function projectTrackedRegion(item, m) {
+    var px = item.x * m.docW - m.scrollX;
+    var py = item.y * m.docH - m.scrollY;
+    var pw = item.width * m.docW;
+    var ph = item.height * m.docH;
+    if (item.target && typeof item.target.selector === "string") {
+      try {
+        var el = document.querySelector(item.target.selector);
+        if (el) {
+          var er = el.getBoundingClientRect();
+          if (er.width > 0 && er.height > 0) {
+            px = er.left + item.target.offsetX * er.width;
+            py = er.top + item.target.offsetY * er.height;
+            pw = item.target.offsetW * er.width;
+            ph = item.target.offsetH * er.height;
+          }
+        }
+      } catch (err) { /* invalid selector fallback */ }
+    }
+    var visible = pw > 0 && ph > 0 && px + pw > 0 && py + ph > 0 && px < m.vw && py < m.vh;
+    return {
+      id: item.id,
+      x: Math.round(px * 10) / 10,
+      y: Math.round(py * 10) / 10,
+      width: Math.max(0, Math.round(pw * 10) / 10),
+      height: Math.max(0, Math.round(ph * 10) / 10),
+      visible: visible
+    };
+  }
+  function emitTrackedRegions(force) {
+    trackRaf = 0;
+    if (!trackActive || trackedRegions.length === 0) return;
+    var m = regionDocMetrics();
+    var rects = [];
+    var sigParts = [];
+    for (var i = 0; i < trackedRegions.length; i += 1) {
+      var projected = projectTrackedRegion(trackedRegions[i], m);
+      rects.push(projected);
+      sigParts.push(projected.id + ":" + projected.x + "," + projected.y + "," + projected.width + "," + projected.height + "," + (projected.visible ? 1 : 0));
+    }
+    var sig = sigParts.join("|");
+    if (!force && sig === lastRegionSignature) return;
+    lastRegionSignature = sig;
+    send({ type: "curio:region-rects", rects: rects });
+  }
+  function scheduleTrackedRegions() {
+    if (!trackActive || trackRaf) return;
+    trackRaf = requestAnimationFrame(function () { emitTrackedRegions(false); });
+  }
+  function onTrackMutation() {
+    if (trackMutationTimer) clearTimeout(trackMutationTimer);
+    trackMutationTimer = setTimeout(scheduleTrackedRegions, 80);
+  }
+  function setTrackListeners(enabled) {
+    if (enabled === trackActive) return;
+    trackActive = enabled;
+    if (enabled) {
+      window.addEventListener("scroll", scheduleTrackedRegions, true);
+      window.addEventListener("resize", scheduleTrackedRegions, { passive: true });
+      if (typeof ResizeObserver === "function" && document.documentElement) {
+        trackResizeObserver = new ResizeObserver(scheduleTrackedRegions);
+        trackResizeObserver.observe(document.documentElement);
+      }
+      if (typeof MutationObserver === "function" && document.body) {
+        trackMutationObserver = new MutationObserver(onTrackMutation);
+        trackMutationObserver.observe(document.body, { childList: true, subtree: true, attributes: true, attributeFilter: ["class", "style", "open", "hidden"] });
+      }
+    } else {
+      window.removeEventListener("scroll", scheduleTrackedRegions, true);
+      window.removeEventListener("resize", scheduleTrackedRegions);
+      if (trackResizeObserver) { trackResizeObserver.disconnect(); trackResizeObserver = null; }
+      if (trackMutationObserver) { trackMutationObserver.disconnect(); trackMutationObserver = null; }
+      if (trackMutationTimer) { clearTimeout(trackMutationTimer); trackMutationTimer = null; }
+      if (trackRaf) { cancelAnimationFrame(trackRaf); trackRaf = 0; }
+      lastRegionSignature = "";
+    }
+  }
+  function trackRegions(regions) {
+    var cleaned = [];
+    var count = Math.min(regions.length, 200);
+    for (var i = 0; i < count; i += 1) {
+      var r = regions[i];
+      if (!r || typeof r.id !== "string" || typeof r.x !== "number" || typeof r.y !== "number" || typeof r.width !== "number" || typeof r.height !== "number") continue;
+      cleaned.push({ id: r.id.slice(0, 128), x: r.x, y: r.y, width: r.width, height: r.height, target: r.target || null });
+    }
+    trackedRegions = cleaned;
+    if (cleaned.length === 0) {
+      setTrackListeners(false);
+      return;
+    }
+    setTrackListeners(true);
+    emitTrackedRegions(true);
+  }
+  function jumpToRegion(region) {
+    try {
+      var scrolled = false;
+      if (region.target && typeof region.target.selector === "string") {
+        var el = document.querySelector(region.target.selector);
+        if (el && typeof el.scrollIntoView === "function") {
+          el.scrollIntoView({ block: "center", inline: "nearest", behavior: "smooth" });
+          scrolled = true;
+        }
+      }
+      if (!scrolled && typeof region.x === "number" && typeof region.y === "number") {
+        var m = regionDocMetrics();
+        var tx = Math.max(0, region.x * m.docW - m.vw * 0.25);
+        var ty = Math.max(0, region.y * m.docH - m.vh * 0.25);
+        window.scrollTo({ left: tx, top: ty, behavior: "smooth" });
+      }
+      emitTrackedRegions(true);
+      setTimeout(function () { emitTrackedRegions(true); }, 350);
+    } catch (err) { /* ignore jump failure */ }
+  }`;
+}
+
 export function buildThumbnailBootstrap(): string {
   return `<script>
 (function () {

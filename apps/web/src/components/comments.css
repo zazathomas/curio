@@ -67,6 +67,12 @@
   min-width: 0;
 }
 
+.comment-thread.is-region-hovered {
+  outline: 1.5px solid color-mix(in srgb, var(--color-primary) 55%, transparent);
+  outline-offset: 4px;
+  border-radius: var(--radius-control);
+}
+
 .comment-thread-head {
   display: flex;
   align-items: center;

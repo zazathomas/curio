@@ -8,8 +8,25 @@ import type { ExcalidrawImperativeAPI, ExcalidrawProps } from '@excalidraw/excal
 import { api, type AgentRunLiveView, type ArtifactView, type CommentView, type VersionView, type RenderDoc } from '../../lib/api';
 import { ANCHOR_EVENTS } from '../../lib/anchors';
 import { renderSanitizedInto, sanitizedSvgNode } from '../../lib/safeDom';
-import { SandboxFrame } from '../SandboxFrame';
+import { SandboxFrame, type SandboxRegionBridge } from '../SandboxFrame';
 import type { SandboxSnapshot } from '../../lib/bridge';
+
+/** Handle to coordinate region annotations with the read-only Excalidraw scene. */
+export interface ExcalidrawRegionBridge {
+  getContainer: () => HTMLElement | null;
+  getViewportState: () => { scrollX: number; scrollY: number; zoom: number; width: number; height: number } | null;
+  getElements: () => readonly {
+    id: string;
+    type?: string;
+    x: number;
+    y: number;
+    width: number;
+    height: number;
+    text?: string;
+  }[];
+  scrollToSceneRect: (rect: { x: number; y: number; width: number; height: number }) => void;
+  subscribeScroll: (listener: () => void) => () => void;
+}
 import { DocumentOutline } from '../DocumentOutline';
 import { excelColumnLabel, filterCsvRows, isNumericCell, parseCsv, sortCsvRows, type CsvSortDirection } from '../../lib/csv';
 import { useTheme } from '../../lib/theme';
@@ -774,6 +791,10 @@ export interface ViewerSwitchProps {
   currentUserEmail?: string | null | undefined;
   /** EX-2: receives the sandboxed frame's snapshot capturer while an HTML/React preview is connected. */
   onRegisterSnapshot?: ((capture: (() => Promise<SandboxSnapshot>) | null) => void) | undefined;
+  /** Receives the sandboxed frame's region-annotation bridge handle while an HTML/React preview is mounted. */
+  onRegisterRegionBridge?: ((bridge: SandboxRegionBridge | null) => void) | undefined;
+  /** Receives the read-only Excalidraw viewport bridge while an Excalidraw viewer is mounted. */
+  onRegisterExcalidrawBridge?: ((bridge: ExcalidrawRegionBridge | null) => void) | undefined;
   /** Exact-version render document carried by the viewer descriptor (avoids a second request). */
   renderDoc?: RenderDoc | null | undefined;
   /** ⌘/Ctrl+S inside an inline source editor (Code, JSON, Plain text). */
@@ -925,6 +946,7 @@ function SlidesReadOnlyViewer({ content }: { content: string }) {
 
   useEffect(() => {
     window.__curioSlideIndex = current.index;
+    window.dispatchEvent(new CustomEvent('curio:slide-changed', { detail: { index: current.index } }));
   }, [current.index]);
 
   useEffect(() => {
@@ -999,9 +1021,16 @@ function SlidesReadOnlyViewer({ content }: { content: string }) {
   );
 }
 
-function ExcalidrawReadOnlyViewer({ content }: { content: string }) {
+function ExcalidrawReadOnlyViewer({
+  content,
+  onRegisterExcalidrawBridge,
+}: {
+  content: string;
+  onRegisterExcalidrawBridge?: ((bridge: ExcalidrawRegionBridge | null) => void) | undefined;
+}) {
   const [library, setLibrary] = useState<typeof import('@excalidraw/excalidraw') | null>(null);
   const [canvas, setCanvas] = useState<ExcalidrawImperativeAPI | null>(null);
+  const containerRef = useRef<HTMLDivElement | null>(null);
   const Excalidraw = library?.Excalidraw;
   const [visibleCount, setVisibleCount] = useState(0);
   const [loadError, setLoadError] = useState<string | null>(null);
@@ -1070,6 +1099,55 @@ function ExcalidrawReadOnlyViewer({ content }: { content: string }) {
     }
   }, [library, canvas, initialData]);
 
+  useEffect(() => {
+    if (!canvas || !onRegisterExcalidrawBridge) return;
+    const bridge: ExcalidrawRegionBridge = {
+      getContainer: () => containerRef.current,
+      getViewportState: () => {
+        const state = canvas.getAppState();
+        const zoom = typeof state.zoom?.value === 'number' && state.zoom.value > 0 ? state.zoom.value : 1;
+        return {
+          scrollX: typeof state.scrollX === 'number' ? state.scrollX : 0,
+          scrollY: typeof state.scrollY === 'number' ? state.scrollY : 0,
+          zoom,
+          width: typeof state.width === 'number' && state.width > 0 ? state.width : containerRef.current?.clientWidth ?? 1,
+          height: typeof state.height === 'number' && state.height > 0 ? state.height : containerRef.current?.clientHeight ?? 1,
+        };
+      },
+      getElements: () =>
+        canvas.getSceneElements().map((el) => ({
+          id: el.id,
+          type: el.type,
+          x: el.x,
+          y: el.y,
+          width: el.width,
+          height: el.height,
+          ...('text' in el && typeof (el as { text?: unknown }).text === 'string'
+            ? { text: (el as { text: string }).text }
+            : {}),
+        })),
+      scrollToSceneRect: (rect) => {
+        const state = canvas.getAppState();
+        const zoom = typeof state.zoom?.value === 'number' && state.zoom.value > 0 ? state.zoom.value : 1;
+        const w = typeof state.width === 'number' && state.width > 0 ? state.width : containerRef.current?.clientWidth ?? 800;
+        const h = typeof state.height === 'number' && state.height > 0 ? state.height : containerRef.current?.clientHeight ?? 600;
+        const centerX = rect.x + rect.width / 2;
+        const centerY = rect.y + rect.height / 2;
+        canvas.updateScene({
+          appState: {
+            scrollX: w / (2 * zoom) - centerX,
+            scrollY: h / (2 * zoom) - centerY,
+          },
+        });
+      },
+      subscribeScroll: (listener) => canvas.onScrollChange(() => listener()),
+    };
+    onRegisterExcalidrawBridge(bridge);
+    return () => {
+      onRegisterExcalidrawBridge(null);
+    };
+  }, [canvas, onRegisterExcalidrawBridge]);
+
   if (loadError) {
     return (
       <div className="border border-[var(--color-danger)] bg-[var(--color-danger-soft)] p-4 text-sm text-[var(--color-danger)]">
@@ -1086,6 +1164,7 @@ function ExcalidrawReadOnlyViewer({ content }: { content: string }) {
   }
   return (
     <div
+      ref={containerRef}
       data-testid="excalidraw-readonly-viewer"
       role="region"
       aria-label={`Whiteboard: ${visibleCount} visible ${visibleCount === 1 ? 'element' : 'elements'}`}
@@ -1112,6 +1191,7 @@ function SandboxViewerSurface({
   showSandboxStatus,
   onSandboxSelection,
   onRegisterSnapshot,
+  onRegisterRegionBridge,
   renderDoc,
   onAppearance,
 }: {
@@ -1123,6 +1203,7 @@ function SandboxViewerSurface({
   showSandboxStatus: boolean;
   onSandboxSelection?: ((quote: string) => void) | undefined;
   onRegisterSnapshot?: ((capture: (() => Promise<SandboxSnapshot>) | null) => void) | undefined;
+  onRegisterRegionBridge?: ((bridge: SandboxRegionBridge | null) => void) | undefined;
   renderDoc?: RenderDoc | null | undefined;
   onAppearance?: ((background: string) => void) | undefined;
 }) {
@@ -1138,6 +1219,7 @@ function SandboxViewerSurface({
       showStatusBar={showSandboxStatus}
       onSelectionQuote={onSandboxSelection}
       onRegisterSnapshot={onRegisterSnapshot}
+      onRegisterRegionBridge={onRegisterRegionBridge}
       onAppearance={onAppearance}
     />
   );
@@ -1174,6 +1256,8 @@ function ViewerContent({
   canCancelAnyRun = false,
   currentUserEmail,
   onRegisterSnapshot,
+  onRegisterRegionBridge,
+  onRegisterExcalidrawBridge,
   renderDoc,
   onSaveShortcut,
   onAppearance,
@@ -1212,7 +1296,13 @@ function ViewerContent({
     return <SlidesReadOnlyViewer content={content} />;
   }
   if (type === 'application/vnd.excalidraw+json') {
-    return <ExcalidrawReadOnlyViewer key={artifact.slug} content={content} />;
+    return (
+      <ExcalidrawReadOnlyViewer
+        key={artifact.slug}
+        content={content}
+        onRegisterExcalidrawBridge={onRegisterExcalidrawBridge}
+      />
+    );
   }
   if (type === 'text/html' || type === 'application/vnd.curio.react') {
     return (
@@ -1225,6 +1315,7 @@ function ViewerContent({
         showSandboxStatus={showSandboxStatus}
         onSandboxSelection={onSandboxSelection}
         onRegisterSnapshot={onRegisterSnapshot}
+        onRegisterRegionBridge={onRegisterRegionBridge}
         renderDoc={renderDoc}
         onAppearance={onAppearance}
       />

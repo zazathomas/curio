@@ -619,6 +619,47 @@ export const storageClearSchema = z.object({}).strict();
  * re-located after re-renders (CO-2): Markdown text ranges, code lines, CSV cells, slide
  * numbers, and Excalidraw element ids.
  */
+export const regionAnchorTargetSchema = z
+  .object({
+    selector: z.string().min(1).max(500),
+    tag: z.string().min(1).max(32).optional(),
+    offsetX: z.number().finite().min(0).max(1),
+    offsetY: z.number().finite().min(0).max(1),
+    offsetW: z.number().finite().gt(0).max(1),
+    offsetH: z.number().finite().gt(0).max(1),
+  })
+  .strict();
+
+export const regionAnchorSceneSchema = z
+  .object({
+    x: z.number().finite(),
+    y: z.number().finite(),
+    width: z.number().finite().positive(),
+    height: z.number().finite().positive(),
+  })
+  .strict();
+
+export const regionAnchorSchema = z
+  .object({
+    kind: z.literal('region'),
+    x: z.number().finite().min(0).max(1),
+    y: z.number().finite().min(0).max(1),
+    width: z.number().finite().gt(0).max(1),
+    height: z.number().finite().gt(0).max(1),
+    slideIndex: z.number().int().positive().optional(),
+    scene: regionAnchorSceneSchema.optional(),
+    target: regionAnchorTargetSchema.optional(),
+    viewportWidth: z.number().int().positive().max(20_000).optional(),
+    viewportHeight: z.number().int().positive().max(20_000).optional(),
+    excerpt: z.string().max(500).optional(),
+    label: z.string().max(200).optional(),
+  })
+  .strict();
+
+export type RegionAnchorTarget = z.infer<typeof regionAnchorTargetSchema>;
+export type RegionAnchorScene = z.infer<typeof regionAnchorSceneSchema>;
+export type RegionAnchor = z.infer<typeof regionAnchorSchema>;
+
 export const commentAnchorSchema = z.discriminatedUnion('kind', [
   z
     .object({
@@ -647,6 +688,7 @@ export const commentAnchorSchema = z.discriminatedUnion('kind', [
       cardTitle: z.string().max(200).optional(),
     })
     .strict(),
+  regionAnchorSchema,
 ]);
 
 /* -------------------- Task board artifact (application/vnd.curio.board+json) -------------------- */
@@ -1849,9 +1891,37 @@ export const bridgeSelectionSchema = z
 export const bridgeShortcutSchema = z
   .object({
     type: z.literal('curio:shortcut'),
-    key: z.enum(['Escape', 'f', 'c', 'i', '?', 'k']),
+    key: z.enum(['Escape', 'f', 'c', 'i', '?', 'k', 'a']),
     meta: z.boolean().optional(),
     ctrl: z.boolean().optional(),
+  })
+  .strict();
+
+export const bridgeRegionResolvedSchema = z
+  .object({
+    type: z.literal('curio:region-resolved'),
+    request_id: z.string().min(1).max(64),
+    ok: z.boolean(),
+    region: regionAnchorSchema.optional(),
+    error: z.string().max(200).optional(),
+  })
+  .strict();
+
+export const bridgeRegionRectEntrySchema = z
+  .object({
+    id: z.string().min(1).max(128),
+    x: z.number().finite(),
+    y: z.number().finite(),
+    width: z.number().finite().nonnegative(),
+    height: z.number().finite().nonnegative(),
+    visible: z.boolean(),
+  })
+  .strict();
+
+export const bridgeRegionRectsSchema = z
+  .object({
+    type: z.literal('curio:region-rects'),
+    rects: z.array(bridgeRegionRectEntrySchema).max(200),
   })
   .strict();
 
@@ -1882,6 +1952,8 @@ export const bridgeMessageSchema = z.discriminatedUnion('type', [
   bridgeAiSchema,
   bridgeConnectorSchema,
   bridgeSnapshotResultSchema,
+  bridgeRegionResolvedSchema,
+  bridgeRegionRectsSchema,
   bridgeErrorSchema,
   bridgeCspSchema,
   bridgeSelectionSchema,
@@ -1923,6 +1995,9 @@ export type BridgeOpenLink = z.infer<typeof bridgeOpenLinkSchema>;
 export type BridgeAi = z.infer<typeof bridgeAiSchema>;
 export type BridgeConnector = z.infer<typeof bridgeConnectorSchema>;
 export type BridgeSnapshotResult = z.infer<typeof bridgeSnapshotResultSchema>;
+export type BridgeRegionResolved = z.infer<typeof bridgeRegionResolvedSchema>;
+export type BridgeRegionRectEntry = z.infer<typeof bridgeRegionRectEntrySchema>;
+export type BridgeRegionRects = z.infer<typeof bridgeRegionRectsSchema>;
 
 export type CreateArtifactInput = z.infer<typeof createArtifactSchema>;
 export type UpdateArtifactInput = z.infer<typeof updateArtifactSchema>;

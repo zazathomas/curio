@@ -153,7 +153,7 @@ describe('MCP probe schema, diagnostics, and fencing fixes', () => {
     expect(commentAdd?.description).toBe('Post a root comment or reply to a thread on an artifact.');
 
     const variants = commentAdd?.inputSchema.properties.anchor?.oneOf ?? [];
-    expect(variants).toHaveLength(6);
+    expect(variants).toHaveLength(7);
     const byKind = new Map(
       variants.map((variant) => [
         (variant.properties.kind as { const?: string } | undefined)?.const,
@@ -173,6 +173,10 @@ describe('MCP probe schema, diagnostics, and fencing fixes', () => {
     expect(byKind.get('board_card')?.required).toEqual(['kind', 'cardId']);
     expect(Object.keys((byKind.get('board_card')?.properties ?? {}))).toEqual(
       expect.arrayContaining(['kind', 'cardId', 'cardTitle']),
+    );
+    expect(byKind.get('region')?.required).toEqual(['kind', 'x', 'y', 'width', 'height']);
+    expect(Object.keys((byKind.get('region')?.properties ?? {}))).toEqual(
+      expect.arrayContaining(['kind', 'x', 'y', 'width', 'height', 'slideIndex', 'scene', 'target', 'excerpt', 'label']),
     );
 
     const fixtures: { type: string; content: string; language?: string; anchor: Record<string, unknown> }[] = [
@@ -214,6 +218,11 @@ describe('MCP probe schema, diagnostics, and fencing fixes', () => {
           cards: [{ id: 'card-1', column_id: 'todo', title: 'Ship fix' }],
         }),
         anchor: { kind: 'board_card', cardId: 'card-1', cardTitle: 'Ship fix' },
+      },
+      {
+        type: 'image/svg+xml',
+        content: '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100"><rect width="50" height="50"/></svg>',
+        anchor: { kind: 'region', x: 0.1, y: 0.1, width: 0.4, height: 0.4, label: 'SVG region' },
       },
     ];
     for (const fixture of fixtures) {

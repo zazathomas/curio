@@ -15,8 +15,12 @@ import {
   type BridgeAi,
   type BridgeConnector,
   type BridgeMessage,
+  type BridgeRegionRectEntry,
+  type BridgeRegionResolved,
   type BridgeStorage,
   type Capability,
+  type RegionAnchor,
+  type RegionAnchorTarget,
 } from '@curio/shared/schemas';
 
 export interface BridgeErrorInfo {
@@ -74,6 +78,8 @@ export interface BridgeOptions {
   onDownload?: (info: { filename: string; bytes: number }) => void;
   onStorageActivity?: (info: { op: string; key?: string | undefined }) => void;
   onSelection?: (quote: string) => void;
+  /** Live viewport rects for tracked region annotations inside the sandboxed frame. */
+  onRegionRects?: (rects: BridgeRegionRectEntry[]) => void;
   /**
    * RD-6 host-mediated external link: the frame cannot open http(s) links itself, so it forwards
    * one from a trusted click and the host asks the viewer to confirm it. The URL is canonical and
@@ -193,6 +199,18 @@ export interface SandboxSnapshot {
   height: number;
 }
 
+/** Opaque geometry-only descriptor passed into the sandbox for scroll/resize tracking (AC-8: zero comment text). */
+export interface SandboxTrackedRegion {
+  id: string;
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  target?: RegionAnchorTarget | undefined;
+}
+
+export type SandboxRegionRect = BridgeRegionRectEntry;
+
 export interface BridgeHandle {
   dispose: () => void;
   isConnected: () => boolean;
@@ -204,15 +222,28 @@ export interface BridgeHandle {
    * is disposed or reloaded before the reply arrives.
    */
   captureSnapshot: (timeoutMs?: number) => Promise<SandboxSnapshot>;
+  /** Resolve a host-captured viewport drag rect inside the iframe into document coordinates + bounded context. */
+  resolveRegion: (rect: { x: number; y: number; width: number; height: number }, timeoutMs?: number) => Promise<RegionAnchor>;
+  /** Push opaque region geometry to the frame so it streams back viewport rects on scroll/resize. */
+  trackRegions: (regions: readonly SandboxTrackedRegion[]) => void;
+  /** Scroll a region (by target selector or document coordinates) into view inside the frame. */
+  jumpToRegion: (region: Pick<SandboxTrackedRegion, 'x' | 'y' | 'width' | 'height' | 'target'>) => void;
 }
 
 const DEFAULT_SNAPSHOT_TIMEOUT_MS = 5000;
+const DEFAULT_REGION_TIMEOUT_MS = 1500;
 /** Viewport used when the frame reports a snapshot without its own size. */
 const FALLBACK_SNAPSHOT_WIDTH = 1280;
 const FALLBACK_SNAPSHOT_HEIGHT = 800;
 
 interface PendingSnapshot {
   resolve: (snapshot: SandboxSnapshot) => void;
+  reject: (error: Error) => void;
+  timer: number;
+}
+
+interface PendingRegionResolve {
+  resolve: (region: RegionAnchor) => void;
   reject: (error: Error) => void;
   timer: number;
 }
@@ -384,6 +415,10 @@ export function connectBridge(iframe: HTMLIFrameElement, options: BridgeOptions)
   // EX-2: in-flight snapshot requests keyed by request_id, each answered by one snapshot-result.
   const pendingSnapshots = new Map<string, PendingSnapshot>();
   let nextSnapshotId = 0;
+  // In-flight region resolution requests and last tracked geometry (replayed after reconnect/ready).
+  const pendingRegions = new Map<string, PendingRegionResolve>();
+  let nextRegionId = 0;
+  let lastTrackedRegions: SandboxTrackedRegion[] = [];
 
   const rejectPendingSnapshots = (message: string): void => {
     const pending = Array.from(pendingSnapshots.values());
@@ -391,6 +426,46 @@ export function connectBridge(iframe: HTMLIFrameElement, options: BridgeOptions)
     for (const entry of pending) {
       window.clearTimeout(entry.timer);
       entry.reject(new Error(message));
+    }
+  };
+
+  const rejectPendingRegions = (message: string): void => {
+    const pending = Array.from(pendingRegions.values());
+    pendingRegions.clear();
+    for (const entry of pending) {
+      window.clearTimeout(entry.timer);
+      entry.reject(new Error(message));
+    }
+  };
+
+  const settleRegion = (message: BridgeRegionResolved): void => {
+    const pending = pendingRegions.get(message.request_id);
+    if (!pending) return;
+    pendingRegions.delete(message.request_id);
+    window.clearTimeout(pending.timer);
+    if (message.ok && message.region) {
+      pending.resolve(message.region);
+      return;
+    }
+    pending.reject(new Error(message.error || 'Could not resolve the selected region.'));
+  };
+
+  const pushTrackedRegions = (): void => {
+    if (!channel || !connected) return;
+    try {
+      channel.port1.postMessage({
+        type: 'curio:track-regions',
+        regions: lastTrackedRegions.map((item) => ({
+          id: item.id,
+          x: item.x,
+          y: item.y,
+          width: item.width,
+          height: item.height,
+          ...(item.target ? { target: item.target } : {}),
+        })),
+      });
+    } catch {
+      /* port closed */
     }
   };
 
@@ -642,6 +717,7 @@ export function connectBridge(iframe: HTMLIFrameElement, options: BridgeOptions)
     fragmentSubscribed = false;
     // A reload replaces the port, so snapshots awaiting the old frame can never be answered.
     rejectPendingSnapshots('The artifact preview reloaded before the snapshot completed.');
+    rejectPendingRegions('The artifact preview reloaded before region selection completed.');
     channel?.port1.close();
     channel = new MessageChannel();
     channel.port1.onmessage = (event: MessageEvent) => {
@@ -651,6 +727,7 @@ export function connectBridge(iframe: HTMLIFrameElement, options: BridgeOptions)
       if (message.type === 'curio:ready') {
         connected = true;
         options.onReady?.();
+        if (lastTrackedRegions.length > 0) pushTrackedRegions();
         return;
       }
       if (message.type === 'curio:appearance') {
@@ -764,6 +841,14 @@ export function connectBridge(iframe: HTMLIFrameElement, options: BridgeOptions)
         settleSnapshot(message);
         return;
       }
+      if (message.type === 'curio:region-resolved') {
+        settleRegion(message);
+        return;
+      }
+      if (message.type === 'curio:region-rects') {
+        options.onRegionRects?.(message.rects);
+        return;
+      }
       // Fail closed: a message type this host does not handle is dropped, never treated as a download.
       if (message.type !== 'curio:download') return;
       // Download requests are capability-gated (RT-1, RT-3).
@@ -820,6 +905,8 @@ export function connectBridge(iframe: HTMLIFrameElement, options: BridgeOptions)
       iframe.removeEventListener('load', onLoad);
       window.removeEventListener('hashchange', sendFragment);
       rejectPendingSnapshots('The sandbox bridge was closed before the snapshot completed.');
+      rejectPendingRegions('The sandbox bridge was closed before region selection completed.');
+      lastTrackedRegions = [];
       channel?.port1.close();
       channel = null;
       connected = false;
@@ -863,5 +950,47 @@ export function connectBridge(iframe: HTMLIFrameElement, options: BridgeOptions)
           reject(error instanceof Error ? error : new Error('The preview snapshot request failed.'));
         }
       }),
+    resolveRegion: (rect, timeoutMs = DEFAULT_REGION_TIMEOUT_MS) =>
+      new Promise<RegionAnchor>((resolve, reject) => {
+        if (disposed || !channel || !connected) {
+          reject(new Error('The artifact preview is still connecting.'));
+          return;
+        }
+        nextRegionId += 1;
+        const requestId = `region-${Date.now().toString(36)}-${nextRegionId}`;
+        const timer = window.setTimeout(() => {
+          pendingRegions.delete(requestId);
+          reject(new Error(`Region resolution timed out after ${timeoutMs} ms.`));
+        }, timeoutMs);
+        pendingRegions.set(requestId, { resolve, reject, timer });
+        try {
+          channel.port1.postMessage({ type: 'curio:resolve-region', request_id: requestId, rect });
+        } catch (error) {
+          pendingRegions.delete(requestId);
+          window.clearTimeout(timer);
+          reject(error instanceof Error ? error : new Error('The region resolution request failed.'));
+        }
+      }),
+    trackRegions: (regions) => {
+      lastTrackedRegions = regions.slice(0, 200);
+      pushTrackedRegions();
+    },
+    jumpToRegion: (region) => {
+      if (!channel || !connected) return;
+      try {
+        channel.port1.postMessage({
+          type: 'curio:jump-region',
+          region: {
+            x: region.x,
+            y: region.y,
+            width: region.width,
+            height: region.height,
+            ...(region.target ? { target: region.target } : {}),
+          },
+        });
+      } catch {
+        /* port closed */
+      }
+    },
   };
 }

@@ -13,10 +13,16 @@ import {
   type AgentRunSummaryView,
   type CommentAnchorView,
   type CommentView,
-  type ConnectedAgentView,
   type ReactionView,
 } from '../lib/api';
+import {
+  activeMentionToken,
+  offlineAgentNotice,
+  useMentionAutocomplete,
+} from '../lib/commentMentions';
 import { describeAnchor, prefersReducedMotion } from '../lib/anchors';
+
+export { activeMentionToken, offlineAgentNotice };
 import { useDialogFocusRestore } from '../lib/workspaceFocus';
 import { reviewItemPath } from '../lib/handoff';
 import { commentThreadRoot } from '../lib/reviewTargets';
@@ -36,7 +42,11 @@ export interface CommentRailProps {
   /** Anchor derived from the viewer's current selection (CO-2). */
   getAnchor?: (() => CommentAnchorView | null) | undefined;
   /** Jump to and highlight an anchored target. */
-  onJump?: ((anchor: CommentAnchorView) => void) | undefined;
+  onJump?: ((anchor: CommentAnchorView, commentId?: string) => void) | undefined;
+  /** Currently hovered region comment (synced two-way with canvas region overlays). */
+  hoveredCommentId?: string | null | undefined;
+  /** Called when hovering a region-anchored thread card in the rail. */
+  onHoverComment?: ((commentId: string | null) => void) | undefined;
   /** Reactions are disabled on public artifacts (CO-3). */
   canReact?: boolean;
   /** Artifact owners/editors may cancel any agent run; otherwise only a comment's author may. */
@@ -50,13 +60,6 @@ export interface CommentRailProps {
   focusCommentId?: string | null | undefined;
 }
 
-interface MentionCandidate {
-  kind: 'email' | 'group' | 'agent';
-  value: string;
-  online?: boolean;
-}
-
-/** The `@token` immediately before the caret, if any (M25 autocomplete). */
 /** Human-readable duration for run summaries and the live feed (e.g. `42s`, `12m 05s`). */
 export function formatRunDuration(ms: number): string {
   const totalSeconds = Math.max(0, Math.round(ms / 1000));
@@ -356,78 +359,6 @@ function AgentRunSummaryRow({
 /** The reaction the agent daemon treats as "cancel this run". */
 export const CANCEL_RUN_EMOJI = '🚫';
 
-/**
- * `@handle` mentions in a draft, extracted the way the server does it (emails never match:
- * `+` is not a handle character). The lookahead keeps `@dan` out of `dan@example.com`.
- */
-const HANDLE_MENTION_RE = /(?:^|[\s(])@([A-Za-z0-9._-]+)(?=$|[^A-Za-z0-9._@-])/g;
-
-/** `@a`, `@a and @b`, or `@a, @b and @c`. */
-function listHandles(handles: readonly string[]): string {
-  const last = handles[handles.length - 1] ?? '';
-  if (handles.length <= 1) return last;
-  return `${handles.slice(0, -1).join(', ')} and ${last}`;
-}
-
-/** Known agent handles the draft `@mentions` that are currently offline, in order of first mention. */
-function offlineMentionedHandles(draft: string, agents: ConnectedAgentView[]): { addressesAgent: boolean; offline: string[] } {
-  const byHandle = new Map(agents.map((agent) => [agent.handle.toLowerCase(), agent] as const));
-  let addressesAgent = false;
-  const offline: string[] = [];
-  for (const match of draft.matchAll(HANDLE_MENTION_RE)) {
-    // An unknown token is a person, or the generic `@agent` trigger: not a specific agent.
-    const agent = byHandle.get((match[1] ?? '').toLowerCase());
-    if (!agent) continue;
-    addressesAgent = true;
-    if (!agent.online && !offline.includes(agent.handle)) offline.push(agent.handle);
-  }
-  return { addressesAgent, offline };
-}
-
-/**
- * The hint for a draft that addresses no specific agent while no online catch-all agent could
- * answer "Send to agent". Each wording names what will actually happen to the comment.
- */
-function noCatchAllNotice(agents: ConnectedAgentView[]): string {
-  if (agents.length === 0) {
-    return 'No agent is connected yet. Connect one under Settings → Connected agents before sending work to an agent.';
-  }
-  if (agents.some((agent) => agent.catch_all)) {
-    // The agent inbox replays comments made while a catch-all agent was away.
-    return 'No catch-all agent is online right now. "Send to agent" is picked up once one reconnects.';
-  }
-  return 'No catch-all agent is connected, so "Send to agent" reaches no one. @mention an agent by handle instead.';
-}
-
-/**
- * Non-blocking composer notice about connected agents.
- *
- * - A draft that `@mentions` a known agent that is offline is told it will pick the comment up
- *   once it reconnects (the agent inbox replays comments made while it was away).
- * - A draft that addresses no specific agent gets a hint only while no online catch-all agent could
- *   answer "Send to agent"; once one is online there is nothing to say.
- *
- * `null` when the agent list is not loaded (`agents` is `undefined` or `null`: still fetching, the
- * request failed, or an older server that does not list them), when the draft is blank, or when
- * there is nothing to say. It is advisory only: nothing here ever blocks posting.
- */
-export function offlineAgentNotice(
-  draft: string,
-  agents: ConnectedAgentView[] | null | undefined,
-): string | null {
-  if (!agents) return null;
-  const text = draft.trim();
-  if (text.length === 0) return null;
-  const { addressesAgent, offline } = offlineMentionedHandles(text, agents);
-  if (addressesAgent) {
-    if (offline.length === 0) return null;
-    const names = offline.map((handle) => `@${handle}`);
-    return `${listHandles(names)} ${offline.length === 1 ? 'is' : 'are'} offline — ${offline.length === 1 ? 'it' : 'they'} will pick this up once reconnected.`;
-  }
-  if (agents.some((agent) => agent.online && agent.catch_all)) return null;
-  return noCatchAllNotice(agents);
-}
-
 /** True when the signed-in user authored the comment (emails compare case-insensitively). */
 export function isCommentAuthor(
   comment: CommentView,
@@ -516,14 +447,6 @@ function LiveAgentRuns({
   );
 }
 
-export function activeMentionToken(text: string, caret: number): { start: number; query: string } | null {
-  const before = text.slice(0, caret);
-  const match = /(^|[\s(])@([A-Za-z0-9._%+-]*)$/.exec(before);
-  if (!match) return null;
-  const query = match[2] ?? '';
-  return { start: before.length - query.length - 1, query };
-}
-
 /**
  * Comment composer kept separate from the thread tree so typing only re-renders the draft
  * controls, mention popover, and offline-agent hint — never the threads underneath.
@@ -551,57 +474,18 @@ function CommentComposer({
   const [composerAnchor, setComposerAnchor] = useState<CommentAnchorView | null>(null);
   const composerAnchorRef = useRef<CommentAnchorView | null>(null);
   const [anchorSelection, setAnchorSelection] = useState(true);
-  const [mentionables, setMentionables] = useState<{
-    emails: string[];
-    groups: string[];
-    /** `undefined` until the list has loaded (or on an older server that omits it), so nothing guesses whether an agent is online. */
-    agents: ConnectedAgentView[] | undefined;
-  }>({
-    emails: [],
-    groups: [],
-    agents: undefined,
-  });
-  const [mention, setMention] = useState<{ start: number; query: string } | null>(null);
-  const [mentionIndex, setMentionIndex] = useState(0);
   const [busy, setBusy] = useState(false);
-  const rafRef = useRef<number | null>(null);
 
-  // Cancel a pending caret-placement frame when the composer unmounts first.
-  useEffect(() => {
-    return () => {
-      if (rafRef.current !== null) cancelAnimationFrame(rafRef.current);
-    };
-  }, []);
-
-  const loadMentionables = useCallback(async (): Promise<void> => {
-    try {
-      const result = await api.mentionables(slug);
-      // An absent `agents` key stays `undefined`: the composer must not claim no agent is online
-      // merely because the server does not list them.
-      setMentionables({ emails: result.emails, groups: result.groups, agents: result.agents });
-    } catch {
-      setMentionables({ emails: [], groups: [], agents: undefined });
-    }
-  }, [slug]);
-
-  useEffect(() => {
-    void loadMentionables();
-  }, [loadMentionables]);
-
-  const candidates = useMemo<MentionCandidate[]>(() => {
-    const query = (mention?.query ?? '').toLowerCase();
-    const all: MentionCandidate[] = [
-      ...(mentionables.agents ?? []).map((agent) => ({
-        kind: 'agent' as const,
-        value: agent.handle,
-        online: agent.online,
-      })),
-      ...mentionables.groups.map((value) => ({ kind: 'group' as const, value })),
-      ...mentionables.emails.map((value) => ({ kind: 'email' as const, value })),
-    ];
-    if (query.length === 0) return all.slice(0, 8);
-    return all.filter((candidate) => candidate.value.toLowerCase().includes(query)).slice(0, 8);
-  }, [mention, mentionables]);
+  const {
+    mention,
+    mentionIndex,
+    setMention,
+    setMentionIndex,
+    candidates,
+    agents,
+    syncMention,
+    insertMention: insertCandidate,
+  } = useMentionAutocomplete(slug, textareaRef);
 
   const captureAnchor = (): void => {
     if (composerAnchorRef.current) return;
@@ -617,25 +501,8 @@ function CommentComposer({
     setComposerAnchor(null);
   };
 
-  const insertMention = (candidate: MentionCandidate): void => {
-    if (!mention) return;
-    const caret = textareaRef.current?.selectionStart ?? body.length;
-    const next = `${body.slice(0, mention.start)}@${candidate.value} ${body.slice(caret)}`;
-    setBody(next);
-    setMention(null);
-    setMentionIndex(0);
-    if (rafRef.current !== null) cancelAnimationFrame(rafRef.current);
-    rafRef.current = requestAnimationFrame(() => {
-      rafRef.current = null;
-      const position = mention.start + candidate.value.length + 2;
-      textareaRef.current?.focus();
-      textareaRef.current?.setSelectionRange(position, position);
-    });
-  };
-
-  const syncMention = (value: string, caret: number): void => {
-    setMention(activeMentionToken(value, caret));
-    setMentionIndex(0);
+  const insertMention = (candidate: (typeof candidates)[number]): void => {
+    insertCandidate(candidate, body, setBody);
   };
 
   const submit = async (parentId: string | null, sendToAgent = false): Promise<void> => {
@@ -668,7 +535,7 @@ function CommentComposer({
     (replyRoot ?? replyingToThread)?.author_email ??
     'this thread';
   // Advisory only: an offline `@mention`, or nothing online to answer "Send to agent".
-  const agentNotice = offlineAgentNotice(body, mentionables.agents);
+  const agentNotice = offlineAgentNotice(body, agents);
 
   return (
     <form
@@ -835,6 +702,8 @@ export function CommentRail({
   isArtifactOwner = false,
   getAnchor,
   onJump,
+  hoveredCommentId = null,
+  onHoverComment,
   canReact = true,
   canCancelAnyRun = false,
   agentProgress = [],
@@ -1463,13 +1332,20 @@ export function CommentRail({
 
   const renderThreadCard = (thread: CommentView): React.ReactElement => {
     const visited = new Set<string>([thread.id]);
+    const isRegion = thread.anchor?.kind === 'region';
+    const isHovered = isRegion && hoveredCommentId === thread.id;
     return (
-      <li key={thread.id} className="curio-chat-card comment-thread">
+      <li
+        key={thread.id}
+        className={`curio-chat-card comment-thread${isHovered ? ' is-region-hovered' : ''}`}
+        onMouseEnter={isRegion && onHoverComment ? () => onHoverComment(thread.id) : undefined}
+        onMouseLeave={isRegion && onHoverComment ? () => onHoverComment(null) : undefined}
+      >
         <div className="comment-thread-head">
           {thread.anchor ? (
             <button
               type="button"
-              onClick={() => onJump?.(thread.anchor as CommentAnchorView)}
+              onClick={() => onJump?.(thread.anchor as CommentAnchorView, thread.id)}
               className="comment-anchor"
               data-testid="comment-anchor"
             >

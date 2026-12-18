@@ -26,6 +26,7 @@ import {
   Copy,
   Download,
   Eye,
+  EyeOff,
   FileDown,
   FolderInput,
   GitFork,
@@ -41,6 +42,7 @@ import {
   Pencil,
   RefreshCw,
   Share2,
+  SquareDashedMousePointer,
   Star,
   Tag,
   Terminal,
@@ -67,8 +69,11 @@ import {
 import { RefreshFreshness } from '../components/RefreshFreshness';
 import { BrowserChecks, useBrowserChecksView } from '../components/BrowserChecks';
 import { checkStatusLabel } from '../lib/browserChecks';
-import { deriveAnchor, describeAnchor, jumpToAnchor } from '../lib/anchors';
-import { ViewerSwitch } from '../components/viewers';
+import { deriveAnchor, describeAnchor, isRegionAnchor, jumpToAnchor } from '../lib/anchors';
+import { ViewerSwitch, type ExcalidrawRegionBridge } from '../components/viewers';
+import type { SandboxRegionBridge } from '../components/SandboxFrame';
+import { RegionAnnotationLayer } from '../components/RegionAnnotationLayer';
+import { jumpToRegionAnchor } from '../lib/regionAdapters';
 import { useArtifactHeader, useSideRail } from '../components/Layout';
 import { ToolbarButton, ToolbarMenuEntry, ToolbarMenuTrigger } from '../components/ArtifactToolbar';
 import { HistoryPane } from '../components/HistoryPane';
@@ -326,6 +331,7 @@ export function ArtifactPage({ me }: ArtifactPageProps) {
   const {
     allComments,
     focusCommentId,
+    setFocusCommentId,
     proposalTargetId,
     setProposalTargetId,
     refreshCommentsOnly,
@@ -391,6 +397,34 @@ export function ArtifactPage({ me }: ArtifactPageProps) {
   const handleRegisterSnapshot = useCallback((capture: (() => Promise<SandboxSnapshot>) | null) => {
     snapshotCapturerRef.current = capture;
   }, []);
+  const [sandboxRegionBridge, setSandboxRegionBridge] = useState<SandboxRegionBridge | null>(null);
+  const [excalidrawRegionBridge, setExcalidrawRegionBridge] = useState<ExcalidrawRegionBridge | null>(null);
+  const [annotateMode, setAnnotateMode] = useState(false);
+  // Null tracks `commentsOpen`; clicking the eye-toggle overrides visibility in either direction.
+  const [annotationsOverride, setAnnotationsOverride] = useState<boolean | null>(null);
+  const [hoveredCommentId, setHoveredCommentId] = useState<string | null>(null);
+  const [flashingCommentId, setFlashingCommentId] = useState<string | null>(null);
+  const flashRegionTimerRef = useRef<number | null>(null);
+  useEffect(() => {
+    return () => {
+      if (flashRegionTimerRef.current !== null) window.clearTimeout(flashRegionTimerRef.current);
+    };
+  }, []);
+  const flashRegionComment = useCallback((commentId: string): void => {
+    if (flashRegionTimerRef.current !== null) window.clearTimeout(flashRegionTimerRef.current);
+    setFlashingCommentId(commentId);
+    flashRegionTimerRef.current = window.setTimeout(() => {
+      flashRegionTimerRef.current = null;
+      setFlashingCommentId(null);
+    }, 1650);
+  }, []);
+  const prevCommentsOpenRef = useRef(commentsOpen);
+  useEffect(() => {
+    if (prevCommentsOpenRef.current !== commentsOpen) {
+      prevCommentsOpenRef.current = commentsOpen;
+      setAnnotationsOverride(null);
+    }
+  }, [commentsOpen]);
   const viewerRef = useRef<HTMLDivElement | null>(null);
   // Selections collapse when focus moves to a composer button or textarea, so the last
   // live selection is remembered and reused as the comment anchor (CO-2).
@@ -618,6 +652,10 @@ export function ArtifactPage({ me }: ArtifactPageProps) {
     lastAnchorRef.current = null;
     iframeSelectionRef.current = '';
     setChecksOpen(false);
+    setAnnotateMode(false);
+    setAnnotationsOverride(null);
+    setHoveredCommentId(null);
+    setFlashingCommentId(null);
   }, [slug]);
   // Deep links: on first load and on every navigation (after the reset above), restore whatever
   // this artifact's link names. Permissions are applied when rendering (see `linkView`).
@@ -657,7 +695,41 @@ export function ArtifactPage({ me }: ArtifactPageProps) {
     setFocusMode(false);
   }, []);
 
-  /* UI-UX U5 single-key shortcuts (f/c/i/e) — never while typing in a control. */
+  const canAnnotate = Boolean(canComment && !editing && !focusMode && !checksOpen && !proposalsOpen && !shareOpen);
+
+  // Exit box-select mode whenever commenting is unavailable or another surface takes over.
+  useEffect(() => {
+    if (annotateMode && !canAnnotate) {
+      setAnnotateMode(false);
+    }
+  }, [annotateMode, canAnnotate]);
+
+  const toggleAnnotateMode = useCallback((): void => {
+    if (!canAnnotate) return;
+    setAnnotateMode((current) => !current);
+  }, [canAnnotate]);
+
+  const hasRegionComments = useMemo(
+    () => allComments.some((comment) => comment.parent_id === null && comment.resolved_at === null && isRegionAnchor(comment.anchor)),
+    [allComments],
+  );
+
+  const showAnnotations = Boolean(
+    artifact &&
+      !artifact.public &&
+      !focusMode &&
+      !editing &&
+      !checksOpen &&
+      !proposalsOpen &&
+      !shareOpen &&
+      (annotationsOverride ?? commentsOpen),
+  );
+
+  const toggleAnnotationsVisibility = useCallback((): void => {
+    setAnnotationsOverride(!showAnnotations);
+  }, [showAnnotations]);
+
+  /* UI-UX U5 single-key shortcuts (f/c/a/i/e) — never while typing in a control. */
   const isEditableType = Boolean(
     version && (COLLAB_TYPES.has(version.type) || version.type === 'text/csv' || SOURCE_EDIT_TYPES.has(version.type)),
   );
@@ -678,6 +750,11 @@ export function ArtifactPage({ me }: ArtifactPageProps) {
           event.preventDefault();
           toggleComments();
           break;
+        case 'a':
+          if (!canAnnotate) return;
+          event.preventDefault();
+          toggleAnnotateMode();
+          break;
         case 'i':
           if (!version) return;
           event.preventDefault();
@@ -690,8 +767,11 @@ export function ArtifactPage({ me }: ArtifactPageProps) {
           else setEditing(true);
           break;
         case 'Escape':
-          // Esc first dismisses open dialogs; only then exits focus mode.
-          if (focusMode && !dialogOpen) {
+          // Esc first dismisses open dialogs, then exits box-select mode, then focus mode.
+          if (annotateMode && !dialogOpen) {
+            event.preventDefault();
+            setAnnotateMode(false);
+          } else if (focusMode && !dialogOpen) {
             exitFocusMode();
           }
           break;
@@ -701,7 +781,7 @@ export function ArtifactPage({ me }: ArtifactPageProps) {
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [artifact, version, toggleComments, canEdit, isEditableType, editing, focusMode, exitFocusMode, exitEditMode, setEditing]);
+  }, [artifact, version, toggleComments, canAnnotate, toggleAnnotateMode, annotateMode, canEdit, isEditableType, editing, focusMode, exitFocusMode, exitEditMode, setEditing]);
 
   /* Escape leaves an in-page Review/Share view, unless a dialog or menu inside it is open.
      Declared before the page's early returns so the hook order never changes. */
@@ -884,7 +964,23 @@ export function ArtifactPage({ me }: ArtifactPageProps) {
     };
   }, [liveAnchor, version?.type]);
 
-  const jump = (anchor: CommentAnchorView): void => {
+  const jump = (anchor: CommentAnchorView, commentId?: string): void => {
+    if (isRegionAnchor(anchor) && version) {
+      const ok = jumpToRegionAnchor(
+        {
+          type: version.type,
+          canvasEl: viewerRef.current,
+          sandboxBridge: sandboxRegionBridge,
+          excalidrawBridge: excalidrawRegionBridge,
+        },
+        anchor,
+      );
+      if (commentId) flashRegionComment(commentId);
+      if (!ok) {
+        toast({ title: 'That region no longer matches this version of the artifact.', tone: 'warning' });
+      }
+      return;
+    }
     if (
       (version?.type === 'text/html' || version?.type === 'application/vnd.curio.react') &&
       anchor.kind === 'markdown_range' &&
@@ -1064,6 +1160,23 @@ export function ArtifactPage({ me }: ArtifactPageProps) {
         keywords: 'comments rail discussion',
         run: toggleComments,
       });
+      if (canComment && !editing && !checksOpen && !proposalsOpen && !shareOpen) {
+        actions.push({
+          id: 'annotate-region',
+          label: annotateMode ? 'Exit area comment selection' : 'Select area to comment',
+          hint: 'a',
+          keywords: 'annotate region box select area comment',
+          run: toggleAnnotateMode,
+        });
+      }
+      if (hasRegionComments && !editing && !checksOpen && !proposalsOpen && !shareOpen) {
+        actions.push({
+          id: 'toggle-annotations',
+          label: showAnnotations ? 'Hide region annotations' : 'Show region annotations',
+          keywords: 'annotations boxes overlays pins toggle',
+          run: toggleAnnotationsVisibility,
+        });
+      }
     }
     if (canPropose) {
       actions.push({
@@ -1127,7 +1240,30 @@ export function ArtifactPage({ me }: ArtifactPageProps) {
     return actions;
     // `copyHandoff` and `runExport` read only the state listed below, so the memo
     // always captures fresh closures whenever any of their inputs change.
-  }, [artifact, version, commentsOpen, toggleComments, canPropose, canEdit, canInvite, editing, focusMode, exitFocusMode, exitEditMode, setEditing, pdfPreset]);
+  }, [
+    artifact,
+    version,
+    commentsOpen,
+    toggleComments,
+    canComment,
+    annotateMode,
+    toggleAnnotateMode,
+    hasRegionComments,
+    showAnnotations,
+    toggleAnnotationsVisibility,
+    checksOpen,
+    proposalsOpen,
+    shareOpen,
+    canPropose,
+    canEdit,
+    canInvite,
+    editing,
+    focusMode,
+    exitFocusMode,
+    exitEditMode,
+    setEditing,
+    pdfPreset,
+  ]);
   useCommands(commandActions);
 
   /* A linked comment (`?comment=`) always reveals the Comments tab of the shared pane. */
@@ -1518,6 +1654,25 @@ export function ArtifactPage({ me }: ArtifactPageProps) {
                   pressed={commentsOpen}
                   shortcut="c"
                   onSelect={toggleComments}
+                />
+              ) : null}
+              {!artifact.public && canComment && !editing && !checksOpen ? (
+                <ToolbarMenuEntry
+                  label={annotateMode ? 'Exit area selection' : 'Select area to comment'}
+                  icon={<SquareDashedMousePointer className="h-4 w-4" />}
+                  testId="menu-annotate-button"
+                  pressed={annotateMode}
+                  shortcut="a"
+                  onSelect={toggleAnnotateMode}
+                />
+              ) : null}
+              {!artifact.public && hasRegionComments && !editing && !checksOpen ? (
+                <ToolbarMenuEntry
+                  label={showAnnotations ? 'Hide area annotations' : 'Show area annotations'}
+                  icon={showAnnotations ? <Eye className="h-4 w-4" /> : <EyeOff className="h-4 w-4" />}
+                  testId="menu-annotations-toggle"
+                  pressed={showAnnotations}
+                  onSelect={toggleAnnotationsVisibility}
                 />
               ) : null}
               <div
@@ -1930,6 +2085,30 @@ export function ArtifactPage({ me }: ArtifactPageProps) {
           />
         ) : null}
 
+        {!artifact.public && canComment && inPageView === null && !editing && !checksOpen ? (
+          <ToolbarButton
+            label="Select area to comment"
+            title={annotateMode ? 'Exit area selection (Esc)' : 'Select area to comment (a)'}
+            icon={<SquareDashedMousePointer aria-hidden="true" />}
+            testId="toolbar-annotate-button"
+            variant="ghost"
+            pressed={annotateMode}
+            onClick={toggleAnnotateMode}
+          />
+        ) : null}
+
+        {!artifact.public && artifact.role !== null && inPageView === null && !editing && !checksOpen && hasRegionComments ? (
+          <ToolbarButton
+            label="Region annotations"
+            title={showAnnotations ? 'Hide region annotations' : 'Show region annotations'}
+            icon={showAnnotations ? <Eye aria-hidden="true" /> : <EyeOff aria-hidden="true" />}
+            testId="toolbar-annotations-toggle"
+            variant="ghost"
+            pressed={showAnnotations}
+            onClick={toggleAnnotationsVisibility}
+          />
+        ) : null}
+
         {canInvite && !shareViewOpen ? (
           <ToolbarButton
             label="Share"
@@ -2194,6 +2373,36 @@ export function ArtifactPage({ me }: ArtifactPageProps) {
             }
             right={
               <div ref={viewerRef} data-artifact-canvas className="workspace-canvas" data-testid="artifact-canvas">
+                {!artifact.public && !focusMode && !editing && !checksOpen && inPageView === null ? (
+                  <RegionAnnotationLayer
+                    slug={artifact.slug}
+                    artifactType={version.type}
+                    currentVersion={version.version}
+                    canvasRef={viewerRef}
+                    comments={allComments}
+                    annotateMode={annotateMode}
+                    showAnnotations={showAnnotations}
+                    hoveredCommentId={hoveredCommentId}
+                    focusedCommentId={focusCommentId}
+                    flashingCommentId={flashingCommentId}
+                    sandboxBridge={sandboxRegionBridge}
+                    excalidrawBridge={excalidrawRegionBridge}
+                    onHoverComment={setHoveredCommentId}
+                    onSelectComment={(commentId) => {
+                      showPane('comments');
+                      setFocusCommentId(commentId);
+                      flashRegionComment(commentId);
+                    }}
+                    onPosted={(commentId) => {
+                      setAnnotateMode(false);
+                      void refreshCommentsOnly(artifact.slug);
+                      flashRegionComment(commentId);
+                      toast({ title: 'Comment posted on selected area.', tone: 'success' });
+                      announce('Comment posted on selected area.');
+                    }}
+                    onExitAnnotate={() => setAnnotateMode(false)}
+                  />
+                ) : null}
                 {checksPanel ?? (
                   <ViewerErrorBoundary key={slug} resetKey={`${slug}:${version?.version}`}>
                     <ViewerSwitch
@@ -2214,6 +2423,8 @@ export function ArtifactPage({ me }: ArtifactPageProps) {
                       showSandboxStatus={showDetailsBar}
                       onSandboxSelection={handleSandboxSelection}
                       onRegisterSnapshot={handleRegisterSnapshot}
+                      onRegisterRegionBridge={setSandboxRegionBridge}
+                      onRegisterExcalidrawBridge={setExcalidrawRegionBridge}
                       renderDoc={viewerDoc}
                       onAppearance={setAppBackground}
                       onSaveShortcut={canEdit && editing ? guardedSave : undefined}
@@ -2242,6 +2453,36 @@ export function ArtifactPage({ me }: ArtifactPageProps) {
         </Suspense>
       ) : (
         <div ref={viewerRef} data-artifact-canvas className="workspace-canvas" data-testid="artifact-canvas">
+          {!artifact.public && !focusMode && !editing && !checksOpen && inPageView === null ? (
+            <RegionAnnotationLayer
+              slug={artifact.slug}
+              artifactType={version.type}
+              currentVersion={version.version}
+              canvasRef={viewerRef}
+              comments={allComments}
+              annotateMode={annotateMode}
+              showAnnotations={showAnnotations}
+              hoveredCommentId={hoveredCommentId}
+              focusedCommentId={focusCommentId}
+              flashingCommentId={flashingCommentId}
+              sandboxBridge={sandboxRegionBridge}
+              excalidrawBridge={excalidrawRegionBridge}
+              onHoverComment={setHoveredCommentId}
+              onSelectComment={(commentId) => {
+                showPane('comments');
+                setFocusCommentId(commentId);
+                flashRegionComment(commentId);
+              }}
+              onPosted={(commentId) => {
+                setAnnotateMode(false);
+                void refreshCommentsOnly(artifact.slug);
+                flashRegionComment(commentId);
+                toast({ title: 'Comment posted on selected area.', tone: 'success' });
+                announce('Comment posted on selected area.');
+              }}
+              onExitAnnotate={() => setAnnotateMode(false)}
+            />
+          ) : null}
           {preview !== null && preview !== version.content ? (
             <p className="px-3 py-1 text-xs text-[var(--color-muted)]" data-print-hide>Live edits · not yet published as a version</p>
           ) : null}
@@ -2265,6 +2506,8 @@ export function ArtifactPage({ me }: ArtifactPageProps) {
                 showSandboxStatus={showDetailsBar}
                 onSandboxSelection={handleSandboxSelection}
                 onRegisterSnapshot={handleRegisterSnapshot}
+                onRegisterRegionBridge={setSandboxRegionBridge}
+                onRegisterExcalidrawBridge={setExcalidrawRegionBridge}
                 renderDoc={viewerDoc}
                 onAppearance={setAppBackground}
                 onSaveShortcut={canEdit && editing ? guardedSave : undefined}
@@ -2349,6 +2592,8 @@ export function ArtifactPage({ me }: ArtifactPageProps) {
                     isArtifactOwner={Boolean(artifact.owned)}
                     agentProgress={Object.values(agentProgress)}
                     focusCommentId={focusCommentId}
+                    hoveredCommentId={hoveredCommentId}
+                    onHoverComment={setHoveredCommentId}
                     onChange={() => {
                       lastAnchorRef.current = null;
                       void refreshCommentsOnly(artifact.slug);

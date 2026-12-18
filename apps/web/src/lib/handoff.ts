@@ -178,6 +178,13 @@ function structuralAnchorLabel(anchor: Anchor): string {
       return 'board_card (card title inside the fence)';
     case 'excalidraw_element':
       return 'excalidraw_element (element id inside the fence)';
+    case 'region': {
+      const slide =
+        typeof anchor.slideIndex === 'number' && Number.isInteger(anchor.slideIndex)
+          ? `slide ${anchor.slideIndex}, `
+          : '';
+      return `region (${slide}details inside the fence)`;
+    }
     default:
       // An unknown kind is echoed only when it is a plain marker; anything else counts as authored.
       return typeof anchor.kind === 'string' && /^[a-z_]+$/.test(anchor.kind) ? anchor.kind : 'anchor';

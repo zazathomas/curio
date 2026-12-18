@@ -1,0 +1,291 @@
+/*
+ * Visual region annotation overlay and inline comment popover.
+ *
+ * Uses Curio's Refined CSS custom properties so Light, Dark, and High-Contrast
+ * themes stay consistent without touching artifact-authored styles.
+ */
+
+.workspace-canvas {
+  position: relative;
+}
+
+.region-overlay-root {
+  position: absolute;
+  inset: 0;
+  z-index: 25;
+  pointer-events: none;
+  overflow: visible;
+}
+
+/* Active box-select capture sheet: only mounted while box-select mode is enabled. */
+.region-capture-surface {
+  position: absolute;
+  z-index: 30;
+  pointer-events: auto;
+  cursor: crosshair;
+  touch-action: none;
+  -webkit-user-select: none;
+  user-select: none;
+  background: color-mix(in srgb, var(--color-primary) 3%, transparent);
+  outline: 1.5px dashed color-mix(in srgb, var(--color-primary) 45%, transparent);
+  outline-offset: -1.5px;
+}
+
+.region-capture-hint {
+  position: fixed;
+  bottom: 18px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 45;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 12px;
+  border: 1px solid var(--color-line-strong);
+  border-radius: var(--radius-control);
+  background: var(--color-surface);
+  color: var(--color-ink);
+  font-size: 12px;
+  line-height: 1.3;
+  pointer-events: auto;
+}
+
+.region-capture-hint kbd {
+  padding: 1px 5px;
+  border: 1px solid var(--color-line-strong);
+  border-radius: 3px;
+  background: var(--color-surface-weak);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--color-ink-soft);
+}
+
+/* Marquee rectangle drawn while dragging or while the inline composer is open. */
+.region-draft-box {
+  position: absolute;
+  z-index: 32;
+  pointer-events: none;
+  border: 2px solid var(--color-primary);
+  border-radius: 3px;
+  background: color-mix(in srgb, var(--color-primary) 14%, transparent);
+  box-shadow: 0 0 0 1px color-mix(in srgb, var(--color-surface) 85%, transparent);
+}
+
+/* Saved region comment overlay box. */
+.region-box {
+  position: absolute;
+  z-index: 26;
+  pointer-events: none;
+  border: 1.5px solid color-mix(in srgb, var(--color-primary) 72%, transparent);
+  border-radius: 3px;
+  background: color-mix(in srgb, var(--color-primary) 7%, transparent);
+  transition:
+    border-color 140ms ease,
+    background-color 140ms ease,
+    box-shadow 140ms ease;
+}
+
+.region-box.is-stale {
+  border-style: dashed;
+  border-color: color-mix(in srgb, var(--color-muted) 80%, transparent);
+  background: color-mix(in srgb, var(--color-muted) 6%, transparent);
+}
+
+.region-box.is-highlighted {
+  z-index: 28;
+  border-width: 2px;
+  border-style: solid;
+  border-color: var(--color-primary);
+  background: color-mix(in srgb, var(--color-primary) 15%, transparent);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--color-primary) 24%, transparent);
+}
+
+@keyframes region-box-flash {
+  0%, 100% {
+    box-shadow: 0 0 0 2px color-mix(in srgb, var(--color-primary) 30%, transparent);
+  }
+  50% {
+    box-shadow: 0 0 0 6px color-mix(in srgb, var(--color-primary) 42%, transparent);
+  }
+}
+
+.region-box.is-flashing {
+  z-index: 29;
+  border-width: 2px;
+  border-style: solid;
+  border-color: var(--color-primary);
+  background: color-mix(in srgb, var(--color-primary) 20%, transparent);
+  animation: region-box-flash 520ms ease-in-out 3;
+}
+
+/* Native interactive badge pinned to the top-left corner of each saved box. */
+.region-box__badge {
+  position: absolute;
+  top: -12px;
+  left: -2px;
+  pointer-events: auto;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 3px;
+  min-inline-size: 24px;
+  min-block-size: 24px;
+  padding: 0 6px;
+  border: 1.5px solid var(--color-surface);
+  border-radius: 999px;
+  background: var(--color-primary);
+  color: var(--color-on-primary);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1;
+  cursor: pointer;
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.18);
+  transition: transform 120ms ease, background-color 120ms ease;
+}
+
+.region-box.is-stale .region-box__badge {
+  background: var(--color-ink-soft);
+  color: var(--color-ink-inverted);
+}
+
+.region-box.is-highlighted .region-box__badge,
+.region-box.is-flashing .region-box__badge,
+.region-box__badge:hover {
+  transform: scale(1.08);
+  background: var(--color-primary);
+  color: var(--color-on-primary);
+}
+
+.region-box__badge:focus-visible {
+  outline: 2px solid var(--color-primary);
+  outline-offset: 2px;
+}
+
+.region-box__version {
+  font-size: 9px;
+  opacity: 0.85;
+}
+
+/* Floating inline comment composer popover. */
+.region-composer {
+  position: fixed;
+  z-index: 50;
+  width: min(21rem, calc(100vw - 24px));
+  border: 1px solid var(--color-line-strong);
+  border-radius: var(--radius-card);
+  background: var(--color-surface);
+  color: var(--color-ink);
+  pointer-events: auto;
+}
+
+.region-composer__head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 10px 6px;
+  border-bottom: 1px solid var(--color-line);
+}
+
+.region-composer__anchor {
+  min-width: 0;
+  flex: 1 1 auto;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--color-muted);
+}
+
+.region-composer__close {
+  display: inline-grid;
+  flex: 0 0 auto;
+  place-items: center;
+  min-inline-size: 26px;
+  min-block-size: 26px;
+  border-radius: var(--radius-control);
+  color: var(--color-muted);
+  cursor: pointer;
+}
+
+.region-composer__close:hover {
+  background: var(--color-surface-hover);
+  color: var(--color-ink);
+}
+
+.region-composer__close:focus-visible {
+  outline: 2px solid var(--color-primary);
+  outline-offset: 1px;
+}
+
+.region-composer__close svg {
+  width: 14px;
+  height: 14px;
+}
+
+.region-composer__form {
+  display: grid;
+  gap: 8px;
+  padding: 10px;
+}
+
+.region-composer__input {
+  width: 100%;
+  min-height: 68px;
+  resize: vertical;
+  padding: 7px 9px;
+  border: 1px solid var(--color-line-strong);
+  border-radius: var(--radius-control);
+  background: var(--color-surface);
+  color: var(--color-ink);
+  font-size: 13px;
+  line-height: 1.45;
+}
+
+.region-composer__input:focus-visible {
+  outline: 2px solid var(--color-primary);
+  outline-offset: 1px;
+}
+
+.region-composer__error {
+  margin: 0;
+  font-size: 12px;
+  color: var(--color-danger);
+}
+
+.region-composer__actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.region-composer__actions .btn {
+  min-height: 30px;
+  padding: 4px 10px;
+  font-size: 12px;
+}
+
+.region-composer__actions .btn svg {
+  width: 13px;
+  height: 13px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .region-box,
+  .region-box__badge {
+    transition: none;
+  }
+  .region-box.is-flashing {
+    animation: none;
+  }
+}
+
+@media print {
+  .region-overlay-root,
+  .region-capture-hint,
+  .region-composer {
+    display: none;
+  }
+}

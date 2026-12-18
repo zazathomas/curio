@@ -35,6 +35,7 @@ function shortcutGroups(mod: string): ShortcutGroup[] {
       rows: [
         { keys: 'f', description: 'Toggle Focus mode (hide app chrome)' },
         { keys: 'c', description: 'Open or close the comments rail' },
+        { keys: 'a', description: 'Select an area on the artifact to comment' },
         { keys: 'i', description: 'Open the artifact Inspect drawer' },
         { keys: 'e', description: 'Toggle editing (when you can edit)' },
         { keys: 'Esc', description: 'Close dialogs, drawers, or Focus mode' },

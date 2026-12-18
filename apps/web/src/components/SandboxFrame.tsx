@@ -8,9 +8,22 @@ import {
   type BridgeErrorInfo,
   type BridgeHandle,
   type CspViolationInfo,
+  type SandboxRegionRect,
   type SandboxSnapshot,
+  type SandboxTrackedRegion,
 } from '../lib/bridge';
+import type { RegionAnchor } from '@curio/shared/schemas';
 import { copyErrorPrompt, copyToClipboard } from '../lib/handoff';
+
+/** Host handle to coordinate visual region annotations across the opaque-origin sandbox bridge. */
+export interface SandboxRegionBridge {
+  getIframe: () => HTMLIFrameElement | null;
+  isConnected: () => boolean;
+  resolveRegion: (rect: { x: number; y: number; width: number; height: number }) => Promise<RegionAnchor>;
+  trackRegions: (regions: readonly SandboxTrackedRegion[]) => void;
+  jumpToRegion: (region: Pick<SandboxTrackedRegion, 'x' | 'y' | 'width' | 'height' | 'target'>) => void;
+  subscribeRects: (listener: (rects: SandboxRegionRect[]) => void) => () => void;
+}
 
 export interface SandboxFrameProps {
   doc: RenderDoc;
@@ -29,6 +42,8 @@ export interface SandboxFrameProps {
    * exports while a React/HTML preview is on screen.
    */
   onRegisterSnapshot?: ((capture: (() => Promise<SandboxSnapshot>) | null) => void) | undefined;
+  /** Registers the region-annotation bridge handle while this frame is mounted. */
+  onRegisterRegionBridge?: ((bridge: SandboxRegionBridge | null) => void) | undefined;
   /** The app's reported edge colour (presentational), for the adaptive contrast edge. */
   onAppearance?: ((background: string) => void) | undefined;
 }
@@ -83,6 +98,7 @@ export function SandboxFrame({
   showStatusBar = false,
   onSelectionQuote,
   onRegisterSnapshot,
+  onRegisterRegionBridge,
   onAppearance,
 }: SandboxFrameProps) {
   const onAppearanceRef = useRef(onAppearance);
@@ -115,6 +131,11 @@ export function SandboxFrame({
   useEffect(() => {
     onRegisterSnapshotRef.current = onRegisterSnapshot;
   }, [onRegisterSnapshot]);
+  const onRegisterRegionBridgeRef = useRef(onRegisterRegionBridge);
+  useEffect(() => {
+    onRegisterRegionBridgeRef.current = onRegisterRegionBridge;
+  }, [onRegisterRegionBridge]);
+  const regionRectListenersRef = useRef(new Set<(rects: SandboxRegionRect[]) => void>());
   const [error, setError] = useState<BridgeErrorInfo | null>(null);
   const [csp, setCsp] = useState<CspViolationInfo | null>(null);
   const [copyState, setCopyState] = useState<'idle' | 'copied' | 'failed'>('idle');
@@ -171,11 +192,35 @@ export function SandboxFrame({
         onRegisterSnapshotRef.current?.(capture);
       },
       onSelection: (quote) => onSelectionRef.current?.(quote),
+      onRegionRects: (rects) => {
+        for (const listener of regionRectListenersRef.current) listener(rects);
+      },
       onAppearance: (background) => onAppearanceRef.current?.(background),
       // An open confirmation can never be swapped for a different URL while the viewer reads it.
       onOpenLink: (href) => setPendingLink((current) => current ?? href),
     });
     bridgeRef.current = handle;
+    const regionBridge: SandboxRegionBridge = {
+      getIframe: () => iframeRef.current,
+      isConnected: () => bridgeRef.current?.isConnected() ?? false,
+      resolveRegion: (rect) =>
+        bridgeRef.current
+          ? bridgeRef.current.resolveRegion(rect)
+          : Promise.reject(new Error('The artifact preview is still connecting.')),
+      trackRegions: (regions) => {
+        bridgeRef.current?.trackRegions(regions);
+      },
+      jumpToRegion: (region) => {
+        bridgeRef.current?.jumpToRegion(region);
+      },
+      subscribeRects: (listener) => {
+        regionRectListenersRef.current.add(listener);
+        return () => {
+          regionRectListenersRef.current.delete(listener);
+        };
+      },
+    };
+    onRegisterRegionBridgeRef.current?.(regionBridge);
     // The registered closure reads the ref lazily so a bridge re-created by a later effect run
     // is still the one captured from.
     const capture = (): Promise<SandboxSnapshot> =>
@@ -215,6 +260,8 @@ export function SandboxFrame({
         setConnectorConsent(null);
       }
       onRegisterSnapshotRef.current?.(null);
+      onRegisterRegionBridgeRef.current?.(null);
+      regionRectListenersRef.current.clear();
       handle.dispose();
       bridgeRef.current = null;
     };

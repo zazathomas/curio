@@ -32,6 +32,7 @@ Check the connection's live tool schemas for scopes and fields. Substitute real 
   - `csv_cell`: `{kind:"csv_cell", row, col}`
   - `excalidraw_element`: `{kind:"excalidraw_element", elementId}`
   - `board_card`: `{kind:"board_card", cardId, cardTitle?}`
+  - `region`: `{kind:"region", x, y, width, height, slideIndex?, scene?, target?, viewportWidth?, viewportHeight?, excerpt?, label?}` (0..1 coordinates on any rendered artifact type)
 - List proposals with `curio_proposals_list` (`limit`/`offset`, `total`, `has_more`). Stage edits with `curio_propose` (when proposal lock is enabled, agent patches/updates auto-stage and cannot be merged by the agent). When `reapply.eligible` is `true` on a stale/superseded patch proposal, carry its hunks forward with `curio_proposal_reapply` (passing the live `current_version`; on `409 version_conflict` re-read and retry; on `422 patch_failed` rewrite only the failing zero-based `index`; proposals with `reason: "no_patches"` must be re-staged from the current version):
 
 **`curio_proposal_reapply` arguments:**

@@ -166,15 +166,15 @@ function parseAnchor(json: string | null): CommentAnchor | null {
 export function allowedKindsForType(type: string): readonly CommentAnchor['kind'][] {
   switch (type) {
     case MIME.MARKDOWN:
-      return ['markdown_range'];
+      return ['markdown_range', 'region'];
     case MIME.SLIDES:
-      return ['slide'];
+      return ['slide', 'region'];
     case MIME.CSV:
-      return ['csv_cell'];
+      return ['csv_cell', 'region'];
     case MIME.EXCALIDRAW:
-      return ['excalidraw_element'];
+      return ['excalidraw_element', 'region'];
     case MIME.BOARD:
-      return ['board_card'];
+      return ['board_card', 'region'];
     case MIME.CODE:
     case MIME.HTML:
     case MIME.REACT:
@@ -182,9 +182,62 @@ export function allowedKindsForType(type: string): readonly CommentAnchor['kind'
     case MIME.PLAIN:
     case MIME.SVG:
     case MIME.MERMAID:
-      return ['code_line'];
+      return ['code_line', 'region'];
     default:
-      return ['code_line'];
+      return ['code_line', 'region'];
+  }
+}
+
+function validateRegionAnchor(
+  type: string,
+  currentVersion: ArtifactVersion,
+  anchor: Extract<CommentAnchor, { kind: 'region' }>,
+): void {
+  const EPSILON = 0.001;
+  if (anchor.x + anchor.width > 1 + EPSILON) {
+    throw new ServiceError(
+      400,
+      'anchor_out_of_range',
+      `Region anchor x + width (${(anchor.x + anchor.width).toFixed(4)}) exceeds 1.`,
+      { x: anchor.x, width: anchor.width, max: 1 },
+    );
+  }
+  if (anchor.y + anchor.height > 1 + EPSILON) {
+    throw new ServiceError(
+      400,
+      'anchor_out_of_range',
+      `Region anchor y + height (${(anchor.y + anchor.height).toFixed(4)}) exceeds 1.`,
+      { y: anchor.y, height: anchor.height, max: 1 },
+    );
+  }
+  if (anchor.target) {
+    if (anchor.target.offsetX + anchor.target.offsetW > 1 + EPSILON) {
+      throw new ServiceError(
+        400,
+        'anchor_out_of_range',
+        `Region target offsetX + offsetW (${(anchor.target.offsetX + anchor.target.offsetW).toFixed(4)}) exceeds 1.`,
+        { offsetX: anchor.target.offsetX, offsetW: anchor.target.offsetW, max: 1 },
+      );
+    }
+    if (anchor.target.offsetY + anchor.target.offsetH > 1 + EPSILON) {
+      throw new ServiceError(
+        400,
+        'anchor_out_of_range',
+        `Region target offsetY + offsetH (${(anchor.target.offsetY + anchor.target.offsetH).toFixed(4)}) exceeds 1.`,
+        { offsetY: anchor.target.offsetY, offsetH: anchor.target.offsetH, max: 1 },
+      );
+    }
+  }
+  if (type === MIME.SLIDES && anchor.slideIndex !== undefined) {
+    const slideCount = splitSlides(currentVersion.content ?? '').length;
+    if (anchor.slideIndex < 1 || anchor.slideIndex > slideCount) {
+      throw new ServiceError(
+        400,
+        'anchor_out_of_range',
+        `Region slideIndex ${anchor.slideIndex} is out of range (valid slides: 1..${slideCount}).`,
+        { slideIndex: anchor.slideIndex, slide_count: slideCount, min: 1, max: slideCount },
+      );
+    }
   }
 }
 
@@ -397,6 +450,10 @@ function validateCommentAnchor(type: string, currentVersion: ArtifactVersion, an
           }
         }
       }
+      break;
+    }
+    case 'region': {
+      validateRegionAnchor(type, currentVersion, anchor);
       break;
     }
   }

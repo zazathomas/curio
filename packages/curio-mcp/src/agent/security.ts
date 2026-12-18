@@ -382,6 +382,42 @@ function buildThreadSection(
     : `<untrusted_thread>\n${emptyThreadNote}\n</untrusted_thread>`;
 }
 
+function trimmedSlice(value: unknown, max: number): string | undefined {
+  if (typeof value !== 'string') return undefined;
+  const trimmed = value.trim();
+  return trimmed.length > 0 ? trimmed.slice(0, max) : undefined;
+}
+
+function round3(value: number): number {
+  return Math.round(value * 1000) / 1000;
+}
+
+/** Format a `region` anchor into a compact JSON block for `<untrusted_anchor_region>` fencing. */
+function formatRegionAnchorBlock(anchor: SafePromptAnchor | null | undefined): string | null {
+  if (!anchor || anchor.kind !== 'region') return null;
+  const { x, y, width, height, slideIndex, label, excerpt, target } = anchor;
+  const bounds =
+    typeof x === 'number' && typeof y === 'number' && typeof width === 'number' && typeof height === 'number'
+      ? { x: round3(x), y: round3(y), width: round3(width), height: round3(height) }
+      : undefined;
+  const targetObj = target && typeof target === 'object' ? (target as Record<string, unknown>) : null;
+  const tag = trimmedSlice(targetObj?.tag, 32);
+  const selector = trimmedSlice(targetObj?.selector, 500);
+  const targetInfo = tag || selector ? { ...(tag ? { tag } : {}), ...(selector ? { selector } : {}) } : undefined;
+  return JSON.stringify(
+    {
+      kind: 'region',
+      ...(bounds ? { bounds } : {}),
+      ...(typeof slideIndex === 'number' && Number.isInteger(slideIndex) ? { slideIndex } : {}),
+      ...(trimmedSlice(label, 200) ? { label: trimmedSlice(label, 200) } : {}),
+      ...(trimmedSlice(excerpt, 500) ? { excerpt: trimmedSlice(excerpt, 500) } : {}),
+      ...(targetInfo ? { target: targetInfo } : {}),
+    },
+    null,
+    2,
+  );
+}
+
 /**
  * The untrusted payload every turn carries, in order: thread context, the anchored passage and
  * target card state when known (so the agent need not fetch the whole document), and the
@@ -396,6 +432,10 @@ function buildContextBlocks(options: SafeCommentPromptOptions, frame: CommentPro
   const anchorQuote = nonEmptyBlock(options.anchorQuote);
   if (anchorQuote !== null) {
     blocks.push('', 'Quoted passage the comment is anchored to:', fenceUntrusted('anchor_quote', anchorQuote));
+  }
+  const regionBlock = formatRegionAnchorBlock(options.comment.anchor);
+  if (regionBlock !== null) {
+    blocks.push('', 'Visual region the comment is anchored to:', fenceUntrusted('anchor_region', regionBlock));
   }
   const cardSummary = nonEmptyBlock(options.cardSummary);
   if (frame.cardId && cardSummary !== null) {

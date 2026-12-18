@@ -319,7 +319,7 @@ describe('P1-2 & P1-3: anchor kind-vs-type matching & logical bounds validation'
       error: 'anchor_type_mismatch',
       artifact_type: 'text/csv',
       anchor_kind: 'board_card',
-      allowed_kinds: ['csv_cell'],
+      allowed_kinds: ['csv_cell', 'region'],
     });
 
     const md = await createArtifact(harness, owner, { type: 'text/markdown', content: '# Hello\n' });
@@ -332,7 +332,7 @@ describe('P1-2 & P1-3: anchor kind-vs-type matching & logical bounds validation'
       error: 'anchor_type_mismatch',
       artifact_type: 'text/markdown',
       anchor_kind: 'slide',
-      allowed_kinds: ['markdown_range'],
+      allowed_kinds: ['markdown_range', 'region'],
     });
   });
 
@@ -425,6 +425,72 @@ describe('P1-2 & P1-3: anchor kind-vs-type matching & logical bounds validation'
       body: { body: 'ok', anchor: { kind: 'board_card', cardId: 'card-1' } },
     });
     expect(okCard.status).toBe(201);
+
+    // 5. region anchor bounds (accepted across every rendered artifact type, rejects out-of-range boxes)
+    for (const anchor of [
+      { kind: 'region', x: 0.7, y: 0.2, width: 0.5, height: 0.2 }, // x + width > 1
+      { kind: 'region', x: 0.1, y: 0.8, width: 0.2, height: 0.4 }, // y + height > 1
+      {
+        kind: 'region',
+        x: 0.1,
+        y: 0.1,
+        width: 0.2,
+        height: 0.2,
+        target: { selector: '#chart', offsetX: 0.7, offsetY: 0.1, offsetW: 0.5, offsetH: 0.2 },
+      }, // target offsetX + offsetW > 1
+    ]) {
+      const res = await webRequest(harness, owner, `/api/v1/artifacts/${md.slug}/comments`, {
+        method: 'POST',
+        body: { body: 'oob region', anchor },
+      });
+      expect(res.status, JSON.stringify(anchor)).toBe(400);
+      expect(res.body).toMatchObject({ error: 'anchor_out_of_range' });
+    }
+    const oobSlideRegion = await webRequest(harness, owner, `/api/v1/artifacts/${slides.slug}/comments`, {
+      method: 'POST',
+      body: { body: 'oob slide region', anchor: { kind: 'region', x: 0.1, y: 0.1, width: 0.3, height: 0.3, slideIndex: 9 } },
+    });
+    expect(oobSlideRegion.status).toBe(400);
+    expect(oobSlideRegion.body).toMatchObject({ error: 'anchor_out_of_range', slide_count: 2 });
+
+    const okSlideRegion = await webRequest(harness, owner, `/api/v1/artifacts/${slides.slug}/comments`, {
+      method: 'POST',
+      body: {
+        body: 'Check this chart',
+        anchor: {
+          kind: 'region',
+          x: 0.15,
+          y: 0.2,
+          width: 0.4,
+          height: 0.35,
+          slideIndex: 2,
+          label: 'Image: Revenue chart',
+          excerpt: 'Q4 growth',
+        },
+      },
+    });
+    expect(okSlideRegion.status).toBe(201);
+    expect((okSlideRegion.body as { comment: { anchor_kind: string; anchor: Record<string, unknown> } }).comment).toMatchObject({
+      anchor_kind: 'region',
+      anchor: { kind: 'region', x: 0.15, y: 0.2, width: 0.4, height: 0.35, slideIndex: 2, label: 'Image: Revenue chart' },
+    });
+
+    const okHtmlRegion = await webRequest(harness, owner, `/api/v1/artifacts/${bundle.slug}/comments`, {
+      method: 'POST',
+      body: {
+        body: 'Adjust button contrast',
+        anchor: {
+          kind: 'region',
+          x: 0.1,
+          y: 0.25,
+          width: 0.3,
+          height: 0.12,
+          target: { selector: '#cta', tag: 'button', offsetX: 0, offsetY: 0, offsetW: 1, offsetH: 1 },
+          label: 'Submit button',
+        },
+      },
+    });
+    expect(okHtmlRegion.status).toBe(201);
   });
 });
 

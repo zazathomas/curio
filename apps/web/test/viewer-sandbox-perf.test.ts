@@ -90,7 +90,7 @@ describe('artifact viewer reload and responsiveness wiring', () => {
     expect(page).toContain("const dialogOpen = document.querySelector('[role=\"dialog\"]') !== null;");
     expect(page).toContain("if (dialogOpen && event.key !== 'Escape') return;");
     expect(page).toContain(
-      '}, [artifact, version, toggleComments, canEdit, isEditableType, editing, focusMode, exitFocusMode, exitEditMode, setEditing]);',
+      '}, [artifact, version, toggleComments, canAnnotate, toggleAnnotateMode, annotateMode, canEdit, isEditableType, editing, focusMode, exitFocusMode, exitEditMode, setEditing]);',
     );
     expect(page).toContain('exportRevokeTimersRef');
     expect(page).toContain('for (const timer of exportRevokeTimersRef.current) window.clearTimeout(timer);');

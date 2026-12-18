@@ -7,9 +7,22 @@
  * through an editor event.
  */
 
+import type { RegionAnchor } from '@curio/shared/schemas';
 import type { CommentAnchorView } from './api';
 
 export type Anchor = CommentAnchorView;
+
+/** Type guard for validated `region` anchors. */
+export function isRegionAnchor(anchor: Anchor | null | undefined): anchor is RegionAnchor & CommentAnchorView {
+  return Boolean(
+    anchor &&
+      anchor.kind === 'region' &&
+      typeof anchor.x === 'number' &&
+      typeof anchor.y === 'number' &&
+      typeof anchor.width === 'number' &&
+      typeof anchor.height === 'number',
+  );
+}
 
 declare global {
   interface Window {
@@ -111,6 +124,24 @@ export function deriveAnchor(
   };
 }
 
+function describeRegionAnchor(anchor: Anchor): string {
+  const slidePrefix =
+    typeof anchor.slideIndex === 'number' && Number.isInteger(anchor.slideIndex)
+      ? `slide ${anchor.slideIndex} · `
+      : '';
+  const rawLabel = typeof anchor.label === 'string' ? anchor.label.replace(/\s+/g, ' ').trim() : '';
+  if (rawLabel) {
+    return `${slidePrefix}${rawLabel.slice(0, 42)}${rawLabel.length > 42 ? '…' : ''}`;
+  }
+  const rawExcerpt = typeof anchor.excerpt === 'string' ? anchor.excerpt.replace(/\s+/g, ' ').trim() : '';
+  if (rawExcerpt) {
+    return `${slidePrefix}“${rawExcerpt.slice(0, 40)}${rawExcerpt.length > 40 ? '…' : ''}”`;
+  }
+  const xPct = typeof anchor.x === 'number' ? Math.round(anchor.x * 100) : 0;
+  const yPct = typeof anchor.y === 'number' ? Math.round(anchor.y * 100) : 0;
+  return `${slidePrefix}area (${xPct}%, ${yPct}%)`;
+}
+
 /** Human-readable chip text for an anchor. */
 export function describeAnchor(anchor: Anchor | null | undefined): string {
   if (!anchor) return '';
@@ -136,6 +167,8 @@ export function describeAnchor(anchor: Anchor | null | undefined): string {
       const title = typeof anchor.cardTitle === 'string' && anchor.cardTitle.trim() ? anchor.cardTitle.trim() : '';
       return title ? `card: ${title.slice(0, 32)}` : `card ${String(anchor.cardId).slice(0, 12)}`;
     }
+    case 'region':
+      return describeRegionAnchor(anchor);
     default:
       return anchor.kind;
   }
