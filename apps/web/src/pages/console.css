@@ -442,6 +442,28 @@ textarea.console-input {
   overflow-wrap: anywhere;
 }
 
+/* Multiline/full-width detail blocks (audit JSON, hashes). Never declare margin,
+   max-height, overflow, or flex alignment here: this sheet is unlayered and would
+   override Tailwind v4 utility classes on the same element. */
+.console-code-block {
+  display: block;
+  box-sizing: border-box;
+  width: 100%;
+  padding: 8px 10px;
+  border: 1px solid var(--color-line);
+  border-radius: var(--radius-control);
+  background: var(--color-surface);
+  color: var(--color-ink);
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+
+pre.console-code-block {
+  white-space: pre-wrap;
+}
+
 /* Collapsible inset panel inside a card body (agent setup steps). */
 .console-panel {
   overflow: hidden;
@@ -520,6 +542,7 @@ textarea.console-input {
   width: 100%;
   border-collapse: collapse;
   font-size: 12px;
+  line-height: 1.5;
 }
 
 .console-table thead th {
@@ -547,6 +570,34 @@ textarea.console-input {
 
 .console-table tbody tr:hover {
   background: var(--color-surface-weak);
+}
+
+/* Inline disclosure buttons inside table cells sit flush with the cell's text box. */
+.console-table-toggle {
+  display: inline;
+  padding: 0;
+  border: 0;
+  border-radius: 2px;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  text-align: left;
+  text-decoration: underline dotted;
+  text-underline-offset: 2px;
+  cursor: pointer;
+}
+
+.console-table-toggle:hover {
+  color: var(--color-primary);
+  text-decoration: underline solid;
+}
+
+/* Keep inline pills inside the table's 18px line box instead of pushing text down. */
+.console-table .console-pill {
+  padding: 1px 6px;
+  line-height: 1.3;
 }
 
 /* Nested cards inside a console card body (one group, one connector). */

@@ -213,6 +213,41 @@ describe('.console-input and console layout primitives', () => {
   });
 });
 
+describe('.console-table audit alignment contracts', () => {
+  it('shares a consistent 18px line box and keeps inline pills compact', () => {
+    expect(prop(consoleCss, '.console-table', 'line-height')).toBe('1.5');
+    const pill = declarations(block(consoleCss, '.console-table .console-pill'));
+    expect(pill.get('padding')).toBe('1px 6px');
+    expect(pill.get('line-height')).toBe('1.3');
+  });
+
+  it('styles table disclosure toggles flush with cell text', () => {
+    const toggle = declarations(block(consoleCss, '.console-table-toggle'));
+    expect(toggle.get('display')).toBe('inline');
+    expect(toggle.get('padding')).toBe('0');
+    expect(toggle.get('border')).toBe('0');
+    expect(toggle.get('font-family')).toBe('var(--font-mono)');
+    expect(toggle.get('cursor')).toBe('pointer');
+    const hover = declarations(block(consoleCss, '.console-table-toggle:hover'));
+    expect(hover.get('color')).toBe('var(--color-primary)');
+  });
+
+  it('renders multiline detail blocks as uncentered block boxes without overriding utilities', () => {
+    const codeBlock = declarations(block(consoleCss, '.console-code-block'));
+    expect(codeBlock.get('display')).toBe('block');
+    expect(codeBlock.get('box-sizing')).toBe('border-box');
+    expect(codeBlock.get('width')).toBe('100%');
+    expect(codeBlock.has('align-items')).toBe(false);
+    expect(codeBlock.has('margin')).toBe(false);
+    expect(codeBlock.has('max-height')).toBe(false);
+    expect(codeBlock.has('overflow')).toBe(false);
+    expect(prop(consoleCss, 'pre.console-code-block', 'white-space')).toBe('pre-wrap');
+    // Single-line command strips keep their flex-centered control height.
+    expect(prop(consoleCss, '.console-command', 'display')).toBe('inline-flex');
+    expect(prop(consoleCss, '.console-command', 'align-items')).toBe('center');
+  });
+});
+
 describe('CurioSelect and UserEmailPicker control contracts', () => {
   it('gives CurioSelect a size prop, touch marker, and tier-specific classes', () => {
     expect(curioSelectRaw).toContain("size?: 'default' | 'sm'");
