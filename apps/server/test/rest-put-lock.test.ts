@@ -312,7 +312,7 @@ describe('GET /api/v1/artifacts list query is strict', () => {
     expect(unknown.status).toBe(400);
     expect(unknown.body).toMatchObject({
       error: 'invalid_request',
-      issues: [expect.objectContaining({ path: '', message: expect.stringContaining('sort') })],
+      issues: [expect.objectContaining({ path: 'sort', message: expect.stringContaining('bogus') })],
     });
   });
 
