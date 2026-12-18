@@ -298,8 +298,8 @@
 
 .comment-entry:hover > .comment-actions,
 .comment-entry:focus-within > .comment-actions,
-.comment-thread-head:hover .comment-action,
-.comment-thread-head:focus-within .comment-action {
+.comment-thread:hover > .comment-thread-head .comment-action,
+.comment-thread:focus-within > .comment-thread-head .comment-action {
   opacity: 1;
 }
 

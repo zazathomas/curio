@@ -1359,6 +1359,7 @@ export function CommentRail({
               <button
                 type="button"
                 className="btn btn-ghost comment-action"
+                data-testid={`resolve-comment-${thread.id}`}
                 disabled={resolvingIds.has(thread.id)}
                 onClick={() => void resolve(thread.id)}
               >

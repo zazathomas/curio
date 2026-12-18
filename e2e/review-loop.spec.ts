@@ -147,3 +147,103 @@ test.describe('pending edit requests (ED-4)', () => {
     expect(((await api.json()) as { requests: unknown[] }).requests).toHaveLength(0);
   });
 });
+
+test.describe('comment thread Resolve reveal', () => {
+  test('reveals Resolve on full-thread hover and focus without leaking to siblings', async ({ page, context }) => {
+    await signIn(context, 'resolve-hover@example.com');
+    const artifact = await createArtifact(context.request, {
+      title: 'Resolve hover doc',
+      type: 'text/markdown',
+      content: '# Review\n\nThread hover coverage.\n',
+    });
+
+    const postComment = async (body: string, parentId?: string): Promise<{ id: string }> => {
+      const response = await context.request.post(`${APP_ORIGIN}/api/v1/artifacts/${artifact.slug}/comments`, {
+        data: { body, ...(parentId ? { parent_id: parentId } : {}) },
+        headers: { origin: APP_ORIGIN },
+      });
+      expect(response.status(), await response.text()).toBe(201);
+      const parsed = (await response.json()) as { comment: { id: string } };
+      return parsed.comment;
+    };
+
+    const firstComment = await postComment('First thread body text.');
+    await postComment('Nested reply text.', firstComment.id);
+    const secondComment = await postComment('Second thread body text.');
+
+    await page.goto(`/a/${artifact.slug}`);
+    await page.getByRole('button', { name: /Comments/ }).click();
+    const paneTitle = page.locator('.comment-pane-title');
+    await expect(paneTitle).toBeVisible();
+
+    const firstThread = page.locator('.comment-thread').filter({ hasText: 'First thread body text.' });
+    const secondThread = page.locator('.comment-thread').filter({ hasText: 'Second thread body text.' });
+    await expect(firstThread).toHaveCount(1);
+    await expect(secondThread).toHaveCount(1);
+
+    const firstResolve = page.getByTestId(`resolve-comment-${firstComment.id}`);
+    const secondResolve = page.getByTestId(`resolve-comment-${secondComment.id}`);
+    const rootEntry = firstThread.locator('[data-testid="comment-bubble"]');
+    const rootActions = rootEntry.locator('> .comment-actions');
+    const replyEntry = firstThread.getByTestId('comment-reply-bubble');
+    const replyActions = replyEntry.locator('> .comment-actions');
+
+    // The pointer outside every thread leaves both Resolve controls hidden.
+    await paneTitle.hover();
+    await expect(firstResolve).toHaveCSS('opacity', '0');
+    await expect(secondResolve).toHaveCSS('opacity', '0');
+
+    // Hovering the comment body reveals only that thread's Resolve control.
+    await rootEntry.locator('.comment-body').hover();
+    await expect(firstResolve).toHaveCSS('opacity', '1');
+    await expect(secondResolve).toHaveCSS('opacity', '0');
+    await expect(rootActions).toHaveCSS('opacity', '1');
+    await expect(replyActions).toHaveCSS('opacity', '0');
+
+    // Hovering the author header also reveals it (full-thread hover, not just the head strip).
+    await rootEntry.locator('.person').hover();
+    await expect(firstResolve).toHaveCSS('opacity', '1');
+    await expect(secondResolve).toHaveCSS('opacity', '0');
+
+    // Hovering a nested reply keeps Resolve visible while per-entry actions stay scoped.
+    await replyEntry.hover();
+    await expect(firstResolve).toHaveCSS('opacity', '1');
+    await expect(secondResolve).toHaveCSS('opacity', '0');
+    await expect(rootActions).toHaveCSS('opacity', '0');
+    await expect(replyActions).toHaveCSS('opacity', '1');
+
+    // Returning to the root body reverses the per-entry scoping.
+    await rootEntry.locator('.comment-body').hover();
+    await expect(rootActions).toHaveCSS('opacity', '1');
+    await expect(replyActions).toHaveCSS('opacity', '0');
+
+    // Leaving every thread hides Resolve again.
+    await paneTitle.hover();
+    await expect(firstResolve).toHaveCSS('opacity', '0');
+
+    // Keyboard focus inside a thread reveals its Resolve control without revealing a sibling.
+    await page.getByTestId(`reply-to-${firstComment.id}`).focus();
+    await expect(firstResolve).toHaveCSS('opacity', '1');
+    await expect(secondResolve).toHaveCSS('opacity', '0');
+
+    await page.getByTestId(`reply-to-${secondComment.id}`).focus();
+    await expect(firstResolve).toHaveCSS('opacity', '0');
+    await expect(secondResolve).toHaveCSS('opacity', '1');
+
+    // Clicking the revealed Resolve control resolves the first thread.
+    await page.getByTestId(`reply-to-${firstComment.id}`).focus();
+    await expect(firstResolve).toHaveCSS('opacity', '1');
+    await firstResolve.click();
+    await expect(firstThread).toHaveCount(0);
+    await expect(page.locator('.comment-thread')).toHaveCount(1);
+    await expect(secondThread).toHaveCount(1);
+
+    // Enabling "show resolved" surfaces exactly the resolved first thread.
+    await page.getByLabel('show resolved').check();
+    await expect(page.locator('.comment-thread')).toHaveCount(2);
+    await expect(firstThread).toHaveCount(1);
+    await expect(firstThread.locator('.comment-resolved-pill')).toHaveText('resolved');
+    await expect(firstThread).toContainText('First thread body text.');
+    await expect(page.locator('.comment-resolved-pill')).toHaveCount(1);
+  });
+});
