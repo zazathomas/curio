@@ -1552,7 +1552,7 @@ export function ArtifactPage({ me }: ArtifactPageProps) {
             align="end"
             sideOffset={8}
             collisionPadding={16}
-            className="curio-overlay-shadow curio-spring-pop z-50 w-64 border border-[var(--color-line-strong)] bg-[var(--color-surface)] p-1.5 text-sm"
+            className="curio-overlay-shadow curio-spring-pop curio-scrollbar z-50 max-h-[var(--radix-dropdown-menu-content-available-height)] w-64 overflow-y-auto overscroll-contain border border-[var(--color-line-strong)] bg-[var(--color-surface)] p-1.5 text-sm"
           >
             {/* Header metadata block */}
             <div className="border-b border-[var(--color-line)] px-2.5 py-2">
