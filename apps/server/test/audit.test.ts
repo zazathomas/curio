@@ -198,4 +198,127 @@ describe('hash-chained audit log (AD-3)', () => {
     expect(JSON.stringify(row?.details)).not.toContain('<script');
     expect(row?.details).toEqual({ type: 'text/markdown', bytes: 42 });
   });
+
+  it('paginates and filters audit entries server-side via GET /api/v1/admin/audit', async () => {
+    harness = await createHarness({ env: { OPERATOR_EMAILS: 'ops@example.com' } });
+    const operator = await signIn(harness, 'ops@example.com');
+    const alice = await signIn(harness, 'alice.audit@example.com');
+    const cookie = { cookie: `curio_session=${operator.cookie}` };
+
+    const baseTs = 1_700_000_000_000;
+    for (let i = 1; i <= 30; i += 1) {
+      await recordAudit(harness.repo, {
+        ts: baseTs + i * 1_000,
+        actorType: i % 2 === 0 ? 'agent' : 'human',
+        actorId: i % 3 === 0 ? alice.userId : operator.userId,
+        action: i <= 12 ? `artifact.step_${i}` : i <= 22 ? `share.grant_${i}` : `folder.move_${i}`,
+      });
+    }
+    // Special-character action to verify SQL LIKE wildcard escaping.
+    await recordAudit(harness.repo, {
+      ts: baseTs + 99_000,
+      actorType: 'system',
+      action: 'policy.100%_check',
+    });
+
+    // Page 1 and Page 2 with limit=10 & offset=0/10 do not overlap and report identical totals.
+    const page1 = await jsonRequest(harness.app, '/api/v1/admin/audit?limit=10&offset=0', { headers: cookie });
+    const page2 = await jsonRequest(harness.app, '/api/v1/admin/audit?limit=10&offset=10', { headers: cookie });
+    expect(page1.status).toBe(200);
+    expect(page2.status).toBe(200);
+    const body1 = page1.body as { entries: { id: number; action: string }[]; total: number; next_before_id: number | null };
+    const body2 = page2.body as { entries: { id: number; action: string }[]; total: number; next_before_id: number | null };
+    expect(body1.entries).toHaveLength(10);
+    expect(body2.entries).toHaveLength(10);
+    expect(body1.total).toBeGreaterThanOrEqual(31);
+    expect(body2.total).toBe(body1.total);
+    const ids1 = new Set(body1.entries.map((e) => e.id));
+    expect(body2.entries.every((e) => !ids1.has(e.id))).toBe(true);
+    expect(body1.entries[9]!.id).toBeGreaterThan(body2.entries[0]!.id);
+
+    // Cursor pagination (`before_id`) still returns older entries.
+    const cursorPage = await jsonRequest(
+      harness.app,
+      `/api/v1/admin/audit?limit=10&before_id=${body1.next_before_id}`,
+      { headers: cookie },
+    );
+    expect(cursorPage.status).toBe(200);
+    expect((cursorPage.body as { entries: { id: number }[] }).entries.map((e) => e.id)).toEqual(
+      body2.entries.map((e) => e.id),
+    );
+
+    // Multi-prefix chip filter (`share.,folder.`) returns only matching rows with exact total (18).
+    const sharing = await jsonRequest(
+      harness.app,
+      '/api/v1/admin/audit?action_prefixes=share.,folder.&limit=10&offset=0',
+      { headers: cookie },
+    );
+    expect(sharing.status).toBe(200);
+    const sharingBody = sharing.body as { entries: { action: string }[]; total: number };
+    expect(sharingBody.total).toBe(18);
+    expect(sharingBody.entries).toHaveLength(10);
+    expect(sharingBody.entries.every((e) => e.action.startsWith('share.') || e.action.startsWith('folder.'))).toBe(true);
+
+    // Second page of the filtered set has the remaining 8 rows.
+    const sharingPage2 = await jsonRequest(
+      harness.app,
+      '/api/v1/admin/audit?action_prefixes=share.,folder.&limit=10&offset=10',
+      { headers: cookie },
+    );
+    expect((sharingPage2.body as { entries: unknown[]; total: number }).entries).toHaveLength(8);
+    expect((sharingPage2.body as { total: number }).total).toBe(18);
+
+    // Action substring escapes `%` literally instead of treating it as a wildcard.
+    const percentSearch = await jsonRequest(
+      harness.app,
+      '/api/v1/admin/audit?action_query=100%25_check',
+      { headers: cookie },
+    );
+    expect(percentSearch.status).toBe(200);
+    expect((percentSearch.body as { entries: { action: string }[]; total: number })).toMatchObject({
+      total: 1,
+      entries: [{ action: 'policy.100%_check' }],
+    });
+
+    // Actor query matches by user email across the full log, combined with time bounds.
+    const byActorEmail = await jsonRequest(
+      harness.app,
+      `/api/v1/admin/audit?actor_query=alice.audit&from=${baseTs + 1_000}&to=${baseTs + 30_000}`,
+      { headers: cookie },
+    );
+    expect(byActorEmail.status).toBe(200);
+    const actorBody = byActorEmail.body as { entries: { actor_email: string | null }[]; total: number };
+    expect(actorBody.total).toBe(10);
+    expect(actorBody.entries.every((e) => e.actor_email === 'alice.audit@example.com')).toBe(true);
+
+    // Invalid query parameters are rejected with 400.
+    const invalid = await jsonRequest(harness.app, '/api/v1/admin/audit?offset=-5', { headers: cookie });
+    expect(invalid.status).toBe(400);
+  });
+
+  it('includes owner_display_name alongside owner_email in GET /api/v1/artifacts', async () => {
+    harness = await createHarness();
+    const owner = await signIn(harness, 'owner.card@example.com');
+    await harness.db.run(sql`UPDATE users SET display_name = 'Ada Lovelace' WHERE id = ${owner.userId}`);
+    const created = await jsonRequest(harness.app, '/api/v1/artifacts', {
+      method: 'POST',
+      headers: {
+        cookie: `curio_session=${owner.cookie}`,
+        origin: 'http://localhost:3000',
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify({ title: 'Owner card test', type: 'text/markdown', content: '# Hi' }),
+    });
+    expect(created.status).toBe(201);
+
+    const list = await jsonRequest(harness.app, '/api/v1/artifacts?scope=mine', {
+      headers: { cookie: `curio_session=${owner.cookie}` },
+    });
+    expect(list.status).toBe(200);
+    const body = list.body as { artifacts: { owner_email: string; owner_display_name: string | null }[] };
+    expect(body.artifacts[0]).toMatchObject({
+      owner_email: 'owner.card@example.com',
+      owner_display_name: 'Ada Lovelace',
+    });
+  });
 });

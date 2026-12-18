@@ -921,6 +921,7 @@ export function apiRoutes(deps: ApiDeps): Hono<AppEnv> {
           created_at: item.createdAt,
           expires_at: item.expiresAt,
           owner_email: item.ownerEmail,
+          owner_display_name: item.ownerDisplayName ?? null,
           role: item.role,
           can_invite: item.canInvite,
           ...(item.openProposals !== undefined && !item.public ? {

@@ -7,6 +7,7 @@ import * as Dialog from '@radix-ui/react-dialog';
 import * as DropdownMenu from '@radix-ui/react-dropdown-menu';
 import {
   ArrowRight,
+  ArrowUpDown,
   Check,
   ChevronLeft,
   ChevronRight,
@@ -21,13 +22,22 @@ import {
   Star,
   Trash2,
 } from 'lucide-react';
-import { api, ApiError, prefetchViewerDescriptor, type ArtifactSummary, type FolderView, type MeResponse } from '../lib/api';
+import {
+  api,
+  ApiError,
+  ARTIFACT_SORT_VALUES,
+  prefetchViewerDescriptor,
+  type ArtifactSort,
+  type ArtifactSummary,
+  type FolderView,
+  type MeResponse,
+} from '../lib/api';
 import { ARTIFACT_DRAG_MIME, FolderTree, type ActiveDrag } from '../components/FolderTree';
 import { EmptyState } from '../components/EmptyState';
 import { ArtifactArtwork } from '../components/LibraryArtwork';
 import { useMediaQuery, useNavRailExtras, LG_QUERY } from '../components/Layout';
 import { SkeletonCard, SkeletonRow } from '../components/Skeleton';
-import { SearchBox, StatusPill, useSlashFocus } from '../components/ui';
+import { Avatar, SearchBox, StatusPill, useSlashFocus } from '../components/ui';
 import { DraftingReticles, StarBurst } from '../components/ui/MotionPrimitives';
 import {
   prefersReducedMotion,
@@ -69,9 +79,9 @@ export interface PageProps {
 
 export type Scope = 'mine' | 'shared' | 'public' | 'session' | 'folder' | 'templates';
 type GalleryView = 'grid' | 'table';
-type SortColumn = 'title' | 'type' | 'owner' | 'role' | 'version' | 'updated';
-type SortDirection = 'asc' | 'desc';
-type SortState = { column: SortColumn; direction: SortDirection };
+
+const DEFAULT_SORT: ArtifactSort = 'updated:desc';
+const ARTIFACT_SORT_SET = new Set<string>(ARTIFACT_SORT_VALUES);
 
 const GALLERY_VIEW_KEY = 'curio:gallery-view';
 const PAGE_SIZE = 10;
@@ -96,8 +106,8 @@ const TYPE_LABELS: Record<string, string> = {
 
 const TYPE_ORDER = Object.keys(TYPE_LABELS);
 
-/** The list view's compact sort control: one row per useful column/direction pair. */
-const SORT_OPTIONS: { value: string; label: string }[] = [
+/** Shared server-side sort options for both grid and list views. */
+const SORT_OPTIONS: { value: ArtifactSort; label: string }[] = [
   { value: 'updated:desc', label: 'Recently updated' },
   { value: 'updated:asc', label: 'Oldest update' },
   { value: 'title:asc', label: 'Title A–Z' },
@@ -176,23 +186,6 @@ function formatRelative(ms: number): string {
   const days = Math.floor(hours / 24);
   if (days < 30) return `${days}d ago`;
   return new Date(ms).toLocaleDateString();
-}
-
-function compareItems(a: ArtifactSummary, b: ArtifactSummary, column: SortColumn): number {
-  switch (column) {
-    case 'title':
-      return a.title.localeCompare(b.title);
-    case 'type':
-      return (TYPE_LABELS[a.type] ?? a.type).localeCompare(TYPE_LABELS[b.type] ?? b.type);
-    case 'owner':
-      return (a.owner_email ?? '').localeCompare(b.owner_email ?? '');
-    case 'role':
-      return (a.role ?? '').localeCompare(b.role ?? '');
-    case 'version':
-      return a.current_version - b.current_version;
-    case 'updated':
-      return a.updated_at - b.updated_at;
-  }
 }
 
 /* ------------------------------------------------------------------ */
@@ -361,10 +354,10 @@ export function GalleryPage({ me, baseUrl }: PageProps) {
         ? scopeParam
         : 'mine';
   const selectedFolder = folderIdParam;
-  /** Search, type and tag survive scope/folder switches (they are their own deep-link keys). */
+  /** Search, type, tag, and sort survive scope/folder switches (they are their own deep-link keys). */
   const keepFilterParams = (prev: URLSearchParams, extra: Record<string, string>): URLSearchParams => {
     const next = new URLSearchParams(extra);
-    for (const key of ['q', 'type', 'tag', 'guide', 'step']) {
+    for (const key of ['q', 'type', 'tag', 'sort', 'guide', 'step']) {
       const value = prev.get(key);
       if (value) next.set(key, value);
     }
@@ -443,6 +436,21 @@ export function GalleryPage({ me, baseUrl }: PageProps) {
     },
     [searchParams, setSearchParams],
   );
+  const rawSort = searchParams.get('sort');
+  const sortValue: ArtifactSort =
+    rawSort && ARTIFACT_SORT_SET.has(rawSort) ? (rawSort as ArtifactSort) : DEFAULT_SORT;
+  const setSortValue = useCallback(
+    (next: ArtifactSort) => {
+      if (next === sortValue) return;
+      const params = new URLSearchParams(searchParams);
+      params.delete('page');
+      if (next === DEFAULT_SORT) params.delete('sort');
+      else params.set('sort', next);
+      setSearchParams(params, { replace: false });
+    },
+    [sortValue, searchParams, setSearchParams],
+  );
+  const activeSortLabel = SORT_OPTIONS.find((option) => option.value === sortValue)?.label ?? 'Recently updated';
   const [reviewFilter, setReviewFilter] = useState(false);
   const reviewableScope = scope !== 'public' && scope !== 'templates';
   const needsReview = reviewableScope && reviewFilter;
@@ -553,11 +561,7 @@ export function GalleryPage({ me, baseUrl }: PageProps) {
     };
   }, [filtersOpen]);
 
-  /* UI-UX U4: table sorting + multi-select bulk actions. */
-  const [sort, setSort] = useState<SortState>({
-    column: 'updated',
-    direction: 'desc',
-  });
+  /* Multi-select bulk actions for table view. */
   const [selectedSlugs, setSelectedSlugs] = useState<Set<string>>(new Set());
   const bulkPresence = useDiscretePresence(selectedSlugs.size > 0 && view === 'table', 150);
   const lastBulkCountRef = useRef(0);
@@ -683,6 +687,7 @@ export function GalleryPage({ me, baseUrl }: PageProps) {
           ...(debouncedQuery.trim() ? { query: debouncedQuery.trim() } : {}),
           ...(type ? { type } : {}),
           ...(debouncedTag.trim() ? { tag: debouncedTag.trim().toLowerCase() } : {}),
+          ...(sortValue !== DEFAULT_SORT ? { sort: sortValue } : {}),
           ...(starredOnly ? { starred: true } : {}),
           ...(needsReview ? { needs_review: true } : {}),
           ...(scope === 'folder' && selectedFolder ? { folder_id: selectedFolder } : {}),
@@ -736,7 +741,7 @@ export function GalleryPage({ me, baseUrl }: PageProps) {
         if (loadSeqRef.current === seq) setLoading(false);
       }
     },
-    [me, scope, debouncedQuery, type, debouncedTag, starredOnly, needsReview, selectedFolder, page, updateNavCounts, offerGuide],
+    [me, scope, debouncedQuery, type, debouncedTag, sortValue, starredOnly, needsReview, selectedFolder, page, updateNavCounts, offerGuide],
   );
 
   useEffect(() => {
@@ -1175,16 +1180,6 @@ export function GalleryPage({ me, baseUrl }: PageProps) {
     }
   };
 
-  const sortedItems = useMemo(
-    () =>
-      view === 'table'
-        ? [...items].sort((a, b) =>
-            sort.direction === 'asc' ? compareItems(a, b, sort.column) : -compareItems(a, b, sort.column),
-          )
-        : items,
-    [items, view, sort.column, sort.direction],
-  );
-
   if (!me?.authenticated) {
     return (
       <div className="mx-auto max-w-lg border border-[var(--color-line)] bg-[var(--color-surface)] p-8 text-center">
@@ -1371,7 +1366,7 @@ export function GalleryPage({ me, baseUrl }: PageProps) {
         <div className="topline">
           <p className="meta" data-testid="library-count">
             <span aria-hidden="true">
-              {totalItems} {totalItems === 1 ? 'artifact' : 'artifacts'} · Recently updated
+              {totalItems} {totalItems === 1 ? 'artifact' : 'artifacts'} · {activeSortLabel}
             </span>
             <span className="sr-only">{rangeLabel}</span>
           </p>
@@ -1489,6 +1484,43 @@ export function GalleryPage({ me, baseUrl }: PageProps) {
                 </div>
               ) : null}
             </div>
+            <DropdownMenu.Root>
+              <DropdownMenu.Trigger asChild>
+                <button
+                  type="button"
+                  id="gallery-sort"
+                  className="btn btn-soft"
+                  aria-label="Sort artifacts"
+                  data-testid="gallery-sort-toggle"
+                  data-sort={sortValue}
+                >
+                  <ArrowUpDown aria-hidden="true" />
+                  <span>{sortValue === DEFAULT_SORT ? 'Sort' : activeSortLabel}</span>
+                </button>
+              </DropdownMenu.Trigger>
+              <DropdownMenu.Portal>
+                <DropdownMenu.Content
+                  align="end"
+                  sideOffset={6}
+                  className="curio-overlay-shadow z-50 min-w-[12rem] border border-[var(--color-line-strong)] bg-[var(--color-surface)] p-1 text-xs text-[var(--color-ink)]"
+                >
+                  {SORT_OPTIONS.map((option) => (
+                    <DropdownMenu.Item
+                      key={option.value}
+                      onSelect={() => setSortValue(option.value)}
+                      className={`flex cursor-pointer select-none items-center justify-between gap-2 px-2 py-1.5 text-left outline-none data-[highlighted]:bg-[var(--color-surface-hover)] ${
+                        sortValue === option.value ? 'font-medium text-[var(--color-ink)]' : 'text-[var(--color-ink-soft)]'
+                      }`}
+                    >
+                      <span>{option.label}</span>
+                      {sortValue === option.value ? (
+                        <Check className="h-3.5 w-3.5 shrink-0 text-[var(--color-ink)]" aria-hidden="true" />
+                      ) : null}
+                    </DropdownMenu.Item>
+                  ))}
+                </DropdownMenu.Content>
+              </DropdownMenu.Portal>
+            </DropdownMenu.Root>
             <div
               className="segmented segmented-grid-2 has-thumb"
               role="group"
@@ -1599,7 +1631,7 @@ export function GalleryPage({ me, baseUrl }: PageProps) {
             )
           ) : view === 'grid' ? (
             <ul className="curio-gallery-grid" data-testid="library-grid">
-              {sortedItems.map((artifact, index) => (
+              {items.map((artifact, index) => (
                 <ArtifactCard
                   key={artifact.slug}
                   artifact={artifact}
@@ -1627,11 +1659,9 @@ export function GalleryPage({ me, baseUrl }: PageProps) {
             </ul>
           ) : (
             <ArtifactList
-              items={sortedItems}
+              items={items}
               folderPathById={folderPathById}
               onOpenFolder={openFolder}
-              sort={sort}
-              onSort={setSort}
               selectedSlugs={selectedSlugs}
               onToggleSelect={toggleSelect}
               onSelectAll={selectAll}
@@ -1922,7 +1952,22 @@ const ArtifactCard = memo(function ArtifactCard({
   const typeLabel = TYPE_LABELS[artifact.type] ?? artifact.type;
   const reviewable =
     Boolean(artifact.open_proposals) && ['owner', 'co_owner', 'editor'].includes(artifact.role ?? '');
-  const ownerLabel = artifact.role === 'owner' ? 'You' : artifact.owner_email ?? 'Owner';
+  const ownerDisplayName = artifact.owner_display_name?.trim() || '';
+  const ownerEmail = artifact.owner_email?.trim() || '';
+  const ownerName = ownerDisplayName || ownerEmail || 'Owner';
+  const ownerIdentity =
+    ownerDisplayName && ownerEmail && ownerDisplayName.toLowerCase() !== ownerEmail.toLowerCase()
+      ? `${ownerDisplayName} (${ownerEmail})`
+      : ownerName;
+  const ownerLabel = artifact.role === 'owner' ? 'You' : ownerDisplayName || ownerEmail || 'Owner';
+  const ownerTooltip =
+    ownerDisplayName || ownerEmail
+      ? artifact.role === 'owner'
+        ? `Owner: You (${ownerIdentity})`
+        : `Owner: ${ownerIdentity}`
+      : artifact.role === 'owner'
+        ? 'Owner: You'
+        : 'Owner';
   const folderId = artifact.folder_id ?? null;
   const hasStatusOverlay = Boolean(
     reviewable ||
@@ -2043,6 +2088,16 @@ const ArtifactCard = memo(function ArtifactCard({
         </div>
 
         <div className="filecard-meta-right">
+          <span
+            className="filecard-owner"
+            role="img"
+            aria-label={ownerTooltip}
+            title={ownerTooltip}
+            data-testid="artifact-owner-badge"
+          >
+            <Avatar name={ownerName} email={ownerEmail || null} size={18} title={ownerTooltip} />
+          </span>
+
           {folderId && folderPath ? (
             <button
               type="button"
@@ -2100,8 +2155,6 @@ const ArtifactList = memo(function ArtifactList({
   items,
   folderPathById,
   onOpenFolder,
-  sort,
-  onSort,
   selectedSlugs,
   onToggleSelect,
   onSelectAll,
@@ -2121,8 +2174,6 @@ const ArtifactList = memo(function ArtifactList({
   items: ArtifactSummary[];
   folderPathById: Map<string, string>;
   onOpenFolder: (folderId: string | null) => void;
-  sort: SortState;
-  onSort: (next: SortState) => void;
   selectedSlugs: Set<string>;
   onToggleSelect: (slug: string) => void;
   onSelectAll: (selectAll: boolean) => void;
@@ -2161,21 +2212,6 @@ const ArtifactList = memo(function ArtifactList({
           />
           <span>All</span>
         </label>
-        <label className="sr-only" htmlFor="gallery-sort">
-          Sort artifacts
-        </label>
-        <CurioSelect
-          id="gallery-sort"
-          aria-label="Sort artifacts"
-          value={`${sort.column}:${sort.direction}`}
-          onChange={(value) => {
-            const [column, direction] = value.split(':');
-            if (!column || !direction) return;
-            onSort({ column: column as SortColumn, direction: direction as SortDirection });
-          }}
-          options={SORT_OPTIONS}
-          size="sm"
-        />
         <span className="meta listbar-meta">{items.length} shown</span>
       </div>
       <ul className="curio-gallery-rows">

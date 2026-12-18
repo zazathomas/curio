@@ -725,6 +725,33 @@ textarea.console-input {
 }
 
 /* ------------------------------------------------------------------ */
+/* Pagination footer (audit log)                                       */
+/* ------------------------------------------------------------------ */
+
+.console-pagination-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px 16px;
+  margin-top: 12px;
+  padding-top: 12px;
+  border-top: 1px solid var(--color-line);
+}
+
+.console-pagination-size {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.console-pagination {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+/* ------------------------------------------------------------------ */
 /* Responsive rhythm and theme guards                                  */
 /* ------------------------------------------------------------------ */
 

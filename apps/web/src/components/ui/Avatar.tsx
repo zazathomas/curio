@@ -40,19 +40,21 @@ export interface AvatarProps {
   email?: string | null | undefined;
   /** Diameter in pixels (31 by default). */
   size?: number;
+  /** Optional hover tooltip override; defaults to `name`. */
+  title?: string;
 }
 
 /**
  * Decorative initials avatar. The visible label comes from the surrounding row, so the
  * circle itself is `aria-hidden` and only exposes its title on hover.
  */
-export function Avatar({ name, email, size = 31 }: AvatarProps) {
+export function Avatar({ name, email, size = 31, title }: AvatarProps) {
   const tone = avatarTone(email?.trim() || name);
   return (
     <span
       className="curio-avatar"
       aria-hidden="true"
-      title={name}
+      title={title ?? name}
       style={{
         width: size,
         height: size,

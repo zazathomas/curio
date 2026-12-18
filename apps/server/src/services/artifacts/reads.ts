@@ -335,6 +335,9 @@ export class ArtifactReads {
     if (query.cursor !== undefined && decodeCursor(query.cursor) === null) {
       throw invalidRequest('cursor is malformed; pass the next_cursor returned by a previous page.');
     }
+    if (query.cursor !== undefined && query.sort !== undefined && query.sort !== 'updated:desc') {
+      throw invalidRequest('cursor pagination is only supported with the default sort; use offset with custom sort.');
+    }
     const policy = await this.ctx.policy.get();
     const includePreview = actor.via === 'web' && query.include_preview === true;
     const galleryMetadata = actor.via === 'web' && Boolean(actor.userId) && query.scope !== 'public' && query.scope !== 'templates';
@@ -351,6 +354,7 @@ export class ArtifactReads {
         publicAllowed: true,
         includePreview,
         query: query.query,
+        ...(query.sort ? { sort: query.sort } : {}),
         ...(query.category ? { category: query.category } : {}),
         limit: query.limit,
         ...(query.offset !== undefined ? { offset: query.offset } : {}),
@@ -365,6 +369,7 @@ export class ArtifactReads {
         includePreview,
         query: query.query,
         type: query.type,
+        ...(query.sort ? { sort: query.sort } : {}),
         limit: query.limit,
         ...(query.offset !== undefined ? { offset: query.offset } : {}),
         cursor: query.cursor,
@@ -399,6 +404,8 @@ export class ArtifactReads {
       sessionId: actor.clientSessionId ?? actor.sessionId,
       query: query.query,
       type: query.type,
+      ...(query.sort ? { sort: query.sort } : {}),
+      ...(query.sort === 'role:asc' ? { folderRoles: folderMap } : {}),
       limit: query.limit,
       ...(query.offset !== undefined ? { offset: query.offset } : {}),
       cursor: query.cursor,

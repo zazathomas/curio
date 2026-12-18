@@ -560,8 +560,8 @@ test.describe('enterprise gallery (UI-UX U4)', () => {
     const table = page.getByTestId('gallery-table');
     await expect(table).toBeVisible();
 
-    // Sorting is one compact choice (title ascending/descending) instead of column headers.
-    const sort = table.getByLabel('Sort artifacts');
+    // Sorting lives in the shared toolbar after Filters (works identically in grid and list views).
+    const sort = page.getByLabel('Sort artifacts');
     const firstRow = table.locator('[data-testid^="artifact-row-"]').first();
     await sort.click();
     await page.getByRole('menuitem', { name: 'Title A–Z' }).click();
@@ -936,6 +936,67 @@ test.describe('themes + operator console (UI-UX U6)', () => {
       headers: { origin: APP_ORIGIN },
     });
     expect(reset.ok()).toBeTruthy();
+  });
+
+  test('operator audit log paginates server-side with selectable page size and filters', async ({ page }) => {
+    const context = page.context();
+    await signIn(context, 'operator@example.com');
+
+    // Seed enough artifact.* audit rows to guarantee at least 2 full pages at the default 25/page.
+    for (let i = 1; i <= 27; i += 1) {
+      await createArtifact(context, `Audit page seed ${i}`, `# Seed ${i}`);
+    }
+
+    await page.goto('/admin');
+    await expect(page.getByRole('heading', { name: 'Operator panel' })).toBeVisible();
+
+    const table = page.getByTestId('audit-table');
+    const prev = page.getByTestId('audit-prev-page');
+    const next = page.getByTestId('audit-next-page');
+    const indicator = page.getByTestId('audit-page-indicator');
+    const countLabel = page.getByTestId('audit-shown-count');
+
+    const page1Multi = /^Page 1 of (?:[2-9]|[1-9]\d+)$/;
+    const page2Multi = /^Page 2 of (?:[2-9]|[1-9]\d+)$/;
+
+    await expect(table.locator('tbody tr')).toHaveCount(25);
+    await expect(prev).toBeDisabled();
+    await expect(next).toBeEnabled();
+    await expect(indicator).toHaveText(page1Multi);
+    await expect(countLabel).toHaveText(/^Showing 1–25 of \d+$/);
+
+    const page1FirstId = (await table.locator('tbody tr').first().locator('td').first().innerText()).trim();
+
+    // Advance to page 2: rows change and Previous becomes enabled.
+    await next.click();
+    await expect(indicator).toHaveText(page2Multi);
+    await expect(prev).toBeEnabled();
+    await expect(countLabel).toHaveText(/^Showing 26–\d+ of \d+$/);
+    const page2FirstId = (await table.locator('tbody tr').first().locator('td').first().innerText()).trim();
+    expect(Number(page2FirstId)).toBeLessThan(Number(page1FirstId));
+
+    // Clicking a chip resets back to Page 1 with server-side filtered rows.
+    await page.getByTestId('audit-chips').getByRole('button', { name: 'Artifacts' }).click();
+    await expect(indicator).toHaveText(page1Multi);
+    await expect(table.locator('tbody tr')).toHaveCount(25);
+    await expect(table.locator('tbody tr td:nth-child(4)').first()).toHaveText(/^artifact\./);
+
+    // Switching page size to 50 / page reloads page 1 with >25 rows.
+    await page.getByTestId('audit-page-size').click();
+    await page.getByRole('menuitem', { name: '50 / page' }).click();
+    await expect(indicator).toHaveText(/^Page 1 of \d+$/);
+    await expect
+      .poll(async () => table.locator('tbody tr').count())
+      .toBeGreaterThan(25);
+
+    // Step back to 25 / page and return via Previous/Next cleanly.
+    await page.getByTestId('audit-page-size').click();
+    await page.getByRole('menuitem', { name: '25 / page' }).click();
+    await expect(table.locator('tbody tr')).toHaveCount(25);
+    await next.click();
+    await expect(indicator).toHaveText(page2Multi);
+    await prev.click();
+    await expect(indicator).toHaveText(page1Multi);
   });
 });
 

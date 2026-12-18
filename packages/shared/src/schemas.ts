@@ -377,12 +377,29 @@ export const listCursorSchema = z
   .max(512)
   .regex(/^[A-Za-z0-9_-]+$/, 'cursor must be the base64url next_cursor returned by a previous page.');
 
+/** Supported server-side sort orders for `GET /api/v1/artifacts`. */
+export const ARTIFACT_SORT_VALUES = [
+  'updated:desc',
+  'updated:asc',
+  'title:asc',
+  'title:desc',
+  'type:asc',
+  'version:desc',
+  'owner:asc',
+  'role:asc',
+] as const;
+
+export type ArtifactSort = (typeof ARTIFACT_SORT_VALUES)[number];
+
+export const artifactSortSchema = z.enum(ARTIFACT_SORT_VALUES);
+
 /** GET /api/v1/artifacts. Strict: unknown parameters are rejected instead of ignored. */
 export const listQuerySchema = z
   .object({
     scope: listScopeSchema.default('mine'),
     query: z.string().trim().max(200).optional(),
     type: artifactTypeSchema.optional(),
+    sort: artifactSortSchema.optional(),
     limit: z.coerce.number().int().min(1).max(100).default(20),
     offset: z.coerce.number().int().min(0).max(100_000).optional(),
     cursor: listCursorSchema.optional(),
@@ -1170,6 +1187,27 @@ export const adminUserSearchQuerySchema = z
   .object({
     q: z.string().trim().max(200).default(''),
     limit: z.coerce.number().int().min(1).max(50).default(20),
+  })
+  .strict();
+
+/**
+ * `GET /api/v1/admin/audit` — operator audit log search and pagination.
+ * Preserves exact `action` / `actor` / `before_id` parameters alongside server-side
+ * explorer filters (`action_query`, `action_prefixes`, `actor_query`, `offset`).
+ */
+export const adminAuditQuerySchema = z
+  .object({
+    artifact: z.string().trim().min(1).max(200).optional(),
+    action: z.string().trim().min(1).max(200).optional(),
+    action_query: z.string().trim().max(200).optional(),
+    action_prefixes: z.string().trim().max(300).optional(),
+    actor: z.string().trim().min(1).max(200).optional(),
+    actor_query: z.string().trim().max(200).optional(),
+    from: z.coerce.number().int().min(0).optional(),
+    to: z.coerce.number().int().min(0).optional(),
+    limit: z.coerce.number().int().min(1).max(1000).optional(),
+    offset: z.coerce.number().int().min(0).optional(),
+    before_id: z.coerce.number().int().min(1).optional(),
   })
   .strict();
 

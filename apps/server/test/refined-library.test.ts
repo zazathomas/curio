@@ -1,4 +1,5 @@
 import { afterEach, expect, it } from 'vitest';
+import { sql } from 'drizzle-orm';
 import { THUMBNAIL_RENDER_DOC_MAX_HTML_BYTES } from '../src/services/viewerDescriptor.js';
 import { createHarness, type Harness } from './helpers.js';
 import { agentRequest, createArtifact, grant, mintToken, signIn, webRequest } from './support.js';
@@ -187,4 +188,89 @@ it('bundles zero-capability thumbnail_render_doc on web gallery reads only, with
   const token = await mintToken(h, owner.userId, ['curio:read']);
   const agentList = await agentRequest(h, token, '/api/v1/artifacts?scope=mine&include_preview=true');
   expect(agentList.text).not.toContain('thumbnail_render_doc');
+});
+
+it('sorts artifacts server-side across pages for every supported sort order', async () => {
+  const h = app = await createHarness();
+  const alice = await signIn(h, 'alice-sort@example.com');
+  const bob = await signIn(h, 'bob-sort@example.com');
+  const reader = await signIn(h, 'reader-sort@example.com');
+
+  const zebra = await createArtifact(h, alice, { title: 'Zebra report', type: 'text/plain', content: 'z' });
+  const alpha = await createArtifact(h, alice, { title: 'Alpha sheet', type: 'text/csv', content: 'a,b\n1,2\n' });
+  const middle = await createArtifact(h, alice, { title: 'middle doc', type: 'text/markdown', content: '# m' });
+  // Bump middle to v2 so version:desc puts it first, and pin distinct updated_at values.
+  const bump = await webRequest(h, alice, `/api/v1/artifacts/${middle.slug}`, {
+    method: 'PUT',
+    body: { content: '# m v2', parent_version: 1 },
+  });
+  expect(bump.status).toBe(200);
+  await h.db.run(sql`UPDATE artifacts SET updated_at = 1000 WHERE id = ${zebra.id}`);
+  await h.db.run(sql`UPDATE artifacts SET updated_at = 2000 WHERE id = ${alpha.id}`);
+  await h.db.run(sql`UPDATE artifacts SET updated_at = 3000 WHERE id = ${middle.id}`);
+
+  // Title ascending / descending across pages (limit=2).
+  const asc1 = await webRequest(h, alice, '/api/v1/artifacts?scope=mine&sort=title:asc&limit=2&offset=0');
+  const asc2 = await webRequest(h, alice, '/api/v1/artifacts?scope=mine&sort=title:asc&limit=2&offset=2');
+  expect(asc1.status).toBe(200);
+  expect(asc2.status).toBe(200);
+  expect((asc1.body as { artifacts: { slug: string }[]; total: number; next_cursor: string | null })).toMatchObject({
+    artifacts: [{ slug: alpha.slug }, { slug: middle.slug }],
+    total: 3,
+    next_cursor: null,
+  });
+  expect((asc2.body as { artifacts: { slug: string }[] }).artifacts.map((a) => a.slug)).toEqual([zebra.slug]);
+
+  const desc = await webRequest(h, alice, '/api/v1/artifacts?scope=mine&sort=title:desc&limit=3&offset=0');
+  expect((desc.body as { artifacts: { slug: string }[] }).artifacts.map((a) => a.slug)).toEqual([
+    zebra.slug,
+    middle.slug,
+    alpha.slug,
+  ]);
+
+  // Type ascending follows user-facing type labels: CSV < Markdown < Text.
+  const byType = await webRequest(h, alice, '/api/v1/artifacts?scope=mine&sort=type:asc&limit=3&offset=0');
+  expect((byType.body as { artifacts: { slug: string }[] }).artifacts.map((a) => a.slug)).toEqual([
+    alpha.slug,
+    middle.slug,
+    zebra.slug,
+  ]);
+
+  // Version descending puts v2 first.
+  const byVersion = await webRequest(h, alice, '/api/v1/artifacts?scope=mine&sort=version:desc&limit=3&offset=0');
+  expect((byVersion.body as { artifacts: { slug: string }[] }).artifacts[0]?.slug).toBe(middle.slug);
+
+  // Updated ascending puts the oldest-updated artifact first.
+  const byUpdatedAsc = await webRequest(h, alice, '/api/v1/artifacts?scope=mine&sort=updated:asc&limit=3&offset=0');
+  expect((byUpdatedAsc.body as { artifacts: { slug: string }[] }).artifacts[0]?.slug).toBe(zebra.slug);
+
+  // Shared scope: owner:asc orders by owner email, role:asc orders highest role first.
+  const bobDoc = await createArtifact(h, bob, { title: 'Bob doc', type: 'text/markdown', content: '# b' });
+  await grant(h, zebra.id, reader.email, 'viewer');
+  await grant(h, bobDoc.id, reader.email, 'editor');
+
+  const byOwner = await webRequest(h, reader, '/api/v1/artifacts?scope=shared&sort=owner:asc&limit=10&offset=0');
+  expect((byOwner.body as { artifacts: { slug: string }[] }).artifacts.map((a) => a.slug)).toEqual([
+    zebra.slug,
+    bobDoc.slug,
+  ]);
+
+  const byRole = await webRequest(h, reader, '/api/v1/artifacts?scope=shared&sort=role:asc&limit=10&offset=0');
+  expect((byRole.body as { artifacts: { slug: string }[] }).artifacts.map((a) => a.slug)).toEqual([
+    bobDoc.slug,
+    zebra.slug,
+  ]);
+
+  // Cursor pagination is rejected with non-default sort, and invalid sort values fail validation.
+  const firstDefault = await webRequest(h, alice, '/api/v1/artifacts?scope=mine&limit=1');
+  const cursor = (firstDefault.body as { next_cursor: string }).next_cursor;
+  expect(cursor).toBeTruthy();
+  const cursorWithSort = await webRequest(
+    h,
+    alice,
+    `/api/v1/artifacts?scope=mine&sort=title:asc&cursor=${encodeURIComponent(cursor)}`,
+  );
+  expect(cursorWithSort.status).toBe(400);
+  const badSort = await webRequest(h, alice, '/api/v1/artifacts?scope=mine&sort=bogus:asc');
+  expect(badSort.status).toBe(400);
 });

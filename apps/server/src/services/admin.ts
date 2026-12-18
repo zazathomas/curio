@@ -461,9 +461,13 @@ export class AdminService {
   async audit(
     actor: Actor,
     filter: AuditFilter,
-  ): Promise<{ entries: (AuditEntry & { actor_email: string | null })[]; next_before_id: number | null }> {
+  ): Promise<{ entries: (AuditEntry & { actor_email: string | null })[]; next_before_id: number | null; total: number }> {
     this.requireOperator(actor);
-    const entries = await this.deps.repo.listAudit(filter);
+    const countFilter: AuditFilter = { ...filter, beforeId: undefined, limit: undefined, offset: undefined };
+    const [entries, total] = await Promise.all([
+      this.deps.repo.listAudit(filter),
+      this.deps.repo.countAudit(countFilter),
+    ]);
     const actorIds = [...new Set(entries.flatMap((entry) => (entry.actorId ? [entry.actorId] : [])))];
     const emailsById = new Map((await this.deps.repo.findUsersByIds(actorIds)).map((user) => [user.id, user.email]));
     const enriched = entries.map((entry) => ({
@@ -471,7 +475,7 @@ export class AdminService {
       actor_email: (entry.actorId && emailsById.get(entry.actorId)) || null,
     }));
     const last = entries.at(-1);
-    return { entries: enriched, next_before_id: last ? last.id : null };
+    return { entries: enriched, next_before_id: last ? last.id : null, total };
   }
 
   /**

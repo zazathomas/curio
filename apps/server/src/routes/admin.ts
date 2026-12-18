@@ -4,6 +4,7 @@
 
 import { Hono } from 'hono';
 import {
+  adminAuditQuerySchema,
   adminUserSearchQuerySchema,
   connectorCreateSchema,
   connectorUpdateSchema,
@@ -49,6 +50,33 @@ function parse<T>(result: { success: true; data: T } | { success: false; error: 
     result.error.issues.map((issue) => `${issue.path.join('.') || 'request'}: ${issue.message}`).join('; ') ||
       'Invalid request.',
   );
+}
+
+function parseAuditQuery(url: string) {
+  const rawParams = Object.fromEntries(
+    [...new URL(url).searchParams.entries()].filter(([, value]) => value !== ''),
+  );
+  const query = parse(adminAuditQuerySchema.safeParse(rawParams));
+  const actionPrefixes = query.action_prefixes
+    ? query.action_prefixes
+        .split(',')
+        .map((prefix) => prefix.trim())
+        .filter(Boolean)
+        .slice(0, 10)
+    : undefined;
+  return {
+    ...(query.artifact ? { artifactId: query.artifact } : {}),
+    ...(query.action ? { action: query.action } : {}),
+    ...(query.action_query ? { actionQuery: query.action_query } : {}),
+    ...(actionPrefixes && actionPrefixes.length > 0 ? { actionPrefixes } : {}),
+    ...(query.actor ? { actorId: query.actor } : {}),
+    ...(query.actor_query ? { actorQuery: query.actor_query } : {}),
+    ...(query.before_id !== undefined ? { beforeId: query.before_id } : {}),
+    ...(query.limit !== undefined ? { limit: query.limit } : {}),
+    ...(query.offset !== undefined ? { offset: query.offset } : {}),
+    ...(query.from !== undefined ? { from: query.from } : {}),
+    ...(query.to !== undefined ? { to: query.to } : {}),
+  };
 }
 
 export function adminRoutes(deps: AdminRouteDeps): Hono<AppEnv> {
@@ -311,21 +339,7 @@ export function adminRoutes(deps: AdminRouteDeps): Hono<AppEnv> {
 
   app.get('/api/v1/admin/audit', async (c) => {
     const actor = c.get('actor');
-    const params = new URL(c.req.url).searchParams;
-    const beforeId = params.get('before_id');
-    const limit = params.get('limit');
-    const from = params.get('from');
-    const to = params.get('to');
-    const result = await deps.admin.audit(actor, {
-      ...(params.get('artifact') ? { artifactId: params.get('artifact') as string } : {}),
-      ...(params.get('action') ? { action: params.get('action') as string } : {}),
-      ...(params.get('actor') ? { actorId: params.get('actor') as string } : {}),
-      ...(beforeId ? { beforeId: Number(beforeId) } : {}),
-      ...(limit ? { limit: Number(limit) } : {}),
-      ...(from ? { from: Number(from) } : {}),
-      ...(to ? { to: Number(to) } : {}),
-    });
-    return c.json(result);
+    return c.json(await deps.admin.audit(actor, parseAuditQuery(c.req.url)));
   });
 
   /* ----------------------- database health & backups ----------------------- */

@@ -1,4 +1,5 @@
-import { Fragment, useDeferredValue, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import { Fragment, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import { ChevronLeft, ChevronRight } from 'lucide-react';
 import { CurioSelect } from '../components/CurioSelect';
 import { HorizontalScrollContainer } from '../components/ScrollArea';
 import { SkeletonAdminPage } from '../components/Skeleton';
@@ -22,7 +23,7 @@ import {
 import { ErrorPage } from '../components/ErrorPage';
 import './console.css';
 
-/** UI-UX U6: audit explorer chips over common action prefixes (client-side). */
+/** Audit explorer chips over common action prefixes (evaluated server-side). */
 const AUDIT_CHIPS: { id: string; label: string; prefixes: string[] }[] = [
   { id: 'all', label: 'All', prefixes: [] },
   { id: 'auth', label: 'Auth', prefixes: ['auth.'] },
@@ -33,6 +34,38 @@ const AUDIT_CHIPS: { id: string; label: string; prefixes: string[] }[] = [
   { id: 'admin', label: 'Admin', prefixes: ['admin.', 'user.', 'scim.'] },
   { id: 'retention', label: 'Secrets/Retention', prefixes: ['retention.'] },
 ];
+
+const AUDIT_PAGE_SIZES = [25, 50, 100] as const;
+type AuditPageSize = (typeof AUDIT_PAGE_SIZES)[number];
+const AUDIT_PAGE_SIZE_OPTIONS = AUDIT_PAGE_SIZES.map((size) => ({
+  value: String(size),
+  label: `${size} / page`,
+}));
+
+function buildAuditQuery(state: {
+  auditChip: string;
+  actionQuery: string;
+  actorQuery: string;
+  dateFrom: string;
+  dateTo: string;
+  page: number;
+  pageSize: AuditPageSize;
+}) {
+  const chip = AUDIT_CHIPS.find((candidate) => candidate.id === state.auditChip) ?? AUDIT_CHIPS[0]!;
+  const actionQuery = state.actionQuery.trim();
+  const actorQuery = state.actorQuery.trim();
+  const fromMs = state.dateFrom ? new Date(`${state.dateFrom}T00:00:00`).getTime() : undefined;
+  const toMs = state.dateTo ? new Date(`${state.dateTo}T23:59:59.999`).getTime() : undefined;
+  return {
+    ...(chip.prefixes.length > 0 ? { action_prefixes: chip.prefixes } : {}),
+    ...(actionQuery ? { action_query: actionQuery } : {}),
+    ...(actorQuery ? { actor_query: actorQuery } : {}),
+    ...(fromMs !== undefined && Number.isFinite(fromMs) ? { from: fromMs } : {}),
+    ...(toMs !== undefined && Number.isFinite(toMs) ? { to: toMs } : {}),
+    limit: state.pageSize,
+    offset: (state.page - 1) * state.pageSize,
+  };
+}
 
 export interface AdminPageProps {
   me: MeResponse | null;
@@ -317,6 +350,16 @@ export function AdminPage({ me }: AdminPageProps) {
   const [policyNotice, setPolicyNotice] = useState<string | null>(null);
   const [policyError, setPolicyError] = useState<string | null>(null);
   const [entries, setEntries] = useState<AuditEntryView[]>([]);
+  const [auditTotal, setAuditTotal] = useState(0);
+  const [auditPage, setAuditPage] = useState(1);
+  const [auditPageSize, setAuditPageSize] = useState<AuditPageSize>(25);
+  // Page and page size of the currently rendered `entries` so count/page labels stay in lockstep with the table.
+  const [auditLoadedWindow, setAuditLoadedWindow] = useState<{ page: number; pageSize: AuditPageSize }>({
+    page: 1,
+    pageSize: 25,
+  });
+  const [auditLoading, setAuditLoading] = useState(false);
+  const [auditError, setAuditError] = useState<string | null>(null);
   const [verification, setVerification] = useState<AuditVerifyResponse | null>(null);
   // A failed verify *request* says nothing about the chain, so it is tracked apart from
   // `verification` instead of being reported as a broken chain.
@@ -326,9 +369,11 @@ export function AdminPage({ me }: AdminPageProps) {
   // Why the policies or the audit log could not be loaded; the page has nothing to show then.
   const [loadError, setLoadError] = useState<string | null>(null);
   const [actionFilter, setActionFilter] = useState('');
-  /* UI-UX U6: audit explorer filters (client-side prefix/text/date filtering). */
+  const [debouncedActionFilter, setDebouncedActionFilter] = useState('');
+  /* Audit explorer filters (evaluated server-side with pagination). */
   const [auditChip, setAuditChip] = useState<string>('all');
   const [actorFilter, setActorFilter] = useState('');
+  const [debouncedActorFilter, setDebouncedActorFilter] = useState('');
   const [dateFrom, setDateFrom] = useState('');
   const [dateTo, setDateTo] = useState('');
   const [expandedAuditId, setExpandedAuditId] = useState<number | null>(null);
@@ -396,6 +441,7 @@ export function AdminPage({ me }: AdminPageProps) {
   // Monotonic guards keep late responses from older refreshes/loaders overwriting newer state.
   const refreshSeqRef = useRef(0);
   const auditSeqRef = useRef(0);
+  const auditInitializedRef = useRef(false);
   const storageSeqRef = useRef(0);
   const connectorsSeqRef = useRef(0);
   const groupsSeqRef = useRef(0);
@@ -415,9 +461,25 @@ export function AdminPage({ me }: AdminPageProps) {
   const dryRunBusyRef = useRef(false);
   const [mintingScim, setMintingScim] = useState(false);
   const mintingScimRef = useRef(false);
-  // Audit text filters render from a deferred value so typing stays responsive on a long window.
-  const deferredActionFilter = useDeferredValue(actionFilter);
-  const deferredActorFilter = useDeferredValue(actorFilter);
+  // Snapshot of the active audit filters/page so post-mutation reloads keep the operator's view.
+  const auditQueryRef = useRef({
+    auditChip,
+    actionQuery: debouncedActionFilter,
+    actorQuery: debouncedActorFilter,
+    dateFrom,
+    dateTo,
+    page: auditPage,
+    pageSize: auditPageSize,
+  });
+  auditQueryRef.current = {
+    auditChip,
+    actionQuery: debouncedActionFilter,
+    actorQuery: debouncedActorFilter,
+    dateFrom,
+    dateTo,
+    page: auditPage,
+    pageSize: auditPageSize,
+  };
 
   /** Reload only the SCIM token list; a failure is reported in place, never as an empty list. */
   const loadScimTokens = async (): Promise<void> => {
@@ -486,15 +548,32 @@ export function AdminPage({ me }: AdminPageProps) {
     }
   };
 
-  /** Reload only the audit window (used after mutations instead of re-fetching every section). */
-  const loadAudit = async (): Promise<void> => {
+  /** Reload the active audit page using the currently selected server-side filters. */
+  const loadAudit = async (options?: { reportError?: boolean }): Promise<void> => {
     const seq = ++auditSeqRef.current;
+    const current = auditQueryRef.current;
+    setAuditLoading(true);
     try {
-      const result = await api.audit({ limit: 200 });
+      const result = await api.audit(buildAuditQuery(current));
       if (seq !== auditSeqRef.current) return;
+      const total = typeof result.total === 'number' ? result.total : result.entries.length;
+      const maxPage = Math.max(1, Math.ceil(total / current.pageSize));
+      if (current.page > maxPage) {
+        setAuditTotal(total);
+        setAuditPage(maxPage);
+        return;
+      }
       setEntries(result.entries as AuditEntryView[]);
-    } catch {
-      // Keep the loaded audit window; the mutation outcome is already reported.
+      setAuditTotal(total);
+      setAuditLoadedWindow({ page: current.page, pageSize: current.pageSize });
+      setAuditError(null);
+    } catch (err) {
+      if (seq !== auditSeqRef.current) return;
+      if (options?.reportError) {
+        setAuditError(err instanceof ApiError ? err.message : 'Could not load audit entries.');
+      }
+    } finally {
+      if (seq === auditSeqRef.current) setAuditLoading(false);
     }
   };
 
@@ -529,14 +608,16 @@ export function AdminPage({ me }: AdminPageProps) {
   const refresh = async (): Promise<void> => {
     const seq = ++refreshSeqRef.current;
     const auditSeq = ++auditSeqRef.current;
+    auditInitializedRef.current = true;
+    const currentAudit = auditQueryRef.current;
     // A full refresh invalidates the two-step confirmation along with the rows it names.
     setPendingRevokeScim(null);
     setLoadError(null);
+    setAuditError(null);
     try {
       const [policyResult, auditResult] = await Promise.all([
         api.policies(),
-        // The explorer filters client-side over a wide recent window.
-        api.audit({ limit: 200 }),
+        api.audit(buildAuditQuery(currentAudit)),
         loadStorage(),
         loadConnectors(),
         loadGroups(),
@@ -544,7 +625,14 @@ export function AdminPage({ me }: AdminPageProps) {
       if (seq !== refreshSeqRef.current) return;
       adoptPolicy(policyResult.policy);
       setReconcileNotes(policyResult.reconcile_notes ?? []);
-      if (auditSeq === auditSeqRef.current) setEntries(auditResult.entries as AuditEntryView[]);
+      if (auditSeq === auditSeqRef.current) {
+        const total = typeof auditResult.total === 'number' ? auditResult.total : auditResult.entries.length;
+        setEntries(auditResult.entries as AuditEntryView[]);
+        setAuditTotal(total);
+        setAuditLoadedWindow({ page: currentAudit.page, pageSize: currentAudit.pageSize });
+        const maxPage = Math.max(1, Math.ceil(total / currentAudit.pageSize));
+        if (currentAudit.page > maxPage) setAuditPage(maxPage);
+      }
       // UI-UX U6: seed the branding editor with the live values.
       seedPolicyDrafts(policyResult.policy);
       await loadScimTokens();
@@ -589,37 +677,60 @@ export function AdminPage({ me }: AdminPageProps) {
     };
   }, []);
 
+  /* Debounce free-text audit filters so typing stays smooth without spamming the server. */
+  useEffect(() => {
+    const timer = window.setTimeout(() => {
+      setDebouncedActionFilter((prev) => {
+        if (prev === actionFilter) return prev;
+        setAuditPage(1);
+        setExpandedAuditId(null);
+        return actionFilter;
+      });
+    }, 200);
+    return () => window.clearTimeout(timer);
+  }, [actionFilter]);
+
+  useEffect(() => {
+    const timer = window.setTimeout(() => {
+      setDebouncedActorFilter((prev) => {
+        if (prev === actorFilter) return prev;
+        setAuditPage(1);
+        setExpandedAuditId(null);
+        return actorFilter;
+      });
+    }, 200);
+    return () => window.clearTimeout(timer);
+  }, [actorFilter]);
+
+  /* Fetch the requested audit page whenever server-side filters, page, or page size change. */
+  useEffect(() => {
+    if (!me?.user?.is_operator || !auditInitializedRef.current) return;
+    void loadAudit({ reportError: true });
+  }, [
+    me?.user?.is_operator,
+    auditChip,
+    debouncedActionFilter,
+    debouncedActorFilter,
+    dateFrom,
+    dateTo,
+    auditPage,
+    auditPageSize,
+  ]);
+
   /* UI-UX U6: the KPI strip verifies the chain once on mount. */
   useEffect(() => {
     if (!me?.user?.is_operator) return;
     void verifyChain();
   }, [me?.user?.is_operator]);
 
-  /* UI-UX U6: client-side chip/text/actor/date filtering over the loaded window. */
-  const filteredEntries = useMemo<AuditEntryView[]>(() => {
-    const chip = AUDIT_CHIPS.find((candidate) => candidate.id === auditChip) ?? AUDIT_CHIPS[0]!;
-    const text = deferredActionFilter.trim().toLowerCase();
-    const actor = deferredActorFilter.trim().toLowerCase();
-    const fromMs = dateFrom ? new Date(`${dateFrom}T00:00:00`).getTime() : null;
-    const toMs = dateTo ? new Date(`${dateTo}T23:59:59.999`).getTime() : null;
-    return entries.filter((entry) => {
-      if (chip.prefixes.length > 0 && !chip.prefixes.some((prefix) => entry.action.startsWith(prefix))) {
-        return false;
-      }
-      if (text && !entry.action.toLowerCase().includes(text)) return false;
-      if (
-        actor &&
-        !(entry.actor_email ?? '').toLowerCase().includes(actor) &&
-        !(entry.actor_id ?? '').toLowerCase().includes(actor) &&
-        !entry.actor_type.toLowerCase().includes(actor)
-      ) {
-        return false;
-      }
-      if (fromMs !== null && entry.ts < fromMs) return false;
-      if (toMs !== null && entry.ts > toMs) return false;
-      return true;
-    });
-  }, [entries, auditChip, deferredActionFilter, deferredActorFilter, dateFrom, dateTo]);
+  const auditTotalPages = Math.max(1, Math.ceil(auditTotal / auditLoadedWindow.pageSize));
+  const auditStart =
+    auditTotal === 0 || entries.length === 0 ? 0 : (auditLoadedWindow.page - 1) * auditLoadedWindow.pageSize + 1;
+  const auditEnd =
+    auditTotal === 0 || entries.length === 0
+      ? 0
+      : Math.min(auditTotal, (auditLoadedWindow.page - 1) * auditLoadedWindow.pageSize + entries.length);
+  const auditRangeLabel = auditTotal === 0 ? '0 matching' : `Showing ${auditStart}–${auditEnd} of ${auditTotal}`;
 
   /* Live connector search: name, endpoint, auth, or any allowed tool. */
   const filteredConnectors = useMemo<ConnectorSummary[]>(() => {
@@ -642,7 +753,7 @@ export function AdminPage({ me }: AdminPageProps) {
     { id: 'groups-heading', label: 'Groups', badge: groups.length },
     { id: 'connectors-heading', label: 'Connectors', badge: connectors.length },
     { id: 'storage-heading', label: 'Storage', badge: storage?.total_assets },
-    { id: 'audit-heading', label: 'Audit', badge: entries.length },
+    { id: 'audit-heading', label: 'Audit', badge: auditTotal },
   ];
   const pendingCopy = pendingAction ? describePendingAction(pendingAction) : CLOSED_DIALOG;
 
@@ -2142,7 +2253,11 @@ export function AdminPage({ me }: AdminPageProps) {
               key={chip.id}
               type="button"
               aria-pressed={auditChip === chip.id}
-              onClick={() => setAuditChip(chip.id)}
+              onClick={() => {
+                setAuditChip(chip.id);
+                setAuditPage(1);
+                setExpandedAuditId(null);
+              }}
               className={`console-jump-link${auditChip === chip.id ? ' is-active' : ''}`}
             >
               {chip.label}
@@ -2162,7 +2277,7 @@ export function AdminPage({ me }: AdminPageProps) {
             aria-label="Filter audit by actor id"
             value={actorFilter}
             onChange={(event) => setActorFilter(event.target.value)}
-            placeholder="actor id"
+            placeholder="actor email or id"
             className="console-input console-input-inline"
           />
           <div className="console-field">
@@ -2173,7 +2288,11 @@ export function AdminPage({ me }: AdminPageProps) {
               id="audit-date-from"
               type="date"
               value={dateFrom}
-              onChange={(event) => setDateFrom(event.target.value)}
+              onChange={(event) => {
+                setDateFrom(event.target.value);
+                setAuditPage(1);
+                setExpandedAuditId(null);
+              }}
               className="console-input console-input-inline"
             />
           </div>
@@ -2185,14 +2304,35 @@ export function AdminPage({ me }: AdminPageProps) {
               id="audit-date-to"
               type="date"
               value={dateTo}
-              onChange={(event) => setDateTo(event.target.value)}
+              onChange={(event) => {
+                setDateTo(event.target.value);
+                setAuditPage(1);
+                setExpandedAuditId(null);
+              }}
               className="console-input console-input-inline"
             />
           </div>
           <span className="console-hint leading-[var(--control-height)]" data-testid="audit-shown-count">
-            {filteredEntries.length} of {entries.length} shown
+            {auditRangeLabel}
           </span>
         </div>
+
+        {auditError ? (
+          <div
+            className="console-feedback flex flex-wrap items-center gap-2 border border-[var(--color-danger)] bg-[var(--color-danger-soft)] px-3 py-2 text-sm text-[var(--color-danger)]"
+            role="alert"
+            data-testid="audit-error"
+          >
+            <span>Could not load audit entries. {auditError}</span>
+            <button
+              type="button"
+              onClick={() => void loadAudit({ reportError: true })}
+              className={BUTTON_SMALL_DANGER}
+            >
+              Retry
+            </button>
+          </div>
+        ) : null}
 
         {verifyError ? (
           <div
@@ -2230,7 +2370,12 @@ export function AdminPage({ me }: AdminPageProps) {
           </p>
         ) : null}
 
-        <HorizontalScrollContainer className="mt-3" data-testid="audit-table" aria-label="Audit log table">
+        <HorizontalScrollContainer
+          className="mt-3"
+          data-testid="audit-table"
+          aria-label="Audit log table"
+          aria-busy={auditLoading || undefined}
+        >
           <table className="console-table">
             <thead>
               <tr>
@@ -2244,66 +2389,129 @@ export function AdminPage({ me }: AdminPageProps) {
               </tr>
             </thead>
             <tbody>
-              {filteredEntries.map((entry) => (
-                <Fragment key={entry.id}>
-                  <tr
-                    className={`cursor-pointer ${
-                      expandedAuditId === entry.id ? 'bg-[var(--color-surface-hover)]' : 'hover:bg-[var(--color-surface-hover)]'
-                    }`}
-                    onClick={() => setExpandedAuditId((current) => (current === entry.id ? null : entry.id))}
-                  >
-                    <td>
-                      <button
-                        type="button"
-                        aria-expanded={expandedAuditId === entry.id}
-                        aria-label={`Toggle details for audit entry ${entry.id}`}
-                        onClick={(event) => {
-                          event.stopPropagation();
-                          setExpandedAuditId((current) => (current === entry.id ? null : entry.id));
-                        }}
-                        className="btn btn-ghost font-mono underline decoration-dotted"
-                      >
-                        {entry.id}
-                      </button>
-                    </td>
-                    <td>{new Date(entry.ts).toLocaleString()}</td>
-                    <td data-testid="audit-actor-cell">
-                      <span className="font-medium text-[var(--color-ink)]">
-                        {entry.actor_email ?? entry.actor_id?.slice(0, 8) ?? entry.actor_type}
-                      </span>{' '}
-                      <span className="console-pill">{entry.actor_type}</span>
-                    </td>
-                    <td className="font-mono">{entry.action}</td>
-                    <td className="font-mono">{entry.artifact_id?.slice(0, 8) ?? '—'}</td>
-                    <td>{entry.target_email ?? '—'}</td>
-                    <td className="font-mono">
-                      <div
-                        className="max-w-[18rem] truncate"
-                        title={entry.details ? JSON.stringify(entry.details) : undefined}
-                      >
-                        {entry.details ? JSON.stringify(entry.details).slice(0, 80) : '—'}
-                      </div>
-                    </td>
-                  </tr>
-                  {expandedAuditId === entry.id ? (
-                    <tr className="bg-[var(--color-surface-weak)]" data-testid="audit-detail-row">
-                      <td colSpan={7}>
-                        <p className="console-kpi-label">details_json</p>
-                        <pre className="mt-1 max-h-56 overflow-auto console-command p-2 text-xs">
-                          {entry.details ? JSON.stringify(entry.details, null, 2) : 'null'}
-                        </pre>
-                        <p className="console-kpi-label mt-2">prev_hash</p>
-                        <code className="console-command mt-1 block break-all p-2 text-xs">
-                          {entry.prev_hash}
-                        </code>
+              {entries.length === 0 ? (
+                <tr>
+                  <td colSpan={7} className="py-6 text-center text-sm text-[var(--color-muted)]">
+                    {auditLoading ? 'Loading audit entries…' : 'No audit entries match the current filters.'}
+                  </td>
+                </tr>
+              ) : (
+                entries.map((entry) => (
+                  <Fragment key={entry.id}>
+                    <tr
+                      className={`cursor-pointer ${
+                        expandedAuditId === entry.id ? 'bg-[var(--color-surface-hover)]' : 'hover:bg-[var(--color-surface-hover)]'
+                      }`}
+                      onClick={() => setExpandedAuditId((current) => (current === entry.id ? null : entry.id))}
+                    >
+                      <td>
+                        <button
+                          type="button"
+                          aria-expanded={expandedAuditId === entry.id}
+                          aria-label={`Toggle details for audit entry ${entry.id}`}
+                          onClick={(event) => {
+                            event.stopPropagation();
+                            setExpandedAuditId((current) => (current === entry.id ? null : entry.id));
+                          }}
+                          className="btn btn-ghost font-mono underline decoration-dotted"
+                        >
+                          {entry.id}
+                        </button>
+                      </td>
+                      <td>{new Date(entry.ts).toLocaleString()}</td>
+                      <td data-testid="audit-actor-cell">
+                        <span className="font-medium text-[var(--color-ink)]">
+                          {entry.actor_email ?? entry.actor_id?.slice(0, 8) ?? entry.actor_type}
+                        </span>{' '}
+                        <span className="console-pill">{entry.actor_type}</span>
+                      </td>
+                      <td className="font-mono">{entry.action}</td>
+                      <td className="font-mono">{entry.artifact_id?.slice(0, 8) ?? '—'}</td>
+                      <td>{entry.target_email ?? '—'}</td>
+                      <td className="font-mono">
+                        <div
+                          className="max-w-[18rem] truncate"
+                          title={entry.details ? JSON.stringify(entry.details) : undefined}
+                        >
+                          {entry.details ? JSON.stringify(entry.details).slice(0, 80) : '—'}
+                        </div>
                       </td>
                     </tr>
-                  ) : null}
-                </Fragment>
-              ))}
+                    {expandedAuditId === entry.id ? (
+                      <tr className="bg-[var(--color-surface-weak)]" data-testid="audit-detail-row">
+                        <td colSpan={7}>
+                          <p className="console-kpi-label">details_json</p>
+                          <pre className="mt-1 max-h-56 overflow-auto console-command p-2 text-xs">
+                            {entry.details ? JSON.stringify(entry.details, null, 2) : 'null'}
+                          </pre>
+                          <p className="console-kpi-label mt-2">prev_hash</p>
+                          <code className="console-command mt-1 block break-all p-2 text-xs">
+                            {entry.prev_hash}
+                          </code>
+                        </td>
+                      </tr>
+                    ) : null}
+                  </Fragment>
+                ))
+              )}
             </tbody>
           </table>
         </HorizontalScrollContainer>
+
+        <div className="console-pagination-bar" data-testid="audit-pagination-bar">
+          <div className="console-pagination-size">
+            <label className="console-label" htmlFor="audit-page-size">
+              Rows per page
+            </label>
+            <CurioSelect
+              id="audit-page-size"
+              aria-label="Audit rows per page"
+              data-testid="audit-page-size"
+              size="sm"
+              value={String(auditPageSize)}
+              onChange={(next) => {
+                const parsed = Number(next) as AuditPageSize;
+                if (!AUDIT_PAGE_SIZES.includes(parsed)) return;
+                setAuditPageSize(parsed);
+                setAuditPage(1);
+                setExpandedAuditId(null);
+              }}
+              options={AUDIT_PAGE_SIZE_OPTIONS}
+            />
+          </div>
+
+          <nav aria-label="Audit log pagination" data-testid="audit-pagination" className="console-pagination">
+            <button
+              type="button"
+              className={BUTTON_SMALL}
+              disabled={auditLoading || auditPage <= 1}
+              data-testid="audit-prev-page"
+              onClick={() => {
+                setExpandedAuditId(null);
+                setAuditPage((current) => Math.max(1, current - 1));
+              }}
+            >
+              <ChevronLeft className="h-3.5 w-3.5" aria-hidden="true" />
+              Previous
+            </button>
+            <span className="console-hint whitespace-nowrap" data-testid="audit-page-indicator">
+              Page {auditLoadedWindow.page} of {auditTotalPages}
+            </span>
+            <button
+              type="button"
+              className={BUTTON_SMALL}
+              disabled={auditLoading || auditPage >= auditTotalPages}
+              data-testid="audit-next-page"
+              onClick={() => {
+                setExpandedAuditId(null);
+                setAuditPage((current) => Math.min(auditTotalPages, current + 1));
+              }}
+            >
+              Next
+              <ChevronRight className="h-3.5 w-3.5" aria-hidden="true" />
+            </button>
+          </nav>
+        </div>
         </div>
       </section>
 

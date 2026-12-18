@@ -8,7 +8,17 @@
 
 import { createHash, randomUUID } from 'node:crypto';
 import { sql, type SQL } from 'drizzle-orm';
-import { browserCheckViewportResultSchema, extractArtifactPreview, extractThumbnailSource, parseScopesJson, proposalPatchSchema, type ArtifactPreview, type Capability, type PatchHunk } from '@curio/shared';
+import {
+  browserCheckViewportResultSchema,
+  extractArtifactPreview,
+  extractThumbnailSource,
+  parseScopesJson,
+  proposalPatchSchema,
+  type ArtifactPreview,
+  type ArtifactSort,
+  type Capability,
+  type PatchHunk,
+} from '@curio/shared';
 import type { Db, DbBackupResult, DbHealth, Queryable } from './index.js';
 import type {
   ApiToken,
@@ -252,10 +262,15 @@ export interface ArtifactListFilter {
   includePreview?: boolean | undefined;
   /** Zero-based row offset for page-numbered pagination (returns `total` count alongside `items`). */
   offset?: number | undefined;
+  /** Server-side sort order (applied before pagination; defaults to `updated:desc`). */
+  sort?: ArtifactSort | undefined;
+  /** Folder role grants for `sort: "role:asc"` so folder-inherited roles rank identically to merged roles. */
+  folderRoles?: ReadonlyMap<string, string> | undefined;
 }
 
 export interface ArtifactSummaryRow extends Artifact {
   ownerEmail: string;
+  ownerDisplayName?: string | null;
   role: string;
   canInvite?: boolean;
   openProposals?: number;
@@ -309,10 +324,17 @@ export interface VersionSizeRow {
 export interface AuditFilter {
   artifactId?: string | undefined;
   actorId?: string | undefined;
+  /** Case-insensitive substring filter over actor id, actor type, or the user's email. */
+  actorQuery?: string | undefined;
   action?: string | undefined;
+  /** Case-insensitive substring filter over `action`. */
+  actionQuery?: string | undefined;
+  /** Case-insensitive OR'd prefix list over `action` (e.g. `['share.', 'folder.']`). */
+  actionPrefixes?: string[] | undefined;
   from?: number | undefined;
   to?: number | undefined;
   limit?: number | undefined;
+  offset?: number | undefined;
   beforeId?: number | undefined;
 }
 
@@ -774,12 +796,92 @@ function keysetClause(after: KeysetPosition | null | undefined, atColumn: SQL, i
   return sql`AND (${atColumn} < ${after.at} OR (${atColumn} = ${after.at} AND ${idColumn} < ${after.id}))`;
 }
 
+function roleRankNum(role: string): number {
+  if (role === 'owner') return 5;
+  if (role === 'co_owner') return 4;
+  if (role === 'editor') return 3;
+  if (role === 'contributor') return 2;
+  return 1;
+}
+
+/** Dialect-portable `ORDER BY` expression for `listArtifacts`. */
+function artifactOrderBy(filter: ArtifactListFilter, grantRank: SQL): SQL {
+  if (filter.orderById) return sql`a.id DESC`;
+  switch (filter.sort) {
+    case 'updated:asc':
+      return sql`a.updated_at ASC, a.id ASC`;
+    case 'title:asc':
+      return sql`LOWER(a.title) ASC, a.title ASC, a.id ASC`;
+    case 'title:desc':
+      return sql`LOWER(a.title) DESC, a.title DESC, a.id DESC`;
+    case 'type:asc':
+      return sql`CASE a.type
+        WHEN 'application/vnd.curio.board+json' THEN 'board'
+        WHEN 'application/vnd.curio.code' THEN 'code'
+        WHEN 'text/csv' THEN 'csv'
+        WHEN 'application/vnd.excalidraw+json' THEN 'excalidraw'
+        WHEN 'text/html' THEN 'html'
+        WHEN 'application/json' THEN 'json'
+        WHEN 'text/markdown' THEN 'markdown'
+        WHEN 'application/vnd.curio.mermaid' THEN 'mermaid'
+        WHEN 'application/vnd.curio.react' THEN 'react'
+        WHEN 'application/vnd.curio.slides' THEN 'slides'
+        WHEN 'image/svg+xml' THEN 'svg'
+        WHEN 'text/plain' THEN 'text'
+        ELSE LOWER(a.type)
+      END ASC, LOWER(a.title) ASC, a.id ASC`;
+    case 'version:desc':
+      return sql`a.current_version DESC, a.updated_at DESC, a.id DESC`;
+    case 'owner:asc':
+      return sql`LOWER(u.email) ASC, a.updated_at DESC, a.id DESC`;
+    case 'role:asc': {
+      if (!filter.userId) return sql`a.updated_at DESC, a.id DESC`;
+      const folderEntries = filter.folderRoles ? [...filter.folderRoles.entries()] : [];
+      const folderRank =
+        folderEntries.length > 0
+          ? sql`CASE a.folder_id ${sql.join(
+              folderEntries.map(([id, role]) => sql`WHEN ${id} THEN ${roleRankNum(role)}`),
+              sql` `,
+            )} ELSE 0 END`
+          : sql`0`;
+      const directOrViewer = sql`COALESCE(${grantRank}, 1)`;
+      const effectiveRank = sql`CASE WHEN a.owner_id = ${filter.userId} THEN 5
+        ELSE (CASE WHEN ${directOrViewer} >= ${folderRank} THEN ${directOrViewer} ELSE ${folderRank} END)
+      END`;
+      return sql`${effectiveRank} DESC, a.updated_at DESC, a.id DESC`;
+    }
+    case 'updated:desc':
+    default:
+      return sql`a.updated_at DESC, a.id DESC`;
+  }
+}
+
 /** `WHERE` body shared by every audit_log read path so filters behave identically. */
 function auditClauses(filter: AuditFilter): SQL {
   const clauses = [sql`1 = 1`];
   if (filter.artifactId) clauses.push(sql`artifact_id = ${filter.artifactId}`);
   if (filter.actorId) clauses.push(sql`actor_id = ${filter.actorId}`);
+  const actorNeedle = filter.actorQuery?.trim().toLowerCase();
+  if (actorNeedle) {
+    const like = `%${escapeLike(actorNeedle)}%`;
+    clauses.push(
+      sql`(LOWER(COALESCE(actor_id, '')) LIKE ${like} ESCAPE '\\' OR LOWER(actor_type) LIKE ${like} ESCAPE '\\' OR EXISTS (SELECT 1 FROM users u WHERE u.id = audit_log.actor_id AND LOWER(u.email) LIKE ${like} ESCAPE '\\'))`,
+    );
+  }
   if (filter.action) clauses.push(sql`action = ${filter.action}`);
+  const actionNeedle = filter.actionQuery?.trim().toLowerCase();
+  if (actionNeedle) {
+    const like = `%${escapeLike(actionNeedle)}%`;
+    clauses.push(sql`LOWER(action) LIKE ${like} ESCAPE '\\'`);
+  }
+  const prefixes = (filter.actionPrefixes ?? []).map((p) => p.trim().toLowerCase()).filter(Boolean);
+  if (prefixes.length > 0) {
+    const prefixClauses = prefixes.map((prefix) => {
+      const like = `${escapeLike(prefix)}%`;
+      return sql`LOWER(action) LIKE ${like} ESCAPE '\\'`;
+    });
+    clauses.push(sql`(${sql.join(prefixClauses, sql` OR `)})`);
+  }
   if (filter.from !== undefined) clauses.push(sql`ts >= ${filter.from}`);
   if (filter.to !== undefined) clauses.push(sql`ts <= ${filter.to}`);
   if (filter.beforeId !== undefined) clauses.push(sql`id < ${filter.beforeId}`);
@@ -1958,10 +2060,11 @@ export class Repo {
         : sql``
     }`;
     const offsetClause = filter.offset !== undefined && !cursor ? sql` OFFSET ${filter.offset}` : sql``;
+    const orderBy = artifactOrderBy(filter, grantRank);
     const rows = await this.query.all<Record<string, unknown>>(
-      sql`SELECT a.*, u.email AS owner_email, ${grantRank} AS grant_rank ${metadata} FROM artifacts a ${joins}
+      sql`SELECT a.*, u.email AS owner_email, u.display_name AS owner_display_name, ${grantRank} AS grant_rank ${metadata} FROM artifacts a ${joins}
         WHERE ${sql.join(clauses, sql` AND `)}
-        ORDER BY ${filter.orderById ? sql`a.id DESC` : sql`a.updated_at DESC, a.id DESC`}
+        ORDER BY ${orderBy}
         LIMIT ${limit + 1}${offsetClause}`,
     );
 
@@ -1985,7 +2088,10 @@ export class Repo {
       }
       const mapped = mapArtifact(row);
       return {
-        ...mapped, ownerEmail: String(row.owner_email), role,
+        ...mapped,
+        ownerEmail: String(row.owner_email),
+        ownerDisplayName: strOrNull(row.owner_display_name),
+        role,
         ...(filter.galleryMetadata ? {
           openProposals: num(row.open_count),
           lastChange: strOrNull(row.last_change),
@@ -2004,9 +2110,10 @@ export class Repo {
       };
     });
     const last = page[page.length - 1];
+    const supportsCursor = filter.orderById || !filter.sort || filter.sort === 'updated:desc';
     return {
       items,
-      nextCursor: hasMore && last ? encodeCursor(num(last.updated_at), String(last.id)) : null,
+      nextCursor: supportsCursor && hasMore && last ? encodeCursor(num(last.updated_at), String(last.id)) : null,
       ...(total !== undefined ? { total } : {}),
     };
   }
@@ -3821,14 +3928,20 @@ export class Repo {
 
   async listAudit(filter: AuditFilter = {}): Promise<AuditEntry[]> {
     const limit = Math.min(Math.max(filter.limit ?? 100, 1), 1000);
+    const offsetClause =
+      filter.offset !== undefined && filter.beforeId === undefined && filter.offset > 0
+        ? sql` OFFSET ${filter.offset}`
+        : sql``;
     const rows = await this.query.all<Record<string, unknown>>(
-      sql`SELECT * FROM audit_log WHERE ${auditClauses(filter)} ORDER BY id DESC LIMIT ${limit}`,
+      sql`SELECT * FROM audit_log WHERE ${auditClauses(filter)} ORDER BY id DESC LIMIT ${limit}${offsetClause}`,
     );
     return rows.map(mapAudit);
   }
 
-  async countAudit(): Promise<number> {
-    const row = await this.query.get<Record<string, unknown>>(sql`SELECT COUNT(*) AS count FROM audit_log`);
+  async countAudit(filter: AuditFilter = {}): Promise<number> {
+    const row = await this.query.get<Record<string, unknown>>(
+      sql`SELECT COUNT(*) AS count FROM audit_log WHERE ${auditClauses(filter)}`,
+    );
     return row ? num(row.count) : 0;
   }
 

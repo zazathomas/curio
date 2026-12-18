@@ -1882,6 +1882,14 @@
   gap: 2px;
 }
 
+.filecard-owner {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  margin-right: 2px;
+}
+
 .filecard-folder-pill {
   display: inline-flex;
   align-items: center;

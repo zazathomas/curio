@@ -338,12 +338,17 @@ test.describe('Refined library at 390, 1024 and 1440', () => {
       const cardRect = node.getBoundingClientRect();
       const nameRect = node.querySelector('.filecard-name')!.getBoundingClientRect();
       const typeRect = node.querySelector('.filecard-type-pill')!.getBoundingClientRect();
+      const ownerEl = node.querySelector('[data-testid="artifact-owner-badge"]')!;
+      const ownerRect = ownerEl.getBoundingClientRect();
       const folderRect = node.querySelector('[data-testid="artifact-folder-badge"]')!.getBoundingClientRect();
       const starRect = node.querySelector('.filecard-star')!.getBoundingClientRect();
       return {
         cardHeight: Math.round(cardRect.height),
         nameLeft: Math.round(nameRect.left - cardRect.left),
         typeLeft: Math.round(typeRect.left - cardRect.left),
+        ownerBeforeFolder: ownerRect.right <= folderRect.left + 1,
+        ownerOnBottomRow: Math.abs(ownerRect.top + ownerRect.height / 2 - (folderRect.top + folderRect.height / 2)) <= 6,
+        ownerTitle: ownerEl.getAttribute('title') ?? '',
         folderOnRight: folderRect.left > typeRect.right,
         starOnBottomRow: Math.abs(starRect.top + starRect.height / 2 - (typeRect.top + typeRect.height / 2)) <= 6,
       };
@@ -351,8 +356,13 @@ test.describe('Refined library at 390, 1024 and 1440', () => {
     expect(alignment.cardHeight).toBeLessThanOrEqual(310);
     expect(alignment.nameLeft).toBeGreaterThanOrEqual(13);
     expect(Math.abs(alignment.nameLeft - alignment.typeLeft)).toBeLessThanOrEqual(1);
+    expect(alignment.ownerBeforeFolder).toBe(true);
+    expect(alignment.ownerOnBottomRow).toBe(true);
+    expect(alignment.ownerTitle).toContain('Owner: You');
     expect(alignment.folderOnRight).toBe(true);
     expect(alignment.starOnBottomRow).toBe(true);
+    // Unfiled cards still show the owner avatar right before the star button.
+    await expect(csvCard.getByTestId('artifact-owner-badge')).toBeVisible();
 
     // Clicking a type chip filters the grid while keeping the other workspace type chips visible.
     await typeChips.getByRole('button', { name: 'CSV' }).click();
@@ -411,6 +421,43 @@ test.describe('Refined library at 390, 1024 and 1440', () => {
     await expect(page.getByTestId(`artifact-card-${oldest.slug}`)).toBeVisible();
     await expect(page.getByTestId(/^artifact-card-/)).toHaveCount(1);
     await expect(page.getByTestId('gallery-pagination')).toHaveCount(0);
+
+    // Clear search and verify the toolbar Sort button sits right after Filters, sorts across
+    // all pages in grid view, updates ?sort=..., persists across reload, and resets to page 1.
+    await page.getByLabel('Search artifacts').fill('');
+    await expect(page.getByTestId(/^artifact-card-/)).toHaveCount(10);
+    const filtersBox = await page.getByTestId('gallery-filters-toggle').boundingBox();
+    const sortToggle = page.getByTestId('gallery-sort-toggle');
+    const sortBox = await sortToggle.boundingBox();
+    expect(filtersBox).toBeTruthy();
+    expect(sortBox).toBeTruthy();
+    expect(sortBox!.x).toBeGreaterThanOrEqual(filtersBox!.x + filtersBox!.width);
+
+    await page.getByTestId('gallery-next-page').click();
+    await expect(page).toHaveURL(/\?page=2$/);
+    await sortToggle.click();
+    await page.getByRole('menuitem', { name: 'Title Z–A' }).click();
+    await expect(page).toHaveURL(/\?sort=title(%3A|:)desc$/);
+    await expect(page.getByTestId('gallery-page-indicator')).toHaveText('Page 1 of 2');
+    await expect(page.getByTestId('library-count')).toContainText('Title Z–A');
+    // The oldest item ("Zebra archive needle") is now the very first card on page 1!
+    await expect(page.getByTestId(/^artifact-card-/).first()).toHaveAttribute(
+      'data-testid',
+      `artifact-card-${oldest.slug}`,
+    );
+
+    // Reloading keeps the URL sort order.
+    await page.reload();
+    await expect(page.getByTestId('gallery-sort-toggle')).toHaveAttribute('data-sort', 'title:desc');
+    await expect(page.getByTestId(/^artifact-card-/).first()).toHaveAttribute(
+      'data-testid',
+      `artifact-card-${oldest.slug}`,
+    );
+
+    // List view uses the same toolbar Sort button with no duplicate dropdown in the list bar.
+    await page.getByRole('button', { name: 'List view' }).click();
+    await expect(page.getByTestId('gallery-table').getByLabel('Sort artifacts')).toHaveCount(0);
+    await expect(page.getByTestId(/^artifact-row-/).first()).toContainText('Zebra archive needle');
     await context.close();
   });
 });

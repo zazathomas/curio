@@ -4,13 +4,17 @@
 
 import type { PdfExportOptions } from '@curio/shared/export';
 import type { ArtifactPreview } from '@curio/shared/preview';
-import type {
-  BrowserCheckOutcome,
-  BrowserCheckViewportResult,
-  InviteDelivery,
-  ProposalCheckSubmitInput,
-  ProposalReapplyBlockReason,
+import {
+  ARTIFACT_SORT_VALUES,
+  type ArtifactSort,
+  type BrowserCheckOutcome,
+  type BrowserCheckViewportResult,
+  type InviteDelivery,
+  type ProposalCheckSubmitInput,
+  type ProposalReapplyBlockReason,
 } from '@curio/shared/schemas';
+
+export { ARTIFACT_SORT_VALUES, type ArtifactSort };
 
 export interface ProblemPayload {
   error: string;
@@ -98,6 +102,7 @@ export interface ArtifactSummary {
   created_at: number;
   expires_at?: number | null;
   owner_email?: string;
+  owner_display_name?: string | null;
   role?: string;
   can_invite?: boolean;
   open_proposals?: number;
@@ -744,6 +749,7 @@ function buildListArtifactsPath(params: {
   query?: string;
   type?: string;
   tag?: string;
+  sort?: ArtifactSort;
   starred?: boolean;
   needs_review?: boolean;
   include_preview?: boolean;
@@ -757,6 +763,7 @@ function buildListArtifactsPath(params: {
   if (params.type) search.set('type', params.type);
   if (params.tag) search.set('tag', params.tag);
   if (params.category) search.set('category', params.category);
+  if (params.sort && params.sort !== 'updated:desc') search.set('sort', params.sort);
   if (params.starred) search.set('starred', 'true');
   if (params.needs_review) search.set('needs_review', 'true');
   if (params.include_preview) search.set('include_preview', 'true');
@@ -769,6 +776,7 @@ function buildListArtifactsPath(params: {
 
 type GalleryScope = 'mine' | 'shared' | 'public' | 'session' | 'folder' | 'templates';
 const GALLERY_SCOPES = new Set<string>(['shared', 'public', 'session', 'templates']);
+const ARTIFACT_SORT_SET = new Set<string>(ARTIFACT_SORT_VALUES);
 
 function initialGalleryPath(search: string): string {
   const sp = new URLSearchParams(search);
@@ -781,11 +789,14 @@ function initialGalleryPath(search: string): string {
   const query = (sp.get('q') ?? '').trim();
   const type = sp.get('type') ?? '';
   const tag = (sp.get('tag') ?? '').trim().toLowerCase();
+  const rawSort = sp.get('sort');
+  const sort = rawSort && ARTIFACT_SORT_SET.has(rawSort) ? (rawSort as ArtifactSort) : undefined;
   return buildListArtifactsPath({
     scope,
     ...(query ? { query } : {}),
     ...(type ? { type } : {}),
     ...(tag ? { tag } : {}),
+    ...(sort && sort !== 'updated:desc' ? { sort } : {}),
     ...(sp.get('starred') === '1' ? { starred: true } : {}),
     ...(scope === 'folder' && folderId ? { folder_id: folderId } : {}),
     include_preview: true,
@@ -908,6 +919,7 @@ export const api = {
       query?: string;
       type?: string;
       tag?: string;
+      sort?: ArtifactSort;
       starred?: boolean;
       needs_review?: boolean;
       include_preview?: boolean;
@@ -1615,23 +1627,36 @@ export const api = {
     params: {
       artifact?: string;
       action?: string;
+      /** Case-insensitive action substring filter. */
+      action_query?: string;
+      /** Case-insensitive OR'd action prefixes (e.g. `['share.', 'folder.']`). */
+      action_prefixes?: string[];
       /** Actor user id (exact match). */
       actor?: string;
+      /** Case-insensitive actor email / id / type substring filter. */
+      actor_query?: string;
       /** Epoch-ms range bounds for the explorer's date inputs. */
       from?: number;
       to?: number;
       limit?: number;
+      offset?: number;
       before_id?: number;
     } = {},
-  ): Promise<{ entries: unknown[]; next_before_id: number | null }> => {
+  ): Promise<{ entries: unknown[]; next_before_id: number | null; total: number }> => {
     const search = new URLSearchParams();
     if (params.artifact) search.set('artifact', params.artifact);
     if (params.action) search.set('action', params.action);
+    if (params.action_query) search.set('action_query', params.action_query);
+    if (params.action_prefixes && params.action_prefixes.length > 0) {
+      search.set('action_prefixes', params.action_prefixes.join(','));
+    }
     if (params.actor) search.set('actor', params.actor);
-    if (params.from) search.set('from', String(params.from));
-    if (params.to) search.set('to', String(params.to));
-    if (params.limit) search.set('limit', String(params.limit));
-    if (params.before_id) search.set('before_id', String(params.before_id));
+    if (params.actor_query) search.set('actor_query', params.actor_query);
+    if (params.from !== undefined) search.set('from', String(params.from));
+    if (params.to !== undefined) search.set('to', String(params.to));
+    if (params.limit !== undefined) search.set('limit', String(params.limit));
+    if (params.offset !== undefined && params.offset > 0) search.set('offset', String(params.offset));
+    if (params.before_id !== undefined) search.set('before_id', String(params.before_id));
     return request(`/api/v1/admin/audit?${search.toString()}`);
   },
   verifyAudit: (): Promise<AuditVerifyResponse> => request('/api/v1/admin/audit/verify'),

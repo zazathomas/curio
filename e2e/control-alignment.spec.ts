@@ -493,15 +493,17 @@ test.describe('control alignment across Curio', () => {
       await page.getByRole('button', { name: 'Grid view' }).click();
       await expect(page.getByTestId(/^artifact-card-/)).toHaveCount(2);
 
-      // Topline actions: Filters button, view segmented switch, and New artifact button.
+      // Topline actions: Filters button, Sort button, view segmented switch, and New artifact button.
       const filtersToggle = page.getByTestId('gallery-filters-toggle');
+      const sortToggle = page.getByTestId('gallery-sort-toggle');
       const viewSwitch = page.locator('.topline .segmented');
       const createButton = page.getByTestId('library-create');
       await expect(filtersToggle).toBeVisible();
+      await expect(sortToggle).toBeVisible();
       await expect(viewSwitch).toBeVisible();
       await expect(createButton).toBeVisible();
       if (isDesktop) {
-        await expectAlignedRow([filtersToggle, viewSwitch, createButton], { label: `topline actions (${label})` });
+        await expectAlignedRow([filtersToggle, sortToggle, viewSwitch, createButton], { label: `topline actions (${label})` });
       }
       await auditControlAlignment(page, '.topline', { label: `library topline ${label}` });
 
