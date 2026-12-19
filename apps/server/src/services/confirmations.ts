@@ -914,6 +914,8 @@ export function sharePayload(action: PendingAction): {
   role: Role;
   expires_in_hours?: number;
   expires_at?: string;
+  /** Explicit unlimited share recorded by newer pending rows; legacy `expires_at: null` rows stay standard-window. */
+  never_expires?: true;
   /** AUTH-7: delivery the agent asked for (the executor re-validates it against policy). */
   delivery?: 'magic_link' | 'sso';
 } {
@@ -923,6 +925,7 @@ export function sharePayload(action: PendingAction): {
   const expires_in_hours =
     typeof action.payload.expires_in_hours === 'number' ? action.payload.expires_in_hours : undefined;
   const expires_at = typeof action.payload.expires_at === 'string' ? action.payload.expires_at : undefined;
+  const never_expires = action.payload.never_expires === true ? true : undefined;
   const delivery =
     action.payload.delivery === 'magic_link' || action.payload.delivery === 'sso' ? action.payload.delivery : undefined;
   return {
@@ -931,6 +934,7 @@ export function sharePayload(action: PendingAction): {
     role,
     ...(expires_in_hours !== undefined ? { expires_in_hours } : {}),
     ...(expires_at !== undefined ? { expires_at } : {}),
+    ...(never_expires !== undefined ? { never_expires } : {}),
     ...(delivery !== undefined ? { delivery } : {}),
   };
 }

@@ -25,9 +25,9 @@ export const sharingHandlers: Partial<Record<McpToolName, ToolHandler>> = {
         emails: z.array(emailSchema).default([]),
         groups: z.array(z.string()).default([]),
         role: z.enum(['viewer', 'contributor', 'editor']),
-        // M23: time-bounded (JIT) grants.
-        expires_in_hours: z.number().int().positive().max(MAX_GRANT_EXPIRY_HOURS).optional(),
-        expires_at: z.string().datetime({ offset: true }).optional(),
+        // M23: time-bounded (JIT) grants; null means unlimited.
+        expires_in_hours: z.number().int().positive().max(MAX_GRANT_EXPIRY_HOURS).nullable().optional(),
+        expires_at: z.string().datetime({ offset: true }).nullable().optional(),
         // AUTH-7: the service rejects anything but the policy default for agents.
         delivery: inviteDeliverySchema.optional(),
       })

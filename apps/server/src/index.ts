@@ -533,7 +533,7 @@ export async function createApp(options: CreateAppOptions): Promise<CurioApp> {
 
   // Executors run the real action once a human approves.
   confirmations.registerExecutor('share', async (action) => {
-    const { emails, groups, role, expires_in_hours, expires_at, delivery } = sharePayload(action);
+    const { emails, groups, role, expires_in_hours, expires_at, never_expires, delivery } = sharePayload(action);
     const owner = await repo.findUserById(action.requestedBy);
     if (!owner || !action.artifactId) throw new ServiceError(400, 'invalid_request', 'Cannot resolve the share request.');
     const artifact = await repo.findArtifactById(action.artifactId);
@@ -558,6 +558,7 @@ export async function createApp(options: CreateAppOptions): Promise<CurioApp> {
         role,
         ...(expires_in_hours !== undefined ? { expires_in_hours } : {}),
         ...(expires_at !== undefined ? { expires_at } : {}),
+        ...(never_expires ? { expires_at: null } : {}),
         ...(delivery !== undefined ? { delivery } : {}),
       },
       { skipGate: true },

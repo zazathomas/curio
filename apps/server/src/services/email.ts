@@ -262,12 +262,12 @@ export class EmailService {
     title: string;
     type: string;
     role: string;
-    expiresAt: number;
+    expiresAt: number | null;
     artifactUrl: string;
     reportUrl: string;
   }): EmailMessage {
     const subject = `${input.inviterEmail} shared "${input.title}" with you on Curio`;
-    const expiry = new Date(input.expiresAt).toISOString().slice(0, 10);
+    const expiry = input.expiresAt === null ? 'Never' : new Date(input.expiresAt).toISOString().slice(0, 10);
     const text = [
       `${input.inviterEmail} invited you to collaborate on a Curio artifact.`,
       '',
@@ -298,12 +298,12 @@ export class EmailService {
     title: string;
     type: string;
     role: string;
-    expiresAt: number;
+    expiresAt: number | null;
     artifactUrl: string;
     reportUrl: string;
   }): EmailMessage {
     const subject = `${input.inviterEmail} shared "${input.title}" with you on Curio`;
-    const expiry = new Date(input.expiresAt).toISOString().slice(0, 10);
+    const expiry = input.expiresAt === null ? 'Never' : new Date(input.expiresAt).toISOString().slice(0, 10);
     const text = [
       `${input.inviterEmail} invited you to collaborate on a Curio artifact.`,
       '',

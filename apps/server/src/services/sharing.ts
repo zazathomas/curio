@@ -493,7 +493,8 @@ interface InvitePlan {
   groups: Group[];
   now: number;
   jit: boolean;
-  expiresAt: number;
+  explicitExpiry: boolean;
+  expiresAt: number | null;
   /** Results assembled so far; blocked entries first, then invited/updated ones. */
   results: ShareOutcome[];
   existing: Grant[];
@@ -638,13 +639,18 @@ export class SharingService {
    * an MCP/CLI caller that bypasses the REST schema still gets an actionable error.
    */
   private resolveExpiry(
-    input: { expires_in_hours?: number | undefined; expires_at?: string | undefined },
+    input: {
+      expires_in_hours?: number | null | undefined;
+      expires_at?: string | null | undefined;
+    },
     now: number,
     policy: PolicyValues,
-  ): number {
+  ): number | null {
     if (input.expires_in_hours !== undefined && input.expires_at !== undefined) {
       throw new ServiceError(400, 'invalid_expiry', 'Provide expires_in_hours or expires_at, not both.');
     }
+    // Explicit null means unlimited: the grant never expires.
+    if (input.expires_at === null || input.expires_in_hours === null) return null;
     if (input.expires_at !== undefined) {
       const parsed = Date.parse(input.expires_at);
       if (!Number.isFinite(parsed)) {
@@ -767,10 +773,10 @@ export class SharingService {
       emails: string[];
       groups?: string[];
       role: Role;
-      /** JIT grant window in hours (M23). */
-      expires_in_hours?: number | undefined;
-      /** Absolute JIT deadline as an ISO 8601 timestamp (M23). */
-      expires_at?: string | undefined;
+      /** JIT grant window in hours (M23); null means unlimited. */
+      expires_in_hours?: number | null | undefined;
+      /** Absolute JIT deadline as an ISO 8601 timestamp (M23); null means unlimited. */
+      expires_at?: string | null | undefined;
       /**
        * AUTH-7: requested delivery. Omit for the policy default. Agents may only request
        * the default; humans may deviate when POLICY_INVITE_DELIVERY_OVERRIDE is on.
@@ -849,9 +855,10 @@ export class SharingService {
     if (replayed !== null) return replayed;
     // Validate JIT / computed expiry before HL-2 gating so invalid timestamps never queue pending actions.
     const now = Date.now();
-    const jit = input.expires_in_hours !== undefined || input.expires_at !== undefined;
+    const explicitExpiry = input.expires_in_hours !== undefined || input.expires_at !== undefined;
     const expiresAt = this.resolveExpiry(input, now, policy);
-    if (expiresAt <= now) {
+    const jit = explicitExpiry && expiresAt !== null;
+    if (expiresAt !== null && expiresAt <= now) {
       throw new ServiceError(400, 'invalid_expiry', 'Grant expiry must be in the future.');
     }
     const groups = [];
@@ -960,6 +967,7 @@ export class SharingService {
       groups: shareableGroups,
       now,
       jit,
+      explicitExpiry,
       expiresAt,
       results,
       existing,
@@ -977,8 +985,9 @@ export class SharingService {
           emails: invitable,
           groups: shareableGroups.map((group) => group.name),
           role: input.role,
-          expires_in_hours: input.expires_in_hours ?? null,
-          expires_at: input.expires_at ?? null,
+          expires_in_hours: typeof input.expires_in_hours === 'number' ? input.expires_in_hours : null,
+          expires_at: typeof input.expires_at === 'string' ? input.expires_at : null,
+          ...(explicitExpiry && expiresAt === null ? { never_expires: true } : {}),
           delivery: input.delivery ?? null,
           blocked: results.filter((r) => r.status === 'blocked'),
         },
@@ -1098,7 +1107,7 @@ export class SharingService {
    * commit, so a rollback never leaves a delivered link or a false sharing notice behind.
    */
   private async applyInviteWrites(tx: Repo, plan: InvitePlan): Promise<AppliedInvite> {
-    const { actor, artifact, role, emails: invitable, groups: shareableGroups, now, jit, expiresAt, results, existing } = plan;
+    const { actor, artifact, role, emails: invitable, groups: shareableGroups, now, jit, explicitExpiry, expiresAt, results, existing } = plan;
     // Grants are matched by canonical key so a `+tag` variant re-uses the row already on
     // record for that mailbox instead of adding a second grant. Legacy duplicates resolve to
     // the live row.
@@ -1121,7 +1130,7 @@ export class SharingService {
       const email = current?.principal ?? requested;
       const isActive = current?.status === 'active';
       invitedEmails.push(email);
-      const effectiveExpiresAt = isActive && !jit ? current.expiresAt : expiresAt;
+      const effectiveExpiresAt = isActive && !explicitExpiry ? current.expiresAt : expiresAt;
       await tx.upsertGrant({
         id: current?.id ?? uuid(),
         artifactId: artifact.id,

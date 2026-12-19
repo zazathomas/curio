@@ -454,7 +454,7 @@ export const shareRequestSchema = z
     emails: z.array(emailSchema).max(20).default([]),
     groups: z.array(groupNameSchema).max(20).optional(),
     role: roleSchema,
-    /** JIT grant window in hours (24, 168, 720…); mutually exclusive with expires_at. */
+    /** JIT grant window in hours (24, 168, 720…); null means unlimited. Mutually exclusive with expires_at. */
     expires_in_hours: z
       .number()
       .int()
@@ -462,9 +462,10 @@ export const shareRequestSchema = z
       .max(MAX_GRANT_EXPIRY_HOURS, {
         message: `expires_in_hours must be at most ${MAX_GRANT_EXPIRY_HOURS} (365 days).`,
       })
+      .nullable()
       .optional(),
-    /** Absolute expiry (ISO 8601, must be in the future); mutually exclusive with expires_in_hours. */
-    expires_at: z.string().datetime({ offset: true }).optional(),
+    /** Absolute expiry (ISO 8601, must be in the future); null means unlimited. Mutually exclusive with expires_in_hours. */
+    expires_at: z.string().datetime({ offset: true }).nullable().optional(),
     /** AUTH-7: omit for the policy default; agents may only send the default. */
     delivery: inviteDeliverySchema.optional(),
   })
