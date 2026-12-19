@@ -10,6 +10,8 @@
 import { afterEach, describe, expect, it } from 'vitest';
 import type { Actor } from '../src/context.js';
 import type { Elicitor } from '../src/services/confirmations.js';
+import { idempotencyInputHash } from '../src/services/idempotency.js';
+import { inviteRetryInput } from '../src/services/shareRetries.js';
 import { createHarness, type Harness } from './helpers.js';
 import { createArtifact, grant, signIn, webRequest, type Session } from './support.js';
 
@@ -79,6 +81,39 @@ async function onlyOpenPendingId(h: Harness, userId: string): Promise<string> {
   return open[0]!.id;
 }
 
+describe('invite retry input canonicalization', () => {
+  const base = { emails: ['a@example.com'], groups: [], role: 'viewer' };
+  const hash = (input: Record<string, unknown>): string => idempotencyInputHash('share.invite', 'artifact', input);
+
+  it('keeps the legacy omitted shape and hash while distinguishing explicit unlimited', () => {
+    const omitted = inviteRetryInput(base);
+    expect(omitted).toEqual({
+      emails: ['a@example.com'],
+      groups: [],
+      role: 'viewer',
+      expires_in_hours: null,
+      expires_at: null,
+      delivery: null,
+    });
+    // Pinned legacy hash: an omitted request must keep replaying existing retry records.
+    expect(hash(omitted)).toBe('7632d6d24f1d8c30841ad0e0c08007ec05be0bac1d769ae8cc003f689fa8f011');
+
+    const explicitUndefined = inviteRetryInput({ ...base, expires_in_hours: undefined, expires_at: undefined });
+    expect(explicitUndefined).toEqual(omitted);
+    expect(hash(explicitUndefined)).toBe(hash(omitted));
+
+    const nullHours = inviteRetryInput({ ...base, expires_in_hours: null });
+    const nullAt = inviteRetryInput({ ...base, expires_at: null });
+    const bothNull = inviteRetryInput({ ...base, expires_in_hours: null, expires_at: null });
+    expect(nullHours).toEqual({ ...omitted, never_expires: true });
+    expect(nullAt).toEqual(nullHours);
+    expect(bothNull).toEqual(nullHours);
+    expect(hash(nullHours)).toBe(hash(nullAt));
+    expect(hash(bothNull)).toBe(hash(nullHours));
+    expect(hash(nullHours)).not.toBe(hash(omitted));
+  });
+});
+
 describe('invite retries', () => {
   it('collapses concurrent same-key invites into one grant, one mail and one audit row', async () => {
     harness = await createHarness();
@@ -135,6 +170,25 @@ describe('invite retries', () => {
         { emails: ['mismatch-b@example.com'], role: 'viewer' },
         {},
         'invite-mismatch',
+      ),
+    ).rejects.toMatchObject({ status: 409, code: 'idempotency_mismatch' });
+  });
+
+  it('rejects a key reused for the same invite with explicit unlimited expiry', async () => {
+    harness = await createHarness();
+    const owner = await signIn(harness, 'retry-unlimited-owner@example.com');
+    const artifact = await createArtifact(harness, owner);
+    const actor = await webActor(harness, owner);
+    const emails = ['retry-unlimited@example.com'];
+
+    await harness.curio.deps.sharing.invite(actor, artifact.slug, { emails, role: 'viewer' }, {}, 'invite-unlimited');
+    await expect(
+      harness.curio.deps.sharing.invite(
+        actor,
+        artifact.slug,
+        { emails, role: 'viewer', expires_at: null },
+        {},
+        'invite-unlimited',
       ),
     ).rejects.toMatchObject({ status: 409, code: 'idempotency_mismatch' });
   });
@@ -291,6 +345,49 @@ describe('gated share retries (HL-2)', () => {
     expect(await mailCount(harness, 'invitation')).toBe(1);
     expect(await auditCount(harness, artifact.id, 'share.invited')).toBe(1);
     expect(await openPendingCount(harness, owner.userId)).toBe(0);
+  });
+
+  it('treats a legacy pending row with expires_at null and no never_expires as the standard invite window', async () => {
+    harness = await createHarness({ env: { POLICY_AGENT_SHARE_CONFIRMATION: 'all' } });
+    const owner = await signIn(harness, 'retry-legacy-owner@example.com');
+    const artifact = await createArtifact(harness, owner);
+    const now = Date.now();
+    await harness.repo.insertPendingAction({
+      id: crypto.randomUUID(),
+      kind: 'share',
+      artifactId: artifact.id,
+      payload: {
+        summary: `Share "Regression doc" with legacy-standard@example.com as viewer`,
+        emails: ['legacy-standard@example.com'],
+        groups: [],
+        role: 'viewer',
+        expires_in_hours: null,
+        expires_at: null,
+        delivery: null,
+        blocked: [],
+      },
+      code: 'ABC234',
+      requestedBy: owner.userId,
+      tokenId: null,
+      expiresAt: now + 60_000,
+      resolvedAt: null,
+      resolvedBy: null,
+      resolution: null,
+    });
+    const pending = (await harness.repo.listPendingActionsForUser(owner.userId))[0];
+    expect(pending).toBeTruthy();
+    const before = Date.now();
+    const approved = await webRequest(harness, owner, `/api/v1/confirmations/${pending!.id}/approve`, {
+      method: 'POST',
+    });
+    expect(approved.status, JSON.stringify(approved.body)).toBe(200);
+    const policy = await harness.curio.deps.policy.get();
+    const expectedWindow = policy.INVITE_EXPIRY_DAYS * 24 * 3600 * 1000;
+    const stored = await harness.repo.findGrant(artifact.id, 'legacy-standard@example.com');
+    expect(stored?.status).toBe('pending');
+    expect(stored?.expiresAt).not.toBeNull();
+    expect((stored?.expiresAt ?? 0) - before).toBeGreaterThanOrEqual(expectedWindow - 2000);
+    expect((stored?.expiresAt ?? 0) - before).toBeLessThanOrEqual(expectedWindow + 5000);
   });
 
   it('replays a human denial instead of executing the queued share', async () => {

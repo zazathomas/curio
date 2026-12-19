@@ -23,17 +23,20 @@ export interface InviteRetrySource {
   emails: string[];
   groups: string[];
   role: string;
-  expires_in_hours?: number | undefined;
-  expires_at?: string | undefined;
+  expires_in_hours?: number | null | undefined;
+  expires_at?: string | null | undefined;
   delivery?: InviteDelivery | undefined;
 }
 
 /**
  * Canonical invite request for the idempotency hash. `null` stands in for "omitted" so a
  * retry that explicitly sends the default is still the same request; every field is already
- * normalized (lower-cased addresses, trimmed group names) by the caller.
+ * normalized (lower-cased addresses, trimmed group names) by the caller. Explicit unlimited
+ * (`expires_in_hours: null` or `expires_at: null`) adds `never_expires: true` so it conflicts
+ * with an omitted request while both single-null spellings hash identically.
  */
 export function inviteRetryInput(source: InviteRetrySource): Record<string, unknown> {
+  const unlimited = source.expires_in_hours === null || source.expires_at === null;
   return {
     emails: source.emails,
     groups: source.groups,
@@ -41,6 +44,7 @@ export function inviteRetryInput(source: InviteRetrySource): Record<string, unkn
     expires_in_hours: source.expires_in_hours ?? null,
     expires_at: source.expires_at ?? null,
     delivery: source.delivery ?? null,
+    ...(unlimited ? { never_expires: true } : {}),
   };
 }
 

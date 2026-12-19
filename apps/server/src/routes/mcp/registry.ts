@@ -287,7 +287,7 @@ export const TOOL_SCHEMAS: Partial<Record<McpToolName, { description: string; in
   },
   curio_share: {
     description:
-      'Share an artifact with email addresses and/or groups at a role (viewer, contributor, editor). Policy-gated shares require human confirmation. Optionally time-box the grant with expires_in_hours (1-8760) or an absolute expires_at. Each result reports its delivery: "magic_link" (emailed sign-in token) or "sso" (link-less notice; the recipient signs in through OIDC or the identity plugin). Agents always send the policy default; omit "delivery".',
+      'Share an artifact with email addresses and/or groups at a role (viewer, contributor, editor). Policy-gated shares require human confirmation. Optionally time-box the grant with expires_in_hours (1-8760) or an absolute expires_at, or pass null to either field for unlimited (never-expiring) access. Each result reports its delivery: "magic_link" (emailed sign-in token) or "sso" (link-less notice; the recipient signs in through OIDC or the identity plugin). Agents always send the policy default; omit "delivery".',
     inputSchema: {
       type: 'object',
       required: ['artifact', 'role'],
@@ -297,14 +297,14 @@ export const TOOL_SCHEMAS: Partial<Record<McpToolName, { description: string; in
         groups: { type: 'array', items: { type: 'string' } },
         role: { type: 'string', enum: ['viewer', 'contributor', 'editor'] },
         expires_in_hours: {
-          type: 'integer',
-          minimum: 1,
-          maximum: 8760,
-          description: 'Time-bounded (JIT) grant window in hours: 24, 168, 720, or custom (max 8760).',
+          anyOf: [{ type: 'integer', minimum: 1, maximum: 8760 }, { type: 'null' }],
+          description:
+            'Time-bounded (JIT) grant window in hours: 24, 168, 720, or custom (max 8760). Pass null for unlimited (never-expiring) access.',
         },
         expires_at: {
-          type: 'string',
-          description: 'Absolute ISO 8601 expiry in the future. Mutually exclusive with expires_in_hours.',
+          anyOf: [{ type: 'string' }, { type: 'null' }],
+          description:
+            'Absolute ISO 8601 expiry in the future, or null for unlimited (never-expiring) access. Mutually exclusive with expires_in_hours.',
         },
         delivery: {
           type: 'string',
