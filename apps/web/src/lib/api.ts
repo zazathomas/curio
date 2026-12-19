@@ -1425,7 +1425,7 @@ export const api = {
     emails: string[],
     role: string,
     groups: string[] = [],
-    expiry: { expires_in_hours?: number; expires_at?: string } = {},
+    expiry: { expires_in_hours?: number | null; expires_at?: string | null } = {},
     delivery?: InviteDelivery,
   ): Promise<Record<string, unknown>> =>
     request(`/api/v1/artifacts/${encodeURIComponent(slug)}/share`, {

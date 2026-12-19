@@ -46,6 +46,15 @@ async function expectNoHorizontalOverflow(page: Page, label: string): Promise<vo
   expect(overflow.scrollWidth, `${label} must not overflow horizontally`).toBeLessThanOrEqual(overflow.clientWidth + 1);
 }
 
+async function sharingGrants(
+  request: APIRequestContext,
+  slug: string,
+): Promise<{ principal: string; expires_at: number | null }[]> {
+  const response = await request.get(`${APP_ORIGIN}/api/v1/artifacts/${slug}/sharing`);
+  expect(response.status(), await response.text()).toBe(200);
+  return ((await response.json()) as { grants: { principal: string; expires_at: number | null }[] }).grants;
+}
+
 async function setPublicLinksPolicy(context: BrowserContext, value: boolean): Promise<void> {
   const response = await context.request.put(`${APP_ORIGIN}/api/v1/admin/policies`, {
     data: { POLICY_PUBLIC_LINKS: value },
@@ -165,13 +174,44 @@ test.describe('Refined review and invitation flows', () => {
       await expect(dialog.getByTestId('share-role-hint')).toContainText('Comments, downloads');
 
       // Email + duration invitation is the primary action.
+      const durationSelect = dialog.getByTestId('share-duration');
+      await expect(durationSelect).toHaveAttribute('data-value', 'none');
+      await expect(durationSelect).toContainText('Standard invite window');
       await dialog.getByLabel('Invite by email').fill('refined-invitee@example.com');
-      await dialog.getByTestId('share-duration').click();
+      await durationSelect.click();
       await page.getByRole('menuitem', { name: '24 hours' }).click();
       await dialog.getByRole('button', { name: 'Invite', exact: true }).click();
       const people = dialog.getByTestId('share-people');
       await expect(people).toContainText('refined-invitee@example.com');
       await expect(people.getByTestId('grant-expiry-badge')).toContainText(/EXPIRES IN (23|24)H/);
+
+      // Unlimited access sends expires_at: null and creates a grant with no expiry badge.
+      await dialog.getByLabel('Invite by email').fill('unlimited-invitee@example.com');
+      await durationSelect.click();
+      await page.getByRole('menuitem', { name: 'Unlimited' }).click();
+      await dialog.getByRole('button', { name: 'Invite', exact: true }).click();
+      await expect(dialog.getByRole('status')).toContainText('Invitation sent with unlimited access.');
+      const unlimitedRow = people.locator('.person').filter({ hasText: 'unlimited-invitee@example.com' });
+      await expect(unlimitedRow).toBeVisible();
+      await expect(unlimitedRow.getByTestId('grant-expiry-badge')).toHaveCount(0);
+      const unlimitedGrant = (await sharingGrants(context.request, artifact.slug)).find(
+        (grant) => grant.principal === 'unlimited-invitee@example.com',
+      );
+      expect(unlimitedGrant).toBeDefined();
+      expect(unlimitedGrant!.expires_at).toBeNull();
+
+      // Re-sharing the earlier timed invitee as Unlimited updates their grant and clears the badge.
+      await dialog.getByLabel('Invite by email').fill('refined-invitee@example.com');
+      await dialog.getByRole('button', { name: 'Invite', exact: true }).click();
+      await expect(dialog.getByRole('status')).toContainText('Invitation updated with unlimited access.');
+      const refinedRow = people.locator('.person').filter({ hasText: 'refined-invitee@example.com' });
+      await expect(refinedRow).toBeVisible();
+      await expect(refinedRow.getByTestId('grant-expiry-badge')).toHaveCount(0);
+      const refinedGrants = (await sharingGrants(context.request, artifact.slug)).filter(
+        (grant) => grant.principal === 'refined-invitee@example.com',
+      );
+      expect(refinedGrants).toHaveLength(1);
+      expect(refinedGrants[0].expires_at).toBeNull();
 
       // Advanced access controls stay available, and policy restrictions are explicit.
       const advanced = dialog.getByTestId('share-advanced');
