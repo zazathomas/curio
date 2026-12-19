@@ -553,6 +553,144 @@ describe('curio CLI subcommands', () => {
     expect(result.stdout).toBe('');
   });
 
+  it('shares with unlimited expiry, queues never_expires, and approves into a non-expiring grant', async () => {
+    await boot();
+    const slug = await createArtifact('Unlimited share doc', '# unlimited\n');
+    await loginPkce({
+      baseUrl,
+      scope: 'curio:read curio:write curio:share',
+      openUrl: approveInBrowser,
+      timeoutMs: 10_000,
+    });
+
+    const shared = await runShare(slug, {
+      emails: ['cli-unlimited@example.com'],
+      role: 'viewer',
+      unlimited: true,
+      json: true,
+    });
+    const result = JSON.parse(shared) as { results: { status: string }[] };
+    expect(result.results[0]?.status).toBe('pending_confirmation');
+
+    const owner = await curio!.deps.auth.provisionUser('cli@example.com');
+    const artifact = await curio!.deps.repo.findArtifactBySlug(slug);
+    expect(artifact).toBeDefined();
+    const pending = (await curio!.deps.repo.listPendingActionsForUser(owner.id)).find(
+      (action) => action.kind === 'share' && action.artifactId === artifact!.id,
+    );
+    expect(pending?.payload).toMatchObject({ expires_in_hours: null, expires_at: null, never_expires: true });
+
+    const approved = await fetch(`${baseUrl}/api/v1/confirmations/${pending!.id}/approve`, {
+      method: 'POST',
+      headers: { cookie: `curio_session=${cookie}`, origin: baseUrl },
+    });
+    expect(approved.status, await approved.text()).toBe(200);
+    const grant = await curio!.deps.repo.findGrant(artifact!.id, 'cli-unlimited@example.com');
+    expect(grant?.status).toBe('pending');
+    expect(grant?.expiresAt).toBeNull();
+  });
+
+  it('shares with an hourly window or an ISO expiry timestamp', async () => {
+    await boot();
+    const slug = await createArtifact('Timed share doc', '# timed\n');
+    await loginPkce({
+      baseUrl,
+      scope: 'curio:read curio:write curio:share',
+      openUrl: approveInBrowser,
+      timeoutMs: 10_000,
+    });
+    const owner = await curio!.deps.auth.provisionUser('cli@example.com');
+    const artifact = await curio!.deps.repo.findArtifactBySlug(slug);
+    expect(artifact).toBeDefined();
+
+    const hoursResult = JSON.parse(
+      await runShare(slug, {
+        emails: ['cli-hours@example.com'],
+        role: 'viewer',
+        expiresInHours: 48,
+        json: true,
+      }),
+    ) as { results: { status: string }[] };
+    expect(hoursResult.results[0]?.status).toBe('pending_confirmation');
+    const hoursPending = (await curio!.deps.repo.listPendingActionsForUser(owner.id)).find(
+      (action) =>
+        action.kind === 'share' &&
+        action.artifactId === artifact!.id &&
+        (action.payload.emails as string[] | undefined)?.includes('cli-hours@example.com'),
+    );
+    expect(hoursPending?.payload).toMatchObject({ expires_in_hours: 48, expires_at: null });
+    expect(hoursPending?.payload).not.toHaveProperty('never_expires');
+
+    const future = new Date(Date.now() + 72 * 3600 * 1000).toISOString();
+    const atResult = JSON.parse(
+      await runShare(slug, {
+        emails: ['cli-at@example.com'],
+        role: 'viewer',
+        expiresAt: future,
+        json: true,
+      }),
+    ) as { results: { status: string }[] };
+    expect(atResult.results[0]?.status).toBe('pending_confirmation');
+    const atPending = (await curio!.deps.repo.listPendingActionsForUser(owner.id)).find(
+      (action) =>
+        action.kind === 'share' &&
+        action.artifactId === artifact!.id &&
+        (action.payload.emails as string[] | undefined)?.includes('cli-at@example.com'),
+    );
+    expect(atPending?.payload).toMatchObject({ expires_in_hours: null, expires_at: future });
+    expect(atPending?.payload).not.toHaveProperty('never_expires');
+  });
+
+  it('rejects combining more than one expiry option in runShare', async () => {
+    const base = { emails: ['conflict@example.com'], role: 'viewer' };
+    await expect(runShare('doc', { ...base, unlimited: true, expiresInHours: 12 })).rejects.toThrow(
+      'Pass at most one of --unlimited, --expires-in-hours, or --expires-at.',
+    );
+    await expect(runShare('doc', { ...base, expiresInHours: 12, expiresAt: null })).rejects.toThrow(
+      'Pass at most one of --unlimited, --expires-in-hours, or --expires-at.',
+    );
+    await expect(
+      runShare('doc', { ...base, unlimited: true, expiresAt: new Date(Date.now() + 3600_000).toISOString() }),
+    ).rejects.toThrow('Pass at most one of --unlimited, --expires-in-hours, or --expires-at.');
+  });
+
+  it('runs the CLI binary with --unlimited and rejects conflicting duration flags', async () => {
+    await boot();
+    const slug = await createArtifact('CLI unlimited doc', '# cli unlimited\n');
+    await loginPkce({
+      baseUrl,
+      scope: 'curio:read curio:write curio:share',
+      openUrl: approveInBrowser,
+      timeoutMs: 10_000,
+    });
+    const env = { ...process.env, CURIO_URL: baseUrl, CURIO_CONFIG_DIR: configDir };
+
+    const shared = await runCli(
+      ['share', slug, '--email', 'cli-flag-unlimited@example.com', '--unlimited', '--json'],
+      env,
+    );
+    expect(shared.code, shared.stderr).toBe(0);
+    const parsed = JSON.parse(shared.stdout) as { results: { status: string }[] };
+    expect(parsed.results[0]?.status).toBe('pending_confirmation');
+    const owner = await curio!.deps.auth.provisionUser('cli@example.com');
+    const artifact = await curio!.deps.repo.findArtifactBySlug(slug);
+    const pending = (await curio!.deps.repo.listPendingActionsForUser(owner.id)).find(
+      (action) =>
+        action.kind === 'share' &&
+        action.artifactId === artifact!.id &&
+        (action.payload.emails as string[] | undefined)?.includes('cli-flag-unlimited@example.com'),
+    );
+    expect(pending?.payload).toMatchObject({ expires_in_hours: null, expires_at: null, never_expires: true });
+
+    const conflict = await runCli(
+      ['share', slug, '--email', 'cli-conflict@example.com', '--unlimited', '--expires-in-hours', '24'],
+      env,
+    );
+    expect(conflict.code).toBe(1);
+    expect(conflict.stderr).toContain('Pass at most one of --unlimited, --expires-in-hours, or --expires-at.');
+    expect(conflict.stdout).toBe('');
+  }, 60_000);
+
   it('keeps skills/curio/SKILL.md in sync with packages/curio-mcp/SKILL.md', async () => {
     const [pkgSkill, repoSkill] = await Promise.all([
       readFile(new URL('../SKILL.md', import.meta.url), 'utf8'),

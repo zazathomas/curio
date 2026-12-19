@@ -9,7 +9,7 @@
  *   npx -y curio-mcp login [--url <url>] [--device] [--scope "..."] [--artifact-scope slug]
  *   npx -y curio-mcp list [--scope mine|shared|public|session|folder] [--query q] [--json]
  *   npx -y curio-mcp get <slug> [--version N] [--out file] [--json]
- *   npx -y curio-mcp share <slug> --email <addr> [--role viewer|contributor|editor] [--json]
+ *   npx -y curio-mcp share <slug> --email <addr> [--role viewer|contributor|editor] [--unlimited | --expires-in-hours <hours> | --expires-at <iso>] [--json]
  *   npx -y curio-mcp export <slug> --out <file> [--history] [--comments] [--json]
  *   npx -y curio-mcp import <file> [--json]
  *   npx -y curio-mcp doctor [--url <url>] [--json]
@@ -38,7 +38,7 @@ Usage:
   curio-mcp doctor [--url <url>] [--json]
   curio-mcp list [--url <url>] [--token <token>] [--scope mine|shared|public|session|folder] [--query <text>] [--type <mime>] [--json]
   curio-mcp get <slug> [--url <url>] [--token <token>] [--version N] [--out <file>] [--json]
-  curio-mcp share <slug> --email <addr> [--role viewer|contributor|editor] [--json]
+  curio-mcp share <slug> --email <addr> [--role viewer|contributor|editor] [--unlimited | --expires-in-hours <hours> | --expires-at <iso>] [--json]
   curio-mcp export <slug> --out <file> [--history] [--comments] [--json]
   curio-mcp import <file> [--json]
   curio-mcp whoami [--url <url>] [--token <token>] [--json]
@@ -67,10 +67,12 @@ const VALUE_FLAGS = new Set([
   'out',
   'email',
   'role',
+  'expires-in-hours',
+  'expires-at',
 ]);
 
 // Flags that never take a value, so `curio export --history <slug>` cannot consume the slug.
-const BOOLEAN_FLAGS = new Set(['json', 'history', 'comments', 'device']);
+const BOOLEAN_FLAGS = new Set(['json', 'history', 'comments', 'device', 'unlimited']);
 
 /**
  * Accepted flags per command, in help order. Anything else is a usage error instead of a
@@ -81,7 +83,7 @@ const COMMAND_FLAGS: Record<string, readonly string[]> = {
   logout: [],
   list: ['url', 'token', 'scope', 'query', 'type', 'limit', 'json'],
   get: ['url', 'token', 'version', 'out', 'json'],
-  share: ['url', 'token', 'email', 'role', 'json'],
+  share: ['url', 'token', 'email', 'role', 'unlimited', 'expires-in-hours', 'expires-at', 'json'],
   export: ['url', 'token', 'out', 'history', 'comments', 'json'],
   import: ['url', 'token', 'json'],
   doctor: ['url', 'token', 'json'],
@@ -237,7 +239,17 @@ async function runCommand(argv: string[]): Promise<number> {
     }
     case 'share': {
       const slug = args.positionals[0];
-      if (!slug) throw new CliAuthError('Usage: curio share <slug> --email <addr> [--role viewer] [--json]');
+      if (!slug) {
+        throw new CliAuthError(
+          'Usage: curio share <slug> --email <addr> [--role viewer] [--unlimited | --expires-in-hours <hours> | --expires-at <iso>] [--json]',
+        );
+      }
+      const unlimited = args.flags.get('unlimited') === true;
+      const expiresInHours = positiveIntFlag(args, 'expires-in-hours');
+      const expiresAt = stringFlag(args, 'expires-at');
+      if ([unlimited, expiresInHours !== undefined, expiresAt !== undefined].filter(Boolean).length > 1) {
+        throw new CliAuthError('Pass at most one of --unlimited, --expires-in-hours, or --expires-at.');
+      }
       const emails: string[] = [];
       for (const [name, value] of args.flags) {
         if (name === 'email' && typeof value === 'string') emails.push(value);
@@ -246,6 +258,9 @@ async function runCommand(argv: string[]): Promise<number> {
         await runShare(slug, {
           emails,
           ...(stringFlag(args, 'role') ? { role: stringFlag(args, 'role') } : {}),
+          ...(unlimited ? { unlimited: true } : {}),
+          ...(expiresInHours !== undefined ? { expiresInHours } : {}),
+          ...(expiresAt !== undefined ? { expiresAt } : {}),
           json: args.flags.get('json') === true,
           credentials: credentialsFrom(args),
         }),

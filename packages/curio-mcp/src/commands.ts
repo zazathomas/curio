@@ -119,15 +119,36 @@ export async function runGet(
 
 export async function runShare(
   slug: string,
-  options: { email?: string; emails?: string[]; role?: string; json?: boolean; credentials?: ApiCredentials },
+  options: {
+    email?: string;
+    emails?: string[];
+    role?: string;
+    unlimited?: boolean;
+    expiresInHours?: number;
+    expiresAt?: string | null;
+    json?: boolean;
+    credentials?: ApiCredentials;
+  },
 ): Promise<string> {
   const emails = [...(options.email ? [options.email] : []), ...(options.emails ?? [])]
     .map((value) => value.trim().toLowerCase())
     .filter((value) => value.length > 0);
   if (emails.length === 0) throw new Error('Provide at least one --email address.');
+  const expiryOptions = [
+    options.unlimited === true,
+    options.expiresInHours !== undefined,
+    options.expiresAt !== undefined,
+  ].filter(Boolean).length;
+  if (expiryOptions > 1) {
+    throw new Error('Pass at most one of --unlimited, --expires-in-hours, or --expires-at.');
+  }
+  const body: Record<string, unknown> = { emails, role: options.role ?? 'viewer' };
+  if (options.unlimited === true || options.expiresAt === null) body.expires_at = null;
+  else if (options.expiresInHours !== undefined) body.expires_in_hours = options.expiresInHours;
+  else if (typeof options.expiresAt === 'string') body.expires_at = options.expiresAt;
   const result = await apiRequest<ShareResult>(
     `/api/v1/artifacts/${encodeURIComponent(slug)}/share`,
-    { method: 'POST', body: { emails, role: options.role ?? 'viewer' } },
+    { method: 'POST', body },
     options.credentials,
   );
   if (options.json) return `${JSON.stringify(result, null, 2)}\n`;
