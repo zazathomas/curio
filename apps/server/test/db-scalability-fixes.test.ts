@@ -368,13 +368,11 @@ describe('Lane 2 DB & Scalability fixes', () => {
       updated_at: Date.now(),
       author_via: 'agent',
     });
-    await new Promise((r) => setTimeout(r, 40));
-    expect(await collabB.currentContent(artifact)).toContain('Remote Pod Update');
+    await expect.poll(() => collabB.currentContent(artifact), { timeout: 2_000, interval: 20 }).toContain('Remote Pod Update');
 
     // Disconnecting the last client flushes and evicts the room after roomEvictMs.
     collabB.handleClose(connB);
-    await new Promise((r) => setTimeout(r, 80));
-    expect(collabB.roomFor(artifact.id)).toBeNull();
+    await expect.poll(() => collabB.roomFor(artifact.id), { timeout: 2_000, interval: 20 }).toBeNull();
 
     // Persisted collab_state still contains the synced update on reload.
     const blob = await harness.repo.getCollabState(artifact.id);
