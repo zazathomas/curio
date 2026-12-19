@@ -18,14 +18,16 @@ export interface ShareDialogProps {
 }
 
 /**
- * Access-duration presets offered by the JIT grant selector (M23). The first preset sends no JIT
- * window, so `SharingService.grantExpiry` falls back to the workspace invite window
+ * Access-duration presets offered by the JIT grant selector (M23). The `'none'` preset sends no
+ * JIT window, so `SharingService.grantExpiry` falls back to the workspace invite window
  * (`INVITE_EXPIRY_DAYS`, 30 days unless an operator changes it) and the new grant immediately
  * shows an `EXPIRES IN 29D` badge, so the preset must name that window rather than claim the
- * invitation never lapses.
+ * invitation never lapses. The `'unlimited'` preset sends an explicit `expires_at: null`, which
+ * clears any prior deadline (or creates a grant that never lapses).
  */
 const DURATIONS = [
   { id: 'none', label: 'Standard invite window', hours: null },
+  { id: 'unlimited', label: 'Unlimited', hours: null },
   { id: '24h', label: '24 hours', hours: 24 },
   { id: '7d', label: '7 days', hours: 24 * 7 },
   { id: '30d', label: '30 days', hours: 24 * 30 },
@@ -257,12 +259,14 @@ export function ShareDialog({ artifact, onClose }: ShareDialogProps) {
     setNotice(null);
     try {
       const preset = DURATIONS.find((option) => option.id === duration);
-      const expiry =
-        preset && preset.hours !== null
-          ? { expires_in_hours: preset.hours }
-          : duration === 'custom'
-            ? { expires_at: customExpiryIso(customExpiry) }
-            : {};
+      const expiry: { expires_in_hours?: number | null; expires_at?: string | null } =
+        duration === 'unlimited'
+          ? { expires_at: null }
+          : preset && preset.hours !== null
+            ? { expires_in_hours: preset.hours }
+            : duration === 'custom'
+              ? { expires_at: customExpiryIso(customExpiry) }
+              : {};
       if (duration === 'custom' && !expiry.expires_at) {
         setError('Pick a future date and time for the custom access window.');
         return;
@@ -288,11 +292,13 @@ export function ShareDialog({ artifact, onClose }: ShareDialogProps) {
               ? ' A sign-in link was emailed.'
               : '';
         setNotice(
-          (preset && preset.hours !== null
-            ? `Invitation ${status === 'updated' ? 'updated' : 'sent'} with access for ${preset.label.toLowerCase()}.`
-            : status === 'updated'
-              ? 'Invitation updated.'
-              : 'Invitation sent.') + how,
+          (duration === 'unlimited'
+            ? `Invitation ${status === 'updated' ? 'updated' : 'sent'} with unlimited access.`
+            : preset && preset.hours !== null
+              ? `Invitation ${status === 'updated' ? 'updated' : 'sent'} with access for ${preset.label.toLowerCase()}.`
+              : status === 'updated'
+                ? 'Invitation updated.'
+                : 'Invitation sent.') + how,
         );
       }
       setEmail('');
