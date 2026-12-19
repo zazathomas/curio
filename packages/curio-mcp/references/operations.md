@@ -4,12 +4,18 @@ Check the connection's live tool schemas for scopes and fields. Substitute real 
 
 ## Sharing & governance
 
-- Inspect grants/locks with `curio_sharing`. Grant access with `curio_share` (`emails` and/or `groups`; roles `viewer`, `contributor`, `editor`; optional `expires_in_hours` 1–8760 or future ISO `expires_at`). Always omit `delivery`—the server chooses magic link or SSO. Check whether the result is active or `pending_confirmation` before telling anyone they have access.
+- Inspect grants/locks with `curio_sharing`. Grant access with `curio_share` (`emails` and/or `groups`; roles `viewer`, `contributor`, `editor`; optional `expires_in_hours` 1–8760, future ISO `expires_at`, or explicit `null` for `expires_at` or `expires_in_hours` for unlimited (non-expiring) access; the two expiry fields stay mutually exclusive). Omitting both uses the standard invite window (`INVITE_EXPIRY_DAYS`); explicit `null` also clears expiry when updating an existing grant. Always omit `delivery`—the server chooses magic link or SSO. Check whether the result is active or `pending_confirmation` before telling anyone they have access. The CLI `curio-mcp share` accepts `--expires-in-hours`, `--expires-at`, and `--unlimited`.
 
 **`curio_share` arguments:**
 
 ```json
 {"artifact":"quiet-harbor-4f2a","emails":["reviewer@example.com"],"role":"viewer","expires_in_hours":24}
+```
+
+For a grant that never expires, pass explicit `null` instead of a duration or date:
+
+```json
+{"artifact":"quiet-harbor-4f2a","emails":["partner@example.com"],"role":"viewer","expires_at":null}
 ```
 
 - Remove grants with `curio_revoke`. Change owner settings (`public`, `agent_share_lock`, `forking_disabled`, `max_versions`) with `curio_set_governance`. Proposal lock is browser-only. Soft-delete with `curio_delete`. Never approve pending confirmations on the user's behalf.
