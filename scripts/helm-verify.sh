@@ -74,6 +74,24 @@ if helm template "${RELEASE}" "${CHART}" \
   exit 1
 fi
 
+# The inspection queue must be shared through persistence; pod-local emptyDir cannot.
+if helm template "${RELEASE}" "${CHART}" \
+  --set inspectionWorker.enabled=true \
+  --set persistence.enabled=false >/dev/null 2>&1; then
+  echo "[helm-verify] inspection worker must require persistence.enabled=true" >&2
+  exit 1
+fi
+
+# Queue paths must match the shared inspection-queue subPath on /data.
+for bad_queue in /data/other-queue /tmp/inspection-queue /data/export-queue; do
+  if helm template "${RELEASE}" "${CHART}" \
+    --set inspectionWorker.enabled=true \
+    --set "inspectionWorker.queueDir=${bad_queue}" >/dev/null 2>&1; then
+    echo "[helm-verify] inspection worker must reject mismatched queueDir ${bad_queue}" >&2
+    exit 1
+  fi
+done
+
 # Extract a single rendered manifest by its Helm source comment.
 extract_manifest() {
   local file="$1"
@@ -121,6 +139,12 @@ inspect_require "${inspect_deploy}" 'medium: Memory'
 inspect_require "${inspect_deploy}" 'sizeLimit:'
 inspect_require "${inspect_deploy}" 'subPath: inspection-queue'
 inspect_require "${inspect_deploy}" 'INSPECTION_NO_NETWORK'
+inspect_require "${inspect_deploy}" '- /data/inspection-queue'
+inspect_require "${inspect_deploy}" 'claimName:'
+if ! grep -q 'INSPECTION_QUEUE_DIR: "/data/inspection-queue"' /tmp/curio-helm-full.yaml; then
+  echo "[helm-verify] server must use the shared /data/inspection-queue path" >&2
+  exit 1
+fi
 inspect_forbid "${inspect_deploy}" 'serviceAccountName:'
 inspect_forbid "${inspect_deploy}" 'envFrom:'
 inspect_forbid "${inspect_deploy}" 'secretKeyRef:'

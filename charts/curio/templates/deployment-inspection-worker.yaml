@@ -2,6 +2,12 @@
 {{- if not .Values.inspectionWorker.networkPolicy.enabled }}
 {{- fail "inspectionWorker.networkPolicy.enabled must remain true: the inspection worker renders untrusted content and requires a deny-all NetworkPolicy." }}
 {{- end }}
+{{- if not .Values.persistence.enabled }}
+{{- fail "inspectionWorker.enabled requires persistence.enabled=true so the server and inspection worker share the queue volume; pod-local emptyDir cannot share jobs." }}
+{{- end }}
+{{- if ne (.Values.inspectionWorker.queueDir | default "" | trimSuffix "/") "/data/inspection-queue" }}
+{{- fail "inspectionWorker.queueDir must be /data/inspection-queue so it matches the shared inspection-queue subPath on the /data volume." }}
+{{- end }}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -79,12 +85,8 @@ spec:
       {{- end }}
       volumes:
         - name: data
-          {{- if .Values.persistence.enabled }}
           persistentVolumeClaim:
             claimName: {{ include "curio.fullname" . }}-data
-          {{- else }}
-          emptyDir: {}
-          {{- end }}
         - name: tmp
           emptyDir:
             medium: Memory
