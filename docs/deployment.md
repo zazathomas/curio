@@ -346,7 +346,8 @@ Validate chart templates and security assertions locally anytime with `./scripts
 
 - A persistent shared volume mounted at `/data` on both server and worker (Compose named volume `curio-inspection-queue`; Helm requires `persistence.enabled=true` and `inspectionWorker.queueDir: /data/inspection-queue`).
 - A host kernel/container runtime that allows **unprivileged user namespaces** for Chromium's non-root sandbox. Hosts that do not (or a missing Chromium binary) fail closed with `isolation_unavailable` or `inspector_unavailable`; Curio never falls back to `--no-sandbox` or a privileged container.
-- The baked image contains Chromium at `/usr/bin/chromium` and the inspection worker at `/app/inspection-worker/dist/index.js`.
+- The baked image contains Chromium at `/usr/bin/chromium` (with `chromium-sandbox`) and the inspection worker at `/app/inspection-worker/dist/index.js`.
+- Docker Compose mounts the default-deny seccomp profile in [`docker/inspection-seccomp.json`](../docker/inspection-seccomp.json). It is derived from Docker Engine/Moby's default seccomp profile ([`profiles/seccomp/default.json`](https://github.com/moby/moby/blob/master/profiles/seccomp/default.json), Apache-2.0), with narrow additional allow rules for the syscalls Chromium's unprivileged user-namespace sandbox uses (`clone`, `unshare`, and `chroot`). Everything not listed remains `SCMP_ACT_ERRNO`; `clone3` returns `ENOSYS` so Chromium falls back to `clone`. Keep this profile default-deny and never replace it with `seccomp=unconfined`.
 - Migration `0044_automated_inspection_summaries` (additive, SQLite and Postgres) runs automatically at startup for the summary schema.
 
 ### Enable with Docker Compose
@@ -379,7 +380,13 @@ helm upgrade --install curio charts/curio --namespace curio \
 kubectl -n curio rollout status deploy/curio-inspection-worker
 ```
 
-The chart creates a dedicated Deployment with no ServiceAccount token, no Secret/ConfigMap environment, and an always-on deny-all NetworkPolicy. The server ConfigMap sets `INSPECTION_ENABLED=true`. Optional automatic post-publish inspection is configured on the server with `INSPECTION_AUTO_PUBLISH=true` and `INSPECTION_STORE_SUMMARIES=true` (for example via `extraEnv`; the server refuses auto-publish without summary storage). Auto-publish is not enabled by the chart defaults.
+The chart creates a dedicated Deployment with no ServiceAccount token, no Secret/ConfigMap environment, and an always-on deny-all NetworkPolicy. It runs as UID/GID 1000 with `privileged: false`, `allowPrivilegeEscalation: false`, all capabilities dropped, a read-only root filesystem, and `seccompProfile.type: RuntimeDefault`. The server ConfigMap sets `INSPECTION_ENABLED=true`. Optional automatic post-publish inspection is configured on the server with `INSPECTION_AUTO_PUBLISH=true` and `INSPECTION_STORE_SUMMARIES=true` (for example via `extraEnv`; the server refuses auto-publish without summary storage). Auto-publish is not enabled by the chart defaults.
+
+Helm user-namespace prerequisites:
+
+- Every node that can schedule the inspection worker must run a kernel and CRI/container runtime that permits **unprivileged user namespaces** for UID 1000. Chromium's non-root sandbox creates a user namespace and then `chroot`s inside it; it needs the node's seccomp policy to allow `clone`/`unshare`/`chroot` and must not be blocked by host policy such as Debian/Ubuntu's `kernel.unprivileged_userns_clone=0` or AppArmor's `kernel.apparmor_restrict_unprivileged_userns` restriction.
+- The chart relies on `RuntimeDefault` seccomp, which must not narrow those namespace syscalls further. On clusters using pod user namespaces or a dedicated runtime class, schedule the worker on nodes/runtimes that support nested unprivileged user namespaces (for example a runtime configured with `hostUsers: false` support where applicable) and verify the capture path on that node.
+- Nodes that cannot satisfy these prerequisites fail closed with `isolation_unavailable`; do not work around it with `--no-sandbox`, `privileged: true`, or `seccompProfile.type: Unconfined`.
 
 ### Verify, disable and clean up
 

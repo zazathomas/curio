@@ -41,6 +41,12 @@ if ! node -e '
   exit 1
 fi
 
+# Bootstrap the workspace dependency links for the inspection worker from the frozen
+# lockfile (prefer the local pnpm store) so later typecheck/test gates see sharp and
+# playwright-core in this checkout even when only the root install ran elsewhere.
+echo "inspection smoke: bootstrapping @curio/inspection-worker workspace dependencies"
+(cd "$REPO_ROOT" && pnpm install --frozen-lockfile --prefer-offline --filter @curio/inspection-worker...)
+
 if [[ "${INSPECTION_SMOKE_SKIP_BUILD:-0}" != "1" ]]; then
   echo "inspection smoke: building ${IMAGE}"
   docker build -t "$IMAGE" "$REPO_ROOT"
