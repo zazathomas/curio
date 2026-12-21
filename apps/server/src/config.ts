@@ -266,6 +266,18 @@ const envSchema = z.object({
    */
   ARTIFACT_CHECKS_ENABLED: boolFromEnv(true),
   /**
+   * Visual inspection (`curio_inspect`, Phase 5): opt-in, off by default. The worker runs
+   * out-of-process over a private queue volume; the server never launches a browser.
+   */
+  INSPECTION_ENABLED: boolFromEnv(false),
+  INSPECTION_QUEUE_DIR: z
+    .string()
+    .optional()
+    .transform((value) => (value && value.trim() ? value.trim() : '/data/inspection-queue')),
+  INSPECTION_AUTO_PUBLISH: boolFromEnv(false),
+  /** Retain sanitized automated inspection summaries; required before auto-publish is allowed. */
+  INSPECTION_STORE_SUMMARIES: boolFromEnv(false),
+  /**
    * Interval between SSE keepalive frames on artifact and agent-inbox streams.
    * Default 10 s stays safely under common ~15-16 s CDN/proxy idle cutoffs while keeping
    * overhead negligible; bounded to [5 s, 60 s] to prevent misconfiguration floods.
@@ -350,6 +362,12 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
   if (values.EMBED_FRAME_ANCESTORS.some((entry) => entry === '*')) {
     throw new Error(
       'EMBED_FRAME_ANCESTORS must list explicit origins (https://docs.example.com); a wildcard would let any site frame public artifacts.',
+    );
+  }
+
+  if (values.INSPECTION_AUTO_PUBLISH && !values.INSPECTION_STORE_SUMMARIES) {
+    throw new Error(
+      'INSPECTION_AUTO_PUBLISH=true requires INSPECTION_STORE_SUMMARIES=true so automated inspections retain only sanitized summaries.',
     );
   }
 
