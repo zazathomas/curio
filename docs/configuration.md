@@ -11,6 +11,7 @@ Every environment variable the Curio server reads, grouped by area, with the def
 - [Email](#email)
 - [Policy & Governance](#policy--governance)
 - [Rendering & Capabilities](#rendering--capabilities)
+- [Visual Inspection](#visual-inspection)
 - [Limits](#limits)
 - [Collaboration & Comments](#collaboration--comments)
 - [Assets & Object Storage](#assets--object-storage)
@@ -124,6 +125,19 @@ Production magic-link and hybrid modes require SMTP. Without SMTP, Curio writes 
 | `ARTIFACT_CHECKS_ENABLED` | `true` | Version-specific desktop/mobile browser checks in the reviewer's browser, proposal-scoped startup checks on staged HTML/React proposals, and their `curio_checks_*_total` / `curio_proposals_*_total` measurements. `false` hides the surface, answers every submission with `422 checks_disabled`, and pauses the measurements (Helm: `config.artifactChecksEnabled`). See [Review Measurements](monitoring.md#review-measurements). |
 | `ELICITATION_CLIENT_ALLOWLIST` | unset (any host) | MCP `clientInfo.name`s allowed to answer HL-2 confirmations inline through elicitation. |
 | `ELICITATION_TIMEOUT_MS` | `5000` | How long an inline elicitation waits before falling back to the queued approval. |
+
+## Visual Inspection
+
+Visual inspection is an opt-in, offline Chromium pipeline (`curio_inspect`) that is **disabled by default**. The server never launches a browser: it publishes bounded render packages to a private queue volume consumed by a separate, no-network inspection worker. See [Deployment: Opt-in visual inspection worker](deployment.md#opt-in-visual-inspection-worker).
+
+| Variable | Default | Purpose |
+|---|---|---|
+| `INSPECTION_ENABLED` | `false` | Master switch for `curio_inspect`, `include_inspection` summary reads and automatic inspection. When `false`, `curio_inspect` is hidden from `tools/list` and calls fail closed with `worker_unavailable`; existing client tools and deployment defaults are unchanged. Helm: `inspectionWorker.enabled`. |
+| `INSPECTION_QUEUE_DIR` | `/data/inspection-queue` | Private shared queue directory (`inbox/`, `processing/`, `outbox/`) between the server and the offline worker. The Helm chart requires `/data/inspection-queue` on the shared persistent `/data` volume. |
+| `INSPECTION_AUTO_PUBLISH` | `false` | Optionally run a fixed desktop + mobile inspection after each publish of an inspectable artifact. Requires `INSPECTION_ENABLED=true` and `INSPECTION_STORE_SUMMARIES=true`. Automatic runs never change checks, shares, proposal outcomes or publication results. |
+| `INSPECTION_STORE_SUMMARIES` | `false` | Retain sanitized, content-free automated summaries (enums, bounded counts and SHA-256 digests only) for exact published versions. Up to 4 summaries per `(artifact, version, content_sha256)` are kept for 30 days; expired claims/summaries are swept. |
+
+Inspection requests are bounded: at most 4 captures total across viewports (including segmented tiles and comparison composites), 10 interaction steps, 4 MiB of decoded images per result, 10 MiB of draft/bundle source, 50 bundle files, a 20 s deadline (minimum 50 ms per fanned-out job) and a 10 MiB MCP response envelope. Queue admission is capped at 32 jobs / 128 MiB globally (per process), 8 in-flight jobs per user and 4 per credential, with `429`/`503` and `Retry-After` when busy. See [Visual inspection](agents.md#visual-inspection-curio_inspect).
 
 ## Limits
 

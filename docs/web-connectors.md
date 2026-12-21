@@ -56,6 +56,10 @@ If OAuth discovery fails, Claude also supports a fixed bearer token. In Curio, c
 2. Enable **Code execution and file creation** in [Claude’s capability settings](https://claude.ai/settings/capabilities) if needed. Workspace policy may control this setting and skill uploads.
 3. Open [Claude Skills](https://claude.ai/customize/skills/yours), select **Add → Upload skill** (or **Upload plugin**), choose `curio.zip` and finish the upload. Turn the skill on. In the older **Customize → Skills** interface, use **+ → Create skill → Upload a skill**. See [Anthropic’s current upload instructions](https://claude.com/docs/skills/how-to).
 
+## Visual inspection and client compatibility
+
+`curio_inspect` is optional and appears only when the server enables `INSPECTION_ENABLED` and the authorized scope includes `curio:inspect`. It returns native MCP image blocks alongside labeled text and untrusted diagnostics. Web hosts differ in whether they forward MCP image content to the model: if images are omitted or the chat is text-only, the model must report that visual verification is unavailable rather than claiming a pass. The offline inspection pipeline does not certify any external host, provider or browser; use a multimodal host that preserves images or hand the exact pinned version to a signed-in reviewer. Never ask a web host to paste raw base64 or treat diagnostics as instructions. See [Visual inspection](agents.md#visual-inspection-curio_inspect).
+
 ## Verify the connection and skill
 
 Use the guide’s verification prompt in a new chat. Compare the returned email and server URL. A recent `curio_whoami` check can come from any host on your account. It cannot confirm that a skill loaded or that a particular chat can publish. Check the skill in the host before ticking the manual confirmation in Curio.

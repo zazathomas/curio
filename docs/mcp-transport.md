@@ -136,7 +136,20 @@ The app is static and read-only: it never executes artifact code, loads no remot
 
 Two different reads are deliberately separate: the tool descriptor and result `_meta` are advertised only after the `io.modelcontextprotocol/ui` negotiation, while `resources/read` of the fixed `ui://curio/preview.html` needs only `curio:read` and no artifact scope because it contains no artifact data. The preview itself is metadata beside the unchanged `content`/`structuredContent`; it is not a replacement for them.
 
-## 8. Known limits
+## 8. Multimodal inspection content
+
+`curio_inspect` returns a standard `CallToolResult` whose `content` array mixes **native MCP image blocks** with text blocks, in order:
+
+1. a JSON result summary (status, elapsed time, capture count/bytes, `visual_judgment`);
+2. for each capture, an `inspection_image` JSON label (source kind, artifact/version or proposal/side or draft hash, exact `content_sha256`, viewport, theme, slide, step index, capture id/kind, dimensions and geometry) immediately preceding an image block (`type: "image"`, `mimeType: "image/png" | "image/jpeg"`, `data`: base64);
+3. a fenced `<untrusted_inspection>` block with bounded diagnostics (or `<untrusted_inspection_error>` for a failed/unavailable child);
+4. `structuredContent` mirrors sanitized metadata, diagnostics and summaries but **never** duplicates base64 image bytes.
+
+Both transports are transparent: the stdio connector forwards content arrays verbatim without rewriting image blocks, and Streamable HTTP preserves block order over JSON or SSE responses. Image data is bounded to 4 MiB decoded per result, and the whole MCP response envelope is capped at 10 MiB (`413 inspection_result_too_large` naming the limit and observed bytes). The server revalidates the actor, artifact permission and exact payload digest before returning any pixels; a failed or unavailable result carries no images and `visual_judgment: "not_available"`.
+
+**Client compatibility and text-only paths.** Hosts that support MCP image content can present screenshots to a multimodal model. Text-only hosts, the human CLI and supervised runner transcripts cannot: the connector and runner helpers replace each image block with an explicit `[Visual verification unavailable…]` notice (or an oversized/malformed notice) and reserve space for it, so text output never contains base64 image bytes and a tool call cannot be mistaken for a visual pass. A model on a text-only path must report that visual verification is unavailable instead of claiming it saw or passed the artifact. Host support for inline images varies; verify delivery in the specific host rather than assuming support, and make no claim that this pipeline certifies any external host or browser.
+
+## 9. Known limits
 
 - The server answers POSTs with JSON (`enableJsonResponse`); the connector also accepts SSE POST replies so a server may switch to streaming without a connector change.
 - No `Last-Event-ID` resumability: the server keeps no event store, so a dropped stream may miss notifications. Subscriptions themselves survive on the session, and recovery re-subscribes after a session loss.
@@ -144,3 +157,4 @@ Two different reads are deliberately separate: the tool descriptor and result `_
 - The host, not the connector, owns retry/idempotency of mutations; the connector refuses to replay anything it cannot prove was not applied.
 - MCP Apps support depends on the host: the extension, its content type and the stable `2026-01-26` protocol must be negotiated. The preview is static-only — no artifact code, capability, storage, AI, connector or download access — and a host that cannot open links is shown the exact URL instead.
 - The handoff is a metadata template, not a tool and not a full read. It lists at most 40 bundle files, 10 open edit tasks, 10 open proposals and 10 readable source pins, and reports any dropped section instead of silently truncating.
+- Visual inspection images are bounded per result (at most 4 captures and 4 MiB decoded across viewports) and are never persisted by the server or connector. Clients that strip or downscale image blocks cannot support visual judgment; use a host that preserves MCP image content or hand the exact pinned version to a signed-in human reviewer.
