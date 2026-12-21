@@ -48,8 +48,26 @@ export interface McpDeps {
   logger: Logger;
 }
 
-/** Text + structured payload; structurally a `CallToolResult` from the MCP SDK. */
-export type McpToolResult = CallToolResult & { content: { type: 'text'; text: string }[] };
+/** One text content block emitted by legacy/structured tools. */
+export interface McpTextContent {
+  type: 'text';
+  text: string;
+}
+
+/** One native MCP image block (base64 data, bounded by the inspection contract). */
+export interface McpImageContent {
+  type: 'image';
+  data: string;
+  mimeType: string;
+}
+
+export type McpContentBlock = McpTextContent | McpImageContent;
+
+/** Unified tool result envelope: dispatch/handlers may return text or mixed text/image blocks. */
+export type McpToolResult = CallToolResult & { content: McpContentBlock[] };
+
+/** Text-only result shape for helpers and legacy/Apps projections that require text blocks. */
+export type McpTextToolResult = CallToolResult & { content: McpTextContent[] };
 
 export type McpToolName = CurioTool;
 

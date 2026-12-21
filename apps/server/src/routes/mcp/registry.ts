@@ -25,7 +25,7 @@ import {
 import type { Actor } from '../../context.js';
 import { ServiceError } from '../../services/errors.js';
 import { MCP_APP_RESOURCE_URI } from '../../services/mcpApp.js';
-import type { McpToolName, McpToolResult } from './contracts.js';
+import type { McpTextToolResult, McpToolName } from './contracts.js';
 import { failure } from './results.js';
 import { slugFrom } from './uri.js';
 import { CURIO_GET_DISCOVERY_SCHEMA } from './tools/curioGet.js';
@@ -840,10 +840,10 @@ export function artifactScopeFailure(
   actor: Actor,
   name: McpToolName,
   args: Record<string, unknown>,
-): McpToolResult | null {
+): McpTextToolResult | null {
   const allowed = actor.artifactScope;
   if (!allowed) return null;
-  const violation = (message: string): McpToolResult =>
+  const violation = (message: string): McpTextToolResult =>
     failure(new ServiceError(403, 'artifact_scope_violation', message, { allowed }));
   if (ARTIFACT_MINTING_TOOLS.has(name)) {
     return violation('This token is limited to specific artifacts and cannot create new ones.');

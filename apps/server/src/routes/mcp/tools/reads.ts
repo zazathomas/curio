@@ -22,7 +22,7 @@ import { boundedResult, fenceUntrustedJson, ok, untrusted } from '../results.js'
 import { parseCurioGetArguments } from './curioGet.js';
 import { VENDORED_LIBRARIES, visibleToolNames } from '../registry.js';
 import { slugFrom } from '../uri.js';
-import type { McpToolName, McpToolResult, ToolHandler } from '../contracts.js';
+import type { McpTextToolResult, McpToolName, ToolHandler } from '../contracts.js';
 
 export const readHandlers: Partial<Record<McpToolName, ToolHandler>> = {
   async curio_get(ctx, args) {
@@ -103,7 +103,7 @@ export const readHandlers: Partial<Record<McpToolName, ToolHandler>> = {
     // The legacy `content`/`structuredContent` fields are never altered; preview data
     // lives in `_meta` and is pinned to the exact version returned by this call.
     const includePreviewText = input.includeContent;
-    const withPreview = (result: McpToolResult, includeText: boolean): McpToolResult =>
+    const withPreview = (result: McpTextToolResult, includeText: boolean): McpTextToolResult =>
       appHost
         ? attachAppPreview(result, normalizedView, ctx.deps.config.baseUrl, { includeText })
         : result;

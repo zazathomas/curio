@@ -19,11 +19,7 @@ import {
 } from '@curio/shared';
 import { ServiceError } from '../../../services/errors.js';
 import { fenceUntrustedJson } from '../results.js';
-import type { McpToolName, McpToolResult, ToolHandler } from '../contracts.js';
-
-type InspectContentBlock =
-  | { type: 'text'; text: string }
-  | { type: 'image'; data: string; mimeType: string };
+import type { McpContentBlock, McpToolName, McpToolResult, ToolHandler } from '../contracts.js';
 
 /** Hard ceiling for one MCP inspection response (well below the 12 MiB JSON-RPC body cap). */
 export const MAX_MCP_INSPECT_RESPONSE_BYTES = 10 * 1024 * 1024;
@@ -113,11 +109,8 @@ function imageLabel(result: InspectResult, capture: InspectCapture, index: numbe
   };
 }
 
-export function formatInspectResult(result: InspectCombinedResult): {
-  content: InspectContentBlock[];
-  structuredContent: Record<string, unknown>;
-} {
-  const content: InspectContentBlock[] = [];
+export function formatInspectResult(result: InspectCombinedResult): McpToolResult {
+  const content: McpContentBlock[] = [];
   const meta = {
     type: 'inspection_result',
     status: result.status,
@@ -279,6 +272,6 @@ export const inspectionHandlers: Partial<Record<McpToolName, ToolHandler>> = {
     const result = inspectCombinedResultSchema.parse(raw);
     assertResultBinding(request, result);
     // Multimodal image blocks are valid MCP CallToolResult content alongside text blocks.
-    return formatInspectResult(result) as unknown as McpToolResult;
+    return formatInspectResult(result);
   },
 };

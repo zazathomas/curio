@@ -14,9 +14,9 @@ import {
   projectBoundedRead,
   type BoundedReadParams,
 } from '../../services/boundedReads.js';
-import type { McpToolResult } from './contracts.js';
+import type { McpTextToolResult } from './contracts.js';
 
-export function ok(payload: Record<string, unknown>): McpToolResult {
+export function ok(payload: Record<string, unknown>): McpTextToolResult {
   return {
     content: [{ type: 'text', text: JSON.stringify(payload, null, 2) }],
     structuredContent: payload,
@@ -43,7 +43,7 @@ export function takeIdempotencyKey(args: Record<string, unknown>): {
  * Prompt-injection fencing (ST-6, CO-4): user-entered data returned to an agent is wrapped
  * in explicit untrusted-content delimiters so the model can tell data from instructions.
  */
-export function untrusted(kind: string, payload: unknown): McpToolResult {
+export function untrusted(kind: string, payload: unknown): McpTextToolResult {
   const structured: Record<string, unknown> =
     typeof payload === 'object' && payload !== null && !Array.isArray(payload)
       ? // SAFETY: the untrusted payload is always an object literal built in the route layer; the
@@ -78,7 +78,7 @@ export function boundedResult(
   params: BoundedReadParams,
   id: string | number,
   meta?: Record<string, unknown>,
-): McpToolResult {
+): McpTextToolResult {
   let observed = 0;
   for (let divisor = 1; divisor <= 256; divisor *= 2) {
     const projection = projectBoundedRead(view, params, divisor);
@@ -90,7 +90,7 @@ export function boundedResult(
       delete textMeta.connector_tools;
     }
     blocks.push(JSON.stringify(textMeta, null, 2));
-    const result: McpToolResult = {
+    const result: McpTextToolResult = {
       content: [{ type: 'text', text: blocks.join('\n') }],
       structuredContent: payload,
       ...(meta ? { _meta: meta } : {}),
@@ -131,7 +131,7 @@ export function formatZodIssues(issues: readonly z.ZodIssue[]): string {
   return parts.join('; ') || 'Invalid tool arguments.';
 }
 
-export function failure(error: unknown): McpToolResult {
+export function failure(error: unknown): McpTextToolResult {
   if (error instanceof z.ZodError) {
     const details = {
       error: 'validation_error',
