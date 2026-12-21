@@ -1,0 +1,24 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Interactive fixture</title>
+  <style>
+    html, body { margin: 0; background: #1d4ed8; }
+    #result { position: absolute; left: 20px; top: 120px; width: 80px; height: 80px; background: #1d4ed8; }
+  </style>
+</head>
+<body>
+  <label for="name">Name</label>
+  <input id="name" type="text">
+  <button id="go" type="button">Apply</button>
+  <div id="result"></div>
+  <script>
+    document.getElementById('go').addEventListener('click', () => {
+      const ok = document.getElementById('name').value === 'ada';
+      document.body.style.background = ok ? '#16a34a' : '#dc2626';
+      document.getElementById('result').style.background = ok ? '#16a34a' : '#dc2626';
+    });
+  </script>
+</body>
+</html>

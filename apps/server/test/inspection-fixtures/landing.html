@@ -1,0 +1,24 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Inspection integration fixture</title>
+  <style>
+    :root { --brand: #1d4ed8; }
+    html, body { margin: 0; padding: 0; background: #ffffff; }
+    #hero { position: absolute; inset: 0; background: var(--brand); }
+    #wide { position: absolute; left: 0; bottom: 0; width: 720px; height: 16px; background: #f59e0b; }
+    #marker { display: none; }
+  </style>
+</head>
+<body>
+  <main id="hero"></main>
+  <div id="wide"></div>
+  <div id="marker">INTEGRATION_SECRET_BODY_MARKER</div>
+  <img src="https://blocked.invalid/tracker.png" alt="remote tracker">
+  <script>
+    fetch('https://blocked.invalid/collect').catch(() => {});
+    document.getElementById('hero').setAttribute('data-ready', '1');
+  </script>
+</body>
+</html>

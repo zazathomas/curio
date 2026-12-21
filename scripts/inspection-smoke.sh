@@ -8,11 +8,13 @@ set -euo pipefail
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 IMAGE="${1:-curio:inspection-smoke}"
 NAME="curio-inspection-smoke-$$"
+VOLUME="${NAME}-queue"
 WORKDIR="$(mktemp -d)"
 JOB_ID="$(node -e 'process.stdout.write(crypto.randomUUID())')"
 
 cleanup() {
   docker rm -f "$NAME" >/dev/null 2>&1 || true
+  docker volume rm -f "$VOLUME" >/dev/null 2>&1 || true
   rm -rf "$WORKDIR"
 }
 trap cleanup EXIT
@@ -40,6 +42,11 @@ if [[ "$IMAGE_USER" != "1000:1000" ]]; then
   exit 1
 fi
 
+if ! docker run --rm --entrypoint test "$IMAGE" -f /app/inspection-worker/dist/index.js; then
+  echo "inspection smoke: final image is missing the packaged inspection worker entry" >&2
+  exit 1
+fi
+
 # Network namespace denial: even a direct fetch from the image must fail.
 docker run --rm --network none --entrypoint node "$IMAGE" -e '
   fetch("http://169.254.169.254/latest/meta-data/")
@@ -48,16 +55,11 @@ docker run --rm --network none --entrypoint node "$IMAGE" -e '
 ' || { echo "inspection smoke: container network was not denied" >&2; exit 1; }
 echo "inspection smoke: network denial ok"
 
-chmod 0777 "$WORKDIR"
-mkdir -p "$WORKDIR/inbox" "$WORKDIR/processing" "$WORKDIR/outbox"
-chmod 0777 "$WORKDIR/inbox" "$WORKDIR/processing" "$WORKDIR/outbox"
-
 # Synthetic fixture only: no private data, but it attempts an external request so a
 # captured result also proves the renderer never reached the network.
-node - "$WORKDIR" "$JOB_ID" <<'NODE'
+node - "$WORKDIR/job.json" "$JOB_ID" <<'NODE'
 const fs = require('node:fs');
-const path = require('node:path');
-const [workdir, jobId] = process.argv.slice(2);
+const [jobPath, jobId] = process.argv.slice(2);
 const html = `<!doctype html><html lang="en"><head><meta charset="utf-8"><style>
 html,body{margin:0;padding:0;background:#ffffff}
 #swatch{position:absolute;left:20px;top:20px;width:60px;height:60px;background:#ff0055}
@@ -80,11 +82,12 @@ const job = {
     deadline_ms: 15000,
   },
 };
-const tmp = path.join(workdir, 'inbox', `.${jobId}.job.json.tmp`);
-const final = path.join(workdir, 'inbox', `${jobId}.job.json`);
-fs.writeFileSync(tmp, JSON.stringify(job), 'utf8');
-fs.renameSync(tmp, final);
+fs.writeFileSync(jobPath, JSON.stringify(job), 'utf8');
 NODE
+
+# The queue lives on an isolated Docker volume initialized from the image's /data directory
+# (owned by the non-root worker user), never on a host bind mount with relaxed ownership.
+docker volume create "$VOLUME" >/dev/null
 
 docker run -d --name "$NAME" \
   --network none \
@@ -97,7 +100,7 @@ docker run -d --name "$NAME" \
   --cpus 1 \
   --tmpfs /tmp:size=256m,mode=1777 \
   --tmpfs /dev/shm:size=64m,mode=1777 \
-  -v "$WORKDIR:/data/inspection-queue" \
+  -v "$VOLUME:/data" \
   "$IMAGE" \
   node /app/inspection-worker/dist/index.js --queue /data/inspection-queue >/dev/null
 
@@ -108,6 +111,40 @@ if [[ "$INSPECT_FLAGS" != "false|none|true|[\"ALL\"]" ]]; then
   exit 1
 fi
 echo "inspection smoke: container hardening ok"
+
+INBOX_READY=0
+for _ in $(seq 1 60); do
+  if docker exec "$NAME" test -d /data/inspection-queue/inbox >/dev/null 2>&1; then
+    INBOX_READY=1
+    break
+  fi
+  sleep 0.2
+done
+if [[ "$INBOX_READY" != "1" ]]; then
+  echo "inspection smoke: worker did not initialize the private queue" >&2
+  docker logs "$NAME" 2>&1 | tail -20 >&2 || true
+  exit 1
+fi
+
+# The idle daemon must stay alive instead of exiting on an empty queue.
+sleep 0.6
+if [[ "$(docker inspect --format '{{.State.Running}}' "$NAME")" != "true" ]]; then
+  echo "inspection smoke: inspection worker exited while idle" >&2
+  docker logs "$NAME" 2>&1 | tail -20 >&2 || true
+  exit 1
+fi
+
+# Publish the job into the private volume as the worker user, atomically.
+docker exec -i "$NAME" node -e '
+  const fs = require("node:fs");
+  const path = require("node:path");
+  const jobId = process.argv[1];
+  const dir = "/data/inspection-queue/inbox";
+  const tmp = path.join(dir, `.${jobId}.job.json.tmp`);
+  const final = path.join(dir, `${jobId}.job.json`);
+  fs.writeFileSync(tmp, fs.readFileSync(0, "utf8"), { mode: 0o600 });
+  fs.renameSync(tmp, final);
+' "$JOB_ID" < "$WORKDIR/job.json"
 
 RESULT_PATH="/data/inspection-queue/outbox/${JOB_ID}.result.json"
 for _ in $(seq 1 120); do
