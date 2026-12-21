@@ -155,6 +155,35 @@ describe('config guards', () => {
     expect(warning).not.toMatch(/stdout/i);
   });
 
+  it('defaults visual inspection off with a dedicated queue path and gates auto-publish on summary storage', () => {
+    const defaults = loadConfig(base);
+    expect(defaults.INSPECTION_ENABLED).toBe(false);
+    expect(defaults.INSPECTION_AUTO_PUBLISH).toBe(false);
+    expect(defaults.INSPECTION_STORE_SUMMARIES).toBe(false);
+    expect(defaults.INSPECTION_QUEUE_DIR).toBe('/data/inspection-queue');
+
+    const configured = loadConfig({
+      ...base,
+      INSPECTION_ENABLED: 'true',
+      INSPECTION_QUEUE_DIR: ' /srv/curio/inspection-queue ',
+      INSPECTION_STORE_SUMMARIES: 'true',
+      INSPECTION_AUTO_PUBLISH: 'true',
+    });
+    expect(configured.INSPECTION_ENABLED).toBe(true);
+    expect(configured.INSPECTION_QUEUE_DIR).toBe('/srv/curio/inspection-queue');
+    expect(configured.INSPECTION_STORE_SUMMARIES).toBe(true);
+    expect(configured.INSPECTION_AUTO_PUBLISH).toBe(true);
+
+    // Blank queue dir falls back to the dedicated default path, like other optional dirs.
+    expect(loadConfig({ ...base, INSPECTION_QUEUE_DIR: '   ' }).INSPECTION_QUEUE_DIR).toBe(
+      '/data/inspection-queue',
+    );
+    // Auto-publish must never run without sanitized summary retention enabled.
+    expect(() =>
+      loadConfig({ ...base, INSPECTION_ENABLED: 'true', INSPECTION_AUTO_PUBLISH: 'true' }),
+    ).toThrow(/INSPECTION_STORE_SUMMARIES/);
+  });
+
   it('parses policy defaults and integer limits', () => {
     const config = loadConfig({
       ...base,
