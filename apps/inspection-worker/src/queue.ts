@@ -395,10 +395,12 @@ function envPositiveInt(name: string, fallback: number, min: number, max: number
   return parsed;
 }
 
-function sleep(ms: number): Promise<void> {
+function sleep(ms: number, keepProcessAlive = false): Promise<void> {
   return new Promise((resolve) => {
     const timer = setTimeout(resolve, ms);
-    timer.unref?.();
+    // Job work keeps the loop alive through its child process handles; an idle daemon
+    // must hold a ref'd timer or Node exits on the unsettled top-level await.
+    if (!keepProcessAlive) timer.unref?.();
   });
 }
 
@@ -565,7 +567,7 @@ export async function runInspectionQueue(options: RunInspectionQueueOptions): Pr
       const outbox = await sweepDir(dirs.outbox, staleMs).catch(() => ({ jobs: 0, bytes: 0 }));
       if (outbox.jobs >= MAX_INSPECTION_OUTBOX_JOBS || outbox.bytes >= MAX_INSPECTION_OUTBOX_BYTES) {
         if (options.once && active.size === 0) return;
-        await sleep(200);
+        await sleep(200, true);
         continue;
       }
 
@@ -626,7 +628,7 @@ export async function runInspectionQueue(options: RunInspectionQueueOptions): Pr
 
       if (active.size === 0) {
         if (options.once) break;
-        await sleep(200);
+        await sleep(200, true);
         continue;
       }
       // Jobs are running; poll briefly so cancellations/stop signals stay responsive.

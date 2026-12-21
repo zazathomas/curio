@@ -18,7 +18,7 @@ import { mkdirSync, mkdtempSync } from 'node:fs';
 import { lstat, readFile, readdir, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { fileURLToPath, pathToFileURL } from 'node:url';
+import { fileURLToPath } from 'node:url';
 import { serve, type ServerType } from '@hono/node-server';
 import sharp from 'sharp';
 import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
@@ -481,8 +481,7 @@ beforeAll(async () => {
     [tscBin, '-p', path.join(repoRoot, 'apps/inspection-worker/tsconfig.build.json'), '--outDir', workerDist],
     { cwd: repoRoot, stdio: 'pipe' },
   );
-  const keepalive = pathToFileURL(path.join(fixtureDir, 'worker-keepalive.mjs')).href;
-  const spawnedWorker = spawn(process.execPath, ['--import', keepalive, path.join(workerDist, 'index.js'), '--queue', queueDir], {
+  const spawnedWorker = spawn(process.execPath, [path.join(workerDist, 'index.js'), '--queue', queueDir], {
     env: {
       ...process.env,
       INSPECTION_NO_NETWORK: '1',
@@ -1053,6 +1052,38 @@ describe('visual inspection integration with real Chromium and MCP clients', () 
     expect(asRecord(unavailableResult.error)).toMatchObject({ code: 'worker_unavailable' });
     expect(decodedImages(unavailable)).toEqual([]);
     await waitFor(async () => queueEmpty(), 10_000, 'queue cleanup');
+  }, 120_000);
+
+  it('keeps the unmodified queue daemon alive across idle periods and serves jobs after each idle gap', async () => {
+    const stack = await startStack();
+    const owner = await signIn(stack.h, 'inspection-idle-daemon@example.com');
+    const token = await mintToken(stack.h, owner.userId, ['curio:read', 'curio:write', 'curio:inspect']);
+    const http = trackClient(new RealHttpMcpClient(stack.baseUrl, token));
+    await http.initialize();
+    expect(worker).toBeDefined();
+
+    // Idle past several polling intervals before the first job.
+    await new Promise((resolve) => setTimeout(resolve, 700));
+    expect(worker!.exitCode).toBeNull();
+    const first = await inspectVia(http, {
+      source: { kind: 'draft', type: MIME.PLAIN, content: 'idle probe one' },
+      viewports: ['desktop'],
+    });
+    expect(resultMeta(first).status).toBe('ok');
+    await waitFor(async () => queueEmpty(), 15_000, 'first idle job cleanup');
+
+    // Idle again, then serve a second job from the same unmodified daemon process.
+    await new Promise((resolve) => setTimeout(resolve, 700));
+    expect(worker!.exitCode).toBeNull();
+    const second = await inspectVia(http, {
+      source: { kind: 'draft', type: MIME.PLAIN, content: 'idle probe two' },
+      viewports: ['desktop'],
+    });
+    expect(resultMeta(second).status).toBe('ok');
+    await waitFor(async () => queueEmpty(), 15_000, 'second idle job cleanup');
+
+    await new Promise((resolve) => setTimeout(resolve, 500));
+    expect(worker!.exitCode).toBeNull();
   }, 120_000);
 
   it('runs optional automatic post-publish inspections end to end and retains only sanitized summaries', async () => {
