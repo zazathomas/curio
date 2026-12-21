@@ -57,7 +57,7 @@ Start with **project workspaces**. A product launch could group a requirements d
 | --- | --- | --- |
 | Very high | Project workspaces | Find the work, people, agents and decisions for one project. |
 | Very high | Reusable datasets | Update one data source used by several reports, dashboards and decks. |
-| High | Visual version history | Compare rendered revisions without reading a source diff. |
+| High | Visual version history | Compare rendered revisions without reading a source diff. Opt-in `curio_inspect` already provides agent-requested pinned captures and comparisons; a human-facing visual history surface remains. |
 | High | Gallery thumbnails | Recognize an artifact without remembering its title. |
 | High | Collections and presentations | Share related deliverables from one URL. |
 | Medium | Change summaries | Understand several revisions and trace each claim to a version. |

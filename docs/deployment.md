@@ -12,6 +12,7 @@
   - [Create the Secret](#create-the-secret)
   - [Install or Upgrade with `values-prod.yaml`](#install-or-upgrade-with-values-prodyaml)
   - [Optional Native Tailscale Sidecar (Kubernetes 1.29+)](#optional-native-tailscale-sidecar-kubernetes-129)
+- [Opt-in Visual Inspection Worker](#opt-in-visual-inspection-worker)
 - [Optional Enterprise Features & Monitoring](#optional-enterprise-features--monitoring)
 - [Operator Runbook](#operator-runbook)
   - [Un-delete a soft-deleted artifact](#un-delete-a-soft-deleted-artifact)
@@ -337,9 +338,64 @@ Validate chart templates and security assertions locally anytime with `./scripts
 
 ---
 
+## Opt-in Visual Inspection Worker
+
+`curio_inspect` is **off by default**. Nothing runs, no worker is deployed and no scope is implied by existing tokens until an operator explicitly enables it. The server only validates/bounds a request, writes a private render package to a shared queue directory, and waits for the separate inspection worker. The worker runs Chromium with its sandbox enabled against an in-memory, opaque-origin `sandbox="allow-scripts"` document, with no network namespace, no database, no secrets and no artifact credentials. No images are persisted; only optional sanitized summaries are retained.
+
+### Prerequisites
+
+- A persistent shared volume mounted at `/data` on both server and worker (Compose named volume `curio-inspection-queue`; Helm requires `persistence.enabled=true` and `inspectionWorker.queueDir: /data/inspection-queue`).
+- A host kernel/container runtime that allows **unprivileged user namespaces** for Chromium's non-root sandbox. Hosts that do not (or a missing Chromium binary) fail closed with `isolation_unavailable` or `inspector_unavailable`; Curio never falls back to `--no-sandbox` or a privileged container.
+- The baked image contains Chromium at `/usr/bin/chromium` and the inspection worker at `/app/inspection-worker/dist/index.js`.
+- Migration `0044_automated_inspection_summaries` (additive, SQLite and Postgres) runs automatically at startup for the summary schema.
+
+### Enable with Docker Compose
+
+The Postgres and SQLite Compose files include an `inspection-worker` service under the `inspection` profile:
+
+```bash
+INSPECTION_ENABLED=true docker compose --profile inspection up -d
+# or with the SQLite stack:
+INSPECTION_ENABLED=true docker compose -f docker-compose.sqlite.yml --profile inspection up -d
+```
+
+The server receives `INSPECTION_ENABLED=true` and `INSPECTION_QUEUE_DIR=/data/inspection-queue`. The worker runs with `network_mode: none`, `read_only: true`, `cap_drop: [ALL]`, `no-new-privileges`, `--user 1000:1000` (non-root), a read-only root filesystem, bounded `/tmp` and `/dev/shm`, and only the inspection queue volume mounted. Never run it with `--privileged` or disable the Chromium sandbox.
+
+### Enable with Helm
+
+```yaml
+persistence:
+  enabled: true
+inspectionWorker:
+  enabled: true
+  # Mandatory; enabling the worker with networkPolicy.enabled=false fails the render.
+  networkPolicy:
+    enabled: true
+```
+
+```bash
+helm upgrade --install curio charts/curio --namespace curio \
+  -f values-prod.yaml --set inspectionWorker.enabled=true
+kubectl -n curio rollout status deploy/curio-inspection-worker
+```
+
+The chart creates a dedicated Deployment with no ServiceAccount token, no Secret/ConfigMap environment, and an always-on deny-all NetworkPolicy. The server ConfigMap sets `INSPECTION_ENABLED=true`. Optional automatic post-publish inspection is configured on the server with `INSPECTION_AUTO_PUBLISH=true` and `INSPECTION_STORE_SUMMARIES=true` (for example via `extraEnv`; the server refuses auto-publish without summary storage). Auto-publish is not enabled by the chart defaults.
+
+### Verify, disable and clean up
+
+Run the targeted Docker smoke test, which builds the image, checks the hardened flags, renders one synthetic HTML fixture with an external request, and asserts a real PNG plus `external_network_blocked` without printing content or image bytes:
+
+```bash
+./scripts/inspection-smoke.sh
+```
+
+To disable inspection, set `INSPECTION_ENABLED=false` (or `inspectionWorker.enabled=false`) and remove/stop the worker; the tool disappears from `tools/list`, manual inspection answers `worker_unavailable`, and existing checks/history are untouched. The queue directory contains only transient job/result files, removed on completion or stale cleanup; automated summaries expire after 30 days and are deleted with their artifact/version. Manual inspections persist no image bytes.
+
+Inspection is independent of **Checks**: it never records a browser check, never gates merge or sharing, and does not certify external hosts or browsers. See [Visual inspection](agents.md#visual-inspection-curio_inspect) for client scope, quotas and review guidance.
+
 ## Optional Enterprise Features & Monitoring
 
-- **In-artifact AI (`ai.complete`)**: `CAP_AI_COMPLETE=true`, `MODEL_BASE_URL`, `MODEL_API_KEY`, `MODEL_MODEL`, `USER_DAILY_TOKENS=200000`, `ALLOW_VIEWER_BYOK=false`.
+- **In-artifact AI (`ai.complete`)**:  `CAP_AI_COMPLETE=true`, `MODEL_BASE_URL`, `MODEL_API_KEY`, `MODEL_MODEL`, `USER_DAILY_TOKENS=200000`, `ALLOW_VIEWER_BYOK=false`.
 - **View-time MCP connectors & Living Dashboards**: `CAP_CONNECTORS=true`, `REFRESH_MIN_INTERVAL_SECONDS=60`, `REFRESH_SCHEDULER_ENABLED=true`. Register upstream connectors in **Operator → MCP connectors**.
 - **S3 asset offload**: `ASSET_STORE=s3`, `S3_BUCKET`, `S3_REGION`, `S3_ENDPOINT`, `S3_PREFIX`, `S3_FORCE_PATH_STYLE`.
 - **Retention, Legal Hold & Secret Scanning**: `RETENTION_DAYS`, `RETENTION_PURGE_GRACE_DAYS=7` (live-configurable in **Operator → Policies**; owners can also permanently delete immediately), `SECRET_SCAN_MODE=block|warn|off`, `MAX_VERSIONS_PER_ARTIFACT` (default `5`; per-artifact override `1–20`, ceiling `20`), `MAX_STORAGE_VALUE_BYTES=262144` (256 KiB default, ceiling 1 MiB).

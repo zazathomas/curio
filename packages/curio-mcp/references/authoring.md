@@ -60,6 +60,12 @@ External CDNs, Google Fonts, and remote images are blocked by default CSP. Use b
 - **Connectors & refresh:** declare `capabilities: ["connectors"]` and only the approved `connector_tools` needed. Owners configure scheduled read-only refreshes in the UI; agents do not configure or trigger refreshes over MCP.
 - **Durable section links:** call `window.curio.fragment.set('section-id')` on tab/view changes and `window.curio.fragment.subscribe(listener)` to restore deep links. Keep IDs stable across versions.
 
+## Visual inspection of what you build
+
+When the deployment enables `INSPECTION_ENABLED` and the connection carries `curio:inspect`, `curio_inspect` renders an exact published version, a proposal side, or an ephemeral draft (no version created). It accepts HTML/React (single `content` or `files` bundles with `index.html` / `App.tsx`), Markdown, slides (`slide` is 1-based), SVG, Mermaid, Excalidraw, CSV, JSON, `text/plain`, code and boards. Drafts use the same validation/secret-scanning/transpile pipeline as publishing; a React draft bundle needs `export default` and multipart HTML needs an `index.html`.
+
+Offline inspection is bounded and deliberately not pixel-identical to every browser: Mermaid renders its source text rather than a laid-out diagram, Excalidraw uses a simplified SVG projection, and slides render only the selected slide. HTML/React run with a strict CSP, local vendored libs/assets and no external network or real capabilities (`storage`, `ai.complete`, `connectors`, `downloads` are disabled and listed in `capability_limitations`). Use desktop/mobile viewports, optional dark/light theme, full-page/segmented capture and accessible steps (role+name or label locators only; no selectors/scripts/URLs) to inspect responsive layout, overflow, scrolling and interactive states. Keep total captures at 4 or fewer across viewports (initial, segmented tiles, capture steps and comparison composites all count).
+
 ## Task boards & limits
 
 Pass board JSON as `content` (1–20 columns, ≤ 500 cards). Required per card: `id`, `column_id`, `title`. Optional: `type` (`epic` | `task` | `subtask`), acyclic `parent_id`, `description`, `assignee`, `priority` (`urgent` | `high` | `medium` | `low`), `tags`, validated `links`. Concurrent non-conflicting board edits may reconcile automatically, but always handle conflicts cleanly.

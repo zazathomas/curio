@@ -17,6 +17,7 @@ import { runGet, runList, runShare } from '../src/commands.js';
 import { credentialsPath, readCredentials, writeCredentials } from '../src/credentials.js';
 import { ensureAccessToken, loginDevice, loginPkce } from '../src/oauth-client.js';
 import { hashToken } from '../../../apps/server/src/services/crypto.js';
+import { inspectRequestSchema } from '../../shared/src/inspection.js';
 import type { ApiToken } from '../../../apps/server/src/db/types.js';
 
 const repoRoot = fileURLToPath(new URL('../../..', import.meta.url));
@@ -690,6 +691,39 @@ describe('curio CLI subcommands', () => {
     expect(conflict.stderr).toContain('Pass at most one of --unlimited, --expires-in-hours, or --expires-at.');
     expect(conflict.stdout).toBe('');
   }, 60_000);
+
+  it('keeps published visual-inspection examples schema-valid and covers all source types', async () => {
+    const root = new URL('../', import.meta.url);
+    const refs = (await readdir(new URL('references/', root))).sort();
+    const docs = [
+      new URL('SKILL.md', root),
+      ...refs.map((name) => new URL(`references/${name}`, root)),
+      new URL('../../../docs/agents.md', import.meta.url),
+    ];
+    const kinds = new Set<string>();
+    let exampleCount = 0;
+    for (const file of docs) {
+      const text = await readFile(file, 'utf8');
+      for (const [, json] of text.matchAll(/\*\*`curio_inspect` arguments:\*\*[^\n]*\n\s*```json\n([\s\S]*?)\n\s*```/g)) {
+        const parsed = inspectRequestSchema.parse(JSON.parse(json!));
+        kinds.add(parsed.source.kind);
+        exampleCount += 1;
+      }
+    }
+    expect(exampleCount).toBeGreaterThanOrEqual(8);
+    expect([...kinds].sort()).toEqual(['artifact', 'draft', 'proposal']);
+
+    const skill = await readFile(new URL('SKILL.md', root), 'utf8');
+    const operations = await readFile(new URL('references/operations.md', root), 'utf8');
+    const agentDocs = await readFile(new URL('../../../docs/agents.md', import.meta.url), 'utf8');
+    const combined = `${skill}\n${operations}\n${agentDocs}`;
+    expect(combined).toContain('INSPECTION_ENABLED');
+    expect(combined).toContain('curio:inspect');
+    expect(combined).toMatch(/two correction rounds/i);
+    expect(combined).toContain('<untrusted_inspection>');
+    expect(combined).toMatch(/not a pass\/fail verdict/i);
+    expect(combined).toMatch(/no claim of external host certification/i);
+  });
 
   it('keeps skills/curio/SKILL.md in sync with packages/curio-mcp/SKILL.md', async () => {
     const [pkgSkill, repoSkill] = await Promise.all([
