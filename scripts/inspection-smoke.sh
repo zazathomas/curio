@@ -86,7 +86,17 @@ fs.writeFileSync(tmp, JSON.stringify(job), 'utf8');
 fs.renameSync(tmp, final);
 NODE
 
-docker run -d --name "$NAME" \
+# The final image runs as uid 1000 and the queue enforces 0700/0600 ownership; make the
+# bind-mounted host tree owned by that user when the invoking user may chown it (Docker
+# Desktop maps ownership itself when not root).
+chown -R 1000:1000 "$WORKDIR" 2>/dev/null || true
+
+if ! docker run --rm --entrypoint test "$IMAGE" -f /app/inspection-worker/dist/index.js; then
+  echo "inspection smoke: final image is missing the packaged inspection worker entry" >&2
+  exit 1
+fi
+
+docker run --label zee.owner=zee-zee-20261221-200845-2714-integration -d --name "$NAME" \
   --network none \
   --read-only \
   --cap-drop ALL \

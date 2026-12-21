@@ -394,6 +394,9 @@ export function buildDocument(snapshot: InspectRenderSnapshot, options: InspectO
     if (!/^\s*(?:<!doctype\s+html|<html[\s>])/i.test(html) && !/<html[\s>]/i.test(html)) {
       html = `<!doctype html><html><head><title>${escapeHtml(snapshot.title ?? 'Artifact')}</title></head><body>${html}</body></html>`;
     }
+    // Server-pre-rendered slide snapshots only carry the selected slide's document; keep
+    // the requested slide identity on the result so captures bind back to the request.
+    if (snapshot.type === MIME.SLIDES && options.slide !== undefined) slide = options.slide;
   } else if (snapshot.files) {
     html = buildFromFiles(snapshot);
   } else if (snapshot.content !== null && snapshot.content !== undefined) {

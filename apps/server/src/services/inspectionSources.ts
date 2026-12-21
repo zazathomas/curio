@@ -579,13 +579,15 @@ export async function reauthorizeInspectionSource(
   if (fp.proposalStatus !== null && proposal.status !== fp.proposalStatus) {
     throw sourceChangedError('The proposal was resolved or changed after it was resolved for inspection.');
   }
-  assertExactDigest('Proposal staged payload', fp.contentSha256, proposal.content, proposal.files, {
+  // The resolved proposal row pins the staged payload independently of which side was
+  // selected: on the `base` side the primary fingerprint is the base version's digest.
+  if (resolved.proposal && proposal.contentSha256 !== resolved.proposal.contentSha256) {
+    throw sourceChangedError('Proposal staged payload digest changed after resolution.');
+  }
+  assertExactDigest('Proposal staged payload', proposal.contentSha256, proposal.content, proposal.files, {
     artifact: artifact.slug,
     proposal_id: proposal.id,
   });
-  if (proposal.contentSha256 !== fp.contentSha256) {
-    throw sourceChangedError('Proposal staged payload digest changed after resolution.');
-  }
   const base = (await deps.repo.findVersion(artifact.id, fp.baseVersion)) ?? null;
   if (fp.proposalSide === 'base') {
     if (!base || base.contentSha256 !== fp.baseContentSha256) {
