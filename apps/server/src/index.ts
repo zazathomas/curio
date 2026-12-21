@@ -900,6 +900,7 @@ export async function createApp(options: CreateAppOptions): Promise<CurioApp> {
     agentInbox,
     reviewInbox,
     checks,
+    inspection,
     broker,
     readiness: deps.readiness,
     aiComplete,
@@ -930,6 +931,7 @@ export async function createApp(options: CreateAppOptions): Promise<CurioApp> {
     exports,
     proposals,
     checks,
+    inspection,
     handoff,
     logger,
   }, {

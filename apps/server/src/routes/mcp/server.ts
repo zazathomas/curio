@@ -46,8 +46,11 @@ export function buildServer(deps: McpDeps, actor: Actor, options: BuildServerOpt
     requestId,
   });
 
+  const inspectionEnabled = deps.config.INSPECTION_ENABLED === true;
   server.setRequestHandler(ListToolsRequestSchema, async () => ({
-    tools: toolDescriptorsFor(actor, supportsMcpApps(server.getClientCapabilities())),
+    tools: toolDescriptorsFor(actor, supportsMcpApps(server.getClientCapabilities()), {
+      inspectionEnabled,
+    }),
   }));
 
   server.setRequestHandler(CallToolRequestSchema, async (request, extra) => {
