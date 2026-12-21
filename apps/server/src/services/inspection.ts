@@ -11,11 +11,13 @@ import { randomUUID } from 'node:crypto';
 import {
   INSPECTABLE_MIME_TYPES,
   MAX_INSPECT_DEADLINE_MS,
+  MIN_INSPECT_JOB_DEADLINE_MS,
   buildInspectSummary,
   inspectCombinedResultSchema,
   inspectJobOptionsForViewport,
   inspectRequestSchema,
   inspectResultSchema,
+  resolveInspectViewport,
   type InspectCombinedResult,
   type InspectSource,
   type InspectDiagnostics,
@@ -241,7 +243,29 @@ function failureResultFor(
   }) as InspectFailureResult;
 }
 
-/** Combine child results into the validated fan-out wire shape. */
+/** Sanitized timeout error for slow preparation or a late worker result. */
+function inspectionTimeoutError(limitMs: number, observedMs: number): ServiceError {
+  const limit = Math.min(Math.max(0, Math.floor(limitMs)), MAX_INSPECT_DEADLINE_MS);
+  const observed = Math.max(0, Math.floor(observedMs));
+  return new ServiceError(
+    504,
+    'inspection_timeout',
+    `Visual inspection exceeded its ${limit}ms deadline (observed ${observed}ms).`,
+    { reason: 'timeout', limit_ms: limit, observed_ms: observed },
+  );
+}
+
+/** Sanitized mismatch error when a worker result does not match its pinned job. */
+function inspectionResultInvalidError(): ServiceError {
+  return new ServiceError(
+    502,
+    'inspection_result_invalid',
+    'The inspection worker returned a result that does not match the pinned inspection source, version, viewport or theme.',
+    { reason: 'invalid_payload' },
+  );
+}
+
+/** Combine child results into the validated fan-out wire shape (never clamps late work). */
 export function combineInspectionResults(input: {
   deadline_ms: number;
   elapsed_ms: number;
@@ -251,10 +275,14 @@ export function combineInspectionResults(input: {
   const totalCaptures = results.reduce((sum, result) => sum + result.summary.capture_count, 0);
   const totalBytes = results.reduce((sum, result) => sum + result.summary.capture_bytes, 0);
   const maxChildElapsed = results.reduce((max, result) => Math.max(max, result.elapsed_ms), 0);
-  const elapsed = Math.min(
-    input.deadline_ms,
-    Math.max(maxChildElapsed, Math.max(0, Math.floor(input.elapsed_ms))),
-  );
+  const totalChildElapsed = results.reduce((sum, result) => sum + result.elapsed_ms, 0);
+  if (totalChildElapsed > input.deadline_ms) {
+    throw inspectionTimeoutError(input.deadline_ms, totalChildElapsed);
+  }
+  const elapsed = Math.max(maxChildElapsed, Math.max(0, Math.floor(input.elapsed_ms)));
+  if (elapsed > input.deadline_ms) {
+    throw inspectionTimeoutError(input.deadline_ms, elapsed);
+  }
   const status: InspectCombinedResult['status'] = results.every((result) => result.status === 'ok')
     ? 'ok'
     : results.some((result) => result.status === 'render_failed')
@@ -269,6 +297,101 @@ export function combineInspectionResults(input: {
     capture_bytes: totalBytes,
     visual_judgment: status === 'ok' ? 'required' : 'not_available',
   });
+}
+
+const PROVENANCE_FIELDS = [
+  'source_kind',
+  'artifact',
+  'version',
+  'proposal_id',
+  'proposal_side',
+  'base_version',
+  'content_sha256',
+  'rendered_sha256',
+  'compare_version',
+  'compare_content_sha256',
+  'compare_rendered_sha256',
+] as const;
+
+function expectedResultProvenance(job: InspectRenderPackage): InspectProvenance {
+  const base = job.source.provenance;
+  if (!job.compare_source) return base;
+  const compare = job.compare_source.provenance;
+  return {
+    ...base,
+    compare_version: compare.version as number,
+    compare_content_sha256: compare.content_sha256,
+    ...(compare.rendered_sha256 !== undefined
+      ? { compare_rendered_sha256: compare.rendered_sha256 }
+      : {}),
+  };
+}
+
+function sameProvenance(actual: InspectProvenance, expected: InspectProvenance): boolean {
+  const a = actual as Record<string, unknown>;
+  const e = expected as Record<string, unknown>;
+  return PROVENANCE_FIELDS.every((field) => a[field] === e[field]);
+}
+
+function sameResolvedViewport(
+  viewport: Parameters<typeof resolveInspectViewport>[0],
+  expected: ReturnType<typeof resolveInspectViewport>,
+): boolean {
+  const resolved = resolveInspectViewport(viewport);
+  return (
+    resolved.kind === expected.kind &&
+    resolved.width === expected.width &&
+    resolved.height === expected.height &&
+    resolved.device_scale_factor === expected.device_scale_factor
+  );
+}
+
+/** Verify one worker result against the exact pinned job before returning or storing it. */
+function assertResultMatchesJob(job: InspectRenderPackage, result: InspectResult): void {
+  if (result.job_id !== job.job_id) throw inspectionResultInvalidError();
+  const expected = expectedResultProvenance(job);
+  if (result.provenance !== undefined) {
+    if (!sameProvenance(result.provenance, expected)) throw inspectionResultInvalidError();
+  } else if (result.status === 'ok') {
+    throw inspectionResultInvalidError();
+  }
+  const summary = result.summary;
+  if (
+    summary.job_id !== job.job_id ||
+    summary.source_kind !== expected.source_kind ||
+    summary.artifact !== expected.artifact ||
+    summary.version !== expected.version ||
+    summary.proposal_id !== expected.proposal_id ||
+    summary.proposal_side !== expected.proposal_side ||
+    summary.base_version !== expected.base_version ||
+    summary.content_sha256 !== expected.content_sha256 ||
+    summary.compare_version !== expected.compare_version ||
+    summary.compare_content_sha256 !== expected.compare_content_sha256
+  ) {
+    throw inspectionResultInvalidError();
+  }
+  const viewport = resolveInspectViewport(job.options.viewport);
+  if (
+    summary.viewport_kind !== viewport.kind ||
+    summary.viewport_width !== viewport.width ||
+    summary.viewport_height !== viewport.height ||
+    summary.theme !== job.options.theme ||
+    summary.slide !== job.options.slide ||
+    summary.step_count !== job.options.steps.length
+  ) {
+    throw inspectionResultInvalidError();
+  }
+  if (result.status === 'ok') {
+    for (const capture of result.captures) {
+      if (
+        !sameResolvedViewport(capture.viewport, viewport) ||
+        capture.theme !== job.options.theme ||
+        capture.slide !== job.options.slide
+      ) {
+        throw inspectionResultInvalidError();
+      }
+    }
+  }
 }
 
 type CombinedFailure = {
@@ -365,6 +488,7 @@ export class InspectionService {
     }
     const provenance = inspectionProvenanceFor(resolved);
     const startedAt = this.now();
+    const deadlineAt = startedAt + request.deadline_ms;
 
     if (!this.enabled) {
       const results = request.viewports.map((viewport) => {
@@ -393,11 +517,20 @@ export class InspectionService {
     }
 
     const assets = await loadInspectionAssets(actor, resolved, this.sourceDeps);
+    if (this.now() >= deadlineAt) {
+      throw inspectionTimeoutError(request.deadline_ms, this.now() - startedAt);
+    }
     const policy = await this.deps.policy.get();
-    const jobs: InspectRenderPackage[] = [];
+    if (this.now() >= deadlineAt) {
+      throw inspectionTimeoutError(request.deadline_ms, this.now() - startedAt);
+    }
+    const builtJobs: InspectRenderPackage[] = [];
     for (const viewport of request.viewports) {
+      if (this.now() >= deadlineAt) {
+        throw inspectionTimeoutError(request.deadline_ms, this.now() - startedAt);
+      }
       const jobOptions = inspectJobOptionsForViewport(request, viewport);
-      jobs.push(
+      builtJobs.push(
         await buildInspectRenderPackage({
           jobId: randomUUID(),
           resolved,
@@ -409,10 +542,27 @@ export class InspectionService {
       );
     }
 
+    // Preparation consumed part of the aggregate budget: shrink every child job's deadline
+    // and the queue's wait budget to what actually remains, or refuse before queueing.
+    const remainingMs = deadlineAt - this.now();
+    if (remainingMs < builtJobs.length * MIN_INSPECT_JOB_DEADLINE_MS) {
+      throw inspectionTimeoutError(request.deadline_ms, this.now() - startedAt);
+    }
+    const perJobDeadlineMs = Math.floor(remainingMs / builtJobs.length);
+    const jobs: InspectRenderPackage[] = builtJobs.map((job) => ({
+      ...job,
+      options: { ...job.options, deadline_ms: perJobDeadlineMs },
+    }));
+    const queueBudgetMs = deadlineAt - this.now();
+    if (queueBudgetMs < MIN_INSPECT_JOB_DEADLINE_MS) {
+      throw inspectionTimeoutError(request.deadline_ms, this.now() - startedAt);
+    }
+
     const settled = await Promise.allSettled(
       jobs.map((job) =>
         this.queue.execute(job, {
           ...(options.signal ? { signal: options.signal } : {}),
+          timeoutMs: Math.max(1, deadlineAt - this.now()),
           actor,
         }),
       ),
@@ -424,11 +574,26 @@ export class InspectionService {
     }
     const results = settled.map((entry) => (entry as PromiseFulfilledResult<InspectResult>).value);
 
+    const wallElapsed = this.now() - startedAt;
+    if (wallElapsed > request.deadline_ms) {
+      throw inspectionTimeoutError(request.deadline_ms, wallElapsed);
+    }
+    for (const result of results) {
+      if (result.elapsed_ms > perJobDeadlineMs) {
+        throw inspectionTimeoutError(perJobDeadlineMs, result.elapsed_ms);
+      }
+    }
+    const totalChildElapsed = results.reduce((sum, result) => sum + result.elapsed_ms, 0);
+    if (totalChildElapsed > request.deadline_ms) {
+      throw inspectionTimeoutError(request.deadline_ms, totalChildElapsed);
+    }
+    results.forEach((result, index) => assertResultMatchesJob(jobs[index]!, result));
+
     // Revocation, pruning or payload drift while the worker was running suppresses the result.
     await this.reauthorize(actor, resolved);
     const combined = combineInspectionResults({
       deadline_ms: request.deadline_ms,
-      elapsed_ms: this.now() - startedAt,
+      elapsed_ms: wallElapsed,
       results,
     });
     await this.audit(actor, request, resolved, combined, options.trigger ?? 'manual');

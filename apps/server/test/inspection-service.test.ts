@@ -86,6 +86,34 @@ function diagnostics(): InspectDiagnostics {
 
 function successResultFor(job: InspectRenderPackage): InspectResult {
   const diag = diagnostics();
+  const compare = job.compare_source?.provenance;
+  const provenance = compare
+    ? {
+        ...job.source.provenance,
+        compare_version: compare.version as number,
+        compare_content_sha256: compare.content_sha256,
+        ...(compare.rendered_sha256 !== undefined
+          ? { compare_rendered_sha256: compare.rendered_sha256 }
+          : {}),
+      }
+    : job.source.provenance;
+  const comparison = compare
+    ? {
+        base_version: job.source.provenance.version as number,
+        compare_version: compare.version as number,
+        base_content_sha256: job.source.provenance.content_sha256,
+        compare_content_sha256: compare.content_sha256,
+        pixel_diff_count: 0,
+        total_pixels: 100,
+        diff_ratio: 0,
+        changed: false,
+        thresholds: {
+          pixel_threshold: job.options.comparison?.pixel_threshold ?? 0.1,
+          max_diff_ratio: job.options.comparison?.max_diff_ratio ?? 0.01,
+          ignore_antialiasing: job.options.comparison?.ignore_antialiasing ?? true,
+        },
+      }
+    : undefined;
   const capture: InspectCapture = {
     id: 'initial',
     kind: 'initial',
@@ -109,8 +137,9 @@ function successResultFor(job: InspectRenderPackage): InspectResult {
   };
   const summary = buildInspectSummary({
     job_id: job.job_id,
-    provenance: job.source.provenance,
+    provenance,
     status: 'ok',
+    ...(comparison ? { comparison } : {}),
     viewport: job.options.viewport,
     theme: job.options.theme,
     ...(job.options.slide !== undefined ? { slide: job.options.slide } : {}),
@@ -124,7 +153,8 @@ function successResultFor(job: InspectRenderPackage): InspectResult {
     status: 'ok',
     job_id: job.job_id,
     elapsed_ms: 12,
-    provenance: job.source.provenance,
+    provenance,
+    ...(comparison ? { comparison } : {}),
     captures: [capture],
     diagnostics: diag,
     visual_judgment: 'required',
@@ -315,6 +345,170 @@ describe('manual inspection service', () => {
     ).toBe(true);
   });
 
+  it('rejects worker results that do not match pinned source/compare hashes, version, viewport or theme', async () => {
+    harness = await createHarness({ env: { INSPECTION_ENABLED: 'true' } });
+    const owner = await signIn(harness, 'inspect-mismatch-owner@example.com');
+    const { slug } = await createArtifact(harness, owner, { content: '# mismatch v1\n' });
+    const update = await webRequest(harness, owner, `/api/v1/artifacts/${slug}`, {
+      method: 'PUT',
+      body: { content: '# mismatch v2\n', parent_version: 1 },
+    });
+    expect(update.status, JSON.stringify(update.body)).toBe(200);
+    const queue = new FakeQueue();
+    const service = makeService(harness, queue);
+    const actor = agentActor(owner, ['curio:inspect', 'curio:read']);
+    const requestBase = { source: { kind: 'artifact', artifact: slug }, viewports: ['desktop'] };
+
+    const tamper = (mutate: (result: Extract<InspectResult, { status: 'ok' }>) => void): void => {
+      queue.handler = (job) => {
+        const result = successResultFor(job);
+        if (result.status !== 'ok') throw new Error('expected ok fixture');
+        const copy = structuredClone(result);
+        mutate(copy);
+        return inspectResultSchema.parse(copy);
+      };
+    };
+
+    tamper((result) => {
+      result.provenance = { ...result.provenance, content_sha256: 'b'.repeat(64) };
+      result.summary = { ...result.summary, content_sha256: 'b'.repeat(64) };
+    });
+    await expect(service.inspect(actor, requestBase)).rejects.toMatchObject({
+      status: 502,
+      code: 'inspection_result_invalid',
+    });
+
+    queue.handler = (job) => {
+      const result = successResultFor(job);
+      if (result.status !== 'ok') throw new Error('expected ok fixture');
+      const copy = structuredClone(result);
+      copy.provenance = { ...copy.provenance, version: 1 };
+      copy.summary = { ...copy.summary, version: 1 };
+      return inspectResultSchema.parse(copy);
+    };
+    await expect(service.inspect(actor, requestBase)).rejects.toMatchObject({
+      status: 502,
+      code: 'inspection_result_invalid',
+    });
+
+    tamper((result) => {
+      result.summary = {
+        ...result.summary,
+        viewport_kind: 'mobile',
+        viewport_width: 390,
+        viewport_height: 844,
+      };
+      result.captures[0] = { ...result.captures[0]!, viewport: 'mobile' };
+    });
+    await expect(service.inspect(actor, requestBase)).rejects.toMatchObject({
+      status: 502,
+      code: 'inspection_result_invalid',
+    });
+
+    tamper((result) => {
+      result.summary = { ...result.summary, theme: 'dark' };
+      result.captures[0] = { ...result.captures[0]!, theme: 'dark' };
+    });
+    const themeError = await service.inspect(actor, requestBase).catch((error: unknown) => error);
+    expect(themeError).toMatchObject({ status: 502, code: 'inspection_result_invalid' });
+    expect(JSON.stringify((themeError as { details?: unknown; message?: string }).details)).not.toContain(
+      'mismatch',
+    );
+    expect((themeError as Error).message).not.toContain('mismatch');
+
+    tamper((result) => {
+      if (!result.comparison) throw new Error('expected comparison fixture');
+      result.provenance = { ...result.provenance, compare_content_sha256: 'c'.repeat(64) };
+      result.summary = { ...result.summary, compare_content_sha256: 'c'.repeat(64) };
+      result.comparison = { ...result.comparison, compare_content_sha256: 'c'.repeat(64) };
+    });
+    await expect(
+      service.inspect(actor, {
+        source: { kind: 'artifact', artifact: slug, version: 1 },
+        compare_version: 2,
+        viewports: ['desktop'],
+      }),
+    ).rejects.toMatchObject({ status: 502, code: 'inspection_result_invalid' });
+  });
+
+  it('enforces the remaining aggregate deadline for slow preparation and rejects late results', async () => {
+    harness = await createHarness({ env: { INSPECTION_ENABLED: 'true' } });
+    const owner = await signIn(harness, 'inspect-deadline-owner@example.com');
+    const { slug } = await createArtifact(harness, owner, { content: '# DEADLINE_SECRET\n' });
+    const actor = webActor(owner);
+
+    // Slow preparation eats into the aggregate deadline before anything is queued.
+    const prepQueue = new FakeQueue();
+    const slowPolicy = {
+      get: async () => {
+        await new Promise((resolve) => setTimeout(resolve, 60));
+        return harness!.curio.deps.policy.get();
+      },
+    } as unknown as typeof harness.curio.deps.policy;
+    const slowPrepService = new InspectionService({
+      repo: harness.curio.deps.repo,
+      policy: slowPolicy,
+      config: harness.config,
+      logger: harness.curio.deps.logger,
+      artifacts: harness.curio.deps.artifacts,
+      assets: harness.curio.deps.assets,
+      queue: prepQueue,
+    });
+    await expect(
+      slowPrepService.inspect(actor, {
+        source: { kind: 'artifact', artifact: slug },
+        viewports: ['desktop'],
+        deadline_ms: 100,
+      }),
+    ).rejects.toMatchObject({
+      status: 504,
+      code: 'inspection_timeout',
+      details: { reason: 'timeout', limit_ms: 100 },
+    });
+    expect(prepQueue.calls).toHaveLength(0);
+
+    // A capture that finishes after the aggregate deadline is rejected, never clamped.
+    const lateQueue = new FakeQueue();
+    lateQueue.handler = async (job) => {
+      await new Promise((resolve) => setTimeout(resolve, 140));
+      return successResultFor(job);
+    };
+    const lateError = await makeService(harness, lateQueue)
+      .inspect(actor, {
+        source: { kind: 'artifact', artifact: slug },
+        viewports: ['desktop'],
+        deadline_ms: 100,
+      })
+      .catch((error: unknown) => error);
+    expect(lateError).toMatchObject({
+      status: 504,
+      code: 'inspection_timeout',
+      details: { reason: 'timeout', limit_ms: 100 },
+    });
+    expect((lateError as Error).message).not.toContain('DEADLINE_SECRET');
+    expect(JSON.stringify((lateError as { details?: unknown }).details)).not.toContain('DEADLINE_SECRET');
+    expect(lateQueue.calls).toHaveLength(1);
+
+    // A worker-reported elapsed time beyond its remaining budget is also rejected.
+    const elapsedQueue = new FakeQueue();
+    elapsedQueue.handler = (job) => {
+      const result = successResultFor(job);
+      if (result.status !== 'ok') return result;
+      return {
+        ...result,
+        elapsed_ms: 150,
+        summary: { ...result.summary, elapsed_ms: 150 },
+      };
+    };
+    await expect(
+      makeService(harness, elapsedQueue).inspect(actor, {
+        source: { kind: 'artifact', artifact: slug },
+        viewports: ['desktop'],
+        deadline_ms: 100,
+      }),
+    ).rejects.toMatchObject({ status: 504, code: 'inspection_timeout' });
+  });
+
   it('reads only authorized exact-version stored summaries, filtered by content hash', async () => {
     harness = await createHarness({
       env: { INSPECTION_ENABLED: 'true', INSPECTION_STORE_SUMMARIES: 'true' },
@@ -490,6 +684,24 @@ describe('automatic post-publish inspection', () => {
     gate.resolve();
     await waitFor(() => automation.backlog() === 0);
     expect((await harness.repo.listInspectionSummaries(id, { version: 4 })).length).toBe(0);
+
+    // A mismatched automatic worker result is rejected before any summary is stored.
+    queue.handler = (job) => {
+      const result = successResultFor(job);
+      if (result.status !== 'ok') return result;
+      return {
+        ...result,
+        provenance: { ...result.provenance!, content_sha256: 'd'.repeat(64) },
+        summary: { ...result.summary, content_sha256: 'd'.repeat(64) },
+      };
+    };
+    const v5 = await webRequest(harness, owner, `/api/v1/artifacts/${slug}`, {
+      method: 'PUT',
+      body: { content: '# AUTO_SECRET_V5\n', parent_version: 4 },
+    });
+    expect(v5.status, JSON.stringify(v5.body)).toBe(200);
+    await waitFor(() => automation.backlog() === 0);
+    expect((await harness.repo.listInspectionSummaries(id, { version: 5 })).length).toBe(0);
 
     // Browser checks remain empty and sharing outcomes are untouched by automated runs.
     expect(await harness.repo.listCheckRuns(id)).toEqual([]);
