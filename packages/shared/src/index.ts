@@ -12,3 +12,4 @@ export * from './portable.js';
 export * from './boardMerge.js';
 export * from './preview.js';
 export * from './thumbnail.js';
+export * from './inspection.js';
