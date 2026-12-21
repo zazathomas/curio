@@ -9,7 +9,7 @@
     "node": ">=20"
   },
   "scripts": {
-    "build": "pnpm -r --filter @curio/shared build && pnpm build:vendor && pnpm --filter @curio/web build && pnpm --filter @curio/server build && pnpm --filter @curio/export-worker build && pnpm --filter curio-mcp build",
+    "build": "pnpm -r --filter @curio/shared build && pnpm build:vendor && pnpm --filter @curio/web build && pnpm --filter @curio/server build && pnpm --filter @curio/export-worker build && pnpm --filter @curio/inspection-worker build && pnpm --filter curio-mcp build",
     "build:vendor": "tsx scripts/build-vendor.ts",
     "dev": "pnpm --filter @curio/shared build && pnpm build:vendor && pnpm --filter @curio/server dev",
     "start": "node apps/server/dist/index.js",
