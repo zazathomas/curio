@@ -1,0 +1,98 @@
+{{- if .Values.inspectionWorker.enabled }}
+{{- if not .Values.inspectionWorker.networkPolicy.enabled }}
+{{- fail "inspectionWorker.networkPolicy.enabled must remain true: the inspection worker renders untrusted content and requires a deny-all NetworkPolicy." }}
+{{- end }}
+{{- if not .Values.persistence.enabled }}
+{{- fail "inspectionWorker.enabled requires persistence.enabled=true so the server and inspection worker share the queue volume; pod-local emptyDir cannot share jobs." }}
+{{- end }}
+{{- if ne (.Values.inspectionWorker.queueDir | default "" | trimSuffix "/") "/data/inspection-queue" }}
+{{- fail "inspectionWorker.queueDir must be /data/inspection-queue so it matches the shared inspection-queue subPath on the /data volume." }}
+{{- end }}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "curio.fullname" . }}-inspection-worker
+  labels:
+    {{- include "curio.labels" . | nindent 4 }}
+    app.kubernetes.io/component: inspection-worker
+spec:
+  replicas: {{ .Values.inspectionWorker.replicaCount }}
+  selector:
+    matchLabels:
+      {{- include "curio.selectorLabels" . | nindent 6 }}
+      app.kubernetes.io/component: inspection-worker
+  template:
+    metadata:
+      labels:
+        {{- include "curio.selectorLabels" . | nindent 8 }}
+        app.kubernetes.io/component: inspection-worker
+    spec:
+      # No API credentials or shared workspace service account: queue files are the only input.
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      securityContext:
+        {{- include "curio.podSecurityContext" . | nindent 8 }}
+      containers:
+        - name: inspection-worker
+          image: {{ include "curio.image" . }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          # Queue mode only: no listening port and no network namespace access.
+          command:
+            - node
+            - /app/inspection-worker/dist/index.js
+            - --queue
+            - {{ .Values.inspectionWorker.queueDir }}
+          env:
+            - name: NODE_ENV
+              value: production
+            - name: INSPECTION_NO_NETWORK
+              value: "1"
+            - name: INSPECTION_QUEUE_DIR
+              value: {{ .Values.inspectionWorker.queueDir | quote }}
+            - name: INSPECT_CHROMIUM_PATH
+              value: /usr/bin/chromium
+            - name: HOME
+              value: /tmp
+            - name: XDG_CONFIG_HOME
+              value: /tmp
+            - name: XDG_CACHE_HOME
+              value: /tmp
+          securityContext:
+            {{- include "curio.containerSecurityContext" . | nindent 12 }}
+          resources:
+            {{- toYaml .Values.inspectionWorker.resources | nindent 12 }}
+          volumeMounts:
+            - name: data
+              mountPath: {{ .Values.inspectionWorker.queueDir }}
+              subPath: inspection-queue
+            - name: tmp
+              mountPath: /tmp
+            - name: shm
+              mountPath: /dev/shm
+      {{- if and .Values.persistence.enabled (has "ReadWriteOnce" .Values.persistence.accessModes) }}
+      affinity:
+        podAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            - labelSelector:
+                matchLabels:
+                  {{- include "curio.selectorLabels" . | nindent 18 }}
+                  app.kubernetes.io/component: server
+              topologyKey: kubernetes.io/hostname
+      {{- end }}
+      volumes:
+        - name: data
+          persistentVolumeClaim:
+            claimName: {{ include "curio.fullname" . }}-data
+        - name: tmp
+          emptyDir:
+            medium: Memory
+            sizeLimit: {{ .Values.inspectionWorker.tmpSizeLimit }}
+        - name: shm
+          emptyDir:
+            medium: Memory
+            sizeLimit: {{ .Values.inspectionWorker.shmSizeLimit }}
+{{- end }}

@@ -14,6 +14,7 @@ COPY packages/curio-mcp/package.json packages/curio-mcp/
 COPY apps/server/package.json apps/server/
 COPY apps/web/package.json apps/web/
 COPY apps/export-worker/package.json apps/export-worker/
+COPY apps/inspection-worker/package.json apps/inspection-worker/
 RUN pnpm install --frozen-lockfile
 
 COPY . .
@@ -23,6 +24,8 @@ RUN pnpm build
 # sandboxed export worker, which runs as a separate `network_mode: none` container.
 RUN pnpm --filter @curio/server --prod deploy /out && cp -r apps/web/dist /out/web-dist
 RUN pnpm --filter @curio/export-worker --prod deploy /out-worker
+# Opt-in offline inspection worker: queue-only, no-network deployment (separate container).
+RUN pnpm --filter @curio/inspection-worker --prod deploy /out-inspection-worker
 
 # ---- runtime -----------------------------------------------------------------
 FROM node:22-bookworm-slim AS runtime
@@ -35,8 +38,11 @@ ENV NODE_ENV=production \
     WEB_DIST_PATH=/app/web-dist \
     VENDOR_DIR=/app/vendor \
     EXPORT_WORKER_ENTRY=/app/export-worker/dist/index.js \
+    INSPECTION_WORKER_ENTRY=/app/inspection-worker/dist/index.js \
     CHROMIUM_PATH=/usr/bin/chromium \
+    INSPECT_CHROMIUM_PATH=/usr/bin/chromium \
     EXPORT_QUEUE_DIR=/data/export-queue \
+    INSPECTION_QUEUE_DIR=/data/inspection-queue \
     HOME=/tmp \
     XDG_CONFIG_HOME=/tmp \
     XDG_CACHE_HOME=/tmp
@@ -49,6 +55,7 @@ RUN apt-get update \
 
 COPY --from=builder --chown=1000:1000 /out/ ./
 COPY --from=builder --chown=1000:1000 /out-worker/ /app/export-worker/
+COPY --from=builder --chown=1000:1000 /out-inspection-worker/ /app/inspection-worker/
 COPY --chown=1000:1000 docker/healthcheck.mjs ./docker/healthcheck.mjs
 # The server resolves the SPA and shared package from the deployed layout.
 RUN mkdir -p /data && chown 1000:1000 /data

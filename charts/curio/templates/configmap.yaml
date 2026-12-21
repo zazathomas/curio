@@ -46,6 +46,10 @@ data:
   MAX_DOWNLOAD_BYTES: {{ .Values.config.maxDownloadBytes | quote }}
   EXPORT_WORKER_MODE: {{ .Values.config.exportWorkerMode | quote }}
   EXPORT_QUEUE_DIR: {{ .Values.config.exportQueueDir | quote }}
+  INSPECTION_ENABLED: {{ .Values.inspectionWorker.enabled | quote }}
+  {{- if .Values.inspectionWorker.enabled }}
+  INSPECTION_QUEUE_DIR: {{ .Values.inspectionWorker.queueDir | quote }}
+  {{- end }}
   USER_DAILY_TOKENS: {{ .Values.config.userDailyTokens | quote }}
   ALLOW_VIEWER_BYOK: {{ .Values.config.allowViewerByok | quote }}
   RETENTION_DAYS: {{ .Values.config.retentionDays | quote }}

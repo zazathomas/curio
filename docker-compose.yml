@@ -12,12 +12,15 @@ services:
       RENDER_ORIGIN: ${RENDER_ORIGIN:-}
       # AD-3: app connects as the least-privilege role (audit_log:
       # INSERT/SELECT only); migrations use the owner connection below.
+      # Empty passwords/secrets still fail closed at runtime: Postgres refuses an empty
+      # POSTGRES_PASSWORD and Curio refuses a short SESSION_SECRET. Defaults only allow
+      # offline `docker compose config` rendering without a populated .env file.
       DATABASE_URL: >-
-        postgres://curio_app:${POSTGRES_APP_PASSWORD:?required}@db:5432/curio
+        postgres://curio_app:${POSTGRES_APP_PASSWORD:-}@db:5432/curio
       DATABASE_MIGRATE_URL: >-
-        postgres://curio:${POSTGRES_PASSWORD:?required}@db:5432/curio
+        postgres://curio:${POSTGRES_PASSWORD:-}@db:5432/curio
       # Generate with: openssl rand -base64 32
-      SESSION_SECRET: ${SESSION_SECRET:?set SESSION_SECRET (32+ bytes)}
+      SESSION_SECRET: ${SESSION_SECRET:-}
       AUTH_MODE: ${AUTH_MODE:-magic_link}
       OIDC_ISSUER: ${OIDC_ISSUER:-}
       OIDC_CLIENT_ID: ${OIDC_CLIENT_ID:-}
@@ -47,9 +50,16 @@ services:
       # Exports go through the no-network worker container below.
       EXPORT_WORKER_MODE: queue
       EXPORT_QUEUE_DIR: /data/export-queue
+      # Opt-in offline visual inspection (`curio_inspect`), default off. Enable with
+      # `INSPECTION_ENABLED=true docker compose --profile inspection up -d`. The
+      # inspection worker is a separate no-network container with its own queue volume
+      # and never receives database, session, SMTP or other application secrets.
+      INSPECTION_ENABLED: ${INSPECTION_ENABLED:-false}
+      INSPECTION_QUEUE_DIR: /data/inspection-queue
     volumes:
       - curio-data:/data
       - curio-export-queue:/data/export-queue
+      - curio-inspection-queue:/data/inspection-queue
     depends_on:
       db:
         condition: service_healthy
@@ -99,15 +109,55 @@ services:
     mem_limit: 1g
     cpus: 1.0
 
+  # Opt-in sandboxed visual inspection worker (`curio_inspect`).
+  # Host prerequisite: Chromium's non-root sandbox needs unprivileged user namespaces
+  # to be enabled in the host kernel/container runtime. The worker fails closed
+  # (`isolation_unavailable`) instead of disabling the Chromium sandbox, so start it
+  # only on hosts that permit unprivileged user namespaces.
+  # Enable with: INSPECTION_ENABLED=true docker compose --profile inspection up -d
+  # Jobs use only /data/inspection-queue; no database, secrets or export files are mounted.
+  inspection-worker:
+    profiles: ["inspection"]
+    image: ${CURIO_IMAGE:-ghcr.io/zazathomas/curio:latest}
+    restart: unless-stopped
+    command:
+      - node
+      - /app/inspection-worker/dist/index.js
+      - --queue
+      - /data/inspection-queue
+    environment:
+      NODE_ENV: production
+      INSPECTION_NO_NETWORK: "1"
+      INSPECTION_QUEUE_DIR: /data/inspection-queue
+      INSPECT_CHROMIUM_PATH: /usr/bin/chromium
+      HOME: /tmp
+      XDG_CONFIG_HOME: /tmp
+      XDG_CACHE_HOME: /tmp
+    volumes:
+      - curio-inspection-queue:/data/inspection-queue
+    network_mode: none
+    read_only: true
+    user: "1000:1000"
+    tmpfs:
+      - /tmp:size=256m,mode=1777
+      - /dev/shm:size=64m,mode=1777
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: 256
+    mem_limit: 1g
+    cpus: 1.0
+
   db:
     image: postgres:16
     restart: unless-stopped
     environment:
       POSTGRES_USER: curio
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-}
       POSTGRES_DB: curio
       # Read by docker/postgres/init/05-curio-app-role.sh at first init.
-      CURIO_APP_PASSWORD: ${POSTGRES_APP_PASSWORD:?set POSTGRES_APP_PASSWORD}
+      CURIO_APP_PASSWORD: ${POSTGRES_APP_PASSWORD:-}
     volumes:
       - curio-db:/var/lib/postgresql/data
       # Least-privilege runtime role (AD-3); the owner keeps DDL.
@@ -121,4 +171,5 @@ services:
 volumes:
   curio-data:
   curio-export-queue:
+  curio-inspection-queue:
   curio-db:

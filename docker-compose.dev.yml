@@ -36,8 +36,12 @@ services:
       LOG_LEVEL: info
       EXPORT_WORKER_MODE: queue
       EXPORT_QUEUE_DIR: /data/export-queue
+      # Opt-in inspection worker; off by default and never shares the data volume.
+      INSPECTION_ENABLED: ${INSPECTION_ENABLED:-false}
+      INSPECTION_QUEUE_DIR: /data/inspection-queue
     volumes:
       - curio-data:/data
+      - curio-inspection-queue:/data/inspection-queue
     depends_on:
       - mailpit
       - export-worker
@@ -66,6 +70,41 @@ services:
       - no-new-privileges:true
     mem_limit: 512m
 
+  # Opt-in sandboxed inspection worker (host must allow unprivileged user namespaces).
+  # Enable with: INSPECTION_ENABLED=true docker compose -f docker-compose.dev.yml \
+  #   --profile inspection up --build
+  inspection-worker:
+    profiles: ["inspection"]
+    build: .
+    command:
+      - node
+      - /app/inspection-worker/dist/index.js
+      - --queue
+      - /data/inspection-queue
+    environment:
+      NODE_ENV: production
+      INSPECTION_NO_NETWORK: "1"
+      INSPECTION_QUEUE_DIR: /data/inspection-queue
+      INSPECT_CHROMIUM_PATH: /usr/bin/chromium
+      HOME: /tmp
+      XDG_CONFIG_HOME: /tmp
+      XDG_CACHE_HOME: /tmp
+    volumes:
+      - curio-inspection-queue:/data/inspection-queue
+    network_mode: none
+    read_only: true
+    user: "1000:1000"
+    tmpfs:
+      - /tmp:size=256m,mode=1777
+      - /dev/shm:size=64m,mode=1777
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: 256
+    mem_limit: 1g
+    cpus: 1.0
+
   mailpit:
     image: axllent/mailpit:latest
     ports:
@@ -74,3 +113,4 @@ services:
 
 volumes:
   curio-data:
+  curio-inspection-queue:
