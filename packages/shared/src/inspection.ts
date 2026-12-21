@@ -16,7 +16,7 @@
  */
 
 import { z } from 'zod';
-import { CODE_LANGUAGES, isBundleCapable, MIME, SUPPORTED_MIME_TYPES } from './mime.js';
+import { CODE_LANGUAGES, isBundleCapable, MIME } from './mime.js';
 import { slugSchema } from './schemas.js';
 import { validateBundle, validateBundlePath, utf8ByteSize } from './validation.js';
 
@@ -33,6 +33,8 @@ export const MAX_INSPECT_DIAGNOSTIC_ENTRIES = 100;
 export const MAX_INSPECT_ACCESSIBILITY_HINTS = 50;
 export const MAX_INSPECT_STEP_TEXT_BYTES = 64 * 1024;
 export const MAX_INSPECT_FILL_CHARS = 4_000;
+/** Minimum budget one fanned-out single-viewport job may receive. */
+export const MIN_INSPECT_JOB_DEADLINE_MS = 50;
 
 /** Named viewports shared with the human browser checks (desktop 1280 x 800, mobile 390 x 844). */
 export const INSPECT_VIEWPORTS = ['desktop', 'mobile'] as const;
@@ -42,6 +44,28 @@ export const INSPECT_VIEWPORT_PRESETS: Record<InspectViewportName, { width: numb
   desktop: { width: 1280, height: 800 },
   mobile: { width: 390, height: 844 },
 };
+
+/** Default `curio_inspect` viewports: both desktop and mobile are inspected unless narrowed. */
+export const INSPECT_DEFAULT_VIEWPORTS: readonly InspectViewportName[] = ['desktop', 'mobile'];
+
+/**
+ * Artifact formats the inspection pipeline can render. Kept as an explicit allowlist so a new
+ * artifact type is never accepted for drafts until the offline worker can inspect it.
+ */
+export const INSPECTABLE_MIME_TYPES = [
+  MIME.HTML,
+  MIME.REACT,
+  MIME.MARKDOWN,
+  MIME.SLIDES,
+  MIME.SVG,
+  MIME.MERMAID,
+  MIME.EXCALIDRAW,
+  MIME.CSV,
+  MIME.JSON,
+  MIME.PLAIN,
+  MIME.CODE,
+  MIME.BOARD,
+] as const;
 
 export const INSPECT_THEMES = ['light', 'dark'] as const;
 export type InspectTheme = (typeof INSPECT_THEMES)[number];
@@ -452,8 +476,7 @@ export type InspectStep = z.infer<typeof inspectStepSchema>;
 /* Options shared by requests and offline render packages              */
 /* ------------------------------------------------------------------ */
 
-const inspectOptionsShape = {
-  viewport: inspectViewportSchema.default('desktop'),
+const inspectCommonOptionsShape = {
   theme: z.enum(INSPECT_THEMES).default('light'),
   capture: inspectCaptureOptionsSchema.default({ mode: 'viewport', format: 'png' }),
   /** 1-based slide selection for slide decks. */
@@ -461,13 +484,17 @@ const inspectOptionsShape = {
   /** Collect bounded console/page/resource/accessibility diagnostics. Defaults to on. */
   diagnostics: z.boolean().default(true),
   steps: z.array(inspectStepSchema).max(MAX_INSPECT_STEPS).default([]),
-  deadline_ms: z.number().int().min(50).max(MAX_INSPECT_DEADLINE_MS).default(MAX_INSPECT_DEADLINE_MS),
+  deadline_ms: z.number().int().min(MIN_INSPECT_JOB_DEADLINE_MS).max(MAX_INSPECT_DEADLINE_MS).default(MAX_INSPECT_DEADLINE_MS),
   /** Comparison noise thresholds; only valid with a published version pair. */
   comparison: inspectComparisonThresholdsSchema.optional(),
 };
 
-export interface InspectOptionShape {
-  viewport: InspectViewport;
+const inspectOptionsShape = {
+  viewport: inspectViewportSchema.default('desktop'),
+  ...inspectCommonOptionsShape,
+};
+
+export interface InspectCommonOptionShape {
   theme: InspectTheme;
   capture: InspectCaptureOptions;
   slide?: number | undefined;
@@ -477,32 +504,51 @@ export interface InspectOptionShape {
   comparison?: InspectComparisonThresholds | undefined;
 }
 
-/** Number of emitted images: initial capture(s), explicit capture steps and a comparison composite. */
+export interface InspectOptionShape extends InspectCommonOptionShape {
+  viewport: InspectViewport;
+}
+
+/**
+ * Number of emitted images: initial capture(s), explicit capture steps and a comparison composite,
+ * multiplied by the number of viewports fanned out as single-viewport jobs.
+ */
 export function countInspectCaptureOutputs(input: {
   capture: Pick<InspectCaptureOptions, 'mode' | 'segments'>;
   steps: readonly Pick<InspectStep, 'action'>[];
   compare?: boolean;
+  viewportCount?: number;
 }): number {
   const initial = input.capture.mode === 'segmented' ? (input.capture.segments ?? MAX_INSPECT_CAPTURES) : 1;
   const stepCaptures = input.steps.filter((step) => step.action === 'capture').length;
-  return initial + stepCaptures + (input.compare ? 1 : 0);
+  const perJob = initial + stepCaptures + (input.compare ? 1 : 0);
+  return perJob * Math.max(1, input.viewportCount ?? 1);
+}
+
+/** Per-job budget when a request fans out to one single-viewport job per requested viewport. */
+export function inspectJobDeadlineMs(input: {
+  deadline_ms: number;
+  viewports: readonly InspectViewport[];
+}): number {
+  return Math.floor(input.deadline_ms / Math.max(1, input.viewports.length));
 }
 
 function validateInspectOptions(
-  value: InspectOptionShape,
+  value: InspectCommonOptionShape,
   ctx: z.RefinementCtx,
-  options: { compare: boolean },
+  options: { compare: boolean; viewportCount?: number },
 ): void {
+  const viewportCount = Math.max(1, options.viewportCount ?? 1);
   const captureCount = countInspectCaptureOutputs({
     capture: value.capture,
     steps: value.steps,
     compare: options.compare,
+    viewportCount,
   });
   if (captureCount > MAX_INSPECT_CAPTURES) {
     issue(
       ctx,
       ['steps'],
-      `This request would emit ${captureCount} captures, exceeding the limit of ${MAX_INSPECT_CAPTURES} (including comparison composites).`,
+      `This request would emit ${captureCount} captures across ${viewportCount} viewport(s), exceeding the limit of ${MAX_INSPECT_CAPTURES} (including comparison composites).`,
     );
   }
 
@@ -536,11 +582,12 @@ function validateInspectOptions(
       `Interaction steps total ${stepBytes} bytes, exceeding the limit of ${MAX_INSPECT_STEP_TEXT_BYTES} bytes.`,
     );
   }
-  if (totalWaitMs > value.deadline_ms) {
+  const aggregateWaitMs = totalWaitMs * viewportCount;
+  if (aggregateWaitMs > value.deadline_ms) {
     issue(
       ctx,
       ['steps'],
-      `wait_for timeouts total ${totalWaitMs}ms, exceeding the ${value.deadline_ms}ms deadline.`,
+      `wait_for timeouts total ${aggregateWaitMs}ms across ${viewportCount} viewport(s), exceeding the ${value.deadline_ms}ms deadline.`,
     );
   }
 }
@@ -550,6 +597,26 @@ export const inspectOptionsSchema = z
   .strict()
   .superRefine((value, ctx) => validateInspectOptions(value, ctx, { compare: false }));
 export type InspectOptions = z.infer<typeof inspectOptionsSchema>;
+
+/** Derive the single-viewport job options for one member of a request fan-out. */
+export function inspectJobOptionsForViewport(
+  request: Pick<
+    InspectRequest,
+    'viewports' | 'theme' | 'capture' | 'slide' | 'diagnostics' | 'steps' | 'deadline_ms' | 'comparison'
+  >,
+  viewport: InspectViewport,
+): InspectOptions {
+  return inspectOptionsSchema.parse({
+    viewport,
+    theme: request.theme,
+    capture: request.capture,
+    ...(request.slide !== undefined ? { slide: request.slide } : {}),
+    diagnostics: request.diagnostics,
+    steps: request.steps,
+    deadline_ms: inspectJobDeadlineMs(request),
+    ...(request.comparison !== undefined ? { comparison: request.comparison } : {}),
+  });
+}
 
 /* ------------------------------------------------------------------ */
 /* Request sources and `curio_inspect` input                           */
@@ -580,16 +647,17 @@ const inspectDraftFilesSchema = z
 const inspectDraftSourceSchema = z
   .object({
     kind: z.literal('draft'),
-    // SAFETY: SUPPORTED_MIME_TYPES is a non-empty readonly tuple of string literals.
-    type: z.enum(SUPPORTED_MIME_TYPES as unknown as [string, ...string[]]),
+    // SAFETY: INSPECTABLE_MIME_TYPES is a non-empty readonly tuple of string literals.
+    type: z.enum(INSPECTABLE_MIME_TYPES as unknown as [string, ...string[]]),
     content: z.string().max(MAX_INSPECT_SOURCE_BYTES).optional(),
     files: inspectDraftFilesSchema.optional(),
   })
   .strict()
   .superRefine((value, ctx) => {
+    const hasContentField = value.content !== undefined;
     const hasContent = typeof value.content === 'string' && value.content.length > 0;
     const hasFiles = value.files !== undefined;
-    if (hasContent && hasFiles) {
+    if (hasContentField && hasFiles) {
       issue(ctx, ['files'], 'Provide either `content` or `files` for a draft, not both.');
       return;
     }
@@ -653,7 +721,13 @@ export type InspectSource = z.infer<typeof inspectSourceSchema>;
 export const inspectRequestSchema = z
   .object({
     source: inspectSourceSchema,
-    ...inspectOptionsShape,
+    /** Playable viewports fanned out to one single-viewport job each. Defaults to desktop + mobile. */
+    viewports: z
+      .array(inspectViewportSchema)
+      .min(1)
+      .max(MAX_INSPECT_CAPTURES)
+      .default([...INSPECT_DEFAULT_VIEWPORTS]),
+    ...inspectCommonOptionsShape,
     /** Compare a published artifact version (or current version) with another retained version. */
     compare_version: positiveInt.optional(),
   })
@@ -681,7 +755,25 @@ export const inspectRequestSchema = z
     ) {
       issue(ctx, ['slide'], 'slide selection is only valid for slide deck sources.');
     }
-    validateInspectOptions(value, ctx, { compare });
+
+    const seenViewports = new Set<string>();
+    for (let index = 0; index < value.viewports.length; index += 1) {
+      const resolved = resolveInspectViewport(value.viewports[index]!);
+      const key = `${resolved.width}x${resolved.height}@${resolved.device_scale_factor}`;
+      if (seenViewports.has(key)) {
+        issue(ctx, ['viewports', index], `Duplicate viewport ${key}; each fanned-out job must target a distinct viewport.`);
+      } else {
+        seenViewports.add(key);
+      }
+    }
+    if (inspectJobDeadlineMs({ deadline_ms: value.deadline_ms, viewports: value.viewports }) < MIN_INSPECT_JOB_DEADLINE_MS) {
+      issue(
+        ctx,
+        ['deadline_ms'],
+        `deadline_ms=${value.deadline_ms} cannot fund ${value.viewports.length} viewport jobs with at least ${MIN_INSPECT_JOB_DEADLINE_MS}ms each.`,
+      );
+    }
+    validateInspectOptions(value, ctx, { compare, viewportCount: value.viewports.length });
   });
 export type InspectRequest = z.infer<typeof inspectRequestSchema>;
 
@@ -821,8 +913,8 @@ const safeFilesRecordSchema = z.record(z.string().min(1).max(512), z.string().ma
 export const inspectRenderSnapshotSchema = z
   .object({
     provenance: inspectSourceProvenanceSchema,
-    // SAFETY: SUPPORTED_MIME_TYPES is a non-empty readonly tuple of string literals.
-    type: z.enum(SUPPORTED_MIME_TYPES as unknown as [string, ...string[]]),
+    // SAFETY: INSPECTABLE_MIME_TYPES is a non-empty readonly tuple of string literals.
+    type: z.enum(INSPECTABLE_MIME_TYPES as unknown as [string, ...string[]]),
     title: z.string().max(200).optional().nullable(),
     // SAFETY: CODE_LANGUAGES is a non-empty readonly tuple of string literals.
     language: z.enum(CODE_LANGUAGES as unknown as [string, ...string[]]).optional().nullable(),
@@ -1396,6 +1488,106 @@ export type InspectResult = z.infer<typeof inspectResultSchema>;
 /** Alias used by worker/job transport code. */
 export const inspectResultMessageSchema = inspectResultSchema;
 export type InspectResultMessage = InspectResult;
+
+/**
+ * Typed result for a request fanned out into one single-viewport job per viewport. Enforces the
+ * aggregate budgets (captures, image bytes and summed per-job elapsed time) across every child.
+ */
+export const inspectCombinedResultSchema = z
+  .object({
+    status: z.enum(INSPECT_JOB_STATUSES),
+    /** Wall-clock elapsed time for the whole fan-out. */
+    elapsed_ms: z.number().int().min(0).max(MAX_INSPECT_DEADLINE_MS),
+    /** Aggregate deadline budget shared by the child jobs. */
+    deadline_ms: z.number().int().min(MIN_INSPECT_JOB_DEADLINE_MS).max(MAX_INSPECT_DEADLINE_MS),
+    results: z.array(inspectResultSchema).min(1).max(MAX_INSPECT_CAPTURES),
+    capture_count: z.number().int().min(0).max(MAX_INSPECT_CAPTURES),
+    capture_bytes: z.number().int().min(0).max(MAX_INSPECT_IMAGE_BYTES),
+    visual_judgment: z.enum(INSPECT_VISUAL_JUDGMENTS),
+  })
+  .strict()
+  .superRefine((value, ctx) => {
+    if (value.elapsed_ms > value.deadline_ms) {
+      issue(
+        ctx,
+        ['elapsed_ms'],
+        `Combined elapsed_ms=${value.elapsed_ms} exceeds deadline_ms=${value.deadline_ms}.`,
+      );
+    }
+    const jobIds = new Set<string>();
+    const viewportKeys = new Set<string>();
+    let totalCaptures = 0;
+    let totalBytes = 0;
+    let totalWorkerElapsed = 0;
+    let maxChildElapsed = 0;
+    for (let index = 0; index < value.results.length; index += 1) {
+      const result = value.results[index]!;
+      if (jobIds.has(result.job_id)) {
+        issue(ctx, ['results', index, 'job_id'], `Duplicate child job_id "${result.job_id}".`);
+      } else {
+        jobIds.add(result.job_id);
+      }
+      const summary = result.summary;
+      const viewportKey = `${summary.viewport_kind}:${summary.viewport_width}x${summary.viewport_height}:${summary.theme}:${summary.slide ?? ''}`;
+      if (viewportKeys.has(viewportKey)) {
+        issue(ctx, ['results', index, 'summary', 'viewport_kind'], `Duplicate child viewport ${viewportKey}.`);
+      } else {
+        viewportKeys.add(viewportKey);
+      }
+      totalCaptures += summary.capture_count;
+      totalBytes += summary.capture_bytes;
+      totalWorkerElapsed += result.elapsed_ms;
+      maxChildElapsed = Math.max(maxChildElapsed, result.elapsed_ms);
+    }
+    if (totalCaptures !== value.capture_count) {
+      issue(ctx, ['capture_count'], `Combined capture_count=${value.capture_count} does not match child total ${totalCaptures}.`);
+    }
+    if (totalCaptures > MAX_INSPECT_CAPTURES) {
+      issue(
+        ctx,
+        ['capture_count'],
+        `Combined fan-out emits ${totalCaptures} captures, exceeding the limit of ${MAX_INSPECT_CAPTURES}.`,
+      );
+    }
+    if (totalBytes !== value.capture_bytes) {
+      issue(ctx, ['capture_bytes'], `Combined capture_bytes=${value.capture_bytes} does not match child total ${totalBytes}.`);
+    }
+    if (totalBytes > MAX_INSPECT_IMAGE_BYTES) {
+      issue(
+        ctx,
+        ['capture_bytes'],
+        `Combined images total ${totalBytes} bytes, exceeding the limit of ${MAX_INSPECT_IMAGE_BYTES} bytes.`,
+      );
+    }
+    if (totalWorkerElapsed > value.deadline_ms) {
+      issue(
+        ctx,
+        ['deadline_ms'],
+        `Child jobs used ${totalWorkerElapsed}ms, exceeding the aggregate deadline of ${value.deadline_ms}ms.`,
+      );
+    }
+    if (value.elapsed_ms < maxChildElapsed) {
+      issue(ctx, ['elapsed_ms'], 'Combined elapsed_ms cannot be less than the slowest child job.');
+    }
+
+    const expectedStatus: InspectJobStatus = value.results.every((result) => result.status === 'ok')
+      ? 'ok'
+      : value.results.some((result) => result.status === 'render_failed')
+        ? 'render_failed'
+        : 'unavailable';
+    if (value.status !== expectedStatus) {
+      issue(ctx, ['status'], `Combined status must be "${expectedStatus}" for these child results.`);
+    }
+    const expectedJudgment = expectedStatus === 'ok' ? 'required' : 'not_available';
+    if (value.visual_judgment !== expectedJudgment) {
+      issue(ctx, ['visual_judgment'], `Combined visual_judgment must be "${expectedJudgment}".`);
+    }
+  });
+export type InspectCombinedResult = z.infer<typeof inspectCombinedResultSchema>;
+
+/** Alias emphasizing the single-viewport fan-out wire shape. */
+export const inspectFanoutResultSchema = inspectCombinedResultSchema;
+export type InspectFanoutResult = InspectCombinedResult;
 
 /** Build the sanitized summary fields shared by success and failure results. */
 export function buildInspectSummary(input: {

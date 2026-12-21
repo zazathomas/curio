@@ -1,18 +1,24 @@
 import { describe, expect, it } from 'vitest';
 import {
+  INSPECTABLE_MIME_TYPES,
   MAX_INSPECT_CAPTURES,
   MAX_INSPECT_DEADLINE_MS,
   MAX_INSPECT_IMAGE_BYTES,
   MAX_INSPECT_STEPS,
+  MIN_INSPECT_JOB_DEADLINE_MS,
   buildInspectSummary,
   countInspectCaptureOutputs,
+  inspectCombinedResultSchema,
+  inspectJobDeadlineMs,
   inspectJobIdSchema,
+  inspectJobOptionsForViewport,
   inspectRenderPackageSchema,
   inspectRequestSchema,
   inspectResultSchema,
   inspectSummarySchema,
   inspectErrorSchema,
   resolveInspectViewport,
+  type InspectCombinedResult,
   type InspectDiagnostics,
   type InspectRenderPackage,
   type InspectRequest,
@@ -49,26 +55,31 @@ function captureBytes(label: string): { data_base64: string; byte_length: number
   return { data_base64: bytes.toString('base64'), byte_length: bytes.length };
 }
 
-function makeCapture(id: string, kind: 'initial' | 'step' | 'segment' | 'comparison' = 'initial') {
+function makeCapture(
+  id: string,
+  kind: 'initial' | 'step' | 'segment' | 'comparison' = 'initial',
+  viewport: 'desktop' | 'mobile' = 'desktop',
+) {
   const data = captureBytes(`image:${id}`);
+  const size = viewport === 'mobile' ? { width: 390, height: 844 } : { width: 1280, height: 800 };
   return {
     id,
     kind,
     mime: 'image/png',
     data_base64: data.data_base64,
     byte_length: data.byte_length,
-    width: 1280,
-    height: 800,
+    width: size.width,
+    height: size.height,
     geometry: {
-      viewport_width: 1280,
-      viewport_height: 800,
-      content_width: 1280,
-      content_height: 1600,
+      viewport_width: size.width,
+      viewport_height: size.height,
+      content_width: size.width,
+      content_height: size.height * 2,
       scroll_x: 0,
       scroll_y: 0,
       device_scale_factor: 1,
     },
-    viewport: 'desktop' as const,
+    viewport,
     theme: 'light' as const,
   };
 }
@@ -98,7 +109,7 @@ function makeSummary(
         : {}),
     },
     status: 'ok',
-    viewport: request.viewport,
+    viewport: request.viewports[0] ?? 'desktop',
     theme: request.theme,
     ...(request.slide !== undefined ? { slide: request.slide } : {}),
     capture_count: 1,
@@ -114,7 +125,7 @@ describe('inspect source selection', () => {
   it('accepts a published artifact version, a proposal side, and a standalone draft', () => {
     const version = inspectRequestSchema.parse({
       source: { kind: 'artifact', artifact: 'quiet-harbor-4f2a', version: 3 },
-      viewport: 'mobile',
+      viewports: ['mobile'],
       theme: 'dark',
       capture: { mode: 'viewport' },
       slide: 2,
@@ -137,11 +148,13 @@ describe('inspect source selection', () => {
     });
     expect(version.source).toEqual({ kind: 'artifact', artifact: 'quiet-harbor-4f2a', version: 3 });
     expect(version.deadline_ms).toBe(MAX_INSPECT_DEADLINE_MS);
+    expect(version.viewports).toEqual(['mobile']);
 
     const proposal = inspectRequestSchema.parse({
       source: { kind: 'proposal', artifact: 'quiet-harbor-4f2a', proposal_id: 'proposal-7', side: 'base' },
     });
     expect(proposal.source).toMatchObject({ kind: 'proposal', side: 'base' });
+    expect(proposal.viewports).toEqual(['desktop', 'mobile']);
 
     const draft = inspectRequestSchema.parse({
       source: { kind: 'draft', type: 'application/vnd.curio.slides', content: '# One\n\n---\n\n# Two' },
@@ -160,10 +173,22 @@ describe('inspect source selection', () => {
   });
 
   it('rejects ambiguous or malformed sources before execution', () => {
-    // Both content and files.
+    // Both content and files, including an empty-string content field alongside files.
     expect(
       inspectRequestSchema.safeParse({
         source: { kind: 'draft', type: 'text/html', content: '<h1>x</h1>', files: { 'index.html': '<h1>x</h1>' } },
+      }).success,
+    ).toBe(false);
+    expect(
+      inspectRequestSchema.safeParse({
+        source: { kind: 'draft', type: 'text/html', content: '', files: { 'index.html': '<h1>x</h1>' } },
+      }).success,
+    ).toBe(false);
+    // Draft types are restricted to the explicit inspection allowlist.
+    expect(INSPECTABLE_MIME_TYPES).toContain('text/html');
+    expect(
+      inspectRequestSchema.safeParse({
+        source: { kind: 'draft', type: 'application/pdf', content: '%PDF' },
       }).success,
     ).toBe(false);
     // Neither content nor files.
@@ -202,8 +227,14 @@ describe('inspect source selection', () => {
         },
       }).success,
     ).toBe(false);
-    // A source cannot be omitted.
-    expect(inspectRequestSchema.safeParse({ viewport: 'desktop' }).success).toBe(false);
+    // A source cannot be omitted, and legacy single-viewport requests are not ambiguous inputs.
+    expect(inspectRequestSchema.safeParse({ viewports: ['desktop'] }).success).toBe(false);
+    expect(
+      inspectRequestSchema.safeParse({
+        source: { kind: 'artifact', artifact: 'quiet-harbor-4f2a' },
+        viewport: 'desktop',
+      }).success,
+    ).toBe(false);
   });
 
   it('only allows compare_version for published artifact pairs', () => {
@@ -267,10 +298,11 @@ describe('inspect limits and locator safety', () => {
       }).success,
     ).toBe(true);
 
-    // One initial capture + three explicit captures = 4 (allowed).
+    // One initial capture + three explicit captures = 4 (allowed for one viewport).
     expect(
       inspectRequestSchema.safeParse({
         source: { kind: 'artifact', artifact: 'quiet-harbor-4f2a' },
+        viewports: ['desktop'],
         steps: [
           { action: 'capture', id: 'c1' },
           { action: 'capture', id: 'c2' },
@@ -278,10 +310,28 @@ describe('inspect limits and locator safety', () => {
         ],
       }).success,
     ).toBe(true);
+    // Default desktop + mobile fans out: 2 initial + 2*2 explicit = 6 (rejected).
+    expect(
+      inspectRequestSchema.safeParse({
+        source: { kind: 'artifact', artifact: 'quiet-harbor-4f2a' },
+        steps: [
+          { action: 'capture', id: 'c1' },
+          { action: 'capture', id: 'c2' },
+        ],
+      }).success,
+    ).toBe(false);
+    // One explicit capture across desktop + mobile = 2 initial + 2 = 4 (allowed).
+    expect(
+      inspectRequestSchema.safeParse({
+        source: { kind: 'artifact', artifact: 'quiet-harbor-4f2a' },
+        steps: [{ action: 'capture', id: 'both' }],
+      }).success,
+    ).toBe(true);
     // One initial + four explicit = 5 (rejected).
     expect(
       inspectRequestSchema.safeParse({
         source: { kind: 'artifact', artifact: 'quiet-harbor-4f2a' },
+        viewports: ['desktop'],
         steps: [
           { action: 'capture', id: 'c1' },
           { action: 'capture', id: 'c2' },
@@ -294,6 +344,7 @@ describe('inspect limits and locator safety', () => {
     expect(
       inspectRequestSchema.safeParse({
         source: { kind: 'artifact', artifact: 'quiet-harbor-4f2a' },
+        viewports: ['desktop'],
         compare_version: 2,
         steps: [
           { action: 'capture', id: 'c1' },
@@ -302,10 +353,25 @@ describe('inspect limits and locator safety', () => {
         ],
       }).success,
     ).toBe(false);
-    // Segmented base capture emits one capture per segment.
+    // Default pair + comparison uses 2 initial + 2 composites = 4 (no extra capture steps).
     expect(
       inspectRequestSchema.safeParse({
         source: { kind: 'artifact', artifact: 'quiet-harbor-4f2a' },
+        compare_version: 2,
+      }).success,
+    ).toBe(true);
+    expect(
+      inspectRequestSchema.safeParse({
+        source: { kind: 'artifact', artifact: 'quiet-harbor-4f2a' },
+        compare_version: 2,
+        steps: [{ action: 'capture' }],
+      }).success,
+    ).toBe(false);
+    // Segmented base capture emits one capture per segment and fans out per viewport.
+    expect(
+      inspectRequestSchema.safeParse({
+        source: { kind: 'artifact', artifact: 'quiet-harbor-4f2a' },
+        viewports: ['desktop'],
         capture: { mode: 'segmented', segments: 4 },
         steps: [{ action: 'capture' }],
       }).success,
@@ -313,13 +379,29 @@ describe('inspect limits and locator safety', () => {
     expect(
       inspectRequestSchema.safeParse({
         source: { kind: 'artifact', artifact: 'quiet-harbor-4f2a' },
+        viewports: ['desktop'],
         capture: { mode: 'segmented', segments: 3 },
+      }).success,
+    ).toBe(true);
+    // 2 segments x 2 default viewports = 4 captures (allowed).
+    expect(
+      inspectRequestSchema.safeParse({
+        source: { kind: 'artifact', artifact: 'quiet-harbor-4f2a' },
+        capture: { mode: 'segmented', segments: 2 },
       }).success,
     ).toBe(true);
     expect(
       inspectRequestSchema.safeParse({
         source: { kind: 'artifact', artifact: 'quiet-harbor-4f2a' },
+        viewports: ['desktop'],
         capture: { mode: 'viewport', segments: 2 },
+      }).success,
+    ).toBe(false);
+    // Duplicate viewports would double-count work and are ambiguous.
+    expect(
+      inspectRequestSchema.safeParse({
+        source: { kind: 'artifact', artifact: 'quiet-harbor-4f2a' },
+        viewports: ['desktop', 'desktop'],
       }).success,
     ).toBe(false);
 
@@ -339,10 +421,35 @@ describe('inspect limits and locator safety', () => {
         ],
       }).success,
     ).toBe(false);
+    // Aggregate wait budgets across the default desktop + mobile fan-out: 600ms x 2 > 1000ms.
+    expect(
+      inspectRequestSchema.safeParse({
+        source: { kind: 'artifact', artifact: 'quiet-harbor-4f2a' },
+        deadline_ms: 1000,
+        steps: [{ action: 'wait_for', timeout_ms: 600 }],
+      }).success,
+    ).toBe(false);
+    expect(
+      inspectRequestSchema.safeParse({
+        source: { kind: 'artifact', artifact: 'quiet-harbor-4f2a' },
+        viewports: ['desktop'],
+        deadline_ms: 1000,
+        steps: [{ action: 'wait_for', timeout_ms: 600 }],
+      }).success,
+    ).toBe(true);
+    // Too little deadline to fund one minimum-budget job per viewport.
+    expect(
+      inspectRequestSchema.safeParse({
+        source: { kind: 'artifact', artifact: 'quiet-harbor-4f2a' },
+        viewports: ['desktop', 'mobile'],
+        deadline_ms: MIN_INSPECT_JOB_DEADLINE_MS * 2 - 1,
+      }).success,
+    ).toBe(false);
     // Duplicate explicit capture ids.
     expect(
       inspectRequestSchema.safeParse({
         source: { kind: 'artifact', artifact: 'quiet-harbor-4f2a' },
+        viewports: ['desktop'],
         steps: [
           { action: 'capture', id: 'same' },
           { action: 'capture', id: 'same' },
@@ -390,10 +497,10 @@ describe('inspect limits and locator safety', () => {
 
     // Viewport and theme are bounded enums/custom sizes only.
     expect(
-      inspectRequestSchema.safeParse({ source: base, viewport: 'tablet' }).success,
+      inspectRequestSchema.safeParse({ source: base, viewports: ['tablet'] }).success,
     ).toBe(false);
     expect(
-      inspectRequestSchema.safeParse({ source: base, viewport: { width: 100, height: 800 } }).success,
+      inspectRequestSchema.safeParse({ source: base, viewports: [{ width: 100, height: 800 }] }).success,
     ).toBe(false);
     expect(
       inspectRequestSchema.safeParse({ source: base, theme: 'auto' }).success,
@@ -421,6 +528,26 @@ describe('inspect limits and locator safety', () => {
         compare: true,
       }),
     ).toBe(4);
+    expect(
+      countInspectCaptureOutputs({
+        capture: { mode: 'viewport' },
+        steps: [],
+        viewportCount: 2,
+      }),
+    ).toBe(2);
+    expect(inspectJobDeadlineMs({ deadline_ms: 20_000, viewports: ['desktop', 'mobile'] })).toBe(10_000);
+
+    // Fan-out keeps the existing single-viewport job/package contract per viewport.
+    const fannedRequest = inspectRequestSchema.parse({
+      source: { kind: 'artifact', artifact: 'quiet-harbor-4f2a' },
+      deadline_ms: 20_000,
+    });
+    const desktop = inspectJobOptionsForViewport(fannedRequest, 'desktop');
+    const mobile = inspectJobOptionsForViewport(fannedRequest, 'mobile');
+    expect(desktop.viewport).toBe('desktop');
+    expect(mobile.viewport).toBe('mobile');
+    expect(desktop.deadline_ms).toBe(10_000);
+    expect(mobile.deadline_ms).toBe(10_000);
   });
 });
 
@@ -804,6 +931,174 @@ describe('offline render packages and results', () => {
         category: 'render',
         message: 'failed',
         details: { selector: '#x' },
+      }).success,
+    ).toBe(false);
+  });
+});
+
+describe('combined multi-viewport results', () => {
+  function makeChild(
+    jobId: string,
+    viewport: 'desktop' | 'mobile',
+    elapsed_ms: number,
+    captureCount: 1 | 2 = 1,
+  ) {
+    const childRequest = inspectRequestSchema.parse({
+      source: { kind: 'draft', type: 'text/markdown', content: '# x' },
+      viewports: [viewport],
+      ...(captureCount === 2 ? { steps: [{ action: 'capture', id: 'extra' }] } : {}),
+    });
+    const captures = [makeCapture(`main-${viewport}`, 'initial', viewport)];
+    if (captureCount === 2) captures.push(makeCapture(`extra-${viewport}`, 'step', viewport));
+    const captureBytesTotal = captures.reduce((sum, capture) => sum + capture.byte_length, 0);
+    return inspectResultSchema.parse({
+      status: 'ok',
+      job_id: jobId,
+      elapsed_ms,
+      provenance: { source_kind: 'draft', content_sha256: SHA_A },
+      captures,
+      diagnostics: emptyDiagnostics(),
+      visual_judgment: 'required',
+      summary: makeSummary(childRequest, {
+        job_id: jobId,
+        elapsed_ms,
+        capture_count: captureCount,
+        capture_bytes: captureBytesTotal,
+      }),
+    });
+  }
+
+  const DESKTOP_ID = '22222222-2222-4222-8222-222222222222';
+  const MOBILE_ID = '33333333-3333-4333-8333-333333333333';
+  const TABLET_ID = '44444444-4444-4444-8444-444444444444';
+
+  it('accepts a desktop + mobile fan-out and validates aggregate budgets', () => {
+    const desktop = makeChild(DESKTOP_ID, 'desktop', 4000);
+    const mobile = makeChild(MOBILE_ID, 'mobile', 5000);
+    const captureBytesTotal = desktop.summary.capture_bytes + mobile.summary.capture_bytes;
+    const combined: InspectCombinedResult = inspectCombinedResultSchema.parse({
+      status: 'ok',
+      elapsed_ms: 5500,
+      deadline_ms: 20_000,
+      results: [desktop, mobile],
+      capture_count: 2,
+      capture_bytes: captureBytesTotal,
+      visual_judgment: 'required',
+    });
+    expect(combined.results).toHaveLength(2);
+    expect(combined.capture_count).toBe(2);
+
+    // Aggregate capture budget: three viewports x two captures = 6 > 4.
+    const third = makeChild(TABLET_ID, 'desktop', 1000, 2);
+    expect(
+      inspectCombinedResultSchema.safeParse({
+        status: 'ok',
+        elapsed_ms: 5500,
+        deadline_ms: 20_000,
+        results: [
+          makeChild(DESKTOP_ID, 'desktop', 1000, 2),
+          makeChild(MOBILE_ID, 'mobile', 1000, 2),
+          third,
+        ],
+        capture_count: 6,
+        capture_bytes: captureBytesTotal,
+        visual_judgment: 'required',
+      }).success,
+    ).toBe(false);
+
+    // Aggregate work time: children use 9000ms while the shared deadline is only 8000ms.
+    expect(
+      inspectCombinedResultSchema.safeParse({
+        status: 'ok',
+        elapsed_ms: 5500,
+        deadline_ms: 8000,
+        results: [desktop, mobile],
+        capture_count: 2,
+        capture_bytes: captureBytesTotal,
+        visual_judgment: 'required',
+      }).success,
+    ).toBe(false);
+
+    // Wall-clock elapsed cannot exceed the combined deadline.
+    expect(
+      inspectCombinedResultSchema.safeParse({
+        status: 'ok',
+        elapsed_ms: 21_000,
+        deadline_ms: 20_000,
+        results: [desktop, mobile],
+        capture_count: 2,
+        capture_bytes: captureBytesTotal,
+        visual_judgment: 'required',
+      }).success,
+    ).toBe(false);
+
+    // Status and visual judgment must match the child results.
+    expect(
+      inspectCombinedResultSchema.safeParse({
+        status: 'render_failed',
+        elapsed_ms: 5500,
+        deadline_ms: 20_000,
+        results: [desktop, mobile],
+        capture_count: 2,
+        capture_bytes: captureBytesTotal,
+        visual_judgment: 'required',
+      }).success,
+    ).toBe(false);
+
+    // Duplicate viewports in one fan-out are rejected.
+    expect(
+      inspectCombinedResultSchema.safeParse({
+        status: 'ok',
+        elapsed_ms: 5500,
+        deadline_ms: 20_000,
+        results: [desktop, { ...desktop, job_id: TABLET_ID }],
+        capture_count: 2,
+        capture_bytes: captureBytesTotal,
+        visual_judgment: 'required',
+      }).success,
+    ).toBe(false);
+  });
+
+  it('enforces the aggregate 4 MiB image budget across viewports', () => {
+    const bigBytes = Buffer.alloc(3 * 1024 * 1024, 9);
+    const bigB64 = bigBytes.toString('base64');
+    const makeBigChild = (jobId: string, viewport: 'desktop' | 'mobile') => {
+      const childRequest = inspectRequestSchema.parse({
+        source: { kind: 'draft', type: 'text/markdown', content: '# x' },
+        viewports: [viewport],
+      });
+      const capture = {
+        ...makeCapture(`big-${viewport}`, 'initial', viewport),
+        data_base64: bigB64,
+        byte_length: bigBytes.length,
+      };
+      return inspectResultSchema.parse({
+        status: 'ok',
+        job_id: jobId,
+        elapsed_ms: 1000,
+        provenance: { source_kind: 'draft', content_sha256: SHA_A },
+        captures: [capture],
+        diagnostics: emptyDiagnostics(),
+        visual_judgment: 'required',
+        summary: makeSummary(childRequest, {
+          job_id: jobId,
+          elapsed_ms: 1000,
+          capture_count: 1,
+          capture_bytes: bigBytes.length,
+        }),
+      });
+    };
+    const desktop = makeBigChild(DESKTOP_ID, 'desktop');
+    const mobile = makeBigChild(MOBILE_ID, 'mobile');
+    expect(
+      inspectCombinedResultSchema.safeParse({
+        status: 'ok',
+        elapsed_ms: 1500,
+        deadline_ms: 20_000,
+        results: [desktop, mobile],
+        capture_count: 2,
+        capture_bytes: bigBytes.length * 2,
+        visual_judgment: 'required',
       }).success,
     ).toBe(false);
   });
