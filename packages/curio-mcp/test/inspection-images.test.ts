@@ -424,6 +424,28 @@ describe('text-only visual fallback', () => {
     expect(text).not.toContain('super-secret-image-bytes');
   });
 
+  it('reserves disclosure bytes when leading text is long and truncates UTF-8 safely', () => {
+    const maxBytes = Buffer.byteLength(TEXT_ONLY_VISUAL_NOTICE, 'utf8') + 32;
+    const text = extractTextFromContent(
+      [
+        { type: 'text', text: '🔥'.repeat(500) },
+        { type: 'image', mimeType: 'image/png', data: marker },
+        { type: 'text', text: 'tail' },
+      ],
+      maxBytes,
+    );
+    expect(Buffer.byteLength(text, 'utf8')).toBeLessThanOrEqual(maxBytes);
+    expect(text).toContain(TEXT_ONLY_VISUAL_NOTICE);
+    expect(text).not.toContain(marker);
+    expect(text).not.toContain('\uFFFD');
+
+    // A multi-byte code point straddling the byte limit is dropped, never split.
+    const emojiOnly = extractTextFromContent('🔥🔥🔥', 5);
+    expect(emojiOnly).toBe('🔥');
+    expect(Buffer.byteLength(emojiOnly, 'utf8')).toBeLessThanOrEqual(5);
+    expect(emojiOnly).not.toContain('\uFFFD');
+  });
+
   it('bounds image blocks before treating them as displayable and reports malformed/oversized content', () => {
     const oversizedBase64 = Buffer.alloc(MAX_INSPECTION_IMAGE_BYTES + 1).toString('base64');
     expect(inspectImageBlockBytes({ type: 'image', data: oversizedBase64 })).toBe(MAX_INSPECTION_IMAGE_BYTES + 1);

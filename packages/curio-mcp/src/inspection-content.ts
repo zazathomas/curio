@@ -40,6 +40,10 @@ export function inspectImageBlockBytes(block: unknown): number | null {
   if (!rec || rec.type !== 'image') return null;
   const data = asString(rec.data);
   if (data === undefined) return null;
+  // Bound before copying/stripping whitespace: an oversized payload must never be copied
+  // on a text-only path. A base64 payload with no whitespace over the cap is oversized;
+  // whitespace-only padding beyond the cap is rejected too.
+  if (data.length > MAX_INSPECTION_IMAGE_BASE64_CHARS + 1_024) return null;
   const trimmed = data.replace(/\s+/g, '');
   if (trimmed.length === 0) return 0;
   // Every valid base64 quartet encodes at most 3 bytes. Reject non-base64 data rather
@@ -72,51 +76,102 @@ export function textOnlyImageNotice(block: unknown): string {
   if (!rec || rec.type !== 'image') return TEXT_ONLY_VISUAL_NOTICE;
   const data = asString(rec.data);
   if (data === undefined) return MALFORMED_IMAGE_NOTICE;
+  if (data.length > MAX_INSPECTION_IMAGE_BASE64_CHARS + 1_024) return OVERSIZED_IMAGE_NOTICE;
   const bytes = inspectImageBlockBytes(block);
   if (bytes === null) return MALFORMED_IMAGE_NOTICE;
-  if (bytes > MAX_INSPECTION_IMAGE_BYTES || data.replace(/\s+/g, '').length > MAX_INSPECTION_IMAGE_BASE64_CHARS) {
-    return OVERSIZED_IMAGE_NOTICE;
-  }
+  if (bytes > MAX_INSPECTION_IMAGE_BYTES) return OVERSIZED_IMAGE_NOTICE;
   return TEXT_ONLY_VISUAL_NOTICE;
 }
 
-function appendBounded(out: string, chunk: string, maxBytes: number): string {
-  if (!chunk) return out;
-  const current = Buffer.byteLength(out, 'utf8');
-  if (current >= maxBytes) return out;
-  const remaining = maxBytes - current;
-  if (Buffer.byteLength(chunk, 'utf8') <= remaining) return out + chunk;
-  return out + Buffer.from(chunk, 'utf8').subarray(0, remaining).toString('utf8');
+/** UTF-8-safe prefix at most `maxBytes` without splitting a code point or emitting U+FFFD. */
+function sliceUtf8(value: string, maxBytes: number): string {
+  if (maxBytes <= 0 || !value) return '';
+  const total = Buffer.byteLength(value, 'utf8');
+  if (total <= maxBytes) return value;
+  const bytes = Buffer.from(value, 'utf8');
+  let end = Math.min(maxBytes, bytes.length);
+  // If the cut lands on a continuation byte, back up to the start of that code point.
+  while (end > 0 && (bytes[end]! & 0xc0) === 0x80) end -= 1;
+  return bytes.subarray(0, end).toString('utf8');
 }
+
+/** Bound on image disclosures emitted by a text-only extraction (contract captures <= 4). */
+const MAX_TEXT_IMAGE_NOTICES = 16;
 
 /**
  * Extract assistant/tool content for a text-only path, preserving block order. Text blocks
  * are kept verbatim (bounded); image blocks become an explicit unavailable disclosure.
- * No base64 image data is ever copied into the result.
+ * Notice bytes are reserved before text so long leading text can never suppress the
+ * disclosure, and all clipping is UTF-8 safe. No base64 image data is ever copied.
  */
 export function extractTextFromContent(content: unknown, maxBytes = DEFAULT_MAX_TEXT_BYTES): string {
-  if (typeof content === 'string') return appendBounded('', content, maxBytes);
+  if (maxBytes <= 0) return '';
+  if (typeof content === 'string') return sliceUtf8(content, maxBytes);
   if (!Array.isArray(content)) return '';
-  let out = '';
-  let sawOversized = false;
+
+  const notices: string[] = [];
   for (const item of content) {
-    if (Buffer.byteLength(out, 'utf8') >= maxBytes) break;
+    const rec = asRecord(item);
+    if (!rec || rec.type !== 'image') continue;
+    if (notices.length < MAX_TEXT_IMAGE_NOTICES) notices.push(textOnlyImageNotice(rec));
+  }
+  if (notices.length === 0) {
+    let text = '';
+    for (const item of content) {
+      const rec = asRecord(item);
+      if (!rec || rec.type !== 'text' || typeof rec.text !== 'string') continue;
+      const remaining = maxBytes - Buffer.byteLength(text, 'utf8');
+      if (remaining <= 0) break;
+      text += sliceUtf8(rec.text, remaining);
+    }
+    return text;
+  }
+
+  // Reserve bytes for as many notices as fit; always keep at least one disclosure when an
+  // image exists (even if maxBytes is smaller than the full notice).
+  const usable: string[] = [];
+  let reserved = 0;
+  for (const notice of notices) {
+    const need = Buffer.byteLength(notice, 'utf8') + 2;
+    if (reserved + need > maxBytes) {
+      if (usable.length === 0) {
+        usable.push(notice);
+        reserved = Math.min(maxBytes, need);
+      }
+      break;
+    }
+    usable.push(notice);
+    reserved += need;
+  }
+
+  let out = '';
+  let remainingReserved = reserved;
+  let imageSeen = 0;
+  const used = (): number => Buffer.byteLength(out, 'utf8');
+  const appendUpTo = (chunk: string, limit: number): void => {
+    const allowed = Math.max(0, limit - used());
+    if (allowed <= 0 || !chunk) return;
+    out += sliceUtf8(chunk, allowed);
+  };
+
+  for (const item of content) {
     const rec = asRecord(item);
     if (!rec) continue;
     if (rec.type === 'text' && typeof rec.text === 'string') {
-      out = appendBounded(out, rec.text, maxBytes);
+      appendUpTo(rec.text, maxBytes - remainingReserved);
       continue;
     }
-    if (rec.type === 'image') {
-      const notice = textOnlyImageNotice(rec);
-      if (notice === OVERSIZED_IMAGE_NOTICE) sawOversized = true;
-      if (out.length > 0 && !out.endsWith('\n')) out = appendBounded(out, '\n', maxBytes);
-      out = appendBounded(out, notice, maxBytes);
-      out = appendBounded(out, '\n', maxBytes);
-    }
-  }
-  if (sawOversized && !out.includes(OVERSIZED_IMAGE_NOTICE)) {
-    out = appendBounded(out, `\n${OVERSIZED_IMAGE_NOTICE}`, maxBytes);
+    if (rec.type !== 'image') continue;
+    const index = imageSeen;
+    imageSeen += 1;
+    if (index >= usable.length) continue;
+    const notice = usable[index]!;
+    const reservedForThis = Buffer.byteLength(notice, 'utf8') + 2;
+    remainingReserved = Math.max(0, remainingReserved - reservedForThis);
+    const limit = maxBytes - remainingReserved;
+    if (out && !out.endsWith('\n')) appendUpTo('\n', limit);
+    appendUpTo(notice, limit);
+    if (used() < limit) out += '\n';
   }
   return out;
 }
