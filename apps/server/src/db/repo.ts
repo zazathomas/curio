@@ -29,7 +29,6 @@ import type {
   ArtifactCheckOutcome,
   ArtifactCheckRun,
   ArtifactDependency,
-  ArtifactInspectionClaim,
   ArtifactInspectionSummary,
   DependencyUpsertOutcome,
   InspectionClaimOutcome,

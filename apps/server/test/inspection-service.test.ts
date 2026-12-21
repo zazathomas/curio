@@ -18,7 +18,7 @@ import type { Actor } from '../src/context.js';
 import { InspectionService, type InspectionQueueLike } from '../src/services/inspection.js';
 import { InspectionAutomation } from '../src/services/inspectionAutomation.js';
 import { inspectionFailureResult } from '../src/services/inspectionQueue.js';
-import { createHarness, testConfig, type Harness } from './helpers.js';
+import { createHarness, type Harness } from './helpers.js';
 import { createArtifact, grant, signIn, webRequest, type Session } from './support.js';
 
 let harness: Harness | undefined;

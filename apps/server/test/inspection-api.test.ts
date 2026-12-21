@@ -7,7 +7,6 @@
 
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
-  MIME,
   buildInspectSummary,
   type InspectCapture,
   type InspectCombinedResult,

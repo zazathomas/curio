@@ -50,7 +50,7 @@ WORKDIR /app
 
 # dumb-init for correct signal handling on PID 1; Chromium + fonts power PDF exports.
 RUN apt-get update \
- && apt-get install -y --no-install-recommends dumb-init chromium fonts-liberation fonts-dejavu-core \
+ && apt-get install -y --no-install-recommends dumb-init chromium chromium-sandbox fonts-liberation fonts-dejavu-core \
  && rm -rf /var/lib/apt/lists/*
 
 COPY --from=builder --chown=1000:1000 /out/ ./

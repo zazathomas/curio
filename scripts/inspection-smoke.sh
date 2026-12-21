@@ -19,14 +19,25 @@ cleanup() {
 }
 trap cleanup EXIT
 
-# Fail if deployment templates/configs ever try to disable the Chromium sandbox or run
-# a privileged container. This is a static guard in addition to the runtime checks below.
-if grep -REn -- '--no-sandbox|privileged:[[:space:]]*true' \
+# Fail if deployment templates/configs ever try to disable the Chromium sandbox, weaken
+# seccomp to unconfined, or run a privileged container. This is a static guard in addition
+# to the runtime checks below.
+if grep -REn -- '--no-sandbox|privileged:[[:space:]]*true|seccomp[=:][[:space:]]*unconfined' \
   "$REPO_ROOT/Dockerfile" \
   "$REPO_ROOT"/docker-compose*.yml \
   "$REPO_ROOT"/docker \
   "$REPO_ROOT"/charts/curio >/dev/null 2>&1; then
-  echo "inspection smoke: deployment files must not disable the sandbox or use privileged containers" >&2
+  echo "inspection smoke: deployment files must not disable the sandbox, weaken seccomp, or use privileged containers" >&2
+  exit 1
+fi
+
+SECCOMP_PROFILE="$REPO_ROOT/docker/inspection-seccomp.json"
+if ! node -e '
+  const fs = require("node:fs");
+  const profile = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
+  if (profile.defaultAction !== "SCMP_ACT_ERRNO") process.exit(1);
+' "$SECCOMP_PROFILE"; then
+  echo "inspection smoke: seccomp profile must be default-deny (SCMP_ACT_ERRNO)" >&2
   exit 1
 fi
 
@@ -94,6 +105,7 @@ docker run -d --name "$NAME" \
   --read-only \
   --cap-drop ALL \
   --security-opt no-new-privileges:true \
+  --security-opt "seccomp=$SECCOMP_PROFILE" \
   --user 1000:1000 \
   --pids-limit 256 \
   --memory 1g \
@@ -166,7 +178,11 @@ docker exec "$NAME" node -e '
   const parsed = JSON.parse(raw);
   const result = parsed && typeof parsed === "object" && parsed.result ? parsed.result : parsed;
   if (!result || result.status !== "ok") {
-    throw new Error(`expected ok inspection, got ${result && result.status}`);
+    const error = result && result.error;
+    const errorInfo = error
+      ? ` (${error.code}${error.details && error.details.reason ? `/${error.details.reason}` : ""})`
+      : "";
+    throw new Error(`expected ok inspection, got ${result && result.status}${errorInfo}`);
   }
   if (!Array.isArray(result.captures) || result.captures.length < 1) {
     throw new Error("expected at least one capture");

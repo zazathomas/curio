@@ -72,8 +72,6 @@ const MERMAID_DIRECTIVE_RE =
 const XYFLOW_USAGE_RE = /(?:@xyflow\/react|reactflow|xyflow)/i;
 const REACT_USAGE_RE = new RegExp("(?:['\"`](?:react|react-dom|react-dom/client|react/jsx-runtime|lucide-react|recharts|@curio/ui|@tanstack/react-table|@xyflow/react|reactflow|motion(?:/react)?|framer-motion)['\"`]|__curioReact)");
 
-const markdown = markdownit('default', { html: false });
-
 /* ------------------------------ escaping ------------------------------ */
 
 function escapeHtmlText(value: string): string {
@@ -179,10 +177,6 @@ function sriFor(manifest: VendorManifest | null, vendorPath: string, bytes: Uint
 
 function dataUri(mime: string, bytes: Uint8Array): string {
   return `data:${mime};base64,${Buffer.from(bytes).toString('base64')}`;
-}
-
-function scriptDataUri(source: string): string {
-  return `data:text/javascript;base64,${Buffer.from(source, 'utf8').toString('base64')}`;
 }
 
 function mimeOfPath(filePath: string): string {

@@ -145,6 +145,7 @@ services:
       - ALL
     security_opt:
       - no-new-privileges:true
+      - seccomp:./docker/inspection-seccomp.json
     pids_limit: 256
     mem_limit: 1g
     cpus: 1.0

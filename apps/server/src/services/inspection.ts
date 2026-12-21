@@ -394,14 +394,6 @@ function assertResultMatchesJob(job: InspectRenderPackage, result: InspectResult
   }
 }
 
-type CombinedFailure = {
-  code: InspectErrorCode;
-  category: InspectErrorCategory;
-  message: string;
-  retryable?: boolean;
-  details?: InspectErrorDetails;
-};
-
 export class InspectionService {
   private readonly queue: InspectionQueueLike;
   private readonly now: () => number;

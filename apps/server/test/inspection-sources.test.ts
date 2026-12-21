@@ -6,7 +6,6 @@
  * offline capability limitations, slides without speaker notes and Mermaid/SVG rendering.
  */
 
-import { createHash } from 'node:crypto';
 import { mkdtemp, mkdir, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -17,12 +16,10 @@ import {
   inspectJobOptionsForViewport,
   inspectRequestSchema,
   type InspectSource,
-  type InspectAsset,
 } from '@curio/shared';
-import { createHarness, jsonRequest, type Harness } from './helpers.js';
+import { createHarness, type Harness } from './helpers.js';
 import { createArtifact, grant, signIn, webRequest, type Session } from './support.js';
 import type { Actor } from '../src/context.js';
-import { envPolicy } from '../src/services/policy.js';
 import {
   buildInspectRenderPackage,
   inspectionCapabilityLimitations,

@@ -33,7 +33,6 @@ import type { AppConfig } from '../config.js';
 import type { Logger } from '../logger.js';
 import { ServiceError } from './errors.js';
 
-const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const NO_FOLLOW = fsConstants.O_NOFOLLOW ?? 0;
 
 /** Hard queue bounds shared by all server replicas through the private queue volume. */

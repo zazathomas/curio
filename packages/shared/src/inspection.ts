@@ -168,7 +168,6 @@ export type InspectErrorCategory = (typeof INSPECT_ERROR_CATEGORIES)[number];
 
 const SHA256_RE = /^[0-9a-f]{64}$/;
 const IDENTIFIER_RE = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
-const CONTROL_CHARS_RE = /[\u0000-\u001f\u007f]/;
 const BASE64_RE = /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/;
 const SAFE_MIME_RE = /^[a-z0-9][a-z0-9.+-]*\/[a-z0-9][a-z0-9.+-]*$/;
 
@@ -204,17 +203,25 @@ function issue(ctx: z.RefinementCtx, path: (string | number)[], message: string)
   ctx.addIssue({ code: z.ZodIssueCode.custom, path, message });
 }
 
+/** True when any Unicode code point is a C0 control (U+0000-U+001F) or DEL (U+007F). */
+function hasControlChars(value: string): boolean {
+  for (const char of value) {
+    const codePoint = char.codePointAt(0)!;
+    if (codePoint <= 0x1f || codePoint === 0x7f) return true;
+  }
+  return false;
+}
+
 function controlFreeText(label: string, max: number) {
   return z
     .string()
     .trim()
     .min(1, `${label} is required.`)
     .max(max, `${label} must be at most ${max} characters.`)
-    .refine((value) => !CONTROL_CHARS_RE.test(value), `${label} must not contain control characters.`);
+    .refine((value) => !hasControlChars(value), `${label} must not contain control characters.`);
 }
 
 const positiveInt = z.number().int().positive();
-const epochMs = z.number().finite().int().nonnegative().max(Number.MAX_SAFE_INTEGER);
 
 /* ------------------------------------------------------------------ */
 /* Viewport, capture, comparison thresholds                            */
