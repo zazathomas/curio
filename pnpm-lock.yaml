@@ -133,6 +133,28 @@ importers:
         specifier: ^22.15.0
         version: 22.20.7
 
+  apps/inspection-worker:
+    dependencies:
+      '@curio/shared':
+        specifier: workspace:*
+        version: link:../../packages/shared
+      marked:
+        specifier: ^15.0.12
+        version: 15.0.12
+      playwright-core:
+        specifier: ^1.56.0
+        version: 1.65.1
+      sharp:
+        specifier: ^0.34.4
+        version: 0.34.5
+      zod:
+        specifier: ^3.25.0
+        version: 3.25.76
+    devDependencies:
+      '@types/node':
+        specifier: ^22.15.0
+        version: 22.20.7
+
   apps/server:
     dependencies:
       '@aws-sdk/client-s3':

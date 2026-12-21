@@ -27,6 +27,7 @@ export default defineConfig({
       'packages/**/test/**/*.test.ts',
       'apps/server/test/**/*.test.ts',
       'apps/export-worker/test/**/*.test.ts',
+      'apps/inspection-worker/test/**/*.test.ts',
       'apps/web/test/**/*.test.ts',
       // Pure ESM helpers shared with the agent daemon script (scripts/lib/*.mjs).
       'scripts/lib/**/*.test.mjs',
