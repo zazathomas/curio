@@ -60,6 +60,8 @@ type WorkerErrorReason =
   | 'oversized'
   | 'queue_inspection_failed';
 
+type ResultFailureReason = 'worker_crashed' | 'unreadable_result' | 'invalid_payload' | 'oversized';
+
 interface FailureInit {
   code: InspectErrorCode;
   category: InspectErrorCategory;
@@ -409,15 +411,20 @@ async function validateResultImages(result: InspectResult): Promise<void> {
     if (totalBytes > MAX_INSPECT_IMAGE_BYTES) throw new Error('capture byte budget exceeded');
     const buffer = Buffer.from(capture.data_base64, 'base64');
     if (buffer.byteLength !== capture.byte_length) throw new Error('capture length mismatch');
-    let meta: sharp.Metadata;
+    let format: string | undefined;
+    let width: number | undefined;
+    let height: number | undefined;
     try {
-      meta = await sharp(buffer).metadata();
+      const meta = await sharp(buffer).metadata();
+      format = meta.format;
+      width = meta.width;
+      height = meta.height;
     } catch {
       throw new Error('capture image decode failed');
     }
     const expectedFormat = capture.mime === 'image/png' ? 'png' : 'jpeg';
-    if (meta.format !== expectedFormat) throw new Error('capture encoding mismatch');
-    if (meta.width !== capture.width || meta.height !== capture.height) {
+    if (format !== expectedFormat) throw new Error('capture encoding mismatch');
+    if (width !== capture.width || height !== capture.height) {
       throw new Error('capture dimensions mismatch');
     }
   }
@@ -427,7 +434,7 @@ async function validateResultImages(result: InspectResult): Promise<void> {
 export async function validateInspectionQueueResult(
   text: string,
   expectedJobId: string,
-): Promise<{ ok: true; result: InspectResult } | { ok: false; reason: WorkerErrorReason }> {
+): Promise<{ ok: true; result: InspectResult } | { ok: false; reason: ResultFailureReason }> {
   let json: unknown;
   try {
     json = JSON.parse(text);
@@ -755,7 +762,7 @@ export class InspectionQueueService {
           ? Math.min(options.timeoutMs, MAX_INSPECT_DEADLINE_MS + this.waitGraceMs)
           : job.options.deadline_ms + this.waitGraceMs;
       const deadline = Date.now() + waitBudget;
-      let lastError: WorkerErrorReason | undefined;
+      let lastError: ResultFailureReason | undefined;
 
       while (Date.now() <= deadline) {
         if (options.signal?.aborted) {
@@ -810,7 +817,7 @@ export class InspectionQueueService {
       }
 
       const elapsed = Math.max(0, Date.now() - startedAt);
-      if (lastError !== undefined && lastError !== 'timeout') {
+      if (lastError !== undefined) {
         this.logger.warn('inspection.job_failed', {
           job_id: job.job_id,
           reason: lastError,
