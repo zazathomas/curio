@@ -20,6 +20,14 @@ if (( $# == 0 )); then
     echo 'The curated Postgres parity list is empty.' >&2
     exit 1
   fi
+  # Automated inspection storage is dialect-critical; keep it in the default parity run.
+  has_inspection_storage=0
+  for arg in "${args[@]}"; do
+    if [[ "$arg" == 'apps/server/test/inspection-storage.test.ts' ]]; then has_inspection_storage=1; fi
+  done
+  if (( has_inspection_storage == 0 )); then
+    args+=('apps/server/test/inspection-storage.test.ts')
+  fi
 elif [[ $1 == --all ]]; then
   shift
   args=(apps/server/test "$@")

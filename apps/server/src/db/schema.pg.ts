@@ -592,6 +592,48 @@ export const editProposalCheckOutcomes = pgTable(
   ],
 );
 
+/* ------------- Automated inspection summaries & claims (0044) ------------- */
+
+/** One sanitized automated inspection summary per exact published version/hash and viewport key. */
+export const artifactInspectionSummaries = pgTable(
+  'artifact_inspection_summaries',
+  {
+    artifactId: text('artifact_id').notNull(),
+    version: integer('version').notNull(),
+    contentSha256: text('content_sha256').notNull(),
+    viewportKey: text('viewport_key').notNull(),
+    jobId: text('job_id').notNull(),
+    trigger: text('trigger').notNull(),
+    status: text('status').notNull(),
+    recordedAt: bigint('recorded_at', { mode: 'number' }).notNull(),
+    expiresAt: bigint('expires_at', { mode: 'number' }).notNull(),
+    summaryJson: text('summary_json').notNull(),
+  },
+  (table) => [
+    primaryKey({ columns: [table.artifactId, table.version, table.contentSha256, table.viewportKey] }),
+    index('idx_artifact_inspection_summaries_version').on(table.artifactId, table.version, table.recordedAt),
+    index('idx_artifact_inspection_summaries_expires').on(table.expiresAt),
+  ],
+);
+
+/** Expiring dedupe claim for automatic inspection scheduling, one per exact published source. */
+export const artifactInspectionClaims = pgTable(
+  'artifact_inspection_claims',
+  {
+    artifactId: text('artifact_id').notNull(),
+    version: integer('version').notNull(),
+    contentSha256: text('content_sha256').notNull(),
+    trigger: text('trigger').notNull(),
+    claimId: text('claim_id').notNull(),
+    claimedAt: bigint('claimed_at', { mode: 'number' }).notNull(),
+    expiresAt: bigint('expires_at', { mode: 'number' }).notNull(),
+  },
+  (table) => [
+    primaryKey({ columns: [table.artifactId, table.version, table.contentSha256] }),
+    index('idx_artifact_inspection_claims_expires').on(table.expiresAt),
+  ],
+);
+
 /* ------------- Explicit source pins (dependent → source id + version) ------------- */
 
 /** One editor-declared pin of an exact source version; `artifactId` is the dependent. */
