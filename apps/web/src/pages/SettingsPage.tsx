@@ -36,6 +36,7 @@ const ALL_SCOPES = [
   'curio:share',
   'curio:delete',
   'curio:storage_write',
+  'curio:inspect',
   'admin',
 ];
 

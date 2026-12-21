@@ -22,6 +22,7 @@ import type { ExportService } from '../../services/export.js';
 import type { ProposalService } from '../../services/proposals.js';
 import type { BrowserCheckService } from '../../services/browserChecks.js';
 import type { HandoffService } from '../../services/handoff.js';
+import type { InspectionService } from '../../services/inspection.js';
 import type { Logger } from '../../logger.js';
 
 export interface McpDeps {
@@ -40,6 +41,8 @@ export interface McpDeps {
   proposals: ProposalService;
   /** Version-specific browser checks surfaced through `curio_get include_checks`. */
   checks: BrowserCheckService;
+  /** Opt-in offline visual inspection (`curio_inspect`) and authorized summaries. */
+  inspection: InspectionService;
   /** Compact `curio://{slug}/handoff` metadata projection for agents. */
   handoff: HandoffService;
   logger: Logger;

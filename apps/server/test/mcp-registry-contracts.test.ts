@@ -176,6 +176,34 @@ describe('MCP registry contracts', () => {
     expect(errorPayload(mint!)).toMatchObject({ error: 'artifact_scope_violation' });
     expect(artifactScopeFailure(artifactScoped, 'curio_whoami', {})).toBeNull();
     expect(artifactScopeFailure(makeActor(), 'curio_get', { artifact: 'anything' })).toBeNull();
+    expect(
+      artifactScopeFailure(artifactScoped, 'curio_inspect', {
+        source: { kind: 'artifact', artifact: 'allowed' },
+      }),
+    ).toBeNull();
+    expect(
+      errorPayload(
+        artifactScopeFailure(artifactScoped, 'curio_inspect', {
+          source: { kind: 'artifact', artifact: 'other' },
+        })!,
+      ),
+    ).toMatchObject({ error: 'artifact_scope_violation' });
+    expect(
+      errorPayload(
+        artifactScopeFailure(artifactScoped, 'curio_inspect', {
+          source: { kind: 'draft', type: 'text/plain', content: 'x' },
+        })!,
+      ),
+    ).toMatchObject({ error: 'artifact_scope_violation' });
+  });
+
+  it('hides curio_inspect in discovery while the deployment leaves inspection disabled', () => {
+    const full = makeActor();
+    expect(visibleToolNames(full, { inspectionEnabled: true })).toContain('curio_inspect');
+    expect(visibleToolNames(full, { inspectionEnabled: false })).not.toContain('curio_inspect');
+    expect(
+      toolDescriptorsFor(full, false, { inspectionEnabled: false }).map((tool) => tool.name),
+    ).not.toContain('curio_inspect');
   });
 
   it('rejects unknown tools and missing scopes with the documented error shape', async () => {
@@ -287,6 +315,7 @@ describe('curio_get discovery/runtime contract', () => {
     expect(properties.include_comments?.default).toBe(CURIO_GET_DEFAULTS.include_comments);
     expect(properties.include_pending?.default).toBe(CURIO_GET_DEFAULTS.include_pending);
     expect(properties.include_checks?.default).toBe(CURIO_GET_DEFAULTS.include_checks);
+    expect(properties.include_inspection?.default).toBe(CURIO_GET_DEFAULTS.include_inspection);
     expect(properties.manifest?.default).toBe(CURIO_GET_DEFAULTS.manifest);
 
     const normalized = parseCurioGetArguments({ artifact: 'quiet-harbor-4f2a' });
@@ -299,6 +328,7 @@ describe('curio_get discovery/runtime contract', () => {
       includeComments: false,
       includePending: false,
       includeChecks: false,
+      includeInspection: false,
       manifest: false,
       file: undefined,
       lineStart: undefined,

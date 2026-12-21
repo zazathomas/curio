@@ -314,9 +314,9 @@ describe('MCP server (AI-1..AI-8)', () => {
   });
 
   it('matches portable skill tool names and JSON argument examples to tools/list', async () => {
-    harness = await createHarness();
+    harness = await createHarness({ env: { INSPECTION_ENABLED: 'true' } });
     const owner = await signIn(harness, 'skill@example.com');
-    const token = await issueToken(harness, owner.userId, ['curio:read', 'curio:write', 'curio:share', 'curio:comment', 'curio:delete', 'curio:export', 'curio:storage_write']);
+    const token = await issueToken(harness, owner.userId, ['curio:read', 'curio:write', 'curio:share', 'curio:comment', 'curio:delete', 'curio:export', 'curio:storage_write', 'curio:inspect']);
     const session = await openSession(harness, token);
     const list = await rpc(harness, token, 'tools/list', {}, session);
     expect(list.status).toBe(200);

@@ -21,6 +21,7 @@ import { sharingHandlers } from './sharing.js';
 import { commentHandlers } from './comments.js';
 import { storageHandlers } from './storage.js';
 import { exportHandlers } from './exports.js';
+import { inspectionHandlers } from './inspection.js';
 import { proposalHandlers } from './proposals.js';
 
 export const TOOL_HANDLERS: Record<McpToolName, ToolHandler> = {
@@ -31,6 +32,7 @@ export const TOOL_HANDLERS: Record<McpToolName, ToolHandler> = {
   ...storageHandlers,
   ...exportHandlers,
   ...proposalHandlers,
+  ...inspectionHandlers,
 } as Record<McpToolName, ToolHandler>;
 
 /** Every advertised tool must have exactly one handler; a missing one is a startup error. */

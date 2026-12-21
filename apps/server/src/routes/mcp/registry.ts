@@ -14,6 +14,7 @@ import {
   PDF_PAGE_SIZES,
   PHASE1_TOOLS,
   PHASE4_TOOLS,
+  PHASE5_TOOLS,
   SUPPORTED_MIME_TYPES,
   TOOL_ANNOTATIONS,
   TOOL_SCOPES,
@@ -45,6 +46,7 @@ export const IMPLEMENTED_TOOLS: readonly McpToolName[] = [
   'curio_export',
   ...PHASE4_TOOLS,
   ...GOVERNANCE_TOOLS,
+  ...PHASE5_TOOLS,
 ];
 
 /** Tools that mint a brand-new artifact; an artifact-scoped credential can never call them. */
@@ -81,6 +83,7 @@ export const TOOL_SLUG_ARGS: Partial<Record<McpToolName, readonly string[]>> = {
   curio_proposal_reject: ['artifact'],
   curio_proposal_reapply: ['artifact'],
   curio_set_governance: ['artifact'],
+  curio_inspect: ['source'],
 };
 
 const ARTIFACT_PROP = {
@@ -667,6 +670,105 @@ export const TOOL_SCHEMAS: Partial<Record<McpToolName, { description: string; in
       },
     },
   },
+  curio_inspect: {
+    description:
+      'Opt-in offline visual inspection of an exact published version, a staged edit proposal side, or an ephemeral standalone draft. Requires the explicit curio:inspect scope and current read/proposal permission; drafts additionally require write authority and are never persisted. Returns bounded native MCP image blocks bound to the pinned source, viewport and step, plus untrusted diagnostics. Never returns a pass/fail verdict; a human or agent must judge the images. Deployment must enable INSPECTION_ENABLED.',
+    inputSchema: {
+      type: 'object',
+      required: ['source'],
+      properties: {
+        source: {
+          description:
+            'Exact pinned source. artifact: published artifact slug plus optional version; proposal: artifact, proposal_id and base|staged side; draft: inspectable type plus content or bundle files (creates no version or artifact).',
+          oneOf: [
+            {
+              type: 'object',
+              additionalProperties: false,
+              required: ['kind', 'artifact'],
+              properties: {
+                kind: { type: 'string', const: 'artifact' },
+                artifact: ARTIFACT_PROP,
+                version: { type: 'integer', minimum: 1 },
+              },
+            },
+            {
+              type: 'object',
+              additionalProperties: false,
+              required: ['kind', 'artifact', 'proposal_id'],
+              properties: {
+                kind: { type: 'string', const: 'proposal' },
+                artifact: ARTIFACT_PROP,
+                proposal_id: { type: 'string', minLength: 1, maxLength: 128 },
+                side: { type: 'string', enum: ['base', 'staged'], default: 'staged' },
+              },
+            },
+            {
+              type: 'object',
+              additionalProperties: false,
+              required: ['kind', 'type'],
+              properties: {
+                kind: { type: 'string', const: 'draft' },
+                type: { type: 'string', enum: [...SUPPORTED_MIME_TYPES] },
+                content: { type: 'string' },
+                files: { type: 'object', additionalProperties: { type: 'string' } },
+              },
+            },
+          ],
+        },
+        viewports: {
+          type: 'array',
+          minItems: 1,
+          maxItems: 4,
+          description: 'Named (desktop, mobile) or custom viewports; defaults to desktop + mobile.',
+          items: {
+            anyOf: [
+              { type: 'string', enum: ['desktop', 'mobile'] },
+              {
+                type: 'object',
+                additionalProperties: false,
+                required: ['width', 'height'],
+                properties: {
+                  width: { type: 'integer', minimum: 240, maximum: 3840 },
+                  height: { type: 'integer', minimum: 240, maximum: 12000 },
+                  device_scale_factor: { type: 'number', minimum: 0.5, maximum: 3 },
+                },
+              },
+            ],
+          },
+        },
+        theme: { type: 'string', enum: ['light', 'dark'], default: 'light' },
+        capture: {
+          type: 'object',
+          additionalProperties: false,
+          properties: {
+            mode: { type: 'string', enum: ['viewport', 'full_page', 'segmented'], default: 'viewport' },
+            segments: { type: 'integer', minimum: 2, maximum: 4 },
+            format: { type: 'string', enum: ['png', 'jpeg'], default: 'png' },
+          },
+        },
+        slide: { type: 'integer', minimum: 1, maximum: 10000 },
+        diagnostics: { type: 'boolean', default: true },
+        steps: {
+          type: 'array',
+          maxItems: 10,
+          description:
+            'Replayable accessible interactions (click, fill, select, scroll, press, wait_for, capture). No selectors, scripts, URLs or arbitrary JavaScript.',
+          items: { type: 'object', description: 'One replayable accessible interaction step.' },
+        },
+        deadline_ms: { type: 'integer', minimum: 50, maximum: 20000, default: 20000 },
+        comparison: {
+          type: 'object',
+          additionalProperties: false,
+          properties: {
+            pixel_threshold: { type: 'number', minimum: 0, maximum: 1, default: 0.1 },
+            max_diff_ratio: { type: 'number', minimum: 0, maximum: 1, default: 0.01 },
+            ignore_antialiasing: { type: 'boolean', default: true },
+          },
+        },
+        compare_version: { type: 'integer', minimum: 1 },
+      },
+    },
+  },
   curio_set_governance: {
     description:
       'Update artifact governance flags (public, agent_share_lock, forking_disabled, max_versions). Requires owner/co_owner role and curio:share scope. Enabling public=true via an agent triggers HL-2 human confirmation. idempotency_key is accepted only when public is the sole setting. Note: agent_proposal_lock is browser-only (always returns 403 when invoked by an agent).',
@@ -749,6 +851,22 @@ export function artifactScopeFailure(
   for (const argName of TOOL_SLUG_ARGS[name] ?? []) {
     const raw = args[argName];
     if (raw === undefined || raw === null) continue;
+    if (argName === 'source' && typeof raw === 'object' && !Array.isArray(raw)) {
+      const source = raw as Record<string, unknown>;
+      if (source.kind === 'draft') {
+        return violation(
+          `This token is scoped to ${allowed.join(', ')} and cannot inspect a standalone draft.`,
+        );
+      }
+      const rawArtifact = source.artifact;
+      const target = typeof rawArtifact === 'string' ? slugFrom(rawArtifact) : '';
+      if (allowed.includes(target)) continue;
+      return violation(
+        target
+          ? `This token is scoped to ${allowed.join(', ')} and cannot access "${target}".`
+          : `Argument "${argName}" of ${name} must name an artifact within this token's scope (${allowed.join(', ')}).`,
+      );
+    }
     const target = typeof raw === 'string' ? slugFrom(raw) : '';
     if (allowed.includes(target)) continue;
     return violation(
@@ -768,11 +886,19 @@ export const MCP_INSTRUCTIONS = [
   'Large bundles do not need a full read: curio_get manifest:true lists files with sizes and hashes, then file reads one file and line_start/line_end read a bounded window; search returns matching lines. Continuations carry a version-pinned cursor and if_sha256 skips an unchanged payload.',
   'Slow down on destructive actions: curio_share, curio_revoke, and curio_delete may require human confirmation and will return a confirmation URL plus code.',
   'TypeScript/JSX artifacts are transpiled server-side on publish; syntax errors return file/line/column so you can fix them in the same turn.',
+  'Visual inspection (curio_inspect) is opt-in, requires the curio:inspect scope and an operator-enabled server: it returns bounded screenshots bound to the pinned source, viewport and step plus untrusted diagnostics. Judge the returned images yourself; render failures and unavailable states are not visual passes, and only make corrections authorized by your artifact permissions.',
 ].join(' ');
 
 /** Tool names visible to a credential (AI-3); `curio_whoami` reports the same list. */
-export function visibleToolNames(actor: Pick<Actor, 'scopes'>): McpToolName[] {
-  return IMPLEMENTED_TOOLS.filter((tool) => hasScope(actor.scopes, MCP_TOOL_SCOPES[tool]));
+export function visibleToolNames(
+  actor: Pick<Actor, 'scopes'>,
+  options: { inspectionEnabled?: boolean } = {},
+): McpToolName[] {
+  const inspectionEnabled = options.inspectionEnabled ?? true;
+  return IMPLEMENTED_TOOLS.filter((tool) => {
+    if (tool === 'curio_inspect' && !inspectionEnabled) return false;
+    return hasScope(actor.scopes, MCP_TOOL_SCOPES[tool]);
+  });
 }
 
 export interface ToolDescriptor {
@@ -788,8 +914,12 @@ export interface ToolDescriptor {
  * `_meta.ui`, and only on the read-only tool this server ships a trusted preview for.
  * Everyone else sees the exact legacy tool descriptors (text-only fallback).
  */
-export function toolDescriptorsFor(actor: Pick<Actor, 'scopes'>, appHost: boolean): ToolDescriptor[] {
-  return visibleToolNames(actor).map((tool) => {
+export function toolDescriptorsFor(
+  actor: Pick<Actor, 'scopes'>,
+  appHost: boolean,
+  options: { inspectionEnabled?: boolean } = {},
+): ToolDescriptor[] {
+  return visibleToolNames(actor, options).map((tool) => {
     const schema = toolSchemaFor(tool);
     return {
       name: tool,

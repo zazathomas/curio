@@ -101,8 +101,9 @@ describe('scopes (AI-3)', () => {
   });
 
   it('maps every Phase 1, 2, 4 and governance tool to a scope and annotation set', () => {
-    expect(Object.keys(TOOL_SCOPES)).toHaveLength(25);
+    expect(Object.keys(TOOL_SCOPES)).toHaveLength(26);
     expect(TOOL_SCOPES.curio_set_governance).toBe('curio:share');
+    expect(TOOL_SCOPES.curio_inspect).toBe('curio:inspect');
     expect(TOOL_SCOPES.curio_patch).toBe('curio:write');
     expect(TOOL_SCOPES.curio_share).toBe('curio:share');
     for (const [tool, annotations] of Object.entries(TOOL_ANNOTATIONS)) {

@@ -37,12 +37,13 @@ export const readHandlers: Partial<Record<McpToolName, ToolHandler>> = {
       input.includeComments ? 'include_comments' : null,
       input.includePending ? 'include_pending' : null,
       input.includeChecks ? 'include_checks' : null,
+      input.includeInspection ? 'include_inspection' : null,
     ].filter((value): value is string => value !== null);
     if (expansions.length > 0 && (bounded || ifSha256 !== undefined)) {
       throw new ServiceError(
         400,
         'invalid_request',
-        `${bounded ? 'Bounded' : 'Conditional'} reads return a source projection with a hard byte budget and cannot also append ${expansions.join(', ')}. Read the source with this call, then use curio_comments_list for comments, curio_get include_pending for pending edit requests, or curio_get include_checks (without bounded arguments) for checks.`,
+        `${bounded ? 'Bounded' : 'Conditional'} reads return a source projection with a hard byte budget and cannot also append ${expansions.join(', ')}. Read the source with this call, then use curio_comments_list for comments, curio_get include_pending for pending edit requests, curio_get include_checks (without bounded arguments) for checks, or curio_get include_inspection for inspection summaries.`,
         { incompatible: expansions, bounded, conditional: ifSha256 !== undefined },
       );
     }
@@ -138,12 +139,26 @@ export const readHandlers: Partial<Record<McpToolName, ToolHandler>> = {
       // Same service as REST `GET /checks`: server-sanitized enums and positions, so no fencing is needed.
       const checks = await ctx.deps.checks.list(ctx.actor, slug, { version: normalizedView.version.version });
       payload.checks = checks;
-      if (!hasComments && !hasPending) return withPreview(ok(payload), includePreviewText);
+    }
+    if (input.includeInspection && normalizedView.version) {
+      // Authorized exact-version summaries (requires curio:inspect); service rechecks live actor
+      // and artifact permissions on every call, including after revocation.
+      const inspection = await ctx.deps.inspection.summaries(ctx.actor, slug, {
+        version: normalizedView.version.version,
+      });
+      payload.inspection = inspection;
+    }
+    if (!hasComments && !hasPending && (input.includeChecks || input.includeInspection)) {
+      return withPreview(ok(payload), includePreviewText);
     }
     if (hasComments || hasPending) {
       const { comments, ...safeView } = normalizedView;
       const fencedBlocks: string[] = [];
-      const summaryMeta: Record<string, unknown> = { ...safeView, ...(payload.checks ? { checks: payload.checks } : {}) };
+      const summaryMeta: Record<string, unknown> = {
+        ...safeView,
+        ...(payload.checks ? { checks: payload.checks } : {}),
+        ...(payload.inspection ? { inspection: payload.inspection } : {}),
+      };
       const summaryKinds = [
         ...untrustedKinds,
         ...(hasComments ? ['comments'] : []),
@@ -341,7 +356,9 @@ export const readHandlers: Partial<Record<McpToolName, ToolHandler>> = {
         max_bundle_files: policy.MAX_BUNDLE_FILES,
       },
       vendored_libraries: VENDORED_LIBRARIES,
-      tools_visible: visibleToolNames(ctx.actor),
+      tools_visible: visibleToolNames(ctx.actor, {
+        inspectionEnabled: ctx.deps.config.INSPECTION_ENABLED === true,
+      }),
     });
   },
 };

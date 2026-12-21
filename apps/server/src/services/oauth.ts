@@ -29,6 +29,7 @@ export const OAUTH_SCOPES: readonly Scope[] = [
   SCOPE.DELETE,
   SCOPE.STORAGE_WRITE,
   SCOPE.EXPORT,
+  SCOPE.INSPECT,
 ];
 
 export const AUTH_CODE_TTL_MS = 10 * 60 * 1000;

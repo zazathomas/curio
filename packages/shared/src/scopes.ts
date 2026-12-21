@@ -11,6 +11,7 @@ export const SCOPE = {
   DELETE: 'curio:delete',
   STORAGE_WRITE: 'curio:storage_write',
   EXPORT: 'curio:export',
+  INSPECT: 'curio:inspect',
   ADMIN: 'admin',
 } as const;
 
@@ -24,6 +25,7 @@ export const ALL_SCOPES: readonly Scope[] = [
   SCOPE.DELETE,
   SCOPE.STORAGE_WRITE,
   SCOPE.EXPORT,
+  SCOPE.INSPECT,
   SCOPE.ADMIN,
 ];
 
@@ -36,6 +38,7 @@ export const OPT_IN_SCOPES: readonly Scope[] = [
   SCOPE.SHARE,
   SCOPE.DELETE,
   SCOPE.STORAGE_WRITE,
+  SCOPE.INSPECT,
   SCOPE.ADMIN,
 ];
 
@@ -85,7 +88,18 @@ export const GOVERNANCE_TOOLS = ['curio_set_governance'] as const;
 
 export type GovernanceTool = (typeof GOVERNANCE_TOOLS)[number];
 
-export const ALL_TOOLS = [...PHASE1_TOOLS, ...PHASE2_TOOLS, ...PHASE4_TOOLS, ...GOVERNANCE_TOOLS] as const;
+/** Phase 5 opt-in offline visual inspection (`curio:inspect`). */
+export const PHASE5_TOOLS = ['curio_inspect'] as const;
+
+export type Phase5Tool = (typeof PHASE5_TOOLS)[number];
+
+export const ALL_TOOLS = [
+  ...PHASE1_TOOLS,
+  ...PHASE2_TOOLS,
+  ...PHASE4_TOOLS,
+  ...GOVERNANCE_TOOLS,
+  ...PHASE5_TOOLS,
+] as const;
 export type CurioTool = (typeof ALL_TOOLS)[number];
 
 /**
@@ -119,6 +133,7 @@ export const TOOL_SCOPES: Record<CurioTool, Scope | null> = {
   curio_proposal_reject: SCOPE.WRITE,
   curio_proposal_reapply: SCOPE.WRITE,
   curio_set_governance: SCOPE.SHARE,
+  curio_inspect: SCOPE.INSPECT,
 };
 
 /** MCP annotation hints per tool (AI-4). */
@@ -160,6 +175,8 @@ export const TOOL_ANNOTATIONS: Record<CurioTool, ToolAnnotations> = {
   curio_proposal_reapply: { destructiveHint: false, openWorldHint: false },
   // Toggling a lock changes who may edit, fork or share; treated as destructive.
   curio_set_governance: { destructiveHint: true, openWorldHint: false },
+  // Inspection is read-only and never persists images or creates versions.
+  curio_inspect: { readOnlyHint: true, openWorldHint: false },
 };
 
 export function isScope(value: unknown): value is Scope {

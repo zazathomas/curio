@@ -71,6 +71,8 @@ import {
   updatePendingEditSchema,
   diffQuerySchema,
   getArtifactQuerySchema,
+  inspectRequestSchema,
+  inspectionSummariesQuerySchema,
   listQuerySchema,
   patchArtifactSchema,
   portableArchiveOptionsSchema,
@@ -116,6 +118,7 @@ import { AGENT_ONLINE_TTL_MS, type AgentRegistry } from '../services/agentRegist
 import type { AgentInboxService } from '../services/agentInbox.js';
 import type { ReviewInboxService } from '../services/reviewInbox.js';
 import type { BrowserCheckService } from '../services/browserChecks.js';
+import type { InspectionService } from '../services/inspection.js';
 import type { DependencyService } from '../services/dependencies.js';
 import type { WorkLaneGate } from '../services/workLimits.js';
 import { PortableService } from '../services/portable.js';
@@ -171,6 +174,8 @@ export interface ApiDeps {
   reviewInbox: ReviewInboxService;
   /** Version-specific browser checks (desktop + mobile findings). */
   checks: BrowserCheckService;
+  /** Opt-in offline visual inspection (`curio_inspect`) and authorized summaries. */
+  inspection?: InspectionService;
   /** Explicit, permission-checked source pins (artifact dependencies). */
   dependencies: DependencyService;
   /** Pub/sub broker for user-scoped agent inbox SSE streams and ephemeral live events. */
@@ -272,6 +277,8 @@ export function agentRouteRule(method: string, path: string): AgentRouteRule {
     return SCOPE.WRITE;
   }
   if (resource === 'exports') return SCOPE.EXPORT;
+  // Opt-in visual inspection: a dedicated scope, never implied by curio:read.
+  if (resource === 'inspect' || resource === 'inspections') return SCOPE.INSPECT;
   if (resource === 'agents') {
     // Run summaries and live progress are written onto a comment thread, so they carry the same
     // authority as posting a comment (AI-3). Presence, listing, the SSE inbox, and the
@@ -322,6 +329,8 @@ export function agentRouteRule(method: string, path: string): AgentRouteRule {
   if (action === 'refresh') return method === 'GET' || method === 'HEAD' ? SCOPE.READ : SCOPE.WRITE;
   // Browser checks: agents may read findings (curio:read); only a reviewer's browser session runs them.
   if (action === 'checks') return method === 'GET' || method === 'HEAD' ? SCOPE.READ : 'human';
+  // Visual inspection endpoints (published, proposal or draft) use the opt-in inspect scope.
+  if (action === 'inspect' || action === 'inspections' || action === 'inspection') return SCOPE.INSPECT;
   // Source pins: reading is a read; declaring, re-pinning, and removing are writes.
   if (action === 'dependencies') return method === 'GET' || method === 'HEAD' ? SCOPE.READ : SCOPE.WRITE;
   if (SHARE_ACTIONS.has(action)) return SCOPE.SHARE;
@@ -610,6 +619,12 @@ export function apiRoutes(deps: ApiDeps): Hono<AppEnv> {
     config: deps.config,
     logger: deps.logger,
   });
+  const inspectionService = (): InspectionService => {
+    if (!deps.inspection) {
+      throw new ServiceError(503, 'inspector_unavailable', 'Visual inspection is not wired on this deployment.');
+    }
+    return deps.inspection;
+  };
 
   // P1-4: ensure any ZodError thrown from a handler returns structured 400 validation_error.
   app.use('/api/*', async (c, next) => {
@@ -974,15 +989,28 @@ export function apiRoutes(deps: ApiDeps): Hono<AppEnv> {
     const slug = c.req.param('slug');
     const params = new URL(c.req.url).searchParams;
     const query = parseOrThrow(getArtifactQuerySchema.safeParse(Object.fromEntries(params)));
-    // The view carries mutable comments when include_comments=true, so it must not be
-    // revalidated against a content-hash ETag (a 304 would replay a comment-less body).
-    if (query.include_comments === true) {
+    // The view carries mutable comments or version-pinned inspection summaries when opted in,
+    // so it must not be revalidated against a content-hash ETag (a 304 would replay a stale body).
+    if (query.include_comments === true || query.include_inspection === true) {
       const view = await deps.artifacts.get(actor, slug, {
         version: query.version,
         includeContent: query.include_content !== false,
-        includeComments: true,
+        includeComments: query.include_comments === true,
       });
-      return c.json({ ...view, url: absoluteUrl(deps.config, view.slug) }, 200, { 'Cache-Control': 'no-store' });
+      const payload: Record<string, unknown> = {
+        ...view,
+        url: absoluteUrl(deps.config, view.slug),
+      };
+      if (query.include_inspection === true) {
+        if (!view.version) {
+          payload.inspection = null;
+        } else {
+          payload.inspection = await inspectionService().summaries(actor, slug, {
+            version: view.version.version,
+          });
+        }
+      }
+      return c.json(payload, 200, { 'Cache-Control': 'no-store' });
     }
     const ifNoneMatch = c.req.header('if-none-match');
     if (ifNoneMatch && ifNoneMatch.trim().length > 0) {
@@ -1087,6 +1115,58 @@ export function apiRoutes(deps: ApiDeps): Hono<AppEnv> {
     const result = await deps.checks.submit(actor, c.req.param('slug'), input);
     return c.json(result, 201, { 'Cache-Control': 'no-store' });
   });
+
+  const parseInspectRequest = (raw: unknown, slug?: string) => {
+    if (slug === undefined) return parseOrThrow(inspectRequestSchema.safeParse(raw));
+    const isObject = raw !== null && typeof raw === 'object' && !Array.isArray(raw);
+    if (isObject && 'source' in (raw as Record<string, unknown>)) {
+      const parsed = parseOrThrow(inspectRequestSchema.safeParse(raw));
+      if (parsed.source.kind === 'draft' || parsed.source.artifact !== slug) {
+        throw invalidRequest('The inspection source must match the artifact in the request path.', {
+          artifact: slug,
+        });
+      }
+      return parsed;
+    }
+    return parseOrThrow(
+      inspectRequestSchema.safeParse({
+        ...(isObject ? (raw as Record<string, unknown>) : {}),
+        source: { kind: 'artifact', artifact: slug },
+      }),
+    );
+  };
+
+  const runInspect = async (c: Context<AppEnv>, slug?: string) => {
+    const actor = requireActor(c);
+    const raw = await c.req.json().catch(() => ({}));
+    const input = parseInspectRequest(raw, slug);
+    const result = await inspectionService().inspect(actor, input);
+    return c.json(result, 200, { 'Cache-Control': 'no-store' });
+  };
+
+  /** Opt-in visual inspection (`curio:inspect`; same service as MCP `curio_inspect`). */
+  app.post('/api/v1/inspect', async (c) => runInspect(c));
+  app.post('/api/v1/inspections', async (c) => runInspect(c));
+  app.post('/api/v1/artifacts/:slug/inspect', async (c) => runInspect(c, c.req.param('slug')));
+  app.post('/api/v1/artifacts/:slug/inspection', async (c) => runInspect(c, c.req.param('slug')));
+  app.post('/api/v1/artifacts/:slug/inspections', async (c) => runInspect(c, c.req.param('slug')));
+
+  /** Authorized exact-version automated inspection summaries (never images or artifact text). */
+  const listInspectionSummaries = async (c: Context<AppEnv>) => {
+    const actor = requireActor(c);
+    const slug = c.req.param('slug');
+    if (!slug) throw invalidRequest('Artifact slug is required.');
+    const query = parseOrThrow(
+      inspectionSummariesQuerySchema.safeParse(Object.fromEntries(new URL(c.req.url).searchParams)),
+    );
+    const result = await inspectionService().summaries(actor, slug, query);
+    return c.json(result, 200, { 'Cache-Control': 'no-store' });
+  };
+  app.get('/api/v1/artifacts/:slug/inspections', listInspectionSummaries);
+  app.get('/api/v1/artifacts/:slug/inspection', listInspectionSummaries);
+  app.get('/api/v1/artifacts/:slug/inspect', listInspectionSummaries);
+  app.get('/api/v1/artifacts/:slug/inspection/summaries', listInspectionSummaries);
+  app.get('/api/v1/artifacts/:slug/inspect/summaries', listInspectionSummaries);
 
   app.put('/api/v1/artifacts/:slug', async (c) => {
     const actor = requireActor(c);

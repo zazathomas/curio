@@ -428,7 +428,17 @@ export const getArtifactQuerySchema = z.object({
     .union([z.boolean(), z.enum(['true', 'false'])])
     .transform((v) => v === true || v === 'true')
     .optional(),
+  /** Opt-in authorized visual-inspection summaries for the exact version returned. */
+  include_inspection: z
+    .union([z.boolean(), z.enum(['true', 'false'])])
+    .transform((v) => v === true || v === 'true')
+    .optional(),
 });
+
+/** `GET /api/v1/artifacts/:slug/inspections?version=N` (exact-version summary reads). */
+export const inspectionSummariesQuerySchema = z
+  .object({ version: z.coerce.number().int().positive().optional() })
+  .strict();
 
 /** M27: template category label (e.g. "Runbooks", "Postmortems"). */
 
@@ -495,7 +505,7 @@ export const shareLockSchema = z.object({ agent_share_lock: z.boolean() }).stric
 export const createTokenSchema = z
   .object({
     name: z.string().trim().min(1, 'Give the token a label.').max(100),
-    scopes: z.array(scopeSchema).max(8).optional(),
+    scopes: z.array(scopeSchema).max(9).optional(),
     expires_at: z.string().datetime().optional(),
     /** Artifact-scoped sub-token: only these slugs are reachable (AI-3). */
     artifact_scope: z.array(slugSchema).max(50).optional(),

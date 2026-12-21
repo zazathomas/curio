@@ -20,6 +20,7 @@ export const CURIO_GET_DEFAULTS = {
   include_comments: false,
   include_pending: false,
   include_checks: false,
+  include_inspection: false,
   manifest: false,
 } as const;
 
@@ -78,6 +79,15 @@ const CURIO_GET_FIELDS = {
       type: 'boolean',
       default: CURIO_GET_DEFAULTS.include_checks,
       description: 'Desktop/mobile browser-check findings for the exact version returned (pass/error/inconclusive; sanitized categories only).',
+    },
+  },
+  include_inspection: {
+    runtime: z.boolean().optional(),
+    discovery: {
+      type: 'boolean',
+      default: CURIO_GET_DEFAULTS.include_inspection,
+      description:
+        'Authorized automated visual-inspection summaries for the exact version returned. Requires curio:inspect and read access; separate from include_checks and never includes images or artifact text.',
     },
   },
   manifest: {
@@ -221,6 +231,7 @@ export interface NormalizedCurioGetInput {
   includeComments: boolean;
   includePending: boolean;
   includeChecks: boolean;
+  includeInspection: boolean;
   manifest: boolean;
   file: string | undefined;
   lineStart: number | undefined;
@@ -241,6 +252,7 @@ export function parseCurioGetArguments(args: Record<string, unknown>): Normalize
     includeComments: input.include_comments ?? CURIO_GET_DEFAULTS.include_comments,
     includePending: input.include_pending ?? CURIO_GET_DEFAULTS.include_pending,
     includeChecks: input.include_checks ?? CURIO_GET_DEFAULTS.include_checks,
+    includeInspection: input.include_inspection ?? CURIO_GET_DEFAULTS.include_inspection,
     manifest:
       input.manifest === true ||
       input.include_manifest === true ||
