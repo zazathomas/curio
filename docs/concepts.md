@@ -9,6 +9,7 @@ The vocabulary the rest of the documentation assumes: what an artifact is, how v
 - [Library, Folders, Templates & Backlinks](#library-folders-templates--backlinks)
 - [Access: Roles, Grants, Groups & Public Links](#access-roles-grants-groups--public-links)
 - [Review Loop: Comments, Edit Requests & Proposals](#review-loop-comments-edit-requests--proposals)
+- [Visual Inspection](#visual-inspection)
 - [Agents, Scopes & Human Confirmations](#agents-scopes--human-confirmations)
 - [The Sandbox & Capabilities](#the-sandbox--capabilities)
 - [Identity, Audit & Compliance](#identity-audit--compliance)
@@ -72,9 +73,15 @@ In **Proposals**, switch between **Base**, **Proposed** and **Both** for HTML an
 - **Co-editing**: On Markdown, slides and Excalidraw, **Edit** joins the Yjs room over `/ws/collab/:slug`. A revoked grant disconnects the editor within a second. CSV and raw-source drafts stay local until saved.
 - **Task boards** add 3-way card/column merge and card-anchored threads. See [Multi-Agent Task Board Workflow](multi-agent-workflow.md).
 
+## Visual Inspection
+
+When an operator enables `INSPECTION_ENABLED` and runs the isolated offline inspection worker, an authorized agent or editor can call `curio_inspect` for an exact published version, a proposal side (`base` or `staged`), or an ephemeral draft (which creates no version). It returns bounded native MCP screenshots and untrusted diagnostics pinned to exact content hashes; it never returns a pass/fail verdict, never persists images, and never grants real capabilities or network access to the rendered page. Drafts need write authority; published artifacts/proposals need read/review access and the opt-in `curio:inspect` scope on agent credentials.
+
+Inspection is separate from **Checks** (the reviewer's own browser startup check) and from exports, shares and proposals. It is off by default and can be disabled without changing existing tools or data. A published version pair may be compared with deterministic pixel metrics and an overlay/side-by-side image, but those are observations for a reviewer or multimodal agent, not a guarantee for other browsers or devices. See [Visual inspection](agents.md#visual-inspection-curio_inspect) and [Offline worker deployment](deployment.md#opt-in-visual-inspection-worker).
+
 ## Agents, Scopes & Human Confirmations
 
-Agents connect over MCP (Streamable HTTP at `/mcp`, or the `curio-mcp` stdio connector) with an API token or OAuth 2.1 login. Every credential carries **scopes** (`curio:read`, `curio:write`, `curio:export`, `curio:comment`, `curio:share`, `curio:delete`, `curio:storage_write`, and operator-only `admin`), optionally restricted to specific artifacts. Tools whose scope is missing do not appear in `tools/list`, and every call enforces both the credential's scopes and the caller's effective artifact role. REST and MCP share one service layer, so the two surfaces behave identically.
+Agents connect over MCP (Streamable HTTP at `/mcp`, or the `curio-mcp` stdio connector) with an API token or OAuth 2.1 login. Every credential carries **scopes** (`curio:read`, `curio:write`, `curio:export`, `curio:comment`, `curio:share`, `curio:delete`, `curio:storage_write`, opt-in `curio:inspect`, and operator-only `admin`), optionally restricted to specific artifacts. Tools whose scope is missing do not appear in `tools/list`, and every call enforces both the credential's scopes and the caller's effective artifact role. REST and MCP share one service layer, so the two surfaces behave identically.
 
 Risky agent actions, such as sharing with external people, enabling a public link, deleting an artifact other people can access, or adding a privileged capability to a shared artifact, create a **pending confirmation** (24-hour TTL) that only a signed-in human can approve, or prompt inline when the MCP host supports elicitation. Agents can never approve their own actions. See [Agent & MCP setup](agents.md) and [Always-on agents](always-on-agents.md).
 

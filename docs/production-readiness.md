@@ -9,6 +9,7 @@ This guide covers the controls, infrastructure configuration, and verification g
 - [Authentication, Secrets & Governance](#authentication-secrets--governance)
 - [Assets, Exports & Multi-Replica Readiness](#assets-exports--multi-replica-readiness)
 - [Bounded Work and MCP State](#bounded-work-and-mcp-state)
+- [Visual Inspection Hardening](#visual-inspection-hardening)
 - [Portable Archives](#portable-archives)
 - [Branding, Monitoring & Operations](#branding-monitoring--operations)
 - [Pre-Launch Verification Gate](#pre-launch-verification-gate)
@@ -98,6 +99,7 @@ Every costly lane and every MCP session/subscription is admitted against a **per
 | AI lane | 8 concurrent, 8 queued, 10 s wait | `503 work_overloaded`, `Retry-After: 5` |
 | Connector lane | 8 concurrent, 16 queued, 10 s wait | `503 work_overloaded`, `Retry-After: 5` |
 | Export queue files | 64 jobs / 256 MiB in `EXPORT_QUEUE_DIR` | `503 work_overloaded`, `reason: queue_full` |
+| Inspection queue (when enabled) | 32 jobs / 128 MiB shared queue, 8 in-flight per user, 4 per credential, 8 concurrent / 16 waiting per process, 10 s wait grace | `429` / `503` with `Retry-After: 5` |
 | MCP sessions | 1,000 per replica, 50 per principal, 30 min TTL, 60 s sweep | `503` (replica) / `429` (principal), `Retry-After: 5` |
 | MCP subscriptions | 500 per artifact, 25 per principal, 2,000 per replica | JSON-RPC `-32002`, `retryable: true` |
 
@@ -106,6 +108,16 @@ Every costly lane and every MCP session/subscription is admitted against a **per
 - **Sessions are ephemeral.** A replacement replica answers a marked 404 (`X-Curio-Mcp-Session: not-found`) and the connector re-initializes, replays authorized subscriptions and reopens the stream. Keep ClientIP affinity on the server Service (the chart sets it when replicas are greater than one or autoscaling is enabled) for multi-request session continuity: without affinity or equivalent sticky routing, a later request can land on another replica, forcing a handshake and losing in-flight server requests from the old session. During drain, new sessions and stale session requests get `503` with `Retry-After`, so clients move elsewhere.
 - **Scale by adding replicas**, not by raising a lane's concurrency: each extra slot consumes process memory and upstream connections. Raising MCP caps raises retained state on every replica.
 - **Metrics are per process.** Sum `curio_work_*` and `curio_mcp_*` across scraped replicas; see [monitoring.md](monitoring.md#bounded-work-and-mcp-session-metrics-phase-4) for names and starter alerts. A single `curio_mcp_session_recoveries_total` increment after a rollout is expected; a sustained rate is not.
+
+## Visual Inspection Hardening
+
+Visual inspection (`curio_inspect`) is **disabled by default** and requires explicit operator opt-in plus the `curio:inspect` scope. It is a separate offline Chromium worker, not a browser launched by the server.
+
+1. **Isolation:** run the dedicated inspection worker/image (Compose `--profile inspection` or Helm `inspectionWorker.enabled=true`) with `network_mode: none` / mandatory deny-all NetworkPolicy, non-root user, read-only root filesystem, dropped capabilities, no-new-privileges, no ServiceAccount token or Secret/ConfigMap env, and only the private queue volume (`/data/inspection-queue`) mounted. Never add `--privileged` or `--no-sandbox`. Chromium's non-root sandbox requires unprivileged user namespaces on the host; incompatible hosts fail closed with `isolation_unavailable` rather than rendering unsandboxed.
+2. **Content isolation:** the worker renders pinned snapshots from an in-memory allowlist inside an opaque-origin `sandbox="allow-scripts"` iframe with strict CSP and `connect-src 'none'`; external navigation, network, popups, downloads, clipboard, uploads and capabilities (`storage`, `ai.complete`, `connectors`, `downloads`) are disabled and reported in `capability_limitations`. Inputs are strict and bounded before execution/queueing, malformed or oversized jobs fail closed, and results are size-bounded and validated against the exact job/source digest before any pixels are returned.
+3. **Permissions and data:** public-link visitors are denied; drafts require write authority and create no version; proposal sides never substitute live content for a pruned base; permission/credential revocation or source pruning during a job suppresses the result. No image bytes are stored in the database or logs; the audit row (`artifact.inspected`) is metadata-only and stored summaries (optional `INSPECTION_STORE_SUMMARIES`) contain only enums, bounded counts, identifiers and SHA-256 digests. Up to 4 summaries per exact `(artifact, version, content_sha256)` are retained for 30 days and swept.
+4. **Separation from checks and sharing:** inspection results never become browser-check findings, never gate merge/share, and never change publication outcomes. Automatic post-publish inspection (`INSPECTION_AUTO_PUBLISH=true`, which the server refuses without `INSPECTION_STORE_SUMMARIES=true`) is asynchronous and best-effort. Do not present a successful capture as a pass verdict; `visual_judgment` is always `required` (or `not_available` on failure).
+5. **Migration and verification:** migration `0044_automated_inspection_summaries` is additive for both SQLite and Postgres and runs automatically. Run `./scripts/inspection-smoke.sh` after image or chart changes to confirm non-root hardening, deny-all network, a real PNG capture and `external_network_blocked` without printing content or bytes. Disable with `INSPECTION_ENABLED=false` (and stop/remove the worker) to return to the default surface.
 
 ## Portable Archives
 

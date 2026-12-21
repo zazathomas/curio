@@ -17,7 +17,7 @@ Codex can read the current version, open requests, and file list without the ori
 | When you want to… | What Curio gives you |
 |---|---|
 | Switch agents without starting over | A [handoff](docs/mcp-transport.md#6-resources-beyond-artifact-reads) with the current version, recent change, relevant files, open work, and check results the next agent is allowed to see. |
-| Review before publishing | Use **Needs review** to find open changes, compare the exact base and proposal, and inspect the source diff. Run desktop and mobile startup checks before you share. |
+| Review before publishing | Use **Needs review** to find open changes, compare the exact base and proposal, and inspect the source diff. Run desktop and mobile startup checks before you share. Optionally enable the isolated offline worker so a multimodal agent can call `curio_inspect` for pinned screenshots and visual comparisons without changing checks or sharing. |
 | Work together | Follow Markdown, slide and Excalidraw edits live without entering Edit mode. Edit CSVs and task boards directly. New invitations appear in **Shared with me** without another login. |
 | Keep a dashboard current | [Live data updates](docs/live-artifacts.md) through shared storage or scheduled connectors, with a freshness indicator when a refresh is late or fails. |
 | Take your work elsewhere | Download source, export a standalone HTML page or supported document format, or [move a private copy](#move-an-artifact-between-servers) with its images to another Curio server. |
@@ -105,7 +105,7 @@ Import creates a **new private version 1** with the same source hash and revalid
 
 Artifacts start private. Each agent can act only within both its credential scopes and the user's permissions on that artifact. Owners can require proposals instead of direct edits. Server policy can require human approval for sharing, public links, deletion, and new privileges.
 
-HTML and React run in sandboxed frames. Direct network connections are blocked by default. Curio bundles common libraries locally and mediates optional storage, AI, and connector access through a permission-checked bridge. Compatible MCP Apps hosts can display static previews; executable artifacts open in Curio's isolated viewer.
+HTML and React run in sandboxed frames. Direct network connections are blocked by default. Curio bundles common libraries locally and mediates optional storage, AI, and connector access through a permission-checked bridge. Compatible MCP Apps hosts can display static previews; executable artifacts open in Curio's isolated viewer. Optional visual inspection is **off by default**: when an operator enables it, a separate no-network Chromium worker captures bounded screenshots of an exact published version, proposal side or ephemeral draft for the opt-in `curio:inspect` scope; it never grants real capabilities, persists images, or replaces human browser checks. See [visual inspection](docs/agents.md#visual-inspection-curio_inspect).
 
 Self-hosting controls where Curio stores the work. A connected agent may still send content to its model provider. Choose agents, scopes, and providers accordingly.
 
@@ -113,7 +113,7 @@ Self-hosting controls where Curio stores the work. A connected agent may still s
 
 ## Deployment
 
-Use SQLite for a single server or Postgres 16 for a team deployment. Docker Compose and the [Helm chart](charts/curio) support a separate render origin and an isolated export worker. For a shared instance, configure HTTPS, a distinct `RENDER_ORIGIN`, persistent storage, and an appropriate sign-in method before inviting users.
+Use SQLite for a single server or Postgres 16 for a team deployment. Docker Compose and the [Helm chart](charts/curio) support a separate render origin, an isolated export worker, and an opt-in no-network visual inspection worker (disabled by default). For a shared instance, configure HTTPS, a distinct `RENDER_ORIGIN`, persistent storage, and an appropriate sign-in method before inviting users.
 
 [Deployment guide](docs/deployment.md) · [Configuration](docs/configuration.md) · [Monitoring](docs/monitoring.md) · [Production checklist](docs/production-readiness.md)
 

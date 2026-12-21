@@ -387,6 +387,7 @@ sudo loginctl enable-linger "$USER"
 
 ## Security & Guardrails
 
+- **Visual inspection on supervised runs**: runner adapters are text-only for images. If a supervised agent calls `curio_inspect`, each image block is replaced by an explicit “visual verification unavailable” notice (never base64 bytes), and the system prompt requires reporting that visual verification is unavailable instead of claiming a pass. Ingested comments and diagnostics stay untrusted data; for visual review, hand the exact pinned version/URL to a signed-in human reviewer or a host that preserves MCP images.
 - **Author allowlist**: By default, the daemon **only** responds to comments and edit requests authored by the token owner's email (`GET /api/v1/me`). Other collaborators on a shared artifact cannot trigger your local agent unless you explicitly add them to `CURIO_DAEMON_ALLOWED_AUTHORS`.
 - **Loop prevention**: Agent-authored comments only wake an agent they explicitly `@mention` (never the author, never via `@agent`/reply routing), and `max_agent_hops` caps consecutive agent turns per card/thread until a human comments again. Set `max_agent_hops: 0` to disable agent-to-agent hand-offs entirely.
 - **No historical spam**: On first boot the cursor starts at the server's current time, so the daemon only answers new messages going forward (set `CURIO_DAEMON_REPLAY=1` to replay the most recent 100 instead).

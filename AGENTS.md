@@ -6,11 +6,12 @@ This file guides coding agents working in this repository. Read `docs/PRD.md` fo
 
 ## 1. Repository Orientation
 
-- **Product**: **Curio** — a self-hostable, multi-agent artifacts platform (`curio-mcp`, 25 `curio_*` MCP tools, `curio://` resources & subscriptions, `window.curio` sandbox bridge, `application/vnd.curio.*` MIME types).
+- **Product**: **Curio** — a self-hostable, multi-agent artifacts platform (`curio-mcp`, 26 `curio_*` MCP tools, `curio://` resources & subscriptions, `window.curio` sandbox bridge, `application/vnd.curio.*` MIME types).
 - **Stack**: `pnpm` TypeScript monorepo (strict ESM):
   - `apps/server` — Node 22 + Hono (REST `/api/v1/*`, Streamable HTTP `/mcp`, OAuth 2.1 `/oauth/*`, SCIM 2.0 `/scim/v2/*`, SSE, Yjs WebSocket rooms `/ws/collab/:slug`, `RENDER_ORIGIN` host, `AUTH-6` identity plugins, Drizzle ORM for SQLite & Postgres 16, `esbuild` server-side TSX transpiler).
   - `apps/web` — React 19 + Vite + Tailwind CSS + Radix UI + TipTap (Yjs collaborative Markdown) + Markdown slides (Marp-compatible `---` syntax, rendered in-app) + Excalidraw + CSV grid.
   - `apps/export-worker` — No-network sandboxed export worker (headless Chromium PDF, DOCX, PPTX, formula-safe XLSX, PNG, ZIP).
+  - `apps/inspection-worker` — Opt-in no-network offline Chromium worker for `curio_inspect` captures, scenario replay and pixel comparisons.
   - `packages/curio-mcp` — Node 18+ stdio MCP connector (`npx -y curio-mcp`), OAuth 2.1 `login` + human CLI (`list`, `get`, `share`), and portable `SKILL.md`.
   - `packages/shared` — Zod schemas, MIME constants, role/scope matrices, search-and-replace patch engine, diff helper, export/anchor/slide helpers, UTF-8/path validators.
   - `charts/curio` — Hardened Kubernetes Helm chart (server, no-egress export worker, dual-host ingress, optional Tailscale native sidecar).
@@ -70,7 +71,12 @@ Never weaken, bypass, or defer these controls—not even temporarily for dev con
    - `ai.complete` must reject anonymous visitors, disable upstream tool use, enforce `USER_DAILY_TOKENS`, and never log prompts, completions, or BYOK keys.
    - Publish-time secret scanning must never echo raw secrets into responses, logs, or audit rows. Retention sweeps must never touch artifacts with `legal_hold = true`.
 
-8. **Zero Leakage, Non-Enumeration & Hash-Chained Audit Log (`AC-8`, `EM-3`, `AD-3`)**
+8. **Opt-in Visual Inspection Isolation (`AI-16`)**
+   - `INSPECTION_ENABLED` defaults to `false`; `curio_inspect` requires the explicit `curio:inspect` scope, live effective artifact role (plus write authority for ephemeral drafts, which create no version), and denies public links. Re-check scope, credential/session liveness, permission and exact source digest before returning pixels; never substitute live content for a pruned proposal base.
+   - Keep the inspection worker separate and offline: non-root, read-only container, no credentials/DB, deny-all NetworkPolicy/`network_mode: none`, Chromium sandbox enabled (no `--no-sandbox` or privileged container). Incompatible hosts must fail closed with `isolation_unavailable`. Render inside an opaque-origin `sandbox="allow-scripts"` document with strict CSP, no external network/navigation, arbitrary JS/selectors/URLs rejected, capabilities disabled, and outputs bounded/validated against the pinned job.
+   - Never persist screenshots or diagnostics; logs and the `artifact.inspected` audit row carry metadata only. Optional stored summaries must stay sanitized (enums, bounded counts, ids, SHA-256 digests; max 4 per exact version/hash, 30-day TTL) and inspection must remain separate from browser checks, exports, proposals and share outcomes. Never present `ok`/comparison metrics as a pass/fail verdict.
+
+9. **Zero Leakage, Non-Enumeration & Hash-Chained Audit Log (`AC-8`, `EM-3`, `AD-3`)**
    - Never log artifact bodies, raw API tokens, magic link tokens, session cookies, storage values, or prompts. Emails must never contain artifact content, raw tokens, or tracking pixels.
    - Unauthorized artifact requests must return uniform `403`/no-access responses without leaking titles or existence.
    - Every `audit_log` insert must compute `prev_hash = SHA-256(previous_row)` inside a serialized transaction. Never update or delete `audit_log` rows; in production Postgres, connect the app as a least-privilege role (`INSERT`/`SELECT` only on `audit_log`) and run migrations via `DATABASE_MIGRATE_URL`.
@@ -110,6 +116,7 @@ Never weaken, bypass, or defer these controls—not even temporarily for dev con
 - **SVG Sanitization Gaps**: Strip `<script>`, all `on*` attributes, `<foreignObject>`, `javascript:`/`data:` URLs, and external `href`/`xlink:href` (permit only `#fragment` refs).
 - **Public Link Isolation**: Enabling a public link must immediately hide/disable comments (`CO-3`); anonymous visitors only ever see `current_version` and never get storage, `ai.complete`, or `connectors`.
 - **Helm Sidecars**: Never use a regular `initContainer` to wait on a container in `containers:` (deadlocks pod startup); use Kubernetes 1.29+ native sidecars (`initContainers` with `restartPolicy: Always`).
+- **Inspection Stays Separate From Checks**: `curio_inspect` and optional automated inspection summaries never write version/proposal browser-check rows, never gate merge/share/publish, and never expose images or artifact text through summaries or public links. Keep `include_inspection` independent from `include_checks` (absent by default) and keep summary storage content-free. Offline Mermaid rendering shows source text and Excalidraw is a simplified projection; do not document those as full browser render parity or claim external host certification.
 - **Proposals Stay Separate From Versions**: A proposal preview (`GET …/proposals/:id/render`) must serve only the exact base version or the exact staged payload behind a `proposal-render` token bound to the payload hash — never the live content in place of a pruned base, never any sandbox capability. Startup checks recorded on a proposal go to `edit_proposal_check_runs` only and must carry the rendered payload's `content_sha256`; they never touch version checks or share outcomes. Reapply must go through `Repo.insertReapplication` (artifact row lock, version re-check, eligibility re-check) with every hunk matching exactly once — never force-merge or modify the original. Measurement rows in `edit_proposal_check_outcomes` are deduplicated by `(proposal_id, kind)`; increment a counter only when that insert reports a new row. Full counter names such as `curio_<family>_<long suffix>` match the secret scanner's token rule, so docs write `curio_proposals_*_total` rather than the literal metric name.
 
 ---
@@ -122,7 +129,7 @@ Never weaken, bypass, or defer these controls—not even temporarily for dev con
    - `./scripts/helm-verify.sh` when touching `charts/curio/`.
 2. **Verify Postgres 16 parity**: Whenever changing `apps/server/src/db/`, migrations, or `services/`, run `pnpm test:pg` (Docker required). It creates and removes a private Postgres 16 instance; no connection string or persistent database is needed. `pnpm test:sqlite` ignores any inherited `TEST_DATABASE_URL`.
 3. **Test security invariants explicitly**: Every security rule in Section 2 must have a dedicated regression test.
-4. **Keep commits and changes focused**: Avoid unrelated refactors, keep functions small and readable, and keep `docs/PRD.md`, `README.md`, and `packages/curio-mcp/SKILL.md` in sync with contract changes. `skills/curio/SKILL.md` is a tested byte-for-byte mirror of `packages/curio-mcp/SKILL.md`; copy it after every edit.
+4. **Keep commits and changes focused**: Avoid unrelated refactors, keep functions small and readable, and keep `docs/PRD.md`, `README.md`, `AGENTS.md`, and `packages/curio-mcp/SKILL.md` (+ `references/`) in sync with contract changes. `skills/curio/**` is a tested byte-for-byte mirror of `packages/curio-mcp/SKILL.md` and `references/`; copy both after every edit.
 
 ### Zee plans
 
