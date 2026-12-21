@@ -101,8 +101,8 @@ function optionsFor(
   return inspectJobOptionsForViewport(request, 'desktop');
 }
 
-function renderHtmlFrom(snapshot: { rendered_html?: string | null }): string {
-  return snapshot.rendered_html ?? '';
+function renderHtmlFrom(snapshot: { rendered_html?: string | null; files?: Record<string, string> | null }): string {
+  return snapshot.rendered_html ?? snapshot.files?.['index.html'] ?? '';
 }
 
 async function publish(h: Harness, session: Session, slug: string, body: Record<string, unknown>): Promise<void> {
@@ -386,6 +386,11 @@ describe('offline inspection rendering', () => {
     expect(html).toContain(INSPECTION_HTML_CSP);
     expect(html).toContain("default-src 'none'");
     expect(html).toContain("connect-src 'none'");
+    expect(INSPECTION_HTML_CSP).toContain("script-src 'unsafe-inline' https://artifact.inspect.invalid");
+    expect(INSPECTION_HTML_CSP).toContain("style-src 'unsafe-inline' https://artifact.inspect.invalid");
+    expect(INSPECTION_HTML_CSP).not.toContain("script-src 'unsafe-inline' data:");
+    expect(INSPECTION_HTML_CSP).not.toContain("style-src 'unsafe-inline' data:");
+    expect(html).not.toContain('data:text/javascript');
     expect(html).toContain('Hello offline');
     expect(html).toContain('data-curio-vendor="tailwind-browser.js"');
     expect(html).toContain('data-curio-sri'); // vendor SRI metadata present
@@ -427,11 +432,17 @@ describe('offline inspection rendering', () => {
       options: optionsFor(harness, { kind: 'artifact', artifact: slug }),
     });
     const html = renderHtmlFrom(pkg.source);
-    expect(html).toContain('data:text/javascript;base64,');
+    expect(pkg.source.rendered_html ?? null).toBeNull();
+    expect(pkg.source.files?.['App.js']).toContain('React inspected');
+    expect(pkg.source.files?.['vendor/react-stack.js']).toBeTruthy();
+    expect(pkg.source.files?.['vendor/tailwind-browser.js']).toBeTruthy();
+    expect(html).toContain('https://artifact.inspect.invalid/vendor/react-stack.js');
+    expect(html).toContain('https://artifact.inspect.invalid/App.js');
     expect(html).toContain('__curioReact');
     expect(resolved.primary.compiledJs).toContain('React inspected');
     expect(html).toContain('"integrity"');
-    expect(html).not.toContain('/vendor/');
+    expect(html).not.toContain('data:text/javascript');
+    expect(html).not.toContain('data:application/javascript');
     expect(html).not.toContain('sourceMappingURL');
     expect(html).not.toContain('http://localhost:3000');
   });
@@ -548,7 +559,9 @@ describe('offline inspection rendering', () => {
       if (slug === mermaid.slug) {
         expect(html).toContain('mermaid');
         expect(html).toContain('flowchart TD');
-        expect(html).toContain('data:text/javascript;base64,');
+        expect(html).toContain('curio-inspection-mermaid-');
+        expect(html).not.toContain('data:text/javascript');
+        expect(pkg.source.assets).toBeUndefined();
       } else {
         expect(html).toContain('data:image/svg+xml');
         expect(html).not.toContain('<script>alert(1)</script>');

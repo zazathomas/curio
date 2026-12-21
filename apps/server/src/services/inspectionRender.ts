@@ -17,7 +17,10 @@ import markdownit from 'markdown-it';
 import {
   MIME,
   VENDOR_IMPORT_MAP,
+  MAX_INSPECT_ASSET_BYTES,
+  MAX_INSPECT_FILES,
   MAX_INSPECT_RENDER_HTML_BYTES,
+  MAX_INSPECT_SOURCE_BYTES,
   inspectRenderPackageSchema,
   inspectRenderSnapshotSchema,
   splitSlides,
@@ -34,25 +37,32 @@ import type { PolicyValues } from './policy.js';
 import { ServiceError, invalidRequest, payloadTooLarge, unprocessable } from './errors.js';
 import { loadVendorManifest, type VendorManifest } from './render.js';
 import { sanitizeSvg } from './sanitize.js';
-import { scanImportedSpecifiers, STANDALONE_APP_SPECIFIER } from './standaloneHtml.js';
+import { scanImportedSpecifiers } from './standaloneHtml.js';
+
+/** Exact origin the worker maps to in-memory resources; no live host participates. */
+export const INSPECTION_ARTIFACT_ORIGIN = 'https://artifact.inspect.invalid';
 
 /** Synthetic origin reserved for blocked external references; never reachable by the worker. */
 export const INSPECTION_OFFLINE_ORIGIN = 'https://offline.curio.invalid';
 
-/** Strict open-network-free CSP for every inspection document. */
+/**
+ * Strict open-network-free CSP shared with the merged worker's STRICT_CSP. Scripts and styles
+ * load only inline or from the artifact's in-memory origin resources (never `data:`), so both
+ * policies agree without loosening either one.
+ */
 export const INSPECTION_HTML_CSP = [
   "default-src 'none'",
-  "script-src 'unsafe-inline' data:",
-  "style-src 'unsafe-inline' data:",
-  "img-src data: blob:",
-  "font-src data:",
-  "media-src data: blob:",
+  "script-src 'unsafe-inline' https://artifact.inspect.invalid",
+  "style-src 'unsafe-inline' https://artifact.inspect.invalid",
+  "img-src data: blob: https://artifact.inspect.invalid",
+  "font-src data: https://artifact.inspect.invalid",
+  "media-src data: blob: https://artifact.inspect.invalid",
   "connect-src 'none'",
-  "object-src 'none'",
   "frame-src 'none'",
+  "object-src 'none'",
   "worker-src 'none'",
-  "base-uri 'none'",
   "form-action 'none'",
+  "base-uri 'none'",
 ].join('; ');
 
 const MAX_VENDOR_FILE_BYTES = 16 * 1024 * 1024;
@@ -389,34 +399,43 @@ ${options.body}
 </html>`;
 }
 
-/* ------------------------------ React ------------------------------ */
+/* ------------------------------ vendor resources ------------------------------ */
 
-interface VendorDataContext {
+interface RenderContext {
+  theme: InspectTheme;
+  offerEphemeralStorage: boolean;
+  vendorDir: string;
   vendor: InspectionVendorReader;
   manifest: VendorManifest | null;
-  dataUris: Map<string, { url: string; sri: string }>;
+  /** Files the worker serves from https://artifact.inspect.invalid/<key> (bundle snapshots). */
+  files: Record<string, string>;
+  /** Extra resources carried through snapshot.assets (Mermaid vendor for non-bundle documents). */
+  extraAssets: Record<string, InspectAsset>;
 }
 
-async function vendorDataUrl(ctx: VendorDataContext, vendorPath: string, kind: 'js' | 'css'): Promise<{ url: string; sri: string }> {
-  const key = `${kind}:${vendorPath}`;
-  const cached = ctx.dataUris.get(key);
-  if (cached) return cached;
-  const raw = await ctx.vendor.require(vendorPath);
-  let bytes: Uint8Array = raw;
-  let mime = kind === 'js' ? 'text/javascript' : 'text/css';
-  if (kind === 'js') {
-    const text = stripSourceMapComments(raw.toString('utf8'));
-    bytes = Buffer.from(text, 'utf8');
-  } else {
-    const text = await inlineFontSources(processDocumentText(stripSourceMapComments(raw.toString('utf8')), {}), ctx.vendor);
-    bytes = Buffer.from(text, 'utf8');
-    mime = 'text/css';
+function ensureMermaidDefaultExport(text: string): string {
+  // `export * from 'mermaid'` in the vendored bundle omits the package's default export.
+  // Re-attach it from the live (minified) API object so the worker can call mermaid.render().
+  if (/export\s*(?:\{[^}]*\bas\s+default\b|default\b)/.test(text)) return text;
+  const api = /(?:^|[,;])\s*([A-Za-z_$][\w$]*)\s*=\s*\{\s*startOnLoad\s*:/.exec(text);
+  return api?.[1] ? `${text}\nexport default ${api[1]};\n` : text;
+}
+
+async function vendorJsFile(ctx: RenderContext, vendorPath: string): Promise<{ url: string; sri: string }> {
+  const relative = vendorRelativePath(vendorPath);
+  if (!relative) {
+    throw new ServiceError(503, 'vendor_unavailable', 'Inspection rendering needs a valid vendored module path.', {
+      file: vendorPath,
+    });
   }
-  const url = dataUri(mime, bytes);
-  const sri = sriFor(ctx.manifest, vendorPath, bytes, raw);
-  const result = { url, sri };
-  ctx.dataUris.set(key, result);
-  return result;
+  const raw = await ctx.vendor.require(vendorPath);
+  const rawText = stripSourceMapComments(raw.toString('utf8'));
+  const text = relative === 'mermaid.js' ? ensureMermaidDefaultExport(rawText) : rawText;
+  const bytes = Buffer.from(text, 'utf8');
+  const key = `vendor/${relative}`;
+  ctx.files[key] = text;
+  const sri = sriFor(ctx.manifest, vendorPath, bytes, text === rawText ? raw : undefined);
+  return { url: `${INSPECTION_ARTIFACT_ORIGIN}/vendor/${relative}`, sri };
 }
 
 async function inlineFontSources(css: string, vendor: InspectionVendorReader): Promise<string> {
@@ -436,10 +455,7 @@ async function inlineFontSources(css: string, vendor: InspectionVendorReader): P
   return out;
 }
 
-async function buildImportMap(
-  specifiers: Iterable<string>,
-  ctx: VendorDataContext,
-): Promise<string> {
+async function buildImportMap(specifiers: Iterable<string>, ctx: RenderContext): Promise<string> {
   const imports: Record<string, string> = {};
   const integrity: Record<string, string> = {};
   const vendorPaths = new Map<string, string>();
@@ -450,7 +466,7 @@ async function buildImportMap(
   }
   const byPath = new Map<string, { url: string; sri: string }>();
   for (const vendorPath of new Set(vendorPaths.values())) {
-    byPath.set(vendorPath, await vendorDataUrl(ctx, vendorPath, 'js'));
+    byPath.set(vendorPath, await vendorJsFile(ctx, vendorPath));
   }
   for (const [specifier, vendorPath] of vendorPaths) {
     const entry = byPath.get(vendorPath)!;
@@ -464,51 +480,40 @@ async function buildImportMap(
 async function buildReactHtml(
   snapshot: ResolvedInspectionSnapshot,
   assets: Record<string, InspectAsset>,
-  context: { theme: InspectTheme; offerEphemeralStorage: boolean; vendorDir: string },
+  ctx: RenderContext,
 ): Promise<string> {
-  const vendor = new InspectionVendorReader(context.vendorDir);
-  const manifest = loadVendorManifest(context.vendorDir);
-  const ctx: VendorDataContext = { vendor, manifest, dataUris: new Map() };
   const compiledJs = processScriptText(snapshot.compiledJs ?? '', assets);
+  ctx.files['App.js'] = compiledJs;
   const needed = new Set<string>(REACT_CORE_SPECIFIERS);
   for (const specifier of scanImportedSpecifiers(compiledJs)) {
     if (Object.hasOwn(VENDOR_IMPORT_MAP, specifier)) needed.add(specifier);
   }
   const importMap = await buildImportMap(needed, ctx);
-  const tailwindRaw = await vendor.require('/vendor/tailwind-browser.js');
+  const tailwindRaw = await ctx.vendor.require('/vendor/tailwind-browser.js');
   const tailwindText = stripSourceMapComments(tailwindRaw.toString('utf8'));
-  const tailwindSri = sriFor(manifest, '/vendor/tailwind-browser.js', tailwindRaw);
+  ctx.files['vendor/tailwind-browser.js'] = tailwindText;
+  const tailwindSri = sriFor(ctx.manifest, '/vendor/tailwind-browser.js', Buffer.from(tailwindText, 'utf8'), tailwindRaw);
   const stylesheets: string[] = [];
   if (needed.has('@xyflow/react') || needed.has('reactflow')) {
-    const css = await vendor.require('/vendor/xyflow.css');
-    const processed = await inlineFontSources(processDocumentText(stripSourceMapComments(css.toString('utf8')), assets), vendor);
+    const css = await ctx.vendor.require('/vendor/xyflow.css');
+    const processed = await inlineFontSources(processDocumentText(stripSourceMapComments(css.toString('utf8')), assets), ctx.vendor);
     stylesheets.push(
-      `<style data-curio-vendor="xyflow.css" data-curio-sri="${escapeHtmlAttribute(sriFor(manifest, '/vendor/xyflow.css', css))}">${escapeStyleBody(processed)}</style>`,
+      `<style data-curio-vendor="xyflow.css" data-curio-sri="${escapeHtmlAttribute(sriFor(ctx.manifest, '/vendor/xyflow.css', css))}">${escapeStyleBody(processed)}</style>`,
     );
   }
   if (needed.has('katex')) {
-    const css = await vendor.require('/vendor/katex.min.css');
-    const processed = await inlineFontSources(processDocumentText(stripSourceMapComments(css.toString('utf8')), assets), vendor);
+    const css = await ctx.vendor.require('/vendor/katex.min.css');
+    const processed = await inlineFontSources(processDocumentText(stripSourceMapComments(css.toString('utf8')), assets), ctx.vendor);
     stylesheets.push(
-      `<style data-curio-vendor="katex.min.css" data-curio-sri="${escapeHtmlAttribute(sriFor(manifest, '/vendor/katex.min.css', css))}">${escapeStyleBody(processed)}</style>`,
+      `<style data-curio-vendor="katex.min.css" data-curio-sri="${escapeHtmlAttribute(sriFor(ctx.manifest, '/vendor/katex.min.css', css))}">${escapeStyleBody(processed)}</style>`,
     );
   }
-  const appData = scriptDataUri(compiledJs);
-  const imports = JSON.parse((/<script type="importmap">([\s\S]*?)<\/script>/.exec(importMap)?.[1] ?? '{"imports":{}}')) as {
-    imports: Record<string, string>;
-    integrity?: Record<string, string>;
-  };
-  imports.imports[STANDALONE_APP_SPECIFIER] = appData;
-  const finalImportMap =
-    Object.keys(imports.imports).length > 0
-      ? `<script type="importmap">${escapeScriptBody(JSON.stringify(imports))}</script>`
-      : '';
-
+  const appUrl = `${INSPECTION_ARTIFACT_ORIGIN}/App.js`;
   const head = [
-    finalImportMap,
-    `<script data-curio-vendor="tailwind-browser.js" data-curio-sri="${escapeHtmlAttribute(tailwindSri)}">${escapeScriptBody(tailwindText)}</script>`,
+    importMap,
+    `<script src="${INSPECTION_ARTIFACT_ORIGIN}/vendor/tailwind-browser.js" integrity="${escapeHtmlAttribute(tailwindSri)}" crossorigin="anonymous" data-curio-vendor="tailwind-browser.js" data-curio-sri="${escapeHtmlAttribute(tailwindSri)}"></script>`,
     ...stylesheets,
-    offlineCurioBootstrap(context.offerEphemeralStorage),
+    offlineCurioBootstrap(ctx.offerEphemeralStorage),
     `<style>
       html, body { height: 100%; }
       #root { min-height: 100%; }
@@ -530,7 +535,7 @@ async function buildReactHtml(
 <script type="module">
   import React from 'react';
   import { createRoot } from 'react-dom/client';
-  import App from ${JSON.stringify(STANDALONE_APP_SPECIFIER)};
+  import App from ${JSON.stringify(appUrl)};
   const container = document.getElementById('root');
   const element = typeof App === 'function' || (App && typeof App === 'object') ? React.createElement(App) : null;
   createRoot(container).render(
@@ -539,8 +544,8 @@ async function buildReactHtml(
 </script>`;
   return documentShell({
     title: snapshot.title,
-    theme: context.theme,
-    offerEphemeralStorage: context.offerEphemeralStorage,
+    theme: ctx.theme,
+    offerEphemeralStorage: ctx.offerEphemeralStorage,
     body,
     head,
   });
@@ -579,8 +584,7 @@ async function transformHtmlBundle(
   entry: string,
   files: Record<string, string> | null,
   assets: Record<string, InspectAsset>,
-  vendor: InspectionVendorReader,
-  manifest: VendorManifest | null,
+  ctx: RenderContext,
   collectedSpecifiers: Set<string>,
 ): Promise<string> {
   let html = entry;
@@ -621,8 +625,7 @@ async function transformHtmlBundle(
       if (typeof file !== 'string') return match;
       if (/\.css$/i.test(value) || /\.html?$/i.test(value)) return match;
       if (/\.m?js$/i.test(value)) {
-        const processed = processScriptText(file, assets);
-        return `${attribute}="data:text/javascript;base64,${Buffer.from(processed, 'utf8').toString('base64')}"`;
+        return `${attribute}="data:,"`;
       }
       return `${attribute}="${escapeHtmlAttribute(dataUri(mimeOfPath(value), Buffer.from(processDocumentText(file, assets), 'utf8')))}"`;
     },
@@ -661,7 +664,7 @@ async function transformHtmlBundle(
       if (!entries) return;
       for (const [specifier, target] of Object.entries(entries)) {
         if (typeof target !== 'string' || !target.startsWith('/vendor/')) continue;
-        const entry = await vendorDataUrl({ vendor, manifest, dataUris: new Map() }, target, 'js');
+        const entry = await vendorJsFile(ctx, target);
         entries[specifier] = entry.url;
         map.integrity = { ...(map.integrity ?? {}), [entry.url]: entry.sri };
         changed = true;
@@ -679,14 +682,14 @@ async function transformHtmlBundle(
     const attrs = match[1] ?? '';
     const src = attrValue(attrs, 'src');
     if (!src || !src.startsWith('/vendor/')) continue;
-    const raw = await vendor.require(src);
-    const text = processScriptText(stripSourceMapComments(raw.toString('utf8')), assets);
-    const sri = sriFor(manifest, src, Buffer.from(text, 'utf8'), raw);
+    const entry = await vendorJsFile(ctx, src);
+    const raw = await ctx.vendor.require(src);
+    const text = stripSourceMapComments(raw.toString('utf8'));
     const isModule = /\btype\s*=\s*(?:"module"|'module'|module)/i.test(attrs);
     for (const spec of scanImportedSpecifiers(text)) {
       if (Object.hasOwn(VENDOR_IMPORT_MAP, spec)) collectedSpecifiers.add(spec);
     }
-    const replacement = `<script${isModule ? ' type="module"' : ''} data-curio-vendor="${escapeHtmlAttribute(src.slice('/vendor/'.length))}" data-curio-sri="${escapeHtmlAttribute(sri)}">${escapeScriptBody(text)}</script>`;
+    const replacement = `<script${isModule ? ' type="module"' : ''} src="${escapeHtmlAttribute(entry.url)}" integrity="${escapeHtmlAttribute(entry.sri)}" crossorigin="anonymous" data-curio-vendor="${escapeHtmlAttribute(src.slice('/vendor/'.length))}" data-curio-sri="${escapeHtmlAttribute(entry.sri)}"></script>`;
     html = html.replace(tag, () => replacement);
   }
   for (const match of [...html.matchAll(/<link\b[^>]*>/gi)]) {
@@ -694,9 +697,9 @@ async function transformHtmlBundle(
     if (!isStylesheetLink(link)) continue;
     const href = attrValue(link, 'href');
     if (!href || !href.startsWith('/vendor/') || href === '/vendor/tailwind-browser.js') continue;
-    const raw = await vendor.require(href);
-    const processed = await inlineFontSources(processDocumentText(stripSourceMapComments(raw.toString('utf8')), assets), vendor);
-    const sri = sriFor(manifest, href, raw);
+    const raw = await ctx.vendor.require(href);
+    const processed = await inlineFontSources(processDocumentText(stripSourceMapComments(raw.toString('utf8')), assets), ctx.vendor);
+    const sri = sriFor(ctx.manifest, href, raw);
     const replacement = `<style data-curio-vendor="${escapeHtmlAttribute(href.slice('/vendor/'.length))}" data-curio-sri="${escapeHtmlAttribute(sri)}">${escapeStyleBody(processed)}</style>`;
     html = html.replace(link, () => replacement);
   }
@@ -722,14 +725,12 @@ async function transformHtmlBundle(
 async function buildHtmlHtml(
   snapshot: ResolvedInspectionSnapshot,
   assets: Record<string, InspectAsset>,
-  context: { theme: InspectTheme; offerEphemeralStorage: boolean; vendorDir: string },
+  ctx: RenderContext,
 ): Promise<string> {
-  const vendor = new InspectionVendorReader(context.vendorDir);
-  const manifest = loadVendorManifest(context.vendorDir);
   const files = snapshot.files && Object.keys(snapshot.files).length > 0 ? snapshot.files : null;
   const collectedSpecifiers = new Set<string>();
   const entry = pickHtmlEntry(files, snapshot.content);
-  let html = await transformHtmlBundle(entry, files, assets, vendor, manifest, collectedSpecifiers);
+  let html = await transformHtmlBundle(entry, files, assets, ctx, collectedSpecifiers);
   const sourceText = [entry, ...Object.values(files ?? {}), snapshot.compiledJs ?? ''].join('\n');
   if (REACT_USAGE_RE.test(sourceText)) {
     for (const spec of REACT_CORE_SPECIFIERS) collectedSpecifiers.add(spec);
@@ -737,13 +738,16 @@ async function buildHtmlHtml(
   if (XYFLOW_USAGE_RE.test(sourceText)) collectedSpecifiers.add('@xyflow/react');
   if (/\bkatex\b|data-math|\\\(/i.test(sourceText)) collectedSpecifiers.add('katex');
 
-  const vendorCtx: VendorDataContext = { vendor, manifest, dataUris: new Map() };
   const hasAuthoredImportMap = /<script\b[^>]*\btype\s*=\s*(?:"importmap"|'importmap'|importmap)\b/i.test(html);
-  const importMap = hasAuthoredImportMap ? '' : await buildImportMap(collectedSpecifiers, vendorCtx);
-  const tailwindRaw = await vendor.read('/vendor/tailwind-browser.js');
-  const tailwindHead = tailwindRaw
-    ? `<script data-curio-vendor="tailwind-browser.js" data-curio-sri="${escapeHtmlAttribute(sriFor(manifest, '/vendor/tailwind-browser.js', tailwindRaw))}">${escapeScriptBody(stripSourceMapComments(tailwindRaw.toString('utf8')))}</script>`
-    : '';
+  const importMap = hasAuthoredImportMap ? '' : await buildImportMap(collectedSpecifiers, ctx);
+  const tailwindRaw = await ctx.vendor.read('/vendor/tailwind-browser.js');
+  let tailwindHead = '';
+  if (tailwindRaw) {
+    const tailwindText = stripSourceMapComments(tailwindRaw.toString('utf8'));
+    ctx.files['vendor/tailwind-browser.js'] = tailwindText;
+    const tailwindSri = sriFor(ctx.manifest, '/vendor/tailwind-browser.js', Buffer.from(tailwindText, 'utf8'), tailwindRaw);
+    tailwindHead = `<script src="${INSPECTION_ARTIFACT_ORIGIN}/vendor/tailwind-browser.js" integrity="${escapeHtmlAttribute(tailwindSri)}" crossorigin="anonymous" data-curio-vendor="tailwind-browser.js" data-curio-sri="${escapeHtmlAttribute(tailwindSri)}"></script>`;
+  }
   const reactShim = collectedSpecifiers.has('react')
     ? `<script type="module">
   import * as __reactNs from 'react';
@@ -760,7 +764,7 @@ async function buildHtmlHtml(
     importMap,
     reactShim,
     tailwindHead,
-    offlineCurioBootstrap(context.offerEphemeralStorage),
+    offlineCurioBootstrap(ctx.offerEphemeralStorage),
   ].filter(Boolean).join('\n');
   html = injectIntoHead(html, head);
   // Remove any authored CSP meta so our strict offline policy is the single authoritative one.
@@ -769,7 +773,7 @@ async function buildHtmlHtml(
   if (/<html\b/i.test(html)) {
     html = html.replace(/<html\b([^>]*)>/i, (_match, attrs: string) => {
       const cleaned = attrs.replace(/\bdata-theme\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/gi, '').trimEnd();
-      return `<html${cleaned} data-theme="${escapeHtmlAttribute(context.theme)}">`;
+      return `<html${cleaned} data-theme="${escapeHtmlAttribute(ctx.theme)}">`;
     });
   }
   const meta = [
@@ -777,12 +781,12 @@ async function buildHtmlHtml(
     `<meta http-equiv="Content-Security-Policy" content="${escapeHtmlAttribute(INSPECTION_HTML_CSP)}">`,
     `<meta name="viewport" content="width=device-width, initial-scale=1">`,
     `<meta name="referrer" content="no-referrer">`,
-    `<meta name="curio-capability-limitations" content="${escapeHtmlAttribute(inspectionCapabilityLimitations(context.offerEphemeralStorage).join(','))}">`,
+    `<meta name="curio-capability-limitations" content="${escapeHtmlAttribute(inspectionCapabilityLimitations(ctx.offerEphemeralStorage).join(','))}">`,
   ].join('\n');
   if (/<head\b/i.test(html)) {
     html = html.replace(/<head\b[^>]*>/i, (tag) => `${tag}\n${meta}`);
   } else {
-    html = `<!doctype html><html lang="en" data-theme="${escapeHtmlAttribute(context.theme)}"><head>${meta}</head><body>${html}</body></html>`;
+    html = `<!doctype html><html lang="en" data-theme="${escapeHtmlAttribute(ctx.theme)}"><head>${meta}</head><body>${html}</body></html>`;
   }
   if (!/<title\b/i.test(html)) {
     html = html.replace(/<head\b[^>]*>/i, (tag) => `${tag}\n<title>${escapeHtmlText(snapshot.title || 'Curio inspection')}</title>`);
@@ -926,51 +930,47 @@ const DOCUMENT_CSS = `<style>
   .curio-mermaid-figure svg { max-width: 100%; height: auto; }
 </style>`;
 
-async function mermaidScript(context: { theme: InspectTheme; vendorDir: string }): Promise<{ head: string[]; render: string } | null> {
-  const vendor = new InspectionVendorReader(context.vendorDir);
-  const manifest = loadVendorManifest(context.vendorDir);
-  const raw = await vendor.read('/vendor/mermaid.js');
+async function mermaidScript(context: RenderContext): Promise<{ head: string[]; render: string } | null> {
+  const raw = await context.vendor.read('/vendor/mermaid.js');
   if (!raw) return null;
-  const rawText = stripSourceMapComments(raw.toString('utf8'));
-  // `export * from 'mermaid'` in the vendored bundle omits the package's default export.
-  // Re-attach it from the live (minified) API object so the worker can call mermaid.render().
-  let text = rawText;
-  if (!/export\s*(?:\{[^}]*\bas\s+default\b|default\b)/.test(text)) {
-    const api = /(?:^|[,;])\s*([A-Za-z_$][\w$]*)\s*=\s*\{\s*startOnLoad\s*:/.exec(text);
-    if (api?.[1]) text = `${text}\nexport default ${api[1]};\n`;
+  let source = stripSourceMapComments(raw.toString('utf8'));
+  // The inline module does not need its trailing export list; keep the live API object in scope.
+  source = source.replace(/export\s*\{[^}]*\};?\s*$/,'');
+  const api = /(?:^|[,;])\s*([A-Za-z_$][\w$]*)\s*=\s*\{\s*startOnLoad\s*:/.exec(source);
+  if (!api?.[1]) {
+    throw new ServiceError(503, 'vendor_unavailable', 'The vendored Mermaid bundle has an unexpected shape.', {
+      file: 'mermaid.js',
+    });
   }
-  const bytes = Buffer.from(text, 'utf8');
-  const entry = { url: dataUri('text/javascript', bytes), sri: sriFor(manifest, '/vendor/mermaid.js', bytes, text === rawText ? raw : undefined) };
-  const importMap = `<script type="importmap">${escapeScriptBody(JSON.stringify({ imports: { mermaid: entry.url }, integrity: { [entry.url]: entry.sri } }))}</script>`;
-  const render = `<script type="module">
-  import mermaid from 'mermaid';
-  (async function () {
-    try {
-      var theme = document.documentElement.getAttribute('data-theme') === 'dark' ? 'dark' : 'neutral';
-      mermaid.initialize({ startOnLoad: false, theme: theme, securityLevel: 'strict', htmlLabels: false, flowchart: { htmlLabels: false } });
-      var blocks = Array.from(document.querySelectorAll('[data-mermaid-source]'));
-      for (var i = 0; i < blocks.length; i += 1) {
-        var block = blocks[i];
-        var source = (block.querySelector('pre') || block).textContent || '';
-        try {
-          var rendered = await mermaid.render('curio-inspection-mermaid-' + (i + 1), source);
-          var wrapper = document.createElement('div');
-          wrapper.className = 'curio-mermaid-figure';
-          wrapper.setAttribute('data-testid', 'mermaid-figure');
-          wrapper.innerHTML = rendered.svg;
-          block.replaceWith(wrapper);
-        } catch (err) { /* keep the source block as fallback */ }
-      }
-    } catch (err) { /* keep source blocks */ }
-  })();
-</script>`;
-  return { head: [importMap], render };
+  const apiName = api[1];
+  const scriptBody = `${escapeScriptBody(source)}
+;(async function () {
+  try {
+    var mermaid = ${apiName};
+    var theme = document.documentElement.getAttribute('data-theme') === 'dark' ? 'dark' : 'neutral';
+    mermaid.initialize({ startOnLoad: false, theme: theme, securityLevel: 'strict', htmlLabels: false, flowchart: { htmlLabels: false } });
+    var blocks = Array.from(document.querySelectorAll('[data-mermaid-source]'));
+    for (var i = 0; i < blocks.length; i += 1) {
+      var block = blocks[i];
+      var diagramSource = (block.querySelector('pre') || block).textContent || '';
+      try {
+        var rendered = await mermaid.render('curio-inspection-mermaid-' + (i + 1), diagramSource);
+        var wrapper = document.createElement('div');
+        wrapper.className = 'curio-mermaid-figure';
+        wrapper.setAttribute('data-testid', 'mermaid-figure');
+        wrapper.innerHTML = rendered.svg;
+        block.replaceWith(wrapper);
+      } catch (err) { /* keep the source block as fallback */ }
+    }
+  } catch (err) { /* keep source blocks */ }
+})();`;
+  return { head: [], render: `<script type="module">${escapeScriptBody(scriptBody)}</script>` };
 }
 
 async function buildMarkdownHtml(
   snapshot: ResolvedInspectionSnapshot,
   assets: Record<string, InspectAsset>,
-  context: { theme: InspectTheme; offerEphemeralStorage: boolean; vendorDir: string },
+  context: RenderContext,
 ): Promise<string> {
   let usedMermaid = false;
   const renderer = buildMarkdownRenderer(() => {
@@ -1089,7 +1089,7 @@ function buildSlidesHtml(
 
 async function buildMermaidHtml(
   snapshot: ResolvedInspectionSnapshot,
-  context: { theme: InspectTheme; offerEphemeralStorage: boolean; vendorDir: string },
+  context: RenderContext,
 ): Promise<string> {
   const mermaid = await mermaidScript(context);
   if (!mermaid) {
@@ -1285,14 +1285,26 @@ export interface BuildInspectSnapshotOptions {
   slide?: number | undefined;
 }
 
-function renderForSnapshot(
+interface RenderedInspectionDocument {
+  mode: 'html' | 'files';
+  html?: string;
+  files?: Record<string, string>;
+  extraAssets: Record<string, InspectAsset>;
+}
+
+async function renderForSnapshot(
   snapshot: ResolvedInspectionSnapshot,
   options: BuildInspectSnapshotOptions,
-): Promise<string> | string {
-  const context = {
+): Promise<RenderedInspectionDocument> {
+  const vendorDir = options.vendorDir ?? defaultVendorDir();
+  const context: RenderContext = {
     theme: options.theme,
-    vendorDir: options.vendorDir ?? defaultVendorDir(),
+    vendorDir,
     offerEphemeralStorage: snapshot.capabilities.includes('storage') && options.policy.CAP_STORAGE,
+    vendor: new InspectionVendorReader(vendorDir),
+    manifest: loadVendorManifest(vendorDir),
+    files: {},
+    extraAssets: {},
   };
   if (![
     MIME.HTML,
@@ -1314,32 +1326,49 @@ function renderForSnapshot(
       `Artifact type "${snapshot.type}" cannot be rendered for inspection.`,
     );
   }
+  const bundle = snapshot.type === MIME.HTML || snapshot.type === MIME.REACT;
+  let html: string;
   switch (snapshot.type) {
     case MIME.HTML:
-      return buildHtmlHtml(snapshot, options.assets, context);
+      html = await buildHtmlHtml(snapshot, options.assets, context);
+      break;
     case MIME.REACT:
-      return buildReactHtml(snapshot, options.assets, context);
+      html = await buildReactHtml(snapshot, options.assets, context);
+      break;
     case MIME.MARKDOWN:
-      return buildMarkdownHtml(snapshot, options.assets, context);
+      html = await buildMarkdownHtml(snapshot, options.assets, context);
+      break;
     case MIME.SLIDES:
-      return buildSlidesHtml(snapshot, options.assets, { ...context, slide: options.slide });
+      html = buildSlidesHtml(snapshot, options.assets, { ...context, slide: options.slide });
+      break;
     case MIME.MERMAID:
-      return buildMermaidHtml(snapshot, context);
+      html = await buildMermaidHtml(snapshot, context);
+      break;
     case MIME.SVG:
-      return buildSvgHtml(snapshot, context);
+      html = buildSvgHtml(snapshot, context);
+      break;
     case MIME.EXCALIDRAW:
-      return buildExcalidrawHtml(snapshot, context);
+      html = buildExcalidrawHtml(snapshot, context);
+      break;
     case MIME.CSV:
-      return buildCsvHtml(snapshot, context);
+      html = buildCsvHtml(snapshot, context);
+      break;
     case MIME.JSON:
-      return buildJsonHtml(snapshot, context);
+      html = buildJsonHtml(snapshot, context);
+      break;
     case MIME.CODE:
     case MIME.PLAIN:
     case MIME.BOARD:
-      return buildCodeHtml(snapshot, context);
+      html = buildCodeHtml(snapshot, context);
+      break;
     default:
       throw new ServiceError(422, 'unsupported', `Artifact type "${snapshot.type}" cannot be rendered for inspection.`);
   }
+  if (bundle) {
+    context.files['index.html'] = html;
+    return { mode: 'files', files: context.files, extraAssets: context.extraAssets };
+  }
+  return { mode: 'html', html, extraAssets: context.extraAssets };
 }
 
 function finiteHtmlCheck(html: string, label: string): void {
@@ -1355,25 +1384,92 @@ function finiteHtmlCheck(html: string, label: string): void {
   }
 }
 
+function hashInspectionFiles(files: Record<string, string>): string {
+  const hash = createHash('sha256');
+  hash.update('inspection-files\n');
+  for (const key of Object.keys(files).sort()) {
+    hash.update(`${key}\n${files[key] ?? ''}\n`);
+  }
+  return hash.digest('hex');
+}
+
+function checkInspectionFiles(files: Record<string, string>): void {
+  const keys = Object.keys(files);
+  if (keys.length > MAX_INSPECT_FILES) {
+    throw payloadTooLarge(
+      `Inspection snapshot has ${keys.length} files, exceeding the limit of ${MAX_INSPECT_FILES} files.`,
+      { limit: MAX_INSPECT_FILES, observed: keys.length },
+    );
+  }
+  let total = 0;
+  for (const key of keys) {
+    const value = files[key] ?? '';
+    total += utf8ByteSize(value);
+  }
+  if (total > MAX_INSPECT_SOURCE_BYTES) {
+    throw payloadTooLarge(
+      `Inspection snapshot files total ${total} bytes, exceeding the limit of ${MAX_INSPECT_SOURCE_BYTES} bytes.`,
+      { limit: MAX_INSPECT_SOURCE_BYTES, observed: total },
+    );
+  }
+}
+
+function checkInspectionAssets(assets: Record<string, InspectAsset>): void {
+  const keys = Object.keys(assets);
+  if (keys.length > MAX_INSPECT_FILES) {
+    throw payloadTooLarge(
+      `Inspection snapshot has ${keys.length} assets, exceeding the limit of ${MAX_INSPECT_FILES} assets.`,
+      { limit: MAX_INSPECT_FILES, observed: keys.length },
+    );
+  }
+  let total = 0;
+  for (const key of keys) {
+    const pathResult = validateBundlePath(key);
+    if (!pathResult.ok) {
+      throw unprocessable('asset_invalid', `Invalid inspection asset path "${key}": ${pathResult.message}`, { path: key });
+    }
+    const asset = assets[key];
+    if (asset) total += asset.byte_length;
+  }
+  if (total > MAX_INSPECT_ASSET_BYTES) {
+    throw payloadTooLarge(
+      `Inspection snapshot assets total ${total} bytes, exceeding the limit of ${MAX_INSPECT_ASSET_BYTES} bytes.`,
+      { limit: MAX_INSPECT_ASSET_BYTES, observed: total },
+    );
+  }
+}
+
 /** Build one validated offline snapshot for a resolved source snapshot. */
 export async function buildInspectionSnapshot(
   snapshot: ResolvedInspectionSnapshot,
   options: BuildInspectSnapshotOptions,
 ): Promise<InspectRenderSnapshot> {
   const rendered = await renderForSnapshot(snapshot, options);
-  finiteHtmlCheck(rendered, 'Inspection document');
-  const renderedSha = sha256(rendered);
-  const provenance = {
-    ...snapshot.provenance,
-    rendered_sha256: renderedSha,
-  };
-  const assets = Object.keys(options.assets).length > 0 ? options.assets : undefined;
+  const mergedAssets: Record<string, InspectAsset> = { ...options.assets, ...rendered.extraAssets };
+  if (Object.keys(mergedAssets).length > 0) checkInspectionAssets(mergedAssets);
+  const assets = Object.keys(mergedAssets).length > 0 ? mergedAssets : undefined;
+  let provenance: ResolvedInspectionSnapshot['provenance'] & { rendered_sha256: string };
+  let representation: { files: Record<string, string> } | { rendered_html: string };
+  if (rendered.mode === 'files') {
+    const files = rendered.files ?? {};
+    checkInspectionFiles(files);
+    if (!files['index.html'] || files['index.html'].trim().length === 0) {
+      throw new ServiceError(422, 'render_failed', 'Inspection bundle produced an empty entry document.', { reason: 'invalid_payload' });
+    }
+    provenance = { ...snapshot.provenance, rendered_sha256: hashInspectionFiles(files) };
+    representation = { files };
+  } else {
+    const html = rendered.html ?? '';
+    finiteHtmlCheck(html, 'Inspection document');
+    provenance = { ...snapshot.provenance, rendered_sha256: sha256(html) };
+    representation = { rendered_html: html };
+  }
   return inspectRenderSnapshotSchema.parse({
     provenance,
     type: snapshot.type,
     title: snapshot.title,
     language: snapshot.language,
-    rendered_html: rendered,
+    ...representation,
     ...(assets ? { assets } : {}),
   });
 }
