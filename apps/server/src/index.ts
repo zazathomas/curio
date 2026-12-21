@@ -61,6 +61,8 @@ import { AgentInboxService } from './services/agentInbox.js';
 import { ReviewInboxService } from './services/reviewInbox.js';
 import { HandoffService } from './services/handoff.js';
 import { BrowserCheckService } from './services/browserChecks.js';
+import { InspectionService } from './services/inspection.js';
+import { InspectionAutomation } from './services/inspectionAutomation.js';
 import { DependencyService } from './services/dependencies.js';
 import { createAssetStore } from './services/assetStore.js';
 import { WorkLimits, type WorkLane, type WorkLaneConfig } from './services/workLimits.js';
@@ -101,6 +103,10 @@ export interface AppDeps {
   agents: AgentRegistry;
   /** Version-specific browser checks (desktop + mobile findings). */
   checks: BrowserCheckService;
+  /** Opt-in offline visual inspection (`curio_inspect`, Phase 5). */
+  inspection: InspectionService;
+  /** Optional bounded automatic post-publish inspection scheduler. */
+  inspectionAutomation: InspectionAutomation;
   /** Explicit, permission-checked source pins (artifact dependencies). */
   dependencies: DependencyService;
   /** Compact `curio://{slug}/handoff` projection shared by MCP reads. */
@@ -370,6 +376,26 @@ export async function createApp(options: CreateAppOptions): Promise<CurioApp> {
     return { proposalId: result.proposal.id, baseVersion: result.proposal.base_version };
   });
   const assets = new AssetService({ repo, policy, config, logger, assetStore });
+  // Opt-in offline visual inspection (Phase 5). The server renders pinned snapshots and
+  // delegates Chromium work to the separate hardened inspection worker over the queue.
+  const inspection = new InspectionService({
+    repo,
+    policy,
+    config,
+    logger,
+    artifacts,
+    assets,
+    vendorDir: () => process.env.VENDOR_DIR ?? vendorDir,
+  });
+  const inspectionAutomation = new InspectionAutomation({
+    repo,
+    policy,
+    config,
+    logger,
+    inspection,
+  });
+  // Automatic post-publish inspection stays fire-and-forget and never affects the write result.
+  artifacts.setPublishObserver((event) => inspectionAutomation.schedule(event));
   // AUTH-3: OAuth/CLI logins send the same new-session security alert as browser sessions.
   const oauth = new OAuthService({ repo, config, logger, email, broker });
   const exports = new ExportService({
@@ -480,6 +506,10 @@ export async function createApp(options: CreateAppOptions): Promise<CurioApp> {
     // Browser-check runs are version-keyed; drop any whose version row is gone.
     void checks.pruneOrphans().catch((error: unknown) => {
       logger.warn('checks_prune_sweep_failed', { message: (error as Error).message });
+    });
+    // Automated inspection summaries/claims are bounded and expiry-swept independently.
+    void inspection.sweepRetention().catch((error: unknown) => {
+      logger.warn('inspection_retention_sweep_failed', { message: (error as Error).message });
     });
   }, config.JIT_GRANT_SWEEP_INTERVAL_MS);
   jitSweep.unref?.();
@@ -706,6 +736,8 @@ export async function createApp(options: CreateAppOptions): Promise<CurioApp> {
     retention,
     agents,
     checks,
+    inspection,
+    inspectionAutomation,
     dependencies,
     handoff,
     broker,
@@ -814,6 +846,36 @@ export async function createApp(options: CreateAppOptions): Promise<CurioApp> {
     readiness: deps.readiness,
   }));
   app.route('/', authRoutes({ config, repo, auth, email, policy, limiter, logger, identityPlugin }));
+  // Portable import commits directly through its own transaction (not ArtifactService mutations),
+  // so observe a successful response to schedule optional automatic inspection without adding
+  // any work to the import transaction or blocking the response.
+  app.use('/api/v1/artifacts/import', async (c, next) => {
+    await next();
+    if (c.res.status !== 201) return;
+    try {
+      const body = (await c.res.clone().json()) as {
+        slug?: unknown;
+        version?: unknown;
+        content_sha256?: unknown;
+      };
+      const actor = c.get('actor');
+      if (
+        typeof body?.slug === 'string' &&
+        typeof body.version === 'number' &&
+        typeof body.content_sha256 === 'string'
+      ) {
+        inspectionAutomation.schedule({
+          slug: body.slug,
+          version: body.version,
+          contentSha256: body.content_sha256,
+          actor: actor?.userId ? actor : null,
+        });
+      }
+    } catch {
+      // Observation is best-effort and must never affect the already-sent import response.
+    }
+  });
+
   app.route('/', apiRoutes({
     config,
     repo,

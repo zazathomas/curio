@@ -157,6 +157,23 @@ export type VersionObserver = (
   version: CommittedVersionPayload,
 ) => Promise<void>;
 
+/**
+ * A committed supported publication event. Automatic visual inspection subscribes through
+ * this hook; it is fire-and-forget so a busy inspection queue can never block a write.
+ */
+export interface PublishedVersionEvent {
+  artifactId?: string | undefined;
+  slug: string;
+  ownerId?: string | undefined;
+  type?: string | undefined;
+  version: number;
+  contentSha256: string;
+  actor?: Actor | null | undefined;
+  actorUserId?: string | null | undefined;
+}
+
+export type PublishObserver = (event: PublishedVersionEvent) => void | Promise<void>;
+
 /** M27: re-indexes outgoing `curio://` references after a publish. */
 export type BacklinkSyncer = (
   source: { id: string; slug: string },

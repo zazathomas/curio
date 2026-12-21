@@ -20,6 +20,8 @@ import type {
   CapabilityGate,
   DeleteGate,
   ProposalRouter,
+  PublishObserver,
+  PublishedVersionEvent,
   VersionObserver,
 } from './types.js';
 
@@ -31,6 +33,7 @@ export interface ArtifactHooks {
   versionObserver: VersionObserver | null;
   proposalRouter: ProposalRouter | null;
   backlinkSyncer: BacklinkSyncer | null;
+  publishObserver: PublishObserver | null;
 }
 
 export interface ArtifactContext {
@@ -53,6 +56,7 @@ export function createArtifactHooks(): ArtifactHooks {
     versionObserver: null,
     proposalRouter: null,
     backlinkSyncer: null,
+    publishObserver: null,
   };
 }
 
@@ -68,6 +72,33 @@ export function createArtifactContext(deps: ArtifactServiceDeps, hooks: Artifact
     hooks,
     idempotency: new IdempotencyService(deps.repo),
   };
+}
+
+/**
+ * Notify the optional publish observer after a committed version (never fails or blocks the
+ * publish: the callback receives the event synchronously and any returned promise is caught).
+ */
+export function emitPublished(ctx: ArtifactContext, event: PublishedVersionEvent): void {
+  const observer = ctx.hooks.publishObserver;
+  if (!observer) return;
+  try {
+    const result = observer(event);
+    if (result && typeof (result as Promise<void>).then === 'function') {
+      void (result as Promise<void>).catch((error: unknown) => {
+        ctx.logger.warn('inspection_auto_schedule_failed', {
+          slug: event.slug,
+          version: event.version,
+          message: (error as Error).message,
+        });
+      });
+    }
+  } catch (error) {
+    ctx.logger.warn('inspection_auto_schedule_failed', {
+      slug: event.slug,
+      version: event.version,
+      message: (error as Error).message,
+    });
+  }
 }
 
 /** Re-index outgoing `curio://` references after a publish (never fails the publish). */

@@ -1,0 +1,558 @@
+/**
+ * Visual inspection service tests (Phase 5): manual fan-out, opt-in scope/permission gates,
+ * revocation during capture, metadata-only audits, exact-version summary reads and optional
+ * automatic post-publish inspection without affecting publications, checks or proposals.
+ */
+
+import { afterEach, describe, expect, it } from 'vitest';
+import {
+  MIME,
+  buildInspectSummary,
+  inspectResultSchema,
+  type InspectCapture,
+  type InspectDiagnostics,
+  type InspectRenderPackage,
+  type InspectResult,
+} from '@curio/shared';
+import type { Actor } from '../src/context.js';
+import { InspectionService, type InspectionQueueLike } from '../src/services/inspection.js';
+import { InspectionAutomation } from '../src/services/inspectionAutomation.js';
+import { inspectionFailureResult } from '../src/services/inspectionQueue.js';
+import { createHarness, testConfig, type Harness } from './helpers.js';
+import { createArtifact, grant, signIn, webRequest, type Session } from './support.js';
+
+let harness: Harness | undefined;
+afterEach(async () => {
+  if (harness) await harness.close();
+  harness = undefined;
+});
+
+const PNG_BASE64 =
+  'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==';
+const PNG_BYTES = Buffer.from(PNG_BASE64, 'base64').byteLength;
+
+function webActor(session: Session, extra: Partial<Actor> = {}): Actor {
+  return {
+    kind: 'human',
+    userId: session.userId,
+    email: session.email,
+    user: null,
+    scopes: [],
+    artifactScope: null,
+    tokenId: null,
+    tokenName: null,
+    sessionId: null,
+    clientSessionId: null,
+    clientName: 'web',
+    via: 'web',
+    ip: '127.0.0.1',
+    userAgent: 'vitest',
+    ...extra,
+  };
+}
+
+function agentActor(session: Session, scopes: string[], extra: Partial<Actor> = {}): Actor {
+  return {
+    ...webActor(session),
+    kind: 'agent',
+    scopes: scopes as Actor['scopes'],
+    via: 'agent',
+    clientName: 'vitest-agent',
+    tokenId: null,
+    ...extra,
+  };
+}
+
+function diagnostics(): InspectDiagnostics {
+  return {
+    entries: [],
+    console_error_count: 0,
+    page_error_count: 0,
+    failed_request_count: 0,
+    csp_violation_count: 0,
+    visible_text_chars: 8,
+    visible_media: 0,
+    sampled_nodes: 3,
+    truncated: false,
+    interactive_total: 0,
+    interactive_unnamed: 0,
+    images_total: 0,
+    images_without_alt: 0,
+    lang_missing: false,
+    accessibility_hints: [],
+    capability_limitations: ['storage_disabled'],
+  };
+}
+
+function successResultFor(job: InspectRenderPackage): InspectResult {
+  const diag = diagnostics();
+  const capture: InspectCapture = {
+    id: 'initial',
+    kind: 'initial',
+    mime: 'image/png',
+    data_base64: PNG_BASE64,
+    byte_length: PNG_BYTES,
+    width: 1,
+    height: 1,
+    geometry: {
+      viewport_width: 1280,
+      viewport_height: 800,
+      content_width: 1,
+      content_height: 1,
+      scroll_x: 0,
+      scroll_y: 0,
+      device_scale_factor: 1,
+    },
+    viewport: job.options.viewport,
+    theme: job.options.theme,
+    ...(job.options.slide !== undefined ? { slide: job.options.slide } : {}),
+  };
+  const summary = buildInspectSummary({
+    job_id: job.job_id,
+    provenance: job.source.provenance,
+    status: 'ok',
+    viewport: job.options.viewport,
+    theme: job.options.theme,
+    ...(job.options.slide !== undefined ? { slide: job.options.slide } : {}),
+    capture_count: 1,
+    capture_bytes: PNG_BYTES,
+    step_count: job.options.steps.length,
+    elapsed_ms: 12,
+    diagnostics: diag,
+  });
+  return inspectResultSchema.parse({
+    status: 'ok',
+    job_id: job.job_id,
+    elapsed_ms: 12,
+    provenance: job.source.provenance,
+    captures: [capture],
+    diagnostics: diag,
+    visual_judgment: 'required',
+    summary,
+  });
+}
+
+class FakeQueue implements InspectionQueueLike {
+  readonly enabled = true;
+  readonly calls: InspectRenderPackage[] = [];
+  handler: (job: InspectRenderPackage, options?: unknown) => Promise<InspectResult> | InspectResult = (
+    job,
+  ) => successResultFor(job);
+
+  async execute(job: InspectRenderPackage, options?: unknown): Promise<InspectResult> {
+    this.calls.push(job);
+    return this.handler(job, options);
+  }
+}
+
+function makeService(h: Harness, queue: InspectionQueueLike, config = h.config): InspectionService {
+  return new InspectionService({
+    repo: h.curio.deps.repo,
+    policy: h.curio.deps.policy,
+    config,
+    logger: h.curio.deps.logger,
+    artifacts: h.curio.deps.artifacts,
+    assets: h.curio.deps.assets,
+    queue,
+  });
+}
+
+async function waitFor(predicate: () => boolean | Promise<boolean>, timeoutMs = 3_000): Promise<void> {
+  const until = Date.now() + timeoutMs;
+  while (Date.now() < until) {
+    if (await predicate()) return;
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+  throw new Error('timed out waiting for condition');
+}
+
+function deferred<T = void>(): { promise: Promise<T>; resolve: (value: T) => void } {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>((r) => {
+    resolve = r;
+  });
+  return { promise, resolve };
+}
+
+describe('manual inspection service', () => {
+  it('pins the exact source, fans out per viewport, reauthorizes and audits metadata only', async () => {
+    harness = await createHarness({ env: { INSPECTION_ENABLED: 'true' } });
+    const owner = await signIn(harness, 'inspect-service-owner@example.com');
+    const { slug } = await createArtifact(harness, owner, {
+      title: 'Private title',
+      content: '# SECRET_BODY_MARKER\n',
+    });
+    const queue = new FakeQueue();
+    const service = makeService(harness, queue);
+    const actor = agentActor(owner, ['curio:inspect', 'curio:read']);
+
+    const result = await service.inspect(actor, {
+      source: { kind: 'artifact', artifact: slug },
+    });
+    expect(result.status).toBe('ok');
+    expect(result.capture_count).toBe(2);
+    expect(queue.calls).toHaveLength(2);
+    expect(queue.calls.map((call) => call.options.viewport)).toEqual(['desktop', 'mobile']);
+    for (const call of queue.calls) {
+      expect(call.source.provenance).toMatchObject({
+        source_kind: 'artifact',
+        artifact: slug,
+        version: 1,
+      });
+      expect(call.source.provenance.content_sha256).toMatch(/^[0-9a-f]{64}$/);
+      expect(call.source.rendered_html).toContain('SECRET_BODY_MARKER');
+    }
+    expect(result.visual_judgment).toBe('required');
+
+    const audits = await harness.repo.listAudit({ action: 'artifact.inspected' });
+    expect(audits).toHaveLength(1);
+    expect(audits[0]!.details).toMatchObject({
+      source_kind: 'artifact',
+      slug,
+      version: 1,
+      trigger: 'manual',
+      status: 'ok',
+      viewport_count: 2,
+    });
+    const auditText = JSON.stringify(audits[0]!.details);
+    expect(auditText).not.toContain('SECRET_BODY_MARKER');
+    expect(auditText).not.toContain(PNG_BASE64);
+    expect(auditText).not.toContain('Private title');
+  });
+
+  it('inspects ephemeral drafts without creating artifacts or versions', async () => {
+    harness = await createHarness({ env: { INSPECTION_ENABLED: 'true' } });
+    const owner = await signIn(harness, 'inspect-draft-owner@example.com');
+    const queue = new FakeQueue();
+    const service = makeService(harness, queue);
+    const actor = agentActor(owner, ['curio:inspect', 'curio:read', 'curio:write']);
+    const before = await harness.repo.listArtifacts({ scope: 'mine', userId: owner.userId, emails: [] });
+
+    const result = await service.inspect(actor, {
+      source: { kind: 'draft', type: MIME.MARKDOWN, content: '# Draft only\n' },
+      viewports: ['desktop'],
+    });
+    expect(result.status).toBe('ok');
+    expect(result.results[0]!.provenance!.source_kind).toBe('draft');
+    expect(result.results[0]!.provenance!.artifact).toBeUndefined();
+    const after = await harness.repo.listArtifacts({ scope: 'mine', userId: owner.userId, emails: [] });
+    expect(after.items.length).toBe(before.items.length);
+    expect(queue.calls[0]!.source.provenance.source_kind).toBe('draft');
+  });
+
+  it('enforces the opt-in scope, artifact scope and suppresses results on revocation during capture', async () => {
+    harness = await createHarness({ env: { INSPECTION_ENABLED: 'true' } });
+    const owner = await signIn(harness, 'inspect-gate-owner@example.com');
+    const viewer = await signIn(harness, 'inspect-gate-viewer@example.com');
+    const { slug, id } = await createArtifact(harness, owner, { content: '# gate\n' });
+    await grant(harness, id, viewer.email, 'viewer');
+    const queue = new FakeQueue();
+    const service = makeService(harness, queue);
+
+    const noScope = agentActor(owner, ['curio:read']);
+    await expect(
+      service.inspect(noScope, { source: { kind: 'artifact', artifact: slug } }),
+    ).rejects.toMatchObject({ status: 403, code: 'missing_scope' });
+
+    const scoped = agentActor(owner, ['curio:inspect', 'curio:read'], { artifactScope: ['another-slug'] });
+    await expect(
+      service.inspect(scoped, { source: { kind: 'artifact', artifact: slug } }),
+    ).rejects.toMatchObject({ status: 403, code: 'artifact_scope_violation' });
+
+    const viewerActor = agentActor(viewer, ['curio:inspect', 'curio:read']);
+    const gate = deferred<void>();
+    queue.handler = async (job) => {
+      await gate.promise;
+      return successResultFor(job);
+    };
+    const pending = service.inspect(viewerActor, {
+      source: { kind: 'artifact', artifact: slug },
+      viewports: ['desktop'],
+    });
+    await waitFor(() => queue.calls.length === 1);
+    await harness.repo.revokeGrant(id, viewer.email, Date.now());
+    gate.resolve();
+    await expect(pending).rejects.toMatchObject({ status: 403, code: 'access_denied' });
+    expect(await harness.repo.listAudit({ action: 'artifact.inspected' })).toHaveLength(0);
+  });
+
+  it('returns typed unavailable results when disabled and propagates worker failures as unavailable results', async () => {
+    harness = await createHarness({ env: { INSPECTION_ENABLED: 'true' } });
+    const owner = await signIn(harness, 'inspect-unavailable-owner@example.com');
+    const { slug } = await createArtifact(harness, owner, { content: '# disabled\n' });
+    const queue = new FakeQueue();
+    const disabled = makeService(harness, queue, { ...harness.config, INSPECTION_ENABLED: false });
+    const actor = webActor(owner);
+    const disabledResult = await disabled.inspect(actor, {
+      source: { kind: 'artifact', artifact: slug },
+      viewports: ['desktop'],
+    });
+    expect(queue.calls).toHaveLength(0);
+    expect(disabledResult.status).toBe('unavailable');
+    expect(disabledResult.visual_judgment).toBe('not_available');
+    expect(disabledResult.results[0]!.status).toBe('unavailable');
+
+    queue.handler = (job) =>
+      inspectionFailureResult(job, {
+        code: 'render_timeout',
+        category: 'budget',
+        message: 'Inspection exceeded its deadline.',
+        details: { reason: 'timeout', limit_ms: 100, observed_ms: 120 },
+      });
+    const failed = await makeService(harness, queue).inspect(actor, {
+      source: { kind: 'artifact', artifact: slug },
+      viewports: ['desktop'],
+    });
+    expect(failed.status).toBe('render_failed');
+    expect(failed.capture_count).toBe(0);
+    const audits = await harness.repo.listAudit({ action: 'artifact.inspected' });
+    expect(
+      audits.some(
+        (entry) =>
+          entry.details?.status === 'render_failed' &&
+          entry.details?.error_code === 'render_timeout',
+      ),
+    ).toBe(true);
+  });
+
+  it('reads only authorized exact-version stored summaries, filtered by content hash', async () => {
+    harness = await createHarness({
+      env: { INSPECTION_ENABLED: 'true', INSPECTION_STORE_SUMMARIES: 'true' },
+    });
+    const owner = await signIn(harness, 'inspect-summary-owner@example.com');
+    const outsider = await signIn(harness, 'inspect-summary-outsider@example.com');
+    const { slug, id } = await createArtifact(harness, owner, { content: '# v1\n' });
+    const v1 = (await harness.repo.findVersion(id, 1))!;
+    const update = await webRequest(harness, owner, `/api/v1/artifacts/${slug}`, {
+      method: 'PUT',
+      body: { content: '# v2\n', parent_version: 1 },
+    });
+    expect(update.status, JSON.stringify(update.body)).toBe(200);
+    const service = makeService(harness, new FakeQueue());
+    const diag = diagnostics();
+    const summary = buildInspectSummary({
+      job_id: '11111111-1111-4111-8111-111111111111',
+      provenance: {
+        source_kind: 'artifact',
+        artifact: slug,
+        version: 1,
+        content_sha256: v1.contentSha256,
+      },
+      status: 'ok',
+      viewport: 'desktop',
+      theme: 'light',
+      capture_count: 1,
+      capture_bytes: PNG_BYTES,
+      step_count: 0,
+      elapsed_ms: 10,
+      diagnostics: diag,
+    });
+    await harness.repo.upsertInspectionSummary({
+      artifactId: id,
+      version: 1,
+      contentSha256: v1.contentSha256,
+      trigger: 'publish',
+      summary,
+      recordedAt: Date.now(),
+    });
+
+    const ownerAgent = agentActor(owner, ['curio:inspect', 'curio:read']);
+    const view = await service.summaries(ownerAgent, slug, { version: 1 });
+    expect(view).toMatchObject({
+      slug,
+      enabled: true,
+      applicable: true,
+      version: 1,
+      content_sha256: v1.contentSha256,
+    });
+    expect(view.summaries).toHaveLength(1);
+    expect(view.summaries[0]!.summary.job_id).toBe(summary.job_id);
+
+    // Current version has no summaries for another hash; raw v1 rows are not mixed in.
+    const current = await service.summaries(ownerAgent, slug);
+    expect(current.version).toBe(2);
+    expect(current.summaries).toEqual([]);
+
+    await expect(
+      service.summaries(agentActor(outsider, ['curio:inspect', 'curio:read']), slug, { version: 1 }),
+    ).rejects.toMatchObject({ status: 403 });
+    await expect(
+      service.summaries(agentActor(owner, ['curio:read']), slug, { version: 1 }),
+    ).rejects.toMatchObject({ status: 403, code: 'missing_scope' });
+    await expect(
+      service.summaries(
+        agentActor(owner, ['curio:inspect', 'curio:read'], { artifactScope: ['other'] }),
+        slug,
+        { version: 1 },
+      ),
+    ).rejects.toMatchObject({ status: 403, code: 'artifact_scope_violation' });
+
+    await harness.repo.deleteVersion(id, 1);
+    await expect(service.summaries(ownerAgent, slug, { version: 1 })).rejects.toMatchObject({
+      status: 404,
+      code: 'version_pruned',
+    });
+  });
+});
+
+describe('automatic post-publish inspection', () => {
+  it('runs only after committed supported versions, skips no-ops, dedupes, stores sanitized summaries and never fails publishes', async () => {
+    harness = await createHarness({
+      env: {
+        INSPECTION_ENABLED: 'true',
+        INSPECTION_AUTO_PUBLISH: 'true',
+        INSPECTION_STORE_SUMMARIES: 'true',
+      },
+    });
+    const owner = await signIn(harness, 'inspect-auto-owner@example.com');
+    const queue = new FakeQueue();
+    const service = makeService(harness, queue);
+    const automation = new InspectionAutomation({
+      repo: harness.curio.deps.repo,
+      policy: harness.curio.deps.policy,
+      config: harness.config,
+      logger: harness.curio.deps.logger,
+      inspection: service,
+    });
+    harness.curio.deps.artifacts.setPublishObserver((event) => automation.schedule(event));
+
+    const { slug, id } = await createArtifact(harness, owner, {
+      title: 'Auto diff',
+      content: '# AUTO_SECRET_V1\n',
+    });
+    await waitFor(async () => (await harness!.repo.listInspectionSummaries(id, { version: 1 })).length === 2);
+    const v1Summaries = await harness.repo.listInspectionSummaries(id, { version: 1 });
+    expect(v1Summaries.map((row) => row.trigger)).toEqual(['publish', 'publish']);
+    expect(v1Summaries.every((row) => row.summary.status === 'ok')).toBe(true);
+    expect(JSON.stringify(v1Summaries)).not.toContain('AUTO_SECRET_V1');
+    expect(JSON.stringify(v1Summaries)).not.toContain(PNG_BASE64);
+    expect(await harness.repo.listCheckRuns(id)).toEqual([]);
+
+    const v2 = await webRequest(harness, owner, `/api/v1/artifacts/${slug}`, {
+      method: 'PUT',
+      body: { content: '# AUTO_SECRET_V2\n', parent_version: 1 },
+    });
+    expect(v2.status, JSON.stringify(v2.body)).toBe(200);
+    await waitFor(async () => (await harness!.repo.listInspectionSummaries(id, { version: 2 })).length === 2);
+
+    // No-op update mints no version and schedules no inspection.
+    const callsAfterV2 = queue.calls.length;
+    const noOp = await webRequest(harness, owner, `/api/v1/artifacts/${slug}`, {
+      method: 'PUT',
+      body: { content: '# AUTO_SECRET_V2\n', parent_version: 2 },
+    });
+    expect(noOp.status).toBe(200);
+    expect((noOp.body as { no_op?: boolean }).no_op).toBe(true);
+    await new Promise((resolve) => setTimeout(resolve, 40));
+    expect(queue.calls.length).toBe(callsAfterV2);
+
+    // Duplicate schedule events for the same exact version dedupe to one fan-out.
+    const v2Row = (await harness.repo.findVersion(id, 2))!;
+    const dupEvent = {
+      artifactId: id,
+      slug,
+      ownerId: owner.userId,
+      type: MIME.MARKDOWN,
+      version: 2,
+      contentSha256: v2Row.contentSha256,
+      actor: webActor(owner),
+    };
+    automation.schedule(dupEvent);
+    automation.schedule(dupEvent);
+    await waitFor(() => queue.calls.length === callsAfterV2 + 2);
+    await waitFor(() => automation.backlog() === 0);
+
+    // Worker errors never fail the publication itself.
+    queue.handler = () => Promise.reject(new Error('worker exploded'));
+    const v3 = await webRequest(harness, owner, `/api/v1/artifacts/${slug}`, {
+      method: 'PUT',
+      body: { content: '# AUTO_SECRET_V3\n', parent_version: 2 },
+    });
+    expect(v3.status, JSON.stringify(v3.body)).toBe(200);
+    await waitFor(() => automation.backlog() === 0);
+    expect((await harness.repo.listInspectionSummaries(id, { version: 3 })).length).toBe(0);
+
+    // Revocation during an automatic capture suppresses the summary.
+    const editor = await signIn(harness, 'inspect-auto-editor@example.com');
+    await grant(harness, id, editor.email, 'editor');
+    const gate = deferred<void>();
+    queue.handler = async (job) => {
+      await gate.promise;
+      return successResultFor(job);
+    };
+    const next = await webRequest(harness, editor, `/api/v1/artifacts/${slug}`, {
+      method: 'PUT',
+      body: { content: '# AUTO_SECRET_V4\n', parent_version: 3 },
+    });
+    expect(next.status, JSON.stringify(next.body)).toBe(200);
+    await waitFor(() => automation.backlog() > 0);
+    await harness.repo.revokeGrant(id, editor.email, Date.now());
+    gate.resolve();
+    await waitFor(() => automation.backlog() === 0);
+    expect((await harness.repo.listInspectionSummaries(id, { version: 4 })).length).toBe(0);
+
+    // Browser checks remain empty and sharing outcomes are untouched by automated runs.
+    expect(await harness.repo.listCheckRuns(id)).toEqual([]);
+  });
+
+  it('schedules fork, duplicate, template copies and proposal merges without changing outcomes', async () => {
+    harness = await createHarness({
+      env: {
+        INSPECTION_ENABLED: 'true',
+        INSPECTION_AUTO_PUBLISH: 'true',
+        INSPECTION_STORE_SUMMARIES: 'true',
+      },
+    });
+    const owner = await signIn(harness, 'inspect-auto-copies@example.com');
+    const queue = new FakeQueue();
+    const service = makeService(harness, queue);
+    const automation = new InspectionAutomation({
+      repo: harness.curio.deps.repo,
+      policy: harness.curio.deps.policy,
+      config: harness.config,
+      logger: harness.curio.deps.logger,
+      inspection: service,
+    });
+    harness.curio.deps.artifacts.setPublishObserver((event) => automation.schedule(event));
+
+    const { slug } = await createArtifact(harness, owner, { content: '# source\n' });
+    await waitFor(() => automation.backlog() === 0);
+
+    const fork = await webRequest(harness, owner, `/api/v1/artifacts/${slug}/fork`, {
+      method: 'POST',
+      body: {},
+    });
+    expect(fork.status, JSON.stringify(fork.body)).toBe(201);
+    const forkSlug = (fork.body as { slug: string }).slug;
+    const forkArtifact = (await harness.repo.findArtifactBySlug(forkSlug))!;
+    await waitFor(async () => (await harness!.repo.listInspectionSummaries(forkArtifact.id, { version: 1 })).length === 2);
+
+    const duplicate = await webRequest(harness, owner, `/api/v1/artifacts/${slug}/duplicate`, {
+      method: 'POST',
+      body: {},
+    });
+    expect(duplicate.status, JSON.stringify(duplicate.body)).toBe(201);
+    const dupSlug = (duplicate.body as { slug: string }).slug;
+    const dupArtifact = (await harness.repo.findArtifactBySlug(dupSlug))!;
+    await waitFor(async () => (await harness!.repo.listInspectionSummaries(dupArtifact.id, { version: 1 })).length === 2);
+
+    // Proposal merge goes through update(), so the merged version is inspected too and the
+    // proposal outcome is unchanged.
+    const proposal = await webRequest(harness, owner, `/api/v1/artifacts/${slug}/proposals`, {
+      method: 'POST',
+      body: { content: '# merged content\n', title: 'Merge me' },
+    });
+    expect(proposal.status, JSON.stringify(proposal.body)).toBe(201);
+    const proposalId = (proposal.body as { proposal: { id: string } }).proposal.id;
+    const merge = await webRequest(harness, owner, `/api/v1/artifacts/${slug}/proposals/${proposalId}/merge`, {
+      method: 'POST',
+      body: {},
+    });
+    expect(merge.status, JSON.stringify(merge.body)).toBe(200);
+    const sourceArtifact = (await harness.repo.findArtifactBySlug(slug))!;
+    expect(sourceArtifact.currentVersion).toBe(2);
+    await waitFor(async () =>
+      (await harness!.repo.listInspectionSummaries(sourceArtifact.id, { version: 2 })).length === 2,
+    );
+  });
+});

@@ -21,7 +21,7 @@ import { checkAssetCopy } from '../assetLifecycle.js';
 import { uuid } from '../crypto.js';
 import { ServiceError, accessDenied, invalidRequest, notFound } from '../errors.js';
 import { assertCan, loadVersion, resolveAccess } from '../sharing.js';
-import { indexBacklinks, type ArtifactContext } from './context.js';
+import { emitPublished, indexBacklinks, type ArtifactContext } from './context.js';
 import { permittedCapabilities, type ArtifactPublishing } from './publishing.js';
 import {
   artifactUrl,
@@ -437,6 +437,15 @@ export class ArtifactLibrary {
         client: actor.clientName,
       },
     });
+    emitPublished(this.ctx, {
+      artifactId,
+      slug: newSlug,
+      ownerId: actor.userId as string,
+      type: source.type,
+      version: 1,
+      contentSha256: prepared.contentSha256,
+      actor,
+    });
 
     return {
       slug: newSlug,
@@ -570,6 +579,15 @@ export class ArtifactLibrary {
         assets_copied: copiedAssets.length,
         client: actor.clientName,
       },
+    });
+    emitPublished(this.ctx, {
+      artifactId,
+      slug: newSlug,
+      ownerId: actor.userId as string,
+      type: template.type,
+      version: 1,
+      contentSha256: prepared.contentSha256,
+      actor,
     });
 
     return {
