@@ -12,11 +12,13 @@ import {
   browserCheckViewportResultSchema,
   extractArtifactPreview,
   extractThumbnailSource,
+  inspectSummarySchema,
   parseScopesJson,
   proposalPatchSchema,
   type ArtifactPreview,
   type ArtifactSort,
   type Capability,
+  type InspectSummary,
   type PatchHunk,
 } from '@curio/shared';
 import type { Db, DbBackupResult, DbHealth, Queryable } from './index.js';
@@ -27,7 +29,12 @@ import type {
   ArtifactCheckOutcome,
   ArtifactCheckRun,
   ArtifactDependency,
+  ArtifactInspectionClaim,
+  ArtifactInspectionSummary,
   DependencyUpsertOutcome,
+  InspectionClaimOutcome,
+  InspectionSummaryUpsertOutcome,
+  InspectionTrigger,
   BrowserCheckViewportOutcome,
   Connector,
   EditProposal,
@@ -75,6 +82,7 @@ import type {
   User,
   UserAlias,
 } from './types.js';
+import { INSPECTION_TRIGGERS } from './types.js';
 
 const bool = (v: unknown): boolean => v === true || v === 1 || v === '1' || v === 't' || v === 'true';
 const num = (v: unknown): number => (typeof v === 'number' ? v : Number(v));
@@ -319,6 +327,37 @@ export interface VersionSizeRow {
   artifactId: string;
   version: number;
   byteSize: number;
+}
+
+/** Default lifetime of an automated inspection summary before expiry cleanup may remove it. */
+export const INSPECTION_SUMMARY_TTL_MS = 30 * 24 * 60 * 60 * 1000;
+/** Maximum latest capture summaries retained per exact artifact/version/hash. */
+export const MAX_AUTOMATED_INSPECTION_SUMMARIES_PER_VERSION = 4;
+/** Upper bound for one expiring scheduling claim. */
+export const MAX_INSPECTION_CLAIM_TTL_MS = 5 * 60 * 1000;
+
+export interface InspectionSummaryInput {
+  artifactId: string;
+  version: number;
+  contentSha256: string;
+  trigger: InspectionTrigger;
+  summary: InspectSummary;
+  /** Server clock when the completed inspection summary was recorded. */
+  recordedAt: number;
+  /** Expiry timestamp; defaults to `recordedAt + INSPECTION_SUMMARY_TTL_MS`. */
+  expiresAt?: number | undefined;
+  /** When supplied, the live claim must still match this id and be unexpired. */
+  claimId?: string | undefined;
+}
+
+export interface InspectionClaimInput {
+  artifactId: string;
+  version: number;
+  contentSha256: string;
+  trigger: InspectionTrigger;
+  now: number;
+  expiresAt: number;
+  claimId?: string | undefined;
 }
 
 export interface AuditFilter {
@@ -1777,6 +1816,8 @@ export class Repo {
       await tx.query.run(sql`DELETE FROM artifact_check_outcomes WHERE artifact_id = ${id}`);
       await tx.query.run(sql`DELETE FROM edit_proposal_check_runs WHERE artifact_id = ${id}`);
       await tx.query.run(sql`DELETE FROM edit_proposal_check_outcomes WHERE artifact_id = ${id}`);
+      await tx.query.run(sql`DELETE FROM artifact_inspection_summaries WHERE artifact_id = ${id}`);
+      await tx.query.run(sql`DELETE FROM artifact_inspection_claims WHERE artifact_id = ${id}`);
       // Source pins hang off both endpoints of the edge: drop rows where this artifact is the
       // dependent or the pinned source, so a purge never leaves a dangling id behind.
       await tx.query.run(
@@ -2520,23 +2561,50 @@ export class Repo {
 
   /** Delete a single historical version row. Returns true if a row was removed. */
   async deleteVersion(artifactId: string, version: number): Promise<boolean> {
-    const { changes } = await this.query.run(
-      sql`DELETE FROM artifact_versions WHERE artifact_id = ${artifactId} AND version = ${version}`,
-    );
-    return changes > 0;
+    // Lock the artifact row so a concurrent inspection upsert/claim cannot land after pruning.
+    return this.withInspectionTransaction(async (tx) => {
+      const lockClause = tx.dialect === 'postgres' ? sql` FOR UPDATE` : sql``;
+      await tx.query.get(sql`SELECT id FROM artifacts WHERE id = ${artifactId}${lockClause}`);
+      const { changes } = await tx.query.run(
+        sql`DELETE FROM artifact_versions WHERE artifact_id = ${artifactId} AND version = ${version}`,
+      );
+      if (changes > 0) {
+        // Automated inspection summaries/claims are version-keyed and follow the pruned version.
+        await tx.query.run(
+          sql`DELETE FROM artifact_inspection_summaries WHERE artifact_id = ${artifactId} AND version = ${version}`,
+        );
+        await tx.query.run(
+          sql`DELETE FROM artifact_inspection_claims WHERE artifact_id = ${artifactId} AND version = ${version}`,
+        );
+      }
+      return changes > 0;
+    });
   }
 
   /** Delete oldest versions beyond `keepCount` (preserving newest versions). Returns deleted version numbers. */
   async truncateOldestVersions(artifactId: string, keepCount: number): Promise<number[]> {
-    const all = await this.listVersionMetadata(artifactId);
-    if (all.length <= keepCount) return [];
-    const toRemove = all.slice(keepCount).map((v) => v.version).sort((a, b) => a - b);
-    for (const version of toRemove) {
-      await this.query.run(
-        sql`DELETE FROM artifact_versions WHERE artifact_id = ${artifactId} AND version = ${version}`,
-      );
-    }
-    return toRemove;
+    return this.withInspectionTransaction(async (tx) => {
+      const lockClause = tx.dialect === 'postgres' ? sql` FOR UPDATE` : sql``;
+      await tx.query.get(sql`SELECT id FROM artifacts WHERE id = ${artifactId}${lockClause}`);
+      const all = await tx.listVersionMetadata(artifactId);
+      if (all.length <= keepCount) return [];
+      const toRemove = all.slice(keepCount).map((v) => v.version).sort((a, b) => a - b);
+      for (const version of toRemove) {
+        await tx.query.run(
+          sql`DELETE FROM artifact_versions WHERE artifact_id = ${artifactId} AND version = ${version}`,
+        );
+      }
+      if (toRemove.length > 0) {
+        const versionList = sql.join(toRemove.map((v) => sql`${v}`), sql`, `);
+        await tx.query.run(
+          sql`DELETE FROM artifact_inspection_summaries WHERE artifact_id = ${artifactId} AND version IN (${versionList})`,
+        );
+        await tx.query.run(
+          sql`DELETE FROM artifact_inspection_claims WHERE artifact_id = ${artifactId} AND version IN (${versionList})`,
+        );
+      }
+      return toRemove;
+    });
   }
 
   /**
@@ -4774,6 +4842,400 @@ export class Repo {
       sql`DELETE FROM connected_agents WHERE last_seen_at < ${cutoffMs}`,
     );
     return changes;
+  }
+
+  /* ----------------- automated inspection summaries (0044) ----------------- */
+
+  private async withInspectionTransaction<T>(fn: (tx: Repo) => Promise<T>): Promise<T> {
+    if (this.dbHandle) return this.transaction(fn);
+    return fn(this);
+  }
+
+  private static inspectionViewportKey(summary: InspectSummary): string {
+    return `${summary.viewport_kind}:${summary.viewport_width}x${summary.viewport_height}:${summary.theme}:${summary.slide ?? ''}`;
+  }
+
+  private static parsePublishedInspectionSummary(input: InspectionSummaryInput): {
+    summary: InspectSummary;
+    viewportKey: string;
+    expiresAt: number;
+  } {
+    const parsed = inspectSummarySchema.safeParse(input.summary);
+    if (!parsed.success) {
+      throw new Error(`Invalid inspection summary: ${parsed.error.issues[0]?.message ?? 'malformed summary'}.`);
+    }
+    const summary = parsed.data;
+    if (!(INSPECTION_TRIGGERS as readonly string[]).includes(input.trigger)) {
+      throw new Error(`Unsupported inspection trigger "${String(input.trigger)}".`);
+    }
+    if (summary.source_kind !== 'artifact') {
+      throw new Error('Only published artifact inspection summaries may be persisted.');
+    }
+    if (
+      summary.proposal_id !== undefined ||
+      summary.proposal_side !== undefined ||
+      summary.base_version !== undefined
+    ) {
+      throw new Error('Published inspection summaries cannot carry proposal provenance.');
+    }
+    if (summary.compare_version !== undefined || summary.comparison !== undefined) {
+      throw new Error('Comparison inspections are never persisted as automated summaries.');
+    }
+    if (summary.step_count !== 0) {
+      throw new Error('Interactive inspection steps are never persisted as automated summaries.');
+    }
+    if (summary.artifact === undefined) {
+      throw new Error('Published inspection summaries require an artifact slug.');
+    }
+    if (summary.version !== input.version) {
+      throw new Error(`Inspection summary version ${String(summary.version)} does not match ${input.version}.`);
+    }
+    if (summary.content_sha256 !== input.contentSha256) {
+      throw new Error('Inspection summary content_sha256 does not match the exact version hash.');
+    }
+    if (!Number.isSafeInteger(input.recordedAt) || input.recordedAt < 0) {
+      throw new RangeError(`Inspection recordedAt must be a non-negative epoch-ms timestamp, received ${String(input.recordedAt)}.`);
+    }
+    const expiresAt = input.expiresAt ?? input.recordedAt + INSPECTION_SUMMARY_TTL_MS;
+    if (!Number.isSafeInteger(expiresAt) || expiresAt <= input.recordedAt) {
+      throw new RangeError(
+        `Inspection expiresAt=${String(expiresAt)} must be after recordedAt=${input.recordedAt}.`,
+      );
+    }
+    return { summary, viewportKey: Repo.inspectionViewportKey(summary), expiresAt };
+  }
+
+  private static mapInspectionSummaryRow(row: Record<string, unknown>): ArtifactInspectionSummary | null {
+    const trigger = String(row.trigger);
+    if (!(INSPECTION_TRIGGERS as readonly string[]).includes(trigger)) return null;
+    const parsed = inspectSummarySchema.safeParse(parseJson<unknown>(row.summary_json, null));
+    if (!parsed.success) return null;
+    const summary = parsed.data;
+    if (
+      summary.source_kind !== 'artifact' ||
+      summary.step_count !== 0 ||
+      summary.compare_version !== undefined ||
+      summary.comparison !== undefined ||
+      summary.status !== String(row.status) ||
+      summary.version !== num(row.version) ||
+      summary.content_sha256 !== String(row.content_sha256)
+    ) {
+      return null;
+    }
+    return {
+      artifactId: String(row.artifact_id),
+      version: num(row.version),
+      contentSha256: String(row.content_sha256),
+      viewportKey: String(row.viewport_key),
+      jobId: String(row.job_id),
+      trigger: trigger as InspectionTrigger,
+      status: summary.status,
+      recordedAt: num(row.recorded_at),
+      expiresAt: num(row.expires_at),
+      summary,
+    };
+  }
+
+  /**
+   * Atomically store the latest sanitized automated summary for one exact published version/hash
+   * and capture key. Rejects non-published/interactive/comparison summaries, pruned versions,
+   * hash mismatches, stale timestamps and completions whose claim was lost or expired.
+   */
+  async upsertInspectionSummary(input: InspectionSummaryInput): Promise<InspectionSummaryUpsertOutcome> {
+    const { summary, viewportKey, expiresAt } = Repo.parsePublishedInspectionSummary(input);
+    return this.withInspectionTransaction(async (tx) => {
+      const lockClause = tx.dialect === 'postgres' ? sql` FOR UPDATE` : sql``;
+      const artifact = await tx.query.get<Record<string, unknown>>(
+        sql`SELECT id, slug FROM artifacts WHERE id = ${input.artifactId} AND deleted_at IS NULL${lockClause}`,
+      );
+      if (!artifact) return { outcome: 'source_pruned' };
+      if (summary.artifact !== String(artifact.slug)) {
+        throw new Error('Inspection summary artifact slug does not match the target artifact.');
+      }
+      const version = await tx.query.get<Record<string, unknown>>(
+        sql`SELECT content_sha256 FROM artifact_versions WHERE artifact_id = ${input.artifactId} AND version = ${input.version}${lockClause}`,
+      );
+      if (!version) return { outcome: 'source_pruned' };
+      if (String(version.content_sha256) !== input.contentSha256) return { outcome: 'hash_mismatch' };
+
+      if (input.claimId !== undefined) {
+        const claim = await tx.query.get<Record<string, unknown>>(
+          sql`SELECT claim_id, expires_at FROM artifact_inspection_claims
+            WHERE artifact_id = ${input.artifactId} AND version = ${input.version} AND content_sha256 = ${input.contentSha256}`,
+        );
+        if (
+          !claim ||
+          String(claim.claim_id) !== input.claimId ||
+          num(claim.expires_at) <= input.recordedAt
+        ) {
+          return { outcome: 'claim_lost' };
+        }
+      }
+
+      const summaryJson = JSON.stringify(summary);
+      const { changes } = await tx.query.run(
+        sql`INSERT INTO artifact_inspection_summaries
+          (artifact_id, version, content_sha256, viewport_key, job_id, trigger, status, recorded_at, expires_at, summary_json)
+          VALUES (${input.artifactId}, ${input.version}, ${input.contentSha256}, ${viewportKey}, ${summary.job_id}, ${input.trigger}, ${summary.status}, ${input.recordedAt}, ${expiresAt}, ${summaryJson})
+          ON CONFLICT (artifact_id, version, content_sha256, viewport_key) DO UPDATE SET
+            job_id = excluded.job_id,
+            trigger = excluded.trigger,
+            status = excluded.status,
+            recorded_at = excluded.recorded_at,
+            expires_at = excluded.expires_at,
+            summary_json = excluded.summary_json
+          WHERE artifact_inspection_summaries.recorded_at < excluded.recorded_at`,
+      );
+      if (changes === 0) {
+        const existing = await tx.query.get<Record<string, unknown>>(
+          sql`SELECT recorded_at FROM artifact_inspection_summaries
+            WHERE artifact_id = ${input.artifactId} AND version = ${input.version}
+              AND content_sha256 = ${input.contentSha256} AND viewport_key = ${viewportKey}`,
+        );
+        if (input.claimId !== undefined) {
+          await tx.query.run(
+            sql`DELETE FROM artifact_inspection_claims
+              WHERE artifact_id = ${input.artifactId} AND version = ${input.version}
+                AND content_sha256 = ${input.contentSha256} AND claim_id = ${input.claimId}`,
+          );
+        }
+        return { outcome: 'stale', recordedAt: num(existing?.recorded_at ?? 0) };
+      }
+
+      if (input.claimId !== undefined) {
+        await tx.query.run(
+          sql`DELETE FROM artifact_inspection_claims
+            WHERE artifact_id = ${input.artifactId} AND version = ${input.version}
+              AND content_sha256 = ${input.contentSha256} AND claim_id = ${input.claimId}`,
+        );
+      }
+      // Bounded per exact source: keep only the newest few capture summaries.
+      await tx.query.run(
+        sql`DELETE FROM artifact_inspection_summaries
+          WHERE artifact_id = ${input.artifactId} AND version = ${input.version} AND content_sha256 = ${input.contentSha256}
+            AND viewport_key NOT IN (
+              SELECT viewport_key FROM artifact_inspection_summaries
+              WHERE artifact_id = ${input.artifactId} AND version = ${input.version} AND content_sha256 = ${input.contentSha256}
+              ORDER BY recorded_at DESC, viewport_key ASC LIMIT ${MAX_AUTOMATED_INSPECTION_SUMMARIES_PER_VERSION}
+            )`,
+      );
+      return {
+        outcome: 'stored',
+        summary: {
+          artifactId: input.artifactId,
+          version: input.version,
+          contentSha256: input.contentSha256,
+          viewportKey,
+          jobId: summary.job_id,
+          trigger: input.trigger,
+          status: summary.status,
+          recordedAt: input.recordedAt,
+          expiresAt,
+          summary,
+        },
+      };
+    });
+  }
+
+  /** One exact stored summary for tests/services that know the derived capture key. */
+  async findInspectionSummary(input: {
+    artifactId: string;
+    version: number;
+    contentSha256: string;
+    viewportKey: string;
+  }): Promise<ArtifactInspectionSummary | undefined> {
+    const row = await this.query.get<Record<string, unknown>>(
+      sql`SELECT * FROM artifact_inspection_summaries
+        WHERE artifact_id = ${input.artifactId} AND version = ${input.version}
+          AND content_sha256 = ${input.contentSha256} AND viewport_key = ${input.viewportKey}`,
+    );
+    return row ? Repo.mapInspectionSummaryRow(row) ?? undefined : undefined;
+  }
+
+  /** Bounded list of stored summaries for one artifact, newest first. Invalid rows are dropped. */
+  async listInspectionSummaries(
+    artifactId: string,
+    filter: {
+      version?: number | undefined;
+      contentSha256?: string | undefined;
+      includeExpired?: boolean | undefined;
+      now?: number | undefined;
+    } = {},
+  ): Promise<ArtifactInspectionSummary[]> {
+    const clauses = [sql`artifact_id = ${artifactId}`];
+    if (filter.version !== undefined) clauses.push(sql`version = ${filter.version}`);
+    if (filter.contentSha256 !== undefined) clauses.push(sql`content_sha256 = ${filter.contentSha256}`);
+    if (filter.includeExpired !== true) clauses.push(sql`expires_at > ${filter.now ?? Date.now()}`);
+    const rows = await this.query.all<Record<string, unknown>>(
+      sql`SELECT * FROM artifact_inspection_summaries WHERE ${sql.join(clauses, sql` AND `)}
+        ORDER BY version DESC, recorded_at DESC, viewport_key ASC LIMIT 100`,
+    );
+    return rows
+      .map((row) => Repo.mapInspectionSummaryRow(row))
+      .filter((row): row is ArtifactInspectionSummary => row !== null);
+  }
+
+  /**
+   * Take an expiring automatic-scheduling claim for one exact published source. An existing
+   * live claim blocks a duplicate; an expired claim is atomically replaced.
+   */
+  async acquireInspectionClaim(input: InspectionClaimInput): Promise<InspectionClaimOutcome> {
+    if (!(INSPECTION_TRIGGERS as readonly string[]).includes(input.trigger)) {
+      throw new Error(`Unsupported inspection trigger "${String(input.trigger)}".`);
+    }
+    if (!Number.isSafeInteger(input.version) || input.version < 1) {
+      throw new RangeError(`Inspection version must be a positive integer, received ${String(input.version)}.`);
+    }
+    if (!/^[0-9a-f]{64}$/.test(input.contentSha256)) {
+      throw new RangeError('Inspection contentSha256 must be a lowercase 64-character hex digest.');
+    }
+    if (!Number.isSafeInteger(input.now) || input.now < 0) {
+      throw new RangeError(`Inspection claim now must be a non-negative epoch-ms timestamp, received ${String(input.now)}.`);
+    }
+    if (!Number.isSafeInteger(input.expiresAt) || input.expiresAt <= input.now) {
+      throw new RangeError(
+        `Inspection claim expiresAt=${String(input.expiresAt)} must be after now=${input.now}.`,
+      );
+    }
+    if (input.expiresAt - input.now > MAX_INSPECTION_CLAIM_TTL_MS) {
+      throw new RangeError(
+        `Inspection claim TTL ${input.expiresAt - input.now}ms exceeds the limit of ${MAX_INSPECTION_CLAIM_TTL_MS}ms.`,
+      );
+    }
+    const claimId = input.claimId ?? randomUUID();
+    if (typeof claimId !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/.test(claimId)) {
+      throw new RangeError('Inspection claim id must be a bounded identifier.');
+    }
+    return this.withInspectionTransaction(async (tx) => {
+      const lockClause = tx.dialect === 'postgres' ? sql` FOR UPDATE` : sql``;
+      const artifact = await tx.query.get<Record<string, unknown>>(
+        sql`SELECT id FROM artifacts WHERE id = ${input.artifactId} AND deleted_at IS NULL${lockClause}`,
+      );
+      if (!artifact) return { outcome: 'source_pruned' };
+      const version = await tx.query.get<Record<string, unknown>>(
+        sql`SELECT content_sha256 FROM artifact_versions WHERE artifact_id = ${input.artifactId} AND version = ${input.version}${lockClause}`,
+      );
+      if (!version) return { outcome: 'source_pruned' };
+      if (String(version.content_sha256) !== input.contentSha256) return { outcome: 'hash_mismatch' };
+      const { changes } = await tx.query.run(
+        sql`INSERT INTO artifact_inspection_claims
+          (artifact_id, version, content_sha256, trigger, claim_id, claimed_at, expires_at)
+          VALUES (${input.artifactId}, ${input.version}, ${input.contentSha256}, ${input.trigger}, ${claimId}, ${input.now}, ${input.expiresAt})
+          ON CONFLICT (artifact_id, version, content_sha256) DO UPDATE SET
+            trigger = excluded.trigger,
+            claim_id = excluded.claim_id,
+            claimed_at = excluded.claimed_at,
+            expires_at = excluded.expires_at
+          WHERE artifact_inspection_claims.expires_at <= excluded.claimed_at`,
+      );
+      if (changes === 0) {
+        const existing = await tx.query.get<Record<string, unknown>>(
+          sql`SELECT expires_at FROM artifact_inspection_claims
+            WHERE artifact_id = ${input.artifactId} AND version = ${input.version} AND content_sha256 = ${input.contentSha256}`,
+        );
+        return { outcome: 'already_claimed', expiresAt: num(existing?.expires_at ?? input.expiresAt) };
+      }
+      return {
+        outcome: 'claimed',
+        claim: {
+          artifactId: input.artifactId,
+          version: input.version,
+          contentSha256: input.contentSha256,
+          trigger: input.trigger,
+          claimId,
+          claimedAt: input.now,
+          expiresAt: input.expiresAt,
+        },
+      };
+    });
+  }
+
+  /** Release a claim only if it is still the same holder's claim (never a newer takeover). */
+  async releaseInspectionClaim(
+    artifactId: string,
+    version: number,
+    contentSha256: string,
+    claimId: string,
+  ): Promise<boolean> {
+    const { changes } = await this.query.run(
+      sql`DELETE FROM artifact_inspection_claims
+        WHERE artifact_id = ${artifactId} AND version = ${version} AND content_sha256 = ${contentSha256}
+          AND claim_id = ${claimId}`,
+    );
+    return changes > 0;
+  }
+
+  async deleteExpiredInspectionClaims(now: number): Promise<number> {
+    const { changes } = await this.query.run(
+      sql`DELETE FROM artifact_inspection_claims WHERE expires_at <= ${now}`,
+    );
+    return changes;
+  }
+
+  async deleteInspectionSummariesForVersions(artifactId: string, versions: number[]): Promise<number> {
+    if (versions.length === 0) return 0;
+    const unique = [...new Set(versions)];
+    const versionList = sql.join(unique.map((v) => sql`${v}`), sql`, `);
+    const { changes } = await this.query.run(
+      sql`DELETE FROM artifact_inspection_summaries WHERE artifact_id = ${artifactId} AND version IN (${versionList})`,
+    );
+    await this.query.run(
+      sql`DELETE FROM artifact_inspection_claims WHERE artifact_id = ${artifactId} AND version IN (${versionList})`,
+    );
+    return changes;
+  }
+
+  async deleteInspectionClaimsForVersions(artifactId: string, versions: number[]): Promise<number> {
+    if (versions.length === 0) return 0;
+    const unique = [...new Set(versions)];
+    const versionList = sql.join(unique.map((v) => sql`${v}`), sql`, `);
+    const { changes } = await this.query.run(
+      sql`DELETE FROM artifact_inspection_claims WHERE artifact_id = ${artifactId} AND version IN (${versionList})`,
+    );
+    return changes;
+  }
+
+  /** Sweep summaries whose exact version row is gone or whose content hash no longer matches. */
+  async deleteOrphanedInspectionSummaries(): Promise<number> {
+    const { changes } = await this.query.run(sql`DELETE FROM artifact_inspection_summaries WHERE NOT EXISTS (
+      SELECT 1 FROM artifact_versions v
+      WHERE v.artifact_id = artifact_inspection_summaries.artifact_id
+        AND v.version = artifact_inspection_summaries.version
+        AND v.content_sha256 = artifact_inspection_summaries.content_sha256
+    )`);
+    await this.query.run(sql`DELETE FROM artifact_inspection_claims WHERE NOT EXISTS (
+      SELECT 1 FROM artifact_versions v
+      WHERE v.artifact_id = artifact_inspection_claims.artifact_id
+        AND v.version = artifact_inspection_claims.version
+        AND v.content_sha256 = artifact_inspection_claims.content_sha256
+    )`);
+    return changes;
+  }
+
+  /**
+   * Delete expired summaries in bounded batches, never touching an artifact under legal hold.
+   * Returns the number of summary rows removed.
+   */
+  async deleteExpiredInspectionSummaries(now: number, limit = 200): Promise<number> {
+    const cap = Math.min(Math.max(Math.floor(limit), 1), 1000);
+    const candidates = await this.query.all<Record<string, unknown>>(
+      sql`SELECT s.artifact_id, s.version, s.content_sha256, s.viewport_key
+        FROM artifact_inspection_summaries s
+        JOIN artifacts a ON a.id = s.artifact_id
+        WHERE s.expires_at <= ${now} AND a.legal_hold = ${false}
+        ORDER BY s.expires_at ASC, s.artifact_id ASC, s.version ASC, s.viewport_key ASC
+        LIMIT ${cap}`,
+    );
+    let removed = 0;
+    for (const row of candidates) {
+      const { changes } = await this.query.run(
+        sql`DELETE FROM artifact_inspection_summaries
+          WHERE artifact_id = ${String(row.artifact_id)} AND version = ${num(row.version)}
+            AND content_sha256 = ${String(row.content_sha256)} AND viewport_key = ${String(row.viewport_key)}`,
+      );
+      removed += changes;
+    }
+    return removed;
   }
 
   /* ---------------------- version-specific browser checks ---------------------- */

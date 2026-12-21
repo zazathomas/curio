@@ -592,6 +592,48 @@ export const editProposalCheckOutcomes = sqliteTable(
   ],
 );
 
+/* ------------- Automated inspection summaries & claims (0044) ------------- */
+
+/** One sanitized automated inspection summary per exact published version/hash and viewport key. */
+export const artifactInspectionSummaries = sqliteTable(
+  'artifact_inspection_summaries',
+  {
+    artifactId: text('artifact_id').notNull(),
+    version: integer('version').notNull(),
+    contentSha256: text('content_sha256').notNull(),
+    viewportKey: text('viewport_key').notNull(),
+    jobId: text('job_id').notNull(),
+    trigger: text('trigger').notNull(),
+    status: text('status').notNull(),
+    recordedAt: integer('recorded_at').notNull(),
+    expiresAt: integer('expires_at').notNull(),
+    summaryJson: text('summary_json').notNull(),
+  },
+  (table) => [
+    primaryKey({ columns: [table.artifactId, table.version, table.contentSha256, table.viewportKey] }),
+    index('idx_artifact_inspection_summaries_version').on(table.artifactId, table.version, table.recordedAt),
+    index('idx_artifact_inspection_summaries_expires').on(table.expiresAt),
+  ],
+);
+
+/** Expiring dedupe claim for automatic inspection scheduling, one per exact published source. */
+export const artifactInspectionClaims = sqliteTable(
+  'artifact_inspection_claims',
+  {
+    artifactId: text('artifact_id').notNull(),
+    version: integer('version').notNull(),
+    contentSha256: text('content_sha256').notNull(),
+    trigger: text('trigger').notNull(),
+    claimId: text('claim_id').notNull(),
+    claimedAt: integer('claimed_at').notNull(),
+    expiresAt: integer('expires_at').notNull(),
+  },
+  (table) => [
+    primaryKey({ columns: [table.artifactId, table.version, table.contentSha256] }),
+    index('idx_artifact_inspection_claims_expires').on(table.expiresAt),
+  ],
+);
+
 /* ------------- Explicit source pins (dependent → source id + version) ------------- */
 
 /** One editor-declared pin of an exact source version; `artifactId` is the dependent. */

@@ -4,7 +4,7 @@
  * regardless of dialect.
  */
 
-import type { Capability, PatchHunk } from '@curio/shared';
+import type { Capability, InspectSummary, PatchHunk } from '@curio/shared';
 
 export interface User {
   id: string;
@@ -663,3 +663,54 @@ export interface ProposalCheckOutcome {
   /** The linked successor that resolved it: the merged revision or the reapplied proposal. */
   successorId: string;
 }
+
+/* ------------------- Automated inspection summaries ---------------------- */
+
+/** Fixed vocabulary for why an automated inspection ran. Never free-form text. */
+export const INSPECTION_TRIGGERS = ['publish', 'schedule', 'manual'] as const;
+export type InspectionTrigger = (typeof INSPECTION_TRIGGERS)[number];
+
+/**
+ * One sanitized automated inspection summary for an exact published
+ * `(artifact, version, content_sha256)` and one capture viewport/theme/slide key. Holds only the
+ * strict content-free `InspectSummary` plus enums, identifiers and server timestamps.
+ */
+export interface ArtifactInspectionSummary {
+  artifactId: string;
+  version: number;
+  contentSha256: string;
+  /** Derived from the summary's viewport, theme and slide; independent desktop/mobile rows. */
+  viewportKey: string;
+  jobId: string;
+  trigger: InspectionTrigger;
+  status: InspectSummary['status'];
+  /** Server clock when the completed inspection summary was recorded. */
+  recordedAt: number;
+  /** Stored summaries expire and are swept unless their artifact is under legal hold. */
+  expiresAt: number;
+  summary: InspectSummary;
+}
+
+/** Short-lived expiring dedupe claim for automatic inspection scheduling. */
+export interface ArtifactInspectionClaim {
+  artifactId: string;
+  version: number;
+  contentSha256: string;
+  trigger: InspectionTrigger;
+  claimId: string;
+  claimedAt: number;
+  expiresAt: number;
+}
+
+export type InspectionSummaryUpsertOutcome =
+  | { outcome: 'stored'; summary: ArtifactInspectionSummary }
+  | { outcome: 'stale'; recordedAt: number }
+  | { outcome: 'source_pruned' }
+  | { outcome: 'hash_mismatch' }
+  | { outcome: 'claim_lost' };
+
+export type InspectionClaimOutcome =
+  | { outcome: 'claimed'; claim: ArtifactInspectionClaim }
+  | { outcome: 'already_claimed'; expiresAt: number }
+  | { outcome: 'source_pruned' }
+  | { outcome: 'hash_mismatch' };
