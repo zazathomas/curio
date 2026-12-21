@@ -14,6 +14,7 @@ import { createHash } from 'node:crypto';
 import path from 'node:path';
 import { DEFAULT_MAX_WARM_WORKERS, DEFAULT_WORKER_IDLE_TTL_MS } from './config.js';
 import { stepDetail } from './run-events.js';
+import { extractTextFromContent, textOnlyImageNotice } from '../inspection-content.js';
 
 export const RUNNER_KINDS = ['pi', 'claude', 'codex', 'opencode', 'acp'] as const;
 export type RunnerKind = (typeof RUNNER_KINDS)[number];
@@ -404,20 +405,6 @@ class UsageTracker {
       cacheReadTokens: this.messageCacheRead,
     };
   }
-}
-
-function extractTextFromContent(content: unknown): string {
-  if (typeof content === 'string') return content;
-  if (!Array.isArray(content)) return '';
-  const parts: string[] = [];
-  for (const item of content) {
-    const rec = asRecord(item);
-    if (!rec) continue;
-    if (rec.type === 'text' && typeof rec.text === 'string') {
-      parts.push(rec.text);
-    }
-  }
-  return parts.join('');
 }
 
 function killProcessGroup(pid: number | undefined, signal: NodeJS.Signals): void {
@@ -1719,6 +1706,10 @@ export function parseOpencodeLine(line: string): OpencodeParsedLine {
     if (usage) return { kind: 'text', text, sessionId, usage };
     return { kind: 'text', text, sessionId };
   }
+  if (type === 'image' || asString(part?.type) === 'image') {
+    // Text-only supervised paths must disclose missing visual content and never echo image bytes.
+    return { kind: 'text', text: textOnlyImageNotice(part ?? obj), sessionId };
+  }
   if (type === 'tool_use' || type === 'tool') {
     const detail = asString(part?.tool) ?? asString(obj.tool) ?? asString(obj.name);
     return { kind: 'progress', phase: 'working', detail: truncateDetail(detail), sessionId };
@@ -1966,6 +1957,7 @@ export function parseAcpMessage(line: string): AcpParsedMessage {
     const updateKind = asString(update?.sessionUpdate);
     if (updateKind === 'agent_message_chunk') {
       const content = asRecord(update?.content);
+      if (content?.type === 'image') return { kind: 'text_chunk', text: textOnlyImageNotice(content) };
       const text = content?.type === 'text' ? asString(content.text) : undefined;
       if (text) return { kind: 'text_chunk', text };
     }

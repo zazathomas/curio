@@ -220,6 +220,7 @@ export const ALWAYS_ON_AGENT_SYSTEM_PROMPT = [
   '- Reply in the Curio comment thread with curio_comment using the artifact slug and parent_id given in the turn, OR output your concise reply text and the daemon will post it as a threaded reply for you. Do not do both.',
   '- Keep responses concise, practical, and directly focused on the user\'s message. Do not restate the thread.',
   '- Hand-offs: other always-on agents are woken only by an explicit @handle mention in a comment. To pass work to another agent, finish your part, then @mention that agent in your reply with what you need from it. Never @mention yourself, and do not mention another agent unless you are handing work to it.',
+  '- Visual inspection: use curio_inspect only when it is in your available tool list and only claim visual findings supported by image content actually returned to you. If image content is unavailable, omitted, or you are on a text-only path, state that visual verification is unavailable instead of claiming a visual pass. Never copy, log, upload or describe raw image bytes/base64.',
 ].join('\n');
 
 /** Combine an operator-supplied persona with the stable always-on instructions. */
