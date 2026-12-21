@@ -39,7 +39,7 @@ import {
   versionConflict,
 } from '../errors.js';
 import { assertCan, loadVersion, resolveAccess, type Access } from '../sharing.js';
-import { indexBacklinks, type ArtifactContext } from './context.js';
+import { emitPublished, indexBacklinks, type ArtifactContext } from './context.js';
 import { buildDiff } from './reads.js';
 import { permittedCapabilities, type ArtifactPublishing } from './publishing.js';
 import {
@@ -224,6 +224,15 @@ export class ArtifactMutations {
           sanitized: prepared.sanitized,
           client: actor.clientName,
         },
+      });
+      emitPublished(this.ctx, {
+        artifactId,
+        slug,
+        ownerId: actor.userId as string,
+        type: input.type,
+        version: 1,
+        contentSha256: prepared.contentSha256,
+        actor,
       });
     }
     return outcome.result;
@@ -613,6 +622,15 @@ export class ArtifactMutations {
         sanitized: prepared.sanitized,
       },
     });
+    emitPublished(this.ctx, {
+      artifactId: artifact.id,
+      slug,
+      ownerId: artifact.ownerId,
+      type: artifact.type,
+      version,
+      contentSha256: prepared.contentSha256,
+      actor,
+    });
 
     return {
       slug,
@@ -864,6 +882,15 @@ export class ArtifactMutations {
         client: actor.clientName,
       },
     });
+    emitPublished(this.ctx, {
+      artifactId: artifact.id,
+      slug,
+      ownerId: artifact.ownerId,
+      type: artifact.type,
+      version,
+      contentSha256: prepared.contentSha256,
+      actor,
+    });
 
     return {
       slug,
@@ -1101,6 +1128,15 @@ export class ArtifactMutations {
       sessionId: actor.sessionId,
       details: { slug, from_version: source.version, version, client: actor.clientName },
     });
+    emitPublished(this.ctx, {
+      artifactId: artifact.id,
+      slug,
+      ownerId: artifact.ownerId,
+      type: artifact.type,
+      version,
+      contentSha256: prepared.contentSha256,
+      actor,
+    });
 
     return {
       slug,
@@ -1264,6 +1300,15 @@ export class ArtifactMutations {
           client: actor.clientName,
         },
       });
+      emitPublished(this.ctx, {
+        artifactId,
+        slug: newSlug,
+        ownerId: actor.userId as string,
+        type: source.type,
+        version: 1,
+        contentSha256: prepared.contentSha256,
+        actor,
+      });
     }
     return outcome.result;
   }
@@ -1424,6 +1469,15 @@ export class ArtifactMutations {
         client: actor.clientName,
       },
     });
+    emitPublished(this.ctx, {
+      artifactId,
+      slug: newSlug,
+      ownerId: actor.userId as string,
+      type: source.type,
+      version: 1,
+      contentSha256: prepared.contentSha256,
+      actor,
+    });
 
     return {
       slug: newSlug,
@@ -1524,6 +1578,16 @@ export class ArtifactMutations {
       action: 'artifact.snapshot',
       artifactId: artifact.id,
       details: { slug: artifact.slug, version, note: snapshot.changeNote, via: snapshot.createdVia },
+    });
+    emitPublished(this.ctx, {
+      artifactId: artifact.id,
+      slug: artifact.slug,
+      ownerId: artifact.ownerId,
+      type: artifact.type,
+      version,
+      contentSha256: prepared.contentSha256,
+      actor: null,
+      actorUserId: snapshot.createdBy,
     });
     return version;
   }

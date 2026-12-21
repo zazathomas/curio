@@ -26,7 +26,7 @@ import type {
   PatchArtifactInput,
   UpdateArtifactInput,
 } from '@curio/shared';
-import { createArtifactContext, createArtifactHooks, type ArtifactContext, type ArtifactHooks } from './artifacts/context.js';
+import { createArtifactContext, createArtifactHooks, emitPublished, type ArtifactContext, type ArtifactHooks } from './artifacts/context.js';
 import { ArtifactLibrary } from './artifacts/library.js';
 import { ArtifactMutations } from './artifacts/mutations.js';
 import { ArtifactPublishing } from './artifacts/publishing.js';
@@ -42,6 +42,8 @@ import {
   type PatchResult,
   type PreparedPayload,
   type ProposalRouter,
+  type PublishObserver,
+  type PublishedVersionEvent,
   type PublishWarning,
   type UpdateResult,
   type VersionPayload,
@@ -95,6 +97,16 @@ export class ArtifactService {
 
   setVersionObserver(observer: VersionObserver): void {
     this.hooks.versionObserver = observer;
+  }
+
+  /** Optional post-publish observer (automatic visual inspection); must not block writes. */
+  setPublishObserver(observer: PublishObserver): void {
+    this.hooks.publishObserver = observer;
+  }
+
+  /** Emit a committed publication event to the wired observer (fire-and-forget). */
+  notifyPublished(event: PublishedVersionEvent): void {
+    emitPublished(this.ctx, event);
   }
 
   /** Wired by the confirmation service in Milestone 5 (HL-2 delete-with-grantees). */
