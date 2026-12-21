@@ -1,0 +1,21 @@
+{
+  "name": "@curio/inspection-worker",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "main": "./dist/engine.js",
+  "scripts": {
+    "build": "tsc -p tsconfig.build.json",
+    "typecheck": "tsc --noEmit -p tsconfig.json"
+  },
+  "dependencies": {
+    "@curio/shared": "workspace:*",
+    "marked": "^15.0.12",
+    "playwright-core": "^1.56.0",
+    "sharp": "^0.34.4",
+    "zod": "^3.25.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.15.0"
+  }
+}
