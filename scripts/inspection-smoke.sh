@@ -1,0 +1,156 @@
+#!/usr/bin/env bash
+# Targeted Docker smoke for the opt-in inspection worker.
+# Builds the image, verifies the worker is non-root and hardened, then runs one real
+# isolated Chromium capture through the shared queue and asserts that external network
+# access is denied without printing any artifact content or image bytes.
+set -euo pipefail
+
+REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+IMAGE="${1:-curio:inspection-smoke}"
+NAME="curio-inspection-smoke-$$"
+WORKDIR="$(mktemp -d)"
+JOB_ID="$(node -e 'process.stdout.write(crypto.randomUUID())')"
+
+cleanup() {
+  docker rm -f "$NAME" >/dev/null 2>&1 || true
+  rm -rf "$WORKDIR"
+}
+trap cleanup EXIT
+
+# Fail if deployment templates/configs ever try to disable the Chromium sandbox or run
+# a privileged container. This is a static guard in addition to the runtime checks below.
+if grep -REn -- '--no-sandbox|privileged:[[:space:]]*true' \
+  "$REPO_ROOT/Dockerfile" \
+  "$REPO_ROOT"/docker-compose*.yml \
+  "$REPO_ROOT"/docker \
+  "$REPO_ROOT"/charts/curio >/dev/null 2>&1; then
+  echo "inspection smoke: deployment files must not disable the sandbox or use privileged containers" >&2
+  exit 1
+fi
+
+if [[ "${INSPECTION_SMOKE_SKIP_BUILD:-0}" != "1" ]]; then
+  echo "inspection smoke: building ${IMAGE}"
+  docker build -t "$IMAGE" "$REPO_ROOT"
+fi
+
+# The image runs the inspection worker as the non-root application user.
+IMAGE_USER="$(docker image inspect --format '{{.Config.User}}' "$IMAGE")"
+if [[ "$IMAGE_USER" != "1000:1000" ]]; then
+  echo "inspection smoke: expected image user 1000:1000, got '${IMAGE_USER}'" >&2
+  exit 1
+fi
+
+# Network namespace denial: even a direct fetch from the image must fail.
+docker run --rm --network none --entrypoint node "$IMAGE" -e '
+  fetch("http://169.254.169.254/latest/meta-data/")
+    .then(() => process.exit(1))
+    .catch(() => process.exit(0));
+' || { echo "inspection smoke: container network was not denied" >&2; exit 1; }
+echo "inspection smoke: network denial ok"
+
+chmod 0777 "$WORKDIR"
+mkdir -p "$WORKDIR/inbox" "$WORKDIR/processing" "$WORKDIR/outbox"
+chmod 0777 "$WORKDIR/inbox" "$WORKDIR/processing" "$WORKDIR/outbox"
+
+# Synthetic fixture only: no private data, but it attempts an external request so a
+# captured result also proves the renderer never reached the network.
+node - "$WORKDIR" "$JOB_ID" <<'NODE'
+const fs = require('node:fs');
+const path = require('node:path');
+const [workdir, jobId] = process.argv.slice(2);
+const html = `<!doctype html><html lang="en"><head><meta charset="utf-8"><style>
+html,body{margin:0;padding:0;background:#ffffff}
+#swatch{position:absolute;left:20px;top:20px;width:60px;height:60px;background:#ff0055}
+</style></head><body><div id="swatch"></div>
+<img src="https://smoke-secret.invalid/private.png" alt="">
+<script>fetch("https://smoke-secret.invalid/leak").catch(() => {});</script>
+</body></html>`;
+const job = {
+  job_id: jobId,
+  source: {
+    provenance: { source_kind: 'draft', content_sha256: 'a'.repeat(64) },
+    type: 'text/html',
+    title: 'Inspection smoke fixture',
+    content: html,
+  },
+  options: {
+    viewport: 'desktop',
+    theme: 'light',
+    capture: { mode: 'viewport', format: 'png' },
+    deadline_ms: 15000,
+  },
+};
+const tmp = path.join(workdir, 'inbox', `.${jobId}.job.json.tmp`);
+const final = path.join(workdir, 'inbox', `${jobId}.job.json`);
+fs.writeFileSync(tmp, JSON.stringify(job), 'utf8');
+fs.renameSync(tmp, final);
+NODE
+
+docker run -d --name "$NAME" \
+  --network none \
+  --read-only \
+  --cap-drop ALL \
+  --security-opt no-new-privileges:true \
+  --user 1000:1000 \
+  --pids-limit 256 \
+  --memory 1g \
+  --cpus 1 \
+  --tmpfs /tmp:size=256m,mode=1777 \
+  --tmpfs /dev/shm:size=64m,mode=1777 \
+  -v "$WORKDIR:/data/inspection-queue" \
+  "$IMAGE" \
+  node /app/inspection-worker/dist/index.js --queue /data/inspection-queue >/dev/null
+
+# Confirm the running container is not privileged and has no writable root/network.
+INSPECT_FLAGS="$(docker inspect --format '{{.HostConfig.Privileged}}|{{.HostConfig.NetworkMode}}|{{.HostConfig.ReadonlyRootfs}}|{{json .HostConfig.CapDrop}}' "$NAME")"
+if [[ "$INSPECT_FLAGS" != "false|none|true|[\"ALL\"]" ]]; then
+  echo "inspection smoke: container is not hardened as expected: ${INSPECT_FLAGS}" >&2
+  exit 1
+fi
+echo "inspection smoke: container hardening ok"
+
+RESULT_PATH="/data/inspection-queue/outbox/${JOB_ID}.result.json"
+for _ in $(seq 1 120); do
+  if docker exec "$NAME" test -f "$RESULT_PATH" >/dev/null 2>&1; then break; fi
+  sleep 0.5
+done
+
+if ! docker exec "$NAME" test -f "$RESULT_PATH" >/dev/null 2>&1; then
+  echo "inspection smoke: worker did not produce a result" >&2
+  docker logs "$NAME" 2>&1 | tail -20 >&2 || true
+  exit 1
+fi
+
+# Validate the real capture and sanitized diagnostics inside the worker user's namespace
+# (queue files are private 0600/0700), without echoing image bytes or content.
+docker exec "$NAME" node -e '
+  const fs = require("node:fs");
+  const raw = fs.readFileSync(process.argv[1], "utf8");
+  const parsed = JSON.parse(raw);
+  const result = parsed && typeof parsed === "object" && parsed.result ? parsed.result : parsed;
+  if (!result || result.status !== "ok") {
+    throw new Error(`expected ok inspection, got ${result && result.status}`);
+  }
+  if (!Array.isArray(result.captures) || result.captures.length < 1) {
+    throw new Error("expected at least one capture");
+  }
+  const capture = result.captures[0];
+  if (capture.mime !== "image/png") throw new Error(`expected image/png, got ${capture.mime}`);
+  if (capture.width !== 1280 || capture.height !== 800) {
+    throw new Error(`unexpected capture dimensions ${capture.width}x${capture.height}`);
+  }
+  const bytes = Buffer.from(capture.data_base64, "base64");
+  if (bytes.length < 8 || bytes[0] !== 0x89 || bytes.subarray(1, 4).toString("ascii") !== "PNG") {
+    throw new Error("capture is not a PNG");
+  }
+  if (raw.includes("smoke-secret.invalid")) {
+    throw new Error("diagnostics leaked external URL");
+  }
+  const limitations = result.diagnostics?.capability_limitations || [];
+  if (!limitations.includes("external_network_blocked")) {
+    throw new Error("missing external_network_blocked limitation");
+  }
+  process.stdout.write(`inspection smoke: capture ok (${capture.width}x${capture.height}, ${capture.byte_length} bytes)\n`);
+' "$RESULT_PATH"
+
+echo "inspection smoke: ok"

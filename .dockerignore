@@ -27,6 +27,8 @@ apps/server/vendor
 **/test-results
 **/playwright-report
 **/.playwright-cli
+**/.pi
+**/.claude
 
 # Local debug scripts
 **/hono-test.mjs

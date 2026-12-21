@@ -1,0 +1,28 @@
+{{- if .Values.inspectionWorker.enabled }}
+{{- if not .Values.inspectionWorker.networkPolicy.enabled }}
+{{- fail "inspectionWorker.networkPolicy.enabled must remain true: the inspection worker renders untrusted content and requires a deny-all NetworkPolicy." }}
+{{- end }}
+{{- /*
+  The inspection worker launches Chromium against untrusted artifact snapshots. It must
+  never reach the network in either direction: no DNS, metadata service, or ingress.
+  This policy is mandatory whenever inspectionWorker.enabled=true (`egress: []`,
+  `ingress: []`).
+*/}}
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "curio.fullname" . }}-inspection-worker-deny-all
+  labels:
+    {{- include "curio.labels" . | nindent 4 }}
+    app.kubernetes.io/component: inspection-worker
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "curio.selectorLabels" . | nindent 6 }}
+      app.kubernetes.io/component: inspection-worker
+  policyTypes:
+    - Ingress
+    - Egress
+  ingress: []
+  egress: []
+{{- end }}

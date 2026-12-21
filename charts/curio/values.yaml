@@ -194,6 +194,31 @@ exportWorker:
   networkPolicy:
     enabled: true
 
+# Opt-in offline visual inspection worker (`curio_inspect`). Disabled by default;
+# enabling it provisions a separate queue-only Deployment with no service account
+# token, no Secret/ConfigMap env, a read-only root filesystem, bounded memory-backed
+# /tmp and /dev/shm, and an always-on deny-all NetworkPolicy.
+# Host prerequisite: Chromium's non-root sandbox requires unprivileged user namespaces
+# in the host kernel/container runtime. Incompatible hosts fail closed with
+# `isolation_unavailable`; the chart never falls back to an unsandboxed browser.
+inspectionWorker:
+  enabled: false
+  replicaCount: 1
+  resources:
+    requests:
+      cpu: 100m
+      memory: 512Mi
+    limits:
+      cpu: "2"
+      memory: 2Gi
+  queueDir: /data/inspection-queue
+  # Memory-backed scratch and /dev/shm limits for headless Chromium.
+  tmpSizeLimit: 256Mi
+  shmSizeLimit: 64Mi
+  # Mandatory deny-all policy: setting this to false fails the render when enabled.
+  networkPolicy:
+    enabled: true
+
 ingress:
   enabled: true
   className: nginx
