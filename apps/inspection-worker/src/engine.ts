@@ -14,6 +14,7 @@ import {
   MAX_INSPECT_DIAGNOSTIC_ENTRIES,
   MAX_INSPECT_ACCESSIBILITY_HINTS,
   buildInspectSummary,
+  inspectFailureStatus,
   inspectCompositeSize,
   inspectPhysicalSize,
   inspectErrorDetailsSchema,
@@ -32,7 +33,6 @@ import {
 import { compareScreenshots, composeComparisonImage } from './browser/compare.js';
 import {
   InspectionError,
-  RENDER_FAILURE_CODES,
   isInspectionError,
 } from './browser/errors.js';
 import {
@@ -106,7 +106,7 @@ function failureResult(
   startedAt: number,
 ): InspectFailureResult {
   const elapsed = Math.min(Math.max(0, Date.now() - startedAt), job.options.deadline_ms, MAX_INSPECT_DEADLINE_MS);
-  const status = RENDER_FAILURE_CODES.has(error.code) ? 'render_failed' : 'unavailable';
+  const status = inspectFailureStatus(error.code);
   const provenance = provenanceFor(job);
   const diagnostics = error.diagnostics ?? emptyDiagnostics();
   const summary = buildInspectSummary({

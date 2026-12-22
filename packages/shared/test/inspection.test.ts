@@ -593,6 +593,22 @@ describe('offline render packages and results', () => {
     compare_version: 2,
   });
 
+  it('aborts oversized request and worker collections before reading any members', () => {
+    const invalid = Array(100_000).fill(null);
+    let reads = 0;
+    Object.defineProperty(invalid, 0, { get() { reads++; return null; } });
+    const snapshot = { type: 'text/html', content: '<p>hello</p>', provenance: { source_kind: 'draft', content_sha256: SHA_A } };
+    for (const result of [
+      inspectRequestSchema.safeParse({ source: request.source, viewports: invalid }),
+      inspectRequestSchema.safeParse({ source: request.source, steps: invalid }),
+      inspectRenderPackageSchema.safeParse({ job_id: JOB_ID, source: snapshot, options: { steps: invalid } }),
+    ]) {
+      expect(result.success).toBe(false);
+      if (!result.success) expect(result.error.issues).toHaveLength(1);
+    }
+    expect(reads).toBe(0);
+  });
+
   it('bounds both rendered snapshots by UTF-8 bytes, including the exact boundary', () => {
     const html = '界'.repeat(Math.floor(MAX_INSPECT_RENDER_HTML_BYTES / 3)) + 'x'.repeat(MAX_INSPECT_RENDER_HTML_BYTES % 3);
     expect(Buffer.byteLength(html)).toBe(MAX_INSPECT_RENDER_HTML_BYTES);
@@ -929,6 +945,19 @@ describe('offline render packages and results', () => {
     if (result.status === 'ok') {
       expect(result.captures).toHaveLength(2);
       expect(result.summary.capture_count).toBe(2);
+      for (const viewport of ['desktop', { width: 640, height: 400, device_scale_factor: 2 }] as const) {
+        const pair = [makeCapture('main', 'initial', viewport), makeCapture('diff', 'comparison', viewport)];
+        const summary = makeSummary(request, { viewport, comparison: result.comparison!, capture_count: 2, capture_bytes: result.summary.capture_bytes });
+        const valid = { ...result, captures: pair, summary };
+        expect(inspectResultSchema.safeParse(valid).success).toBe(true);
+        const total_pixels = viewport === 'desktop' ? 1_000_000_000 : viewport.width * viewport.height;
+        const metrics = { total_pixels, diff_ratio: 100 / total_pixels, changed: false };
+        const forged = { ...summary, comparison: { ...summary.comparison, ...metrics } };
+        expect(inspectSummarySchema.safeParse(forged).success).toBe(false);
+        expect(inspectResultSchema.safeParse({
+          ...valid, comparison: { ...result.comparison, ...metrics }, summary: forged,
+        }).success).toBe(false);
+      }
       for (const mutation of [
         { version: 7 }, { artifact: 'other-slug' }, { compare_version: 3 }, { compare_content_sha256: SHA_A },
         { viewport_kind: 'custom' }, { theme: 'dark' }, { slide: 1 }, { rendered_sha256: SHA_B },
@@ -1009,6 +1038,18 @@ describe('offline render packages and results', () => {
       }),
     };
     expect(inspectResultSchema.safeParse(validFailure).success).toBe(true);
+    for (const [code, expected, wrong] of [
+      ['isolation_unavailable', 'unavailable', 'render_failed'], ['render_failed', 'render_failed', 'unavailable'],
+    ] as const) {
+      const failure = {
+        ...validFailure, status: expected, error: { ...validFailure.error, code, category: expected === 'unavailable' ? 'unavailable' : 'render' },
+        summary: { ...validFailure.summary, error_code: code, status: expected },
+      };
+      expect(inspectResultSchema.safeParse(failure).success).toBe(true);
+      const summary = { ...failure.summary, status: wrong };
+      expect(inspectSummarySchema.safeParse(summary).success).toBe(false);
+      expect(inspectResultSchema.safeParse({ ...failure, status: wrong, summary }).success).toBe(false);
+    }
     const proposal = {
       source_kind: 'proposal' as const, artifact: 'quiet-harbor-4f2a', proposal_id: 'p1',
       proposal_side: 'base' as const, base_version: 4, content_sha256: SHA_A,

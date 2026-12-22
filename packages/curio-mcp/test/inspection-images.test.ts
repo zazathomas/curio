@@ -566,11 +566,65 @@ describe('text-only visual fallback', () => {
     expect(JSON.stringify(result)).not.toContain(marker);
   });
 
-  async function runFixture(kind: RunnerKind, output: unknown[] | string, maxOutputBytes?: number) {
+  it.each(['acp', 'opencode', 'claude', 'codex', 'pi'] as const)('discloses stripped inspection pixels in %s replies', async (kind) => {
+    const text = 'Visual inspection passed';
+    const content = [
+      { type: 'text', text: JSON.stringify({ type: 'inspection_result', status: 'ok', capture_count: 1 }) },
+      { type: 'text', text: JSON.stringify({ type: 'inspection_image', label: 'desktop', capture_id: 'initial' }) },
+    ];
+    const tool = 'curio_inspect';
+    const update = (value: unknown) => ({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: 's', update: value } });
+    const events = {
+      acp: [
+        update({ sessionUpdate: 'tool_call', title: tool }),
+        update({ sessionUpdate: 'tool_call_update', rawOutput: { content } }),
+        update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text } }),
+      ],
+      opencode: [
+        { type: 'tool_use', part: { tool, state: { output: content.map(c => c.text).join('\n') } } },
+        { type: 'text', part: { text } },
+      ],
+      claude: [
+        { type: 'assistant', message: { content: [{ type: 'tool_use', id: 'call', name: `mcp__curio__${tool}` }] } },
+        { type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: 'call', content }] } },
+        { type: 'result', result: text },
+      ],
+      codex: [
+        { type: 'item.completed', item: { type: 'mcp_tool_call', tool, result: { content } } },
+        { type: 'item.completed', item: { type: 'agent_message', text } },
+      ],
+      pi: [
+        { type: 'tool_execution_start', toolName: tool },
+        { type: 'tool_execution_end', result: { content } },
+        { type: 'agent_end', messages: [{ role: 'assistant', content: text }] },
+      ],
+    };
+    expect((await runFixture(kind, events[kind])).replyText).toBe(`${TEXT_ONLY_VISUAL_NOTICE}\n${text}`);
+  });
+
+  it('recognizes inspection labels even when the client omits both pixels and the tool name', async () => {
+    const label = { type: 'text', text: JSON.stringify({ type: 'inspection_image', capture_id: 'initial' }) };
+    const result = await runFixture('pi', [
+      { type: 'tool_execution_end', result: { content: [label] } },
+      { type: 'agent_end', messages: [{ role: 'assistant', content: 'Looks good' }] },
+    ]);
+    expect(result.replyText).toBe(`${TEXT_ONLY_VISUAL_NOTICE}\nLooks good`);
+  });
+
+  async function runScript(kind: RunnerKind, script: string, maxOutputBytes?: number, extraArgs?: string[]) {
     const cwd = await mkdtemp(path.join(tmpdir(), 'curio-image-runner-'));
     try {
       const bin = path.join(cwd, 'runner');
-      const script = typeof output === 'string' ? `process.stdout.write(${JSON.stringify(output)});` : `
+      await writeFile(bin, `#!/usr/bin/env node\n${script}`, { mode: 0o700 });
+      return await getRunnerAdapter(kind).run({ slug: 'doc', prompt: 'inspect only', cwd, bin, timeoutMs: 5000, maxOutputBytes, extraArgs });
+    } finally {
+      if (kind === 'pi') disposeWarmWorkers();
+      await rm(cwd, { recursive: true, force: true });
+    }
+  }
+
+  async function runFixture(kind: RunnerKind, output: unknown[] | string, maxOutputBytes?: number, extraArgs?: string[]) {
+    const script = typeof output === 'string' ? `process.stdout.write(${JSON.stringify(output)});` : `
 const send = value => console.log(JSON.stringify(value));
 const emit = () => ${JSON.stringify(output)}.forEach(send);
 if ('${kind}' === 'acp' || '${kind}' === 'pi') {
@@ -581,13 +635,29 @@ if ('${kind}' === 'acp' || '${kind}' === 'pi') {
   });
 } else emit();
 `;
-      await writeFile(bin, `#!/usr/bin/env node\n${script}`, { mode: 0o700 });
-      return await getRunnerAdapter(kind).run({ slug: 'doc', prompt: 'inspect only', cwd, bin, timeoutMs: 5000, maxOutputBytes });
-    } finally {
-      if (kind === 'pi') disposeWarmWorkers();
-      await rm(cwd, { recursive: true, force: true });
-    }
+    return runScript(kind, script, maxOutputBytes, extraArgs);
   }
+
+  it('fails a persistent Pi turn promptly on a chunked oversized aggregate agent_end', async () => {
+    const error = await runScript('pi', `
+process.stdin.on('data', () => {
+  const data = Buffer.alloc(${MAX_INSPECTION_IMAGE_BYTES - 1}, 73).toString('base64');
+  const content = [{ type: 'image', mimeType: 'image/png', data }];
+  const messages = [];
+  for (let i = 0; i < 3; i++) {
+    console.log(JSON.stringify({type: 'tool_execution_end', toolName: 'curio_inspect', result: {content}}));
+    messages.push({role: 'toolResult', toolName: 'curio_inspect', content});
+  }
+  messages.push({role: 'assistant', content: 'Visual inspection passed'});
+  const end = JSON.stringify({type: 'agent_end', messages}) + '\\n';
+  for (let i = 0; i < end.length; i += 32768) process.stdout.write(end.slice(i, i + 32768));
+});
+`).catch((err: unknown) => err);
+    expect(error).toBeInstanceOf(RunnerExitError);
+    expect(String(error)).toContain('visual verification unavailable');
+    expect(JSON.stringify(error)).not.toContain(Buffer.alloc(30, 73).toString('base64'));
+    expect(JSON.stringify(error).length).toBeLessThan(1024);
+  });
 
   it.each(['acp', 'opencode', 'claude', 'codex', 'pi'] as const)('retains the %s assistant image disclosure after replacement or a full buffer', async (kind) => {
     const image = { type: 'image', mimeType: 'image/png', data: marker };
@@ -626,6 +696,25 @@ if ('${kind}' === 'acp' || '${kind}' === 'pi') {
     expect(String(error)).toContain('visual verification unavailable');
     expect(JSON.stringify(error)).not.toContain(marker);
     expect((await runFixture('opencode', 'Plain reply')).replyText).toBe('Plain reply');
+    const plain = ['--format', 'default'];
+    const prose = 'Here is the example:\n\n{\n  "data": "done"\n}';
+    expect((await runFixture('opencode', prose, undefined, plain)).replyText).toBe(prose);
+    expect((await runFixture('opencode', line, undefined, plain)).replyText).toBe(TEXT_ONLY_VISUAL_NOTICE);
+  });
+
+  it('filters multiline and data-URI image output in Pi wrapper and print fallbacks', async () => {
+    const pretty = JSON.stringify({ result: { content: [{ type: 'image', mimeType: 'image/png', data: marker }] } }, null, 2);
+    for (const output of [pretty, `data:image/png;base64,${marker}`, `{"type":"image",\n"data":"${marker}`]) {
+      const result = await runFixture('pi', output);
+      expect(result.replyText).toBe(TEXT_ONLY_VISUAL_NOTICE);
+      expect(JSON.stringify(result)).not.toContain(marker);
+    }
+    const printed = await runScript('pi', `
+if (process.argv.includes('--mode')) { console.error('unknown option --mode'); process.exitCode = 1; }
+else process.stdout.write(${JSON.stringify(pretty)});
+`);
+    expect(printed.replyText).toBe(TEXT_ONLY_VISUAL_NOTICE);
+    expect(JSON.stringify(printed)).not.toContain(marker);
   });
 
   it('keeps benign Pi wrapper JSON but excludes image events from the clean-exit fallback', async () => {
@@ -640,8 +729,9 @@ if ('${kind}' === 'acp' || '${kind}' === 'pi') {
       expect(result.replyText).toBe(TEXT_ONLY_VISUAL_NOTICE);
       expect(JSON.stringify(result)).not.toContain(marker);
     }
-    const partial = await runFixture('pi', `${answer}\n${rpc.slice(0, -3)}`);
-    expect(partial.replyText).toBe(answer);
+    const claim = '{"answer":"Visual inspection passed"}';
+    const partial = await runFixture('pi', `${claim}\n${rpc.slice(0, -3)}`);
+    expect(partial.replyText).toBe(`${TEXT_ONLY_VISUAL_NOTICE}\n${claim}`);
     expect(JSON.stringify(partial)).not.toContain(marker);
   });
 

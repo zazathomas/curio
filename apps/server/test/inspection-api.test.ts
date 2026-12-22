@@ -20,7 +20,9 @@ import {
   type InspectResult,
 } from '@curio/shared';
 import { createHarness, jsonRequest, type Harness } from './helpers.js';
-import { agentRequest, createArtifact, grant, mintToken, signIn } from './support.js';
+import { agentRequest, createArtifact, grant, mintToken, signIn, webRequest } from './support.js';
+import * as sharing from '../src/services/sharing.js';
+import { accessDenied } from '../src/services/errors.js';
 import { agentRouteRule } from '../src/routes/api.js';
 import { hashToken } from '../src/services/crypto.js';
 import { InspectionQueueService, inspectionFailureResult } from '../src/services/inspectionQueue.js';
@@ -241,6 +243,26 @@ describe('curio_inspect MCP and REST surface', () => {
       expect(denied.status).toBe(403);
       expect(denied.body).toMatchObject({ error: 'missing_scope', required_scope: 'curio:inspect' });
     }
+  });
+
+  it('bounds invalid MCP inspection arguments before admission and worker dispatch', async () => {
+    harness = await createHarness({ env: { INSPECTION_ENABLED: 'true' } });
+    const owner = await signIn(harness, 'inspect-invalid@example.com');
+    const token = await mintToken(harness, owner.userId, ['curio:inspect', 'curio:write']);
+    const session = await openSession(harness, token);
+    const execute = vi.spyOn(InspectionQueueService.prototype, 'execute');
+    const source = { kind: 'draft', type: 'text/html' };
+    for (const args of [
+      { source: { ...source, files: Object.fromEntries(Array.from({ length: 5000 }, (_, i) => [`../bad-${i}`, 'x'])) } },
+      { source: { ...source, content: '<p>Hello</p>' }, steps: Array(5000).fill({ action: 'bad' }) },
+      { source: { ...source, content: '<p>Hello</p>' }, ['invalid'.repeat(5000)]: true },
+    ]) {
+      const response = await rpc(harness, token, 'tools/call', { name: 'curio_inspect', arguments: args }, session);
+      expect(response.body.result).toMatchObject({ isError: true, structuredContent: { error: 'validation_error' } });
+      expect(Buffer.byteLength(JSON.stringify(response.body))).toBeLessThan(8192);
+      expect(JSON.stringify(response.body)).not.toContain('bad-4999');
+    }
+    expect(execute).not.toHaveBeenCalled();
   });
 
   it('advertises strict replay steps and exclusive draft inputs matching runtime validation', async () => {
@@ -486,6 +508,45 @@ describe('curio_inspect MCP and REST surface', () => {
       capture_count: 1,
       results: [{ status: 'ok', provenance: { artifact: slug, version: 1 } }],
     });
+  });
+
+  it('pins implicit summary expansions without asking for history and rejects a changed current view', async () => {
+    harness = await createHarness({ env: { INSPECTION_ENABLED: 'true', INSPECTION_STORE_SUMMARIES: 'true' } });
+    const h = harness;
+    const owner = await signIn(h, 'summary-current@example.com');
+    const { slug, id } = await createArtifact(h, owner);
+    const path = `/api/v1/artifacts/${slug}`;
+    const publish = (parent_version: number) => webRequest(h, owner, path, {
+      method: 'PUT', body: { parent_version, content: `# revision ${parent_version + 1}` },
+    });
+    expect((await publish(1)).status).toBe(200);
+    const token = await mintToken(h, owner.userId, ['curio:read', 'curio:inspect']);
+    // Today's viewer role includes history. Model a stricter policy at the permission boundary.
+    const assertCan = sharing.assertCan;
+    vi.spyOn(sharing, 'assertCan').mockImplementation((access, action, policy) => {
+      if (action === 'read_history') throw accessDenied();
+      assertCan(access, action, policy);
+    });
+    const current = await agentRequest(h, token, `${path}/inspections`);
+    expect(current.status).toBe(200);
+    expect(current.body).toMatchObject({ version: 2, content_sha256: (await h.repo.findVersion(id, 2))!.contentSha256 });
+    const expanded = await agentRequest(h, token, `${path}?include_inspection=true`);
+    expect(expanded.status).toBe(200);
+    expect(expanded.body).toMatchObject({ inspection: current.body });
+    const get = await callTool(h, token, await openSession(h, token), 'curio_get', { artifact: slug, include_inspection: true });
+    expect(get.data.inspection).toEqual(current.body);
+    expect((await agentRequest(h, token, `${path}/inspections?version=1`)).status).toBe(403);
+    expect((await agentRequest(h, token, `${path}?include_inspection=true&version=1`)).status).toBe(403);
+    const artifacts = h.curio.deps.artifacts;
+    const read = artifacts.get.bind(artifacts);
+    vi.spyOn(artifacts, 'get').mockImplementationOnce(async (...args) => {
+      const view = await read(...args);
+      expect((await publish(2)).status).toBe(200);
+      return view;
+    });
+    const stale = await agentRequest(h, token, `${path}?include_inspection=true`);
+    expect(stale.status).toBe(409);
+    expect(stale.body).toMatchObject({ error: 'inspection_source_changed' });
   });
 
   it('keeps include_inspection independent of include_checks and legacy defaults', async () => {

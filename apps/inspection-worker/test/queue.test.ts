@@ -5,17 +5,19 @@
  */
 
 import { execFileSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { lstat, mkdtemp, readFile, readdir, rm, stat, symlink, utimes, writeFile } from 'node:fs/promises';
 import sharp from 'sharp';
 import { compactDecrypt, exportJWK, generateKeyPair } from 'jose';
 import path from 'node:path';
 import { tmpdir } from 'node:os';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { MIME, buildInspectSummary, inspectRenderPackageSchema, inspectResultSchema } from '@curio/shared';
 import { ensurePrivateQueueDirs, readBoundedPrivateFile, runInspectionQueue, sweepInspectionQueueDir } from '../src/queue.js';
-import { runInspectionChildProcess } from '../src/child.js';
+import { recoverInspectionWorkspaces, runInspectionChildProcess } from '../src/child.js';
 
-const SHA = 'a'.repeat(64);
+const content = '<!doctype html><html><body>ok</body></html>';
+const SHA = createHash('sha256').update(`single\n${content}`).digest('hex');
 const dirs: string[] = [];
 
 afterEach(async () => {
@@ -41,7 +43,7 @@ function makeJob(id: string, overrides: Record<string, unknown> = {}) {
       provenance: { source_kind: 'draft', content_sha256: SHA },
       type: MIME.HTML,
       title: 'Fixture',
-      content: '<!doctype html><html><body>ok</body></html>',
+      content,
     },
     options: { viewport: 'desktop', deadline_ms: 500 },
     ...overrides,
@@ -107,11 +109,12 @@ async function writeFakeChild(dir: string, body: string): Promise<string> {
 
 async function writeJob(dirs: { inbox: string }, id: string, job: unknown) {
   const { publicKey, privateKey } = await generateKeyPair('ECDH-ES');
-  const payload = typeof job === 'string' ? job : JSON.stringify({ job, result_key: await exportJWK(publicKey) });
+  const digest = createHash('sha256').update(JSON.stringify(job)).digest('hex');
+  const payload = typeof job === 'string' ? job : JSON.stringify({ job, job_sha256: digest, result_key: await exportJWK(publicKey) });
   await writeFile(path.join(dirs.inbox, `${id}.job.json`), payload, { mode: 0o600 });
   return async (raw: string) => {
     const { plaintext, protectedHeader } = await compactDecrypt(raw, privateKey);
-    expect(protectedHeader).toMatchObject({ alg: 'ECDH-ES', enc: 'A256GCM', kid: id });
+    expect(protectedHeader).toMatchObject({ alg: 'ECDH-ES', enc: 'A256GCM', kid: id, job_sha256: digest });
     return inspectResultSchema.parse(JSON.parse(new TextDecoder().decode(plaintext)));
   };
 }
@@ -194,6 +197,70 @@ describe('inspection worker queue: validation, permissions and isolation', () =>
       const parsed = inspectResultSchema.parse(JSON.parse(await readFile(path.join(dirs.outbox, name), 'utf8')));
       expect(parsed.status).toBe('unavailable');
       if (parsed.status !== 'ok') expect(parsed.error.code).toBe('invalid_job');
+    }
+  });
+
+  it('never replaces another consumer’s live claim with a duplicate UUID', async () => {
+    const root = await tempDir();
+    const dirs = await ensurePrivateQueueDirs(root);
+    const id = jobId(23);
+    const job = makeJob(id, { options: { deadline_ms: 5000 } });
+    const decrypt = await writeJob(dirs, id, job);
+    const marker = path.join(root, 'starts');
+    const release = path.join(root, 'release');
+    const script = await writeFakeChild(root, `
+      import { appendFileSync, existsSync } from 'node:fs';
+      appendFileSync(${JSON.stringify(marker)}, 'x');
+      while (!existsSync(${JSON.stringify(release)})) await new Promise(r => setTimeout(r, 10));
+      process.stdout.write(${JSON.stringify(failureJson(id))});
+    `);
+    const options = { root, once: true, concurrency: 1, childEntry: script };
+    const first = runInspectionQueue(options);
+    try {
+      await vi.waitFor(async () => expect(await readFile(marker, 'utf8')).toBe('x'), { timeout: 3000 });
+      const claim = path.join(dirs.processing, `${id}.job.json`);
+      const original = await stat(claim, { bigint: true });
+      await writeJob(dirs, id, job);
+      await runInspectionQueue(options);
+      expect((await stat(claim, { bigint: true })).ino).toBe(original.ino);
+      expect(await readdir(dirs.inbox)).toEqual([]);
+    } finally {
+      await writeFile(release, 'go');
+      await first;
+    }
+    expect(await readFile(marker, 'utf8')).toBe('x');
+    expect(await readdir(dirs.outbox)).toEqual([`${id}.result.json`]);
+    expect(await decrypt(await readFile(path.join(dirs.outbox, `${id}.result.json`), 'utf8')))
+      .toEqual(inspectResultSchema.parse(JSON.parse(failureJson(id))));
+  });
+
+  it('rejects wrong or missing representation and asset pins even with a fresh envelope digest', async () => {
+    const root = await tempDir();
+    const dirs = await ensurePrivateQueueDirs(root);
+    const marker = path.join(root, 'started');
+    const script = await writeFakeChild(root, `import {writeFileSync} from 'node:fs'; writeFileSync(${JSON.stringify(marker)}, 'x');`);
+    const { provenance, type } = makeJob(jobId(1)).source;
+    const artifact = { ...provenance, source_kind: 'artifact', version: 1, artifact: 'demo' };
+    const sources = [
+      { source: { provenance, type, content: 'changed' } },
+      { source: { provenance, type, rendered_html: content } },
+      { source: { provenance: { ...provenance, rendered_sha256: SHA }, type, files: { 'index.html': content } } },
+      ...[{}, { sha256: SHA }].map(pin => ({ source: { provenance, type, content,
+        assets: { 'a.png': { mime: 'image/png', byte_length: 1, data_base64: 'YQ==', ...pin } } } })),
+      { source: { provenance: artifact, type, content }, compare_source: {
+        provenance: { ...artifact, version: 2, rendered_sha256: SHA }, type, rendered_html: content,
+      } },
+    ];
+    for (const [index, snapshots] of sources.entries()) {
+      const id = jobId(30 + index);
+      await writeJob(dirs, id, makeJob(id, snapshots));
+    }
+    await runInspectionQueue({ root, once: true, childEntry: script });
+    expect(await lstat(marker).catch(() => null)).toBeNull();
+    expect(await readdir(dirs.outbox)).toHaveLength(sources.length);
+    for (const name of await readdir(dirs.outbox)) {
+      expect(JSON.parse(await readFile(path.join(dirs.outbox, name), 'utf8')))
+        .toMatchObject({ status: 'unavailable', error: { code: 'invalid_job' } });
     }
   });
 
@@ -370,26 +437,48 @@ setInterval(() => {}, 1000);
     expect(pidAlive(Number(await readFile(marker, 'utf8')))).toBe(false);
   });
 
-  it.each(['cancel', 'timeout'])('reaps a hung sandboxed Playwright Chromium on %s', async (mode) => {
+  it('recovers abandoned job roots but skips current jobs and unrelated entries', async () => {
+    const tmp = await tempDir();
+    vi.stubEnv('TMPDIR', tmp);
+    try {
+      await recoverInspectionWorkspaces();
+      const root = path.join(tmp, `curio-inspection-${process.geteuid?.()}`);
+      const live = await mkdtemp(path.join(root, `job-${process.pid}-`));
+      const old = await mkdtemp(path.join(root, `job-${process.pid}-`));
+      await writeFile(path.join(old, 'profile'), 'temporary');
+      await utimes(old, 1, 1);
+      const unrelated = await mkdtemp(path.join(root, 'other-'));
+      await recoverInspectionWorkspaces();
+      expect((await readdir(root)).sort()).toEqual([path.basename(live), path.basename(unrelated)].sort());
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
+  it.each(['cancel', 'timeout', 'crash'])('reaps a hung sandboxed Playwright Chromium and its workspace on %s', async (mode) => {
     const root = await tempDir();
     const marker = path.join(root, 'browser.pid');
     const frame = new URL('../src/browser/frame.ts', import.meta.url).href;
     const script = await writeFakeChild(root, `
       import childProcess from 'node:child_process';
       import { writeFileSync } from 'node:fs';
-      let browserPid;
+      let browserPid, profile;
       const spawn = childProcess.spawn;
       childProcess.spawn = (...args) => {
         const child = spawn(...args);
-        if (args[1]?.includes('--remote-debugging-pipe')) browserPid = child.pid;
+        if (args[1]?.includes('--remote-debugging-pipe')) {
+          browserPid = child.pid;
+          profile = args[1].find(a => a.startsWith('--user-data-dir=')).split('=')[1];
+        }
         return child;
       };
       const { launchInspectionChromium } = await import(${JSON.stringify(frame)});
       const browser = await launchInspectionChromium();
       await browser.newPage();
       process.kill(browserPid, 'SIGSTOP');
-      writeFileSync(${JSON.stringify(marker)}, String(browserPid));
-      setInterval(() => {}, 1000);
+      const { TMPDIR, HOME, XDG_CONFIG_HOME, XDG_CACHE_HOME } = process.env;
+      writeFileSync(${JSON.stringify(marker)}, JSON.stringify({ browserPid, profile, TMPDIR, HOME, XDG_CONFIG_HOME, XDG_CACHE_HOME }));
+      ${mode === 'crash' ? "process.kill(process.pid, 'SIGKILL');" : 'setInterval(() => {}, 1000);'}
     `);
     const controller = new AbortController();
     const job = makeJob(jobId(19));
@@ -402,8 +491,15 @@ setInterval(() => {}, 1000);
       }
       controller.abort();
     }
-    await expect(pending).rejects.toMatchObject(mode === 'cancel' ? { cancelled: true } : { code: 'render_timeout' });
-    expect(pidAlive(Number(await readFile(marker, 'utf8')))).toBe(false);
+    await expect(pending).rejects.toMatchObject(mode === 'cancel' ? { cancelled: true } : {
+      code: mode === 'timeout' ? 'render_timeout' : 'renderer_crashed',
+    });
+    const info = JSON.parse(await readFile(marker, 'utf8'));
+    expect(pidAlive(info.browserPid)).toBe(false);
+    expect(info.TMPDIR).toContain(`/job-${process.pid}-`);
+    expect(info).toMatchObject({ HOME: info.TMPDIR, XDG_CONFIG_HOME: info.TMPDIR, XDG_CACHE_HOME: info.TMPDIR });
+    expect(info.profile.startsWith(`${info.TMPDIR}/`)).toBe(true);
+    await expect(lstat(info.TMPDIR)).rejects.toMatchObject({ code: 'ENOENT' });
   });
 
   it('bounds concurrency across queued jobs and cleans each process group after completion', async () => {

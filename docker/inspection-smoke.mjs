@@ -16,7 +16,7 @@ export function fixture() {
   return {
     job_id: randomUUID(),
     source: {
-      provenance: { source_kind: 'draft', content_sha256: createHash('sha256').update(html).digest('hex') },
+      provenance: { source_kind: 'draft', content_sha256: createHash('sha256').update('single\n').update(html).digest('hex') },
       type: 'text/html', title: 'Inspection smoke fixture', content: html,
     },
     options: {
@@ -121,6 +121,7 @@ async function smoke() {
     } else await checkCapture(result, job, sharp);
     for (let i = 0; i < 40 && !idle(); i++) await delay(50);
     if (!idle()) throw new Error('worker retained descendants or zombies');
+    if (readdirSync('/tmp/curio-inspection-1000').length) throw new Error('worker retained browser workspace');
   }
 }
 

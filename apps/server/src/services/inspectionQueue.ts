@@ -9,7 +9,7 @@
  * misbehaving workers fail closed as typed unavailable results.
  */
 
-import { randomBytes } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import { constants as fsConstants } from 'node:fs';
 import { lstat, open, readdir, rename, rmdir, unlink, type FileHandle } from 'node:fs/promises';
 import path from 'node:path';
@@ -17,6 +17,8 @@ import sharp from 'sharp';
 import { compactDecrypt, exportJWK, generateKeyPair } from 'jose';
 import {
   INSPECTION_QUEUE_ENTRY,
+  MAX_INSPECTION_RESULT_BYTES,
+  MAX_INSPECTION_SEALED_RESULT_BYTES as MAX_SEALED_RESULT_BYTES,
   MAX_INSPECT_DEADLINE_MS,
   MAX_INSPECT_IMAGE_BYTES,
   MAX_INSPECT_IMAGE_PIXELS,
@@ -24,7 +26,7 @@ import {
   openInspectionQueueDirs,
   readInspectionFile,
   buildInspectSummary,
-  inspectOptionsSchema,
+  inspectFailureStatus,
   inspectRenderPackageSchema,
   inspectResultSchema,
   type InspectDiagnostics,
@@ -46,9 +48,7 @@ const NO_FOLLOW = fsConstants.O_NOFOLLOW ?? 0;
 export const MAX_INSPECTION_QUEUE_JOBS = 32;
 export const MAX_INSPECTION_QUEUE_BYTES = 128 * 1024 * 1024;
 export const MAX_INSPECTION_JOB_BYTES = 96 * 1024 * 1024;
-export const MAX_INSPECTION_RESULT_BYTES = Math.ceil(MAX_INSPECT_IMAGE_BYTES / 3) * 4 + 2 * 1024 * 1024;
-/** Compact JWE base64url expansion plus the fixed P-256 header, IV and tag. */
-const MAX_SEALED_RESULT_BYTES = Math.ceil(MAX_INSPECTION_RESULT_BYTES / 3) * 4 + 1024;
+export { MAX_INSPECTION_RESULT_BYTES };
 /** Per-user and per-credential in-flight quotas (queued + running). */
 export const MAX_INSPECTION_JOBS_PER_USER = 8;
 export const MAX_INSPECTION_JOBS_PER_CREDENTIAL = 4;
@@ -195,16 +195,7 @@ export function inspectionFailureResult(
     job.options.deadline_ms,
     MAX_INSPECT_DEADLINE_MS,
   );
-  const renderFailure = new Set<InspectErrorCode>([
-    'render_timeout',
-    'renderer_crashed',
-    'render_failed',
-    'interaction_failed',
-    'locator_not_found',
-    'locator_ambiguous',
-    'comparison_failed',
-  ]).has(failure.code);
-  const status = renderFailure ? 'render_failed' : 'unavailable';
+  const status = inspectFailureStatus(failure.code);
   const provenance = provenanceFor(job);
   const summary = buildInspectSummary({
     job_id: job.job_id,
@@ -300,7 +291,7 @@ async function writeAtomicPrivate(
   await rename(lock.staging, finalPath);
 }
 
-async function sweepDir(dir: string, maxAgeMs: number, deadline: number): Promise<Retention> {
+async function sweepDir(dir: string, maxAgeMs: number, deadline: number, reserveReplies: boolean): Promise<Retention> {
   const cutoff = Date.now() - maxAgeMs;
   let entries: string[];
   try {
@@ -332,25 +323,26 @@ async function sweepDir(dir: string, maxAgeMs: number, deadline: number): Promis
       continue;
     }
     if (!info.isFile()) continue;
-    if (name.startsWith('.') || name.includes('.tmp')) {
-      if (info.mtimeMs < cutoff) await unlinkSafe(full);
-      continue;
-    }
     if (info.mtimeMs < cutoff) {
       await unlinkSafe(full);
       continue;
     }
-    jobs += 1;
     bytes += info.size;
+    if (name.startsWith('.')) continue;
+    jobs += 1;
+    // The job itself holds the reservation through claim and result staging.
+    // Count temporary files too, conservatively overcounting during handoff.
+    if (reserveReplies && name.endsWith('.job.json')) bytes += MAX_SEALED_RESULT_BYTES;
   }
   return { jobs, bytes };
 }
 
-async function sweepPinned(dirs: QueueDirs, maxAgeMs: number, deadline: number): Promise<Retention> {
+async function sweepPinned(dirs: QueueDirs, maxAgeMs: number, deadline: number, reserveReplies = false): Promise<Retention> {
   await dirs.check();
-  const inbox = await sweepDir(dirs.inbox, maxAgeMs, deadline);
-  const processing = await sweepDir(dirs.processing, maxAgeMs, deadline);
-  const outbox = await sweepDir(dirs.outbox, maxAgeMs, deadline);
+  // Scan in transfer order so a moving job cannot escape both counts.
+  const inbox = await sweepDir(dirs.inbox, maxAgeMs, deadline, reserveReplies);
+  const processing = await sweepDir(dirs.processing, maxAgeMs, deadline, reserveReplies);
+  const outbox = await sweepDir(dirs.outbox, maxAgeMs, deadline, false);
   return {
     jobs: inbox.jobs + processing.jobs + outbox.jobs,
     bytes: inbox.bytes + processing.bytes + outbox.bytes,
@@ -421,10 +413,15 @@ export async function validateInspectionQueueResult(
 async function inspectionReplyChannel(jobId: string) {
   const { publicKey, privateKey } = await generateKeyPair('ECDH-ES', { crv: 'P-256', extractable: false });
   const resultKey = await exportJWK(publicKey);
+  // Keep the final admission pin off-volume too: a rewritten queue digest must
+  // not allow the worker's reply to be attributed to the original package.
+  let jobDigest: string;
   return {
     serialize(job: InspectRenderPackage): string {
       try {
-        return JSON.stringify({ job, result_key: resultKey });
+        const payload = JSON.stringify(job);
+        jobDigest = createHash('sha256').update(payload).digest('hex');
+        return `{"job":${payload},"job_sha256":"${jobDigest}","result_key":${JSON.stringify(resultKey)}}`;
       } catch {
         throw new ServiceError(400, 'invalid_request', 'Inspection job could not be serialized.');
       }
@@ -434,7 +431,8 @@ async function inspectionReplyChannel(jobId: string) {
       const { protectedHeader, plaintext } = await compactDecrypt(sealed, privateKey, {
         keyManagementAlgorithms: ['ECDH-ES'], contentEncryptionAlgorithms: ['A256GCM'],
       });
-      if (protectedHeader.kid !== jobId || plaintext.byteLength > MAX_INSPECTION_RESULT_BYTES) {
+      if (protectedHeader.kid !== jobId || protectedHeader.job_sha256 !== jobDigest ||
+          plaintext.byteLength > MAX_INSPECTION_RESULT_BYTES) {
         throw new Error('Invalid inspection reply.');
       }
       return new TextDecoder('utf-8', { fatal: true }).decode(plaintext);
@@ -724,9 +722,18 @@ export class InspectionQueueService {
     let published = false;
     try {
       lock = await this.acquireAdmissionLock(dirs, jobFile, deadline, options.signal);
-      const retention = await sweepPinned(dirs, this.staleMs, deadline);
+      const retention = await sweepPinned(dirs, this.staleMs, deadline, true);
+      // A second caller must never acquire withdrawal rights over a live UUID.
+      for (const entry of [inboxPath, processingPath]) {
+        try {
+          await lstat(entry);
+          throw queueError('invalid_payload', 'This inspection job is already queued.');
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+        }
+      }
       checkBudget(deadline, options.signal);
-      if (retention.jobs + 1 > this.maxJobs || retention.bytes + serializedBytes > this.maxBytes) {
+      if (retention.jobs + 1 > this.maxJobs || retention.bytes + serializedBytes + MAX_SEALED_RESULT_BYTES > this.maxBytes) {
         throw new ServiceError(
           503,
           'work_overloaded',
@@ -737,6 +744,7 @@ export class InspectionQueueService {
             queue_jobs: retention.jobs,
             queue_bytes: retention.bytes,
             incoming_job_bytes: serializedBytes,
+            incoming_reply_reservation: MAX_SEALED_RESULT_BYTES,
             job_limit: this.maxJobs,
             byte_limit: this.maxBytes,
             retry_after: INSPECTION_RETRY_AFTER_SECONDS,
@@ -747,9 +755,11 @@ export class InspectionQueueService {
         const remaining = Math.floor(deadline - Date.now());
         if (remaining < MIN_INSPECT_JOB_DEADLINE_MS) throw new QueueDeadline();
         if (remaining < job.options.deadline_ms) {
-          const reduced = inspectOptionsSchema.safeParse({ ...job.options, deadline_ms: remaining });
+          const reduced = inspectRenderPackageSchema.safeParse({
+            ...job, options: { ...job.options, deadline_ms: remaining },
+          });
           if (!reduced.success) throw new QueueDeadline();
-          serialized = reply.serialize({ ...job, options: reduced.data });
+          serialized = reply.serialize(reduced.data);
         }
         await writeAtomicPrivate(dirs, lock, inboxPath, serialized, deadline, options.signal);
         published = true;
@@ -856,8 +866,8 @@ export class InspectionQueueService {
     } finally {
       if (lock) await lock.release().catch(() => undefined);
       if (published) {
-        // Withdraw each stage in transfer order. The worker can only advance by
-        // rename, and checks the processing claim after opening its result stage.
+        // Withdraw in transfer order. The worker checks the processing claim
+        // after opening its result stage.
         await unlinkSafe(inboxPath).catch(() => undefined);
         await unlinkSafe(processingPath).catch(() => undefined);
         await unlinkSafe(safePath(dirs.outbox, `.${resultFile}.tmp`)).catch(() => undefined);

@@ -4,6 +4,7 @@
  * image encoding/dimension validation, symlink safety, cancellation and cleanup.
  */
 
+import { createHash } from 'node:crypto';
 import { lstat, mkdtemp, mkdir, open, readFile, readdir, rename, rm, symlink, utimes, writeFile, type FileHandle } from 'node:fs/promises';
 import path from 'node:path';
 import { tmpdir } from 'node:os';
@@ -13,6 +14,7 @@ import sharp from 'sharp';
 import { CompactEncrypt, compactDecrypt, generateKeyPair, importJWK } from 'jose';
 import {
   MIME,
+  MAX_INSPECTION_SEALED_RESULT_BYTES,
   buildInspectSummary,
   inspectRenderPackageSchema,
   inspectResultSchema,
@@ -29,7 +31,9 @@ import {
   validateInspectionQueueResult,
 } from '../src/services/inspectionQueue.js';
 
-const SHA = 'a'.repeat(64);
+const sha256 = (input: string) => createHash('sha256').update(input).digest('hex');
+const content = '<!doctype html><html><body>ok</body></html>';
+const SHA = sha256(`single\n${content}`);
 const dirs: string[] = [];
 const timers: ReturnType<typeof setTimeout>[] = [];
 
@@ -57,7 +61,7 @@ function makeJob(id: string, deadline = 500): InspectRenderPackage {
       provenance: { source_kind: 'draft', content_sha256: SHA },
       type: MIME.HTML,
       title: 'Fixture',
-      content: '<!doctype html><html><body>ok</body></html>',
+      content,
     },
     options: { viewport: 'desktop', deadline_ms: deadline },
   });
@@ -177,10 +181,10 @@ function respondWith(
   const outbox = path.join(queueDir, 'outbox');
   return (async () => {
     await waitForFile(inboxFile);
-    const { result_key } = JSON.parse(await readFile(inboxFile, 'utf8'));
+    const { result_key, job_sha256 } = JSON.parse(await readFile(inboxFile, 'utf8'));
     const content = await make();
     const sealed = await new CompactEncrypt(Buffer.from(content))
-      .setProtectedHeader({ alg: 'ECDH-ES', enc: 'A256GCM', kid: id }).encrypt(await importJWK(result_key, 'ECDH-ES'));
+      .setProtectedHeader({ alg: 'ECDH-ES', enc: 'A256GCM', kid: id, job_sha256 }).encrypt(await importJWK(result_key, 'ECDH-ES'));
     await writeResultFile(outbox, id, sealed);
   })();
 }
@@ -247,7 +251,8 @@ describe('inspection queue server client: availability and admission', () => {
     const first = new InspectionQueueService({ config }).execute(job, { signal: stop.signal });
     await waitForFile(inbox);
     const snapshot = await readFile(inbox, 'utf8');
-    expect(JSON.parse(snapshot)).toEqual({ job, result_key: { kty: 'EC', crv: 'P-256', x: expect.any(String), y: expect.any(String) } });
+    expect(JSON.parse(snapshot)).toEqual({ job, job_sha256: sha256(JSON.stringify(job)),
+      result_key: { kty: 'EC', crv: 'P-256', x: expect.any(String), y: expect.any(String) } });
     stop.abort();
     await expect(first).rejects.toMatchObject({ code: 'inspection_cancelled' });
     await writeFile(inbox, snapshot, { mode: 0o600 });
@@ -269,6 +274,62 @@ describe('inspection queue server client: availability and admission', () => {
     await waitForFile(inbox);
     await runInspectionQueue({ root, once: true, childEntry });
     expect(await restarted).toEqual(result);
+  });
+
+  it.each(['html', 'content', 'bundle', 'asset', 'comparison', 'title'])('rejects post-admission changes to %s before launch', async (part) => {
+    const root = await tempDir();
+    const job = makeJob(jobId(66), 5000);
+    const provenance = { source_kind: 'artifact', artifact: 'demo', version: 2, content_sha256: SHA };
+    const source = { type: MIME.HTML, rendered_html: content, provenance: { ...provenance, rendered_sha256: sha256(content) } };
+    const pinned = inspectRenderPackageSchema.parse({
+      ...job,
+      source: part === 'bundle' ? {
+        type: MIME.HTML, files: { 'index.html': content },
+        provenance: { ...provenance, rendered_sha256: sha256(`inspection-files\nindex.html\n${content}\n`) },
+      } : part === 'content' ? job.source : {
+        ...source, title: 'Fixture',
+        assets: { 'pic.png': { mime: 'image/png', byte_length: 1, data_base64: 'YQ==', sha256: sha256('a') } },
+      },
+      ...(part === 'comparison' ? { compare_source: { ...source, provenance: { ...source.provenance, version: 1 } } } : {}),
+    });
+    const childEntry = path.join(root, 'child.mjs');
+    const marker = path.join(root, 'started');
+    await writeFile(childEntry, `import {writeFileSync} from 'node:fs'; writeFileSync(${JSON.stringify(marker)}, 'x');`);
+    const pending = new InspectionQueueService({ config: testConfig(root) }).execute(pinned);
+    const file = path.join(root, 'inbox', `${job.job_id}.job.json`);
+    await waitForFile(file);
+    const original = await readFile(file, 'utf8');
+    const envelope = JSON.parse(original);
+    const changed = envelope.job.source;
+    const replacement = content.replace('ok', 'no');
+    if (part === 'html') changed.rendered_html = replacement;
+    if (part === 'content') changed.content = replacement;
+    if (part === 'bundle') changed.files['index.html'] = replacement;
+    if (part === 'asset') changed.assets['pic.png'].data_base64 = 'Yg==';
+    if (part === 'comparison') envelope.job.compare_source.rendered_html = replacement;
+    if (part === 'title') changed.title = 'Changed';
+    expect(JSON.stringify(envelope)).toHaveLength(original.length);
+    expect(inspectRenderPackageSchema.parse(envelope.job)).not.toEqual(pinned);
+    await writeFile(file, JSON.stringify(envelope));
+    await runInspectionQueue({ root, once: true, childEntry });
+    expect(await pending).toMatchObject({ status: 'unavailable', summary: { capture_count: 0 } });
+    await expect(lstat(marker)).rejects.toMatchObject({ code: 'ENOENT' });
+  });
+
+  it('retains the admission digest when a queued package and its digest are both rewritten', async () => {
+    const root = await tempDir();
+    const job = makeJob(jobId(67), 5000);
+    const childEntry = path.join(root, 'child.mjs');
+    await writeFile(childEntry, `process.stdin.resume(); process.stdout.write(${JSON.stringify(JSON.stringify(await successResult(job)))});`);
+    const pending = new InspectionQueueService({ config: testConfig(root) }).execute(job);
+    const file = path.join(root, 'inbox', `${job.job_id}.job.json`);
+    await waitForFile(file);
+    const envelope = JSON.parse(await readFile(file, 'utf8'));
+    envelope.job.source.title = 'Other';
+    envelope.job_sha256 = sha256(JSON.stringify(envelope.job));
+    await writeFile(file, JSON.stringify(envelope));
+    await runInspectionQueue({ root, once: true, childEntry });
+    expect(await pending).toMatchObject({ status: 'unavailable', summary: { capture_count: 0 } });
   });
 
   it('admits simultaneous first submissions and rejects an unsafe existing directory', async () => {
@@ -349,6 +410,35 @@ describe('inspection queue server client: availability and admission', () => {
     expect(Date.now() - start).toBeLessThan(800);
     expect(svc.quotas()).toEqual({ users: {}, credentials: {} });
     expect(await readdir(path.join(root, 'inbox'))).toEqual([]);
+  });
+
+  it('times out before publication when admission leaves time for only one comparison wait', async () => {
+    const root = await tempDir();
+    const lock = path.join(root, '.admission.lock');
+    await mkdir(lock);
+    const job = makeJob(jobId(68), 1200);
+    const source = (version: number) => ({ ...job.source, provenance: {
+      source_kind: 'artifact', artifact: 'demo', version, content_sha256: SHA,
+    } });
+    const comparison = inspectRenderPackageSchema.parse({
+      ...job, source: source(2), compare_source: source(1),
+      options: { ...job.options, steps: [{ action: 'wait_for', timeout_ms: 500 }] },
+    });
+    const probe = await open(root, 'r');
+    const prototype: FileHandle = Object.getPrototypeOf(probe);
+    await probe.close();
+    const sync = vi.spyOn(prototype, 'sync');
+    try {
+      const pending = new InspectionQueueService({ config: testConfig(root) }).execute(comparison, { timeoutMs: 1200 });
+      await waitForFile(path.join(root, 'inbox'));
+      await new Promise((resolve) => setTimeout(resolve, 350));
+      await rm(lock, { recursive: true });
+      expect(await pending).toMatchObject({ status: 'unavailable', error: { details: { reason: 'timeout' } } });
+      expect(sync).not.toHaveBeenCalled();
+      expect(await readdir(path.join(root, 'inbox'))).toEqual([]);
+    } finally {
+      sync.mockRestore();
+    }
   });
 
   it('rejects malformed, mismatched and invalid-image results as unavailable and cleans up', async () => {
@@ -544,6 +634,47 @@ describe('inspection queue server client: availability and admission', () => {
       await worker;
     }
     for (const name of ['inbox', 'processing', 'outbox']) expect(await readdir(path.join(root, name))).toEqual([]);
+  });
+
+  it('reserves sealed replies across consumers and counts live staging bytes until withdrawal or reclamation', async () => {
+    const root = await tempDir();
+    const config = testConfig(root);
+    const queueLimits = { maxBytes: 2 * MAX_INSPECTION_SEALED_RESULT_BYTES + 4096, pollMs: 10 };
+    const a = new InspectionQueueService({ config, queueLimits });
+    const b = new InspectionQueueService({ config, queueLimits });
+    const controller = new AbortController();
+    const first = a.execute(makeJob(jobId(70), 5000), { signal: controller.signal });
+    const name = `${jobId(70)}.job.json`;
+    await waitForFile(path.join(root, 'inbox', name));
+    await rename(path.join(root, 'inbox', name), path.join(root, 'processing', name));
+    const stage = path.join(root, 'outbox', `.${jobId(71)}.result.json.tmp`);
+    const full = { code: 'work_overloaded', details: { reason: 'queue_full' } };
+    let second: Promise<InspectResult> | undefined;
+    try {
+      await expect(b.execute(makeJob(jobId(70)))).rejects.toMatchObject({ code: 'inspection_queue_unavailable' });
+      const held = makeJob(jobId(71));
+      const { publicKey } = await generateKeyPair('ECDH-ES');
+      const sealed = await new CompactEncrypt(Buffer.from(JSON.stringify(await successResult(held))))
+        .setProtectedHeader({ alg: 'ECDH-ES', enc: 'A256GCM', kid: held.job_id, job_sha256: sha256(JSON.stringify(held)) })
+        .encrypt(publicKey);
+      expect(sealed.length).toBeGreaterThan(4096);
+      await writeFile(stage, sealed);
+      await expect(b.execute(makeJob(jobId(72)))).rejects.toMatchObject(full);
+      const published = path.join(root, 'outbox', `${held.job_id}.result.json`);
+      await rename(stage, published);
+      await expect(b.execute(makeJob(jobId(72)))).rejects.toMatchObject(full);
+      await utimes(published, 1, 1);
+      second = b.execute(makeJob(jobId(72), 5000), { signal: controller.signal });
+      await waitForFile(path.join(root, 'inbox', `${jobId(72)}.job.json`));
+      await expect(a.execute(makeJob(jobId(73)))).rejects.toMatchObject(full);
+    } finally {
+      controller.abort();
+      await Promise.all([first, second].filter(Boolean).map(p => expect(p).rejects.toMatchObject({ code: 'inspection_cancelled' })));
+    }
+    const next = makeJob(jobId(74));
+    const responder = respondWith(root, next.job_id, async () => JSON.stringify(await successResult(next)));
+    expect(await a.execute(next)).toMatchObject({ status: 'ok' });
+    await responder;
   });
 
   it('bounds admission atomically across service instances and enforces per-user/credential quotas', async () => {

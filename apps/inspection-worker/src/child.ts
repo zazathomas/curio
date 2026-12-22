@@ -9,13 +9,18 @@
  */
 
 import { spawn } from 'node:child_process';
+import { lstat, mkdir, mkdtemp, opendir, rm } from 'node:fs/promises';
+import { homedir, tmpdir } from 'node:os';
+import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import sharp from 'sharp';
 import {
   MAX_INSPECT_DEADLINE_MS,
   MAX_INSPECT_IMAGE_BYTES,
   MAX_INSPECT_IMAGE_PIXELS,
+  MAX_INSPECTION_RESULT_BYTES,
   buildInspectSummary,
+  inspectFailureStatus,
   inspectRenderPackageSchema,
   inspectResultSchema,
   type InspectDiagnostics,
@@ -28,13 +33,12 @@ import {
   type InspectResult,
   type InspectSuccessResult,
 } from '@curio/shared';
-import { InspectionError, RENDER_FAILURE_CODES, isInspectionError } from './browser/errors.js';
+import { InspectionError, isInspectionError } from './browser/errors.js';
 import { executeInspection } from './engine.js';
 
 /** Upper bound for one serialized job file package (two maximum snapshots plus envelopes). */
 export const MAX_INSPECTION_JOB_BYTES = 96 * 1024 * 1024;
-/** Upper bound for one serialized worker result (base64 images + bounded diagnostics). */
-export const MAX_INSPECTION_RESULT_BYTES = Math.ceil(MAX_INSPECT_IMAGE_BYTES / 3) * 4 + 2 * 1024 * 1024;
+export { MAX_INSPECTION_RESULT_BYTES };
 export const DEFAULT_CHILD_GRACE_MS = 3_000;
 export const DEFAULT_CHILD_MEMORY_MB = 512;
 
@@ -114,7 +118,7 @@ export function failureResultForJob(
     job.options.deadline_ms,
     MAX_INSPECT_DEADLINE_MS,
   );
-  const status = RENDER_FAILURE_CODES.has(failure.code) ? 'render_failed' : 'unavailable';
+  const status = inspectFailureStatus(failure.code);
   const provenance = provenanceFor(job);
   const diagnostics = emptyDiagnostics();
   const summary = buildInspectSummary({
@@ -155,7 +159,7 @@ export function syntheticFailureResult(
   failure: InspectionChildFailureInit,
   elapsedMs = 0,
 ): InspectFailureResult {
-  const status = RENDER_FAILURE_CODES.has(failure.code) ? 'render_failed' : 'unavailable';
+  const status = inspectFailureStatus(failure.code);
   const provenance: InspectProvenance = { source_kind: 'draft', content_sha256: '0'.repeat(64) };
   const elapsed = Math.min(Math.max(0, Math.floor(elapsedMs)), MAX_INSPECT_DEADLINE_MS);
   const summary = buildInspectSummary({
@@ -292,9 +296,57 @@ function childEntryPath(override: string | undefined): string {
     : fileURLToPath(new URL('./index.js', import.meta.url));
 }
 
-function childEnv(): NodeJS.ProcessEnv {
+async function workspaceRoot(): Promise<string> {
+  const root = path.join(tmpdir(), `curio-inspection-${process.geteuid?.()}`);
+  await mkdir(root, { recursive: true, mode: 0o700 });
+  const info = await lstat(root);
+  if (!info.isDirectory() || info.uid !== process.geteuid?.() || (info.mode & 0o777) !== 0o700) {
+    throw new InspectionCleanupFailure('Unsafe inspection temporary directory.');
+  }
+  return root;
+}
+
+const supervisorStarted = Date.now() - process.uptime() * 1000;
+
+/** Bounded restart recovery, including PID reuse after a container restart. */
+export async function recoverInspectionWorkspaces(): Promise<void> {
+  const root = await workspaceRoot();
+  let remaining = 16;
+  for await (const entry of await opendir(root)) {
+    const match = /^job-(\d{1,10})-[a-zA-Z0-9]{6}$/.exec(entry.name);
+    if (!entry.isDirectory() || !match) continue;
+    const dir = path.join(root, entry.name);
+    const pid = Number(match[1]);
+    if (pid === process.pid) {
+      const info = await lstat(dir).catch(() => null);
+      if (!info || info.mtimeMs >= supervisorStarted) continue;
+    } else {
+      try {
+        process.kill(pid, 0);
+        continue;
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== 'ESRCH') continue;
+      }
+    }
+    await rm(dir, { recursive: true, force: true });
+    if (--remaining === 0) break;
+  }
+}
+
+function childEnv(workspace: string): NodeJS.ProcessEnv {
+  // Preserve Playwright's installed browser lookup on developer hosts, not the
+  // parent's HOME or writable config. Packaged workers use an explicit binary.
+  const cache = process.platform === 'darwin' ? path.join(homedir(), 'Library', 'Caches') :
+    process.env.XDG_CACHE_HOME || path.join(homedir(), '.cache');
   return {
     PATH: process.env.PATH ?? '',
+    HOME: workspace,
+    XDG_CONFIG_HOME: workspace,
+    XDG_CACHE_HOME: workspace,
+    TMPDIR: workspace,
+    ...(process.env.INSPECT_CHROMIUM_PATH || process.env.CHROMIUM_PATH ? {} : {
+      PLAYWRIGHT_BROWSERS_PATH: process.env.PLAYWRIGHT_BROWSERS_PATH || path.join(cache, 'ms-playwright'),
+    }),
     ...(process.env.NODE_ENV ? { NODE_ENV: process.env.NODE_ENV } : {}),
     ...(process.env.INSPECT_CHROMIUM_PATH ? { INSPECT_CHROMIUM_PATH: process.env.INSPECT_CHROMIUM_PATH } : {}),
     ...(process.env.CHROMIUM_PATH ? { CHROMIUM_PATH: process.env.CHROMIUM_PATH } : {}),
@@ -350,19 +402,35 @@ export async function runInspectionChildProcess(
     '--child',
   ];
 
-  const child = spawn(process.execPath, args, {
-    env: childEnv(),
-    stdio: ['pipe', 'pipe', 'pipe'],
-    detached: true,
-  });
+  const workspace = await mkdtemp(path.join(await workspaceRoot(), `job-${process.pid}-`));
+  let pid: number | undefined;
+  try {
+    const child = spawn(process.execPath, args, {
+      env: childEnv(workspace),
+      stdio: ['pipe', 'pipe', 'pipe'],
+      detached: true,
+    });
+    pid = child.pid;
+    return await superviseChild(child, job, serialized, wallMs, options.signal);
+  } finally {
+    await terminateJobGroup(pid);
+    await rm(workspace, { recursive: true, force: true, maxRetries: 2 }).catch(() => {
+      throw new InspectionCleanupFailure('Could not remove inspection workspace.');
+    });
+  }
+}
 
+function superviseChild(
+  child: import('node:child_process').ChildProcessWithoutNullStreams,
+  job: InspectRenderPackage, serialized: string, wallMs: number, signal: AbortSignal | undefined,
+): Promise<InspectResult> {
   let settled = false;
   let stdoutBytes = 0;
   const stdout: Buffer[] = [];
   let stderrChars = 0;
   const startedAt = Date.now();
 
-  return await new Promise<InspectResult>((resolve, reject) => {
+  return new Promise<InspectResult>((resolve, reject) => {
     const settleReject = (failure: InspectionChildFailure): void => {
       if (settled) return;
       settled = true;
@@ -406,14 +474,14 @@ export async function runInspectionChildProcess(
     timer.unref?.();
     const cleanup = (): void => {
       clearTimeout(timer);
-      options.signal?.removeEventListener('abort', onAbort);
+      signal?.removeEventListener('abort', onAbort);
     };
-    if (options.signal) {
-      if (options.signal.aborted) {
+    if (signal) {
+      if (signal.aborted) {
         onAbort();
         return;
       }
-      options.signal.addEventListener('abort', onAbort, { once: true });
+      signal.addEventListener('abort', onAbort, { once: true });
     }
 
     child.stdout.on('data', (chunk: Buffer) => {
@@ -479,7 +547,7 @@ export async function runInspectionChildProcess(
 
     child.stdin.on('error', () => undefined);
     child.stdin.end(serialized);
-  }).finally(() => terminateJobGroup(child.pid));
+  });
 }
 
 function readStdinBounded(maxBytes: number): Promise<string> {

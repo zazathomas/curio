@@ -23,9 +23,10 @@ import type { Artifact, User } from '../db/types.js';
 import { MAX_INSPECTION_CLAIM_TTL_MS } from '../db/repo.js';
 import type { Logger } from '../logger.js';
 import type { PublishedVersionEvent } from './artifacts/types.js';
-import type { PolicyService } from './policy.js';
+import { PolicyService } from './policy.js';
 import { resolveAccess } from './sharing.js';
-import type { InspectionService } from './inspection.js';
+import { assertInspectionActorLive, type InspectionService } from './inspection.js';
+import { reauthorizeInspectionSource, type ResolvedInspectionSource } from './inspectionSources.js';
 
 const INSPECTABLE_SET = new Set<string>(INSPECTABLE_MIME_TYPES);
 
@@ -225,8 +226,10 @@ export class InspectionAutomation {
       }
       // Resolve under the same admission and deadline as manual calls, checking the publication
       // pin before rendering and reauthorizing again immediately before summary storage.
+      let pinned: ResolvedInspectionSource | undefined;
       const combined = await this.deps.inspection.inspect(actor, request, {
         trigger: 'publish',
+        onPinned: (source) => { pinned = source; },
         publication: { artifactId: artifact.id, version: event.version, contentSha256: event.contentSha256 },
       });
       // Claim ownership fence and all viewport summaries commit in one transaction: a stale
@@ -238,7 +241,15 @@ export class InspectionAutomation {
           event.contentSha256,
           claimId,
         );
-        if (!owned) return false;
+        if (!owned || !pinned || claim.claim.expiresAt <= this.now()) return false;
+        const source = pinned;
+        const authorize = async () => {
+          await reauthorizeInspectionSource(actor, source, {
+            repo: tx, policy: new PolicyService(tx, this.deps.config),
+          });
+          await assertInspectionActorLive(actor, tx, this.now());
+        };
+        await authorize();
         for (const result of combined.results) {
           const summary = result.summary;
           if (
@@ -261,6 +272,9 @@ export class InspectionAutomation {
             recordedAt: this.now(),
           });
         }
+        // Postgres upserts can wait on row locks. Roll back both viewports if authority
+        // changed during that wait (SQLite holds BEGIN IMMEDIATE throughout).
+        if (tx.dialect === 'postgres') await authorize();
         return true;
       });
       claimReleased = true;

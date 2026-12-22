@@ -26,6 +26,7 @@ import { createArtifact, grant, signIn, webRequest, type Session } from './suppo
 import type { Actor } from '../src/context.js';
 import {
   buildInspectRenderPackage,
+  buildInspectionSnapshot,
   inspectionCapabilityLimitations,
   INSPECTION_HTML_CSP,
   INSPECTION_OFFLINE_ORIGIN,
@@ -339,10 +340,48 @@ describe('inspection source resolution and authorization', () => {
 });
 
 describe('offline inspection rendering', () => {
-  it('bounds malformed CSS preparation and amplified CSV output under a constrained heap', async () => {
+  it('bounds HTML, CSS, Markdown, deck, JSON and CSV preparation under a constrained heap', async () => {
     const fixture = fileURLToPath(new URL('./inspection-fixtures/preparation.ts', import.meta.url));
     await promisify(execFile)(process.execPath, ['--max-old-space-size=128', '--import', 'tsx', fixture],
       { timeout: 8000, killSignal: 'SIGKILL' });
+  });
+
+  it('formats JSON whitespace only outside strings and escapes HTML', async () => {
+    const data = { empty: [{}, []], value: '雪 " [, } : <&> \\', array: [true, null, 3] };
+    const page = await buildInspectionSnapshot({
+      provenance: { source_kind: 'draft', content_sha256: 'a'.repeat(64) },
+      type: MIME.JSON, content: JSON.stringify(data, null, 4), files: null,
+      title: null, language: null, compiledJs: null, capabilities: [], artifactId: null,
+    }, { theme: 'light', policy: { CAP_STORAGE: false }, assets: {} });
+    expect(page.rendered_html).toContain(JSON.stringify(data, null, 2).replace('<&>', '&lt;&amp;&gt;'));
+  });
+
+  it('neutralizes signed import-map keys and targets while retaining vendor and bundle mappings', async () => {
+    const token = `1700000000.${'X'.repeat(43)}`;
+    const clean = `/assets/clean/${token}`;
+    const missing = `https://server.example/api/v1/render/assets/missing/${token}`;
+    const map = JSON.stringify({
+      imports: { clean, missing, react: '/vendor/react-stack.js', local: '/assets/modules/app.js' },
+      scopes: { [clean]: { missing }, '/local/': { clean } },
+      integrity: { [missing]: 'sha384-invalid', [`//[::1]:3000${clean}`]: 'sha384-invalid' },
+    }).replaceAll('/', '\\/');
+    const page = await buildInspectionSnapshot({
+      provenance: { source_kind: 'draft', content_sha256: 'a'.repeat(64) },
+      type: MIME.HTML, content: null, title: null, language: null, compiledJs: null, capabilities: [], artifactId: null,
+      files: {
+        'index.html': `<script type="importmap">${map}</script><script type="importmap">{"imports":{"x":"${clean}"}}</script>`,
+        'assets/modules/app.js': 'export default 1;',
+      },
+    }, { theme: 'light', policy: { CAP_STORAGE: false }, assets: {
+      clean: { mime: 'image/png', data_base64: 'AQ==', byte_length: 1 },
+    } });
+    expect(JSON.stringify(page)).not.toContain(token);
+    const html = renderHtmlFrom(page);
+    expect(html).toContain('"clean":"data:,"');
+    expect(html).toContain('"missing":"data:,"');
+    expect(html).toContain('"local":"/assets/modules/app.js"');
+    expect(html).toContain('"react":"https://artifact.inspect.invalid/vendor/react-stack.js"');
+    expect(page.files?.['vendor/react-stack.js']).toBeTruthy();
   });
 
   it('rechecks the first clean asset when its scan state changes during a later blob read', async () => {

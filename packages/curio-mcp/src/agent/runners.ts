@@ -161,32 +161,33 @@ function asSpawnError(bin: string, err: Error): RunnerSpawnError {
  */
 export class LfLineSplitter {
   private buffer = '';
-  private readonly maxLineBytes: number;
+  private bytes = 0;
+  overflowed = false;
 
-  private discarding = false;
-
-  // A bounded MCP image result can exceed 4 MiB after base64 encoding and framing.
-  constructor(maxLineBytes = 12 * 1024 * 1024) {
-    this.maxLineBytes = maxLineBytes;
-  }
+  // A terminal event can aggregate several MCP results. Overflow is fatal to the
+  // entire stream: neither a truncated image tail nor a later reply is usable.
+  constructor(private readonly maxLineBytes = 12 * 1024 * 1024) {}
 
   push(chunk: string | Buffer): string[] {
+    if (this.overflowed) return [];
     const text = typeof chunk === 'string' ? chunk : chunk.toString('utf8');
-    this.buffer += text;
     const lines: string[] = [];
-    let newlineIndex = this.buffer.indexOf('\n');
-    while (newlineIndex !== -1) {
-      let line = this.buffer.slice(0, newlineIndex);
-      if (line.endsWith('\r')) line = line.slice(0, -1);
-      if (!this.discarding && Buffer.byteLength(line) <= this.maxLineBytes) lines.push(line);
-      this.discarding = false;
-      this.buffer = this.buffer.slice(newlineIndex + 1);
-      newlineIndex = this.buffer.indexOf('\n');
-    }
-    if (this.discarding || Buffer.byteLength(this.buffer, 'utf8') > this.maxLineBytes) {
-      // Never let a truncated JSON tail (possibly image data) become a plain-text reply.
-      this.discarding = true;
+    let start = 0;
+    while (start < text.length) {
+      const end = text.indexOf('\n', start);
+      const part = text.slice(start, end === -1 ? undefined : end);
+      this.bytes += Buffer.byteLength(part);
+      if (this.bytes > this.maxLineBytes) {
+        this.overflowed = true;
+        this.buffer = '';
+        return [];
+      }
+      this.buffer += part;
+      if (end === -1) break;
+      lines.push(this.buffer.endsWith('\r') ? this.buffer.slice(0, -1) : this.buffer);
       this.buffer = '';
+      this.bytes = 0;
+      start = end + 1;
     }
     return lines;
   }
@@ -196,6 +197,7 @@ export class LfLineSplitter {
     let line = this.buffer;
     if (line.endsWith('\r')) line = line.slice(0, -1);
     this.buffer = '';
+    this.bytes = 0;
     return [line];
   }
 }
@@ -205,16 +207,19 @@ class BoundedText {
   private text = '';
   private bytes = 0;
 
+  truncated = false;
+
   constructor(private readonly maxBytes: number) {}
 
   append(chunk: string): void {
-    if (!chunk || this.bytes >= this.maxBytes) return;
+    if (!chunk) return;
     const chunkBytes = Buffer.byteLength(chunk, 'utf8');
     if (this.bytes + chunkBytes <= this.maxBytes) {
       this.text += chunk;
       this.bytes += chunkBytes;
       return;
     }
+    this.truncated = true;
     const remaining = this.maxBytes - this.bytes;
     if (remaining <= 0) return;
     const sliced = Buffer.from(chunk, 'utf8').subarray(0, remaining).toString('utf8');
@@ -282,18 +287,49 @@ function safeToolName(value: unknown): string | undefined {
   return /^[A-Za-z0-9_.:-]{1,64}$/.test(name) ? name : undefined;
 }
 
+function isInspectionTool(name: unknown): boolean {
+  return typeof name === 'string' && /(?:^|[.:/_-])curio_inspect$/.test(name);
+}
+
+// Text-only clients may retain just the MCP metadata/labels, not the image blocks.
+const inspectionLabel = /"type"\s*:\s*"inspection_(?:image|result)"/;
+const imageSyntax = /data:image\/|"type"\s*:\s*"image"|"mime(?:_?type)?"\s*:\s*"image\/|"data_base64"\s*:/i;
+
 /** Follow protocol content, not arbitrary tool arguments. For raw JSON fallback check every field. */
-function containsImage(value: unknown, raw = false, depth = 0): boolean {
-  if (raw && typeof value === 'string') return /^data:image\//i.test(value);
+function needsVisualNotice(value: unknown, raw = false, depth = 0): boolean {
+  if (typeof value === 'string') return inspectionLabel.test(value) || imageSyntax.test(value);
   if (!value || typeof value !== 'object') return false;
   if (depth > 8) return raw; // Never echo a wrapper we cannot fully inspect.
-  if (Array.isArray(value)) return value.some((part) => containsImage(part, raw, depth + 1));
+  if (Array.isArray(value)) return value.some((part) => needsVisualNotice(part, raw, depth + 1));
   const block = asRecord(value);
   if (!block) return false;
   if (raw && 'data_base64' in block) return true;
+  if (isInspectionTool(block.toolName ?? block.tool ?? block.name) ||
+      block.type === 'inspection_image' || block.type === 'inspection_result' ||
+      (block.visual_judgment === 'required' && block.status === 'ok')) return true;
   if (block.type === 'image' || asString(block.mime ?? block.mimeType ?? block.mime_type)?.startsWith('image/')) return true;
-  const keys = raw ? Object.keys(block) : ['content', 'result', 'output', 'attachments', 'state', 'rawOutput'];
-  return keys.some((key) => containsImage(block[key], raw, depth + 1));
+  const keys = raw ? Object.keys(block) : ['content', 'result', 'output', 'attachments', 'state', 'rawOutput', 'structuredContent', 'text'];
+  return keys.some((key) => needsVisualNotice(block[key], raw, depth + 1));
+}
+
+/** Inspect the entire bounded fallback, not individual lines of pretty-printed JSON.
+ * If an envelope is incomplete, even a data field before its MIME/type is unsafe. */
+function wrapperReply(output: BoundedText): string {
+  const text = output.value().trim();
+  if (imageSyntax.test(text) || inspectionLabel.test(text)) return TEXT_ONLY_VISUAL_NOTICE;
+  const start = text.search(/\{|\[/);
+  const dataField = text.search(/"data"\s*:/);
+  if (dataField >= 0 && (start < 0 || dataField < start)) return TEXT_ONLY_VISUAL_NOTICE;
+  if (start >= 0) {
+    if (output.truncated) return TEXT_ONLY_VISUAL_NOTICE;
+    try {
+      // Allow an ordinary JSON example after prose in an explicitly plain-text run.
+      if (needsVisualNotice(JSON.parse(text.slice(start)), true)) return TEXT_ONLY_VISUAL_NOTICE;
+    } catch {
+      if (dataField >= 0) return TEXT_ONLY_VISUAL_NOTICE;
+    }
+  }
+  return text;
 }
 
 /** Per-run tool-call accounting shared by the streaming adapters. */
@@ -306,11 +342,11 @@ class RunStats {
   private omittedImage = false;
 
   observeResult = (result: unknown): void => {
-    this.omittedImage ||= containsImage(result);
+    this.omittedImage ||= needsVisualNotice(result);
   };
 
   allowWrapper(value: unknown): boolean {
-    if (!containsImage(value, true)) return true;
+    if (!needsVisualNotice(value, true)) return true;
     this.omittedImage = true;
     return false;
   }
@@ -325,6 +361,7 @@ class RunStats {
   /** Returns false when the step duplicates the previous one (retry loops do not flood the feed). */
   start(toolCallId: unknown, toolName: unknown, detail: string | undefined): boolean {
     this.stepCount += 1;
+    this.omittedImage ||= isInspectionTool(toolName);
     if (typeof toolCallId === 'string' && typeof toolName === 'string') this.toolNames.set(toolCallId, toolName);
     if (detail !== undefined && detail === this.lastDetail) return false;
     this.lastDetail = detail;
@@ -499,6 +536,24 @@ function terminateChild(child: ChildProcess, graceMs = KILL_GRACE_MS): void {
   timer.unref?.();
 }
 
+function eventOverflow(bin: string): RunnerExitError {
+  return new RunnerExitError(bin, null, null, 'Runner event exceeded the size limit; visual verification unavailable.');
+}
+
+/** One-shot streaming adapters must stop even if the lost event was the only terminal message. */
+function readRunnerLines(child: ChildProcess, bin: string, handle: (line: string) => void, fail: (error: RunnerExitError) => void) {
+  const splitter = new LfLineSplitter();
+  child.stdout?.on('data', (chunk: Buffer) => {
+    if (splitter.overflowed) return;
+    for (const line of splitter.push(chunk)) handle(line);
+    if (splitter.overflowed) {
+      terminateChild(child);
+      fail(eventOverflow(bin));
+    }
+  });
+  return () => { for (const line of splitter.flush()) handle(line); };
+}
+
 function writeJsonLine(child: ChildProcess, payload: unknown): boolean {
   if (!child.stdin || child.stdin.destroyed || !child.stdin.writable) return false;
   try {
@@ -566,12 +621,17 @@ export function parsePiRpcLine(
   try {
     parsed = JSON.parse(trimmed);
   } catch {
+    // Keep multiline wrappers intact for whole-output filtering. A truncated RPC
+    // image event following a separate benign answer still needs a disclosure.
+    if (/^\{\s*"type"\s*:\s*"tool_/.test(trimmed) && (imageSyntax.test(trimmed) || inspectionLabel.test(trimmed))) {
+      observeResult?.(trimmed);
+    } else onWrapperLine?.(line);
     return { kind: 'ignore' };
   }
   const obj = asRecord(parsed);
   const type = asString(obj?.type);
-  // One-shot wrappers may print an ordinary JSON answer. Never copy RPC envelopes,
-  // unparseable lines or nested image blocks into the clean-exit fallback.
+  // One-shot wrappers may print an ordinary JSON answer. Never copy RPC envelopes
+  // or nested image blocks into the clean-exit fallback.
   if (!obj || !type || !/^(?:response$|agent_|turn_|message_|tool_|auto_|extension_)/.test(type)) {
     if (obj?.jsonrpc) observeResult?.(obj);
     else onWrapperLine?.(line, parsed);
@@ -603,7 +663,7 @@ export function parsePiRpcLine(
   if (type === 'tool_result') observeResult?.(obj);
   if (type === 'tool_execution_update') observeResult?.(obj.partialResult);
   if (type === 'tool_execution_end') {
-    observeResult?.(obj.result);
+    observeResult?.(obj);
     if (obj.isError !== true) return { kind: 'ignore' };
     return { kind: 'tool_failed', toolCallId: asString(obj.toolCallId), toolName: asString(obj.toolName) };
   }
@@ -930,6 +990,10 @@ class PiRpcWorker {
       return;
     }
     for (const line of this.splitter.push(chunk)) this.handleLine(turn, line);
+    if (this.splitter.overflowed) {
+      this.evict();
+      this.rejectTurn(turn, eventOverflow(turn.options.bin ?? 'pi'));
+    }
   }
 
   private handleLine(turn: PiRpcTurn, line: string): void {
@@ -1094,7 +1158,7 @@ class PiRpcWorker {
     const errText = turn.stderrBuf.value().trim();
     if (code === 0) {
       // A wrapper binary that never spoke RPC but exited cleanly: treat plain stdout as the reply.
-      const reply = turn.sawRpcOutput ? turn.lastAssistantText || turn.deltaText.value() : turn.rawStdout.value();
+      const reply = turn.sawRpcOutput ? turn.lastAssistantText || turn.deltaText.value() : wrapperReply(turn.rawStdout);
       turn.completed = true;
       this.turn = null;
       turn.resolve(this.buildResult(turn, reply));
@@ -1267,7 +1331,7 @@ async function runPiPrintFallback(options: RunnerRunOptions): Promise<RunnerResu
       cleanup();
       if (code === 0) {
         recordSession(options.state, options.slug, sessionId);
-        resolve({ replyText: stdoutBuf.value().trim(), sessionId, stepCount: 0 });
+        resolve({ replyText: wrapperReply(stdoutBuf), sessionId, stepCount: 0 });
       } else {
         reject(new RunnerExitError(bin, code, signal, stderrBuf.value().trim()));
       }
@@ -1415,7 +1479,6 @@ function runClaudeOnce(options: RunnerRunOptions, forceResume: boolean): Promise
           detached: process.platform !== 'win32',
         });
 
-        const splitter = new LfLineSplitter();
         const stderrBuf = new BoundedText(Math.min(maxOutputBytes, 64 * 1024));
         const fallbackRaw = new BoundedText(maxOutputBytes);
         const stats = new RunStats();
@@ -1474,8 +1537,10 @@ function runClaudeOnce(options: RunnerRunOptions, forceResume: boolean): Promise
         };
 
         options.onProgress?.({ phase: 'thinking' });
-        child.stdout?.on('data', (chunk: Buffer) => {
-          for (const line of splitter.push(chunk)) handleLine(line);
+        const flush = readRunnerLines(child, bin, handleLine, (err) => {
+          settled = true;
+          cleanup();
+          reject(err);
         });
         child.stderr?.on('data', (chunk: Buffer) => stderrBuf.append(chunk.toString('utf8')));
         child.on('error', (err) => {
@@ -1488,10 +1553,10 @@ function runClaudeOnce(options: RunnerRunOptions, forceResume: boolean): Promise
           if (settled) return;
           settled = true;
           cleanup();
-          for (const line of splitter.flush()) handleLine(line);
+          flush();
           if (code === 0 && !resultIsError) {
             recordSession(options.state, options.slug, sessionId);
-            const finalText = (resultText ?? assistantText) || fallbackRaw.value();
+            const finalText = (resultText ?? assistantText) || wrapperReply(fallbackRaw);
             const totalUsage = usage.resolve();
             resolve({
               replyText: stats.reply(finalText),
@@ -1638,7 +1703,6 @@ export function createCodexRunner(): RunnerAdapter {
           detached: process.platform !== 'win32',
         });
 
-        const splitter = new LfLineSplitter();
         const stderrBuf = new BoundedText(Math.min(maxOutputBytes, 64 * 1024));
         const fallbackRaw = new BoundedText(maxOutputBytes);
         const stats = new RunStats();
@@ -1692,8 +1756,10 @@ export function createCodexRunner(): RunnerAdapter {
         };
 
         options.onProgress?.({ phase: 'thinking' });
-        child.stdout?.on('data', (chunk: Buffer) => {
-          for (const line of splitter.push(chunk)) handleLine(line);
+        const flush = readRunnerLines(child, bin, handleLine, (err) => {
+          settled = true;
+          cleanup();
+          reject(err);
         });
         child.stderr?.on('data', (chunk: Buffer) => stderrBuf.append(chunk.toString('utf8')));
         child.on('error', (err) => {
@@ -1706,10 +1772,10 @@ export function createCodexRunner(): RunnerAdapter {
           if (settled) return;
           settled = true;
           cleanup();
-          for (const line of splitter.flush()) handleLine(line);
+          flush();
           if (code === 0 && !jsonError) {
             recordSession(options.state, options.slug, threadId);
-            const finalText = lastMessage || fallbackRaw.value();
+            const finalText = lastMessage || wrapperReply(fallbackRaw);
             const totalUsage = usage.resolve();
             resolve({
               replyText: stats.reply(finalText),
@@ -1731,6 +1797,11 @@ export function createCodexRunner(): RunnerAdapter {
  * 4. opencode runner (`opencode run [--session <id>] [--attach <url>]`)
  * ========================================================================== */
 
+function opencodeFormat(extra: readonly string[]): string | undefined {
+  const index = extra.findIndex(arg => arg === '--format' || arg.startsWith('--format='));
+  return extra[index] === '--format' ? extra[index + 1] : extra[index]?.slice('--format='.length);
+}
+
 export function buildOpencodeArgs(
   options: Pick<RunnerRunOptions, 'slug' | 'prompt' | 'model' | 'system' | 'extraArgs' | 'attachUrl' | 'state'>,
 ): string[] {
@@ -1741,7 +1812,7 @@ export function buildOpencodeArgs(
   if (options.attachUrl?.trim()) args.push('--attach', options.attachUrl.trim());
   if (options.model?.trim()) args.push('--model', options.model.trim());
   const extra = options.extraArgs ?? [];
-  if (!extra.includes('--format')) {
+  if (opencodeFormat(extra) === undefined) {
     args.push('--format', 'json');
   }
   if (extra.length > 0) args.push(...extra);
@@ -1808,6 +1879,7 @@ export function createOpencodeRunner(): RunnerAdapter {
     run(options: RunnerRunOptions): Promise<RunnerResult> {
       const bin = options.bin ?? 'opencode';
       const args = buildOpencodeArgs(options);
+      const jsonMode = (opencodeFormat(options.extraArgs ?? []) ?? 'json') === 'json';
       const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
       const maxOutputBytes = options.maxOutputBytes ?? DEFAULT_MAX_OUTPUT_BYTES;
 
@@ -1823,7 +1895,6 @@ export function createOpencodeRunner(): RunnerAdapter {
           detached: process.platform !== 'win32',
         });
 
-        const splitter = new LfLineSplitter();
         const jsonText = new BoundedText(maxOutputBytes);
         const rawText = new BoundedText(maxOutputBytes);
         const stderrBuf = new BoundedText(Math.min(maxOutputBytes, 64 * 1024));
@@ -1857,6 +1928,10 @@ export function createOpencodeRunner(): RunnerAdapter {
         options.signal?.addEventListener('abort', onAbort, { once: true });
 
         const handleLine = (line: string): void => {
+          if (!jsonMode) {
+            rawText.append(`${line}\n`);
+            return;
+          }
           const ev = parseOpencodeLine(line, stats.observeResult);
           if (ev.kind === 'raw_text') {
             rawText.append(`${ev.text}\n`);
@@ -1881,8 +1956,10 @@ export function createOpencodeRunner(): RunnerAdapter {
         };
 
         options.onProgress?.({ phase: 'thinking' });
-        child.stdout?.on('data', (chunk: Buffer) => {
-          for (const line of splitter.push(chunk)) handleLine(line);
+        const flush = readRunnerLines(child, bin, handleLine, (err) => {
+          settled = true;
+          cleanup();
+          reject(err);
         });
         child.stderr?.on('data', (chunk: Buffer) => stderrBuf.append(chunk.toString('utf8')));
         child.on('error', (err) => {
@@ -1895,10 +1972,10 @@ export function createOpencodeRunner(): RunnerAdapter {
           if (settled) return;
           settled = true;
           cleanup();
-          for (const line of splitter.flush()) handleLine(line);
+          flush();
           if (code === 0 && !jsonError) {
             recordSession(options.state, options.slug, sessionId);
-            const finalText = sawJson ? jsonText.value() || rawText.value() : rawText.value();
+            const finalText = (sawJson && jsonText.value()) || wrapperReply(rawText);
             const totalUsage = usage.resolve();
             resolve({
               replyText: stats.reply(finalText),
@@ -2076,7 +2153,6 @@ export function createAcpRunner(): RunnerAdapter {
           detached: process.platform !== 'win32',
         });
 
-        const splitter = new LfLineSplitter();
         const replyBuf = new BoundedText(maxOutputBytes);
         const stats = new RunStats();
         const stderrBuf = new BoundedText(Math.min(maxOutputBytes, 64 * 1024));
@@ -2187,14 +2263,12 @@ export function createAcpRunner(): RunnerAdapter {
           }
         };
 
-        child.stdout?.on('data', (chunk: Buffer) => {
-          for (const line of splitter.push(chunk)) handleLine(line);
-        });
+        const flush = readRunnerLines(child, bin, handleLine, finishReject);
         child.stderr?.on('data', (chunk: Buffer) => stderrBuf.append(chunk.toString('utf8')));
         child.on('error', (err) => finishReject(asSpawnError(bin, err)));
         child.on('close', (code, signal) => {
           if (settled) return;
-          for (const line of splitter.flush()) handleLine(line);
+          flush();
           if (settled) return;
           if (acpSettledResult) {
             finishResolve(acpSettledResult);

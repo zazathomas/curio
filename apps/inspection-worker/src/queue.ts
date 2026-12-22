@@ -12,17 +12,21 @@
  * (see child.ts) with a wall deadline and mandatory descendant cleanup.
  */
 
+import { createHash } from 'node:crypto';
 import { constants as fsConstants } from 'node:fs';
-import { lstat, open, readdir, rename, unlink } from 'node:fs/promises';
+import { link, lstat, open, readdir, rename, unlink } from 'node:fs/promises';
 import path from 'node:path';
 import { CompactEncrypt, importJWK } from 'jose';
 import { z } from 'zod';
 import {
   INSPECTION_QUEUE_ENTRY,
+  MAX_INSPECTION_SEALED_RESULT_BYTES,
+  hashInspectionFiles,
   openInspectionQueueDirs,
   readInspectionFile,
   inspectRenderPackageSchema,
   inspectResultSchema,
+  type InspectRenderSnapshot,
   type InspectResult,
 } from '@curio/shared';
 import {
@@ -31,6 +35,7 @@ import {
   MAX_INSPECTION_JOB_BYTES,
   MAX_INSPECTION_RESULT_BYTES,
   failureResultForJob,
+  recoverInspectionWorkspaces,
   runInspectionChildProcess,
   syntheticFailureResult,
   validateInspectionResultImages,
@@ -212,16 +217,12 @@ async function sweepDir(dir: string, maxAgeMs: number): Promise<QueueRetention> 
       continue;
     }
     if (!info.isFile()) continue;
-    if (name.includes(TEMP_SUFFIX) || name.startsWith('.')) {
-      if (info.mtimeMs < cutoff) await safeUnlink(full);
-      continue;
-    }
     if (info.mtimeMs < cutoff) {
       await safeUnlink(full);
       continue;
     }
-    jobs += 1;
     bytes += info.size;
+    if (!name.startsWith('.')) jobs += 1;
   }
   return { jobs, bytes };
 }
@@ -258,8 +259,28 @@ class JobLoadError extends Error {
 const coordinate = z.string().regex(/^[A-Za-z0-9_-]{43}$/);
 const queuedJob = z.object({
   job: inspectRenderPackageSchema,
+  job_sha256: z.string().regex(/^[a-f0-9]{64}$/),
   result_key: z.object({ kty: z.literal('EC'), crv: z.literal('P-256'), x: coordinate, y: coordinate }).strict(),
 }).strict();
+
+function sha256(value: string | Buffer): string {
+  return createHash('sha256').update(value).digest('hex');
+}
+
+function matchesSnapshot(snapshot: InspectRenderSnapshot): boolean {
+  const { provenance, rendered_html, files, content, assets } = snapshot;
+  if (files) {
+    if (hashInspectionFiles(files) !== provenance.rendered_sha256) return false;
+  } else if (rendered_html != null) {
+    if (sha256(rendered_html) !== provenance.rendered_sha256) return false;
+  } else {
+    // Raw source follows the same domain separation as Curio's contentSha256.
+    if (content == null || sha256(`single\n${content}`) !== provenance.content_sha256) return false;
+    if (provenance.rendered_sha256 && sha256(content) !== provenance.rendered_sha256) return false;
+  }
+  return Object.values(assets ?? {}).every((asset) =>
+    sha256(Buffer.from(asset.data_base64, 'base64')) === asset.sha256);
+}
 
 async function loadJobFile(processingPath: string, stem: string) {
   let buffer: Buffer;
@@ -326,8 +347,17 @@ async function loadJobFile(processingPath: string, stem: string) {
       details: { reason: 'invalid_payload' },
     });
   }
-  const key = await importJWK(parsed.data.result_key, 'ECDH-ES');
-  return { job: parsed.data.job, key };
+  const { job, result_key } = parsed.data;
+  const digest = sha256(JSON.stringify(job));
+  if (digest !== parsed.data.job_sha256 || !matchesSnapshot(job.source) ||
+      (job.compare_source && !matchesSnapshot(job.compare_source))) {
+    throw new JobLoadError({
+      code: 'invalid_job', category: 'validation', message: 'Inspection package digest mismatch.',
+      details: { reason: 'invalid_payload' },
+    });
+  }
+  const key = await importJWK(result_key, 'ECDH-ES');
+  return { job, key, digest };
 }
 
 function failureFromQueueError(error: unknown): InspectionChildFailureInit {
@@ -396,6 +426,7 @@ async function writeResult(
   dirs: PinnedQueue,
   jobId: string,
   result: InspectResult,
+  digest: string,
   key: Awaited<ReturnType<typeof importJWK>>,
   ownsClaim: () => Promise<boolean>,
 ): Promise<void> {
@@ -405,7 +436,10 @@ async function writeResult(
     throw new QueueFileError('payload_too_large', 'Inspection result exceeds the configured byte limit.');
   }
   const sealed = await new CompactEncrypt(Buffer.from(serialized))
-    .setProtectedHeader({ alg: 'ECDH-ES', enc: 'A256GCM', kid: jobId }).encrypt(key);
+    .setProtectedHeader({ alg: 'ECDH-ES', enc: 'A256GCM', kid: jobId, job_sha256: digest }).encrypt(key);
+  if (sealed.length > MAX_INSPECTION_SEALED_RESULT_BYTES) {
+    throw new QueueFileError('payload_too_large', 'Sealed inspection reply exceeds its reservation.');
+  }
   await writeAtomicPrivateFile(dirs, resultFileName(jobId), sealed, ownsClaim);
 }
 
@@ -479,6 +513,13 @@ export async function runInspectionQueue(options: RunInspectionQueueOptions): Pr
     }, 50);
     const startedAt = Date.now();
     try {
+      // A replay may have waited in the inbox until the original finished.
+      try {
+        await lstat(safeQueuePath(dirs.outbox, resultFileName(stem)));
+        return;
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+      }
       let loaded: Awaited<ReturnType<typeof loadJobFile>>;
       try {
         loaded = await loadJobFile(processingPath, stem);
@@ -495,8 +536,8 @@ export async function runInspectionQueue(options: RunInspectionQueueOptions): Pr
         return;
       }
 
-      const { job, key } = loaded;
-      const publish = (result: InspectResult) => writeResult(dirs, stem, result, key, ownsClaim);
+      const { job, key, digest } = loaded;
+      const publish = (result: InspectResult) => writeResult(dirs, stem, result, digest, key, ownsClaim);
       if (!(await ownsClaim())) return;
       if (controller.signal.aborted) {
         const failure: InspectionChildFailureInit = {
@@ -571,6 +612,7 @@ export async function runInspectionQueue(options: RunInspectionQueueOptions): Pr
       await dirs.check();
       if (Date.now() - lastSweepAt >= Math.min(60_000, Math.max(50, staleMs))) {
         lastSweepAt = Date.now();
+        await recoverInspectionWorkspaces();
         await queueRetention(dirs, staleMs).catch(() => undefined);
       }
 
@@ -615,15 +657,18 @@ export async function runInspectionQueue(options: RunInspectionQueueOptions): Pr
             await safeUnlink(inboxPath).catch(() => undefined);
             continue;
           }
-          // Claim oversized regular files too, to record a bounded rejection.
+          // link is atomic and no-replace across consumers. Drop the inbox name
+          // before the single-link ownership and bounded read checks below.
           try {
-            await rename(inboxPath, processingPath);
+            await link(inboxPath, processingPath);
           } catch (error) {
             const code = (error as NodeJS.ErrnoException).code;
             if (code === 'ENOENT') continue;
-            if (code === 'EEXIST' || code === 'EPERM' || code === 'EXDEV') continue;
-            throw error;
+            if (code !== 'EEXIST') throw error;
+            await safeUnlink(inboxPath);
+            continue;
           }
+          await safeUnlink(inboxPath);
           const controller = new AbortController();
           if (stopping) controller.abort();
           controllers.set(stem, controller);

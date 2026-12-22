@@ -22,7 +22,7 @@ import { InspectionService, type InspectionQueueLike } from '../src/services/ins
 import { InspectionAutomation } from '../src/services/inspectionAutomation.js';
 import { inspectionFailureResult } from '../src/services/inspectionQueue.js';
 import { createHarness, type Harness } from './helpers.js';
-import { createArtifact, grant, signIn, webRequest, type Session } from './support.js';
+import { createArtifact, grant, mintToken, signIn, webRequest, type Session } from './support.js';
 
 let harness: Harness | undefined;
 afterEach(async () => {
@@ -37,6 +37,8 @@ async function png(width: number, height: number) {
 }
 const desktop = await png(1280, 800);
 const mobile = await png(390, 844);
+const desktopComposite = await png(3852, 826);
+const mobileComposite = await png(1182, 870);
 const PNG_BASE64 = desktop.data_base64;
 const PNG_BYTES = desktop.byte_length;
 
@@ -113,7 +115,7 @@ function successResultFor(job: InspectRenderPackage, image = job.options.viewpor
         base_content_sha256: job.source.provenance.content_sha256,
         compare_content_sha256: compare.content_sha256,
         pixel_diff_count: 0,
-        total_pixels: 100,
+        total_pixels: image.width * image.height,
         diff_ratio: 0,
         changed: false,
         thresholds: {
@@ -142,6 +144,11 @@ function successResultFor(job: InspectRenderPackage, image = job.options.viewpor
     theme: job.options.theme,
     ...(job.options.slide !== undefined ? { slide: job.options.slide } : {}),
   };
+  const captures: InspectCapture[] = [capture];
+  if (comparison) {
+    const composite = job.options.viewport === 'mobile' ? mobileComposite : desktopComposite;
+    captures.push({ ...capture, ...composite, id: 'comparison', kind: 'comparison' });
+  }
   const summary = buildInspectSummary({
     job_id: job.job_id,
     provenance,
@@ -150,8 +157,8 @@ function successResultFor(job: InspectRenderPackage, image = job.options.viewpor
     viewport: job.options.viewport,
     theme: job.options.theme,
     ...(job.options.slide !== undefined ? { slide: job.options.slide } : {}),
-    capture_count: 1,
-    capture_bytes: image.byte_length,
+    capture_count: captures.length,
+    capture_bytes: captures.reduce((sum, item) => sum + item.byte_length, 0),
     step_count: job.options.steps.length,
     elapsed_ms: 12,
     diagnostics: diag,
@@ -162,7 +169,7 @@ function successResultFor(job: InspectRenderPackage, image = job.options.viewpor
     elapsed_ms: 12,
     provenance,
     ...(comparison ? { comparison } : {}),
-    captures: [capture],
+    captures,
     diagnostics: diag,
     visual_judgment: 'required',
     summary,
@@ -335,6 +342,47 @@ describe('manual inspection service', () => {
     await harness.repo.revokeGrant(id, viewer.email, Date.now());
     resume.resolve();
     await expect(pending).rejects.toMatchObject({ status: 403, code: 'access_denied' });
+  });
+
+  it.each(['disabled proposal', 'unsupported diagram'])('withholds %s pins on revocation during audit', async (scenario) => {
+    const disabled = scenario === 'disabled proposal';
+    harness = await createHarness({ env: { INSPECTION_ENABLED: String(!disabled) } });
+    const owner = await signIn(harness, 'unavailable-owner@example.com');
+    const viewer = await signIn(harness, 'unavailable-viewer@example.com');
+    const { slug, id } = await createArtifact(harness, owner, disabled ? {} : {
+      type: MIME.EXCALIDRAW, content: JSON.stringify({ type: 'excalidraw', elements: [
+        { id: 'edge', type: 'arrow', x: 0, y: 0, width: 120, height: 120 },
+      ] }),
+    });
+    await grant(harness, id, viewer.email, 'viewer');
+    const scopes = ['curio:inspect', 'curio:read'];
+    await mintToken(harness, owner.userId, scopes);
+    const tokenId = (await harness.repo.listTokens(owner.userId))[0]!.id;
+    const actor = disabled ? agentActor(owner, scopes, { tokenId }) : webActor(viewer);
+    let source: Record<string, unknown> = { kind: 'artifact', artifact: slug };
+    if (disabled) {
+      const staged = await webRequest(harness, owner, `/api/v1/artifacts/${slug}/proposals`, {
+        method: 'POST', body: { content: '# staged', title: 'Staged' },
+      });
+      source = { kind: 'proposal', artifact: slug, proposal_id: (staged.body as { proposal: { id: string } }).proposal.id };
+    }
+    const record = audit.recordAudit;
+    const entered = deferred();
+    const resume = deferred();
+    vi.spyOn(audit, 'recordAudit').mockImplementationOnce(async (repo, input) => {
+      expect(input.details).toMatchObject({ status: 'unavailable' });
+      entered.resolve();
+      await resume.promise;
+      return record(repo, input);
+    });
+    const queue = new FakeQueue();
+    const pending = makeService(harness, queue).inspect(actor, { source, viewports: ['desktop'] });
+    await entered.promise;
+    if (disabled) await harness.repo.revokeToken(owner.userId, tokenId, Date.now());
+    else await harness.repo.revokeGrant(id, viewer.email, Date.now());
+    resume.resolve();
+    await expect(pending).rejects.toMatchObject({ status: 403, code: 'access_denied' });
+    expect(queue.calls).toHaveLength(0);
   });
 
   it('rejects CSV table expansion before dispatch and preserves quoted UTF-8 cells', async () => {
@@ -619,12 +667,25 @@ describe('manual inspection service', () => {
       ...requestBase, viewports: [{ width: 800, height: 600, device_scale_factor: 2 }],
     })).rejects.toMatchObject({ code: 'inspection_result_invalid' });
 
-    // A metrics-only result cannot stand in for the requested comparison composite.
-    queue.handler = (job) => successResultFor(job);
+    // Internally consistent mobile metrics still cannot describe a desktop job.
+    queue.handler = (job) => successResultFor({ ...job, options: { ...job.options, viewport: 'mobile' } });
     await expect(service.inspect(actor, { ...requestBase, compare_version: 1 })).rejects.toMatchObject({
+      status: 502, code: 'inspection_result_invalid',
+    });
+
+    const comparisonRequest = { ...requestBase, compare_version: 1 };
+    queue.handler = (job) => successResultFor(job);
+    await expect(service.inspect(actor, comparisonRequest)).resolves.toMatchObject({ status: 'ok', capture_count: 2 });
+    // A metrics-only result cannot stand in for the requested comparison composite.
+    tamper((result) => {
+      result.captures.pop();
+      result.summary.capture_count = 1;
+      result.summary.capture_bytes = result.captures[0]!.byte_length;
+    });
+    await expect(service.inspect(actor, comparisonRequest)).rejects.toMatchObject({
       code: 'inspection_result_invalid',
     });
-    const composite = await png(3852, 826);
+    const composite = desktopComposite;
     tamper((result) => {
       Object.assign(result.captures[0]!, composite, { kind: 'comparison' });
       result.summary.capture_bytes = composite.byte_length;
@@ -634,23 +695,20 @@ describe('manual inspection service', () => {
       result.comparison!.thresholds.max_diff_ratio = 0.5;
       result.summary.comparison!.max_diff_ratio = 0.5;
     });
-    await expect(service.inspect(actor, { ...requestBase, compare_version: 1 })).rejects.toMatchObject({
+    await expect(service.inspect(actor, comparisonRequest)).rejects.toMatchObject({
       code: 'inspection_result_invalid',
     });
 
+    const reverse = { source: { kind: 'artifact', artifact: slug, version: 1 }, compare_version: 2, viewports: ['desktop'] };
+    queue.handler = (job) => successResultFor(job);
+    await expect(service.inspect(actor, reverse)).resolves.toMatchObject({ status: 'ok', capture_count: 2 });
     tamper((result) => {
       if (!result.comparison) throw new Error('expected comparison fixture');
       result.provenance = { ...result.provenance, compare_content_sha256: 'c'.repeat(64) };
       result.summary = { ...result.summary, compare_content_sha256: 'c'.repeat(64) };
       result.comparison = { ...result.comparison, compare_content_sha256: 'c'.repeat(64) };
     });
-    await expect(
-      service.inspect(actor, {
-        source: { kind: 'artifact', artifact: slug, version: 1 },
-        compare_version: 2,
-        viewports: ['desktop'],
-      }),
-    ).rejects.toMatchObject({ status: 502, code: 'inspection_result_invalid' });
+    await expect(service.inspect(actor, reverse)).rejects.toMatchObject({ status: 502, code: 'inspection_result_invalid' });
   });
 
   it('admits and times draft preparation before packaging and releases capacity on failure', async () => {
@@ -875,6 +933,43 @@ describe('manual inspection service', () => {
 });
 
 describe('automatic post-publish inspection', () => {
+  it('rechecks the publisher in the summary transaction and releases the claim on revocation', async () => {
+    harness = await createHarness({ env: {
+      INSPECTION_ENABLED: 'true', INSPECTION_AUTO_PUBLISH: 'true', INSPECTION_STORE_SUMMARIES: 'true',
+    } });
+    const { repo, artifacts } = harness.curio.deps;
+    artifacts.setPublishObserver(() => {});
+    const owner = await signIn(harness, 'commit-owner@example.com');
+    const editor = await signIn(harness, 'commit-editor@example.com');
+    const { id, slug } = await createArtifact(harness, owner);
+    await grant(harness, id, editor.email, 'editor');
+    const { contentSha256 } = (await repo.findVersion(id, 1))!;
+    const inspection = makeService(harness, new FakeQueue());
+    const automation = new InspectionAutomation({ ...harness.curio.deps, inspection });
+    const entered = deferred();
+    const resume = deferred();
+    const inspect = inspection.inspect.bind(inspection);
+    vi.spyOn(inspection, 'inspect').mockImplementationOnce(async (...args) => {
+      const result = await inspect(...args);
+      const transaction = repo.transaction.bind(repo);
+      vi.spyOn(repo, 'transaction').mockImplementationOnce(async (fn, options) => {
+        entered.resolve();
+        await resume.promise;
+        return transaction(fn, options);
+      });
+      return result;
+    });
+    automation.schedule({ artifactId: id, slug, version: 1, contentSha256, actor: webActor(editor) });
+    await entered.promise;
+    await repo.revokeGrant(id, editor.email, Date.now());
+    resume.resolve();
+    await waitFor(() => automation.backlog() === 0);
+    expect(await repo.listInspectionSummaries(id, { version: 1 })).toEqual([]);
+    const now = Date.now();
+    expect(await repo.acquireInspectionClaim({ artifactId: id, version: 1, contentSha256,
+      trigger: 'publish', now, expiresAt: now + 1000 })).toMatchObject({ outcome: 'claimed' });
+  });
+
   it('never redirects an identified publication to a replacement with the same slug and digest', async () => {
     harness = await createHarness({ env: {
       INSPECTION_ENABLED: 'true', INSPECTION_AUTO_PUBLISH: 'true', INSPECTION_STORE_SUMMARIES: 'true',

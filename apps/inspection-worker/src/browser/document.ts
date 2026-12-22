@@ -8,6 +8,7 @@ import {
   MIME,
   inspectionSceneBounds,
   inspectionSceneElements,
+  inspectionSceneStyle,
   parseCsvRows,
   splitSlides,
   type InspectOptions,
@@ -145,15 +146,15 @@ function renderExcalidraw(content: string, title: string | null | undefined): st
       const h = Math.max(0, finite(el.height));
       const stroke = typeof el.strokeColor === 'string' ? el.strokeColor : '#1e293b';
       const fill = typeof el.backgroundColor === 'string' && el.backgroundColor !== 'transparent' ? el.backgroundColor : 'none';
-      const common = `stroke="${escapeHtml(stroke)}" stroke-width="2" fill="${escapeHtml(fill)}"`;
+      const { opacity, strokeWidth, fontSize } = inspectionSceneStyle(el);
+      const common = `stroke="${escapeHtml(stroke)}" stroke-width="${strokeWidth}" fill="${escapeHtml(fill)}" opacity="${opacity}"`;
       if (el.type === 'rectangle') return `<rect x="${x}" y="${y}" width="${w}" height="${h}" ${common}/>`;
       if (el.type === 'ellipse') return `<ellipse cx="${x + w / 2}" cy="${y + h / 2}" rx="${w / 2}" ry="${h / 2}" ${common}/>`;
       if (el.type === 'diamond') {
         return `<polygon points="${x + w / 2},${y} ${x + w},${y + h / 2} ${x + w / 2},${y + h} ${x},${y + h / 2}" ${common}/>`;
       }
       if (el.type === 'text' && typeof el.text === 'string') {
-        const size = Math.min(512, Math.max(1, finite(el.fontSize, 20)));
-        return `<text x="${x}" y="${y + size}" font-family="sans-serif" font-size="${size}" fill="${escapeHtml(stroke)}">${escapeHtml(
+        return `<text x="${x}" y="${y + fontSize}" font-family="sans-serif" font-size="${fontSize}" opacity="${opacity}" fill="${escapeHtml(stroke)}">${escapeHtml(
           el.text,
         )}</text>`;
       }

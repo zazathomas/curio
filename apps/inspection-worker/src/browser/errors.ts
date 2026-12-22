@@ -32,13 +32,3 @@ export class InspectionError extends Error {
 export function isInspectionError(value: unknown): value is InspectionError {
   return value instanceof InspectionError;
 }
-
-export const RENDER_FAILURE_CODES: ReadonlySet<InspectErrorCode> = new Set([
-  'render_timeout',
-  'renderer_crashed',
-  'render_failed',
-  'interaction_failed',
-  'locator_not_found',
-  'locator_ambiguous',
-  'comparison_failed',
-]);

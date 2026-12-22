@@ -2567,19 +2567,24 @@ export class Repo {
       const { changes } = await tx.query.run(
         sql`DELETE FROM artifact_versions WHERE artifact_id = ${artifactId} AND version = ${version}`,
       );
-      if (changes > 0) {
-        // Preserve atomic cleanup on success. A failed inspection statement must
-        // not abort the prune (including on Postgres); the orphan sweep retries.
-        await tx.query.run(sql`SAVEPOINT inspection_cleanup`);
-        try {
-          await tx.deleteInspectionSummariesForVersions(artifactId, [version]);
-        } catch {
-          await tx.query.run(sql`ROLLBACK TO SAVEPOINT inspection_cleanup`);
-        }
-        await tx.query.run(sql`RELEASE SAVEPOINT inspection_cleanup`);
-      }
+      if (changes > 0) await tx.cleanupPrunedInspections(artifactId, [version]);
       return changes > 0;
     });
+  }
+
+  /** Called inside the prune transaction. A failed inspection statement must not
+   * abort the prune (including on Postgres); the orphan sweep retries. */
+  private async cleanupPrunedInspections(artifactId: string, versions: number[]): Promise<void> {
+    await this.query.run(sql`SAVEPOINT inspection_cleanup`);
+    try {
+      // Stay below even the legacy SQLite limit of 999 bound parameters.
+      for (let i = 0; i < versions.length; i += 500) {
+        await this.deleteInspectionSummariesForVersions(artifactId, versions.slice(i, i + 500));
+      }
+    } catch {
+      await this.query.run(sql`ROLLBACK TO SAVEPOINT inspection_cleanup`);
+    }
+    await this.query.run(sql`RELEASE SAVEPOINT inspection_cleanup`);
   }
 
   /** Delete oldest versions beyond `keepCount` (preserving newest versions). Returns deleted version numbers. */
@@ -2587,23 +2592,14 @@ export class Repo {
     return this.withInspectionTransaction(async (tx) => {
       const lockClause = tx.dialect === 'postgres' ? sql` FOR UPDATE` : sql``;
       await tx.query.get(sql`SELECT id FROM artifacts WHERE id = ${artifactId}${lockClause}`);
-      const all = await tx.listVersionMetadata(artifactId);
-      if (all.length <= keepCount) return [];
-      const toRemove = all.slice(keepCount).map((v) => v.version).sort((a, b) => a - b);
-      for (const version of toRemove) {
-        await tx.query.run(
-          sql`DELETE FROM artifact_versions WHERE artifact_id = ${artifactId} AND version = ${version}`,
-        );
-      }
-      if (toRemove.length > 0) {
-        const versionList = sql.join(toRemove.map((v) => sql`${v}`), sql`, `);
-        await tx.query.run(
-          sql`DELETE FROM artifact_inspection_summaries WHERE artifact_id = ${artifactId} AND version IN (${versionList})`,
-        );
-        await tx.query.run(
-          sql`DELETE FROM artifact_inspection_claims WHERE artifact_id = ${artifactId} AND version IN (${versionList})`,
-        );
-      }
+      const all = await tx.query.all<{ version: number }>(
+        sql`SELECT version FROM artifact_versions WHERE artifact_id = ${artifactId} ORDER BY version DESC`,
+      );
+      const toRemove = all.slice(keepCount).map((v) => v.version).reverse();
+      const cutoff = toRemove.at(-1);
+      if (cutoff === undefined) return [];
+      await tx.query.run(sql`DELETE FROM artifact_versions WHERE artifact_id = ${artifactId} AND version <= ${cutoff}`);
+      await tx.cleanupPrunedInspections(artifactId, toRemove);
       return toRemove;
     });
   }

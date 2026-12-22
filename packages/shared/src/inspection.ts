@@ -83,9 +83,21 @@ export function inspectionSceneElements(content: string): ExcalidrawElementLike[
     if (!['rectangle', 'ellipse', 'diamond', 'text'].includes(el.type) ||
         ![el.x, el.y, el.width, el.height].every(Number.isFinite) ||
         Number(el.width) < 0 || Number(el.height) < 0 || (el.angle !== undefined && el.angle !== 0) ||
-        (el.type === 'text' && (typeof el.text !== 'string' || el.text.length > 2000))) return null;
+        (el.opacity !== undefined && !inRange(el.opacity, 0, 100)) ||
+        (el.strokeWidth !== undefined && !inRange(el.strokeWidth, 0, 48)) ||
+        (el.type === 'text' && (typeof el.text !== 'string' || el.text.length > 2000 ||
+          (el.fontSize !== undefined && !inRange(el.fontSize, 1, 512))))) return null;
   }
   return elements;
+}
+
+function inRange(value: unknown, min: number, max: number): boolean {
+  return typeof value === 'number' && value >= min && value <= max;
+}
+
+/** SVG units for the validated subset shared by the server and raw worker projection. */
+export function inspectionSceneStyle(el: ExcalidrawElementLike) {
+  return { opacity: Number(el.opacity ?? 100) / 100, strokeWidth: Number(el.strokeWidth ?? 2), fontSize: Number(el.fontSize ?? 16) };
 }
 
 /** Normalize coordinates before SVG rendering; scale the display, never crop the viewBox. */
@@ -183,6 +195,15 @@ export const INSPECT_ERROR_CODES = [
 ] as const;
 export type InspectErrorCode = (typeof INSPECT_ERROR_CODES)[number];
 
+const renderFailureCodes: ReadonlySet<InspectErrorCode> = new Set([
+  'render_timeout', 'renderer_crashed', 'render_failed', 'interaction_failed',
+  'locator_not_found', 'locator_ambiguous', 'comparison_failed',
+]);
+
+export function inspectFailureStatus(code: InspectErrorCode): 'render_failed' | 'unavailable' {
+  return renderFailureCodes.has(code) ? 'render_failed' : 'unavailable';
+}
+
 export const INSPECT_ERROR_CATEGORIES = [
   'validation',
   'render',
@@ -257,6 +278,30 @@ const positiveInt = z.number().int().positive();
 /* ------------------------------------------------------------------ */
 /* Viewport, capture, comparison thresholds                            */
 /* ------------------------------------------------------------------ */
+
+/** Zod 3's max alone still parses every element. Abort before allocating child errors. */
+function boundedArray<T extends z.ZodTypeAny>(element: T, max: number, min = 0) {
+  return z.preprocess((value, ctx) => {
+    if (Array.isArray(value) && value.length > max) {
+      ctx.addIssue({ code: 'custom', fatal: true, message: `Received ${value.length} items, exceeding the limit of ${max}.` });
+      return z.NEVER;
+    }
+    return value;
+  }, z.array(element).min(min).max(max));
+}
+
+function boundedFiles<T extends z.ZodTypeAny>(element: T) {
+  return z.preprocess((value, ctx) => {
+    if (value && typeof value === 'object' && !Array.isArray(value)) {
+      const count = Object.keys(value).length;
+      if (count > MAX_INSPECT_FILES) {
+        ctx.addIssue({ code: 'custom', fatal: true, message: `Received ${count} files, exceeding the limit of ${MAX_INSPECT_FILES}.` });
+        return z.NEVER;
+      }
+    }
+    return value;
+  }, z.record(z.string().min(1).max(512), element));
+}
 
 export const inspectViewportNameSchema = z.enum(INSPECT_VIEWPORTS);
 
@@ -496,7 +541,7 @@ const waitForStepSchema = z
 
 const selectValueSchema = z.union([
   controlFreeText('Selected option', 200),
-  z.array(controlFreeText('Selected option', 200)).min(1).max(10),
+  boundedArray(controlFreeText('Selected option', 200), 10, 1),
 ]);
 
 export const inspectStepSchema = z
@@ -537,7 +582,7 @@ const inspectCommonOptionsShape = {
   slide: z.number().int().min(1).max(10_000).optional(),
   /** Collect bounded console/page/resource/accessibility diagnostics. Defaults to on. */
   diagnostics: z.boolean().default(true),
-  steps: z.array(inspectStepSchema).max(MAX_INSPECT_STEPS).default([]),
+  steps: boundedArray(inspectStepSchema, MAX_INSPECT_STEPS).default([]),
   deadline_ms: z.number().int().min(MIN_INSPECT_JOB_DEADLINE_MS).max(MAX_INSPECT_DEADLINE_MS).default(MAX_INSPECT_DEADLINE_MS),
   /** Comparison noise thresholds; only valid with a published version pair. */
   comparison: inspectComparisonThresholdsSchema.optional(),
@@ -704,8 +749,8 @@ const inspectProposalSourceSchema = z
   })
   .strict();
 
-const inspectDraftFilesSchema = z
-  .record(z.string().min(1).max(512), z.string().max(MAX_INSPECT_SOURCE_BYTES))
+const safeFilesRecordSchema = boundedFiles(z.string().max(MAX_INSPECT_SOURCE_BYTES));
+const inspectDraftFilesSchema = safeFilesRecordSchema
   .refine((files) => Object.keys(files).length > 0, 'files must not be empty.');
 
 const inspectDraftSourceSchema = z
@@ -741,13 +786,6 @@ const inspectDraftSourceSchema = z
     }
     if (value.files !== undefined) {
       const keys = Object.keys(value.files);
-      if (keys.length > MAX_INSPECT_FILES) {
-        issue(
-          ctx,
-          ['files'],
-          `Draft bundle has ${keys.length} files, exceeding the limit of ${MAX_INSPECT_FILES}.`,
-        );
-      }
       for (const key of keys) {
         const pathResult = validateBundlePath(key);
         if (!pathResult.ok) issue(ctx, ['files', key], pathResult.message);
@@ -786,11 +824,7 @@ export const inspectRequestSchema = z
   .object({
     source: inspectSourceSchema,
     /** Playable viewports fanned out to one single-viewport job each. Defaults to desktop + mobile. */
-    viewports: z
-      .array(inspectViewportSchema)
-      .min(1)
-      .max(MAX_INSPECT_CAPTURES)
-      .default([...INSPECT_DEFAULT_VIEWPORTS]),
+    viewports: boundedArray(inspectViewportSchema, MAX_INSPECT_CAPTURES, 1).default([...INSPECT_DEFAULT_VIEWPORTS]),
     ...inspectCommonOptionsShape,
     /** Compare a published artifact version (or current version) with another retained version. */
     compare_version: positiveInt.optional(),
@@ -970,8 +1004,6 @@ export const inspectAssetSchema = z
   });
 export type InspectAsset = z.infer<typeof inspectAssetSchema>;
 
-const safeFilesRecordSchema = z.record(z.string().min(1).max(512), z.string().max(MAX_INSPECT_SOURCE_BYTES));
-
 /** One exact snapshot handed to the offline worker. */
 export const inspectRenderSnapshotSchema = z
   .object({
@@ -985,7 +1017,7 @@ export const inspectRenderSnapshotSchema = z
     files: safeFilesRecordSchema.optional().nullable(),
     /** Server-compiled standalone HTML for HTML/React (and any pre-rendered format). */
     rendered_html: z.string().max(MAX_INSPECT_RENDER_HTML_BYTES).optional().nullable(),
-    assets: z.record(z.string().min(1).max(512), inspectAssetSchema).optional().nullable(),
+    assets: boundedFiles(inspectAssetSchema).optional().nullable(),
   })
   .strict()
   .superRefine((value, ctx) => {
@@ -1025,13 +1057,6 @@ export const inspectRenderSnapshotSchema = z
       if (keys.length === 0) {
         issue(ctx, ['files'], 'files must not be empty.');
       }
-      if (keys.length > MAX_INSPECT_FILES) {
-        issue(
-          ctx,
-          ['files'],
-          `Snapshot bundle has ${keys.length} files, exceeding the limit of ${MAX_INSPECT_FILES}.`,
-        );
-      }
       let pathsOk = true;
       for (const key of keys) {
         const pathResult = validateBundlePath(key);
@@ -1057,13 +1082,6 @@ export const inspectRenderSnapshotSchema = z
     }
     if (value.assets !== undefined && value.assets !== null) {
       const keys = Object.keys(value.assets);
-      if (keys.length > MAX_INSPECT_FILES) {
-        issue(
-          ctx,
-          ['assets'],
-          `Snapshot has ${keys.length} assets, exceeding the limit of ${MAX_INSPECT_FILES}.`,
-        );
-      }
       let totalBytes = 0;
       for (const key of keys) {
         const pathResult = validateBundlePath(key);
@@ -1289,7 +1307,7 @@ const inspectSampleCount = boundedCount(50_000);
 /** Bounded runtime diagnostics and accessibility hints. */
 export const inspectDiagnosticsSchema = z
   .object({
-    entries: z.array(inspectDiagnosticEntrySchema).max(MAX_INSPECT_DIAGNOSTIC_ENTRIES).default([]),
+    entries: boundedArray(inspectDiagnosticEntrySchema, MAX_INSPECT_DIAGNOSTIC_ENTRIES).default([]),
     console_error_count: inspectVisibleCount,
     page_error_count: inspectVisibleCount,
     failed_request_count: inspectVisibleCount,
@@ -1303,8 +1321,8 @@ export const inspectDiagnosticsSchema = z
     images_total: inspectSampleCount,
     images_without_alt: inspectSampleCount,
     lang_missing: z.boolean(),
-    accessibility_hints: z.array(inspectAccessibilityHintSchema).max(MAX_INSPECT_ACCESSIBILITY_HINTS).default([]),
-    capability_limitations: z.array(z.enum(INSPECT_CAPABILITY_LIMITATIONS)).max(20).default([]),
+    accessibility_hints: boundedArray(inspectAccessibilityHintSchema, MAX_INSPECT_ACCESSIBILITY_HINTS).default([]),
+    capability_limitations: boundedArray(z.enum(INSPECT_CAPABILITY_LIMITATIONS), 20).default([]),
   })
   .strict()
   .superRefine((value, ctx) => {
@@ -1416,8 +1434,8 @@ export const inspectSummarySchema = z
         images_without_alt: inspectSampleCount,
         lang_missing: z.boolean(),
         accessibility_hint_count: z.number().int().min(0).max(MAX_INSPECT_ACCESSIBILITY_HINTS),
-        accessibility_hint_kinds: z.array(z.enum(INSPECT_ACCESSIBILITY_HINT_KINDS)).max(MAX_INSPECT_ACCESSIBILITY_HINTS),
-        capability_limitations: z.array(z.enum(INSPECT_CAPABILITY_LIMITATIONS)).max(20),
+        accessibility_hint_kinds: boundedArray(z.enum(INSPECT_ACCESSIBILITY_HINT_KINDS), MAX_INSPECT_ACCESSIBILITY_HINTS),
+        capability_limitations: boundedArray(z.enum(INSPECT_CAPABILITY_LIMITATIONS), 20),
       })
       .strict(),
     comparison: comparisonSummary.superRefine(validateMetrics).optional(),
@@ -1437,14 +1455,25 @@ export const inspectSummarySchema = z
     if (value.status !== 'ok' && value.error_code === undefined) {
       issue(ctx, ['error_code'], 'A failed or unavailable summary must name its error_code.');
     }
+    if (value.error_code !== undefined && value.status !== inspectFailureStatus(value.error_code)) {
+      issue(ctx, ['status'], 'Summary status must match the error code classification.');
+    }
     if (value.status === 'ok' && value.visual_judgment !== 'required') {
       issue(ctx, ['visual_judgment'], 'A successful capture requires visual review, not automated judgment.');
     }
     if (value.status !== 'ok' && value.visual_judgment !== 'not_available') {
       issue(ctx, ['visual_judgment'], 'Failed or unavailable inspections cannot offer visual judgment.');
     }
-    if (value.comparison !== undefined && (value.compare_version === undefined || value.status !== 'ok')) {
-      issue(ctx, ['comparison'], 'Summary comparison requires a successful comparison job.');
+    if (value.comparison !== undefined) {
+      if (value.compare_version === undefined || value.status !== 'ok') {
+        issue(ctx, ['comparison'], 'Summary comparison requires a successful comparison job.');
+      }
+      const panel = inspectPhysicalSize({
+        width: value.viewport_width, height: value.viewport_height, device_scale_factor: value.device_scale_factor,
+      });
+      if (value.comparison.total_pixels !== panel.width * panel.height) {
+        issue(ctx, ['comparison', 'total_pixels'], 'Comparison must measure exactly one physical viewport.');
+      }
     }
   });
 export type InspectSummary = z.infer<typeof inspectSummarySchema>;
@@ -1516,7 +1545,7 @@ export const inspectSuccessResultSchema = z
     status: z.literal('ok'),
     ...inspectResultCommonShape,
     provenance: inspectProvenanceSchema,
-    captures: z.array(inspectCaptureSchema).min(1).max(MAX_INSPECT_CAPTURES),
+    captures: boundedArray(inspectCaptureSchema, MAX_INSPECT_CAPTURES, 1),
     diagnostics: inspectDiagnosticsSchema,
     comparison: inspectComparisonResultSchema.optional(),
     /** Successful captures never claim pass/fail; an agent or human must judge them visually. */
@@ -1624,6 +1653,9 @@ export const inspectFailureResultSchema = z
     if (value.provenance && !sameInspectProvenance(summary, value.provenance)) {
       issue(ctx, ['summary'], 'Summary must match the pinned provenance.');
     }
+    if (value.status !== inspectFailureStatus(value.error.code)) {
+      issue(ctx, ['status'], 'Failure status must match the error code classification.');
+    }
     if (summary.status !== value.status) {
       issue(ctx, ['summary', 'status'], 'Summary status must match the result status.');
     }
@@ -1661,7 +1693,7 @@ export const inspectCombinedResultSchema = z
     elapsed_ms: z.number().int().min(0).max(MAX_INSPECT_DEADLINE_MS),
     /** Aggregate deadline budget shared by the child jobs. */
     deadline_ms: z.number().int().min(MIN_INSPECT_JOB_DEADLINE_MS).max(MAX_INSPECT_DEADLINE_MS),
-    results: z.array(inspectResultSchema).min(1).max(MAX_INSPECT_CAPTURES),
+    results: boundedArray(inspectResultSchema, MAX_INSPECT_CAPTURES, 1),
     capture_count: z.number().int().min(0).max(MAX_INSPECT_CAPTURES),
     capture_bytes: z.number().int().min(0).max(MAX_INSPECT_IMAGE_BYTES),
     visual_judgment: z.enum(INSPECT_VISUAL_JUDGMENTS),
@@ -1812,6 +1844,20 @@ export function buildInspectSummary(input: {
       ? { comparison: summarizeComparison(input.comparison) }
       : {}),
   });
+}
+
+/** Queue reply limits: base64 images + diagnostics, then compact JWE expansion, header, IV and tag. */
+export const MAX_INSPECTION_RESULT_BYTES = Math.ceil(MAX_INSPECT_IMAGE_BYTES / 3) * 4 + 2 * 1024 * 1024;
+export const MAX_INSPECTION_SEALED_RESULT_BYTES = Math.ceil(MAX_INSPECTION_RESULT_BYTES / 3) * 4 + 1024;
+
+/** Node-only digest of the exact offline bundle, distinct from the original source bundle. */
+export function hashInspectionFiles(files: Record<string, string>): string {
+  const hash = process.getBuiltinModule('crypto').createHash('sha256');
+  hash.update('inspection-files\n');
+  for (const key of Object.keys(files).sort()) {
+    hash.update(`${key}\n${files[key] ?? ''}\n`);
+  }
+  return hash.digest('hex');
 }
 
 /** Only completed queue entries and our atomic writer's temporary files are sweepable. */

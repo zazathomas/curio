@@ -342,7 +342,7 @@ describe('latest sanitized summaries', () => {
       comparison: {
         changed: false,
         pixel_diff_count: 0,
-        total_pixels: 100,
+        total_pixels: 1280 * 800,
         diff_ratio: 0,
         pixel_threshold: 0.1,
         max_diff_ratio: 0.01,
@@ -666,6 +666,52 @@ describe('expiring scheduling claims', () => {
 });
 
 describe('pruning, retention, legal hold and purge isolation', () => {
+  it.skipIf(Boolean(TEST_POSTGRES_URL))('truncates more versions than the SQLite bind limit and cleans inspection rows', async () => {
+    const h = harness = await createHarness();
+    const owner = await signIn(h, 'inspect-many@example.com');
+    const artifact = await createArtifact(h, owner, { content: '# v1' });
+    const sha = (await h.repo.findVersion(artifact.id, 1))!.contentSha256;
+    await writeSummary(h, { artifactId: artifact.id, slug: artifact.slug, version: 1, sha });
+    const opts = await h.db.all<{ compile_options: string }>(sql`PRAGMA compile_options`);
+    const limit = Number(opts.find((row) => row.compile_options.startsWith('MAX_VARIABLE_NUMBER='))?.compile_options.split('=')[1] ?? 32766);
+    const newest = limit + 3;
+    await h.db.run(sql`WITH RECURSIVE seq(n) AS (SELECT 2 UNION ALL SELECT n+1 FROM seq WHERE n < ${newest})
+      INSERT INTO artifact_versions (id, artifact_id, version, title, type, content_sha256, byte_size, created_via, created_at)
+      SELECT 'bulk-' || n, ${artifact.id}, n, 'bulk', 'text/plain', ${sha}, 0, 'web', ${BASE} FROM seq`);
+    const removed = await h.repo.truncateOldestVersions(artifact.id, 2);
+    expect(removed).toHaveLength(limit + 1);
+    expect(removed.at(-1)).toBe(newest - 2);
+    expect((await h.repo.listVersionMetadata(artifact.id)).map((v) => v.version)).toEqual([newest, newest - 1]);
+    expect(await count(h, 'artifact_inspection_summaries')).toBe(0);
+  });
+
+  it('commits bulk truncation after a failed inspection statement and sweeps both orphan tables', async () => {
+    const h = harness = await createHarness();
+    const owner = await signIn(h, 'inspect-truncate@example.com');
+    const artifact = await createArtifact(h, owner, { content: '# v1' });
+    const sha = (await h.repo.findVersion(artifact.id, 1))!.contentSha256;
+    await writeSummary(h, { artifactId: artifact.id, slug: artifact.slug, version: 1, sha });
+    await h.repo.acquireInspectionClaim({
+      artifactId: artifact.id, version: 1, contentSha256: sha, trigger: 'publish', now: BASE, expiresAt: BASE + 1000,
+    });
+    const response = await webRequest(h, owner, `/api/v1/artifacts/${artifact.slug}`, {
+      method: 'PUT', body: { content: '# v2', parent_version: 1 },
+    });
+    expect(response.status).toBe(200);
+    // A real statement failure aborts the PostgreSQL transaction until rollback to savepoint.
+    const cleanup = vi.spyOn(Repo.prototype, 'deleteInspectionClaimsForVersions').mockImplementationOnce(async function (this: Repo) {
+      await this.query.run(sql`DELETE FROM nonexistent_inspection_table`);
+      return 0;
+    });
+    expect(await h.repo.truncateOldestVersions(artifact.id, 1)).toEqual([1]);
+    expect(cleanup).toHaveBeenCalledOnce();
+    expect((await h.repo.listVersionMetadata(artifact.id)).map((v) => v.version)).toEqual([2]);
+    expect(await count(h, 'artifact_inspection_claims')).toBe(1);
+    expect(await h.repo.deleteOrphanedInspectionSummaries()).toBe(1);
+    expect(await count(h, 'artifact_inspection_claims')).toBe(0);
+    expect(await count(h, 'artifact_inspection_summaries')).toBe(0);
+  });
+
   it('rolling version pruning removes only that version summaries/claims and leaves human outcomes intact', async () => {
     harness = await createHarness({ env: { MAX_VERSIONS_PER_ARTIFACT: '2' } });
     const owner = await signIn(harness, 'inspect-prune-owner@example.com');

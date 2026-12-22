@@ -144,7 +144,11 @@ export const readHandlers: Partial<Record<McpToolName, ToolHandler>> = {
       // Authorized exact-version summaries (requires curio:inspect); service rechecks live actor
       // and artifact permissions on every call, including after revocation.
       const inspection = await ctx.deps.inspection.summaries(ctx.actor, slug, {
-        version: normalizedView.version.version,
+        version: requestedVersion,
+        expected: {
+          artifactId: normalizedView.id, version: normalizedView.version.version,
+          contentSha256: normalizedView.version.content_sha256,
+        },
       });
       payload.inspection = inspection;
     }

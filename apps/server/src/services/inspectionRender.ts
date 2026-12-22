@@ -21,10 +21,12 @@ import {
   MAX_INSPECT_FILES,
   MAX_INSPECT_RENDER_HTML_BYTES,
   MAX_INSPECT_SOURCE_BYTES,
+  hashInspectionFiles,
   inspectRenderPackageSchema,
   inspectRenderSnapshotSchema,
   inspectionSceneBounds,
   inspectionSceneElements,
+  inspectionSceneStyle,
   splitSlides,
   utf8ByteSize,
   validateBundlePath,
@@ -120,14 +122,19 @@ class RenderBudget {
 
   constructor(private readonly limit: number) {}
 
-  charge(bytes: number): void {
-    this.used += bytes;
-    if (this.used > this.limit) {
+  check(bytes: number): void {
+    const observed = this.used + bytes;
+    if (observed > this.limit) {
       throw payloadTooLarge(
-        `Inspection resources require ${this.used} bytes, exceeding the limit of ${this.limit} bytes.`,
-        { limit: this.limit, observed: this.used },
+        `Inspection resources require ${observed} bytes, exceeding the limit of ${this.limit} bytes.`,
+        { limit: this.limit, observed },
       );
     }
+  }
+
+  charge(bytes: number): void {
+    this.check(bytes);
+    this.used += bytes;
   }
 }
 
@@ -215,7 +222,7 @@ function assetDataUri(asset: InspectAsset): string {
  * missing asset is never fetched (and its id never leaks into the offline document).
  */
 const ARTIFACT_ASSET_URL =
-  /(?:https?:\/\/[A-Za-z0-9.-]+(?::\d+)?)?\/api\/v1\/artifacts\/[^/"'\s)\\]+\/assets\/([A-Za-z0-9_-]+)(?:\/[^"'\s)\\]*)?|(?<![\w./-])(?:https?:\/\/[A-Za-z0-9.-]+(?::\d+)?)?\/(?:api\/v1\/render\/)?assets\/([A-Za-z0-9_-]+)\/[A-Za-z0-9_.@+~-]+(?:\/[A-Za-z0-9_.@+~/-]*)?/g;
+  /(?:https?:\/\/[A-Za-z0-9.-]+(?::\d+)?)?\/api\/v1\/artifacts\/[^/"'\s)\\]+\/assets\/([A-Za-z0-9_-]+)(?:\/[^"'\s)\\]*)?|(?<![\w./-])(?:(?:https?:)?\/\/(?:[A-Za-z0-9.-]+|\[[A-Fa-f0-9:.]+\])(?::\d+)?)?\/(?:api\/v1\/render\/)?assets\/([A-Za-z0-9_-]+)\/[A-Za-z0-9_.@+~-]+(?:\/[A-Za-z0-9_.@+~/-]*)?/g;
 
 type BundleFiles = Record<string, string> | null;
 
@@ -633,12 +640,13 @@ async function transformHtmlBundle(
     } catch {
       parsed = null;
     }
-    if (!parsed || typeof parsed !== 'object') return body;
+    // Import maps can contain URLs in keys as well as values. Never turn signed
+    // assets into module sources, even if the corresponding image is clean.
+    if (!parsed || typeof parsed !== 'object') return inlineUploadedAssets(body, {}, ctx.budget, files);
     const map = parsed;
     if (map.integrity != null && (typeof map.integrity !== 'object' || Array.isArray(map.integrity))) {
       throw invalidRequest('Invalid import map integrity entries.');
     }
-    let changed = false;
     const replaceEntries = async (entries: Record<string, string> | undefined): Promise<void> => {
       if (!entries || typeof entries !== 'object' || Array.isArray(entries)) return;
       for (const [specifier, target] of Object.entries(entries)) {
@@ -648,14 +656,14 @@ async function transformHtmlBundle(
         entries[specifier] = entry.url;
         map.integrity ??= {};
         map.integrity[entry.url] = entry.sri;
-        changed = true;
       }
     };
     await replaceEntries(map.imports);
     for (const scope of Object.values(map.scopes ?? {})) {
       if (scope && typeof scope === 'object') await replaceEntries(scope);
     }
-    return changed ? escapeScriptBody(JSON.stringify(map)) : body;
+    // Serialize first so JSON escapes (including escaped slashes) cannot hide a token.
+    return escapeScriptBody(inlineUploadedAssets(JSON.stringify(map), {}, ctx.budget, files));
   }
 
   // Consume script bodies separately so markup/URL rewriting never touches JavaScript or
@@ -770,9 +778,20 @@ async function buildHtmlHtml(
   if (!/<title\b/i.test(html)) {
     html = html.replace(/<head\b[^>]*>/i, (tag) => `${tag}\n<title>${escapeHtmlText(snapshot.title || 'Curio inspection')}</title>`);
   }
-  const doctype = /^\s*(?:<!--[\s\S]*?-->\s*)*<!doctype\s+html[^>]*>/i.exec(html);
-  if (!doctype) html = `<!doctype html>\n${html.trimStart()}`;
+  if (!hasLeadingDoctype(html)) html = `<!doctype html>\n${html.trimStart()}`;
   return html;
+}
+
+function hasLeadingDoctype(html: string): boolean {
+  let cursor = 0;
+  for (;;) {
+    while (cursor < html.length && /\s/.test(html[cursor]!)) cursor++;
+    if (!html.startsWith('<!--', cursor)) break;
+    const end = html.indexOf('-->', cursor + 4);
+    if (end < 0) return false;
+    cursor = end + 3;
+  }
+  return /^<!doctype\s+html[^>]*>/i.test(html.slice(cursor));
 }
 
 function findRealOpenTag(html: string, target: 'head' | 'html'): { start: number; end: number } | null {
@@ -840,7 +859,13 @@ function injectIntoHead(html: string, head: string): string {
 
 /** Remove HTML comments (speaker notes / hidden markup) outside fenced code blocks. */
 function stripHtmlComments(markdownText: string): string {
-  const lines = markdownText.split('\n');
+  // markdown-it allocates its block and line tables before inline tokenization.
+  const maxLines = 50_000;
+  const lines = markdownText.split(/\r\n?|\n/, maxLines + 1);
+  if (lines.length > maxLines) {
+    throw payloadTooLarge(`Inspection Markdown has at least ${lines.length} lines, exceeding the limit of ${maxLines}.`,
+      { limit: maxLines, observed: lines.length });
+  }
   const out: string[] = [];
   let inFence = false;
   let fenceMarker = '';
@@ -876,14 +901,27 @@ function stripHtmlComments(markdownText: string): string {
 
 /* ------------------------------ markdown ------------------------------ */
 
-function buildMarkdownRenderer(onMermaid: () => void) {
+function buildMarkdownRenderer(onMermaid?: () => void) {
   const md = markdownit('default', { html: false });
+  // Bound the intermediate token tree too, before the first renderer rule runs.
+  const maxTokens = 80_000;
+  let inlineTokens = 0;
+  md.inline.ruler.before('text', 'inspection-limit', (state) => {
+    const observed = inlineTokens + state.tokens.length;
+    if (observed > maxTokens) {
+      throw payloadTooLarge(`Inspection Markdown has ${observed} inline tokens, exceeding the limit of ${maxTokens}.`,
+        { limit: maxTokens, observed });
+    }
+    return false;
+  });
+  md.inline.ruler2.push('inspection-count', (state) => { inlineTokens += state.tokens.length; });
+  if (!onMermaid) return md;
   const defaultFence = md.renderer.rules.fence;
   md.renderer.rules.fence = (tokens, idx, options, env, self) => {
     const token = tokens[idx];
     if (!token) return defaultFence ? defaultFence(tokens, idx, options, env, self) : '';
     const source = token.content ?? '';
-    const firstLine = source.trimStart().split('\n')[0]?.trim() ?? '';
+    const firstLine = source.trimStart().split('\n', 1)[0]?.trim() ?? '';
     if (/^mermaid\b/i.test(token.info.trim()) || MERMAID_DIRECTIVE_RE.test(firstLine)) {
       onMermaid();
       return `<div class="curio-mermaid-source" data-mermaid-source="true"><pre>${escapeHtmlText(source)}</pre></div>`;
@@ -891,6 +929,40 @@ function buildMarkdownRenderer(onMermaid: () => void) {
     return defaultFence ? defaultFence(tokens, idx, options, env, self) : '';
   };
   return md;
+}
+
+/** Use markdown-it's normal rules, but account for each emitted token before
+ * concatenation. A single inline block may expand a reference thousands of times. */
+function renderBoundedMarkdown(md: ReturnType<typeof markdownit>, source: string, budget: RenderBudget): string {
+  const env = {};
+  const { renderer, options } = md;
+  let html = '';
+  function append(tokens: ReturnType<typeof md.parse>): void {
+    for (const [index, token] of tokens.entries()) {
+      if (token.type === 'inline') {
+        append(token.children ?? []);
+        continue;
+      }
+      // An individual title, destination or code block can itself exceed the
+      // budget after HTML escaping. Check large fields before markdown-it copies them.
+      let escapedBytes = 0;
+      for (const field of [token.content, token.info, ...(token.attrs ?? []).map(([, value]) => String(value))]) {
+        if (field.length < 64 * 1024) continue;
+        escapedBytes += Buffer.byteLength(field);
+        for (let i = 0; i < field.length; i++) {
+          const c = field[i];
+          escapedBytes += c === '"' ? 5 : c === '&' ? 4 : c === '<' || c === '>' ? 3 : 0;
+        }
+      }
+      budget.check(escapedBytes);
+      const rule = renderer.rules[token.type];
+      const fragment = rule ? rule(tokens, index, options, env, renderer) : renderer.renderToken(tokens, index, options);
+      budget.charge(Buffer.byteLength(fragment));
+      html += fragment;
+    }
+  }
+  append(md.parse(stripHtmlComments(source), env));
+  return html;
 }
 
 const DOCUMENT_CSS = `<style>
@@ -945,7 +1017,10 @@ async function mermaidScript(context: RenderContext): Promise<{ head: string[]; 
     state.content = blocks.length ? 'ready' : 'failed';
   } catch (err) { state.content = 'failed'; }
 })();`;
-  return { head: ['<meta name="curio-mermaid" content="pending">'], render: `<script type="module">${escapeScriptBody(scriptBody)}</script>` };
+  const render = `<script type="module">${escapeScriptBody(scriptBody)}</script>`;
+  // The vendor reader already charged the raw bundle.
+  context.budget.charge(Math.max(0, Buffer.byteLength(render) - raw.length));
+  return { head: ['<meta name="curio-mermaid" content="pending">'], render };
 }
 
 async function buildMarkdownHtml(
@@ -957,7 +1032,7 @@ async function buildMarkdownHtml(
   const renderer = buildMarkdownRenderer(() => {
     usedMermaid = true;
   });
-  const rendered = renderer.render(stripHtmlComments(snapshot.content ?? '')) as string;
+  const rendered = renderBoundedMarkdown(renderer, snapshot.content ?? '', context.budget);
   const content = processDocumentText(rendered, assets, context.budget);
   let mermaidHead: string[] = [];
   let mermaidRender = '';
@@ -971,13 +1046,15 @@ async function buildMarkdownHtml(
     mermaidHead = mermaid.head;
     mermaidRender = mermaid.render;
   }
-  return documentShell({
+  const shell = documentShell({
     title: snapshot.title,
     theme: context.theme,
     offerEphemeralStorage: context.offerEphemeralStorage,
-    head: [...mermaidHead],
-    body: `${DOCUMENT_CSS}<main class="curio-markdown">${content}</main>${mermaidRender}`,
+    head: mermaidHead,
+    body: `${DOCUMENT_CSS}<main class="curio-markdown"></main>`,
   });
+  context.budget.charge(Buffer.byteLength(shell));
+  return shell.replace('</main>', () => `${content}</main>${mermaidRender}`);
 }
 
 /* ------------------------------- slides ------------------------------- */
@@ -1058,7 +1135,17 @@ function buildSlidesHtml(
   assets: Record<string, InspectAsset>,
   context: { theme: InspectTheme; offerEphemeralStorage: boolean; budget: RenderBudget; slide?: number | undefined },
 ): string {
-  const slides = splitSlides(snapshot.content ?? '');
+  const source = snapshot.content ?? '';
+  // Bound splitter allocations even for decks consisting only of empty separators.
+  const maxSeparators = 100_000;
+  let separators = 0;
+  for (const _match of source.matchAll(/^---[^\S\n]*$/gm)) {
+    if (++separators > maxSeparators) {
+      throw payloadTooLarge(`Inspection deck has ${separators} separators, exceeding the limit of ${maxSeparators}.`,
+        { limit: maxSeparators, observed: separators });
+    }
+  }
+  const slides = splitSlides(source);
   const selected = context.slide;
   if (selected !== undefined && (selected < 1 || selected > slides.length)) {
     throw unprocessable(
@@ -1067,28 +1154,31 @@ function buildSlidesHtml(
       { limit: slides.length, observed: selected, slide: selected },
     );
   }
-  const renderer = markdownit('default', { html: false });
-  const sections = slides
-    .filter((slide) => selected === undefined || slide.index === selected)
-    .map((slide) => {
-      // `slide.markdown` is the body with speaker notes removed by shared `splitSlides`.
-      const inner = processDocumentText(renderer.render(stripHtmlComments(slide.markdown)) as string, assets, context.budget);
-      return `<div class="curio-slide-host" data-slide-host="${slide.index}">
-  <section class="curio-slide${slide.index === 1 ? ' is-cover' : ''}" id="slide-${slide.index}" data-slide-index="${slide.index}" aria-label="Slide ${slide.index}">
-    ${slide.index === 1 ? '<span class="curio-slide__orb" aria-hidden="true"></span><span class="curio-slide__ring" aria-hidden="true"></span>' : ''}
-    <div class="curio-slide__frame"><div class="curio-slide__content">${inner}</div></div>
-    <span class="curio-slide__num" aria-hidden="true">${slide.index}</span>
-  </section>
-</div>`;
-    })
-    .join('\n');
-  return documentShell({
+  const shell = documentShell({
     title: snapshot.title,
     theme: context.theme,
     offerEphemeralStorage: context.offerEphemeralStorage,
     head: [slideCss()],
-    body: `${sections}\n${slideFitScript()}`,
+    body: slideFitScript(),
   });
+  context.budget.charge(Buffer.byteLength(shell));
+  const renderer = buildMarkdownRenderer();
+  const sections: string[] = [];
+  for (const slide of slides) {
+    if (selected !== undefined && slide.index !== selected) continue;
+    const start = `<div class="curio-slide-host" data-slide-host="${slide.index}">
+  <section class="curio-slide${slide.index === 1 ? ' is-cover' : ''}" id="slide-${slide.index}" data-slide-index="${slide.index}" aria-label="Slide ${slide.index}">
+    ${slide.index === 1 ? '<span class="curio-slide__orb" aria-hidden="true"></span><span class="curio-slide__ring" aria-hidden="true"></span>' : ''}
+    <div class="curio-slide__frame"><div class="curio-slide__content">`;
+    const end = `</div></div>
+    <span class="curio-slide__num" aria-hidden="true">${slide.index}</span>
+  </section>
+</div>\n`;
+    context.budget.charge(Buffer.byteLength(start) + Buffer.byteLength(end));
+    const rendered = renderBoundedMarkdown(renderer, slide.markdown, context.budget);
+    sections.push(start, processDocumentText(rendered, assets, context.budget), end);
+  }
+  return shell.replace('<body>\n', () => `<body>\n${sections.join('')}`);
 }
 
 /* ----------------------------- Mermaid / SVG ----------------------------- */
@@ -1239,17 +1329,19 @@ function buildExcalidrawHtml(
     const h = Math.max(0, Number(element.height) || 0);
     const stroke = escapeHtmlAttribute(String(element.strokeColor ?? '#1e293b'));
     const fill = escapeHtmlAttribute(String(element.backgroundColor ?? 'transparent'));
+    const { opacity, strokeWidth, fontSize } = inspectionSceneStyle(element);
+    const style = `fill="${fill}" stroke="${stroke}" stroke-width="${strokeWidth}" opacity="${opacity}"`;
     if (type === 'rectangle') {
-      return `<rect x="${x}" y="${y}" width="${w}" height="${h}" fill="${fill}" stroke="${stroke}" stroke-width="2"/>`;
+      return `<rect x="${x}" y="${y}" width="${w}" height="${h}" ${style}/>`;
     }
     if (type === 'diamond') {
-      return `<polygon points="${x + w / 2},${y} ${x + w},${y + h / 2} ${x + w / 2},${y + h} ${x},${y + h / 2}" fill="${fill}" stroke="${stroke}" stroke-width="2"/>`;
+      return `<polygon points="${x + w / 2},${y} ${x + w},${y + h / 2} ${x + w / 2},${y + h} ${x},${y + h / 2}" ${style}/>`;
     }
     if (type === 'ellipse') {
-      return `<ellipse cx="${x + w / 2}" cy="${y + h / 2}" rx="${w / 2}" ry="${h / 2}" fill="${fill}" stroke="${stroke}" stroke-width="2"/>`;
+      return `<ellipse cx="${x + w / 2}" cy="${y + h / 2}" rx="${w / 2}" ry="${h / 2}" ${style}/>`;
     }
     if (type === 'text') {
-      return `<text x="${x}" y="${y + 16}" fill="${stroke}" font-size="16">${escapeHtmlText(String(element.text ?? '').slice(0, 2000))}</text>`;
+      return `<text x="${x}" y="${y + fontSize}" fill="${stroke}" font-family="sans-serif" font-size="${fontSize}" opacity="${opacity}">${escapeHtmlText(String(element.text ?? '').slice(0, 2000))}</text>`;
     }
     return '';
   }).join('');
@@ -1275,22 +1367,55 @@ function buildCodeHtml(
   });
 }
 
-function buildJsonHtml(
-  snapshot: ResolvedInspectionSnapshot,
-  context: { theme: InspectTheme; offerEphemeralStorage: boolean },
-): string {
-  let pretty = snapshot.content ?? '';
-  try {
-    pretty = JSON.stringify(JSON.parse(pretty), null, 2);
-  } catch {
-    // Publishing validation already rejected invalid JSON; keep raw text if it ever slips through.
-  }
-  return documentShell({
+function buildJsonHtml(snapshot: ResolvedInspectionSnapshot, context: RenderContext): string {
+  const shell = documentShell({
     title: snapshot.title,
     theme: context.theme,
     offerEphemeralStorage: context.offerEphemeralStorage,
-    body: `${DOCUMENT_CSS}<main><pre class="curio-json"><code>${escapeHtmlText(pretty)}</code></pre></main>`,
+    body: `${DOCUMENT_CSS}<main><pre class="curio-json"><code></code></pre></main>`,
   });
+  context.budget.charge(Buffer.byteLength(shell));
+  // JSON was validated at publication. Format its original tokens without building
+  // an object tree or allocating indentation until the entire escaped output fits.
+  const input = Buffer.from(snapshot.content ?? '');
+  function format(output?: Buffer): number {
+    let size = 0, depth = 0, previous = 0;
+    let quoted = false, escaped = false;
+    function emit(byte: number): void {
+      if (output) output[size] = byte;
+      else context.budget.charge(1);
+      size++;
+    }
+    for (const byte of input) {
+      if (!quoted) {
+        if (byte <= 32) continue;
+        const closing = byte === 93 || byte === 125; // ] or }
+        const opened = previous === 91 || previous === 123; // [ or {
+        if (closing) depth = Math.max(0, depth - 1);
+        // Break after commas and around non-empty containers, but keep [] and {} compact.
+        if (previous === 44 || closing !== opened) {
+          emit(10);
+          if (output) output.fill(32, size, size + depth * 2);
+          else context.budget.charge(depth * 2);
+          size += depth * 2;
+        } else if (previous === 58) emit(32);
+        if (byte === 91 || byte === 123) depth++;
+        previous = byte;
+      }
+      if (byte === 34 && !escaped) quoted = !quoted;
+      escaped = quoted && !escaped && byte === 92;
+      const entity = byte === 38 ? '&amp;' : byte === 60 ? '&lt;' : byte === 62 ? '&gt;' : null;
+      if (entity) {
+        if (output) output.write(entity, size, 'ascii');
+        else context.budget.charge(entity.length);
+        size += entity.length;
+      } else emit(byte);
+    }
+    return size;
+  }
+  const pretty = Buffer.alloc(format());
+  format(pretty);
+  return shell.replace('</code>', () => `${pretty.toString('utf8')}</code>`);
 }
 
 /* --------------------------- render snapshots --------------------------- */
@@ -1401,15 +1526,6 @@ function finiteHtmlCheck(html: string, label: string): void {
       { limit: MAX_INSPECT_RENDER_HTML_BYTES, observed: bytes },
     );
   }
-}
-
-function hashInspectionFiles(files: Record<string, string>): string {
-  const hash = createHash('sha256');
-  hash.update('inspection-files\n');
-  for (const key of Object.keys(files).sort()) {
-    hash.update(`${key}\n${files[key] ?? ''}\n`);
-  }
-  return hash.digest('hex');
 }
 
 function checkInspectionFiles(files: Record<string, string>): void {

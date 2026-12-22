@@ -9,6 +9,21 @@
 {{- if ne ($inspection.queueDir | default "" | trimSuffix "/") "/data/inspection-queue" }}
 {{- fail "inspectionWorker.queueDir must be /data/inspection-queue so it matches the shared inspection-queue subPath on the /data volume." }}
 {{- end }}
+{{- $pod := pick (.Values.podSecurityContext | default dict) "runAsUser" "runAsGroup" "fsGroup" "fsGroupChangePolicy" "seccompProfile" "appArmorProfile" }}
+{{- $container := pick (.Values.securityContext | default dict) "runAsUser" "runAsGroup" "seccompProfile" "appArmorProfile" }}
+{{- range $ctx := list $pod $container }}
+{{- if and (hasKey $ctx "runAsUser") (le (int64 $ctx.runAsUser) 0) }}
+{{- fail "inspectionWorker requires a non-root runAsUser" }}
+{{- end }}
+{{- range $profile := list $ctx.seccompProfile $ctx.appArmorProfile }}
+{{- if and $profile (not (has $profile.type (list "RuntimeDefault" "Localhost"))) }}
+{{- fail "inspectionWorker requires RuntimeDefault or Localhost sandbox profiles" }}
+{{- end }}
+{{- end }}
+{{- end }}
+{{- if not $pod.seccompProfile }}
+{{- $_ := set $pod "seccompProfile" (dict "type" "RuntimeDefault") }}
+{{- end }}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -36,7 +51,8 @@ spec:
         {{- toYaml . | nindent 8 }}
       {{- end }}
       securityContext:
-        {{- include "curio.podSecurityContext" . | nindent 8 }}
+        runAsNonRoot: true
+        {{- toYaml $pod | nindent 8 }}
       containers:
         - name: inspection-worker
           image: {{ include "curio.image" . }}
@@ -63,7 +79,16 @@ spec:
             - name: XDG_CACHE_HOME
               value: /tmp
           securityContext:
-            {{- include "curio.containerSecurityContext" . | nindent 12 }}
+            runAsNonRoot: true
+            privileged: false
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
+            {{- with $container }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
           resources:
             {{- toYaml $inspection.resources | nindent 12 }}
           volumeMounts:

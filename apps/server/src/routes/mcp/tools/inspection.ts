@@ -263,7 +263,16 @@ function assertResultBinding(request: InspectRequest, result: InspectCombinedRes
 
 export const inspectionHandlers: Partial<Record<McpToolName, ToolHandler>> = {
   async curio_inspect(ctx, args) {
-    const request = inspectRequestSchema.parse(args);
+    const parsed = inspectRequestSchema.safeParse(args);
+    if (!parsed.success) {
+      // Never serialize Zod's union trees, unknown keys or entire invalid file paths. These
+      // bounds keep even escaped control characters in both MCP representations below 8 KiB.
+      const issue = parsed.error.issues[0];
+      const path = issue?.path.join('.').slice(0, 96) ?? '';
+      const message = issue?.message.slice(0, 240) || 'Invalid inspection request.';
+      throw new ServiceError(400, 'validation_error', message, { path });
+    }
+    const request = parsed.data;
     const raw = await ctx.deps.inspection.inspect(ctx.actor, request);
     const result = inspectCombinedResultSchema.parse(raw);
     assertResultBinding(request, result);

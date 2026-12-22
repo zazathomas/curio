@@ -16,8 +16,10 @@ import {
   MIN_INSPECT_JOB_DEADLINE_MS,
   MIME,
   buildInspectSummary,
+  inspectFailureStatus,
   inspectCombinedResultSchema,
   inspectJobOptionsForViewport,
+  inspectPhysicalSize,
   inspectRequestSchema,
   inspectResultSchema,
   matchesInspectCaptureSize,
@@ -98,10 +100,14 @@ export interface InspectionCallOptions {
   trigger?: InspectionTrigger | undefined;
   /** Exact committed publication expected by the automatic scheduler. */
   publication?: { artifactId: string; version: number; contentSha256: string };
+  /** Internal only: retain source and asset pins for the scheduler's commit fence. */
+  onPinned?: (resolved: ResolvedInspectionSource) => void;
 }
 
 export interface InspectionSummariesQuery {
   version?: number | undefined;
+  /** Bind an expansion to the selected view without promoting current reads to history reads. */
+  expected?: { artifactId: string; version: number; contentSha256: string };
 }
 
 export interface InspectionSummariesView {
@@ -212,16 +218,7 @@ function failureResultFor(
   elapsedMs = 0,
 ): InspectFailureResult {
   const elapsed = Math.min(Math.max(0, Math.floor(elapsedMs)), options.deadline_ms, MAX_INSPECT_DEADLINE_MS);
-  const renderFailure = new Set<InspectErrorCode>([
-    'render_timeout',
-    'renderer_crashed',
-    'render_failed',
-    'interaction_failed',
-    'locator_not_found',
-    'locator_ambiguous',
-    'comparison_failed',
-  ]).has(failure.code);
-  const status = renderFailure ? 'render_failed' : 'unavailable';
+  const status = inspectFailureStatus(failure.code);
   const diagnostics = emptyDiagnostics();
   const summary = buildInspectSummary({
     job_id: jobId,
@@ -347,6 +344,10 @@ function assertResultMatchesJob(job: InspectRenderPackage, result: InspectResult
     throw inspectionResultInvalidError();
   }
   const { options } = job;
+  if (result.status === 'ok' && result.comparison) {
+    const panel = inspectPhysicalSize(options.viewport);
+    if (result.comparison.total_pixels !== panel.width * panel.height) throw inspectionResultInvalidError();
+  }
   // Derive the persistable fields from the submitted package, not worker-supplied labels.
   const summary = buildInspectSummary({
     job_id: job.job_id,
@@ -519,6 +520,7 @@ export class InspectionService {
       provenance: InspectProvenance,
       artifactId: string | null,
       failure: Parameters<typeof failureResultFor>[3],
+      resolved?: ResolvedInspectionSource,
     ) => {
       const results = request.viewports.map((viewport) =>
         failureResultFor(randomUUID(), provenance, inspectJobOptionsForViewport(request, viewport), failure));
@@ -529,6 +531,16 @@ export class InspectionService {
         results,
       });
       await this.audit(actor, request, provenance, artifactId, combined, options.trigger ?? 'manual');
+      if (resolved) {
+        await this.reauthorize(actor, resolved);
+      } else {
+        requireInspectAuthority(actor);
+        await assertInspectionActorLive(actor, this.deps.repo, this.now());
+        const current = await unavailableInspectionPin(actor, request, this.deps);
+        if (current.artifactId !== artifactId || !sameInspectProvenance(current.provenance, provenance)) {
+          throw new ServiceError(409, 'inspection_source_changed', 'The inspection source changed during the request.');
+        }
+      }
       checkBudget();
       return combined;
     };
@@ -555,6 +567,7 @@ export class InspectionService {
     }
     const assets = await loadInspectionAssets(actor, resolved, this.sourceDeps);
     checkBudget();
+    options.onPinned?.(resolved);
     const policy = await this.deps.policy.get();
     const builtJobs: InspectRenderPackage[] = [];
     for (const viewport of request.viewports) {
@@ -573,7 +586,7 @@ export class InspectionService {
         return unavailable(inspectionProvenanceFor(resolved), fp.artifactId, {
           code: unsupportedScene ? 'unsupported' : 'inspector_unavailable', category: 'unavailable',
           message: 'The offline renderer cannot display this diagram. Review it in the editor.',
-        });
+        }, resolved);
       }
     }
 
@@ -714,6 +727,11 @@ export class InspectionService {
       normalized.version ?? access.artifact.currentVersion,
       policy,
     );
+    const expected = normalized.expected;
+    if (expected && (access.artifact.id !== expected.artifactId || version.version !== expected.version ||
+        version.contentSha256 !== expected.contentSha256)) {
+      throw new ServiceError(409, 'inspection_source_changed', 'The selected artifact version changed. Retry the read.');
+    }
     const storeEnabled =
       this.deps.config.INSPECTION_ENABLED === true &&
       this.deps.config.INSPECTION_STORE_SUMMARIES === true;

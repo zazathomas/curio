@@ -1006,7 +1006,8 @@ export function apiRoutes(deps: ApiDeps): Hono<AppEnv> {
           payload.inspection = null;
         } else {
           payload.inspection = await inspectionService().summaries(actor, slug, {
-            version: view.version.version,
+            version: query.version,
+            expected: { artifactId: view.id, version: view.version.version, contentSha256: view.version.content_sha256 },
           });
         }
       }

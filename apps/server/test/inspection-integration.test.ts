@@ -385,6 +385,7 @@ function decodedImages(result: McpToolResult): DecodedInspectionImage[] {
   const images: DecodedInspectionImage[] = [];
   for (let index = 0; index < blocks.length; index += 1) {
     const block = blocks[index]!;
+    if (block.type === 'image') throw new Error(`Unlabelled inspection image at block ${index}`);
     if (block.type !== 'text' || typeof block.text !== 'string') continue;
     let parsed: Record<string, unknown>;
     try {
@@ -393,7 +394,19 @@ function decodedImages(result: McpToolResult): DecodedInspectionImage[] {
       continue;
     }
     if (parsed.type !== 'inspection_image') continue;
-    const next = blocks[index + 1];
+    expect(parsed).toMatchObject({
+      source_kind: expect.stringMatching(/^(artifact|proposal|draft)$/),
+      content_sha256: expect.stringMatching(/^[a-f0-9]{64}$/),
+      viewport_kind: expect.stringMatching(/^(desktop|mobile|custom)$/),
+      viewport_width: expect.any(Number),
+      viewport_height: expect.any(Number),
+      theme: expect.stringMatching(/^(light|dark)$/),
+      capture_id: expect.stringMatching(/\S/),
+      mime: expect.stringMatching(/^image\/(png|jpeg)$/),
+    });
+    // Consume the pair together so any image reached by the loop itself is unbound.
+    index += 1;
+    const next = blocks[index];
     expect(next?.type, `image block must follow label ${String(parsed.label ?? '')}`).toBe('image');
     expect(next?.mimeType).toBe(parsed.mime);
     expect(typeof next?.data).toBe('string');
@@ -403,6 +416,11 @@ function decodedImages(result: McpToolResult): DecodedInspectionImage[] {
     images.push({ label: parsed, mimeType: String(next?.mimeType), base64, bytes });
   }
   return images;
+}
+
+function expectNoImages(result: McpToolResult): void {
+  expect((result.content ?? []).some((block) => block.type === 'image')).toBe(false);
+  expect(decodedImages(result)).toEqual([]);
 }
 
 async function assertDecodable(image: DecodedInspectionImage): Promise<void> {
@@ -524,6 +542,23 @@ afterAll(async () => {
   }
   if (workerDist) await rm(workerDist, { recursive: true, force: true }).catch(() => undefined);
   if (tempRoot) await rm(tempRoot, { recursive: true, force: true }).catch(() => undefined);
+});
+
+it('decodedImages requires exactly one native image immediately after each inspection label', async () => {
+  const bytes = await sharp({ create: { width: 1, height: 1, channels: 3, background: 'white' } }).png().toBuffer();
+  const image = { type: 'image', mimeType: 'image/png', data: bytes.toString('base64') };
+  const label = { type: 'text', text: JSON.stringify({
+    type: 'inspection_image', source_kind: 'draft', content_sha256: 'a'.repeat(64),
+    viewport_kind: 'desktop', viewport_width: 1280, viewport_height: 800, theme: 'light',
+    capture_id: 'initial', mime: image.mimeType, byte_length: bytes.length, width: 1, height: 1,
+  }) };
+  const error = { type: 'text', text: 'Permission denied' };
+  expect(() => decodedImages({ isError: true, content: [error, image] })).toThrow('Unlabelled inspection image');
+  expect(() => decodedImages({ content: [label, image, image] })).toThrow('Unlabelled inspection image');
+  expect(() => decodedImages({ content: [label, label, image] })).toThrow('image block must follow label');
+  const paired = decodedImages({ content: [label, image] });
+  expect(paired).toHaveLength(1);
+  await assertDecodable(paired[0]!);
 });
 
 describe('visual inspection integration with real Chromium and MCP clients', () => {
@@ -742,14 +777,14 @@ describe('visual inspection integration with real Chromium and MCP clients', () 
     const malformed = await inspect('flowchart TD\n A[broken -->');
     expect(resultMeta(malformed)).toMatchObject({ status: 'render_failed', capture_count: 0, visual_judgment: 'not_available' });
     expect(malformed.structuredContent).toMatchObject({ results: [{ error: { code: 'render_failed', category: 'render' } }] });
-    expect(decodedImages(malformed)).toEqual([]);
+    expectNoImages(malformed);
     const partial = await inspectVia(http, {
       source: { kind: 'draft', type: MIME.MARKDOWN,
         content: '```mermaid\nflowchart TD\n A --> B\n```\n\n```mermaid\nflowchart TD\n A[broken -->\n```' },
       viewports: ['desktop'],
     });
     expect(resultMeta(partial)).toMatchObject({ status: 'render_failed', capture_count: 0, visual_judgment: 'not_available' });
-    expect(decodedImages(partial)).toEqual([]);
+    expectNoImages(partial);
   });
 
   it('renders slides, diagrams, React drafts and exact proposal sides without mutating live state', async () => {
@@ -821,7 +856,7 @@ describe('visual inspection integration with real Chromium and MCP clients', () 
       }) }, viewports: ['desktop'],
     });
     expect(resultMeta(unsupported)).toMatchObject({ status: 'unavailable', capture_count: 0, visual_judgment: 'not_available' });
-    expect(decodedImages(unsupported)).toEqual([]);
+    expectNoImages(unsupported);
     const artifactsAfterDiagram = await stack.h.repo.listArtifacts({
       scope: 'mine',
       userId: owner.userId,
@@ -969,7 +1004,7 @@ describe('visual inspection integration with real Chromium and MCP clients', () 
       code: 'locator_not_found',
       category: 'interaction',
     });
-    expect(decodedImages(failed)).toEqual([]);
+    expectNoImages(failed);
     const failedText = (failed.content ?? []).map((block) => block.text ?? '').join('\n');
     expect(failedText).toContain('<untrusted_inspection_error>');
     expect(await stack.h.repo.listAudit({ action: 'artifact.inspected' })).toHaveLength(2);
@@ -998,7 +1033,7 @@ describe('visual inspection integration with real Chromium and MCP clients', () 
       error: 'missing_scope',
       required_scope: 'curio:inspect',
     });
-    expect(decodedImages(denied)).toEqual([]);
+    expectNoImages(denied);
 
     const scopedToken = `curio_${Math.random().toString(16).slice(2, 10)}_${Math.random().toString(36).slice(2, 20)}`;
     await stack.h.repo.insertToken({
@@ -1027,7 +1062,7 @@ describe('visual inspection integration with real Chromium and MCP clients', () 
     expect(asRecord(scopeViolation.structuredContent)).toMatchObject({
       error: 'artifact_scope_violation',
     });
-    expect(decodedImages(scopeViolation)).toEqual([]);
+    expectNoImages(scopeViolation);
 
     const expiredToken = `curio_${Math.random().toString(16).slice(2, 10)}_${Math.random().toString(36).slice(2, 20)}`;
     await stack.h.repo.insertToken(expiredTokenRecord(owner.userId, expiredToken));
@@ -1067,7 +1102,7 @@ describe('visual inspection integration with real Chromium and MCP clients', () 
     });
     expect(unsupported.isError).toBe(true);
     expect(asRecord(unsupported.structuredContent)).toMatchObject({ error: 'validation_error' });
-    expect(decodedImages(unsupported)).toEqual([]);
+    expectNoImages(unsupported);
     expect(await stack.h.repo.listAudit({ action: 'artifact.inspected' })).toHaveLength(0);
 
     // Disabled deployment: tool hidden, direct call returns typed unavailable (never a visual pass).
@@ -1097,7 +1132,7 @@ describe('visual inspection integration with real Chromium and MCP clients', () 
     const unavailableResult = asRecord(asArray(unavailableStructured.results)[0]);
     expect(unavailableResult.status).toBe('unavailable');
     expect(asRecord(unavailableResult.error)).toMatchObject({ code: 'worker_unavailable' });
-    expect(decodedImages(unavailable)).toEqual([]);
+    expectNoImages(unavailable);
     await waitFor(async () => queueEmpty(), 10_000, 'queue cleanup');
   }, 120_000);
 

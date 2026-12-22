@@ -256,6 +256,25 @@ describe('inspection engine: capture, themes, overflow and slides', () => {
     await expectPixel(image, 1205, 400, [0, 0, 255]);
   });
 
+  it('reflects Excalidraw opacity, stroke width and font size in both offline projections', async () => {
+    const scene = (opacity = 100, strokeWidth = 2, fontSize = 16) => JSON.stringify({ elements: [
+      { id: 'box', type: 'rectangle', x: 0, y: 0, width: 120, height: 120, backgroundColor: '#ff0000', opacity, strokeWidth },
+      { id: 'label', type: 'text', x: 140, y: 0, width: 160, height: 100, text: 'Hi', fontSize },
+    ] });
+    for (const prepared of [false, true]) {
+      const capture = async (content: string) => {
+        const source = prepared ? await preparedDraft(MIME.EXCALIDRAW, content) : draftSnapshot(content, { type: MIME.EXCALIDRAW });
+        const result = assertOk(await executeInspection(jobFor(source)));
+        return captureBuffer(result.captures[0]!);
+      };
+      const base = await capture(scene());
+      for (const variant of [scene(0), scene(100, 12), scene(100, 2, 80)]) {
+        const diff = await compareScreenshots(base, await capture(variant), INSPECT_DEFAULT_COMPARISON_THRESHOLDS);
+        expect(diff.pixel_diff_count).toBeGreaterThan(100);
+      }
+    }
+  });
+
   it('fits negative, far-offset and spanning Excalidraw shapes into both offline projections', async () => {
     for (const [left, right] of [[-8000, -7600], [6000, 6400], [-6000, 6000]] as const) {
       const scene = JSON.stringify({ type: 'excalidraw', elements: [

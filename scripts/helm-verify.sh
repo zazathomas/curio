@@ -12,11 +12,16 @@ if ! command -v helm >/dev/null 2>&1; then
   exit 1
 fi
 
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+defaults="$work/default.yaml"
+full="$work/full.yaml"
+
 echo "[helm-verify] helm lint ${CHART}"
 helm lint "${CHART}" >/dev/null
 
 echo "[helm-verify] helm template (defaults)"
-helm template "${RELEASE}" "${CHART}" > /tmp/curio-helm-default.yaml
+helm template "${RELEASE}" "${CHART}" > "$defaults"
 
 echo "[helm-verify] helm template (full feature set)"
 helm template "${RELEASE}" "${CHART}" \
@@ -32,7 +37,7 @@ helm template "${RELEASE}" "${CHART}" \
   --set inspectionWorker.enabled=true \
   --set inspectionWorker.storeSummaries=true \
   --set inspectionWorker.autoPublish=true \
-  > /tmp/curio-helm-full.yaml
+  > "$full"
 
 if helm template "${RELEASE}" "${CHART}" --set inspectionWorker.enabled=true \
   --set inspectionWorker.autoPublish=true >/dev/null 2>&1; then
@@ -65,11 +70,11 @@ render_check() {
   return "${missing}"
 }
 
-render_check /tmp/curio-helm-default.yaml
-render_check /tmp/curio-helm-full.yaml
+render_check "$defaults"
+render_check "$full"
 
 # Default installs must not create the opt-in inspection worker or its policy.
-if grep -q 'inspection-worker' /tmp/curio-helm-default.yaml; then
+if grep -q 'inspection-worker' "$defaults"; then
   echo "[helm-verify] inspection-worker must stay disabled by default" >&2
   exit 1
 fi
@@ -77,8 +82,8 @@ fi
 # Model --reuse-values offline: old release defaults entirely replace the new
 # chart defaults. Also exercise first opt-in with only the enabled override.
 (
-  legacy=$(mktemp -d)
-  trap 'rm -rf "$legacy"' EXIT
+  legacy="$work/legacy"
+  mkdir "$legacy"
   cp -R "$CHART" "$legacy/curio"
   awk '/^inspectionWorker:/ { skip=1; next } /^[[:alnum:]]/ { skip=0 } !skip' \
     "$CHART/values.yaml" > "$legacy/curio/values.yaml"
@@ -137,10 +142,10 @@ extract_manifest() {
   fi
 }
 
-inspect_deploy=/tmp/curio-helm-inspection-deploy.yaml
-inspect_netpol=/tmp/curio-helm-inspection-netpol.yaml
-extract_manifest /tmp/curio-helm-full.yaml 'curio/templates/deployment-inspection-worker.yaml' "${inspect_deploy}"
-extract_manifest /tmp/curio-helm-full.yaml 'curio/templates/networkpolicy-inspection-worker.yaml' "${inspect_netpol}"
+inspect_deploy="$work/inspection-deploy.yaml"
+inspect_netpol="$work/inspection-netpol.yaml"
+extract_manifest "$full" 'curio/templates/deployment-inspection-worker.yaml' "${inspect_deploy}"
+extract_manifest "$full" 'curio/templates/networkpolicy-inspection-worker.yaml' "${inspect_netpol}"
 
 inspect_require() {
   if ! grep -q -- "$2" "$1"; then
@@ -155,6 +160,24 @@ inspect_forbid() {
   fi
 }
 
+# Global application exceptions cannot weaken the inspection sandbox.
+custom="$work/custom.yaml"
+unsafe=(--set inspectionWorker.enabled=true --set securityContext.privileged=true
+  --set securityContext.allowPrivilegeEscalation=true --set securityContext.readOnlyRootFilesystem=false
+  --set 'securityContext.capabilities.add[0]=SYS_ADMIN' --set podSecurityContext.runAsNonRoot=false)
+if helm template "$RELEASE" "$CHART" "${unsafe[@]}" --set podSecurityContext.runAsUser=0 >/dev/null 2>&1; then
+  echo '[helm-verify] inspection worker must reject root execution' >&2
+  exit 1
+fi
+helm template "$RELEASE" "$CHART" "${unsafe[@]}" --set podSecurityContext.runAsUser=1234 \
+  --set podSecurityContext.seccompProfile.type=Localhost --set podSecurityContext.seccompProfile.localhostProfile=inspection.json \
+  --show-only templates/deployment-inspection-worker.yaml > "$custom"
+for setting in 'runAsUser: 1234' 'runAsNonRoot: true' 'privileged: false' 'allowPrivilegeEscalation: false' \
+  'readOnlyRootFilesystem: true' 'drop:' '- ALL' 'localhostProfile: inspection.json'; do
+  inspect_require "$custom" "$setting"
+done
+inspect_forbid "$custom" 'SYS_ADMIN|add:|privileged: true|allowPrivilegeEscalation: true|readOnlyRootFilesystem: false|runAsNonRoot: false'
+
 # Hardened, credential-free inspection worker: non-root Chromium sandbox with bounded
 # tmpfs and no credentials or service account token.
 inspect_require "${inspect_deploy}" 'automountServiceAccountToken: false'
@@ -168,8 +191,8 @@ inspect_require "${inspect_deploy}" 'type: RuntimeDefault'
 inspect_require "${inspect_deploy}" 'medium: Memory'
 inspect_require "${inspect_deploy}" 'sizeLimit:'
 for key in INSPECTION_STORE_SUMMARIES INSPECTION_AUTO_PUBLISH; do
-  inspect_require /tmp/curio-helm-default.yaml "${key}: \"false\""
-  inspect_require /tmp/curio-helm-full.yaml "${key}: \"true\""
+  inspect_require "$defaults" "${key}: \"false\""
+  inspect_require "$full" "${key}: \"true\""
   inspect_forbid "${inspect_deploy}" "${key}"
 done
 inspect_require "${inspect_deploy}" 'subPath: inspection-queue'
@@ -179,7 +202,7 @@ inspect_forbid "${inspect_deploy}" 'mountPath: /data$'
 inspect_require "${inspect_deploy}" 'INSPECTION_NO_NETWORK'
 inspect_require "${inspect_deploy}" '- /data/inspection-queue'
 inspect_require "${inspect_deploy}" 'claimName:'
-if ! grep -q 'INSPECTION_QUEUE_DIR: "/data/inspection-queue"' /tmp/curio-helm-full.yaml; then
+if ! grep -q 'INSPECTION_QUEUE_DIR: "/data/inspection-queue"' "$full"; then
   echo "[helm-verify] server must use the shared /data/inspection-queue path" >&2
   exit 1
 fi
@@ -195,28 +218,28 @@ inspect_forbid "${inspect_deploy}" 'privileged: true'
 inspect_require "${inspect_netpol}" 'kind: NetworkPolicy'
 inspect_require "${inspect_netpol}" 'ingress: \[\]'
 inspect_require "${inspect_netpol}" 'egress: \[\]'
-if grep -q -- '--no-sandbox' /tmp/curio-helm-full.yaml; then
+if grep -q -- '--no-sandbox' "$full"; then
   echo "[helm-verify] rendered chart must never disable the Chromium sandbox" >&2
   exit 1
 fi
 
 for key in OIDC_GROUP_CLAIM OIDC_GROUP_PATTERNS OIDC_FETCH_USERINFO OIDC_SCOPES; do
-  if ! grep -q -- "  ${key}:" /tmp/curio-helm-full.yaml; then
-    echo "[helm-verify] MISSING in /tmp/curio-helm-full.yaml: ${key}" >&2
+  if ! grep -q -- "  ${key}:" "$full"; then
+    echo "[helm-verify] MISSING in $full: ${key}" >&2
     exit 1
   fi
 done
 
-if grep -q 'value: /api' /tmp/curio-helm-full.yaml; then
+if grep -q 'value: /api' "$full"; then
   echo "[helm-verify] RENDER_ORIGIN ingress must never expose /api" >&2
   exit 1
 fi
 
-if grep -q 'tailscale-init' /tmp/curio-helm-full.yaml; then
+if grep -q 'tailscale-init' "$full"; then
   echo "[helm-verify] tailscale-init wait loop deadlocks pod startup; use a native sidecar" >&2
   exit 1
 fi
-if ! grep -q 'restartPolicy: Always' /tmp/curio-helm-full.yaml; then
+if ! grep -q 'restartPolicy: Always' "$full"; then
   echo "[helm-verify] tailscale sidecar must set restartPolicy: Always" >&2
   exit 1
 fi
