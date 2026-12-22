@@ -32,11 +32,15 @@ test('container seccomp and non-root settings alone cannot satisfy the Chromium 
   const browser = { ...baseline, args: ['--remote-debugging-pipe'] };
   const renderer = { ...baseline, args: ['--type=renderer'], depth: 2, filters: 2 };
   assert.equal(sandboxActive([browser, renderer], baseline), true);
+  // Real Chromium renderers expose one space-joined argv element in /proc.
+  const joinedRenderer = { ...renderer, args: [`/usr/lib/chromium/chromium --type=renderer --remote-debugging-pipe`, ''] };
+  assert.equal(sandboxActive([browser, joinedRenderer], baseline), true);
   for (const change of [{ depth: 1 }, { filters: 1 }, { noNewPrivs: 0 }, { seccomp: 0 }]) {
     assert.equal(sandboxActive([browser, { ...renderer, ...change }], baseline), false);
   }
   for (const arg of ['no-sandbox', 'disable-seccomp-filter-sandbox']) {
     assert.throws(() => sandboxActive([{ args: [...browser.args, `--${arg}`] }, renderer], baseline));
+    assert.throws(() => sandboxActive([browser, { ...joinedRenderer, args: [`--type=renderer --${arg}`] }], baseline));
   }
 });
 

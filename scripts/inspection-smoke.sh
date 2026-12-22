@@ -40,8 +40,6 @@ node -e '
 ' "$SECCOMP_PROFILE"
 node --test "$REPO_ROOT/docker/inspection-compose.test.mjs"
 
-# Bootstrap local dependency links used by later focused worker checks.
-(cd "$REPO_ROOT" && pnpm install --frozen-lockfile --prefer-offline --filter @curio/inspection-worker...)
 node --test "$REPO_ROOT/docker/inspection-smoke.test.mjs"
 if [[ "${INSPECTION_SMOKE_SKIP_BUILD:-0}" != "1" ]]; then
   echo "inspection smoke: building ${IMAGE}"

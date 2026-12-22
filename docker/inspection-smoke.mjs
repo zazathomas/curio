@@ -63,11 +63,23 @@ function processes() {
   return rows;
 }
 
+// Chromium rewrites renderer argv into one space-joined element in /proc, so match tokens,
+// not array elements.
+function argTokens(p) {
+  return p.args.flatMap((arg) => arg.split(/\s+/).filter(Boolean));
+}
+
+function hasArg(p, expected) {
+  return argTokens(p).includes(expected);
+}
+
 export function sandboxActive(rows, baseline) {
-  const browser = rows.find((p) => p.args.includes('--remote-debugging-pipe'));
-  const renderers = rows.filter((p) => p.args.includes('--type=renderer'));
+  const browser = rows.find((p) => hasArg(p, '--remote-debugging-pipe') &&
+    !argTokens(p).some((arg) => arg.startsWith('--type=')));
+  const renderers = rows.filter((p) => hasArg(p, '--type=renderer'));
   for (const p of [browser, ...renderers]) {
-    if (p?.args.some((arg) => /^--(?:no-sandbox|disable-(?:seccomp-filter|namespace|setuid|gpu)-sandbox|single-process)(?:=|$)/.test(arg))) {
+    if (p && argTokens(p).some((arg) =>
+      /^--(?:no-sandbox|disable-(?:seccomp-filter|namespace|setuid|gpu)-sandbox|single-process)(?:=|$)/.test(arg))) {
       throw new Error('Chromium sandbox disabled');
     }
   }
@@ -97,7 +109,7 @@ async function smoke() {
     while (!(await Promise.race([finished, delay(35, false)]))) {
       const rows = processes();
       if (!sandboxActive(rows, baseline) || observed) continue;
-      const child = rows.find((p) => p.args.includes('--child'));
+      const child = rows.find((p) => hasArg(p, '--child'));
       if (!child) continue;
       observed = true;
       if (interrupt) process.kill(child.pid, 'SIGKILL');
