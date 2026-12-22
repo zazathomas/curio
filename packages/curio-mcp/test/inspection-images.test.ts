@@ -37,6 +37,8 @@ import {
   parseCodexJsonLine,
   parseOpencodeLine,
   parsePiRpcLine,
+  RunnerExitError,
+  type RunnerKind,
 } from '../src/agent/runners.js';
 import { ALWAYS_ON_AGENT_SYSTEM_PROMPT, buildAgentSystemPrompt } from '../src/agent/security.js';
 
@@ -558,12 +560,19 @@ describe('text-only visual fallback', () => {
         { type: 'agent_end', messages: [{ role: 'assistant', content: [{ type: 'text', text }] }] },
       ],
     };
+    const result = await runFixture(kind, events[kind]);
+    expect(result.replyText).toContain(TEXT_ONLY_VISUAL_NOTICE);
+    expect(result.replyText).toContain(text);
+    expect(JSON.stringify(result)).not.toContain(marker);
+  });
+
+  async function runFixture(kind: RunnerKind, output: unknown[] | string, maxOutputBytes?: number) {
     const cwd = await mkdtemp(path.join(tmpdir(), 'curio-image-runner-'));
     try {
       const bin = path.join(cwd, 'runner');
-      await writeFile(bin, `#!/usr/bin/env node
+      const script = typeof output === 'string' ? `process.stdout.write(${JSON.stringify(output)});` : `
 const send = value => console.log(JSON.stringify(value));
-const emit = () => ${JSON.stringify(events[kind])}.forEach(send);
+const emit = () => ${JSON.stringify(output)}.forEach(send);
 if ('${kind}' === 'acp' || '${kind}' === 'pi') {
   require('node:readline').createInterface({input: process.stdin}).on('line', line => {
     const {id, method} = JSON.parse(line);
@@ -571,15 +580,69 @@ if ('${kind}' === 'acp' || '${kind}' === 'pi') {
     if (method) send({jsonrpc:'2.0', id, result: {sessionId:'s', stopReason:'end_turn'}});
   });
 } else emit();
-`, { mode: 0o700 });
-      const result = await getRunnerAdapter(kind).run({ slug: 'doc', prompt: 'inspect only', cwd, bin, timeoutMs: 5000 });
-      expect(result.replyText).toContain(TEXT_ONLY_VISUAL_NOTICE);
-      expect(result.replyText).toContain(text);
-      expect(JSON.stringify(result)).not.toContain(marker);
+`;
+      await writeFile(bin, `#!/usr/bin/env node\n${script}`, { mode: 0o700 });
+      return await getRunnerAdapter(kind).run({ slug: 'doc', prompt: 'inspect only', cwd, bin, timeoutMs: 5000, maxOutputBytes });
     } finally {
       if (kind === 'pi') disposeWarmWorkers();
       await rm(cwd, { recursive: true, force: true });
     }
+  }
+
+  it.each(['acp', 'opencode', 'claude', 'codex', 'pi'] as const)('retains the %s assistant image disclosure after replacement or a full buffer', async (kind) => {
+    const image = { type: 'image', mimeType: 'image/png', data: marker };
+    const text = 'Looks good';
+    const message = { role: 'assistant', content: [{ type: 'text', text: 'Before' }, image] };
+    const chunk = (content: unknown) => ({
+      jsonrpc: '2.0', method: 'session/update', params: { sessionId: 's', update: { sessionUpdate: 'agent_message_chunk', content } },
+    });
+    const events = {
+      acp: [chunk({ type: 'text', text }), chunk(image)],
+      opencode: [{ type: 'text', part: { text } }, { type: 'image', part: image }],
+      claude: [{ type: 'assistant', message }, { type: 'result', result: text }],
+      codex: [
+        { type: 'item.completed', item: { type: 'message', ...message } },
+        { type: 'item.completed', item: { type: 'agent_message', text } },
+      ],
+      pi: [{ type: 'message_end', message }, { type: 'agent_end', messages: [{ role: 'assistant', content: text }] }],
+    };
+    const result = await runFixture(kind, events[kind], text.length);
+    expect(result.replyText).toBe(`${TEXT_ONLY_VISUAL_NOTICE}\n${text}`);
+    expect(JSON.stringify(result)).not.toContain(marker);
+  });
+
+  it('does not duplicate a disclosure already present in the final assistant message', async () => {
+    const result = await runFixture('claude', [{ type: 'assistant', message: { content: [
+      { type: 'text', text: 'Before' }, { type: 'image', mimeType: 'image/png', data: marker },
+    ] } }]);
+    expect(result.replyText.split(TEXT_ONLY_VISUAL_NOTICE)).toHaveLength(2);
+    expect(JSON.stringify(result)).not.toContain(marker);
+  });
+
+  it('fails closed on a truncated OpenCode image event while retaining plain text mode', async () => {
+    const line = `{"type":"tool_result","part":{"content":[{"type":"image","data":"${marker}`;
+    const error = await runFixture('opencode', line).catch((err: unknown) => err);
+    expect(error).toBeInstanceOf(RunnerExitError);
+    expect(String(error)).toContain('visual verification unavailable');
+    expect(JSON.stringify(error)).not.toContain(marker);
+    expect((await runFixture('opencode', 'Plain reply')).replyText).toBe('Plain reply');
+  });
+
+  it('keeps benign Pi wrapper JSON but excludes image events from the clean-exit fallback', async () => {
+    const answer = '{"answer":"done"}';
+    expect((await runFixture('pi', answer)).replyText).toBe(answer);
+    const typed = '{"type":"answer", "value":"done"}';
+    expect((await runFixture('pi', typed)).replyText).toBe(typed);
+    const image = { type: 'image', mimeType: 'image/png', data: marker };
+    const rpc = JSON.stringify({ type: 'tool_execution_end', result: { content: [image] } });
+    for (const line of [rpc, JSON.stringify({ answer: [image] })]) {
+      const result = await runFixture('pi', line);
+      expect(result.replyText).toBe(TEXT_ONLY_VISUAL_NOTICE);
+      expect(JSON.stringify(result)).not.toContain(marker);
+    }
+    const partial = await runFixture('pi', `${answer}\n${rpc.slice(0, -3)}`);
+    expect(partial.replyText).toBe(answer);
+    expect(JSON.stringify(partial)).not.toContain(marker);
   });
 
   it('preserves inspection-only and correction safeguards with or without a persona', () => {

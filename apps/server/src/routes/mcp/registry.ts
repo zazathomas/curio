@@ -6,8 +6,17 @@
  */
 
 import {
+  BUNDLE_ENTRYPOINTS,
   GOVERNANCE_TOOLS,
   IDEMPOTENCY_KEY_MAX_LENGTH,
+  INSPECTABLE_MIME_TYPES,
+  INSPECT_LOCATOR_ROLES,
+  INSPECT_PRESS_KEYS,
+  MAX_INSPECT_DEADLINE_MS,
+  MAX_INSPECT_FILES,
+  MAX_INSPECT_FILL_CHARS,
+  MAX_INSPECT_SOURCE_BYTES,
+  MAX_INSPECT_STEPS,
   PDF_LAYOUTS,
   PDF_MEDIA_MODES,
   PDF_ORIENTATIONS,
@@ -19,6 +28,8 @@ import {
   TOOL_ANNOTATIONS,
   TOOL_SCOPES,
   hasScope,
+  isBundleCapable,
+  type InspectStep,
   type Scope,
   type ToolAnnotations,
 } from '@curio/shared';
@@ -90,6 +101,53 @@ const ARTIFACT_PROP = {
   type: 'string',
   description: 'Artifact identifier: slug (e.g. "quiet-harbor-4f2a"), curio://slug, or browser URL.',
 } as const;
+
+function strictObject(properties: Record<string, unknown>, required = Object.keys(properties)) {
+  return { type: 'object', additionalProperties: false, properties, required };
+}
+
+const INSPECT_TEXT = {
+  type: 'string', minLength: 1, maxLength: 200, pattern: '\\S', not: { pattern: '[\\x00-\\x1f\\x7f]' },
+};
+const INSPECT_ID = { type: 'string', pattern: '^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$' };
+const INSPECT_LOCATOR = {
+  oneOf: [
+    strictObject({ role: { type: 'string', enum: INSPECT_LOCATOR_ROLES }, name: INSPECT_TEXT }),
+    strictObject({ label: INSPECT_TEXT }),
+  ],
+};
+const INSPECT_TIMEOUT = { type: 'integer', minimum: 1, maximum: MAX_INSPECT_DEADLINE_MS };
+
+function inspectStep(action: InspectStep['action'], fields: Record<string, unknown>, required = Object.keys(fields)) {
+  return strictObject({ action: { type: 'string', const: action }, ...fields }, ['action', ...required]);
+}
+
+const INSPECT_STEP = {
+  oneOf: [
+    inspectStep('click', { locator: INSPECT_LOCATOR }),
+    inspectStep('fill', {
+      locator: INSPECT_LOCATOR,
+      value: { type: 'string', maxLength: MAX_INSPECT_FILL_CHARS, pattern: '^[^\\x00]*$' },
+    }),
+    inspectStep('select', {
+      locator: INSPECT_LOCATOR,
+      value: { oneOf: [INSPECT_TEXT, { type: 'array', minItems: 1, maxItems: 10, items: INSPECT_TEXT }] },
+    }),
+    inspectStep('press', { locator: INSPECT_LOCATOR, key: { type: 'string', enum: INSPECT_PRESS_KEYS } }, ['key']),
+    inspectStep('scroll', {
+      locator: INSPECT_LOCATOR,
+      direction: { type: 'string', enum: ['up', 'down', 'left', 'right'] },
+      amount: { type: 'integer', minimum: 1, maximum: 20_000, default: 600 },
+    }, ['direction']),
+    inspectStep('wait_for', {
+      locator: INSPECT_LOCATOR,
+      state: { type: 'string', enum: ['visible', 'hidden', 'attached', 'enabled'] },
+      timeout_ms: INSPECT_TIMEOUT,
+    }, ['locator']),
+    inspectStep('wait_for', { timeout_ms: INSPECT_TIMEOUT }),
+    inspectStep('capture', { id: INSPECT_ID, full_page: { type: 'boolean' } }, []),
+  ],
+};
 
 /** Advertised `idempotency_key` argument for every mutation with a 24-hour retry contract. */
 const IDEMPOTENCY_PROP = {
@@ -676,6 +734,7 @@ export const TOOL_SCHEMAS: Partial<Record<McpToolName, { description: string; in
     inputSchema: {
       type: 'object',
       required: ['source'],
+      additionalProperties: false,
       properties: {
         source: {
           description:
@@ -698,21 +757,25 @@ export const TOOL_SCHEMAS: Partial<Record<McpToolName, { description: string; in
               properties: {
                 kind: { type: 'string', const: 'proposal' },
                 artifact: ARTIFACT_PROP,
-                proposal_id: { type: 'string', minLength: 1, maxLength: 128 },
+                proposal_id: INSPECT_ID,
                 side: { type: 'string', enum: ['base', 'staged'], default: 'staged' },
               },
             },
-            {
-              type: 'object',
-              additionalProperties: false,
-              required: ['kind', 'type'],
-              properties: {
-                kind: { type: 'string', const: 'draft' },
-                type: { type: 'string', enum: [...SUPPORTED_MIME_TYPES] },
-                content: { type: 'string' },
-                files: { type: 'object', additionalProperties: { type: 'string' } },
+            strictObject({
+              kind: { type: 'string', const: 'draft' },
+              type: { type: 'string', enum: INSPECTABLE_MIME_TYPES },
+              content: { type: 'string', minLength: 1, maxLength: MAX_INSPECT_SOURCE_BYTES },
+            }),
+            ...INSPECTABLE_MIME_TYPES.filter(isBundleCapable).map((mime) => strictObject({
+              kind: { type: 'string', const: 'draft' },
+              type: { type: 'string', const: mime },
+              files: {
+                type: 'object', maxProperties: MAX_INSPECT_FILES,
+                propertyNames: { minLength: 1, maxLength: 512 },
+                additionalProperties: { type: 'string', maxLength: MAX_INSPECT_SOURCE_BYTES },
+                anyOf: BUNDLE_ENTRYPOINTS[mime]!.map((entry) => ({ required: [entry] })),
               },
-            },
+            })),
           ],
         },
         viewports: {
@@ -750,10 +813,10 @@ export const TOOL_SCHEMAS: Partial<Record<McpToolName, { description: string; in
         diagnostics: { type: 'boolean', default: true },
         steps: {
           type: 'array',
-          maxItems: 10,
+          maxItems: MAX_INSPECT_STEPS,
           description:
             'Replayable accessible interactions (click, fill, select, scroll, press, wait_for, capture). No selectors, scripts, URLs or arbitrary JavaScript.',
-          items: { type: 'object', description: 'One replayable accessible interaction step.' },
+          items: INSPECT_STEP,
         },
         deadline_ms: { type: 'integer', minimum: 50, maximum: 20000, default: 20000 },
         comparison: {

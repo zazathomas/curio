@@ -4,11 +4,13 @@
  * image encoding/dimension validation, symlink safety, cancellation and cleanup.
  */
 
-import { lstat, mkdtemp, mkdir, readFile, readdir, rename, rm, symlink, utimes, writeFile } from 'node:fs/promises';
+import { lstat, mkdtemp, mkdir, open, readFile, readdir, rename, rm, symlink, utimes, writeFile, type FileHandle } from 'node:fs/promises';
 import path from 'node:path';
 import { tmpdir } from 'node:os';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { runInspectionQueue } from '../../inspection-worker/src/queue.js';
 import sharp from 'sharp';
+import { CompactEncrypt, compactDecrypt, generateKeyPair, importJWK } from 'jose';
 import {
   MIME,
   buildInspectSummary,
@@ -98,7 +100,7 @@ function diagnostics(): InspectDiagnostics {
 
 async function successResult(job: InspectRenderPackage): Promise<Extract<InspectResult, { status: 'ok' }>> {
   const png = await sharp({
-    create: { width: 8, height: 8, channels: 4, background: { r: 255, g: 0, b: 0, alpha: 1 } },
+    create: { width: 1280, height: 800, channels: 4, background: { r: 255, g: 0, b: 0, alpha: 1 } },
   })
     .png()
     .toBuffer();
@@ -128,13 +130,13 @@ async function successResult(job: InspectRenderPackage): Promise<Extract<Inspect
         mime: 'image/png',
         data_base64: png.toString('base64'),
         byte_length: captureBytes,
-        width: 8,
-        height: 8,
+        width: 1280,
+        height: 800,
         geometry: {
           viewport_width: 1280,
           viewport_height: 800,
-          content_width: 8,
-          content_height: 8,
+          content_width: 1280,
+          content_height: 800,
           scroll_x: 0,
           scroll_y: 0,
           device_scale_factor: 1,
@@ -175,8 +177,11 @@ function respondWith(
   const outbox = path.join(queueDir, 'outbox');
   return (async () => {
     await waitForFile(inboxFile);
+    const { result_key } = JSON.parse(await readFile(inboxFile, 'utf8'));
     const content = await make();
-    await writeResultFile(outbox, id, content);
+    const sealed = await new CompactEncrypt(Buffer.from(content))
+      .setProtectedHeader({ alg: 'ECDH-ES', enc: 'A256GCM', kid: id }).encrypt(await importJWK(result_key, 'ECDH-ES'));
+    await writeResultFile(outbox, id, sealed);
   })();
 }
 
@@ -226,6 +231,44 @@ describe('inspection queue server client: availability and admission', () => {
       expect(await readdir(path.join(queueDir, sub))).toEqual([]);
     }
     expect(svc.quotas()).toEqual({ users: {}, credentials: {} });
+  });
+
+  it('leaves only ciphertext across interruption and rejects snapshots after restart', async () => {
+    const root = await tempDir();
+    const job = makeJob(jobId(65), 5000);
+    const result = await successResult(job);
+    const childEntry = path.join(await tempDir(), 'child.mjs');
+    await writeFile(childEntry, `process.stdin.resume(); process.stdout.write(${JSON.stringify(JSON.stringify(result))});`);
+    const config = testConfig(root);
+    const inbox = path.join(root, 'inbox', `${job.job_id}.job.json`);
+    const outbox = path.join(root, 'outbox', `${job.job_id}.result.json`);
+    // Publish normally, but keep only the on-volume request as if the server stopped.
+    const stop = new AbortController();
+    const first = new InspectionQueueService({ config }).execute(job, { signal: stop.signal });
+    await waitForFile(inbox);
+    const snapshot = await readFile(inbox, 'utf8');
+    expect(JSON.parse(snapshot)).toEqual({ job, result_key: { kty: 'EC', crv: 'P-256', x: expect.any(String), y: expect.any(String) } });
+    stop.abort();
+    await expect(first).rejects.toMatchObject({ code: 'inspection_cancelled' });
+    await writeFile(inbox, snapshot, { mode: 0o600 });
+    await runInspectionQueue({ root, once: true, childEntry });
+    const sealed = await readFile(outbox, 'utf8');
+    expect(sealed).not.toContain(result.captures[0]!.data_base64);
+    expect(sealed).not.toContain('data_base64');
+    expect(sealed.split('.')).toHaveLength(5);
+    const restartedKeys = await generateKeyPair('ECDH-ES');
+    await expect(compactDecrypt(sealed, restartedKeys.privateKey)).rejects.toThrow();
+    // Even reusing the exact job ID cannot recover the retained result, nor downgrade to plaintext.
+    expect(await new InspectionQueueService({ config }).execute(job))
+      .toMatchObject({ status: 'unavailable', summary: { capture_count: 0 } });
+    const pending = new InspectionQueueService({ config }).execute(job);
+    await waitForFile(inbox);
+    await writeResultFile(path.dirname(outbox), job.job_id, JSON.stringify(result));
+    expect(await pending).toMatchObject({ status: 'unavailable', summary: { capture_count: 0 } });
+    const restarted = new InspectionQueueService({ config }).execute(job);
+    await waitForFile(inbox);
+    await runInspectionQueue({ root, once: true, childEntry });
+    expect(await restarted).toEqual(result);
   });
 
   it('admits simultaneous first submissions and rejects an unsafe existing directory', async () => {
@@ -354,6 +397,17 @@ describe('inspection queue server client: availability and admission', () => {
     expect(result4.status).toBe('unavailable');
     if (result4.status !== 'ok') expect(result4.error.details?.reason).toBe('invalid_payload');
 
+    const tinyJob = makeJob(jobId(51));
+    const tiny = await successResult(tinyJob);
+    const pixel = await sharp({ create: { width: 1, height: 1, channels: 3, background: 'red' } }).png().toBuffer();
+    Object.assign(tiny.captures[0]!, { width: 1, height: 1, data_base64: pixel.toString('base64'), byte_length: pixel.length });
+    tiny.summary.capture_bytes = pixel.length;
+    const tinyResponder = respondWith(queueDir, tinyJob.job_id, async () => JSON.stringify(tiny));
+    const rejected = await svc.execute(tinyJob);
+    await tinyResponder;
+    expect(rejected).toMatchObject({ status: 'unavailable', error: { details: { reason: 'invalid_payload' } }, summary: { capture_count: 0 } });
+    expect(rejected).not.toHaveProperty('captures');
+
     const job5 = makeJob(jobId(50));
     const corrupt = await successResult(job5);
     const capture = corrupt.captures[0]!;
@@ -391,6 +445,105 @@ describe('inspection queue server client: availability and admission', () => {
     for (const sub of ['inbox', 'processing', 'outbox']) {
       expect(await readdir(path.join(queueDir, sub))).toEqual([]);
     }
+  });
+
+  it('fences a stalled publisher after takeover without releasing its successor', async () => {
+    const root = await tempDir();
+    const config = testConfig(root);
+    const queueLimits = { maxJobs: 1, admissionLockStaleMs: 100, pollMs: 5 };
+    const first = new InspectionQueueService({ config, queueLimits });
+    const second = new InspectionQueueService({ config, queueLimits });
+    const probe = await open(root, 'r');
+    const prototype: FileHandle = Object.getPrototypeOf(probe);
+    await probe.close();
+    const started = [false, false];
+    const resume: Array<() => void> = [];
+    const stall = (index: number) => new Promise<void>((resolve) => {
+      resume[index] = resolve;
+      started[index] = true;
+    });
+    const sync = vi.spyOn(prototype, 'sync').mockImplementationOnce(() => stall(0)).mockImplementationOnce(() => stall(1));
+    const controller = new AbortController();
+    const submit = (service: InspectionQueueService, n: number) => service.execute(makeJob(jobId(n), 3000),
+      { signal: controller.signal }).catch((error: unknown) => error);
+    const old = submit(first, 60);
+    let current: Promise<unknown> | undefined;
+    try {
+      await vi.waitFor(() => expect(started[0]).toBe(true));
+      await new Promise((resolve) => setTimeout(resolve, 150));
+      current = submit(second, 61);
+      await vi.waitFor(() => expect(started[1]).toBe(true));
+      const before = await readdir(path.join(root, 'inbox'));
+      expect(before).toHaveLength(1);
+      expect(before[0]).toContain(`.${jobId(61)}.job.json.`);
+      resume[0]!();
+      expect(await old).toMatchObject({ code: 'inspection_queue_unavailable' });
+      expect(await readdir(path.join(root, 'inbox'))).toEqual(before);
+      resume[1]!();
+      await waitForFile(path.join(root, 'inbox', `${jobId(61)}.job.json`));
+      expect(await submit(first, 62)).toMatchObject({ code: 'work_overloaded' });
+      expect(await readdir(path.join(root, 'inbox'))).toEqual([`${jobId(61)}.job.json`]);
+    } finally {
+      sync.mockRestore();
+      controller.abort();
+      for (const release of resume) release();
+      await Promise.all([old, current]);
+    }
+  });
+
+  it('withdraws a running worker claim, kills the delayed image producer and leaves no late result', async () => {
+    const root = await tempDir();
+    const job = makeJob(jobId(63), 5000);
+    const childEntry = path.join(root, 'delayed.mjs');
+    const pidFile = path.join(root, 'pid');
+    await writeFile(childEntry, `import { writeFileSync } from 'node:fs';
+      process.stdin.resume(); writeFileSync(${JSON.stringify(pidFile)}, String(process.pid));
+      setTimeout(() => process.stdout.write(${JSON.stringify(JSON.stringify(await successResult(job)))}), 1200);`);
+    const svc = new InspectionQueueService({ config: testConfig(root), queueLimits: { pollMs: 5 } });
+    const controller = new AbortController();
+    const pending = svc.execute(job, { signal: controller.signal });
+    await waitForFile(path.join(root, 'inbox', `${job.job_id}.job.json`));
+    const worker = runInspectionQueue({ root, once: true, childEntry });
+    await waitForFile(pidFile, 4000);
+    const pid = Number(await readFile(pidFile, 'utf8'));
+    controller.abort();
+    await expect(pending).rejects.toMatchObject({ code: 'inspection_cancelled' });
+    await vi.waitFor(() => expect(() => process.kill(pid, 0)).toThrow(), { timeout: 900 });
+    await worker;
+    await new Promise((resolve) => setTimeout(resolve, 1250));
+    for (const name of ['inbox', 'processing', 'outbox']) expect(await readdir(path.join(root, name))).toEqual([]);
+  });
+
+  it('withdraws an image already staged by the worker before its atomic result rename', async () => {
+    const root = await tempDir();
+    const job = makeJob(jobId(64), 5000);
+    const childEntry = path.join(root, 'image.mjs');
+    await writeFile(childEntry, `process.stdin.resume(); process.stdout.write(${JSON.stringify(JSON.stringify(await successResult(job)))});`);
+    const controller = new AbortController();
+    const svc = new InspectionQueueService({ config: testConfig(root), queueLimits: { pollMs: 5 } });
+    const pending = svc.execute(job, { signal: controller.signal });
+    await waitForFile(path.join(root, 'inbox', `${job.job_id}.job.json`));
+    const probe = await open(root, 'r');
+    const prototype: FileHandle = Object.getPrototypeOf(probe);
+    await probe.close();
+    let resume!: () => void;
+    const paused = new Promise<void>((resolve) => { resume = resolve; });
+    const sync = vi.spyOn(prototype, 'sync').mockImplementationOnce(() => paused);
+    const worker = runInspectionQueue({ root, once: true, childEntry });
+    try {
+      await vi.waitFor(() => expect(sync).toHaveBeenCalledOnce(), { timeout: 3000 });
+      const staged = await readFile(path.join(root, 'outbox', `.${job.job_id}.result.json.tmp`), 'utf8');
+      expect(staged.split('.')).toHaveLength(5);
+      expect(staged).not.toContain('data_base64');
+      controller.abort();
+      await expect(pending).rejects.toMatchObject({ code: 'inspection_cancelled' });
+      expect(await readdir(path.join(root, 'outbox'))).toEqual([]);
+    } finally {
+      resume();
+      sync.mockRestore();
+      await worker;
+    }
+    for (const name of ['inbox', 'processing', 'outbox']) expect(await readdir(path.join(root, name))).toEqual([]);
   });
 
   it('bounds admission atomically across service instances and enforces per-user/credential quotas', async () => {
@@ -489,7 +642,7 @@ describe('inspection result validation helpers', () => {
     const jpeg = await sharp(png).jpeg().toBuffer();
     const corrupt = Buffer.from(png);
     corrupt.writeUInt32BE(0, corrupt.indexOf('IDAT') + 4);
-    expect(await sharp(corrupt).metadata()).toMatchObject({ format: 'png', width: 8, height: 8 });
+    expect(await sharp(corrupt).metadata()).toMatchObject({ format: 'png', width: 1280, height: 800 });
     for (const [image, mime, expected] of [
       [jpeg, 'image/jpeg', true], [jpeg, 'image/png', false], [corrupt, 'image/png', false],
       [png.subarray(0, -12), 'image/png', false], [Buffer.from('image:main'), 'image/png', false],

@@ -292,6 +292,8 @@ export function agentRouteRule(method: string, path: string): AgentRouteRule {
     return writesCommentThread ? SCOPE.COMMENT : SCOPE.READ;
   }
   if (resource !== 'artifacts') return null;
+  // Both capture and standalone summary reads use the dedicated scope.
+  if (action === 'inspect' || action === 'inspections' || action === 'inspection') return SCOPE.INSPECT;
   if (method === 'GET' || method === 'HEAD') {
     return action === 'download' ? SCOPE.EXPORT : SCOPE.READ;
   }
@@ -329,8 +331,6 @@ export function agentRouteRule(method: string, path: string): AgentRouteRule {
   if (action === 'refresh') return method === 'GET' || method === 'HEAD' ? SCOPE.READ : SCOPE.WRITE;
   // Browser checks: agents may read findings (curio:read); only a reviewer's browser session runs them.
   if (action === 'checks') return method === 'GET' || method === 'HEAD' ? SCOPE.READ : 'human';
-  // Visual inspection endpoints (published, proposal or draft) use the opt-in inspect scope.
-  if (action === 'inspect' || action === 'inspections' || action === 'inspection') return SCOPE.INSPECT;
   // Source pins: reading is a read; declaring, re-pinning, and removing are writes.
   if (action === 'dependencies') return method === 'GET' || method === 'HEAD' ? SCOPE.READ : SCOPE.WRITE;
   if (SHARE_ACTIONS.has(action)) return SCOPE.SHARE;

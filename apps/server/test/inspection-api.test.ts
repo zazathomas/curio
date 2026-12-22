@@ -5,10 +5,15 @@
  * summary opt-in on `curio_get` (never coupled to `include_checks`).
  */
 
+import type { JsonSchemaType } from '@modelcontextprotocol/sdk/validation';
+import { AjvJsonSchemaValidator } from '@modelcontextprotocol/sdk/validation/ajv';
+import sharp from 'sharp';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   buildInspectSummary,
+  inspectRequestSchema,
   inspectResultSchema,
+  SCOPE,
   type InspectCapture,
   type InspectCombinedResult,
   type InspectDiagnostics,
@@ -16,6 +21,7 @@ import {
 } from '@curio/shared';
 import { createHarness, jsonRequest, type Harness } from './helpers.js';
 import { agentRequest, createArtifact, grant, mintToken, signIn } from './support.js';
+import { agentRouteRule } from '../src/routes/api.js';
 import { hashToken } from '../src/services/crypto.js';
 import { InspectionQueueService, inspectionFailureResult } from '../src/services/inspectionQueue.js';
 
@@ -28,9 +34,9 @@ afterEach(async () => {
   harness = undefined;
 });
 
-const PNG_BASE64 =
-  'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==';
-const PNG_BYTES = Buffer.from(PNG_BASE64, 'base64').byteLength;
+const png = await sharp({ create: { width: 1280, height: 800, channels: 3, background: 'red' } }).png().toBuffer();
+const PNG_BASE64 = png.toString('base64');
+const PNG_BYTES = png.length;
 
 function diagnostics(): InspectDiagnostics {
   return {
@@ -67,13 +73,13 @@ function fakeCombined(slug: string, contentSha: string): InspectCombinedResult {
     mime: 'image/png',
     data_base64: PNG_BASE64,
     byte_length: PNG_BYTES,
-    width: 1,
-    height: 1,
+    width: 1280,
+    height: 800,
     geometry: {
       viewport_width: 1280,
       viewport_height: 800,
-      content_width: 1,
-      content_height: 1,
+      content_width: 1280,
+      content_height: 800,
       scroll_x: 0,
       scroll_y: 0,
       device_scale_factor: 1,
@@ -217,6 +223,61 @@ describe('curio_inspect MCP and REST surface', () => {
     });
     expect(restDenied.status).toBe(403);
     expect(restDenied.body).toMatchObject({ error: 'missing_scope', required_scope: 'curio:inspect' });
+  });
+
+  it('requires inspect, not read, on every standalone summary alias', async () => {
+    harness = await createHarness({ env: { INSPECTION_ENABLED: 'true', INSPECTION_STORE_SUMMARIES: 'true' } });
+    const owner = await signIn(harness, 'summary-scope@example.com');
+    const { slug } = await createArtifact(harness, owner);
+    const inspect = await mintToken(harness, owner.userId, ['curio:inspect']);
+    const read = await mintToken(harness, owner.userId, ['curio:read']);
+    for (const alias of ['inspect', 'inspection', 'inspections', 'inspect/summaries', 'inspection/summaries']) {
+      const path = `/api/v1/artifacts/${slug}/${alias}`;
+      for (const method of ['GET', 'HEAD']) expect(agentRouteRule(method, path)).toBe(SCOPE.INSPECT);
+      const allowed = await agentRequest(harness, inspect, path);
+      expect(allowed.status).toBe(200);
+      expect(allowed.body).toMatchObject({ slug, enabled: true, version: 1, summaries: [] });
+      const denied = await agentRequest(harness, read, path);
+      expect(denied.status).toBe(403);
+      expect(denied.body).toMatchObject({ error: 'missing_scope', required_scope: 'curio:inspect' });
+    }
+  });
+
+  it('advertises strict replay steps and exclusive draft inputs matching runtime validation', async () => {
+    harness = await createHarness({ env: { INSPECTION_ENABLED: 'true' } });
+    const owner = await signIn(harness, 'inspect-schema@example.com');
+    const token = await mintToken(harness, owner.userId, ['curio:inspect']);
+    const list = await rpc(harness, token, 'tools/list', {}, await openSession(harness, token));
+    const tools = list.body.result?.tools as { name: string; inputSchema: JsonSchemaType }[];
+    const validate = new AjvJsonSchemaValidator().getValidator(tools.find(t => t.name === 'curio_inspect')!.inputSchema);
+    const check = (args: Record<string, unknown>, valid: boolean) => {
+      expect(validate(args).valid, JSON.stringify(args)).toBe(valid);
+      expect(inspectRequestSchema.safeParse(args).success, JSON.stringify(args)).toBe(valid);
+    };
+    const source = { kind: 'artifact', artifact: 'test-doc' };
+    const locator = { role: 'button', name: 'Go' };
+    const label = { label: 'Region' };
+    check({ source, steps: [
+      { action: 'click', locator }, { action: 'fill', locator: label, value: 'West' },
+      { action: 'select', locator: label, value: ['East', 'West'] }, { action: 'press', key: 'Shift+Tab' },
+      { action: 'scroll', direction: 'down', amount: 50 }, { action: 'wait_for', locator, state: 'enabled' },
+      { action: 'wait_for', timeout_ms: 20 }, { action: 'capture', id: 'after', full_page: true },
+    ] }, true);
+    for (const step of [
+      {}, { action: 'click', selector: '#go' }, { action: 'click', locator, script: 'run()' },
+      { action: 'click', locator: { ...locator, ...label } }, { action: 'click', locator: { role: 'button' } },
+      { action: 'fill', locator }, { action: 'select', locator, value: [] }, { action: 'press', key: 'F5' },
+      { action: 'scroll' }, { action: 'wait_for' }, { action: 'wait_for', timeout_ms: 5, state: 'visible' },
+      { action: 'capture', id: 'bad id' },
+    ]) check({ source, steps: [step] }, false);
+    const draft = { kind: 'draft', type: 'text/html' };
+    const files = { 'index.html': '<p>hello</p>' };
+    check({ source: { ...draft, files } }, true);
+    check({ source: { ...draft, content: 'ok' } }, true);
+    for (const extra of [{}, { content: '' }, { files: {} }, { files, content: 'both' },
+      { files, type: 'text/plain' }, { type: 'image/png', content: 'x' }]) {
+      check({ source: { ...draft, ...extra } }, false);
+    }
   });
 
   it('hides the tool when inspection is disabled by the deployment', async () => {

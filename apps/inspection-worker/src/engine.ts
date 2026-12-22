@@ -10,7 +10,12 @@ import {
   INSPECT_DEFAULT_COMPARISON_THRESHOLDS,
   MAX_INSPECT_DEADLINE_MS,
   MAX_INSPECT_IMAGE_BYTES,
+  MAX_INSPECT_IMAGE_PIXELS,
+  MAX_INSPECT_DIAGNOSTIC_ENTRIES,
+  MAX_INSPECT_ACCESSIBILITY_HINTS,
   buildInspectSummary,
+  inspectCompositeSize,
+  inspectPhysicalSize,
   inspectErrorDetailsSchema,
   inspectRenderPackageSchema,
   inspectResultSchema,
@@ -103,7 +108,7 @@ function failureResult(
   const elapsed = Math.min(Math.max(0, Date.now() - startedAt), job.options.deadline_ms, MAX_INSPECT_DEADLINE_MS);
   const status = RENDER_FAILURE_CODES.has(error.code) ? 'render_failed' : 'unavailable';
   const provenance = provenanceFor(job);
-  const diagnostics = emptyDiagnostics();
+  const diagnostics = error.diagnostics ?? emptyDiagnostics();
   const summary = buildInspectSummary({
     job_id: job.job_id,
     provenance,
@@ -145,6 +150,28 @@ async function imageDimensions(buffer: Buffer): Promise<{ width: number; height:
   return { width: meta.width, height: meta.height };
 }
 
+/** Keep the primary layout sample, but report runtime errors and findings from both replays. */
+function comparisonDiagnostics(primary: InspectDiagnostics, comparison: InspectDiagnostics): InspectDiagnostics {
+  const entries = [
+    ...primary.entries.map((entry) => ({ ...entry, source: 'primary' as const })),
+    ...comparison.entries.map((entry) => ({ ...entry, source: 'comparison' as const })),
+  ];
+  const hints = [
+    ...primary.accessibility_hints.map((hint) => ({ ...hint, source: 'primary' as const })),
+    ...comparison.accessibility_hints.map((hint) => ({ ...hint, source: 'comparison' as const })),
+  ];
+  return {
+    ...primary,
+    entries: entries.slice(0, MAX_INSPECT_DIAGNOSTIC_ENTRIES),
+    accessibility_hints: hints.slice(0, MAX_INSPECT_ACCESSIBILITY_HINTS),
+    truncated: primary.truncated || comparison.truncated || entries.length > MAX_INSPECT_DIAGNOSTIC_ENTRIES || hints.length > MAX_INSPECT_ACCESSIBILITY_HINTS,
+    console_error_count: Math.min(1_000_000, primary.console_error_count + comparison.console_error_count),
+    page_error_count: Math.min(1_000_000, primary.page_error_count + comparison.page_error_count),
+    failed_request_count: Math.min(1_000_000, primary.failed_request_count + comparison.failed_request_count),
+    csp_violation_count: Math.min(1_000_000, primary.csp_violation_count + comparison.csp_violation_count),
+  };
+}
+
 async function runInspection(
   job: InspectRenderPackage,
   startedAt: number,
@@ -166,14 +193,19 @@ async function runInspection(
       throw new InspectionError('render_timeout', 'budget', 'Inspection exceeded its deadline.');
     }
 
+    // Reserve the composite up front. Discarded comparison replay captures are subject
+    // to the same cumulative limit as the retained primary captures.
+    const compositeSize = inspectCompositeSize(inspectPhysicalSize(job.options.viewport));
+    const capturePixelBudget = MAX_INSPECT_IMAGE_PIXELS - (job.compare_source ? compositeSize.width * compositeSize.height : 0);
     const primary = await renderSnapshot(browser, {
       snapshot: job.source,
       options: job.options,
       deadlineAt,
       emitCaptures: true,
+      capturePixelBudget,
     });
 
-    let compareScreenshot: Buffer | null = null;
+    let diagnostics = primary.diagnostics;
     let comparisonMetrics: InspectComparisonResult | undefined;
     let comparisonCapture: InspectCapture | null = null;
 
@@ -183,8 +215,10 @@ async function runInspection(
         options: job.options,
         deadlineAt,
         emitCaptures: false,
+        capturePixelBudget,
       });
-      compareScreenshot = compare.finalViewportScreenshot;
+      diagnostics = comparisonDiagnostics(primary.diagnostics, compare.diagnostics);
+      const compareScreenshot = compare.finalViewportScreenshot;
       const thresholds = job.options.comparison ?? INSPECT_DEFAULT_COMPARISON_THRESHOLDS;
       let pixel;
       try {
@@ -281,7 +315,6 @@ async function runInspection(
     const captureBytes = captures.reduce((sum, capture) => sum + capture.byte_length, 0);
     const elapsed = Math.min(Math.max(0, Date.now() - startedAt), job.options.deadline_ms, MAX_INSPECT_DEADLINE_MS);
     const provenance = provenanceFor(job);
-    const diagnostics: InspectDiagnostics = primary.diagnostics;
     const slide = primary.slide ?? job.options.slide;
     const summary = buildInspectSummary({
       job_id: job.job_id,

@@ -61,7 +61,7 @@ function captureBytes(label: string): { data_base64: string; byte_length: number
 }
 
 /** A real RGB PNG; uncompressed scanlines exercise the aggregate image budget. */
-function png(width = 1, height = 1): Buffer {
+function png(width: number, height: number, level = 1): Buffer {
   function chunk(type: string, body: Buffer): Buffer {
     const out = Buffer.alloc(12 + body.length);
     out.writeUInt32BE(body.length);
@@ -76,14 +76,14 @@ function png(width = 1, height = 1): Buffer {
   header.set([8, 2], 8);
   return Buffer.concat([
     Buffer.from('89504e470d0a1a0a', 'hex'), chunk('IHDR', header),
-    chunk('IDAT', deflateSync(Buffer.alloc((width * 3 + 1) * height), { level: 0 })),
+    chunk('IDAT', deflateSync(Buffer.alloc((width * 3 + 1) * height), { level })),
     chunk('IEND', Buffer.alloc(0)),
   ]);
 }
 
-const PNG = png();
+const PNG = png(120, 120);
 const JPEG = Buffer.from(
-  '/9j/2wBDAAYEBQYFBAYGBQYHBwYIChAKCgkJChQODwwQFxQYGBcUFhYaHSUfGhsjHBYWICwgIyYnKSopGR8tMC0oMCUoKSj/2wBDAQcHBwoIChMKChMoGhYaKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCj/wAARCAABAAEDASIAAhEBAxEB/8QAFQABAQAAAAAAAAAAAAAAAAAAAAf/xAAUEAEAAAAAAAAAAAAAAAAAAAAA/8QAFQEBAQAAAAAAAAAAAAAAAAAABgj/xAAUEQEAAAAAAAAAAAAAAAAAAAAA/9oADAMBAAIRAxEAPwCdABykX//Z',
+  '/9j/2wBDAAYEBQYFBAYGBQYHBwYIChAKCgkJChQODwwQFxQYGBcUFhYaHSUfGhsjHBYWICwgIyYnKSopGR8tMC0oMCUoKSj/2wBDAQcHBwoIChMKChMoGhYaKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCj/wAARCAB4AHgDASIAAhEBAxEB/8QAFQABAQAAAAAAAAAAAAAAAAAAAAj/xAAUEAEAAAAAAAAAAAAAAAAAAAAA/8QAFAEBAAAAAAAAAAAAAAAAAAAAAP/EABQRAQAAAAAAAAAAAAAAAAAAAAD/2gAMAwEAAhEDEQA/AJUAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAB//9k=',
   'base64',
 );
 
@@ -93,14 +93,19 @@ function makeCapture(
   viewport: InspectViewport = 'desktop',
 ) {
   const size = resolveInspectViewport(viewport);
+  const panelWidth = Math.round(size.width * size.device_scale_factor);
+  const panelHeight = Math.round(size.height * size.device_scale_factor);
+  const width = kind === 'comparison' ? panelWidth * 3 + 12 : panelWidth;
+  const height = kind === 'comparison' ? panelHeight + 26 : panelHeight;
+  const image = png(width, height);
   return {
     id,
     kind,
     mime: 'image/png',
-    data_base64: PNG.toString('base64'),
-    byte_length: PNG.length,
-    width: 1,
-    height: 1,
+    data_base64: image.toString('base64'),
+    byte_length: image.length,
+    width,
+    height,
     geometry: {
       viewport_width: size.width,
       viewport_height: size.height,
@@ -604,6 +609,38 @@ describe('offline render packages and results', () => {
     }
   });
 
+  it('preflights physical dimensions, pixel totals and replay delays on requests and worker packages', () => {
+    const artifact = 'quiet-harbor-4f2a';
+    const source = { kind: 'artifact', artifact, version: 4 };
+    const snapshot = (version: number) => ({
+      provenance: { source_kind: 'artifact', artifact, version, content_sha256: SHA_A },
+      type: 'text/html', content: '<p>Ready</p>',
+    });
+    function check(expected: boolean, viewport: InspectViewport, options: object, compare = false) {
+      expect(inspectRequestSchema.safeParse({
+        source, viewports: [viewport], ...options, ...(compare ? { compare_version: 2 } : {}),
+      }).success).toBe(expected);
+      expect(inspectRenderPackageSchema.safeParse({
+        job_id: JOB_ID, source: snapshot(4), options: { viewport, ...options },
+        ...(compare ? { compare_source: snapshot(2) } : {}),
+      }).success).toBe(expected);
+    }
+    const extra = { steps: [{ action: 'capture' }] };
+    check(false, { width: 3840, height: 12000, device_scale_factor: 3 }, {});
+    check(false, { width: 240, height: 8100, device_scale_factor: 2 }, {});
+    check(false, { width: 3840, height: 12000 }, extra);
+    check(true, { width: 3200, height: 9999 }, extra);
+    check(false, { width: 3200, height: 10001 }, { capture: { mode: 'segmented', segments: 2 } });
+    check(false, { width: 3000, height: 300, device_scale_factor: 2 }, {}, true);
+    check(false, { width: 3200, height: 5000 }, {}, true); // composite labels and gaps exceed 64 MP
+    const wait = (timeout_ms: number) => ({ deadline_ms: 10000, steps: [{ action: 'wait_for', timeout_ms }] });
+    check(true, 'desktop', wait(6000));
+    check(false, 'desktop', wait(6000), true);
+    check(true, 'desktop', wait(3000), true);
+    expect(inspectRequestSchema.safeParse({ source, compare_version: 2, ...wait(3000) }).success).toBe(false);
+    expect(inspectRequestSchema.safeParse({ source, compare_version: 2, ...wait(2000) }).success).toBe(true);
+  });
+
   it('accepts a pinned render package with one exact snapshot per side', () => {
     const pkg: InspectRenderPackage = inspectRenderPackageSchema.parse({
       job_id: JOB_ID,
@@ -812,11 +849,14 @@ describe('offline render packages and results', () => {
   });
 
   it('checks PNG and JPEG envelopes and dimensions independently of byte_length', () => {
-    const capture = makeCapture('main');
+    const capture = makeCapture('main', 'initial', { width: 240, height: 240, device_scale_factor: 0.5 });
     const withBytes = (bytes: Buffer) => ({ ...capture, data_base64: bytes.toString('base64'), byte_length: bytes.length });
     expect(inspectCaptureSchema.safeParse(capture).success).toBe(true);
     expect(inspectCaptureSchema.safeParse({ ...withBytes(JPEG), mime: 'image/jpeg' }).success).toBe(true);
     for (const invalid of [
+      { ...withBytes(png(1, 1)), width: 1, height: 1 },
+      { ...withBytes(png(120, 240)), height: 240, kind: 'segment' },
+      { ...capture, kind: 'comparison' },
       withBytes(Buffer.from('image:main')), withBytes(PNG.subarray(0, -1)), withBytes(JPEG),
       { ...capture, width: 2 }, { ...withBytes(JPEG), mime: 'image/jpeg', height: 2 },
     ]) expect(inspectCaptureSchema.safeParse(invalid).success).toBe(false);
@@ -837,6 +877,7 @@ describe('offline render packages and results', () => {
   });
 
   it('accepts a successful result and rejects malformed or oversized image combinations', () => {
+    const captures = [makeCapture('main'), makeCapture('diff', 'comparison')];
     const result = inspectResultSchema.parse({
       status: 'ok',
       job_id: JOB_ID,
@@ -849,7 +890,7 @@ describe('offline render packages and results', () => {
         compare_version: 2,
         compare_content_sha256: SHA_B,
       },
-      captures: [makeCapture('main'), makeCapture('diff', 'comparison')],
+      captures,
       diagnostics: emptyDiagnostics({
         entries: [
           { category: 'console', severity: 'error', message: 'ReferenceError: x is not defined' },
@@ -870,7 +911,7 @@ describe('offline render packages and results', () => {
       visual_judgment: 'required',
       summary: makeSummary(request, {
         capture_count: 2,
-        capture_bytes: PNG.length * 2,
+        capture_bytes: captures.reduce((sum, capture) => sum + capture.byte_length, 0),
         comparison: {
           base_version: 4,
           compare_version: 2,
@@ -916,11 +957,10 @@ describe('offline render packages and results', () => {
     ).toBe(false);
 
     // Aggregate image bytes over 4 MiB fail closed even when each image is individually bounded.
-    const bigBytes = png(1024, 1024);
+    const bigBytes = png(1280, 800, 0);
     const bigB64 = bigBytes.toString('base64');
     const bigCapture = (id: string) => ({
       ...makeCapture(id),
-      width: 1024, height: 1024,
       data_base64: bigB64,
       byte_length: bigBytes.length,
     });
@@ -1075,13 +1115,13 @@ describe('combined multi-viewport results', () => {
     });
     const combined = inspectCombinedResultSchema.parse({
       status: 'ok', elapsed_ms: 100, deadline_ms: request.deadline_ms, results,
-      capture_count: 2, capture_bytes: 2 * PNG.length, visual_judgment: 'required',
+      capture_count: 2, capture_bytes: results.reduce((sum, child) => sum + child.summary.capture_bytes, 0), visual_judgment: 'required',
     });
     expect(combined.results.map((child) => child.summary.device_scale_factor)).toEqual([1, 2]);
     const duplicate = { width: 800, height: 600 };
     expect(inspectRequestSchema.safeParse({ source, viewports: [viewports[0], duplicate] }).success).toBe(false);
     expect(inspectCombinedResultSchema.safeParse({
-      ...combined, results: [results[0], makeChild(MOBILE_ID, duplicate, 50)],
+      ...combined, capture_bytes: 2 * results[0]!.summary.capture_bytes, results: [results[0], makeChild(MOBILE_ID, duplicate, 50)],
     }).success).toBe(false);
   });
 
@@ -1189,17 +1229,17 @@ describe('combined multi-viewport results', () => {
   });
 
   it('enforces the aggregate 4 MiB image budget across viewports', () => {
-    const bigBytes = png(1024, 1024);
-    const bigB64 = bigBytes.toString('base64');
     const makeBigChild = (jobId: string, viewport: 'desktop' | 'mobile') => {
+      const { width, height } = resolveInspectViewport(viewport);
+      const bigBytes = png(width, height * (viewport === 'mobile' ? 2 : 1), 0);
       const childRequest = inspectRequestSchema.parse({
         source: { kind: 'draft', type: 'text/markdown', content: '# x' },
         viewports: [viewport],
       });
       const capture = {
         ...makeCapture(`big-${viewport}`, 'initial', viewport),
-        width: 1024, height: 1024,
-        data_base64: bigB64,
+        height: height * (viewport === 'mobile' ? 2 : 1),
+        data_base64: bigBytes.toString('base64'),
         byte_length: bigBytes.length,
       };
       return inspectResultSchema.parse({
@@ -1227,7 +1267,7 @@ describe('combined multi-viewport results', () => {
         deadline_ms: 20_000,
         results: [desktop, mobile],
         capture_count: 2,
-        capture_bytes: bigBytes.length * 2,
+        capture_bytes: desktop.summary.capture_bytes + mobile.summary.capture_bytes,
         visual_judgment: 'required',
       }).success,
     ).toBe(false);

@@ -6,6 +6,7 @@
 import { marked } from 'marked';
 import {
   MIME,
+  inspectionSceneBounds,
   inspectionSceneElements,
   parseCsvRows,
   splitSlides,
@@ -133,14 +134,13 @@ function renderExcalidraw(content: string, title: string | null | undefined): st
   if (!elements) throw new DocumentBuildError('unsupported', 'Invalid or unsupported offline Excalidraw scene.');
   const finite = (value: unknown, fallback = 0): number =>
     typeof value === 'number' && Number.isFinite(value) ? value : fallback;
-  const maxX = Math.max(320, ...elements.map((el) => finite(el.x) + finite(el.width) + 24));
-  const maxY = Math.max(200, ...elements.map((el) => finite(el.y) + finite(el.height) + 24));
-  const width = Math.min(4000, Math.round(maxX));
-  const height = Math.min(4000, Math.round(maxY));
+  const bounds = inspectionSceneBounds(elements, 320, 200);
+  if (!bounds) throw new DocumentBuildError('unsupported', 'The offline scene exceeds the supported coordinate range.');
+  const { minX, minY, width, height, viewBox } = bounds;
   const shapes = elements
     .map((el) => {
-      const x = finite(el.x);
-      const y = finite(el.y);
+      const x = finite(el.x) - minX;
+      const y = finite(el.y) - minY;
       const w = Math.max(0, finite(el.width));
       const h = Math.max(0, finite(el.height));
       const stroke = typeof el.strokeColor === 'string' ? el.strokeColor : '#1e293b';
@@ -160,9 +160,9 @@ function renderExcalidraw(content: string, title: string | null | undefined): st
       return '';
     })
     .join('');
-  return `<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="${height}" viewBox="0 0 ${width} ${height}" role="img" aria-label="${escapeHtml(
+  return `<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="${height}" viewBox="${viewBox}" style="background:white;max-height:calc(100vh - 48px)" role="img" aria-label="${escapeHtml(
     title ?? 'Excalidraw diagram',
-  )}"><rect width="100%" height="100%" fill="#ffffff"/>${shapes}</svg>`;
+  )}">${shapes}</svg>`;
 }
 
 function rewriteAssetReferences(
@@ -181,7 +181,7 @@ function rewriteAssetReferences(
     const escaped = key.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
     out = out.replace(
       new RegExp(`((?:https?:)?\\/\\/[^/\\s"'<>]+)?\\/assets\\/${escaped}\\/[A-Za-z0-9._~-]+(?:[?#][^\\s"'<>]*)?`, 'gi'),
-      `/assets/${key}`,
+      (match) => resources.has(match.split(/[?#]/, 1)[0]!) ? match : `/assets/${key}`,
     );
     if (slug) {
       const escapedSlug = slug.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');

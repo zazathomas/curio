@@ -4971,17 +4971,15 @@ export class Repo {
       if (String(version.content_sha256) !== input.contentSha256) return { outcome: 'hash_mismatch' };
 
       if (input.claimId !== undefined) {
-        const claim = await tx.query.get<Record<string, unknown>>(
-          sql`SELECT claim_id, expires_at FROM artifact_inspection_claims
-            WHERE artifact_id = ${input.artifactId} AND version = ${input.version} AND content_sha256 = ${input.contentSha256}`,
+        // Consume ownership before writing. A concurrent release/expiry must either
+        // win this delete or wait for the summary transaction to finish.
+        const consumed = await tx.query.run(
+          sql`DELETE FROM artifact_inspection_claims
+            WHERE artifact_id = ${input.artifactId} AND version = ${input.version}
+              AND content_sha256 = ${input.contentSha256} AND claim_id = ${input.claimId}
+              AND expires_at > ${input.recordedAt}`,
         );
-        if (
-          !claim ||
-          String(claim.claim_id) !== input.claimId ||
-          num(claim.expires_at) <= input.recordedAt
-        ) {
-          return { outcome: 'claim_lost' };
-        }
+        if (consumed.changes !== 1) return { outcome: 'claim_lost' };
       }
 
       const summaryJson = JSON.stringify(summary);
@@ -5004,22 +5002,7 @@ export class Repo {
             WHERE artifact_id = ${input.artifactId} AND version = ${input.version}
               AND content_sha256 = ${input.contentSha256} AND viewport_key = ${viewportKey}`,
         );
-        if (input.claimId !== undefined) {
-          await tx.query.run(
-            sql`DELETE FROM artifact_inspection_claims
-              WHERE artifact_id = ${input.artifactId} AND version = ${input.version}
-                AND content_sha256 = ${input.contentSha256} AND claim_id = ${input.claimId}`,
-          );
-        }
         return { outcome: 'stale', recordedAt: num(existing?.recorded_at ?? 0) };
-      }
-
-      if (input.claimId !== undefined) {
-        await tx.query.run(
-          sql`DELETE FROM artifact_inspection_claims
-            WHERE artifact_id = ${input.artifactId} AND version = ${input.version}
-              AND content_sha256 = ${input.contentSha256} AND claim_id = ${input.claimId}`,
-        );
       }
       // Bounded per exact source: keep only the newest few capture summaries.
       await tx.query.run(

@@ -27,6 +27,8 @@ export const MAX_INSPECT_CAPTURES = 4;
 export const MAX_INSPECT_IMAGE_BYTES = 4 * 1024 * 1024;
 /** Same decoded-pixel ceiling as the full-page stitcher, independent of compression. */
 export const MAX_INSPECT_IMAGE_PIXELS = 64_000_000;
+export const MAX_INSPECT_CAPTURE_DIMENSION = 16_000;
+export const MAX_INSPECT_COMPOSITE_DIMENSION = 16_384;
 export const MAX_INSPECT_DEADLINE_MS = 20_000;
 export const MAX_INSPECT_FILES = 50;
 export const MAX_INSPECT_SOURCE_BYTES = 10 * 1024 * 1024;
@@ -84,6 +86,18 @@ export function inspectionSceneElements(content: string): ExcalidrawElementLike[
         (el.type === 'text' && (typeof el.text !== 'string' || el.text.length > 2000))) return null;
   }
   return elements;
+}
+
+/** Normalize coordinates before SVG rendering; scale the display, never crop the viewBox. */
+export function inspectionSceneBounds(elements: ExcalidrawElementLike[], minWidth: number, minHeight: number) {
+  const minX = elements.length ? Math.min(...elements.map((el) => Number(el.x))) : 0;
+  const minY = elements.length ? Math.min(...elements.map((el) => Number(el.y))) : 0;
+  const width = 48 + Math.max(minWidth, ...elements.map((el) => Number(el.x) - minX + Number(el.width)));
+  const height = 48 + Math.max(minHeight, ...elements.map((el) => Number(el.y) - minY + Number(el.height)));
+  // Extreme spans lose precision in SVG and can reduce whole elements to subpixels.
+  if (Math.max(width, height) > 1_000_000) return null;
+  const scale = Math.min(1, 4000 / Math.max(width, height));
+  return { minX, minY, viewBox: `-24 -24 ${width} ${height}`, width: width * scale, height: height * scale };
 }
 export type InspectTheme = (typeof INSPECT_THEMES)[number];
 
@@ -274,6 +288,18 @@ export function resolveInspectViewport(viewport: InspectViewport): {
     device_scale_factor: viewport.device_scale_factor ?? 1,
     kind: 'custom',
   };
+}
+
+/** The stitcher keeps the layout viewport width even for horizontally overflowing pages. */
+export function inspectPhysicalSize(viewport: InspectViewport, contentHeight = 0) {
+  const { width, height, device_scale_factor: scale } = resolveInspectViewport(viewport);
+  return { width: Math.round(width * scale), height: Math.round(Math.max(height, contentHeight) * scale) };
+}
+
+export function inspectCompositeSize(panel: { width: number; height: number }) {
+  const gap = 6;
+  const headerHeight = 26;
+  return { width: 3 * panel.width + 2 * gap, height: panel.height + headerHeight, gap, headerHeight };
 }
 
 function viewportKey(width: number, height: number, scale: number): string {
@@ -563,15 +589,25 @@ export function inspectJobDeadlineMs(input: {
 function validateInspectOptions(
   value: InspectCommonOptionShape,
   ctx: z.RefinementCtx,
-  options: { compare: boolean; viewportCount?: number },
+  options: { compare: boolean; viewports: InspectViewport[] },
 ): void {
-  const viewportCount = Math.max(1, options.viewportCount ?? 1);
-  const captureCount = countInspectCaptureOutputs({
-    capture: value.capture,
-    steps: value.steps,
-    compare: options.compare,
-    viewportCount,
-  });
+  const viewportCount = Math.max(1, options.viewports.length);
+  const ordinary = countInspectCaptureOutputs(value);
+  for (const viewport of options.viewports) {
+    const panel = inspectPhysicalSize(viewport);
+    const composite = options.compare ? inspectCompositeSize(panel) : undefined;
+    const pixels = ordinary * panel.width * panel.height + (composite ? composite.width * composite.height : 0);
+    if (Math.max(panel.width, panel.height) > MAX_INSPECT_CAPTURE_DIMENSION) {
+      issue(ctx, ['capture'], `Physical viewport ${panel.width}x${panel.height} exceeds the dimension limit of ${MAX_INSPECT_CAPTURE_DIMENSION}.`);
+    }
+    if (composite && Math.max(composite.width, composite.height) > MAX_INSPECT_COMPOSITE_DIMENSION) {
+      issue(ctx, ['capture'], `Comparison ${composite.width}x${composite.height} exceeds the dimension limit of ${MAX_INSPECT_COMPOSITE_DIMENSION}.`);
+    }
+    if (pixels > MAX_INSPECT_IMAGE_PIXELS) {
+      issue(ctx, ['capture'], `Captures require at least ${pixels} pixels, exceeding the job limit of ${MAX_INSPECT_IMAGE_PIXELS}.`);
+    }
+  }
+  const captureCount = (ordinary + (options.compare ? 1 : 0)) * viewportCount;
   if (captureCount > MAX_INSPECT_CAPTURES) {
     issue(
       ctx,
@@ -610,7 +646,7 @@ function validateInspectOptions(
       `Interaction steps total ${stepBytes} bytes, exceeding the limit of ${MAX_INSPECT_STEP_TEXT_BYTES} bytes.`,
     );
   }
-  const aggregateWaitMs = totalWaitMs * viewportCount;
+  const aggregateWaitMs = totalWaitMs * viewportCount * (options.compare ? 2 : 1);
   if (aggregateWaitMs > value.deadline_ms) {
     issue(
       ctx,
@@ -623,7 +659,7 @@ function validateInspectOptions(
 export const inspectOptionsSchema = z
   .object(inspectOptionsShape)
   .strict()
-  .superRefine((value, ctx) => validateInspectOptions(value, ctx, { compare: false }));
+  .superRefine((value, ctx) => validateInspectOptions(value, ctx, { compare: false, viewports: [value.viewport] }));
 export type InspectOptions = z.infer<typeof inspectOptionsSchema>;
 
 /** Derive the single-viewport job options for one member of a request fan-out. */
@@ -801,7 +837,7 @@ export const inspectRequestSchema = z
         `deadline_ms=${value.deadline_ms} cannot fund ${value.viewports.length} viewport jobs with at least ${MIN_INSPECT_JOB_DEADLINE_MS}ms each.`,
       );
     }
-    validateInspectOptions(value, ctx, { compare, viewportCount: value.viewports.length });
+    validateInspectOptions(value, ctx, { compare, viewports: value.viewports });
   });
 export type InspectRequest = z.infer<typeof inspectRequestSchema>;
 
@@ -1092,7 +1128,7 @@ export const inspectRenderPackageSchema = z
       issue(ctx, ['options', 'slide'], 'Compared snapshots must both be slide decks to select a slide.');
     }
 
-    validateInspectOptions(value.options, ctx, { compare: hasCompare });
+    validateInspectOptions(value.options, ctx, { compare: hasCompare, viewports: [value.options.viewport] });
   });
 export type InspectRenderPackage = z.infer<typeof inspectRenderPackageSchema>;
 
@@ -1164,6 +1200,18 @@ function matchesImageEnvelope(data: string, mime: InspectImageMime, width: numbe
   return false;
 }
 
+/** Only the job knows whether an initial or step capture requested a full page. */
+export function matchesInspectCaptureSize(capture: {
+  viewport: InspectViewport; kind: InspectCaptureKind; geometry: InspectGeometry; width: number; height: number;
+}, fullPage: boolean): boolean {
+  const contentHeight = fullPage ? capture.geometry.content_height : 0;
+  const panel = inspectPhysicalSize(capture.viewport, contentHeight);
+  const expected = capture.kind === 'comparison' ? inspectCompositeSize(panel) : panel;
+  return contentHeight <= MAX_INSPECT_CAPTURE_DIMENSION &&
+    Math.max(panel.width, panel.height) <= MAX_INSPECT_CAPTURE_DIMENSION &&
+    capture.width === expected.width && capture.height === expected.height;
+}
+
 export const inspectCaptureSchema = z
   .object({
     id: identifierSchema,
@@ -1171,8 +1219,8 @@ export const inspectCaptureSchema = z
     mime: z.enum(INSPECT_IMAGE_MIME_TYPES),
     data_base64: z.string().min(1).max(MAX_IMAGE_BASE64_CHARS),
     byte_length: z.number().int().positive().max(MAX_INSPECT_IMAGE_BYTES),
-    width: z.number().int().min(1).max(16_384),
-    height: z.number().int().min(1).max(16_384),
+    width: z.number().int().min(1).max(MAX_INSPECT_COMPOSITE_DIMENSION),
+    height: z.number().int().min(1).max(MAX_INSPECT_COMPOSITE_DIMENSION),
     geometry: inspectGeometrySchema,
     viewport: inspectViewportSchema,
     theme: z.enum(INSPECT_THEMES),
@@ -1198,6 +1246,10 @@ export const inspectCaptureSchema = z
     }
     const viewport = resolveInspectViewport(value.viewport);
     const geometry = value.geometry;
+    const mayBeFullPage = value.kind === 'initial' || value.kind === 'step';
+    if (!matchesInspectCaptureSize(value, false) && !(mayBeFullPage && matchesInspectCaptureSize(value, true))) {
+      issue(ctx, ['width'], 'Screenshot dimensions must match the physical viewport, page or comparison composite.');
+    }
     if (geometry.viewport_width !== viewport.width || geometry.viewport_height !== viewport.height ||
         Math.abs(geometry.device_scale_factor - viewport.device_scale_factor) > 1e-6) {
       issue(ctx, ['geometry'], 'Capture geometry must match its resolved viewport.');
@@ -1207,6 +1259,7 @@ export type InspectCapture = z.infer<typeof inspectCaptureSchema>;
 
 export const inspectDiagnosticEntrySchema = z
   .object({
+    source: z.enum(['primary', 'comparison']).optional(),
     category: z.enum(INSPECT_DIAGNOSTIC_CATEGORIES),
     severity: z.enum(['error', 'warning', 'info']),
     /** Bounded untrusted diagnostic text; callers must fence it before showing it to agents. */
@@ -1218,6 +1271,7 @@ export type InspectDiagnosticEntry = z.infer<typeof inspectDiagnosticEntrySchema
 
 export const inspectAccessibilityHintSchema = z
   .object({
+    source: z.enum(['primary', 'comparison']).optional(),
     kind: z.enum(INSPECT_ACCESSIBILITY_HINT_KINDS),
     severity: z.enum(['error', 'warning', 'info']),
     count: z.number().int().min(1).max(10_000),
@@ -1473,6 +1527,7 @@ export const inspectSuccessResultSchema = z
   .superRefine((value, ctx) => {
     const ids = new Set<string>();
     let totalBytes = 0;
+    let totalPixels = 0;
     for (let index = 0; index < value.captures.length; index += 1) {
       const capture = value.captures[index]!;
       if (ids.has(capture.id)) {
@@ -1481,6 +1536,10 @@ export const inspectSuccessResultSchema = z
         ids.add(capture.id);
       }
       totalBytes += capture.byte_length;
+      totalPixels += capture.width * capture.height;
+    }
+    if (totalPixels > MAX_INSPECT_IMAGE_PIXELS) {
+      issue(ctx, ['captures'], `Captures total ${totalPixels} pixels, exceeding the job limit of ${MAX_INSPECT_IMAGE_PIXELS}.`);
     }
     if (totalBytes > MAX_INSPECT_IMAGE_BYTES) {
       issue(

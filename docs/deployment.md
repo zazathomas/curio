@@ -340,13 +340,14 @@ Validate chart templates and security assertions locally anytime with `./scripts
 
 ## Opt-in Visual Inspection Worker
 
-`curio_inspect` is **off by default**. Nothing runs, no worker is deployed and no scope is implied by existing tokens until an operator explicitly enables it. The server only validates/bounds a request, writes a private render package to a shared queue directory, and waits for the separate inspection worker. The worker runs Chromium with its sandbox enabled against an in-memory, opaque-origin `sandbox="allow-scripts"` document, with no network namespace, no database, no secrets and no artifact credentials. No images are persisted; only optional sanitized summaries are retained.
+`curio_inspect` is **off by default**. Nothing runs, no worker is deployed and no scope is implied by existing tokens until an operator explicitly enables it. The server only validates/bounds a request, writes a private render package to a shared queue directory, and waits for the separate inspection worker. The worker runs Chromium with its sandbox enabled against an in-memory, opaque-origin `sandbox="allow-scripts"` document, with no network access, no database, no secrets and no artifact credentials. No images are persisted; only optional sanitized summaries are retained.
 
 ### Prerequisites
 
 - Share **only** `/data/inspection-queue`. Never mount the server's entire `/data` volume into the inspection worker: it may contain SQLite, assets and export files. Compose mounts a dedicated `curio-inspection-queue` volume at that path on both services. Helm requires `persistence.enabled=true`; the server mounts the data PVC at `/data`, but the worker mounts only its `inspection-queue` subPath at `inspectionWorker.queueDir: /data/inspection-queue`.
 - A host kernel/container runtime that allows **unprivileged user namespaces** for Chromium's non-root sandbox. Hosts that do not (or a missing Chromium binary) fail closed with `isolation_unavailable` or `inspector_unavailable`; Curio never falls back to `--no-sandbox` or a privileged container.
-- The baked image contains Chromium at `/usr/bin/chromium` (with `chromium-sandbox`) and the inspection worker at `/app/inspection-worker/dist/index.js`.
+- The private queue contains sensitive render inputs; exclude it from backups. Before writing even a temporary result, the worker encrypts it as compact JWE (ECDH-ES/A256GCM) to a fresh per-job public key. Only the waiting server request holds the non-exportable private key. A restart loses that reply; retry with a new job. Upgrade the worker and server together: unkeyed jobs cannot render and plaintext replies are rejected.
+- The baked image contains Chromium at `/usr/bin/chromium` (with `chromium-sandbox`) and the inspection worker at `/app/inspection-worker/dist/index.js`. Keep the image’s `dumb-init` entrypoint to reap browser processes.
 - Docker Compose mounts the default-deny seccomp profile in [`docker/inspection-seccomp.json`](../docker/inspection-seccomp.json). It is derived from Docker Engine/Moby's default seccomp profile ([`profiles/seccomp/default.json`](https://github.com/moby/moby/blob/master/profiles/seccomp/default.json), Apache-2.0), with narrow additional allow rules for the syscalls Chromium's unprivileged user-namespace sandbox uses (`clone`, `unshare`, and `chroot`). Everything not listed remains `SCMP_ACT_ERRNO`; `clone3` returns `ENOSYS` so Chromium falls back to `clone`. Keep this profile default-deny and never replace it with `seccomp=unconfined`.
 - Migration `0044_automated_inspection_summaries` (additive, SQLite and Postgres) runs automatically at startup for the summary schema.
 
@@ -363,6 +364,8 @@ INSPECTION_ENABLED=true docker compose -f docker-compose.sqlite.yml --profile in
 The server receives `INSPECTION_ENABLED=true` and `INSPECTION_QUEUE_DIR=/data/inspection-queue`. For automatic post-publish inspection also set `INSPECTION_STORE_SUMMARIES=true` and `INSPECTION_AUTO_PUBLISH=true`; both default to false and the server rejects automatic inspection without summary storage. The worker runs with `network_mode: none`, `read_only: true`, `cap_drop: [ALL]`, `no-new-privileges`, `--user 1000:1000` (non-root), a read-only root filesystem, bounded `/tmp` and `/dev/shm`, and only the inspection queue volume mounted. Never run it with `--privileged` or disable the Chromium sandbox.
 
 ### Enable with Helm
+
+**Prerequisite:** the cluster CNI must enforce Kubernetes NetworkPolicy for ingress and egress on every eligible node and IP family. The API accepting a policy, a successful rollout and the Docker smoke test do not prove enforcement. Complete the [in-cluster isolation gate](#in-cluster-isolation-gate) **before** enabling inspection. The following values enable the server and worker together:
 
 ```yaml
 persistence:
@@ -388,9 +391,29 @@ Helm user-namespace prerequisites:
 - The chart relies on `RuntimeDefault` seccomp, which must not narrow those namespace syscalls further. On clusters using pod user namespaces or a dedicated runtime class, schedule the worker on nodes/runtimes that support nested unprivileged user namespaces (for example a runtime configured with `hostUsers: false` support where applicable) and verify the capture path on that node.
 - Nodes that cannot satisfy these prerequisites fail closed with `isolation_unavailable`; do not work around it with `--no-sandbox`, `privileged: true`, or `seccompProfile.type: Unconfined`.
 
+### In-cluster isolation gate
+
+1. Keep the live release disabled. Render the proposed release locally with `helm template curio charts/curio -n curio -f values-prod.yaml --set inspectionWorker.enabled=true --show-only templates/networkpolicy-inspection-worker.yaml --show-only templates/deployment-inspection-worker.yaml`. In the target namespace, install **only** a temporary copy of the rendered deny-all policy under a distinct name. Keep its selector unchanged. Review `kubectl -n curio get networkpolicy -o yaml` and CNI/cluster-wide rules. Kubernetes allows are additive: **fail** if any other policy grants worker egress (including DNS, namespace-wide `podSelector: {}` or a matching expression), or if effective enforcement is unknown.
+2. Create a disposable probe Pod from the rendered Deployment's `spec.template`, not a running worker. Copy the template labels exactly, use the same namespace, service account, image, security context and scheduling constraints. Remove queue mounts, volumes and worker arguments; run only `node -e 'setInterval(() => {}, 60000)'` with no credentials. Verify the admitted pod's labels and CNI identity match the intended worker; reject injected proxies or extra interfaces. Use an otherwise equivalent allowed control pod on the same node with non-worker labels. Do not grant an exception to the worker.
+3. Choose known listening, operator-controlled TCP endpoints: a different-node pod IP, a ClusterIP and an external IP. Use numeric addresses, not names; blocked DNS alone is not isolation. For each address and port run this probe with `pod` set first to the control, then the worker-identity pod, then the control again:
+
+   ```bash
+   kubectl -n curio exec "$pod" -- node -e '
+     const [host, port] = process.argv.slice(1);
+     const socket = require("node:net").connect(Number(port), host);
+     socket.setTimeout(3000);
+     socket.once("connect", () => { console.log("CONNECTED"); socket.destroy(); });
+     socket.once("timeout", () => { console.log("TIMEOUT"); socket.destroy(); });
+     socket.once("error", e => console.log(e.code));
+   ' "$ip" "$port"
+   ```
+
+4. Both controls must print `CONNECTED`. Require the worker probe to time out or be rejected **and** confirm a matching deny in CNI flow logs/counters. Any worker connection, failed control, missing evidence or probe error blocks enablement. Check UDP DNS denial using the same identities and CNI telemetry; verify node-local and metadata paths are blocked separately by the CNI/host firewall where NetworkPolicy exempts them. Repeat for each eligible node pool and address family. An unenforced policy or an additional allow must fail this gate even if Docker passes.
+5. Delete the disposable pods. Only after success, perform the Helm upgrade above, confirm the actual worker identity and chart deny-all policy match the tested ones, then remove the temporary policy. On failure keep inspection disabled and clean up the probes and temporary policy. Repeat before changes to the chart, network policies, CNI or node configuration.
+
 ### Verify, disable and clean up
 
-Run the targeted Docker smoke test, which builds the image, checks the hardened flags, renders one synthetic HTML fixture with an external request, and asserts a real PNG plus `external_network_blocked` without printing content or image bytes:
+Run the targeted **Docker-only** smoke test, which builds the image, checks the hardened flags, renders one synthetic HTML fixture with an external request, and asserts a real PNG plus `external_network_blocked` without printing content or image bytes:
 
 ```bash
 ./scripts/inspection-smoke.sh

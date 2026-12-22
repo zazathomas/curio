@@ -6,7 +6,10 @@
  * offline capability limitations, slides without speaker notes and Mermaid/SVG rendering.
  */
 
+import { execFile } from 'node:child_process';
 import { mkdtemp, mkdir, rm, symlink, writeFile } from 'node:fs/promises';
+import { fileURLToPath } from 'node:url';
+import { promisify } from 'node:util';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import sharp from 'sharp';
@@ -336,6 +339,12 @@ describe('inspection source resolution and authorization', () => {
 });
 
 describe('offline inspection rendering', () => {
+  it('bounds malformed CSS preparation and amplified CSV output under a constrained heap', async () => {
+    const fixture = fileURLToPath(new URL('./inspection-fixtures/preparation.ts', import.meta.url));
+    await promisify(execFile)(process.execPath, ['--max-old-space-size=128', '--import', 'tsx', fixture],
+      { timeout: 8000, killSignal: 'SIGKILL' });
+  });
+
   it('rechecks the first clean asset when its scan state changes during a later blob read', async () => {
     const h = await createHarness();
     harness = h;

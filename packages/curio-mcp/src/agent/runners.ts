@@ -14,7 +14,9 @@ import { createHash } from 'node:crypto';
 import path from 'node:path';
 import { DEFAULT_MAX_WARM_WORKERS, DEFAULT_WORKER_IDLE_TTL_MS } from './config.js';
 import { stepDetail } from './run-events.js';
-import { extractTextFromContent, textOnlyImageNotice, TEXT_ONLY_VISUAL_NOTICE } from '../inspection-content.js';
+import {
+  extractTextFromContent, textOnlyImageNotice, MALFORMED_IMAGE_NOTICE, OVERSIZED_IMAGE_NOTICE, TEXT_ONLY_VISUAL_NOTICE,
+} from '../inspection-content.js';
 
 export const RUNNER_KINDS = ['pi', 'claude', 'codex', 'opencode', 'acp'] as const;
 export type RunnerKind = (typeof RUNNER_KINDS)[number];
@@ -280,15 +282,18 @@ function safeToolName(value: unknown): string | undefined {
   return /^[A-Za-z0-9_.:-]{1,64}$/.test(name) ? name : undefined;
 }
 
-/** Follow only protocol result wrappers, never stringifying tool content into a reply. */
-function containsToolImage(value: unknown, depth = 0): boolean {
-  if (depth > 8) return false;
-  if (Array.isArray(value)) return value.some((part) => containsToolImage(part, depth + 1));
+/** Follow protocol content, not arbitrary tool arguments. For raw JSON fallback check every field. */
+function containsImage(value: unknown, raw = false, depth = 0): boolean {
+  if (raw && typeof value === 'string') return /^data:image\//i.test(value);
+  if (!value || typeof value !== 'object') return false;
+  if (depth > 8) return raw; // Never echo a wrapper we cannot fully inspect.
+  if (Array.isArray(value)) return value.some((part) => containsImage(part, raw, depth + 1));
   const block = asRecord(value);
   if (!block) return false;
-  if (block.type === 'image' || asString(block.mime ?? block.mimeType)?.startsWith('image/')) return true;
-  return ['content', 'result', 'output', 'attachments', 'state', 'rawOutput'].some((key) =>
-    containsToolImage(block[key], depth + 1));
+  if (raw && 'data_base64' in block) return true;
+  if (block.type === 'image' || asString(block.mime ?? block.mimeType ?? block.mime_type)?.startsWith('image/')) return true;
+  const keys = raw ? Object.keys(block) : ['content', 'result', 'output', 'attachments', 'state', 'rawOutput'];
+  return keys.some((key) => containsImage(block[key], raw, depth + 1));
 }
 
 /** Per-run tool-call accounting shared by the streaming adapters. */
@@ -301,12 +306,20 @@ class RunStats {
   private omittedImage = false;
 
   observeResult = (result: unknown): void => {
-    this.omittedImage ||= containsToolImage(result);
+    this.omittedImage ||= containsImage(result);
   };
 
+  allowWrapper(value: unknown): boolean {
+    if (!containsImage(value, true)) return true;
+    this.omittedImage = true;
+    return false;
+  }
+
   reply(text: string): string {
-    // A later assistant message or final result must not overwrite the tool disclosure.
-    return this.omittedImage ? `${TEXT_ONLY_VISUAL_NOTICE}\n${text}`.trim() : text.trim();
+    // A final result, replacement message or full chunk buffer may have lost the notice.
+    const notices = [TEXT_ONLY_VISUAL_NOTICE, MALFORMED_IMAGE_NOTICE, OVERSIZED_IMAGE_NOTICE];
+    if (!this.omittedImage || notices.some((notice) => text.includes(notice))) return text.trim();
+    return `${TEXT_ONLY_VISUAL_NOTICE}\n${text}`.trim();
   }
 
   /** Returns false when the step duplicates the previous one (retry loops do not flood the feed). */
@@ -539,9 +552,16 @@ export type PiRpcParsedEvent =
   | { kind: 'error'; message: string; command?: string | undefined }
   | { kind: 'ignore' };
 
-export function parsePiRpcLine(line: string, observeResult?: (value: unknown) => void): PiRpcParsedEvent {
+export function parsePiRpcLine(
+  line: string,
+  observeResult?: (value: unknown) => void,
+  onWrapperLine?: (line: string, parsed?: unknown) => void,
+): PiRpcParsedEvent {
   const trimmed = line.trim();
-  if (!trimmed || !trimmed.startsWith('{')) return { kind: 'ignore' };
+  if (!trimmed.startsWith('{') && !/^\[\s*\{/.test(trimmed)) {
+    onWrapperLine?.(line);
+    return { kind: 'ignore' };
+  }
   let parsed: unknown;
   try {
     parsed = JSON.parse(trimmed);
@@ -549,8 +569,14 @@ export function parsePiRpcLine(line: string, observeResult?: (value: unknown) =>
     return { kind: 'ignore' };
   }
   const obj = asRecord(parsed);
-  if (!obj) return { kind: 'ignore' };
-  const type = asString(obj.type);
+  const type = asString(obj?.type);
+  // One-shot wrappers may print an ordinary JSON answer. Never copy RPC envelopes,
+  // unparseable lines or nested image blocks into the clean-exit fallback.
+  if (!obj || !type || !/^(?:response$|agent_|turn_|message_|tool_|auto_|extension_)/.test(type)) {
+    if (obj?.jsonrpc) observeResult?.(obj);
+    else onWrapperLine?.(line, parsed);
+    return { kind: 'ignore' };
+  }
 
   if (type === 'response' && obj.success === false) {
     return {
@@ -574,6 +600,7 @@ export function parsePiRpcLine(line: string, observeResult?: (value: unknown) =>
       detail: stepDetail(toolName, obj.args),
     };
   }
+  if (type === 'tool_result') observeResult?.(obj);
   if (type === 'tool_execution_update') observeResult?.(obj.partialResult);
   if (type === 'tool_execution_end') {
     observeResult?.(obj.result);
@@ -589,7 +616,7 @@ export function parsePiRpcLine(line: string, observeResult?: (value: unknown) =>
   }
   if (type === 'message_end') {
     const message = asRecord(obj.message);
-    if (message?.role === 'toolResult') observeResult?.(message);
+    if (message?.role === 'toolResult' || message?.role === 'assistant') observeResult?.(message);
     if (message?.role === 'assistant') {
       const stopReason = asString(message.stopReason);
       if (stopReason === 'aborted' || stopReason === 'error') {
@@ -609,7 +636,10 @@ export function parsePiRpcLine(line: string, observeResult?: (value: unknown) =>
   if (type === 'agent_end' || type === 'agent_settled') {
     let lastAssistantText: string | undefined;
     if (Array.isArray(obj.messages)) {
-      for (const msg of obj.messages) if (asRecord(msg)?.role === 'toolResult') observeResult?.(msg);
+      for (const entry of obj.messages) {
+        const msg = asRecord(entry);
+        if (msg?.role === 'assistant' || msg?.role === 'toolResult') observeResult?.(msg);
+      }
       for (let i = obj.messages.length - 1; i >= 0; i -= 1) {
         const msg = asRecord(obj.messages[i]);
         if (msg?.role === 'assistant') {
@@ -904,8 +934,9 @@ class PiRpcWorker {
 
   private handleLine(turn: PiRpcTurn, line: string): void {
     if (turn.completed) return;
-    if (!line.trimStart().startsWith('{')) turn.rawStdout.append(`${line}\n`);
-    const ev = parsePiRpcLine(line, turn.stats.observeResult);
+    const ev = parsePiRpcLine(line, turn.stats.observeResult, (raw, parsed) => {
+      if (turn.stats.allowWrapper(parsed)) turn.rawStdout.append(`${raw}\n`);
+    });
     if (ev.kind !== 'ignore') turn.sawRpcOutput = true;
     if (turn.settled) return;
     if (ev.kind === 'progress') {
@@ -1322,6 +1353,7 @@ export function parseClaudeStreamLine(line: string, observeResult?: (value: unkn
   if (type === 'assistant') {
     const message = asRecord(obj.message);
     const content = message?.content;
+    observeResult?.(content);
     let toolName: string | undefined;
     if (Array.isArray(content)) {
       for (const block of content) {
@@ -1541,6 +1573,9 @@ export function parseCodexJsonLine(line: string, observeResult?: (value: unknown
   if (type === 'item.completed' || type === 'item.updated') {
     const item = asRecord(obj.item);
     if (item?.type === 'mcp_tool_call' || item?.type === 'tool_call') observeResult?.(item);
+    if (item?.type === 'agent_message' || (item?.type === 'message' && item.role === 'assistant')) {
+      observeResult?.(item.content);
+    }
   }
   if (type === 'item.started' || type === 'item.updated') {
     const item = asRecord(obj.item);
@@ -1724,12 +1759,13 @@ export type OpencodeParsedLine =
 export function parseOpencodeLine(line: string, observeResult?: (value: unknown) => void): OpencodeParsedLine {
   const trimmed = line.trim();
   if (!trimmed) return { kind: 'meta' };
-  if (!trimmed.startsWith('{')) return { kind: 'raw_text', text: line };
+  if (!trimmed.startsWith('{') && !/^\[\s*\{/.test(trimmed)) return { kind: 'raw_text', text: line };
   let parsed: unknown;
   try {
     parsed = JSON.parse(trimmed);
   } catch {
-    return { kind: 'raw_text', text: line };
+    // A truncated protocol event may already contain image bytes. Never echo it.
+    return { kind: 'error', message: 'Malformed OpenCode JSON event; visual verification unavailable.' };
   }
   const obj = asRecord(parsed);
   if (!obj) return { kind: 'meta' };
@@ -1737,16 +1773,16 @@ export function parseOpencodeLine(line: string, observeResult?: (value: unknown)
   const sessionId = asString(obj.sessionID) ?? asString(obj.session_id) ?? asString(part?.sessionID);
   const type = asString(obj.type);
 
+  if (type === 'image' || asString(part?.type) === 'image') {
+    observeResult?.(type === 'image' ? obj : part);
+    return { kind: 'text', text: textOnlyImageNotice(part ?? obj), sessionId };
+  }
   if (type === 'text') {
     const text = asString(part?.text) ?? asString(obj.text) ?? '';
     // `part.tokens` is the session-cumulative usage at this message (cache: { read, write }).
     const usage = parseTokenUsage(part?.tokens ?? obj.tokens, part?.model ?? obj.model ?? obj.modelID);
     if (usage) return { kind: 'text', text, sessionId, usage };
     return { kind: 'text', text, sessionId };
-  }
-  if (type === 'image' || asString(part?.type) === 'image') {
-    // Text-only supervised paths must disclose missing visual content and never echo image bytes.
-    return { kind: 'text', text: textOnlyImageNotice(part ?? obj), sessionId };
   }
   if (type === 'tool_use' || type === 'tool' || type === 'tool_result') {
     observeResult?.(part);
@@ -1997,7 +2033,10 @@ export function parseAcpMessage(line: string, observeResult?: (value: unknown) =
     const updateKind = asString(update?.sessionUpdate);
     if (updateKind === 'agent_message_chunk') {
       const content = asRecord(update?.content);
-      if (content?.type === 'image') return { kind: 'text_chunk', text: textOnlyImageNotice(content) };
+      if (content?.type === 'image') {
+        observeResult?.(content);
+        return { kind: 'text_chunk', text: textOnlyImageNotice(content) };
+      }
       const text = content?.type === 'text' ? asString(content.text) : undefined;
       if (text) return { kind: 'text_chunk', text };
     }

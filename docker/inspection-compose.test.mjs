@@ -29,6 +29,9 @@ for (const file of ['docker-compose.yml', 'docker-compose.sqlite.yml', 'docker-c
         for (const key of [...flags, ...Object.keys(placeholders), 'DATABASE_URL', 'SQLITE_PATH']) {
           assert.ok(!(key in worker.environment));
         }
+        // Preserve the image's dumb-init entrypoint (also checked as PID 1 by the smoke job).
+        assert.equal(worker.entrypoint ?? null, null);
+        assert.deepEqual(worker.command, ['node', '/app/inspection-worker/dist/index.js', '--queue', queue]);
         assert.equal(worker.volumes.length, 1);
         const mount = worker.volumes[0];
         assert.equal(mount.type, 'volume');

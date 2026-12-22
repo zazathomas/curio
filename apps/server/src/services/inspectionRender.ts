@@ -23,6 +23,7 @@ import {
   MAX_INSPECT_SOURCE_BYTES,
   inspectRenderPackageSchema,
   inspectRenderSnapshotSchema,
+  inspectionSceneBounds,
   inspectionSceneElements,
   splitSlides,
   utf8ByteSize,
@@ -214,10 +215,15 @@ function assetDataUri(asset: InspectAsset): string {
  * missing asset is never fetched (and its id never leaks into the offline document).
  */
 const ARTIFACT_ASSET_URL =
-  /(?:https?:\/\/[A-Za-z0-9.-]+(?::\d+)?)?\/api\/v1\/artifacts\/[^/"'\s)\\]+\/assets\/([A-Za-z0-9_-]+)(?:\/[^"'\s)\\]*)?|(?<![\w./-])(?:https?:\/\/[A-Za-z0-9.-]+(?::\d+)?)?\/(?:api\/v1\/render\/)?assets\/([A-Za-z0-9_-]+)\/[A-Za-z0-9_.-]+(?:\/[^"'\s)\\]*)?/g;
+  /(?:https?:\/\/[A-Za-z0-9.-]+(?::\d+)?)?\/api\/v1\/artifacts\/[^/"'\s)\\]+\/assets\/([A-Za-z0-9_-]+)(?:\/[^"'\s)\\]*)?|(?<![\w./-])(?:https?:\/\/[A-Za-z0-9.-]+(?::\d+)?)?\/(?:api\/v1\/render\/)?assets\/([A-Za-z0-9_-]+)\/[A-Za-z0-9_.@+~-]+(?:\/[A-Za-z0-9_.@+~/-]*)?/g;
 
-function inlineUploadedAssets(text: string, assets: Record<string, InspectAsset>, budget: RenderBudget): string {
-  return text.replace(ARTIFACT_ASSET_URL, (_match, rawId: string | undefined, signedId: string | undefined) => {
+type BundleFiles = Record<string, string> | null;
+
+function inlineUploadedAssets(text: string, assets: Record<string, InspectAsset>, budget: RenderBudget, files?: BundleFiles): string {
+  return text.replace(ARTIFACT_ASSET_URL, (match, rawId: string | undefined, signedId: string | undefined) => {
+    // Only the root-relative render route overlaps bundle paths. Reserve real expiry.MAC tokens.
+    if (files && match.startsWith('/assets/') && Object.hasOwn(files, match.slice(1)) &&
+        !/^\/assets\/[^/]+\/\d+\.[\w-]{43}(?:\/|$)/.test(match)) return match;
     const id = rawId ?? signedId;
     const asset = id && Object.hasOwn(assets, id) ? assets[id] : undefined;
     if (!asset) return 'data:,';
@@ -232,6 +238,15 @@ function rewriteUrlLiteral(value: string, budget: RenderBudget): string {
   const blocked = `${INSPECTION_OFFLINE_ORIGIN}/blocked`;
   budget.charge(Math.max(0, blocked.length - value.length));
   return blocked;
+}
+
+/** Stop at either parenthesis, even on malformed input. Never rescan a nested url( prefix. */
+const CSS_URL = /url\(([^()]*)\)/gi;
+
+function cssUrlArgument(raw: string): string {
+  const value = raw.trim();
+  const quote = value[0];
+  return (quote === '"' || quote === "'") && value.endsWith(quote) ? value.slice(1, -1).trim() : value;
 }
 
 /** Rewrite external resource attributes/CSS URLs to the synthetic offline origin. */
@@ -250,22 +265,22 @@ function rewriteExternalReferences(text: string, budget: RenderBudget): string {
       return rewritten === value ? match : `${prefix}${rewritten}`;
     },
   );
-  out = out.replace(/url\(\s*(['"]?)([^'")]+)\1\s*\)/gi, (match, quote: string, value: string) => {
+  out = out.replace(CSS_URL, (match, raw: string) => {
+    const value = cssUrlArgument(raw);
     const rewritten = rewriteUrlLiteral(value, budget);
-    if (rewritten === value) return match;
-    return `url(${quote}${rewritten}${quote})`;
+    return rewritten === value ? match : `url(${rewritten})`;
   });
   return out;
 }
 
-function processDocumentText(text: string, assets: Record<string, InspectAsset>, budget: RenderBudget): string {
-  return stripSourceMapComments(rewriteExternalReferences(inlineUploadedAssets(text, assets, budget), budget));
+function processDocumentText(text: string, assets: Record<string, InspectAsset>, budget: RenderBudget, files?: BundleFiles): string {
+  return stripSourceMapComments(rewriteExternalReferences(inlineUploadedAssets(text, assets, budget, files), budget));
 }
 
-function processScriptText(text: string, assets: Record<string, InspectAsset>, budget: RenderBudget): string {
+function processScriptText(text: string, assets: Record<string, InspectAsset>, budget: RenderBudget, files?: BundleFiles): string {
   // Redact direct fetch targets, not arbitrary string constants (e.g. SVG namespaces).
   // The response CSP and the worker's in-memory route allowlist enforce isolation.
-  return stripSourceMapComments(inlineUploadedAssets(text, assets, budget)).replace(
+  return stripSourceMapComments(inlineUploadedAssets(text, assets, budget, files)).replace(
     /(\bfetch\s*\(\s*)(["'])(https?:\/\/[^"'\s]*)\2/g,
     (_match, prefix: string, quote: string, url: string) => `${prefix}${quote}${rewriteUrlLiteral(url, budget)}${quote}`,
   );
@@ -443,13 +458,12 @@ async function vendorJsFile(ctx: RenderContext, vendorPath: string): Promise<{ u
 }
 
 async function inlineFontSources(css: string, vendor: InspectionVendorReader): Promise<string> {
-  const FONT_SOURCE = /url\(\s*(['"]?)([^'")]+)\1\s*\)/gi;
   let out = '';
   let last = 0;
-  for (const match of css.matchAll(FONT_SOURCE)) {
+  for (const match of css.matchAll(CSS_URL)) {
     const index = match.index ?? 0;
     out += css.slice(last, index);
-    const reference = (match[2] ?? '').trim();
+    const reference = cssUrlArgument(match[1]!);
     const bytes = /^fonts\/[^/]+\.woff2$/i.test(reference) ? await vendor.read(`/vendor/${reference}`) : null;
     if (bytes) {
       vendor.budget.charge(4 * Math.ceil(bytes.length / 3) + 32);
@@ -584,13 +598,15 @@ async function transformHtmlBundle(
   const sizes = new Map<string, number>();
   const referenced = new Set<string>();
   ctx.budget.charge(Buffer.byteLength(entry));
-  for (const [key, source] of Object.entries(files ?? {})) {
+  for (const key of Object.keys(files ?? {})) {
     if (!validateBundlePath(key).ok) throw invalidRequest('Invalid inspection bundle path.');
+  }
+  for (const [key, source] of Object.entries(files ?? {})) {
     if (key === 'index.html') continue;
     ctx.budget.charge(Buffer.byteLength(source));
     const script = /\.m?js$/i.test(key);
     if (script) collectImports(source, collectedSpecifiers);
-    const text = script ? processScriptText(source, assets, ctx.budget) : processDocumentText(source, assets, ctx.budget);
+    const text = script ? processScriptText(source, assets, ctx.budget, files) : processDocumentText(source, assets, ctx.budget, files);
     ctx.files[key] = text;
     sizes.set(key, Buffer.byteLength(text));
   }
@@ -650,7 +666,7 @@ async function transformHtmlBundle(
   let cursor = 0;
   let match: RegExpExecArray | null;
   while ((match = tags.exec(entry))) {
-    html += processDocumentText(entry.slice(cursor, match.index), assets, ctx.budget);
+    html += processDocumentText(entry.slice(cursor, match.index), assets, ctx.budget, files);
     cursor = tags.lastIndex;
     const name = match[1]?.toLowerCase();
     let tag = match[0];
@@ -673,18 +689,18 @@ async function transformHtmlBundle(
       sizes.set(href.slice(1), Buffer.byteLength(css));
     }
     chargeReference(src ?? href ?? attrValue(tag, 'poster'));
-    html += processDocumentText(tag, assets, ctx.budget);
+    html += processDocumentText(tag, assets, ctx.budget, files);
     if (name !== 'script') continue;
     scriptEnd.lastIndex = cursor;
     const end = scriptEnd.exec(entry);
     const body = entry.slice(cursor, end?.index ?? entry.length);
     const type = attrValue(tag, 'type')?.toLowerCase();
     if (type === 'module' && !src) collectImports(body, collectedSpecifiers);
-    html += type === 'importmap' ? await importMap(body) : processScriptText(body, assets, ctx.budget);
+    html += type === 'importmap' ? await importMap(body) : processScriptText(body, assets, ctx.budget, files);
     html += end?.[0] ?? '';
     cursor = tags.lastIndex = end ? scriptEnd.lastIndex : entry.length;
   }
-  return html + processDocumentText(entry.slice(cursor), assets, ctx.budget);
+  return html + processDocumentText(entry.slice(cursor), assets, ctx.budget, files);
 }
 
 async function buildHtmlHtml(
@@ -971,20 +987,32 @@ function slideCss(): string {
   html, body { width: 100%; height: 100%; overflow-x: hidden; }
   body { margin: 0; background: #0d1b2a; color: #f8fafc; }
   .curio-slide-host { margin: 0 auto; overflow: hidden; padding: 0; }
-  .curio-slide { position: relative; width: 960px; height: 540px; box-sizing: border-box; overflow: hidden; background: #10243a; color: #f8fafc; transform-origin: top left; flex: none; }
-  .curio-slide.is-cover { background: linear-gradient(135deg, #0d1b2a 0%, #16324f 100%); }
-  .curio-slide__frame { position: absolute; inset: 0; padding: 56px 64px; box-sizing: border-box; overflow: hidden; }
-  .curio-slide__content { font-size: 26px; line-height: 1.35; width: 100%; transform-origin: top left; }
-  .curio-slide__content h1 { font-size: 56px; line-height: 1.1; margin: 0 0 24px; font-weight: 700; }
-  .curio-slide__content h2 { font-size: 42px; line-height: 1.15; margin: 0 0 20px; font-weight: 650; }
-  .curio-slide__content h3 { font-size: 32px; margin: 0 0 16px; }
+  .curio-slide { position: relative; width: 960px; height: 540px; overflow: hidden; background: #10243a; color: #cfd2f5; transform-origin: top left; }
+  .curio-slide.is-cover { background: linear-gradient(130deg, #1d224c, #141734); }
+  .curio-slide__orb, .curio-slide__ring { position: absolute; top: 50%; border-radius: 50%; transform: translateY(-50%); }
+  .curio-slide__orb { right: -56px; width: 360px; height: 360px; background: #ff7953; opacity: .92; }
+  .curio-slide__ring { right: -130px; width: 540px; height: 208px; transform: translateY(-50%) rotate(-24deg); border: 1.5px solid rgba(241,219,255,.5); }
+  .curio-slide__frame { position: absolute; inset: 0; padding: 56px 72px; display: flex; flex-direction: column; }
+  .is-cover .curio-slide__frame { justify-content: center; padding-right: 340px; }
+  .curio-slide__content { flex: none; font-size: 24px; line-height: 1.5; width: 100%; transform-origin: top left; }
+  .curio-slide__content :is(h1,h2,h3,h4) { margin: 0 0 18px; color: #f2f3ff; font-family: Georgia, 'Iowan Old Style', serif; font-weight: 600; letter-spacing: -.02em; line-height: 1.08; }
+  .curio-slide__content h1 { font-size: 60px; }
+  .curio-slide__content h2 { font-size: 44px; }
+  .curio-slide__content h3 { font-size: 32px; }
+  .curio-slide__content h4 { font-size: 26px; }
+  .is-cover .curio-slide__content h1 { font-size: 72px; }
+  .curio-slide:not(.is-cover) :is(h1,h2):first-child::after { content: ''; display: block; width: 56px; height: 4px; margin-top: 16px; border-radius: 2px; background: #ff7953; }
+  .curio-slide__content li { margin: 6px 0; }
+  .curio-slide__content a, .curio-slide__content li::marker { color: #ff7953; }
+  .curio-slide__content strong { color: #f2f3ff; }
   .curio-slide__content p, .curio-slide__content ul, .curio-slide__content ol { margin: 0 0 16px; }
   .curio-slide__content ul, .curio-slide__content ol { padding-left: 1.2em; }
   .curio-slide__content pre { background: rgba(255,255,255,0.08); padding: 14px 16px; border-radius: 8px; font-size: 18px; overflow: hidden; }
   .curio-slide__content table { border-collapse: collapse; width: 100%; font-size: 18px; }
   .curio-slide__content th, .curio-slide__content td { border: 1px solid rgba(255,255,255,0.22); padding: 6px 10px; }
   .curio-slide__content img { max-width: 100%; max-height: 360px; }
-  .curio-slide__num { position: absolute; right: 24px; bottom: 16px; font-size: 16px; opacity: 0.7; }
+  .curio-slide__num { position: absolute; right: 22px; bottom: 16px; font: 13px monospace; opacity: .6; }
+  .is-cover .curio-slide__num { color: #1d0f0a; }
   .curio-slide[hidden] { display: none; }
 </style>`;
 }
@@ -1002,14 +1030,25 @@ function slideFitScript(): string {
       var height = window.innerHeight || 540;
       var scale = Math.min(width / 960, height / 540);
       if (!isFinite(scale) || scale <= 0) scale = 1;
+      // SlideDeck's 540px canvas minus 56px top and bottom padding. Measure at
+      // natural width every time so width compensation cannot oscillate on reflow.
+      var content = slide.querySelector('.curio-slide__content');
+      content.style.width = '100%';
+      var inner = Math.max(.35, Math.min(1, 428 / content.offsetHeight));
+      content.style.width = (100 / inner) + '%';
+      content.style.transform = 'scale(' + inner + ')';
+      content.style.marginBottom = (content.offsetHeight * (inner - 1)) + 'px';
       slide.style.transform = 'scale(' + scale + ')';
       host.style.width = (960 * scale) + 'px';
       host.style.height = (540 * scale) + 'px';
     }
   }
   window.addEventListener('resize', fit);
-  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', fit); else fit();
-  setTimeout(fit, 0);
+  window.addEventListener('load', fit);
+  document.fonts.ready.then(fit);
+  var observer = new ResizeObserver(function () { requestAnimationFrame(fit); });
+  document.querySelectorAll('.curio-slide__content').forEach(function (node) { observer.observe(node); });
+  fit();
 })();
 </script>`;
 }
@@ -1036,6 +1075,7 @@ function buildSlidesHtml(
       const inner = processDocumentText(renderer.render(stripHtmlComments(slide.markdown)) as string, assets, context.budget);
       return `<div class="curio-slide-host" data-slide-host="${slide.index}">
   <section class="curio-slide${slide.index === 1 ? ' is-cover' : ''}" id="slide-${slide.index}" data-slide-index="${slide.index}" aria-label="Slide ${slide.index}">
+    ${slide.index === 1 ? '<span class="curio-slide__orb" aria-hidden="true"></span><span class="curio-slide__ring" aria-hidden="true"></span>' : ''}
     <div class="curio-slide__frame"><div class="curio-slide__content">${inner}</div></div>
     <span class="curio-slide__num" aria-hidden="true">${slide.index}</span>
   </section>
@@ -1104,61 +1144,82 @@ function buildSvgHtml(
 
 /* --------------------------- other formats --------------------------- */
 
-function parseCsvRows(content: string): string[][] {
-  const rows: string[][] = [];
-  let row: string[] = [];
-  let cell = '';
-  let inQuotes = false;
-  for (let i = 0; i < content.length; i += 1) {
-    const ch = content[i];
-    if (inQuotes) {
-      if (ch === '"') {
-        if (content[i + 1] === '"') {
-          cell += '"';
-          i += 1;
-        } else {
-          inQuotes = false;
-        }
-      } else {
-        cell += ch;
-      }
-    } else if (ch === '"') {
-      inQuotes = true;
-    } else if (ch === ',') {
-      row.push(cell);
-      cell = '';
-    } else if (ch === '\n') {
-      row.push(cell);
-      rows.push(row);
-      row = [];
-      cell = '';
-    } else if (ch !== '\r') {
-      cell += ch;
-    }
-  }
-  if (cell.length > 0 || row.length > 0) {
-    row.push(cell);
-    rows.push(row);
-  }
-  return rows;
-}
+// Bound the DOM independently of UTF-8 size, especially for sparse tables.
+const MAX_INSPECTION_CSV_ROWS = 100_000;
+const MAX_INSPECTION_CSV_CELLS = 200_000;
 
-function buildCsvHtml(
-  snapshot: ResolvedInspectionSnapshot,
-  context: { theme: InspectTheme; offerEphemeralStorage: boolean },
-): string {
-  const rows = parseCsvRows(snapshot.content ?? '');
-  const header = rows[0] ?? [];
-  const bodyRows = rows.slice(1);
-  const table = `<table class="curio-csv"><thead><tr>${header.map((cell) => `<th>${escapeHtmlText(cell)}</th>`).join('')}</tr></thead><tbody>${bodyRows
-    .map((row) => `<tr>${row.map((cell) => `<td>${escapeHtmlText(cell)}</td>`).join('')}</tr>`)
-    .join('')}</tbody></table>`;
-  return documentShell({
+function buildCsvHtml(snapshot: ResolvedInspectionSnapshot, context: RenderContext): string {
+  const shell = documentShell({
     title: snapshot.title,
     theme: context.theme,
     offerEphemeralStorage: context.offerEphemeralStorage,
-    body: `${DOCUMENT_CSS}<main>${table}</main>`,
+    body: `${DOCUMENT_CSS}<main></main>`,
   });
+  context.budget.charge(Buffer.byteLength(shell));
+  const input = Buffer.from(snapshot.content ?? '');
+  // CSV delimiters and HTML escapes are ASCII. Count exact UTF-8 bytes first, then write
+  // directly into one bounded buffer. Even empty rows/cells pay for their tags up front.
+  function render(output?: Buffer): number {
+    let size = 0;
+    let rows = 0;
+    let cells = 0;
+    let rowOpen = false;
+    let quoted = false;
+    function markup(text: string): void {
+      if (output) output.write(text, size, 'ascii');
+      else context.budget.charge(text.length);
+      size += text.length;
+    }
+    function startCell(): void {
+      if (!rowOpen) {
+        if (++rows > MAX_INSPECTION_CSV_ROWS) {
+          throw payloadTooLarge(`Inspection CSV has ${rows} rows, exceeding the limit of ${MAX_INSPECTION_CSV_ROWS}.`,
+            { limit: MAX_INSPECTION_CSV_ROWS, observed: rows });
+        }
+        markup('<tr>');
+        rowOpen = true;
+      } else markup(rows === 1 ? '</th>' : '</td>');
+      if (++cells > MAX_INSPECTION_CSV_CELLS) {
+        throw payloadTooLarge(`Inspection CSV has ${cells} cells, exceeding the limit of ${MAX_INSPECTION_CSV_CELLS}.`,
+          { limit: MAX_INSPECTION_CSV_CELLS, observed: cells });
+      }
+      markup(rows === 1 ? '<th>' : '<td>');
+    }
+    function endRow(): void {
+      markup(rows === 1 ? '</th></tr></thead><tbody>' : '</td></tr>');
+      rowOpen = false;
+    }
+    markup('<table class="curio-csv"><thead>');
+    for (let i = 0; i < input.length; i++) {
+      const byte = input[i]!;
+      if (!quoted && byte === 13) continue;
+      if (!rowOpen) startCell();
+      if (byte === 34) {
+        if (!quoted || input[i + 1] !== 34) {
+          quoted = !quoted;
+          continue;
+        }
+        i++;
+      }
+      if (!quoted && byte === 44) startCell();
+      else if (!quoted && byte === 10) endRow();
+      else if (byte === 38) markup('&amp;');
+      else if (byte === 60) markup('&lt;');
+      else if (byte === 62) markup('&gt;');
+      else {
+        if (output) output[size] = byte;
+        else context.budget.charge(1);
+        size++;
+      }
+    }
+    if (rowOpen) endRow();
+    if (rows === 0) markup('<tr></tr></thead><tbody>');
+    markup('</tbody></table>');
+    return size;
+  }
+  const table = Buffer.alloc(render());
+  render(table);
+  return shell.replace('</main>', () => `${table.toString('utf8')}</main>`);
 }
 
 function buildExcalidrawHtml(
@@ -1167,12 +1228,9 @@ function buildExcalidrawHtml(
 ): string {
   const elements = inspectionSceneElements(snapshot.content ?? '');
   if (!elements) throw unprocessable('unsupported', 'Invalid or unsupported offline Excalidraw scene.');
-  const minX = elements.length ? Math.min(...elements.map((e) => Number(e.x))) : 0;
-  const minY = elements.length ? Math.min(...elements.map((e) => Number(e.y))) : 0;
-  const maxX = Math.max(minX + 640, ...elements.map((e) => (Number(e.x) || 0) + (Number(e.width) || 0)));
-  const maxY = Math.max(minY + 480, ...elements.map((e) => (Number(e.y) || 0) + (Number(e.height) || 0)));
-  const width = Math.max(1, Math.min(maxX - minX, 10000));
-  const height = Math.max(1, Math.min(maxY - minY, 10000));
+  const bounds = inspectionSceneBounds(elements, 640, 480);
+  if (!bounds) throw unprocessable('unsupported', 'The offline scene exceeds the supported coordinate range.');
+  const { minX, minY, width, height, viewBox } = bounds;
   const shapes = elements.map((element) => {
     const type = String(element.type ?? '');
     const x = (Number(element.x) || 0) - minX;
@@ -1195,12 +1253,12 @@ function buildExcalidrawHtml(
     }
     return '';
   }).join('');
-  const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="${height}" viewBox="0 0 ${width} ${height}" role="img" aria-label="Excalidraw diagram">${shapes}</svg>`;
+  const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="${height}" viewBox="${viewBox}" role="img" aria-label="Excalidraw diagram">${shapes}</svg>`;
   return documentShell({
     title: snapshot.title,
     theme: context.theme,
     offerEphemeralStorage: context.offerEphemeralStorage,
-    body: `<style>body { margin: 0; min-height: 100vh; display: flex; align-items: center; justify-content: center; padding: 24px; box-sizing: border-box; } svg { max-width: 100%; height: auto; }</style><main>${svg}</main>`,
+    body: `<style>body { margin: 0; min-height: 100vh; display: flex; align-items: center; justify-content: center; padding: 24px; box-sizing: border-box; } main { max-width: 100%; } svg { max-width: 100%; max-height: calc(100vh - 48px); height: auto; }</style><main>${svg}</main>`,
   });
 }
 

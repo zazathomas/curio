@@ -74,6 +74,26 @@ if grep -q 'inspection-worker' /tmp/curio-helm-default.yaml; then
   exit 1
 fi
 
+# Model --reuse-values offline: old release defaults entirely replace the new
+# chart defaults. Also exercise first opt-in with only the enabled override.
+(
+  legacy=$(mktemp -d)
+  trap 'rm -rf "$legacy"' EXIT
+  cp -R "$CHART" "$legacy/curio"
+  awk '/^inspectionWorker:/ { skip=1; next } /^[[:alnum:]]/ { skip=0 } !skip' \
+    "$CHART/values.yaml" > "$legacy/curio/values.yaml"
+  helm template "$RELEASE" "$legacy/curio" --is-upgrade > "$legacy/off"
+  for key in INSPECTION_ENABLED INSPECTION_STORE_SUMMARIES INSPECTION_AUTO_PUBLISH; do
+    grep -q "${key}: \"false\"" "$legacy/off"
+  done
+  if grep -q 'inspection-worker' "$legacy/off"; then exit 1; fi
+  helm template "$RELEASE" "$legacy/curio" --is-upgrade --set inspectionWorker.enabled=true > "$legacy/on"
+  grep -q 'INSPECTION_ENABLED: "true"' "$legacy/on"
+  grep -q 'deployment-inspection-worker.yaml' "$legacy/on"
+  grep -q 'networkpolicy-inspection-worker.yaml' "$legacy/on"
+  grep -q 'sizeLimit: 256Mi' "$legacy/on"
+)
+
 # Rendering with the deny-all policy disabled must fail closed.
 if helm template "${RELEASE}" "${CHART}" \
   --set inspectionWorker.enabled=true \
@@ -138,6 +158,8 @@ inspect_forbid() {
 # Hardened, credential-free inspection worker: non-root Chromium sandbox with bounded
 # tmpfs and no credentials or service account token.
 inspect_require "${inspect_deploy}" 'automountServiceAccountToken: false'
+inspect_require "${inspect_deploy}" 'args:'
+inspect_forbid "${inspect_deploy}" 'command:' # keep image PID 1 (dumb-init)
 inspect_require "${inspect_deploy}" 'runAsNonRoot: true'
 inspect_require "${inspect_deploy}" 'allowPrivilegeEscalation: false'
 inspect_require "${inspect_deploy}" 'privileged: false'

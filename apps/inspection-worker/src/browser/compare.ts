@@ -4,7 +4,7 @@
  */
 
 import sharp from 'sharp';
-import type { InspectComparisonThresholds } from '@curio/shared';
+import { MAX_INSPECT_COMPOSITE_DIMENSION, inspectCompositeSize, type InspectComparisonThresholds } from '@curio/shared';
 
 export interface PixelComparison {
   pixel_diff_count: number;
@@ -102,7 +102,6 @@ export async function compareScreenshots(
 }
 
 function labelSvg(width: number, height: number, labels: Array<{ x: number; label: string }>): string {
-  const headerHeight = 26;
   const text = labels
     .map(
       ({ x, label }) =>
@@ -112,7 +111,7 @@ function labelSvg(width: number, height: number, labels: Array<{ x: number; labe
         )}</text>`,
     )
     .join('');
-  return `<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="${height}"><rect width="${width}" height="${headerHeight}" fill="#111827"/>${text}</svg>`;
+  return `<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="${height}"><rect width="${width}" height="${height}" fill="#111827"/>${text}</svg>`;
 }
 
 export async function composeComparisonImage(input: {
@@ -127,11 +126,8 @@ export async function composeComparisonImage(input: {
 }): Promise<Buffer> {
   const panelWidth = input.overlayWidth;
   const panelHeight = input.overlayHeight;
-  const headerHeight = 26;
-  const gap = 6;
-  const totalWidth = panelWidth * 3 + gap * 2;
-  const totalHeight = panelHeight + headerHeight;
-  if (totalWidth > 16_384 || totalHeight > 16_384) {
+  const { width: totalWidth, height: totalHeight, gap, headerHeight } = inspectCompositeSize({ width: panelWidth, height: panelHeight });
+  if (Math.max(totalWidth, totalHeight) > MAX_INSPECT_COMPOSITE_DIMENSION) {
     throw new Error('Comparison composite exceeds maximum image dimensions.');
   }
   const basePanel = await sharp(input.base)

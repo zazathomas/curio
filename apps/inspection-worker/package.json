@@ -10,6 +10,7 @@
   },
   "dependencies": {
     "@curio/shared": "workspace:*",
+    "jose": "^6.2.18",
     "marked": "^15.0.12",
     "playwright-core": "^1.56.0",
     "sharp": "^0.34.4",

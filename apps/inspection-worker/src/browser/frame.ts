@@ -11,8 +11,10 @@
 import { chromium, type Browser, type BrowserContext, type Frame, type Locator, type Page } from 'playwright-core';
 import sharp from 'sharp';
 import {
+  MAX_INSPECT_CAPTURE_DIMENSION,
   MAX_INSPECT_IMAGE_BYTES,
   MIME,
+  inspectPhysicalSize,
   resolveInspectViewport,
   type InspectCapture,
   type InspectDiagnosticEntry,
@@ -50,9 +52,6 @@ export const CAPABILITY_LIMITATIONS = [
 
 const MAX_FRAME_SAMPLE_NODES = 5_000;
 const MAX_FRAME_TEXT_CHARS = 100_000;
-const MAX_CAPTURE_DIMENSION = 16_000;
-const MAX_FULL_PAGE_HEIGHT = 16_000;
-const MAX_STITCH_PIXELS = 64_000_000;
 const ARTIFACT_URL = ARTIFACT_ORIGIN + ARTIFACT_ENTRY_PATH;
 
 export interface RawCounts {
@@ -87,6 +86,7 @@ export interface RawMeasurement {
   formLabelMissing: number;
   headingOrderIssues: number;
   fingerprint: number;
+  paintedElement: boolean;
 }
 
 export interface SnapshotRenderResult {
@@ -104,6 +104,7 @@ export interface SnapshotRenderRequest {
   deadlineAt: number;
   /** Both sides perform all captures; only the primary retains intermediate images. */
   emitCaptures: boolean;
+  capturePixelBudget: number;
 }
 
 function now(): number {
@@ -161,6 +162,7 @@ function emptyMeasurement(options: InspectOptions): RawMeasurement {
     formLabelMissing: 0,
     headingOrderIssues: 0,
     fingerprint: 0,
+    paintedElement: false,
   };
 }
 
@@ -214,6 +216,7 @@ function sanitizeMeasurement(raw: unknown, options: InspectOptions): RawMeasurem
     formLabelMissing: clampInt(rec.formLabelMissing, 0, 50_000, 0),
     headingOrderIssues: clampInt(rec.headingOrderIssues, 0, 50_000, 0),
     fingerprint: clampNumber(rec.fingerprint, 0, 1e15, 0),
+    paintedElement: rec.paintedElement === true,
   };
   // Preserve the contract invariants even if a hostile page returned impossible numbers.
   measurement.visible_media = Math.min(measurement.visible_media, measurement.sampled_nodes);
@@ -512,6 +515,7 @@ async function measureFrame(frame: Frame, options: InspectOptions, deadlineAt: n
       let formLabelMissing = 0;
       let headingOrderIssues = 0;
       let fingerprint = 0;
+      let paintedElement = false;
       const rects: Array<{ el: Element; left: number; top: number; width: number; height: number; area: number }> = [];
 
       diagnostics.lang_missing =
@@ -682,6 +686,12 @@ async function measureFrame(frame: Frame, options: InspectOptions, deadlineAt: n
               continue;
             }
             if (isRendered(element)) {
+              // CSS-only artwork can be visible without text, media or controls. The
+              // prepared React document paints a placeholder on its empty mount point.
+              if (!paintedElement && !(element.id === 'root' && !element.hasChildNodes())) {
+                const style = win.getComputedStyle(element);
+                paintedElement = style.backgroundImage !== 'none' || style.backgroundColor !== 'rgba(0, 0, 0, 0)';
+              }
               const rect = element.getBoundingClientRect();
               if (
                 rects.length < 160 &&
@@ -787,6 +797,7 @@ async function measureFrame(frame: Frame, options: InspectOptions, deadlineAt: n
         formLabelMissing: cap(formLabelMissing, 50_000),
         headingOrderIssues: cap(headingOrderIssues, 50_000),
         fingerprint: cap(fingerprint, 1e15),
+        paintedElement,
       };
     }) as any,
     deadlineAt,
@@ -939,6 +950,18 @@ async function runSteps(
             const target = await locate(frame, step.locator, index);
             await target.press(step.key, { timeout: stepTimeout });
           } else {
+            // Focus the browsing context only when needed: refocusing can blur a filled input.
+            const focused = await frameEvaluate(page.mainFrame(), () => {
+              const artifact = document.getElementById('artifact');
+              if (!(artifact instanceof HTMLIFrameElement)) return false;
+              if (document.activeElement !== artifact) artifact.focus();
+              return document.activeElement === artifact;
+            }, deadlineAt, stepTimeout);
+            if (!focused) {
+              throw new InspectionError('interaction_failed', 'interaction', 'The artifact could not receive keyboard focus.', {
+                details: { step_index: index, reason: 'locator' },
+              });
+            }
             await page.keyboard.press(step.key);
           }
           break;
@@ -1063,11 +1086,7 @@ async function captureFullPage(
 ): Promise<Buffer> {
   const viewport = resolveInspectViewport(options.viewport);
   const height = Math.max(viewport.height, current.contentHeight);
-  const pixelHeight = Math.round(height * viewport.device_scale_factor);
-  const pixelWidth = Math.round(viewport.width * viewport.device_scale_factor);
-  if (height > MAX_FULL_PAGE_HEIGHT || pixelHeight > MAX_CAPTURE_DIMENSION || pixelWidth * pixelHeight > MAX_STITCH_PIXELS) {
-    throw new InspectionError('payload_too_large', 'budget', 'The page exceeds the image dimension or pixel bound.');
-  }
+  const { width: pixelWidth, height: pixelHeight } = inspectPhysicalSize(options.viewport, height);
   const slices: Array<{ input: Buffer; left: number; top: number }> = [];
   try {
     for (let y = 0; y < height; y += viewport.height) {
@@ -1281,6 +1300,19 @@ export async function renderSnapshot(
     const before = await measureFrame(frame, options, deadlineAt);
     await new Promise((resolve) => setTimeout(resolve, Math.min(120, requireBudget(deadlineAt))));
     const after = await measureFrame(frame, options, deadlineAt);
+    const checkRender = (measurement: RawMeasurement): void => {
+      // A script exception alone can be nonfatal. An uncaught exception with no mounted
+      // content is a render failure even when diagnostic reporting is turned off.
+      if (counts.page_error_count && !measurement.truncated && !measurement.paintedElement && !measurement.visible_text_chars &&
+          !measurement.visible_media && !measurement.interactive_total) {
+        const side = request.emitCaptures ? 'primary' : 'comparison';
+        throw new InspectionError('render_failed', 'render', `The ${side} snapshot raised a script error and rendered no content.`, {
+          diagnostics: buildDiagnostics({ options, counts, measurement, unstable: false }),
+        });
+      }
+    };
+    checkRender(after);
+    const startupErrors = counts.page_error_count;
     const unstable = after.contentWidth !== before.contentWidth || after.contentHeight !== before.contentHeight ||
       after.fingerprint !== before.fingerprint;
 
@@ -1300,6 +1332,7 @@ export async function renderSnapshot(
       return candidate;
     };
     let captureBytes = 0;
+    let remainingPixels = request.capturePixelBudget;
     const screenshotType = options.capture.format === 'jpeg' ? 'jpeg' : 'png';
     const screenshotMime = screenshotType === 'jpeg' ? 'image/jpeg' : 'image/png';
 
@@ -1323,6 +1356,17 @@ export async function renderSnapshot(
     ): Promise<void> => {
       const current = await readGeometry(frame, options, deadlineAt);
       const geometry = buildGeometry(current, segment);
+      const contentHeight = fullPage ? current.contentHeight : 0;
+      const expected = inspectPhysicalSize(options.viewport, contentHeight);
+      if (Math.max(contentHeight, expected.width, expected.height) > MAX_INSPECT_CAPTURE_DIMENSION) {
+        throw new InspectionError('payload_too_large', 'budget', 'The page exceeds the image dimension bound.');
+      }
+      // Reserve before screenshotting or allocating any slices, regardless of compression.
+      const pixels = expected.width * expected.height;
+      if (pixels > remainingPixels) {
+        throw new InspectionError('budget_exceeded', 'budget', `Capture needs ${pixels} pixels; ${remainingPixels} remain.`);
+      }
+      remainingPixels -= pixels;
       const buffer = fullPage
         ? await captureFullPage(frame, current, options, deadlineAt, screenshot)
         : await screenshot(screenshotType);
@@ -1338,8 +1382,8 @@ export async function renderSnapshot(
         });
       }
       const dims = await metadataForImage(buffer);
-      if (dims.width > MAX_CAPTURE_DIMENSION || dims.height > MAX_CAPTURE_DIMENSION) {
-        throw new InspectionError('payload_too_large', 'budget', 'A capture exceeded the image dimension bound.');
+      if (dims.width !== expected.width || dims.height !== expected.height) {
+        throw new InspectionError('render_failed', 'render', 'The browser returned unexpected capture dimensions.');
       }
       if (!request.emitCaptures) return;
       const capture: InspectCapture = {
@@ -1391,6 +1435,7 @@ export async function renderSnapshot(
     }
 
     assertPinned();
+    if (counts.page_error_count > startupErrors) checkRender(measurement);
     const diagnostics = buildDiagnostics({ options, counts, measurement, unstable });
 
     return {

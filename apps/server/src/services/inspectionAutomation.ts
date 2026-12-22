@@ -182,12 +182,10 @@ export class InspectionAutomation {
 
   private async runScheduled(event: PublishedVersionEvent): Promise<void> {
     if (!this.enabled) return;
-    let artifact: Artifact | undefined;
-    if (event.artifactId) {
-      artifact = await this.deps.repo.findArtifactById(event.artifactId);
-    }
-    if (!artifact) artifact = await this.deps.repo.findArtifactBySlug(event.slug);
-    if (!artifact) return;
+    const artifact = event.artifactId === undefined
+      ? await this.deps.repo.findArtifactBySlug(event.slug)
+      : await this.deps.repo.findArtifactById(event.artifactId);
+    if (!artifact || artifact.slug !== event.slug) return;
     if (!INSPECTABLE_SET.has(artifact.type)) return;
     if (event.type && !INSPECTABLE_SET.has(event.type)) return;
 

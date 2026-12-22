@@ -46,14 +46,15 @@ data:
   MAX_DOWNLOAD_BYTES: {{ .Values.config.maxDownloadBytes | quote }}
   EXPORT_WORKER_MODE: {{ .Values.config.exportWorkerMode | quote }}
   EXPORT_QUEUE_DIR: {{ .Values.config.exportQueueDir | quote }}
-  {{- if and .Values.inspectionWorker.autoPublish (not .Values.inspectionWorker.storeSummaries) }}
+  {{- $inspection := include "curio.inspectionWorker" . | fromYaml }}
+  {{- if and $inspection.autoPublish (not $inspection.storeSummaries) }}
   {{- fail "inspectionWorker.autoPublish requires inspectionWorker.storeSummaries=true" }}
   {{- end }}
-  INSPECTION_ENABLED: {{ .Values.inspectionWorker.enabled | quote }}
-  INSPECTION_STORE_SUMMARIES: {{ .Values.inspectionWorker.storeSummaries | quote }}
-  INSPECTION_AUTO_PUBLISH: {{ .Values.inspectionWorker.autoPublish | quote }}
-  {{- if .Values.inspectionWorker.enabled }}
-  INSPECTION_QUEUE_DIR: {{ .Values.inspectionWorker.queueDir | quote }}
+  INSPECTION_ENABLED: {{ $inspection.enabled | quote }}
+  INSPECTION_STORE_SUMMARIES: {{ $inspection.storeSummaries | quote }}
+  INSPECTION_AUTO_PUBLISH: {{ $inspection.autoPublish | quote }}
+  {{- if $inspection.enabled }}
+  INSPECTION_QUEUE_DIR: {{ $inspection.queueDir | quote }}
   {{- end }}
   USER_DAILY_TOKENS: {{ .Values.config.userDailyTokens | quote }}
   ALLOW_VIEWER_BYOK: {{ .Values.config.allowViewerByok | quote }}

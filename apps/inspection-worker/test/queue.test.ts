@@ -7,6 +7,7 @@
 import { execFileSync } from 'node:child_process';
 import { lstat, mkdtemp, readFile, readdir, rm, stat, symlink, utimes, writeFile } from 'node:fs/promises';
 import sharp from 'sharp';
+import { compactDecrypt, exportJWK, generateKeyPair } from 'jose';
 import path from 'node:path';
 import { tmpdir } from 'node:os';
 import { afterEach, describe, expect, it } from 'vitest';
@@ -104,10 +105,15 @@ async function writeFakeChild(dir: string, body: string): Promise<string> {
   return script;
 }
 
-async function writeJob(dirs: { inbox: string }, id: string, job: unknown): Promise<void> {
-  await writeFile(path.join(dirs.inbox, `${id}.job.json`), typeof job === 'string' ? job : JSON.stringify(job), {
-    mode: 0o600,
-  });
+async function writeJob(dirs: { inbox: string }, id: string, job: unknown) {
+  const { publicKey, privateKey } = await generateKeyPair('ECDH-ES');
+  const payload = typeof job === 'string' ? job : JSON.stringify({ job, result_key: await exportJWK(publicKey) });
+  await writeFile(path.join(dirs.inbox, `${id}.job.json`), payload, { mode: 0o600 });
+  return async (raw: string) => {
+    const { plaintext, protectedHeader } = await compactDecrypt(raw, privateKey);
+    expect(protectedHeader).toMatchObject({ alg: 'ECDH-ES', enc: 'A256GCM', kid: id });
+    return inspectResultSchema.parse(JSON.parse(new TextDecoder().decode(plaintext)));
+  };
 }
 
 function pidAlive(pid: number): boolean {
@@ -133,7 +139,7 @@ describe('inspection worker queue: validation, permissions and isolation', () =>
     const root = await tempDir();
     const dirs = await ensurePrivateQueueDirs(root);
     const id = jobId(1);
-    await writeJob(dirs, id, makeJob(id));
+    const decrypt = await writeJob(dirs, id, makeJob(id));
     const script = await writeFakeChild(
       root,
       `let input='';process.stdin.setEncoding('utf8');for await (const c of process.stdin) input+=c;const job=JSON.parse(input);const id=job.job_id;process.stdout.write(${JSON.stringify(failureJson('__ID__'))}.replaceAll('__ID__',id));`,
@@ -145,7 +151,7 @@ describe('inspection worker queue: validation, permissions and isolation', () =>
     const results = await readdir(dirs.outbox);
     expect(results).toEqual([`${id}.result.json`]);
     const raw = await readFile(path.join(dirs.outbox, results[0]!), 'utf8');
-    const parsed = inspectResultSchema.parse(JSON.parse(raw));
+    const parsed = await decrypt(raw);
     expect(parsed.job_id).toBe(id);
     expect(parsed.status).toBe('unavailable');
     expect((await stat(path.join(dirs.outbox, results[0]!))).mode & 0o777).toBe(0o600);
@@ -168,6 +174,8 @@ describe('inspection worker queue: validation, permissions and isolation', () =>
     const malformedId = jobId(2);
     const mismatchId = jobId(3);
     const symlinkId = jobId(4);
+    const unkeyedId = jobId(18);
+    await writeJob(dirs, unkeyedId, JSON.stringify(makeJob(unkeyedId)));
     await writeJob(dirs, malformedId, '{not json');
     await writeJob(dirs, mismatchId, makeJob(jobId(99)));
     await symlink(outside, path.join(dirs.inbox, `${symlinkId}.job.json`));
@@ -181,7 +189,7 @@ describe('inspection worker queue: validation, permissions and isolation', () =>
     expect(await readdir(dirs.inbox)).toEqual(['not-a-uuid.job.json']);
     expect(await readdir(dirs.processing)).toEqual([]);
     const outbox = (await readdir(dirs.outbox)).sort();
-    expect(outbox).toEqual([`${malformedId}.result.json`, `${mismatchId}.result.json`].sort());
+    expect(outbox).toEqual([malformedId, mismatchId, unkeyedId].map((id) => `${id}.result.json`).sort());
     for (const name of outbox) {
       const parsed = inspectResultSchema.parse(JSON.parse(await readFile(path.join(dirs.outbox, name), 'utf8')));
       expect(parsed.status).toBe('unavailable');
@@ -239,10 +247,10 @@ describe('inspection worker queue: validation, permissions and isolation', () =>
     const dirs = await ensurePrivateQueueDirs(root);
     const id = jobId(17);
     const job = makeJob(id);
-    await writeJob(dirs, id, job);
-    const png = await sharp({ create: { width: 8, height: 8, channels: 3, background: 'red' } }).png().toBuffer();
+    const decrypt = await writeJob(dirs, id, job);
+    const png = await sharp({ create: { width: 1280, height: 800, channels: 3, background: 'red' } }).png().toBuffer();
     png.writeUInt32BE(0, png.indexOf('IDAT') + 4);
-    expect(await sharp(png).metadata()).toMatchObject({ width: 8, height: 8 });
+    expect(await sharp(png).metadata()).toMatchObject({ width: 1280, height: 800 });
     const diagnostics = {
       entries: [], console_error_count: 0, page_error_count: 0, failed_request_count: 0, csp_violation_count: 0,
       visible_text_chars: 0, visible_media: 0, sampled_nodes: 0, truncated: false, interactive_total: 0,
@@ -256,16 +264,16 @@ describe('inspection worker queue: validation, permissions and isolation', () =>
     const payload = inspectResultSchema.parse({
       status: 'ok', job_id: id, elapsed_ms: 1, provenance: job.source.provenance, diagnostics, summary,
       visual_judgment: 'required', captures: [{
-        id: 'initial', kind: 'initial', mime: 'image/png', width: 8, height: 8, viewport: 'desktop', theme: 'light',
+        id: 'initial', kind: 'initial', mime: 'image/png', width: 1280, height: 800, viewport: 'desktop', theme: 'light',
         byte_length: png.length, data_base64: png.toString('base64'), geometry: {
-          viewport_width: 1280, viewport_height: 800, content_width: 8, content_height: 8,
+          viewport_width: 1280, viewport_height: 800, content_width: 1280, content_height: 800,
           scroll_x: 0, scroll_y: 0, device_scale_factor: 1,
         },
       }],
     });
     const script = await writeFakeChild(root, `process.stdout.write(${JSON.stringify(JSON.stringify(payload))});`);
     await runInspectionQueue({ root, once: true, childEntry: script });
-    const result = JSON.parse(await readFile(path.join(dirs.outbox, `${id}.result.json`), 'utf8'));
+    const result = await decrypt(await readFile(path.join(dirs.outbox, `${id}.result.json`), 'utf8'));
     expect(result).toMatchObject({ status: 'unavailable', error: { code: 'worker_unavailable', details: { reason: 'invalid_payload' } } });
     expect(result).not.toHaveProperty('captures');
   });
@@ -314,7 +322,7 @@ setInterval(() => {}, 1000);
     const id = jobId(7);
     const job = makeJob(id);
     job.options.deadline_ms = 400;
-    await writeJob(dirs, id, job);
+    const decrypt = await writeJob(dirs, id, job);
 
     const started = Date.now();
     await runInspectionQueue({ root, once: true, concurrency: 1, graceMs: 200, childEntry: script });
@@ -325,9 +333,7 @@ setInterval(() => {}, 1000);
     await waitForDead(pids.child);
     await waitForDead(pids.grandchild);
 
-    const result = inspectResultSchema.parse(
-      JSON.parse(await readFile(path.join(dirs.outbox, `${id}.result.json`), 'utf8')),
-    );
+    const result = await decrypt(await readFile(path.join(dirs.outbox, `${id}.result.json`), 'utf8'));
     expect(result.status).toBe('render_failed');
     if (result.status !== 'ok') {
       expect(result.error.code).toBe('render_timeout');

@@ -4,7 +4,7 @@
  * Layout under one private volume (all directories 0700, files 0600):
  *   inbox/<uuid>.job.json       server admission writes atomically
  *   processing/<uuid>.job.json  atomically claimed by exactly one worker
- *   outbox/<uuid>.result.json   atomically written after strict validation
+ *   outbox/<uuid>.result.json   compact JWE sealed before staging (no plaintext pixels)
  *
  * Queue entries are UUID-named only. Reads use O_NOFOLLOW + lstat, enforce byte limits before
  * parsing, verify the package identity against the filename, and reject malformed/oversized
@@ -12,17 +12,17 @@
  * (see child.ts) with a wall deadline and mandatory descendant cleanup.
  */
 
-import { randomBytes } from 'node:crypto';
 import { constants as fsConstants } from 'node:fs';
 import { lstat, open, readdir, rename, unlink } from 'node:fs/promises';
 import path from 'node:path';
+import { CompactEncrypt, importJWK } from 'jose';
+import { z } from 'zod';
 import {
   INSPECTION_QUEUE_ENTRY,
   openInspectionQueueDirs,
   readInspectionFile,
   inspectRenderPackageSchema,
   inspectResultSchema,
-  type InspectRenderPackage,
   type InspectResult,
 } from '@curio/shared';
 import {
@@ -138,34 +138,28 @@ export async function readBoundedPrivateFile(filePath: string, maxBytes: number)
 }
 
 /** Atomically publish a private file inside `dir` (write temp 0600, fsync, rename). */
-async function writeAtomicPrivateFile(dirs: PinnedQueue, finalName: string, data: Buffer | string): Promise<void> {
+async function writeAtomicPrivateFile(
+  dirs: PinnedQueue, finalName: string, data: string, ownsClaim: () => Promise<boolean>,
+): Promise<void> {
   const dir = dirs.outbox;
   if (!finalName || finalName.startsWith('.') || finalName.includes('/') || finalName.includes('\\') || finalName.includes('\0')) {
     throw new QueueFileError('unsafe_path', 'Unsafe queue file name.');
   }
   const finalPath = safeQueuePath(dir, finalName);
-  const tempPath = safeQueuePath(
-    dir,
-    `.${finalName}.${process.pid}.${randomBytes(6).toString('hex')}${TEMP_SUFFIX}`,
-  );
-  const buffer = typeof data === 'string' ? Buffer.from(data, 'utf8') : data;
-  let handle;
+  // The server removes processing, this exact stage, then the result, in order.
+  // Once the claim is checked with the stage open, withdrawal either defeats the
+  // rename or removes the published result. Never recreate a withdrawn stage.
+  const tempPath = safeQueuePath(dir, `.${finalName}${TEMP_SUFFIX}`);
+  const handle = await open(tempPath, fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL | NO_FOLLOW, 0o600);
   try {
-    handle = await open(
-      tempPath,
-      fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL | NO_FOLLOW,
-      0o600,
-    );
-    await handle.writeFile(buffer);
+    if (!(await ownsClaim())) return;
+    await handle.writeFile(data, 'utf8');
     await handle.sync();
-    await handle.close();
-    handle = undefined;
     await dirs.check();
-    await rename(tempPath, finalPath);
-  } catch (error) {
-    if (handle) await handle.close().catch(() => undefined);
-    await unlink(tempPath).catch(() => undefined);
-    throw error;
+    if (await ownsClaim()) await rename(tempPath, finalPath);
+  } finally {
+    await handle.close().catch(() => undefined);
+    await safeUnlink(tempPath).catch(() => undefined);
   }
 }
 
@@ -260,7 +254,14 @@ class JobLoadError extends Error {
   }
 }
 
-async function loadJobFile(processingPath: string, stem: string): Promise<InspectRenderPackage> {
+// Reject legacy unkeyed jobs before launch. The renderer only receives `job`.
+const coordinate = z.string().regex(/^[A-Za-z0-9_-]{43}$/);
+const queuedJob = z.object({
+  job: inspectRenderPackageSchema,
+  result_key: z.object({ kty: z.literal('EC'), crv: z.literal('P-256'), x: coordinate, y: coordinate }).strict(),
+}).strict();
+
+async function loadJobFile(processingPath: string, stem: string) {
   let buffer: Buffer;
   try {
     buffer = await readBoundedPrivateFile(processingPath, MAX_INSPECTION_JOB_BYTES);
@@ -305,7 +306,7 @@ async function loadJobFile(processingPath: string, stem: string): Promise<Inspec
       details: { reason: 'invalid_payload' },
     });
   }
-  const parsed = inspectRenderPackageSchema.safeParse(parsedJson);
+  const parsed = queuedJob.safeParse(parsedJson);
   if (!parsed.success) {
     const oversized = parsed.error.issues.some((issue) => /exceeding|limit|too large|max(?:imum)?/i.test(issue.message));
     throw new JobLoadError({
@@ -317,7 +318,7 @@ async function loadJobFile(processingPath: string, stem: string): Promise<Inspec
       details: { reason: oversized ? 'oversized' : 'invalid_payload' },
     });
   }
-  if (parsed.data.job_id !== stem) {
+  if (parsed.data.job.job_id !== stem) {
     throw new JobLoadError({
       code: 'invalid_job',
       category: 'validation',
@@ -325,7 +326,8 @@ async function loadJobFile(processingPath: string, stem: string): Promise<Inspec
       details: { reason: 'invalid_payload' },
     });
   }
-  return parsed.data;
+  const key = await importJWK(parsed.data.result_key, 'ECDH-ES');
+  return { job: parsed.data.job, key };
 }
 
 function failureFromQueueError(error: unknown): InspectionChildFailureInit {
@@ -394,12 +396,17 @@ async function writeResult(
   dirs: PinnedQueue,
   jobId: string,
   result: InspectResult,
+  key: Awaited<ReturnType<typeof importJWK>>,
+  ownsClaim: () => Promise<boolean>,
 ): Promise<void> {
+  if (!(await ownsClaim())) return;
   const serialized = JSON.stringify(result);
   if (Buffer.byteLength(serialized, 'utf8') > MAX_INSPECTION_RESULT_BYTES) {
     throw new QueueFileError('payload_too_large', 'Inspection result exceeds the configured byte limit.');
   }
-  await writeAtomicPrivateFile(dirs, resultFileName(jobId), serialized);
+  const sealed = await new CompactEncrypt(Buffer.from(serialized))
+    .setProtectedHeader({ alg: 'ECDH-ES', enc: 'A256GCM', kid: jobId }).encrypt(key);
+  await writeAtomicPrivateFile(dirs, resultFileName(jobId), sealed, ownsClaim);
 }
 
 /** Validate a result produced by a child before publishing it for the server. */
@@ -456,16 +463,30 @@ export async function runInspectionQueue(options: RunInspectionQueueOptions): Pr
     grace_ms: graceMs,
   });
 
-  const processClaimed = async (stem: string, processingPath: string, controller: AbortController): Promise<void> => {
-    let job: InspectRenderPackage | null = null;
+  const processClaimed = async (
+    stem: string, processingPath: string, controller: AbortController, identity: { dev: bigint; ino: bigint },
+  ): Promise<void> => {
+    const ownsClaim = async (): Promise<boolean> => {
+      const info = await lstat(processingPath, { bigint: true }).catch(() => null);
+      return !!info && info.dev === identity.dev && info.ino === identity.ino && info.nlink === 1n;
+    };
+    let checking = false;
+    const watch = setInterval(async () => {
+      if (checking || controller.signal.aborted) return;
+      checking = true;
+      if (!(await ownsClaim())) controller.abort();
+      checking = false;
+    }, 50);
     const startedAt = Date.now();
     try {
+      let loaded: Awaited<ReturnType<typeof loadJobFile>>;
       try {
-        job = await loadJobFile(processingPath, stem);
+        loaded = await loadJobFile(processingPath, stem);
       } catch (error) {
         const failure = failureFromQueueError(error);
         const result = syntheticFailureResult(stem, failure, Date.now() - startedAt);
-        await writeResult(dirs, stem, result).catch(() => undefined);
+        // No validated recipient: only this fixed synthetic rejection may be unsealed.
+        await writeAtomicPrivateFile(dirs, resultFileName(stem), JSON.stringify(result), ownsClaim).catch(() => undefined);
         log('warn', 'inspection_job_rejected', {
           job_id: stem,
           error_code: failure.code,
@@ -474,6 +495,9 @@ export async function runInspectionQueue(options: RunInspectionQueueOptions): Pr
         return;
       }
 
+      const { job, key } = loaded;
+      const publish = (result: InspectResult) => writeResult(dirs, stem, result, key, ownsClaim);
+      if (!(await ownsClaim())) return;
       if (controller.signal.aborted) {
         const failure: InspectionChildFailureInit = {
           code: 'worker_unavailable',
@@ -482,7 +506,7 @@ export async function runInspectionQueue(options: RunInspectionQueueOptions): Pr
           retryable: true,
           details: { reason: 'worker_crashed' },
         };
-        await writeResult(dirs, stem, failureResultForJob(job, failure, Date.now() - startedAt)).catch(
+        await publish(failureResultForJob(job, failure, Date.now() - startedAt)).catch(
           () => undefined,
         );
         return;
@@ -508,12 +532,10 @@ export async function runInspectionQueue(options: RunInspectionQueueOptions): Pr
         result = failureResultForJob(job, failure, Date.now() - startedAt);
       }
       try {
-        await writeResult(dirs, job.job_id, result);
+        await publish(result);
       } catch {
         // A result that cannot be serialized/published still becomes a bounded failure.
-        await writeResult(
-          dirs,
-          job.job_id,
+        await publish(
           failureResultForJob(
             job,
             {
@@ -537,12 +559,9 @@ export async function runInspectionQueue(options: RunInspectionQueueOptions): Pr
       // Unexpected worker-side error: still clean the processing file below, never log content.
       log('error', 'inspection_job_supervisor_failed', { job_id: stem });
     } finally {
+      clearInterval(watch);
       controllers.delete(stem);
-      await safeUnlink(processingPath).catch(() => undefined);
-      if (job) {
-        // The server may have removed its own paths on timeout; clear our transient input.
-        await safeUnlink(path.join(dirs.processing, path.basename(processingPath))).catch(() => undefined);
-      }
+      if (await ownsClaim()) await safeUnlink(processingPath).catch(() => undefined);
     }
   };
 
@@ -588,11 +607,11 @@ export async function runInspectionQueue(options: RunInspectionQueueOptions): Pr
           const processingPath = path.join(dirs.processing, name);
           let info;
           try {
-            info = await lstat(inboxPath);
+            info = await lstat(inboxPath, { bigint: true });
           } catch {
             continue;
           }
-          if (!info.isFile() || info.nlink !== 1) {
+          if (!info.isFile() || info.nlink !== 1n) {
             await safeUnlink(inboxPath).catch(() => undefined);
             continue;
           }
@@ -608,7 +627,7 @@ export async function runInspectionQueue(options: RunInspectionQueueOptions): Pr
           const controller = new AbortController();
           if (stopping) controller.abort();
           controllers.set(stem, controller);
-          const task = processClaimed(stem, processingPath, controller).finally(() => {
+          const task = processClaimed(stem, processingPath, controller, info).finally(() => {
             active.delete(stem);
           });
           active.set(stem, task);

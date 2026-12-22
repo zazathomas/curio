@@ -138,6 +138,9 @@ importers:
       '@curio/shared':
         specifier: workspace:*
         version: link:../../packages/shared
+      jose:
+        specifier: ^6.2.18
+        version: 6.2.18
       marked:
         specifier: ^15.0.12
         version: 15.0.12

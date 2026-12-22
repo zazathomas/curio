@@ -4,6 +4,7 @@
  * automatic post-publish inspection without affecting publications, checks or proposals.
  */
 
+import sharp from 'sharp';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   MIME,
@@ -16,6 +17,7 @@ import {
   type InspectResult,
 } from '@curio/shared';
 import type { Actor } from '../src/context.js';
+import * as audit from '../src/services/audit.js';
 import { InspectionService, type InspectionQueueLike } from '../src/services/inspection.js';
 import { InspectionAutomation } from '../src/services/inspectionAutomation.js';
 import { inspectionFailureResult } from '../src/services/inspectionQueue.js';
@@ -29,9 +31,14 @@ afterEach(async () => {
   harness = undefined;
 });
 
-const PNG_BASE64 =
-  'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==';
-const PNG_BYTES = Buffer.from(PNG_BASE64, 'base64').byteLength;
+async function png(width: number, height: number) {
+  const image = await sharp({ create: { width, height, channels: 3, background: 'red' } }).png().toBuffer();
+  return { width, height, byte_length: image.length, data_base64: image.toString('base64') };
+}
+const desktop = await png(1280, 800);
+const mobile = await png(390, 844);
+const PNG_BASE64 = desktop.data_base64;
+const PNG_BYTES = desktop.byte_length;
 
 function webActor(session: Session, extra: Partial<Actor> = {}): Actor {
   return {
@@ -86,7 +93,7 @@ function diagnostics(): InspectDiagnostics {
   };
 }
 
-function successResultFor(job: InspectRenderPackage): InspectResult {
+function successResultFor(job: InspectRenderPackage, image = job.options.viewport === 'mobile' ? mobile : desktop): InspectResult {
   const diag = diagnostics();
   const compare = job.compare_source?.provenance;
   const provenance = compare
@@ -121,15 +128,12 @@ function successResultFor(job: InspectRenderPackage): InspectResult {
     id: 'initial',
     kind: 'initial',
     mime: 'image/png',
-    data_base64: PNG_BASE64,
-    byte_length: PNG_BYTES,
-    width: 1,
-    height: 1,
+    ...image,
     geometry: {
       viewport_width: viewport.width,
       viewport_height: viewport.height,
-      content_width: 1,
-      content_height: 1,
+      content_width: viewport.width,
+      content_height: viewport.height * 2,
       scroll_x: 0,
       scroll_y: 0,
       device_scale_factor: viewport.device_scale_factor,
@@ -147,7 +151,7 @@ function successResultFor(job: InspectRenderPackage): InspectResult {
     theme: job.options.theme,
     ...(job.options.slide !== undefined ? { slide: job.options.slide } : {}),
     capture_count: 1,
-    capture_bytes: PNG_BYTES,
+    capture_bytes: image.byte_length,
     step_count: job.options.steps.length,
     elapsed_ms: 12,
     diagnostics: diag,
@@ -309,6 +313,44 @@ describe('manual inspection service', () => {
     expect(await harness.repo.listAudit({ action: 'artifact.inspected' })).toHaveLength(0);
   });
 
+  it('withholds manual results when the viewer loses access during the audit write', async () => {
+    harness = await createHarness({ env: { INSPECTION_ENABLED: 'true' } });
+    const owner = await signIn(harness, 'audit-owner@example.com');
+    const viewer = await signIn(harness, 'audit-viewer@example.com');
+    const { slug, id } = await createArtifact(harness, owner);
+    await grant(harness, id, viewer.email, 'viewer');
+    const record = audit.recordAudit;
+    const entered = deferred();
+    const resume = deferred();
+    vi.spyOn(audit, 'recordAudit').mockImplementationOnce(async (repo, input) => {
+      expect(input.action).toBe('artifact.inspected');
+      entered.resolve();
+      await resume.promise;
+      return record(repo, input);
+    });
+    const pending = makeService(harness, new FakeQueue()).inspect(webActor(viewer), {
+      source: { kind: 'artifact', artifact: slug }, viewports: ['desktop'],
+    });
+    await entered.promise;
+    await harness.repo.revokeGrant(id, viewer.email, Date.now());
+    resume.resolve();
+    await expect(pending).rejects.toMatchObject({ status: 403, code: 'access_denied' });
+  });
+
+  it('rejects CSV table expansion before dispatch and preserves quoted UTF-8 cells', async () => {
+    harness = await createHarness({ env: { INSPECTION_ENABLED: 'true' } });
+    const actor = webActor(await signIn(harness, 'inspect-csv@example.com'));
+    const queue = new FakeQueue();
+    const service = makeService(harness, queue);
+    const inspect = (content: string) => service.inspect(actor, {
+      source: { kind: 'draft', type: MIME.CSV, content }, viewports: ['desktop'],
+    });
+    await expect(inspect('x\n'.repeat(1_000_000))).rejects.toMatchObject({ status: 413, code: 'payload_too_large' });
+    expect(queue.calls).toHaveLength(0);
+    await inspect('a,b\r\n"é,&\n""hi""",<x>');
+    expect(queue.calls[0]?.source.rendered_html).toContain('<tr><td>é,&amp;\n"hi"</td><td>&lt;x&gt;</td></tr>');
+  });
+
   it('refuses an amplified stylesheet before dispatch and remains available for the next inspection', async () => {
     harness = await createHarness({ env: { INSPECTION_ENABLED: 'true' } });
     const owner = await signIn(harness, 'inspect-budget@example.com');
@@ -442,6 +484,49 @@ describe('manual inspection service', () => {
     ).toBe(true);
   });
 
+  it('binds scaled viewport and full-page dimensions to the requested capture mode', async () => {
+    harness = await createHarness({ env: { INSPECTION_ENABLED: 'true', INSPECTION_STORE_SUMMARIES: 'true' } });
+    const owner = await signIn(harness, 'inspect-size@example.com');
+    const { slug, id } = await createArtifact(harness, owner);
+    const queue = new FakeQueue();
+    const service = makeService(harness, queue);
+    const actor = webActor(owner);
+    const request = { source: { kind: 'artifact', artifact: slug }, viewports: [{ width: 320, height: 400, device_scale_factor: 2 }] };
+    const full = { ...request, capture: { mode: 'full_page' } };
+    const viewport = await png(640, 800);
+    const page = await png(640, 1600);
+    queue.handler = (job) => successResultFor(job, viewport);
+    await expect(service.inspect(actor, request)).resolves.toMatchObject({ status: 'ok' });
+    await expect(service.inspect(actor, full)).rejects.toMatchObject({ code: 'inspection_result_invalid' });
+    queue.handler = (job) => successResultFor(job, page);
+    await expect(service.inspect(actor, full)).resolves.toMatchObject({ status: 'ok' });
+    await expect(service.inspect(actor, request)).rejects.toMatchObject({ code: 'inspection_result_invalid' });
+    queue.handler = (job) => {
+      const result = successResultFor(job, viewport);
+      if (result.status !== 'ok') throw new Error('expected ok fixture');
+      const tile = result.captures[0]!;
+      result.captures = [1, 2].map((index) => ({
+        ...tile, kind: 'segment', id: `tile-${index}`,
+        geometry: { ...tile.geometry, scroll_y: (index - 1) * 400, segment: { index, count: 2 } },
+      }));
+      result.summary.capture_count = 2;
+      result.summary.capture_bytes *= 2;
+      return inspectResultSchema.parse(result);
+    };
+    await expect(service.inspect(actor, { ...request, capture: { mode: 'segmented', segments: 2 } }))
+      .resolves.toMatchObject({ status: 'ok', capture_count: 2 });
+    const tiny = await png(1, 1);
+    queue.handler = (job) => {
+      const result = successResultFor(job);
+      if (result.status !== 'ok') throw new Error('expected ok fixture');
+      Object.assign(result.captures[0]!, tiny);
+      result.summary.capture_bytes = tiny.byte_length;
+      return result;
+    };
+    await expect(service.inspect(actor, { ...request, viewports: ['desktop'] })).rejects.toMatchObject({ code: 'inspection_result_invalid' });
+    expect(await harness.repo.listInspectionSummaries(id, { version: 1 })).toEqual([]);
+  });
+
   it('rejects worker results that do not match pinned source/compare hashes, version, viewport or theme', async () => {
     harness = await createHarness({ env: { INSPECTION_ENABLED: 'true' } });
     const owner = await signIn(harness, 'inspect-mismatch-owner@example.com');
@@ -497,9 +582,10 @@ describe('manual inspection service', () => {
       };
       const capture = result.captures[0]!;
       result.captures[0] = {
-        ...capture, viewport: 'mobile',
+        ...capture, ...mobile, viewport: 'mobile',
         geometry: { ...capture.geometry, viewport_width: 390, viewport_height: 844 },
       };
+      result.summary.capture_bytes = mobile.byte_length;
     });
     await expect(service.inspect(actor, requestBase)).rejects.toMatchObject({
       status: 502,
@@ -534,11 +620,15 @@ describe('manual inspection service', () => {
     })).rejects.toMatchObject({ code: 'inspection_result_invalid' });
 
     // A metrics-only result cannot stand in for the requested comparison composite.
-    queue.handler = successResultFor;
+    queue.handler = (job) => successResultFor(job);
     await expect(service.inspect(actor, { ...requestBase, compare_version: 1 })).rejects.toMatchObject({
       code: 'inspection_result_invalid',
     });
-    tamper((result) => { result.captures[0]!.kind = 'comparison'; });
+    const composite = await png(3852, 826);
+    tamper((result) => {
+      Object.assign(result.captures[0]!, composite, { kind: 'comparison' });
+      result.summary.capture_bytes = composite.byte_length;
+    });
     await expect(service.inspect(actor, requestBase)).rejects.toMatchObject({ code: 'inspection_result_invalid' });
     tamper((result) => {
       result.comparison!.thresholds.max_diff_ratio = 0.5;
@@ -785,6 +875,43 @@ describe('manual inspection service', () => {
 });
 
 describe('automatic post-publish inspection', () => {
+  it('never redirects an identified publication to a replacement with the same slug and digest', async () => {
+    harness = await createHarness({ env: {
+      INSPECTION_ENABLED: 'true', INSPECTION_AUTO_PUBLISH: 'true', INSPECTION_STORE_SUMMARIES: 'true',
+    } });
+    const { repo, policy, logger, artifacts } = harness.curio.deps;
+    artifacts.setPublishObserver(() => {});
+    const owner = await signIn(harness, 'replacement@example.com');
+    const { id, slug } = await createArtifact(harness, owner);
+    const original = (await repo.findArtifactById(id))!;
+    const version = (await repo.findVersion(id, 1))!;
+    const queue = new FakeQueue();
+    const automation = new InspectionAutomation({ repo, policy, logger, config: harness.config, inspection: makeService(harness, queue) });
+    const claim = vi.spyOn(repo, 'acquireInspectionClaim');
+    const resume = deferred();
+    const lookup = repo.findArtifactById.bind(repo);
+    vi.spyOn(repo, 'findArtifactById').mockImplementationOnce(async (key) => {
+      await resume.promise;
+      return lookup(key);
+    });
+    const event = { slug, version: 1, contentSha256: version.contentSha256, actor: webActor(owner) };
+    automation.schedule({ ...event, artifactId: id });
+    expect(await repo.purgeArtifact(id)).toBe(true);
+    const replacement = crypto.randomUUID();
+    await repo.insertArtifact({ ...original, id: replacement });
+    await repo.insertVersion({ ...version, id: crypto.randomUUID(), artifactId: replacement });
+    resume.resolve();
+    await waitFor(() => automation.backlog() === 0);
+    automation.schedule({ ...event, artifactId: replacement, slug: 'different-slug' });
+    await waitFor(() => automation.backlog() === 0);
+    expect(claim).not.toHaveBeenCalled();
+    expect(queue.calls).toHaveLength(0);
+    expect(await repo.listInspectionSummaries(replacement, { version: 1 })).toEqual([]);
+    automation.schedule(event); // Legacy events without IDs still use the slug.
+    await waitFor(() => automation.backlog() === 0);
+    expect(await repo.listInspectionSummaries(replacement, { version: 1 })).toHaveLength(2);
+  });
+
   it('runs only after committed supported versions, skips no-ops, dedupes, stores sanitized summaries and never fails publishes', async () => {
     harness = await createHarness({
       env: {

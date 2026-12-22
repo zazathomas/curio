@@ -183,6 +183,37 @@ describe('inspection engine: capture, themes, overflow and slides', () => {
     }
   });
 
+  it('fits a tall slide including its final image on desktop and mobile, and preserves the cover', async () => {
+    const marker = await solidPngBase64('#00ff00', 120, 40);
+    const deck = `# Cover\n\n---\n\n${'Line\n\n'.repeat(11)}![last](data:image/png;base64,${marker.data_base64})`;
+    const second = await preparedDraft(MIME.SLIDES, deck, { slide: 2 });
+    for (const viewport of ['desktop', 'mobile'] as const) {
+      const result = assertOk(await executeInspection(jobFor(second, { viewport, slide: 2 })));
+      const capture = result.captures[0]!;
+      const scale = capture.width / 960;
+      await expectPixel(await captureBuffer(capture), Math.round(100 * scale), Math.round(455 * scale), [0, 255, 0]);
+    }
+    const cover = await preparedDraft(MIME.SLIDES, deck, { slide: 1 });
+    const result = assertOk(await executeInspection(jobFor(cover, { viewport: 'desktop', slide: 1 })));
+    await expectPixel(await captureBuffer(result.captures[0]!), 1100, 360, [237, 114, 82]);
+  });
+
+  it('serves root-relative assets from the exact bundle while suppressing missing uploads', async () => {
+    const snapshot = await preparedDraft(MIME.HTML, {
+      'index.html': '<link rel="stylesheet" href="/assets/css/site.css"><div></div><img><script src="/assets/js/app.js"></script>',
+      'assets/css/site.css': 'body{margin:0}div{width:100px;height:100px;background:url(/assets/images/tile.svg)}',
+      'assets/js/app.js': `document.querySelector('img').src='/assets/images/tile.svg';
+        const missing='/assets/dirty-upload/1700000000000.deadbeef';`,
+      'assets/images/tile.svg': '<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100"><rect width="100" height="100" fill="#15ab30"/></svg>',
+    });
+    expect(snapshot.files?.['assets/js/app.js']).toContain("missing='data:,'");
+    // Even a clean upload named like a directory cannot shadow the manifest entry.
+    const result = assertOk(await executeInspection(jobFor({ ...snapshot, assets: { js: await solidPngBase64('red') } })));
+    const image = await captureBuffer(result.captures[0]!);
+    await expectPixel(image, 30, 30, [21, 171, 48]);
+    await expectPixel(image, 30, 130, [21, 171, 48]);
+  });
+
   it('renders HTML bundle files, SVG diagrams and Excalidraw scenes offline', async () => {
     const bundle = draftSnapshot('', {
       files: {
@@ -212,6 +243,38 @@ describe('inspection engine: capture, themes, overflow and slides', () => {
       await executeInspection(jobFor(draftSnapshot(scene, { type: MIME.EXCALIDRAW }), { viewport: 'desktop' })),
     );
     await expectPixel(await captureBuffer(diagram.captures[0]!), 80, 80, [170, 34, 204], 4);
+  });
+
+  it('keeps both ends of a 12,000-unit Excalidraw span in the prepared viewport', async () => {
+    const scene = JSON.stringify({ type: 'excalidraw', elements: [
+      { id: 'left', type: 'rectangle', x: 0, y: 0, width: 1000, height: 1000, backgroundColor: '#ff0000' },
+      { id: 'right', type: 'rectangle', x: 12000, y: 0, width: 1000, height: 1000, backgroundColor: '#0000ff' },
+    ] });
+    const result = assertOk(await executeInspection(jobFor(await preparedDraft(MIME.EXCALIDRAW, scene))));
+    const image = await captureBuffer(result.captures[0]!);
+    await expectPixel(image, 75, 400, [255, 0, 0]);
+    await expectPixel(image, 1205, 400, [0, 0, 255]);
+  });
+
+  it('fits negative, far-offset and spanning Excalidraw shapes into both offline projections', async () => {
+    for (const [left, right] of [[-8000, -7600], [6000, 6400], [-6000, 6000]] as const) {
+      const scene = JSON.stringify({ type: 'excalidraw', elements: [
+        { id: 'box', type: 'rectangle', x: left, y: left, width: 300, height: 300, backgroundColor: '#ff0000' },
+        { id: 'text', type: 'text', x: right, y: left, width: 300, height: 180, fontSize: 160, strokeColor: '#0000ff', text: 'Hi' },
+      ] });
+      for (const source of [draftSnapshot(scene, { type: MIME.EXCALIDRAW }), await preparedDraft(MIME.EXCALIDRAW, scene)]) {
+        const result = assertOk(await executeInspection(jobFor(source)));
+        const rgb = await sharp(await captureBuffer(result.captures[0]!)).removeAlpha().raw().toBuffer();
+        let red = 0;
+        let blue = 0;
+        for (let i = 0; i < rgb.length; i += 3) {
+          if (rgb[i]! > rgb[i + 2]! + 20) red++;
+          if (rgb[i + 2]! > rgb[i]! + 20) blue++;
+        }
+        expect(red).toBeGreaterThan(100);
+        expect(blue).toBeGreaterThan(0);
+      }
+    }
   });
 
   it('keeps deferred scripts, sibling module imports and nested stylesheet images at their bundle URLs', async () => {
@@ -284,7 +347,10 @@ describe('inspection engine: capture, themes, overflow and slides', () => {
   });
 
   it('refuses malformed Excalidraw and unsupported arrow/freehand geometry instead of returning rectangles', async () => {
-    for (const content of ['{', JSON.stringify({ elements: ['arrow', 'freedraw'].map((type) => ({
+    const extreme = JSON.stringify({ elements: [-1e308, 1e308].map((x, id) => ({
+      id: String(id), type: 'rectangle', x, y: 0, width: 100, height: 100,
+    })) });
+    for (const content of ['{', extreme, JSON.stringify({ elements: ['arrow', 'freedraw'].map((type) => ({
       id: type, type, x: 0, y: 0, width: 100, height: 100, points: [[0, 0], [40, 30], [100, 100]],
     })) })]) {
       await expect(preparedDraft(MIME.EXCALIDRAW, content)).rejects.toMatchObject({ code: 'unsupported' });
@@ -324,6 +390,66 @@ describe('inspection engine: capture, themes, overflow and slides', () => {
 });
 
 describe('inspection engine: interactions, scrolling and comparisons', () => {
+  it('routes the first key to the artifact and preserves focus on a filled control', async () => {
+    const html = `<body style="background:red"><input aria-label="Name"><script>
+      document.addEventListener('keydown', e => {
+        if (e.key === 'ArrowRight') document.body.style.background = 'lime';
+        if (e.key === 'Enter' && e.target.value === 'Ada') document.body.style.background = 'blue';
+      });</script>`;
+    const result = assertOk(await executeInspection(jobFor(draftSnapshot(html), {
+      viewport: { width: 321, height: 241, device_scale_factor: 1.5 },
+      steps: [
+        { action: 'press', key: 'ArrowRight' }, { action: 'capture' },
+        { action: 'fill', locator: { label: 'Name' }, value: 'Ada' },
+        { action: 'press', key: 'Enter' }, { action: 'capture' },
+      ],
+    })));
+    expect(result.captures[0]).toMatchObject({ width: 482, height: 362 });
+    await expectPixel(await captureBuffer(result.captures[0]!), 100, 100, [255, 0, 0]);
+    await expectPixel(await captureBuffer(result.captures[1]!), 100, 100, [0, 255, 0]);
+    await expectPixel(await captureBuffer(result.captures[2]!), 100, 100, [0, 0, 255]);
+  });
+
+  it('rejects impossible viewports before launch and reserves measured full pages before stitching', async () => {
+    const job = jobFor(draftSnapshot('<!doctype html><body style="margin:0;height:10000px;background:red">'), {
+      viewport: { width: 3840, height: 2000 }, capture: { mode: 'full_page', format: 'png' },
+      steps: [{ action: 'capture', full_page: true }],
+    });
+    await expect(executeInspection({ ...job, options: {
+      ...job.options, viewport: { width: 3840, height: 12000, device_scale_factor: 3 },
+    } })).rejects.toMatchObject({ code: 'payload_too_large', category: 'budget' });
+    const result = await executeInspection(job);
+    expect(result).toMatchObject({
+      status: 'unavailable', error: { code: 'budget_exceeded', category: 'budget', message: expect.stringContaining('25600000 remain') },
+      summary: { capture_count: 0 },
+    });
+    expect(result).not.toHaveProperty('captures');
+    assertOk(await executeInspection(jobFor(draftSnapshot(BASIC_HTML))));
+  });
+
+  it('reports blank startup exceptions on either side even without optional diagnostics', async () => {
+    const healthy = artifactSnapshot('<main>Ready</main>', 1, SHA_BASE);
+    const broken = artifactSnapshot('<div id="root"></div><script>throw Error("secret")</script>', 2, SHA_COMPARE);
+    for (const diagnostics of [true, false]) {
+      const result = await executeInspection(jobFor(healthy, { diagnostics }, broken));
+      expect(result).toMatchObject({
+        status: 'render_failed', visual_judgment: 'not_available', error: { code: 'render_failed', message: expect.stringContaining('comparison') },
+        summary: { capture_count: 0 },
+      });
+      expect(result).not.toHaveProperty('comparison');
+      expect(JSON.stringify(result)).not.toContain('secret');
+      if (diagnostics) expect(result.summary.diagnostics.page_error_count).toBeGreaterThan(0);
+    }
+    expect(await executeInspection(jobFor(broken, { diagnostics: false }, healthy))).toMatchObject({
+      status: 'render_failed', error: { message: expect.stringContaining('primary') },
+    });
+    const nonfatal = artifactSnapshot(`${BASIC_HTML}<script>throw Error("secret")</script>`, 2, SHA_COMPARE);
+    const result = assertOk(await executeInspection(jobFor(healthy, {}, nonfatal)));
+    expect(result.diagnostics.entries).toContainEqual(expect.objectContaining({ source: 'comparison', category: 'page_error' }));
+    expect(result.summary.diagnostics.page_error_count).toBeGreaterThan(0);
+    expect(JSON.stringify(result)).not.toContain('secret');
+  });
+
   it('replays an accessible click and fill scenario and captures the changed state', async () => {
     const html = `<!doctype html><html lang="en"><head><meta charset="utf-8"><style>
       html, body { margin: 0; background: #1d4ed8; }

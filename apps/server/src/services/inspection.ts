@@ -20,6 +20,7 @@ import {
   inspectJobOptionsForViewport,
   inspectRequestSchema,
   inspectResultSchema,
+  matchesInspectCaptureSize,
   resolveInspectViewport,
   sameInspectProvenance,
   type InspectCombinedResult,
@@ -371,7 +372,7 @@ function assertResultMatchesJob(job: InspectRenderPackage, result: InspectResult
     if (!isDeepStrictEqual(result.comparison?.thresholds, thresholds)) throw inspectionResultInvalidError();
     // The worker emits initial pixels (or ordered tiles), then explicit captures, then the composite.
     const segments = options.capture.mode === 'segmented' ? options.capture.segments : undefined;
-    const steps = options.steps.flatMap((step, index) => step.action === 'capture' ? [{ index, id: step.id }] : []);
+    const steps = options.steps.flatMap((step, index) => step.action === 'capture' ? [{ index, id: step.id, fullPage: step.full_page === true }] : []);
     const initial = segments ?? 1;
     if (result.captures.length !== initial + steps.length + (job.compare_source ? 1 : 0)) {
       throw inspectionResultInvalidError();
@@ -382,6 +383,7 @@ function assertResultMatchesJob(job: InspectRenderPackage, result: InspectResult
       const segment = kind === 'segment' ? { index: index + 1, count: segments } : undefined;
       if (
         capture.kind !== kind || capture.step_index !== step?.index ||
+        !matchesInspectCaptureSize(capture, kind === 'initial' ? options.capture.mode === 'full_page' : step?.fullPage === true) ||
         (step?.id !== undefined && capture.id !== step.id) ||
         !isDeepStrictEqual(capture.geometry.segment, segment) ||
         capture.mime !== `image/${job.options.capture.format}` ||
@@ -633,7 +635,8 @@ export class InspectionService {
       results,
     });
     await this.audit(actor, request, inspectionProvenanceFor(resolved), fp.artifactId, combined, options.trigger ?? 'manual');
-    if (pin) await this.reauthorize(actor, resolved);
+    // The audit transaction can wait behind other writers while access changes.
+    await this.reauthorize(actor, resolved);
     checkBudget();
     return combined;
   }

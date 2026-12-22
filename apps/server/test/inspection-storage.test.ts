@@ -6,6 +6,7 @@
  */
 
 import { sql } from 'drizzle-orm';
+import { PgDialect } from 'drizzle-orm/pg-core';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { buildInspectSummary, inspectSummarySchema, type InspectSummary } from '@curio/shared';
 import type { InspectionTrigger } from '../src/db/types.js';
@@ -465,6 +466,41 @@ describe('latest sanitized summaries', () => {
 });
 
 describe('expiring scheduling claims', () => {
+  it.skipIf(!TEST_POSTGRES_URL).each(['release', 'expiry'])('serializes PostgreSQL %s against a completing claim', async (mode) => {
+    const h = harness = await createHarness();
+    const owner = await signIn(h, 'claim-race@example.com');
+    const { id, slug } = await createArtifact(h, owner, { content: '# claim' });
+    const sha = (await h.repo.findVersion(id, 1))!.contentSha256;
+    const claim = { artifactId: id, version: 1, contentSha256: sha, claimId: 'race' };
+    expect(await h.repo.acquireInspectionClaim({ ...claim, trigger: 'publish', now: BASE, expiresAt: BASE + 100 }))
+      .toMatchObject({ outcome: 'claimed' });
+    let removal: Promise<number> | undefined;
+    const completed = await h.repo.transaction(async (tx) => {
+      const run = tx.query.run.bind(tx.query);
+      vi.spyOn(tx.query, 'run').mockImplementation(async (query) => {
+        if (new PgDialect().sqlToQuery(query).sql.startsWith('INSERT INTO artifact_inspection_summaries')) {
+          // Pause immediately before INSERT until the other connection either deletes
+          // the claim or is demonstrably blocked by this transaction (no timing race).
+          let done = false;
+          removal = (mode === 'release' ? h.repo.releaseInspectionClaim(id, 1, sha, 'race').then(Number)
+            : h.repo.deleteExpiredInspectionClaims(BASE + 100)).finally(() => { done = true; });
+          await vi.waitFor(async () => {
+            const row = await tx.query.get<{ blocked: boolean }>(sql`SELECT EXISTS (
+              SELECT 1 FROM pg_locks WHERE NOT granted AND pg_backend_pid() = ANY(pg_blocking_pids(pid))
+            ) AS blocked`);
+            expect(done || row?.blocked).toBe(true);
+          }, { timeout: 3000, interval: 10 });
+        }
+        return run(query);
+      });
+      return tx.upsertInspectionSummary({ ...claim, trigger: 'publish', recordedAt: BASE + 1,
+        summary: makeSummary({ slug, version: 1, sha }) });
+    });
+    expect(completed.outcome).toBe('stored');
+    expect(await removal).toBe(0);
+    expect(await count(h, 'artifact_inspection_summaries')).toBe(1);
+  });
+
   it('deduplicates duplicate claims, replaces expired claims atomically and rejects late completions', async () => {
     harness = await createHarness();
     const owner = await signIn(harness, 'inspect-claim-owner@example.com');

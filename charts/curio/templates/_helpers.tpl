@@ -1,3 +1,13 @@
+{{/* --reuse-values can omit the entire new section, even on first opt-in.
+     Preserve explicit false (notably networkPolicy.enabled) for validation. */}}
+{{- define "curio.inspectionWorker" -}}
+{{- $defaults := dict "enabled" false "storeSummaries" false "autoPublish" false
+      "networkPolicy" (dict "enabled" true) "queueDir" "/data/inspection-queue"
+      "replicaCount" 1 "tmpSizeLimit" "256Mi" "shmSizeLimit" "64Mi"
+      "resources" (dict "requests" (dict "cpu" "100m" "memory" "512Mi") "limits" (dict "cpu" "2" "memory" "2Gi")) -}}
+{{- mergeOverwrite $defaults (.Values.inspectionWorker | default dict) | toYaml -}}
+{{- end -}}
+
 {{/* Common name/label helpers. */}}
 {{- define "curio.name" -}}
 {{- default .Chart.Name .Values.nameOverride | trunc 63 | trimSuffix "-" -}}

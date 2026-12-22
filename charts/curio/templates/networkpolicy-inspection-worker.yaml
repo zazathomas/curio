@@ -1,5 +1,6 @@
-{{- if .Values.inspectionWorker.enabled }}
-{{- if not .Values.inspectionWorker.networkPolicy.enabled }}
+{{- $inspection := include "curio.inspectionWorker" . | fromYaml }}
+{{- if $inspection.enabled }}
+{{- if not $inspection.networkPolicy.enabled }}
 {{- fail "inspectionWorker.networkPolicy.enabled must remain true: the inspection worker renders untrusted content and requires a deny-all NetworkPolicy." }}
 {{- end }}
 {{- /*

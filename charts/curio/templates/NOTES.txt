@@ -15,7 +15,7 @@ Next steps
   4. Exports run in "{{ include "curio.fullname" . }}-export-worker", which has a deny-all
      NetworkPolicy (no ingress, no egress). Keep it that way.
 {{- end }}
-{{- if .Values.inspectionWorker.enabled }}
+{{- if (include "curio.inspectionWorker" . | fromYaml).enabled }}
   5. Visual inspections run in "{{ include "curio.fullname" . }}-inspection-worker", which
      has no credentials and a mandatory deny-all NetworkPolicy. Chromium's non-root sandbox
      requires unprivileged user namespaces on the host; incompatible hosts fail closed.

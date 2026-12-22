@@ -2,7 +2,7 @@
  * Server-side client for the offline visual inspection queue.
  *
  * The server never launches a browser. It validates a strict `InspectRenderPackage`, bounds
- * queue admission across server processes with an atomic lock directory, enforces global +
+ * queue admission across server processes with fenced staging files, enforces global +
  * per-user + per-credential quotas, publishes UUID-named job files to a private volume, and
  * validates the worker result (schema, exact job identity, decoded image encoding/dimensions)
  * before deleting every transient queue file. Malformed/oversized jobs and unavailable or
@@ -11,9 +11,10 @@
 
 import { randomBytes } from 'node:crypto';
 import { constants as fsConstants } from 'node:fs';
-import { lstat, mkdir, open, readdir, rename, rmdir, unlink } from 'node:fs/promises';
+import { lstat, open, readdir, rename, rmdir, unlink, type FileHandle } from 'node:fs/promises';
 import path from 'node:path';
 import sharp from 'sharp';
+import { compactDecrypt, exportJWK, generateKeyPair } from 'jose';
 import {
   INSPECTION_QUEUE_ENTRY,
   MAX_INSPECT_DEADLINE_MS,
@@ -46,6 +47,8 @@ export const MAX_INSPECTION_QUEUE_JOBS = 32;
 export const MAX_INSPECTION_QUEUE_BYTES = 128 * 1024 * 1024;
 export const MAX_INSPECTION_JOB_BYTES = 96 * 1024 * 1024;
 export const MAX_INSPECTION_RESULT_BYTES = Math.ceil(MAX_INSPECT_IMAGE_BYTES / 3) * 4 + 2 * 1024 * 1024;
+/** Compact JWE base64url expansion plus the fixed P-256 header, IV and tag. */
+const MAX_SEALED_RESULT_BYTES = Math.ceil(MAX_INSPECTION_RESULT_BYTES / 3) * 4 + 1024;
 /** Per-user and per-credential in-flight quotas (queued + running). */
 export const MAX_INSPECTION_JOBS_PER_USER = 8;
 export const MAX_INSPECTION_JOBS_PER_CREDENTIAL = 4;
@@ -279,35 +282,22 @@ async function readPrivateBounded(filePath: string, maxBytes: number): Promise<B
   }
 }
 
+interface AdmissionLock {
+  staging: string;
+  handle: FileHandle;
+  release(): Promise<void>;
+}
+
 async function writeAtomicPrivate(
-  dirs: QueueDirs, finalName: string, data: string, deadline: number, signal?: AbortSignal,
+  dirs: QueueDirs, lock: AdmissionLock, finalPath: string, data: string, deadline: number, signal?: AbortSignal,
 ): Promise<void> {
-  const dir = dirs.inbox;
-  const finalPath = safePath(dir, finalName);
-  const tempPath = safePath(
-    dir,
-    `.${finalName}.${process.pid}.${randomBytes(6).toString('hex')}.tmp`,
-  );
-  const buffer = Buffer.from(data, 'utf8');
-  let handle;
-  try {
-    handle = await open(
-      tempPath,
-      fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL | NO_FOLLOW,
-      0o600,
-    );
-    await handle.writeFile(buffer);
-    await handle.sync();
-    await handle.close();
-    handle = undefined;
-    await dirs.check();
-    checkBudget(deadline, signal);
-    await rename(tempPath, finalPath);
-  } catch (error) {
-    if (handle) await handle.close().catch(() => undefined);
-    await unlinkSafe(tempPath).catch(() => undefined);
-    throw error;
-  }
+  await lock.handle.writeFile(data, 'utf8');
+  await lock.handle.sync();
+  await dirs.check();
+  checkBudget(deadline, signal);
+  // The rename consumes the lease itself. If reclamation won the unlink race,
+  // even a suspended owner with an open descriptor can no longer publish.
+  await rename(lock.staging, finalPath);
 }
 
 async function sweepDir(dir: string, maxAgeMs: number, deadline: number): Promise<Retention> {
@@ -424,6 +414,32 @@ export async function validateInspectionQueueResult(
     return { ok: false, reason: 'invalid_payload' };
   }
   return { ok: true, result: parsed.data };
+}
+
+/** Only the public half crosses the queue. Losing the request (including a server
+ * restart) permanently discards access to any staged or snapshotted response. */
+async function inspectionReplyChannel(jobId: string) {
+  const { publicKey, privateKey } = await generateKeyPair('ECDH-ES', { crv: 'P-256', extractable: false });
+  const resultKey = await exportJWK(publicKey);
+  return {
+    serialize(job: InspectRenderPackage): string {
+      try {
+        return JSON.stringify({ job, result_key: resultKey });
+      } catch {
+        throw new ServiceError(400, 'invalid_request', 'Inspection job could not be serialized.');
+      }
+    },
+    async open(sealed: string): Promise<string> {
+      if (sealed.length > MAX_SEALED_RESULT_BYTES) throw new Error('Oversized inspection reply.');
+      const { protectedHeader, plaintext } = await compactDecrypt(sealed, privateKey, {
+        keyManagementAlgorithms: ['ECDH-ES'], contentEncryptionAlgorithms: ['A256GCM'],
+      });
+      if (protectedHeader.kid !== jobId || plaintext.byteLength > MAX_INSPECTION_RESULT_BYTES) {
+        throw new Error('Invalid inspection reply.');
+      }
+      return new TextDecoder('utf-8', { fatal: true }).decode(plaintext);
+    },
+  };
 }
 
 /**
@@ -620,44 +636,51 @@ export class InspectionQueueService {
     };
   }
 
-  private async acquireAdmissionLock(root: string, requestDeadline: number, signal?: AbortSignal): Promise<{ release: () => Promise<void> }> {
-    const lockPath = path.join(root, '.admission.lock');
+  private async acquireAdmissionLock(dirs: QueueDirs, jobFile: string, requestDeadline: number, signal?: AbortSignal): Promise<AdmissionLock> {
     const deadline = Math.min(requestDeadline, Date.now() + Math.min(5_000, this.admissionLockStaleMs * 5));
-    let attempt = 0;
     while (Date.now() < deadline) {
       checkBudget(requestDeadline, signal);
+      // Announce before looking for competitors. Only a sole contender may start
+      // accounting; later contenders must see its file until publication or eviction.
+      // Keep abandoned stages in the existing private inbox sweep, not at volume root.
+      const name = `.${jobFile}.${process.pid}.${randomBytes(6).toString('hex')}.tmp`;
+      const staging = safePath(dirs.inbox, name);
+      const handle = await open(staging, fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL | NO_FOLLOW, 0o600);
+      const release = async () => {
+        await handle.close().catch(() => undefined);
+        await unlinkSafe(staging).catch(() => undefined);
+      };
+      let acquired = false;
       try {
-        await mkdir(lockPath, { mode: 0o700 });
-        return {
-          release: async () => {
-            await rmdir(lockPath).catch(() => undefined);
-          },
-        };
-      } catch (error) {
-        const code = (error as NodeJS.ErrnoException).code;
-        if (code !== 'EEXIST') throw error;
-        let info;
-        try {
-          info = await lstat(lockPath);
-        } catch (statError) {
-          if ((statError as NodeJS.ErrnoException).code === 'ENOENT') continue;
-          throw statError;
+        let busy = false;
+        const contenders = (await readdir(dirs.inbox)).filter((other) => other !== name &&
+          INSPECTION_QUEUE_ENTRY.test(other) && /\.job\.json\.\d+\.[a-f0-9]{12}\.tmp$/.test(other));
+        const legacy = safePath(dirs.root, '.admission.lock');
+        for (const entry of [legacy, ...contenders.map((other) => safePath(dirs.inbox, other))]) {
+          try {
+            const info = await lstat(entry);
+            if (info.mtimeMs >= Date.now() - this.admissionLockStaleMs) {
+              busy = true;
+              break;
+            }
+            // Legacy empty lock directories may remain after an upgrade.
+            if (entry === legacy && info.isDirectory()) await rmdir(entry);
+            else await unlink(entry);
+          } catch (error) {
+            if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+          }
         }
-        if (info.isSymbolicLink()) {
-          await unlinkSafe(lockPath).catch(() => undefined);
-          continue;
+        if (!busy && (await handle.stat()).nlink === 1) {
+          acquired = true;
+          return { staging, handle, release };
         }
-        if (info.mtimeMs < Date.now() - this.admissionLockStaleMs) {
-          if (info.isDirectory()) await rmdir(lockPath).catch(() => undefined);
-          else await unlinkSafe(lockPath).catch(() => undefined);
-          continue;
-        }
-        attempt += 1;
-        await new Promise((resolve) => {
-          const timer = setTimeout(resolve, Math.min(deadline - Date.now(), 50, 5 + attempt * 3));
-          timer.unref?.();
-        });
+      } finally {
+        if (!acquired) await release();
       }
+      await new Promise((resolve) => {
+        const timer = setTimeout(resolve, Math.min(deadline - Date.now(), 5 + Math.random() * 45));
+        timer.unref?.();
+      });
     }
     checkBudget(requestDeadline, signal);
     throw queueError('timeout', 'The inspection queue admission lock could not be acquired.');
@@ -665,12 +688,23 @@ export class InspectionQueueService {
 
   private async runQueuedJob(
     job: InspectRenderPackage,
-    serialized: string,
-    serializedBytes: number,
     options: InspectionQueueSubmitOptions,
     startedAt: number,
     deadline: number,
   ): Promise<InspectResult> {
+    // Generate keys only for admitted jobs, inside the caller's time and concurrency bounds.
+    const reply = await inspectionReplyChannel(job.job_id);
+    checkBudget(deadline, options.signal);
+    let serialized = reply.serialize(job);
+    const serializedBytes = Buffer.byteLength(serialized, 'utf8');
+    if (serializedBytes > MAX_INSPECTION_JOB_BYTES) {
+      throw new ServiceError(
+        413,
+        'payload_too_large',
+        `Inspection job is ${serializedBytes} bytes, exceeding the limit of ${MAX_INSPECTION_JOB_BYTES} bytes.`,
+        { limit: MAX_INSPECTION_JOB_BYTES, observed: serializedBytes },
+      );
+    }
     let dirs: QueueDirs;
     try {
       dirs = await openInspectionQueueDirs(this.deps.config.INSPECTION_QUEUE_DIR);
@@ -686,9 +720,10 @@ export class InspectionQueueService {
     const processingPath = safePath(dirs.processing, jobFile);
     const outboxPath = safePath(dirs.outbox, resultFile);
 
-    let lock: { release: () => Promise<void> } | undefined;
+    let lock: AdmissionLock | undefined;
+    let published = false;
     try {
-      lock = await this.acquireAdmissionLock(dirs.root, deadline, options.signal);
+      lock = await this.acquireAdmissionLock(dirs, jobFile, deadline, options.signal);
       const retention = await sweepPinned(dirs, this.staleMs, deadline);
       checkBudget(deadline, options.signal);
       if (retention.jobs + 1 > this.maxJobs || retention.bytes + serializedBytes > this.maxBytes) {
@@ -714,9 +749,10 @@ export class InspectionQueueService {
         if (remaining < job.options.deadline_ms) {
           const reduced = inspectOptionsSchema.safeParse({ ...job.options, deadline_ms: remaining });
           if (!reduced.success) throw new QueueDeadline();
-          serialized = JSON.stringify({ ...job, options: reduced.data });
+          serialized = reply.serialize({ ...job, options: reduced.data });
         }
-        await writeAtomicPrivate(dirs, jobFile, serialized, deadline, options.signal);
+        await writeAtomicPrivate(dirs, lock, inboxPath, serialized, deadline, options.signal);
+        published = true;
       } catch (error) {
         const code = (error as NodeJS.ErrnoException).code;
         if (code === 'ENOSPC' || code === 'EDQUOT' || code === 'EPERM' || code === 'EACCES' || code === 'EROFS') {
@@ -741,8 +777,8 @@ export class InspectionQueueService {
             lastError = 'invalid_payload';
             break;
           }
-          const buffer = await readPrivateBounded(outboxPath, MAX_INSPECTION_RESULT_BYTES);
-          resultText = buffer.toString('utf8');
+          const buffer = await readPrivateBounded(outboxPath, MAX_SEALED_RESULT_BYTES);
+          resultText = await reply.open(buffer.toString('utf8'));
         } catch (error) {
           const code = (error as NodeJS.ErrnoException).code;
           if (code === 'ENOENT') {
@@ -819,11 +855,14 @@ export class InspectionQueueService {
       });
     } finally {
       if (lock) await lock.release().catch(() => undefined);
-      await Promise.all([
-        unlinkSafe(inboxPath).catch(() => undefined),
-        unlinkSafe(processingPath).catch(() => undefined),
-        unlinkSafe(outboxPath).catch(() => undefined),
-      ]);
+      if (published) {
+        // Withdraw each stage in transfer order. The worker can only advance by
+        // rename, and checks the processing claim after opening its result stage.
+        await unlinkSafe(inboxPath).catch(() => undefined);
+        await unlinkSafe(processingPath).catch(() => undefined);
+        await unlinkSafe(safePath(dirs.outbox, `.${resultFile}.tmp`)).catch(() => undefined);
+        await unlinkSafe(outboxPath).catch(() => undefined);
+      }
       await dirs.close();
     }
   }
@@ -842,21 +881,6 @@ export class InspectionQueueService {
       throw new ServiceError(400, 'invalid_request', `Invalid inspection job at ${pathLabel}: ${first?.message ?? 'malformed package'}.`);
     }
     const job = parsed.data;
-    let serialized: string;
-    try {
-      serialized = JSON.stringify(job);
-    } catch {
-      throw new ServiceError(400, 'invalid_request', 'Inspection job could not be serialized.');
-    }
-    const serializedBytes = Buffer.byteLength(serialized, 'utf8');
-    if (serializedBytes > MAX_INSPECTION_JOB_BYTES) {
-      throw new ServiceError(
-        413,
-        'payload_too_large',
-        `Inspection job is ${serializedBytes} bytes, exceeding the limit of ${MAX_INSPECTION_JOB_BYTES} bytes.`,
-        { limit: MAX_INSPECTION_JOB_BYTES, observed: serializedBytes },
-      );
-    }
     if (!this.enabled) {
       this.logger.debug('inspection.disabled', { job_id: job.job_id });
       return inspectionFailureResult(job, {
@@ -877,7 +901,7 @@ export class InspectionQueueService {
     try {
       releaseSlot = await this.acquireSlot(deadline, options.signal);
       checkBudget(deadline, options.signal);
-      return await this.runQueuedJob(job, serialized, serializedBytes, options, startedAt, deadline);
+      return await this.runQueuedJob(job, options, startedAt, deadline);
     } catch (error) {
       if (!(error instanceof QueueDeadline)) throw error;
       const elapsed = Math.max(0, Date.now() - startedAt);

@@ -1,4 +1,5 @@
 import type {
+  InspectDiagnostics,
   InspectErrorCategory,
   InspectErrorCode,
   InspectErrorDetails,
@@ -10,12 +11,13 @@ export class InspectionError extends Error {
   readonly category: InspectErrorCategory;
   readonly retryable?: boolean;
   readonly details?: InspectErrorDetails;
+  readonly diagnostics?: InspectDiagnostics;
 
   constructor(
     code: InspectErrorCode,
     category: InspectErrorCategory,
     message: string,
-    options: { retryable?: boolean; details?: InspectErrorDetails } = {},
+    options: { retryable?: boolean; details?: InspectErrorDetails; diagnostics?: InspectDiagnostics } = {},
   ) {
     super(message);
     this.name = 'InspectionError';
@@ -23,6 +25,7 @@ export class InspectionError extends Error {
     this.category = category;
     if (options.retryable !== undefined) this.retryable = options.retryable;
     if (options.details !== undefined) this.details = options.details;
+    if (options.diagnostics !== undefined) this.diagnostics = options.diagnostics;
   }
 }
 
