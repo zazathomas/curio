@@ -10,7 +10,8 @@
 import { Hono, type Context } from 'hono';
 import type { AppEnv } from '../context.js';
 import type { AppConfig } from '../config.js';
-import { OAuthError, OAuthService, OAUTH_SCOPES } from '../services/oauth.js';
+import { OAuthError, OAuthService, OAUTH_SCOPES, type AuthorizedClient } from '../services/oauth.js';
+import { isLoopbackHttpRedirect } from '../services/clientMetadata.js';
 import { invalidRequest, authenticationRequired } from '../services/errors.js';
 import { clientIp } from '../middleware/auth.js';
 import { renderServerErrorHtml } from './errorHtml.js';
@@ -18,6 +19,17 @@ import { renderServerErrorHtml } from './errorHtml.js';
 export interface OAuthRouteDeps {
   config: AppConfig;
   oauth: OAuthService;
+}
+
+/** RFC 9728 protected-resource metadata shared by the root and `/mcp` path forms. */
+function protectedResourceDocument(baseUrl: string, resource: string) {
+  return {
+    resource,
+    authorization_servers: [baseUrl],
+    scopes_supported: [...OAUTH_SCOPES],
+    bearer_methods_supported: ['header'],
+    resource_documentation: `${baseUrl}/.well-known/security.txt`,
+  };
 }
 
 function escapeHtml(value: string): string {
@@ -151,17 +163,11 @@ export function oauthRoutes(deps: OAuthRouteDeps): Hono<AppEnv> {
   const base = deps.config.baseUrl;
 
   app.get('/.well-known/oauth-protected-resource', (c) =>
-    c.json(
-      {
-        resource: base,
-        authorization_servers: [base],
-        scopes_supported: [...OAUTH_SCOPES],
-        bearer_methods_supported: ['header'],
-        resource_documentation: `${base}/.well-known/security.txt`,
-      },
-      200,
-      { 'Cache-Control': 'public, max-age=300' },
-    ),
+    c.json(protectedResourceDocument(base, base), 200, { 'Cache-Control': 'public, max-age=300' }),
+  );
+
+  app.get('/.well-known/oauth-protected-resource/mcp', (c) =>
+    c.json(protectedResourceDocument(base, `${base}/mcp`), 200, { 'Cache-Control': 'public, max-age=300' }),
   );
 
   app.get('/.well-known/oauth-authorization-server', (c) =>
@@ -180,6 +186,8 @@ export function oauthRoutes(deps: OAuthRouteDeps): Hono<AppEnv> {
         ],
         code_challenge_methods_supported: ['S256'],
         token_endpoint_auth_methods_supported: ['none'],
+        authorization_response_iss_parameter_supported: true,
+        ...(deps.config.OAUTH_CLIENT_METADATA_ENABLED ? { client_id_metadata_document_supported: true } : {}),
         scopes_supported: [...OAUTH_SCOPES],
         service_documentation: `${base}/.well-known/security.txt`,
       },
@@ -262,10 +270,13 @@ export function oauthRoutes(deps: OAuthRouteDeps): Hono<AppEnv> {
         400,
       );
     }
-    let clientName = query.client_id;
+    let client: AuthorizedClient;
     try {
-      const client = await deps.oauth.validateRedirect(query.client_id, query.redirect_uri);
-      clientName = client.clientName;
+      client = await deps.oauth.resolveAuthorizeClient({
+        userId: actor.userId,
+        clientId: query.client_id,
+        redirectUri: query.redirect_uri,
+      });
     } catch (error) {
       return oauthErrorResponse(c, error);
     }
@@ -287,10 +298,27 @@ export function oauthRoutes(deps: OAuthRouteDeps): Hono<AppEnv> {
       `object-src 'none'`,
       `form-action 'self' ${redirectFormAction}`,
     ].join('; ');
+    const cimdHost = client.host;
+    // Registered clients keep the original page; CIMD clients show the client_id host as
+    // the verified part and label the document's name as self-reported.
+    const consentTitle = cimdHost !== null ? `Authorize ${cimdHost}` : `Authorize ${client.clientName}`;
+    const consentDescription =
+      cimdHost !== null
+        ? [
+            `<strong>${escapeHtml(cimdHost)}</strong> is the verified host from the client_id URL.`,
+            `The client calls itself <strong>${escapeHtml(client.clientName)}</strong> (self-reported, not verified).`,
+            `${escapeHtml(actor.email ?? 'This account')} is signing in with scopes <code>${escapeHtml(scopes)}</code>.`,
+            ...(isLoopbackHttpRedirect(query.redirect_uri)
+              ? [
+                  '<strong>Warning:</strong> the redirect goes to a loopback address on this computer, so any program on this computer could be asking for access.',
+                ]
+              : []),
+          ].join(' ')
+        : `${escapeHtml(actor.email ?? 'This account')} is signing in to <strong>${escapeHtml(client.clientName)}</strong> with scopes <code>${escapeHtml(scopes)}</code>.`;
     return c.html(
       consentPage({
-        title: `Authorize ${clientName}`,
-        description: `${escapeHtml(actor.email ?? 'This account')} is signing in to <strong>${escapeHtml(clientName)}</strong> with scopes <code>${escapeHtml(scopes)}</code>.`,
+        title: consentTitle,
+        description: consentDescription,
         action: '/oauth/authorize',
         hidden: {
           response_type: 'code',
@@ -325,11 +353,21 @@ export function oauthRoutes(deps: OAuthRouteDeps): Hono<AppEnv> {
     const clientId = params.client_id ?? '';
     // RFC 6749 §4.1.2.1: validate the client registration and the exact redirect_uri before
     // emitting *any* redirect, including the `deny` and error paths. Redirecting first would
-    // turn this endpoint into an open redirector.
+    // turn this endpoint into an open redirector. CIMD documents are re-resolved and their
+    // redirect_uris re-validated here, never trusted from the form's hidden fields.
+    let client: AuthorizedClient;
     try {
-      await deps.oauth.validateRedirect(clientId, redirectUri);
+      client = await deps.oauth.resolveAuthorizeClient({
+        userId: actor.userId,
+        clientId,
+        redirectUri,
+      });
     } catch (error) {
-      if (error instanceof OAuthError) return authorizeErrorPage(c, error.message);
+      if (error instanceof OAuthError) {
+        // Rate limits answer a uniform JSON 429 instead of a redirect.
+        if (error.status === 429) return oauthErrorResponse(c, error);
+        return authorizeErrorPage(c, error.message);
+      }
       throw error;
     }
     // The consent form echoes the GET's response_type; re-check it here so a tampered POST
@@ -343,9 +381,11 @@ export function oauthRoutes(deps: OAuthRouteDeps): Hono<AppEnv> {
     } catch {
       return authorizeErrorPage(c, 'redirect_uri must be an absolute URL.');
     }
+    // RFC 9207: every authorization response (success, deny, error) names the issuer.
     const redirectUrl = (extra: Record<string, string>): string => {
       const url = new URL(redirectTarget.toString());
       for (const [key, value] of Object.entries(extra)) if (value.length > 0) url.searchParams.set(key, value);
+      url.searchParams.set('iss', base);
       return url.toString();
     };
     if (params.decision === 'deny') {
@@ -361,6 +401,7 @@ export function oauthRoutes(deps: OAuthRouteDeps): Hono<AppEnv> {
         artifactScope,
         codeChallenge: params.code_challenge ?? '',
         user: actor.user,
+        client,
       });
       return c.redirect(redirectUrl({ code, state: params.state ?? '' }), 303);
     } catch (error) {

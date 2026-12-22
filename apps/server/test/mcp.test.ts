@@ -1,11 +1,12 @@
 import { readdir, readFile } from 'node:fs/promises';
 import { AjvJsonSchemaValidator } from '@modelcontextprotocol/sdk/validation/ajv';
 import type { JsonSchemaType } from '@modelcontextprotocol/sdk/validation';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createHarness, jsonRequest, type Harness } from './helpers.js';
 import { hashToken } from '../src/services/crypto.js';
 import type { ApiToken } from '../src/db/types.js';
 import { encodeCursor } from '../src/db/repo.js';
+import { SessionRegistry } from '../src/routes/mcp/sessions.js';
 
 let harness: Harness | undefined;
 let messageId = 0;
@@ -277,6 +278,163 @@ describe('MCP server (AI-1..AI-8)', () => {
     expect(res.status).toBe(401);
     const body = (await res.json()) as { error: { message: string } };
     expect(body.error.message).toContain('Authorization: Bearer');
+  });
+
+  it('sends the OAuth discovery challenge on unauthenticated /mcp 401s', async () => {
+    const h = harness = await createHarness();
+    const owner = await signIn(h, 'challenge@example.com');
+    const metadataUrl = `${h.config.baseUrl}/.well-known/oauth-protected-resource/mcp`;
+    const anonymousChallenge = `Bearer resource_metadata="${metadataUrl}", scope="curio:read curio:write curio:export"`;
+    const invalidCredentialChallenge = `${anonymousChallenge}, error="invalid_token"`;
+    const body = JSON.stringify({
+      jsonrpc: '2.0',
+      id: 1,
+      method: 'initialize',
+      params: {
+        protocolVersion: '2025-06-18',
+        capabilities: {},
+        clientInfo: { name: 'challenge', version: '1.0.0' },
+      },
+    });
+    const post = (headers: Record<string, string> = {}) =>
+      jsonRequest(h.app, '/mcp', { method: 'POST', headers, body });
+
+    const anonymous = await post();
+    expect(anonymous.status).toBe(401);
+    expect(anonymous.headers.get('www-authenticate')).toBe(anonymousChallenge);
+    expect(anonymous.headers.get('www-authenticate')).not.toContain('curio:comment');
+    expect(anonymous.headers.get('www-authenticate')).not.toContain('curio:share');
+    expect(anonymous.headers.get('www-authenticate')).not.toContain('curio:delete');
+    expect(anonymous.body).toEqual({
+      jsonrpc: '2.0',
+      id: null,
+      error: {
+        code: -32001,
+        message:
+          'Authentication required. Send "Authorization: Bearer curio_<prefix>_<secret>" (create a token in Curio Settings).',
+      },
+    });
+
+    const anonymousGet = await jsonRequest(h.app, '/mcp');
+    expect(anonymousGet.status).toBe(401);
+    expect(anonymousGet.headers.get('www-authenticate')).toBe(anonymousChallenge);
+
+    const malformed = await post({ authorization: 'Bearer not-a-token' });
+    expect(malformed.status).toBe(401);
+    expect(malformed.headers.get('www-authenticate')).toBe(invalidCredentialChallenge);
+    expect(malformed.text).not.toContain('not-a-token');
+
+    const revokedToken = await issueToken(h, owner.userId, ['curio:read', 'curio:write', 'curio:export']);
+    const revokedRow = await h.repo.findTokenByHash(hashToken(revokedToken));
+    await h.repo.revokeToken(owner.userId, revokedRow!.id, Date.now());
+    const revoked = await post({ authorization: `Bearer ${revokedToken}` });
+    expect(revoked.status).toBe(401);
+    expect(revoked.headers.get('www-authenticate')).toBe(invalidCredentialChallenge);
+    expect(revoked.text).not.toContain(revokedToken);
+
+    const spoofed = await post({
+      host: 'evil.example',
+      'x-forwarded-host': 'evil.example',
+      'x-forwarded-proto': 'https',
+    });
+    expect(spoofed.status).toBe(401);
+    expect(spoofed.headers.get('www-authenticate')).toBe(anonymousChallenge);
+    expect(spoofed.headers.get('www-authenticate')).not.toContain('evil.example');
+
+    const validToken = await issueToken(h, owner.userId, ['curio:read', 'curio:write', 'curio:export']);
+    const accepted = await post({
+      authorization: `Bearer ${validToken}`,
+      accept: 'application/json, text/event-stream',
+    });
+    expect(accepted.status).toBe(200);
+    expect(accepted.headers.get('www-authenticate')).toBeNull();
+  });
+
+  it('builds the /mcp challenge from a base URL with a path prefix', async () => {
+    const baseUrl = 'http://localhost:3000/curio';
+    const h = harness = await createHarness({ env: { BASE_URL: baseUrl } });
+    const res = await jsonRequest(h.app, '/mcp', {
+      method: 'POST',
+      headers: { host: 'evil.example', 'x-forwarded-host': 'evil.example' },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: {} }),
+    });
+    expect(res.status).toBe(401);
+    expect(res.headers.get('www-authenticate')).toBe(
+      `Bearer resource_metadata="${baseUrl}/.well-known/oauth-protected-resource/mcp", scope="curio:read curio:write curio:export"`,
+    );
+  });
+
+  it('includes the challenge on /mcp 401s raised after authentication', async () => {
+    const h = harness = await createHarness();
+    const owner = await signIn(h, 'late-challenge@example.com');
+    const metadataUrl = `${h.config.baseUrl}/.well-known/oauth-protected-resource/mcp`;
+    const invalidCredentialChallenge = `Bearer resource_metadata="${metadataUrl}", scope="curio:read curio:write curio:export", error="invalid_token"`;
+    const body = JSON.stringify({
+      jsonrpc: '2.0',
+      id: 1,
+      method: 'initialize',
+      params: {
+        protocolVersion: '2025-06-18',
+        capabilities: {},
+        clientInfo: { name: 'late-challenge', version: '1.0.0' },
+      },
+    });
+
+    const token = await issueToken(h, owner.userId, ['curio:read', 'curio:write', 'curio:export']);
+    const row = await h.repo.findTokenByHash(hashToken(token));
+    const stream = new ReadableStream<Uint8Array>(
+      {
+        pull(controller) {
+          // The route installs its revocation listener before reading the body; revoke as
+          // the first read begins so the request is authenticated but invalidated mid-parse.
+          h.curio.deps.broker.tokenRevoked(owner.userId, row!.id);
+          controller.enqueue(new TextEncoder().encode(body));
+          controller.close();
+        },
+      },
+      { highWaterMark: 0 },
+    );
+    const revokedDuringBody = await h.app.fetch(
+      new Request('http://localhost:3000/mcp', {
+        method: 'POST',
+        headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
+        body: stream,
+        // @ts-expect-error Node fetch needs duplex for streaming request bodies.
+        duplex: 'half',
+      }),
+    );
+    expect(revokedDuringBody.status).toBe(401);
+    expect(revokedDuringBody.headers.get('www-authenticate')).toBe(invalidCredentialChallenge);
+    expect(await revokedDuringBody.text()).not.toContain(token);
+
+    const secondToken = await issueToken(h, owner.userId, ['curio:read', 'curio:write', 'curio:export']);
+    const admit = SessionRegistry.prototype.admit;
+    const spy = vi.spyOn(SessionRegistry.prototype, 'admit').mockImplementationOnce(function (
+      this: SessionRegistry, principal, tokenId,
+    ) {
+      const slot = admit.call(this, principal, tokenId);
+      h.curio.deps.broker.tokenRevoked(principal, tokenId ?? null);
+      return slot;
+    });
+    try {
+      const invalidated = await jsonRequest(h.app, '/mcp', {
+        method: 'POST',
+        headers: {
+          authorization: `Bearer ${secondToken}`,
+          accept: 'application/json, text/event-stream',
+        },
+        body,
+      });
+      expect(invalidated.status).toBe(401);
+      expect(invalidated.headers.get('www-authenticate')).toBe(invalidCredentialChallenge);
+      expect(invalidated.body).toEqual({
+        jsonrpc: '2.0',
+        id: null,
+        error: { code: -32001, message: 'Authentication required.' },
+      });
+    } finally {
+      spy.mockRestore();
+    }
   });
 
   it('hides tools whose scope is missing and rejects direct calls with missing_scope', async () => {

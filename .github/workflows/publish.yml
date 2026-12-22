@@ -388,6 +388,8 @@ jobs:
       - run: pnpm install --frozen-lockfile
       - run: pnpm --filter @curio/shared build
       - run: pnpm --filter curio-mcp build
+      - name: Verify packed curio-mcp package
+        run: node scripts/check-mcp-package.mjs
       - name: Resolve package version and dist-tag
         id: meta
         working-directory: packages/curio-mcp

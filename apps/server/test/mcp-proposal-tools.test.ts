@@ -626,6 +626,7 @@ describe('MCP proposal tools', () => {
       artifact: artifact.slug,
       proposal_id: sourceId,
       expected_current_version: 2,
+      idempotency_key: 'reapply-exact-url',
     });
     expect(reapplied.isError, JSON.stringify(reapplied.data)).toBe(false);
     expect(reapplied.text.startsWith('<untrusted_proposal_reapplied>')).toBe(true);
@@ -638,6 +639,20 @@ describe('MCP proposal tools', () => {
       applied_hunks: 1,
       proposal: { base_version: 2, status: 'open', link_kind: 'reapply', revises_proposal_id: sourceId },
     });
+    const reappliedId = (reapplied.data.proposal as { id: string }).id;
+    expect(reapplied.data.proposal_url).toBe(
+      `http://localhost:3000/a/${artifact.slug}?proposals=1&proposal=${reappliedId}`,
+    );
+    expect(reapplied.data.proposal_url).not.toContain(sourceId);
+    const reappliedReplay = await callTool(harness, token, sessionId, 'curio_proposal_reapply', {
+      artifact: artifact.slug,
+      proposal_id: sourceId,
+      expected_current_version: 2,
+      idempotency_key: 'reapply-exact-url',
+    });
+    expect(reappliedReplay.isError, JSON.stringify(reappliedReplay.data)).toBe(false);
+    expect(reappliedReplay.data.proposal_url).toBe(reapplied.data.proposal_url);
+    expect((reappliedReplay.data.proposal as { id: string }).id).toBe(reappliedId);
     expect(await harness.repo.findProposal(sourceId)).toMatchObject({ status: 'open', baseVersion: 1, content: '# v1 patched\n' });
     expect(await harness.repo.listAudit({ artifactId: artifact.id, action: 'proposal.reapplied' })).toMatchObject([{ actorType: 'agent' }]);
     expect((await webRequest(harness, owner, `/api/v1/artifacts/${artifact.slug}`)).body).toMatchObject({ current_version: 2 });
@@ -693,6 +708,16 @@ describe('MCP proposal tools', () => {
     expect(original.isError, JSON.stringify(original.data)).toBe(false);
     const originalId = original.data.proposal_id as string;
     expect(original.data.revises_proposal_id).toBeNull();
+    expect(original.data.proposal_url).toBe(
+      `http://localhost:3000/a/${artifact.slug}?proposals=1&proposal=${originalId}`,
+    );
+    const keyed = await propose({ title: 'Keyed', content: '# keyed\n', idempotency_key: 'propose-exact-url' });
+    const keyedReplay = await propose({ title: 'Keyed', content: '# keyed\n', idempotency_key: 'propose-exact-url' });
+    expect(keyed.isError, JSON.stringify(keyed.data)).toBe(false);
+    expect(keyedReplay.data.proposal_url).toBe(keyed.data.proposal_url);
+    expect(keyedReplay.data.proposal_url).toBe(
+      `http://localhost:3000/a/${artifact.slug}?proposals=1&proposal=${keyed.data.proposal_id as string}`,
+    );
 
     const identical = await propose({ title: 'Broken again', revises_proposal_id: originalId, content: '# broken\n' });
     expect(identical.isError).toBe(true);

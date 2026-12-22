@@ -2,6 +2,8 @@
 
 Every environment variable the Curio server reads, grouped by area, with the default from `apps/server/src/config.ts`. Set them in `.env`, Compose, or the Helm `values-prod.yaml`; empty strings count as unset. Other guides link here instead of repeating tables, so this page is the source of truth for names and defaults.
 
+Both Compose files pass operator-facing variables in this reference from the shell or `.env` into the `app` service through the `x-curio-optional-env` anchor (keys listed without a value are forwarded only when set), except for settings owned by the image or Compose stack (`HOST`, `PORT`, `ASSETS_DIR`, `EXPORT_WORKER_ENTRY`, `CHROMIUM_PATH`), local-development auth keys (`LOCAL_DEV_AUTO_LOGIN`, `LOCAL_DEV_EMAIL`, `LOCAL_TEST_USER_EMAIL`, `ALLOW_NON_LOOPBACK_LOCAL_AUTH`), `TAILSCALE_SERVE_HEADERS` (requires a loopback `HOST`, but the image binds `0.0.0.0`), or the other stack's database connection (`SQLITE_PATH` in `docker-compose.yml`; `DATABASE_URL` and `DATABASE_MIGRATE_URL` in `docker-compose.sqlite.yml`). `apps/server/test/compose-env.test.ts` keeps this list and `CONFIG_ENV_KEYS` in sync.
+
 ## Table of Contents
 
 - [Core](#core)
@@ -188,6 +190,7 @@ Inspection requests are bounded: at most 4 captures total across viewports (incl
 |---|---|---|
 | `OAUTH_ACCESS_TOKEN_TTL_SECONDS` | `900` | Access token lifetime for `curio-mcp login` and MCP hosts. |
 | `OAUTH_REFRESH_TOKEN_TTL_DAYS` | `30` | Refresh token lifetime (rotating; replay revokes the family). |
+| `OAUTH_CLIENT_METADATA_ENABLED` | `false` | Advertise and fetch OAuth Client ID Metadata Documents (CIMD) for MCP hosts that present a `client_id` URL; dynamic client registration is unchanged. Off by default so Curio makes no outbound HTTP calls unless you opt in (an egress-blocked deployment would otherwise break sign-in that dynamic registration handles today). When enabled, Curio validates and fetches the document over HTTPS from a public unicast address only, and persists the client only after the signed-in user approves it. Helm: `config.oauthClientMetadataEnabled`. |
 
 ## In-Artifact AI
 

@@ -14,6 +14,7 @@ import {
   ALL_SCOPES,
   ALL_TOOLS,
   SCOPE,
+  SUPPORTED_MIME_TYPES,
   TOOL_ANNOTATIONS,
   TOOL_SCOPES,
   hasScope,
@@ -239,6 +240,19 @@ describe('MCP registry contracts', () => {
     const shareOnly = makeActor({ scopes: [SCOPE.SHARE] });
     expect(visibleToolNames(shareOnly)).not.toContain('curio_get');
     expect(visibleToolNames(shareOnly)).not.toContain('curio_create');
+  });
+
+  it('advertises every supported artifact type with a short hint under the description budget', () => {
+    const properties = toolSchemaFor('curio_create').inputSchema.properties as Record<
+      string,
+      { description?: string }
+    >;
+    const description = properties.type?.description ?? '';
+    for (const type of SUPPORTED_MIME_TYPES) {
+      expect(description, type).toContain(type);
+    }
+    expect(description).toContain('application/vnd.curio.react (transpiled server-side)');
+    expect(description.length).toBeLessThan(700);
   });
 
   it('advertises only vendored libraries the sandbox can actually resolve', () => {

@@ -157,6 +157,43 @@ describe('curio login (PKCE + device flow)', () => {
     expect(me.status).toBe(200);
   });
 
+  it('accepts the RFC 9207 iss parameter in the loopback login callback', async () => {
+    await boot();
+    const credentials = await loginPkce({
+      baseUrl,
+      openUrl: async (authorizeUrl) => {
+        const url = new URL(authorizeUrl);
+        const redirectUri = url.searchParams.get('redirect_uri') ?? '';
+        const approved = await fetch(`${baseUrl}/oauth/authorize`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json', cookie: `curio_session=${cookie}`, origin: baseUrl },
+          redirect: 'manual',
+          body: JSON.stringify({
+            response_type: 'code',
+            client_id: url.searchParams.get('client_id'),
+            redirect_uri: redirectUri,
+            code_challenge: url.searchParams.get('code_challenge'),
+            code_challenge_method: 'S256',
+            state: url.searchParams.get('state'),
+            scope: url.searchParams.get('scope'),
+            artifact_scope: url.searchParams.get('artifact_scope') ?? '',
+            decision: 'approve',
+          }),
+        });
+        expect(approved.status).toBe(303);
+        const location = new URL(approved.headers.get('location') ?? '');
+        expect(location.searchParams.get('iss')).toBe(baseUrl);
+        const code = location.searchParams.get('code');
+        expect(code).toBeTruthy();
+        await fetch(
+          `${redirectUri}?code=${code}&state=${url.searchParams.get('state')}&iss=${encodeURIComponent(location.searchParams.get('iss') ?? '')}`,
+        );
+      },
+      timeoutMs: 10_000,
+    });
+    expect(credentials.access_token).toMatch(/^curio_/);
+  });
+
   it('refreshes an expiring access token transparently', async () => {
     await boot();
     const first = await loginPkce({ baseUrl, openUrl: approveInBrowser, timeoutMs: 10_000 });

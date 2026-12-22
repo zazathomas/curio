@@ -114,10 +114,12 @@ Defaults, all per process: export 4 concurrent / 8 queued / 15 s, transpile 4 / 
 | `mcp_sessions_rejected` | counter | `initialize` refused by a per-replica or per-principal cap, or during drain. |
 | `mcp_session_recoveries` | counter | Requests for a session id this replica no longer holds (the client must re-initialize). A rising rate after a deployment indicates replacement replicas. |
 | `mcp_revocation_latency_ms` | gauge | Longest observed delay from credential revocation to closing its MCP sessions. |
-| `mcp_subscriptions_active` | gauge | Live MCP subscriptions on this replica (also counted by the broker's artifact/user caps). |
-| `mcp_subscriptions_initializing` | gauge | `resources/subscribe` requests holding an admission reservation before authorization completes. |
-| `mcp_subscriptions_desired` | gauge | URIs a session currently wants, live or awaiting authorization, on this replica. |
-| `mcp_subscriptions_rejected` | counter | Subscription refusals by the per-artifact, per-principal or per-replica cap. |
+| `mcp_subscriptions_active` | gauge | Live MCP subscriptions on this replica (legacy session subscriptions and modern `subscriptions/listen` URIs; also counted by the broker's artifact/user caps). |
+| `mcp_subscriptions_initializing` | gauge | `resources/subscribe` and `subscriptions/listen` requests holding an admission reservation before authorization completes. |
+| `mcp_subscriptions_desired` | gauge | URIs a session or modern listen stream currently wants, live or awaiting authorization, on this replica. |
+| `mcp_subscriptions_rejected` | counter | Subscription refusals by the per-artifact, per-principal or per-replica cap (legacy and modern listen). |
+| `mcp_requests_legacy` | counter | Authenticated `/mcp` requests served on the 2025-era protocol (`initialize` + `Mcp-Session-Id`). |
+| `mcp_requests_modern` | counter | Authenticated `/mcp` requests served on the 2026-07-28 per-request envelope era. |
 
 The export lane also covers portable imports and exports. The `asset_orphan_candidates` and `asset_orphan_bytes` gauges (under the standard metric prefix) reflect the same database-wide journal on each replica. Use the maximum, not the sum. The byte figure is recorded staging size, not a measured storage bill. Investigate `asset_inventory_failed` and use the [operator dry run](production-readiness.md#asset-orphan-cleanup) before deleting anything.
 

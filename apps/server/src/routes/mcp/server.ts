@@ -14,7 +14,7 @@ import { supportsMcpApps } from '../../services/mcpApp.js';
 import { MCP_INSTRUCTIONS, toolDescriptorsFor } from './registry.js';
 import { registerResourceHandlers } from './resources.js';
 import { callTool } from './tools/index.js';
-import type { BuiltServer, McpDeps, McpToolResult, ToolContext } from './contracts.js';
+import { MCP_SERVER_INFO, type BuiltServer, type McpDeps, type McpToolResult, type ToolContext } from './contracts.js';
 import type { SubscribeLimits } from '../../services/broker.js';
 import type { McpSubscriptionAdmission } from './sessions.js';
 
@@ -27,7 +27,7 @@ export interface BuildServerOptions {
 
 export function buildServer(deps: McpDeps, actor: Actor, options: BuildServerOptions = {}): BuiltServer {
   const server = new Server(
-    { name: 'curio', version: '1.0.0' },
+    { ...MCP_SERVER_INFO },
     { capabilities: { tools: {}, resources: { subscribe: true } }, instructions: MCP_INSTRUCTIONS },
   );
 

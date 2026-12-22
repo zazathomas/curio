@@ -995,7 +995,7 @@ export class SharingService {
 
       // Re-use one open share confirmation for the same normalized email(s) and role, so an
       // agent that retries with a fresh key cannot flood the owner with identical prompts.
-      if (invitable.length > 0 && shareableGroups.length === 0 && actor.userId) {
+      if (!gate.resumingInline?.() && invitable.length > 0 && shareableGroups.length === 0 && actor.userId) {
         const existingMatch = await this.findOpenSharePending(actor.userId, artifact.id, input.role, invitable, now);
         if (existingMatch) {
           const decision: PendingDecision = {

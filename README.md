@@ -16,7 +16,7 @@ Codex can read the current version, open requests, and file list without the ori
 
 | When you want to… | What Curio gives you |
 |---|---|
-| Switch agents without starting over | A [handoff](docs/mcp-transport.md#6-resources-beyond-artifact-reads) with the current version, recent change, relevant files, open work, and check results the next agent is allowed to see. |
+| Switch agents without starting over | A [handoff](docs/mcp-transport.md#7-resources-beyond-artifact-reads) with the current version, recent change, relevant files, open work, and check results the next agent is allowed to see. |
 | Review before publishing | Use **Needs review** to find open changes, compare the exact base and proposal, and inspect the source diff. Run desktop and mobile startup checks before you share. Optionally enable the isolated offline worker so a multimodal agent can call `curio_inspect` for pinned screenshots and visual comparisons without changing checks or sharing. |
 | Work together | Follow Markdown, slide and Excalidraw edits live without entering Edit mode. Edit CSVs and task boards directly. New invitations appear in **Shared with me** without another login. |
 | Keep a dashboard current | [Live data updates](docs/live-artifacts.md) through shared storage or scheduled connectors, with a freshness indicator when a refresh is late or fails. |

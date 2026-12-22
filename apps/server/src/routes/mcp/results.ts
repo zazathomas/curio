@@ -4,6 +4,7 @@
  */
 
 import { z } from 'zod';
+import { SERVER_INFO_META_KEY } from '@modelcontextprotocol/server';
 import { idempotencyKeySchema } from '@curio/shared';
 import type { ArtifactView } from '../../services/artifacts.js';
 import { ServiceError } from '../../services/errors.js';
@@ -14,7 +15,7 @@ import {
   projectBoundedRead,
   type BoundedReadParams,
 } from '../../services/boundedReads.js';
-import type { McpTextToolResult } from './contracts.js';
+import { MCP_SERVER_INFO, type McpTextToolResult } from './contracts.js';
 
 export function ok(payload: Record<string, unknown>): McpTextToolResult {
   return {
@@ -72,12 +73,16 @@ export function fenceUntrustedJson(kind: string, payload: unknown): string {
   return `<untrusted_${safeKind}>\n${safeJson}\n</untrusted_${safeKind}>`;
 }
 
-/** Size the real envelope, including the request ID and JSON escaping in both representations. */
+/**
+ * Size the real envelope, including the request ID, JSON escaping in both representations and
+ * the extra fields the 2026-07-28 wire codec adds (`resultType` and `_meta` serverInfo).
+ */
 export function boundedResult(
   view: ArtifactView,
   params: BoundedReadParams,
   id: string | number,
   meta?: Record<string, unknown>,
+  modern = false,
 ): McpTextToolResult {
   let observed = 0;
   for (let divisor = 1; divisor <= 256; divisor *= 2) {
@@ -95,7 +100,14 @@ export function boundedResult(
       structuredContent: payload,
       ...(meta ? { _meta: meta } : {}),
     };
-    observed = Buffer.byteLength(JSON.stringify({ jsonrpc: '2.0', id, result }));
+    const wireResult = modern
+      ? {
+          ...result,
+          resultType: 'complete',
+          _meta: { ...(meta ?? {}), [SERVER_INFO_META_KEY]: MCP_SERVER_INFO },
+        }
+      : result;
+    observed = Buffer.byteLength(JSON.stringify({ jsonrpc: '2.0', id, result: wireResult }));
     if (observed <= MAX_BOUNDED_RESPONSE_BYTES) return result;
   }
   throw new ServiceError(413, 'payload_too_large',

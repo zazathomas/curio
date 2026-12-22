@@ -10,6 +10,13 @@
 import { readCredentials } from './credentials.js';
 import { safeFetch } from './oauth-client.js';
 import {
+  CLIENT_CAPABILITIES_META_KEY,
+  CLIENT_INFO_META_KEY,
+  MODERN_PROTOCOL_VERSION,
+  PROTOCOL_VERSION_META_KEY,
+  isRecord,
+} from './protocol.js';
+import {
   authorizedFetch,
   createTokenProvider,
   type FetchLike,
@@ -64,7 +71,7 @@ function maskForLog(text: string): string {
 interface JsonRpcEnvelope {
   id?: string | number | null;
   result?: Record<string, unknown>;
-  error?: { message?: string; code?: number };
+  error?: { message?: string; code?: number; data?: unknown };
 }
 
 /** Parse a JSON or SSE JSON-RPC response; only the first envelope with a result/error is used. */
@@ -109,6 +116,93 @@ function describeCapabilities(capabilities: Record<string, unknown> | undefined)
     .join(', ');
 }
 
+/** Non-empty list of strings, or null. */
+function stringList(value: unknown): string[] | null {
+  if (!Array.isArray(value) || value.length === 0) return null;
+  if (!value.every((entry): entry is string => typeof entry === 'string')) return null;
+  return value;
+}
+
+/** Protocol versions from a `server/discover` result (`supportedVersions`). */
+function discoverSupportedVersions(result: unknown): string[] | null {
+  return isRecord(result) ? stringList(result.supportedVersions) : null;
+}
+
+/** Supported versions carried by `UnsupportedProtocolVersionError` data (`supported`). */
+function unsupportedErrorSupportedVersions(data: unknown): string[] | null {
+  return isRecord(data) ? stringList(data.supported) : null;
+}
+
+/**
+ * Probe `server/discover` (read-only, no session). A server that does not implement it answers
+ * with an HTTP error or a non-modern JSON-RPC error: that is a normal older server, not a
+ * doctor error. A modern answer reports the protocol versions the server supports.
+ */
+async function probeProtocolVersions(
+  provider: TokenProvider,
+  fetchFn: FetchLike,
+  timeoutMs: number,
+): Promise<DoctorCheck> {
+  try {
+    const response = await authorizedFetch(
+      provider,
+      '/mcp',
+      {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          accept: 'application/json, text/event-stream',
+          'mcp-protocol-version': MODERN_PROTOCOL_VERSION,
+          'mcp-method': 'server/discover',
+        },
+        body: JSON.stringify({
+          jsonrpc: '2.0',
+          id: 'curio-doctor-discover',
+          method: 'server/discover',
+          params: {
+            _meta: {
+              [PROTOCOL_VERSION_META_KEY]: MODERN_PROTOCOL_VERSION,
+              [CLIENT_INFO_META_KEY]: { name: 'curio-doctor', version: '1.0.0' },
+              [CLIENT_CAPABILITIES_META_KEY]: {},
+            },
+          },
+        }),
+        signal: AbortSignal.timeout(timeoutMs),
+      },
+      fetchFn,
+    );
+    const envelope = await readRpcEnvelope(response);
+    const status = response.status;
+    if (response.ok) {
+      const supported = discoverSupportedVersions(envelope?.result);
+      if (supported !== null) {
+        return { name: 'protocol', level: 'ok', detail: `Server supports MCP protocol versions: ${supported.join(', ')}.` };
+      }
+      return { name: 'protocol', level: 'ok', detail: 'Server answered server/discover without a supportedVersions list (older server).' };
+    }
+    const unsupported =
+      envelope?.error?.code === -32022 ? unsupportedErrorSupportedVersions(envelope.error.data) : null;
+    if (unsupported !== null) {
+      return {
+        name: 'protocol',
+        level: 'ok',
+        detail: `Server supports MCP protocol versions: ${unsupported.join(', ')} (it does not accept ${MODERN_PROTOCOL_VERSION}).`,
+      };
+    }
+    if (status === 400 || status === 404 || status === 405 || envelope?.error !== undefined) {
+      return { name: 'protocol', level: 'ok', detail: 'Older MCP server (server/discover not supported; initialize handshake only).' };
+    }
+    return { name: 'protocol', level: 'warn', detail: `POST /mcp server/discover returned HTTP ${status}.` };
+  } catch (error) {
+    // No HTTP answer says nothing about the server's age; the MCP checks report the failure itself.
+    return {
+      name: 'protocol',
+      level: 'warn',
+      detail: `Could not determine the supported protocol versions: ${maskForLog(messageOf(error))}.`,
+    };
+  }
+}
+
 async function probeMcpCapabilities(
   provider: TokenProvider,
   fetchFn: FetchLike,
@@ -117,6 +211,7 @@ async function probeMcpCapabilities(
   const checks: DoctorCheck[] = [];
   const headers = { 'content-type': 'application/json', accept: 'application/json, text/event-stream' };
   let sessionId: string | null = null;
+  checks.push(await probeProtocolVersions(provider, fetchFn, timeoutMs));
 
   try {
     const response = await authorizedFetch(

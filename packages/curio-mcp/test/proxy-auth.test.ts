@@ -468,7 +468,17 @@ describe('doctor diagnostics', () => {
         });
       }
       if (url.endsWith('/mcp') && method === 'POST') {
-        const body = JSON.parse(String(init?.body)) as { id: number; method: string };
+        const body = JSON.parse(String(init?.body)) as { id: number | string; method: string };
+        if (body.method === 'server/discover') {
+          return json({
+            jsonrpc: '2.0',
+            id: body.id,
+            result: {
+              supportedVersions: ['2026-07-28'],
+              capabilities: { tools: {}, resources: { subscribe: true } },
+            },
+          });
+        }
         if (body.method === 'initialize') {
           return json(
             {
@@ -510,13 +520,88 @@ describe('doctor diagnostics', () => {
     expect(output).toContain('[ok]   auth: Authenticated as doctor@example.com');
     expect(output).toContain('[ok]   scopes');
     expect(output).toContain('[ok]   mcp: MCP curio 1.0.0 initialized');
+    expect(output).toContain('[ok]   protocol: Server supports MCP protocol versions: 2026-07-28.');
     expect(output).toContain('2 MCP tools visible');
     expect(output).not.toContain(token);
-    // Read-only probe: no artifact mutation verbs were issued.
+    // Read-only probe: server/discover, initialize and tools/list only (no mutation verbs).
     expect(calls.filter((call) => call.method === 'POST').map((call) => call.url)).toEqual([
       `${SERVER}/mcp`,
       `${SERVER}/mcp`,
+      `${SERVER}/mcp`,
     ]);
+  });
+
+  it('reports an older server without server/discover as ok and keeps the --json shape', async () => {
+    const token = 'curio_older_access_secret';
+    const fetchFn: typeof fetch = async (input, init) => {
+      const url = String(input);
+      const method = (init?.method ?? 'GET').toUpperCase();
+      if (url.endsWith('/api/v1/me')) {
+        return json({
+          authenticated: true,
+          user: { email: 'doctor@example.com' },
+          token: { scopes: ['curio:read', 'curio:write', 'curio:comment'] },
+        });
+      }
+      if (url.endsWith('/mcp') && method === 'POST') {
+        const body = JSON.parse(String(init?.body)) as { id: number | string; method: string };
+        if (body.method === 'server/discover') {
+          return json(
+            {
+              jsonrpc: '2.0',
+              id: null,
+              error: { code: -32000, message: 'Bad Request: Server not initialized' },
+            },
+            400,
+          );
+        }
+        if (body.method === 'initialize') {
+          return json(
+            {
+              jsonrpc: '2.0',
+              id: body.id,
+              result: {
+                protocolVersion: '2025-06-18',
+                serverInfo: { name: 'curio', version: '0.9.0' },
+                capabilities: { tools: {} },
+              },
+            },
+            200,
+            { 'mcp-session-id': 'legacy-session' },
+          );
+        }
+        if (body.method === 'tools/list') {
+          return json({ jsonrpc: '2.0', id: body.id, result: { tools: [{ name: 'curio_get' }] } });
+        }
+      }
+      if (url.endsWith('/mcp') && method === 'DELETE') return new Response(null, { status: 204 });
+      throw new Error(`unexpected request ${method} ${url}`);
+    };
+
+    let output = '';
+    const code = await runDoctor({
+      baseUrl: SERVER,
+      token,
+      fetchFn,
+      json: true,
+      writeOut: (text) => {
+        output += text;
+      },
+    });
+
+    expect(code).toBe(0);
+    const report = JSON.parse(output) as {
+      ok: boolean;
+      checks: { name: string; level: string; detail: string }[];
+    };
+    expect(report.ok).toBe(true);
+    expect(Object.keys(report).sort()).toEqual(['checks', 'ok']);
+    const protocol = report.checks.find((check) => check.name === 'protocol');
+    expect(protocol?.level).toBe('ok');
+    expect(protocol?.detail).toMatch(/older mcp server/i);
+    expect(protocol?.detail).toMatch(/server\/discover/i);
+    expect(report.checks.some((check) => check.level === 'error')).toBe(false);
+    expect(output).not.toContain(token);
   });
 
   it('redacts a token quoted in a request failure', async () => {

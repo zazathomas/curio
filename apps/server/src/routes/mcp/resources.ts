@@ -2,6 +2,11 @@
  * MCP resource surface: subscriptions over the broker, paginated discovery, templates, and
  * `resources/read` for artifacts, versions, bundle files, the handoff projection and the
  * trusted MCP Apps preview document. Every entry point re-checks scope and artifact scope.
+ *
+ * List/templates/read logic is era-neutral: the legacy session server and the 2026-07-28
+ * per-request server call the same functions, and only the error mapping differs (2025 keeps
+ * `-32002` for not found, 2026 maps it to `-32602` per the updated spec). The legacy
+ * `resources/subscribe` handlers stay in this module.
  */
 
 import {
@@ -32,7 +37,7 @@ import {
 import type { ArtifactService } from '../../services/artifacts.js';
 import { ServiceError } from '../../services/errors.js';
 import type { HandoffService } from '../../services/handoff.js';
-import type { PolicyService } from '../../services/policy.js';
+import type { PolicyService, PolicyValues } from '../../services/policy.js';
 import type { Repo } from '../../db/repo.js';
 import { formatZodIssues } from './results.js';
 import { slugFrom } from './uri.js';
@@ -67,26 +72,269 @@ export const MCP_RETRYABLE_SUBSCRIPTION_CODE = -32002;
 const RESOURCE_NOT_FOUND_CODE = -32002;
 
 /**
- * The single answer for a missing *or* forbidden resource. It never repeats the URI and never
- * hints at existence, so two callers cannot tell the cases apart (AC-8).
+ * Era-neutral refusal for a resource the caller cannot read. The message and data are fixed by
+ * the call site so a missing and a forbidden resource stay indistinguishable (AC-8).
  */
-function resourceNotAccessible(): McpError {
-  return new McpError(RESOURCE_NOT_FOUND_CODE, 'Resource not found or you do not have access to it.');
+export class ResourceNotAccessibleError extends Error {
+  constructor(
+    message = 'Resource not found or you do not have access to it.',
+    readonly data?: Record<string, unknown>,
+  ) {
+    super(message);
+    this.name = 'ResourceNotAccessibleError';
+  }
 }
 
-function invalidParams(message: string): McpError {
-  return new McpError(ErrorCode.InvalidParams, message);
+/** Era-neutral invalid-parameter refusal (bad cursor, URI or encoding). */
+export class ResourceInvalidParamsError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'ResourceInvalidParamsError';
+  }
+}
+
+export interface ResourceDescriptor {
+  uri: string;
+  name: string;
+  description: string;
+  mimeType: string;
+}
+
+export interface ResourceTemplateDescriptor {
+  uriTemplate: string;
+  name: string;
+  description: string;
+  mimeType: string;
+}
+
+export interface ResourceTextContent {
+  uri: string;
+  mimeType: string;
+  text: string;
+  _meta?: Record<string, unknown>;
 }
 
 /**
- * Translate a service refusal into JSON-RPC: `403`/`404` become the uniform `-32002`
- * not-found answer, an already-coded `McpError` is rethrown unchanged, and anything else keeps
- * its own error. Always throws, so callers cannot fall through to a read.
+ * Translate a service refusal into a neutral resource error: `403`/`404` become the uniform
+ * not-accessible answer, an already-neutral error is rethrown unchanged, and anything else
+ * keeps its own error. Always throws, so callers cannot fall through to a read.
  */
 function throwReadFailure(error: unknown): never {
-  if (error instanceof McpError) throw error;
+  if (error instanceof ResourceNotAccessibleError || error instanceof ResourceInvalidParamsError) throw error;
   if (error instanceof ServiceError && (error.status === 403 || error.status === 404)) {
-    throw resourceNotAccessible();
+    throw new ResourceNotAccessibleError();
+  }
+  throw error;
+}
+
+/**
+ * Discovery lists only the caller's own artifacts, 50 per page behind an opaque keyset
+ * cursor (LC-4). `scope: "mine"` and the credential's artifact scope are applied by the
+ * service on every page, so a restricted token never sees an out-of-scope URI.
+ */
+export async function listResourcesFor(
+  deps: ResourceDeps,
+  actor: Actor,
+  clientName: string,
+  params: { cursor?: unknown } | undefined,
+): Promise<{ resources: ResourceDescriptor[]; nextCursor?: string }> {
+  if (!hasScope(actor.scopes, TOOL_SCOPES.curio_list)) return { resources: [] };
+  // A cursor that is not the `nextCursor` of a previous page is an error, never a silent
+  // restart at page 1: a client that followed such a cursor would loop over the first page.
+  // The low-level SDK does not validate incoming params, so the value is checked here.
+  const cursorResult = listCursorSchema.optional().safeParse(params?.cursor);
+  if (!cursorResult.success) {
+    throw new ResourceInvalidParamsError(
+      `Invalid cursor for resources/list: ${formatZodIssues(cursorResult.error.issues)} Omit "cursor" to start from the first page, or pass the "nextCursor" returned by the previous page.`,
+    );
+  }
+  const cursor = cursorResult.data;
+  let list: Awaited<ReturnType<ArtifactService['list']>>;
+  try {
+    list = await deps.artifacts.list(
+      { ...actor, clientName },
+      { scope: 'mine', limit: 50, ...(cursor ? { cursor } : {}) },
+    );
+  } catch (error) {
+    // A cursor that decodes but was not issued by a previous page is refused by the service
+    // with `400 invalid_request`; report it as the parameter error it is.
+    if (error instanceof ServiceError && error.status === 400) {
+      throw new ResourceInvalidParamsError(error.message);
+    }
+    throw error;
+  }
+  return {
+    resources: list.items.map((item) => ({
+      uri: `curio://${item.slug}`,
+      name: item.title,
+      description: `${item.type} · v${item.currentVersion}`,
+      mimeType: item.type,
+    })),
+    // Omitted on the last page (MCP PaginatedResultSchema): clients stop when it is absent.
+    ...(list.nextCursor ? { nextCursor: list.nextCursor } : {}),
+  };
+}
+
+export function listResourceTemplatesFor(): { resourceTemplates: ResourceTemplateDescriptor[] } {
+  return {
+    resourceTemplates: [
+      {
+        uriTemplate: 'curio://{slug}',
+        name: 'Artifact (current version)',
+        description: 'Read the current version of an artifact.',
+        mimeType: 'text/plain',
+      },
+      {
+        uriTemplate: 'curio://{slug}/v/{version}',
+        name: 'Artifact version',
+        description: 'Read a specific immutable version.',
+        mimeType: 'text/plain',
+      },
+      {
+        uriTemplate: 'curio://{slug}/files/{path}',
+        name: 'Bundle file',
+        description: 'Read one file from a multi-file bundle.',
+        mimeType: 'text/plain',
+      },
+      {
+        uriTemplate: 'curio://{slug}/handoff',
+        name: 'Artifact handoff',
+        description:
+          'Compact metadata handoff: pinned version and hash, manifest, latest change, outstanding work, checks, and dependency freshness.',
+        mimeType: 'text/plain',
+      },
+    ],
+  };
+}
+
+export async function readResourceFor(
+  deps: ResourceDeps,
+  actor: Actor,
+  clientName: string,
+  uri: string,
+): Promise<{ contents: ResourceTextContent[] }> {
+  // A credential without `curio:read` sees no resources at all. The refusal is about the
+  // caller's own credential (not artifact existence), so it keeps the actionable scope hint
+  // while answering the same access-denied code.
+  if (!hasScope(actor.scopes, TOOL_SCOPES.curio_get)) {
+    throw new ResourceNotAccessibleError(
+      'This token lacks the "curio:read" scope required to read resources.',
+    );
+  }
+  // SEP-1865: the fixed trusted app document. It is never listed as an artifact (so
+  // discovery pagination is unchanged) and contains no user content, but reading it still
+  // requires the same `curio:read` scope as every other resource.
+  if (uri === MCP_APP_RESOURCE_URI) {
+    return {
+      contents: [
+        {
+          uri,
+          mimeType: MCP_APP_MIME_TYPE,
+          text: previewResourceHtml(deps.baseUrl),
+          // No external origins, no nested frames, no permissions requested.
+          _meta: { ui: { csp: {}, prefersBorder: true } },
+        },
+      ],
+    };
+  }
+  if (uri.includes('?') || uri.includes('#')) {
+    throw new ResourceInvalidParamsError(
+      `Invalid resource URI "${uri}": query strings and fragments are not supported. Use curio://{slug}, curio://{slug}/v/{n}, curio://{slug}/files/{path}, or curio://{slug}/handoff.`,
+    );
+  }
+  // The handoff is a metadata projection, not an artifact body: the service re-checks
+  // curio:read, this credential's live artifact allowlist, and the caller's effective role
+  // on every read, and denies a missing slug exactly like a forbidden one (AI-3, AC-8).
+  const handoffMatch = uri.match(/^curio:\/\/([^/]+)\/handoff$/);
+  if (handoffMatch) {
+    let handoff: Awaited<ReturnType<HandoffService['read']>>;
+    try {
+      handoff = await deps.handoff.read({ ...actor, clientName }, handoffMatch[1] ?? '');
+    } catch (error) {
+      throwReadFailure(error);
+    }
+    return {
+      contents: [{ uri: handoff.uri, mimeType: 'text/plain', text: handoff.text }],
+    };
+  }
+  const match = uri.match(/^curio:\/\/([^/]+)(?:\/v\/(\d+))?(?:\/files\/(.+))?$/);
+  if (!match) {
+    throw new ResourceInvalidParamsError(
+      `Unsupported resource URI "${uri}". Use curio://{slug}, curio://{slug}/v/{n}, curio://{slug}/files/{path}, or curio://{slug}/handoff.`,
+    );
+  }
+  const [, slug, versionRaw, filePath] = match;
+  if (actor.artifactScope && !actor.artifactScope.includes(slug ?? '')) throw new ResourceNotAccessibleError();
+  let view: Awaited<ReturnType<ArtifactService['get']>>;
+  try {
+    view = await deps.artifacts.get({ ...actor, clientName }, slug ?? '', {
+      version: versionRaw ? Number(versionRaw) : undefined,
+      includeContent: true,
+    });
+  } catch (error) {
+    throwReadFailure(error);
+  }
+  const version = view.version;
+  if (!version) throw new ResourceNotAccessibleError();
+  if (filePath) {
+    let decoded: string;
+    try {
+      decoded = decodeURIComponent(filePath);
+    } catch {
+      throw new ResourceInvalidParamsError(`Invalid resource file path "${filePath}".`);
+    }
+    const content =
+      version.files && Object.hasOwn(version.files, decoded) ? version.files[decoded] : undefined;
+    if (content === undefined) {
+      throw new ResourceNotAccessibleError(
+        `"${decoded}" is not a file in this bundle. Files: ${Object.keys(version.files ?? {}).join(', ') || 'none'}.`,
+        { uri },
+      );
+    }
+    return {
+      contents: [{ uri, mimeType: 'text/plain', text: content }],
+    };
+  }
+  const text = version.files
+    ? Object.entries(version.files)
+        .map(([path, value]) => `// curio:file ${path}\n${value}`)
+        .join('\n\n')
+    : version.content ?? '';
+  return {
+    contents: [{ uri, mimeType: version.type, text }],
+  };
+}
+
+/**
+ * Resolve read access for a resource subscription (legacy `resources/subscribe` and modern
+ * `subscriptions/listen`): one access lookup decides existence and permission, so missing and
+ * forbidden artifacts keep the same answer.
+ */
+export async function resolveSubscriptionAccess(
+  deps: Pick<ResourceDeps, 'repo'>,
+  actor: Actor,
+  clientName: string,
+  slug: string,
+  policy: PolicyValues,
+): Promise<Access> {
+  const access = await resolveAccess(deps.repo, { ...actor, clientName }, slug, { policy });
+  assertCan(access, 'read', policy);
+  return access;
+}
+
+/** Map a neutral resource refusal to the legacy 2025-era wire error (`-32002` not found). */
+function mapLegacyResourceError(error: unknown): never {
+  if (error instanceof ResourceNotAccessibleError) {
+    throw error.data !== undefined
+      ? new McpError(RESOURCE_NOT_FOUND_CODE, error.message, error.data)
+      : new McpError(RESOURCE_NOT_FOUND_CODE, error.message);
+  }
+  if (error instanceof ResourceInvalidParamsError) {
+    throw new McpError(ErrorCode.InvalidParams, error.message);
+  }
+  // A raw service refusal (`403`/`404`) from the subscribe path keeps the uniform answer.
+  if (error instanceof ServiceError && (error.status === 403 || error.status === 404)) {
+    throw new McpError(RESOURCE_NOT_FOUND_CODE, 'Resource not found or you do not have access to it.');
   }
   throw error;
 }
@@ -169,7 +417,7 @@ export function registerResourceHandlers(
     const uri = request.params.uri;
     const slug = slugFrom(uri);
     // A malformed URI is invalid params.
-    if (!slug) throw invalidParams(`Unsupported resource URI "${uri}". Subscribe to curio://{slug}.`);
+    if (!slug) throw new McpError(ErrorCode.InvalidParams, `Unsupported resource URI "${uri}". Subscribe to curio://{slug}.`);
     if (actor.artifactScope && !actor.artifactScope.includes(slug)) {
       throw new McpError(
         RESOURCE_NOT_FOUND_CODE,
@@ -212,10 +460,9 @@ export function registerResourceHandlers(
           const policy = await deps.policy.get();
           let access: Access;
           try {
-            access = await resolveAccess(deps.repo, { ...actor, clientName: clientName() }, slug, { policy });
-            assertCan(access, 'read', policy);
+            access = await resolveSubscriptionAccess(deps, actor, clientName(), slug, policy);
           } catch (error) {
-            throwReadFailure(error);
+            mapLegacyResourceError(error);
           }
           if (disposed || intent.get(uri) !== token || subscriptions.has(uri)) return;
 
@@ -281,169 +528,22 @@ export function registerResourceHandlers(
     return {};
   });
 
-  // Discovery lists only the caller's own artifacts, 50 per page behind an opaque keyset
-  // cursor (LC-4). `scope: "mine"` and the credential's artifact scope are applied by the
-  // service on every page, so a restricted token never sees an out-of-scope URI.
   server.setRequestHandler(ListResourcesRequestSchema, async (request) => {
-    if (!hasScope(actor.scopes, TOOL_SCOPES.curio_list)) return { resources: [] };
-    // A cursor that is not the `nextCursor` of a previous page is an error, never a silent
-    // restart at page 1: a client that followed such a cursor would loop over the first page.
-    // The low-level SDK does not validate incoming params, so the value is checked here.
-    const params = listCursorSchema.optional().safeParse(request.params?.cursor);
-    if (!params.success) {
-      throw invalidParams(
-        `Invalid cursor for resources/list: ${formatZodIssues(params.error.issues)} Omit "cursor" to start from the first page, or pass the "nextCursor" returned by the previous page.`,
-      );
-    }
-    const cursor = params.data;
-    let list: Awaited<ReturnType<ArtifactService['list']>>;
     try {
-      list = await deps.artifacts.list(
-        { ...actor, clientName: clientName() },
-        { scope: 'mine', limit: 50, ...(cursor ? { cursor } : {}) },
-      );
+      return await listResourcesFor(deps, actor, clientName(), request.params);
     } catch (error) {
-      // A cursor that decodes but was not issued by a previous page is refused by the service
-      // with `400 invalid_request`; report it as the parameter error it is.
-      if (error instanceof ServiceError && error.status === 400) throw invalidParams(error.message);
-      throw error;
+      throw mapLegacyResourceError(error);
     }
-    return {
-      resources: list.items.map((item) => ({
-        uri: `curio://${item.slug}`,
-        name: item.title,
-        description: `${item.type} · v${item.currentVersion}`,
-        mimeType: item.type,
-      })),
-      // Omitted on the last page (MCP PaginatedResultSchema): clients stop when it is absent.
-      ...(list.nextCursor ? { nextCursor: list.nextCursor } : {}),
-    };
   });
 
-  server.setRequestHandler(ListResourceTemplatesRequestSchema, async () => ({
-    resourceTemplates: [
-      {
-        uriTemplate: 'curio://{slug}',
-        name: 'Artifact (current version)',
-        description: 'Read the current version of an artifact.',
-        mimeType: 'text/plain',
-      },
-      {
-        uriTemplate: 'curio://{slug}/v/{version}',
-        name: 'Artifact version',
-        description: 'Read a specific immutable version.',
-        mimeType: 'text/plain',
-      },
-      {
-        uriTemplate: 'curio://{slug}/files/{path}',
-        name: 'Bundle file',
-        description: 'Read one file from a multi-file bundle.',
-        mimeType: 'text/plain',
-      },
-      {
-        uriTemplate: 'curio://{slug}/handoff',
-        name: 'Artifact handoff',
-        description:
-          'Compact metadata handoff: pinned version and hash, manifest, latest change, outstanding work, checks, and dependency freshness.',
-        mimeType: 'text/plain',
-      },
-    ],
-  }));
+  server.setRequestHandler(ListResourceTemplatesRequestSchema, async () => listResourceTemplatesFor());
 
   server.setRequestHandler(ReadResourceRequestSchema, async (request) => {
-    const uri = request.params.uri;
-    // A credential without `curio:read` sees no resources at all. The refusal is about the
-    // caller's own credential (not artifact existence), so it keeps the actionable scope hint
-    // while answering the same `-32002` access-denied code.
-    if (!hasScope(actor.scopes, TOOL_SCOPES.curio_get)) {
-      throw new McpError(
-        RESOURCE_NOT_FOUND_CODE,
-        'This token lacks the "curio:read" scope required to read resources.',
-      );
-    }
-    // SEP-1865: the fixed trusted app document. It is never listed as an artifact (so
-    // discovery pagination is unchanged) and contains no user content, but reading it still
-    // requires the same `curio:read` scope as every other resource.
-    if (uri === MCP_APP_RESOURCE_URI) {
-      return {
-        contents: [
-          {
-            uri,
-            mimeType: MCP_APP_MIME_TYPE,
-            text: previewResourceHtml(deps.baseUrl),
-            // No external origins, no nested frames, no permissions requested.
-            _meta: { ui: { csp: {}, prefersBorder: true } },
-          },
-        ],
-      };
-    }
-    if (uri.includes('?') || uri.includes('#')) {
-      throw invalidParams(
-        `Invalid resource URI "${uri}": query strings and fragments are not supported. Use curio://{slug}, curio://{slug}/v/{n}, curio://{slug}/files/{path}, or curio://{slug}/handoff.`,
-      );
-    }
-    // The handoff is a metadata projection, not an artifact body: the service re-checks
-    // curio:read, this credential's live artifact allowlist, and the caller's effective role
-    // on every read, and denies a missing slug exactly like a forbidden one (AI-3, AC-8).
-    const handoffMatch = uri.match(/^curio:\/\/([^/]+)\/handoff$/);
-    if (handoffMatch) {
-      let handoff: Awaited<ReturnType<HandoffService['read']>>;
-      try {
-        handoff = await deps.handoff.read({ ...actor, clientName: clientName() }, handoffMatch[1] ?? '');
-      } catch (error) {
-        throwReadFailure(error);
-      }
-      return {
-        contents: [{ uri: handoff.uri, mimeType: 'text/plain', text: handoff.text }],
-      };
-    }
-    const match = uri.match(/^curio:\/\/([^/]+)(?:\/v\/(\d+))?(?:\/files\/(.+))?$/);
-    if (!match) {
-      throw invalidParams(
-        `Unsupported resource URI "${uri}". Use curio://{slug}, curio://{slug}/v/{n}, curio://{slug}/files/{path}, or curio://{slug}/handoff.`,
-      );
-    }
-    const [, slug, versionRaw, filePath] = match;
-    if (actor.artifactScope && !actor.artifactScope.includes(slug ?? '')) throw resourceNotAccessible();
-    let view: Awaited<ReturnType<ArtifactService['get']>>;
     try {
-      view = await deps.artifacts.get({ ...actor, clientName: clientName() }, slug ?? '', {
-        version: versionRaw ? Number(versionRaw) : undefined,
-        includeContent: true,
-      });
+      return await readResourceFor(deps, actor, clientName(), request.params.uri);
     } catch (error) {
-      throwReadFailure(error);
+      throw mapLegacyResourceError(error);
     }
-    const version = view.version;
-    if (!version) throw resourceNotAccessible();
-    if (filePath) {
-      let decoded: string;
-      try {
-        decoded = decodeURIComponent(filePath);
-      } catch {
-        throw invalidParams(`Invalid resource file path "${filePath}".`);
-      }
-      const content =
-        version.files && Object.hasOwn(version.files, decoded) ? version.files[decoded] : undefined;
-      if (content === undefined) {
-        throw new McpError(
-          RESOURCE_NOT_FOUND_CODE,
-          `"${decoded}" is not a file in this bundle. Files: ${Object.keys(version.files ?? {}).join(', ') || 'none'}.`,
-          { uri },
-        );
-      }
-      return {
-        contents: [{ uri, mimeType: 'text/plain', text: content }],
-      };
-    }
-    const text = version.files
-      ? Object.entries(version.files)
-          .map(([path, value]) => `// curio:file ${path}\n${value}`)
-          .join('\n\n')
-      : version.content ?? '';
-    return {
-      contents: [{ uri, mimeType: version.type, text }],
-    };
   });
 
   return () => {

@@ -702,6 +702,11 @@ export class Broker {
     };
   }
 
+  /** Current token-revocation listener count (diagnostics and scoped tests). */
+  get tokenRevocationListenerCount(): number {
+    return this.tokenRevocationListeners.size;
+  }
+
   /** Subscribe an active CollabService room to remote Yjs updates and version commits. */
   subscribeCollab(artifactId: string, listener: CollabRoomListener): { unsubscribe: () => void } {
     let bucket = this.collabListeners.get(artifactId);

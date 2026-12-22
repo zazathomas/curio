@@ -25,6 +25,11 @@ export class ReadinessGate {
     return this.draining;
   }
 
+  /** Current drain-listener count (diagnostics and scoped tests). */
+  get listenerCount(): number {
+    return this.drainListeners.size;
+  }
+
   setDraining(value: boolean): void {
     if (this.draining === value) return;
     this.draining = value;

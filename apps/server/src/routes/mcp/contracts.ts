@@ -25,6 +25,9 @@ import type { HandoffService } from '../../services/handoff.js';
 import type { InspectionService } from '../../services/inspection.js';
 import type { Logger } from '../../logger.js';
 
+/** Server identity reported on `initialize` (legacy) and `server/discover` (modern). */
+export const MCP_SERVER_INFO = { name: 'curio', version: '1.0.0' } as const;
+
 export interface McpDeps {
   config: AppConfig;
   repo: Repo;
@@ -85,6 +88,8 @@ export interface ToolContext {
   appHost: boolean;
   /** JSON-RPC request id, used to size byte-bounded responses exactly. */
   requestId: string | number;
+  /** True on the 2026-07-28 era, whose wire result adds `resultType` and `_meta` serverInfo. */
+  modern?: boolean | undefined;
 }
 
 export type ToolHandler = (ctx: ToolContext, args: Record<string, unknown>) => Promise<McpToolResult>;

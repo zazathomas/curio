@@ -1,6 +1,6 @@
 # Connecting Agents & MCP Hosts
 
-Curio exposes a **Streamable HTTP MCP endpoint** at `${BASE_URL}/mcp` (with built-in **OAuth 2.1** discovery + dynamic client registration) plus a Node 18+ **stdio connector & human CLI** (`npx -y curio-mcp`). Every MCP host shares the same tools, `curio://` resources, resource subscriptions, and scoped credentials. Both transports pass one shared parity suite; session recovery, bounded messaging and known limits are documented in [MCP Transport](mcp-transport.md).
+Curio exposes a **Streamable HTTP MCP endpoint** at `${BASE_URL}/mcp` (with built-in **OAuth 2.1** discovery + dynamic client registration) plus a Node 18+ **stdio connector & human CLI** (`npx -y curio-mcp`). Every MCP host shares the same tools, `curio://` resources, resource subscriptions, and scoped credentials. Both transports pass one shared parity suite. `/mcp` serves two protocol eras: Curio classifies each request, so 2025-era clients use `initialize` and a per-replica session, while 2026-07-28 clients send per-request envelopes with no session. Only 2025-era sessions need sticky routing across replicas. Session recovery, bounded messaging and known limits are documented in [MCP Transport](mcp-transport.md).
 
 Using ChatGPT or Claude in a browser? Follow the [web connector and skill setup guide](web-connectors.md).
 
@@ -48,7 +48,8 @@ Tools whose required scope is missing from the calling credential are **omitted 
 ## Choose an Authentication Method
 
 1. **Native MCP OAuth 2.1 (recommended — no static secret):**
-   - Point any OAuth-capable MCP host directly at `${BASE_URL}/mcp`. Curio advertises `/.well-known/oauth-protected-resource`, `/.well-known/oauth-authorization-server`, and `POST /oauth/register`, and issues rotating 15-minute access tokens + refresh tokens.
+   - Point any OAuth-capable MCP host directly at `${BASE_URL}/mcp`. Curio advertises `/.well-known/oauth-protected-resource`, `/.well-known/oauth-protected-resource/mcp`, `/.well-known/oauth-authorization-server`, and `POST /oauth/register`, and issues rotating 15-minute access tokens + refresh tokens.
+   - A `/mcp` `401` carries a `WWW-Authenticate` challenge with `resource_metadata` pointing at `/.well-known/oauth-protected-resource/mcp` and the default scope `curio:read curio:write curio:export`. Hosts that follow the challenge ask for read, write and export; `curio:comment`, `curio:share`, `curio:delete` and other opt-in scopes need an explicit `scope` setting in the host's OAuth config.
    - To customize scopes, pass a space-separated `scope` string in your host's OAuth config (examples below).
 2. **Scoped Personal API Token (works in every host & stdio proxy):**
    - Open **Curio → Settings → API tokens → Create token**, check the exact scopes you want, and export `CURIO_TOKEN="curio_..."`.
@@ -337,7 +338,7 @@ The published `curio-mcp@1.0.0` supports CLI login, but its stdio proxy requires
 
 `curio-mcp doctor [--url <url>] [--json]` checks the connection before an agent run:
 
-- it probes `GET /api/v1/me`, MCP `initialize`, and `tools/list` with a 5 s deadline per probe;
+- it probes `GET /api/v1/me`, MCP `initialize`, `tools/list`, and `server/discover` with a 5 s deadline per probe, and reports the server's supported protocol versions (a server without `server/discover` is a normal `ok` older server);
 - it is read-only — no artifact is created, updated, shared or mutated;
 - diagnostics go to the command output, never the MCP protocol stream, and bearer tokens, API tokens, JWTs and token-like fields are redacted;
 - a `--json` report is `{ "ok": boolean, "checks": [{ "name", "level": "ok" | "warn" | "error", "detail" }] }`; warnings (for example a missing recommended scope) still exit `0`, while any `error` exits `1`.
@@ -599,5 +600,5 @@ Each pin reports `pinned_version`, `status` (`current` or `changed`), `pinned_ve
 
 ## Human Confirmations (`HL-2`) & Proposal Lock
 
-- **`HL-2`**: Agent calls to `curio_share` (under policy `all` / `external` / `agent_share_lock`), enabling public links, deleting an artifact with other grantees, or adding privileged capabilities to a shared artifact return `status: "pending_confirmation"` with a `confirmation_url` and `code`. Hosts supporting MCP elicitation prompt inline; otherwise the user opens the URL in Curio to approve or deny.
+- **`HL-2`**: Agent calls to `curio_share` (under policy `all` / `external` / `agent_share_lock`), enabling public links, deleting an artifact with other grantees, or adding privileged capabilities to a shared artifact return `status: "pending_confirmation"` with a `confirmation_url` and `code`. Hosts supporting MCP elicitation prompt inline; otherwise the user opens the URL in Curio to approve or deny. On the MCP 2026-07-28 era, a permitted host declaring form elicitation receives `input_required` with the same prompt and a signed single-use `requestState` (10 minutes, bound to the user, credential, tool, arguments and pending action); the retry re-runs the normal authorization and confirmation path, executes only the still-matching open action, and otherwise falls back to the confirmation URL. Calls with `idempotency_key`, missing capability, a host outside `ELICITATION_CLIENT_ALLOWLIST`, or a tool that writes before its gate keep the URL/email fallback.
 - **`agent_proposal_lock`**: Owners and co-owners can toggle **Require proposals for edits** in the Share dialog. While enabled, non-owner human editors and agent `curio_patch` / `curio_update` calls automatically stage an edit proposal instead of mutating `current_version`, and only a signed-in owner or co-owner can merge it. When disabled (the default), editors and agents with edit permission publish directly.

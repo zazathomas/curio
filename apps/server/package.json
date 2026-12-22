@@ -15,6 +15,7 @@
     "@curio/shared": "workspace:*",
     "@hono/node-server": "^1.14.0",
     "@modelcontextprotocol/sdk": "^1.20.0",
+    "@modelcontextprotocol/server": "2.6.0",
     "better-sqlite3": "^13.2.0",
     "diff": "^8.0.4",
     "docx": "^9.16.1",
@@ -43,6 +44,7 @@
     "zod": "^3.25.0"
   },
   "devDependencies": {
+    "@modelcontextprotocol/client": "2.6.0",
     "@types/better-sqlite3": "^7.6.13",
     "@types/diff": "^7.0.2",
     "@types/markdown-it": "^14.2.0",

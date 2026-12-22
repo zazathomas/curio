@@ -38,6 +38,7 @@ import {
   unprocessable,
   versionConflict,
 } from '../errors.js';
+import { proposalReviewPath } from '../proposalLinks.js';
 import { assertCan, loadVersion, resolveAccess, type Access } from '../sharing.js';
 import { emitPublished, indexBacklinks, type ArtifactContext } from './context.js';
 import { buildDiff } from './reads.js';
@@ -373,7 +374,7 @@ export class ArtifactMutations {
     return {
       status: 'proposal_created',
       proposal_id: routed.proposalId,
-      proposal_url: `${this.ctx.baseUrl}/a/${artifact.slug}?proposals=1`,
+      proposal_url: `${this.ctx.baseUrl}${proposalReviewPath(artifact.slug, routed.proposalId)}`,
       base_version: routed.baseVersion,
       slug: artifact.slug,
       url: artifactUrl(this.ctx.baseUrl, artifact.slug),

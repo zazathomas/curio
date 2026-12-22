@@ -19,7 +19,22 @@
  * Node 18+ only: WHATWG `fetch`, `AbortController` and `TextDecoder` are the whole runtime
  * surface. That is why this module does not use the SDK client transport (see
  * `docs/mcp-transport.md` for the recorded evaluation).
+ *
+ * A message whose `params._meta` carries `io.modelcontextprotocol/protocolVersion` is a
+ * 2026-07-28 per-request message: it is sent as its own POST with the spec's standard
+ * headers, no MCP session, no initialize handshake, no standalone GET stream and no session
+ * recovery. Legacy (2025-era) traffic keeps its existing code path unchanged.
  */
+
+import {
+  encodeMcpHeaderValue,
+  envelopeClientName,
+  isModernMessage,
+  isRecord,
+  isSafeHeaderValue,
+  mcpNameValue,
+  modernProtocolVersionClaim,
+} from './protocol.js';
 
 export interface JsonRpcMessage {
   jsonrpc?: string;
@@ -58,16 +73,19 @@ export class TransportUncertainError extends Error {
   override name = 'TransportUncertainError';
 }
 
-/** Curio answered with a non-JSON-RPC HTTP error (401, 404, 5xx, proxy error page). */
+/** Curio answered with a non-JSON-RPC HTTP error (401, 404, 429/503, 5xx, proxy error page). */
 export class TransportHttpError extends Error {
   override name = 'TransportHttpError';
   readonly status: number;
   readonly bodyText: string;
+  readonly retryAfter: string | undefined;
 
-  constructor(status: number, bodyText: string, message?: string) {
-    super(message ?? `Curio returned HTTP ${status}${bodyText ? `: ${bodyText.slice(0, 300)}` : ''}`);
+  constructor(status: number, bodyText: string, retryAfter?: string, message?: string) {
+    const retryHint = retryAfter !== undefined ? ` (Retry-After: ${retryAfter})` : '';
+    super(message ?? `Curio returned HTTP ${status}${retryHint}${bodyText ? `: ${bodyText.slice(0, 300)}` : ''}`);
     this.status = status;
     this.bodyText = bodyText;
+    this.retryAfter = retryAfter;
   }
 }
 
@@ -298,6 +316,12 @@ export interface StreamableHttpTransportOptions {
   diagnostic?: (message: string) => void;
   /** Path handed to `authorizedFetch`; defaults to `/mcp`. */
   path?: string;
+  /**
+   * Fixed `X-Curio-Client` identity for modern per-request headers (the validated
+   * `CURIO_CLIENT_NAME` override). Without it each modern request uses its own envelope
+   * `clientInfo.name`, never a value from another request.
+   */
+  clientName?: string | undefined;
   maxOutstandingServerRequests?: number;
   standaloneRetryDelayMs?: number;
   /** Upper bound on the backoff between event-stream reconnect attempts. */
@@ -337,6 +361,8 @@ export class StreamableHttpTransport {
   private readonly fetchImpl: typeof fetch;
   private readonly path: string;
   private readonly headers: Record<string, string>;
+  /** Constructor headers, kept immutable for modern per-request headers (no legacy leak). */
+  private readonly baseHeaders: Record<string, string>;
   private session: string | null = null;
   private protocolVersion: string | null = null;
   private initializeParams: Record<string, unknown> | null = null;
@@ -367,6 +393,7 @@ export class StreamableHttpTransport {
     this.fetchImpl = options.fetchImpl ?? fetch;
     this.path = options.path ?? '/mcp';
     this.headers = { ...(options.headers ?? {}) };
+    this.baseHeaders = { ...(options.headers ?? {}) };
   }
 
   /** Current MCP session id (`null` before `initialize` succeeds or after close). */
@@ -408,6 +435,10 @@ export class StreamableHttpTransport {
    */
   async send(message: JsonRpcMessage, options: TransportSendOptions = {}): Promise<void> {
     if (this.closed) throw new TransportClosedError('The Curio MCP transport is closed.');
+    if (isModernMessage(message)) {
+      await this.sendModern(message, options);
+      return;
+    }
     if (this.recovery) await this.recovery.catch(() => undefined);
     if (message.method === 'initialize') {
       this.initializeParams = message.params ?? {};
@@ -438,6 +469,298 @@ export class StreamableHttpTransport {
       if (tracked && !tracked.settled) this.pendingClient.delete(tracked.key);
     }
     if (this.streamRequested) await this.startStandaloneStream();
+  }
+
+  /**
+   * 2026-07-28 per-request POST: headers derived from the host's own envelope, no session, no
+   * recovery and no replay. The only automatic retry is the authorizedFetch 401 refresh that
+   * happens inside one `performFetch` call (the server refused before executing).
+   */
+  private async sendModern(message: JsonRpcMessage, options: TransportSendOptions): Promise<void> {
+    const method = message.method;
+    const requestId = message.id;
+    const isRequest = typeof requestId === 'string' || typeof requestId === 'number';
+    if (typeof method !== 'string') {
+      if (isRequest) {
+        await this.deliverModernLocalError(
+          requestId,
+          -32600,
+          'Invalid Request: a modern MCP message must be a request or notification with a method.',
+        );
+      }
+      return;
+    }
+    const built = this.modernHeaders(message, method);
+    if ('error' in built) {
+      if (isRequest) {
+        await this.deliverModernLocalError(requestId, -32020, built.error);
+      } else {
+        this.options.diagnostic?.(built.error);
+      }
+      return;
+    }
+
+    const isListen = method === 'subscriptions/listen';
+    const controller = new AbortController();
+    const callerSignal = options.signal;
+    let callerAborted = false;
+    const onCallerAbort = (): void => {
+      callerAborted = true;
+      controller.abort(callerSignal?.reason);
+    };
+    if (callerSignal?.aborted) {
+      callerAborted = true;
+      controller.abort(callerSignal.reason);
+    } else {
+      callerSignal?.addEventListener('abort', onCallerAbort, { once: true });
+    }
+    let timedOut = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    if (!isListen) {
+      const timeoutMs = this.options.requestTimeoutMs ?? 120_000;
+      timer = setTimeout(() => {
+        timedOut = true;
+        controller.abort();
+      }, timeoutMs);
+      timer.unref?.();
+    }
+
+    try {
+      let response: Response;
+      try {
+        response = await this.performFetch({
+          method: 'POST',
+          headers: built.headers,
+          body: JSON.stringify(message),
+          signal: controller.signal,
+        });
+      } catch (error) {
+        if (callerAborted) throw error;
+        // A refresh/credential failure already carries actionable login guidance; do not bury
+        // it under an uncertain-outcome message (the server refused before executing).
+        if (error instanceof Error && /curio-mcp login|not signed in|session expired/i.test(error.message)) {
+          throw error;
+        }
+        const reason = timedOut
+          ? `the request timed out after ${this.options.requestTimeoutMs ?? 120_000} ms`
+          : describeError(error);
+        throw modernRequestUncertain(method, reason, error);
+      }
+      await this.handleModernResponse(response, message, method, isRequest, controller.signal);
+    } catch (error) {
+      if (callerAborted) throw error;
+      if (
+        error instanceof TransportUncertainError ||
+        error instanceof TransportHttpError ||
+        error instanceof TransportClosedError
+      ) {
+        throw error;
+      }
+      const reason = timedOut
+        ? `the request timed out after ${this.options.requestTimeoutMs ?? 120_000} ms`
+        : describeError(error);
+      throw modernRequestUncertain(method, reason, error);
+    } finally {
+      if (timer !== undefined) clearTimeout(timer);
+      callerSignal?.removeEventListener('abort', onCallerAbort);
+    }
+  }
+
+  private modernHeaders(
+    message: JsonRpcMessage,
+    method: string,
+  ): { headers: Record<string, string> } | { error: string } {
+    const headers: Record<string, string> = {};
+    for (const [name, value] of Object.entries(this.baseHeaders)) headers[name.toLowerCase()] = value;
+    for (const reserved of [
+      'accept',
+      'content-type',
+      'mcp-session-id',
+      'mcp-protocol-version',
+      'mcp-method',
+      'mcp-name',
+      'x-curio-client',
+    ]) {
+      delete headers[reserved];
+    }
+    headers['content-type'] = 'application/json';
+    headers.accept = 'application/json, text/event-stream';
+    const version = modernProtocolVersionClaim(message);
+    if (version !== null) {
+      if (!isSafeHeaderValue(version)) {
+        return { error: 'MCP-Protocol-Version header value contains invalid characters.' };
+      }
+      headers['mcp-protocol-version'] = version;
+    }
+    if (!isSafeHeaderValue(method)) {
+      return { error: 'Mcp-Method header value contains invalid characters.' };
+    }
+    headers['mcp-method'] = method;
+    const name = mcpNameValue(method, message.params);
+    if (name !== undefined) headers['mcp-name'] = encodeMcpHeaderValue(name);
+    const fixedName = this.options.clientName;
+    let clientName: string | null = null;
+    if (typeof fixedName === 'string' && isSafeHeaderValue(fixedName)) {
+      clientName = fixedName;
+    } else {
+      const fromEnvelope = envelopeClientName(message);
+      if (fromEnvelope !== null && isSafeHeaderValue(fromEnvelope)) clientName = fromEnvelope;
+    }
+    if (clientName !== null) headers['x-curio-client'] = clientName;
+    return { headers };
+  }
+
+  private async handleModernResponse(
+    response: Response,
+    message: JsonRpcMessage,
+    method: string,
+    isRequest: boolean,
+    signal: AbortSignal,
+  ): Promise<void> {
+    const requestId = isRequest ? message.id : undefined;
+    const retryAfter = response.headers.get('retry-after') ?? undefined;
+    if (response.status === 401) {
+      throw new TransportHttpError(401, await readBodyText(response), retryAfter);
+    }
+    if (!response.ok) {
+      const text = await readBodyText(response);
+      if (
+        isRequest &&
+        (response.status === 400 ||
+          response.status === 404 ||
+          response.status === 429 ||
+          response.status === 503)
+      ) {
+        const rpc = parseJsonRpcErrorResponse(text);
+        if (rpc !== null) {
+          await this.deliverModernErrorBody(rpc, requestId);
+          return;
+        }
+      }
+      throw new TransportHttpError(response.status, text, retryAfter);
+    }
+    if (response.status === 202 || response.status === 204) {
+      await discardBody(response);
+      if (isRequest) throw missingModernReply(method);
+      return;
+    }
+    const contentType = response.headers.get('content-type') ?? '';
+    if (contentType.includes('text/event-stream')) {
+      const answered = await this.consumeModernSse(response, signal, requestId);
+      if (isRequest && !answered) throw missingModernReply(method);
+      return;
+    }
+    const text = await response.text().catch((error: unknown) => {
+      if (signal.aborted) throw error;
+      throw missingModernReply(method);
+    });
+    if (contentType.includes('application/json') && text.trim().length > 0) {
+      let payload: unknown;
+      try {
+        payload = JSON.parse(text);
+      } catch {
+        throw missingModernReply(method);
+      }
+      const answered = await this.deliverModernPayload(payload, requestId);
+      if (isRequest && !answered) throw missingModernReply(method);
+      return;
+    }
+    if (!contentType.includes('application/json') && text.trim().length > 0) {
+      this.options.diagnostic?.(`Ignoring a non-JSON response from Curio (HTTP ${response.status}).`);
+    }
+    if (isRequest) throw missingModernReply(method);
+  }
+
+  private async deliverModernErrorBody(
+    rpc: JsonRpcMessage,
+    requestId: JsonRpcMessage['id'] | undefined,
+  ): Promise<void> {
+    if (requestId === undefined) {
+      this.options.diagnostic?.('Curio answered a modern notification with a JSON-RPC error.');
+      return;
+    }
+    // Modern error bodies (matching id, -32020/-32021/-32022/-32601/-32602) pass through
+    // with their data intact; an older server's id-null error gains the request's own id so
+    // an automatically negotiating host falls back to initialize immediately.
+    await this.options.deliver({
+      jsonrpc: '2.0',
+      id: rpc.id === requestId ? rpc.id : requestId,
+      error: rpc.error,
+    });
+  }
+
+  private async deliverModernLocalError(
+    id: JsonRpcMessage['id'],
+    code: number,
+    message: string,
+  ): Promise<void> {
+    await this.options.deliver({ jsonrpc: '2.0', id, error: { code, message } });
+  }
+
+  private async consumeModernSse(
+    response: Response,
+    signal: AbortSignal,
+    expectedId: JsonRpcMessage['id'] | undefined,
+  ): Promise<boolean> {
+    const reader = response.body?.getReader();
+    if (!reader) return false;
+    const decoder = new TextDecoder();
+    const events: string[] = [];
+    const parser = createSseParser(({ data }) => events.push(data));
+    let answered = false;
+    try {
+      for (;;) {
+        if (signal.aborted) throw abortReason(signal);
+        const { done, value } = await reader.read();
+        if (signal.aborted) throw abortReason(signal);
+        parser.push(decoder.decode(value, { stream: !done }));
+        if (done) parser.end();
+        for (const event of events) {
+          if (signal.aborted) throw abortReason(signal);
+          if (!event.trim()) continue;
+          let payload: unknown;
+          try {
+            payload = JSON.parse(event);
+          } catch {
+            this.options.diagnostic?.('Ignoring an unparseable event from a Curio event stream.');
+            continue;
+          }
+          if (await this.deliverModernPayload(payload, expectedId)) answered = true;
+          if (answered) return true;
+        }
+        events.length = 0;
+        if (done) break;
+      }
+      return answered;
+    } catch (error) {
+      if (signal.aborted) throw error;
+      throw new TransportUncertainError(
+        `The Curio response stream ended unexpectedly: ${describeError(error)}. The request may already have been applied.`,
+        { cause: error },
+      );
+    } finally {
+      await reader.cancel().catch(() => undefined);
+    }
+  }
+
+  private async deliverModernPayload(
+    payload: unknown,
+    expectedId: JsonRpcMessage['id'] | undefined,
+  ): Promise<boolean> {
+    if (Array.isArray(payload)) {
+      let answered = false;
+      for (const item of payload) {
+        if (await this.deliverModernPayload(item, expectedId)) answered = true;
+      }
+      return answered;
+    }
+    if (!isJsonRpcMessageValue(payload)) return false;
+    if (payload.method === undefined) {
+      if (expectedId === undefined || expectedId === null) return false;
+      if (payload.id !== expectedId) return false;
+    }
+    await this.options.deliver(payload);
+    return payload.method === undefined;
   }
 
   /** Close the transport and end the server-side session (best effort). */
@@ -1115,6 +1438,76 @@ function isDefinitiveAuthFailure(error: unknown): boolean {
 
 function missingReply(): TransportUncertainError {
   return new TransportUncertainError('Missing terminal JSON-RPC response. The request may already have been applied; it was not retried.');
+}
+
+function missingModernReply(method: string): TransportUncertainError {
+  return new TransportUncertainError(
+    `Curio returned no terminal JSON-RPC response for ${method}. The request may already have been applied; it was not retried.`,
+  );
+}
+
+function modernRequestUncertain(method: string, reason: string, cause: unknown): TransportUncertainError {
+  return new TransportUncertainError(
+    `Curio did not answer ${method}: ${reason}. The request may already have been applied, so it was not retried automatically.`,
+    cause !== undefined ? { cause } : undefined,
+  );
+}
+
+function abortReason(signal: AbortSignal): Error {
+  const reason: unknown = signal.reason;
+  if (reason instanceof Error) return reason;
+  const error = new Error('The operation was aborted.');
+  error.name = 'AbortError';
+  return error;
+}
+
+function isJsonRpcMessageValue(value: unknown): value is JsonRpcMessage {
+  if (!isRecord(value) || value.jsonrpc !== '2.0') return false;
+  const method = value.method;
+  if (method !== undefined && typeof method !== 'string') return false;
+  const id = value.id;
+  if (id !== undefined && id !== null && typeof id !== 'number' && typeof id !== 'string') return false;
+  if (method === undefined) {
+    const hasResult = Object.hasOwn(value, 'result');
+    const hasError = Object.hasOwn(value, 'error');
+    if (hasResult === hasError) return false;
+    if (hasError) {
+      const error = value.error;
+      if (
+        !isRecord(error) ||
+        typeof error.code !== 'number' ||
+        !Number.isInteger(error.code) ||
+        typeof error.message !== 'string'
+      ) {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
+/** Parse a JSON-RPC error response body (validated) preserving its error object and data. */
+function parseJsonRpcErrorResponse(text: string): JsonRpcMessage | null {
+  if (text.trim().length === 0) return null;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    return null;
+  }
+  if (!isRecord(parsed) || parsed.jsonrpc !== '2.0') return null;
+  const id = parsed.id;
+  if (id !== undefined && id !== null && typeof id !== 'number' && typeof id !== 'string') return null;
+  const error = parsed.error;
+  if (
+    !isRecord(error) ||
+    typeof error.code !== 'number' ||
+    !Number.isInteger(error.code) ||
+    typeof error.message !== 'string'
+  ) {
+    return null;
+  }
+  return { jsonrpc: '2.0', id: id ?? null, error };
 }
 function describeError(error: unknown): string {
   return error instanceof Error ? error.message : String(error);

@@ -1,5 +1,5 @@
 import { expect, test, type Page } from '@playwright/test';
-import { createArtifact, signIn } from './helpers';
+import { APP_ORIGIN, createArtifact, signIn } from './helpers';
 
 /**
  * Browser verification for the error surfaces: the React ErrorPage stage inside the web shell and
@@ -111,6 +111,60 @@ test.describe('error pages in the browser', () => {
       await expect(stage).not.toContainText('Secret Roadmap');
       await expect(stage).not.toContainText(secret.slug);
     }
+  });
+
+  test('a pruned historical version explains the retention window instead of showing the generic 404', async ({ page, context }) => {
+    await signIn(context, 'error-expired-version@example.com');
+    const artifact = await createArtifact(context.request, {
+      title: 'Retention window notes',
+      type: 'text/markdown',
+      content: '# Version 1\n\nFIRST-CONTENT\n',
+    });
+
+    // Publishing six more versions pushes v1 out of the default five-version window.
+    for (let parent = 1; parent <= 6; parent += 1) {
+      const response = await context.request.put(`/api/v1/artifacts/${artifact.slug}`, {
+        headers: { origin: APP_ORIGIN },
+        data: {
+          content: `# Version ${parent + 1}\n\nCURRENT-CONTENT v${parent + 1}\n`,
+          parent_version: parent,
+          change_note: `Publish v${parent + 1}`,
+        },
+      });
+      expect(response.status(), await response.text()).toBe(200);
+    }
+
+    await page.setViewportSize({ width: 390, height: 844 });
+    await page.goto(`/a/${artifact.slug}/v/1`);
+    const expired = page.getByTestId('expired-version-page');
+    await expect(expired).toBeVisible();
+    await expect(expired).toHaveAttribute('role', 'region');
+    await expect(expired.getByRole('heading', { level: 1, name: 'Version 1 is no longer available' })).toBeVisible();
+    await expect(expired).toContainText(
+      'Curio keeps the 5 most recent versions of this artifact. Version 1 has been removed. The current version is v7.',
+    );
+    await expect(expired).not.toContainText('Retention window notes');
+    await expect(page.getByTestId('curio-error-page')).toHaveCount(0);
+    await expect(expired.getByRole('link', { name: 'Open v7' })).toHaveAttribute('href', `/a/${artifact.slug}`);
+    await expect(expired.getByRole('link', { name: 'Version history' })).toHaveAttribute(
+      'href',
+      `/a/${artifact.slug}/history`,
+    );
+    await expect(expired.getByRole('link', { name: 'Library' })).toHaveAttribute('href', '/');
+    const overflow = await page.evaluate(
+      () => document.documentElement.scrollWidth - document.documentElement.clientWidth,
+    );
+    expect(overflow, 'expired-version page should not scroll horizontally at 390px').toBeLessThanOrEqual(0);
+
+    await expired.getByRole('link', { name: 'Open v7' }).click();
+    await expect(page).toHaveURL(new RegExp(`/a/${artifact.slug}$`));
+    await expect(page.getByTestId('markdown-readonly-viewer')).toContainText('CURRENT-CONTENT v7');
+
+    await page.goto(`/a/${artifact.slug}/v/99`);
+    const generic = page.getByTestId('curio-error-page');
+    await expect(generic).toHaveAttribute('data-error-status', '404');
+    await expect(page.getByTestId('expired-version-page')).toHaveCount(0);
+    await expect(generic).not.toContainText('is no longer available');
   });
 
   test('core error states render the right page and recovery action', async ({ page, context }) => {

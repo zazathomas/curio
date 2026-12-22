@@ -15,6 +15,7 @@ Curio supports pluggable authentication behind one internal `users` table (keyed
   - [`gateway-assertion` Adapter (Aperture, Envoy Gateway, Cloudflare Access)](#gateway-assertion-adapter-aperture-cloudflare-access-pomerium-ai-webuis)
   - [Custom External ESM Plugin](#custom-external-esm-plugin)
   - [Plugin Security Invariants](#plugin-security-invariants)
+- [OAuth 2.1 for MCP Clients](#oauth-21-for-mcp-clients)
 - [Invite Delivery: Magic Link or SSO Notice](#invite-delivery-magic-link-or-sso-notice)
 - [Email Aliases & SCIM 2.0 Provisioning](#email-aliases--scim-20-provisioning)
 
@@ -281,6 +282,28 @@ export default {
 - **Zero-SMTP grant activation**: Pending email grants auto-activate on the grantee's first authenticated plugin request.
 - **`RENDER_ORIGIN` isolation**: `RENDER_ORIGIN` stays completely outside plugin auth and continues using short-lived HMAC render tokens.
 - **Live WebSocket co-editing (`/ws/collab/:slug`)**: Authenticates via the active plugin using the real TCP socket peer and strict `Origin === BASE_URL` (query tokens are ignored). Upstream gateways (Aperture, Envoy Gateway, Tailscale) must proxy `Upgrade: websocket` and preserve `Origin` alongside the identity header or JWT.
+
+---
+
+## OAuth 2.1 for MCP Clients
+
+MCP hosts authenticate to `${BASE_URL}/mcp` through Curio's built-in OAuth 2.1 server: discovery at `/.well-known/oauth-protected-resource` (and `/mcp`), `/.well-known/oauth-authorization-server`, dynamic client registration (`POST /oauth/register`), authorization code + PKCE S256, the device grant, and rotating refresh tokens. Dynamic registration is always available and works without any outbound network calls.
+
+### Client ID Metadata Documents (CIMD)
+
+MCP hosts that present a `client_id` URL (Claude Code and other MCP 2026-07-28 clients) are supported only when `OAUTH_CLIENT_METADATA_ENABLED=true`. The setting defaults to `false` on purpose: Curio promises no outbound HTTP calls unless configured, and an egress-blocked server that advertised CIMD would fail sign-in that works today through dynamic registration. When enabled, the authorization-server metadata advertises `client_id_metadata_document_supported: true`; dynamic registration is unchanged in both modes.
+
+When enabled, Curio fetches a document only from `GET` or `POST /oauth/authorize` for an already signed-in human, never from the token endpoint or an anonymous request. The `client_id` URL must be `https://` with a path beyond `/`, at most 2048 characters, with no fragment, userinfo, dot segments or port component, and is kept and compared as the exact original string. The host is resolved once; any resolved address that is not public unicast is refused (loopback, private, CGNAT, link-local, ULA, multicast, unspecified, reserved, benchmarking, documentation, IPv4-mapped/compatible, NAT64, 6to4 embedding a non-public IPv4). IP-literal hosts are refused. Curio connects to the validated address with a pinned lookup and normal SNI/certificate checks, so DNS rebinding cannot win; redirects, cookies, credentials and proxies are not used, the whole request has a 5 s deadline, the body is capped at 16 KiB while streaming, only `200` with `application/json` is accepted, and every failure returns one uniform error to the browser. The response body is never logged or returned.
+
+The document must repeat the exact `client_id` string, carry a required `client_name` (trimmed, control and bidi characters removed, capped at 100 characters), list 1–20 `redirect_uris` that pass the same rules as dynamic registration, omit `client_secret`, use `token_endpoint_auth_method` absent or `none`, and if present include `authorization_code` in `grant_types` and `code` in `response_types`. Unknown fields and URLs such as `logo_uri` are ignored and never fetched or rendered.
+
+Lookups are rate-limited to 10 per minute per user with a uniform `429`, single-flighted per URL, and cached in memory for at most 100 documents. `Cache-Control: max-age` is honoured clamped to 5 minutes – 24 hours; `no-store` (and `no-cache`) is not cached; failures are never cached. The consent page shows the escaped `client_id` host as the verified part, labels the name self-reported, and — for loopback `redirect_uri`s — warns that any program on this computer could be asking.
+
+The validated client is persisted into `oauth_clients` (with `id` equal to the exact URL) only when the user approves; a denial leaves no row. The approval is audited as `oauth.client_metadata_approved` with the `client_id` host and name only. `POST /oauth/authorize` re-resolves the document and re-validates `redirect_uri` instead of trusting the form, and a document changed later does not affect already issued refresh tokens. Redirect matching stays exact for registered clients; CIMD clients additionally allow the RFC 8252 loopback exception: for `http://` with host `127.0.0.1`, `[::1]` or `localhost`, the port may differ when scheme, host, path and query are identical.
+
+### RFC 9207 issuer identification
+
+The authorization-server metadata advertises `authorization_response_iss_parameter_supported: true`, and every authorization response redirect — success, `access_denied` and other errors — carries `iss=<issuer>` (`BASE_URL`). `curio-mcp login` accepts the extra parameter in its loopback callback.
 
 ---
 

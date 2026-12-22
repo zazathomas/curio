@@ -47,6 +47,11 @@ function canonicalPendingPayload(value: unknown): string {
   return JSON.stringify(canonicalize(value));
 }
 
+/** Canonical JSON used for HL-2 payload equality; also binds inline approval state to arguments. */
+export function canonicalConfirmationJson(value: unknown): string {
+  return canonicalPendingPayload(value);
+}
+
 function canonicalize(value: unknown): CanonicalJson {
   if (Array.isArray(value)) {
     const items = value.map((item) => canonicalize(item));
@@ -98,6 +103,8 @@ export interface PendingGate {
   preflight?: (request: PendingRequest) => Promise<boolean>;
   stage?: (request: PendingRequest, tx: Repo) => Promise<PendingDecision | null>;
   resume?: (request: PendingRequest, pending: PendingDecision) => Promise<PendingDecision | null>;
+  /** True while a modern multi-round-trip call is re-applying a verified inline answer. */
+  resumingInline?: () => boolean;
 }
 
 export interface ConfirmationServiceDeps {
@@ -118,7 +125,10 @@ export interface ElicitationRequest {
   message: string;
   requestedSchema: {
     type: 'object';
-    properties: Record<string, unknown>;
+    properties: Record<
+      string,
+      { type: 'string'; enum?: string[]; description?: string }
+    >;
     required?: string[];
   };
 }
@@ -129,6 +139,36 @@ export interface ElicitationResult {
 }
 
 export type Elicitor = (request: ElicitationRequest) => Promise<ElicitationResult>;
+
+/** Modern 2026-07-28 multi-round-trip confirmation context (AI-9). */
+export type ModernApprovalOutcome = 'approved' | 'denied' | 'fallback';
+
+export type ModernApprovalContext =
+  | { mode: 'suspend' }
+  | {
+      mode: 'resume';
+      pendingId: string;
+      /** When the first round issued the prompt (ms epoch), for response_ms. */
+      issuedAt: number;
+      outcome: ModernApprovalOutcome;
+    };
+
+export interface ConfirmationSuspension {
+  request: PendingRequest;
+  pending: PendingDecision;
+  elicitation: ElicitationRequest;
+}
+
+/**
+ * Unwinds a modern tool call that suspended on a queued HL-2 confirmation so the MCP
+ * handler can answer `input_required` instead of treating the call as a tool error.
+ */
+export class ConfirmationSuspendedError extends Error {
+  constructor(readonly suspension: ConfirmationSuspension) {
+    super('confirmation_suspended');
+    this.name = 'ConfirmationSuspendedError';
+  }
+}
 
 export interface PendingActionView {
   id: string;
@@ -193,6 +233,9 @@ export class ConfirmationService {
   /** Request-scoped elicitor, set by the MCP tool handler when the client supports it. */
   private readonly elicitorStorage = new AsyncLocalStorage<Elicitor>();
 
+  /** Request-scoped modern inline approval context (suspend on round 1, resume on retry). */
+  private readonly modernApprovalStorage = new AsyncLocalStorage<ModernApprovalContext>();
+
   /**
    * Decisions that reused an already-open action. Only the request that queued a row audits,
    * prompts and mails it, so `resume` and the inline prompt must not repeat that work.
@@ -202,6 +245,11 @@ export class ConfirmationService {
   /** Run one MCP tool call with inline elicitation available to the HL-2 gate. */
   runWithElicitor<T>(elicitor: Elicitor, fn: () => Promise<T>): Promise<T> {
     return this.elicitorStorage.run(elicitor, fn);
+  }
+
+  /** Run one modern MCP tool call with multi-round-trip confirmation available to the gate. */
+  runWithModernApproval<T>(context: ModernApprovalContext, fn: () => Promise<T>): Promise<T> {
+    return this.modernApprovalStorage.run(context, fn);
   }
 
   constructor(private readonly deps: ConfirmationServiceDeps) {}
@@ -226,28 +274,46 @@ export class ConfirmationService {
   gate: PendingGate = Object.assign(
     async (request: PendingRequest): Promise<PendingDecision | null> => {
       if (request.actor.via !== 'agent') return null;
+      const modern = this.modernApprovalStorage.getStore();
+      if (modern?.mode === 'resume') return this.resumeModernInline(request, modern);
       if (!(await this.confirmationRequired(request))) return null;
 
       // AI-9: ask inline first when the MCP client supports elicitation. The queued action is
       // still recorded, then resolved with the inline decision.
       const elicitor = this.elicitorStorage.getStore();
-      const hostMayElicit = this.hostMayElicit(request);
-      if (elicitor && !hostMayElicit) {
-        // O-17: this host is not trusted to answer inline; queue for the web/email path instead.
-        this.deps.logger.info('confirmation_elicitation_skipped', {
-          client: request.actor.clientName,
-          kind: request.kind,
-        });
-      }
-      if (elicitor && hostMayElicit) {
+      if (elicitor) {
+        const hostMayElicit = this.hostMayElicit(request);
+        if (!hostMayElicit) {
+          // O-17: this host is not trusted to answer inline; queue for the web/email path instead.
+          this.deps.logger.info('confirmation_elicitation_skipped', {
+            client: request.actor.clientName,
+            kind: request.kind,
+          });
+        }
+        if (hostMayElicit) {
+          const { decision, reused } = await this.create(request, { notify: false });
+          // A duplicate of an already-queued action was prompted the first time; asking again
+          // would let one action consume two answers.
+          return reused ? decision : this.promptInline(request, decision);
+        }
+      } else if (modern?.mode === 'suspend' && this.hostMayElicit(request)) {
+        // Modern multi-round-trip flow: queue the action, then suspend so the handler can
+        // return `input_required` with the same prompt and a signed requestState. No email
+        // is sent, matching legacy inline behaviour; the action stays in the web Inbox.
         const { decision, reused } = await this.create(request, { notify: false });
-        // A duplicate of an already-queued action was prompted the first time; asking again
-        // would let one action consume two answers.
-        return reused ? decision : this.promptInline(request, decision);
+        // A duplicate of an already-queued action was prompted the first time; do not prompt
+        // again (a replay must never queue a second action or consume two answers).
+        if (reused) return decision;
+        throw new ConfirmationSuspendedError({
+          request,
+          pending: decision,
+          elicitation: confirmationElicitationRequest(request, decision),
+        });
       }
       return (await this.create(request)).decision;
     },
     {
+      resumingInline: (): boolean => this.modernApprovalStorage.getStore()?.mode === 'resume',
       /**
        * HL-4 preflight for idempotent callers: it enforces the per-token/per-artifact limits
        * (and audits a trip) before any write transaction opens, and reports whether a human
@@ -299,6 +365,62 @@ export class ConfirmationService {
   }
 
   /**
+   * Re-apply an inline answer carried by a modern retry. Everything the tool path computed
+   * (authorization, policy, payload) is checked again before the answer is used; a missing
+   * or malformed answer falls back to the still-open confirmation URL.
+   */
+  private async resumeModernInline(
+    request: PendingRequest,
+    resume: Extract<ModernApprovalContext, { mode: 'resume' }>,
+  ): Promise<PendingDecision | null> {
+    const now = Date.now();
+    const action = await this.deps.repo.findPendingActionById(resume.pendingId);
+    const pending: PendingDecision = {
+      id: action?.id ?? resume.pendingId,
+      confirmation_url: `${this.deps.baseUrl}/confirm/${action?.id ?? resume.pendingId}`,
+      code: action?.code ?? '',
+      expires_at: action?.expiresAt ?? 0,
+    };
+    if (!action || action.resolvedAt !== null || action.expiresAt <= now) {
+      throw await this.lostDecisionError(request, pending);
+    }
+    if (
+      action.requestedBy !== request.actor.userId ||
+      action.artifactId !== request.artifact.id ||
+      action.kind !== request.kind ||
+      canonicalPendingPayload(action.payload) !==
+        canonicalPendingPayload({ ...request.payload, summary: request.summary })
+    ) {
+      throw this.mismatchedConfirmationError(request, pending);
+    }
+    // Policy/content/access changed so this request is no longer gated: fail closed rather
+    // than executing (or denying) on an answer for an older request.
+    if (!(await this.confirmationRequired(request))) {
+      throw this.mismatchedConfirmationError(request, pending);
+    }
+    // A host removed from the allowlist since the prompt gets the URL fallback, not execution.
+    if (!this.hostMayElicit(request)) return pending;
+    if (resume.outcome === 'fallback') return pending;
+    const approvalPath = {
+      channel: 'mcp_elicitation' as const,
+      client: request.actor.clientName,
+      client_session_id: request.actor.clientSessionId,
+      // Measured from when the first round issued the prompt, matching the legacy inline row.
+      response_ms: Math.max(0, Date.now() - resume.issuedAt),
+    };
+    return this.settleInlineDecision(request, pending, resume.outcome, approvalPath);
+  }
+
+  private mismatchedConfirmationError(request: PendingRequest, pending: PendingDecision): ServiceError {
+    return new ServiceError(
+      409,
+      'confirmation_conflict',
+      'This confirmation no longer matches the current request. Nothing was executed.',
+      { confirmation_id: pending.id, kind: request.kind },
+    );
+  }
+
+  /**
    * Ask the connected MCP host (when it supports elicitation); null means "the human approved
    * inline, execute once", a decision means "fall back to the web/email path", and a denial
    * throws after the pending row is resolved as denied.
@@ -311,11 +433,26 @@ export class ConfirmationService {
     // Who answered and how fast: an auto-accepting host shows up as a sub-second approval
     // from the same client name, which operators can alert on or allowlist away.
     const approvalPath = {
-      channel: 'mcp_elicitation',
+      channel: 'mcp_elicitation' as const,
       client: request.actor.clientName,
       client_session_id: request.actor.clientSessionId,
       response_ms: Date.now() - askedAt,
     };
+    return this.settleInlineDecision(request, pending, outcome ?? 'fallback', approvalPath);
+  }
+
+  /** Claim, audit and either allow one execution (null) or raise the legacy denial error. */
+  private async settleInlineDecision(
+    request: PendingRequest,
+    pending: PendingDecision,
+    outcome: ModernApprovalOutcome,
+    approvalPath: {
+      channel: 'mcp_elicitation';
+      client: string;
+      client_session_id: string | null;
+      response_ms: number;
+    },
+  ): Promise<PendingDecision | null> {
     if (outcome === 'approved') {
       // The inline answer is only authoritative if it wins the same conditional update as the
       // web approve/deny routes and the expiry sweep. If a human already denied, approved or
@@ -354,7 +491,7 @@ export class ConfirmationService {
         { confirmation_id: pending.id, kind: request.kind },
       );
     }
-    // Elicitation failed, timed out, or was cancelled as unsupported → email/web fallback.
+    // Elicitation failed, timed out, or was malformed → email/web fallback.
     return pending;
   }
 
@@ -468,24 +605,7 @@ export class ConfirmationService {
     pending: PendingDecision,
   ): Promise<'approved' | 'denied' | null> {
     try {
-      const privileges = pendingPrivilegeChange(request.kind, request.payload);
-      const privilegeText = describePendingPrivilegeChange(privileges);
-      const result = await elicitor({
-        message: `${request.summary}${privilegeText ? `\n\n${privilegeText}` : ''}
-
-Approve this action? Code: ${pending.code}`,
-        requestedSchema: {
-          type: 'object',
-          properties: {
-            decision: {
-              type: 'string',
-              enum: ['allow', 'deny'],
-              description: 'allow executes the action once; deny cancels it.',
-            },
-          },
-          required: ['decision'],
-        },
-      });
+      const result = await elicitor(confirmationElicitationRequest(request, pending));
       if (result.action === 'cancel') return 'denied';
       const decision =
         typeof result.content?.decision === 'string'
@@ -810,6 +930,31 @@ Approve this action? Code: ${pending.code}`,
   async expireStale(): Promise<number> {
     return this.deps.repo.expirePendingActions(Date.now());
   }
+}
+
+/** The exact inline prompt shared by legacy push elicitation and the modern multi-round flow. */
+function confirmationElicitationRequest(
+  request: PendingRequest,
+  pending: PendingDecision,
+): ElicitationRequest {
+  const privileges = pendingPrivilegeChange(request.kind, request.payload);
+  const privilegeText = describePendingPrivilegeChange(privileges);
+  return {
+    message: `${request.summary}${privilegeText ? `\n\n${privilegeText}` : ''}
+
+Approve this action? Code: ${pending.code}`,
+    requestedSchema: {
+      type: 'object',
+      properties: {
+        decision: {
+          type: 'string',
+          enum: ['allow', 'deny'],
+          description: 'allow executes the action once; deny cancels it.',
+        },
+      },
+      required: ['decision'],
+    },
+  };
 }
 
 /**

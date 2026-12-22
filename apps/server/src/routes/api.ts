@@ -122,6 +122,7 @@ import type { InspectionService } from '../services/inspection.js';
 import type { DependencyService } from '../services/dependencies.js';
 import type { WorkLaneGate } from '../services/workLimits.js';
 import { PortableService } from '../services/portable.js';
+import { proposalReviewPath } from '../services/proposalLinks.js';
 import { SubscriberLimitError, type Broker, type UserInboxEvent } from '../services/broker.js';
 import {
   DEFAULT_SSE_KEEPALIVE_MS,
@@ -1585,7 +1586,7 @@ export function apiRoutes(deps: ApiDeps): Hono<AppEnv> {
     const actor = requireActor(c);
     const body = parseOrThrow(createProposalSchema.safeParse(await c.req.json().catch(() => ({}))));
     const result = await deps.proposals.create(actor, c.req.param('slug'), body, idempotencyKeyFrom(c));
-    return c.json({ ...result, proposal_url: `/a/${c.req.param('slug')}?proposals=1` }, 201);
+    return c.json({ ...result, proposal_url: proposalReviewPath(c.req.param('slug'), result.proposal.id) }, 201);
   });
 
   app.get('/api/v1/artifacts/:slug/proposals/:id/diff', async (c) => {

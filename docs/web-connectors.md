@@ -4,7 +4,7 @@ Connect your Curio server to give the chat access to its MCP tools. Then install
 
 ## Before you start
 
-- Use your Curio instance’s public HTTPS app URL with `/mcp` appended, for example `https://curio.example.com/mcp`. Use the host configured as `BASE_URL`, not `RENDER_ORIGIN`, an artifact URL, or `/sse`. Curio uses Streamable HTTP.
+- Use your Curio instance’s public HTTPS app URL with `/mcp` appended, for example `https://curio.example.com/mcp`. Use the host configured as `BASE_URL`, not `RENDER_ORIGIN`, an artifact URL, or `/sse`. Curio uses Streamable HTTP and serves both protocol eras: 2026-07-28 clients send per-request envelopes with no session, while 2025-era clients use `initialize` and a session.
 - The provider’s servers must be able to reach the endpoint. A browser tab on your VPN does not make `localhost` or a private tailnet address reachable to the provider. ChatGPT also supports [Secure MCP Tunnel](https://developers.openai.com/api/docs/guides/secure-mcp-tunnels) on eligible accounts. See [Claude’s remote connector network requirements](https://support.claude.com/en/articles/11175166-get-started-with-custom-connectors-using-remote-mcp) for private deployments.
 - Use a non-operator Curio account. Review the [Curio scopes and permissions](agents.md#scopes-reference) before connecting. Start with `curio:read` if the host lets you select scopes; add `curio:write` to publish or edit artifacts. A connector does not bypass Curio’s artifact grants or approval prompts. Content retrieved by a connector is sent to the chat provider, so only connect data you are allowed to share with it.
 
@@ -33,7 +33,7 @@ Anthropic lists remote custom connectors on Free, Pro, Max, Ultra, Team, and Ent
 ### Add the custom connector
 
 1. Open [Connectors](https://claude.ai/customize/connectors). Select **Add → Add custom connector**, choose **Web** if prompted, enter the server URL and continue.
-2. Enter **Curio** and your `https://…/mcp` URL. Under **Sign-in method**, select **OAuth**. Under **OAuth client**, choose **Automatic registration (DCR)**, also labeled **Register automatically**. Curio advertises dynamic client registration and uses PKCE with public clients; its built-in OAuth does not support Claude’s published client identity (CIMD).
+2. Enter **Curio** and your `https://…/mcp` URL. Under **Sign-in method**, select **OAuth**. Under **OAuth client**, choose **Automatic registration (DCR)**, also labeled **Register automatically**. Curio advertises dynamic client registration and uses PKCE with public clients. Claude’s published client identity (CIMD) is also accepted when the server sets `OAUTH_CLIENT_METADATA_ENABLED=true`; dynamic registration remains the default and works without outbound calls.
 3. Select **Add**, then **Connect** if prompted. Sign in to Curio, review the scopes, and approve. In a new chat, open **+ → Connectors** (or **Plugins**) and enable **Curio** for the conversation.
 
 If OAuth discovery fails, Claude also supports a fixed bearer token. In Curio, create a narrowly scoped token under **Settings → API tokens**, restricted to the intended artifacts where possible. In Claude, choose **API key → Authorization: Bearer** and paste the token without the `Bearer` prefix. In a UI that asks for a request header instead, set `Authorization` to `Bearer <token>`. Use this for a personal connection; a workspace connector with a fixed token gives everyone who uses it that token’s access. Never put a token in a prompt, skill file, or connector URL.

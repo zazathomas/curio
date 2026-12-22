@@ -58,6 +58,8 @@ config:
   capConnectors: false
   # Version-specific desktop/mobile browser checks in the reviewer's browser.
   artifactChecksEnabled: true
+  # OAuth Client ID Metadata Documents: off by default (no outbound calls unless enabled).
+  oauthClientMetadataEnabled: false
   # SSE keepalive interval in ms (5000..60000); 10s beats short proxy cutoffs.
   sseKeepaliveMs: 10000
   maxContentBytes: 10485760

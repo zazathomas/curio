@@ -25,6 +25,7 @@
     "test:e2e:built": "pnpm build && pnpm exec playwright test",
     "test:tablets": "playwright test --config=playwright.tablets.config.ts",
     "test:e2e:sharded": "pnpm build && node scripts/e2e-shards.mjs --reuse-web-dist",
+    "check:mcp-package": "node scripts/check-mcp-package.mjs",
     "zee:task:e2e": "node scripts/zee-task-checks.mjs",
     "db:generate": "echo 'migrations are hand-authored in apps/server/src/db/migrations'",
     "helm:verify": "./scripts/helm-verify.sh"

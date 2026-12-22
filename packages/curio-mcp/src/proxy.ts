@@ -12,6 +12,7 @@
  */
 
 import { createInterface } from 'node:readline';
+import { isModernMessage } from './protocol.js';
 import {
   JsonLineWriter,
   StreamableHttpTransport,
@@ -73,6 +74,14 @@ const MAX_TRACKED_CANCELLATIONS = 1_024;
 const MAX_ACTIVE = 16;
 const MAX_QUEUED = 128;
 const MAX_CONTROL = 16;
+/** Long-lived modern `subscriptions/listen` streams have their own bound (not the 16 slots). */
+const MAX_LISTENS = 8;
+
+interface ActiveController {
+  controller: AbortController;
+  modern: boolean;
+  listen: boolean;
+}
 
 function isAbortError(error: unknown): boolean {
   return error instanceof Error && (error.name === 'AbortError' || error.name === 'TimeoutError');
@@ -117,7 +126,7 @@ export function runProxy(options: ProxyOptions): ProxyHandle {
 
   /** Requests the host cancelled: their (possibly late) responses must not be written back. */
   const cancelled = new Map<string, number>();
-  const controllers = new Map<string, AbortController>();
+  const controllers = new Map<string, ActiveController>();
 
   const rememberCancellation = (key: string): void => {
     const now = Date.now();
@@ -137,6 +146,7 @@ export function runProxy(options: ProxyOptions): ProxyHandle {
       ...(options.authorizedFetch || !token ? {} : { authorization: `Bearer ${token}` }),
       ...(options.headers ?? {}),
     },
+    ...(fixedClientName ? { clientName: fixedClientName } : {}),
     ...(options.authorizedFetch ? { authorizedFetch: options.authorizedFetch } : {}),
     fetchImpl: doFetch,
     ...(options.requestTimeoutMs ? { requestTimeoutMs: options.requestTimeoutMs } : {}),
@@ -197,8 +207,15 @@ export function runProxy(options: ProxyOptions): ProxyHandle {
   const forward = async (message: JsonRpcMessage): Promise<void> => {
     const key = message.method !== undefined && message.id !== undefined && message.id !== null ? JSON.stringify(message.id) : null;
     if (key !== null && consumeCancellation(key)) return;
+    const modern = isModernMessage(message);
     const controller = key !== null ? new AbortController() : null;
-    if (key !== null && controller !== null) controllers.set(key, controller);
+    if (key !== null && controller !== null) {
+      controllers.set(key, {
+        controller,
+        modern,
+        listen: modern && message.method === 'subscriptions/listen',
+      });
+    }
     try {
       await transport.send(message, controller ? { signal: controller.signal } : {});
     } catch (error) {
@@ -209,12 +226,16 @@ export function runProxy(options: ProxyOptions): ProxyHandle {
   };
 
   const execute = async (message: JsonRpcMessage): Promise<void> => {
-    // Never forward a request while the event stream it depends on is still connecting.
-    if (message.method && message.method !== 'notifications/cancelled') await transport.whenStreamReady();
+    const modern = isModernMessage(message);
+    // Never forward a legacy request while the event stream it depends on is still
+    // connecting. Modern requests have no session and no standalone stream to wait for.
+    if (!modern && message.method && message.method !== 'notifications/cancelled') {
+      await transport.whenStreamReady();
+    }
     await forward(message);
     // A host that advertises elicitation needs the standalone SSE stream open before it makes
     // its first policy-gated call, otherwise `elicitation/create` has nowhere to go.
-    if (message.method === 'initialize' && transport.sessionId() !== null) {
+    if (!modern && message.method === 'initialize' && transport.sessionId() !== null) {
       const capabilities = (message.params as { capabilities?: { elicitation?: unknown } } | undefined)?.capabilities;
       if (capabilities?.elicitation) await transport.requestStandaloneStream();
     }
@@ -224,6 +245,7 @@ export function runProxy(options: ProxyOptions): ProxyHandle {
   // not prevent a tool waiting on elicitation from finishing. Only admitted work gets a task.
   const active = new Set<Promise<void>>();
   const control = new Set<Promise<void>>();
+  const listening = new Set<Promise<void>>();
   const waiting: JsonRpcMessage[] = [];
   const launch = (message: JsonRpcMessage, lane: Set<Promise<void>>): void => {
     const task = execute(message).catch(() => writeStderr('MCP forwarding failed.')).finally(() => {
@@ -231,6 +253,14 @@ export function runProxy(options: ProxyOptions): ProxyHandle {
       if (lane === active && waiting.length) launch(waiting.shift()!, active);
     });
     lane.add(task);
+  };
+  const launchListen = (message: JsonRpcMessage): void => {
+    const task = execute(message)
+      .catch(() => writeStderr('MCP forwarding failed.'))
+      .finally(() => {
+        listening.delete(task);
+      });
+    listening.add(task);
   };
 
   const done = (async () => {
@@ -245,7 +275,8 @@ export function runProxy(options: ProxyOptions): ProxyHandle {
           writeStderr('Ignoring invalid JSON-RPC input.');
           continue;
         }
-        if (message.method === 'initialize' || message.method === 'notifications/initialized') {
+        const modern = isModernMessage(message);
+        if (!modern && (message.method === 'initialize' || message.method === 'notifications/initialized')) {
           const params = message.params as { clientInfo?: { name?: unknown } } | undefined;
           const name = params?.clientInfo?.name;
           if (!fixedClientName && typeof name === 'string' && name.length > 0) clientName = name.slice(0, 64);
@@ -255,18 +286,42 @@ export function runProxy(options: ProxyOptions): ProxyHandle {
         }
         if (message.method === 'notifications/cancelled' || message.method === undefined) {
           const target = message.method === 'notifications/cancelled' ? message.params?.requestId : undefined;
+          let modernCancellation = modern;
           if (typeof target === 'number' || typeof target === 'string') {
             const index = waiting.findIndex((request) => request.id === target);
             if (index !== -1) {
-              waiting.splice(index, 1);
+              const [removed] = waiting.splice(index, 1);
+              if (removed && isModernMessage(removed)) modernCancellation = true;
               continue;
             }
             const key = JSON.stringify(target);
+            const entry = controllers.get(key);
+            if (entry?.modern) modernCancellation = true;
             rememberCancellation(key);
-            controllers.get(key)?.abort();
+            entry?.controller.abort();
           }
+          // Modern cancellation is the HTTP disconnect (closing the stream): the connector
+          // aborts the matching fetch and never forwards notifications/cancelled.
+          if (modernCancellation) continue;
           if (control.size >= MAX_CONTROL) await Promise.race(control);
           launch(message, control);
+        } else if (modern && message.method === 'subscriptions/listen') {
+          if (listening.size >= MAX_LISTENS) {
+            if (message.id != null) {
+              await write({
+                jsonrpc: '2.0',
+                id: message.id,
+                error: {
+                  code: -32000,
+                  message: `Curio connector busy: ${MAX_LISTENS} subscriptions/listen streams are already open. Close one before starting another.`,
+                },
+              });
+            } else {
+              writeStderr('Curio connector busy: subscriptions/listen limit reached.');
+            }
+          } else {
+            launchListen(message);
+          }
         } else if (active.size < MAX_ACTIVE) {
           launch(message, active);
         } else if (waiting.length < MAX_QUEUED) {
@@ -277,7 +332,16 @@ export function runProxy(options: ProxyOptions): ProxyHandle {
           writeStderr('Curio connector busy: notification not sent.');
         }
       }
-      while (active.size || control.size) await Promise.all([...active, ...control]);
+      // Stdin EOF is the stdio shutdown signal: abort open long-lived listen streams so the
+      // process exits promptly, while ordinary queued/in-flight calls still finish.
+      for (const [key, entry] of [...controllers]) {
+        if (!entry.listen) continue;
+        rememberCancellation(key);
+        entry.controller.abort();
+      }
+      while (active.size || control.size || listening.size) {
+        await Promise.all([...active, ...control, ...listening]);
+      }
       await writer.flush();
     } finally {
       await transport.close();
