@@ -1503,6 +1503,16 @@ export class Repo {
       VALUES (${client.id}, ${client.clientName}, ${JSON.stringify(client.redirectUris)}, ${JSON.stringify(client.grantTypes)}, ${client.createdAt})`);
   }
 
+  /** CIMD: the approved document replaces the previous snapshot for the same client_id URL. */
+  async upsertOAuthClient(client: OAuthClient): Promise<void> {
+    await this.query.run(sql`INSERT INTO oauth_clients (id, client_name, redirect_uris_json, grant_types_json, created_at)
+      VALUES (${client.id}, ${client.clientName}, ${JSON.stringify(client.redirectUris)}, ${JSON.stringify(client.grantTypes)}, ${client.createdAt})
+      ON CONFLICT (id) DO UPDATE SET
+        client_name = excluded.client_name,
+        redirect_uris_json = excluded.redirect_uris_json,
+        grant_types_json = excluded.grant_types_json`);
+  }
+
   async findOAuthClient(id: string): Promise<OAuthClient | undefined> {
     const row = await this.query.get<Record<string, unknown>>(sql`SELECT * FROM oauth_clients WHERE id = ${id}`);
     return row ? Repo.mapOAuthClient(row) : undefined;

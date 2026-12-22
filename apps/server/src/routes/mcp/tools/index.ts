@@ -7,6 +7,7 @@
 import { z } from 'zod';
 import { hasScope } from '@curio/shared';
 import { recordAudit } from '../../../services/audit.js';
+import { ConfirmationSuspendedError } from '../../../services/confirmations.js';
 import { ServiceError } from '../../../services/errors.js';
 import {
   IMPLEMENTED_TOOLS,
@@ -77,6 +78,9 @@ export async function callTool(
     if (!handler) return failure(new ServiceError(404, 'unknown_tool', `Unknown tool "${name}".`));
     return await handler(ctx, args);
   } catch (error) {
+    // A modern HL-2 inline prompt suspends the call without failing it; let the handler
+    // answer `input_required` instead of recording a tool error.
+    if (error instanceof ConfirmationSuspendedError) throw error;
     await recordAudit(ctx.deps.repo, {
       ts: Date.now(),
       actorType: 'agent',

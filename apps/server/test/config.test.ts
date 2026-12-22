@@ -320,3 +320,12 @@ describe('config guards', () => {
     expect(oidcWarnings.some((line) => line.includes('OIDC_GROUP_PATTERNS'))).toBe(false);
   });
 });
+
+describe('OAuth client metadata opt-in', () => {
+  it('keeps OAUTH_CLIENT_METADATA_ENABLED off by default and parses explicit true', () => {
+    expect(loadConfig({ ...base }).OAUTH_CLIENT_METADATA_ENABLED).toBe(false);
+    expect(loadConfig({ ...base, OAUTH_CLIENT_METADATA_ENABLED: 'true' }).OAUTH_CLIENT_METADATA_ENABLED).toBe(true);
+    expect(loadConfig({ ...base, OAUTH_CLIENT_METADATA_ENABLED: '1' }).OAUTH_CLIENT_METADATA_ENABLED).toBe(true);
+    expect(loadConfig({ ...base, OAUTH_CLIENT_METADATA_ENABLED: 'false' }).OAUTH_CLIENT_METADATA_ENABLED).toBe(false);
+  });
+});

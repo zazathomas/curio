@@ -239,6 +239,12 @@ const envSchema = z.object({
   CHROMIUM_PATH: optionalNonEmptyString,
   OAUTH_ACCESS_TOKEN_TTL_SECONDS: intFromEnv(900, 60),
   OAUTH_REFRESH_TOKEN_TTL_DAYS: intFromEnv(30, 1),
+  /**
+   * OAuth Client ID Metadata Documents (CIMD, MCP 2026-07-28). Off by default: Curio makes
+   * no outbound HTTP calls unless configured, and an egress-blocked server that advertised
+   * CIMD would break sign-in that works today through dynamic registration.
+   */
+  OAUTH_CLIENT_METADATA_ENABLED: boolFromEnv(false),
   // Phase 3 knobs (PHASE-3-PLAN §2.2): AI proxy, retention, secret scanning, embeds, S3.
   MODEL_BASE_URL: optionalNonEmptyString,
   MODEL_API_KEY: optionalNonEmptyString,
@@ -287,6 +293,9 @@ const envSchema = z.object({
 });
 
 export type Env = z.infer<typeof envSchema>;
+
+/** Every environment variable key `loadConfig` reads; kept in sync with `envSchema`. */
+export const CONFIG_ENV_KEYS: readonly string[] = Object.freeze(Object.keys(envSchema.shape));
 
 export interface AppConfig extends Omit<Env, 'HOST' | 'SESSION_SECRET'> {
   host: string;

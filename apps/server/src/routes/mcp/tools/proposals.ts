@@ -9,6 +9,7 @@ import { z } from 'zod';
 import { createProposalSchema } from '@curio/shared';
 import { takeIdempotencyKey, untrusted } from '../results.js';
 import { slugFrom } from '../uri.js';
+import { proposalReviewPath } from '../../../services/proposalLinks.js';
 import type { McpToolName, ToolHandler } from '../contracts.js';
 
 export const proposalHandlers: Partial<Record<McpToolName, ToolHandler>> = {
@@ -21,7 +22,7 @@ export const proposalHandlers: Partial<Record<McpToolName, ToolHandler>> = {
     return untrusted('proposal_created', {
       status: 'proposal_created',
       proposal_id: result.proposal.id,
-      proposal_url: `${ctx.deps.config.baseUrl}/a/${slug}?proposals=1`,
+      proposal_url: `${ctx.deps.config.baseUrl}${proposalReviewPath(slug, result.proposal.id)}`,
       base_version: result.proposal.base_version,
       title: result.proposal.title,
       revises_proposal_id: result.proposal.revises_proposal_id,
@@ -154,7 +155,7 @@ export const proposalHandlers: Partial<Record<McpToolName, ToolHandler>> = {
     return untrusted('proposal_reapplied', {
       status: 'proposal_reapplied',
       slug,
-      proposal_url: `${ctx.deps.config.baseUrl}/a/${slug}?proposals=1`,
+      proposal_url: `${ctx.deps.config.baseUrl}${proposalReviewPath(slug, result.proposal.id)}`,
       reapplied_from: result.reapplied_from,
       version: result.version,
       applied_hunks: result.applied_hunks,

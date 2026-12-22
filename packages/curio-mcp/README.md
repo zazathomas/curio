@@ -53,11 +53,12 @@ resources, subscriptions and recovery behavior; the parity suite is
   curio-mcp login --url <url> again`.
 
 `curio-mcp doctor [--url <url>] [--json]` is read-only. It probes `GET /api/v1/me`, MCP
-`initialize` and `tools/list` with a 5 s deadline per probe, never creates or mutates an
-artifact, and redacts bearer tokens, API tokens, JWTs and token-like fields. The JSON
-report is `{ "ok": boolean, "checks": [{ "name", "level": "ok" | "warn" | "error",
-"detail" }] }`; warnings (such as a missing recommended scope) still exit `0`, while any
-`error` exits `1`.
+`initialize`, `tools/list` and `server/discover` with a 5 s deadline per probe, never
+creates or mutates an artifact, and redacts bearer tokens, API tokens, JWTs and token-like
+fields. The `protocol` check reports the protocol versions the server supports; a server
+without `server/discover` is a normal `ok` older server, not an error. The JSON report is
+`{ "ok": boolean, "checks": [{ "name", "level": "ok" | "warn" | "error", "detail" }] }`;
+warnings (such as a missing recommended scope) still exit `0`, while any `error` exits `1`.
 
 ```bash
 npx -y curio-mcp doctor --json
@@ -153,3 +154,5 @@ Codex and opencode are in [`docs/agents.md`](../../docs/agents.md).
 pnpm test:sqlite packages/curio-mcp/test/{stdio,transport-parity,phase2-release,cli}.test.ts
 pnpm --filter curio-mcp build
 ```
+
+After building, `pnpm check:mcp-package` packs into a temporary project, installs the tarball and validates every documented CLI command against the installed binary.

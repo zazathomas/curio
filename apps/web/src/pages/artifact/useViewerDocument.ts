@@ -1,6 +1,7 @@
 import { useState, type Dispatch, type SetStateAction } from 'react';
 import type { ArtifactView, FolderView, RenderDoc, VersionView } from '../../lib/api';
 import type { RefreshFreshnessInput } from '../../lib/refresh';
+import type { ViewerLoadError } from '../../lib/viewerLoad';
 import type { ViewerRefs } from './viewerRefs';
 
 /**
@@ -24,8 +25,8 @@ export interface ViewerDocumentState {
   setRefreshSchedule: Dispatch<SetStateAction<RefreshFreshnessInput | null>>;
   folders: FolderView[];
   setFolders: Dispatch<SetStateAction<FolderView[]>>;
-  error: { status: number; message: string } | null;
-  setError: Dispatch<SetStateAction<{ status: number; message: string } | null>>;
+  error: ViewerLoadError | null;
+  setError: Dispatch<SetStateAction<ViewerLoadError | null>>;
 }
 
 export function useViewerDocument(refs: ViewerRefs): ViewerDocumentState {
@@ -35,7 +36,7 @@ export function useViewerDocument(refs: ViewerRefs): ViewerDocumentState {
   const [viewerFiles, setViewerFiles] = useState<string[]>([]);
   const [refreshSchedule, setRefreshSchedule] = useState<RefreshFreshnessInput | null>(null);
   const [folders, setFolders] = useState<FolderView[]>([]);
-  const [error, setError] = useState<{ status: number; message: string } | null>(null);
+  const [error, setError] = useState<ViewerLoadError | null>(null);
   // Late replies judge the draft against the version that is actually on screen.
   refs.versionRef.current = version;
   return {

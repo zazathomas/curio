@@ -134,6 +134,69 @@ describe('OAuth discovery and registration (RFC 9728 / RFC 8414)', () => {
     expect(grants).toContain('urn:ietf:params:oauth:grant-type:device_code');
   });
 
+  it('serves the /mcp path form with only the resource changed', async () => {
+    harness = await createHarness();
+    const root = await jsonRequest(harness.app, '/.well-known/oauth-protected-resource');
+    const mcp = await jsonRequest(harness.app, '/.well-known/oauth-protected-resource/mcp');
+    expect(root.status).toBe(200);
+    expect(mcp.status).toBe(200);
+    expect(mcp.body).toEqual({
+      ...(root.body as Record<string, unknown>),
+      resource: `${harness.config.baseUrl}/mcp`,
+    });
+    expect(root.body).toMatchObject({ resource: harness.config.baseUrl });
+  });
+
+  it('builds discovery URLs from a base URL with a path prefix', async () => {
+    const baseUrl = 'http://localhost:3000/curio';
+    harness = await createHarness({ env: { BASE_URL: baseUrl } });
+    expect(harness.config.baseUrl).toBe(baseUrl);
+    const root = await jsonRequest(harness.app, '/.well-known/oauth-protected-resource');
+    expect(root.body).toMatchObject({ resource: baseUrl, authorization_servers: [baseUrl] });
+    const mcp = await jsonRequest(harness.app, '/.well-known/oauth-protected-resource/mcp');
+    expect(mcp.body).toMatchObject({
+      resource: `${baseUrl}/mcp`,
+      authorization_servers: [baseUrl],
+      resource_documentation: `${baseUrl}/.well-known/security.txt`,
+    });
+  });
+
+  it('answers unknown well-known paths as JSON 404, never the SPA shell', async () => {
+    harness = await createHarness();
+    for (const path of ['/.well-known/unknown', '/.well-known/oauth-protected-resource/nope']) {
+      const res = await jsonRequest(harness.app, path);
+      expect(res.status, path).toBe(404);
+      expect(res.headers.get('content-type') ?? '', path).toContain('application/json');
+      expect(res.body, path).toEqual({ error: 'not_found' });
+      expect(res.text, path).not.toContain('<div id="root">');
+    }
+    // Existing well-known routes still resolve before the catch-all.
+    expect((await jsonRequest(harness.app, '/.well-known/oauth-protected-resource')).status).toBe(200);
+    expect((await jsonRequest(harness.app, '/.well-known/oauth-authorization-server')).status).toBe(200);
+    expect((await jsonRequest(harness.app, '/.well-known/security.txt')).status).toBe(200);
+  });
+
+  it('keeps OAuth discovery and /mcp unavailable on RENDER_ORIGIN', async () => {
+    const renderOrigin = 'http://render.localhost:3000';
+    harness = await createHarness({ env: { RENDER_ORIGIN: renderOrigin } });
+    for (const path of [
+      '/.well-known/oauth-protected-resource',
+      '/.well-known/oauth-protected-resource/mcp',
+      '/.well-known/oauth-authorization-server',
+      '/mcp',
+    ]) {
+      const res = await harness.app.fetch(
+        new Request(`${renderOrigin}${path}`, { headers: { host: 'render.localhost' } }),
+      );
+      const text = await res.text();
+      expect(res.status, path).toBe(404);
+      expect(res.headers.get('content-type') ?? '', path).not.toContain('text/html');
+      expect(text, path).not.toContain('<div id="root">');
+    }
+    const appOrigin = await jsonRequest(harness.app, '/.well-known/oauth-protected-resource/mcp');
+    expect(appOrigin.status).toBe(200);
+  });
+
   it('registers public clients and rejects non-loopback http redirect URIs', async () => {
     harness = await createHarness();
     const clientId = await registerClient(harness);
@@ -877,5 +940,70 @@ describe('new-session security alert for CLI/OAuth logins (AUTH-3)', () => {
     });
     expect(tokens.status, JSON.stringify(tokens.body)).toBe(200);
     expect(await sessionAlerts(harness)).toEqual(['oauth-device-alert@example.com']);
+  });
+});
+
+describe('RFC 9207 issuer in authorization responses', () => {
+  it('advertises iss support and includes iss on every success, deny and error redirect', async () => {
+    harness = await createHarness();
+    const h = harness;
+    const owner = await signIn(h, 'oauth-iss@example.com');
+    const clientId = await registerClient(h);
+    const { challenge } = pkce();
+
+    const metadata = await jsonRequest(h.app, '/.well-known/oauth-authorization-server');
+    expect(metadata.body).toMatchObject({ authorization_response_iss_parameter_supported: true });
+
+    const post = (decision: string, extra: Record<string, string> = {}) =>
+      jsonRequest(h.app, '/oauth/authorize', {
+        method: 'POST',
+        headers: { cookie: `curio_session=${owner.cookie}`, origin: h.config.baseUrl },
+        body: JSON.stringify({
+          response_type: 'code',
+          client_id: clientId,
+          redirect_uri: 'http://127.0.0.1:43210/callback',
+          code_challenge: challenge,
+          code_challenge_method: 'S256',
+          state: 'iss-state',
+          scope: 'curio:read',
+          decision,
+          ...extra,
+        }),
+      });
+
+    const consent = await jsonRequest(
+      harness.app,
+      `/oauth/authorize?${new URLSearchParams({
+        response_type: 'code',
+        client_id: clientId,
+        redirect_uri: 'http://127.0.0.1:43210/callback',
+        code_challenge: challenge,
+        code_challenge_method: 'S256',
+        state: 'iss-state',
+        scope: 'curio:read',
+      }).toString()}`,
+      { headers: { cookie: `curio_session=${owner.cookie}` } },
+    );
+    expect(consent.status).toBe(200);
+
+    const approved = await post('approve');
+    expect(approved.status).toBe(303);
+    const approvedLocation = new URL(approved.headers.get('location') ?? '');
+    expect(approvedLocation.searchParams.get('iss')).toBe(harness.config.baseUrl);
+    expect(approvedLocation.searchParams.get('code')).toBeTruthy();
+    expect(approvedLocation.searchParams.get('state')).toBe('iss-state');
+
+    const denied = await post('deny');
+    expect(denied.status).toBe(303);
+    const deniedLocation = new URL(denied.headers.get('location') ?? '');
+    expect(deniedLocation.searchParams.get('error')).toBe('access_denied');
+    expect(deniedLocation.searchParams.get('iss')).toBe(harness.config.baseUrl);
+
+    // An error raised while issuing the code still redirects with iss (never to a bad target).
+    const errored = await post('approve', { scope: 'curio:not-a-scope' });
+    expect(errored.status).toBe(303);
+    const errorLocation = new URL(errored.headers.get('location') ?? '');
+    expect(errorLocation.searchParams.get('error')).toBe('invalid_scope');
+    expect(errorLocation.searchParams.get('iss')).toBe(harness.config.baseUrl);
   });
 });

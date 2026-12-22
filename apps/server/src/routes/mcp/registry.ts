@@ -17,6 +17,7 @@ import {
   MAX_INSPECT_FILL_CHARS,
   MAX_INSPECT_SOURCE_BYTES,
   MAX_INSPECT_STEPS,
+  MIME,
   PDF_LAYOUTS,
   PDF_MEDIA_MODES,
   PDF_ORIENTATIONS,
@@ -29,6 +30,7 @@ import {
   TOOL_SCOPES,
   hasScope,
   isBundleCapable,
+  type ArtifactMime,
   type InspectStep,
   type Scope,
   type ToolAnnotations,
@@ -192,6 +194,25 @@ export const VENDORED_IMPORT_SPECIFIERS = VENDORED_LIBRARIES.filter(
   (library) => library !== 'tailwindcss (runtime)',
 );
 
+const ARTIFACT_TYPE_HINTS: Record<ArtifactMime, string> = {
+  [MIME.HTML]: 'HTML page',
+  [MIME.REACT]: 'transpiled server-side',
+  [MIME.MARKDOWN]: 'Markdown',
+  [MIME.SVG]: 'SVG image',
+  [MIME.MERMAID]: 'Mermaid diagram',
+  [MIME.CODE]: 'source code',
+  [MIME.CSV]: 'CSV',
+  [MIME.JSON]: 'JSON',
+  [MIME.PLAIN]: 'plain text',
+  [MIME.SLIDES]: "Markdown slides separated by '---'",
+  [MIME.EXCALIDRAW]: 'Excalidraw scene JSON',
+  [MIME.BOARD]: 'task board JSON with version, columns, cards',
+};
+
+const ARTIFACT_TYPES_DESCRIPTION = `Supported types: ${SUPPORTED_MIME_TYPES.map(
+  (type) => `${type} (${ARTIFACT_TYPE_HINTS[type]})`,
+).join(', ')}.`;
+
 export const TOOL_SCHEMAS: Partial<Record<McpToolName, { description: string; inputSchema: Record<string, unknown> }>> = {
   curio_create: {
     description:
@@ -204,8 +225,7 @@ export const TOOL_SCHEMAS: Partial<Record<McpToolName, { description: string; in
         type: {
           type: 'string',
           enum: [...SUPPORTED_MIME_TYPES],
-          description:
-            'text/html, application/vnd.curio.react (transpiled server-side), text/markdown, image/svg+xml, application/vnd.curio.mermaid, application/vnd.curio.code, text/csv, application/json, text/plain.',
+          description: ARTIFACT_TYPES_DESCRIPTION,
         },
         content: { type: 'string', description: 'Single-file content. Mutually exclusive with files.' },
         files: {

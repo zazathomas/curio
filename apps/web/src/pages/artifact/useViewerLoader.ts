@@ -6,6 +6,7 @@ import {
   isSandboxViewer,
   renderDocMatches,
   shouldReuseRenderDoc,
+  viewerLoadError,
 } from '../../lib/viewerLoad';
 import type { ToastOptions } from '../../components/ToastProvider';
 import { loadVersionList } from './useArtifactHistory';
@@ -371,8 +372,7 @@ export function useViewerLoader(input: ViewerLoaderInput): ViewerLoader {
         }
       } catch (err) {
         if (!gate.isCurrent(sequence) || refs.activeSlugRef.current !== targetSlug) return;
-        if (err instanceof ApiError) setError({ status: err.status, message: err.message });
-        else setError({ status: 500, message: 'Could not load this artifact.' });
+        setError(viewerLoadError(err));
       }
     },
     [

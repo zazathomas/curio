@@ -20,6 +20,15 @@ import { recordAudit } from './audit.js';
 import { hashToken, randomHex, randomToken, uuid } from './crypto.js';
 import type { Broker } from './broker.js';
 import type { EmailService } from './email.js';
+import { checkRateLimit, RATE_LIMITS, type RateLimiter } from '../middleware/rateLimit.js';
+import {
+  ClientMetadataError,
+  type ClientMetadataService,
+  type ValidatedClientMetadata,
+  looksLikeClientIdUrl,
+  matchesRedirectUri,
+  redirectUriProblem,
+} from './clientMetadata.js';
 
 export const OAUTH_SCOPES: readonly Scope[] = [
   SCOPE.READ,
@@ -62,6 +71,10 @@ export interface OAuthServiceDeps {
   email?: EmailService | undefined;
   /** Ends the live streams and MCP sessions held by an access token of a revoked family. */
   broker: Broker;
+  /** Per-user rate limiting for opt-in CIMD lookups (10/min). */
+  limiter: RateLimiter;
+  /** Client ID Metadata Document fetcher (CIMD; constructor deps default to the real ones). */
+  clientMetadata: ClientMetadataService;
   now?: () => number;
 }
 
@@ -88,6 +101,16 @@ export interface AuthorizeInput {
   codeChallenge: string;
 }
 
+/** Authorization request client: registered (opaque id) or CIMD (client_id URL). */
+export interface AuthorizedClient {
+  id: string;
+  clientName: string;
+  redirectUris: string[];
+  grantTypes: string[];
+  /** CIMD clients: the verified client_id host; null for dynamically registered clients. */
+  host: string | null;
+}
+
 function base64url(bytes: Buffer | string): string {
   return Buffer.from(bytes).toString('base64url');
 }
@@ -106,6 +129,15 @@ function userCode(): string {
     return USER_CODE_ALPHABET[index] ?? 'A';
   }).join('');
   return `${raw.slice(0, 4)}-${raw.slice(4)}`;
+}
+
+/** Host of a client_id URL for logs and audit rows; never the full URL or body. */
+function clientIdHost(clientId: string): string {
+  try {
+    return new URL(clientId).hostname || 'invalid';
+  } catch {
+    return 'invalid';
+  }
 }
 
 export class OAuthService {
@@ -166,20 +198,8 @@ export class OAuthService {
       throw new OAuthError('invalid_redirect_uri', 'Register at least one redirect URI.');
     }
     for (const uri of input.redirectUris) {
-      let parsed: URL;
-      try {
-        parsed = new URL(uri);
-      } catch {
-        throw new OAuthError('invalid_redirect_uri', `"${uri}" is not a valid absolute URL.`);
-      }
-      const loopback = ['127.0.0.1', '::1', 'localhost'].includes(parsed.hostname);
-      if (parsed.protocol !== 'https:' && !(parsed.protocol === 'http:' && loopback)) {
-        throw new OAuthError(
-          'invalid_redirect_uri',
-          'Redirect URIs must use https:// (http:// is only allowed for loopback clients).',
-        );
-      }
-      if (parsed.hash) throw new OAuthError('invalid_redirect_uri', 'Redirect URIs must not contain a fragment.');
+      const problem = redirectUriProblem(uri);
+      if (problem) throw new OAuthError('invalid_redirect_uri', problem);
     }
     const client: OAuthClient = {
       id: uuid(),
@@ -204,21 +224,117 @@ export class OAuthService {
     return client;
   }
 
+  /**
+   * Resolve the client and redirect_uri for an authorization request without redirecting
+   * anywhere. Registered (opaque) clients match exactly; CIMD client_id URLs fetch (or
+   * serve the cached) metadata document, validate its redirect_uris (with the RFC 8252
+   * loopback port rule) and never persist the client until approval.
+   */
+  async resolveAuthorizeClient(input: {
+    userId: string;
+    clientId: string;
+    redirectUri: string;
+  }): Promise<AuthorizedClient> {
+    if (looksLikeClientIdUrl(input.clientId)) {
+      if (!this.deps.config.OAUTH_CLIENT_METADATA_ENABLED) {
+        throw new OAuthError('invalid_client', 'client_id metadata documents are not enabled on this server.');
+      }
+      const denied = checkRateLimit(this.deps.limiter, RATE_LIMITS.oauthClientMetadataUser, input.userId);
+      if (denied) {
+        throw new OAuthError(
+          'rate_limited',
+          `Too many client metadata lookups; retry in ${denied.retryAfterSeconds}s.`,
+          429,
+        );
+      }
+      let metadata: ValidatedClientMetadata;
+      try {
+        metadata = await this.deps.clientMetadata.resolve(input.clientId);
+      } catch (error) {
+        if (error instanceof ClientMetadataError) {
+          // Never log or return the response body; one uniform error keeps this from
+          // becoming a port scanner for the browser.
+          this.deps.logger.warn('oauth_client_metadata_rejected', {
+            client_id_host: clientIdHost(input.clientId),
+            reason: error.reason,
+          });
+          throw new OAuthError('invalid_client', 'The client_id metadata document is unavailable or invalid.');
+        }
+        throw error;
+      }
+      if (!metadata.redirectUris.some((uri) => matchesRedirectUri(uri, input.redirectUri, true))) {
+        throw new OAuthError(
+          'invalid_request',
+          'redirect_uri does not match a redirect URI in the client metadata document.',
+        );
+      }
+      return {
+        id: metadata.clientId,
+        clientName: metadata.clientName,
+        redirectUris: metadata.redirectUris,
+        grantTypes: metadata.grantTypes,
+        host: metadata.host,
+      };
+    }
+    const client = await this.requireClient(input.clientId);
+    if (!client.redirectUris.includes(input.redirectUri)) {
+      throw new OAuthError('invalid_request', 'redirect_uri does not exactly match a registered URI.');
+    }
+    return {
+      id: client.id,
+      clientName: client.clientName,
+      redirectUris: client.redirectUris,
+      grantTypes: client.grantTypes,
+      host: null,
+    };
+  }
+
   async validateRedirect(clientId: string, redirectUri: string): Promise<OAuthClient> {
     const client = await this.requireClient(clientId);
-    if (!client.redirectUris.includes(redirectUri)) {
-      throw new OAuthError('invalid_request', 'redirect_uri does not exactly match a registered URI.');
+    // Token-endpoint and refresh lookups use the stored row only: no CIMD refetch. CIMD
+    // clients keep the RFC 8252 loopback port leniency after approval.
+    const allowLoopbackPort = looksLikeClientIdUrl(client.id);
+    if (!client.redirectUris.some((uri) => matchesRedirectUri(uri, redirectUri, allowLoopbackPort))) {
+      throw new OAuthError(
+        'invalid_request',
+        allowLoopbackPort
+          ? 'redirect_uri does not match a redirect URI in the stored client metadata.'
+          : 'redirect_uri does not exactly match a registered URI.',
+      );
     }
     return client;
   }
 
-  async createAuthCode(input: AuthorizeInput & { user: User }): Promise<string> {
-    const client = await this.validateRedirect(input.clientId, input.redirectUri);
+  async createAuthCode(input: AuthorizeInput & { user: User; client?: AuthorizedClient }): Promise<string> {
+    const client = input.client ?? (await this.resolveAuthorizeClient({
+      userId: input.user.id,
+      clientId: input.clientId,
+      redirectUri: input.redirectUri,
+    }));
     if (!/^[A-Za-z0-9_-]{43,128}$/.test(input.codeChallenge)) {
       throw new OAuthError('invalid_request', 'code_challenge must be a 43-128 character S256 value.');
     }
-    const code = randomToken(32);
     const now = this.clock();
+    // Persist a CIMD client only after the user approved this valid request; deny paths
+    // never reach here. Audit only the verified host and the self-reported name.
+    if (client.host !== null) {
+      await this.deps.repo.upsertOAuthClient({
+        id: client.id,
+        clientName: client.clientName,
+        redirectUris: client.redirectUris,
+        grantTypes: client.grantTypes,
+        createdAt: now,
+      });
+      await recordAudit(this.deps.repo, {
+        ts: now,
+        actorType: 'human',
+        actorId: input.user.id,
+        action: 'oauth.client_metadata_approved',
+        targetEmail: input.user.email,
+        details: { client_id_host: client.host, name: client.clientName },
+      });
+    }
+    const code = randomToken(32);
     await this.deps.repo.insertAuthCode({
       id: hashToken(code),
       clientId: client.id,

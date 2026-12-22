@@ -119,6 +119,7 @@ export const readHandlers: Partial<Record<McpToolName, ToolHandler>> = {
         { manifest, file, lineStart, lineEnd, search, cursor },
         ctx.requestId,
         previewMeta,
+        ctx.modern === true,
       );
     }
 
@@ -291,6 +292,16 @@ export const readHandlers: Partial<Record<McpToolName, ToolHandler>> = {
         cursor: z.string().optional(),
       })
       .parse(args);
+    // Modern (2026-07-28) requests carry no MCP session, so `session` has nothing to list.
+    // The scope enum and schema stay unchanged for the legacy era.
+    if (input.scope === 'session' && ctx.modern === true) {
+      throw new ServiceError(
+        400,
+        'invalid_request',
+        'Modern (2026-07-28) MCP requests have no session, so scope "session" cannot list anything. Use scope "mine", which is sorted by most recent.',
+        { scope: 'session', suggested_scope: 'mine' },
+      );
+    }
     const result = await ctx.deps.artifacts.list(ctx.actor, {
       scope: input.scope,
       query: input.query,

@@ -41,7 +41,8 @@ export const MAX_SEARCH_LINE_BYTES = 320;
 export const MAX_MANIFEST_FILES = 200;
 /**
  * Upper bound on the serialized JSON-RPC envelope carrying both representations (text fence
- * plus structured content) for one bounded page. Used by regression tests.
+ * plus structured content) for one bounded page, including the 2026-07-28 `resultType` and
+ * `_meta` serverInfo fields on the modern wire. Used by regression tests.
  */
 export const MAX_BOUNDED_RESPONSE_BYTES = 256 * 1024;
 // Base64url of a 512-character ASCII path plus version, range, flags and query digest.

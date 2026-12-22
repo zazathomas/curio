@@ -88,6 +88,7 @@ import { useCommands, type CommandAction } from '../components/CommandPalette';
 import { useToast } from '../components/ToastProvider';
 import { useAnnounce } from '../components/LiveAnnouncer';
 import { ErrorPage } from '../components/ErrorPage';
+import { ExpiredVersionPage } from '../components/ExpiredVersionPage';
 import { CurioSelect, type CurioSelectOption } from '../components/CurioSelect';
 import { isTypingTarget } from '../lib/keyboard';
 import { continueInAgentPrompt, copyToClipboard } from '../lib/handoff';
@@ -1366,6 +1367,16 @@ export function ArtifactPage({ me }: ArtifactPageProps) {
       window.removeEventListener('resize', measure);
     };
   }, [focusMode, readerFill, artifact?.slug]);
+
+  if (error?.expiredVersion) {
+    return (
+      <ExpiredVersionPage
+        slug={slug}
+        detail={error.expiredVersion}
+        authenticated={Boolean(me?.authenticated)}
+      />
+    );
+  }
 
   if (error) {
     const status =

@@ -8,13 +8,16 @@
  * `tools/call` scope + artifact-role checks (AC-5) and actionable errors (AI-7).
  */
 
-import { Hono } from 'hono';
+import { Hono, type Context } from 'hono';
+import { DEFAULT_TOKEN_SCOPES } from '@curio/shared';
 import { WebStandardStreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js';
 import { JSONRPCMessageSchema } from '@modelcontextprotocol/sdk/types.js';
+import { isLegacyRequest } from '@modelcontextprotocol/server';
 import type { AppEnv, Actor } from '../context.js';
 import { CLIENT_NAME_HEADER, MCP_SESSION_HEADER } from '../middleware/auth.js';
 import { recordMcpCheck } from '../services/tokens.js';
 import { buildServer } from './mcp/server.js';
+import { MODERN_PROTOCOL_VERSION, handleModernRequest } from './mcp/modern.js';
 import {
   DEFAULT_MCP_SESSION_LIMITS,
   DEFAULT_MCP_SUBSCRIPTION_LIMITS,
@@ -53,6 +56,17 @@ export interface McpRouteOptions {
 const MAX_MCP_BODY_BYTES = 12 * 1024 * 1024;
 
 const JSON_RPC_VERSION = '2.0';
+
+/** WWW-Authenticate challenge for every 401 from `/mcp` (RFC 6750 / RFC 9728). */
+function mcpUnauthorized(c: Context<AppEnv>, baseUrl: string, message: string): Response {
+  const challenge = [
+    `resource_metadata="${baseUrl}/.well-known/oauth-protected-resource/mcp"`,
+    `scope="${DEFAULT_TOKEN_SCOPES.join(' ')}"`,
+  ];
+  if (c.req.header('authorization') !== undefined) challenge.push('error="invalid_token"');
+  c.header('WWW-Authenticate', `Bearer ${challenge.join(', ')}`);
+  return c.json({ jsonrpc: '2.0', id: null, error: { code: -32001, message } }, 401);
+}
 
 /**
  * Structural JSON-RPC validation for a body that already parsed as JSON.
@@ -170,11 +184,28 @@ async function readMcpPostBody(
       },
     };
   }
-  const envelopeError = invalidEnvelope(parsed);
-  if (envelopeError) {
-    return { ok: false, status: 400, body: { jsonrpc: '2.0', id: null, error: envelopeError } };
-  }
   return { ok: true, parsedBody: parsed };
+}
+
+/**
+ * Whether the request asks for the modern protocol in a way the SDK v2 ladder owns: an
+ * `_meta` envelope claim in the body or a modern `MCP-Protocol-Version` header. Used only to
+ * keep our legacy pre-validation from pre-empting the ladder's own spec errors (`-32020`
+ * header mismatch, `-32022` unsupported version, `-32602` malformed envelope).
+ */
+function claimsModernProtocol(req: Request, body: unknown): boolean {
+  const header = req.headers.get('mcp-protocol-version')?.trim();
+  if (header !== undefined && /^\d{4}-\d{2}-\d{2}$/.test(header) && header >= MODERN_PROTOCOL_VERSION) return true;
+  if (body === null || typeof body !== 'object' || Array.isArray(body)) return false;
+  const params = (body as Record<string, unknown>).params;
+  if (params === null || typeof params !== 'object' || Array.isArray(params)) return false;
+  const meta = (params as Record<string, unknown>)._meta;
+  return (
+    meta !== null &&
+    typeof meta === 'object' &&
+    !Array.isArray(meta) &&
+    Object.hasOwn(meta, 'io.modelcontextprotocol/protocolVersion')
+  );
 }
 
 export function mcpRoutes(deps: McpDeps, options: McpRouteOptions = {}): Hono<AppEnv> {
@@ -184,6 +215,8 @@ export function mcpRoutes(deps: McpDeps, options: McpRouteOptions = {}): Hono<Ap
   const subscriptionLimits = { ...DEFAULT_MCP_SUBSCRIPTION_LIMITS, ...options.limits?.subscriptions };
   const sessionTtlMs = options.limits?.sessionTtlMs ?? SESSION_TTL_MS;
   const sweepIntervalMs = options.limits?.sweepIntervalMs ?? SESSION_SWEEP_INTERVAL_MS;
+  metrics?.describe(MCP_METRICS.requestsLegacy, MCP_METRIC_HELP.requestsLegacy);
+  metrics?.describe(MCP_METRICS.requestsModern, MCP_METRIC_HELP.requestsModern);
   const sessions = new SessionRegistry(sessionLimits, metrics, sessionTtlMs);
   const subscriptionAdmission = new McpSubscriptionAdmission(
     subscriptionLimits,
@@ -225,21 +258,13 @@ export function mcpRoutes(deps: McpDeps, options: McpRouteOptions = {}): Hono<Ap
   app.all('/mcp', async (c) => {
     const actor = c.get('actor');
     if (actor.via !== 'agent' || !actor.userId) {
-      return c.json(
-        {
-          jsonrpc: '2.0',
-          id: null,
-          error: {
-            code: -32001,
-            message:
-              'Authentication required. Send "Authorization: Bearer curio_<prefix>_<secret>" (create a token in Curio Settings).',
-          },
-        },
-        401,
+      return mcpUnauthorized(
+        c,
+        deps.config.baseUrl,
+        'Authentication required. Send "Authorization: Bearer curio_<prefix>_<secret>" (create a token in Curio Settings).',
       );
     }
 
-    sessions.sweep();
     const drainingResponse = () => {
       c.header('Retry-After', String(MCP_LIMIT_RETRY_AFTER_SECONDS));
       return c.json(
@@ -266,7 +291,7 @@ export function mcpRoutes(deps: McpDeps, options: McpRouteOptions = {}): Hono<Ap
       });
       try {
         const parsed = await readMcpPostBody(c.req.raw);
-        if (revoked) return c.json({ jsonrpc: '2.0', id: null, error: { code: -32001, message: 'Authentication required.' } }, 401);
+        if (revoked) return mcpUnauthorized(c, deps.config.baseUrl, 'Authentication required.');
         if (!parsed.ok) return c.json(parsed.body, parsed.status);
         parsedBody = parsed.parsedBody;
       } finally {
@@ -275,6 +300,36 @@ export function mcpRoutes(deps: McpDeps, options: McpRouteOptions = {}): Hono<Ap
     }
 
     if (options.readiness?.isDraining) return drainingResponse();
+
+    // Legacy pre-validation must still decide malformed JSON-RPC bodies the same way it always
+    // has, but a modern-claiming request belongs entirely to the SDK v2 validation ladder.
+    if (parsedBody !== undefined && !claimsModernProtocol(c.req.raw, parsedBody)) {
+      const envelopeError = invalidEnvelope(parsedBody);
+      if (envelopeError) return c.json({ jsonrpc: '2.0', id: null, error: envelopeError }, 400);
+    }
+    // Decision 2: the SDK v2 predicate decides the era; false leaves for the modern path
+    // before any session-table code (sweep, lookup, admission) runs.
+    const modern =
+      parsedBody !== undefined &&
+      !(await isLegacyRequest(c.req.raw, parsedBody, { maxRequestBodySize: MAX_MCP_BODY_BYTES }));
+    metrics?.increment(modern ? MCP_METRICS.requestsModern : MCP_METRICS.requestsLegacy);
+    if (modern) {
+      return handleModernRequest({
+        deps,
+        actor,
+        request: c.req.raw,
+        parsedBody,
+        clientNameHeader: c.req.header(CLIENT_NAME_HEADER),
+        maxRequestBodySize: MAX_MCP_BODY_BYTES,
+        listen: {
+          subscriptions: subscriptionAdmission,
+          subscriptionLimits,
+          ...(options.readiness ? { readiness: options.readiness } : {}),
+        },
+      });
+    }
+
+    sessions.sweep();
     const requestedSession = c.req.header(MCP_SESSION_HEADER) ?? undefined;
     const existing = sessions.get(requestedSession);
     if (requestedSession !== undefined && existing === undefined) {
@@ -401,7 +456,7 @@ export function mcpRoutes(deps: McpDeps, options: McpRouteOptions = {}): Hono<Ap
           await transport.close().catch(() => undefined);
         }
         if (options.readiness?.isDraining) return drainingResponse();
-        return c.json({ jsonrpc: '2.0', id: null, error: { code: -32001, message: 'Authentication required.' } }, 401);
+        return mcpUnauthorized(c, deps.config.baseUrl, 'Authentication required.');
       }
       // The `initialize` handshake is a live connection: record it against the credential that
       // authenticated, so a guide stops waiting as soon as an agent connects.

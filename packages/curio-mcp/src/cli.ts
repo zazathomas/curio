@@ -35,12 +35,12 @@ Usage:
   curio-mcp                                # stdio MCP proxy (CURIO_URL + CURIO_TOKEN, or run login first)
   curio-mcp login [--url <url>] [--device] [--scope "<scopes>"] [--artifact-scope <slug>]
   curio-mcp logout
-  curio-mcp doctor [--url <url>] [--json]
-  curio-mcp list [--url <url>] [--token <token>] [--scope mine|shared|public|session|folder] [--query <text>] [--type <mime>] [--json]
+  curio-mcp doctor [--url <url>] [--token <token>] [--json]
+  curio-mcp list [--url <url>] [--token <token>] [--scope mine|shared|public|session|folder] [--query <text>] [--type <mime>] [--limit <n>] [--json]
   curio-mcp get <slug> [--url <url>] [--token <token>] [--version N] [--out <file>] [--json]
-  curio-mcp share <slug> --email <addr> [--role viewer|contributor|editor] [--unlimited | --expires-in-hours <hours> | --expires-at <iso>] [--json]
-  curio-mcp export <slug> --out <file> [--history] [--comments] [--json]
-  curio-mcp import <file> [--json]
+  curio-mcp share <slug> --email <addr> [--url <url>] [--token <token>] [--role viewer|contributor|editor] [--unlimited | --expires-in-hours <hours> | --expires-at <iso>] [--json]
+  curio-mcp export <slug> --out <file> [--url <url>] [--token <token>] [--history] [--comments] [--json]
+  curio-mcp import <file> [--url <url>] [--token <token>] [--json]
   curio-mcp whoami [--url <url>] [--token <token>] [--json]
   curio-mcp agent init|add|remove|list|prune|service|start|doctor [options]
 

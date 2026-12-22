@@ -1,4 +1,4 @@
-import type { ArtifactView, RenderDoc, VersionView } from './api';
+import { ApiError, type ArtifactView, type RenderDoc, type VersionView } from './api';
 
 /**
  * Viewer loading rules shared by the artifact page and the sandbox surface.
@@ -93,6 +93,52 @@ export function descriptorVersion(
   artifact: Pick<ArtifactView, 'version'> | null | undefined,
 ): number | null {
   return artifact?.version?.version ?? null;
+}
+
+/** The retired version the server named when it answered `404 version_pruned`. */
+export interface ExpiredVersionDetail {
+  requestedVersion: number;
+  currentVersion: number;
+  retentionLimit: number;
+}
+
+/** Terminal viewer load failure; `expiredVersion` is present only for a validated `version_pruned` reply. */
+export interface ViewerLoadError {
+  status: number;
+  message: string;
+  expiredVersion?: ExpiredVersionDetail;
+}
+
+function positiveInteger(value: unknown): number | null {
+  return typeof value === 'number' && Number.isInteger(value) && value > 0 ? value : null;
+}
+
+/**
+ * Narrow the viewer load error state: only a `version_pruned` response whose three version
+ * fields are positive integers may render the expired-version page. Anything else falls back
+ * to the generic error page.
+ */
+export function viewerLoadError(err: unknown): ViewerLoadError {
+  if (!(err instanceof ApiError)) {
+    return { status: 500, message: 'Could not load this artifact.' };
+  }
+  if (
+    err.code === 'version_pruned' &&
+    typeof err.payload === 'object' &&
+    err.payload !== null
+  ) {
+    const requestedVersion = positiveInteger(err.payload.requested_version);
+    const currentVersion = positiveInteger(err.payload.current_version);
+    const retentionLimit = positiveInteger(err.payload.retention_limit);
+    if (requestedVersion !== null && currentVersion !== null && retentionLimit !== null) {
+      return {
+        status: err.status,
+        message: err.message,
+        expiredVersion: { requestedVersion, currentVersion, retentionLimit },
+      };
+    }
+  }
+  return { status: err.status, message: err.message };
 }
 
 /** Raw panes are local drafts even for formats whose inline editor uses a Yjs room. */

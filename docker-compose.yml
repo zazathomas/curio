@@ -1,5 +1,103 @@
 # Team deployment: Curio + Postgres 16 behind your TLS proxy.
 # Terminate TLS for BASE_URL (and RENDER_ORIGIN) and proxy both to :3000.
+#
+# Optional server settings (docs/configuration.md) are listed without values so Compose
+# forwards them from the shell or .env when set and leaves them unset in the container
+# otherwise. Keys owned by the image/stack (HOST, PORT, ASSETS_DIR, EXPORT_WORKER_ENTRY,
+# CHROMIUM_PATH), local-dev auth keys, TAILSCALE_SERVE_HEADERS (needs loopback HOST) and
+# the SQLite connection stay out.
+x-curio-optional-env: &curio-optional-env
+  # Database & backups
+  SQLITE_STARTUP_CHECK:
+  BACKUP_DIR:
+  # Authentication
+  MAGIC_LINK_TTL_MINUTES:
+  SESSION_TTL_DAYS:
+  # Identity plugins & gateways
+  AUTH_PLUGIN:
+  AUTH_PLUGIN_HYBRID:
+  TAILSCALE_SOCKET_PATH:
+  TAILSCALE_CAP_KEY:
+  GATEWAY_JWKS_URL:
+  GATEWAY_JWT_SECRET:
+  GATEWAY_JWT_ISSUER:
+  GATEWAY_JWT_AUDIENCE:
+  GATEWAY_JWT_HEADER:
+  TRUSTED_PROXY_CIDRS:
+  TRUSTED_GATEWAY_TAGS:
+  GATEWAY_USER_EMAIL_HEADER:
+  GATEWAY_USER_NAME_HEADER:
+  GATEWAY_MCP_DEFAULT_SCOPES:
+  # Email
+  EMAIL_SINK_DIR:
+  EMAIL_SINK_RETENTION_HOURS:
+  # Policy & governance
+  POLICY_EDITORS_CAN_INVITE:
+  INVITE_EXPIRY_DAYS:
+  MAX_GRANTS_PER_ARTIFACT:
+  MAX_VERSIONS_PER_ARTIFACT:
+  # Rendering & capabilities
+  CDN_ALLOWLIST:
+  CAP_DOWNLOADS:
+  CAP_STORAGE:
+  CAP_AI_COMPLETE:
+  CAP_CONNECTORS:
+  ELICITATION_CLIENT_ALLOWLIST:
+  ELICITATION_TIMEOUT_MS:
+  # Limits
+  MAX_CONTENT_BYTES:
+  MAX_RENDERED_BYTES:
+  MAX_BUNDLE_FILES:
+  MAX_ASSET_BYTES:
+  MAX_USER_ASSET_BYTES:
+  MAX_STORAGE_BYTES:
+  MAX_STORAGE_VALUE_BYTES:
+  MAX_DOWNLOAD_BYTES:
+  # Collaboration & comments
+  MAX_ROOM_PARTICIPANTS:
+  COLLAB_SNAPSHOT_INTERVAL_MS:
+  COLLAB_GRANT_CACHE_MS:
+  AGENT_COMMENT_HOURLY_CAP:
+  # Assets & object storage
+  ASSET_STORE:
+  S3_BUCKET:
+  S3_REGION:
+  S3_ENDPOINT:
+  S3_PREFIX:
+  S3_FORCE_PATH_STYLE:
+  AWS_ACCESS_KEY_ID:
+  AWS_SECRET_ACCESS_KEY:
+  # Exports
+  EXPORT_WORKER_TIMEOUT_MS:
+  EXPORT_WORKER_MAX_MEMORY_MB:
+  # OAuth, MCP & agents
+  OAUTH_ACCESS_TOKEN_TTL_SECONDS:
+  OAUTH_REFRESH_TOKEN_TTL_DAYS:
+  OAUTH_CLIENT_METADATA_ENABLED:
+  # In-artifact AI
+  MODEL_BASE_URL:
+  MODEL_API_KEY:
+  MODEL_MODEL:
+  USER_DAILY_TOKENS:
+  ALLOW_VIEWER_BYOK:
+  # Retention, secret scanning & embedding
+  RETENTION_DAYS:
+  RETENTION_PURGE_GRACE_DAYS:
+  SECRET_SCAN_MODE:
+  EMBED_FRAME_ANCESTORS:
+  # Live artifacts & schedulers
+  REFRESH_SCHEDULER_ENABLED:
+  REFRESH_MIN_INTERVAL_SECONDS:
+  JIT_GRANT_SWEEP_INTERVAL_MS:
+  # Branding
+  BRAND_NAME:
+  BRAND_LOGO_URL:
+  BRAND_FAVICON_URL:
+  BRAND_BANNER_TEXT:
+  BRAND_BANNER_TONE:
+  # Logging
+  LOG_LEVEL:
+
 services:
   app:
     image: ${CURIO_IMAGE:-ghcr.io/zazathomas/curio:latest}
@@ -55,6 +153,8 @@ services:
       INSPECTION_STORE_SUMMARIES: ${INSPECTION_STORE_SUMMARIES:-false}
       INSPECTION_AUTO_PUBLISH: ${INSPECTION_AUTO_PUBLISH:-false}
       INSPECTION_QUEUE_DIR: /data/inspection-queue
+      # Optional settings from x-curio-optional-env (explicit entries above win).
+      <<: *curio-optional-env
     volumes:
       - curio-data:/data
       - curio-export-queue:/data/export-queue

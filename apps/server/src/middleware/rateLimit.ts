@@ -100,6 +100,8 @@ export const RATE_LIMITS = {
   publicReadArtifact: { namespace: 'public_read_artifact', limit: 600, windowMs: 60_000 },
   /** Anonymous sign-in attempts per IP. */
   signInIp: { namespace: 'signin_ip', limit: 30, windowMs: 900_000 },
+  /** CIMD client_id metadata document lookups per user (oauth/authorize GET and POST). */
+  oauthClientMetadataUser: { namespace: 'oauth_client_metadata_user', limit: 10, windowMs: 60_000 },
 } as const;
 
 export interface RateLimitDenied {

@@ -24,6 +24,7 @@ import {
 import { recordAudit } from './audit.js';
 import { PENDING_TTL_MS } from './confirmations.js';
 import { ServiceError, invalidRequest, notFound } from './errors.js';
+import { proposalReviewPath } from './proposalLinks.js';
 import { folderRoleMap, groupIdsForActor } from './sharing.js';
 
 export type InboxKind = 'mention' | 'proposal' | 'confirmation';
@@ -383,7 +384,7 @@ export class ReviewInboxService {
             artifact_title: artifact.title,
             label: row.title,
             reason: `${who} proposed this change; review the diff.${stale}`,
-            url: `/a/${artifact.slug}?proposals=1&proposal=${row.id}`,
+            url: proposalReviewPath(artifact.slug, row.id),
             actor_email: email,
             actor_via: row.authorVia === 'agent' ? 'agent' : 'web',
             expires_at: null,

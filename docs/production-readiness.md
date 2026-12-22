@@ -90,7 +90,7 @@ Use **Postgres 16** for production (SQLite is for single-node local or small-tea
 
 ## Bounded Work and MCP State
 
-Every costly lane and every MCP session/subscription is admitted against a **per-process** bound. The defaults are conservative for one modest server process; a deployment's capacity is the sum over replicas, not a cluster-wide quota.
+Every costly lane, every 2025-era MCP session and every MCP subscription is admitted against a **per-process** bound. The defaults are conservative for one modest server process; a deployment's capacity is the sum over replicas, not a cluster-wide quota.
 
 | Control | Default (per process) | Refusal |
 |---|---|---|
@@ -100,12 +100,12 @@ Every costly lane and every MCP session/subscription is admitted against a **per
 | Connector lane | 8 concurrent, 16 queued, 10 s wait | `503 work_overloaded`, `Retry-After: 5` |
 | Export queue files | 64 jobs / 256 MiB in `EXPORT_QUEUE_DIR` | `503 work_overloaded`, `reason: queue_full` |
 | Inspection queue (when enabled) | 32 jobs / 128 MiB shared queue, 8 in-flight per user, 4 per credential, 8 concurrent / 16 waiting per process, 10 s wait grace | `429` / `503` with `Retry-After: 5` |
-| MCP sessions | 1,000 per replica, 50 per principal, 30 min TTL, 60 s sweep | `503` (replica) / `429` (principal), `Retry-After: 5` |
+| MCP sessions (2025-era) | 1,000 per replica, 50 per principal, 30 min TTL, 60 s sweep | `503` (replica) / `429` (principal), `Retry-After: 5` |
 | MCP subscriptions | 500 per artifact, 25 per principal, 2,000 per replica | JSON-RPC `-32002`, `retryable: true` |
 
 - **Export worker** still enforces `EXPORT_WORKER_TIMEOUT_MS` (default `30000`) and `EXPORT_WORKER_MAX_MEMORY_MB` (default `512`). The lane bounds queueing; it does not replace the worker's own caps.
 - **Bulk export** keeps its 200-artifact ceiling, 64 MiB raw-input cap, 16 MiB inlined-asset cap and final `MAX_DOWNLOAD_BYTES` check. Version reads are batched in chunks of 50 with an 8 MiB payload budget; a single larger version is read alone.
-- **Sessions are ephemeral.** A replacement replica answers a marked 404 (`X-Curio-Mcp-Session: not-found`) and the connector re-initializes, replays authorized subscriptions and reopens the stream. Keep ClientIP affinity on the server Service (the chart sets it when replicas are greater than one or autoscaling is enabled) for multi-request session continuity: without affinity or equivalent sticky routing, a later request can land on another replica, forcing a handshake and losing in-flight server requests from the old session. During drain, new sessions and stale session requests get `503` with `Retry-After`, so clients move elsewhere.
+- **Legacy sessions are ephemeral.** 2025-era MCP sessions (`initialize` + `Mcp-Session-Id`) are per replica. A replacement replica answers a marked 404 (`X-Curio-Mcp-Session: not-found`) and the connector re-initializes, replays authorized subscriptions and reopens the stream. Keep ClientIP affinity on the server Service (the chart sets it when replicas are greater than one or autoscaling is enabled) for multi-request session continuity: without affinity or equivalent sticky routing, a later request can land on another replica, forcing a handshake and losing in-flight server requests from the old session. During drain, new sessions and stale session requests get `503` with `Retry-After`, so clients move elsewhere. 2026-07-28 MCP requests carry no session state and need no sticky routing; any replica can serve them.
 - **Scale by adding replicas**, not by raising a lane's concurrency: each extra slot consumes process memory and upstream connections. Raising MCP caps raises retained state on every replica.
 - **Metrics are per process.** Sum `curio_work_*` and `curio_mcp_*` across scraped replicas; see [monitoring.md](monitoring.md#bounded-work-and-mcp-session-metrics-phase-4) for names and starter alerts. A single `curio_mcp_session_recoveries_total` increment after a rollout is expected; a sustained rate is not.
 

@@ -94,6 +94,8 @@ export const MCP_METRICS = {
   subscriptionsInitializing: 'mcp_subscriptions_initializing',
   subscriptionsDesired: 'mcp_subscriptions_desired',
   subscriptionRejected: 'mcp_subscriptions_rejected',
+  requestsLegacy: 'mcp_requests_legacy',
+  requestsModern: 'mcp_requests_modern',
 } as const;
 
 export const MCP_METRIC_HELP = {
@@ -111,6 +113,8 @@ export const MCP_METRIC_HELP = {
   subscriptionsInitializing: 'MCP resources/subscribe requests currently holding an admission reservation before authorization completes.',
   subscriptionsDesired: 'MCP resource URIs a session currently wants (live or awaiting authorization) on this replica.',
   subscriptionRejected: 'MCP resources/subscribe requests refused because a subscription cap was reached.',
+  requestsLegacy: 'Authenticated /mcp requests served on the 2025-era protocol (initialize + Mcp-Session-Id).',
+  requestsModern: 'Authenticated /mcp requests served on the 2026-07-28 per-request envelope era.',
 } as const;
 
 export type SessionCloseReason = 'client' | 'idle' | 'revoked' | 'drained';

@@ -131,6 +131,9 @@ describe('M24 staged edit proposals', () => {
     });
     expect(staged.status, JSON.stringify(staged.body)).toBe(201);
     const proposalId = (staged.body as { proposal: { id: string } }).proposal.id;
+    expect((staged.body as { proposal_url: string }).proposal_url).toBe(
+      `/a/${artifact.slug}?proposals=1&proposal=${proposalId}`,
+    );
 
     // Nothing was published yet.
     const afterStage = await webRequest(harness, owner, `/api/v1/artifacts/${artifact.slug}`);
@@ -285,11 +288,14 @@ describe('M24 staged edit proposals', () => {
     );
     expect(patched.status).toBe(200);
     const callBody = JSON.parse(await patched.text()) as {
-      result: { structuredContent: { status?: string; proposal_id?: string; base_version?: number }; isError?: boolean };
+      result: { structuredContent: { status?: string; proposal_id?: string; proposal_url?: string; base_version?: number }; isError?: boolean };
     };
     expect(callBody.result.isError).toBeFalsy();
     expect(callBody.result.structuredContent.status).toBe('proposal_created');
     expect(callBody.result.structuredContent.base_version).toBe(1);
+    expect(callBody.result.structuredContent.proposal_url).toBe(
+      `${harness.config.baseUrl}/a/${artifact.slug}?proposals=1&proposal=${callBody.result.structuredContent.proposal_id}`,
+    );
 
     // v1 is untouched and the change is reviewable.
     const stillV1 = await webRequest(harness, owner, `/api/v1/artifacts/${artifact.slug}`);
@@ -348,7 +354,11 @@ describe('M24 staged edit proposals', () => {
       body: { content: '# v3 proposed by human\n', parent_version: 2 },
     });
     expect(lockedHumanEdit.status, JSON.stringify(lockedHumanEdit.body)).toBe(200);
-    expect((lockedHumanEdit.body as { status?: string }).status).toBe('proposal_created');
+    const routedHumanEdit = lockedHumanEdit.body as { status?: string; proposal_id?: string; proposal_url?: string };
+    expect(routedHumanEdit.status).toBe('proposal_created');
+    expect(routedHumanEdit.proposal_url).toBe(
+      `${harness.config.baseUrl}/a/${artifact.slug}?proposals=1&proposal=${routedHumanEdit.proposal_id}`,
+    );
 
     // Once unlocked (default state), editors publish directly again.
     await webRequest(harness, owner, `/api/v1/artifacts/${artifact.slug}/proposal-lock`, {

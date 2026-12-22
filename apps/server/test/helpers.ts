@@ -7,6 +7,7 @@ import { sql } from 'drizzle-orm';
 import { rmSync } from 'node:fs';
 import { rm } from 'node:fs/promises';
 import { loadConfig, type AppConfig } from '../src/config.js';
+import type { ClientMetadataTransport, HostResolver } from '../src/services/clientMetadata.js';
 import { createDatabase, runMigrations, type Db } from '../src/db/index.js';
 import { Repo } from '../src/db/repo.js';
 import { createApp, type CurioApp } from '../src/index.js';
@@ -27,6 +28,10 @@ export interface HarnessOptions {
   peer?: { address: string | null; port: number | null };
   /** Capture structured logs instead of discarding them (privacy assertions). */
   logger?: Logger;
+  /** Test seam: CIMD host resolver and transport (real ones by default). */
+  clientMetadataResolver?: HostResolver;
+  clientMetadataTransport?: ClientMetadataTransport;
+  clientMetadataNow?: () => number;
 }
 
 export function testEnv(extra: Record<string, string | undefined> = {}): NodeJS.ProcessEnv {
@@ -338,6 +343,9 @@ export async function createHarness(options: HarnessOptions = {}): Promise<Harne
     skipPostgresBus: true,
     skipStartupOrphanSweep: true,
     ...(options.peer ? { peerResolver: () => options.peer ?? { address: null, port: null } } : {}),
+    ...(options.clientMetadataResolver ? { clientMetadataResolver: options.clientMetadataResolver } : {}),
+    ...(options.clientMetadataTransport ? { clientMetadataTransport: options.clientMetadataTransport } : {}),
+    ...(options.clientMetadataNow ? { clientMetadataNow: options.clientMetadataNow } : {}),
   });
   return {
     app: curio.app,

@@ -101,6 +101,7 @@ Terminate TLS in Caddy, Traefik, Nginx, or Envoy Gateway for **two distinct host
 Make sure your reverse proxy:
 - Forwards WebSocket upgrades (`Upgrade` / `Connection`) for `/ws/collab/:slug` while preserving the browser's `Origin` header.
 - Disables response buffering for SSE (`/api/artifacts/:slug/events`).
+- Preserves the `X-Curio-Mcp-Session: not-found` response header for 2025-era MCP session recovery. Keep ClientIP affinity for multi-request legacy sessions when running multiple replicas; 2026-07-28 MCP requests are per-request and need no sticky routing.
 
 ---
 
@@ -108,23 +109,18 @@ Make sure your reverse proxy:
 
 Best for single-node teams that want the isolated no-network `export-worker` without managing a separate database server.
 
-Create a `.env` file (never commit `.env`):
+Create a `.env` file from the tracked [`.env.example`](../.env.example) template (never commit `.env`) and fill in the empty `SESSION_SECRET`:
 
 ```bash
-cat > .env <<EOF
-BASE_URL=https://curio.example.com
-RENDER_ORIGIN=https://render.curio.example.com
-AUTH_MODE=magic_link
-SESSION_SECRET=$(openssl rand -base64 32)
-SMTP_HOST=smtp.example.com
-SMTP_PORT=587
-SMTP_USER=curio
-SMTP_PASSWORD=replace-me
-SMTP_FROM=curio@example.com
-OPERATOR_EMAILS=you@example.com
-EOF
+cp .env.example .env
 chmod 600 .env
+SESSION_SECRET="$(openssl rand -base64 32)"
+(umask 077; sed -e "s|^SESSION_SECRET=.*|SESSION_SECRET=${SESSION_SECRET}|" .env > .env.tmp)
+mv .env.tmp .env
+unset SESSION_SECRET
 ```
+
+The template leaves required secrets empty so Compose refuses an unedited `.env`, and lists commonly used optional settings (SMTP, OIDC, capabilities, S3/RustFS) as comments. The empty `POSTGRES_*` keys are only used by the Postgres stack.
 
 Start the stack and verify readiness:
 
@@ -137,6 +133,8 @@ curl -sf http://127.0.0.1:3000/readyz
 Useful commands:
 - **Logs**: `docker compose -f docker-compose.sqlite.yml logs -f app export-worker`
 - **Upgrade**: `docker compose -f docker-compose.sqlite.yml pull && docker compose -f docker-compose.sqlite.yml up -d`
+
+> **Upgrading from an earlier Compose file:** settings already in `.env` or your deploying shell that Compose previously ignored now reach the `app` container and take effect (for example `LOG_LEVEL`, `CAP_*`, `MAX_*`, `AWS_ACCESS_KEY_ID`). Review `.env` before upgrading; `docker compose -f docker-compose.sqlite.yml config --environment` shows the variables Compose will interpolate, but it prints secrets (and your full shell environment), so do not share its output.
 
 ### SQLite durability
 
@@ -163,25 +161,24 @@ curl -sf -X POST -H "Authorization: Bearer $ADMIN_TOKEN" http://127.0.0.1:3000/a
 
 Recommended for multi-user team deployments. Runs `app`, `postgres:16`, and the no-network `export-worker`.
 
-Create a `.env` file alongside `docker-compose.yml`:
+Create a `.env` file alongside `docker-compose.yml` from the tracked [`.env.example`](../.env.example) template (never commit `.env`) and fill in the empty `SESSION_SECRET`, `POSTGRES_PASSWORD`, and `POSTGRES_APP_PASSWORD`:
 
 ```bash
-cat > .env <<EOF
-BASE_URL=https://curio.example.com
-RENDER_ORIGIN=https://render.curio.example.com
-AUTH_MODE=magic_link
-SESSION_SECRET=$(openssl rand -base64 32)
-POSTGRES_PASSWORD=$(openssl rand -base64 24)
-POSTGRES_APP_PASSWORD=$(openssl rand -base64 24)
-SMTP_HOST=smtp.example.com
-SMTP_PORT=587
-SMTP_USER=curio
-SMTP_PASSWORD=replace-me
-SMTP_FROM=curio@example.com
-OPERATOR_EMAILS=you@example.com
-EOF
+cp .env.example .env
 chmod 600 .env
+SESSION_SECRET="$(openssl rand -base64 32)"
+POSTGRES_PASSWORD="$(openssl rand -hex 24)"
+POSTGRES_APP_PASSWORD="$(openssl rand -hex 24)"
+(umask 077; sed \
+  -e "s|^SESSION_SECRET=.*|SESSION_SECRET=${SESSION_SECRET}|" \
+  -e "s|^POSTGRES_PASSWORD=.*|POSTGRES_PASSWORD=${POSTGRES_PASSWORD}|" \
+  -e "s|^POSTGRES_APP_PASSWORD=.*|POSTGRES_APP_PASSWORD=${POSTGRES_APP_PASSWORD}|" \
+  .env > .env.tmp)
+mv .env.tmp .env
+unset SESSION_SECRET POSTGRES_PASSWORD POSTGRES_APP_PASSWORD
 ```
+
+The template leaves required secrets empty so Compose refuses an unedited `.env`, and lists commonly used optional settings (SMTP, OIDC, capabilities, S3/RustFS) as comments.
 
 Start the stack (both `app` and `export-worker` pull `ghcr.io/zazathomas/curio:latest`) and verify health:
 
@@ -195,6 +192,8 @@ Useful day-2 commands:
 - **Logs**: `docker compose logs -f app export-worker`
 - **Upgrade**: `docker compose pull && docker compose up -d` (migrations run automatically via `DATABASE_MIGRATE_URL`)
 - **Local dev with Mailpit**: `docker compose -f docker-compose.dev.yml up --build` (Mailpit UI at `http://localhost:8025`)
+
+> **Upgrading from an earlier Compose file:** settings already in `.env` or your deploying shell that Compose previously ignored now reach the `app` container and take effect (for example `LOG_LEVEL`, `CAP_*`, `MAX_*`, `AWS_ACCESS_KEY_ID`). Review `.env` before upgrading; `docker compose config --environment` shows the variables Compose will interpolate, but it prints secrets (and your full shell environment), so do not share its output.
 
 Key production hardening built into `docker-compose.yml`:
 - **Least-privilege Postgres roles (`AD-3`)**: `DATABASE_MIGRATE_URL` connects as the schema owner (`curio`) for DDL; `DATABASE_URL` connects as `curio_app`, which holds `INSERT` and `SELECT` only on `audit_log`.

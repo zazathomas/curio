@@ -44,6 +44,11 @@ import { CollabService } from './services/collab.js';
 import { PendingEditService } from './services/pendingEdits.js';
 import { AssetService } from './services/assets.js';
 import { OAuthService } from './services/oauth.js';
+import {
+  ClientMetadataService,
+  type ClientMetadataTransport,
+  type HostResolver,
+} from './services/clientMetadata.js';
 import { ExportService } from './services/export.js';
 import { oauthRoutes } from './routes/oauth.js';
 import { adminRoutes } from './routes/admin.js';
@@ -176,12 +181,13 @@ const vendorDir = process.env.VENDOR_DIR ?? fileURLToPath(new URL('../vendor', i
 const SPA_SHELL_PATHS = new Set(['/auth/signin', '/auth/signin/']);
 
 /**
- * Prefixes that never fall through to the SPA shell: an unknown API, auth, or SCIM route
- * must stay a JSON `404` rather than return the app's HTML, and a missing bundle file is a
- * `404` too — answering `index.html` with a JS or CSS content type makes the browser parse
- * markup as code (and on RENDER_ORIGIN it would hand the sandbox frame an app document).
+ * Prefixes that never fall through to the SPA shell: an unknown API, auth, SCIM or
+ * `/.well-known/` route must stay a JSON `404` rather than return the app's HTML (OAuth clients
+ * parse well-known metadata as JSON), and a missing bundle file is a `404` too — answering
+ * `index.html` with a JS or CSS content type makes the browser parse markup as code (and on
+ * RENDER_ORIGIN it would hand the sandbox frame an app document).
  */
-const JSON_ONLY_PREFIXES = ['/api/', '/auth/', '/scim/', '/vendor/', '/assets/'];
+const JSON_ONLY_PREFIXES = ['/api/', '/auth/', '/scim/', '/vendor/', '/assets/', '/.well-known/'];
 
 /** True when `pathname` should be served the SPA `index.html` by the catch-all route. */
 function servesSpaShell(pathname: string): boolean {
@@ -229,6 +235,12 @@ export interface CreateAppOptions {
   skipStartupOrphanSweep?: boolean | undefined;
   /** Test seam: per-artifact interactive refresh floor; production uses REFRESH_RATE_LIMIT_MS. */
   refreshRateLimitMs?: number | undefined;
+  /** Test seam: CIMD host resolver; production uses dns.lookup. */
+  clientMetadataResolver?: HostResolver | undefined;
+  /** Test seam: CIMD HTTP transport; production uses the pinned https transport. */
+  clientMetadataTransport?: ClientMetadataTransport | undefined;
+  /** Test seam: CIMD cache clock; production uses Date.now. */
+  clientMetadataNow?: (() => number) | undefined;
 }
 
 export async function createApp(options: CreateAppOptions): Promise<CurioApp> {
@@ -397,7 +409,12 @@ export async function createApp(options: CreateAppOptions): Promise<CurioApp> {
   // Automatic post-publish inspection stays fire-and-forget and never affects the write result.
   artifacts.setPublishObserver((event) => inspectionAutomation.schedule(event));
   // AUTH-3: OAuth/CLI logins send the same new-session security alert as browser sessions.
-  const oauth = new OAuthService({ repo, config, logger, email, broker });
+  const clientMetadata = new ClientMetadataService({
+    resolver: options.clientMetadataResolver,
+    transport: options.clientMetadataTransport,
+    now: options.clientMetadataNow,
+  });
+  const oauth = new OAuthService({ repo, config, logger, email, broker, limiter, clientMetadata });
   const exports = new ExportService({
     repo,
     policy,
