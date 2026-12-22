@@ -18,6 +18,7 @@ import {
   type InspectSummary,
 } from '@curio/shared';
 import { ServiceError } from '../../../services/errors.js';
+import { slugFrom } from '../uri.js';
 import { fenceUntrustedJson } from '../results.js';
 import type { McpContentBlock, McpToolName, McpToolResult, ToolHandler } from '../contracts.js';
 
@@ -110,7 +111,7 @@ function imageLabel(result: InspectResult, capture: InspectCapture, index: numbe
   };
 }
 
-export function formatInspectResult(result: InspectCombinedResult): McpToolResult {
+export function formatInspectResult(result: InspectCombinedResult, id: string | number): McpToolResult {
   const content: McpContentBlock[] = [];
   const meta = {
     type: 'inspection_result',
@@ -167,7 +168,7 @@ export function formatInspectResult(result: InspectCombinedResult): McpToolResul
     untrusted_kinds: result.status === 'ok' ? ['inspection_diagnostics'] : ['inspection_diagnostics', 'inspection_error'],
   };
   // Bound the actual wire envelope before handing it to the transport.
-  const observed = Buffer.byteLength(JSON.stringify({ content, structuredContent }));
+  const observed = Buffer.byteLength(JSON.stringify({ jsonrpc: '2.0', id, result: { content, structuredContent } }));
   if (observed > MAX_MCP_INSPECT_RESPONSE_BYTES) {
     throw new ServiceError(
       413,
@@ -263,6 +264,15 @@ function assertResultBinding(request: InspectRequest, result: InspectCombinedRes
 
 export const inspectionHandlers: Partial<Record<McpToolName, ToolHandler>> = {
   async curio_inspect(ctx, args) {
+    const source = args.source;
+    if (source && typeof source === 'object' && !Array.isArray(source) &&
+        'artifact' in source && typeof source.artifact === 'string') {
+      try {
+        args = { ...args, source: { ...source, artifact: slugFrom(source.artifact) } };
+      } catch {
+        throw new ServiceError(400, 'validation_error', 'Invalid artifact reference.');
+      }
+    }
     const parsed = inspectRequestSchema.safeParse(args);
     if (!parsed.success) {
       // Never serialize Zod's union trees, unknown keys or entire invalid file paths. These
@@ -277,6 +287,6 @@ export const inspectionHandlers: Partial<Record<McpToolName, ToolHandler>> = {
     const result = inspectCombinedResultSchema.parse(raw);
     assertResultBinding(request, result);
     // Multimodal image blocks are valid MCP CallToolResult content alongside text blocks.
-    return formatInspectResult(result);
+    return formatInspectResult(result, ctx.requestId);
   },
 };

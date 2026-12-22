@@ -10,6 +10,7 @@ import path from 'node:path';
 import sharp from 'sharp';
 import { describe, expect, it } from 'vitest';
 import {
+  hashInspectionFiles,
   INSPECT_DEFAULT_COMPARISON_THRESHOLDS,
   MIME,
   inspectRenderPackageSchema,
@@ -61,6 +62,13 @@ function jobFor(
   options: Partial<InspectOptions> = {},
   compareSource?: InspectRenderSnapshot,
 ): ReturnType<typeof inspectRenderPackageSchema.parse> {
+  for (const snapshot of [source, compareSource]) {
+    if (!snapshot) continue;
+    if (snapshot.content != null) snapshot.provenance.content_sha256 = createHash('sha256').update('single\n' + snapshot.content).digest('hex');
+    if (snapshot.files) snapshot.provenance.rendered_sha256 = hashInspectionFiles(snapshot.files);
+    if (snapshot.rendered_html != null) snapshot.provenance.rendered_sha256 = createHash('sha256').update(snapshot.rendered_html).digest('hex');
+    for (const asset of Object.values(snapshot.assets ?? {})) asset.sha256 = createHash('sha256').update(Buffer.from(asset.data_base64, 'base64')).digest('hex');
+  }
   return inspectRenderPackageSchema.parse({
     job_id: JOB_ID,
     source,
@@ -588,6 +596,29 @@ describe('inspection engine: interactions, scrolling and comparisons', () => {
     });
   });
 
+  it('paints fixed and sticky headers once, then restores the live viewport', async () => {
+    const html = '<style>body{margin:0;height:1600px;background:blue}header,nav{height:64px;top:0;background:red}header{position:fixed;width:50%}nav{position:sticky;margin-left:50%}</style><header></header><nav></nav>';
+    const result = assertOk(await executeInspection(jobFor(draftSnapshot(html), {
+      viewport: 'desktop', capture: { mode: 'full_page', format: 'png' }, steps: [
+        { action:'scroll', direction:'down', amount:500 }, { action:'capture' },
+      ],
+    })));
+    for (const x of [50, 800]) {
+      const full = await captureBuffer(result.captures[0]!);
+      await expectPixel(full, x, 20, [255,0,0]);
+      await expectPixel(full, x, 820, [0,0,255]);
+      await expectPixel(await captureBuffer(result.captures[1]!), x, 20, [255,0,0]);
+    }
+  });
+
+  it('fails when a startup error outlives its placeholder even with diagnostics off', async () => {
+    const html = '<main>Loading</main><script>setTimeout(()=>document.body.replaceChildren(),400);throw Error()</script>';
+    const result = await executeInspection(jobFor(draftSnapshot(html), {
+      diagnostics: false, steps: [{action:'wait_for',timeout_ms:650},{action:'capture'}],
+    }));
+    expect(result.status).toBe('render_failed');
+  });
+
   it('stitches full-page slices without changing vh, height queries or scenario scroll position', async () => {
     const html = `<style>body{margin:0}section{height:100vh;background:red}section+section{background:blue}
       @media(min-height:801px){section{background:black}}footer{height:57px;background:lime}</style>
@@ -759,6 +790,14 @@ describe('inspection engine: interactions, scrolling and comparisons', () => {
 });
 
 describe('inspection engine: diagnostics, isolation and fail-closed behavior', () => {
+  it('rejects changed content or asset bytes before launching Chromium', async () => {
+    const job = jobFor(draftSnapshot('first', {assets: {icon: await solidPngBase64('blue')}}));
+    job.source.content = 'other';
+    await expect(executeInspection(job)).rejects.toThrow(/digest mismatch/);
+    job.source.content = 'first';
+    job.source.assets!.icon!.sha256 = SHA_BASE;
+    await expect(executeInspection(job)).rejects.toThrow(/digest mismatch/);
+  });
   it('enforces CSP before the first script regardless of missing or misleading head markup', async () => {
     const first = `<script>let blocked = false;
       try { new Function('return 1')(); } catch (e) { blocked = e.name === 'EvalError'; }

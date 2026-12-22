@@ -19,6 +19,7 @@ import {
   canPerform,
   hasRole,
   hasScope,
+  hashInspectionFiles,
   inspectSourceSchema,
   MAX_INSPECT_ASSET_BYTES,
   MAX_INSPECT_FILES,
@@ -190,9 +191,7 @@ function draftInputSha256(source: Extract<InspectSource, { kind: 'draft' }>): st
   hash.update('\n');
   if (source.files) {
     hash.update('files\n');
-    for (const key of Object.keys(source.files).sort()) {
-      hash.update(`${key}\n${source.files[key] ?? ''}\n`);
-    }
+    hash.update(hashInspectionFiles(source.files));
   } else {
     hash.update('content\n');
     hash.update(source.content ?? '');

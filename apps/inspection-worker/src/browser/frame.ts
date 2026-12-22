@@ -1088,11 +1088,42 @@ async function captureFullPage(
   const height = Math.max(viewport.height, current.contentHeight);
   const { width: pixelWidth, height: pixelHeight } = inspectPhysicalSize(options.viewport, height);
   const slices: Array<{ input: Buffer; left: number; top: number }> = [];
+  // Sticky elements belong at their natural document positions. Fixed overlays
+  // are painted once, then hidden without reflow for subsequent tiles. Keep
+  // restoration state inside the page, not in serialized artifact output.
+  const restore = height > viewport.height ? await frame.evaluateHandle(() => {
+    const changes: Array<() => void> = [];
+    const fixed: HTMLElement[] = [];
+    function change(node: HTMLElement, property: string, value: string) {
+      const before = node.style.getPropertyValue(property);
+      const priority = node.style.getPropertyPriority(property);
+      changes.push(() => node.style.setProperty(property, before, priority));
+      node.style.setProperty(property, value, 'important');
+    }
+    const elements = document.getElementsByTagName('*');
+    if (elements.length > 50000) throw new Error('Full-page layout exceeds inspection limits');
+    const sticky: HTMLElement[] = [];
+    for (const el of Array.from(elements)) {
+      if (!(el instanceof HTMLElement)) continue;
+      const position = getComputedStyle(el).position;
+      if (position === 'sticky') sticky.push(el);
+      if (position === 'fixed') fixed.push(el);
+    }
+    for (const el of sticky) {
+      change(el, 'position', 'relative');
+      for (const side of ['top', 'right', 'bottom', 'left']) change(el, side, 'auto');
+    }
+    return (done: boolean) => {
+      if (done) { for (const undo of changes.reverse()) undo(); }
+      else { for (const el of fixed) change(el, 'opacity', '0'); }
+    };
+  }) : undefined;
   try {
     for (let y = 0; y < height; y += viewport.height) {
       const top = Math.round(y * viewport.device_scale_factor);
       const rows = Math.round(Math.min(y + viewport.height, height) * viewport.device_scale_factor) - top;
       if (rows === 0) break;
+      if (y === viewport.height && restore) await restore.evaluate(apply => apply(false));
       const offset = Math.min(y, height - viewport.height);
       await scrollFrame(frame, 0, offset, deadlineAt);
       const actual = await frameEvaluate(frame, () => window.scrollY, deadlineAt);
@@ -1111,6 +1142,9 @@ async function captureFullPage(
       slices.push({ input, top, left: 0 });
     }
   } finally {
+    if (restore) {
+      try { await restore.evaluate(apply => apply(true)); } finally { await restore.dispose(); }
+    }
     await scrollFrame(frame, current.scrollX, current.scrollY, deadlineAt);
   }
   requireBudget(deadlineAt);
@@ -1312,7 +1346,6 @@ export async function renderSnapshot(
       }
     };
     checkRender(after);
-    const startupErrors = counts.page_error_count;
     const unstable = after.contentWidth !== before.contentWidth || after.contentHeight !== before.contentHeight ||
       after.fingerprint !== before.fingerprint;
 
@@ -1435,7 +1468,7 @@ export async function renderSnapshot(
     }
 
     assertPinned();
-    if (counts.page_error_count > startupErrors) checkRender(measurement);
+    checkRender(measurement);
     const diagnostics = buildDiagnostics({ options, counts, measurement, unstable });
 
     return {

@@ -407,10 +407,18 @@ export async function runInspectionChildProcess(
   try {
     const child = spawn(process.execPath, args, {
       env: childEnv(workspace),
-      stdio: ['pipe', 'pipe', 'pipe'],
+      // fd 3 is a lifetime pipe, not a PID file. The peer sees EOF even on SIGKILL.
+      stdio: ['pipe', 'pipe', 'pipe', 'pipe'],
       detached: true,
     });
     pid = child.pid;
+    const lifetime = child.stdio[3];
+    if (!lifetime) {
+      child.once('error', () => {});
+      throw new InspectionCleanupFailure('Inspection lifetime pipe unavailable.');
+    }
+    lifetime.on('error', () => lifetime.destroy());
+    child.once('exit', () => lifetime.destroy());
     return await superviseChild(child, job, serialized, wallMs, options.signal);
   } finally {
     await terminateJobGroup(pid);

@@ -6,6 +6,7 @@
 
 import type { Browser } from 'playwright-core';
 import sharp from 'sharp';
+import { matchesSnapshot } from './snapshot.js';
 import {
   INSPECT_DEFAULT_COMPARISON_THRESHOLDS,
   MAX_INSPECT_DEADLINE_MS,
@@ -374,6 +375,9 @@ export async function executeInspection(input: InspectRenderPackage): Promise<In
     );
   }
   const job = parsed.data;
+  if (!matchesSnapshot(job.source) || (job.compare_source && !matchesSnapshot(job.compare_source))) {
+    throw new InspectionError('invalid_job', 'validation', 'Inspection package digest mismatch.');
+  }
   const startedAt = Date.now();
   const controller = new AbortController();
   let timer: ReturnType<typeof setTimeout> | undefined;

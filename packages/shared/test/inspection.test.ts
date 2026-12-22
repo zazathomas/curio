@@ -19,6 +19,7 @@ import {
   inspectRenderPackageSchema,
   inspectRequestSchema,
   inspectResultSchema,
+  hashInspectionFiles,
   inspectSummarySchema,
   inspectErrorSchema,
   resolveInspectViewport,
@@ -1316,6 +1317,14 @@ describe('combined multi-viewport results', () => {
 });
 
 describe('sanitized summaries', () => {
+  it('unambiguously binds bundle entries and rejects keys dropped by the record parser', () => {
+    expect(hashInspectionFiles({ 'index.html': 'A\nstyle.css\nB' })).not.toBe(
+      hashInspectionFiles({ 'index.html': 'A', 'style.css': 'B' }),
+    );
+    const files = JSON.parse('{"index.html":"A","__proto__":"B"}');
+    expect(inspectRequestSchema.safeParse({ source: { kind: 'draft', type: 'text/html', files } }).success).toBe(false);
+  });
+
   it('contain only enums, bounded numbers, identifiers and hashes', () => {
     const request = inspectRequestSchema.parse({
       source: { kind: 'proposal', artifact: 'quiet-harbor-4f2a', proposal_id: 'proposal-7', side: 'staged' },
@@ -1329,6 +1338,9 @@ describe('sanitized summaries', () => {
       }),
     });
     const parsed = inspectSummarySchema.parse(summary);
+    expect(inspectSummarySchema.safeParse({ ...summary, diagnostics: {
+      ...summary.diagnostics, sampled_nodes: 0, interactive_total: 0, interactive_unnamed: 100,
+    } }).success).toBe(false);
     const serialized = JSON.stringify(parsed);
     expect(serialized).not.toContain('raw secret text');
     expect(serialized).not.toContain('raw alt text');

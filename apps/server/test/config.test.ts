@@ -155,6 +155,12 @@ describe('config guards', () => {
     expect(warning).not.toMatch(/stdout/i);
   });
 
+  it('keeps the inspection mount disjoint from private data', () => {
+    for (const key of ['SQLITE_PATH','BACKUP_DIR','ASSETS_DIR','EMAIL_SINK_DIR','EXPORT_QUEUE_DIR']) {
+      expect(() => loadConfig({ ...base, INSPECTION_ENABLED:'true', [key]:'/data/X/../inspection-queue/private' })).toThrow(/must not overlap/);
+    }
+  });
+
   it('defaults visual inspection off with a dedicated queue path and gates auto-publish on summary storage', () => {
     const defaults = loadConfig(base);
     expect(defaults.INSPECTION_ENABLED).toBe(false);

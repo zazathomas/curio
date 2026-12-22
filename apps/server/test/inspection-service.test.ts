@@ -444,6 +444,7 @@ describe('manual inspection service', () => {
     harness = await createHarness({ env: {
       INSPECTION_ENABLED: 'true', INSPECTION_AUTO_PUBLISH: 'true', INSPECTION_STORE_SUMMARIES: 'true',
     } });
+    harness.curio.deps.artifacts.setPublishObserver(() => {});
     const owner = await signIn(harness, 'inspect-asset-owner@example.com');
     const actor = webActor(owner);
     const { slug, id } = await createArtifact(harness, owner, { content: '# image' });
@@ -924,7 +925,13 @@ describe('manual inspection service', () => {
       ),
     ).rejects.toMatchObject({ status: 403, code: 'artifact_scope_violation' });
 
-    await harness.repo.deleteVersion(id, 1);
+    const repo = harness.repo;
+    const list = repo.listInspectionSummaries.bind(repo);
+    vi.spyOn(repo, 'listInspectionSummaries').mockImplementationOnce(async (...args) => {
+      const rows = await list(...args);
+      await repo.deleteVersion(id, 1);
+      return rows;
+    });
     await expect(service.summaries(ownerAgent, slug, { version: 1 })).rejects.toMatchObject({
       status: 404,
       code: 'version_pruned',
@@ -933,6 +940,40 @@ describe('manual inspection service', () => {
 });
 
 describe('automatic post-publish inspection', () => {
+  it('rolls back all summaries if the publication claim expires during the last upsert', async () => {
+    harness = await createHarness({ env: {
+      INSPECTION_ENABLED: 'true', INSPECTION_AUTO_PUBLISH: 'true', INSPECTION_STORE_SUMMARIES: 'true',
+    } });
+    const { repo, artifacts } = harness.curio.deps;
+    artifacts.setPublishObserver(() => {});
+    const owner = await signIn(harness, 'claim-expiry@example.com');
+    const { id, slug } = await createArtifact(harness, owner);
+    const { contentSha256 } = (await repo.findVersion(id, 1))!;
+    const inspection = makeService(harness, new FakeQueue());
+    let now = Date.now();
+    let writes = 0;
+    const automation = new InspectionAutomation({ ...harness.curio.deps, inspection, now: () => now });
+    const inspect = inspection.inspect.bind(inspection);
+    vi.spyOn(inspection, 'inspect').mockImplementationOnce(async (...args) => {
+      const result = await inspect(...args);
+      const transaction = repo.transaction.bind(repo);
+      vi.spyOn(repo, 'transaction').mockImplementationOnce((fn, options) => transaction(async tx => {
+        const upsert = tx.upsertInspectionSummary.bind(tx);
+        vi.spyOn(tx, 'upsertInspectionSummary').mockImplementation(async input => {
+          const row = await upsert(input);
+          if (++writes === result.results.length) now += 600_000;
+          return row;
+        });
+        return fn(tx);
+      }, options));
+      return result;
+    });
+    automation.schedule({ artifactId: id, slug, version: 1, contentSha256, actor: webActor(owner) });
+    await waitFor(() => automation.backlog() === 0);
+    expect(writes).toBe(2);
+    expect(await repo.listInspectionSummaries(id, { version: 1 })).toEqual([]);
+  });
+
   it('rechecks the publisher in the summary transaction and releases the claim on revocation', async () => {
     harness = await createHarness({ env: {
       INSPECTION_ENABLED: 'true', INSPECTION_AUTO_PUBLISH: 'true', INSPECTION_STORE_SUMMARIES: 'true',

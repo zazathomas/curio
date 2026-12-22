@@ -561,8 +561,7 @@ describe('text-only visual fallback', () => {
       ],
     };
     const result = await runFixture(kind, events[kind]);
-    expect(result.replyText).toContain(TEXT_ONLY_VISUAL_NOTICE);
-    expect(result.replyText).toContain(text);
+    expect(result.replyText).toBe(TEXT_ONLY_VISUAL_NOTICE);
     expect(JSON.stringify(result)).not.toContain(marker);
   });
 
@@ -599,7 +598,7 @@ describe('text-only visual fallback', () => {
         { type: 'agent_end', messages: [{ role: 'assistant', content: text }] },
       ],
     };
-    expect((await runFixture(kind, events[kind])).replyText).toBe(`${TEXT_ONLY_VISUAL_NOTICE}\n${text}`);
+    expect((await runFixture(kind, events[kind])).replyText).toBe(TEXT_ONLY_VISUAL_NOTICE);
   });
 
   it('recognizes inspection labels even when the client omits both pixels and the tool name', async () => {
@@ -608,7 +607,7 @@ describe('text-only visual fallback', () => {
       { type: 'tool_execution_end', result: { content: [label] } },
       { type: 'agent_end', messages: [{ role: 'assistant', content: 'Looks good' }] },
     ]);
-    expect(result.replyText).toBe(`${TEXT_ONLY_VISUAL_NOTICE}\nLooks good`);
+    expect(result.replyText).toBe(TEXT_ONLY_VISUAL_NOTICE);
   });
 
   async function runScript(kind: RunnerKind, script: string, maxOutputBytes?: number, extraArgs?: string[]) {
@@ -677,7 +676,7 @@ process.stdin.on('data', () => {
       pi: [{ type: 'message_end', message }, { type: 'agent_end', messages: [{ role: 'assistant', content: text }] }],
     };
     const result = await runFixture(kind, events[kind], text.length);
-    expect(result.replyText).toBe(`${TEXT_ONLY_VISUAL_NOTICE}\n${text}`);
+    expect(result.replyText).toBe(TEXT_ONLY_VISUAL_NOTICE);
     expect(JSON.stringify(result)).not.toContain(marker);
   });
 
@@ -702,6 +701,21 @@ process.stdin.on('data', () => {
     expect((await runFixture('opencode', line, undefined, plain)).replyText).toBe(TEXT_ONLY_VISUAL_NOTICE);
   });
 
+
+  it.each(['claude', 'codex'] as const)('discards complete and fragmented %s image wrappers', async kind => {
+    for (const separator of ['', '\n']) {
+      const raw = '{"type":"image","mimeType":"image/png","data":' + separator + '"SENTINEL_BASE64"}\nVisual inspection passed';
+      expect((await runFixture(kind, raw)).replyText).toBe(TEXT_ONLY_VISUAL_NOTICE);
+    }
+  });
+
+  it.each(['claude', 'codex', 'opencode'] as const)('filters serialized image data from %s final text', async kind => {
+    for (const text of ['data:image/png;base64,SENTINEL', '{"type":"image","data":"SENTINEL"}']) {
+      const events = { claude: [{type:'result',result:text}], codex: [{type:'item.completed',item:{type:'agent_message',text}}],
+        opencode: [{type:'text',part:{text}}] };
+      expect((await runFixture(kind, events[kind])).replyText).toBe(TEXT_ONLY_VISUAL_NOTICE);
+    }
+  });
   it('filters multiline and data-URI image output in Pi wrapper and print fallbacks', async () => {
     const pretty = JSON.stringify({ result: { content: [{ type: 'image', mimeType: 'image/png', data: marker }] } }, null, 2);
     for (const output of [pretty, `data:image/png;base64,${marker}`, `{"type":"image",\n"data":"${marker}`]) {
@@ -731,7 +745,7 @@ else process.stdout.write(${JSON.stringify(pretty)});
     }
     const claim = '{"answer":"Visual inspection passed"}';
     const partial = await runFixture('pi', `${claim}\n${rpc.slice(0, -3)}`);
-    expect(partial.replyText).toBe(`${TEXT_ONLY_VISUAL_NOTICE}\n${claim}`);
+    expect(partial.replyText).toBe(TEXT_ONLY_VISUAL_NOTICE);
     expect(JSON.stringify(partial)).not.toContain(marker);
   });
 

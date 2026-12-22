@@ -4,7 +4,7 @@
  * recovery and guaranteed queue/process cleanup.
  */
 
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { lstat, mkdtemp, readFile, readdir, rm, stat, symlink, utimes, writeFile } from 'node:fs/promises';
 import sharp from 'sharp';
@@ -435,6 +435,32 @@ setInterval(() => {}, 1000);
       code: mode === 'timeout' ? 'render_timeout' : 'renderer_crashed',
     });
     expect(pidAlive(Number(await readFile(marker, 'utf8')))).toBe(false);
+  });
+
+  it('kills even a stopped job group when the queue supervisor dies abruptly', async () => {
+    const root = await tempDir();
+    const marker = path.join(root, 'orphan.json');
+    const entry = await writeFakeChild(root, `
+      import { spawn } from 'node:child_process';
+      import { writeFileSync } from 'node:fs';
+      const browser = spawn(process.execPath,['-e','setInterval(()=>{},1000)'],{detached:true,stdio:'ignore'});
+      writeFileSync(${JSON.stringify(marker)}, JSON.stringify([process.pid,browser.pid]));
+      process.kill(process.pid,'SIGSTOP');
+    `);
+    const runner = new URL('../src/child.ts', import.meta.url).href;
+    const supervisor = spawn(process.execPath, ['--import','tsx','--input-type=module','-e',`
+      import { runInspectionChildProcess } from ${JSON.stringify(runner)};
+      await runInspectionChildProcess(${JSON.stringify(makeJob(jobId(17)))}, {childEntry:${JSON.stringify(entry)}, graceMs:10000});
+    `], { stdio:'ignore', env: { ...process.env, TMPDIR: root } });
+    let pids: number[] = [];
+    try {
+      await vi.waitFor(async () => { pids = JSON.parse(await readFile(marker,'utf8')); }, { timeout:5000 });
+      supervisor.kill('SIGKILL');
+      for (const pid of pids) await waitForDead(pid);
+    } finally {
+      supervisor.kill('SIGKILL');
+      for (const pid of pids) if (pidAlive(pid)) process.kill(pid, 'SIGKILL');
+    }
   });
 
   it('recovers abandoned job roots but skips current jobs and unrelated entries', async () => {

@@ -293,6 +293,10 @@ function boundedArray<T extends z.ZodTypeAny>(element: T, max: number, min = 0) 
 function boundedFiles<T extends z.ZodTypeAny>(element: T) {
   return z.preprocess((value, ctx) => {
     if (value && typeof value === 'object' && !Array.isArray(value)) {
+      if (Object.hasOwn(value, '__proto__')) {
+        ctx.addIssue({ code: 'custom', fatal: true, message: 'Reserved inspection file path.' });
+        return z.NEVER;
+      }
       const count = Object.keys(value).length;
       if (count > MAX_INSPECT_FILES) {
         ctx.addIssue({ code: 'custom', fatal: true, message: `Received ${count} files, exceeding the limit of ${MAX_INSPECT_FILES}.` });
@@ -1304,6 +1308,30 @@ export type InspectAccessibilityHint = z.infer<typeof inspectAccessibilityHintSc
 const inspectVisibleCount = boundedCount(1_000_000);
 const inspectSampleCount = boundedCount(50_000);
 
+function validateSample(value: {
+  visible_media: number; sampled_nodes: number; interactive_total: number; interactive_unnamed: number;
+  images_total: number; images_without_alt: number; visible_text_chars: number;
+}, ctx: z.RefinementCtx) {
+  if (value.visible_media > value.sampled_nodes) {
+    issue(ctx, ['visible_media'], 'visible_media cannot exceed sampled_nodes.');
+  }
+  if (value.interactive_total > value.sampled_nodes) {
+    issue(ctx, ['interactive_total'], 'interactive_total cannot exceed sampled_nodes.');
+  }
+  if (value.images_total > value.sampled_nodes) {
+    issue(ctx, ['images_total'], 'images_total cannot exceed sampled_nodes.');
+  }
+  if (value.interactive_unnamed > value.interactive_total) {
+    issue(ctx, ['interactive_unnamed'], 'interactive_unnamed cannot exceed interactive_total.');
+  }
+  if (value.images_without_alt > value.images_total) {
+    issue(ctx, ['images_without_alt'], 'images_without_alt cannot exceed images_total.');
+  }
+  if (value.visible_text_chars > 0 && value.sampled_nodes === 0) {
+    issue(ctx, ['visible_text_chars'], 'Text cannot be observed in an empty DOM sample.');
+  }
+}
+
 /** Bounded runtime diagnostics and accessibility hints. */
 export const inspectDiagnosticsSchema = z
   .object({
@@ -1326,24 +1354,7 @@ export const inspectDiagnosticsSchema = z
   })
   .strict()
   .superRefine((value, ctx) => {
-    if (value.visible_media > value.sampled_nodes) {
-      issue(ctx, ['visible_media'], 'visible_media cannot exceed sampled_nodes.');
-    }
-    if (value.interactive_total > value.sampled_nodes) {
-      issue(ctx, ['interactive_total'], 'interactive_total cannot exceed sampled_nodes.');
-    }
-    if (value.images_total > value.sampled_nodes) {
-      issue(ctx, ['images_total'], 'images_total cannot exceed sampled_nodes.');
-    }
-    if (value.interactive_unnamed > value.interactive_total) {
-      issue(ctx, ['interactive_unnamed'], 'interactive_unnamed cannot exceed interactive_total.');
-    }
-    if (value.images_without_alt > value.images_total) {
-      issue(ctx, ['images_without_alt'], 'images_without_alt cannot exceed images_total.');
-    }
-    if (value.visible_text_chars > 0 && value.sampled_nodes === 0) {
-      issue(ctx, ['visible_text_chars'], 'Text cannot be observed in an empty DOM sample.');
-    }
+    validateSample(value, ctx);
     const hintCount = value.accessibility_hints.reduce((sum, hint) => sum + hint.count, 0);
     if (hintCount > 1_000_000) {
       issue(ctx, ['accessibility_hints'], 'Accessibility hint counts are not bounded.');
@@ -1437,7 +1448,7 @@ export const inspectSummarySchema = z
         accessibility_hint_kinds: boundedArray(z.enum(INSPECT_ACCESSIBILITY_HINT_KINDS), MAX_INSPECT_ACCESSIBILITY_HINTS),
         capability_limitations: boundedArray(z.enum(INSPECT_CAPABILITY_LIMITATIONS), 20),
       })
-      .strict(),
+      .strict().superRefine(validateSample),
     comparison: comparisonSummary.superRefine(validateMetrics).optional(),
   })
   .strict()
@@ -1855,7 +1866,7 @@ export function hashInspectionFiles(files: Record<string, string>): string {
   const hash = process.getBuiltinModule('crypto').createHash('sha256');
   hash.update('inspection-files\n');
   for (const key of Object.keys(files).sort()) {
-    hash.update(`${key}\n${files[key] ?? ''}\n`);
+    hash.update(JSON.stringify([key, files[key]]));
   }
   return hash.digest('hex');
 }

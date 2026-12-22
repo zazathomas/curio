@@ -713,20 +713,24 @@ export class InspectionService {
     query: InspectionSummariesQuery | number = {},
   ): Promise<InspectionSummariesView> {
     const normalized = typeof query === 'number' ? { version: query } : query;
-    requireInspectAuthority(actor);
-    await assertInspectionActorLive(actor, this.deps.repo, this.now());
-    assertArtifactScope(actor, slug);
-    const policy = await this.deps.policy.get();
-    const access = await resolveAccess(this.deps.repo, actor, slug, { policy });
-    if (access.anonymous || access.viaPublicLink) throw accessDenied();
-    assertCan(access, 'read', policy);
-    if (normalized.version !== undefined) assertCan(access, 'read_history', policy);
-    const version = await loadVersion(
-      this.deps.repo,
-      access.artifact,
-      normalized.version ?? access.artifact.currentVersion,
-      policy,
-    );
+    const authorize = async () => {
+      requireInspectAuthority(actor);
+      await assertInspectionActorLive(actor, this.deps.repo, this.now());
+      assertArtifactScope(actor, slug);
+      const policy = await this.deps.policy.get();
+      const access = await resolveAccess(this.deps.repo, actor, slug, { policy });
+      if (access.anonymous || access.viaPublicLink) throw accessDenied();
+      assertCan(access, 'read', policy);
+      if (normalized.version !== undefined) assertCan(access, 'read_history', policy);
+      const version = await loadVersion(
+        this.deps.repo,
+        access.artifact,
+        normalized.version ?? access.artifact.currentVersion,
+        policy,
+      );
+      return { access, version };
+    };
+    const { access, version } = await authorize();
     const expected = normalized.expected;
     if (expected && (access.artifact.id !== expected.artifactId || version.version !== expected.version ||
         version.contentSha256 !== expected.contentSha256)) {
@@ -743,6 +747,13 @@ export class InspectionService {
           now: this.now(),
         })
       : [];
+    if (storeEnabled && applicable) {
+      const live = await authorize();
+      if (live.access.artifact.id !== access.artifact.id || live.version.version !== version.version ||
+          live.version.contentSha256 !== version.contentSha256) {
+        throw new ServiceError(409, 'inspection_source_changed', 'The selected artifact version changed. Retry the read.');
+      }
+    }
     return {
       slug: access.artifact.slug,
       enabled: storeEnabled,

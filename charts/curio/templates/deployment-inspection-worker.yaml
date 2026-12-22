@@ -9,6 +9,14 @@
 {{- if ne ($inspection.queueDir | default "" | trimSuffix "/") "/data/inspection-queue" }}
 {{- fail "inspectionWorker.queueDir must be /data/inspection-queue so it matches the shared inspection-queue subPath on the /data volume." }}
 {{- end }}
+{{- $queue := "/data/inspection-queue/" }}
+{{- $export := printf "%s/" (clean .Values.config.exportQueueDir) }}
+{{- if or (hasPrefix $queue $export) (hasPrefix $export $queue) (eq $export "//") }}
+{{- fail "config.exportQueueDir must not overlap the inspection queue" }}
+{{- end }}
+{{- if and (eq .Values.database.driver "sqlite") (hasPrefix $queue (printf "%s/" (clean .Values.database.sqlitePath))) }}
+{{- fail "database.sqlitePath must not be inside the inspection queue" }}
+{{- end }}
 {{- $pod := pick (.Values.podSecurityContext | default dict) "runAsUser" "runAsGroup" "fsGroup" "fsGroupChangePolicy" "seccompProfile" "appArmorProfile" }}
 {{- $container := pick (.Values.securityContext | default dict) "runAsUser" "runAsGroup" "seccompProfile" "appArmorProfile" }}
 {{- range $ctx := list $pod $container }}

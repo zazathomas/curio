@@ -115,6 +115,13 @@ if helm template "${RELEASE}" "${CHART}" \
   exit 1
 fi
 
+for conflict in database.sqlitePath=/data/inspection-queue/curio.db config.exportQueueDir=/data/inspection-queue/export; do
+  if helm template "$RELEASE" "$CHART" --set inspectionWorker.enabled=true --set database.driver=sqlite --set "$conflict" >/dev/null 2>&1; then
+    echo "[helm-verify] inspection mount must reject $conflict" >&2
+    exit 1
+  fi
+done
+
 # Queue paths must match the shared inspection-queue subPath on /data.
 for bad_queue in /data/other-queue /tmp/inspection-queue /data/export-queue; do
   if helm template "${RELEASE}" "${CHART}" \

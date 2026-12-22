@@ -275,6 +275,8 @@ export class InspectionAutomation {
         // Postgres upserts can wait on row locks. Roll back both viewports if authority
         // changed during that wait (SQLite holds BEGIN IMMEDIATE throughout).
         if (tx.dialect === 'postgres') await authorize();
+        // Returning false would commit the rows already written above.
+        if (claim.claim.expiresAt <= this.now()) throw new Error('Inspection claim expired before commit');
         return true;
       });
       claimReleased = true;

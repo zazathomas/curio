@@ -507,12 +507,20 @@ export async function createApp(options: CreateAppOptions): Promise<CurioApp> {
     void checks.pruneOrphans().catch((error: unknown) => {
       logger.warn('checks_prune_sweep_failed', { message: (error as Error).message });
     });
-    // Automated inspection summaries/claims are bounded and expiry-swept independently.
-    void inspection.sweepRetention().catch((error: unknown) => {
-      logger.warn('inspection_retention_sweep_failed', { message: (error as Error).message });
-    });
+
   }, config.JIT_GRANT_SWEEP_INTERVAL_MS);
   jitSweep.unref?.();
+
+  // Retention is independent of the high-frequency access revocation timer.
+  let sweepingInspection = false;
+  const inspectionSweep = config.INSPECTION_ENABLED ? setInterval(() => {
+    if (sweepingInspection) return;
+    sweepingInspection = true;
+    void inspection.sweepRetention().catch(() => {
+      logger.warn('inspection_retention_sweep_failed', {});
+    }).finally(() => { sweepingInspection = false; });
+  }, 60_000) : undefined;
+  inspectionSweep?.unref();
 
   // HL-2 gates (policy-gated agent shares, public links, delete-with-grantees,
   // privileged capabilities on a shared artifact).
@@ -1054,6 +1062,7 @@ export async function createApp(options: CreateAppOptions): Promise<CurioApp> {
       retention.stop();
       refresh.stop();
       clearInterval(jitSweep);
+      clearInterval(inspectionSweep);
       clearInterval(mailSweep);
       clearInterval(inventoryTimer);
       await broker.close();

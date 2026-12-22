@@ -200,10 +200,22 @@ class InspectionVendorReader {
   }
 }
 
+// Advance monotonically even when thousands of openers have no terminator.
+function stripDelimited(text: string, opener: RegExp, end: string): string {
+  const parts: string[] = [];
+  let cursor = 0;
+  for (let match = opener.exec(text); match; match = opener.exec(text)) {
+    const close = text.indexOf(end, opener.lastIndex);
+    if (close === -1) break;
+    parts.push(text.slice(cursor, match.index));
+    cursor = opener.lastIndex = close + end.length;
+  }
+  parts.push(text.slice(cursor));
+  return parts.join('');
+}
+
 function stripSourceMapComments(text: string): string {
-  return text
-    .replace(/\/\/[#@]\s*sourceMappingURL=\S*/g, '')
-    .replace(/\/\*[#@]\s*sourceMappingURL=[\s\S]*?\*\//g, '');
+  return stripDelimited(text.replace(/\/\/[#@]\s*sourceMappingURL=\S*/g, ''), /\/\*[#@]\s*sourceMappingURL=/g, '*/');
 }
 
 function dataUri(mime: string, bytes: Uint8Array): string {
@@ -510,7 +522,15 @@ async function buildReactHtml(
   ctx: RenderContext,
 ): Promise<string> {
   ctx.budget.charge(Buffer.byteLength(snapshot.compiledJs ?? ''));
-  const compiledJs = processScriptText(snapshot.compiledJs ?? '', assets, ctx.budget);
+  const files = snapshot.files;
+  for (const [key, source] of Object.entries(files ?? {})) {
+    if (!validateBundlePath(key).ok) throw invalidRequest('Invalid inspection bundle path.');
+    // Keep runtime resources separate from generated entry points and vendor modules.
+    if (key === 'index.html' || key === 'App.js' || key.startsWith('vendor/') || /\.[jt]sx?$/i.test(key)) continue;
+    ctx.budget.charge(Buffer.byteLength(source));
+    ctx.files[key] = processDocumentText(source, assets, ctx.budget, files);
+  }
+  const compiledJs = processScriptText(snapshot.compiledJs ?? '', assets, ctx.budget, files);
   ctx.files['App.js'] = compiledJs;
   const needed = new Set<string>(REACT_CORE_SPECIFIERS);
   for (const specifier of scanImportedSpecifiers(compiledJs)) {
@@ -599,7 +619,8 @@ async function transformHtmlBundle(
   assets: Record<string, InspectAsset>,
   ctx: RenderContext,
   collectedSpecifiers: Set<string>,
-): Promise<string> {
+): Promise<{ html: string; hasAuthoredImportMap: boolean }> {
+  let hasAuthoredImportMap = false;
   // Preserve each file at its original URL. Chromium resolves module imports, stylesheet
   // URLs and execution attributes; no reference copies an entire resource into the entry.
   const sizes = new Map<string, number>();
@@ -703,12 +724,13 @@ async function transformHtmlBundle(
     const end = scriptEnd.exec(entry);
     const body = entry.slice(cursor, end?.index ?? entry.length);
     const type = attrValue(tag, 'type')?.toLowerCase();
+    if (type === 'importmap') hasAuthoredImportMap = true;
     if (type === 'module' && !src) collectImports(body, collectedSpecifiers);
     html += type === 'importmap' ? await importMap(body) : processScriptText(body, assets, ctx.budget, files);
     html += end?.[0] ?? '';
     cursor = tags.lastIndex = end ? scriptEnd.lastIndex : entry.length;
   }
-  return html + processDocumentText(entry.slice(cursor), assets, ctx.budget, files);
+  return { html: html + processDocumentText(entry.slice(cursor), assets, ctx.budget, files), hasAuthoredImportMap };
 }
 
 async function buildHtmlHtml(
@@ -719,7 +741,8 @@ async function buildHtmlHtml(
   const files = snapshot.files && Object.keys(snapshot.files).length > 0 ? snapshot.files : null;
   const collectedSpecifiers = new Set<string>();
   const entry = files?.['index.html'] ?? snapshot.content ?? '';
-  let html = await transformHtmlBundle(entry, files, assets, ctx, collectedSpecifiers);
+  const transformed = await transformHtmlBundle(entry, files, assets, ctx, collectedSpecifiers);
+  let html = transformed.html;
   const sourceText = [entry, ...Object.values(files ?? {}), snapshot.compiledJs ?? ''].join('\n');
   if (REACT_USAGE_RE.test(sourceText)) {
     for (const spec of REACT_CORE_SPECIFIERS) collectedSpecifiers.add(spec);
@@ -727,7 +750,7 @@ async function buildHtmlHtml(
   if (XYFLOW_USAGE_RE.test(sourceText)) collectedSpecifiers.add('@xyflow/react');
   if (/\bkatex\b|data-math|\\\(/i.test(sourceText)) collectedSpecifiers.add('katex');
 
-  const hasAuthoredImportMap = /<script\b[^>]*\btype\s*=\s*(?:"importmap"|'importmap'|importmap\b)/i.test(html);
+  const { hasAuthoredImportMap } = transformed;
   const importMap = hasAuthoredImportMap ? '' : await buildImportMap(collectedSpecifiers, ctx);
   const tailwindRaw = await ctx.vendor.read('/vendor/tailwind-browser.js');
   let tailwindHead = '';
@@ -757,11 +780,10 @@ async function buildHtmlHtml(
   // Remove any authored CSP meta so our strict offline policy is the single authoritative one.
   html = html.replace(/<meta\b[^>]*\bhttp-equiv\s*=\s*(?:"content-security-policy"|'content-security-policy'|content-security-policy)[^>]*>/gi, '');
   // Rebuild with our strict CSP/theme shell metadata while preserving the authored markup.
-  if (/<html\b/i.test(html)) {
-    html = html.replace(/<html\b([^>]*)>/i, (_match, attrs: string) => {
-      const cleaned = attrs.replace(/\bdata-theme\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/gi, '').trimEnd();
-      return `<html${cleaned} data-theme="${escapeHtmlAttribute(ctx.theme)}">`;
-    });
+  const root = findRealOpenTag(html, 'html');
+  if (root) {
+    const tag = html.slice(root.start, root.end - 1).replace(/\s+data-theme\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/gi, '');
+    html = html.slice(0, root.start) + tag + ' data-theme="' + escapeHtmlAttribute(ctx.theme) + '">' + html.slice(root.end);
   }
   const meta = [
     `<meta charset="utf-8">`,
@@ -770,13 +792,9 @@ async function buildHtmlHtml(
     `<meta name="referrer" content="no-referrer">`,
     `<meta name="curio-capability-limitations" content="${escapeHtmlAttribute(inspectionCapabilityLimitations(ctx.offerEphemeralStorage).join(','))}">`,
   ].join('\n');
-  if (/<head\b/i.test(html)) {
-    html = html.replace(/<head\b[^>]*>/i, (tag) => `${tag}\n${meta}`);
-  } else {
-    html = `<!doctype html><html lang="en" data-theme="${escapeHtmlAttribute(ctx.theme)}"><head>${meta}</head><body>${html}</body></html>`;
-  }
-  if (!/<title\b/i.test(html)) {
-    html = html.replace(/<head\b[^>]*>/i, (tag) => `${tag}\n<title>${escapeHtmlText(snapshot.title || 'Curio inspection')}</title>`);
+  html = injectIntoHead(html, meta);
+  if (!findRealOpenTag(html, 'title')) {
+    html = injectIntoHead(html, '<title>' + escapeHtmlText(snapshot.title || 'Curio inspection') + '</title>');
   }
   if (!hasLeadingDoctype(html)) html = `<!doctype html>\n${html.trimStart()}`;
   return html;
@@ -794,7 +812,7 @@ function hasLeadingDoctype(html: string): boolean {
   return /^<!doctype\s+html[^>]*>/i.test(html.slice(cursor));
 }
 
-function findRealOpenTag(html: string, target: 'head' | 'html'): { start: number; end: number } | null {
+function findRealOpenTag(html: string, target: 'head' | 'html' | 'title'): { start: number; end: number } | null {
   const lower = html.toLowerCase();
   let i = 0;
   while (i < html.length) {
@@ -836,13 +854,13 @@ function findRealOpenTag(html: string, target: 'head' | 'html'): { start: number
     }
     const closing = Boolean(match[1]);
     const name = (match[2] ?? '').toLowerCase();
+    if (!closing && name === target) return { start: lt, end: end + 1 };
     if (!closing && ['script', 'style', 'textarea', 'title', 'template', 'noscript'].includes(name)) {
       const closeRe = new RegExp(`</\\s*${name}\\s*>`, 'i');
       const closeMatch = closeRe.exec(html.slice(end + 1));
       i = closeMatch ? end + 1 + closeMatch.index + closeMatch[0].length : html.length;
       continue;
     }
-    if (!closing && name === target) return { start: lt, end: end + 1 };
     i = end + 1;
   }
   return null;
@@ -872,7 +890,7 @@ function stripHtmlComments(markdownText: string): string {
   let chunk: string[] = [];
   const flush = (): void => {
     if (chunk.length === 0) return;
-    out.push(chunk.join('\n').replace(/<!--[\s\S]*?-->/g, ''));
+    out.push(stripDelimited(chunk.join('\n'), /<!--/g, '-->'));
     chunk = [];
   };
   for (const line of lines) {
@@ -1341,7 +1359,9 @@ function buildExcalidrawHtml(
       return `<ellipse cx="${x + w / 2}" cy="${y + h / 2}" rx="${w / 2}" ry="${h / 2}" ${style}/>`;
     }
     if (type === 'text') {
-      return `<text x="${x}" y="${y + fontSize}" fill="${stroke}" font-family="sans-serif" font-size="${fontSize}" opacity="${opacity}">${escapeHtmlText(String(element.text ?? '').slice(0, 2000))}</text>`;
+      const lines = String(element.text ?? '').slice(0, 2000).split(/\r\n?|\n/);
+      const spacing = h > 0 ? h / lines.length : fontSize * 1.25;
+      return lines.map((line, i) => `<text x="${x}" y="${y + fontSize + i * spacing}" fill="${stroke}" font-family="sans-serif" font-size="${fontSize}" opacity="${opacity}">${escapeHtmlText(line)}</text>`).join('');
     }
     return '';
   }).join('');

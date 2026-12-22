@@ -501,6 +501,11 @@ describe('offline inspection rendering', () => {
       policy: await harness.curio.deps.policy.get(),
       options: optionsFor(harness, { kind: 'artifact', artifact: slug }),
     });
+    const enriched = await buildInspectionSnapshot({ ...resolved.primary, files: {
+      'App.tsx': 'source', 'theme.css': '.banner { color: red }', 'badge.svg': '<svg></svg>',
+    } }, { theme: 'light', policy: { CAP_STORAGE: false }, assets });
+    expect(enriched.files?.['theme.css']).toContain('.banner');
+    expect(enriched.files?.['badge.svg']).toBe('<svg></svg>');
     const html = renderHtmlFrom(pkg.source);
     expect(pkg.source.rendered_html ?? null).toBeNull();
     expect(pkg.source.files?.['App.js']).toContain('React inspected');
@@ -564,6 +569,18 @@ describe('offline inspection rendering', () => {
         options: optionsFor(harness, { kind: 'artifact', artifact: slug }, { slide: 9 }),
       }),
     ).rejects.toMatchObject({ status: 422, code: 'slide_out_of_range' });
+  });
+
+  it('ignores commented root, head and import map markers', async () => {
+    const comment = '<!-- <html><head><script type="importmap"></script> -->';
+    const page = await buildInspectionSnapshot({
+      type: MIME.HTML, provenance: { source_kind:'draft', content_sha256:'a'.repeat(64) },
+      title:null, language:null, compiledJs:null, capabilities:[], artifactId:null, files:null,
+      content: '<!doctype html>' + comment + '<html><head></head><body><script type="module">import React from "react";</script></body></html>',
+    }, { theme:'dark', policy:{CAP_STORAGE:false}, assets:{} });
+    const html = renderHtmlFrom(page);
+    expect(html).toContain(comment + '<html data-theme="dark"><head>');
+    expect(html.slice(html.indexOf('-->'))).toContain('type="importmap"');
   });
 
   it('renders HTML bundles offline (scripts/styles at their original paths, source maps and dirty assets removed)', async () => {

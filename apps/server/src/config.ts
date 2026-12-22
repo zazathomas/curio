@@ -439,6 +439,19 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
   }
 
   const emailSinkDir = values.EMAIL_SINK_DIR ?? path.join(path.dirname(values.ASSETS_DIR.replace(/\/+$/, '')), 'mail');
+  if (values.INSPECTION_ENABLED) {
+    const queue = path.resolve(values.INSPECTION_QUEUE_DIR);
+    const contains = (dir: string, target: string) => {
+      const relative = path.relative(dir, target);
+      return !path.isAbsolute(relative) && relative !== '..' && !relative.startsWith('..' + path.sep);
+    };
+    const backup = values.BACKUP_DIR ?? (values.SQLITE_PATH && path.join(path.dirname(values.SQLITE_PATH), 'backups'));
+    for (const other of [values.SQLITE_PATH, backup, values.EXPORT_QUEUE_DIR, values.ASSETS_DIR, emailSinkDir]) {
+      if (other && (contains(queue, other) || contains(other, queue))) {
+        throw new Error('INSPECTION_QUEUE_DIR must not overlap database, backup, export, asset or mail paths.');
+      }
+    }
+  }
 
   if ((values.AUTH_MODE === 'magic_link' || values.AUTH_MODE === 'hybrid') && !values.SMTP_HOST) {
     // Local development can still read links from the local mail sink, but production teams

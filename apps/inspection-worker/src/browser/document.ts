@@ -154,9 +154,9 @@ function renderExcalidraw(content: string, title: string | null | undefined): st
         return `<polygon points="${x + w / 2},${y} ${x + w},${y + h / 2} ${x + w / 2},${y + h} ${x},${y + h / 2}" ${common}/>`;
       }
       if (el.type === 'text' && typeof el.text === 'string') {
-        return `<text x="${x}" y="${y + fontSize}" font-family="sans-serif" font-size="${fontSize}" opacity="${opacity}" fill="${escapeHtml(stroke)}">${escapeHtml(
-          el.text,
-        )}</text>`;
+        const lines = el.text.split(/\r\n?|\n/);
+        const spacing = h > 0 ? h / lines.length : fontSize * 1.25;
+        return lines.map((line, i) => `<text x="${x}" y="${y + fontSize + i * spacing}" font-family="sans-serif" font-size="${fontSize}" opacity="${opacity}" fill="${escapeHtml(stroke)}">${escapeHtml(line)}</text>`).join('');
       }
       return '';
     })

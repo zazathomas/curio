@@ -15,7 +15,7 @@ import path from 'node:path';
 import { DEFAULT_MAX_WARM_WORKERS, DEFAULT_WORKER_IDLE_TTL_MS } from './config.js';
 import { stepDetail } from './run-events.js';
 import {
-  extractTextFromContent, textOnlyImageNotice, MALFORMED_IMAGE_NOTICE, OVERSIZED_IMAGE_NOTICE, TEXT_ONLY_VISUAL_NOTICE,
+  extractTextFromContent, textOnlyImageNotice, TEXT_ONLY_VISUAL_NOTICE,
 } from '../inspection-content.js';
 
 export const RUNNER_KINDS = ['pi', 'claude', 'codex', 'opencode', 'acp'] as const;
@@ -352,10 +352,20 @@ class RunStats {
   }
 
   reply(text: string): string {
-    // A final result, replacement message or full chunk buffer may have lost the notice.
-    const notices = [TEXT_ONLY_VISUAL_NOTICE, MALFORMED_IMAGE_NOTICE, OVERSIZED_IMAGE_NOTICE];
-    if (!this.omittedImage || notices.some((notice) => text.includes(notice))) return text.trim();
-    return `${TEXT_ONLY_VISUAL_NOTICE}\n${text}`.trim();
+    // An omitted image makes the final prose unverified, even if an adapter
+    // replaced the original message or serialized the raw MCP block as text.
+    if (this.omittedImage || needsVisualNotice(text) || text.includes(TEXT_ONLY_VISUAL_NOTICE)) {
+      return TEXT_ONLY_VISUAL_NOTICE;
+    }
+    return text.trim();
+  }
+
+  fallback(line: string, output: BoundedText): void {
+    if (!line.trim()) return;
+    // Inspect before discarding protocol-shaped lines. Never return the tail of
+    // a fragmented image object without the header that identified it.
+    if (needsVisualNotice(line) || /"(?:data|data_base64)"\s*:/.test(line)) this.omittedImage = true;
+    if (!line.trimStart().startsWith('{')) output.append(line + '\n');
   }
 
   /** Returns false when the step duplicates the previous one (retry loops do not flood the feed). */
@@ -1531,8 +1541,8 @@ function runClaudeOnce(options: RunnerRunOptions, forceResume: boolean): Promise
             resultText = ev.text;
             resultIsError = ev.isError;
             usage.setTotal(ev.usage);
-          } else if (line.trim() && !line.trim().startsWith('{')) {
-            fallbackRaw.append(`${line}\n`);
+          } else {
+            stats.fallback(line, fallbackRaw);
           }
         };
 
@@ -1750,8 +1760,8 @@ export function createCodexRunner(): RunnerAdapter {
             usage.setTotal(ev.usage);
           } else if (ev.kind === 'error') {
             jsonError = ev.message;
-          } else if (line.trim() && !line.trim().startsWith('{')) {
-            fallbackRaw.append(`${line}\n`);
+          } else {
+            stats.fallback(line, fallbackRaw);
           }
         };
 

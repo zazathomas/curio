@@ -23,6 +23,7 @@ import { createHarness, jsonRequest, type Harness } from './helpers.js';
 import { agentRequest, createArtifact, grant, mintToken, signIn, webRequest } from './support.js';
 import * as sharing from '../src/services/sharing.js';
 import { accessDenied } from '../src/services/errors.js';
+import { formatInspectResult, MAX_MCP_INSPECT_RESPONSE_BYTES } from '../src/routes/mcp/tools/inspection.js';
 import { agentRouteRule } from '../src/routes/api.js';
 import { hashToken } from '../src/services/crypto.js';
 import { InspectionQueueService, inspectionFailureResult } from '../src/services/inspectionQueue.js';
@@ -463,6 +464,13 @@ describe('curio_inspect MCP and REST surface', () => {
       viewports: ['desktop'],
     });
     expect(result.isError, result.text).toBe(false);
+    for (const artifact of ['curio://' + slug, 'https://curio.example/a/' + slug]) {
+      const linked = await callTool(harness, token, session, 'curio_inspect', {
+        source: { kind: 'artifact', artifact }, viewports: ['desktop'],
+      });
+      expect(linked.isError, linked.text).toBe(false);
+    }
+    expect(() => formatInspectResult(combined, 'x'.repeat(MAX_MCP_INSPECT_RESPONSE_BYTES))).toThrow(/exceeding/);
     const images = result.content.filter((block) => block.type === 'image');
     expect(images).toHaveLength(1);
     expect(images[0]).toMatchObject({ type: 'image', mimeType: 'image/png', data: PNG_BASE64 });
