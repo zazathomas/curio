@@ -344,7 +344,7 @@ Validate chart templates and security assertions locally anytime with `./scripts
 
 ### Prerequisites
 
-- A persistent shared volume mounted at `/data` on both server and worker (Compose named volume `curio-inspection-queue`; Helm requires `persistence.enabled=true` and `inspectionWorker.queueDir: /data/inspection-queue`).
+- Share **only** `/data/inspection-queue`. Never mount the server's entire `/data` volume into the inspection worker: it may contain SQLite, assets and export files. Compose mounts a dedicated `curio-inspection-queue` volume at that path on both services. Helm requires `persistence.enabled=true`; the server mounts the data PVC at `/data`, but the worker mounts only its `inspection-queue` subPath at `inspectionWorker.queueDir: /data/inspection-queue`.
 - A host kernel/container runtime that allows **unprivileged user namespaces** for Chromium's non-root sandbox. Hosts that do not (or a missing Chromium binary) fail closed with `isolation_unavailable` or `inspector_unavailable`; Curio never falls back to `--no-sandbox` or a privileged container.
 - The baked image contains Chromium at `/usr/bin/chromium` (with `chromium-sandbox`) and the inspection worker at `/app/inspection-worker/dist/index.js`.
 - Docker Compose mounts the default-deny seccomp profile in [`docker/inspection-seccomp.json`](../docker/inspection-seccomp.json). It is derived from Docker Engine/Moby's default seccomp profile ([`profiles/seccomp/default.json`](https://github.com/moby/moby/blob/master/profiles/seccomp/default.json), Apache-2.0), with narrow additional allow rules for the syscalls Chromium's unprivileged user-namespace sandbox uses (`clone`, `unshare`, and `chroot`). Everything not listed remains `SCMP_ACT_ERRNO`; `clone3` returns `ENOSYS` so Chromium falls back to `clone`. Keep this profile default-deny and never replace it with `seccomp=unconfined`.
@@ -360,7 +360,7 @@ INSPECTION_ENABLED=true docker compose --profile inspection up -d
 INSPECTION_ENABLED=true docker compose -f docker-compose.sqlite.yml --profile inspection up -d
 ```
 
-The server receives `INSPECTION_ENABLED=true` and `INSPECTION_QUEUE_DIR=/data/inspection-queue`. The worker runs with `network_mode: none`, `read_only: true`, `cap_drop: [ALL]`, `no-new-privileges`, `--user 1000:1000` (non-root), a read-only root filesystem, bounded `/tmp` and `/dev/shm`, and only the inspection queue volume mounted. Never run it with `--privileged` or disable the Chromium sandbox.
+The server receives `INSPECTION_ENABLED=true` and `INSPECTION_QUEUE_DIR=/data/inspection-queue`. For automatic post-publish inspection also set `INSPECTION_STORE_SUMMARIES=true` and `INSPECTION_AUTO_PUBLISH=true`; both default to false and the server rejects automatic inspection without summary storage. The worker runs with `network_mode: none`, `read_only: true`, `cap_drop: [ALL]`, `no-new-privileges`, `--user 1000:1000` (non-root), a read-only root filesystem, bounded `/tmp` and `/dev/shm`, and only the inspection queue volume mounted. Never run it with `--privileged` or disable the Chromium sandbox.
 
 ### Enable with Helm
 
@@ -380,7 +380,7 @@ helm upgrade --install curio charts/curio --namespace curio \
 kubectl -n curio rollout status deploy/curio-inspection-worker
 ```
 
-The chart creates a dedicated Deployment with no ServiceAccount token, no Secret/ConfigMap environment, and an always-on deny-all NetworkPolicy. It runs as UID/GID 1000 with `privileged: false`, `allowPrivilegeEscalation: false`, all capabilities dropped, a read-only root filesystem, and `seccompProfile.type: RuntimeDefault`. The server ConfigMap sets `INSPECTION_ENABLED=true`. Optional automatic post-publish inspection is configured on the server with `INSPECTION_AUTO_PUBLISH=true` and `INSPECTION_STORE_SUMMARIES=true` (for example via `extraEnv`; the server refuses auto-publish without summary storage). Auto-publish is not enabled by the chart defaults.
+The chart creates a dedicated Deployment with no ServiceAccount token, no Secret/ConfigMap environment, and an always-on deny-all NetworkPolicy. It runs as UID/GID 1000 with `privileged: false`, `allowPrivilegeEscalation: false`, all capabilities dropped, a read-only root filesystem, and `seccompProfile.type: RuntimeDefault`. The server ConfigMap sets `INSPECTION_ENABLED=true`. To opt in to automatic post-publish inspection, set `inspectionWorker.storeSummaries=true` and `inspectionWorker.autoPublish=true`. Both default to false, apply only to the server, and the chart rejects auto-publish without summary storage.
 
 Helm user-namespace prerequisites:
 

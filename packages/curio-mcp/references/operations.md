@@ -96,7 +96,7 @@ For a grant that never expires, pass explicit `null` instead of a duration or da
 {"source":{"kind":"artifact","artifact":"launch-deck-9a1c","version":2},"slide":3,"viewports":["mobile"],"theme":"dark"}
 ```
 
-**`curio_inspect` arguments:** (diagram draft; Mermaid renders source text offline, SVG renders sanitized)
+**`curio_inspect` arguments:** (diagram draft; Mermaid uses the vendored offline renderer, SVG is sanitized)
 
 ```json
 {"source":{"kind":"draft","type":"application/vnd.curio.mermaid","content":"graph LR; A-->B"},"viewports":["desktop"]}

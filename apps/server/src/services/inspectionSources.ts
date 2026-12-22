@@ -25,6 +25,7 @@ import {
   type Capability,
   type InspectAsset,
   type InspectProposalSide,
+  type InspectProvenance,
   type InspectSource,
   type InspectSourceProvenance,
 } from '@curio/shared';
@@ -34,7 +35,7 @@ import type { Repo } from '../db/repo.js';
 import type { ArtifactAsset } from '../db/types.js';
 import type { PolicyService, PolicyValues } from './policy.js';
 import { ServiceError, accessDenied, invalidRequest, notFound, payloadTooLarge } from './errors.js';
-import { assertCan, loadVersion, resolveAccess } from './sharing.js';
+import { assertCan, loadVersion, loadVersionMetadata, resolveAccess } from './sharing.js';
 import { proposalRenderSnapshot } from './proposalRender.js';
 import { contentSha256 } from './artifacts/types.js';
 import { sha256Hex } from './assetStore.js';
@@ -94,6 +95,8 @@ export interface ResolvedInspectionFingerprint {
   baseContentSha256: string | null;
   /** Stable digest of the standalone draft input (drafts have no stored row). */
   draftInputSha256: string | null;
+  /** Pinned once, before the first blob read. Never sent to the worker or audit log. */
+  assets?: readonly ArtifactAsset[];
 }
 
 export interface ResolvedInspectionSource {
@@ -260,14 +263,13 @@ async function authorizeArtifactRead(
   return { artifact: access.artifact, policy };
 }
 
-async function authorizeProposal(
+async function authorizeProposal<T extends Pick<EditProposal, 'artifactId' | 'authorId'>>(
   actor: Actor,
   artifact: Artifact,
-  proposalId: string,
+  proposal: T | undefined,
   deps: InspectionSourceDeps,
   policy: PolicyValues,
-): Promise<EditProposal & { __accessRole?: never }> {
-  const proposal = await deps.repo.findProposal(proposalId);
+): Promise<T> {
   if (!proposal || proposal.artifactId !== artifact.id) throw notFound('Proposal not found.');
   // Same visibility rule as ProposalService.diff/renderDoc: the author or someone with
   // contributor+ visibility. Inspection additionally requires review permission (the same
@@ -343,7 +345,7 @@ async function resolveProposalSource(
 ): Promise<ResolvedInspectionSource> {
   const side: InspectProposalSide = source.side ?? 'staged';
   const { artifact, policy } = await authorizeArtifactRead(actor, source.artifact, deps, { history: true });
-  const proposal = await authorizeProposal(actor, artifact, source.proposal_id, deps, policy);
+  const proposal = await authorizeProposal(actor, artifact, await deps.repo.findProposal(source.proposal_id), deps, policy);
   const base = (await deps.repo.findVersion(artifact.id, proposal.baseVersion)) ?? null;
   if (side === 'base' && !base) {
     throw new ServiceError(
@@ -471,6 +473,44 @@ async function resolveDraftSource(
   };
 }
 
+/** Bind a disabled response without preparing a draft, loading version bodies or building a render. */
+export async function unavailableInspectionPin(
+  actor: Actor,
+  { source, compare_version }: InspectionSourceInput,
+  deps: { repo: Repo; policy: InspectionSourceDeps['policy'] },
+): Promise<{ provenance: InspectProvenance; artifactId: string | null }> {
+  if (source.kind === 'draft') {
+    assertDraftAuthority(actor);
+    return {
+      artifactId: null,
+      provenance: { source_kind: 'draft', content_sha256: contentSha256(source.content ?? null, source.files ?? null) },
+    };
+  }
+  const { artifact, policy } = await authorizeArtifactRead(actor, source.artifact, deps, {
+    history: source.kind === 'proposal' || source.version !== undefined || compare_version !== undefined,
+  });
+  if (source.kind === 'proposal') {
+    const proposal = await authorizeProposal(actor, artifact, await deps.repo.findProposalPin(source.proposal_id), deps, policy);
+    const side = source.side ?? 'staged';
+    const base = side === 'base' ? await deps.repo.findVersionMetadata(artifact.id, proposal.baseVersion) : undefined;
+    if (side === 'base' && !base) {
+      throw new ServiceError(404, 'source_pruned', 'The proposal base is no longer available.', { reason: 'pruned' });
+    }
+    const digest = base?.contentSha256 ?? proposal.contentSha256;
+    return { artifactId: artifact.id, provenance: {
+      source_kind: 'proposal', artifact: artifact.slug, proposal_id: proposal.id, proposal_side: side,
+      base_version: proposal.baseVersion, content_sha256: digest,
+    } };
+  }
+  const version = await loadVersionMetadata(deps.repo, artifact, source.version ?? artifact.currentVersion, policy);
+  if (compare_version === version.version) throw invalidRequest('compare_version must name a different version.');
+  const compare = compare_version === undefined ? undefined : await loadVersionMetadata(deps.repo, artifact, compare_version, policy);
+  return { artifactId: artifact.id, provenance: {
+    source_kind: 'artifact', artifact: artifact.slug, version: version.version, content_sha256: version.contentSha256,
+    ...(compare ? { compare_version: compare.version, compare_content_sha256: compare.contentSha256 } : {}),
+  } };
+}
+
 /** Resolve one inspection source under current permissions and exact content digests. */
 export async function resolveInspectionSource(
   actor: Actor,
@@ -525,6 +565,9 @@ export async function reauthorizeInspectionSource(
       : fp.compareVersion !== null;
     const { artifact, policy } = await authorizeArtifactRead(actor, fp.slug, deps as InspectionSourceDeps, { history });
     if (artifact.id !== fp.artifactId) throw sourceChangedError('The artifact identity changed after resolution.');
+    if (!history && fp.version !== artifact.currentVersion) {
+      throw sourceChangedError('The current version changed during inspection.');
+    }
     const version = await loadVersion(deps.repo as Repo, artifact, fp.version, policy);
     assertExactDigest('Published version', fp.contentSha256, version.content, version.files, {
       artifact: artifact.slug,
@@ -563,7 +606,7 @@ export async function reauthorizeInspectionSource(
     } else if (resolved.compare) {
       throw sourceChangedError('Unexpected compared snapshot.');
     }
-    return;
+    return reauthorizeAssets(deps.repo, artifact.id, fp.assets);
   }
 
   // Proposal side.
@@ -572,7 +615,7 @@ export async function reauthorizeInspectionSource(
   }
   const { artifact, policy } = await authorizeArtifactRead(actor, fp.slug, deps as InspectionSourceDeps, { history: true });
   if (artifact.id !== fp.artifactId) throw sourceChangedError('The artifact identity changed after resolution.');
-  const proposal = await authorizeProposal(actor, artifact, fp.proposalId, deps as InspectionSourceDeps, policy);
+  const proposal = await authorizeProposal(actor, artifact, await deps.repo.findProposal(fp.proposalId), deps, policy);
   if (proposal.baseVersion !== fp.baseVersion) {
     throw sourceChangedError('The proposal base version changed after resolution.');
   }
@@ -618,9 +661,27 @@ export async function reauthorizeInspectionSource(
   if (resolved.primary.provenance.content_sha256 !== fp.contentSha256) {
     throw sourceChangedError('Resolved proposal snapshot digest changed.');
   }
+  await reauthorizeAssets(deps.repo, artifact.id, fp.assets);
 }
 
 export const reauthorizeInspectSource = reauthorizeInspectionSource;
+
+async function reauthorizeAssets(repo: InspectionSourceDeps['repo'], artifactId: string, pins?: readonly ArtifactAsset[]): Promise<void> {
+  if (!pins?.length) return;
+  // One consistent read of the entire manifest, not a sequence of per-asset checks.
+  const current = new Map((await repo.listAssets(artifactId)).map((row) => [row.id, row]));
+  for (const pin of pins) assertPinnedAsset(pin, current.get(pin.id), artifactId);
+}
+
+function assertPinnedAsset(pin: ArtifactAsset, current: ArtifactAsset | undefined, artifactId: string): void {
+  if (!current || pin.artifactId !== artifactId || current.artifactId !== artifactId || current.id !== pin.id ||
+      current.sha256 !== pin.sha256 || current.bytes !== pin.bytes || current.mime !== pin.mime || current.filename !== pin.filename) {
+    throw sourceChangedError('An inspection asset changed or was removed.');
+  }
+  if (current.scanState !== 'clean') {
+    throw new ServiceError(403, 'asset_not_clean', 'An asset is no longer clean; inspection was refused.');
+  }
+}
 
 function mimeOfPath(path: string): string {
   if (/\.png$/i.test(path)) return 'image/png';
@@ -656,8 +717,8 @@ export async function loadInspectionAssets(
       { reason: 'isolation' },
     );
   }
-  const rows = await deps.repo.listAssets(artifactId);
-  const clean = rows.filter((asset) => asset.scanState === 'clean');
+  const clean = resolved.fingerprint.assets ?? (await deps.repo.listAssets(artifactId))
+    .filter((asset) => asset.scanState === 'clean').map((asset) => ({ ...asset }));
   if (clean.length > MAX_INSPECT_FILES) {
     throw payloadTooLarge(
       `Artifact has ${clean.length} clean assets, exceeding the inspection limit of ${MAX_INSPECT_FILES} assets.`,
@@ -671,6 +732,7 @@ export async function loadInspectionAssets(
       { limit: MAX_INSPECT_ASSET_BYTES, observed: declaredBytes },
     );
   }
+  resolved.fingerprint.assets = clean;
   const assets: Record<string, InspectAsset> = {};
   let total = 0;
   for (const row of clean) {
@@ -685,12 +747,7 @@ export async function loadInspectionAssets(
         { reason: 'unreadable_result' },
       );
     }
-    if (read.asset.artifactId !== artifactId || read.asset.id !== row.id) {
-      throw sourceChangedError('An inspection asset no longer belongs to the resolved artifact.');
-    }
-    if (read.asset.scanState !== 'clean') {
-      throw new ServiceError(403, 'asset_not_clean', 'An asset is no longer clean; inspection was refused.');
-    }
+    assertPinnedAsset(row, read.asset, artifactId);
     const bytes = read.bytes;
     if (bytes.byteLength > MAX_INSPECT_ASSET_BYTES || total + bytes.byteLength > MAX_INSPECT_ASSET_BYTES) {
       throw payloadTooLarge(
@@ -699,7 +756,7 @@ export async function loadInspectionAssets(
       );
     }
     const digest = sha256Hex(bytes);
-    if (digest !== read.asset.sha256) {
+    if (digest !== row.sha256 || bytes.byteLength !== row.bytes) {
       throw new ServiceError(
         502,
         'asset_integrity_failed',

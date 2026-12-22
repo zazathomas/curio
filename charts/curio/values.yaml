@@ -203,6 +203,9 @@ exportWorker:
 # `isolation_unavailable`; the chart never falls back to an unsandboxed browser.
 inspectionWorker:
   enabled: false
+  # Server-only settings. Automatic post-publish inspection requires summary storage.
+  storeSummaries: false
+  autoPublish: false
   replicaCount: 1
   resources:
     requests:

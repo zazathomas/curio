@@ -17,25 +17,27 @@ export interface PixelComparison {
   height: number;
 }
 
-function differs(
-  a: Buffer,
-  b: Buffer,
-  offset: number,
-  threshold: number,
-): boolean {
-  for (let channel = 0; channel < 3; channel += 1) {
+function differs(a: Buffer, b: Buffer, offset: number, threshold: number): boolean {
+  for (let channel = 0; channel < 4; channel += 1) {
     if (Math.abs(a[offset + channel]! - b[offset + channel]!) / 255 > threshold) return true;
   }
-  // Alpha differences also count when threshold permits.
-  if (Math.abs(a[offset + 3]! - b[offset + 3]!) / 255 > threshold) return true;
   return false;
 }
 
-function matchesAt(a: Buffer, aOffset: number, b: Buffer, bOffset: number, threshold: number): boolean {
-  for (let channel = 0; channel < 2; channel += 1) {
-    if (Math.abs(a[aOffset + channel]! - b[bOffset + channel]!) / 255 > threshold) return false;
+// Only suppress small shifts in coverage between two unchanged, contrasting edge endpoints.
+// A shifted solid edge or a newly inserted line is not antialiasing.
+function edgeNoise(a: Buffer, b: Buffer, offset: number, stride: number): boolean {
+  if (differs(a, b, offset - stride, 0) || differs(a, b, offset + stride, 0)) return false;
+  let intermediate = false;
+  for (let i = offset; i < offset + 4; i += 1) {
+    const low = Math.min(a[i - stride]!, a[i + stride]!);
+    const high = Math.max(a[i - stride]!, a[i + stride]!);
+    const first = Math.min(a[i]!, b[i]!);
+    const last = Math.max(a[i]!, b[i]!);
+    if (first < low || last > high || last - first > 32) return false;
+    if (high - low >= 64 && first > low && last < high && first !== last) intermediate = true;
   }
-  return true;
+  return intermediate;
 }
 
 export async function compareScreenshots(
@@ -65,31 +67,11 @@ export async function compareScreenshots(
       const pixel = y * width + x;
       const offset = pixel * 4;
       const isDiff = differs(base, compare, offset, threshold);
-      let effectiveDiff = isDiff;
-      if (isDiff && thresholds.ignore_antialiasing) {
-        // Ignore isolated sub-pixel edge noise: a differing pixel that matches a 4-neighbour
-        // in the opposite image is treated as antialiasing, not a real layout/colour change.
-        let antialias = false;
-        const neighbours: Array<[number, number]> = [
-          [x - 1, y],
-          [x + 1, y],
-          [x, y - 1],
-          [x, y + 1],
-        ];
-        for (const [nx, ny] of neighbours) {
-          if (nx < 0 || ny < 0 || nx >= width || ny >= height) continue;
-          const nOffset = (ny * width + nx) * 4;
-          if (
-            matchesAt(base, nOffset, compare, offset, threshold) ||
-            matchesAt(base, offset, compare, nOffset, threshold)
-          ) {
-            antialias = true;
-            break;
-          }
-        }
-        if (antialias) effectiveDiff = false;
-      }
-      if (effectiveDiff) {
+      const antialias = isDiff && thresholds.ignore_antialiasing && (
+        (x > 0 && x + 1 < width && edgeNoise(base, compare, offset, 4)) ||
+        (y > 0 && y + 1 < height && edgeNoise(base, compare, offset, width * 4))
+      );
+      if (isDiff && !antialias) {
         diffCount += 1;
         overlay[offset] = 239;
         overlay[offset + 1] = 68;

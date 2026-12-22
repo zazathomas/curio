@@ -721,6 +721,37 @@ describe('visual inspection integration with real Chromium and MCP clients', () 
     await waitFor(async () => queueEmpty(), 15_000, 'inspection queue cleanup');
   }, 120_000);
 
+  it('captures offline Mermaid flowchart pixels and fails without images for invalid syntax', async () => {
+    const stack = await startStack();
+    const owner = await signIn(stack.h, 'inspection-mermaid@example.com');
+    const token = await mintToken(stack.h, owner.userId, ['curio:read', 'curio:write', 'curio:inspect']);
+    const http = trackClient(new RealHttpMcpClient(stack.baseUrl, token));
+    await http.initialize();
+    const inspect = (content: string) => inspectVia(http, {
+      source: { kind: 'draft', type: MIME.MERMAID, content }, viewports: ['desktop'],
+    });
+    const flow = await inspect('flowchart TD\n A[Start] --> B[End]\n style A fill:#00ff00');
+    const images = decodedImages(flow);
+    expect(images, JSON.stringify(flow.structuredContent)).toHaveLength(1);
+    const pixels = await sharp(images[0]!.bytes).removeAlpha().raw().toBuffer();
+    let green = 0;
+    for (let i = 0; i < pixels.length; i += 3) {
+      if (pixels[i] === 0 && pixels[i + 1] === 255 && pixels[i + 2] === 0) green++;
+    }
+    expect(green).toBeGreaterThan(100);
+    const malformed = await inspect('flowchart TD\n A[broken -->');
+    expect(resultMeta(malformed)).toMatchObject({ status: 'render_failed', capture_count: 0, visual_judgment: 'not_available' });
+    expect(malformed.structuredContent).toMatchObject({ results: [{ error: { code: 'render_failed', category: 'render' } }] });
+    expect(decodedImages(malformed)).toEqual([]);
+    const partial = await inspectVia(http, {
+      source: { kind: 'draft', type: MIME.MARKDOWN,
+        content: '```mermaid\nflowchart TD\n A --> B\n```\n\n```mermaid\nflowchart TD\n A[broken -->\n```' },
+      viewports: ['desktop'],
+    });
+    expect(resultMeta(partial)).toMatchObject({ status: 'render_failed', capture_count: 0, visual_judgment: 'not_available' });
+    expect(decodedImages(partial)).toEqual([]);
+  });
+
   it('renders slides, diagrams, React drafts and exact proposal sides without mutating live state', async () => {
     const stack = await startStack();
     const owner = await signIn(stack.h, 'inspection-sources@example.com');
@@ -775,6 +806,22 @@ describe('visual inspection integration with real Chromium and MCP clients', () 
     expect(diagramImages[0]!.label.version).toBeUndefined();
     // Server-rendered Excalidraw centers its min 640x480 SVG viewport in the 1280x800 page.
     await expectPixel(diagramImages[0]!, 360, 200, [170, 34, 204]);
+    // White glyphs must appear inside the purple rectangle at the authored label position.
+    const label = await sharp(diagramImages[0]!.bytes).extract({ left: 336, top: 220, width: 86, height: 20 })
+      .removeAlpha().raw().toBuffer();
+    let white = 0;
+    for (let i = 0; i < label.length; i += 3) {
+      if (label[i]! > 230 && label[i + 1]! > 230 && label[i + 2]! > 230) white++;
+    }
+    expect(white).toBeGreaterThan(20);
+    expect(white).toBeLessThan(700);
+    const unsupported = await inspectVia(http, {
+      source: { kind: 'draft', type: MIME.EXCALIDRAW, content: JSON.stringify({
+        type: 'excalidraw', elements: [{ id: 'edge', type: 'arrow', x: 0, y: 0, width: 120, height: 120 }],
+      }) }, viewports: ['desktop'],
+    });
+    expect(resultMeta(unsupported)).toMatchObject({ status: 'unavailable', capture_count: 0, visual_judgment: 'not_available' });
+    expect(decodedImages(unsupported)).toEqual([]);
     const artifactsAfterDiagram = await stack.h.repo.listArtifacts({
       scope: 'mine',
       userId: owner.userId,

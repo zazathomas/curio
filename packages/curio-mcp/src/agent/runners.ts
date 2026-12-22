@@ -14,7 +14,7 @@ import { createHash } from 'node:crypto';
 import path from 'node:path';
 import { DEFAULT_MAX_WARM_WORKERS, DEFAULT_WORKER_IDLE_TTL_MS } from './config.js';
 import { stepDetail } from './run-events.js';
-import { extractTextFromContent, textOnlyImageNotice } from '../inspection-content.js';
+import { extractTextFromContent, textOnlyImageNotice, TEXT_ONLY_VISUAL_NOTICE } from '../inspection-content.js';
 
 export const RUNNER_KINDS = ['pi', 'claude', 'codex', 'opencode', 'acp'] as const;
 export type RunnerKind = (typeof RUNNER_KINDS)[number];
@@ -161,7 +161,10 @@ export class LfLineSplitter {
   private buffer = '';
   private readonly maxLineBytes: number;
 
-  constructor(maxLineBytes = 4 * 1024 * 1024) {
+  private discarding = false;
+
+  // A bounded MCP image result can exceed 4 MiB after base64 encoding and framing.
+  constructor(maxLineBytes = 12 * 1024 * 1024) {
     this.maxLineBytes = maxLineBytes;
   }
 
@@ -173,13 +176,15 @@ export class LfLineSplitter {
     while (newlineIndex !== -1) {
       let line = this.buffer.slice(0, newlineIndex);
       if (line.endsWith('\r')) line = line.slice(0, -1);
-      lines.push(line);
+      if (!this.discarding && Buffer.byteLength(line) <= this.maxLineBytes) lines.push(line);
+      this.discarding = false;
       this.buffer = this.buffer.slice(newlineIndex + 1);
       newlineIndex = this.buffer.indexOf('\n');
     }
-    if (Buffer.byteLength(this.buffer, 'utf8') > this.maxLineBytes) {
-      // Bound memory if a misbehaving process streams megabytes without LF.
-      this.buffer = this.buffer.slice(-Math.floor(this.maxLineBytes / 2));
+    if (this.discarding || Buffer.byteLength(this.buffer, 'utf8') > this.maxLineBytes) {
+      // Never let a truncated JSON tail (possibly image data) become a plain-text reply.
+      this.discarding = true;
+      this.buffer = '';
     }
     return lines;
   }
@@ -275,6 +280,17 @@ function safeToolName(value: unknown): string | undefined {
   return /^[A-Za-z0-9_.:-]{1,64}$/.test(name) ? name : undefined;
 }
 
+/** Follow only protocol result wrappers, never stringifying tool content into a reply. */
+function containsToolImage(value: unknown, depth = 0): boolean {
+  if (depth > 8) return false;
+  if (Array.isArray(value)) return value.some((part) => containsToolImage(part, depth + 1));
+  const block = asRecord(value);
+  if (!block) return false;
+  if (block.type === 'image' || asString(block.mime ?? block.mimeType)?.startsWith('image/')) return true;
+  return ['content', 'result', 'output', 'attachments', 'state', 'rawOutput'].some((key) =>
+    containsToolImage(block[key], depth + 1));
+}
+
 /** Per-run tool-call accounting shared by the streaming adapters. */
 class RunStats {
   stepCount = 0;
@@ -282,6 +298,16 @@ class RunStats {
   aborted = false;
   private lastDetail: string | undefined;
   private readonly toolNames = new Map<string, string>();
+  private omittedImage = false;
+
+  observeResult = (result: unknown): void => {
+    this.omittedImage ||= containsToolImage(result);
+  };
+
+  reply(text: string): string {
+    // A later assistant message or final result must not overwrite the tool disclosure.
+    return this.omittedImage ? `${TEXT_ONLY_VISUAL_NOTICE}\n${text}`.trim() : text.trim();
+  }
 
   /** Returns false when the step duplicates the previous one (retry loops do not flood the feed). */
   start(toolCallId: unknown, toolName: unknown, detail: string | undefined): boolean {
@@ -513,7 +539,7 @@ export type PiRpcParsedEvent =
   | { kind: 'error'; message: string; command?: string | undefined }
   | { kind: 'ignore' };
 
-export function parsePiRpcLine(line: string): PiRpcParsedEvent {
+export function parsePiRpcLine(line: string, observeResult?: (value: unknown) => void): PiRpcParsedEvent {
   const trimmed = line.trim();
   if (!trimmed || !trimmed.startsWith('{')) return { kind: 'ignore' };
   let parsed: unknown;
@@ -548,7 +574,9 @@ export function parsePiRpcLine(line: string): PiRpcParsedEvent {
       detail: stepDetail(toolName, obj.args),
     };
   }
+  if (type === 'tool_execution_update') observeResult?.(obj.partialResult);
   if (type === 'tool_execution_end') {
+    observeResult?.(obj.result);
     if (obj.isError !== true) return { kind: 'ignore' };
     return { kind: 'tool_failed', toolCallId: asString(obj.toolCallId), toolName: asString(obj.toolName) };
   }
@@ -561,6 +589,7 @@ export function parsePiRpcLine(line: string): PiRpcParsedEvent {
   }
   if (type === 'message_end') {
     const message = asRecord(obj.message);
+    if (message?.role === 'toolResult') observeResult?.(message);
     if (message?.role === 'assistant') {
       const stopReason = asString(message.stopReason);
       if (stopReason === 'aborted' || stopReason === 'error') {
@@ -580,6 +609,7 @@ export function parsePiRpcLine(line: string): PiRpcParsedEvent {
   if (type === 'agent_end' || type === 'agent_settled') {
     let lastAssistantText: string | undefined;
     if (Array.isArray(obj.messages)) {
+      for (const msg of obj.messages) if (asRecord(msg)?.role === 'toolResult') observeResult?.(msg);
       for (let i = obj.messages.length - 1; i >= 0; i -= 1) {
         const msg = asRecord(obj.messages[i]);
         if (msg?.role === 'assistant') {
@@ -869,13 +899,13 @@ class PiRpcWorker {
       }
       return;
     }
-    turn.rawStdout.append(chunk.toString('utf8'));
     for (const line of this.splitter.push(chunk)) this.handleLine(turn, line);
   }
 
   private handleLine(turn: PiRpcTurn, line: string): void {
     if (turn.completed) return;
-    const ev = parsePiRpcLine(line);
+    if (!line.trimStart().startsWith('{')) turn.rawStdout.append(`${line}\n`);
+    const ev = parsePiRpcLine(line, turn.stats.observeResult);
     if (ev.kind !== 'ignore') turn.sawRpcOutput = true;
     if (turn.settled) return;
     if (ev.kind === 'progress') {
@@ -966,7 +996,7 @@ class PiRpcWorker {
     recordSession(turn.options.state, turn.options.slug, sessionId);
     const usage = turn.usage.resolve();
     return {
-      replyText: replyText.trim(),
+      replyText: turn.stats.reply(replyText),
       sessionId,
       stepCount: turn.stats.stepCount,
       failedTool: turn.stats.failedTool,
@@ -1268,7 +1298,7 @@ export type ClaudeStreamEvent =
   | { kind: 'result'; sessionId?: string | undefined; text: string; isError: boolean; usage?: RunnerTokenUsage }
   | { kind: 'ignore' };
 
-export function parseClaudeStreamLine(line: string): ClaudeStreamEvent {
+export function parseClaudeStreamLine(line: string, observeResult?: (value: unknown) => void): ClaudeStreamEvent {
   const trimmed = line.trim();
   if (!trimmed || !trimmed.startsWith('{')) return { kind: 'ignore' };
   let parsed: unknown;
@@ -1282,6 +1312,10 @@ export function parseClaudeStreamLine(line: string): ClaudeStreamEvent {
   const type = asString(obj.type);
   const sessionId = asString(obj.session_id);
 
+  if (type === 'user') {
+    observeResult?.(obj.message);
+    observeResult?.(obj.tool_use_result);
+  }
   if (type === 'system') {
     return { kind: 'init', sessionId };
   }
@@ -1385,7 +1419,7 @@ function runClaudeOnce(options: RunnerRunOptions, forceResume: boolean): Promise
         options.signal?.addEventListener('abort', onAbort, { once: true });
 
         const handleLine = (line: string): void => {
-          const ev = parseClaudeStreamLine(line);
+          const ev = parseClaudeStreamLine(line, stats.observeResult);
           if (ev.kind === 'init') {
             if (ev.sessionId) sessionId = ev.sessionId;
             options.onProgress?.({ phase: 'thinking' });
@@ -1428,7 +1462,7 @@ function runClaudeOnce(options: RunnerRunOptions, forceResume: boolean): Promise
             const finalText = (resultText ?? assistantText) || fallbackRaw.value();
             const totalUsage = usage.resolve();
             resolve({
-              replyText: finalText.trim(),
+              replyText: stats.reply(finalText),
               sessionId,
               stepCount: stats.stepCount,
               ...(totalUsage ? { usage: totalUsage } : {}),
@@ -1484,7 +1518,7 @@ export type CodexJsonEvent =
   | { kind: 'error'; message: string }
   | { kind: 'ignore' };
 
-export function parseCodexJsonLine(line: string): CodexJsonEvent {
+export function parseCodexJsonLine(line: string, observeResult?: (value: unknown) => void): CodexJsonEvent {
   const trimmed = line.trim();
   if (!trimmed || !trimmed.startsWith('{')) return { kind: 'ignore' };
   let parsed: unknown;
@@ -1503,6 +1537,10 @@ export function parseCodexJsonLine(line: string): CodexJsonEvent {
   }
   if (type === 'turn.started') {
     return { kind: 'progress', phase: 'thinking' };
+  }
+  if (type === 'item.completed' || type === 'item.updated') {
+    const item = asRecord(obj.item);
+    if (item?.type === 'mcp_tool_call' || item?.type === 'tool_call') observeResult?.(item);
   }
   if (type === 'item.started' || type === 'item.updated') {
     const item = asRecord(obj.item);
@@ -1598,7 +1636,7 @@ export function createCodexRunner(): RunnerAdapter {
         options.signal?.addEventListener('abort', onAbort, { once: true });
 
         const handleLine = (line: string): void => {
-          const ev = parseCodexJsonLine(line);
+          const ev = parseCodexJsonLine(line, stats.observeResult);
           if (ev.kind === 'thread_started') {
             threadId = ev.threadId;
           } else if (ev.kind === 'progress') {
@@ -1639,7 +1677,7 @@ export function createCodexRunner(): RunnerAdapter {
             const finalText = lastMessage || fallbackRaw.value();
             const totalUsage = usage.resolve();
             resolve({
-              replyText: finalText.trim(),
+              replyText: stats.reply(finalText),
               sessionId: threadId,
               stepCount: stats.stepCount,
               ...(totalUsage ? { usage: totalUsage } : {}),
@@ -1683,7 +1721,7 @@ export type OpencodeParsedLine =
   | { kind: 'meta'; sessionId?: string | undefined }
   | { kind: 'raw_text'; text: string };
 
-export function parseOpencodeLine(line: string): OpencodeParsedLine {
+export function parseOpencodeLine(line: string, observeResult?: (value: unknown) => void): OpencodeParsedLine {
   const trimmed = line.trim();
   if (!trimmed) return { kind: 'meta' };
   if (!trimmed.startsWith('{')) return { kind: 'raw_text', text: line };
@@ -1710,7 +1748,9 @@ export function parseOpencodeLine(line: string): OpencodeParsedLine {
     // Text-only supervised paths must disclose missing visual content and never echo image bytes.
     return { kind: 'text', text: textOnlyImageNotice(part ?? obj), sessionId };
   }
-  if (type === 'tool_use' || type === 'tool') {
+  if (type === 'tool_use' || type === 'tool' || type === 'tool_result') {
+    observeResult?.(part);
+    observeResult?.(obj);
     const detail = asString(part?.tool) ?? asString(obj.tool) ?? asString(obj.name);
     return { kind: 'progress', phase: 'working', detail: truncateDetail(detail), sessionId };
   }
@@ -1781,7 +1821,7 @@ export function createOpencodeRunner(): RunnerAdapter {
         options.signal?.addEventListener('abort', onAbort, { once: true });
 
         const handleLine = (line: string): void => {
-          const ev = parseOpencodeLine(line);
+          const ev = parseOpencodeLine(line, stats.observeResult);
           if (ev.kind === 'raw_text') {
             rawText.append(`${ev.text}\n`);
             return;
@@ -1825,7 +1865,7 @@ export function createOpencodeRunner(): RunnerAdapter {
             const finalText = sawJson ? jsonText.value() || rawText.value() : rawText.value();
             const totalUsage = usage.resolve();
             resolve({
-              replyText: finalText.trim(),
+              replyText: stats.reply(finalText),
               sessionId,
               stepCount: stats.stepCount,
               ...(totalUsage ? { usage: totalUsage } : {}),
@@ -1910,7 +1950,7 @@ export type AcpParsedMessage =
   | { kind: 'server_request'; id: number | string; method: string }
   | { kind: 'ignore' };
 
-export function parseAcpMessage(line: string): AcpParsedMessage {
+export function parseAcpMessage(line: string, observeResult?: (value: unknown) => void): AcpParsedMessage {
   const trimmed = line.trim();
   if (!trimmed || !trimmed.startsWith('{')) return { kind: 'ignore' };
   let parsed: unknown;
@@ -1965,6 +2005,7 @@ export function parseAcpMessage(line: string): AcpParsedMessage {
       return { kind: 'progress', phase: 'thinking' };
     }
     if (updateKind === 'tool_call' || updateKind === 'tool_call_update') {
+      observeResult?.(update);
       const detail = asString(update?.title) ?? asString(update?.toolCallId);
       return { kind: 'progress', phase: 'working', detail: truncateDetail(detail) };
     }
@@ -2079,7 +2120,7 @@ export function createAcpRunner(): RunnerAdapter {
         options.signal?.addEventListener('abort', onAbort, { once: true });
 
         const handleLine = (line: string): void => {
-          const msg = parseAcpMessage(line);
+          const msg = parseAcpMessage(line, stats.observeResult);
           if (msg.kind === 'response' && typeof msg.id === 'number') {
             const waiter = pending.get(msg.id);
             if (!waiter) return;
@@ -2142,7 +2183,7 @@ export function createAcpRunner(): RunnerAdapter {
               finishReject(new RunnerAbortError());
               return;
             }
-            beginGracefulStop({ replyText: replyBuf.value().trim(), sessionId: createdId, stepCount: stats.stepCount });
+            beginGracefulStop({ replyText: stats.reply(replyBuf.value()), sessionId: createdId, stepCount: stats.stepCount });
           } catch (err) {
             finishReject(err instanceof Error ? err : new Error(String(err)));
           }

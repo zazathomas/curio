@@ -30,7 +30,15 @@ helm template "${RELEASE}" "${CHART}" \
   --set tailscale.enabled=true \
   --set tailscale.authKeySecret=tailscale-auth \
   --set inspectionWorker.enabled=true \
+  --set inspectionWorker.storeSummaries=true \
+  --set inspectionWorker.autoPublish=true \
   > /tmp/curio-helm-full.yaml
+
+if helm template "${RELEASE}" "${CHART}" --set inspectionWorker.enabled=true \
+  --set inspectionWorker.autoPublish=true >/dev/null 2>&1; then
+  echo '[helm-verify] automatic inspection must require summary storage' >&2
+  exit 1
+fi
 
 render_check() {
   local file="$1"
@@ -137,7 +145,15 @@ inspect_require "${inspect_deploy}" 'readOnlyRootFilesystem: true'
 inspect_require "${inspect_deploy}" 'type: RuntimeDefault'
 inspect_require "${inspect_deploy}" 'medium: Memory'
 inspect_require "${inspect_deploy}" 'sizeLimit:'
+for key in INSPECTION_STORE_SUMMARIES INSPECTION_AUTO_PUBLISH; do
+  inspect_require /tmp/curio-helm-default.yaml "${key}: \"false\""
+  inspect_require /tmp/curio-helm-full.yaml "${key}: \"true\""
+  inspect_forbid "${inspect_deploy}" "${key}"
+done
 inspect_require "${inspect_deploy}" 'subPath: inspection-queue'
+inspect_require "${inspect_deploy}" 'mountPath: /data/inspection-queue$'
+inspect_forbid "${inspect_deploy}" 'mountPath: /data$'
+[[ $(grep -c 'mountPath:' "${inspect_deploy}") -eq 3 ]] # queue plus memory-backed tmp and shm only
 inspect_require "${inspect_deploy}" 'INSPECTION_NO_NETWORK'
 inspect_require "${inspect_deploy}" '- /data/inspection-queue'
 inspect_require "${inspect_deploy}" 'claimName:'

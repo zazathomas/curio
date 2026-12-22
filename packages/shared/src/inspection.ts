@@ -18,12 +18,15 @@
 import { z } from 'zod';
 import { CODE_LANGUAGES, isBundleCapable, MIME } from './mime.js';
 import { slugSchema } from './schemas.js';
+import { validateExcalidraw, type ExcalidrawElementLike } from './slides.js';
 import { validateBundle, validateBundlePath, utf8ByteSize } from './validation.js';
 
 /** Hard request limits. Every rejection names both the limit and the observed value. */
 export const MAX_INSPECT_STEPS = 10;
 export const MAX_INSPECT_CAPTURES = 4;
 export const MAX_INSPECT_IMAGE_BYTES = 4 * 1024 * 1024;
+/** Same decoded-pixel ceiling as the full-page stitcher, independent of compression. */
+export const MAX_INSPECT_IMAGE_PIXELS = 64_000_000;
 export const MAX_INSPECT_DEADLINE_MS = 20_000;
 export const MAX_INSPECT_FILES = 50;
 export const MAX_INSPECT_SOURCE_BYTES = 10 * 1024 * 1024;
@@ -68,6 +71,20 @@ export const INSPECTABLE_MIME_TYPES = [
 ] as const;
 
 export const INSPECT_THEMES = ['light', 'dark'] as const;
+
+/** Both offline projections must refuse scenes they cannot depict, never omit a stroke. */
+export function inspectionSceneElements(content: string): ExcalidrawElementLike[] | null {
+  const parsed = validateExcalidraw(content);
+  if (!parsed.ok) return null;
+  const elements = parsed.scene.elements.filter((el) => el.isDeleted !== true);
+  for (const el of elements) {
+    if (!['rectangle', 'ellipse', 'diamond', 'text'].includes(el.type) ||
+        ![el.x, el.y, el.width, el.height].every(Number.isFinite) ||
+        Number(el.width) < 0 || Number(el.height) < 0 || (el.angle !== undefined && el.angle !== 0) ||
+        (el.type === 'text' && (typeof el.text !== 'string' || el.text.length > 2000))) return null;
+  }
+  return elements;
+}
 export type InspectTheme = (typeof INSPECT_THEMES)[number];
 
 export const INSPECT_CAPTURE_MODES = ['viewport', 'full_page', 'segmented'] as const;
@@ -257,6 +274,10 @@ export function resolveInspectViewport(viewport: InspectViewport): {
     device_scale_factor: viewport.device_scale_factor ?? 1,
     kind: 'custom',
   };
+}
+
+function viewportKey(width: number, height: number, scale: number): string {
+  return `${width}x${height}@${scale}`;
 }
 
 export const inspectCaptureOptionsSchema = z
@@ -766,7 +787,7 @@ export const inspectRequestSchema = z
     const seenViewports = new Set<string>();
     for (let index = 0; index < value.viewports.length; index += 1) {
       const resolved = resolveInspectViewport(value.viewports[index]!);
-      const key = `${resolved.width}x${resolved.height}@${resolved.device_scale_factor}`;
+      const key = viewportKey(resolved.width, resolved.height, resolved.device_scale_factor);
       if (seenViewports.has(key)) {
         issue(ctx, ['viewports', index], `Duplicate viewport ${key}; each fanned-out job must target a distinct viewport.`);
       } else {
@@ -831,7 +852,7 @@ export const inspectSourceProvenanceSchema = z
 export type InspectSourceProvenance = z.infer<typeof inspectSourceProvenanceSchema>;
 
 /** Provenance reported with an inspection result, including the compared version when present. */
-export const inspectProvenanceSchema = z
+const provenanceObject = z
   .object({
     source_kind: z.enum(['artifact', 'proposal', 'draft']),
     artifact: slugSchema.optional(),
@@ -845,45 +866,44 @@ export const inspectProvenanceSchema = z
     compare_content_sha256: sha256Schema.optional(),
     compare_rendered_sha256: sha256Schema.optional(),
   })
-  .strict()
-  .superRefine((value, ctx) => {
-    const base = inspectSourceProvenanceSchema.safeParse({
-      source_kind: value.source_kind,
-      ...(value.artifact !== undefined ? { artifact: value.artifact } : {}),
-      ...(value.version !== undefined ? { version: value.version } : {}),
-      ...(value.proposal_id !== undefined ? { proposal_id: value.proposal_id } : {}),
-      ...(value.proposal_side !== undefined ? { proposal_side: value.proposal_side } : {}),
-      ...(value.base_version !== undefined ? { base_version: value.base_version } : {}),
-      content_sha256: value.content_sha256,
-      ...(value.rendered_sha256 !== undefined ? { rendered_sha256: value.rendered_sha256 } : {}),
-    });
-    if (!base.success) {
-      for (const error of base.error.issues) {
-        issue(ctx, error.path, error.message);
-      }
-    }
-    const hasCompareVersion = value.compare_version !== undefined;
-    const hasCompareHash = value.compare_content_sha256 !== undefined;
-    const hasCompareRenderHash = value.compare_rendered_sha256 !== undefined;
-    if (hasCompareVersion !== hasCompareHash) {
-      issue(
-        ctx,
-        ['compare_version'],
-        'compare_version and compare_content_sha256 must be provided together.',
-      );
-    }
-    if (hasCompareRenderHash && !hasCompareVersion) {
-      issue(ctx, ['compare_rendered_sha256'], 'compare_rendered_sha256 requires compare_version.');
-    }
-    if (hasCompareVersion) {
-      if (value.source_kind !== 'artifact') {
-        issue(ctx, ['compare_version'], 'compare_version is only valid for published artifact provenance.');
-      }
-      if (value.version !== undefined && value.compare_version === value.version) {
-        issue(ctx, ['compare_version'], 'compare_version must differ from the inspected version.');
-      }
-    }
+  .strict();
+
+const provenanceFields = provenanceObject.keyof().options;
+
+export function sameInspectProvenance(a: InspectProvenance, b: InspectProvenance): boolean {
+  return provenanceFields.every((key) => a[key] === b[key]);
+}
+
+function validateProvenance(value: z.infer<typeof provenanceObject>, ctx: z.RefinementCtx): void {
+  const base = inspectSourceProvenanceSchema.safeParse({
+    source_kind: value.source_kind,
+    artifact: value.artifact,
+    version: value.version,
+    proposal_id: value.proposal_id,
+    proposal_side: value.proposal_side,
+    base_version: value.base_version,
+    content_sha256: value.content_sha256,
+    rendered_sha256: value.rendered_sha256,
   });
+  if (!base.success) {
+    for (const error of base.error.issues) issue(ctx, error.path, error.message);
+  }
+  const hasCompareVersion = value.compare_version !== undefined;
+  if (hasCompareVersion !== (value.compare_content_sha256 !== undefined)) {
+    issue(ctx, ['compare_version'], 'compare_version and compare_content_sha256 must be provided together.');
+  }
+  if (value.compare_rendered_sha256 !== undefined && !hasCompareVersion) {
+    issue(ctx, ['compare_rendered_sha256'], 'compare_rendered_sha256 requires compare_version.');
+  }
+  if (hasCompareVersion && value.source_kind !== 'artifact') {
+    issue(ctx, ['compare_version'], 'compare_version is only valid for published artifact provenance.');
+  }
+  if (hasCompareVersion && value.compare_version === value.version) {
+    issue(ctx, ['compare_version'], 'compare_version must differ from the inspected version.');
+  }
+}
+
+export const inspectProvenanceSchema = provenanceObject.superRefine(validateProvenance);
 export type InspectProvenance = z.infer<typeof inspectProvenanceSchema>;
 
 /* ------------------------------------------------------------------ */
@@ -943,8 +963,12 @@ export const inspectRenderSnapshotSchema = z
     if (representations > 1) {
       issue(ctx, ['rendered_html'], 'Provide exactly one of rendered_html, content or files for a snapshot.');
     }
-    if (hasHtml && value.rendered_html!.length === 0) {
-      issue(ctx, ['rendered_html'], 'rendered_html must not be empty.');
+    if (hasHtml) {
+      const bytes = utf8ByteSize(value.rendered_html!);
+      if (bytes === 0) issue(ctx, ['rendered_html'], 'rendered_html must not be empty.');
+      if (bytes > MAX_INSPECT_RENDER_HTML_BYTES) {
+        issue(ctx, ['rendered_html'], `Rendered HTML is ${bytes} bytes, exceeding the limit of ${MAX_INSPECT_RENDER_HTML_BYTES} bytes.`);
+      }
     }
     if (hasContent) {
       if (value.content!.length === 0) {
@@ -1104,6 +1128,42 @@ export const inspectGeometrySchema = z
   .strict();
 export type InspectGeometry = z.infer<typeof inspectGeometrySchema>;
 
+/** Portable envelope check. Both queue receivers additionally decode the pixels with sharp. */
+function matchesImageEnvelope(data: string, mime: InspectImageMime, width: number, height: number): boolean {
+  const bytes = atob(data);
+  const u16 = (offset: number) => bytes.charCodeAt(offset) * 256 + bytes.charCodeAt(offset + 1);
+  if (mime === 'image/png') {
+    const u32 = (offset: number) => u16(offset) * 65536 + u16(offset + 2);
+    if (!bytes.startsWith('\x89PNG\r\n\x1a\n\0\0\0\rIHDR') || u32(16) !== width || u32(20) !== height) return false;
+    let hasData = false;
+    for (let offset = 33; offset + 12 <= bytes.length;) {
+      const size = u32(offset);
+      const type = bytes.slice(offset + 4, offset + 8);
+      if (type === 'IDAT' && size > 0) hasData = true;
+      if (type === 'IEND') return hasData && size === 0 && offset + 12 === bytes.length;
+      offset += 12 + size;
+    }
+    return false;
+  }
+  if (!bytes.startsWith('\xff\xd8') || !bytes.endsWith('\xff\xd9')) return false;
+  // Skip length-prefixed JPEG segments, checking the frame before the first scan.
+  let hasFrame = false;
+  for (let offset = 2; offset + 4 <= bytes.length;) {
+    if (bytes.charCodeAt(offset) !== 0xff) return false;
+    while (bytes.charCodeAt(offset) === 0xff) offset++;
+    const marker = bytes.charCodeAt(offset++);
+    const size = u16(offset);
+    if (size < 2 || offset + size >= bytes.length - 2) return false;
+    if (marker === 0xda) return hasFrame && size >= 8;
+    if (marker === 0xc0 || marker === 0xc1 || marker === 0xc2) {
+      if (size < 11 || u16(offset + 3) !== height || u16(offset + 5) !== width) return false;
+      hasFrame = true;
+    }
+    offset += size;
+  }
+  return false;
+}
+
 export const inspectCaptureSchema = z
   .object({
     id: identifierSchema,
@@ -1121,6 +1181,7 @@ export const inspectCaptureSchema = z
   })
   .strict()
   .superRefine((value, ctx) => {
+    if (value.data_base64.length > MAX_IMAGE_BASE64_CHARS) return;
     const bytes = base64DecodedBytes(value.data_base64);
     if (bytes === null) {
       issue(ctx, ['data_base64'], 'Screenshot data must be valid base64.');
@@ -1132,6 +1193,14 @@ export const inspectCaptureSchema = z
         ['byte_length'],
         `Screenshot byte_length is ${value.byte_length}, but the base64 payload decodes to ${bytes} bytes.`,
       );
+    } else if (!matchesImageEnvelope(value.data_base64, value.mime, value.width, value.height)) {
+      issue(ctx, ['data_base64'], 'Screenshot must match the declared image format and dimensions.');
+    }
+    const viewport = resolveInspectViewport(value.viewport);
+    const geometry = value.geometry;
+    if (geometry.viewport_width !== viewport.width || geometry.viewport_height !== viewport.height ||
+        Math.abs(geometry.device_scale_factor - viewport.device_scale_factor) > 1e-6) {
+      issue(ctx, ['geometry'], 'Capture geometry must match its resolved viewport.');
     }
   });
 export type InspectCapture = z.infer<typeof inspectCaptureSchema>;
@@ -1210,6 +1279,35 @@ export const inspectDiagnosticsSchema = z
   });
 export type InspectDiagnostics = z.infer<typeof inspectDiagnosticsSchema>;
 
+const pixelMetrics = {
+  pixel_diff_count: z.number().int().min(0).max(1_000_000_000_000),
+  total_pixels: z.number().int().min(1).max(1_000_000_000_000),
+  diff_ratio: z.number().finite().min(0).max(1),
+  changed: z.boolean(),
+};
+
+const comparisonSummary = z.object({
+  ...pixelMetrics,
+  pixel_threshold: z.number().finite().min(0).max(1),
+  max_diff_ratio: z.number().finite().min(0).max(1),
+  ignore_antialiasing: z.boolean(),
+}).strict();
+const comparisonFields = comparisonSummary.keyof().options;
+
+function validateMetrics(value: z.infer<typeof comparisonSummary>, ctx: z.RefinementCtx): void {
+  if (value.pixel_diff_count > value.total_pixels) {
+    issue(ctx, ['pixel_diff_count'], 'pixel_diff_count cannot exceed total_pixels.');
+  }
+  // Allow rounding to six decimal places, but not across the configured change threshold.
+  const ratio = value.pixel_diff_count / value.total_pixels;
+  if (Math.abs(value.diff_ratio - ratio) > 0.0000005) {
+    issue(ctx, ['diff_ratio'], 'diff_ratio must match pixel_diff_count / total_pixels.');
+  }
+  if (value.changed !== (ratio > value.max_diff_ratio) || value.changed !== (value.diff_ratio > value.max_diff_ratio)) {
+    issue(ctx, ['changed'], 'changed must reflect whether the measured ratio exceeds max_diff_ratio.');
+  }
+}
+
 /** Deterministic pixel comparison of a published version pair. */
 export const inspectComparisonResultSchema = z
   .object({
@@ -1217,24 +1315,14 @@ export const inspectComparisonResultSchema = z
     compare_version: positiveInt,
     base_content_sha256: sha256Schema,
     compare_content_sha256: sha256Schema,
-    pixel_diff_count: z.number().int().min(0).max(1_000_000_000_000),
-    total_pixels: z.number().int().min(1).max(1_000_000_000_000),
-    diff_ratio: z.number().finite().min(0).max(1),
-    /** True when `diff_ratio` exceeds `thresholds.max_diff_ratio`. */
-    changed: z.boolean(),
+    ...pixelMetrics,
     thresholds: inspectComparisonThresholdsSchema,
   })
   .strict()
   .superRefine((value, ctx) => {
-    if (value.pixel_diff_count > value.total_pixels) {
-      issue(ctx, ['pixel_diff_count'], 'pixel_diff_count cannot exceed total_pixels.');
-    }
+    validateMetrics(summarizeComparison(value), ctx);
     if (value.base_version === value.compare_version) {
       issue(ctx, ['compare_version'], 'Comparison requires two distinct versions.');
-    }
-    if (value.base_content_sha256 === value.compare_content_sha256 && value.changed) {
-      // Identical bytes cannot differ at the pixel level unless thresholds were violated.
-      issue(ctx, ['changed'], 'Identical payloads cannot be reported as changed.');
     }
   });
 export type InspectComparisonResult = z.infer<typeof inspectComparisonResultSchema>;
@@ -1243,21 +1331,14 @@ export type InspectComparisonResult = z.infer<typeof inspectComparisonResultSche
 export const inspectSummarySchema = z
   .object({
     job_id: inspectJobIdSchema,
-    source_kind: z.enum(['artifact', 'proposal', 'draft']),
-    artifact: slugSchema.optional(),
-    version: positiveInt.optional(),
-    proposal_id: identifierSchema.optional(),
-    proposal_side: z.enum(INSPECT_PROPOSAL_SIDES).optional(),
-    base_version: positiveInt.optional(),
-    compare_version: positiveInt.optional(),
-    content_sha256: sha256Schema,
-    compare_content_sha256: sha256Schema.optional(),
+    ...provenanceObject.shape,
     status: z.enum(INSPECT_JOB_STATUSES),
     error_code: z.enum(INSPECT_ERROR_CODES).optional(),
     visual_judgment: z.enum(INSPECT_VISUAL_JUDGMENTS),
     viewport_kind: z.enum(['desktop', 'mobile', 'custom']),
     viewport_width: z.number().int().min(1).max(16_384),
     viewport_height: z.number().int().min(1).max(16_384),
+    device_scale_factor: z.number().finite().min(0.5).max(3).default(1),
     theme: z.enum(INSPECT_THEMES),
     slide: z.number().int().min(1).max(10_000).optional(),
     capture_count: z.number().int().min(0).max(MAX_INSPECT_CAPTURES),
@@ -1285,23 +1366,16 @@ export const inspectSummarySchema = z
         capability_limitations: z.array(z.enum(INSPECT_CAPABILITY_LIMITATIONS)).max(20),
       })
       .strict(),
-    comparison: z
-      .object({
-        changed: z.boolean(),
-        pixel_diff_count: z.number().int().min(0).max(1_000_000_000_000),
-        total_pixels: z.number().int().min(1).max(1_000_000_000_000),
-        diff_ratio: z.number().finite().min(0).max(1),
-        pixel_threshold: z.number().finite().min(0).max(1),
-        max_diff_ratio: z.number().finite().min(0).max(1),
-        ignore_antialiasing: z.boolean(),
-      })
-      .strict()
-      .optional(),
+    comparison: comparisonSummary.superRefine(validateMetrics).optional(),
   })
   .strict()
   .superRefine((value, ctx) => {
-    if (value.capture_bytes > MAX_INSPECT_IMAGE_BYTES) {
-      issue(ctx, ['capture_bytes'], 'Summary capture_bytes exceeds the image budget.');
+    validateProvenance(value, ctx);
+    if (value.viewport_kind !== 'custom') {
+      const preset = resolveInspectViewport(value.viewport_kind);
+      if (value.viewport_width !== preset.width || value.viewport_height !== preset.height || value.device_scale_factor !== 1) {
+        issue(ctx, ['viewport_kind'], 'Named viewport must match the preset dimensions and density.');
+      }
     }
     if (value.status === 'ok' && value.error_code !== undefined) {
       issue(ctx, ['error_code'], 'A successful inspection summary cannot carry an error_code.');
@@ -1315,14 +1389,23 @@ export const inspectSummarySchema = z
     if (value.status !== 'ok' && value.visual_judgment !== 'not_available') {
       issue(ctx, ['visual_judgment'], 'Failed or unavailable inspections cannot offer visual judgment.');
     }
-    if (value.compare_version === undefined && value.comparison !== undefined) {
-      issue(ctx, ['comparison'], 'Summary comparison requires compare_version.');
-    }
-    if (value.compare_version !== undefined && value.compare_content_sha256 === undefined) {
-      issue(ctx, ['compare_content_sha256'], 'Summary compare_version requires compare_content_sha256.');
+    if (value.comparison !== undefined && (value.compare_version === undefined || value.status !== 'ok')) {
+      issue(ctx, ['comparison'], 'Summary comparison requires a successful comparison job.');
     }
   });
 export type InspectSummary = z.infer<typeof inspectSummarySchema>;
+
+function summarizeComparison(metrics: InspectComparisonResult): z.infer<typeof comparisonSummary> {
+  return {
+    changed: metrics.changed,
+    pixel_diff_count: metrics.pixel_diff_count,
+    total_pixels: metrics.total_pixels,
+    diff_ratio: metrics.diff_ratio,
+    pixel_threshold: metrics.thresholds.pixel_threshold,
+    max_diff_ratio: metrics.thresholds.max_diff_ratio,
+    ignore_antialiasing: metrics.thresholds.ignore_antialiasing,
+  };
+}
 
 /** Structured, bounded error details (only numbers and fixed enums; never raw payload text). */
 export const inspectErrorDetailsSchema = z
@@ -1436,11 +1519,20 @@ export const inspectSuccessResultSchema = z
     if (summary.status !== 'ok') {
       issue(ctx, ['summary', 'status'], 'Successful result summary must have status "ok".');
     }
-    if (summary.source_kind !== provenance.source_kind) {
-      issue(ctx, ['summary', 'source_kind'], 'Summary source_kind must match provenance.');
+    if (!sameInspectProvenance(summary, provenance)) {
+      issue(ctx, ['summary'], 'Summary must match the pinned provenance.');
     }
-    if (summary.content_sha256 !== provenance.content_sha256) {
-      issue(ctx, ['summary', 'content_sha256'], 'Summary content_sha256 must match provenance.');
+    for (const [index, capture] of value.captures.entries()) {
+      const viewport = resolveInspectViewport(capture.viewport);
+      if (viewport.kind !== summary.viewport_kind || viewport.width !== summary.viewport_width ||
+          viewport.height !== summary.viewport_height || viewport.device_scale_factor !== summary.device_scale_factor ||
+          capture.theme !== summary.theme || capture.slide !== summary.slide) {
+        issue(ctx, ['captures', index], 'Capture viewport, theme and slide must match the summary.');
+      }
+    }
+    const measured = value.comparison && summarizeComparison(value.comparison);
+    if (comparisonFields.some((field) => measured?.[field] !== summary.comparison?.[field])) {
+      issue(ctx, ['summary', 'comparison'], 'Summary comparison must match the measured metrics.');
     }
     if (summary.capture_count !== value.captures.length) {
       issue(ctx, ['summary', 'capture_count'], 'Summary capture_count must match captures.length.');
@@ -1469,6 +1561,9 @@ export const inspectFailureResultSchema = z
     const summary = value.summary;
     if (summary.job_id !== value.job_id) {
       issue(ctx, ['summary', 'job_id'], 'Summary job_id must match the result job_id.');
+    }
+    if (value.provenance && !sameInspectProvenance(summary, value.provenance)) {
+      issue(ctx, ['summary'], 'Summary must match the pinned provenance.');
     }
     if (summary.status !== value.status) {
       issue(ctx, ['summary', 'status'], 'Summary status must match the result status.');
@@ -1535,11 +1630,16 @@ export const inspectCombinedResultSchema = z
         jobIds.add(result.job_id);
       }
       const summary = result.summary;
-      const viewportKey = `${summary.viewport_kind}:${summary.viewport_width}x${summary.viewport_height}:${summary.theme}:${summary.slide ?? ''}`;
-      if (viewportKeys.has(viewportKey)) {
-        issue(ctx, ['results', index, 'summary', 'viewport_kind'], `Duplicate child viewport ${viewportKey}.`);
+      const first = value.results[0]!.summary;
+      if (!sameInspectProvenance(summary, first) || summary.theme !== first.theme ||
+          summary.slide !== first.slide || summary.step_count !== first.step_count) {
+        issue(ctx, ['results', index], 'Child jobs must share pinned sources, theme, slide and step count.');
+      }
+      const key = viewportKey(summary.viewport_width, summary.viewport_height, summary.device_scale_factor);
+      if (viewportKeys.has(key)) {
+        issue(ctx, ['results', index, 'summary', 'viewport_kind'], `Duplicate child viewport ${key}.`);
       } else {
-        viewportKeys.add(viewportKey);
+        viewportKeys.add(key);
       }
       totalCaptures += summary.capture_count;
       totalBytes += summary.capture_bytes;
@@ -1599,18 +1699,7 @@ export type InspectFanoutResult = InspectCombinedResult;
 /** Build the sanitized summary fields shared by success and failure results. */
 export function buildInspectSummary(input: {
   job_id: string;
-  provenance: Pick<
-    InspectProvenance,
-    | 'source_kind'
-    | 'artifact'
-    | 'version'
-    | 'proposal_id'
-    | 'proposal_side'
-    | 'base_version'
-    | 'content_sha256'
-    | 'compare_version'
-    | 'compare_content_sha256'
-  >;
+  provenance: InspectProvenance;
   status: InspectJobStatus;
   error_code?: InspectErrorCode;
   viewport: InspectViewport;
@@ -1627,23 +1716,14 @@ export function buildInspectSummary(input: {
   const hints = input.diagnostics.accessibility_hints;
   return inspectSummarySchema.parse({
     job_id: input.job_id,
-    source_kind: input.provenance.source_kind,
-    ...(input.provenance.artifact !== undefined ? { artifact: input.provenance.artifact } : {}),
-    ...(input.provenance.version !== undefined ? { version: input.provenance.version } : {}),
-    ...(input.provenance.proposal_id !== undefined ? { proposal_id: input.provenance.proposal_id } : {}),
-    ...(input.provenance.proposal_side !== undefined ? { proposal_side: input.provenance.proposal_side } : {}),
-    ...(input.provenance.base_version !== undefined ? { base_version: input.provenance.base_version } : {}),
-    ...(input.provenance.compare_version !== undefined ? { compare_version: input.provenance.compare_version } : {}),
-    content_sha256: input.provenance.content_sha256,
-    ...(input.provenance.compare_content_sha256 !== undefined
-      ? { compare_content_sha256: input.provenance.compare_content_sha256 }
-      : {}),
+    ...inspectProvenanceSchema.parse(input.provenance),
     status: input.status,
     ...(input.error_code !== undefined ? { error_code: input.error_code } : {}),
     visual_judgment: input.status === 'ok' ? 'required' : 'not_available',
     viewport_kind: viewport.kind,
     viewport_width: viewport.width,
     viewport_height: viewport.height,
+    device_scale_factor: viewport.device_scale_factor,
     theme: input.theme,
     ...(input.slide !== undefined ? { slide: input.slide } : {}),
     capture_count: input.status === 'ok' ? input.capture_count : 0,
@@ -1670,17 +1750,94 @@ export function buildInspectSummary(input: {
       capability_limitations: input.diagnostics.capability_limitations,
     },
     ...(input.comparison !== undefined && input.status === 'ok'
-      ? {
-          comparison: {
-            changed: input.comparison.changed,
-            pixel_diff_count: input.comparison.pixel_diff_count,
-            total_pixels: input.comparison.total_pixels,
-            diff_ratio: input.comparison.diff_ratio,
-            pixel_threshold: input.comparison.thresholds.pixel_threshold,
-            max_diff_ratio: input.comparison.thresholds.max_diff_ratio,
-            ignore_antialiasing: input.comparison.thresholds.ignore_antialiasing,
-          },
-        }
+      ? { comparison: summarizeComparison(input.comparison) }
       : {}),
   });
+}
+
+/** Only completed queue entries and our atomic writer's temporary files are sweepable. */
+export const INSPECTION_QUEUE_ENTRY = /^(?:[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}\.(?:job|result)\.json|\.[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}\.(?:job|result)\.json(?:\.\d+\.[\da-f]{12})?\.tmp)$/i;
+
+/**
+ * Node-only queue boundary shared by the two peers. Resolve one component at a time
+ * relative to an open directory, never through a replaceable pathname. Linux procfs
+ * and Darwin's volume/inode namespace pin the same object while its handle is held.
+ * No pathname fallback on platforms/filesystems without stable directory references.
+ */
+export async function openInspectionQueueDirs(input: string) {
+  const { constants, promises: fs } = process.getBuiltinModule('fs');
+  const path = process.getBuiltinModule('path');
+  if (process.platform !== 'linux' && process.platform !== 'darwin') throw new Error('Unsupported queue filesystem.');
+  let absolute = path.resolve(input);
+  // macOS system aliases are symlinks; start at their fixed physical locations.
+  if (process.platform === 'darwin') absolute = absolute.replace(/^\/(tmp|var)(?=\/)/, '/private/$1');
+  if (absolute === '/') throw new Error('Invalid inspection queue root.');
+  const handles: import('node:fs/promises').FileHandle[] = [];
+  const identities: { name: string; dev: bigint; ino: bigint }[] = [];
+  const close = async () => {
+    await Promise.all(handles.splice(0).map((handle) => handle.close().catch(() => undefined)));
+  };
+  const check = async () => {
+    for (const { name, dev, ino } of identities) {
+      const current = await fs.lstat(name, { bigint: true });
+      if (!current.isDirectory() || current.dev !== dev || current.ino !== ino || (current.mode & 0o777n) !== 0o700n) {
+        throw new Error('Inspection queue directory changed.');
+      }
+    }
+  };
+  const directory = async (name: string, kind: 'ancestor' | 'root' | 'queue') => {
+    const flags = constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW;
+    let handle;
+    try {
+      handle = await fs.open(name, flags);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+      try {
+        await fs.mkdir(name, { mode: 0o700 });
+      } catch (mkdirError) {
+        if ((mkdirError as NodeJS.ErrnoException).code !== 'EEXIST') throw mkdirError;
+      }
+      handle = await fs.open(name, flags);
+    }
+    handles.push(handle);
+    const { dev, ino, uid, mode } = await handle.stat({ bigint: true });
+    const anchor = process.platform === 'linux' ? `/proc/self/fd/${handle.fd}` : `/.vol/${dev}/${ino}`;
+    const pinned = await fs.stat(anchor, { bigint: true });
+    if (pinned.dev !== dev || pinned.ino !== ino) throw new Error('Cannot pin inspection queue directory.');
+    if (kind !== 'ancestor') {
+      if (Number(uid) !== process.geteuid?.() || (kind === 'queue' && (mode & 0o777n) !== 0o700n)) {
+        throw new Error('Unsafe inspection queue owner or permissions.');
+      }
+      if ((mode & 0o777n) !== 0o700n) await handle.chmod(0o700);
+      identities.push({ name, dev, ino });
+    }
+    return anchor;
+  };
+  try {
+    let root = '/';
+    const components = absolute.slice(1).split('/');
+    for (const [index, part] of components.entries()) {
+      root = await directory(path.join(root, part), index === components.length - 1 ? 'root' : 'ancestor');
+    }
+    const inbox = await directory(`${root}/inbox`, 'queue');
+    const processing = await directory(`${root}/processing`, 'queue');
+    const outbox = await directory(`${root}/outbox`, 'queue');
+    await check();
+    return { root, inbox, processing, outbox, check, close };
+  } catch (error) {
+    await close();
+    throw error;
+  }
+}
+
+/** Never let a growing queue file turn a successful size check into an unbounded read. */
+export async function readInspectionFile(handle: import('node:fs/promises').FileHandle, size: number): Promise<Buffer> {
+  const bytes = Buffer.alloc(size);
+  for (let offset = 0; offset < size;) {
+    const read = await handle.read(bytes, offset, size - offset, offset);
+    if (!read.bytesRead) throw new Error('Inspection file truncated.');
+    offset += read.bytesRead;
+  }
+  if ((await handle.stat()).size !== size) throw new Error('Inspection file size changed.');
+  return bytes;
 }

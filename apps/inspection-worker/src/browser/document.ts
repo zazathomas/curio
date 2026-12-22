@@ -6,6 +6,7 @@
 import { marked } from 'marked';
 import {
   MIME,
+  inspectionSceneElements,
   parseCsvRows,
   splitSlides,
   type InspectOptions,
@@ -85,18 +86,6 @@ function mimeForPath(path: string): string {
   return 'application/octet-stream';
 }
 
-/** Insert a `<meta charset>` and the strict CSP before any artifact resource can load. */
-export function injectSecurityHead(html: string): string {
-  const headBits = `<meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="${escapeHtml(STRICT_CSP)}">`;
-  if (/<head[^>]*>/i.test(html)) {
-    return html.replace(/<head[^>]*>/i, (tag) => `${tag}${headBits}`);
-  }
-  if (/<html[^>]*>/i.test(html)) {
-    return html.replace(/<html[^>]*>/i, (tag) => `${tag}<head>${headBits}</head>`);
-  }
-  return `<!doctype html><html><head>${headBits}</head><body>${html}</body></html>`;
-}
-
 function baseStyle(theme: 'light' | 'dark'): string {
   const dark = theme === 'dark';
   const bg = dark ? '#0f172a' : '#ffffff';
@@ -140,10 +129,8 @@ function parseJsonObject(content: string): Record<string, unknown> | null {
 }
 
 function renderExcalidraw(content: string, title: string | null | undefined): string {
-  const scene = parseJsonObject(content);
-  const elements = Array.isArray(scene?.elements)
-    ? (scene!.elements as Array<Record<string, unknown>>).filter((el) => el && el.isDeleted !== true).slice(0, 2000)
-    : [];
+  const elements = inspectionSceneElements(content);
+  if (!elements) throw new DocumentBuildError('unsupported', 'Invalid or unsupported offline Excalidraw scene.');
   const finite = (value: unknown, fallback = 0): number =>
     typeof value === 'number' && Number.isFinite(value) ? value : fallback;
   const maxX = Math.max(320, ...elements.map((el) => finite(el.x) + finite(el.width) + 24));
@@ -164,19 +151,10 @@ function renderExcalidraw(content: string, title: string | null | undefined): st
       if (el.type === 'diamond') {
         return `<polygon points="${x + w / 2},${y} ${x + w},${y + h / 2} ${x + w / 2},${y + h} ${x},${y + h / 2}" ${common}/>`;
       }
-      if (el.type === 'line' || el.type === 'arrow') {
-        const points = Array.isArray(el.points)
-          ? (el.points as Array<[number, number]>)
-              .slice(0, 200)
-              .map((point) => `${x + finite(point?.[0])},${y + finite(point?.[1])}`)
-              .join(' ')
-          : `${x},${y} ${x + w},${y + h}`;
-        return `<polyline points="${points}" fill="none" ${common}/>`;
-      }
       if (el.type === 'text' && typeof el.text === 'string') {
         const size = Math.min(512, Math.max(1, finite(el.fontSize, 20)));
         return `<text x="${x}" y="${y + size}" font-family="sans-serif" font-size="${size}" fill="${escapeHtml(stroke)}">${escapeHtml(
-          el.text.slice(0, 500),
+          el.text,
         )}</text>`;
       }
       return '';
@@ -249,8 +227,8 @@ function buildFromFiles(snapshot: InspectRenderSnapshot): string {
   if (!/<html[\s>]/i.test(html) && !/<!doctype\s+html/i.test(html)) {
     html = `<!doctype html><html><head><title>${escapeHtml(snapshot.title ?? 'Artifact')}</title></head><body>${html}</body></html>`;
   }
-  // Relative resources are served from the exact in-memory file allowlist.
-  return injectSecurityHead(html.replace(/<base\b[^>]*>/gi, ''));
+  // The response CSP forbids base URLs before the parser sees any markup.
+  return html;
 }
 
 function renderMarkdownDocument(snapshot: InspectRenderSnapshot, options: InspectOptions): string {
@@ -307,11 +285,7 @@ function renderUnknownDocument(snapshot: InspectRenderSnapshot, options: Inspect
         'body { background: #ffffff; } main { display: flex; justify-content: center; align-items: flex-start; }',
       );
     case MIME.MERMAID:
-      return page(
-        title,
-        `<main class="curio-doc"><figure class="diagram"><pre>${escapeHtml(content)}</pre></figure></main>`,
-        options.theme,
-      );
+      throw new DocumentBuildError('unsupported', 'Mermaid inspection requires the server-prepared offline renderer.');
     case MIME.EXCALIDRAW:
       return page(title, `<main class="curio-doc">${renderExcalidraw(content, snapshot.title)}</main>`, options.theme);
     case MIME.CSV: {
@@ -422,7 +396,6 @@ export function buildDocument(snapshot: InspectRenderSnapshot, options: InspectO
   }
 
   html = rewriteAssetReferences(html, snapshot, resources);
-  html = injectSecurityHead(html);
 
   resources.set(ARTIFACT_ENTRY_PATH, {
     mime: 'text/html; charset=utf-8',

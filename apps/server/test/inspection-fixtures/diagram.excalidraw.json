@@ -10,6 +10,16 @@
       "height": 120,
       "strokeColor": "#111111",
       "backgroundColor": "#aa22cc"
+    },
+    {
+      "id": "label",
+      "type": "text",
+      "x": 16,
+      "y": 60,
+      "width": 86,
+      "height": 20,
+      "strokeColor": "#ffffff",
+      "text": "Start here"
     }
   ]
 }

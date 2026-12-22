@@ -1,14 +1,18 @@
+import { crc32, deflateSync } from 'node:zlib';
 import { describe, expect, it } from 'vitest';
 import {
   INSPECTABLE_MIME_TYPES,
   MAX_INSPECT_CAPTURES,
   MAX_INSPECT_DEADLINE_MS,
   MAX_INSPECT_IMAGE_BYTES,
+  MAX_INSPECT_RENDER_HTML_BYTES,
   MAX_INSPECT_STEPS,
   MIN_INSPECT_JOB_DEADLINE_MS,
   buildInspectSummary,
   countInspectCaptureOutputs,
+  inspectCaptureSchema,
   inspectCombinedResultSchema,
+  inspectComparisonResultSchema,
   inspectJobDeadlineMs,
   inspectJobIdSchema,
   inspectJobOptionsForViewport,
@@ -22,6 +26,7 @@ import {
   type InspectDiagnostics,
   type InspectRenderPackage,
   type InspectRequest,
+  type InspectViewport,
 } from '../src/index.js';
 
 const JOB_ID = '11111111-1111-4111-8111-111111111111';
@@ -55,21 +60,47 @@ function captureBytes(label: string): { data_base64: string; byte_length: number
   return { data_base64: bytes.toString('base64'), byte_length: bytes.length };
 }
 
+/** A real RGB PNG; uncompressed scanlines exercise the aggregate image budget. */
+function png(width = 1, height = 1): Buffer {
+  function chunk(type: string, body: Buffer): Buffer {
+    const out = Buffer.alloc(12 + body.length);
+    out.writeUInt32BE(body.length);
+    out.write(type, 4);
+    body.copy(out, 8);
+    out.writeUInt32BE(crc32(out.subarray(4, -4)), out.length - 4);
+    return out;
+  }
+  const header = Buffer.alloc(13);
+  header.writeUInt32BE(width);
+  header.writeUInt32BE(height, 4);
+  header.set([8, 2], 8);
+  return Buffer.concat([
+    Buffer.from('89504e470d0a1a0a', 'hex'), chunk('IHDR', header),
+    chunk('IDAT', deflateSync(Buffer.alloc((width * 3 + 1) * height), { level: 0 })),
+    chunk('IEND', Buffer.alloc(0)),
+  ]);
+}
+
+const PNG = png();
+const JPEG = Buffer.from(
+  '/9j/2wBDAAYEBQYFBAYGBQYHBwYIChAKCgkJChQODwwQFxQYGBcUFhYaHSUfGhsjHBYWICwgIyYnKSopGR8tMC0oMCUoKSj/2wBDAQcHBwoIChMKChMoGhYaKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCj/wAARCAABAAEDASIAAhEBAxEB/8QAFQABAQAAAAAAAAAAAAAAAAAAAAf/xAAUEAEAAAAAAAAAAAAAAAAAAAAA/8QAFQEBAQAAAAAAAAAAAAAAAAAABgj/xAAUEQEAAAAAAAAAAAAAAAAAAAAA/9oADAMBAAIRAxEAPwCdABykX//Z',
+  'base64',
+);
+
 function makeCapture(
   id: string,
   kind: 'initial' | 'step' | 'segment' | 'comparison' = 'initial',
-  viewport: 'desktop' | 'mobile' = 'desktop',
+  viewport: InspectViewport = 'desktop',
 ) {
-  const data = captureBytes(`image:${id}`);
-  const size = viewport === 'mobile' ? { width: 390, height: 844 } : { width: 1280, height: 800 };
+  const size = resolveInspectViewport(viewport);
   return {
     id,
     kind,
     mime: 'image/png',
-    data_base64: data.data_base64,
-    byte_length: data.byte_length,
-    width: size.width,
-    height: size.height,
+    data_base64: PNG.toString('base64'),
+    byte_length: PNG.length,
+    width: 1,
+    height: 1,
     geometry: {
       viewport_width: size.width,
       viewport_height: size.height,
@@ -77,7 +108,7 @@ function makeCapture(
       content_height: size.height * 2,
       scroll_x: 0,
       scroll_y: 0,
-      device_scale_factor: 1,
+      device_scale_factor: size.device_scale_factor,
     },
     viewport,
     theme: 'light' as const,
@@ -557,6 +588,22 @@ describe('offline render packages and results', () => {
     compare_version: 2,
   });
 
+  it('bounds both rendered snapshots by UTF-8 bytes, including the exact boundary', () => {
+    const html = '界'.repeat(Math.floor(MAX_INSPECT_RENDER_HTML_BYTES / 3)) + 'x'.repeat(MAX_INSPECT_RENDER_HTML_BYTES % 3);
+    expect(Buffer.byteLength(html)).toBe(MAX_INSPECT_RENDER_HTML_BYTES);
+    const snapshot = (version: number, rendered_html: string) => ({
+      provenance: { source_kind: 'artifact', artifact: 'quiet-harbor-4f2a', version, content_sha256: SHA_A },
+      type: 'text/html', rendered_html,
+    });
+    const pkg = { job_id: JOB_ID, options: {}, source: snapshot(4, html), compare_source: snapshot(2, html) };
+    expect(inspectRenderPackageSchema.safeParse(pkg).success).toBe(true);
+    for (const side of ['source', 'compare_source'] as const) {
+      const result = inspectRenderPackageSchema.safeParse({ ...pkg, [side]: { ...pkg[side], rendered_html: html + 'x' } });
+      expect(result.success).toBe(false);
+      if (!result.success) expect(result.error.issues[0]?.path).toEqual([side, 'rendered_html']);
+    }
+  });
+
   it('accepts a pinned render package with one exact snapshot per side', () => {
     const pkg: InspectRenderPackage = inspectRenderPackageSchema.parse({
       job_id: JOB_ID,
@@ -764,6 +811,31 @@ describe('offline render packages and results', () => {
     ).toBe(false);
   });
 
+  it('checks PNG and JPEG envelopes and dimensions independently of byte_length', () => {
+    const capture = makeCapture('main');
+    const withBytes = (bytes: Buffer) => ({ ...capture, data_base64: bytes.toString('base64'), byte_length: bytes.length });
+    expect(inspectCaptureSchema.safeParse(capture).success).toBe(true);
+    expect(inspectCaptureSchema.safeParse({ ...withBytes(JPEG), mime: 'image/jpeg' }).success).toBe(true);
+    for (const invalid of [
+      withBytes(Buffer.from('image:main')), withBytes(PNG.subarray(0, -1)), withBytes(JPEG),
+      { ...capture, width: 2 }, { ...withBytes(JPEG), mime: 'image/jpeg', height: 2 },
+    ]) expect(inspectCaptureSchema.safeParse(invalid).success).toBe(false);
+  });
+
+  it('derives changed from measured pixels, not source equality', () => {
+    const metrics = {
+      base_version: 4, compare_version: 2, base_content_sha256: SHA_A, compare_content_sha256: SHA_A,
+      pixel_diff_count: 1, total_pixels: 3, diff_ratio: 0.333333, changed: true, thresholds: { max_diff_ratio: 0.25 },
+    };
+    expect(inspectComparisonResultSchema.safeParse(metrics).success).toBe(true);
+    const different = { ...metrics, compare_content_sha256: SHA_B, total_pixels: 4, diff_ratio: 0.25, changed: false };
+    expect(inspectComparisonResultSchema.safeParse(different).success).toBe(true);
+    for (const change of [
+      { changed: true }, { diff_ratio: 0 }, { pixel_diff_count: 0 }, { pixel_diff_count: 5 },
+      { pixel_diff_count: 4, diff_ratio: 1, changed: false },
+    ]) expect(inspectComparisonResultSchema.safeParse({ ...different, ...change }).success).toBe(false);
+  });
+
   it('accepts a successful result and rejects malformed or oversized image combinations', () => {
     const result = inspectResultSchema.parse({
       status: 'ok',
@@ -791,14 +863,14 @@ describe('offline render packages and results', () => {
         compare_content_sha256: SHA_B,
         pixel_diff_count: 100,
         total_pixels: 1_024_000,
-        diff_ratio: 0.0001,
+        diff_ratio: 100 / 1_024_000,
         changed: false,
         thresholds: { pixel_threshold: 0.1, max_diff_ratio: 0.01, ignore_antialiasing: true },
       },
       visual_judgment: 'required',
       summary: makeSummary(request, {
         capture_count: 2,
-        capture_bytes: captureBytes('image:main').byte_length + captureBytes('image:diff').byte_length,
+        capture_bytes: PNG.length * 2,
         comparison: {
           base_version: 4,
           compare_version: 2,
@@ -806,7 +878,7 @@ describe('offline render packages and results', () => {
           compare_content_sha256: SHA_B,
           pixel_diff_count: 100,
           total_pixels: 1_024_000,
-          diff_ratio: 0.0001,
+          diff_ratio: 100 / 1_024_000,
           changed: false,
           thresholds: { pixel_threshold: 0.1, max_diff_ratio: 0.01, ignore_antialiasing: true },
         },
@@ -816,6 +888,13 @@ describe('offline render packages and results', () => {
     if (result.status === 'ok') {
       expect(result.captures).toHaveLength(2);
       expect(result.summary.capture_count).toBe(2);
+      for (const mutation of [
+        { version: 7 }, { artifact: 'other-slug' }, { compare_version: 3 }, { compare_content_sha256: SHA_A },
+        { viewport_kind: 'custom' }, { theme: 'dark' }, { slide: 1 }, { rendered_sha256: SHA_B },
+        { comparison: { ...result.summary.comparison, changed: true } },
+      ]) {
+        expect(inspectResultSchema.safeParse({ ...result, summary: { ...result.summary, ...mutation } }).success).toBe(false);
+      }
     }
 
     // Base64/byte_length mismatch.
@@ -837,10 +916,11 @@ describe('offline render packages and results', () => {
     ).toBe(false);
 
     // Aggregate image bytes over 4 MiB fail closed even when each image is individually bounded.
-    const bigBytes = Buffer.alloc(3 * 1024 * 1024, 7);
+    const bigBytes = png(1024, 1024);
     const bigB64 = bigBytes.toString('base64');
     const bigCapture = (id: string) => ({
       ...makeCapture(id),
+      width: 1024, height: 1024,
       data_base64: bigB64,
       byte_length: bigBytes.length,
     });
@@ -889,6 +969,15 @@ describe('offline render packages and results', () => {
       }),
     };
     expect(inspectResultSchema.safeParse(validFailure).success).toBe(true);
+    const proposal = {
+      source_kind: 'proposal' as const, artifact: 'quiet-harbor-4f2a', proposal_id: 'p1',
+      proposal_side: 'base' as const, base_version: 4, content_sha256: SHA_A,
+    };
+    const failure = { ...validFailure, provenance: proposal, summary: { ...validFailure.summary, ...proposal } };
+    expect(inspectResultSchema.safeParse(failure).success).toBe(true);
+    for (const mutation of [{ proposal_side: 'staged' }, { proposal_id: 'p2' }, { base_version: 5 }]) {
+      expect(inspectResultSchema.safeParse({ ...failure, summary: { ...failure.summary, ...mutation } }).success).toBe(false);
+    }
     expect(
       inspectResultSchema.safeParse({
         ...validFailure,
@@ -939,7 +1028,7 @@ describe('offline render packages and results', () => {
 describe('combined multi-viewport results', () => {
   function makeChild(
     jobId: string,
-    viewport: 'desktop' | 'mobile',
+    viewport: InspectViewport,
     elapsed_ms: number,
     captureCount: 1 | 2 = 1,
   ) {
@@ -948,8 +1037,8 @@ describe('combined multi-viewport results', () => {
       viewports: [viewport],
       ...(captureCount === 2 ? { steps: [{ action: 'capture', id: 'extra' }] } : {}),
     });
-    const captures = [makeCapture(`main-${viewport}`, 'initial', viewport)];
-    if (captureCount === 2) captures.push(makeCapture(`extra-${viewport}`, 'step', viewport));
+    const captures = [makeCapture('main', 'initial', viewport)];
+    if (captureCount === 2) captures.push(makeCapture('extra', 'step', viewport));
     const captureBytesTotal = captures.reduce((sum, capture) => sum + capture.byte_length, 0);
     return inspectResultSchema.parse({
       status: 'ok',
@@ -972,6 +1061,30 @@ describe('combined multi-viewport results', () => {
   const MOBILE_ID = '33333333-3333-4333-8333-333333333333';
   const TABLET_ID = '44444444-4444-4444-8444-444444444444';
 
+  it('round-trips distinct densities while rejecting identical resolved viewports', () => {
+    const viewports = [1, 2].map((device_scale_factor) => ({ width: 800, height: 600, device_scale_factor }));
+    const source = { kind: 'draft', type: 'text/markdown', content: '# x' };
+    const request = inspectRequestSchema.parse({ source, viewports });
+    const results = request.viewports.map((viewport, index) => {
+      const job = inspectRenderPackageSchema.parse({
+        job_id: index ? MOBILE_ID : DESKTOP_ID,
+        source: { type: source.type, content: source.content, provenance: { source_kind: 'draft', content_sha256: SHA_A } },
+        options: inspectJobOptionsForViewport(request, viewport),
+      });
+      return makeChild(job.job_id, job.options.viewport, 50);
+    });
+    const combined = inspectCombinedResultSchema.parse({
+      status: 'ok', elapsed_ms: 100, deadline_ms: request.deadline_ms, results,
+      capture_count: 2, capture_bytes: 2 * PNG.length, visual_judgment: 'required',
+    });
+    expect(combined.results.map((child) => child.summary.device_scale_factor)).toEqual([1, 2]);
+    const duplicate = { width: 800, height: 600 };
+    expect(inspectRequestSchema.safeParse({ source, viewports: [viewports[0], duplicate] }).success).toBe(false);
+    expect(inspectCombinedResultSchema.safeParse({
+      ...combined, results: [results[0], makeChild(MOBILE_ID, duplicate, 50)],
+    }).success).toBe(false);
+  });
+
   it('accepts a desktop + mobile fan-out and validates aggregate budgets', () => {
     const desktop = makeChild(DESKTOP_ID, 'desktop', 4000);
     const mobile = makeChild(MOBILE_ID, 'mobile', 5000);
@@ -987,6 +1100,22 @@ describe('combined multi-viewport results', () => {
     });
     expect(combined.results).toHaveLength(2);
     expect(combined.capture_count).toBe(2);
+    for (const mutation of [{ content_sha256: SHA_B }, { rendered_sha256: SHA_B }]) {
+      const other = inspectResultSchema.parse({
+        ...mobile, provenance: { ...mobile.provenance, ...mutation }, summary: { ...mobile.summary, ...mutation },
+      });
+      expect(inspectCombinedResultSchema.safeParse({ ...combined, results: [desktop, other] }).success).toBe(false);
+    }
+
+    const published = (child: typeof desktop, version: number) => {
+      const pin = { source_kind: 'artifact', artifact: 'quiet-harbor-4f2a', version };
+      return inspectResultSchema.parse({
+        ...child, provenance: { ...child.provenance, ...pin }, summary: { ...child.summary, ...pin },
+      });
+    };
+    expect(inspectCombinedResultSchema.safeParse({
+      ...combined, results: [published(desktop, 4), published(mobile, 7)],
+    }).success).toBe(false);
 
     // Aggregate capture budget: three viewports x two captures = 6 > 4.
     const third = makeChild(TABLET_ID, 'desktop', 1000, 2);
@@ -1060,7 +1189,7 @@ describe('combined multi-viewport results', () => {
   });
 
   it('enforces the aggregate 4 MiB image budget across viewports', () => {
-    const bigBytes = Buffer.alloc(3 * 1024 * 1024, 9);
+    const bigBytes = png(1024, 1024);
     const bigB64 = bigBytes.toString('base64');
     const makeBigChild = (jobId: string, viewport: 'desktop' | 'mobile') => {
       const childRequest = inspectRequestSchema.parse({
@@ -1069,6 +1198,7 @@ describe('combined multi-viewport results', () => {
       });
       const capture = {
         ...makeCapture(`big-${viewport}`, 'initial', viewport),
+        width: 1024, height: 1024,
         data_base64: bigB64,
         byte_length: bigBytes.length,
       };

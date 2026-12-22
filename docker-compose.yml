@@ -12,15 +12,12 @@ services:
       RENDER_ORIGIN: ${RENDER_ORIGIN:-}
       # AD-3: app connects as the least-privilege role (audit_log:
       # INSERT/SELECT only); migrations use the owner connection below.
-      # Empty passwords/secrets still fail closed at runtime: Postgres refuses an empty
-      # POSTGRES_PASSWORD and Curio refuses a short SESSION_SECRET. Defaults only allow
-      # offline `docker compose config` rendering without a populated .env file.
       DATABASE_URL: >-
-        postgres://curio_app:${POSTGRES_APP_PASSWORD:-}@db:5432/curio
+        postgres://curio_app:${POSTGRES_APP_PASSWORD:?set POSTGRES_APP_PASSWORD}@db:5432/curio
       DATABASE_MIGRATE_URL: >-
-        postgres://curio:${POSTGRES_PASSWORD:-}@db:5432/curio
+        postgres://curio:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD}@db:5432/curio
       # Generate with: openssl rand -base64 32
-      SESSION_SECRET: ${SESSION_SECRET:-}
+      SESSION_SECRET: ${SESSION_SECRET:?set SESSION_SECRET}
       AUTH_MODE: ${AUTH_MODE:-magic_link}
       OIDC_ISSUER: ${OIDC_ISSUER:-}
       OIDC_CLIENT_ID: ${OIDC_CLIENT_ID:-}
@@ -55,6 +52,8 @@ services:
       # inspection worker is a separate no-network container with its own queue volume
       # and never receives database, session, SMTP or other application secrets.
       INSPECTION_ENABLED: ${INSPECTION_ENABLED:-false}
+      INSPECTION_STORE_SUMMARIES: ${INSPECTION_STORE_SUMMARIES:-false}
+      INSPECTION_AUTO_PUBLISH: ${INSPECTION_AUTO_PUBLISH:-false}
       INSPECTION_QUEUE_DIR: /data/inspection-queue
     volumes:
       - curio-data:/data
@@ -155,10 +154,10 @@ services:
     restart: unless-stopped
     environment:
       POSTGRES_USER: curio
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD}
       POSTGRES_DB: curio
       # Read by docker/postgres/init/05-curio-app-role.sh at first init.
-      CURIO_APP_PASSWORD: ${POSTGRES_APP_PASSWORD:-}
+      CURIO_APP_PASSWORD: ${POSTGRES_APP_PASSWORD:?set POSTGRES_APP_PASSWORD}
     volumes:
       - curio-db:/var/lib/postgresql/data
       # Least-privilege runtime role (AD-3); the owner keeps DDL.

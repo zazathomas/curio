@@ -8,18 +8,21 @@
  */
 
 import { randomUUID } from 'node:crypto';
+import { isDeepStrictEqual } from 'node:util';
 import {
   INSPECTABLE_MIME_TYPES,
+  INSPECT_DEFAULT_COMPARISON_THRESHOLDS,
   MAX_INSPECT_DEADLINE_MS,
   MIN_INSPECT_JOB_DEADLINE_MS,
+  MIME,
   buildInspectSummary,
   inspectCombinedResultSchema,
   inspectJobOptionsForViewport,
   inspectRequestSchema,
   inspectResultSchema,
   resolveInspectViewport,
+  sameInspectProvenance,
   type InspectCombinedResult,
-  type InspectSource,
   type InspectDiagnostics,
   type InspectErrorCategory,
   type InspectErrorCode,
@@ -42,6 +45,11 @@ import {
   buildInspectRenderPackage,
 } from './inspectionRender.js';
 import {
+  INSPECTION_RETRY_AFTER_SECONDS,
+  MAX_INSPECTION_CONCURRENT_JOBS,
+  MAX_INSPECTION_JOBS_PER_CREDENTIAL,
+  MAX_INSPECTION_JOBS_PER_USER,
+  MAX_INSPECTION_QUEUE_JOBS,
   InspectionQueueService,
   type InspectionQueueLimits,
   type InspectionQueueSubmitOptions,
@@ -50,8 +58,8 @@ import {
   loadInspectionAssets,
   reauthorizeInspectionSource,
   resolveInspectionSource,
+  unavailableInspectionPin,
   type InspectionSourceDeps,
-  type InspectionSourceInput,
   type ResolvedInspectionSource,
 } from './inspectionSources.js';
 import type { PolicyService } from './policy.js';
@@ -87,6 +95,8 @@ export interface InspectionCallOptions {
   signal?: AbortSignal | undefined;
   /** Provenance of the run for metadata-only audit rows. */
   trigger?: InspectionTrigger | undefined;
+  /** Exact committed publication expected by the automatic scheduler. */
+  publication?: { artifactId: string; version: number; contentSha256: string };
 }
 
 export interface InspectionSummariesQuery {
@@ -260,7 +270,7 @@ function inspectionResultInvalidError(): ServiceError {
   return new ServiceError(
     502,
     'inspection_result_invalid',
-    'The inspection worker returned a result that does not match the pinned inspection source, version, viewport or theme.',
+    'The inspection worker returned a result that does not match the pinned source, viewport, theme or requested captures.',
     { reason: 'invalid_payload' },
   );
 }
@@ -299,20 +309,6 @@ export function combineInspectionResults(input: {
   });
 }
 
-const PROVENANCE_FIELDS = [
-  'source_kind',
-  'artifact',
-  'version',
-  'proposal_id',
-  'proposal_side',
-  'base_version',
-  'content_sha256',
-  'rendered_sha256',
-  'compare_version',
-  'compare_content_sha256',
-  'compare_rendered_sha256',
-] as const;
-
 function expectedResultProvenance(job: InspectRenderPackage): InspectProvenance {
   const base = job.source.provenance;
   if (!job.compare_source) return base;
@@ -325,12 +321,6 @@ function expectedResultProvenance(job: InspectRenderPackage): InspectProvenance 
       ? { compare_rendered_sha256: compare.rendered_sha256 }
       : {}),
   };
-}
-
-function sameProvenance(actual: InspectProvenance, expected: InspectProvenance): boolean {
-  const a = actual as Record<string, unknown>;
-  const e = expected as Record<string, unknown>;
-  return PROVENANCE_FIELDS.every((field) => a[field] === e[field]);
 }
 
 function sameResolvedViewport(
@@ -351,39 +341,50 @@ function assertResultMatchesJob(job: InspectRenderPackage, result: InspectResult
   if (result.job_id !== job.job_id) throw inspectionResultInvalidError();
   const expected = expectedResultProvenance(job);
   if (result.provenance !== undefined) {
-    if (!sameProvenance(result.provenance, expected)) throw inspectionResultInvalidError();
+    if (!sameInspectProvenance(result.provenance, expected)) throw inspectionResultInvalidError();
   } else if (result.status === 'ok') {
     throw inspectionResultInvalidError();
   }
-  const summary = result.summary;
-  if (
-    summary.job_id !== job.job_id ||
-    summary.source_kind !== expected.source_kind ||
-    summary.artifact !== expected.artifact ||
-    summary.version !== expected.version ||
-    summary.proposal_id !== expected.proposal_id ||
-    summary.proposal_side !== expected.proposal_side ||
-    summary.base_version !== expected.base_version ||
-    summary.content_sha256 !== expected.content_sha256 ||
-    summary.compare_version !== expected.compare_version ||
-    summary.compare_content_sha256 !== expected.compare_content_sha256
-  ) {
-    throw inspectionResultInvalidError();
-  }
-  const viewport = resolveInspectViewport(job.options.viewport);
-  if (
-    summary.viewport_kind !== viewport.kind ||
-    summary.viewport_width !== viewport.width ||
-    summary.viewport_height !== viewport.height ||
-    summary.theme !== job.options.theme ||
-    summary.slide !== job.options.slide ||
-    summary.step_count !== job.options.steps.length
-  ) {
-    throw inspectionResultInvalidError();
-  }
+  const { options } = job;
+  // Derive the persistable fields from the submitted package, not worker-supplied labels.
+  const summary = buildInspectSummary({
+    job_id: job.job_id,
+    provenance: expected,
+    status: result.status,
+    ...(result.status !== 'ok' ? { error_code: result.error.code } : {}),
+    viewport: options.viewport,
+    theme: options.theme,
+    ...(options.slide !== undefined ? { slide: options.slide } : {}),
+    step_count: options.steps.length,
+    elapsed_ms: result.elapsed_ms,
+    capture_count: result.status === 'ok' ? result.captures.length : 0,
+    capture_bytes: result.status === 'ok' ? result.captures.reduce((sum, c) => sum + c.byte_length, 0) : 0,
+    diagnostics: result.status === 'ok' ? result.diagnostics : emptyDiagnostics(),
+    ...(result.status === 'ok' && result.comparison ? { comparison: result.comparison } : {}),
+  });
+  // Failures have no separate diagnostics payload to derive counts or limitations from.
+  if (result.status !== 'ok') summary.diagnostics = result.summary.diagnostics;
+  if (!isDeepStrictEqual(summary, result.summary)) throw inspectionResultInvalidError();
   if (result.status === 'ok') {
-    for (const capture of result.captures) {
+    const viewport = resolveInspectViewport(options.viewport);
+    const thresholds = job.compare_source ? options.comparison ?? INSPECT_DEFAULT_COMPARISON_THRESHOLDS : undefined;
+    if (!isDeepStrictEqual(result.comparison?.thresholds, thresholds)) throw inspectionResultInvalidError();
+    // The worker emits initial pixels (or ordered tiles), then explicit captures, then the composite.
+    const segments = options.capture.mode === 'segmented' ? options.capture.segments : undefined;
+    const steps = options.steps.flatMap((step, index) => step.action === 'capture' ? [{ index, id: step.id }] : []);
+    const initial = segments ?? 1;
+    if (result.captures.length !== initial + steps.length + (job.compare_source ? 1 : 0)) {
+      throw inspectionResultInvalidError();
+    }
+    for (const [index, capture] of result.captures.entries()) {
+      const step = steps[index - initial];
+      const kind = index < initial ? (segments ? 'segment' : 'initial') : step ? 'step' : 'comparison';
+      const segment = kind === 'segment' ? { index: index + 1, count: segments } : undefined;
       if (
+        capture.kind !== kind || capture.step_index !== step?.index ||
+        (step?.id !== undefined && capture.id !== step.id) ||
+        !isDeepStrictEqual(capture.geometry.segment, segment) ||
+        capture.mime !== `image/${job.options.capture.format}` ||
         !sameResolvedViewport(capture.viewport, viewport) ||
         capture.theme !== job.options.theme ||
         capture.slide !== job.options.slide
@@ -397,6 +398,7 @@ function assertResultMatchesJob(job: InspectRenderPackage, result: InspectResult
 export class InspectionService {
   private readonly queue: InspectionQueueLike;
   private readonly now: () => number;
+  private readonly inFlight = new Set<{ user: string | null; credential: string | null; jobs: number }>();
 
   constructor(private readonly deps: InspectionServiceDeps) {
     this.now = deps.now ?? (() => Date.now());
@@ -428,10 +430,30 @@ export class InspectionService {
     return typeof value === 'function' ? value() : value;
   }
 
-  /** Authorized source resolution for callers that need to pin before running. */
-  async resolve(actor: Actor, input: InspectSource | InspectionSourceInput): Promise<ResolvedInspectionSource> {
-    requireInspectAuthority(actor);
-    return resolveInspectionSource(actor, input, this.sourceDeps);
+  /** Reserve before the first await. Queue admission still enforces shared disk and worker limits. */
+  private reserve(actor: Actor, jobs: number): () => void {
+    const limits = this.deps.queueLimits;
+    const entry = { user: actor.userId, credential: actor.tokenId ?? actor.sessionId, jobs };
+    let total = jobs, user = jobs, credential = jobs;
+    for (const active of this.inFlight) {
+      total += active.jobs;
+      if (entry.user === active.user) user += active.jobs;
+      if (entry.credential === active.credential) credential += active.jobs;
+    }
+    if (user > (limits?.maxJobsPerUser ?? MAX_INSPECTION_JOBS_PER_USER) ||
+        (entry.credential && credential > (limits?.maxJobsPerCredential ?? MAX_INSPECTION_JOBS_PER_CREDENTIAL))) {
+      throw new ServiceError(429, 'rate_limited', 'Too many inspections in progress for this user or credential.', {
+        retry_after: INSPECTION_RETRY_AFTER_SECONDS,
+      });
+    }
+    if (this.inFlight.size >= (limits?.maxConcurrent ?? MAX_INSPECTION_CONCURRENT_JOBS) ||
+        total > (limits?.maxJobs ?? MAX_INSPECTION_QUEUE_JOBS)) {
+      throw new ServiceError(503, 'work_overloaded', 'Inspection preparation is at capacity.', {
+        lane: 'inspection', reason: 'queue_full', retry_after: INSPECTION_RETRY_AFTER_SECONDS,
+      });
+    }
+    this.inFlight.add(entry);
+    return () => this.inFlight.delete(entry);
   }
 
   /** Revalidate the actor, artifact permission and exact digest of a previously resolved source. */
@@ -457,83 +479,105 @@ export class InspectionService {
    * offline job per requested viewport, revalidate before returning, and audit metadata only.
    */
   async inspect(actor: Actor, input: unknown, options: InspectionCallOptions = {}): Promise<InspectCombinedResult> {
+    const startedAt = this.now();
     requireInspectAuthority(actor);
     const request = this.parseRequest(input);
-    const resolved = await resolveInspectionSource(actor, request, this.sourceDeps);
-    return this.inspectResolved(actor, request, resolved, options);
+    const release = this.reserve(actor, request.viewports.length);
+    // Some preparation (including transpilation) cannot be cancelled. Bound the caller's wait,
+    // but keep its reservation until the work actually settles so timeouts cannot bypass admission.
+    const controller = new AbortController();
+    const signal = options.signal ? AbortSignal.any([options.signal, controller.signal]) : controller.signal;
+    let timer: NodeJS.Timeout | undefined;
+    const timeout = new Promise<never>((_, reject) => {
+      timer = setTimeout(() => {
+        reject(inspectionTimeoutError(request.deadline_ms, this.now() - startedAt));
+        controller.abort();
+      }, Math.max(0, startedAt + request.deadline_ms - this.now()));
+    });
+    try {
+      const work = this.runAdmitted(actor, request, { ...options, signal }, startedAt).finally(release);
+      return await Promise.race([work, timeout]);
+    } finally {
+      clearTimeout(timer);
+    }
   }
 
-  /** Execute an already parsed request against an already resolved pinned source. */
-  async inspectResolved(
+  private async runAdmitted(
     actor: Actor,
     request: InspectRequest,
-    resolved: ResolvedInspectionSource,
-    options: InspectionCallOptions = {},
+    options: InspectionCallOptions,
+    startedAt: number,
   ): Promise<InspectCombinedResult> {
-    if (!INSPECTABLE_SET.has(resolved.primary.type)) {
-      throw new ServiceError(
-        422,
-        'unsupported',
-        `Artifact type "${resolved.primary.type}" cannot be rendered for inspection.`,
-        { type: resolved.primary.type },
-      );
-    }
-    const provenance = inspectionProvenanceFor(resolved);
-    const startedAt = this.now();
     const deadlineAt = startedAt + request.deadline_ms;
-
-    if (!this.enabled) {
-      const results = request.viewports.map((viewport) => {
-        const jobOptions = inspectJobOptionsForViewport(request, viewport);
-        return failureResultFor(
-          randomUUID(),
-          provenance,
-          jobOptions,
-          {
-            code: 'worker_unavailable',
-            category: 'unavailable',
-            message: 'Visual inspection is disabled on this server (INSPECTION_ENABLED).',
-            details: { reason: 'spawn_failed' },
-          },
-          0,
-        );
-      });
-      await this.reauthorize(actor, resolved);
+    const checkBudget = () => {
+      if (options.signal?.aborted) throw new ServiceError(503, 'inspection_cancelled', 'The inspection request was cancelled.');
+      if (this.now() >= deadlineAt) throw inspectionTimeoutError(request.deadline_ms, this.now() - startedAt);
+    };
+    const unavailable = async (
+      provenance: InspectProvenance,
+      artifactId: string | null,
+      failure: Parameters<typeof failureResultFor>[3],
+    ) => {
+      const results = request.viewports.map((viewport) =>
+        failureResultFor(randomUUID(), provenance, inspectJobOptionsForViewport(request, viewport), failure));
+      await assertInspectionActorLive(actor, this.deps.repo, this.now());
       const combined = combineInspectionResults({
         deadline_ms: request.deadline_ms,
         elapsed_ms: this.now() - startedAt,
         results,
       });
-      await this.audit(actor, request, resolved, combined, options.trigger ?? 'manual');
+      await this.audit(actor, request, provenance, artifactId, combined, options.trigger ?? 'manual');
+      checkBudget();
       return combined;
+    };
+    checkBudget();
+    if (!this.enabled || this.queue.enabled === false) {
+      const { provenance, artifactId } = await unavailableInspectionPin(actor, request, this.deps);
+      return unavailable(provenance, artifactId, {
+        code: 'worker_unavailable', category: 'unavailable', details: { reason: 'spawn_failed' },
+        message: 'Visual inspection is disabled on this server (INSPECTION_ENABLED).',
+      });
     }
 
+    const resolved = await resolveInspectionSource(actor, request, this.sourceDeps);
+    checkBudget();
+    const pin = options.publication;
+    const fp = resolved.fingerprint;
+    if (pin && (fp.artifactId !== pin.artifactId || fp.version !== pin.version || fp.contentSha256 !== pin.contentSha256)) {
+      throw new ServiceError(409, 'inspection_source_changed', 'The committed publication no longer matches.');
+    }
+    if (!INSPECTABLE_SET.has(resolved.primary.type)) {
+      throw new ServiceError(422, 'unsupported', `Artifact type "${resolved.primary.type}" cannot be rendered for inspection.`, {
+        type: resolved.primary.type,
+      });
+    }
     const assets = await loadInspectionAssets(actor, resolved, this.sourceDeps);
-    if (this.now() >= deadlineAt) {
-      throw inspectionTimeoutError(request.deadline_ms, this.now() - startedAt);
-    }
+    checkBudget();
     const policy = await this.deps.policy.get();
-    if (this.now() >= deadlineAt) {
-      throw inspectionTimeoutError(request.deadline_ms, this.now() - startedAt);
-    }
     const builtJobs: InspectRenderPackage[] = [];
     for (const viewport of request.viewports) {
-      if (this.now() >= deadlineAt) {
-        throw inspectionTimeoutError(request.deadline_ms, this.now() - startedAt);
-      }
+      checkBudget();
       const jobOptions = inspectJobOptionsForViewport(request, viewport);
-      builtJobs.push(
-        await buildInspectRenderPackage({
-          jobId: randomUUID(),
-          resolved,
-          assets,
-          policy,
-          options: jobOptions,
-          vendorDir: this.vendorDir(),
-        }),
-      );
+      try {
+        builtJobs.push(await buildInspectRenderPackage({
+          jobId: randomUUID(), resolved, assets, policy, options: jobOptions, vendorDir: this.vendorDir(),
+        }));
+      } catch (error) {
+        if (!(error instanceof ServiceError)) throw error;
+        const unsupportedScene = resolved.primary.type === MIME.EXCALIDRAW && error.code === 'unsupported';
+        const missingRenderer = resolved.primary.type === MIME.MERMAID && error.code === 'vendor_unavailable';
+        if (!unsupportedScene && !missingRenderer) throw error;
+        await this.reauthorize(actor, resolved);
+        return unavailable(inspectionProvenanceFor(resolved), fp.artifactId, {
+          code: unsupportedScene ? 'unsupported' : 'inspector_unavailable', category: 'unavailable',
+          message: 'The offline renderer cannot display this diagram. Review it in the editor.',
+        });
+      }
     }
 
+    // Rendering may await vendor I/O after the clean blobs were read.
+    checkBudget();
+    await this.reauthorize(actor, resolved);
     // Preparation consumed part of the aggregate budget: shrink every child job's deadline
     // and the queue's wait budget to what actually remains, or refuse before queueing.
     const remainingMs = deadlineAt - this.now();
@@ -585,27 +629,29 @@ export class InspectionService {
     await this.reauthorize(actor, resolved);
     const combined = combineInspectionResults({
       deadline_ms: request.deadline_ms,
-      elapsed_ms: wallElapsed,
+      elapsed_ms: this.now() - startedAt,
       results,
     });
-    await this.audit(actor, request, resolved, combined, options.trigger ?? 'manual');
+    await this.audit(actor, request, inspectionProvenanceFor(resolved), fp.artifactId, combined, options.trigger ?? 'manual');
+    if (pin) await this.reauthorize(actor, resolved);
+    checkBudget();
     return combined;
   }
 
   private async audit(
     actor: Actor,
     request: InspectRequest,
-    resolved: ResolvedInspectionSource,
+    provenance: InspectProvenance,
+    artifactId: string | null,
     combined: InspectCombinedResult,
     trigger: InspectionTrigger,
   ): Promise<void> {
-    const fp = resolved.fingerprint;
     const firstFailure = combined.results.find((result): result is InspectFailureResult => result.status !== 'ok');
     const errorCode = firstFailure ? firstFailure.error.code : null;
     const details: Record<string, unknown> = {
-      source_kind: fp.sourceKind,
+      source_kind: provenance.source_kind,
       trigger,
-      content_sha256: fp.contentSha256,
+      content_sha256: provenance.content_sha256,
       viewport_count: request.viewports.length,
       viewports: request.viewports.map((viewport) =>
         typeof viewport === 'string' ? viewport : 'custom',
@@ -617,15 +663,13 @@ export class InspectionService {
       status: combined.status,
       step_count: request.steps.length,
       diagnostics: request.diagnostics,
-      ...(fp.slug !== null ? { slug: fp.slug } : {}),
-      ...(fp.version !== null ? { version: fp.version } : {}),
-      ...(fp.proposalId !== null ? { proposal_id: fp.proposalId } : {}),
-      ...(fp.proposalSide !== null ? { proposal_side: fp.proposalSide } : {}),
-      ...(fp.baseVersion !== null ? { base_version: fp.baseVersion } : {}),
-      ...(fp.compareVersion !== null ? { compare_version: fp.compareVersion } : {}),
-      ...(fp.compareContentSha256 !== null
-        ? { compare_content_sha256: fp.compareContentSha256 }
-        : {}),
+      ...(provenance.artifact !== undefined ? { slug: provenance.artifact } : {}),
+      ...(provenance.version !== undefined ? { version: provenance.version } : {}),
+      ...(provenance.proposal_id !== undefined ? { proposal_id: provenance.proposal_id } : {}),
+      ...(provenance.proposal_side !== undefined ? { proposal_side: provenance.proposal_side } : {}),
+      ...(provenance.base_version !== undefined ? { base_version: provenance.base_version } : {}),
+      ...(provenance.compare_version !== undefined ? { compare_version: provenance.compare_version } : {}),
+      ...(provenance.compare_content_sha256 !== undefined ? { compare_content_sha256: provenance.compare_content_sha256 } : {}),
       ...(request.slide !== undefined ? { slide: request.slide } : {}),
       ...(errorCode !== null ? { error_code: errorCode } : {}),
       ...(request.source.kind === 'draft' ? { draft: true } : {}),
@@ -635,7 +679,7 @@ export class InspectionService {
       actorType: actorType(actor),
       actorId: actor.userId,
       action: 'artifact.inspected',
-      ...(fp.artifactId !== null ? { artifactId: fp.artifactId } : {}),
+      ...(artifactId !== null ? { artifactId } : {}),
       ip: actor.ip,
       userAgent: actor.userAgent,
       sessionId: actor.sessionId,

@@ -81,7 +81,7 @@ function imageLabel(result: InspectResult, capture: InspectCapture, index: numbe
   const summary = result.summary;
   return {
     type: 'inspection_image',
-    label: `${sourceLabel(result)} viewport=${summary.viewport_kind}:${summary.viewport_width}x${summary.viewport_height} theme=${summary.theme} step=${capture.step_index ?? 'initial'} capture=${capture.id}#${index}`,
+    label: `${sourceLabel(result)} viewport=${summary.viewport_kind}:${summary.viewport_width}x${summary.viewport_height}@${summary.device_scale_factor} theme=${summary.theme} step=${capture.step_index ?? 'initial'} capture=${capture.id}#${index}`,
     source_kind: summary.source_kind,
     artifact: summary.artifact,
     version: summary.version,
@@ -98,6 +98,7 @@ function imageLabel(result: InspectResult, capture: InspectCapture, index: numbe
     viewport_kind: summary.viewport_kind,
     viewport_width: summary.viewport_width,
     viewport_height: summary.viewport_height,
+    device_scale_factor: summary.device_scale_factor,
     theme: capture.theme,
     ...(capture.slide !== undefined ? { slide: capture.slide } : {}),
     ...(capture.step_index !== undefined ? { step_index: capture.step_index } : {}),
@@ -163,7 +164,7 @@ export function formatInspectResult(result: InspectCombinedResult): McpToolResul
     visual_judgment: result.visual_judgment,
     results: result.results.map(sanitizeResult),
     untrusted: true,
-    untrusted_kinds: ['inspection_diagnostics'],
+    untrusted_kinds: result.status === 'ok' ? ['inspection_diagnostics'] : ['inspection_diagnostics', 'inspection_error'],
   };
   // Bound the actual wire envelope before handing it to the transport.
   const observed = Buffer.byteLength(JSON.stringify({ content, structuredContent }));
@@ -187,7 +188,7 @@ function sanitizedSummaryForMeta(result: InspectResult): Record<string, unknown>
     summary: result.summary,
   };
   if (result.provenance !== undefined) base.provenance = result.provenance;
-  if (result.status !== 'ok') base.error = result.error;
+  if (result.status !== 'ok') base.error = { code: result.error.code };
   return base;
 }
 
@@ -208,6 +209,7 @@ function assertResultBinding(request: InspectRequest, result: InspectCombinedRes
       summary.viewport_kind !== viewport.kind ||
       summary.viewport_width !== viewport.width ||
       summary.viewport_height !== viewport.height ||
+      summary.device_scale_factor !== viewport.device_scale_factor ||
       summary.theme !== request.theme ||
       summary.slide !== request.slide ||
       summary.step_count !== request.steps.length
@@ -252,12 +254,6 @@ function assertResultBinding(request: InspectRequest, result: InspectCombinedRes
           capture.theme !== request.theme ||
           capture.slide !== request.slide
         ) {
-          reject();
-        }
-        if (capture.step_index !== undefined) {
-          const step = request.steps[capture.step_index];
-          if (capture.kind !== 'step' || !step || step.action !== 'capture') reject();
-        } else if (capture.kind === 'step') {
           reject();
         }
       }

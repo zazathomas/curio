@@ -11,10 +11,8 @@ services:
       BASE_URL: ${BASE_URL:-http://localhost:3000}
       RENDER_ORIGIN: ${RENDER_ORIGIN:-}
       SQLITE_PATH: /data/curio.db
-      # Generate with: openssl rand -base64 32. Empty fails closed at runtime (the
-      # production server refuses a short secret); the default allows offline
-      # `docker compose config` rendering without a populated .env file.
-      SESSION_SECRET: ${SESSION_SECRET:-}
+      # Generate with: openssl rand -base64 32
+      SESSION_SECRET: ${SESSION_SECRET:?set SESSION_SECRET}
       AUTH_MODE: ${AUTH_MODE:-magic_link}
       OIDC_ISSUER: ${OIDC_ISSUER:-}
       OIDC_CLIENT_ID: ${OIDC_CLIENT_ID:-}
@@ -49,6 +47,8 @@ services:
       # inspection worker is a separate no-network container with its own queue volume
       # and never receives the SQLite database, session, SMTP or other app secrets.
       INSPECTION_ENABLED: ${INSPECTION_ENABLED:-false}
+      INSPECTION_STORE_SUMMARIES: ${INSPECTION_STORE_SUMMARIES:-false}
+      INSPECTION_AUTO_PUBLISH: ${INSPECTION_AUTO_PUBLISH:-false}
       INSPECTION_QUEUE_DIR: /data/inspection-queue
     volumes:
       - curio-data:/data

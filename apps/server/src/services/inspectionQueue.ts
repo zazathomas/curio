@@ -11,13 +11,19 @@
 
 import { randomBytes } from 'node:crypto';
 import { constants as fsConstants } from 'node:fs';
-import { chmod, lstat, mkdir, open, readdir, rename, rmdir, unlink } from 'node:fs/promises';
+import { lstat, mkdir, open, readdir, rename, rmdir, unlink } from 'node:fs/promises';
 import path from 'node:path';
 import sharp from 'sharp';
 import {
+  INSPECTION_QUEUE_ENTRY,
   MAX_INSPECT_DEADLINE_MS,
   MAX_INSPECT_IMAGE_BYTES,
+  MAX_INSPECT_IMAGE_PIXELS,
+  MIN_INSPECT_JOB_DEADLINE_MS,
+  openInspectionQueueDirs,
+  readInspectionFile,
   buildInspectSummary,
+  inspectOptionsSchema,
   inspectRenderPackageSchema,
   inspectResultSchema,
   type InspectDiagnostics,
@@ -101,7 +107,7 @@ export interface InspectionQueueSubmitOptions {
   userId?: string | null | undefined;
   credentialId?: string | null | undefined;
   actor?: InspectionQueueActorLike | undefined;
-  /** Test/utility override for the total wait budget after the job deadline. */
+  /** Total remaining request budget, including admission and result validation. */
   timeoutMs?: number | undefined;
 }
 
@@ -117,11 +123,12 @@ interface Waiter {
   timer: NodeJS.Timeout;
 }
 
-interface QueueDirs {
-  root: string;
-  inbox: string;
-  processing: string;
-  outbox: string;
+type QueueDirs = Awaited<ReturnType<typeof openInspectionQueueDirs>>;
+class QueueDeadline extends Error {}
+
+function checkBudget(deadline: number, signal?: AbortSignal): void {
+  if (signal?.aborted) throw new ServiceError(503, 'inspection_cancelled', 'The inspection request was cancelled.');
+  if (Date.now() >= deadline) throw new QueueDeadline();
 }
 
 interface Retention {
@@ -237,33 +244,6 @@ function queueError(code: WorkerErrorReason, message: string, fields: Record<str
   );
 }
 
-async function ensurePrivateDir(dir: string, recursive: boolean): Promise<void> {
-  let info;
-  try {
-    info = await lstat(dir);
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
-    await mkdir(dir, { recursive, mode: 0o700 });
-    info = await lstat(dir);
-  }
-  if (info.isSymbolicLink() || !info.isDirectory()) {
-    throw new Error('Inspection queue path is not a private directory.');
-  }
-  await chmod(dir, 0o700);
-}
-
-async function ensureQueueDirs(rootInput: string): Promise<QueueDirs> {
-  const root = path.resolve(rootInput);
-  await ensurePrivateDir(root, true);
-  const inbox = path.join(root, 'inbox');
-  const processing = path.join(root, 'processing');
-  const outbox = path.join(root, 'outbox');
-  await ensurePrivateDir(inbox, false);
-  await ensurePrivateDir(processing, false);
-  await ensurePrivateDir(outbox, false);
-  return { root, inbox, processing, outbox };
-}
-
 function safePath(dir: string, name: string): string {
   if (!name || name === '.' || name === '..' || name.includes('/') || name.includes('\\') || name.includes('\0')) {
     throw new Error('Unsafe inspection queue entry name.');
@@ -283,36 +263,32 @@ async function unlinkSafe(filePath: string): Promise<void> {
 }
 
 async function readPrivateBounded(filePath: string, maxBytes: number): Promise<Buffer> {
-  const handle = await open(filePath, fsConstants.O_RDONLY | NO_FOLLOW);
+  const handle = await open(filePath, fsConstants.O_RDONLY | fsConstants.O_NONBLOCK | NO_FOLLOW);
   try {
     const info = await handle.stat();
-    if (!info.isFile()) throw new Error('Queue entry is not a regular file.');
+    if (!info.isFile() || info.nlink !== 1) throw new Error('Queue entry is not a private regular file.');
     if (info.size > maxBytes) {
       const error = new Error('Queue file exceeds its byte limit.');
       (error as NodeJS.ErrnoException).code = 'EMSGSIZE';
       (error as { observedBytes?: number }).observedBytes = info.size;
       throw error;
     }
-    const buffer = await handle.readFile();
-    if (buffer.byteLength > maxBytes) {
-      const error = new Error('Queue file exceeds its byte limit.');
-      (error as NodeJS.ErrnoException).code = 'EMSGSIZE';
-      (error as { observedBytes?: number }).observedBytes = buffer.byteLength;
-      throw error;
-    }
-    return buffer;
+    return await readInspectionFile(handle, info.size);
   } finally {
     await handle.close().catch(() => undefined);
   }
 }
 
-async function writeAtomicPrivate(dir: string, finalName: string, data: Buffer | string): Promise<void> {
+async function writeAtomicPrivate(
+  dirs: QueueDirs, finalName: string, data: string, deadline: number, signal?: AbortSignal,
+): Promise<void> {
+  const dir = dirs.inbox;
   const finalPath = safePath(dir, finalName);
   const tempPath = safePath(
     dir,
     `.${finalName}.${process.pid}.${randomBytes(6).toString('hex')}.tmp`,
   );
-  const buffer = typeof data === 'string' ? Buffer.from(data, 'utf8') : data;
+  const buffer = Buffer.from(data, 'utf8');
   let handle;
   try {
     handle = await open(
@@ -324,6 +300,8 @@ async function writeAtomicPrivate(dir: string, finalName: string, data: Buffer |
     await handle.sync();
     await handle.close();
     handle = undefined;
+    await dirs.check();
+    checkBudget(deadline, signal);
     await rename(tempPath, finalPath);
   } catch (error) {
     if (handle) await handle.close().catch(() => undefined);
@@ -332,7 +310,7 @@ async function writeAtomicPrivate(dir: string, finalName: string, data: Buffer |
   }
 }
 
-async function sweepDir(dir: string, maxAgeMs: number): Promise<Retention> {
+async function sweepDir(dir: string, maxAgeMs: number, deadline: number): Promise<Retention> {
   const cutoff = Date.now() - maxAgeMs;
   let entries: string[];
   try {
@@ -344,6 +322,8 @@ async function sweepDir(dir: string, maxAgeMs: number): Promise<Retention> {
   let jobs = 0;
   let bytes = 0;
   for (const name of entries) {
+    checkBudget(deadline);
+    if (!INSPECTION_QUEUE_ENTRY.test(name)) continue;
     let full: string;
     try {
       full = safePath(dir, name);
@@ -376,56 +356,51 @@ async function sweepDir(dir: string, maxAgeMs: number): Promise<Retention> {
   return { jobs, bytes };
 }
 
+async function sweepPinned(dirs: QueueDirs, maxAgeMs: number, deadline: number): Promise<Retention> {
+  await dirs.check();
+  const inbox = await sweepDir(dirs.inbox, maxAgeMs, deadline);
+  const processing = await sweepDir(dirs.processing, maxAgeMs, deadline);
+  const outbox = await sweepDir(dirs.outbox, maxAgeMs, deadline);
+  return {
+    jobs: inbox.jobs + processing.jobs + outbox.jobs,
+    bytes: inbox.bytes + processing.bytes + outbox.bytes,
+  };
+}
+
 export async function sweepInspectionQueue(root: string, maxAgeMs: number): Promise<Retention> {
-  let dirs: QueueDirs;
+  let dirs: QueueDirs | undefined;
   try {
-    dirs = await ensureQueueDirs(root);
+    dirs = await openInspectionQueueDirs(root);
+    return await sweepPinned(dirs, maxAgeMs, Infinity);
   } catch (error) {
     throw queueError('queue_inspection_failed', 'The inspection queue directory could not be inspected.', {
       error_code: (error as NodeJS.ErrnoException).code ?? 'unknown',
     });
-  }
-  try {
-    const [inbox, processing, outbox] = await Promise.all([
-      sweepDir(dirs.inbox, maxAgeMs),
-      sweepDir(dirs.processing, maxAgeMs),
-      sweepDir(dirs.outbox, maxAgeMs),
-    ]);
-    return {
-      jobs: inbox.jobs + processing.jobs + outbox.jobs,
-      bytes: inbox.bytes + processing.bytes + outbox.bytes,
-    };
-  } catch (error) {
-    throw queueError('queue_inspection_failed', 'The inspection queue directory could not be inspected.', {
-      error_code: (error as NodeJS.ErrnoException).code ?? 'unknown',
-    });
+  } finally {
+    await dirs?.close();
   }
 }
 
 async function validateResultImages(result: InspectResult): Promise<void> {
   if (result.status !== 'ok') return;
   let totalBytes = 0;
+  let totalPixels = 0;
   for (const capture of result.captures) {
+    totalPixels += capture.width * capture.height;
+    if (totalPixels > MAX_INSPECT_IMAGE_PIXELS) throw new Error('capture pixel budget exceeded');
     totalBytes += capture.byte_length;
     if (totalBytes > MAX_INSPECT_IMAGE_BYTES) throw new Error('capture byte budget exceeded');
     const buffer = Buffer.from(capture.data_base64, 'base64');
     if (buffer.byteLength !== capture.byte_length) throw new Error('capture length mismatch');
-    let format: string | undefined;
-    let width: number | undefined;
-    let height: number | undefined;
-    try {
-      const meta = await sharp(buffer).metadata();
-      format = meta.format;
-      width = meta.width;
-      height = meta.height;
-    } catch {
-      throw new Error('capture image decode failed');
-    }
+    const image = sharp(buffer, { failOn: 'warning', limitInputPixels: capture.width * capture.height });
+    const meta = await image.metadata();
     const expectedFormat = capture.mime === 'image/png' ? 'png' : 'jpeg';
-    if (format !== expectedFormat) throw new Error('capture encoding mismatch');
-    if (width !== capture.width || height !== capture.height) {
+    if (meta.format !== expectedFormat) throw new Error('capture encoding mismatch');
+    if (meta.width !== capture.width || meta.height !== capture.height) {
       throw new Error('capture dimensions mismatch');
     }
+    // Decode every scanline without decoder-side downsampling; retain one byte per pixel.
+    await image.timeout({ seconds: 2 }).greyscale().raw().toBuffer();
   }
 }
 
@@ -558,7 +533,9 @@ export class InspectionQueueService {
     }
   }
 
-  private acquireSlot(signal?: AbortSignal): Promise<() => void> {
+  private acquireSlot(deadline: number, signal?: AbortSignal): Promise<() => void> {
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) return Promise.reject(new QueueDeadline());
     if (signal?.aborted) {
       return Promise.reject(new ServiceError(503, 'inspection_cancelled', 'The inspection request was cancelled.'));
     }
@@ -603,6 +580,7 @@ export class InspectionQueueService {
           reject(error);
         },
         timer: setTimeout(() => {
+          if (remaining <= this.waitTimeoutMs) return waiter.reject(new QueueDeadline());
           waiter.reject(
             new ServiceError(
               503,
@@ -617,7 +595,7 @@ export class InspectionQueueService {
               },
             ),
           );
-        }, this.waitTimeoutMs),
+        }, Math.min(remaining, this.waitTimeoutMs)),
       };
       const onAbort = (): void => {
         waiter.reject(new ServiceError(503, 'inspection_cancelled', 'The inspection request was cancelled.'));
@@ -642,11 +620,12 @@ export class InspectionQueueService {
     };
   }
 
-  private async acquireAdmissionLock(root: string): Promise<{ release: () => Promise<void> }> {
+  private async acquireAdmissionLock(root: string, requestDeadline: number, signal?: AbortSignal): Promise<{ release: () => Promise<void> }> {
     const lockPath = path.join(root, '.admission.lock');
-    const deadline = Date.now() + Math.min(5_000, this.admissionLockStaleMs * 5);
+    const deadline = Math.min(requestDeadline, Date.now() + Math.min(5_000, this.admissionLockStaleMs * 5));
     let attempt = 0;
     while (Date.now() < deadline) {
+      checkBudget(requestDeadline, signal);
       try {
         await mkdir(lockPath, { mode: 0o700 });
         return {
@@ -675,11 +654,12 @@ export class InspectionQueueService {
         }
         attempt += 1;
         await new Promise((resolve) => {
-          const timer = setTimeout(resolve, Math.min(50, 5 + attempt * 3));
+          const timer = setTimeout(resolve, Math.min(deadline - Date.now(), 50, 5 + attempt * 3));
           timer.unref?.();
         });
       }
     }
+    checkBudget(requestDeadline, signal);
     throw queueError('timeout', 'The inspection queue admission lock could not be acquired.');
   }
 
@@ -689,10 +669,11 @@ export class InspectionQueueService {
     serializedBytes: number,
     options: InspectionQueueSubmitOptions,
     startedAt: number,
+    deadline: number,
   ): Promise<InspectResult> {
     let dirs: QueueDirs;
     try {
-      dirs = await ensureQueueDirs(this.deps.config.INSPECTION_QUEUE_DIR);
+      dirs = await openInspectionQueueDirs(this.deps.config.INSPECTION_QUEUE_DIR);
     } catch (error) {
       throw queueError('queue_inspection_failed', 'The inspection queue directory could not be prepared.', {
         error_code: (error as NodeJS.ErrnoException).code ?? 'unknown',
@@ -707,23 +688,9 @@ export class InspectionQueueService {
 
     let lock: { release: () => Promise<void> } | undefined;
     try {
-      lock = await this.acquireAdmissionLock(dirs.root);
-      let retention: Retention;
-      try {
-        const [inbox, processing, outbox] = await Promise.all([
-          sweepDir(dirs.inbox, this.staleMs),
-          sweepDir(dirs.processing, this.staleMs),
-          sweepDir(dirs.outbox, this.staleMs),
-        ]);
-        retention = {
-          jobs: inbox.jobs + processing.jobs + outbox.jobs,
-          bytes: inbox.bytes + processing.bytes + outbox.bytes,
-        };
-      } catch (error) {
-        throw queueError('queue_inspection_failed', 'The inspection queue directory could not be inspected.', {
-          error_code: (error as NodeJS.ErrnoException).code ?? 'unknown',
-        });
-      }
+      lock = await this.acquireAdmissionLock(dirs.root, deadline, options.signal);
+      const retention = await sweepPinned(dirs, this.staleMs, deadline);
+      checkBudget(deadline, options.signal);
       if (retention.jobs + 1 > this.maxJobs || retention.bytes + serializedBytes > this.maxBytes) {
         throw new ServiceError(
           503,
@@ -742,7 +709,14 @@ export class InspectionQueueService {
         );
       }
       try {
-        await writeAtomicPrivate(dirs.inbox, jobFile, serialized);
+        const remaining = Math.floor(deadline - Date.now());
+        if (remaining < MIN_INSPECT_JOB_DEADLINE_MS) throw new QueueDeadline();
+        if (remaining < job.options.deadline_ms) {
+          const reduced = inspectOptionsSchema.safeParse({ ...job.options, deadline_ms: remaining });
+          if (!reduced.success) throw new QueueDeadline();
+          serialized = JSON.stringify({ ...job, options: reduced.data });
+        }
+        await writeAtomicPrivate(dirs, jobFile, serialized, deadline, options.signal);
       } catch (error) {
         const code = (error as NodeJS.ErrnoException).code;
         if (code === 'ENOSPC' || code === 'EDQUOT' || code === 'EPERM' || code === 'EACCES' || code === 'EROFS') {
@@ -756,28 +730,19 @@ export class InspectionQueueService {
         lock = undefined;
       }
 
-      const waitBudget =
-        options.timeoutMs !== undefined && Number.isFinite(options.timeoutMs) && options.timeoutMs >= 0
-          ? Math.min(options.timeoutMs, MAX_INSPECT_DEADLINE_MS + this.waitGraceMs)
-          : job.options.deadline_ms + this.waitGraceMs;
-      const deadline = Date.now() + waitBudget;
       let lastError: ResultFailureReason | undefined;
-
-      while (Date.now() <= deadline) {
-        if (options.signal?.aborted) {
-          throw new ServiceError(503, 'inspection_cancelled', 'The inspection request was cancelled.');
-        }
+      while (Date.now() < deadline) {
+        checkBudget(deadline, options.signal);
+        await dirs.check();
         let resultText: string | undefined;
         try {
           const info = await lstat(outboxPath);
-          if (info.isSymbolicLink()) {
-            await unlinkSafe(outboxPath).catch(() => undefined);
+          if (!info.isFile() || info.nlink !== 1) {
             lastError = 'invalid_payload';
             break;
-          } else if (info.isFile()) {
-            const buffer = await readPrivateBounded(outboxPath, MAX_INSPECTION_RESULT_BYTES);
-            resultText = buffer.toString('utf8');
           }
+          const buffer = await readPrivateBounded(outboxPath, MAX_INSPECTION_RESULT_BYTES);
+          resultText = buffer.toString('utf8');
         } catch (error) {
           const code = (error as NodeJS.ErrnoException).code;
           if (code === 'ENOENT') {
@@ -793,10 +758,15 @@ export class InspectionQueueService {
             throw queueError('queue_inspection_failed', 'The inspection queue result could not be read.', {
               error_code: code,
             });
+          } else {
+            lastError = 'invalid_payload';
+            break;
           }
         }
         if (resultText !== undefined) {
           const validated = await validateInspectionQueueResult(resultText, job.job_id);
+          await dirs.check();
+          checkBudget(deadline, options.signal);
           if (!validated.ok) {
             lastError = validated.reason;
             break;
@@ -810,7 +780,7 @@ export class InspectionQueueService {
           return validated.result;
         }
         await new Promise((resolve) => {
-          const timer = setTimeout(resolve, this.pollMs);
+          const timer = setTimeout(resolve, Math.min(this.pollMs, deadline - Date.now()));
           timer.unref?.();
         });
       }
@@ -841,27 +811,12 @@ export class InspectionQueueService {
         return inspectionFailureResult(job, failure, elapsed);
       }
 
-      const limitMs = job.options.deadline_ms;
-      this.logger.warn('inspection.timeout', {
-        job_id: job.job_id,
-        limit_ms: limitMs,
-        observed_ms: elapsed,
+      throw new QueueDeadline();
+    } catch (error) {
+      if (error instanceof QueueDeadline || error instanceof ServiceError) throw error;
+      throw queueError('queue_inspection_failed', 'The inspection queue directory could not be inspected.', {
+        error_code: (error as NodeJS.ErrnoException).code ?? 'unknown',
       });
-      return inspectionFailureResult(
-        job,
-        {
-          code: 'worker_unavailable',
-          category: 'unavailable',
-          message: `Visual inspection did not finish within the job deadline (limit ${limitMs}ms, observed ${elapsed}ms).`,
-          retryable: true,
-          details: {
-            reason: 'timeout',
-            limit_ms: Math.min(limitMs, MAX_INSPECT_DEADLINE_MS),
-            observed_ms: elapsed,
-          },
-        },
-        elapsed,
-      );
     } finally {
       if (lock) await lock.release().catch(() => undefined);
       await Promise.all([
@@ -869,6 +824,7 @@ export class InspectionQueueService {
         unlinkSafe(processingPath).catch(() => undefined),
         unlinkSafe(outboxPath).catch(() => undefined),
       ]);
+      await dirs.close();
     }
   }
 
@@ -878,6 +834,7 @@ export class InspectionQueueService {
    * malformed-result and disabled-worker failures return a typed `unavailable` result.
    */
   async execute(jobInput: InspectRenderPackage, options: InspectionQueueSubmitOptions = {}): Promise<InspectResult> {
+    const startedAt = Date.now();
     const parsed = inspectRenderPackageSchema.safeParse(jobInput);
     if (!parsed.success) {
       const first = parsed.error.issues[0];
@@ -912,14 +869,25 @@ export class InspectionQueueService {
 
     const { userId, credentialId } = this.principalFrom(options);
     this.reserveQuotas(userId, credentialId);
-    const startedAt = Date.now();
+    const waitBudget = options.timeoutMs !== undefined && Number.isFinite(options.timeoutMs) && options.timeoutMs >= 0
+      ? Math.min(options.timeoutMs, MAX_INSPECT_DEADLINE_MS + this.waitGraceMs)
+      : job.options.deadline_ms + this.waitGraceMs;
+    const deadline = startedAt + waitBudget;
     let releaseSlot: (() => void) | undefined;
     try {
-      releaseSlot = await this.acquireSlot(options.signal);
-      if (options.signal?.aborted) {
-        throw new ServiceError(503, 'inspection_cancelled', 'The inspection request was cancelled.');
-      }
-      return await this.runQueuedJob(job, serialized, serializedBytes, options, startedAt);
+      releaseSlot = await this.acquireSlot(deadline, options.signal);
+      checkBudget(deadline, options.signal);
+      return await this.runQueuedJob(job, serialized, serializedBytes, options, startedAt, deadline);
+    } catch (error) {
+      if (!(error instanceof QueueDeadline)) throw error;
+      const elapsed = Math.max(0, Date.now() - startedAt);
+      const limitMs = Math.max(1, Math.floor(Math.min(job.options.deadline_ms, waitBudget)));
+      this.logger.warn('inspection.timeout', { job_id: job.job_id, limit_ms: limitMs, observed_ms: elapsed });
+      return inspectionFailureResult(job, {
+        code: 'worker_unavailable', category: 'unavailable', retryable: true,
+        message: `Visual inspection did not finish within the job deadline (limit ${limitMs}ms, observed ${elapsed}ms).`,
+        details: { reason: 'timeout', limit_ms: limitMs, observed_ms: elapsed },
+      }, elapsed);
     } finally {
       releaseSlot?.();
       this.releaseQuotas(userId, credentialId);

@@ -225,19 +225,12 @@ export class InspectionAutomation {
       } catch {
         return;
       }
-      const resolved = await this.deps.inspection.resolve(actor, request);
-      if (
-        resolved.fingerprint.artifactId !== artifact.id ||
-        resolved.fingerprint.version !== event.version ||
-        resolved.fingerprint.contentSha256 !== event.contentSha256
-      ) {
-        return;
-      }
-      const combined = await this.deps.inspection.inspectResolved(actor, request, resolved, {
+      // Resolve under the same admission and deadline as manual calls, checking the publication
+      // pin before rendering and reauthorizing again immediately before summary storage.
+      const combined = await this.deps.inspection.inspect(actor, request, {
         trigger: 'publish',
+        publication: { artifactId: artifact.id, version: event.version, contentSha256: event.contentSha256 },
       });
-      // Final revalidation immediately before persisting any summary.
-      await this.deps.inspection.reauthorize(actor, resolved);
       // Claim ownership fence and all viewport summaries commit in one transaction: a stale
       // holder cannot write after a takeover and a failure leaves no partial set behind.
       const persisted = await this.deps.repo.transaction(async (tx) => {

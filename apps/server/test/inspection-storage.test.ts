@@ -6,10 +6,11 @@
  */
 
 import { sql } from 'drizzle-orm';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { buildInspectSummary, inspectSummarySchema, type InspectSummary } from '@curio/shared';
 import type { InspectionTrigger } from '../src/db/types.js';
 import {
+  Repo,
   INSPECTION_SUMMARY_TTL_MS,
   MAX_AUTOMATED_INSPECTION_SUMMARIES_PER_VERSION,
   MAX_INSPECTION_CLAIM_TTL_MS,
@@ -28,6 +29,7 @@ let harness: Harness | undefined;
 let db: Db | undefined;
 
 afterEach(async () => {
+  vi.restoreAllMocks();
   if (harness) await harness.close();
   harness = undefined;
   if (db) await closeTestDb(db);
@@ -700,6 +702,56 @@ describe('pruning, retention, legal hold and purge isolation', () => {
     expect(await count(harness, 'artifact_check_runs')).toBe(0);
     // Human outcome measurements are never touched by automated-summary pruning.
     expect(await count(harness, 'artifact_check_outcomes')).toBe(1);
+  });
+
+  it.each([
+    ['true', 'deleteInspectionSummariesForVersions'], ['false', 'deleteInspectionSummariesForVersions'],
+    ['true', 'deleteInspectionClaimsForVersions'], ['false', 'deleteInspectionClaimsForVersions'],
+  ] as const)('recovers failed post-commit cleanup with inspection enabled=%s: %s', async (enabled, method) => {
+    const h = harness = await createHarness({ env: { MAX_VERSIONS_PER_ARTIFACT: '1', INSPECTION_ENABLED: enabled } });
+    const owner = await signIn(h, 'inspect-recover@example.com');
+    const artifact = await createArtifact(h, owner, { content: '# v1' });
+    const sha = (await h.repo.findVersion(artifact.id, 1))!.contentSha256;
+    await writeSummary(h, { artifactId: artifact.id, slug: artifact.slug, version: 1, sha });
+    await h.repo.acquireInspectionClaim({
+      artifactId: artifact.id, version: 1, contentSha256: sha, trigger: 'publish', now: BASE, expiresAt: BASE + 1000,
+    });
+    const cleanup = vi.spyOn(Repo.prototype, method).mockRejectedValueOnce(new Error('offline'));
+    const response = await webRequest(h, owner, `/api/v1/artifacts/${artifact.slug}`, {
+      method: 'PUT', body: { content: '# v2', parent_version: 1 },
+    });
+    expect(response.status).toBe(200);
+    expect(await h.repo.findVersion(artifact.id, 2)).toBeTruthy();
+    expect(await h.repo.findVersion(artifact.id, 1)).toBeFalsy();
+    expect(cleanup).toHaveBeenCalledOnce();
+    expect(await count(h, 'artifact_inspection_claims')).toBe(1);
+    expect(await h.repo.deleteOrphanedInspectionSummaries()).toBe(1);
+    expect(await count(h, 'artifact_inspection_claims')).toBe(0);
+    expect(await count(h, 'artifact_inspection_summaries')).toBe(0);
+  });
+
+  it.each(['refresh', 'hold'])('rechecks expiry candidates after an intervening %s', async (change) => {
+    const h = harness = await createHarness();
+    const owner = await signIn(h, 'inspect-race@example.com');
+    const artifact = await createArtifact(h, owner, { content: '# v1' });
+    const sha = (await h.repo.findVersion(artifact.id, 1))!.contentSha256;
+    const source = { artifactId: artifact.id, slug: artifact.slug, version: 1, sha };
+    await writeSummary(h, { ...source, expiresAt: BASE + 100 });
+    const select = h.repo.query.all.bind(h.repo.query);
+    const candidates = vi.spyOn(h.repo.query, 'all').mockImplementationOnce(async (query) => {
+      const rows = await select(query);
+      if (change === 'refresh') {
+        await writeSummary(h, { ...source, jobId: OTHER_JOB_ID, recordedAt: BASE + 101 });
+      } else {
+        await h.repo.setArtifactLegalHold(artifact.id, true, 'Litigation', BASE + 101);
+      }
+      return rows;
+    });
+    expect(await h.repo.deleteExpiredInspectionSummaries(BASE + 101)).toBe(0);
+    candidates.mockRestore();
+    expect(await h.repo.listInspectionSummaries(artifact.id, { includeExpired: true })).toMatchObject([
+      { jobId: change === 'refresh' ? OTHER_JOB_ID : JOB_ID },
+    ]);
   });
 
   it('expiry cleanup skips legal-hold artifacts and purge removes summaries/claims with the artifact', async () => {

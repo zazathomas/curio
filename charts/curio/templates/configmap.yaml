@@ -46,7 +46,12 @@ data:
   MAX_DOWNLOAD_BYTES: {{ .Values.config.maxDownloadBytes | quote }}
   EXPORT_WORKER_MODE: {{ .Values.config.exportWorkerMode | quote }}
   EXPORT_QUEUE_DIR: {{ .Values.config.exportQueueDir | quote }}
+  {{- if and .Values.inspectionWorker.autoPublish (not .Values.inspectionWorker.storeSummaries) }}
+  {{- fail "inspectionWorker.autoPublish requires inspectionWorker.storeSummaries=true" }}
+  {{- end }}
   INSPECTION_ENABLED: {{ .Values.inspectionWorker.enabled | quote }}
+  INSPECTION_STORE_SUMMARIES: {{ .Values.inspectionWorker.storeSummaries | quote }}
+  INSPECTION_AUTO_PUBLISH: {{ .Values.inspectionWorker.autoPublish | quote }}
   {{- if .Values.inspectionWorker.enabled }}
   INSPECTION_QUEUE_DIR: {{ .Values.inspectionWorker.queueDir | quote }}
   {{- end }}

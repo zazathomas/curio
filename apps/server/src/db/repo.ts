@@ -2568,13 +2568,15 @@ export class Repo {
         sql`DELETE FROM artifact_versions WHERE artifact_id = ${artifactId} AND version = ${version}`,
       );
       if (changes > 0) {
-        // Automated inspection summaries/claims are version-keyed and follow the pruned version.
-        await tx.query.run(
-          sql`DELETE FROM artifact_inspection_summaries WHERE artifact_id = ${artifactId} AND version = ${version}`,
-        );
-        await tx.query.run(
-          sql`DELETE FROM artifact_inspection_claims WHERE artifact_id = ${artifactId} AND version = ${version}`,
-        );
+        // Preserve atomic cleanup on success. A failed inspection statement must
+        // not abort the prune (including on Postgres); the orphan sweep retries.
+        await tx.query.run(sql`SAVEPOINT inspection_cleanup`);
+        try {
+          await tx.deleteInspectionSummariesForVersions(artifactId, [version]);
+        } catch {
+          await tx.query.run(sql`ROLLBACK TO SAVEPOINT inspection_cleanup`);
+        }
+        await tx.query.run(sql`RELEASE SAVEPOINT inspection_cleanup`);
       }
       return changes > 0;
     });
@@ -3863,6 +3865,17 @@ export class Repo {
       sql`SELECT * FROM edit_proposals WHERE predecessor_id = ${proposalId} ORDER BY created_at ASC, id ASC`,
     );
     return rows.map(mapProposal);
+  }
+
+  /** Authorization and provenance only: do not fetch staged files, compiled JS or patch text. */
+  async findProposalPin(id: string): Promise<Pick<EditProposal, 'id' | 'artifactId' | 'baseVersion' | 'authorId' | 'contentSha256'> | undefined> {
+    const row = await this.query.get<Record<string, unknown>>(
+      sql`SELECT id, artifact_id, base_version, author_id, content_sha256 FROM edit_proposals WHERE id = ${id}`,
+    );
+    return row && {
+      id: String(row.id), artifactId: String(row.artifact_id), baseVersion: num(row.base_version),
+      authorId: String(row.author_id), contentSha256: String(row.content_sha256),
+    };
   }
 
   async findProposal(id: string): Promise<EditProposal | undefined> {
@@ -5178,9 +5191,7 @@ export class Repo {
     const { changes } = await this.query.run(
       sql`DELETE FROM artifact_inspection_summaries WHERE artifact_id = ${artifactId} AND version IN (${versionList})`,
     );
-    await this.query.run(
-      sql`DELETE FROM artifact_inspection_claims WHERE artifact_id = ${artifactId} AND version IN (${versionList})`,
-    );
+    await this.deleteInspectionClaimsForVersions(artifactId, unique);
     return changes;
   }
 
@@ -5218,19 +5229,25 @@ export class Repo {
   async deleteExpiredInspectionSummaries(now: number, limit = 200): Promise<number> {
     const cap = Math.min(Math.max(Math.floor(limit), 1), 1000);
     const candidates = await this.query.all<Record<string, unknown>>(
-      sql`SELECT s.artifact_id, s.version, s.content_sha256, s.viewport_key
+      sql`SELECT s.artifact_id, s.version, s.content_sha256, s.viewport_key, s.recorded_at, s.job_id, s.expires_at
         FROM artifact_inspection_summaries s
         JOIN artifacts a ON a.id = s.artifact_id
         WHERE s.expires_at <= ${now} AND a.legal_hold = ${false}
         ORDER BY s.expires_at ASC, s.artifact_id ASC, s.version ASC, s.viewport_key ASC
         LIMIT ${cap}`,
     );
+    // Selection is only a hint. Serialize the hold check with operator updates in
+    // the DELETE itself (SQLite already serializes writers), and match the exact run.
+    const lock = this.dialect === 'postgres' ? sql` FOR UPDATE` : sql``;
     let removed = 0;
     for (const row of candidates) {
       const { changes } = await this.query.run(
         sql`DELETE FROM artifact_inspection_summaries
           WHERE artifact_id = ${String(row.artifact_id)} AND version = ${num(row.version)}
-            AND content_sha256 = ${String(row.content_sha256)} AND viewport_key = ${String(row.viewport_key)}`,
+            AND content_sha256 = ${String(row.content_sha256)} AND viewport_key = ${String(row.viewport_key)}
+            AND recorded_at = ${num(row.recorded_at)} AND job_id = ${String(row.job_id)}
+            AND expires_at = ${num(row.expires_at)} AND expires_at <= ${now}
+            AND EXISTS (SELECT 1 FROM artifacts WHERE id = ${String(row.artifact_id)} AND legal_hold = ${false}${lock})`,
       );
       removed += changes;
     }

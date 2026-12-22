@@ -9,12 +9,13 @@ REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 IMAGE="${1:-curio:inspection-smoke}"
 NAME="curio-inspection-smoke-$$"
 VOLUME="${NAME}-queue"
+SERVER_DATA="${NAME}-server"
 WORKDIR="$(mktemp -d)"
 JOB_ID="$(node -e 'process.stdout.write(crypto.randomUUID())')"
 
 cleanup() {
-  docker rm -f "$NAME" >/dev/null 2>&1 || true
-  docker volume rm -f "$VOLUME" >/dev/null 2>&1 || true
+  docker rm -fv "$NAME" >/dev/null 2>&1 || true
+  docker volume rm -f "$VOLUME" "$SERVER_DATA" >/dev/null 2>&1 || true
   rm -rf "$WORKDIR"
 }
 trap cleanup EXIT
@@ -40,6 +41,8 @@ if ! node -e '
   echo "inspection smoke: seccomp profile must be default-deny (SCMP_ACT_ERRNO)" >&2
   exit 1
 fi
+
+node --test "$REPO_ROOT/docker/inspection-compose.test.mjs"
 
 # Bootstrap the workspace dependency links for the inspection worker from the frozen
 # lockfile (prefer the local pnpm store) so later typecheck/test gates see sharp and
@@ -102,9 +105,23 @@ const job = {
 fs.writeFileSync(jobPath, JSON.stringify(job), 'utf8');
 NODE
 
-# The queue lives on an isolated Docker volume initialized from the image's /data directory
-# (owned by the non-root worker user), never on a host bind mount with relaxed ownership.
+# Exercise both queue layouts with a synthetic server-only sentinel. Never mount server data
+# into a running worker. The subdirectory mount models the Helm PVC subPath.
 docker volume create "$VOLUME" >/dev/null
+docker volume create "$SERVER_DATA" >/dev/null
+seed='const fs = require("node:fs");
+  fs.writeFileSync("/data/server-only", "private");
+  fs.writeFileSync("/data/inspection-queue/queue-fixture", "shared");'
+check='const fs = require("node:fs");
+  if (fs.readFileSync("/data/inspection-queue/queue-fixture", "utf8") !== "shared" ||
+      fs.existsSync("/data/server-only")) process.exit(1);'
+docker run --rm --network none -v "$SERVER_DATA:/data" --entrypoint node "$IMAGE" -e "$seed"
+docker run --rm --network none --read-only \
+  --mount "type=volume,source=$SERVER_DATA,target=/data/inspection-queue,volume-subpath=inspection-queue" \
+  --entrypoint node "$IMAGE" -e "$check"
+# Compose uses an independent queue volume mounted at the same path on both services.
+docker run --rm --network none -v "$SERVER_DATA:/data" -v "$VOLUME:/data/inspection-queue" \
+  --entrypoint node "$IMAGE" -e "$seed"
 
 docker run -d --name "$NAME" \
   --network none \
@@ -118,7 +135,7 @@ docker run -d --name "$NAME" \
   --cpus 1 \
   --tmpfs /tmp:size=256m,mode=1777 \
   --tmpfs /dev/shm:size=64m,mode=1777 \
-  -v "$VOLUME:/data" \
+  -v "$VOLUME:/data/inspection-queue" \
   "$IMAGE" \
   node /app/inspection-worker/dist/index.js --queue /data/inspection-queue >/dev/null
 
@@ -128,7 +145,8 @@ if [[ "$INSPECT_FLAGS" != "false|none|true|[\"ALL\"]" ]]; then
   echo "inspection smoke: container is not hardened as expected: ${INSPECT_FLAGS}" >&2
   exit 1
 fi
-echo "inspection smoke: container hardening ok"
+docker exec "$NAME" node -e "$check"
+echo "inspection smoke: container hardening and queue isolation ok"
 
 INBOX_READY=0
 for _ in $(seq 1 60); do

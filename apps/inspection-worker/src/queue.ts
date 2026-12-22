@@ -14,9 +14,12 @@
 
 import { randomBytes } from 'node:crypto';
 import { constants as fsConstants } from 'node:fs';
-import { chmod, lstat, mkdir, open, readdir, rename, unlink } from 'node:fs/promises';
+import { lstat, open, readdir, rename, unlink } from 'node:fs/promises';
 import path from 'node:path';
 import {
+  INSPECTION_QUEUE_ENTRY,
+  openInspectionQueueDirs,
+  readInspectionFile,
   inspectRenderPackageSchema,
   inspectResultSchema,
   type InspectRenderPackage,
@@ -24,6 +27,7 @@ import {
 } from '@curio/shared';
 import {
   InspectionChildFailure,
+  InspectionCleanupFailure,
   MAX_INSPECTION_JOB_BYTES,
   MAX_INSPECTION_RESULT_BYTES,
   failureResultForJob,
@@ -82,33 +86,15 @@ export function resultFileName(jobId: string): string {
 /** Create/verify the queue tree with private permissions and no symlinks. */
 export async function ensurePrivateQueueDirs(root: string): Promise<InspectionQueueDirs> {
   const absolute = path.resolve(root);
-  await ensurePrivateDir(absolute, true);
-  const inbox = path.join(absolute, 'inbox');
-  const processing = path.join(absolute, 'processing');
-  const outbox = path.join(absolute, 'outbox');
-  await ensurePrivateDir(inbox, false);
-  await ensurePrivateDir(processing, false);
-  await ensurePrivateDir(outbox, false);
-  return { root: absolute, inbox, processing, outbox };
+  const dirs = await openInspectionQueueDirs(absolute);
+  await dirs.close();
+  return {
+    root: absolute, inbox: path.join(absolute, 'inbox'),
+    processing: path.join(absolute, 'processing'), outbox: path.join(absolute, 'outbox'),
+  };
 }
 
-async function ensurePrivateDir(dir: string, recursive: boolean): Promise<void> {
-  let info;
-  try {
-    info = await lstat(dir);
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
-    await mkdir(dir, { recursive, mode: 0o700 });
-    info = await lstat(dir);
-  }
-  if (info.isSymbolicLink()) {
-    throw new QueueFileError('unsafe_path', 'Inspection queue paths must not be symlinks.');
-  }
-  if (!info.isDirectory()) {
-    throw new QueueFileError('unsafe_path', 'Inspection queue paths must be directories.');
-  }
-  await chmod(dir, 0o700);
-}
+type PinnedQueue = Awaited<ReturnType<typeof openInspectionQueueDirs>>;
 
 function safeQueuePath(dir: string, name: string): string {
   if (!name || name === '.' || name === '..' || name.includes('/') || name.includes('\\') || name.includes('\0')) {
@@ -125,7 +111,7 @@ function safeQueuePath(dir: string, name: string): string {
 export async function readBoundedPrivateFile(filePath: string, maxBytes: number): Promise<Buffer> {
   let handle;
   try {
-    handle = await open(filePath, fsConstants.O_RDONLY | NO_FOLLOW);
+    handle = await open(filePath, fsConstants.O_RDONLY | fsConstants.O_NONBLOCK | NO_FOLLOW);
   } catch (error) {
     const code = (error as NodeJS.ErrnoException).code;
     if (code === 'ELOOP') {
@@ -135,7 +121,7 @@ export async function readBoundedPrivateFile(filePath: string, maxBytes: number)
   }
   try {
     const info = await handle.stat();
-    if (!info.isFile()) {
+    if (!info.isFile() || info.nlink !== 1) {
       throw new QueueFileError('unsafe_path', 'Queue entries must be regular files.');
     }
     if (info.size > maxBytes) {
@@ -145,22 +131,15 @@ export async function readBoundedPrivateFile(filePath: string, maxBytes: number)
         observed_bytes: info.size,
       });
     }
-    const buffer = await handle.readFile();
-    if (buffer.byteLength > maxBytes) {
-      throw new QueueFileError('payload_too_large', 'Inspection queue file exceeds its byte limit.', {
-        reason: 'oversized',
-        limit_bytes: maxBytes,
-        observed_bytes: buffer.byteLength,
-      });
-    }
-    return buffer;
+    return await readInspectionFile(handle, info.size);
   } finally {
     await handle.close().catch(() => undefined);
   }
 }
 
 /** Atomically publish a private file inside `dir` (write temp 0600, fsync, rename). */
-export async function writeAtomicPrivateFile(dir: string, finalName: string, data: Buffer | string): Promise<void> {
+async function writeAtomicPrivateFile(dirs: PinnedQueue, finalName: string, data: Buffer | string): Promise<void> {
+  const dir = dirs.outbox;
   if (!finalName || finalName.startsWith('.') || finalName.includes('/') || finalName.includes('\\') || finalName.includes('\0')) {
     throw new QueueFileError('unsafe_path', 'Unsafe queue file name.');
   }
@@ -181,6 +160,7 @@ export async function writeAtomicPrivateFile(dir: string, finalName: string, dat
     await handle.sync();
     await handle.close();
     handle = undefined;
+    await dirs.check();
     await rename(tempPath, finalPath);
   } catch (error) {
     if (handle) await handle.close().catch(() => undefined);
@@ -218,6 +198,7 @@ async function sweepDir(dir: string, maxAgeMs: number): Promise<QueueRetention> 
   let jobs = 0;
   let bytes = 0;
   for (const name of entries) {
+    if (!INSPECTION_QUEUE_ENTRY.test(name)) continue;
     let full: string;
     try {
       full = safeQueuePath(dir, name);
@@ -252,15 +233,20 @@ async function sweepDir(dir: string, maxAgeMs: number): Promise<QueueRetention> 
 }
 
 export async function sweepInspectionQueueDir(dir: string, maxAgeMs: number): Promise<QueueRetention> {
-  return sweepDir(dir, maxAgeMs);
+  const name = path.basename(dir);
+  if (name !== 'inbox' && name !== 'processing' && name !== 'outbox') throw new Error('Invalid queue directory.');
+  const dirs = await openInspectionQueueDirs(path.dirname(dir));
+  try {
+    return await sweepDir(dirs[name], maxAgeMs);
+  } finally {
+    await dirs.close();
+  }
 }
 
-async function queueRetention(dirs: InspectionQueueDirs, maxAgeMs: number): Promise<QueueRetention> {
-  const [inbox, processing, outbox] = await Promise.all([
-    sweepDir(dirs.inbox, maxAgeMs),
-    sweepDir(dirs.processing, maxAgeMs),
-    sweepDir(dirs.outbox, maxAgeMs),
-  ]);
+async function queueRetention(dirs: PinnedQueue, maxAgeMs: number): Promise<QueueRetention> {
+  const inbox = await sweepDir(dirs.inbox, maxAgeMs);
+  const processing = await sweepDir(dirs.processing, maxAgeMs);
+  const outbox = await sweepDir(dirs.outbox, maxAgeMs);
   return {
     jobs: inbox.jobs + processing.jobs + outbox.jobs,
     bytes: inbox.bytes + processing.bytes + outbox.bytes,
@@ -405,7 +391,7 @@ function sleep(ms: number, keepProcessAlive = false): Promise<void> {
 }
 
 async function writeResult(
-  dirs: InspectionQueueDirs,
+  dirs: PinnedQueue,
   jobId: string,
   result: InspectResult,
 ): Promise<void> {
@@ -413,7 +399,7 @@ async function writeResult(
   if (Buffer.byteLength(serialized, 'utf8') > MAX_INSPECTION_RESULT_BYTES) {
     throw new QueueFileError('payload_too_large', 'Inspection result exceeds the configured byte limit.');
   }
-  await writeAtomicPrivateFile(dirs.outbox, resultFileName(jobId), serialized);
+  await writeAtomicPrivateFile(dirs, resultFileName(jobId), serialized);
 }
 
 /** Validate a result produced by a child before publishing it for the server. */
@@ -432,7 +418,7 @@ async function validateWorkerResult(result: InspectResult, jobId: string): Promi
  * enforced here; browsers only ever run in detached child process groups.
  */
 export async function runInspectionQueue(options: RunInspectionQueueOptions): Promise<void> {
-  const dirs = await ensurePrivateQueueDirs(options.root);
+  const dirs = await openInspectionQueueDirs(options.root);
   const log: QueueLogger = options.log ?? (() => undefined);
   const concurrency = Math.min(
     MAX_QUEUE_CONCURRENCY,
@@ -452,6 +438,7 @@ export async function runInspectionQueue(options: RunInspectionQueueOptions): Pr
   const active = new Map<string, Promise<void>>();
   const controllers = new Map<string, AbortController>();
   let stopping = options.signal?.aborted === true;
+  let cleanupFailure: InspectionCleanupFailure | undefined;
   const onStop = (): void => {
     stopping = true;
     for (const controller of controllers.values()) controller.abort();
@@ -463,7 +450,7 @@ export async function runInspectionQueue(options: RunInspectionQueueOptions): Pr
 
   let lastSweepAt = 0;
   log('info', 'inspection_worker_queue_started', {
-    queue_dir: dirs.root,
+    queue_dir: options.root,
     concurrency,
     stale_ms: staleMs,
     grace_ms: graceMs,
@@ -512,6 +499,11 @@ export async function runInspectionQueue(options: RunInspectionQueueOptions): Pr
         // Re-validate in the queue supervisor before publishing anything to the server.
         result = await validateWorkerResult(childResult, job.job_id);
       } catch (error) {
+        if (error instanceof InspectionCleanupFailure) {
+          // Do not reuse a slot whose descendants could not be accounted for.
+          cleanupFailure = error;
+          onStop();
+        }
         const failure = failureFromQueueError(error);
         result = failureResultForJob(job, failure, Date.now() - startedAt);
       }
@@ -556,6 +548,8 @@ export async function runInspectionQueue(options: RunInspectionQueueOptions): Pr
 
   try {
     while (true) {
+      if (stopping) break;
+      await dirs.check();
       if (Date.now() - lastSweepAt >= Math.min(60_000, Math.max(50, staleMs))) {
         lastSweepAt = Date.now();
         await queueRetention(dirs, staleMs).catch(() => undefined);
@@ -564,7 +558,7 @@ export async function runInspectionQueue(options: RunInspectionQueueOptions): Pr
       if (stopping) break;
 
       // Backpressure: do not claim more work while uncollected results fill the outbox.
-      const outbox = await sweepDir(dirs.outbox, staleMs).catch(() => ({ jobs: 0, bytes: 0 }));
+      const outbox = await sweepDir(dirs.outbox, staleMs);
       if (outbox.jobs >= MAX_INSPECTION_OUTBOX_JOBS || outbox.bytes >= MAX_INSPECTION_OUTBOX_BYTES) {
         if (options.once && active.size === 0) return;
         await sleep(200, true);
@@ -598,13 +592,11 @@ export async function runInspectionQueue(options: RunInspectionQueueOptions): Pr
           } catch {
             continue;
           }
-          if (info.isSymbolicLink()) {
+          if (!info.isFile() || info.nlink !== 1) {
             await safeUnlink(inboxPath).catch(() => undefined);
             continue;
           }
-          if (!info.isFile() || info.size > MAX_INSPECTION_JOB_BYTES) {
-            // Claim oversize files too so the supervisor records a bounded rejection result.
-          }
+          // Claim oversized regular files too, to record a bounded rejection.
           try {
             await rename(inboxPath, processingPath);
           } catch (error) {
@@ -641,6 +633,8 @@ export async function runInspectionQueue(options: RunInspectionQueueOptions): Pr
     options.signal?.removeEventListener('abort', onStop);
     for (const controller of controllers.values()) controller.abort();
     await Promise.allSettled(Array.from(active.values()));
-    log('info', 'inspection_worker_queue_stopped', { queue_dir: dirs.root });
+    await dirs.close();
+    log('info', 'inspection_worker_queue_stopped', { queue_dir: options.root });
   }
+  if (cleanupFailure) throw cleanupFailure;
 }

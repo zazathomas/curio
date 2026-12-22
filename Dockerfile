@@ -58,7 +58,7 @@ COPY --from=builder --chown=1000:1000 /out-worker/ /app/export-worker/
 COPY --from=builder --chown=1000:1000 /out-inspection-worker/ /app/inspection-worker/
 COPY --chown=1000:1000 docker/healthcheck.mjs ./docker/healthcheck.mjs
 # The server resolves the SPA and shared package from the deployed layout.
-RUN mkdir -p /data && chown 1000:1000 /data
+RUN mkdir -p /data/inspection-queue && chown 1000:1000 /data /data/inspection-queue
 
 USER 1000:1000
 EXPOSE 3000

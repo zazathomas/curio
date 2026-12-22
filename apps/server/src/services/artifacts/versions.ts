@@ -74,10 +74,6 @@ export async function pruneRollingVersions(
       remaining -= 1;
       // Browser-check findings are version-keyed: they go with the pruned version.
       await repo.deleteCheckRunsForVersions(artifact.id, [target.version]);
-      // Automated inspection summaries/claims follow their exact pruned version; human
-      // check outcomes and measurements are deliberately untouched.
-      await repo.deleteInspectionSummariesForVersions(artifact.id, [target.version]);
-      await repo.deleteInspectionClaimsForVersions(artifact.id, [target.version]);
     }
   }
 }

@@ -38,6 +38,8 @@ services:
       EXPORT_QUEUE_DIR: /data/export-queue
       # Opt-in inspection worker; off by default and never shares the data volume.
       INSPECTION_ENABLED: ${INSPECTION_ENABLED:-false}
+      INSPECTION_STORE_SUMMARIES: ${INSPECTION_STORE_SUMMARIES:-false}
+      INSPECTION_AUTO_PUBLISH: ${INSPECTION_AUTO_PUBLISH:-false}
       INSPECTION_QUEUE_DIR: /data/inspection-queue
     volumes:
       - curio-data:/data

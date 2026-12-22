@@ -9,6 +9,7 @@
 import { mkdtemp, mkdir, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
+import sharp from 'sharp';
 import { afterEach, describe, expect, it } from 'vitest';
 import {
   MAX_INSPECT_CAPTURES,
@@ -335,6 +336,30 @@ describe('inspection source resolution and authorization', () => {
 });
 
 describe('offline inspection rendering', () => {
+  it('rechecks the first clean asset when its scan state changes during a later blob read', async () => {
+    const h = await createHarness();
+    harness = h;
+    const owner = await signIn(h, 'inspect-blobs@example.com');
+    const { slug } = await createArtifact(h, owner, { content: '# Assets' });
+    const first = await uploadCleanPng(h, owner, slug);
+    const actor = webActor(owner);
+    const second = await h.curio.deps.assets.upload(actor, slug, {
+      filename: 'second.png',
+      bytes: await sharp({ create: { width: 2, height: 2, channels: 3, background: '#3366ff' } }).png().toBuffer(),
+    });
+    const resolved = await resolveInspectionSource(actor, { kind: 'artifact', artifact: slug }, deps(h));
+    const reads: string[] = [];
+    await expect(loadInspectionAssets(actor, resolved, {
+      ...deps(h),
+      assets: { async readForRender(id) {
+        reads.push(id);
+        if (id === second.id) await h.repo.setAssetScanState(first, 'pending');
+        return h.curio.deps.assets.readForRender(id);
+      } },
+    })).rejects.toMatchObject({ code: 'asset_not_clean' });
+    expect(reads).toEqual([first, second.id]);
+  });
+
   it('renders HTML/React offline with strict CSP, disabled capabilities, ephemeral storage and clean assets only', async () => {
     harness = await createHarness({ env: { CAP_STORAGE: 'true', CAP_AI_COMPLETE: 'true', CAP_CONNECTORS: 'true', CAP_DOWNLOADS: 'true', ALLOW_VIEWER_BYOK: 'true' } });
     const owner = await signIn(harness, 'render-owner@example.com');
@@ -493,7 +518,7 @@ describe('offline inspection rendering', () => {
     ).rejects.toMatchObject({ status: 422, code: 'slide_out_of_range' });
   });
 
-  it('renders HTML bundles offline (scripts/styles inlined, source maps and dirty assets removed)', async () => {
+  it('renders HTML bundles offline (scripts/styles at their original paths, source maps and dirty assets removed)', async () => {
     harness = await createHarness();
     const owner = await signIn(harness, 'bundle-owner@example.com');
     const actor = agentActor(owner, ['curio:read', 'curio:write']);
@@ -519,10 +544,12 @@ describe('offline inspection rendering', () => {
       options: optionsFor(harness, { kind: 'draft', type: MIME.HTML, files: { 'index.html': '<p>x</p>' } }),
     });
     const html = renderHtmlFrom(pkg.source);
-    expect(html).toContain('rgb(1, 2, 3)');
-    expect(html).toContain('window.__seen = 1;');
-    expect(html).not.toContain('missing-asset-seed');
-    expect(html).not.toContain('maps.example.test');
+    expect(html).toContain('<link rel="stylesheet" href="./style.css">');
+    expect(html).toContain('<script src="./app.js"></script>');
+    expect(pkg.source.files?.['style.css']).toBe('h1 { color: rgb(1, 2, 3); }');
+    expect(pkg.source.files?.['app.js']).toBe('window.__seen = 1;\n');
+    expect(JSON.stringify(pkg.source.files)).not.toContain('missing-asset-seed');
+    expect(JSON.stringify(pkg.source.files)).not.toContain('maps.example.test');
     expect(html).not.toContain('</script></script>');
   });
 

@@ -23,6 +23,7 @@ import {
   MAX_INSPECT_SOURCE_BYTES,
   inspectRenderPackageSchema,
   inspectRenderSnapshotSchema,
+  inspectionSceneElements,
   splitSlides,
   utf8ByteSize,
   validateBundlePath,
@@ -112,11 +113,32 @@ function vendorRelativePath(reference: string): string | null {
   return relative;
 }
 
+/** Charge expansions before copying bytes, across the entire snapshot (including all slides). */
+class RenderBudget {
+  private used = 0;
+
+  constructor(private readonly limit: number) {}
+
+  charge(bytes: number): void {
+    this.used += bytes;
+    if (this.used > this.limit) {
+      throw payloadTooLarge(
+        `Inspection resources require ${this.used} bytes, exceeding the limit of ${this.limit} bytes.`,
+        { limit: this.limit, observed: this.used },
+      );
+    }
+  }
+}
+
 class InspectionVendorReader {
   private readonly cache = new Map<string, Promise<Buffer | null>>();
   private rootReal: Promise<string | null> | null = null;
 
-  constructor(private readonly root: string) {}
+  private readonly manifest: VendorManifest | null;
+
+  constructor(private readonly root: string, readonly budget: RenderBudget) {
+    this.manifest = loadVendorManifest(root);
+  }
 
   private async resolvedRoot(): Promise<string | null> {
     if (!this.rootReal) {
@@ -138,8 +160,16 @@ class InspectionVendorReader {
         if (target !== root && !target.startsWith(root + path.sep)) return null;
         const info = await stat(target);
         if (!info.isFile() || info.size > MAX_VENDOR_FILE_BYTES) return null;
-        return await readFile(target);
-      } catch {
+        this.budget.charge(info.size);
+        const raw = await readFile(target);
+        const expected = this.manifest?.files?.[relative]?.sri ??
+          (relative === 'tailwind-browser.js' ? this.manifest?.tailwind?.sri : undefined);
+        if (expected && sha384(raw) !== expected) {
+          throw new ServiceError(503, 'vendor_unavailable', 'Inspection vendor integrity check failed.');
+        }
+        return raw;
+      } catch (error) {
+        if (error instanceof ServiceError) throw error;
         return null;
       }
     })();
@@ -168,31 +198,8 @@ function stripSourceMapComments(text: string): string {
     .replace(/\/\*[#@]\s*sourceMappingURL=[\s\S]*?\*\//g, '');
 }
 
-function sriFor(manifest: VendorManifest | null, vendorPath: string, bytes: Uint8Array, originalBytes?: Uint8Array): string {
-  const relative = vendorPath.replace(/^\/vendor\//, '');
-  const manifestSri = manifest?.files?.[relative]?.sri;
-  if (manifestSri && originalBytes && sha384(originalBytes) === manifestSri) return manifestSri;
-  return sha384(bytes);
-}
-
 function dataUri(mime: string, bytes: Uint8Array): string {
   return `data:${mime};base64,${Buffer.from(bytes).toString('base64')}`;
-}
-
-function mimeOfPath(filePath: string): string {
-  if (/\.png$/i.test(filePath)) return 'image/png';
-  if (/\.jpe?g$/i.test(filePath)) return 'image/jpeg';
-  if (/\.gif$/i.test(filePath)) return 'image/gif';
-  if (/\.webp$/i.test(filePath)) return 'image/webp';
-  if (/\.svg$/i.test(filePath)) return 'image/svg+xml';
-  if (/\.css$/i.test(filePath)) return 'text/css';
-  if (/\.html?$/i.test(filePath)) return 'text/html';
-  if (/\.js$|\.mjs$/i.test(filePath)) return 'text/javascript';
-  if (/\.woff2$/i.test(filePath)) return 'font/woff2';
-  if (/\.woff$/i.test(filePath)) return 'font/woff';
-  if (/\.ttf$/i.test(filePath)) return 'font/ttf';
-  if (/\.json$/i.test(filePath)) return 'application/json';
-  return 'application/octet-stream';
 }
 
 function assetDataUri(asset: InspectAsset): string {
@@ -207,64 +214,61 @@ function assetDataUri(asset: InspectAsset): string {
  * missing asset is never fetched (and its id never leaks into the offline document).
  */
 const ARTIFACT_ASSET_URL =
-  /(?:https?:\/\/[A-Za-z0-9.-]+(?::\d+)?)?\/api\/v1\/artifacts\/[^/"'\s)\\]+\/assets\/([A-Za-z0-9_-]+)(?:\/[^"'\s)\\]*)?|(?:https?:\/\/[A-Za-z0-9.-]+(?::\d+)?)?\/(?:api\/v1\/render\/)?assets\/([A-Za-z0-9_-]+)\/[A-Za-z0-9_.-]+(?:\/[^"'\s)\\]*)?/g;
+  /(?:https?:\/\/[A-Za-z0-9.-]+(?::\d+)?)?\/api\/v1\/artifacts\/[^/"'\s)\\]+\/assets\/([A-Za-z0-9_-]+)(?:\/[^"'\s)\\]*)?|(?<![\w./-])(?:https?:\/\/[A-Za-z0-9.-]+(?::\d+)?)?\/(?:api\/v1\/render\/)?assets\/([A-Za-z0-9_-]+)\/[A-Za-z0-9_.-]+(?:\/[^"'\s)\\]*)?/g;
 
-function inlineUploadedAssets(text: string, assets: Record<string, InspectAsset>): string {
+function inlineUploadedAssets(text: string, assets: Record<string, InspectAsset>, budget: RenderBudget): string {
   return text.replace(ARTIFACT_ASSET_URL, (_match, rawId: string | undefined, signedId: string | undefined) => {
     const id = rawId ?? signedId;
     const asset = id && Object.hasOwn(assets, id) ? assets[id] : undefined;
-    return asset ? assetDataUri(asset) : 'data:,';
+    if (!asset) return 'data:,';
+    budget.charge(asset.data_base64.length + asset.mime.length + 13);
+    return assetDataUri(asset);
   });
 }
 
-function rewriteUrlLiteral(value: string): string {
+function rewriteUrlLiteral(value: string, budget: RenderBudget): string {
   const trimmed = value.trim();
-  if (/^(?:https?:)?\/\//i.test(trimmed)) return `${INSPECTION_OFFLINE_ORIGIN}/blocked`;
-  return value;
+  if (trimmed.startsWith(`${INSPECTION_ARTIFACT_ORIGIN}/`) || !/^(?:https?:)?\/\//i.test(trimmed)) return value;
+  const blocked = `${INSPECTION_OFFLINE_ORIGIN}/blocked`;
+  budget.charge(Math.max(0, blocked.length - value.length));
+  return blocked;
 }
 
 /** Rewrite external resource attributes/CSS URLs to the synthetic offline origin. */
-function rewriteExternalReferences(text: string): string {
+function rewriteExternalReferences(text: string, budget: RenderBudget): string {
   let out = text.replace(
     /(\b(?:src|href|poster|action|formaction|data|xlink:href)\s*=\s*)(["'])([^"']*)\2/gi,
     (match, prefix: string, quote: string, value: string) => {
-      const rewritten = rewriteUrlLiteral(value);
+      const rewritten = rewriteUrlLiteral(value, budget);
       return rewritten === value ? match : `${prefix}${quote}${rewritten}${quote}`;
     },
   );
   out = out.replace(
     /(\b(?:src|href|poster|action|formaction|data|xlink:href)\s*=\s*)([^\s"'`=<>]+)/gi,
     (match, prefix: string, value: string) => {
-      const rewritten = rewriteUrlLiteral(value);
+      const rewritten = rewriteUrlLiteral(value, budget);
       return rewritten === value ? match : `${prefix}${rewritten}`;
     },
   );
   out = out.replace(/url\(\s*(['"]?)([^'")]+)\1\s*\)/gi, (match, quote: string, value: string) => {
-    const rewritten = rewriteUrlLiteral(value);
+    const rewritten = rewriteUrlLiteral(value, budget);
     if (rewritten === value) return match;
     return `url(${quote}${rewritten}${quote})`;
   });
   return out;
 }
 
-/** Neutralize live external URL literals in compiled JavaScript (network is already CSP-blocked). */
-function rewriteExternalScriptLiterals(source: string): string {
-  return source.replace(/\bhttps?:\/\/[^\s"'`<>)]+/gi, `${INSPECTION_OFFLINE_ORIGIN}/blocked`);
+function processDocumentText(text: string, assets: Record<string, InspectAsset>, budget: RenderBudget): string {
+  return stripSourceMapComments(rewriteExternalReferences(inlineUploadedAssets(text, assets, budget), budget));
 }
 
-function processDocumentText(text: string, assets: Record<string, InspectAsset>): string {
-  const withAssets = inlineUploadedAssets(text, assets);
-  const rewritten = rewriteExternalReferences(withAssets);
-  // Inline classic scripts are part of the document: neutralize live URL literals there too.
-  const scriptsNeutralized = rewritten.replace(/(<script\b([^>]*)>)([\s\S]*?)(<\/script\s*>)/gi, (match, open: string, attrs: string, body: string, close: string) => {
-    if (/\bsrc\s*=/i.test(attrs)) return match;
-    return `${open}${rewriteExternalScriptLiterals(body)}${close}`;
-  });
-  return stripSourceMapComments(scriptsNeutralized);
-}
-
-function processScriptText(text: string, assets: Record<string, InspectAsset>): string {
-  return stripSourceMapComments(rewriteExternalScriptLiterals(inlineUploadedAssets(text, assets)));
+function processScriptText(text: string, assets: Record<string, InspectAsset>, budget: RenderBudget): string {
+  // Redact direct fetch targets, not arbitrary string constants (e.g. SVG namespaces).
+  // The response CSP and the worker's in-memory route allowlist enforce isolation.
+  return stripSourceMapComments(inlineUploadedAssets(text, assets, budget)).replace(
+    /(\bfetch\s*\(\s*)(["'])(https?:\/\/[^"'\s]*)\2/g,
+    (_match, prefix: string, quote: string, url: string) => `${prefix}${quote}${rewriteUrlLiteral(url, budget)}${quote}`,
+  );
 }
 
 /* ---------------------------- shared shell ---------------------------- */
@@ -398,9 +402,9 @@ ${options.body}
 interface RenderContext {
   theme: InspectTheme;
   offerEphemeralStorage: boolean;
-  vendorDir: string;
+  budget: RenderBudget;
   vendor: InspectionVendorReader;
-  manifest: VendorManifest | null;
+  vendorScripts: Map<string, { url: string; sri: string }>;
   /** Files the worker serves from https://artifact.inspect.invalid/<key> (bundle snapshots). */
   files: Record<string, string>;
   /** Extra resources carried through snapshot.assets (Mermaid vendor for non-bundle documents). */
@@ -422,14 +426,20 @@ async function vendorJsFile(ctx: RenderContext, vendorPath: string): Promise<{ u
       file: vendorPath,
     });
   }
+  const cached = ctx.vendorScripts.get(relative);
+  if (cached) return cached;
+  if (Object.hasOwn(ctx.files, `vendor/${relative}`)) {
+    throw unprocessable('unsupported', 'A bundle file conflicts with an offline vendor resource.');
+  }
   const raw = await ctx.vendor.require(vendorPath);
   const rawText = stripSourceMapComments(raw.toString('utf8'));
   const text = relative === 'mermaid.js' ? ensureMermaidDefaultExport(rawText) : rawText;
   const bytes = Buffer.from(text, 'utf8');
   const key = `vendor/${relative}`;
   ctx.files[key] = text;
-  const sri = sriFor(ctx.manifest, vendorPath, bytes, text === rawText ? raw : undefined);
-  return { url: `${INSPECTION_ARTIFACT_ORIGIN}/vendor/${relative}`, sri };
+  const entry = { url: `${INSPECTION_ARTIFACT_ORIGIN}/vendor/${relative}`, sri: sha384(bytes) };
+  ctx.vendorScripts.set(relative, entry);
+  return entry;
 }
 
 async function inlineFontSources(css: string, vendor: InspectionVendorReader): Promise<string> {
@@ -441,8 +451,10 @@ async function inlineFontSources(css: string, vendor: InspectionVendorReader): P
     out += css.slice(last, index);
     const reference = (match[2] ?? '').trim();
     const bytes = /^fonts\/[^/]+\.woff2$/i.test(reference) ? await vendor.read(`/vendor/${reference}`) : null;
-    if (bytes) out += `url("${dataUri('font/woff2', bytes)}")`;
-    else out += match[0];
+    if (bytes) {
+      vendor.budget.charge(4 * Math.ceil(bytes.length / 3) + 32);
+      out += `url("${dataUri('font/woff2', bytes)}")`;
+    } else out += match[0];
     last = index + match[0].length;
   }
   out += css.slice(last);
@@ -476,30 +488,28 @@ async function buildReactHtml(
   assets: Record<string, InspectAsset>,
   ctx: RenderContext,
 ): Promise<string> {
-  const compiledJs = processScriptText(snapshot.compiledJs ?? '', assets);
+  ctx.budget.charge(Buffer.byteLength(snapshot.compiledJs ?? ''));
+  const compiledJs = processScriptText(snapshot.compiledJs ?? '', assets, ctx.budget);
   ctx.files['App.js'] = compiledJs;
   const needed = new Set<string>(REACT_CORE_SPECIFIERS);
   for (const specifier of scanImportedSpecifiers(compiledJs)) {
     if (Object.hasOwn(VENDOR_IMPORT_MAP, specifier)) needed.add(specifier);
   }
   const importMap = await buildImportMap(needed, ctx);
-  const tailwindRaw = await ctx.vendor.require('/vendor/tailwind-browser.js');
-  const tailwindText = stripSourceMapComments(tailwindRaw.toString('utf8'));
-  ctx.files['vendor/tailwind-browser.js'] = tailwindText;
-  const tailwindSri = sriFor(ctx.manifest, '/vendor/tailwind-browser.js', Buffer.from(tailwindText, 'utf8'), tailwindRaw);
+  const { sri: tailwindSri } = await vendorJsFile(ctx, '/vendor/tailwind-browser.js');
   const stylesheets: string[] = [];
   if (needed.has('@xyflow/react') || needed.has('reactflow')) {
     const css = await ctx.vendor.require('/vendor/xyflow.css');
-    const processed = await inlineFontSources(processDocumentText(stripSourceMapComments(css.toString('utf8')), assets), ctx.vendor);
+    const processed = await inlineFontSources(stripSourceMapComments(css.toString('utf8')), ctx.vendor);
     stylesheets.push(
-      `<style data-curio-vendor="xyflow.css" data-curio-sri="${escapeHtmlAttribute(sriFor(ctx.manifest, '/vendor/xyflow.css', css))}">${escapeStyleBody(processed)}</style>`,
+      `<style data-curio-vendor="xyflow.css" data-curio-sri="${sha384(Buffer.from(processed))}">${escapeStyleBody(processed)}</style>`,
     );
   }
   if (needed.has('katex')) {
     const css = await ctx.vendor.require('/vendor/katex.min.css');
-    const processed = await inlineFontSources(processDocumentText(stripSourceMapComments(css.toString('utf8')), assets), ctx.vendor);
+    const processed = await inlineFontSources(stripSourceMapComments(css.toString('utf8')), ctx.vendor);
     stylesheets.push(
-      `<style data-curio-vendor="katex.min.css" data-curio-sri="${escapeHtmlAttribute(sriFor(ctx.manifest, '/vendor/katex.min.css', css))}">${escapeStyleBody(processed)}</style>`,
+      `<style data-curio-vendor="katex.min.css" data-curio-sri="${sha384(Buffer.from(processed))}">${escapeStyleBody(processed)}</style>`,
     );
   }
   const appUrl = `${INSPECTION_ARTIFACT_ORIGIN}/App.js`;
@@ -547,22 +557,10 @@ async function buildReactHtml(
 
 /* ------------------------------- HTML ------------------------------- */
 
-function resolveBundleFile(files: Record<string, string> | null, reference: string): string | undefined {
-  if (!files) return undefined;
-  const clean = reference.trim().replace(/^\.\//, '').split(/[?#]/)[0] ?? '';
-  if (clean.length === 0 || /^(?:[a-z][a-z0-9+.-]*:|\/\/|\/|#)/i.test(clean)) return undefined;
-  if (!validateBundlePath(clean).ok) return undefined;
-  return files[clean] ?? files[`./${clean}`];
-}
-
-function pickHtmlEntry(files: Record<string, string> | null, content: string | null): string {
-  if (files && Object.keys(files).length > 0) {
-    const entry = files['index.html'] ?? files['./index.html'];
-    if (typeof entry === 'string') return entry;
-    const htmlKey = Object.keys(files).find((key) => /\.html?$/i.test(key));
-    if (htmlKey) return files[htmlKey] ?? '';
+function collectImports(source: string, specifiers: Set<string>): void {
+  for (const spec of scanImportedSpecifiers(source)) {
+    if (Object.hasOwn(VENDOR_IMPORT_MAP, spec)) specifiers.add(spec);
   }
-  return content ?? '';
 }
 
 function isStylesheetLink(link: string): boolean {
@@ -570,7 +568,7 @@ function isStylesheetLink(link: string): boolean {
 }
 
 function attrValue(tag: string, attribute: string): string | undefined {
-  const match = new RegExp(`\\b${attribute}\\s*=\\s*(?:"([^"]*)"|'([^']*)'|([^\\s"'>]+))`, 'i').exec(tag);
+  const match = new RegExp(`(?:^|\\s)${attribute}\\s*=\\s*(?:"([^"]*)"|'([^']*)'|([^\\s"'>]+))`, 'i').exec(tag);
   return match ? (match[1] ?? match[2] ?? match[3] ?? '') : undefined;
 }
 
@@ -581,65 +579,33 @@ async function transformHtmlBundle(
   ctx: RenderContext,
   collectedSpecifiers: Set<string>,
 ): Promise<string> {
-  let html = entry;
+  // Preserve each file at its original URL. Chromium resolves module imports, stylesheet
+  // URLs and execution attributes; no reference copies an entire resource into the entry.
+  const sizes = new Map<string, number>();
+  const referenced = new Set<string>();
+  ctx.budget.charge(Buffer.byteLength(entry));
+  for (const [key, source] of Object.entries(files ?? {})) {
+    if (!validateBundlePath(key).ok) throw invalidRequest('Invalid inspection bundle path.');
+    if (key === 'index.html') continue;
+    ctx.budget.charge(Buffer.byteLength(source));
+    const script = /\.m?js$/i.test(key);
+    if (script) collectImports(source, collectedSpecifiers);
+    const text = script ? processScriptText(source, assets, ctx.budget) : processDocumentText(source, assets, ctx.budget);
+    ctx.files[key] = text;
+    sizes.set(key, Buffer.byteLength(text));
+  }
 
-  // Inline relative bundle stylesheets.
-  html = html.replace(/<link\b[^>]*>/gi, (link) => {
-    if (!isStylesheetLink(link)) return link;
-    const href = attrValue(link, 'href');
-    if (!href) return link;
-    const css = resolveBundleFile(files, href);
-    if (typeof css === 'string') {
-      const processed = processDocumentText(css, assets);
-      return `<style>${escapeStyleBody(processed)}</style>`;
-    }
-    return link;
-  });
+  // Bound aggregate browser resource work too, even when the package deduplicates files.
+  function chargeReference(reference: string | undefined): void {
+    if (!reference) return;
+    const key = reference.trim().replace(/^\.?\//, '').split(/[?#]/, 1)[0]!;
+    const size = sizes.get(key);
+    if (size === undefined) return;
+    if (referenced.has(key)) ctx.budget.charge(size);
+    else referenced.add(key);
+  }
 
-  // Inline relative bundle scripts (preserving module semantics) as whole elements.
-  html = html.replace(/<script\b([^>]*)>([\s\S]*?)<\/script\s*>/gi, (match, attrs: string) => {
-    if (!/\bsrc\s*=/i.test(attrs)) return match;
-    const src = attrValue(attrs, 'src');
-    const code = src ? resolveBundleFile(files, src) : undefined;
-    if (typeof code !== 'string') return match;
-    const processed = processScriptText(code, assets);
-    for (const spec of scanImportedSpecifiers(processed)) {
-      if (Object.hasOwn(VENDOR_IMPORT_MAP, spec)) collectedSpecifiers.add(spec);
-    }
-    const isModule = /\btype\s*=\s*(?:"module"|'module'|module)/i.test(attrs);
-    return `<script${isModule ? ' type="module"' : ''}>${escapeScriptBody(processed)}</script>`;
-  });
-
-  // Inline relative non-code bundle assets in src/href/poster attributes.
-  html = html.replace(
-    /\b(src|href|poster)\s*=\s*(?:"([^"]*)"|'([^']*)')/gi,
-    (match, attribute: string, dq: string | undefined, sq: string | undefined) => {
-      const value = (dq ?? sq ?? '').trim();
-      const file = resolveBundleFile(files, value);
-      if (typeof file !== 'string') return match;
-      if (/\.css$/i.test(value) || /\.html?$/i.test(value)) return match;
-      if (/\.m?js$/i.test(value)) {
-        return `${attribute}="data:,"`;
-      }
-      return `${attribute}="${escapeHtmlAttribute(dataUri(mimeOfPath(value), Buffer.from(processDocumentText(file, assets), 'utf8')))}"`;
-    },
-  );
-
-  // Inline relative CSS url(...) references in inline styles.
-  html = html.replace(/<style\b([^>]*)>([\s\S]*?)<\/style\s*>/gi, (_match, attrs: string, css: string) => {
-    let processed = processDocumentText(css, assets);
-    processed = processed.replace(/url\(\s*(['"]?)([^'")]+)\1\s*\)/gi, (urlMatch, _quote: string, reference: string) => {
-      const file = resolveBundleFile(files, reference);
-      if (typeof file !== 'string') return urlMatch;
-      return `url("${dataUri(mimeOfPath(reference), Buffer.from(processDocumentText(file, assets), 'utf8'))}")`;
-    });
-    return `<style${attrs}>${escapeStyleBody(processed)}</style>`;
-  });
-
-  // Inline `/vendor/*` references: import maps, classic/module scripts, stylesheets.
-  const importMapPattern = /<script\b([^>]*\btype\s*=\s*(?:"importmap"|'importmap'|importmap)[^>]*)>([\s\S]*?)<\/script\s*>/gi;
-  for (const match of [...html.matchAll(importMapPattern)]) {
-    const body = match[2] ?? '';
+  async function importMap(body: string): Promise<string> {
     type ImportMapShape = {
       imports?: Record<string, string>;
       scopes?: Record<string, Record<string, string>>;
@@ -651,16 +617,21 @@ async function transformHtmlBundle(
     } catch {
       parsed = null;
     }
-    if (!parsed || typeof parsed !== 'object') continue;
+    if (!parsed || typeof parsed !== 'object') return body;
     const map = parsed;
+    if (map.integrity != null && (typeof map.integrity !== 'object' || Array.isArray(map.integrity))) {
+      throw invalidRequest('Invalid import map integrity entries.');
+    }
     let changed = false;
     const replaceEntries = async (entries: Record<string, string> | undefined): Promise<void> => {
-      if (!entries) return;
+      if (!entries || typeof entries !== 'object' || Array.isArray(entries)) return;
       for (const [specifier, target] of Object.entries(entries)) {
         if (typeof target !== 'string' || !target.startsWith('/vendor/')) continue;
         const entry = await vendorJsFile(ctx, target);
+        ctx.budget.charge(entry.url.length * 2 + entry.sri.length + 16);
         entries[specifier] = entry.url;
-        map.integrity = { ...(map.integrity ?? {}), [entry.url]: entry.sri };
+        map.integrity ??= {};
+        map.integrity[entry.url] = entry.sri;
         changed = true;
       }
     };
@@ -668,52 +639,52 @@ async function transformHtmlBundle(
     for (const scope of Object.values(map.scopes ?? {})) {
       if (scope && typeof scope === 'object') await replaceEntries(scope);
     }
-    if (changed) html = html.replace(match[0], () => `<script${match[1] ?? ''}>${escapeScriptBody(JSON.stringify(map))}</script>`);
+    return changed ? escapeScriptBody(JSON.stringify(map)) : body;
   }
 
-  for (const match of [...html.matchAll(/<script\b([^>]*)>([\s\S]*?)<\/script\s*>/gi)]) {
-    const tag = match[0];
-    const attrs = match[1] ?? '';
-    const src = attrValue(attrs, 'src');
-    if (!src || !src.startsWith('/vendor/')) continue;
-    const entry = await vendorJsFile(ctx, src);
-    const raw = await ctx.vendor.require(src);
-    const text = stripSourceMapComments(raw.toString('utf8'));
-    const isModule = /\btype\s*=\s*(?:"module"|'module'|module)/i.test(attrs);
-    for (const spec of scanImportedSpecifiers(text)) {
-      if (Object.hasOwn(VENDOR_IMPORT_MAP, spec)) collectedSpecifiers.add(spec);
+  // Consume script bodies separately so markup/URL rewriting never touches JavaScript or
+  // generated import maps. Append once in source order rather than rescanning expanded HTML.
+  const tags = /<!--[\s\S]*?(?:-->|$)|<(script|link|img|source|video|audio)(?=[\s/>])(?:[^<>"']|"[^"]*"|'[^']*')*>/gi;
+  const scriptEnd = /<\/script\s*>/gi;
+  let html = '';
+  let cursor = 0;
+  let match: RegExpExecArray | null;
+  while ((match = tags.exec(entry))) {
+    html += processDocumentText(entry.slice(cursor, match.index), assets, ctx.budget);
+    cursor = tags.lastIndex;
+    const name = match[1]?.toLowerCase();
+    let tag = match[0];
+    const src = attrValue(tag, 'src');
+    const href = isStylesheetLink(tag) ? attrValue(tag, 'href') : undefined;
+    if (name === 'script' && src?.startsWith('/vendor/')) {
+      const vendor = await vendorJsFile(ctx, src);
+      const key = src.slice(1);
+      if (!sizes.has(key)) {
+        collectImports(ctx.files[key]!, collectedSpecifiers);
+        sizes.set(key, Buffer.byteLength(ctx.files[key]!));
+      }
+      ctx.budget.charge(vendor.url.length + vendor.sri.length + 48);
+      tag = tag.replace(/\s+(?:src|integrity|crossorigin)(?:\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+))?(?=\s|>)/gi, '')
+        .replace(/>$/, ` src="${vendor.url}" integrity="${vendor.sri}" crossorigin="anonymous">`);
+    } else if (href?.startsWith('/vendor/') && !sizes.has(href.slice(1))) {
+      const raw = await ctx.vendor.require(href);
+      const css = await inlineFontSources(stripSourceMapComments(raw.toString('utf8')), ctx.vendor);
+      ctx.files[href.slice(1)] = css;
+      sizes.set(href.slice(1), Buffer.byteLength(css));
     }
-    const replacement = `<script${isModule ? ' type="module"' : ''} src="${escapeHtmlAttribute(entry.url)}" integrity="${escapeHtmlAttribute(entry.sri)}" crossorigin="anonymous" data-curio-vendor="${escapeHtmlAttribute(src.slice('/vendor/'.length))}" data-curio-sri="${escapeHtmlAttribute(entry.sri)}"></script>`;
-    html = html.replace(tag, () => replacement);
+    chargeReference(src ?? href ?? attrValue(tag, 'poster'));
+    html += processDocumentText(tag, assets, ctx.budget);
+    if (name !== 'script') continue;
+    scriptEnd.lastIndex = cursor;
+    const end = scriptEnd.exec(entry);
+    const body = entry.slice(cursor, end?.index ?? entry.length);
+    const type = attrValue(tag, 'type')?.toLowerCase();
+    if (type === 'module' && !src) collectImports(body, collectedSpecifiers);
+    html += type === 'importmap' ? await importMap(body) : processScriptText(body, assets, ctx.budget);
+    html += end?.[0] ?? '';
+    cursor = tags.lastIndex = end ? scriptEnd.lastIndex : entry.length;
   }
-  for (const match of [...html.matchAll(/<link\b[^>]*>/gi)]) {
-    const link = match[0];
-    if (!isStylesheetLink(link)) continue;
-    const href = attrValue(link, 'href');
-    if (!href || !href.startsWith('/vendor/') || href === '/vendor/tailwind-browser.js') continue;
-    const raw = await ctx.vendor.require(href);
-    const processed = await inlineFontSources(processDocumentText(stripSourceMapComments(raw.toString('utf8')), assets), ctx.vendor);
-    const sri = sriFor(ctx.manifest, href, raw);
-    const replacement = `<style data-curio-vendor="${escapeHtmlAttribute(href.slice('/vendor/'.length))}" data-curio-sri="${escapeHtmlAttribute(sri)}">${escapeStyleBody(processed)}</style>`;
-    html = html.replace(link, () => replacement);
-  }
-
-  // Collect bare imports from inline module scripts so the offline import map can resolve them.
-  for (const script of [...html.matchAll(/<script\b([^>]*)>([\s\S]*?)<\/script\s*>/gi)]) {
-    const attrs = script[1] ?? '';
-    if (!/\btype\s*=\s*(?:"module"|'module'|module)/i.test(attrs)) continue;
-    if (/\bsrc\s*=/i.test(attrs)) continue;
-    for (const spec of scanImportedSpecifiers(script[2] ?? '')) {
-      if (Object.hasOwn(VENDOR_IMPORT_MAP, spec)) collectedSpecifiers.add(spec);
-    }
-  }
-  for (const css of [...html.matchAll(/<style\b[^>]*>([\s\S]*?)<\/style\s*>/gi)]) {
-    void css;
-  }
-
-  // Uploaded assets + external URL neutralization on the final markup.
-  html = processDocumentText(html, assets);
-  return html;
+  return html + processDocumentText(entry.slice(cursor), assets, ctx.budget);
 }
 
 async function buildHtmlHtml(
@@ -723,7 +694,7 @@ async function buildHtmlHtml(
 ): Promise<string> {
   const files = snapshot.files && Object.keys(snapshot.files).length > 0 ? snapshot.files : null;
   const collectedSpecifiers = new Set<string>();
-  const entry = pickHtmlEntry(files, snapshot.content);
+  const entry = files?.['index.html'] ?? snapshot.content ?? '';
   let html = await transformHtmlBundle(entry, files, assets, ctx, collectedSpecifiers);
   const sourceText = [entry, ...Object.values(files ?? {}), snapshot.compiledJs ?? ''].join('\n');
   if (REACT_USAGE_RE.test(sourceText)) {
@@ -732,17 +703,15 @@ async function buildHtmlHtml(
   if (XYFLOW_USAGE_RE.test(sourceText)) collectedSpecifiers.add('@xyflow/react');
   if (/\bkatex\b|data-math|\\\(/i.test(sourceText)) collectedSpecifiers.add('katex');
 
-  const hasAuthoredImportMap = /<script\b[^>]*\btype\s*=\s*(?:"importmap"|'importmap'|importmap)\b/i.test(html);
+  const hasAuthoredImportMap = /<script\b[^>]*\btype\s*=\s*(?:"importmap"|'importmap'|importmap\b)/i.test(html);
   const importMap = hasAuthoredImportMap ? '' : await buildImportMap(collectedSpecifiers, ctx);
   const tailwindRaw = await ctx.vendor.read('/vendor/tailwind-browser.js');
   let tailwindHead = '';
   if (tailwindRaw) {
-    const tailwindText = stripSourceMapComments(tailwindRaw.toString('utf8'));
-    ctx.files['vendor/tailwind-browser.js'] = tailwindText;
-    const tailwindSri = sriFor(ctx.manifest, '/vendor/tailwind-browser.js', Buffer.from(tailwindText, 'utf8'), tailwindRaw);
+    const { sri: tailwindSri } = await vendorJsFile(ctx, '/vendor/tailwind-browser.js');
     tailwindHead = `<script src="${INSPECTION_ARTIFACT_ORIGIN}/vendor/tailwind-browser.js" integrity="${escapeHtmlAttribute(tailwindSri)}" crossorigin="anonymous" data-curio-vendor="tailwind-browser.js" data-curio-sri="${escapeHtmlAttribute(tailwindSri)}"></script>`;
   }
-  const reactShim = collectedSpecifiers.has('react')
+  const reactShim = !hasAuthoredImportMap && collectedSpecifiers.has('react')
     ? `<script type="module">
   import * as __reactNs from 'react';
   import * as __reactDomNs from 'react-dom';
@@ -899,7 +868,7 @@ function buildMarkdownRenderer(onMermaid: () => void) {
     if (!token) return defaultFence ? defaultFence(tokens, idx, options, env, self) : '';
     const source = token.content ?? '';
     const firstLine = source.trimStart().split('\n')[0]?.trim() ?? '';
-    if (MERMAID_DIRECTIVE_RE.test(firstLine)) {
+    if (/^mermaid\b/i.test(token.info.trim()) || MERMAID_DIRECTIVE_RE.test(firstLine)) {
       onMermaid();
       return `<div class="curio-mermaid-source" data-mermaid-source="true"><pre>${escapeHtmlText(source)}</pre></div>`;
     }
@@ -939,6 +908,7 @@ async function mermaidScript(context: RenderContext): Promise<{ head: string[]; 
   const apiName = api[1];
   const scriptBody = `${escapeScriptBody(source)}
 ;(async function () {
+  var state = document.querySelector('meta[name="curio-mermaid"]');
   try {
     var mermaid = ${apiName};
     var theme = document.documentElement.getAttribute('data-theme') === 'dark' ? 'dark' : 'neutral';
@@ -947,18 +917,19 @@ async function mermaidScript(context: RenderContext): Promise<{ head: string[]; 
     for (var i = 0; i < blocks.length; i += 1) {
       var block = blocks[i];
       var diagramSource = (block.querySelector('pre') || block).textContent || '';
-      try {
-        var rendered = await mermaid.render('curio-inspection-mermaid-' + (i + 1), diagramSource);
-        var wrapper = document.createElement('div');
-        wrapper.className = 'curio-mermaid-figure';
-        wrapper.setAttribute('data-testid', 'mermaid-figure');
-        wrapper.innerHTML = rendered.svg;
-        block.replaceWith(wrapper);
-      } catch (err) { /* keep the source block as fallback */ }
+      var rendered = await mermaid.render('curio-inspection-mermaid-' + (i + 1), diagramSource);
+      var wrapper = document.createElement('div');
+      wrapper.className = 'curio-mermaid-figure';
+      wrapper.setAttribute('data-testid', 'mermaid-figure');
+      wrapper.innerHTML = rendered.svg;
+      block.replaceWith(wrapper);
+      var svg = wrapper.querySelector(':scope > svg');
+      if (!svg || !svg.getBoundingClientRect().width || !svg.getBoundingClientRect().height) throw new Error();
     }
-  } catch (err) { /* keep source blocks */ }
+    state.content = blocks.length ? 'ready' : 'failed';
+  } catch (err) { state.content = 'failed'; }
 })();`;
-  return { head: [], render: `<script type="module">${escapeScriptBody(scriptBody)}</script>` };
+  return { head: ['<meta name="curio-mermaid" content="pending">'], render: `<script type="module">${escapeScriptBody(scriptBody)}</script>` };
 }
 
 async function buildMarkdownHtml(
@@ -971,7 +942,7 @@ async function buildMarkdownHtml(
     usedMermaid = true;
   });
   const rendered = renderer.render(stripHtmlComments(snapshot.content ?? '')) as string;
-  const content = processDocumentText(rendered, assets);
+  const content = processDocumentText(rendered, assets, context.budget);
   let mermaidHead: string[] = [];
   let mermaidRender = '';
   if (usedMermaid) {
@@ -999,7 +970,7 @@ function slideCss(): string {
   return `<style>
   html, body { width: 100%; height: 100%; overflow-x: hidden; }
   body { margin: 0; background: #0d1b2a; color: #f8fafc; }
-  .curio-slide-host { width: 100%; display: flex; justify-content: center; align-items: flex-start; padding: 0; }
+  .curio-slide-host { margin: 0 auto; overflow: hidden; padding: 0; }
   .curio-slide { position: relative; width: 960px; height: 540px; box-sizing: border-box; overflow: hidden; background: #10243a; color: #f8fafc; transform-origin: top left; flex: none; }
   .curio-slide.is-cover { background: linear-gradient(135deg, #0d1b2a 0%, #16324f 100%); }
   .curio-slide__frame { position: absolute; inset: 0; padding: 56px 64px; box-sizing: border-box; overflow: hidden; }
@@ -1027,12 +998,13 @@ function slideFitScript(): string {
       var host = hosts[i];
       var slide = host.querySelector('.curio-slide');
       if (!slide) continue;
-      var width = host.clientWidth || window.innerWidth || 960;
+      var width = host.parentElement.clientWidth || window.innerWidth || 960;
       var height = window.innerHeight || 540;
       var scale = Math.min(width / 960, height / 540);
       if (!isFinite(scale) || scale <= 0) scale = 1;
       slide.style.transform = 'scale(' + scale + ')';
-      host.style.height = Math.round(540 * scale) + 'px';
+      host.style.width = (960 * scale) + 'px';
+      host.style.height = (540 * scale) + 'px';
     }
   }
   window.addEventListener('resize', fit);
@@ -1045,7 +1017,7 @@ function slideFitScript(): string {
 function buildSlidesHtml(
   snapshot: ResolvedInspectionSnapshot,
   assets: Record<string, InspectAsset>,
-  context: { theme: InspectTheme; offerEphemeralStorage: boolean; slide?: number | undefined },
+  context: { theme: InspectTheme; offerEphemeralStorage: boolean; budget: RenderBudget; slide?: number | undefined },
 ): string {
   const slides = splitSlides(snapshot.content ?? '');
   const selected = context.slide;
@@ -1061,7 +1033,7 @@ function buildSlidesHtml(
     .filter((slide) => selected === undefined || slide.index === selected)
     .map((slide) => {
       // `slide.markdown` is the body with speaker notes removed by shared `splitSlides`.
-      const inner = processDocumentText(renderer.render(stripHtmlComments(slide.markdown)) as string, assets);
+      const inner = processDocumentText(renderer.render(stripHtmlComments(slide.markdown)) as string, assets, context.budget);
       return `<div class="curio-slide-host" data-slide-host="${slide.index}">
   <section class="curio-slide${slide.index === 1 ? ' is-cover' : ''}" id="slide-${slide.index}" data-slide-index="${slide.index}" aria-label="Slide ${slide.index}">
     <div class="curio-slide__frame"><div class="curio-slide__content">${inner}</div></div>
@@ -1103,7 +1075,7 @@ async function buildMermaidHtml(
       .curio-mermaid-figure { max-width: 100%; }
       .curio-mermaid-figure svg { max-width: 100%; height: auto; }
     </style>
-    <div class="curio-mermaid-source" data-mermaid-source="true" data-testid="mermaid-figure"><pre>${escapedSource}</pre></div>
+    <div hidden class="curio-mermaid-source" data-mermaid-source="true"><pre>${escapedSource}</pre></div>
     ${mermaid.render}`,
   });
 }
@@ -1193,16 +1165,10 @@ function buildExcalidrawHtml(
   snapshot: ResolvedInspectionSnapshot,
   context: { theme: InspectTheme; offerEphemeralStorage: boolean },
 ): string {
-  let parsed: { elements?: Array<Record<string, unknown>>; appState?: Record<string, unknown> } = {};
-  try {
-    parsed = JSON.parse(snapshot.content ?? '{}') as typeof parsed;
-  } catch {
-    parsed = {};
-  }
-  const elements = Array.isArray(parsed.elements) ? parsed.elements.slice(0, 5000) : [];
-  const nums = elements.flatMap((element) => [element.x, element.y, element.width, element.height]).filter((v): v is number => typeof v === 'number' && Number.isFinite(v));
-  const minX = nums.length > 0 ? Math.min(...elements.map((e) => Number(e.x) || 0)) : 0;
-  const minY = nums.length > 0 ? Math.min(...elements.map((e) => Number(e.y) || 0)) : 0;
+  const elements = inspectionSceneElements(snapshot.content ?? '');
+  if (!elements) throw unprocessable('unsupported', 'Invalid or unsupported offline Excalidraw scene.');
+  const minX = elements.length ? Math.min(...elements.map((e) => Number(e.x))) : 0;
+  const minY = elements.length ? Math.min(...elements.map((e) => Number(e.y))) : 0;
   const maxX = Math.max(minX + 640, ...elements.map((e) => (Number(e.x) || 0) + (Number(e.width) || 0)));
   const maxY = Math.max(minY + 480, ...elements.map((e) => (Number(e.y) || 0) + (Number(e.height) || 0)));
   const width = Math.max(1, Math.min(maxX - minX, 10000));
@@ -1215,14 +1181,14 @@ function buildExcalidrawHtml(
     const h = Math.max(0, Number(element.height) || 0);
     const stroke = escapeHtmlAttribute(String(element.strokeColor ?? '#1e293b'));
     const fill = escapeHtmlAttribute(String(element.backgroundColor ?? 'transparent'));
-    if (type === 'rectangle' || type === 'diamond') {
-      return `<rect x="${x}" y="${y}" width="${w}" height="${h}" fill="${fill}" stroke="${stroke}" stroke-width="2"${type === 'diamond' ? ` transform="rotate(45 ${x + w / 2} ${y + h / 2})"` : ''}/>`;
+    if (type === 'rectangle') {
+      return `<rect x="${x}" y="${y}" width="${w}" height="${h}" fill="${fill}" stroke="${stroke}" stroke-width="2"/>`;
+    }
+    if (type === 'diamond') {
+      return `<polygon points="${x + w / 2},${y} ${x + w},${y + h / 2} ${x + w / 2},${y + h} ${x},${y + h / 2}" fill="${fill}" stroke="${stroke}" stroke-width="2"/>`;
     }
     if (type === 'ellipse') {
       return `<ellipse cx="${x + w / 2}" cy="${y + h / 2}" rx="${w / 2}" ry="${h / 2}" fill="${fill}" stroke="${stroke}" stroke-width="2"/>`;
-    }
-    if (type === 'line' || type === 'arrow' || type === 'freedraw') {
-      return `<rect x="${Math.min(x, x + w)}" y="${Math.min(y, y + h)}" width="${Math.max(1, Math.abs(w))}" height="${Math.max(1, Math.abs(h))}" fill="none" stroke="${stroke}" stroke-width="2"/>`;
     }
     if (type === 'text') {
       return `<text x="${x}" y="${y + 16}" fill="${stroke}" font-size="16">${escapeHtmlText(String(element.text ?? '').slice(0, 2000))}</text>`;
@@ -1291,13 +1257,15 @@ async function renderForSnapshot(
   options: BuildInspectSnapshotOptions,
 ): Promise<RenderedInspectionDocument> {
   const vendorDir = options.vendorDir ?? defaultVendorDir();
+  const bundle = snapshot.type === MIME.HTML || snapshot.type === MIME.REACT;
+  const budget = new RenderBudget(bundle ? MAX_INSPECT_SOURCE_BYTES : MAX_INSPECT_RENDER_HTML_BYTES);
   const context: RenderContext = {
     theme: options.theme,
-    vendorDir,
+    budget,
     offerEphemeralStorage: snapshot.capabilities.includes('storage') && options.policy.CAP_STORAGE,
-    vendor: new InspectionVendorReader(vendorDir),
-    manifest: loadVendorManifest(vendorDir),
-    files: {},
+    vendor: new InspectionVendorReader(vendorDir, budget),
+    vendorScripts: new Map(),
+    files: Object.create(null),
     extraAssets: {},
   };
   if (![
@@ -1320,7 +1288,6 @@ async function renderForSnapshot(
       `Artifact type "${snapshot.type}" cannot be rendered for inspection.`,
     );
   }
-  const bundle = snapshot.type === MIME.HTML || snapshot.type === MIME.REACT;
   let html: string;
   switch (snapshot.type) {
     case MIME.HTML:

@@ -512,7 +512,7 @@ Inspectable types are HTML, React bundles, Markdown, slides, SVG, Mermaid, Excal
 {"source":{"kind":"artifact","artifact":"launch-deck-9a1c","version":2},"slide":3,"viewports":["desktop"]}
 ```
 
-**`curio_inspect` arguments:** (diagram draft; Mermaid renders source text offline, SVG renders sanitized)
+**`curio_inspect` arguments:** (diagram draft; Mermaid uses the vendored offline renderer, SVG is sanitized)
 
 ```json
 {"source":{"kind":"draft","type":"application/vnd.curio.mermaid","content":"graph LR; A-->B"},"viewports":["desktop"]}
@@ -520,7 +520,7 @@ Inspectable types are HTML, React bundles, Markdown, slides, SVG, Mermaid, Excal
 
 Notes and limitations:
 - HTML/React render from the pinned server-prepared snapshot with a strict CSP, local vendored assets, clean uploaded images and no external network. React requires a server-compiled snapshot, and a multi-file HTML bundle must include an `index.html` entrypoint.
-- Slides render the selected slide only (`slide` is 1-based and valid only for slide decks). Markdown/plain/code/CSV/JSON/board/SVG/Excalidraw render through Curio's bounded offline document builder; Mermaid renders its source text rather than a laid-out diagram, and Excalidraw uses a simplified SVG projection. Use a human browser review for those rendering differences.
+- Slides render the selected slide only (`slide` is 1-based and valid only for slide decks). Markdown/plain/code/CSV/JSON/board/SVG/Excalidraw render through Curio's bounded offline document builder; Mermaid requires a visible diagram from the vendored renderer (no source-text fallback). Excalidraw uses a simplified SVG projection of unrotated rectangles, ellipses, diamonds and text. Unsupported scenes (including arrows or freehand strokes) return `unavailable` without images. Review styling and unsupported scenes in the editor.
 - Declared capabilities (`storage`, `ai.complete`, `connectors`, `downloads`) are disabled in inspection; `diagnostics.capability_limitations` lists what was blocked (`storage_disabled`, `ai_disabled`, `connectors_disabled`, `downloads_disabled`, `external_network_blocked`, etc.). No artifact credentials, real capabilities, cookies or uploads reach the page.
 
 ### Viewports, themes, scrolling and accessible interactions

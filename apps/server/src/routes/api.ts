@@ -1118,8 +1118,10 @@ export function apiRoutes(deps: ApiDeps): Hono<AppEnv> {
 
   const parseInspectRequest = (raw: unknown, slug?: string) => {
     if (slug === undefined) return parseOrThrow(inspectRequestSchema.safeParse(raw));
-    const isObject = raw !== null && typeof raw === 'object' && !Array.isArray(raw);
-    if (isObject && 'source' in (raw as Record<string, unknown>)) {
+    if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) {
+      throw invalidRequest('An inspection request must be a JSON object.');
+    }
+    if ('source' in raw) {
       const parsed = parseOrThrow(inspectRequestSchema.safeParse(raw));
       if (parsed.source.kind === 'draft' || parsed.source.artifact !== slug) {
         throw invalidRequest('The inspection source must match the artifact in the request path.', {
@@ -1130,7 +1132,7 @@ export function apiRoutes(deps: ApiDeps): Hono<AppEnv> {
     }
     return parseOrThrow(
       inspectRequestSchema.safeParse({
-        ...(isObject ? (raw as Record<string, unknown>) : {}),
+        ...raw,
         source: { kind: 'artifact', artifact: slug },
       }),
     );
@@ -1138,7 +1140,9 @@ export function apiRoutes(deps: ApiDeps): Hono<AppEnv> {
 
   const runInspect = async (c: Context<AppEnv>, slug?: string) => {
     const actor = requireActor(c);
-    const raw = await c.req.json().catch(() => ({}));
+    const raw = await c.req.json<unknown>().catch(() => {
+      throw invalidRequest('An inspection request must be valid JSON.');
+    });
     const input = parseInspectRequest(raw, slug);
     const result = await inspectionService().inspect(actor, input);
     return c.json(result, 200, { 'Cache-Control': 'no-store' });

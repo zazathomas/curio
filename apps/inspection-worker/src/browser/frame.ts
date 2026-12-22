@@ -12,6 +12,7 @@ import { chromium, type Browser, type BrowserContext, type Frame, type Locator, 
 import sharp from 'sharp';
 import {
   MAX_INSPECT_IMAGE_BYTES,
+  MIME,
   resolveInspectViewport,
   type InspectCapture,
   type InspectDiagnosticEntry,
@@ -23,8 +24,10 @@ import {
   type InspectStep,
 } from '@curio/shared';
 import {
+  ARTIFACT_ENTRY_PATH,
   ARTIFACT_ORIGIN,
   INSPECTOR_URL,
+  STRICT_CSP,
   buildDocument,
   controllerPageHtml,
   DocumentBuildError,
@@ -49,6 +52,8 @@ const MAX_FRAME_SAMPLE_NODES = 5_000;
 const MAX_FRAME_TEXT_CHARS = 100_000;
 const MAX_CAPTURE_DIMENSION = 16_000;
 const MAX_FULL_PAGE_HEIGHT = 16_000;
+const MAX_STITCH_PIXELS = 64_000_000;
+const ARTIFACT_URL = ARTIFACT_ORIGIN + ARTIFACT_ENTRY_PATH;
 
 export interface RawCounts {
   console_error_count: number;
@@ -97,10 +102,8 @@ export interface SnapshotRenderRequest {
   snapshot: InspectRenderSnapshot;
   options: InspectOptions;
   deadlineAt: number;
-  /** Emit initial/step captures (primary snapshot) or only run the scenario (comparison snapshot). */
+  /** Both sides perform all captures; only the primary retains intermediate images. */
   emitCaptures: boolean;
-  /** Skip DOM diagnostics for the comparison-side replay. */
-  measureDiagnostics: boolean;
 }
 
 function now(): number {
@@ -908,12 +911,7 @@ async function runSteps(
   page: Page,
   options: InspectOptions,
   deadlineAt: number,
-  context: {
-    snapshot: InspectRenderSnapshot;
-    slide?: number | undefined;
-    emitCaptures: boolean;
-    captureBuffer: (kind: 'step', id: string | undefined, stepIndex: number, fullPage: boolean) => Promise<void>;
-  },
+  captureStep: (id: string | undefined, stepIndex: number, fullPage: boolean) => Promise<void>,
 ): Promise<void> {
   for (let index = 0; index < options.steps.length; index += 1) {
     const step: InspectStep = options.steps[index]!;
@@ -982,13 +980,12 @@ async function runSteps(
           const started = now();
           let matched = false;
           while (now() - started <= waitTimeout) {
-            const target = await locate(frame, step.locator, index, true).catch(() => null);
+            const target = await locate(frame, step.locator, index, true).catch((error: unknown) => {
+              if (error instanceof InspectionError && error.code === 'locator_not_found') return null;
+              throw error;
+            });
             if (state === 'hidden') {
-              if (!target) {
-                matched = true;
-                break;
-              }
-              if (!(await target.isVisible().catch(() => true))) {
+              if (!target || !(await target.isVisible())) {
                 matched = true;
                 break;
               }
@@ -997,11 +994,11 @@ async function runSteps(
                 matched = true;
                 break;
               }
-              if (state === 'visible' && (await target.isVisible().catch(() => false))) {
+              if (state === 'visible' && (await target.isVisible())) {
                 matched = true;
                 break;
               }
-              if (state === 'enabled' && (await target.isEnabled().catch(() => false))) {
+              if (state === 'enabled' && (await target.isEnabled({ timeout: Math.max(1, waitTimeout - (now() - started)) }))) {
                 matched = true;
                 break;
               }
@@ -1017,10 +1014,8 @@ async function runSteps(
           break;
         }
         case 'capture': {
-          if (context.emitCaptures) {
-            await settleFrame(frame, deadlineAt);
-            await context.captureBuffer('step', step.id, index, step.full_page === true);
-          }
+          await settleFrame(frame, deadlineAt);
+          await captureStep(step.id, index, step.full_page === true);
           break;
         }
         default:
@@ -1048,6 +1043,60 @@ async function metadataForImage(buffer: Buffer): Promise<{ width: number; height
   const meta = await sharp(buffer).metadata();
   if (!meta.width || !meta.height) throw new InspectionError('render_failed', 'render', 'A capture could not be decoded.');
   return { width: meta.width, height: meta.height };
+}
+
+async function scrollFrame(frame: Frame, left: number, top: number, deadlineAt: number): Promise<void> {
+  await frameEvaluate(frame, (position: ScrollToOptions) => window.scrollTo(position), deadlineAt, 1_000, {
+    left, top, behavior: 'instant',
+  });
+  await raf(frame, deadlineAt);
+}
+
+// Scroll within the original layout viewport. The last screen may overlap the preceding
+// one, so take only its bottom rows. Never resize the iframe (vh units and media queries).
+async function captureFullPage(
+  frame: Frame,
+  current: RawMeasurement,
+  options: InspectOptions,
+  deadlineAt: number,
+  screenshot: (format: 'png' | 'jpeg') => Promise<Buffer>,
+): Promise<Buffer> {
+  const viewport = resolveInspectViewport(options.viewport);
+  const height = Math.max(viewport.height, current.contentHeight);
+  const pixelHeight = Math.round(height * viewport.device_scale_factor);
+  const pixelWidth = Math.round(viewport.width * viewport.device_scale_factor);
+  if (height > MAX_FULL_PAGE_HEIGHT || pixelHeight > MAX_CAPTURE_DIMENSION || pixelWidth * pixelHeight > MAX_STITCH_PIXELS) {
+    throw new InspectionError('payload_too_large', 'budget', 'The page exceeds the image dimension or pixel bound.');
+  }
+  const slices: Array<{ input: Buffer; left: number; top: number }> = [];
+  try {
+    for (let y = 0; y < height; y += viewport.height) {
+      const top = Math.round(y * viewport.device_scale_factor);
+      const rows = Math.round(Math.min(y + viewport.height, height) * viewport.device_scale_factor) - top;
+      if (rows === 0) break;
+      const offset = Math.min(y, height - viewport.height);
+      await scrollFrame(frame, 0, offset, deadlineAt);
+      const actual = await frameEvaluate(frame, () => window.scrollY, deadlineAt);
+      if (typeof actual !== 'number' || !Number.isFinite(actual) || Math.abs(actual - offset) > 1) {
+        throw new InspectionError('render_failed', 'render', 'The page could not be scrolled to the requested slice.');
+      }
+      let input = await screenshot('png');
+      const dims = await metadataForImage(input);
+      if (dims.height !== rows || dims.width !== pixelWidth) {
+        const image = sharp(input);
+        if (dims.height > rows) image.extract({ left: 0, top: dims.height - rows, width: dims.width, height: rows });
+        // Fractional device scales can round individual viewport heights by one pixel.
+        if (dims.width !== pixelWidth || dims.height < rows) image.resize(pixelWidth, rows, { fit: 'fill' });
+        input = await image.png().toBuffer();
+      }
+      slices.push({ input, top, left: 0 });
+    }
+  } finally {
+    await scrollFrame(frame, current.scrollX, current.scrollY, deadlineAt);
+  }
+  requireBudget(deadlineAt);
+  const stitched = sharp({ create: { width: pixelWidth, height: pixelHeight, channels: 3, background: 'white' } }).composite(slices);
+  return options.capture.format === 'jpeg' ? stitched.jpeg({ quality: 82 }).toBuffer() : stitched.png().toBuffer();
 }
 
 function buildGeometry(measurement: RawMeasurement, segment?: { index: number; count: number }): InspectGeometry {
@@ -1092,7 +1141,6 @@ export async function renderSnapshot(
   };
 
   let context: BrowserContext | null = null;
-  let page: Page | null = null;
   let crashed = false;
   try {
     context = await browser.newContext({
@@ -1108,18 +1156,30 @@ export async function renderSnapshot(
       permissions: [],
     });
     const allowlist: Map<string, MemoryResource> = built.resources;
+    const loads: { controller?: Frame; artifact?: Frame; rejected: boolean } = { rejected: false };
     await context.route('**/*', async (route) => {
       const req = route.request();
       const url = req.url();
-      if (url === INSPECTOR_URL) {
-        return route.fulfill({
-          status: 200,
-          contentType: 'text/html; charset=utf-8',
-          body: controllerPageHtml(),
-          headers: { 'cache-control': 'no-store' },
-        });
+      if (req.isNavigationRequest()) {
+        const target = req.frame();
+        if (!loads.controller && target === page.mainFrame() && url === INSPECTOR_URL) {
+          loads.controller = target;
+          return route.fulfill({
+            status: 200,
+            contentType: 'text/html; charset=utf-8',
+            body: controllerPageHtml(),
+            headers: {
+              'cache-control': 'no-store',
+              'content-security-policy': `default-src 'none'; style-src 'unsafe-inline'; frame-src ${ARTIFACT_URL}`,
+            },
+          });
+        }
+        if (!loads.controller || loads.artifact || target.parentFrame() !== loads.controller || url !== ARTIFACT_URL) {
+          loads.rejected = true;
+          return route.abort();
+        }
+        loads.artifact = target;
       }
-      if (/^(?:data:|blob:|about:blank)/.test(url)) return route.continue();
       let parsed: URL;
       try {
         parsed = new URL(url);
@@ -1133,14 +1193,20 @@ export async function renderSnapshot(
         status: 200,
         contentType: resource.mime,
         body: resource.body,
-        headers: { 'cache-control': 'no-store', 'access-control-allow-origin': 'null' },
+        headers: { 'cache-control': 'no-store', 'access-control-allow-origin': 'null', 'content-security-policy': STRICT_CSP },
       });
     });
     await context.routeWebSocket('**/*', (ws) => {
       void Promise.resolve(ws.close({ code: 1008, reason: 'blocked' })).catch(() => undefined);
     });
 
-    page = await context.newPage();
+    const page = await context.newPage();
+    // Local schemes such as about:blank can commit without ever visiting the route handler.
+    // Latch departures even if the frame subsequently goes back. Hash changes stay in-document.
+    page.on('framenavigated', (target) => {
+      if (target === loads.artifact && target.url().split('#', 1)[0] !== ARTIFACT_URL) loads.rejected = true;
+      if (target === loads.controller && target.url() !== INSPECTOR_URL) loads.rejected = true;
+    });
     page.on('dialog', (dialog) => {
       void dialog.dismiss().catch(() => undefined);
     });
@@ -1188,44 +1254,35 @@ export async function renderSnapshot(
       if (remaining(deadlineAt) <= 0) throw timeoutError(deadlineAt);
       throw new InspectionError('render_failed', 'render', 'The artifact did not finish loading.');
     }
-    let frame = page.frames().find((candidate) => candidate.url().startsWith(ARTIFACT_ORIGIN));
-    if (!frame) {
-      await bounded(
-        page.waitForSelector('#artifact', { timeout: Math.min(requireBudget(deadlineAt), 2_000) }),
-        Math.min(requireBudget(deadlineAt), 2_000) + 250,
-        () => timeoutError(deadlineAt),
-      );
-      const handle = await page.$('#artifact');
-      frame = (await handle?.contentFrame()) ?? undefined;
-      if (!frame) throw new InspectionError('render_failed', 'render', 'The isolated artifact frame did not load.');
-    }
-    if (remaining(deadlineAt) > 0) {
-      await bounded(
-        frame.waitForLoadState('load', { timeout: Math.min(remaining(deadlineAt), 3_000) }).catch(() => undefined),
-        Math.min(requireBudget(deadlineAt), 3_000) + 250,
-        () => timeoutError(deadlineAt),
-      );
+    const frame = loads.artifact;
+    if (!frame) throw new InspectionError('render_failed', 'render', 'The isolated artifact frame did not load.');
+    const assertPinned = (): void => {
+      if (loads.rejected || frame.isDetached() || frame.parentFrame() !== page.mainFrame() ||
+          page.url() !== INSPECTOR_URL || frame.url().split('#', 1)[0] !== ARTIFACT_URL) {
+        throw new InspectionError('render_failed', 'render', 'The isolated frame left the pinned artifact document.');
+      }
+    };
+    assertPinned();
+    if (snapshot.type === MIME.MERMAID || (snapshot.type === MIME.MARKDOWN && built.html.includes('<meta name="curio-mermaid"'))) {
+      // One successful SVG does not mean all diagrams in a Markdown document rendered.
+      try {
+        const state = await frame.locator('meta[name="curio-mermaid"]:not([content="pending"])')
+          .getAttribute('content', { timeout: Math.min(requireBudget(deadlineAt), 3_000) });
+        if (state !== 'ready') throw new Error('Diagram rendering failed');
+        await frame.locator('.curio-mermaid-figure > svg').first().waitFor({ state: 'visible', timeout: Math.min(requireBudget(deadlineAt), 3_000) });
+      } catch {
+        requireBudget(deadlineAt);
+        throw new InspectionError('render_failed', 'render', 'The offline Mermaid diagram could not be rendered.');
+      }
     }
     await injectDeterminism(frame, options.theme, deadlineAt);
     await settleFrame(frame, deadlineAt);
 
-    let measurement = request.measureDiagnostics
-      ? await measureFrame(frame, options, deadlineAt)
-      : emptyMeasurement(options);
-    let unstable = false;
-    if (request.measureDiagnostics && remaining(deadlineAt) > 200) {
-      const before = measurement;
-      await new Promise((resolve) => setTimeout(resolve, 120));
-      const after = await measureFrame(frame, options, deadlineAt);
-      if (
-        after.contentWidth !== before.contentWidth ||
-        after.contentHeight !== before.contentHeight ||
-        after.fingerprint !== before.fingerprint
-      ) {
-        unstable = true;
-      }
-      measurement = after;
-    }
+    const before = await measureFrame(frame, options, deadlineAt);
+    await new Promise((resolve) => setTimeout(resolve, Math.min(120, requireBudget(deadlineAt))));
+    const after = await measureFrame(frame, options, deadlineAt);
+    const unstable = after.contentWidth !== before.contentWidth || after.contentHeight !== before.contentHeight ||
+      after.fingerprint !== before.fingerprint;
 
     const captures: InspectCapture[] = [];
     const usedCaptureIds = new Set<string>();
@@ -1246,68 +1303,29 @@ export async function renderSnapshot(
     const screenshotType = options.capture.format === 'jpeg' ? 'jpeg' : 'png';
     const screenshotMime = screenshotType === 'jpeg' ? 'image/jpeg' : 'image/png';
 
+    const screenshot = async (type: 'png' | 'jpeg'): Promise<Buffer> => {
+      assertPinned();
+      const buffer = await bounded(
+        page.screenshot({ type, animations: 'disabled', caret: 'hide', ...(type === 'jpeg' ? { quality: 82 } : {}) }),
+        Math.min(requireBudget(deadlineAt), 5_000),
+        () => timeoutError(deadlineAt),
+      );
+      assertPinned();
+      return buffer;
+    };
+
     const captureBuffer = async (
       kind: InspectCapture['kind'],
       id: string,
       fullPage: boolean,
       stepIndex?: number,
       segment?: { index: number; count: number },
-      geometryOverride?: RawMeasurement,
     ): Promise<void> => {
-      let buffer: Buffer;
-      let geometry: InspectGeometry;
-      if (fullPage) {
-        const current = geometryOverride ?? (await readGeometry(frame!, options, deadlineAt));
-        if (current.contentHeight > MAX_FULL_PAGE_HEIGHT) {
-          throw new InspectionError('payload_too_large', 'budget', 'The page is too tall to capture within the image bounds.', {
-            details: { reason: 'oversized', limit_bytes: MAX_INSPECT_IMAGE_BYTES },
-          });
-        }
-        const height = Math.max(current.viewportHeight, current.contentHeight);
-        const iframe = await page!.$('#artifact');
-        if (!iframe) throw new InspectionError('render_failed', 'render', 'The isolated artifact frame disappeared.');
-        await iframe.evaluate(
-          ((el: Element, h: number) => {
-            (el as HTMLElement).style.height = `${h}px`;
-          }) as any,
-          height,
-        );
-        await raf(frame!, deadlineAt);
-        try {
-          buffer = await bounded(
-            page!.screenshot({
-              type: screenshotType,
-              fullPage: true,
-              animations: 'disabled',
-              caret: 'hide',
-              ...(screenshotType === 'jpeg' ? { quality: 82 } : {}),
-            }),
-            Math.min(requireBudget(deadlineAt), 5_000),
-            () => timeoutError(deadlineAt),
-          );
-        } finally {
-          await iframe
-            .evaluate(((el: Element) => {
-              (el as HTMLElement).style.height = '100vh';
-            }) as any)
-            .catch(() => undefined);
-          await raf(frame!, deadlineAt).catch(() => undefined);
-        }
-        geometry = buildGeometry(current, segment);
-      } else {
-        const current = geometryOverride ?? (await readGeometry(frame!, options, deadlineAt));
-        geometry = buildGeometry(current, segment);
-        buffer = await bounded(
-          page!.screenshot({
-            type: screenshotType,
-            animations: 'disabled',
-            caret: 'hide',
-            ...(screenshotType === 'jpeg' ? { quality: 82 } : {}),
-          }),
-          Math.min(requireBudget(deadlineAt), 5_000),
-          () => timeoutError(deadlineAt),
-        );
-      }
+      const current = await readGeometry(frame, options, deadlineAt);
+      const geometry = buildGeometry(current, segment);
+      const buffer = fullPage
+        ? await captureFullPage(frame, current, options, deadlineAt, screenshot)
+        : await screenshot(screenshotType);
       if (buffer.byteLength > MAX_INSPECT_IMAGE_BYTES) {
         throw new InspectionError('payload_too_large', 'budget', 'A capture exceeded the image byte limit.', {
           details: { reason: 'oversized', limit_bytes: MAX_INSPECT_IMAGE_BYTES, observed_bytes: buffer.byteLength },
@@ -1323,6 +1341,7 @@ export async function renderSnapshot(
       if (dims.width > MAX_CAPTURE_DIMENSION || dims.height > MAX_CAPTURE_DIMENSION) {
         throw new InspectionError('payload_too_large', 'budget', 'A capture exceeded the image dimension bound.');
       }
+      if (!request.emitCaptures) return;
       const capture: InspectCapture = {
         id,
         kind,
@@ -1340,77 +1359,39 @@ export async function renderSnapshot(
       captures.push(capture);
     };
 
-    // Initial capture(s) for the primary snapshot.
-    if (request.emitCaptures) {
-      if (options.capture.mode === 'segmented') {
-        const count = options.capture.segments ?? 2;
-        const initial = await readGeometry(frame, options, deadlineAt);
-        const maxScroll = Math.max(0, initial.contentHeight - initial.viewportHeight);
-        const offsets: number[] = [];
-        for (let i = 0; i < count; i += 1) {
-          offsets.push(count <= 1 ? 0 : Math.round((maxScroll * i) / (count - 1)));
-        }
-        for (let i = 0; i < count; i += 1) {
-          await frame.evaluate(
-            ((offset: number) => {
-              window.scrollTo(0, offset);
-            }) as any,
-            offsets[i]!,
-          );
-          await raf(frame, deadlineAt);
-          const geom = await readGeometry(frame, options, deadlineAt);
-          await captureBuffer('segment', allocateCaptureId(`initial-segment-${i + 1}`), false, undefined, {
-            index: i + 1,
-            count,
-          }, geom);
-        }
-        await frame
-          .evaluate((() => window.scrollTo(0, 0)) as () => void)
-          .catch(() => undefined);
-        await raf(frame, deadlineAt);
-      } else {
-        const fullPage = options.capture.mode === 'full_page';
-        await captureBuffer('initial', allocateCaptureId('initial'), fullPage);
+    // Capturing can trigger scroll handlers, animation completion and asynchronous work.
+    // Exercise the same browser operations on both sides, even for discarded images.
+    if (options.capture.mode === 'segmented') {
+      const count = options.capture.segments ?? 2;
+      const initial = await readGeometry(frame, options, deadlineAt);
+      const maxScroll = Math.max(0, initial.contentHeight - initial.viewportHeight);
+      for (let i = 0; i < count; i += 1) {
+        await scrollFrame(frame, 0, Math.round((maxScroll * i) / (count - 1)), deadlineAt);
+        await captureBuffer('segment', allocateCaptureId(`initial-segment-${i + 1}`), false, undefined, {
+          index: i + 1,
+          count,
+        });
       }
+      await scrollFrame(frame, initial.scrollX, initial.scrollY, deadlineAt);
+    } else {
+      await captureBuffer('initial', allocateCaptureId('initial'), options.capture.mode === 'full_page');
     }
 
-    // The comparison side runs the identical scenario without emitting duplicate captures.
-    await runSteps(frame, page, options, deadlineAt, {
-      snapshot,
-      slide: built.slide,
-      emitCaptures: request.emitCaptures,
-      captureBuffer: async (_kind, id, stepIndex, fullPage) => {
-        const captureId = id ?? allocateCaptureId(`step-${stepIndex}`);
-        if (id !== undefined) usedCaptureIds.add(id);
-        await captureBuffer('step', captureId, fullPage, stepIndex);
-      },
+    await runSteps(frame, page, options, deadlineAt, async (id, stepIndex, fullPage) => {
+      await captureBuffer('step', id ?? allocateCaptureId(`step-${stepIndex}`), fullPage, stepIndex);
     });
 
-    // Refresh diagnostics after interactions if the scenario changed the document.
-    if (request.measureDiagnostics) {
-      await settleFrame(frame, deadlineAt);
-      measurement = await measureFrame(frame, options, deadlineAt);
-    }
-
-    const finalViewportScreenshot = await bounded(
-      page.screenshot({
-        type: screenshotType,
-        animations: 'disabled',
-        caret: 'hide',
-        ...(screenshotType === 'jpeg' ? { quality: 82 } : {}),
-      }),
-      Math.min(requireBudget(deadlineAt), 5_000),
-      () => timeoutError(deadlineAt),
-    );
+    await settleFrame(frame, deadlineAt);
+    const measurement = await measureFrame(frame, options, deadlineAt);
+    const finalViewportScreenshot = await screenshot(screenshotType);
     const finalGeometry = buildGeometry(await readGeometry(frame, options, deadlineAt));
 
     if (crashed) {
       throw new InspectionError('renderer_crashed', 'render', 'The isolated renderer crashed.');
     }
 
-    const diagnostics = request.measureDiagnostics
-      ? buildDiagnostics({ options, counts, measurement, unstable })
-      : emptyDiagnostics();
+    assertPinned();
+    const diagnostics = buildDiagnostics({ options, counts, measurement, unstable });
 
     return {
       captures,

@@ -4,12 +4,15 @@
  * recovery and guaranteed queue/process cleanup.
  */
 
+import { execFileSync } from 'node:child_process';
 import { lstat, mkdtemp, readFile, readdir, rm, stat, symlink, utimes, writeFile } from 'node:fs/promises';
+import sharp from 'sharp';
 import path from 'node:path';
 import { tmpdir } from 'node:os';
 import { afterEach, describe, expect, it } from 'vitest';
-import { MIME, inspectRenderPackageSchema, inspectResultSchema } from '@curio/shared';
-import { ensurePrivateQueueDirs, runInspectionQueue, sweepInspectionQueueDir } from '../src/queue.js';
+import { MIME, buildInspectSummary, inspectRenderPackageSchema, inspectResultSchema } from '@curio/shared';
+import { ensurePrivateQueueDirs, readBoundedPrivateFile, runInspectionQueue, sweepInspectionQueueDir } from '../src/queue.js';
+import { runInspectionChildProcess } from '../src/child.js';
 
 const SHA = 'a'.repeat(64);
 const dirs: string[] = [];
@@ -186,6 +189,87 @@ describe('inspection worker queue: validation, permissions and isolation', () =>
     }
   });
 
+  it('rejects a writerless FIFO without losing the only slot or blocking shutdown', async () => {
+    const root = await tempDir();
+    const dirs = await ensurePrivateQueueDirs(root);
+    const fifo = path.join(dirs.inbox, `${jobId(13)}.job.json`);
+    execFileSync('mkfifo', [fifo]);
+    await expect(readBoundedPrivateFile(fifo, 1024)).rejects.toMatchObject({ code: 'unsafe_path' });
+    const id = jobId(14);
+    await writeJob(dirs, id, makeJob(id));
+    const script = await writeFakeChild(root, `process.stdin.resume();process.stdout.write(${JSON.stringify(failureJson(id))});`);
+    const controller = new AbortController();
+    const running = runInspectionQueue({ root, signal: controller.signal, concurrency: 1, childEntry: script });
+    const result = path.join(dirs.outbox, `${id}.result.json`);
+    const start = Date.now();
+    while (!(await lstat(result).catch(() => null)) && Date.now() - start < 3000) {
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+    controller.abort();
+    await running;
+    expect(Date.now() - start).toBeLessThan(3500);
+    expect(await readdir(dirs.inbox)).toEqual([]);
+    expect(await readdir(dirs.outbox)).toEqual([`${id}.result.json`]);
+  });
+
+  it('fails closed if the outbox is replaced after startup, including during a job', async () => {
+    const root = await tempDir();
+    const dirs = await ensurePrivateQueueDirs(root);
+    const outside = await tempDir();
+    for (const name of ['unrelated.txt', `${jobId(15)}.result.json`]) {
+      await writeFile(path.join(outside, name), 'KEEP');
+      await utimes(path.join(outside, name), 1, 1);
+    }
+    const id = jobId(16);
+    await writeJob(dirs, id, makeJob(id));
+    const script = await writeFakeChild(root, `
+      import { renameSync, symlinkSync } from 'node:fs';
+      renameSync(${JSON.stringify(dirs.outbox)}, ${JSON.stringify(path.join(root, 'old'))});
+      symlinkSync(${JSON.stringify(outside)}, ${JSON.stringify(dirs.outbox)});
+      process.stdout.write(${JSON.stringify(failureJson(id))});
+    `);
+    await expect(runInspectionQueue({ root, once: true, childEntry: script })).rejects.toThrow(/directory changed/);
+    expect((await readdir(outside)).sort()).toEqual([`${jobId(15)}.result.json`, 'unrelated.txt']);
+    expect(await readdir(path.join(root, 'old'))).toEqual([]);
+    expect(await readdir(dirs.processing)).toEqual([]);
+  });
+
+  it('publishes no image when the child returns a schema-valid PNG with corrupt scanlines', async () => {
+    const root = await tempDir();
+    const dirs = await ensurePrivateQueueDirs(root);
+    const id = jobId(17);
+    const job = makeJob(id);
+    await writeJob(dirs, id, job);
+    const png = await sharp({ create: { width: 8, height: 8, channels: 3, background: 'red' } }).png().toBuffer();
+    png.writeUInt32BE(0, png.indexOf('IDAT') + 4);
+    expect(await sharp(png).metadata()).toMatchObject({ width: 8, height: 8 });
+    const diagnostics = {
+      entries: [], console_error_count: 0, page_error_count: 0, failed_request_count: 0, csp_violation_count: 0,
+      visible_text_chars: 0, visible_media: 0, sampled_nodes: 0, truncated: false, interactive_total: 0,
+      interactive_unnamed: 0, images_total: 0, images_without_alt: 0, lang_missing: false,
+      accessibility_hints: [], capability_limitations: [],
+    };
+    const summary = buildInspectSummary({
+      job_id: id, provenance: job.source.provenance, status: 'ok', viewport: 'desktop', theme: 'light',
+      capture_count: 1, capture_bytes: png.length, step_count: 0, elapsed_ms: 1, diagnostics,
+    });
+    const payload = inspectResultSchema.parse({
+      status: 'ok', job_id: id, elapsed_ms: 1, provenance: job.source.provenance, diagnostics, summary,
+      visual_judgment: 'required', captures: [{
+        id: 'initial', kind: 'initial', mime: 'image/png', width: 8, height: 8, viewport: 'desktop', theme: 'light',
+        byte_length: png.length, data_base64: png.toString('base64'), geometry: {
+          viewport_width: 1280, viewport_height: 800, content_width: 8, content_height: 8,
+          scroll_x: 0, scroll_y: 0, device_scale_factor: 1,
+        },
+      }],
+    });
+    const script = await writeFakeChild(root, `process.stdout.write(${JSON.stringify(JSON.stringify(payload))});`);
+    await runInspectionQueue({ root, once: true, childEntry: script });
+    const result = JSON.parse(await readFile(path.join(dirs.outbox, `${id}.result.json`), 'utf8'));
+    expect(result).toMatchObject({ status: 'unavailable', error: { code: 'worker_unavailable', details: { reason: 'invalid_payload' } } });
+    expect(result).not.toHaveProperty('captures');
+  });
+
   it('sweeps stale entries and symlinks without touching unrelated targets', async () => {
     const root = await tempDir();
     const dirs = await ensurePrivateQueueDirs(root);
@@ -197,12 +281,16 @@ describe('inspection worker queue: validation, permissions and isolation', () =>
       await writeFile(stale, '{}', { mode: 0o600 });
       await utimes(stale, old, old);
     }
+    const unrelated = path.join(dirs.outbox, 'unrelated.tmp');
+    await writeFile(unrelated, 'KEEP');
+    await utimes(unrelated, old, old);
     const link = path.join(dirs.outbox, `${jobId(6)}.result.json`);
     await symlink(outside, link);
     const swept = await sweepInspectionQueueDir(dirs.outbox, 1_000);
     expect(swept.jobs).toBe(0);
     expect(await lstat(link).catch(() => null)).toBeNull();
     expect(await readFile(outside, 'utf8')).toBe('KEEP');
+    expect(await readFile(unrelated, 'utf8')).toBe('KEEP');
     expect(await readdir(dirs.inbox)).toEqual([`${jobId(5)}.job.json`]);
   });
 });
@@ -247,6 +335,69 @@ setInterval(() => {}, 1000);
     }
     expect(await readdir(dirs.inbox)).toEqual([]);
     expect(await readdir(dirs.processing)).toEqual([]);
+  });
+
+  it.each(['timeout', 'cancel', 'crash'])('contains a detached browser-like child on %s before settling', async (mode) => {
+    const root = await tempDir();
+    const marker = path.join(root, 'pid');
+    const script = await writeFakeChild(root, `
+      import { spawn } from 'node:child_process';
+      import { writeFileSync } from 'node:fs';
+      const browser = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { detached: true, stdio: 'ignore' });
+      browser.unref();
+      writeFileSync(${JSON.stringify(marker)}, String(browser.pid));
+      ${mode === 'crash' ? 'process.exit(2);' : 'setInterval(() => {}, 1000);'}
+    `);
+    const controller = new AbortController();
+    const job = makeJob(jobId(18));
+    const pending = runInspectionChildProcess(job, { childEntry: script, signal: controller.signal, graceMs: mode === 'timeout' ? 400 : 3000 });
+    if (mode === 'cancel') {
+      const until = Date.now() + 3000;
+      while (!(await lstat(marker).catch(() => null)) && Date.now() < until) {
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      }
+      controller.abort();
+    }
+    await expect(pending).rejects.toMatchObject(mode === 'cancel' ? { cancelled: true } : {
+      code: mode === 'timeout' ? 'render_timeout' : 'renderer_crashed',
+    });
+    expect(pidAlive(Number(await readFile(marker, 'utf8')))).toBe(false);
+  });
+
+  it.each(['cancel', 'timeout'])('reaps a hung sandboxed Playwright Chromium on %s', async (mode) => {
+    const root = await tempDir();
+    const marker = path.join(root, 'browser.pid');
+    const frame = new URL('../src/browser/frame.ts', import.meta.url).href;
+    const script = await writeFakeChild(root, `
+      import childProcess from 'node:child_process';
+      import { writeFileSync } from 'node:fs';
+      let browserPid;
+      const spawn = childProcess.spawn;
+      childProcess.spawn = (...args) => {
+        const child = spawn(...args);
+        if (args[1]?.includes('--remote-debugging-pipe')) browserPid = child.pid;
+        return child;
+      };
+      const { launchInspectionChromium } = await import(${JSON.stringify(frame)});
+      const browser = await launchInspectionChromium();
+      await browser.newPage();
+      process.kill(browserPid, 'SIGSTOP');
+      writeFileSync(${JSON.stringify(marker)}, String(browserPid));
+      setInterval(() => {}, 1000);
+    `);
+    const controller = new AbortController();
+    const job = makeJob(jobId(19));
+    job.options.deadline_ms = mode === 'timeout' ? 4000 : 10000;
+    const pending = runInspectionChildProcess(job, { childEntry: script, signal: controller.signal, graceMs: 0 });
+    if (mode === 'cancel') {
+      const until = Date.now() + 8000;
+      while (!(await lstat(marker).catch(() => null)) && Date.now() < until) {
+        await new Promise((resolve) => setTimeout(resolve, 20));
+      }
+      controller.abort();
+    }
+    await expect(pending).rejects.toMatchObject(mode === 'cancel' ? { cancelled: true } : { code: 'render_timeout' });
+    expect(pidAlive(Number(await readFile(marker, 'utf8')))).toBe(false);
   });
 
   it('bounds concurrency across queued jobs and cleans each process group after completion', async () => {

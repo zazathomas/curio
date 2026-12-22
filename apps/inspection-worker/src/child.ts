@@ -14,6 +14,7 @@ import sharp from 'sharp';
 import {
   MAX_INSPECT_DEADLINE_MS,
   MAX_INSPECT_IMAGE_BYTES,
+  MAX_INSPECT_IMAGE_PIXELS,
   buildInspectSummary,
   inspectRenderPackageSchema,
   inspectResultSchema,
@@ -192,7 +193,10 @@ export async function validateInspectionResultImages(result: InspectResult): Pro
   if (result.status !== 'ok') return;
   const success = result as InspectSuccessResult;
   let totalBytes = 0;
+  let totalPixels = 0;
   for (const capture of success.captures) {
+    totalPixels += capture.width * capture.height;
+    if (totalPixels > MAX_INSPECT_IMAGE_PIXELS) throw new Error('capture pixel budget exceeded');
     totalBytes += capture.byte_length;
     if (totalBytes > MAX_INSPECT_IMAGE_BYTES) {
       throw new Error('captures exceed the total image byte limit');
@@ -201,12 +205,8 @@ export async function validateInspectionResultImages(result: InspectResult): Pro
     if (buffer.byteLength !== capture.byte_length) {
       throw new Error('capture byte_length does not match decoded base64');
     }
-    let meta: sharp.Metadata;
-    try {
-      meta = await sharp(buffer).metadata();
-    } catch {
-      throw new Error('capture image could not be decoded');
-    }
+    const image = sharp(buffer, { failOn: 'warning', limitInputPixels: capture.width * capture.height });
+    const meta = await image.metadata();
     const expectedFormat = capture.mime === 'image/png' ? 'png' : 'jpeg';
     if (meta.format !== expectedFormat) {
       throw new Error('capture encoding does not match declared MIME type');
@@ -214,6 +214,8 @@ export async function validateInspectionResultImages(result: InspectResult): Pro
     if (meta.width !== capture.width || meta.height !== capture.height) {
       throw new Error('capture dimensions do not match declared image dimensions');
     }
+    // Decode every scanline without decoder-side downsampling; retain one byte per pixel.
+    await image.timeout({ seconds: 2 }).greyscale().raw().toBuffer();
   }
 }
 
@@ -260,21 +262,26 @@ export async function parseInspectionChildResult(text: string, expectedJobId: st
   return parsed.data;
 }
 
-function killProcessGroup(pid: number | undefined, signal: NodeJS.Signals): void {
+export class InspectionCleanupFailure extends Error {}
+
+/** A kill request is not confirmation: keep the job slot until the group is gone. */
+async function terminateJobGroup(pid: number | undefined): Promise<void> {
   if (!pid || pid <= 0) return;
-  if (process.platform !== 'win32') {
+  const deadline = Date.now() + 2_000;
+  let signal: NodeJS.Signals | 0 = 'SIGKILL';
+  do {
     try {
       process.kill(-pid, signal);
-      return;
+      signal = 0;
     } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === 'ESRCH') return;
+      const code = (error as NodeJS.ErrnoException).code;
+      if (code === 'ESRCH') return;
+      // Darwin may return EPERM while the last group member is being reaped.
+      if (code !== 'EPERM') break;
     }
-  }
-  try {
-    process.kill(pid, signal);
-  } catch {
-    // Process already exited.
-  }
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  } while (Date.now() < deadline);
+  throw new InspectionCleanupFailure('Could not confirm inspection process group termination.');
 }
 
 function childEntryPath(override: string | undefined): string {
@@ -328,9 +335,17 @@ export async function runInspectionChildProcess(
     job.options.deadline_ms + Math.max(0, graceMs),
     MAX_INSPECT_DEADLINE_MS + Math.max(0, graceMs),
   );
+  if (process.platform !== 'linux' && process.platform !== 'darwin') {
+    throw new InspectionChildFailure({
+      code: 'isolation_unavailable', category: 'unavailable', message: 'Job process groups unavailable.',
+    });
+  }
+  const source = import.meta.url.endsWith('.ts');
+  const preload = new URL(source ? './browser/jobGroup.ts' : './browser/jobGroup.js', import.meta.url);
   const args = [
     `--max-old-space-size=${maxMemoryMb}`,
-    ...(isTs ? ['--import', 'tsx'] : []),
+    ...(source || isTs ? ['--import', 'tsx'] : []),
+    '--import', preload.href,
     entry,
     '--child',
   ];
@@ -338,7 +353,7 @@ export async function runInspectionChildProcess(
   const child = spawn(process.execPath, args, {
     env: childEnv(),
     stdio: ['pipe', 'pipe', 'pipe'],
-    detached: process.platform !== 'win32',
+    detached: true,
   });
 
   let settled = false;
@@ -361,7 +376,6 @@ export async function runInspectionChildProcess(
       resolve(result);
     };
     const onAbort = (): void => {
-      killProcessGroup(child.pid, 'SIGKILL');
       settleReject(
         new InspectionChildFailure(
           {
@@ -376,7 +390,6 @@ export async function runInspectionChildProcess(
       );
     };
     const timer = setTimeout(() => {
-      killProcessGroup(child.pid, 'SIGKILL');
       settleReject(
         new InspectionChildFailure({
           code: 'render_timeout',
@@ -407,7 +420,6 @@ export async function runInspectionChildProcess(
       if (settled) return;
       stdoutBytes += chunk.byteLength;
       if (stdoutBytes > MAX_INSPECTION_RESULT_BYTES) {
-        killProcessGroup(child.pid, 'SIGKILL');
         settleReject(
           new InspectionChildFailure({
             code: 'worker_unavailable',
@@ -425,7 +437,6 @@ export async function runInspectionChildProcess(
       if (stderrChars < MAX_CHILD_STDERR_CHARS) stderrChars += chunk.byteLength;
     });
     child.on('error', (error) => {
-      killProcessGroup(child.pid, 'SIGKILL');
       settleReject(
         new InspectionChildFailure({
           code: 'worker_unavailable',
@@ -436,8 +447,6 @@ export async function runInspectionChildProcess(
       );
     });
     child.on('close', (code, signal) => {
-      // Even after the child exits, kill its process group so orphaned browser descendants die.
-      killProcessGroup(child.pid, 'SIGKILL');
       if (settled) return;
       if (code !== 0) {
         settleReject(
@@ -470,7 +479,7 @@ export async function runInspectionChildProcess(
 
     child.stdin.on('error', () => undefined);
     child.stdin.end(serialized);
-  });
+  }).finally(() => terminateJobGroup(child.pid));
 }
 
 function readStdinBounded(maxBytes: number): Promise<string> {

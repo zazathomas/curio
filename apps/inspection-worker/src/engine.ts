@@ -171,7 +171,6 @@ async function runInspection(
       options: job.options,
       deadlineAt,
       emitCaptures: true,
-      measureDiagnostics: true,
     });
 
     let compareScreenshot: Buffer | null = null;
@@ -184,7 +183,6 @@ async function runInspection(
         options: job.options,
         deadlineAt,
         emitCaptures: false,
-        measureDiagnostics: false,
       });
       compareScreenshot = compare.finalViewportScreenshot;
       const thresholds = job.options.comparison ?? INSPECT_DEFAULT_COMPARISON_THRESHOLDS;
