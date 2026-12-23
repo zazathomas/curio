@@ -1,6 +1,6 @@
 import type { ReactNode } from 'react';
 import * as DropdownMenu from '@radix-ui/react-dropdown-menu';
-import { Check, Ellipsis } from 'lucide-react';
+import { Check, EllipsisVertical } from 'lucide-react';
 
 /**
  * Refined artifact workspace toolbar controls (viewer task).
@@ -88,9 +88,9 @@ export function ToolbarMenuTrigger({ label, testId }: { label: string; testId: s
         title={label}
         data-testid={testId}
         data-touch-target
-        className="btn btn-soft btn-icon workspace-toolbar__more"
+        className="btn btn-ghost btn-icon workspace-toolbar__more"
       >
-        <Ellipsis aria-hidden="true" />
+        <EllipsisVertical aria-hidden="true" />
       </button>
     </DropdownMenu.Trigger>
   );
@@ -98,7 +98,7 @@ export function ToolbarMenuTrigger({ label, testId }: { label: string; testId: s
 
 export interface ToolbarMenuEntryProps {
   label: string;
-  icon: ReactNode;
+  icon?: ReactNode;
   onSelect: () => void;
   testId?: string;
   disabled?: boolean;
@@ -117,7 +117,6 @@ export interface ToolbarMenuEntryProps {
  */
 export function ToolbarMenuEntry({
   label,
-  icon,
   onSelect,
   testId,
   disabled,
@@ -134,9 +133,6 @@ export function ToolbarMenuEntry({
       {...(testId ? { 'data-testid': testId } : {})}
       className={`workspace-menu__item${danger ? ' workspace-menu__item--danger' : ''}`}
     >
-      <span className="workspace-menu__icon" aria-hidden="true">
-        {icon}
-      </span>
       <span className="workspace-menu__label">
         {label}
         {count !== undefined && count > 0 ? ` (${count})` : ''}

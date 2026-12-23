@@ -64,9 +64,11 @@ jobs:
           node-version: 22
           cache: pnpm
       - run: pnpm install --frozen-lockfile
-      # Export subprocesses resolve the built workspace package outside Vitest.
+      # Export subprocesses resolve the built workspace package outside Vitest, and
+      # offline inspection tests require the vendored React/Tailwind/Mermaid bundles.
       - run: pnpm --filter @curio/shared build
-      # PDF exports render in headless Chromium.
+      - run: pnpm build:vendor
+      # PDF exports and visual inspection render in headless Chromium.
       - name: Cache Playwright Chromium
         id: playwright-cache
         uses: actions/cache@v4
@@ -78,6 +80,14 @@ jobs:
       - name: Install Playwright Chromium
         if: steps.playwright-cache.outputs.cache-hit != 'true'
         run: pnpm exec playwright install chromium
+      # Ubuntu 24.04's AppArmor restricts unprivileged user namespaces for binaries
+      # without a system profile (such as Playwright's cached Chromium). Permit
+      # userns so inspection-worker tests run with chromiumSandbox: true intact.
+      - name: Enable unprivileged user namespaces for Chromium sandbox
+        run: |
+          if [[ -f /proc/sys/kernel/apparmor_restrict_unprivileged_userns ]]; then
+            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          fi
       - run: pnpm test
 
   test-postgres:
