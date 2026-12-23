@@ -9,7 +9,7 @@
  */
 
 import { Hono, type Context } from 'hono';
-import { DEFAULT_TOKEN_SCOPES } from '@curio/shared';
+import { DEFAULT_TOKEN_SCOPES, chooseClientName } from '@curio/shared';
 import { WebStandardStreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js';
 import { JSONRPCMessageSchema } from '@modelcontextprotocol/sdk/types.js';
 import { isLegacyRequest } from '@modelcontextprotocol/server';
@@ -406,7 +406,7 @@ export function mcpRoutes(deps: McpDeps, options: McpRouteOptions = {}): Hono<Ap
     const effective: Actor = {
       ...actor,
       clientSessionId: requestedSession ?? null,
-      clientName: c.req.header(CLIENT_NAME_HEADER)?.slice(0, 64) ?? actor.tokenName ?? 'mcp',
+      clientName: chooseClientName([c.req.header(CLIENT_NAME_HEADER)?.slice(0, 64), actor.tokenName], 'mcp'),
     };
     const entryRef: { current?: SessionEntry } = {};
     let invalidated = false;

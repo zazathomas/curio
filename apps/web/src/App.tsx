@@ -12,6 +12,7 @@ import {
   type MeResponse,
 } from './lib/api';
 import { lazyWithPreload } from './lib/lazyWithPreload';
+import { setThumbnailOwner } from './lib/thumbnailPictures';
 import { Layout, type Branding } from './components/Layout';
 import { ToastProvider } from './components/ToastProvider';
 import { LiveAnnouncer } from './components/LiveAnnouncer';
@@ -199,6 +200,7 @@ export function App() {
         : [await sessionPromise];
       if (seq !== refreshSeqRef.current) return;
       setAuthedBootHint(Boolean(session.authenticated));
+      setThumbnailOwner(session.authenticated ? (session.user?.id ?? null) : null);
       setMe(session);
     } catch {
       if (seq !== refreshSeqRef.current) return;
@@ -235,6 +237,7 @@ export function App() {
   const onSignOut = useCallback(async () => {
     setAuthedBootHint(false);
     clearInitialGalleryPrefetch();
+    setThumbnailOwner(null);
     clearViewerDescriptorPrefetch();
     await api.logout().catch(() => undefined);
     await refresh();

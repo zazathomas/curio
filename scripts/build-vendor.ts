@@ -80,6 +80,17 @@ function reactStackEntry(): string {
   return lines.join('\n');
 }
 
+/**
+ * lucide 1.0 dropped brand icons (Github, Linkedin, ...). A single missing named import stops a
+ * whole artifact from loading, so every export that disappeared is re-exported from the last 0.x.
+ */
+function removedLucideIcons(): string {
+  const current = new Set(Object.keys(nodeRequire('lucide-react') as Record<string, unknown>));
+  const removed = Object.keys(nodeRequire('lucide-react-legacy') as Record<string, unknown>)
+    .filter((name) => IDENT.test(name) && name !== 'default' && !current.has(name));
+  return removed.length > 0 ? `export { ${removed.join(', ')} } from "lucide-react-legacy";` : '';
+}
+
 const LIBS: VendorLib[] = [
   {
     spec: 'react',
@@ -88,7 +99,12 @@ const LIBS: VendorLib[] = [
     bundleRaw: true,
     aliases: ['react-dom', 'react-dom/client', 'react/jsx-runtime', 'react/jsx-dev-runtime'],
   },
-  { spec: 'lucide-react', file: 'lucide-react.js', external: ['react', 'react/jsx-runtime'] },
+  {
+    spec: 'lucide-react',
+    file: 'lucide-react.js',
+    external: ['react', 'react/jsx-runtime'],
+    extraExports: [removedLucideIcons()],
+  },
   {
     spec: 'recharts',
     file: 'recharts.js',
@@ -96,8 +112,8 @@ const LIBS: VendorLib[] = [
   },
   { spec: 'chart.js', file: 'chart.js.js' },
   { spec: 'd3', file: 'd3.js' },
-  { spec: 'mermaid', file: 'mermaid.js' },
-  { spec: 'katex', file: 'katex.js' },
+  { spec: 'mermaid', file: 'mermaid.js', defaultExport: true },
+  { spec: 'katex', file: 'katex.js', defaultExport: true },
   {
     spec: 'highlight.js',
     file: 'highlight.js.js',

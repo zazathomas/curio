@@ -47,11 +47,14 @@ export const exportHandlers: Partial<Record<McpToolName, ToolHandler>> = {
       format: result.format,
       version: result.version,
       url: `/api/v1/artifacts/${slug}/export`,
+      // Some hosts show the model only structuredContent. Unlike a screenshot, base64 file bytes
+      // are useless to a model, so the metadata stays and says how to get the file instead.
+      delivery_note: `The file is attached to this result as an MCP resource. If your host did not save or show it, POST {"format":"${result.format}","version":${result.version}} to ${ctx.deps.config.baseUrl}/api/v1/artifacts/${slug}/export with a curio:export token, or export it from the artifact page.`,
     };
     const base64 = Buffer.from(result.body).toString('base64');
     return {
       content: [
-        { type: 'text', text: JSON.stringify(metadata, null, 2) },
+        { type: 'text', text: JSON.stringify(metadata) },
         {
           type: 'resource',
           // SAFETY: the MCP CallToolResult resource content accepts a base64 `blob`

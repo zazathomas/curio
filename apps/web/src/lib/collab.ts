@@ -172,7 +172,7 @@ export class CurioCollabProvider {
     }
     if (messageType === MESSAGE_CONTROL) {
       const raw = decoding.readVarString(decoder);
-      let control: { type?: string; reason?: string } = {};
+      let control: { type?: string; reason?: string };
       try {
         control = JSON.parse(raw) as { type?: string; reason?: string };
       } catch {
@@ -198,7 +198,7 @@ export class CurioCollabProvider {
     this.sendRaw(encoding.toUint8Array(encoder));
   }
 
-  private sendRaw(message: Uint8Array): void {
+  private sendRaw(message: Uint8Array<ArrayBuffer>): void {
     if (this.ws && this.ws.readyState === WebSocket.OPEN) {
       this.ws.send(message);
     }

@@ -1,6 +1,6 @@
 {
   "name": "@curio/shared",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "private": true,
   "type": "module",
   "main": "./dist/index.js",
@@ -57,6 +57,10 @@
     "./thumbnail": {
       "types": "./dist/thumbnail.d.ts",
       "default": "./dist/thumbnail.js"
+    },
+    "./versionPruning": {
+      "types": "./dist/versionPruning.d.ts",
+      "default": "./dist/versionPruning.js"
     }
   },
   "scripts": {
@@ -64,10 +68,8 @@
     "typecheck": "tsc --noEmit -p tsconfig.json"
   },
   "dependencies": {
-    "diff": "^8.0.2",
-    "zod": "^3.25.0"
+    "diff": "^9.0.0",
+    "zod": "^4.6.7"
   },
-  "devDependencies": {
-    "@types/diff": "^7.0.2"
-  }
+  "devDependencies": {}
 }

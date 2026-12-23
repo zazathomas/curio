@@ -164,7 +164,7 @@ export interface Artifact {
   templateCategory: string | null;
   /** 'workspace' = readable by all signed-in users/agents; 'shared' = ACL-only. */
   templateVisibility: 'workspace' | 'shared';
-  /** Per-artifact version cap (null = default 10, explicit 1..20, ceiling 20). */
+  /** Per-artifact version cap (null = default; explicit 1..ceiling). */
   maxVersions: number | null;
   currentVersion: number;
   createdAt: number;

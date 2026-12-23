@@ -373,6 +373,30 @@ function resultMeta(result: McpToolResult): Record<string, unknown> {
   return parsed;
 }
 
+function fencePayloads(
+  result: McpToolResult,
+  tag: 'inspection' | 'inspection_error',
+): Record<string, unknown>[] {
+  const open = `<untrusted_${tag}>\n`;
+  const close = `\n</untrusted_${tag}>`;
+  const payloads: Record<string, unknown>[] = [];
+  for (const block of result.content ?? []) {
+    if (block.type !== 'text' || typeof block.text !== 'string') continue;
+    if (!block.text.startsWith(open) || !block.text.endsWith(close)) continue;
+    payloads.push(JSON.parse(block.text.slice(open.length, block.text.length - close.length)) as Record<string, unknown>);
+  }
+  return payloads;
+}
+
+function inspectionDiagnosticsByJob(result: McpToolResult): Record<string, Record<string, unknown>> {
+  const byJob: Record<string, Record<string, unknown>> = {};
+  for (const payload of fencePayloads(result, 'inspection')) {
+    const jobId = typeof payload.job_id === 'string' ? payload.job_id : '';
+    if (jobId) byJob[jobId] = asRecord(payload.diagnostics);
+  }
+  return byJob;
+}
+
 interface DecodedInspectionImage {
   label: Record<string, unknown>;
   mimeType: string;
@@ -590,16 +614,18 @@ describe('visual inspection integration with real Chromium and MCP clients', () 
     expect(meta.status).toBe('ok');
     expect(meta.visual_judgment).toBe('required');
     expect(meta.capture_count).toBe(2);
-    const structured = asRecord(inspected.structuredContent);
-    expect(structured.status).toBe('ok');
-    expect(structured.visual_judgment).toBe('required');
-    expect(structured.untrusted).toBe(true);
-    const results = asArray(structured.results);
+    // Image-bearing results omit structuredContent so structured-only hosts keep the images.
+    expect(inspected.structuredContent).toBeUndefined();
+    expect(meta.untrusted).toBeUndefined();
+    const results = asArray(meta.results);
     expect(results).toHaveLength(2);
-    expect(JSON.stringify(structured)).not.toContain('data_base64');
-    expect(JSON.stringify(structured)).not.toContain('blocked.invalid');
+    expect(JSON.stringify(meta)).not.toContain('data_base64');
+    expect(JSON.stringify(meta)).not.toContain('blocked.invalid');
 
     const images = decodedImages(inspected);
+    expect(fencePayloads(inspected, 'inspection')).toHaveLength(2);
+    expect(JSON.stringify(images.map((image) => image.label))).not.toContain('data_base64');
+    expect(JSON.stringify(images.map((image) => image.label))).not.toContain('blocked.invalid');
     expect(images).toHaveLength(2);
     expect(images.map((image) => image.label.viewport_kind)).toEqual(['desktop', 'mobile']);
     for (const [index, image] of images.entries()) {
@@ -647,8 +673,9 @@ describe('visual inspection integration with real Chromium and MCP clients', () 
     const mobileGeometry = asRecord(mobile!.label.geometry);
     expect(Number(desktopGeometry.content_width)).toBeLessThanOrEqual(1280);
     expect(Number(mobileGeometry.content_width)).toBeGreaterThanOrEqual(720);
-    const desktopDiagnostics = asRecord(asRecord(results[0]).diagnostics);
-    const mobileDiagnostics = asRecord(asRecord(results[1]).diagnostics);
+    const diagnosticsByJob = inspectionDiagnosticsByJob(inspected);
+    const desktopDiagnostics = asRecord(diagnosticsByJob[String(asRecord(results[0]).job_id)]);
+    const mobileDiagnostics = asRecord(diagnosticsByJob[String(asRecord(results[1]).job_id)]);
     const hasOverflow = (diagnostics: Record<string, unknown>): boolean =>
       asArray<Record<string, unknown>>(diagnostics.entries).some(
         (entry) => entry.category === 'layout' && /overflow/i.test(String(entry.message ?? '')),
@@ -702,10 +729,11 @@ describe('visual inspection integration with real Chromium and MCP clients', () 
       compare_version: 1,
       viewports: ['desktop'],
     });
-    const compareStructured = asRecord(compared.structuredContent);
-    expect(compareStructured.status).toBe('ok');
-    expect(compareStructured.visual_judgment).toBe('required');
-    const compareResult = asRecord(asArray(compareStructured.results)[0]);
+    const compareMeta = resultMeta(compared);
+    expect(compared.structuredContent).toBeUndefined();
+    expect(compareMeta.status).toBe('ok');
+    expect(compareMeta.visual_judgment).toBe('required');
+    const compareResult = asRecord(asArray(compareMeta.results)[0]);
     expect(compareResult.status).toBe('ok');
     expect(asRecord(compareResult.provenance)).toMatchObject({
       source_kind: 'artifact',
@@ -905,7 +933,7 @@ describe('visual inspection integration with real Chromium and MCP clients', () 
       source: { kind: 'proposal', artifact: proposalSlug, proposal_id: proposalId, side: 'base' },
       viewports: ['desktop'],
     });
-    const baseResult = asRecord(asArray(asRecord(baseInspect.structuredContent).results)[0]);
+    const baseResult = asRecord(asArray(resultMeta(baseInspect).results)[0]);
     expect(baseResult.status).toBe('ok');
     expect(asRecord(baseResult.provenance)).toMatchObject({
       source_kind: 'proposal',
@@ -924,7 +952,7 @@ describe('visual inspection integration with real Chromium and MCP clients', () 
       source: { kind: 'proposal', artifact: proposalSlug, proposal_id: proposalId, side: 'staged' },
       viewports: ['desktop'],
     });
-    const stagedResult = asRecord(asArray(asRecord(stagedInspect.structuredContent).results)[0]);
+    const stagedResult = asRecord(asArray(resultMeta(stagedInspect).results)[0]);
     expect(stagedResult.status).toBe('ok');
     expect(asRecord(stagedResult.provenance)).toMatchObject({
       source_kind: 'proposal',
@@ -977,8 +1005,11 @@ describe('visual inspection integration with real Chromium and MCP clients', () 
     expect(stepImages[1]!.label).toMatchObject({ capture_id: 'after-apply', capture_kind: 'step', step_index: 2 });
     await expectPixel(stepImages[0]!, 40, 150, [29, 78, 216]);
     await expectPixel(stepImages[1]!, 40, 150, [22, 163, 74]);
-    const structuredText = JSON.stringify(interacted.structuredContent ?? {});
-    expect(structuredText).not.toContain('"ada"');
+    const outputText = (interacted.content ?? [])
+      .filter((block) => block.type === 'text')
+      .map((block) => block.text ?? '')
+      .join('\n');
+    expect(outputText).not.toContain('"ada"');
     expect(await stack.h.repo.listAudit({ action: 'artifact.inspected' })).toHaveLength(1);
     const audit = (await stack.h.repo.listAudit({ action: 'artifact.inspected' }))[0]!;
     expect(JSON.stringify(audit)).not.toContain('"ada"');

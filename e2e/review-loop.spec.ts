@@ -9,6 +9,9 @@ import { APP_ORIGIN, createArtifact, signIn } from './helpers';
 async function selectText(page: Page, phrase: string): Promise<void> {
   const selected = await page.evaluate((needle) => {
     const root = document.querySelector('.ProseMirror') ?? document.querySelector('.prose') ?? document.body;
+    // A person selects in the editor by clicking or dragging, which focuses it first; the editor
+    // discards a selection that appears while it is unfocused.
+    if (root instanceof HTMLElement && root.isContentEditable) root.focus();
     const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
     let node = walker.nextNode();
     while (node) {
@@ -58,7 +61,7 @@ test.describe('anchored comments (CO-2)', () => {
     });
 
     await page.goto(`/a/${artifact.slug}`);
-    await clickMoreItem(page, 'enter-edit-mode');
+    await page.getByTestId('enter-edit-mode').click();
     await expect(page.locator('.ProseMirror')).toContainText('billing export');
 
     await page.getByRole('button', { name: /Comments/ }).click();
@@ -92,7 +95,7 @@ test.describe('anchored comments (CO-2)', () => {
     });
 
     await page.goto(`/a/${artifact.slug}`);
-    await clickMoreItem(page, 'enter-edit-mode');
+    await page.getByTestId('enter-edit-mode').click();
     await expect(page.getByTestId('slide-counter')).toHaveText('Slide 1 / 2');
     await page.getByRole('button', { name: 'Next', exact: true }).click();
     await expect(page.getByTestId('slide-counter')).toHaveText('Slide 2 / 2');
@@ -122,7 +125,7 @@ test.describe('pending edit requests (ED-4)', () => {
     });
 
     await page.goto(`/a/${artifact.slug}`);
-    await clickMoreItem(page, 'enter-edit-mode');
+    await page.getByTestId('enter-edit-mode').click();
     await expect(page.locator('.ProseMirror')).toContainText('rollout starts');
     await selectText(page, 'rollout starts on Monday');
     await clickMoreItem(page, 'request-edit');

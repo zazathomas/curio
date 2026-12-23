@@ -1,13 +1,14 @@
 # syntax=docker/dockerfile:1
 
-# ---- builder -----------------------------------------------------------------
-FROM node:22-bookworm-slim AS builder
+# Layer order is the build's speed: dependencies change rarely and are cached, so an ordinary
+# source change only re-runs `pnpm build` and copies its output over the cached packages.
+
+# ---- manifests ---------------------------------------------------------------
+FROM node:22-bookworm-slim AS manifests
 ENV PNPM_HOME=/pnpm
 ENV PATH=$PNPM_HOME:$PATH
 RUN corepack enable
 WORKDIR /app
-
-# Install with the full lockfile first (layer cache), then build every workspace.
 COPY package.json pnpm-lock.yaml pnpm-workspace.yaml tsconfig.base.json ./
 COPY packages/shared/package.json packages/shared/
 COPY packages/curio-mcp/package.json packages/curio-mcp/
@@ -15,17 +16,33 @@ COPY apps/server/package.json apps/server/
 COPY apps/web/package.json apps/web/
 COPY apps/export-worker/package.json apps/export-worker/
 COPY apps/inspection-worker/package.json apps/inspection-worker/
-RUN pnpm install --frozen-lockfile
 
+# ---- production dependencies --------------------------------------------------
+# Built from the manifests alone, so no source change can invalidate it: the server, the sandboxed
+# export worker and the opt-in inspection worker (separate `network_mode: none` containers).
+FROM manifests AS prod-deps
+RUN pnpm --filter @curio/server --prod deploy /out \
+ && pnpm --filter @curio/export-worker --prod deploy /out/export-worker \
+ && pnpm --filter @curio/inspection-worker --prod deploy /out/inspection-worker
+
+# ---- builder -----------------------------------------------------------------
+FROM manifests AS builder
+RUN pnpm install --frozen-lockfile
 COPY . .
 RUN pnpm build
-
-# Pruned production deployments: the server (plus workspace deps and the SPA) and the
-# sandboxed export worker, which runs as a separate `network_mode: none` container.
-RUN pnpm --filter @curio/server --prod deploy /out && cp -r apps/web/dist /out/web-dist
-RUN pnpm --filter @curio/export-worker --prod deploy /out-worker
-# Opt-in offline inspection worker: queue-only, no-network deployment (separate container).
-RUN pnpm --filter @curio/inspection-worker --prod deploy /out-inspection-worker
+# Compiled output only, laid out exactly as it lands in /app. Each app has its own copy of the
+# shared package, whose real directory inside pnpm's store is resolved instead of assumed.
+RUN --mount=type=bind,from=prod-deps,source=/out,target=/prod set -eu; \
+    mkdir -p /overlay/export-worker /overlay/inspection-worker; \
+    cp -r apps/server/dist apps/server/vendor /overlay/; \
+    cp -r apps/web/dist /overlay/web-dist; \
+    cp -r apps/export-worker/dist /overlay/export-worker/; \
+    cp -r apps/inspection-worker/dist /overlay/inspection-worker/; \
+    for app in "" /export-worker /inspection-worker; do \
+      shared="$(readlink -e "/prod$app/node_modules/@curio/shared")"; \
+      mkdir -p "/overlay${shared#/prod}"; \
+      cp -r packages/shared/dist "/overlay${shared#/prod}/"; \
+    done
 
 # ---- runtime -----------------------------------------------------------------
 FROM node:22-bookworm-slim AS runtime
@@ -53,12 +70,11 @@ RUN apt-get update \
  && apt-get install -y --no-install-recommends dumb-init chromium chromium-sandbox fonts-liberation fonts-dejavu-core \
  && rm -rf /var/lib/apt/lists/*
 
-COPY --from=builder --chown=1000:1000 /out/ ./
-COPY --from=builder --chown=1000:1000 /out-worker/ /app/export-worker/
-COPY --from=builder --chown=1000:1000 /out-inspection-worker/ /app/inspection-worker/
+COPY --from=prod-deps --chown=1000:1000 /out/ ./
+COPY --from=builder --chown=1000:1000 /overlay/ ./
 COPY --chown=1000:1000 docker/healthcheck.mjs ./docker/healthcheck.mjs
 # The server resolves the SPA and shared package from the deployed layout.
-RUN mkdir -p /data/inspection-queue && chown 1000:1000 /data /data/inspection-queue
+RUN mkdir -p /data/export-queue /data/inspection-queue && chown 1000:1000 /data /data/export-queue /data/inspection-queue
 
 USER 1000:1000
 EXPOSE 3000

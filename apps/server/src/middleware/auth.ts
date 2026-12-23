@@ -18,7 +18,7 @@ import type { AppConfig } from '../config.js';
 import type { Repo } from '../db/repo.js';
 import type { AuthService } from '../services/auth.js';
 import type { IdentityService } from '../services/identity.js';
-import { normalizeScopes } from '@curio/shared';
+import { chooseClientName, normalizeScopes } from '@curio/shared';
 import type { TokenService } from '../services/tokens.js';
 import type { CurioIdentityPlugin } from '../auth/plugins/types.js';
 import { NULL_PEER, isLoopbackAddress, isTrustedPeer, type PeerInfo } from '../auth/plugins/peer.js';
@@ -144,7 +144,7 @@ export function resolveActorMiddleware(deps: ActorResolverDeps): MiddlewareHandl
             oauthClientId: token.kind === 'oauth' ? token.oauthClientId : null,
             sessionId: null,
             clientSessionId: c.req.header(MCP_SESSION_HEADER)?.slice(0, 128) ?? null,
-            clientName: c.req.header(CLIENT_NAME_HEADER)?.slice(0, 64) ?? token.name ?? 'agent',
+            clientName: chooseClientName([c.req.header(CLIENT_NAME_HEADER)?.slice(0, 64), token.name], 'agent'),
             via: 'agent',
             authSource: 'token',
             groups: [],
@@ -296,7 +296,7 @@ async function resolveViaPlugin(
       tokenName: `${plugin.name}:gateway`,
       sessionId: null,
       clientSessionId: null,
-      clientName: assertion.clientName ?? plugin.name,
+      clientName: chooseClientName([assertion.clientName], plugin.name),
       via: 'agent',
       authSource: 'plugin',
       groups: assertion.groups ?? [],
@@ -315,7 +315,7 @@ async function resolveViaPlugin(
     tokenName: null,
     sessionId: null,
     clientSessionId: null,
-    clientName: assertion.clientName ?? plugin.name,
+    clientName: chooseClientName([assertion.clientName], plugin.name),
     via: 'web',
     authSource: 'plugin',
     groups: assertion.groups ?? [],

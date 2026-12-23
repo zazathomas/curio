@@ -112,7 +112,7 @@ export class TestCollabClient {
     }
     if (messageType === 9) {
       const raw = decoding.readVarString(decoder);
-      let parsed: ControlFrame | null = null;
+      let parsed: ControlFrame | null;
       try {
         parsed = JSON.parse(raw) as ControlFrame;
       } catch {

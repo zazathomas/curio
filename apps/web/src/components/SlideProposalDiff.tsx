@@ -25,10 +25,13 @@ import { SlideThumbnail } from './viewers/SlideThumbnail';
  * reviewer already left never renders. Thumbnails are parsed and attached only up to a budget
  * and "Show more" adds a page at a time, bounding the DOM however long the deck is.
  */
-export function SlideProposalDiff({ slug, proposalId, onAvailability }: {
+export function SlideProposalDiff({ slug, proposalId, onAvailability, additions, deletions }: {
   slug: string;
   proposalId: string;
   onAvailability: (value: 'loading' | 'ready' | 'failed') => void;
+  /** Exact source additions/deletions, kept visible outside the supporting Details disclosure. */
+  additions?: number | undefined;
+  deletions?: number | undefined;
 }) {
   const [comparison, setComparison] = useState<SlideComparison | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -127,6 +130,11 @@ export function SlideProposalDiff({ slug, proposalId, onAvailability }: {
         <span>
           {tally.changed} edited · {tally.added} added · {tally.removed} removed
         </span>
+        {additions !== undefined && deletions !== undefined ? (
+          <span className="rs-compare-counts" data-testid="proposal-slide-source-counts">
+            +{additions} −{deletions}
+          </span>
+        ) : null}
       </div>
       {comparison.base.truncated || comparison.staged.truncated ? (
         <p

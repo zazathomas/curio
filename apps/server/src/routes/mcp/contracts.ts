@@ -24,9 +24,10 @@ import type { BrowserCheckService } from '../../services/browserChecks.js';
 import type { HandoffService } from '../../services/handoff.js';
 import type { InspectionService } from '../../services/inspection.js';
 import type { Logger } from '../../logger.js';
+import { CURIO_VERSION } from '../../version.js';
 
 /** Server identity reported on `initialize` (legacy) and `server/discover` (modern). */
-export const MCP_SERVER_INFO = { name: 'curio', version: '1.0.0' } as const;
+export const MCP_SERVER_INFO = { name: 'curio', version: CURIO_VERSION } as const;
 
 export interface McpDeps {
   config: AppConfig;

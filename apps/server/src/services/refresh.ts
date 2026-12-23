@@ -397,7 +397,7 @@ export class RefreshService {
             parent_version: artifact.currentVersion,
             change_note: `Data refresh (${schedule.connectorTool})`,
           },
-          { skipCapabilityGate: true, skipProposalLock: true, pruneOldestDataRefresh: true },
+          { skipCapabilityGate: true, skipProposalLock: true },
         );
         version = written.version;
       } else {

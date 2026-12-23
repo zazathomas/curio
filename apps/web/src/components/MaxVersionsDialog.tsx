@@ -1,6 +1,10 @@
 import { useEffect, useState } from 'react';
 import * as Dialog from '@radix-ui/react-dialog';
 import { AlertTriangle } from 'lucide-react';
+import {
+  ABSOLUTE_MAX_VERSIONS_PER_ARTIFACT,
+  DEFAULT_MAX_VERSIONS_PER_ARTIFACT,
+} from '@curio/shared/schemas';
 import { api, ApiError } from '../lib/api';
 import { useDialogFocusRestore } from '../lib/workspaceFocus';
 
@@ -23,9 +27,10 @@ interface TruncationWarning {
 }
 
 /**
- * Custom Radix modal for configuring per-artifact max versions (default 5, ceiling 20).
+ * Custom Radix modal for configuring per-artifact max versions.
  * When lowering the cap below the current number of stored versions, shows a clear
- * confirmation warning listing the oldest versions that will be permanently removed.
+ * confirmation warning listing the exact versions that the server's pruning rule will
+ * permanently remove, and sends that confirmed list back with the truncating call.
  */
 export function MaxVersionsDialog({
   open,
@@ -44,7 +49,8 @@ export function MaxVersionsDialog({
   // Opened from a state-driven dropdown/picker, so there is no Dialog.Trigger to restore focus to.
   const focus = useDialogFocusRestore(
     '[data-testid="open-max-versions-dialog"]',
-    '[data-testid="artifact-actions-menu"]',
+    '[data-testid="version-select-trigger"]',
+    '[data-testid="artifact-more-menu"]',
     '[data-testid="history-max-versions-button"]',
   );
 
@@ -55,17 +61,22 @@ export function MaxVersionsDialog({
     setWarning(null);
   }, [open, maxVersions]);
 
-  const submit = async (truncate: boolean): Promise<void> => {
+  const submit = async (truncate: boolean, expectedVersions?: number[]): Promise<void> => {
     const trimmed = draft.trim();
     const parsed = trimmed === '' ? null : Number(trimmed);
-    if (parsed !== null && (!Number.isInteger(parsed) || parsed < 1 || parsed > 20)) {
-      setError('Enter a whole number between 1 and 20 (or leave blank for default 5).');
+    if (parsed !== null && (!Number.isInteger(parsed) || parsed < 1 || parsed > ABSOLUTE_MAX_VERSIONS_PER_ARTIFACT)) {
+      setError(
+        `Enter a whole number between 1 and ${ABSOLUTE_MAX_VERSIONS_PER_ARTIFACT} (or leave blank for default ${DEFAULT_MAX_VERSIONS_PER_ARTIFACT}).`,
+      );
       return;
     }
     setSaving(true);
     setError(null);
     try {
-      const result = await api.setMaxVersions(slug, parsed, truncate ? { truncate: true } : {});
+      const result = await api.setMaxVersions(slug, parsed, {
+        ...(truncate ? { truncate: true } : {}),
+        ...(expectedVersions !== undefined ? { expectedVersions } : {}),
+      });
       setWarning(null);
       onUpdated(result);
       onOpenChange(false);
@@ -78,11 +89,12 @@ export function MaxVersionsDialog({
         };
         setWarning({
           targetInput: parsed,
-          targetLimit: body.target_limit ?? parsed ?? 5,
+          targetLimit: body.target_limit ?? parsed ?? DEFAULT_MAX_VERSIONS_PER_ARTIFACT,
           currentCount: body.current_count ?? currentVersionCount,
           versionsToRemove: Array.isArray(body.versions_to_remove) ? body.versions_to_remove : [],
         });
       } else {
+        setWarning(null);
         setError(err instanceof ApiError ? err.message : 'Could not update version limit.');
       }
     } finally {
@@ -109,7 +121,7 @@ export function MaxVersionsDialog({
           </Dialog.Title>
           <Dialog.Description className="mt-1.5 text-xs text-[var(--color-muted)]">
             Configure how many versions <span className="font-medium text-[var(--color-ink)]">{title}</span> retains
-            (default 5, absolute ceiling 20). Currently storing{' '}
+            (default {DEFAULT_MAX_VERSIONS_PER_ARTIFACT}, absolute ceiling {ABSOLUTE_MAX_VERSIONS_PER_ARTIFACT}). Currently storing{' '}
             <span className="font-mono text-[var(--color-ink)]">{currentVersionCount}</span> of{' '}
             <span className="font-mono text-[var(--color-ink)]">{effectiveMaxVersions}</span> max.
           </Dialog.Description>
@@ -146,7 +158,7 @@ export function MaxVersionsDialog({
                   type="button"
                   disabled={saving}
                   data-testid="max-versions-confirm-truncate"
-                  onClick={() => void submit(true)}
+                  onClick={() => void submit(true, warning.versionsToRemove)}
                   className="btn btn-danger"
                 >
                   {saving ? 'Truncating…' : 'Truncate & save'}
@@ -162,15 +174,16 @@ export function MaxVersionsDialog({
               }}
             >
               <label className="block text-xs font-medium text-[var(--color-ink)]" htmlFor="max-versions-modal-input">
-                Max versions (1–20, leave blank for default 5)
+                Max versions (1–{ABSOLUTE_MAX_VERSIONS_PER_ARTIFACT}, leave blank for default{' '}
+                {DEFAULT_MAX_VERSIONS_PER_ARTIFACT})
                 <input
                   id="max-versions-modal-input"
                   type="number"
                   min={1}
-                  max={20}
+                  max={ABSOLUTE_MAX_VERSIONS_PER_ARTIFACT}
                   value={draft}
                   onChange={(event) => setDraft(event.target.value)}
-                  placeholder="5 (default)"
+                  placeholder={`${DEFAULT_MAX_VERSIONS_PER_ARTIFACT} (default)`}
                   data-testid="max-versions-modal-input"
                   className="curio-control mt-1.5 w-full border border-[var(--color-line-strong)] bg-[var(--color-surface)] px-2.5 py-1.5 font-mono text-sm text-[var(--color-ink)]"
                 />

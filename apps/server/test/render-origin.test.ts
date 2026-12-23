@@ -59,6 +59,23 @@ describe('single-host srcdoc transport (RD-2)', () => {
   });
 });
 
+describe('gallery card documents on RENDER_ORIGIN', () => {
+  it('needs the same token and can only remove abilities', async () => {
+    harness = await createHarness({ env: { RENDER_ORIGIN, CAP_STORAGE: 'true' } });
+    const owner = await signIn(harness, 'render-thumbnail@example.com');
+    const { slug } = await createArtifact(harness, owner, { type: 'text/html', content: '<h1>Card</h1>', capabilities: ['storage'] });
+    const token = issueRenderToken(harness.config.sessionSecret, { slug, version: 1 });
+    expect((await renderFetch(harness, `/r/${slug}/v/1/not-a-token/?thumbnail=1`)).status).toBe(403);
+    const full = await (await renderFetch(harness, `/r/${slug}/v/1/${token}/`)).text();
+    const card = await renderFetch(harness, `/r/${slug}/v/1/${token}/?thumbnail=1`);
+    const html = await card.text();
+    expect(card.headers.get('content-security-policy')).toContain("connect-src 'none'");
+    expect(full).toContain('api.storage');
+    expect(html).toContain('curio:thumbnail');
+    expect(html).not.toContain('api.storage');
+  });
+});
+
 describe('RENDER_ORIGIN requires a render token (RD-5)', () => {
   it('refuses /r/* without a token, even for public artifacts and old versions', async () => {
     harness = await createHarness({ env: { RENDER_ORIGIN, POLICY_PUBLIC_LINKS: 'true' } });

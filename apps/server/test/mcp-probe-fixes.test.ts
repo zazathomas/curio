@@ -256,7 +256,7 @@ describe('Bug #3: pruned versions vs never-existed', () => {
       body: { content: '# v3\n', parent_version: 2 },
     });
 
-    // v1 was pruned by the rolling 2-version retention window.
+    // v1 was pruned past the 2-version retention window.
     const pruned = await webRequest(harness, owner, `/api/v1/artifacts/${artifact.slug}/versions/1`);
     expect(pruned.status).toBe(404);
     expect(pruned.body).toMatchObject({
@@ -266,7 +266,7 @@ describe('Bug #3: pruned versions vs never-existed', () => {
       retention_limit: 2,
     });
     expect(String((pruned.body as { message: string }).message)).toBe(
-      'Version 1 was pruned by the rolling 2-version retention window (current version is v3).',
+      'Curio keeps up to 2 versions of this artifact. Version 1 has been removed. The current version is v3.',
     );
 
     // Version that never existed still returns generic 404 not_found.

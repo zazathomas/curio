@@ -13,12 +13,14 @@ import path from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { credentialsDir } from '../src/credentials.js';
 import {
+  ALWAYS_ON_AGENT_TOOLS,
   attachSighupReload,
   probeAgentSse,
   runAgentCommand,
   type AgentCliDeps,
   type AgentPrompt,
 } from '../src/agent/cli.js';
+import { ALL_TOOLS, SCOPE, TOOL_SCOPES } from '../../shared/src/scopes.js';
 import {
   AGENT_SERVICE_LABEL,
   AGENT_SERVICE_UNIT_NAME,
@@ -150,7 +152,7 @@ describe('agent init — interactive wizard', () => {
     const prompt = new ScriptedPrompt(
       ['pi-doc', '', 'claude-ui', workdir, 'https://curio.example.com'],
       ['pi', 'claude'],
-      [true, true, true, false, false],
+      [true, true, true, false, true, false],
     );
     const out = collector();
     const code = await runAgentCommand(['init', '--config', configPath, '--cwd', dir], {
@@ -183,8 +185,18 @@ describe('agent init — interactive wizard', () => {
       timeout_ms: 600_000,
       session_max_turns: 40,
     });
-    expect(config.agents[1]).toMatchObject({ name: 'claude-ui', runner: 'claude', cwd: workdir, catch_all: false, worktree: false });
-    // Prompts: runner, handle, cwd, worktree, catch_all, add-another; then runner, handle, cwd, worktree, add-another; url.
+    expect(config.agents[1]).toMatchObject({
+      name: 'claude-ui',
+      runner: 'claude',
+      cwd: workdir,
+      catch_all: false,
+      worktree: false,
+      extra_args: ['--allowedTools', ALWAYS_ON_AGENT_TOOLS.map((tool) => `mcp__curio__${tool}`).join(',')],
+    });
+    expect(out.text).toContain(
+      `Pre-approved Curio tools for @claude-ui: ${ALWAYS_ON_AGENT_TOOLS.join(', ')}; sharing and deleting were not pre-approved.`,
+    );
+    // Prompts: runner, handle, cwd, worktree, catch_all, preapprove, add-another; then runner, handle, cwd, worktree, preapprove, add-another; url.
     expect(prompt.asked.map((entry) => entry.split(' -> ')[0])).toEqual([
       'select: Which agent CLI should run this agent?',
       'input: Handle for this agent (mentioned in comments as @<handle>)',
@@ -196,6 +208,7 @@ describe('agent init — interactive wizard', () => {
       'input: Handle for this agent (mentioned in comments as @<handle>)',
       'input: Working directory for @claude-ui',
       'confirm: Run @claude-ui in its own git worktree of ' + workdir + '? (recommended for code-editing agents)',
+      'confirm: Pre-approve the Curio tools @claude-ui needs (read, comment, create, edit; no sharing or deleting)?',
       'confirm: Add another agent?',
       'input: Curio server URL (leave empty to set it later)',
     ]);
@@ -359,6 +372,7 @@ describe('agent add / remove / list', () => {
       cwd: dir,
       model: 'claude-sonnet-4-5',
       system: 'Focus on docs.',
+      extra_args: ['--allowedTools', ALWAYS_ON_AGENT_TOOLS.map((tool) => `mcp__curio__${tool}`).join(',')],
       catch_all: false,
       worktree: true,
     });
@@ -606,22 +620,26 @@ describe('agent doctor — runner MCP configuration', () => {
     expect(code).toBe(1);
     const report = JSON.parse(out.text) as { checks: { name: string; level: string; detail: string }[] };
     const check = (name: string) => report.checks.find((entry) => entry.name === name);
-    expect(check('mcp_config:pi')).toMatchObject({ level: 'ok', detail: `${path.join(dir, '.pi', 'agent', 'mcp.json')} registers the "curio" MCP server` });
-    expect(report.checks.filter((entry) => entry.name === 'mcp_config:pi')).toHaveLength(1); // deduplicated per runner
-    expect(check('mcp_config:claude')).toMatchObject({
+    // cwd matters for pi, so both pi agents keep their own check.
+    expect(check('mcp_config:pi:pi-doc')).toMatchObject({ level: 'ok', detail: `${path.join(dir, '.pi', 'agent', 'mcp.json')} registers the "curio" MCP server` });
+    expect(check('mcp_config:pi:pi-two')).toMatchObject({ level: 'ok', detail: `${path.join(dir, '.pi', 'agent', 'mcp.json')} registers the "curio" MCP server` });
+    expect(report.checks.filter((entry) => entry.name.startsWith('mcp_config:pi:'))).toHaveLength(2);
+    expect(check('mcp_config:claude:claude-ui')).toMatchObject({
       level: 'warn',
       detail:
-        `No "curio" MCP server found in ~/.claude.json or ~/.claude/settings.json. ` +
-        `Fix: claude mcp add --transport http curio https://curio.example.com/mcp (writes ~/.claude.json or ~/.claude/settings.json)`,
+        `No "curio" MCP server found in ~/.claude.json (user scope and local projects for this cwd up to the git root), ` +
+        `${path.join(dir, '.mcp.json')}. ` +
+        `Fix: claude mcp add --transport http -s user curio https://curio.example.com/mcp (user scope in ~/.claude.json), ` +
+        `or cd ${dir} && claude mcp add --transport http curio https://curio.example.com/mcp (local scope for that cwd)`,
     });
     expect(check('mcp_config:codex')).toMatchObject({ level: 'ok', detail: `${path.join(dir, '.codex', 'config.toml')} registers the "curio" MCP server` });
-    expect(check('mcp_config:opencode')?.level).toBe('warn');
-    expect(check('mcp_config:opencode')?.detail).toContain(`Could not read ${path.join(dir, '.config', 'opencode', 'opencode.json')}.`);
-    expect(check('mcp_config:opencode')?.detail).toContain('~/.config/opencode/opencode.json');
+    expect(check('mcp_config:opencode:oc-fe')?.level).toBe('warn');
+    expect(check('mcp_config:opencode:oc-fe')?.detail).toContain(`Could not read ${path.join(dir, '.config', 'opencode', 'opencode.json')}.`);
+    expect(check('mcp_config:opencode:oc-fe')?.detail).toContain('~/.config/opencode/opencode.json');
     expect(report.checks.some((entry) => entry.name.startsWith('mcp_config:'))).toBe(true);
   });
 
-  it('finds curio in the ~/.claude/settings.json fallback and in opencode mcp.servers, and skips invalid JSON', async () => {
+  it('ignores mcpServers in ~/.claude/settings.json (Claude never reads it), finds opencode mcp.curio, and skips invalid JSON', async () => {
     const dir = await makeTempDir('curio-agent-doctor2-');
     process.env.CURIO_CONFIG_DIR = dir;
     const configPath = path.join(dir, 'agents.json');
@@ -636,23 +654,23 @@ describe('agent doctor — runner MCP configuration', () => {
     await mkdir(path.join(dir, '.claude'), { recursive: true });
     await writeJson(path.join(dir, '.claude', 'settings.json'), { mcpServers: { curio: { command: 'npx' } } });
     await mkdir(path.join(dir, '.config', 'opencode'), { recursive: true });
-    await writeJson(path.join(dir, '.config', 'opencode', 'opencode.json'), { mcp: { servers: { curio: { type: 'local' } } } });
+    await writeJson(path.join(dir, '.config', 'opencode', 'opencode.json'), { mcp: { curio: { type: 'local' } } });
 
     const out = collector();
     await runAgentCommand(['doctor', '--config', configPath, '--json'], { stdout: out.write, homeDir: dir });
     const report = JSON.parse(out.text) as { checks: { name: string; level: string; detail: string }[] };
     const check = (name: string) => report.checks.find((entry) => entry.name === name);
-    expect(check('mcp_config:claude')).toMatchObject({ level: 'ok', detail: `${path.join(dir, '.claude', 'settings.json')} registers the "curio" MCP server` });
-    expect(check('mcp_config:opencode')).toMatchObject({ level: 'ok' });
+    expect(check('mcp_config:claude:claude-ui')).toMatchObject({ level: 'warn' });
+    expect(check('mcp_config:opencode:oc-fe')).toMatchObject({ level: 'ok' });
     // Without a server URL the hint keeps the <curio-url> placeholder.
-    expect(check('mcp_config:opencode')?.detail).not.toContain('<curio-url>');
+    expect(check('mcp_config:opencode:oc-fe')?.detail).not.toContain('<curio-url>');
 
     // Both claude files present but invalid/empty: the check warns and names the unreadable file.
     await writeFile(path.join(dir, '.claude', 'settings.json'), 'null', 'utf8');
     const out2 = collector();
     await runAgentCommand(['doctor', '--config', configPath, '--json'], { stdout: out2.write, homeDir: dir });
     const report2 = JSON.parse(out2.text) as { checks: { name: string; level: string; detail: string }[] };
-    expect(report2.checks.find((entry) => entry.name === 'mcp_config:claude')).toMatchObject({
+    expect(report2.checks.find((entry) => entry.name === 'mcp_config:claude:claude-ui')).toMatchObject({
       level: 'warn',
       detail: expect.stringContaining(`Could not read ${path.join(dir, '.claude.json')}.`),
     });
@@ -1245,5 +1263,641 @@ describe('SIGHUP config hot reload', () => {
     await flushReload();
     expect(logs).toEqual([{ level: 'warn', msg: 'config_reload_unsupported' }]);
     detach();
+  });
+});
+
+function doctorOkFetch(): typeof fetch {
+  return async (input) => {
+    const url = String(input);
+    if (url.endsWith('/api/v1/me')) {
+      return new Response(
+        JSON.stringify({
+          authenticated: true,
+          user: { email: 'owner@example.com' },
+          token: { scopes: ['curio:read', 'curio:write', 'curio:comment'] },
+        }),
+        { status: 200 },
+      );
+    }
+    if (url.endsWith('/api/v1/agents')) {
+      return new Response(JSON.stringify({ agents: [] }), { status: 200 });
+    }
+    throw new Error(`Unexpected fetch ${url}`);
+  };
+}
+
+interface DoctorReportForTests {
+  ok: boolean;
+  summary?: string;
+  checks: { name: string; level: string; detail: string }[];
+}
+
+async function doctorReport(configPath: string, homeDir: string, extra: AgentCliDeps = {}): Promise<DoctorReportForTests> {
+  const out = collector();
+  await runAgentCommand(['doctor', '--config', configPath, '--json'], {
+    stdout: out.write,
+    homeDir,
+    ...extra,
+  });
+  return JSON.parse(out.text) as DoctorReportForTests;
+}
+
+describe('always-on agent pre-approval', () => {
+  it('exports only least-privilege tools backed by read, write and comment scopes', () => {
+    const expected = [
+      'curio_whoami',
+      'curio_get',
+      'curio_list',
+      'curio_versions',
+      'curio_diff',
+      'curio_comments_list',
+      'curio_proposals_list',
+      'curio_comment_add',
+      'curio_patch',
+      'curio_update',
+      'curio_create',
+      'curio_propose',
+    ];
+    expect([...ALWAYS_ON_AGENT_TOOLS]).toEqual(expected);
+    expect(new Set(ALWAYS_ON_AGENT_TOOLS).size).toBe(ALWAYS_ON_AGENT_TOOLS.length);
+    const forbidden = [
+      'curio_share',
+      'curio_revoke',
+      'curio_delete',
+      'curio_restore',
+      'curio_storage_write',
+      'curio_set_governance',
+      'curio_proposal_merge',
+      'curio_proposal_reject',
+    ];
+    const allowedScopes = [SCOPE.READ, SCOPE.WRITE, SCOPE.COMMENT, null];
+    for (const tool of ALWAYS_ON_AGENT_TOOLS) {
+      expect(ALL_TOOLS).toContain(tool);
+      expect(forbidden).not.toContain(tool);
+      expect(allowedScopes).toContain(TOOL_SCOPES[tool]);
+    }
+  });
+
+  it('writes claude --allowedTools extra_args on init and add and prints what was pre-approved', async () => {
+    const dir = await makeTempDir('curio-agent-preapprove-');
+    process.env.CURIO_CONFIG_DIR = dir;
+    const configPath = path.join(dir, 'agents.json');
+    const allowList = ALWAYS_ON_AGENT_TOOLS.map((tool) => `mcp__curio__${tool}`).join(',');
+    const out = collector();
+    expect(
+      await runAgentCommand(
+        ['init', '--config', configPath, '--url', 'https://curio.example.com', '--name', 'claude-ui', '--runner', 'claude', '--cwd', dir],
+        { stdout: out.write },
+      ),
+    ).toBe(0);
+    const config = JSON.parse(await readFile(configPath, 'utf8')) as { agents: Record<string, unknown>[] };
+    expect(config.agents[0]).toMatchObject({ extra_args: ['--allowedTools', allowList] });
+    const line = `Pre-approved Curio tools for @claude-ui: ${ALWAYS_ON_AGENT_TOOLS.join(', ')}; sharing and deleting were not pre-approved.`;
+    expect(out.text).toContain(line);
+    // Never edits other programs' config files.
+    await expect(readFile(path.join(dir, '.claude.json'))).rejects.toMatchObject({ code: 'ENOENT' });
+    await expect(readFile(path.join(dir, '.claude', 'settings.json'))).rejects.toMatchObject({ code: 'ENOENT' });
+
+    const added = collector();
+    expect(
+      await runAgentCommand(
+        ['add', '--name', 'claude-two', '--runner', 'claude', '--cwd', dir, '--config', configPath],
+        { stdout: added.write },
+      ),
+    ).toBe(0);
+    expect(added.text).toContain(
+      `Pre-approved Curio tools for @claude-two: ${ALWAYS_ON_AGENT_TOOLS.join(', ')}; sharing and deleting were not pre-approved.`,
+    );
+
+    const skipped = collector();
+    expect(
+      await runAgentCommand(
+        ['add', '--name', 'claude-three', '--runner', 'claude', '--cwd', dir, '--no-preapprove', '--config', configPath],
+        { stdout: skipped.write },
+      ),
+    ).toBe(0);
+    expect(skipped.text).not.toContain('Pre-approved Curio tools');
+    const after = JSON.parse(await readFile(configPath, 'utf8')) as { agents: Record<string, unknown>[] };
+    expect(after.agents[1]).toMatchObject({ extra_args: ['--allowedTools', allowList] });
+    expect(after.agents[2]).not.toHaveProperty('extra_args');
+  });
+
+  it('adds nothing for codex, which allows the same tools by default', async () => {
+    const dir = await makeTempDir('curio-agent-preapprove-codex-');
+    process.env.CURIO_CONFIG_DIR = dir;
+    const configPath = path.join(dir, 'agents.json');
+    const out = collector();
+    expect(
+      await runAgentCommand(
+        ['init', '--config', configPath, '--url', 'https://curio.example.com', '--name', 'codex-be', '--runner', 'codex', '--cwd', dir],
+        { stdout: out.write },
+      ),
+    ).toBe(0);
+    expect(out.text).not.toContain('Pre-approved Curio tools');
+    expect(out.text).not.toContain('approval_mode');
+    const written = JSON.parse(await readFile(configPath, 'utf8')) as { agents: Record<string, unknown>[] };
+    expect(written.agents[0]).not.toHaveProperty('extra_args');
+  });
+
+  it('interactive init asks before pre-approving (default yes) and --no-preapprove skips both prompt and extra_args', async () => {
+    const dir = await makeTempDir('curio-agent-preapprove-interactive-');
+    process.env.CURIO_CONFIG_DIR = dir;
+    const configPath = path.join(dir, 'agents.json');
+    const defaults: Array<{ question: string; defaultValue: boolean }> = [];
+    const basePrompt = new ScriptedPrompt(['claude-ui', dir], ['claude'], [false, true, true, false]);
+    const prompt: AgentPrompt = {
+      input: (question) => basePrompt.input(question),
+      select: (question) => basePrompt.select(question),
+      confirm: async (question, defaultValue) => {
+        defaults.push({ question, defaultValue });
+        return basePrompt.confirm(question);
+      },
+    };
+    const out = collector();
+    expect(
+      await runAgentCommand(['init', '--config', configPath, '--url', 'https://curio.example.com'], { stdout: out.write, prompt }),
+    ).toBe(0);
+    const preapproveQuestion = defaults.find((entry) => entry.question.startsWith('Pre-approve the Curio tools'));
+    expect(preapproveQuestion?.defaultValue).toBe(true);
+    const config = JSON.parse(await readFile(configPath, 'utf8')) as { agents: Record<string, unknown>[] };
+    expect(config.agents[0]).toMatchObject({
+      extra_args: ['--allowedTools', ALWAYS_ON_AGENT_TOOLS.map((tool) => `mcp__curio__${tool}`).join(',')],
+    });
+
+    const skippedPath = path.join(dir, 'skipped.json');
+    const skipPrompt = new ScriptedPrompt(['claude-two', dir], ['claude'], [false, true, false]);
+    const skipOut = collector();
+    expect(
+      await runAgentCommand(
+        ['init', '--config', skippedPath, '--url', 'https://curio.example.com', '--no-preapprove'],
+        { stdout: skipOut.write, prompt: skipPrompt },
+      ),
+    ).toBe(0);
+    const skippedConfig = JSON.parse(await readFile(skippedPath, 'utf8')) as { agents: Record<string, unknown>[] };
+    expect(skippedConfig.agents[0]).not.toHaveProperty('extra_args');
+    expect(skipOut.text).not.toContain('Pre-approved Curio tools');
+  });
+});
+
+describe('agent doctor — permissions:<agent>', () => {
+  it('accepts claude allow rules from extra_args in every documented flag form', async () => {
+    const dir = await makeTempDir('curio-agent-perm-claude-extra-');
+    process.env.CURIO_CONFIG_DIR = dir;
+    process.env.CURIO_TOKEN = 'curio_test_token';
+    const configPath = path.join(dir, 'agents.json');
+    const variants: Array<{ name: string; extra_args?: string[] }> = [
+      { name: 'a', extra_args: ['--allowedTools', 'mcp__curio__curio_get,mcp__curio__curio_comment_add,mcp__curio__curio_patch'] },
+      { name: 'b', extra_args: ['--allowed-tools=mcp__curio__curio_get mcp__curio__curio_comment_add,mcp__curio__curio_patch'] },
+      {
+        name: 'c',
+        extra_args: [
+          '--allowedTools',
+          'mcp__curio__curio_get',
+          '--allowedTools=mcp__curio__curio_comment_add',
+          '--allowed-tools',
+          'mcp__curio__curio_patch',
+        ],
+      },
+      { name: 'd', extra_args: ['--allowedTools', 'mcp__curio'] },
+      { name: 'e', extra_args: ['--allowedTools', 'mcp__curio__*'] },
+    ];
+    await writeValidConfig(configPath, {
+      agents: variants.map((variant) => ({
+        name: variant.name,
+        runner: 'claude',
+        bin: process.execPath,
+        cwd: dir,
+        ...(variant.name === 'a' ? { catch_all: true } : {}),
+        ...(variant.extra_args ? { extra_args: variant.extra_args } : {}),
+      })),
+    });
+    const report = await doctorReport(configPath, dir, { fetchFn: doctorOkFetch() });
+    for (const variant of variants) {
+      const check = report.checks.find((entry) => entry.name === `permissions:${variant.name}`);
+      expect(check, variant.name).toMatchObject({ level: 'ok' });
+      expect(check?.detail).toContain('curio_get, curio_comment_add, curio_patch are allowed');
+    }
+  });
+
+  it('accepts claude allow rules from all three settings files and reports --permission-mode acceptEdits as insufficient', async () => {
+    const dir = await makeTempDir('curio-agent-perm-claude-settings-');
+    process.env.CURIO_CONFIG_DIR = dir;
+    process.env.CURIO_TOKEN = 'curio_test_token';
+    const project = path.join(dir, 'project');
+    await mkdir(project, { recursive: true });
+    const configPath = path.join(dir, 'agents.json');
+    await writeValidConfig(configPath, {
+      agents: [
+        { name: 'claude-a', runner: 'claude', bin: process.execPath, cwd: project, catch_all: true },
+        { name: 'claude-b', runner: 'claude', bin: process.execPath, cwd: project },
+      ],
+    });
+
+    // 1. User settings: ~/.claude/settings.json
+    await mkdir(path.join(dir, '.claude'), { recursive: true });
+    await writeJson(path.join(dir, '.claude', 'settings.json'), {
+      permissions: { allow: ['mcp__curio__*'] },
+    });
+    let report = await doctorReport(configPath, dir, { fetchFn: doctorOkFetch() });
+    expect(report.checks.find((entry) => entry.name === 'permissions:claude-a')?.level).toBe('ok');
+
+    // 2. Project settings: <cwd>/.claude/settings.json
+    await rm(path.join(dir, '.claude', 'settings.json'));
+    await mkdir(path.join(project, '.claude'), { recursive: true });
+    await writeJson(path.join(project, '.claude', 'settings.json'), {
+      permissions: { allow: ['mcp__curio__curio_get', 'mcp__curio__curio_comment_add', 'mcp__curio__curio_patch'] },
+    });
+    report = await doctorReport(configPath, dir, { fetchFn: doctorOkFetch() });
+    expect(report.checks.find((entry) => entry.name === 'permissions:claude-a')?.level).toBe('ok');
+
+    // 3. Project-local settings: <cwd>/.claude/settings.local.json
+    await rm(path.join(project, '.claude', 'settings.json'));
+    await writeJson(path.join(project, '.claude', 'settings.local.json'), {
+      permissions: { allow: ['mcp__curio__curio_get', 'mcp__curio__curio_comment_add', 'mcp__curio__curio_patch'] },
+    });
+    report = await doctorReport(configPath, dir, { fetchFn: doctorOkFetch() });
+    expect(report.checks.find((entry) => entry.name === 'permissions:claude-b')?.level).toBe('ok');
+
+    // acceptEdits approves file edits only, never MCP tools; warn with the exact copy-paste fix.
+    await rm(path.join(project, '.claude', 'settings.local.json'));
+    const acceptEditsConfig = path.join(dir, 'accept-edits.json');
+    await writeValidConfig(acceptEditsConfig, {
+      agents: [
+        {
+          name: 'claude-c',
+          runner: 'claude',
+          bin: process.execPath,
+          cwd: project,
+          catch_all: true,
+          extra_args: ['--permission-mode', 'acceptEdits'],
+        },
+      ],
+    });
+    report = await doctorReport(acceptEditsConfig, dir, { fetchFn: doctorOkFetch() });
+    const check = report.checks.find((entry) => entry.name === 'permissions:claude-c');
+    expect(check).toMatchObject({ level: 'warn' });
+    expect(check?.detail).toContain('Permission modes (acceptEdits) do not approve Curio MCP tools.');
+    expect(check?.detail).toContain(
+      'Fix: add "extra_args": ["--allowedTools", "mcp__curio__curio_get,mcp__curio__curio_comment_add,mcp__curio__curio_patch"] to @claude-c in agents.json',
+    );
+    expect(check?.detail).not.toContain('bypassPermissions');
+  });
+
+  it.each(['*', 'mcp__*', 'mcp__curio__curio_p*'])('treats the broad deny rule %s as blocking curio_patch', async (rule) => {
+    const dir = await makeTempDir('curio-agent-deny-glob-');
+    process.env.CURIO_CONFIG_DIR = dir;
+    const configPath = path.join(dir, 'agents.json');
+    await writeValidConfig(configPath, {
+      agents: [{ name: 'claude-ui', runner: 'claude', cwd: dir, extra_args: ['--allowedTools', 'mcp__curio__*'] }],
+    });
+    await mkdir(path.join(dir, '.claude'), { recursive: true });
+    await writeJson(path.join(dir, '.claude', 'settings.json'), { permissions: { deny: [rule] } });
+    const out = collector();
+    await runAgentCommand(['doctor', '--config', configPath, '--json'], { stdout: out.write, homeDir: dir });
+    const report = JSON.parse(out.text) as { checks: { name: string; level: string; detail: string }[] };
+    const check = report.checks.find((entry) => entry.name === 'permissions:claude-ui');
+    expect(check).toMatchObject({ level: 'warn' });
+    expect(check?.detail).toContain('A deny rule wins');
+    expect(check?.detail).toContain('curio_patch');
+  });
+
+  it('lets deny rules win across settings files and extra_args, and says "could not tell" for unparseable files', async () => {
+    const dir = await makeTempDir('curio-agent-perm-claude-deny-');
+    process.env.CURIO_CONFIG_DIR = dir;
+    process.env.CURIO_TOKEN = 'curio_test_token';
+    const configPath = path.join(dir, 'agents.json');
+    await writeValidConfig(configPath, {
+      agents: [{ name: 'claude-deny', runner: 'claude', bin: process.execPath, cwd: dir, catch_all: true }],
+    });
+    await mkdir(path.join(dir, '.claude'), { recursive: true });
+    await writeJson(path.join(dir, '.claude', 'settings.json'), {
+      permissions: {
+        allow: ['mcp__curio__curio_get', 'mcp__curio__curio_comment_add', 'mcp__curio__curio_patch'],
+        deny: ['mcp__curio__curio_patch'],
+      },
+    });
+    await writeJson(configPath, {
+      url: 'https://curio.example.com',
+      keep_awake: false,
+      agents: [
+        {
+          name: 'claude-deny',
+          runner: 'claude',
+          bin: process.execPath,
+          cwd: dir,
+          catch_all: true,
+          extra_args: ['--disallowedTools', 'mcp__curio__curio_get'],
+        },
+      ],
+    });
+    let report = await doctorReport(configPath, dir, { fetchFn: doctorOkFetch() });
+    let check = report.checks.find((entry) => entry.name === 'permissions:claude-deny');
+    expect(check).toMatchObject({ level: 'warn' });
+    expect(check?.detail).toContain('Curio tools not allowed');
+    expect(check?.detail).toContain('curio_get');
+    expect(check?.detail).toContain('curio_patch');
+    expect(check?.detail).toContain('A deny rule wins');
+
+    // Unparseable settings file warns with "could not tell" instead of claiming a clean result.
+    await writeValidConfig(configPath, {
+      agents: [{ name: 'claude-broken', runner: 'claude', bin: process.execPath, cwd: dir, catch_all: true }],
+    });
+    await writeFile(path.join(dir, '.claude', 'settings.json'), '{ this is not json', 'utf8');
+    report = await doctorReport(configPath, dir, { fetchFn: doctorOkFetch() });
+    check = report.checks.find((entry) => entry.name === 'permissions:claude-broken');
+    expect(check).toMatchObject({ level: 'warn' });
+    expect(check?.detail).toContain('could not tell');
+    expect(check?.detail).toContain(path.join(dir, '.claude', 'settings.json'));
+    expect(check?.detail).toContain('Fix: add "extra_args"');
+  });
+
+  it('warns for codex only when an explicit approval mode blocks Curio tools', async () => {
+    const dir = await makeTempDir('curio-agent-perm-codex-');
+    process.env.CURIO_CONFIG_DIR = dir;
+    process.env.CURIO_TOKEN = 'curio_test_token';
+    const configPath = path.join(dir, 'agents.json');
+    await writeValidConfig(configPath, {
+      agents: [{ name: 'codex-be', runner: 'codex', bin: process.execPath, cwd: dir, catch_all: true }],
+    });
+    await mkdir(path.join(dir, '.codex'), { recursive: true });
+    const tomlPath = path.join(dir, '.codex', 'config.toml');
+    const server = '[mcp_servers.curio]\nurl = "https://curio.example.com/mcp"\n';
+    const tool = (name: string, mode: string): string => `[mcp_servers.curio.tools."${name}"]\napproval_mode = '${mode}' # note\n`;
+    const permissions = async (toml: string | null) => {
+      if (toml === null) await rm(tomlPath, { force: true });
+      else await writeFile(tomlPath, toml, 'utf8');
+      const report = await doctorReport(configPath, dir, { fetchFn: doctorOkFetch() });
+      return report.checks.find((entry) => entry.name === 'permissions:codex-be');
+    };
+
+    // Matches codex-cli 0.179: the default, `auto` and `approve` let annotated Curio tools run.
+    for (const toml of [null, server, `${server}default_tools_approval_mode = "auto"\n`, server + tool('curio_patch', 'approve')]) {
+      expect(await permissions(toml), String(toml)).toMatchObject({ level: 'ok' });
+    }
+    const writes = await permissions(`${server}default_tools_approval_mode = "writes"\n`);
+    expect(writes).toMatchObject({ level: 'warn' });
+    expect(writes?.detail).toContain('cancel: curio_comment_add, curio_patch (');
+    expect(writes?.detail).toContain('[mcp_servers.curio.tools.curio_patch]\napproval_mode = "approve"');
+    const prompt = await permissions(`${server}default_tools_approval_mode = "prompt"\n${tool('curio_get', 'approve')}`);
+    expect(prompt?.detail).toContain('cancel: curio_comment_add, curio_patch (');
+    expect((await permissions(server + tool('curio_patch', 'prompt')))?.detail).toContain('cancel: curio_patch (');
+    // Another server's settings are irrelevant.
+    expect(await permissions(`${server}[mcp_servers.other]\ndefault_tools_approval_mode = "prompt"\n`)).toMatchObject({ level: 'ok' });
+    const broken = await permissions(`this is not valid toml\n${server}`);
+    expect(broken).toMatchObject({ level: 'warn' });
+    expect(broken?.detail).toContain('could not tell');
+  });
+
+  it('fails doctor for a codex agent outside a git repository unless the check is skipped', async () => {
+    const dir = await makeTempDir('curio-agent-codex-git-');
+    process.env.CURIO_CONFIG_DIR = dir;
+    process.env.CURIO_TOKEN = 'curio_test_token';
+    const configPath = path.join(dir, 'agents.json');
+    const gitCheck = async (extra: Record<string, unknown>) => {
+      await writeValidConfig(configPath, {
+        agents: [{ name: 'codex-be', runner: 'codex', bin: process.execPath, cwd: dir, catch_all: true, ...extra }],
+      });
+      const report = await doctorReport(configPath, dir, { fetchFn: doctorOkFetch() });
+      return report.checks.find((entry) => entry.name === 'git:codex-be');
+    };
+    const failed = await gitCheck({});
+    expect(failed).toMatchObject({ level: 'error' });
+    expect(failed?.detail).toContain('"extra_args": ["--skip-git-repo-check"]');
+    expect(await gitCheck({ extra_args: ['--skip-git-repo-check'] })).toBeUndefined();
+  });
+
+  it.each([
+    ['codex', '.codex/config.toml', '[mcp_servers.curio]\nurl = "https://c.example/mcp"\nbearer_token_env_var = "CURIO_TOKEN"\n', 'error'],
+    ['codex', '.codex/config.toml', '[mcp_servers.curio]\ncommand = "npx"\nenv_vars = ["CURIO_URL", "CURIO_TOKEN"]\n', 'error'],
+    ['codex', '.codex/config.toml', '[mcp_servers.curio]\nurl = "https://c.example/mcp"\nbearer_token_env_var = "MY_TOKEN"\n[mcp_servers.x]\nbearer_token_env_var = "CURIO_TOKEN"\n', 'ok'],
+    ['claude', '.claude.json', '{"mcpServers":{"curio":{"url":"https://c.example/mcp","headers":{"Authorization":"Bearer ${CURIO_TOKEN}"}}}}', 'error'],
+    ['pi', '.pi/agent/mcp.json', '{"mcpServers":{"curio":{"command":"npx","env":{"CURIO_TOKEN":"${CURIO_TOKEN}"}}}}', 'error'],
+    ['pi', '.pi/agent/mcp.json', '{"mcpServers":{"curio":{"command":"npx","env":{"CURIO_TOKEN":"curio_literal"}}}}', 'ok'],
+    ['opencode', '.config/opencode/opencode.jsonc', '{"mcp":{"curio":{"headers":{"Authorization":"Bearer {env:CURIO_TOKEN}"}}}}', 'error'],
+  ])('checks whether %s in %s relies on the stripped CURIO_TOKEN', async (runner, file, text, level) => {
+    const dir = await makeTempDir('curio-agent-token-env-');
+    process.env.CURIO_CONFIG_DIR = dir;
+    process.env.CURIO_TOKEN = 'curio_test_token';
+    const configPath = path.join(dir, 'agents.json');
+    await writeValidConfig(configPath, { agents: [{ name: 'one', runner, bin: process.execPath, cwd: dir, catch_all: true }] });
+    await mkdir(path.dirname(path.join(dir, file)), { recursive: true });
+    await writeFile(path.join(dir, file), text, 'utf8');
+    const report = await doctorReport(configPath, dir, { fetchFn: doctorOkFetch() });
+    const check = report.checks.find((entry) => entry.name.startsWith(`mcp_config:${runner}`));
+    expect(check, check?.detail).toMatchObject({ level });
+    if (level === 'error') expect(check?.detail).toContain('passthrough_env');
+  });
+});
+
+describe('agent doctor — scoped mcp_config checks', () => {
+  it('honours claude user scope, this cwd local scope up to the git root, and <cwd>/.mcp.json', async () => {
+    const dir = await makeTempDir('curio-agent-mcp-claude-');
+    process.env.CURIO_CONFIG_DIR = dir;
+    process.env.CURIO_TOKEN = 'curio_test_token';
+    const repo = path.join(dir, 'repo');
+    const sub = path.join(repo, 'sub');
+    const other = path.join(dir, 'other');
+    await mkdir(path.join(repo, '.git'), { recursive: true });
+    await mkdir(sub, { recursive: true });
+    await mkdir(other, { recursive: true });
+    const configPath = path.join(dir, 'agents.json');
+    await writeValidConfig(configPath, {
+      agents: [{ name: 'claude-a', runner: 'claude', bin: process.execPath, cwd: sub, catch_all: true }],
+    });
+
+    // Another project in ~/.claude.json must not report a false ok.
+    await writeJson(path.join(dir, '.claude.json'), {
+      projects: { [other]: { mcpServers: { curio: { command: 'npx' } } } },
+    });
+    let report = await doctorReport(configPath, dir, { fetchFn: doctorOkFetch() });
+    let check = report.checks.find((entry) => entry.name === 'mcp_config:claude:claude-a');
+    expect(check).toMatchObject({ level: 'warn' });
+    expect(check?.detail).toContain('-s user');
+    expect(check?.detail).toContain(`cd ${sub}`);
+
+    // Local scope for a parent directory up to the git root is honoured.
+    await writeJson(path.join(dir, '.claude.json'), {
+      projects: { [repo]: { mcpServers: { curio: { command: 'npx' } } } },
+    });
+    report = await doctorReport(configPath, dir, { fetchFn: doctorOkFetch() });
+    check = report.checks.find((entry) => entry.name === 'mcp_config:claude:claude-a');
+    expect(check).toMatchObject({ level: 'ok', detail: `${path.join(dir, '.claude.json')} registers the "curio" MCP server` });
+
+    // Local scope for the exact cwd, user scope, and <cwd>/.mcp.json also count.
+    await writeJson(path.join(dir, '.claude.json'), {
+      projects: { [sub]: { mcpServers: { curio: { command: 'npx' } } } },
+    });
+    report = await doctorReport(configPath, dir, { fetchFn: doctorOkFetch() });
+    expect(report.checks.find((entry) => entry.name === 'mcp_config:claude:claude-a')?.level).toBe('ok');
+    await writeJson(path.join(dir, '.claude.json'), { mcpServers: { curio: { command: 'npx' } } });
+    report = await doctorReport(configPath, dir, { fetchFn: doctorOkFetch() });
+    expect(report.checks.find((entry) => entry.name === 'mcp_config:claude:claude-a')?.level).toBe('ok');
+    await rm(path.join(dir, '.claude.json'));
+    await writeJson(path.join(sub, '.mcp.json'), { mcpServers: { curio: { command: 'npx' } } });
+    report = await doctorReport(configPath, dir, { fetchFn: doctorOkFetch() });
+    expect(report.checks.find((entry) => entry.name === 'mcp_config:claude:claude-a')).toMatchObject({
+      level: 'ok',
+      detail: `${path.join(sub, '.mcp.json')} registers the "curio" MCP server`,
+    });
+
+    // One check per agent when cwd matters: one claude agent sees its local scope, the other does not.
+    await rm(path.join(sub, '.mcp.json'));
+    await writeJson(path.join(dir, '.claude.json'), {
+      projects: { [repo]: { mcpServers: { curio: { command: 'npx' } } } },
+    });
+    const twoAgents = path.join(dir, 'agents-two.json');
+    await writeValidConfig(twoAgents, {
+      agents: [
+        { name: 'claude-a', runner: 'claude', bin: process.execPath, cwd: sub, catch_all: true },
+        { name: 'claude-b', runner: 'claude', bin: process.execPath, cwd: other },
+      ],
+    });
+    report = await doctorReport(twoAgents, dir, { fetchFn: doctorOkFetch() });
+    expect(report.checks.find((entry) => entry.name === 'mcp_config:claude:claude-a')?.level).toBe('ok');
+    expect(report.checks.find((entry) => entry.name === 'mcp_config:claude:claude-b')?.level).toBe('warn');
+  });
+
+  it('reads opencode .json/.jsonc in home and project, tolerates comments and trailing commas inside strings, and hints mcp.curio', async () => {
+    const dir = await makeTempDir('curio-agent-mcp-opencode-');
+    process.env.CURIO_CONFIG_DIR = dir;
+    process.env.CURIO_TOKEN = 'curio_test_token';
+    const project = path.join(dir, 'project');
+    await mkdir(project, { recursive: true });
+    const configPath = path.join(dir, 'agents.json');
+    await writeValidConfig(configPath, {
+      agents: [{ name: 'oc-fe', runner: 'opencode', bin: process.execPath, cwd: project, catch_all: true }],
+    });
+    const jsonc = [
+      '{',
+      '  // comment with "quotes" and [brackets]',
+      `  "note": "keep // not a comment and ,] inside strings",`,
+      '  /* block comment */',
+      '  "mcp": {',
+      '    "curio": {',
+      '      "type": "remote",',
+      '      "url": "https://curio.example.com/mcp?a=1,}",',
+      '    },',
+      '  },',
+      '}',
+    ].join('\n');
+    await writeFile(path.join(project, 'opencode.jsonc'), jsonc, 'utf8');
+    let report = await doctorReport(configPath, dir, { fetchFn: doctorOkFetch() });
+    expect(report.checks.find((entry) => entry.name === 'mcp_config:opencode:oc-fe')).toMatchObject({
+      level: 'ok',
+      detail: `${path.join(project, 'opencode.jsonc')} registers the "curio" MCP server`,
+    });
+
+    await rm(path.join(project, 'opencode.jsonc'));
+    await mkdir(path.join(dir, '.config', 'opencode'), { recursive: true });
+    await writeFile(path.join(dir, '.config', 'opencode', 'opencode.json'), jsonc, 'utf8');
+    report = await doctorReport(configPath, dir, { fetchFn: doctorOkFetch() });
+    expect(report.checks.find((entry) => entry.name === 'mcp_config:opencode:oc-fe')).toMatchObject({
+      level: 'ok',
+      detail: `${path.join(dir, '.config', 'opencode', 'opencode.json')} registers the "curio" MCP server`,
+    });
+
+    // The old mcp.servers shape is not the real entry; the fix names mcp.curio.
+    await writeJson(path.join(dir, '.config', 'opencode', 'opencode.json'), {
+      mcp: { servers: { curio: { type: 'local' } } },
+    });
+    report = await doctorReport(configPath, dir, { fetchFn: doctorOkFetch() });
+    const missing = report.checks.find((entry) => entry.name === 'mcp_config:opencode:oc-fe');
+    expect(missing).toMatchObject({ level: 'warn' });
+    expect(missing?.detail).toContain('mcp.curio');
+    expect(missing?.detail).not.toContain('"mcp" -> "servers"');
+  });
+
+  it('accepts <cwd>/.pi/mcp.json for pi agents', async () => {
+    const dir = await makeTempDir('curio-agent-mcp-pi-project-');
+    process.env.CURIO_CONFIG_DIR = dir;
+    process.env.CURIO_TOKEN = 'curio_test_token';
+    const project = path.join(dir, 'project');
+    await mkdir(path.join(project, '.pi'), { recursive: true });
+    await writeJson(path.join(project, '.pi', 'mcp.json'), { mcpServers: { curio: { url: 'https://curio.example.com/mcp' } } });
+    const configPath = path.join(dir, 'agents.json');
+    await writeValidConfig(configPath, {
+      agents: [{ name: 'pi-doc', runner: 'pi', bin: process.execPath, cwd: project, catch_all: true }],
+    });
+    const report = await doctorReport(configPath, dir, { fetchFn: doctorOkFetch() });
+    expect(report.checks.find((entry) => entry.name === 'mcp_config:pi:pi-doc')).toMatchObject({
+      level: 'ok',
+      detail: `${path.join(project, '.pi', 'mcp.json')} registers the "curio" MCP server`,
+    });
+  });
+});
+
+describe('agent doctor — plain text summary', () => {
+  async function setupReadyDoctor(dir: string): Promise<{ configPath: string; binDir: string }> {
+    const binDir = path.join(dir, 'bin');
+    await mkdir(binDir, { recursive: true });
+    const keepAwakeBin = process.platform === 'darwin' ? 'caffeinate' : 'systemd-inhibit';
+    if (process.platform === 'darwin' || process.platform === 'linux') {
+      const file = path.join(binDir, keepAwakeBin);
+      await writeFile(file, '#!/bin/sh\nexit 0\n', 'utf8');
+      await chmod(file, 0o755);
+    }
+    const configPath = path.join(dir, 'agents.json');
+    await writeValidConfig(configPath, {
+      agents: [{ name: 'pi-doc', runner: 'pi', bin: process.execPath, cwd: dir, catch_all: true }],
+    });
+    await mkdir(path.join(dir, '.pi', 'agent'), { recursive: true });
+    await writeJson(path.join(dir, '.pi', 'agent', 'mcp.json'), { mcpServers: { curio: { url: 'https://curio.example.com/mcp' } } });
+    return { configPath, binDir };
+  }
+
+  it('ends with Ready when every check is ok and keeps the JSON shape', async () => {
+    const dir = await makeTempDir('curio-agent-doctor-summary-ready-');
+    process.env.CURIO_CONFIG_DIR = dir;
+    process.env.CURIO_TOKEN = 'curio_test_token';
+    process.env.PATH = savedPath;
+    const { configPath, binDir } = await setupReadyDoctor(dir);
+    process.env.PATH = binDir;
+
+    const out = collector();
+    const code = await runAgentCommand(['doctor', '--config', configPath], {
+      stdout: out.write,
+      homeDir: dir,
+      fetchFn: doctorOkFetch(),
+    });
+    expect(code, out.text).toBe(0);
+    expect(out.text.endsWith('Ready\n')).toBe(true);
+    expect(out.text).not.toContain('Fix these');
+
+    const report = await doctorReport(configPath, dir, { fetchFn: doctorOkFetch() });
+    expect(report.ok).toBe(true);
+    expect(report.summary).toBe('Ready');
+    expect(Array.isArray(report.checks)).toBe(true);
+  });
+
+  it('lists only warn and FAIL checks in order under Fix these N things first', async () => {
+    const dir = await makeTempDir('curio-agent-doctor-summary-fix-');
+    process.env.CURIO_CONFIG_DIR = dir;
+    delete process.env.CURIO_TOKEN;
+    process.env.PATH = savedPath;
+    const { configPath, binDir } = await setupReadyDoctor(dir);
+    process.env.PATH = binDir;
+    await rm(path.join(dir, '.pi', 'agent', 'mcp.json'));
+
+    const out = collector();
+    const code = await runAgentCommand(['doctor', '--config', configPath], {
+      stdout: out.write,
+      homeDir: dir,
+    });
+    expect(code, out.text).toBe(1);
+    const summaryStart = out.text.indexOf('Fix these 2 things first:\n');
+    expect(summaryStart).toBeGreaterThan(-1);
+    const summary = out.text.slice(summaryStart);
+    expect(summary).toBe(
+      'Fix these 2 things first:\n  - credentials (details above)\n  - mcp_config:pi:pi-doc (details above)\n',
+    );
+    expect(out.text).toContain('[FAIL] credentials:');
+    expect(out.text).toContain('[warn] mcp_config:pi:pi-doc:');
+    expect(summary).not.toContain('[ok]');
+
+    const report = await doctorReport(configPath, dir);
+    expect(report.ok).toBe(false);
+    expect(report.summary).toBe('Fix these 2 things first');
+    expect(report.checks.find((entry) => entry.name === 'credentials')?.level).toBe('error');
+    expect(report.checks.find((entry) => entry.name === 'mcp_config:pi:pi-doc')?.level).toBe('warn');
   });
 });

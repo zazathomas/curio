@@ -20,7 +20,7 @@ import { createApp, type CurioApp } from '../../../apps/server/src/index.js';
 import { writeCredentials } from '../src/credentials.js';
 import { DEFAULT_SCOPE, loginPkce } from '../src/oauth-client.js';
 import { loadAgentsConfig, parseAgentsConfig } from '../src/agent/config.js';
-import { createOAuthTokenProvider, createStaticTokenProvider } from '../src/agent/token-provider.js';
+import { createOAuthTokenProvider, createStaticTokenProvider, type FetchLike } from '../src/agent/token-provider.js';
 import {
   AgentRunError,
   AgentSupervisor,
@@ -457,6 +457,11 @@ describe('comment routing (shouldAgentHandleComment / agentHandleOfComment)', ()
     expect(shouldAgentHandleComment(main, mk({ body: 'please @pi-main, and @bob fyi' }), byId, known)).toBe(true);
     // Without a registry snapshot, only configured names count; unknown handles never suppress.
     expect(shouldAgentHandleComment(main, mk({ body: '@agent go, cc @whoever' }), byId)).toBe(true);
+    // `@pi` reaches the catch-all agent only while no agent is really called pi.
+    expect(shouldAgentHandleComment(main, mk({ body: '@pi go' }), byId, known)).toBe(true);
+    const withPi = new Set([...known, 'pi']);
+    expect(shouldAgentHandleComment(main, mk({ body: '@pi go' }), byId, withPi)).toBe(false);
+    expect(shouldAgentHandleComment(agent('pi'), mk({ body: '@pi go' }), byId, withPi)).toBe(true);
     // A named specialist never answers generic mentions.
     expect(shouldAgentHandleComment(agent('pi-sec'), mk({ body: '@agent go' }), byId, known)).toBe(false);
   });
@@ -1796,4 +1801,708 @@ describe('AgentSupervisor multi-agent Task Board workflow', () => {
     expect(cardB1!.startedAt).toBeLessThan(cardA1!.endedAt);
     expect(cardA2!.startedAt).toBeGreaterThanOrEqual(cardA1!.endedAt);
   });
+});
+
+/**
+ * Fake `claude --output-format stream-json` binary. The optional `script` runs before the
+ * emitted result (it can call the Curio API with the token file); `replyExpr` lets a test vary
+ * the final result text between turns.
+ */
+async function writeFakeClaudeRunner(
+  file: string,
+  options: {
+    promptLog?: string;
+    tokenFile?: string;
+    script?: string;
+    reply?: string;
+    replyExpr?: string;
+    permissionDenied?: string[];
+    permissionDenials?: unknown[];
+    exitCode?: number;
+    stderr?: string;
+    delayMs?: number;
+  },
+): Promise<void> {
+  const lines = [
+    `#!${process.execPath}`,
+    'import { appendFileSync, readFileSync } from "node:fs";',
+    'const argv = process.argv.slice(2);',
+    'const pIdx = argv.indexOf("-p");',
+    'const prompt = pIdx >= 0 ? String(argv[pIdx + 1] ?? "") : "";',
+    options.promptLog ? `appendFileSync(${JSON.stringify(options.promptLog)}, prompt + "\\n=====TURN=====\\n");` : '',
+    options.tokenFile ? `const TOKEN = readFileSync(${JSON.stringify(options.tokenFile)}, "utf8").trim();` : '',
+    'const emit = (o) => process.stdout.write(JSON.stringify(o) + "\\n");',
+    'const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));',
+    'emit({ type: "system", subtype: "init", session_id: "claude-test-session" });',
+    options.delayMs ? `await sleep(${options.delayMs});` : '',
+    options.script ?? '',
+    ...(options.exitCode !== undefined
+      ? [
+          options.stderr ? `process.stderr.write(${JSON.stringify(options.stderr)});` : '',
+          `process.exit(${options.exitCode});`,
+        ]
+      : [
+          ...(options.permissionDenied ?? []).map(
+            (name) => `emit({ type: "system", subtype: "permission_denied", session_id: "claude-test-session", tool_name: ${JSON.stringify(name)} });`,
+          ),
+          `emit({ type: "result", session_id: "claude-test-session", result: ${options.replyExpr ?? JSON.stringify(options.reply ?? '')}, is_error: false${options.permissionDenials ? `, permission_denials: ${JSON.stringify(options.permissionDenials)}` : ''} });`,
+        ]),
+  ];
+  await writeFile(file, lines.join('\n'), 'utf8');
+  await chmod(file, 0o755);
+}
+
+function artifactRequestScript(baseUrlValue: string, slug: string, action: string): string {
+  return `
+  {
+    const response = await fetch(${JSON.stringify(`${baseUrlValue}/api/v1/artifacts/${slug}`)}, {
+      method: "PUT",
+      headers: { "content-type": "application/json", authorization: "Bearer " + TOKEN, "x-curio-client": ${JSON.stringify(action)} },
+      body: JSON.stringify({ content: "# Changed\\n", parent_version: 1 }),
+    });
+    if (!response.ok) throw new Error("update failed: " + response.status);
+  }`;
+}
+
+async function setupHonestSupervisor(
+  creds: { access_token: string },
+  options: {
+    name: string;
+    bin: string;
+    stateDir: string;
+    logs: SupervisorLogEntry[];
+    catchAll?: boolean;
+    timeoutMs?: number;
+    fetchFn?: FetchLike;
+  },
+): Promise<AgentSupervisor> {
+  const config = parseAgentsConfig({
+    url: baseUrl,
+    keep_awake: false,
+    state_dir: options.stateDir,
+    agents: [
+      {
+        name: options.name,
+        runner: 'claude',
+        bin: options.bin,
+        cwd: tempDir,
+        catch_all: options.catchAll === true,
+        ...(options.timeoutMs ? { timeout_ms: options.timeoutMs } : {}),
+      },
+    ],
+  });
+  const started = new AgentSupervisor({
+    config,
+    tokenProvider: createStaticTokenProvider(creds.access_token, baseUrl),
+    ...(options.fetchFn ? { fetchFn: options.fetchFn } : {}),
+    reconcileMs: 60_000,
+    keepAwake: false,
+    onLog: (entry) => options.logs.push(entry),
+  });
+  await started.start();
+  return started;
+}
+
+async function listPendingEdits(slug: string): Promise<Array<{ id: string; status: string }>> {
+  const res = await fetch(`${baseUrl}/api/v1/artifacts/${slug}/pending-edits`, {
+    headers: { cookie: `curio_session=${cookie}` },
+  });
+  return ((await res.json()) as { requests?: Array<{ id: string; status: string }> }).requests ?? [];
+}
+
+async function createPendingEdit(slug: string, instruction: string): Promise<{ id: string }> {
+  const res = await fetch(`${baseUrl}/api/v1/artifacts/${slug}/pending-edits`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', cookie: `curio_session=${cookie}`, origin: baseUrl },
+    body: JSON.stringify({
+      anchor: { kind: 'markdown_range', quote: 'Doc' },
+      excerpt: 'Doc',
+      instruction,
+    }),
+  });
+  expect(res.status).toBe(201);
+  return ((await res.json()) as { request: { id: string } }).request;
+}
+
+describe('AgentSupervisor honest runs, blocked tools, and edit-request notices', () => {
+  it('posts an honest version reply when a resumed run changes the artifact without reply text', async () => {
+    await bootServer();
+    const creds = await loginPkce({ baseUrl, openUrl: approveInBrowser, timeoutMs: 10_000 });
+    const doc = await createDoc('Honest Resumed');
+    const tokenFile = path.join(tempDir, 'token');
+    await writeFile(tokenFile, creds.access_token, 'utf8');
+    const promptLog = path.join(tempDir, 'prompt.log');
+    const runner = path.join(tempDir, 'claude-resumed.mjs');
+    await writeFakeClaudeRunner(runner, {
+      promptLog,
+      tokenFile,
+      replyExpr: 'process.argv.includes("--resume") ? "" : "First reply."',
+      script: `if (process.argv.includes("--resume")) {${artifactRequestScript(baseUrl, doc.slug, 'claude-honest')}\n}`,
+    });
+    const logs: SupervisorLogEntry[] = [];
+    supervisor = await setupHonestSupervisor(creds, {
+      name: 'claude-honest',
+      bin: runner,
+      stateDir: path.join(tempDir, 'state'),
+      logs,
+    });
+
+    const c1 = await postComment(doc.slug, '@claude-honest hello');
+    const reply1 = await waitFor(async () => {
+      const comments = await listComments(doc.slug);
+      return comments.find((c) => c.author_via === 'agent' && c.parent_id === c1) ?? null;
+    });
+    expect(reply1.body).toBe('[@claude-honest] First reply.');
+
+    const c2 = await postComment(doc.slug, '@claude-honest update it now', reply1.id);
+    const done = await waitFor(async () => {
+      const comments = await listComments(doc.slug);
+      const target = comments.find((c) => c.id === c2);
+      return target?.reactions.some((r) => r.emoji === '✅') ? target : null;
+    }, 8_000);
+    expect(done.reactions.map((r) => r.emoji)).not.toContain('👀');
+    const reply2 = await waitFor(async () => {
+      const comments = await listComments(doc.slug);
+      return comments.find((c) => c.author_via === 'agent' && c.parent_id === c2) ?? null;
+    });
+    expect(reply2.body).toBe('[@claude-honest] Updated the artifact to v2.');
+    expect(done.agent_runs[0]).toMatchObject({ handle: 'claude-honest', status: 'done', error: null });
+    const turns = (await readFile(promptLog, 'utf8')).split('=====TURN=====').filter((turn) => turn.trim());
+    expect(turns).toHaveLength(2);
+    expect(turns[1]).not.toContain('Recent thread context:');
+  });
+
+  it('uses neutral wording when the version was raised by someone else', async () => {
+    await bootServer();
+    const creds = await loginPkce({ baseUrl, openUrl: approveInBrowser, timeoutMs: 10_000 });
+    const doc = await createDoc('Honest Other');
+    const tokenFile = path.join(tempDir, 'token');
+    await writeFile(tokenFile, creds.access_token, 'utf8');
+    const runner = path.join(tempDir, 'claude-other.mjs');
+    await writeFakeClaudeRunner(runner, {
+      tokenFile,
+      reply: '',
+      script: artifactRequestScript(baseUrl, doc.slug, 'other-agent'),
+    });
+    const logs: SupervisorLogEntry[] = [];
+    supervisor = await setupHonestSupervisor(creds, {
+      name: 'claude-honest',
+      bin: runner,
+      stateDir: path.join(tempDir, 'state'),
+      logs,
+    });
+
+    const c1 = await postComment(doc.slug, '@claude-honest please update');
+    const done = await waitFor(async () => {
+      const comments = await listComments(doc.slug);
+      const target = comments.find((c) => c.id === c1);
+      return target?.reactions.some((r) => r.emoji === '✅') ? target : null;
+    }, 8_000);
+    const reply = await waitFor(async () => {
+      const comments = await listComments(doc.slug);
+      return comments.find((c) => c.author_via === 'agent' && c.parent_id === c1) ?? null;
+    });
+    expect(reply.body).toBe('[@claude-honest] Finished without a written reply. The artifact is now v2.');
+    expect(done.agent_runs[0]).toMatchObject({ status: 'done', error: null });
+  });
+
+  it('treats a run with no reply and no change as an error, never success', async () => {
+    await bootServer();
+    const creds = await loginPkce({ baseUrl, openUrl: approveInBrowser, timeoutMs: 10_000 });
+    const doc = await createDoc('Honest Nothing');
+    const runner = path.join(tempDir, 'claude-nothing.mjs');
+    await writeFakeClaudeRunner(runner, { reply: '' });
+    const logs: SupervisorLogEntry[] = [];
+    supervisor = await setupHonestSupervisor(creds, {
+      name: 'claude-honest',
+      bin: runner,
+      stateDir: path.join(tempDir, 'state'),
+      logs,
+    });
+
+    const c1 = await postComment(doc.slug, '@claude-honest do nothing');
+    const failed = await waitFor(async () => {
+      const comments = await listComments(doc.slug);
+      const target = comments.find((c) => c.id === c1);
+      return target?.reactions.some((r) => r.emoji === '❌') && !target.reactions.some((r) => r.emoji === '👀')
+        ? target
+        : null;
+    }, 8_000);
+    expect(failed.reactions.map((r) => r.emoji)).not.toContain('✅');
+    expect(failed.agent_runs[0]).toMatchObject({
+      handle: 'claude-honest',
+      status: 'error',
+      error: 'The agent finished without a reply or a change.',
+    });
+    const replies = (await listComments(doc.slug)).filter((c) => c.author_via === 'agent');
+    expect(replies).toEqual([]);
+  });
+
+  it('treats a staged agent proposal without reply text as a change with neutral wording', async () => {
+    await bootServer();
+    const creds = await loginPkce({ baseUrl, openUrl: approveInBrowser, timeoutMs: 10_000 });
+    const doc = await createDoc('Honest Proposal');
+    const tokenFile = path.join(tempDir, 'token');
+    await writeFile(tokenFile, creds.access_token, 'utf8');
+    const runner = path.join(tempDir, 'claude-proposal.mjs');
+    await writeFakeClaudeRunner(runner, {
+      tokenFile,
+      reply: '',
+      script: `
+      {
+        const response = await fetch(${JSON.stringify(`${baseUrl}/api/v1/artifacts/${doc.slug}/proposals`)}, {
+          method: "POST",
+          headers: { "content-type": "application/json", authorization: "Bearer " + TOKEN, "x-curio-client": "claude-honest" },
+          body: JSON.stringify({ base_version: 1, title: "Staged change", content: "# Proposed\\n" }),
+        });
+        if (!response.ok) throw new Error("proposal failed: " + response.status);
+      }`,
+    });
+    const logs: SupervisorLogEntry[] = [];
+    supervisor = await setupHonestSupervisor(creds, {
+      name: 'claude-honest',
+      bin: runner,
+      stateDir: path.join(tempDir, 'state'),
+      logs,
+    });
+
+    const c1 = await postComment(doc.slug, '@claude-honest propose a change');
+    const done = await waitFor(async () => {
+      const comments = await listComments(doc.slug);
+      const target = comments.find((c) => c.id === c1);
+      return target?.reactions.some((r) => r.emoji === '✅') ? target : null;
+    }, 8_000);
+    const reply = await waitFor(async () => {
+      const comments = await listComments(doc.slug);
+      return comments.find((c) => c.author_via === 'agent' && c.parent_id === c1) ?? null;
+    });
+    expect(reply.body).toBe('[@claude-honest] Finished without a written reply. A proposed edit was staged for review.');
+    expect(done.agent_runs[0]).toMatchObject({ status: 'done', error: null });
+  });
+
+  it('appends one blocked-tools line to a fallback reply and logs only sanitized names', async () => {
+    await bootServer();
+    const creds = await loginPkce({ baseUrl, openUrl: approveInBrowser, timeoutMs: 10_000 });
+    const doc = await createDoc('Blocked Reply');
+    const runner = path.join(tempDir, 'claude-blocked.mjs');
+    await writeFakeClaudeRunner(runner, {
+      reply: 'Done.',
+      permissionDenied: ['mcp__curio__curio_patch'],
+      permissionDenials: [
+        { tool_name: 'mcp__curio__curio_patch', input: { secret: 'super-secret-args' } },
+        { tool_name: 'hostile name with spaces' },
+        { tool_name: 'y'.repeat(101) },
+      ],
+    });
+    const logs: SupervisorLogEntry[] = [];
+    supervisor = await setupHonestSupervisor(creds, {
+      name: 'claude-honest',
+      bin: runner,
+      stateDir: path.join(tempDir, 'state'),
+      logs,
+    });
+
+    const c1 = await postComment(doc.slug, '@claude-honest do it');
+    const done = await waitFor(async () => {
+      const comments = await listComments(doc.slug);
+      const target = comments.find((c) => c.id === c1);
+      return target?.reactions.some((r) => r.emoji === '✅') ? target : null;
+    }, 8_000);
+    const reply = await waitFor(async () => {
+      const comments = await listComments(doc.slug);
+      return comments.find((c) => c.author_via === 'agent' && c.parent_id === c1) ?? null;
+    });
+    expect(reply.body).toBe(
+      "[@claude-honest] Done.\n\n(Blocked by this agent's permission settings: curio_patch. On the computer running it, run curio-mcp agent doctor for the fix.)",
+    );
+    const warning = logs.find((entry) => entry.level === 'warn' && entry.msg === 'tools_blocked');
+    expect(warning).toBeDefined();
+    expect(warning?.tools).toEqual(['mcp__curio__curio_patch']);
+    expect(JSON.stringify(logs)).not.toContain('super-secret-args');
+    expect(done.agent_runs[0]).toMatchObject({ status: 'done' });
+  });
+
+  it('only logs tools_blocked when the agent replied itself through the tool', async () => {
+    await bootServer();
+    const creds = await loginPkce({ baseUrl, openUrl: approveInBrowser, timeoutMs: 10_000 });
+    const doc = await createDoc('Blocked Self Reply');
+    const tokenFile = path.join(tempDir, 'token');
+    await writeFile(tokenFile, creds.access_token, 'utf8');
+    const runner = path.join(tempDir, 'claude-self-reply.mjs');
+    await writeFakeClaudeRunner(runner, {
+      tokenFile,
+      reply: '',
+      permissionDenied: ['mcp__curio__curio_patch'],
+      script: `
+      {
+        const match = prompt.match(/parent_id: "([^"]+)"/);
+        const response = await fetch(${JSON.stringify(`${baseUrl}/api/v1/artifacts/${doc.slug}/comments`)}, {
+          method: "POST",
+          headers: { "content-type": "application/json", authorization: "Bearer " + TOKEN, "x-curio-client": "claude-honest" },
+          body: JSON.stringify({ body: "[@claude-honest] Self reply via tool.", parent_id: match ? match[1] : undefined }),
+        });
+        if (!response.ok) throw new Error("comment failed: " + response.status);
+      }`,
+    });
+    const logs: SupervisorLogEntry[] = [];
+    supervisor = await setupHonestSupervisor(creds, {
+      name: 'claude-honest',
+      bin: runner,
+      stateDir: path.join(tempDir, 'state'),
+      logs,
+    });
+
+    const c1 = await postComment(doc.slug, '@claude-honest reply yourself');
+    const done = await waitFor(async () => {
+      const comments = await listComments(doc.slug);
+      const target = comments.find((c) => c.id === c1);
+      return target?.reactions.some((r) => r.emoji === '✅') ? target : null;
+    }, 8_000);
+    const agentComments = (await listComments(doc.slug)).filter((c) => c.author_via === 'agent');
+    expect(agentComments).toHaveLength(1);
+    expect(agentComments[0]?.body).toBe('[@claude-honest] Self reply via tool.');
+    expect(logs.some((entry) => entry.level === 'warn' && entry.msg === 'tools_blocked')).toBe(true);
+    expect(agentComments[0]?.body).not.toContain('Blocked by this agent');
+    expect(done.agent_runs[0]).toMatchObject({ status: 'done' });
+  });
+
+  it('uses the blocked-tools line as the error reason when nothing was replied or changed', async () => {
+    await bootServer();
+    const creds = await loginPkce({ baseUrl, openUrl: approveInBrowser, timeoutMs: 10_000 });
+    const doc = await createDoc('Blocked Nothing');
+    const runner = path.join(tempDir, 'claude-blocked-none.mjs');
+    await writeFakeClaudeRunner(runner, { reply: '', permissionDenied: ['mcp__curio__curio_patch'] });
+    const logs: SupervisorLogEntry[] = [];
+    supervisor = await setupHonestSupervisor(creds, {
+      name: 'claude-honest',
+      bin: runner,
+      stateDir: path.join(tempDir, 'state'),
+      logs,
+    });
+
+    const c1 = await postComment(doc.slug, '@claude-honest change it');
+    const failed = await waitFor(async () => {
+      const comments = await listComments(doc.slug);
+      const target = comments.find((c) => c.id === c1);
+      return target?.reactions.some((r) => r.emoji === '❌') && !target.reactions.some((r) => r.emoji === '👀')
+        ? target
+        : null;
+    }, 8_000);
+    const expectedNotice = "(Blocked by this agent's permission settings: curio_patch. On the computer running it, run curio-mcp agent doctor for the fix.)";
+    expect(failed.agent_runs[0]).toMatchObject({ status: 'error', error: expectedNotice });
+    expect((await listComments(doc.slug)).filter((c) => c.author_via === 'agent')).toEqual([]);
+  });
+
+  it('posts one safe notice when an edit request runner fails, leaving the request open', async () => {
+    await bootServer();
+    const creds = await loginPkce({ baseUrl, openUrl: approveInBrowser, timeoutMs: 10_000 });
+    const doc = await createDoc('Edit Failure');
+    const runner = path.join(tempDir, 'claude-edit-fail.mjs');
+    await writeFakeClaudeRunner(runner, { exitCode: 3, stderr: 'boom secret-sk-should-not-leak\n' });
+    const logs: SupervisorLogEntry[] = [];
+    supervisor = await setupHonestSupervisor(creds, {
+      name: 'claude-edit',
+      bin: runner,
+      stateDir: path.join(tempDir, 'state'),
+      logs,
+      catchAll: true,
+    });
+
+    const req = await createPendingEdit(doc.slug, 'Make the edit');
+    const notice = await waitFor(async () => {
+      const comments = await listComments(doc.slug);
+      return comments.find((c) => c.author_via === 'agent') ?? null;
+    }, 8_000);
+    expect(notice.body).toBe(
+      '[@claude-edit] I could not complete this edit request: Runner exited with code 3. The request is still open.',
+    );
+    expect(notice.body).not.toContain('secret-sk-should-not-leak');
+    const open = await listPendingEdits(doc.slug);
+    expect(open.map((entry) => entry.id)).toContain(req.id);
+    expect((await listComments(doc.slug)).filter((c) => c.author_via === 'agent')).toHaveLength(1);
+  }, 12_000);
+
+  it('posts one safe timeout notice when an edit request runner times out', async () => {
+    await bootServer();
+    const creds = await loginPkce({ baseUrl, openUrl: approveInBrowser, timeoutMs: 10_000 });
+    const doc = await createDoc('Edit Timeout');
+    const runner = path.join(tempDir, 'claude-edit-timeout.mjs');
+    await writeFakeClaudeRunner(runner, { reply: '', delayMs: 20_000 });
+    const logs: SupervisorLogEntry[] = [];
+    supervisor = await setupHonestSupervisor(creds, {
+      name: 'claude-edit',
+      bin: runner,
+      stateDir: path.join(tempDir, 'state'),
+      logs,
+      catchAll: true,
+      timeoutMs: 5_000,
+    });
+
+    await createPendingEdit(doc.slug, 'Slow edit');
+    const notice = await waitFor(async () => {
+      const comments = await listComments(doc.slug);
+      return comments.find((c) => c.author_via === 'agent') ?? null;
+    }, 9_000);
+    expect(notice.body).toMatch(
+      /^\[@claude-edit\] I could not complete this edit request: Run timed out after \d+s\. The request is still open\.$/,
+    );
+  }, 15_000);
+
+  it('does not post an edit failure notice on supervisor stop and re-drives the request after restart', async () => {
+    await bootServer();
+    const creds = await loginPkce({ baseUrl, openUrl: approveInBrowser, timeoutMs: 10_000 });
+    const doc = await createDoc('Edit Interrupted');
+    const tokenFile = path.join(tempDir, 'token');
+    await writeFile(tokenFile, creds.access_token, 'utf8');
+    const promptLog = path.join(tempDir, 'edit-interrupt-prompt.log');
+    const slowRunner = path.join(tempDir, 'claude-edit-slow.mjs');
+    await writeFakeClaudeRunner(slowRunner, { promptLog, reply: '', delayMs: 20_000 });
+    const stateDir = path.join(tempDir, 'state');
+    const logsA: SupervisorLogEntry[] = [];
+    const first = await setupHonestSupervisor(creds, {
+      name: 'claude-edit',
+      bin: slowRunner,
+      stateDir,
+      logs: logsA,
+      catchAll: true,
+    });
+    supervisor = first;
+
+    const req = await createPendingEdit(doc.slug, 'Interrupted edit');
+    await waitFor(async () => (await readFile(promptLog, 'utf8').catch(() => '')).length > 0, 5_000);
+    await first.stop();
+    supervisor = undefined;
+    expect(logsA.some((entry) => entry.msg === 'edit_request_interrupted')).toBe(true);
+    expect((await listComments(doc.slug)).filter((c) => c.author_via === 'agent')).toEqual([]);
+    expect((await listPendingEdits(doc.slug)).map((entry) => entry.id)).toContain(req.id);
+
+    const fastRunner = path.join(tempDir, 'claude-edit-fast.mjs');
+    await writeFakeClaudeRunner(fastRunner, {
+      tokenFile,
+      reply: 'Applied the interrupted edit.',
+      script: artifactRequestScript(baseUrl, doc.slug, 'claude-edit'),
+    });
+    const logsB: SupervisorLogEntry[] = [];
+    supervisor = await setupHonestSupervisor(creds, {
+      name: 'claude-edit',
+      bin: fastRunner,
+      stateDir,
+      logs: logsB,
+      catchAll: true,
+    });
+    const reply = await waitFor(async () => {
+      const comments = await listComments(doc.slug);
+      return comments.find((c) => c.author_via === 'agent') ?? null;
+    }, 8_000);
+    expect(reply.body).toBe('[@claude-edit] Applied the interrupted edit.');
+    expect((await listPendingEdits(doc.slug)).map((entry) => entry.id)).not.toContain(req.id);
+    expect((await listComments(doc.slug)).filter((c) => c.author_via === 'agent')).toHaveLength(1);
+  }, 15_000);
+
+  it('says the edit request is still open and unchanged instead of claiming success', async () => {
+    await bootServer();
+    const creds = await loginPkce({ baseUrl, openUrl: approveInBrowser, timeoutMs: 10_000 });
+    const doc = await createDoc('Edit Incomplete');
+    const runner = path.join(tempDir, 'claude-edit-incomplete.mjs');
+    await writeFakeClaudeRunner(runner, { reply: 'Which paragraph do you mean?' });
+    const logs: SupervisorLogEntry[] = [];
+    supervisor = await setupHonestSupervisor(creds, {
+      name: 'claude-edit',
+      bin: runner,
+      stateDir: path.join(tempDir, 'state'),
+      logs,
+      catchAll: true,
+    });
+
+    const req = await createPendingEdit(doc.slug, 'No actual change');
+    const comment = await waitFor(async () => {
+      const comments = await listComments(doc.slug);
+      return comments.find((c) => c.author_via === 'agent') ?? null;
+    }, 8_000);
+    expect(comment.body).toBe(
+      '[@claude-edit] Which paragraph do you mean?\n\n(The edit request is still open and the artifact is unchanged at v1.)',
+    );
+    expect(logs.some((entry) => entry.level === 'warn' && entry.msg === 'edit_request_incomplete')).toBe(true);
+    expect((await listPendingEdits(doc.slug)).map((entry) => entry.id)).toContain(req.id);
+  });
+
+  it('posts a notice for every failed request, even when several fail together', async () => {
+    await bootServer();
+    const creds = await loginPkce({ baseUrl, openUrl: approveInBrowser, timeoutMs: 10_000 });
+    const doc = await createDoc('Two Edit Failures');
+    const runner = path.join(tempDir, 'claude-edit-two.mjs');
+    await writeFakeClaudeRunner(runner, { exitCode: 3, delayMs: 700 });
+    supervisor = await setupHonestSupervisor(creds, {
+      name: 'claude-edit', bin: runner, stateDir: path.join(tempDir, 'state'), logs: [], catchAll: true,
+    });
+    // The second request exists before the first one's notice, so it must not be mistaken for a duplicate.
+    await createPendingEdit(doc.slug, 'First edit');
+    await createPendingEdit(doc.slug, 'Second edit');
+    await waitFor(async () => {
+      const notices = (await listComments(doc.slug)).filter((c) => c.body.includes('I could not complete this edit request'));
+      return notices.length === 2 ? notices : null;
+    }, 9_000);
+  }, 15_000);
+
+  it('never says a request is still open when the failed run had already published', async () => {
+    await bootServer();
+    const creds = await loginPkce({ baseUrl, openUrl: approveInBrowser, timeoutMs: 10_000 });
+    const doc = await createDoc('Edit Then Crash');
+    const tokenFile = path.join(tempDir, 'token');
+    await writeFile(tokenFile, creds.access_token, 'utf8');
+    const runner = path.join(tempDir, 'claude-edit-crash.mjs');
+    await writeFakeClaudeRunner(runner, {
+      tokenFile, exitCode: 3, script: artifactRequestScript(baseUrl, doc.slug, 'claude-edit'),
+    });
+    supervisor = await setupHonestSupervisor(creds, {
+      name: 'claude-edit', bin: runner, stateDir: path.join(tempDir, 'state'), logs: [], catchAll: true,
+    });
+    await createPendingEdit(doc.slug, 'Edit then crash');
+    const notice = await waitFor(
+      async () => (await listComments(doc.slug)).find((c) => c.author_via === 'agent') ?? null, 8_000,
+    );
+    expect(notice.body).toBe(
+      '[@claude-edit] I could not complete this edit request: Runner exited with code 3. The artifact is now v2, so please check it.',
+    );
+  }, 12_000);
+
+  it('answers both of two comments sent in quick succession', async () => {
+    await bootServer();
+    const creds = await loginPkce({ baseUrl, openUrl: approveInBrowser, timeoutMs: 10_000 });
+    const doc = await createDoc('Two Quick Comments');
+    const runner = path.join(tempDir, 'claude-quick.mjs');
+    await writeFakeClaudeRunner(runner, {
+      delayMs: 700,
+      replyExpr: "prompt.includes('QUESTION-B') ? 'Answer B' : 'Answer A'",
+    });
+    supervisor = await setupHonestSupervisor(creds, {
+      name: 'claude-honest', bin: runner, stateDir: path.join(tempDir, 'state'), logs: [],
+    });
+    const first = await postComment(doc.slug, '@claude-honest QUESTION-A');
+    const second = await postComment(doc.slug, '@claude-honest QUESTION-B');
+    const replies = await waitFor(async () => {
+      const comments = await listComments(doc.slug);
+      const settled = comments.find((c) => c.id === second)?.reactions.some((r) => r.emoji === '✅');
+      return settled ? comments.filter((c) => c.author_via === 'agent') : null;
+    }, 10_000);
+    expect(replies.find((c) => c.parent_id === first)?.body).toBe('[@claude-honest] Answer A');
+    expect(replies.find((c) => c.parent_id === second)?.body).toBe('[@claude-honest] Answer B');
+  }, 15_000);
+
+  it('compares a queued run with the version at its own start, not when it was queued', async () => {
+    await bootServer();
+    const creds = await loginPkce({ baseUrl, openUrl: approveInBrowser, timeoutMs: 10_000 });
+    const doc = await createDoc('Queued Runs');
+    const tokenFile = path.join(tempDir, 'token');
+    await writeFile(tokenFile, creds.access_token, 'utf8');
+    const runner = path.join(tempDir, 'claude-queued.mjs');
+    await writeFakeClaudeRunner(runner, {
+      tokenFile,
+      delayMs: 700,
+      reply: '',
+      script: `if (prompt.includes('FIRST-JOB') && !prompt.includes('SECOND-JOB')) {${artifactRequestScript(baseUrl, doc.slug, 'claude-honest')}\n}`,
+    });
+    supervisor = await setupHonestSupervisor(creds, {
+      name: 'claude-honest', bin: runner, stateDir: path.join(tempDir, 'state'), logs: [],
+    });
+    const first = await postComment(doc.slug, '@claude-honest FIRST-JOB');
+    const second = await postComment(doc.slug, '@claude-honest SECOND-JOB');
+    const idle = await waitFor(async () => {
+      const target = (await listComments(doc.slug)).find((c) => c.id === second);
+      return target?.reactions.some((r) => r.emoji === '❌' || r.emoji === '✅') ? target : null;
+    }, 10_000);
+    const comments = await listComments(doc.slug);
+    expect(comments.find((c) => c.parent_id === first)?.body).toBe('[@claude-honest] Updated the artifact to v2.');
+    expect(idle.reactions.map((r) => r.emoji)).toContain('❌');
+    expect(comments.some((c) => c.author_via === 'agent' && c.parent_id === second)).toBe(false);
+  }, 15_000);
+
+  it('never duplicates an edit failure notice after a restart re-drives the request', async () => {
+    await bootServer();
+    const creds = await loginPkce({ baseUrl, openUrl: approveInBrowser, timeoutMs: 10_000 });
+    const doc = await createDoc('Edit Duplicate Notice');
+    const promptLog = path.join(tempDir, 'edit-dup-prompt.log');
+    const runner = path.join(tempDir, 'claude-edit-dup.mjs');
+    await writeFakeClaudeRunner(runner, { promptLog, exitCode: 2, stderr: 'still broken\n' });
+    const stateDir = path.join(tempDir, 'state');
+    const logsA: SupervisorLogEntry[] = [];
+    const first = await setupHonestSupervisor(creds, {
+      name: 'claude-edit',
+      bin: runner,
+      stateDir,
+      logs: logsA,
+      catchAll: true,
+    });
+    supervisor = first;
+
+    const req = await createPendingEdit(doc.slug, 'Will fail twice');
+    const notice = await waitFor(async () => {
+      const comments = await listComments(doc.slug);
+      return comments.find((c) => c.author_via === 'agent') ?? null;
+    }, 8_000);
+    expect(notice.body).toContain('I could not complete this edit request: Runner exited with code 2.');
+    await first.stop();
+    supervisor = undefined;
+
+    // Simulate a crash that left the edit run in flight after its notice was persisted.
+    const statePath = path.join(stateDir, 'supervisor-state.json');
+    const state = JSON.parse(await readFile(statePath, 'utf8')) as Record<string, unknown>;
+    expect(state.notifiedEditFailures).toContain(req.id);
+    state.inflight = [{ kind: 'edit', agent: 'claude-edit', slug: doc.slug, id: req.id, startedAt: Date.now() }];
+    state.seenRequests = [];
+    await writeFile(statePath, JSON.stringify(state), 'utf8');
+
+    const logsB: SupervisorLogEntry[] = [];
+    supervisor = await setupHonestSupervisor(creds, {
+      name: 'claude-edit',
+      bin: runner,
+      stateDir,
+      logs: logsB,
+      catchAll: true,
+    });
+    await waitFor(async () => {
+      const turns = (await readFile(promptLog, 'utf8').catch(() => '')).split('=====TURN=====').filter((turn) => turn.trim());
+      return turns.length >= 2;
+    }, 8_000);
+    await waitFor(async () => logsB.some((entry) => entry.msg === 'edit_request_handler_failed'), 8_000);
+    const notices = (await listComments(doc.slug)).filter(
+      (c) => c.author_via === 'agent' && c.body.includes('I could not complete this edit request:'),
+    );
+    expect(notices).toHaveLength(1);
+  }, 15_000);
+
+  it('logs a failure to post the edit notice without throwing a second error', async () => {
+    await bootServer();
+    const creds = await loginPkce({ baseUrl, openUrl: approveInBrowser, timeoutMs: 10_000 });
+    const doc = await createDoc('Edit Notice Post Failure');
+    const runner = path.join(tempDir, 'claude-edit-notice-fail.mjs');
+    await writeFakeClaudeRunner(runner, { exitCode: 4, stderr: 'raw failure\n' });
+    const failingNoticeFetch: typeof fetch = async (input, init) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      const method = (init?.method ?? 'GET').toUpperCase();
+      const body = typeof init?.body === 'string' ? init.body : '';
+      if (method === 'POST' && url.endsWith('/comments') && body.includes('could not complete this edit request')) {
+        return new Response(JSON.stringify({ error: 'internal_error' }), {
+          status: 500,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+      return fetch(new URL(url), init);
+    };
+    const logs: SupervisorLogEntry[] = [];
+    supervisor = await setupHonestSupervisor(creds, {
+      name: 'claude-edit',
+      bin: runner,
+      stateDir: path.join(tempDir, 'state'),
+      logs,
+      catchAll: true,
+      fetchFn: failingNoticeFetch,
+    });
+
+    await createPendingEdit(doc.slug, 'Fails and cannot post');
+    await waitFor(async () => logs.some((entry) => entry.msg === 'edit_request_handler_failed'), 8_000);
+    expect(logs.some((entry) => entry.level === 'warn' && entry.msg === 'edit_request_notice_failed')).toBe(true);
+    expect((await listComments(doc.slug)).filter((c) => c.author_via === 'agent')).toEqual([]);
+  }, 12_000);
+
 });

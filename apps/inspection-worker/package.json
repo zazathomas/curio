@@ -1,6 +1,6 @@
 {
   "name": "@curio/inspection-worker",
-  "version": "0.1.0",
+  "version": "1.0.1",
   "private": true,
   "type": "module",
   "main": "./dist/engine.js",
@@ -10,13 +10,13 @@
   },
   "dependencies": {
     "@curio/shared": "workspace:*",
-    "jose": "^6.2.18",
-    "marked": "^15.0.12",
-    "playwright-core": "^1.56.0",
-    "sharp": "^0.34.4",
-    "zod": "^3.25.0"
+    "jose": "^6.3.1",
+    "marked": "^18.4.2",
+    "playwright-core": "^1.66.1",
+    "sharp": "^0.35.6",
+    "zod": "^4.6.7"
   },
   "devDependencies": {
-    "@types/node": "^22.15.0"
+    "@types/node": "^22.20.8"
   }
 }

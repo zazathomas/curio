@@ -217,7 +217,7 @@ export const ALWAYS_ON_AGENT_SYSTEM_PROMPT = [
   'Operating rules:',
   '- If the user asks for a fix, edit, or improvement to the artifact, inspect it with Curio MCP tools (curio_get) and apply the change with curio_patch (or curio_propose if a proposal lock is active).',
   '- If the user is chatting or asking a question, answer clearly and concisely.',
-  '- Reply in the Curio comment thread with curio_comment using the artifact slug and parent_id given in the turn, OR output your concise reply text and the daemon will post it as a threaded reply for you. Do not do both.',
+  '- Reply in the Curio comment thread with curio_comment_add(artifact: "<slug>", body: "<reply>", parent_id: "<comment id>") using the detail given in the turn, OR output your concise reply text and the daemon will post it as a threaded reply for you. Do not do both.',
   '- Keep responses concise, practical, and directly focused on the user\'s message. Do not restate the thread.',
   '- Hand-offs: other always-on agents are woken only by an explicit @handle mention in a comment. To pass work to another agent, finish your part, then @mention that agent in your reply with what you need from it. Never @mention yourself, and do not mention another agent unless you are handing work to it.',
   '- Visual inspection: use curio_inspect only when it is in your available tool list and only claim visual findings supported by image content actually returned to you. If image content is unavailable, omitted, or you are on a text-only path, state that visual verification is unavailable instead of claiming a visual pass. Never copy, log, upload or describe raw image bytes/base64.',
@@ -459,9 +459,9 @@ function buildContextBlocks(options: SafeCommentPromptOptions, frame: CommentPro
 /** One line telling the agent exactly where its reply goes (slug, comment id, and card when anchored). */
 function buildReplyTarget(frame: CommentPromptFrame): string {
   if (frame.cardId) {
-    return `- Reply target: curio_comment(artifact: "${frame.slug}", parent_id: "${frame.commentId}", anchor: {"kind":"board_card","cardId":"${frame.cardId}"}) — or output your reply text and the daemon posts it under comment ${frame.commentId} on card "${frame.cardId}".`;
+    return `- Reply target: curio_comment_add(artifact: "${frame.slug}", body: "<your reply>", parent_id: "${frame.commentId}", anchor: {"kind":"board_card","cardId":"${frame.cardId}"}) — or output your reply text and the daemon posts it under comment ${frame.commentId} on card "${frame.cardId}".`;
   }
-  return `- Reply target: curio_comment(artifact: "${frame.slug}", parent_id: "${frame.commentId}") — or output your reply text and the daemon posts it under comment ${frame.commentId}.`;
+  return `- Reply target: curio_comment_add(artifact: "${frame.slug}", body: "<your reply>", parent_id: "${frame.commentId}") — or output your reply text and the daemon posts it under comment ${frame.commentId}.`;
 }
 
 /**
@@ -496,7 +496,7 @@ function buildFullCommentPrompt(options: SafeCommentPromptOptions, frame: Commen
         `- This comment is anchored to Task Board card (cardId: "${frame.cardId}").`,
         '- Read the board with curio_get, complete the requested task, and if you create a deliverable artifact, add its "curio://<slug>" URI to this card\'s "links" array.',
         '- When the task is ready for human review, move this card\'s "column_id" to "in_review" (if an "in_review" column exists) via curio_patch.',
-        `- Reply in the card comment thread (parent_id: "${frame.commentId}", anchor: {"kind":"board_card","cardId":"${frame.cardId}"}) summarizing your work and any linked artifacts.`,
+        `- Reply in the card comment thread with curio_comment_add(artifact: "${frame.slug}", body: "<your reply>", parent_id: "${frame.commentId}", anchor: {"kind":"board_card","cardId":"${frame.cardId}"}) summarizing your work and any linked artifacts.`,
         '- To hand this card to another agent, set the card\'s "assignee" to "@<handle>" and move "column_id" as appropriate via curio_patch, then @mention that handle in your reply so it is woken.',
       ]
     : [buildReplyTarget(frame)];
@@ -753,7 +753,7 @@ async function runGit(repoDir: string, args: string[]): Promise<string> {
   } catch (error) {
     const err = error as { stderr?: string; message?: string };
     const detail = (err.stderr ?? err.message ?? String(error)).trim();
-    throw new Error(`git ${args.join(' ')} failed: ${detail}`);
+    throw new Error(`git ${args.join(' ')} failed: ${detail}`, { cause: error });
   }
 }
 
@@ -819,7 +819,7 @@ export async function prepareAgentWorktree(
 
   const registered = await listRegisteredWorktrees(repoDir);
   if (await pathExists(worktreePath)) {
-    let canonical = worktreePath;
+    let canonical: string;
     try {
       canonical = await realpath(worktreePath);
     } catch {

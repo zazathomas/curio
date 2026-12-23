@@ -297,7 +297,7 @@ describe('curio_get discovery/runtime contract', () => {
       properties: Record<string, Record<string, unknown>>;
     };
     const zodKind = (schema: z.ZodTypeAny): string => {
-      let current = schema;
+      let current: unknown = schema;
       while (current instanceof z.ZodOptional || current instanceof z.ZodNullable) current = current.unwrap();
       if (current instanceof z.ZodString) return 'string';
       if (current instanceof z.ZodNumber) return 'number';

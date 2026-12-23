@@ -13,6 +13,7 @@ import type { Actor } from '../context.js';
 import type { Connector } from '../db/types.js';
 import type { Repo } from '../db/repo.js';
 import type { Logger } from '../logger.js';
+import { CURIO_VERSION } from '../version.js';
 import { recordAudit } from './audit.js';
 import { uuid } from './crypto.js';
 import { ServiceError, accessDenied, authenticationRequired, capabilityBlocked, invalidRequest, notFound } from './errors.js';
@@ -204,7 +205,7 @@ async function openSession(
     {
       protocolVersion: MCP_PROTOCOL_VERSION,
       capabilities: {},
-      clientInfo: { name: 'curio', version: '1.0.0' },
+      clientInfo: { name: 'curio', version: CURIO_VERSION },
     },
     headers,
     null,

@@ -4,7 +4,11 @@
  */
 
 import { z } from 'zod';
-import { validateBundlePath } from '@curio/shared';
+import {
+  ABSOLUTE_MAX_VERSIONS_PER_ARTIFACT,
+  DEFAULT_VERSIONS_PAGE_LIMIT,
+  validateBundlePath,
+} from '@curio/shared';
 import { recordMcpCheck } from '../../../services/tokens.js';
 import { ServiceError } from '../../../services/errors.js';
 import {
@@ -18,11 +22,38 @@ import {
   attachAppPreview,
   loadPreviewOnly,
 } from '../../../services/mcpApp.js';
-import { boundedResult, fenceUntrustedJson, ok, untrusted } from '../results.js';
+import {
+  boundedResult,
+  fenceUntrustedJson,
+  normalizeArtifactTypeArgument,
+  ok,
+  untrusted,
+  withUntrustedNotice,
+} from '../results.js';
 import { parseCurioGetArguments } from './curioGet.js';
 import { VENDORED_LIBRARIES, visibleToolNames } from '../registry.js';
 import { slugFrom } from '../uri.js';
 import type { McpTextToolResult, McpToolName, ToolHandler } from '../contracts.js';
+
+function readUntrustedKinds(payload: Record<string, unknown>): string[] {
+  return Array.isArray(payload.untrusted_kinds)
+    ? payload.untrusted_kinds.filter((kind): kind is string => typeof kind === 'string')
+    : [];
+}
+
+function applyReadUntrusted(
+  payload: Record<string, unknown>,
+  kinds: readonly string[] = readUntrustedKinds(payload),
+): Record<string, unknown> {
+  return kinds.length > 0 ? withUntrustedNotice(payload, kinds, { includeKinds: true }) : payload;
+}
+
+/** Like full source reads: plain JSON (no escaped angle brackets) with the untrusted marker first. */
+function diffResult(payload: Record<string, unknown>): McpTextToolResult {
+  return ok(withUntrustedNotice(payload, ['artifact_diff'], { includeKinds: true }));
+}
+
+const ARTIFACT_METADATA_KIND = 'artifact_metadata';
 
 export const readHandlers: Partial<Record<McpToolName, ToolHandler>> = {
   async curio_get(ctx, args) {
@@ -66,7 +97,7 @@ export const readHandlers: Partial<Record<McpToolName, ToolHandler>> = {
         version: requestedVersion,
         includeText: appHost && input.includeContent,
       });
-      const summary = untrusted('artifact_preview', preview.summary);
+      const summary = untrusted('artifact_preview', preview.summary, [ARTIFACT_METADATA_KIND]);
       return appHost ? { ...summary, _meta: preview.meta } : summary;
     }
 
@@ -79,7 +110,7 @@ export const readHandlers: Partial<Record<McpToolName, ToolHandler>> = {
       });
       if (meta.version?.content_sha256 === ifSha256) {
         const normalizedMeta = { ...meta, url: new URL(meta.url, ctx.deps.config.baseUrl).toString() };
-        const unchanged = ok(unchangedReadPayload(normalizedMeta, ifSha256));
+        const unchanged = ok(applyReadUntrusted(unchangedReadPayload(normalizedMeta, ifSha256)));
         // Metadata only: the source was never loaded, so the preview carries the pinned
         // title/version/link without an excerpt.
         return appHost
@@ -125,17 +156,15 @@ export const readHandlers: Partial<Record<McpToolName, ToolHandler>> = {
 
     const payload: Record<string, unknown> = { ...normalizedView };
     // Legacy shape stays parseable JSON, but source and declared connector refs are
-    // classified as untrusted in both the text JSON and structuredContent.
+    // classified as untrusted in both the text JSON and structuredContent; title,
+    // description and tags stay marked as metadata in every branch.
     const untrustedKinds: string[] = [];
     const version = normalizedView.version;
     if (input.includeContent && version !== null && (version.content !== null || version.files !== null)) {
       untrustedKinds.push('artifact_source');
     }
     if (normalizedView.connector_tools.length > 0) untrustedKinds.push('connector_tools');
-    if (untrustedKinds.length > 0) {
-      payload.untrusted = true;
-      payload.untrusted_kinds = untrustedKinds;
-    }
+    untrustedKinds.push(ARTIFACT_METADATA_KIND);
     if (input.includeChecks && normalizedView.version) {
       // Same service as REST `GET /checks`: server-sanitized enums and positions, so no fencing is needed.
       const checks = await ctx.deps.checks.list(ctx.actor, slug, { version: normalizedView.version.version });
@@ -154,7 +183,7 @@ export const readHandlers: Partial<Record<McpToolName, ToolHandler>> = {
       payload.inspection = inspection;
     }
     if (!hasComments && !hasPending && (input.includeChecks || input.includeInspection)) {
-      return withPreview(ok(payload), includePreviewText);
+      return withPreview(ok(applyReadUntrusted(payload, untrustedKinds)), includePreviewText);
     }
     if (hasComments || hasPending) {
       const { comments, ...safeView } = normalizedView;
@@ -169,14 +198,11 @@ export const readHandlers: Partial<Record<McpToolName, ToolHandler>> = {
         ...(hasComments ? ['comments'] : []),
         ...(hasPending ? ['pending_edit_requests'] : []),
       ];
-      if (summaryKinds.length > 0) {
-        summaryMeta.untrusted = true;
-        summaryMeta.untrusted_kinds = summaryKinds;
-      }
       if (hasComments) {
         const commentList = comments ?? [];
         fencedBlocks.push(fenceUntrustedJson('comments', commentList));
         summaryMeta.comment_count = commentList.length;
+        payload.comment_count = commentList.length;
       }
       if (hasPending) {
         const pending = await ctx.deps.pendingEdits.list(ctx.actor, slug, { status: 'open' });
@@ -191,24 +217,25 @@ export const readHandlers: Partial<Record<McpToolName, ToolHandler>> = {
         payload.pending_edit_requests = requests;
         fencedBlocks.push(fenceUntrustedJson('pending_edit_requests', requests));
         summaryMeta.pending_edit_request_count = requests.length;
+        payload.pending_edit_request_count = requests.length;
       }
-      payload.untrusted = true;
-      payload.untrusted_kinds = summaryKinds;
       // CO-4 / ED-4 / ST-6: fence user-entered comments and pending edit requests.
       return withPreview(
         {
           content: [
             {
               type: 'text',
-              text: `${fencedBlocks.join('\n')}\n${JSON.stringify(summaryMeta, null, 2)}`,
+              text: `${fencedBlocks.join('\n')}\n${JSON.stringify(
+                withUntrustedNotice(summaryMeta, summaryKinds, { includeKinds: true }),
+              )}`,
             },
           ],
-          structuredContent: payload,
+          structuredContent: withUntrustedNotice(payload, summaryKinds, { includeKinds: true }),
         },
         includePreviewText,
       );
     }
-    return withPreview(ok(payload), includePreviewText);
+    return withPreview(ok(applyReadUntrusted(payload, untrustedKinds)), includePreviewText);
   },
 
   async curio_diff(ctx, args) {
@@ -253,7 +280,7 @@ export const readHandlers: Partial<Record<McpToolName, ToolHandler>> = {
     }
     const summary = summarizeDiff(files);
     if (input.summary === true) {
-      return ok({
+      return diffResult({
         from: result.from.version,
         to: result.to.version,
         summary: true,
@@ -265,7 +292,7 @@ export const readHandlers: Partial<Record<McpToolName, ToolHandler>> = {
         note: 'The unified hunk text was omitted; call curio_diff without "summary" (optionally with "file") for the full patch.',
       });
     }
-    return ok({
+    return diffResult({
       from: result.from.version,
       to: result.to.version,
       unified: input.file === undefined ? result.unified : files.map((entry) => entry.patch).join(''),
@@ -292,6 +319,7 @@ export const readHandlers: Partial<Record<McpToolName, ToolHandler>> = {
         cursor: z.string().optional(),
       })
       .parse(args);
+    const normalizedType = normalizeArtifactTypeArgument(input.type, ['type']);
     // Modern (2026-07-28) requests carry no MCP session, so `session` has nothing to list.
     // The scope enum and schema stay unchanged for the legacy era.
     if (input.scope === 'session' && ctx.modern === true) {
@@ -305,7 +333,7 @@ export const readHandlers: Partial<Record<McpToolName, ToolHandler>> = {
     const result = await ctx.deps.artifacts.list(ctx.actor, {
       scope: input.scope,
       query: input.query,
-      type: input.type,
+      type: normalizedType,
       limit: input.limit ?? 20,
       cursor: input.cursor,
       folder_id: input.folder_id,
@@ -313,7 +341,7 @@ export const readHandlers: Partial<Record<McpToolName, ToolHandler>> = {
       ...(input.category ? { category: input.category } : {}),
       starred: input.starred,
     } as never);
-    return ok({
+    const payload = {
       artifacts: result.items.map((item) => ({
         slug: item.slug,
         title: item.title,
@@ -327,18 +355,30 @@ export const readHandlers: Partial<Record<McpToolName, ToolHandler>> = {
         url: `${ctx.deps.config.baseUrl}/a/${item.slug}`,
       })),
       next_cursor: result.nextCursor,
-    });
+    };
+    return result.items.length > 0
+      ? ok(withUntrustedNotice(payload, [ARTIFACT_METADATA_KIND], { includeKinds: true }))
+      : ok(payload);
   },
 
   async curio_versions(ctx, args) {
-    const input = z.object({ artifact: z.string() }).parse(args);
+    const input = z
+      .object({
+        artifact: z.string(),
+        limit: z.number().int().min(1).max(ABSOLUTE_MAX_VERSIONS_PER_ARTIFACT).optional(),
+      })
+      .parse(args);
     const result = await ctx.deps.artifacts.versions(ctx.actor, slugFrom(input.artifact));
-    return ok({
+    const limit = input.limit ?? DEFAULT_VERSIONS_PAGE_LIMIT;
+    const total = result.versions.length;
+    const page = result.versions.slice(0, limit);
+    const payload = {
       slug: result.artifact.slug,
       current_version: result.artifact.currentVersion,
-      versions: result.versions.map((version) => ({
+      versions: page.map((version) => ({
         version: version.version,
         author_id: version.author_id,
+        author_email: version.author_email,
         client: version.client,
         session_id: version.session_id,
         created_at: version.created_at,
@@ -346,7 +386,17 @@ export const readHandlers: Partial<Record<McpToolName, ToolHandler>> = {
         content_sha256: version.content_sha256,
         byte_size: version.byte_size,
       })),
-    });
+      total_versions: total,
+      more_available: total > page.length,
+      ...(total > page.length
+        ? {
+            hint: `Showing the ${page.length} most recent of ${total} retained versions. Pass limit (up to ${ABSOLUTE_MAX_VERSIONS_PER_ARTIFACT}) to list more.`,
+          }
+        : {}),
+    };
+    return page.length > 0
+      ? ok(withUntrustedNotice(payload, ['version_notes'], { includeKinds: true }))
+      : ok(payload);
   },
 
   async curio_whoami(ctx) {

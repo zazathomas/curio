@@ -353,7 +353,7 @@ async function runServiceSteps(
     } catch (error) {
       if (step.ignoreFailure) continue;
       const message = error instanceof Error ? error.message : String(error);
-      throw new Error(`${step.command} ${step.args.join(' ')} failed: ${message}`);
+      throw new Error(`${step.command} ${step.args.join(' ')} failed: ${message}`, { cause: error });
     }
   }
 }

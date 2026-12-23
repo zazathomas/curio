@@ -180,7 +180,7 @@ async function commitArchive(tempPath: string, out: string): Promise<void> {
     await link(tempPath, out);
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === 'EEXIST') {
-      throw new Error(`Refusing to overwrite existing file "${out}". Choose another --out path.`);
+      throw new Error(`Refusing to overwrite existing file "${out}". Choose another --out path.`, { cause: error });
     }
     throw error;
   }

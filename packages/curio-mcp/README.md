@@ -4,11 +4,11 @@ The Curio connector and human CLI. It forwards a host's stdio MCP session to a C
 server over Streamable HTTP, and it signs in with OAuth 2.1 so the same saved profile can
 be reused by any host.
 
-These instructions describe the connector built from this checkout. The published `curio-mcp@1.0.0` requires `CURIO_URL` and `CURIO_TOKEN` for stdio; it does not include top-level `doctor`. From the repository root after `pnpm install` and `pnpm build`:
+Sign in once, then check the connection. Saved sign-in for stdio hosts and `doctor` need version 1.0.1 or later.
 
 ```bash
-node packages/curio-mcp/dist/cli.js login --url https://curio.example.com
-node packages/curio-mcp/dist/cli.js doctor --url https://curio.example.com
+npx -y curio-mcp login --url https://curio.example.com
+npx -y curio-mcp doctor --url https://curio.example.com
 ```
 
 ## Connect a host
@@ -22,8 +22,8 @@ requests (including `HL-2` elicitation) back to the host.
 {
   "mcpServers": {
     "curio": {
-      "command": "node",
-      "args": ["/absolute/path/to/curio/packages/curio-mcp/dist/cli.js"],
+      "command": "npx",
+      "args": ["-y", "curio-mcp@1.0.1"],
       "env": { "CURIO_URL": "https://curio.example.com" }
     }
   }

@@ -455,9 +455,27 @@ export class ArtifactReads {
     const access = await resolveAccess(this.ctx.repo, actor, slug, { policy });
     assertCan(access, 'read_history', policy);
     const versions = await this.ctx.repo.listVersionMetadata(access.artifact.id);
+    // Author emails are exposed only to signed-in callers who already read history with a role;
+    // a public-link visitor (or any anonymous caller) never receives an email (AC-8).
+    const canSeeAuthors = actor.userId !== null && access.role !== null && !access.anonymous;
+    if (!canSeeAuthors) {
+      return {
+        artifact: access.artifact,
+        versions: versions.map((version) => versionView(version as ArtifactVersion)),
+      };
+    }
+    const authorIds = versions
+      .map((version) => version.createdBy)
+      .filter((id): id is string => typeof id === 'string' && id.length > 0);
+    // One batched lookup for the whole page, never one query per version row.
+    const authorEmails = new Map(
+      (await this.ctx.repo.findUsersByIds(authorIds)).map((user) => [user.id, user.email] as const),
+    );
     return {
       artifact: access.artifact,
-      versions: versions.map((version) => versionView(version as ArtifactVersion)),
+      versions: versions.map((version) =>
+        versionView(version as ArtifactVersion, authorEmails.get(version.createdBy ?? '') ?? null),
+      ),
     };
   }
 

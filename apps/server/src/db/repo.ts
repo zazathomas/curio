@@ -15,6 +15,8 @@ import {
   inspectSummarySchema,
   parseScopesJson,
   proposalPatchSchema,
+  resolveVersionLimit,
+  selectVersionsToPrune,
   type ArtifactPreview,
   type ArtifactSort,
   type Capability,
@@ -940,6 +942,27 @@ export interface VersionCommitHook {
   /** Runs after the version row and live artifact row are written; throwing rolls them back. */
   afterInsert?(tx: Repo, version: number): Promise<void>;
 }
+
+/** Bound on protected version rows read in one prune transaction (pins / open proposals). */
+const MAX_VERSION_PROTECTION_LOOKUP = 500;
+
+export interface RollingPruneOutcome {
+  /** Deleted version numbers, oldest first. */
+  deleted: number[];
+  /** True when a legal hold blocked deletion (the transaction made no changes). */
+  held: boolean;
+}
+
+export type MaxVersionUpdateOutcome =
+  | { outcome: 'artifact_gone' }
+  | { outcome: 'legal_hold'; legalHoldReason: string | null; targetLimit: number }
+  | {
+      outcome: 'truncation_required';
+      currentCount: number;
+      targetLimit: number;
+      versionsToRemove: number[];
+    }
+  | { outcome: 'updated'; effectiveLimit: number; truncatedVersions: number[] };
 
 export class Repo {
   constructor(
@@ -2614,6 +2637,167 @@ export class Repo {
     });
   }
 
+  /** Delete an exact set of version rows, chunked to stay below bind-parameter limits. */
+  private static async deleteVersionRows(tx: Repo, artifactId: string, versions: readonly number[]): Promise<void> {
+    const unique = [...new Set(versions)].sort((left, right) => left - right);
+    for (let index = 0; index < unique.length; index += 500) {
+      const chunk = unique.slice(index, index + 500);
+      const list = sql.join(chunk.map((version) => sql`${version}`), sql`, `);
+      await tx.query.run(
+        sql`DELETE FROM artifact_versions WHERE artifact_id = ${artifactId} AND version IN (${list})`,
+      );
+    }
+  }
+
+  /** One bounded query for the source versions of every declared pin on this artifact. */
+  private static async listPinnedSourceVersions(tx: Repo, artifactId: string): Promise<number[]> {
+    const rows = await tx.query.all<{ source_version: number }>(
+      sql`SELECT DISTINCT source_version FROM artifact_dependencies
+        WHERE source_artifact_id = ${artifactId}
+        ORDER BY source_version ASC LIMIT ${MAX_VERSION_PROTECTION_LOOKUP}`,
+    );
+    return rows.map((row) => num(row.source_version));
+  }
+
+  /** One bounded query for the base versions of open proposals on this artifact. */
+  private static async listOpenProposalBaseVersions(tx: Repo, artifactId: string): Promise<number[]> {
+    const rows = await tx.query.all<{ base_version: number }>(
+      sql`SELECT DISTINCT base_version FROM edit_proposals
+        WHERE artifact_id = ${artifactId} AND status = 'open'
+        ORDER BY base_version ASC LIMIT ${MAX_VERSION_PROTECTION_LOOKUP}`,
+    );
+    return rows.map((row) => num(row.base_version));
+  }
+
+  /** Pure selection fed with the locked transaction's versions and protection sets. */
+  private static async selectVersionsForLimit(
+    tx: Repo,
+    artifactId: string,
+    currentVersion: number,
+    limit: number,
+    versions: readonly Omit<ArtifactVersion, 'content' | 'files' | 'compiledJs'>[],
+  ): Promise<number[]> {
+    const pinnedVersions = await Repo.listPinnedSourceVersions(tx, artifactId);
+    const openProposalBaseVersions = await Repo.listOpenProposalBaseVersions(tx, artifactId);
+    return selectVersionsToPrune({
+      versions: versions.map((version) => ({
+        version: version.version,
+        createdBy: version.createdBy,
+        createdVia: version.createdVia,
+        changeNote: version.changeNote,
+      })),
+      currentVersion,
+      limit,
+      pinnedVersions,
+      openProposalBaseVersions,
+    });
+  }
+
+  /**
+   * Rolling CM-8 prune in one locked transaction: re-read the live version, limit and legal
+   * hold, choose with the pure selector, then delete exactly those rows. A hold placed before
+   * the transaction wins and skips deletion; a concurrent publish or protection change
+   * serializes on the same artifact row lock.
+   */
+  async pruneVersionsToLimit(artifactId: string, policyMaxVersions: number): Promise<RollingPruneOutcome> {
+    return this.withInspectionTransaction(async (tx) => {
+      const lockClause = tx.dialect === 'postgres' ? sql` FOR UPDATE` : sql``;
+      const artifact = await tx.query.get<Record<string, unknown>>(
+        sql`SELECT id, current_version, max_versions, legal_hold FROM artifacts
+          WHERE id = ${artifactId} AND deleted_at IS NULL${lockClause}`,
+      );
+      if (!artifact) return { deleted: [], held: false };
+      if (bool(artifact.legal_hold)) return { deleted: [], held: true };
+      const limit = resolveVersionLimit(numOrNull(artifact.max_versions), policyMaxVersions);
+      const versions = await tx.listVersionMetadata(artifactId);
+      if (versions.length <= limit) return { deleted: [], held: false };
+      const selected = await Repo.selectVersionsForLimit(
+        tx,
+        artifactId,
+        num(artifact.current_version),
+        limit,
+        versions,
+      );
+      if (selected.length === 0) return { deleted: [], held: false };
+      const deleted = [...selected].sort((left, right) => left - right);
+      await Repo.deleteVersionRows(tx, artifactId, deleted);
+      await tx.cleanupPrunedInspections(artifactId, deleted);
+      return { deleted, held: false };
+    });
+  }
+
+  /**
+   * Apply a new per-artifact version limit atomically. Selection, legal-hold re-check,
+   * confirmation-set comparison, deletion of exactly the selected rows and the limit update
+   * all happen under the artifact row lock.
+   */
+  async applyMaxVersionLimit(input: {
+    artifactId: string;
+    maxVersions: number | null;
+    policyMaxVersions: number;
+    truncate: boolean;
+    expectedVersions?: readonly number[] | undefined;
+    updatedAt: number;
+  }): Promise<MaxVersionUpdateOutcome> {
+    return this.withInspectionTransaction(async (tx) => {
+      const lockClause = tx.dialect === 'postgres' ? sql` FOR UPDATE` : sql``;
+      const artifact = await tx.query.get<Record<string, unknown>>(
+        sql`SELECT id, current_version, legal_hold, legal_hold_reason FROM artifacts
+          WHERE id = ${input.artifactId} AND deleted_at IS NULL${lockClause}`,
+      );
+      if (!artifact) return { outcome: 'artifact_gone' };
+      const targetLimit = resolveVersionLimit(input.maxVersions, input.policyMaxVersions);
+      const versions = await tx.listVersionMetadata(input.artifactId);
+      let selected: number[] = [];
+      if (versions.length > targetLimit) {
+        const chosen = await Repo.selectVersionsForLimit(
+          tx,
+          input.artifactId,
+          num(artifact.current_version),
+          targetLimit,
+          versions,
+        );
+        selected = [...chosen].sort((left, right) => left - right);
+      }
+      if (selected.length > 0 && bool(artifact.legal_hold)) {
+        return {
+          outcome: 'legal_hold',
+          legalHoldReason: strOrNull(artifact.legal_hold_reason),
+          targetLimit,
+        };
+      }
+      if (selected.length > 0 && !input.truncate) {
+        return {
+          outcome: 'truncation_required',
+          currentCount: versions.length,
+          targetLimit,
+          versionsToRemove: selected,
+        };
+      }
+      if (input.expectedVersions !== undefined) {
+        const expected = [...new Set(input.expectedVersions)].sort((left, right) => left - right);
+        const matches =
+          expected.length === selected.length && expected.every((version, index) => version === selected[index]);
+        if (!matches) {
+          return {
+            outcome: 'truncation_required',
+            currentCount: versions.length,
+            targetLimit,
+            versionsToRemove: selected,
+          };
+        }
+      }
+      if (selected.length > 0) {
+        await Repo.deleteVersionRows(tx, input.artifactId, selected);
+        await tx.cleanupPrunedInspections(input.artifactId, selected);
+      }
+      await tx.query.run(
+        sql`UPDATE artifacts SET max_versions = ${input.maxVersions}, updated_at = ${input.updatedAt} WHERE id = ${input.artifactId}`,
+      );
+      return { outcome: 'updated', effectiveLimit: targetLimit, truncatedVersions: selected };
+    });
+  }
+
   /**
    * One version's metadata: identical to `findVersion` except that `content`, `files` and
    * `compiledJs` are null because `content`, `files_json` and `compiled_js` are never
@@ -3699,8 +3883,13 @@ export class Repo {
   async upsertDependency(dependency: ArtifactDependency, limit: number): Promise<DependencyUpsertOutcome> {
     return this.transaction(async (tx) => {
       const lockClause = this.dialect === 'postgres' ? sql` FOR UPDATE` : sql``;
+      // Lock both endpoints (in id order) so a version prune on the source serializes with a
+      // pin that would protect one of its versions, without a cross-pin deadlock.
+      for (const id of [...new Set([dependency.artifactId, dependency.sourceArtifactId])].sort()) {
+        await tx.query.get(sql`SELECT id FROM artifacts WHERE id = ${id}${lockClause}`);
+      }
       const artifact = await tx.query.get<Record<string, unknown>>(
-        sql`SELECT id FROM artifacts WHERE id = ${dependency.artifactId} AND deleted_at IS NULL${lockClause}`,
+        sql`SELECT id FROM artifacts WHERE id = ${dependency.artifactId} AND deleted_at IS NULL`,
       );
       // Soft-deleted or purged while the request was in flight: nothing left to pin onto.
       if (!artifact) return { outcome: 'artifact_gone' };
@@ -3782,17 +3971,28 @@ export class Repo {
    * keeps lineage inside one artifact, so a cross-artifact id is refused instead of stored.
    */
   async insertProposal(proposal: EditProposal): Promise<void> {
+    if (this.dbHandle) return this.transaction((tx) => Repo.insertProposalIn(tx, proposal));
+    return Repo.insertProposalIn(this, proposal);
+  }
+
+  /**
+   * Insert under the artifact row lock so an open proposal's base version cannot be deleted by
+   * a concurrent prune. Callers already inside a transaction use the active handle.
+   */
+  private static async insertProposalIn(tx: Repo, proposal: EditProposal): Promise<void> {
     Repo.assertLinked(proposal);
+    const lockClause = tx.dialect === 'postgres' ? sql` FOR UPDATE` : sql``;
+    await tx.query.get(sql`SELECT id FROM artifacts WHERE id = ${proposal.artifactId}${lockClause}`);
     const predecessorId = Repo.predecessorOf(proposal);
     if (predecessorId !== null) {
-      const predecessor = await this.query.get<Record<string, unknown>>(
+      const predecessor = await tx.query.get<Record<string, unknown>>(
         sql`SELECT artifact_id FROM edit_proposals WHERE id = ${predecessorId}`,
       );
       if (!predecessor || String(predecessor.artifact_id) !== proposal.artifactId) {
         throw new Error(`Proposal predecessor ${predecessorId} does not exist on artifact ${proposal.artifactId}.`);
       }
     }
-    await Repo.insertProposalRow(this, proposal);
+    await Repo.insertProposalRow(tx, proposal);
   }
 
   /**
@@ -3982,7 +4182,7 @@ export class Repo {
     );
   }
 
-  /** Set (or clear to default 10) the per-artifact max version cap (1..20). */
+  /** Set (or clear to the default) the per-artifact max version cap (1..ceiling). */
   async setArtifactMaxVersions(id: string, maxVersions: number | null, updatedAt: number): Promise<void> {
     await this.query.run(
       sql`UPDATE artifacts SET max_versions = ${maxVersions}, updated_at = ${updatedAt} WHERE id = ${id}`,

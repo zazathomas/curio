@@ -531,7 +531,6 @@
   background: var(--color-surface);
   --curio-mx: 50%;
   --curio-my: 50%;
-  --curio-stagger-step: 16ms;
 }
 
 /* Pointer-tracked 1px radial hairline border spotlight (Tactile Precision). */
@@ -573,30 +572,8 @@
   border-color: var(--color-accent);
 }
 
-/* Subtle micro-stagger on initial card grid entry using sibling-index() + literal @supports fallback.
-   Uses opacity + geometric clip-path reveal so outer grid coordinates stay rock-steady from frame 0. */
-@media (prefers-reduced-motion: no-preference) {
-  .curio-gallery-grid > .filecard {
-    animation: curio-card-stagger 240ms cubic-bezier(0.2, 0.85, 0.25, 1) backwards;
-    animation-delay: calc(var(--sibling-index, 1) * var(--curio-stagger-step));
-  }
-
-  @supports (animation-delay: calc(sibling-index() * 0.1s)) {
-    .curio-gallery-grid > .filecard {
-      animation-delay: calc(sibling-index() * var(--curio-stagger-step));
-    }
-  }
-}
-
-@keyframes curio-card-stagger {
-  from {
-    opacity: 0.01;
-    clip-path: inset(0 0 10% 0 round var(--radius-card));
-  }
-  to {
-    opacity: 1;
-    clip-path: inset(0 0 0 0 round var(--radius-card));
-  }
+.library-results[data-first-view] {
+  animation: none;
 }
 
 .filecard.is-dragging,
@@ -1953,155 +1930,6 @@
 
 .file-star:active {
   transform: scale(0.9);
-}
-
-/* ========================================================================= */
-/* Living Hover Thumbnails (compositor-only, opted in under no-preference)   */
-/* ========================================================================= */
-
-.library-artwork::before {
-  content: '';
-  position: absolute;
-  inset: 0;
-  z-index: 3;
-  background: linear-gradient(115deg, transparent 36%, rgb(255 255 255 / 0.14) 50%, transparent 64%);
-  translate: -115% 0;
-  opacity: 0;
-  pointer-events: none;
-}
-
-@media (prefers-reduced-motion: no-preference) {
-  .filecard:hover .library-artwork::before {
-    opacity: 1;
-    animation: curio-thumb-sheen 600ms ease-out forwards;
-  }
-
-  /* React bar chart springs subtly upward on hover. */
-  .thumb-bar-row i {
-    transform-origin: bottom center;
-    transition: transform 340ms ease-out;
-    transition-timing-function: linear(0, 0.32 12%, 0.92 34%, 1.09 56%, 0.98 78%, 1);
-  }
-
-  .thumb-bar-row i:nth-child(2) { transition-delay: 30ms; }
-  .thumb-bar-row i:nth-child(3) { transition-delay: 60ms; }
-  .thumb-bar-row i:nth-child(4) { transition-delay: 90ms; }
-  .thumb-bar-row i:nth-child(5) { transition-delay: 120ms; }
-
-  .filecard:hover .thumb-bar-row i,
-  .filecard:focus-within .thumb-bar-row i {
-    transform: scaleY(1.14);
-  }
-
-  /* HTML dashboard KPI cards gently lift and bars widen. */
-  .thumb-kpi {
-    transition: transform 240ms ease-out;
-  }
-  .thumb-kpi:nth-child(2) { transition-delay: 30ms; }
-  .thumb-kpi:nth-child(3) { transition-delay: 60ms; }
-
-  .thumb-kpi-bar {
-    transform-origin: left center;
-    transition: transform 260ms ease-out;
-  }
-
-  .filecard:hover .thumb-kpi,
-  .filecard:focus-within .thumb-kpi {
-    transform: translateY(-2px);
-  }
-
-  .filecard:hover .thumb-kpi-bar,
-  .filecard:focus-within .thumb-kpi-bar {
-    transform: scaleX(1.12);
-  }
-
-  /* Kanban board top cards gently elevate. */
-  .thumb-board-card {
-    transition: transform 280ms ease-out, box-shadow 220ms ease;
-    transition-timing-function: linear(0, 0.32 12%, 0.92 35%, 1.08 58%, 1), ease;
-  }
-
-  .thumb-board-col:nth-child(2) .thumb-board-card:first-of-type { transition-delay: 45ms; }
-  .thumb-board-col:nth-child(3) .thumb-board-card:first-of-type { transition-delay: 90ms; }
-
-  .filecard:hover .thumb-board-card:first-of-type,
-  .filecard:focus-within .thumb-board-card:first-of-type {
-    transform: translateY(-3px);
-    box-shadow: 0 4px 10px -4px rgb(52 48 90 / 0.25);
-  }
-
-  /* Markdown document sheet straightens slightly and quote seal breathes. */
-  .thumb-doc-page,
-  .thumb-doc-quote {
-    transition: transform 280ms cubic-bezier(0.22, 1, 0.36, 1);
-  }
-
-  .filecard:hover .thumb-doc-page,
-  .filecard:focus-within .thumb-doc-page {
-    transform: rotate(-0.6deg) translateY(-2px);
-  }
-
-  .filecard:hover .thumb-doc-quote,
-  .filecard:focus-within .thumb-doc-quote {
-    transform: scale(1.06);
-  }
-
-  /* Slides orb & ring drift gently. */
-  .thumb-slides-orb,
-  .thumb-slides-ring {
-    transition: transform 360ms cubic-bezier(0.22, 1, 0.36, 1);
-  }
-
-  .filecard:hover .thumb-slides-orb,
-  .filecard:focus-within .thumb-slides-orb {
-    transform: translate(-3px, -50%) scale(1.04);
-  }
-
-  .filecard:hover .thumb-slides-ring,
-  .filecard:focus-within .thumb-slides-ring {
-    transform: translateY(-50%) rotate(-19deg);
-  }
-
-  /* Mermaid/Excalidraw/CSV/Note micro-lift. */
-  .thumb-flow-node,
-  .thumb-sticky,
-  .thumb-sketch-box,
-  .thumb-csv-window,
-  .thumb-note-sheet {
-    transition: transform 260ms cubic-bezier(0.22, 1, 0.36, 1);
-  }
-
-  .filecard:hover .thumb-flow-node.is-mint,
-  .filecard:focus-within .thumb-flow-node.is-mint,
-  .filecard:hover .thumb-csv-window,
-  .filecard:focus-within .thumb-csv-window,
-  .filecard:hover .thumb-note-sheet,
-  .filecard:focus-within .thumb-note-sheet {
-    transform: translateY(-2px);
-  }
-
-  .filecard:hover .thumb-sticky,
-  .filecard:focus-within .thumb-sticky {
-    transform: rotate(-2deg) translateY(-2px);
-  }
-
-  .filecard:hover .thumb-sketch-box,
-  .filecard:focus-within .thumb-sketch-box {
-    transform: rotate(1deg) translateY(-2px);
-  }
-}
-
-@keyframes curio-thumb-sheen {
-  from {
-    translate: -115% 0;
-  }
-  to {
-    translate: 120% 0;
-  }
-}
-
-:root[data-theme='high-contrast'] .library-artwork::before {
-  display: none;
 }
 
 .file-star svg {

@@ -186,7 +186,10 @@ async function measure(browser: Browser): Promise<ColdSample> {
       expect(file.transfer_bytes, `${file.url} transferred bytes`).toBeGreaterThan(0);
       if (file.decoded_bytes >= COMPRESSION_THRESHOLD_BYTES) {
         expect(file.content_encoding, `${file.url} arrived compressed`).toMatch(/^(?:gzip|deflate)$/);
-        expect(file.transfer_bytes, `${file.url} is smaller on the wire than decoded`).toBeLessThan(file.decoded_bytes);
+        // Transfer counts response headers too, which outweigh the saving on a file of about 1 KB.
+        if (file.decoded_bytes >= 4 * COMPRESSION_THRESHOLD_BYTES) {
+          expect(file.transfer_bytes, `${file.url} is smaller on the wire than decoded`).toBeLessThan(file.decoded_bytes);
+        }
       }
     }
     return {

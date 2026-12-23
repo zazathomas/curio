@@ -42,7 +42,7 @@ test.describe('UI checklist regression fixes (#2, #5, #6, #7, #8, #9, #10, #11)'
     await signIn(context, 'operator@example.com');
     await page.goto('/admin');
     await expect(page.getByRole('heading', { name: 'Operator panel' })).toBeVisible();
-    await expect(page.getByText('0 = default (5 rolling versions per artifact; ceiling 20)')).toBeVisible();
+    await expect(page.getByText('0 = default (25 rolling versions per artifact; ceiling 100)')).toBeVisible();
     await expect(page.getByText('0 = unlimited')).toHaveCount(0);
   });
 

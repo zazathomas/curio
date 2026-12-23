@@ -880,7 +880,7 @@ describe('metadata-only version reads', () => {
     const pruned = await webRequest(h, owner, `/api/v1/artifacts/${artifact.slug}?version=1&include_content=false`);
     expect(pruned.body).toMatchObject({
       error: 'version_pruned',
-      message: 'Version 1 was pruned by the rolling 2-version retention window (current version is v3).',
+      message: 'Curio keeps up to 2 versions of this artifact. Version 1 has been removed. The current version is v3.',
       ...prunedDetails,
     });
     expect((await webRequest(h, owner, `/api/v1/artifacts/${artifact.slug}?version=99&include_content=false`)).body).toMatchObject({

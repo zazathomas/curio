@@ -21,6 +21,7 @@ import {
   defaultAgentsConfigPath,
   loadAgentsConfig,
   parseAgentsConfig,
+  type AgentEntryConfig,
   type AgentRunner,
   type AgentsConfig,
 } from './config.js';
@@ -31,8 +32,8 @@ import { authorizedFetch, createTokenProvider, type FetchLike, type TokenProvide
 const AGENT_HELP = `curio-mcp agent — always-on Curio multi-agent supervisor
 
 Usage:
-  curio-mcp agent init [--config <path>] [--url <url>] [--name <handle>] [--runner pi|claude|codex|opencode] [--cwd <dir>] [--force]
-  curio-mcp agent add --name <handle> --runner <cli> [--cwd <dir>] [--model <id>] [--system <text>] [--catch-all] [--worktree] [--config <path>]
+  curio-mcp agent init [--config <path>] [--url <url>] [--name <handle>] [--runner pi|claude|codex|opencode] [--cwd <dir>] [--force] [--no-preapprove]
+  curio-mcp agent add --name <handle> --runner <cli> [--cwd <dir>] [--model <id>] [--system <text>] [--catch-all] [--worktree] [--config <path>] [--no-preapprove]
   curio-mcp agent remove <handle> [--config <path>]
   curio-mcp agent list [--config <path>] [--json]
   curio-mcp agent prune [--config <path>] [--max-age-days <n>] [--dry-run]
@@ -44,7 +45,56 @@ Config:
   Defaults to ~/.config/curio/agents.json (or $CURIO_CONFIG_DIR/agents.json).
   \`init\` is interactive on a TTY (detects installed runner CLIs); with --runner/--name or on a
   non-interactive stream it writes a config without prompting.
+  New claude agents get least-privilege Curio MCP allow rules in extra_args (skip with
+  --no-preapprove). Codex allows the same tools by default.
 `;
+
+/**
+ * Least-privilege Curio tools an always-on agent needs: self-check, read, comment, patch,
+ * create and stage proposals. Sharing, revoking, deleting, restoring, storage writes,
+ * governance switches and merging/rejecting proposals are deliberately excluded.
+ */
+export const ALWAYS_ON_AGENT_TOOLS = [
+  'curio_whoami',
+  'curio_get',
+  'curio_list',
+  'curio_versions',
+  'curio_diff',
+  'curio_comments_list',
+  'curio_proposals_list',
+  'curio_comment_add',
+  'curio_patch',
+  'curio_update',
+  'curio_create',
+  'curio_propose',
+] as const;
+
+/** Claude Code allow rules use `mcp__curio__<tool>`; explicit names keep the choice editable. */
+function claudePreapprovalArgs(): string[] {
+  return ['--allowedTools', ALWAYS_ON_AGENT_TOOLS.map((tool) => `mcp__curio__${tool}`).join(',')];
+}
+
+const CODEX_SKIP_GIT_FLAG = '--skip-git-repo-check';
+
+/** Per-tool approval tables for ~/.codex/config.toml; Curio only prints them, never edits the file. */
+function codexApprovalTomlFor(tools: readonly string[]): string {
+  return tools.map((tool) => `[mcp_servers.curio.tools.${tool}]\napproval_mode = "approve"`).join('\n');
+}
+
+interface PreapprovalOutcome {
+  name: string;
+  runner: AgentRunner;
+  preapprove: boolean;
+}
+
+function writePreapprovalGuidance(outcomes: readonly PreapprovalOutcome[], writeOut: (text: string) => void): void {
+  for (const outcome of outcomes) {
+    if (!outcome.preapprove || outcome.runner !== 'claude') continue;
+    writeOut(
+      `Pre-approved Curio tools for @${outcome.name}: ${ALWAYS_ON_AGENT_TOOLS.join(', ')}; sharing and deleting were not pre-approved.\n`,
+    );
+  }
+}
 
 interface ParsedAgentArgs {
   flags: Map<string, string | boolean>;
@@ -143,7 +193,7 @@ async function unknownConfigKeys(filePath: string): Promise<string[]> {
     return [];
   }
   if (!raw || typeof raw !== 'object') return [];
-  const topKnown = new Set(Object.keys(agentsConfigSchema.innerType().shape));
+  const topKnown = new Set(Object.keys(agentsConfigSchema.shape));
   const agentKnown = new Set(Object.keys(agentConfigSchema.shape));
   const unknown: string[] = [];
   for (const key of Object.keys(raw as Record<string, unknown>)) {
@@ -284,6 +334,7 @@ interface InteractiveAgentDraft {
   cwd: string;
   catchAll: boolean;
   worktree: boolean;
+  preapprove: boolean;
 }
 
 /** Interactive `agent init`: pick detected CLIs, name each agent, choose cwd/worktree/catch_all and the server URL. */
@@ -303,6 +354,7 @@ async function runInteractiveInit(
     { value: MANUAL_RUNNER_CHOICE, label: `Other (type one of: ${AGENT_RUNNERS.join(', ')})` },
   ];
   const flagCwd = path.resolve(stringFlag(args, 'cwd') ?? process.cwd());
+  const noPreapprove = args.flags.get('no-preapprove') === true;
   const usedNames = new Set<string>();
   const drafts: InteractiveAgentDraft[] = [];
   let catchAllAssigned = false;
@@ -363,8 +415,18 @@ async function runInteractiveInit(
       catchAllAssigned = catchAll;
     }
 
+    let preapprove = false;
+    if (runner === 'claude') {
+      preapprove = noPreapprove
+        ? false
+        : await prompt.confirm(
+            `Pre-approve the Curio tools @${name} needs (read, comment, create, edit; no sharing or deleting)?`,
+            true,
+          );
+    }
+
     usedNames.add(name.toLowerCase());
-    drafts.push({ name, runner, cwd, catchAll, worktree });
+    drafts.push({ name, runner, cwd, catchAll, worktree, preapprove });
     if (!(await prompt.confirm('Add another agent?', false))) break;
   }
 
@@ -402,6 +464,7 @@ function initAgentsConfig(options: { url?: string; agents: InteractiveAgentDraft
       max_output_bytes: DEFAULT_MAX_OUTPUT_BYTES,
       session_max_turns: DEFAULT_SESSION_MAX_TURNS,
       worktree: agent.worktree,
+      ...(agent.runner === 'claude' && agent.preapprove ? { extra_args: claudePreapprovalArgs() } : {}),
     })),
   });
 }
@@ -410,6 +473,7 @@ export async function runAgentInit(args: ParsedAgentArgs, deps: AgentCliDeps = {
   const writeOut = deps.stdout ?? ((text: string) => process.stdout.write(text));
   const targetPath = path.resolve(stringFlag(args, 'config') ?? defaultAgentsConfigPath());
   const force = args.flags.get('force') === true;
+  const noPreapprove = args.flags.get('no-preapprove') === true;
 
   if (!force && (await fileExists(targetPath))) {
     throw new Error(
@@ -425,9 +489,15 @@ export async function runAgentInit(args: ParsedAgentArgs, deps: AgentCliDeps = {
 
   try {
     let config: AgentsConfig;
+    let preapprovals: PreapprovalOutcome[];
     if (prompt) {
       const answers = await runInteractiveInit(args, prompt, writeOut);
       config = initAgentsConfig(answers);
+      preapprovals = answers.agents.map((agent) => ({
+        name: agent.name,
+        runner: agent.runner,
+        preapprove: agent.preapprove,
+      }));
     } else {
       const runnerInput = (explicitRunner ?? 'pi').trim().toLowerCase();
       if (!AGENT_RUNNERS.includes(runnerInput as AgentRunner)) {
@@ -438,10 +508,12 @@ export async function runAgentInit(args: ParsedAgentArgs, deps: AgentCliDeps = {
       const cwd = path.resolve(stringFlag(args, 'cwd') ?? process.cwd());
       const stored = await readCredentials();
       const url = stringFlag(args, 'url') ?? process.env.CURIO_URL?.trim() ?? stored?.base_url;
+      const preapprove = !noPreapprove && runner === 'claude';
       config = initAgentsConfig({
         ...(url ? { url } : {}),
-        agents: [{ name, runner, cwd, catchAll: true, worktree: false }],
+        agents: [{ name, runner, cwd, catchAll: true, worktree: false, preapprove }],
       });
+      preapprovals = [{ name, runner, preapprove }];
     }
 
     await mkdir(path.dirname(targetPath), { recursive: true, mode: 0o700 });
@@ -455,6 +527,7 @@ export async function runAgentInit(args: ParsedAgentArgs, deps: AgentCliDeps = {
         `  2. Verify setup:             curio-mcp agent doctor --config ${targetPath}\n` +
         `  3. Start supervisor:         curio-mcp agent start --config ${targetPath}\n`,
     );
+    writePreapprovalGuidance(preapprovals, writeOut);
     return 0;
   } finally {
     await prompt?.close?.();
@@ -478,9 +551,9 @@ async function readRawAgentsConfig(filePath: string): Promise<{ path: string; ra
     raw = JSON.parse(await readFile(resolved, 'utf8'));
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
-      throw new Error(`Agent config not found at ${resolved}. Run \`curio-mcp agent init\` to create one.`);
+      throw new Error(`Agent config not found at ${resolved}. Run \`curio-mcp agent init\` to create one.`, { cause: error });
     }
-    throw new Error(`Failed to read agent config at ${resolved}: ${error instanceof Error ? error.message : String(error)}`);
+    throw new Error(`Failed to read agent config at ${resolved}: ${error instanceof Error ? error.message : String(error)}`, { cause: error });
   }
   if (!raw || typeof raw !== 'object' || !Array.isArray((raw as { agents?: unknown }).agents)) {
     throw new Error(`Invalid agent config at ${resolved}: expected a JSON object with an "agents" array.`);
@@ -498,12 +571,15 @@ export async function runAgentAdd(args: ParsedAgentArgs, deps: AgentCliDeps = {}
   const runnerInput = stringFlag(args, 'runner')?.trim().toLowerCase();
   if (!name || !runnerInput) {
     throw new Error(
-      'Usage: curio-mcp agent add --name <handle> --runner <cli> [--cwd <dir>] [--model <id>] [--system <text>] [--catch-all] [--worktree] [--config <path>]',
+      'Usage: curio-mcp agent add --name <handle> --runner <cli> [--cwd <dir>] [--model <id>] [--system <text>] [--catch-all] [--worktree] [--config <path>] [--no-preapprove]',
     );
   }
   if (!AGENT_RUNNERS.includes(runnerInput as AgentRunner)) {
     throw new Error(`Unsupported --runner "${runnerInput}". Choose one of: ${AGENT_RUNNERS.join(', ')}.`);
   }
+  const runner = runnerInput as AgentRunner;
+  const noPreapprove = args.flags.get('no-preapprove') === true;
+  const preapprove = !noPreapprove && runner === 'claude';
   const { path: configPath, raw } = await readRawAgentsConfig(stringFlag(args, 'config') ?? defaultAgentsConfigPath());
   if (raw.agents.some((entry) => agentNameOf(entry)?.toLowerCase() === name.toLowerCase())) {
     throw new Error(`Agent "@${name}" is already configured in ${configPath}. Handles are unique (case-insensitive); choose another --name.`);
@@ -518,6 +594,7 @@ export async function runAgentAdd(args: ParsedAgentArgs, deps: AgentCliDeps = {}
     cwd: path.resolve(cwd ?? process.cwd()),
     ...(model ? { model } : {}),
     ...(system ? { system } : {}),
+    ...(runner === 'claude' && preapprove ? { extra_args: claudePreapprovalArgs() } : {}),
     catch_all: args.flags.get('catch-all') === true,
     worktree: args.flags.get('worktree') === true,
   };
@@ -531,6 +608,7 @@ export async function runAgentAdd(args: ParsedAgentArgs, deps: AgentCliDeps = {}
       `Review: curio-mcp agent doctor --config ${configPath}\n` +
       `Apply:  restart the supervisor (or send it SIGHUP) to pick up the new agent.\n`,
   );
+  writePreapprovalGuidance([{ name, runner, preapprove }], writeOut);
   return 0;
 }
 
@@ -683,6 +761,7 @@ async function activeSessionFiles(stateDir: string, stateFile: string): Promise<
     if ((error as NodeJS.ErrnoException).code === 'ENOENT') return active;
     throw new Error(
       `Cannot read ${stateFile}: ${error instanceof Error ? error.message : String(error)}. Refusing to prune because active sessions cannot be determined.`,
+      { cause: error },
     );
   }
   const agents = (parsed as { agents?: unknown }).agents;
@@ -767,107 +846,698 @@ export interface DoctorCheck {
 
 type DetectableRunner = (typeof DETECTABLE_RUNNERS)[number];
 
-/** Standard local MCP configuration files per runner CLI, read-only (never created or modified). */
-const MCP_CONFIG_LOCATIONS: Record<DetectableRunner, { files: string[]; hint: string }> = {
-  pi: {
-    files: ['.pi/agent/mcp.json'],
-    hint: 'pi mcp add curio --url <curio-url>/mcp',
-  },
-  claude: {
-    files: ['.claude.json', '.claude/settings.json'],
-    hint: 'claude mcp add --transport http curio <curio-url>/mcp',
-  },
-  codex: {
-    files: ['.codex/config.toml'],
-    hint: 'codex mcp add curio --url <curio-url>/mcp',
-  },
-  opencode: {
-    files: ['.config/opencode/opencode.json'],
-    hint: 'add a "curio" server under "mcp" -> "servers" in ~/.config/opencode/opencode.json (see docs/agents.md)',
-  },
-};
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
 
-/** True when a parsed JSON MCP config registers a server named `curio` (`mcpServers.curio`, `mcp.servers.curio`, ...). */
-function hasCurioMcpEntry(value: unknown, depth = 0): boolean {
-  if (!value || typeof value !== 'object' || depth > 5) return false;
-  if (Array.isArray(value)) return value.some((item) => hasCurioMcpEntry(item, depth + 1));
-  for (const [key, child] of Object.entries(value as Record<string, unknown>)) {
-    if (key.toLowerCase() === 'curio' && child && typeof child === 'object') return true;
-    if (hasCurioMcpEntry(child, depth + 1)) return true;
+type OptionalText = { state: 'ok'; text: string } | { state: 'missing' } | { state: 'unreadable' };
+
+/** Reads a file without throwing: ENOENT means absent; any other failure is "unreadable". */
+async function readOptionalText(filePath: string): Promise<OptionalText> {
+  try {
+    return { state: 'ok', text: await readFile(filePath, 'utf8') };
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return { state: 'missing' };
+    return { state: 'unreadable' };
   }
-  return false;
+}
+
+function parseJsonText(text: string): { ok: true; value: unknown } | { ok: false } {
+  try {
+    return { ok: true, value: JSON.parse(text) };
+  } catch {
+    return { ok: false };
+  }
+}
+
+/** The top-level `mcpServers.curio` entry of a parsed JSON config, when there is one. */
+function topLevelCurioServer(value: unknown): Record<string, unknown> | null {
+  const entry = isRecord(value) && isRecord(value.mcpServers) ? value.mcpServers.curio : null;
+  return isRecord(entry) ? entry : null;
+}
+
+/** Strips JSONC line and block comments without touching strings. */
+function stripJsoncComments(text: string): string {
+  let out = '';
+  let inString = false;
+  let escaped = false;
+  let index = 0;
+  while (index < text.length) {
+    const char = text[index]!;
+    const next = text[index + 1];
+    if (inString) {
+      out += char;
+      if (escaped) escaped = false;
+      else if (char === '\\') escaped = true;
+      else if (char === '"') inString = false;
+      index += 1;
+      continue;
+    }
+    if (char === '"') {
+      inString = true;
+      out += char;
+      index += 1;
+      continue;
+    }
+    if (char === '/' && next === '/') {
+      index += 2;
+      while (index < text.length && text[index] !== '\n') index += 1;
+      continue;
+    }
+    if (char === '/' && next === '*') {
+      index += 2;
+      while (index < text.length && !(text[index] === '*' && text[index + 1] === '/')) index += 1;
+      index += 2;
+      continue;
+    }
+    out += char;
+    index += 1;
+  }
+  return out;
+}
+
+/** Drops trailing commas before `}` or `]` without touching strings. */
+function stripTrailingCommas(text: string): string {
+  let out = '';
+  let inString = false;
+  let escaped = false;
+  let index = 0;
+  while (index < text.length) {
+    const char = text[index]!;
+    if (inString) {
+      out += char;
+      if (escaped) escaped = false;
+      else if (char === '\\') escaped = true;
+      else if (char === '"') inString = false;
+      index += 1;
+      continue;
+    }
+    if (char === '"') {
+      inString = true;
+      out += char;
+      index += 1;
+      continue;
+    }
+    if (char === ',') {
+      let lookahead = index + 1;
+      while (lookahead < text.length && /\s/.test(text[lookahead]!)) lookahead += 1;
+      if (text[lookahead] === '}' || text[lookahead] === ']') {
+        index += 1;
+        continue;
+      }
+    }
+    out += char;
+    index += 1;
+  }
+  return out;
+}
+
+function parseJsonc(text: string): unknown {
+  return JSON.parse(stripTrailingCommas(stripJsoncComments(text)));
+}
+
+/** The agent cwd and its parents up to and including the git root (just cwd outside git). */
+async function dirsUpToGitRoot(startDir: string): Promise<string[]> {
+  const resolved = path.resolve(startDir);
+  const dirs: string[] = [];
+  let current = resolved;
+  for (;;) {
+    dirs.push(current);
+    if (await fileExists(path.join(current, '.git'))) return dirs;
+    const parent = path.dirname(current);
+    if (parent === current) return [resolved];
+    current = parent;
+  }
 }
 
 /** Codex TOML: a `[mcp_servers.curio]` (optionally quoted) table header. */
 const CODEX_CURIO_TABLE = /^\s*\[\s*mcp_servers\s*\.\s*(?:"curio"|'curio'|curio)\s*\]\s*(?:#.*)?$/m;
 
+/** `${CURIO_TOKEN}`, `{env:CURIO_TOKEN}`, or codex's `bearer_token_env_var` / `env_vars`; literal values do not match. */
+const READS_CURIO_TOKEN_FROM_ENV =
+  /\$\{?CURIO_TOKEN\b|\{env:CURIO_TOKEN\}|bearer_token_env_var\s*=\s*["']CURIO_TOKEN["']|env_vars\s*=\s*\[[^\]]*["']CURIO_TOKEN["']/;
+
+/** The `[mcp_servers.curio]` table and its sub-tables, without comments. */
+function codexCurioTables(text: string): string {
+  const kept: string[] = [];
+  let inside = false;
+  for (const rawLine of text.split(/\r?\n/)) {
+    const line = stripTomlComment(rawLine).trim();
+    const header = parseTomlTableHeader(line);
+    if (header) inside = header[0] === 'mcp_servers' && header[1] === 'curio';
+    if (inside) kept.push(line);
+  }
+  return kept.join('\n');
+}
+
 export interface RunnerMcpConfigInspection {
   runner: DetectableRunner;
   /** File that registers the `curio` server, when found. */
   foundIn: string | null;
+  /** The registration reads `CURIO_TOKEN` from the environment, which always-on runs never receive. */
+  needsStrippedToken: boolean;
   /** Absolute paths that exist but could not be read or parsed (never fails the check). */
   unreadable: string[];
 }
 
-export async function inspectRunnerMcpConfig(runner: DetectableRunner, homeDir: string): Promise<RunnerMcpConfigInspection> {
-  const inspection: RunnerMcpConfigInspection = { runner, foundIn: null, unreadable: [] };
-  for (const relative of MCP_CONFIG_LOCATIONS[runner].files) {
-    const filePath = path.join(homeDir, relative);
-    let text: string;
-    try {
-      text = await readFile(filePath, 'utf8');
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') inspection.unreadable.push(filePath);
+/** The curio entry in ~/.claude.json's local scope for this cwd (up to the git root); it wins over user scope. */
+function claudeLocalScopeEntry(parsed: unknown, localDirs: readonly string[]): Record<string, unknown> | null {
+  if (!isRecord(parsed) || !isRecord(parsed.projects)) return null;
+  for (const [projectKey, projectValue] of Object.entries(parsed.projects)) {
+    if (!isRecord(projectValue)) continue;
+    if (!localDirs.includes(path.resolve(projectKey))) continue;
+    const entry = topLevelCurioServer(projectValue);
+    if (entry) return entry;
+  }
+  return null;
+}
+
+/**
+ * Read-only inspection of a runner CLI's local MCP configuration. Claude honours only the user
+ * scope, this agent's cwd local scope (up to the git root) and `<cwd>/.mcp.json`; opencode reads
+ * `opencode.json`/`opencode.jsonc` at home and project level; pi also reads `<cwd>/.pi/mcp.json`.
+ */
+export async function inspectRunnerMcpConfig(
+  runner: DetectableRunner,
+  homeDir: string,
+  cwd: string = process.cwd(),
+): Promise<RunnerMcpConfigInspection> {
+  const resolvedCwd = path.resolve(cwd);
+  const inspection: RunnerMcpConfigInspection = { runner, foundIn: null, needsStrippedToken: false, unreadable: [] };
+  const noteFound = (filePath: string, entry: string): boolean => {
+    inspection.foundIn = filePath;
+    inspection.needsStrippedToken = READS_CURIO_TOKEN_FROM_ENV.test(entry);
+    return true;
+  };
+  const inspectJson = async (filePath: string, entryOf: (value: unknown) => unknown): Promise<boolean> => {
+    const read = await readOptionalText(filePath);
+    if (read.state === 'unreadable') {
+      inspection.unreadable.push(filePath);
+      return false;
+    }
+    if (read.state === 'missing') return false;
+    const parsed = parseJsonText(read.text);
+    if (!parsed.ok) {
+      inspection.unreadable.push(filePath);
+      return false;
+    }
+    const entry = entryOf(parsed.value);
+    return isRecord(entry) && noteFound(filePath, JSON.stringify(entry));
+  };
+
+  if (runner === 'pi') {
+    for (const filePath of [path.join(homeDir, '.pi', 'agent', 'mcp.json'), path.join(resolvedCwd, '.pi', 'mcp.json')]) {
+      if (await inspectJson(filePath, topLevelCurioServer)) return inspection;
+    }
+    return inspection;
+  }
+  if (runner === 'codex') {
+    const filePath = path.join(homeDir, '.codex', 'config.toml');
+    const read = await readOptionalText(filePath);
+    if (read.state === 'unreadable') inspection.unreadable.push(filePath);
+    else if (read.state === 'ok' && CODEX_CURIO_TABLE.test(read.text)) noteFound(filePath, codexCurioTables(read.text));
+    return inspection;
+  }
+  if (runner === 'claude') {
+    const localDirs = await dirsUpToGitRoot(resolvedCwd);
+    const claudeJson = path.join(homeDir, '.claude.json');
+    if (await inspectJson(claudeJson, (value) => claudeLocalScopeEntry(value, localDirs) ?? topLevelCurioServer(value))) {
+      return inspection;
+    }
+    if (await inspectJson(path.join(resolvedCwd, '.mcp.json'), topLevelCurioServer)) return inspection;
+    return inspection;
+  }
+  for (const filePath of [
+    path.join(homeDir, '.config', 'opencode', 'opencode.json'),
+    path.join(homeDir, '.config', 'opencode', 'opencode.jsonc'),
+    path.join(resolvedCwd, 'opencode.json'),
+    path.join(resolvedCwd, 'opencode.jsonc'),
+  ]) {
+    const read = await readOptionalText(filePath);
+    if (read.state === 'unreadable') {
+      inspection.unreadable.push(filePath);
       continue;
     }
-    let registered = false;
-    if (filePath.endsWith('.toml')) {
-      registered = CODEX_CURIO_TABLE.test(text);
-    } else {
-      try {
-        registered = hasCurioMcpEntry(JSON.parse(text));
-      } catch {
-        inspection.unreadable.push(filePath);
-        continue;
-      }
+    if (read.state === 'missing') continue;
+    let parsed: unknown;
+    try {
+      parsed = parseJsonc(read.text);
+    } catch {
+      inspection.unreadable.push(filePath);
+      continue;
     }
-    if (registered) {
-      inspection.foundIn = filePath;
+    if (isRecord(parsed) && isRecord(parsed.mcp) && isRecord(parsed.mcp.curio)) {
+      noteFound(filePath, JSON.stringify(parsed.mcp.curio));
       return inspection;
     }
   }
   return inspection;
 }
 
-/** One `mcp_config:<runner>` check per distinct configured runner CLI (ACP has no local MCP file). */
+function mcpConfigHint(runner: DetectableRunner, serverUrl: string | undefined, cwd: string): string {
+  const endpoint = `${(serverUrl ?? '<curio-url>').replace(/\/+$/, '')}/mcp`;
+  if (runner === 'pi') return `pi mcp add curio --url ${endpoint}`;
+  if (runner === 'claude') {
+    return (
+      `claude mcp add --transport http -s user curio ${endpoint} (user scope in ~/.claude.json), ` +
+      `or cd ${cwd} && claude mcp add --transport http curio ${endpoint} (local scope for that cwd)`
+    );
+  }
+  if (runner === 'codex') return `codex mcp add curio --url ${endpoint}`;
+  return `add a "curio" entry under "mcp" (mcp.curio) in ~/.config/opencode/opencode.json or opencode.jsonc (or the project copy)`;
+}
+
+function mcpConfigSearchedLocations(runner: DetectableRunner, cwd: string): string[] {
+  if (runner === 'pi') return ['~/.pi/agent/mcp.json', path.join(cwd, '.pi', 'mcp.json')];
+  if (runner === 'claude') {
+    return [
+      '~/.claude.json (user scope and local projects for this cwd up to the git root)',
+      path.join(cwd, '.mcp.json'),
+    ];
+  }
+  if (runner === 'codex') return ['~/.codex/config.toml'];
+  return [
+    '~/.config/opencode/opencode.json',
+    '~/.config/opencode/opencode.jsonc',
+    path.join(cwd, 'opencode.json'),
+    path.join(cwd, 'opencode.jsonc'),
+  ];
+}
+
+/** One check per agent when cwd matters; codex only has a home config, so one per runner. */
 async function runnerMcpConfigChecks(config: AgentsConfig, homeDir: string, serverUrl: string | undefined): Promise<DoctorCheck[]> {
   const checks: DoctorCheck[] = [];
-  const runners = [...new Set(config.agents.map((agent) => agent.runner))].filter(
-    (runner): runner is DetectableRunner => (DETECTABLE_RUNNERS as readonly string[]).includes(runner),
-  );
-  for (const runner of runners) {
-    const location = MCP_CONFIG_LOCATIONS[runner];
-    const inspection = await inspectRunnerMcpConfig(runner, homeDir);
+  const seenRunners = new Set<DetectableRunner>();
+  const buildCheck = async (runner: DetectableRunner, cwd: string, name: string): Promise<DoctorCheck> => {
+    const inspection = await inspectRunnerMcpConfig(runner, homeDir, cwd);
+    if (inspection.foundIn && inspection.needsStrippedToken) {
+      return {
+        name,
+        level: 'error',
+        detail:
+          `${inspection.foundIn} reads CURIO_TOKEN from the environment, but always-on agents never pass that variable to the agent CLI, so every Curio call would be refused. ` +
+          `Fix: sign in with OAuth instead (${mcpConfigHint(runner, serverUrl, cwd)}), or use another variable name there and list it in "passthrough_env" in agents.json.`,
+      };
+    }
     if (inspection.foundIn) {
-      checks.push({
-        name: `mcp_config:${runner}`,
+      return {
+        name,
         level: 'ok',
         detail: `${inspection.foundIn} registers the "curio" MCP server`,
-      });
-      continue;
+      };
     }
-    const fix = `Fix: ${location.hint.replace('<curio-url>', serverUrl ?? '<curio-url>')} (writes ${location.files.map((file) => `~/${file}`).join(' or ')})`;
+    const locations = mcpConfigSearchedLocations(runner, cwd).join(', ');
     const unreadable =
-      inspection.unreadable.length > 0
-        ? ` Could not read ${inspection.unreadable.join(', ')}.`
-        : '';
-    checks.push({
-      name: `mcp_config:${runner}`,
+      inspection.unreadable.length > 0 ? ` Could not read ${inspection.unreadable.join(', ')}.` : '';
+    return {
+      name,
       level: 'warn',
-      detail: `No "curio" MCP server found in ${location.files.map((file) => `~/${file}`).join(' or ')}.${unreadable} ${fix}`,
-    });
+      detail: `No "curio" MCP server found in ${locations}.${unreadable} Fix: ${mcpConfigHint(runner, serverUrl, cwd)}`,
+    };
+  };
+  for (const agent of config.agents) {
+    if (agent.runner === 'acp') continue;
+    const runner: DetectableRunner = agent.runner;
+    const cwd = path.resolve(agent.cwd ?? process.cwd());
+    if (runner === 'codex') {
+      if (seenRunners.has(runner)) continue;
+      seenRunners.add(runner);
+      checks.push(await buildCheck(runner, cwd, `mcp_config:${runner}`));
+    } else {
+      checks.push(await buildCheck(runner, cwd, `mcp_config:${runner}:${agent.name}`));
+    }
   }
   return checks;
+}
+
+const REQUIRED_CURIO_TOOLS = ['curio_get', 'curio_comment_add', 'curio_patch'] as const;
+
+/** Claude allow/deny rules: `mcp__curio` and `mcp__curio__*` cover every curio tool; deny wins. */
+function claudeRuleMatchesTool(rule: string, tool: string): boolean {
+  const trimmed = rule.trim();
+  if (trimmed === 'mcp__curio' || trimmed === 'mcp__curio__*') return true;
+  const prefix = 'mcp__curio__';
+  if (!trimmed.startsWith(prefix)) return false;
+  const pattern = trimmed.slice(prefix.length);
+  if (pattern === '*' || pattern === tool) return true;
+  return pattern.endsWith('*') && tool.startsWith(pattern.slice(0, -1));
+}
+
+/** Deny rules also accept globs anywhere in the tool name (`*`, `mcp__*`), unlike allow rules. */
+function claudeDenyRuleMatchesTool(rule: string, tool: string): boolean {
+  if (claudeRuleMatchesTool(rule, tool)) return true;
+  if (!rule.includes('*')) return false;
+  const pattern = rule.trim().split('*').map((part) => part.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('.*');
+  return new RegExp(`^${pattern}$`).test(`mcp__curio__${tool}`);
+}
+
+interface ClaudeExtraArgRules {
+  allow: string[];
+  deny: string[];
+  permissionModes: string[];
+}
+
+/** Reads --allowedTools/--allowed-tools/--disallowedTools variants from a claude agent's extra_args. */
+function parseClaudeExtraArgs(extraArgs: readonly string[]): ClaudeExtraArgRules {
+  const allow: string[] = [];
+  const deny: string[] = [];
+  const permissionModes: string[] = [];
+  const allowFlags = new Set(['allowedTools', 'allowed-tools']);
+  const denyFlags = new Set(['disallowedTools', 'disallowed-tools']);
+  for (let index = 0; index < extraArgs.length; index += 1) {
+    const token = extraArgs[index]!;
+    if (!token.startsWith('--')) continue;
+    const body = token.slice(2);
+    const equalsIndex = body.indexOf('=');
+    const name = equalsIndex === -1 ? body : body.slice(0, equalsIndex);
+    const inlineValue = equalsIndex === -1 ? undefined : body.slice(equalsIndex + 1);
+    if (name === 'permission-mode') {
+      const mode = inlineValue ?? extraArgs[index + 1];
+      if (mode !== undefined && (inlineValue !== undefined || !mode.startsWith('--'))) {
+        permissionModes.push(mode);
+        if (inlineValue === undefined) index += 1;
+      }
+      continue;
+    }
+    const target = allowFlags.has(name) ? allow : denyFlags.has(name) ? deny : null;
+    if (!target) continue;
+    const values: string[] = [];
+    if (inlineValue !== undefined) {
+      values.push(inlineValue);
+    } else {
+      while (index + 1 < extraArgs.length && !extraArgs[index + 1]!.startsWith('--')) {
+        values.push(extraArgs[index + 1]!);
+        index += 1;
+      }
+    }
+    for (const value of values) {
+      for (const rule of value.split(/[\s,]+/)) {
+        if (rule.length > 0) target.push(rule);
+      }
+    }
+  }
+  return { allow, deny, permissionModes };
+}
+
+interface ClaudeSettingsRules {
+  allow: string[];
+  deny: string[];
+  parsed: string[];
+  unparsed: string[];
+}
+
+async function parseClaudeSettingsFiles(files: readonly string[]): Promise<ClaudeSettingsRules> {
+  const result: ClaudeSettingsRules = { allow: [], deny: [], parsed: [], unparsed: [] };
+  for (const filePath of files) {
+    const read = await readOptionalText(filePath);
+    if (read.state === 'missing') continue;
+    if (read.state === 'unreadable') {
+      result.unparsed.push(filePath);
+      continue;
+    }
+    const parsed = parseJsonText(read.text);
+    if (!parsed.ok || !isRecord(parsed.value)) {
+      result.unparsed.push(filePath);
+      continue;
+    }
+    result.parsed.push(filePath);
+    const permissions = parsed.value.permissions;
+    if (!isRecord(permissions)) continue;
+    for (const key of ['allow', 'deny'] as const) {
+      const list = permissions[key];
+      if (!Array.isArray(list)) continue;
+      const target = key === 'allow' ? result.allow : result.deny;
+      for (const rule of list) {
+        if (typeof rule === 'string') target.push(rule);
+      }
+    }
+  }
+  return result;
+}
+
+async function inspectClaudeAgentPermissions(agent: AgentEntryConfig, homeDir: string): Promise<DoctorCheck> {
+  const name = `permissions:${agent.name}`;
+  const cwd = path.resolve(agent.cwd ?? process.cwd());
+  const extraRules = parseClaudeExtraArgs(agent.extra_args ?? []);
+  const settings = await parseClaudeSettingsFiles([
+    path.join(homeDir, '.claude', 'settings.json'),
+    path.join(cwd, '.claude', 'settings.json'),
+    path.join(cwd, '.claude', 'settings.local.json'),
+  ]);
+  const allowRules = [...extraRules.allow, ...settings.allow];
+  const denyRules = [...extraRules.deny, ...settings.deny];
+  const isAllowed = (tool: string): boolean =>
+    allowRules.some((rule) => claudeRuleMatchesTool(rule, tool)) &&
+    !denyRules.some((rule) => claudeDenyRuleMatchesTool(rule, tool));
+  const missing = REQUIRED_CURIO_TOOLS.filter((tool) => !isAllowed(tool));
+  const couldNotTell =
+    settings.unparsed.length > 0
+      ? ` could not tell whether ${settings.unparsed.join(', ')} allows tools (file did not parse).`
+      : '';
+  if (missing.length === 0) {
+    const sources: string[] = [];
+    if (agent.extra_args && agent.extra_args.length > 0) sources.push('extra_args');
+    sources.push(...settings.parsed);
+    return {
+      name,
+      level: 'ok',
+      detail: `Curio tools ${REQUIRED_CURIO_TOOLS.join(', ')} are allowed${sources.length > 0 ? ` (from ${sources.join(', ')})` : ''}.${couldNotTell}`,
+    };
+  }
+  const denied = missing.filter((tool) => denyRules.some((rule) => claudeDenyRuleMatchesTool(rule, tool)));
+  const allowFix = missing.map((tool) => `mcp__curio__${tool}`).join(',');
+  const modeNote =
+    extraRules.permissionModes.length > 0
+      ? ` Permission modes (${extraRules.permissionModes.join(', ')}) do not approve Curio MCP tools.`
+      : '';
+  const denyNote =
+    denied.length > 0
+      ? ` A deny rule wins: remove ${denied.join(', ')} from permissions.deny or --disallowedTools.`
+      : '';
+  return {
+    name,
+    level: 'warn',
+    detail:
+      `Curio tools not allowed: ${missing.join(', ')}.${modeNote}${denyNote}${couldNotTell} ` +
+      `Fix: add "extra_args": ["--allowedTools", "${allowFix}"] to @${agent.name} in agents.json, ` +
+      `or add those rules to permissions.allow in ~/.claude/settings.json, .claude/settings.json or .claude/settings.local.json.`,
+  };
+}
+
+function stripTomlComment(line: string): string {
+  let quote: '"' | "'" | null = null;
+  let escaped = false;
+  for (let index = 0; index < line.length; index += 1) {
+    const char = line[index]!;
+    if (quote === '"') {
+      if (escaped) escaped = false;
+      else if (char === '\\') escaped = true;
+      else if (char === '"') quote = null;
+      continue;
+    }
+    if (quote === "'") {
+      if (char === "'") quote = null;
+      continue;
+    }
+    if (char === '"' || char === "'") {
+      quote = char;
+      continue;
+    }
+    if (char === '#') return line.slice(0, index);
+  }
+  return line;
+}
+
+function tomlIndexOfOutsideQuotes(text: string, target: string): number {
+  let quote: '"' | "'" | null = null;
+  let escaped = false;
+  for (let index = 0; index < text.length; index += 1) {
+    const char = text[index]!;
+    if (quote === '"') {
+      if (escaped) escaped = false;
+      else if (char === '\\') escaped = true;
+      else if (char === '"') quote = null;
+      continue;
+    }
+    if (quote === "'") {
+      if (char === "'") quote = null;
+      continue;
+    }
+    if (char === '"' || char === "'") {
+      quote = char;
+      continue;
+    }
+    if (char === target) return index;
+  }
+  return -1;
+}
+
+function tomlBracketDelta(value: string): number {
+  let delta = 0;
+  let quote: '"' | "'" | null = null;
+  let escaped = false;
+  for (const char of value) {
+    if (quote === '"') {
+      if (escaped) escaped = false;
+      else if (char === '\\') escaped = true;
+      else if (char === '"') quote = null;
+      continue;
+    }
+    if (quote === "'") {
+      if (char === "'") quote = null;
+      continue;
+    }
+    if (char === '"' || char === "'") {
+      quote = char;
+      continue;
+    }
+    if (char === '[' || char === '{') delta += 1;
+    else if (char === ']' || char === '}') delta -= 1;
+  }
+  return delta;
+}
+
+function unquoteTomlSegment(segment: string): string {
+  const trimmed = segment.trim();
+  if (trimmed.length >= 2 && (trimmed.startsWith('"') && trimmed.endsWith('"'))) return trimmed.slice(1, -1);
+  if (trimmed.length >= 2 && (trimmed.startsWith("'") && trimmed.endsWith("'"))) return trimmed.slice(1, -1);
+  return trimmed;
+}
+
+function splitTomlKeyPath(pathText: string): string[] | null {
+  const segments: string[] = [];
+  let current = '';
+  let quote: '"' | "'" | null = null;
+  for (const char of pathText) {
+    if (quote) {
+      current += char;
+      if (char === quote) quote = null;
+      continue;
+    }
+    if (char === '"' || char === "'") {
+      quote = char;
+      current += char;
+      continue;
+    }
+    if (char === '.') {
+      segments.push(unquoteTomlSegment(current));
+      current = '';
+      continue;
+    }
+    current += char;
+  }
+  if (quote) return null;
+  segments.push(unquoteTomlSegment(current));
+  return segments.every((segment) => segment.length > 0) ? segments : null;
+}
+
+function parseTomlTableHeader(line: string): string[] | null | undefined {
+  if (!line.startsWith('[')) return undefined;
+  const arrayTable = line.startsWith('[[');
+  const closing = arrayTable ? ']]' : ']';
+  if (!line.endsWith(closing)) return null;
+  const inner = line.slice(arrayTable ? 2 : 1, line.length - closing.length).trim();
+  if (inner.length === 0) return null;
+  return splitTomlKeyPath(inner);
+}
+
+/**
+ * Approval modes set for the `curio` server in ~/.codex/config.toml. Codex decides from Curio's own
+ * read-only/destructive annotations by default, so only an explicit stricter mode matters.
+ */
+interface CodexApprovalModes {
+  tools: Map<string, string>;
+  serverDefault: string | null;
+  unparsed: boolean;
+}
+
+function readCodexApprovalModes(text: string): CodexApprovalModes {
+  const tools = new Map<string, string>();
+  let serverDefault: string | null = null;
+  let unparsed = false;
+  let table: string[] = [];
+  let pendingBrackets = 0;
+  for (const rawLine of text.split(/\r?\n/)) {
+    const line = stripTomlComment(rawLine).trim();
+    if (line.length === 0) continue;
+    if (pendingBrackets > 0) {
+      pendingBrackets = Math.max(0, pendingBrackets + tomlBracketDelta(line));
+      continue;
+    }
+    const header = parseTomlTableHeader(line);
+    if (header === null) {
+      unparsed = true;
+      continue;
+    }
+    if (header !== undefined) {
+      table = header;
+      continue;
+    }
+    const equalsIndex = tomlIndexOfOutsideQuotes(line, '=');
+    if (equalsIndex <= 0) {
+      unparsed = true;
+      continue;
+    }
+    const key = splitTomlKeyPath(line.slice(0, equalsIndex).trim());
+    if (key === null) {
+      unparsed = true;
+      continue;
+    }
+    const value = line.slice(equalsIndex + 1).trim();
+    pendingBrackets = Math.max(0, tomlBracketDelta(value));
+    if (key.length !== 1 || table[0] !== 'mcp_servers' || table[1] !== 'curio') continue;
+    if (table.length === 4 && table[2] === 'tools' && key[0] === 'approval_mode') {
+      tools.set(table[3]!, unquoteTomlSegment(value));
+    } else if (table.length === 2 && key[0] === 'default_tools_approval_mode') {
+      serverDefault = unquoteTomlSegment(value);
+    }
+  }
+  return { tools, serverDefault, unparsed };
+}
+
+async function inspectCodexAgentPermissions(agent: AgentEntryConfig, homeDir: string): Promise<DoctorCheck> {
+  const name = `permissions:${agent.name}`;
+  const configPath = path.join(homeDir, '.codex', 'config.toml');
+  const read = await readOptionalText(configPath);
+  let modes: CodexApprovalModes = { tools: new Map(), serverDefault: null, unparsed: false };
+  let couldNotTell = '';
+  if (read.state === 'unreadable') {
+    couldNotTell = ` could not tell whether ${configPath} restricts tools (file could not be read).`;
+  } else if (read.state === 'ok') {
+    modes = readCodexApprovalModes(read.text);
+    if (modes.unparsed) couldNotTell = ` could not tell whether ${configPath} parses cleanly (some lines did not parse).`;
+  }
+  // `prompt` cancels every call in codex exec; `writes` cancels everything that is not read-only.
+  const blocked = REQUIRED_CURIO_TOOLS.filter((tool) => {
+    const mode = modes.tools.get(tool) ?? modes.serverDefault;
+    return mode === 'prompt' || (mode === 'writes' && tool !== 'curio_get');
+  });
+  if (blocked.length === 0) {
+    return {
+      name,
+      level: couldNotTell ? 'warn' : 'ok',
+      detail: `Codex allows ${REQUIRED_CURIO_TOOLS.join(', ')} by default; nothing in ${configPath} blocks them.${couldNotTell}`,
+    };
+  }
+  return {
+    name,
+    level: 'warn',
+    detail:
+      `${configPath} makes codex exec cancel: ${blocked.join(', ')} (approval mode "prompt" or "writes").${couldNotTell} ` +
+      `Fix: remove that setting, or add:\n${codexApprovalTomlFor(blocked)}`,
+  };
+}
+
+/** `codex exec` refuses to start outside a git repository; trusting the directory does not help. */
+function codexGitCheck(agent: AgentEntryConfig, cwd: string, isRepo: boolean): DoctorCheck | null {
+  if (isRepo || agent.extra_args?.includes(CODEX_SKIP_GIT_FLAG)) return null;
+  return {
+    name: `git:${agent.name}`,
+    level: 'error',
+    detail:
+      `Codex will not run in ${cwd} because it is not a git repository. ` +
+      `Fix: run git init there, choose a repository as "cwd", or add "extra_args": ["${CODEX_SKIP_GIT_FLAG}"] to @${agent.name} in agents.json.`,
+  };
 }
 
 const SSE_READY_PROBE_TIMEOUT_MS = 5_000;
@@ -1159,6 +1829,7 @@ export async function runAgentDoctor(args: ParsedAgentArgs, deps: AgentCliDeps =
   }
 
   if (config) {
+    const homeDir = deps.homeDir ?? homedir();
     for (const agent of config.agents) {
       const bin = agent.bin ?? agent.runner;
       const found = await findExecutable(bin);
@@ -1194,10 +1865,17 @@ export async function runAgentDoctor(args: ParsedAgentArgs, deps: AgentCliDeps =
             : `worktree: true but ${cwd} is not a git repository`,
         });
       }
+      if (agent.runner === 'claude') {
+        checks.push(await inspectClaudeAgentPermissions(agent, homeDir));
+      } else if (agent.runner === 'codex') {
+        checks.push(await inspectCodexAgentPermissions(agent, homeDir));
+        const gitCheck = cwdOk ? codexGitCheck(agent, cwd, await isGitRepository(cwd)) : null;
+        if (gitCheck) checks.push(gitCheck);
+      }
     }
     // Read-only: does each runner CLI's local MCP config know the "curio" server? Missing is a
     // warning with the exact registration command; unreadable optional files never fail doctor.
-    checks.push(...(await runnerMcpConfigChecks(config, deps.homeDir ?? homedir(), resolvedUrl)));
+    checks.push(...(await runnerMcpConfigChecks(config, homeDir, resolvedUrl)));
     // Two agents editing the same checkout step on each other's working tree.
     const byCwd = new Map<string, string[]>();
     for (const agent of config.agents) {
@@ -1239,12 +1917,20 @@ export async function runAgentDoctor(args: ParsedAgentArgs, deps: AgentCliDeps =
   }
 
   const healthy = !checks.some((check) => check.level === 'error');
+  const fixes = checks.filter((check) => check.level !== 'ok');
+  const summary = fixes.length === 0 ? 'Ready' : fixes.length === 1 ? 'Fix this first' : `Fix these ${fixes.length} things first`;
   if (jsonMode) {
-    writeOut(`${JSON.stringify({ ok: healthy, checks }, null, 2)}\n`);
+    writeOut(`${JSON.stringify({ ok: healthy, checks, summary }, null, 2)}\n`);
   } else {
     for (const check of checks) {
       const badge = check.level === 'ok' ? '[ok]  ' : check.level === 'warn' ? '[warn]' : '[FAIL]';
       writeOut(`${badge} ${check.name}: ${check.detail}\n`);
+    }
+    if (fixes.length === 0) {
+      writeOut('Ready\n');
+    } else {
+      writeOut(`${summary}:\n`);
+      for (const check of fixes) writeOut(`  - ${check.name} (details above)\n`);
     }
   }
   return healthy ? 0 : 1;

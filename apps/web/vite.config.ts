@@ -1,6 +1,6 @@
 import { readFile } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
-import { defineConfig, type Plugin, type Rollup } from 'vite';
+import { defineConfig, type Plugin } from 'vite';
 import type { PluginBuild } from 'esbuild';
 import react from '@vitejs/plugin-react';
 import { skillDownloads } from './skillDownloads';
@@ -95,7 +95,7 @@ function packageOf(modulePath: string): string | null {
   return pkg;
 }
 
-const manualChunks: Rollup.GetManualChunk = (id) => {
+const manualChunks = (id: string): string | undefined => {
   const modulePath = id.replaceAll('\\', '/').replace(/\?.*$/, '');
   // Stylesheets stay under Vite's CSS handling so `import('katex/dist/katex.min.css')` and the
   // Excalidraw stylesheet keep being emitted exactly as before.

@@ -1,4 +1,4 @@
-import { lazy, memo, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { lazy, memo, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { useCoverPress } from '../lib/touch';
 import { CurioSelect } from '../components/CurioSelect';
@@ -27,6 +27,7 @@ import {
   ApiError,
   ARTIFACT_SORT_VALUES,
   prefetchViewerDescriptor,
+  recentArtifactList,
   type ArtifactSort,
   type ArtifactSummary,
   type FolderView,
@@ -35,14 +36,14 @@ import {
 import { ARTIFACT_DRAG_MIME, FolderTree, type ActiveDrag } from '../components/FolderTree';
 import { EmptyState } from '../components/EmptyState';
 import { ArtifactArtwork } from '../components/LibraryArtwork';
+import { prepareThumbnails } from '../components/thumbnails/LiveThumbnail';
 import { useMediaQuery, useNavRailExtras, LG_QUERY } from '../components/Layout';
 import { SkeletonCard, SkeletonRow } from '../components/Skeleton';
 import { Avatar, SearchBox, StatusPill, useSlashFocus } from '../components/ui';
-import { DraftingReticles, StarBurst } from '../components/ui/MotionPrimitives';
+import { StarBurst } from '../components/ui/MotionPrimitives';
 import {
   prefersReducedMotion,
   startAppViewTransition,
-  supportsNativeSiblingIndex,
   supportsScrollDriven,
   updateSpotlightCoords,
   useDiscretePresence,
@@ -510,7 +511,6 @@ export function GalleryPage({ me, baseUrl }: PageProps) {
   }, []);
 
   const heroTransitionSlug = useHeroTransitionSlug();
-  const nativeSiblingSupported = useMemo(() => supportsNativeSiblingIndex(), []);
   const [starBurstSlug, setStarBurstSlug] = useState<string | null>(null);
   const starBurstTimerRef = useRef<number | null>(null);
   useEffect(() => () => {
@@ -681,33 +681,8 @@ export function GalleryPage({ me, baseUrl }: PageProps) {
       const seq = ++loadSeqRef.current;
       setLoading(true);
       setError(null);
-      try {
-        const filters = {
-          scope,
-          ...(debouncedQuery.trim() ? { query: debouncedQuery.trim() } : {}),
-          ...(type ? { type } : {}),
-          ...(debouncedTag.trim() ? { tag: debouncedTag.trim().toLowerCase() } : {}),
-          ...(sortValue !== DEFAULT_SORT ? { sort: sortValue } : {}),
-          ...(starredOnly ? { starred: true } : {}),
-          ...(needsReview ? { needs_review: true } : {}),
-          ...(scope === 'folder' && selectedFolder ? { folder_id: selectedFolder } : {}),
-        };
-        const result = await api.listArtifacts({
-          ...filters,
-          include_preview: true,
-          limit: PAGE_SIZE,
-          offset: (page - 1) * PAGE_SIZE,
-        });
-        if (loadSeqRef.current !== seq) return;
-        const rows = result.artifacts;
-        const count = result.total ?? rows.length;
-        // If items were deleted and the current page is now empty beyond page 1, step back.
-        const maxPage = Math.max(1, Math.ceil(count / PAGE_SIZE));
-        if (page > maxPage) {
-          // Reads the live URL, so unrelated keys (?guide, ?step, ?q) never re-run the load.
-          replaceSearchParams(setSearchParamsRef.current, (prev) => withParam(prev, 'page', maxPage <= 1 ? null : String(maxPage)));
-          return;
-        }
+      // Everything that shapes the page changes together, so cards never shift after they appear.
+      const show = (rows: ArtifactSummary[], count: number): void => {
         setItems(rows);
         setTotalItems(count);
         setKnownTypes((current) => {
@@ -733,6 +708,37 @@ export function GalleryPage({ me, baseUrl }: PageProps) {
           starredCountRef.current = count;
           updateNavCounts({ starred: count });
         }
+      };
+      try {
+        const filters = {
+          scope,
+          ...(debouncedQuery.trim() ? { query: debouncedQuery.trim() } : {}),
+          ...(type ? { type } : {}),
+          ...(debouncedTag.trim() ? { tag: debouncedTag.trim().toLowerCase() } : {}),
+          ...(sortValue !== DEFAULT_SORT ? { sort: sortValue } : {}),
+          ...(starredOnly ? { starred: true } : {}),
+          ...(needsReview ? { needs_review: true } : {}),
+          ...(scope === 'folder' && selectedFolder ? { folder_id: selectedFolder } : {}),
+          include_preview: true,
+          limit: PAGE_SIZE,
+          offset: (page - 1) * PAGE_SIZE,
+        };
+        // Coming back to a list this tab just showed: paint it now, then let the request correct it.
+        const recent = recentArtifactList(filters);
+        if (recent && recent.artifacts.length > 0) show(recent.artifacts, recent.total ?? recent.artifacts.length);
+        const result = await api.listArtifacts(filters);
+        await prepareThumbnails(result.artifacts);
+        if (loadSeqRef.current !== seq) return;
+        const rows = result.artifacts;
+        const count = result.total ?? rows.length;
+        // If items were deleted and the current page is now empty beyond page 1, step back.
+        const maxPage = Math.max(1, Math.ceil(count / PAGE_SIZE));
+        if (page > maxPage) {
+          // Reads the live URL, so unrelated keys (?guide, ?step, ?q) never re-run the load.
+          replaceSearchParams(setSearchParamsRef.current, (prev) => withParam(prev, 'page', maxPage <= 1 ? null : String(maxPage)));
+          return;
+        }
+        show(rows, count);
       } catch (err) {
         if (loadSeqRef.current !== seq) return;
         if (err instanceof ApiError) setError(err.message || 'Could not load artifacts.');
@@ -744,7 +750,8 @@ export function GalleryPage({ me, baseUrl }: PageProps) {
     [me, scope, debouncedQuery, type, debouncedTag, sortValue, starredOnly, needsReview, selectedFolder, page, updateNavCounts, offerGuide],
   );
 
-  useEffect(() => {
+  // Before paint, so a remembered list never flashes the skeleton first.
+  useLayoutEffect(() => {
     void load();
   }, [load]);
 
@@ -1212,6 +1219,11 @@ export function GalleryPage({ me, baseUrl }: PageProps) {
   /* Re-key only the animated results region when the layout view swaps so the enter animation
      replays; filter/scope/page/SSE updates keep the existing cards mounted and visible. */
   const resultKey = view;
+  // Only switching views fades: the first results a visitor is waiting for appear at once.
+  const firstViewRef = useRef<typeof view | null>(view);
+  useEffect(() => {
+    if (firstViewRef.current !== view) firstViewRef.current = null;
+  }, [view]);
   const totalPages = Math.max(1, Math.ceil(totalItems / PAGE_SIZE));
   const pageStart = totalItems === 0 ? 0 : (page - 1) * PAGE_SIZE + 1;
   const pageEnd = Math.min(totalItems, (page - 1) * PAGE_SIZE + items.length);
@@ -1601,7 +1613,7 @@ export function GalleryPage({ me, baseUrl }: PageProps) {
           </p>
         ) : null}
 
-        <div className="curio-screen library-results" key={resultKey} aria-busy={loading || undefined}>
+        <div className="curio-screen library-results" key={resultKey} data-first-view={view === firstViewRef.current || undefined} aria-busy={loading || undefined}>
           {loading && items.length === 0 ? (
             view === 'grid' ? (
               <div className="curio-gallery-grid">
@@ -1635,9 +1647,7 @@ export function GalleryPage({ me, baseUrl }: PageProps) {
                 <ArtifactCard
                   key={artifact.slug}
                   artifact={artifact}
-                  index={index}
                   eager={index < 6}
-                  nativeSiblingSupported={nativeSiblingSupported}
                   isHeroTransition={heroTransitionSlug === artifact.slug}
                   starBursting={starBurstSlug === artifact.slug}
                   onOpenArtifact={openArtifactWithTransition}
@@ -1905,9 +1915,7 @@ function warmArtifactOnPointerDown(
 
 const ArtifactCard = memo(function ArtifactCard({
   artifact,
-  index,
   eager = false,
-  nativeSiblingSupported,
   isHeroTransition,
   starBursting,
   onOpenArtifact,
@@ -1926,9 +1934,7 @@ const ArtifactCard = memo(function ArtifactCard({
   onDragEnd,
 }: {
   artifact: ArtifactSummary;
-  index: number;
   eager?: boolean;
-  nativeSiblingSupported: boolean;
   isHeroTransition: boolean;
   starBursting: boolean;
   onOpenArtifact: (slug: string) => void;
@@ -1997,17 +2003,10 @@ const ArtifactCard = memo(function ArtifactCard({
       }}
       onDragEnd={onDragEnd}
       data-testid={`artifact-card-${artifact.slug}`}
-      style={
-        !nativeSiblingSupported
-          ? ({ ['--sibling-index' as string]: Math.min(index + 1, 12) } as React.CSSProperties)
-          : undefined
-      }
       className={`filecard curio-lift ${canDrag ? 'cursor-grab active:cursor-grabbing' : ''} ${
         isDragging ? 'is-dragging' : ''
       }`}
     >
-      <DraftingReticles />
-
       {hasStatusOverlay ? (
         <div className="filecard-overlay-badges">
           {reviewable ? (

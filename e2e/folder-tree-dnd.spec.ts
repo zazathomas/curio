@@ -134,7 +134,7 @@ test.describe('Vertical directory folder tree & drag-and-drop', () => {
 
     // 6. Editor dropdown: move artifact between folders via "Move to folder" submenu.
     await page.goto(`/a/${rfc.slug}`);
-    await page.getByTestId('artifact-actions-menu').click();
+    await page.getByTestId('artifact-more-menu').click();
     await page.getByTestId('move-to-folder-trigger').hover();
     await expect(page.getByTestId('move-to-folder-menu')).toBeVisible();
     await page.getByTestId('move-to-folder-menu').getByRole('menuitem', { name: 'Product Design' }).click();
@@ -145,7 +145,7 @@ test.describe('Vertical directory folder tree & drag-and-drop', () => {
     expect(movedBody.folder_id).toBeTruthy();
 
     // Move back to root ("No folder (root)") from the editor dropdown.
-    await page.getByTestId('artifact-actions-menu').click();
+    await page.getByTestId('artifact-more-menu').click();
     await page.getByTestId('move-to-folder-trigger').hover();
     await page.getByTestId('move-to-folder-none').click();
     await expect
@@ -160,7 +160,7 @@ test.describe('Vertical directory folder tree & drag-and-drop', () => {
     page.on('dialog', () => {
       nativeDialogFired = true;
     });
-    await page.getByTestId('artifact-actions-menu').click();
+    await page.getByTestId('artifact-more-menu').click();
     await page.getByTestId('delete-artifact-trigger').click();
     await expect(page.getByTestId('delete-artifact-dialog')).toBeVisible();
     await expect(page.getByTestId('delete-artifact-dialog')).toContainText('Storage RFC');
@@ -168,7 +168,7 @@ test.describe('Vertical directory folder tree & drag-and-drop', () => {
     await expect(page.getByTestId('delete-artifact-dialog')).toHaveCount(0);
 
     // Re-open and confirm deletion -> redirects to gallery.
-    await page.getByTestId('artifact-actions-menu').click();
+    await page.getByTestId('artifact-more-menu').click();
     await page.getByTestId('delete-artifact-trigger').click();
     await page.getByTestId('delete-artifact-confirm').click();
     await expect(page).toHaveURL(/\/$/);

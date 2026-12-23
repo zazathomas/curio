@@ -208,8 +208,6 @@ function MarkdownBody({ html, slide }: { html: string; slide: boolean }) {
                   startOnLoad: false,
                   theme: 'neutral',
                   securityLevel: 'strict',
-                  htmlLabels: false,
-                  flowchart: { htmlLabels: false },
                 });
                 mermaidInitialized = true;
               }
@@ -708,8 +706,6 @@ export function MermaidViewer({ content }: { content: string }) {
             startOnLoad: false,
             theme: mermaidTheme,
             securityLevel: 'strict',
-            htmlLabels: false,
-            flowchart: { htmlLabels: false },
           });
           mermaidInitialized = true;
           lastMermaidTheme = mermaidTheme;

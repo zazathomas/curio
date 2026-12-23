@@ -223,7 +223,7 @@ curl -X PUT http://localhost:3000/api/v1/artifacts/<slug>/refresh \
   }'
 ```
 
-- **Rolling version pruning**: When the artifact reaches its version cap (default `5`, max `20`), scheduled `bundle_file` refreshes automatically prune the oldest `'Data refresh...'` version before committing the new one, so scheduled dashboards run indefinitely without hitting `422 version_limit_reached`.
+- **Rolling version pruning**: When the artifact reaches its version cap (default `25`, max `100`), scheduled `bundle_file` refreshes are automatic versions and are pruned first (oldest automatic versions before ordinary and protected ones, keeping the newest undo window), so scheduled dashboards run indefinitely without hitting `422 version_limit_reached`.
 - **Stale-while-revalidate**: Open viewers keep the previous render visible while fetching the updated version (no `"Loading sandbox…"` flash).
 - **Proposal lock compatibility**: Scheduled refreshes bypass `agent_proposal_lock` (because the owner explicitly authorized the read-only schedule).
 

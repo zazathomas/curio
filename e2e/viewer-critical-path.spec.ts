@@ -40,7 +40,7 @@ test.describe('viewer critical path', () => {
     await blockExternal(page, []);
     let release!: () => void;
     const pending = new Promise<void>((resolve) => { release = resolve; });
-    await page.route('**/vendor/tailwind-browser.js', async (route) => {
+    await page.route('**/vendor/**/tailwind-browser.js', async (route) => {
       await pending;
       await route.continue();
     });
@@ -157,7 +157,7 @@ test.describe('viewer critical path', () => {
 
     // The descriptor already carried the exact source, so opening raw source is a no-op read
     // and the editor is never seeded with a blank draft.
-    await page.getByTestId('artifact-actions-menu').click();
+    await page.getByTestId('artifact-more-menu').click();
     await page.getByRole('menuitem', { name: /Raw source/ }).click();
     const source = page.getByLabel('Artifact source');
     await expect(source).toBeVisible();
@@ -177,7 +177,7 @@ test.describe('viewer critical path', () => {
     });
     await page.goto(`/a/${artifact.slug}`);
     await expect(page.frameLocator('[data-testid="artifact-frame"]').locator('h1')).toHaveText('bundled');
-    await page.getByTestId('artifact-actions-menu').click();
+    await page.getByTestId('artifact-more-menu').click();
     await expect(page.getByRole('menuitem', { name: /Download \.zip/ })).toBeVisible();
   });
 
@@ -189,7 +189,7 @@ test.describe('viewer critical path', () => {
       content: '# first body\n',
     });
     await page.goto(`/a/${artifact.slug}`);
-    await page.getByTestId('artifact-actions-menu').click();
+    await page.getByTestId('artifact-more-menu').click();
     await page.getByRole('menuitem', { name: /Raw source/ }).click();
     const source = page.getByLabel('Artifact source');
     await expect(source).toHaveValue('# first body\n');
@@ -208,7 +208,7 @@ test.describe('viewer critical path', () => {
       content: '# first body\n',
     });
     await page.goto(`/a/${artifact.slug}`);
-    await page.getByTestId('artifact-actions-menu').click();
+    await page.getByTestId('artifact-more-menu').click();
     await page.getByRole('menuitem', { name: /Raw source/ }).click();
     const source = page.getByLabel('Artifact source');
     await source.fill('# local draft\n');
@@ -237,7 +237,7 @@ test.describe('viewer critical path', () => {
       content: HTML_ONE,
     });
     await page.goto(`/a/${artifact.slug}`);
-    await page.getByTestId('artifact-actions-menu').click();
+    await page.getByTestId('artifact-more-menu').click();
     await page.getByRole('menuitem', { name: /Raw source/ }).click();
     const source = page.getByLabel('Artifact source');
     await expect(source).toHaveValue(HTML_ONE);
@@ -257,7 +257,7 @@ test.describe('viewer critical path', () => {
       content: HTML_ONE,
     });
     await page.goto(`/a/${artifact.slug}`);
-    await page.getByTestId('artifact-actions-menu').click();
+    await page.getByTestId('artifact-more-menu').click();
     await page.getByRole('menuitem', { name: /Raw source/ }).click();
     const source = page.getByLabel('Artifact source');
     await expect(source).toHaveValue(HTML_ONE);
@@ -284,7 +284,7 @@ test.describe('viewer critical path', () => {
       content: HTML_ONE,
     });
     await page.goto(`/a/${artifact.slug}`);
-    await page.getByTestId('artifact-actions-menu').click();
+    await page.getByTestId('artifact-more-menu').click();
     await page.getByRole('menuitem', { name: /Raw source/ }).click();
     const source = page.getByLabel('Artifact source');
     await expect(source).toHaveValue(HTML_ONE);
@@ -325,7 +325,7 @@ test.describe('viewer critical path', () => {
     await signIn(context, 'viewer-empty-parent@example.com');
     const { slug } = await createArtifact(context.request, { title: 'Empty draft', type: 'text/html', content: HTML_ONE });
     await page.goto('/a/' + slug);
-    await page.getByTestId('artifact-actions-menu').click();
+    await page.getByTestId('artifact-more-menu').click();
     await page.getByRole('menuitem', { name: /Raw source/ }).click();
     const source = page.getByLabel('Artifact source');
     await expect(source).toHaveValue(HTML_ONE);
@@ -360,7 +360,7 @@ test.describe('viewer critical path', () => {
       await signIn(context, 'viewer-save-' + kind.toLowerCase() + '@example.com');
       const { slug } = await createArtifact(context.request, { title: kind + ' save', type, content: initial });
       await page.goto('/a/' + slug);
-      await page.getByTestId('artifact-actions-menu').click();
+      await page.getByTestId('artifact-more-menu').click();
       await page.getByRole('menuitem', { name: /Raw source/ }).click();
       const source = page.getByLabel('Artifact source');
       await expect(source).toHaveValue(initial);
@@ -391,7 +391,7 @@ test.describe('viewer critical path', () => {
     await signIn(context, 'viewer-racing-ack@example.com');
     const { slug } = await createArtifact(context.request, { title: 'Racing writers', type: 'text/html', content: HTML_ONE });
     await page.goto('/a/' + slug);
-    await page.getByTestId('artifact-actions-menu').click();
+    await page.getByTestId('artifact-more-menu').click();
     await page.getByRole('menuitem', { name: /Raw source/ }).click();
     const source = page.getByLabel('Artifact source');
     const path = '/api/v1/artifacts/' + slug;

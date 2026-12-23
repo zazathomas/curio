@@ -8,11 +8,10 @@
 
 import { sql } from 'drizzle-orm';
 import {
-  ABSOLUTE_MAX_VERSIONS_PER_ARTIFACT,
   canPerform,
-  DEFAULT_MAX_VERSIONS_PER_ARTIFACT,
   hasRole,
   maxRole,
+  resolveVersionLimit,
   MAX_GRANT_EXPIRY_HOURS,
   type Action,
   type Capability,
@@ -260,23 +259,21 @@ async function missingVersionError(
   policy?: PolicyValues,
 ): Promise<ServiceError> {
   if (version >= 1 && version < artifact.currentVersion) {
-    let base: number | null = artifact.maxVersions;
-    if (base === null && policy) {
-      base =
-        policy.MAX_VERSIONS_PER_ARTIFACT > 0
-          ? policy.MAX_VERSIONS_PER_ARTIFACT
-          : DEFAULT_MAX_VERSIONS_PER_ARTIFACT;
-    }
-    if (base === null) {
+    let policyMax: number | undefined = policy?.MAX_VERSIONS_PER_ARTIFACT;
+    if (artifact.maxVersions === null && policyMax === undefined) {
       const setting = await repo.getSetting('MAX_VERSIONS_PER_ARTIFACT');
       const val = typeof setting?.value === 'number' ? setting.value : Number(setting?.value);
-      base = Number.isFinite(val) && val > 0 ? val : DEFAULT_MAX_VERSIONS_PER_ARTIFACT;
+      policyMax = Number.isFinite(val) && val > 0 ? val : 0;
     }
-    const limit = Math.min(Math.max(1, base), ABSOLUTE_MAX_VERSIONS_PER_ARTIFACT);
+    const limit = resolveVersionLimit(artifact.maxVersions, policyMax ?? 0);
+    const retention =
+      limit === 1
+        ? 'Curio keeps only the most recent version of this artifact.'
+        : `Curio keeps up to ${limit} versions of this artifact.`;
     return new ServiceError(
       404,
       'version_pruned',
-      `Version ${version} was pruned by the rolling ${limit}-version retention window (current version is v${artifact.currentVersion}).`,
+      `${retention} Version ${version} has been removed. The current version is v${artifact.currentVersion}.`,
       {
         requested_version: version,
         current_version: artifact.currentVersion,

@@ -241,7 +241,7 @@ describe('MCP & API checklist fixes (P0-2, P1-4, P1-5, P1-8, P2-1)', () => {
     });
     expect(badAnchorKind.isError).toBe(true);
     expect(badAnchorKind.data.error).toBe('validation_error');
-    expect((badAnchorKind.data.issues as { code: string }[])[0]?.code).toBe('invalid_union_discriminator');
+    expect((badAnchorKind.data.issues as { code: string }[])[0]).toMatchObject({ code: 'invalid_union', path: ['anchor', 'kind'] });
 
     // Repro 3: negative csv_cell row/col.
     const badCsvCell = await callTool(harness, token, sessionId, 'curio_comment_add', {

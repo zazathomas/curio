@@ -122,7 +122,12 @@ async function setupConnector(
   return url;
 }
 
-async function bundleArtifact(h: Harness, owner: Session, tool: string): Promise<{ slug: string; id: string }> {
+async function bundleArtifact(
+  h: Harness,
+  owner: Session,
+  tool: string,
+  maxVersions?: number,
+): Promise<{ slug: string; id: string }> {
   const created = await webRequest(h, owner, '/api/v1/artifacts', {
     method: 'POST',
     body: {
@@ -136,6 +141,7 @@ async function bundleArtifact(h: Harness, owner: Session, tool: string): Promise
       capabilities: ['connectors', 'storage'],
       connector_tools: [tool],
       storage_mode: 'shared',
+      ...(maxVersions !== undefined ? { max_versions: maxVersions } : {}),
     },
   });
   expect(created.status, JSON.stringify(created.body)).toBe(201);
@@ -414,7 +420,7 @@ describe('M28 living dashboards', () => {
     const owner = await signIn(harness, 'refresh-prune@example.com');
 
     // Case 1: v1 initial + 6 scheduled refreshes -> ends at v7, keeps 5 versions, preserves v1, prunes oldest data-refresh versions (v2, v3).
-    const artifact = await bundleArtifact(harness, owner, 'metrics/read_metric');
+    const artifact = await bundleArtifact(harness, owner, 'metrics/read_metric', 5);
     const configured = await webRequest(harness, owner, `/api/v1/artifacts/${artifact.slug}/refresh`, {
       method: 'PUT',
       body: {
@@ -438,8 +444,8 @@ describe('M28 living dashboards', () => {
     expect(remaining.map((v) => v.version).sort((a, b) => a - b)).toEqual([1, 4, 5, 6, 7]);
     await webRequest(harness, owner, `/api/v1/artifacts/${artifact.slug}/refresh`, { method: 'DELETE' });
 
-    // Case 2: artifact already has 5 manual versions (none starts with "Data refresh") -> falls back to pruning oldest non-current (v1).
-    const manual = await bundleArtifact(harness, owner, 'metrics/read_metric');
+    // Case 2: artifact already has 5 manual versions (none is an automatic refresh) -> falls back to pruning oldest non-current (v1).
+    const manual = await bundleArtifact(harness, owner, 'metrics/read_metric', 5);
     for (let v = 1; v < 5; v += 1) {
       const put = await webRequest(harness, owner, `/api/v1/artifacts/${manual.slug}`, {
         method: 'PUT',

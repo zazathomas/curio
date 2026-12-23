@@ -13,7 +13,8 @@ import { spawn, type ChildProcess } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import path from 'node:path';
 import { DEFAULT_MAX_WARM_WORKERS, DEFAULT_WORKER_IDLE_TTL_MS } from './config.js';
-import { stepDetail } from './run-events.js';
+import { collectBlockedTools, stepDetail } from './run-events.js';
+import { CLIENT_VERSION } from '../version.js';
 import {
   extractTextFromContent, textOnlyImageNotice, TEXT_ONLY_VISUAL_NOTICE,
 } from '../inspection-content.js';
@@ -91,6 +92,8 @@ export interface RunnerResult {
   aborted?: boolean | undefined;
   /** Token telemetry reported by the runner CLI, when available. */
   usage?: RunnerTokenUsage | undefined;
+  /** Tool names the runner refused for lack of host permission (names only, never arguments). */
+  blockedTools?: string[] | undefined;
 }
 
 export interface RunnerAdapter {
@@ -1399,9 +1402,33 @@ export function buildClaudeArgs(
 
 export type ClaudeStreamEvent =
   | { kind: 'init'; sessionId?: string | undefined }
+  | { kind: 'blocked_tool'; sessionId?: string | undefined; toolNames: string[] }
   | { kind: 'assistant'; sessionId?: string | undefined; text?: string | undefined; toolName?: string | undefined; usage?: RunnerTokenUsage }
-  | { kind: 'result'; sessionId?: string | undefined; text: string; isError: boolean; usage?: RunnerTokenUsage }
+  | { kind: 'result'; sessionId?: string | undefined; text: string; isError: boolean; usage?: RunnerTokenUsage; blockedTools?: string[] }
   | { kind: 'ignore' };
+
+/** Defensively extract tool names from Claude permission_denied payloads (never arguments). */
+function claudeBlockedToolNames(source: unknown): string[] {
+  const candidates: unknown[] = [];
+  const addEntry = (entry: unknown): void => {
+    if (typeof entry === 'string') {
+      candidates.push(entry);
+      return;
+    }
+    const rec = asRecord(entry);
+    if (!rec) return;
+    candidates.push(rec.tool_name, rec.toolName, rec.name);
+    if (typeof rec.tool === 'string') candidates.push(rec.tool);
+    const toolObj = asRecord(rec.tool);
+    candidates.push(toolObj?.name, toolObj?.tool_name, toolObj?.toolName);
+  };
+  if (Array.isArray(source)) {
+    for (const entry of source) addEntry(entry);
+  } else if (source !== undefined) {
+    addEntry(source);
+  }
+  return collectBlockedTools(candidates);
+}
 
 export function parseClaudeStreamLine(line: string, observeResult?: (value: unknown) => void): ClaudeStreamEvent {
   const trimmed = line.trim();
@@ -1422,6 +1449,20 @@ export function parseClaudeStreamLine(line: string, observeResult?: (value: unkn
     observeResult?.(obj.tool_use_result);
   }
   if (type === 'system') {
+    if (asString(obj.subtype) === 'permission_denied') {
+      const rec = asRecord(obj.tool) ?? undefined;
+      const toolNames = collectBlockedTools([
+        ...claudeBlockedToolNames(obj.permission_denials),
+        obj.tool_name,
+        obj.toolName,
+        obj.name,
+        typeof obj.tool === 'string' ? obj.tool : undefined,
+        rec?.name,
+        rec?.tool_name,
+        rec?.toolName,
+      ]);
+      return { kind: 'blocked_tool', sessionId, toolNames };
+    }
     return { kind: 'init', sessionId };
   }
   if (type === 'assistant') {
@@ -1445,11 +1486,13 @@ export function parseClaudeStreamLine(line: string, observeResult?: (value: unkn
   }
   if (type === 'result') {
     const usage = parseTokenUsage(obj.usage, obj.model);
+    const blockedTools = claudeBlockedToolNames(obj.permission_denials);
     const result: ClaudeStreamEvent = {
       kind: 'result',
       sessionId,
       text: asString(obj.result) ?? '',
       isError: obj.is_error === true,
+      ...(blockedTools.length > 0 ? { blockedTools } : {}),
     };
     if (usage) result.usage = usage;
     return result;
@@ -1493,6 +1536,10 @@ function runClaudeOnce(options: RunnerRunOptions, forceResume: boolean): Promise
         const fallbackRaw = new BoundedText(maxOutputBytes);
         const stats = new RunStats();
         const usage = new UsageTracker();
+        const blockedTools: string[] = [];
+        const addBlockedTools = (names: readonly string[] | undefined): void => {
+          if (names?.length) blockedTools.splice(0, blockedTools.length, ...collectBlockedTools([...blockedTools, ...names]));
+        };
         let sessionId =
           getSessionId(options.state, options.slug) ??
           sessionUuidFor(options.agentName ?? 'claude', options.slug, options.sessionSeed);
@@ -1528,6 +1575,9 @@ function runClaudeOnce(options: RunnerRunOptions, forceResume: boolean): Promise
           if (ev.kind === 'init') {
             if (ev.sessionId) sessionId = ev.sessionId;
             options.onProgress?.({ phase: 'thinking' });
+          } else if (ev.kind === 'blocked_tool') {
+            if (ev.sessionId) sessionId = ev.sessionId;
+            addBlockedTools(ev.toolNames);
           } else if (ev.kind === 'assistant') {
             if (ev.sessionId) sessionId = ev.sessionId;
             if (ev.toolName) {
@@ -1541,6 +1591,7 @@ function runClaudeOnce(options: RunnerRunOptions, forceResume: boolean): Promise
             resultText = ev.text;
             resultIsError = ev.isError;
             usage.setTotal(ev.usage);
+            addBlockedTools(ev.blockedTools);
           } else {
             stats.fallback(line, fallbackRaw);
           }
@@ -1572,6 +1623,7 @@ function runClaudeOnce(options: RunnerRunOptions, forceResume: boolean): Promise
               replyText: stats.reply(finalText),
               sessionId,
               stepCount: stats.stepCount,
+              ...(blockedTools.length > 0 ? { blockedTools } : {}),
               ...(totalUsage ? { usage: totalUsage } : {}),
             });
           } else {
@@ -1618,12 +1670,27 @@ export function buildCodexArgs(
 
 export type CodexJsonEvent =
   | { kind: 'thread_started'; threadId: string }
+  | { kind: 'blocked_tool'; toolNames: string[] }
   | { kind: 'progress'; phase: 'thinking' | 'working'; detail?: string | undefined }
   | { kind: 'message'; text: string }
   /** `turn.completed` token totals for the run. */
   | { kind: 'usage'; usage: RunnerTokenUsage }
   | { kind: 'error'; message: string }
   | { kind: 'ignore' };
+
+/** True when a codex mcp_tool_call item failed because non-interactive permission was denied. */
+function isCancelledMcpCall(item: Record<string, unknown> | null): boolean {
+  if (!item) return false;
+  const error = asRecord(item.error);
+  const messages = [
+    asString(error?.message),
+    asString(item.error_message),
+    asString(item.errorMessage),
+    typeof item.error === 'string' ? item.error : undefined,
+    asString(item.message),
+  ].filter((value): value is string => typeof value === 'string' && value.length > 0);
+  return messages.some((message) => /user cancelled mcp tool call|user canceled mcp tool call|interactive approval is unavailable in exec mode/i.test(message));
+}
 
 export function parseCodexJsonLine(line: string, observeResult?: (value: unknown) => void): CodexJsonEvent {
   const trimmed = line.trim();
@@ -1650,6 +1717,19 @@ export function parseCodexJsonLine(line: string, observeResult?: (value: unknown
     if (item?.type === 'mcp_tool_call' || item?.type === 'tool_call') observeResult?.(item);
     if (item?.type === 'agent_message' || (item?.type === 'message' && item.role === 'assistant')) {
       observeResult?.(item.content);
+    }
+  }
+  if (type === 'item.completed' || type === 'item.updated') {
+    const item = asRecord(obj.item);
+    const itemType = asString(item?.type);
+    if (itemType === 'mcp_tool_call' && isCancelledMcpCall(item)) {
+      const toolNames = collectBlockedTools([
+        asString(item?.tool),
+        asString(item?.name),
+        asString(item?.tool_name),
+        asString(item?.toolName),
+      ]);
+      if (toolNames.length > 0) return { kind: 'blocked_tool', toolNames };
     }
   }
   if (type === 'item.started' || type === 'item.updated') {
@@ -1717,6 +1797,7 @@ export function createCodexRunner(): RunnerAdapter {
         const fallbackRaw = new BoundedText(maxOutputBytes);
         const stats = new RunStats();
         const usage = new UsageTracker();
+        const blockedTools: string[] = [];
         let threadId = getSessionId(options.state, options.slug);
         let lastMessage = '';
         let jsonError: string | undefined;
@@ -1748,6 +1829,8 @@ export function createCodexRunner(): RunnerAdapter {
           const ev = parseCodexJsonLine(line, stats.observeResult);
           if (ev.kind === 'thread_started') {
             threadId = ev.threadId;
+          } else if (ev.kind === 'blocked_tool') {
+            blockedTools.splice(0, blockedTools.length, ...collectBlockedTools([...blockedTools, ...ev.toolNames]));
           } else if (ev.kind === 'progress') {
             if (ev.phase === 'working') {
               if (stats.start(undefined, ev.detail, ev.detail)) options.onProgress?.({ phase: ev.phase, detail: ev.detail });
@@ -1791,6 +1874,7 @@ export function createCodexRunner(): RunnerAdapter {
               replyText: stats.reply(finalText),
               sessionId: threadId,
               stepCount: stats.stepCount,
+              ...(blockedTools.length > 0 ? { blockedTools } : {}),
               ...(totalUsage ? { usage: totalUsage } : {}),
             });
           } else {
@@ -2029,7 +2113,7 @@ export function buildAcpInitializeRequest(id: number): AcpJsonRpcRequest {
     params: {
       protocolVersion: 1,
       clientCapabilities: {},
-      clientInfo: { name: 'curio-mcp', version: '1.0.0' },
+      clientInfo: { name: 'curio-mcp', version: CLIENT_VERSION },
     },
   };
 }

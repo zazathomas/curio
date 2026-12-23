@@ -35,7 +35,7 @@ describe('ExpiredVersionPage', () => {
     expect(html.match(/<h1\b/g)).toHaveLength(1);
     expect(html).toContain('Version 1 is no longer available');
     expect(html).toContain(
-      'Curio keeps the 5 most recent versions of this artifact. Version 1 has been removed. The current version is v7.',
+      'Curio keeps up to 5 versions of this artifact. Version 1 has been removed. The current version is v7.',
     );
     expect(html).toContain('href="/a/weekly-notes"');
     expect(html).toContain('Open v7');

@@ -73,9 +73,9 @@ codex mcp login curio
 
 For [Claude Web or ChatGPT Web](docs/web-connectors.md), use an approved HTTPS endpoint reachable by the provider, not localhost. Never expose the development login.
 
-For a **stdio** host using the published `curio-mcp@1.0.0`, set `CURIO_URL` to the app URL without `/mcp`. Supply a scoped API token from **Settings → API tokens** as `CURIO_TOKEN` through the host’s secret store. Run `npx -y curio-mcp@1.0.0` as the MCP server. For saved OAuth and diagnostics, use the [connector built from this checkout](docs/agents.md#reuse-oauth-credentials--run-doctor).
+For a **stdio** host, run `npx -y curio-mcp@1.0.1` as the MCP server and set `CURIO_URL` to the app URL without `/mcp`. Sign in once with `curio-mcp login`, or supply a scoped API token from **Settings → API tokens** as `CURIO_TOKEN` through the host’s secret store. See [saved OAuth and diagnostics](docs/agents.md#reuse-oauth-credentials--run-doctor).
 
-[Claude Code](docs/agents.md#claude-code) · [Codex](docs/agents.md#codex) · [pi](docs/agents.md#pi) · [opencode](docs/agents.md#opencode) · [ChatGPT and Claude on the web](docs/web-connectors.md) · [Optional agent skill](packages/curio-mcp/SKILL.md)
+[Claude Code](docs/agents.md#claude-code) · [Codex](docs/agents.md#codex) · [pi](docs/agents.md#pi) · [opencode](docs/agents.md#opencode) · [Cursor](docs/agents.md#cursor) · [VS Code (Copilot)](docs/agents.md#vs-code-copilot) · [Gemini CLI](docs/agents.md#gemini-cli) · [ChatGPT and Claude on the web](docs/web-connectors.md) · [Optional agent skill](packages/curio-mcp/SKILL.md)
 
 ### Try a handoff
 

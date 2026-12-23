@@ -585,7 +585,7 @@ export class ArtifactMutations {
     }
 
     if (rollingPrune) {
-      await pruneRollingVersions(this.ctx.repo, artifact, version, policy);
+      await pruneRollingVersions(this.ctx.repo, artifact, policy);
     }
 
     this.ctx.broker.publish(artifact.id, {
@@ -846,7 +846,7 @@ export class ArtifactMutations {
     }
 
     if (rollingPatchPrune) {
-      await pruneRollingVersions(this.ctx.repo, artifact, version, policy);
+      await pruneRollingVersions(this.ctx.repo, artifact, policy);
     }
 
     this.ctx.broker.publish(artifact.id, {
@@ -1103,7 +1103,7 @@ export class ArtifactMutations {
     }
 
     if (rollingPrune) {
-      await pruneRollingVersions(this.ctx.repo, artifact, version, policy);
+      await pruneRollingVersions(this.ctx.repo, artifact, policy);
     }
     if (!capabilities.includes('storage') && artifact.storageMode !== null) {
       await this.ctx.repo.setArtifactStorageMode(artifact.id, null, now);
@@ -1561,7 +1561,7 @@ export class ArtifactMutations {
     if (!committed) return null;
 
     if (rollingPrune) {
-      await pruneRollingVersions(this.ctx.repo, artifact, version, policy);
+      await pruneRollingVersions(this.ctx.repo, artifact, policy);
     }
 
     this.ctx.broker.publish(artifact.id, {

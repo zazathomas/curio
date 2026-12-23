@@ -1,6 +1,10 @@
 import { describe, expect, it } from 'vitest';
 import {
+  appendBlockedToolsNotice,
+  blockedToolsNotice,
   clampDetail,
+  collectBlockedTools,
+  curioToolsFromBlocked,
   formatDuration,
   formatSafeRunError,
   RUN_ERROR_MAX,
@@ -78,5 +82,53 @@ describe('formatDuration', () => {
     expect(formatDuration(600_000)).toBe('10m 00s');
     expect(formatDuration(-5)).toBe('0s');
     expect(formatDuration(Number.NaN)).toBe('0s');
+  });
+});
+
+describe('blocked tool helpers', () => {
+  it('keeps unique well-formed names only, caps at 10, and extracts Curio tools from MCP prefixes', () => {
+    const hostile = [
+      'curio_patch',
+      'curio_patch',
+      'bad name with space',
+      'bad\nnewline',
+      'a'.repeat(101),
+      'curio_patch;rm -rf /',
+      { tool: 'curio_get' },
+      null,
+      'mcp__curio__curio_propose',
+      'mcp__curio__curio_patch',
+      ...Array.from({ length: 12 }, (_, index) => `tool_${index}`),
+    ];
+    const collected = collectBlockedTools(hostile);
+    expect(collected).toEqual([
+      'curio_patch',
+      'mcp__curio__curio_propose',
+      'mcp__curio__curio_patch',
+      ...Array.from({ length: 7 }, (_, index) => `tool_${index}`),
+    ]);
+    expect(collected).toHaveLength(10);
+    expect(collectBlockedTools(hostile, 2)).toEqual(['curio_patch', 'mcp__curio__curio_propose']);
+    expect(curioToolsFromBlocked(collected)).toEqual(['curio_patch', 'curio_propose']);
+    expect(curioToolsFromBlocked(['curio.curio_patch', 'bash', 'mcp:curio_get'])).toEqual(['curio_patch', 'curio_get']);
+  });
+
+  it('formats and appends one blocked-tools notice line', () => {
+    expect(blockedToolsNotice(['curio_patch'])).toBe(
+      "(Blocked by this agent's permission settings: curio_patch. On the computer running it, run curio-mcp agent doctor for the fix.)",
+    );
+    expect(blockedToolsNotice(['curio_patch', 'curio_get'])).toContain('curio_patch, curio_get.');
+    expect(appendBlockedToolsNotice('Done.', ['curio_patch'])).toBe(
+      "Done.\n\n(Blocked by this agent's permission settings: curio_patch. On the computer running it, run curio-mcp agent doctor for the fix.)",
+    );
+    expect(appendBlockedToolsNotice('Done.', [])).toBe('Done.');
+  });
+});
+
+describe('codex outside a git repository', () => {
+  it('names the cause instead of a bare exit code', () => {
+    expect(formatSafeRunError({ exitCode: 1, notGitRepository: true })).toBe(
+      "Codex only runs inside a git repository, and this agent's folder is not one. Run curio-mcp agent doctor for the fix.",
+    );
   });
 });

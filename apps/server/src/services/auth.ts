@@ -244,7 +244,7 @@ export class AuthService {
     if (!redeemed) return { ok: false, reason: 'used' };
 
     let redirectTo = '/';
-    let activatedGrants = 0;
+    let activatedGrants: number;
 
     if (found.purpose === 'alias' && found.createdBy) {
       const user = await this.repo.findUserById(found.createdBy);

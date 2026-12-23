@@ -110,6 +110,46 @@ export function isPhase1Mime(value: string): value is ArtifactMime {
   return (PHASE1_MIME_TYPES as readonly string[]).includes(value);
 }
 
+/** Short MCP-friendly type names mapping to canonical artifact MIME types. */
+export const SHORT_ARTIFACT_TYPES = {
+  html: MIME.HTML,
+  react: MIME.REACT,
+  markdown: MIME.MARKDOWN,
+  md: MIME.MARKDOWN,
+  svg: MIME.SVG,
+  mermaid: MIME.MERMAID,
+  code: MIME.CODE,
+  csv: MIME.CSV,
+  json: MIME.JSON,
+  text: MIME.PLAIN,
+  plain: MIME.PLAIN,
+  slides: MIME.SLIDES,
+  excalidraw: MIME.EXCALIDRAW,
+  board: MIME.BOARD,
+} as const satisfies Record<string, ArtifactMime>;
+
+export type ShortArtifactType = keyof typeof SHORT_ARTIFACT_TYPES;
+
+/** Every accepted short type name, in map order. */
+export const SHORT_ARTIFACT_TYPE_NAMES: readonly ShortArtifactType[] = Object.keys(
+  SHORT_ARTIFACT_TYPES,
+) as ShortArtifactType[];
+
+/**
+ * Resolve a short name or canonical MIME type to its canonical artifact type. Trims and
+ * lower-cases the input and only consults own map properties, so prototype keys such as
+ * `constructor` or `__proto__` never resolve.
+ */
+export function resolveArtifactType(value: string): ArtifactMime | undefined {
+  const normalized = value.trim().toLowerCase();
+  if (Object.hasOwn(SHORT_ARTIFACT_TYPES, normalized)) {
+    return SHORT_ARTIFACT_TYPES[normalized as ShortArtifactType];
+  }
+  return (SUPPORTED_MIME_TYPES as readonly string[]).includes(normalized)
+    ? (normalized as ArtifactMime)
+    : undefined;
+}
+
 export function isSupportedMime(value: string): value is ArtifactMime {
   return (SUPPORTED_MIME_TYPES as readonly string[]).includes(value);
 }

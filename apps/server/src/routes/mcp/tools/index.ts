@@ -12,9 +12,12 @@ import { ServiceError } from '../../../services/errors.js';
 import {
   IMPLEMENTED_TOOLS,
   MCP_TOOL_SCOPES,
+  PATCH_HUNK_ARGUMENTS,
+  acceptedToolArguments,
+  advertisedToolArguments,
   artifactScopeFailure,
 } from '../registry.js';
-import { failure } from '../results.js';
+import { assertKnownArguments, failure } from '../results.js';
 import type { McpToolName, McpToolResult, ToolContext, ToolHandler } from '../contracts.js';
 import { artifactWriteHandlers } from './artifactWrites.js';
 import { readHandlers } from './reads.js';
@@ -74,6 +77,17 @@ export async function callTool(
     // every argument that names one, and can never mint a new artifact.
     const scopeFailure = artifactScopeFailure(ctx.actor, name, args);
     if (scopeFailure) return scopeFailure;
+    // Reject unknown keys before any handler runs, so a typo can never mutate state or
+    // consume an idempotency key. Accepted names come from the advertised schema plus the
+    // runtime-only aliases and fields handlers still support.
+    assertKnownArguments(name, args, acceptedToolArguments(name), advertisedToolArguments(name));
+    if (name === 'curio_patch' && Array.isArray(args.patches)) {
+      args.patches.forEach((hunk, index) => {
+        if (typeof hunk === 'object' && hunk !== null && !Array.isArray(hunk)) {
+          assertKnownArguments(`${name}.patches[${index}]`, hunk as Record<string, unknown>, PATCH_HUNK_ARGUMENTS);
+        }
+      });
+    }
     const handler = TOOL_HANDLERS[name];
     if (!handler) return failure(new ServiceError(404, 'unknown_tool', `Unknown tool "${name}".`));
     return await handler(ctx, args);

@@ -299,7 +299,7 @@ export class AssetService {
       await tx.insertAsset(asset);
     });
 
-    let scanState: AssetScanState = 'pending';
+    let scanState: AssetScanState;
     let reason: string | null = null;
     try {
       const result = await this.scanner({ mime, bytes: reencoded, filename: asset.filename });

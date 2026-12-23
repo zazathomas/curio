@@ -54,6 +54,14 @@
   }
 }
 
+/* Wide pointer layouts keep one row: the title truncates before the actions wrap. Touch layouts
+   give the actions their own row (touch.css). */
+@media (min-width: 1000px) and (not (any-pointer: coarse)) {
+  .workspace-toolbar {
+    flex-wrap: nowrap;
+  }
+}
+
 /* Header controls share the foundation button family, at header height. */
 .workspace-toolbar .btn {
   flex: 0 0 auto;
@@ -106,7 +114,7 @@
   color: var(--color-ink);
 }
 
-/* Title + version + chevron: the single shrinking cluster of the row. */
+/* Title + version: the single shrinking cluster of the row. */
 .workspace-toolbar__title-group {
   display: flex;
   flex: 0 1 auto;
@@ -129,7 +137,6 @@
   letter-spacing: -0.01em;
   line-height: 1.25;
   color: var(--color-ink);
-  cursor: pointer;
 }
 
 .workspace-toolbar__title-text {
@@ -155,21 +162,6 @@
 
 .workspace-toolbar__version:hover {
   border-color: var(--color-line);
-  background: var(--color-surface);
-  color: var(--color-ink);
-}
-
-.workspace-toolbar__menu-trigger {
-  display: grid;
-  flex: 0 0 auto;
-  place-items: center;
-  width: 28px;
-  height: 28px;
-  border-radius: var(--radius-control);
-  color: var(--color-muted);
-}
-
-.workspace-toolbar__menu-trigger:hover {
   background: var(--color-surface);
   color: var(--color-ink);
 }
@@ -232,11 +224,24 @@
   box-shadow: 0 0 0 2px color-mix(in srgb, #4d8eff 28%, transparent);
 }
 
-/* Phones wrap the actions onto their own full-width row and keep the 44px touch floor. */
+/* Phones: one title row (back, title, version, More) and one compact action row. */
 @media (max-width: 720px) {
   .workspace-toolbar {
     gap: 8px;
     padding: 10px 12px;
+  }
+
+  .workspace-toolbar__back {
+    width: 44px;
+    min-width: 44px;
+    padding: 0;
+    justify-content: center;
+    border-right: 0;
+    border-radius: 10px;
+  }
+
+  .workspace-toolbar__back-label {
+    display: none;
   }
 
   .workspace-toolbar__title {
@@ -248,10 +253,27 @@
     max-width: none;
   }
 
-  .workspace-toolbar__actions {
+  .workspace-toolbar .workspace-toolbar__actions--phone {
     flex: 1 0 100%;
-    flex-wrap: wrap;
+    flex-wrap: nowrap;
     gap: 6px;
+  }
+
+  .workspace-toolbar .workspace-toolbar__actions--phone .btn {
+    flex: 1 1 auto;
+    min-width: 44px;
+    height: 44px;
+    padding: 0 6px;
+    gap: 4px;
+    justify-content: center;
+    font-size: 12.5px;
+  }
+
+  /* The narrowest phones have room for icons only; names stay available to assistive tech. */
+  @media (max-width: 374px) {
+    .workspace-toolbar .workspace-toolbar__actions--phone .workspace-toolbar__label {
+      display: none;
+    }
   }
 
   .workspace-toolbar .btn[data-touch-target] {
@@ -260,11 +282,6 @@
   }
 
   .workspace-toolbar .btn-icon {
-    width: 44px;
-    height: 44px;
-  }
-
-  .workspace-toolbar__menu-trigger {
     width: 44px;
     height: 44px;
   }
@@ -310,6 +327,21 @@
   display: flex;
   flex-direction: column;
   gap: 1px;
+}
+
+.workspace-menu__group {
+  display: flex;
+  flex-direction: column;
+}
+
+.workspace-menu__heading {
+  padding: 6px 12px 2px;
+  font-family: var(--font-mono);
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: 0.12em;
+  text-transform: uppercase;
+  color: var(--color-muted);
 }
 
 .workspace-menu__header {
@@ -427,6 +459,27 @@
   .workspace-menu__item {
     min-height: 44px;
   }
+}
+
+/* Version picker: the list scrolls while the history/limit footer stays pinned. */
+.workspace-version-menu {
+  max-height: min(20rem, var(--radix-dropdown-menu-content-available-height, 80dvh));
+}
+
+.workspace-version-option {
+  color: var(--color-ink);
+}
+
+.workspace-version-option--automatic {
+  color: var(--color-muted);
+}
+
+.workspace-version-option__note {
+  color: var(--color-muted);
+}
+
+.workspace-version-option--automatic .workspace-version-option__note {
+  color: var(--color-faint);
 }
 
 /* -------------------------------------------------------------------------- */

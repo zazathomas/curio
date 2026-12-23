@@ -14,6 +14,8 @@
 | Tabular dataset | `text/csv` | Co-editable grid + formula-safe XLSX export. |
 | Source snippet / config / raw | `application/vnd.curio.code` (`language`), `application/json`, `image/svg+xml`, `text/plain` | Line-numbered viewer with syntax highlighting. |
 
+MCP tools accept canonical MIME types or short names: `react`, `html`, `slides`, `markdown` (`md`), `excalidraw`, `mermaid`, `board`, `csv`, `json`, `text` (`plain`), `svg`, `code`. Results and REST always return canonical types. MCP arguments are strict: a wrong key returns `validation_error` with a close-name suggestion.
+
 **`curio_create` arguments:**
 
 ```json
@@ -25,6 +27,8 @@
 ```json
 {"artifact":"quiet-harbor-4f2a","parent_version":1,"patches":[{"search":"<h1>Draft notes</h1>","replace":"<h1>Release notes</h1>"}]}
 ```
+
+Each patch hunk accepts only `file`, `search` and `replace`.
 
 ## Visual craft & layout patterns
 
@@ -74,4 +78,4 @@ Pass board JSON as `content` (1–20 columns, ≤ 500 cards). Required per card:
 {"version":1,"columns":[{"id":"todo","title":"To Do"}],"cards":[{"id":"check","column_id":"todo","title":"Verify the figures"}]}
 ```
 
-Default rolling retention is 5 versions (`curio_set_governance` supports `max_versions` 1–20 or `null`; lowering may require explicit truncation; legal hold blocks pruning). Default size caps are 10 MiB source, 16 MiB rendered, 50 bundle files—check `curio_whoami` for active instance limits.
+Default rolling retention is 25 versions (`curio_set_governance` supports `max_versions` 1–100 or `null`; lowering may require explicit truncation; legal hold blocks pruning; automatic snapshots/refreshes are pruned before ordinary and protected versions). Default size caps are 10 MiB source, 16 MiB rendered, 50 bundle files—check `curio_whoami` for active instance limits.

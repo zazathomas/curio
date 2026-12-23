@@ -30,7 +30,6 @@ import {
   resourceUri,
   type CreateResult,
 } from './types.js';
-import { effectiveVersionLimit } from './versions.js';
 
 export class ArtifactLibrary {
   constructor(
@@ -160,15 +159,19 @@ export class ArtifactLibrary {
   }
 
   /**
-   * Owner / co-owner: configure per-artifact max_versions (1..20, or null to reset to default 5).
-   * If the artifact currently has more versions than the new limit, requires `truncate: true`
-   * (otherwise returns 409 `truncation_required` listing the oldest versions that would be removed).
+   * Owner / co-owner: configure per-artifact max_versions (1..ABSOLUTE_MAX_VERSIONS_PER_ARTIFACT,
+   * or null to reset to DEFAULT_MAX_VERSIONS_PER_ARTIFACT). If the artifact currently has more
+   * versions than the new limit, requires `truncate: true` (otherwise returns 409
+   * `truncation_required` listing the exact versions the same pruning selector would remove).
+   * A lowered limit that would delete versions is refused with `409 legal_hold` while the
+   * artifact is held. A confirmed call may send back `expected_versions`; if the selection
+   * changed in between, it answers 409 again instead of deleting unseen versions.
    */
   async setMaxVersions(
     actor: Actor,
     slug: string,
     maxVersions: number | null,
-    options: { truncate?: boolean } = {},
+    options: { truncate?: boolean; expectedVersions?: number[] } = {},
   ): Promise<{
     slug: string;
     max_versions: number | null;
@@ -187,30 +190,58 @@ export class ArtifactLibrary {
         );
       }
     }
-    const updated = { ...access.artifact, maxVersions };
-    const effectiveLimit = effectiveVersionLimit(updated, policy);
-    const existing = await this.ctx.repo.listVersionMetadata(access.artifact.id);
-    let truncatedVersions: number[] = [];
-    if (existing.length > effectiveLimit) {
-      const toRemove = existing.slice(effectiveLimit).map((v) => v.version).sort((a, b) => a - b);
-      if (options.truncate !== true) {
-        throw new ServiceError(
-          409,
-          'truncation_required',
-          `Lowering the version limit to ${effectiveLimit} will permanently delete ${toRemove.length} oldest version(s) (${toRemove.map((v) => `v${v}`).join(', ')}). Confirm with truncate=true to proceed.`,
-          {
-            current_count: existing.length,
-            target_limit: effectiveLimit,
-            excess_count: toRemove.length,
-            versions_to_remove: toRemove,
-          },
-        );
-      }
-      truncatedVersions = await this.ctx.repo.truncateOldestVersions(access.artifact.id, effectiveLimit);
+    const now = Date.now();
+    const outcome = await this.ctx.repo.applyMaxVersionLimit({
+      artifactId: access.artifact.id,
+      maxVersions,
+      policyMaxVersions: policy.MAX_VERSIONS_PER_ARTIFACT,
+      truncate: options.truncate === true,
+      ...(options.expectedVersions !== undefined ? { expectedVersions: options.expectedVersions } : {}),
+      updatedAt: now,
+    });
+    if (outcome.outcome === 'artifact_gone') throw notFound('Artifact not found.');
+    if (outcome.outcome === 'legal_hold') {
+      await recordAudit(this.ctx.repo, {
+        ts: now,
+        actorType: actor.via === 'agent' ? 'agent' : 'human',
+        actorId: actor.userId,
+        action: 'artifact.max_versions_refused',
+        artifactId: access.artifact.id,
+        ip: actor.ip,
+        userAgent: actor.userAgent,
+        sessionId: actor.sessionId,
+        details: {
+          slug,
+          max_versions: maxVersions,
+          target_limit: outcome.targetLimit,
+          legal_hold: true,
+          legal_hold_reason: outcome.legalHoldReason,
+        },
+      });
+      throw new ServiceError(
+        409,
+        'legal_hold',
+        `"${access.artifact.title}" is under legal hold (${outcome.legalHoldReason ?? 'no reason recorded'}), so its versions cannot be deleted. Ask an operator to release the hold first.`,
+        { slug: access.artifact.slug, legal_hold_reason: outcome.legalHoldReason },
+      );
+    }
+    if (outcome.outcome === 'truncation_required') {
+      const toRemove = outcome.versionsToRemove;
+      const message =
+        toRemove.length === 0
+          ? `The versions selected for deletion at a limit of ${outcome.targetLimit} changed; re-confirm with the current list.`
+          : `Lowering the version limit to ${outcome.targetLimit} will permanently delete ${toRemove.length} version(s) (${toRemove.map((v) => `v${v}`).join(', ')}). Confirm with truncate=true to proceed.`;
+      throw new ServiceError(409, 'truncation_required', message, {
+        current_count: outcome.currentCount,
+        target_limit: outcome.targetLimit,
+        excess_count: toRemove.length,
+        versions_to_remove: toRemove,
+      });
+    }
+    const truncatedVersions = outcome.truncatedVersions;
+    if (truncatedVersions.length > 0) {
       await this.ctx.repo.deleteCheckRunsForVersions(access.artifact.id, truncatedVersions);
     }
-    const now = Date.now();
-    await this.ctx.repo.setArtifactMaxVersions(access.artifact.id, maxVersions, now);
     await recordAudit(this.ctx.repo, {
       ts: now,
       actorType: actor.via === 'agent' ? 'agent' : 'human',
@@ -223,14 +254,14 @@ export class ArtifactLibrary {
       details: {
         slug,
         max_versions: maxVersions,
-        effective_max_versions: effectiveLimit,
+        effective_max_versions: outcome.effectiveLimit,
         ...(truncatedVersions.length > 0 ? { truncated_versions: truncatedVersions } : {}),
       },
     });
     return {
       slug,
       max_versions: maxVersions,
-      effective_max_versions: effectiveLimit,
+      effective_max_versions: outcome.effectiveLimit,
       truncated_versions: truncatedVersions,
     };
   }

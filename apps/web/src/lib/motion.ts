@@ -49,17 +49,6 @@ export function supportsScrollDriven(): boolean {
 }
 
 /**
- * Feature-detect native CSS `sibling-index()` using a literal time unit (never `var()`, which
- * parses as valid in every browser and would false-positive).
- */
-export function supportsNativeSiblingIndex(): boolean {
-  return (
-    typeof window !== 'undefined' &&
-    Boolean(window.CSS?.supports?.('animation-delay: calc(sibling-index() * 0.1s)'))
-  );
-}
-
-/**
  * Same-document View Transitions are safe on top-level documents when reduced motion is off.
  * Guarding `window.self === window.top && window.origin !== 'null'` prevents crashes inside
  * nested opaque-origin sandbox iframes.

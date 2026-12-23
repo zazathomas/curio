@@ -33,8 +33,14 @@ jobs:
           node-version: 22
           cache: pnpm
       - run: pnpm install --frozen-lockfile
-      - run: pnpm lint
-      - run: pnpm typecheck
+      - name: Lint and typecheck
+        run: |
+          pnpm lint & lint=$!
+          pnpm typecheck & types=$!
+          status=0
+          wait "$lint" || status=1
+          wait "$types" || status=1
+          exit "$status"
       # PRD Section 7: dependency advisories and a software bill of materials.
       # Advisory gate: report high/critical advisories without failing PRs.
       - name: pnpm audit (high and above)
@@ -49,11 +55,15 @@ jobs:
           upload-artifact: true
           upload-release-assets: false
 
-  test-sqlite:
-    name: Unit & API tests (SQLite)
-    # Pin Ubuntu 24.04: Playwright 1.56 install-deps fails on Ubuntu 26.04.
+  # `vitest.config.ts` splits the suite into `core` and `browser`; together they are every test.
+  test-core:
+    name: Unit & API tests (SQLite ${{ matrix.shard }}/2)
     runs-on: ubuntu-24.04
-    timeout-minutes: 25
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2]
     steps:
       - uses: actions/checkout@v4
         with:
@@ -64,10 +74,27 @@ jobs:
           node-version: 22
           cache: pnpm
       - run: pnpm install --frozen-lockfile
-      # Export subprocesses resolve the built workspace package outside Vitest, and
-      # offline inspection tests require the vendored React/Tailwind/Mermaid bundles.
+      # Subprocesses resolve the built shared package, and vendor tests read the real bundles.
       - run: pnpm --filter @curio/shared build
       - run: pnpm build:vendor
+      # Many of these tests wait on timers and subprocesses, so run more files than there are cores.
+      - run: pnpm test --project core --shard=${{ matrix.shard }}/2 --maxWorkers=6
+
+  test-browser:
+    name: Export & visual inspection tests (Chromium)
+    # Pin Ubuntu 24.04: Playwright 1.56 install-deps fails on Ubuntu 26.04.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
       # PDF exports and visual inspection render in headless Chromium.
       - name: Cache Playwright Chromium
         id: playwright-cache
@@ -75,8 +102,15 @@ jobs:
         with:
           path: ~/.cache/ms-playwright
           key: playwright-${{ runner.os }}-${{ hashFiles('pnpm-lock.yaml') }}
-      - name: Install Playwright OS dependencies
-        run: bash scripts/ci-playwright-deps.sh
+      # Export subprocesses resolve the built workspace package outside Vitest, and
+      # offline inspection tests require the vendored React/Tailwind/Mermaid bundles.
+      - name: Install browser OS dependencies while building
+        run: |
+          bash scripts/ci-playwright-deps.sh > "$RUNNER_TEMP/deps.log" 2>&1 & deps=$!
+          status=0
+          { pnpm --filter @curio/shared build && pnpm build:vendor; } || status=1
+          wait "$deps" || { cat "$RUNNER_TEMP/deps.log"; status=1; }
+          exit "$status"
       - name: Install Playwright Chromium
         if: steps.playwright-cache.outputs.cache-hit != 'true'
         run: pnpm exec playwright install chromium
@@ -88,7 +122,7 @@ jobs:
           if [[ -f /proc/sys/kernel/apparmor_restrict_unprivileged_userns ]]; then
             sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
           fi
-      - run: pnpm test
+      - run: pnpm test --project browser
 
   test-postgres:
     name: Unit & API tests (Postgres 16)
@@ -126,14 +160,14 @@ jobs:
       - run: node scripts/pg-parity-tests.mjs --list | xargs pnpm exec vitest run
 
   e2e:
-    name: Playwright E2E & sandbox security (${{ matrix.shard }}/3)
+    name: Playwright E2E & sandbox security (${{ matrix.shard }}/4)
     # Pin Ubuntu 24.04: Playwright 1.56 install-deps fails on Ubuntu 26.04.
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2, 3]
+        shard: [1, 2, 3, 4]
     steps:
       - uses: actions/checkout@v4
         with:
@@ -144,22 +178,24 @@ jobs:
           node-version: 22
           cache: pnpm
       - run: pnpm install --frozen-lockfile
-      - run: pnpm --filter @curio/shared build
-      - run: pnpm build:vendor
-      # e2e/server.ts builds @curio/web into .data/e2e-web-dist for this run.
-      - run: pnpm --filter @curio/export-worker build
       - name: Cache Playwright Chromium
         id: playwright-cache
         uses: actions/cache@v4
         with:
           path: ~/.cache/ms-playwright
           key: playwright-${{ runner.os }}-${{ hashFiles('pnpm-lock.yaml') }}
-      - name: Install Playwright OS dependencies
-        run: bash scripts/ci-playwright-deps.sh
+      - name: Install browser OS dependencies while building
+        run: |
+          bash scripts/ci-playwright-deps.sh > "$RUNNER_TEMP/deps.log" 2>&1 & deps=$!
+          status=0
+          { pnpm --filter @curio/shared build && pnpm build:vendor && pnpm --filter @curio/export-worker build; } || status=1
+          wait "$deps" || { cat "$RUNNER_TEMP/deps.log"; status=1; }
+          exit "$status"
       - name: Install Playwright Chromium
         if: steps.playwright-cache.outputs.cache-hit != 'true'
         run: pnpm exec playwright install chromium
-      - run: node scripts/e2e-shards.mjs --shard=${{ matrix.shard }}/3
+      # Builds the web app once, then runs two isolated groups of specs side by side.
+      - run: node scripts/e2e-shards.mjs --shard=${{ matrix.shard }}/4 --parallel=2
       - uses: actions/upload-artifact@v4
         if: failure()
         with:

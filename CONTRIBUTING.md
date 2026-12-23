@@ -8,7 +8,7 @@ The [CI workflow](.github/workflows/ci.yml) runs lint, type checks, SQLite and P
 
 ## Local validation
 
-After `pnpm install --frozen-lockfile`, use `pnpm test:sqlite` or `pnpm test:pg`. Both build the shared package first and accept a test file path. The Postgres command needs a running local Docker daemon. It creates a private Postgres 16 container on a random loopback port and removes it after the suite; you do not need to export a database URL. Use `pnpm test:e2e:built` to build the browser assets before Playwright starts (install Chromium with `pnpm exec playwright install chromium` if needed).
+After `pnpm install --frozen-lockfile`, use `pnpm test:sqlite` or `pnpm test:pg`. Both build the shared package first and accept a test file path. Use `pnpm test --project core` for the fast tests or `--project browser` for the ones that start Chromium; plain `pnpm test` runs both. The Postgres command needs a running local Docker daemon. It creates a private Postgres 16 container on a random loopback port and removes it after the suite; you do not need to export a database URL. Use `pnpm test:e2e:built` to build the browser assets before Playwright starts (install Chromium with `pnpm exec playwright install chromium` if needed).
 
 ## Publishing the Curio docs
 
@@ -36,4 +36,4 @@ git tag -a v1.0.1 -m "Release curio-mcp 1.0.1"
 git push origin v1.0.1
 ```
 
-The [publish workflow](.github/workflows/publish.yml) builds the GHCR image and publishes `curio-mcp` with the version from the tag. There is no need to bump `packages/curio-mcp/package.json` by hand. Check the `Publish curio-mcp to npm` job and confirm the version on [npm](https://www.npmjs.com/package/curio-mcp).
+The [publish workflow](.github/workflows/publish.yml) builds the GHCR image and publishes `curio-mcp` with the version from the tag. The workflow sets the npm version itself. Before tagging, set the new version in the root `package.json`, then run `pnpm exec vitest run scripts/lib/release-version.test.mjs`: it lists every other file that still names the old release. Running code reads its version from `package.json`. Check the `Publish curio-mcp to npm` job and confirm the version on [npm](https://www.npmjs.com/package/curio-mcp).

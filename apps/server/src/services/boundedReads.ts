@@ -240,7 +240,7 @@ function codePointColumn(text: string, index: number): number {
 }
 
 function escapedJson(payload: unknown): string {
-  return JSON.stringify(payload, null, 2).replace(/</g, '\\u003c').replace(/>/g, '\\u003e');
+  return JSON.stringify(payload).replace(/</g, '\\u003c').replace(/>/g, '\\u003e');
 }
 
 /**
@@ -370,7 +370,6 @@ function projectRange(
       if (cut.text.length > 0) {
         if (pendingNewline) out += '\n';
         out += cut.text;
-        hasContent = true;
         lastLine = line;
         return {
           source: out,
@@ -799,11 +798,13 @@ export function boundedReadPayload(
     untrusted: true,
     untrusted_kind: projection.fence.kind,
     // Connector tool refs are declared by a user/agent, so they travel with the bounded
-    // read's untrusted classification (the route also fences them in the text form).
-    untrusted_kinds:
-      view.connector_tools.length > 0
-        ? [projection.fence.kind, 'connector_tools']
-        : [projection.fence.kind],
+    // read's untrusted classification (the route also fences them in the text form). Title,
+    // description and tags are also user-written, so metadata is marked beside the payload.
+    untrusted_kinds: [
+      projection.fence.kind,
+      ...(view.connector_tools.length > 0 ? ['connector_tools'] : []),
+      'artifact_metadata',
+    ],
   };
 }
 
@@ -826,9 +827,11 @@ export function unchangedReadPayload(view: ArtifactView, expectedSha256: string)
     ...artifact,
     version: version ? { ...version, content: null, files: null } : null,
     unchanged: true,
-    ...(view.connector_tools.length > 0
-      ? { untrusted: true, untrusted_kinds: ['connector_tools'] }
-      : {}),
+    untrusted: true,
+    untrusted_kinds: [
+      ...(view.connector_tools.length > 0 ? ['connector_tools'] : []),
+      'artifact_metadata',
+    ],
     read: {
       mode: 'unchanged',
       version: version?.version ?? null,

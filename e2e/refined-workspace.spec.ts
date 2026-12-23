@@ -1,11 +1,11 @@
 import { expect, test, type Locator, type Page } from '@playwright/test';
-import { APP_ORIGIN, clickArtifactMenuItem, createArtifact, signIn } from './helpers';
+import { APP_ORIGIN, createArtifact, signIn } from './helpers';
 
 /**
  * Refined artifact workspace (viewer task).
  *
  * The header is content first: a Library return, a truncating monospace title with its version
- * marker and star, then Focus, Review change, Share and one More menu. The reader drops the old
+ * marker and star, then Edit, Focus, Review change, Share and one More menu. The reader drops the old
  * owner/type caption and goes straight to the canvas, with a review callout below it, while the
  * right context pane switches between Comments and History. These specs pin the two things a
  * chrome rewrite can silently break — a long title never pushes an action out of the row (at any
@@ -211,11 +211,13 @@ test('Refined workspace: a long title truncates while every desktop action stays
   await expectTitleTruncated(page, LONG_TITLE);
   await expectNoHorizontalOverflow(page, 'artifact workspace');
 
-  // fileTop: Library, title menu, version marker, star, Focus, Review, Comments, Share, More.
+  // fileTop: Library, title, version marker, star, Edit, Focus, Review, Comments, Share, More.
   await expect(page.getByTestId('workspace-library-link')).toContainText('Library');
-  await expect(page.getByTestId('artifact-actions-menu')).toBeVisible();
+  await expect(page.getByTestId('artifact-actions-menu')).toHaveCount(0);
+  await expect(page.getByTestId('artifact-more-menu')).toBeVisible();
   await expect(page.getByTestId('version-select-trigger')).toContainText('v1');
   await expect(page.getByTestId('toolbar-star')).toBeVisible();
+  await expect(page.getByTestId('enter-edit-mode')).toBeVisible();
   await expect(page.getByTestId('toolbar-focus')).toBeVisible();
   await expect(page.getByTestId('proposals-button')).toBeVisible();
   await expect(page.getByTestId('toolbar-comments-button')).toBeVisible();
@@ -299,7 +301,55 @@ test('Refined workspace: a long title truncates while every desktop action stays
   await context.close();
 });
 
-test('Refined workspace at phone width: long titles keep review, focus and Share reachable', async ({
+test('a long title truncates instead of wrapping the desktop actions onto a second row', async ({ browser }) => {
+  const context = await browser.newContext({ viewport: { width: 1440, height: 900 } });
+  const page = await context.newPage();
+  await signIn(context, 'refined-one-row@example.com');
+  const artifact = await createArtifact(context.request, {
+    title: LONG_TITLE,
+    type: 'text/markdown',
+    content: '# One row\n',
+  });
+  for (const width of [1440, 1024]) {
+    await page.setViewportSize({ width, height: 900 });
+    await page.goto(`/a/${artifact.slug}`);
+    const title = (await page.locator('.workspace-toolbar__title-group').boundingBox())!;
+    const share = (await page.getByTestId('share-button').boundingBox())!;
+    expect(Math.abs(title.y + title.height / 2 - (share.y + share.height / 2)), `${width}px`).toBeLessThanOrEqual(2);
+    expect(title.width, `${width}px title`).toBeGreaterThan(80);
+    await expectNoHorizontalOverflow(page, `${width}px one-row toolbar`);
+  }
+  await context.close();
+});
+
+test('phone action labels are never cut off when a proposal is waiting', async ({ browser }) => {
+  const context = await browser.newContext({ viewport: PHONE, hasTouch: true });
+  const page = await context.newPage();
+  await signIn(context, 'refined-labels@example.com');
+  const artifact = await createArtifact(context.request, { title: 'Labels', type: 'text/markdown', content: '# One\n' });
+  const proposed = await context.request.post(`${APP_ORIGIN}/api/v1/artifacts/${artifact.slug}/proposals`, {
+    headers: { origin: APP_ORIGIN },
+    data: { title: 'Change', content: '# Two\n' },
+  });
+  expect(proposed.status()).toBe(201);
+  const commented = await context.request.post(`${APP_ORIGIN}/api/v1/artifacts/${artifact.slug}/comments`, {
+    headers: { origin: APP_ORIGIN },
+    data: { body: 'Please check.' },
+  });
+  expect(commented.ok(), await commented.text()).toBe(true);
+  await page.goto(`/a/${artifact.slug}`);
+  const labels = page.locator('.workspace-toolbar__actions--phone .workspace-toolbar__label');
+  await expect(labels).toHaveText(['Edit', 'Review (1)', '1', 'Share']);
+  const cut = await labels.evaluateAll((items) =>
+    items.filter((item) => item.scrollWidth > item.clientWidth).map((item) => item.textContent),
+  );
+  expect(cut).toEqual([]);
+  await page.goto(`/a/${artifact.slug}/history`);
+  await expect(page.getByTestId('history-same-version')).toContainText('only version so far');
+  await context.close();
+});
+
+test('Refined workspace at phone width: one title row and one action row keep every action reachable', async ({
   browser,
 }) => {
   const context = await browser.newContext({ viewport: PHONE });
@@ -315,23 +365,61 @@ test('Refined workspace at phone width: long titles keep review, focus and Share
   await expectTitleTruncated(page, LONG_TITLE);
   await expectNoHorizontalOverflow(page, 'phone workspace');
 
-  // The priority controls keep their place in the wrapped action row.
-  for (const testId of [
-    'workspace-library-link',
-    'toolbar-focus',
-    'proposals-button',
-    'share-button',
-    'artifact-more-menu',
-  ]) {
-    await expect(page.getByTestId(testId)).toBeVisible();
-  }
-  const share = page.getByRole('button', { name: 'Share', exact: true });
-  const shareBox = await share.boundingBox();
-  expect(shareBox?.width ?? 0).toBeGreaterThanOrEqual(44);
-  expect(shareBox?.height ?? 0).toBeGreaterThanOrEqual(44);
+  // Row 1 is exactly back (icon only), the flexible title, version and the one More trigger.
+  const back = page.getByTestId('workspace-library-link');
+  await expect(back).toHaveAccessibleName('Back to gallery');
+  await expect(back.locator('.workspace-toolbar__back-label')).toBeHidden();
+  const row1Boxes = await Promise.all([
+    back.boundingBox(),
+    page.locator('.workspace-toolbar__title-group').boundingBox(),
+    page.getByTestId('version-select-trigger').boundingBox(),
+    page.getByTestId('artifact-more-menu').boundingBox(),
+  ]);
+  const [backBox, titleBox, versionBox, moreBox] = row1Boxes;
+  expect(backBox && titleBox && versionBox && moreBox).toBeTruthy();
+  expect(backBox!.x + backBox!.width).toBeLessThanOrEqual(titleBox!.x + 1);
+  expect(titleBox!.width).toBeGreaterThan(80);
+  expect(titleBox!.x + titleBox!.width).toBeLessThanOrEqual(versionBox!.x + 1);
+  expect(versionBox!.x + versionBox!.width).toBeLessThanOrEqual(moreBox!.x + 1);
+  const row1Centres = row1Boxes.map((box) => Math.round(box!.y + box!.height / 2));
+  expect(Math.max(...row1Centres) - Math.min(...row1Centres)).toBeLessThanOrEqual(2);
 
-  // Focus is an inline icon control at every width.
-  await page.getByTestId('toolbar-focus').click();
+  // Row 2 is at most one row: Edit, Review, Comments and Share, each a 44px touch target.
+  for (const testId of ['enter-edit-mode', 'proposals-button', 'toolbar-comments-button', 'share-button']) {
+    const box = await page.getByTestId(testId).boundingBox();
+    expect(box, `${testId} must render`).not.toBeNull();
+    expect(box!.width, `${testId} width`).toBeGreaterThanOrEqual(44);
+    expect(box!.height, `${testId} height`).toBeGreaterThanOrEqual(44);
+  }
+  await expect(page.getByTestId('enter-edit-mode')).toHaveAccessibleName('Edit');
+  await expect(page.getByTestId('proposals-button')).toHaveAccessibleName(/^Review/);
+  await expect(page.getByTestId('toolbar-comments-button')).toHaveAccessibleName(/^Comments/);
+  await expect(page.getByRole('button', { name: 'Share', exact: true })).toBeVisible();
+  const actionButtons = page.locator('.workspace-toolbar__actions--phone > button');
+  await expect(actionButtons).toHaveCount(4);
+  await expect(actionButtons.locator('.workspace-toolbar__label')).toHaveText(['Edit', 'Review', 'Share']);
+  for (const label of await actionButtons.locator('.workspace-toolbar__label').all()) await expect(label).toBeVisible();
+  const actionTops = await actionButtons.evaluateAll((buttons) =>
+    buttons.map((button) => Math.round(button.getBoundingClientRect().top)),
+  );
+  expect(new Set(actionTops).size).toBe(1);
+  expect(actionTops[0]).toBeGreaterThan(Math.max(...row1Centres));
+
+  // Star, Focus and area selection move into the menu at this width, with no duplicates.
+  await expect(page.getByTestId('toolbar-star')).toHaveCount(0);
+  await expect(page.getByTestId('toolbar-focus')).toHaveCount(0);
+  await expect(page.getByTestId('toolbar-annotate-button')).toHaveCount(0);
+  await expect(page.getByTestId('comments-button')).toHaveCount(0);
+  await page.getByTestId('artifact-more-menu').click();
+  await expect(page.getByTestId('toolbar-star')).toHaveCount(1);
+  await expect(page.getByTestId('toolbar-focus')).toHaveCount(1);
+  await expect(page.getByTestId('menu-annotate-button')).toBeVisible();
+  await expect(page.getByTestId('comments-button')).toHaveCount(0);
+  await expect(page.getByTestId('enter-edit-mode')).toHaveCount(1);
+  await page.keyboard.press('Escape');
+
+  // Focus is reachable from the menu and returns focus to the toolbar when exited.
+  await clickMoreItem(page, 'toolbar-focus');
   await expect(page.getByTestId('exit-focus')).toBeVisible();
   await page.keyboard.press('Escape');
   await expect(page.getByTestId('exit-focus')).toHaveCount(0);
@@ -346,18 +434,19 @@ test('Refined workspace at phone width: long titles keep review, focus and Share
     )
     .toBe(true);
 
-  // Comments is grouped in More and opens the phone side-rail drawer.
-  await clickMoreItem(page, 'comments-button');
+  // Comments is a visible toolbar action and opens the phone side-rail drawer.
+  await page.getByTestId('toolbar-comments-button').click();
   const rail = page.getByRole('dialog', { name: 'Comments' });
   await expect(rail).toBeVisible();
   await page.keyboard.press('Escape');
   await expect(rail).toHaveCount(0);
   await expect(page.getByTestId('artifact-more-menu')).toBeVisible();
 
-  // Editing (a required workflow) is grouped, not removed: Edit → Done both live in the menu.
-  await clickMoreItem(page, 'enter-edit-mode');
+  // Edit → Done both live on the toolbar, one accessible control per action.
+  await page.getByTestId('enter-edit-mode').click();
+  await expect(page.getByRole('button', { name: 'Done', exact: true })).toBeVisible();
   await expect(page.getByTestId('save-named-version')).toBeVisible();
-  await clickMoreItem(page, 'exit-edit-mode');
+  await page.getByTestId('exit-edit-mode').click();
   await expect(page.getByTestId('save-named-version')).toHaveCount(0);
 
   // Review replaces the canvas in place; View brings the artifact back.
@@ -456,7 +545,7 @@ test('Refined workspace: historical and public views keep the toolbar actions re
     await publicPage.goto(`/a/${artifact.slug}`);
     await expectTitleTruncated(publicPage, LONG_TITLE);
     await expect(publicPage.getByTestId('workspace-library-link')).toBeVisible();
-    await expect(publicPage.getByTestId('artifact-actions-menu')).toBeVisible();
+    await expect(publicPage.getByTestId('artifact-more-menu')).toBeVisible();
     await expect(publicPage.getByTestId('artifact-more-menu')).toBeVisible();
     await expect(publicPage.getByTestId('proposals-button')).toHaveCount(0);
     await expect(publicPage.getByRole('button', { name: 'Share', exact: true })).toHaveCount(0);
@@ -878,7 +967,7 @@ test('Refined Excalidraw: chrome stays inside the dotted stage in read-only and 
     }
 
     // Edit mode: the same chrome, plus the left properties panel once a shape is selected.
-    await clickArtifactMenuItem(page, 'enter-edit-mode');
+    await page.getByTestId('enter-edit-mode').click();
     const host = page.getByTestId('excalidraw-host');
     await expect(host.locator('canvas').first()).toBeVisible({ timeout: 40_000 });
     await expectExcalidrawChromeContained(host, `${label} edit`);
@@ -916,4 +1005,405 @@ test('Refined Excalidraw: chrome stays inside the dotted stage in read-only and 
     await expectDotsBehindChrome(host, `${label} edit`);
     await context.close();
   }
+});
+
+test('Refined workspace: one menu trigger, labeled groups and keyboard shortcuts stay discoverable', async ({
+  browser,
+}) => {
+  const context = await browser.newContext({ viewport: DESKTOP });
+  const page = await context.newPage();
+  await signIn(context, 'refined-menu@example.com');
+  const title = 'Menu groups walkthrough';
+  const artifact = await createArtifact(context.request, {
+    title,
+    type: 'text/markdown',
+    content: '# Menu groups\n\nBody copy.\n',
+  });
+
+  await page.goto(`/a/${artifact.slug}`);
+  // One menu trigger: the title is a plain heading and the old chevron is gone.
+  await expect(page.getByTestId('artifact-actions-menu')).toHaveCount(0);
+  await expect(page.locator('.workspace-toolbar__menu-trigger')).toHaveCount(0);
+  const trigger = page.getByTestId('artifact-more-menu');
+  await expect(page.getByRole('button', { name: 'More artifact actions' })).toHaveCount(1);
+  await expect(trigger).toBeVisible();
+  await page.getByRole('heading', { name: title }).click();
+  await expect(page.getByRole('menu')).toHaveCount(0);
+
+  await trigger.click();
+  const menu = page.getByRole('menu');
+  await expect(menu).toBeVisible();
+
+  // Every non-empty group has a visible heading that labels its role=group.
+  for (const name of ['Review', 'Export', 'Organize', 'Advanced']) {
+    const group = menu.getByRole('group', { name });
+    await expect(group).toBeVisible();
+    await expect(group.locator('.workspace-menu__heading')).toHaveText(name);
+  }
+  const reviewGroup = menu.getByRole('group', { name: 'Review' });
+  await expect(reviewGroup.getByTestId('request-edit')).toBeVisible();
+  await expect(reviewGroup.getByTestId('activity-button')).toBeVisible();
+  await expect(menu.getByTestId('comments-button')).toHaveCount(0);
+  await expect(menu.getByTestId('menu-annotate-button')).toHaveCount(0);
+  await expect(menu.getByTestId('enter-edit-mode')).toHaveCount(0);
+  await expect(menu.getByTestId('exit-edit-mode')).toHaveCount(0);
+  await expect(menu.getByTestId('propose-edit')).toHaveCount(0);
+
+  const exportGroup = menu.getByRole('group', { name: 'Export' });
+  await expect(exportGroup.getByTestId('export-format')).toBeVisible();
+  await expect(exportGroup.getByTestId('export-run')).toBeVisible();
+  await expect(exportGroup.getByRole('menuitem', { name: /Download raw/ })).toBeVisible();
+  await expect(exportGroup.getByRole('menuitem', { name: 'Continue in any agent' })).toBeVisible();
+
+  const organizeGroup = menu.getByRole('group', { name: 'Organize' });
+  await expect(organizeGroup.getByTestId('duplicate-artifact')).toBeVisible();
+  await expect(organizeGroup.getByTestId('save-as-template-menu-item')).toBeVisible();
+  await expect(organizeGroup.getByTestId('move-to-folder-trigger')).toBeVisible();
+  await expect(organizeGroup.getByRole('menuitem', { name: 'Fork' })).toBeVisible();
+
+  const advancedGroup = menu.getByRole('group', { name: 'Advanced' });
+  await expect(advancedGroup.getByRole('menuitem', { name: /Raw source/ })).toBeVisible();
+  await expect(advancedGroup.getByTestId('toggle-details-bar')).toBeVisible();
+  await expect(advancedGroup.getByRole('menuitem', { name: /Inspect artifact/ })).toBeVisible();
+  await expect(advancedGroup.getByRole('menuitemcheckbox', { name: 'Open in Focus mode by default' })).toBeVisible();
+  await expect(advancedGroup.getByRole('menuitem', { name: /Inspect artifact/ }).locator('kbd')).toHaveText('i');
+
+  // History and the version limit now live with the version picker, not here.
+  await expect(menu.getByTestId('open-max-versions-dialog')).toHaveCount(0);
+  await expect(menu.getByTestId('version-history-link')).toHaveCount(0);
+  await expect(menu.getByRole('menuitem', { name: /History/ })).toHaveCount(0);
+
+  // Metadata and Delete are separate trailing sections.
+  await expect(menu.getByTestId('delete-artifact-trigger')).toBeVisible();
+  await expect(menu.locator('.workspace-menu__separator').first()).toBeVisible();
+  await expect(menu).toContainText(artifact.slug);
+
+  // Keyboard: Escape returns focus to the trigger; Enter opens and arrows move inside.
+  await page.keyboard.press('Escape');
+  await expect(page.getByRole('menu')).toHaveCount(0);
+  await expect(trigger).toBeFocused();
+  await page.keyboard.press('Enter');
+  await expect(page.getByRole('menu')).toBeVisible();
+  await page.keyboard.press('ArrowDown');
+  const focusInsideMenu = await page.evaluate(() => {
+    const active = document.activeElement;
+    return active instanceof HTMLElement && active.closest('[role="menu"]') !== null;
+  });
+  expect(focusInsideMenu).toBe(true);
+  await page.keyboard.press('Escape');
+  await expect(trigger).toBeFocused();
+
+  // Shortcuts stay working and discoverable on the visible controls.
+  await expect(page.getByTestId('enter-edit-mode')).toHaveAttribute('aria-keyshortcuts', 'e');
+  await expect(page.getByTestId('enter-edit-mode')).toHaveAttribute('title', /Edit \(e\)/);
+  await expect(page.getByTestId('toolbar-comments-button')).toHaveAttribute('aria-keyshortcuts', 'c');
+  await expect(page.getByTestId('toolbar-focus')).toHaveAttribute('aria-keyshortcuts', 'f');
+  await page.keyboard.press('e');
+  await expect(page.getByTestId('exit-edit-mode')).toBeVisible();
+  await page.keyboard.press('e');
+  await expect(page.getByTestId('enter-edit-mode')).toBeVisible();
+  await page.keyboard.press('c');
+  await expect(page.getByTestId('workspace-pane')).toBeVisible();
+  await page.keyboard.press('c');
+  await expect(page.getByTestId('workspace-pane')).toHaveCount(0);
+
+  await context.close();
+});
+
+test('Refined workspace: version picker keeps history and version limit in a fixed scrolling footer', async ({
+  browser,
+}) => {
+  const owner = await browser.newContext({ viewport: DESKTOP });
+  const page = await owner.newPage();
+  await signIn(owner, 'refined-versions@example.com');
+  const artifact = await createArtifact(owner.request, {
+    title: 'Long history',
+    type: 'text/markdown',
+    content: '# v1\n',
+  });
+  const endpoint = `/api/v1/artifacts/${artifact.slug}`;
+  const headers = { origin: APP_ORIGIN };
+  for (let version = 2; version <= 12; version += 1) {
+    const response = await owner.request.put(endpoint, {
+      headers,
+      data: { content: `# v${version}\n`, parent_version: version - 1, change_note: `Draft ${version}` },
+    });
+    expect(response.ok(), await response.text()).toBe(true);
+  }
+
+  await page.goto(`/a/${artifact.slug}`);
+  await page.getByTestId('version-select-trigger').click();
+  const menu = page.getByTestId('version-select-menu');
+  await expect(menu).toBeVisible();
+  await expect(page.getByTestId('version-option-12')).toBeVisible();
+  const list = page.locator('.workspace-version-list');
+  await expect.poll(() => list.evaluate((element) => element.scrollHeight > element.clientHeight)).toBe(true);
+  // Let the pop-in animation settle before measuring the pinned footer.
+  await menu.evaluate((element) =>
+    Promise.all(element.getAnimations().map((animation) => animation.finished.catch(() => undefined))),
+  );
+  const footer = page.locator('.workspace-version-footer');
+  const footerBefore = await footer.boundingBox();
+  await expect(page.getByTestId('version-history-link')).toBeVisible();
+  await expect(page.getByTestId('version-history-link')).toContainText('View history and compare');
+  await expect(page.getByTestId('open-max-versions-dialog')).toBeVisible();
+  await list.evaluate((element) => {
+    element.scrollTop = element.scrollHeight;
+  });
+  await expect(page.getByTestId('version-option-1')).toBeInViewport();
+  const footerAfter = await footer.boundingBox();
+  expect(Math.abs(footerAfter!.y - footerBefore!.y)).toBeLessThanOrEqual(1);
+  const menuBox = await menu.boundingBox();
+  expect(footerAfter!.y + footerAfter!.height).toBeLessThanOrEqual(menuBox!.y + menuBox!.height + 1);
+
+  // The three-dot menu no longer holds either history entry.
+  await page.keyboard.press('Escape');
+  await page.getByTestId('artifact-more-menu').click();
+  await expect(page.getByTestId('open-max-versions-dialog')).toHaveCount(0);
+  await expect(page.getByTestId('version-history-link')).toHaveCount(0);
+  await page.keyboard.press('Escape');
+
+  // Footer link opens the diff page; owner-only Version limit still opens its dialog.
+  await page.getByTestId('version-select-trigger').click();
+  await page.getByTestId('version-history-link').click();
+  await expect(page).toHaveURL(new RegExp(`/a/${artifact.slug}/history$`));
+  await expect(page.getByRole('heading', { name: 'Version history' })).toBeVisible();
+  await page.goto(`/a/${artifact.slug}`);
+  await page.getByTestId('version-select-trigger').click();
+  await page.getByTestId('open-max-versions-dialog').click();
+  await expect(page.getByTestId('max-versions-dialog')).toBeVisible();
+  await page.keyboard.press('Escape');
+
+  // Non-owners keep the history link but never see the owner's version limit.
+  expect(
+    (
+      await owner.request.post(`${endpoint}/share`, {
+        headers,
+        data: { emails: ['refined-version-editor@example.com'], role: 'editor' },
+      })
+    ).ok(),
+  ).toBe(true);
+  const editor = await browser.newContext({ viewport: DESKTOP });
+  try {
+    const editorPage = await editor.newPage();
+    await signIn(editor, 'refined-version-editor@example.com');
+    await editorPage.goto(`/a/${artifact.slug}`);
+    await editorPage.getByTestId('version-select-trigger').click();
+    await expect(editorPage.getByTestId('version-history-link')).toBeVisible();
+    await expect(editorPage.getByTestId('open-max-versions-dialog')).toHaveCount(0);
+  } finally {
+    await editor.close();
+    await owner.close();
+  }
+});
+
+test('Refined workspace: the edit action follows role and artifact type', async ({ browser }) => {
+  const owner = await browser.newContext({ viewport: DESKTOP });
+  const page = await owner.newPage();
+  await signIn(owner, 'refined-edit-roles@example.com');
+  const endpointBase = `/api/v1/artifacts`;
+  const headers = { origin: APP_ORIGIN };
+  const artifact = await createArtifact(owner.request, {
+    title: 'Role edit matrix',
+    type: 'text/markdown',
+    content: '# Role edit matrix\n\nBody.\n',
+  });
+  await page.goto(`/a/${artifact.slug}`);
+
+  // Owner: a soft Edit button (one primary at most), Done while editing, and no menu entry.
+  const edit = page.getByTestId('enter-edit-mode');
+  await expect(edit).toBeVisible();
+  await expect(edit).toHaveAccessibleName('Edit');
+  await expect(edit).toHaveClass(/btn-soft/);
+  await expect(page.getByTestId('share-button')).toHaveClass(/btn-primary/);
+  await expect(page.locator('.workspace-toolbar__actions .btn-primary')).toHaveCount(1);
+  await page.getByTestId('artifact-more-menu').click();
+  await expect(page.getByRole('menu').getByTestId('enter-edit-mode')).toHaveCount(0);
+  await expect(page.getByRole('menu').getByTestId('exit-edit-mode')).toHaveCount(0);
+  await page.keyboard.press('Escape');
+  await edit.click();
+  const done = page.getByTestId('exit-edit-mode');
+  await expect(done).toBeVisible();
+  await expect(done).toHaveAccessibleName('Done');
+  await expect(done).toHaveClass(/btn-soft/);
+  await done.click();
+  await expect(page.getByTestId('enter-edit-mode')).toBeVisible();
+
+  // A waiting proposal makes Review change the one primary; Edit stays soft.
+  const staged = await owner.request.post(`${endpointBase}/${artifact.slug}/proposals`, {
+    headers,
+    data: { title: 'Owner proposal', content: '# Role edit matrix\n\nProposed.\n' },
+  });
+  expect(staged.ok(), await staged.text()).toBe(true);
+  await page.reload();
+  await expect(page.getByTestId('proposals-button')).toContainText('Review change');
+  await expect(page.getByTestId('proposals-button')).toHaveClass(/btn-primary/);
+  await expect(page.getByTestId('share-button')).toHaveClass(/btn-soft/);
+  await expect(page.getByTestId('enter-edit-mode')).toHaveClass(/btn-soft/);
+  await expect(page.locator('.workspace-toolbar__actions .btn-primary')).toHaveCount(1);
+
+  // Editor: inline Edit. Contributor: Propose edit in the same slot.
+  for (const [role, email] of [
+    ['editor', 'refined-role-editor@example.com'],
+    ['contributor', 'refined-role-contributor@example.com'],
+    ['viewer', 'refined-role-viewer@example.com'],
+  ] as const) {
+    const shared = await owner.request.post(`${endpointBase}/${artifact.slug}/share`, {
+      headers,
+      data: { emails: [email], role },
+    });
+    expect(shared.ok(), await shared.text()).toBe(true);
+  }
+  const roleContext = await browser.newContext({ viewport: DESKTOP });
+  try {
+    const rolePage = await roleContext.newPage();
+    await signIn(roleContext, 'refined-role-editor@example.com');
+    await rolePage.goto(`/a/${artifact.slug}`);
+    await expect(rolePage.getByTestId('enter-edit-mode')).toBeVisible();
+    await expect(rolePage.getByTestId('enter-edit-mode')).toHaveAccessibleName('Edit');
+    await expect(rolePage.getByTestId('propose-edit')).toHaveCount(0);
+  } finally {
+    await roleContext.close();
+  }
+  const contributorContext = await browser.newContext({ viewport: DESKTOP });
+  try {
+    const contributorPage = await contributorContext.newPage();
+    await signIn(contributorContext, 'refined-role-contributor@example.com');
+    await contributorPage.goto(`/a/${artifact.slug}`);
+    await expect(contributorPage.getByTestId('propose-edit')).toBeVisible();
+    await expect(contributorPage.getByTestId('propose-edit')).toHaveAccessibleName('Propose edit');
+    await expect(contributorPage.getByTestId('enter-edit-mode')).toHaveCount(0);
+  } finally {
+    await contributorContext.close();
+  }
+  const viewerContext = await browser.newContext({ viewport: DESKTOP });
+  try {
+    const viewerPage = await viewerContext.newPage();
+    await signIn(viewerContext, 'refined-role-viewer@example.com');
+    await viewerPage.goto(`/a/${artifact.slug}`);
+    await expect(viewerPage.getByTestId('enter-edit-mode')).toHaveCount(0);
+    await expect(viewerPage.getByTestId('propose-edit')).toHaveCount(0);
+  } finally {
+    await viewerContext.close();
+  }
+
+  // Public visitor: no edit or propose action.
+  expect(
+    (await owner.request.post(`${endpointBase}/${artifact.slug}/public`, { headers, data: { public: true } })).ok(),
+  ).toBe(true);
+  const visitor = await browser.newContext({ viewport: DESKTOP });
+  try {
+    const visitorPage = await visitor.newPage();
+    await visitorPage.goto(`/a/${artifact.slug}`);
+    await expect(visitorPage.getByTestId('enter-edit-mode')).toHaveCount(0);
+    await expect(visitorPage.getByTestId('propose-edit')).toHaveCount(0);
+  } finally {
+    await visitor.close();
+  }
+
+  // HTML and React artifacts have no inline editor, so no dead Edit button appears.
+  for (const [title, type, content] of [
+    ['Static HTML', 'text/html', '<h1>Static HTML</h1>'],
+    ['React app', 'application/vnd.curio.react', 'export default function App(){return <h1>React app</h1>}'],
+  ] as const) {
+    const typed = await createArtifact(owner.request, { title, type, content });
+    await page.goto(`/a/${typed.slug}`);
+    await expect(page.getByTestId('enter-edit-mode')).toHaveCount(0);
+    await expect(page.getByTestId('propose-edit')).toHaveCount(0);
+    await expect(page.getByTestId('artifact-more-menu')).toBeVisible();
+  }
+  await owner.close();
+});
+
+test('Refined workspace: 320, 390, 820 and 1440 widths keep every action reachable without overflow', async ({
+  browser,
+}) => {
+  const context = await browser.newContext({ viewport: DESKTOP });
+  const page = await context.newPage();
+  await signIn(context, 'refined-widths@example.com');
+  const artifact = await createArtifact(context.request, {
+    title: LONG_TITLE,
+    type: 'text/markdown',
+    content: '# Width sweep\n\nBody copy.\n',
+  });
+
+  for (const width of [1440, 820, 390, 320] as const) {
+    await page.setViewportSize({ width, height: width <= 390 ? 844 : width <= 820 ? 1180 : 900 });
+    await page.goto(`/a/${artifact.slug}`);
+    await expectNoHorizontalOverflow(page, `${width}px workspace`);
+    for (const testId of [
+      'workspace-library-link',
+      'version-select-trigger',
+      'artifact-more-menu',
+      'enter-edit-mode',
+      'proposals-button',
+      'share-button',
+    ]) {
+      await expect(page.getByTestId(testId), `${width}px ${testId}`).toBeVisible();
+    }
+    await expect(page.getByTestId('artifact-more-menu')).toHaveCount(1);
+    await expect(page.getByRole('button', { name: 'More artifact actions' })).toHaveCount(1);
+    await expect(page.getByRole('button', { name: 'Edit', exact: true })).toHaveCount(1);
+    const clipped = await page
+      .locator(
+        '[data-artifact-toolbar] > a, [data-artifact-toolbar] > button, .workspace-toolbar__actions > button',
+      )
+      .evaluateAll((elements) =>
+        elements
+          .filter((element) => {
+            const rect = element.getBoundingClientRect();
+            return rect.width > 0 && (rect.left < -1 || rect.right > window.innerWidth + 1);
+          })
+          .map((element) => element.getAttribute('data-testid') ?? element.getAttribute('aria-label') ?? 'control'),
+      );
+    expect(clipped, `${width}px controls must stay inside the viewport`).toEqual([]);
+
+    if (width <= 720) {
+      await expect(page.getByTestId('toolbar-star')).toHaveCount(0);
+      await expect(page.getByTestId('toolbar-focus')).toHaveCount(0);
+      await expect(page.getByTestId('toolbar-annotate-button')).toHaveCount(0);
+      const rowTops = await page
+        .locator(
+          '.workspace-toolbar > a, .workspace-toolbar > .workspace-toolbar__title-group, .workspace-toolbar > [data-testid="version-select-trigger"], .workspace-toolbar > [data-testid="artifact-more-menu"]',
+        )
+        .evaluateAll((elements) =>
+          elements.map((element) => {
+            const rect = element.getBoundingClientRect();
+            return Math.round(rect.top + rect.height / 2);
+          }),
+        );
+      expect(rowTops).toHaveLength(4);
+      expect(Math.max(...rowTops) - Math.min(...rowTops)).toBeLessThanOrEqual(2);
+      const actionTops = await page
+        .locator('.workspace-toolbar__actions--phone > button')
+        .evaluateAll((elements) => elements.map((element) => Math.round(element.getBoundingClientRect().top)));
+      expect(actionTops).toHaveLength(4);
+      expect(new Set(actionTops).size).toBe(1);
+      expect(actionTops[0]).toBeGreaterThan(Math.max(...rowTops));
+      const titleWidth = (await page.locator('.workspace-toolbar__title-group').boundingBox())!.width;
+      expect(titleWidth, `${width}px title keeps the remaining width`).toBeGreaterThan(60);
+      // Menu carries the controls the phone toolbar hides, without duplicating any action.
+      await page.getByTestId('artifact-more-menu').click();
+      await expect(page.getByTestId('toolbar-star')).toHaveCount(1);
+      await expect(page.getByTestId('toolbar-focus')).toHaveCount(1);
+      await expect(page.getByTestId('menu-annotate-button')).toBeVisible();
+      await expect(page.getByRole('menu').getByTestId('enter-edit-mode')).toHaveCount(0);
+      await page.keyboard.press('Escape');
+    } else {
+      await expect(page.getByTestId('toolbar-star')).toBeVisible();
+      await expect(page.getByTestId('toolbar-focus')).toBeVisible();
+    }
+  }
+
+  // Keyboard navigation also works at the smallest width.
+  await page.setViewportSize({ width: 320, height: 844 });
+  await page.goto(`/a/${artifact.slug}`);
+  const trigger = page.getByTestId('artifact-more-menu');
+  await trigger.focus();
+  await page.keyboard.press('Enter');
+  await expect(page.getByRole('menu')).toBeVisible();
+  await page.keyboard.press('Escape');
+  await expect(trigger).toBeFocused();
+
+  await context.close();
 });

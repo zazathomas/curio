@@ -1,5 +1,5 @@
 import { expect, test } from '@playwright/test';
-import { blockExternal, clickArtifactMenuItem, createArtifact, signIn } from './helpers';
+import { blockExternal, createArtifact, signIn } from './helpers';
 
 const ALL_MARKDOWN_ELEMENTS = [
   '# Heading One',
@@ -163,7 +163,7 @@ test.describe('Complete Markdown element rendering & round-trip', () => {
     await assertReadOnlyElements();
 
     // 2. Enter edit mode, make a minor edit, save v2, return to read-only, and re-validate every element!
-    await clickArtifactMenuItem(page, 'enter-edit-mode');
+    await page.getByTestId('enter-edit-mode').click();
     const editor = page.getByTestId('markdown-collab-editor');
     await expect(editor).toBeVisible();
     await expect(editor.locator('pre code .hljs-keyword').first()).toBeVisible({ timeout: 10_000 });
@@ -173,7 +173,7 @@ test.describe('Complete Markdown element rendering & round-trip', () => {
     await page.keyboard.type(' (v2)');
     await page.getByTestId('save-named-version').click();
     await expect(page.getByRole('status').filter({ hasText: 'Saved v' })).toBeVisible({ timeout: 15_000 });
-    await clickArtifactMenuItem(page, 'exit-edit-mode');
+    await page.getByTestId('exit-edit-mode').click();
 
     await assertReadOnlyElements();
   });
@@ -391,7 +391,6 @@ test.describe('Markdown HTML sanitization (UI-1, SEC-8)', () => {
     });
 
     await page.goto(`/a/${artifact.slug}`);
-    await page.getByTestId('artifact-more-menu').click();
     await page.getByTestId('enter-edit-mode').click();
 
     const editor = page.getByTestId('markdown-collab-editor');

@@ -32,8 +32,8 @@ test.describe('Version limit truncation warning & audit log actor', () => {
     await expect(page.getByTestId('version-option-4')).toBeVisible();
     await page.keyboard.press('Escape');
 
-    // 2. Artifact dropdown -> Version limit -> lowering from 5 to 2 shows truncation warning!
-    await page.getByTestId('artifact-actions-menu').click();
+    // 2. Version picker -> Version limit -> lowering to 2 shows truncation warning!
+    await page.getByTestId('version-select-trigger').click();
     await page.getByTestId('open-max-versions-dialog').click();
     await expect(page.getByTestId('max-versions-dialog')).toBeVisible();
     await page.getByTestId('max-versions-modal-input').fill('2');

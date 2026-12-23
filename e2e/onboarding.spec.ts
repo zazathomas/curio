@@ -69,6 +69,50 @@ test('setup requires a live MCP request before it reports a connected agent, the
   }
 });
 
+test('Cursor, VS Code and Gemini CLI setup snippets, saved choice and narrow layouts', async ({ page, context }) => {
+  await signIn(context, 'setup-more-hosts@example.com');
+  await page.goto('/');
+  const guide = page.getByRole('region', { name: 'Getting started' });
+  for (const name of ['Claude Code', 'Codex', 'pi', 'opencode', 'Cursor', 'VS Code (Copilot)', 'Gemini CLI']) {
+    await expect(guide.getByRole('radio', { name, exact: true })).toBeVisible();
+  }
+  await guide.getByRole('radio', { name: 'Cursor', exact: true }).check();
+  await expect(guide).toContainText(`"url": "${APP_ORIGIN}/mcp"`);
+  await expect(guide).toContainText('MCP settings');
+  await expect(guide).toContainText('No verified skills CLI command is listed for this host.');
+  await guide.getByRole('radio', { name: 'Cursor', exact: true }).focus();
+  await page.keyboard.press('ArrowRight');
+  await expect(guide.getByRole('radio', { name: 'VS Code (Copilot)', exact: true })).toBeChecked();
+  await expect(guide).toContainText('"type": "http"');
+  await expect(guide).toContainText('"tools": ["*"]');
+  await expect(guide).toContainText('Chat: Open Customizations');
+  await expect(guide).not.toContainText('"servers"');
+  await guide.getByRole('radio', { name: 'Gemini CLI', exact: true }).check();
+  await expect(guide).toContainText(`gemini mcp add --transport http -s user curio ${APP_ORIGIN}/mcp`);
+  await expect(guide).toContainText('/mcp auth curio');
+  await page.reload();
+  await expect(guide.getByRole('radio', { name: 'Gemini CLI', exact: true })).toBeChecked();
+
+  for (const width of [320, 390]) {
+    await page.setViewportSize({ width, height: 760 });
+    await page.reload();
+    for (const name of ['Cursor', 'VS Code (Copilot)', 'Gemini CLI']) {
+      await guide.getByRole('radio', { name, exact: true }).check();
+      const layout = await guide.evaluate((el) => {
+        const labels = [...el.querySelectorAll('label')].filter((label) => label.querySelector('input[type="radio"]'));
+        return {
+          fits: el.getBoundingClientRect().right <= innerWidth && el.scrollWidth <= el.clientWidth,
+          documentFits: document.documentElement.scrollWidth <= innerWidth,
+          labelsInside: labels.every((label) => label.getBoundingClientRect().right <= innerWidth),
+          labelsAtLeast44px: labels.every((label) => label.getBoundingClientRect().height >= 44),
+          radioCount: labels.length,
+        };
+      });
+      expect(layout).toEqual({ fits: true, documentFits: true, labelsInside: true, labelsAtLeast44px: true, radioCount: 11 });
+    }
+  }
+});
+
 test('web setup serves this build’s portable skill and separates manual confirmations', async ({ page, context }) => {
   await signIn(context, 'web-skill@example.com');
   const external: string[] = [];
@@ -192,7 +236,7 @@ test('guide is scoped to this account and unfiltered Owned, with mobile and clip
   const guide = page.getByRole('region', { name: 'Getting started' });
   await guide.getByRole('radio', { name: 'Stdio host' }).check();
   await expect(guide).toContainText('CURIO_TOKEN');
-  await expect(guide).toContainText('curio-mcp@1.0.0');
+  await expect(guide).toContainText('curio-mcp@1.0.1');
   await guide.getByRole('button', { name: 'Copy for hosts using mcpservers json' }).click();
   await expect(guide).toContainText('copy it manually');
   expect(await guide.evaluate((el) => el.getBoundingClientRect().right <= innerWidth && el.scrollWidth <= el.clientWidth)).toBe(true);

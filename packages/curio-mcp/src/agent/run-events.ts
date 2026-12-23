@@ -75,6 +75,8 @@ export interface SafeRunErrorInput {
   spawnErrorCode?: string | null;
   failedTool?: string | null;
   durationMs?: number | null;
+  /** Codex refused to start because its working directory is not a git repository. */
+  notGitRepository?: boolean;
   /** Short, already-sanitized reason (e.g. `postReplyFailed`). */
   stage?: string | null;
 }
@@ -100,6 +102,8 @@ export function formatSafeRunError(input: SafeRunErrorInput = {}): string {
   } else if (input.spawnErrorCode !== undefined && input.spawnErrorCode !== null) {
     const code = String(input.spawnErrorCode).trim().slice(0, 64);
     parts.push(code ? `Failed to start runner (${code}).` : 'Failed to start runner.');
+  } else if (input.notGitRepository) {
+    parts.push("Codex only runs inside a git repository, and this agent's folder is not one. Run curio-mcp agent doctor for the fix.");
   } else if (Number.isInteger(input.exitCode) && input.exitCode !== 0) {
     parts.push(`Runner exited with code ${String(input.exitCode)}.`);
   } else if (sig) {
@@ -110,4 +114,52 @@ export function formatSafeRunError(input: SafeRunErrorInput = {}): string {
   if (tool) parts.push(`Last failed tool: ${tool}.`);
   if (parts.length === 0) parts.push('Run failed.');
   return clampDetail(parts.join(' '), RUN_ERROR_MAX);
+}
+
+/** Blocked-tool names are short identifiers only: no whitespace, control characters or arguments. */
+const BLOCKED_TOOL_NAME = /^[A-Za-z0-9_.:-]{1,100}$/;
+const MAX_BLOCKED_TOOLS = 10;
+const CURIO_TOOL_BASE = /^curio_[a-z][a-z0-9_]*$/;
+
+/** Keep at most `max` unique, well-formed blocked tool names, in first-seen order. */
+export function collectBlockedTools(candidates: Iterable<unknown>, max = MAX_BLOCKED_TOOLS): string[] {
+  const names: string[] = [];
+  for (const candidate of candidates) {
+    if (typeof candidate !== 'string') continue;
+    const name = candidate.trim();
+    if (!BLOCKED_TOOL_NAME.test(name) || names.includes(name)) continue;
+    names.push(name);
+    if (names.length >= max) break;
+  }
+  return names;
+}
+
+/** Last segment of an MCP tool name (`mcp__curio__curio_patch` -> `curio_patch`). */
+function blockedToolBaseName(name: string): string {
+  const segments = name.split(/__|[.:]/).filter((segment) => segment.length > 0);
+  return segments[segments.length - 1] ?? name;
+}
+
+/** Curio tool names (bare, not MCP-prefixed) among a run's blocked tools, unique, capped. */
+export function curioToolsFromBlocked(blockedTools: readonly string[]): string[] {
+  const names: string[] = [];
+  for (const blocked of blockedTools) {
+    const base = blockedToolBaseName(blocked);
+    if (!CURIO_TOOL_BASE.test(base) || names.includes(base)) continue;
+    names.push(base);
+  }
+  return names.slice(0, MAX_BLOCKED_TOOLS);
+}
+
+/** One-line notice appended to a reply when this run's permission settings blocked Curio tools. */
+export function blockedToolsNotice(tools: readonly string[]): string {
+  return `(Blocked by this agent's permission settings: ${tools.join(', ')}. On the computer running it, run curio-mcp agent doctor for the fix.)`;
+}
+
+/** Append the blocked-tools notice to a reply, or return the notice alone when the reply is empty. */
+export function appendBlockedToolsNotice(text: string, curioTools: readonly string[]): string {
+  if (curioTools.length === 0) return text;
+  const line = blockedToolsNotice(curioTools);
+  const trimmed = text.trim();
+  return trimmed ? `${trimmed}\n\n${line}` : line;
 }

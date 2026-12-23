@@ -1,5 +1,6 @@
 import {
   Component,
+  Fragment,
   lazy,
   Suspense,
   useCallback,
@@ -19,7 +20,6 @@ import {
   ArrowLeft,
   ArrowRight,
   Check,
-  ChevronDown,
   ChevronRight,
   Eye,
   EyeOff,
@@ -29,6 +29,7 @@ import {
   MessageSquare,
   Minimize2,
   MousePointerClick,
+  Pencil,
   Share2,
   Star,
   Tag,
@@ -46,6 +47,8 @@ import {
   type VersionView,
 } from '../lib/api';
 import type { PdfExportOptions } from '@curio/shared/export';
+import { isAutomaticVersion } from '@curio/shared/versionPruning';
+import { DEFAULT_MAX_VERSIONS_PER_ARTIFACT } from '@curio/shared/schemas';
 import type { SandboxSnapshot } from '../lib/bridge';
 import {
   applyRefreshStatusEvent,
@@ -59,8 +62,8 @@ import { ViewerSwitch, type ExcalidrawRegionBridge } from '../components/viewers
 import type { SandboxRegionBridge } from '../components/SandboxFrame';
 import { RegionAnnotationLayer } from '../components/RegionAnnotationLayer';
 import { jumpToRegionAnchor } from '../lib/regionAdapters';
-import { useArtifactHeader, useSideRail } from '../components/Layout';
-import { ToolbarButton, ToolbarMenuEntry, ToolbarMenuTrigger } from '../components/ArtifactToolbar';
+import { useArtifactHeader, useMediaQuery, useSideRail } from '../components/Layout';
+import { ToolbarButton, ToolbarMenuEntry, ToolbarMenuGroup, ToolbarMenuTrigger } from '../components/ArtifactToolbar';
 import { HistoryPane } from '../components/HistoryPane';
 import { SegmentedSwitch, StatusPill } from '../components/ui';
 import { StarBurst } from '../components/ui/MotionPrimitives';
@@ -287,9 +290,9 @@ export function ArtifactPage({ me }: ArtifactPageProps) {
   const linkSlugRef = useRef<string | null>(null);
   /** `?source=1` waits for the version to load (the split pane needs its source). */
   const pendingSourceLinkRef = useRef(false);
-  const pendingEditFocus = useDialogFocusRestore('[data-testid="artifact-actions-menu"]');
-  const unsavedEditsFocus = useDialogFocusRestore('[data-testid="artifact-actions-menu"]');
-  const deleteArtifactFocus = useDialogFocusRestore('[data-testid="artifact-actions-menu"]');
+  const pendingEditFocus = useDialogFocusRestore('[data-testid="artifact-more-menu"]');
+  const unsavedEditsFocus = useDialogFocusRestore('[data-testid="artifact-more-menu"]');
+  const deleteArtifactFocus = useDialogFocusRestore('[data-testid="artifact-more-menu"]');
   /** Export object URLs are revoked on a timer; clear any pending timer on unmount. */
   const exportRevokeTimersRef = useRef<number[]>([]);
   useEffect(() => {
@@ -356,6 +359,8 @@ export function ArtifactPage({ me }: ArtifactPageProps) {
   /* Browser checks (desktop + mobile previews in the reviewer's browser) replace the preview while open. */
   const [checksOpen, setChecksOpen] = useState(false);
   const [actionsMenuOpen, setActionsMenuOpen] = useState(false);
+  /** Phones get a compact two-row workspace header; tablets keep the desktop row. */
+  const isPhone = useMediaQuery('(max-width: 720px)');
   const [deleteConfirmOpen, setDeleteConfirmOpen] = useState(false);
   const [deletePermanent, setDeletePermanent] = useState(false);
   const [deleting, setDeleting] = useState(false);
@@ -1488,6 +1493,515 @@ export function ArtifactPage({ me }: ArtifactPageProps) {
     />
   ) : null;
 
+  /** Workspace menu groups: empty groups drop their heading and separator entirely. */
+  const commentsInToolbar = !artifact.public && artifact.role !== null && inPageView === null;
+  const annotateInToolbar =
+    !isPhone && !artifact.public && canComment && inPageView === null && !editing && !checksOpen;
+  const annotationsToggleInToolbar =
+    !isPhone &&
+    !artifact.public &&
+    artifact.role !== null &&
+    inPageView === null &&
+    !editing &&
+    !checksOpen &&
+    hasRegionComments;
+
+  const reviewMenuItems: ReactNode[] = [];
+  if (!artifact.public && !commentsInToolbar) {
+    reviewMenuItems.push(
+      <ToolbarMenuEntry
+        key="comments"
+        label="Comments"
+        testId="comments-button"
+        count={openCommentsCount}
+        pressed={commentsOpen}
+        shortcut="c"
+        onSelect={toggleComments}
+      />,
+    );
+  }
+  if (!artifact.public && canComment) {
+    reviewMenuItems.push(
+      <ToolbarMenuEntry
+        key="request-edit"
+        label="Edit requests"
+        testId="request-edit"
+        count={pendingRequests.length}
+        pressed={pendingOpen}
+        onSelect={() => (pendingOpen ? setPendingOpen(false) : openPendingComposer())}
+      />,
+    );
+  }
+  if (checksAvailable) {
+    reviewMenuItems.push(
+      <ToolbarMenuEntry
+        key="checks"
+        label={browserChecks.view?.status ? `Checks (${checkStatusLabel(browserChecks.view.status)})` : 'Checks'}
+        testId="checks-button"
+        pressed={checksOpen}
+        onSelect={() => setChecksOpen((open) => !open)}
+      />,
+    );
+  }
+  reviewMenuItems.push(
+    <ToolbarMenuEntry
+      key="activity"
+      label="Activity"
+      testId="activity-button"
+      pressed={activityOpen}
+      onSelect={() => setActivityOpen(true)}
+    />,
+  );
+  if (!artifact.public && canComment && canAnnotate && !annotateInToolbar) {
+    reviewMenuItems.push(
+      <ToolbarMenuEntry
+        key="annotate"
+        label={annotateMode ? 'Exit area selection' : 'Select area to comment'}
+        testId="menu-annotate-button"
+        pressed={annotateMode}
+        shortcut="a"
+        onSelect={toggleAnnotateMode}
+      />,
+    );
+  }
+  if (
+    !artifact.public &&
+    hasRegionComments &&
+    !editing &&
+    !checksOpen &&
+    !proposalsOpen &&
+    !shareOpen &&
+    !annotationsToggleInToolbar
+  ) {
+    reviewMenuItems.push(
+      <ToolbarMenuEntry
+        key="annotations-toggle"
+        label={showAnnotations ? 'Hide area annotations' : 'Show area annotations'}
+        testId="menu-annotations-toggle"
+        pressed={showAnnotations}
+        onSelect={toggleAnnotationsVisibility}
+      />,
+    );
+  }
+
+  const exportMenuItems: ReactNode[] = [
+    <div
+      key="export-format"
+      className="workspace-menu__control-row"
+      onClick={(event) => event.stopPropagation()}
+      onKeyDown={(event) => event.stopPropagation()}
+    >
+      <span className="workspace-menu__control-label">Format</span>
+      <span className="workspace-menu__control-group">
+        <label className="sr-only" htmlFor="export-format">
+          Export format
+        </label>
+        <CurioSelect
+          id="export-format"
+          aria-label="Export format"
+          value={exportFormat}
+          onChange={(val) => setExportFormat(val as ExportFormat)}
+          options={[
+            { value: 'pdf', label: 'PDF' },
+            { value: 'html', label: 'Standalone HTML (.html)' },
+            { value: 'docx', label: 'Word (.docx)' },
+            { value: 'pptx', label: 'PowerPoint' },
+            { value: 'xlsx', label: 'Excel (.xlsx)' },
+            { value: 'png', label: 'PNG' },
+            { value: 'zip', label: 'Zip' },
+            { value: 'raw', label: version.type === 'text/csv' ? 'CSV (native .csv)' : 'Raw' },
+          ]}
+          size="sm"
+          className="min-w-0 flex-1 rounded-l-lg rounded-r-none border-r-0 px-2 py-1 font-mono"
+          data-testid="export-format"
+        />
+        <button
+          type="button"
+          aria-label="Export"
+          onClick={() => {
+            setActionsMenuOpen(false);
+            void runExport();
+          }}
+          disabled={exportState === 'running'}
+          className="curio-control-sm inline-flex items-center rounded-r-lg border border-[var(--color-line-strong)] bg-[var(--color-surface-weak)] px-2.5 py-1 font-mono text-xs text-[var(--color-ink)] hover:bg-[var(--color-surface-hover)] disabled:opacity-60"
+          data-testid="export-run"
+        >
+          {exportState === 'running' ? '…' : 'Go'}
+        </button>
+      </span>
+    </div>,
+  ];
+  // EX-2: the PDF layout only matters for the PDF format, so it appears just for it.
+  if (exportFormat === 'pdf') {
+    exportMenuItems.push(
+      <div
+        key="export-layout"
+        className="workspace-menu__control-row pt-0"
+        onClick={(event) => event.stopPropagation()}
+        onKeyDown={(event) => event.stopPropagation()}
+      >
+        <span className="workspace-menu__control-label text-xs text-[var(--color-muted)]">Layout</span>
+        <label className="sr-only" htmlFor="export-pdf-layout">
+          PDF layout
+        </label>
+        <CurioSelect
+          id="export-pdf-layout"
+          aria-label="PDF layout"
+          value={pdfPreset}
+          onChange={(val) => setPdfPreset(val as PdfPreset)}
+          options={pdfPresetOptions(version)}
+          size="sm"
+          className="min-w-0 flex-1 rounded-lg font-mono"
+          data-testid="export-pdf-layout"
+        />
+      </div>,
+    );
+  }
+  exportMenuItems.push(
+    <DropdownMenu.Item key="download" asChild>
+      <a
+        href={`/api/v1/artifacts/${artifact.slug}/download`}
+        download
+        className="workspace-menu__item"
+      >
+        <span className="workspace-menu__label">
+          {versionFileNames.length > 0 ? 'Download .zip' : 'Download raw'}
+        </span>
+      </a>
+    </DropdownMenu.Item>,
+    <DropdownMenu.Item
+      key="continue-in-agent"
+      onSelect={() => void copyHandoff()}
+      className="workspace-menu__item"
+    >
+      <span className="workspace-menu__label">Continue in any agent</span>
+    </DropdownMenu.Item>,
+  );
+
+  const organizeMenuItems: ReactNode[] = [];
+  if (artifact.owned) {
+    organizeMenuItems.push(
+      <DropdownMenu.Item
+        key="duplicate"
+        onSelect={() => void duplicate()}
+        data-testid="duplicate-artifact"
+        className="workspace-menu__item"
+      >
+        <span className="workspace-menu__label">Duplicate</span>
+      </DropdownMenu.Item>,
+    );
+  }
+  if (me?.authenticated && (!artifact.forking_disabled || artifact.owned)) {
+    organizeMenuItems.push(
+      <DropdownMenu.Item
+        key="save-template"
+        onSelect={() => setSaveAsTemplateOpen(true)}
+        data-testid="save-as-template-menu-item"
+        className="workspace-menu__item"
+      >
+        <span className="workspace-menu__label">Save as template…</span>
+      </DropdownMenu.Item>,
+    );
+  }
+  if (artifact.owned) {
+    organizeMenuItems.push(
+      <DropdownMenu.Sub key="move-folder">
+        <DropdownMenu.SubTrigger
+          data-testid="move-to-folder-trigger"
+          // Keep the submenu anchored when the pointer leaves the trigger towards the
+          // submenu. Without this, Radix moves focus back to the parent menu when the
+          // pointer jumps straight onto a submenu item, and the focus-out closes the
+          // submenu before the item can be clicked.
+          onPointerLeave={(event) => event.preventDefault()}
+          className="workspace-menu__item"
+        >
+          <span className="workspace-menu__label">Move to folder</span>
+          <span className="workspace-menu__meta">
+            {folderName ? <span className="max-w-20 truncate font-mono">{folderName}</span> : null}
+            <ChevronRight className="workspace-menu__chevron" aria-hidden="true" />
+          </span>
+        </DropdownMenu.SubTrigger>
+        <DropdownMenu.Portal>
+          <DropdownMenu.SubContent
+            sideOffset={6}
+            collisionPadding={16}
+            data-testid="move-to-folder-menu"
+            className="workspace-menu workspace-menu--sub curio-scrollbar z-50 max-h-72 overflow-y-auto"
+          >
+            <DropdownMenu.Item
+              onSelect={() => void moveToFolder('')}
+              data-testid="move-to-folder-none"
+              className="workspace-menu__item"
+            >
+              <span className="workspace-menu__label">No folder (root)</span>
+              {!artifact.folder_id ? <Check className="workspace-menu__check" aria-hidden="true" /> : null}
+            </DropdownMenu.Item>
+            {folderOptions.length > 0 ? (
+              <DropdownMenu.Separator className="workspace-menu__separator" />
+            ) : null}
+            {folderOptions.map((option) => (
+              <DropdownMenu.Item
+                key={option.id}
+                onSelect={() => void moveToFolder(option.id)}
+                data-testid={`move-to-folder-option-${option.id}`}
+                className="workspace-menu__item"
+              >
+                <span className="workspace-menu__label">{option.label}</span>
+                {artifact.folder_id === option.id ? (
+                  <Check className="workspace-menu__check" aria-hidden="true" />
+                ) : null}
+              </DropdownMenu.Item>
+            ))}
+          </DropdownMenu.SubContent>
+        </DropdownMenu.Portal>
+      </DropdownMenu.Sub>,
+    );
+  }
+  organizeMenuItems.push(
+    <DropdownMenu.Item
+      key="fork"
+      onSelect={() => void fork()}
+      className="workspace-menu__item"
+    >
+      <span className="workspace-menu__label">Fork</span>
+    </DropdownMenu.Item>,
+  );
+  if (isPhone) {
+    organizeMenuItems.push(
+      <ToolbarMenuEntry
+        key="star"
+        label={artifact.starred ? 'Unstar artifact' : 'Star artifact'}
+        testId="toolbar-star"
+        pressed={artifact.starred}
+        onSelect={() => void toggleStar()}
+      />,
+    );
+  }
+
+  const advancedMenuItems: ReactNode[] = [];
+  if (isEditable) {
+    if (rawSourceUnsupported && !rawOpen) {
+      advancedMenuItems.push(
+        <p
+          key="raw-hint"
+          data-testid="raw-source-unavailable-hint"
+          className="workspace-menu__note"
+        >
+          Raw source edits a single text file; this artifact is a multi-file bundle.
+        </p>,
+      );
+    }
+    advancedMenuItems.push(
+      <ToolbarMenuEntry
+        key="raw-source"
+        label={rawOpen ? 'Hide raw source' : 'Raw source + preview'}
+        disabled={rawSourceUnsupported && !rawOpen}
+        onSelect={() => toggleRawSource()}
+      />,
+    );
+  }
+  if (refreshSchedule && canEdit) {
+    advancedMenuItems.push(
+      <DropdownMenu.Item
+        key="refresh"
+        onSelect={() => void runRefresh()}
+        disabled={refreshing || !(refreshSchedule.enabled || refreshSchedule.last_status === 'paused_error')}
+        className="workspace-menu__item"
+      >
+        <span className="workspace-menu__label">Refresh data</span>
+      </DropdownMenu.Item>,
+    );
+  }
+  advancedMenuItems.push(
+    <DropdownMenu.Item
+      key="details-bar"
+      onSelect={() => setShowDetailsBar((current) => !current)}
+      data-testid="toggle-details-bar"
+      className="workspace-menu__item"
+    >
+      <span className="workspace-menu__label">
+        {showDetailsBar ? 'Hide tags & sandbox info' : 'Show tags & sandbox info'}
+      </span>
+    </DropdownMenu.Item>,
+    <DropdownMenu.Item
+      key="inspect"
+      onSelect={() => setInspectOpen(true)}
+      className="workspace-menu__item"
+    >
+      <span className="workspace-menu__label">Inspect artifact</span>
+      <kbd className="workspace-menu__shortcut">i</kbd>
+    </DropdownMenu.Item>,
+  );
+  if (artifact.role === 'owner' || artifact.role === 'co_owner') {
+    advancedMenuItems.push(
+      <DropdownMenu.CheckboxItem
+        key="focus-default"
+        checked={artifact.focus_mode_default}
+        disabled={savingFocusDefault}
+        onCheckedChange={(checked) => void changeFocusDefault(checked === true)}
+        className="workspace-menu__item"
+      >
+        <span className="workspace-menu__label">Open in Focus mode by default</span>
+        <DropdownMenu.ItemIndicator asChild>
+          <Check className="workspace-menu__check" aria-hidden="true" />
+        </DropdownMenu.ItemIndicator>
+      </DropdownMenu.CheckboxItem>,
+    );
+  }
+  if (isPhone && inPageView === null) {
+    advancedMenuItems.push(
+      <ToolbarMenuEntry
+        key="focus"
+        label={focusMode ? 'Exit focus' : 'Focus on artifact'}
+        testId="toolbar-focus"
+        pressed={focusMode}
+        shortcut="f"
+        onSelect={() => (focusMode ? exitFocusMode() : setFocusMode(true))}
+      />,
+    );
+  }
+
+  const menuGroups: { id: string; label: string; items: ReactNode[] }[] = [
+    { id: 'review', label: 'Review', items: reviewMenuItems },
+    { id: 'export', label: 'Export', items: exportMenuItems },
+    { id: 'organize', label: 'Organize', items: organizeMenuItems },
+    { id: 'advanced', label: 'Advanced', items: advancedMenuItems },
+  ].filter((group) => group.items.length > 0);
+
+  /* Inline editing is one visible toolbar action at every width; proposals use the same slot. */
+  const editOrProposeButton =
+    inPageView === null && canEdit && isInlineEditable ? (
+      <ToolbarButton
+        label={editing ? 'Done' : 'Edit'}
+        title={editing ? 'Done editing (e)' : 'Edit (e)'}
+        icon={editing ? <Check aria-hidden="true" /> : <Pencil aria-hidden="true" />}
+        text={editing ? 'Done' : 'Edit'}
+        testId={editing ? 'exit-edit-mode' : 'enter-edit-mode'}
+        variant="soft"
+        pressed={editing}
+        disabled={!editing && sourceLoading}
+        keyshortcut="e"
+        onClick={() => (editing ? exitEditMode() : setEditing(true))}
+      />
+    ) : inPageView === null && canPropose && !canEdit ? (
+      <ToolbarButton
+        label="Propose edit"
+        title="Propose edit"
+        icon={<Pencil aria-hidden="true" />}
+        text="Propose edit"
+        testId="propose-edit"
+        variant="soft"
+        onClick={() => {
+          setProposeIntent(true);
+          setProposalsOpen(true);
+        }}
+      />
+    ) : null;
+
+  const focusOrViewButton =
+    inPageView === null ? (
+      isPhone ? null : (
+        <ToolbarButton
+          label={focusMode ? 'Exit focus' : 'Focus on artifact'}
+          title={focusMode ? 'Exit focus (f)' : 'Focus on artifact (f)'}
+          icon={focusMode ? <Minimize2 aria-hidden="true" /> : <Maximize2 aria-hidden="true" />}
+          testId="toolbar-focus"
+          variant="ghost"
+          pressed={focusMode}
+          keyshortcut="f"
+          onClick={() => (focusMode ? exitFocusMode() : setFocusMode(true))}
+        />
+      )
+    ) : (
+      <ToolbarButton
+        label="View artifact"
+        icon={<Eye aria-hidden="true" />}
+        text="View"
+        testId="view-artifact-button"
+        onClick={closeInPageView}
+      />
+    );
+
+  const reviewButton =
+    artifact.public || artifact.role === null || reviewViewOpen ? null : (
+      <ToolbarButton
+        label={reviewPrimary ? `Review change (${proposalCount} open)` : 'Review'}
+        title="Review change"
+        icon={<GitPullRequest aria-hidden="true" />}
+        text={reviewPrimary && !isPhone ? 'Review change' : 'Review'}
+        count={proposalCount}
+        testId="proposals-button"
+        variant={inPageView === null && reviewPrimary ? 'primary' : 'soft'}
+        disabled={artifact.public}
+        onClick={() => setProposalsOpen(true)}
+      />
+    );
+
+  const commentsButton =
+    !artifact.public && artifact.role !== null && inPageView === null ? (
+      <ToolbarButton
+        label={`Comments${openCommentsCount > 0 ? ` (${openCommentsCount})` : ''}${needsCommentReply ? ' — needs your reply' : ''}`}
+        title={needsCommentReply ? 'Comments — unread reply or mention (c)' : 'Comments (c)'}
+        icon={<MessageSquare aria-hidden="true" />}
+        // Phones keep every action on one row: the icon plus its open count, if any.
+        text={!isPhone ? 'Comments' : openCommentsCount > 99 ? '99+' : openCommentsCount > 0 ? String(openCommentsCount) : undefined}
+        count={isPhone ? undefined : openCommentsCount}
+        badge={
+          needsCommentReply ? (
+            <span className="workspace-toolbar__dot" data-testid="comments-attention-dot" aria-hidden="true" />
+          ) : undefined
+        }
+        testId="toolbar-comments-button"
+        variant="soft"
+        pressed={paneOpen}
+        keyshortcut="c"
+        onClick={() => (paneOpen ? sideRail?.close() : showPane('comments'))}
+      />
+    ) : null;
+
+  const annotateButton =
+    !artifact.public && canComment && inPageView === null && !editing && !checksOpen ? (
+      <ToolbarButton
+        label="Select area to comment"
+        title={annotateMode ? 'Exit area selection (Esc)' : 'Select area to comment (a)'}
+        icon={<MousePointerClick aria-hidden="true" />}
+        testId="toolbar-annotate-button"
+        variant="ghost"
+        pressed={annotateMode}
+        keyshortcut="a"
+        onClick={toggleAnnotateMode}
+      />
+    ) : null;
+
+  const annotationsToggleButton =
+    !artifact.public && artifact.role !== null && inPageView === null && !editing && !checksOpen && hasRegionComments ? (
+      <ToolbarButton
+        label="Region annotations"
+        title={showAnnotations ? 'Hide region annotations' : 'Show region annotations'}
+        icon={showAnnotations ? <Eye aria-hidden="true" /> : <EyeOff aria-hidden="true" />}
+        testId="toolbar-annotations-toggle"
+        variant="ghost"
+        pressed={showAnnotations}
+        onClick={toggleAnnotationsVisibility}
+      />
+    ) : null;
+
+  const shareButton =
+    canInvite && !shareViewOpen ? (
+      <ToolbarButton
+        label="Share"
+        icon={<Share2 aria-hidden="true" />}
+        text="Share"
+        testId="share-button"
+        variant={proposalCount === 0 ? 'primary' : 'soft'}
+        onClick={() => setShareOpen(true)}
+      />
+    ) : null;
+
+  const phoneActionButtons = [editOrProposeButton, focusOrViewButton, reviewButton, commentsButton, shareButton].filter(
+    (button) => button !== null,
+  );
+
   /** Keep a separate title row on narrow screens, including at increased zoom. */
   const topBarContent = (
     <DropdownMenu.Root open={actionsMenuOpen} onOpenChange={setActionsMenuOpen}>
@@ -1510,428 +2024,26 @@ export function ArtifactPage({ me }: ArtifactPageProps) {
         <span className="workspace-toolbar__back-label">Library</span>
       </Link>
 
-      {/* Title + version: one truncating mono line; every secondary artifact action stays behind
-          the chevron or the More trigger so a long title can never push the actions off row. */}
-        <div className="workspace-toolbar__title-group" style={{ minWidth: '7.5rem' }}>
-          <h1
-            className="workspace-toolbar__title"
-            title={artifact.title}
-            onClick={() => setActionsMenuOpen((open) => !open)}
+      {/* Title + version: one truncating mono line; every secondary artifact action stays in
+          the More menu so a long title can never push the actions off row. */}
+      <div className="workspace-toolbar__title-group">
+        <h1 className="workspace-toolbar__title" title={artifact.title}>
+          {artifact.icon ? <span aria-hidden="true" className="shrink-0">{artifact.icon}</span> : null}
+          <span
+            className="workspace-toolbar__title-text"
+            style={
+              heroTransitionSlug === artifact.slug
+                ? { viewTransitionName: 'curio-artifact-title', width: 'fit-content' }
+                : undefined
+            }
           >
-            {artifact.icon ? <span aria-hidden="true" className="shrink-0">{artifact.icon}</span> : null}
-            <span
-              className="workspace-toolbar__title-text"
-              style={
-                heroTransitionSlug === artifact.slug
-                  ? { viewTransitionName: 'curio-artifact-title', width: 'fit-content' }
-                  : undefined
-              }
-            >
-              {artifact.title}
-            </span>
-          </h1>
-          <button
-            type="button"
-            className="workspace-toolbar__menu-trigger"
-            aria-label="More artifact actions"
-            aria-haspopup="menu"
-            aria-expanded={actionsMenuOpen}
-            data-testid="artifact-actions-menu"
-            data-touch-target
-            onClick={() => setActionsMenuOpen((open) => !open)}
-          >
-            <ChevronDown className="h-3.5 w-3.5" aria-hidden="true" />
-          </button>
-        </div>
-        <DropdownMenu.Portal>
-          <DropdownMenu.Content
-            align="end"
-            sideOffset={8}
-            collisionPadding={16}
-            className="workspace-menu curio-spring-pop curio-scrollbar z-50 max-h-[var(--radix-dropdown-menu-content-available-height)] overflow-y-auto overscroll-contain"
-          >
-            {liveVersion !== null ? (
-              <>
-                <div className="workspace-menu__section">
-                  <ToolbarMenuEntry
-                    label={`New version v${liveVersion} — reload`}
-                    testId="live-badge"
-                    onSelect={() => {
-                      if (hasUnsavedChanges) {
-                        setUnsavedDialogOpen(true);
-                      } else if (isHistoricalVersion) {
-                        navigate(`/a/${artifact.slug}`);
-                      } else {
-                        void reloadToLatest();
-                      }
-                    }}
-                  />
-                </div>
-                <DropdownMenu.Separator className="workspace-menu__separator" />
-              </>
-            ) : null}
+            {artifact.title}
+          </span>
+        </h1>
+      </div>
 
-            {/* Group 1: the reader's working actions, then export and the agent handoff. */}
-            <div className="workspace-menu__section">
-              {!canEdit && !canComment ? (
-                <p
-                  data-testid="menu-readonly-note"
-                  className="workspace-menu__note"
-                >
-                  Read-only access: editing, comments and edit requests are unavailable.
-                </p>
-              ) : null}
-              {canEdit && isInlineEditable ? (
-                <ToolbarMenuEntry
-                  label={editing ? 'Done editing' : 'Edit artifact'}
-                  testId={editing ? 'exit-edit-mode' : 'enter-edit-mode'}
-                  pressed={editing}
-                  disabled={!editing && sourceLoading}
-                  onSelect={() => (editing ? exitEditMode() : setEditing(true))}
-                />
-              ) : null}
-              {canPropose && !canEdit ? (
-                <ToolbarMenuEntry
-                  label="Propose edit"
-                  testId="propose-edit"
-                  onSelect={() => {
-                    setProposeIntent(true);
-                    setProposalsOpen(true);
-                  }}
-                />
-              ) : null}
-              {!artifact.public && canComment ? (
-                <ToolbarMenuEntry
-                  label="Edit requests"
-                  testId="request-edit"
-                  count={pendingRequests.length}
-                  pressed={pendingOpen}
-                  onSelect={() => (pendingOpen ? setPendingOpen(false) : openPendingComposer())}
-                />
-              ) : null}
-              {checksAvailable ? (
-                <ToolbarMenuEntry
-                  label={browserChecks.view?.status ? `Checks (${checkStatusLabel(browserChecks.view.status)})` : 'Checks'}
-                  testId="checks-button"
-                  pressed={checksOpen}
-                  onSelect={() => setChecksOpen((open) => !open)}
-                />
-              ) : null}
-              <ToolbarMenuEntry
-                label="Activity"
-                testId="activity-button"
-                pressed={activityOpen}
-                onSelect={() => setActivityOpen(true)}
-              />
-              {!artifact.public ? (
-                <ToolbarMenuEntry
-                  label="Comments"
-                  testId="comments-button"
-                  count={openCommentsCount}
-                  pressed={commentsOpen}
-                  shortcut="c"
-                  onSelect={toggleComments}
-                />
-              ) : null}
-              {!artifact.public && canComment && !editing && !checksOpen ? (
-                <ToolbarMenuEntry
-                  label={annotateMode ? 'Exit area selection' : 'Select area to comment'}
-                  testId="menu-annotate-button"
-                  pressed={annotateMode}
-                  shortcut="a"
-                  onSelect={toggleAnnotateMode}
-                />
-              ) : null}
-              {!artifact.public && hasRegionComments && !editing && !checksOpen ? (
-                <ToolbarMenuEntry
-                  label={showAnnotations ? 'Hide area annotations' : 'Show area annotations'}
-                  testId="menu-annotations-toggle"
-                  pressed={showAnnotations}
-                  onSelect={toggleAnnotationsVisibility}
-                />
-              ) : null}
-              <DropdownMenu.Item asChild>
-                <a
-                  href={`/api/v1/artifacts/${artifact.slug}/download`}
-                  download
-                  className="workspace-menu__item"
-                >
-                  <span className="workspace-menu__label">
-                    {versionFileNames.length > 0 ? 'Download .zip' : 'Download raw'}
-                  </span>
-                </a>
-              </DropdownMenu.Item>
-              <DropdownMenu.Item
-                onSelect={() => void copyHandoff()}
-                className="workspace-menu__item"
-              >
-                <span className="workspace-menu__label">Continue in any agent</span>
-              </DropdownMenu.Item>
-            </div>
-
-            <DropdownMenu.Separator className="workspace-menu__separator" />
-
-            {/* Inline export control row */}
-            <div
-              className="workspace-menu__control-row"
-              onClick={(event) => event.stopPropagation()}
-              onKeyDown={(event) => event.stopPropagation()}
-            >
-              <span className="workspace-menu__control-label">Export</span>
-              <span className="workspace-menu__control-group">
-                <label className="sr-only" htmlFor="export-format">
-                  Export format
-                </label>
-                <CurioSelect
-                  id="export-format"
-                  aria-label="Export format"
-                  value={exportFormat}
-                  onChange={(val) => setExportFormat(val as ExportFormat)}
-                  options={[
-                    { value: 'pdf', label: 'PDF' },
-                    { value: 'html', label: 'Standalone HTML (.html)' },
-                    { value: 'docx', label: 'Word (.docx)' },
-                    { value: 'pptx', label: 'PowerPoint' },
-                    { value: 'xlsx', label: 'Excel (.xlsx)' },
-                    { value: 'png', label: 'PNG' },
-                    { value: 'zip', label: 'Zip' },
-                    { value: 'raw', label: version.type === 'text/csv' ? 'CSV (native .csv)' : 'Raw' },
-                  ]}
-                  size="sm"
-                  className="min-w-0 flex-1 rounded-l-lg rounded-r-none border-r-0 px-2 py-1 font-mono"
-                  data-testid="export-format"
-                />
-                <button
-                  type="button"
-                  aria-label="Export"
-                  onClick={() => {
-                    setActionsMenuOpen(false);
-                    void runExport();
-                  }}
-                  disabled={exportState === 'running'}
-                  className="curio-control-sm inline-flex items-center rounded-r-lg border border-[var(--color-line-strong)] bg-[var(--color-surface-weak)] px-2.5 py-1 font-mono text-xs text-[var(--color-ink)] hover:bg-[var(--color-surface-hover)] disabled:opacity-60"
-                  data-testid="export-run"
-                >
-                  {exportState === 'running' ? '…' : 'Go'}
-                </button>
-              </span>
-            </div>
-            {/* EX-2: the PDF layout only matters for the PDF format, so it appears just for it. */}
-            {exportFormat === 'pdf' && version ? (
-              <div
-                className="workspace-menu__control-row pt-0"
-                onClick={(event) => event.stopPropagation()}
-                onKeyDown={(event) => event.stopPropagation()}
-              >
-                <span className="workspace-menu__control-label text-xs text-[var(--color-muted)]">Layout</span>
-                <label className="sr-only" htmlFor="export-pdf-layout">
-                  PDF layout
-                </label>
-                <CurioSelect
-                  id="export-pdf-layout"
-                  aria-label="PDF layout"
-                  value={pdfPreset}
-                  onChange={(val) => setPdfPreset(val as PdfPreset)}
-                  options={pdfPresetOptions(version)}
-                  size="sm"
-                  className="min-w-0 flex-1 rounded-lg font-mono"
-                  data-testid="export-pdf-layout"
-                />
-              </div>
-            ) : null}
-
-            <DropdownMenu.Separator className="workspace-menu__separator" />
-
-            {/* Group 2: Organize, History, Source, Refresh, Inspect, Focus */}
-            <div className="workspace-menu__section">
-              {artifact.owned ? (
-                <DropdownMenu.Item
-                  onSelect={() => void duplicate()}
-                  data-testid="duplicate-artifact"
-                  className="workspace-menu__item"
-                >
-                  <span className="workspace-menu__label">Duplicate</span>
-                </DropdownMenu.Item>
-              ) : null}
-              {me?.authenticated && (!artifact.forking_disabled || artifact.owned) ? (
-                <DropdownMenu.Item
-                  onSelect={() => setSaveAsTemplateOpen(true)}
-                  data-testid="save-as-template-menu-item"
-                  className="workspace-menu__item"
-                >
-                  <span className="workspace-menu__label">Save as template…</span>
-                </DropdownMenu.Item>
-              ) : null}
-              {artifact.owned ? (
-                <DropdownMenu.Sub>
-                  <DropdownMenu.SubTrigger
-                    data-testid="move-to-folder-trigger"
-                    // Keep the submenu anchored when the pointer leaves the trigger towards the
-                    // submenu. Without this, Radix moves focus back to the parent menu when the
-                    // pointer jumps straight onto a submenu item, and the focus-out closes the
-                    // submenu before the item can be clicked.
-                    onPointerLeave={(event) => event.preventDefault()}
-                    className="workspace-menu__item"
-                  >
-                    <span className="workspace-menu__label">Move to folder</span>
-                    <span className="workspace-menu__meta">
-                      {folderName ? <span className="max-w-20 truncate font-mono">{folderName}</span> : null}
-                      <ChevronRight className="workspace-menu__chevron" aria-hidden="true" />
-                    </span>
-                  </DropdownMenu.SubTrigger>
-                  <DropdownMenu.Portal>
-                    <DropdownMenu.SubContent
-                      sideOffset={6}
-                      collisionPadding={16}
-                      data-testid="move-to-folder-menu"
-                      className="workspace-menu workspace-menu--sub curio-scrollbar z-50 max-h-72 overflow-y-auto"
-                    >
-                      <DropdownMenu.Item
-                        onSelect={() => void moveToFolder('')}
-                        data-testid="move-to-folder-none"
-                        className="workspace-menu__item"
-                      >
-                        <span className="workspace-menu__label">No folder (root)</span>
-                        {!artifact.folder_id ? <Check className="workspace-menu__check" aria-hidden="true" /> : null}
-                      </DropdownMenu.Item>
-                      {folderOptions.length > 0 ? (
-                        <DropdownMenu.Separator className="workspace-menu__separator" />
-                      ) : null}
-                      {folderOptions.map((option) => (
-                        <DropdownMenu.Item
-                          key={option.id}
-                          onSelect={() => void moveToFolder(option.id)}
-                          data-testid={`move-to-folder-option-${option.id}`}
-                          className="workspace-menu__item"
-                        >
-                          <span className="workspace-menu__label">{option.label}</span>
-                          {artifact.folder_id === option.id ? (
-                            <Check className="workspace-menu__check" aria-hidden="true" />
-                          ) : null}
-                        </DropdownMenu.Item>
-                      ))}
-                    </DropdownMenu.SubContent>
-                  </DropdownMenu.Portal>
-                </DropdownMenu.Sub>
-              ) : null}
-              <DropdownMenu.Item
-                onSelect={() => void fork()}
-                className="workspace-menu__item"
-              >
-                <span className="workspace-menu__label">Fork</span>
-              </DropdownMenu.Item>
-              <DropdownMenu.Item asChild>
-                <Link
-                  to={`/a/${artifact.slug}/history`}
-                  className="workspace-menu__item"
-                >
-                  <span className="workspace-menu__label">History &amp; diff</span>
-                </Link>
-              </DropdownMenu.Item>
-              {artifact.owned ? (
-                <DropdownMenu.Item
-                  onSelect={() => setMaxVersionsOpen(true)}
-                  data-testid="open-max-versions-dialog"
-                  className="workspace-menu__item"
-                >
-                  <span className="workspace-menu__label">Version limit</span>
-                  <span className="workspace-menu__shortcut">
-                    {versions.length || artifact.current_version}/{artifact.effective_max_versions ?? 5}
-                  </span>
-                </DropdownMenu.Item>
-              ) : null}
-              {isEditable ? (
-                <>
-                  {rawSourceUnsupported && !rawOpen ? (
-                    <p
-                      data-testid="raw-source-unavailable-hint"
-                      className="workspace-menu__note"
-                    >
-                      Raw source edits a single text file; this artifact is a multi-file bundle.
-                    </p>
-                  ) : null}
-                  <ToolbarMenuEntry
-                    label={rawOpen ? 'Hide raw source' : 'Raw source + preview'}
-                    disabled={rawSourceUnsupported && !rawOpen}
-                    onSelect={() => toggleRawSource()}
-                  />
-                </>
-              ) : null}
-              {refreshSchedule && canEdit ? (
-                <DropdownMenu.Item
-                  onSelect={() => void runRefresh()}
-                  disabled={refreshing || !(refreshSchedule.enabled || refreshSchedule.last_status === 'paused_error')}
-                  className="workspace-menu__item"
-                >
-                  <span className="workspace-menu__label">Refresh data</span>
-                </DropdownMenu.Item>
-              ) : null}
-              <DropdownMenu.Item
-                onSelect={() => setShowDetailsBar((current) => !current)}
-                data-testid="toggle-details-bar"
-                className="workspace-menu__item"
-              >
-                <span className="workspace-menu__label">
-                  {showDetailsBar ? 'Hide tags & sandbox info' : 'Show tags & sandbox info'}
-                </span>
-              </DropdownMenu.Item>
-              <DropdownMenu.Item
-                onSelect={() => setInspectOpen(true)}
-                className="workspace-menu__item"
-              >
-                <span className="workspace-menu__label">Inspect artifact</span>
-                <kbd className="workspace-menu__shortcut">i</kbd>
-              </DropdownMenu.Item>
-              {(artifact.role === 'owner' || artifact.role === 'co_owner') && (
-                <DropdownMenu.CheckboxItem
-                  checked={artifact.focus_mode_default}
-                  disabled={savingFocusDefault}
-                  onCheckedChange={(checked) => void changeFocusDefault(checked === true)}
-                  className="workspace-menu__item"
-                >
-                  <span className="workspace-menu__label">Open in Focus mode by default</span>
-                  <DropdownMenu.ItemIndicator asChild>
-                    <Check className="workspace-menu__check" aria-hidden="true" />
-                  </DropdownMenu.ItemIndicator>
-                </DropdownMenu.CheckboxItem>
-              )}
-            </div>
-
-            <DropdownMenu.Separator className="workspace-menu__separator" />
-
-            {/* Muted artifact metadata footer (matches Profile section in reference) + destructive action */}
-            <div className="workspace-menu__header">
-              <p className="truncate text-xs text-[var(--color-muted)]">
-                v{version.version} · {version.client || 'web'} · {(version.byte_size / 1024).toFixed(1)} KiB
-              </p>
-              <p className="mt-0.5 truncate font-mono text-[11px] text-[var(--color-faint)]">
-                {artifact.slug} · {new Date(version.created_at).toLocaleDateString()}
-              </p>
-              {folderName ? (
-                <p className="mt-0.5 truncate text-[11px] text-[var(--color-faint)]">
-                  Folder: {folderName}
-                </p>
-              ) : null}
-            </div>
-
-            {artifact.owned ? (
-              <div className="workspace-menu__section">
-                <DropdownMenu.Item
-                  onSelect={() => setDeleteConfirmOpen(true)}
-                  disabled={Boolean(artifact.legal_hold)}
-                  data-testid="delete-artifact-trigger"
-                  className="workspace-menu__item workspace-menu__item--danger"
-                >
-                  <span className="workspace-menu__label">
-                    {artifact.legal_hold ? 'Delete (legal hold)' : 'Delete'}
-                  </span>
-                </DropdownMenu.Item>
-              </div>
-            ) : null}
-          </DropdownMenu.Content>
-        </DropdownMenu.Portal>
-
-      {/* Version marker: the exact snapshot on screen, one click from any other version. */}
+      {/* Version marker: the exact snapshot on screen, one click from any other version.
+          Its footer keeps history and the version limit reachable however long the list grows. */}
       <DropdownMenu.Root>
         <DropdownMenu.Trigger asChild>
           <button
@@ -1950,14 +2062,20 @@ export function ArtifactPage({ me }: ArtifactPageProps) {
             sideOffset={8}
             collisionPadding={16}
             data-testid="version-select-menu"
-            className="curio-overlay-shadow curio-spring-pop z-50 max-h-80 w-72 overflow-y-auto border border-[var(--color-line-strong)] bg-[var(--color-surface)] p-1 text-sm"
+            className="workspace-version-menu curio-overlay-shadow curio-spring-pop z-50 flex w-72 flex-col overflow-hidden border border-[var(--color-line-strong)] bg-[var(--color-surface)] p-1 text-sm"
           >
-            <div className="border-b border-[var(--color-line)] px-2.5 py-1.5 font-mono text-[10px] uppercase tracking-[0.12em] text-[var(--color-muted)]">
-              Versions ({versions.length || 1} / {artifact.effective_max_versions ?? 5} max)
+            <div className="shrink-0 border-b border-[var(--color-line)] px-2.5 py-1.5 font-mono text-[10px] uppercase tracking-[0.12em] text-[var(--color-muted)]">
+              Versions ({versions.length || 1} / {artifact.effective_max_versions ?? DEFAULT_MAX_VERSIONS_PER_ARTIFACT} max)
             </div>
-            <div className="py-1">
+            <div className="workspace-version-list min-h-0 flex-1 overflow-y-auto py-1">
               {(versions.length > 0 ? versions : version ? [version] : []).map((option) => {
                 const active = option.version === version.version;
+                const automatic = isAutomaticVersion({
+                  version: option.version,
+                  createdVia: option.client,
+                  createdBy: option.author_id,
+                  changeNote: option.change_note,
+                });
                 return (
                   <DropdownMenu.Item
                     key={option.version}
@@ -1965,11 +2083,12 @@ export function ArtifactPage({ me }: ArtifactPageProps) {
                       if (!active) navigate(`/a/${artifact.slug}/v/${option.version}`);
                     }}
                     data-testid={`version-option-${option.version}`}
-                    className="flex cursor-pointer items-start justify-between gap-2 px-2.5 py-1.5 text-xs text-[var(--color-ink)] outline-none data-[highlighted]:bg-[var(--color-surface-hover)]"
+                    data-automatic={automatic ? 'true' : undefined}
+                    className={`workspace-version-option${automatic ? ' workspace-version-option--automatic' : ''} flex cursor-pointer items-start justify-between gap-2 px-2.5 py-1.5 text-xs outline-none data-[highlighted]:bg-[var(--color-surface-hover)]`}
                   >
                     <span className="min-w-0 flex-1">
                       <span className="flex items-center gap-1.5 font-mono">
-                        <span className="font-medium">v{option.version}</span>
+                        <span className={automatic ? 'font-normal' : 'font-semibold'}>v{option.version}</span>
                         {option.version === artifact.current_version ? (
                           <span className="border border-[var(--color-line)] bg-[var(--color-surface-weak)] px-1 py-0 text-[10px] uppercase text-[var(--color-muted)]">
                             latest
@@ -1977,7 +2096,7 @@ export function ArtifactPage({ me }: ArtifactPageProps) {
                         ) : null}
                       </span>
                       {option.change_note ? (
-                        <span className="mt-0.5 block truncate text-[11px] text-[var(--color-muted)]">
+                        <span className="workspace-version-option__note mt-0.5 block truncate text-[11px]">
                           {option.change_note}
                         </span>
                       ) : null}
@@ -1987,127 +2106,161 @@ export function ArtifactPage({ me }: ArtifactPageProps) {
                 );
               })}
             </div>
+            <div className="workspace-version-footer shrink-0 border-t border-[var(--color-line)] p-1">
+              <DropdownMenu.Item asChild>
+                <Link
+                  to={`/a/${artifact.slug}/history`}
+                  data-testid="version-history-link"
+                  className="workspace-menu__item"
+                >
+                  <span className="workspace-menu__label">View history and compare</span>
+                </Link>
+              </DropdownMenu.Item>
+              {artifact.owned ? (
+                <DropdownMenu.Item
+                  onSelect={() => setMaxVersionsOpen(true)}
+                  data-testid="open-max-versions-dialog"
+                  className="workspace-menu__item"
+                >
+                  <span className="workspace-menu__label">Version limit</span>
+                  <span className="workspace-menu__shortcut">
+                    {versions.length || artifact.current_version}/{artifact.effective_max_versions ?? DEFAULT_MAX_VERSIONS_PER_ARTIFACT}
+                  </span>
+                </DropdownMenu.Item>
+              ) : null}
+            </div>
           </DropdownMenu.Content>
         </DropdownMenu.Portal>
       </DropdownMenu.Root>
 
-      {/* Star: one inline toggle, independent of every menu. */}
-      <button
-        type="button"
-        onClick={() => void toggleStar()}
-        aria-label={artifact.starred ? 'Unstar artifact' : 'Star artifact'}
-        aria-pressed={artifact.starred}
-        title={artifact.starred ? 'Unstar' : 'Star'}
-        data-testid="toolbar-star"
-        data-touch-target
-        className="btn btn-ghost btn-icon workspace-toolbar__star curio-star-host"
-      >
-        <Star
-          className={[artifact.starred ? 'fill-current' : '', starBurst ? 'curio-star-pop' : ''].filter(Boolean).join(' ') || undefined}
-          aria-hidden="true"
-        />
-        <StarBurst active={starBurst} />
-      </button>
+      {isPhone ? <ToolbarMenuTrigger label="More artifact actions" testId="artifact-more-menu" /> : null}
 
-      <span className="workspace-toolbar__spacer" aria-hidden="true" />
+      <DropdownMenu.Portal>
+        <DropdownMenu.Content
+          align="end"
+          sideOffset={8}
+          collisionPadding={16}
+          className="workspace-menu curio-spring-pop curio-scrollbar z-50 max-h-[var(--radix-dropdown-menu-content-available-height)] overflow-y-auto overscroll-contain"
+        >
+          {liveVersion !== null ? (
+            <>
+              <div className="workspace-menu__section">
+                <ToolbarMenuEntry
+                  label={`New version v${liveVersion} — reload`}
+                  testId="live-badge"
+                  onSelect={() => {
+                    if (hasUnsavedChanges) {
+                      setUnsavedDialogOpen(true);
+                    } else if (isHistoricalVersion) {
+                      navigate(`/a/${artifact.slug}`);
+                    } else {
+                      void reloadToLatest();
+                    }
+                  }}
+                />
+              </div>
+              <DropdownMenu.Separator className="workspace-menu__separator" />
+            </>
+          ) : null}
 
-      {/* Reader actions: Focus (Artifact view only), View (when in Review/Share), Review change,
-          Comments (with count + blue attention dot), Share and the single More menu. */}
-      <div className="workspace-toolbar__actions">
-        {inPageView === null ? (
-          <ToolbarButton
-            label={focusMode ? 'Exit focus' : 'Focus on artifact'}
-            title={focusMode ? 'Exit focus (f)' : 'Focus on artifact (f)'}
-            icon={focusMode ? <Minimize2 aria-hidden="true" /> : <Maximize2 aria-hidden="true" />}
-            testId="toolbar-focus"
-            variant="ghost"
-            pressed={focusMode}
-            onClick={() => (focusMode ? exitFocusMode() : setFocusMode(true))}
-          />
-        ) : (
-          <ToolbarButton
-            label="View artifact"
-            icon={<Eye aria-hidden="true" />}
-            text="View"
-            testId="view-artifact-button"
-            onClick={closeInPageView}
-          />
-        )}
+          {!canEdit && !canComment ? (
+            <p data-testid="menu-readonly-note" className="workspace-menu__note">
+              Read-only access: editing, comments and edit requests are unavailable.
+            </p>
+          ) : null}
 
-        {artifact.public || artifact.role === null || reviewViewOpen ? null : (
-          <ToolbarButton
-            label={reviewPrimary ? `Review change (${proposalCount} open)` : 'Review'}
-            title="Review change"
-            icon={<GitPullRequest aria-hidden="true" />}
-            text={reviewPrimary ? 'Review change' : 'Review'}
-            count={proposalCount}
-            testId="proposals-button"
-            variant={inPageView === null && reviewPrimary ? 'primary' : 'soft'}
-            disabled={artifact.public}
-            onClick={() => setProposalsOpen(true)}
-          />
-        )}
+          {menuGroups.map((group, index) => (
+            <Fragment key={group.id}>
+              {index > 0 ? <DropdownMenu.Separator className="workspace-menu__separator" /> : null}
+              <ToolbarMenuGroup label={group.label}>{group.items}</ToolbarMenuGroup>
+            </Fragment>
+          ))}
 
-        {!artifact.public && artifact.role !== null && inPageView === null ? (
-          <ToolbarButton
-            label={`Comments${openCommentsCount > 0 ? ` (${openCommentsCount})` : ''}${needsCommentReply ? ' — needs your reply' : ''}`}
-            title={needsCommentReply ? 'Comments — unread reply or mention (c)' : 'Comments (c)'}
-            icon={<MessageSquare aria-hidden="true" />}
-            text="Comments"
-            count={openCommentsCount}
-            badge={
-              needsCommentReply ? (
-                <span className="workspace-toolbar__dot" data-testid="comments-attention-dot" aria-hidden="true" />
-              ) : undefined
-            }
-            testId="toolbar-comments-button"
-            variant="soft"
-            pressed={paneOpen}
-            onClick={() => (paneOpen ? sideRail?.close() : showPane('comments'))}
-          />
-        ) : null}
+          <DropdownMenu.Separator className="workspace-menu__separator" />
 
-        {!artifact.public && canComment && inPageView === null && !editing && !checksOpen ? (
-          <ToolbarButton
-            label="Select area to comment"
-            title={annotateMode ? 'Exit area selection (Esc)' : 'Select area to comment (a)'}
-            icon={<MousePointerClick aria-hidden="true" />}
-            testId="toolbar-annotate-button"
-            variant="ghost"
-            pressed={annotateMode}
-            onClick={toggleAnnotateMode}
-          />
-        ) : null}
+          {/* Muted artifact metadata footer + destructive action */}
+          <div className="workspace-menu__header">
+            <p className="truncate text-xs text-[var(--color-muted)]">
+              v{version.version} · {version.client || 'web'} · {(version.byte_size / 1024).toFixed(1)} KiB
+            </p>
+            <p className="mt-0.5 truncate font-mono text-[11px] text-[var(--color-faint)]">
+              {artifact.slug} · {new Date(version.created_at).toLocaleDateString()}
+            </p>
+            {folderName ? (
+              <p className="mt-0.5 truncate text-[11px] text-[var(--color-faint)]">
+                Folder: {folderName}
+              </p>
+            ) : null}
+          </div>
 
-        {!artifact.public && artifact.role !== null && inPageView === null && !editing && !checksOpen && hasRegionComments ? (
-          <ToolbarButton
-            label="Region annotations"
-            title={showAnnotations ? 'Hide region annotations' : 'Show region annotations'}
-            icon={showAnnotations ? <Eye aria-hidden="true" /> : <EyeOff aria-hidden="true" />}
-            testId="toolbar-annotations-toggle"
-            variant="ghost"
-            pressed={showAnnotations}
-            onClick={toggleAnnotationsVisibility}
-          />
-        ) : null}
+          {artifact.owned ? (
+            <>
+              <DropdownMenu.Separator className="workspace-menu__separator" />
+              <div className="workspace-menu__section">
+                <DropdownMenu.Item
+                  onSelect={() => setDeleteConfirmOpen(true)}
+                  disabled={Boolean(artifact.legal_hold)}
+                  data-testid="delete-artifact-trigger"
+                  className="workspace-menu__item workspace-menu__item--danger"
+                >
+                  <span className="workspace-menu__label">
+                    {artifact.legal_hold ? 'Delete (legal hold)' : 'Delete'}
+                  </span>
+                </DropdownMenu.Item>
+              </div>
+            </>
+          ) : null}
+        </DropdownMenu.Content>
+      </DropdownMenu.Portal>
 
-        {canInvite && !shareViewOpen ? (
-          <ToolbarButton
-            label="Share"
-            icon={<Share2 aria-hidden="true" />}
-            text="Share"
-            testId="share-button"
-            variant={proposalCount === 0 ? 'primary' : 'soft'}
-            onClick={() => setShareOpen(true)}
-          />
-        ) : null}
+      {/* Star: one inline toggle on desktop; on phones it moves into Organize. */}
+      {isPhone ? null : (
+        <>
+          <button
+            type="button"
+            onClick={() => void toggleStar()}
+            aria-label={artifact.starred ? 'Unstar artifact' : 'Star artifact'}
+            aria-pressed={artifact.starred}
+            title={artifact.starred ? 'Unstar' : 'Star'}
+            data-testid="toolbar-star"
+            data-touch-target
+            className="btn btn-ghost btn-icon workspace-toolbar__star curio-star-host"
+          >
+            <Star
+              className={[artifact.starred ? 'fill-current' : '', starBurst ? 'curio-star-pop' : ''].filter(Boolean).join(' ') || undefined}
+              aria-hidden="true"
+            />
+            <StarBurst active={starBurst} />
+          </button>
+          <span className="workspace-toolbar__spacer" aria-hidden="true" />
+        </>
+      )}
 
-        <ToolbarMenuTrigger label="More workspace actions" testId="artifact-more-menu" />
-      </div>
+      {isPhone ? (
+        phoneActionButtons.length > 0 ? (
+          <div className="workspace-toolbar__actions workspace-toolbar__actions--phone">
+            {editOrProposeButton}
+            {focusOrViewButton}
+            {reviewButton}
+            {commentsButton}
+            {shareButton}
+          </div>
+        ) : null
+      ) : (
+        <div className="workspace-toolbar__actions">
+          {editOrProposeButton}
+          {focusOrViewButton}
+          {reviewButton}
+          {commentsButton}
+          {annotateButton}
+          {annotationsToggleButton}
+          {shareButton}
+          <ToolbarMenuTrigger label="More artifact actions" testId="artifact-more-menu" />
+        </div>
+      )}
     </div>
     </DropdownMenu.Root>
   );
-
   return (
     <div ref={shellRef} className="workspace-shell" data-reader-fill={inPageView ? undefined : readerFill}>
       {artifactHeader.target ? createPortal(topBarContent, artifactHeader.target) : topBarContent}
@@ -2731,7 +2884,7 @@ export function ArtifactPage({ me }: ArtifactPageProps) {
             title={artifact.title}
             currentVersionCount={versions.length || artifact.current_version}
             maxVersions={artifact.max_versions ?? null}
-            effectiveMaxVersions={artifact.effective_max_versions ?? 5}
+            effectiveMaxVersions={artifact.effective_max_versions ?? DEFAULT_MAX_VERSIONS_PER_ARTIFACT}
             onUpdated={(result) => {
               setArtifact((current) =>
                 current

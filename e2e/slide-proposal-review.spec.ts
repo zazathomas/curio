@@ -103,7 +103,8 @@ test.describe('slide proposal review', () => {
     await laterRun.locator('summary').click();
     await expect(thumbnail(page, 'staged', 4)).toContainText('Third slide body.');
 
-    // The source diff is still there, collapsed under the thumbnails.
+    // The source diff is still there, collapsed inside the supporting Details disclosure.
+    await drawer(page).getByTestId('proposal-context').locator(':scope > summary').click();
     const source = drawer(page).getByTestId('proposal-source-diff');
     await expect(source).toContainText('Source diff');
     await expect(source.getByTestId('proposal-diff')).toContainText('+Second slide, tightened.');

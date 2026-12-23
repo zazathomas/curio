@@ -3,7 +3,7 @@
  * artifact-scoped sub-tokens, and MCP elicitation (AI-1, AI-3, AI-9).
  */
 
-import { createHash, randomBytes } from 'node:crypto';
+import { createHash, randomBytes, randomInt } from 'node:crypto';
 import { afterEach, describe, expect, it } from 'vitest';
 import { createHarness, jsonRequest, type Harness } from './helpers.js';
 import { createArtifact, mintToken, signIn, type Session } from './support.js';
@@ -26,10 +26,10 @@ function pkce(): { verifier: string; challenge: string } {
   return { verifier, challenge };
 }
 
-async function registerClient(h: Harness, redirectUri = 'http://127.0.0.1:43210/callback'): Promise<string> {
+async function registerClient(h: Harness, redirectUri: string | string[] = 'http://127.0.0.1:43210/callback'): Promise<string> {
   const response = await jsonRequest(h.app, '/oauth/register', {
     method: 'POST',
-    body: JSON.stringify({ client_name: 'Vitest CLI', redirect_uris: [redirectUri] }),
+    body: JSON.stringify({ client_name: 'Vitest CLI', redirect_uris: Array.isArray(redirectUri) ? redirectUri : [redirectUri] }),
   });
   expect(response.status, JSON.stringify(response.body)).toBe(201);
   return String((response.body as { client_id: string }).client_id);
@@ -207,6 +207,60 @@ describe('OAuth discovery and registration (RFC 9728 / RFC 8414)', () => {
     });
     expect(insecure.status).toBe(400);
     expect(insecure.body).toMatchObject({ error: 'invalid_redirect_uri' });
+  });
+});
+
+describe('third-party host OAuth callbacks (checked against vendor docs)', () => {
+  async function verifyCallbacks(email: string, redirectUris: string[]): Promise<{ h: Harness; session: Session; clientId: string }> {
+    const h = await createHarness();
+    harness = h;
+    const session = await signIn(h, email);
+    const clientId = await registerClient(h, redirectUris);
+    for (const redirectUri of redirectUris) {
+      const { verifier, challenge } = pkce();
+      const code = await authorizeCode(h, session, { clientId, challenge, redirectUri });
+      const tokens = await exchangeCode(h, { clientId, code, verifier, redirectUri });
+      expect(tokens.access_token).toMatch(/^curio_/);
+    }
+    return { h, session, clientId };
+  }
+
+  it('accepts Cursor’s loopback and hosted callbacks', async () => {
+    await verifyCallbacks('host-cursor@example.com', [
+      'http://localhost:8787/callback',
+      'https://www.cursor.com/agents/mcp/oauth/callback',
+    ]);
+  });
+
+  it('accepts VS Code (Copilot) loopback and vscode.dev callbacks', async () => {
+    const port = randomInt(20000, 60000);
+    await verifyCallbacks('host-vscode@example.com', [
+      `http://127.0.0.1:${port}/`,
+      'https://vscode.dev/redirect',
+    ]);
+  });
+
+  it('accepts Gemini CLI’s random localhost callback and still rejects a different port', async () => {
+    const port = randomInt(20000, 60000);
+    const redirectUri = `http://localhost:${port}/oauth/callback`;
+    const { h, session, clientId } = await verifyCallbacks('host-gemini@example.com', [redirectUri]);
+    const { challenge } = pkce();
+    const otherPort = port === 59999 ? 20000 : port + 1;
+    const rejected = await jsonRequest(h.app, '/oauth/authorize', {
+      method: 'POST',
+      headers: { cookie: `curio_session=${session.cookie}`, origin: h.config.baseUrl },
+      body: JSON.stringify({
+        response_type: 'code',
+        client_id: clientId,
+        redirect_uri: `http://localhost:${otherPort}/oauth/callback`,
+        code_challenge: challenge,
+        code_challenge_method: 'S256',
+        state: 'xyz',
+        scope: 'curio:read',
+        decision: 'deny',
+      }),
+    });
+    expect(rejected.status).toBe(400);
   });
 });
 

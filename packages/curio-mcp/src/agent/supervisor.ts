@@ -16,7 +16,6 @@
 import { spawn } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { chmod, mkdir, open, readdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises';
-import { createRequire } from 'node:module';
 import { hostname } from 'node:os';
 import path from 'node:path';
 import { credentialsDir } from '../credentials.js';
@@ -38,7 +37,16 @@ import {
   type AgentsConfig,
   type KeepAwakeMode,
 } from './config.js';
-import { clampDetail, formatDuration, formatSafeRunError, STEP_DETAIL_MAX } from './run-events.js';
+import { PACKAGE_VERSION } from '../version.js';
+import {
+  appendBlockedToolsNotice,
+  blockedToolsNotice,
+  clampDetail,
+  curioToolsFromBlocked,
+  formatDuration,
+  formatSafeRunError,
+  STEP_DETAIL_MAX,
+} from './run-events.js';
 import {
   disposeWarmWorkers,
   getRunnerAdapter,
@@ -89,6 +97,10 @@ export interface ArtifactSummary {
   type: string;
   current_version: number;
   public: boolean;
+  /** Client recorded on the current version, when the server exposes it. */
+  version_client?: string | null | undefined;
+  /** Creation timestamp of the current version, when the server exposes it. */
+  version_created_at?: number | null | undefined;
 }
 
 export interface CommentRecord {
@@ -128,7 +140,7 @@ export type AgentRunAbortReason = 'timeout' | 'cancelled';
 
 export class AgentRunError extends Error {
   constructor(
-    readonly reason: AgentRunAbortReason | 'exit_nonzero' | 'spawn_error',
+    readonly reason: AgentRunAbortReason | 'exit_nonzero' | 'spawn_error' | 'no_change',
     message: string,
     readonly exitCode?: number | null,
     readonly stdout?: string,
@@ -212,19 +224,6 @@ export const AGENT_HEARTBEAT_BATCH_PATH = '/api/v1/agents/heartbeat';
 const AGENT_HEARTBEAT_BATCH_MAX = 64;
 /** Below this, an explicit `reconcileMs` / `poll_ms` is honoured as the healthy-stream interval too (tests, fast polling). */
 const EXPLICIT_RECONCILE_FAST_MS = 60_000;
-
-/** `curio-mcp` version reported in heartbeats (`daemon_version`); `null` when the manifest is unavailable. */
-function readDaemonVersion(): string | null {
-  try {
-    // `src/agent/` (tests, tsx) and `dist/agent/` (published build) both sit two levels below the package root.
-    const manifest = createRequire(import.meta.url)('../../package.json') as { version?: unknown };
-    return typeof manifest.version === 'string' && manifest.version.trim() ? manifest.version.trim().slice(0, 64) : null;
-  } catch {
-    return null;
-  }
-}
-
-const DAEMON_VERSION = readDaemonVersion();
 
 function isPidAlive(pid: number): boolean {
   if (!Number.isInteger(pid) || pid <= 0) return false;
@@ -543,7 +542,8 @@ export function shouldAgentHandleComment(
   const selfLower = agent.name.toLowerCase();
   const otherAgentMentioned = extractMentions(body).some((mention) => {
     if (mention === selfLower) return false;
-    if (mention === 'agent' || mention === 'pi') return !catchAll;
+    // `@pi` is a legacy way to reach the catch-all agent, unless an agent is really called pi.
+    if (mention === 'agent' || (mention === 'pi' && !knownHandles.has('pi'))) return !catchAll;
     return knownHandles.has(mention);
   });
   if (otherAgentMentioned) return false;
@@ -590,6 +590,8 @@ interface PersistedSupervisorState {
   lastEventId: string | null;
   seenComments: Set<string>;
   seenRequests: Set<string>;
+  /** Edit request ids whose failure notice was already posted (never duplicated across restarts). */
+  notifiedEditFailures: Set<string>;
   inflight: Map<string, InflightEntry>;
   /** Oldest `ts` of an inbox event whose handling failed; reconcile re-reads from here. */
   retryFloor: number | null;
@@ -607,6 +609,7 @@ interface PersistedStateFile {
   lastEventId?: string | null;
   seenComments?: string[];
   seenRequests?: string[];
+  notifiedEditFailures?: string[];
   startedSessions?: string[];
   inflight?: InflightEntry[];
   retryFloor?: number | null;
@@ -889,6 +892,7 @@ export class AgentSupervisor {
       lastEventId: null,
       seenComments: new Set(),
       seenRequests: new Set(),
+      notifiedEditFailures: new Set(),
       inflight: new Map(),
       retryFloor: null,
       instanceHost: null,
@@ -976,6 +980,11 @@ export class AgentSupervisor {
       next.lastEventId = typeof parsed.lastEventId === 'string' ? parsed.lastEventId : null;
       next.seenComments = new Set(Array.isArray(parsed.seenComments) ? parsed.seenComments : []);
       next.seenRequests = new Set(Array.isArray(parsed.seenRequests) ? parsed.seenRequests : []);
+      next.notifiedEditFailures = new Set(
+        Array.isArray(parsed.notifiedEditFailures)
+          ? parsed.notifiedEditFailures.filter((value): value is string => typeof value === 'string')
+          : [],
+      );
       next.retryFloor =
         typeof parsed.retryFloor === 'number' && Number.isFinite(parsed.retryFloor) ? parsed.retryFloor : null;
       if (parsed.instanceHost === this.hostId && parsed.instanceIds && typeof parsed.instanceIds === 'object') {
@@ -1087,7 +1096,7 @@ export class AgentSupervisor {
         return;
       } catch (error) {
         if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
-        let existing: { pid?: unknown; host?: unknown } | null = null;
+        let existing: { pid?: unknown; host?: unknown } | null;
         try {
           existing = JSON.parse(await readFile(this.stateLockFile, 'utf8')) as { pid?: unknown; host?: unknown };
         } catch {
@@ -1098,6 +1107,7 @@ export class AgentSupervisor {
         if (existingHost === this.hostId && existingPid !== null && isPidAlive(existingPid)) {
           throw new Error(
             `Another Curio agent daemon (pid ${existingPid}) is already running for state directory "${this.stateDir}". Stop the existing daemon or configure a separate state_dir.`,
+            { cause: error },
           );
         }
         if (existingHost && existingHost !== this.hostId) {
@@ -1105,6 +1115,7 @@ export class AgentSupervisor {
           if (info && Date.now() - info.mtimeMs < AGENT_LEASE_TTL_MS) {
             throw new Error(
               `State directory "${this.stateDir}" is locked by host "${existingHost}". Use a separate state_dir per machine.`,
+              { cause: error },
             );
           }
         }
@@ -1140,6 +1151,7 @@ export class AgentSupervisor {
         lastEventId: this.state.lastEventId,
         seenComments: [...this.state.seenComments].slice(-5_000),
         seenRequests: [...this.state.seenRequests].slice(-2_000),
+        notifiedEditFailures: [...this.state.notifiedEditFailures].slice(-2_000),
         inflight: [...this.state.inflight.values()],
         retryFloor: this.state.retryFloor,
         instanceHost: this.state.instanceHost,
@@ -1246,7 +1258,7 @@ export class AgentSupervisor {
       ...(agent.model ? { model: agent.model.slice(0, 128) } : {}),
       host: this.hostId.slice(0, 128),
       active_runs: this.activeRunCount(agent.name),
-      ...(DAEMON_VERSION ? { daemon_version: DAEMON_VERSION } : {}),
+      ...(PACKAGE_VERSION ? { daemon_version: PACKAGE_VERSION } : {}),
     };
   }
 
@@ -1477,7 +1489,7 @@ export class AgentSupervisor {
     if (this.keepAwakeMode === false) return () => undefined;
     const platform = process.platform;
     let cmd: string | null = null;
-    let args: string[] = [];
+    let args: string[];
     let pipeStdin = false;
     if (platform === 'darwin') {
       cmd = 'caffeinate';
@@ -2003,7 +2015,6 @@ export class AgentSupervisor {
         if (idleTimer !== null) clearTimeout(idleTimer);
         if (reader !== null) {
           await reader.cancel().catch(() => undefined);
-          reader = null;
         }
         if (this.sseAbort === controller) this.sseAbort = null;
         if (this.sseHealthy && !this.stopped) {
@@ -2133,7 +2144,7 @@ export class AgentSupervisor {
         type?: string;
         current_version?: number;
         public?: boolean;
-        version?: { content?: unknown } | null;
+        version?: { content?: unknown; client?: unknown; created_at?: unknown } | null;
       }>(`/api/v1/artifacts/${encodeURIComponent(slug)}`);
       const raw = data?.artifact ?? data;
       if (!raw || typeof raw.slug !== 'string' || typeof raw.title !== 'string') return null;
@@ -2144,6 +2155,8 @@ export class AgentSupervisor {
         type: String(raw.type ?? 'text/markdown'),
         current_version: Number(raw.current_version ?? 1),
         public: Boolean(raw.public),
+        ...(typeof data?.version?.client === 'string' ? { version_client: data.version.client } : {}),
+        ...(typeof data?.version?.created_at === 'number' ? { version_created_at: data.version.created_at } : {}),
       };
       const content = typeof data?.version?.content === 'string' ? data.version.content : null;
       // Re-insert so the eviction order below stays oldest-fetched first.
@@ -2944,7 +2957,108 @@ export class AgentSupervisor {
     return prefixed.length > 9_500 ? `${prefixed.slice(0, 9_500)}\n\n…(truncated)` : prefixed;
   }
 
-  private describeFailure(error: unknown, durationMs: number, failedTool?: string): string {
+  /** The live version as a run starts; `artifact` may predate earlier runs queued on the same artifact. */
+  private async currentVersionOf(artifact: ArtifactSummary): Promise<number> {
+    return (await this.fetchArtifactSummary(artifact.slug))?.current_version ?? artifact.current_version;
+  }
+
+  /** True only when the refetched version was published by this agent during this run. */
+  private versionPublishedByAgent(fresh: ArtifactSummary, agentName: string, startedAt: number): boolean {
+    if (typeof fresh.version_client !== 'string' || fresh.version_client.toLowerCase() !== agentName.toLowerCase()) return false;
+    if (typeof fresh.version_created_at === 'number' && fresh.version_created_at < startedAt - 1_000) return false;
+    return true;
+  }
+
+  /** Cheap check for an open proposal staged by an agent during this run. */
+  private async agentProposalStagedSince(slug: string, sinceMs: number): Promise<boolean> {
+    try {
+      const res = await this.apiJson<{ proposals?: Array<{ author_via?: unknown; created_at?: unknown }> }>(
+        `/api/v1/artifacts/${encodeURIComponent(slug)}/proposals?status=open`,
+      );
+      return (res?.proposals ?? []).some(
+        (proposal) =>
+          proposal?.author_via === 'agent' &&
+          typeof proposal.created_at === 'number' &&
+          proposal.created_at >= sinceMs,
+      );
+    } catch {
+      return false;
+    }
+  }
+
+  /** Ids of still-open pending edit requests, or `null` when the server cannot be asked. */
+  private async openEditRequestIds(slug: string): Promise<Set<string> | null> {
+    try {
+      const res = await this.apiJson<{ requests?: Array<{ id?: unknown }> }>(
+        `/api/v1/artifacts/${encodeURIComponent(slug)}/pending-edits?status=open`,
+      );
+      return new Set((res?.requests ?? []).map((entry) => (typeof entry?.id === 'string' ? entry.id : '')));
+    } catch {
+      return null;
+    }
+  }
+
+  private async postAgentComment(
+    agent: AgentEntryConfig,
+    slug: string,
+    body: string,
+    parent?: { id: string; anchor?: CommentRecord['anchor'] },
+  ): Promise<void> {
+    await this.apiJson(
+      `/api/v1/artifacts/${encodeURIComponent(slug)}/comments`,
+      {
+        method: 'POST',
+        body: JSON.stringify({
+          body: this.formatReply(agent, body),
+          ...(parent ? { parent_id: parent.id } : {}),
+          ...(parent?.anchor ? { anchor: parent.anchor } : {}),
+        }),
+      },
+      agent.name,
+    );
+  }
+
+  /** Post one failure notice per edit request; posting errors are logged only and never rethrown. */
+  private async notifyEditRequestFailure(
+    agent: AgentEntryConfig,
+    slug: string,
+    requestId: string,
+    reason: string,
+    startVersion: number,
+  ): Promise<void> {
+    if (this.state.notifiedEditFailures.has(requestId)) return;
+    this.state.notifiedEditFailures.add(requestId);
+    await this.saveState();
+    const safeReason = reason.replace(/\.+$/, '').trim() || 'Run failed';
+    // A stopped run may already have published, which closes the request: claim only what is known.
+    this.invalidateArtifactCache(slug);
+    const [fresh, openIds] = await Promise.all([this.fetchArtifactSummary(slug), this.openEditRequestIds(slug)]);
+    const outcome =
+      fresh && fresh.current_version !== startVersion
+        ? `The artifact is now v${fresh.current_version}, so please check it.`
+        : openIds?.has(requestId)
+          ? 'The request is still open.'
+          : 'Please check whether the request is still open.';
+    try {
+      await this.postAgentComment(
+        agent,
+        slug,
+        `I could not complete this edit request: ${safeReason}. ${outcome}`,
+      );
+    } catch (error) {
+      this.log('warn', 'edit_request_notice_failed', {
+        agent: agent.name,
+        slug,
+        requestId,
+        message: error instanceof Error ? error.message : String(error),
+      });
+    }
+  }
+
+  private describeFailure(error: unknown, durationMs: number, agentRunner: AgentEntryConfig['runner'], failedTool?: string): string {
+    if (error instanceof AgentRunError && error.reason === 'no_change') {
+      return clampDetail(error.message, 500);
+    }
     if (error instanceof AgentRunError && error.reason === 'timeout') {
       return formatSafeRunError({ timedOut: true, durationMs, failedTool });
     }
@@ -2953,6 +3067,8 @@ export class AgentSupervisor {
     }
     if (error instanceof RunnerExitError) {
       return formatSafeRunError({
+        // Only this fixed vendor phrase is recognized; the raw detail is never shown.
+        notGitRepository: agentRunner === 'codex' && error.detail.includes('--skip-git-repo-check was not specified'),
         exitCode: error.exitCode,
         signal: error.signal,
         failedTool: error.failedTool ?? failedTool,
@@ -3019,6 +3135,7 @@ export class AgentSupervisor {
       author: comment.author_email,
     });
     const startedAt = Date.now();
+    const startVersion = await this.currentVersionOf(artifact);
     const inflight: InflightEntry = { kind: 'comment', agent: agent.name, slug: artifact.slug, id: comment.id, startedAt };
     this.state.inflight.set(inflightKey(inflight), inflight);
     await this.saveState();
@@ -3043,8 +3160,11 @@ export class AgentSupervisor {
     };
 
     try {
+      // `allComments` was read when this comment was queued. An answer this agent posted to an earlier
+      // comment since then must not be mistaken for its answer to this one.
+      const commentsAtStart = await this.fetchComments(artifact.slug, agent.name).catch(() => allComments);
       const beforeAgentIds = new Set(
-        allComments.filter((entry) => entry.author_via === 'agent').map((entry) => entry.id),
+        [...allComments, ...commentsAtStart].filter((entry) => entry.author_via === 'agent').map((entry) => entry.id),
       );
       const thread = buildThreadContext(allComments, comment, {
         // A board card is one conversation across dispatches and hand-offs; elsewhere, the thread is.
@@ -3099,33 +3219,78 @@ export class AgentSupervisor {
         (entry) =>
           entry.author_via === 'agent' &&
           !beforeAgentIds.has(entry.id) &&
-          (this.isReplyFrom(agent, entry, comment.id) || entry.parent_id === comment.id),
+          // Other Task Board cards run in parallel, so only this card's (or the artifact's) lane counts.
+          (entry.parent_id === comment.id ||
+            (this.isReplyFrom(agent, entry, comment.id) && workKeyFor(artifact.slug, entry) === workKey)),
       );
-      if (!alreadyReplied && result.replyText) {
-        await this.apiJson(
-          `/api/v1/artifacts/${encodeURIComponent(artifact.slug)}/comments`,
-          {
-            method: 'POST',
-            body: JSON.stringify({
-              body: this.formatReply(agent, result.replyText),
-              parent_id: comment.id,
-              ...(comment.anchor ? { anchor: comment.anchor } : {}),
-            }),
-          },
-          agent.name,
-        );
-        this.log('info', 'posted_fallback_reply', {
+      const blockedTools = result.blockedTools ?? [];
+      const blockedCurio = curioToolsFromBlocked(blockedTools);
+      if (blockedCurio.length > 0) {
+        this.log('warn', 'tools_blocked', {
           agent: agent.name,
           slug: artifact.slug,
-          parentId: comment.id,
+          commentId: comment.id,
+          tools: blockedTools,
         });
+      }
+      let effectiveVersion = artifact.current_version;
+      if (!alreadyReplied) {
+        const replyText = result.replyText.trim();
+        if (replyText.length > 0) {
+          await this.postAgentComment(
+            agent,
+            artifact.slug,
+            appendBlockedToolsNotice(replyText, blockedCurio),
+            { id: comment.id, ...(comment.anchor ? { anchor: comment.anchor } : {}) },
+          );
+          this.log('info', 'posted_fallback_reply', {
+            agent: agent.name,
+            slug: artifact.slug,
+            parentId: comment.id,
+          });
+        } else {
+          // No reply text and no self-posted reply: check whether the run actually changed anything.
+          this.invalidateArtifactCache(artifact.slug);
+          const fresh = await this.fetchArtifactSummary(artifact.slug);
+          const freshVersion = fresh?.current_version ?? startVersion;
+          effectiveVersion = freshVersion;
+          let replyBody: string | null = null;
+          if (freshVersion !== startVersion) {
+            const claimed = fresh != null && freshVersion > startVersion && this.versionPublishedByAgent(fresh, agent.name, startedAt);
+            replyBody = claimed
+              ? `Updated the artifact to v${freshVersion}.`
+              : `Finished without a written reply. The artifact is now v${freshVersion}.`;
+          } else if (await this.agentProposalStagedSince(artifact.slug, startedAt)) {
+            replyBody = 'Finished without a written reply. A proposed edit was staged for review.';
+          }
+          if (replyBody !== null) {
+            await this.postAgentComment(
+              agent,
+              artifact.slug,
+              appendBlockedToolsNotice(replyBody, blockedCurio),
+              { id: comment.id, ...(comment.anchor ? { anchor: comment.anchor } : {}) },
+            );
+            this.log('info', 'posted_fallback_reply', {
+              agent: agent.name,
+              slug: artifact.slug,
+              parentId: comment.id,
+            });
+          } else if (blockedCurio.length > 0) {
+            throw new AgentRunError('no_change', blockedToolsNotice(blockedCurio));
+          } else {
+            throw new AgentRunError(
+              'no_change',
+              fresh ? 'The agent finished without a reply or a change.' : 'The agent finished without a reply.',
+            );
+          }
+        }
       } else {
         this.log('info', 'comment_handled', { agent: agent.name, slug: artifact.slug, commentId: comment.id, alreadyReplied });
       }
 
       session.turns += 1;
       session.lastHandledAt = Math.max(session.lastHandledAt, comment.created_at ?? startedAt);
-      session.lastVersion = artifact.current_version;
+      session.lastVersion = effectiveVersion;
       session.contextTokens = this.estimateContextTokens(session, result, prompt);
       this.state.inflight.delete(inflightKey(inflight));
       await this.saveState();
@@ -3181,7 +3346,7 @@ export class AgentSupervisor {
       }
       this.state.inflight.delete(inflightKey(inflight));
       await this.saveState();
-      const run = finish('error', this.describeFailure(error, Date.now() - startedAt, failedTool));
+      const run = finish('error', this.describeFailure(error, Date.now() - startedAt, agent.runner, failedTool));
       // A completed run's summary stays as recorded; a failed follow-up must not overwrite it.
       if (!runRecorded) await this.recordRun(agent, artifact.slug, comment.id, run);
       this.publishProgress(
@@ -3212,6 +3377,7 @@ export class AgentSupervisor {
       author: req.created_by_email,
     });
     const startedAt = Date.now();
+    const startVersion = await this.currentVersionOf(artifact);
     const inflight: InflightEntry = { kind: 'edit', agent: agent.name, slug: artifact.slug, id: req.id, startedAt };
     this.state.inflight.set(inflightKey(inflight), inflight);
     await this.saveState();
@@ -3229,29 +3395,72 @@ export class AgentSupervisor {
       ownerEmail: this.ownerEmail,
       allowedAuthors: this.allowedAuthorsFor(agent),
     });
+    const beforeComments = await this.fetchComments(artifact.slug, agent.name).catch(() => []);
+    const beforeAgentIds = new Set(beforeComments.filter((entry) => entry.author_via === 'agent').map((entry) => entry.id));
+    let failedTool: string | undefined;
+    let runFinished = false;
     try {
       const result = await this.runAgentPrompt(agent, artifact.slug, prompt, session);
+      runFinished = true;
+      failedTool = result.failedTool;
+      const blockedTools = result.blockedTools ?? [];
+      const blockedCurio = curioToolsFromBlocked(blockedTools);
+      if (blockedCurio.length > 0) {
+        this.log('warn', 'tools_blocked', {
+          agent: agent.name,
+          slug: artifact.slug,
+          requestId: req.id,
+          tools: blockedTools,
+        });
+      }
+      this.invalidateArtifactCache(artifact.slug);
+      const fresh = await this.fetchArtifactSummary(artifact.slug);
+      const freshVersion = fresh?.current_version ?? startVersion;
+      const openIds = await this.openEditRequestIds(artifact.slug);
+      // Only a confirmed open request on a confirmed unchanged artifact is reported as incomplete.
+      const incomplete = fresh !== null && openIds?.has(req.id) === true && freshVersion === startVersion;
+      const replyText = result.replyText.trim();
+      const afterComments = await this.fetchComments(artifact.slug, agent.name).catch(() => []);
+      const alreadyReplied = afterComments.some(
+        (entry) =>
+          entry.author_via === 'agent' &&
+          !beforeAgentIds.has(entry.id) &&
+          this.isReplyFrom(agent, entry, ''),
+      );
+      if (!result.aborted) {
+        if (incomplete) {
+          this.log('warn', 'edit_request_incomplete', {
+            agent: agent.name,
+            slug: artifact.slug,
+            requestId: req.id,
+            version: freshVersion,
+          });
+          if (!alreadyReplied) {
+            // Keep the agent's own words: it may be asking a question or explaining a refusal.
+            const status = (await this.agentProposalStagedSince(artifact.slug, startedAt))
+              ? 'A proposed edit is waiting for review. The edit request stays open until it is merged.'
+              : `The edit request is still open and the artifact is unchanged at v${freshVersion}.`;
+            await this.postAgentComment(
+              agent,
+              artifact.slug,
+              appendBlockedToolsNotice(replyText ? `${replyText}\n\n(${status})` : status, blockedCurio),
+            );
+          }
+        } else if (!alreadyReplied && replyText.length > 0) {
+          await this.postAgentComment(agent, artifact.slug, appendBlockedToolsNotice(replyText, blockedCurio));
+        }
+      }
       session.turns += 1;
       session.lastHandledAt = Math.max(session.lastHandledAt, req.created_at ?? startedAt);
-      session.lastVersion = artifact.current_version;
+      session.lastVersion = Math.max(startVersion, freshVersion);
       session.contextTokens = this.estimateContextTokens(session, result, prompt);
       this.state.inflight.delete(inflightKey(inflight));
       await this.saveState();
-      this.invalidateArtifactCache(artifact.slug);
-      if (result.replyText && !result.aborted) {
-        await this.apiJson(
-          `/api/v1/artifacts/${encodeURIComponent(artifact.slug)}/comments`,
-          {
-            method: 'POST',
-            body: JSON.stringify({ body: this.formatReply(agent, result.replyText) }),
-          },
-          agent.name,
-        );
-      }
       this.log('info', 'edit_request_handled', {
         agent: agent.name,
         slug: artifact.slug,
         requestId: req.id,
+        ...(incomplete ? { incomplete: true } : {}),
       });
     } catch (error) {
       if (error instanceof AgentRunError && error.reason === 'cancelled' && error.abortReason === 'supervisor_stopping') {
@@ -3260,6 +3469,16 @@ export class AgentSupervisor {
       }
       this.state.inflight.delete(inflightKey(inflight));
       await this.saveState();
+      // After a finished run only the bookkeeping or the reply failed; that is logged, not blamed on the edit.
+      if (!runFinished) {
+        await this.notifyEditRequestFailure(
+          agent,
+          artifact.slug,
+          req.id,
+          this.describeFailure(error, Date.now() - startedAt, agent.runner, failedTool),
+          startVersion,
+        );
+      }
       throw error;
     }
   }

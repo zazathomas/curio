@@ -3,6 +3,7 @@
  * and the parent/frame `MessageChannel` bridge (AGENTS.md "Strict TypeScript & Zod Boundaries").
  */
 
+import './zodErrors.js';
 import { z } from 'zod';
 import {
   EXPORT_FORMATS,
@@ -131,14 +132,20 @@ const contentTypeFields = {
 };
 
 /** Default per-artifact version cap when not explicitly configured. */
-export const DEFAULT_MAX_VERSIONS_PER_ARTIFACT = 5;
+export const DEFAULT_MAX_VERSIONS_PER_ARTIFACT = 25;
 /** Absolute ceiling on versions per artifact; no artifact or policy may exceed this. */
-export const ABSOLUTE_MAX_VERSIONS_PER_ARTIFACT = 20;
+export const ABSOLUTE_MAX_VERSIONS_PER_ARTIFACT = 100;
+/** Default number of version metadata rows returned by `curio_versions`. */
+export const DEFAULT_VERSIONS_PAGE_LIMIT = 25;
+
+/** Version numbers a confirming truncate call was shown; a changed selection answers 409 again. */
+export const expectedVersionsSchema = z.array(z.number().int().min(1)).max(10_000).optional();
 
 export const artifactMaxVersionsSchema = z
   .object({
     max_versions: z.number().int().min(1).max(ABSOLUTE_MAX_VERSIONS_PER_ARTIFACT).nullable(),
     truncate: z.boolean().optional(),
+    expected_versions: expectedVersionsSchema,
   })
   .strict();
 
@@ -252,6 +259,7 @@ const governanceFlagsShape = {
   forking_disabled: z.boolean().optional(),
   max_versions: z.number().int().min(1).max(ABSOLUTE_MAX_VERSIONS_PER_ARTIFACT).nullable().optional(),
   truncate: z.boolean().optional(),
+  expected_versions: expectedVersionsSchema,
 };
 
 function hasAtLeastOneGovernanceFlag(value: {
@@ -1401,7 +1409,7 @@ export const scimTokenCreateSchema = z
 export const connectorCallSchema = z
   .object({
     tool: connectorToolRefSchema,
-    args: z.record(z.unknown()).optional(),
+    args: z.record(z.string(), z.unknown()).optional(),
   })
   .strict();
 
@@ -1709,7 +1717,7 @@ export const refreshTargetKindSchema = z.enum(['bundle_file', 'storage_key']);
 export const refreshConfigureSchema = z
   .object({
     connector_tool: connectorToolRefSchema,
-    args: z.record(z.unknown()).optional(),
+    args: z.record(z.string(), z.unknown()).optional(),
     target_kind: refreshTargetKindSchema,
     target_key: z.string().trim().min(1, 'Name the file or storage key to update.').max(512),
     /** `0` means on-demand only; otherwise at least REFRESH_MIN_INTERVAL_SECONDS. */
@@ -1754,6 +1762,21 @@ export const bridgeAppearanceSchema = z
       .string()
       .max(64)
       .regex(/^(?:rgba?\(\s*\d{1,3}(?:\.\d+)?\s*,\s*\d{1,3}(?:\.\d+)?\s*,\s*\d{1,3}(?:\.\d+)?\s*(?:,\s*(?:0|1|0?\.\d+)\s*)?\)|transparent)$/),
+  })
+  .strict();
+
+/**
+ * Gallery card picture: the thumbnail frame rasterizes itself and sends pixels only, never markup.
+ * The host shows it as an inert `<img>`, so a later visit does not have to run the app again.
+ */
+export const MAX_THUMBNAIL_PICTURE_CHARS = 600_000;
+export const bridgeThumbnailSchema = z
+  .object({
+    type: z.literal('curio:thumbnail'),
+    image: z
+      .string()
+      .max(MAX_THUMBNAIL_PICTURE_CHARS)
+      .regex(/^data:image\/(?:webp|png);base64,[A-Za-z0-9+/]+={0,2}$/),
   })
   .strict();
 
@@ -1888,7 +1911,7 @@ export const bridgeConnectorSchema = z
     type: z.literal('curio:connector'),
     request_id: z.string().min(1).max(64),
     tool: z.string().min(3).max(200),
-    args: z.record(z.unknown()).optional(),
+    args: z.record(z.string(), z.unknown()).optional(),
   })
   .strict();
 
@@ -1955,6 +1978,7 @@ export const bridgeSnapshotResultSchema = z
 export const bridgeMessageSchema = z.discriminatedUnion('type', [
   bridgeReadySchema,
   bridgeAppearanceSchema,
+  bridgeThumbnailSchema,
   bridgeFragmentSubscribeSchema,
   bridgeFragmentSetSchema,
   bridgeDownloadSchema,

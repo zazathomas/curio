@@ -1,5 +1,5 @@
 import { expect, test, type APIRequestContext, type Browser, type BrowserContext, type Page } from '@playwright/test';
-import { APP_ORIGIN, clickArtifactMenuItem, closeArtifactMenu, createArtifact, openArtifactMenu, signIn } from './helpers';
+import { APP_ORIGIN, closeArtifactMenu, createArtifact, openArtifactMenu, signIn } from './helpers';
 
 /**
  * Milestone 11: two browser contexts co-edit Markdown, slides (with present mode), and an
@@ -39,8 +39,8 @@ test.describe('collaborative Markdown (ED-2)', () => {
 
     await page.goto(`/a/${artifact.slug}`);
     await editorPage.goto(`/a/${artifact.slug}`);
-    await clickArtifactMenuItem(page, 'enter-edit-mode');
-    await clickArtifactMenuItem(editorPage, 'enter-edit-mode');
+    await page.getByTestId('enter-edit-mode').click();
+    await editorPage.getByTestId('enter-edit-mode').click();
 
     const ownerEditor = page.locator('.ProseMirror');
     const guestEditor = editorPage.locator('.ProseMirror');
@@ -100,8 +100,8 @@ test.describe('collaborative slides (VS-5, CM-6)', () => {
 
     await page.goto(`/a/${artifact.slug}`);
     await editorPage.goto(`/a/${artifact.slug}`);
-    await clickArtifactMenuItem(page, 'enter-edit-mode');
-    await clickArtifactMenuItem(editorPage, 'enter-edit-mode');
+    await page.getByTestId('enter-edit-mode').click();
+    await editorPage.getByTestId('enter-edit-mode').click();
 
     const source = page.getByTestId('slides-source');
     const guestSource = editorPage.getByTestId('slides-source');
@@ -155,8 +155,8 @@ test.describe('collaborative Excalidraw (ED-2)', () => {
 
     await page.goto(`/a/${artifact.slug}`);
     await editorPage.goto(`/a/${artifact.slug}`);
-    await clickArtifactMenuItem(page, 'enter-edit-mode');
-    await clickArtifactMenuItem(editorPage, 'enter-edit-mode');
+    await page.getByTestId('enter-edit-mode').click();
+    await editorPage.getByTestId('enter-edit-mode').click();
 
     await expect(page.getByTestId('excalidraw-host')).toBeVisible();
     // Loading the whiteboard bundle (and its fonts) is the heaviest step in the suite.

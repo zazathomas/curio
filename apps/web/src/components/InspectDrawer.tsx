@@ -1,4 +1,8 @@
 import { useEffect, useState } from 'react';
+import {
+  ABSOLUTE_MAX_VERSIONS_PER_ARTIFACT,
+  DEFAULT_MAX_VERSIONS_PER_ARTIFACT,
+} from '@curio/shared/schemas';
 import { CurioSelect } from './CurioSelect';
 import { ArtifactDependencies } from './ArtifactDependencies';
 import * as Dialog from '@radix-ui/react-dialog';
@@ -50,7 +54,7 @@ export function InspectDrawer({
 }) {
   const [resolvedRenderMode, setResolvedRenderMode] = useState<'origin' | 'srcdoc' | null>(null);
   const renderMode = knownRenderMode ?? resolvedRenderMode;
-  const focus = useDialogFocusRestore('[data-testid="artifact-actions-menu"]');
+  const focus = useDialogFocusRestore('[data-testid="artifact-more-menu"]');
   const [copied, setCopied] = useState(false);
   const [grants, setGrants] = useState<GrantSummary[]>([]);
   const [backlinks, setBacklinks] = useState<BacklinkSummary[]>([]);
@@ -70,20 +74,24 @@ export function InspectDrawer({
   const [maxVersionsDraft, setMaxVersionsDraft] = useState<string>(
     artifact.max_versions != null ? String(artifact.max_versions) : '',
   );
-  const [effectiveMaxVersions, setEffectiveMaxVersions] = useState<number>(artifact.effective_max_versions ?? 5);
+  const [effectiveMaxVersions, setEffectiveMaxVersions] = useState<number>(
+    artifact.effective_max_versions ?? DEFAULT_MAX_VERSIONS_PER_ARTIFACT,
+  );
   const [maxVersionsNotice, setMaxVersionsNotice] = useState<string | null>(null);
   const [maxVersionsSaving, setMaxVersionsSaving] = useState(false);
 
   useEffect(() => {
     setMaxVersionsDraft(artifact.max_versions != null ? String(artifact.max_versions) : '');
-    setEffectiveMaxVersions(artifact.effective_max_versions ?? 5);
+    setEffectiveMaxVersions(artifact.effective_max_versions ?? DEFAULT_MAX_VERSIONS_PER_ARTIFACT);
   }, [artifact.max_versions, artifact.effective_max_versions, open]);
 
   const saveMaxVersions = async (): Promise<void> => {
     const trimmed = maxVersionsDraft.trim();
     const parsed = trimmed === '' ? null : Number(trimmed);
-    if (parsed !== null && (!Number.isInteger(parsed) || parsed < 1 || parsed > 20)) {
-      setMaxVersionsNotice('Enter an integer between 1 and 20 (or leave blank for default 5).');
+    if (parsed !== null && (!Number.isInteger(parsed) || parsed < 1 || parsed > ABSOLUTE_MAX_VERSIONS_PER_ARTIFACT)) {
+      setMaxVersionsNotice(
+        `Enter an integer between 1 and ${ABSOLUTE_MAX_VERSIONS_PER_ARTIFACT} (or leave blank for default ${DEFAULT_MAX_VERSIONS_PER_ARTIFACT}).`,
+      );
       return;
     }
     setMaxVersionsSaving(true);
@@ -318,7 +326,8 @@ export function InspectDrawer({
               </h3>
               <p className="mt-1.5 text-xs text-[var(--color-ink-soft)]">
                 Using <span className="font-mono font-medium">v{artifact.current_version}</span> of{' '}
-                <span className="font-mono font-medium">{effectiveMaxVersions}</span> max (default 5, ceiling 20).
+                <span className="font-mono font-medium">{effectiveMaxVersions}</span> max (default{' '}
+                {DEFAULT_MAX_VERSIONS_PER_ARTIFACT}, ceiling {ABSOLUTE_MAX_VERSIONS_PER_ARTIFACT}).
               </p>
               {artifact.owned ? (
                 <form
@@ -331,11 +340,11 @@ export function InspectDrawer({
                   <input
                     type="number"
                     min={1}
-                    max={20}
+                    max={ABSOLUTE_MAX_VERSIONS_PER_ARTIFACT}
                     value={maxVersionsDraft}
                     onChange={(event) => setMaxVersionsDraft(event.target.value)}
-                    placeholder="5 (default)"
-                    aria-label="Max versions (1 to 20)"
+                    placeholder={`${DEFAULT_MAX_VERSIONS_PER_ARTIFACT} (default)`}
+                    aria-label={`Max versions (1 to ${ABSOLUTE_MAX_VERSIONS_PER_ARTIFACT})`}
                     data-testid="max-versions-input"
                     className="curio-control-sm w-28 border border-[var(--color-line)] bg-[var(--color-surface)] px-2 py-1 font-mono text-xs text-[var(--color-ink)]"
                   />
@@ -492,7 +501,7 @@ export function InspectDrawer({
                       onClick={() => {
                         setRefreshError(null);
                         setRefreshNotice(null);
-                        let args: Record<string, unknown> = {};
+                        let args: Record<string, unknown>;
                         try {
                           args = refreshDraft.args.trim().length > 0 ? (JSON.parse(refreshDraft.args) as Record<string, unknown>) : {};
                         } catch {

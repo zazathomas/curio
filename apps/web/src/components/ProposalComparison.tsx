@@ -110,11 +110,6 @@ function ComparisonFrame({
         data-tone={tone}
       >
         <span className="review-figcaption__label">{label}</span>
-        {state.phase === 'ready' ? (
-          <span className="font-mono text-[11px] text-[var(--color-muted)]" data-testid={`proposal-comparison-digest-${side}`}>
-            sha256:{shortDigest(state.contentSha256)}
-          </span>
-        ) : null}
       </figcaption>
 
       {state.phase === 'loading' ? (
@@ -250,6 +245,9 @@ export function ProposalComparison({
   onModeChange,
   currentLabel = 'Current',
   proposedLabel = 'Proposed',
+  previewOpen = true,
+  onPreviewToggle,
+  onDigestsChange,
 }: {
   slug: string;
   proposalId: string;
@@ -263,6 +261,11 @@ export function ProposalComparison({
   currentLabel?: string;
   /** `Merged · vN` on a merged proposal. */
   proposedLabel?: string;
+  /** Rendered preview visibility; the toggle stays available in the summary row. */
+  previewOpen?: boolean;
+  onPreviewToggle?: (() => void) | undefined;
+  /** Exact descriptor digests for the supporting Details disclosure. */
+  onDigestsChange?: ((digests: { base: string | null; staged: string | null }) => void) | undefined;
 }) {
   const resolvedMode: 'both' | 'base' | 'staged' | 'changes' =
     mode === 'current' ? 'base' : mode === 'proposed' ? 'staged' : mode;
@@ -375,23 +378,15 @@ export function ProposalComparison({
 
   const inheritedCapabilities = comparison?.inherited.capabilities ?? [];
   const connectorTools = comparison?.inferred.connector_tools;
-  const live = comparison?.live;
+  const newUses = comparison?.inferred.staged_only ?? [];
+  const digestBase = base.phase === 'ready' ? base.contentSha256 : null;
+  const digestStaged = staged.phase === 'ready' ? staged.contentSha256 : null;
+  useLayoutEffect(() => {
+    onDigestsChange?.({ base: digestBase, staged: digestStaged });
+  }, [digestBase, digestStaged, onDigestsChange]);
 
   return (
-    <section className="space-y-3" aria-labelledby="proposal-comparison-heading" data-testid="proposal-comparison">
-      <div className="space-y-1">
-        <h4
-          id="proposal-comparison-heading"
-          className="font-mono text-[11px] uppercase tracking-[0.12em] text-[var(--color-muted)]"
-        >
-          Current vs proposed output
-        </h4>
-        <p className="text-xs text-[var(--color-muted)]">
-          Both sides are the exact stored snapshots, rendered together in separate sandboxes. The live version is never
-          substituted for the current version. {DENIED_CAPABILITIES_NOTE}
-        </p>
-      </div>
-
+    <section className="space-y-3" aria-label="Proposal comparison" data-testid="proposal-comparison">
       <div className="rs-compare-summary" data-testid="proposal-comparison-summary">
         {comparison ? (
           <>
@@ -408,39 +403,126 @@ export function ProposalComparison({
         ) : (
           <span>Read the exact snapshots below; comparison details are unavailable on this server.</span>
         )}
+        {onPreviewToggle ? (
+          <button
+            type="button"
+            onClick={onPreviewToggle}
+            aria-expanded={previewOpen}
+            className="rs-secondary review-preview-toggle text-xs"
+            data-testid="proposal-preview-toggle"
+            data-touch-target
+          >
+            {previewOpen ? 'Hide preview' : 'Show preview'}
+          </button>
+        ) : null}
       </div>
 
-      {resolvedMode !== 'changes' ? (
-        <div {...swipe} className="touch-only compare-swipe touch-swipe" data-testid="comparison-swipe">
-          <span aria-hidden="true">←</span> Swipe here to compare current and proposed <span aria-hidden="true">→</span>
+      {comparison ? (
+        <div
+          className={`rs-risks${newUses.length > 0 || (connectorTools && (connectorTools.added.length > 0 || connectorTools.undeclared_added.length > 0 || connectorTools.uncertain)) ? ' rs-risks--active' : ''}`}
+          data-testid="proposal-comparison-risks"
+        >
+          {newUses.length > 0 ? (
+            <ul className="space-y-1" data-testid="proposal-comparison-new-capabilities">
+              {newUses.map((use) => {
+                const declared = inheritedCapabilities.includes(use.capability);
+                return (
+                  <li key={use.api} className="break-words text-xs" data-declared={declared ? 'true' : 'false'}>
+                    New runtime use: <code>{runtimeApiLabel(use.api)}</code> requires <code>{use.capability}</code>
+                    {declared ? ' (declared on the artifact).' : ' — not declared on the artifact; a merge cannot add it.'}
+                  </li>
+                );
+              })}
+            </ul>
+          ) : null}
+          {connectorTools && connectorTools.added.length > 0 ? (
+            <p className="break-words text-xs" data-testid="proposal-comparison-connector-added">
+              Added in the proposal: {connectorTools.added.join(', ')}
+            </p>
+          ) : null}
+          {connectorTools && connectorTools.undeclared_added.length > 0 ? (
+            <p className="break-words text-xs" data-testid="proposal-comparison-connector-undeclared">
+              Not declared on the artifact: {connectorTools.undeclared_added.join(', ')}. A merge inherits the existing
+              declarations and cannot add these.
+            </p>
+          ) : null}
+          {connectorTools?.uncertain ? (
+            <p className="text-xs" data-testid="proposal-comparison-connector-uncertain">
+              Uncertain: at least one connector call has no literal tool name, or the scan reached its bound.
+            </p>
+          ) : null}
+          {newUses.length === 0 && (!connectorTools || connectorTools.added.length === 0) ? (
+            <p className="rs-section-note" data-testid="proposal-comparison-risks-none">
+              No new capabilities or connector tool references were inferred.
+            </p>
+          ) : null}
         </div>
       ) : null}
-      <div className="review-compare" data-testid="proposal-comparison-sides" data-mode={resolvedMode}>
-        <ComparisonFrame
-          side="base"
-          label={`${currentLabel} · v${baseVersion}`}
-          tone="muted"
-          state={base}
-          frameStatus={baseStatus}
-          frameError={baseError}
-          cspDirective={baseCsp}
-          frameRef={baseFrameRef}
-        />
-        <ComparisonFrame
-          side="staged"
-          label={proposedLabel}
-          tone="accent"
-          state={staged}
-          frameStatus={stagedStatus}
-          frameError={stagedError}
-          cspDirective={stagedCsp}
-          frameRef={stagedFrameRef}
-        />
-      </div>
 
-      <details className="review-technical" data-testid="proposal-technical">
-        <summary>Technical details</summary>
-        <div className="review-technical__body">
+      <div hidden={!previewOpen || resolvedMode === 'changes'}>
+        {resolvedMode !== 'changes' ? (
+          <div {...swipe} className="touch-only compare-swipe touch-swipe" data-testid="comparison-swipe">
+            <span aria-hidden="true">←</span> Swipe here to compare current and proposed <span aria-hidden="true">→</span>
+          </div>
+        ) : null}
+        <div className="review-compare" data-testid="proposal-comparison-sides" data-mode={resolvedMode}>
+          <ComparisonFrame
+            side="base"
+            label={`${currentLabel} · v${baseVersion}`}
+            tone="muted"
+            state={base}
+            frameStatus={baseStatus}
+            frameError={baseError}
+            cspDirective={baseCsp}
+            frameRef={baseFrameRef}
+          />
+          <ComparisonFrame
+            side="staged"
+            label={proposedLabel}
+            tone="accent"
+            state={staged}
+            frameStatus={stagedStatus}
+            frameError={stagedError}
+            cspDirective={stagedCsp}
+            frameRef={stagedFrameRef}
+          />
+        </div>
+      </div>
+    </section>
+  );
+}
+
+/** Supporting details for a comparison: explanations, exact digests and bounded metadata. */
+export function ProposalComparisonDetails({
+  comparison,
+  digests,
+}: {
+  comparison: ProposalComparisonData | null;
+  digests: { base: string | null; staged: string | null };
+}) {
+  const inheritedCapabilities = comparison?.inherited.capabilities ?? [];
+  const connectorTools = comparison?.inferred.connector_tools;
+  const live = comparison?.live;
+  return (
+    <>
+      <p className="text-xs text-[var(--color-muted)]" data-testid="proposal-comparison-explanation">
+        Both sides are the exact stored snapshots, rendered together in separate sandboxes. The live version is never
+        substituted for the current version. {DENIED_CAPABILITIES_NOTE}
+      </p>
+      <div className="rs-digests" data-testid="proposal-comparison-digests">
+        <span>
+          Current sha256:{' '}
+          <code data-testid="proposal-comparison-digest-base">
+            {digests.base ? `sha256:${shortDigest(digests.base)}` : '—'}
+          </code>
+        </span>
+        <span>
+          Proposed sha256:{' '}
+          <code data-testid="proposal-comparison-digest-staged">
+            {digests.staged ? `sha256:${shortDigest(digests.staged)}` : '—'}
+          </code>
+        </span>
+      </div>
       <div className="grid gap-3 lg:grid-cols-2" data-testid="proposal-comparison-metadata">
         <section
           className="rs-panel min-w-0"
@@ -487,32 +569,11 @@ export function ProposalComparison({
                 testId="proposal-comparison-inferred-unchanged"
               />
 
-              <div className="mt-2 text-xs text-[var(--color-ink-soft)]" data-testid="proposal-comparison-connector-tools">
-                <p className="font-mono text-[11px] uppercase tracking-[0.12em] text-[var(--color-muted)]">
-                  Connector tool references
+              {connectorTools && connectorTools.removed.length > 0 ? (
+                <p className="mt-2 break-words text-xs text-[var(--color-ink-soft)]" data-testid="proposal-comparison-connector-removed">
+                  Removed connector tool references: {connectorTools.removed.join(', ')}
                 </p>
-                {connectorTools && connectorTools.added.length > 0 ? (
-                  <p className="break-words" data-testid="proposal-comparison-connector-added">
-                    Added in the proposal: {connectorTools.added.join(', ')}
-                  </p>
-                ) : (
-                  <p className="text-[var(--color-muted)]">No new literal connector tool names were inferred.</p>
-                )}
-                {connectorTools && connectorTools.removed.length > 0 ? (
-                  <p className="break-words">Removed: {connectorTools.removed.join(', ')}</p>
-                ) : null}
-                {connectorTools && connectorTools.undeclared_added.length > 0 ? (
-                  <p className="break-words text-[var(--color-warning)]" data-testid="proposal-comparison-connector-undeclared">
-                    Not declared on the artifact: {connectorTools.undeclared_added.join(', ')}. A merge inherits the
-                    existing declarations and cannot add these.
-                  </p>
-                ) : null}
-                {connectorTools?.uncertain ? (
-                  <p className="text-[var(--color-warning)]" data-testid="proposal-comparison-connector-uncertain">
-                    Uncertain: at least one connector call has no literal tool name, or the scan reached its bound.
-                  </p>
-                ) : null}
-              </div>
+              ) : null}
 
               <p className="mt-2 text-[11px] text-[var(--color-muted)]" data-testid="proposal-comparison-inference-note">
                 {comparison.inferred.note}
@@ -639,8 +700,6 @@ export function ProposalComparison({
           ) : null}
         </section>
       ) : null}
-        </div>
-      </details>
-    </section>
+    </>
   );
 }

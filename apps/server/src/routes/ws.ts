@@ -22,6 +22,7 @@ import { clientIp } from '../middleware/auth.js';
 import type { Logger } from '../logger.js';
 import type { AuthService } from '../services/auth.js';
 import type { CollabService, CollabSocket } from '../services/collab.js';
+import { chooseClientName } from '@curio/shared';
 import { isCollaborativeType } from '../services/collab.js';
 import type { IdentityService } from '../services/identity.js';
 import type { PolicyService } from '../services/policy.js';
@@ -177,7 +178,7 @@ export function attachCollabWebSocket(server: Server, deps: CollabWsDeps): WebSo
             tokenName: null,
             sessionId: null,
             clientSessionId: null,
-            clientName: assertion.clientName ?? deps.identityPlugin.name,
+            clientName: chooseClientName([assertion.clientName], deps.identityPlugin.name),
             via: 'web',
             authSource: 'plugin',
             groups: assertion.groups ?? [],

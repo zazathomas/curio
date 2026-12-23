@@ -167,7 +167,7 @@ test.describe('Refined library at 390, 1024 and 1440', () => {
     await context.close();
   });
 
-  test('the results region replays its enter animation and stops under reduced motion', async ({ browser }) => {
+  test('the first results appear at once, view changes animate, and reduced motion stops that', async ({ browser }) => {
     const context = await browser.newContext({ viewport: { width: 1440, height: 900 } });
     const page = await context.newPage();
     await seedLibrary(context, 'refined-motion@example.com');
@@ -175,7 +175,9 @@ test.describe('Refined library at 390, 1024 and 1440', () => {
 
     const region = page.locator('.curio-screen.library-results');
     await expect(region).toBeVisible();
-    expect(await region.evaluate((node) => getComputedStyle(node).animationName)).not.toBe('none');
+    const animation = (): Promise<string> => region.evaluate((node) => getComputedStyle(node).animationName);
+    expect(await animation()).toBe('none');
+    expect(await region.locator('.filecard').first().evaluate((node) => getComputedStyle(node).animationName)).toBe('none');
 
     // A view change re-keys the region, so the animation plays again on a fresh node.
     await region.evaluate((node) => {
@@ -184,6 +186,7 @@ test.describe('Refined library at 390, 1024 and 1440', () => {
     await page.getByRole('button', { name: 'List view' }).click();
     await expect(page.locator('.curio-screen.library-results[data-probe="1"]')).toHaveCount(0);
     await expect(page.locator('.curio-screen.library-results')).toBeVisible();
+    expect(await animation()).not.toBe('none');
 
     // The reduced-motion kill-switch disables the screen-enter animation outright.
     await page.emulateMedia({ reducedMotion: 'reduce' });

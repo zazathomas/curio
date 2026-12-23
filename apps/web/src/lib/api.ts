@@ -54,10 +54,49 @@ async function requestFile(path: string, body: unknown): Promise<{ blob: Blob; f
   return { blob: await response.blob(), filename };
 }
 
+export interface ArtifactListResult {
+  artifacts: ArtifactSummary[];
+  next_cursor: string | null;
+  total?: number;
+}
+
+/**
+ * Lists already shown in this tab, so returning to the gallery paints at once while the same
+ * request refreshes it. Memory only, and kept well inside the lifetime of the rows' render tokens.
+ */
+const RECENT_LIST_TTL_MS = 5 * 60 * 1000;
+const RECENT_LIST_MAX = 8;
+const recentLists = new Map<string, { result: ArtifactListResult; savedAt: number }>();
+
+let recentListEpoch = 0;
+
+function forgetRecentLists(): void {
+  recentListEpoch += 1;
+  recentLists.clear();
+}
+
+/** `epoch` is read when the request starts: an answer that a change overtook is not remembered. */
+function rememberList(path: string, result: ArtifactListResult, epoch: number): ArtifactListResult {
+  if (epoch !== recentListEpoch) return result;
+  recentLists.delete(path);
+  recentLists.set(path, { result, savedAt: Date.now() });
+  const [oldest] = recentLists.keys();
+  if (recentLists.size > RECENT_LIST_MAX && oldest !== undefined) recentLists.delete(oldest);
+  return result;
+}
+
+/** The last list this tab showed for the same filters, if it is recent and nothing changed since. */
+export function recentArtifactList(params: Parameters<typeof buildListArtifactsPath>[0]): ArtifactListResult | null {
+  const recent = recentLists.get(buildListArtifactsPath(params));
+  return recent && Date.now() - recent.savedAt < RECENT_LIST_TTL_MS ? recent.result : null;
+}
+
 type FetchPriority = 'high' | 'low' | 'auto';
 type CurioRequestInit = RequestInit & { priority?: FetchPriority };
 
 async function request<T>(path: string, init: CurioRequestInit = {}, signal?: AbortSignal): Promise<T> {
+  // Any change may reorder, rename or remove rows, so never show a remembered list after one.
+  if (init.method && init.method !== 'GET') forgetRecentLists();
   const headers = new Headers(init.headers);
   if (init.body && typeof init.body === 'string' && !headers.has('content-type')) {
     headers.set('content-type', 'application/json');
@@ -192,6 +231,7 @@ export interface VersionView {
   capabilities: string[];
   change_note: string | null;
   author_id: string | null;
+  author_email?: string | null;
   client: string;
   session_id: string | null;
   created_at: number;
@@ -320,9 +360,9 @@ export interface ArtifactView {
   forking_disabled: boolean;
   tags: string[];
   starred: boolean;
-  /** Per-artifact configured version cap (null = default 10, ceiling 20). */
+  /** Per-artifact configured version cap (null = default, at most the ceiling). */
   max_versions?: number | null;
-  /** Active version cap applied to this artifact (1..20). */
+  /** Active version cap applied to this artifact (1..ceiling). */
   effective_max_versions?: number;
   current_version: number;
   created_at: number;
@@ -931,14 +971,16 @@ export const api = {
     signal?: AbortSignal,
   ): Promise<{ artifacts: ArtifactSummary[]; next_cursor: string | null; total?: number }> => {
     const path = buildListArtifactsPath(params);
+    const epoch = recentListEpoch;
+    const remember = (result: ArtifactListResult): ArtifactListResult => rememberList(path, result, epoch);
     if (!signal && prefetchedListArtifacts) {
       const cached = prefetchedListArtifacts;
       prefetchedListArtifacts = null;
       if (cached.path === path && cached.expiresAt > Date.now()) {
-        return cached.promise;
+        return cached.promise.then(remember);
       }
     }
-    return request(path, {}, signal);
+    return request<ArtifactListResult>(path, {}, signal).then(remember);
   },
   /** Nav-rail counts: one authenticated request instead of per-scope list/inbox storms. */
   workspaceCounts: (signal?: AbortSignal): Promise<WorkspaceCountsResponse> =>
@@ -1262,7 +1304,7 @@ export const api = {
   setMaxVersions: (
     slug: string,
     maxVersions: number | null,
-    options: { truncate?: boolean } = {},
+    options: { truncate?: boolean; expectedVersions?: number[] } = {},
   ): Promise<{
     slug: string;
     max_versions: number | null;
@@ -1274,6 +1316,7 @@ export const api = {
       body: JSON.stringify({
         max_versions: maxVersions,
         ...(options.truncate ? { truncate: true } : {}),
+        ...(options.expectedVersions !== undefined ? { expected_versions: options.expectedVersions } : {}),
       }),
     }),
 

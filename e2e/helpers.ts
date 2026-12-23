@@ -117,8 +117,7 @@ export async function openArtifact(page: Page, slug: string): Promise<void> {
 }
 
 /**
- * Open the artifact workspace's single More menu. Both triggers (the title chevron and the
- * ellipsis) open the same menu root; the ellipsis is stable at every width.
+ * Open the artifact workspace's single More menu (the ellipsis trigger is the only one).
  */
 export async function openArtifactMenu(page: Page): Promise<void> {
   await page.getByTestId('artifact-more-menu').click();

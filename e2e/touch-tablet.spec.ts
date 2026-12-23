@@ -62,12 +62,6 @@ async function fits(page: Page) {
   await expect.poll(() => page.evaluate(() => document.documentElement.scrollWidth - innerWidth)).toBeLessThanOrEqual(1);
 }
 
-/** Tap one grouped workspace control from the single More menu. */
-async function moreItem(page: Page, testId: string) {
-  await page.getByTestId('artifact-more-menu').tap();
-  await page.getByTestId(testId).tap();
-}
-
 test('touch gallery: long press opens actions without navigating; tap to file or open', async ({ page, context }) => {
   await signIn(context, `tablet-library-${test.info().repeatEachIndex}@example.com`);
   const { slug } = await createArtifact(context.request, { title: 'Launch metrics', type: 'text/markdown', content: '# Test' });
@@ -121,7 +115,7 @@ test('slide swipes respect cancellation, vertical scrolling, presentation and ed
   await expect(page).toHaveURL(`${APP_ORIGIN}/a/${slug}#slide-1`);
   await exit.tap();
   await expect(exit).toBeHidden();
-  await moreItem(page, 'enter-edit-mode');
+  await page.getByTestId('enter-edit-mode').tap();
   const preview = page.getByTestId('slide-preview');
   await expect(preview).toContainText('First');
   await stroke(page, await center(preview), -140, 0);

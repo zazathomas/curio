@@ -411,7 +411,7 @@ export class GroupService {
       const existingMember = await this.deps.repo.findGroupMember(group.id, user.id);
       const removed = await this.deps.repo.removeGroupMember(group.id, user.id);
       if (!removed) continue;
-      let revoked = 0;
+      let revoked: number;
       try {
         revoked = await this.revokeGroupAccess(group.id, [user.id]);
       } catch (error) {

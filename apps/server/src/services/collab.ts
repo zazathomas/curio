@@ -812,6 +812,8 @@ export class CollabService {
       if (room.evictTimer) clearTimeout(room.evictTimer);
       room.roomUnsubscribe?.();
       room.roomUnsubscribe = null;
+      // The sockets' own close events may arrive after the rooms are gone and could not clean up.
+      for (const connection of room.connections.values()) connection.subscribe?.();
       await this.flush(room);
       room.awareness.destroy();
       room.doc.destroy();

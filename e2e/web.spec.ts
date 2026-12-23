@@ -37,9 +37,8 @@ test.describe('web flows (WEB-1..WEB-8, ED-1, VS-4, RD-7, HL-2)', () => {
     await expect(page.locator('h1').first()).toHaveText('Rollout plan');
     await expect(page.locator('.prose')).toContainText('First draft.');
 
-    // Enter explicit edit mode (from the More menu) to open the live TipTap
+    // Enter explicit edit mode from the toolbar to open the live TipTap
     // collaboration editor, then save v2.
-    await page.getByTestId('artifact-more-menu').click();
     await page.getByTestId('enter-edit-mode').click();
     const editor = page.getByRole('textbox', { name: 'Collaborative Markdown editor' });
     await expect(editor).toBeVisible();
@@ -52,8 +51,8 @@ test.describe('web flows (WEB-1..WEB-8, ED-1, VS-4, RD-7, HL-2)', () => {
     await expect(page.locator('.prose')).toContainText('Second draft with a change.');
 
     // History page shows both versions and a side-by-side diff.
-    await page.getByRole('button', { name: 'More artifact actions' }).click();
-    await page.getByRole('menuitem', { name: /History/ }).click();
+    await page.getByTestId('version-select-trigger').click();
+    await page.getByRole('menuitem', { name: 'View history and compare' }).click();
     await expect(page.getByRole('heading', { name: 'Version history' })).toBeVisible();
     const rows = page.locator('tbody tr');
     await expect(rows.first()).toContainText('v2');
@@ -70,8 +69,7 @@ test.describe('web flows (WEB-1..WEB-8, ED-1, VS-4, RD-7, HL-2)', () => {
     await page.getByRole('button', { name: 'Create artifact' }).click();
     await expect(page).toHaveURL(/\/a\//);
 
-    // Edit lives in the single More menu; the grid opens in place.
-    await page.getByTestId('artifact-more-menu').click();
+    // Edit is a visible toolbar action; the grid opens in place.
     await page.getByTestId('enter-edit-mode').click();
     const cell = page.getByLabel('Row 1 column 1');
     await cell.fill('billing');

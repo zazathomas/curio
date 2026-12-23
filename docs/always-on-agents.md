@@ -2,8 +2,31 @@
 
 Keep one or more local coding agents (**pi**, **Claude Code**, **Codex**, **opencode**, or any **ACP** agent) continuously connected to Curio so you can mention `@<agent-name>` in comments to chat, ask for reviews, or request fixes — even from your phone or another browser.
 
+## Quick Start
+
+```bash
+# 1. Sign in with OAuth in your browser (do this before creating an API token)
+npx -y curio-mcp login --url https://curio.example.com
+
+# 2. Create agents.json (detects installed runners; asks before pre-approving Curio tools)
+npx -y curio-mcp agent init --url https://curio.example.com
+
+# 3. Check setup (permissions, MCP registration, scopes, SSE)
+npx -y curio-mcp agent doctor
+
+# 4. Start the supervisor
+npx -y curio-mcp agent start
+```
+
+Then mention the agent in any Curio comment: `@claude-ui check this draft`.
+
+- **Claude Code**: `agent init` writes `extra_args: ["--allowedTools", "mcp__curio__..."]` into the agent entry. This is the least-privilege Curio tool list without sharing or deleting; edit it to add or remove tools.
+- **Codex**: no approvals to add. Codex allows Curio's read, comment, create and edit tools by default and still blocks sharing and deleting. It only runs inside a git repository, so point `cwd` at one.
+- More options: `curio-mcp agent list`, `curio-mcp agent add --name <handle> --runner claude`, and `curio-mcp agent service install` (section below).
+
 ## Table of Contents
 
+- [Quick Start](#quick-start)
 - [How It Works](#how-it-works)
 - [Prerequisites](#prerequisites)
 - [Named Multi-Agent Routing & Status Reactions](#named-multi-agent-routing--status-reactions)
@@ -15,6 +38,7 @@ Keep one or more local coding agents (**pi**, **Claude Code**, **Codex**, **open
   - [ACP (Agent Client Protocol)](#acp-agent-client-protocol)
 - [Running Multiple Specialist Agents Side-by-Side](#running-multiple-specialist-agents-side-by-side)
 - [Keep-Awake & Running in the Background (macOS & Linux)](#keep-awake--running-in-the-background-macos--linux)
+- [Troubleshooting](#troubleshooting)
 - [Security & Guardrails](#security--guardrails)
 
 ---
@@ -32,13 +56,13 @@ Both entry points run the same code. The packaged **`curio-mcp agent`** supervis
 
 It watches your owned and shared Curio artifacts for:
 
-1. **Human comments** mentioning `@<agent-name>` (or, on a catch-all agent, `@agent`, `@pi`, or comments posted via **Send to agent**).
+1. **Human comments** mentioning `@<agent-name>` (or, on a catch-all agent, `@agent`, `@pi` when no agent has that name, or comments posted via **Send to agent**).
 2. **Open pending edit requests** (**Request edit**) on a catch-all agent.
 3. **`🚫` reactions** on in-flight comments for immediate cancellation. The **Cancel run** button in the comment's live feed adds this reaction; see [Status Reactions & Cancellation Lifecycle](#status-reactions--cancellation-lifecycle) for who may use it.
 
 On startup (and every 45 seconds), the supervisor sends a batched heartbeat to `POST /api/v1/agents/heartbeat` (persisted in `connected_agents` across restarts and multi-pod Postgres deployments, including optional `model`, `host`, `active_runs`, and `daemon_version` metadata) so connected agents appear automatically with live online/offline status in **Settings → Connected agents**, comment `@` autocomplete, and the **Task Board** assignee picker. The heartbeat response returns `known_handles` directly so routing can tell agent mentions from human ones without an extra `GET /api/v1/agents` round-trip. If a heartbeat gets `409 handle_in_use` three times in a row, that agent stops taking work; when every configured agent has lost its lease the process exits with code 1 so `systemd`/`launchd` restarts it cleanly.
 
-### Quick Start with `curio-mcp agent` (Recommended)
+### Setup with `curio-mcp agent` (Recommended)
 
 ```bash
 # 1. Interactive setup wizard — detects installed CLIs and writes ~/.config/curio/agents.json
@@ -108,19 +132,20 @@ When a matching comment arrives:
 - The daemon immediately adds a **👀** reaction to your comment to acknowledge pickup and publishes ephemeral live progress updates (`POST /api/v1/agents/progress`). Signed-in viewers see these as a one-line step feed under the active comment (`@<handle> is thinking…` with a ticking elapsed time and the step that is running right now). Nothing from the feed is written to the database.
 - It invokes your configured agent CLI (**pi**, **Claude Code**, **Codex**, **opencode**, or **ACP**) with the thread the comment belongs to (root-to-comment ancestors plus siblings under the same root, never unrelated threads) and per-artifact session memory. When a session is resumed, only messages the agent has not seen yet are sent (`New thread messages since your last reply:`); the stable operating rules live in the appended system prompt instead of being repeated in every turn.
 - You can cancel an in-flight run with the **Cancel run** button at the right end of that feed. Clicking it adds the **🚫** reaction to the triggering comment and the button shows `Cancelling…` until the run stops. The button appears only for the artifact owner, editors and co-owners, and the author of the triggering comment; other viewers see the feed without it. The daemon aborts the runner cleanly (`abort` in Pi RPC, `session/cancel` in ACP, or process signal) and clears the live indicator.
-- The agent can read and patch the artifact directly via Curio MCP (`curio_get`, `curio_patch`, `curio_propose`) and reply in the comment thread via `curio_comment` — or simply output its answer and let the daemon post it as a threaded reply. Agent replies persist structured `comments.agent_name` attribution so the UI renders a clean `@<agent_name>` pill on every agent comment.
+- The agent can read and patch the artifact directly via Curio MCP (`curio_get`, `curio_patch`, `curio_propose`) and reply in the comment thread via `curio_comment_add` — or simply output its answer and let the daemon post it as a threaded reply. Agent replies persist structured `comments.agent_name` attribution so the UI renders a clean `@<agent_name>` pill on every agent comment.
 - When finished, the daemon adds **✅** and removes **👀** (or adds **❌** if the run failed) and records a short run summary (duration, step count, status, and a sanitized failure reason) on the comment; see [Live Step Feed & Run Summaries](#live-step-feed--run-summaries).
 
 ---
 
 ## Prerequisites
 
-1. **Configure Curio MCP** in the agent CLI you plan to run (see [`docs/agents.md`](./agents.md)) so the agent can read and patch artifacts directly.
-2. **Mint a scoped API token** in **Curio → Settings → API tokens** with:
-   - `curio:read`
-   - `curio:write`
-   - `curio:comment`
-3. Export your connection variables:
+1. **Configure Curio MCP** in the agent CLI you plan to run (see [`docs/agents.md`](./agents.md)) so the agent can read and patch artifacts directly. `curio-mcp agent doctor` checks this for you. Use OAuth there. Always-on runs never pass `CURIO_TOKEN` to the CLI, so a connection that reads that variable is refused.
+2. **Sign in with OAuth 2.1 first (recommended)**:
+   ```bash
+   npx -y curio-mcp login --url https://curio.example.com
+   ```
+   This stores rotating OAuth credentials in `~/.config/curio/credentials.json`. Supervisors and background services use them without inline secrets.
+3. **Or use a scoped API token instead** (only when OAuth is not possible): mint one in **Curio → Settings → API tokens** with `curio:read`, `curio:write` and `curio:comment`, then export:
    ```bash
    export CURIO_URL=http://localhost:3000   # or https://curio.example.com
    export CURIO_TOKEN="curio_..."
@@ -139,7 +164,7 @@ When a matching comment arrives:
 | `--bin <path>` | `CURIO_DAEMON_BIN` (or `PI_BIN`) | Matches `--runner` | Override path or wrapper binary name (e.g. `/usr/local/bin/cs-pi`). |
 | `--model <id>` | `CURIO_DAEMON_MODEL` | Runner default | Optional model override passed as `--model <id>` to CLI runners. |
 | `--system <text>` | `CURIO_DAEMON_SYSTEM` | Empty | Optional role/persona instruction (`--append-system-prompt` on `pi`/`claude`, prepended on `codex`/`opencode`). |
-| *(env only)* | `CURIO_DAEMON_EXTRA_ARGS` (or `PI_EXTRA_ARGS`) | Empty | Extra space-separated CLI flags forwarded verbatim to the runner (e.g. `--thinking high`, `--permission-mode acceptEdits`). |
+| *(env only)* | `CURIO_DAEMON_EXTRA_ARGS` (or `PI_EXTRA_ARGS`) | Empty | Extra space-separated CLI flags forwarded verbatim to the runner (e.g. `--thinking high`, `--allowedTools mcp__curio__curio_patch,mcp__curio__curio_get`). |
 | `--cwd <dir>` | `CURIO_DAEMON_CWD` | Current directory | Repository/workspace directory the agent runs in. |
 | `--catch-all` | `CURIO_DAEMON_CATCH_ALL` | `true` when unnamed; `false` when named | Also handle generic `@agent`, **Send to agent**, and open edit requests. Enable on **at most one** daemon so agents never double-reply. |
 | `--poll-ms <ms>` | `CURIO_DAEMON_POLL_MS` | `60000` | Reconcile interval in milliseconds (minimum `1000`). Events arrive over SSE; this is only the catch-up sweep. |
@@ -152,7 +177,7 @@ When a matching comment arrives:
 ### Reply & Mention Routing Rules
 
 - **Direct mention (`@<handle>`)**: Always wakes the matching agent.
-- **Structured agent attribution (`comments.agent_name`)**: Every comment posted by an agent token records `comments.agent_name` from `X-Curio-Client` (falling back to the token name). The supervisor sets `CURIO_CLIENT_NAME=<handle>` for the child CLI, and `curio-mcp` reports that as `X-Curio-Client`, so replies the agent posts itself through `curio_comment` carry the handle too. Thread routing resolves the author of an agent comment from an explicit `[@handle]` prefix first, then from `agent_name` when it is a registered handle.
+- **Structured agent attribution (`comments.agent_name`)**: Every comment posted by an agent token records `comments.agent_name` from `X-Curio-Client` (falling back to the token name). The supervisor sets `CURIO_CLIENT_NAME=<handle>` for the child CLI, and `curio-mcp` reports that as `X-Curio-Client`, so replies the agent posts itself through `curio_comment_add` carry the handle too. Thread routing resolves the author of an agent comment from an explicit `[@handle]` prefix first, then from `agent_name` when it is a registered handle.
 - **Auto-reply in thread**: Replying directly to an agent's comment automatically wakes that same agent without needing to re-type `@<handle>` — **unless** your reply explicitly `@mentions` a different *agent*.
 - **Human mentions never suppress agents**: `@agent fix this, cc @bob` still wakes the catch-all agent. Only a mention of a handle registered for your user (or configured in `agents.json`) counts as "addressed to another agent".
 - **Shared artifacts**: When a collaborator with access mentions your `@<handle>` on an artifact they own, the server delivers the inbox event to you as well, so your daemon answers in real time rather than on its next reconcile.
@@ -252,17 +277,13 @@ node scripts/curio-agent-daemon.mjs \
 
 ### Claude Code
 
-Ensure `curio` is configured in Claude Code (`claude mcp add --transport http curio ...`, see [`docs/agents.md#claude-code`](./agents.md#claude-code)) and non-interactive tool permissions are configured in `.claude/settings.json`.
+Ensure `curio` is configured in Claude Code (`claude mcp add --transport http -s user curio ...`, see [`docs/agents.md#claude-code`](./agents.md#claude-code)). `agent init` and `agent add` with `--runner claude` write `extra_args: ["--allowedTools", "mcp__curio__..."]` into the new agent entry. The pre-approved list covers read, comment, patch, create and propose tools; sharing and deleting are left out. Edit that list to change it, or use `--no-preapprove` to skip it.
+
+`claude -p` denies MCP tools that need approval unless an allow rule names them. `--permission-mode acceptEdits` approves file edits only, not MCP tools, so it is not enough for Curio tools. Allow rules can also live in `~/.claude/settings.json`, `<cwd>/.claude/settings.json` or `<cwd>/.claude/settings.local.json` under `permissions.allow`. `mcp__curio` and `mcp__curio__*` match every Curio tool. A deny rule wins. Do not use `bypassPermissions` or `--dangerously-skip-permissions`.
 
 ```bash
-# Named Claude Code agent with model + non-interactive permission flag (responds to @claude-docs):
-CURIO_DAEMON_EXTRA_ARGS="--permission-mode acceptEdits" \
-node scripts/curio-agent-daemon.mjs \
-  --runner claude \
-  --name claude-docs \
-  --model claude-sonnet-4-5 \
-  --cwd ~/Documents/docs-repo \
-  --system "Focus on architecture docs and clear technical writing."
+# Named Claude Code agent (responds to @claude-docs); writes least-privilege allow rules:
+npx -y curio-mcp agent init --runner claude --name claude-docs --cwd ~/Documents/docs-repo --url https://curio.example.com
 ```
 
 - **Session continuity**: Runs `claude --output-format stream-json --verbose` using a deterministic per-artifact UUID with `claude --session-id` on the first turn and `claude --resume` on follow-up comments, capturing the final `result` and `session_id`. If Claude reports the id as already in use (state lost or trimmed), the daemon retries once with `--resume`. Rotated sessions derive a fresh UUID.
@@ -271,22 +292,19 @@ node scripts/curio-agent-daemon.mjs \
 
 Ensure `curio` is configured in `~/.codex/config.toml` (see [`docs/agents.md#codex`](./agents.md#codex)).
 
+- **Permissions**: nothing to add. Checked with codex-cli 0.179: `codex exec` runs Curio's read, comment, create, edit and propose tools by default, because Curio marks them as non-destructive, and cancels destructive ones such as `curio_delete`. If you set `approval_mode` or `default_tools_approval_mode` to `prompt` or `writes` for `curio`, those calls are cancelled; `agent doctor` reports it. Do not use `--dangerously-bypass-approvals-and-sandbox`.
+- **Git repository required**: `codex exec` refuses to start anywhere else, even in a trusted folder. Use a repository as `cwd`, or add `"extra_args": ["--skip-git-repo-check"]` to the agent.
+
 ```bash
-# Named Codex agent with model + workspace-write sandbox (responds to @codex-be):
-CURIO_DAEMON_EXTRA_ARGS="--sandbox workspace-write" \
-node scripts/curio-agent-daemon.mjs \
-  --runner codex \
-  --name codex-be \
-  --model o3 \
-  --cwd ~/Documents/backend-repo \
-  --system "Focus on backend API and SQL reviews."
+# Named Codex agent (responds to @codex-be); cwd must be a git repository:
+npx -y curio-mcp agent init --runner codex --name codex-be --cwd ~/Documents/backend-repo --url https://curio.example.com
 ```
 
 - **Session continuity**: Runs `codex exec --json` on the first turn (capturing `thread.started.thread_id`, persisted in the state file) and `codex exec resume <thread_id> --json` on follow-up comments.
 
 ### opencode
 
-Ensure `curio` is configured in `opencode.jsonc` (see [`docs/agents.md#opencode`](./agents.md#opencode)).
+Ensure `curio` is configured in `opencode.json` or `opencode.jsonc`, in `~/.config/opencode/` or in the project. The entry is `mcp.curio` (not `mcp.servers.curio`). See [`docs/agents.md#opencode`](./agents.md#opencode).
 
 ```bash
 # Named opencode agent with model override (responds to @opencode-ui):
@@ -384,6 +402,16 @@ sudo loginctl enable-linger "$USER"
 ```
 
 ---
+
+## Troubleshooting
+
+| Symptom | Likely cause | Fix |
+|---|---|---|
+| No reaction at all | The comment does not mention your agent (and the agent is not catch-all), the comment author is not allowlisted, or the agent is offline. | Mention `@<handle>` in the comment; check the author allowlist (`allowed_authors` / `CURIO_DAEMON_ALLOWED_AUTHORS`); run `curio-mcp agent doctor` and check the agent shows online in Settings → Connected agents. |
+| 👀 appears, then ❌ | The agent CLI failed, timed out, or crashed before replying. | Read the run summary on the comment and the daemon log; `curio-mcp agent doctor --probe-sse` checks the runner binary, scopes and SSE stream. |
+| The agent answers but no edit happened | Curio tools were denied by the runner. | Run `curio-mcp agent doctor` and read `permissions:<agent>`. For Claude Code add `--allowedTools` or `permissions.allow` rules; for Codex remove a `prompt` or `writes` approval mode set for `curio`. |
+| The agent says Curio denied access | Its Curio connection reads `CURIO_TOKEN`, which always-on runs never receive. | Sign in to Curio with OAuth in that CLI, or use another variable name and list it in `passthrough_env`. |
+| "Codex only runs inside a git repository" | The agent's `cwd` is not a repository. | Run `git init` there, change `cwd`, or add `--skip-git-repo-check` to `extra_args`. |
 
 ## Security & Guardrails
 

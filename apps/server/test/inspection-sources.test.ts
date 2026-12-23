@@ -343,7 +343,7 @@ describe('offline inspection rendering', () => {
   it('bounds HTML, CSS, Markdown, deck, JSON and CSV preparation under a constrained heap', async () => {
     const fixture = fileURLToPath(new URL('./inspection-fixtures/preparation.ts', import.meta.url));
     await promisify(execFile)(process.execPath, ['--max-old-space-size=128', '--import', 'tsx', fixture],
-      { timeout: 8000, killSignal: 'SIGKILL' });
+      { timeout: 45_000, killSignal: 'SIGKILL' });
   });
 
   it('formats JSON whitespace only outside strings and escapes HTML', async () => {

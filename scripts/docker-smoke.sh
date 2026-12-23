@@ -32,6 +32,14 @@ done
 echo "healthz: $(curl -fsS "${BASE}/healthz")"
 echo "readyz:  $(curl -fsS "${BASE}/readyz")"
 
+# Compose mounts one empty named volume per queue. Docker gives it the owner the image declares, so
+# a directory missing from the image becomes root-owned and its worker (uid 1000) crash-loops.
+for queue in export-queue inspection-queue; do
+  docker run --rm -v "/data/${queue}" --user 1000:1000 --entrypoint sh "$IMAGE" -c "mkdir /data/${queue}/inbox" \
+    || { echo "queue volume /data/${queue} is not writable by the worker" >&2; exit 1; }
+done
+echo "queue volumes: ok"
+
 curl -fsS -X POST "${BASE}/auth/local-login" \
   -H 'content-type: application/json' -H "$ORIGIN_HEADER" \
   -d '{"email":"ci@localhost"}' -c "$COOKIES" >/dev/null

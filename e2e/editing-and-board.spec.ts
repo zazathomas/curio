@@ -1,5 +1,5 @@
 import { expect, test, type Page } from '@playwright/test';
-import { clickArtifactMenuItem, createArtifact, signIn } from './helpers';
+import { createArtifact, signIn } from './helpers';
 
 /**
  * In-place editing for Code / JSON / Plain text, the gallery-identical Share preview, searchable
@@ -7,7 +7,7 @@ import { clickArtifactMenuItem, createArtifact, signIn } from './helpers';
  */
 
 async function enterEdit(page: Page): Promise<void> {
-  await clickArtifactMenuItem(page, 'enter-edit-mode');
+  await page.getByTestId('enter-edit-mode').click();
   await expect(page.getByTestId('source-editor')).toBeVisible();
 }
 
@@ -220,7 +220,7 @@ test.describe('edit views keep the reader formatting', () => {
           return { left: Math.round(box.left), fontSize: style.fontSize, lineHeight: style.lineHeight };
         });
       const read = await firstGlyph();
-      await clickArtifactMenuItem(page, 'enter-edit-mode');
+      await page.getByTestId('enter-edit-mode').click();
       await expect(page.getByTestId('source-editor-input')).toBeVisible();
       const edit = await firstGlyph();
       // Same column, font and rhythm as the reader.

@@ -167,10 +167,12 @@ export async function loadAgentsConfig(filePath?: string): Promise<{ path: strin
     if (code === 'ENOENT') {
       throw new Error(
         `Agent config not found at ${resolved}. Run \`curio-mcp agent init\` to create one.`,
+        { cause: error },
       );
     }
     throw new Error(
       `Failed to read agent config at ${resolved}: ${error instanceof Error ? error.message : String(error)}`,
+      { cause: error },
     );
   }
   let raw: unknown;
@@ -179,6 +181,7 @@ export async function loadAgentsConfig(filePath?: string): Promise<{ path: strin
   } catch (error) {
     throw new Error(
       `Invalid JSON in ${resolved}: ${error instanceof Error ? error.message : String(error)}`,
+      { cause: error },
     );
   }
   return { path: resolved, config: parseAgentsConfig(raw) };
