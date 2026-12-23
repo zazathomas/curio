@@ -873,10 +873,10 @@
   background: #ffffff;
 }
 
-/* 4. Markdown: warm amber-gold field with editorial document page. */
+/* 4. Markdown: Cool Atelier slate field with hairline document sheet. */
 .library-artwork[data-artwork-variant='markdown'] {
-  background: linear-gradient(135deg, #ffdf9d 0%, #f5cb78 100%);
-  border-bottom-color: #e2c98d;
+  background: linear-gradient(180deg, #f4f6fa 0%, #e9eef6 100%);
+  border-bottom-color: #dce1e7;
 }
 
 .thumb-markdown {
@@ -890,39 +890,42 @@
   display: flex;
   flex-direction: column;
   gap: 6px;
-  width: 82%;
+  width: 84%;
   height: 100%;
   padding: 12px 14px;
-  border-radius: 3px 3px 0 0;
-  background: #fffbef;
-  box-shadow: -5px 6px 0 #df9e4e;
-  transform: rotate(-2deg);
+  border: 1px solid #dfe5ee;
+  border-bottom: 0;
+  border-radius: 6px 6px 0 0;
+  background: #ffffff;
+  box-shadow: 0 6px 18px -10px rgba(15, 23, 42, 0.18);
 }
 
 .thumb-doc-title {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  font-family: Georgia, 'Iowan Old Style', serif;
-  font-size: 13.5px;
+  font-family: var(--font-sans);
+  font-size: 13px;
   font-weight: 700;
-  color: #4f2a20;
+  letter-spacing: -0.02em;
+  color: #0f172a;
 }
 
 .thumb-doc-callout {
   display: block;
   width: 78%;
   height: 7px;
+  border-left: 2px solid #2358c9;
   border-radius: 2px;
-  background: #ffde85;
+  background: #eff5ff;
 }
 
 .thumb-doc-line {
   display: block;
   height: 3px;
   border-radius: 2px;
-  background: #9c846c;
-  opacity: 0.72;
+  background: #94a3b8;
+  opacity: 0.58;
 }
 
 .thumb-doc-quote {
@@ -931,20 +934,22 @@
   bottom: 12px;
   display: grid;
   place-items: center;
-  width: 38px;
-  height: 38px;
-  border-radius: 50%;
-  background: #c54a26;
-  color: #fff7cc;
-  font-family: Georgia, serif;
-  font-size: 30px;
+  width: 34px;
+  height: 34px;
+  border-radius: 7px;
+  background: #2358c9;
+  color: #ffffff;
+  font-family: var(--font-sans);
+  font-size: 24px;
+  font-weight: 700;
   line-height: 1;
-  padding-top: 8px;
+  padding-top: 6px;
 }
 
-/* 5. Plain text: warm parchment ruled note sheet. */
+/* 5. Plain text: Cool Atelier slate field with hairline text sheet. */
 .library-artwork[data-artwork-variant='document'] {
-  background: linear-gradient(135deg, #ece5d3 0%, #dfd6be 100%);
+  background: linear-gradient(180deg, #f4f6fa 0%, #e9eef6 100%);
+  border-bottom-color: #dce1e7;
 }
 
 .thumb-text {
@@ -957,10 +962,11 @@
   gap: 7px;
   height: 100%;
   padding: 11px 13px;
-  border-radius: 3px 3px 0 0;
-  background: #fffdf8;
-  border: 1px solid #d4cab2;
+  border-radius: 6px 6px 0 0;
+  background: #ffffff;
+  border: 1px solid #dfe5ee;
   border-bottom: 0;
+  box-shadow: 0 6px 18px -10px rgba(15, 23, 42, 0.14);
 }
 
 .thumb-note-title {
@@ -970,20 +976,20 @@
   font-family: var(--font-mono);
   font-size: 11.5px;
   font-weight: 600;
-  color: #363027;
+  color: #0f172a;
 }
 
 .thumb-note-rule {
   height: 1px;
-  background: #e2d9c5;
+  background: #eaeff5;
 }
 
 .thumb-note-line {
   display: block;
   height: 3px;
   border-radius: 2px;
-  background: #a99f8b;
-  opacity: 0.75;
+  background: #94a3b8;
+  opacity: 0.6;
 }
 
 /* 6. Mermaid & 7. Excalidraw: sky-blue dot-grid diagram canvas. */
@@ -1171,9 +1177,10 @@
   background: #c1bcd8;
 }
 
-/* 9. CSV Spreadsheet: crisp sage-emerald grid window. */
+/* 9. CSV Spreadsheet: Cool Atelier slate grid window. */
 .library-artwork[data-artwork-variant='csv'] {
-  background: linear-gradient(135deg, #d7eee2 0%, #c2e3d2 100%);
+  background: linear-gradient(180deg, #f4f6fa 0%, #e9eef6 100%);
+  border-bottom-color: #dce1e7;
 }
 
 .thumb-csv {
@@ -1184,11 +1191,12 @@
   display: flex;
   flex-direction: column;
   height: 100%;
-  border-radius: 4px 4px 0 0;
+  border-radius: 6px 6px 0 0;
   overflow: hidden;
   background: #ffffff;
-  border: 1px solid #96c7ae;
+  border: 1px solid #dfe5ee;
   border-bottom: 0;
+  box-shadow: 0 6px 18px -10px rgba(15, 23, 42, 0.14);
 }
 
 .thumb-csv-bar {
@@ -1197,19 +1205,19 @@
   gap: 7px;
   padding: 5px 8px;
   padding-right: 34px;
-  background: #e9f6ef;
-  border-bottom: 1px solid #b8dcc9;
+  background: #f8fafc;
+  border-bottom: 1px solid #dfe5ee;
 }
 
 .thumb-csv-tab {
   flex: none;
   padding: 1px 5px;
   border-radius: 3px;
-  background: #176948;
-  color: #ffffff;
+  background: #eff5ff;
+  color: #2358c9;
   font-family: var(--font-mono);
   font-size: 9px;
-  font-weight: 600;
+  font-weight: 700;
 }
 
 .thumb-csv-title {
@@ -1219,7 +1227,7 @@
   white-space: nowrap;
   font-size: 10.5px;
   font-weight: 600;
-  color: #164431;
+  color: #0f172a;
 }
 
 .thumb-csv-grid {
@@ -1232,15 +1240,15 @@
   display: flex;
   align-items: center;
   padding: 0 7px;
-  border-right: 1px solid #dcebe2;
-  border-bottom: 1px solid #dcebe2;
+  border-right: 1px solid #eaeff5;
+  border-bottom: 1px solid #eaeff5;
   font-family: var(--font-mono);
   font-size: 9px;
-  color: #44725d;
+  color: #556378;
 }
 
 .thumb-csv-grid span.is-head {
-  background: #f4faf7;
+  background: #f8fafc;
   font-weight: 700;
 }
 
@@ -1250,26 +1258,24 @@
   width: 68%;
   height: 3px;
   border-radius: 2px;
-  background: #b5cfc1;
+  background: #cbd5e1;
 }
 
 .thumb-csv-grid span.is-num::after {
   width: 44%;
   margin-left: auto;
-  background: #5ca684;
+  background: #64748b;
 }
 
 .thumb-csv-grid span.is-hi {
-  background: #e3f5ec;
+  background: #eff5ff;
 }
 
-/* 10. JSON & 11. Code: dark editor windows with syntax tokens. */
-.library-artwork[data-artwork-variant='json'] {
-  background: linear-gradient(155deg, #241f3a 0%, #171426 100%);
-}
-
+/* 10. JSON & 11. Code: Cool Atelier slate editor windows with syntax tokens. */
+.library-artwork[data-artwork-variant='json'],
 .library-artwork[data-artwork-variant='code'] {
-  background: linear-gradient(155deg, #182230 0%, #101722 100%);
+  background: linear-gradient(180deg, #f4f6fa 0%, #e9eef6 100%);
+  border-bottom-color: #dce1e7;
 }
 
 .thumb-json,
@@ -1282,13 +1288,13 @@
   flex-direction: column;
   gap: 3px;
   padding: 7px 10px;
-  border-radius: 4px;
-  background: rgba(0, 0, 0, 0.28);
-  border: 1px solid rgba(255, 255, 255, 0.08);
+  border-radius: 5px;
+  background: #ffffff;
+  border: 1px solid #dfe5ee;
   font-family: var(--font-mono);
   font-size: 10.5px;
   line-height: 1.45;
-  color: #cfd6e4;
+  color: #1e293b;
   overflow: hidden;
 }
 
@@ -1303,22 +1309,22 @@
 }
 
 .tok-brace {
-  color: #9ba8bd;
+  color: #556378;
 }
 .tok-key {
-  color: #93c5fd;
+  color: #1d4ed8;
 }
 .tok-str {
-  color: #86efac;
+  color: #047857;
 }
 .tok-num {
-  color: #fcd34d;
+  color: #b45309;
 }
 .tok-kw {
-  background: #f87171;
+  background: #be123c;
 }
 .tok-fn {
-  background: #c084fc;
+  background: #6d28d9;
 }
 
 .thumb-code-lines {
@@ -1326,9 +1332,9 @@
   flex-direction: column;
   gap: 7px;
   padding: 8px 10px;
-  border-radius: 4px;
-  background: rgba(0, 0, 0, 0.3);
-  border: 1px solid rgba(255, 255, 255, 0.08);
+  border-radius: 5px;
+  background: #ffffff;
+  border: 1px solid #dfe5ee;
 }
 
 .thumb-code-lines span {
@@ -1342,7 +1348,7 @@
   font-family: var(--font-mono);
   font-size: 9px;
   font-weight: 500;
-  color: #6b7a90;
+  color: #556378;
 }
 
 .thumb-code-lines i {
@@ -1352,13 +1358,13 @@
 }
 
 .thumb-code-lines .tok-str {
-  background: #86efac;
+  background: #047857;
 }
 .thumb-code-lines .tok-key {
-  background: #7dd3fc;
+  background: #1d4ed8;
 }
 .thumb-code-lines .tok-num {
-  background: #fcd34d;
+  background: #b45309;
 }
 .thumb-code-lines .tok-brace {
   background: #94a3b8;
@@ -1543,12 +1549,12 @@
 .thumb-doc-callout-text {
   display: block;
   padding: 2px 6px;
-  border-left: 2px solid #c5821e;
-  border-radius: 2px;
-  background: #ffedb8;
+  border-left: 2px solid #2358c9;
+  border-radius: 3px;
+  background: #eff5ff;
   font-size: 9px;
   line-height: 1.35;
-  color: #5b3810;
+  color: #1e3a8a;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -1561,14 +1567,14 @@
   gap: 3px;
   font-size: 9.5px;
   line-height: 1.38;
-  color: #675240;
+  color: #475569;
   overflow: hidden;
 }
 
 .thumb-note-excerpt {
   font-family: var(--font-mono);
   font-size: 9px;
-  color: #595043;
+  color: #475569;
 }
 
 .thumb-doc-excerpt span,

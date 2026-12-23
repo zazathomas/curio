@@ -1,11 +1,12 @@
 import { memo, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { useSearchParams } from 'react-router-dom';
 import { formatLineRange, parseLineRange, readJsonMode, replaceSearchParams, withParam } from '../../lib/deepLinks';
+import { copyToClipboard } from '../../lib/handoff';
 import './doc-viewers.css';
 
 /**
- * Snippet-style viewers: Code ("Gist card"), Plain text ("Ruled notepad") and JSON
- * ("Inspector": Raw | Table | Tree, Raw by default).
+ * Snippet-style Cool Atelier viewers: Code, Plain text, and JSON ("Inspector": Raw | Table |
+ * Tree, Raw by default).
  *
  * All three share one line table so `#L<n>` permalinks, the active-line highlight, wrap,
  * and chunked highlight.js work the same everywhere. Content is only ever rendered as text
@@ -184,11 +185,13 @@ const SnippetLineRow = memo(function SnippetLineRow({
 /** Line-numbered table with clickable `#L<n>` gutter links and optional highlighting. */
 function SnippetLines({
   lines,
+  lineNumbers,
   language,
   highlight,
   wrap,
 }: {
   lines: readonly string[];
+  lineNumbers?: readonly number[];
   language: string | null;
   highlight: boolean;
   wrap: boolean;
@@ -226,7 +229,7 @@ function SnippetLines({
     <table ref={tableRef} className={`snippet-lines ${wrap ? 'is-wrapped' : ''}`}>
       <tbody>
         {lines.map((lineText, idx) => {
-          const lineNum = idx + 1;
+          const lineNum = lineNumbers?.[idx] ?? idx + 1;
           const selected = activeRange !== null && lineNum >= activeRange.start && lineNum <= activeRange.end;
           return (
             <SnippetLineRow
@@ -335,11 +338,29 @@ function GistCard({
 
 export function CodeViewer({ content, language, title }: { content: string; language: string | null; title?: string }) {
   const [wrap, setWrap] = useState(false);
+  const [filter, setFilter] = useState('');
   const lines = useMemo(() => splitLines(content), [content]);
   const bytes = useByteSize(content);
   const lang = language ?? 'text';
   const fileName = snippetFileName(title, EXT_BY_LANGUAGE[lang] ?? 'txt');
-  const meta = `${lines.length} ${lines.length === 1 ? 'line' : 'lines'} · ${formatBytesShort(bytes)}`;
+  const needle = filter.trim().toLowerCase();
+  const filtered = useMemo(() => {
+    if (!needle) return { lines, lineNumbers: undefined as number[] | undefined };
+    const matchedLines: string[] = [];
+    const matchedNumbers: number[] = [];
+    for (let idx = 0; idx < lines.length; idx += 1) {
+      const line = lines[idx] ?? '';
+      if (line.toLowerCase().includes(needle)) {
+        matchedLines.push(line);
+        matchedNumbers.push(idx + 1);
+      }
+    }
+    return { lines: matchedLines, lineNumbers: matchedNumbers };
+  }, [lines, needle]);
+  const lineSummary = needle
+    ? `${filtered.lines.length} of ${lines.length} ${lines.length === 1 ? 'line' : 'lines'}`
+    : `${lines.length} ${lines.length === 1 ? 'line' : 'lines'}`;
+  const meta = `${lineSummary} · ${formatBytesShort(bytes)}`;
   return (
     <GistCard
       testId="snippet-viewer"
@@ -349,6 +370,15 @@ export function CodeViewer({ content, language, title }: { content: string; lang
       meta={meta}
       actions={
         <>
+          <input
+            type="search"
+            className="gist-card__search"
+            placeholder="Find lines…"
+            aria-label="Filter code lines"
+            data-testid="code-line-filter"
+            value={filter}
+            onChange={(event) => setFilter(event.target.value)}
+          />
           <WrapButton wrap={wrap} onToggle={() => setWrap((value) => !value)} />
           <CopyButton content={content} />
           <DownloadButton content={content} fileName={fileName} />
@@ -363,21 +393,51 @@ export function CodeViewer({ content, language, title }: { content: string; lang
       }
     >
       <div className="gist-card__body">
-        <SnippetLines lines={lines} language={language} highlight wrap={wrap} />
+        {needle && filtered.lines.length === 0 ? (
+          <div className="gist-card__empty">No lines match “{filter.trim()}”.</div>
+        ) : (
+          <SnippetLines
+            lines={filtered.lines}
+            lineNumbers={filtered.lineNumbers}
+            language={language}
+            highlight
+            wrap={wrap}
+          />
+        )}
       </div>
     </GistCard>
   );
 }
 
 /* -------------------------------------------------------------------------- */
-/* Plain text: Ruled notepad                                                  */
+/* Plain text: Cool Atelier sheet                                             */
 /* -------------------------------------------------------------------------- */
 
 export function PlainViewer({ content, title }: { content: string; title?: string }) {
   const [wrap, setWrap] = useState(true);
+  const [filter, setFilter] = useState('');
   const lines = useMemo(() => splitLines(content), [content]);
   const bytes = useByteSize(content);
   const fileName = snippetFileName(title, 'txt');
+  const wordCount = useMemo(() => {
+    const trimmed = content.trim();
+    return trimmed ? trimmed.split(/\s+/).length : 0;
+  }, [content]);
+  const needle = filter.trim().toLowerCase();
+  const filtered = useMemo(() => {
+    if (!needle) return { lines, lineNumbers: undefined as number[] | undefined };
+    const matchedLines: string[] = [];
+    const matchedNumbers: number[] = [];
+    for (let idx = 0; idx < lines.length; idx += 1) {
+      const line = lines[idx] ?? '';
+      if (line.toLowerCase().includes(needle)) {
+        matchedLines.push(line);
+        matchedNumbers.push(idx + 1);
+      }
+    }
+    return { lines: matchedLines, lineNumbers: matchedNumbers };
+  }, [lines, needle]);
+
   return (
     <div className="notepad-stage print-surface" data-testid="snippet-viewer">
       <div className="notepad">
@@ -387,16 +447,45 @@ export function PlainViewer({ content, title }: { content: string; title?: strin
             plain text
           </span>
           <span>
-            {lines.length} {lines.length === 1 ? 'line' : 'lines'} · {formatBytesShort(bytes)}
+            {needle
+              ? `${filtered.lines.length} of ${lines.length} ${lines.length === 1 ? 'line' : 'lines'}`
+              : `${lines.length} ${lines.length === 1 ? 'line' : 'lines'}`}{' '}
+            · {formatBytesShort(bytes)}
           </span>
           <span className="notepad__actions">
+            <input
+              type="search"
+              className="notepad__search"
+              placeholder="Find lines…"
+              aria-label="Filter lines"
+              data-testid="plain-text-filter"
+              value={filter}
+              onChange={(event) => setFilter(event.target.value)}
+            />
             <WrapButton wrap={wrap} onToggle={() => setWrap((value) => !value)} />
             <CopyButton content={content} />
             <DownloadButton content={content} fileName={fileName} />
           </span>
         </div>
         <div className="notepad__sheet curio-scrollbar">
-          <SnippetLines lines={lines} language={null} highlight={false} wrap={wrap} />
+          {needle && filtered.lines.length === 0 ? (
+            <div className="notepad__empty">No lines match “{filter.trim()}”.</div>
+          ) : (
+            <SnippetLines
+              lines={filtered.lines}
+              lineNumbers={filtered.lineNumbers}
+              language={null}
+              highlight={false}
+              wrap={wrap}
+            />
+          )}
+        </div>
+        <div className="notepad__foot" data-print-hide>
+          <span>UTF-8</span>
+          <span>
+            {lines.length} {lines.length === 1 ? 'line' : 'lines'} · {wordCount.toLocaleString()}{' '}
+            {wordCount === 1 ? 'word' : 'words'} · {formatBytesShort(bytes)}
+          </span>
         </div>
       </div>
     </div>
@@ -622,22 +711,64 @@ function scalarText(value: JsonValue): string {
 const TABLE_ROW_LIMIT = 1000;
 
 function JsonTable({ root, bytes }: { root: JsonValue; bytes: number }) {
+  const [filter, setFilter] = useState('');
+  const [copiedPath, setCopiedPath] = useState<string | null>(null);
+  const timerRef = useRef<number | null>(null);
   const { leaves, total, maxDepth } = useMemo(() => flattenJson(root, TABLE_ROW_LIMIT), [root]);
+  const needle = filter.trim().toLowerCase();
+  const shown = useMemo(
+    () =>
+      !needle
+        ? leaves
+        : leaves.filter(
+            (leaf) => leaf.path.toLowerCase().includes(needle) || scalarText(leaf.value).toLowerCase().includes(needle),
+          ),
+    [leaves, needle],
+  );
+
+  useEffect(
+    () => () => {
+      if (timerRef.current !== null) window.clearTimeout(timerRef.current);
+    },
+    [],
+  );
+
+  const copyPath = (path: string): void => {
+    void copyToClipboard(path).then((ok) => {
+      if (!ok) return;
+      setCopiedPath(path);
+      if (timerRef.current !== null) window.clearTimeout(timerRef.current);
+      timerRef.current = window.setTimeout(() => {
+        setCopiedPath(null);
+        timerRef.current = null;
+      }, 1400);
+    });
+  };
+
   return (
     <div className="json-table-wrap curio-scrollbar" data-testid="json-table-view">
-      <div className="json-stats">
-        <div className="json-stat">
-          <b>{total.toLocaleString()}</b>
-          <span>leaf values</span>
+      <div className="json-table-bar" data-print-hide>
+        <div className="json-inline-stats">
+          <span>
+            <strong>{shown.length.toLocaleString()}</strong>
+            {shown.length === total ? '' : ` of ${total.toLocaleString()}`} {total === 1 ? 'leaf' : 'leaves'}
+          </span>
+          <span aria-hidden="true">·</span>
+          <span>
+            depth <strong>{maxDepth}</strong>
+          </span>
+          <span aria-hidden="true">·</span>
+          <span>{formatBytesShort(bytes)}</span>
         </div>
-        <div className="json-stat">
-          <b>{maxDepth}</b>
-          <span>max depth</span>
-        </div>
-        <div className="json-stat">
-          <b>{formatBytesShort(bytes)}</b>
-          <span>size</span>
-        </div>
+        <input
+          type="search"
+          className="json-tree-filter"
+          placeholder="Filter paths or values…"
+          aria-label="Filter JSON table"
+          data-testid="json-table-filter"
+          value={filter}
+          onChange={(event) => setFilter(event.target.value)}
+        />
       </div>
       <table className="json-table">
         <thead>
@@ -648,23 +779,32 @@ function JsonTable({ root, bytes }: { root: JsonValue; bytes: number }) {
           </tr>
         </thead>
         <tbody>
-          {leaves.map((leaf) => {
-            const cut = Math.max(leaf.path.lastIndexOf('.'), leaf.path.lastIndexOf('['));
-            const parent = cut > 0 ? leaf.path.slice(0, cut) : '';
-            const own = cut > 0 ? leaf.path.slice(cut) : leaf.path;
-            return (
-              <tr key={leaf.path} data-path={leaf.path}>
-                <td className="json-table__path">
-                  <span>{parent}</span>
-                  {own}
-                </td>
-                <td>
-                  <span className={`json-pill json-pill--${leaf.type}`}>{leaf.type}</span>
-                </td>
-                <td className={`json-table__value json-v--${leaf.type}`}>{scalarText(leaf.value)}</td>
-              </tr>
-            );
-          })}
+          {shown.length === 0 ? (
+            <tr>
+              <td colSpan={3} className="json-v--null">
+                No paths or values match “{filter.trim()}”.
+              </td>
+            </tr>
+          ) : (
+            shown.map((leaf) => {
+              const cut = Math.max(leaf.path.lastIndexOf('.'), leaf.path.lastIndexOf('['));
+              const parent = cut > 0 ? leaf.path.slice(0, cut) : '';
+              const own = cut > 0 ? leaf.path.slice(cut) : leaf.path;
+              return (
+                <tr key={leaf.path} data-path={leaf.path} onClick={() => copyPath(leaf.path)}>
+                  <td className="json-table__path">
+                    <span>{parent}</span>
+                    {own}
+                    {copiedPath === leaf.path ? <em className="json-table__copied">copied</em> : null}
+                  </td>
+                  <td>
+                    <span className={`json-pill json-pill--${leaf.type}`}>{leaf.type}</span>
+                  </td>
+                  <td className={`json-table__value json-v--${leaf.type}`}>{scalarText(leaf.value)}</td>
+                </tr>
+              );
+            })
+          )}
         </tbody>
       </table>
       {total > leaves.length ? (
@@ -696,6 +836,7 @@ function JsonTreeNode({
   depth,
   openDepth,
   filter,
+  onHoverPath,
 }: {
   name: string | number | null;
   value: JsonValue;
@@ -703,12 +844,13 @@ function JsonTreeNode({
   depth: number;
   openDepth: number;
   filter: string;
+  onHoverPath: (nextPath: string) => void;
 }) {
   const type = jsonTypeOf(value);
   const container = type === 'object' || type === 'array';
   const [open, setOpen] = useState(depth < openDepth);
   const [visible, setVisible] = useState(TREE_CHILD_PAGE);
-  const { copy } = useCopy(path);
+  const { copied, copy } = useCopy(path);
   const label =
     name === null ? null : (
       <>
@@ -720,13 +862,13 @@ function JsonTreeNode({
   if (!container) {
     return (
       <li>
-        <div className="json-tree__row" data-path={path}>
+        <div className="json-tree__row" data-path={path} onMouseEnter={() => onHoverPath(path)}>
           <span className="json-tree__spacer" />
           {label}
           <span className={`json-tree__val json-v--${type}`}>{scalarText(value)}</span>
           <span className="json-tree__type">{type}</span>
           <button type="button" className="json-tree__copy" onClick={copy} aria-label={`Copy path ${path}`}>
-            {path}
+            {copied ? 'Copied' : path}
           </button>
         </div>
       </li>
@@ -739,7 +881,7 @@ function JsonTreeNode({
   const expanded = open || filter.length > 0;
   return (
     <li>
-      <div className="json-tree__row" data-path={path}>
+      <div className="json-tree__row" data-path={path} onMouseEnter={() => onHoverPath(path)}>
         <button
           type="button"
           className="json-tree__twisty"
@@ -756,7 +898,7 @@ function JsonTreeNode({
           {entries.length} {type === 'array' ? (entries.length === 1 ? 'item' : 'items') : entries.length === 1 ? 'key' : 'keys'}
         </span>
         <button type="button" className="json-tree__copy" onClick={copy} aria-label={`Copy path ${path}`}>
-          {path}
+          {copied ? 'Copied' : path}
         </button>
       </div>
       {expanded && shown.length > 0 ? (
@@ -770,6 +912,7 @@ function JsonTreeNode({
               depth={depth + 1}
               openDepth={openDepth}
               filter={filter}
+              onHoverPath={onHoverPath}
             />
           ))}
           {shown.length > visible ? (
@@ -785,7 +928,7 @@ function JsonTreeNode({
   );
 }
 
-function JsonTree({ root }: { root: JsonValue }) {
+function JsonTree({ root, onHoverPath }: { root: JsonValue; onHoverPath: (nextPath: string) => void }) {
   const [filter, setFilter] = useState('');
   // Expand/collapse all remounts the tree with a new default depth.
   const [layout, setLayout] = useState<{ epoch: number; openDepth: number }>({ epoch: 0, openDepth: 2 });
@@ -813,7 +956,15 @@ function JsonTree({ root }: { root: JsonValue }) {
           {needle && !matchesFilter(null, root, needle) ? (
             <li className="json-v--null">No keys or values match “{filter.trim()}”.</li>
           ) : (
-            <JsonTreeNode name={null} value={root} path="$" depth={0} openDepth={layout.openDepth} filter={needle} />
+            <JsonTreeNode
+              name={null}
+              value={root}
+              path="$"
+              depth={0}
+              openDepth={layout.openDepth}
+              filter={needle}
+              onHoverPath={onHoverPath}
+            />
           )}
         </ul>
       </div>
@@ -829,6 +980,7 @@ export function JsonViewer({ content, title }: { content: string; title?: string
     replaceSearchParams(setSearchParams, (prev) => withParam(prev, 'json', next, 'raw'));
   };
   const [wrap, setWrap] = useState(false);
+  const [hoverPath, setHoverPath] = useState('$');
   const parsed = useMemo((): { ok: true; value: JsonValue; formatted: string } | { ok: false; message: string } => {
     try {
       const value = JSON.parse(content) as JsonValue;
@@ -895,7 +1047,11 @@ export function JsonViewer({ content, title }: { content: string; title?: string
       footer={
         <>
           <span>json</span>
-          <span>{lines.length} lines</span>
+          {effectiveMode === 'tree' && parsed.ok ? (
+            <span className="gist-card__breadcrumb">Path: {hoverPath}</span>
+          ) : (
+            <span>{lines.length} lines</span>
+          )}
           <span>{formatBytesShort(bytes)}</span>
         </>
       }
@@ -907,7 +1063,7 @@ export function JsonViewer({ content, title }: { content: string; title?: string
       ) : effectiveMode === 'table' ? (
         <JsonTable root={parsed.value} bytes={bytes} />
       ) : (
-        <JsonTree root={parsed.value} />
+        <JsonTree root={parsed.value} onHoverPath={setHoverPath} />
       )}
     </GistCard>
   );

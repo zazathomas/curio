@@ -155,9 +155,12 @@ function MarkdownBody({ html, slide }: { html: string; slide: boolean }) {
     // from untrusted input.
     decorateCallouts(node);
     decorateDetails(node);
+    if (!slide) {
+      decorateCodeLanguages(node);
+    }
     // CM-6: headings get stable, slugified ids so `/a/:slug#heading` works on Markdown.
     assignHeadingIds(node);
-  }, [html, resolveImage]);
+  }, [html, resolveImage, slide]);
 
   useEffect(() => {
     const node = ref.current;
@@ -277,6 +280,30 @@ export function decorateDetails(container: HTMLElement): void {
   }
   for (const summary of Array.from(container.querySelectorAll('details > summary'))) {
     summary.classList.add('curio-toggle-summary');
+  }
+}
+
+/** Extract a safe display language label from sanitized `language-*` class tokens. */
+export function extractCodeBlockLanguage(classList: Iterable<string>): string {
+  for (const token of classList) {
+    if (token.startsWith('language-') && token.length > 'language-'.length) {
+      return token.slice('language-'.length);
+    }
+  }
+  return 'code';
+}
+
+/**
+ * Tag non-Mermaid fenced code blocks with `data-lang` so Cool Atelier renders a pinned CSS
+ * language header without adding DOM wrappers, classes, or controls inside `.prose` (SEC-8).
+ */
+function decorateCodeLanguages(container: HTMLElement): void {
+  for (const pre of container.querySelectorAll('pre')) {
+    const code = pre.querySelector<HTMLElement>(':scope > code');
+    if (!code) continue;
+    const firstLine = (code.textContent ?? '').trimStart().split('\n')[0]?.trim() ?? '';
+    if (code.hasAttribute('data-mermaid') || MERMAID_DIRECTIVE_RE.test(firstLine)) continue;
+    pre.setAttribute('data-lang', extractCodeBlockLanguage(code.classList));
   }
 }
 
@@ -526,14 +553,14 @@ export function CsvViewer({ content }: { content: string }) {
           <input
             type="search"
             aria-label="Filter rows"
-            placeholder="Filter rows"
+            placeholder="Filter rows…"
             data-testid="csv-filter"
             value={filter}
             onChange={(event) => setFilter(event.target.value)}
-            className="min-w-0 max-w-44 border border-[var(--csv-border)] bg-[var(--color-surface)] px-2 py-0.5 font-mono text-[11px] text-[var(--color-ink)] outline-none"
+            className="min-w-0 max-w-44 rounded border border-[var(--csv-border)] bg-[var(--csv-cell-bg)] px-2.5 py-1 font-sans text-[11.5px] text-[var(--color-ink)] outline-none focus:border-[var(--csv-active-ring)]"
           />
         </span>
-        <span className="csv-sheet__hint">Click to select · Shift+click for a range · right-click to copy a link · the header arrow sorts</span>
+        <span className="csv-sheet__hint">Shift+click for range · right-click to copy link · click header arrow to sort</span>
       </div>
       <div className="csv-sheet__formula" data-print-hide>
         <span className="csv-sheet__cellref" data-testid="csv-cell-ref">{sheetRefLabel(ref)}</span>
@@ -858,10 +885,14 @@ export function readingStats(content: string): { words: number; minutes: number 
 function ReadingMeta({ content }: { content: string }) {
   const { words, minutes } = useMemo(() => readingStats(content), [content]);
   return (
-    <div className="md-paper__meta" data-testid="markdown-reading-meta">
-      {minutes} min read
-      <br />
-      {words.toLocaleString()} {words === 1 ? 'word' : 'words'}
+    <div className="md-paper__meta" data-testid="markdown-reading-meta" data-print-hide>
+      <span>{minutes} min read</span>
+      <span className="md-paper__meta-dot" aria-hidden="true">
+        ·
+      </span>
+      <span>
+        {words.toLocaleString()} {words === 1 ? 'word' : 'words'}
+      </span>
     </div>
   );
 }
@@ -872,11 +903,11 @@ function MarkdownReadOnlySurface({ content }: { content: string }) {
   return (
     <div data-testid="markdown-readonly-viewer" className="md-paper">
       <article ref={containerRef} className="md-paper__page">
+        <ReadingMeta content={content} />
         <MarkdownViewer content={withMathPlaceholders(content)} />
       </article>
       <aside className="md-paper__aside" data-print-hide>
         <DocumentOutline getContainer={getContainer} deps={[content]} />
-        <ReadingMeta content={content} />
       </aside>
     </div>
   );
