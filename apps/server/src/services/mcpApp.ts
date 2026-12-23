@@ -23,6 +23,7 @@
  */
 
 import type { Actor } from '../context.js';
+import { CURIO_VERSION } from '../version.js';
 import type { ArtifactService, ArtifactView } from './artifacts.js';
 import { notFound } from './errors.js';
 
@@ -571,7 +572,7 @@ const PREVIEW_APP_TEMPLATE = `<!doctype html>
     if (connecting || initialized) return;
     connecting = true;
     request('ui/initialize', {
-      appInfo: { name: 'curio-preview', version: '1.0.0' },
+      appInfo: { name: 'curio-preview', version: ${JSON.stringify(CURIO_VERSION)} },
       appCapabilities: { availableDisplayModes: ['inline'] },
       protocolVersion: '${MCP_APP_PROTOCOL_VERSION}'
     }).then(function (result) {

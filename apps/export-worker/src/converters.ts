@@ -1385,7 +1385,7 @@ export function sanitizeSvgForExport(input: string): string {
 
 /** Render a subset of Excalidraw elements to SVG for PNG export (EX-2). */
 export function excalidrawToSvg(content: string, title: string): string {
-  let elements: ExcalidrawElement[] = [];
+  let elements: ExcalidrawElement[];
   try {
     const parsed = JSON.parse(content) as { elements?: ExcalidrawElement[] };
     elements = Array.isArray(parsed.elements) ? parsed.elements.filter((element) => element.isDeleted !== true) : [];

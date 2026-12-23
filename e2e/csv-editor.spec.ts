@@ -1,5 +1,5 @@
 import { expect, test, type Page } from '@playwright/test';
-import { clickArtifactMenuItem, createArtifact, signIn } from './helpers';
+import { createArtifact, signIn } from './helpers';
 
 /**
  * CSV editor/viewer upgrades: clicking an empty grid row materializes it and focuses the cell,
@@ -43,7 +43,7 @@ test('edit mode: every empty row creates the rows above it, focuses the cell, an
     content: 'Name,Minutes\nAda,4\nGrace,12\n',
   });
   await page.goto(`/a/${slug}`);
-  await clickArtifactMenuItem(page, 'enter-edit-mode');
+  await page.getByTestId('enter-edit-mode').click();
   await expect(page.getByTestId('csv-row-count')).toHaveText('2 data rows · 2 columns');
 
   // Empty trailing rows exist and are interactive in edit mode.
@@ -182,7 +182,7 @@ test('columns resize by drag, keyboard and double-click in view and edit modes',
   expect(await hashOf(page)).toBe('');
 
   // The grid editor exposes the same handles and leaves the active cell alone.
-  await clickArtifactMenuItem(page, 'enter-edit-mode');
+  await page.getByTestId('enter-edit-mode').click();
   const firstCell = page.locator('.csv-sheet__edit-input[data-cell-row="1"][data-cell-col="0"]');
   await firstCell.click();
   await expect(page.locator('.csv-sheet__cellref')).toHaveText('A2');

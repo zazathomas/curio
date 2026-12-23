@@ -655,7 +655,7 @@ async function transformHtmlBundle(
       scopes?: Record<string, Record<string, string>>;
       integrity?: Record<string, string>;
     };
-    let parsed: ImportMapShape | null = null;
+    let parsed: ImportMapShape | null;
     try {
       parsed = JSON.parse(body.trim()) as ImportMapShape;
     } catch {
@@ -1003,9 +1003,10 @@ async function mermaidScript(context: RenderContext): Promise<{ head: string[]; 
   const raw = await context.vendor.read('/vendor/mermaid.js');
   if (!raw) return null;
   let source = stripSourceMapComments(raw.toString('utf8'));
-  // The inline module does not need its trailing export list; keep the live API object in scope.
-  source = source.replace(/export\s*\{[^}]*\};?\s*$/,'');
-  const api = /(?:^|[,;])\s*([A-Za-z_$][\w$]*)\s*=\s*\{\s*startOnLoad\s*:/.exec(source);
+  // The inline module does not need its trailing export list; keep the default export in scope.
+  const exportList = /export\s*\{([^}]*)\};?\s*$/.exec(source);
+  const api = /(?:^|,)\s*([A-Za-z_$][\w$]*)\s+as\s+default\s*(?:,|$)/.exec(exportList?.[1] ?? '');
+  if (exportList) source = source.slice(0, exportList.index);
   if (!api?.[1]) {
     throw new ServiceError(503, 'vendor_unavailable', 'The vendored Mermaid bundle has an unexpected shape.', {
       file: 'mermaid.js',
@@ -1018,7 +1019,7 @@ async function mermaidScript(context: RenderContext): Promise<{ head: string[]; 
   try {
     var mermaid = ${apiName};
     var theme = document.documentElement.getAttribute('data-theme') === 'dark' ? 'dark' : 'neutral';
-    mermaid.initialize({ startOnLoad: false, theme: theme, securityLevel: 'strict', htmlLabels: false, flowchart: { htmlLabels: false } });
+    mermaid.initialize({ startOnLoad: false, theme: theme, securityLevel: 'strict' });
     var blocks = Array.from(document.querySelectorAll('[data-mermaid-source]'));
     for (var i = 0; i < blocks.length; i += 1) {
       var block = blocks[i];

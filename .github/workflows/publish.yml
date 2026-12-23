@@ -130,16 +130,14 @@ jobs:
       needs.plan.outputs.needs_verify == 'true'
     uses: ./.github/workflows/ci.yml
 
-  # Native per-architecture builds (no QEMU emulation).
+  # Native per-architecture builds (no QEMU emulation). They run beside `verify` to save time: an
+  # unverified build is only an untagged digest, and nothing is tagged until `verify` succeeds.
   build-image:
     name: Build image (${{ matrix.arch }})
-    needs: [plan, verify]
+    needs: [plan]
     if: >-
-      always() &&
-      needs.plan.result == 'success' &&
       needs.plan.outputs.skip != 'true' &&
-      needs.plan.outputs.needs_build == 'true' &&
-      contains(fromJSON('["success","skipped"]'), needs.verify.result)
+      needs.plan.outputs.needs_build == 'true'
     strategy:
       fail-fast: true
       matrix:
@@ -304,7 +302,9 @@ jobs:
   publish-helm-chart:
     name: Publish Helm chart to GHCR
     needs: [plan, publish-image]
+    # `always()`: a tag that reuses a verified image skips `verify`, which would skip this job too.
     if: >-
+      always() &&
       needs.plan.outputs.skip != 'true' &&
       needs.publish-image.result == 'success' &&
       (

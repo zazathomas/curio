@@ -1,4 +1,4 @@
-import type { ReactNode } from 'react';
+import { useId, type ReactNode } from 'react';
 import * as DropdownMenu from '@radix-ui/react-dropdown-menu';
 import { Check, EllipsisVertical } from 'lucide-react';
 
@@ -34,6 +34,8 @@ export interface ToolbarButtonProps {
   pressed?: boolean;
   disabled?: boolean;
   title?: string;
+  /** Single-key shortcut, exposed to assistive tech while the title carries the hint. */
+  keyshortcut?: string;
   /** Shared action family; defaults to the quiet `btn-soft` secondary. */
   variant?: ToolbarButtonVariant;
 }
@@ -50,6 +52,7 @@ export function ToolbarButton({
   pressed,
   disabled,
   title,
+  keyshortcut,
   variant = 'soft',
 }: ToolbarButtonProps) {
   return (
@@ -58,6 +61,7 @@ export function ToolbarButton({
       onClick={onClick}
       aria-label={label}
       aria-pressed={pressed}
+      aria-keyshortcuts={keyshortcut}
       disabled={disabled}
       title={title ?? label}
       data-testid={testId}
@@ -78,7 +82,7 @@ export function ToolbarButton({
   );
 }
 
-/** The one overflow trigger; both it and the title chevron open the same menu root. */
+/** The one overflow trigger for the workspace action menu. */
 export function ToolbarMenuTrigger({ label, testId }: { label: string; testId: string }) {
   return (
     <DropdownMenu.Trigger asChild>
@@ -93,6 +97,19 @@ export function ToolbarMenuTrigger({ label, testId }: { label: string; testId: s
         <EllipsisVertical aria-hidden="true" />
       </button>
     </DropdownMenu.Trigger>
+  );
+}
+
+/** A named section inside the workspace menu; headings are visible and label the group. */
+export function ToolbarMenuGroup({ label, children }: { label: string; children: ReactNode }) {
+  const headingId = useId();
+  return (
+    <div role="group" aria-labelledby={headingId} className="workspace-menu__group">
+      <div id={headingId} className="workspace-menu__heading">
+        {label}
+      </div>
+      <div className="workspace-menu__section">{children}</div>
+    </div>
   );
 }
 

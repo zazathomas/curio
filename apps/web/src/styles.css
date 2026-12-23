@@ -1356,8 +1356,8 @@ html {
   translate: 3px 3px;
 }
 
-:is(.filecard, .curio-reticle-surface):hover > .curio-reticle,
-:is(.filecard, .curio-reticle-surface):focus-within > .curio-reticle {
+.curio-reticle-surface:hover > .curio-reticle,
+.curio-reticle-surface:focus-within > .curio-reticle {
   opacity: 0.85;
   translate: 0 0;
 }
@@ -1809,5 +1809,88 @@ main:has(> .curio-error-stage) {
 @media (prefers-reduced-motion: reduce) {
   .copy-link-btn {
     transition: none;
+  }
+}
+
+/* Version history table: scroll inside its wrapper on wide screens and become stacked
+   labelled cards on narrow screens so a nine-column row never forces page-level overflow. */
+.history-table-wrap {
+  overflow-x: auto;
+  max-inline-size: 100%;
+  container-type: inline-size;
+}
+
+.history-table {
+  border-collapse: separate;
+  border-spacing: 0;
+}
+
+.history-table thead th {
+  position: sticky;
+  inset-block-start: 0;
+  z-index: 1;
+  background: var(--color-surface-weak);
+}
+
+@container (max-width: 900px) {
+  .history-table {
+    display: block;
+    width: 100%;
+  }
+
+  .history-table thead {
+    /* MANDATORY: hide column headers from layout and screen readers in the stacked layout. */
+    display: none;
+  }
+
+  .history-table tbody,
+  .history-table tr,
+  .history-table td {
+    display: block;
+    width: 100%;
+  }
+
+  .history-table tbody {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    padding: 10px;
+  }
+
+  .history-table tr {
+    border: 1px solid var(--color-line);
+    border-radius: var(--radius-control);
+    background: var(--color-surface);
+    padding: 4px 0;
+  }
+
+  .history-table td {
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 5px 12px;
+    text-align: right;
+    overflow-wrap: anywhere;
+  }
+
+  .history-table td::before {
+    content: attr(data-label) ': ';
+    flex: 0 0 auto;
+    font-family: var(--font-mono);
+    font-size: 11px;
+    letter-spacing: 0.08em;
+    text-transform: uppercase;
+    color: var(--color-muted);
+    text-align: left;
+  }
+
+  .history-table td[colspan] {
+    justify-content: center;
+    text-align: center;
+  }
+
+  .history-table td[colspan]::before {
+    content: none;
   }
 }

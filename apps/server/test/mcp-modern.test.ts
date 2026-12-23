@@ -27,6 +27,7 @@ import { hashToken } from '../src/services/crypto.js';
 import type { ApiToken } from '../src/db/types.js';
 import { MCP_APP_MIME_TYPE, MCP_APP_RESOURCE_URI } from '../src/services/mcpApp.js';
 import { MAX_BOUNDED_RESPONSE_BYTES } from '../src/services/boundedReads.js';
+import { CURIO_VERSION } from '../src/version.js';
 import { MCP_INSTRUCTIONS, MCP_METRICS } from '../src/routes/mcp.js';
 
 const MODERN_VERSION = '2026-07-28';
@@ -308,7 +309,7 @@ describe('modern era negotiation and discovery', () => {
     expect(discover?.capabilities?.resources).toHaveProperty('subscribe', true);
     expect(discover?.capabilities?.resources).not.toHaveProperty('listChanged');
     expect(discover?.instructions).toBe(MCP_INSTRUCTIONS);
-    expect(auto.client.getServerVersion()).toEqual({ name: 'curio', version: '1.0.0' });
+    expect(auto.client.getServerVersion()).toEqual({ name: 'curio', version: CURIO_VERSION });
 
     const pinned = await connectModern(harness, token.token, {
       name: 'pinned-client',

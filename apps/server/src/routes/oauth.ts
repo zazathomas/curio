@@ -69,6 +69,11 @@ function oauthErrorResponse(c: Context<AppEnv>, error: unknown): Response {
   throw error;
 }
 
+const DEVICE_DECISIONS = [
+  { label: 'Approve device', value: 'approve' },
+  { label: 'Deny', value: 'deny' },
+];
+
 function consentPage(input: {
   title: string;
   description: string;
@@ -96,14 +101,14 @@ function consentPage(input: {
   p{font-size:.9rem;color:#4b5563;line-height:1.5}
   button{font:inherit;padding:.55rem 1rem;border-radius:.6rem;border:1px solid #d1d5db;background:#fff;cursor:pointer;margin-right:.5rem}
   button:first-of-type{background:#111827;color:#fff;border-color:#111827}
-  input[type=text]{font:inherit;width:100%;padding:.55rem .7rem;border:1px solid #d1d5db;border-radius:.6rem;margin:.5rem 0 1rem}
+  input[type=text]{box-sizing:border-box;font:inherit;width:100%;padding:.55rem .7rem;border:1px solid #d1d5db;border-radius:.6rem;margin:.5rem 0 1rem}
   code{background:#f3f4f6;padding:.1rem .35rem;border-radius:.3rem}
 </style></head>
 <body><main>
 <h1>${escapeHtml(input.title)}</h1>
 <p>${input.description}</p>
-${input.extraFields ?? ''}
 <form method="POST" action="${escapeHtml(input.action)}">
+${input.extraFields ?? ''}
 ${hidden}
 ${buttons}
 </form>
@@ -493,10 +498,7 @@ export function oauthRoutes(deps: OAuthRouteDeps): Hono<AppEnv> {
           'Enter the code shown in your terminal to sign that device in. Only approve codes you requested.',
         action: '/device',
         hidden: {},
-        decisions: [
-          { label: 'Approve device', value: 'approve' },
-          { label: 'Deny', value: 'deny' },
-        ],
+        decisions: DEVICE_DECISIONS,
         extraFields: `<label for="user_code">Code</label><input id="user_code" name="user_code" type="text" value="${escapeHtml(userCode)}" autocomplete="one-time-code" required>`,
       }),
     );
@@ -536,7 +538,7 @@ export function oauthRoutes(deps: OAuthRouteDeps): Hono<AppEnv> {
             description: escapeHtml(error.message),
             action: '/device',
             hidden: {},
-            decisions: [],
+            decisions: DEVICE_DECISIONS,
             extraFields: '<label for="user_code">Code</label><input id="user_code" name="user_code" type="text" required>',
           }),
           error.status as 400,

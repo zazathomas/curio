@@ -7,7 +7,7 @@
 
 import {
   ABSOLUTE_MAX_VERSIONS_PER_ARTIFACT,
-  DEFAULT_MAX_VERSIONS_PER_ARTIFACT,
+  resolveVersionLimit,
 } from '@curio/shared';
 import type { Repo } from '../../db/repo.js';
 import type { Artifact } from '../../db/types.js';
@@ -16,15 +16,12 @@ import type { PolicyValues } from '../policy.js';
 
 /**
  * Resolve the effective per-artifact version cap:
- * - Defaults to 10 (or operator policy override if set > 0)
+ * - Defaults to DEFAULT_MAX_VERSIONS_PER_ARTIFACT (or operator policy override if set > 0)
  * - Artifact-level `max_versions` overrides the default (lower or higher)
- * - Absolute ceiling is 20 versions per artifact.
+ * - Absolute ceiling is ABSOLUTE_MAX_VERSIONS_PER_ARTIFACT versions per artifact.
  */
 export function effectiveVersionLimit(artifact: Artifact, policy: PolicyValues): number {
-  const base =
-    artifact.maxVersions ??
-    (policy.MAX_VERSIONS_PER_ARTIFACT > 0 ? policy.MAX_VERSIONS_PER_ARTIFACT : DEFAULT_MAX_VERSIONS_PER_ARTIFACT);
-  return Math.min(Math.max(1, base), ABSOLUTE_MAX_VERSIONS_PER_ARTIFACT);
+  return resolveVersionLimit(artifact.maxVersions, policy.MAX_VERSIONS_PER_ARTIFACT);
 }
 
 /**
@@ -49,31 +46,18 @@ export async function assertVersionBudget(
 
 /**
  * Prune older non-current versions down to the effective version cap after a rolling
- * commit succeeds. Running post-commit guarantees a losing CAS race never deletes history
- * and handles `effectiveLimit === 1` cleanly since the newly committed version is now live.
+ * commit succeeds. The selection and deletion run in one locked transaction (see
+ * `Repo.pruneVersionsToLimit`), so a concurrent publish or a version that becomes protected
+ * cannot be lost, and a legal hold placed before the transaction wins and skips deletion.
  */
 export async function pruneRollingVersions(
   repo: Repo,
   artifact: Artifact,
-  currentVersion: number,
   policy: PolicyValues,
 ): Promise<void> {
-  const limit = effectiveVersionLimit(artifact, policy);
-  const versions = await repo.listVersionMetadata(artifact.id);
-  if (versions.length <= limit) return;
-  // Never prune the newly committed live version; prefer oldest "Data refresh..." version, else oldest non-current.
-  const candidates = versions
-    .filter((v) => v.version !== currentVersion)
-    .sort((a, b) => a.version - b.version);
-  let remaining = versions.length;
-  while (remaining > limit && candidates.length > 0) {
-    const refreshIndex = candidates.findIndex((v) => v.changeNote?.startsWith('Data refresh') ?? false);
-    const target = refreshIndex >= 0 ? candidates.splice(refreshIndex, 1)[0]! : candidates.shift()!;
-    const deleted = await repo.deleteVersion(artifact.id, target.version);
-    if (deleted) {
-      remaining -= 1;
-      // Browser-check findings are version-keyed: they go with the pruned version.
-      await repo.deleteCheckRunsForVersions(artifact.id, [target.version]);
-    }
+  const outcome = await repo.pruneVersionsToLimit(artifact.id, policy.MAX_VERSIONS_PER_ARTIFACT);
+  if (outcome.deleted.length > 0) {
+    // Browser-check findings are version-keyed: they go with the pruned versions.
+    await repo.deleteCheckRunsForVersions(artifact.id, outcome.deleted);
   }
 }

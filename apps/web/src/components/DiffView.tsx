@@ -129,7 +129,7 @@ export function DiffView({ unified, view = 'unified', file, variant = 'table' }:
   }
 
   return (
-    <div className="border border-[var(--color-line)] bg-[var(--color-surface)]">
+    <div className="min-w-0 max-w-full overflow-x-auto border border-[var(--color-line)] bg-[var(--color-surface)]">
       <div className="flex flex-wrap items-center gap-2 border-b border-[var(--color-line)] p-2 text-sm">
         {file ? <code className="font-mono text-xs text-[var(--color-muted)]">{file}</code> : null}
         <div className="ml-auto flex gap-1" role="group" aria-label="Diff view mode">

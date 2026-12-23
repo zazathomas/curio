@@ -353,7 +353,7 @@ describe('thread context selection (buildThreadContext) & system prompt', () => 
     expect(fresh).toContain('(no thread messages)');
     // The per-turn prompt no longer repeats the operating rules that live in the system prompt.
     expect(fresh).not.toContain('If the user is chatting or asking a question');
-    expect(fresh).toContain('Reply target: curio_comment(artifact: "doc", parent_id: "c-9")');
+    expect(fresh).toContain('Reply target: curio_comment_add(artifact: "doc", body: "<your reply>", parent_id: "c-9")');
 
     const resumed = buildSafeCommentPrompt({ ...base, thread: [], resumedSession: true });
     expect(resumed).toContain('New thread messages since your last reply:');

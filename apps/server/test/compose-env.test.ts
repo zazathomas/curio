@@ -344,3 +344,18 @@ describe('Compose optional keys across stacks', () => {
     );
   });
 });
+
+describe('Compose queue volumes', () => {
+  it('mounts only directories the image creates for the non-root workers', () => {
+    const setup = /RUN mkdir -p (.+) && chown 1000:1000 (.+)/.exec(readFileSync(new URL('Dockerfile', ROOT), 'utf8'));
+    const created = new Set(setup?.[1]?.split(' '));
+    const owned = new Set(setup?.[2]?.trim().split(' '));
+    for (const file of COMPOSE_FILES) {
+      const mounts = [...readFileSync(new URL(file, ROOT), 'utf8').matchAll(/- curio-[a-z-]+-queue:(\/data\/[a-z-]+)/g)];
+      assert.ok(mounts.length > 0, `${file} mounts no queue volume`);
+      for (const [, path = ''] of mounts) {
+        assert.ok(created.has(path) && owned.has(path), `${file} mounts ${path}, which the Dockerfile must create and own as uid 1000`);
+      }
+    }
+  });
+});

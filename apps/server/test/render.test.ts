@@ -66,8 +66,8 @@ describe('render documents (RD-2 fallback vs RENDER_ORIGIN)', () => {
     // The document must carry the offline import map, Tailwind runtime, bridge runtime,
     // and a meta CSP for the opaque origin.
     expect(doc.html).toContain('<script type="importmap">');
-    expect(doc.html).toContain('/vendor/react-stack.js');
-    expect(doc.html).toContain('/vendor/tailwind-browser.js');
+    expect(doc.html).toMatch(/\/vendor\/(?:[0-9a-f]{16}\/)?react-stack\.js/);
+    expect(doc.html).toMatch(/\/vendor\/(?:[0-9a-f]{16}\/)?tailwind-browser\.js/);
     expect(doc.html).toContain('curio:init');
     // The bridge announces itself over the MessageChannel port, not just via a local event,
     // so the parent frame's "Connecting sandbox…" badge can flip to connected (RD-6).
@@ -271,11 +271,11 @@ describe('vendored library subresource integrity (RD-4)', () => {
         expect(res.status).toBe(200);
         const html = (res.body as { html: string }).html;
 
-        expect(html).toContain(`<script defer src="http://localhost:3000/vendor/tailwind-browser.js" integrity="${TAILWIND_SRI}" crossorigin="anonymous"></script>`);
+        expect(html).toContain(`<script defer src="http://localhost:3000/vendor/b6db6db6db6db6db/tailwind-browser.js" integrity="${TAILWIND_SRI}" crossorigin="anonymous"></script>`);
         // Import map integrity dictionary keys are the resolved absolute URLs (HTML spec).
         expect(html).toContain('"integrity"');
-        expect(html).toContain(`"http://localhost:3000/vendor/react-stack.js":"${REACT_SRI}"`);
-        expect(html).toContain('"http://localhost:3000/vendor/react-stack.js"');
+        expect(html).toContain(`"http://localhost:3000/vendor/aebaebaebaebaeba/react-stack.js":"${REACT_SRI}"`);
+        expect(html).toContain('"http://localhost:3000/vendor/aebaebaebaebaeba/react-stack.js"');
       },
     );
   });
@@ -327,7 +327,7 @@ describe('vendored library subresource integrity (RD-4)', () => {
         });
         const plainHtml = (plainRes.body as { html: string }).html;
         expect(plainHtml).not.toContain('globalThis.__curioReact');
-        expect(plainHtml).not.toContain('/vendor/xyflow.css');
+        expect(plainHtml).not.toContain('/xyflow.css');
         expect(plainHtml).not.toContain('rel="modulepreload"');
 
         const reactSlug = await createArtifact(harness, cookie, {
@@ -340,9 +340,9 @@ describe('vendored library subresource integrity (RD-4)', () => {
         });
         const reactHtml = (reactRes.body as { html: string }).html;
         expect(reactHtml).toContain('globalThis.__curioReact = __reactNs;');
-        expect(reactHtml).toContain('<link rel="modulepreload" href="http://localhost:3000/vendor/react-stack.js"');
+        expect(reactHtml).toContain('<link rel="modulepreload" href="http://localhost:3000/vendor/aebaebaebaebaeba/react-stack.js"');
         expect(reactHtml).toMatch(/<link rel="modulepreload" href="http:\/\/localhost:3000\/api\/v1\/render\/[^"]+\/app\.js"/);
-        expect(reactHtml).not.toContain('/vendor/xyflow.css');
+        expect(reactHtml).not.toContain('/xyflow.css');
 
         const flowSlug = await createArtifact(harness, cookie, {
           title: 'Flow App',
@@ -352,7 +352,7 @@ describe('vendored library subresource integrity (RD-4)', () => {
         const flowRes = await jsonRequest(harness.app, `/api/v1/artifacts/${flowSlug}/render-doc`, {
           headers: { cookie: `curio_session=${cookie}` },
         });
-        expect((flowRes.body as { html: string }).html).toContain('/vendor/xyflow.css');
+        expect((flowRes.body as { html: string }).html).toContain('/vendor/c71c71c71c71c71c/xyflow.css');
       },
     );
   });
@@ -386,13 +386,13 @@ describe('vendored library subresource integrity (RD-4)', () => {
         });
         const html = (res.body as { html: string }).html;
         expect(html).toContain(
-          `<link rel="modulepreload" href="http://localhost:3000/vendor/recharts.js" integrity="${RECHARTS_SRI}" crossorigin="anonymous">`,
+          `<link rel="modulepreload" href="http://localhost:3000/vendor/aebaebaebaebaeba/recharts.js" integrity="${RECHARTS_SRI}" crossorigin="anonymous">`,
         );
         expect(html).toContain(
-          `<link rel="modulepreload" href="http://localhost:3000/vendor/lucide-react.js" integrity="${LUCIDE_SRI}" crossorigin="anonymous">`,
+          `<link rel="modulepreload" href="http://localhost:3000/vendor/9659659659659659/lucide-react.js" integrity="${LUCIDE_SRI}" crossorigin="anonymous">`,
         );
         expect(html).toContain(
-          `<script defer src="http://localhost:3000/vendor/tailwind-browser.js" integrity="${TAILWIND_SRI}" crossorigin="anonymous"></script>`,
+          `<script defer src="http://localhost:3000/vendor/b6db6db6db6db6db/tailwind-browser.js" integrity="${TAILWIND_SRI}" crossorigin="anonymous"></script>`,
         );
 
         const loaded = await harness.repo.findArtifactBySlug(slug);

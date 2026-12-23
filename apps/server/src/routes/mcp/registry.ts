@@ -6,7 +6,10 @@
  */
 
 import {
+  ABSOLUTE_MAX_VERSIONS_PER_ARTIFACT,
   BUNDLE_ENTRYPOINTS,
+  DEFAULT_MAX_VERSIONS_PER_ARTIFACT,
+  DEFAULT_VERSIONS_PAGE_LIMIT,
   GOVERNANCE_TOOLS,
   IDEMPOTENCY_KEY_MAX_LENGTH,
   INSPECTABLE_MIME_TYPES,
@@ -25,6 +28,8 @@ import {
   PHASE1_TOOLS,
   PHASE4_TOOLS,
   PHASE5_TOOLS,
+  SHORT_ARTIFACT_TYPES,
+  SHORT_ARTIFACT_TYPE_NAMES,
   SUPPORTED_MIME_TYPES,
   TOOL_ANNOTATIONS,
   TOOL_SCOPES,
@@ -41,7 +46,7 @@ import { MCP_APP_RESOURCE_URI } from '../../services/mcpApp.js';
 import type { McpTextToolResult, McpToolName } from './contracts.js';
 import { failure } from './results.js';
 import { slugFrom } from './uri.js';
-import { CURIO_GET_DISCOVERY_SCHEMA } from './tools/curioGet.js';
+import { CURIO_GET_DISCOVERY_SCHEMA, CURIO_GET_LEGACY_ALIASES } from './tools/curioGet.js';
 
 /** Scope and annotation tables come from `@curio/shared` so every consumer sees the same 25 tools. */
 export const MCP_TOOL_SCOPES: Record<McpToolName, Scope | null> = TOOL_SCOPES;
@@ -209,9 +214,21 @@ const ARTIFACT_TYPE_HINTS: Record<ArtifactMime, string> = {
   [MIME.BOARD]: 'task board JSON with version, columns, cards',
 };
 
+/** Accepted MCP artifact type enum values: every canonical MIME type plus the short names. */
+const ARTIFACT_TYPE_VALUES = [...SUPPORTED_MIME_TYPES, ...SHORT_ARTIFACT_TYPE_NAMES];
+
+function typeValuesFor(mimes: readonly string[]): string[] {
+  return [
+    ...mimes,
+    ...Object.entries(SHORT_ARTIFACT_TYPES)
+      .filter(([, mime]) => (mimes as readonly string[]).includes(mime))
+      .map(([name]) => name),
+  ];
+}
+
 const ARTIFACT_TYPES_DESCRIPTION = `Supported types: ${SUPPORTED_MIME_TYPES.map(
   (type) => `${type} (${ARTIFACT_TYPE_HINTS[type]})`,
-).join(', ')}.`;
+).join(', ')}. Short names accepted: ${SHORT_ARTIFACT_TYPE_NAMES.join(', ')}.`;
 
 export const TOOL_SCHEMAS: Partial<Record<McpToolName, { description: string; inputSchema: Record<string, unknown> }>> = {
   curio_create: {
@@ -224,7 +241,7 @@ export const TOOL_SCHEMAS: Partial<Record<McpToolName, { description: string; in
         title: { type: 'string', description: 'Short human-readable title.' },
         type: {
           type: 'string',
-          enum: [...SUPPORTED_MIME_TYPES],
+          enum: ARTIFACT_TYPE_VALUES,
           description: ARTIFACT_TYPES_DESCRIPTION,
         },
         content: { type: 'string', description: 'Single-file content. Mutually exclusive with files.' },
@@ -291,6 +308,7 @@ export const TOOL_SCHEMAS: Partial<Record<McpToolName, { description: string; in
           items: {
             type: 'object',
             required: ['search', 'replace'],
+            additionalProperties: false,
             properties: {
               file: { type: 'string', description: 'Bundle file to edit (required for multi-file artifacts).' },
               search: { type: 'string' },
@@ -348,7 +366,11 @@ export const TOOL_SCHEMAS: Partial<Record<McpToolName, { description: string; in
           default: 'mine',
         },
         query: { type: 'string' },
-        type: { type: 'string' },
+        type: {
+          type: 'string',
+          enum: ARTIFACT_TYPE_VALUES,
+          description: 'Filter by artifact type (canonical MIME type or short name).',
+        },
         folder_id: { type: 'string', description: 'Required when scope is "folder".' },
         tag: { type: 'string' },
         category: { type: 'string', description: 'Template category filter when scope is "templates".' },
@@ -359,8 +381,22 @@ export const TOOL_SCHEMAS: Partial<Record<McpToolName, { description: string; in
     },
   },
   curio_versions: {
-    description: 'List version metadata (number, author, client, session, time, note, sha256, size).',
-    inputSchema: { type: 'object', required: ['artifact'], properties: { artifact: ARTIFACT_PROP } },
+    description:
+      'List retained version metadata (number, author, client, session, time, note, sha256, size), newest first. Never includes version bodies. Returns at most limit rows (default 25, max 100) and reports total_versions and more_available when older retained versions were omitted.',
+    inputSchema: {
+      type: 'object',
+      required: ['artifact'],
+      properties: {
+        artifact: ARTIFACT_PROP,
+        limit: {
+          type: 'integer',
+          minimum: 1,
+          maximum: ABSOLUTE_MAX_VERSIONS_PER_ARTIFACT,
+          default: DEFAULT_VERSIONS_PAGE_LIMIT,
+          description: `Number of versions to return, newest first (1-${ABSOLUTE_MAX_VERSIONS_PER_ARTIFACT}, default ${DEFAULT_VERSIONS_PAGE_LIMIT}).`,
+        },
+      },
+    },
   },
   curio_delete: {
     description: 'Delete an artifact (owner only). Destructive: creates a pending confirmation when others have access.',
@@ -783,12 +819,12 @@ export const TOOL_SCHEMAS: Partial<Record<McpToolName, { description: string; in
             },
             strictObject({
               kind: { type: 'string', const: 'draft' },
-              type: { type: 'string', enum: INSPECTABLE_MIME_TYPES },
+              type: { type: 'string', enum: typeValuesFor(INSPECTABLE_MIME_TYPES) },
               content: { type: 'string', minLength: 1, maxLength: MAX_INSPECT_SOURCE_BYTES },
             }),
             ...INSPECTABLE_MIME_TYPES.filter(isBundleCapable).map((mime) => strictObject({
               kind: { type: 'string', const: 'draft' },
-              type: { type: 'string', const: mime },
+              type: { type: 'string', enum: typeValuesFor([mime]) },
               files: {
                 type: 'object', maxProperties: MAX_INSPECT_FILES,
                 propertyNames: { minLength: 1, maxLength: 512 },
@@ -878,19 +914,51 @@ export const TOOL_SCHEMAS: Partial<Record<McpToolName, { description: string; in
           description: 'Disable or enable forking of this artifact.',
         },
         max_versions: {
-          anyOf: [{ type: 'integer', minimum: 1, maximum: 20 }, { type: 'null' }],
-          description:
-            'Rolling version retention window (1-20, or null to reset to default 5). Lowering below existing versions requires truncate: true.',
+          anyOf: [
+            { type: 'integer', minimum: 1, maximum: ABSOLUTE_MAX_VERSIONS_PER_ARTIFACT },
+            { type: 'null' },
+          ],
+          description: `Rolling version retention window (1-${ABSOLUTE_MAX_VERSIONS_PER_ARTIFACT}, or null to reset to default ${DEFAULT_MAX_VERSIONS_PER_ARTIFACT}). Lowering below existing versions requires truncate: true; legal hold blocks deleting versions.`,
         },
         truncate: {
           type: 'boolean',
           description:
             'Set to true when lowering max_versions below the currently stored version count to confirm pruning older versions.',
         },
+        expected_versions: {
+          type: 'array',
+          items: { type: 'integer', minimum: 1 },
+          description:
+            'Optional list of version numbers returned by a prior truncation_required response. The confirmed call deletes only those versions; if the selection changed, it answers 409 truncation_required again.',
+        },
       },
     },
   },
 };
+
+/** Patch hunk keys accepted by `curio_patch` and `curio_propose` items. */
+export const PATCH_HUNK_ARGUMENTS = ['file', 'search', 'replace'] as const;
+
+/**
+ * Runtime-only argument names accepted by handlers even though discovery does not list
+ * them: `curio_get`'s legacy aliases, `curio_create`'s optional governance/expiry fields, and
+ * the browser-only `agent_proposal_lock` flag that still returns 403 over MCP.
+ */
+export const TOOL_EXTRA_ARGUMENTS: Partial<Record<McpToolName, readonly string[]>> = {
+  curio_get: Object.keys(CURIO_GET_LEGACY_ALIASES),
+  curio_create: ['max_versions', 'expires_in_hours', 'expires_at'],
+  curio_set_governance: ['agent_proposal_lock'],
+};
+
+/** Argument names listed in `tools/list`; the only ones errors should recommend. */
+export function advertisedToolArguments(tool: McpToolName): string[] {
+  const properties = TOOL_SCHEMAS[tool]?.inputSchema.properties as Record<string, unknown> | undefined;
+  return Object.keys(properties ?? {});
+}
+
+export function acceptedToolArguments(tool: McpToolName): string[] {
+  return [...new Set([...advertisedToolArguments(tool), ...(TOOL_EXTRA_ARGUMENTS[tool] ?? [])])];
+}
 
 export interface ToolSchema {
   description: string;

@@ -96,6 +96,15 @@
   pointer-events: none;
 }
 
+/* The same desktop viewport as the live frame, already drawn: full card width, cropped below. */
+.live-thumb__picture {
+  position: absolute;
+  inset: 0 0 auto;
+  display: block;
+  width: 100%;
+  height: auto;
+}
+
 .live-thumb__app-placeholder {
   position: absolute;
   inset: 0;

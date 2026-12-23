@@ -65,7 +65,7 @@ function SkillInstructions({ host }: { host: Host }) {
     <p>Open <External to="chatgptPlugins">ChatGPT Plugins</External> → Skills → Add → Upload from your computer. Choose <code>SKILL.md</code> or <code>curio.zip</code> if the picker accepts it. After scanning, check Installed. Alternatively, use <External to="chatgptEditor">Create with editor</External> and copy the name, description and instructions from SKILL.md. <External to="chatgptSkillsHelp">Skill permissions</External> are separate from MCP access.</p>
   );
   const command = skillCommand(host);
-  if (!command) return <p>If your host supports Agent Skills, import the archive or extract its curio folder into the host’s skills directory. MCP alone does not install skills.</p>;
+  if (!command) return <p>No verified skills CLI command is listed for this host. If it supports Agent Skills, import the archive or extract its curio folder into the host’s skills directory. MCP alone does not install skills.</p>;
   return (
     <>
       <Snippet label="Install from GitHub" value={command} />
@@ -122,10 +122,10 @@ export function AgentSetup({ base, email, userId }: { base: string; email: strin
         {HOST_GROUPS.map(({ label, hosts }) => (
           <div key={label} className="min-w-0">
             <div className="mb-1 text-xs text-[var(--color-muted)]">{label}</div>
-            <div className={`grid grid-cols-2 gap-1 ${hosts.length === 4 ? '' : 'xl:grid-cols-1'}`}>
+            <div className={`grid grid-cols-2 gap-1 ${hosts.length === 2 ? 'xl:grid-cols-1' : ''}`}>
               {hosts.map((name) => (
-                <label key={name} className="flex cursor-pointer items-center gap-2 border border-[var(--color-line)] p-2 font-medium transition-colors duration-150 has-[:checked]:border-[var(--color-primary)] has-[:checked]:bg-[var(--color-tint)] has-[:checked]:text-[var(--color-ink)]">
-                  <input type="radio" name={groupId} value={name} checked={name === host} onChange={() => {
+                <label key={name} className="flex min-h-11 min-w-0 cursor-pointer items-center gap-2 border border-[var(--color-line)] p-2 font-medium leading-snug transition-colors duration-150 has-[:checked]:border-[var(--color-primary)] has-[:checked]:bg-[var(--color-tint)] has-[:checked]:text-[var(--color-ink)]">
+                  <input type="radio" name={groupId} value={name} checked={name === host} className="shrink-0" onChange={() => {
                     setHost(name);
                     try { localStorage.setItem(key, name); } catch { /* In-memory only. */ }
                   }} />
@@ -149,7 +149,7 @@ export function AgentSetup({ base, email, userId }: { base: string; email: strin
         {!web ? (
           <details>
             <summary className={`cursor-pointer ${link}`}>Having trouble connecting?</summary>
-            <p>Check the account, URL and tool permissions. For CLI diagnostics, run these commands from a built Curio checkout (after pnpm install and pnpm build). The published 1.0.0 package lacks this doctor command. Doctor checks its own credentials, not your host’s saved OAuth session.</p>
+            <p>Check the account, URL and tool permissions. For CLI diagnostics, run these commands (Node.js required). Doctor checks its own credentials, not your host’s saved OAuth session.</p>
             <Snippet label="CLI sign-in (skip if using CURIO_TOKEN)" value={setup.login} />
             <Snippet label="Run diagnostics" value={setup.doctor} />
           </details>

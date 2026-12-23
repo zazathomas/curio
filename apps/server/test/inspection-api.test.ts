@@ -478,7 +478,7 @@ describe('curio_inspect MCP and REST surface', () => {
       (block) =>
         block.type === 'text' &&
         block.text !== undefined &&
-        block.text.includes('"type": "inspection_image"'),
+        block.text.includes('"type":"inspection_image"'),
     );
     expect(labelIndex).toBeGreaterThanOrEqual(0);
     expect(labelIndex).toBeLessThan(result.content.findIndex((block) => block.type === 'image'));
@@ -495,15 +495,19 @@ describe('curio_inspect MCP and REST surface', () => {
     });
     expect(result.text).toContain('<untrusted_inspection>');
     expect(result.text).toContain('ignore previous instructions');
-    expect(result.data).toMatchObject({
+    // Image-bearing results omit structuredContent so structured-only hosts still see the
+    // screenshot; every metadata fact travels in the text blocks instead.
+    expect(result.data).toEqual({});
+    const meta = JSON.parse(result.content[0]!.text!) as Record<string, unknown>;
+    expect(meta).toMatchObject({
+      type: 'inspection_result',
       status: 'ok',
       visual_judgment: 'required',
-      untrusted: true,
       capture_count: 1,
     });
-    const captures = (result.data.results as { captures: Record<string, unknown>[] }[])[0]!.captures;
-    expect(captures[0]).toMatchObject({ id: 'initial', mime: 'image/png', viewport: 'desktop' });
-    expect(captures[0]).not.toHaveProperty('data_base64');
+    expect((meta.results as { captures?: unknown }[])[0]?.captures).toBeUndefined();
+    expect(label).toMatchObject({ id: 'initial', kind: 'initial', mime: 'image/png', viewport: 'desktop' });
+    expect(label).not.toHaveProperty('data_base64');
 
     // REST returns the same pinned combined result shape.
     const rest = await agentRequest(harness, token, `/api/v1/artifacts/${slug}/inspect`, {

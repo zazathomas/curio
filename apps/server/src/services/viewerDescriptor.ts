@@ -99,7 +99,7 @@ export async function loadThumbnailRenderDocs(
       });
       result.set(item.slug, {
         mode: 'origin',
-        src: `${deps.config.renderOrigin}/r/${item.slug}/v/${item.currentVersion}/${token}/`,
+        src: `${deps.config.renderOrigin}/r/${item.slug}/v/${item.currentVersion}/${token}/?thumbnail=1`,
         version: item.currentVersion,
         capabilities: [],
         type: item.type,

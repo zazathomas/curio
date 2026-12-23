@@ -23,13 +23,14 @@ const INITIAL_BOARD = {
 };
 
 describe('Task board resilience (rolling versions + 3-way card merge)', () => {
-  it('rolls past the 5-version default cap without deadlocking and merges concurrent disjoint card edits', async () => {
+  it('rolls past an explicit 5-version cap without deadlocking and merges concurrent disjoint card edits', async () => {
     harness = await createHarness();
     const owner = await signIn(harness, 'board-res@example.com');
     const created = await createArtifact(harness, owner, {
       title: 'Agent Queue',
       type: 'application/vnd.curio.board+json',
       content: JSON.stringify(INITIAL_BOARD, null, 2),
+      max_versions: 5,
     });
 
     // 1. Disjoint concurrent updates on v1: writer A moves c1 -> in_review, writer B moves c2 -> done (both based on v1).
@@ -148,7 +149,7 @@ describe('Task board resilience (rolling versions + 3-way card merge)', () => {
     expect(conflictPatch.status).toBe(409);
   });
 
-  it('handles max_versions = 1 without deadlocking, supports restore() at cap 5, and short-circuits no-op updates', async () => {
+  it('handles max_versions = 1 without deadlocking, supports restore() at an explicit cap 5, and short-circuits no-op updates', async () => {
     harness = await createHarness();
     const owner = await signIn(harness, 'board-cap1@example.com');
 
@@ -199,11 +200,12 @@ describe('Task board resilience (rolling versions + 3-way card merge)', () => {
     expect((noopPut.body as { version: number }).version).toBe(3);
     expect((await harness.repo.listVersionMetadata(singleCap.id)).map((v) => v.version)).toEqual([3]);
 
-    // 3. restore() on a board at default cap 5 rolls cleanly instead of throwing 422.
+    // 3. restore() on a board at an explicit cap 5 rolls cleanly instead of throwing 422.
     const cap5 = await createArtifact(harness, owner, {
       title: 'Restore At Cap 5',
       type: 'application/vnd.curio.board+json',
       content: JSON.stringify(INITIAL_BOARD, null, 2),
+      max_versions: 5,
     });
     let doc = INITIAL_BOARD;
     for (let v = 1; v < 5; v += 1) {

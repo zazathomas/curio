@@ -119,9 +119,10 @@ test.describe('error pages in the browser', () => {
       title: 'Retention window notes',
       type: 'text/markdown',
       content: '# Version 1\n\nFIRST-CONTENT\n',
+      max_versions: 5,
     });
 
-    // Publishing six more versions pushes v1 out of the default five-version window.
+    // Publishing six more versions pushes v1 out of this artifact's five-version window.
     for (let parent = 1; parent <= 6; parent += 1) {
       const response = await context.request.put(`/api/v1/artifacts/${artifact.slug}`, {
         headers: { origin: APP_ORIGIN },
@@ -141,7 +142,7 @@ test.describe('error pages in the browser', () => {
     await expect(expired).toHaveAttribute('role', 'region');
     await expect(expired.getByRole('heading', { level: 1, name: 'Version 1 is no longer available' })).toBeVisible();
     await expect(expired).toContainText(
-      'Curio keeps the 5 most recent versions of this artifact. Version 1 has been removed. The current version is v7.',
+      'Curio keeps up to 5 versions of this artifact. Version 1 has been removed. The current version is v7.',
     );
     await expect(expired).not.toContainText('Retention window notes');
     await expect(page.getByTestId('curio-error-page')).toHaveCount(0);

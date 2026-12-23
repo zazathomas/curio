@@ -203,14 +203,14 @@ describe('P2-6: code artifact language check', () => {
 });
 
 describe('P1-6: deduplicate no-op writes across all artifact types in update() and restore()', () => {
-  it('short-circuits identical update() across markdown and bundles even at the 5-version cap', async () => {
+  it('short-circuits identical update() across markdown and bundles even at an explicit 5-version cap', async () => {
     harness = await createHarness({ env: { OPERATOR_EMAILS: 'ops@example.com' } });
     const ops = await signIn(harness, 'ops@example.com');
     const owner = await signIn(harness, 'noop-update@example.com');
 
-    // Markdown artifact pushed all the way to the default 5-version cap, then placed under
+    // Markdown artifact pushed all the way to an explicit 5-version cap, then placed under
     // legal hold so the cap is enforced strictly instead of rolling old versions forward.
-    const md = await createArtifact(harness, owner, { type: 'text/markdown', content: '# v1\n' });
+    const md = await createArtifact(harness, owner, { type: 'text/markdown', content: '# v1\n', max_versions: 5 });
     for (let v = 1; v < 5; v += 1) {
       const bump = await webRequest(harness, owner, `/api/v1/artifacts/${md.slug}`, {
         method: 'PUT',
@@ -263,9 +263,9 @@ describe('P1-6: deduplicate no-op writes across all artifact types in update() a
   it('short-circuits restore() to currentVersion or identical historical version without minting a version', async () => {
     harness = await createHarness();
     const owner = await signIn(harness, 'noop-restore@example.com');
-    const md = await createArtifact(harness, owner, { type: 'text/markdown', content: '# same\n' });
+    const md = await createArtifact(harness, owner, { type: 'text/markdown', content: '# same\n', max_versions: 5 });
 
-    // v2 changes content; v3 matches v1 content again; v4 & v5 reach the 5-version cap.
+    // v2 changes content; v3 matches v1 content again; v4 & v5 reach the explicit 5-version cap.
     await webRequest(harness, owner, `/api/v1/artifacts/${md.slug}`, {
       method: 'PUT',
       body: { parent_version: 1, content: '# different\n' },

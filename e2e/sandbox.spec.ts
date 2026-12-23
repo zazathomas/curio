@@ -79,7 +79,7 @@ test.describe('sandbox isolation (RD-2, RD-3, RD-4, RD-6)', () => {
 
     // RD-6: the sandbox status strip is hidden by default and reveals on demand via the dropdown.
     await expect(page.getByTestId('sandbox-status-bar')).toHaveCount(0);
-    await page.getByTestId('artifact-actions-menu').click();
+    await page.getByTestId('artifact-more-menu').click();
     await page.getByTestId('toggle-details-bar').click();
     await expect(page.getByText('Sandbox bridge connected')).toBeVisible();
   });

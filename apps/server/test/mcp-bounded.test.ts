@@ -792,7 +792,10 @@ describe('bounded MCP reads (Phase 2)', () => {
       artifact: slug,
       include_content: false,
     });
-    expect(metadataOnly.data).toMatchObject({ untrusted: true, untrusted_kinds: ['connector_tools'] });
+    expect(metadataOnly.data).toMatchObject({
+      untrusted: true,
+      untrusted_kinds: ['connector_tools', 'artifact_metadata'],
+    });
 
     const bounded = await call(harness, token, session, 'curio_get', { artifact: slug, line_start: 1 });
     expect(bounded.isError).toBe(false);

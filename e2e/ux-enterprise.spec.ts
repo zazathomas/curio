@@ -90,7 +90,7 @@ test.describe('responsive shell (UI-UX U2)', () => {
     await hamburger.click();
     const drawer = page.getByRole('dialog');
     await expect(drawer).toBeVisible();
-    await expect(drawer.getByRole('link', { name: 'In review' })).toBeVisible();
+    await expect(drawer.getByRole('link', { name: 'Inbox' })).toBeVisible();
     // Account utilities moved out of the desktop header into the rail user block; the mobile
     // drawer renders the same user menu.
     await drawer.getByTestId('nav-account').click();
@@ -99,7 +99,7 @@ test.describe('responsive shell (UI-UX U2)', () => {
     await expect(page.getByRole('menuitem', { name: 'Settings' })).toHaveCount(0);
 
     // Drawer link navigates and closes the drawer.
-    await drawer.getByRole('link', { name: 'In review' }).click();
+    await drawer.getByRole('link', { name: 'Inbox' }).click();
     await expect(page).toHaveURL(/\/inbox$/);
     await expect(page.getByRole('dialog')).toHaveCount(0);
     await expectNoHorizontalOverflow(page);
@@ -119,10 +119,9 @@ test.describe('responsive shell (UI-UX U2)', () => {
     await page.goto(`/a/${slug}`);
     await expect(page.getByRole('heading', { name: 'Mobile rail artifact' })).toBeVisible();
 
-    // Comments are reached through the More menu on small screens and open the slide-over
-    // context-pane drawer.
-    await page.getByTestId('artifact-more-menu').click();
-    await page.getByTestId('comments-button').click();
+    // Comments stay a visible toolbar action on phones and open the slide-over context-pane
+    // drawer without a second entry in the More menu.
+    await page.getByTestId('toolbar-comments-button').click();
     const rail = page.getByRole('dialog', { name: 'Comments' });
     await expect(rail).toBeVisible();
 
@@ -144,9 +143,10 @@ test.describe('responsive shell (UI-UX U2)', () => {
     await expect(page.getByRole('region', { name: 'Comments' })).toBeVisible();
     await expect(page.getByTestId('workspace-pane')).toBeVisible();
     await expect(page.getByRole('dialog')).toHaveCount(0);
-    // The grouped entry reflects the open pane and can close/reopen it in place.
+    // The open pane is reflected on the toolbar button, and the menu keeps no duplicate entry.
+    await expect(page.getByTestId('toolbar-comments-button')).toHaveAttribute('aria-pressed', 'true');
     await page.getByTestId('artifact-more-menu').click();
-    await expect(page.getByTestId('comments-button').locator('.workspace-menu__check')).toBeVisible();
+    await expect(page.getByTestId('comments-button')).toHaveCount(0);
     await page.keyboard.press('Escape');
     await context.close();
   });
@@ -340,7 +340,7 @@ test.describe('responsive shell (UI-UX U2)', () => {
     // The Inbox is the single queue: no Confirmations link exists, and with nothing pending the
     // Inbox link carries no badge and says nothing about confirmations.
     const nav = page.getByRole('navigation', { name: 'Primary' });
-    const inboxLink = nav.getByRole('link', { name: /In review/ });
+    const inboxLink = nav.getByRole('link', { name: /Inbox/ });
     await expect(nav.getByRole('link', { name: /Confirmations/ })).toHaveCount(0);
     await expect(inboxLink).toBeVisible();
     await expect(page.getByTestId('confirmations-badge')).toHaveCount(0);
@@ -812,7 +812,7 @@ test.describe('artifact workspace (UI-UX U5)', () => {
 
     // Tag bar is hidden by default and reveals from the actions dropdown; tag save announces via toast.
     await expect(page.getByTestId('artifact-tags-bar')).toHaveCount(0);
-    await page.getByTestId('artifact-actions-menu').click();
+    await page.getByTestId('artifact-more-menu').click();
     await page.getByTestId('toggle-details-bar').click();
     await page.getByLabel('Tags (comma separated)').fill('ux');
     await page.getByRole('button', { name: 'Save tags' }).click();

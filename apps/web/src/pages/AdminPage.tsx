@@ -1,4 +1,8 @@
 import { Fragment, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import {
+  ABSOLUTE_MAX_VERSIONS_PER_ARTIFACT,
+  DEFAULT_MAX_VERSIONS_PER_ARTIFACT,
+} from '@curio/shared/schemas';
 import { ChevronLeft, ChevronRight } from 'lucide-react';
 import { CurioSelect } from '../components/CurioSelect';
 import { HorizontalScrollContainer } from '../components/ScrollArea';
@@ -1378,7 +1382,10 @@ export function AdminPage({ me }: AdminPageProps) {
               className="console-input console-input-w-sm"
               data-testid="policy-max-versions"
             />
-            <span className="console-hint">0 = default (5 rolling versions per artifact; ceiling 20)</span>
+            <span className="console-hint">
+              0 = default ({DEFAULT_MAX_VERSIONS_PER_ARTIFACT} rolling versions per artifact; ceiling{' '}
+              {ABSOLUTE_MAX_VERSIONS_PER_ARTIFACT})
+            </span>
           </li>
           <li className="flex flex-wrap items-center gap-2">
             <label className="console-label" htmlFor="policy-purge-grace-days">

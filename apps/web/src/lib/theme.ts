@@ -120,7 +120,7 @@ function attachListeners(): void {
   if (listenersAttached || typeof window === 'undefined') return;
   listenersAttached = true;
 
-  let media: MediaQueryList | null = null;
+  let media: MediaQueryList | null;
   try {
     media = typeof window.matchMedia === 'function' ? window.matchMedia(SYSTEM_DARK_QUERY) : null;
   } catch {

@@ -85,7 +85,7 @@ CONTAINER="$(docker run -d --name "$NAME" \
   --security-opt no-new-privileges:true \
   --security-opt "seccomp=$SECCOMP_PROFILE" \
   --user 1000:1000 \
-  --pids-limit 256 \
+  --pids-limit 512 \
   --memory 1g \
   --cpus 1 \
   --tmpfs /tmp:size=256m,mode=1777 \

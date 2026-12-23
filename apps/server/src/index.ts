@@ -28,7 +28,7 @@ import { apiRoutes } from './routes/api.js';
 import { eventsRoutes } from './routes/events.js';
 import { renderRoutes, signedRenderRoutes } from './routes/render.js';
 import { SRCDOC_HOST } from './routes/srcdocHost.js';
-import { buildSrcdocCsp } from './services/render.js';
+import { buildSrcdocCsp, loadVendorManifest, parseVendorRequest } from './services/render.js';
 import { renderOriginOnly } from './middleware/security.js';
 import { ArtifactService } from './services/artifacts.js';
 import { Broker } from './services/broker.js';
@@ -970,12 +970,25 @@ export async function createApp(options: CreateAppOptions): Promise<CurioApp> {
   app.route('/', renderRoutes({ config, repo, policy, assets }));
 
   // Vendor libraries are always served locally (works in srcdoc fallback too) (RD-4).
+  const vendorManifest = loadVendorManifest(vendorDir);
+  app.use('/vendor/*', async (c, next) => {
+    // A page from another release (mid-upgrade) must not cache these bytes under its hash.
+    if (parseVendorRequest(c.req.path, vendorManifest).version === 'other') {
+      c.header('Cache-Control', 'no-store');
+      return c.json({ error: 'not_found' }, 404);
+    }
+    await next();
+  });
   app.use(
     '/vendor/*',
     serveStatic({
       root: vendorDir,
-      rewriteRequestPath: (path) => path.replace(/^\/vendor/, ''),
+      rewriteRequestPath: (path) => parseVendorRequest(path, vendorManifest).path.replace(/^\/vendor/, ''),
       onFound: (path, c) => {
+        const requested = parseVendorRequest(c.req.path, vendorManifest);
+        // Hash-less library URLs change meaning on upgrade, so they are only kept briefly.
+        const changesOnUpgrade =
+          requested.version === 'none' && vendorManifest?.files?.[requested.path.replace('/vendor/', '')] !== undefined;
         if (path.endsWith('.woff2')) c.header('Content-Type', 'font/woff2');
         else if (path.endsWith('.woff')) c.header('Content-Type', 'font/woff');
         else if (path.endsWith('.ttf')) c.header('Content-Type', 'font/ttf');
@@ -987,7 +1000,7 @@ export async function createApp(options: CreateAppOptions): Promise<CurioApp> {
           path.endsWith('.ttf') ||
           path.endsWith('.svg')
         ) {
-          c.header('Cache-Control', 'public, max-age=31536000, immutable');
+          c.header('Cache-Control', changesOnUpgrade ? 'public, max-age=3600' : 'public, max-age=31536000, immutable');
         }
         c.header('Cross-Origin-Resource-Policy', 'cross-origin');
         // SAFETY: /vendor/* serves only public, pinned library assets (no user content, no

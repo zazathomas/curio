@@ -1,6 +1,6 @@
 {
   "name": "@curio/export-worker",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "private": true,
   "type": "module",
   "main": "./dist/index.js",
@@ -11,15 +11,15 @@
   },
   "dependencies": {
     "@curio/shared": "workspace:*",
-    "docx": "^9.5.1",
+    "docx": "^9.19.0",
     "exceljs": "^4.4.0",
     "jszip": "^3.10.1",
-    "marked": "^15.0.12",
-    "playwright-core": "^1.56.0",
+    "marked": "^18.4.2",
+    "playwright-core": "^1.66.1",
     "pptxgenjs": "^4.0.1",
-    "sharp": "^0.34.4"
+    "sharp": "^0.35.6"
   },
   "devDependencies": {
-    "@types/node": "^22.15.0"
+    "@types/node": "^22.20.8"
   }
 }

@@ -1657,13 +1657,14 @@ export function apiRoutes(deps: ApiDeps): Hono<AppEnv> {
     return c.json(await deps.proposals.setLock(actor, c.req.param('slug'), body.agent_proposal_lock));
   });
 
-  /** Per-artifact max version limit (default 10, explicit 1..20, ceiling 20). */
+  /** Per-artifact max version limit (default DEFAULT_MAX_VERSIONS_PER_ARTIFACT, explicit 1..ABSOLUTE_MAX_VERSIONS_PER_ARTIFACT). */
   app.put('/api/v1/artifacts/:slug/max-versions', async (c) => {
     const actor = requireActor(c);
     const body = parseOrThrow(artifactMaxVersionsSchema.safeParse(await c.req.json().catch(() => ({}))));
     return c.json(
       await deps.artifacts.setMaxVersions(actor, c.req.param('slug'), body.max_versions, {
         ...(body.truncate ? { truncate: true } : {}),
+        ...(body.expected_versions !== undefined ? { expectedVersions: body.expected_versions } : {}),
       }),
     );
   });
@@ -2270,7 +2271,7 @@ export function apiRoutes(deps: ApiDeps): Hono<AppEnv> {
     );
     const now = Date.now();
     const prefixName = body.prefix_name;
-    let revokedCount = 0;
+    let revokedCount: number;
     // Set when only particular tokens were revoked; null when every token of the user was.
     let revokedIds: string[] | null = null;
 

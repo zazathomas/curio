@@ -6,6 +6,14 @@ import { sanitizedSvgNode } from '../../lib/safeDom';
 import { SRCDOC_HOST_PATH } from '../../lib/sandboxMount';
 import { useTheme } from '../../lib/theme';
 import { naturalSizeMermaidSvg } from '../../lib/diagramFit';
+import {
+  PICTURE_FRESH_MS,
+  appPictureKey,
+  diagramPictureKey,
+  loadThumbnailPictures,
+  saveThumbnailPicture,
+  thumbnailPicture,
+} from '../../lib/thumbnailPictures';
 import { LiteSlideBody, SlideCanvas } from '../viewers/SlideDeck';
 import { COLUMN_ACCENTS } from '../viewers/boardPalette';
 import { EXT_BY_LANGUAGE, ICON_BY_LANGUAGE, snippetFileName } from '../viewers/DocViewers';
@@ -48,6 +56,34 @@ const SANDBOX_TYPES = new Set(['text/html', 'application/vnd.curio.react']);
 /** True when the card can show a live render instead of the extracted preview artwork. */
 export function hasLiveThumbnail(artifact: Pick<LiveThumbnailArtifact, 'type' | 'thumbnail_source'>): boolean {
   return SANDBOX_TYPES.has(artifact.type) || Boolean(artifact.thumbnail_source);
+}
+
+/** How long an app may take to draw itself before it replaces an outdated picture anyway. */
+const SETTLE_LIMIT_MS = 2500;
+const DIAGRAM_TYPES = new Set(['application/vnd.curio.mermaid', 'application/vnd.excalidraw+json']);
+
+function pictureKeys(artifact: Pick<LiveThumbnailArtifact, 'slug' | 'type' | 'current_version' | 'thumbnail_source'>): string[] {
+  if (SANDBOX_TYPES.has(artifact.type)) return [appPictureKey(artifact.slug)];
+  if (!DIAGRAM_TYPES.has(artifact.type) || !artifact.thumbnail_source) return [];
+  const source = artifact.thumbnail_source;
+  return ['dark', 'light'].map((theme) => diagramPictureKey(artifact.type, source, theme));
+}
+
+/**
+ * Get ready to paint these cards in their first frame: read their saved pictures, and start
+ * downloading only the renderers that cards without a picture are about to need.
+ */
+export async function prepareThumbnails(
+  artifacts: readonly Pick<LiveThumbnailArtifact, 'slug' | 'type' | 'current_version' | 'thumbnail_source'>[],
+): Promise<void> {
+  await loadThumbnailPictures(artifacts.flatMap(pictureKeys));
+  const missing = (type: string): boolean =>
+    artifacts.some((artifact) => artifact.type === type && pictureKeys(artifact).every((key) => !thumbnailPicture(key)));
+  if (missing('application/vnd.curio.mermaid')) void import('mermaid').catch(() => undefined);
+  if (missing('application/vnd.excalidraw+json')) void import('@excalidraw/excalidraw').catch(() => undefined);
+  if (artifacts.some((artifact) => artifact.type === 'application/vnd.curio.code' || artifact.type === 'application/json')) {
+    void import('highlight.js/lib/common').catch(() => undefined);
+  }
 }
 
 function useNearViewport<T extends Element>(eager = false): [React.RefObject<T | null>, boolean] {
@@ -462,8 +498,6 @@ export function renderThumbnailMermaid(
         startOnLoad: false,
         theme,
         securityLevel: 'strict',
-        htmlLabels: false,
-        flowchart: { htmlLabels: false },
       });
       mermaidThemeReady = theme;
     }
@@ -474,16 +508,32 @@ export function renderThumbnailMermaid(
 }
 
 /** A rendered diagram (Mermaid or Excalidraw SVG), centered and shrunk to the card. */
-function DiagramFrame({ variant, render }: { variant: 'mermaid' | 'excalidraw'; render: (dark: boolean) => Promise<Element | null> }) {
+function DiagramFrame({
+  variant,
+  type,
+  source,
+  render,
+}: {
+  variant: 'mermaid' | 'excalidraw';
+  type: string;
+  source: string;
+  render: (dark: boolean) => Promise<Element | null>;
+}) {
   const ref = useRef<HTMLDivElement | null>(null);
   const { resolved } = useTheme();
   const dark = resolved === 'dark';
-  const [ready, setReady] = useState(false);
-  useEffect(() => {
+  const pictureKey = useMemo(() => diagramPictureKey(type, source, dark ? 'dark' : 'light'), [type, source, dark]);
+  const [ready, setReady] = useState(() => thumbnailPicture(pictureKey) !== null);
+  useLayoutEffect(() => {
     let cancelled = false;
-    setReady(false);
+    const picture = thumbnailPicture(pictureKey);
+    const saved = picture?.kind === 'svg' ? sanitizedSvgNode(picture.data) : null;
+    setReady(saved !== null);
+    if (saved) ref.current?.replaceChildren(saved);
+    if (saved && picture && Date.now() - picture.savedAt < PICTURE_FRESH_MS) return;
     void render(dark)
       .then((node) => {
+        if (node) saveThumbnailPicture(pictureKey, { kind: 'svg', data: new XMLSerializer().serializeToString(node) });
         if (!cancelled && node && ref.current) {
           ref.current.replaceChildren(node);
           setReady(true);
@@ -496,7 +546,7 @@ function DiagramFrame({ variant, render }: { variant: 'mermaid' | 'excalidraw'; 
     return () => {
       cancelled = true;
     };
-  }, [render, dark]);
+  }, [render, dark, pictureKey]);
   return (
     <div className={`diagram-canvas live-thumb__diagram live-thumb__diagram--${variant}`}>
       {!ready ? <div className="live-thumb__app-placeholder skeleton" /> : null}
@@ -514,7 +564,7 @@ const MermaidThumb = memo(function MermaidThumb({ source }: { source: string }) 
     },
     [source],
   );
-  return <DiagramFrame variant="mermaid" render={render} />;
+  return <DiagramFrame variant="mermaid" type="application/vnd.curio.mermaid" source={source} render={render} />;
 });
 
 function ExcalidrawThumb({ source }: { source: string }) {
@@ -535,7 +585,7 @@ function ExcalidrawThumb({ source }: { source: string }) {
     },
     [source],
   );
-  return <DiagramFrame variant="excalidraw" render={render} />;
+  return <DiagramFrame variant="excalidraw" type="application/vnd.excalidraw+json" source={source} render={render} />;
 }
 
 const SvgThumb = memo(function SvgThumb({ source }: { source: string }) {
@@ -598,28 +648,37 @@ export function fetchThumbnailRenderDoc(
  * MessageChannel transport as the viewer, with zero capabilities, so storage, AI and connectors
  * are refused without prompting. Never `allow-same-origin`; never focusable; pointer events off.
  */
-const SandboxThumb = memo(function SandboxThumb({
+const LiveApp = memo(function LiveApp({
   slug,
   version,
   initialDoc,
   onAppearance,
+  onSettled,
 }: {
   slug: string;
   version: number;
   initialDoc?: RenderDoc | null | undefined;
   onAppearance?: ((bg: string) => void) | undefined;
+  /** The app has drawn itself (its picture is saved), or has had long enough to. */
+  onSettled?: (() => void) | undefined;
 }) {
-  const onAppearanceRef = useRef(onAppearance);
-  onAppearanceRef.current = onAppearance;
+  const pictureKey = appPictureKey(slug);
+  const backgroundRef = useRef<string | undefined>(undefined);
+  const callbacks = useRef({ onAppearance, onSettled });
+  callbacks.current = { onAppearance, onSettled };
   const matchedInitial =
     initialDoc && initialDoc.slug === slug && initialDoc.version === version ? initialDoc : null;
+  // Refetching the list issues new tokens for the same version; that must not restart the app.
+  const initialRef = useRef(matchedInitial);
+  if (matchedInitial) initialRef.current = matchedInitial;
   const [doc, setDoc] = useState<RenderDoc | null>(matchedInitial);
   const [failed, setFailed] = useState(false);
   const [ready, setReady] = useState(false);
   const frameRef = useRef<HTMLIFrameElement | null>(null);
   useEffect(() => {
-    if (matchedInitial) {
-      setDoc(matchedInitial);
+    const initial = initialRef.current;
+    if (initial && initial.slug === slug && initial.version === version) {
+      setDoc(initial);
       setFailed(false);
       return;
     }
@@ -636,23 +695,38 @@ const SandboxThumb = memo(function SandboxThumb({
     return () => {
       cancelled = true;
     };
-  }, [slug, version, matchedInitial]);
+  }, [slug, version]);
   useLayoutEffect(() => {
     const frame = frameRef.current;
     if (!frame || !doc) return;
     setReady(false);
+    let settle: number | undefined;
     const handle = connectBridge(frame, {
       srcdoc: doc.mode === 'srcdoc' ? doc.html : undefined,
       capabilities: [],
       maxDownloadBytes: 0,
       slug: doc.slug,
       version: doc.version,
-      onReady: () => setReady(true),
+      onReady: () => {
+        setReady(true);
+        window.clearTimeout(settle);
+        settle = window.setTimeout(() => callbacks.current.onSettled?.(), SETTLE_LIMIT_MS);
+      },
       onOpenLink: () => undefined,
-      onAppearance: (background) => onAppearanceRef.current?.(background),
+      onAppearance: (background) => {
+        backgroundRef.current = background;
+        callbacks.current.onAppearance?.(background);
+      },
+      onThumbnail: (image) => {
+        saveThumbnailPicture(pictureKey, { kind: 'image', data: image, background: backgroundRef.current, version });
+        callbacks.current.onSettled?.();
+      },
     });
-    return () => handle.dispose();
-  }, [doc]);
+    return () => {
+      window.clearTimeout(settle);
+      handle.dispose();
+    };
+  }, [doc, pictureKey, version]);
   if (failed || !doc) return <div className={`live-thumb__app-placeholder${failed ? '' : ' skeleton'}`} />;
   return (
     <ScaledPage width={APP_WIDTH} className="live-thumb__viewport--app">
@@ -668,6 +742,39 @@ const SandboxThumb = memo(function SandboxThumb({
         style={{ width: APP_WIDTH, height: APP_HEIGHT }}
       />
     </ScaledPage>
+  );
+});
+
+/**
+ * An app card: its saved picture when this browser has one (nothing runs), otherwise the live app.
+ * An older version's picture, or one from over a day ago, still paints first; the live app
+ * starts behind it and takes its place once it has drawn itself.
+ */
+const SandboxThumb = memo(function SandboxThumb(props: {
+  slug: string;
+  version: number;
+  initialDoc?: RenderDoc | null | undefined;
+  onAppearance?: ((bg: string) => void) | undefined;
+}) {
+  const { slug, version, onAppearance } = props;
+  const picture = useMemo(() => {
+    const saved = thumbnailPicture(appPictureKey(slug));
+    return saved?.kind === 'image' ? saved : null;
+  }, [slug, version]);
+  const [settledVersion, setSettledVersion] = useState<number | null>(null);
+  const background = picture?.background;
+  useLayoutEffect(() => {
+    if (background) onAppearance?.(background);
+  }, [background, onAppearance]);
+  const [mountedAt] = useState(() => Date.now());
+  const current = picture !== null && picture.version === version && mountedAt - picture.savedAt < PICTURE_FRESH_MS;
+  return (
+    <>
+      {current ? null : <LiveApp {...props} onSettled={() => setSettledVersion(version)} />}
+      {picture && (current || settledVersion !== version) ? (
+        <img className="live-thumb__picture" data-testid="thumbnail-picture" src={picture.data} alt="" decoding="sync" draggable={false} />
+      ) : null}
+    </>
   );
 });
 

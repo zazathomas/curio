@@ -311,7 +311,7 @@ version:
 
 ```bash
 helm upgrade --install curio oci://ghcr.io/zazathomas/charts/curio \
-  --version 1.0.0-main.42 \
+  --version 1.0.1 \
   --namespace curio \
   -f values-prod.yaml
 ```
@@ -427,7 +427,8 @@ Inspection is independent of **Checks**: it never records a browser check, never
 - **In-artifact AI (`ai.complete`)**:  `CAP_AI_COMPLETE=true`, `MODEL_BASE_URL`, `MODEL_API_KEY`, `MODEL_MODEL`, `USER_DAILY_TOKENS=200000`, `ALLOW_VIEWER_BYOK=false`.
 - **View-time MCP connectors & Living Dashboards**: `CAP_CONNECTORS=true`, `REFRESH_MIN_INTERVAL_SECONDS=60`, `REFRESH_SCHEDULER_ENABLED=true`. Register upstream connectors in **Operator → MCP connectors**.
 - **S3 asset offload**: `ASSET_STORE=s3`, `S3_BUCKET`, `S3_REGION`, `S3_ENDPOINT`, `S3_PREFIX`, `S3_FORCE_PATH_STYLE`.
-- **Retention, Legal Hold & Secret Scanning**: `RETENTION_DAYS`, `RETENTION_PURGE_GRACE_DAYS=7` (live-configurable in **Operator → Policies**; owners can also permanently delete immediately), `SECRET_SCAN_MODE=block|warn|off`, `MAX_VERSIONS_PER_ARTIFACT` (default `5`; per-artifact override `1–20`, ceiling `20`), `MAX_STORAGE_VALUE_BYTES=262144` (256 KiB default, ceiling 1 MiB).
+- **Retention, Legal Hold & Secret Scanning**: `RETENTION_DAYS`, `RETENTION_PURGE_GRACE_DAYS=7` (live-configurable in **Operator → Policies**; owners can also permanently delete immediately), `SECRET_SCAN_MODE=block|warn|off`, `MAX_VERSIONS_PER_ARTIFACT` (default `25` when unset/`0`; per-artifact override `1–100`, ceiling `100`; values above `100` resolve to `100`), `MAX_STORAGE_VALUE_BYTES=262144` (256 KiB default, ceiling 1 MiB).
+- **Version storage growth**: Each retained version stores its full source (plus compiled bundles for React artifacts), so raising `MAX_VERSIONS_PER_ARTIFACT` or an artifact's `max_versions` grows the database and asset volume roughly linearly—size persistent volumes for the retained history you configure.
 - **Workspace Branding**: `BRAND_NAME`, `BRAND_BANNER_TEXT`, `BRAND_BANNER_TONE=neutral|info|warning`, `BRAND_LOGO_URL`, `BRAND_FAVICON_URL` (defaults to the Layered Artifacts `/favicon.svg`).
 - **Health & Metrics**: `/healthz`, `/readyz`, and `/.well-known/security.txt` are unauthenticated. `GET /metrics` (Prometheus) is served only when the request arrives over a loopback socket or from an authenticated operator; see [Metrics access](#metrics-access) below.
 

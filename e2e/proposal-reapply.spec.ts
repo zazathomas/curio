@@ -95,8 +95,9 @@ test.describe('proposal reapply from the drawer', () => {
     const recoveredBefore = await reappliedCounter(context.request);
 
     await openOn(page, artifact.slug, original);
-    const row = drawer(page).getByRole('button', { name: /Rename heading/ }).first();
-    await expect(row).toContainText('stale');
+    // One open proposal hides the chip list; the selected proposal's stale warning and the
+    // reapply offer state the same fact on the review itself.
+    await expect(drawer(page).getByTestId('proposal-stale-warning')).toContainText('Stale');
     const offer = drawer(page).getByTestId('proposal-reapply-offer');
     await expect(offer).toContainText('Stale: written against v1 while the artifact is at v2');
     await expect(offer).toContainText('Its 1 hunk can be applied again onto v2 as a new proposal; the original stays as it is and nothing is merged');
@@ -227,10 +228,11 @@ test.describe('proposal reapply from the drawer', () => {
     await drawer(page).getByTestId('proposal-accept').click();
     await expect(drawer(page).getByRole('button', { name: /^merged$/ })).toHaveAttribute('aria-pressed', 'true');
     await drawer(page).getByRole('button', { name: /^superseded$/ }).click();
-    const supersededRow = drawer(page).getByRole('button', { name: /Tighten alpha/ }).first();
-    await expect(supersededRow).toContainText('superseded');
-    await expect(supersededRow).not.toContainText('stale');
-    await supersededRow.click();
+    // A single superseded proposal is selected directly (no chip list); its intro names the
+    // superseded status and no stale warning is shown for a closed proposal.
+    await expect(drawer(page).getByTestId('proposal-summary')).toContainText('Tighten alpha');
+    await expect(drawer(page).getByTestId('proposal-summary')).toContainText('superseded');
+    await expect(drawer(page).getByTestId('proposal-stale-warning')).toHaveCount(0);
     await expect(drawer(page).getByTestId('proposal-successors')).toContainText('Followed by a revision');
     const offer = drawer(page).getByTestId('proposal-reapply-offer');
     await expect(offer).toContainText('Superseded: written against v1 while the artifact is at v2');

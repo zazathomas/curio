@@ -254,7 +254,7 @@ function useNavItems(): NavItem[] {
       { to: '/?starred=1', label: 'Starred' },
       { to: '/?scope=templates', label: 'Templates' },
       { to: '/?scope=shared', label: 'Shared' },
-      { to: '/inbox', label: 'In review' },
+      { to: '/inbox', label: 'Inbox' },
     ],
     [],
   );
@@ -385,7 +385,7 @@ const BANNER_TONE_CLASS: Record<Branding['banner_tone'], string> = {
  *
  * Accessibility is unchanged: skip link, ARIA landmarks, F6 / Shift+F6 region cycling
  * across header → rail → main → side rail, `aria-current="page"` nav, and the live
- * pending-confirmation count on In review.
+ * pending-confirmation count on Inbox.
  */
 export function Layout({
   me,
@@ -884,7 +884,11 @@ export function Layout({
               })}
             </ul>
 
-            <p className="eyebrow mx-[9px] mb-[10px] mt-8 group-data-collapsed:hidden">Folders</p>
+            {/* Only the library fills this slot; every other route hides the eyebrow instead
+                of leaving a bare heading above empty space. */}
+            {location.pathname === '/' ? (
+              <p className="eyebrow mx-[9px] mb-[10px] mt-8 group-data-collapsed:hidden">Folders</p>
+            ) : null}
             {/* The rail eyebrow replaces FolderTree's own heading. The slot stays mounted
                 while collapsed so portaled content, focus and drag state survive. */}
             <div
@@ -1053,7 +1057,7 @@ function BrandMark({ name, logoUrl }: { name: string; logoUrl?: string | undefin
  * `aria-current="page"`; collapsed into the 66px rail only the icon (and a corner dot
  * for pending confirmations) remains, with the label screen-reader-only.
  *
- * `pendingCount` is passed for the In review link only. Its accessible name spells out
+ * `pendingCount` is passed for the Inbox link only. Its accessible name spells out
  * what the number counts in both rail states; the visible badge keeps its bare number,
  * with the same sentence as a tooltip.
  */

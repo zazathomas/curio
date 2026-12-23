@@ -248,7 +248,7 @@ export function authRoutes(deps: AuthRouteDeps): Hono<AppEnv> {
   /** The only route that redeems a magic link. */
   app.post('/auth/verify', async (c) => {
     const contentType = c.req.header('content-type') ?? '';
-    let token = '';
+    let token: string;
     if (contentType.includes('application/json')) {
       const body = await c.req.json().catch(() => ({}));
       token = typeof (body as { token?: unknown }).token === 'string' ? (body as { token: string }).token : '';

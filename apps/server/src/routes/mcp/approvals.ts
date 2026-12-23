@@ -146,7 +146,8 @@ function inlineApprovalSafe(toolName: string, args: Record<string, unknown>): bo
     args.agent_share_lock === undefined &&
     args.forking_disabled === undefined &&
     args.max_versions === undefined &&
-    args.truncate === undefined
+    args.truncate === undefined &&
+    args.expected_versions === undefined
   );
 }
 

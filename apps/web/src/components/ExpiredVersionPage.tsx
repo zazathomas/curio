@@ -22,7 +22,7 @@ export function ExpiredVersionPage({
   const retention =
     retentionLimit === 1
       ? 'Curio keeps only the most recent version of this artifact.'
-      : `Curio keeps the ${retentionLimit} most recent versions of this artifact.`;
+      : `Curio keeps up to ${retentionLimit} versions of this artifact.`;
   const body = `${retention} Version ${requestedVersion} has been removed. The current version is v${currentVersion}.`;
 
   return (

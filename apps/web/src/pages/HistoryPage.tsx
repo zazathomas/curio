@@ -1,5 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { Link, useParams, useSearchParams } from 'react-router-dom';
+import { isAutomaticVersion } from '@curio/shared/versionPruning';
+import { DEFAULT_MAX_VERSIONS_PER_ARTIFACT } from '@curio/shared/schemas';
 import { api, ApiError, type ArtifactView, type MeResponse, type VersionView } from '../lib/api';
 import { DiffView } from '../components/DiffView';
 import { ErrorPage } from '../components/ErrorPage';
@@ -53,6 +55,25 @@ function sameRange(a: HistoryRange | null, b: HistoryRange): boolean {
 /** A version-limit update only changes stored version rows when it actually truncated some. */
 export function shouldRefreshVersionsAfterLimitUpdate(result: { truncated_versions: number[] }): boolean {
   return result.truncated_versions.length > 0;
+}
+
+/** Who made a version: the author's email, 'You' for the signed-in reader, or 'Automatic' for system snapshots. */
+export function versionAuthorLabel(
+  version: Pick<VersionView, 'version' | 'author_id' | 'author_email' | 'client' | 'change_note'>,
+  viewerEmail: string | null,
+): string {
+  if (isAutomaticVersion({
+    version: version.version,
+    createdBy: version.author_id,
+    createdVia: version.client,
+    changeNote: version.change_note,
+  })) {
+    return 'Automatic';
+  }
+  const email = version.author_email?.trim() ?? '';
+  if (email.length === 0) return '—';
+  if (viewerEmail !== null && email.toLowerCase() === viewerEmail.trim().toLowerCase()) return 'You';
+  return email;
 }
 
 /**
@@ -201,7 +222,7 @@ export function HistoryPage({ me }: HistoryPageProps) {
               data-testid="history-max-versions-button"
               className="curio-control-sm inline-flex items-center border border-[var(--color-line-strong)] bg-[var(--color-surface)] px-2.5 py-1 font-mono text-xs text-[var(--color-ink)] hover:bg-[var(--color-surface-hover)]"
             >
-              Limit: {versions.length} / {artifact.effective_max_versions ?? 5} max
+              Limit: {versions.length} / {artifact.effective_max_versions ?? DEFAULT_MAX_VERSIONS_PER_ARTIFACT} max
             </button>
           ) : null}
           <label htmlFor="from-version">From</label>
@@ -248,7 +269,7 @@ export function HistoryPage({ me }: HistoryPageProps) {
           title={artifact.title}
           currentVersionCount={versions.length}
           maxVersions={artifact.max_versions ?? null}
-          effectiveMaxVersions={artifact.effective_max_versions ?? 5}
+          effectiveMaxVersions={artifact.effective_max_versions ?? DEFAULT_MAX_VERSIONS_PER_ARTIFACT}
           onUpdated={(result) => {
             setArtifact((current) =>
               current
@@ -288,8 +309,9 @@ export function HistoryPage({ me }: HistoryPageProps) {
         />
       ) : null}
 
-      <div className="overflow-hidden border border-[var(--color-line)] bg-[var(--color-surface)]">
-        <table className="w-full border-collapse text-sm">
+      <div className="history-table-wrap border border-[var(--color-line)] bg-[var(--color-surface)]">
+        <table className="history-table w-full border-collapse text-sm">
+          <caption className="sr-only">Versions of {slug}</caption>
           <thead>
             <tr className="bg-[var(--color-surface-weak)] text-left font-mono text-[11px] uppercase tracking-[0.12em] text-[var(--color-muted)]">
               <th scope="col" className="p-2">Version</th>
@@ -308,23 +330,26 @@ export function HistoryPage({ me }: HistoryPageProps) {
           <tbody>
             {versions.map((version) => (
               <tr key={version.version} className="border-t border-[var(--color-line)]">
-                <td className="p-2">
+                <td className="p-2" data-label="Version">
                   <Link className="font-mono underline" to={`/a/${slug}/v/${version.version}`}>
                     v{version.version}
                   </Link>
                 </td>
-                <td className="p-2">{version.title}</td>
-                <td className="p-2 text-xs text-[var(--color-muted)]">{version.author_id?.slice(0, 8) ?? '—'}</td>
-                <td className="p-2 text-xs">{version.client || 'web'}</td>
-                <td className="p-2 text-xs text-[var(--color-muted)]">{version.session_id?.slice(0, 8) ?? '—'}</td>
-                <td className="p-2 text-xs">{new Date(version.created_at).toLocaleString()}</td>
-                <td className="p-2 text-xs">{version.change_note ?? ''}</td>
-                <td className="p-2 text-xs">{(version.byte_size / 1024).toFixed(1)} KiB</td>
-                <td className="p-2 text-right">
+                <td className="p-2" data-label="Title">{version.title}</td>
+                <td className="p-2 text-xs text-[var(--color-muted)]" data-label="Author">
+                  {versionAuthorLabel(version, me.user?.email ?? null)}
+                </td>
+                <td className="p-2 text-xs" data-label="Client">{version.client || 'web'}</td>
+                <td className="p-2 text-xs text-[var(--color-muted)]" data-label="Session">{version.session_id?.slice(0, 8) ?? '—'}</td>
+                <td className="p-2 text-xs" data-label="When">{new Date(version.created_at).toLocaleString()}</td>
+                <td className="p-2 text-xs" data-label="Note">{version.change_note ?? ''}</td>
+                <td className="p-2 text-xs" data-label="Size">{(version.byte_size / 1024).toFixed(1)} KiB</td>
+                <td className="p-2 text-right" data-label="Actions">
                   <button
                     type="button"
                     onClick={() => void restore(version.version)}
                     disabled={restoring !== null}
+                    data-touch-target
                     className="border border-[var(--color-line)] px-2 py-1 text-xs hover:bg-[var(--color-surface-hover)] disabled:opacity-50"
                   >
                     {restoring === version.version ? 'Restoring…' : 'Restore'}
@@ -391,7 +416,15 @@ export function HistoryPage({ me }: HistoryPageProps) {
               ))}
             </div>
           ) : null}
-          <DiffView unified={diffState.unified} />
+          {range !== null && range.from === range.to ? (
+            <p className="border border-[var(--color-line)] bg-[var(--color-surface)] p-4 text-sm text-[var(--color-muted)]" data-testid="history-same-version">
+              {versions.length < 2
+                ? 'This is the only version so far. Changes will appear here after the next publish.'
+                : 'Choose two different versions to compare.'}
+            </p>
+          ) : (
+            <DiffView unified={diffState.unified} />
+          )}
         </div>
       ) : null}
       {diffState.kind === 'loading' ? (

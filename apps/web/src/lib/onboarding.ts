@@ -1,6 +1,6 @@
 export const HOST_GROUPS = [
   { label: 'Web applications', hosts: ['Claude Web', 'ChatGPT Web'] },
-  { label: 'Coding agents', hosts: ['Claude Code', 'Codex', 'pi', 'opencode'] },
+  { label: 'Coding agents', hosts: ['Claude Code', 'Codex', 'pi', 'opencode', 'Cursor', 'VS Code (Copilot)', 'Gemini CLI'] },
   { label: 'Other', hosts: ['Other HTTP host', 'Stdio host'] },
 ] as const;
 export const HOSTS = HOST_GROUPS.flatMap((group) => [...group.hosts]);
@@ -47,7 +47,7 @@ function shellArg(value: string): string {
 export function hostSetup(host: Host, base: string) {
   const url = `${base}/mcp`;
   const endpoint = shellArg(url);
-  const cli = 'node packages/curio-mcp/dist/cli.js';
+  const cli = 'npx -y curio-mcp';
   const doctor = `${cli} doctor --url ${shellArg(base)}`;
   const login = `${cli} login --url ${shellArg(base)}`;
   const instructions: Record<Host, { label: string; value: string; next: string }> = {
@@ -76,14 +76,28 @@ export function hostSetup(host: Host, base: string) {
       value: JSON.stringify({ mcp: { curio: { type: 'remote', url, oauth: { scope: 'curio:read curio:write' } } } }, null, 2),
       next: 'Run opencode mcp auth curio in your terminal to sign in.',
     },
+    Cursor: {
+      label: 'Merge into ~/.cursor/mcp.json (all projects) or .cursor/mcp.json (one project)',
+      value: JSON.stringify({ mcpServers: { curio: { url } } }, null, 2),
+      next: 'Cursor handles OAuth and dynamic client registration itself. After saving, open Cursor’s MCP settings and sign in to curio.',
+    },
+    'VS Code (Copilot)': {
+      label: 'Merge into .mcp.json in the workspace root or ~/.copilot/mcp-config.json',
+      value: JSON.stringify({ mcpServers: { curio: { type: 'http', url, tools: ['*'] } } }, null, 2),
+      next: 'Or run Chat: Open Customizations → MCP Servers → Add Server in VS Code. "tools": ["*"] makes the tools available; tool approvals still apply. Sign in to Curio when prompted.',
+    },
+    'Gemini CLI': {
+      label: 'Run in your terminal', value: `gemini mcp add --transport http -s user curio ${endpoint}`,
+      next: 'Run /mcp auth curio inside Gemini CLI. Without -s user the server is saved for the current project only. Sign-in needs a local browser.',
+    },
     'Other HTTP host': {
       label: 'MCP server URL', value: url,
       next: 'Add this Streamable HTTP server to your host and choose OAuth to sign in.',
     },
     'Stdio host': {
       label: 'For hosts using mcpServers JSON',
-      value: JSON.stringify({ mcpServers: { curio: { command: 'npx', args: ['-y', 'curio-mcp@1.0.0'], env: { CURIO_URL: base } } } }, null, 2),
-      next: 'Set CURIO_TOKEN in the host’s secret store so the child process receives it alongside CURIO_URL. Restart the host. The published 1.0.0 proxy cannot reuse an OAuth login.',
+      value: JSON.stringify({ mcpServers: { curio: { command: 'npx', args: ['-y', 'curio-mcp@1.0.1'], env: { CURIO_URL: base } } } }, null, 2),
+      next: 'Set CURIO_TOKEN in the host’s secret store so the child process receives it alongside CURIO_URL. Or leave it out and sign in once with the CLI sign-in command below. Restart the host.',
     },
   };
   return { ...instructions[host], login, doctor };

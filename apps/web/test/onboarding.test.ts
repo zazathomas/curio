@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { deploymentUrl, hostSetup, HOSTS, needsRemoteEndpoint, skillCommand } from '../src/lib/onboarding';
+import { deploymentUrl, hostSetup, HOST_GROUPS, HOSTS, needsRemoteEndpoint, skillCommand } from '../src/lib/onboarding';
 import {
   connectionPollDelay,
   guideChecklist,
@@ -17,14 +17,14 @@ describe('first-run host setup', () => {
       const { value, login, doctor } = hostSetup(host, base!);
       expect(value).toContain(host === 'Stdio host' ? base! : `${base}/mcp`);
       expect(value).not.toMatch(/CURIO_TOKEN|Bearer|curio:share|curio:delete/);
-      expect(login).toBe(`node packages/curio-mcp/dist/cli.js login --url ${base}`);
-      expect(doctor).toBe(`node packages/curio-mcp/dist/cli.js doctor --url ${base}`);
+      expect(login).toBe(`npx -y curio-mcp login --url ${base}`);
+      expect(doctor).toBe(`npx -y curio-mcp doctor --url ${base}`);
     }
     expect(JSON.parse(hostSetup('opencode', base!).value)).toMatchObject({ mcp: { curio: { type: 'remote', url: `${base}/mcp` } } });
     expect(JSON.parse(hostSetup('Stdio host', base!).value)).toMatchObject({ mcpServers: { curio: { env: { CURIO_URL: base } } } });
   });
 
-  it('targets each CLI explicitly and does not suggest a CLI installer for web hosts', () => {
+  it('targets each CLI explicitly and suggests no unverified installer', () => {
     for (const [host, id] of [['Claude Code', 'claude-code'], ['Codex', 'codex'], ['pi', 'pi'], ['opencode', 'opencode']] as const) {
       expect(skillCommand(host)).toBe(`npx skills add zazathomas/curio --skill curio --agent ${id}`);
     }
@@ -32,6 +32,32 @@ describe('first-run host setup', () => {
       expect(skillCommand(host)).toBeNull();
       expect(hostSetup(host, 'https://example.com/team').value).toBe('https://example.com/team/mcp');
     }
+    for (const host of ['Cursor', 'VS Code (Copilot)', 'Gemini CLI'] as const) {
+      expect(skillCommand(host)).toBeNull();
+    }
+  });
+
+  it('groups Cursor, VS Code (Copilot) and Gemini CLI with the coding agents and uses their documented configs', () => {
+    const coding = HOST_GROUPS.find((group) => group.label === 'Coding agents')?.hosts;
+    expect(coding).toEqual(expect.arrayContaining(['Cursor', 'VS Code (Copilot)', 'Gemini CLI']));
+    expect(HOST_GROUPS.flatMap((group) => [...group.hosts])).toHaveLength(11);
+
+    const base = 'https://curio.example/team';
+    const cursor = hostSetup('Cursor', base);
+    expect(JSON.parse(cursor.value)).toEqual({ mcpServers: { curio: { url: `${base}/mcp` } } });
+    expect(cursor.value).not.toContain('tools');
+    expect(cursor.next).toContain('MCP settings');
+
+    const vscode = hostSetup('VS Code (Copilot)', base);
+    expect(JSON.parse(vscode.value)).toEqual({ mcpServers: { curio: { type: 'http', url: `${base}/mcp`, tools: ['*'] } } });
+    expect(vscode.next).toContain('Chat: Open Customizations');
+    expect(vscode.next).toContain('approvals still apply');
+    expect(vscode.value).not.toContain('servers');
+
+    const gemini = hostSetup('Gemini CLI', base);
+    expect(gemini.value).toBe(`gemini mcp add --transport http -s user curio ${base}/mcp`);
+    expect(gemini.next).toContain('/mcp auth curio');
+    expect(gemini.next).toContain('current project only');
   });
 
   it('warns about local and private addresses even with HTTPS', () => {
@@ -52,6 +78,7 @@ describe('first-run host setup', () => {
     const base = "https://example.org/it'$";
     expect(hostSetup('pi', base).value).toContain("'https://example.org/it'\\''$/mcp'");
     expect(JSON.parse(hostSetup('opencode', base).value).mcp.curio.url).toBe(`${base}/mcp`);
+    expect(hostSetup('Gemini CLI', base).value).toContain("curio 'https://example.org/it'\\''$/mcp'");
   });
 });
 

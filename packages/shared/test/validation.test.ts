@@ -240,6 +240,20 @@ describe('parseSafeExternalUrl', () => {
 describe('bridgeOpenLinkSchema', () => {
   const openLink = (url: unknown): unknown => ({ type: 'curio:open-link', url });
 
+  it('accepts a gallery picture only as a bounded raster image', () => {
+    const picture = (image: string) => bridgeMessageSchema.safeParse({ type: 'curio:thumbnail', image }).success;
+    expect(picture('data:image/webp;base64,UklGRg==')).toBe(true);
+    for (const image of [
+      'data:image/svg+xml;base64,PHN2Zy8+',
+      'data:text/html;base64,PGI+',
+      'https://example.com/a.webp',
+      'data:image/webp;base64,"onerror=x',
+      `data:image/webp;base64,${'A'.repeat(600_001)}`,
+    ]) {
+      expect(picture(image), image.slice(0, 40)).toBe(false);
+    }
+  });
+
   it('accepts an http(s) URL, including through bridgeMessageSchema', () => {
     for (const url of ['https://example.com/docs?q=1', 'HTTP://example.com:8080/#top', LONGEST_SAFE_LINK]) {
       const parsed = bridgeMessageSchema.safeParse(openLink(url));

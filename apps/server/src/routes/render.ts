@@ -308,11 +308,14 @@ export function renderRoutes(deps: RenderDeps): Hono<AppEnv> {
     if (!found) return c.json({ error: 'not_found' }, 404);
     const embed = frameAncestorsFor(deps.config, policy, found.artifact);
     applyRenderHeaders(c, deps.config, policy, embed);
+    // Gallery cards ask for the minimal read-only bootstrap; the flag can only remove abilities.
+    const thumbnail = c.req.query('thumbnail') === '1';
     const html = buildOriginDocument({
       config: deps.config,
       policy,
       artifact: found.artifact,
-      version: embedSafeVersion(found.version, embed.length > 0),
+      version: thumbnail ? { ...found.version, capabilities: [] } : embedSafeVersion(found.version, embed.length > 0),
+      thumbnail,
       token,
       assetIds: await cleanAssetIds(deps.repo, found.artifact.id),
     });

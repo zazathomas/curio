@@ -11,6 +11,7 @@ import {
   clearViewerDescriptorPrefetch,
   prefetchInitialGallery,
   prefetchViewerDescriptor,
+  recentArtifactList,
   setAuthedBootHint,
   type ArtifactSummary,
   type RenderDoc,
@@ -293,5 +294,31 @@ describe('boot and pointerdown prefetch helpers', () => {
 
     setAuthedBootHint(false);
     clearInitialGalleryPrefetch();
+  });
+});
+
+describe('remembered gallery lists', () => {
+  const params = { scope: 'mine', include_preview: true, limit: 10, offset: 0 } as const;
+  const reply = (body: unknown): Response => new Response(JSON.stringify(body), { headers: { 'content-type': 'application/json' } });
+
+  it('returns the last list for the same filters only, and forgets it after any change', async () => {
+    const list = { artifacts: [artifact('a')], next_cursor: null, total: 1 };
+    vi.stubGlobal('fetch', vi.fn(() => Promise.resolve(reply(list))));
+    await api.listArtifacts(params);
+    expect(recentArtifactList(params)).toEqual(list);
+    expect(recentArtifactList({ ...params, offset: 10 })).toBeNull();
+    await api.createFolder({ name: 'x' });
+    expect(recentArtifactList(params)).toBeNull();
+  });
+
+  it('does not remember an answer that a change overtook', async () => {
+    let answer = (_: Response): void => undefined;
+    vi.stubGlobal('fetch', vi.fn((_path: string, init?: RequestInit) =>
+      init?.method === 'POST' ? Promise.resolve(reply({})) : new Promise<Response>((resolve) => { answer = resolve; })));
+    const pending = api.listArtifacts(params);
+    await api.createFolder({ name: 'x' });
+    answer(reply({ artifacts: [artifact('deleted')], next_cursor: null }));
+    await pending;
+    expect(recentArtifactList(params)).toBeNull();
   });
 });

@@ -55,7 +55,7 @@ export function useWorkspaceFocus(trigger: string) {
   return {
     onOpenAutoFocus() {
       const current = document.activeElement;
-      // A previously dismissed dropdown may return focus to its chevron during lazy loading.
+      // A previously dismissed dropdown may return focus to its trigger during lazy loading.
       // Only remember an actual launcher, never whichever toolbar item happened to be focused.
       if (current instanceof HTMLElement && (current.dataset.testid === trigger ||
         (trigger === 'proposals-button' && current.dataset.testid === 'propose-edit'))) opener.current = current;

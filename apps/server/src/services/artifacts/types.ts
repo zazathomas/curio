@@ -186,8 +186,6 @@ export interface WriteOptions {
   skipCapabilityGate?: boolean;
   /** Set by automated writers (e.g. scheduled refreshes) to bypass agent_proposal_lock. */
   skipProposalLock?: boolean;
-  /** When at the version cap, prune the oldest data-refresh version before committing. */
-  pruneOldestDataRefresh?: boolean;
   /**
    * Hooks into the version-commit transaction (proposal merge retries). They run inside the same
    * transaction as the version row, under the artifact row lock, so a mutation that must stay in
@@ -253,9 +251,9 @@ export interface ArtifactView {
   forking_disabled: boolean;
   tags: string[];
   starred: boolean;
-  /** Per-artifact configured version cap (null = default 10, ceiling 20). */
+  /** Per-artifact configured version cap (null = default, at most the ceiling). */
   max_versions: number | null;
-  /** Active version cap applied to this artifact (1..20). */
+  /** Active version cap applied to this artifact (1..ceiling). */
   effective_max_versions: number;
   current_version: number;
   created_at: number;
@@ -282,6 +280,8 @@ export interface VersionView {
   capabilities: Capability[];
   change_note: string | null;
   author_id: string | null;
+  /** Author's primary email for signed-in readers with a role; null for anonymous/public reads. */
+  author_email: string | null;
   client: string;
   session_id: string | null;
   created_at: number;
@@ -326,7 +326,7 @@ export interface CommentView {
   mentions?: { principal_kind: 'email' | 'group'; principal: string }[];
 }
 
-export function versionView(version: ArtifactVersion): VersionView {
+export function versionView(version: ArtifactVersion, authorEmail: string | null = null): VersionView {
   return {
     version: version.version,
     title: version.title,
@@ -339,6 +339,7 @@ export function versionView(version: ArtifactVersion): VersionView {
     capabilities: version.capabilities,
     change_note: version.changeNote,
     author_id: version.createdBy,
+    author_email: authorEmail,
     client: version.createdVia,
     session_id: version.sessionId,
     created_at: version.createdAt,

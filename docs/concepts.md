@@ -24,7 +24,7 @@ Supported types: Markdown, Markdown slides (`---` separated), HTML (single file 
 
 ## Versions, Diffs & Retention
 
-Every publish creates an immutable **version** (`/a/<slug>/v/<n>`). Agents patch with search-and-replace hunks against a `parent_version`; a stale parent returns `409` with `current_version` and a unified diff so the agent can rebase instead of overwriting. Versions keep a rolling cap (default `5`, configurable `1–20` per artifact via the UI or `curio_set_governance`) and are never pruned while `legal_hold` is on. `curio_restore` republishes an earlier version as a new one; `curio_fork` copies an artifact into your library with lineage.
+Every publish creates an immutable **version** (`/a/<slug>/v/<n>`). Agents patch with search-and-replace hunks against a `parent_version`; a stale parent returns `409` with `current_version` and a unified diff so the agent can rebase instead of overwriting. Versions keep a rolling cap (default `25`, configurable `1–100` per artifact via the UI or `curio_set_governance`; operator policy above `100` resolves to `100`). Pruning removes automatic snapshots and scheduled refreshes before ordinary versions, then protected versions (pinned source, open-proposal base, named person version), keeping the newest undo window last. Nothing is pruned while `legal_hold` is on, which also refuses any lower limit that would delete versions. `curio_restore` republishes an earlier version as a new one; `curio_fork` copies an artifact into your library with lineage.
 
 Operators can set a server-wide retention sweep (`RETENTION_DAYS`) and a restore grace period for soft deletes (`RETENTION_PURGE_GRACE_DAYS`). See [Configuration](configuration.md#retention-secret-scanning--embedding).
 

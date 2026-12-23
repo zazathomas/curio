@@ -529,7 +529,7 @@ export async function auditControlAlignment(
         const control = controls.find((entry) => field.contains(entry.element));
         if (!control) continue;
         const labelSelector = '.board-field__label, .share-field__label, .console-label';
-        let labelElement: Element | null = null;
+        let labelElement: Element | null;
         if (field.matches('label')) {
           labelElement = field.querySelector(labelSelector) ?? field;
         } else {

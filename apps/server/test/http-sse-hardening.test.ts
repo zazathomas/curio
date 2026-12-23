@@ -467,7 +467,7 @@ describe('Graceful shutdown', () => {
     expect(frames.at(-1)?.event).toBe('server_shutdown');
     expect(frames.at(-1)?.retry).toBe(SSE_SHUTDOWN_RETRY_MS);
     expect(JSON.parse(frames.at(-1)!.data)).toEqual({ retry_after_ms: SSE_SHUTDOWN_RETRY_MS });
-    expect(client.closed).toEqual({ code: 1001, reason: 'server shutting down' });
+    await vi.waitFor(() => expect(client.closed).toEqual({ code: 1001, reason: 'server shutting down' }));
 
     // A stream opened after the drain began (new connection racing the shutdown) ends at once.
     harness.curio.deps.readiness.setDraining(false);

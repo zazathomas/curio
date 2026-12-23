@@ -24,13 +24,10 @@
     "sourceMap": false,
     "allowJs": false,
     "jsx": "react-jsx",
-    "baseUrl": ".",
     "paths": {
-      "@curio/shared": [
-        "packages/shared/src/index.ts"
+      "@curio/shared": ["./packages/shared/src/index.ts"
       ],
-      "@curio/shared/*": [
-        "packages/shared/src/*.ts"
+      "@curio/shared/*": ["./packages/shared/src/*.ts"
       ]
     }
   }

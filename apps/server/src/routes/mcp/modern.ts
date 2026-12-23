@@ -16,6 +16,7 @@ import {
   Server,
   createMcpHandler,
 } from '@modelcontextprotocol/server';
+import { chooseClientName } from '@curio/shared';
 import type { Actor } from '../../context.js';
 import { supportsMcpApps } from '../../services/mcpApp.js';
 import { recordMcpCheck } from '../../services/tokens.js';
@@ -86,11 +87,10 @@ function readEnvelope(
     appHost = supportsMcpApps(envelope[CLIENT_CAPABILITIES_META_KEY]);
   }
   return {
-    clientName:
-      clientName ??
-      (clientNameHeader !== undefined
-        ? clientNameHeader.slice(0, MAX_CLIENT_NAME_CHARS)
-        : tokenName ?? 'mcp'),
+    clientName: chooseClientName(
+      [clientName, clientNameHeader?.slice(0, MAX_CLIENT_NAME_CHARS), tokenName],
+      'mcp',
+    ),
     appHost,
   };
 }

@@ -9,6 +9,7 @@
 
 import { readCredentials } from './credentials.js';
 import { safeFetch } from './oauth-client.js';
+import { CLIENT_VERSION } from './version.js';
 import {
   CLIENT_CAPABILITIES_META_KEY,
   CLIENT_INFO_META_KEY,
@@ -162,7 +163,7 @@ async function probeProtocolVersions(
           params: {
             _meta: {
               [PROTOCOL_VERSION_META_KEY]: MODERN_PROTOCOL_VERSION,
-              [CLIENT_INFO_META_KEY]: { name: 'curio-doctor', version: '1.0.0' },
+              [CLIENT_INFO_META_KEY]: { name: 'curio-doctor', version: CLIENT_VERSION },
               [CLIENT_CAPABILITIES_META_KEY]: {},
             },
           },
@@ -227,7 +228,7 @@ async function probeMcpCapabilities(
           params: {
             protocolVersion: '2025-06-18',
             capabilities: {},
-            clientInfo: { name: 'curio-doctor', version: '1.0.0' },
+            clientInfo: { name: 'curio-doctor', version: CLIENT_VERSION },
           },
         }),
         signal: AbortSignal.timeout(timeoutMs),

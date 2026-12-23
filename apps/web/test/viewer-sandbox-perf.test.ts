@@ -105,7 +105,7 @@ describe('artifact viewer reload and responsiveness wiring', () => {
     expect(page).toContain('{...pendingEditFocus}');
     expect(page).toContain('{...unsavedEditsFocus}');
     expect(page).toContain('{...deleteArtifactFocus}');
-    expect(inspect).toContain("useDialogFocusRestore('[data-testid=\"artifact-actions-menu\"]')");
+    expect(inspect).toContain("useDialogFocusRestore('[data-testid=\"artifact-more-menu\"]')");
     expect(inspect).toContain('{...focus}');
     expect(page).toContain('renderMode={viewerDoc?.mode ?? null}');
   });

@@ -402,8 +402,8 @@ export class AiCompleteService {
     let usage: AiUsage | null = null;
     let endedEarly: Error | null = null;
     let finished = false;
-    let remaining = 0;
-    let actual: AiUsage = { prompt_tokens: 0, completion_tokens: 0, total_tokens: 0 };
+    let remaining: number;
+    let actual: AiUsage;
     try {
       for await (const chunk of this.readUpstream(body, signal, (bytes) => lease?.retain(bytes))) {
         // Keep usage from a combined frame even if the consumer cancels at the yield.

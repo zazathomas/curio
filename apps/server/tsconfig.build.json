@@ -8,13 +8,10 @@
     ],
     "moduleResolution": "Bundler",
     "module": "ESNext",
-    "baseUrl": "../..",
     "paths": {
-      "@curio/shared": [
-        "packages/shared/dist/index.d.ts"
+      "@curio/shared": ["../../packages/shared/dist/index.d.ts"
       ],
-      "@curio/shared/*": [
-        "packages/shared/dist/*.d.ts"
+      "@curio/shared/*": ["../../packages/shared/dist/*.d.ts"
       ]
     }
   },

@@ -104,8 +104,9 @@ services:
     security_opt:
       - no-new-privileges:true
       - seccomp:./docker/inspection-seccomp.json
-    pids_limit: 256
-    mem_limit: 1g
+    # Two heavy pages render at once (about 1.2 GB and 310 processes at peak); lower limits crash them.
+    pids_limit: 512
+    mem_limit: 2g
     cpus: 1.0
 
   mailpit:

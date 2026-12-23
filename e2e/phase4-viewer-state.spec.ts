@@ -210,7 +210,7 @@ test.describe('viewer state boundaries', () => {
     await stream.dropped;
     await expect(page.getByTestId('markdown-readonly-viewer')).toContainText('first body');
 
-    await page.getByTestId('artifact-actions-menu').click();
+    await page.getByTestId('artifact-more-menu').click();
     await page.getByRole('menuitem', { name: /Raw source/ }).click();
     const source = page.getByLabel('Artifact source');
     await expect(source).toHaveValue('# first body\n');

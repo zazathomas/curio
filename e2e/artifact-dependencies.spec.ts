@@ -115,7 +115,7 @@ test.describe('declared source pins', () => {
     await page.goto(`/a/${source.slug}/history?from=4&to=5`);
     const state = page.getByTestId('history-diff-state');
     await expect(state).toHaveAttribute('data-state', 'pruned');
-    await expect(state).toContainText('Version 4 was pruned');
+    await expect(state).toContainText('Version 4 has been removed');
     await expect(state).toContainText('no other diff is shown in its place');
     await expect(page.getByTestId('history-diff')).toHaveCount(0);
     await openInspect(page, dependent.slug);

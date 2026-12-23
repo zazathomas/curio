@@ -2,8 +2,8 @@ apiVersion: v2
 name: curio
 description: Curio — self-hostable multi-agent artifacts platform
 type: application
-version: 1.0.0
-appVersion: "1.0.0"
+version: 1.0.1
+appVersion: "1.0.1"
 keywords:
   - artifacts
   - mcp

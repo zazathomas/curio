@@ -75,6 +75,8 @@ export interface BridgeOptions {
   onReady?: () => void;
   /** Opaque edge colour the artifact reported (presentational; for the adaptive contrast edge). */
   onAppearance?: (background: string) => void;
+  /** Gallery cards only: the frame's own picture of itself, as an inert raster data URL. */
+  onThumbnail?: (image: string) => void;
   onDownload?: (info: { filename: string; bytes: number }) => void;
   onStorageActivity?: (info: { op: string; key?: string | undefined }) => void;
   onSelection?: (quote: string) => void;
@@ -732,6 +734,10 @@ export function connectBridge(iframe: HTMLIFrameElement, options: BridgeOptions)
       }
       if (message.type === 'curio:appearance') {
         options.onAppearance?.(message.background);
+        return;
+      }
+      if (message.type === 'curio:thumbnail') {
+        options.onThumbnail?.(message.image);
         return;
       }
       if (message.type === 'curio:fragment:subscribe') {

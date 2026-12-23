@@ -650,7 +650,7 @@ export async function prepareModernListen(
     }
   }
 
-  let desired = distinct.length;
+  const desired = distinct.length;
   if (desired > 0) route.subscriptions?.adjustDesired(desired);
   const authorized: { uri: string; artifactId: string }[] = [];
   try {
@@ -664,7 +664,6 @@ export async function prepareModernListen(
   } catch (error) {
     for (const reservation of reservations.values()) reservation.release();
     if (desired > 0) route.subscriptions?.adjustDesired(-desired);
-    desired = 0;
     throw error;
   }
 
@@ -676,7 +675,6 @@ export async function prepareModernListen(
   }
   const released = distinct.length - authorized.length;
   if (released > 0) {
-    desired -= released;
     route.subscriptions?.adjustDesired(-released);
   }
 

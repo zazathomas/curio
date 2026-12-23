@@ -127,7 +127,7 @@ export class TailscaleIdentityPlugin implements CurioIdentityPlugin {
     const cached = this.cache.get(address);
     const now = this.now();
     if (cached && now - cached.at < WHOIS_CACHE_TTL_MS) return cached.value;
-    let value: TailscaleWhoIsResponse | null = null;
+    let value: TailscaleWhoIsResponse | null;
     try {
       value = this.options.whois
         ? await this.options.whois(address)

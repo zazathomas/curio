@@ -251,7 +251,7 @@ function boundedCount(max = 1_000_000) {
 const MAX_IMAGE_BASE64_CHARS = maxBase64Length(MAX_INSPECT_IMAGE_BYTES);
 const MAX_SOURCE_BASE64_CHARS = maxBase64Length(MAX_INSPECT_ASSET_BYTES);
 
-function issue(ctx: z.RefinementCtx, path: (string | number)[], message: string): void {
+function issue(ctx: z.RefinementCtx, path: PropertyKey[], message: string): void {
   ctx.addIssue({ code: z.ZodIssueCode.custom, path, message });
 }
 

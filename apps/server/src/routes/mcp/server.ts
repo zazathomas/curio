@@ -9,6 +9,7 @@ import {
   CallToolRequestSchema,
   ListToolsRequestSchema,
 } from '@modelcontextprotocol/sdk/types.js';
+import { chooseClientName } from '@curio/shared';
 import type { Actor } from '../../context.js';
 import { supportsMcpApps } from '../../services/mcpApp.js';
 import { MCP_INSTRUCTIONS, toolDescriptorsFor } from './registry.js';
@@ -33,7 +34,7 @@ export function buildServer(deps: McpDeps, actor: Actor, options: BuildServerOpt
 
   const clientName = (): string => {
     const version = server.getClientVersion();
-    return version?.name?.slice(0, 64) ?? actor.clientName;
+    return chooseClientName([version?.name?.slice(0, 64)], actor.clientName);
   };
 
   // Session id recorded on every mutation (LC-6) is the MCP session/transport id; the

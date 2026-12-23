@@ -46,7 +46,7 @@ Use **Postgres 16** for production (SQLite is for single-node local or small-tea
 3. **Backups & retention**:
    - Enable point-in-time recovery (PITR) on Postgres. On SQLite, schedule `POST /api/v1/admin/db/backup` (online, consistent, written to `BACKUP_DIR`) and ship the files off-host; keep the database on a named volume (see [SQLite durability](deployment.md#sqlite-durability)).
    - Configure `RETENTION_DAYS` and `RETENTION_PURGE_GRACE_DAYS` (default `7`, live-configurable in **Operator → Policies**). Artifacts with `legal_hold = true` are always skipped by retention sweeps and manual permanent deletes.
-   - Default per-artifact version cap is **5** (configurable per artifact from `1` to `20`, absolute ceiling `20`). Lowering a cap below existing versions requires explicit truncation confirmation.
+   - Default per-artifact version cap is **25** (configurable per artifact from `1` to `100`, absolute ceiling `100`; operator policy values above the ceiling resolve to `100`). Lowering a cap below existing versions requires explicit truncation confirmation, and a `legal_hold` refuses any lowering that would delete versions.
 
 ---
 

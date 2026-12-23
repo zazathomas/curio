@@ -113,7 +113,7 @@ Production magic-link and hybrid modes require SMTP. Without SMTP, Curio writes 
 | `POLICY_INVITE_DELIVERY_OVERRIDE` | `false` | `hybrid` / plugin-hybrid only: let a signed-in user pick `magic_link` or `sso` per invite. Agents always send the policy default. |
 | `INVITE_EXPIRY_DAYS` | `30` | Lifetime of pending email invites. |
 | `MAX_GRANTS_PER_ARTIFACT` | `50` | Cap on direct grants per artifact. |
-| `MAX_VERSIONS_PER_ARTIFACT` | `0` (unlimited) | Server-wide ceiling on the per-artifact version cap. |
+| `MAX_VERSIONS_PER_ARTIFACT` | `0` (uses built-in default `25`) | Default per-artifact version cap when an artifact has no `max_versions`; values above the absolute ceiling `100` resolve to `100`. A per-artifact `max_versions` overrides this default within `1–100`. |
 
 ## Rendering & Capabilities
 

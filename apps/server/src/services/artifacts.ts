@@ -318,7 +318,7 @@ export class ArtifactService {
     actor: Actor,
     slug: string,
     maxVersions: number | null,
-    options: { truncate?: boolean } = {},
+    options: { truncate?: boolean; expectedVersions?: number[] } = {},
   ): ReturnType<ArtifactLibrary['setMaxVersions']> {
     return this.library.setMaxVersions(actor, slug, maxVersions, options);
   }

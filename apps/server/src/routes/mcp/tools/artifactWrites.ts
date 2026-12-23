@@ -6,7 +6,13 @@
 
 import { z } from 'zod';
 import { createArtifactSchema, forkSchema, mcpUpdateArtifactSchema } from '@curio/shared';
-import { ok, pendingCapabilityPayload, takeIdempotencyKey } from '../results.js';
+import {
+  normalizeArtifactTypeArgument,
+  ok,
+  pendingCapabilityPayload,
+  takeIdempotencyKey,
+  withUntrustedNotice,
+} from '../results.js';
 import { slugFrom } from '../uri.js';
 import { assertReadSha256 } from '../../../services/boundedReads.js';
 import type { McpToolName, ToolHandler } from '../contracts.js';
@@ -14,7 +20,14 @@ import type { McpToolName, ToolHandler } from '../contracts.js';
 export const artifactWriteHandlers: Partial<Record<McpToolName, ToolHandler>> = {
   async curio_create(ctx, args) {
     const { idempotencyKey, rest } = takeIdempotencyKey(args);
-    const input = createArtifactSchema.parse(rest);
+    // MCP accepts short type names (markdown, md, ...); normalize before validation and
+    // before the idempotency fingerprint so short and canonical spellings replay identically.
+    const normalizedType = normalizeArtifactTypeArgument(rest.type, ['type']);
+    const normalizedRest =
+      normalizedType === undefined || normalizedType === rest.type
+        ? rest
+        : { ...rest, type: normalizedType };
+    const input = createArtifactSchema.parse(normalizedRest);
     const result = await ctx.deps.artifacts.create(ctx.actor, input, idempotencyKey);
     return ok({
       slug: result.slug,
@@ -64,12 +77,17 @@ export const artifactWriteHandlers: Partial<Record<McpToolName, ToolHandler>> = 
       .object({
         artifact: z.string(),
         patches: z
-          .array(z.object({ file: z.string().optional(), search: z.string(), replace: z.string() }))
+          .array(
+            z
+              .object({ file: z.string().optional(), search: z.string(), replace: z.string() })
+              .strict(),
+          )
           .min(1),
         parent_version: z.number().int().positive(),
         if_sha256: z.string().regex(/^[a-f0-9]{64}$/).optional(),
         change_note: z.string().optional(),
       })
+      .strict()
       .parse(args);
     const { artifact: artifactRef, if_sha256: ifSha256, ...patchInput } = input;
     const slug = slugFrom(artifactRef);
@@ -131,7 +149,7 @@ export const artifactWriteHandlers: Partial<Record<McpToolName, ToolHandler>> = 
       version: input.version,
       ...(input.change_note ? { change_note: input.change_note } : {}),
     });
-    return ok({
+    const payload = {
       slug: result.slug,
       url: result.url,
       version: result.version,
@@ -141,7 +159,13 @@ export const artifactWriteHandlers: Partial<Record<McpToolName, ToolHandler>> = 
       resource_uri: result.resource_uri,
       ...(result.no_op ? { no_op: true } : {}),
       ...pendingCapabilityPayload(result),
-    });
+    };
+    // A note that matches the caller's input is an echo of this call; otherwise the echoed
+    // note may be another user's version note (for example on a no-op restore).
+    const echoesCaller = input.change_note !== undefined && result.change_note === input.change_note;
+    return echoesCaller
+      ? ok(payload)
+      : ok(withUntrustedNotice(payload, ['version_notes'], { includeKinds: true }));
   },
 
   async curio_fork(ctx, args) {

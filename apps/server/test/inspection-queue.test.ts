@@ -358,9 +358,11 @@ describe('inspection queue server client: availability and admission', () => {
     const svc = new InspectionQueueService({ config: testConfig(root), queueLimits: { pollMs: 100 } });
     const pending = svc.execute(job);
     await waitForFile(path.join(root, 'inbox', `${job.job_id}.job.json`));
+    // Listen first: the job may be refused as soon as the directory is swapped.
+    const refused = expect(pending).rejects.toMatchObject({ code: 'inspection_queue_unavailable' });
     await rename(path.join(root, 'outbox'), path.join(root, 'previous'));
     await symlink(outside, path.join(root, 'outbox'));
-    await expect(pending).rejects.toMatchObject({ code: 'inspection_queue_unavailable' });
+    await refused;
     expect(await readFile(path.join(outside, name), 'utf8')).toBe(sentinel);
     expect(await readdir(outside)).toEqual([name]);
     expect(await readdir(path.join(root, 'inbox'))).toEqual([]);
@@ -377,10 +379,12 @@ describe('inspection queue server client: availability and admission', () => {
     const svc = new InspectionQueueService({ config: testConfig(root) });
     const pending = svc.execute(makeJob(jobId(46)));
     await waitForFile(path.join(root, 'outbox'));
+    // Listen first: the job may be refused as soon as the directory is swapped.
+    const refused = expect(pending).rejects.toMatchObject({ code: 'inspection_queue_unavailable' });
     await rename(path.join(root, 'inbox'), path.join(root, 'previous'));
     await symlink(outside, path.join(root, 'inbox'));
     await rm(lock, { recursive: true });
-    await expect(pending).rejects.toMatchObject({ code: 'inspection_queue_unavailable' });
+    await refused;
     expect(await readFile(sentinel, 'utf8')).toBe('KEEP');
     expect(await readdir(outside)).toEqual([path.basename(sentinel)]);
   });
@@ -445,8 +449,9 @@ describe('inspection queue server client: availability and admission', () => {
     const root = await tempDir();
     const queueDir = path.join(root, 'queue');
     const svc = new InspectionQueueService({ config: testConfig(queueDir), queueLimits: { waitGraceMs: 100, pollMs: 5 } });
+    // Generous deadlines: the fake worker answers at once, and a slow disk must not time a job out first.
     const id = jobId(3);
-    const job = makeJob(id, 100);
+    const job = makeJob(id, 5000);
 
     const malformed = respondWith(queueDir, id, async () => '{not-json');
     const result = await svc.execute(job);
@@ -458,7 +463,7 @@ describe('inspection queue server client: availability and admission', () => {
     }
 
     const id2 = jobId(4);
-    const job2 = makeJob(id2, 100);
+    const job2 = makeJob(id2, 5000);
     const wrongIdentity = inspectResultSchema.parse(await successResult(job2));
     const shuffled = { ...wrongIdentity, job_id: jobId(99) };
     const mismatched = respondWith(queueDir, id2, async () => JSON.stringify(shuffled));
@@ -468,7 +473,7 @@ describe('inspection queue server client: availability and admission', () => {
     if (result2.status !== 'ok') expect(result2.error.details?.reason).toBe('invalid_payload');
 
     const id3 = jobId(5);
-    const job3 = makeJob(id3, 100);
+    const job3 = makeJob(id3, 5000);
     const badDims = await successResult(job3);
     badDims.captures[0]!.width = 9;
     const badDimsResponder = respondWith(queueDir, id3, async () => JSON.stringify(badDims));
@@ -478,7 +483,7 @@ describe('inspection queue server client: availability and admission', () => {
     if (result3.status !== 'ok') expect(result3.error.details?.reason).toBe('invalid_payload');
 
     const id4 = jobId(6);
-    const job4 = makeJob(id4, 100);
+    const job4 = makeJob(id4, 5000);
     const badMime = await successResult(job4);
     badMime.captures[0]!.mime = 'image/jpeg';
     const badMimeResponder = respondWith(queueDir, id4, async () => JSON.stringify(badMime));
@@ -487,7 +492,7 @@ describe('inspection queue server client: availability and admission', () => {
     expect(result4.status).toBe('unavailable');
     if (result4.status !== 'ok') expect(result4.error.details?.reason).toBe('invalid_payload');
 
-    const tinyJob = makeJob(jobId(51));
+    const tinyJob = makeJob(jobId(51), 5000);
     const tiny = await successResult(tinyJob);
     const pixel = await sharp({ create: { width: 1, height: 1, channels: 3, background: 'red' } }).png().toBuffer();
     Object.assign(tiny.captures[0]!, { width: 1, height: 1, data_base64: pixel.toString('base64'), byte_length: pixel.length });
@@ -498,7 +503,7 @@ describe('inspection queue server client: availability and admission', () => {
     expect(rejected).toMatchObject({ status: 'unavailable', error: { details: { reason: 'invalid_payload' } }, summary: { capture_count: 0 } });
     expect(rejected).not.toHaveProperty('captures');
 
-    const job5 = makeJob(jobId(50));
+    const job5 = makeJob(jobId(50), 5000);
     const corrupt = await successResult(job5);
     const capture = corrupt.captures[0]!;
     const png = Buffer.from(capture.data_base64, 'base64');
@@ -694,7 +699,7 @@ describe('inspection queue server client: availability and admission', () => {
     const first = svc1.execute(makeJob(firstId, 2_000), { signal: controller.signal });
     await waitForFile(path.join(queueDir, 'inbox', `${firstId}.job.json`));
     await expect(
-      svc2.execute(makeJob(jobId(9), 100)),
+      svc2.execute(makeJob(jobId(9), 2_000)),
     ).rejects.toMatchObject({ status: 503, code: 'work_overloaded', details: { reason: 'queue_full' } });
     controller.abort();
     await expect(first).rejects.toMatchObject({ status: 503, code: 'inspection_cancelled' });

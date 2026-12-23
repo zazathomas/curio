@@ -14,7 +14,7 @@ test('owner sets the default and viewers can exit until reopening', async ({ bro
 
   await page.goto(path);
   const exit = page.getByTestId('exit-focus');
-  const menu = page.getByTestId('artifact-actions-menu');
+  const menu = page.getByTestId('artifact-more-menu');
   const setting = page.getByRole('menuitemcheckbox', { name: 'Open in Focus mode by default' });
   await menu.click();
   await expect(setting).toHaveAttribute('aria-checked', 'false');

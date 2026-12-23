@@ -9,10 +9,16 @@ import { fileURLToPath } from 'node:url';
 
 const cli = createRequire(import.meta.url).resolve('@playwright/test/cli');
 let base = Number(process.env.E2E_PORT ?? 3210);
-// `--shard=N/M` runs only bin N of M (1-indexed) and is what CI uses, one job per bin.
+// `--shard=N/M` runs only job N of M (1-indexed) and is what CI uses. `--parallel=K` splits every
+// job into K bins that run side by side, each with its own server, ports, database and browser.
 // Without it the whole suite is split locally into an auto-scaled bin count (2-4) or
 // CURIO_E2E_SHARDS when explicitly set.
 const shardArg = process.argv.find((arg) => arg.startsWith('--shard='));
+const parallelArg = process.argv.find((arg) => arg.startsWith('--parallel='));
+const parallel = parallelArg === undefined ? 1 : Number(parallelArg.slice('--parallel='.length));
+if (!Number.isInteger(parallel) || parallel < 1 || parallel > 4 || (parallelArg !== undefined && shardArg === undefined)) {
+  throw new Error('Expected --parallel=1-4 together with --shard=N/M');
+}
 const reuseWebDist = process.argv.includes('--reuse-web-dist');
 if (reuseWebDist && process.env.E2E_WEB_DIST_PATH?.trim()) {
   throw new Error('--reuse-web-dist cannot be combined with E2E_WEB_DIST_PATH');
@@ -27,6 +33,7 @@ if (shardArg !== undefined) {
   if (!Number.isInteger(shard) || shard < 1 || shard > count) {
     throw new Error(`Expected shard 1-${count}, received ${match[1]}`);
   }
+  count *= parallel;
 } else {
   const countEnv = process.env.CURIO_E2E_SHARDS?.trim();
   count = countEnv ? Number(countEnv) : Math.min(4, Math.max(2, Math.floor(availableParallelism() / 2)));
@@ -59,8 +66,8 @@ async function available(start, span) {
 }
 if (!dry) {
   // Independent shard invocations get disjoint ten-port ranges so they can share a host.
-  const span = shard ? 10 : count * 10;
-  for (let attempt = 0; !await available(shard ? base + 10 * (shard - 1) : base, span); attempt++) {
+  const span = shard ? 10 * parallel : count * 10;
+  for (let attempt = 0; !await available(shard ? base + 10 * parallel * (shard - 1) : base, span); attempt++) {
     if (attempt >= 8) throw new Error('Cannot find a free browser test port range');
     base = 20000 + ((process.pid + attempt) % 500) * 50;
   }
@@ -105,7 +112,7 @@ if (!dry) {
     rmSync(snapshot, { recursive: true, force: true });
     cpSync(source, snapshot, { recursive: true });
     webDistPath = snapshot;
-  } else if (!shard && !webDistPath) {
+  } else if ((!shard || parallel > 1) && !webDistPath) {
     rmSync(snapshot, { recursive: true, force: true });
     await buildWebAppOnce(snapshot);
     webDistPath = snapshot;
@@ -179,21 +186,28 @@ try {
   }
   console.error('Estimated test seconds per shard:', bins.map(b => Math.round(b.ms / 1000)));
   if (shard) {
-    const bin = bins[shard - 1];
+    const mine = Array.from({ length: parallel }, (_, offset) => (shard - 1) * parallel + offset + 1);
     if (dry) {
       // Print only assigned paths so the listing stays pipeable.
-      for (const name of bin.files) console.log(name);
-    } else if (bin.files.length) {
-      // Verify strictly against this shard's assignment: an orphaned file in no bin,
-      // or a file claimed by two shards, fails the run instead of silently passing.
-      const expected = new Set(inventory.filter(row => bin.files.includes(row.file)).map(row => row.id));
-      const assigned = expected.size;
-      if (!assigned) throw new Error('Shard ' + shard + '/' + count + ' has no inventoried tests');
-      for (const { id, ran } of await collect(shard, bin.files)) {
-        if (!expected.delete(id) || !ran) throw new Error('Unexpected, duplicated or unreported test: ' + id);
-      }
-      if (expected.size) throw new Error('Missing ' + expected.size + ' Playwright tests from shard ' + shard + '/' + count);
-      console.error('Verified inventory for shard ' + shard + '/' + count + ':', assigned, 'tests in', bin.files.length, 'files');
+      for (const index of mine) for (const name of bins[index - 1].files) console.log(name);
+    } else {
+      // Verify strictly against each bin's assignment: an orphaned file in no bin, or a file
+      // claimed by two bins, fails the run instead of silently passing.
+      const runs = await Promise.allSettled(mine.map(async (index) => {
+        const { files } = bins[index - 1];
+        if (!files.length) return;
+        const label = 'bin ' + index + '/' + count;
+        const expected = new Set(inventory.filter(row => files.includes(row.file)).map(row => row.id));
+        const assigned = expected.size;
+        if (!assigned) throw new Error(label + ' has no inventoried tests');
+        for (const { id, ran } of await collect(index, files)) {
+          if (!expected.delete(id) || !ran) throw new Error('Unexpected, duplicated or unreported test: ' + id);
+        }
+        if (expected.size) throw new Error('Missing ' + expected.size + ' Playwright tests from ' + label);
+        console.error('Verified inventory for ' + label + ':', assigned, 'tests in', files.length, 'files');
+      }));
+      const failed = runs.find((run) => run.status === 'rejected');
+      if (failed) throw failed.reason;
     }
   } else {
     const runs = await Promise.allSettled(bins.map((b, i) => collect(i + 1, b.files)));

@@ -1,5 +1,13 @@
+import { createHash } from 'node:crypto';
 import { afterEach, describe, expect, it } from 'vitest';
-import { applyPatches, createArtifactSchema, shareRequestSchema } from '@curio/shared';
+import { sql } from 'drizzle-orm';
+import {
+  ABSOLUTE_MAX_VERSIONS_PER_ARTIFACT,
+  DEFAULT_VERSIONS_PAGE_LIMIT,
+  applyPatches,
+  createArtifactSchema,
+  shareRequestSchema,
+} from '@curio/shared';
 import { createHarness, jsonRequest, type Harness } from './helpers.js';
 import { hashToken } from '../src/services/crypto.js';
 import type { ApiToken } from '../src/db/types.js';
@@ -264,7 +272,7 @@ describe('MCP probe schema, diagnostics, and fencing fixes', () => {
     });
     const slug = String(created.data.slug);
 
-    // Raise rolling retention window from default 5 to 12.
+    // Raise rolling retention window from the default 25 to 12.
     const raised = await callTool(harness, token, sessionId, 'curio_set_governance', {
       artifact: slug,
       max_versions: 12,
@@ -292,21 +300,127 @@ describe('MCP probe schema, diagnostics, and fencing fixes', () => {
     expect(lowerConflict.isError).toBe(true);
     expect(lowerConflict.data.error).toBe('truncation_required');
 
-    // Out-of-range max_versions fails with validation_error.
+    // Out-of-range max_versions fails with validation_error (ceiling 100).
     const outOfRange = await callTool(harness, token, sessionId, 'curio_set_governance', {
       artifact: slug,
-      max_versions: 21,
+      max_versions: 101,
     });
     expect(outOfRange.isError).toBe(true);
     expect(outOfRange.data.error).toBe('validation_error');
 
-    // Reset max_versions to null -> effective cap returns to default 5.
+    // Reset max_versions to null -> effective cap returns to default 25.
     const reset = await callTool(harness, token, sessionId, 'curio_set_governance', {
       artifact: slug,
       max_versions: null,
     });
     expect(reset.isError).toBe(false);
-    expect(reset.data).toMatchObject({ slug, max_versions: null, effective_max_versions: 5 });
+    expect(reset.data).toMatchObject({ slug, max_versions: null, effective_max_versions: 25 });
+  });
+
+  it('bounds curio_versions metadata with limit/default and reports more_available', async () => {
+    harness = await createHarness();
+    const owner = await signIn(harness, 'versions-page@example.com');
+    const token = await issueToken(harness, owner.userId, ['curio:read', 'curio:write']);
+    const sessionId = await openSession(harness, token);
+
+    const created = await callTool(harness, token, sessionId, 'curio_create', {
+      title: 'Many versions',
+      type: 'text/markdown',
+      content: 'SECRET_VERSION_BODY\n',
+    });
+    const slug = String(created.data.slug);
+    const artifact = await harness.repo.findArtifactBySlug(slug);
+    expect(artifact).toBeTruthy();
+    for (let version = 2; version <= 100; version += 1) {
+      await harness.repo.insertVersion({
+        id: crypto.randomUUID(),
+        artifactId: artifact!.id,
+        version,
+        title: 'Many versions',
+        type: 'text/markdown',
+        language: null,
+        content: `SECRET_VERSION_BODY ${version}`,
+        files: null,
+        compiledJs: null,
+        contentSha256: createHash('sha256').update(`body ${version}`).digest('hex'),
+        byteSize: 20,
+        capabilities: [],
+        changeNote: `Version ${version}`,
+        createdBy: owner.userId,
+        createdVia: 'web',
+        sessionId: null,
+        createdAt: Date.now(),
+      });
+    }
+    await harness.repo.query.run(
+      sql`UPDATE artifacts SET current_version = 100 WHERE id = ${artifact!.id}`,
+    );
+
+    const list = await rpc(harness, token, 'tools/list', {}, sessionId);
+    const tools = (list.body.result as {
+      tools: { name: string; inputSchema: { properties: Record<string, Record<string, unknown>> } }[];
+    }).tools;
+    const versionsTool = tools.find((tool) => tool.name === 'curio_versions');
+    expect(versionsTool?.inputSchema.properties.limit).toMatchObject({
+      type: 'integer',
+      minimum: 1,
+      maximum: ABSOLUTE_MAX_VERSIONS_PER_ARTIFACT,
+      default: DEFAULT_VERSIONS_PAGE_LIMIT,
+    });
+
+    const defaultPage = await callTool(harness, token, sessionId, 'curio_versions', { artifact: slug });
+    expect(defaultPage.isError).toBe(false);
+    const defaultRows = defaultPage.data.versions as Record<string, unknown>[];
+    expect(defaultRows).toHaveLength(25);
+    expect(defaultRows[0]?.version).toBe(100);
+    expect(defaultRows[0]?.author_email).toBe('versions-page@example.com');
+    expect(defaultRows.at(-1)?.version).toBe(76);
+    expect(defaultPage.data).toMatchObject({ total_versions: 100, more_available: true });
+    expect(String(defaultPage.data.hint)).toContain('25 most recent of 100');
+    for (const row of defaultRows) {
+      expect(Object.keys(row).sort()).toEqual([
+        'author_email',
+        'author_id',
+        'byte_size',
+        'change_note',
+        'client',
+        'content_sha256',
+        'created_at',
+        'session_id',
+        'version',
+      ]);
+    }
+    expect(defaultPage.text).not.toContain('SECRET_VERSION_BODY');
+    const wireSize = (page: { text: string; data: Record<string, unknown> }): number =>
+      Buffer.byteLength(
+        JSON.stringify({ content: [{ type: 'text', text: page.text }], structuredContent: page.data }),
+      );
+    expect(wireSize(defaultPage)).toBeLessThan(25 * 1024);
+
+    const fullPage = await callTool(harness, token, sessionId, 'curio_versions', {
+      artifact: slug,
+      limit: 100,
+    });
+    expect(fullPage.isError).toBe(false);
+    expect((fullPage.data.versions as unknown[]).length).toBe(100);
+    expect(fullPage.data).toMatchObject({ total_versions: 100, more_available: false });
+    expect(fullPage.data).not.toHaveProperty('hint');
+    // A 100-row page is well over the 25 KiB budget, which is why the default page is 25.
+    expect(wireSize(fullPage)).toBeGreaterThan(25 * 1024);
+
+    const onePage = await callTool(harness, token, sessionId, 'curio_versions', {
+      artifact: slug,
+      limit: 1,
+    });
+    expect((onePage.data.versions as { version: number }[]).map((row) => row.version)).toEqual([100]);
+    expect(onePage.data).toMatchObject({ total_versions: 100, more_available: true });
+
+    const overLimit = await callTool(harness, token, sessionId, 'curio_versions', {
+      artifact: slug,
+      limit: 101,
+    });
+    expect(overLimit.isError).toBe(true);
+    expect(overLimit.data.error).toBe('validation_error');
   });
 
   it('returns consistent absolute url in curio_get and forwards warnings + patch bundle hint', async () => {

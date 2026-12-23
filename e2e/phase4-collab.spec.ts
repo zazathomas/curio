@@ -64,12 +64,6 @@ test.describe('M23 time-bounded (JIT) grants', () => {
   });
 });
 
-/** Grouped toolbar controls (Edit, Activity, …) live behind the single More menu. */
-async function clickMoreItem(page: Page, testId: string): Promise<void> {
-  await page.getByTestId('artifact-more-menu').click();
-  await page.getByTestId(testId).click();
-}
-
 test.describe('M24 staged edit proposals', () => {
   test('contributor proposes in the UI and the owner accepts the diff into v2', async ({ page, context, browser }) => {
     await signIn(context, 'prop-ui-owner@example.com');
@@ -87,8 +81,7 @@ test.describe('M24 staged edit proposals', () => {
     await signIn(contributorContext, 'prop-ui-contrib@example.com');
     await contributorPage.goto(`/a/${slug}`);
     await expect(contributorPage.locator('h1').first()).toHaveText('Proposal target');
-    // A contributor never gets the direct publish path; proposing lives in the More menu.
-    await contributorPage.getByTestId('artifact-more-menu').click();
+    // A contributor never gets the direct publish path; proposing is a visible toolbar action.
     await expect(contributorPage.getByTestId('propose-edit')).toBeVisible();
     await contributorPage.getByTestId('propose-edit').click();
     await expect(contributorPage.getByTestId('proposals-drawer')).toBeVisible();
@@ -232,14 +225,14 @@ test.describe('M26 follow presenter & rich Markdown', () => {
 
     await page.setViewportSize({ width: 1440, height: 900 });
     await page.goto(`/a/${slug}`);
-    await clickMoreItem(page, 'enter-edit-mode');
+    await page.getByTestId('enter-edit-mode').click();
     await expect(page.getByTestId('markdown-collab-editor')).toBeVisible();
 
     const followerContext = await browser.newContext({ viewport: { width: 1440, height: 900 } });
     const followerPage = await followerContext.newPage();
     await signIn(followerContext, 'follow-follower@example.com');
     await followerPage.goto(`/a/${slug}`);
-    await clickMoreItem(followerPage, 'enter-edit-mode');
+    await followerPage.getByTestId('enter-edit-mode').click();
     await expect(followerPage.getByTestId('markdown-collab-editor')).toBeVisible();
 
     // Both peers publish presence; the follower clicks the presenter's chip.
@@ -272,7 +265,7 @@ test.describe('M26 follow presenter & rich Markdown', () => {
     const slug = await newMarkdown(page, 'Slash doc', '# Slash doc\n\nFirst line.\n');
     await page.setViewportSize({ width: 1440, height: 900 });
     await page.goto(`/a/${slug}`);
-    await clickMoreItem(page, 'enter-edit-mode');
+    await page.getByTestId('enter-edit-mode').click();
 
     const editor = page.getByTestId('markdown-collab-editor');
     await expect(editor).toBeVisible();
@@ -304,7 +297,7 @@ test.describe('M26 follow presenter & rich Markdown', () => {
     const slug = await newMarkdown(page, 'Selection doc', LONG_DOC);
     await page.setViewportSize({ width: 1440, height: 900 });
     await page.goto(`/a/${slug}`);
-    await clickMoreItem(page, 'enter-edit-mode');
+    await page.getByTestId('enter-edit-mode').click();
     const editor = page.getByTestId('markdown-collab-editor');
     await expect(editor).toBeVisible();
 
@@ -324,7 +317,7 @@ test.describe('M26 follow presenter & rich Markdown', () => {
     // Clicking the anchor chip locates and flashes the text in both edit and read-only modes.
     await page.getByTestId('comment-anchor').first().click();
     await expect(page.getByText('That anchor no longer matches')).toHaveCount(0);
-    await clickMoreItem(page, 'exit-edit-mode');
+    await page.getByTestId('exit-edit-mode').click();
     await expect(page.getByTestId('markdown-readonly-viewer')).toBeVisible();
     await page.getByTestId('comment-anchor').first().click();
     await expect(page.getByText('That anchor no longer matches')).toHaveCount(0);
@@ -362,7 +355,7 @@ test.describe('M26 follow presenter & rich Markdown', () => {
     const slug = await newMarkdown(page, 'Release checklist', markdown);
 
     await page.goto(`/a/${slug}`);
-    await clickMoreItem(page, 'enter-edit-mode');
+    await page.getByTestId('enter-edit-mode').click();
     const editor = page.getByTestId('markdown-collab-editor');
     await expect(editor).toBeVisible();
 
@@ -412,7 +405,6 @@ test.describe('M26 follow presenter & rich Markdown', () => {
     await expect(page.getByTestId('markdown-readonly-viewer')).toBeVisible();
     await expect(page.getByTestId('markdown-collab-editor')).toHaveCount(0);
     await expect(page.getByTestId('markdown-formatting-sidebar')).toHaveCount(0);
-    await page.getByTestId('artifact-more-menu').click();
     await expect(page.getByTestId('enter-edit-mode')).toBeVisible();
 
     // Clicking Edit enters edit mode and shows the right-side formatting sidebar.
@@ -441,7 +433,7 @@ test.describe('M26 follow presenter & rich Markdown', () => {
     // Save named version, then click Done to return to read-only viewer with persisted changes.
     await page.getByTestId('save-named-version').click();
     await expect(page.getByRole('status').filter({ hasText: 'Saved v' })).toBeVisible({ timeout: 15_000 });
-    await clickMoreItem(page, 'exit-edit-mode');
+    await page.getByTestId('exit-edit-mode').click();
     await expect(page.getByTestId('markdown-readonly-viewer')).toBeVisible();
     await expect(page.getByTestId('markdown-formatting-sidebar')).toHaveCount(0);
     await expect(page.getByTestId('markdown-readonly-viewer')).toContainText('Formatted via right sidebar');
@@ -480,7 +472,7 @@ test.describe('M26 follow presenter & rich Markdown', () => {
     await expect(viewer.locator('pre code .hljs-keyword').first()).toBeVisible({ timeout: 10_000 });
 
     // 3. Edit mode: code block also gets live syntax highlighting, and Enter continues checklists.
-    await clickMoreItem(page, 'enter-edit-mode');
+    await page.getByTestId('enter-edit-mode').click();
     const editor = page.getByTestId('markdown-collab-editor');
     await expect(editor.locator('pre code .hljs-keyword').first()).toBeVisible({ timeout: 10_000 });
 
@@ -497,7 +489,7 @@ test.describe('M26 follow presenter & rich Markdown', () => {
     // Save v2 and return to read-only viewer: checklists render as real <input type="checkbox"> items.
     await page.getByTestId('save-named-version').click();
     await expect(page.getByRole('status').filter({ hasText: 'Saved v' })).toBeVisible({ timeout: 15_000 });
-    await clickMoreItem(page, 'exit-edit-mode');
+    await page.getByTestId('exit-edit-mode').click();
     await expect(viewer.locator('input[type="checkbox"]')).toHaveCount(2);
     await expect(viewer).toContainText('First task');
     await expect(viewer).toContainText('Second task');
@@ -820,14 +812,14 @@ test.describe('M26 follow presenter on slides & anonymous isolation', () => {
 
     await page.setViewportSize({ width: 1440, height: 900 });
     await page.goto(`/a/${slug}`);
-    await clickMoreItem(page, 'enter-edit-mode');
+    await page.getByTestId('enter-edit-mode').click();
     await expect(page.getByTestId('slide-counter')).toContainText('Slide 1');
 
     const followerContext = await browser.newContext({ viewport: { width: 1440, height: 900 } });
     const followerPage = await followerContext.newPage();
     await signIn(followerContext, 'slides-follower@example.com');
     await followerPage.goto(`/a/${slug}`);
-    await clickMoreItem(followerPage, 'enter-edit-mode');
+    await followerPage.getByTestId('enter-edit-mode').click();
     await expect(followerPage.getByTestId('slide-counter')).toContainText('Slide 1');
 
     const chip = followerPage.getByTestId('collaborator-chip-slides-presenter@example.com');
@@ -912,8 +904,8 @@ test.describe('M26 follow presenter on Excalidraw', () => {
     await signIn(followerContext, 'board-follower@example.com');
     await page.goto(`/a/${slug}`);
     await followerPage.goto(`/a/${slug}`);
-    await clickMoreItem(page, 'enter-edit-mode');
-    await clickMoreItem(followerPage, 'enter-edit-mode');
+    await page.getByTestId('enter-edit-mode').click();
+    await followerPage.getByTestId('enter-edit-mode').click();
 
     // Excalidraw loads its canvas bundle (and local fonts) on both clients.
     await Promise.all([

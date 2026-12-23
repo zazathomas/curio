@@ -29,6 +29,7 @@ import type { Capability } from '@curio/shared';
 import { MAX_BRIDGE_LINK_URL_LENGTH, MIME, VENDOR_IMPORT_MAP } from '@curio/shared';
 import type { PolicyValues } from './policy.js';
 import { cdnSources } from '../middleware/security.js';
+import { THUMBNAIL_CAPTURE_SCRIPT } from './thumbnailCapture.js';
 
 // Single source of truth (packages/shared): the standalone HTML export embeds the same map.
 export { VENDOR_IMPORT_MAP };
@@ -93,6 +94,32 @@ export function loadVendorManifest(dir: string = vendorManifestDir()): VendorMan
 /** Test seam: forget cached manifests after changing `VENDOR_DIR` in-process. */
 export function resetVendorManifestCache(): void {
   vendorManifestCache.clear();
+}
+
+const VENDOR_VERSION_PATH_RE = /^\/vendor\/([0-9a-f]{16})\/(.+)$/;
+
+/**
+ * Content-addressed URL path of a vendored file: `/vendor/<hash>/<file>`. Browsers keep these files
+ * for a year and the page pins their exact hash, so a URL that outlived an upgrade would make
+ * every returning visitor's cached copy fail the integrity check. New bytes must mean a new URL.
+ */
+export function versionedVendorPath(vendorPath: string, manifest: VendorManifest | null): string {
+  const file = vendorPath.replace(/^\/vendor\//, '');
+  const sri = manifest?.files?.[file]?.sri;
+  if (!sri) return vendorPath;
+  const hash = Buffer.from(sri.replace(/^sha384-/, ''), 'base64').toString('hex').slice(0, 16);
+  return hash.length === 16 ? `/vendor/${hash}/${file}` : vendorPath;
+}
+
+/** Split a `/vendor/*` request into its file and whether its hash names the bytes on disk. */
+export function parseVendorRequest(
+  requestPath: string,
+  manifest: VendorManifest | null,
+): { path: string; version: 'none' | 'current' | 'other' } {
+  const match = VENDOR_VERSION_PATH_RE.exec(requestPath);
+  if (!match) return { path: requestPath, version: 'none' };
+  const path = `/vendor/${match[2]}`;
+  return { path, version: versionedVendorPath(path, manifest) === requestPath ? 'current' : 'other' };
 }
 
 function hmac(secret: string, payload: string): string {
@@ -1455,8 +1482,7 @@ function buildRegionBridgeScript(): string {
 export function buildThumbnailBootstrap(): string {
   return `<script>
 (function () {
-  "use strict";
-  var port = null;
+  "use strict";${THUMBNAIL_CAPTURE_SCRIPT}  var port = null;
   var lastAppearance = "";
   function edgeBackground() {
     var w = window.innerWidth || 0;
@@ -1502,6 +1528,7 @@ export function buildThumbnailBootstrap(): string {
     reportAppearance();
     window.addEventListener("load", reportAppearance);
     setTimeout(reportAppearance, 400);
+    watchForPicture(function (image) { port.postMessage({ type: "curio:thumbnail", image: image }); });
   });
   var api = { fragment: Object.freeze({ subscribe: function () { return function () {}; }, set: function () {} }) };
   Object.freeze(api);
@@ -1576,18 +1603,19 @@ function modulePreloadLink(href: string, sri?: string): string {
 function buildModulePreloads(
   options: ShellOptions,
   integrityFor: (vendorPath: string) => string | undefined,
+  urlFor: (vendorPath: string) => string,
 ): string[] {
   if (!options.preloadReactApp) return [];
   const links: string[] = [];
   const reactStackPath = VENDOR_IMPORT_MAP.react;
   if (reactStackPath) {
-    links.push(modulePreloadLink(`${options.assetBase}${reactStackPath}`, integrityFor(reactStackPath)));
+    links.push(modulePreloadLink(urlFor(reactStackPath), integrityFor(reactStackPath)));
   }
   if (options.appUrl) {
     links.push(modulePreloadLink(options.appUrl));
   }
   for (const vendorPath of options.preloadVendorPaths ?? []) {
-    links.push(modulePreloadLink(`${options.assetBase}${vendorPath}`, integrityFor(vendorPath)));
+    links.push(modulePreloadLink(urlFor(vendorPath), integrityFor(vendorPath)));
   }
   return links;
 }
@@ -1597,9 +1625,15 @@ function headCommon(options: ShellOptions): string {
   // the Tailwind runtime script and the import map's integrity dictionary, so a tampered
   // vendored bundle is rejected by the browser instead of executing.
   const manifest = loadVendorManifest();
+  const urlFor = (vendorPath: string): string => `${options.assetBase}${versionedVendorPath(vendorPath, manifest)}`;
   const imports = Object.fromEntries(
-    Object.entries(VENDOR_IMPORT_MAP).map(([spec, vendorPath]) => [spec, `${options.assetBase}${vendorPath}`]),
+    Object.entries(VENDOR_IMPORT_MAP).map(([spec, vendorPath]) => [spec, urlFor(vendorPath)]),
   );
+  // Pages may import `/vendor/<file>` directly; send them to the same module so React stays single.
+  for (const vendorPath of new Set(Object.values(VENDOR_IMPORT_MAP))) {
+    const plain = `${options.assetBase}${vendorPath}`;
+    if (urlFor(vendorPath) !== plain) imports[plain] = urlFor(vendorPath);
+  }
   const integrityFor = (vendorPath: string): string | undefined => {
     const file = manifest?.files?.[vendorPath.replace(/^\/vendor\//, '')];
     return file?.sri;
@@ -1607,7 +1641,7 @@ function headCommon(options: ShellOptions): string {
   const importIntegrity: Record<string, string> = {};
   for (const vendorPath of new Set(Object.values(VENDOR_IMPORT_MAP))) {
     const sri = integrityFor(vendorPath);
-    if (sri) importIntegrity[`${options.assetBase}${vendorPath}`] = sri;
+    if (sri) importIntegrity[urlFor(vendorPath)] = sri;
   }
   const importMap = JSON.stringify({
     imports,
@@ -1619,10 +1653,10 @@ function headCommon(options: ShellOptions): string {
   const xyflowCssPath = '/vendor/xyflow.css';
   const xyflowCssSri = options.includeXyflowCss ? integrityFor(xyflowCssPath) : undefined;
   const xyflowCssLink = xyflowCssSri
-    ? `<link rel="stylesheet" href="${escapeHtmlAttribute(`${options.assetBase}${xyflowCssPath}`)}" integrity="${xyflowCssSri}" crossorigin="anonymous">`
+    ? `<link rel="stylesheet" href="${escapeHtmlAttribute(urlFor(xyflowCssPath))}" integrity="${xyflowCssSri}" crossorigin="anonymous">`
     : '';
   const includeReactShim = options.includeReactShim !== false;
-  const preloadLinks = buildModulePreloads(options, integrityFor);
+  const preloadLinks = buildModulePreloads(options, integrityFor, urlFor);
   const reactShimScript = includeReactShim
     ? `<script type="module">
   import * as __reactNs from 'react';
@@ -1647,7 +1681,7 @@ function headCommon(options: ShellOptions): string {
     // Single React instance shared by the artifact and every vendored library (RD-4).
     reactShimScript,
     xyflowCssLink,
-    `<script${tailwindDefer} src="${escapeHtmlAttribute(`${options.assetBase}${tailwindPath}`)}"${tailwindAttributes}></script>`,
+    `<script${tailwindDefer} src="${escapeHtmlAttribute(urlFor(tailwindPath))}"${tailwindAttributes}></script>`,
     options.cdnAllowlist.length > 0
       ? `<!-- CDN_ALLOWLIST: ${escapeHtmlText(options.cdnAllowlist.join(', '))} -->`
       : '<!-- offline: vendored libraries only (no external CDN requests) -->',
@@ -1962,6 +1996,7 @@ export function buildOriginDocument(input: RenderDocumentInput): string {
     includeXyflowCss: XYFLOW_USAGE_RE.test(sourceText),
     includeReactShim: version.type === MIME.REACT || REACT_USAGE_RE.test(sourceText),
     preloadVendorPaths: version.type === MIME.REACT ? preloadVendorPathsFor(sourceText) : undefined,
+    thumbnail: input.thumbnail,
   };
   if (version.type === MIME.REACT) return buildReactDocument(options);
   const entry = version.files?.['index.html'] ?? version.content ?? '';

@@ -535,20 +535,30 @@ setInterval(() => {}, 1000);
     const script = await writeFakeChild(
       root,
       `
-import { appendFileSync } from 'node:fs';
+import { appendFileSync, readFileSync } from 'node:fs';
 let input='';
 process.stdin.setEncoding('utf8');
 for await (const chunk of process.stdin) input += chunk;
 const job = JSON.parse(input);
 const id = job.job_id;
 appendFileSync(${JSON.stringify(trace)}, JSON.stringify({ type: 'start', id, ts: Date.now(), pid: process.pid }) + '\\n');
+// Hold until a second job is running too, however slowly it starts; then linger so that a third
+// job, if the limit were not enforced, would be caught overlapping.
+const until = Date.now() + 10_000;
+while (readFileSync(${JSON.stringify(trace)}, 'utf8').split('"start"').length < 3 && Date.now() < until) {
+  await new Promise((resolve) => setTimeout(resolve, 10));
+}
 await new Promise((resolve) => setTimeout(resolve, 150));
 appendFileSync(${JSON.stringify(trace)}, JSON.stringify({ type: 'end', id, ts: Date.now(), pid: process.pid }) + '\\n');
 process.stdout.write(${JSON.stringify(failureJson('__ID__'))}.replaceAll('__ID__', id));
 `,
     );
     const ids = [jobId(8), jobId(9), jobId(10), jobId(11)];
-    for (const id of ids) await writeJob(dirs, id, makeJob(id));
+    for (const id of ids) {
+      const job = makeJob(id);
+      job.options.deadline_ms = 15_000;
+      await writeJob(dirs, id, job);
+    }
 
     await runInspectionQueue({ root, once: true, concurrency: 2, graceMs: 2_000, childEntry: script });
 

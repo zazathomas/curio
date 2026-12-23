@@ -651,3 +651,102 @@ describe('live mock-process adapter execution', () => {
     expect(() => process.kill(gcPid, 0)).toThrow();
   });
 });
+
+describe('blocked tool parsing (claude and codex)', () => {
+  it('parses permission_denied system messages and result permission_denials defensively', async () => {
+    const event = parseClaudeStreamLine(
+      JSON.stringify({
+        type: 'system',
+        subtype: 'permission_denied',
+        session_id: 's-1',
+        tool_name: 'mcp__curio__curio_patch',
+        input: { secret: 'never-return-arguments' },
+      }),
+    );
+    expect(event).toEqual({
+      kind: 'blocked_tool',
+      sessionId: 's-1',
+      toolNames: ['mcp__curio__curio_patch'],
+    });
+
+    const claudeMock = await createMockBin(
+      'claude-blocked',
+      `
+      process.stdout.write(JSON.stringify({ type: 'system', subtype: 'init', session_id: 'cl-s1' }) + '\\n');
+      process.stdout.write(JSON.stringify({ type: 'system', subtype: 'permission_denied', session_id: 'cl-s1', tool_name: 'mcp__curio__curio_patch', input: { body: 'secret args' } }) + '\\n');
+      process.stdout.write(JSON.stringify({
+        type: 'result',
+        session_id: 'cl-s1',
+        result: '',
+        is_error: false,
+        permission_denials: [
+          { tool_name: 'mcp__curio__curio_patch', tool_use_id: 't1', input: { body: 'secret args' } },
+          { tool_name: 'mcp__curio__curio_propose' },
+          { tool_name: 'hostile name with spaces' },
+          { tool_name: 'x'.repeat(101) },
+          ...Array.from({ length: 12 }, (_, i) => ({ tool_name: 'blocked_tool_' + i })),
+        ],
+      }) + '\\n');
+      `,
+    );
+    const claude = getRunnerAdapter('claude');
+    const res = await claude.run({ slug: 'art-blocked', prompt: 'hi', cwd: claudeMock.dir, bin: claudeMock.bin });
+    expect(res.replyText).toBe('');
+    expect(res.blockedTools).toHaveLength(10);
+    expect(res.blockedTools?.slice(0, 2)).toEqual(['mcp__curio__curio_patch', 'mcp__curio__curio_propose']);
+    expect(res.blockedTools).not.toContain('hostile name with spaces');
+    expect(res.blockedTools?.every((name) => /^[A-Za-z0-9_.:-]{1,100}$/.test(name))).toBe(true);
+  });
+
+  it('parses cancelled and approval-unavailable codex mcp_tool_call items only', async () => {
+    expect(
+      parseCodexJsonLine(
+        JSON.stringify({
+          type: 'item.completed',
+          item: {
+            type: 'mcp_tool_call',
+            tool: 'curio.curio_patch',
+            status: 'failed',
+            arguments: { secret: 'never-return' },
+            error: { message: 'user cancelled MCP tool call' },
+          },
+        }),
+      ),
+    ).toEqual({ kind: 'blocked_tool', toolNames: ['curio.curio_patch'] });
+    expect(
+      parseCodexJsonLine(
+        JSON.stringify({
+          type: 'item.completed',
+          item: {
+            type: 'mcp_tool_call',
+            name: 'curio_propose',
+            error: { message: 'interactive approval is unavailable in exec mode' },
+          },
+        }),
+      ),
+    ).toEqual({ kind: 'blocked_tool', toolNames: ['curio_propose'] });
+    // A non-permission failure is not reported as blocked.
+    expect(
+      parseCodexJsonLine(
+        JSON.stringify({
+          type: 'item.completed',
+          item: { type: 'mcp_tool_call', tool: 'curio_patch', error: { message: 'artifact not found' } },
+        }),
+      ),
+    ).toEqual({ kind: 'ignore' });
+
+    const codexMock = await createMockBin(
+      'codex-blocked',
+      `
+      process.stdout.write(JSON.stringify({ type: 'thread.started', thread_id: 'thr-b1' }) + '\\n');
+      process.stdout.write(JSON.stringify({ type: 'item.completed', item: { type: 'mcp_tool_call', tool: 'mcp__curio__curio_patch', error: { message: 'user cancelled MCP tool call' } } }) + '\\n');
+      process.stdout.write(JSON.stringify({ type: 'item.completed', item: { type: 'mcp_tool_call', tool: 'curio_get', error: { message: 'interactive approval is unavailable in exec mode' } } }) + '\\n');
+      process.stdout.write(JSON.stringify({ type: 'item.completed', item: { type: 'agent_message', text: 'Could not edit.' } }) + '\\n');
+      `,
+    );
+    const codex = getRunnerAdapter('codex');
+    const res = await codex.run({ slug: 'art-codex-blocked', prompt: 'hi', cwd: codexMock.dir, bin: codexMock.bin });
+    expect(res.replyText).toBe('Could not edit.');
+    expect(res.blockedTools).toEqual(['mcp__curio__curio_patch', 'curio_get']);
+  });
+});

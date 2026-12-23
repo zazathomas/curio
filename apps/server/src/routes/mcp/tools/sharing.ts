@@ -12,7 +12,7 @@ import {
   mcpSetGovernanceSchema,
 } from '@curio/shared';
 import { ServiceError } from '../../../services/errors.js';
-import { ok, takeIdempotencyKey } from '../results.js';
+import { ok, takeIdempotencyKey, withUntrustedNotice } from '../results.js';
 import { slugFrom } from '../uri.js';
 import type { McpToolName, ToolHandler } from '../contracts.js';
 
@@ -84,7 +84,7 @@ export const sharingHandlers: Partial<Record<McpToolName, ToolHandler>> = {
   async curio_sharing(ctx, args) {
     const input = z.object({ artifact: z.string() }).parse(args);
     const view = await ctx.deps.sharing.view(ctx.actor, slugFrom(input.artifact));
-    return ok({
+    const payload = {
       grants: view.grants.map((grant) => ({
         principal: grant.principal_name,
         principal_kind: grant.principal_kind,
@@ -99,7 +99,10 @@ export const sharingHandlers: Partial<Record<McpToolName, ToolHandler>> = {
       is_template: view.is_template,
       capabilities: view.capabilities,
       pending_invites: view.pending_invites,
-    });
+    };
+    return view.grants.length > 0 || view.pending_invites.length > 0
+      ? ok(withUntrustedNotice(payload, ['sharing_metadata'], { includeKinds: true }))
+      : ok(payload);
   },
 
   async curio_set_governance(ctx, args) {
@@ -114,6 +117,7 @@ export const sharingHandlers: Partial<Record<McpToolName, ToolHandler>> = {
       input.forking_disabled,
       input.max_versions,
       input.truncate,
+      input.expected_versions,
     ];
     if (idempotencyKey !== undefined && (input.public === undefined || nonPublicFlags.some((flag) => flag !== undefined))) {
       throw new ServiceError(
@@ -140,6 +144,7 @@ export const sharingHandlers: Partial<Record<McpToolName, ToolHandler>> = {
     if (input.max_versions !== undefined) {
       const res = await ctx.deps.artifacts.setMaxVersions(ctx.actor, slug, input.max_versions, {
         truncate: input.truncate === true,
+        ...(input.expected_versions !== undefined ? { expectedVersions: input.expected_versions } : {}),
       });
       updated.max_versions = res.max_versions;
       updated.effective_max_versions = res.effective_max_versions;

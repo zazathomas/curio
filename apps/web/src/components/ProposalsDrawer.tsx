@@ -29,6 +29,31 @@ import { SegmentedSwitch } from './ui/SegmentedSwitch';
 import type { ProposalViewMode } from './ProposalComparison';
 import './review.css';
 
+const SUMMARY_CLAMP_CHARS = 240;
+
+/** A long proposal summary starts clamped so the preview stays near the top of the review. */
+function ProposalSummary({ text }: { text: string }) {
+  const [expanded, setExpanded] = useState(false);
+  const long = text.length > SUMMARY_CLAMP_CHARS || text.split('\n').length > 3;
+  return (
+    <>
+      <p className="reviewIntro__summary" data-clamped={long && !expanded ? 'true' : undefined}>{text}</p>
+      {long ? (
+        <button
+          type="button"
+          className="review-link"
+          aria-expanded={expanded}
+          onClick={() => setExpanded((current) => !current)}
+          data-testid="proposal-summary-toggle"
+          data-touch-target
+        >
+          {expanded ? 'Show less' : 'Show full summary'}
+        </button>
+      ) : null}
+    </>
+  );
+}
+
 /**
  * In-page proposals review.
  *
@@ -452,6 +477,62 @@ export function ProposalsDrawer({
     : 'Proposed';
   const currentVersion = active?.current_version ?? active?.merged_version ?? active?.base_version ?? 1;
   const statusLabel = status === 'all' ? 'All proposals' : `${status.charAt(0).toUpperCase()}${status.slice(1)} proposals`;
+  const showProposalChips = proposals.length > 1;
+  const openOnly = status === 'open' && proposals.every((proposal) => proposal.status === 'open');
+  const comparisonUnavailable = active?.status === 'open' && canReview && !targetUnavailable &&
+    (diffError !== null || (needsPreview && availability === 'failed'));
+  const showOwnerLock = active?.status === 'open' && ownerMergeOnly && canReview;
+  const staleView = Boolean(viewed && active && (viewed.id !== active.id || viewed.content_sha256 !== active.content_sha256 || viewed.status !== active.status));
+  const pendingReason = !canMerge && !showOwnerLock && !comparisonUnavailable && active?.status === 'open' && canReview
+    ? loadingList
+      ? 'Loading proposals…'
+      : busy || reapplyBusy
+        ? 'Working…'
+        : targetUnavailable
+          ? 'This proposal is no longer available.'
+          : !viewed
+            ? 'Comparison still loading; merge unlocks when it is ready.'
+            : staleView
+              ? 'This proposal changed; reload proposals before merging.'
+              : !diff || (needsPreview && availability === 'loading')
+                ? 'Comparison still loading; merge unlocks when it is ready.'
+                : needsPreview && availability !== 'ready'
+                  ? 'Comparison still loading; merge unlocks when it is ready.'
+                  : 'Merge is unavailable right now.'
+    : null;
+  const supportingChanges = active && diff ? (
+    <div className="rs-section" data-testid="proposal-supporting-changes">
+      <div className="rs-section-head">
+        <h4 className="rs-section-title">Supporting changes</h4>
+        <span className="rs-section-note">Exact staged diff, separate from the decision below.</span>
+      </div>
+      {diff.artifactType === SLIDES_MIME ? (
+        <details className="curio-toggle my-0" data-testid="proposal-source-diff">
+          <summary className="curio-toggle-summary">
+            Source diff · +{diff.additions} −{diff.deletions}
+          </summary>
+          <div data-testid="proposal-diff" className="py-2">
+            <DiffView unified={diff.unified} />
+          </div>
+        </details>
+      ) : comparisonAvailable && viewMode !== 'changes' ? (
+        <p className="rs-section-note">The exact patch is in Changes.</p>
+      ) : (
+        <p className="rs-section-note">The exact patch is shown above.</p>
+      )}
+    </div>
+  ) : null;
+
+  const exactPatch = diff ? (
+    <div className="review-patch" data-testid="proposal-diff">
+      <div className="review-patch__head">
+        <SquareCode aria-hidden="true" />
+        <span className="review-patch__path">{diff.artifactType ?? 'text/plain'} / content</span>
+        <span className="review-patch__counts">+{diff.additions} −{diff.deletions}</span>
+      </div>
+      <DiffView unified={diff.unified} variant="patch" />
+    </div>
+  ) : null;
 
   return (
     <div className="review-view" data-testid="proposals-drawer">
@@ -472,7 +553,7 @@ export function ProposalsDrawer({
         <CopyLinkButton className="review-view__link" testId="review-copy-link" />
       </div>
 
-      <div className="review-selector">
+      <div className={`review-selector${openOnly ? ' review-selector--compact' : ''}`}>
         <fieldset className="rs-tabs border-0 p-0">
           <legend className="sr-only">Proposal status</legend>
           {PROPOSAL_TABS.map((option) => (
@@ -495,9 +576,11 @@ export function ProposalsDrawer({
             </button>
           ))}
         </fieldset>
-        <p className="review-selector__count" data-testid="proposals-count">
-          {statusLabel} · {proposals.length}
-        </p>
+        {openOnly ? null : (
+          <p className="review-selector__count" data-testid="proposals-count">
+            {statusLabel} · {proposals.length}
+          </p>
+        )}
         {canPropose ? (
           <button
             type="button"
@@ -590,7 +673,7 @@ export function ProposalsDrawer({
         <p className="text-sm text-[var(--color-muted)]" data-testid="proposals-empty">
           No {status === 'all' ? '' : status} proposals for this artifact.
         </p>
-      ) : (
+      ) : showProposalChips ? (
         <ul className="review-proposal-list" aria-label="Proposals">
           {proposals.map((proposal) => (
             <li key={proposal.id}>
@@ -613,7 +696,7 @@ export function ProposalsDrawer({
             </li>
           ))}
         </ul>
-      )}
+      ) : null}
 
       {targetUnavailable ? (
         <p
@@ -638,7 +721,7 @@ export function ProposalsDrawer({
                 {active.merged_version ? ` · merged v${active.merged_version}` : active.status === 'superseded' ? ' · superseded' : ''}
               </p>
               <h2 id="proposal-detail">{active.title}</h2>
-              {active.summary ? <p className="reviewIntro__summary">{active.summary}</p> : null}
+              {active.summary ? <ProposalSummary key={active.id} text={active.summary} /> : null}
               {active.revises_proposal_id ? (
                 <p className="rs-meta">
                   {` · ${active.link_kind === 'reapply' ? 'reapplies' : 'revises'} ${proposals.find((proposal) => proposal.id === active.revises_proposal_id)?.title ?? 'an earlier proposal'}`}
@@ -670,9 +753,6 @@ export function ProposalsDrawer({
               ) : null}
             </div>
             <div className="reviewIntro__aside">
-              <span className="review-status" data-status={active.status}>
-                {active.status}
-              </span>
               <SegmentedSwitch
                 label="Comparison view"
                 value={viewMode}
@@ -684,9 +764,64 @@ export function ProposalsDrawer({
                   { value: 'changes', label: 'Changes' },
                 ]}
               />
+              <ReviewItemHandoff
+                key={active.id}
+                slug={slug}
+                target={{ kind: 'proposal', id: active.id }}
+                url={reviewItemPath(slug, { kind: 'proposal', id: active.id })}
+                label={active.title}
+              />
             </div>
           </header>
 
+          <div className="review-compare-area">
+            {diffError && !targetUnavailable ? (
+              <p className="text-sm text-[var(--color-danger)]">
+                {diffError}{' '}
+                <button type="button" className="underline" onClick={retryComparison}>Retry comparison</button>
+              </p>
+            ) : diff ? (
+              <>
+                {/* Keyed per proposal: an in-flight slide comparison for a row the reviewer left is
+                    discarded with the instance instead of landing on the next proposal. */}
+                {diff.artifactType === SLIDES_MIME ? (
+                  <SlideProposalDiff
+                    key={active.id}
+                    slug={slug}
+                    proposalId={active.id}
+                    onAvailability={setAvailability}
+                    additions={diff.additions}
+                    deletions={diff.deletions}
+                  />
+                ) : null}
+                {comparisonAvailable && viewed ? (
+                  // Keyed per proposal: a preview or run for a row the reviewer left is torn down with its instance.
+                  <ProposalPreview
+                    onAvailability={setAvailability}
+                    key={active.id}
+                    slug={slug}
+                    proposalId={active.id}
+                    baseVersion={active.base_version}
+                    canRun={canReview}
+                    comparison={diff.comparison}
+                    mode={viewMode}
+                    onModeChange={setViewMode}
+                    currentLabel={currentLabel}
+                    proposedLabel={proposedLabel}
+                    previewOpen={previewOpen}
+                    onPreviewOpenChange={setPreviewOpen}
+                    supporting={supportingChanges}
+                    patch={exactPatch}
+                  />
+                ) : null}
+                {diff.artifactType !== SLIDES_MIME && !comparisonAvailable ? exactPatch : null}
+              </>
+            ) : (
+              <p className="text-sm text-[var(--color-muted)]">Loading diff…</p>
+            )}
+          </div>
+
+          {/* A stale link is already explained above; its 404 text would only repeat it. */}
           {/* Reapplication: an eligible stale or superseded patch proposal, with the live version the reviewer saw. */}
           {reapplyVersion !== null && active ? (
             <div
@@ -774,133 +909,61 @@ export function ProposalsDrawer({
             )
           ) : null}
 
-          {/* Sandbox preview with startup checks, for the HTML/React types that render in the sandbox.
-              The Changes view is the exact patch alone, so there is no preview to show or hide there. */}
-          {comparisonAvailable && active && viewMode !== 'changes' ? (
-            <button
-              type="button"
-              onClick={() => setPreviewOpen((current) => !current)}
-              aria-expanded={previewOpen}
-              className="rs-secondary text-xs review-toggle"
-              data-testid="proposal-preview-toggle"
-              data-touch-target
-            >
-              {previewOpen ? 'Hide preview' : 'Preview proposed change'}
-            </button>
-          ) : null}
-
-          <div className="review-compare-area">
-            {diffError && !targetUnavailable ? (
-              <p className="text-sm text-[var(--color-danger)]">
-                {diffError}{' '}
-                <button type="button" className="underline" onClick={retryComparison}>Retry comparison</button>
-              </p>
-            ) : diff ? (
-              <>
-                {/* Keyed per proposal: an in-flight slide comparison for a row the reviewer left is
-                    discarded with the instance instead of landing on the next proposal. */}
-                {diff.artifactType === SLIDES_MIME ? (
-                  <SlideProposalDiff key={active.id} slug={slug} proposalId={active.id} onAvailability={setAvailability} />
-                ) : null}
-                {comparisonAvailable ? (
-                  // Keyed per proposal: a preview or run for a row the reviewer left is torn down with its instance.
-                  <div hidden={!previewOpen || viewMode === 'changes'}>
-                    {viewed ? (
-                      <ProposalPreview
-                        onAvailability={setAvailability}
-                        key={active.id}
-                        slug={slug}
-                        proposalId={active.id}
-                        baseVersion={active.base_version}
-                        canRun={canReview}
-                        comparison={diff.comparison}
-                        mode={viewMode}
-                        onModeChange={setViewMode}
-                        currentLabel={currentLabel}
-                        proposedLabel={proposedLabel}
-                      />
-                    ) : null}
-                  </div>
-                ) : null}
-                {diff.artifactType !== SLIDES_MIME && (!comparisonAvailable || viewMode === 'changes') ? (
-                  <div className="review-patch" data-testid="proposal-diff">
-                    <div className="review-patch__head">
-                      <SquareCode aria-hidden="true" />
-                      <span className="review-patch__path">{diff.artifactType ?? 'text/plain'} / content</span>
-                      <span className="review-patch__counts">+{diff.additions} −{diff.deletions}</span>
-                    </div>
-                    <DiffView unified={diff.unified} variant="patch" />
-                  </div>
-                ) : null}
-              </>
-            ) : (
-              <p className="text-sm text-[var(--color-muted)]">Loading diff…</p>
-            )}
-          </div>
-
-          {/* A stale link is already explained above; its 404 text would only repeat it. */}
-          <div className="rs-section" data-testid="proposal-context" id="proposal-source" tabIndex={-1}>
-            <div className="rs-section-head">
-              <h4 className="rs-section-title">Supporting changes</h4>
-              <span className="rs-section-note">Exact staged diff, separate from the decision below.</span>
-            </div>
-            {diff?.artifactType === SLIDES_MIME ? (
-              <details className="curio-toggle my-0" data-testid="proposal-source-diff">
-                <summary className="curio-toggle-summary">
-                  Source diff · +{diff.additions} −{diff.deletions}
-                </summary>
-                <div data-testid="proposal-diff" className="py-2">
-                  <DiffView unified={diff.unified} />
+          {!comparisonAvailable && diff ? (
+            <div data-testid="proposal-technical">
+              <details className="review-technical" data-testid="proposal-context" id="proposal-source" tabIndex={-1}>
+                <summary data-touch-target>Details</summary>
+                <div className="review-technical__body">
+                  {supportingChanges}
                 </div>
               </details>
-            ) : comparisonAvailable && viewMode !== 'changes' ? (
-              <p className="rs-section-note">The exact patch is in Changes.</p>
-            ) : (
-              <p className="rs-section-note">The exact patch is shown above.</p>
-            )}
-          </div>
+            </div>
+          ) : null}
+
+          <details
+            className="thread"
+            data-testid="proposal-discussion"
+            onToggle={(event) => setDiscussionOpen(event.currentTarget.open)}
+          >
+            <summary>Discussion ({commentCount})</summary>
+            {discussionOpen && discussion ? (
+              <div className="thread__body">{discussion}</div>
+            ) : !discussion ? (
+              <>
+                <p className="rs-section-note">
+                  Comments on this change live in the Comments pane. Nothing here is posted to an agent.
+                </p>
+                {onOpenComments ? (
+                  <button type="button" className="review-link" onClick={onOpenComments}>
+                    Open comments
+                  </button>
+                ) : null}
+              </>
+            ) : null}
+          </details>
 
           <footer className="decision" data-testid="proposal-decisions">
             <div className="decision__text">
-              <p className="decision__title">Your decision</p>
-              <p className="decision__hint">
-                Accept to create v{currentVersion + 1} at the same link. Decline to keep v{currentVersion}.
-              </p>
-              {active.status === 'open' && ownerMergeOnly && canReview ? (
+              {active.status === 'open' && canReview ? (
+                <p className="decision__hint">Creates v{currentVersion + 1} at the same link.</p>
+              ) : null}
+              {showOwnerLock ? (
                 <p className="decision__note">Only an owner can merge while the proposal lock is on.</p>
               ) : null}
-              {active.status === 'open' && canReview && !targetUnavailable && (diffError || (needsPreview && availability === 'failed')) ? (
+              {comparisonUnavailable ? (
                 <p role="alert" className="decision__error">
                   Comparison unavailable. Merge is disabled.{' '}
                   <button type="button" className="underline" onClick={retryComparison}>Retry comparison</button>
                 </p>
               ) : null}
-              {conflict && viewed?.id === active.id && active.status === 'open' ? (
-                <div className="review-conflict" role="alert">
-                  <p>{conflict.message}</p>
-                  <button
-                    type="button"
-                    disabled={!canMerge}
-                    onClick={() => void merge(active.id, true)}
-                    className="rs-secondary mt-2 text-xs"
-                    data-testid="proposal-force-merge"
-                    data-touch-target
-                  >
-                    Merge anyway
-                  </button>
-                </div>
+              {pendingReason ? (
+                <p className="decision__reason" data-testid="proposal-merge-reason">{pendingReason}</p>
               ) : null}
-              {/* Keyed per proposal so an in-flight copy for a row the reviewer left never
-                  lands on the next one's button or clipboard. */}
-              <div className="decision__handoff">
-                <ReviewItemHandoff
-                  key={active.id}
-                  slug={slug}
-                  target={{ kind: 'proposal', id: active.id }}
-                  url={reviewItemPath(slug, { kind: 'proposal', id: active.id })}
-                  label={active.title}
-                />
-              </div>
+              {active.stale && active.status === 'open' && active.current_version !== undefined && active.current_version > active.base_version ? (
+                <p className="decision__warning" data-testid="proposal-stale-warning">
+                  Stale: written against v{active.base_version} while the artifact is at v{active.current_version}.
+                </p>
+              ) : null}
             </div>
             <div className="decision__actions">
               {active.status === 'open' && canReview ? (
@@ -958,29 +1021,22 @@ export function ProposalsDrawer({
                 </div>
               )}
             </div>
-          </footer>
-
-          <details
-            className="thread"
-            data-testid="proposal-discussion"
-            onToggle={(event) => setDiscussionOpen(event.currentTarget.open)}
-          >
-            <summary>Discussion ({commentCount})</summary>
-            {discussionOpen && discussion ? (
-              <div className="thread__body">{discussion}</div>
-            ) : !discussion ? (
-              <>
-                <p className="rs-section-note">
-                  Comments on this change live in the Comments pane. Nothing here is posted to an agent.
-                </p>
-                {onOpenComments ? (
-                  <button type="button" className="review-link" onClick={onOpenComments}>
-                    Open comments
-                  </button>
-                ) : null}
-              </>
+            {conflict && viewed?.id === active.id && active.status === 'open' ? (
+              <div className="review-conflict" role="alert">
+                <p>{conflict.message}</p>
+                <button
+                  type="button"
+                  disabled={!canMerge}
+                  onClick={() => void merge(active.id, true)}
+                  className="rs-secondary mt-2 text-xs"
+                  data-testid="proposal-force-merge"
+                  data-touch-target
+                >
+                  Merge anyway
+                </button>
+              </div>
             ) : null}
-          </details>
+          </footer>
         </section>
       ) : null}
     </div>
