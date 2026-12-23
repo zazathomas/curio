@@ -16,37 +16,22 @@ import { Link, useNavigate, useParams, useSearchParams } from 'react-router-dom'
 import * as Dialog from '@radix-ui/react-dialog';
 import * as DropdownMenu from '@radix-ui/react-dropdown-menu';
 import {
-  Activity,
   ArrowLeft,
   ArrowRight,
   Check,
   ChevronDown,
   ChevronRight,
-  Code2,
-  Copy,
-  Download,
   Eye,
   EyeOff,
-  FileDown,
-  FolderInput,
-  GitFork,
   GitPullRequest,
   History,
-  Info,
-  LayoutTemplate,
   Maximize2,
   MessageSquare,
-  MessageSquarePlus,
   Minimize2,
-  MonitorCheck,
-  Pencil,
-  RefreshCw,
+  MousePointerClick,
   Share2,
-  SquareDashedMousePointer,
   Star,
   Tag,
-  Terminal,
-  Trash2,
   X,
 } from 'lucide-react';
 import {
@@ -1563,48 +1548,35 @@ export function ArtifactPage({ me }: ArtifactPageProps) {
             align="end"
             sideOffset={8}
             collisionPadding={16}
-            className="curio-overlay-shadow curio-spring-pop curio-scrollbar z-50 max-h-[var(--radix-dropdown-menu-content-available-height)] w-64 overflow-y-auto overscroll-contain border border-[var(--color-line-strong)] bg-[var(--color-surface)] p-1.5 text-sm"
+            className="workspace-menu curio-spring-pop curio-scrollbar z-50 max-h-[var(--radix-dropdown-menu-content-available-height)] overflow-y-auto overscroll-contain"
           >
-            {/* Header metadata block */}
-            <div className="border-b border-[var(--color-line)] px-2.5 py-2">
-              <p className="truncate font-mono text-xs text-[var(--color-ink-soft)]">
-                v{version.version} · {version.client || 'web'} · {(version.byte_size / 1024).toFixed(1)} KiB
-              </p>
-              <p className="mt-0.5 truncate font-mono text-[11px] text-[var(--color-muted)]">
-                {artifact.slug} · {new Date(version.created_at).toLocaleDateString()}
-              </p>
-              {folderName ? (
-                <p className="mt-0.5 truncate font-mono text-[11px] text-[var(--color-muted)]">
-                  Folder: {folderName}
-                </p>
-              ) : null}
-            </div>
-
             {liveVersion !== null ? (
-              <div className="py-1">
-                <ToolbarMenuEntry
-                  label={`New version v${liveVersion} — reload`}
-                  icon={<RefreshCw className="h-4 w-4" />}
-                  testId="live-badge"
-                  onSelect={() => {
-                    if (hasUnsavedChanges) {
-                      setUnsavedDialogOpen(true);
-                    } else if (isHistoricalVersion) {
-                      navigate(`/a/${artifact.slug}`);
-                    } else {
-                      void reloadToLatest();
-                    }
-                  }}
-                />
-              </div>
+              <>
+                <div className="workspace-menu__section">
+                  <ToolbarMenuEntry
+                    label={`New version v${liveVersion} — reload`}
+                    testId="live-badge"
+                    onSelect={() => {
+                      if (hasUnsavedChanges) {
+                        setUnsavedDialogOpen(true);
+                      } else if (isHistoricalVersion) {
+                        navigate(`/a/${artifact.slug}`);
+                      } else {
+                        void reloadToLatest();
+                      }
+                    }}
+                  />
+                </div>
+                <DropdownMenu.Separator className="workspace-menu__separator" />
+              </>
             ) : null}
 
             {/* Group 1: the reader's working actions, then export and the agent handoff. */}
-            <div className="py-1">
+            <div className="workspace-menu__section">
               {!canEdit && !canComment ? (
                 <p
                   data-testid="menu-readonly-note"
-                  className="px-2.5 py-1 text-[11px] leading-snug text-[var(--color-muted)]"
+                  className="workspace-menu__note"
                 >
                   Read-only access: editing, comments and edit requests are unavailable.
                 </p>
@@ -1612,7 +1584,6 @@ export function ArtifactPage({ me }: ArtifactPageProps) {
               {canEdit && isInlineEditable ? (
                 <ToolbarMenuEntry
                   label={editing ? 'Done editing' : 'Edit artifact'}
-                  icon={<Pencil className="h-4 w-4" />}
                   testId={editing ? 'exit-edit-mode' : 'enter-edit-mode'}
                   pressed={editing}
                   disabled={!editing && sourceLoading}
@@ -1622,7 +1593,6 @@ export function ArtifactPage({ me }: ArtifactPageProps) {
               {canPropose && !canEdit ? (
                 <ToolbarMenuEntry
                   label="Propose edit"
-                  icon={<GitPullRequest className="h-4 w-4" />}
                   testId="propose-edit"
                   onSelect={() => {
                     setProposeIntent(true);
@@ -1633,7 +1603,6 @@ export function ArtifactPage({ me }: ArtifactPageProps) {
               {!artifact.public && canComment ? (
                 <ToolbarMenuEntry
                   label="Edit requests"
-                  icon={<MessageSquarePlus className="h-4 w-4" />}
                   testId="request-edit"
                   count={pendingRequests.length}
                   pressed={pendingOpen}
@@ -1643,7 +1612,6 @@ export function ArtifactPage({ me }: ArtifactPageProps) {
               {checksAvailable ? (
                 <ToolbarMenuEntry
                   label={browserChecks.view?.status ? `Checks (${checkStatusLabel(browserChecks.view.status)})` : 'Checks'}
-                  icon={<MonitorCheck className="h-4 w-4" />}
                   testId="checks-button"
                   pressed={checksOpen}
                   onSelect={() => setChecksOpen((open) => !open)}
@@ -1651,7 +1619,6 @@ export function ArtifactPage({ me }: ArtifactPageProps) {
               ) : null}
               <ToolbarMenuEntry
                 label="Activity"
-                icon={<Activity className="h-4 w-4" />}
                 testId="activity-button"
                 pressed={activityOpen}
                 onSelect={() => setActivityOpen(true)}
@@ -1659,7 +1626,6 @@ export function ArtifactPage({ me }: ArtifactPageProps) {
               {!artifact.public ? (
                 <ToolbarMenuEntry
                   label="Comments"
-                  icon={<MessageSquare className="h-4 w-4" />}
                   testId="comments-button"
                   count={openCommentsCount}
                   pressed={commentsOpen}
@@ -1670,7 +1636,6 @@ export function ArtifactPage({ me }: ArtifactPageProps) {
               {!artifact.public && canComment && !editing && !checksOpen ? (
                 <ToolbarMenuEntry
                   label={annotateMode ? 'Exit area selection' : 'Select area to comment'}
-                  icon={<SquareDashedMousePointer className="h-4 w-4" />}
                   testId="menu-annotate-button"
                   pressed={annotateMode}
                   shortcut="a"
@@ -1680,120 +1645,121 @@ export function ArtifactPage({ me }: ArtifactPageProps) {
               {!artifact.public && hasRegionComments && !editing && !checksOpen ? (
                 <ToolbarMenuEntry
                   label={showAnnotations ? 'Hide area annotations' : 'Show area annotations'}
-                  icon={showAnnotations ? <Eye className="h-4 w-4" /> : <EyeOff className="h-4 w-4" />}
                   testId="menu-annotations-toggle"
                   pressed={showAnnotations}
                   onSelect={toggleAnnotationsVisibility}
                 />
               ) : null}
-              <div
-                className="flex items-center gap-2 px-2.5 py-1.5"
-                onClick={(event) => event.stopPropagation()}
-                onKeyDown={(event) => event.stopPropagation()}
-              >
-                <Download className="h-4 w-4 shrink-0 text-[var(--color-muted)]" aria-hidden="true" />
-                <span className="inline-flex items-stretch min-w-0 flex-1">
-                  <label className="sr-only" htmlFor="export-format">
-                    Export format
-                  </label>
-                  <CurioSelect
-                    id="export-format"
-                    aria-label="Export format"
-                    value={exportFormat}
-                    onChange={(val) => setExportFormat(val as ExportFormat)}
-                    options={[
-                      { value: 'pdf', label: 'PDF' },
-                      { value: 'html', label: 'Standalone HTML (.html)' },
-                      { value: 'docx', label: 'Word (.docx)' },
-                      { value: 'pptx', label: 'PowerPoint' },
-                      { value: 'xlsx', label: 'Excel (.xlsx)' },
-                      { value: 'png', label: 'PNG' },
-                      { value: 'zip', label: 'Zip' },
-                      { value: 'raw', label: version.type === 'text/csv' ? 'CSV (native .csv)' : 'Raw' },
-                    ]}
-                    size="sm"
-                    className="min-w-0 flex-1 border-r-0 px-1.5 py-1 font-mono"
-                    data-testid="export-format"
-                  />
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setActionsMenuOpen(false);
-                      void runExport();
-                    }}
-                    disabled={exportState === 'running'}
-                    className="curio-control-sm inline-flex items-center border border-[var(--color-ink)] bg-[var(--color-ink)] px-2 py-1 font-mono text-xs text-[var(--color-ink-inverted)] hover:bg-[var(--color-ink-soft)] disabled:opacity-60"
-                    data-testid="export-run"
-                  >
-                    {exportState === 'running' ? '…' : 'Export'}
-                  </button>
-                </span>
-              </div>
-              {/* EX-2: the PDF layout only matters for the PDF format, so it appears just for it. */}
-              {exportFormat === 'pdf' && version ? (
-                <div
-                  className="flex items-center gap-2 px-2.5 py-1.5"
-                  onClick={(event) => event.stopPropagation()}
-                  onKeyDown={(event) => event.stopPropagation()}
-                >
-                  {/* Spacer matches the row above so both selects start at the same edge. */}
-                  <span className="h-4 w-4 shrink-0" aria-hidden="true" />
-                  <label className="sr-only" htmlFor="export-pdf-layout">
-                    PDF layout
-                  </label>
-                  <CurioSelect
-                    id="export-pdf-layout"
-                    aria-label="PDF layout"
-                    value={pdfPreset}
-                    onChange={(val) => setPdfPreset(val as PdfPreset)}
-                    options={pdfPresetOptions(version)}
-                    size="sm"
-                    className="min-w-0 flex-1 font-mono"
-                    data-testid="export-pdf-layout"
-                  />
-                </div>
-              ) : null}
               <DropdownMenu.Item asChild>
                 <a
                   href={`/api/v1/artifacts/${artifact.slug}/download`}
                   download
-                  className="flex cursor-pointer items-center gap-2.5 px-2.5 py-1.5 text-[var(--color-ink)] outline-none data-[highlighted]:bg-[var(--color-surface-hover)]"
+                  className="workspace-menu__item"
                 >
-                  <FileDown className="h-4 w-4 text-[var(--color-muted)]" aria-hidden="true" />
-                  <span>{versionFileNames.length > 0 ? 'Download .zip' : 'Download raw'}</span>
+                  <span className="workspace-menu__label">
+                    {versionFileNames.length > 0 ? 'Download .zip' : 'Download raw'}
+                  </span>
                 </a>
               </DropdownMenu.Item>
               <DropdownMenu.Item
                 onSelect={() => void copyHandoff()}
-                className="flex cursor-pointer items-center gap-2.5 px-2.5 py-1.5 text-[var(--color-ink)] outline-none data-[highlighted]:bg-[var(--color-surface-hover)]"
+                className="workspace-menu__item"
               >
-                <Terminal className="h-4 w-4 text-[var(--color-muted)]" aria-hidden="true" />
-                <span>Continue in any agent</span>
+                <span className="workspace-menu__label">Continue in any agent</span>
               </DropdownMenu.Item>
             </div>
 
-            <DropdownMenu.Separator className="my-1 h-px bg-[var(--color-line)]" />
+            <DropdownMenu.Separator className="workspace-menu__separator" />
+
+            {/* Inline export control row */}
+            <div
+              className="workspace-menu__control-row"
+              onClick={(event) => event.stopPropagation()}
+              onKeyDown={(event) => event.stopPropagation()}
+            >
+              <span className="workspace-menu__control-label">Export</span>
+              <span className="workspace-menu__control-group">
+                <label className="sr-only" htmlFor="export-format">
+                  Export format
+                </label>
+                <CurioSelect
+                  id="export-format"
+                  aria-label="Export format"
+                  value={exportFormat}
+                  onChange={(val) => setExportFormat(val as ExportFormat)}
+                  options={[
+                    { value: 'pdf', label: 'PDF' },
+                    { value: 'html', label: 'Standalone HTML (.html)' },
+                    { value: 'docx', label: 'Word (.docx)' },
+                    { value: 'pptx', label: 'PowerPoint' },
+                    { value: 'xlsx', label: 'Excel (.xlsx)' },
+                    { value: 'png', label: 'PNG' },
+                    { value: 'zip', label: 'Zip' },
+                    { value: 'raw', label: version.type === 'text/csv' ? 'CSV (native .csv)' : 'Raw' },
+                  ]}
+                  size="sm"
+                  className="min-w-0 flex-1 rounded-l-lg rounded-r-none border-r-0 px-2 py-1 font-mono"
+                  data-testid="export-format"
+                />
+                <button
+                  type="button"
+                  aria-label="Export"
+                  onClick={() => {
+                    setActionsMenuOpen(false);
+                    void runExport();
+                  }}
+                  disabled={exportState === 'running'}
+                  className="curio-control-sm inline-flex items-center rounded-r-lg border border-[var(--color-line-strong)] bg-[var(--color-surface-weak)] px-2.5 py-1 font-mono text-xs text-[var(--color-ink)] hover:bg-[var(--color-surface-hover)] disabled:opacity-60"
+                  data-testid="export-run"
+                >
+                  {exportState === 'running' ? '…' : 'Go'}
+                </button>
+              </span>
+            </div>
+            {/* EX-2: the PDF layout only matters for the PDF format, so it appears just for it. */}
+            {exportFormat === 'pdf' && version ? (
+              <div
+                className="workspace-menu__control-row pt-0"
+                onClick={(event) => event.stopPropagation()}
+                onKeyDown={(event) => event.stopPropagation()}
+              >
+                <span className="workspace-menu__control-label text-xs text-[var(--color-muted)]">Layout</span>
+                <label className="sr-only" htmlFor="export-pdf-layout">
+                  PDF layout
+                </label>
+                <CurioSelect
+                  id="export-pdf-layout"
+                  aria-label="PDF layout"
+                  value={pdfPreset}
+                  onChange={(val) => setPdfPreset(val as PdfPreset)}
+                  options={pdfPresetOptions(version)}
+                  size="sm"
+                  className="min-w-0 flex-1 rounded-lg font-mono"
+                  data-testid="export-pdf-layout"
+                />
+              </div>
+            ) : null}
+
+            <DropdownMenu.Separator className="workspace-menu__separator" />
 
             {/* Group 2: Organize, History, Source, Refresh, Inspect, Focus */}
-            <div className="py-1">
+            <div className="workspace-menu__section">
               {artifact.owned ? (
                 <DropdownMenu.Item
                   onSelect={() => void duplicate()}
                   data-testid="duplicate-artifact"
-                  className="flex cursor-pointer items-center gap-2.5 px-2.5 py-1.5 text-[var(--color-ink)] outline-none data-[highlighted]:bg-[var(--color-surface-hover)]"
+                  className="workspace-menu__item"
                 >
-                  <Copy className="h-4 w-4 text-[var(--color-muted)]" aria-hidden="true" />
-                  <span>Duplicate</span>
+                  <span className="workspace-menu__label">Duplicate</span>
                 </DropdownMenu.Item>
               ) : null}
               {me?.authenticated && (!artifact.forking_disabled || artifact.owned) ? (
                 <DropdownMenu.Item
                   onSelect={() => setSaveAsTemplateOpen(true)}
                   data-testid="save-as-template-menu-item"
-                  className="flex cursor-pointer items-center gap-2.5 px-2.5 py-1.5 text-[var(--color-ink)] outline-none data-[highlighted]:bg-[var(--color-surface-hover)]"
+                  className="workspace-menu__item"
                 >
-                  <LayoutTemplate className="h-4 w-4 text-[var(--color-muted)]" aria-hidden="true" />
-                  <span>Save as template…</span>
+                  <span className="workspace-menu__label">Save as template…</span>
                 </DropdownMenu.Item>
               ) : null}
               {artifact.owned ? (
@@ -1805,15 +1771,12 @@ export function ArtifactPage({ me }: ArtifactPageProps) {
                     // pointer jumps straight onto a submenu item, and the focus-out closes the
                     // submenu before the item can be clicked.
                     onPointerLeave={(event) => event.preventDefault()}
-                    className="flex cursor-pointer items-center justify-between gap-2.5 px-2.5 py-1.5 text-[var(--color-ink)] outline-none data-[highlighted]:bg-[var(--color-surface-hover)] data-[state=open]:bg-[var(--color-surface-hover)]"
+                    className="workspace-menu__item"
                   >
-                    <span className="flex min-w-0 items-center gap-2.5">
-                      <FolderInput className="h-4 w-4 shrink-0 text-[var(--color-muted)]" aria-hidden="true" />
-                      <span className="truncate">Move to folder</span>
-                    </span>
-                    <span className="flex shrink-0 items-center gap-1 text-xs text-[var(--color-muted)]">
+                    <span className="workspace-menu__label">Move to folder</span>
+                    <span className="workspace-menu__meta">
                       {folderName ? <span className="max-w-20 truncate font-mono">{folderName}</span> : null}
-                      <ChevronRight className="h-3.5 w-3.5" aria-hidden="true" />
+                      <ChevronRight className="workspace-menu__chevron" aria-hidden="true" />
                     </span>
                   </DropdownMenu.SubTrigger>
                   <DropdownMenu.Portal>
@@ -1821,29 +1784,29 @@ export function ArtifactPage({ me }: ArtifactPageProps) {
                       sideOffset={6}
                       collisionPadding={16}
                       data-testid="move-to-folder-menu"
-                      className="curio-overlay-shadow z-50 max-h-72 min-w-48 overflow-y-auto border border-[var(--color-line-strong)] bg-[var(--color-surface)] p-1 text-sm"
+                      className="workspace-menu workspace-menu--sub curio-scrollbar z-50 max-h-72 overflow-y-auto"
                     >
                       <DropdownMenu.Item
                         onSelect={() => void moveToFolder('')}
                         data-testid="move-to-folder-none"
-                        className="flex cursor-pointer items-center justify-between gap-2 px-2.5 py-1.5 text-[var(--color-ink)] outline-none data-[highlighted]:bg-[var(--color-surface-hover)]"
+                        className="workspace-menu__item"
                       >
-                        <span>No folder (root)</span>
-                        {!artifact.folder_id ? <Check className="h-3.5 w-3.5 shrink-0 text-[var(--color-ink)]" aria-hidden="true" /> : null}
+                        <span className="workspace-menu__label">No folder (root)</span>
+                        {!artifact.folder_id ? <Check className="workspace-menu__check" aria-hidden="true" /> : null}
                       </DropdownMenu.Item>
                       {folderOptions.length > 0 ? (
-                        <DropdownMenu.Separator className="my-1 h-px bg-[var(--color-line)]" />
+                        <DropdownMenu.Separator className="workspace-menu__separator" />
                       ) : null}
                       {folderOptions.map((option) => (
                         <DropdownMenu.Item
                           key={option.id}
                           onSelect={() => void moveToFolder(option.id)}
                           data-testid={`move-to-folder-option-${option.id}`}
-                          className="flex cursor-pointer items-center justify-between gap-2 px-2.5 py-1.5 text-[var(--color-ink)] outline-none data-[highlighted]:bg-[var(--color-surface-hover)]"
+                          className="workspace-menu__item"
                         >
-                          <span className="truncate">{option.label}</span>
+                          <span className="workspace-menu__label">{option.label}</span>
                           {artifact.folder_id === option.id ? (
-                            <Check className="h-3.5 w-3.5 shrink-0 text-[var(--color-ink)]" aria-hidden="true" />
+                            <Check className="workspace-menu__check" aria-hidden="true" />
                           ) : null}
                         </DropdownMenu.Item>
                       ))}
@@ -1853,31 +1816,26 @@ export function ArtifactPage({ me }: ArtifactPageProps) {
               ) : null}
               <DropdownMenu.Item
                 onSelect={() => void fork()}
-                className="flex cursor-pointer items-center gap-2.5 px-2.5 py-1.5 text-[var(--color-ink)] outline-none data-[highlighted]:bg-[var(--color-surface-hover)]"
+                className="workspace-menu__item"
               >
-                <GitFork className="h-4 w-4 text-[var(--color-muted)]" aria-hidden="true" />
-                <span>Fork</span>
+                <span className="workspace-menu__label">Fork</span>
               </DropdownMenu.Item>
               <DropdownMenu.Item asChild>
                 <Link
                   to={`/a/${artifact.slug}/history`}
-                  className="flex cursor-pointer items-center gap-2.5 px-2.5 py-1.5 text-[var(--color-ink)] outline-none data-[highlighted]:bg-[var(--color-surface-hover)]"
+                  className="workspace-menu__item"
                 >
-                  <History className="h-4 w-4 text-[var(--color-muted)]" aria-hidden="true" />
-                  <span>History &amp; diff</span>
+                  <span className="workspace-menu__label">History &amp; diff</span>
                 </Link>
               </DropdownMenu.Item>
               {artifact.owned ? (
                 <DropdownMenu.Item
                   onSelect={() => setMaxVersionsOpen(true)}
                   data-testid="open-max-versions-dialog"
-                  className="flex cursor-pointer items-center justify-between gap-2.5 px-2.5 py-1.5 text-[var(--color-ink)] outline-none data-[highlighted]:bg-[var(--color-surface-hover)]"
+                  className="workspace-menu__item"
                 >
-                  <span className="flex items-center gap-2.5">
-                    <History className="h-4 w-4 text-[var(--color-muted)]" aria-hidden="true" />
-                    <span>Version limit</span>
-                  </span>
-                  <span className="font-mono text-[11px] text-[var(--color-muted)]">
+                  <span className="workspace-menu__label">Version limit</span>
+                  <span className="workspace-menu__shortcut">
                     {versions.length || artifact.current_version}/{artifact.effective_max_versions ?? 5}
                   </span>
                 </DropdownMenu.Item>
@@ -1887,14 +1845,13 @@ export function ArtifactPage({ me }: ArtifactPageProps) {
                   {rawSourceUnsupported && !rawOpen ? (
                     <p
                       data-testid="raw-source-unavailable-hint"
-                      className="px-2.5 py-1 text-[11px] leading-snug text-[var(--color-muted)]"
+                      className="workspace-menu__note"
                     >
                       Raw source edits a single text file; this artifact is a multi-file bundle.
                     </p>
                   ) : null}
                   <ToolbarMenuEntry
                     label={rawOpen ? 'Hide raw source' : 'Raw source + preview'}
-                    icon={<Code2 className="h-4 w-4 text-[var(--color-muted)]" aria-hidden="true" />}
                     disabled={rawSourceUnsupported && !rawOpen}
                     onSelect={() => toggleRawSource()}
                   />
@@ -1904,58 +1861,72 @@ export function ArtifactPage({ me }: ArtifactPageProps) {
                 <DropdownMenu.Item
                   onSelect={() => void runRefresh()}
                   disabled={refreshing || !(refreshSchedule.enabled || refreshSchedule.last_status === 'paused_error')}
-                  className="flex cursor-pointer items-center gap-2.5 px-2.5 py-1.5 text-[var(--color-ink)] outline-none data-[highlighted]:bg-[var(--color-surface-hover)] data-[disabled]:opacity-50"
+                  className="workspace-menu__item"
                 >
-                  <RefreshCw className="h-4 w-4 text-[var(--color-muted)]" aria-hidden="true" />
-                  <span>Refresh data</span>
+                  <span className="workspace-menu__label">Refresh data</span>
                 </DropdownMenu.Item>
               ) : null}
               <DropdownMenu.Item
                 onSelect={() => setShowDetailsBar((current) => !current)}
                 data-testid="toggle-details-bar"
-                className="flex cursor-pointer items-center gap-2.5 px-2.5 py-1.5 text-[var(--color-ink)] outline-none data-[highlighted]:bg-[var(--color-surface-hover)]"
+                className="workspace-menu__item"
               >
-                <Tag className="h-4 w-4 text-[var(--color-muted)]" aria-hidden="true" />
-                <span>{showDetailsBar ? 'Hide tags & sandbox info' : 'Show tags & sandbox info'}</span>
+                <span className="workspace-menu__label">
+                  {showDetailsBar ? 'Hide tags & sandbox info' : 'Show tags & sandbox info'}
+                </span>
               </DropdownMenu.Item>
               <DropdownMenu.Item
                 onSelect={() => setInspectOpen(true)}
-                className="flex cursor-pointer items-center justify-between gap-2.5 px-2.5 py-1.5 text-[var(--color-ink)] outline-none data-[highlighted]:bg-[var(--color-surface-hover)]"
+                className="workspace-menu__item"
               >
-                <span className="flex items-center gap-2.5">
-                  <Info className="h-4 w-4 text-[var(--color-muted)]" aria-hidden="true" />
-                  <span>Inspect artifact</span>
-                </span>
-                <kbd className="font-mono text-[11px] text-[var(--color-muted)]">i</kbd>
+                <span className="workspace-menu__label">Inspect artifact</span>
+                <kbd className="workspace-menu__shortcut">i</kbd>
               </DropdownMenu.Item>
               {(artifact.role === 'owner' || artifact.role === 'co_owner') && (
                 <DropdownMenu.CheckboxItem
                   checked={artifact.focus_mode_default}
                   disabled={savingFocusDefault}
                   onCheckedChange={(checked) => void changeFocusDefault(checked === true)}
-                  className="relative flex cursor-pointer items-center py-1.5 pl-9 pr-2.5 text-[var(--color-ink)] outline-none data-[disabled]:opacity-50 data-[highlighted]:bg-[var(--color-surface-hover)]"
+                  className="workspace-menu__item"
                 >
-                  <DropdownMenu.ItemIndicator className="absolute left-2.5" aria-hidden="true">✓</DropdownMenu.ItemIndicator>
-                  Open in Focus mode by default
+                  <span className="workspace-menu__label">Open in Focus mode by default</span>
+                  <DropdownMenu.ItemIndicator asChild>
+                    <Check className="workspace-menu__check" aria-hidden="true" />
+                  </DropdownMenu.ItemIndicator>
                 </DropdownMenu.CheckboxItem>
               )}
             </div>
 
+            <DropdownMenu.Separator className="workspace-menu__separator" />
+
+            {/* Muted artifact metadata footer (matches Profile section in reference) + destructive action */}
+            <div className="workspace-menu__header">
+              <p className="truncate text-xs text-[var(--color-muted)]">
+                v{version.version} · {version.client || 'web'} · {(version.byte_size / 1024).toFixed(1)} KiB
+              </p>
+              <p className="mt-0.5 truncate font-mono text-[11px] text-[var(--color-faint)]">
+                {artifact.slug} · {new Date(version.created_at).toLocaleDateString()}
+              </p>
+              {folderName ? (
+                <p className="mt-0.5 truncate text-[11px] text-[var(--color-faint)]">
+                  Folder: {folderName}
+                </p>
+              ) : null}
+            </div>
+
             {artifact.owned ? (
-              <>
-                <DropdownMenu.Separator className="my-1 h-px bg-[var(--color-line)]" />
-                <div className="py-1">
-                  <DropdownMenu.Item
-                    onSelect={() => setDeleteConfirmOpen(true)}
-                    disabled={Boolean(artifact.legal_hold)}
-                    data-testid="delete-artifact-trigger"
-                    className="flex cursor-pointer items-center gap-2.5 px-2.5 py-1.5 text-[var(--color-danger)] outline-none data-[highlighted]:bg-[var(--color-danger-soft)] data-[disabled]:opacity-50"
-                  >
-                    <Trash2 className="h-4 w-4" aria-hidden="true" />
-                    <span>{artifact.legal_hold ? 'Delete (legal hold)' : 'Delete'}</span>
-                  </DropdownMenu.Item>
-                </div>
-              </>
+              <div className="workspace-menu__section">
+                <DropdownMenu.Item
+                  onSelect={() => setDeleteConfirmOpen(true)}
+                  disabled={Boolean(artifact.legal_hold)}
+                  data-testid="delete-artifact-trigger"
+                  className="workspace-menu__item workspace-menu__item--danger"
+                >
+                  <span className="workspace-menu__label">
+                    {artifact.legal_hold ? 'Delete (legal hold)' : 'Delete'}
+                  </span>
+                </DropdownMenu.Item>
+              </div>
             ) : null}
           </DropdownMenu.Content>
         </DropdownMenu.Portal>
@@ -2100,7 +2071,7 @@ export function ArtifactPage({ me }: ArtifactPageProps) {
           <ToolbarButton
             label="Select area to comment"
             title={annotateMode ? 'Exit area selection (Esc)' : 'Select area to comment (a)'}
-            icon={<SquareDashedMousePointer aria-hidden="true" />}
+            icon={<MousePointerClick aria-hidden="true" />}
             testId="toolbar-annotate-button"
             variant="ghost"
             pressed={annotateMode}
