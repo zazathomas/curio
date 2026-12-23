@@ -147,49 +147,59 @@
 }
 
 /* -------------------------------------------------------------------------- */
-/* Excel-style CSV spreadsheet (CsvViewer & CsvGridEditor)                    */
+/* Cool Atelier CSV spreadsheet (CsvViewer & CsvGridEditor)                   */
 /* -------------------------------------------------------------------------- */
 
 .csv-sheet {
-  --csv-border: #b4d8c4;
-  --csv-grid-line: #d6e9de;
-  --csv-bar-bg: #e7f5ed;
-  --csv-bar-ink: #144330;
-  --csv-badge-bg: #176948;
-  --csv-badge-ink: #ffffff;
-  --csv-colhead-bg: #f1f9f4;
-  --csv-colhead-ink: #3d6d58;
-  --csv-rowhead-bg: #edf7f1;
+  --csv-border: #dfe5ee;
+  --csv-grid-line: #eaeff5;
+  --csv-bar-bg: #f8fafc;
+  --csv-bar-ink: #0f172a;
+  --csv-formula-bg: #ffffff;
+  --csv-badge-bg: #eff5ff;
+  --csv-badge-ink: #2358c9;
+  --csv-letters-bg: #f4f6fa;
+  --csv-colhead-bg: #f8fafc;
+  --csv-colhead-ink: #556378;
+  --csv-rowhead-bg: #f8fafc;
+  --csv-rowhead-border: #cbd5e1;
+  --csv-gutter-bg: #fafbfd;
   --csv-cell-bg: #ffffff;
-  --csv-cell-alt: #f9fcfa;
-  --csv-cell-hover: #eef8f2;
-  --csv-active-ring: #176948;
-  --csv-active-bg: #e4f4eb;
+  --csv-cell-alt: #ffffff;
+  --csv-cell-hover: #f8fafc;
+  --csv-active-ring: #2358c9;
+  --csv-active-bg: #eff5ff;
+  --csv-range-bg: rgba(35, 88, 201, 0.08);
 
   display: flex;
   flex-direction: column;
   overflow: hidden;
   border: 1px solid var(--csv-border);
-  border-radius: var(--radius-card);
+  border-radius: 8px;
   background: var(--csv-cell-bg);
   color: var(--color-ink);
 }
 
 :root[data-theme='dark'] .csv-sheet {
-  --csv-border: #244437;
-  --csv-grid-line: #1f382e;
-  --csv-bar-bg: #10211a;
-  --csv-bar-ink: #cbe9db;
-  --csv-badge-bg: #1b7a54;
-  --csv-badge-ink: #f0fff8;
-  --csv-colhead-bg: #13261e;
-  --csv-colhead-ink: #84baa1;
-  --csv-rowhead-bg: #152b22;
-  --csv-cell-bg: #0e1613;
-  --csv-cell-alt: #111b17;
-  --csv-cell-hover: #172720;
-  --csv-active-ring: #34d399;
-  --csv-active-bg: #153427;
+  --csv-border: #253040;
+  --csv-grid-line: #1e2836;
+  --csv-bar-bg: #10151c;
+  --csv-bar-ink: #eef3f9;
+  --csv-formula-bg: #141a21;
+  --csv-badge-bg: #17253f;
+  --csv-badge-ink: #8ab4ff;
+  --csv-letters-bg: #0f141b;
+  --csv-colhead-bg: #161e28;
+  --csv-colhead-ink: #94a3b8;
+  --csv-rowhead-bg: #18202a;
+  --csv-rowhead-border: #334155;
+  --csv-gutter-bg: #11171f;
+  --csv-cell-bg: #141a21;
+  --csv-cell-alt: #141a21;
+  --csv-cell-hover: #18202a;
+  --csv-active-ring: #6ea0ff;
+  --csv-active-bg: #17253f;
+  --csv-range-bg: rgba(110, 160, 255, 0.1);
 }
 
 :root[data-theme='high-contrast'] .csv-sheet {
@@ -197,16 +207,22 @@
   --csv-grid-line: #000000;
   --csv-bar-bg: #ffffff;
   --csv-bar-ink: #000000;
+  --csv-formula-bg: #ffffff;
   --csv-badge-bg: #000000;
   --csv-badge-ink: #ffffff;
+  --csv-letters-bg: #f2f2f2;
   --csv-colhead-bg: #f2f2f2;
   --csv-colhead-ink: #000000;
   --csv-rowhead-bg: #f2f2f2;
+  --csv-rowhead-border: #000000;
+  --csv-gutter-bg: #f2f2f2;
   --csv-cell-bg: #ffffff;
   --csv-cell-alt: #ffffff;
   --csv-cell-hover: #e5e5e5;
   --csv-active-ring: #0000ee;
   --csv-active-bg: #ffffff;
+  --csv-range-bg: #e5e5e5;
+  border-width: 2px;
 }
 
 .csv-sheet__bar {
@@ -224,8 +240,9 @@
 
 .csv-sheet__lead {
   display: inline-flex;
+  flex-wrap: wrap;
   align-items: center;
-  gap: 8px;
+  gap: 8px 10px;
   min-width: 0;
 }
 
@@ -237,7 +254,7 @@
   background: var(--csv-badge-bg);
   color: var(--csv-badge-ink);
   font-family: var(--font-mono);
-  font-size: 10.5px;
+  font-size: 10px;
   font-weight: 700;
   letter-spacing: 0.08em;
   text-transform: uppercase;
@@ -247,6 +264,7 @@
   font-family: var(--font-mono);
   font-size: 11.5px;
   color: var(--csv-colhead-ink);
+  font-variant-numeric: tabular-nums;
 }
 
 .csv-sheet__formula {
@@ -255,7 +273,7 @@
   gap: 8px;
   padding: 6px 14px;
   border-bottom: 1px solid var(--csv-grid-line);
-  background: var(--csv-colhead-bg);
+  background: var(--csv-formula-bg);
   font-size: 12px;
 }
 
@@ -263,14 +281,15 @@
   display: inline-grid;
   min-width: 44px;
   place-items: center;
-  padding: 2px 6px;
+  padding: 2px 7px;
   border: 1px solid var(--csv-border);
   border-radius: var(--radius-control);
   background: var(--csv-cell-bg);
   font-family: var(--font-mono);
   font-size: 11px;
   font-weight: 600;
-  color: var(--csv-colhead-ink);
+  color: var(--csv-active-ring);
+  font-variant-numeric: tabular-nums;
 }
 
 .csv-sheet__fx {
@@ -346,12 +365,12 @@
   position: sticky;
   top: 0;
   z-index: 2;
-  padding: 5px 10px;
+  padding: 4px 10px;
   border-right: 1px solid var(--csv-grid-line);
   border-bottom: 1px solid var(--csv-border);
-  background: var(--csv-colhead-bg);
+  background: var(--csv-letters-bg);
   font-family: var(--font-mono);
-  font-size: 10.5px;
+  font-size: 10px;
   font-weight: 600;
   text-align: center;
   letter-spacing: 0.06em;
@@ -365,10 +384,10 @@
   z-index: 1;
   width: 40px;
   min-width: 40px;
-  padding: 6px 8px;
+  padding: 7px 8px;
   border-right: 1px solid var(--csv-border);
   border-bottom: 1px solid var(--csv-grid-line);
-  background: var(--csv-colhead-bg);
+  background: var(--csv-gutter-bg);
   font-family: var(--font-mono);
   font-size: 11px;
   text-align: right;
@@ -385,13 +404,13 @@
   min-width: 40px;
   border-right: 1px solid var(--csv-border);
   border-bottom: 1px solid var(--csv-border);
-  background: var(--csv-bar-bg);
+  background: var(--csv-letters-bg);
 }
 
 .csv-sheet__header-row th {
-  padding: 8px 11px;
+  padding: 9px 12px;
   border-right: 1px solid var(--csv-grid-line);
-  border-bottom: 1.5px solid var(--csv-border);
+  border-bottom: 1.5px solid var(--csv-rowhead-border);
   background: var(--csv-rowhead-bg);
   font-weight: 650;
   text-align: left;
@@ -412,7 +431,7 @@
 }
 
 .csv-sheet__cell {
-  padding: 7px 11px;
+  padding: 8px 12px;
   border-right: 1px solid var(--csv-grid-line);
   border-bottom: 1px solid var(--csv-grid-line);
   color: var(--color-ink);
@@ -478,8 +497,8 @@
 
 /* Header row in the editor mirrors .csv-sheet__header-row in the reader. */
 .csv-sheet__edit-header .csv-sheet__edit-cell {
-  padding: 8px 11px;
-  border-bottom: 1.5px solid var(--csv-border);
+  padding: 9px 12px;
+  border-bottom: 1.5px solid var(--csv-rowhead-border);
   background: var(--csv-rowhead-bg);
   font-weight: 650;
 }
@@ -553,7 +572,7 @@
 .csv-sheet__cell.is-in-ref,
 .csv-sheet__header-row th.is-in-ref,
 .csv-sheet__body tr.is-ref-row .csv-sheet__cell {
-  background: color-mix(in srgb, var(--csv-active-bg) 70%, transparent);
+  background: var(--csv-range-bg);
 }
 
 .csv-sheet__header-row th.is-selected {
