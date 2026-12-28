@@ -1098,8 +1098,8 @@ function IndexNavLink({
       onFocus={onPreload}
       title={collapsed ? label : undefined}
       data-nav-index={index}
-      className={`relative flex min-h-10 w-full items-center border py-1.5 text-[13px] transition-colors ${
-        collapsed ? 'justify-center rounded-[var(--radius-control)] px-0' : 'gap-2.5 rounded-[var(--radius-control)] px-2.5'
+      className={`relative flex min-h-10 w-full items-center border py-2 text-[14px] leading-[1.35] transition-colors ${
+        collapsed ? 'justify-center rounded-[8px] px-0' : 'gap-2.5 rounded-[8px] px-3'
       } ${
         active
           ? 'border-transparent bg-[var(--color-rail-active)] font-medium text-[var(--color-accent)]'
@@ -1256,8 +1256,7 @@ function AccountMenu({
   className?: string;
 }) {
   const displayName = email.split('@')[0]?.trim() || email;
-  const itemClass =
-    'flex cursor-pointer items-center gap-2 rounded-[var(--radius-control)] px-2 py-1.5 text-[13px] text-[var(--color-ink)] outline-none data-[highlighted]:bg-[var(--color-surface-hover)]';
+  const itemClass = 'curio-menu__item';
   return (
     <div className={className}>
       <DropdownMenu.Root>
@@ -1267,11 +1266,11 @@ function AccountMenu({
             data-testid="nav-account"
             aria-label={`Account menu for ${email}`}
             title={email}
-            className="flex w-full min-h-10 items-center gap-2 rounded-[var(--radius-control)] px-1 py-1 text-left hover:bg-[var(--color-surface-hover)] data-[state=open]:bg-[var(--color-surface-hover)] group-data-collapsed:justify-center"
+            className="flex w-full min-h-10 items-center gap-2.5 rounded-[8px] px-2 py-1.5 text-left hover:bg-[var(--color-surface-hover)] data-[state=open]:bg-[var(--color-surface-hover)] group-data-collapsed:justify-center"
           >
             <Avatar name={displayName} email={email} />
             <span data-collapsed-hide className="min-w-0 flex-1 group-data-collapsed:hidden">
-              <span className="block truncate text-[13px] font-medium text-[var(--color-ink)]">{displayName}</span>
+              <span className="block truncate text-[14px] font-medium leading-[1.35] text-[var(--color-ink)]">{displayName}</span>
               <span className="block font-mono text-[10px] uppercase tracking-[0.12em] text-[var(--color-faint)]">
                 {isOperator ? 'Operator' : 'Member'}
               </span>
@@ -1282,10 +1281,11 @@ function AccountMenu({
           <DropdownMenu.Content
             side="top"
             align="start"
-            sideOffset={6}
-            className="curio-overlay-shadow curio-spring-pop z-50 min-w-[13.5rem] border border-[var(--color-line-strong)] bg-[var(--color-surface)] p-1 text-[13px]"
+            sideOffset={8}
+            collisionPadding={16}
+            className="curio-menu curio-spring-pop z-50 min-w-[15rem]"
           >
-            <DropdownMenu.Label className="px-2 py-1.5">
+            <DropdownMenu.Label className="curio-menu__header">
               <span className="block truncate font-mono text-[11px] text-[var(--color-muted)]">{email}</span>
               {authSource === 'plugin' ? (
                 <span
@@ -1296,18 +1296,18 @@ function AccountMenu({
                 </span>
               ) : null}
             </DropdownMenu.Label>
-            <DropdownMenu.Separator className="my-1 h-px bg-[var(--color-line)]" />
+            <DropdownMenu.Separator className="curio-menu__separator" />
             <DropdownMenu.Item asChild className={itemClass}>
               <Link to="/settings" onMouseEnter={preloadSettingsPage} onFocus={preloadSettingsPage}>
                 <Settings className="h-4 w-4 shrink-0 text-[var(--color-muted)]" aria-hidden="true" />
-                <span className="flex-1">Settings</span>
+                <span className="curio-menu__label">Settings</span>
               </Link>
             </DropdownMenu.Item>
             {isOperator ? (
               <DropdownMenu.Item asChild className={itemClass}>
                 <Link to="/admin" onMouseEnter={preloadAdminPage} onFocus={preloadAdminPage}>
                   <ShieldCheck className="h-4 w-4 shrink-0 text-[var(--color-muted)]" aria-hidden="true" />
-                  <span className="flex-1">Operator</span>
+                  <span className="curio-menu__label">Operator</span>
                 </Link>
               </DropdownMenu.Item>
             ) : null}
@@ -1316,22 +1316,22 @@ function AccountMenu({
               onSelect={() => window.dispatchEvent(new CustomEvent('curio:open-palette'))}
             >
               <Command className="h-4 w-4 shrink-0 text-[var(--color-muted)]" aria-hidden="true" />
-              <span className="flex-1">Command palette</span>
-              <kbd className="font-mono text-[10px] text-[var(--color-muted)]">⌘K</kbd>
+              <span className="curio-menu__label">Command palette</span>
+              <kbd className="curio-menu__shortcut">⌘K</kbd>
             </DropdownMenu.Item>
             <DropdownMenu.Item
               className={itemClass}
               onSelect={() => window.dispatchEvent(new CustomEvent('curio:open-shortcuts'))}
             >
               <HelpCircle className="h-4 w-4 shrink-0 text-[var(--color-muted)]" aria-hidden="true" />
-              <span className="flex-1">Keyboard shortcuts</span>
+              <span className="curio-menu__label">Keyboard shortcuts</span>
             </DropdownMenu.Item>
             {onSignOut ? (
               <>
-                <DropdownMenu.Separator className="my-1 h-px bg-[var(--color-line)]" />
+                <DropdownMenu.Separator className="curio-menu__separator" />
                 <DropdownMenu.Item className={itemClass} onSelect={() => onSignOut()}>
                   <LogOut className="h-4 w-4 shrink-0 text-[var(--color-muted)]" aria-hidden="true" />
-                  <span className="flex-1">Sign out</span>
+                  <span className="curio-menu__label">Sign out</span>
                 </DropdownMenu.Item>
               </>
             ) : null}

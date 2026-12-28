@@ -2062,12 +2062,12 @@ export function ArtifactPage({ me }: ArtifactPageProps) {
             sideOffset={8}
             collisionPadding={16}
             data-testid="version-select-menu"
-            className="workspace-version-menu curio-overlay-shadow curio-spring-pop z-50 flex w-72 flex-col overflow-hidden border border-[var(--color-line-strong)] bg-[var(--color-surface)] p-1 text-sm"
+            className="workspace-version-menu curio-menu curio-spring-pop z-50 flex w-72 flex-col overflow-hidden p-0"
           >
-            <div className="shrink-0 border-b border-[var(--color-line)] px-2.5 py-1.5 font-mono text-[10px] uppercase tracking-[0.12em] text-[var(--color-muted)]">
+            <div className="workspace-menu__heading shrink-0 border-b border-[var(--color-line)] px-4 py-2">
               Versions ({versions.length || 1} / {artifact.effective_max_versions ?? DEFAULT_MAX_VERSIONS_PER_ARTIFACT} max)
             </div>
-            <div className="workspace-version-list min-h-0 flex-1 overflow-y-auto py-1">
+            <div className="workspace-version-list curio-scrollbar min-h-0 flex-1 overflow-y-auto p-2">
               {(versions.length > 0 ? versions : version ? [version] : []).map((option) => {
                 const active = option.version === version.version;
                 const automatic = isAutomaticVersion({
@@ -2084,29 +2084,29 @@ export function ArtifactPage({ me }: ArtifactPageProps) {
                     }}
                     data-testid={`version-option-${option.version}`}
                     data-automatic={automatic ? 'true' : undefined}
-                    className={`workspace-version-option${automatic ? ' workspace-version-option--automatic' : ''} flex cursor-pointer items-start justify-between gap-2 px-2.5 py-1.5 text-xs outline-none data-[highlighted]:bg-[var(--color-surface-hover)]`}
+                    className={`workspace-version-option${automatic ? ' workspace-version-option--automatic' : ''} flex cursor-pointer items-start justify-between gap-2 rounded-[8px] px-3 py-2 text-[14px] leading-[1.35] outline-none transition-colors data-[highlighted]:bg-[var(--color-surface-hover)]`}
                   >
                     <span className="min-w-0 flex-1">
-                      <span className="flex items-center gap-1.5 font-mono">
+                      <span className="flex items-center gap-1.5 font-mono text-[13px]">
                         <span className={automatic ? 'font-normal' : 'font-semibold'}>v{option.version}</span>
                         {option.version === artifact.current_version ? (
-                          <span className="border border-[var(--color-line)] bg-[var(--color-surface-weak)] px-1 py-0 text-[10px] uppercase text-[var(--color-muted)]">
+                          <span className="rounded border border-[var(--color-line)] bg-[var(--color-surface-weak)] px-1 py-0 text-[10px] uppercase text-[var(--color-muted)]">
                             latest
                           </span>
                         ) : null}
                       </span>
                       {option.change_note ? (
-                        <span className="workspace-version-option__note mt-0.5 block truncate text-[11px]">
+                        <span className="workspace-version-option__note mt-0.5 block truncate text-[12px]">
                           {option.change_note}
                         </span>
                       ) : null}
                     </span>
-                    {active ? <Check className="mt-0.5 h-3.5 w-3.5 shrink-0 text-[var(--color-ink)]" aria-hidden="true" /> : null}
+                    {active ? <Check className="workspace-menu__check mt-0.5" aria-hidden="true" /> : null}
                   </DropdownMenu.Item>
                 );
               })}
             </div>
-            <div className="workspace-version-footer shrink-0 border-t border-[var(--color-line)] p-1">
+            <div className="workspace-version-footer shrink-0 border-t border-[var(--color-line)] p-2">
               <DropdownMenu.Item asChild>
                 <Link
                   to={`/a/${artifact.slug}/history`}

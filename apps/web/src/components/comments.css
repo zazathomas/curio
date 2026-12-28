@@ -137,7 +137,8 @@
   display: flex;
   align-items: flex-start;
   gap: 9px;
-  font-size: 13px;
+  font-size: 14px;
+  line-height: 1.35;
 }
 
 .person-body {
@@ -559,10 +560,10 @@
   gap: 8px;
   margin: 0;
   padding: 6px 10px;
-  border-radius: var(--radius-control);
+  border-radius: 8px;
   background: var(--color-surface-weak);
   color: var(--color-muted);
-  font-size: 12px;
+  font-size: 13px;
 }
 
 .comment-reply-banner strong {
@@ -574,7 +575,7 @@
   flex-wrap: wrap;
   align-items: center;
   gap: 8px;
-  font-size: 12px;
+  font-size: 13px;
   color: var(--color-muted);
 }
 

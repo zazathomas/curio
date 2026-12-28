@@ -197,10 +197,13 @@ export function ReviewInboxPage({ me }: ReviewInboxPageProps) {
   return (
     <div className="space-y-4">
       <div>
-        <h1 id="inbox-heading" className="font-mono text-2xl text-[var(--color-ink)]">
+        <h1
+          id="inbox-heading"
+          className="text-[29px] font-[650] leading-[1.08] tracking-[-0.035em] text-[var(--color-ink)] sm:text-[34px]"
+        >
           Inbox
         </h1>
-        <p className="text-sm text-[var(--color-muted)]">
+        <p className="mt-1.5 text-[14px] leading-[1.45] text-[var(--color-muted)]">
           Mentions, proposals waiting for your review, and your agents&rsquo; confirmation requests, from artifacts you
           can still open.
         </p>
@@ -208,7 +211,7 @@ export function ReviewInboxPage({ me }: ReviewInboxPageProps) {
 
       {error ? (
         <div
-          className="flex flex-wrap items-center justify-between gap-3 border border-[var(--color-danger)] bg-[var(--color-danger-soft)] px-3 py-2 text-sm text-[var(--color-danger)]"
+          className="flex flex-wrap items-center justify-between gap-3 rounded-[14px] border border-[var(--color-danger)] bg-[var(--color-danger-soft)] px-4 py-3 text-[14px] leading-[1.4] text-[var(--color-danger)]"
           role="alert"
           data-testid="inbox-error"
         >
@@ -216,7 +219,7 @@ export function ReviewInboxPage({ me }: ReviewInboxPageProps) {
           <button
             type="button"
             onClick={() => void load()}
-            className="border border-[var(--color-danger)] bg-[var(--color-surface)] px-3 py-1 text-xs font-medium text-[var(--color-danger)] hover:bg-[var(--color-surface-hover)]"
+            className="rounded-[8px] border border-[var(--color-danger)] bg-[var(--color-surface)] px-3 py-1.5 text-[13px] font-medium text-[var(--color-danger)] hover:bg-[var(--color-surface-hover)]"
           >
             Retry
           </button>
@@ -224,7 +227,7 @@ export function ReviewInboxPage({ me }: ReviewInboxPageProps) {
       ) : null}
       {items.length === 0 && (loading || surface === 'filling') ? (
         <ul
-          className="divide-y divide-[var(--color-line)] border border-[var(--color-line)] bg-[var(--color-surface)]"
+          className="divide-y divide-[var(--color-line)] overflow-hidden rounded-[14px] border border-[var(--color-line)] bg-[var(--color-surface)]"
           role="status"
           aria-label={loading ? 'Loading inbox…' : 'Loading more…'}
           aria-busy="true"
@@ -251,7 +254,7 @@ export function ReviewInboxPage({ me }: ReviewInboxPageProps) {
       ) : null}
       {items.length > 0 ? (
         <ul
-          className="divide-y divide-[var(--color-line)] border border-[var(--color-line)] bg-[var(--color-surface)]"
+          className="divide-y divide-[var(--color-line)] overflow-hidden rounded-[14px] border border-[var(--color-line)] bg-[var(--color-surface)]"
           aria-labelledby="inbox-heading"
           aria-busy={loading || undefined}
           data-testid="inbox-list"
@@ -274,7 +277,7 @@ export function ReviewInboxPage({ me }: ReviewInboxPageProps) {
         <>
           {loadMoreError ? (
             <div
-              className="flex flex-wrap items-center justify-between gap-3 border border-[var(--color-danger)] bg-[var(--color-danger-soft)] px-3 py-2 text-sm text-[var(--color-danger)]"
+              className="flex flex-wrap items-center justify-between gap-3 rounded-[14px] border border-[var(--color-danger)] bg-[var(--color-danger-soft)] px-4 py-3 text-[14px] leading-[1.4] text-[var(--color-danger)]"
               role="alert"
               data-testid="inbox-load-more-error"
             >
@@ -282,7 +285,7 @@ export function ReviewInboxPage({ me }: ReviewInboxPageProps) {
               <button
                 type="button"
                 onClick={() => void loadMore()}
-                className="border border-[var(--color-danger)] bg-[var(--color-surface)] px-3 py-1 text-xs font-medium text-[var(--color-danger)] hover:bg-[var(--color-surface-hover)]"
+                className="rounded-[8px] border border-[var(--color-danger)] bg-[var(--color-surface)] px-3 py-1.5 text-[13px] font-medium text-[var(--color-danger)] hover:bg-[var(--color-surface-hover)]"
               >
                 Retry
               </button>
@@ -297,7 +300,7 @@ export function ReviewInboxPage({ me }: ReviewInboxPageProps) {
                 disabled={loadingMore}
                 aria-busy={loadingMore}
                 onClick={() => void loadMore()}
-                className="border border-[var(--color-line)] px-3 py-1.5 text-sm text-[var(--color-ink)] hover:bg-[var(--color-surface-hover)] disabled:opacity-60"
+                className="rounded-[8px] border border-[var(--color-line)] px-3.5 py-2 text-[14px] leading-[1.35] text-[var(--color-ink)] hover:bg-[var(--color-surface-hover)] disabled:opacity-60"
               >
                 {loadingMore ? 'Loading more…' : 'Load more'}
               </button>
@@ -339,14 +342,14 @@ const InboxRow = memo(function InboxRow({
   const created = new Date(item.created_at);
   return (
     <li
-      className="flex flex-wrap items-start gap-3 p-4 text-sm"
+      className="flex flex-wrap items-start gap-3 px-4 py-3.5 text-[14px] leading-[1.4] transition-colors hover:bg-[var(--color-surface-weak)]"
       data-testid="inbox-item"
       data-kind={item.kind}
       data-id={item.id}
     >
       <div className="min-w-0 flex-1 space-y-1">
         <div className="flex flex-wrap items-center gap-2">
-          <span className="border border-[var(--color-line)] bg-[var(--color-surface-weak)] px-1.5 py-0.5 font-mono text-xs uppercase tracking-wide text-[var(--color-ink-soft)]">
+          <span className="rounded border border-[var(--color-line)] bg-[var(--color-surface-weak)] px-1.5 py-0.5 font-mono text-[10.5px] font-semibold uppercase tracking-[0.08em] text-[var(--color-ink-soft)]">
             {inboxKindLabel(item.kind)}
           </span>
           <Link
@@ -359,7 +362,7 @@ const InboxRow = memo(function InboxRow({
           <time
             dateTime={Number.isNaN(created.getTime()) ? undefined : created.toISOString()}
             title={Number.isNaN(created.getTime()) ? undefined : created.toLocaleString()}
-            className="font-mono text-xs text-[var(--color-muted)]"
+            className="font-mono text-[11px] text-[var(--color-muted)]"
           >
             {formatInboxTime(item.created_at)}
           </time>
@@ -368,16 +371,16 @@ const InboxRow = memo(function InboxRow({
           {item.reason}
         </p>
         {item.kind === 'proposal' && item.artifact_title ? (
-          <p className="font-mono text-xs text-[var(--color-muted)]">on {item.artifact_title}</p>
+          <p className="font-mono text-[11.5px] text-[var(--color-muted)]">on {item.artifact_title}</p>
         ) : null}
         {item.kind === 'confirmation' && item.expires_at !== null ? (
-          <p className="font-mono text-xs text-[var(--color-muted)]">
+          <p className="font-mono text-[11.5px] text-[var(--color-muted)]">
             expires {new Date(item.expires_at).toLocaleString()}
           </p>
         ) : null}
         {dismissError ? (
           <p
-            className="border border-[var(--color-danger)] bg-[var(--color-danger-soft)] px-3 py-2 text-sm text-[var(--color-danger)]"
+            className="rounded-[8px] border border-[var(--color-danger)] bg-[var(--color-danger-soft)] px-3 py-2 text-[14px] text-[var(--color-danger)]"
             role="alert"
             data-testid="inbox-dismiss-error"
           >
@@ -386,7 +389,7 @@ const InboxRow = memo(function InboxRow({
               type="button"
               onClick={() => void onDismiss(item)}
               disabled={dismissing}
-              className="ml-2 border border-[var(--color-danger)] bg-[var(--color-surface)] px-3 py-1 text-xs font-medium text-[var(--color-danger)] hover:bg-[var(--color-surface-hover)] disabled:opacity-60"
+              className="ml-2 rounded-[8px] border border-[var(--color-danger)] bg-[var(--color-surface)] px-3 py-1 text-[13px] font-medium text-[var(--color-danger)] hover:bg-[var(--color-surface-hover)] disabled:opacity-60"
             >
               Retry
             </button>
@@ -403,7 +406,7 @@ const InboxRow = memo(function InboxRow({
           aria-label={`Dismiss mention on ${item.label}`}
           title="Hide this mention from your inbox only; the comment stays."
           onClick={() => void onDismiss(item)}
-          className="border border-[var(--color-line)] px-3 py-1.5 text-[var(--color-ink)] hover:bg-[var(--color-surface-hover)] disabled:opacity-60"
+          className="rounded-[8px] border border-[var(--color-line)] px-3 py-1.5 text-[14px] leading-[1.35] text-[var(--color-ink)] hover:bg-[var(--color-surface-hover)] disabled:opacity-60"
         >
           {dismissing ? 'Dismissing…' : 'Dismiss'}
         </button>

@@ -29,8 +29,8 @@
   border-radius: var(--radius-control);
   background: var(--color-danger-soft);
   color: var(--color-danger);
-  font-size: 0.8125rem;
-  line-height: 1.5;
+  font-size: 14px;
+  line-height: 1.45;
   overflow-wrap: anywhere;
 }
 
@@ -139,8 +139,8 @@
 
 .shareHead__note {
   margin: 0;
-  font-size: 13px;
-  line-height: 1.5;
+  font-size: 14px;
+  line-height: 1.45;
   color: var(--color-muted);
 }
 
@@ -162,8 +162,8 @@
   padding: 12px 0;
   border-top: 1px solid var(--color-line);
   border-bottom: 1px solid var(--color-line);
-  font-size: 13px;
-  line-height: 1.5;
+  font-size: 14px;
+  line-height: 1.45;
   color: var(--color-muted);
 }
 
@@ -177,7 +177,7 @@
 
 .shareState__retry {
   color: inherit;
-  font-size: 13px;
+  font-size: 14px;
   text-decoration: underline;
   text-underline-offset: 2px;
 }
@@ -213,8 +213,9 @@
 
 .share-field > label,
 .share-field__label {
-  font-size: 12.5px;
+  font-size: 14px;
   font-weight: 500;
+  line-height: 1.35;
   color: var(--color-ink);
 }
 
@@ -230,7 +231,7 @@
   background: var(--color-canvas);
   color: var(--color-ink);
   font-family: var(--font-sans);
-  font-size: 13.5px;
+  font-size: 14px;
   line-height: 1.35;
 }
 
@@ -245,8 +246,8 @@
 
 .share-hint {
   margin: 0;
-  font-size: 12px;
-  line-height: 1.5;
+  font-size: 13px;
+  line-height: 1.45;
   color: var(--color-muted);
 }
 
@@ -276,8 +277,8 @@
   border-radius: 24px;
   background: var(--color-surface);
   color: var(--color-ink);
-  font-size: 12px;
-  line-height: 1.2;
+  font-size: 13px;
+  line-height: 1.25;
   cursor: pointer;
   transition:
     border-color 0.16s ease,
@@ -309,8 +310,8 @@
 
 .role-hint {
   margin: 0;
-  font-size: 12.5px;
-  line-height: 1.55;
+  font-size: 13px;
+  line-height: 1.45;
   color: var(--color-muted);
 }
 
@@ -327,8 +328,8 @@
 .share-status {
   min-height: 18px;
   margin: 0;
-  font-size: 12px;
-  line-height: 1.5;
+  font-size: 13px;
+  line-height: 1.45;
   color: var(--color-muted);
   overflow-wrap: anywhere;
 }
@@ -346,9 +347,10 @@
 
 .shareSectionTitle {
   margin: 0;
-  font-size: 13px;
-  font-weight: 650;
-  letter-spacing: 0.01em;
+  font-size: 14px;
+  font-weight: 600;
+  line-height: 1.35;
+  letter-spacing: -0.01em;
   color: var(--color-ink);
 }
 
@@ -366,12 +368,12 @@
   align-items: center;
   gap: 10px;
   min-width: 0;
-  padding: 8px 6px;
-  border-radius: var(--radius-control);
+  padding: 8px 10px;
+  border-radius: 8px;
 }
 
 .person:hover {
-  background: var(--color-surface-weak);
+  background: var(--color-surface-hover);
 }
 
 .person__body {
@@ -390,8 +392,9 @@
   min-width: 0;
   margin: 0;
   overflow: hidden;
-  font-size: 13px;
-  font-weight: 550;
+  font-size: 14px;
+  font-weight: 500;
+  line-height: 1.35;
   text-overflow: ellipsis;
   white-space: nowrap;
   color: var(--color-ink);
@@ -460,8 +463,8 @@
 
 .people__empty {
   margin: 0;
-  font-size: 12.5px;
-  line-height: 1.5;
+  font-size: 13px;
+  line-height: 1.45;
   color: var(--color-muted);
 }
 
@@ -475,22 +478,24 @@
 
 .governance {
   margin-top: 22px;
+  overflow: hidden;
   border: 1px solid var(--color-line);
-  border-radius: var(--radius-control);
+  border-radius: 14px;
   background: var(--color-surface);
 }
 
 .governance__summary {
   cursor: pointer;
-  padding: 12px 14px;
-  font-size: 13px;
-  font-weight: 600;
+  padding: 10px 14px;
+  font-size: 14px;
+  font-weight: 500;
+  line-height: 1.35;
   color: var(--color-ink);
   list-style-position: inside;
 }
 
 .governance__summary:hover {
-  background: var(--color-surface-weak);
+  background: var(--color-surface-hover);
 }
 
 .governance[open] > .governance__summary {
@@ -506,8 +511,9 @@
 
 .governance__title {
   margin: 0;
-  font-size: 13px;
+  font-size: 14px;
   font-weight: 600;
+  line-height: 1.35;
   color: var(--color-ink);
 }
 
@@ -534,8 +540,9 @@
 }
 
 .governance__group-form > label {
-  font-size: 12.5px;
+  font-size: 14px;
   font-weight: 500;
+  line-height: 1.35;
   color: var(--color-ink);
 }
 
@@ -568,7 +575,8 @@
   align-items: flex-start;
   gap: 9px;
   padding: 10px 0;
-  font-size: 13px;
+  font-size: 14px;
+  line-height: 1.35;
 }
 
 .rs-option + .rs-option {
@@ -579,7 +587,7 @@
   flex: none;
   width: 15px;
   height: 15px;
-  margin-top: 2px;
+  margin-top: 3px;
   accent-color: var(--color-primary);
 }
 
@@ -595,8 +603,8 @@
 .rs-option-desc {
   display: block;
   margin-top: 3px;
-  font-size: 12px;
-  line-height: 1.5;
+  font-size: 13px;
+  line-height: 1.45;
   color: var(--color-muted);
 }
 

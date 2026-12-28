@@ -99,11 +99,12 @@ export function CurioSelect({
       <DropdownMenu.Portal>
         <DropdownMenu.Content
           align={align}
-          sideOffset={4}
-          className="curio-overlay-shadow relative z-[60] flex max-h-[min(28rem,60vh)] min-w-[var(--radix-dropdown-menu-trigger-width)] max-w-[20rem] flex-col border border-[var(--color-line-strong)] bg-[var(--color-surface)] text-xs text-[var(--color-ink)]"
+          sideOffset={6}
+          collisionPadding={12}
+          className="curio-menu curio-spring-pop relative z-[60] flex max-h-[min(28rem,60vh)] min-w-[var(--radix-dropdown-menu-trigger-width)] max-w-[20rem] flex-col overflow-hidden p-0"
         >
           {/*
-            `scroll-pb-6` matches the cue height below so keyboard-focused options are scrolled
+            `scroll-pb-7` matches the cue height below so keyboard-focused options are scrolled
             into view above the cue instead of underneath it. The cue itself is positioned out
             of flow so it never counts towards the overflow being measured.
           */}
@@ -111,7 +112,7 @@ export function CurioSelect({
             ref={setListElement}
             onScroll={measure}
             data-can-scroll-down={canScrollDown ? 'true' : 'false'}
-            className="curio-scrollbar min-h-0 flex-1 scroll-pb-6 overflow-y-auto p-1"
+            className="curio-scrollbar min-h-0 flex-1 scroll-pb-7 overflow-y-auto p-2"
           >
             {options.map((opt) => {
               const isSelected = opt.value === value;
@@ -125,12 +126,10 @@ export function CurioSelect({
                       onChange(opt.value);
                     }
                   }}
-                  className={`flex cursor-pointer select-none items-center justify-between gap-2 px-2 py-1.5 text-left outline-none data-[disabled]:cursor-not-allowed data-[disabled]:opacity-50 data-[highlighted]:bg-[var(--color-surface-hover)] ${
-                    isSelected ? 'font-medium text-[var(--color-ink)]' : 'text-[var(--color-ink-soft)]'
-                  }`}
+                  className="curio-menu__item"
                 >
-                  <span className="min-w-0 truncate">{opt.label}</span>
-                  {isSelected ? <Check className="h-3.5 w-3.5 shrink-0 text-[var(--color-ink)]" aria-hidden="true" /> : null}
+                  <span className="curio-menu__label">{opt.label}</span>
+                  {isSelected ? <Check className="curio-menu__check" aria-hidden="true" /> : null}
                 </DropdownMenu.Item>
               );
             })}

@@ -51,10 +51,11 @@
   min-height: 36px;
   padding: 8px 12px;
   border: 1px solid var(--color-line);
-  border-radius: var(--radius-control);
+  border-radius: 8px;
   background: var(--color-surface);
-  font-size: 13px;
+  font-size: 14px;
   font-weight: 500;
+  line-height: 1.35;
   color: var(--color-muted);
 }
 
@@ -160,12 +161,13 @@
   display: inline-flex;
   max-width: 100%;
   align-items: center;
-  gap: 7px;
-  padding: 7px 10px;
+  gap: 8px;
+  padding: 8px 12px;
   border: 1px solid var(--color-line);
-  border-radius: var(--radius-control);
+  border-radius: 8px;
   background: var(--color-surface);
-  font-size: 13px;
+  font-size: 14px;
+  line-height: 1.35;
   color: var(--color-ink);
   text-align: left;
 }
@@ -217,7 +219,7 @@
   min-width: 0;
   padding: 18px;
   border: 1px solid var(--color-line);
-  border-radius: var(--radius-card);
+  border-radius: 14px;
   background: var(--color-surface);
 }
 
@@ -470,7 +472,7 @@
 
 .review-patch__empty {
   margin: 0;
-  font-size: 13px;
+  font-size: 14px;
   color: var(--color-muted);
 }
 
@@ -587,7 +589,7 @@
 
 .decision__outcome {
   margin: 0;
-  font-size: 13px;
+  font-size: 14px;
   font-weight: 600;
   color: var(--color-ink);
 }
@@ -600,7 +602,7 @@
   margin-top: 16px;
   padding: 15px 20px;
   border: 1px solid var(--color-line);
-  border-radius: var(--radius-control);
+  border-radius: 14px;
   background: var(--color-surface);
 }
 
@@ -630,7 +632,7 @@
   padding: 0;
   border: 0;
   background: transparent;
-  font-size: 12.5px;
+  font-size: 13px;
   color: var(--color-accent);
   text-decoration: underline;
   text-underline-offset: 2px;
@@ -1022,7 +1024,7 @@ html:has(.review-view) {
 }
 
 .proposal-checks-bar__result {
-  font-size: 12px;
+  font-size: 13px;
   color: var(--color-ink-soft);
 }
 
@@ -1092,10 +1094,10 @@ html:has(.review-view) {
   margin-top: 0;
   padding: 10px 16px calc(10px + env(safe-area-inset-bottom));
   border: 1px solid var(--color-line-strong);
-  border-radius: var(--radius-card);
+  border-radius: 14px;
   background: var(--color-surface);
   box-shadow: 0 -6px 16px color-mix(in srgb, var(--color-ink) 14%, transparent);
-  font-size: 13px;
+  font-size: 14px;
 }
 
 :root[data-theme='high-contrast'] .decision {
@@ -1114,8 +1116,8 @@ html:has(.review-view) {
 
 .decision__hint {
   margin: 0;
-  font-size: 12.5px;
-  line-height: 1.4;
+  font-size: 13px;
+  line-height: 1.45;
   color: var(--color-muted);
 }
 
@@ -1124,8 +1126,8 @@ html:has(.review-view) {
 .decision__warning,
 .decision__error {
   margin: 0;
-  font-size: 12px;
-  line-height: 1.4;
+  font-size: 13px;
+  line-height: 1.45;
 }
 
 .decision__reason,

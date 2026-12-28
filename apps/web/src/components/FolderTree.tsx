@@ -81,9 +81,8 @@ function FolderMoveOptions({ tree, source, move }: {
       const path = prefix + folder.name;
       if (folder.role === 'owner' && folder.id !== source.parent_id) {
         options.push(
-          <DropdownMenu.Item key={folder.id} onSelect={() => move(folder.id)}
-            className="flex cursor-pointer items-center px-2 py-1.5 data-[highlighted]:bg-[var(--color-surface-hover)]">
-            <span className="break-words [overflow-wrap:anywhere]">{path}</span>
+          <DropdownMenu.Item key={folder.id} onSelect={() => move(folder.id)} className="curio-menu__item">
+            <span className="min-w-0 flex-1 break-words [overflow-wrap:anywhere]">{path}</span>
           </DropdownMenu.Item>,
         );
       }
@@ -91,7 +90,13 @@ function FolderMoveOptions({ tree, source, move }: {
     }
   };
   visit(tree, '');
-  return options.length ? <>{options}</> : <DropdownMenu.Item disabled>No other folders</DropdownMenu.Item>;
+  return options.length ? (
+    <>{options}</>
+  ) : (
+    <DropdownMenu.Item disabled className="curio-menu__item">
+      <span className="curio-menu__label">No other folders</span>
+    </DropdownMenu.Item>
+  );
 }
 
 /** Read drag payload from DataTransfer, falling back to `activeDrag` when needed. */
@@ -350,7 +355,7 @@ export function FolderTree({
           data-folder-name={folder.name}
           data-depth={depth}
           data-drop-active={isDropActive ? 'true' : 'false'}
-          className={`group/folder relative flex min-h-10 items-center gap-1 rounded-[var(--radius-control)] border px-2 py-1 text-[13px] transition-colors ${
+          className={`group/folder relative flex min-h-10 items-center gap-1.5 rounded-[8px] border px-2.5 py-1.5 text-[14px] leading-[1.35] transition-colors ${
             isDropActive
               ? 'border-[var(--color-accent)] bg-[var(--color-accent-soft)] text-[var(--color-ink)]'
               : isSelected
@@ -459,14 +464,15 @@ export function FolderTree({
                 <DropdownMenu.Portal>
                   <DropdownMenu.Content
                     align="end"
-                    sideOffset={4}
+                    sideOffset={6}
+                    collisionPadding={16}
                     onCloseAutoFocus={(event) => {
                       if (suppressMenuCloseFocusRef.current || renamingId !== null || subfolderParentId !== null) {
                         event.preventDefault();
                         suppressMenuCloseFocusRef.current = false;
                       }
                     }}
-                    className="curio-overlay-shadow z-50 min-w-44 border border-[var(--color-line-strong)] bg-[var(--color-surface)] p-1 text-xs"
+                    className="curio-menu curio-spring-pop z-50 min-w-[13.5rem]"
                   >
                     <DropdownMenu.Item
                       onSelect={() => {
@@ -475,10 +481,10 @@ export function FolderTree({
                         setSubfolderDraft('');
                         setSubfolderError(null);
                       }}
-                      className="flex cursor-pointer items-center gap-2 px-2 py-1.5 text-[var(--color-ink)] outline-none data-[highlighted]:bg-[var(--color-surface-hover)]"
+                      className="curio-menu__item"
                     >
-                      <FolderPlus className="h-3.5 w-3.5 text-[var(--color-muted)]" aria-hidden="true" />
-                      <span>New subfolder</span>
+                      <FolderPlus className="h-4 w-4 shrink-0 text-[var(--color-muted)]" aria-hidden="true" />
+                      <span className="curio-menu__label">New subfolder</span>
                     </DropdownMenu.Item>
                     <DropdownMenu.Item
                       onSelect={() => {
@@ -486,17 +492,22 @@ export function FolderTree({
                         setRenamingId(folder.id);
                         setRenameDraft(folder.name);
                       }}
-                      className="flex cursor-pointer items-center gap-2 px-2 py-1.5 text-[var(--color-ink)] outline-none data-[highlighted]:bg-[var(--color-surface-hover)]"
+                      className="curio-menu__item"
                     >
-                      <Pencil className="h-3.5 w-3.5 text-[var(--color-muted)]" aria-hidden="true" />
-                      <span>Rename</span>
+                      <Pencil className="h-4 w-4 shrink-0 text-[var(--color-muted)]" aria-hidden="true" />
+                      <span className="curio-menu__label">Rename</span>
                     </DropdownMenu.Item>
                     <DropdownMenu.Sub>
-                      <DropdownMenu.SubTrigger className="flex cursor-pointer items-center justify-between px-2 py-1.5 data-[state=open]:bg-[var(--color-surface-hover)]">
-                        Move folder to… <ChevronRight className="h-4 w-4" aria-hidden="true" />
+                      <DropdownMenu.SubTrigger className="curio-menu__item">
+                        <span className="curio-menu__label">Move folder to…</span>
+                        <ChevronRight className="curio-menu__chevron" aria-hidden="true" />
                       </DropdownMenu.SubTrigger>
                       <DropdownMenu.Portal>
-                        <DropdownMenu.SubContent className="curio-overlay-shadow z-[60] max-h-72 min-w-40 max-w-64 overflow-auto border border-[var(--color-line-strong)] bg-[var(--color-surface)] p-1 text-sm">
+                        <DropdownMenu.SubContent
+                          sideOffset={6}
+                          collisionPadding={16}
+                          className="curio-menu curio-menu--sub curio-scrollbar z-[60] max-h-72 max-w-64 overflow-auto"
+                        >
                           <FolderMoveOptions tree={tree} source={folder} move={(target) => void onDropFolder(folder.id, target)} />
                         </DropdownMenu.SubContent>
                       </DropdownMenu.Portal>
@@ -504,20 +515,20 @@ export function FolderTree({
                     {folder.parent_id !== null ? (
                       <DropdownMenu.Item
                         onSelect={() => void onDropFolder(folder.id, null)}
-                        className="flex cursor-pointer items-center gap-2 px-2 py-1.5 text-[var(--color-ink)] outline-none data-[highlighted]:bg-[var(--color-surface-hover)]"
+                        className="curio-menu__item"
                       >
-                        <CornerLeftUp className="h-3.5 w-3.5 text-[var(--color-muted)]" aria-hidden="true" />
-                        <span>Move to root</span>
+                        <CornerLeftUp className="h-4 w-4 shrink-0 text-[var(--color-muted)]" aria-hidden="true" />
+                        <span className="curio-menu__label">Move to root</span>
                       </DropdownMenu.Item>
                     ) : null}
-                    <DropdownMenu.Separator className="my-1 h-px bg-[var(--color-line)]" />
+                    <DropdownMenu.Separator className="curio-menu__separator" />
                     <DropdownMenu.Item
                       onSelect={() => setPendingDelete(folder)}
                       data-testid={`delete-folder-action-${folder.id}`}
-                      className="flex cursor-pointer items-center gap-2 px-2 py-1.5 text-[var(--color-danger)] outline-none data-[highlighted]:bg-[var(--color-danger-soft)]"
+                      className="curio-menu__item curio-menu__item--danger"
                     >
-                      <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
-                      <span>Delete folder</span>
+                      <Trash2 className="h-4 w-4 shrink-0" aria-hidden="true" />
+                      <span className="curio-menu__label">Delete folder</span>
                     </DropdownMenu.Item>
                   </DropdownMenu.Content>
                 </DropdownMenu.Portal>
@@ -604,7 +615,7 @@ export function FolderTree({
             data-testid="folder-root-drop"
             data-folder-id="root"
             data-drop-active={rootDropActive ? 'true' : 'false'}
-            className={`rounded-[var(--radius-control)] border transition-colors ${
+            className={`rounded-[8px] border transition-colors ${
               rootDropActive
                 ? 'border-[var(--color-accent)] bg-[var(--color-accent-soft)]'
                 : selectedFolder === null
@@ -616,7 +627,7 @@ export function FolderTree({
               type="button"
               onClick={() => onOpenFolder(null)}
               aria-pressed={selectedFolder === null}
-              className="flex min-h-10 w-full items-center gap-1.5 rounded-[var(--radius-control)] px-1.5 py-1 text-left text-[13px]"
+              className="flex min-h-10 w-full items-center gap-2 rounded-[8px] px-2.5 py-1.5 text-left text-[14px] leading-[1.35]"
             >
               <FolderOpen className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
               <span className="min-w-0 flex-1 truncate">All my artifacts</span>

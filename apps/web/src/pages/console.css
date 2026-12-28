@@ -75,8 +75,8 @@
 .console-lead {
   max-width: 68ch;
   margin: 7px 0 0;
-  font-size: 13.5px;
-  line-height: 1.5;
+  font-size: 14px;
+  line-height: 1.45;
   color: var(--color-muted);
 }
 
@@ -89,8 +89,8 @@
   border-radius: var(--radius-control);
   background: var(--color-surface);
   color: var(--color-ink-soft);
-  font-size: 12.5px;
-  line-height: 1.5;
+  font-size: 14px;
+  line-height: 1.45;
 }
 
 .console-note code {
@@ -133,8 +133,8 @@
 
 .console-card-desc {
   margin: 5px 0 0;
-  font-size: 12.5px;
-  line-height: 1.55;
+  font-size: 14px;
+  line-height: 1.45;
   color: var(--color-muted);
 }
 
@@ -160,8 +160,9 @@
 
 .console-subhead {
   margin: 0;
-  font-size: 13.5px;
-  font-weight: 650;
+  font-size: 14px;
+  font-weight: 600;
+  line-height: 1.35;
   letter-spacing: -0.01em;
   color: var(--color-ink);
 }
@@ -364,8 +365,9 @@ textarea.console-input {
 }
 
 .console-label {
-  font-size: 12.5px;
-  font-weight: 550;
+  font-size: 14px;
+  font-weight: 500;
+  line-height: 1.35;
   color: var(--color-ink-soft);
 }
 
@@ -478,13 +480,14 @@ pre.console-code-block {
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  padding: 9px 12px;
+  padding: 8px 12px;
   border: 0;
   background: transparent;
   color: var(--color-ink);
   font: inherit;
-  font-size: 13px;
-  font-weight: 600;
+  font-size: 14px;
+  font-weight: 500;
+  line-height: 1.35;
   text-align: left;
   cursor: pointer;
 }
@@ -500,8 +503,8 @@ pre.console-code-block {
   padding: 12px;
   border-top: 1px solid var(--color-line);
   color: var(--color-muted);
-  font-size: 12px;
-  line-height: 1.55;
+  font-size: 14px;
+  line-height: 1.45;
 }
 
 /* ------------------------------------------------------------------ */
@@ -613,15 +616,15 @@ pre.console-code-block {
   margin: 0;
   padding: 10px 12px;
   color: var(--color-muted);
-  font-size: 12.5px;
-  line-height: 1.5;
+  font-size: 14px;
+  line-height: 1.45;
 }
 
 /* Inline outcome/error banners sit inside a card body. */
 .console-feedback {
   border-radius: var(--radius-control);
-  font-size: 12.5px;
-  line-height: 1.5;
+  font-size: 14px;
+  line-height: 1.45;
 }
 
 /* ------------------------------------------------------------------ */
@@ -669,8 +672,9 @@ pre.console-code-block {
   align-items: center;
   gap: 8px;
   padding-inline: 2px;
-  font-size: 13px;
-  font-weight: 600;
+  font-size: 14px;
+  font-weight: 500;
+  line-height: 1.35;
 }
 
 .console-option-icon {
@@ -693,9 +697,9 @@ pre.console-code-block {
   top: 0;
   z-index: 20;
   margin: 0;
-  padding: 6px;
+  padding: 8px;
   border: 1px solid var(--color-line);
-  border-radius: var(--radius-card);
+  border-radius: 14px;
   background: var(--color-surface);
 }
 
@@ -720,25 +724,24 @@ pre.console-code-block {
 .console-jump-link {
   display: inline-flex;
   align-items: center;
-  gap: 6px;
-  min-height: 30px;
-  padding: 5px 10px;
+  gap: 8px;
+  padding: 8px 12px;
   border: 1px solid transparent;
-  border-radius: var(--radius-control);
+  border-radius: 8px;
   color: var(--color-muted);
-  font-size: 12.5px;
-  font-weight: 500;
-  line-height: 1.2;
+  font-size: 14px;
+  font-weight: 400;
+  line-height: 1.35;
   text-decoration: none;
   white-space: nowrap;
   transition:
-    background-color 0.15s ease,
-    border-color 0.15s ease,
-    color 0.15s ease;
+    background-color 110ms ease,
+    border-color 110ms ease,
+    color 110ms ease;
 }
 
 .console-jump-link:hover {
-  background: var(--color-surface-weak);
+  background: var(--color-surface-hover);
   color: var(--color-ink);
 }
 
@@ -751,7 +754,7 @@ pre.console-code-block {
   border-color: color-mix(in srgb, var(--color-primary) 32%, transparent);
   background: var(--color-tint);
   color: var(--color-primary);
-  font-weight: 600;
+  font-weight: 500;
 }
 
 .console-jump-badge {

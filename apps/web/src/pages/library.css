@@ -188,16 +188,16 @@
   flex: none;
   display: inline-flex;
   align-items: center;
-  min-height: 27px;
-  padding: 3px 10px;
+  min-height: 30px;
+  padding: 5px 12px;
   border: 1px solid var(--color-line);
-  border-radius: var(--radius-control);
+  border-radius: 8px;
   background: var(--color-surface);
   color: var(--color-muted);
   font: inherit;
-  font-size: 12px;
-  font-weight: 500;
-  line-height: 1.25;
+  font-size: 14px;
+  font-weight: 400;
+  line-height: 1.35;
   white-space: nowrap;
   cursor: pointer;
   transition:
@@ -220,7 +220,7 @@
   border-color: var(--color-accent);
   background: var(--color-tint);
   color: var(--color-accent);
-  font-weight: 600;
+  font-weight: 500;
 }
 
 /* ------------------------------------------------------------------ */
@@ -275,16 +275,17 @@
   flex: none;
   display: inline-flex;
   align-items: center;
-  gap: 5px;
-  min-height: 30px;
-  padding: 5px 10px;
+  gap: 6px;
+  min-height: 32px;
+  padding: 6px 12px;
   border: 1px solid transparent;
-  border-radius: var(--radius-control);
+  border-radius: 8px;
   background: transparent;
   color: var(--color-muted);
   font: inherit;
-  font-size: 12px;
-  font-weight: 500;
+  font-size: 14px;
+  font-weight: 400;
+  line-height: 1.35;
   text-decoration: none;
   white-space: nowrap;
   cursor: pointer;
@@ -292,6 +293,7 @@
 
 .library-page .filters > a:hover,
 .library-page .filters > button:hover {
+  background: var(--color-surface-hover);
   color: var(--color-ink);
 }
 
@@ -300,7 +302,7 @@
   border-color: var(--color-line);
   background: var(--color-surface-weak);
   color: var(--color-ink);
-  font-weight: 600;
+  font-weight: 500;
 }
 
 /* ------------------------------------------------------------------ */
@@ -355,7 +357,7 @@
 .library-page .filter-pop {
   position: absolute;
   right: 0;
-  top: calc(100% + 6px);
+  top: calc(100% + 8px);
   z-index: 40;
   display: flex;
   flex-direction: column;
@@ -363,6 +365,7 @@
   width: min(20rem, calc(100vw - 2rem));
   padding: 14px;
   border: 1px solid var(--color-line-strong);
+  border-radius: 14px;
   background: var(--color-surface);
   outline: none;
   transform-origin: top right;
@@ -387,13 +390,13 @@
   min-height: var(--control-height);
   height: var(--control-height);
   box-sizing: border-box;
-  padding: 6px 9px;
+  padding: 6px 10px;
   border: 1px solid var(--color-line-strong);
   border-radius: var(--radius-control);
   background: var(--color-surface);
   color: var(--color-ink);
   font: inherit;
-  font-size: 13px;
+  font-size: 14px;
 }
 
 .library-page .filter-toggles {
@@ -405,20 +408,21 @@
 .library-page .filter-toggles button {
   display: inline-flex;
   align-items: center;
-  gap: 5px;
-  min-height: 32px;
-  padding: 5px 9px;
+  gap: 6px;
+  min-height: 34px;
+  padding: 6px 12px;
   border: 1px solid var(--color-line);
-  border-radius: var(--radius-control);
+  border-radius: 8px;
   background: var(--color-surface);
   color: var(--color-ink-soft);
   font: inherit;
-  font-size: 12px;
+  font-size: 14px;
+  line-height: 1.35;
   cursor: pointer;
 }
 
 .library-page .filter-toggles button:hover {
-  background: var(--color-surface-weak);
+  background: var(--color-surface-hover);
   color: var(--color-ink);
 }
 
@@ -1984,7 +1988,7 @@
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  font-size: 12px;
+  font-size: 14px;
   color: var(--color-muted);
   cursor: pointer;
 }
@@ -2242,15 +2246,16 @@
 }
 
 .guide-toggle__label {
-  font-size: 13.5px;
-  font-weight: 650;
+  font-size: 14px;
+  font-weight: 600;
+  line-height: 1.35;
   letter-spacing: -0.01em;
 }
 
 .guide-toggle__sub {
   overflow: hidden;
   color: var(--color-muted);
-  font-size: 12px;
+  font-size: 13px;
   text-overflow: ellipsis;
   white-space: nowrap;
 }

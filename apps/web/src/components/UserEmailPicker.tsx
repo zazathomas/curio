@@ -299,14 +299,14 @@ export function UserEmailPicker({
       <div
         hidden={!open}
         data-testid={`${testIdPrefix}-popup`}
-        className="curio-overlay-shadow absolute left-0 right-0 top-full z-30 mt-1 border border-[var(--color-line-strong)] bg-[var(--color-surface)] text-xs text-[var(--color-ink)]"
+        className="curio-menu absolute left-0 right-0 top-full z-30 mt-1.5 min-w-0 max-w-none overflow-hidden p-0"
       >
         <ul
           ref={listRef}
           id={listboxId}
           role="listbox"
           aria-label={`${ariaLabel} suggestions`}
-          className="max-h-60 overflow-y-auto py-1"
+          className="curio-scrollbar max-h-60 overflow-y-auto p-2"
         >
           {results.map((user, index) => {
             const secondary = formatUserSecondaryLabel(user);
@@ -322,20 +322,18 @@ export function UserEmailPicker({
                 onMouseDown={(event) => event.preventDefault()}
                 onMouseEnter={() => setActiveIndex(index)}
                 onClick={() => choose(user)}
-                className={`flex cursor-pointer items-start gap-2 border-l-2 px-3 py-2 ${
-                  active
-                    ? 'border-[var(--color-ink)] bg-[var(--color-surface-hover)]'
-                    : 'border-transparent'
+                className={`flex cursor-pointer items-start justify-between gap-2.5 rounded-[8px] px-3 py-2 text-[14px] leading-[1.35] transition-colors ${
+                  active ? 'bg-[var(--color-surface-hover)]' : ''
                 }`}
               >
                 <span className="min-w-0 flex-1">
-                  <span className="block truncate font-mono text-xs text-[var(--color-ink)]">{user.email}</span>
+                  <span className="block truncate font-mono text-[13px] text-[var(--color-ink)]">{user.email}</span>
                   {secondary ? (
-                    <span className="block truncate text-[11px] text-[var(--color-muted)]">{secondary}</span>
+                    <span className="block truncate text-[12px] text-[var(--color-muted)]">{secondary}</span>
                   ) : null}
                 </span>
                 {user.is_operator ? (
-                  <span className="shrink-0 border border-[var(--color-line)] px-1.5 py-0.5 font-mono text-[10px] uppercase tracking-wide text-[var(--color-muted)]">
+                  <span className="shrink-0 rounded border border-[var(--color-line)] px-1.5 py-0.5 font-mono text-[10px] uppercase tracking-wide text-[var(--color-muted)]">
                     operator
                   </span>
                 ) : null}
@@ -351,7 +349,7 @@ export function UserEmailPicker({
             aria-live="polite"
             data-testid={`${testIdPrefix}-status`}
             data-state={status === 'error' ? 'error' : status === 'loading' ? 'loading' : 'empty'}
-            className={`px-3 pb-2 pt-1 ${status === 'error' ? 'text-[var(--color-danger)]' : 'text-[var(--color-muted)]'}`}
+            className={`px-3 pb-2.5 pt-1 text-[13px] ${status === 'error' ? 'text-[var(--color-danger)]' : 'text-[var(--color-muted)]'}`}
           >
             {status === 'loading'
               ? 'Searching…'

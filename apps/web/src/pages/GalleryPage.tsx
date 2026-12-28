@@ -1513,20 +1513,19 @@ export function GalleryPage({ me, baseUrl }: PageProps) {
               <DropdownMenu.Portal>
                 <DropdownMenu.Content
                   align="end"
-                  sideOffset={6}
-                  className="curio-overlay-shadow z-50 min-w-[12rem] border border-[var(--color-line-strong)] bg-[var(--color-surface)] p-1 text-xs text-[var(--color-ink)]"
+                  sideOffset={8}
+                  collisionPadding={16}
+                  className="curio-menu curio-spring-pop z-50 min-w-[13rem]"
                 >
                   {SORT_OPTIONS.map((option) => (
                     <DropdownMenu.Item
                       key={option.value}
                       onSelect={() => setSortValue(option.value)}
-                      className={`flex cursor-pointer select-none items-center justify-between gap-2 px-2 py-1.5 text-left outline-none data-[highlighted]:bg-[var(--color-surface-hover)] ${
-                        sortValue === option.value ? 'font-medium text-[var(--color-ink)]' : 'text-[var(--color-ink-soft)]'
-                      }`}
+                      className="curio-menu__item"
                     >
-                      <span>{option.label}</span>
+                      <span className="curio-menu__label">{option.label}</span>
                       {sortValue === option.value ? (
-                        <Check className="h-3.5 w-3.5 shrink-0 text-[var(--color-ink)]" aria-hidden="true" />
+                        <Check className="curio-menu__check" aria-hidden="true" />
                       ) : null}
                     </DropdownMenu.Item>
                   ))}
@@ -2353,8 +2352,7 @@ export interface FolderMoveTarget {
   label: string;
 }
 
-const MENU_ITEM_CLASS =
-  'flex cursor-pointer items-center gap-2 px-2 py-1.5 text-[var(--color-ink)] outline-none data-[highlighted]:bg-[var(--color-surface-hover)]';
+const MENU_ITEM_CLASS = 'curio-menu__item';
 
 const RowActions = memo(function RowActions({
   open,
@@ -2393,24 +2391,25 @@ const RowActions = memo(function RowActions({
       <DropdownMenu.Portal>
         <DropdownMenu.Content
           align="end"
-          sideOffset={4}
-          className="curio-overlay-shadow curio-spring-pop z-50 min-w-44 border border-[var(--color-line-strong)] bg-[var(--color-surface)] p-1 text-sm"
+          sideOffset={6}
+          collisionPadding={16}
+          className="curio-menu curio-spring-pop z-50 min-w-[13.5rem]"
         >
           <DropdownMenu.Item asChild>
             <Link to={`/a/${artifact.slug}`} className={MENU_ITEM_CLASS}>
-              Open
+              <span className="curio-menu__label">Open</span>
             </Link>
           </DropdownMenu.Item>
           {isOwner || artifact.can_invite ? (
             <DropdownMenu.Item asChild>
               <Link to={`/a/${artifact.slug}?share=1`} className={MENU_ITEM_CLASS}>
-                Share
+                <span className="curio-menu__label">Share</span>
               </Link>
             </DropdownMenu.Item>
           ) : null}
           <DropdownMenu.Item asChild>
             <Link to={`/a/${artifact.slug}/history`} className={MENU_ITEM_CLASS}>
-              History
+              <span className="curio-menu__label">History</span>
             </Link>
           </DropdownMenu.Item>
           <DropdownMenu.Item asChild>
@@ -2420,13 +2419,13 @@ const RowActions = memo(function RowActions({
               data-testid={`row-download-${artifact.slug}`}
               className={MENU_ITEM_CLASS}
             >
-              <Download className="h-3.5 w-3.5 shrink-0 text-[var(--color-muted)]" aria-hidden="true" />
-              Download
+              <Download className="h-4 w-4 shrink-0 text-[var(--color-muted)]" aria-hidden="true" />
+              <span className="curio-menu__label">Download</span>
             </a>
           </DropdownMenu.Item>
           {isOwner ? (
             <DropdownMenu.Item onSelect={() => onDuplicate(artifact.slug)} className={MENU_ITEM_CLASS}>
-              Duplicate
+              <span className="curio-menu__label">Duplicate</span>
             </DropdownMenu.Item>
           ) : null}
           {!artifact.forking_disabled || isOwner ? (
@@ -2435,7 +2434,7 @@ const RowActions = memo(function RowActions({
               data-testid={`save-as-template-row-${artifact.slug}`}
               className={MENU_ITEM_CLASS}
             >
-              Save as template…
+              <span className="curio-menu__label">Save as template…</span>
             </DropdownMenu.Item>
           ) : null}
           {isOwner ? (
@@ -2446,41 +2445,42 @@ const RowActions = memo(function RowActions({
                 // submenu; otherwise Radix focuses the parent menu and the submenu closes
                 // before a submenu item can be clicked.
                 onPointerLeave={(event) => event.preventDefault()}
-                className={`${MENU_ITEM_CLASS} data-[state=open]:bg-[var(--color-surface-hover)]`}
+                className={MENU_ITEM_CLASS}
               >
-                <FolderInput className="h-3.5 w-3.5 shrink-0 text-[var(--color-muted)]" aria-hidden="true" />
-                <span className="truncate">Move to folder</span>
-                <ChevronRight className="ml-auto h-3.5 w-3.5 shrink-0 text-[var(--color-muted)]" aria-hidden="true" />
+                <FolderInput className="h-4 w-4 shrink-0 text-[var(--color-muted)]" aria-hidden="true" />
+                <span className="curio-menu__label">Move to folder</span>
+                <ChevronRight className="curio-menu__chevron" aria-hidden="true" />
               </DropdownMenu.SubTrigger>
               <DropdownMenu.Portal>
                 <DropdownMenu.SubContent
-                  sideOffset={4}
+                  sideOffset={6}
+                  collisionPadding={16}
                   data-testid={`row-move-to-folder-menu-${artifact.slug}`}
-                  className="curio-scrollbar curio-overlay-shadow z-50 max-h-72 min-w-48 overflow-y-auto border border-[var(--color-line-strong)] bg-[var(--color-surface)] p-1 text-sm"
+                  className="curio-menu curio-menu--sub curio-scrollbar z-50 max-h-72 overflow-y-auto"
                 >
                   <DropdownMenu.Item
                     onSelect={() => onMoveToFolder(artifact.slug, null)}
                     data-testid={`row-move-to-folder-none-${artifact.slug}`}
-                    className="flex cursor-pointer items-center justify-between gap-2 px-2 py-1.5 text-[var(--color-ink)] outline-none data-[highlighted]:bg-[var(--color-surface-hover)]"
+                    className="curio-menu__item"
                   >
-                    <span>No folder (root)</span>
+                    <span className="curio-menu__label">No folder (root)</span>
                     {!artifact.folder_id ? (
-                      <Check className="h-3.5 w-3.5 shrink-0 text-[var(--color-ink)]" aria-hidden="true" />
+                      <Check className="curio-menu__check" aria-hidden="true" />
                     ) : null}
                   </DropdownMenu.Item>
                   {moveTargets.length > 0 ? (
-                    <DropdownMenu.Separator className="my-1 h-px bg-[var(--color-line)]" />
+                    <DropdownMenu.Separator className="curio-menu__separator" />
                   ) : null}
                   {moveTargets.map((target) => (
                     <DropdownMenu.Item
                       key={target.id}
                       onSelect={() => onMoveToFolder(artifact.slug, target.id)}
                       data-testid={`row-move-to-folder-option-${target.id}`}
-                      className="flex cursor-pointer items-center justify-between gap-2 px-2 py-1.5 text-[var(--color-ink)] outline-none data-[highlighted]:bg-[var(--color-surface-hover)]"
+                      className="curio-menu__item"
                     >
-                      <span className="truncate">{target.label}</span>
+                      <span className="curio-menu__label">{target.label}</span>
                       {artifact.folder_id === target.id ? (
-                        <Check className="h-3.5 w-3.5 shrink-0 text-[var(--color-ink)]" aria-hidden="true" />
+                        <Check className="curio-menu__check" aria-hidden="true" />
                       ) : null}
                     </DropdownMenu.Item>
                   ))}
@@ -2490,20 +2490,22 @@ const RowActions = memo(function RowActions({
           ) : null}
           {fileTarget ? (
             <DropdownMenu.Item onSelect={() => onFile(artifact.slug)} className={MENU_ITEM_CLASS}>
-              File into {fileTarget.name}
+              <span className="curio-menu__label">File into {fileTarget.name}</span>
             </DropdownMenu.Item>
           ) : null}
           {isOwner ? (
             <>
-              <DropdownMenu.Separator className="my-1 h-px bg-[var(--color-line)]" />
+              <DropdownMenu.Separator className="curio-menu__separator" />
               <DropdownMenu.Item
                 disabled={Boolean(artifact.legal_hold)}
                 onSelect={() => onDelete(artifact)}
                 data-testid={`row-delete-${artifact.slug}`}
-                className="flex cursor-pointer items-center gap-2 px-2 py-1.5 text-[var(--color-danger)] outline-none data-[disabled]:cursor-not-allowed data-[disabled]:opacity-50 data-[highlighted]:bg-[var(--color-danger-soft)]"
+                className="curio-menu__item curio-menu__item--danger"
               >
-                <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
-                <span>{artifact.legal_hold ? 'Delete (legal hold)' : 'Delete'}</span>
+                <Trash2 className="h-4 w-4 shrink-0" aria-hidden="true" />
+                <span className="curio-menu__label">
+                  {artifact.legal_hold ? 'Delete (legal hold)' : 'Delete'}
+                </span>
               </DropdownMenu.Item>
             </>
           ) : null}
