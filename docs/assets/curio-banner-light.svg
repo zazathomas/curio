@@ -1,0 +1,70 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="960" height="240" viewBox="0 0 960 240" fill="none" role="img" aria-label="Curio — Multi-Agent Artifacts">
+  <defs>
+    <pattern id="curioDotsLight" x="0" y="0" width="18" height="18" patternUnits="userSpaceOnUse">
+      <circle cx="2" cy="2" r="1" fill="#1A1F25" fill-opacity="0.065" />
+    </pattern>
+    <filter id="cardShadowLight" x="-4%" y="-8%" width="108%" height="122%">
+      <feDropShadow dx="0" dy="8" stdDeviation="10" flood-color="#0F172A" flood-opacity="0.08" />
+      <feDropShadow dx="0" dy="2" stdDeviation="3" flood-color="#0F172A" flood-opacity="0.04" />
+    </filter>
+    <filter id="iconShadowLight" x="-12%" y="-12%" width="124%" height="130%">
+      <feDropShadow dx="0" dy="6" stdDeviation="7" flood-color="#2358C9" flood-opacity="0.26" />
+    </filter>
+  </defs>
+
+  <!-- Main Cool Paper card -->
+  <g filter="url(#cardShadowLight)">
+    <rect x="14" y="12" width="932" height="212" rx="18" fill="#FFFFFF" stroke="#C6D0DC" stroke-width="1.5" />
+  </g>
+  <rect x="15" y="13" width="930" height="210" rx="17" fill="url(#curioDotsLight)" />
+
+  <!-- Subtle architectural blueprint accents on right -->
+  <g opacity="0.92">
+    <rect x="794" y="34" width="128" height="84" rx="10" fill="#F4F6FA" stroke="#DCE1E7" stroke-width="1.25" />
+    <circle cx="810" cy="49" r="3" fill="#C6D0DC" />
+    <circle cx="821" cy="49" r="3" fill="#C6D0DC" />
+    <circle cx="832" cy="49" r="3" fill="#C6D0DC" />
+    <line x1="794" y1="60" x2="922" y2="60" stroke="#DCE1E7" stroke-width="1" />
+    <rect x="808" y="72" width="52" height="6" rx="3" fill="#2358C9" fill-opacity="0.85" />
+    <rect x="808" y="84" width="92" height="5" rx="2.5" fill="#C6D0DC" />
+    <rect x="808" y="95" width="72" height="5" rx="2.5" fill="#DCE1E7" />
+
+    <rect x="818" y="132" width="104" height="68" rx="10" fill="#FBFCFE" stroke="#DCE1E7" stroke-width="1.25" />
+    <rect x="832" y="168" width="12" height="18" rx="2" fill="#EAF1FF" stroke="#2358C9" stroke-width="1" />
+    <rect x="850" y="156" width="12" height="30" rx="2" fill="#2358C9" fill-opacity="0.22" stroke="#2358C9" stroke-width="1" />
+    <rect x="868" y="148" width="12" height="38" rx="2" fill="#2358C9" />
+    <rect x="886" y="160" width="12" height="26" rx="2" fill="#D6F6E8" stroke="#0B6248" stroke-width="1" />
+    <circle cx="908" cy="146" r="4" fill="#0B6248" />
+  </g>
+
+  <!-- Curio Layered Icon Mark -->
+  <g filter="url(#iconShadowLight)">
+    <rect x="52" y="54" width="124" height="124" rx="24" fill="#2358C9" />
+  </g>
+  <rect x="53" y="55" width="122" height="122" rx="23" stroke="#FFFFFF" stroke-opacity="0.18" stroke-width="1.5" />
+  <g transform="translate(52, 54) scale(3.875)">
+    <path d="M16 7 26 12 16 17 6 12Z M6 16l10 5 10-5 M6 20l10 5 10-5" fill="none" stroke="#FFFFFF" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" />
+  </g>
+
+  <!-- Wordmark + Punchline -->
+  <text x="212" y="112" fill="#1A1F25" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="64" font-weight="800" letter-spacing="-1.5">CURIO</text>
+
+  <!-- Primary blue accent bar + tagline -->
+  <rect x="214" y="131" width="34" height="5" rx="2.5" fill="#2358C9" />
+  <text x="260" y="138.5" fill="#5D6672" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="14.5" font-weight="700" letter-spacing="3">MULTI-AGENT ARTIFACTS</text>
+
+  <!-- Feature pills (proportional sans-serif + generous padding so text never overflows on any OS) -->
+  <g transform="translate(214, 160)" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif" font-size="11" font-weight="700" letter-spacing="0.4">
+    <rect x="0" y="0" width="104" height="28" rx="8" fill="#EAF1FF" stroke="#2358C9" stroke-opacity="0.35" stroke-width="1.25" />
+    <text x="52" y="14" text-anchor="middle" dominant-baseline="central" fill="#2358C9">MCP NATIVE</text>
+
+    <rect x="114" y="0" width="154" height="28" rx="8" fill="#FFFFFF" stroke="#C6D0DC" stroke-width="1.25" />
+    <text x="191" y="14" text-anchor="middle" dominant-baseline="central" fill="#1A1F25">SANDBOXED VIEWER</text>
+
+    <rect x="278" y="0" width="158" height="28" rx="8" fill="#D6F6E8" stroke="#0B6248" stroke-opacity="0.35" stroke-width="1.25" />
+    <text x="357" y="14" text-anchor="middle" dominant-baseline="central" fill="#0B6248">PROPOSALS &amp; DIFFS</text>
+
+    <rect x="446" y="0" width="110" height="28" rx="8" fill="#F1F4F8" stroke="#C6D0DC" stroke-width="1.25" />
+    <text x="501" y="14" text-anchor="middle" dominant-baseline="central" fill="#3A424C">SELF-HOSTED</text>
+  </g>
+</svg>
