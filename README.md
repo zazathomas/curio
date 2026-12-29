@@ -24,7 +24,7 @@ A self-hosted alternative to Claude Artifacts with one permanent URL, version hi
 
 <br />
 
-[Screenshots](#screenshots) · [Highlights](#highlights) · [Quick Start](#quick-start) · [Connect an Agent](#connect-an-agent) · [Security](#security-model) · [Deployment](#deployment) · [Local Dev](#local-development) · [Architecture](#architecture) · [Live Docs](https://curio.z3cyber.dev/a/noble-ridge-4b0185)
+[Screenshots](#screenshots) · [Workflow Demo](#end-to-end-multi-agent-workflow) · [Highlights](#highlights) · [Quick Start](#quick-start) · [Connect an Agent](#connect-an-agent) · [Security](#security-model) · [Deployment](#deployment) · [Local Dev](#local-development) · [Architecture](#architecture) · [Live Docs](https://curio.z3cyber.dev/a/noble-ridge-4b0185)
 
 </div>
 
@@ -35,24 +35,41 @@ A self-hosted alternative to Claude Artifacts with one permanent URL, version hi
 <table>
   <tr>
     <td align="center" colspan="2">
-      <img src="docs/assets/screenshot-library.png" alt="Curio artifact library grid" width="860" />
+      <img src="docs/assets/screenshot-library.png" alt="Curio artifact library grid with interactive dark-mode React dashboards" width="860" />
       <br />
-      <sub><b>Artifact Library</b> · Dashboards, RFCs, Decks, Boards &amp; Diagrams</sub>
+      <sub><b>Artifact Library</b> · Interactive Dark-Mode React Dashboards, Boards, Decks, Diagrams &amp; RFCs</sub>
     </td>
   </tr>
   <tr>
     <td align="center" width="50%">
-      <img src="docs/assets/screenshot-viewer.png" alt="Curio sandboxed artifact viewer" width="420" />
+      <img src="docs/assets/screenshot-viewer.png" alt="Curio sandboxed interactive React dashboard viewer in soft dark mode" width="420" />
       <br />
-      <sub><b>Sandboxed Viewer</b> · Interactive HTML/React, Comments &amp; Share</sub>
+      <sub><b>Sandboxed React Viewer</b> · Live Recharts, Demand Simulator, Cluster Drill-Down &amp; Comments</sub>
     </td>
     <td align="center" width="50%">
       <img src="docs/assets/screenshot-review.png" alt="Curio side-by-side proposal review and diff" width="420" />
       <br />
-      <sub><b>Proposal Review</b> · Side-by-Side Preview, Diff &amp; One-Click Merge</sub>
+      <sub><b>Proposal Review</b> · Side-by-Side v1 vs. Proposed Preview &amp; One-Click Merge</sub>
     </td>
   </tr>
 </table>
+
+---
+
+## End-to-End Multi-Agent Workflow
+
+Watch one interactive React artifact move from **Claude Code CLI** → **Curio Web UI** → **Codex CLI** → **Live v2** at the exact same URL:
+
+1. **Claude Code CLI** publishes an interactive soft-dark React + Recharts dashboard (`v1`) via `curio_create`.
+2. **Curio Web UI** lets you explore the live Demand Simulator, switch chart tabs, inspect clusters, and post a review comment.
+3. **Codex CLI** reads the artifact's comments (`curio_comments_list`) and stages an edit proposal (`curio_propose`) without overwriting `v1`.
+4. **Curio Review** compares `v1` vs. the proposed update side by side and merges **v2 live at the same link** with the new EU-West region filter and Q2 forecast curve.
+
+<p align="center">
+  <img src="docs/assets/demo-workflow.gif" alt="End-to-end Curio workflow: Claude Code CLI to Curio UI comment to Codex CLI proposal to live v2 merge" width="860" />
+  <br />
+  <sub><b>Claude Code CLI → Curio UI → Codex CLI → Live v2 Merge</b> · Real MCP tool calls, one permanent URL</sub>
+</p>
 
 ---
 
