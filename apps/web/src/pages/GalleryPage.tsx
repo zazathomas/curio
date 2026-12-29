@@ -8,6 +8,7 @@ import * as DropdownMenu from '@radix-ui/react-dropdown-menu';
 import {
   ArrowRight,
   ArrowUpDown,
+  BookOpen,
   Check,
   ChevronLeft,
   ChevronRight,
@@ -18,7 +19,6 @@ import {
   Grid2X2,
   Search,
   SlidersHorizontal,
-  Sparkles,
   Star,
   Trash2,
 } from 'lucide-react';
@@ -1575,7 +1575,7 @@ export function GalleryPage({ me, baseUrl }: PageProps) {
               data-testid="getting-started-toggle"
             >
               <span className="guide-toggle__icon" aria-hidden="true">
-                <Sparkles />
+                <BookOpen />
               </span>
               <span className="guide-toggle__text">
                 <span className="guide-toggle__label">{guideOpen ? 'Hide guide' : 'Getting started'}</span>

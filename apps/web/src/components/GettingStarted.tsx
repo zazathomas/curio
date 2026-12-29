@@ -5,11 +5,11 @@ import * as Dialog from '@radix-ui/react-dialog';
 import {
   ArrowLeft,
   ArrowRight,
+  BookOpen,
   Check,
   FilePlus2,
   GitPullRequest,
   Plug,
-  Sparkles,
   Users,
   X,
   type LucideIcon,
@@ -477,7 +477,7 @@ export default function GettingStarted({ user, baseUrl, items, refresh, remember
             <header className="flex items-center justify-between gap-3 border-b border-[var(--color-line)] bg-[var(--color-surface-elevated)] px-5 py-3.5">
               <div className="flex min-w-0 items-center gap-2.5">
                 <span className="grid h-8 w-8 shrink-0 place-items-center rounded-[var(--radius-control)] bg-[var(--color-primary)] text-[var(--color-on-primary)]">
-                  <Sparkles className="h-4 w-4" aria-hidden="true" />
+                  <BookOpen className="h-4 w-4" aria-hidden="true" />
                 </span>
                 <div className="min-w-0">
                   <Dialog.Title asChild>
