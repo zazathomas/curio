@@ -1201,11 +1201,11 @@ test.describe('Refined design language in the browser', () => {
     await page.goto('/settings');
     const cta = page.getByRole('button', { name: 'Create token' });
 
-    // Default dark: #5b8cff fill / #0b1020 label on 4px control corners.
+    // Default dark: #5b8cff fill / #0b1020 label on 8px control corners.
     await expect(page.locator('html')).toHaveAttribute('data-theme', 'dark');
     await expect(cta).toHaveCSS('background-color', 'rgb(91, 140, 255)');
     await expect(cta).toHaveCSS('color', 'rgb(11, 16, 32)');
-    await expect(cta).toHaveCSS('border-radius', '4px');
+    await expect(cta).toHaveCSS('border-radius', '8px');
 
     await page.goto('/');
     const galleryCta = page.getByRole('button', { name: 'New artifact' }).first();

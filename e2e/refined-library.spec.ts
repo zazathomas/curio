@@ -118,12 +118,12 @@ test.describe('Refined library at 390, 1024 and 1440', () => {
       expect(new Set(boxes.slice(0, columns).map((box) => Math.round(box.width))).size).toBe(1);
       if (columns > 1) expect(boxes[0]!.x).toBeLessThan(boxes[1]!.x);
 
-      // The cards carry the Tactile Precision geometry: 7px corners and a proportional 1.85:1 / 2.1:1 artwork band.
+      // The cards carry the Warm Paper geometry: 10px corners and a proportional 1.85:1 / 2.1:1 artwork band.
       const design = await cards.first().evaluate((node) => ({
         radius: getComputedStyle(node).borderRadius,
         artwork: getComputedStyle(node.querySelector('.library-artwork')!).aspectRatio,
       }));
-      expect(design.radius).toBe('7px');
+      expect(design.radius).toBe('10px');
       expect(design.artwork).toBe(columns === 1 ? '2.1 / 1' : '1.85 / 1');
 
       // Decorative artwork is type-specific and painted from summary data.
