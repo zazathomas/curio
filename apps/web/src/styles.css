@@ -108,46 +108,46 @@
 :root[data-theme='dark'] {
   color-scheme: dark;
 
-  --color-canvas: #191b1e;
-  --color-surface: #22252a;
-  --color-surface-weak: #282c32;
-  --color-surface-hover: #2d3239;
-  --color-surface-elevated: #262a30;
-  --color-toolbar: #1e2126;
-  --color-rail: #141619;
-  --color-rail-active: #1a263b;
-  --color-tint: #1a263b;
+  --color-canvas: #0d1117;
+  --color-surface: #141a21;
+  --color-surface-weak: #1a222c;
+  --color-surface-hover: #1e2833;
+  --color-surface-elevated: #182028;
+  --color-toolbar: #161d26;
+  --color-rail: #11171e;
+  --color-rail-active: #17253f;
+  --color-tint: #17253f;
 
-  --color-line: #32363e;
-  --color-line-strong: #454a54;
+  --color-line: #283341;
+  --color-line-strong: #3b4859;
 
-  --color-faint: #a8afb9;
-  --color-muted: #b5bcc6;
-  --color-ink-soft: #d2d7df;
-  --color-ink: #f1f3f6;
-  --color-ink-inverted: #141619;
+  --color-faint: #97a3b2;
+  --color-muted: #a9b4c2;
+  --color-ink-soft: #cbd5e1;
+  --color-ink: #eef3f9;
+  --color-ink-inverted: #0d1117;
 
   --color-accent: #8fb0ff;
-  --color-accent-ink: #141619;
-  --color-accent-soft: #1a263b;
+  --color-accent-ink: #0d1117;
+  --color-accent-soft: #17253f;
 
   --color-primary: #5b8cff;
   --color-primary-strong: #7ba4ff;
-  --color-primary-soft: #1a263b;
+  --color-primary-soft: #17253f;
   --color-on-primary: #0b1020;
 
-  --color-danger: #ff6b63;
-  --color-danger-ink: #141619;
-  --color-danger-soft: #3a1b19;
+  --color-danger: #ff453a;
+  --color-danger-ink: #0d1117;
+  --color-danger-soft: #331513;
   --color-success: #7ee2a8;
-  --color-success-soft: #142f22;
-  --color-warning: #ffad33;
-  --color-warning-soft: #382c12;
+  --color-success-soft: #10281c;
+  --color-warning: #ff9f0a;
+  --color-warning-soft: #33290f;
   --color-info: #8ab6ff;
-  --color-info-soft: #1b2c4d;
+  --color-info-soft: #17284a;
 
-  --color-code-bg: #101215;
-  --color-code-ink: #eef1f5;
+  --color-code-bg: #05080b;
+  --color-code-ink: #edf2f7;
   --grid-dot: rgba(255, 255, 255, 0.06);
 }
 

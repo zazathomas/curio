@@ -29,7 +29,7 @@ export function cycleTheme(current: ThemePreference): ThemePreference {
 /** Matches the Warm Paper canvas color in `styles.css` (and `theme-boot.js`). */
 export const THEME_META_COLORS: Record<ResolvedTheme, string> = {
   light: '#faf9f6',
-  dark: '#191b1e',
+  dark: '#0d1117',
   'high-contrast': '#ffffff',
 };
 
