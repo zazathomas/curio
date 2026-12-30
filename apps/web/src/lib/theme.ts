@@ -26,10 +26,10 @@ export function cycleTheme(current: ThemePreference): ThemePreference {
   return THEME_CYCLE[(index + 1) % THEME_CYCLE.length] ?? 'system';
 }
 
-/** Matches the Refined canvas color in `styles.css` (and `theme-boot.js`). */
+/** Matches the Warm Paper canvas color in `styles.css` (and `theme-boot.js`). */
 export const THEME_META_COLORS: Record<ResolvedTheme, string> = {
-  light: '#fbfcfe',
-  dark: '#0d1117',
+  light: '#faf9f6',
+  dark: '#191b1e',
   'high-contrast': '#ffffff',
 };
 

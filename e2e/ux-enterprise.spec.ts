@@ -1226,27 +1226,27 @@ test.describe('Refined design language in the browser', () => {
     await page.evaluate(() => window.localStorage.setItem('curio:theme', 'dark'));
   });
 
-  test('headings are semibold sans and cards use the 7px Refined radius', async ({ page }) => {
+  test('headings use editorial serif and cards/controls use the 10px/8px radius', async ({ page }) => {
     await signIn(page.context(), 'refined-type@example.com');
     await page.goto('/settings');
     const heading = await page.locator('h1').first().evaluate((element) => {
       const style = getComputedStyle(element);
       return { fontFamily: style.fontFamily, fontWeight: style.fontWeight, letterSpacing: style.letterSpacing };
     });
-    expect(heading.fontFamily.toLowerCase()).toContain('inter');
+    expect(heading.fontFamily.toLowerCase()).toContain('source serif');
     expect(heading.fontFamily.toLowerCase()).not.toContain('mono');
-    expect(heading.fontWeight).toBe('650');
+    expect(heading.fontWeight).toBe('450');
     expect(Number.parseFloat(heading.letterSpacing)).toBeLessThan(0);
 
     // Settings cards and controls share the system geometry.
-    await expect(page.getByTestId('appearance-section')).toHaveCSS('border-radius', '7px');
-    await expect(page.getByRole('button', { name: 'Create token' })).toHaveCSS('border-radius', '4px');
+    await expect(page.getByTestId('appearance-section')).toHaveCSS('border-radius', '10px');
+    await expect(page.getByRole('button', { name: 'Create token' })).toHaveCSS('border-radius', '8px');
 
     // The command palette is a card too, with the primary-blue active rail.
     await page.keyboard.press('Control+k');
     const palette = page.getByTestId('command-palette');
     await expect(palette).toBeVisible();
-    await expect(palette).toHaveCSS('border-radius', '7px');
+    await expect(palette).toHaveCSS('border-radius', '10px');
     await expect(palette.getByRole('option').first()).toHaveCSS('border-left-color', 'rgb(91, 140, 255)');
     await page.keyboard.press('Escape');
   });

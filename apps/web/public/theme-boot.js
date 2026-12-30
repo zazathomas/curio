@@ -33,7 +33,7 @@
   /* Keep the browser UI (PWA standalone) in sync with the active theme. */
   var meta = window.document.querySelector('meta[name="theme-color"]');
   if (meta) {
-    var colors = { light: '#fbfcfe', dark: '#0d1117', 'high-contrast': '#ffffff' };
+    var colors = { light: '#faf9f6', dark: '#191b1e', 'high-contrast': '#ffffff' };
     meta.setAttribute('content', colors[resolved] || colors.dark);
   }
 })();

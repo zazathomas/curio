@@ -186,15 +186,15 @@ describe('theme token contrast (UI-UX U1)', () => {
     }
   });
 
-  it('declares the Refined light palette from the design reference', () => {
+  it('declares the Warm Paper + Blue light palette', () => {
     const expected: Record<string, string> = {
-      canvas: '#fbfcfe',
+      canvas: '#faf9f6',
       surface: '#ffffff',
-      'surface-weak': '#f1f3f6',
-      rail: '#f1f4f8',
-      line: '#dce1e7',
-      ink: '#1a1f25',
-      muted: '#5d6672',
+      'surface-weak': '#f3f2ed',
+      rail: '#f2f1ec',
+      line: '#e4e2da',
+      ink: '#1b1d20',
+      muted: '#575c64',
       tint: '#eaf1ff',
       accent: '#254fb7',
       primary: '#2358c9',
@@ -229,7 +229,8 @@ describe('theme token contrast (UI-UX U1)', () => {
   });
 
   it('keeps typography on local-only font stacks (offline / air-gap safe)', () => {
-    expect(light.get('--font-sans')).toMatch(/^Inter, ui-sans-serif, system-ui/);
+    expect(light.get('--font-serif')).toMatch(/^'Source Serif 4 Variable', 'Source Serif 4'/);
+    expect(light.get('--font-sans')).toMatch(/^'Inter Variable', Inter, ui-sans-serif, system-ui/);
     expect(light.get('--font-mono')).toMatch(/^ui-monospace, SFMono-Regular, Menlo/);
     // Zero external font/CDN requests: the stacks are local or system only.
     expect(styles).not.toMatch(/fonts\.(googleapis|gstatic)\.com/);
@@ -237,8 +238,8 @@ describe('theme token contrast (UI-UX U1)', () => {
   });
 
   it('declares the shared control and card radii', () => {
-    expect(light.get('--radius-control')).toBe('4px');
-    expect(light.get('--radius-card')).toBe('7px');
+    expect(light.get('--radius-control')).toBe('8px');
+    expect(light.get('--radius-card')).toBe('10px');
   });
 });
 
@@ -320,37 +321,37 @@ describe('pre-paint theme boot (UI-UX U1)', () => {
     expect(moduleTag).toBeGreaterThan(bootTag);
     expect(html).toContain('viewport-fit=cover');
     // The static document already declares the dark canvas (no light flash before boot).
-    expect(html).toMatch(/<meta name="theme-color" content="#0d1117"/);
+    expect(html).toMatch(/<meta name="theme-color" content="#191b1e"/);
     // No external origin ever referenced from the document itself.
     expect(html).not.toMatch(/src="https?:\/\//);
     expect(html).not.toMatch(/href="https?:\/\//);
   });
 
   it('applies the stored light/dark/high-contrast preference before paint', () => {
-    expect(runThemeBoot({ stored: 'dark' })).toEqual({ theme: 'dark', themeColor: '#0d1117' });
-    expect(runThemeBoot({ stored: 'light' })).toEqual({ theme: 'light', themeColor: '#fbfcfe' });
+    expect(runThemeBoot({ stored: 'dark' })).toEqual({ theme: 'dark', themeColor: '#191b1e' });
+    expect(runThemeBoot({ stored: 'light' })).toEqual({ theme: 'light', themeColor: '#faf9f6' });
     expect(runThemeBoot({ stored: 'high-contrast' })).toEqual({
       theme: 'high-contrast',
       themeColor: '#ffffff',
     });
   });
 
-  it('defaults a fresh visitor to Refined dark', () => {
-    expect(runThemeBoot({ stored: null, prefersDark: false })).toEqual({ theme: 'dark', themeColor: '#0d1117' });
+  it('defaults a fresh visitor to dark', () => {
+    expect(runThemeBoot({ stored: null, prefersDark: false })).toEqual({ theme: 'dark', themeColor: '#191b1e' });
     // Even a light OS preference does not override the explicit fresh-visitor default.
-    expect(runThemeBoot({ stored: null, prefersDark: true })).toEqual({ theme: 'dark', themeColor: '#0d1117' });
+    expect(runThemeBoot({ stored: null, prefersDark: true })).toEqual({ theme: 'dark', themeColor: '#191b1e' });
   });
 
   it('resolves an explicit system preference against the OS setting', () => {
-    expect(runThemeBoot({ stored: 'system', prefersDark: true })).toEqual({ theme: 'dark', themeColor: '#0d1117' });
-    expect(runThemeBoot({ stored: 'system', prefersDark: false })).toEqual({ theme: 'light', themeColor: '#fbfcfe' });
+    expect(runThemeBoot({ stored: 'system', prefersDark: true })).toEqual({ theme: 'dark', themeColor: '#191b1e' });
+    expect(runThemeBoot({ stored: 'system', prefersDark: false })).toEqual({ theme: 'light', themeColor: '#faf9f6' });
   });
 
   it('ignores invalid stored values and survives storage failures by falling back to dark', () => {
-    expect(runThemeBoot({ stored: 'neon', prefersDark: false })).toEqual({ theme: 'dark', themeColor: '#0d1117' });
+    expect(runThemeBoot({ stored: 'neon', prefersDark: false })).toEqual({ theme: 'dark', themeColor: '#191b1e' });
     expect(runThemeBoot({ stored: 'light', storageThrows: true })).toEqual({
       theme: 'dark',
-      themeColor: '#0d1117',
+      themeColor: '#191b1e',
     });
   });
 

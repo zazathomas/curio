@@ -14,65 +14,65 @@
 }
 
 /*
- * Refined design language tokens (Curio app chrome).
+ * Warm Paper + Blue editorial design language tokens (Curio app chrome).
  *
- * A cool paper system: #fbfcfe canvas, white paper surfaces, #f1f4f8 rails,
- * hairline #dce1e7 rules, deep ink, and a single blue primary action family
- * (`--color-primary` fill / `--color-on-primary` text). Light is the default for
- * new visitors; `theme-boot.js` resolves a stored preference before first paint and
- * `useTheme()` keeps it in sync. Every color in the app references these custom
- * properties, so secondary routes, dialogs and auth inherit the same system.
+ * A warm alabaster paper system: #faf9f6 canvas, white paper surfaces, #f2f1ec rails,
+ * hairline #e4e2da rules, warm deep ink, and Curio's cobalt blue primary action family
+ * (`--color-primary` fill / `--color-on-primary` text). Dark mode pairs warm charcoal
+ * (#191b1e) with lifted slate-stone surfaces (#22252a). `theme-boot.js` resolves a
+ * stored preference before first paint and `useTheme()` keeps it in sync.
  *
  * Typography is local-only (zero external font CDN requests — Curio stays air-gap safe):
- * Inter/system sans, semibold tight headings, monospace metadata, tabular figures.
- * Geometry: 4px controls, 7px cards, restrained elevation for floating overlays.
- * Artifact-authored content (`.prose` and sandboxed renderers) keeps its own typography.
+ * self-hosted Source Serif 4 for editorial display titles, headings and Markdown prose;
+ * self-hosted Inter for quiet UI chrome; monospace metadata with tabular figures.
+ * Geometry: 8px controls, 10px cards, restrained elevation for floating overlays.
  *
- * Contrast is verified by apps/web/test/theme-contrast.test.ts and
- * apps/web/test/opencode-design.test.ts:
+ * Contrast is verified by apps/web/test/theme-contrast.test.ts:
  *   - muted/faint/body/status/primary text >= 4.5:1 against surface, canvas and rail
  *   - high-contrast theme: >= 7:1 text with pure black/white borders
  */
 @theme {
-  --font-sans: Inter, ui-sans-serif, system-ui, -apple-system, 'Segoe UI', sans-serif;
+  --font-serif: 'Source Serif 4 Variable', 'Source Serif 4', 'Iowan Old Style', 'Palatino Linotype', Georgia, Cambria, serif;
+  --font-sans: 'Inter Variable', Inter, ui-sans-serif, system-ui, -apple-system, 'Segoe UI', sans-serif;
   --font-mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'Liberation Mono', 'Courier New', monospace;
 }
 
 :root {
   color-scheme: light;
 
-  /* Type stacks (local/system only — no font CDN). */
-  --font-sans: Inter, ui-sans-serif, system-ui, -apple-system, 'Segoe UI', sans-serif;
+  /* Type stacks (self-hosted WOFF2 + system fallback — zero external font CDN). */
+  --font-serif: 'Source Serif 4 Variable', 'Source Serif 4', 'Iowan Old Style', 'Palatino Linotype', Georgia, Cambria, serif;
+  --font-sans: 'Inter Variable', Inter, ui-sans-serif, system-ui, -apple-system, 'Segoe UI', sans-serif;
   --font-mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'Liberation Mono', 'Courier New', monospace;
 
-  /* Refined geometry: 4px controls, 7px cards. */
-  --radius-control: 4px;
-  --radius-card: 7px;
+  /* Soft editorial geometry: 8px controls, 10px cards. */
+  --radius-control: 8px;
+  --radius-card: 10px;
 
   /* Shared control heights: 36px standard forms, 30px compact toolbars/drawers. */
   --control-height: 36px;
   --control-height-sm: 30px;
 
-  /* Surfaces */
-  --color-canvas: #fbfcfe;
-  --color-surface: #ffffff; /* paper */
-  --color-surface-weak: #f1f3f6; /* soft surface */
-  --color-surface-hover: #eaeff6;
-  --color-surface-elevated: #f1f4f8;
-  --color-toolbar: #f4f6fa; /* artifact fileTop surface */
-  --color-rail: #f1f4f8; /* app navigation rail */
-  --color-rail-active: #dee9fd; /* active rail filter fill */
+  /* Surfaces (Warm Alabaster Paper) */
+  --color-canvas: #faf9f6;
+  --color-surface: #ffffff; /* crisp paper */
+  --color-surface-weak: #f3f2ed; /* warm soft surface */
+  --color-surface-hover: #eae8e0;
+  --color-surface-elevated: #f2f1ec;
+  --color-toolbar: #f5f4ef; /* artifact fileTop surface */
+  --color-rail: #f2f1ec; /* app navigation rail */
+  --color-rail-active: #e4ecf9; /* active rail filter fill */
   --color-tint: #eaf1ff; /* selected rows, quiet blue bands */
 
   /* Lines */
-  --color-line: #dce1e7;
-  --color-line-strong: #c6d0dc;
+  --color-line: #e4e2da;
+  --color-line-strong: #cfccc2;
 
   /* Text */
-  --color-faint: #626c78; /* metadata (AA on hover fills) */
-  --color-muted: #5d6672; /* secondary labels, timestamps */
-  --color-ink-soft: #3a424c; /* body prose */
-  --color-ink: #1a1f25; /* primary ink */
+  --color-faint: #5e636b; /* metadata (AA on hover fills) */
+  --color-muted: #575c64; /* secondary labels, timestamps */
+  --color-ink-soft: #3a3e44; /* body prose */
+  --color-ink: #1b1d20; /* primary ink */
   --color-ink-inverted: #ffffff; /* text on dark ink blocks */
 
   /* Links + focus ring (never a primary action fill). */
@@ -80,7 +80,7 @@
   --color-accent-ink: #ffffff;
   --color-accent-soft: #eaf1ff;
 
-  /* Primary actions: solid blue fill, white label. */
+  /* Primary actions: solid Curio cobalt blue fill, white label. */
   --color-primary: #2358c9;
   --color-primary-strong: #1c46a4;
   --color-primary-soft: #eaf1ff;
@@ -98,56 +98,56 @@
   --color-info-soft: #eef4ff;
 
   /* Terminal-style code surfaces stay dark in every theme. */
-  --color-code-bg: #1a1f25;
-  --color-code-ink: #f7f9fc;
+  --color-code-bg: #1b1d20;
+  --color-code-ink: #f7f8fa;
 
   /* Error stage dot-grid canvas */
-  --grid-dot: rgba(26, 31, 37, 0.06);
+  --grid-dot: rgba(27, 29, 32, 0.06);
 }
 
 :root[data-theme='dark'] {
   color-scheme: dark;
 
-  --color-canvas: #0d1117;
-  --color-surface: #141a21;
-  --color-surface-weak: #1a222c;
-  --color-surface-hover: #1e2833;
-  --color-surface-elevated: #182028;
-  --color-toolbar: #161d26;
-  --color-rail: #11171e;
-  --color-rail-active: #17253f;
-  --color-tint: #17253f;
+  --color-canvas: #191b1e;
+  --color-surface: #22252a;
+  --color-surface-weak: #282c32;
+  --color-surface-hover: #2d3239;
+  --color-surface-elevated: #262a30;
+  --color-toolbar: #1e2126;
+  --color-rail: #141619;
+  --color-rail-active: #1a263b;
+  --color-tint: #1a263b;
 
-  --color-line: #283341;
-  --color-line-strong: #3b4859;
+  --color-line: #32363e;
+  --color-line-strong: #454a54;
 
-  --color-faint: #97a3b2;
-  --color-muted: #a9b4c2;
-  --color-ink-soft: #cbd5e1;
-  --color-ink: #eef3f9;
-  --color-ink-inverted: #0d1117;
+  --color-faint: #a8afb9;
+  --color-muted: #b5bcc6;
+  --color-ink-soft: #d2d7df;
+  --color-ink: #f1f3f6;
+  --color-ink-inverted: #141619;
 
   --color-accent: #8fb0ff;
-  --color-accent-ink: #0d1117;
-  --color-accent-soft: #17253f;
+  --color-accent-ink: #141619;
+  --color-accent-soft: #1a263b;
 
   --color-primary: #5b8cff;
   --color-primary-strong: #7ba4ff;
-  --color-primary-soft: #17253f;
+  --color-primary-soft: #1a263b;
   --color-on-primary: #0b1020;
 
-  --color-danger: #ff453a;
-  --color-danger-ink: #0d1117;
-  --color-danger-soft: #331513;
+  --color-danger: #ff6b63;
+  --color-danger-ink: #141619;
+  --color-danger-soft: #3a1b19;
   --color-success: #7ee2a8;
-  --color-success-soft: #10281c;
-  --color-warning: #ff9f0a;
-  --color-warning-soft: #33290f;
+  --color-success-soft: #142f22;
+  --color-warning: #ffad33;
+  --color-warning-soft: #382c12;
   --color-info: #8ab6ff;
-  --color-info-soft: #17284a;
+  --color-info-soft: #1b2c4d;
 
-  --color-code-bg: #05080b;
-  --color-code-ink: #edf2f7;
+  --color-code-bg: #101215;
+  --color-code-ink: #eef1f5;
   --grid-dot: rgba(255, 255, 255, 0.06);
 }
 
@@ -210,15 +210,16 @@ body {
   color: var(--color-ink);
   font-family: var(--font-sans);
   font-size: 14px;
-  line-height: 1.48;
-  letter-spacing: -0.01em;
+  line-height: 1.5;
+  letter-spacing: -0.008em;
   font-variant-numeric: tabular-nums;
   -webkit-font-smoothing: antialiased;
 }
 
-/* Artifact-authored content keeps its own document rhythm. */
+/* Artifact-authored Markdown prose uses the editorial serif reading rhythm. */
 .prose {
-  line-height: 1.65;
+  font-family: var(--font-serif);
+  line-height: 1.68;
 }
 
 /*
@@ -268,17 +269,19 @@ body {
 }
 
 /*
- * Refined typography: semibold sans headings with tight tracking over clean body
- * copy; technical metadata stays monospace. Unlayered so a legacy `font-mono`
- * utility on a page title cannot turn a heading back into a terminal label.
- * `.prose` is artifact-authored content: it keeps its own document typography so
- * the in-app editor/preview still matches what the sandboxed render publishes.
+ * Editorial serif headings with calm regular/medium weights over clean humanist
+ * sans UI chrome; technical metadata stays monospace. Unlayered so a legacy
+ * `font-mono` utility on a page title cannot turn a heading back into a terminal label.
  */
 :is(h1, h2, h3):not(.prose h1, .prose h2, .prose h3) {
-  font-family: var(--font-sans);
-  font-weight: 650;
-  letter-spacing: -0.04em;
-  line-height: 1.1;
+  font-family: var(--font-serif);
+  font-weight: 500;
+  letter-spacing: -0.02em;
+  line-height: 1.15;
+}
+
+h1:not(.prose h1) {
+  font-weight: 450;
 }
 
 /* Tabular figures keep counts, versions and timestamps from jittering. */
@@ -353,29 +356,36 @@ table,
 
 .prose h1 {
   margin: 0 0 0.75rem;
+  font-family: var(--font-serif);
   font-size: 1.75rem;
-  font-weight: 600;
-  line-height: 1.25;
+  font-weight: 450;
+  letter-spacing: -0.02em;
+  line-height: 1.2;
 }
 
 .prose h2 {
   margin: 1.5rem 0 0.6rem;
+  font-family: var(--font-serif);
   font-size: 1.35rem;
-  font-weight: 600;
-  line-height: 1.3;
+  font-weight: 500;
+  letter-spacing: -0.015em;
+  line-height: 1.28;
 }
 
 .prose h3 {
   margin: 1.25rem 0 0.5rem;
+  font-family: var(--font-serif);
   font-size: 1.125rem;
-  font-weight: 600;
-  line-height: 1.35;
+  font-weight: 500;
+  letter-spacing: -0.01em;
+  line-height: 1.34;
 }
 
 .prose h4 {
   margin: 1rem 0 0.4rem;
+  font-family: var(--font-serif);
   font-size: 1rem;
-  font-weight: 600;
+  font-weight: 550;
   line-height: 1.4;
 }
 

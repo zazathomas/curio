@@ -199,7 +199,7 @@ export function ReviewInboxPage({ me }: ReviewInboxPageProps) {
       <div>
         <h1
           id="inbox-heading"
-          className="text-[29px] font-[650] leading-[1.08] tracking-[-0.035em] text-[var(--color-ink)] sm:text-[34px]"
+          className="text-[29px] font-[450] leading-[1.12] tracking-[-0.02em] text-[var(--color-ink)] sm:text-[34px]"
         >
           Inbox
         </h1>

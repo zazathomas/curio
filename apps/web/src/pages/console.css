@@ -65,10 +65,11 @@
 
 .console-head .console-title {
   margin: 0;
+  font-family: var(--font-serif);
   font-size: 34px;
-  font-weight: 650;
-  line-height: 1.08;
-  letter-spacing: -0.035em;
+  font-weight: 450;
+  line-height: 1.12;
+  letter-spacing: -0.02em;
   color: var(--color-ink);
 }
 
