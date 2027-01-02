@@ -58,17 +58,15 @@ A self-hosted alternative to Claude Artifacts with one permanent URL, version hi
 
 ## End-to-End Multi-Agent Workflow
 
-Watch one interactive React artifact move from **Claude Code CLI** → **Curio Web UI** → **Codex CLI** → **Live v2** at the exact same URL:
-
-1. **Claude Code CLI** publishes an interactive soft-dark React + Recharts dashboard (`v1`) via `curio_create`.
-2. **Curio Web UI** lets you explore the live Demand Simulator, switch chart tabs, inspect clusters, and post a review comment.
-3. **Codex CLI** reads the artifact's comments (`curio_comments_list`) and stages an edit proposal (`curio_propose`) without overwriting `v1`.
-4. **Curio Review** compares `v1` vs. the proposed update side by side and merges **v2 live at the same link** with the new EU-West region filter and Q2 forecast curve.
+1. **Claude Code** publishes a React + Recharts dashboard with `curio_create`.
+2. **In Curio**, a reviewer tries the demand simulator and leaves a comment asking for a region filter, a June ARR forecast, and cluster costs that add up to the displayed total.
+3. **Codex CLI** reads the comment and dashboard with `curio_comments_list` and `curio_get`, then calls `curio_propose`. Version 1 stays live during review.
+4. **In Curio**, the reviewer compares both versions, runs the startup checks, and merges the proposal. At the same URL, the reviewer selects EU-West in **v2** and checks the forecast under higher demand.
 
 <p align="center">
-  <img src="docs/assets/demo-workflow.gif" alt="End-to-end Curio workflow: Claude Code CLI to Curio UI comment to Codex CLI proposal to live v2 merge" width="860" />
+  <img src="docs/assets/demo-workflow.gif" alt="Claude Code publishes a dashboard, Codex proposes changes from a Curio comment, and a reviewer merges v2 and tests the EU-West forecast." width="860" />
   <br />
-  <sub><b>Claude Code CLI → Curio UI → Codex CLI → Live v2 Merge</b> · Real MCP tool calls, one permanent URL</sub>
+  <sub>Recorded with Claude Code (using DeepSeek) and Codex CLI on a local Curio server. Wait times are shortened and account usage notices are hidden.</sub>
 </p>
 
 ---
